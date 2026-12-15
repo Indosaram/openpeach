@@ -263,7 +263,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
               flexDirection: 'row',
               width: 28,
               height: 13.33,
-              gap: 1.5,
+              gap: 0.75,
             },
             children: [
               {
@@ -281,9 +281,9 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
                     type: 'View',
                     svgPath: SF_SYMBOLS['battery.bolt'],
                     style: {
-                      width: 8,
-                      height: 10.33,
-                      color: '#000000',
+                      width: 8.5,
+                      height: 10.5,
+                      color: '#FFFFFF',
                     },
                   },
                 ],
@@ -291,10 +291,10 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
               {
                 type: 'View',
                 style: {
-                  width: 1.5,
+                  width: 1.8,
                   height: 4.5,
                   borderRadius: 1,
-                  backgroundColor: '#8E8E93',
+                  backgroundColor: '#34C759',
                   translateY: 4.5,
                 },
               },

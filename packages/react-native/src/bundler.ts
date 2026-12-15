@@ -61,6 +61,9 @@ export function createMetroCompatPlugin(
       build.onResolve(
         { filter: /^(react-native|react(\/jsx-(dev-)?runtime)?|@openpeach\/react-native)$/ },
         (args) => {
+          if (args.path === 'react-native') {
+            return { path: 'react-native', namespace: 'openpeach-rn-cjs' };
+          }
           const target = aliasMap.get(args.path);
           if (target) {
             return { path: target };
@@ -68,6 +71,11 @@ export function createMetroCompatPlugin(
           return undefined;
         }
       );
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-rn-cjs' }, () => ({
+        contents: `const rn = require(${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)}); module.exports = rn;`,
+        loader: 'js',
+      }));
 
       // Exclude host-side runner/oracle/compiler re-exports when bundling a mobile RN app
       // so app bundles stay pure RN runtime + JSX without pulling in host CanvasKit/simctl.
@@ -100,6 +108,32 @@ export function createMetroCompatPlugin(
           path: path.resolve(target),
         }));
       }
+
+      // Generic fallback shim for uninstalled community `react-native-*` native UI packages
+      build.onResolve({ filter: /^react-native-.+/ }, (args) => {
+        if (aliasMap.has(args.path)) return undefined;
+        return { path: args.path, namespace: 'openpeach-rn-community-stub' };
+      });
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-rn-community-stub' }, (args) => ({
+        contents: `
+          const modName = ${JSON.stringify(args.path)};
+          const stub = new Proxy({}, {
+            get(_t, prop) {
+              if (prop === '__esModule') return true;
+              if (prop === 'default') return stub;
+              return (...callArgs) => {
+                const g = globalThis;
+                g.__openpeachCommunityCalls = g.__openpeachCommunityCalls || [];
+                g.__openpeachCommunityCalls.push({ module: modName, method: String(prop), args: callArgs });
+                return undefined;
+              };
+            }
+          });
+          export default stub;
+        `,
+        loader: 'js',
+      }));
 
       // Metro parses `.js` files as JSX by default (e.g., Expo's `App.js`).
       build.onLoad({ filter: /\.js$/ }, async (args) => {

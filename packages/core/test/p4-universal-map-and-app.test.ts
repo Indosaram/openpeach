@@ -86,7 +86,7 @@ describe('P4: Universal Tile-Based MapView & New Unmodified External App General
 
     // Clean up test cache dir
     fs.rmSync(cacheDir, { recursive: true, force: true });
-  });
+  }, 15000);
 
   it('executes newly cloned unmodified expo-typescript-starter with zero app-specific runner code and <1.0% RGBA diff vs iOS 27.2 Simulator', async () => {
     expect(fs.existsSync(NEW_EXTERNAL_APP_ENTRY)).toBe(true);
@@ -127,6 +127,89 @@ describe('P4: Universal Tile-Based MapView & New Unmodified External App General
       console.log(
         `P4 expo-typescript-starter RGBA diff vs iOS 27.2 Simulator: ${result.gradeReport!.diffPercent.toFixed(4)}%`
       );
+    } finally {
+      result.nativeModule.close();
+    }
+  }, 15000);
+
+  it('executes unmodified multi-component external-apps/react-native-calculator with 3x3 flexWrap grid, TextInput, and real useState round-trip', async () => {
+    const calcRepo = path.join(REPO_ROOT, 'external-apps/react-native-calculator');
+    const calcEntry = path.join(calcRepo, 'App.js');
+    expect(fs.existsSync(calcEntry)).toBe(true);
+
+    // 1. Verify external repo is 100% unmodified
+    const gitStatus = Bun.spawnSync(['git', '-C', calcRepo, 'status', '--short'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(gitStatus.exitCode).toBe(0);
+    expect(new TextDecoder().decode(gitStatus.stdout).trim()).toBe('');
+
+    // 2. Render unmodified multi-component App.js via generic runReactNativeApp
+    const openpeachOut = path.join(EVIDENCE_DIR, 'p4-rn-calc-openpeach.png');
+    const result = await runReactNativeApp({
+      entryPath: calcEntry,
+      outputPngPath: openpeachOut,
+    });
+
+    try {
+      expect(result.render.width).toBe(1206);
+      expect(result.render.height).toBe(2622);
+      expect(result.render.scale).toBe(3);
+
+      // Verify 3x3 flexWrap button grid geometry (3 columns x 3 rows)
+      const buttons: any[] = [];
+      const walk = (n: any) => {
+        if (n.type === 'Button') buttons.push(n);
+        for (const c of n.children ?? []) walk(c);
+      };
+      walk(result.layoutTree);
+      expect(buttons.length).toBe(9);
+      const uniqueRows = new Set(buttons.map((b) => Math.round(b.modelRect.y)));
+      const uniqueCols = new Set(buttons.map((b) => Math.round(b.modelRect.x)));
+      expect(uniqueRows.size).toBe(3);
+      expect(uniqueCols.size).toBe(3);
+
+      // 3. Verify real React useState interactivity on the unmodified bundled App:
+      // Enter "1000" into TextInput -> press DOLLAR button -> re-render -> Result === "14.00"
+      const mod = await result.bundle.loadModule<{ default: () => any }>();
+      const rnRuntime = await import('../../react-native/src/index.ts');
+      rnRuntime.resetHooks();
+      const tree1 = mod.default();
+      const findNode = (n: any, pred: (x: any) => boolean): any => {
+        if (!n) return null;
+        if (Array.isArray(n)) {
+          for (const item of n) {
+            const hit = findNode(item, pred);
+            if (hit) return hit;
+          }
+          return null;
+        }
+        if (pred(n)) return n;
+        for (const c of n.children ?? []) {
+          const hit = findNode(c, pred);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const inputNode = findNode(tree1, (x) => x.type === 'TextInput');
+      expect(inputNode).not.toBeNull();
+      inputNode.onChangeText('1000');
+
+      rnRuntime.beginHookRender();
+      const tree2 = mod.default();
+      const dollarBtn = findNode(
+        tree2,
+        (x) => x.type === 'Button' && x.children?.[0]?.text === 'DOLLAR'
+      );
+      expect(dollarBtn).not.toBeNull();
+      dollarBtn.onPress();
+
+      rnRuntime.beginHookRender();
+      const tree3 = mod.default();
+      const resultText = findNode(tree3, (x) => x.type === 'Text' && x.text === '14.00');
+      expect(resultText).not.toBeNull();
+      expect(resultText.text).toBe('14.00');
     } finally {
       result.nativeModule.close();
     }

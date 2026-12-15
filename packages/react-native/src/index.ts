@@ -327,16 +327,39 @@ export function Pressable(
 export interface TextInputProps {
   key?: string;
   testID?: string;
-  value?: string;
+  value?: string | number;
   defaultValue?: string;
   placeholder?: string;
+  placeholderTextColor?: string;
+  keyboardType?: string;
   accessibilityLabel?: string;
   onChangeText?: (text: string) => void;
   style?: StyleProp<SceneStyle>;
 }
 
 export function TextInput(props: TextInputProps = {}): SceneNode {
-  const value = props.value ?? props.defaultValue ?? '';
+  const rawVal = props.value ?? props.defaultValue ?? '';
+  const value =
+    rawVal === 0 || rawVal === '' ? '' : String(rawVal);
+  const resolved = resolveStyle(props.style);
+  const showingPlaceholder = value.length === 0 && Boolean(props.placeholder);
+  const baseDefaults: SceneStyle =
+    props.placeholderTextColor || resolved.backgroundColor || resolved.borderWidth === 0
+      ? {
+          backgroundColor: 'transparent',
+          fontSize: 15,
+          color: showingPlaceholder ? (props.placeholderTextColor ?? '#8E8E93') : '#1C1C1E',
+        }
+      : {
+          paddingVertical: 10,
+          paddingHorizontal: 12,
+          borderRadius: 10,
+          backgroundColor: '#F2F2F7',
+          borderColor: '#D1D1D6',
+          borderWidth: 1,
+          fontSize: 15,
+          color: '#1C1C1E',
+        };
   return {
     type: 'TextInput',
     key: props.key,
@@ -347,15 +370,11 @@ export function TextInput(props: TextInputProps = {}): SceneNode {
     accessibilityLabel: props.accessibilityLabel ?? props.placeholder ?? value,
     onChangeText: props.onChangeText,
     style: {
-      paddingVertical: 10,
-      paddingHorizontal: 12,
-      borderRadius: 10,
-      backgroundColor: '#F2F2F7',
-      borderColor: '#D1D1D6',
-      borderWidth: 1,
-      fontSize: 15,
-      color: '#1C1C1E',
-      ...resolveStyle(props.style),
+      ...baseDefaults,
+      ...resolved,
+      ...(showingPlaceholder && props.placeholderTextColor
+        ? { color: props.placeholderTextColor }
+        : {}),
     },
     children: [],
   };
@@ -366,6 +385,9 @@ export interface ScrollViewProps {
   testID?: string;
   horizontal?: boolean;
   scrollOffset?: number;
+  backgroundColor?: string;
+  keyboardShouldPersistTaps?: string;
+  contentInsetAdjustmentBehavior?: string;
   accessibilityRole?: string;
   accessibilityLabel?: string;
   onScroll?: (offset: number) => void;
@@ -380,6 +402,7 @@ export function ScrollView(
 ): SceneNode {
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;
+  const resolvedStyle = resolveStyle(props.style);
   return {
     type: 'ScrollView',
     key: props.key,
@@ -389,13 +412,40 @@ export function ScrollView(
     scrollOffset: props.scrollOffset ?? 0,
     onScroll: props.onScroll,
     style: {
+      flex: 1,
       overflow: 'hidden',
       flexDirection: props.horizontal ? 'row' : 'column',
-      ...resolveStyle(props.style),
+      ...(props.backgroundColor ? { backgroundColor: props.backgroundColor } : {}),
+      ...resolvedStyle,
       ...resolveStyle(props.contentContainerStyle),
     },
     children: normalizeChildren(allChildren),
   };
+}
+
+export function SafeAreaView(
+  props: ViewProps = {},
+  ...children: SceneChild[]
+): SceneNode {
+  const allChildren =
+    props.children !== undefined ? [props.children, ...children] : children;
+  return {
+    type: 'View',
+    key: props.key,
+    testID: props.testID,
+    accessibilityRole: props.accessibilityRole,
+    accessibilityLabel: props.accessibilityLabel,
+    style: {
+      flex: 1,
+      flexDirection: 'column',
+      ...resolveStyle(props.style),
+    },
+    children: normalizeChildren(allChildren),
+  };
+}
+
+export function StatusBar(_props: Record<string, unknown> = {}): SceneNode[] {
+  return [];
 }
 
 export type ImageSourcePropType =
@@ -887,15 +937,83 @@ export class Component<P = Record<string, any>, S = Record<string, any>> {
 
 export class PureComponent<P = Record<string, any>, S = Record<string, any>> extends Component<P, S> {}
 
+// ============================================================================
+// Lightweight React Hooks (useState / useEffect / useCallback / useMemo / useRef)
+// ============================================================================
+
+const _g = globalThis as unknown as {
+  __openpeachHookState?: { slots: unknown[]; cursor: number };
+};
+function getHookState(): { slots: unknown[]; cursor: number } {
+  if (!_g.__openpeachHookState) {
+    _g.__openpeachHookState = { slots: [], cursor: 0 };
+  }
+  return _g.__openpeachHookState;
+}
+
+export function resetHooks(): void {
+  const st = getHookState();
+  st.slots.length = 0;
+  st.cursor = 0;
+}
+
+export function beginHookRender(): void {
+  getHookState().cursor = 0;
+}
+
+export function useState<T>(
+  initialState: T | (() => T)
+): [T, (next: T | ((prev: T) => T)) => void] {
+  const st = getHookState();
+  const idx = st.cursor++;
+  if (!(idx in st.slots)) {
+    st.slots[idx] =
+      typeof initialState === 'function' ? (initialState as () => T)() : initialState;
+  }
+  const setState = (next: T | ((prev: T) => T)) => {
+    const prev = st.slots[idx] as T;
+    st.slots[idx] = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
+  };
+  return [st.slots[idx] as T, setState];
+}
+
+export function useRef<T>(initialValue: T): { current: T } {
+  const st = getHookState();
+  const idx = st.cursor++;
+  if (!(idx in st.slots)) {
+    st.slots[idx] = { current: initialValue };
+  }
+  return st.slots[idx] as { current: T };
+}
+
+export function useMemo<T>(factory: () => T, _deps?: unknown[]): T {
+  return factory();
+}
+
+export function useCallback<T extends (...args: any[]) => any>(fn: T, _deps?: unknown[]): T {
+  return fn;
+}
+
+export function useEffect(_effect: () => void | (() => void), _deps?: unknown[]): void {
+  // No-op during synchronous SceneTree snapshot rendering
+}
+
 export default {
   Component,
   PureComponent,
   Fragment,
+  useState,
+  useRef,
+  useMemo,
+  useCallback,
+  useEffect,
   createElement,
   jsx,
   jsxs,
   jsxDEV,
   View,
+  SafeAreaView,
+  StatusBar,
   Text,
   Image,
   TouchableOpacity,

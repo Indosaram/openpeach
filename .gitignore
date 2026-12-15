@@ -15,3 +15,6 @@ external-apps/
 .cache/
 packages/react-native/native/build/
 packages/web/public/openpeach_landmarks.wasm
+swift/OpenPeachLandmarksWasm/.build/
+.omo/ulw-loop/*/evidence/*.png
+.omo/ulw-loop/*/evidence/final-bun-test.txt

@@ -144,7 +144,12 @@ export function applyReactNativeFlexLayout(
 
   if (direction === 'column') {
     const contentH =
-      node.children.reduce((sum, c) => sum + c.modelRect.height, 0) + totalGap;
+      node.children.reduce((sum, c) => {
+        const cs = c.style ?? {};
+        const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+        const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
+        return sum + mt + c.modelRect.height + mb;
+      }, 0) + totalGap;
     const freeH = Math.max(0, innerH - contentH);
 
     let startY = innerY;
@@ -162,17 +167,53 @@ export function applyReactNativeFlexLayout(
 
     let cursorY = startY - (node.scrollOffset ?? 0);
     for (const child of node.children) {
-      let targetX = innerX;
+      const cs = child.style ?? {};
+      const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+      const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
+      const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
+      const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
+
+      let targetX = innerX + ml;
       if (align === 'center') {
         targetX = innerX + (innerW - child.modelRect.width) / 2;
       } else if (align === 'flex-end') {
-        targetX = innerX + (innerW - child.modelRect.width);
+        targetX = innerX + (innerW - child.modelRect.width) - mr;
       }
 
       const dx = targetX - child.modelRect.x;
-      const dy = cursorY - child.modelRect.y;
+      const dy = cursorY + mt - child.modelRect.y;
       shiftSubtree(child, dx, dy);
-      cursorY += child.modelRect.height + gap + extraGap;
+      cursorY += mt + child.modelRect.height + mb + gap + extraGap;
+    }
+  } else if (style.flexWrap === 'wrap') {
+    let cursorX = innerX;
+    let cursorY = innerY;
+    let rowMaxH = 0;
+    for (const child of node.children) {
+      const cs = child.style ?? {};
+      const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+      const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
+      const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
+      const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
+      const itemW = ml + child.modelRect.width + mr;
+      const itemH = mt + child.modelRect.height + mb;
+
+      if (cursorX > innerX && cursorX + itemW > innerX + innerW + 0.5) {
+        cursorX = innerX;
+        cursorY += rowMaxH + gap;
+        rowMaxH = 0;
+      }
+
+      const dx = cursorX + ml - child.modelRect.x;
+      const dy = cursorY + mt - child.modelRect.y;
+      shiftSubtree(child, dx, dy);
+      cursorX += itemW + gap;
+      rowMaxH = Math.max(rowMaxH, itemH);
+    }
+    const wrappedH = Math.max(0, cursorY + rowMaxH - innerY) + padTop + padBottom;
+    if (style.height == null && wrappedH > node.modelRect.height) {
+      node.modelRect.height = Math.round(wrappedH * 100) / 100;
+      node.presentationRect = { ...node.modelRect };
     }
   } else {
     const contentW =
@@ -248,15 +289,35 @@ export async function runReactNativeApp(
     );
   }
   const AppExport = mod.default as any;
-  const sceneTree: SceneNode =
+  const rawScene: SceneNode | SceneNode[] =
     AppExport.prototype && typeof AppExport.prototype.render === 'function'
       ? new AppExport({}).render()
-      : AppExport();
+      : AppExport({});
+  const sceneTree: SceneNode = Array.isArray(rawScene)
+    ? rawScene.length === 1
+      ? rawScene[0]!
+      : { type: 'View', style: { flex: 1 }, children: rawScene }
+    : rawScene;
   if (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string') {
     throw new Error(
       `runReactNativeApp: App() from "${entryPath}" did not return a valid SceneNode`
     );
   }
+
+  // Detect dark root background for automatic iOS status bar contrast
+  const rootBg =
+    (typeof sceneTree.style?.backgroundColor === 'string' && sceneTree.style.backgroundColor) ||
+    backgroundColor;
+  const isDarkBg = (() => {
+    const hex = rootBg.trim().replace(/^#/, '');
+    if (hex.length === 6) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      return 0.299 * r + 0.587 * g + 0.114 * b < 110;
+    }
+    return false;
+  })();
 
   // 4. Layout using real Skia text metrics + RN Flexbox alignment
   const restoreMeasurer = await installSkiaTextMeasurer();
@@ -272,7 +333,11 @@ export async function runReactNativeApp(
     if (options.includeStatusBar !== false) {
       screenChildren.push(
         computeLayout(
-          buildIOSStatusBar({ width: logicalWidth, style: 'dark' }),
+          buildIOSStatusBar({
+            width: logicalWidth,
+            style: isDarkBg ? 'light' : 'dark',
+            boltCutoutColor: isDarkBg ? rootBg : undefined,
+          }),
           { x: 0, y: 0, width: logicalWidth, height: 54 }
         )
       );

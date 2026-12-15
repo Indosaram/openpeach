@@ -54,6 +54,7 @@ export interface NodeStyle {
   bottom?: number;
   flex?: number;
   flexDirection?: 'row' | 'column';
+  flexWrap?: 'nowrap' | 'wrap' | 'wrap-reverse';
   alignItems?: 'flex-start' | 'center' | 'flex-end' | 'stretch';
   alignSelf?: 'auto' | 'flex-start' | 'center' | 'flex-end' | 'stretch';
   justifyContent?:
@@ -78,8 +79,8 @@ export interface NodeStyle {
   paddingBottom?: number;
   paddingLeft?: number;
   paddingRight?: number;
-  width?: number;
-  height?: number;
+  width?: number | string;
+  height?: number | string;
   backgroundColor?: string;
   linearGradient?: LinearGradientStyle;
   borderRadius?: number;
@@ -290,6 +291,20 @@ function shiftLayoutSubtree(node: LayoutNode, dx: number, dy: number): void {
  * shrink-to-fit hug-content rows/columns, `gap`, `margin*`, `padding*`,
  * and `position: 'absolute'`.
  */
+function resolveDimension(val: number | string | undefined, available: number): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (trimmed.endsWith('%')) {
+      const pct = parseFloat(trimmed.slice(0, -1));
+      if (Number.isFinite(pct)) return (available * pct) / 100;
+    }
+    const parsed = parseFloat(trimmed);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
 export function computeLayout(
   node: SceneNodeInput,
   available: Rect = { x: 0, y: 0, width: 393, height: 852 },
@@ -302,12 +317,16 @@ export function computeLayout(
   const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
   const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
 
-  let width = style.width ?? available.width;
-  let height: number | null = style.height ?? null;
+  const resolvedW = resolveDimension(style.width, available.width);
+  const resolvedH = resolveDimension(style.height, available.height);
+  let width = resolvedW ?? available.width;
+  let height: number | null = resolvedH ?? null;
 
   if (node.type === 'Text' || node.type === 'TextInput') {
     const innerMax = Math.max(0, width - padLeft - padRight);
-    const metrics = measureText(node.text ?? node.placeholder ?? '', style, innerMax);
+    const displayText =
+      node.text && node.text.length > 0 ? node.text : (node.placeholder ?? '');
+    const metrics = measureText(displayText, style, innerMax);
     if (style.width == null && style.alignSelf !== 'stretch' && style.flex == null) {
       width = Math.min(available.width, metrics.width + padLeft + padRight);
     }
@@ -366,8 +385,8 @@ export function computeLayout(
         {
           x: 0,
           y: 0,
-          width: child.style?.width ?? innerWidth,
-          height: child.style?.height ?? innerHeight,
+          width: innerWidth,
+          height: innerHeight,
         },
         { stretchCrossAxis: false }
       );
@@ -421,14 +440,15 @@ export function computeLayout(
         laid = preMeasured[idx]!;
         shiftLayoutSubtree(laid, cursorX - laid.modelRect.x, innerY - laid.modelRect.y);
       } else {
-        const childW = preMeasured[idx]!.modelRect.width;
+        const isPctW = typeof child.style?.width === 'string' && child.style.width.trim().endsWith('%');
+        const childW = isPctW ? innerWidth : preMeasured[idx]!.modelRect.width;
         laid = computeLayout(
           child,
           {
             x: cursorX,
             y: innerY,
             width: childW,
-            height: child.style?.height ?? innerHeight,
+            height: innerHeight,
           },
           { stretchCrossAxis: false }
         );
@@ -473,8 +493,8 @@ export function computeLayout(
         {
           x: innerX,
           y: 0,
-          width: child.style?.width ?? innerWidth,
-          height: child.style?.height ?? innerHeight,
+          width: innerWidth,
+          height: innerHeight,
         },
         { stretchCrossAxis: childStretch }
       );

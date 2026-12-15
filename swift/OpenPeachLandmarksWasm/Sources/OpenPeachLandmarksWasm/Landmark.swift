@@ -1,0 +1,1 @@
+../../../../external-apps/SwiftUI-Landmarks/Landmarks/Model/Landmark.swift
