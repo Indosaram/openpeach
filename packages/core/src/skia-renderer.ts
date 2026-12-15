@@ -1,0 +1,1196 @@
+/**
+ * OpenPeach Real Skia / CanvasKit Rendering Engine
+ *
+ * Provides:
+ * - Lazy cached CanvasKit WASM singleton (`canvaskit-wasm`)
+ * - macOS San Francisco system font loading via `TypefaceFontProvider` (with graceful fallback)
+ * - Real Skia ParagraphBuilder text shaping & measurement (`measureTextWithSkia`, `installSkiaTextMeasurer`)
+ * - Full Scene Graph rasterization (`renderSceneWithSkia`) with:
+ *   - Rounded rects, linear gradients, shadows, borders, overflow clipping
+ *   - Raster images (`cover` | `contain` | `fill`) & SVG vector paths
+ *   - Real Liquid Glass backdrop blur (`saveLayer` + `ImageFilter.MakeBlur` + specular sheen + rim)
+ *   - Presentation transforms (`translateX`, `translateY`, `scale`, `opacity`) & debug overlays
+ * - Pure-Bun PNG <-> RGBA codec (`decodePngToRgba`, `encodeRgbaToPng`)
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import CanvasKitInit, {
+  type Canvas,
+  type CanvasKit,
+  type Color,
+  type EmbindEnumEntity,
+  type Image as SkImage,
+  type ImageFilter,
+  type MaskFilter,
+  type Paint,
+  type Paragraph,
+  type ParagraphBuilder,
+  type Path as SkPath,
+  type Shader,
+  type Surface,
+  type TypefaceFontProvider,
+} from 'canvaskit-wasm';
+import {
+  setTextMeasurer,
+  type DamageRect,
+  type GlassEffectDescriptor,
+  type LayoutNode,
+  type NodeStyle,
+  type TextLineMetric,
+  type TextMetrics,
+} from './scene.ts';
+
+export interface SkiaTextMetrics extends TextMetrics {
+  lineMetrics: TextLineMetric[];
+}
+
+export interface SkiaRenderOptions {
+  width?: number;
+  height?: number;
+  scale?: number;
+  backgroundColor?: string;
+  showHitboxes?: boolean;
+  showDamage?: boolean;
+  damageRects?: DamageRect[];
+  imageCache?: Map<string, Uint8Array>;
+}
+
+export interface SkiaRenderResult {
+  width: number;
+  height: number;
+  scale: number;
+  rgba: Uint8Array;
+  png: Uint8Array;
+  backend: 'Skia-CanvasKit-Wasm';
+  fontLoaded: boolean;
+}
+
+interface FontRegistration {
+  filePath: string;
+  families: string[];
+}
+
+const MACOS_SF_FONTS: readonly FontRegistration[] = [
+  {
+    filePath: '/System/Library/Fonts/SFNS.ttf',
+    families: ['SF Pro', 'SF Pro Text', 'SF Pro Display', '-apple-system', 'system-ui', 'sans-serif'],
+  },
+  {
+    filePath: '/System/Library/Fonts/SFNSMono.ttf',
+    families: ['SF Mono', 'SFMono-Regular', 'ui-monospace', 'monospace'],
+  },
+  {
+    filePath: '/System/Library/Fonts/SFNSRounded.ttf',
+    families: ['SF Pro Rounded'],
+  },
+];
+
+const NAMED_COLORS: Record<string, [number, number, number, number]> = {
+  transparent: [0, 0, 0, 0],
+  black: [0, 0, 0, 1],
+  white: [1, 1, 1, 1],
+  red: [1, 0, 0, 1],
+  green: [0, 0.502, 0, 1],
+  blue: [0, 0, 1, 1],
+  yellow: [1, 1, 0, 1],
+  orange: [1, 0.647, 0, 1],
+  purple: [0.502, 0, 0.502, 1],
+  pink: [1, 0.753, 0.796, 1],
+  cyan: [0, 1, 1, 1],
+  gray: [0.502, 0.502, 0.502, 1],
+  grey: [0.502, 0.502, 0.502, 1],
+};
+
+// ---------------------------------------------------------------------------
+// 1. Lazy CanvasKit Singleton & System Font Provider
+// ---------------------------------------------------------------------------
+
+let ckPromise: Promise<CanvasKit> | null = null;
+let ckInstance: CanvasKit | null = null;
+let fontProviderInstance: TypefaceFontProvider | null = null;
+let fontLoadedFlag = false;
+
+function resolveCanvasKitWasmDir(): string | null {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.resolve(dir, '../../../node_modules/canvaskit-wasm/bin'),
+      path.resolve(process.cwd(), 'node_modules/canvaskit-wasm/bin'),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(path.join(candidate, 'canvaskit.wasm'))) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Fall back to default CanvasKit locator
+  }
+  return null;
+}
+
+export async function getCanvasKit(): Promise<CanvasKit> {
+  if (ckInstance) return ckInstance;
+  if (!ckPromise) {
+    const wasmDir = resolveCanvasKitWasmDir();
+    ckPromise = CanvasKitInit(
+      wasmDir
+        ? {
+            locateFile: (file: string) => path.join(wasmDir, file),
+          }
+        : undefined
+    ).then((ck) => {
+      ckInstance = ck;
+      initFontProvider(ck);
+      return ck;
+    });
+  }
+  return ckPromise;
+}
+
+function initFontProvider(ck: CanvasKit): { fontProvider: TypefaceFontProvider; fontLoaded: boolean } {
+  if (fontProviderInstance) {
+    return { fontProvider: fontProviderInstance, fontLoaded: fontLoadedFlag };
+  }
+
+  const provider = ck.TypefaceFontProvider.Make();
+  let loadedAny = false;
+
+  for (const reg of MACOS_SF_FONTS) {
+    try {
+      if (fs.existsSync(reg.filePath)) {
+        const bytes = fs.readFileSync(reg.filePath);
+        const arrayBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        for (const family of reg.families) {
+          provider.registerFont(arrayBuf, family);
+        }
+        loadedAny = true;
+      }
+    } catch {
+      // Gracefully ignore missing/unreadable system fonts
+    }
+  }
+
+  fontProviderInstance = provider;
+  fontLoadedFlag = loadedAny;
+  return { fontProvider: provider, fontLoaded: loadedAny };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Color, Typography & Style Mapping Helpers
+// ---------------------------------------------------------------------------
+
+function parseColorRGBA(colorStr: string | undefined | null, fallback: [number, number, number, number] = [0, 0, 0, 0]): [number, number, number, number] {
+  if (!colorStr || typeof colorStr !== 'string') return fallback;
+  const s = colorStr.trim().toLowerCase();
+  if (NAMED_COLORS[s]) return NAMED_COLORS[s]!;
+
+  if (s.startsWith('#')) {
+    const hex = s.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0]! + hex[0]!, 16) / 255;
+      const g = parseInt(hex[1]! + hex[1]!, 16) / 255;
+      const b = parseInt(hex[2]! + hex[2]!, 16) / 255;
+      const a = hex.length === 4 ? parseInt(hex[3]! + hex[3]!, 16) / 255 : 1;
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+        return [r, g, b, a];
+      }
+    } else if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16) / 255;
+      const g = parseInt(hex.slice(2, 4), 16) / 255;
+      const b = parseInt(hex.slice(4, 6), 16) / 255;
+      const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+        return [r, g, b, a];
+      }
+    }
+  }
+
+  const m = s.match(
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/
+  );
+  if (m) {
+    const r = Math.min(255, Math.max(0, Number(m[1]))) / 255;
+    const g = Math.min(255, Math.max(0, Number(m[2]))) / 255;
+    const b = Math.min(255, Math.max(0, Number(m[3]))) / 255;
+    const a = m[4] !== undefined ? Math.min(1, Math.max(0, Number(m[4]))) : 1;
+    return [r, g, b, a];
+  }
+
+  return fallback;
+}
+
+function toSkiaColor(ck: CanvasKit, colorStr: string | undefined | null, fallback: [number, number, number, number] = [0, 0, 0, 0]): Color {
+  const [r, g, b, a] = parseColorRGBA(colorStr, fallback);
+  return ck.Color4f(r, g, b, a);
+}
+
+function mapFontWeight(ck: CanvasKit, weight: string | number | undefined): EmbindEnumEntity {
+  if (weight == null) return ck.FontWeight.Normal;
+  const w = typeof weight === 'string' ? weight.trim().toLowerCase() : weight;
+  if (w === 'thin' || w === 100 || w === '100') return ck.FontWeight.Thin;
+  if (w === 'extralight' || w === 'ultralight' || w === 200 || w === '200') return ck.FontWeight.ExtraLight;
+  if (w === 'light' || w === 300 || w === '300') return ck.FontWeight.Light;
+  if (w === 'normal' || w === 'regular' || w === 400 || w === '400') return ck.FontWeight.Normal;
+  if (w === 'medium' || w === 500 || w === '500') return ck.FontWeight.Medium;
+  if (w === 'semibold' || w === 'demibold' || w === 600 || w === '600') return ck.FontWeight.SemiBold;
+  if (w === 'bold' || w === 700 || w === '700') return ck.FontWeight.Bold;
+  if (w === 'extrabold' || w === 'heavy' || w === 800 || w === '800') return ck.FontWeight.ExtraBold;
+  if (w === 'black' || w === 900 || w === '900') return ck.FontWeight.Black;
+  const num = Number(w);
+  if (Number.isFinite(num)) {
+    if (num <= 150) return ck.FontWeight.Thin;
+    if (num <= 250) return ck.FontWeight.ExtraLight;
+    if (num <= 350) return ck.FontWeight.Light;
+    if (num <= 450) return ck.FontWeight.Normal;
+    if (num <= 550) return ck.FontWeight.Medium;
+    if (num <= 650) return ck.FontWeight.SemiBold;
+    if (num <= 750) return ck.FontWeight.Bold;
+    if (num <= 850) return ck.FontWeight.ExtraBold;
+    return ck.FontWeight.Black;
+  }
+  return ck.FontWeight.Normal;
+}
+
+function mapTextAlign(ck: CanvasKit, align: NodeStyle['textAlign']): EmbindEnumEntity {
+  switch (align) {
+    case 'center':
+      return ck.TextAlign.Center;
+    case 'right':
+      return ck.TextAlign.Right;
+    case 'justify':
+      return ck.TextAlign.Justify;
+    case 'start':
+      return ck.TextAlign.Start;
+    case 'end':
+      return ck.TextAlign.End;
+    case 'left':
+    default:
+      return ck.TextAlign.Left;
+  }
+}
+
+function resolveFontFamilies(style: NodeStyle): string[] {
+  const families: string[] = [];
+  if (typeof style.fontFamily === 'string' && style.fontFamily.trim().length > 0) {
+    for (const part of style.fontFamily.split(',')) {
+      const cleaned = part.trim().replace(/^['"]|['"]$/g, '');
+      if (cleaned) families.push(cleaned);
+    }
+  }
+  if (!families.includes('SF Pro')) {
+    families.push('SF Pro', 'SF Pro Text', 'sans-serif');
+  }
+  return families;
+}
+
+function buildSkiaParagraph(
+  ck: CanvasKit,
+  provider: TypefaceFontProvider,
+  text: string,
+  style: NodeStyle,
+  colorOverride?: string
+): { builder: ParagraphBuilder; paragraph: Paragraph } {
+  const fontSize = style.fontSize ?? 16;
+  const heightMultiplier =
+    style.lineHeight && style.lineHeight > 0 && fontSize > 0
+      ? style.lineHeight / fontSize
+      : undefined;
+
+  const paraStyle = new ck.ParagraphStyle({
+    textAlign: mapTextAlign(ck, style.textAlign),
+    maxLines: typeof style.maxLines === 'number' && style.maxLines > 0 ? style.maxLines : undefined,
+    ellipsis: typeof style.ellipsis === 'string' ? style.ellipsis : style.maxLines ? '…' : undefined,
+    textStyle: {
+      color: toSkiaColor(ck, colorOverride ?? style.color ?? '#1C1C1E', [0.11, 0.11, 0.118, 1]),
+      fontFamilies: resolveFontFamilies(style),
+      fontSize,
+      fontStyle: {
+        weight: mapFontWeight(ck, style.fontWeight),
+      },
+      heightMultiplier,
+      halfLeading: heightMultiplier !== undefined,
+    },
+  });
+
+  const builder = ck.ParagraphBuilder.MakeFromFontProvider(paraStyle, provider);
+  builder.addText(text);
+  const paragraph = builder.build();
+  return { builder, paragraph };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Real Skia Text Shaping & Measurement
+// ---------------------------------------------------------------------------
+
+function measureTextSyncWithSkia(
+  ck: CanvasKit,
+  provider: TypefaceFontProvider,
+  text: string | undefined | null,
+  style: NodeStyle = {},
+  maxWidth = Infinity
+): SkiaTextMetrics {
+  const fontSize = style.fontSize ?? 16;
+  const fallbackLineHeight = style.lineHeight ?? Math.round(fontSize * 1.35);
+  const hasText = Boolean(text && text.length > 0);
+
+  if (!hasText) {
+    return {
+      width: 0,
+      height: fallbackLineHeight,
+      lines: [''],
+      lineMetrics: [],
+    };
+  }
+
+  const content = String(text);
+  const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
+
+  let builder: ParagraphBuilder | null = null;
+  let paragraph: Paragraph | null = null;
+  try {
+    const built = buildSkiaParagraph(ck, provider, content, style);
+    builder = built.builder;
+    paragraph = built.paragraph;
+    paragraph.layout(layoutWidth);
+
+    const rawMetrics = paragraph.getLineMetrics();
+    const lineMetrics: TextLineMetric[] = [];
+    const lines: string[] = [];
+
+    for (const lm of rawMetrics) {
+      lineMetrics.push({
+        startIndex: lm.startIndex,
+        endIndex: lm.endIndex,
+        width: lm.width,
+        height: lm.height,
+        baseline: lm.baseline,
+        left: lm.left,
+        lineNumber: lm.lineNumber,
+      });
+      const sliceEnd =
+        typeof lm.endExcludingWhitespaces === 'number' && lm.endExcludingWhitespaces >= lm.startIndex
+          ? lm.endExcludingWhitespaces
+          : lm.endIndex;
+      lines.push(content.slice(lm.startIndex, sliceEnd));
+    }
+
+    const longestLine = paragraph.getLongestLine();
+    const maxIntrinsic = paragraph.getMaxIntrinsicWidth();
+    const measuredWidth =
+      longestLine > 0 ? longestLine : Math.min(layoutWidth, maxIntrinsic);
+    const measuredHeight = paragraph.getHeight();
+
+    return {
+      width: Math.ceil(measuredWidth * 100) / 100,
+      height: Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100,
+      lines: lines.length > 0 ? lines : [content],
+      lineMetrics,
+    };
+  } finally {
+    paragraph?.delete();
+    builder?.delete();
+  }
+}
+
+/**
+ * Measures text using real Skia ParagraphBuilder + loaded San Francisco fonts.
+ */
+export async function measureTextWithSkia(
+  text: string | undefined | null,
+  style: NodeStyle = {},
+  maxWidth = Infinity
+): Promise<SkiaTextMetrics> {
+  const ck = await getCanvasKit();
+  const { fontProvider } = initFontProvider(ck);
+  return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth);
+}
+
+/**
+ * Initializes CanvasKit + system fonts and installs real Skia text measurement
+ * into `packages/core/src/scene.ts` so `measureText` and `computeLayout` use real font metrics.
+ * Returns a cleanup function that restores the default text measurer.
+ */
+export async function installSkiaTextMeasurer(): Promise<() => void> {
+  const ck = await getCanvasKit();
+  const { fontProvider } = initFontProvider(ck);
+  setTextMeasurer((text, style, maxWidth) =>
+    measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth)
+  );
+  return () => {
+    setTextMeasurer(null);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Scene Graph Skia Rasterizer
+// ---------------------------------------------------------------------------
+
+function normalizeGlassConfig(node: LayoutNode): (Partial<GlassEffectDescriptor> & {
+  borderHighlight?: string;
+  specularOpacity?: number;
+}) | null {
+  if (node.glassEffect && typeof node.glassEffect === 'object') {
+    return node.glassEffect;
+  }
+  const legacyGlass = node.glass as
+    | boolean
+    | (Partial<GlassEffectDescriptor> & { borderHighlight?: string; specularOpacity?: number })
+    | undefined;
+  if (!legacyGlass) return null;
+  if (legacyGlass === true) {
+    return {
+      material: 'regular',
+      blurRadius: 20,
+      tintColor: 'rgba(255, 255, 255, 0.35)',
+      refraction: 1.15,
+    };
+  }
+  return legacyGlass;
+}
+
+function loadNodeImageBytes(
+  node: LayoutNode,
+  imageCache?: Map<string, Uint8Array>
+): Uint8Array | null {
+  if (node.imageBytes instanceof Uint8Array && node.imageBytes.byteLength > 0) {
+    return node.imageBytes;
+  }
+  if (typeof node.imageBase64 === 'string' && node.imageBase64.length > 0) {
+    const cleaned = node.imageBase64.replace(/^data:[^;]+;base64,/, '');
+    const buf = Buffer.from(cleaned, 'base64');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  if (typeof node.imagePath === 'string' && node.imagePath.length > 0) {
+    const cached = imageCache?.get(node.imagePath);
+    if (cached) return cached;
+    try {
+      if (fs.existsSync(node.imagePath)) {
+        const buf = fs.readFileSync(node.imagePath);
+        const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        imageCache?.set(node.imagePath, bytes);
+        return bytes;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function drawRoundedOrRect(
+  ck: CanvasKit,
+  canvas: Canvas,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+  paint: Paint
+): void {
+  const rect = ck.LTRBRect(x, y, x + w, y + h);
+  if (radius > 0) {
+    const clampedR = Math.min(radius, w / 2, h / 2);
+    canvas.drawRRect(ck.RRectXY(rect, clampedR, clampedR), paint);
+  } else {
+    canvas.drawRect(rect, paint);
+  }
+}
+
+function drawShadow(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  radius: number,
+  style: NodeStyle
+): void {
+  if (!style.shadowColor) return;
+  const shadowRadius = style.shadowRadius ?? 12;
+  const offsetX = style.shadowOffsetX ?? 0;
+  const offsetY = style.shadowOffsetY ?? 4;
+
+  const paint = new ck.Paint();
+  let blur: MaskFilter | null = null;
+  try {
+    paint.setAntiAlias(true);
+    paint.setStyle(ck.PaintStyle.Fill);
+    paint.setColor(toSkiaColor(ck, style.shadowColor, [0, 0, 0, 0.22]));
+    const sigma = Math.max(0.5, shadowRadius * 0.5);
+    blur = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, sigma, true);
+    paint.setMaskFilter(blur);
+    drawRoundedOrRect(ck, canvas, offsetX, offsetY, w, h, radius, paint);
+  } finally {
+    blur?.delete();
+    paint.delete();
+  }
+}
+
+function drawLiquidGlass(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  radius: number,
+  style: NodeStyle,
+  glass: Partial<GlassEffectDescriptor> & { borderHighlight?: string; specularOpacity?: number }
+): void {
+  const rect = ck.LTRBRect(0, 0, w, h);
+  const clampedR = Math.min(radius > 0 ? radius : 16, w / 2, h / 2);
+  const rrect = ck.RRectXY(rect, clampedR, clampedR);
+  const sigma = Math.max(1.5, (glass.blurRadius ?? 20) * 0.5);
+
+  let blurFilter: ImageFilter | null = null;
+  let tintPaint: Paint | null = null;
+  let specularPaint: Paint | null = null;
+  let specularShader: Shader | null = null;
+  let rimPaint: Paint | null = null;
+
+  try {
+    // 1. Clip to rounded rect and blur existing backdrop via saveLayer + ImageFilter.MakeBlur
+    canvas.save();
+    canvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+
+    blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
+    canvas.saveLayer(undefined, rect, blurFilter, 0);
+    canvas.restore();
+
+    // 2. Translucent tint overlay
+    tintPaint = new ck.Paint();
+    tintPaint.setAntiAlias(true);
+    tintPaint.setStyle(ck.PaintStyle.Fill);
+    tintPaint.setColor(
+      toSkiaColor(
+        ck,
+        glass.tintColor ?? style.backgroundColor ?? 'rgba(255, 255, 255, 0.35)',
+        [1, 1, 1, 0.35]
+      )
+    );
+    canvas.drawRRect(rrect, tintPaint);
+
+    // 3. Top-to-bottom specular highlight gradient
+    const specularTop = glass.specularOpacity ?? 0.42;
+    specularShader = ck.Shader.MakeLinearGradient(
+      [0, 0],
+      [0, h],
+      [
+        ck.Color4f(1, 1, 1, specularTop),
+        ck.Color4f(1, 1, 1, 0.06),
+        ck.Color4f(1, 1, 1, 0.14),
+      ],
+      [0, 0.38, 1],
+      ck.TileMode.Clamp
+    );
+    specularPaint = new ck.Paint();
+    specularPaint.setAntiAlias(true);
+    specularPaint.setStyle(ck.PaintStyle.Fill);
+    specularPaint.setShader(specularShader);
+    canvas.drawRRect(rrect, specularPaint);
+
+    canvas.restore();
+
+    // 4. Subtle 0.75px rim highlight border
+    const rimWidth = style.borderWidth ?? 0.75;
+    const inset = rimWidth / 2;
+    const rimRect = ck.LTRBRect(inset, inset, Math.max(inset, w - inset), Math.max(inset, h - inset));
+    const rimRRect = ck.RRectXY(rimRect, Math.max(0, clampedR - inset), Math.max(0, clampedR - inset));
+    rimPaint = new ck.Paint();
+    rimPaint.setAntiAlias(true);
+    rimPaint.setStyle(ck.PaintStyle.Stroke);
+    rimPaint.setStrokeWidth(rimWidth);
+    rimPaint.setColor(
+      toSkiaColor(
+        ck,
+        glass.borderHighlight ?? style.borderColor ?? 'rgba(255, 255, 255, 0.78)',
+        [1, 1, 1, 0.78]
+      )
+    );
+    canvas.drawRRect(rimRRect, rimPaint);
+  } finally {
+    blurFilter?.delete();
+    tintPaint?.delete();
+    specularShader?.delete();
+    specularPaint?.delete();
+    rimPaint?.delete();
+  }
+}
+
+function drawFillOrGradient(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  radius: number,
+  style: NodeStyle
+): void {
+  const grad = style.linearGradient;
+  if (grad && Array.isArray(grad.colors) && grad.colors.length >= 2) {
+    const paint = new ck.Paint();
+    let shader: Shader | null = null;
+    try {
+      const startPt = grad.start ?? [0, 0];
+      const endPt = grad.end ?? [0, 1];
+      const colors = grad.colors.map((c) => toSkiaColor(ck, c, [0, 0, 0, 1]));
+      const stops =
+        Array.isArray(grad.stops) && grad.stops.length === colors.length
+          ? grad.stops
+          : null;
+      shader = ck.Shader.MakeLinearGradient(
+        [startPt[0] * w, startPt[1] * h],
+        [endPt[0] * w, endPt[1] * h],
+        colors,
+        stops,
+        ck.TileMode.Clamp
+      );
+      paint.setAntiAlias(true);
+      paint.setStyle(ck.PaintStyle.Fill);
+      paint.setShader(shader);
+      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint);
+    } finally {
+      shader?.delete();
+      paint.delete();
+    }
+    return;
+  }
+
+  if (style.backgroundColor) {
+    const [r, g, b, a] = parseColorRGBA(style.backgroundColor, [0, 0, 0, 0]);
+    if (a <= 0) return;
+    const paint = new ck.Paint();
+    try {
+      paint.setAntiAlias(true);
+      paint.setStyle(ck.PaintStyle.Fill);
+      paint.setColor(ck.Color4f(r, g, b, a));
+      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint);
+    } finally {
+      paint.delete();
+    }
+  }
+}
+
+function drawRasterImage(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  radius: number,
+  node: LayoutNode,
+  style: NodeStyle,
+  imageCache?: Map<string, Uint8Array>
+): void {
+  const bytes = loadNodeImageBytes(node, imageCache);
+  if (!bytes) return;
+
+  let img: SkImage | null = null;
+  let paint: Paint | null = null;
+  try {
+    img = ck.MakeImageFromEncoded(bytes);
+    if (!img) return;
+    const imgW = img.width();
+    const imgH = img.height();
+    if (imgW <= 0 || imgH <= 0) return;
+
+    const mode = node.contentMode ?? style.contentMode ?? 'cover';
+    let srcRect = ck.LTRBRect(0, 0, imgW, imgH);
+    let dstRect = ck.LTRBRect(0, 0, w, h);
+
+    if (mode === 'cover') {
+      const scale = Math.max(w / imgW, h / imgH);
+      const cropW = w / scale;
+      const cropH = h / scale;
+      const sx = (imgW - cropW) / 2;
+      const sy = (imgH - cropH) / 2;
+      srcRect = ck.LTRBRect(sx, sy, sx + cropW, sy + cropH);
+    } else if (mode === 'contain') {
+      const scale = Math.min(w / imgW, h / imgH);
+      const drawW = imgW * scale;
+      const drawH = imgH * scale;
+      const dx = (w - drawW) / 2;
+      const dy = (h - drawH) / 2;
+      dstRect = ck.LTRBRect(dx, dy, dx + drawW, dy + drawH);
+    }
+
+    paint = new ck.Paint();
+    paint.setAntiAlias(true);
+
+    canvas.save();
+    if (radius > 0) {
+      const clampedR = Math.min(radius, w / 2, h / 2);
+      canvas.clipRRect(ck.RRectXY(ck.LTRBRect(0, 0, w, h), clampedR, clampedR), ck.ClipOp.Intersect, true);
+    } else {
+      canvas.clipRect(ck.LTRBRect(0, 0, w, h), ck.ClipOp.Intersect, true);
+    }
+    canvas.drawImageRect(img, srcRect, dstRect, paint);
+    canvas.restore();
+  } finally {
+    paint?.delete();
+    img?.delete();
+  }
+}
+
+function drawSvgPath(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  node: LayoutNode,
+  style: NodeStyle
+): void {
+  const svgStr = node.svgPath ?? style.svgPath;
+  if (!svgStr || typeof svgStr !== 'string') return;
+
+  let skPath: SkPath | null = null;
+  let paint: Paint | null = null;
+  try {
+    skPath = ck.Path.MakeFromSVGString(svgStr);
+    if (!skPath) return;
+
+    const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
+    const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
+    const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
+    const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
+    const innerW = Math.max(1, w - padLeft - padRight);
+    const innerH = Math.max(1, h - padTop - padBottom);
+
+    const bounds = skPath.computeTightBounds();
+    const bw = Math.max(0.001, bounds[2]! - bounds[0]!);
+    const bh = Math.max(0.001, bounds[3]! - bounds[1]!);
+    const scale = Math.min(innerW / bw, innerH / bh);
+
+    paint = new ck.Paint();
+    paint.setAntiAlias(true);
+    paint.setStyle(ck.PaintStyle.Fill);
+    paint.setColor(toSkiaColor(ck, style.color ?? '#1C1C1E', [0.11, 0.11, 0.118, 1]));
+
+    canvas.save();
+    const tx = padLeft + (innerW - bw * scale) / 2 - bounds[0]! * scale;
+    const ty = padTop + (innerH - bh * scale) / 2 - bounds[1]! * scale;
+    canvas.translate(tx, ty);
+    canvas.scale(scale, scale);
+    canvas.drawPath(skPath, paint);
+    canvas.restore();
+  } finally {
+    paint?.delete();
+    skPath?.delete();
+  }
+}
+
+function drawNodeText(
+  ck: CanvasKit,
+  canvas: Canvas,
+  provider: TypefaceFontProvider,
+  w: number,
+  h: number,
+  node: LayoutNode,
+  style: NodeStyle
+): void {
+  const isTextNode =
+    node.type === 'Text' ||
+    node.type === 'TextInput' ||
+    (typeof node.text === 'string' && node.text.length > 0 && (!node.children || node.children.length === 0));
+  if (!isTextNode) return;
+
+  const isPlaceholder =
+    node.type === 'TextInput' && (!node.text || node.text.length === 0);
+  const display =
+    node.text && node.text.length > 0
+      ? node.text
+      : isPlaceholder
+        ? (node.placeholder ?? '')
+        : '';
+  if (!display) return;
+
+  const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
+  const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
+  const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
+  const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
+  const innerW = Math.max(1, w - padLeft - padRight);
+  const innerH = Math.max(1, h - padTop - padBottom);
+
+  let builder: ParagraphBuilder | null = null;
+  let paragraph: Paragraph | null = null;
+  try {
+    const built = buildSkiaParagraph(
+      ck,
+      provider,
+      display,
+      style,
+      isPlaceholder ? '#8E8E93' : style.color ?? '#1C1C1E'
+    );
+    builder = built.builder;
+    paragraph = built.paragraph;
+    paragraph.layout(innerW);
+
+    const paraH = paragraph.getHeight();
+    const yOffset =
+      node.type === 'TextInput'
+        ? padTop + Math.max(0, (innerH - paraH) / 2)
+        : padTop;
+
+    canvas.drawParagraph(paragraph, padLeft, yOffset);
+  } finally {
+    paragraph?.delete();
+    builder?.delete();
+  }
+}
+
+function drawBorder(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  radius: number,
+  style: NodeStyle
+): void {
+  if (!style.borderWidth || style.borderWidth <= 0 || !style.borderColor) return;
+  const paint = new ck.Paint();
+  try {
+    paint.setAntiAlias(true);
+    paint.setStyle(ck.PaintStyle.Stroke);
+    paint.setStrokeWidth(style.borderWidth);
+    paint.setColor(toSkiaColor(ck, style.borderColor, [0, 0, 0, 0]));
+    const inset = style.borderWidth / 2;
+    drawRoundedOrRect(
+      ck,
+      canvas,
+      inset,
+      inset,
+      Math.max(0, w - style.borderWidth),
+      Math.max(0, h - style.borderWidth),
+      Math.max(0, radius - inset),
+      paint
+    );
+  } finally {
+    paint.delete();
+  }
+}
+
+function drawHitboxOverlay(
+  ck: CanvasKit,
+  canvas: Canvas,
+  provider: TypefaceFontProvider,
+  w: number,
+  h: number,
+  testID: string
+): void {
+  const strokePaint = new ck.Paint();
+  const badgePaint = new ck.Paint();
+  let builder: ParagraphBuilder | null = null;
+  let paragraph: Paragraph | null = null;
+  try {
+    strokePaint.setAntiAlias(true);
+    strokePaint.setStyle(ck.PaintStyle.Stroke);
+    strokePaint.setStrokeWidth(1.25);
+    strokePaint.setColor(ck.Color4f(1, 0.32, 0.32, 0.88));
+    canvas.drawRect(ck.LTRBRect(0.5, 0.5, Math.max(0.5, w - 0.5), Math.max(0.5, h - 0.5)), strokePaint);
+
+    const built = buildSkiaParagraph(
+      ck,
+      provider,
+      testID,
+      { fontFamily: 'SF Mono', fontSize: 9, fontWeight: '600', color: '#FFFFFF' },
+      '#FFFFFF'
+    );
+    builder = built.builder;
+    paragraph = built.paragraph;
+    paragraph.layout(Math.max(20, w));
+    const badgeW = Math.min(w, Math.ceil(paragraph.getLongestLine()) + 6);
+    badgePaint.setStyle(ck.PaintStyle.Fill);
+    badgePaint.setColor(ck.Color4f(1, 0.32, 0.32, 0.88));
+    canvas.drawRect(ck.LTRBRect(0, 0, badgeW, 13), badgePaint);
+    canvas.drawParagraph(paragraph, 3, 1);
+  } finally {
+    paragraph?.delete();
+    builder?.delete();
+    badgePaint.delete();
+    strokePaint.delete();
+  }
+}
+
+function paintNode(
+  ck: CanvasKit,
+  canvas: Canvas,
+  provider: TypefaceFontProvider,
+  node: LayoutNode,
+  options: SkiaRenderOptions
+): void {
+  if (!node) return;
+  const r = node.presentationRect ?? node.modelRect;
+  if (!r) return;
+
+  const tr = node.presentationTransform ?? { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
+  const opacity = tr.opacity ?? 1;
+  if (opacity <= 0.001) return;
+
+  const style = node.style ?? {};
+  const radius = style.borderRadius ?? 0;
+  const glass = normalizeGlassConfig(node);
+
+  let opacityPaint: Paint | null = null;
+  const usedOpacityLayer = opacity < 0.999;
+
+  try {
+    if (usedOpacityLayer) {
+      opacityPaint = new ck.Paint();
+      opacityPaint.setAlphaf(Math.max(0, Math.min(1, opacity)));
+      canvas.saveLayer(opacityPaint);
+    }
+
+    canvas.save();
+
+    const cx = r.x + r.width / 2 + (tr.translateX ?? 0);
+    const cy = r.y + r.height / 2 + (tr.translateY ?? 0);
+    const s = tr.scale ?? 1;
+    canvas.translate(cx, cy);
+    if (s !== 1) {
+      canvas.scale(s, s);
+    }
+    canvas.translate(-r.width / 2, -r.height / 2);
+
+    // 1. Drop shadow behind the node
+    drawShadow(ck, canvas, r.width, r.height, radius, style);
+
+    // 2. Surface fill: Liquid Glass OR solid/gradient fill + border
+    if (glass) {
+      drawLiquidGlass(ck, canvas, r.width, r.height, radius, style, glass);
+    } else {
+      drawFillOrGradient(ck, canvas, r.width, r.height, radius, style);
+      drawBorder(ck, canvas, r.width, r.height, radius, style);
+    }
+
+    // 3. Raster image content (if any)
+    drawRasterImage(ck, canvas, r.width, r.height, radius, node, style, options.imageCache);
+
+    // 4. SVG vector / SF Symbol path (if any)
+    drawSvgPath(ck, canvas, r.width, r.height, node, style);
+
+    // 5. Real Skia Paragraph text (if any)
+    drawNodeText(ck, canvas, provider, r.width, r.height, node, style);
+
+    // 6. Optional hitbox debug overlay
+    if (options.showHitboxes && node.testID) {
+      drawHitboxOverlay(ck, canvas, provider, r.width, r.height, node.testID);
+    }
+
+    // Undo local node translation before painting children (child rects are in root coordinate space)
+    canvas.restore();
+
+    const children = node.children ?? [];
+    if (children.length > 0) {
+      const shouldClip = style.overflow === 'hidden' || style.overflow === 'scroll';
+      if (shouldClip) {
+        canvas.save();
+        const clipRect = ck.LTRBRect(
+          r.x + (tr.translateX ?? 0),
+          r.y + (tr.translateY ?? 0),
+          r.x + (tr.translateX ?? 0) + r.width,
+          r.y + (tr.translateY ?? 0) + r.height
+        );
+        if (radius > 0) {
+          const clampedR = Math.min(radius, r.width / 2, r.height / 2);
+          canvas.clipRRect(ck.RRectXY(clipRect, clampedR, clampedR), ck.ClipOp.Intersect, true);
+        } else {
+          canvas.clipRect(clipRect, ck.ClipOp.Intersect, true);
+        }
+        for (const child of children) {
+          paintNode(ck, canvas, provider, child, options);
+        }
+        canvas.restore();
+      } else {
+        for (const child of children) {
+          paintNode(ck, canvas, provider, child, options);
+        }
+      }
+    }
+
+    if (usedOpacityLayer) {
+      canvas.restore();
+    }
+  } finally {
+    opacityPaint?.delete();
+  }
+}
+
+function drawDamageOverlay(ck: CanvasKit, canvas: Canvas, damageRects: DamageRect[]): void {
+  if (!damageRects || damageRects.length === 0) return;
+  const fillPaint = new ck.Paint();
+  const strokePaint = new ck.Paint();
+  try {
+    fillPaint.setStyle(ck.PaintStyle.Fill);
+    fillPaint.setColor(ck.Color4f(0.96, 0.62, 0.04, 0.16));
+    strokePaint.setAntiAlias(true);
+    strokePaint.setStyle(ck.PaintStyle.Stroke);
+    strokePaint.setStrokeWidth(1.5);
+    strokePaint.setColor(ck.Color4f(0.96, 0.62, 0.04, 0.95));
+
+    for (const d of damageRects) {
+      const rect = ck.LTRBRect(d.x, d.y, d.x + d.width, d.y + d.height);
+      canvas.drawRect(rect, fillPaint);
+      canvas.drawRect(rect, strokePaint);
+    }
+  } finally {
+    fillPaint.delete();
+    strokePaint.delete();
+  }
+}
+
+/**
+ * Renders a laid-out Scene Graph (`LayoutNode`) using real Skia / CanvasKit WASM
+ * into both raw RGBA_8888 pixels and an encoded PNG buffer.
+ */
+export async function renderSceneWithSkia(
+  root: LayoutNode,
+  options: SkiaRenderOptions = {}
+): Promise<SkiaRenderResult> {
+  const ck = await getCanvasKit();
+  const { fontProvider, fontLoaded } = initFontProvider(ck);
+
+  const logicalWidth =
+    options.width ??
+    (root.modelRect && root.modelRect.width > 0 ? root.modelRect.width : 402);
+  const logicalHeight =
+    options.height ??
+    (root.modelRect && root.modelRect.height > 0 ? root.modelRect.height : 874);
+  const scale = options.scale ?? 3;
+
+  const pixelWidth = Math.max(1, Math.round(logicalWidth * scale));
+  const pixelHeight = Math.max(1, Math.round(logicalHeight * scale));
+
+  let surface: Surface | null = null;
+  let snapshot: SkImage | null = null;
+
+  try {
+    surface = ck.MakeSurface(pixelWidth, pixelHeight);
+    if (!surface) {
+      throw new Error(`CanvasKit.MakeSurface(${pixelWidth}, ${pixelHeight}) returned null`);
+    }
+
+    const canvas = surface.getCanvas();
+    const bg = options.backgroundColor
+      ? toSkiaColor(ck, options.backgroundColor, [1, 1, 1, 1])
+      : ck.Color4f(0, 0, 0, 0);
+    canvas.clear(bg);
+
+    canvas.save();
+    canvas.scale(scale, scale);
+    paintNode(ck, canvas, fontProvider, root, options);
+    if (options.showDamage && options.damageRects) {
+      drawDamageOverlay(ck, canvas, options.damageRects);
+    }
+    canvas.restore();
+    surface.flush();
+
+    snapshot = surface.makeImageSnapshot();
+    if (!snapshot) {
+      throw new Error('Surface.makeImageSnapshot() returned null');
+    }
+
+    const rawPixels = snapshot.readPixels(0, 0, {
+      width: pixelWidth,
+      height: pixelHeight,
+      colorType: ck.ColorType.RGBA_8888,
+      alphaType: ck.AlphaType.Unpremul,
+      colorSpace: ck.ColorSpace.SRGB,
+    });
+    if (!rawPixels) {
+      throw new Error('Image.readPixels() returned null');
+    }
+    const rgba = new Uint8Array(rawPixels.buffer, rawPixels.byteOffset, rawPixels.byteLength).slice();
+
+    const encoded = snapshot.encodeToBytes(ck.ImageFormat.PNG, 100);
+    if (!encoded) {
+      throw new Error('Image.encodeToBytes(PNG) returned null');
+    }
+    const png = new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength).slice();
+
+    return {
+      width: pixelWidth,
+      height: pixelHeight,
+      scale,
+      rgba,
+      png,
+      backend: 'Skia-CanvasKit-Wasm',
+      fontLoaded,
+    };
+  } finally {
+    snapshot?.delete();
+    surface?.delete();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Pure-Bun PNG <-> RGBA Codec via CanvasKit
+// ---------------------------------------------------------------------------
+
+/**
+ * Decodes PNG bytes into raw RGBA_8888 pixel data using CanvasKit.
+ */
+export async function decodePngToRgba(
+  pngBytes: Uint8Array
+): Promise<{ width: number; height: number; rgba: Uint8Array }> {
+  const ck = await getCanvasKit();
+  let img: SkImage | null = null;
+  try {
+    img = ck.MakeImageFromEncoded(pngBytes);
+    if (!img) {
+      throw new Error('decodePngToRgba: CanvasKit.MakeImageFromEncoded returned null');
+    }
+    const width = img.width();
+    const height = img.height();
+    const raw = img.readPixels(0, 0, {
+      width,
+      height,
+      colorType: ck.ColorType.RGBA_8888,
+      alphaType: ck.AlphaType.Unpremul,
+      colorSpace: ck.ColorSpace.SRGB,
+    });
+    if (!raw) {
+      throw new Error('decodePngToRgba: Image.readPixels returned null');
+    }
+    const rgba = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice();
+    return { width, height, rgba };
+  } finally {
+    img?.delete();
+  }
+}
+
+/**
+ * Encodes raw RGBA_8888 pixel data into PNG bytes using CanvasKit.
+ */
+export async function encodeRgbaToPng(
+  rgba: Uint8Array,
+  width: number,
+  height: number
+): Promise<Uint8Array> {
+  if (rgba.byteLength !== width * height * 4) {
+    throw new Error(
+      `encodeRgbaToPng: expected ${width * height * 4} bytes for ${width}x${height}, got ${rgba.byteLength}`
+    );
+  }
+  const ck = await getCanvasKit();
+  let img: SkImage | null = null;
+  try {
+    img = ck.MakeImage(
+      {
+        width,
+        height,
+        colorType: ck.ColorType.RGBA_8888,
+        alphaType: ck.AlphaType.Unpremul,
+        colorSpace: ck.ColorSpace.SRGB,
+      },
+      rgba,
+      width * 4
+    );
+    if (!img) {
+      throw new Error('encodeRgbaToPng: CanvasKit.MakeImage returned null');
+    }
+    const encoded = img.encodeToBytes(ck.ImageFormat.PNG, 100);
+    if (!encoded) {
+      throw new Error('encodeRgbaToPng: Image.encodeToBytes(PNG) returned null');
+    }
+    return new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength).slice();
+  } finally {
+    img?.delete();
+  }
+}

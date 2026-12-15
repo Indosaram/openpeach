@@ -14,6 +14,8 @@ export type { SpringConfig, SpringState } from './ffi.ts';
 export {
   stepSpring,
   measureText,
+  setTextMeasurer,
+  getTextMeasurer,
   computeLayout,
   getVisualRect,
   computeDamageRects,
@@ -24,17 +26,34 @@ export {
 export type {
   GlassMaterial,
   GlassEffectDescriptor,
+  LinearGradientStyle,
   Rect,
   PresentationTransform,
   NodeStyle,
   PressEvent,
   SceneNodeInput,
   LayoutNode,
+  TextLineMetric,
   TextMetrics,
+  TextMeasurer,
   DamageReason,
   DamageRect,
   AccessibilityNode,
 } from './scene.ts';
+
+export {
+  getCanvasKit,
+  measureTextWithSkia,
+  installSkiaTextMeasurer,
+  renderSceneWithSkia,
+  decodePngToRgba,
+  encodeRgbaToPng,
+} from './skia-renderer.ts';
+export type {
+  SkiaTextMetrics,
+  SkiaRenderOptions,
+  SkiaRenderResult,
+} from './skia-renderer.ts';
 
 export { FrameLoop, DEVICE_PROFILES } from './frameloop.ts';
 export type { DeviceProfile, InputEvent, FrameLoopOptions, FrameSnapshot } from './frameloop.ts';

@@ -670,6 +670,46 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
         return Response.json(buildScenePayload());
       }
 
+      if (pathname === '/canvaskit/canvaskit.js') {
+        const ckJsPath = path.join(REPO_ROOT, 'node_modules/canvaskit-wasm/bin/canvaskit.js');
+        if (fs.existsSync(ckJsPath)) {
+          return new Response(Bun.file(ckJsPath), {
+            headers: {
+              'Content-Type': 'application/javascript; charset=utf-8',
+              'Cache-Control': 'public, max-age=3600',
+            },
+          });
+        }
+        return new Response('CanvasKit JS not found', { status: 404 });
+      }
+
+      if (pathname === '/canvaskit/canvaskit.wasm') {
+        const ckWasmPath = path.join(REPO_ROOT, 'node_modules/canvaskit-wasm/bin/canvaskit.wasm');
+        if (fs.existsSync(ckWasmPath)) {
+          return new Response(Bun.file(ckWasmPath), {
+            headers: {
+              'Content-Type': 'application/wasm',
+              'Cache-Control': 'public, max-age=3600',
+            },
+          });
+        }
+        return new Response('CanvasKit WASM not found', { status: 404 });
+      }
+
+      if (pathname === '/fonts/SFNS.ttf' || pathname === '/fonts/SFNSMono.ttf') {
+        const fontFile = pathname === '/fonts/SFNS.ttf' ? 'SFNS.ttf' : 'SFNSMono.ttf';
+        const fontPath = path.join('/System/Library/Fonts', fontFile);
+        if (fs.existsSync(fontPath)) {
+          return new Response(Bun.file(fontPath), {
+            headers: {
+              'Content-Type': 'font/ttf',
+              'Cache-Control': 'public, max-age=86400',
+            },
+          });
+        }
+        return new Response(`Font ${fontFile} not found`, { status: 404 });
+      }
+
       const targetFile = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
       const absPath = path.join(WEB_PUBLIC_DIR, targetFile);
       if (absPath.startsWith(WEB_PUBLIC_DIR) && fs.existsSync(absPath)) {

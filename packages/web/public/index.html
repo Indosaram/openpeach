@@ -237,7 +237,8 @@
       <span id="pill-ws" class="pill">WS: Connecting</span>
       <span id="pill-role" class="pill">Role: —</span>
       <span id="pill-target" class="pill target-pill">Target: iOS Demo</span>
-      <span id="pill-gpu" class="pill">Worker: Initializing</span>
+      <span id="pill-gpu" class="pill">Skia: Initializing</span>
+      <span id="pill-font" class="pill">Font: Loading SF Pro</span>
     </div>
     <div class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
       <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
@@ -310,7 +311,18 @@
       worker.onmessage = (e) => {
         const msg = e.data;
         if (msg.type === 'ready') {
-          document.getElementById('pill-gpu').textContent = msg.backend;
+          const gpuPill = document.getElementById('pill-gpu');
+          gpuPill.textContent = msg.backend || 'Skia-CanvasKit-Wasm';
+          if (msg.skiaLoaded) {
+            gpuPill.className = 'pill ws-ok';
+          }
+          const fontPill = document.getElementById('pill-font');
+          if (fontPill) {
+            fontPill.textContent = msg.fontLoaded
+              ? 'Font: SF Pro (Skia Shaping)'
+              : 'Font: Fallback';
+            if (msg.fontLoaded) fontPill.className = 'pill controller';
+          }
         } else if (msg.type === 'frame_rendered') {
           document.getElementById('m-paint').textContent = `${msg.renderTimeMs}ms (${msg.damageCount} dmg)`;
         }

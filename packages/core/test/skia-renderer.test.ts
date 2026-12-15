@@ -1,0 +1,277 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  computeLayout,
+  decodePngToRgba,
+  encodeRgbaToPng,
+  getTextMeasurer,
+  installSkiaTextMeasurer,
+  measureText,
+  measureTextWithSkia,
+  renderSceneWithSkia,
+  type SceneNodeInput,
+} from '../src/index.ts';
+
+function buildSampleScene(withGlass: boolean): SceneNodeInput {
+  return {
+    type: 'View',
+    testID: 'root',
+    style: {
+      width: 402,
+      height: 874,
+      padding: 20,
+      paddingTop: 64,
+      gap: 16,
+      linearGradient: {
+        colors: ['#DCE7F9', '#ECE6F8', '#F6E7E1'],
+        stops: [0, 0.5, 1],
+        start: [0, 0],
+        end: [1, 1],
+      },
+    },
+    children: [
+      // High-contrast striped banner behind the glass card so backdrop blur is unmistakable
+      {
+        type: 'View',
+        testID: 'backdrop-stripes',
+        style: {
+          width: 362,
+          height: 120,
+          borderRadius: 20,
+          overflow: 'hidden',
+          flexDirection: 'row',
+        },
+        children: [
+          { type: 'View', style: { flex: 1, height: 120, backgroundColor: '#0A84FF' } },
+          { type: 'View', style: { flex: 1, height: 120, backgroundColor: '#FF2D55' } },
+          { type: 'View', style: { flex: 1, height: 120, backgroundColor: '#30D158' } },
+          { type: 'View', style: { flex: 1, height: 120, backgroundColor: '#FF9F0A' } },
+        ],
+      },
+      // Glass / non-glass overlay card shifted up over the striped banner via translateY
+      {
+        type: 'View',
+        testID: 'glass-card',
+        glassEffect: withGlass
+          ? {
+              material: 'regular',
+              blurRadius: 24,
+              tintColor: 'rgba(255, 255, 255, 0.28)',
+              refraction: 1.2,
+            }
+          : undefined,
+        style: {
+          width: 362,
+          height: 160,
+          padding: 20,
+          gap: 10,
+          borderRadius: 24,
+          backgroundColor: withGlass ? 'rgba(255, 255, 255, 0.28)' : 'rgba(255, 255, 255, 0.28)',
+          borderColor: 'rgba(255, 255, 255, 0.75)',
+          borderWidth: 1,
+          shadowColor: 'rgba(15, 23, 42, 0.22)',
+          shadowRadius: 16,
+          shadowOffsetY: 8,
+          translateY: -88,
+        },
+        children: [
+          {
+            type: 'View',
+            style: { flexDirection: 'row', gap: 10, height: 28 },
+            children: [
+              {
+                type: 'View',
+                testID: 'sf-symbol-star',
+                svgPath: 'M12 2 L14.9 8.6 L22 9.3 L16.6 14 L18.2 21 L12 17.3 L5.8 21 L7.4 14 L2 9.3 L9.1 8.6 Z',
+                style: { width: 24, height: 24, color: '#0A84FF' },
+              },
+              {
+                type: 'Text',
+                testID: 'card-title',
+                text: 'OpenPeach Skia Engine',
+                style: {
+                  fontFamily: 'SF Pro',
+                  fontSize: 20,
+                  fontWeight: '700',
+                  color: '#111827',
+                },
+              },
+            ],
+          },
+          {
+            type: 'Text',
+            testID: 'card-subtitle',
+            text: 'Real CanvasKit WASM rasterization with San Francisco font shaping and Liquid Glass backdrop blur.',
+            style: {
+              fontFamily: 'SF Pro',
+              fontSize: 14,
+              fontWeight: '400',
+              lineHeight: 20,
+              color: '#1F2937',
+              width: 322,
+            },
+          },
+        ],
+      },
+      // Rounded gradient action button with shadow
+      {
+        type: 'Button',
+        testID: 'cta-button',
+        style: {
+          width: 362,
+          height: 54,
+          borderRadius: 16,
+          paddingHorizontal: 18,
+          paddingVertical: 15,
+          linearGradient: {
+            colors: ['#0A84FF', '#5E5CE6'],
+            start: [0, 0],
+            end: [1, 0],
+          },
+          shadowColor: 'rgba(10, 132, 255, 0.35)',
+          shadowRadius: 12,
+          shadowOffsetY: 6,
+          translateY: -64,
+        },
+        children: [
+          {
+            type: 'Text',
+            text: 'Inspect @3x Framebuffer',
+            style: {
+              fontFamily: 'SF Pro',
+              fontSize: 16,
+              fontWeight: '600',
+              color: '#FFFFFF',
+              textAlign: 'center',
+              width: 326,
+            },
+          },
+        ],
+      },
+    ],
+  };
+}
+
+describe('OpenPeach Real Skia / CanvasKit Rendering Engine (M1)', () => {
+  test('measureTextWithSkia uses real SF Pro shaping ("i" vs "W" widths + multi-line wrapping) and installs into scene.ts', async () => {
+    const narrow = await measureTextWithSkia('i', { fontFamily: 'SF Pro', fontSize: 20 });
+    const wide = await measureTextWithSkia('W', { fontFamily: 'SF Pro', fontSize: 20 });
+
+    expect(narrow.width).toBeGreaterThan(0);
+    expect(wide.width).toBeGreaterThan(narrow.width * 2);
+    expect(narrow.lines).toEqual(['i']);
+    expect(wide.lines).toEqual(['W']);
+    expect(narrow.lineMetrics.length).toBe(1);
+
+    const paragraph =
+      'San Francisco proportional font shaping wraps long paragraphs accurately across multiple lines in Skia.';
+    const wrapped = await measureTextWithSkia(
+      paragraph,
+      { fontFamily: 'SF Pro', fontSize: 16, lineHeight: 22 },
+      180
+    );
+    expect(wrapped.lines.length).toBeGreaterThanOrEqual(3);
+    expect(wrapped.lineMetrics.length).toBe(wrapped.lines.length);
+    expect(wrapped.width).toBeLessThanOrEqual(181);
+    expect(wrapped.height).toBeGreaterThanOrEqual(wrapped.lines.length * 20);
+
+    // Install into scene.ts and verify measureText + computeLayout use Skia metrics
+    expect(getTextMeasurer()).toBeNull();
+    const uninstall = await installSkiaTextMeasurer();
+    try {
+      expect(getTextMeasurer()).not.toBeNull();
+      const mI = measureText('iiiiii', { fontFamily: 'SF Pro', fontSize: 20 });
+      const mW = measureText('WWWWWW', { fontFamily: 'SF Pro', fontSize: 20 });
+      expect(mW.width).toBeGreaterThan(mI.width * 2);
+
+      const layoutI = computeLayout(
+        { type: 'Text', text: 'iiiiii', style: { fontSize: 20 } },
+        { x: 0, y: 0, width: 300, height: 100 }
+      );
+      const layoutW = computeLayout(
+        { type: 'Text', text: 'WWWWWW', style: { fontSize: 20 } },
+        { x: 0, y: 0, width: 300, height: 100 }
+      );
+      expect(layoutW.modelRect.width).toBeGreaterThan(layoutI.modelRect.width * 2);
+    } finally {
+      uninstall();
+      expect(getTextMeasurer()).toBeNull();
+    }
+  });
+
+  test('renderSceneWithSkia renders 402x874 @3x (1206x2622) with valid PNG, exact RGBA size, and distinct Liquid Glass blur', async () => {
+    const layoutGlass = computeLayout(buildSampleScene(true), { x: 0, y: 0, width: 402, height: 874 });
+    const layoutPlain = computeLayout(buildSampleScene(false), { x: 0, y: 0, width: 402, height: 874 });
+
+    const resGlass = await renderSceneWithSkia(layoutGlass, { width: 402, height: 874, scale: 3 });
+    const resPlain = await renderSceneWithSkia(layoutPlain, { width: 402, height: 874, scale: 3 });
+
+    expect(resGlass.backend).toBe('Skia-CanvasKit-Wasm');
+    expect(resGlass.fontLoaded).toBe(true);
+    expect(resGlass.width).toBe(1206);
+    expect(resGlass.height).toBe(2622);
+    expect(resGlass.scale).toBe(3);
+    expect(resGlass.rgba.byteLength).toBe(1206 * 2622 * 4);
+
+    // PNG magic header: 89 50 4E 47 0D 0A 1A 0A
+    expect(resGlass.png[0]).toBe(0x89);
+    expect(resGlass.png[1]).toBe(0x50);
+    expect(resGlass.png[2]).toBe(0x4e);
+    expect(resGlass.png[3]).toBe(0x47);
+    expect(resGlass.png.byteLength).toBeGreaterThan(5000);
+
+    // Verify non-uniform pixel content
+    const firstR = resGlass.rgba[0];
+    const firstG = resGlass.rgba[1];
+    const firstB = resGlass.rgba[2];
+    let distinctPixels = 0;
+    for (let i = 0; i < resGlass.rgba.byteLength; i += 400) {
+      if (
+        resGlass.rgba[i] !== firstR ||
+        resGlass.rgba[i + 1] !== firstG ||
+        resGlass.rgba[i + 2] !== firstB
+      ) {
+        distinctPixels++;
+      }
+    }
+    expect(distinctPixels).toBeGreaterThan(100);
+
+    // Verify Liquid Glass blur produces visually distinct pixels over the striped backdrop
+    let differingPixels = 0;
+    for (let i = 0; i < resGlass.rgba.byteLength; i += 4) {
+      const dr = Math.abs(resGlass.rgba[i]! - resPlain.rgba[i]!);
+      const dg = Math.abs(resGlass.rgba[i + 1]! - resPlain.rgba[i + 1]!);
+      const db = Math.abs(resGlass.rgba[i + 2]! - resPlain.rgba[i + 2]!);
+      if (dr > 8 || dg > 8 || db > 8) {
+        differingPixels++;
+      }
+    }
+    expect(differingPixels).toBeGreaterThan(5000);
+  });
+
+  test('encodeRgbaToPng and decodePngToRgba round-trip accurately', async () => {
+    const w = 16;
+    const h = 12;
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        rgba[idx] = (x * 16) & 255;
+        rgba[idx + 1] = (y * 20) & 255;
+        rgba[idx + 2] = ((x + y) * 9) & 255;
+        rgba[idx + 3] = 255;
+      }
+    }
+
+    const png = await encodeRgbaToPng(rgba, w, h);
+    expect(png[0]).toBe(0x89);
+    expect(png[1]).toBe(0x50);
+    expect(png[2]).toBe(0x4e);
+    expect(png[3]).toBe(0x47);
+
+    const decoded = await decodePngToRgba(png);
+    expect(decoded.width).toBe(w);
+    expect(decoded.height).toBe(h);
+    expect(decoded.rgba.byteLength).toBe(rgba.byteLength);
+    expect(Buffer.compare(Buffer.from(decoded.rgba), Buffer.from(rgba))).toBe(0);
+  });
+});

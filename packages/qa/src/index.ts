@@ -29,3 +29,24 @@ export {
   type ModuleBudgetResult,
   type ByteBudgetReport,
 } from './budget';
+
+export {
+  decodePngToRgba,
+  encodeRgbaToPng,
+  discoverSimulator,
+  installApp,
+  launchApp,
+  terminateApp,
+  setStatusBarOverride,
+  clearStatusBarOverride,
+  captureSimulatorScreenshot,
+  gradeAgainstSimulator,
+  runMultiScreenOracle,
+  type SimDevice,
+  type StatusBarOverrideOptions,
+  type DecodedRgbaImage,
+  type CapturedScreenshot,
+  type GradeParams,
+  type OracleGradeReport,
+  type MultiScreenOracleReport,
+} from './simctl-oracle';

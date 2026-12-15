@@ -39,6 +39,13 @@ export interface PresentationTransform {
   opacity: number;
 }
 
+export interface LinearGradientStyle {
+  colors: string[];
+  stops?: number[];
+  start?: [number, number];
+  end?: [number, number];
+}
+
 export interface NodeStyle {
   flex?: number;
   flexDirection?: 'row' | 'column';
@@ -56,13 +63,24 @@ export interface NodeStyle {
   width?: number;
   height?: number;
   backgroundColor?: string;
+  linearGradient?: LinearGradientStyle;
   borderRadius?: number;
   borderColor?: string;
   borderWidth?: number;
+  shadowColor?: string;
+  shadowRadius?: number;
+  shadowOffsetX?: number;
+  shadowOffsetY?: number;
   color?: string;
+  fontFamily?: string;
   fontSize?: number;
   fontWeight?: string | number;
   lineHeight?: number;
+  textAlign?: 'left' | 'center' | 'right' | 'justify' | 'start' | 'end';
+  maxLines?: number;
+  ellipsis?: string;
+  svgPath?: string;
+  contentMode?: 'cover' | 'contain' | 'fill';
   overflow?: 'visible' | 'hidden' | 'scroll';
   translateX?: number;
   translateY?: number;
@@ -82,6 +100,11 @@ export interface SceneNodeInput {
   testID?: string;
   text?: string;
   placeholder?: string;
+  imagePath?: string;
+  imageBase64?: string;
+  imageBytes?: Uint8Array;
+  contentMode?: 'cover' | 'contain' | 'fill';
+  svgPath?: string;
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
@@ -102,11 +125,28 @@ export interface LayoutNode extends Omit<SceneNodeInput, 'children'> {
   children: LayoutNode[];
 }
 
+export interface TextLineMetric {
+  startIndex: number;
+  endIndex: number;
+  width: number;
+  height: number;
+  baseline: number;
+  left: number;
+  lineNumber: number;
+}
+
 export interface TextMetrics {
   width: number;
   height: number;
   lines: string[];
+  lineMetrics?: TextLineMetric[];
 }
+
+export type TextMeasurer = (
+  text: string | undefined | null,
+  style: NodeStyle,
+  maxWidth: number
+) => TextMetrics | null;
 
 export type DamageReason =
   | 'added'
@@ -146,15 +186,39 @@ export function stepSpring(
   return nativeStepSpring(state, target, dtSec, config);
 }
 
+let activeTextMeasurer: TextMeasurer | null = null;
+
+/**
+ * Installs an optional custom text measurer (e.g. real Skia ParagraphBuilder)
+ * used by `measureText` and `computeLayout`. Pass `null` to restore the default heuristic.
+ */
+export function setTextMeasurer(measurer: TextMeasurer | null): void {
+  activeTextMeasurer = measurer;
+}
+
+/**
+ * Returns the currently installed custom text measurer, or `null` if using the default heuristic.
+ */
+export function getTextMeasurer(): TextMeasurer | null {
+  return activeTextMeasurer;
+}
+
 /**
  * Estimates single-line or multi-line text metrics deterministically
- * (mimicking platform text measurement including empty-string line height).
+ * (or delegates to the installed Skia text measurer when enabled).
  */
 export function measureText(
   text: string | undefined | null,
   style: NodeStyle = {},
   maxWidth = Infinity
 ): TextMetrics {
+  if (activeTextMeasurer) {
+    const measured = activeTextMeasurer(text, style, maxWidth);
+    if (measured) {
+      return measured;
+    }
+  }
+
   const fontSize = style.fontSize ?? 16;
   const lineHeight = style.lineHeight ?? Math.round(fontSize * 1.35);
   const hasText = Boolean(text && text.length > 0);

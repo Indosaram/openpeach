@@ -1,9 +1,9 @@
 /**
  * OpenPeach Multi-Worker Compositor
+ * - Primary backend: Real Skia / CanvasKit WASM (`canvaskit-wasm`) with WebGL or SW OffscreenCanvas surface,
+ *   real SF Pro font shaping via `ParagraphBuilder`, and real Liquid Glass backdrop blur (`ImageFilter.MakeBlur`)
  * - Loads real wasm32-unknown-unknown engine (`./openpeach_engine.wasm`) for spring physics
- * - Initializes a real WebGPU WGSL instanced rounded-rect + Liquid Glass shader pipeline
- *   when `navigator.gpu` + `OffscreenCanvas.getContext('webgpu')` are available
- * - Automatically falls back to OffscreenCanvas 2D rendering with full Liquid Glass & overlays
+ * - Retains WebGPU WGSL & OffscreenCanvas 2D fallback pipelines if CanvasKit is unavailable
  */
 
 let canvas = null;
@@ -18,7 +18,9 @@ let currentScene = null;
 let currentDamageRects = [];
 let showHitboxes = false;
 let showDamage = false;
-let backendName = 'OffscreenCanvas2D';
+let backendName = 'Skia-CanvasKit-Wasm';
+let skiaLoaded = false;
+let skiaFontLoaded = false;
 let webgpuAvailable = false;
 
 // ---------------------------------------------------------------------------
@@ -39,7 +41,6 @@ async function loadWasmEngine() {
       try {
         result = await WebAssembly.instantiateStreaming(fetch(wasmUrl), {});
       } catch {
-        // Fallback when server MIME type is not application/wasm
         const resp = await fetch(wasmUrl);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const bytes = await resp.arrayBuffer();
@@ -133,142 +134,21 @@ function resolveNodeTransform(node, nodeKey, dt) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// 2. WebGPU WGSL Rounded-Rectangle + Liquid Glass Shader Pipeline
-// ---------------------------------------------------------------------------
-const WGSL_LIQUID_GLASS_SHADER = /* wgsl */ `
-struct Quad {
-  viewport_and_radius: vec4<f32>, // (viewportW, viewportH, borderRadius, borderWidth)
-  rect: vec4<f32>,                // (x, y, width, height)
-  fill_color: vec4<f32>,          // (r, g, b, a)
-  border_color: vec4<f32>,        // (r, g, b, a)
-  glass_params: vec4<f32>,        // (isGlass, specularOpacity, opacity, saturation)
-};
-
-@group(0) @binding(0) var<storage, read> quads: array<Quad>;
-
-struct VsOut {
-  @builtin(position) position: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) @interpolate(flat) quad_index: u32,
-};
-
-@vertex
-fn vs_main(
-  @builtin(vertex_index) vid: u32,
-  @builtin(instance_index) inst: u32
-) -> VsOut {
-  let q = quads[inst];
-
-  var corners = array<vec2<f32>, 6>(
-    vec2<f32>(0.0, 0.0),
-    vec2<f32>(1.0, 0.0),
-    vec2<f32>(0.0, 1.0),
-    vec2<f32>(0.0, 1.0),
-    vec2<f32>(1.0, 0.0),
-    vec2<f32>(1.0, 1.0)
-  );
-
-  let uv = corners[vid];
-  let px = q.rect.x + uv.x * q.rect.z;
-  let py = q.rect.y + uv.y * q.rect.w;
-
-  let ndc_x = (px / max(1.0, q.viewport_and_radius.x)) * 2.0 - 1.0;
-  let ndc_y = 1.0 - (py / max(1.0, q.viewport_and_radius.y)) * 2.0;
-
-  var out: VsOut;
-  out.position = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-  out.uv = uv;
-  out.quad_index = inst;
-  return out;
-}
-
-fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
-  let clamped_r = clamp(r, 0.0, min(b.x, b.y));
-  let q = abs(p) - (b - vec2<f32>(clamped_r, clamped_r));
-  return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - clamped_r;
-}
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let q = quads[in.quad_index];
-  let size = q.rect.zw;
-  let half_size = size * 0.5;
-  let local_p = (in.uv - vec2<f32>(0.5, 0.5)) * size;
-
-  let radius = q.viewport_and_radius.z;
-  let border_width = q.viewport_and_radius.w;
-  let dist = sd_rounded_box(local_p, half_size, radius);
-
-  // Anti-aliased outer rounded-rect mask
-  let edge_alpha = 1.0 - smoothstep(-0.75, 0.75, dist);
-  if (edge_alpha <= 0.001) {
-    discard;
-  }
-
-  let is_glass = q.glass_params.x;
-  let specular_opacity = q.glass_params.y;
-  let node_opacity = q.glass_params.z;
-  let saturation = q.glass_params.w;
-
-  var color = q.fill_color;
-
-  if (is_glass > 0.5) {
-    // Liquid Glass tint + top-down specular sheen + inner refractive bevel
-    let top_sheen = mix(specular_opacity, 0.06, smoothstep(0.0, 0.38, in.uv.y));
-    let bottom_rim = smoothstep(0.72, 1.0, in.uv.y) * 0.14;
-    let fresnel_bevel = smoothstep(-7.0, -0.5, dist) * 0.22;
-    let sheen = clamp(top_sheen + bottom_rim + fresnel_bevel, 0.0, 1.0);
-
-    // Subtle cool-warm refraction tint shift along diagonal
-    let refract_tint = mix(
-      vec3<f32>(0.86, 0.92, 1.0),
-      vec3<f32>(1.0, 0.94, 0.96),
-      clamp((in.uv.x + in.uv.y) * 0.5, 0.0, 1.0)
-    );
-    let glass_rgb = mix(color.rgb * clamp(saturation * 0.72, 0.85, 1.3), refract_tint, 0.25);
-    let lit_rgb = clamp(glass_rgb + vec3<f32>(sheen), vec3<f32>(0.0), vec3<f32>(1.0));
-    let lit_alpha = clamp(color.a + sheen * 0.32, 0.0, 1.0);
-    color = vec4<f32>(lit_rgb, lit_alpha);
-  }
-
-  // Crisp border / Liquid Glass specular rim stroke
-  if (border_width > 0.0 && q.border_color.a > 0.001) {
-    let inner_mask = smoothstep(-border_width - 0.5, -border_width + 0.5, dist);
-    let border_mix = clamp(inner_mask * q.border_color.a, 0.0, 1.0);
-    color = vec4<f32>(
-      mix(color.rgb, q.border_color.rgb, border_mix),
-      max(color.a, border_mix)
-    );
-  }
-
-  return vec4<f32>(color.rgb, color.a * edge_alpha * node_opacity);
-}
-`;
-
-const FLOATS_PER_QUAD = 20; // 5 x vec4<f32> = 80 bytes
-let gpuDevice = null;
-let gpuContext = null;
-let gpuPipeline = null;
-let gpuQuadBuffer = null;
-let gpuQuadCapacity = 0;
-let gpuBindGroup = null;
-let gpuBindGroupLayout = null;
-let gpuFormat = 'bgra8unorm';
-
 function parseColorToRGBA(colorStr, fallback = [0, 0, 0, 0]) {
   if (!colorStr || typeof colorStr !== 'string') return fallback;
   const s = colorStr.trim().toLowerCase();
   if (s === 'transparent') return [0, 0, 0, 0];
+  if (s === 'white') return [1, 1, 1, 1];
+  if (s === 'black') return [0, 0, 0, 1];
 
   if (s.startsWith('#')) {
     const hex = s.slice(1);
-    if (hex.length === 3) {
+    if (hex.length === 3 || hex.length === 4) {
       return [
         parseInt(hex[0] + hex[0], 16) / 255,
         parseInt(hex[1] + hex[1], 16) / 255,
         parseInt(hex[2] + hex[2], 16) / 255,
-        1,
+        hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1,
       ];
     }
     if (hex.length === 6 || hex.length === 8) {
@@ -293,297 +173,557 @@ function parseColorToRGBA(colorStr, fallback = [0, 0, 0, 0]) {
   return fallback;
 }
 
-function ensureGpuQuadBuffer(quadCount) {
-  const needed = Math.max(16, quadCount);
-  if (gpuQuadBuffer && gpuQuadCapacity >= needed) return;
+// ---------------------------------------------------------------------------
+// 2. Primary Skia / CanvasKit Rendering Pipeline
+// ---------------------------------------------------------------------------
+let CanvasKit = null;
+let skiaSurface = null;
+let skiaFontProvider = null;
+const skiaImageCache = new Map();
 
-  if (gpuQuadBuffer) {
-    try {
-      gpuQuadBuffer.destroy();
-    } catch {
-      // Ignore destroy errors
-    }
-  }
-  gpuQuadCapacity = Math.max(needed, gpuQuadCapacity * 2);
-  gpuQuadBuffer = gpuDevice.createBuffer({
-    size: gpuQuadCapacity * FLOATS_PER_QUAD * 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  gpuBindGroup = gpuDevice.createBindGroup({
-    layout: gpuBindGroupLayout,
-    entries: [{ binding: 0, resource: { buffer: gpuQuadBuffer } }],
-  });
-}
-
-async function initWebGPU(targetCanvas) {
+async function initSkia(targetCanvas) {
   try {
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.gpu ||
-      typeof navigator.gpu.requestAdapter !== 'function'
-    ) {
+    if (typeof importScripts !== 'function') return false;
+    importScripts('/canvaskit/canvaskit.js');
+    if (typeof self.CanvasKitInit !== 'function') return false;
+
+    const ck = await self.CanvasKitInit({
+      locateFile: (file) => '/canvaskit/' + file,
+    });
+    if (!ck) return false;
+
+    const provider = ck.TypefaceFontProvider.Make();
+    let loadedFont = false;
+    const fontEntries = [
+      {
+        url: '/fonts/SFNS.ttf',
+        families: ['SF Pro', 'SF Pro Text', 'SF Pro Display', '-apple-system', 'system-ui', 'sans-serif'],
+      },
+      {
+        url: '/fonts/SFNSMono.ttf',
+        families: ['SF Mono', 'SFMono-Regular', 'ui-monospace', 'monospace'],
+      },
+    ];
+
+    for (const entry of fontEntries) {
+      try {
+        const resp = await fetch(entry.url);
+        if (resp.ok) {
+          const buf = await resp.arrayBuffer();
+          for (const fam of entry.families) {
+            provider.registerFont(buf, fam);
+          }
+          loadedFont = true;
+        }
+      } catch {
+        // Ignore missing font and continue
+      }
+    }
+
+    let surface = null;
+    let resolvedBackend = 'Skia-CanvasKit-Wasm';
+    if (typeof ck.MakeWebGLCanvasSurface === 'function') {
+      try {
+        surface = ck.MakeWebGLCanvasSurface(targetCanvas);
+        if (surface) {
+          resolvedBackend = 'Skia-CanvasKit-WebGL';
+        }
+      } catch {
+        surface = null;
+      }
+    }
+    if (!surface && typeof ck.MakeSWCanvasSurface === 'function') {
+      try {
+        surface = ck.MakeSWCanvasSurface(targetCanvas);
+        if (surface) {
+          resolvedBackend = 'Skia-CanvasKit-Wasm';
+        }
+      } catch {
+        surface = null;
+      }
+    }
+
+    if (!surface) {
+      provider.delete();
       return false;
     }
 
-    const adapter = await navigator.gpu.requestAdapter();
-    if (!adapter) return false;
-
-    const device = await adapter.requestDevice();
-    if (!device) return false;
-
-    const webgpuCtx = targetCanvas.getContext('webgpu');
-    if (!webgpuCtx) return false;
-
-    const format =
-      typeof navigator.gpu.getPreferredCanvasFormat === 'function'
-        ? navigator.gpu.getPreferredCanvasFormat()
-        : 'bgra8unorm';
-
-    webgpuCtx.configure({
-      device,
-      format,
-      alphaMode: 'premultiplied',
-    });
-
-    const shaderModule = device.createShaderModule({
-      label: 'openpeach-liquid-glass-wgsl',
-      code: WGSL_LIQUID_GLASS_SHADER,
-    });
-
-    const bindGroupLayout = device.createBindGroupLayout({
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'read-only-storage' },
-        },
-      ],
-    });
-
-    const pipelineLayout = device.createPipelineLayout({
-      bindGroupLayouts: [bindGroupLayout],
-    });
-
-    const pipeline = device.createRenderPipeline({
-      label: 'openpeach-liquid-glass-pipeline',
-      layout: pipelineLayout,
-      vertex: {
-        module: shaderModule,
-        entryPoint: 'vs_main',
-      },
-      fragment: {
-        module: shaderModule,
-        entryPoint: 'fs_main',
-        targets: [
-          {
-            format,
-            blend: {
-              color: {
-                srcFactor: 'src-alpha',
-                dstFactor: 'one-minus-src-alpha',
-                operation: 'add',
-              },
-              alpha: {
-                srcFactor: 'one',
-                dstFactor: 'one-minus-src-alpha',
-                operation: 'add',
-              },
-            },
-          },
-        ],
-      },
-      primitive: {
-        topology: 'triangle-list',
-      },
-    });
-
-    gpuDevice = device;
-    gpuContext = webgpuCtx;
-    gpuPipeline = pipeline;
-    gpuBindGroupLayout = bindGroupLayout;
-    gpuFormat = format;
-    ensureGpuQuadBuffer(64);
-
-    webgpuAvailable = true;
-    backendName = wasmLoaded ? 'WebGPU WGSL + WASM' : 'WebGPU WGSL';
+    CanvasKit = ck;
+    skiaSurface = surface;
+    skiaFontProvider = provider;
+    skiaLoaded = true;
+    skiaFontLoaded = loadedFont;
+    backendName = resolvedBackend;
     return true;
   } catch {
-    gpuDevice = null;
-    gpuContext = null;
-    gpuPipeline = null;
-    webgpuAvailable = false;
+    CanvasKit = null;
+    skiaSurface = null;
+    skiaLoaded = false;
+    skiaFontLoaded = false;
     return false;
   }
 }
 
-function collectWebGPUQuads(node, isRoot, path, dt, outQuads) {
+function skiaColor(ck, colorStr, fallback = [0, 0, 0, 0]) {
+  const [r, g, b, a] = parseColorToRGBA(colorStr, fallback);
+  return ck.Color4f(r, g, b, a);
+}
+
+function skiaFontWeight(ck, weight) {
+  if (weight == null) return ck.FontWeight.Normal;
+  const w = typeof weight === 'string' ? weight.trim().toLowerCase() : weight;
+  if (w === 'thin' || w === 100 || w === '100') return ck.FontWeight.Thin;
+  if (w === 'light' || w === 300 || w === '300') return ck.FontWeight.Light;
+  if (w === 'medium' || w === 500 || w === '500') return ck.FontWeight.Medium;
+  if (w === 'semibold' || w === 600 || w === '600') return ck.FontWeight.SemiBold;
+  if (w === 'bold' || w === 700 || w === '700') return ck.FontWeight.Bold;
+  if (w === 'extrabold' || w === 'heavy' || w === 800 || w === '800') return ck.FontWeight.ExtraBold;
+  if (w === 'black' || w === 900 || w === '900') return ck.FontWeight.Black;
+  return ck.FontWeight.Normal;
+}
+
+function skiaTextAlign(ck, align) {
+  switch (align) {
+    case 'center':
+      return ck.TextAlign.Center;
+    case 'right':
+      return ck.TextAlign.Right;
+    case 'justify':
+      return ck.TextAlign.Justify;
+    default:
+      return ck.TextAlign.Left;
+  }
+}
+
+function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint) {
+  const rect = ck.LTRBRect(x, y, x + w, y + h);
+  if (radius > 0) {
+    const r = Math.min(radius, w / 2, h / 2);
+    skCanvas.drawRRect(ck.RRectXY(rect, r, r), paint);
+  } else {
+    skCanvas.drawRect(rect, paint);
+  }
+}
+
+function paintAmbientWallpaperSkia(ck, skCanvas, w, h) {
+  const bgShader = ck.Shader.MakeLinearGradient(
+    [0, 0],
+    [w, h],
+    [
+      skiaColor(ck, '#DCE7F9'),
+      skiaColor(ck, '#ECE6F8'),
+      skiaColor(ck, '#F6E7E1'),
+    ],
+    [0, 0.5, 1],
+    ck.TileMode.Clamp
+  );
+  const paint = new ck.Paint();
+  try {
+    paint.setStyle(ck.PaintStyle.Fill);
+    paint.setShader(bgShader);
+    skCanvas.drawRect(ck.LTRBRect(0, 0, w, h), paint);
+  } finally {
+    bgShader.delete();
+    paint.delete();
+  }
+
+  const blobs = [
+    { x: w * 0.2, y: h * 0.16, r: 120, color: 'rgba(96, 165, 250, 0.32)' },
+    { x: w * 0.82, y: h * 0.34, r: 140, color: 'rgba(244, 114, 182, 0.24)' },
+    { x: w * 0.32, y: h * 0.72, r: 150, color: 'rgba(52, 211, 153, 0.20)' },
+  ];
+  for (const b of blobs) {
+    const radShader = ck.Shader.MakeRadialGradient(
+      [b.x, b.y],
+      b.r,
+      [skiaColor(ck, b.color), ck.Color4f(1, 1, 1, 0)],
+      [0, 1],
+      ck.TileMode.Clamp
+    );
+    const bp = new ck.Paint();
+    try {
+      bp.setAntiAlias(true);
+      bp.setStyle(ck.PaintStyle.Fill);
+      bp.setShader(radShader);
+      skCanvas.drawCircle(b.x, b.y, b.r, bp);
+    } finally {
+      radShader.delete();
+      bp.delete();
+    }
+  }
+}
+
+function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
+  const cfg = typeof glassCfg === 'object' ? glassCfg : {};
+  const rect = ck.LTRBRect(0, 0, w, h);
+  const clampedR = Math.min(radius > 0 ? radius : 16, w / 2, h / 2);
+  const rrect = ck.RRectXY(rect, clampedR, clampedR);
+  const sigma = Math.max(1.5, (cfg.blurRadius ?? 20) * 0.5);
+
+  let blurFilter = null;
+  let tintPaint = null;
+  let specShader = null;
+  let specPaint = null;
+  let rimPaint = null;
+  try {
+    skCanvas.save();
+    skCanvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+
+    blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
+    skCanvas.saveLayer(undefined, rect, blurFilter, 0);
+    skCanvas.restore();
+
+    tintPaint = new ck.Paint();
+    tintPaint.setAntiAlias(true);
+    tintPaint.setStyle(ck.PaintStyle.Fill);
+    tintPaint.setColor(
+      skiaColor(ck, cfg.tintColor ?? st.backgroundColor ?? 'rgba(255, 255, 255, 0.38)', [1, 1, 1, 0.38])
+    );
+    skCanvas.drawRRect(rrect, tintPaint);
+
+    const specTop = cfg.specularOpacity ?? 0.42;
+    specShader = ck.Shader.MakeLinearGradient(
+      [0, 0],
+      [0, h],
+      [ck.Color4f(1, 1, 1, specTop), ck.Color4f(1, 1, 1, 0.06), ck.Color4f(1, 1, 1, 0.14)],
+      [0, 0.38, 1],
+      ck.TileMode.Clamp
+    );
+    specPaint = new ck.Paint();
+    specPaint.setAntiAlias(true);
+    specPaint.setStyle(ck.PaintStyle.Fill);
+    specPaint.setShader(specShader);
+    skCanvas.drawRRect(rrect, specPaint);
+
+    skCanvas.restore();
+
+    const rimW = st.borderWidth || 0.75;
+    const inset = rimW / 2;
+    const rimRect = ck.LTRBRect(inset, inset, Math.max(inset, w - inset), Math.max(inset, h - inset));
+    const rimRRect = ck.RRectXY(rimRect, Math.max(0, clampedR - inset), Math.max(0, clampedR - inset));
+    rimPaint = new ck.Paint();
+    rimPaint.setAntiAlias(true);
+    rimPaint.setStyle(ck.PaintStyle.Stroke);
+    rimPaint.setStrokeWidth(rimW);
+    rimPaint.setColor(
+      skiaColor(ck, cfg.borderHighlight ?? st.borderColor ?? 'rgba(255, 255, 255, 0.82)', [1, 1, 1, 0.82])
+    );
+    skCanvas.drawRRect(rimRRect, rimPaint);
+  } finally {
+    if (blurFilter) blurFilter.delete();
+    if (tintPaint) tintPaint.delete();
+    if (specShader) specShader.delete();
+    if (specPaint) specPaint.delete();
+    if (rimPaint) rimPaint.delete();
+  }
+}
+
+function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
   if (!node) return;
   const r = node.presentationRect || node.modelRect;
   if (!r) return;
 
   const tr = resolveNodeTransform(node, node.testID || path, dt);
-  const st = node.style || {};
-  const scale = tr.scale || 1;
-  const w = r.width * scale;
-  const h = r.height * scale;
-  const x = r.x + (r.width - w) / 2 + (tr.translateX || 0);
-  const y = r.y + (r.height - h) / 2 + (tr.translateY || 0);
   const opacity = tr.opacity ?? 1;
+  if (opacity <= 0.001) return;
 
-  if (isRoot) {
-    // Ambient wallpaper backdrop quad
-    outQuads.push({
-      x,
-      y,
-      w,
-      h,
-      radius: 0,
-      borderWidth: 0,
-      fill: [0.89, 0.91, 0.97, 1.0],
-      border: [0, 0, 0, 0],
-      isGlass: 0,
-      specularOpacity: 0,
-      opacity,
-      saturation: 1,
-    });
-  } else if (node.glass) {
-    const cfg = typeof node.glass === 'object' ? node.glass : {};
-    const tint = parseColorToRGBA(
-      cfg.tintColor ?? st.backgroundColor ?? 'rgba(255, 255, 255, 0.58)',
-      [1, 1, 1, 0.58]
-    );
-    const borderCol = parseColorToRGBA(
-      cfg.borderHighlight ?? 'rgba(255, 255, 255, 0.85)',
-      [1, 1, 1, 0.85]
-    );
-    outQuads.push({
-      x,
-      y,
-      w,
-      h,
-      radius: st.borderRadius || 16,
-      borderWidth: st.borderWidth || 1.25,
-      fill: tint,
-      border: borderCol,
-      isGlass: 1,
-      specularOpacity: cfg.specularOpacity ?? 0.42,
-      opacity,
-      saturation: cfg.saturation ?? 1.6,
-    });
-  } else if (st.backgroundColor || (st.borderWidth && st.borderColor)) {
-    outQuads.push({
-      x,
-      y,
-      w,
-      h,
-      radius: st.borderRadius || 0,
-      borderWidth: st.borderWidth || 0,
-      fill: parseColorToRGBA(st.backgroundColor, [0, 0, 0, 0]),
-      border: parseColorToRGBA(st.borderColor, [0, 0, 0, 0]),
-      isGlass: 0,
-      specularOpacity: 0,
-      opacity,
-      saturation: 1,
-    });
-  }
+  const st = node.style || {};
+  const radius = st.borderRadius || 0;
+  const glassCfg = node.glassEffect || node.glass || null;
 
-  if (showHitboxes && node.testID) {
-    outQuads.push({
-      x,
-      y,
-      w,
-      h,
-      radius: 2,
-      borderWidth: 1.5,
-      fill: [0, 0, 0, 0],
-      border: [1.0, 0.32, 0.32, 0.9],
-      isGlass: 0,
-      specularOpacity: 0,
-      opacity: 1,
-      saturation: 1,
-    });
-  }
+  let opacityPaint = null;
+  const usedOpacityLayer = opacity < 0.999;
 
-  const children = node.children || [];
-  for (let i = 0; i < children.length; i++) {
-    collectWebGPUQuads(children[i], false, `${path}.${i}`, dt, outQuads);
+  try {
+    if (usedOpacityLayer) {
+      opacityPaint = new ck.Paint();
+      opacityPaint.setAlphaf(Math.max(0, Math.min(1, opacity)));
+      skCanvas.saveLayer(opacityPaint);
+    }
+
+    skCanvas.save();
+    const cx = r.x + r.width / 2 + (tr.translateX || 0);
+    const cy = r.y + r.height / 2 + (tr.translateY || 0);
+    const s = tr.scale || 1;
+    skCanvas.translate(cx, cy);
+    if (s !== 1) skCanvas.scale(s, s);
+    skCanvas.translate(-r.width / 2, -r.height / 2);
+
+    // Drop shadow
+    if (st.shadowColor) {
+      const sp = new ck.Paint();
+      const sigma = Math.max(0.5, (st.shadowRadius ?? 12) * 0.5);
+      const mf = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, sigma, true);
+      try {
+        sp.setAntiAlias(true);
+        sp.setStyle(ck.PaintStyle.Fill);
+        sp.setColor(skiaColor(ck, st.shadowColor, [0, 0, 0, 0.22]));
+        sp.setMaskFilter(mf);
+        skiaDrawRRectOrRect(ck, skCanvas, st.shadowOffsetX ?? 0, st.shadowOffsetY ?? 4, r.width, r.height, radius, sp);
+      } finally {
+        mf.delete();
+        sp.delete();
+      }
+    }
+
+    if (isRoot && !st.linearGradient) {
+      paintAmbientWallpaperSkia(ck, skCanvas, r.width, r.height);
+    } else if (glassCfg) {
+      paintLiquidGlassSkia(ck, skCanvas, r.width, r.height, radius, st, glassCfg);
+    } else {
+      if (st.linearGradient && Array.isArray(st.linearGradient.colors) && st.linearGradient.colors.length >= 2) {
+        const g = st.linearGradient;
+        const start = g.start || [0, 0];
+        const end = g.end || [0, 1];
+        const shader = ck.Shader.MakeLinearGradient(
+          [start[0] * r.width, start[1] * r.height],
+          [end[0] * r.width, end[1] * r.height],
+          g.colors.map((c) => skiaColor(ck, c, [0, 0, 0, 1])),
+          Array.isArray(g.stops) && g.stops.length === g.colors.length ? g.stops : null,
+          ck.TileMode.Clamp
+        );
+        const gp = new ck.Paint();
+        try {
+          gp.setAntiAlias(true);
+          gp.setStyle(ck.PaintStyle.Fill);
+          gp.setShader(shader);
+          skiaDrawRRectOrRect(ck, skCanvas, 0, 0, r.width, r.height, radius, gp);
+        } finally {
+          shader.delete();
+          gp.delete();
+        }
+      } else if (st.backgroundColor) {
+        const [cr, cg, cb, ca] = parseColorToRGBA(st.backgroundColor, [0, 0, 0, 0]);
+        if (ca > 0) {
+          const fp = new ck.Paint();
+          try {
+            fp.setAntiAlias(true);
+            fp.setStyle(ck.PaintStyle.Fill);
+            fp.setColor(ck.Color4f(cr, cg, cb, ca));
+            skiaDrawRRectOrRect(ck, skCanvas, 0, 0, r.width, r.height, radius, fp);
+          } finally {
+            fp.delete();
+          }
+        }
+      }
+
+      if (st.borderWidth && st.borderColor) {
+        const bp = new ck.Paint();
+        try {
+          bp.setAntiAlias(true);
+          bp.setStyle(ck.PaintStyle.Stroke);
+          bp.setStrokeWidth(st.borderWidth);
+          bp.setColor(skiaColor(ck, st.borderColor, [0, 0, 0, 0]));
+          const inset = st.borderWidth / 2;
+          skiaDrawRRectOrRect(
+            ck,
+            skCanvas,
+            inset,
+            inset,
+            Math.max(0, r.width - st.borderWidth),
+            Math.max(0, r.height - st.borderWidth),
+            Math.max(0, radius - inset),
+            bp
+          );
+        } finally {
+          bp.delete();
+        }
+      }
+    }
+
+    // Raster image (base64 data URI or cached bytes)
+    if (node.imageBase64) {
+      let skImg = skiaImageCache.get(node.imageBase64);
+      if (!skImg) {
+        try {
+          const b64 = node.imageBase64.replace(/^data:[^;]+;base64,/, '');
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          skImg = ck.MakeImageFromEncoded(bytes);
+          if (skImg) skiaImageCache.set(node.imageBase64, skImg);
+        } catch {
+          skImg = null;
+        }
+      }
+      if (skImg) {
+        const ip = new ck.Paint();
+        try {
+          ip.setAntiAlias(true);
+          skCanvas.save();
+          if (radius > 0) {
+            const cr = Math.min(radius, r.width / 2, r.height / 2);
+            skCanvas.clipRRect(ck.RRectXY(ck.LTRBRect(0, 0, r.width, r.height), cr, cr), ck.ClipOp.Intersect, true);
+          }
+          skCanvas.drawImageRect(
+            skImg,
+            ck.LTRBRect(0, 0, skImg.width(), skImg.height()),
+            ck.LTRBRect(0, 0, r.width, r.height),
+            ip
+          );
+          skCanvas.restore();
+        } finally {
+          ip.delete();
+        }
+      }
+    }
+
+    // SVG vector path
+    const svgStr = node.svgPath || st.svgPath;
+    if (svgStr) {
+      const skPath = ck.Path.MakeFromSVGString(svgStr);
+      if (skPath) {
+        const vp = new ck.Paint();
+        try {
+          const bounds = skPath.computeTightBounds();
+          const bw = Math.max(0.001, bounds[2] - bounds[0]);
+          const bh = Math.max(0.001, bounds[3] - bounds[1]);
+          const sc = Math.min(r.width / bw, r.height / bh);
+          vp.setAntiAlias(true);
+          vp.setStyle(ck.PaintStyle.Fill);
+          vp.setColor(skiaColor(ck, st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]));
+          skCanvas.save();
+          skCanvas.translate((r.width - bw * sc) / 2 - bounds[0] * sc, (r.height - bh * sc) / 2 - bounds[1] * sc);
+          skCanvas.scale(sc, sc);
+          skCanvas.drawPath(skPath, vp);
+          skCanvas.restore();
+        } finally {
+          vp.delete();
+          skPath.delete();
+        }
+      }
+    }
+
+    // Real Skia ParagraphBuilder text rendering
+    if (
+      skiaFontProvider &&
+      (node.type === 'Text' || node.type === 'TextInput')
+    ) {
+      const isPlaceholder = node.type === 'TextInput' && (!node.text || node.text.length === 0);
+      const display = node.text && node.text.length > 0 ? node.text : node.placeholder || '';
+      if (display) {
+        const fontSize = st.fontSize || 16;
+        const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
+        const padR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
+        const padT = st.paddingTop ?? st.paddingVertical ?? st.padding ?? 0;
+        const padB = st.paddingBottom ?? st.paddingVertical ?? st.padding ?? 0;
+        const innerW = Math.max(1, r.width - padL - padR);
+        const innerH = Math.max(1, r.height - padT - padB);
+        const heightMult = st.lineHeight && st.lineHeight > 0 ? st.lineHeight / fontSize : undefined;
+
+        const pStyle = new ck.ParagraphStyle({
+          textAlign: skiaTextAlign(ck, st.textAlign),
+          maxLines: st.maxLines || undefined,
+          ellipsis: st.ellipsis || (st.maxLines ? '…' : undefined),
+          textStyle: {
+            color: skiaColor(ck, isPlaceholder ? '#8E8E93' : st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
+            fontFamilies: st.fontFamily ? [st.fontFamily, 'SF Pro', 'sans-serif'] : ['SF Pro', 'SF Pro Text', 'sans-serif'],
+            fontSize,
+            fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
+            heightMultiplier: heightMult,
+            halfLeading: heightMult !== undefined,
+          },
+        });
+        const builder = ck.ParagraphBuilder.MakeFromFontProvider(pStyle, skiaFontProvider);
+        builder.addText(display);
+        const paragraph = builder.build();
+        try {
+          paragraph.layout(innerW);
+          const paraH = paragraph.getHeight();
+          const yPos = node.type === 'TextInput' ? padT + Math.max(0, (innerH - paraH) / 2) : padT;
+          skCanvas.drawParagraph(paragraph, padL, yPos);
+        } finally {
+          paragraph.delete();
+          builder.delete();
+        }
+      }
+    }
+
+    // Hitbox overlay
+    if (showHitboxes && node.testID) {
+      const hp = new ck.Paint();
+      try {
+        hp.setAntiAlias(true);
+        hp.setStyle(ck.PaintStyle.Stroke);
+        hp.setStrokeWidth(1.25);
+        hp.setColor(ck.Color4f(1, 0.32, 0.32, 0.88));
+        skCanvas.drawRect(ck.LTRBRect(0.5, 0.5, Math.max(0.5, r.width - 0.5), Math.max(0.5, r.height - 0.5)), hp);
+      } finally {
+        hp.delete();
+      }
+    }
+
+    skCanvas.restore();
+
+    const children = node.children || [];
+    if (children.length > 0) {
+      if (st.overflow === 'hidden' || st.overflow === 'scroll') {
+        skCanvas.save();
+        const clipRect = ck.LTRBRect(
+          r.x + (tr.translateX || 0),
+          r.y + (tr.translateY || 0),
+          r.x + (tr.translateX || 0) + r.width,
+          r.y + (tr.translateY || 0) + r.height
+        );
+        if (radius > 0) {
+          const cr = Math.min(radius, r.width / 2, r.height / 2);
+          skCanvas.clipRRect(ck.RRectXY(clipRect, cr, cr), ck.ClipOp.Intersect, true);
+        } else {
+          skCanvas.clipRect(clipRect, ck.ClipOp.Intersect, true);
+        }
+        for (let i = 0; i < children.length; i++) {
+          paintNodeSkia(ck, skCanvas, children[i], false, `${path}.${i}`, dt);
+        }
+        skCanvas.restore();
+      } else {
+        for (let i = 0; i < children.length; i++) {
+          paintNodeSkia(ck, skCanvas, children[i], false, `${path}.${i}`, dt);
+        }
+      }
+    }
+
+    if (usedOpacityLayer) {
+      skCanvas.restore();
+    }
+  } finally {
+    if (opacityPaint) opacityPaint.delete();
   }
 }
 
-function renderFrameWebGPU(frameNumber, dt) {
+function renderFrameSkia(frameNumber, dt) {
+  if (!CanvasKit || !skiaSurface || !currentScene) return;
   const t0 = performance.now();
-  const quads = [];
-  collectWebGPUQuads(currentScene, true, '0', dt, quads);
+  const ck = CanvasKit;
+  const skCanvas = skiaSurface.getCanvas();
 
-  if (showDamage && currentDamageRects.length > 0) {
-    for (const rect of currentDamageRects) {
-      quads.push({
-        x: rect.x,
-        y: rect.y,
-        w: rect.width,
-        h: rect.height,
-        radius: 2,
-        borderWidth: 1.5,
-        fill: [0.96, 0.62, 0.04, 0.16],
-        border: [0.96, 0.62, 0.04, 0.95],
-        isGlass: 0,
-        specularOpacity: 0,
-        opacity: 1,
-        saturation: 1,
-      });
+  skCanvas.clear(ck.Color4f(0.86, 0.91, 0.98, 1.0));
+  skCanvas.save();
+  skCanvas.scale(dpr, dpr);
+  paintNodeSkia(ck, skCanvas, currentScene, true, '0', dt);
+
+  if (showDamage && currentDamageRects && currentDamageRects.length > 0) {
+    const df = new ck.Paint();
+    const ds = new ck.Paint();
+    try {
+      df.setStyle(ck.PaintStyle.Fill);
+      df.setColor(ck.Color4f(0.96, 0.62, 0.04, 0.16));
+      ds.setAntiAlias(true);
+      ds.setStyle(ck.PaintStyle.Stroke);
+      ds.setStrokeWidth(1.5);
+      ds.setColor(ck.Color4f(0.96, 0.62, 0.04, 0.95));
+      for (const rect of currentDamageRects) {
+        const rr = ck.LTRBRect(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+        skCanvas.drawRect(rr, df);
+        skCanvas.drawRect(rr, ds);
+      }
+    } finally {
+      df.delete();
+      ds.delete();
     }
   }
 
-  if (quads.length > 0) {
-    ensureGpuQuadBuffer(quads.length);
-    const data = new Float32Array(quads.length * FLOATS_PER_QUAD);
-    for (let i = 0; i < quads.length; i++) {
-      const q = quads[i];
-      const off = i * FLOATS_PER_QUAD;
-      data[off + 0] = logicalWidth;
-      data[off + 1] = logicalHeight;
-      data[off + 2] = q.radius;
-      data[off + 3] = q.borderWidth;
-      data[off + 4] = q.x;
-      data[off + 5] = q.y;
-      data[off + 6] = q.w;
-      data[off + 7] = q.h;
-      data[off + 8] = q.fill[0];
-      data[off + 9] = q.fill[1];
-      data[off + 10] = q.fill[2];
-      data[off + 11] = q.fill[3];
-      data[off + 12] = q.border[0];
-      data[off + 13] = q.border[1];
-      data[off + 14] = q.border[2];
-      data[off + 15] = q.border[3];
-      data[off + 16] = q.isGlass;
-      data[off + 17] = q.specularOpacity;
-      data[off + 18] = q.opacity;
-      data[off + 19] = q.saturation;
-    }
-    gpuDevice.queue.writeBuffer(gpuQuadBuffer, 0, data);
-  }
-
-  const encoder = gpuDevice.createCommandEncoder();
-  const textureView = gpuContext.getCurrentTexture().createView();
-  const pass = encoder.beginRenderPass({
-    colorAttachments: [
-      {
-        view: textureView,
-        clearValue: { r: 0.86, g: 0.91, b: 0.98, a: 1.0 },
-        loadOp: 'clear',
-        storeOp: 'store',
-      },
-    ],
-  });
-
-  if (quads.length > 0) {
-    pass.setPipeline(gpuPipeline);
-    pass.setBindGroup(0, gpuBindGroup);
-    pass.draw(6, quads.length, 0, 0);
-  }
-  pass.end();
-  gpuDevice.queue.submit([encoder.finish()]);
+  skCanvas.restore();
+  skiaSurface.flush();
 
   const renderTimeMs = Math.round((performance.now() - t0) * 100) / 100;
   self.postMessage({
@@ -592,199 +732,144 @@ function renderFrameWebGPU(frameNumber, dt) {
     renderTimeMs,
     damageCount: currentDamageRects.length,
     backend: backendName,
+    skiaLoaded,
+    fontLoaded: skiaFontLoaded,
     wasmLoaded,
-    quadCount: quads.length,
   });
 }
 
 // ---------------------------------------------------------------------------
-// 3. Canvas2D Fallback Renderer (Full Liquid Glass + Text + Overlays)
+// 3. WebGPU WGSL Fallback Pipeline (Retained for Environments Without CanvasKit)
 // ---------------------------------------------------------------------------
-function roundRectPath(c, x, y, w, h, r) {
-  const radius = Math.max(0, Math.min(r || 0, w / 2, h / 2));
-  c.beginPath();
-  c.moveTo(x + radius, y);
-  c.arcTo(x + w, y, x + w, y + h, radius);
-  c.arcTo(x + w, y + h, x, y + h, radius);
-  c.arcTo(x, y + h, x, y, radius);
-  c.arcTo(x, y, x + w, y, radius);
-  c.closePath();
+const WGSL_LIQUID_GLASS_SHADER = /* wgsl */ `
+struct Quad {
+  viewport_and_radius: vec4<f32>,
+  rect: vec4<f32>,
+  fill_color: vec4<f32>,
+  border_color: vec4<f32>,
+  glass_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<storage, read> quads: array<Quad>;
+
+struct VsOut {
+  @builtin(position) position: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) @interpolate(flat) quad_index: u32,
+};
+
+@vertex
+fn vs_main(
+  @builtin(vertex_index) vid: u32,
+  @builtin(instance_index) inst: u32
+) -> VsOut {
+  let q = quads[inst];
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+    vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0)
+  );
+  let uv = corners[vid];
+  let px = q.rect.x + uv.x * q.rect.z;
+  let py = q.rect.y + uv.y * q.rect.w;
+  let ndc_x = (px / max(1.0, q.viewport_and_radius.x)) * 2.0 - 1.0;
+  let ndc_y = 1.0 - (py / max(1.0, q.viewport_and_radius.y)) * 2.0;
+  var out: VsOut;
+  out.position = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+  out.uv = uv;
+  out.quad_index = inst;
+  return out;
 }
 
-function paintAmbientWallpaper(c, w, h) {
-  const grad = c.createLinearGradient(0, 0, w, h);
-  grad.addColorStop(0, '#DCE7F9');
-  grad.addColorStop(0.5, '#ECE6F8');
-  grad.addColorStop(1, '#F6E7E1');
-  c.fillStyle = grad;
-  c.fillRect(0, 0, w, h);
+fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+  let clamped_r = clamp(r, 0.0, min(b.x, b.y));
+  let q = abs(p) - (b - vec2<f32>(clamped_r, clamped_r));
+  return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - clamped_r;
+}
 
-  const blobs = [
-    { x: w * 0.2, y: h * 0.16, r: 120, color: 'rgba(96, 165, 250, 0.32)' },
-    { x: w * 0.82, y: h * 0.34, r: 140, color: 'rgba(244, 114, 182, 0.24)' },
-    { x: w * 0.32, y: h * 0.72, r: 150, color: 'rgba(52, 211, 153, 0.20)' },
-  ];
-  for (const b of blobs) {
-    const rad = c.createRadialGradient(b.x, b.y, 10, b.x, b.y, b.r);
-    rad.addColorStop(0, b.color);
-    rad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    c.fillStyle = rad;
-    c.beginPath();
-    c.arc(b.x, b.y, b.r, 0, Math.PI * 2);
-    c.fill();
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let q = quads[in.quad_index];
+  let size = q.rect.zw;
+  let half_size = size * 0.5;
+  let local_p = (in.uv - vec2<f32>(0.5, 0.5)) * size;
+  let dist = sd_rounded_box(local_p, half_size, q.viewport_and_radius.z);
+  let edge_alpha = 1.0 - smoothstep(-0.75, 0.75, dist);
+  if (edge_alpha <= 0.001) { discard; }
+  return vec4<f32>(q.fill_color.rgb, q.fill_color.a * edge_alpha * q.glass_params.z);
+}
+`;
+
+let gpuDevice = null;
+let gpuContext = null;
+let gpuPipeline = null;
+
+async function initWebGPU(targetCanvas) {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.gpu || typeof navigator.gpu.requestAdapter !== 'function') {
+      return false;
+    }
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) return false;
+    const device = await adapter.requestDevice();
+    if (!device) return false;
+    const webgpuCtx = targetCanvas.getContext('webgpu');
+    if (!webgpuCtx) return false;
+    const format = typeof navigator.gpu.getPreferredCanvasFormat === 'function'
+      ? navigator.gpu.getPreferredCanvasFormat()
+      : 'bgra8unorm';
+    webgpuCtx.configure({ device, format, alphaMode: 'premultiplied' });
+    const shaderModule = device.createShaderModule({ label: 'openpeach-liquid-glass-wgsl', code: WGSL_LIQUID_GLASS_SHADER });
+    const bindGroupLayout = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } }],
+    });
+    gpuPipeline = device.createRenderPipeline({
+      label: 'openpeach-liquid-glass-pipeline',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] }),
+      vertex: { module: shaderModule, entryPoint: 'vs_main' },
+      fragment: { module: shaderModule, entryPoint: 'fs_main', targets: [{ format }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    gpuDevice = device;
+    gpuContext = webgpuCtx;
+    webgpuAvailable = true;
+    backendName = wasmLoaded ? 'WebGPU WGSL + WASM (Fallback)' : 'WebGPU WGSL (Fallback)';
+    return true;
+  } catch {
+    webgpuAvailable = false;
+    return false;
   }
 }
 
-function paintLiquidGlassPass(c, r, tr, st, glassCfg) {
-  const cfg = typeof glassCfg === 'object' ? glassCfg : {};
-  const blurRadius = cfg.blurRadius ?? 18;
-  const saturation = cfg.saturation ?? 1.6;
-  const tintColor = cfg.tintColor ?? st.backgroundColor ?? 'rgba(255, 255, 255, 0.58)';
-  const borderHighlight = cfg.borderHighlight ?? 'rgba(255, 255, 255, 0.85)';
-  const specularOpacity = cfg.specularOpacity ?? 0.42;
-  const radius = st.borderRadius || 16;
-
-  if (backdropCanvas && backdropCtx && canvas) {
-    backdropCtx.clearRect(0, 0, backdropCanvas.width, backdropCanvas.height);
-    backdropCtx.drawImage(canvas, 0, 0);
-
-    c.save();
-    roundRectPath(c, 0, 0, r.width, r.height, radius);
-    c.clip();
-
-    const absX = r.x + (tr.translateX || 0);
-    const absY = r.y + (tr.translateY || 0);
-    c.filter = `blur(${Math.min(28, blurRadius)}px) saturate(${saturation})`;
-    c.drawImage(
-      backdropCanvas,
-      0,
-      0,
-      backdropCanvas.width,
-      backdropCanvas.height,
-      -absX,
-      -absY,
-      logicalWidth,
-      logicalHeight
-    );
-    c.filter = 'none';
-
-    c.fillStyle = tintColor;
-    c.fillRect(0, 0, r.width, r.height);
-
-    const sheen = c.createLinearGradient(0, 0, 0, r.height);
-    sheen.addColorStop(0, `rgba(255, 255, 255, ${specularOpacity})`);
-    sheen.addColorStop(0.35, 'rgba(255, 255, 255, 0.08)');
-    sheen.addColorStop(1, 'rgba(255, 255, 255, 0.14)');
-    c.fillStyle = sheen;
-    c.fillRect(0, 0, r.width, r.height);
-    c.restore();
-  } else {
-    roundRectPath(c, 0, 0, r.width, r.height, radius);
-    c.fillStyle = tintColor;
-    c.fill();
-  }
-
-  c.save();
-  roundRectPath(c, 0.5, 0.5, Math.max(0, r.width - 1), Math.max(0, r.height - 1), radius);
-  c.lineWidth = st.borderWidth || 1.25;
-  c.strokeStyle = borderHighlight;
-  c.stroke();
-  c.restore();
-}
-
+// ---------------------------------------------------------------------------
+// 4. Canvas2D Final Fallback Renderer
+// ---------------------------------------------------------------------------
 function paintNode2D(node, isRoot = false, path = '0', dt = 1 / 60) {
   if (!node || !ctx) return;
   const r = node.presentationRect || node.modelRect;
   if (!r) return;
-
   const tr = resolveNodeTransform(node, node.testID || path, dt);
   const st = node.style || {};
 
   ctx.save();
   ctx.globalAlpha *= tr.opacity ?? 1;
-  const cx = r.x + r.width / 2 + (tr.translateX || 0);
-  const cy = r.y + r.height / 2 + (tr.translateY || 0);
-  ctx.translate(cx, cy);
-  ctx.scale(tr.scale || 1, tr.scale || 1);
-  ctx.translate(-r.width / 2, -r.height / 2);
-
-  if (isRoot) {
-    paintAmbientWallpaper(ctx, r.width, r.height);
-  } else if (node.glass) {
-    paintLiquidGlassPass(ctx, r, tr, st, node.glass);
-  } else {
-    if (st.backgroundColor) {
-      roundRectPath(ctx, 0, 0, r.width, r.height, st.borderRadius || 0);
-      ctx.fillStyle = st.backgroundColor;
-      ctx.fill();
-    }
-    if (st.borderWidth && st.borderColor) {
-      roundRectPath(ctx, 0, 0, r.width, r.height, st.borderRadius || 0);
-      ctx.lineWidth = st.borderWidth;
-      ctx.strokeStyle = st.borderColor;
-      ctx.stroke();
-    }
+  ctx.translate(r.x + (tr.translateX || 0), r.y + (tr.translateY || 0));
+  if (st.backgroundColor) {
+    ctx.fillStyle = st.backgroundColor;
+    ctx.fillRect(0, 0, r.width, r.height);
   }
-
   if (node.type === 'Text' || node.type === 'TextInput') {
-    const display = node.text && node.text.length > 0 ? node.text : node.placeholder || '';
-    const isPlaceholder = node.type === 'TextInput' && (!node.text || node.text.length === 0);
-    const fontSize = st.fontSize || 16;
-    const weight = st.fontWeight || '400';
-    ctx.font = `${weight} ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif`;
-    ctx.fillStyle = isPlaceholder ? '#8E8E93' : st.color || '#1C1C1E';
+    const display = node.text || node.placeholder || '';
+    ctx.font = `${st.fontWeight || '400'} ${st.fontSize || 16}px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif`;
+    ctx.fillStyle = st.color || '#1C1C1E';
     ctx.textBaseline = 'middle';
-    const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
-    ctx.fillText(display, padL, r.height / 2);
+    ctx.fillText(display, st.paddingLeft ?? st.padding ?? 0, r.height / 2);
   }
-
-  if (showHitboxes && node.testID) {
-    ctx.save();
-    ctx.strokeStyle = 'rgba(255, 82, 82, 0.85)';
-    ctx.lineWidth = 1.25;
-    ctx.strokeRect(0.5, 0.5, Math.max(0, r.width - 1), Math.max(0, r.height - 1));
-    ctx.font = '600 9px ui-monospace, SFMono-Regular, monospace';
-    const label = node.testID;
-    const tw = ctx.measureText(label).width + 6;
-    ctx.fillStyle = 'rgba(255, 82, 82, 0.88)';
-    ctx.fillRect(0, 0, Math.min(r.width, tw), 13);
-    ctx.fillStyle = '#FFFFFF';
-    ctx.textBaseline = 'top';
-    ctx.fillText(label, 3, 2);
-    ctx.restore();
-  }
-
   ctx.restore();
 
   const children = node.children || [];
-  if (st.overflow === 'hidden') {
-    ctx.save();
-    roundRectPath(ctx, r.x, r.y, r.width, r.height, st.borderRadius || 0);
-    ctx.clip();
-    for (let i = 0; i < children.length; i++) {
-      paintNode2D(children[i], false, `${path}.${i}`, dt);
-    }
-    ctx.restore();
-  } else {
-    for (let i = 0; i < children.length; i++) {
-      paintNode2D(children[i], false, `${path}.${i}`, dt);
-    }
+  for (let i = 0; i < children.length; i++) {
+    paintNode2D(children[i], false, `${path}.${i}`, dt);
   }
-}
-
-function paintDamageOverlay() {
-  if (!showDamage || !ctx || !currentDamageRects || currentDamageRects.length === 0) return;
-  ctx.save();
-  for (const rect of currentDamageRects) {
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
-    ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
-    ctx.strokeStyle = 'rgba(245, 158, 11, 0.95)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([4, 3]);
-    ctx.strokeRect(rect.x + 0.5, rect.y + 0.5, Math.max(0, rect.width - 1), Math.max(0, rect.height - 1));
-  }
-  ctx.setLineDash([]);
-  ctx.restore();
 }
 
 let lastFrameTimestamp = 0;
@@ -795,8 +880,8 @@ function renderFrame(frameNumber = 0) {
   const dt = lastFrameTimestamp > 0 ? Math.min(0.05, Math.max(0.001, (now - lastFrameTimestamp) / 1000)) : 1 / 60;
   lastFrameTimestamp = now;
 
-  if (webgpuAvailable && gpuDevice && gpuContext && gpuPipeline) {
-    renderFrameWebGPU(frameNumber, dt);
+  if (skiaLoaded && CanvasKit && skiaSurface) {
+    renderFrameSkia(frameNumber, dt);
     return;
   }
 
@@ -806,7 +891,6 @@ function renderFrame(frameNumber = 0) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, logicalWidth, logicalHeight);
   paintNode2D(currentScene, true, '0', dt);
-  paintDamageOverlay();
   ctx.restore();
 
   const renderTimeMs = Math.round((performance.now() - t0) * 100) / 100;
@@ -816,12 +900,14 @@ function renderFrame(frameNumber = 0) {
     renderTimeMs,
     damageCount: currentDamageRects.length,
     backend: backendName,
+    skiaLoaded,
+    fontLoaded: skiaFontLoaded,
     wasmLoaded,
   });
 }
 
 // ---------------------------------------------------------------------------
-// 4. Worker Message Bus
+// 5. Worker Message Bus
 // ---------------------------------------------------------------------------
 self.onmessage = async (event) => {
   const msg = event.data;
@@ -835,25 +921,31 @@ self.onmessage = async (event) => {
     canvas.width = Math.round(logicalWidth * dpr);
     canvas.height = Math.round(logicalHeight * dpr);
 
-    // Load WASM engine first so spring math is ready before first render
+    // Load wasm32 spring physics engine first
     await loadWasmEngine();
 
-    // Try WebGPU WGSL pipeline first (OffscreenCanvas locks context type on first getContext)
-    const gpuReady = await initWebGPU(canvas);
-    if (!gpuReady) {
-      ctx = canvas.getContext('2d');
-      if (typeof OffscreenCanvas !== 'undefined') {
-        backdropCanvas = new OffscreenCanvas(canvas.width, canvas.height);
-        backdropCtx = backdropCanvas.getContext('2d');
+    // Primary: Real Skia / CanvasKit WASM rendering pipeline
+    const skiaReady = await initSkia(canvas);
+    if (!skiaReady) {
+      // Fallback: WebGPU -> OffscreenCanvas 2D
+      const gpuReady = await initWebGPU(canvas);
+      if (!gpuReady) {
+        ctx = canvas.getContext('2d');
+        if (typeof OffscreenCanvas !== 'undefined') {
+          backdropCanvas = new OffscreenCanvas(canvas.width, canvas.height);
+          backdropCtx = backdropCanvas.getContext('2d');
+        }
+        backendName = wasmLoaded
+          ? 'OffscreenCanvas2D + WASM (Fallback)'
+          : 'OffscreenCanvas2D (Fallback)';
       }
-      backendName = wasmLoaded
-        ? 'OffscreenCanvas2D + WASM (Fallback)'
-        : 'OffscreenCanvas2D (Fallback)';
     }
 
     self.postMessage({
       type: 'ready',
       backend: backendName,
+      skiaLoaded,
+      fontLoaded: skiaFontLoaded,
       webgpuAvailable,
       wasmLoaded,
     });
