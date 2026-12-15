@@ -2,80 +2,14 @@
   "runId": "openpeach-full-20261215-2041",
   "repo": "/Users/indo/code/project/openpeach",
   "runtime": "bun 1.4.0",
-  "objective": {
-    "outcome": "OpenPeach is a complete Bun-powered, clean-room open-source mobile simulator implementing every major architectural subsystem from the public Peach whitepaper (native C++20 compositor + Bun FFI, clean-room iOS Swift + React Native + Android Kotlin/Compose SDKs, deferred SDK module registry, multi-worker WebGPU/Canvas2D browser host with Liquid Glass, CPU-only WebSocket scene streaming & go-live recording replay, and pixel-diff/Detox QA harness) with all automated tests and live real-surface checks passing.",
-    "whenToStop": "All 5 goals are status=complete in goals.json with tree-bound PASS evidence, real-surface verification artifacts, paired cleanup receipts in ledger.jsonl, and independent verifier sign-off on main."
-  },
+  "status": "complete",
+  "commit": "cf3b7d7",
+  "tree": "50dfeea",
   "goals": [
-    {
-      "id": "g1-bun-core-engine",
-      "title": "Bun Workspace Migration + Native C++20 Compositor Engine & Bun FFI",
-      "rigor": "HEAVY",
-      "status": "in_progress",
-      "deliverables": [
-        "package.json (Bun workspaces + scripts)",
-        "native/engine/CMakeLists.txt",
-        "native/engine/openpeach_engine.hpp",
-        "native/engine/openpeach_engine.cpp",
-        "packages/core/src/ffi.ts",
-        "packages/core/src/scene.ts",
-        "packages/core/src/frameloop.ts",
-        "packages/core/src/deferred-sdk.ts",
-        "packages/core/test/core.test.ts"
-      ]
-    },
-    {
-      "id": "g2-cleanroom-frameworks",
-      "title": "Clean-Room Platform Frameworks: iOS Swift (UIKit/SwiftUI/CoreAnimation/Foundation), React Native + NativeModules, Android Kotlin/Compose",
-      "rigor": "HEAVY",
-      "status": "in_progress",
-      "deliverables": [
-        "swift/OpenPeachKit/Package.swift",
-        "swift/OpenPeachKit/Sources/OpenPeachKit/OpenPeachKit.swift",
-        "swift/OpenPeachKit/Tests/OpenPeachKitTests/OpenPeachKitTests.swift",
-        "packages/react-native/src/index.ts",
-        "packages/react-native/test/react-native.test.ts",
-        "kotlin/OpenPeachCompose/src/OpenPeachCompose.kt"
-      ]
-    },
-    {
-      "id": "g3-streaming-webgpu-host",
-      "title": "Bun WebSocket Scene Streaming, Playout Buffer, Recording/Go-Live Resume & Multi-Worker WebGPU/Canvas2D Browser Host",
-      "rigor": "HEAVY",
-      "status": "in_progress",
-      "deliverables": [
-        "packages/streaming/src/protocol.ts",
-        "packages/streaming/src/recorder.ts",
-        "packages/streaming/src/playout.ts",
-        "packages/streaming/test/streaming.test.ts",
-        "packages/web/public/index.html",
-        "packages/web/public/compositor-worker.js",
-        "packages/cli/src/cli.ts"
-      ]
-    },
-    {
-      "id": "g4-qa-pixeldiff-detox",
-      "title": "Pixel-Diff Grading Harness, Network Replay, Byte-Budget Guard & Detox-Compatible Driver",
-      "rigor": "HEAVY",
-      "status": "in_progress",
-      "deliverables": [
-        "packages/qa/src/index.ts",
-        "packages/qa/src/pixel-diff.ts",
-        "packages/qa/src/network-replay.ts",
-        "packages/detox/src/index.ts",
-        "packages/qa/test/qa.test.ts"
-      ]
-    },
-    {
-      "id": "g5-independent-verify",
-      "title": "Independent Verification Gate, Live Real-Surface Checks & Final Atomic Commit",
-      "rigor": "HEAVY",
-      "status": "pending",
-      "deliverables": [
-        ".omo/ulw-loop/openpeach-full-20261215-2041/evidence/verify-report.md",
-        "README.md",
-        "docs/ARCHITECTURE.md"
-      ]
-    }
+    { "id": "g1-bun-core-engine", "status": "complete", "evidence": "bun test (11/11 pass) + libopenpeach_engine.dylib loaded via bun:ffi (openpeach-engine/0.2.0 C++20)" },
+    { "id": "g2-cleanroom-frameworks", "status": "complete", "evidence": "swift test OpenPeachKit (5/5) + OpenPeachUI (1/1) + bun test react-native (6/6) + kotlinc OpenPeachCompose JSON IR" },
+    { "id": "g3-streaming-webgpu-host", "status": "complete", "evidence": "bun test streaming (5/5) + live Bun.serve HTTP 200 & ws://127.0.0.1:4181/ws + .oprec record/replay Go-Live hash 84d4cd2b" },
+    { "id": "g4-qa-pixeldiff-detox", "status": "complete", "evidence": "bun test qa/detox (9/9 pass, 209 assertions)" },
+    { "id": "g5-independent-verify", "status": "complete", "evidence": ".omo/ulw-loop/openpeach-full-20261215-2041/evidence/verify-report.md + final post-fix tree 50dfeea full pass" }
   ]
 }
