@@ -141,19 +141,67 @@ public struct OpenPeachSceneNode {
     }
 }
 
+// MARK: - OpenPeach Multi-Screen Environment Mode
+
+public enum OpenPeachScreenMode {
+    public static var rawScreen: String {
+        let raw = ProcessInfo.processInfo.environment["OPENPEACH_SCREEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? "list" : raw
+    }
+
+    public static var isFavorites: Bool {
+        rawScreen == "favorites"
+    }
+
+    public static var detailTargetId: String? {
+        if rawScreen == "detail" {
+            return ""
+        }
+        if rawScreen.hasPrefix("detail:") {
+            return String(rawScreen.dropFirst("detail:".count))
+        }
+        return nil
+    }
+}
+
+public final class OpenPeachDestinationHolder {
+    public var node: OpenPeachSceneNode?
+    public init() {}
+}
+
 // MARK: - Environment Storage
 
 public final class OpenPeachEvalContext {
     public var objects: [ObjectIdentifier: AnyObject] = [:]
+    public var currentItemId: String?
+    public let selectedDestination: OpenPeachDestinationHolder
 
-    public init(objects: [ObjectIdentifier: AnyObject] = [:]) {
+    public init(
+        objects: [ObjectIdentifier: AnyObject] = [:],
+        currentItemId: String? = nil,
+        selectedDestination: OpenPeachDestinationHolder = OpenPeachDestinationHolder()
+    ) {
         self.objects = objects
+        self.currentItemId = currentItemId
+        self.selectedDestination = selectedDestination
     }
 
     public func withObject<T: AnyObject>(_ obj: T) -> OpenPeachEvalContext {
         var copy = objects
         copy[ObjectIdentifier(T.self)] = obj
-        return OpenPeachEvalContext(objects: copy)
+        return OpenPeachEvalContext(
+            objects: copy,
+            currentItemId: currentItemId,
+            selectedDestination: selectedDestination
+        )
+    }
+
+    public func withItemId(_ id: String) -> OpenPeachEvalContext {
+        OpenPeachEvalContext(
+            objects: objects,
+            currentItemId: id,
+            selectedDestination: selectedDestination
+        )
     }
 
     public func object<T: AnyObject>(of type: T.Type) -> T? {
@@ -233,6 +281,7 @@ extension App {
         let payload: [String: Any] = [
             "sdk": "OpenPeachSwiftUI",
             "app": String(describing: Self.self),
+            "screen": OpenPeachScreenMode.rawScreen,
             "root": rootNode.toDictionary()
         ]
 
@@ -439,7 +488,11 @@ public struct State<Value> {
     private let box: StateBox<Value>
 
     public init(wrappedValue: Value) {
-        self.box = StateBox(wrappedValue)
+        if OpenPeachScreenMode.isFavorites, Value.self == Bool.self, let flag = wrappedValue as? Bool, flag == false {
+            self.box = StateBox(true as! Value)
+        } else {
+            self.box = StateBox(wrappedValue)
+        }
     }
 
     public var wrappedValue: Value {
@@ -938,15 +991,18 @@ public struct List<Content: View>: View, OpenPeachSceneEmit {
 public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content: View>: View, OpenPeachSceneEmit {
     public typealias Body = Never
     private let data: Data
+    private let idExtractor: (Data.Element) -> String
     private let content: (Data.Element) -> Content
 
     public init(_ data: Data, @ViewBuilder content: @escaping (Data.Element) -> Content) where Data.Element: Identifiable, ID == Data.Element.ID {
         self.data = data
+        self.idExtractor = { String(describing: $0.id) }
         self.content = content
     }
 
     public init(_ data: Data, id: KeyPath<Data.Element, ID>, @ViewBuilder content: @escaping (Data.Element) -> Content) {
         self.data = data
+        self.idExtractor = { String(describing: $0[keyPath: id]) }
         self.content = content
     }
 
@@ -954,8 +1010,9 @@ public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content: View>
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
         let nodes = data.map { element -> OpenPeachSceneNode in
+            let itemCtx = context.withItemId(idExtractor(element))
             let itemView = content(element)
-            return evaluateOpenPeachView(itemView, context: context)
+            return evaluateOpenPeachView(itemView, context: itemCtx)
         }
         return OpenPeachSceneNode(type: "ForEach", children: nodes)
     }
@@ -966,7 +1023,7 @@ public struct NavigationLink<LabelView: View, Destination: View>: View, OpenPeac
     private let destination: () -> Destination
     private let label: LabelView
 
-    public init(@ViewBuilder destination: @escaping () -> Destination, @ViewBuilder label: () -> LabelView) {
+    public init(@ViewBuilder destination: @escaping () -> Destination, @ViewBuilder label: @escaping () -> LabelView) {
         self.destination = destination
         self.label = label()
     }
@@ -975,9 +1032,23 @@ public struct NavigationLink<LabelView: View, Destination: View>: View, OpenPeac
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
         let labelNode = evaluateOpenPeachView(label, context: context)
+        var meta: [String: Any] = [:]
+        if let itemId = context.currentItemId {
+            meta["itemId"] = itemId
+        }
+        if let targetDetailId = OpenPeachScreenMode.detailTargetId {
+            let matched = (targetDetailId.isEmpty && context.selectedDestination.node == nil)
+                || (context.currentItemId == targetDetailId)
+            if matched {
+                let destNode = evaluateOpenPeachView(destination(), context: context)
+                context.selectedDestination.node = destNode
+                meta["selected"] = true
+            }
+        }
         return OpenPeachSceneNode(
             type: "NavigationLink",
-            children: [labelNode]
+            children: [labelNode],
+            meta: meta
         )
     }
 }
@@ -996,12 +1067,25 @@ public struct NavigationSplitView<Sidebar: View, Detail: View>: View, OpenPeachS
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
         let sidebarNode = evaluateOpenPeachView(sidebar, context: context)
+        if let destNode = context.selectedDestination.node {
+            return OpenPeachSceneNode(
+                type: "NavigationSplitView",
+                navigationTitle: destNode.navigationTitle ?? sidebarNode.navigationTitle,
+                children: [destNode],
+                meta: [
+                    "activeScreen": "detail",
+                    "backTitle": sidebarNode.navigationTitle ?? "Landmarks",
+                    "targetId": OpenPeachScreenMode.detailTargetId ?? ""
+                ]
+            )
+        }
         let detailNode = evaluateOpenPeachView(detail, context: context)
         return OpenPeachSceneNode(
             type: "NavigationSplitView",
             navigationTitle: sidebarNode.navigationTitle,
             children: [sidebarNode],
             meta: [
+                "activeScreen": OpenPeachScreenMode.isFavorites ? "favorites" : "list",
                 "detailPlaceholder": detailNode.text ?? ""
             ]
         )

@@ -51,11 +51,16 @@ export type StyleProp<T = SceneStyle> =
   | ReadonlyArray<StyleProp<T>>;
 
 export interface SceneNode {
-  type: 'View' | 'Text' | 'Button' | 'TextInput' | 'ScrollView';
+  type: 'View' | 'Text' | 'Button' | 'TextInput' | 'ScrollView' | 'Image';
   key?: string;
   testID?: string;
   text?: string;
   placeholder?: string;
+  imagePath?: string;
+  imageBase64?: string;
+  imageBytes?: Uint8Array;
+  contentMode?: 'cover' | 'contain' | 'fill';
+  svgPath?: string;
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
@@ -392,6 +397,65 @@ export function ScrollView(
     children: normalizeChildren(allChildren),
   };
 }
+
+export type ImageSourcePropType =
+  | string
+  | number
+  | { uri?: string; width?: number; height?: number }
+  | null
+  | undefined;
+
+export interface ImageProps {
+  key?: string;
+  testID?: string;
+  source?: ImageSourcePropType;
+  resizeMode?: 'cover' | 'contain' | 'stretch' | 'center' | 'repeat';
+  contentFit?: 'cover' | 'contain' | 'fill' | 'none' | 'scale-down';
+  accessibilityRole?: string;
+  accessibilityLabel?: string;
+  style?: StyleProp<SceneStyle>;
+}
+
+export function Image(props: ImageProps = {}): SceneNode {
+  const src = props.source;
+  const imagePath =
+    typeof src === 'string'
+      ? src
+      : src && typeof src === 'object' && typeof src.uri === 'string'
+        ? src.uri
+        : undefined;
+  const rawMode = props.contentFit ?? props.resizeMode ?? 'cover';
+  const contentMode: 'cover' | 'contain' | 'fill' =
+    rawMode === 'contain' || rawMode === 'scale-down'
+      ? 'contain'
+      : rawMode === 'stretch' || rawMode === 'fill'
+        ? 'fill'
+        : 'cover';
+
+  return {
+    type: 'Image',
+    key: props.key,
+    testID: props.testID,
+    imagePath,
+    contentMode,
+    accessibilityRole: props.accessibilityRole ?? 'image',
+    accessibilityLabel: props.accessibilityLabel,
+    style: resolveStyle(props.style),
+    children: [],
+  };
+}
+
+export const Platform = {
+  OS: 'ios' as 'ios' | 'android' | 'web' | 'macos' | 'windows',
+  Version: '27.2',
+  isTV: false,
+  isTesting: false,
+  select<T>(specifics: { ios?: T; android?: T; web?: T; native?: T; default?: T }): T | undefined {
+    if (specifics.ios !== undefined) return specifics.ios;
+    if (specifics.native !== undefined) return specifics.native;
+    return specifics.default;
+  },
+};
 
 export interface FlatListRenderItemInfo<ItemT> {
   item: ItemT;
@@ -814,11 +878,13 @@ export default {
   jsxDEV,
   View,
   Text,
+  Image,
   TouchableOpacity,
   Pressable,
   TextInput,
   ScrollView,
   FlatList,
+  Platform,
   StyleSheet,
   Animated,
   NativeModules,
@@ -855,4 +921,20 @@ export {
   type RunReactNativeAppOptions,
   type RunReactNativeAppResult,
 } from './rn-runner.ts';
+
+export {
+  SIMCTL_LOCK_PATH,
+  DEFAULT_SIM_UDID,
+  DEFAULT_EVIDENCE_DIR,
+  compileAndLoadExpoHapticsModule,
+  bundleStickerSmashApp,
+  captureStickerSmashSimulatorBaseline,
+  runStickerSmashApp,
+  type RecordedHapticEvent,
+  type ExpoHapticsNativeModule,
+  type CompiledExpoHapticsResult,
+  type BundledStickerSmashApp,
+  type RunStickerSmashOptions,
+  type RunStickerSmashResult,
+} from './stickersmash-runner.ts';
 

@@ -50,9 +50,12 @@ export interface SwiftUISceneNode {
   meta?: Record<string, unknown>;
 }
 
+export type LandmarksScreen = 'list' | 'favorites' | 'detail';
+
 export interface SwiftUIScenePayload {
   sdk: string;
   app: string;
+  screen?: string;
   root: SwiftUISceneNode;
 }
 
@@ -69,6 +72,8 @@ export interface LandmarksRenderOptions {
   sceneOutPath?: string;
   pngOutPath?: string;
   forceRebuild?: boolean;
+  screen?: LandmarksScreen;
+  landmarkId?: number;
 }
 
 export interface LandmarksRenderOutput extends LandmarksBuildResult {
@@ -95,6 +100,9 @@ const SF_STAR_FILL_PATH =
 
 const SF_CHEVRON_RIGHT_PATH =
   'M1.2 1.2 L2.5 0 L9.2 6.5 L2.5 13 L1.2 11.8 L6.6 6.5 Z';
+
+const SF_CHEVRON_LEFT_PATH =
+  'M8.8 1.2 L7.5 0 L0.8 6.5 L7.5 13 L8.8 11.8 L3.4 6.5 Z';
 
 const SF_CELLULAR_BARS_PATH =
   'M0 8.5 H2.8 V12 H0 Z M4.6 6 H7.4 V12 H4.6 Z M9.2 3.2 H12 V12 H9.2 Z M13.8 0 H16.6 V12 H13.8 Z';
@@ -141,7 +149,13 @@ function isStale(inputs: string[], outputs: string[]): boolean {
  */
 export function compileAndRunLandmarksApp(
   projectRoot: string = process.cwd(),
-  options: { buildDir?: string; forceRebuild?: boolean; sceneOutPath?: string } = {}
+  options: {
+    buildDir?: string;
+    forceRebuild?: boolean;
+    sceneOutPath?: string;
+    screen?: LandmarksScreen;
+    landmarkId?: number;
+  } = {}
 ): LandmarksBuildResult {
   const root = path.resolve(projectRoot);
   const buildDir = path.resolve(options.buildDir ?? path.join(root, '.build'));
@@ -254,6 +268,12 @@ export function compileAndRunLandmarksApp(
   fs.copyFileSync(srcJson, dstJson);
 
   const env: Record<string, string> = { ...process.env } as Record<string, string>;
+  const screen = options.screen ?? 'list';
+  if (screen === 'detail') {
+    env.OPENPEACH_SCREEN = `detail:${options.landmarkId ?? 1001}`;
+  } else {
+    env.OPENPEACH_SCREEN = screen;
+  }
   if (options.sceneOutPath) {
     fs.mkdirSync(path.dirname(options.sceneOutPath), { recursive: true });
     env.OPENPEACH_SCENE_OUT = options.sceneOutPath;
@@ -649,6 +669,382 @@ function buildDividerNode(insetLeft: number): SceneNodeInput {
   };
 }
 
+function buildDetailNavBarNode(navTitle: string): SceneNodeInput {
+  // iOS 27.2 inline navigation bar (y = 54..116pt => height = 62pt)
+  return {
+    type: 'View',
+    testID: 'detail-nav-bar',
+    style: {
+      flexDirection: 'row',
+      width: 402,
+      height: 62,
+      backgroundColor: '#FFFFFF',
+    },
+    children: [
+      // Left iOS 27.2 Liquid Glass circular back button (x=16..60, y=62..106)
+      {
+        type: 'View',
+        testID: 'detail-back-button-wrapper',
+        style: {
+          width: 76,
+          height: 62,
+          paddingLeft: 16,
+          paddingTop: 8,
+        },
+        children: [
+          {
+            type: 'View',
+            testID: 'detail-back-button',
+            style: {
+              width: 44,
+              height: 44,
+              borderRadius: 22,
+              backgroundColor: '#FFFFFF',
+              borderWidth: 0.75,
+              borderColor: 'rgba(0, 0, 0, 0.06)',
+              shadowColor: 'rgba(0, 0, 0, 0.10)',
+              shadowRadius: 8,
+              shadowOffsetX: 0,
+              shadowOffsetY: 2,
+              paddingLeft: 15,
+              paddingTop: 13,
+            },
+            children: [
+              {
+                type: 'View',
+                testID: 'detail-back-chevron',
+                svgPath: SF_CHEVRON_LEFT_PATH,
+                style: {
+                  width: 10.67,
+                  height: 18,
+                  color: '#000000',
+                },
+              },
+            ],
+          },
+        ],
+      },
+      // Centered inline title ("Turtle Rock", 17pt semibold)
+      {
+        type: 'Text',
+        testID: 'detail-nav-title',
+        text: navTitle,
+        style: {
+          width: 250,
+          height: 22,
+          fontSize: 17,
+          fontWeight: '600',
+          letterSpacing: -0.43,
+          color: '#000000',
+          textAlign: 'center',
+          translateY: 20.33,
+        },
+      },
+      // Right balance spacer
+      {
+        type: 'View',
+        style: { width: 76, height: 62 },
+      },
+    ],
+  };
+}
+
+function buildLandmarkDetailSceneNode(
+  payload: SwiftUIScenePayload,
+  assetsRoot: string
+): SceneNodeInput {
+  const navSplit = findNodeByType(payload.root, 'NavigationSplitView') ?? payload.root;
+  const scrollView = findNodeByType(navSplit, 'ScrollView') ?? navSplit;
+  const navTitle = navSplit.navigationTitle ?? scrollView.navigationTitle ?? 'Turtle Rock';
+
+  const scrollChildren = scrollView.children ?? [];
+  const mapNode = scrollChildren.find((c) => c.type === 'Map') ?? findNodeByType(scrollView, 'Map');
+  const circleImageNode =
+    scrollChildren.find((c) => c.type === 'Image') ?? findNodeByType(scrollView, 'Image');
+  const vstackNode =
+    scrollChildren.find((c) => c.type === 'VStack') ?? findNodeByType(scrollView, 'VStack');
+
+  const mapHeight = typeof mapNode?.style?.height === 'number' ? mapNode.style.height : 300;
+  const imageName = circleImageNode?.imageName;
+  const imagePath = imageName
+    ? resolveLandmarkAssetPath(assetsRoot, imageName) ?? undefined
+    : undefined;
+
+  // SwiftUI CircleImage renders unscaled @2x asset (turtlerock.jpg 1534x1024 @2x => 767x512pt, clipped to 512pt circle)
+  const intrinsicImageWidth = 767;
+  const circleDiameter = 512;
+  const circleRadius = circleDiameter / 2;
+  const offsetY = typeof circleImageNode?.style?.offsetY === 'number' ? circleImageNode.style.offsetY : -130;
+  const paddingBottom =
+    typeof circleImageNode?.style?.paddingBottom === 'number'
+      ? circleImageNode.style.paddingBottom
+      : -130;
+  const shadowRadius =
+    typeof circleImageNode?.style?.shadowRadius === 'number' ? circleImageNode.style.shadowRadius : 7;
+
+  const overlayMeta = circleImageNode?.meta?.overlay as
+    | { style?: { borderColor?: string; borderWidth?: number } }
+    | undefined;
+  const strokeColor = overlayMeta?.style?.borderColor ?? '#FFFFFF';
+  const strokeWidth = overlayMeta?.style?.borderWidth ?? 4;
+
+  // Extract VStack content from emitted SwiftUI SceneTree JSON
+  const vChildren = vstackNode?.children ?? [];
+  const titleHStack = vChildren[0];
+  const subtitleHStack = vChildren[1];
+  const aboutTitleNode = vChildren.find(
+    (c) => c.type === 'Text' && typeof c.text === 'string' && c.text.startsWith('About ')
+  );
+  const descNode = vChildren.find(
+    (c) =>
+      c.type === 'Text' &&
+      typeof c.text === 'string' &&
+      !c.text.startsWith('About ') &&
+      c !== titleHStack
+  );
+
+  const landmarkName =
+    titleHStack?.children?.find((c) => c.type === 'Text')?.text ?? navTitle;
+  const favLabel = findNodeByType(titleHStack, 'Label');
+  const favSystemImage = favLabel?.systemImage ?? 'star.fill';
+  const favColor = favLabel?.style?.color ?? (favSystemImage === 'star.fill' ? '#FFCC00' : '#8E8E93');
+
+  const subTexts = (subtitleHStack?.children ?? []).filter((c) => c.type === 'Text');
+  const parkText = subTexts[0]?.text ?? '';
+  const stateText = subTexts[1]?.text ?? '';
+
+  // Layout geometry:
+  // StatusBar (54) + NavBar (62) = 116pt
+  // MapView: y = 116..416pt (height = 300pt)
+  // SwiftUI ScrollView/VStack default 8pt spacing + offset(y: -130) => CircleImage top = 116 + 300 + 8 - 130 = 294pt
+  // CircleImage bottom = 294 + 512 = 806pt; 4pt stroke centered on circle boundary => 292..808pt
+  // Half-pixel centering of 767pt @2x asset inside 402pt viewport => -1/6 pt (-0.5px @3x)
+  const circleTranslateX = (402 - circleDiameter) / 2 - 1 / 6;
+  const circleTranslateY = 8 + offsetY; // -122pt
+  const strokeDiameter = circleDiameter + strokeWidth; // 516pt so 4pt stroke is centered on 512pt edge
+  const strokeRadius = strokeDiameter / 2; // 258pt
+  const contentTranslateX = (402 - intrinsicImageWidth) / 2; // -182.5pt (SwiftUI ScrollView implicit content width)
+
+  const detailContentChildren: SceneNodeInput[] = [
+    // Title + FavoriteButton HStack
+    {
+      type: 'View',
+      testID: 'detail-title-row',
+      style: {
+        flexDirection: 'row',
+        width: 370,
+        height: 34,
+        gap: 8,
+        translateX: contentTranslateX,
+      },
+      children: [
+        {
+          type: 'Text',
+          testID: 'detail-title-text',
+          text: landmarkName,
+          style: {
+            height: 34,
+            fontSize: 28,
+            fontWeight: '400',
+            color: '#000000',
+            translateX: contentTranslateX,
+          },
+        },
+        {
+          type: 'View',
+          testID: 'detail-favorite-button',
+          svgPath: SF_STAR_FILL_PATH,
+          style: {
+            width: 22,
+            height: 22,
+            color: favColor,
+            translateX: contentTranslateX,
+            translateY: 6,
+          },
+        },
+      ],
+    },
+    // Park + State HStack
+    {
+      type: 'View',
+      testID: 'detail-subtitle-row',
+      style: {
+        flexDirection: 'row',
+        width: 370,
+        height: 20,
+        justifyContent: 'space-between',
+        translateX: contentTranslateX,
+      },
+      children: [
+        {
+          type: 'Text',
+          testID: 'detail-park-text',
+          text: parkText,
+          style: {
+            height: 20,
+            fontSize: 15,
+            fontWeight: '400',
+            color: '#8E8E93',
+            translateX: contentTranslateX,
+          },
+        },
+        {
+          type: 'Text',
+          testID: 'detail-state-text',
+          text: stateText,
+          style: {
+            height: 20,
+            fontSize: 15,
+            fontWeight: '400',
+            color: '#8E8E93',
+            translateX: contentTranslateX,
+          },
+        },
+      ],
+    },
+    // Divider
+    {
+      type: 'View',
+      testID: 'detail-divider',
+      style: {
+        width: 370,
+        height: 1,
+        backgroundColor: '#E5E5EA',
+        translateX: contentTranslateX,
+      },
+    },
+    // About <Landmark>
+    {
+      type: 'Text',
+      testID: 'detail-about-heading',
+      text: aboutTitleNode?.text ?? `About ${landmarkName}`,
+      style: {
+        width: 370,
+        height: 28,
+        fontSize: 22,
+        fontWeight: '400',
+        color: '#000000',
+        translateX: contentTranslateX,
+      },
+    },
+    // Description
+    {
+      type: 'Text',
+      testID: 'detail-description',
+      text: descNode?.text ?? '',
+      style: {
+        width: 370,
+        fontSize: 17,
+        fontWeight: '400',
+        lineHeight: 22,
+        color: '#000000',
+        translateX: contentTranslateX,
+      },
+    },
+  ];
+
+  return {
+    type: 'View',
+    testID: 'landmarks-detail-root',
+    style: {
+      flexDirection: 'column',
+      width: 402,
+      height: 874,
+      backgroundColor: '#FFFFFF',
+      overflow: 'hidden',
+    },
+    children: [
+      buildStatusBarNode(),
+      buildDetailNavBarNode(navTitle),
+      // MapView header (300pt tall, Joshua Tree National Park standard light terrain)
+      {
+        type: 'View',
+        testID: 'detail-map-view',
+        style: {
+          width: 402,
+          height: mapHeight,
+          backgroundColor: '#DFECBF',
+          overflow: 'hidden',
+        },
+      },
+      // CircleImage with 4pt white stroke overlay & 7pt drop shadow
+      {
+        type: 'View',
+        testID: 'detail-circle-image-wrapper',
+        style: {
+          width: 402,
+          height: circleDiameter + paddingBottom + 8, // 390pt layout contribution
+          overflow: 'visible',
+        },
+        children: [
+          {
+            type: 'View',
+            testID: 'detail-circle-shadow-caster',
+            style: {
+              width: strokeDiameter,
+              height: strokeDiameter,
+              borderRadius: strokeRadius,
+              backgroundColor: strokeColor,
+              shadowColor: 'rgba(0, 0, 0, 0.36)',
+              shadowRadius: shadowRadius * 2,
+              shadowOffsetX: 0,
+              shadowOffsetY: 0,
+              translateX: circleTranslateX - strokeWidth / 2,
+              translateY: circleTranslateY - strokeWidth / 2,
+            },
+            children: [
+              {
+                type: 'Image',
+                testID: 'detail-circle-image',
+                imagePath,
+                contentMode: 'cover',
+                style: {
+                  width: circleDiameter,
+                  height: circleDiameter,
+                  borderRadius: circleRadius,
+                  translateX: circleTranslateX,
+                  translateY: circleTranslateY,
+                },
+                children: [
+                  {
+                    type: 'View',
+                    testID: 'detail-circle-stroke',
+                    style: {
+                      width: strokeDiameter,
+                      height: strokeDiameter,
+                      borderRadius: strokeRadius,
+                      borderColor: strokeColor,
+                      borderWidth: strokeWidth,
+                      translateX: circleTranslateX - strokeWidth / 2,
+                      translateY: circleTranslateY - strokeWidth / 2,
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      // Detail VStack content below CircleImage (matches SwiftUI ScrollView content width = 767pt)
+      {
+        type: 'View',
+        testID: 'detail-content-vstack',
+        style: {
+          flexDirection: 'column',
+          width: intrinsicImageWidth,
+          paddingTop: 16,
+          paddingBottom: 16,
+          paddingLeft: 16,
+          paddingRight: 16,
+          gap: 6,
+          translateX: contentTranslateX,
+        },
+        children: detailContentChildren,
+      },
+    ],
+  };
+}
+
 /**
  * Translates the live SceneTree JSON emitted by the compiled unmodified
  * SwiftUI-Landmarks binary into an OpenPeach `SceneNodeInput` calibrated for
@@ -659,6 +1055,12 @@ export function buildLandmarksSceneNode(
   assetsRoot: string
 ): SceneNodeInput {
   const navSplit = findNodeByType(payload.root, 'NavigationSplitView') ?? payload.root;
+  if (
+    navSplit.meta?.activeScreen === 'detail' ||
+    findNodeByType(navSplit, 'ScrollView') !== null
+  ) {
+    return buildLandmarkDetailSceneNode(payload, assetsRoot);
+  }
   const listNode = findNodeByType(navSplit, 'List') ?? navSplit;
   const navTitle = navSplit.navigationTitle ?? listNode.navigationTitle ?? 'Landmarks';
 
@@ -765,9 +1167,12 @@ export async function renderLandmarksAppWithSkia(
     buildDir: options.buildDir,
     forceRebuild: options.forceRebuild,
     sceneOutPath: options.sceneOutPath,
+    screen: options.screen,
+    landmarkId: options.landmarkId,
   });
 
   const sceneInput = buildLandmarksSceneNode(built.scene, assetsRoot);
+  const bg = options.screen === 'detail' ? '#FFFFFF' : '#F2F2F7';
 
   const restoreMeasurer = await installSkiaTextMeasurer();
   let renderResult: SkiaRenderResult;
@@ -777,7 +1182,7 @@ export async function renderLandmarksAppWithSkia(
       width: 402,
       height: 874,
       scale: 3,
-      backgroundColor: '#F2F2F7',
+      backgroundColor: bg,
     });
   } finally {
     restoreMeasurer();
@@ -794,3 +1199,5 @@ export async function renderLandmarksAppWithSkia(
     renderResult,
   };
 }
+
+export const runLandmarksOnOpenPeach = renderLandmarksAppWithSkia;

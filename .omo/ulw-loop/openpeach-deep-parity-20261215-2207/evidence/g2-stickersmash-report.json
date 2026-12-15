@@ -1,0 +1,16 @@
+{
+  "screenName": "g2-stickersmash",
+  "width": 1206,
+  "height": 2622,
+  "diffPixels": 23468,
+  "totalPixels": 3162132,
+  "diffPercent": 0.7421575063912575,
+  "maxDiffPercent": 1,
+  "threshold": 16,
+  "passed": true,
+  "usedNative": true,
+  "expectedPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g2-stickersmash-sim.png",
+  "actualPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g2-stickersmash-openpeach.png",
+  "diffHeatmapOutPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g2-stickersmash-diff.png",
+  "timestamp": "2026-12-15T13:26:18.107Z"
+}

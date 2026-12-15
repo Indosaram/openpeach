@@ -1,0 +1,46 @@
+{
+  "runId": "openpeach-deep-parity-20261215-2207",
+  "repoRoot": "/Users/indo/code/project/openpeach",
+  "createdAt": "2026-12-15T22:07:22+09:00",
+  "completedAt": "2026-12-15T22:28:00+09:00",
+  "status": "complete",
+  "objective": "Close all three remaining parity gaps in OpenPeach on Bun: (G1) multi-screen unmodified SwiftUI-Landmarks (List, Favorites-only, Detail w/ CircleImage + FavoriteButton + MapKit) all <1.0% vs real iOS 27.2 Simulator; (G2) unmodified multi-component expo/examples/stickersmash + real upstream expo/expo Swift native module source compilation via bun:ffi + <1.0% vs real iOS 27.2 Simulator; (G3) real official SwiftWasm SDK installation & real Swift-to-Wasm binary compilation & execution in Bun + Chrome.",
+  "goals": [
+    {
+      "id": "G1",
+      "title": "Multi-Screen Unmodified SwiftUI-Landmarks (List + Favorites + Detail) <1.0% Pixel Diff",
+      "rigor": "HEAVY",
+      "status": "complete",
+      "deliverables": [
+        "swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift (multi-screen NavigationLink/Detail/CircleImage/FavoriteButton/MapView serialization)",
+        "packages/core/src/landmarks-runner.ts (multi-screen runner: list, favorites, detail)",
+        "packages/qa/test/g1-landmarks-multiscreen.test.ts",
+        "Evidence PNGs & JSON reports for Favorites-only and LandmarkDetail (<1.0% vs real iOS 27.2 Simulator)"
+      ]
+    },
+    {
+      "id": "G2",
+      "title": "Unmodified Expo StickerSmash + Real Upstream expo/expo Native Swift Module Source Compilation (<1.0%)",
+      "rigor": "HEAVY",
+      "status": "complete",
+      "deliverables": [
+        "swift/OpenPeachExpoModulesCore/ (clean-room ExpoModulesCore + UIKit shim to compile unmodified external-apps/expo-upstream/packages/expo-haptics/ios/HapticsModule.swift)",
+        "packages/react-native/src/stickersmash-runner.ts (bundles & runs unmodified external-apps/expo-examples/stickersmash)",
+        "packages/react-native/test/g2-stickersmash-upstream-native.test.ts",
+        "Evidence PNGs & JSON report for StickerSmash (<1.0% vs real iOS 27.2 Simulator)"
+      ]
+    },
+    {
+      "id": "G3",
+      "title": "Real Official SwiftWasm SDK Provisioning & Swift-to-Wasm Compilation + Execution",
+      "rigor": "HEAVY",
+      "status": "complete",
+      "deliverables": [
+        "Official swiftly + Swift Wasm SDK installed locally (swift sdk list verified)",
+        "swift/OpenPeachSwiftWasm/ (real Swift package compiling unmodified Landmarks model & OpenPeach Swift engine to real .wasm)",
+        "packages/web/public/openpeach_swift.wasm",
+        "packages/core/test/g3-swiftwasm.test.ts (real Swift-compiled .wasm instantiated & executed in Bun + headless Chrome)"
+      ]
+    }
+  ]
+}

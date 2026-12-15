@@ -1,0 +1,156 @@
+{
+  "app" : "LandmarksApp",
+  "root" : {
+    "children" : [
+      {
+        "children" : [
+          {
+            "children" : [
+              {
+                "meta" : {
+                  "latitude" : 34.011285999999998,
+                  "latitudeDelta" : 0.20000000000000001,
+                  "longitude" : -116.16686799999999,
+                  "longitudeDelta" : 0.20000000000000001
+                },
+                "style" : {
+                  "alignment" : "center",
+                  "backgroundColor" : "#DCE8D5",
+                  "height" : 300
+                },
+                "text" : "Map(34.0113, -116.1669)",
+                "type" : "Map"
+              },
+              {
+                "imageName" : "turtlerock",
+                "meta" : {
+                  "clipShape" : "Circle",
+                  "overlay" : {
+                    "meta" : {
+                      "shape" : "Circle"
+                    },
+                    "style" : {
+                      "borderColor" : "#FFFFFF",
+                      "borderWidth" : 4
+                    },
+                    "type" : "Stroke"
+                  }
+                },
+                "style" : {
+                  "offsetX" : 0,
+                  "offsetY" : -130,
+                  "paddingBottom" : -130,
+                  "shadowRadius" : 7
+                },
+                "type" : "Image"
+              },
+              {
+                "children" : [
+                  {
+                    "children" : [
+                      {
+                        "style" : {
+                          "fontSize" : 28,
+                          "fontWeight" : "400"
+                        },
+                        "text" : "Turtle Rock",
+                        "type" : "Text"
+                      },
+                      {
+                        "children" : [
+                          {
+                            "meta" : {
+                              "labelStyle" : "IconOnlyLabelStyle"
+                            },
+                            "style" : {
+                              "color" : "#FFCC00"
+                            },
+                            "systemImage" : "star.fill",
+                            "text" : "Toggle Favorite",
+                            "type" : "Label"
+                          }
+                        ],
+                        "type" : "Button"
+                      }
+                    ],
+                    "meta" : {
+                      "alignment" : "center"
+                    },
+                    "type" : "HStack"
+                  },
+                  {
+                    "children" : [
+                      {
+                        "style" : {
+                          "fontSize" : 15,
+                          "fontWeight" : "400"
+                        },
+                        "text" : "Joshua Tree National Park",
+                        "type" : "Text"
+                      },
+                      {
+                        "type" : "Spacer"
+                      },
+                      {
+                        "style" : {
+                          "fontSize" : 15,
+                          "fontWeight" : "400"
+                        },
+                        "text" : "California",
+                        "type" : "Text"
+                      }
+                    ],
+                    "meta" : {
+                      "alignment" : "center"
+                    },
+                    "type" : "HStack"
+                  },
+                  {
+                    "type" : "Divider"
+                  },
+                  {
+                    "style" : {
+                      "fontSize" : 22,
+                      "fontWeight" : "400"
+                    },
+                    "text" : "About Turtle Rock",
+                    "type" : "Text"
+                  },
+                  {
+                    "text" : "Suscipit inceptos est felis purus aenean aliquet adipiscing diam venenatis, augue nibh duis neque aliquam tellus condimentum sagittis vivamus, cras ante etiam sit conubia elit tempus accumsan libero, mattis per erat habitasse cubilia ligula penatibus curae. Sagittis lorem augue arcu blandit libero molestie non ullamcorper, finibus imperdiet iaculis ad quam per luctus neque, ligula curae mauris parturient diam auctor eleifend laoreet ridiculus, hendrerit adipiscing sociosqu pretium nec velit aliquam. Inceptos egestas maecenas imperdiet eget id donec nisl curae congue, massa tortor vivamus ridiculus integer porta ultrices venenatis aliquet, curabitur et posuere blandit magnis dictum auctor lacinia, eleifend dolor in ornare vulputate ipsum morbi felis. Faucibus cursus malesuada orci ultrices diam nisl taciti torquent, tempor eros suspendisse euismod condimentum dis velit mi tristique, a quis etiam dignissim dictum porttitor lobortis ad fermentum, sapien consectetur dui dolor purus elit pharetra. Interdum mattis sapien ac orci vestibulum vulputate laoreet proin hac, maecenas mollis ridiculus morbi praesent cubilia vitae ligula vel, sem semper volutpat curae mauris justo nisl luctus, non eros primis ultrices nascetur erat varius integer.",
+                    "type" : "Text"
+                  }
+                ],
+                "meta" : {
+                  "alignment" : "leading"
+                },
+                "style" : {
+                  "paddingBottom" : 16,
+                  "paddingLeft" : 16,
+                  "paddingRight" : 16,
+                  "paddingTop" : 16
+                },
+                "type" : "VStack"
+              }
+            ],
+            "meta" : {
+              "navigationBarTitleDisplayMode" : "inline"
+            },
+            "navigationTitle" : "Turtle Rock",
+            "type" : "ScrollView"
+          }
+        ],
+        "meta" : {
+          "activeScreen" : "detail",
+          "backTitle" : "Landmarks",
+          "targetId" : "1001"
+        },
+        "navigationTitle" : "Turtle Rock",
+        "type" : "NavigationSplitView"
+      }
+    ],
+    "type" : "WindowGroup"
+  },
+  "screen" : "detail:1001",
+  "sdk" : "OpenPeachSwiftUI"
+}
