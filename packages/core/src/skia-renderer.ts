@@ -505,6 +505,57 @@ function loadNodeImageBytes(
   return null;
 }
 
+/**
+ * Constructs an iOS continuous squircle rounded-rectangle SkPath using smooth
+ * cubic Bezier corner transitions (matching Apple CALayerCornerCurve.continuous).
+ * Falls back to circular RRect when the shape is a full circle/capsule or
+ * `cornerCurve === 'circular'`.
+ */
+export function makeContinuousRoundedRectPath(
+  ck: CanvasKit,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number
+): SkPath | null {
+  const r = Math.min(radius, w / 2, h / 2);
+  // Apple CALayerCornerCurve.continuous approximation: gentle curvature ramp
+  // starting at ~1.2819*r (clamped to half-edge) with smooth C2-like Bezier handles.
+  const p = Math.min(r * 1.2819, w / 2, h / 2);
+  const c1 = p - r * 0.5117;
+  const c2 = r * 0.095;
+
+  const right = x + w;
+  const bottom = y + h;
+
+  const svg =
+    `M ${x + p} ${y} ` +
+    `L ${right - p} ${y} ` +
+    `C ${right - p + c1} ${y} ${right - c2} ${y + c2} ${right} ${y + p} ` +
+    `L ${right} ${bottom - p} ` +
+    `C ${right} ${bottom - p + c1} ${right - c2} ${bottom - c2} ${right - p} ${bottom} ` +
+    `L ${x + p} ${bottom} ` +
+    `C ${x + p - c1} ${bottom} ${x + c2} ${bottom - c2} ${x} ${bottom - p} ` +
+    `L ${x} ${y + p} ` +
+    `C ${x} ${y + p - c1} ${x + c2} ${y + c2} ${x + p} ${y} Z`;
+  return ck.Path.MakeFromSVGString(svg);
+}
+
+function shouldUseContinuousCorner(
+  w: number,
+  h: number,
+  radius: number,
+  cornerCurve?: 'continuous' | 'circular'
+): boolean {
+  if (radius <= 0) return false;
+  if (cornerCurve === 'circular') return false;
+  // Full circles & pills are geometrically circular arcs, not squircles
+  const minHalf = Math.min(w, h) / 2;
+  if (radius >= minHalf - 0.5) return false;
+  return cornerCurve === 'continuous' || radius >= 6;
+}
+
 function drawRoundedOrRect(
   ck: CanvasKit,
   canvas: Canvas,
@@ -513,14 +564,59 @@ function drawRoundedOrRect(
   w: number,
   h: number,
   radius: number,
-  paint: Paint
+  paint: Paint,
+  cornerCurve?: 'continuous' | 'circular'
 ): void {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
   if (radius > 0) {
+    if (shouldUseContinuousCorner(w, h, radius, cornerCurve)) {
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+      if (path) {
+        try {
+          canvas.drawPath(path, paint);
+        } finally {
+          path.delete();
+        }
+        return;
+      }
+    }
     const clampedR = Math.min(radius, w / 2, h / 2);
     canvas.drawRRect(ck.RRectXY(rect, clampedR, clampedR), paint);
   } else {
     canvas.drawRect(rect, paint);
+  }
+}
+
+function clipRoundedOrRect(
+  ck: CanvasKit,
+  canvas: Canvas,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+  cornerCurve?: 'continuous' | 'circular'
+): void {
+  if (radius > 0) {
+    if (shouldUseContinuousCorner(w, h, radius, cornerCurve)) {
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+      if (path) {
+        try {
+          canvas.clipPath(path, ck.ClipOp.Intersect, true);
+        } finally {
+          path.delete();
+        }
+        return;
+      }
+    }
+    const clampedR = Math.min(radius, w / 2, h / 2);
+    canvas.clipRRect(
+      ck.RRectXY(ck.LTRBRect(x, y, x + w, y + h), clampedR, clampedR),
+      ck.ClipOp.Intersect,
+      true
+    );
+  } else {
+    canvas.clipRect(ck.LTRBRect(x, y, x + w, y + h), ck.ClipOp.Intersect, true);
   }
 }
 
@@ -546,7 +642,7 @@ function drawShadow(
     const sigma = Math.max(0.5, shadowRadius * 0.5);
     blur = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, sigma, true);
     paint.setMaskFilter(blur);
-    drawRoundedOrRect(ck, canvas, offsetX, offsetY, w, h, radius, paint);
+    drawRoundedOrRect(ck, canvas, offsetX, offsetY, w, h, radius, paint, style.cornerCurve);
   } finally {
     blur?.delete();
     paint.delete();
@@ -672,7 +768,7 @@ function drawFillOrGradient(
       paint.setAntiAlias(true);
       paint.setStyle(ck.PaintStyle.Fill);
       paint.setShader(shader);
-      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint);
+      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint, style.cornerCurve);
     } finally {
       shader?.delete();
       paint.delete();
@@ -688,7 +784,7 @@ function drawFillOrGradient(
       paint.setAntiAlias(true);
       paint.setStyle(ck.PaintStyle.Fill);
       paint.setColor(ck.Color4f(r, g, b, a));
-      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint);
+      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint, style.cornerCurve);
     } finally {
       paint.delete();
     }
@@ -741,12 +837,7 @@ function drawRasterImage(
     paint.setAntiAlias(true);
 
     canvas.save();
-    if (radius > 0) {
-      const clampedR = Math.min(radius, w / 2, h / 2);
-      canvas.clipRRect(ck.RRectXY(ck.LTRBRect(0, 0, w, h), clampedR, clampedR), ck.ClipOp.Intersect, true);
-    } else {
-      canvas.clipRect(ck.LTRBRect(0, 0, w, h), ck.ClipOp.Intersect, true);
-    }
+    clipRoundedOrRect(ck, canvas, 0, 0, w, h, radius, style.cornerCurve);
     if (typeof (canvas as unknown as Record<string, unknown>).drawImageRectOptions === 'function') {
       (canvas as unknown as {
         drawImageRectOptions: (
@@ -898,7 +989,8 @@ function drawBorder(
       Math.max(0, w - style.borderWidth),
       Math.max(0, h - style.borderWidth),
       Math.max(0, radius - inset),
-      paint
+      paint,
+      style.cornerCurve
     );
   } finally {
     paint.delete();
@@ -1020,18 +1112,16 @@ function paintNode(
       const shouldClip = style.overflow === 'hidden' || style.overflow === 'scroll';
       if (shouldClip) {
         canvas.save();
-        const clipRect = ck.LTRBRect(
+        clipRoundedOrRect(
+          ck,
+          canvas,
           r.x + (tr.translateX ?? 0),
           r.y + (tr.translateY ?? 0),
-          r.x + (tr.translateX ?? 0) + r.width,
-          r.y + (tr.translateY ?? 0) + r.height
+          r.width,
+          r.height,
+          radius,
+          style.cornerCurve
         );
-        if (radius > 0) {
-          const clampedR = Math.min(radius, r.width / 2, r.height / 2);
-          canvas.clipRRect(ck.RRectXY(clipRect, clampedR, clampedR), ck.ClipOp.Intersect, true);
-        } else {
-          canvas.clipRect(clipRect, ck.ClipOp.Intersect, true);
-        }
         for (const child of children) {
           paintNode(ck, canvas, provider, child, options);
         }

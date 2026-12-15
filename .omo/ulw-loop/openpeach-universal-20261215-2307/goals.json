@@ -1,0 +1,131 @@
+{
+  "runId": "openpeach-universal-20261215-2307",
+  "repo": "/Users/indo/code/project/openpeach",
+  "baseCommit": "652ecc9",
+  "objective": {
+    "outcome": "OpenPeach is a universal, interactive, browser-native mobile UI simulator (Bun-only, zero external-app modifications, genuine Skia/CanvasKit rendering) passing P1-P4 with 100% bun test, headless Chrome interaction E2E, <1.0% iOS 27.2 Simulator RGBA diff across all apps, and 0 FAIL in agy -p visual QA.",
+    "deliverables": [
+      "packages/core/src/scene.ts",
+      "packages/core/src/skia-renderer.ts",
+      "packages/core/src/swiftui-engine.ts",
+      "packages/core/src/map-renderer.ts",
+      "packages/core/src/landmarks-runner.ts",
+      "packages/react-native/src/rn-layout.ts",
+      "packages/react-native/src/stickersmash-runner.ts",
+      "swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift",
+      "swift/OpenPeachSwiftUI/MapKit/MapKit.swift",
+      "swift/OpenPeachSwiftWasm/",
+      "packages/web/public/openpeach_landmarks.wasm",
+      "packages/web/public/index.html",
+      "packages/web/public/compositor-worker.js",
+      "packages/cli/src/cli.ts",
+      "external-apps/<new-unmodified-app>"
+    ],
+    "scopeBounds": [
+      "Bun ONLY: zero node or npm usage in scripts, tests, server, or FFI.",
+      "Unmodified external apps: external-apps/SwiftUI-Landmarks, external-apps/expo-examples, external-apps/expo-upstream, and newly cloned external app must keep git status --short and git diff at 0 lines.",
+      "No simulator pixel copying: all output PNG/canvas pixels must be rendered directly from app SceneTree via Skia (CanvasKit).",
+      "Mandatory visual QA: every UI change must be visually verified via agy --dangerously-skip-permissions --disable-slash-commands -p with 0 FAIL.",
+      "assumed: Work directly on main branch with atomic milestone commits (P1..P4) because .build and node_modules are local and existing git history commits milestones directly on main; reversible via git reset."
+    ],
+    "whenToStop": "P1, P2, P3, and P4 are all status=complete with tree-bound evidence in ledger.jsonl, full bun test 100% pass (0 fail, 0 node/npm), headless Chrome E2E pass (0 console/page errors), all external-apps git diff 0 lines, agy -p unified visual QA 0 FAIL across all screens, atomic commits landed, and temp files/processes cleaned with receipts."
+  },
+  "goals": [
+    {
+      "id": "P1",
+      "title": "Remove app-specific overrides & generalize SwiftUI/RN layout and component engine",
+      "rigor": "HEAVY",
+      "status": "in_progress",
+      "outcome": "SwiftUI (List, NavigationStack/SplitView, Toggle, ScrollView, CircleImage) and RN (View, Text, Image, Pressable) layout & continuous squircle rendering are handled by generic engines in packages/core and packages/react-native, with G1 (list, favorites, detail) and G2 (stickersmash) <1.0% RGBA diff and 0 FAIL in agy -p.",
+      "criteria": [
+        {
+          "id": "P1-C1",
+          "description": "Generic Yoga/Flex layout + iOS continuous squircle rounding + generic SwiftUI & RN component engines replace app-specific layout hacks in landmarks-runner.ts and stickersmash-runner.ts",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p1-engine-report.json"
+        },
+        {
+          "id": "P1-C2",
+          "description": "G1 (list, favorites, detail) and G2 (stickersmash) achieve <1.0% RGBA diff vs iOS 27.2 Simulator and full bun test passes 100%",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p1-parity-report.json"
+        },
+        {
+          "id": "P1-C3",
+          "description": "agy -p visual verification of all 12 G1+G2 PNGs (sim, openpeach, diff) returns 0 FAIL",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p1-visual-qa.txt"
+        }
+      ]
+    },
+    {
+      "id": "P2",
+      "title": "Compile unmodified SwiftUI-Landmarks + OpenPeachSwiftUI to single SwiftWasm .wasm and run directly in browser",
+      "rigor": "HEAVY",
+      "status": "pending",
+      "outcome": "Unmodified external-apps/SwiftUI-Landmarks + swift/OpenPeachSwiftUI compiles via swift 6.4.3 + swift-6.4.3-RELEASE_wasm into packages/web/public/openpeach_landmarks.wasm and executes directly inside packages/web in headless Chrome to emit SceneTree and render via CanvasKit/Skia without macOS host binary execution.",
+      "criteria": [
+        {
+          "id": "P2-C1",
+          "description": "Single .wasm binary compiled from unmodified external-apps/SwiftUI-Landmarks + swift/OpenPeachSwiftUI using ~/.swiftly/bin/swift 6.4.3 wasm SDK",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p2-wasm-build.json"
+        },
+        {
+          "id": "P2-C2",
+          "description": "Headless Chrome loads openpeach_landmarks.wasm directly, executes SwiftUI-Landmarks SceneTree generation in-browser, and renders via CanvasKit/Skia with 0 console/page errors",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p2-browser-wasm.png"
+        },
+        {
+          "id": "P2-C3",
+          "description": "agy -p visual verification of browser-rendered SwiftWasm screenshot returns 0 FAIL",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p2-visual-qa.txt"
+        }
+      ]
+    },
+    {
+      "id": "P3",
+      "title": "Real-time browser interaction & state machine E2E for SwiftWasm Landmarks and RN StickerSmash",
+      "rigor": "HEAVY",
+      "status": "pending",
+      "outcome": "Pointer/tap/scroll/back events in packages/web round-trip to in-browser SwiftWasm and RN runtimes, verified by headless Chrome E2E with 0 console/page errors.",
+      "criteria": [
+        {
+          "id": "P3-C1",
+          "description": "SwiftUI-Landmarks Chrome E2E: click Favorites only toggle -> 3 rows -> click Turtle Rock -> LandmarkDetail -> click Back -> list",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p3-landmarks-e2e.json"
+        },
+        {
+          "id": "P3-C2",
+          "description": "StickerSmash Chrome E2E: click button -> real state transition + native module bridge invocation verified",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p3-stickersmash-e2e.json"
+        },
+        {
+          "id": "P3-C3",
+          "description": "agy -p visual verification of interactive E2E state screenshots returns 0 FAIL",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p3-visual-qa.txt"
+        }
+      ]
+    },
+    {
+      "id": "P4",
+      "title": "Universal tile-based MapView renderer + new unmodified external app generalization proof",
+      "rigor": "HEAVY",
+      "status": "pending",
+      "outcome": "Procedural MapView is replaced by a universal Web Mercator tile/vector renderer with local cache supporting arbitrary (lat, lon, span) coordinates, and a newly cloned unmodified external app runs & renders via the generic OpenPeach engine (zero app-specific runner code) with <1.0% iOS 27.2 Simulator diff and 0 FAIL in agy -p.",
+      "criteria": [
+        {
+          "id": "P4-C1",
+          "description": "Universal tile-based MapView renders arbitrary (lat, lon, span) with local disk cache and maintains <1.0% diff on Landmarks detail",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-mapview-report.json"
+        },
+        {
+          "id": "P4-C2",
+          "description": "New unmodified external app in external-apps/ (git diff 0 lines) executes via generic OpenPeach runner without app-specific runner code and achieves <1.0% RGBA diff vs iOS 27.2 Simulator",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-new-app-report.json"
+        },
+        {
+          "id": "P4-C3",
+          "description": "Final unified agy -p visual verification across all screens (G1, G2, P2/P3 browser, P4 new app + MapView) returns 0 FAIL and full bun test passes 100%",
+          "evidence": ".omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-final-visual-qa.txt"
+        }
+      ]
+    }
+  ]
+}

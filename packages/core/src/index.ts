@@ -43,6 +43,7 @@ export type {
 
 export {
   getCanvasKit,
+  makeContinuousRoundedRectPath,
   measureTextWithSkia,
   installSkiaTextMeasurer,
   renderSceneWithSkia,
@@ -54,6 +55,16 @@ export type {
   SkiaRenderOptions,
   SkiaRenderResult,
 } from './skia-renderer.ts';
+
+export { SF_SYMBOLS, resolveSFSymbolPath, buildIOSStatusBar } from './ios-chrome.ts';
+export type { IOSStatusBarOptions } from './ios-chrome.ts';
+
+export { lowerSwiftUIScene } from './swiftui-engine.ts';
+export type {
+  ResolvedImageAsset,
+  SwiftUIImageResolver,
+  SwiftUILowerOptions,
+} from './swiftui-engine.ts';
 
 export { FrameLoop, DEVICE_PROFILES } from './frameloop.ts';
 export type { DeviceProfile, InputEvent, FrameLoopOptions, FrameSnapshot } from './frameloop.ts';

@@ -47,12 +47,30 @@ export interface LinearGradientStyle {
 }
 
 export interface NodeStyle {
+  position?: 'relative' | 'absolute';
+  top?: number;
+  left?: number;
+  right?: number;
+  bottom?: number;
   flex?: number;
   flexDirection?: 'row' | 'column';
   alignItems?: 'flex-start' | 'center' | 'flex-end' | 'stretch';
   alignSelf?: 'auto' | 'flex-start' | 'center' | 'flex-end' | 'stretch';
-  justifyContent?: 'flex-start' | 'center' | 'flex-end' | 'space-between';
+  justifyContent?:
+    | 'flex-start'
+    | 'center'
+    | 'flex-end'
+    | 'space-between'
+    | 'space-around'
+    | 'space-evenly';
   gap?: number;
+  margin?: number;
+  marginVertical?: number;
+  marginHorizontal?: number;
+  marginTop?: number;
+  marginBottom?: number;
+  marginLeft?: number;
+  marginRight?: number;
   padding?: number;
   paddingVertical?: number;
   paddingHorizontal?: number;
@@ -65,6 +83,7 @@ export interface NodeStyle {
   backgroundColor?: string;
   linearGradient?: LinearGradientStyle;
   borderRadius?: number;
+  cornerCurve?: 'continuous' | 'circular';
   borderColor?: string;
   borderWidth?: number;
   shadowColor?: string;
@@ -75,6 +94,7 @@ export interface NodeStyle {
   fontFamily?: string;
   fontSize?: number;
   fontWeight?: string | number;
+  letterSpacing?: number;
   lineHeight?: number;
   textAlign?: 'left' | 'center' | 'right' | 'justify' | 'start' | 'end';
   maxLines?: number;
@@ -246,14 +266,36 @@ export function measureText(
   };
 }
 
+function shiftLayoutSubtree(node: LayoutNode, dx: number, dy: number): void {
+  if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
+  node.modelRect = {
+    ...node.modelRect,
+    x: Math.round((node.modelRect.x + dx) * 100) / 100,
+    y: Math.round((node.modelRect.y + dy) * 100) / 100,
+  };
+  node.presentationRect = {
+    ...node.presentationRect,
+    x: Math.round((node.presentationRect.x + dx) * 100) / 100,
+    y: Math.round((node.presentationRect.y + dy) * 100) / 100,
+  };
+  for (const child of node.children) {
+    shiftLayoutSubtree(child, dx, dy);
+  }
+}
+
 /**
- * Clean-room Flexbox-inspired layout engine for the Model Layer.
- * Computes exact { x, y, width, height } rects for every node in the tree.
+ * Clean-room Yoga-compatible Flexbox layout engine for the Model Layer.
+ * Computes exact { x, y, width, height } rects for every node in the tree,
+ * supporting proportional `flex`, `justifyContent`, `alignItems`, `alignSelf`,
+ * shrink-to-fit hug-content rows/columns, `gap`, `margin*`, `padding*`,
+ * and `position: 'absolute'`.
  */
 export function computeLayout(
   node: SceneNodeInput,
-  available: Rect = { x: 0, y: 0, width: 393, height: 852 }
+  available: Rect = { x: 0, y: 0, width: 393, height: 852 },
+  options: { stretchCrossAxis?: boolean } = {}
 ): LayoutNode {
+  const stretchCrossAxis = options.stretchCrossAxis ?? true;
   const style = node.style ?? {};
   const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
   const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
@@ -276,74 +318,166 @@ export function computeLayout(
 
   const direction = style.flexDirection ?? 'column';
   const gap = style.gap ?? 0;
-  const children = node.children ?? [];
+  const allChildren = node.children ?? [];
+  const flowChildren = allChildren.filter((c) => c.style?.position !== 'absolute');
+  const absChildren = allChildren.filter((c) => c.style?.position === 'absolute');
 
   const innerX = available.x + padLeft;
   const innerY = available.y + padTop;
-  const innerWidth = Math.max(0, width - padLeft - padRight);
+  let innerWidth = Math.max(0, width - padLeft - padRight);
   const innerHeight =
     height != null
       ? Math.max(0, height - padTop - padBottom)
       : Math.max(0, available.height - padTop - padBottom);
 
-  const laidOutChildren: LayoutNode[] = [];
+  const laidOutFlow: LayoutNode[] = [];
 
   if (direction === 'row') {
-    const totalGap = gap * Math.max(0, children.length - 1);
-    const flexChildren = children.filter((c) => (c.style?.flex ?? 0) > 0);
+    const isHugWidth = style.width == null && (style.flex ?? 0) === 0 && !stretchCrossAxis;
+    const totalGap = gap * Math.max(0, flowChildren.length - 1);
+    const flexChildren = flowChildren.filter((c) => (c.style?.flex ?? 0) > 0);
     const totalFlex = flexChildren.reduce((sum, c) => sum + (c.style?.flex ?? 0), 0);
 
     let fixedWidth = 0;
-    const preMeasured = children.map((child) => {
+    const preMeasured = flowChildren.map((child) => {
       if ((child.style?.flex ?? 0) > 0) return null;
-      const measured = computeLayout(child, {
-        x: 0,
-        y: 0,
-        width: child.style?.width ?? innerWidth,
-        height: child.style?.height ?? innerHeight,
-      });
+      if (isHugWidth && child.type === 'Text' && child.style?.width == null) {
+        const fontSize = child.style?.fontSize ?? 16;
+        const textStyle: NodeStyle = {
+          ...child.style,
+          letterSpacing: child.style?.letterSpacing ?? (fontSize === 16 ? -0.31 : undefined),
+          maxLines: child.style?.maxLines ?? 1,
+        };
+        const measured = computeLayout(
+          { ...child, style: textStyle },
+          { x: 0, y: 0, width: 1000, height: 1000 },
+          { stretchCrossAxis: false }
+        );
+        const exactW = Math.ceil(measured.modelRect.width);
+        const exactH = Math.ceil(measured.modelRect.height);
+        measured.modelRect.width = exactW;
+        measured.modelRect.height = exactH;
+        measured.presentationRect = { ...measured.modelRect, width: exactW + 6 };
+        fixedWidth += exactW;
+        return measured;
+      }
+      const measured = computeLayout(
+        child,
+        {
+          x: 0,
+          y: 0,
+          width: child.style?.width ?? innerWidth,
+          height: child.style?.height ?? innerHeight,
+        },
+        { stretchCrossAxis: false }
+      );
       fixedWidth += measured.modelRect.width;
       return measured;
     });
 
+    if (isHugWidth && totalFlex === 0) {
+      innerWidth = fixedWidth + totalGap;
+      width = innerWidth + padLeft + padRight;
+    }
+
     const remainingWidth = Math.max(0, innerWidth - fixedWidth - totalGap);
+    const contentW =
+      (totalFlex > 0 ? innerWidth - totalGap : fixedWidth) + totalGap;
+    const freeW = Math.max(0, innerWidth - contentW);
+    const justify = style.justifyContent ?? 'flex-start';
+
     let cursorX = innerX;
+    let extraGap = 0;
+    if (justify === 'center') cursorX = innerX + freeW / 2;
+    else if (justify === 'flex-end') cursorX = innerX + freeW;
+    else if (justify === 'space-between' && flowChildren.length > 1) {
+      extraGap = freeW / (flowChildren.length - 1);
+    } else if (justify === 'space-around' && flowChildren.length > 0) {
+      extraGap = freeW / flowChildren.length;
+      cursorX = innerX + extraGap / 2;
+    } else if (justify === 'space-evenly' && flowChildren.length > 0) {
+      extraGap = freeW / (flowChildren.length + 1);
+      cursorX = innerX + extraGap;
+    }
+
     let maxChildHeight = 0;
 
-    children.forEach((child, idx) => {
+    flowChildren.forEach((child, idx) => {
       const flex = child.style?.flex ?? 0;
-      const childW =
-        flex > 0
-          ? (remainingWidth * flex) / totalFlex
-          : preMeasured[idx]!.modelRect.width;
-      const laid = computeLayout(child, {
-        x: cursorX,
-        y: innerY,
-        width: childW,
-        height: child.style?.height ?? innerHeight,
-      });
-      laidOutChildren.push(laid);
-      cursorX += laid.modelRect.width + gap;
+      let laid: LayoutNode;
+      if (flex > 0) {
+        const childW = (remainingWidth * flex) / totalFlex;
+        laid = computeLayout(
+          child,
+          {
+            x: cursorX,
+            y: innerY,
+            width: childW,
+            height: child.style?.height ?? innerHeight,
+          },
+          { stretchCrossAxis: (style.alignItems ?? 'stretch') === 'stretch' }
+        );
+      } else if (isHugWidth && child.type === 'Text' && child.style?.width == null) {
+        laid = preMeasured[idx]!;
+        shiftLayoutSubtree(laid, cursorX - laid.modelRect.x, innerY - laid.modelRect.y);
+      } else {
+        const childW = preMeasured[idx]!.modelRect.width;
+        laid = computeLayout(
+          child,
+          {
+            x: cursorX,
+            y: innerY,
+            width: childW,
+            height: child.style?.height ?? innerHeight,
+          },
+          { stretchCrossAxis: false }
+        );
+      }
+      laidOutFlow.push(laid);
+      cursorX += laid.modelRect.width + gap + extraGap;
       maxChildHeight = Math.max(maxChildHeight, laid.modelRect.height);
     });
 
     if (height == null) {
       height = maxChildHeight + padTop + padBottom;
     }
+    const finalInnerH = Math.max(0, height - padTop - padBottom);
+    const align = style.alignItems ?? 'stretch';
+    if (align === 'center' || align === 'flex-end') {
+      for (const laid of laidOutFlow) {
+        const childAlign =
+          laid.style?.alignSelf && laid.style.alignSelf !== 'auto'
+            ? laid.style.alignSelf
+            : align;
+        let targetY = innerY;
+        if (childAlign === 'center') {
+          targetY = innerY + (finalInnerH - laid.modelRect.height) / 2;
+        } else if (childAlign === 'flex-end') {
+          targetY = innerY + (finalInnerH - laid.modelRect.height);
+        }
+        shiftLayoutSubtree(laid, 0, targetY - laid.modelRect.y);
+      }
+    }
   } else {
-    const totalGap = gap * Math.max(0, children.length - 1);
-    const flexChildren = children.filter((c) => (c.style?.flex ?? 0) > 0);
+    const align = style.alignItems ?? 'stretch';
+    const childStretch = stretchCrossAxis && align === 'stretch';
+    const totalGap = gap * Math.max(0, flowChildren.length - 1);
+    const flexChildren = flowChildren.filter((c) => (c.style?.flex ?? 0) > 0);
     const totalFlex = flexChildren.reduce((sum, c) => sum + (c.style?.flex ?? 0), 0);
 
     let fixedHeight = 0;
-    const preMeasured = children.map((child) => {
+    const preMeasured = flowChildren.map((child) => {
       if ((child.style?.flex ?? 0) > 0) return null;
-      const measured = computeLayout(child, {
-        x: innerX,
-        y: 0,
-        width: child.style?.width ?? innerWidth,
-        height: child.style?.height ?? innerHeight,
-      });
+      const measured = computeLayout(
+        child,
+        {
+          x: innerX,
+          y: 0,
+          width: child.style?.width ?? innerWidth,
+          height: child.style?.height ?? innerHeight,
+        },
+        { stretchCrossAxis: childStretch }
+      );
       fixedHeight += measured.modelRect.height;
       return measured;
     });
@@ -351,42 +485,124 @@ export function computeLayout(
     const remainingHeight = Math.max(0, innerHeight - fixedHeight - totalGap);
     let cursorY = innerY - (node.scrollOffset ?? 0);
 
-    children.forEach((child, idx) => {
+    flowChildren.forEach((child, idx) => {
       const flex = child.style?.flex ?? 0;
       const childH =
         flex > 0
           ? (remainingHeight * flex) / totalFlex
           : preMeasured[idx]!.modelRect.height;
-      const childW = child.style?.width ?? innerWidth;
-      let childX = innerX;
-      if (style.alignItems === 'center') {
-        childX = innerX + (innerWidth - childW) / 2;
-      } else if (style.alignItems === 'flex-end') {
-        childX = innerX + (innerWidth - childW);
+      const measuredW = flex > 0 ? (child.style?.width ?? innerWidth) : preMeasured[idx]!.modelRect.width;
+      const childW =
+        child.style?.width ??
+        (flex > 0 && childStretch ? innerWidth : childStretch ? innerWidth : measuredW);
+
+      let laid: LayoutNode;
+      if (flex > 0) {
+        laid = computeLayout(
+          child,
+          {
+            x: innerX,
+            y: cursorY,
+            width: childW,
+            height: childH,
+          },
+          { stretchCrossAxis: childStretch }
+        );
+        // Ensure proportional flex height is honored when child has no explicit height
+        if (child.style?.height == null && Math.abs(laid.modelRect.height - childH) > 0.5) {
+          laid.modelRect.height = Math.round(childH * 100) / 100;
+          laid.presentationRect = { ...laid.modelRect };
+        }
+      } else {
+        laid = preMeasured[idx]!;
+        shiftLayoutSubtree(laid, innerX - laid.modelRect.x, cursorY - laid.modelRect.y);
       }
 
-      const laid = computeLayout(child, {
-        x: childX,
-        y: cursorY,
-        width: childW,
-        height: childH,
-      });
-      laidOutChildren.push(laid);
+      laidOutFlow.push(laid);
       cursorY += laid.modelRect.height + gap;
     });
 
+    // Shrink-to-fit width for non-stretched column containers without explicit width
+    if (!stretchCrossAxis && style.width == null && laidOutFlow.length > 0) {
+      const maxChildW = laidOutFlow.reduce((m, c) => Math.max(m, c.modelRect.width), 0);
+      if (maxChildW > 0) {
+        innerWidth = maxChildW;
+        width = maxChildW + padLeft + padRight;
+      }
+    }
+
+    const contentH =
+      laidOutFlow.reduce((s, c) => s + c.modelRect.height, 0) + totalGap;
     if (height == null) {
-      const contentH =
-        laidOutChildren.reduce((s, c) => s + c.modelRect.height, 0) + totalGap;
       height = contentH + padTop + padBottom;
     }
+
+    const finalInnerH = Math.max(0, height - padTop - padBottom);
+    const freeH = Math.max(0, finalInnerH - contentH);
+    const justify = style.justifyContent ?? 'flex-start';
+
+    let yOffset = 0;
+    let extraGap = 0;
+    if (justify === 'center') yOffset = freeH / 2;
+    else if (justify === 'flex-end') yOffset = freeH;
+    else if (justify === 'space-between' && laidOutFlow.length > 1) {
+      extraGap = freeH / (laidOutFlow.length - 1);
+    } else if (justify === 'space-around' && laidOutFlow.length > 0) {
+      extraGap = freeH / laidOutFlow.length;
+      yOffset = extraGap / 2;
+    } else if (justify === 'space-evenly' && laidOutFlow.length > 0) {
+      extraGap = freeH / (laidOutFlow.length + 1);
+      yOffset = extraGap;
+    }
+
+    laidOutFlow.forEach((laid, idx) => {
+      const childAlign =
+        laid.style?.alignSelf && laid.style.alignSelf !== 'auto'
+          ? laid.style.alignSelf
+          : align;
+      let targetX = innerX;
+      if (childAlign === 'center') {
+        targetX = innerX + (innerWidth - laid.modelRect.width) / 2;
+      } else if (childAlign === 'flex-end') {
+        targetX = innerX + (innerWidth - laid.modelRect.width);
+      }
+      const dy = yOffset + idx * extraGap;
+      shiftLayoutSubtree(laid, targetX - laid.modelRect.x, dy);
+    });
   }
+
+  const finalH = height ?? 0;
+
+  // Layout position: 'absolute' children relative to this container's border box
+  const laidOutAbs: LayoutNode[] = absChildren.map((child) => {
+    const cs = child.style ?? {};
+    const absW = cs.width ?? (cs.left != null && cs.right != null ? Math.max(0, width - cs.left - cs.right) : width);
+    const absH = cs.height ?? (cs.top != null && cs.bottom != null ? Math.max(0, finalH - cs.top - cs.bottom) : finalH);
+    const absX =
+      available.x +
+      (cs.left != null ? cs.left : cs.right != null ? width - absW - cs.right : 0);
+    const absY =
+      available.y +
+      (cs.top != null ? cs.top : cs.bottom != null ? finalH - absH - cs.bottom : 0);
+    return computeLayout(
+      child,
+      { x: absX, y: absY, width: absW, height: absH },
+      { stretchCrossAxis: false }
+    );
+  });
+
+  // Preserve original child z-order
+  let flowIdx = 0;
+  let absIdx = 0;
+  const laidOutChildren: LayoutNode[] = allChildren.map((c) =>
+    c.style?.position === 'absolute' ? laidOutAbs[absIdx++]! : laidOutFlow[flowIdx++]!
+  );
 
   const modelRect: Rect = {
     x: Math.round(available.x * 100) / 100,
     y: Math.round(available.y * 100) / 100,
     width: Math.round(width * 100) / 100,
-    height: Math.round((height ?? 0) * 100) / 100,
+    height: Math.round(finalH * 100) / 100,
   };
 
   return {
