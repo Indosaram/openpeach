@@ -1,29 +1,36 @@
 {
   "name": "openpeach",
-  "version": "0.1.0",
-  "description": "Open-source clean-room mobile UI simulator for running iOS/React Native/Swift scene graphs in the browser and headless QA",
+  "version": "0.2.0",
+  "description": "Open-source Bun-powered clean-room mobile UI simulator (C++20 + Bun FFI, Swift 6, React Native, Kotlin/Compose, WebGPU/Canvas2D, WebSocket Scene Streaming, Pixel-Diff & Detox QA)",
   "type": "module",
   "license": "MIT",
+  "workspaces": [
+    "packages/*"
+  ],
   "bin": {
-    "openpeach": "./packages/cli/src/cli.js"
+    "openpeach": "./packages/cli/src/cli.ts"
   },
   "scripts": {
-    "serve": "node packages/cli/src/cli.js serve",
-    "test": "node --test packages/core/test/*.test.js",
-    "qa": "node packages/cli/src/cli.js test",
-    "inspect": "node packages/cli/src/cli.js inspect",
-    "test:swift": "swift test --package-path swift/OpenPeachUI"
+    "build:native": "cmake -S native/engine -B native/engine/build && cmake --build native/engine/build",
+    "serve": "bun packages/cli/src/cli.ts serve",
+    "test": "bun test",
+    "qa": "bun packages/cli/src/cli.ts test",
+    "inspect": "bun packages/cli/src/cli.ts inspect",
+    "test:swift": "swift test --package-path swift/OpenPeachKit && swift test --package-path swift/OpenPeachUI",
+    "test:kotlin": "kotlinc kotlin/OpenPeachCompose/src/OpenPeachCompose.kt -include-runtime -d /tmp/openpeach-compose.jar && java -jar /tmp/openpeach-compose.jar && rm -f /tmp/openpeach-compose.jar"
   },
   "keywords": [
+    "bun",
     "ios",
+    "android",
     "simulator",
     "mobile",
     "qa",
-    "canvas",
     "webgpu",
     "webassembly",
     "clean-room",
     "swiftui",
-    "react-native"
+    "react-native",
+    "jetpack-compose"
   ]
 }

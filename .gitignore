@@ -1,6 +1,9 @@
 node_modules/
 .DS_Store
+native/engine/build/
 swift/OpenPeachUI/.build/
+swift/OpenPeachKit/.build/
 dist/
 coverage/
 *.log
+*.oprec

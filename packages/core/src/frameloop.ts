@@ -1,0 +1,247 @@
+/**
+ * OpenPeach Deterministic Frame Loop
+ *
+ * Mirrors Peach's frame-loop contract:
+ * 1. One shared frameNumber & displayTimestampMs per tick
+ * 2. Drain input queue up to displayTimestampMs
+ * 3. Step compositor-owned spring animations via native C++20 engine
+ * 4. Compute model layout, synchronize presentation layer, and compute damage rects
+ * 5. Emit deterministic frame snapshot & native FNV-1a sceneHash for QA verification
+ */
+
+import { nativeHash, nativeStepSpring, type SpringState } from './ffi.ts';
+import {
+  computeDamageRects,
+  computeLayout,
+  hitTest,
+  type DamageRect,
+  type LayoutNode,
+  type PresentationTransform,
+  type SceneNodeInput,
+} from './scene.ts';
+
+export interface DeviceProfile {
+  name: string;
+  width: number;
+  height: number;
+  scale: number;
+  fps: number;
+}
+
+export const DEVICE_PROFILES: Record<string, DeviceProfile> = {
+  'iphone-17-pro': { name: 'iPhone 17 Pro', width: 393, height: 852, scale: 3, fps: 60 },
+  'iphone-se': { name: 'iPhone SE', width: 375, height: 667, scale: 2, fps: 60 },
+};
+
+export type InputEvent =
+  | { type: 'tap'; x: number; y: number; timestampMs?: number }
+  | { type: 'text'; testID?: string; value: string; timestampMs?: number }
+  | { type: 'scroll'; testID?: string; x?: number; y?: number; deltaY: number; timestampMs?: number };
+
+interface QueuedInputEvent {
+  type: 'tap' | 'text' | 'scroll';
+  x?: number;
+  y?: number;
+  testID?: string;
+  value?: string;
+  deltaY?: number;
+  timestampMs: number;
+}
+
+export interface FrameLoopOptions {
+  renderRoot: () => SceneNodeInput;
+  profile?: string;
+  deterministic?: boolean;
+}
+
+export interface FrameSnapshot {
+  frameNumber: number;
+  displayTimestampMs: number;
+  scene: LayoutNode;
+  sceneHash: string;
+  damageRects: DamageRect[];
+  missedFrames: number;
+}
+
+const ANIMATABLE_PROPS: readonly (keyof PresentationTransform)[] = [
+  'translateX',
+  'translateY',
+  'scale',
+  'opacity',
+];
+
+export class FrameLoop {
+  renderRoot: () => SceneNodeInput;
+  profile: DeviceProfile;
+  deterministic: boolean;
+  frameNumber = 0;
+  displayTimestampMs = 0;
+  missedFrames = 0;
+  inputQueue: QueuedInputEvent[] = [];
+  springs: Map<string, SpringState> = new Map();
+  scene: LayoutNode | null = null;
+  lastDamageRects: DamageRect[] = [];
+  focusedTestId: string | null = null;
+
+  constructor({ renderRoot, profile = 'iphone-17-pro', deterministic = true }: FrameLoopOptions) {
+    this.renderRoot = renderRoot;
+    this.profile = DEVICE_PROFILES[profile] ?? DEVICE_PROFILES['iphone-17-pro']!;
+    this.deterministic = deterministic;
+
+    // Initial mount commit
+    this.step(0);
+  }
+
+  enqueueInput(event: InputEvent): void {
+    this.inputQueue.push({
+      ...event,
+      timestampMs: event.timestampMs ?? this.displayTimestampMs,
+    });
+  }
+
+  /**
+   * Advances the simulator by one frame (default 16.6667ms for 60fps).
+   */
+  step(dtMs: number = 1000 / this.profile.fps): FrameSnapshot {
+    const frameBudgetMs = 1000 / this.profile.fps;
+    if (this.frameNumber > 0 && dtMs > frameBudgetMs * 1.5) {
+      this.missedFrames += Math.max(1, Math.floor(dtMs / frameBudgetMs) - 1);
+    }
+
+    this.frameNumber += 1;
+    this.displayTimestampMs = Math.round((this.displayTimestampMs + dtMs) * 1000) / 1000;
+
+    // 1. Drain input queue up to displayTimestampMs
+    const pending = this.inputQueue.filter((e) => e.timestampMs <= this.displayTimestampMs);
+    this.inputQueue = this.inputQueue.filter((e) => e.timestampMs > this.displayTimestampMs);
+
+    for (const evt of pending) {
+      this._dispatchInput(evt);
+    }
+
+    // 2. Render app tree & compute model layout
+    const prevScene = this.scene;
+    const rawTree = this.renderRoot();
+    const laidOut = computeLayout(rawTree, {
+      x: 0,
+      y: 0,
+      width: this.profile.width,
+      height: this.profile.height,
+    });
+
+    // 3. Step spring animations on presentation layer (compositor-owned, native C++20)
+    const dtSec = dtMs > 0 ? dtMs / 1000 : 1 / this.profile.fps;
+    this._applyPresentationSprings(laidOut, dtSec, 'root');
+
+    // 4. Compute damage rects between previous and current frame
+    const damageRects = computeDamageRects(prevScene, laidOut);
+
+    this.scene = laidOut;
+    this.lastDamageRects = damageRects;
+
+    return {
+      frameNumber: this.frameNumber,
+      displayTimestampMs: this.displayTimestampMs,
+      scene: this.scene,
+      sceneHash: this.computeSceneHash(),
+      damageRects,
+      missedFrames: this.missedFrames,
+    };
+  }
+
+  private _dispatchInput(evt: QueuedInputEvent): void {
+    if (!this.scene) return;
+
+    if (evt.type === 'tap' && evt.x != null && evt.y != null) {
+      const target = hitTest(this.scene, evt.x, evt.y, true);
+      if (target) {
+        if (target.type === 'TextInput') {
+          this.focusedTestId = target.testID ?? null;
+        }
+        if (typeof target.onPress === 'function') {
+          target.onPress({ x: evt.x, y: evt.y, frameNumber: this.frameNumber });
+        }
+      }
+    } else if (evt.type === 'text') {
+      const targetId = evt.testID ?? this.focusedTestId;
+      const target = this._findNode(this.scene, (n) => n.testID === targetId);
+      if (target && typeof target.onChangeText === 'function') {
+        target.onChangeText(evt.value ?? '');
+      }
+    } else if (evt.type === 'scroll') {
+      const target = evt.testID
+        ? this._findNode(this.scene, (n) => n.testID === evt.testID)
+        : hitTest(
+            this.scene,
+            evt.x ?? this.profile.width / 2,
+            evt.y ?? this.profile.height / 2,
+            true
+          );
+      if (target && typeof target.onScroll === 'function') {
+        target.onScroll(evt.deltaY ?? 0);
+      }
+    }
+  }
+
+  private _findNode(
+    node: LayoutNode | null,
+    predicate: (n: LayoutNode) => boolean
+  ): LayoutNode | null {
+    if (!node) return null;
+    if (predicate(node)) return node;
+    for (const child of node.children ?? []) {
+      const found = this._findNode(child, predicate);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  private _applyPresentationSprings(node: LayoutNode, dtSec: number, path: string): void {
+    const keyBase = node.testID ?? path;
+
+    for (const prop of ANIMATABLE_PROPS) {
+      const target = node.presentationTransform[prop];
+      const springKey = `${keyBase}:${prop}`;
+      if (!node.spring) {
+        this.springs.set(springKey, { value: target, velocity: 0, settled: true });
+        continue;
+      }
+
+      const prev = this.springs.get(springKey) ?? { value: target, velocity: 0, settled: true };
+      const next = nativeStepSpring(
+        prev,
+        target,
+        dtSec,
+        node.spring === true ? undefined : node.spring
+      );
+      this.springs.set(springKey, next);
+      node.presentationTransform[prop] = Math.round(next.value * 1000) / 1000;
+    }
+
+    (node.children ?? []).forEach((child, idx) => {
+      this._applyPresentationSprings(child, dtSec, `${path}.${idx}`);
+    });
+  }
+
+  /**
+   * Produces a fast deterministic FNV-1a hash of the current presentation scene
+   * via the C++20 native engine so CI can verify frame-for-frame reproducibility.
+   */
+  computeSceneHash(): string {
+    const snapshot = JSON.stringify(this._serializeForHash(this.scene));
+    return nativeHash(snapshot);
+  }
+
+  private _serializeForHash(node: LayoutNode | null): unknown {
+    if (!node) return null;
+    return {
+      t: node.type,
+      id: node.testID ?? null,
+      txt: node.text ?? null,
+      r: node.presentationRect,
+      tr: node.presentationTransform,
+      g: node.glassEffect ?? null,
+      c: (node.children ?? []).map((ch) => this._serializeForHash(ch)),
+    };
+  }
+}

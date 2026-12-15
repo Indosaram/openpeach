@@ -1,0 +1,81 @@
+{
+  "runId": "openpeach-full-20261215-2041",
+  "repo": "/Users/indo/code/project/openpeach",
+  "runtime": "bun 1.4.0",
+  "objective": {
+    "outcome": "OpenPeach is a complete Bun-powered, clean-room open-source mobile simulator implementing every major architectural subsystem from the public Peach whitepaper (native C++20 compositor + Bun FFI, clean-room iOS Swift + React Native + Android Kotlin/Compose SDKs, deferred SDK module registry, multi-worker WebGPU/Canvas2D browser host with Liquid Glass, CPU-only WebSocket scene streaming & go-live recording replay, and pixel-diff/Detox QA harness) with all automated tests and live real-surface checks passing.",
+    "whenToStop": "All 5 goals are status=complete in goals.json with tree-bound PASS evidence, real-surface verification artifacts, paired cleanup receipts in ledger.jsonl, and independent verifier sign-off on main."
+  },
+  "goals": [
+    {
+      "id": "g1-bun-core-engine",
+      "title": "Bun Workspace Migration + Native C++20 Compositor Engine & Bun FFI",
+      "rigor": "HEAVY",
+      "status": "in_progress",
+      "deliverables": [
+        "package.json (Bun workspaces + scripts)",
+        "native/engine/CMakeLists.txt",
+        "native/engine/openpeach_engine.hpp",
+        "native/engine/openpeach_engine.cpp",
+        "packages/core/src/ffi.ts",
+        "packages/core/src/scene.ts",
+        "packages/core/src/frameloop.ts",
+        "packages/core/src/deferred-sdk.ts",
+        "packages/core/test/core.test.ts"
+      ]
+    },
+    {
+      "id": "g2-cleanroom-frameworks",
+      "title": "Clean-Room Platform Frameworks: iOS Swift (UIKit/SwiftUI/CoreAnimation/Foundation), React Native + NativeModules, Android Kotlin/Compose",
+      "rigor": "HEAVY",
+      "status": "in_progress",
+      "deliverables": [
+        "swift/OpenPeachKit/Package.swift",
+        "swift/OpenPeachKit/Sources/OpenPeachKit/OpenPeachKit.swift",
+        "swift/OpenPeachKit/Tests/OpenPeachKitTests/OpenPeachKitTests.swift",
+        "packages/react-native/src/index.ts",
+        "packages/react-native/test/react-native.test.ts",
+        "kotlin/OpenPeachCompose/src/OpenPeachCompose.kt"
+      ]
+    },
+    {
+      "id": "g3-streaming-webgpu-host",
+      "title": "Bun WebSocket Scene Streaming, Playout Buffer, Recording/Go-Live Resume & Multi-Worker WebGPU/Canvas2D Browser Host",
+      "rigor": "HEAVY",
+      "status": "in_progress",
+      "deliverables": [
+        "packages/streaming/src/protocol.ts",
+        "packages/streaming/src/recorder.ts",
+        "packages/streaming/src/playout.ts",
+        "packages/streaming/test/streaming.test.ts",
+        "packages/web/public/index.html",
+        "packages/web/public/compositor-worker.js",
+        "packages/cli/src/cli.ts"
+      ]
+    },
+    {
+      "id": "g4-qa-pixeldiff-detox",
+      "title": "Pixel-Diff Grading Harness, Network Replay, Byte-Budget Guard & Detox-Compatible Driver",
+      "rigor": "HEAVY",
+      "status": "in_progress",
+      "deliverables": [
+        "packages/qa/src/index.ts",
+        "packages/qa/src/pixel-diff.ts",
+        "packages/qa/src/network-replay.ts",
+        "packages/detox/src/index.ts",
+        "packages/qa/test/qa.test.ts"
+      ]
+    },
+    {
+      "id": "g5-independent-verify",
+      "title": "Independent Verification Gate, Live Real-Surface Checks & Final Atomic Commit",
+      "rigor": "HEAVY",
+      "status": "pending",
+      "deliverables": [
+        ".omo/ulw-loop/openpeach-full-20261215-2041/evidence/verify-report.md",
+        "README.md",
+        "docs/ARCHITECTURE.md"
+      ]
+    }
+  ]
+}

@@ -5,18 +5,40 @@
  * records replayable interaction scripts, and verifies accessibility assertions.
  */
 
-import { buildAccessibilityTree, findByTestId } from './scene.js';
+import { FrameLoop, type FrameSnapshot } from './frameloop.ts';
+import {
+  buildAccessibilityTree,
+  findByTestId,
+  type AccessibilityNode,
+  type LayoutNode,
+} from './scene.ts';
+
+export interface QATraceEntry {
+  action: 'tap' | 'typeText' | 'scroll';
+  target: string;
+  value?: string;
+  deltaY?: number;
+  frame: number;
+  hash: string;
+}
+
+export interface Point {
+  x: number;
+  y: number;
+}
 
 export class QARunner {
-  constructor(frameLoop) {
+  loop: FrameLoop;
+  trace: QATraceEntry[] = [];
+
+  constructor(frameLoop: FrameLoop) {
     this.loop = frameLoop;
-    this.trace = [];
   }
 
-  tap(testIDOrPoint) {
-    let x;
-    let y;
-    let targetLabel;
+  tap(testIDOrPoint: string | Point): FrameSnapshot {
+    let x: number;
+    let y: number;
+    let targetLabel: string;
 
     if (typeof testIDOrPoint === 'string') {
       const node = findByTestId(this.loop.scene, testIDOrPoint);
@@ -37,37 +59,54 @@ export class QARunner {
 
     this.loop.enqueueInput({ type: 'tap', x, y });
     const frame = this.loop.step();
-    this.trace.push({ action: 'tap', target: targetLabel, frame: frame.frameNumber, hash: frame.sceneHash });
+    this.trace.push({
+      action: 'tap',
+      target: targetLabel,
+      frame: frame.frameNumber,
+      hash: frame.sceneHash,
+    });
     return frame;
   }
 
-  typeText(testID, value) {
+  typeText(testID: string, value: string): FrameSnapshot {
     const node = findByTestId(this.loop.scene, testID);
     if (!node) {
       throw new Error(`QARunner.typeText: element with testID="${testID}" not found`);
     }
     this.loop.enqueueInput({ type: 'text', testID, value });
     const frame = this.loop.step();
-    this.trace.push({ action: 'typeText', target: testID, value, frame: frame.frameNumber, hash: frame.sceneHash });
+    this.trace.push({
+      action: 'typeText',
+      target: testID,
+      value,
+      frame: frame.frameNumber,
+      hash: frame.sceneHash,
+    });
     return frame;
   }
 
-  scroll(testID, deltaY) {
+  scroll(testID: string, deltaY: number): FrameSnapshot {
     this.loop.enqueueInput({ type: 'scroll', testID, deltaY });
     const frame = this.loop.step();
-    this.trace.push({ action: 'scroll', target: testID, deltaY, frame: frame.frameNumber, hash: frame.sceneHash });
+    this.trace.push({
+      action: 'scroll',
+      target: testID,
+      deltaY,
+      frame: frame.frameNumber,
+      hash: frame.sceneHash,
+    });
     return frame;
   }
 
-  advanceFrames(count = 10) {
-    let last;
+  advanceFrames(count = 10): FrameSnapshot | undefined {
+    let last: FrameSnapshot | undefined;
     for (let i = 0; i < count; i++) {
       last = this.loop.step();
     }
     return last;
   }
 
-  assertVisible(testID) {
+  assertVisible(testID: string): LayoutNode {
     const node = findByTestId(this.loop.scene, testID);
     if (!node) {
       throw new Error(`Assertion failed: testID="${testID}" is not in the scene tree`);
@@ -78,7 +117,7 @@ export class QARunner {
     return node;
   }
 
-  assertText(testID, expected) {
+  assertText(testID: string, expected: string): LayoutNode {
     const node = this.assertVisible(testID);
     if (node.text !== expected) {
       throw new Error(
@@ -88,7 +127,7 @@ export class QARunner {
     return node;
   }
 
-  inspectTree() {
+  inspectTree(): AccessibilityNode | null {
     return buildAccessibilityTree(this.loop.scene);
   }
 }

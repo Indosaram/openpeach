@@ -3,15 +3,19 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenPeach — Browser Mobile Simulator</title>
+  <title>OpenPeach — Multi-Worker Scene Streaming Simulator</title>
   <style>
     :root {
-      --bg: #0f1117;
-      --panel: #171b24;
-      --border: #262c3a;
-      --text: #e6eaf2;
-      --muted: #8b95a7;
+      --bg: #0c0f16;
+      --panel: #141923;
+      --surface: #0f131c;
+      --border: #252c3b;
+      --text: #e8edf5;
+      --muted: #8b95a8;
       --accent: #ff8a65;
+      --blue: #0a84ff;
+      --green: #30d158;
+      --amber: #ff9f0a;
     }
     * { box-sizing: border-box; }
     body {
@@ -20,7 +24,7 @@
       background: var(--bg);
       color: var(--text);
       display: grid;
-      grid-template-columns: 1fr 420px;
+      grid-template-columns: 1fr 440px;
       min-height: 100vh;
     }
     .stage {
@@ -29,14 +33,32 @@
       align-items: center;
       justify-content: center;
       padding: 24px;
-      gap: 16px;
+      gap: 14px;
     }
+    .status-strip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pill {
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      font-weight: 600;
+      font-size: 11px;
+    }
+    .pill.controller { color: var(--green); border-color: rgba(48, 209, 88, 0.4); }
+    .pill.spectator { color: var(--amber); border-color: rgba(255, 159, 10, 0.4); }
+    .pill.ws-ok { color: #60a5fa; border-color: rgba(96, 165, 250, 0.4); }
     .bezel {
       position: relative;
       padding: 14px;
       border-radius: 52px;
-      background: linear-gradient(145deg, #2a2f3a, #151820);
-      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55), inset 0 0 0 2px rgba(255,255,255,0.08);
+      background: linear-gradient(145deg, #2a303d, #131720);
+      box-shadow: 0 32px 84px rgba(0, 0, 0, 0.6), inset 0 0 0 2px rgba(255, 255, 255, 0.08);
     }
     .island {
       position: absolute;
@@ -55,16 +77,16 @@
       width: 393px;
       height: 852px;
       border-radius: 40px;
-      background: #f2f2f7;
+      background: #dce7f9;
       cursor: pointer;
     }
     .sidebar {
       background: var(--panel);
       border-left: 1px solid var(--border);
-      padding: 20px;
+      padding: 18px 20px;
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 14px;
       overflow-y: auto;
       max-height: 100vh;
     }
@@ -82,26 +104,32 @@
       background: rgba(255, 138, 101, 0.16);
       color: var(--accent);
     }
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
     .controls {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
     }
     button {
-      background: #232938;
+      background: #222938;
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 8px 12px;
-      font-size: 13px;
+      padding: 7px 11px;
+      font-size: 12px;
+      font-weight: 500;
       cursor: pointer;
     }
-    button.primary {
-      background: #007aff;
-      border-color: #007aff;
-      color: #fff;
-      font-weight: 600;
-    }
+    button:hover { background: #2b3345; }
+    button.primary { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
+    button.go-live { background: var(--green); border-color: var(--green); color: #052e16; font-weight: 700; }
+    button.active { border-color: var(--amber); color: var(--amber); }
     .metrics {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -109,24 +137,21 @@
       font-size: 12px;
     }
     .metric {
-      background: #11151e;
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 10px;
+      padding: 9px 10px;
     }
-    .metric span { display: block; color: var(--muted); margin-bottom: 4px; }
-    .metric strong { font-size: 14px; font-family: ui-monospace, SFMono-Regular, monospace; }
-    pre {
-      margin: 0;
-      background: #0d1017;
+    .metric span { display: block; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+    .metric strong { font-size: 13px; font-family: ui-monospace, SFMono-Regular, monospace; }
+    .card {
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 10px;
       padding: 12px;
-      font-size: 11px;
-      line-height: 1.45;
-      overflow: auto;
-      max-height: 420px;
-      color: #c5d0e6;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }
     .input-row {
       display: flex;
@@ -134,17 +159,42 @@
     }
     input[type="text"] {
       flex: 1;
-      background: #0d1017;
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 8px 10px;
       color: var(--text);
       font-size: 13px;
     }
+    input[type="range"] { width: 100%; accent-color: var(--blue); }
+    .scrubber-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      color: var(--muted);
+    }
+    pre {
+      margin: 0;
+      background: #0a0d13;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 11px;
+      line-height: 1.45;
+      overflow: auto;
+      max-height: 300px;
+      color: #c5d0e6;
+    }
   </style>
 </head>
 <body>
   <main class="stage">
+    <div class="status-strip">
+      <span id="pill-ws" class="pill">WS: Connecting</span>
+      <span id="pill-role" class="pill">Role: —</span>
+      <span id="pill-gpu" class="pill">Worker: Initializing</span>
+    </div>
     <div class="bezel">
       <div class="island"></div>
       <canvas id="sim-canvas" width="393" height="852"></canvas>
@@ -152,11 +202,14 @@
   </main>
 
   <aside class="sidebar">
-    <h1>OpenPeach <span class="badge">v0.1.0 Clean-Room</span></h1>
+    <h1>OpenPeach <span class="badge">v0.2 Streaming Host</span></h1>
+
     <div class="controls">
       <button class="primary" id="btn-qa">Run QA Replay</button>
       <button id="btn-reset">Reset App</button>
-      <button id="btn-overlay">Toggle Hitboxes</button>
+      <button id="btn-claim">Claim Control</button>
+      <button id="btn-damage">Damage Rects</button>
+      <button id="btn-hitbox">Hitboxes</button>
     </div>
 
     <div class="input-row">
@@ -165,150 +218,346 @@
     </div>
 
     <div class="metrics">
-      <div class="metric"><span>Frame #</span><strong id="m-frame">0</strong></div>
-      <div class="metric"><span>Scene Hash</span><strong id="m-hash">-</strong></div>
+      <div class="metric"><span>Frame # / Hash</span><strong id="m-frame">0 / -</strong></div>
+      <div class="metric"><span>Playout Delay (p95)</span><strong id="m-playout">0ms (idle)</strong></div>
+      <div class="metric"><span>Worker Paint</span><strong id="m-paint">-</strong></div>
+      <div class="metric"><span>Viewers</span><strong id="m-viewers">1</strong></div>
+    </div>
+
+    <div class="card">
+      <div class="section-title">.oprec Timeline Scrubber &amp; Go-Live Resume</div>
+      <input id="scrubber" type="range" min="0" max="0" value="0" />
+      <div class="scrubber-meta">
+        <span id="scrub-label">Commit 0 / 0</span>
+        <span id="scrub-ts">0ms</span>
+      </div>
+      <div class="controls">
+        <button id="btn-load-rec">Sync Recording</button>
+        <button class="go-live" id="btn-go-live">Go Live Here</button>
+        <button id="btn-download-rec">Export .oprec</button>
+      </div>
     </div>
 
     <div>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Accessibility Tree (Presentation Layer)</div>
-      <pre id="a11y-tree">Loading...</pre>
+      <div class="section-title">Live Accessibility Tree (Presentation Layer)</div>
+      <pre id="a11y-tree">Connecting...</pre>
     </div>
   </aside>
 
   <script>
+    const LOGICAL_W = 393;
+    const LOGICAL_H = 852;
     const canvas = document.getElementById('sim-canvas');
-    const ctx = canvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = 393 * dpr;
-    canvas.height = 852 * dpr;
-    ctx.scale(dpr, dpr);
+
+    // 1. Multi-worker compositor setup (OffscreenCanvas + WebGPU detection / Canvas2D fallback)
+    let worker = null;
+    if (typeof Worker !== 'undefined' && typeof canvas.transferControlToOffscreen === 'function') {
+      worker = new Worker('/compositor-worker.js');
+      const offscreen = canvas.transferControlToOffscreen();
+      worker.postMessage({ type: 'init', canvas: offscreen, width: LOGICAL_W, height: LOGICAL_H, dpr }, [offscreen]);
+      worker.onmessage = (e) => {
+        const msg = e.data;
+        if (msg.type === 'ready') {
+          document.getElementById('pill-gpu').textContent = msg.backend;
+        } else if (msg.type === 'frame_rendered') {
+          document.getElementById('m-paint').textContent = `${msg.renderTimeMs}ms (${msg.damageCount} dmg)`;
+        }
+      };
+    } else {
+      document.getElementById('pill-gpu').textContent = 'Main-Thread Fallback';
+    }
+
+    // 2. Client-side adaptive PlayoutBuffer (minTransit + p95Jitter capped at 50ms, idle bypass)
+    const playout = {
+      samples: [],
+      queue: [],
+      push(packet, nowMs) {
+        const transit = Math.max(0, nowMs - (packet.sentAtMs || nowMs));
+        this.samples.push(transit);
+        if (this.samples.length > 60) this.samples.shift();
+        const minT = Math.min(...this.samples);
+        const jitters = this.samples.map((s) => s - minT).sort((a, b) => a - b);
+        const p95 = jitters[Math.max(0, Math.min(jitters.length - 1, Math.ceil(0.95 * jitters.length) - 1))] || 0;
+        const target = Math.min(50, minT + p95);
+
+        if (!packet.inMotion) {
+          this.queue = [];
+          return { immediate: packet, delayMs: 0, bypassed: true, target };
+        }
+        const playoutAt = Math.max(nowMs, (packet.sentAtMs || nowMs) + target);
+        const delayMs = Math.max(0, playoutAt - nowMs);
+        if (delayMs <= 1 && this.queue.length === 0) {
+          return { immediate: packet, delayMs: 0, bypassed: false, target };
+        }
+        this.queue.push({ packet, playoutAt });
+        this.queue.sort((a, b) => a.playoutAt - b.playoutAt);
+        return { immediate: null, delayMs, bypassed: false, target };
+      },
+      drain(nowMs) {
+        const out = [];
+        while (this.queue.length && this.queue[0].playoutAt <= nowMs) {
+          out.push(this.queue.shift().packet);
+        }
+        return out;
+      },
+    };
+
+    // 3. Scene diff reconstruction
+    function flattenScene(node, path = '0', out = new Map()) {
+      if (!node) return out;
+      const { children = [], ...rest } = node;
+      out.set(path, { ...rest, childCount: children.length });
+      for (let i = 0; i < children.length; i++) {
+        flattenScene(children[i], `${path}.${i}`, out);
+      }
+      return out;
+    }
+
+    function applySceneDiff(prevScene, packet) {
+      if (packet.isKeyframe) return packet.fullScene || null;
+      const flat = flattenScene(prevScene);
+      for (const p of packet.patches || []) {
+        if (p.op === 'remove') flat.delete(p.path);
+        else if (p.op === 'upsert' && p.node) flat.set(p.path, p.node);
+      }
+      function rebuild(path) {
+        const entry = flat.get(path);
+        if (!entry) return null;
+        const { childCount, ...rest } = entry;
+        const children = [];
+        for (let i = 0; i < childCount; i++) {
+          const ch = rebuild(`${path}.${i}`);
+          if (ch) children.push(ch);
+        }
+        return { ...rest, children };
+      }
+      return rebuild('0');
+    }
 
     let currentScene = null;
+    let showDamage = false;
     let showHitboxes = false;
+    let clientRole = 'spectator';
+    let scrubbing = false;
+    let recordedTimeline = [];
+    let recordedJsonl = '';
+    let ws = null;
 
-    function roundRect(ctx, x, y, w, h, r) {
-      const radius = Math.min(r || 0, w / 2, h / 2);
-      ctx.beginPath();
-      ctx.moveTo(x + radius, y);
-      ctx.arcTo(x + w, y, x + w, y + h, radius);
-      ctx.arcTo(x + w, y + h, x, y + h, radius);
-      ctx.arcTo(x, y + h, x, y, radius);
-      ctx.arcTo(x, y, x + w, y, radius);
-      ctx.closePath();
-    }
-
-    function paintNode(node) {
-      if (!node) return;
-      const r = node.presentationRect || node.modelRect;
-      const tr = node.presentationTransform || { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
-      const st = node.style || {};
-
-      ctx.save();
-      ctx.globalAlpha *= tr.opacity ?? 1;
-      const cx = r.x + r.width / 2 + (tr.translateX || 0);
-      const cy = r.y + r.height / 2 + (tr.translateY || 0);
-      ctx.translate(cx, cy);
-      ctx.scale(tr.scale || 1, tr.scale || 1);
-      ctx.translate(-r.width / 2, -r.height / 2);
-
-      if (st.backgroundColor) {
-        roundRect(ctx, 0, 0, r.width, r.height, st.borderRadius || 0);
-        ctx.fillStyle = st.backgroundColor;
-        ctx.fill();
+    function presentPacket(packet, metaText) {
+      currentScene = applySceneDiff(currentScene, packet);
+      if (worker && currentScene) {
+        worker.postMessage({
+          type: 'render',
+          scene: currentScene,
+          damageRects: packet.damageRects || [],
+          frameNumber: packet.frameNumber || 0,
+        });
       }
-      if (st.borderWidth && st.borderColor) {
-        roundRect(ctx, 0, 0, r.width, r.height, st.borderRadius || 0);
-        ctx.lineWidth = st.borderWidth;
-        ctx.strokeStyle = st.borderColor;
-        ctx.stroke();
-      }
-
-      if (node.type === 'Text' || node.type === 'TextInput') {
-        const display = node.text && node.text.length > 0 ? node.text : (node.placeholder || '');
-        const isPlaceholder = node.type === 'TextInput' && (!node.text || node.text.length === 0);
-        const fontSize = st.fontSize || 16;
-        const weight = st.fontWeight || '400';
-        ctx.font = `${weight} ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
-        ctx.fillStyle = isPlaceholder ? '#8E8E93' : (st.color || '#1C1C1E');
-        ctx.textBaseline = 'middle';
-        const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
-        ctx.fillText(display, padL, r.height / 2);
-      }
-
-      if (showHitboxes && node.testID) {
-        ctx.strokeStyle = 'rgba(255, 82, 82, 0.75)';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(0, 0, r.width, r.height);
-      }
-
-      ctx.restore();
-
-      if (st.overflow === 'hidden') {
-        ctx.save();
-        roundRect(ctx, r.x, r.y, r.width, r.height, st.borderRadius || 0);
-        ctx.clip();
-        (node.children || []).forEach(paintNode);
-        ctx.restore();
-      } else {
-        (node.children || []).forEach(paintNode);
+      document.getElementById('m-frame').textContent = `${packet.frameNumber} / ${packet.sceneHash || '-'}`;
+      if (metaText) document.getElementById('m-playout').textContent = metaText;
+      if (packet.accessibilityTree) {
+        document.getElementById('a11y-tree').textContent = JSON.stringify(packet.accessibilityTree, null, 2);
       }
     }
 
-    function renderPayload(data) {
-      currentScene = data.scene;
-      ctx.clearRect(0, 0, 393, 852);
-      paintNode(currentScene);
-      document.getElementById('m-frame').textContent = String(data.frameNumber);
-      document.getElementById('m-hash').textContent = data.sceneHash;
-      document.getElementById('a11y-tree').textContent = JSON.stringify(data.accessibilityTree, null, 2);
+    function playoutLoop() {
+      const ready = playout.drain(Date.now());
+      for (const pkt of ready) {
+        if (!scrubbing) presentPacket(pkt, 'buffered');
+      }
+      requestAnimationFrame(playoutLoop);
+    }
+    requestAnimationFrame(playoutLoop);
+
+    function updateRoleUI(role, spectatorCount) {
+      clientRole = role;
+      const pill = document.getElementById('pill-role');
+      pill.textContent = role === 'controller' ? 'Role: Controller' : 'Role: Spectator';
+      pill.className = `pill ${role}`;
+      document.getElementById('m-viewers').textContent = `${1 + (spectatorCount || 0)} (${spectatorCount || 0} spec)`;
     }
 
-    async function loadScene() {
-      const res = await fetch('/api/scene');
-      renderPayload(await res.json());
+    function connectWebSocket() {
+      const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+      ws = new WebSocket(`${proto}${location.host}/ws`);
+      const wsPill = document.getElementById('pill-ws');
+
+      ws.onopen = () => {
+        wsPill.textContent = 'WS: Connected';
+        wsPill.className = 'pill ws-ok';
+      };
+
+      ws.onclose = () => {
+        wsPill.textContent = 'WS: Reconnecting...';
+        wsPill.className = 'pill';
+        setTimeout(connectWebSocket, 1200);
+      };
+
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'role_assigned') {
+          updateRoleUI(msg.role, msg.spectatorCount);
+        } else if (msg.type === 'controller_update') {
+          document.getElementById('m-viewers').textContent = `${(msg.controllerId ? 1 : 0) + (msg.spectatorCount || 0)} (${msg.spectatorCount || 0} spec)`;
+        } else if (msg.type === 'scene_diff') {
+          scrubbing = false;
+          const res = playout.push(msg, Date.now());
+          const label = res.bypassed
+            ? `0ms (idle bypass)`
+            : `${Math.round(res.target)}ms (motion)`;
+          if (res.immediate) {
+            presentPacket(res.immediate, label);
+          } else {
+            document.getElementById('m-playout').textContent = label;
+          }
+        }
+      };
     }
 
-    canvas.addEventListener('click', async (e) => {
-      const bounds = canvas.getBoundingClientRect();
-      const x = ((e.clientX - bounds.left) / bounds.width) * 393;
-      const y = ((e.clientY - bounds.top) / bounds.height) * 852;
+    function sendStreamMessage(payload) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+        return true;
+      }
+      return false;
+    }
+
+    async function sendInput(event) {
+      if (sendStreamMessage({ type: 'input', event })) return;
       const res = await fetch('/api/input', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'tap', x, y }),
+        body: JSON.stringify(event),
       });
-      renderPayload(await res.json());
+      const data = await res.json();
+      presentPacket({ isKeyframe: true, fullScene: data.scene, frameNumber: data.frameNumber, sceneHash: data.sceneHash, accessibilityTree: data.accessibilityTree, damageRects: [] }, 'http');
+    }
+
+    // Pointer (tap) & Wheel (scroll) routing
+    canvas.addEventListener('click', (e) => {
+      const bounds = canvas.getBoundingClientRect();
+      const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
+      const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
+      sendInput({ type: 'tap', x, y });
+    });
+
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const bounds = canvas.getBoundingClientRect();
+      const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
+      const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
+      sendInput({ type: 'scroll', x, y, deltaY: Math.round(e.deltaY * 0.6) });
+    }, { passive: false });
+
+    document.getElementById('btn-send-text').addEventListener('click', () => {
+      const value = document.getElementById('sim-text').value;
+      sendInput({ type: 'text', testID: 'task-input', value });
     });
 
     document.getElementById('btn-qa').addEventListener('click', async () => {
-      const res = await fetch('/api/qa/run', { method: 'POST' });
-      renderPayload(await res.json());
+      if (!sendStreamMessage({ type: 'qa_run' })) {
+        await fetch('/api/qa/run', { method: 'POST' });
+      }
+      setTimeout(syncRecording, 150);
     });
 
     document.getElementById('btn-reset').addEventListener('click', async () => {
-      const res = await fetch('/api/reset', { method: 'POST' });
-      renderPayload(await res.json());
-    });
-
-    document.getElementById('btn-overlay').addEventListener('click', () => {
-      showHitboxes = !showHitboxes;
-      if (currentScene) {
-        ctx.clearRect(0, 0, 393, 852);
-        paintNode(currentScene);
+      if (!sendStreamMessage({ type: 'reset' })) {
+        await fetch('/api/reset', { method: 'POST' });
       }
     });
 
-    document.getElementById('btn-send-text').addEventListener('click', async () => {
-      const value = document.getElementById('sim-text').value;
-      const res = await fetch('/api/input', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'text', testID: 'task-input', value }),
-      });
-      renderPayload(await res.json());
+    document.getElementById('btn-claim').addEventListener('click', () => {
+      sendStreamMessage({ type: 'claim_control', force: true });
     });
 
-    loadScene();
+    document.getElementById('btn-damage').addEventListener('click', (e) => {
+      showDamage = !showDamage;
+      e.target.classList.toggle('active', showDamage);
+      if (worker) worker.postMessage({ type: 'set_overlays', showDamage, showHitboxes });
+    });
+
+    document.getElementById('btn-hitbox').addEventListener('click', (e) => {
+      showHitboxes = !showHitboxes;
+      e.target.classList.toggle('active', showHitboxes);
+      if (worker) worker.postMessage({ type: 'set_overlays', showDamage, showHitboxes });
+    });
+
+    // .oprec Recording Scrubber + Go-Live Resume
+    async function syncRecording() {
+      const res = await fetch('/api/recording');
+      const data = await res.json();
+      recordedTimeline = data.timeline || [];
+      recordedJsonl = data.jsonl || '';
+      const slider = document.getElementById('scrubber');
+      slider.max = String(Math.max(0, recordedTimeline.length - 1));
+      slider.value = slider.max;
+      updateScrubberLabel(Number(slider.value));
+    }
+
+    function updateScrubberLabel(idx) {
+      const pt = recordedTimeline[idx];
+      document.getElementById('scrub-label').textContent = pt
+        ? `Commit ${idx + 1} / ${recordedTimeline.length} (F${pt.frameNumber})`
+        : 'No commits';
+      document.getElementById('scrub-ts').textContent = pt ? `${pt.timestampMs}ms` : '0ms';
+    }
+
+    document.getElementById('scrubber').addEventListener('input', async (e) => {
+      const idx = Number(e.target.value);
+      updateScrubberLabel(idx);
+      const pt = recordedTimeline[idx];
+      if (!pt) return;
+      scrubbing = true;
+      const res = await fetch(`/api/recording/scrub?frame=${pt.frameNumber}`);
+      const data = await res.json();
+      if (data.scene) {
+        presentPacket(
+          {
+            isKeyframe: true,
+            fullScene: data.scene,
+            frameNumber: data.frameNumber,
+            sceneHash: data.sceneHash,
+            accessibilityTree: data.accessibilityTree,
+            damageRects: [],
+          },
+          'scrubbed'
+        );
+      }
+    });
+
+    document.getElementById('btn-load-rec').addEventListener('click', syncRecording);
+
+    document.getElementById('btn-go-live').addEventListener('click', async () => {
+      const idx = Number(document.getElementById('scrubber').value);
+      const pt = recordedTimeline[idx];
+      if (!pt) return;
+      scrubbing = false;
+      if (!sendStreamMessage({ type: 'go_live', frameNumber: pt.frameNumber, timestampMs: pt.timestampMs })) {
+        const res = await fetch('/api/go-live', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ frameNumber: pt.frameNumber, timestampMs: pt.timestampMs }),
+        });
+        const data = await res.json();
+        presentPacket({ isKeyframe: true, fullScene: data.scene, frameNumber: data.frameNumber, sceneHash: data.sceneHash, accessibilityTree: data.accessibilityTree, damageRects: [] }, 'go-live');
+      }
+    });
+
+    document.getElementById('btn-download-rec').addEventListener('click', async () => {
+      if (!recordedJsonl) await syncRecording();
+      const blob = new Blob([recordedJsonl], { type: 'application/x-ndjson' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'openpeach-session.oprec';
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    connectWebSocket();
+    setTimeout(syncRecording, 300);
   </script>
 </body>
 </html>

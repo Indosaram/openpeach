@@ -1,0 +1,721 @@
+/**
+ * @openpeach/react-native — Clean-room React Native + NativeModules SDK
+ *
+ * Emits OpenPeach Scene IR nodes directly compatible with `@openpeach/core`
+ * (computeLayout, hitTest, findByTestId, buildAccessibilityTree, stepSpring).
+ */
+
+export interface SceneStyle {
+  flexDirection?: 'row' | 'column';
+  flex?: number;
+  width?: number;
+  height?: number;
+  padding?: number;
+  paddingTop?: number;
+  paddingBottom?: number;
+  paddingLeft?: number;
+  paddingRight?: number;
+  paddingHorizontal?: number;
+  paddingVertical?: number;
+  gap?: number;
+  alignItems?: 'flex-start' | 'center' | 'flex-end' | 'stretch';
+  alignSelf?: 'auto' | 'flex-start' | 'center' | 'flex-end' | 'stretch';
+  justifyContent?: 'flex-start' | 'center' | 'flex-end' | 'space-between' | 'space-around';
+  backgroundColor?: string;
+  color?: string;
+  fontSize?: number;
+  fontWeight?: string | number;
+  lineHeight?: number;
+  borderRadius?: number;
+  borderColor?: string;
+  borderWidth?: number;
+  overflow?: 'visible' | 'hidden';
+  position?: 'relative' | 'absolute';
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+  zIndex?: number;
+  translateX?: number;
+  translateY?: number;
+  scale?: number;
+  opacity?: number;
+  [key: string]: unknown;
+}
+
+export type StyleProp<T = SceneStyle> =
+  | T
+  | false
+  | null
+  | undefined
+  | ReadonlyArray<StyleProp<T>>;
+
+export interface SceneNode {
+  type: 'View' | 'Text' | 'Button' | 'TextInput' | 'ScrollView';
+  key?: string;
+  testID?: string;
+  text?: string;
+  placeholder?: string;
+  accessibilityRole?: string;
+  accessibilityLabel?: string;
+  scrollOffset?: number;
+  disabled?: boolean;
+  onPress?: () => void;
+  onPressIn?: () => void;
+  onPressOut?: () => void;
+  onChangeText?: (text: string) => void;
+  onScroll?: (offset: number) => void;
+  style: SceneStyle;
+  children: SceneNode[];
+}
+
+export type SceneChild = SceneNode | string | number | boolean | null | undefined | SceneChild[];
+
+function normalizeChildren(children: SceneChild[]): SceneNode[] {
+  const result: SceneNode[] = [];
+  for (const child of children) {
+    if (child == null || typeof child === 'boolean') continue;
+    if (Array.isArray(child)) {
+      result.push(...normalizeChildren(child));
+    } else if (typeof child === 'string' || typeof child === 'number') {
+      result.push(Text(String(child)));
+    } else {
+      result.push(child);
+    }
+  }
+  return result;
+}
+
+function resolveAnimatedValue(val: unknown): unknown {
+  if (val instanceof AnimatedValue) {
+    return val.getValue();
+  }
+  return val;
+}
+
+function resolveStyle(style?: StyleProp<SceneStyle>): SceneStyle {
+  const flat = StyleSheet.flatten(style);
+  const resolved: SceneStyle = {};
+  for (const [k, v] of Object.entries(flat)) {
+    resolved[k] = resolveAnimatedValue(v);
+  }
+  return resolved;
+}
+
+// ============================================================================
+// StyleSheet
+// ============================================================================
+
+export type NamedStyles<T> = { [P in keyof T]: SceneStyle };
+
+export const StyleSheet = {
+  hairlineWidth: 0.5,
+
+  absoluteFillObject: Object.freeze({
+    position: 'absolute' as const,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  }),
+
+  create<T extends NamedStyles<T>>(styles: T): Readonly<T> {
+    const frozen: Record<string, SceneStyle> = {};
+    for (const key of Object.keys(styles) as Array<keyof T>) {
+      frozen[key as string] = Object.freeze({ ...styles[key] });
+    }
+    return Object.freeze(frozen) as Readonly<T>;
+  },
+
+  flatten(style?: StyleProp<SceneStyle>): SceneStyle {
+    if (!style) return {};
+    if (!Array.isArray(style)) {
+      return { ...(style as SceneStyle) };
+    }
+    const merged: SceneStyle = {};
+    for (const item of style) {
+      if (!item) continue;
+      Object.assign(merged, StyleSheet.flatten(item));
+    }
+    return merged;
+  },
+};
+
+// ============================================================================
+// Core React Native Primitives -> OpenPeach Scene IR
+// ============================================================================
+
+export interface ViewProps {
+  key?: string;
+  testID?: string;
+  accessibilityRole?: string;
+  accessibilityLabel?: string;
+  style?: StyleProp<SceneStyle>;
+}
+
+export function View(props: ViewProps = {}, ...children: SceneChild[]): SceneNode {
+  return {
+    type: 'View',
+    key: props.key,
+    testID: props.testID,
+    accessibilityRole: props.accessibilityRole,
+    accessibilityLabel: props.accessibilityLabel,
+    style: {
+      flexDirection: 'column',
+      ...resolveStyle(props.style),
+    },
+    children: normalizeChildren(children),
+  };
+}
+
+export interface TextProps {
+  key?: string;
+  testID?: string;
+  accessibilityRole?: string;
+  accessibilityLabel?: string;
+  style?: StyleProp<SceneStyle>;
+  children?: string | number | Array<string | number>;
+}
+
+export function Text(
+  propsOrContent: TextProps | string | number = '',
+  ...rest: Array<string | number | TextProps | undefined>
+): SceneNode {
+  if (typeof propsOrContent === 'string' || typeof propsOrContent === 'number') {
+    const maybeProps =
+      rest.length === 1 && typeof rest[0] === 'object' && rest[0] !== null
+        ? (rest[0] as TextProps)
+        : undefined;
+    const textValue = maybeProps
+      ? String(propsOrContent)
+      : [propsOrContent, ...rest.filter((v) => v != null)].map(String).join('');
+    return {
+      type: 'Text',
+      key: maybeProps?.key,
+      testID: maybeProps?.testID,
+      text: textValue,
+      accessibilityRole: maybeProps?.accessibilityRole ?? 'text',
+      accessibilityLabel: maybeProps?.accessibilityLabel ?? textValue,
+      style: {
+        fontSize: 16,
+        color: '#1C1C1E',
+        ...resolveStyle(maybeProps?.style),
+      },
+      children: [],
+    };
+  }
+
+  const props = propsOrContent;
+  const fromProp =
+    props.children == null
+      ? []
+      : Array.isArray(props.children)
+        ? props.children
+        : [props.children];
+  const textValue = [...fromProp, ...rest.filter((v) => v != null)].map(String).join('');
+
+  return {
+    type: 'Text',
+    key: props.key,
+    testID: props.testID,
+    text: textValue,
+    accessibilityRole: props.accessibilityRole ?? 'text',
+    accessibilityLabel: props.accessibilityLabel ?? textValue,
+    style: {
+      fontSize: 16,
+      color: '#1C1C1E',
+      ...resolveStyle(props.style),
+    },
+    children: [],
+  };
+}
+
+export interface TouchableOpacityProps {
+  key?: string;
+  testID?: string;
+  activeOpacity?: number;
+  pressed?: boolean;
+  disabled?: boolean;
+  accessibilityLabel?: string;
+  onPress?: () => void;
+  style?: StyleProp<SceneStyle>;
+}
+
+export function TouchableOpacity(
+  props: TouchableOpacityProps = {},
+  ...children: SceneChild[]
+): SceneNode {
+  const baseStyle = resolveStyle(props.style);
+  const activeOpacity = props.activeOpacity ?? 0.2;
+  const computedOpacity = props.disabled
+    ? 0.4
+    : props.pressed
+      ? activeOpacity
+      : (baseStyle.opacity ?? 1);
+
+  return {
+    type: 'Button',
+    key: props.key,
+    testID: props.testID,
+    accessibilityRole: 'button',
+    accessibilityLabel: props.accessibilityLabel,
+    disabled: props.disabled,
+    onPress: props.disabled ? undefined : props.onPress,
+    style: {
+      ...baseStyle,
+      opacity: computedOpacity,
+    },
+    children: normalizeChildren(children),
+  };
+}
+
+export interface PressableState {
+  pressed: boolean;
+}
+
+export interface PressableProps {
+  key?: string;
+  testID?: string;
+  pressed?: boolean;
+  disabled?: boolean;
+  accessibilityLabel?: string;
+  onPress?: () => void;
+  onPressIn?: () => void;
+  onPressOut?: () => void;
+  style?: StyleProp<SceneStyle> | ((state: PressableState) => StyleProp<SceneStyle>);
+  children?: SceneChild | ((state: PressableState) => SceneChild);
+}
+
+export function Pressable(
+  props: PressableProps = {},
+  ...extraChildren: SceneChild[]
+): SceneNode {
+  const state: PressableState = { pressed: Boolean(props.pressed) && !props.disabled };
+  const rawStyle = typeof props.style === 'function' ? props.style(state) : props.style;
+  const resolvedStyle = resolveStyle(rawStyle);
+
+  const propChildren =
+    typeof props.children === 'function' ? props.children(state) : props.children;
+  const allChildren = normalizeChildren([propChildren, ...extraChildren]);
+
+  return {
+    type: 'Button',
+    key: props.key,
+    testID: props.testID,
+    accessibilityRole: 'button',
+    accessibilityLabel: props.accessibilityLabel,
+    disabled: props.disabled,
+    onPress: props.disabled ? undefined : props.onPress,
+    onPressIn: props.disabled ? undefined : props.onPressIn,
+    onPressOut: props.disabled ? undefined : props.onPressOut,
+    style: resolvedStyle,
+    children: allChildren,
+  };
+}
+
+export interface TextInputProps {
+  key?: string;
+  testID?: string;
+  value?: string;
+  defaultValue?: string;
+  placeholder?: string;
+  accessibilityLabel?: string;
+  onChangeText?: (text: string) => void;
+  style?: StyleProp<SceneStyle>;
+}
+
+export function TextInput(props: TextInputProps = {}): SceneNode {
+  const value = props.value ?? props.defaultValue ?? '';
+  return {
+    type: 'TextInput',
+    key: props.key,
+    testID: props.testID,
+    text: value,
+    placeholder: props.placeholder ?? '',
+    accessibilityRole: 'textbox',
+    accessibilityLabel: props.accessibilityLabel ?? props.placeholder ?? value,
+    onChangeText: props.onChangeText,
+    style: {
+      paddingVertical: 10,
+      paddingHorizontal: 12,
+      borderRadius: 10,
+      backgroundColor: '#F2F2F7',
+      borderColor: '#D1D1D6',
+      borderWidth: 1,
+      fontSize: 15,
+      color: '#1C1C1E',
+      ...resolveStyle(props.style),
+    },
+    children: [],
+  };
+}
+
+export interface ScrollViewProps {
+  key?: string;
+  testID?: string;
+  horizontal?: boolean;
+  scrollOffset?: number;
+  accessibilityRole?: string;
+  accessibilityLabel?: string;
+  onScroll?: (offset: number) => void;
+  style?: StyleProp<SceneStyle>;
+  contentContainerStyle?: StyleProp<SceneStyle>;
+}
+
+export function ScrollView(
+  props: ScrollViewProps = {},
+  ...children: SceneChild[]
+): SceneNode {
+  return {
+    type: 'ScrollView',
+    key: props.key,
+    testID: props.testID,
+    accessibilityRole: props.accessibilityRole ?? 'scrollview',
+    accessibilityLabel: props.accessibilityLabel,
+    scrollOffset: props.scrollOffset ?? 0,
+    onScroll: props.onScroll,
+    style: {
+      overflow: 'hidden',
+      flexDirection: props.horizontal ? 'row' : 'column',
+      ...resolveStyle(props.style),
+      ...resolveStyle(props.contentContainerStyle),
+    },
+    children: normalizeChildren(children),
+  };
+}
+
+export interface FlatListRenderItemInfo<ItemT> {
+  item: ItemT;
+  index: number;
+}
+
+export interface FlatListProps<ItemT> {
+  testID?: string;
+  data: ReadonlyArray<ItemT>;
+  renderItem: (info: FlatListRenderItemInfo<ItemT>) => SceneNode;
+  keyExtractor?: (item: ItemT, index: number) => string;
+  horizontal?: boolean;
+  scrollOffset?: number;
+  style?: StyleProp<SceneStyle>;
+  contentContainerStyle?: StyleProp<SceneStyle>;
+  ListHeaderComponent?: SceneNode | (() => SceneNode | null) | null;
+  ListFooterComponent?: SceneNode | (() => SceneNode | null) | null;
+  ListEmptyComponent?: SceneNode | (() => SceneNode | null) | null;
+  ItemSeparatorComponent?: () => SceneNode;
+}
+
+function resolveOptionalComponent(
+  comp?: SceneNode | (() => SceneNode | null) | null
+): SceneNode | null {
+  if (!comp) return null;
+  return typeof comp === 'function' ? comp() : comp;
+}
+
+export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
+  const children: SceneNode[] = [];
+
+  const header = resolveOptionalComponent(props.ListHeaderComponent);
+  if (header) children.push(header);
+
+  if (props.data.length === 0) {
+    const empty = resolveOptionalComponent(props.ListEmptyComponent);
+    if (empty) children.push(empty);
+  } else {
+    props.data.forEach((item, index) => {
+      const rendered = props.renderItem({ item, index });
+      const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
+      children.push({ ...rendered, key: rendered.key ?? key });
+      if (props.ItemSeparatorComponent && index < props.data.length - 1) {
+        children.push(props.ItemSeparatorComponent());
+      }
+    });
+  }
+
+  const footer = resolveOptionalComponent(props.ListFooterComponent);
+  if (footer) children.push(footer);
+
+  return ScrollView(
+    {
+      testID: props.testID,
+      horizontal: props.horizontal,
+      scrollOffset: props.scrollOffset ?? 0,
+      accessibilityRole: 'list',
+      style: props.style,
+      contentContainerStyle: props.contentContainerStyle,
+    },
+    ...children
+  );
+}
+
+// ============================================================================
+// Animated (CoreAnimation-compatible damped harmonic oscillator spring)
+// ============================================================================
+
+export type AnimatedListener = (event: { value: number }) => void;
+
+export class AnimatedValue {
+  private value: number;
+  private listeners = new Map<string, AnimatedListener>();
+  private nextListenerId = 1;
+
+  constructor(initialValue: number) {
+    this.value = initialValue;
+  }
+
+  getValue(): number {
+    return this.value;
+  }
+
+  setValue(next: number): void {
+    this.value = next;
+    for (const listener of this.listeners.values()) {
+      listener({ value: next });
+    }
+  }
+
+  addListener(callback: AnimatedListener): string {
+    const id = `anim_listener_${this.nextListenerId++}`;
+    this.listeners.set(id, callback);
+    return id;
+  }
+
+  removeListener(id: string): void {
+    this.listeners.delete(id);
+  }
+
+  removeAllListeners(): void {
+    this.listeners.clear();
+  }
+}
+
+export interface SpringAnimationConfig {
+  toValue: number;
+  stiffness?: number;
+  damping?: number;
+  mass?: number;
+  velocity?: number;
+  precision?: number;
+}
+
+export interface CompositeAnimation {
+  start: (callback?: (result: { finished: boolean }) => void) => void;
+  stop: () => void;
+  step: (dtSec: number) => { value: number; velocity: number; settled: boolean };
+}
+
+function springAnimation(
+  animatedValue: AnimatedValue,
+  config: SpringAnimationConfig
+): CompositeAnimation {
+  const stiffness = config.stiffness ?? 260;
+  const damping = config.damping ?? 26;
+  const mass = Math.max(0.001, config.mass ?? 1);
+  const precision = config.precision ?? 0.01;
+  let velocity = config.velocity ?? 0;
+  let stopped = false;
+
+  const step = (dtSec: number) => {
+    const clampedDt = Math.min(Math.max(dtSec, 0.001), 0.05);
+    const current = animatedValue.getValue();
+    const displacement = current - config.toValue;
+    const acceleration = (-stiffness * displacement - damping * velocity) / mass;
+
+    const nextVelocity = velocity + acceleration * clampedDt;
+    const nextValue = current + nextVelocity * clampedDt;
+
+    const settled =
+      Math.abs(nextValue - config.toValue) <= precision &&
+      Math.abs(nextVelocity) <= precision;
+
+    velocity = settled ? 0 : nextVelocity;
+    const finalValue = settled ? config.toValue : nextValue;
+    animatedValue.setValue(finalValue);
+
+    return { value: finalValue, velocity, settled };
+  };
+
+  return {
+    step,
+    stop() {
+      stopped = true;
+    },
+    start(callback) {
+      stopped = false;
+      const dt = 1 / 60;
+      let settled = false;
+      for (let i = 0; i < 600; i++) {
+        if (stopped) {
+          callback?.({ finished: false });
+          return;
+        }
+        const res = step(dt);
+        if (res.settled) {
+          settled = true;
+          break;
+        }
+      }
+      if (!settled && !stopped) {
+        animatedValue.setValue(config.toValue);
+        settled = true;
+      }
+      callback?.({ finished: settled });
+    },
+  };
+}
+
+export const Animated = {
+  Value: AnimatedValue,
+  spring: springAnimation,
+  View,
+  Text,
+};
+
+// ============================================================================
+// NativeModules Registry (Expo / TurboModule / Nitro-style + Identity Tracking)
+// ============================================================================
+
+export type NativeModuleArchitecture = 'expo' | 'turbomodule' | 'nitro' | 'legacy';
+
+export interface NativeModuleRegistrationOptions {
+  architecture?: NativeModuleArchitecture;
+  version?: string;
+}
+
+export interface NativeModuleRecord<T extends Record<string, unknown> = Record<string, unknown>> {
+  name: string;
+  instanceId: string;
+  architecture: NativeModuleArchitecture;
+  version: string;
+  instance: T;
+  registeredAt: number;
+}
+
+export interface CallbackRecord {
+  callbackId: string;
+  moduleName: string;
+  fn: (...args: unknown[]) => unknown;
+  invocations: number;
+}
+
+const moduleRegistry = new Map<string, NativeModuleRecord>();
+const callbackRegistry = new Map<string, CallbackRecord>();
+const callbackFunctionIds = new WeakMap<(...args: unknown[]) => unknown, string>();
+let nextModuleInstanceSeq = 1;
+let nextCallbackSeq = 1;
+
+export function registerNativeModule<T extends Record<string, unknown>>(
+  name: string,
+  implementation: T | (() => T),
+  options: NativeModuleRegistrationOptions = {}
+): NativeModuleRecord<T> {
+  const existing = moduleRegistry.get(name);
+  const instance =
+    typeof implementation === 'function' ? (implementation as () => T)() : implementation;
+
+  const record: NativeModuleRecord<T> = {
+    name,
+    instanceId: existing ? existing.instanceId : `nm_${nextModuleInstanceSeq++}`,
+    architecture: options.architecture ?? 'turbomodule',
+    version: options.version ?? '1.0.0',
+    instance,
+    registeredAt: Date.now(),
+  };
+
+  moduleRegistry.set(name, record);
+  return record;
+}
+
+export function getNativeModule<T extends Record<string, unknown> = Record<string, unknown>>(
+  name: string
+): T | undefined {
+  return moduleRegistry.get(name)?.instance as T | undefined;
+}
+
+export function getNativeModuleRecord(name: string): NativeModuleRecord | undefined {
+  return moduleRegistry.get(name);
+}
+
+export function unregisterNativeModule(name: string): boolean {
+  return moduleRegistry.delete(name);
+}
+
+export function listNativeModules(): NativeModuleRecord[] {
+  return Array.from(moduleRegistry.values());
+}
+
+/**
+ * Registers a callback function with stable identity tracking across the JS <-> Native boundary.
+ * Repeated registration of the exact same function reference preserves its `callbackId`.
+ */
+export function registerNativeCallback<F extends (...args: any[]) => any>(
+  moduleName: string,
+  fn: F
+): string {
+  const existingId = callbackFunctionIds.get(fn);
+  if (existingId && callbackRegistry.has(existingId)) {
+    return existingId;
+  }
+  const callbackId = `cb_${nextCallbackSeq++}`;
+  callbackFunctionIds.set(fn, callbackId);
+  callbackRegistry.set(callbackId, {
+    callbackId,
+    moduleName,
+    fn,
+    invocations: 0,
+  });
+  return callbackId;
+}
+
+export function getCallbackIdentity(fn: (...args: any[]) => any): string | undefined {
+  return callbackFunctionIds.get(fn);
+}
+
+export function invokeNativeCallback(callbackId: string, ...args: unknown[]): unknown {
+  const record = callbackRegistry.get(callbackId);
+  if (!record) {
+    throw new Error(`Native callback not found: ${callbackId}`);
+  }
+  record.invocations += 1;
+  return record.fn(...args);
+}
+
+export function getNativeCallbackRecord(callbackId: string): CallbackRecord | undefined {
+  return callbackRegistry.get(callbackId);
+}
+
+export function resetNativeModules(): void {
+  moduleRegistry.clear();
+  callbackRegistry.clear();
+  nextModuleInstanceSeq = 1;
+  nextCallbackSeq = 1;
+}
+
+/**
+ * Proxy-backed React Native `NativeModules` namespace.
+ * Accessing `NativeModules.MyModule` returns the registered module instance with stable identity.
+ */
+export const NativeModules: Record<string, Record<string, unknown> | undefined> = new Proxy(
+  {} as Record<string, Record<string, unknown> | undefined>,
+  {
+    get(_target, prop) {
+      if (typeof prop !== 'string') return undefined;
+      return moduleRegistry.get(prop)?.instance;
+    },
+    has(_target, prop) {
+      return typeof prop === 'string' && moduleRegistry.has(prop);
+    },
+    ownKeys() {
+      return Array.from(moduleRegistry.keys());
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      if (typeof prop === 'string' && moduleRegistry.has(prop)) {
+        return {
+          enumerable: true,
+          configurable: true,
+          value: moduleRegistry.get(prop)?.instance,
+        };
+      }
+      return undefined;
+    },
+  }
+);

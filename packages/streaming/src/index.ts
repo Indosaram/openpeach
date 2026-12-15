@@ -1,0 +1,47 @@
+export {
+  stripSceneCallbacks,
+  encodeSceneDiff,
+  applySceneDiff,
+  SessionRoleManager,
+  type ClientRole,
+  type InputEvent,
+  type TapInputEvent,
+  type TextInputEvent,
+  type ScrollInputEvent,
+  type Rect,
+  type PresentationTransform,
+  type SpringConfig,
+  type GlassMaterial,
+  type SerializableSceneNode,
+  type SpringDescriptor,
+  type SceneNodePatch,
+  type SceneDiffPacket,
+  type RoleAssignedMessage,
+  type ControllerUpdateMessage,
+  type ServerStreamMessage,
+  type ClientStreamMessage,
+  type EncodeDiffOptions,
+} from './protocol.ts';
+
+export {
+  PlayoutBuffer,
+  type PlayoutPacket,
+  type PlayoutBufferOptions,
+  type PlayoutEnqueueResult,
+  type PlayoutStats,
+} from './playout.ts';
+
+export {
+  SceneRecorder,
+  GoLiveResumer,
+  type OprecHeader,
+  type OprecInputEntry,
+  type OprecCommitEntry,
+  type OprecNetworkEntry,
+  type OprecLine,
+  type OprecRecording,
+  type SceneRecorderOptions,
+  type ScrubResult,
+  type TimelinePoint,
+  type GoLiveResult,
+} from './recorder.ts';
