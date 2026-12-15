@@ -1,0 +1,15 @@
+{
+  "screenName": "sim-0.25pct-perturbation",
+  "width": 1206,
+  "height": 2622,
+  "diffPixels": 7905,
+  "totalPixels": 3162132,
+  "diffPercent": 0.24998956400302075,
+  "maxDiffPercent": 1,
+  "threshold": 0,
+  "passed": true,
+  "usedNative": true,
+  "expectedPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-peach-parity-20261215-2108/evidence/m2-sim-expected.png",
+  "diffHeatmapOutPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-peach-parity-20261215-2108/evidence/m2-diff-heatmap.png",
+  "timestamp": "2026-12-15T12:55:21.832Z"
+}

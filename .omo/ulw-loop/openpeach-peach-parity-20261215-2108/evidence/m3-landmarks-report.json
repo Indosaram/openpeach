@@ -1,0 +1,16 @@
+{
+  "screenName": "landmarks-list",
+  "width": 1206,
+  "height": 2622,
+  "diffPixels": 29462,
+  "totalPixels": 3162132,
+  "diffPercent": 0.9317131606144209,
+  "maxDiffPercent": 1,
+  "threshold": 12,
+  "passed": true,
+  "usedNative": true,
+  "expectedPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-peach-parity-20261215-2108/evidence/m3-landmarks-sim-list.png",
+  "actualPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-peach-parity-20261215-2108/evidence/m3-landmarks-openpeach-list.png",
+  "diffHeatmapOutPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-peach-parity-20261215-2108/evidence/m3-landmarks-diff.png",
+  "timestamp": "2026-12-15T12:55:24.823Z"
+}

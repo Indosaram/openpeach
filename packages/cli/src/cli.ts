@@ -26,6 +26,15 @@ import {
 } from '../../streaming/src/index.ts';
 import { createCounterApp, runDefaultQAFlow } from '../../../examples/counter-app/app.ts';
 import { createReactNativeApp } from '../../../examples/rn-app/app.ts';
+import {
+  buildLandmarksSceneNode,
+  compileAndRunLandmarksApp,
+} from '../../core/src/landmarks-runner.ts';
+import {
+  buildSplitSdkPack,
+  createDeferredPackResponse,
+} from '../../core/src/split-sdk-pack.ts';
+import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../..');
@@ -34,9 +43,16 @@ const SCENE_TOPIC = 'scene';
 const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
 const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
 
-export type TargetPlatform = 'demo' | 'rn' | 'swift' | 'kotlin';
+export type TargetPlatform = 'demo' | 'rn' | 'swift' | 'kotlin' | 'landmarks' | 'rn-external';
 
-const VALID_TARGETS: readonly TargetPlatform[] = ['demo', 'rn', 'swift', 'kotlin'];
+const VALID_TARGETS: readonly TargetPlatform[] = [
+  'demo',
+  'rn',
+  'swift',
+  'kotlin',
+  'landmarks',
+  'rn-external',
+];
 
 interface WsClientData {
   clientId: string;
@@ -47,6 +63,7 @@ interface TargetAppAdapter {
   appName: string;
   state: Record<string, unknown>;
   render: () => any;
+  precomputedLayout?: any;
 }
 
 interface TargetSession {
@@ -207,7 +224,70 @@ function loadKotlinSceneIR(): any {
   return normalizeBridgeRootScene(parsed, '#F6F5F8');
 }
 
-function createTargetApp(target: TargetPlatform): TargetAppAdapter {
+const base64ImageCache = new Map<string, string>();
+let cachedLandmarksScene: any = null;
+let cachedRnExternalResult: { sceneTree: any; layoutTree: any } | null = null;
+
+function hydrateSceneImagesBase64(node: any): any {
+  if (!node || typeof node !== 'object') return node;
+  const clone: any = { ...node };
+  if (typeof clone.imagePath === 'string' && !clone.imageBase64 && fs.existsSync(clone.imagePath)) {
+    let encoded = base64ImageCache.get(clone.imagePath);
+    if (!encoded) {
+      const ext = path.extname(clone.imagePath).toLowerCase();
+      const mime = ext === '.png' ? 'image/png' : 'image/jpeg';
+      const bytes = fs.readFileSync(clone.imagePath);
+      encoded = `data:${mime};base64,${bytes.toString('base64')}`;
+      base64ImageCache.set(clone.imagePath, encoded);
+    }
+    clone.imageBase64 = encoded;
+  }
+  if (Array.isArray(clone.children)) {
+    clone.children = clone.children.map((ch: any) => hydrateSceneImagesBase64(ch));
+  }
+  return clone;
+}
+
+function loadLandmarksSceneIR(): any {
+  if (cachedLandmarksScene) {
+    return structuredClone(cachedLandmarksScene);
+  }
+  const assetsRoot = path.join(
+    REPO_ROOT,
+    'external-apps/SwiftUI-Landmarks/Landmarks/Assets.xcassets'
+  );
+  const built = compileAndRunLandmarksApp(REPO_ROOT);
+  const sceneNode = buildLandmarksSceneNode(built.scene, assetsRoot);
+  cachedLandmarksScene = hydrateSceneImagesBase64(sceneNode);
+  return structuredClone(cachedLandmarksScene);
+}
+
+async function loadRnExternalScene(): Promise<{ sceneTree: any; layoutTree: any }> {
+  if (cachedRnExternalResult) {
+    return {
+      sceneTree: structuredClone(cachedRnExternalResult.sceneTree),
+      layoutTree: structuredClone(cachedRnExternalResult.layoutTree),
+    };
+  }
+  const entryPath = path.join(REPO_ROOT, 'external-apps/expo-examples/blank/App.js');
+  const result = await runReactNativeApp({
+    entryPath,
+    width: 393,
+    height: 852,
+    scale: 1,
+    includeStatusBar: true,
+  });
+  cachedRnExternalResult = {
+    sceneTree: result.sceneTree,
+    layoutTree: result.layoutTree,
+  };
+  return {
+    sceneTree: structuredClone(result.sceneTree),
+    layoutTree: structuredClone(result.layoutTree),
+  };
+}
+
+async function createTargetApp(target: TargetPlatform): Promise<TargetAppAdapter> {
   if (target === 'demo') {
     const demo = createCounterApp();
     return {
@@ -238,6 +318,27 @@ function createTargetApp(target: TargetPlatform): TargetAppAdapter {
     };
   }
 
+  if (target === 'landmarks') {
+    const landmarksScene = loadLandmarksSceneIR();
+    return {
+      target: 'landmarks',
+      appName: 'swiftui-landmarks',
+      state: { bridge: 'swiftui-landmarks', loadedAt: Date.now() },
+      render: () => structuredClone(landmarksScene),
+    };
+  }
+
+  if (target === 'rn-external') {
+    const rnExternal = await loadRnExternalScene();
+    return {
+      target: 'rn-external',
+      appName: 'expo-blank-rn',
+      state: { bridge: 'rn-external', loadedAt: Date.now() },
+      render: () => structuredClone(rnExternal.sceneTree),
+      precomputedLayout: rnExternal.layoutTree,
+    };
+  }
+
   const kotlinScene = loadKotlinSceneIR();
   return {
     target: 'kotlin',
@@ -247,9 +348,12 @@ function createTargetApp(target: TargetPlatform): TargetAppAdapter {
   };
 }
 
-function createTargetSession(target: TargetPlatform): TargetSession {
-  const app = createTargetApp(target);
+async function createTargetSession(target: TargetPlatform): Promise<TargetSession> {
+  const app = await createTargetApp(target);
   const loop = new FrameLoop({ renderRoot: app.render, profile: 'iphone-17-pro' });
+  if (app.precomputedLayout) {
+    loop.scene = structuredClone(app.precomputedLayout);
+  }
   const recorder = new SceneRecorder({ appName: app.appName, profile: 'iphone-17-pro' });
   attachRecorderToLoop(loop, recorder);
   return {
@@ -267,7 +371,7 @@ if (cmd === 'test') {
   runTest();
 } else if (cmd === 'inspect') {
   const target = parseTargetArg(args);
-  runInspect(target);
+  await runInspect(target);
 } else if (cmd === 'record') {
   const outPath = parseFlagValue(args, '--out') ?? '/tmp/session.oprec';
   runRecord(outPath);
@@ -282,16 +386,16 @@ if (cmd === 'test') {
   const rawPort = parseFlagValue(args, '--port');
   const port = rawPort ? Number(rawPort) : 4173;
   const target = parseTargetArg(args);
-  runServe(Number.isFinite(port) ? port : 4173, target);
+  await runServe(Number.isFinite(port) ? port : 4173, target);
 } else {
   console.log(`OpenPeach CLI v0.3.0 (Bun Native — Multi-Platform Bridge)
 
 Usage:
-  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin]   Launch WebSocket streaming & multi-platform host
-  openpeach test                                                  Run deterministic headless QA replay
-  openpeach record [--out /tmp/s.oprec]                           Record session into compact .oprec JSONL
-  openpeach replay <file.oprec>                                   Replay .oprec and verify Go-Live Resume
-  openpeach inspect [--target demo|rn|swift|kotlin]               Print accessibility tree of selected target`);
+  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external]   Launch WebSocket streaming & multi-platform host
+  openpeach test                                                                        Run deterministic headless QA replay
+  openpeach record [--out /tmp/s.oprec]                                                 Record session into compact .oprec JSONL
+  openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
+  openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external]               Print accessibility tree of selected target`);
 }
 
 function attachRecorderToLoop(loop: any, recorder: SceneRecorder) {
@@ -350,8 +454,8 @@ function runTest() {
   }
 }
 
-function runInspect(target: TargetPlatform) {
-  const session = createTargetSession(target);
+async function runInspect(target: TargetPlatform) {
+  const session = await createTargetSession(target);
   const tree = buildAccessibilityTree(session.loop.scene);
   console.log(JSON.stringify(tree, null, 2));
 }
@@ -450,8 +554,9 @@ function parsePathnameAndSearch(reqUrl: string): { pathname: string; searchParam
   };
 }
 
-function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
-  let session = createTargetSession(initialTarget);
+async function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
+  const splitSdkPack = buildSplitSdkPack({ repoRoot: REPO_ROOT });
+  let session = await createTargetSession(initialTarget);
   let activeTarget: TargetPlatform = session.target;
   let app = session.app;
   let loop = session.loop;
@@ -503,8 +608,8 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
     return packet;
   }
 
-  function switchTarget(nextTarget: TargetPlatform) {
-    session = createTargetSession(nextTarget);
+  async function switchTarget(nextTarget: TargetPlatform) {
+    session = await createTargetSession(nextTarget);
     activeTarget = session.target;
     app = session.app;
     loop = session.loop;
@@ -512,21 +617,24 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
     prevBroadcastScene = null;
   }
 
-  function resetSession(targetOverride?: TargetPlatform) {
-    switchTarget(targetOverride ?? activeTarget);
+  async function resetSession(targetOverride?: TargetPlatform) {
+    await switchTarget(targetOverride ?? activeTarget);
   }
 
-  function goLiveAtTarget(target: { frameNumber?: number; timestampMs?: number }) {
+  async function goLiveAtTarget(target: { frameNumber?: number; timestampMs?: number }) {
+    const freshApp = await createTargetApp(activeTarget);
     const resumer = new GoLiveResumer(recorder.toRecording());
     const live = resumer.goLiveAt({
       frameNumber: target.frameNumber,
       timestampMs: target.timestampMs,
       createSession: () => {
-        const freshApp = createTargetApp(activeTarget);
         const freshLoop = new FrameLoop({
           renderRoot: freshApp.render,
           profile: 'iphone-17-pro',
         });
+        if (freshApp.precomputedLayout) {
+          freshLoop.scene = structuredClone(freshApp.precomputedLayout);
+        }
         return { app: freshApp, loop: freshLoop };
       },
     });
@@ -549,6 +657,18 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
         return new Response('WebSocket upgrade failed', { status: 400 });
       }
 
+      if (pathname === '/sdk/manifest.json' && req.method === 'GET') {
+        return Response.json(splitSdkPack.manifest, {
+          headers: {
+            'Cache-Control': 'public, max-age=3600',
+          },
+        });
+      }
+
+      if (pathname === '/sdk/deferred-pack.bin' && req.method === 'GET') {
+        return createDeferredPackResponse(splitSdkPack, req.headers.get('range'));
+      }
+
       if (pathname === '/api/scene' && req.method === 'GET') {
         const rawTarget = searchParams.get('target');
         if (!rawTarget || rawTarget === activeTarget) {
@@ -561,7 +681,7 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
           );
         }
         try {
-          const previewSession = createTargetSession(rawTarget);
+          const previewSession = await createTargetSession(rawTarget);
           return Response.json(buildScenePayload(previewSession));
         } catch (err) {
           return Response.json(
@@ -585,7 +705,7 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
           );
         }
         try {
-          switchTarget(body.target);
+          await switchTarget(body.target);
           srv.publish(
             SCENE_TOPIC,
             JSON.stringify({
@@ -615,7 +735,7 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
       }
 
       if (pathname === '/api/qa/run' && req.method === 'POST') {
-        resetSession('demo');
+        await resetSession('demo');
         const qa = new QARunner(loop);
         const trace = runDefaultQAFlow(qa);
         srv.publish(
@@ -632,7 +752,7 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
       }
 
       if (pathname === '/api/reset' && req.method === 'POST') {
-        resetSession();
+        await resetSession();
         const packet = makePacket(true);
         srv.publish(SCENE_TOPIC, JSON.stringify(packet));
         return Response.json(buildScenePayload());
@@ -664,10 +784,17 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
 
       if (pathname === '/api/go-live' && req.method === 'POST') {
         const body = (await req.json()) as { frameNumber?: number; timestampMs?: number };
-        goLiveAtTarget(body);
+        await goLiveAtTarget(body);
         const packet = makePacket(true);
         srv.publish(SCENE_TOPIC, JSON.stringify(packet));
         return Response.json(buildScenePayload());
+      }
+
+      if (pathname === '/' && req.method === 'GET') {
+        const requestedTarget = searchParams.get('target');
+        if (isTargetPlatform(requestedTarget) && requestedTarget !== activeTarget) {
+          await switchTarget(requestedTarget);
+        }
       }
 
       if (pathname === '/canvaskit/canvaskit.js') {
@@ -767,7 +894,7 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
           })
         );
       },
-      message(ws, raw) {
+      async message(ws, raw) {
         const { clientId } = ws.data;
         let msg: ClientStreamMessage & { target?: string };
         try {
@@ -841,7 +968,7 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
         }
 
         if (msg.type === 'qa_run') {
-          resetSession('demo');
+          await resetSession('demo');
           const qa = new QARunner(loop);
           runDefaultQAFlow(qa);
           server.publish(
@@ -853,13 +980,13 @@ function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
         }
 
         if (msg.type === 'reset') {
-          resetSession();
+          await resetSession();
           server.publish(SCENE_TOPIC, JSON.stringify(makePacket(true)));
           return;
         }
 
         if (msg.type === 'go_live') {
-          goLiveAtTarget({ frameNumber: msg.frameNumber, timestampMs: msg.timestampMs });
+          await goLiveAtTarget({ frameNumber: msg.frameNumber, timestampMs: msg.timestampMs });
           server.publish(SCENE_TOPIC, JSON.stringify(makePacket(true)));
         }
       },

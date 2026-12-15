@@ -242,3 +242,42 @@ pub extern "C" fn op_wasm_rgba_diff(
 
     diff_count
 }
+
+/// 64-bit integer left shift preserving iOS 64-bit `Int` semantics in Wasm
+/// (e.g. `1i64 << 40 == 1_099_511_627_776`, avoiding 32-bit overflow to `0`).
+#[no_mangle]
+pub extern "C" fn op_wasm_int64_shl(val: i64, shift: i64) -> i64 {
+    if shift < 0 || shift >= 64 {
+        return 0;
+    }
+    val.wrapping_shl(shift as u32)
+}
+
+/// Converts an IEEE-754 `f64` to a signed 64-bit integer without 32-bit
+/// truncation traps (e.g. `Int(1.79e12) == 1_790_000_000_000`).
+#[no_mangle]
+pub extern "C" fn op_wasm_int64_from_f64(val: f64) -> i64 {
+    if !val.is_finite() {
+        return 0;
+    }
+    val as i64
+}
+
+/// Returns `8`, matching 64-bit iOS `MemoryLayout<Int>.size == 8` / `sizeof(size_t)`.
+#[no_mangle]
+pub extern "C" fn op_wasm_size_t_bytes() -> u32 {
+    8
+}
+
+/// Narrows a 64-bit iOS linear address to a 32-bit browser Wasm linear memory
+/// address at the browser boundary. Returns `0` (error sentinel) if `ptr64`
+/// exceeds the 4 GiB (`u32::MAX`) browser linear memory cap.
+#[no_mangle]
+pub extern "C" fn op_wasm_narrow_ptr64_to_32(ptr64: u64) -> u32 {
+    if ptr64 > (u32::MAX as u64) {
+        0
+    } else {
+        ptr64 as u32
+    }
+}
+

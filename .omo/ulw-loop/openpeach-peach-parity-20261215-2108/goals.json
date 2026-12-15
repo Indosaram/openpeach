@@ -2,7 +2,8 @@
   "runId": "openpeach-peach-parity-20261215-2108",
   "repoRoot": "/Users/indo/code/project/openpeach",
   "createdAt": "2026-12-15T21:08:07+09:00",
-  "status": "in_progress",
+  "status": "complete",
+  "completedAt": "2026-12-15T21:56:30+09:00",
   "resumeScheduleId": "b54039e3-cb65-4913-8541-dda9f9fcc759",
   "objective": "Implement OpenPeach on Bun to Peach whitepaper (peachsim.com/why) real-execution parity: real Skia/WebGPU rendering, real Xcode iOS Simulator pixel-diff oracle (<1.0%), unmodified external open-source SwiftUI/UIKit app and React Native app running at <1.0% pixel diff, 64-bit Wasm + Deferred SDK split loading in browser, CPU-only WebSocket streaming, .oprec recording & Go-Live Resume, and Detox E2E.",
   "simulator": {
@@ -47,7 +48,7 @@
       "id": "M1",
       "title": "Real Skia (CanvasKit WebGPU/Wasm) Rendering Engine & Font Shaping + Liquid Glass",
       "rigor": "HEAVY",
-      "status": "in_progress",
+      "status": "complete",
       "deliverables": [
         "packages/core/src/skia-renderer.ts",
         "packages/core/src/scene.ts",
@@ -67,7 +68,7 @@
       "id": "M2",
       "title": "Real Xcode iOS Simulator (xcrun simctl) Oracle Harness & 1:1 RGBA Pixel-Diff",
       "rigor": "HEAVY",
-      "status": "in_progress",
+      "status": "complete",
       "deliverables": [
         "packages/qa/src/simctl-oracle.ts",
         "packages/qa/src/index.ts",
@@ -84,7 +85,7 @@
       "id": "M3",
       "title": "External Open-Source SwiftUI/UIKit App Unmodified Build & <1.0% Pixel Diff",
       "rigor": "HEAVY",
-      "status": "pending",
+      "status": "complete",
       "deliverables": [
         "external-apps/<swift-app> (0 lines modified, git diff empty)",
         "swift/OpenPeachUI & swift/OpenPeachKit clean-room SwiftUI/UIKit/Foundation SDK upgrades",
@@ -101,7 +102,7 @@
       "id": "M4",
       "title": "External Open-Source React Native / Expo App Unmodified Execution & <1.0% Pixel Diff",
       "rigor": "HEAVY",
-      "status": "pending",
+      "status": "complete",
       "deliverables": [
         "external-apps/<rn-app> (0 lines modified, git diff empty)",
         "packages/react-native Metro/Bun bundler + native module source compilation",
@@ -118,7 +119,7 @@
       "id": "M5",
       "title": "64-bit Wasm + Deferred SDK Split Loading & Browser Real Execution",
       "rigor": "HEAVY",
-      "status": "pending",
+      "status": "complete",
       "deliverables": [
         "native/wasm-engine (64-bit Wasm semantics + 32-bit browser boundary narrowing)",
         "Split startup + deferred SDK Wasm/JS modules served via HTTP byte-range",
@@ -135,7 +136,7 @@
       "id": "M6",
       "title": "CPU-Only WebSocket Streaming, .oprec Recording, Go-Live Resume & Detox E2E",
       "rigor": "HEAVY",
-      "status": "pending",
+      "status": "complete",
       "deliverables": [
         "Live WebSocket streaming evidence (curl + WS frames) for M3 Swift & M4 RN apps",
         ".oprec recording + mid-session Go-Live Resume verification",
