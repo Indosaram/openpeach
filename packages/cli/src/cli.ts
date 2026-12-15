@@ -823,6 +823,68 @@ async function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
         return new Response('CanvasKit WASM not found', { status: 404 });
       }
 
+      if (pathname === '/assets/landmarks/landmarkData.json' && req.method === 'GET') {
+        const dataPath = path.join(
+          REPO_ROOT,
+          'external-apps/SwiftUI-Landmarks/Landmarks/Resources/landmarkData.json'
+        );
+        if (fs.existsSync(dataPath)) {
+          return new Response(Bun.file(dataPath), {
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'public, max-age=3600',
+            },
+          });
+        }
+        return new Response('landmarkData.json not found', { status: 404 });
+      }
+
+      if (pathname.startsWith('/assets/landmarks/images/') && req.method === 'GET') {
+        const rawFile = path.basename(pathname);
+        const baseName = rawFile.replace(/\.(jpg|jpeg|png)$/i, '');
+        const imagesetDir = path.join(
+          REPO_ROOT,
+          'external-apps/SwiftUI-Landmarks/Landmarks/Assets.xcassets',
+          `${baseName}.imageset`
+        );
+        const candidates = [
+          path.join(imagesetDir, `${baseName}@2x.jpg`),
+          path.join(imagesetDir, `${baseName}.jpg`),
+          path.join(imagesetDir, `${baseName}@2x.png`),
+          path.join(imagesetDir, `${baseName}.png`),
+        ];
+        const found = candidates.find((p) => fs.existsSync(p));
+        if (found) {
+          const mime = found.endsWith('.png') ? 'image/png' : 'image/jpeg';
+          return new Response(Bun.file(found), {
+            headers: {
+              'Content-Type': mime,
+              'Cache-Control': 'public, max-age=86400',
+            },
+          });
+        }
+        return new Response(`Landmark image ${rawFile} not found`, { status: 404 });
+      }
+
+      if (pathname.startsWith('/assets/stickersmash/') && req.method === 'GET') {
+        const rawFile = path.basename(pathname);
+        const assetPath = path.join(
+          REPO_ROOT,
+          'external-apps/expo-examples/stickersmash/assets/images',
+          rawFile
+        );
+        if (fs.existsSync(assetPath)) {
+          const mime = rawFile.endsWith('.jpg') || rawFile.endsWith('.jpeg') ? 'image/jpeg' : 'image/png';
+          return new Response(Bun.file(assetPath), {
+            headers: {
+              'Content-Type': mime,
+              'Cache-Control': 'public, max-age=86400',
+            },
+          });
+        }
+        return new Response(`StickerSmash asset ${rawFile} not found`, { status: 404 });
+      }
+
       if (pathname === '/fonts/SFNS.ttf' || pathname === '/fonts/SFNSMono.ttf') {
         const fontFile = pathname === '/fonts/SFNS.ttf' ? 'SFNS.ttf' : 'SFNSMono.ttf';
         const fontPath = path.join('/System/Library/Fonts', fontFile);

@@ -242,6 +242,8 @@
     </div>
     <div class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
       <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
+      <button class="target-btn" data-target="landmarks-wasm" role="tab" aria-selected="false">Landmarks (SwiftWasm)</button>
+      <button class="target-btn" data-target="stickersmash-rn" role="tab" aria-selected="false">StickerSmash (RN)</button>
       <button class="target-btn" data-target="swift" role="tab" aria-selected="false">Swift 6</button>
       <button class="target-btn" data-target="rn" role="tab" aria-selected="false">React Native</button>
       <button class="target-btn" data-target="kotlin" role="tab" aria-selected="false">Kotlin Compose</button>
@@ -296,11 +298,27 @@
     </div>
   </aside>
 
+  <script src="/openpeach-browser-runtime.js"></script>
   <script>
-    const LOGICAL_W = 393;
-    const LOGICAL_H = 852;
+    const LOGICAL_W = 402;
+    const LOGICAL_H = 874;
     const canvas = document.getElementById('sim-canvas');
+    canvas.width = LOGICAL_W;
+    canvas.height = LOGICAL_H;
     const dpr = window.devicePixelRatio || 1;
+
+    window.__OPENPEACH_STATE__ = {
+      target: 'demo',
+      ready: false,
+      skiaLoaded: false,
+      fontLoaded: false,
+      screen: null,
+      state: {},
+      rects: {},
+      frameNumber: 0,
+      lastRenderedFrame: 0,
+      sceneHash: '',
+    };
 
     // 1. Multi-worker compositor setup (OffscreenCanvas + WebGPU detection / Canvas2D fallback)
     let worker = null;
@@ -316,6 +334,8 @@
           if (msg.skiaLoaded) {
             gpuPill.className = 'pill ws-ok';
           }
+          window.__OPENPEACH_STATE__.skiaLoaded = Boolean(msg.skiaLoaded);
+          window.__OPENPEACH_STATE__.fontLoaded = Boolean(msg.fontLoaded);
           const fontPill = document.getElementById('pill-font');
           if (fontPill) {
             fontPill.textContent = msg.fontLoaded
@@ -325,6 +345,7 @@
           }
         } else if (msg.type === 'frame_rendered') {
           document.getElementById('m-paint').textContent = `${msg.renderTimeMs}ms (${msg.damageCount} dmg)`;
+          window.__OPENPEACH_STATE__.lastRenderedFrame = msg.frameNumber || window.__OPENPEACH_STATE__.frameNumber;
         }
       };
     } else {
@@ -410,10 +431,38 @@
 
     const TARGET_LABELS = {
       demo: 'iOS Demo',
+      'landmarks-wasm': 'Landmarks (SwiftWasm)',
+      'stickersmash-rn': 'StickerSmash (RN)',
       swift: 'Swift 6',
       rn: 'React Native',
       kotlin: 'Kotlin Compose',
     };
+
+    let browserRuntime = null;
+    let browserRuntimeTarget = null;
+    const browserRuntimeCache = new Map();
+
+    function presentBrowserResult(result) {
+      if (!result) return;
+      presentPacket(
+        {
+          isKeyframe: true,
+          fullScene: result.scene,
+          frameNumber: result.frameNumber,
+          sceneHash: result.sceneHash,
+          accessibilityTree: result.accessibilityTree,
+          damageRects: [],
+        },
+        `browser:${result.target}`
+      );
+      window.__OPENPEACH_STATE__.target = result.target;
+      window.__OPENPEACH_STATE__.ready = true;
+      window.__OPENPEACH_STATE__.screen = result.screen;
+      window.__OPENPEACH_STATE__.state = result.state;
+      window.__OPENPEACH_STATE__.rects = browserRuntime ? browserRuntime.getInteractiveRects() : {};
+      window.__OPENPEACH_STATE__.frameNumber = result.frameNumber;
+      window.__OPENPEACH_STATE__.sceneHash = result.sceneHash;
+    }
 
     function updateTargetUI(target, statusText = '', isError = false) {
       if (target && TARGET_LABELS[target]) {
@@ -438,8 +487,31 @@
     async function switchTargetPlatform(target) {
       const buttons = Array.from(document.querySelectorAll('#target-switcher .target-btn'));
       buttons.forEach((btn) => { btn.disabled = true; });
-      updateTargetUI(activeTarget, `Loading ${TARGET_LABELS[target] || target} Scene IR...`, false);
+      updateTargetUI(activeTarget, `Loading ${TARGET_LABELS[target] || target}...`, false);
       try {
+        if (target === 'landmarks-wasm' || target === 'stickersmash-rn') {
+          const rtApi = window.OpenPeachBrowserRuntime;
+          if (!rtApi) {
+            throw new Error('OpenPeachBrowserRuntime bundle not loaded');
+          }
+          let rt = browserRuntimeCache.get(target);
+          if (!rt) {
+            rt =
+              target === 'landmarks-wasm'
+                ? await rtApi.createBrowserLandmarksRuntime({ width: LOGICAL_W, height: LOGICAL_H })
+                : await rtApi.createBrowserStickerSmashRuntime({ width: LOGICAL_W, height: LOGICAL_H });
+            browserRuntimeCache.set(target, rt);
+          }
+          browserRuntime = rt;
+          browserRuntimeTarget = target;
+          scrubbing = false;
+          updateTargetUI(target, target === 'landmarks-wasm' ? 'Running Swift 6.4.3 Wasm directly in browser' : 'Running React Native StickerSmash in browser', false);
+          presentBrowserResult(rt.render());
+          return;
+        }
+
+        browserRuntime = null;
+        browserRuntimeTarget = null;
         const res = await fetch('/api/target', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -537,6 +609,7 @@
         } else if (msg.type === 'controller_update') {
           document.getElementById('m-viewers').textContent = `${(msg.controllerId ? 1 : 0) + (msg.spectatorCount || 0)} (${msg.spectatorCount || 0} spec)`;
         } else if (msg.type === 'scene_diff') {
+          if (browserRuntime) return;
           scrubbing = false;
           const res = playout.push(msg, Date.now());
           const label = res.bypassed
@@ -575,6 +648,11 @@
       const bounds = canvas.getBoundingClientRect();
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
+      if (browserRuntime) {
+        const res = browserRuntime.handleTap(x, y);
+        if (res) presentBrowserResult(res);
+        return;
+      }
       sendInput({ type: 'tap', x, y });
     });
 
@@ -583,6 +661,11 @@
       const bounds = canvas.getBoundingClientRect();
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
+      if (browserRuntime && typeof browserRuntime.scrollBy === 'function') {
+        const res = browserRuntime.scrollBy(Math.round(e.deltaY * 0.6));
+        if (res) presentBrowserResult(res);
+        return;
+      }
       sendInput({ type: 'scroll', x, y, deltaY: Math.round(e.deltaY * 0.6) });
     }, { passive: false });
 
@@ -692,8 +775,14 @@
       URL.revokeObjectURL(url);
     });
 
-    connectWebSocket();
-    setTimeout(syncRecording, 300);
+    const initialParams = new URLSearchParams(location.search);
+    const requestedInitialTarget = initialParams.get('target');
+    if (requestedInitialTarget === 'landmarks-wasm' || requestedInitialTarget === 'stickersmash-rn') {
+      switchTargetPlatform(requestedInitialTarget);
+    } else {
+      connectWebSocket();
+      setTimeout(syncRecording, 300);
+    }
   </script>
 </body>
 </html>

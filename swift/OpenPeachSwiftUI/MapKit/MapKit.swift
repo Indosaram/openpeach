@@ -56,7 +56,9 @@ public struct Map: View, OpenPeachSceneEmit {
         let reg = position.wrappedValue.region
         let label: String
         if let reg {
-            label = String(format: "Map(%.4f, %.4f)", reg.center.latitude, reg.center.longitude)
+            let lat4 = (reg.center.latitude * 10000.0).rounded() / 10000.0
+            let lon4 = (reg.center.longitude * 10000.0).rounded() / 10000.0
+            label = "Map(\(lat4), \(lon4))"
         } else {
             label = "Map"
         }

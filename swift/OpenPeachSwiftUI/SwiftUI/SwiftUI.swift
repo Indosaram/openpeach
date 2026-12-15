@@ -1,5 +1,8 @@
 import Foundation
-import Observation
+@_exported import Observation
+#if os(WASI)
+import WASILibc
+#endif
 
 // MARK: - Clean-room #Preview Macro
 
@@ -144,7 +147,12 @@ public struct OpenPeachSceneNode {
 // MARK: - OpenPeach Multi-Screen Environment Mode
 
 public enum OpenPeachScreenMode {
+    public nonisolated(unsafe) static var overrideScreen: String? = nil
+
     public static var rawScreen: String {
+        if let overrideScreen, !overrideScreen.isEmpty {
+            return overrideScreen
+        }
         let raw = ProcessInfo.processInfo.environment["OPENPEACH_SCREEN"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return raw.isEmpty ? "list" : raw
     }
@@ -266,8 +274,56 @@ public protocol App {
     init()
 }
 
+private func openPeachEscapeJSONString(_ s: String) -> String {
+    var out = "\""
+    for scalar in s.unicodeScalars {
+        switch scalar {
+        case "\"": out += "\\\""
+        case "\\": out += "\\\\"
+        case "\n": out += "\\n"
+        case "\r": out += "\\r"
+        case "\t": out += "\\t"
+        default:
+            if scalar.value < 0x20 {
+                let hex = String(scalar.value, radix: 16)
+                out += "\\u" + String(repeating: "0", count: max(0, 4 - hex.count)) + hex
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+    }
+    out += "\""
+    return out
+}
+
+public func openPeachSerializeJSON(_ value: Any) -> String {
+    if let b = value as? Bool {
+        return b ? "true" : "false"
+    }
+    if let i = value as? Int {
+        return String(i)
+    }
+    if let d = value as? Double {
+        return d.isFinite ? String(d) : "0"
+    }
+    if let s = value as? String {
+        return openPeachEscapeJSONString(s)
+    }
+    if let arr = value as? [Any] {
+        return "[" + arr.map { openPeachSerializeJSON($0) }.joined(separator: ",") + "]"
+    }
+    if let dict = value as? [String: Any] {
+        let keys = dict.keys.sorted()
+        let pairs = keys.map { k in
+            openPeachEscapeJSONString(k) + ":" + openPeachSerializeJSON(dict[k]!)
+        }
+        return "{" + pairs.joined(separator: ",") + "}"
+    }
+    return "null"
+}
+
 extension App {
-    public static func main() {
+    public static func renderOpenPeachSceneJSON() -> String {
         let app = Self()
         let rootScene = app.body
         let ctx = OpenPeachEvalContext()
@@ -285,11 +341,19 @@ extension App {
             "root": rootNode.toDictionary()
         ]
 
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
-              let jsonStr = String(data: data, encoding: .utf8) else {
-            fputs("OpenPeachSwiftUI: failed to encode SceneTree JSON\n", stderr)
-            exit(1)
+        #if os(WASI)
+        return openPeachSerializeJSON(payload)
+        #else
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+           let jsonStr = String(data: data, encoding: .utf8) {
+            return jsonStr
         }
+        return openPeachSerializeJSON(payload)
+        #endif
+    }
+
+    public static func main() {
+        let jsonStr = Self.renderOpenPeachSceneJSON()
 
         if let outPath = ProcessInfo.processInfo.environment["OPENPEACH_SCENE_OUT"], !outPath.isEmpty {
             do {

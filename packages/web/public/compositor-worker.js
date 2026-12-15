@@ -466,7 +466,7 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
       }
     }
 
-    if (isRoot && !st.linearGradient) {
+    if (isRoot && !st.linearGradient && !st.backgroundColor) {
       paintAmbientWallpaperSkia(ck, skCanvas, r.width, r.height);
     } else if (glassCfg) {
       paintLiquidGlassSkia(ck, skCanvas, r.width, r.height, radius, st, glassCfg);
@@ -555,9 +555,25 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
             const cr = Math.min(radius, r.width / 2, r.height / 2);
             skCanvas.clipRRect(ck.RRectXY(ck.LTRBRect(0, 0, r.width, r.height), cr, cr), ck.ClipOp.Intersect, true);
           }
+          const iw = skImg.width();
+          const ih = skImg.height();
+          let srcRect = ck.LTRBRect(0, 0, iw, ih);
+          if (st.objectFit === 'cover' && iw > 0 && ih > 0 && r.width > 0 && r.height > 0) {
+            const imgAspect = iw / ih;
+            const dstAspect = r.width / r.height;
+            if (imgAspect > dstAspect) {
+              const cropW = ih * dstAspect;
+              const sx = (iw - cropW) / 2;
+              srcRect = ck.LTRBRect(sx, 0, sx + cropW, ih);
+            } else {
+              const cropH = iw / dstAspect;
+              const sy = (ih - cropH) / 2;
+              srcRect = ck.LTRBRect(0, sy, iw, sy + cropH);
+            }
+          }
           skCanvas.drawImageRect(
             skImg,
-            ck.LTRBRect(0, 0, skImg.width(), skImg.height()),
+            srcRect,
             ck.LTRBRect(0, 0, r.width, r.height),
             ip
           );

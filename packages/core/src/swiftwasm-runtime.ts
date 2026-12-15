@@ -1,0 +1,523 @@
+/**
+ * OpenPeach SwiftWasm Runtime (Universal: Browser + Bun, Zero Node APIs)
+ *
+ * Provides a minimal WASI preview1 virtual filesystem shim capable of running
+ * unmodified Swift 6.4.3 Wasm binaries (including Foundation `Bundle.main`
+ * resource discovery via `path_open(".")` + `fd_readdir` + `fd_read`) directly
+ * in the browser or in Bun.
+ */
+
+import type { SwiftUIScenePayload } from './swiftui-engine.ts';
+
+export interface SwiftWasmLandmarksHandle {
+  render(): SwiftUIScenePayload;
+  toggleFavorites(): SwiftUIScenePayload;
+  selectLandmark(id: number): SwiftUIScenePayload;
+  navigateBack(): SwiftUIScenePayload;
+  isFavoritesOnly(): boolean;
+  currentScreenId(): string;
+  getStdout(): string;
+  getStderr(): string;
+}
+
+interface VirtualFileEntry {
+  name: string;
+  bytes: Uint8Array;
+  ino: bigint;
+}
+
+interface OpenFd {
+  kind: 'dir' | 'file';
+  name: string;
+  bytes?: Uint8Array;
+  offset: number;
+  ino: bigint;
+}
+
+const ERRNO_SUCCESS = 0;
+const ERRNO_BADF = 8;
+const ERRNO_INVAL = 28;
+const ERRNO_NOENT = 44;
+const ERRNO_NOSYS = 52;
+
+const FILETYPE_CHARACTER_DEVICE = 2;
+const FILETYPE_DIRECTORY = 3;
+const FILETYPE_REGULAR_FILE = 4;
+
+function normalizeVirtualPath(raw: string): string {
+  let p = raw.replace(/\\/g, '/').trim();
+  while (p.startsWith('./')) p = p.slice(2);
+  while (p.startsWith('/')) p = p.slice(1);
+  while (p.endsWith('/') && p.length > 0) p = p.slice(0, -1);
+  if (p === '.' || p === '') return '';
+  return p;
+}
+
+export async function instantiateSwiftWasmLandmarks(options: {
+  wasmBytes: ArrayBuffer | Uint8Array;
+  files: Record<string, Uint8Array | string>;
+}): Promise<SwiftWasmLandmarksHandle> {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  const fileMap = new Map<string, VirtualFileEntry>();
+  const fileList: VirtualFileEntry[] = [];
+  let nextIno = 10n;
+  for (const [rawName, content] of Object.entries(options.files)) {
+    const name = normalizeVirtualPath(rawName);
+    if (!name) continue;
+    const bytes = typeof content === 'string' ? encoder.encode(content) : content;
+    const entry: VirtualFileEntry = { name, bytes, ino: nextIno++ };
+    fileMap.set(name, entry);
+    fileList.push(entry);
+  }
+
+  // Open file descriptors: 0=stdin, 1=stdout, 2=stderr, 3=preopened root dir "/"
+  const fds = new Map<number, OpenFd>();
+  fds.set(3, { kind: 'dir', name: '/', offset: 0, ino: 1n });
+  let nextFd = 4;
+
+  let memory!: WebAssembly.Memory;
+  const stdoutChunks: string[] = [];
+  const stderrChunks: string[] = [];
+
+  const getView = () => new DataView(memory.buffer);
+  const getU8 = () => new Uint8Array(memory.buffer);
+
+  function writeFilestat(ptr: number, filetype: number, size: bigint, ino: bigint) {
+    const dv = getView();
+    // WASI filestat (64 bytes):
+    // 0: dev (u64), 8: ino (u64), 16: filetype (u8 + 7 pad), 24: nlink (u64),
+    // 32: size (u64), 40: atim (u64), 48: mtim (u64), 56: ctim (u64)
+    dv.setBigUint64(ptr + 0, 1n, true);
+    dv.setBigUint64(ptr + 8, ino, true);
+    dv.setUint8(ptr + 16, filetype);
+    for (let i = 17; i < 24; i++) dv.setUint8(ptr + i, 0);
+    dv.setBigUint64(ptr + 24, 1n, true);
+    dv.setBigUint64(ptr + 32, size, true);
+    const nowNs = BigInt(Date.now()) * 1_000_000n;
+    dv.setBigUint64(ptr + 40, nowNs, true);
+    dv.setBigUint64(ptr + 48, nowNs, true);
+    dv.setBigUint64(ptr + 56, nowNs, true);
+  }
+
+  const argv = ['openpeach_landmarks.wasm'];
+  const envVars: string[] = ['OPENPEACH_RUNTIME=swiftwasm'];
+
+  const wasi: Record<string, (...args: any[]) => any> = {
+    args_sizes_get(argcPtr: number, argvBufSizePtr: number) {
+      const dv = getView();
+      dv.setUint32(argcPtr, argv.length, true);
+      let total = 0;
+      for (const a of argv) total += encoder.encode(a).length + 1;
+      dv.setUint32(argvBufSizePtr, total, true);
+      return ERRNO_SUCCESS;
+    },
+    args_get(argvPtr: number, argvBufPtr: number) {
+      const dv = getView();
+      const u8 = getU8();
+      let bufOffset = argvBufPtr;
+      for (let i = 0; i < argv.length; i++) {
+        dv.setUint32(argvPtr + i * 4, bufOffset, true);
+        const bytes = encoder.encode(argv[i]);
+        u8.set(bytes, bufOffset);
+        u8[bufOffset + bytes.length] = 0;
+        bufOffset += bytes.length + 1;
+      }
+      return ERRNO_SUCCESS;
+    },
+    environ_sizes_get(countPtr: number, bufSizePtr: number) {
+      const dv = getView();
+      dv.setUint32(countPtr, envVars.length, true);
+      let total = 0;
+      for (const e of envVars) total += encoder.encode(e).length + 1;
+      dv.setUint32(bufSizePtr, total, true);
+      return ERRNO_SUCCESS;
+    },
+    environ_get(environPtr: number, environBufPtr: number) {
+      const dv = getView();
+      const u8 = getU8();
+      let bufOffset = environBufPtr;
+      for (let i = 0; i < envVars.length; i++) {
+        dv.setUint32(environPtr + i * 4, bufOffset, true);
+        const bytes = encoder.encode(envVars[i]);
+        u8.set(bytes, bufOffset);
+        u8[bufOffset + bytes.length] = 0;
+        bufOffset += bytes.length + 1;
+      }
+      return ERRNO_SUCCESS;
+    },
+    clock_res_get(_id: number, resPtr: number) {
+      getView().setBigUint64(resPtr, 1_000_000n, true);
+      return ERRNO_SUCCESS;
+    },
+    clock_time_get(_id: number, _precision: bigint, timePtr: number) {
+      const nowNs = BigInt(Date.now()) * 1_000_000n;
+      getView().setBigUint64(timePtr, nowNs, true);
+      return ERRNO_SUCCESS;
+    },
+    random_get(bufPtr: number, bufLen: number) {
+      const target = getU8().subarray(bufPtr, bufPtr + bufLen);
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(target);
+      } else {
+        for (let i = 0; i < bufLen; i++) target[i] = (i * 73 + 19) & 0xff;
+      }
+      return ERRNO_SUCCESS;
+    },
+    fd_prestat_get(fd: number, bufPtr: number) {
+      if (fd !== 3) return ERRNO_BADF;
+      const dv = getView();
+      // prestat: tag (u8 = 0 for dir), pad, pr_name_len (u32 at offset 4)
+      dv.setUint8(bufPtr, 0);
+      dv.setUint32(bufPtr + 4, 1, true); // "/"
+      return ERRNO_SUCCESS;
+    },
+    fd_prestat_dir_name(fd: number, pathPtr: number, pathLen: number) {
+      if (fd !== 3) return ERRNO_BADF;
+      const u8 = getU8();
+      if (pathLen >= 1) u8[pathPtr] = 0x2f; // '/'
+      return ERRNO_SUCCESS;
+    },
+    fd_fdstat_get(fd: number, statPtr: number) {
+      const dv = getView();
+      let filetype = FILETYPE_CHARACTER_DEVICE;
+      if (fd >= 3) {
+        const entry = fds.get(fd);
+        if (!entry) return ERRNO_BADF;
+        filetype = entry.kind === 'dir' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE;
+      }
+      // fdstat (24 bytes):
+      // 0: fs_filetype (u8), 2: fs_flags (u16), 8: fs_rights_base (u64), 16: fs_rights_inheriting (u64)
+      dv.setUint8(statPtr, filetype);
+      dv.setUint16(statPtr + 2, 0, true);
+      dv.setBigUint64(statPtr + 8, 0xffffffffffffffffn, true);
+      dv.setBigUint64(statPtr + 16, 0xffffffffffffffffn, true);
+      return ERRNO_SUCCESS;
+    },
+    fd_fdstat_set_flags() {
+      return ERRNO_SUCCESS;
+    },
+    fd_filestat_get(fd: number, statPtr: number) {
+      if (fd < 3) {
+        writeFilestat(statPtr, FILETYPE_CHARACTER_DEVICE, 0n, BigInt(fd));
+        return ERRNO_SUCCESS;
+      }
+      const entry = fds.get(fd);
+      if (!entry) return ERRNO_BADF;
+      if (entry.kind === 'dir') {
+        writeFilestat(statPtr, FILETYPE_DIRECTORY, 0n, entry.ino);
+      } else {
+        writeFilestat(statPtr, FILETYPE_REGULAR_FILE, BigInt(entry.bytes?.length ?? 0), entry.ino);
+      }
+      return ERRNO_SUCCESS;
+    },
+    path_filestat_get(
+      dirFd: number,
+      _flags: number,
+      pathPtr: number,
+      pathLen: number,
+      statPtr: number
+    ) {
+      if (!fds.has(dirFd)) return ERRNO_BADF;
+      const rawPath = decoder.decode(getU8().subarray(pathPtr, pathPtr + pathLen));
+      const norm = normalizeVirtualPath(rawPath);
+      if (norm === '') {
+        writeFilestat(statPtr, FILETYPE_DIRECTORY, 0n, 1n);
+        return ERRNO_SUCCESS;
+      }
+      const file = fileMap.get(norm);
+      if (!file) return ERRNO_NOENT;
+      writeFilestat(statPtr, FILETYPE_REGULAR_FILE, BigInt(file.bytes.length), file.ino);
+      return ERRNO_SUCCESS;
+    },
+    path_open(
+      dirFd: number,
+      _dirflags: number,
+      pathPtr: number,
+      pathLen: number,
+      _oflags: number,
+      _fsRightsBase: bigint,
+      _fsRightsInheriting: bigint,
+      _fdflags: number,
+      openedFdPtr: number
+    ) {
+      const parent = fds.get(dirFd);
+      if (!parent || parent.kind !== 'dir') return ERRNO_BADF;
+      const rawPath = decoder.decode(getU8().subarray(pathPtr, pathPtr + pathLen));
+      const norm = normalizeVirtualPath(rawPath);
+
+      if (norm === '') {
+        const fd = nextFd++;
+        fds.set(fd, { kind: 'dir', name: '/', offset: 0, ino: 1n });
+        getView().setUint32(openedFdPtr, fd, true);
+        return ERRNO_SUCCESS;
+      }
+
+      const file = fileMap.get(norm);
+      if (!file) return ERRNO_NOENT;
+
+      const fd = nextFd++;
+      fds.set(fd, {
+        kind: 'file',
+        name: file.name,
+        bytes: file.bytes,
+        offset: 0,
+        ino: file.ino,
+      });
+      getView().setUint32(openedFdPtr, fd, true);
+      return ERRNO_SUCCESS;
+    },
+    fd_readdir(
+      fd: number,
+      bufPtr: number,
+      bufLen: number,
+      cookie: bigint,
+      bufusedPtr: number
+    ) {
+      const entry = fds.get(fd);
+      if (!entry || entry.kind !== 'dir') return ERRNO_BADF;
+
+      const dv = getView();
+      const u8 = getU8();
+      let written = 0;
+      const startIndex = Number(cookie);
+
+      for (let i = startIndex; i < fileList.length; i++) {
+        const file = fileList[i];
+        const nameBytes = encoder.encode(file.name);
+        const recSize = 24 + nameBytes.length;
+
+        if (written + 24 > bufLen) {
+          // Not enough room for dirent header; stop and tell caller how much we wrote
+          break;
+        }
+        // WASI dirent (24 bytes):
+        // 0: d_next (u64), 8: d_ino (u64), 16: d_namlen (u32), 20: d_type (u8)
+        dv.setBigUint64(bufPtr + written + 0, BigInt(i + 1), true);
+        dv.setBigUint64(bufPtr + written + 8, file.ino, true);
+        dv.setUint32(bufPtr + written + 16, nameBytes.length, true);
+        dv.setUint8(bufPtr + written + 20, FILETYPE_REGULAR_FILE);
+        dv.setUint8(bufPtr + written + 21, 0);
+        dv.setUint8(bufPtr + written + 22, 0);
+        dv.setUint8(bufPtr + written + 23, 0);
+
+        const remainingForName = bufLen - (written + 24);
+        const copyLen = Math.min(nameBytes.length, remainingForName);
+        u8.set(nameBytes.subarray(0, copyLen), bufPtr + written + 24);
+        written += 24 + copyLen;
+
+        if (copyLen < nameBytes.length) {
+          break;
+        }
+        if (written >= bufLen) break;
+      }
+
+      dv.setUint32(bufusedPtr, written, true);
+      return ERRNO_SUCCESS;
+    },
+    fd_read(fd: number, iovsPtr: number, iovsLen: number, nreadPtr: number) {
+      const entry = fds.get(fd);
+      if (!entry || entry.kind !== 'file' || !entry.bytes) return ERRNO_BADF;
+      const dv = getView();
+      const u8 = getU8();
+      let totalRead = 0;
+      for (let i = 0; i < iovsLen; i++) {
+        const ptr = dv.getUint32(iovsPtr + i * 8, true);
+        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+        const avail = Math.max(0, entry.bytes.length - entry.offset);
+        const n = Math.min(len, avail);
+        if (n > 0) {
+          u8.set(entry.bytes.subarray(entry.offset, entry.offset + n), ptr);
+          entry.offset += n;
+          totalRead += n;
+        }
+      }
+      dv.setUint32(nreadPtr, totalRead, true);
+      return ERRNO_SUCCESS;
+    },
+    fd_pread(
+      fd: number,
+      iovsPtr: number,
+      iovsLen: number,
+      offset: bigint,
+      nreadPtr: number
+    ) {
+      const entry = fds.get(fd);
+      if (!entry || entry.kind !== 'file' || !entry.bytes) return ERRNO_BADF;
+      const dv = getView();
+      const u8 = getU8();
+      let cursor = Number(offset);
+      let totalRead = 0;
+      for (let i = 0; i < iovsLen; i++) {
+        const ptr = dv.getUint32(iovsPtr + i * 8, true);
+        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+        const avail = Math.max(0, entry.bytes.length - cursor);
+        const n = Math.min(len, avail);
+        if (n > 0) {
+          u8.set(entry.bytes.subarray(cursor, cursor + n), ptr);
+          cursor += n;
+          totalRead += n;
+        }
+      }
+      dv.setUint32(nreadPtr, totalRead, true);
+      return ERRNO_SUCCESS;
+    },
+    fd_seek(fd: number, offset: bigint, whence: number, newOffsetPtr: number) {
+      const entry = fds.get(fd);
+      if (!entry || entry.kind !== 'file' || !entry.bytes) return ERRNO_BADF;
+      const off = Number(offset);
+      let next = entry.offset;
+      if (whence === 0) next = off;
+      else if (whence === 1) next = entry.offset + off;
+      else if (whence === 2) next = entry.bytes.length + off;
+      else return ERRNO_INVAL;
+      if (next < 0) return ERRNO_INVAL;
+      entry.offset = next;
+      getView().setBigUint64(newOffsetPtr, BigInt(next), true);
+      return ERRNO_SUCCESS;
+    },
+    fd_tell(fd: number, offsetPtr: number) {
+      const entry = fds.get(fd);
+      if (!entry) return ERRNO_BADF;
+      getView().setBigUint64(offsetPtr, BigInt(entry.offset), true);
+      return ERRNO_SUCCESS;
+    },
+    fd_write(fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) {
+      const dv = getView();
+      const u8 = getU8();
+      let total = 0;
+      for (let i = 0; i < iovsLen; i++) {
+        const ptr = dv.getUint32(iovsPtr + i * 8, true);
+        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+        const text = decoder.decode(u8.subarray(ptr, ptr + len));
+        if (fd === 1) stdoutChunks.push(text);
+        else if (fd === 2) stderrChunks.push(text);
+        total += len;
+      }
+      dv.setUint32(nwrittenPtr, total, true);
+      return ERRNO_SUCCESS;
+    },
+    fd_close(fd: number) {
+      if (fd > 3) fds.delete(fd);
+      return ERRNO_SUCCESS;
+    },
+    fd_sync() {
+      return ERRNO_SUCCESS;
+    },
+    fd_datasync() {
+      return ERRNO_SUCCESS;
+    },
+    poll_oneoff() {
+      return ERRNO_NOSYS;
+    },
+    sched_yield() {
+      return ERRNO_SUCCESS;
+    },
+    proc_exit(code: number) {
+      if (code !== 0) {
+        throw new Error(`WASI proc_exit(${code}): ${stderrChunks.join('')}`);
+      }
+    },
+    path_create_directory() {
+      return ERRNO_NOSYS;
+    },
+    path_unlink_file() {
+      return ERRNO_NOSYS;
+    },
+    path_remove_directory() {
+      return ERRNO_NOSYS;
+    },
+    path_rename() {
+      return ERRNO_NOSYS;
+    },
+    path_symlink() {
+      return ERRNO_NOSYS;
+    },
+    path_readlink() {
+      return ERRNO_NOENT;
+    },
+    fd_filestat_set_size() {
+      return ERRNO_NOSYS;
+    },
+    fd_filestat_set_times() {
+      return ERRNO_NOSYS;
+    },
+    path_filestat_set_times() {
+      return ERRNO_NOSYS;
+    },
+    sock_recv() {
+      return ERRNO_NOSYS;
+    },
+    sock_send() {
+      return ERRNO_NOSYS;
+    },
+    sock_shutdown() {
+      return ERRNO_NOSYS;
+    },
+  };
+
+  const wasiProxy = new Proxy(wasi, {
+    get(target, prop: string) {
+      if (prop in target) return target[prop];
+      return () => ERRNO_NOSYS;
+    },
+  });
+
+  const wasmInput =
+    options.wasmBytes instanceof Uint8Array
+      ? options.wasmBytes
+      : new Uint8Array(options.wasmBytes);
+
+  const { instance } = await WebAssembly.instantiate(wasmInput, {
+    wasi_snapshot_preview1: wasiProxy,
+  });
+
+  const exp = instance.exports as Record<string, any>;
+  memory = exp.memory as WebAssembly.Memory;
+
+  // Initialize Swift WASI runtime if _start is exported
+  if (typeof exp._start === 'function') {
+    exp._start();
+  }
+
+  function readBufferPayload(): SwiftUIScenePayload {
+    const ptr = (exp.op_landmarks_get_buf_ptr as () => number)();
+    const actualLen = (exp.op_landmarks_get_buf_len as () => number)();
+    const jsonText = decoder.decode(getU8().subarray(ptr, ptr + actualLen));
+    return JSON.parse(jsonText) as SwiftUIScenePayload;
+  }
+
+  return {
+    render() {
+      (exp.op_landmarks_render as () => number)();
+      return readBufferPayload();
+    },
+    toggleFavorites() {
+      (exp.op_landmarks_toggle_favorites as () => number)();
+      return readBufferPayload();
+    },
+    selectLandmark(id: number) {
+      (exp.op_landmarks_select_landmark as (id: number) => number)(id);
+      return readBufferPayload();
+    },
+    navigateBack() {
+      (exp.op_landmarks_navigate_back as () => number)();
+      return readBufferPayload();
+    },
+    isFavoritesOnly() {
+      return (exp.op_landmarks_is_favorites_only as () => number)() === 1;
+    },
+    currentScreenId() {
+      const code = (exp.op_landmarks_current_screen_id as () => number)();
+      if (code === 0) return 'list';
+      return `detail:${code}`;
+    },
+    getStdout() {
+      return stdoutChunks.join('');
+    },
+    getStderr() {
+      return stderrChunks.join('');
+    },
+  };
+}
