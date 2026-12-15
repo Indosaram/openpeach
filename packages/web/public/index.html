@@ -53,6 +53,49 @@
     .pill.controller { color: var(--green); border-color: rgba(48, 209, 88, 0.4); }
     .pill.spectator { color: var(--amber); border-color: rgba(255, 159, 10, 0.4); }
     .pill.ws-ok { color: #60a5fa; border-color: rgba(96, 165, 250, 0.4); }
+    .pill.target-pill { color: #c084fc; border-color: rgba(192, 132, 252, 0.4); }
+    .target-switcher {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 5px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .target-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+    .target-btn:hover {
+      background: #1d2433;
+      color: var(--text);
+    }
+    .target-btn.active {
+      background: rgba(10, 132, 255, 0.18);
+      border-color: rgba(10, 132, 255, 0.55);
+      color: #93c5fd;
+    }
+    .target-btn:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+    .target-status {
+      min-height: 16px;
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+    }
+    .target-status.error { color: #f87171; }
     .bezel {
       position: relative;
       padding: 14px;
@@ -193,8 +236,16 @@
     <div class="status-strip">
       <span id="pill-ws" class="pill">WS: Connecting</span>
       <span id="pill-role" class="pill">Role: —</span>
+      <span id="pill-target" class="pill target-pill">Target: iOS Demo</span>
       <span id="pill-gpu" class="pill">Worker: Initializing</span>
     </div>
+    <div class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
+      <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
+      <button class="target-btn" data-target="swift" role="tab" aria-selected="false">Swift 6</button>
+      <button class="target-btn" data-target="rn" role="tab" aria-selected="false">React Native</button>
+      <button class="target-btn" data-target="kotlin" role="tab" aria-selected="false">Kotlin Compose</button>
+    </div>
+    <div id="target-status" class="target-status"></div>
     <div class="bezel">
       <div class="island"></div>
       <canvas id="sim-canvas" width="393" height="852"></canvas>
@@ -202,7 +253,7 @@
   </main>
 
   <aside class="sidebar">
-    <h1>OpenPeach <span class="badge">v0.2 Streaming Host</span></h1>
+    <h1>OpenPeach <span class="badge">v0.3 Multi-Platform Host</span></h1>
 
     <div class="controls">
       <button class="primary" id="btn-qa">Run QA Replay</button>
@@ -336,6 +387,7 @@
     }
 
     let currentScene = null;
+    let activeTarget = 'demo';
     let showDamage = false;
     let showHitboxes = false;
     let clientRole = 'spectator';
@@ -343,6 +395,76 @@
     let recordedTimeline = [];
     let recordedJsonl = '';
     let ws = null;
+
+    const TARGET_LABELS = {
+      demo: 'iOS Demo',
+      swift: 'Swift 6',
+      rn: 'React Native',
+      kotlin: 'Kotlin Compose',
+    };
+
+    function updateTargetUI(target, statusText = '', isError = false) {
+      if (target && TARGET_LABELS[target]) {
+        activeTarget = target;
+      }
+      const pill = document.getElementById('pill-target');
+      if (pill) {
+        pill.textContent = `Target: ${TARGET_LABELS[activeTarget] || activeTarget}`;
+      }
+      document.querySelectorAll('#target-switcher .target-btn').forEach((btn) => {
+        const isActive = btn.dataset.target === activeTarget;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      });
+      const statusEl = document.getElementById('target-status');
+      if (statusEl) {
+        statusEl.textContent = statusText;
+        statusEl.className = isError ? 'target-status error' : 'target-status';
+      }
+    }
+
+    async function switchTargetPlatform(target) {
+      const buttons = Array.from(document.querySelectorAll('#target-switcher .target-btn'));
+      buttons.forEach((btn) => { btn.disabled = true; });
+      updateTargetUI(activeTarget, `Loading ${TARGET_LABELS[target] || target} Scene IR...`, false);
+      try {
+        const res = await fetch('/api/target', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          updateTargetUI(activeTarget, data.error || `Failed to load ${target}`, true);
+          return;
+        }
+        scrubbing = false;
+        updateTargetUI(data.target || target, '', false);
+        presentPacket(
+          {
+            isKeyframe: true,
+            fullScene: data.scene,
+            frameNumber: data.frameNumber,
+            sceneHash: data.sceneHash,
+            accessibilityTree: data.accessibilityTree,
+            damageRects: [],
+          },
+          `target:${data.target || target}`
+        );
+        syncRecording();
+      } catch (err) {
+        updateTargetUI(activeTarget, err instanceof Error ? err.message : String(err), true);
+      } finally {
+        buttons.forEach((btn) => { btn.disabled = false; });
+      }
+    }
+
+    document.querySelectorAll('#target-switcher .target-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextTarget = btn.dataset.target;
+        if (nextTarget) switchTargetPlatform(nextTarget);
+      });
+    });
 
     function presentPacket(packet, metaText) {
       currentScene = applySceneDiff(currentScene, packet);
@@ -398,6 +520,8 @@
         const msg = JSON.parse(ev.data);
         if (msg.type === 'role_assigned') {
           updateRoleUI(msg.role, msg.spectatorCount);
+        } else if (msg.type === 'target_changed') {
+          updateTargetUI(msg.target, '', false);
         } else if (msg.type === 'controller_update') {
           document.getElementById('m-viewers').textContent = `${(msg.controllerId ? 1 : 0) + (msg.spectatorCount || 0)} (${msg.spectatorCount || 0} spec)`;
         } else if (msg.type === 'scene_diff') {

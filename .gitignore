@@ -7,3 +7,4 @@ dist/
 coverage/
 *.log
 *.oprec
+native/wasm-engine/target/

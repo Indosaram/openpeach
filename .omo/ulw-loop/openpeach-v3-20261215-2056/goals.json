@@ -1,0 +1,12 @@
+{
+  "runId": "openpeach-v3-20261215-2056",
+  "repo": "/Users/indo/code/project/openpeach",
+  "runtime": "bun 1.4.0",
+  "status": "complete",
+  "goals": [
+    { "id": "g1-wasm-webgpu", "status": "complete", "evidence": "packages/web/public/openpeach_engine.wasm (1,399B) + WGSL Liquid Glass shader + wasm.test.ts (5/5 pass, 279 assertions)" },
+    { "id": "g2-24-apple-frameworks-swift-app", "status": "complete", "evidence": "25 clean-room Apple frameworks in swift/OpenPeachKit (11/11 tests) + live OpenPeachSwiftApp executable" },
+    { "id": "g3-multiplatform-live-bridge", "status": "complete", "evidence": "demo/swift/rn/kotlin live targets in cli.ts & index.html + live HTTP 200 checks + inspect --target swift/rn/kotlin" },
+    { "id": "g4-independent-verify", "status": "complete", "evidence": "Full suite PASS: build:native + build:wasm + bun test (36/36, 1019 expect) + test:swift (12/12) + test:kotlin + inspect --target swift" }
+  ]
+}

@@ -1,0 +1,15 @@
+[package]
+name = "openpeach_engine"
+version = "0.3.0"
+edition = "2021"
+description = "Zero-dependency no_std WebAssembly engine for OpenPeach spring physics, FNV-1a hashing, and RGBA diffing"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

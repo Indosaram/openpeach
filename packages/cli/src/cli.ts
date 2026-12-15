@@ -3,11 +3,11 @@
  * OpenPeach Bun-Native CLI
  *
  * Commands:
- *   openpeach serve [--port 4173]           HTTP + WebSocket pub/sub scene streaming hub
- *   openpeach test                          Deterministic headless QA replay
- *   openpeach record [--out /tmp/s.oprec]   Record QA flow into compact .oprec JSONL
- *   openpeach replay <file.oprec>           Verify .oprec playback & Go-Live Resume
- *   openpeach inspect                       Print accessibility tree JSON
+ *   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin]   HTTP + WebSocket scene streaming hub
+ *   openpeach test                                                  Deterministic headless QA replay
+ *   openpeach record [--out /tmp/s.oprec]                           Record QA flow into compact .oprec JSONL
+ *   openpeach replay <file.oprec>                                   Verify .oprec playback & Go-Live Resume
+ *   openpeach inspect [--target demo|rn|swift|kotlin]               Print accessibility tree JSON
  */
 
 import fs from 'node:fs';
@@ -25,13 +25,240 @@ import {
   type SceneDiffPacket,
 } from '../../streaming/src/index.ts';
 import { createCounterApp, runDefaultQAFlow } from '../../../examples/counter-app/app.ts';
+import { createReactNativeApp } from '../../../examples/rn-app/app.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '../../..');
 const WEB_PUBLIC_DIR = path.resolve(__dirname, '../../web/public');
 const SCENE_TOPIC = 'scene';
+const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
+const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
+
+export type TargetPlatform = 'demo' | 'rn' | 'swift' | 'kotlin';
+
+const VALID_TARGETS: readonly TargetPlatform[] = ['demo', 'rn', 'swift', 'kotlin'];
 
 interface WsClientData {
   clientId: string;
+}
+
+interface TargetAppAdapter {
+  target: TargetPlatform;
+  appName: string;
+  state: Record<string, unknown>;
+  render: () => any;
+}
+
+interface TargetSession {
+  target: TargetPlatform;
+  appName: string;
+  app: TargetAppAdapter;
+  loop: FrameLoop;
+  recorder: SceneRecorder;
+}
+
+function isTargetPlatform(value: string | null | undefined): value is TargetPlatform {
+  return typeof value === 'string' && (VALID_TARGETS as readonly string[]).includes(value);
+}
+
+function parseFlagValue(cliArgs: string[], flagName: string): string | undefined {
+  for (let i = 0; i < cliArgs.length; i++) {
+    const arg = cliArgs[i];
+    if (arg === flagName && cliArgs[i + 1]) {
+      return cliArgs[i + 1];
+    }
+    if (arg.startsWith(`${flagName}=`)) {
+      return arg.slice(flagName.length + 1);
+    }
+  }
+  return undefined;
+}
+
+function parseTargetArg(cliArgs: string[]): TargetPlatform {
+  const raw = parseFlagValue(cliArgs, '--target');
+  if (!raw) return 'demo';
+  if (isTargetPlatform(raw)) return raw;
+  console.error(`Invalid --target "${raw}". Expected one of: ${VALID_TARGETS.join(', ')}`);
+  process.exit(1);
+}
+
+function extractSceneJson(rawStdout: string, label: string): any {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) {
+    throw new Error(`${label} produced empty stdout (expected Scene IR JSON).`);
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const candidate = trimmed.slice(firstBrace, lastBrace + 1);
+      try {
+        return JSON.parse(candidate);
+      } catch (err) {
+        throw new Error(
+          `${label} emitted invalid JSON payload: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+    throw new Error(`${label} output did not contain a valid Scene IR JSON object.`);
+  }
+}
+
+function normalizeBridgeRootScene(rawScene: any, fallbackBg: string): any {
+  if (!rawScene || typeof rawScene !== 'object') {
+    throw new Error('Bridge scene payload must be a JSON object.');
+  }
+  const style = rawScene.style && typeof rawScene.style === 'object' ? { ...rawScene.style } : {};
+  if (style.width == null) style.width = 393;
+  if (style.height == null) style.height = 852;
+  if (style.paddingTop == null && style.padding == null) {
+    style.paddingTop = 58;
+  } else if (style.paddingTop == null && typeof style.padding === 'number' && style.padding < 54) {
+    style.paddingTop = 58;
+  }
+  if (!style.backgroundColor) {
+    style.backgroundColor = fallbackBg;
+  }
+  return {
+    ...rawScene,
+    style,
+    children: Array.isArray(rawScene.children) ? rawScene.children : [],
+  };
+}
+
+function loadSwiftSceneIR(): any {
+  const attempts: Array<{ label: string; cmd: string[] }> = [
+    {
+      label: 'OpenPeachSwiftApp',
+      cmd: ['swift', 'run', '--package-path', path.join(REPO_ROOT, 'swift/OpenPeachKit'), 'OpenPeachSwiftApp'],
+    },
+    {
+      label: 'OpenPeachUI',
+      cmd: ['swift', 'run', '--package-path', path.join(REPO_ROOT, 'swift/OpenPeachUI'), 'OpenPeachUI'],
+    },
+  ];
+
+  const errors: string[] = [];
+  for (const attempt of attempts) {
+    const proc = Bun.spawnSync(attempt.cmd, {
+      cwd: REPO_ROOT,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const stdout = proc.stdout ? Buffer.from(proc.stdout).toString('utf8') : '';
+    const stderr = proc.stderr ? Buffer.from(proc.stderr).toString('utf8') : '';
+
+    if (proc.exitCode === 0 && stdout.trim().length > 0) {
+      const parsed = extractSceneJson(stdout, `Swift (${attempt.label})`);
+      return normalizeBridgeRootScene(parsed, '#E9EEF8');
+    }
+    errors.push(
+      `${attempt.label} (exit ${proc.exitCode}): ${(stderr || stdout || 'no output').trim().slice(0, 300)}`
+    );
+  }
+
+  throw new Error(`Swift bridge failed. ${errors.join(' | ')}`);
+}
+
+function loadKotlinSceneIR(): any {
+  if (!fs.existsSync(KOTLIN_SOURCE_PATH)) {
+    throw new Error(`Kotlin source not found at ${KOTLIN_SOURCE_PATH}`);
+  }
+
+  let needsCompile = !fs.existsSync(KOTLIN_LIVE_JAR);
+  if (!needsCompile) {
+    const srcStat = fs.statSync(KOTLIN_SOURCE_PATH);
+    const jarStat = fs.statSync(KOTLIN_LIVE_JAR);
+    if (jarStat.mtimeMs < srcStat.mtimeMs) {
+      needsCompile = true;
+    }
+  }
+
+  if (needsCompile) {
+    const compileProc = Bun.spawnSync(
+      ['kotlinc', KOTLIN_SOURCE_PATH, '-include-runtime', '-d', KOTLIN_LIVE_JAR],
+      {
+        cwd: REPO_ROOT,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      }
+    );
+    if (compileProc.exitCode !== 0) {
+      const stderr = compileProc.stderr ? Buffer.from(compileProc.stderr).toString('utf8') : '';
+      throw new Error(`kotlinc failed (exit ${compileProc.exitCode}): ${stderr.trim().slice(0, 400)}`);
+    }
+  }
+
+  const runProc = Bun.spawnSync(['java', '-jar', KOTLIN_LIVE_JAR], {
+    cwd: REPO_ROOT,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  const stdout = runProc.stdout ? Buffer.from(runProc.stdout).toString('utf8') : '';
+  const stderr = runProc.stderr ? Buffer.from(runProc.stderr).toString('utf8') : '';
+
+  if (runProc.exitCode !== 0) {
+    throw new Error(`Kotlin runtime failed (exit ${runProc.exitCode}): ${stderr.trim().slice(0, 400)}`);
+  }
+
+  const parsed = extractSceneJson(stdout, 'Kotlin Compose');
+  return normalizeBridgeRootScene(parsed, '#F6F5F8');
+}
+
+function createTargetApp(target: TargetPlatform): TargetAppAdapter {
+  if (target === 'demo') {
+    const demo = createCounterApp();
+    return {
+      target: 'demo',
+      appName: 'counter-app',
+      state: demo.state as unknown as Record<string, unknown>,
+      render: demo.render,
+    };
+  }
+
+  if (target === 'rn') {
+    const rn = createReactNativeApp();
+    return {
+      target: 'rn',
+      appName: 'rn-app',
+      state: rn.state as unknown as Record<string, unknown>,
+      render: rn.render,
+    };
+  }
+
+  if (target === 'swift') {
+    const swiftScene = loadSwiftSceneIR();
+    return {
+      target: 'swift',
+      appName: 'swift-openpeach',
+      state: { bridge: 'swift', loadedAt: Date.now() },
+      render: () => structuredClone(swiftScene),
+    };
+  }
+
+  const kotlinScene = loadKotlinSceneIR();
+  return {
+    target: 'kotlin',
+    appName: 'kotlin-compose',
+    state: { bridge: 'kotlin', loadedAt: Date.now() },
+    render: () => structuredClone(kotlinScene),
+  };
+}
+
+function createTargetSession(target: TargetPlatform): TargetSession {
+  const app = createTargetApp(target);
+  const loop = new FrameLoop({ renderRoot: app.render, profile: 'iphone-17-pro' });
+  const recorder = new SceneRecorder({ appName: app.appName, profile: 'iphone-17-pro' });
+  attachRecorderToLoop(loop, recorder);
+  return {
+    target,
+    appName: app.appName,
+    app,
+    loop,
+    recorder,
+  };
 }
 
 const [cmd = 'help', ...args] = process.argv.slice(2);
@@ -39,10 +266,10 @@ const [cmd = 'help', ...args] = process.argv.slice(2);
 if (cmd === 'test') {
   runTest();
 } else if (cmd === 'inspect') {
-  runInspect();
+  const target = parseTargetArg(args);
+  runInspect(target);
 } else if (cmd === 'record') {
-  const outIdx = args.indexOf('--out');
-  const outPath = outIdx !== -1 && args[outIdx + 1] ? args[outIdx + 1] : '/tmp/session.oprec';
+  const outPath = parseFlagValue(args, '--out') ?? '/tmp/session.oprec';
   runRecord(outPath);
 } else if (cmd === 'replay') {
   const filePath = args[0];
@@ -52,18 +279,19 @@ if (cmd === 'test') {
   }
   runReplay(filePath);
 } else if (cmd === 'serve') {
-  const portIdx = args.indexOf('--port');
-  const port = portIdx !== -1 && args[portIdx + 1] ? Number(args[portIdx + 1]) : 4173;
-  runServe(Number.isFinite(port) ? port : 4173);
+  const rawPort = parseFlagValue(args, '--port');
+  const port = rawPort ? Number(rawPort) : 4173;
+  const target = parseTargetArg(args);
+  runServe(Number.isFinite(port) ? port : 4173, target);
 } else {
-  console.log(`OpenPeach CLI v0.2.0 (Bun Native)
+  console.log(`OpenPeach CLI v0.3.0 (Bun Native — Multi-Platform Bridge)
 
 Usage:
-  openpeach serve [--port 4173]           Launch WebSocket scene streaming & WebGPU/Canvas2D host
-  openpeach test                          Run deterministic headless QA replay
-  openpeach record [--out /tmp/s.oprec]   Record session into compact .oprec JSONL
-  openpeach replay <file.oprec>           Replay .oprec and verify Go-Live Resume
-  openpeach inspect                       Print accessibility tree of current app`);
+  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin]   Launch WebSocket streaming & multi-platform host
+  openpeach test                                                  Run deterministic headless QA replay
+  openpeach record [--out /tmp/s.oprec]                           Record session into compact .oprec JSONL
+  openpeach replay <file.oprec>                                   Replay .oprec and verify Go-Live Resume
+  openpeach inspect [--target demo|rn|swift|kotlin]               Print accessibility tree of selected target`);
 }
 
 function attachRecorderToLoop(loop: any, recorder: SceneRecorder) {
@@ -122,10 +350,9 @@ function runTest() {
   }
 }
 
-function runInspect() {
-  const app = createCounterApp();
-  const loop = new FrameLoop({ renderRoot: app.render, profile: 'iphone-17-pro' });
-  const tree = buildAccessibilityTree(loop.scene);
+function runInspect(target: TargetPlatform) {
+  const session = createTargetSession(target);
+  const tree = buildAccessibilityTree(session.loop.scene);
   console.log(JSON.stringify(tree, null, 2));
 }
 
@@ -223,11 +450,12 @@ function parsePathnameAndSearch(reqUrl: string): { pathname: string; searchParam
   };
 }
 
-function runServe(port: number) {
-  let app = createCounterApp();
-  let loop = new FrameLoop({ renderRoot: app.render, profile: 'iphone-17-pro' });
-  let recorder = new SceneRecorder({ appName: 'counter-app', profile: 'iphone-17-pro' });
-  attachRecorderToLoop(loop, recorder);
+function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
+  let session = createTargetSession(initialTarget);
+  let activeTarget: TargetPlatform = session.target;
+  let app = session.app;
+  let loop = session.loop;
+  let recorder = session.recorder;
 
   let prevBroadcastScene: any = loop.scene;
   let streamSeq = 0;
@@ -235,19 +463,27 @@ function runServe(port: number) {
   const roles = new SessionRoleManager();
   const sockets = new Map<string, ServerWebSocket<WsClientData>>();
 
-  function buildScenePayload() {
+  function buildScenePayload(targetSession?: {
+    target: TargetPlatform;
+    appName: string;
+    loop: FrameLoop;
+    recorder: SceneRecorder;
+  }) {
+    const active = targetSession ?? { target: activeTarget, appName: app.appName, loop, recorder };
     const roleSnap = roles.getSnapshot();
     return {
-      profile: loop.profile,
-      frameNumber: loop.frameNumber,
-      displayTimestampMs: loop.displayTimestampMs,
-      sceneHash: loop.computeSceneHash(),
-      scene: loop.scene,
-      accessibilityTree: buildAccessibilityTree(loop.scene),
+      target: active.target,
+      appName: active.appName,
+      profile: active.loop.profile,
+      frameNumber: active.loop.frameNumber,
+      displayTimestampMs: active.loop.displayTimestampMs,
+      sceneHash: active.loop.computeSceneHash(),
+      scene: active.loop.scene,
+      accessibilityTree: buildAccessibilityTree(active.loop.scene),
       streaming: {
         controllerId: roleSnap.controllerId,
         spectatorCount: roleSnap.spectators.length,
-        recordingCommits: recorder.getStats().commitCount,
+        recordingCommits: active.recorder.getStats().commitCount,
       },
     };
   }
@@ -267,12 +503,17 @@ function runServe(port: number) {
     return packet;
   }
 
-  function resetSession() {
-    app = createCounterApp();
-    loop = new FrameLoop({ renderRoot: app.render, profile: 'iphone-17-pro' });
-    recorder = new SceneRecorder({ appName: 'counter-app', profile: 'iphone-17-pro' });
-    attachRecorderToLoop(loop, recorder);
+  function switchTarget(nextTarget: TargetPlatform) {
+    session = createTargetSession(nextTarget);
+    activeTarget = session.target;
+    app = session.app;
+    loop = session.loop;
+    recorder = session.recorder;
     prevBroadcastScene = null;
+  }
+
+  function resetSession(targetOverride?: TargetPlatform) {
+    switchTarget(targetOverride ?? activeTarget);
   }
 
   function goLiveAtTarget(target: { frameNumber?: number; timestampMs?: number }) {
@@ -281,7 +522,7 @@ function runServe(port: number) {
       frameNumber: target.frameNumber,
       timestampMs: target.timestampMs,
       createSession: () => {
-        const freshApp = createCounterApp();
+        const freshApp = createTargetApp(activeTarget);
         const freshLoop = new FrameLoop({
           renderRoot: freshApp.render,
           profile: 'iphone-17-pro',
@@ -309,7 +550,59 @@ function runServe(port: number) {
       }
 
       if (pathname === '/api/scene' && req.method === 'GET') {
-        return Response.json(buildScenePayload());
+        const rawTarget = searchParams.get('target');
+        if (!rawTarget || rawTarget === activeTarget) {
+          return Response.json(buildScenePayload());
+        }
+        if (!isTargetPlatform(rawTarget)) {
+          return Response.json(
+            { error: `Invalid target "${rawTarget}". Expected one of: ${VALID_TARGETS.join(', ')}` },
+            { status: 400 }
+          );
+        }
+        try {
+          const previewSession = createTargetSession(rawTarget);
+          return Response.json(buildScenePayload(previewSession));
+        } catch (err) {
+          return Response.json(
+            { error: err instanceof Error ? err.message : String(err), target: rawTarget },
+            { status: 500 }
+          );
+        }
+      }
+
+      if (pathname === '/api/target' && req.method === 'POST') {
+        let body: { target?: string };
+        try {
+          body = (await req.json()) as { target?: string };
+        } catch {
+          return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+        }
+        if (!isTargetPlatform(body.target)) {
+          return Response.json(
+            { error: `Invalid target "${String(body.target)}". Expected one of: ${VALID_TARGETS.join(', ')}` },
+            { status: 400 }
+          );
+        }
+        try {
+          switchTarget(body.target);
+          srv.publish(
+            SCENE_TOPIC,
+            JSON.stringify({
+              type: 'target_changed',
+              target: activeTarget,
+              appName: app.appName,
+            })
+          );
+          const packet = makePacket(true);
+          srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+          return Response.json(buildScenePayload());
+        } catch (err) {
+          return Response.json(
+            { error: err instanceof Error ? err.message : String(err), target: body.target },
+            { status: 500 }
+          );
+        }
       }
 
       if (pathname === '/api/input' && req.method === 'POST') {
@@ -322,9 +615,13 @@ function runServe(port: number) {
       }
 
       if (pathname === '/api/qa/run' && req.method === 'POST') {
-        resetSession();
+        resetSession('demo');
         const qa = new QARunner(loop);
         const trace = runDefaultQAFlow(qa);
+        srv.publish(
+          SCENE_TOPIC,
+          JSON.stringify({ type: 'target_changed', target: activeTarget, appName: app.appName })
+        );
         const packet = makePacket(true);
         srv.publish(SCENE_TOPIC, JSON.stringify(packet));
         return Response.json({
@@ -344,6 +641,7 @@ function runServe(port: number) {
       if (pathname === '/api/recording' && req.method === 'GET') {
         const resumer = new GoLiveResumer(recorder.toRecording());
         return Response.json({
+          target: activeTarget,
           stats: recorder.getStats(),
           timeline: resumer.getTimeline(),
           jsonl: recorder.toJSONL(),
@@ -381,7 +679,9 @@ function runServe(port: number) {
             ? 'text/html; charset=utf-8'
             : ext === '.js'
               ? 'application/javascript; charset=utf-8'
-              : 'text/plain; charset=utf-8';
+              : ext === '.wasm'
+                ? 'application/wasm'
+                : 'text/plain; charset=utf-8';
         return new Response(Bun.file(absPath), {
           headers: { 'Content-Type': mime },
         });
@@ -397,6 +697,13 @@ function runServe(port: number) {
 
         const roleMsg = roles.connect(clientId);
         ws.send(JSON.stringify(roleMsg));
+        ws.send(
+          JSON.stringify({
+            type: 'target_changed',
+            target: activeTarget,
+            appName: app.appName,
+          })
+        );
 
         // Send full keyframe to newly joined client
         const keyframe = encodeSceneDiff(null, loop.scene, {
@@ -422,7 +729,7 @@ function runServe(port: number) {
       },
       message(ws, raw) {
         const { clientId } = ws.data;
-        let msg: ClientStreamMessage;
+        let msg: ClientStreamMessage & { target?: string };
         try {
           msg = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw));
         } catch {
@@ -494,9 +801,13 @@ function runServe(port: number) {
         }
 
         if (msg.type === 'qa_run') {
-          resetSession();
+          resetSession('demo');
           const qa = new QARunner(loop);
           runDefaultQAFlow(qa);
+          server.publish(
+            SCENE_TOPIC,
+            JSON.stringify({ type: 'target_changed', target: activeTarget, appName: app.appName })
+          );
           server.publish(SCENE_TOPIC, JSON.stringify(makePacket(true)));
           return;
         }
@@ -545,5 +856,7 @@ function runServe(port: number) {
     },
   });
 
-  console.log(`OpenPeach Streaming Host listening on 127.0.0.1:${server.port}`);
+  console.log(
+    `OpenPeach Streaming Host listening on 127.0.0.1:${server.port} (target=${activeTarget})`
+  );
 }

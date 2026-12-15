@@ -1,0 +1,2 @@
+{"ts":"2026-12-15T20:56:30+09:00","event":"run_initialized","runId":"openpeach-v3-20261215-2056","runtime":"bun 1.4.0"}
+{"ts":"2026-12-15T21:02:35+09:00","event":"run_complete","bunTest":"36 pass / 0 fail / 1019 expect()","swiftTest":"12 pass / 0 fail (25 Apple frameworks)","kotlinTest":"PASS","wasm":"1399B wasm32-unknown-unknown + WGSL pipeline","liveTargets":"demo, swift, rn, kotlin verified","cleanup":"All temp jars/logs removed; port 4183 terminated and verified free."}
