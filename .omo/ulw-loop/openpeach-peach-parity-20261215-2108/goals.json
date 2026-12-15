@@ -1,0 +1,153 @@
+{
+  "runId": "openpeach-peach-parity-20261215-2108",
+  "repoRoot": "/Users/indo/code/project/openpeach",
+  "createdAt": "2026-12-15T21:08:07+09:00",
+  "status": "in_progress",
+  "resumeScheduleId": "b54039e3-cb65-4913-8541-dda9f9fcc759",
+  "objective": "Implement OpenPeach on Bun to Peach whitepaper (peachsim.com/why) real-execution parity: real Skia/WebGPU rendering, real Xcode iOS Simulator pixel-diff oracle (<1.0%), unmodified external open-source SwiftUI/UIKit app and React Native app running at <1.0% pixel diff, 64-bit Wasm + Deferred SDK split loading in browser, CPU-only WebSocket streaming, .oprec recording & Go-Live Resume, and Detox E2E.",
+  "simulator": {
+    "name": "CW-iPhone17",
+    "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+    "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+    "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+    "pixelWidth": 1206,
+    "pixelHeight": 2622,
+    "logicalWidth": 402,
+    "logicalHeight": 874,
+    "scale": 3
+  },
+  "scopeBounds": [
+    "No MVP/prototype/lightweight scope reduction or early completion.",
+    "No self-made sample app (counter-app) or unit-test-only completion.",
+    "No stub/mock/placeholder/fallback replacing core features.",
+    "No Node/npm usage — Bun only for scripts, tests, server, FFI.",
+    "Do not exit loop until WHEN TO STOP passes 100% with independent verifier evidence and cleanup receipt."
+  ],
+  "whenToStop": "At least 1 external open-source iOS Swift app and 1 external open-source React Native app build and run unmodified on OpenPeach with <1.0% RGBA pixel diff against real xcrun simctl iOS 27.2 Simulator screenshots, browser Skia/WebGPU + 64-bit Wasm + Deferred SDK split loading verified, CPU-only WebSocket streaming + .oprec Go-Live Resume + Detox E2E 100% PASS with independent verifier artifacts (PNG diffs, curl/WS logs, cleanup receipt), and auto-resume schedule b54039e3-cb65-4913-8541-dda9f9fcc759 marked completed.",
+  "goals": [
+    {
+      "id": "M0",
+      "title": "Toolchain Auto-Provisioning & Auto-Resume Schedule",
+      "rigor": "LIGHT",
+      "status": "complete",
+      "deliverables": [
+        "package.json (canvaskit-wasm@0.42.0)",
+        ".omo/ulw-loop/openpeach-peach-parity-20261215-2108/goals.json",
+        ".omo/ulw-loop/openpeach-peach-parity-20261215-2108/ledger.jsonl",
+        "Auto-resume schedule b54039e3-cb65-4913-8541-dda9f9fcc759"
+      ],
+      "criteria": [
+        "Xcode 27.2 + iOS 27.2 Simulator CW-iPhone17 live screenshot verified (1206x2622 PNG)",
+        "canvaskit-wasm@0.42.0 installed via bun add and MakeSurface(64,64) verified",
+        "Bun 1.4.0, Swift 6.4.2, Kotlin 2.3.20, Rust 1.92.0 (wasm32-unknown-unknown), Chrome + Playwright verified",
+        "Auto-resume schedule registered (b54039e3-cb65-4913-8541-dda9f9fcc759)"
+      ]
+    },
+    {
+      "id": "M1",
+      "title": "Real Skia (CanvasKit WebGPU/Wasm) Rendering Engine & Font Shaping + Liquid Glass",
+      "rigor": "HEAVY",
+      "status": "in_progress",
+      "deliverables": [
+        "packages/core/src/skia-renderer.ts",
+        "packages/core/src/scene.ts",
+        "packages/core/test/skia-renderer.test.ts",
+        "packages/web/public/compositor-worker.js",
+        "packages/web/public/index.html",
+        "packages/cli/src/cli.ts"
+      ],
+      "criteria": [
+        "Real CanvasKit Skia surface renders SceneGraph (rounded rects, borders, shadows, gradients, SVG paths, PNG/JPEG images, Liquid Glass ImageFilter.MakeBlur backdrop)",
+        "Real Skia ParagraphBuilder + SF Pro (/System/Library/Fonts/SFNS.ttf) font shaping & text measurement replaces Canvas2D/char-width estimates",
+        "Browser compositor loads real canvaskit-wasm Skia renderer served by Bun CLI (zero Canvas2D fallback for core rendering)",
+        "Independent verifier confirms real PNG output, non-blank pixels, Liquid Glass blur, and clean Bun test pass"
+      ]
+    },
+    {
+      "id": "M2",
+      "title": "Real Xcode iOS Simulator (xcrun simctl) Oracle Harness & 1:1 RGBA Pixel-Diff",
+      "rigor": "HEAVY",
+      "status": "in_progress",
+      "deliverables": [
+        "packages/qa/src/simctl-oracle.ts",
+        "packages/qa/src/index.ts",
+        "packages/qa/test/simctl-oracle.test.ts"
+      ],
+      "criteria": [
+        "Discovers/boots real iOS 27.2 Simulator via xcrun simctl, installs/launches real .app bundles, replays inputs, and captures real PNG screenshots",
+        "Decodes PNG to RGBA8888 via Bun + CanvasKit (zero Node/npm), compares 1:1 with OpenPeach Skia RGBA via C++ FFI nativeRgbaDiffCount",
+        "Enforces <1.0% diff bar and saves magenta diff heatmap PNG + JSON grading report",
+        "Independent verifier confirms real simctl capture, diff heatmap PNG, and cleanup receipt"
+      ]
+    },
+    {
+      "id": "M3",
+      "title": "External Open-Source SwiftUI/UIKit App Unmodified Build & <1.0% Pixel Diff",
+      "rigor": "HEAVY",
+      "status": "pending",
+      "deliverables": [
+        "external-apps/<swift-app> (0 lines modified, git diff empty)",
+        "swift/OpenPeachUI & swift/OpenPeachKit clean-room SwiftUI/UIKit/Foundation SDK upgrades",
+        "Real iOS 27.2 Simulator vs OpenPeach Skia PNGs + diff heatmaps (<1.0% across all screens)"
+      ],
+      "criteria": [
+        "External open-source SwiftUI/UIKit app cloned with 0 lines modified in app source",
+        "App compiles and runs both on real Xcode iOS 27.2 Simulator and against OpenPeach clean-room Swift SDK",
+        "All captured screens achieve <1.0% RGBA pixel diff against real iOS 27.2 Simulator screenshots via M2 oracle",
+        "Independent verifier confirms git diff empty in external app, real PNG diffs <1.0%, and cleanup receipt"
+      ]
+    },
+    {
+      "id": "M4",
+      "title": "External Open-Source React Native / Expo App Unmodified Execution & <1.0% Pixel Diff",
+      "rigor": "HEAVY",
+      "status": "pending",
+      "deliverables": [
+        "external-apps/<rn-app> (0 lines modified, git diff empty)",
+        "packages/react-native Metro/Bun bundler + native module source compilation",
+        "Real iOS 27.2 Simulator vs OpenPeach Skia PNGs + diff heatmaps (<1.0%)"
+      ],
+      "criteria": [
+        "External open-source React Native / Expo app cloned with 0 lines modified",
+        "JS bundled and native module compiled from upstream source (no hand-written app stub)",
+        "M2 oracle confirms <1.0% RGBA pixel diff against real iOS 27.2 Simulator screenshot",
+        "Independent verifier confirms unmodified source, native module compilation, <1.0% diff PNG, and cleanup receipt"
+      ]
+    },
+    {
+      "id": "M5",
+      "title": "64-bit Wasm + Deferred SDK Split Loading & Browser Real Execution",
+      "rigor": "HEAVY",
+      "status": "pending",
+      "deliverables": [
+        "native/wasm-engine (64-bit Wasm semantics + 32-bit browser boundary narrowing)",
+        "Split startup + deferred SDK Wasm/JS modules served via HTTP byte-range",
+        "Headless Chrome Playwright verification of real M3 Swift + M4 RN apps in browser"
+      ],
+      "criteria": [
+        "64-bit Wasm integer/pointer semantics (1<<40, Int(1.79e12), size_t==8) verified in real Wasm binary",
+        "Deferred SDK split modules load on demand via byte-range/lazy table and pass ByteBudgetGuard startup budget",
+        "Real headless Chrome loads M3 Swift and M4 RN apps on WebGPU/Skia canvas with non-blank pixels and 0 console/page errors",
+        "Independent verifier confirms browser screenshot PNGs, byte-budget JSON, and cleanup receipt"
+      ]
+    },
+    {
+      "id": "M6",
+      "title": "CPU-Only WebSocket Streaming, .oprec Recording, Go-Live Resume & Detox E2E",
+      "rigor": "HEAVY",
+      "status": "pending",
+      "deliverables": [
+        "Live WebSocket streaming evidence (curl + WS frames) for M3 Swift & M4 RN apps",
+        ".oprec recording + mid-session Go-Live Resume verification",
+        "Detox E2E full test suite passing against M3 Swift & M4 RN apps",
+        "Final independent verification report + cleanup receipt + schedule mark_completed"
+      ],
+      "criteria": [
+        "Live Bun server streams M3 Swift and M4 RN scenes over WebSocket (keyframes, diffs, damage rects, PlayoutBuffer)",
+        ".oprec recording captures session and Go-Live Resume restores interactive state from arbitrary mid-session frame",
+        "Detox E2E suite passes 100% against real M3 Swift and M4 RN apps",
+        "All temp files, servers, and processes torn down with cleanup receipt; independent verifier PASS; resume schedule marked completed"
+      ]
+    }
+  ]
+}

@@ -33,5 +33,8 @@
     "swiftui",
     "react-native",
     "jetpack-compose"
-  ]
+  ],
+  "dependencies": {
+    "canvaskit-wasm": "^0.42.0"
+  }
 }
