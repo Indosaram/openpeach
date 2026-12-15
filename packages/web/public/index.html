@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenPeach — Browser Mobile Simulator</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171b24;
+      --border: #262c3a;
+      --text: #e6eaf2;
+      --muted: #8b95a7;
+      --accent: #ff8a65;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 1fr 420px;
+      min-height: 100vh;
+    }
+    .stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      gap: 16px;
+    }
+    .bezel {
+      position: relative;
+      padding: 14px;
+      border-radius: 52px;
+      background: linear-gradient(145deg, #2a2f3a, #151820);
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55), inset 0 0 0 2px rgba(255,255,255,0.08);
+    }
+    .island {
+      position: absolute;
+      top: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 112px;
+      height: 30px;
+      border-radius: 16px;
+      background: #000;
+      z-index: 2;
+      pointer-events: none;
+    }
+    canvas {
+      display: block;
+      width: 393px;
+      height: 852px;
+      border-radius: 40px;
+      background: #f2f2f7;
+      cursor: pointer;
+    }
+    .sidebar {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      overflow-y: auto;
+      max-height: 100vh;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255, 138, 101, 0.16);
+      color: var(--accent);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    button {
+      background: #232938;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #007aff;
+      border-color: #007aff;
+      color: #fff;
+      font-weight: 600;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      font-size: 12px;
+    }
+    .metric {
+      background: #11151e;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .metric span { display: block; color: var(--muted); margin-bottom: 4px; }
+    .metric strong { font-size: 14px; font-family: ui-monospace, SFMono-Regular, monospace; }
+    pre {
+      margin: 0;
+      background: #0d1017;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 11px;
+      line-height: 1.45;
+      overflow: auto;
+      max-height: 420px;
+      color: #c5d0e6;
+    }
+    .input-row {
+      display: flex;
+      gap: 8px;
+    }
+    input[type="text"] {
+      flex: 1;
+      background: #0d1017;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      color: var(--text);
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <main class="stage">
+    <div class="bezel">
+      <div class="island"></div>
+      <canvas id="sim-canvas" width="393" height="852"></canvas>
+    </div>
+  </main>
+
+  <aside class="sidebar">
+    <h1>OpenPeach <span class="badge">v0.1.0 Clean-Room</span></h1>
+    <div class="controls">
+      <button class="primary" id="btn-qa">Run QA Replay</button>
+      <button id="btn-reset">Reset App</button>
+      <button id="btn-overlay">Toggle Hitboxes</button>
+    </div>
+
+    <div class="input-row">
+      <input id="sim-text" type="text" placeholder="Type into task-input..." />
+      <button id="btn-send-text">Send</button>
+    </div>
+
+    <div class="metrics">
+      <div class="metric"><span>Frame #</span><strong id="m-frame">0</strong></div>
+      <div class="metric"><span>Scene Hash</span><strong id="m-hash">-</strong></div>
+    </div>
+
+    <div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Accessibility Tree (Presentation Layer)</div>
+      <pre id="a11y-tree">Loading...</pre>
+    </div>
+  </aside>
+
+  <script>
+    const canvas = document.getElementById('sim-canvas');
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = 393 * dpr;
+    canvas.height = 852 * dpr;
+    ctx.scale(dpr, dpr);
+
+    let currentScene = null;
+    let showHitboxes = false;
+
+    function roundRect(ctx, x, y, w, h, r) {
+      const radius = Math.min(r || 0, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + radius, y);
+      ctx.arcTo(x + w, y, x + w, y + h, radius);
+      ctx.arcTo(x + w, y + h, x, y + h, radius);
+      ctx.arcTo(x, y + h, x, y, radius);
+      ctx.arcTo(x, y, x + w, y, radius);
+      ctx.closePath();
+    }
+
+    function paintNode(node) {
+      if (!node) return;
+      const r = node.presentationRect || node.modelRect;
+      const tr = node.presentationTransform || { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
+      const st = node.style || {};
+
+      ctx.save();
+      ctx.globalAlpha *= tr.opacity ?? 1;
+      const cx = r.x + r.width / 2 + (tr.translateX || 0);
+      const cy = r.y + r.height / 2 + (tr.translateY || 0);
+      ctx.translate(cx, cy);
+      ctx.scale(tr.scale || 1, tr.scale || 1);
+      ctx.translate(-r.width / 2, -r.height / 2);
+
+      if (st.backgroundColor) {
+        roundRect(ctx, 0, 0, r.width, r.height, st.borderRadius || 0);
+        ctx.fillStyle = st.backgroundColor;
+        ctx.fill();
+      }
+      if (st.borderWidth && st.borderColor) {
+        roundRect(ctx, 0, 0, r.width, r.height, st.borderRadius || 0);
+        ctx.lineWidth = st.borderWidth;
+        ctx.strokeStyle = st.borderColor;
+        ctx.stroke();
+      }
+
+      if (node.type === 'Text' || node.type === 'TextInput') {
+        const display = node.text && node.text.length > 0 ? node.text : (node.placeholder || '');
+        const isPlaceholder = node.type === 'TextInput' && (!node.text || node.text.length === 0);
+        const fontSize = st.fontSize || 16;
+        const weight = st.fontWeight || '400';
+        ctx.font = `${weight} ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
+        ctx.fillStyle = isPlaceholder ? '#8E8E93' : (st.color || '#1C1C1E');
+        ctx.textBaseline = 'middle';
+        const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
+        ctx.fillText(display, padL, r.height / 2);
+      }
+
+      if (showHitboxes && node.testID) {
+        ctx.strokeStyle = 'rgba(255, 82, 82, 0.75)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(0, 0, r.width, r.height);
+      }
+
+      ctx.restore();
+
+      if (st.overflow === 'hidden') {
+        ctx.save();
+        roundRect(ctx, r.x, r.y, r.width, r.height, st.borderRadius || 0);
+        ctx.clip();
+        (node.children || []).forEach(paintNode);
+        ctx.restore();
+      } else {
+        (node.children || []).forEach(paintNode);
+      }
+    }
+
+    function renderPayload(data) {
+      currentScene = data.scene;
+      ctx.clearRect(0, 0, 393, 852);
+      paintNode(currentScene);
+      document.getElementById('m-frame').textContent = String(data.frameNumber);
+      document.getElementById('m-hash').textContent = data.sceneHash;
+      document.getElementById('a11y-tree').textContent = JSON.stringify(data.accessibilityTree, null, 2);
+    }
+
+    async function loadScene() {
+      const res = await fetch('/api/scene');
+      renderPayload(await res.json());
+    }
+
+    canvas.addEventListener('click', async (e) => {
+      const bounds = canvas.getBoundingClientRect();
+      const x = ((e.clientX - bounds.left) / bounds.width) * 393;
+      const y = ((e.clientY - bounds.top) / bounds.height) * 852;
+      const res = await fetch('/api/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'tap', x, y }),
+      });
+      renderPayload(await res.json());
+    });
+
+    document.getElementById('btn-qa').addEventListener('click', async () => {
+      const res = await fetch('/api/qa/run', { method: 'POST' });
+      renderPayload(await res.json());
+    });
+
+    document.getElementById('btn-reset').addEventListener('click', async () => {
+      const res = await fetch('/api/reset', { method: 'POST' });
+      renderPayload(await res.json());
+    });
+
+    document.getElementById('btn-overlay').addEventListener('click', () => {
+      showHitboxes = !showHitboxes;
+      if (currentScene) {
+        ctx.clearRect(0, 0, 393, 852);
+        paintNode(currentScene);
+      }
+    });
+
+    document.getElementById('btn-send-text').addEventListener('click', async () => {
+      const value = document.getElementById('sim-text').value;
+      const res = await fetch('/api/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'text', testID: 'task-input', value }),
+      });
+      renderPayload(await res.json());
+    });
+
+    loadScene();
+  </script>
+</body>
+</html>

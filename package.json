@@ -1,0 +1,29 @@
+{
+  "name": "openpeach",
+  "version": "0.1.0",
+  "description": "Open-source clean-room mobile UI simulator for running iOS/React Native/Swift scene graphs in the browser and headless QA",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "openpeach": "./packages/cli/src/cli.js"
+  },
+  "scripts": {
+    "serve": "node packages/cli/src/cli.js serve",
+    "test": "node --test packages/core/test/*.test.js",
+    "qa": "node packages/cli/src/cli.js test",
+    "inspect": "node packages/cli/src/cli.js inspect",
+    "test:swift": "swift test --package-path swift/OpenPeachUI"
+  },
+  "keywords": [
+    "ios",
+    "simulator",
+    "mobile",
+    "qa",
+    "canvas",
+    "webgpu",
+    "webassembly",
+    "clean-room",
+    "swiftui",
+    "react-native"
+  ]
+}
