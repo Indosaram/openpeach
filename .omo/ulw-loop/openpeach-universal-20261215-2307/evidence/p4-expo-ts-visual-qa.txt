@@ -1,0 +1,26 @@
+### Per-File Verdicts
+
+1. **[p4-expo-ts-sim.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-expo-ts-sim.png)** — **PASS**
+   - Clean `1206×2622` reference render from iOS 27.2 Simulator.
+   - Status bar shows `9:41` on the left, 4 solid black cellular bars, Wi-Fi icon, and a green charging battery with a **white** lightning bolt and green terminal cap on the right.
+   - `'Open up App.js to start working on your app!'` renders cleanly on a single horizontally centered line (`x: 172..1033`, `y: 1336..1375`, vertical center `1355.5 px`).
+
+2. **[p4-expo-ts-openpeach.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-expo-ts-openpeach.png)** — **PASS_WITH_MINOR_DIFF**
+   - **Body text**: Renders `'Open up App.js to start working on your app!'` on a **single, unbroken, horizontally centered line** (`x: 160..1040`, x-center `600.0 px` vs. Simulator `602.5 px` / viewport center `603.0 px`; identical `40 px` height, slightly wider glyph advance at `881 px` vs. `862 px`). No wrapping or clipping.
+     - *Minor diff*: Vertically positioned `39 px` (`~13 pt`, `1.5%` of screen height) higher than Simulator (`y: 1297..1336`, y-center `1316.5 px` near exact geometric center `1311 px` vs. Simulator's `1355.5 px`).
+   - **iOS 27.2 status bar**:
+     - `9:41` time matches Simulator alignment within `1 px` (`x: 169..265, y: 78..116` vs. `170..265, 79..116`).
+     - Right-side icon cluster (`x: 865..1100, y: 77..116` vs. `864..1099, 77..118`) matches placement for cellular bars, Wi-Fi, and green charging battery.
+     - *Minor diff*: The lightning bolt inside the green battery is rendered in **black** (and slightly smaller) instead of Simulator's **white** lightning bolt, and the right battery terminal nub is a detached thin light-gray bar rather than green.
+   - **Render integrity**: Clean white background, sharp text/icons, no blank regions, corruption, clipping, or severe defects.
+
+3. **[p4-expo-ts-diff.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-expo-ts-diff.png)** — **PASS_WITH_MINOR_DIFF**
+   - Confirms very low overall pixel difference (`0.65%` of pixels with RGB delta > 15) and zero background/corruption artifacts.
+   - Highlights only the expected minor differences:
+     - Subtle outline diffs on `9:41`, cellular bars, and Wi-Fi strokes.
+     - Solid magenta fill on the battery lightning bolt and terminal cap due to the black-vs-white bolt and cap color/geometry mismatch.
+     - Non-overlapping stacked magenta text silhouette caused by the `39 px` vertical offset (with virtually aligned horizontal centering).
+     - Tiny top-left corner speck from dark corner pixels present in the Simulator capture.
+
+OVERALL_VISUAL_VERDICT: PASS_WITH_MINOR_DIFF
+FAIL_COUNT: 0

@@ -405,11 +405,15 @@ function measureTextSyncWithSkia(
     const longestLine = paragraph.getLongestLine();
     const maxIntrinsic = paragraph.getMaxIntrinsicWidth();
     const measuredWidth =
-      longestLine > 0 ? longestLine : Math.min(layoutWidth, maxIntrinsic);
+      lines.length <= 1
+        ? Math.min(layoutWidth, Math.max(longestLine, maxIntrinsic))
+        : longestLine > 0
+          ? longestLine
+          : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
 
     return {
-      width: Math.ceil(measuredWidth * 100) / 100,
+      width: Math.min(layoutWidth, Math.ceil(measuredWidth + 0.5)),
       height: Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100,
       lines: lines.length > 0 ? lines : [content],
       lineMetrics,

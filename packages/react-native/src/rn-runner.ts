@@ -25,6 +25,7 @@ import {
   type Rect,
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
+import { buildIOSStatusBar } from '../../core/src/ios-chrome.ts';
 import {
   installSkiaTextMeasurer,
   renderSceneWithSkia,
@@ -211,128 +212,6 @@ export function applyReactNativeFlexLayout(
 }
 
 /**
- * Builds an iOS 27.2 iPhone 17 status bar (`9:41`, 4-bar cellular, 3-bar Wi-Fi,
- * 100% battery) as pure OpenPeach Scene IR nodes rendered natively by Skia.
- */
-function buildIosStatusBarLayout(width: number): LayoutNode {
-  const statusNodes: LayoutNode[] = [];
-
-  const makeBox = (
-    testID: string,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    style: SceneNodeInput['style'],
-    extra: Partial<SceneNodeInput> = {}
-  ): LayoutNode => {
-    const rect: Rect = { x, y, width: w, height: h };
-    return {
-      type: extra.type ?? 'View',
-      testID,
-      text: extra.text,
-      svgPath: extra.svgPath,
-      style: style ?? {},
-      modelRect: rect,
-      presentationRect: { ...rect },
-      presentationTransform: {
-        translateX: 0,
-        translateY: 0,
-        scale: 1,
-        opacity: style?.opacity ?? 1,
-      },
-      children: [],
-    };
-  };
-
-  // Left: "9:41" in SF Pro Semibold 17pt
-  statusNodes.push(
-    makeBox(
-      'ios-status-time',
-      38,
-      21,
-      54,
-      22,
-      {
-        fontFamily: 'SF Pro Text',
-        fontSize: 17,
-        fontWeight: '600',
-        color: '#000000',
-        textAlign: 'center',
-      },
-      { type: 'Text', text: '9:41' }
-    )
-  );
-
-  // Right: Cellular 4 bars (x ~ 291..310, y ~ 26..38)
-  const cellBaseX = width - 112;
-  const cellBottomY = 38;
-  const barHeights = [4.5, 6.5, 9, 11.5];
-  barHeights.forEach((bh, idx) => {
-    statusNodes.push(
-      makeBox(`ios-status-cell-${idx}`, cellBaseX + idx * 4.7, cellBottomY - bh, 3.1, bh, {
-        backgroundColor: '#000000',
-        borderRadius: 1.2,
-      })
-    );
-  });
-
-  // Right: Wi-Fi icon (SVG path, 16x12 at x ~ width - 86, y ~ 26.5)
-  statusNodes.push(
-    makeBox(
-      'ios-status-wifi',
-      width - 86,
-      26.5,
-      16,
-      12,
-      { color: '#000000' },
-      {
-        type: 'View',
-        svgPath:
-          'M 8 9.2 C 8.85 9.2 9.5 9.85 9.5 10.7 C 9.5 11.55 8.85 12.2 8 12.2 C 7.15 12.2 6.5 11.55 6.5 10.7 C 6.5 9.85 7.15 9.2 8 9.2 Z ' +
-          'M 4.4 7.3 C 6.4 5.5 9.6 5.5 11.6 7.3 L 10.3 8.6 C 9.0 7.4 7.0 7.4 5.7 8.6 Z ' +
-          'M 1.6 4.5 C 5.1 1.4 10.9 1.4 14.4 4.5 L 13.1 5.8 C 10.3 3.3 5.7 3.3 2.9 5.8 Z',
-      }
-    )
-  );
-
-  // Right: Battery 100% (outer rounded border + inner full fill + cap)
-  const batX = width - 63;
-  const batY = 26;
-  statusNodes.push(
-    makeBox('ios-status-battery-outline', batX, batY, 25, 12.5, {
-      borderColor: 'rgba(0, 0, 0, 0.35)',
-      borderWidth: 1,
-      borderRadius: 3.8,
-      backgroundColor: 'transparent',
-    })
-  );
-  statusNodes.push(
-    makeBox('ios-status-battery-fill', batX + 2, batY + 2, 21, 8.5, {
-      backgroundColor: '#000000',
-      borderRadius: 2,
-    })
-  );
-  statusNodes.push(
-    makeBox('ios-status-battery-cap', batX + 26, batY + 4.2, 1.6, 4.1, {
-      backgroundColor: 'rgba(0, 0, 0, 0.4)',
-      borderRadius: 0.8,
-    })
-  );
-
-  const barRect: Rect = { x: 0, y: 0, width, height: 54 };
-  return {
-    type: 'View',
-    testID: 'ios-status-bar',
-    style: { backgroundColor: 'transparent' },
-    modelRect: barRect,
-    presentationRect: { ...barRect },
-    presentationTransform: { translateX: 0, translateY: 0, scale: 1, opacity: 1 },
-    children: statusNodes,
-  };
-}
-
-/**
  * Bundles, executes, lays out, and renders an unmodified external React Native /
  * Expo application using OpenPeach's real Skia renderer and source-compiled
  * native module bridge.
@@ -368,7 +247,11 @@ export async function runReactNativeApp(
       `runReactNativeApp: bundled module "${entryPath}" does not have a default component export`
     );
   }
-  const sceneTree = mod.default();
+  const AppExport = mod.default as any;
+  const sceneTree: SceneNode =
+    AppExport.prototype && typeof AppExport.prototype.render === 'function'
+      ? new AppExport({}).render()
+      : AppExport();
   if (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string') {
     throw new Error(
       `runReactNativeApp: App() from "${entryPath}" did not return a valid SceneNode`
@@ -387,7 +270,12 @@ export async function runReactNativeApp(
 
     const screenChildren: LayoutNode[] = [laidOutApp];
     if (options.includeStatusBar !== false) {
-      screenChildren.push(buildIosStatusBarLayout(logicalWidth));
+      screenChildren.push(
+        computeLayout(
+          buildIOSStatusBar({ width: logicalWidth, style: 'dark' }),
+          { x: 0, y: 0, width: logicalWidth, height: 54 }
+        )
+      );
     }
 
     screenLayout = {

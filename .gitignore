@@ -12,4 +12,6 @@ native/wasm-engine/target/
 external-apps/
 
 .build/
+.cache/
 packages/react-native/native/build/
+packages/web/public/openpeach_landmarks.wasm

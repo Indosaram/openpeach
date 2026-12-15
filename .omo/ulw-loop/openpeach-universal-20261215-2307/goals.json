@@ -35,7 +35,7 @@
       "id": "P1",
       "title": "Remove app-specific overrides & generalize SwiftUI/RN layout and component engine",
       "rigor": "HEAVY",
-      "status": "in_progress",
+      "status": "complete",
       "outcome": "SwiftUI (List, NavigationStack/SplitView, Toggle, ScrollView, CircleImage) and RN (View, Text, Image, Pressable) layout & continuous squircle rendering are handled by generic engines in packages/core and packages/react-native, with G1 (list, favorites, detail) and G2 (stickersmash) <1.0% RGBA diff and 0 FAIL in agy -p.",
       "criteria": [
         {
@@ -59,7 +59,7 @@
       "id": "P2",
       "title": "Compile unmodified SwiftUI-Landmarks + OpenPeachSwiftUI to single SwiftWasm .wasm and run directly in browser",
       "rigor": "HEAVY",
-      "status": "pending",
+      "status": "complete",
       "outcome": "Unmodified external-apps/SwiftUI-Landmarks + swift/OpenPeachSwiftUI compiles via swift 6.4.3 + swift-6.4.3-RELEASE_wasm into packages/web/public/openpeach_landmarks.wasm and executes directly inside packages/web in headless Chrome to emit SceneTree and render via CanvasKit/Skia without macOS host binary execution.",
       "criteria": [
         {
@@ -83,7 +83,7 @@
       "id": "P3",
       "title": "Real-time browser interaction & state machine E2E for SwiftWasm Landmarks and RN StickerSmash",
       "rigor": "HEAVY",
-      "status": "pending",
+      "status": "complete",
       "outcome": "Pointer/tap/scroll/back events in packages/web round-trip to in-browser SwiftWasm and RN runtimes, verified by headless Chrome E2E with 0 console/page errors.",
       "criteria": [
         {
@@ -107,7 +107,7 @@
       "id": "P4",
       "title": "Universal tile-based MapView renderer + new unmodified external app generalization proof",
       "rigor": "HEAVY",
-      "status": "pending",
+      "status": "complete",
       "outcome": "Procedural MapView is replaced by a universal Web Mercator tile/vector renderer with local cache supporting arbitrary (lat, lon, span) coordinates, and a newly cloned unmodified external app runs & renders via the generic OpenPeach engine (zero app-specific runner code) with <1.0% iOS 27.2 Simulator diff and 0 FAIL in agy -p.",
       "criteria": [
         {

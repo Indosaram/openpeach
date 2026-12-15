@@ -870,7 +870,26 @@ export function jsxDEV(
   return buildJsxElement(type, props, key);
 }
 
+export class Component<P = Record<string, any>, S = Record<string, any>> {
+  props: P;
+  state: S = {} as S;
+  constructor(props: P = {} as P) {
+    this.props = props;
+  }
+  setState(partial: Partial<S> | ((prev: S, props: P) => Partial<S>)) {
+    const next = typeof partial === 'function' ? partial(this.state, this.props) : partial;
+    this.state = { ...this.state, ...next };
+  }
+  render(): SceneNode | SceneNode[] | null {
+    return null;
+  }
+}
+
+export class PureComponent<P = Record<string, any>, S = Record<string, any>> extends Component<P, S> {}
+
 export default {
+  Component,
+  PureComponent,
   Fragment,
   createElement,
   jsx,

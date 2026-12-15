@@ -59,6 +59,18 @@ export type {
 export { SF_SYMBOLS, resolveSFSymbolPath, buildIOSStatusBar } from './ios-chrome.ts';
 export type { IOSStatusBarOptions } from './ios-chrome.ts';
 
+export {
+  latLonToTileXY,
+  tileXYToLatLon,
+  computeWebMercatorZoom,
+  renderTileMapWithSkia,
+} from './map-renderer.ts';
+export type {
+  MapRegion,
+  TileMapRenderOptions,
+  TileMapRenderResult,
+} from './map-renderer.ts';
+
 export { lowerSwiftUIScene } from './swiftui-engine.ts';
 export type {
   ResolvedImageAsset,

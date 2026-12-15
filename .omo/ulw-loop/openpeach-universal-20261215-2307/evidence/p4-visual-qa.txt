@@ -1,0 +1,58 @@
+### Final P4 Visual QA Report
+
+#### Group (a): Universal Web Mercator Tile MapView — **PASS**
+All three coordinate renders produce distinct, non-blank procedural Web Mercator tile cartography (`804×600` each).
+
+1. **[p4-map-joshua-tree.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-map-joshua-tree.png)** — **PASS**
+   - Non-blank desert/park sage-green cartography (`246` unique colors; `avgRGB=(221.6, 235.8, 189.5)`) with concentric contour lines, translucent terrain ovals, and thin pale paths.
+   - Distinct from Seoul (`100.0%` pixels differ `>5`) and Tokyo (`100.0%` pixels differ `>5`).
+   - *Minor cosmetic note*: Procedural ovals and contours clip sharply at square tile boundaries, producing visible rectilinear tile seams.
+
+2. **[p4-map-seoul.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-map-seoul.png)** — **PASS**
+   - Non-blank urban warm-gray cartography (`817` unique colors; `avgRGB=(223.1, 230.3, 212.8)`) with crisp outlined white roads forming a prominent central intersection, translucent green park regions, and concentric contour rings.
+   - Distinct from Joshua Tree (`100.0%` differ `>5`) and Tokyo (`72.4%` differ `>5`).
+   - *Minor cosmetic note*: Visible tile-boundary seam clipping on green park ovals and slight angular kinks where roads cross tile edges.
+
+3. **[p4-map-tokyo.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-map-tokyo.png)** — **PASS**
+   - Non-blank urban warm-gray cartography (`1,079` unique colors; `avgRGB=(221.8, 229.4, 213.5)`) with distinct road geometry, green park shapes, concentric contours, and a distinct sky-blue water body in the upper-right quadrant.
+   - Distinct from Joshua Tree (`100.0%` differ `>5`) and Seoul (`72.4%` differ `>5`).
+   - *Minor cosmetic note*: Same rectilinear tile-edge clipping seams on green park shapes and contours.
+
+---
+
+#### Group (b): G1 LandmarkDetail with Universal Tile MapView — **PASS**
+Matches Simulator cleanly with `<1%` diff (`0.8767%` at harness threshold `24` per [g1-landmarks-multiscreen-report.json](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-multiscreen-report.json); `0.3368%` strict UI-below-map diff at threshold `12`), clean circular photo, and crisp typography.
+
+4. **[g1-landmarks-sim-detail.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-sim-detail.png)** — **PASS (Reference)**
+   - Clean iOS Simulator reference (`1206×2622`) with status bar (`9:41`, signal, Wi-Fi, green charging battery), circular `<` back button + centered bold `Turtle Rock` title, Apple Maps Joshua Tree terrain (`Quail Mountain` POI, park boundaries, blue trails), centered circular `turtlerock` photo with white stroke and shadow, and clipped bottom-left text tip.
+
+5. **[g1-landmarks-openpeach-detail.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-openpeach-detail.png)** — **PASS**
+   - Status bar (`9:41`, signal, Wi-Fi, green charging battery), circular `<` back button, and centered bold `Turtle Rock` title match Simulator cleanly with crisp typography and accurate alignment.
+   - Circular `turtlerock` photo renders cleanly with matching crop, white circular border, drop shadow, and exact vertical framing (matching even Simulator's bottom-left clipped glyph edge).
+   - Map header uses the universal Joshua Tree tile renderer in matching sage-green tones.
+   - *Minor expected visual diff*: Procedural tiles omit Apple Maps' 3D hillshading, green park boundary overlays, blue trail lines, and `Quail Mountain` POI badge/label, and show subtle tile seams; the `<` back button lacks Simulator's faint outer stroke ring.
+
+6. **[g1-landmarks-diff-detail.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-diff-detail.png)** — **PASS**
+   - Visually confirms `0.8767%` diff (`<1%`): zero diff inside the circular photo, hairline subpixel anti-aliasing on nav/status bar, and magenta regions localized to the expected omitted Apple Maps POI/boundary/trail overlays.
+
+---
+
+#### Group (c): External App `expo-typescript-starter` — **FAIL**
+Fails criterion (c): body text is **not** single-line or horizontally centered, and status bar `9:41` / battery state diverge visibly from iOS 27.2 Simulator despite the low whole-screen RGBA diff (`0.7696%`, diluted by the >98% white background; see [p4-expo-ts-report.json](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-expo-ts-report.json)).
+
+7. **[p4-expo-ts-sim.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-expo-ts-sim.png)** — **PASS (Reference)**
+   - Clean iOS 27.2 Simulator reference (`1206×2622`): crisp status bar (`9:41`, signal, Wi-Fi, green charging battery with lightning bolt) and `"Open up App.js to start working on your app!"` rendered on a **single line**, perfectly horizontally centered (`x = 172..1033`, exact `172px` left and right margins; `y = 1336..1375`, height `40px`).
+
+8. **[p4-expo-ts-openpeach.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-expo-ts-openpeach.png)** — **FAIL**
+   - **Blocking defect — Premature text wrap & left alignment (not centered)**: `"Open up App.js to start working on your app!"` wraps onto **two lines** (`"Open up App.js to start working on your"` / `"app!"`) with `"app!"` flush-left directly beneath `"Open"`. Measured text bounds are `x = 161..945` (`leftMargin = 161px` vs `rightMargin = 260px` — **99px off-center to the left**) and `y = 1297..1384` (height `88px` vs Simulator's `40px`, top edge shifted `39px` higher).
+   - **Status bar mismatch**: Although glyphs are crisp, `9:41` is shifted ~23–25px left of Simulator (`x = 143..243` vs Simulator right edge `x = 265`), and the battery icon renders solid black (non-charging) instead of Simulator's green charging battery with lightning bolt.
+
+9. **[p4-expo-ts-diff.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-expo-ts-diff.png)** — **FAIL**
+   - Exposes complete foreground non-overlap masked by the `0.7696%` whole-frame RGBA metric: bright magenta 2-line vs 1-line text collision across the entire message, horizontally offset double `9:41` timestamp, and solid magenta battery icon.
+
+---
+
+**Summary**: 1 of 3 groups failed (Group c: `expo-typescript-starter`); 2 of 9 images failed (#8 [p4-expo-ts-openpeach.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-expo-ts-openpeach.png), #9 [p4-expo-ts-diff.png](file:///Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-universal-20261215-2307/evidence/p4-expo-ts-diff.png)).
+
+OVERALL_VISUAL_VERDICT: FAIL
+FAIL_COUNT: 2
