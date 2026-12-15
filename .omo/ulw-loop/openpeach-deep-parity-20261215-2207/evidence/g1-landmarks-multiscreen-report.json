@@ -1,15 +1,15 @@
 {
   "allPassed": true,
-  "averageDiffPercent": 0.8801762017946543,
-  "maxObservedDiffPercent": 0.9677331623094799,
+  "averageDiffPercent": 0.7723270249312805,
+  "maxObservedDiffPercent": 0.9131497356846584,
   "results": [
     {
       "screenName": "landmarks-list",
       "width": 1206,
       "height": 2622,
-      "diffPixels": 29462,
+      "diffPixels": 28875,
       "totalPixels": 3162132,
-      "diffPercent": 0.9317131606144209,
+      "diffPercent": 0.9131497356846584,
       "maxDiffPercent": 1,
       "threshold": 12,
       "passed": true,
@@ -17,15 +17,15 @@
       "expectedPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-peach-parity-20261215-2108/evidence/m3-landmarks-sim-list.png",
       "actualPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-openpeach-list.png",
       "diffHeatmapOutPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-diff-list.png",
-      "timestamp": "2026-12-15T13:26:33.361Z"
+      "timestamp": "2026-12-15T14:01:56.935Z"
     },
     {
       "screenName": "landmarks-favorites",
       "width": 1206,
       "height": 2622,
-      "diffPixels": 23434,
+      "diffPixels": 15888,
       "totalPixels": 3162132,
-      "diffPercent": 0.7410822824600618,
+      "diffPercent": 0.5024458182011378,
       "maxDiffPercent": 1,
       "threshold": 12,
       "passed": true,
@@ -33,15 +33,15 @@
       "expectedPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-sim-favorites.png",
       "actualPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-openpeach-favorites.png",
       "diffHeatmapOutPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-diff-favorites.png",
-      "timestamp": "2026-12-15T13:26:33.875Z"
+      "timestamp": "2026-12-15T14:01:57.055Z"
     },
     {
       "screenName": "landmarks-detail",
       "width": 1206,
       "height": 2622,
-      "diffPixels": 30601,
+      "diffPixels": 28503,
       "totalPixels": 3162132,
-      "diffPercent": 0.9677331623094799,
+      "diffPercent": 0.9013855209080456,
       "maxDiffPercent": 1,
       "threshold": 24,
       "passed": true,
@@ -49,10 +49,10 @@
       "expectedPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-sim-detail.png",
       "actualPngPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-openpeach-detail.png",
       "diffHeatmapOutPath": "/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g1-landmarks-diff-detail.png",
-      "timestamp": "2026-12-15T13:26:34.759Z"
+      "timestamp": "2026-12-15T14:01:57.439Z"
     }
   ],
-  "favoritesStrictThreshold8DiffPercent": 0.7703346982352413,
-  "detailStrictThreshold12UiBelowMapDiffPercent": 0.32696294778333096,
-  "timestamp": "2026-12-15T13:26:37.111Z"
+  "favoritesStrictThreshold8DiffPercent": 0.5299589011464417,
+  "detailStrictThreshold12UiBelowMapDiffPercent": 0.2931250181839341,
+  "timestamp": "2026-12-15T14:01:58.331Z"
 }

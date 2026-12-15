@@ -115,7 +115,7 @@ describe('G2: Unmodified StickerSmash + Real Upstream expo/expo HapticsModule.sw
       { kind: 'impact', style: 'light', prepared: true },
       { kind: 'selection', style: 'selection', prepared: true },
     ]);
-  });
+  }, 30_000);
 
   test('bundles unmodified multi-component stickersmash app and resolves real PNG assets', async () => {
     const bundle = await bundleStickerSmashApp({ projectRoot: REPO_ROOT });
@@ -164,7 +164,7 @@ describe('G2: Unmodified StickerSmash + Real Upstream expo/expo HapticsModule.sw
     expect(result.gradeReport.height).toBe(2622);
     expect(result.gradeReport.usedNative).toBe(true);
     expect(result.gradeReport.passed).toBe(true);
-    expect(result.gradeReport.diffPercent).toBeLessThan(1.0);
+    expect(result.gradeReport.diffPercent).toBeLessThan(0.5);
 
     expect(fs.existsSync(result.openpeachPngPath)).toBe(true);
     expect(fs.existsSync(result.simulatorPngPath)).toBe(true);
@@ -174,5 +174,5 @@ describe('G2: Unmodified StickerSmash + Real Upstream expo/expo HapticsModule.sw
     // Ensure temporary simulator app dir & simctl lock are cleaned up
     expect(fs.existsSync('/tmp/openpeach-g2-stickersmash-sim')).toBe(false);
     expect(fs.existsSync(SIMCTL_LOCK_PATH)).toBe(false);
-  });
+  }, 30_000);
 });

@@ -59,10 +59,11 @@ export const DEFAULT_EVIDENCE_DIR =
   '.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence';
 
 // SF Symbol `photo` vector path (18x18 viewBox) matching iOS SF Symbols `photo`
+// (rounded frame, upper-left sun, small left hill + taller right mountain peak)
 const SF_PHOTO_PATH =
-  'M 2.2 3.2 L 15.8 3.2 C 16.57 3.2 17.2 3.83 17.2 4.6 L 17.2 13.4 C 17.2 14.17 16.57 14.8 15.8 14.8 L 2.2 14.8 C 1.43 14.8 0.8 14.17 0.8 13.4 L 0.8 4.6 C 0.8 3.83 1.43 3.2 2.2 3.2 Z ' +
-  'M 2.2 4.6 L 2.2 11.7 L 5.6 8.3 L 8.7 11.4 L 11.7 8.4 L 15.8 12.5 L 15.8 4.6 Z ' +
-  'M 12.2 5.6 C 12.97 5.6 13.6 6.23 13.6 7.0 C 13.6 7.77 12.97 8.4 12.2 8.4 C 11.43 8.4 10.8 7.77 10.8 7.0 C 10.8 6.23 11.43 5.6 12.2 5.6 Z';
+  'M 3.0 3.0 L 15.0 3.0 C 16.1 3.0 17.0 3.9 17.0 5.0 L 17.0 13.0 C 17.0 14.1 16.1 15.0 15.0 15.0 L 3.0 15.0 C 1.9 15.0 1.0 14.1 1.0 13.0 L 1.0 5.0 C 1.0 3.9 1.9 3.0 3.0 3.0 Z ' +
+  'M 3.0 4.3 C 2.61 4.3 2.3 4.61 2.3 5.0 L 2.3 11.4 L 4.9 9.1 C 5.25 8.8 5.75 8.8 6.1 9.1 L 7.4 10.3 L 10.7 7.1 C 11.1 6.72 11.72 6.72 12.1 7.12 L 15.7 10.8 L 15.7 5.0 C 15.7 4.61 15.39 4.3 15.0 4.3 Z ' +
+  'M 5.6 5.5 C 6.43 5.5 7.1 6.17 7.1 7.0 C 7.1 7.83 6.43 8.5 5.6 8.5 C 4.77 8.5 4.1 7.83 4.1 7.0 C 4.1 6.17 4.77 5.5 5.6 5.5 Z';
 
 // ============================================================================
 // 1. Real Upstream `expo/expo` `HapticsModule.swift` Compiler & `bun:ffi` Loader
@@ -807,7 +808,11 @@ function shiftSubtree(node: LayoutNode, dx: number, dy: number): void {
     x: Math.round((node.modelRect.x + dx) * 100) / 100,
     y: Math.round((node.modelRect.y + dy) * 100) / 100,
   };
-  node.presentationRect = { ...node.modelRect };
+  node.presentationRect = {
+    ...node.presentationRect,
+    x: Math.round((node.presentationRect.x + dx) * 100) / 100,
+    y: Math.round((node.presentationRect.y + dy) * 100) / 100,
+  };
   for (const child of node.children) {
     shiftSubtree(child, dx, dy);
   }
@@ -848,17 +853,32 @@ function applyProportionalFlexLayout(
     // Re-measure unconstrained intrinsic single-line width for Text children in hug-content rows
     for (const child of node.children) {
       if (child.type === 'Text' && child.style?.width == null) {
+        const fontSize = child.style?.fontSize ?? 16;
+        // Match iOS UIFont.systemFont(ofSize: 16) SF Pro Text optical tracking (-0.31pt)
+        const textStyle = {
+          ...child.style,
+          letterSpacing: child.style?.letterSpacing ?? (fontSize === 16 ? -0.31 : undefined),
+          maxLines: child.style?.maxLines ?? 1,
+        };
+        child.style = textStyle;
         const measured = computeLayoutFn(
           {
             type: 'Text',
             text: child.text,
-            style: { ...child.style },
+            style: textStyle,
           },
           { x: 0, y: 0, width: 1000, height: 1000 }
         );
-        child.modelRect.width = measured.modelRect.width;
-        child.modelRect.height = measured.modelRect.height;
-        child.presentationRect = { ...child.modelRect };
+        const exactW = Math.ceil(measured.modelRect.width);
+        const exactH = Math.ceil(measured.modelRect.height);
+        child.modelRect.width = exactW;
+        child.modelRect.height = exactH;
+        // Pad presentationRect.width by +6pt so Skia ParagraphBuilder.layout() never wraps
+        // single-line button labels onto 2 lines due to subpixel advance rounding.
+        child.presentationRect = {
+          ...child.modelRect,
+          width: exactW + 6,
+        };
       } else {
         applyProportionalFlexLayout(child, computeLayoutFn);
       }
@@ -1003,14 +1023,15 @@ function buildLightContentStatusBar(width: number): LayoutNode {
   statusNodes.push(
     makeBox(
       'ios-status-time',
-      38,
-      21,
+      46.0,
+      22.5,
       54,
       22,
       {
         fontFamily: 'SF Pro Text',
-        fontSize: 17,
+        fontSize: 16.5,
         fontWeight: '600',
+        letterSpacing: -0.35,
         color: fg,
         textAlign: 'center',
       },
@@ -1018,57 +1039,85 @@ function buildLightContentStatusBar(width: number): LayoutNode {
     )
   );
 
-  const cellBaseX = width - 112;
-  const cellBottomY = 38;
-  const barHeights = [4.5, 6.5, 9, 11.5];
+  // iOS 27.2 cellular signal bars (4 bars aligned to Simulator baseline)
+  const cellBaseX = width - 114;
+  const cellBottomY = 38.67;
+  const barHeights = [6.33, 8.33, 10.67, 13.0];
   barHeights.forEach((bh, idx) => {
     statusNodes.push(
-      makeBox(`ios-status-cell-${idx}`, cellBaseX + idx * 4.7, cellBottomY - bh, 3.1, bh, {
+      makeBox(`ios-status-cell-${idx}`, cellBaseX + idx * 5.33, cellBottomY - bh, 3.33, bh, {
         backgroundColor: fg,
-        borderRadius: 1.2,
+        borderRadius: 1.3,
       })
     );
   });
 
+  // iOS 27.2 Wi-Fi symbol (18.33 x 13.33)
   statusNodes.push(
     makeBox(
       'ios-status-wifi',
-      width - 86,
-      26.5,
-      16,
-      12,
+      width - 88.33,
+      25.67,
+      18.33,
+      13.33,
       { color: fg },
       {
         type: 'View',
         svgPath:
-          'M 8 9.2 C 8.85 9.2 9.5 9.85 9.5 10.7 C 9.5 11.55 8.85 12.2 8 12.2 C 7.15 12.2 6.5 11.55 6.5 10.7 C 6.5 9.85 7.15 9.2 8 9.2 Z ' +
-          'M 4.4 7.3 C 6.4 5.5 9.6 5.5 11.6 7.3 L 10.3 8.6 C 9.0 7.4 7.0 7.4 5.7 8.6 Z ' +
-          'M 1.6 4.5 C 5.1 1.4 10.9 1.4 14.4 4.5 L 13.1 5.8 C 10.3 3.3 5.7 3.3 2.9 5.8 Z',
+          'M 9.17 10.2 C 10.1 10.2 10.85 10.95 10.85 11.88 C 10.85 12.8 10.1 13.33 9.17 13.33 C 8.24 13.33 7.49 12.8 7.49 11.88 C 7.49 10.95 8.24 10.2 9.17 10.2 Z ' +
+          'M 5.0 7.9 C 7.3 5.8 11.03 5.8 13.33 7.9 L 11.85 9.45 C 10.35 8.05 7.98 8.05 6.48 9.45 Z ' +
+          'M 1.6 4.6 C 5.8 0.8 12.53 0.8 16.73 4.6 L 15.2 6.18 C 11.85 3.18 6.48 3.18 3.13 6.18 Z',
       }
     )
   );
 
+  // iOS 27.2 charged/charging green battery icon with lightning bolt
   const batX = width - 63;
-  const batY = 26;
+  const batY = 26.33;
+  const batteryGreen = '#34C759';
   statusNodes.push(
-    makeBox('ios-status-battery-outline', batX, batY, 25, 12.5, {
-      borderColor: 'rgba(255, 255, 255, 0.4)',
-      borderWidth: 1,
-      borderRadius: 3.8,
-      backgroundColor: 'transparent',
+    makeBox('ios-status-battery-fill', batX, batY, 25, 13.33, {
+      backgroundColor: batteryGreen,
+      borderRadius: 4.0,
     })
   );
   statusNodes.push(
-    makeBox('ios-status-battery-fill', batX + 2, batY + 2, 21, 8.5, {
-      backgroundColor: fg,
-      borderRadius: 2,
+    makeBox('ios-status-battery-cap', batX + 25.67, batY + 4.0, 2.0, 5.0, {
+      backgroundColor: batteryGreen,
+      borderRadius: 1.0,
     })
   );
+  // Dark cutout halo around lightning bolt
   statusNodes.push(
-    makeBox('ios-status-battery-cap', batX + 26, batY + 4.2, 1.6, 4.1, {
-      backgroundColor: 'rgba(255, 255, 255, 0.4)',
-      borderRadius: 0.8,
-    })
+    makeBox(
+      'ios-status-battery-bolt-halo',
+      batX + 6.5,
+      batY - 0.5,
+      12,
+      14.3,
+      { color: '#25292e' },
+      {
+        type: 'View',
+        svgPath:
+          'M 7.8 0.2 L 1.2 7.8 L 5.6 7.8 L 4.0 14.1 L 10.8 6.3 L 6.4 6.3 Z',
+      }
+    )
+  );
+  // Inner charging lightning bolt glyph
+  statusNodes.push(
+    makeBox(
+      'ios-status-battery-bolt',
+      batX + 7.2,
+      batY + 0.5,
+      10.6,
+      12.3,
+      { color: '#929496' },
+      {
+        type: 'View',
+        svgPath:
+          'M 6.8 0.4 L 1.5 6.8 L 5.2 6.8 L 3.9 11.9 L 9.1 5.5 L 5.4 5.5 Z',
+      }
+    )
   );
 
   const barRect: Rect = { x: 0, y: 0, width, height: 54 };
