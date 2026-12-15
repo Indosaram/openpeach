@@ -285,6 +285,22 @@ function resolveFontFamilies(style: NodeStyle): string[] {
   return families;
 }
 
+function resolveNumericFontWeight(weight: string | number | undefined): number {
+  if (weight == null) return 400;
+  const w = typeof weight === 'string' ? weight.trim().toLowerCase() : weight;
+  if (w === 'thin' || w === 100 || w === '100') return 100;
+  if (w === 'extralight' || w === 'ultralight' || w === 200 || w === '200') return 200;
+  if (w === 'light' || w === 300 || w === '300') return 300;
+  if (w === 'normal' || w === 'regular' || w === 400 || w === '400') return 400;
+  if (w === 'medium' || w === 500 || w === '500') return 500;
+  if (w === 'semibold' || w === 'demibold' || w === 600 || w === '600') return 600;
+  if (w === 'bold' || w === 700 || w === '700') return 700;
+  if (w === 'extrabold' || w === 'heavy' || w === 800 || w === '800') return 800;
+  if (w === 'black' || w === 900 || w === '900') return 900;
+  const num = Number(w);
+  return Number.isFinite(num) ? Math.min(900, Math.max(100, num)) : 400;
+}
+
 function buildSkiaParagraph(
   ck: CanvasKit,
   provider: TypefaceFontProvider,
@@ -297,6 +313,11 @@ function buildSkiaParagraph(
     style.lineHeight && style.lineHeight > 0 && fontSize > 0
       ? style.lineHeight / fontSize
       : undefined;
+  const numericWeight = resolveNumericFontWeight(style.fontWeight);
+  const letterSpacing =
+    typeof style.letterSpacing === 'number' && Number.isFinite(style.letterSpacing)
+      ? style.letterSpacing
+      : undefined;
 
   const paraStyle = new ck.ParagraphStyle({
     textAlign: mapTextAlign(ck, style.textAlign),
@@ -306,12 +327,17 @@ function buildSkiaParagraph(
       color: toSkiaColor(ck, colorOverride ?? style.color ?? '#1C1C1E', [0.11, 0.11, 0.118, 1]),
       fontFamilies: resolveFontFamilies(style),
       fontSize,
+      letterSpacing,
       fontStyle: {
         weight: mapFontWeight(ck, style.fontWeight),
       },
+      fontVariations: [
+        { axis: 'wght', value: numericWeight },
+        { axis: 'opsz', value: fontSize },
+      ],
       heightMultiplier,
       halfLeading: heightMultiplier !== undefined,
-    },
+    } as Record<string, unknown>,
   });
 
   const builder = ck.ParagraphBuilder.MakeFromFontProvider(paraStyle, provider);
@@ -721,7 +747,20 @@ function drawRasterImage(
     } else {
       canvas.clipRect(ck.LTRBRect(0, 0, w, h), ck.ClipOp.Intersect, true);
     }
-    canvas.drawImageRect(img, srcRect, dstRect, paint);
+    if (typeof (canvas as unknown as Record<string, unknown>).drawImageRectOptions === 'function') {
+      (canvas as unknown as {
+        drawImageRectOptions: (
+          i: SkImage,
+          s: Float32Array,
+          d: Float32Array,
+          f: EmbindEnumEntity,
+          m: EmbindEnumEntity,
+          p: Paint
+        ) => void;
+      }).drawImageRectOptions(img, srcRect, dstRect, ck.FilterMode.Linear, ck.MipmapMode.None, paint);
+    } else {
+      canvas.drawImageRect(img, srcRect, dstRect, paint);
+    }
     canvas.restore();
   } finally {
     paint?.delete();

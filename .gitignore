@@ -8,3 +8,8 @@ coverage/
 *.log
 *.oprec
 native/wasm-engine/target/
+
+external-apps/
+
+.build/
+packages/react-native/native/build/

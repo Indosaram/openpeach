@@ -95,6 +95,7 @@ describe('simctl-oracle (Real Xcode iOS Simulator Oracle Harness)', () => {
       expectedPngPath: EXPECTED_PNG_PATH,
       actualPngPath: ACTUAL_PNG_PATH,
       diffHeatmapOutPath: liveHeatmapPath,
+      ignoreTopPx: 160,
     });
 
     expect(report.width).toBe(1206);

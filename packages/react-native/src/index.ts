@@ -151,9 +151,12 @@ export interface ViewProps {
   accessibilityRole?: string;
   accessibilityLabel?: string;
   style?: StyleProp<SceneStyle>;
+  children?: SceneChild;
 }
 
 export function View(props: ViewProps = {}, ...children: SceneChild[]): SceneNode {
+  const allChildren =
+    props.children !== undefined ? [props.children, ...children] : children;
   return {
     type: 'View',
     key: props.key,
@@ -164,7 +167,7 @@ export function View(props: ViewProps = {}, ...children: SceneChild[]): SceneNod
       flexDirection: 'column',
       ...resolveStyle(props.style),
     },
-    children: normalizeChildren(children),
+    children: normalizeChildren(allChildren),
   };
 }
 
@@ -197,8 +200,8 @@ export function Text(
       accessibilityRole: maybeProps?.accessibilityRole ?? 'text',
       accessibilityLabel: maybeProps?.accessibilityLabel ?? textValue,
       style: {
-        fontSize: 16,
-        color: '#1C1C1E',
+        fontSize: 14,
+        color: '#000000',
         ...resolveStyle(maybeProps?.style),
       },
       children: [],
@@ -222,8 +225,8 @@ export function Text(
     accessibilityRole: props.accessibilityRole ?? 'text',
     accessibilityLabel: props.accessibilityLabel ?? textValue,
     style: {
-      fontSize: 16,
-      color: '#1C1C1E',
+      fontSize: 14,
+      color: '#000000',
       ...resolveStyle(props.style),
     },
     children: [],
@@ -239,6 +242,7 @@ export interface TouchableOpacityProps {
   accessibilityLabel?: string;
   onPress?: () => void;
   style?: StyleProp<SceneStyle>;
+  children?: SceneChild;
 }
 
 export function TouchableOpacity(
@@ -252,6 +256,8 @@ export function TouchableOpacity(
     : props.pressed
       ? activeOpacity
       : (baseStyle.opacity ?? 1);
+  const allChildren =
+    props.children !== undefined ? [props.children, ...children] : children;
 
   return {
     type: 'Button',
@@ -265,7 +271,7 @@ export function TouchableOpacity(
       ...baseStyle,
       opacity: computedOpacity,
     },
-    children: normalizeChildren(children),
+    children: normalizeChildren(allChildren),
   };
 }
 
@@ -360,12 +366,15 @@ export interface ScrollViewProps {
   onScroll?: (offset: number) => void;
   style?: StyleProp<SceneStyle>;
   contentContainerStyle?: StyleProp<SceneStyle>;
+  children?: SceneChild;
 }
 
 export function ScrollView(
   props: ScrollViewProps = {},
   ...children: SceneChild[]
 ): SceneNode {
+  const allChildren =
+    props.children !== undefined ? [props.children, ...children] : children;
   return {
     type: 'ScrollView',
     key: props.key,
@@ -380,7 +389,7 @@ export function ScrollView(
       ...resolveStyle(props.style),
       ...resolveStyle(props.contentContainerStyle),
     },
-    children: normalizeChildren(children),
+    children: normalizeChildren(allChildren),
   };
 }
 
@@ -719,3 +728,131 @@ export const NativeModules: Record<string, Record<string, unknown> | undefined> 
     },
   }
 );
+
+// ============================================================================
+// React-Compatible JSX Runtime (createElement / jsx / jsxs / jsxDEV / Fragment)
+// ============================================================================
+
+export type ComponentType<P = Record<string, any>> = (
+  props: P,
+  ...children: SceneChild[]
+) => SceneNode | SceneNode[];
+
+export const Fragment = Symbol.for('openpeach.react.fragment');
+
+function buildJsxElement(
+  type: ComponentType | typeof Fragment | string,
+  props: Record<string, any> | null | undefined,
+  key?: string
+): SceneNode | SceneNode[] {
+  const safeProps: Record<string, any> = props ? { ...props } : {};
+  if (key !== undefined && safeProps.key === undefined) {
+    safeProps.key = key;
+  }
+
+  if (type === Fragment) {
+    return normalizeChildren(
+      safeProps.children !== undefined ? [safeProps.children] : []
+    );
+  }
+
+  if (typeof type === 'function') {
+    return type(safeProps);
+  }
+
+  // Fallback for intrinsic string tags
+  const { children, ...rest } = safeProps;
+  if (type === 'Text' || type === 'span' || type === 'p') {
+    return Text({ ...rest, children });
+  }
+  return View({ ...rest, children });
+}
+
+export function createElement(
+  type: ComponentType | typeof Fragment | string,
+  props?: Record<string, any> | null,
+  ...children: SceneChild[]
+): SceneNode | SceneNode[] {
+  const mergedProps: Record<string, any> = props ? { ...props } : {};
+  if (children.length === 1) {
+    mergedProps.children = children[0];
+  } else if (children.length > 1) {
+    mergedProps.children = children;
+  }
+  return buildJsxElement(type, mergedProps);
+}
+
+export function jsx(
+  type: ComponentType | typeof Fragment | string,
+  props?: Record<string, any> | null,
+  key?: string
+): SceneNode | SceneNode[] {
+  return buildJsxElement(type, props, key);
+}
+
+export function jsxs(
+  type: ComponentType | typeof Fragment | string,
+  props?: Record<string, any> | null,
+  key?: string
+): SceneNode | SceneNode[] {
+  return buildJsxElement(type, props, key);
+}
+
+export function jsxDEV(
+  type: ComponentType | typeof Fragment | string,
+  props?: Record<string, any> | null,
+  key?: string
+): SceneNode | SceneNode[] {
+  return buildJsxElement(type, props, key);
+}
+
+export default {
+  Fragment,
+  createElement,
+  jsx,
+  jsxs,
+  jsxDEV,
+  View,
+  Text,
+  TouchableOpacity,
+  Pressable,
+  TextInput,
+  ScrollView,
+  FlatList,
+  StyleSheet,
+  Animated,
+  NativeModules,
+};
+
+// ============================================================================
+// M4 Re-exports: Native Module Compiler, Metro-Compat Bun Bundler, RN Runner
+// ============================================================================
+
+export {
+  compileNativeModuleSource,
+  compileAndRegisterNativeModule,
+  compileAndLoadDeviceModule,
+  type NativeSourceLanguage,
+  type CompileNativeModuleOptions,
+  type CompiledNativeLibrary,
+  type LoadNativeModuleOptions,
+  type LoadedNativeModule,
+  type OpenPeachDeviceInfo,
+  type OpenPeachScreenMetrics,
+  type OpenPeachDeviceNativeModule,
+} from './native-module-compiler.ts';
+
+export {
+  createMetroCompatPlugin,
+  bundleReactNativeApp,
+  type BundleReactNativeOptions,
+  type BundledReactNativeApp,
+} from './bundler.ts';
+
+export {
+  applyReactNativeFlexLayout,
+  runReactNativeApp,
+  type RunReactNativeAppOptions,
+  type RunReactNativeAppResult,
+} from './rn-runner.ts';
+

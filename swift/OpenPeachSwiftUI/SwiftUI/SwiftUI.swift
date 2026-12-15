@@ -1,0 +1,1135 @@
+import Foundation
+import Observation
+
+// MARK: - Clean-room #Preview Macro
+
+@freestanding(declaration)
+public macro Preview(
+    _ name: String? = nil,
+    @ViewBuilder body: @escaping () -> any View
+) = #externalMacro(module: "OpenPeachPreviewMacros", type: "PreviewMacro")
+
+// MARK: - OpenPeach SceneTree JSON IR
+
+public struct OpenPeachStyle {
+    public var width: Double?
+    public var height: Double?
+    public var backgroundColor: String?
+    public var color: String?
+    public var fontSize: Double?
+    public var fontWeight: String?
+    public var paddingTop: Double?
+    public var paddingBottom: Double?
+    public var paddingLeft: Double?
+    public var paddingRight: Double?
+    public var offsetX: Double?
+    public var offsetY: Double?
+    public var borderRadius: Double?
+    public var borderColor: String?
+    public var borderWidth: Double?
+    public var shadowRadius: Double?
+    public var alignment: String?
+
+    public init(
+        width: Double? = nil,
+        height: Double? = nil,
+        backgroundColor: String? = nil,
+        color: String? = nil,
+        fontSize: Double? = nil,
+        fontWeight: String? = nil,
+        paddingTop: Double? = nil,
+        paddingBottom: Double? = nil,
+        paddingLeft: Double? = nil,
+        paddingRight: Double? = nil,
+        offsetX: Double? = nil,
+        offsetY: Double? = nil,
+        borderRadius: Double? = nil,
+        borderColor: String? = nil,
+        borderWidth: Double? = nil,
+        shadowRadius: Double? = nil,
+        alignment: String? = nil
+    ) {
+        self.width = width
+        self.height = height
+        self.backgroundColor = backgroundColor
+        self.color = color
+        self.fontSize = fontSize
+        self.fontWeight = fontWeight
+        self.paddingTop = paddingTop
+        self.paddingBottom = paddingBottom
+        self.paddingLeft = paddingLeft
+        self.paddingRight = paddingRight
+        self.offsetX = offsetX
+        self.offsetY = offsetY
+        self.borderRadius = borderRadius
+        self.borderColor = borderColor
+        self.borderWidth = borderWidth
+        self.shadowRadius = shadowRadius
+        self.alignment = alignment
+    }
+
+    public func toDictionary() -> [String: Any] {
+        var d: [String: Any] = [:]
+        if let width { d["width"] = width }
+        if let height { d["height"] = height }
+        if let backgroundColor { d["backgroundColor"] = backgroundColor }
+        if let color { d["color"] = color }
+        if let fontSize { d["fontSize"] = fontSize }
+        if let fontWeight { d["fontWeight"] = fontWeight }
+        if let paddingTop { d["paddingTop"] = paddingTop }
+        if let paddingBottom { d["paddingBottom"] = paddingBottom }
+        if let paddingLeft { d["paddingLeft"] = paddingLeft }
+        if let paddingRight { d["paddingRight"] = paddingRight }
+        if let offsetX { d["offsetX"] = offsetX }
+        if let offsetY { d["offsetY"] = offsetY }
+        if let borderRadius { d["borderRadius"] = borderRadius }
+        if let borderColor { d["borderColor"] = borderColor }
+        if let borderWidth { d["borderWidth"] = borderWidth }
+        if let shadowRadius { d["shadowRadius"] = shadowRadius }
+        if let alignment { d["alignment"] = alignment }
+        return d
+    }
+}
+
+public struct OpenPeachSceneNode {
+    public var type: String
+    public var text: String?
+    public var imageName: String?
+    public var systemImage: String?
+    public var isOn: Bool?
+    public var navigationTitle: String?
+    public var style: OpenPeachStyle
+    public var children: [OpenPeachSceneNode]
+    public var meta: [String: Any]
+
+    public init(
+        type: String,
+        text: String? = nil,
+        imageName: String? = nil,
+        systemImage: String? = nil,
+        isOn: Bool? = nil,
+        navigationTitle: String? = nil,
+        style: OpenPeachStyle = OpenPeachStyle(),
+        children: [OpenPeachSceneNode] = [],
+        meta: [String: Any] = [:]
+    ) {
+        self.type = type
+        self.text = text
+        self.imageName = imageName
+        self.systemImage = systemImage
+        self.isOn = isOn
+        self.navigationTitle = navigationTitle
+        self.style = style
+        self.children = children
+        self.meta = meta
+    }
+
+    public func toDictionary() -> [String: Any] {
+        var d: [String: Any] = ["type": type]
+        if let text { d["text"] = text }
+        if let imageName { d["imageName"] = imageName }
+        if let systemImage { d["systemImage"] = systemImage }
+        if let isOn { d["isOn"] = isOn }
+        if let navigationTitle { d["navigationTitle"] = navigationTitle }
+        let s = style.toDictionary()
+        if !s.isEmpty { d["style"] = s }
+        if !children.isEmpty {
+            d["children"] = children.map { $0.toDictionary() }
+        }
+        if !meta.isEmpty { d["meta"] = meta }
+        return d
+    }
+}
+
+// MARK: - Environment Storage
+
+public final class OpenPeachEvalContext {
+    public var objects: [ObjectIdentifier: AnyObject] = [:]
+
+    public init(objects: [ObjectIdentifier: AnyObject] = [:]) {
+        self.objects = objects
+    }
+
+    public func withObject<T: AnyObject>(_ obj: T) -> OpenPeachEvalContext {
+        var copy = objects
+        copy[ObjectIdentifier(T.self)] = obj
+        return OpenPeachEvalContext(objects: copy)
+    }
+
+    public func object<T: AnyObject>(of type: T.Type) -> T? {
+        objects[ObjectIdentifier(type)] as? T
+    }
+}
+
+private final class EnvironmentStack {
+    nonisolated(unsafe) static var current: OpenPeachEvalContext = OpenPeachEvalContext()
+}
+
+public protocol OpenPeachSceneEmit {
+    func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode
+}
+
+public func evaluateOpenPeachView(_ view: Any, context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+    let previous = EnvironmentStack.current
+    EnvironmentStack.current = context
+    defer { EnvironmentStack.current = previous }
+
+    if let emitter = view as? OpenPeachSceneEmit {
+        return emitter.emitOpenPeachNode(context: context)
+    }
+    if let anyView = view as? any View {
+        return evaluateCompositeView(anyView, context: context)
+    }
+    return OpenPeachSceneNode(type: "EmptyView")
+}
+
+private func evaluateCompositeView<V: View>(_ view: V, context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+    if V.Body.self == Never.self {
+        return OpenPeachSceneNode(type: String(describing: V.self))
+    }
+    let body = view.body
+    return evaluateOpenPeachView(body, context: context)
+}
+
+// MARK: - Core Protocols: View, Scene, App
+
+public protocol View {
+    associatedtype Body: View
+    @ViewBuilder var body: Self.Body { get }
+}
+
+public protocol Scene {
+    associatedtype Body: Scene
+    @SceneBuilder var body: Self.Body { get }
+}
+
+extension Never: View, Scene {
+    public typealias Body = Never
+    public var body: Never { return fatalError("Never has no body") }
+}
+
+public protocol OpenPeachSceneRoot {
+    func emitRootNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode
+}
+
+public protocol App {
+    associatedtype Body: Scene
+    @SceneBuilder var body: Self.Body { get }
+    init()
+}
+
+extension App {
+    public static func main() {
+        let app = Self()
+        let rootScene = app.body
+        let ctx = OpenPeachEvalContext()
+        let rootNode: OpenPeachSceneNode
+        if let rootEmitter = rootScene as? OpenPeachSceneRoot {
+            rootNode = rootEmitter.emitRootNode(context: ctx)
+        } else {
+            rootNode = OpenPeachSceneNode(type: "WindowGroup")
+        }
+
+        let payload: [String: Any] = [
+            "sdk": "OpenPeachSwiftUI",
+            "app": String(describing: Self.self),
+            "root": rootNode.toDictionary()
+        ]
+
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              let jsonStr = String(data: data, encoding: .utf8) else {
+            fputs("OpenPeachSwiftUI: failed to encode SceneTree JSON\n", stderr)
+            exit(1)
+        }
+
+        if let outPath = ProcessInfo.processInfo.environment["OPENPEACH_SCENE_OUT"], !outPath.isEmpty {
+            do {
+                try jsonStr.write(toFile: outPath, atomically: true, encoding: .utf8)
+            } catch {
+                fputs("OpenPeachSwiftUI: failed to write \(outPath): \(error)\n", stderr)
+                exit(1)
+            }
+        } else {
+            print(jsonStr)
+        }
+    }
+}
+
+public struct WindowGroup<Content: View>: Scene, OpenPeachSceneRoot {
+    public typealias Body = Never
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitRootNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let child = evaluateOpenPeachView(content, context: context)
+        return OpenPeachSceneNode(type: "WindowGroup", children: [child])
+    }
+}
+
+// MARK: - Result Builders
+
+@resultBuilder
+public struct SceneBuilder {
+    public static func buildBlock<S: Scene>(_ content: S) -> S { content }
+}
+
+public struct EmptyView: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public init() {}
+    public var body: Never { fatalError() }
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "EmptyView")
+    }
+}
+
+public struct TupleView<T>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public var value: T
+    private let childrenClosure: (OpenPeachEvalContext) -> [OpenPeachSceneNode]
+
+    public init(_ value: T, children: @escaping (OpenPeachEvalContext) -> [OpenPeachSceneNode]) {
+        self.value = value
+        self.childrenClosure = children
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "TupleView", children: childrenClosure(context))
+    }
+}
+
+public struct ConditionalView<TrueContent: View, FalseContent: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    enum Storage {
+        case first(TrueContent)
+        case second(FalseContent)
+    }
+    let storage: Storage
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        switch storage {
+        case .first(let v): return evaluateOpenPeachView(v, context: context)
+        case .second(let v): return evaluateOpenPeachView(v, context: context)
+        }
+    }
+}
+
+public struct OptionalView<Wrapped: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    let wrapped: Wrapped?
+    public var body: Never { fatalError() }
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        if let wrapped {
+            return evaluateOpenPeachView(wrapped, context: context)
+        }
+        return OpenPeachSceneNode(type: "EmptyView")
+    }
+}
+
+public struct ArrayView<Element: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    let elements: [Element]
+    public var body: Never { fatalError() }
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(
+            type: "TupleView",
+            children: elements.map { evaluateOpenPeachView($0, context: context) }
+        )
+    }
+}
+
+@resultBuilder
+public struct ViewBuilder {
+    public static func buildBlock() -> EmptyView { EmptyView() }
+
+    public static func buildBlock<C0: View>(_ c0: C0) -> C0 { c0 }
+
+    public static func buildBlock<C0: View, C1: View>(_ c0: C0, _ c1: C1) -> TupleView<(C0, C1)> {
+        TupleView((c0, c1)) { ctx in
+            [evaluateOpenPeachView(c0, context: ctx), evaluateOpenPeachView(c1, context: ctx)]
+        }
+    }
+
+    public static func buildBlock<C0: View, C1: View, C2: View>(_ c0: C0, _ c1: C1, _ c2: C2) -> TupleView<(C0, C1, C2)> {
+        TupleView((c0, c1, c2)) { ctx in
+            [
+                evaluateOpenPeachView(c0, context: ctx),
+                evaluateOpenPeachView(c1, context: ctx),
+                evaluateOpenPeachView(c2, context: ctx)
+            ]
+        }
+    }
+
+    public static func buildBlock<C0: View, C1: View, C2: View, C3: View>(
+        _ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3
+    ) -> TupleView<(C0, C1, C2, C3)> {
+        TupleView((c0, c1, c2, c3)) { ctx in
+            [
+                evaluateOpenPeachView(c0, context: ctx),
+                evaluateOpenPeachView(c1, context: ctx),
+                evaluateOpenPeachView(c2, context: ctx),
+                evaluateOpenPeachView(c3, context: ctx)
+            ]
+        }
+    }
+
+    public static func buildBlock<C0: View, C1: View, C2: View, C3: View, C4: View>(
+        _ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4
+    ) -> TupleView<(C0, C1, C2, C3, C4)> {
+        TupleView((c0, c1, c2, c3, c4)) { ctx in
+            [
+                evaluateOpenPeachView(c0, context: ctx),
+                evaluateOpenPeachView(c1, context: ctx),
+                evaluateOpenPeachView(c2, context: ctx),
+                evaluateOpenPeachView(c3, context: ctx),
+                evaluateOpenPeachView(c4, context: ctx)
+            ]
+        }
+    }
+
+    public static func buildBlock<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View>(
+        _ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5
+    ) -> TupleView<(C0, C1, C2, C3, C4, C5)> {
+        TupleView((c0, c1, c2, c3, c4, c5)) { ctx in
+            [
+                evaluateOpenPeachView(c0, context: ctx),
+                evaluateOpenPeachView(c1, context: ctx),
+                evaluateOpenPeachView(c2, context: ctx),
+                evaluateOpenPeachView(c3, context: ctx),
+                evaluateOpenPeachView(c4, context: ctx),
+                evaluateOpenPeachView(c5, context: ctx)
+            ]
+        }
+    }
+
+    public static func buildOptional<Content: View>(_ component: Content?) -> OptionalView<Content> {
+        OptionalView(wrapped: component)
+    }
+
+    public static func buildEither<First: View, Second: View>(first component: First) -> ConditionalView<First, Second> {
+        ConditionalView(storage: .first(component))
+    }
+
+    public static func buildEither<First: View, Second: View>(second component: Second) -> ConditionalView<First, Second> {
+        ConditionalView(storage: .second(component))
+    }
+
+    public static func buildArray<Content: View>(_ components: [Content]) -> ArrayView<Content> {
+        ArrayView(elements: components)
+    }
+}
+
+// MARK: - Property Wrappers: @State, @Binding, @Bindable, @Environment
+
+private final class StateBox<Value> {
+    var value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+@propertyWrapper
+public struct State<Value> {
+    private let box: StateBox<Value>
+
+    public init(wrappedValue: Value) {
+        self.box = StateBox(wrappedValue)
+    }
+
+    public var wrappedValue: Value {
+        get { box.value }
+        nonmutating set { box.value = newValue }
+    }
+
+    public var projectedValue: Binding<Value> {
+        Binding(get: { box.value }, set: { box.value = $0 })
+    }
+}
+
+@propertyWrapper
+@dynamicMemberLookup
+public struct Binding<Value> {
+    private let getter: () -> Value
+    private let setter: (Value) -> Void
+
+    public init(get: @escaping () -> Value, set: @escaping (Value) -> Void) {
+        self.getter = get
+        self.setter = set
+    }
+
+    public var wrappedValue: Value {
+        get { getter() }
+        nonmutating set { setter(newValue) }
+    }
+
+    public var projectedValue: Binding<Value> { self }
+
+    public static func constant(_ value: Value) -> Binding<Value> {
+        Binding(get: { value }, set: { _ in })
+    }
+
+    public subscript<Subject>(dynamicMember keyPath: WritableKeyPath<Value, Subject>) -> Binding<Subject> {
+        Binding<Subject>(
+            get: { self.wrappedValue[keyPath: keyPath] },
+            set: { newValue in
+                var current = self.wrappedValue
+                current[keyPath: keyPath] = newValue
+                self.wrappedValue = current
+            }
+        )
+    }
+}
+
+extension Binding where Value: MutableCollection {
+    public subscript(index: Value.Index) -> Binding<Value.Element> {
+        Binding<Value.Element>(
+            get: { self.wrappedValue[index] },
+            set: { newValue in
+                var copy = self.wrappedValue
+                copy[index] = newValue
+                self.wrappedValue = copy
+            }
+        )
+    }
+}
+
+@propertyWrapper
+@dynamicMemberLookup
+public struct Bindable<Value: AnyObject & Observable> {
+    public var wrappedValue: Value
+
+    public init(wrappedValue: Value) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public init(_ wrappedValue: Value) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public var projectedValue: Bindable<Value> { self }
+
+    public subscript<Subject>(dynamicMember keyPath: ReferenceWritableKeyPath<Value, Subject>) -> Binding<Subject> {
+        Binding<Subject>(
+            get: { self.wrappedValue[keyPath: keyPath] },
+            set: { self.wrappedValue[keyPath: keyPath] = $0 }
+        )
+    }
+}
+
+@propertyWrapper
+public struct Environment<Value> {
+    private let resolver: () -> Value
+
+    public init(_ objectType: Value.Type) where Value: AnyObject & Observable {
+        self.resolver = {
+            guard let found = EnvironmentStack.current.object(of: Value.self) else {
+                fatalError("OpenPeachSwiftUI: No Observable object of type \(Value.self) found in environment.")
+            }
+            return found
+        }
+    }
+
+    public var wrappedValue: Value {
+        resolver()
+    }
+}
+
+// MARK: - Styling Types: Color, ShapeStyle, Font, Edge, Alignment, Animation
+
+public protocol ShapeStyle {}
+
+public struct Color: ShapeStyle, View, Equatable, Sendable, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let hex: String
+
+    public init(hex: String) {
+        self.hex = hex
+    }
+
+    public static let yellow = Color(hex: "#FFCC00")
+    public static let gray = Color(hex: "#8E8E93")
+    public static let white = Color(hex: "#FFFFFF")
+    public static let black = Color(hex: "#000000")
+    public static let blue = Color(hex: "#007AFF")
+    public static let red = Color(hex: "#FF3B30")
+    public static let green = Color(hex: "#34C759")
+    public static let primary = Color(hex: "#000000")
+    public static let secondary = Color(hex: "#8E8E93")
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "Color", style: OpenPeachStyle(backgroundColor: hex))
+    }
+}
+
+extension ShapeStyle where Self == Color {
+    public static var yellow: Color { .yellow }
+    public static var gray: Color { .gray }
+    public static var white: Color { .white }
+    public static var black: Color { .black }
+    public static var blue: Color { .blue }
+    public static var red: Color { .red }
+    public static var green: Color { .green }
+    public static var primary: Color { .primary }
+    public static var secondary: Color { .secondary }
+}
+
+public struct Font: Equatable, Sendable {
+    public let size: Double
+    public let weight: String
+
+    public init(size: Double, weight: String = "400") {
+        self.size = size
+        self.weight = weight
+    }
+
+    public static let largeTitle = Font(size: 34, weight: "700")
+    public static let title = Font(size: 28, weight: "400")
+    public static let title2 = Font(size: 22, weight: "400")
+    public static let headline = Font(size: 17, weight: "600")
+    public static let body = Font(size: 17, weight: "400")
+    public static let subheadline = Font(size: 15, weight: "400")
+    public static let caption = Font(size: 12, weight: "400")
+}
+
+public struct HorizontalAlignment: Equatable, Sendable {
+    public let rawValue: String
+    public static let leading = HorizontalAlignment(rawValue: "leading")
+    public static let center = HorizontalAlignment(rawValue: "center")
+    public static let trailing = HorizontalAlignment(rawValue: "trailing")
+}
+
+public struct VerticalAlignment: Equatable, Sendable {
+    public let rawValue: String
+    public static let top = VerticalAlignment(rawValue: "top")
+    public static let center = VerticalAlignment(rawValue: "center")
+    public static let bottom = VerticalAlignment(rawValue: "bottom")
+}
+
+public struct Alignment: Equatable, Sendable {
+    public let rawValue: String
+    public static let center = Alignment(rawValue: "center")
+    public static let leading = Alignment(rawValue: "leading")
+    public static let trailing = Alignment(rawValue: "trailing")
+    public static let top = Alignment(rawValue: "top")
+    public static let bottom = Alignment(rawValue: "bottom")
+}
+
+public struct Edge: Sendable {
+    public struct Set: OptionSet, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+        public static let top = Set(rawValue: 1 << 0)
+        public static let leading = Set(rawValue: 1 << 1)
+        public static let bottom = Set(rawValue: 1 << 2)
+        public static let trailing = Set(rawValue: 1 << 3)
+        public static let horizontal: Set = [.leading, .trailing]
+        public static let vertical: Set = [.top, .bottom]
+        public static let all: Set = [.top, .leading, .bottom, .trailing]
+    }
+}
+
+public struct Animation: Equatable, Sendable {
+    public static let `default` = Animation()
+    public static let easeInOut = Animation()
+    public static let spring = Animation()
+    public init() {}
+}
+
+public enum NavigationBarItem {
+    public enum TitleDisplayMode: String, Sendable {
+        case automatic
+        case inline
+        case large
+    }
+}
+
+public protocol LabelStyle {}
+public struct IconOnlyLabelStyle: LabelStyle {
+    public init() {}
+}
+extension LabelStyle where Self == IconOnlyLabelStyle {
+    public static var iconOnly: IconOnlyLabelStyle { IconOnlyLabelStyle() }
+}
+
+// MARK: - Shapes
+
+public protocol Shape: View {
+    var shapeName: String { get }
+}
+
+public struct Circle: Shape, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public init() {}
+    public var shapeName: String { "Circle" }
+    public var body: Never { fatalError() }
+
+    public func stroke<S: ShapeStyle>(_ content: S, lineWidth: CGFloat = 1) -> StrokedShape<Circle> {
+        let hex = (content as? Color)?.hex ?? "#FFFFFF"
+        return StrokedShape(shape: self, color: hex, lineWidth: Double(lineWidth))
+    }
+
+    public func stroke(_ color: Color, lineWidth: CGFloat = 1) -> StrokedShape<Circle> {
+        StrokedShape(shape: self, color: color.hex, lineWidth: Double(lineWidth))
+    }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "Circle")
+    }
+}
+
+public struct StrokedShape<S: Shape>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let shape: S
+    public let color: String
+    public let lineWidth: Double
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(
+            type: "Stroke",
+            style: OpenPeachStyle(borderColor: color, borderWidth: lineWidth),
+            meta: ["shape": shape.shapeName]
+        )
+    }
+}
+
+// MARK: - Primitive Views
+
+public struct Text: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let content: String
+
+    public init(_ content: String) {
+        self.content = content
+    }
+
+    public init<S: StringProtocol>(_ content: S) {
+        self.content = String(content)
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "Text", text: content)
+    }
+}
+
+public struct Image: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let name: String?
+    public let systemName: String?
+    public var isResizable: Bool = false
+
+    public init(_ name: String) {
+        self.name = name
+        self.systemName = nil
+    }
+
+    public init(systemName: String) {
+        self.name = nil
+        self.systemName = systemName
+    }
+
+    public func resizable() -> Image {
+        var copy = self
+        copy.isResizable = true
+        return copy
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(
+            type: "Image",
+            imageName: name,
+            systemImage: systemName,
+            meta: isResizable ? ["resizable": true] : [:]
+        )
+    }
+}
+
+public struct Spacer: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public init() {}
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "Spacer")
+    }
+}
+
+public struct Divider: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public init() {}
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "Divider")
+    }
+}
+
+public struct Label<Title: View, Icon: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let titleText: String?
+    private let systemImageName: String?
+
+    public init(_ title: String, systemImage: String) where Title == Text, Icon == Image {
+        self.titleText = title
+        self.systemImageName = systemImage
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "Label", text: titleText, systemImage: systemImageName)
+    }
+}
+
+public struct Button<LabelView: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let action: () -> Void
+    private let label: LabelView
+
+    public init(action: @escaping () -> Void, @ViewBuilder label: () -> LabelView) {
+        self.action = action
+        self.label = label()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "Button", children: [evaluateOpenPeachView(label, context: context)])
+    }
+}
+
+public struct Toggle<LabelView: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let isOn: Binding<Bool>
+    private let label: LabelView
+
+    public init(isOn: Binding<Bool>, @ViewBuilder label: () -> LabelView) {
+        self.isOn = isOn
+        self.label = label()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let labelNode = evaluateOpenPeachView(label, context: context)
+        return OpenPeachSceneNode(
+            type: "Toggle",
+            text: labelNode.text,
+            isOn: isOn.wrappedValue,
+            children: [labelNode]
+        )
+    }
+}
+
+private func flattenTupleChildren(_ node: OpenPeachSceneNode) -> [OpenPeachSceneNode] {
+    if node.type == "TupleView" || node.type == "ForEach" || node.type == "Group" {
+        return node.children.flatMap { flattenTupleChildren($0) }
+    }
+    if node.type == "EmptyView" {
+        return []
+    }
+    return [node]
+}
+
+public struct HStack<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let alignment: VerticalAlignment
+    private let spacing: CGFloat?
+    private let content: Content
+
+    public init(alignment: VerticalAlignment = .center, spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context)
+        var meta: [String: Any] = ["alignment": alignment.rawValue]
+        if let spacing { meta["spacing"] = Double(spacing) }
+        return OpenPeachSceneNode(type: "HStack", children: flattenTupleChildren(raw), meta: meta)
+    }
+}
+
+public struct VStack<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let alignment: HorizontalAlignment
+    private let spacing: CGFloat?
+    private let content: Content
+
+    public init(alignment: HorizontalAlignment = .center, spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context)
+        var meta: [String: Any] = ["alignment": alignment.rawValue]
+        if let spacing { meta["spacing"] = Double(spacing) }
+        return OpenPeachSceneNode(type: "VStack", children: flattenTupleChildren(raw), meta: meta)
+    }
+}
+
+public struct Group<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context)
+        return OpenPeachSceneNode(type: "Group", children: flattenTupleChildren(raw))
+    }
+}
+
+public struct ScrollView<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context)
+        return OpenPeachSceneNode(type: "ScrollView", children: flattenTupleChildren(raw))
+    }
+}
+
+public struct List<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context)
+        return OpenPeachSceneNode(type: "List", children: flattenTupleChildren(raw))
+    }
+}
+
+public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let data: Data
+    private let content: (Data.Element) -> Content
+
+    public init(_ data: Data, @ViewBuilder content: @escaping (Data.Element) -> Content) where Data.Element: Identifiable, ID == Data.Element.ID {
+        self.data = data
+        self.content = content
+    }
+
+    public init(_ data: Data, id: KeyPath<Data.Element, ID>, @ViewBuilder content: @escaping (Data.Element) -> Content) {
+        self.data = data
+        self.content = content
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let nodes = data.map { element -> OpenPeachSceneNode in
+            let itemView = content(element)
+            return evaluateOpenPeachView(itemView, context: context)
+        }
+        return OpenPeachSceneNode(type: "ForEach", children: nodes)
+    }
+}
+
+public struct NavigationLink<LabelView: View, Destination: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let destination: () -> Destination
+    private let label: LabelView
+
+    public init(@ViewBuilder destination: @escaping () -> Destination, @ViewBuilder label: () -> LabelView) {
+        self.destination = destination
+        self.label = label()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let labelNode = evaluateOpenPeachView(label, context: context)
+        return OpenPeachSceneNode(
+            type: "NavigationLink",
+            children: [labelNode]
+        )
+    }
+}
+
+public struct NavigationSplitView<Sidebar: View, Detail: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let sidebar: Sidebar
+    private let detail: Detail
+
+    public init(@ViewBuilder sidebar: () -> Sidebar, @ViewBuilder detail: () -> Detail) {
+        self.sidebar = sidebar()
+        self.detail = detail()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let sidebarNode = evaluateOpenPeachView(sidebar, context: context)
+        let detailNode = evaluateOpenPeachView(detail, context: context)
+        return OpenPeachSceneNode(
+            type: "NavigationSplitView",
+            navigationTitle: sidebarNode.navigationTitle,
+            children: [sidebarNode],
+            meta: [
+                "detailPlaceholder": detailNode.text ?? ""
+            ]
+        )
+    }
+}
+
+// MARK: - Modifier Wrappers & View Extensions
+
+public struct EnvironmentObjectModifier<Content: View, T: AnyObject & Observable>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    let content: Content
+    let object: T
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let nextCtx = context.withObject(object)
+        return evaluateOpenPeachView(content, context: nextCtx)
+    }
+}
+
+public struct ModifiedView<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    let content: Content
+    let transform: (inout OpenPeachSceneNode) -> Void
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        var node = evaluateOpenPeachView(content, context: context)
+        transform(&node)
+        return node
+    }
+}
+
+extension View {
+    public func environment<T: AnyObject & Observable>(_ object: T) -> EnvironmentObjectModifier<Self, T> {
+        EnvironmentObjectModifier(content: self, object: object)
+    }
+
+    public func frame(width: CGFloat? = nil, height: CGFloat? = nil, alignment: Alignment = .center) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            if let width { node.style.width = Double(width) }
+            if let height { node.style.height = Double(height) }
+            node.style.alignment = alignment.rawValue
+        }
+    }
+
+    public func foregroundStyle<S: ShapeStyle>(_ style: S) -> ModifiedView<Self> {
+        let hex = (style as? Color)?.hex ?? "#000000"
+        return ModifiedView(content: self) { node in
+            node.style.color = hex
+        }
+    }
+
+    public func foregroundStyle(_ color: Color) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.style.color = color.hex
+        }
+    }
+
+    public func font(_ font: Font?) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            if let font {
+                node.style.fontSize = font.size
+                node.style.fontWeight = font.weight
+            }
+        }
+    }
+
+    public func padding(_ edges: Edge.Set = .all, _ length: CGFloat? = nil) -> ModifiedView<Self> {
+        let val = Double(length ?? 16)
+        return ModifiedView(content: self) { node in
+            if edges.contains(.top) { node.style.paddingTop = val }
+            if edges.contains(.bottom) { node.style.paddingBottom = val }
+            if edges.contains(.leading) { node.style.paddingLeft = val }
+            if edges.contains(.trailing) { node.style.paddingRight = val }
+        }
+    }
+
+    public func padding(_ length: CGFloat) -> ModifiedView<Self> {
+        padding(.all, length)
+    }
+
+    public func offset(x: CGFloat = 0, y: CGFloat = 0) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.style.offsetX = Double(x)
+            node.style.offsetY = Double(y)
+        }
+    }
+
+    public func clipShape<S: Shape>(_ shape: S) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["clipShape"] = shape.shapeName
+        }
+    }
+
+    public func overlay<V: View>(alignment: Alignment = .center, @ViewBuilder content: () -> V) -> ModifiedView<Self> {
+        let overlayView = content()
+        return ModifiedView(content: self) { node in
+            let overlayNode = evaluateOpenPeachView(overlayView, context: EnvironmentStack.current)
+            node.meta["overlay"] = overlayNode.toDictionary()
+        }
+    }
+
+    public func shadow(radius: CGFloat) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.style.shadowRadius = Double(radius)
+        }
+    }
+
+    public func animation<V: Equatable>(_ animation: Animation?, value: V) -> ModifiedView<Self> {
+        ModifiedView(content: self) { _ in }
+    }
+
+    public func navigationTitle(_ title: String) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.navigationTitle = title
+        }
+    }
+
+    public func navigationBarTitleDisplayMode(_ displayMode: NavigationBarItem.TitleDisplayMode) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["navigationBarTitleDisplayMode"] = displayMode.rawValue
+        }
+    }
+
+    public func labelStyle<S: LabelStyle>(_ style: S) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["labelStyle"] = String(describing: S.self)
+        }
+    }
+}

@@ -74,3 +74,18 @@ export type {
 
 export { QARunner } from './qa.ts';
 export type { QATraceEntry, Point } from './qa.ts';
+
+export {
+  compileAndRunLandmarksApp,
+  resolveLandmarkAssetPath,
+  buildLandmarksSceneNode,
+  renderLandmarksAppWithSkia,
+} from './landmarks-runner.ts';
+export type {
+  SwiftUISceneStyle,
+  SwiftUISceneNode,
+  SwiftUIScenePayload,
+  LandmarksBuildResult,
+  LandmarksRenderOptions,
+  LandmarksRenderOutput,
+} from './landmarks-runner.ts';
