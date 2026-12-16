@@ -129,12 +129,99 @@ export interface BuildStaticPreviewResult {
   durationMs: number;
 }
 
+const SAFE_ROOT_RELATIVE_BASE_URL_RE = /^\/[A-Za-z0-9._~\/-]*$/;
+const UNSAFE_BASE_URL_CHAR_RE = /[\u0000-\u001f\u007f\s"'<>`\\]/;
+
+function hasDotDotPathSegment(pathname: string): boolean {
+  for (const segment of pathname.split('/')) {
+    if (segment === '..') return true;
+    try {
+      if (decodeURIComponent(segment) === '..') return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function escapeHtmlAttribute(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/`/g, '&#96;');
+}
+
 export function normalizeBaseUrl(raw?: string): string {
-  if (!raw || !raw.trim() || raw.trim() === '.' || raw.trim() === './') {
+  if (raw === undefined) {
     return './';
   }
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    throw new StaticBuildError(
+      `Invalid --base-url "${raw}": control characters are not allowed.`
+    );
+  }
   const trimmed = raw.trim();
-  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+  if (!trimmed || trimmed === '.' || trimmed === './') {
+    return './';
+  }
+
+  if (UNSAFE_BASE_URL_CHAR_RE.test(trimmed)) {
+    throw new StaticBuildError(
+      `Invalid --base-url "${trimmed}": must not contain backslashes, whitespace, control characters, or HTML special characters.`
+    );
+  }
+
+  if (trimmed.startsWith('//')) {
+    throw new StaticBuildError(
+      `Invalid --base-url "${trimmed}": protocol-relative URLs ("//...") are not allowed. Use "./", a root-relative path ("/subpath/"), or an explicit http:// or https:// URL.`
+    );
+  }
+
+  if (trimmed.startsWith('/')) {
+    if (!SAFE_ROOT_RELATIVE_BASE_URL_RE.test(trimmed) || hasDotDotPathSegment(trimmed)) {
+      throw new StaticBuildError(
+        `Invalid --base-url "${trimmed}": root-relative base URLs must match /^\\/[A-Za-z0-9._~\\/-]*$/ and must not contain ".." path segments.`
+      );
+    }
+    return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new StaticBuildError(
+        `Invalid --base-url "${trimmed}": malformed http/https URL.`
+      );
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new StaticBuildError(
+        `Invalid --base-url "${trimmed}": only http:// and https:// URL schemes are allowed.`
+      );
+    }
+    if (parsed.search || parsed.hash) {
+      throw new StaticBuildError(
+        `Invalid --base-url "${trimmed}": query strings and hash fragments are not allowed in base URLs.`
+      );
+    }
+    const rawAfterScheme = trimmed.replace(/^https?:\/\//i, '');
+    const pathStart = rawAfterScheme.indexOf('/');
+    const rawPath = pathStart >= 0 ? rawAfterScheme.slice(pathStart) : '';
+    if (hasDotDotPathSegment(rawPath) || hasDotDotPathSegment(parsed.pathname)) {
+      throw new StaticBuildError(
+        `Invalid --base-url "${trimmed}": ".." path traversal segments are not allowed.`
+      );
+    }
+    return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+  }
+
+  throw new StaticBuildError(
+    `Invalid --base-url "${trimmed}": must be "./", a safe root-relative path starting with "/", or a valid http:// / https:// URL without ".." segments.`
+  );
 }
 
 export function parseFlagFromArgs(cliArgs: string[], flag: string): string | undefined {
@@ -517,7 +604,9 @@ function buildStaticIndexHtml(
   baseUrl: string,
   browserRuntimeRelPath: string
 ): string {
-  const scriptSrc = `${baseUrl}${browserRuntimeRelPath.replace(/^\/+/, '')}`;
+  const safeBaseUrl = normalizeBaseUrl(baseUrl);
+  const safeRelPath = browserRuntimeRelPath.replace(/^\/+/, '');
+  const scriptSrc = escapeHtmlAttribute(`${safeBaseUrl}${safeRelPath}`);
   const serializedConfig = JSON.stringify(staticConfig).replace(/</g, '\\u003c');
   const serializedPreviewId = JSON.stringify(String(staticConfig.previewId || 'default'));
   const injection = [

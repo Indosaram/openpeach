@@ -263,6 +263,28 @@ describe('openpeach build — Self-Contained Static Export', () => {
     expect(normalizeBaseUrl('./')).toBe('./');
     expect(normalizeBaseUrl('/previews/test-42')).toBe('/previews/test-42/');
     expect(normalizeBaseUrl('/previews/test-42/')).toBe('/previews/test-42/');
+    expect(normalizeBaseUrl('https://cdn.example.com/previews/app')).toBe(
+      'https://cdn.example.com/previews/app/'
+    );
+    expect(normalizeBaseUrl('http://localhost:8080/preview/')).toBe(
+      'http://localhost:8080/preview/'
+    );
+
+    // T22-ADV-01 security regression: reject path traversal, unsafe schemes, protocol-relative URLs, HTML/control chars
+    for (const invalidBaseUrl of [
+      '../evil',
+      '/previews/../../evil',
+      'javascript:alert(1)',
+      'data:text/javascript,alert(1)',
+      '/a/"><script>',
+      '//evil.com/x',
+      '/previews\\evil',
+      '/previews/bad space',
+      'https://cdn.example.com/previews/../../evil',
+      '/previews/\x00null',
+    ]) {
+      expect(() => normalizeBaseUrl(invalidBaseUrl)).toThrow(StaticBuildError);
+    }
 
     const parsed = parseBuildArgs([
       './my-app',
