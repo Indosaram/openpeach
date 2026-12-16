@@ -75,7 +75,11 @@ export interface SceneStyle {
   translateX?: number;
   translateY?: number;
   scale?: number;
+  scaleX?: number;
+  scaleY?: number;
+  rotate?: number;
   opacity?: number;
+  transform?: Array<Record<string, number | string>>;
   [key: string]: unknown;
 }
 
@@ -114,6 +118,7 @@ export interface SceneNode {
   onSwipe?: (event: any) => void;
   onChangeText?: (text: string) => void;
   onScroll?: (offset: number) => void;
+  gesture?: unknown;
   style: SceneStyle;
   children: SceneNode[];
 }

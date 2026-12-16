@@ -247,7 +247,7 @@ export type {
   TimingTrackState,
 } from './frameloop.ts';
 
-export { GestureRecognizer } from './gestures.ts';
+export { GestureRecognizer, MultiTouchGestureTracker } from './gestures.ts';
 export type {
   GestureState,
   SwipeDirection,
@@ -258,6 +258,12 @@ export type {
   GestureRecognizerConfig,
   GestureRecognizerCallbacks,
   GestureRecognizerSnapshot,
+  PointerPoint,
+  PinchGestureEvent,
+  RotationGestureEvent,
+  FlingGestureEvent,
+  MultiTouchGestureCallbacks,
+  MultiTouchGestureConfig,
 } from './gestures.ts';
 
 export {

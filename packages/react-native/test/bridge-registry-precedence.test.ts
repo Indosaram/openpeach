@@ -82,10 +82,12 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
     });
 
     test('declares extensible Wave 2 slots for core RN libraries and 10 Expo SDKs', () => {
-      const wave2ImplementedCore = ['expo-router'];
-      const wave2PlannedCore = [
+      const wave2Implemented = [
+        'expo-router',
         'react-native-reanimated',
         'react-native-gesture-handler',
+      ];
+      const wave2PlannedCore = [
         'react-native-svg',
       ];
       const wave2ExpoSdks = [
@@ -103,13 +105,14 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
 
       expect(wave2ExpoSdks.length).toBe(10);
 
-      for (const pkg of wave2ImplementedCore) {
+      for (const pkg of wave2Implemented) {
         expect(isRegisteredBridgePackage(pkg)).toBe(true);
         expect(hasImplementedBridge(pkg)).toBe(true);
         const entry = BRIDGE_REGISTRY.get(pkg);
         expect(entry?.wave).toBe(2);
         expect(entry?.status).toBe('implemented');
         expect(entry?.entrypoint).toBeTruthy();
+        expect(fs.existsSync(entry!.entrypoint!)).toBe(true);
       }
 
       for (const pkg of [...wave2PlannedCore, ...wave2ExpoSdks]) {
