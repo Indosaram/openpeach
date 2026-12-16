@@ -103,6 +103,7 @@ export interface NodeStyle {
   svgPath?: string;
   contentMode?: 'cover' | 'contain' | 'fill';
   overflow?: 'visible' | 'hidden' | 'scroll';
+  zIndex?: number;
   translateX?: number;
   translateY?: number;
   scale?: number;
@@ -129,6 +130,8 @@ export interface SceneNodeInput {
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
+  trapsHitTest?: boolean;
+  overlayRole?: 'backdrop' | 'modal' | 'sheet' | 'alert';
   style?: NodeStyle;
   spring?: boolean | Partial<SpringConfig>;
   glassEffect?: GlassEffectDescriptor;
@@ -834,11 +837,40 @@ export function hitTest(
     return null;
   }
 
-  // Traverse in reverse paint order (top-most child first)
+  // Traverse in reverse paint order (highest zIndex first, then top-most child first)
   const children = node.children ?? [];
-  for (let i = children.length - 1; i >= 0; i--) {
-    const hit = hitTest(children[i]!, x, y, interactiveOnly);
+  let orderedChildren = children;
+  if (children.length > 1 && children.some((c) => (c.style?.zIndex ?? 0) !== 0)) {
+    orderedChildren = children
+      .map((child, idx) => ({ child, idx, z: child.style?.zIndex ?? 0 }))
+      .sort((a, b) => (a.z !== b.z ? a.z - b.z : a.idx - b.idx))
+      .map((entry) => entry.child);
+  }
+
+  for (let i = orderedChildren.length - 1; i >= 0; i--) {
+    const child = orderedChildren[i]!;
+    const hit = hitTest(child, x, y, interactiveOnly);
     if (hit) return hit;
+
+    // Strict overlay hit-test trapping: an active overlay/backdrop covering (x, y)
+    // blocks all pointer events from falling through to underlying siblings.
+    const isTrap =
+      child.trapsHitTest === true ||
+      child.overlayRole === 'backdrop' ||
+      child.overlayRole === 'modal' ||
+      child.overlayRole === 'sheet' ||
+      child.overlayRole === 'alert';
+    if (isTrap && (child.presentationTransform?.opacity ?? 1) > 0.01) {
+      const cVis = getVisualRect(child);
+      const insideTrap =
+        x >= cVis.x &&
+        x <= cVis.x + cVis.width &&
+        y >= cVis.y &&
+        y <= cVis.y + cVis.height;
+      if (insideTrap) {
+        return null;
+      }
+    }
   }
 
   if (!inside) return null;

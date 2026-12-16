@@ -44,6 +44,26 @@ export const SF_SYMBOLS: Record<string, string> = {
     'M 1.6 4.6 C 5.8 0.8 12.53 0.8 16.73 4.6 L 15.2 6.18 C 11.85 3.18 6.48 3.18 3.13 6.18 Z',
   'battery.bolt':
     'M6 0 L1 6.5 H5 L4 11 L9 4.5 H5 Z',
+  'house.fill':
+    'M12 2.2 L2.5 10.6 H5.2 V20.5 H10.2 V14.5 H13.8 V20.5 H18.8 V10.6 H21.5 Z',
+  magnifyingglass:
+    'M10.5 3 C6.36 3 3 6.36 3 10.5 C3 14.64 6.36 18 10.5 18 C12.26 18 13.88 17.39 15.16 16.37 L20.09 21.3 L21.5 19.89 L16.57 14.96 C17.59 13.68 18.2 12.06 18.2 10.3 C18.2 6.27 14.74 3 10.5 3 Z M10.5 5.2 C13.43 5.2 15.8 7.57 15.8 10.5 C15.8 13.43 13.43 15.8 10.5 15.8 C7.57 15.8 5.2 13.43 5.2 10.5 C5.2 7.57 7.57 5.2 10.5 5.2 Z',
+  'person.fill':
+    'M12 3.2 C9.68 3.2 7.8 5.08 7.8 7.4 C7.8 9.72 9.68 11.6 12 11.6 C14.32 11.6 16.2 9.72 16.2 7.4 C16.2 5.08 14.32 3.2 12 3.2 Z M12 13.4 C8.2 13.4 4.2 15.3 4.2 18.6 V20.4 H19.8 V18.6 C19.8 15.3 15.8 13.4 12 13.4 Z',
+  'gearshape.fill':
+    'M12 8.2 C9.9 8.2 8.2 9.9 8.2 12 C8.2 14.1 9.9 15.8 12 15.8 C14.1 15.8 15.8 14.1 15.8 12 C15.8 9.9 14.1 8.2 12 8.2 Z M19.6 12.9 L21.4 14.3 L19.6 17.4 L17.4 16.6 C16.8 17.1 16.1 17.5 15.3 17.8 L14.9 20.1 H11.3 L10.9 17.8 C10.1 17.5 9.4 17.1 8.8 16.6 L6.6 17.4 L4.8 14.3 L6.6 12.9 C6.5 12.3 6.5 11.7 6.6 11.1 L4.8 9.7 L6.6 6.6 L8.8 7.4 C9.4 6.9 10.1 6.5 10.9 6.2 L11.3 3.9 H14.9 L15.3 6.2 C16.1 6.5 16.8 6.9 17.4 7.4 L19.6 6.6 L21.4 9.7 L19.6 11.1 C19.7 11.7 19.7 12.3 19.6 12.9 Z',
+  xmark:
+    'M5.2 4 L12 10.8 L18.8 4 L20 5.2 L13.2 12 L20 18.8 L18.8 20 L12 13.2 L5.2 20 L4 18.8 L10.8 12 L4 5.2 Z',
+  'bell.fill':
+    'M12 2.5 C11.2 2.5 10.6 3.1 10.6 3.9 V4.5 C7.6 5.1 5.6 7.7 5.6 10.8 V15.4 L3.8 17.4 V18.6 H20.2 V17.4 L18.4 15.4 V10.8 C18.4 7.7 16.4 5.1 13.4 4.5 V3.9 C13.4 3.1 12.8 2.5 12 2.5 Z M9.6 19.6 C9.9 20.9 10.9 21.8 12 21.8 C13.1 21.8 14.1 20.9 14.4 19.6 Z',
+  'bookmark.fill':
+    'M6 3 H18 C18.8 3 19.5 3.7 19.5 4.5 V21 L12 16.8 L4.5 21 V4.5 C4.5 3.7 5.2 3 6 3 Z',
+  'folder.fill':
+    'M3 5.5 C3 4.4 3.9 3.5 5 3.5 H9.6 L11.6 5.8 H19 C20.1 5.8 21 6.7 21 7.8 V18.5 C21 19.6 20.1 20.5 19 20.5 H5 C3.9 20.5 3 19.6 3 18.5 Z',
+  'square.grid.2x2.fill':
+    'M3.5 3.5 H10.5 V10.5 H3.5 Z M13.5 3.5 H20.5 V10.5 H13.5 Z M3.5 13.5 H10.5 V20.5 H3.5 Z M13.5 13.5 H20.5 V20.5 H13.5 Z',
+  'doc.text.fill':
+    'M5.5 2.5 H14.2 L18.5 6.8 V21.5 H5.5 Z',
 };
 
 export function resolveSFSymbolPath(name: string | undefined): string | undefined {
@@ -305,3 +325,592 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
     ],
   };
 }
+
+// ============================================================================
+// iOS 27.2 Bottom Tab Bar, Backdrop Dimming, Sheet Card & Alert Dialog Builders
+// ============================================================================
+
+export interface IOSTabBarItem {
+  id: string;
+  title: string;
+  systemImage?: string;
+  onPress?: () => void;
+}
+
+export interface IOSTabBarOptions {
+  width?: number;
+  tabs: IOSTabBarItem[];
+  activeTabId: string;
+  tintColor?: string;
+  inactiveColor?: string;
+  backgroundColor?: string;
+  zIndex?: number;
+}
+
+export const IOS_TAB_BAR_HEIGHT = 83;
+
+/**
+ * Builds an iOS 27.2 bottom tab bar (`width x 83pt` including home indicator safe area).
+ */
+export function buildIOSTabBar(options: IOSTabBarOptions): SceneNodeInput {
+  const width = options.width ?? 402;
+  const tintColor = options.tintColor ?? '#007AFF';
+  const inactiveColor = options.inactiveColor ?? '#8E8E93';
+  const backgroundColor = options.backgroundColor ?? 'rgba(249, 249, 251, 0.96)';
+  const tabs = options.tabs;
+  const itemWidth = tabs.length > 0 ? Math.floor(width / tabs.length) : width;
+
+  return {
+    type: 'View',
+    testID: 'ios-tab-bar',
+    accessibilityRole: 'tablist',
+    style: {
+      position: 'absolute',
+      left: 0,
+      bottom: 0,
+      width,
+      height: IOS_TAB_BAR_HEIGHT,
+      flexDirection: 'column',
+      backgroundColor,
+      zIndex: options.zIndex ?? 500,
+    },
+    children: [
+      {
+        type: 'View',
+        testID: 'ios-tab-bar-divider',
+        style: {
+          width,
+          height: 0.5,
+          backgroundColor: '#C6C6C8',
+        },
+      },
+      {
+        type: 'View',
+        testID: 'ios-tab-bar-items',
+        style: {
+          flexDirection: 'row',
+          width,
+          height: 49,
+          alignItems: 'center',
+          justifyContent: 'space-around',
+        },
+        children: tabs.map((tab): SceneNodeInput => {
+          const isActive = tab.id === options.activeTabId;
+          const color = isActive ? tintColor : inactiveColor;
+          const iconPath =
+            resolveSFSymbolPath(tab.systemImage) ?? SF_SYMBOLS['square.grid.2x2.fill'];
+          return {
+            type: 'Button',
+            testID: `tab-item-${tab.id}`,
+            accessibilityRole: 'tab',
+            accessibilityLabel: tab.title,
+            onPress: tab.onPress,
+            style: {
+              width: itemWidth,
+              height: 49,
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              paddingTop: 5,
+              gap: 3,
+            },
+            children: [
+              {
+                type: 'View',
+                testID: `tab-icon-${tab.id}`,
+                svgPath: iconPath,
+                style: {
+                  width: 22,
+                  height: 22,
+                  color,
+                },
+              },
+              {
+                type: 'Text',
+                testID: `tab-label-${tab.id}`,
+                text: tab.title,
+                style: {
+                  width: itemWidth - 8,
+                  height: 13,
+                  fontFamily: 'SF Pro Text',
+                  fontSize: 10,
+                  fontWeight: isActive ? '600' : '500',
+                  color,
+                  textAlign: 'center',
+                },
+              },
+            ],
+          };
+        }),
+      },
+      {
+        type: 'View',
+        testID: 'ios-home-indicator-area',
+        style: {
+          width,
+          height: 33.5,
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          paddingBottom: 8,
+        },
+        children: [
+          {
+            type: 'View',
+            testID: 'ios-home-indicator',
+            style: {
+              width: 134,
+              height: 5,
+              borderRadius: 2.5,
+              backgroundColor: '#000000',
+            },
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export interface IOSBackdropOptions {
+  width?: number;
+  height?: number;
+  color?: string;
+  zIndex?: number;
+  testID?: string;
+  onPress?: () => void;
+}
+
+/**
+ * Full-viewport dimming scrim that strictly traps hit-tests behind modals, sheets, and alerts.
+ */
+export function buildIOSBackdrop(options: IOSBackdropOptions = {}): SceneNodeInput {
+  return {
+    type: 'View',
+    testID: options.testID ?? 'ios-overlay-backdrop',
+    trapsHitTest: true,
+    overlayRole: 'backdrop',
+    onPress: options.onPress,
+    style: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width: options.width ?? 402,
+      height: options.height ?? 874,
+      backgroundColor: options.color ?? 'rgba(0, 0, 0, 0.42)',
+      zIndex: options.zIndex ?? 1000,
+    },
+    children: [],
+  };
+}
+
+export interface IOSSheetCardOptions {
+  width?: number;
+  height?: number;
+  sheetHeight?: number;
+  title?: string;
+  children: SceneNodeInput[];
+  onDismiss?: () => void;
+  zIndex?: number;
+  testID?: string;
+}
+
+/**
+ * Builds an iOS continuous-squircle sheet presentation card with grabber handle and backdrop scrim.
+ */
+export function buildIOSSheetCard(options: IOSSheetCardOptions): SceneNodeInput {
+  const width = options.width ?? 402;
+  const height = options.height ?? 874;
+  const sheetHeight = options.sheetHeight ?? Math.round(height * 0.56);
+  const zIndex = options.zIndex ?? 1050;
+
+  const headerChildren: SceneNodeInput[] = [
+    {
+      type: 'View',
+      testID: 'ios-sheet-grabber-row',
+      style: {
+        width,
+        height: 22,
+        alignItems: 'center',
+        justifyContent: 'center',
+        paddingTop: 6,
+      },
+      children: [
+        {
+          type: 'View',
+          testID: 'ios-sheet-grabber',
+          style: {
+            width: 36,
+            height: 5,
+            borderRadius: 2.5,
+            backgroundColor: '#C7C7CC',
+          },
+        },
+      ],
+    },
+  ];
+
+  if (options.title) {
+    headerChildren.push({
+      type: 'View',
+      testID: 'ios-sheet-header',
+      style: {
+        width,
+        height: 44,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        paddingHorizontal: 20,
+      },
+      children: [
+        {
+          type: 'View',
+          style: { width: 30, height: 30 },
+        },
+        {
+          type: 'Text',
+          testID: 'ios-sheet-header-title',
+          text: options.title,
+          style: {
+            width: Math.max(120, width - 120),
+            height: 22,
+            fontFamily: 'SF Pro',
+            fontSize: 17,
+            fontWeight: '600',
+            color: '#1C1C1E',
+            textAlign: 'center',
+          },
+        },
+        {
+          type: 'Button',
+          testID: 'ios-sheet-close-button',
+          accessibilityRole: 'button',
+          accessibilityLabel: 'Close',
+          onPress: options.onDismiss,
+          style: {
+            width: 30,
+            height: 30,
+            borderRadius: 15,
+            backgroundColor: '#E5E5EA',
+            alignItems: 'center',
+            justifyContent: 'center',
+          },
+          children: [
+            {
+              type: 'View',
+              svgPath: SF_SYMBOLS.xmark,
+              style: {
+                width: 12,
+                height: 12,
+                color: '#3C3C43',
+              },
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  return {
+    type: 'View',
+    testID: options.testID ?? 'ios-sheet-overlay',
+    trapsHitTest: true,
+    overlayRole: 'sheet',
+    style: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width,
+      height,
+      zIndex,
+    },
+    children: [
+      buildIOSBackdrop({
+        width,
+        height,
+        zIndex: zIndex,
+        onPress: options.onDismiss,
+      }),
+      {
+        type: 'View',
+        testID: 'ios-sheet-card',
+        trapsHitTest: true,
+        overlayRole: 'sheet',
+        style: {
+          position: 'absolute',
+          left: 0,
+          bottom: 0,
+          width,
+          height: sheetHeight,
+          backgroundColor: '#FFFFFF',
+          borderRadius: 28,
+          cornerCurve: 'continuous',
+          shadowColor: 'rgba(0, 0, 0, 0.22)',
+          shadowRadius: 24,
+          shadowOffsetX: 0,
+          shadowOffsetY: -6,
+          overflow: 'hidden',
+          flexDirection: 'column',
+          zIndex: zIndex + 1,
+        },
+        children: [
+          ...headerChildren,
+          {
+            type: 'View',
+            testID: 'ios-sheet-body',
+            style: {
+              flex: 1,
+              width,
+              flexDirection: 'column',
+            },
+            children: options.children,
+          },
+          {
+            type: 'View',
+            style: {
+              width,
+              height: 24,
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+              paddingBottom: 8,
+            },
+            children: [
+              {
+                type: 'View',
+                style: {
+                  width: 134,
+                  height: 5,
+                  borderRadius: 2.5,
+                  backgroundColor: '#000000',
+                },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export interface IOSAlertButtonSpec {
+  text: string;
+  style?: 'default' | 'cancel' | 'destructive';
+  onPress?: () => void;
+}
+
+export interface IOSAlertDialogOptions {
+  title: string;
+  message?: string;
+  buttons?: IOSAlertButtonSpec[];
+  width?: number;
+  height?: number;
+  onDismiss?: () => void;
+  zIndex?: number;
+  testID?: string;
+}
+
+/**
+ * Builds an authentic iOS continuous-squircle alert dialog with backdrop dimming
+ * and strict hit-test trapping. Defaults to a single "OK" button if 0 buttons are passed.
+ */
+export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeInput {
+  const viewportWidth = options.width ?? 402;
+  const viewportHeight = options.height ?? 874;
+  const zIndex = options.zIndex ?? 1100;
+  const cardWidth = 270;
+
+  const normalizedButtons: IOSAlertButtonSpec[] =
+    options.buttons && options.buttons.length > 0
+      ? options.buttons
+      : [{ text: 'OK', style: 'default' }];
+
+  const makeButtonNode = (btn: IOSAlertButtonSpec, idx: number, btnWidth: number): SceneNodeInput => {
+    const color = btn.style === 'destructive' ? '#FF3B30' : '#007AFF';
+    const fontWeight = btn.style === 'cancel' ? '600' : '400';
+    return {
+      type: 'Button',
+      testID: `ios-alert-btn-${idx}`,
+      accessibilityRole: 'button',
+      accessibilityLabel: btn.text,
+      onPress: () => {
+        btn.onPress?.();
+        options.onDismiss?.();
+      },
+      style: {
+        width: btnWidth,
+        height: 44,
+        alignItems: 'center',
+        justifyContent: 'center',
+      },
+      children: [
+        {
+          type: 'Text',
+          testID: `ios-alert-btn-label-${idx}`,
+          text: btn.text,
+          style: {
+            width: btnWidth - 12,
+            height: 22,
+            fontFamily: 'SF Pro',
+            fontSize: 17,
+            fontWeight,
+            color,
+            textAlign: 'center',
+          },
+        },
+      ],
+    };
+  };
+
+  let buttonArea: SceneNodeInput;
+  if (normalizedButtons.length === 2) {
+    const halfW = (cardWidth - 0.5) / 2;
+    buttonArea = {
+      type: 'View',
+      testID: 'ios-alert-actions-row',
+      style: {
+        width: cardWidth,
+        height: 44,
+        flexDirection: 'row',
+        alignItems: 'center',
+      },
+      children: [
+        makeButtonNode(normalizedButtons[0]!, 0, halfW),
+        {
+          type: 'View',
+          style: {
+            width: 0.5,
+            height: 44,
+            backgroundColor: '#C6C6C8',
+          },
+        },
+        makeButtonNode(normalizedButtons[1]!, 1, halfW),
+      ],
+    };
+  } else {
+    const stacked: SceneNodeInput[] = [];
+    normalizedButtons.forEach((btn, idx) => {
+      if (idx > 0) {
+        stacked.push({
+          type: 'View',
+          style: {
+            width: cardWidth,
+            height: 0.5,
+            backgroundColor: '#C6C6C8',
+          },
+        });
+      }
+      stacked.push(makeButtonNode(btn, idx, cardWidth));
+    });
+    buttonArea = {
+      type: 'View',
+      testID: 'ios-alert-actions-col',
+      style: {
+        width: cardWidth,
+        flexDirection: 'column',
+      },
+      children: stacked,
+    };
+  }
+
+  const headerChildren: SceneNodeInput[] = [
+    {
+      type: 'Text',
+      testID: 'ios-alert-title',
+      text: options.title,
+      style: {
+        width: cardWidth - 32,
+        fontFamily: 'SF Pro',
+        fontSize: 17,
+        fontWeight: '600',
+        lineHeight: 22,
+        color: '#000000',
+        textAlign: 'center',
+      },
+    },
+  ];
+
+  if (options.message && options.message.length > 0) {
+    headerChildren.push({
+      type: 'Text',
+      testID: 'ios-alert-message',
+      text: options.message,
+      style: {
+        width: cardWidth - 32,
+        fontFamily: 'SF Pro Text',
+        fontSize: 13,
+        fontWeight: '400',
+        lineHeight: 18,
+        color: '#1C1C1E',
+        textAlign: 'center',
+      },
+    });
+  }
+
+  return {
+    type: 'View',
+    testID: options.testID ?? 'ios-alert-overlay',
+    trapsHitTest: true,
+    overlayRole: 'alert',
+    style: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width: viewportWidth,
+      height: viewportHeight,
+      alignItems: 'center',
+      justifyContent: 'center',
+      zIndex,
+    },
+    children: [
+      buildIOSBackdrop({
+        width: viewportWidth,
+        height: viewportHeight,
+        color: 'rgba(0, 0, 0, 0.42)',
+        zIndex,
+      }),
+      {
+        type: 'View',
+        testID: 'ios-alert-card',
+        trapsHitTest: true,
+        overlayRole: 'alert',
+        style: {
+          width: cardWidth,
+          borderRadius: 14,
+          cornerCurve: 'continuous',
+          backgroundColor: '#F9F9FB',
+          shadowColor: 'rgba(0, 0, 0, 0.24)',
+          shadowRadius: 24,
+          shadowOffsetX: 0,
+          shadowOffsetY: 10,
+          overflow: 'hidden',
+          flexDirection: 'column',
+          zIndex: zIndex + 1,
+        },
+        children: [
+          {
+            type: 'View',
+            testID: 'ios-alert-header',
+            style: {
+              width: cardWidth,
+              paddingTop: 20,
+              paddingBottom: 18,
+              paddingHorizontal: 16,
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 6,
+            },
+            children: headerChildren,
+          },
+          {
+            type: 'View',
+            style: {
+              width: cardWidth,
+              height: 0.5,
+              backgroundColor: '#C6C6C8',
+            },
+          },
+          buttonArea,
+        ],
+      },
+    ],
+  };
+}
+

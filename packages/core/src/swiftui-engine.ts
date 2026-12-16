@@ -9,7 +9,17 @@
  */
 
 import type { SceneNodeInput } from './scene.ts';
-import { buildIOSStatusBar, resolveSFSymbolPath, SF_SYMBOLS } from './ios-chrome.ts';
+import {
+  buildIOSAlertDialog,
+  buildIOSSheetCard,
+  buildIOSStatusBar,
+  buildIOSTabBar,
+  IOS_TAB_BAR_HEIGHT,
+  resolveSFSymbolPath,
+  SF_SYMBOLS,
+  type IOSAlertButtonSpec,
+  type IOSTabBarItem,
+} from './ios-chrome.ts';
 
 export interface SwiftUISceneStyle {
   width?: number;
@@ -149,9 +159,16 @@ function unwrapRootContent(node: SwiftUISceneNode): {
     (navContainer?.meta?.navigationBarTitleDisplayMode as string | undefined) ??
     (current.meta?.navigationBarTitleDisplayMode as string | undefined);
   const activeScreen = navContainer?.meta?.activeScreen as string | undefined;
+  const navDepth =
+    typeof navContainer?.meta?.depth === 'number'
+      ? navContainer.meta.depth
+      : Array.isArray(navContainer?.meta?.path)
+        ? Math.max(0, navContainer.meta.path.length - 1)
+        : 0;
   const isInlineNav =
     displayMode === 'inline' ||
     activeScreen === 'detail' ||
+    navDepth > 0 ||
     (navContainer !== null && current.type === 'ScrollView');
 
   return { navContainer, content: current, navTitle, isInlineNav };
@@ -1048,6 +1065,107 @@ function lowerScrollView(
   });
 }
 
+interface SwiftUIOverlaySpec {
+  sheets: Array<{ title?: string; content: SwiftUISceneNode }>;
+  alerts: Array<{ title: string; message?: string; buttons?: IOSAlertButtonSpec[] }>;
+}
+
+function collectSwiftUIOverlays(
+  node: SwiftUISceneNode | undefined,
+  out: SwiftUIOverlaySpec = { sheets: [], alerts: [] }
+): SwiftUIOverlaySpec {
+  if (!node) return out;
+  const sheetMeta = node.meta?.sheet as
+    | { isPresented?: boolean; title?: string; content?: SwiftUISceneNode }
+    | undefined;
+  if (sheetMeta?.isPresented && sheetMeta.content) {
+    out.sheets.push({ title: sheetMeta.title, content: sheetMeta.content });
+  }
+  const alertMeta = node.meta?.alert as
+    | { isPresented?: boolean; title?: string; message?: string; buttons?: IOSAlertButtonSpec[] }
+    | undefined;
+  if (alertMeta?.isPresented && alertMeta.title) {
+    out.alerts.push({
+      title: alertMeta.title,
+      message: alertMeta.message,
+      buttons: alertMeta.buttons,
+    });
+  }
+  for (const child of node.children ?? []) {
+    collectSwiftUIOverlays(child, out);
+  }
+  return out;
+}
+
+function appendSwiftUIOverlays(
+  rootScene: SceneNodeInput,
+  sourceNode: SwiftUISceneNode,
+  width: number,
+  height: number,
+  options: SwiftUILowerOptions
+): SceneNodeInput {
+  const overlays = collectSwiftUIOverlays(sourceNode);
+  if (overlays.sheets.length === 0 && overlays.alerts.length === 0) {
+    return rootScene;
+  }
+
+  const extraChildren: SceneNodeInput[] = [];
+  overlays.sheets.forEach((sheet, idx) => {
+    const bodyNode = lowerGenericSwiftUINode(sheet.content, width - 40, 0, options);
+    extraChildren.push(
+      buildIOSSheetCard({
+        width,
+        height,
+        title: sheet.title,
+        zIndex: 1050 + idx * 10,
+        children: [
+          {
+            type: 'View',
+            style: {
+              width,
+              paddingHorizontal: 20,
+              paddingTop: 12,
+              flexDirection: 'column',
+            },
+            children: [bodyNode],
+          },
+        ],
+      })
+    );
+  });
+
+  overlays.alerts.forEach((alert, idx) => {
+    extraChildren.push(
+      buildIOSAlertDialog({
+        title: alert.title,
+        message: alert.message,
+        buttons: alert.buttons,
+        width,
+        height,
+        zIndex: 1100 + idx * 10,
+      })
+    );
+  });
+
+  return {
+    ...rootScene,
+    children: [...(rootScene.children ?? []), ...extraChildren],
+  };
+}
+
+function findTabViewRoot(node: SwiftUISceneNode | undefined): SwiftUISceneNode | null {
+  if (!node) return null;
+  let current = node;
+  while (
+    (current.type === 'WindowGroup' || current.type === 'App' || current.type === 'Group') &&
+    current.children &&
+    current.children.length === 1
+  ) {
+    current = current.children[0]!;
+  }
+  return current.type === 'TabView' ? current : null;
+}
+
 /**
  * Entry point: lowers ANY `SwiftUIScenePayload` into a complete iOS 27.2
  * OpenPeach `SceneNodeInput` ready for `computeLayout` + `renderSceneWithSkia`.
@@ -1058,6 +1176,63 @@ export function lowerSwiftUIScene(
 ): SceneNodeInput {
   const width = options.width ?? 402;
   const height = options.height ?? 874;
+
+  // Handle TabView root (supports nested NavigationStack per tab + iOS bottom tab bar)
+  const tabViewNode = findTabViewRoot(payload.root);
+  if (tabViewNode && (tabViewNode.children?.length ?? 0) > 0) {
+    const tabChildren = tabViewNode.children!;
+    const selectedIndexMeta =
+      typeof tabViewNode.meta?.selectedIndex === 'number'
+        ? tabViewNode.meta.selectedIndex
+        : tabChildren.findIndex((c) => c.meta?.selected === true);
+    const activeIdx =
+      selectedIndexMeta >= 0 && selectedIndexMeta < tabChildren.length ? selectedIndexMeta : 0;
+    const activeChild = tabChildren[activeIdx]!;
+
+    const tabItems: IOSTabBarItem[] = tabChildren.map((tab, idx) => {
+      const id =
+        typeof tab.meta?.tabId === 'string' && tab.meta.tabId.length > 0
+          ? tab.meta.tabId
+          : `tab-${idx}`;
+      const title =
+        typeof tab.meta?.tabTitle === 'string' && tab.meta.tabTitle.length > 0
+          ? tab.meta.tabTitle
+          : tab.navigationTitle ?? `Tab ${idx + 1}`;
+      const systemImage =
+        typeof tab.meta?.tabSystemImage === 'string' ? tab.meta.tabSystemImage : undefined;
+      return { id, title, systemImage };
+    });
+
+    const activeTabId = tabItems[activeIdx]!.id;
+    const contentHeight = Math.max(200, height - IOS_TAB_BAR_HEIGHT);
+    const activeScene = lowerSwiftUIScene(
+      { ...payload, root: activeChild },
+      { ...options, width, height: contentHeight }
+    );
+
+    const tabRoot: SceneNodeInput = {
+      type: 'View',
+      testID: 'swiftui-tabview-root',
+      style: {
+        flexDirection: 'column',
+        width,
+        height,
+        backgroundColor: activeScene.style?.backgroundColor ?? '#FFFFFF',
+        overflow: 'hidden',
+      },
+      children: [
+        activeScene,
+        buildIOSTabBar({
+          width,
+          tabs: tabItems,
+          activeTabId,
+        }),
+      ],
+    };
+
+    return appendSwiftUIOverlays(tabRoot, payload.root, width, height, options);
+  }
+
   const { content, navTitle, isInlineNav } = unwrapRootContent(payload.root);
 
   const statusBar = buildIOSStatusBar({
@@ -1066,7 +1241,7 @@ export function lowerSwiftUIScene(
   });
 
   if (content.type === 'List') {
-    return {
+    const listRoot: SceneNodeInput = {
       type: 'View',
       testID: 'landmarks-root',
       style: {
@@ -1082,6 +1257,7 @@ export function lowerSwiftUIScene(
         lowerListNode(content, width, options),
       ],
     };
+    return appendSwiftUIOverlays(listRoot, payload.root, width, height, options);
   }
 
   if (content.type === 'ScrollView') {
@@ -1094,7 +1270,7 @@ export function lowerSwiftUIScene(
     }
     children.push(...scrollItems);
 
-    return {
+    const detailRoot: SceneNodeInput = {
       type: 'View',
       testID: 'landmarks-detail-root',
       scrollOffset: options.scrollOffset ?? 0,
@@ -1107,6 +1283,7 @@ export function lowerSwiftUIScene(
       },
       children,
     };
+    return appendSwiftUIOverlays(detailRoot, payload.root, width, height, options);
   }
 
   // Generic VStack / HStack / ZStack / custom root view
@@ -1118,7 +1295,7 @@ export function lowerSwiftUIScene(
   }
   children.push(lowerGenericSwiftUINode(content, width, 0, options));
 
-  return {
+  const genericRoot: SceneNodeInput = {
     type: 'View',
     testID: 'swiftui-app-root',
     style: {
@@ -1130,4 +1307,5 @@ export function lowerSwiftUIScene(
     },
     children,
   };
+  return appendSwiftUIOverlays(genericRoot, payload.root, width, height, options);
 }

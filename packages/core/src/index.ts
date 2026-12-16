@@ -56,8 +56,39 @@ export type {
   SkiaRenderResult,
 } from './skia-renderer.ts';
 
-export { SF_SYMBOLS, resolveSFSymbolPath, buildIOSStatusBar } from './ios-chrome.ts';
-export type { IOSStatusBarOptions } from './ios-chrome.ts';
+export {
+  SF_SYMBOLS,
+  resolveSFSymbolPath,
+  buildIOSStatusBar,
+  IOS_TAB_BAR_HEIGHT,
+  buildIOSTabBar,
+  buildIOSBackdrop,
+  buildIOSSheetCard,
+  buildIOSAlertDialog,
+} from './ios-chrome.ts';
+export type {
+  IOSStatusBarOptions,
+  IOSTabBarItem,
+  IOSTabBarOptions,
+  IOSBackdropOptions,
+  IOSSheetCardOptions,
+  IOSAlertButtonSpec,
+  IOSAlertDialogOptions,
+} from './ios-chrome.ts';
+
+export {
+  OverlayStack,
+  composeSceneWithOverlays,
+  NavigationStackController,
+  TabViewController,
+} from './overlay-stack.ts';
+export type {
+  OverlayKind,
+  OverlayEntry,
+  ComposeOverlaysOptions,
+  NavigationRoute,
+  TabDefinition,
+} from './overlay-stack.ts';
 
 export {
   latLonToTileXY,
