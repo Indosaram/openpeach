@@ -5,6 +5,27 @@
  * (computeLayout, hitTest, findByTestId, buildAccessibilityTree, stepSpring).
  */
 
+import React from 'react';
+
+/**
+ * Returns true when invoked inside an active React Fiber render pass
+ * (`react-reconciler`), false when called directly as a legacy SceneNode builder.
+ */
+function isInsideReactRender(): boolean {
+  const internals = (
+    React as unknown as {
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: {
+        H?: { useState?: (...args: unknown[]) => unknown } | null;
+      };
+    }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const dispatcher = internals?.H;
+  if (!dispatcher || typeof dispatcher.useState !== 'function') {
+    return false;
+  }
+  return dispatcher.useState.name !== 'throwInvalidHookError';
+}
+
 export interface SceneStyle {
   flexDirection?: 'row' | 'column';
   flex?: number;
@@ -160,6 +181,9 @@ export interface ViewProps {
 }
 
 export function View(props: ViewProps = {}, ...children: SceneChild[]): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement('View', props as Record<string, unknown>) as unknown as SceneNode;
+  }
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;
   return {
@@ -189,6 +213,12 @@ export function Text(
   propsOrContent: TextProps | string | number = '',
   ...rest: Array<string | number | TextProps | undefined>
 ): SceneNode {
+  if (isInsideReactRender()) {
+    if (typeof propsOrContent === 'object' && propsOrContent !== null) {
+      return React.createElement('Text', propsOrContent as Record<string, unknown>) as unknown as SceneNode;
+    }
+    return React.createElement('Text', null, propsOrContent) as unknown as SceneNode;
+  }
   if (typeof propsOrContent === 'string' || typeof propsOrContent === 'number') {
     const maybeProps =
       rest.length === 1 && typeof rest[0] === 'object' && rest[0] !== null
@@ -254,6 +284,12 @@ export function TouchableOpacity(
   props: TouchableOpacityProps = {},
   ...children: SceneChild[]
 ): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement(
+      'TouchableOpacity',
+      props as Record<string, unknown>
+    ) as unknown as SceneNode;
+  }
   const baseStyle = resolveStyle(props.style);
   const activeOpacity = props.activeOpacity ?? 0.2;
   const computedOpacity = props.disabled
@@ -301,6 +337,14 @@ export function Pressable(
   props: PressableProps = {},
   ...extraChildren: SceneChild[]
 ): SceneNode {
+  if (isInsideReactRender()) {
+    const state: PressableState = { pressed: Boolean(props.pressed) && !props.disabled };
+    const resolvedProps: Record<string, unknown> = { ...props };
+    if (typeof props.children === 'function') {
+      resolvedProps.children = props.children(state);
+    }
+    return React.createElement('Pressable', resolvedProps) as unknown as SceneNode;
+  }
   const state: PressableState = { pressed: Boolean(props.pressed) && !props.disabled };
   const rawStyle = typeof props.style === 'function' ? props.style(state) : props.style;
   const resolvedStyle = resolveStyle(rawStyle);
@@ -338,9 +382,11 @@ export interface TextInputProps {
 }
 
 export function TextInput(props: TextInputProps = {}): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement('TextInput', props as Record<string, unknown>) as unknown as SceneNode;
+  }
   const rawVal = props.value ?? props.defaultValue ?? '';
-  const value =
-    rawVal === 0 || rawVal === '' ? '' : String(rawVal);
+  const value = rawVal === '' ? '' : String(rawVal);
   const resolved = resolveStyle(props.style);
   const showingPlaceholder = value.length === 0 && Boolean(props.placeholder);
   const baseDefaults: SceneStyle =
@@ -400,6 +446,12 @@ export function ScrollView(
   props: ScrollViewProps = {},
   ...children: SceneChild[]
 ): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement(
+      'ScrollView',
+      props as Record<string, unknown>
+    ) as unknown as SceneNode;
+  }
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;
   const resolvedStyle = resolveStyle(props.style);
@@ -427,6 +479,12 @@ export function SafeAreaView(
   props: ViewProps = {},
   ...children: SceneChild[]
 ): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement(
+      'SafeAreaView',
+      props as Record<string, unknown>
+    ) as unknown as SceneNode;
+  }
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;
   return {
@@ -445,6 +503,9 @@ export function SafeAreaView(
 }
 
 export function StatusBar(_props: Record<string, unknown> = {}): SceneNode[] {
+  if (isInsideReactRender()) {
+    return null as unknown as SceneNode[];
+  }
   return [];
 }
 
@@ -467,6 +528,9 @@ export interface ImageProps {
 }
 
 export function Image(props: ImageProps = {}): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement('Image', props as Record<string, unknown>) as unknown as SceneNode;
+  }
   const src = props.source;
   const imagePath =
     typeof src === 'string'
@@ -534,7 +598,69 @@ function resolveOptionalComponent(
   return typeof comp === 'function' ? comp() : comp;
 }
 
+function resolveOptionalReactComponent(
+  comp?: SceneNode | (() => SceneNode | null) | React.ReactNode | React.ComponentType | null,
+  key?: string
+): React.ReactNode {
+  if (!comp) return null;
+  if (typeof comp === 'function') {
+    return React.createElement(comp as React.ComponentType, key ? { key } : null);
+  }
+  if (React.isValidElement(comp) && key && comp.key == null) {
+    return React.cloneElement(comp, { key });
+  }
+  return comp as React.ReactNode;
+}
+
 export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
+  if (isInsideReactRender()) {
+    const reactChildren: React.ReactNode[] = [];
+
+    const header = resolveOptionalReactComponent(props.ListHeaderComponent, '__header__');
+    if (header) reactChildren.push(header);
+
+    const data = props.data ?? [];
+    if (data.length === 0) {
+      const empty = resolveOptionalReactComponent(props.ListEmptyComponent, '__empty__');
+      if (empty) reactChildren.push(empty);
+    } else {
+      data.forEach((item, index) => {
+        const rendered = props.renderItem({ item, index }) as unknown as React.ReactNode;
+        const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
+        if (React.isValidElement(rendered)) {
+          reactChildren.push(
+            rendered.key != null ? rendered : React.cloneElement(rendered, { key })
+          );
+        } else {
+          reactChildren.push(React.createElement(React.Fragment, { key }, rendered));
+        }
+        if (props.ItemSeparatorComponent && index < data.length - 1) {
+          reactChildren.push(
+            React.createElement(props.ItemSeparatorComponent as unknown as React.ComponentType, {
+              key: `__sep_${key}`,
+            })
+          );
+        }
+      });
+    }
+
+    const footer = resolveOptionalReactComponent(props.ListFooterComponent, '__footer__');
+    if (footer) reactChildren.push(footer);
+
+    return React.createElement(
+      'ScrollView',
+      {
+        testID: props.testID,
+        horizontal: props.horizontal,
+        scrollOffset: props.scrollOffset ?? 0,
+        accessibilityRole: 'list',
+        style: props.style,
+        contentContainerStyle: props.contentContainerStyle,
+      },
+      ...reactChildren
+    ) as unknown as SceneNode;
+  }
+
   const children: SceneNode[] = [];
 
   const header = resolveOptionalComponent(props.ListHeaderComponent);
@@ -1058,6 +1184,22 @@ export {
   type RunReactNativeAppOptions,
   type RunReactNativeAppResult,
 } from './rn-runner.ts';
+
+export {
+  openPeachReconciler,
+  flushSync,
+  createOpenPeachRoot,
+  renderRoot,
+  renderToSceneTree,
+  resolveContainerSceneTree,
+  type OpenPeachHostType,
+  type OpenPeachHostProps,
+  type OpenPeachHostContext,
+  type OpenPeachErrorRecord,
+  type OpenPeachContainer,
+  type CreateOpenPeachRootOptions,
+  type OpenPeachRoot,
+} from './reconciler.ts';
 
 export {
   SIMCTL_LOCK_PATH,

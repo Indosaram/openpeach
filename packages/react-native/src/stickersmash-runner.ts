@@ -368,9 +368,19 @@ function createStickerSmashMetroPlugin(
     name: 'openpeach-stickersmash-metro',
     setup(build) {
       // 1. React + JSX runtime (with lightweight hook shims for static/initial render)
-      build.onResolve({ filter: /^react(\/jsx-(dev-)?runtime)?$/ }, (args) => ({
-        path: args.path,
-        namespace: 'openpeach-react-shim',
+      build.onResolve({ filter: /^react(\/jsx-(dev-)?runtime)?$/ }, (args) => {
+        if (args.importer === OPENPEACH_RN_RUNTIME_PATH) {
+          return { path: 'react-for-rn', namespace: 'openpeach-react-for-rn' };
+        }
+        return {
+          path: args.path,
+          namespace: 'openpeach-react-shim',
+        };
+      });
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-react-for-rn' }, () => ({
+        contents: `export default {};`,
+        loader: 'js',
       }));
 
       build.onLoad({ filter: /.*/, namespace: 'openpeach-react-shim' }, () => ({
@@ -400,9 +410,9 @@ function createStickerSmashMetroPlugin(
         path: OPENPEACH_RN_RUNTIME_PATH,
       }));
 
-      // Exclude host-side runner/oracle/compiler re-exports inside index.ts when bundling mobile app
+      // Exclude host-side runner/oracle/compiler/reconciler re-exports inside index.ts when bundling mobile app
       build.onResolve(
-        { filter: /^\.\/(rn-runner|bundler|native-module-compiler|stickersmash-runner)\.ts$/ },
+        { filter: /^\.\/(rn-runner|bundler|native-module-compiler|reconciler|stickersmash-runner)\.ts$/ },
         (args) => {
           if (args.importer === OPENPEACH_RN_RUNTIME_PATH) {
             return { path: args.path, namespace: 'openpeach-host-only' };
@@ -420,6 +430,12 @@ function createStickerSmashMetroPlugin(
           export const bundleReactNativeApp = undefined;
           export const applyReactNativeFlexLayout = undefined;
           export const runReactNativeApp = undefined;
+          export const openPeachReconciler = undefined;
+          export const flushSync = undefined;
+          export const createOpenPeachRoot = undefined;
+          export const renderRoot = undefined;
+          export const renderToSceneTree = undefined;
+          export const resolveContainerSceneTree = undefined;
           export const SIMCTL_LOCK_PATH = undefined;
           export const DEFAULT_SIM_UDID = undefined;
           export const DEFAULT_EVIDENCE_DIR = undefined;

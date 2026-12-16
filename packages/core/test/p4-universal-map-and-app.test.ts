@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
+import React from 'react';
 import {
   computeWebMercatorZoom,
   latLonToTileXY,
   renderTileMapWithSkia,
 } from '../src/map-renderer.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
+import { flushSync, renderRoot } from '../../react-native/src/reconciler.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EVIDENCE_DIR = path.join(
@@ -170,46 +172,51 @@ describe('P4: Universal Tile-Based MapView & New Unmodified External App General
       expect(uniqueRows.size).toBe(3);
       expect(uniqueCols.size).toBe(3);
 
-      // 3. Verify real React useState interactivity on the unmodified bundled App:
+      // 3. Verify real React useState interactivity via react + react-reconciler on the unmodified bundled App:
       // Enter "1000" into TextInput -> press DOLLAR button -> re-render -> Result === "14.00"
-      const mod = await result.bundle.loadModule<{ default: () => any }>();
-      const rnRuntime = await import('../../react-native/src/index.ts');
-      rnRuntime.resetHooks();
-      const tree1 = mod.default();
-      const findNode = (n: any, pred: (x: any) => boolean): any => {
-        if (!n) return null;
-        if (Array.isArray(n)) {
-          for (const item of n) {
-            const hit = findNode(item, pred);
+      const mod = await result.bundle.loadModule<{ default: React.ComponentType }>();
+      const root = renderRoot(React.createElement(mod.default));
+      try {
+        const findNode = (n: any, pred: (x: any) => boolean): any => {
+          if (!n) return null;
+          if (Array.isArray(n)) {
+            for (const item of n) {
+              const hit = findNode(item, pred);
+              if (hit) return hit;
+            }
+            return null;
+          }
+          if (pred(n)) return n;
+          for (const c of n.children ?? []) {
+            const hit = findNode(c, pred);
             if (hit) return hit;
           }
           return null;
-        }
-        if (pred(n)) return n;
-        for (const c of n.children ?? []) {
-          const hit = findNode(c, pred);
-          if (hit) return hit;
-        }
-        return null;
-      };
-      const inputNode = findNode(tree1, (x) => x.type === 'TextInput');
-      expect(inputNode).not.toBeNull();
-      inputNode.onChangeText('1000');
+        };
+        const tree1 = root.getSceneTree();
+        const inputNode = findNode(tree1, (x) => x.type === 'TextInput');
+        expect(inputNode).not.toBeNull();
+        flushSync(() => {
+          inputNode.onChangeText('1000');
+        });
 
-      rnRuntime.beginHookRender();
-      const tree2 = mod.default();
-      const dollarBtn = findNode(
-        tree2,
-        (x) => x.type === 'Button' && x.children?.[0]?.text === 'DOLLAR'
-      );
-      expect(dollarBtn).not.toBeNull();
-      dollarBtn.onPress();
+        const tree2 = root.getSceneTree();
+        const dollarBtn = findNode(
+          tree2,
+          (x) => x.type === 'Button' && x.children?.[0]?.text === 'DOLLAR'
+        );
+        expect(dollarBtn).not.toBeNull();
+        flushSync(() => {
+          dollarBtn.onPress();
+        });
 
-      rnRuntime.beginHookRender();
-      const tree3 = mod.default();
-      const resultText = findNode(tree3, (x) => x.type === 'Text' && x.text === '14.00');
-      expect(resultText).not.toBeNull();
-      expect(resultText.text).toBe('14.00');
+        const tree3 = root.getSceneTree();
+        const resultText = findNode(tree3, (x) => x.type === 'Text' && x.text === '14.00');
+        expect(resultText).not.toBeNull();
+        expect(resultText.text).toBe('14.00');
+      } finally {
+        root.unmount();
+      }
     } finally {
       result.nativeModule.close();
     }

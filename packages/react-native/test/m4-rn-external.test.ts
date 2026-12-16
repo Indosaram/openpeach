@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import React from 'react';
 import { beforeEach, describe, expect, test } from 'bun:test';
 import {
   Fragment,
@@ -12,6 +13,7 @@ import {
   getNativeModuleRecord,
   jsx,
   jsxs,
+  renderRoot,
   resetNativeModules,
   runReactNativeApp,
 } from '../src/index.ts';
@@ -124,17 +126,23 @@ describe('M4: External Unmodified React Native / Expo App + Native Module Compil
     expect(bundle.bytes).toBeGreaterThan(200);
     expect(bundle.code).toContain('Universal React with Expo');
 
-    const mod = await bundle.loadModule<{ default: () => ReturnType<typeof View> }>();
+    const mod = await bundle.loadModule<{ default: React.ComponentType }>();
     expect(typeof mod.default).toBe('function');
 
-    const scene = mod.default();
-    expect(scene.type).toBe('View');
-    expect(scene.style.flex).toBe(1);
-    expect(scene.style.justifyContent).toBe('center');
-    expect(scene.style.alignItems).toBe('center');
-    expect(scene.children.length).toBe(1);
-    expect(scene.children[0]?.type).toBe('Text');
-    expect(scene.children[0]?.text).toBe('Universal React with Expo');
+    const root = renderRoot(React.createElement(mod.default));
+    try {
+      const scene = root.getSceneTree()!;
+      expect(scene).not.toBeNull();
+      expect(scene.type).toBe('View');
+      expect(scene.style.flex).toBe(1);
+      expect(scene.style.justifyContent).toBe('center');
+      expect(scene.style.alignItems).toBe('center');
+      expect(scene.children.length).toBe(1);
+      expect(scene.children[0]?.type).toBe('Text');
+      expect(scene.children[0]?.text).toBe('Universal React with Expo');
+    } finally {
+      root.unmount();
+    }
   });
 
   test('executes unmodified external blank App.js, renders via Skia at 1206x2622, and achieves <1.0% RGBA diff vs iOS 27.2 Simulator', async () => {
