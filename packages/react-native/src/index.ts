@@ -14,6 +14,12 @@ import {
 } from '../../core/src/ios-chrome.ts';
 import type { SceneNodeInput, VirtualizationMetadata } from '../../core/src/scene.ts';
 import { computeVirtualWindow } from '../../core/src/scroll-physics.ts';
+import {
+  clampDynamicTypeScale,
+  getThemeTokens,
+  type ColorScheme,
+  type ThemeEnvironment,
+} from '../../core/src/theme-tokens.ts';
 import { Linking } from './bridges/expo-core.ts';
 
 /**
@@ -1562,6 +1568,159 @@ export const PanResponder = {
   },
 };
 
+// ============================================================================
+// Appearance, useColorScheme() & Dynamic Type Scale Store
+// ============================================================================
+
+export type ColorSchemeName = ColorScheme;
+
+export interface AppearancePreferences {
+  colorScheme: ColorScheme;
+  dynamicTypeScale: number;
+}
+
+export type AppearanceChangeListener = (preferences: AppearancePreferences) => void;
+
+export interface AppearanceSubscription {
+  remove: () => void;
+}
+
+let activeColorScheme: ColorScheme = 'light';
+let activeDynamicTypeScale = 1.0;
+const appearanceListeners = new Set<AppearanceChangeListener>();
+
+function emitAppearanceChange(): void {
+  const snapshot: AppearancePreferences = {
+    colorScheme: activeColorScheme,
+    dynamicTypeScale: activeDynamicTypeScale,
+  };
+  for (const listener of Array.from(appearanceListeners)) {
+    try {
+      listener(snapshot);
+    } catch {
+      // Isolate listener errors so other subscribers still update
+    }
+  }
+}
+
+export function setColorScheme(scheme: ColorScheme | null | undefined): ColorScheme {
+  const next: ColorScheme = scheme === 'dark' ? 'dark' : 'light';
+  if (next !== activeColorScheme) {
+    activeColorScheme = next;
+    emitAppearanceChange();
+  }
+  return activeColorScheme;
+}
+
+export function setDynamicTypeScale(scale: number): number {
+  const next = clampDynamicTypeScale(scale);
+  if (next !== activeDynamicTypeScale) {
+    activeDynamicTypeScale = next;
+    emitAppearanceChange();
+  }
+  return activeDynamicTypeScale;
+}
+
+export function getDynamicTypeScale(): number {
+  return activeDynamicTypeScale;
+}
+
+export function getThemeEnvironment(): ThemeEnvironment {
+  return {
+    colorScheme: activeColorScheme,
+    dynamicTypeScale: activeDynamicTypeScale,
+  };
+}
+
+export const Appearance = {
+  getColorScheme(): ColorScheme {
+    return activeColorScheme;
+  },
+
+  setColorScheme(scheme: ColorScheme | null | undefined): ColorScheme {
+    return setColorScheme(scheme);
+  },
+
+  getDynamicTypeScale(): number {
+    return activeDynamicTypeScale;
+  },
+
+  setDynamicTypeScale(scale: number): number {
+    return setDynamicTypeScale(scale);
+  },
+
+  getThemeTokens() {
+    return getThemeTokens(activeColorScheme);
+  },
+
+  addChangeListener(listener: AppearanceChangeListener): AppearanceSubscription {
+    appearanceListeners.add(listener);
+    return {
+      remove() {
+        appearanceListeners.delete(listener);
+      },
+    };
+  },
+};
+
+function subscribeAppearance(onStoreChange: () => void): () => void {
+  const sub = Appearance.addChangeListener(() => {
+    onStoreChange();
+  });
+  return () => sub.remove();
+}
+
+/**
+ * Reactive React hook returning the current color scheme (`'light' | 'dark'`).
+ * Automatically re-renders components when `setColorScheme()` or `Appearance.setColorScheme()` is called.
+ */
+export function useColorScheme(): ColorScheme {
+  if (!isInsideReactRender()) {
+    return activeColorScheme;
+  }
+  if (typeof React.useSyncExternalStore === 'function') {
+    return React.useSyncExternalStore(
+      subscribeAppearance,
+      () => activeColorScheme,
+      () => activeColorScheme
+    );
+  }
+  const [scheme, setScheme] = React.useState<ColorScheme>(() => activeColorScheme);
+  React.useEffect(() => {
+    setScheme(activeColorScheme);
+    const sub = Appearance.addChangeListener((prefs) => {
+      setScheme(prefs.colorScheme);
+    });
+    return () => sub.remove();
+  }, []);
+  return scheme;
+}
+
+/**
+ * Reactive React hook returning the current clamped Dynamic Type scale factor (`[0.85, 1.5]`).
+ */
+export function useDynamicTypeScale(): number {
+  if (!isInsideReactRender()) {
+    return activeDynamicTypeScale;
+  }
+  if (typeof React.useSyncExternalStore === 'function') {
+    return React.useSyncExternalStore(
+      subscribeAppearance,
+      () => activeDynamicTypeScale,
+      () => activeDynamicTypeScale
+    );
+  }
+  const [scale, setScale] = React.useState<number>(() => activeDynamicTypeScale);
+  React.useEffect(() => {
+    setScale(activeDynamicTypeScale);
+    const sub = Appearance.addChangeListener((prefs) => {
+      setScale(prefs.dynamicTypeScale);
+    });
+    return () => sub.remove();
+  }, []);
+  return scale;
+}
+
 export default {
   Component,
   PureComponent,
@@ -1571,6 +1730,8 @@ export default {
   useMemo,
   useCallback,
   useEffect,
+  useColorScheme,
+  useDynamicTypeScale,
   createElement,
   jsx,
   jsxs,
@@ -1587,6 +1748,11 @@ export default {
   FlatList,
   Modal,
   Alert,
+  Appearance,
+  setColorScheme,
+  setDynamicTypeScale,
+  getDynamicTypeScale,
+  getThemeEnvironment,
   PanResponder,
   Linking,
   Platform,

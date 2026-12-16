@@ -58,6 +58,16 @@ import {
   type SwiftUIScenePayload,
 } from '../../core/src/swiftui-engine.ts';
 import {
+  clampDynamicTypeScale,
+  DARK_THEME_TOKENS,
+  getStatusBarStyleForColorScheme,
+  getThemeTokens,
+  LIGHT_THEME_TOKENS,
+  normalizeThemeEnvironment,
+  type ColorScheme,
+  type ThemeEnvironment,
+} from '../../core/src/theme-tokens.ts';
+import {
   createIndexedDBWasmByteCache,
   instantiateSwiftWasmLandmarks,
   loadSwiftWasmWithCache,
@@ -341,6 +351,8 @@ export async function createBrowserLandmarksRuntime(options?: {
   expectedEtag?: string | null;
   cache?: WasmByteCacheStore | null;
   revalidateEtag?: boolean;
+  colorScheme?: ColorScheme;
+  dynamicTypeScale?: number;
 }) {
   const bootStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -406,6 +418,10 @@ export async function createBrowserLandmarksRuntime(options?: {
   const instDurationMs = instEndMs - instStartMs;
 
   let frameNumber = 0;
+  let theme: ThemeEnvironment = normalizeThemeEnvironment({
+    colorScheme: options?.colorScheme,
+    dynamicTypeScale: options?.dynamicTypeScale,
+  });
   const scrollController = createBrowserScrollController({
     minScroll: 0,
     maxScroll: 480,
@@ -448,6 +464,8 @@ export async function createBrowserLandmarksRuntime(options?: {
     const lowered = lowerSwiftUIScene(payload, {
       width,
       height,
+      colorScheme: theme.colorScheme,
+      dynamicTypeScale: theme.dynamicTypeScale,
       resolveImage: (imageName: string) => {
         const dataUrl = imageCache.get(imageName);
         if (!dataUrl) return null;
@@ -473,7 +491,7 @@ export async function createBrowserLandmarksRuntime(options?: {
     }
 
     const hydrated = hydrateBrowserImages(lowered, imageCache);
-    const laidOut = computeLayout(hydrated, { x: 0, y: 0, width, height });
+    const laidOut = computeLayout(hydrated, { x: 0, y: 0, width, height }, { theme });
     lastLayoutTree = laidOut;
     const accessibilityTree = buildAccessibilityTree(laidOut);
     const sceneHash = hashString(
@@ -481,6 +499,8 @@ export async function createBrowserLandmarksRuntime(options?: {
         screen: payload.screen,
         fav: wasmHandle.isFavoritesOnly(),
         scrollY,
+        colorScheme: theme.colorScheme,
+        dynamicTypeScale: theme.dynamicTypeScale,
         a11yCount: accessibilityTree?.children?.length ?? 0,
       })
     );
@@ -504,6 +524,7 @@ export async function createBrowserLandmarksRuntime(options?: {
         currentScreenId: wasmHandle.currentScreenId(),
         visibleRowCount: countVisibleRows(laidOut),
         scrollY,
+        theme: { ...theme },
         bootTelemetry: { ...bootTelemetry },
         interactionLog: interactionLog.slice(-12),
       },
@@ -569,6 +590,16 @@ export async function createBrowserLandmarksRuntime(options?: {
     height,
     getBootTelemetry(): SwiftWasmBootTelemetry {
       return { ...bootTelemetry };
+    },
+    getTheme(): ThemeEnvironment {
+      return { ...theme };
+    },
+    setTheme(next: Partial<ThemeEnvironment>): BrowserRenderResult {
+      theme = normalizeThemeEnvironment({
+        colorScheme: next.colorScheme ?? theme.colorScheme,
+        dynamicTypeScale: next.dynamicTypeScale ?? theme.dynamicTypeScale,
+      });
+      return buildFrame(lastPayload);
     },
     render(): BrowserRenderResult {
       return buildFrame(wasmHandle.render());
@@ -719,10 +750,16 @@ export async function createBrowserStickerSmashRuntime(options?: {
   device?: DevicePresetId | DevicePreset;
   width?: number;
   height?: number;
+  colorScheme?: ColorScheme;
+  dynamicTypeScale?: number;
 }) {
   let activePreset = resolveDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
+  let theme: ThemeEnvironment = normalizeThemeEnvironment({
+    colorScheme: options?.colorScheme,
+    dynamicTypeScale: options?.dynamicTypeScale,
+  });
 
   const [bgDataUrl, emoji1, emoji2, emoji3] = await Promise.all([
     fetchAsDataUrl('/assets/stickersmash/background-image.png'),
@@ -1208,6 +1245,16 @@ export async function createBrowserStickerSmashRuntime(options?: {
       return null;
     },
     getInteractiveRects,
+    getTheme(): ThemeEnvironment {
+      return { ...theme };
+    },
+    setTheme(next: Partial<ThemeEnvironment>): BrowserRenderResult {
+      theme = normalizeThemeEnvironment({
+        colorScheme: next.colorScheme ?? theme.colorScheme,
+        dynamicTypeScale: next.dynamicTypeScale ?? theme.dynamicTypeScale,
+      });
+      return buildScene();
+    },
     getState() {
       return {
         runtime: 'rn-stickersmash-browser',
@@ -1216,6 +1263,7 @@ export async function createBrowserStickerSmashRuntime(options?: {
         selectedPhotoLabel,
         hasPickedEmoji: Boolean(pickedEmoji),
         savedCount,
+        theme: { ...theme },
         bridgeCallCount: bridgeCalls.length,
         bridgeCalls: bridgeCalls.slice(-10),
         device: activePreset.id,
@@ -1434,10 +1482,16 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   device?: DevicePresetId | DevicePreset;
   width?: number;
   height?: number;
+  colorScheme?: ColorScheme;
+  dynamicTypeScale?: number;
 }) {
   let activePreset = resolveDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
+  let theme: ThemeEnvironment = normalizeThemeEnvironment({
+    colorScheme: options?.colorScheme,
+    dynamicTypeScale: options?.dynamicTypeScale,
+  });
   const navBarHeight = 48;
   let statusBarHeight = activePreset.statusBarHeight;
   const listViewportHeight = 420;
@@ -1959,6 +2013,8 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   function buildScene(): BrowserRenderResult {
     frameNumber += 1;
     const activeTabId = tabCtrl.activeTab.id;
+    const tokens = getThemeTokens(theme.colorScheme);
+    const isDark = theme.colorScheme === 'dark';
 
     const navBar: SceneNode = {
       type: 'View',
@@ -1966,9 +2022,9 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
       style: {
         width,
         height: navBarHeight,
-        backgroundColor: '#FFFFFF',
+        backgroundColor: tokens.systemBackground,
         borderBottomWidth: 1,
-        borderColor: '#E5E5EA',
+        borderColor: isDark ? tokens.separator : '#E5E5EA',
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'space-between',
@@ -1984,7 +2040,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
                 {
                   type: 'Text',
                   text: '‹ Back',
-                  style: { fontSize: 16, fontWeight: '600', color: '#007AFF' },
+                  style: { fontSize: 16, fontWeight: '600', color: tokens.systemBlue },
                 },
               ],
             }
@@ -1998,7 +2054,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
               : activeTabId === 'gestures'
                 ? 'Gestures'
                 : 'Profile',
-          style: { fontSize: 17, fontWeight: '700', color: '#1C1C1E' },
+          style: { fontSize: 17, fontWeight: '700', color: isDark ? tokens.label : '#1C1C1E' },
         },
         { type: 'View', style: { width: 70, height: 32 }, children: [] },
       ],
@@ -2014,6 +2070,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     const tabBar = buildIOSTabBar({
       width,
       activeTabId,
+      colorScheme: theme.colorScheme,
       tabs: C1_TABS.map((t) => ({
         id: t.id,
         title: t.title,
@@ -2029,6 +2086,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
           height,
           sheetHeight: 260,
           title: 'Quick Actions Sheet',
+          colorScheme: theme.colorScheme,
           testID: 'c1-modal-sheet',
           zIndex: 1050,
           onDismiss: () => {
@@ -2050,7 +2108,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
                   style: {
                     width: width - 40,
                     fontSize: 15,
-                    color: '#3A3A3C',
+                    color: isDark ? tokens.secondaryLabel : '#3A3A3C',
                     lineHeight: 21,
                   },
                 },
@@ -2062,7 +2120,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
                     height: 46,
                     borderRadius: 12,
                     paddingHorizontal: 24,
-                    backgroundColor: '#007AFF',
+                    backgroundColor: tokens.systemBlue,
                     alignItems: 'center',
                     justifyContent: 'center',
                   },
@@ -2088,6 +2146,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
           height,
           title: 'Confirm Action',
           message: 'Overlay alerts trap background taps until dismissed.',
+          colorScheme: theme.colorScheme,
           testID: 'c1-alert-dialog',
           zIndex: 1100,
           buttons: [
@@ -2113,16 +2172,21 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
       );
     }
 
+    const statusBarStyle = getStatusBarStyleForColorScheme(theme.colorScheme);
     const statusBarNodes: SceneNode[] =
       activePreset.id === 'iphone-17-pro'
         ? [
-            buildIOSStatusBar({ width, style: 'dark' }) as unknown as SceneNode,
+            buildIOSStatusBar({
+              width,
+              style: statusBarStyle,
+              colorScheme: theme.colorScheme,
+            }) as unknown as SceneNode,
             buildDynamicIsland({ width }) as unknown as SceneNode,
             buildHomeIndicator({
               device: activePreset,
               width,
               height,
-              style: 'dark',
+              style: statusBarStyle,
             }) as unknown as SceneNode,
           ]
         : [
@@ -2135,7 +2199,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
               device: activePreset,
               width,
               height,
-              style: 'dark',
+              style: statusBarStyle,
               includeCutout: true,
               includeHomeIndicator: true,
             }) as unknown as SceneNode[]),
@@ -2144,10 +2208,11 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     const root: SceneNode = {
       type: 'View',
       testID: 'c1-showcase-root',
+      theme,
       style: {
         width,
         height,
-        backgroundColor: '#F2F2F7',
+        backgroundColor: tokens.systemGroupedBackground,
         flexDirection: 'column',
       },
       children: [
@@ -2167,7 +2232,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
       ],
     };
 
-    const laidOut = computeLayout(root, { x: 0, y: 0, width, height });
+    const laidOut = computeLayout(root, { x: 0, y: 0, width, height }, { theme });
     focusManager.syncNodeFocusProps(laidOut);
     lastLayoutTree = laidOut;
     const accessibilityTree = buildAccessibilityTree(laidOut);
@@ -2181,6 +2246,8 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         alertOpen,
         longPressCount,
         lastSwipeDirection,
+        colorScheme: theme.colorScheme,
+        dynamicTypeScale: theme.dynamicTypeScale,
       })
     );
 
@@ -2451,6 +2518,16 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     getDevice(): DevicePreset {
       return activePreset;
     },
+    getTheme(): ThemeEnvironment {
+      return { ...theme };
+    },
+    setTheme(next: Partial<ThemeEnvironment>): BrowserRenderResult {
+      theme = normalizeThemeEnvironment({
+        colorScheme: next.colorScheme ?? theme.colorScheme,
+        dynamicTypeScale: next.dynamicTypeScale ?? theme.dynamicTypeScale,
+      });
+      return buildScene();
+    },
     getState() {
       return {
         runtime: 'c1-showcase-browser',
@@ -2464,6 +2541,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         alertOpen,
         longPressCount,
         lastSwipeDirection,
+        theme: { ...theme },
       };
     },
   };
@@ -2763,6 +2841,10 @@ if (typeof window !== 'undefined') {
     ExpoLocation,
     ExpoImagePicker,
     Linking,
+    clampDynamicTypeScale,
+    getThemeTokens,
+    LIGHT_THEME_TOKENS,
+    DARK_THEME_TOKENS,
     lastBootTelemetry: null,
   };
 }

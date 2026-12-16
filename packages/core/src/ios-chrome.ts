@@ -11,6 +11,11 @@ import {
   type DevicePreset,
   type DevicePresetId,
 } from './device-presets.ts';
+import {
+  getStatusBarStyleForColorScheme,
+  getThemeTokens,
+  type ColorScheme,
+} from './theme-tokens.ts';
 
 /**
  * Built-in SF Symbols vector SVG path registry for crisp Skia rasterization.
@@ -79,6 +84,8 @@ export function resolveSFSymbolPath(name: string | undefined): string | undefine
 export interface IOSStatusBarOptions {
   width?: number;
   style?: 'dark' | 'light';
+  colorScheme?: ColorScheme;
+  position?: 'relative' | 'absolute';
   time?: string;
   boltCutoutColor?: string;
 }
@@ -89,12 +96,13 @@ export interface IOSStatusBarOptions {
  */
 export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeInput {
   const width = options.width ?? 402;
-  const style = options.style ?? 'dark';
+  const style = options.style ?? getStatusBarStyleForColorScheme(options.colorScheme);
   const time = options.time ?? '9:41';
 
   if (style === 'light') {
     const fg = '#FFFFFF';
-    const cutout = options.boltCutoutColor ?? '#25292e';
+    const cutout =
+      options.boltCutoutColor ?? (options.colorScheme === 'dark' ? '#000000' : '#25292e');
     const cellBaseX = width - 114;
     const cellBottomY = 38.67;
     const barHeights = [6.33, 8.33, 10.67, 13.0];
@@ -107,6 +115,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
         type: 'Text',
         testID: 'ios-status-time',
         text: time,
+        allowFontScaling: false,
         style: {
           position: 'absolute',
           left: 46.0,
@@ -203,13 +212,16 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
       },
     ];
 
+    const useAbsolute =
+      options.position !== undefined
+        ? options.position === 'absolute'
+        : options.colorScheme === undefined;
+
     return {
       type: 'View',
       testID: 'ios-status-bar',
       style: {
-        position: 'absolute',
-        left: 0,
-        top: 0,
+        ...(useAbsolute ? { position: 'absolute', left: 0, top: 0 } : {}),
         width,
         height: 54,
         backgroundColor: 'transparent',
@@ -235,6 +247,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
         type: 'Text',
         testID: 'status-bar-time',
         text: time,
+        allowFontScaling: false,
         style: {
           width: 56,
           height: 20,
@@ -346,6 +359,7 @@ export interface IOSTabBarOptions {
   width?: number;
   tabs: IOSTabBarItem[];
   activeTabId: string;
+  colorScheme?: ColorScheme;
   tintColor?: string;
   inactiveColor?: string;
   backgroundColor?: string;
@@ -359,9 +373,10 @@ export const IOS_TAB_BAR_HEIGHT = 83;
  */
 export function buildIOSTabBar(options: IOSTabBarOptions): SceneNodeInput {
   const width = options.width ?? 402;
-  const tintColor = options.tintColor ?? '#007AFF';
-  const inactiveColor = options.inactiveColor ?? '#8E8E93';
-  const backgroundColor = options.backgroundColor ?? 'rgba(249, 249, 251, 0.96)';
+  const tokens = getThemeTokens(options.colorScheme);
+  const tintColor = options.tintColor ?? tokens.systemBlue;
+  const inactiveColor = options.inactiveColor ?? tokens.systemGray;
+  const backgroundColor = options.backgroundColor ?? tokens.tabBarBackground;
   const tabs = options.tabs;
   const itemWidth = tabs.length > 0 ? Math.floor(width / tabs.length) : width;
 
@@ -386,7 +401,7 @@ export function buildIOSTabBar(options: IOSTabBarOptions): SceneNodeInput {
         style: {
           width,
           height: 0.5,
-          backgroundColor: '#C6C6C8',
+          backgroundColor: tokens.separator,
         },
       },
       {
@@ -434,6 +449,7 @@ export function buildIOSTabBar(options: IOSTabBarOptions): SceneNodeInput {
                 type: 'Text',
                 testID: `tab-label-${tab.id}`,
                 text: tab.title,
+                allowFontScaling: false,
                 style: {
                   width: itemWidth - 8,
                   height: 13,
@@ -466,7 +482,7 @@ export function buildIOSTabBar(options: IOSTabBarOptions): SceneNodeInput {
               width: 134,
               height: 5,
               borderRadius: 2.5,
-              backgroundColor: '#000000',
+              backgroundColor: tokens.homeIndicator,
             },
           },
         ],
@@ -512,6 +528,7 @@ export interface IOSSheetCardOptions {
   height?: number;
   sheetHeight?: number;
   title?: string;
+  colorScheme?: ColorScheme;
   children: SceneNodeInput[];
   onDismiss?: () => void;
   zIndex?: number;
@@ -526,6 +543,8 @@ export function buildIOSSheetCard(options: IOSSheetCardOptions): SceneNodeInput 
   const height = options.height ?? 874;
   const sheetHeight = options.sheetHeight ?? Math.round(height * 0.56);
   const zIndex = options.zIndex ?? 1050;
+  const tokens = getThemeTokens(options.colorScheme);
+  const isDark = options.colorScheme === 'dark';
 
   const headerChildren: SceneNodeInput[] = [
     {
@@ -546,7 +565,7 @@ export function buildIOSSheetCard(options: IOSSheetCardOptions): SceneNodeInput 
             width: 36,
             height: 5,
             borderRadius: 2.5,
-            backgroundColor: '#C7C7CC',
+            backgroundColor: tokens.systemGray3,
           },
         },
       ],
@@ -580,7 +599,7 @@ export function buildIOSSheetCard(options: IOSSheetCardOptions): SceneNodeInput 
             fontFamily: 'SF Pro',
             fontSize: 17,
             fontWeight: '600',
-            color: '#1C1C1E',
+            color: isDark ? tokens.label : '#1C1C1E',
             textAlign: 'center',
           },
         },
@@ -594,7 +613,7 @@ export function buildIOSSheetCard(options: IOSSheetCardOptions): SceneNodeInput 
             width: 30,
             height: 30,
             borderRadius: 15,
-            backgroundColor: '#E5E5EA',
+            backgroundColor: tokens.systemFill,
             alignItems: 'center',
             justifyContent: 'center',
           },
@@ -605,7 +624,7 @@ export function buildIOSSheetCard(options: IOSSheetCardOptions): SceneNodeInput 
               style: {
                 width: 12,
                 height: 12,
-                color: '#3C3C43',
+                color: tokens.secondaryLabel,
               },
             },
           ],
@@ -645,7 +664,7 @@ export function buildIOSSheetCard(options: IOSSheetCardOptions): SceneNodeInput 
           bottom: 0,
           width,
           height: sheetHeight,
-          backgroundColor: '#FFFFFF',
+          backgroundColor: tokens.secondarySystemGroupedBackground,
           borderRadius: 28,
           cornerCurve: 'continuous',
           shadowColor: 'rgba(0, 0, 0, 0.22)',
@@ -684,7 +703,7 @@ export function buildIOSSheetCard(options: IOSSheetCardOptions): SceneNodeInput 
                   width: 134,
                   height: 5,
                   borderRadius: 2.5,
-                  backgroundColor: '#000000',
+                  backgroundColor: tokens.homeIndicator,
                 },
               },
             ],
@@ -707,6 +726,7 @@ export interface IOSAlertDialogOptions {
   buttons?: IOSAlertButtonSpec[];
   width?: number;
   height?: number;
+  colorScheme?: ColorScheme;
   onDismiss?: () => void;
   zIndex?: number;
   testID?: string;
@@ -721,6 +741,8 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
   const viewportHeight = options.height ?? 874;
   const zIndex = options.zIndex ?? 1100;
   const cardWidth = 270;
+  const tokens = getThemeTokens(options.colorScheme);
+  const isDark = options.colorScheme === 'dark';
 
   const normalizedButtons: IOSAlertButtonSpec[] =
     options.buttons && options.buttons.length > 0
@@ -728,7 +750,7 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
       : [{ text: 'OK', style: 'default' }];
 
   const makeButtonNode = (btn: IOSAlertButtonSpec, idx: number, btnWidth: number): SceneNodeInput => {
-    const color = btn.style === 'destructive' ? '#FF3B30' : '#007AFF';
+    const color = btn.style === 'destructive' ? tokens.systemRed : tokens.systemBlue;
     const fontWeight = btn.style === 'cancel' ? '600' : '400';
     return {
       type: 'Button',
@@ -783,7 +805,7 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
           style: {
             width: 0.5,
             height: 44,
-            backgroundColor: '#C6C6C8',
+            backgroundColor: tokens.separator,
           },
         },
         makeButtonNode(normalizedButtons[1]!, 1, halfW),
@@ -798,7 +820,7 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
           style: {
             width: cardWidth,
             height: 0.5,
-            backgroundColor: '#C6C6C8',
+            backgroundColor: tokens.separator,
           },
         });
       }
@@ -826,7 +848,7 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
         fontSize: 17,
         fontWeight: '600',
         lineHeight: 22,
-        color: '#000000',
+        color: tokens.label,
         textAlign: 'center',
       },
     },
@@ -843,7 +865,7 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
         fontSize: 13,
         fontWeight: '400',
         lineHeight: 18,
-        color: '#1C1C1E',
+        color: isDark ? tokens.secondaryLabel : '#1C1C1E',
         textAlign: 'center',
       },
     });
@@ -880,7 +902,7 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
           width: cardWidth,
           borderRadius: 14,
           cornerCurve: 'continuous',
-          backgroundColor: '#F9F9FB',
+          backgroundColor: tokens.alertBackground,
           shadowColor: 'rgba(0, 0, 0, 0.24)',
           shadowRadius: 24,
           shadowOffsetX: 0,
@@ -909,7 +931,7 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
             style: {
               width: cardWidth,
               height: 0.5,
-              backgroundColor: '#C6C6C8',
+              backgroundColor: tokens.separator,
             },
           },
           buttonArea,

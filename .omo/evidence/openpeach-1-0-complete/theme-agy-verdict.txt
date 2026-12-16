@@ -1,0 +1,18 @@
+Visual inspection results for the three OpenPeach Skia iOS simulator screenshots:
+
+1. **PASS** — [theme-light.png](file:///Users/indo/code/project/openpeach-wt/t19-dark-mode/.omo/evidence/openpeach-1-0-complete/theme-light.png) (Light Mode, 1.00x)
+   - Authentic iOS light grouped background (`#F2F2F7`) and pure white rounded cards (`#FFFFFF`).
+   - Dark status bar text/icons (`9:41`, signal, Wi-Fi) with green battery indicator, crisp dark primary text, and `#007AFF` primary accent pill.
+   - Light bottom tab bar (`#F9F9FB`) with subtle top separator and black (`#000000`) home indicator.
+
+2. **PASS** — [theme-dark.png](file:///Users/indo/code/project/openpeach-wt/t19-dark-mode/.omo/evidence/openpeach-1-0-complete/theme-dark.png) (Dark Mode, 1.00x)
+   - Clean dark iOS background (`#000000`) and elevated dark cards (`#1C1C1E`).
+   - Crisp white status bar text/icons with clear top safe-area separation above the `Display & Text` title (no overlap).
+   - High-contrast white primary text, legible secondary gray body copy, `#0A84FF` dark-mode accent pill, and dark bottom tab bar (`#1B1B1D`) with a white (`#FFFFFF`) home indicator.
+
+3. **PASS** — [theme-dark-dt13.png](file:///Users/indo/code/project/openpeach-wt/t19-dark-mode/.omo/evidence/openpeach-1-0-complete/theme-dark-dt13.png) (Dark Mode, Dynamic Type 1.30x)
+   - Text scales visibly larger than 1.00x across headings, subtitle, body copy, and card content.
+   - Clean multi-line reflow throughout: subtitle wraps cleanly onto 2 lines (`Dark Appearance • Dynamic Type` / `1.30x`), body copy reflows from 5 lines to 6 lines, and the Surface Hierarchy inner box expands vertically to wrap `Background #000000 • Card` / `#1C1C1E` onto 2 lines.
+   - Zero text clipping, zero overlapping elements (including clean spacing between `Primary Accent` and the `#0A84FF` badge), and both cards remain well above the bottom tab bar with ample vertical clearance.
+
+FAIL_COUNT: 0

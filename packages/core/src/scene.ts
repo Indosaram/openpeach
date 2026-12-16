@@ -5,9 +5,16 @@
  */
 
 import { DEFAULT_SPRING, nativeStepSpring, type SpringConfig, type SpringState } from './ffi.ts';
+import {
+  clampDynamicTypeScale,
+  normalizeThemeEnvironment,
+  resolveSemanticColor,
+  scaleFontSize,
+  type ThemeEnvironment,
+} from './theme-tokens.ts';
 
 export { DEFAULT_SPRING };
-export type { SpringConfig, SpringState };
+export type { SpringConfig, SpringState, ThemeEnvironment };
 
 export type GlassMaterial =
   | 'ultraThin'
@@ -175,15 +182,23 @@ export interface SceneNodeInput {
   selectionEnd?: number;
   caretVisible?: boolean;
   composingText?: string;
+  allowFontScaling?: boolean;
+  theme?: Partial<ThemeEnvironment>;
   children?: SceneNodeInput[];
   [key: string]: unknown;
 }
 
-export interface LayoutNode extends Omit<SceneNodeInput, 'children'> {
+export interface ComputeLayoutOptions {
+  stretchCrossAxis?: boolean;
+  theme?: Partial<ThemeEnvironment>;
+}
+
+export interface LayoutNode extends Omit<SceneNodeInput, 'children' | 'theme'> {
   modelRect: Rect;
   presentationRect: Rect;
   presentationTransform: PresentationTransform;
   scrollMetrics?: ScrollMetrics;
+  theme?: ThemeEnvironment;
   children: LayoutNode[];
 }
 
@@ -274,17 +289,30 @@ export function getTextMeasurer(): TextMeasurer | null {
 export function measureText(
   text: string | undefined | null,
   style: NodeStyle = {},
-  maxWidth = Infinity
+  maxWidth = Infinity,
+  dynamicTypeScale?: number
 ): TextMetrics {
+  const effectiveStyle: NodeStyle =
+    dynamicTypeScale != null && style.__dynamicTypeScaled !== true
+      ? {
+          ...style,
+          fontSize: scaleFontSize(style.fontSize ?? 16, dynamicTypeScale),
+          ...(typeof style.lineHeight === 'number' && style.lineHeight > 0
+            ? { lineHeight: scaleFontSize(style.lineHeight, dynamicTypeScale) }
+            : {}),
+          __dynamicTypeScaled: true,
+        }
+      : style;
+
   if (activeTextMeasurer) {
-    const measured = activeTextMeasurer(text, style, maxWidth);
+    const measured = activeTextMeasurer(text, effectiveStyle, maxWidth);
     if (measured) {
       return measured;
     }
   }
 
-  const fontSize = style.fontSize ?? 16;
-  const lineHeight = style.lineHeight ?? Math.round(fontSize * 1.35);
+  const fontSize = effectiveStyle.fontSize ?? 16;
+  const lineHeight = effectiveStyle.lineHeight ?? Math.round(fontSize * 1.35);
   const hasText = Boolean(text && text.length > 0);
   const content = hasText ? String(text) : 'I'; // Reserve line height even when empty
   const avgCharWidth = fontSize * 0.56;
@@ -348,13 +376,70 @@ function resolveDimension(val: number | string | undefined, available: number): 
   return undefined;
 }
 
+function applyThemeToStyle(
+  node: SceneNodeInput,
+  rawStyle: NodeStyle,
+  theme?: ThemeEnvironment
+): NodeStyle {
+  if (!theme) return rawStyle;
+  let next: NodeStyle | null = null;
+  const ensureCopy = () => {
+    if (!next) next = { ...rawStyle };
+    return next;
+  };
+
+  if (typeof rawStyle.backgroundColor === 'string') {
+    const resolvedBg = resolveSemanticColor(rawStyle.backgroundColor, theme.colorScheme);
+    if (resolvedBg && resolvedBg !== rawStyle.backgroundColor) {
+      ensureCopy().backgroundColor = resolvedBg;
+    }
+  }
+  if (typeof rawStyle.color === 'string') {
+    const resolvedColor = resolveSemanticColor(rawStyle.color, theme.colorScheme);
+    if (resolvedColor && resolvedColor !== rawStyle.color) {
+      ensureCopy().color = resolvedColor;
+    }
+  }
+  if (typeof rawStyle.borderColor === 'string') {
+    const resolvedBorder = resolveSemanticColor(rawStyle.borderColor, theme.colorScheme);
+    if (resolvedBorder && resolvedBorder !== rawStyle.borderColor) {
+      ensureCopy().borderColor = resolvedBorder;
+    }
+  }
+
+  const isTextLike = node.type === 'Text' || node.type === 'TextInput';
+  if (
+    isTextLike &&
+    node.allowFontScaling !== false &&
+    rawStyle.__dynamicTypeScaled !== true &&
+    theme.dynamicTypeScale !== 1
+  ) {
+    const copy = ensureCopy();
+    const baseSize = typeof rawStyle.fontSize === 'number' ? rawStyle.fontSize : 16;
+    copy.fontSize = scaleFontSize(baseSize, theme.dynamicTypeScale);
+    if (typeof rawStyle.lineHeight === 'number' && rawStyle.lineHeight > 0) {
+      copy.lineHeight = scaleFontSize(rawStyle.lineHeight, theme.dynamicTypeScale);
+    }
+    copy.__dynamicTypeScaled = true;
+  }
+
+  return next ?? rawStyle;
+}
+
 export function computeLayout(
   node: SceneNodeInput,
   available: Rect = { x: 0, y: 0, width: 393, height: 852 },
-  options: { stretchCrossAxis?: boolean } = {}
+  options: ComputeLayoutOptions = {}
 ): LayoutNode {
   const stretchCrossAxis = options.stretchCrossAxis ?? true;
-  const style = node.style ?? {};
+  const activeTheme: ThemeEnvironment | undefined =
+    node.theme || options.theme
+      ? normalizeThemeEnvironment({
+          colorScheme: node.theme?.colorScheme ?? options.theme?.colorScheme,
+          dynamicTypeScale: node.theme?.dynamicTypeScale ?? options.theme?.dynamicTypeScale,
+        })
+      : undefined;
+  const style = applyThemeToStyle(node, node.style ?? {}, activeTheme);
   const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
   const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
   const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
@@ -373,8 +458,17 @@ export function computeLayout(
     if (style.width == null && style.alignSelf !== 'stretch' && style.flex == null) {
       width = Math.min(available.width, metrics.width + padLeft + padRight);
     }
+    const neededHeight = metrics.height + padTop + padBottom;
     if (height == null) {
-      height = metrics.height + padTop + padBottom;
+      height = neededHeight;
+    } else if (
+      node.type === 'Text' &&
+      node.allowFontScaling !== false &&
+      activeTheme &&
+      activeTheme.dynamicTypeScale > 1 &&
+      neededHeight > height
+    ) {
+      height = neededHeight;
     }
   }
 
@@ -413,7 +507,7 @@ export function computeLayout(
         const measured = computeLayout(
           { ...child, style: textStyle },
           { x: 0, y: 0, width: 1000, height: 1000 },
-          { stretchCrossAxis: false }
+          { stretchCrossAxis: false, theme: activeTheme }
         );
         const exactW = Math.ceil(measured.modelRect.width);
         const exactH = Math.ceil(measured.modelRect.height);
@@ -431,7 +525,7 @@ export function computeLayout(
           width: innerWidth,
           height: innerHeight,
         },
-        { stretchCrossAxis: false }
+        { stretchCrossAxis: false, theme: activeTheme }
       );
       fixedWidth += measured.modelRect.width;
       return measured;
@@ -477,7 +571,7 @@ export function computeLayout(
             width: childW,
             height: child.style?.height ?? innerHeight,
           },
-          { stretchCrossAxis: (style.alignItems ?? 'stretch') === 'stretch' }
+          { stretchCrossAxis: (style.alignItems ?? 'stretch') === 'stretch', theme: activeTheme }
         );
       } else if (isHugWidth && child.type === 'Text' && child.style?.width == null) {
         laid = preMeasured[idx]!;
@@ -493,7 +587,7 @@ export function computeLayout(
             width: childW,
             height: innerHeight,
           },
-          { stretchCrossAxis: false }
+          { stretchCrossAxis: false, theme: activeTheme }
         );
       }
       laidOutFlow.push(laid);
@@ -539,7 +633,7 @@ export function computeLayout(
           width: innerWidth,
           height: innerHeight,
         },
-        { stretchCrossAxis: childStretch }
+        { stretchCrossAxis: childStretch, theme: activeTheme }
       );
       fixedHeight += measured.modelRect.height;
       return measured;
@@ -569,7 +663,7 @@ export function computeLayout(
             width: childW,
             height: childH,
           },
-          { stretchCrossAxis: childStretch }
+          { stretchCrossAxis: childStretch, theme: activeTheme }
         );
         // Ensure proportional flex height is honored when child has no explicit height
         if (child.style?.height == null && Math.abs(laid.modelRect.height - childH) > 0.5) {
@@ -650,7 +744,7 @@ export function computeLayout(
     return computeLayout(
       child,
       { x: absX, y: absY, width: absW, height: absH },
-      { stretchCrossAxis: false }
+      { stretchCrossAxis: false, theme: activeTheme }
     );
   });
 
@@ -695,6 +789,8 @@ export function computeLayout(
 
   return {
     ...node,
+    style,
+    ...(activeTheme ? { theme: activeTheme } : {}),
     glassEffect: node.glassEffect ? { ...node.glassEffect } : undefined,
     modelRect,
     presentationRect: { ...modelRect },

@@ -177,19 +177,56 @@ public final class OpenPeachDestinationHolder {
     public init() {}
 }
 
-// MARK: - Environment Storage
+// MARK: - Environment Storage & ColorScheme
+
+public enum ColorScheme: String, Equatable, Hashable, CaseIterable, Sendable {
+    case light
+    case dark
+}
+
+public struct EnvironmentValues: Sendable {
+    public var colorScheme: ColorScheme
+    public var dynamicTypeScale: Double
+
+    public init(
+        colorScheme: ColorScheme = EnvironmentValues.defaultColorScheme,
+        dynamicTypeScale: Double = EnvironmentValues.defaultDynamicTypeScale
+    ) {
+        self.colorScheme = colorScheme
+        self.dynamicTypeScale = max(0.85, min(1.5, dynamicTypeScale.isFinite ? dynamicTypeScale : 1.0))
+    }
+
+    public static var defaultColorScheme: ColorScheme {
+        let raw = ProcessInfo.processInfo.environment["OPENPEACH_COLOR_SCHEME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? "light"
+        return raw == "dark" ? .dark : .light
+    }
+
+    public static var defaultDynamicTypeScale: Double {
+        let raw = ProcessInfo.processInfo.environment["OPENPEACH_DYNAMIC_TYPE_SCALE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let parsed = Double(raw), parsed.isFinite {
+            return max(0.85, min(1.5, parsed))
+        }
+        return 1.0
+    }
+}
 
 public final class OpenPeachEvalContext {
     public var objects: [ObjectIdentifier: AnyObject] = [:]
+    public var environmentValues: EnvironmentValues
     public var currentItemId: String?
     public let selectedDestination: OpenPeachDestinationHolder
 
     public init(
         objects: [ObjectIdentifier: AnyObject] = [:],
+        environmentValues: EnvironmentValues = EnvironmentValues(),
         currentItemId: String? = nil,
         selectedDestination: OpenPeachDestinationHolder = OpenPeachDestinationHolder()
     ) {
         self.objects = objects
+        self.environmentValues = environmentValues
         self.currentItemId = currentItemId
         self.selectedDestination = selectedDestination
     }
@@ -199,14 +236,34 @@ public final class OpenPeachEvalContext {
         copy[ObjectIdentifier(T.self)] = obj
         return OpenPeachEvalContext(
             objects: copy,
+            environmentValues: environmentValues,
             currentItemId: currentItemId,
             selectedDestination: selectedDestination
         )
     }
 
+    public func withEnvironmentValue<V>(
+        _ keyPath: WritableKeyPath<EnvironmentValues, V>,
+        _ value: V
+    ) -> OpenPeachEvalContext {
+        var nextValues = environmentValues
+        nextValues[keyPath: keyPath] = value
+        return OpenPeachEvalContext(
+            objects: objects,
+            environmentValues: nextValues,
+            currentItemId: currentItemId,
+            selectedDestination: selectedDestination
+        )
+    }
+
+    public func withColorScheme(_ scheme: ColorScheme) -> OpenPeachEvalContext {
+        withEnvironmentValue(\.colorScheme, scheme)
+    }
+
     public func withItemId(_ id: String) -> OpenPeachEvalContext {
         OpenPeachEvalContext(
             objects: objects,
+            environmentValues: environmentValues,
             currentItemId: id,
             selectedDestination: selectedDestination
         )
@@ -642,6 +699,12 @@ public struct Bindable<Value: AnyObject & Observable> {
 @propertyWrapper
 public struct Environment<Value> {
     private let resolver: () -> Value
+
+    public init(_ keyPath: KeyPath<EnvironmentValues, Value>) {
+        self.resolver = {
+            EnvironmentStack.current.environmentValues[keyPath: keyPath]
+        }
+    }
 
     public init(_ objectType: Value.Type) where Value: AnyObject & Observable {
         self.resolver = {
@@ -1170,6 +1233,19 @@ public struct EnvironmentObjectModifier<Content: View, T: AnyObject & Observable
     }
 }
 
+public struct EnvironmentValueModifier<Content: View, V>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    let content: Content
+    let keyPath: WritableKeyPath<EnvironmentValues, V>
+    let value: V
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let nextCtx = context.withEnvironmentValue(keyPath, value)
+        return evaluateOpenPeachView(content, context: nextCtx)
+    }
+}
+
 public struct ModifiedView<Content: View>: View, OpenPeachSceneEmit {
     public typealias Body = Never
     let content: Content
@@ -1186,6 +1262,21 @@ public struct ModifiedView<Content: View>: View, OpenPeachSceneEmit {
 extension View {
     public func environment<T: AnyObject & Observable>(_ object: T) -> EnvironmentObjectModifier<Self, T> {
         EnvironmentObjectModifier(content: self, object: object)
+    }
+
+    public func environment<V>(
+        _ keyPath: WritableKeyPath<EnvironmentValues, V>,
+        _ value: V
+    ) -> EnvironmentValueModifier<Self, V> {
+        EnvironmentValueModifier(content: self, keyPath: keyPath, value: value)
+    }
+
+    public func preferredColorScheme(_ colorScheme: ColorScheme?) -> EnvironmentValueModifier<Self, ColorScheme> {
+        EnvironmentValueModifier(
+            content: self,
+            keyPath: \.colorScheme,
+            value: colorScheme ?? EnvironmentValues.defaultColorScheme
+        )
     }
 
     public func frame(width: CGFloat? = nil, height: CGFloat? = nil, alignment: Alignment = .center) -> ModifiedView<Self> {
