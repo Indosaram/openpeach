@@ -67,6 +67,8 @@ export type ImplementedBridgeRegistryEntry = BridgeRegistryEntry & {
 
 export const EXPO_CORE_BRIDGE_PATH = path.resolve(import.meta.dir, './expo-core.ts');
 export const STORAGE_BRIDGE_PATH = path.resolve(import.meta.dir, './storage.ts');
+export const REANIMATED_BRIDGE_PATH = path.resolve(import.meta.dir, './reanimated.ts');
+export const GESTURE_HANDLER_BRIDGE_PATH = path.resolve(import.meta.dir, './gesture-handler.ts');
 
 /**
  * Authoritative declarative registry of RN / Expo bridges.
@@ -200,19 +202,20 @@ export const DEFAULT_BRIDGE_REGISTRY_ENTRIES: readonly BridgeRegistryEntry[] = [
   },
   {
     packageName: 'react-native-reanimated',
-    status: 'planned',
+    status: 'implemented',
     wave: 2,
     category: 'animation',
-    entrypoint: null,
-    description: 'Wave 2 slot: shared values, animated styles, and spring/timing worklets.',
+    entrypoint: REANIMATED_BRIDGE_PATH,
+    defaultExport: 'Animated',
+    description: 'Wave 2 bridge: FrameLoop-driven shared values, animated styles, and spring/timing engine.',
   },
   {
     packageName: 'react-native-gesture-handler',
-    status: 'planned',
+    status: 'implemented',
     wave: 2,
     category: 'gesture',
-    entrypoint: null,
-    description: 'Wave 2 slot: native-grade pan/pinch/tap gesture recognizers.',
+    entrypoint: GESTURE_HANDLER_BRIDGE_PATH,
+    description: 'Wave 2 bridge: multi-touch Gesture builders (Tap/Pan/Pinch/Rotation/LongPress/Fling) and combinators.',
   },
   {
     packageName: 'react-native-svg',

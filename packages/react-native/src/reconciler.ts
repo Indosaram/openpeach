@@ -21,6 +21,11 @@ import {
   type SceneStyle,
   type StyleProp,
 } from './index.ts';
+import {
+  isReanimatedStyleHandle,
+  isSharedValue,
+  type ReanimatedStyleHandle,
+} from './bridges/reanimated.ts';
 
 // ============================================================================
 // Types
@@ -95,6 +100,87 @@ const TEXT_HOST_CONTEXT: OpenPeachHostContext = Object.freeze({ inText: true });
 const parentMap = new WeakMap<SceneNode, SceneNode>();
 const explicitA11yLabelMap = new WeakMap<SceneNode, boolean>();
 const hiddenOpacityMap = new WeakMap<SceneNode, number | undefined>();
+const reanimatedStyleUnsubs = new WeakMap<SceneNode, Array<() => void>>();
+
+function clearReanimatedSubscriptions(node: SceneNode): void {
+  const unsubs = reanimatedStyleUnsubs.get(node);
+  if (unsubs) {
+    for (const u of unsubs) u();
+    reanimatedStyleUnsubs.delete(node);
+  }
+}
+
+function parseAngleToRadians(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.endsWith('deg')) {
+      const deg = Number(trimmed.slice(0, -3));
+      return Number.isFinite(deg) ? (deg * Math.PI) / 180 : undefined;
+    }
+    if (trimmed.endsWith('rad')) {
+      const rad = Number(trimmed.slice(0, -3));
+      return Number.isFinite(rad) ? rad : undefined;
+    }
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : undefined;
+  }
+  return undefined;
+}
+
+function unwrapAnimatedScalar(v: unknown): unknown {
+  if (v instanceof Animated.Value) return v.getValue();
+  if (isSharedValue(v)) return v.value;
+  return v;
+}
+
+function applyTransformArrayToStyle(transform: unknown, out: SceneStyle): void {
+  if (!Array.isArray(transform)) return;
+  for (const entry of transform) {
+    if (!entry || typeof entry !== 'object') continue;
+    for (const [key, rawVal] of Object.entries(entry as Record<string, unknown>)) {
+      const val = unwrapAnimatedScalar(rawVal);
+      if (key === 'translateX' && typeof val === 'number' && Number.isFinite(val)) {
+        out.translateX = (typeof out.translateX === 'number' ? out.translateX : 0) + val;
+      } else if (key === 'translateY' && typeof val === 'number' && Number.isFinite(val)) {
+        out.translateY = (typeof out.translateY === 'number' ? out.translateY : 0) + val;
+      } else if (key === 'scale' && typeof val === 'number' && Number.isFinite(val)) {
+        out.scale = (typeof out.scale === 'number' ? out.scale : 1) * val;
+      } else if (key === 'scaleX' && typeof val === 'number' && Number.isFinite(val)) {
+        out.scaleX = (typeof out.scaleX === 'number' ? out.scaleX : 1) * val;
+      } else if (key === 'scaleY' && typeof val === 'number' && Number.isFinite(val)) {
+        out.scaleY = (typeof out.scaleY === 'number' ? out.scaleY : 1) * val;
+      } else if (
+        (key === 'rotate' || key === 'rotateZ') &&
+        (typeof val === 'number' || typeof val === 'string')
+      ) {
+        const rad = parseAngleToRadians(val);
+        if (rad !== undefined) {
+          out.rotate = (typeof out.rotate === 'number' ? out.rotate : 0) + rad;
+        }
+      }
+    }
+  }
+}
+
+function collectReanimatedStyleHandles(
+  style: unknown,
+  out: ReanimatedStyleHandle[] = []
+): ReanimatedStyleHandle[] {
+  if (!style) return out;
+  if (Array.isArray(style)) {
+    for (const item of style) {
+      collectReanimatedStyleHandles(item, out);
+    }
+    return out;
+  }
+  if (isReanimatedStyleHandle(style)) {
+    out.push(style);
+  }
+  return out;
+}
 
 let currentUpdatePriority: number = NoEventPriority;
 let forceSyncPriority = false;
@@ -127,8 +213,24 @@ function normalizeSceneType(type: string): SceneNode['type'] {
 function resolveStyleProp(style?: StyleProp<SceneStyle>): SceneStyle {
   const flat = StyleSheet.flatten(style);
   const resolved: SceneStyle = {};
-  for (const [k, v] of Object.entries(flat)) {
-    resolved[k] = v instanceof Animated.Value ? v.getValue() : v;
+  for (const [k, rawVal] of Object.entries(flat)) {
+    if (k === '__openpeach_reanimated_style__' || k === 'evaluate' || k === 'subscribe' || k === 'dispose') {
+      continue;
+    }
+    if (k === 'transform' && Array.isArray(rawVal)) {
+      applyTransformArrayToStyle(rawVal, resolved);
+      resolved.transform = rawVal;
+      continue;
+    }
+    const v = unwrapAnimatedScalar(rawVal);
+    if (k === 'rotate' && typeof v === 'string') {
+      const rad = parseAngleToRadians(v);
+      if (rad !== undefined) {
+        resolved.rotate = rad;
+      }
+      continue;
+    }
+    resolved[k] = v;
   }
   return resolved;
 }
@@ -265,12 +367,15 @@ function applyPropsToSceneNode(
   node.onSwipe = isDisabled ? undefined : props.onSwipe;
   node.onChangeText = props.onChangeText;
   node.onScroll = props.onScroll;
+  node.gesture = isDisabled ? undefined : props.gesture;
 
-  // Resolve styles with type-specific defaults matching packages/react-native/src/index.ts
+  // Bind live Reanimated style subscriptions so FrameLoop ticks update SceneNode.style synchronously
+  clearReanimatedSubscriptions(node);
   const rawStyleProp =
     typeof props.style === 'function'
       ? props.style({ pressed: Boolean(props.pressed) && !isDisabled })
       : props.style;
+  const reanimatedHandles = collectReanimatedStyleHandles(rawStyleProp);
   const resolvedStyle = resolveStyleProp(rawStyleProp);
 
   if (rawType === 'SafeAreaView') {
@@ -352,6 +457,24 @@ function applyPropsToSceneNode(
     };
   } else {
     node.style = resolvedStyle;
+  }
+
+  if (reanimatedHandles.length > 0) {
+    const syncAnimatedStyle = () => {
+      const nextResolved = resolveStyleProp(rawStyleProp);
+      node.style = {
+        ...node.style,
+        translateX: nextResolved.translateX,
+        translateY: nextResolved.translateY,
+        scale: nextResolved.scale,
+        scaleX: nextResolved.scaleX,
+        scaleY: nextResolved.scaleY,
+        rotate: nextResolved.rotate,
+        ...nextResolved,
+      };
+    };
+    const unsubs = reanimatedHandles.map((h) => h.subscribe(syncAnimatedStyle));
+    reanimatedStyleUnsubs.set(node, unsubs);
   }
 
   // Text content & accessibility defaults
@@ -736,6 +859,7 @@ const hostConfig: ReactReconciler.HostConfig<
     return null;
   },
   detachDeletedInstance(node) {
+    clearReanimatedSubscriptions(node);
     parentMap.delete(node);
     hiddenOpacityMap.delete(node);
     explicitA11yLabelMap.delete(node);
