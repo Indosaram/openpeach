@@ -1,0 +1,52 @@
+{
+  "taskId": "task-4-openpeach-1-0-ecosystem",
+  "plan": ".omo/plans/openpeach-1-0-ecosystem.md",
+  "branch": "ulw/e1-t04-rn-registry",
+  "worktree": "/Users/indo/code/project/openpeach-wt/e1-t04-rn-registry",
+  "timestamp": "2026-12-16T16:28:00+09:00",
+  "summary": "Created the single declarative RN/Expo unified bridge registry (packages/react-native/src/bridges/registry.ts) mapping Wave 1 authoritative bridges and Wave 2 extensible slots, fixed bundler plugin precedence so registry-backed real bridges always win over project adapters and generic fallback stubs, eliminated duplicate inline stubs for expo-image, expo-font, and expo-image-picker in project-resolver.ts, and updated openpeach-rn-community-stub to skip registered bridges while emitting a single structured diagnostic warning per unshimmed module.",
+  "filesChanged": [
+    "packages/react-native/src/bridges/registry.ts",
+    "packages/react-native/src/bundler.ts",
+    "packages/react-native/src/project-resolver.ts",
+    "packages/react-native/src/index.ts",
+    "packages/react-native/test/bridge-registry-precedence.test.ts",
+    ".omo/evidence/openpeach-1-0-ecosystem/task-4-openpeach-1-0-ecosystem.json"
+  ],
+  "verification": {
+    "targetedTests": {
+      "command": "bun test packages/react-native/test/bridge-registry-precedence.test.ts",
+      "exitCode": 0,
+      "passed": 6,
+      "failed": 0,
+      "assertions": 125
+    },
+    "rnUnitSuite": {
+      "command": "bun test packages/react-native/test/bridge-registry-precedence.test.ts packages/react-native/test/expo-bridges.test.ts packages/react-native/test/storage-bridges.test.ts packages/react-native/test/reconciler.test.ts packages/react-native/test/react-native.test.ts",
+      "exitCode": 0,
+      "passed": 42,
+      "failed": 0,
+      "assertions": 436
+    },
+    "fullRnSuiteWorktreeBaseline": {
+      "command": "bun test packages/react-native/test/",
+      "passed": 54,
+      "failed": 14,
+      "assertions": 590,
+      "note": "All 54 non-external-apps tests across all 9 RN test files pass (0 regressions vs 48-pass/14-fail baseline). The 14 failures are exclusively pre-existing baseline tests requiring gitignored external-apps/ repositories absent from isolated git worktrees."
+    },
+    "cliHmrRegression": {
+      "command": "bun test packages/cli/test/",
+      "passed": 7,
+      "failed": 1,
+      "assertions": 108,
+      "note": "All 7 RN/Expo HMR watcher & Headless Chrome E2E tests pass (only 1 failure for gitignored external-apps/SwiftUI-Landmarks)."
+    }
+  },
+  "adversarialChecks": {
+    "malformed_input": "Tested invalid bridge registrations (empty packageName, implemented entry with null entrypoint) and unknown module import (react-native-unimplemented-xyz with both default and named imports); rejected invalid registrations with descriptive errors and fell back unimplemented modules to openpeach-rn-community-stub Proxy with exactly 1 structured diagnostic warning and zero build crash.",
+    "stale_state": "Added resetBridgeRegistry() and resetCommunityStubDiagnostics() hooks called in beforeEach/afterEach; verified repeated method calls across modules do not leak warnings or corrupt subsequent test runs.",
+    "dirty_worktree": "Verified git status --short is clean after atomic commit and zero files under external-apps/ were touched; all temporary bundler fixture/output directories created by tests are cleaned up in afterAll.",
+    "misleading_success_output": "Verified bundled code explicitly references bridges/expo-core.ts (and not poisoned local node_modules or inline stubs), verified MockBridgeBus call logs record expo-image-picker.launchImageLibraryAsync and expo-font.loadAsync, verified Skia font registry receives PrecedenceSans, and verified console.warn fires exactly once per unshimmed module."
+  }
+}

@@ -13,7 +13,33 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { BunPlugin } from 'bun';
+import type { BunPlugin, PluginBuilder } from 'bun';
+import {
+  generateBridgeWrapperSource,
+  getImplementedBridgeEntry,
+  getImplementedBridgeEntrypoints,
+  hasImplementedBridge,
+} from './bridges/registry.ts';
+
+export interface BundlerDiagnostic {
+  code: 'OPENPEACH_RN_UNSHIMMED_MODULE';
+  level: 'warn';
+  module: string;
+  message: string;
+}
+
+export interface CreateMetroCompatPluginOptions {
+  /**
+   * Whether to attach the generic `openpeach-rn-community-stub` fallback inside
+   * this plugin. Defaults to `true` when `createMetroCompatPlugin` is used
+   * standalone; `bundleReactNativeApp` sets this to `false` and appends
+   * `createCommunityStubFallbackPlugin()` AFTER all extra plugins so real
+   * bridges and project adapters always take precedence over generic stubs.
+   */
+  includeCommunityFallback?: boolean;
+  /** Optional array collecting build-time diagnostics for unshimmed modules. */
+  diagnosticsSink?: BundlerDiagnostic[];
+}
 
 export interface BundleReactNativeOptions {
   /** Path to the external React Native / Expo app entry point (e.g. `App.js`). */
@@ -24,7 +50,11 @@ export interface BundleReactNativeOptions {
   aliases?: Record<string, string>;
   /** Whether to minify the output bundle. Defaults to `false`. */
   minify?: boolean;
-  /** Optional extra Bun plugins (e.g. `createProjectResolverPlugin`) run before Metro compat defaults. */
+  /**
+   * Optional extra Bun plugins (e.g. `createProjectResolverPlugin`).
+   * Executed AFTER authoritative registry bridges (`createMetroCompatPlugin`)
+   * and BEFORE generic `openpeach-rn-community-stub` fallbacks.
+   */
   plugins?: BunPlugin[];
 }
 
@@ -34,39 +64,132 @@ export interface BundledReactNativeApp {
   code: string;
   bytes: number;
   durationMs: number;
+  /** Structured build-time diagnostics (e.g. unshimmed community modules routed to fallback stub). */
+  diagnostics: BundlerDiagnostic[];
   /** Dynamically imports the freshly bundled ESM module in Bun. */
   loadModule: <T extends Record<string, unknown> = Record<string, unknown>>() => Promise<T>;
 }
 
 const OPENPEACH_RN_RUNTIME_PATH = path.resolve(import.meta.dir, './index.ts');
-const OPENPEACH_EXPO_CORE_PATH = path.resolve(import.meta.dir, './bridges/expo-core.ts');
-const OPENPEACH_STORAGE_BRIDGE_PATH = path.resolve(import.meta.dir, './bridges/storage.ts');
 const REAL_REACT_PATH = require.resolve('react');
 const REAL_REACT_JSX_RUNTIME_PATH = require.resolve('react/jsx-runtime');
 const REAL_REACT_JSX_DEV_RUNTIME_PATH = require.resolve('react/jsx-dev-runtime');
 
 /**
+ * Resets global runtime state recorded by `openpeach-rn-community-stub` proxies
+ * (deduplicated warning set, structured diagnostics, and intercepted call log).
+ */
+export function resetCommunityStubDiagnostics(): void {
+  const g = globalThis as Record<string, unknown>;
+  g.__openpeachCommunityStubWarned = new Set<string>();
+  g.__openpeachCommunityDiagnostics = [];
+  g.__openpeachCommunityCalls = [];
+}
+
+function registerCommunityStubFallback(
+  build: PluginBuilder,
+  extraAliases: Record<string, string>,
+  diagnosticsSink?: BundlerDiagnostic[]
+): void {
+  const seenBuildModules = new Set<string>();
+
+  // Generic fallback shim for uninstalled community `react-native-*` native UI packages.
+  // Never intercepts explicit user aliases or modules backed by the unified bridge registry.
+  build.onResolve({ filter: /^react-native-.+/ }, (args) => {
+    if (args.path in extraAliases) return undefined;
+    if (hasImplementedBridge(args.path)) return undefined;
+    return { path: args.path, namespace: 'openpeach-rn-community-stub' };
+  });
+
+  build.onLoad({ filter: /.*/, namespace: 'openpeach-rn-community-stub' }, (args) => {
+    const modName = args.path;
+    const message = `[openpeach/react-native] Unshimmed community module "${modName}" fell back to openpeach-rn-community-stub Proxy.`;
+    if (diagnosticsSink && !seenBuildModules.has(modName)) {
+      seenBuildModules.add(modName);
+      diagnosticsSink.push({
+        code: 'OPENPEACH_RN_UNSHIMMED_MODULE',
+        level: 'warn',
+        module: modName,
+        message,
+      });
+    }
+
+    return {
+      contents: `
+        const modName = ${JSON.stringify(modName)};
+        const g = globalThis;
+        if (!(g.__openpeachCommunityStubWarned instanceof Set)) {
+          g.__openpeachCommunityStubWarned = new Set();
+        }
+        if (!Array.isArray(g.__openpeachCommunityDiagnostics)) {
+          g.__openpeachCommunityDiagnostics = [];
+        }
+        if (!g.__openpeachCommunityStubWarned.has(modName)) {
+          g.__openpeachCommunityStubWarned.add(modName);
+          const diagnostic = {
+            code: 'OPENPEACH_RN_UNSHIMMED_MODULE',
+            level: 'warn',
+            module: modName,
+            message: ${JSON.stringify(message)},
+          };
+          g.__openpeachCommunityDiagnostics.push(diagnostic);
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn(diagnostic.message, diagnostic);
+          }
+        }
+        const stubProto = new Proxy({}, {
+          get(_t, prop) {
+            if (prop === '__esModule') return true;
+            if (prop === 'default') return stub;
+            if (prop === 'then' || typeof prop === 'symbol') return undefined;
+            return (...callArgs) => {
+              g.__openpeachCommunityCalls = g.__openpeachCommunityCalls || [];
+              g.__openpeachCommunityCalls.push({ module: modName, method: String(prop), args: callArgs });
+              return undefined;
+            };
+          }
+        });
+        const stub = Object.create(stubProto);
+        module.exports = stub;
+      `,
+      loader: 'js',
+    };
+  });
+}
+
+/**
+ * Standalone lowest-precedence fallback plugin that intercepts unshimmed
+ * `react-native-*` modules NOT present in `BRIDGE_REGISTRY` or earlier plugins,
+ * emitting a single structured diagnostic warning per unshimmed module.
+ */
+export function createCommunityStubFallbackPlugin(
+  extraAliases: Record<string, string> = {},
+  diagnosticsSink?: BundlerDiagnostic[]
+): BunPlugin {
+  return {
+    name: 'openpeach-rn-community-stub-fallback',
+    setup(build) {
+      registerCommunityStubFallback(build, extraAliases, diagnosticsSink);
+    },
+  };
+}
+
+/**
  * Creates a Metro-compatible Bun build plugin that resolves `react`,
  * `react/jsx-runtime`, and `react/jsx-dev-runtime` to real `react` (externalized
  * to the host singleton so hooks & Fiber internals are shared with `reconciler.ts`),
- * resolves `react-native` to `@openpeach/react-native`, and loads `.js` files
- * using the JSX loader (matching Metro's default `.js` JSX behavior).
+ * resolves `react-native` to `@openpeach/react-native`, resolves all implemented
+ * bridges from the unified `BRIDGE_REGISTRY`, and loads `.js` files using the
+ * JSX loader (matching Metro's default `.js` JSX behavior).
  */
 export function createMetroCompatPlugin(
-  extraAliases: Record<string, string> = {}
+  extraAliases: Record<string, string> = {},
+  options: CreateMetroCompatPluginOptions = {}
 ): BunPlugin {
   const realReactMap = new Map<string, string>([
     ['react', REAL_REACT_PATH],
     ['react/jsx-runtime', REAL_REACT_JSX_RUNTIME_PATH],
     ['react/jsx-dev-runtime', REAL_REACT_JSX_DEV_RUNTIME_PATH],
-  ]);
-
-  const aliasMap = new Map<string, string>([
-    ['react-native', OPENPEACH_RN_RUNTIME_PATH],
-    ['@openpeach/react-native', OPENPEACH_RN_RUNTIME_PATH],
-    ['@react-native-async-storage/async-storage', OPENPEACH_STORAGE_BRIDGE_PATH],
-    ['expo-secure-store', OPENPEACH_STORAGE_BRIDGE_PATH],
-    ...Object.entries(extraAliases).map(([k, v]) => [k, path.resolve(v)] as const),
   ]);
 
   const realReactPaths = new Set<string>([
@@ -78,152 +201,49 @@ export function createMetroCompatPlugin(
   return {
     name: 'openpeach-metro-compat',
     setup(build) {
-      build.onResolve(
-        {
-          filter:
-            /^(react-native|react(\/jsx-(dev-)?runtime)?|@openpeach\/react-native|@react-native-async-storage\/async-storage|expo-secure-store)$/,
-        },
-        (args) => {
-          // Explicit user alias override wins over defaults
-          if (args.path in extraAliases) {
-            return { path: path.resolve(extraAliases[args.path]!) };
-          }
-          const realReactTarget = realReactMap.get(args.path);
-          if (realReactTarget) {
-            return { path: args.path, namespace: 'openpeach-real-react' };
-          }
-          if (args.path === 'react-native') {
-            return { path: 'react-native', namespace: 'openpeach-rn-cjs' };
-          }
-          if (
-            args.path === '@react-native-async-storage/async-storage' ||
-            args.path === 'expo-secure-store'
-          ) {
-            return { path: args.path, namespace: 'openpeach-storage-bridge' };
-          }
-          const target = aliasMap.get(args.path);
-          if (target) {
-            return { path: target };
-          }
-          return undefined;
+      // 1. Authoritative resolution: explicit aliases > real React / RN > unified BRIDGE_REGISTRY
+      build.onResolve({ filter: /^[^./]/ }, (args) => {
+        if (args.path in extraAliases) {
+          return { path: path.resolve(extraAliases[args.path]!) };
         }
-      );
-
-      // Expo core bridges: expo-location, expo-image, expo-font, expo-image-picker
-      build.onResolve(
-        { filter: /^(expo-location|expo-image|expo-font|expo-image-picker)$/ },
-        (args) => {
-          if (args.path in extraAliases) {
-            return { path: path.resolve(extraAliases[args.path]!) };
-          }
-          return { path: args.path, namespace: 'openpeach-expo-bridge' };
+        if (realReactMap.has(args.path)) {
+          return { path: args.path, namespace: 'openpeach-real-react' };
         }
-      );
-
-      build.onLoad({ filter: /.*/, namespace: 'openpeach-expo-bridge' }, (args) => {
-        const corePath = JSON.stringify(OPENPEACH_EXPO_CORE_PATH);
-        if (args.path === 'expo-location') {
-          return {
-            contents: `import { ExpoLocation } from ${corePath};\nexport const { PermissionStatus, Accuracy, requestForegroundPermissionsAsync, getForegroundPermissionsAsync, getCurrentPositionAsync, watchPositionAsync } = ExpoLocation;\nexport default ExpoLocation;\n`,
-            loader: 'js',
-          };
+        if (args.path === 'react-native') {
+          return { path: 'react-native', namespace: 'openpeach-rn-cjs' };
         }
-        if (args.path === 'expo-image') {
-          return {
-            contents: `import { ExpoImage } from ${corePath};\nexport const { Image } = ExpoImage;\nexport default ExpoImage;\n`,
-            loader: 'js',
-          };
+        if (args.path === '@openpeach/react-native') {
+          return { path: OPENPEACH_RN_RUNTIME_PATH };
         }
-        if (args.path === 'expo-font') {
-          return {
-            contents: `import { ExpoFont } from ${corePath};\nexport const { useFonts, loadAsync, isLoaded, isLoading } = ExpoFont;\nexport default ExpoFont;\n`,
-            loader: 'js',
-          };
-        }
-        if (args.path === 'expo-image-picker') {
-          return {
-            contents: `import { ExpoImagePicker } from ${corePath};\nexport const { MediaTypeOptions, PermissionStatus, requestMediaLibraryPermissionsAsync, getMediaLibraryPermissionsAsync, requestCameraPermissionsAsync, getCameraPermissionsAsync, launchImageLibraryAsync, launchCameraAsync } = ExpoImagePicker;\nexport default ExpoImagePicker;\n`,
-            loader: 'js',
-          };
+        const bridgeEntry = getImplementedBridgeEntry(args.path);
+        if (bridgeEntry) {
+          return { path: bridgeEntry.packageName, namespace: 'openpeach-bridge-registry' };
         }
         return undefined;
       });
 
-      // Keep the absolute host React, OpenPeach RN runtime, Expo core bridge, and storage bridge module paths
-      // external so bundled ESM files import the exact same singleton instances as the host.
+      // 2. Unified bridge registry loader (all implemented Wave 1 / Wave 2 bridges)
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-bridge-registry' }, (args) => {
+        const bridgeEntry = getImplementedBridgeEntry(args.path);
+        if (!bridgeEntry) return undefined;
+        return {
+          contents: generateBridgeWrapperSource(bridgeEntry),
+          loader: 'js',
+        };
+      });
+
+      // 3. Keep host React, OpenPeach RN runtime, and all implemented bridge entrypoints
+      // external so bundled ESM files share the exact same singleton instances as the host.
       build.onResolve({ filter: /.*/ }, (args) => {
+        const bridgeEntrypoints = getImplementedBridgeEntrypoints();
         if (
           realReactPaths.has(args.path) ||
           args.path === OPENPEACH_RN_RUNTIME_PATH ||
-          args.path === OPENPEACH_EXPO_CORE_PATH ||
-          args.path === OPENPEACH_STORAGE_BRIDGE_PATH
+          bridgeEntrypoints.has(args.path)
         ) {
           return { path: args.path, external: true };
         }
         return undefined;
-      });
-
-      build.onLoad({ filter: /.*/, namespace: 'openpeach-storage-bridge' }, (args) => {
-        if (args.path === '@react-native-async-storage/async-storage') {
-          return {
-            contents: `
-              import {
-                AsyncStorage,
-                getItem,
-                setItem,
-                removeItem,
-                mergeItem,
-                multiGet,
-                multiSet,
-                multiRemove,
-                multiMerge,
-                getAllKeys,
-                clear,
-                resetStorageBridges,
-              } from ${JSON.stringify(OPENPEACH_STORAGE_BRIDGE_PATH)};
-              export {
-                AsyncStorage,
-                getItem,
-                setItem,
-                removeItem,
-                mergeItem,
-                multiGet,
-                multiSet,
-                multiRemove,
-                multiMerge,
-                getAllKeys,
-                clear,
-                resetStorageBridges,
-              };
-              export default AsyncStorage;
-            `,
-            loader: 'js',
-          };
-        }
-        return {
-          contents: `
-            import {
-              SecureStore,
-              isAvailableAsync,
-              getItemAsync,
-              setItemAsync,
-              deleteItemAsync,
-              SecureStoreInvalidKeyError,
-              resetStorageBridges,
-            } from ${JSON.stringify(OPENPEACH_STORAGE_BRIDGE_PATH)};
-            export {
-              SecureStore,
-              isAvailableAsync,
-              getItemAsync,
-              setItemAsync,
-              deleteItemAsync,
-              SecureStoreInvalidKeyError,
-              resetStorageBridges,
-            };
-            export default SecureStore;
-          `,
-          loader: 'js',
-        };
       });
 
       build.onLoad({ filter: /.*/, namespace: 'openpeach-real-react' }, (args) => {
@@ -271,6 +291,8 @@ export function createMetroCompatPlugin(
           export const compileAndRegisterNativeModule = undefined;
           export const compileAndLoadDeviceModule = undefined;
           export const createMetroCompatPlugin = undefined;
+          export const createCommunityStubFallbackPlugin = undefined;
+          export const resetCommunityStubDiagnostics = undefined;
           export const bundleReactNativeApp = undefined;
           export const applyReactNativeFlexLayout = undefined;
           export const runReactNativeApp = undefined;
@@ -308,30 +330,10 @@ export function createMetroCompatPlugin(
       }
 
       // Generic fallback shim for uninstalled community `react-native-*` native UI packages
-      build.onResolve({ filter: /^react-native-.+/ }, (args) => {
-        if (aliasMap.has(args.path)) return undefined;
-        return { path: args.path, namespace: 'openpeach-rn-community-stub' };
-      });
-
-      build.onLoad({ filter: /.*/, namespace: 'openpeach-rn-community-stub' }, (args) => ({
-        contents: `
-          const modName = ${JSON.stringify(args.path)};
-          const stub = new Proxy({}, {
-            get(_t, prop) {
-              if (prop === '__esModule') return true;
-              if (prop === 'default') return stub;
-              return (...callArgs) => {
-                const g = globalThis;
-                g.__openpeachCommunityCalls = g.__openpeachCommunityCalls || [];
-                g.__openpeachCommunityCalls.push({ module: modName, method: String(prop), args: callArgs });
-                return undefined;
-              };
-            }
-          });
-          export default stub;
-        `,
-        loader: 'js',
-      }));
+      // when `createMetroCompatPlugin` is used standalone (outside `bundleReactNativeApp`).
+      if (options.includeCommunityFallback !== false) {
+        registerCommunityStubFallback(build, extraAliases, options.diagnosticsSink);
+      }
 
       // Metro parses `.js` files as JSX by default (e.g., Expo's `App.js`).
       build.onLoad({ filter: /\.js$/ }, async (args) => {
@@ -348,6 +350,11 @@ export function createMetroCompatPlugin(
 /**
  * Bundles an unmodified external React Native / Expo entry file using `Bun.build`
  * with Metro-compatible alias & JSX resolution.
+ *
+ * Plugin precedence (strict):
+ *   1. `createMetroCompatPlugin` (explicit aliases, real React/RN, authoritative `BRIDGE_REGISTRY` bridges)
+ *   2. Caller-provided `options.plugins` (e.g. `createProjectResolverPlugin` for assets, tsconfig paths, adapters)
+ *   3. `createCommunityStubFallbackPlugin` (generic Proxy fallback ONLY for unshimmed `react-native-*` modules)
  */
 export async function bundleReactNativeApp(
   options: BundleReactNativeOptions
@@ -362,6 +369,7 @@ export async function bundleReactNativeApp(
     : fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-rn-bundle-'));
   fs.mkdirSync(outDir, { recursive: true });
 
+  const diagnostics: BundlerDiagnostic[] = [];
   const start = performance.now();
   const buildResult = await Bun.build({
     entrypoints: [resolvedEntry],
@@ -374,7 +382,14 @@ export async function bundleReactNativeApp(
       runtime: 'automatic',
       importSource: 'react',
     },
-    plugins: [...(options.plugins ?? []), createMetroCompatPlugin(options.aliases)],
+    plugins: [
+      createMetroCompatPlugin(options.aliases, {
+        includeCommunityFallback: false,
+        diagnosticsSink: diagnostics,
+      }),
+      ...(options.plugins ?? []),
+      createCommunityStubFallbackPlugin(options.aliases, diagnostics),
+    ],
   });
   const durationMs = Math.round((performance.now() - start) * 100) / 100;
 
@@ -398,6 +413,7 @@ export async function bundleReactNativeApp(
     code,
     bytes,
     durationMs,
+    diagnostics,
     loadModule: async <T extends Record<string, unknown> = Record<string, unknown>>() => {
       // Append cache-busting query so repeated bundle executions always evaluate fresh code.
       const url = `file://${bundlePath}?t=${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

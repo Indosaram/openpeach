@@ -1825,10 +1825,36 @@ export {
 
 export {
   createMetroCompatPlugin,
+  createCommunityStubFallbackPlugin,
+  resetCommunityStubDiagnostics,
   bundleReactNativeApp,
+  type BundlerDiagnostic,
+  type CreateMetroCompatPluginOptions,
   type BundleReactNativeOptions,
   type BundledReactNativeApp,
 } from './bundler.ts';
+
+export {
+  BRIDGE_REGISTRY,
+  DEFAULT_BRIDGE_REGISTRY_ENTRIES,
+  EXPO_CORE_BRIDGE_PATH,
+  STORAGE_BRIDGE_PATH,
+  extractCanonicalPackageName,
+  getBridgeEntry,
+  getImplementedBridgeEntry,
+  hasImplementedBridge,
+  isRegisteredBridgePackage,
+  listImplementedBridgePackages,
+  listRegisteredBridgePackages,
+  getImplementedBridgeEntrypoints,
+  registerBridgeEntry,
+  resetBridgeRegistry,
+  generateBridgeWrapperSource,
+  type BridgeStatus,
+  type BridgeCategory,
+  type BridgeRegistryEntry,
+  type ImplementedBridgeRegistryEntry,
+} from './bridges/registry.ts';
 
 export {
   applyReactNativeFlexLayout,
