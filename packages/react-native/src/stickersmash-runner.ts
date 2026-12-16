@@ -410,9 +410,9 @@ function createStickerSmashMetroPlugin(
         path: OPENPEACH_RN_RUNTIME_PATH,
       }));
 
-      // Exclude host-side runner/oracle/compiler/reconciler re-exports inside index.ts when bundling mobile app
+      // Exclude host-side runner/oracle/compiler/reconciler/project-resolver re-exports inside index.ts when bundling mobile app
       build.onResolve(
-        { filter: /^\.\/(rn-runner|bundler|native-module-compiler|reconciler|stickersmash-runner)\.ts$/ },
+        { filter: /^\.\/(rn-runner|bundler|native-module-compiler|reconciler|stickersmash-runner|project-resolver)\.ts$/ },
         (args) => {
           if (args.importer === OPENPEACH_RN_RUNTIME_PATH) {
             return { path: args.path, namespace: 'openpeach-host-only' };
@@ -443,6 +443,15 @@ function createStickerSmashMetroPlugin(
           export const bundleStickerSmashApp = undefined;
           export const captureStickerSmashSimulatorBaseline = undefined;
           export const runStickerSmashApp = undefined;
+          export const DEFAULT_ASSET_HTTP_PREFIX = undefined;
+          export const STATIC_ASSET_MIME_TYPES = undefined;
+          export const ProjectResolutionError = undefined;
+          export const resolveLocalNodeModule = undefined;
+          export const buildStaticAssetRecord = undefined;
+          export const serveProjectAsset = undefined;
+          export const resolveReactNativeProject = undefined;
+          export const createProjectResolverPlugin = undefined;
+          export const bundleResolvedReactNativeProject = undefined;
         `,
         loader: 'js',
       }));

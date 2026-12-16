@@ -1657,3 +1657,26 @@ export {
   type RunStickerSmashResult,
 } from './stickersmash-runner.ts';
 
+export {
+  DEFAULT_ASSET_HTTP_PREFIX,
+  STATIC_ASSET_MIME_TYPES,
+  ProjectResolutionError,
+  resolveLocalNodeModule,
+  buildStaticAssetRecord,
+  serveProjectAsset,
+  resolveReactNativeProject,
+  createProjectResolverPlugin,
+  bundleResolvedReactNativeProject,
+  type ProjectKind,
+  type ProjectAssetKind,
+  type StaticAssetMode,
+  type ResolvedProjectAsset,
+  type LocalPackageResolution,
+  type ResolveProjectOptions,
+  type ResolvedReactNativeProject,
+  type ServedProjectAsset,
+  type ProjectResolverPluginOptions,
+  type BundleResolvedProjectOptions,
+  type BundledResolvedProject,
+} from './project-resolver.ts';
+
