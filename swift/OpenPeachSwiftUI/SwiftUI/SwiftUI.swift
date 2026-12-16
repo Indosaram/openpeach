@@ -201,10 +201,16 @@ public struct DismissAction: Sendable {
     public func callAsFunction() {}
 }
 
-public struct EnvironmentValues: Sendable {
+public protocol EnvironmentKey {
+    associatedtype Value
+    static var defaultValue: Self.Value { get }
+}
+
+public struct EnvironmentValues: @unchecked Sendable {
     public var colorScheme: ColorScheme
     public var dynamicTypeScale: Double
     public var dismiss: DismissAction { DismissAction() }
+    private var customValues: [ObjectIdentifier: Any] = [:]
 
     public init(
         colorScheme: ColorScheme = EnvironmentValues.defaultColorScheme,
@@ -212,6 +218,18 @@ public struct EnvironmentValues: Sendable {
     ) {
         self.colorScheme = colorScheme
         self.dynamicTypeScale = max(0.85, min(1.5, dynamicTypeScale.isFinite ? dynamicTypeScale : 1.0))
+    }
+
+    public subscript<K: EnvironmentKey>(key: K.Type) -> K.Value {
+        get {
+            if let value = customValues[ObjectIdentifier(key)] as? K.Value {
+                return value
+            }
+            return K.defaultValue
+        }
+        set {
+            customValues[ObjectIdentifier(key)] = newValue
+        }
     }
 
     public static var defaultColorScheme: ColorScheme {

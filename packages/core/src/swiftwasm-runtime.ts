@@ -580,6 +580,7 @@ interface OpenFd {
   bytes?: Uint8Array;
   offset: number;
   ino: bigint;
+  hostChannel?: 'db_exec' | 'db_query';
 }
 
 const ERRNO_SUCCESS = 0;
@@ -615,6 +616,14 @@ export interface InstantiateSwiftWasmOptions {
   files?: Record<string, Uint8Array | string>;
   /** Optional overrides for `openpeach_host` WASI/host bridge imports (`db_exec`, `db_query`, `sensor_read`, `media_pick`, `video_cmd`, `ble_scan`). */
   hostImports?: Partial<OpenPeachHostImports>;
+  /** Optional SwiftData host store whose `db_exec`/`db_query` imports bind directly to this Wasm instance's linear memory. */
+  swiftDataHost?: {
+    exec?(req: any): any;
+    query?(req: any): any;
+    createWasmHostImports(
+      getMemoryU8: () => Uint8Array
+    ): Partial<OpenPeachHostImports>;
+  };
   /** When true (default), invokes `op_app_init()` automatically after WASI `_start` if exported. */
   autoInit?: boolean;
 }
@@ -820,6 +829,20 @@ export async function instantiateSwiftWasmLandmarks(
         return ERRNO_SUCCESS;
       }
 
+      if (norm === '.openpeach_host/db_exec' || norm === '.openpeach_host/db_query') {
+        const fd = nextFd++;
+        fds.set(fd, {
+          kind: 'file',
+          name: norm,
+          bytes: new Uint8Array(0),
+          offset: 0,
+          ino: nextIno++,
+          hostChannel: norm.endsWith('db_exec') ? 'db_exec' : 'db_query',
+        });
+        getView().setUint32(openedFdPtr, fd, true);
+        return ERRNO_SUCCESS;
+      }
+
       const file = fileMap.get(norm);
       if (!file) return ERRNO_NOENT;
 
@@ -952,6 +975,48 @@ export async function instantiateSwiftWasmLandmarks(
     fd_write(fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) {
       const dv = getView();
       const u8 = getU8();
+      const entry = fd >= 3 ? fds.get(fd) : undefined;
+      if (entry?.hostChannel) {
+        let total = 0;
+        const chunks: Uint8Array[] = [];
+        for (let i = 0; i < iovsLen; i++) {
+          const ptr = dv.getUint32(iovsPtr + i * 8, true);
+          const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+          chunks.push(u8.slice(ptr, ptr + len));
+          total += len;
+        }
+        const combined = new Uint8Array(total);
+        let pos = 0;
+        for (const chunk of chunks) {
+          combined.set(chunk, pos);
+          pos += chunk.length;
+        }
+        const host = options.swiftDataHost;
+        if (host && typeof host.exec === 'function' && typeof host.query === 'function') {
+          try {
+            const reqObj = JSON.parse(decoder.decode(combined));
+            const respObj =
+              entry.hostChannel === 'db_query' ? host.query(reqObj) : host.exec(reqObj);
+            entry.bytes = encoder.encode(JSON.stringify(respObj));
+            entry.offset = 0;
+          } catch (err) {
+            entry.bytes = encoder.encode(
+              JSON.stringify({
+                ok: false,
+                code: 'MALFORMED_JSON',
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+            entry.offset = 0;
+          }
+        } else {
+          entry.bytes = new Uint8Array(0);
+          entry.offset = 0;
+        }
+        dv.setUint32(nwrittenPtr, total, true);
+        return ERRNO_SUCCESS;
+      }
+
       let total = 0;
       for (let i = 0; i < iovsLen; i++) {
         const ptr = dv.getUint32(iovsPtr + i * 8, true);
@@ -1030,7 +1095,13 @@ export async function instantiateSwiftWasmLandmarks(
     },
   });
 
-  const openpeachHost = createDefaultOpenPeachHostImports(options.hostImports);
+  const swiftDataImports = options.swiftDataHost
+    ? options.swiftDataHost.createWasmHostImports(() => getU8())
+    : undefined;
+  const openpeachHost = createDefaultOpenPeachHostImports({
+    ...(swiftDataImports ?? {}),
+    ...(options.hostImports ?? {}),
+  });
   const openpeachHostProxy = new Proxy(openpeachHost, {
     get(target, prop: string) {
       if (prop in target) return target[prop];
