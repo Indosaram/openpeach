@@ -358,6 +358,9 @@ function buildSkiaParagraph(
 // 3. Real Skia Text Shaping & Measurement
 // ---------------------------------------------------------------------------
 
+const SKIA_TEXT_MEASURE_CACHE = new Map<string, SkiaTextMetrics>();
+const SKIA_TEXT_MEASURE_CACHE_MAX = 2048;
+
 function measureTextSyncWithSkia(
   ck: CanvasKit,
   provider: TypefaceFontProvider,
@@ -380,6 +383,11 @@ function measureTextSyncWithSkia(
 
   const content = String(text);
   const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
+  const cacheKey = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${layoutWidth}|${content}`;
+  const cached = SKIA_TEXT_MEASURE_CACHE.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
 
   let builder: ParagraphBuilder | null = null;
   let paragraph: Paragraph | null = null;
@@ -420,12 +428,17 @@ function measureTextSyncWithSkia(
           : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
 
-    return {
+    const result: SkiaTextMetrics = {
       width: Math.min(layoutWidth, Math.ceil(measuredWidth + 0.5)),
       height: Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100,
       lines: lines.length > 0 ? lines : [content],
       lineMetrics,
     };
+    if (SKIA_TEXT_MEASURE_CACHE.size >= SKIA_TEXT_MEASURE_CACHE_MAX) {
+      SKIA_TEXT_MEASURE_CACHE.clear();
+    }
+    SKIA_TEXT_MEASURE_CACHE.set(cacheKey, result);
+    return result;
   } finally {
     paragraph?.delete();
     builder?.delete();
