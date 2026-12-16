@@ -2005,22 +2005,27 @@ public struct List<Content: View>: View, OpenPeachSceneEmit {
     }
 }
 
-public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content: View>: View, OpenPeachSceneEmit {
+public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content> {
+    public let data: Data
+    public let idExtractor: (Data.Element) -> String
+    public let content: (Data.Element) -> Content
+
+    public init(_ data: Data, _openPeachIdExtractor: @escaping (Data.Element) -> String, _openPeachContent: @escaping (Data.Element) -> Content) {
+        self.data = data
+        self.idExtractor = _openPeachIdExtractor
+        self.content = _openPeachContent
+    }
+}
+
+extension ForEach: View, OpenPeachSceneEmit where Content: View {
     public typealias Body = Never
-    private let data: Data
-    private let idExtractor: (Data.Element) -> String
-    private let content: (Data.Element) -> Content
 
     public init(_ data: Data, @ViewBuilder content: @escaping (Data.Element) -> Content) where Data.Element: Identifiable, ID == Data.Element.ID {
-        self.data = data
-        self.idExtractor = { String(describing: $0.id) }
-        self.content = content
+        self.init(data, _openPeachIdExtractor: { String(describing: $0.id) }, _openPeachContent: content)
     }
 
     public init(_ data: Data, id: KeyPath<Data.Element, ID>, @ViewBuilder content: @escaping (Data.Element) -> Content) {
-        self.data = data
-        self.idExtractor = { String(describing: $0[keyPath: id]) }
-        self.content = content
+        self.init(data, _openPeachIdExtractor: { String(describing: $0[keyPath: id]) }, _openPeachContent: content)
     }
 
     public var body: Never { fatalError() }
@@ -3171,7 +3176,7 @@ public struct AsyncImage<Content: View>: View, OpenPeachSceneEmit {
     }
 }
 
-extension ForEach where Data == Range<Int>, ID == Int {
+extension ForEach where Data == Range<Int>, ID == Int, Content: View {
     public init(_ data: Range<Int>, @ViewBuilder content: @escaping (Int) -> Content) {
         self.init(data, id: \.self, content: content)
     }
@@ -3184,7 +3189,7 @@ extension ForEach where Data == Range<Int>, ID == Int {
     }
 }
 
-extension ForEach {
+extension ForEach where Content: View {
     public func onDelete(perform action: ((IndexSet) -> Void)?) -> ModifiedView<Self> {
         _ = action
         return ModifiedView(content: self) { node in

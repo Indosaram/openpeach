@@ -8,7 +8,7 @@
  * Zero app-specific identifiers or hardcoded screen layouts.
  */
 
-import type { SceneNodeInput, TimingAnimationConfig, TimingEasing, VectorDrawList } from './scene.ts';
+import type { SceneNodeInput, TimingAnimationConfig, TimingEasing, VectorDrawList, VectorOp } from './scene.ts';
 import {
   buildIOSAlertDialog,
   buildIOSSheetCard,
@@ -1477,6 +1477,850 @@ function lowerSwiftUIVectorNode(
   };
 }
 
+// ============================================================================
+// Swift Charts Lowering (Chart -> VectorDrawList + Axis/Legend SceneTree)
+// ============================================================================
+
+interface ChartPlottableDict {
+  label?: string;
+  kind?: 'number' | 'string' | 'date';
+  numericValue?: number;
+  stringValue?: string;
+}
+
+interface ChartDimensionDict {
+  kind?: 'automatic' | 'fixed' | 'ratio' | 'inset';
+  value?: number;
+}
+
+interface ChartMarkDict {
+  kind?: 'bar' | 'line' | 'area' | 'point' | 'rule' | 'sector';
+  x?: ChartPlottableDict;
+  y?: ChartPlottableDict;
+  xStart?: ChartPlottableDict;
+  xEnd?: ChartPlottableDict;
+  yStart?: ChartPlottableDict;
+  yEnd?: ChartPlottableDict;
+  angle?: ChartPlottableDict;
+  innerRadius?: ChartDimensionDict;
+  outerRadius?: ChartDimensionDict;
+  angularInset?: number;
+  width?: ChartDimensionDict;
+  height?: ChartDimensionDict;
+  stacking?: 'standard' | 'normalized' | 'center' | 'unstacked';
+  color?: string;
+  series?: string;
+  seriesLabel?: string;
+  positionBy?: string;
+  interpolationMethod?: 'linear' | 'cardinal' | 'catmullRom' | 'monotone' | 'stepStart' | 'stepCenter' | 'stepEnd';
+  cornerRadius?: number;
+  opacity?: number;
+  lineWidth?: number;
+  lineDash?: number[];
+  symbol?: string;
+  symbolSize?: number;
+}
+
+interface ChartSpecDict {
+  marks?: ChartMarkDict[];
+  xAxisVisibility?: 'automatic' | 'visible' | 'hidden';
+  yAxisVisibility?: 'automatic' | 'visible' | 'hidden';
+  legendVisibility?: 'automatic' | 'visible' | 'hidden';
+  legendPosition?: 'automatic' | 'bottom' | 'top' | 'leading' | 'trailing';
+  seriesColors?: Record<string, string>;
+  seriesColorRange?: string[];
+  proposedWidth?: number;
+  proposedHeight?: number;
+}
+
+const CHART_DEFAULT_PALETTE = [
+  '#007AFF', // Blue
+  '#34C759', // Green
+  '#FF9500', // Orange
+  '#FF3B30', // Red
+  '#AF52DE', // Purple
+  '#5AC8FA', // Cyan
+  '#FF2D55', // Pink
+  '#FFCC00', // Yellow
+];
+
+function safeFinite(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function formatChartTick(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  if (Math.abs(value) < 1e-9) return '0';
+  if (Math.abs(value - Math.round(value)) < 1e-6) {
+    return String(Math.round(value));
+  }
+  return Number(value.toFixed(2)).toString();
+}
+
+function computeNiceTicks(rawMin: number, rawMax: number, targetCount = 4): {
+  min: number;
+  max: number;
+  ticks: number[];
+} {
+  let lo = Number.isFinite(rawMin) ? rawMin : 0;
+  let hi = Number.isFinite(rawMax) ? rawMax : 1;
+  if (lo > hi) {
+    const tmp = lo;
+    lo = hi;
+    hi = tmp;
+  }
+  if (lo > 0) lo = 0; // Anchor positive bar/line charts at 0 like Apple Charts
+  if (Math.abs(hi - lo) < 1e-9) {
+    hi = lo === 0 ? 1 : lo + Math.abs(lo) * 0.5 + 1;
+  }
+
+  const range = hi - lo;
+  const roughStep = range / Math.max(1, targetCount);
+  const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+  const norm = roughStep / mag;
+  const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+  const step = niceNorm * mag;
+
+  const niceMin = Math.floor(lo / step) * step;
+  const niceMax = Math.ceil(hi / step) * step;
+  const ticks: number[] = [];
+  for (let v = niceMin; v <= niceMax + step * 0.001 && ticks.length < 12; v += step) {
+    ticks.push(Math.abs(v) < 1e-9 ? 0 : Number(v.toFixed(6)));
+  }
+  if (ticks.length < 2) {
+    return { min: niceMin, max: niceMax > niceMin ? niceMax : niceMin + 1, ticks: [niceMin, niceMin + 1] };
+  }
+  return { min: ticks[0]!, max: ticks[ticks.length - 1]!, ticks };
+}
+
+function buildCurvePath(
+  pts: Array<[number, number]>,
+  method: ChartMarkDict['interpolationMethod'] = 'linear'
+): string {
+  if (pts.length === 0) return '';
+  const fmt = (n: number) => Number(n.toFixed(2));
+  const [x0, y0] = pts[0]!;
+  let d = `M ${fmt(x0)} ${fmt(y0)}`;
+  if (pts.length === 1) return d;
+
+  if (method === 'stepStart') {
+    for (let i = 1; i < pts.length; i++) {
+      const [px, py] = pts[i]!;
+      d += ` V ${fmt(py)} H ${fmt(px)}`;
+    }
+    return d;
+  }
+  if (method === 'stepEnd') {
+    for (let i = 1; i < pts.length; i++) {
+      const [px, py] = pts[i]!;
+      d += ` H ${fmt(px)} V ${fmt(py)}`;
+    }
+    return d;
+  }
+  if (method === 'stepCenter') {
+    for (let i = 1; i < pts.length; i++) {
+      const [prevX] = pts[i - 1]!;
+      const [px, py] = pts[i]!;
+      const midX = (prevX + px) / 2;
+      d += ` H ${fmt(midX)} V ${fmt(py)} H ${fmt(px)}`;
+    }
+    return d;
+  }
+  if (method === 'catmullRom' || method === 'cardinal' || method === 'monotone') {
+    const tension = method === 'cardinal' ? 0.2 : 0.25;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[Math.max(0, i - 1)]!;
+      const p1 = pts[i]!;
+      const p2 = pts[i + 1]!;
+      const p3 = pts[Math.min(pts.length - 1, i + 2)]!;
+      const cp1x = p1[0] + (p2[0] - p0[0]) * tension;
+      const cp1y = p1[1] + (p2[1] - p0[1]) * tension;
+      const cp2x = p2[0] - (p3[0] - p1[0]) * tension;
+      const cp2y = p2[1] - (p3[1] - p1[1]) * tension;
+      d += ` C ${fmt(cp1x)} ${fmt(cp1y)} ${fmt(cp2x)} ${fmt(cp2y)} ${fmt(p2[0])} ${fmt(p2[1])}`;
+    }
+    return d;
+  }
+
+  for (let i = 1; i < pts.length; i++) {
+    const [px, py] = pts[i]!;
+    d += ` L ${fmt(px)} ${fmt(py)}`;
+  }
+  return d;
+}
+
+function buildSectorArcPath(
+  cx: number,
+  cy: number,
+  outerR: number,
+  innerR: number,
+  startAngle: number,
+  endAngle: number
+): string {
+  const fmt = (n: number) => Number(n.toFixed(2));
+  const sweep = endAngle - startAngle;
+  if (sweep <= 1e-6 || outerR <= 0) return '';
+
+  // Full 360-degree circle/ring must be split into two 180-degree arcs so SVG A does not degenerate
+  if (sweep >= Math.PI * 2 - 1e-4) {
+    const mid = startAngle + Math.PI;
+    const ox0 = cx + outerR * Math.cos(startAngle);
+    const oy0 = cy + outerR * Math.sin(startAngle);
+    const ox1 = cx + outerR * Math.cos(mid);
+    const oy1 = cy + outerR * Math.sin(mid);
+    if (innerR > 0.5) {
+      const ix0 = cx + innerR * Math.cos(startAngle);
+      const iy0 = cy + innerR * Math.sin(startAngle);
+      const ix1 = cx + innerR * Math.cos(mid);
+      const iy1 = cy + innerR * Math.sin(mid);
+      return (
+        `M ${fmt(ox0)} ${fmt(oy0)} ` +
+        `A ${fmt(outerR)} ${fmt(outerR)} 0 1 1 ${fmt(ox1)} ${fmt(oy1)} ` +
+        `A ${fmt(outerR)} ${fmt(outerR)} 0 1 1 ${fmt(ox0)} ${fmt(oy0)} ` +
+        `M ${fmt(ix0)} ${fmt(iy0)} ` +
+        `A ${fmt(innerR)} ${fmt(innerR)} 0 1 0 ${fmt(ix1)} ${fmt(iy1)} ` +
+        `A ${fmt(innerR)} ${fmt(innerR)} 0 1 0 ${fmt(ix0)} ${fmt(iy0)} Z`
+      );
+    }
+    return (
+      `M ${fmt(ox0)} ${fmt(oy0)} ` +
+      `A ${fmt(outerR)} ${fmt(outerR)} 0 1 1 ${fmt(ox1)} ${fmt(oy1)} ` +
+      `A ${fmt(outerR)} ${fmt(outerR)} 0 1 1 ${fmt(ox0)} ${fmt(oy0)} Z`
+    );
+  }
+
+  const largeArc = sweep > Math.PI ? 1 : 0;
+  const oxStart = cx + outerR * Math.cos(startAngle);
+  const oyStart = cy + outerR * Math.sin(startAngle);
+  const oxEnd = cx + outerR * Math.cos(endAngle);
+  const oyEnd = cy + outerR * Math.sin(endAngle);
+
+  if (innerR > 0.5) {
+    const ixEnd = cx + innerR * Math.cos(endAngle);
+    const iyEnd = cy + innerR * Math.sin(endAngle);
+    const ixStart = cx + innerR * Math.cos(startAngle);
+    const iyStart = cy + innerR * Math.sin(startAngle);
+    return (
+      `M ${fmt(oxStart)} ${fmt(oyStart)} ` +
+      `A ${fmt(outerR)} ${fmt(outerR)} 0 ${largeArc} 1 ${fmt(oxEnd)} ${fmt(oyEnd)} ` +
+      `L ${fmt(ixEnd)} ${fmt(iyEnd)} ` +
+      `A ${fmt(innerR)} ${fmt(innerR)} 0 ${largeArc} 0 ${fmt(ixStart)} ${fmt(iyStart)} Z`
+    );
+  }
+
+  return (
+    `M ${fmt(cx)} ${fmt(cy)} ` +
+    `L ${fmt(oxStart)} ${fmt(oyStart)} ` +
+    `A ${fmt(outerR)} ${fmt(outerR)} 0 ${largeArc} 1 ${fmt(oxEnd)} ${fmt(oyEnd)} Z`
+  );
+}
+
+function lowerSwiftUIChart(
+  node: SwiftUISceneNode,
+  containerWidth: number,
+  translateX: number,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const spec = (node.meta?.chartSpec as ChartSpecDict | undefined) ?? {};
+  const marks: ChartMarkDict[] = Array.isArray(spec.marks) ? spec.marks : [];
+
+  const width =
+    typeof node.style?.width === 'number' && Number.isFinite(node.style.width) && node.style.width > 0
+      ? node.style.width
+      : typeof spec.proposedWidth === 'number' && Number.isFinite(spec.proposedWidth) && spec.proposedWidth > 0
+        ? spec.proposedWidth
+        : Math.max(120, containerWidth);
+  const height =
+    typeof node.style?.height === 'number' && Number.isFinite(node.style.height) && node.style.height > 0
+      ? node.style.height
+      : typeof spec.proposedHeight === 'number' && Number.isFinite(spec.proposedHeight) && spec.proposedHeight > 0
+        ? spec.proposedHeight
+        : 240;
+
+  const palette =
+    Array.isArray(spec.seriesColorRange) && spec.seriesColorRange.length > 0
+      ? spec.seriesColorRange
+      : CHART_DEFAULT_PALETTE;
+  const explicitSeriesColors = spec.seriesColors ?? {};
+
+  // Build ordered unique series list and color map
+  const seriesOrder: string[] = [];
+  const seriesColorMap = new Map<string, string>();
+  const resolveMarkColor = (mark: ChartMarkDict, fallbackSeriesIndex = 0): string => {
+    if (typeof mark.color === 'string' && mark.color.length > 0) {
+      return mark.color;
+    }
+    if (typeof mark.series === 'string' && mark.series.length > 0) {
+      if (!seriesColorMap.has(mark.series)) {
+        const idx = seriesOrder.length;
+        seriesOrder.push(mark.series);
+        const col =
+          explicitSeriesColors[mark.series] ?? palette[idx % palette.length]!;
+        seriesColorMap.set(mark.series, col);
+      }
+      return seriesColorMap.get(mark.series)!;
+    }
+    return palette[fallbackSeriesIndex % palette.length]!;
+  };
+
+  // Pre-populate series order deterministically
+  for (const m of marks) {
+    if (typeof m.series === 'string' && m.series.length > 0) {
+      resolveMarkColor(m);
+    }
+  }
+
+  const legendVis = spec.legendVisibility ?? 'automatic';
+  const showLegend =
+    legendVis === 'visible'
+      ? seriesOrder.length > 0
+      : legendVis === 'automatic'
+        ? seriesOrder.length > 1
+        : false;
+  const legendHeight = showLegend ? 24 : 0;
+
+  const hasSectorMarks = marks.some((m) => m.kind === 'sector');
+  const ops: VectorOp[] = [];
+  const overlayChildren: SceneNodeInput[] = [];
+  const gridColor = rt.isDark ? '#38383A' : '#E5E5EA';
+  const axisLabelColor = rt.isDark ? '#AEAEB2' : '#6C6C70';
+
+  if (hasSectorMarks) {
+    const sectorMarks = marks.filter((m) => m.kind === 'sector');
+    const pad = 12;
+    const plotW = Math.max(20, width - pad * 2);
+    const plotH = Math.max(20, height - legendHeight - pad * 2);
+    const cx = pad + plotW / 2;
+    const cy = pad + plotH / 2;
+    const maxRadius = Math.max(8, Math.min(plotW, plotH) / 2);
+
+    const values = sectorMarks.map((m) => Math.max(0, safeFinite(m.angle?.numericValue, 0)));
+    const total = values.reduce((a, b) => a + b, 0);
+
+    if (total <= 1e-9) {
+      // Empty / zero-value sector chart: render clean neutral ring without NaN
+      const emptyPath = buildSectorArcPath(cx, cy, maxRadius, maxRadius * 0.55, -Math.PI / 2, Math.PI * 1.5);
+      ops.push({
+        type: 'path',
+        d: emptyPath,
+        fillRule: 'evenodd',
+        paint: { fill: gridColor },
+      });
+    } else {
+      let currentAngle = -Math.PI / 2; // 12 o'clock
+      sectorMarks.forEach((m, idx) => {
+        const val = values[idx]!;
+        if (val <= 0) return;
+        const sweep = (val / total) * Math.PI * 2;
+        const insetPx = Math.max(0, safeFinite(m.angularInset, 0));
+        const halfGapRad = Math.min(sweep * 0.2, insetPx / Math.max(1, maxRadius) / 2);
+        const startA = currentAngle + halfGapRad;
+        const endA = currentAngle + sweep - halfGapRad;
+        currentAngle += sweep;
+
+        let outerR = maxRadius;
+        if (m.outerRadius?.kind === 'inset') {
+          outerR = Math.max(4, maxRadius - Math.max(0, safeFinite(m.outerRadius.value, 0)));
+        } else if (m.outerRadius?.kind === 'ratio') {
+          outerR = Math.max(4, maxRadius * Math.min(1, Math.max(0.1, safeFinite(m.outerRadius.value, 1))));
+        } else if (m.outerRadius?.kind === 'fixed') {
+          outerR = Math.max(4, Math.min(maxRadius, safeFinite(m.outerRadius.value, maxRadius)));
+        }
+
+        let innerR = 0;
+        if (m.innerRadius?.kind === 'ratio') {
+          innerR = outerR * Math.min(0.95, Math.max(0, safeFinite(m.innerRadius.value, 0)));
+        } else if (m.innerRadius?.kind === 'fixed') {
+          innerR = Math.min(outerR * 0.95, Math.max(0, safeFinite(m.innerRadius.value, 0)));
+        }
+
+        const color = resolveMarkColor(m, idx);
+        const d = buildSectorArcPath(cx, cy, outerR, innerR, startA, endA);
+        if (d) {
+          ops.push({
+            type: 'path',
+            d,
+            fillRule: innerR > 0.5 && sweep >= Math.PI * 2 - 1e-4 ? 'evenodd' : 'nonzero',
+            paint: {
+              fill: color,
+              opacity: m.opacity !== undefined ? Math.max(0, Math.min(1, safeFinite(m.opacity, 1))) : undefined,
+            },
+          });
+        }
+      });
+    }
+  } else {
+    // Cartesian chart mode (BarMark, LineMark, AreaMark, PointMark, RuleMark, or empty [])
+    const showXAxis = (spec.xAxisVisibility ?? 'automatic') !== 'hidden';
+    const showYAxis = (spec.yAxisVisibility ?? 'automatic') !== 'hidden';
+
+    const padLeft = showYAxis ? 44 : 12;
+    const padRight = 16;
+    const padTop = 14;
+    const padBottom = (showXAxis ? 26 : 10) + legendHeight;
+
+    const plotLeft = padLeft;
+    const plotTop = padTop;
+    const plotW = Math.max(20, width - padLeft - padRight);
+    const plotH = Math.max(20, height - padTop - padBottom);
+    const plotBottom = plotTop + plotH;
+
+    // Determine X domain (categorical vs numeric)
+    const xBoxes: ChartPlottableDict[] = [];
+    for (const m of marks) {
+      if (m.x) xBoxes.push(m.x);
+      if (m.xStart) xBoxes.push(m.xStart);
+      if (m.xEnd) xBoxes.push(m.xEnd);
+    }
+    const isCategoricalX =
+      xBoxes.length === 0 || xBoxes.some((b) => b.kind === 'string' || b.numericValue === undefined);
+
+    const categories: string[] = [];
+    const categoryIndex = new Map<string, number>();
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+
+    if (isCategoricalX) {
+      for (const b of xBoxes) {
+        const key = b.stringValue ?? '';
+        if (!categoryIndex.has(key)) {
+          categoryIndex.set(key, categories.length);
+          categories.push(key);
+        }
+      }
+    } else {
+      for (const b of xBoxes) {
+        const n = safeFinite(b.numericValue, 0);
+        if (n < minX) minX = n;
+        if (n > maxX) maxX = n;
+      }
+      if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+        minX = 0;
+        maxX = 1;
+      } else if (Math.abs(maxX - minX) < 1e-9) {
+        minX -= 1;
+        maxX += 1;
+      }
+    }
+
+    const mapX = (box: ChartPlottableDict | undefined): number => {
+      if (!box) return plotLeft;
+      if (isCategoricalX) {
+        const idx = categoryIndex.get(box.stringValue ?? '') ?? 0;
+        const count = Math.max(1, categories.length);
+        return plotLeft + ((idx + 0.5) / count) * plotW;
+      }
+      const n = safeFinite(box.numericValue, minX);
+      const t = (n - minX) / Math.max(1e-9, maxX - minX);
+      return plotLeft + Math.max(0, Math.min(1, t)) * plotW;
+    };
+
+    // Determine Y domain
+    let rawMinY = Number.POSITIVE_INFINITY;
+    let rawMaxY = Number.NEGATIVE_INFINITY;
+    for (const m of marks) {
+      for (const yBox of [m.y, m.yStart, m.yEnd]) {
+        if (yBox && typeof yBox.numericValue === 'number' && Number.isFinite(yBox.numericValue)) {
+          if (yBox.numericValue < rawMinY) rawMinY = yBox.numericValue;
+          if (yBox.numericValue > rawMaxY) rawMaxY = yBox.numericValue;
+        }
+      }
+    }
+    if (!Number.isFinite(rawMinY) || !Number.isFinite(rawMaxY)) {
+      rawMinY = 0;
+      rawMaxY = 1;
+    }
+    const yScale = computeNiceTicks(rawMinY, rawMaxY, 4);
+    const ySpan = Math.max(1e-9, yScale.max - yScale.min);
+    const mapY = (val: number): number => {
+      const clamped = Number.isFinite(val) ? val : yScale.min;
+      const t = (clamped - yScale.min) / ySpan;
+      return plotBottom - t * plotH;
+    };
+    const zeroY = mapY(Math.max(yScale.min, Math.min(yScale.max, 0)));
+
+    // 1. Horizontal gridlines + Y-axis labels
+    for (let i = 0; i < yScale.ticks.length; i++) {
+      const tickVal = yScale.ticks[i]!;
+      const ty = mapY(tickVal);
+      ops.push({
+        type: 'line',
+        x1: plotLeft,
+        y1: ty,
+        x2: plotLeft + plotW,
+        y2: ty,
+        paint: {
+          stroke: gridColor,
+          strokeWidth: i === 0 ? 1.25 : 0.75,
+        },
+      });
+      if (showYAxis) {
+        overlayChildren.push({
+          type: 'Text',
+          testID: `swiftui-chart-y-label-${i}`,
+          text: formatChartTick(tickVal),
+          style: {
+            position: 'absolute',
+            left: 2,
+            top: Math.max(0, ty - 7),
+            width: Math.max(20, padLeft - 8),
+            fontSize: 10,
+            color: axisLabelColor,
+            textAlign: 'right',
+          },
+        });
+      }
+    }
+
+    // 2. X-axis labels
+    if (showXAxis) {
+      if (isCategoricalX && categories.length > 0) {
+        const bandW = plotW / categories.length;
+        categories.forEach((cat, idx) => {
+          const cx = plotLeft + (idx + 0.5) * bandW;
+          const labelW = Math.max(24, Math.min(80, bandW));
+          overlayChildren.push({
+            type: 'Text',
+            testID: `swiftui-chart-x-label-${idx}`,
+            text: cat,
+            style: {
+              position: 'absolute',
+              left: Math.max(0, Math.min(width - labelW, cx - labelW / 2)),
+              top: plotBottom + 5,
+              width: labelW,
+              fontSize: 10,
+              color: axisLabelColor,
+              textAlign: 'center',
+            },
+          });
+        });
+      } else if (!isCategoricalX) {
+        const xTicks = computeNiceTicks(minX, maxX, 4).ticks;
+        xTicks.forEach((tv, idx) => {
+          const tx = plotLeft + ((tv - minX) / Math.max(1e-9, maxX - minX)) * plotW;
+          const labelW = 40;
+          overlayChildren.push({
+            type: 'Text',
+            testID: `swiftui-chart-x-label-${idx}`,
+            text: formatChartTick(tv),
+            style: {
+              position: 'absolute',
+              left: Math.max(0, Math.min(width - labelW, tx - labelW / 2)),
+              top: plotBottom + 5,
+              width: labelW,
+              fontSize: 10,
+              color: axisLabelColor,
+              textAlign: 'center',
+            },
+          });
+        });
+      }
+    }
+
+    // 3. Lower AreaMarks (grouped by series)
+    const areaMarks = marks.filter((m) => m.kind === 'area');
+    if (areaMarks.length > 0) {
+      const areaGroups = new Map<string, ChartMarkDict[]>();
+      for (const m of areaMarks) {
+        const key = m.series ?? '__default__';
+        if (!areaGroups.has(key)) areaGroups.set(key, []);
+        areaGroups.get(key)!.push(m);
+      }
+      let gIdx = 0;
+      for (const [, group] of areaGroups) {
+        const color = resolveMarkColor(group[0]!, gIdx++);
+        const topPts: Array<[number, number]> = group.map((m) => [
+          mapX(m.x),
+          mapY(safeFinite(m.yEnd?.numericValue ?? m.y?.numericValue, 0)),
+        ]);
+        const botPts: Array<[number, number]> = group.map((m) => [
+          mapX(m.x),
+          m.yStart ? mapY(safeFinite(m.yStart.numericValue, 0)) : zeroY,
+        ]);
+        if (topPts.length >= 2) {
+          const topD = buildCurvePath(topPts, group[0]!.interpolationMethod ?? 'linear');
+          const lastBot = botPts[botPts.length - 1]!;
+          let closedD = `${topD} L ${Number(lastBot[0].toFixed(2))} ${Number(lastBot[1].toFixed(2))}`;
+          for (let i = botPts.length - 2; i >= 0; i--) {
+            closedD += ` L ${Number(botPts[i]![0].toFixed(2))} ${Number(botPts[i]![1].toFixed(2))}`;
+          }
+          closedD += ' Z';
+          ops.push({
+            type: 'path',
+            d: closedD,
+            paint: {
+              fill: color,
+              fillOpacity: group[0]!.opacity !== undefined ? Math.max(0, Math.min(1, group[0]!.opacity)) : 0.28,
+            },
+          });
+          ops.push({
+            type: 'path',
+            d: topD,
+            paint: {
+              stroke: color,
+              strokeWidth: safeFinite(group[0]!.lineWidth, 2),
+              strokeLineCap: 'round',
+              strokeLineJoin: 'round',
+            },
+          });
+        }
+      }
+    }
+
+    // 4. Lower BarMarks (supporting grouped multi-series bars & range bars)
+    const barMarks = marks.filter((m) => m.kind === 'bar');
+    if (barMarks.length > 0) {
+      const barSeriesNames: string[] = [];
+      for (const m of barMarks) {
+        const s = m.series ?? '__default__';
+        if (!barSeriesNames.includes(s)) barSeriesNames.push(s);
+      }
+      const numGroups = Math.max(1, barSeriesNames.length);
+      const numCats = isCategoricalX ? Math.max(1, categories.length) : Math.max(1, barMarks.length / numGroups);
+      const bandW = plotW / numCats;
+      const groupPad = Math.min(12, bandW * 0.22);
+      const innerGap = numGroups > 1 ? 3 : 0;
+      const autoBarW = Math.max(
+        4,
+        (bandW - groupPad - innerGap * (numGroups - 1)) / numGroups
+      );
+
+      barMarks.forEach((m, idx) => {
+        const sKey = m.series ?? '__default__';
+        const sIdx = Math.max(0, barSeriesNames.indexOf(sKey));
+        const color = resolveMarkColor(m, sIdx);
+        const barW =
+          m.width?.kind === 'fixed'
+            ? Math.max(2, safeFinite(m.width.value, autoBarW))
+            : m.width?.kind === 'ratio'
+              ? Math.max(2, autoBarW * Math.min(1, Math.max(0.1, safeFinite(m.width.value, 0.8))))
+              : autoBarW;
+
+        const centerX = mapX(m.x);
+        const totalGroupW = barW * numGroups + innerGap * (numGroups - 1);
+        const x = centerX - totalGroupW / 2 + sIdx * (barW + innerGap);
+
+        const yValTop = safeFinite(m.yEnd?.numericValue ?? m.y?.numericValue, 0);
+        const yValBot = m.yStart ? safeFinite(m.yStart.numericValue, 0) : 0;
+        const y1 = mapY(Math.max(yValTop, yValBot));
+        const y2 = mapY(Math.min(yValTop, yValBot));
+        const barH = Math.max(0, y2 - y1);
+        const rx = m.cornerRadius !== undefined ? Math.max(0, safeFinite(m.cornerRadius, 0)) : Math.min(4, barW / 4);
+
+        if (barH > 0) {
+          ops.push({
+            type: 'rect',
+            x,
+            y: y1,
+            width: barW,
+            height: barH,
+            rx,
+            ry: rx,
+            paint: {
+              fill: color,
+              opacity: m.opacity !== undefined ? Math.max(0, Math.min(1, safeFinite(m.opacity, 1))) : undefined,
+            },
+          });
+        } else if (idx >= 0) {
+          // Zero-value bar: draw a hairline indicator at baseline without NaN
+          ops.push({
+            type: 'line',
+            x1: x,
+            y1: zeroY,
+            x2: x + barW,
+            y2: zeroY,
+            paint: { stroke: color, strokeWidth: 1.5 },
+          });
+        }
+      });
+    }
+
+    // 5. Lower RuleMarks
+    const ruleMarks = marks.filter((m) => m.kind === 'rule');
+    ruleMarks.forEach((m, idx) => {
+      const color = resolveMarkColor(m, idx);
+      const isHorizontal = m.y !== undefined && m.yStart === undefined && m.yEnd === undefined;
+      if (isHorizontal) {
+        const y = mapY(safeFinite(m.y?.numericValue, 0));
+        const x1 = m.xStart ? mapX(m.xStart) : plotLeft;
+        const x2 = m.xEnd ? mapX(m.xEnd) : plotLeft + plotW;
+        ops.push({
+          type: 'line',
+          x1,
+          y1: y,
+          x2,
+          y2: y,
+          paint: {
+            stroke: color,
+            strokeWidth: safeFinite(m.lineWidth, 1.5),
+            ...(Array.isArray(m.lineDash) && m.lineDash.length > 0 ? { strokeDashArray: m.lineDash } : {}),
+          },
+        });
+      } else {
+        const x = mapX(m.x);
+        const y1 = m.yStart ? mapY(safeFinite(m.yStart.numericValue, 0)) : plotTop;
+        const y2 = m.yEnd ? mapY(safeFinite(m.yEnd.numericValue, 0)) : plotBottom;
+        ops.push({
+          type: 'line',
+          x1: x,
+          y1,
+          x2: x,
+          y2,
+          paint: {
+            stroke: color,
+            strokeWidth: safeFinite(m.lineWidth, 1.5),
+            ...(Array.isArray(m.lineDash) && m.lineDash.length > 0 ? { strokeDashArray: m.lineDash } : {}),
+          },
+        });
+      }
+    });
+
+    // 6. Lower LineMarks (grouped by series)
+    const lineMarks = marks.filter((m) => m.kind === 'line');
+    if (lineMarks.length > 0) {
+      const lineGroups = new Map<string, ChartMarkDict[]>();
+      for (const m of lineMarks) {
+        const key = m.series ?? '__default__';
+        if (!lineGroups.has(key)) lineGroups.set(key, []);
+        lineGroups.get(key)!.push(m);
+      }
+      let gIdx = 0;
+      for (const [, group] of lineGroups) {
+        const color = resolveMarkColor(group[0]!, gIdx++);
+        const pts: Array<[number, number]> = group.map((m) => [
+          mapX(m.x),
+          mapY(safeFinite(m.y?.numericValue, 0)),
+        ]);
+        if (pts.length >= 2) {
+          const d = buildCurvePath(pts, group[0]!.interpolationMethod ?? 'linear');
+          ops.push({
+            type: 'path',
+            d,
+            paint: {
+              stroke: color,
+              strokeWidth: safeFinite(group[0]!.lineWidth, 2.5),
+              strokeLineCap: 'round',
+              strokeLineJoin: 'round',
+              opacity: group[0]!.opacity !== undefined ? Math.max(0, Math.min(1, safeFinite(group[0]!.opacity, 1))) : undefined,
+              ...(Array.isArray(group[0]!.lineDash) && group[0]!.lineDash!.length > 0
+                ? { strokeDashArray: group[0]!.lineDash }
+                : {}),
+            },
+          });
+        } else if (pts.length === 1) {
+          ops.push({
+            type: 'circle',
+            cx: pts[0]![0],
+            cy: pts[0]![1],
+            r: 3.5,
+            paint: { fill: color },
+          });
+        }
+      }
+    }
+
+    // 7. Lower PointMarks
+    const pointMarks = marks.filter((m) => m.kind === 'point');
+    pointMarks.forEach((m, idx) => {
+      const color = resolveMarkColor(m, idx);
+      const px = mapX(m.x);
+      const py = mapY(safeFinite(m.y?.numericValue, 0));
+      const area = safeFinite(m.symbolSize, 64);
+      const r = Math.max(2.5, Math.min(16, Math.sqrt(Math.max(4, area) / Math.PI)));
+      ops.push({
+        type: 'circle',
+        cx: px,
+        cy: py,
+        r,
+        paint: {
+          fill: color,
+          opacity: m.opacity !== undefined ? Math.max(0, Math.min(1, safeFinite(m.opacity, 1))) : undefined,
+        },
+      });
+    });
+  }
+
+  // Optional Legend Row
+  if (showLegend && seriesOrder.length > 0) {
+    const legendItems: SceneNodeInput[] = seriesOrder.map((seriesName, idx) => ({
+      type: 'View',
+      testID: `swiftui-chart-legend-item-${idx}`,
+      style: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 4,
+      },
+      children: [
+        {
+          type: 'View',
+          style: {
+            width: 8,
+            height: 8,
+            borderRadius: 4,
+            backgroundColor: seriesColorMap.get(seriesName) ?? palette[idx % palette.length]!,
+          },
+        },
+        {
+          type: 'Text',
+          text: seriesName,
+          style: {
+            fontSize: 10,
+            color: axisLabelColor,
+          },
+        },
+      ],
+    }));
+
+    overlayChildren.push({
+      type: 'View',
+      testID: 'swiftui-chart-legend',
+      style: {
+        position: 'absolute',
+        left: 12,
+        top: Math.max(0, height - legendHeight + 2),
+        width: Math.max(40, width - 24),
+        height: legendHeight - 2,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 12,
+      },
+      children: legendItems,
+    });
+  }
+
+  const vectorDrawList: VectorDrawList = {
+    viewBox: { x: 0, y: 0, width, height },
+    ops,
+  };
+
+  return {
+    type: 'View',
+    testID: 'swiftui-chart',
+    style: {
+      width,
+      height,
+      backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
+      borderRadius: node.style?.borderRadius,
+      translateX,
+    },
+    children: [
+      {
+        type: 'View',
+        testID: 'swiftui-chart-canvas',
+        vectorDrawList,
+        style: {
+          position: 'absolute',
+          left: 0,
+          top: 0,
+          width,
+          height,
+        },
+      },
+      ...overlayChildren,
+    ],
+  };
+}
+
 /**
  * Applies SwiftUI PresentationTransform modifiers (`opacity`, `scale`, `rotate`, `offset`)
  * and animation descriptors (`withAnimation`, `.animation`, `.transition`, `.matchedGeometryEffect`)
@@ -1661,6 +2505,10 @@ function lowerGenericSwiftUINode(
     case 'Stroke':
     case 'Circle':
       result = lowerSwiftUIVectorNode(node, containerWidth, translateX, rt);
+      break;
+
+    case 'Chart':
+      result = lowerSwiftUIChart(node, containerWidth, translateX, rt);
       break;
 
     case 'Color': {
