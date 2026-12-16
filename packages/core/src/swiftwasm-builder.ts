@@ -18,8 +18,44 @@ import { scanSwiftUIProject, type ScannedSwiftUIProject } from './swiftui-projec
 
 const DEFAULT_WORKSPACE_ROOT = path.resolve(import.meta.dir, '../../..');
 const DEFAULT_SWIFT_SDK = 'swift-6.4.3-RELEASE_wasm';
-const BRIDGE_GENERATOR_VERSION = 'openpeach-swiftwasm-bridge-v1';
+const BRIDGE_GENERATOR_VERSION = 'openpeach-swiftwasm-bridge-v2';
 const TARGET_NAME = 'OpenPeachWasmApp';
+
+export type SwiftLanguageMode = 'v5' | 'v6';
+
+export interface AppleFrameworkTargetSpec {
+  name: string;
+  dependencies: string[];
+  usesMacroPlugin?: boolean;
+  macroPluginModules?: string[];
+}
+
+export interface DiscoveredSdkTarget extends AppleFrameworkTargetSpec {
+  sourceDir: string;
+  swiftFiles: string[];
+  isOptional: boolean;
+}
+
+export const CORE_SDK_TARGETS: readonly AppleFrameworkTargetSpec[] = [
+  { name: 'CoreLocation', dependencies: [] },
+  { name: 'SwiftUI', dependencies: [] },
+  { name: 'MapKit', dependencies: ['CoreLocation', 'SwiftUI'] },
+  { name: 'LocalAuthentication', dependencies: [] },
+];
+
+export const OPTIONAL_APPLE_FRAMEWORK_TARGETS: readonly AppleFrameworkTargetSpec[] = [
+  {
+    name: 'SwiftData',
+    dependencies: ['SwiftUI'],
+    usesMacroPlugin: true,
+    macroPluginModules: ['OpenPeachSwiftDataMacros'],
+  },
+  { name: 'Charts', dependencies: ['SwiftUI'] },
+  { name: 'PhotosUI', dependencies: ['SwiftUI'] },
+  { name: 'AVKit', dependencies: ['SwiftUI'] },
+  { name: 'CoreMotion', dependencies: [] },
+  { name: 'CoreBluetooth', dependencies: [] },
+];
 
 export interface SwiftCompilerDiagnostic {
   file: string;
@@ -71,6 +107,8 @@ export interface BuildSwiftWasmOptions {
   forceRebuild?: boolean;
   /** Override Swift SDK identifier (defaults to `swift-6.4.3-RELEASE_wasm`). */
   swiftSdk?: string;
+  /** Override detected Swift language mode for the app target (`'v5'` or `'v6'`). */
+  swiftLanguageMode?: SwiftLanguageMode;
 }
 
 export interface SwiftWasmBuildResult {
@@ -89,6 +127,10 @@ export interface SwiftWasmBuildResult {
   scan: ScannedSwiftUIProject;
   /** Map of JSON resource filename -> absolute path in cache resources dir. */
   resourceFiles: Record<string, string>;
+  /** Discovered OpenPeach SDK & optional Apple-framework target names linked into this build. */
+  discoveredSdkTargets: string[];
+  /** Swift language mode applied to the compiled app executable target. */
+  appLanguageMode: SwiftLanguageMode;
 }
 
 interface CacheMeta {
@@ -177,34 +219,144 @@ function ensureMacroPluginBinary(workspaceRoot: string): string | null {
   return macroBin;
 }
 
+function collectSwiftFilesSorted(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const out: string[] = [];
+  const walk = (current: string) => {
+    const entries = fs.readdirSync(current, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.name.endsWith('.swift')) {
+        out.push(full);
+      }
+    }
+  };
+  walk(dir);
+  out.sort((a, b) => a.localeCompare(b));
+  return out;
+}
+
+/**
+ * Dynamically discovers core OpenPeach SDK targets and any optional Wave 3
+ * Apple-framework targets present under `swift/OpenPeachSwiftUI/<Name>/`.
+ */
+export function discoverAvailableSdkTargets(workspaceRoot: string): DiscoveredSdkTarget[] {
+  const sdkBase = path.join(workspaceRoot, 'swift/OpenPeachSwiftUI');
+  const discovered: DiscoveredSdkTarget[] = [];
+
+  const allSpecs: Array<{ spec: AppleFrameworkTargetSpec; isOptional: boolean }> = [
+    ...CORE_SDK_TARGETS.map((spec) => ({ spec, isOptional: false })),
+    ...OPTIONAL_APPLE_FRAMEWORK_TARGETS.map((spec) => ({ spec, isOptional: true })),
+  ];
+
+  for (const { spec, isOptional } of allSpecs) {
+    const sourceDir = path.join(sdkBase, spec.name);
+    const swiftFiles = collectSwiftFilesSorted(sourceDir);
+    if (swiftFiles.length > 0) {
+      discovered.push({
+        ...spec,
+        sourceDir,
+        swiftFiles,
+        isOptional,
+      });
+    }
+  }
+
+  return discovered;
+}
+
+/**
+ * Detects whether an external SwiftUI project requires legacy Swift 5 language mode
+ * (`.swiftLanguageMode(.v5)`) vs Swift 6 concurrency-safe defaults (`.swiftLanguageMode(.v6)`).
+ */
+export function detectAppSwiftLanguageMode(scan: ScannedSwiftUIProject): SwiftLanguageMode {
+  if (scan.projectFile && path.basename(scan.projectFile).startsWith('Package')) {
+    try {
+      const manifest = fs.readFileSync(scan.projectFile, 'utf8');
+      const toolsMatch = /\/\/\s*swift-tools-version:\s*(\d+)(?:\.(\d+))?/i.exec(manifest);
+      if (toolsMatch) {
+        const major = Number(toolsMatch[1]);
+        if (Number.isFinite(major) && major < 6) {
+          return 'v5';
+        }
+      }
+      if (/\.swiftLanguageMode\(\s*\.v5\s*\)/.test(manifest) || /swiftLanguageVersions\s*:\s*\[[^\]]*\.v5/.test(manifest)) {
+        return 'v5';
+      }
+      return 'v6';
+    } catch {
+      return 'v5';
+    }
+  }
+
+  if (scan.projectType === 'xcodeproj' && scan.projectFile) {
+    try {
+      const pbxprojPath = path.join(scan.projectFile, 'project.pbxproj');
+      if (fs.existsSync(pbxprojPath)) {
+        const pbx = fs.readFileSync(pbxprojPath, 'utf8');
+        const hasV6 = /SWIFT_VERSION\s*=\s*"?6(?:\.\d+)?"?\s*;/.test(pbx);
+        const hasV5 = /SWIFT_VERSION\s*=\s*"?5(?:\.\d+)?"?\s*;/.test(pbx);
+        if (hasV6 && !hasV5) return 'v6';
+      }
+    } catch {
+      // Fall through to legacy Swift 5 default for Xcode projects
+    }
+    return 'v5';
+  }
+
+  // Standalone Swift directory: inspect sources for legacy Swift 5 concurrency patterns
+  for (const filePath of scan.swiftSources) {
+    try {
+      const src = fs.readFileSync(filePath, 'utf8');
+      if (/\bObservableObject\b/.test(src) && !/@MainActor\b/.test(src)) {
+        return 'v5';
+      }
+      if (/(?<!nonisolated\(unsafe\)\s+)(?<!@MainActor\s+)\bstatic\s+var\b/.test(src)) {
+        return 'v5';
+      }
+    } catch {
+      // ignore unreadable source
+    }
+  }
+
+  return 'v6';
+}
+
 function computeToolchainHash(
   workspaceRoot: string,
   swiftSdk: string,
   appStructName: string | null,
-  rootViewName: string | null
+  rootViewName: string | null,
+  discoveredTargets: DiscoveredSdkTarget[],
+  appLanguageMode: SwiftLanguageMode
 ): string {
   const hash = createHash('sha256');
   hash.update(`bridge:${BRIDGE_GENERATOR_VERSION}\n`);
   hash.update(`sdk:${swiftSdk}\n`);
   hash.update(`appStruct:${appStructName ?? ''}\n`);
   hash.update(`rootView:${rootViewName ?? ''}\n`);
+  hash.update(`appLanguageMode:${appLanguageMode}\n`);
+  hash.update(`targets:${discoveredTargets.map((t) => t.name).join(',')}\n`);
 
-  const sdkFiles = [
-    'swift/OpenPeachSwiftUI/CoreLocation/CoreLocation.swift',
-    'swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift',
-    'swift/OpenPeachSwiftUI/MapKit/MapKit.swift',
-    'swift/OpenPeachSwiftUI/LocalAuthentication/LocalAuthentication.swift',
-    'swift/OpenPeachSwiftUI/MacroPlugin/main.swift',
-  ];
-
-  for (const rel of sdkFiles) {
-    const abs = path.join(workspaceRoot, rel);
-    hash.update(`file:${rel}\n`);
-    if (fs.existsSync(abs)) {
+  for (const target of discoveredTargets) {
+    for (const abs of target.swiftFiles) {
+      const rel = path.relative(workspaceRoot, abs).split(path.sep).join('/');
+      hash.update(`file:${rel}\n`);
       hash.update(fs.readFileSync(abs));
+      hash.update('\n');
     }
-    hash.update('\n');
   }
+
+  const macroRel = 'swift/OpenPeachSwiftUI/MacroPlugin/main.swift';
+  const macroAbs = path.join(workspaceRoot, macroRel);
+  hash.update(`file:${macroRel}\n`);
+  if (fs.existsSync(macroAbs)) {
+    hash.update(fs.readFileSync(macroAbs));
+  }
+  hash.update('\n');
 
   return hash.digest('hex');
 }
@@ -311,7 +463,27 @@ function detectFallbackViewName(scan: ScannedSwiftUIProject): string {
   return firstFound ?? 'ContentView';
 }
 
-function generatePackageSwift(): string {
+export function generatePackageSwift(
+  discoveredTargets: AppleFrameworkTargetSpec[] = [...CORE_SDK_TARGETS],
+  appLanguageMode: SwiftLanguageMode = 'v5'
+): string {
+  const availableNames = new Set(discoveredTargets.map((t) => t.name));
+
+  const targetBlocks = discoveredTargets
+    .map((target) => {
+      const deps = target.dependencies.filter((d) => availableNames.has(d));
+      const depsLine =
+        deps.length > 0
+          ? `,\n            dependencies: [${deps.map((d) => `"${d}"`).join(', ')}]`
+          : '';
+      return `        .target(\n            name: "${target.name}"${depsLine}\n        ),`;
+    })
+    .join('\n');
+
+  const execDeps = discoveredTargets.map((t) => `"${t.name}"`).join(', ');
+  const langModeSetting =
+    appLanguageMode === 'v5' ? '.swiftLanguageMode(.v5)' : '.swiftLanguageMode(.v6)';
+
   return `// swift-tools-version: 6.0
 import PackageDescription
 
@@ -321,30 +493,22 @@ let package = Package(
         .executable(name: "${TARGET_NAME}", targets: ["${TARGET_NAME}"]),
     ],
     targets: [
-        .target(
-            name: "CoreLocation"
-        ),
-        .target(
-            name: "SwiftUI"
-        ),
-        .target(
-            name: "MapKit",
-            dependencies: ["CoreLocation", "SwiftUI"]
-        ),
-        .target(
-            name: "LocalAuthentication"
-        ),
+${targetBlocks}
         .executableTarget(
             name: "${TARGET_NAME}",
-            dependencies: ["CoreLocation", "SwiftUI", "MapKit", "LocalAuthentication"],
+            dependencies: [${execDeps}],
             swiftSettings: [
-                .swiftLanguageMode(.v5),
+                ${langModeSetting},
             ],
             linkerSettings: [
                 .unsafeFlags(
                     [
                         "-Xlinker", "--strip-all",
+                        "-Xlinker", "--export=op_app_init",
                         "-Xlinker", "--export=op_app_render",
+                        "-Xlinker", "--export=op_app_dispatch_event",
+                        "-Xlinker", "--export=op_app_alloc",
+                        "-Xlinker", "--export=op_app_free",
                         "-Xlinker", "--export=op_app_get_buf_ptr",
                         "-Xlinker", "--export=op_app_get_buf_len",
                         "-Xlinker", "--export=op_landmarks_render",
@@ -394,9 +558,28 @@ struct OpenPeachWasmEntry {
 private final class OpenPeachWasmBridgeState {
     nonisolated(unsafe) static let shared = OpenPeachWasmBridgeState()
 
+    var runtimeRoot: OpenPeachRuntimeRoot<${appTypeName}>? = nil
     var showFavoritesOnly: Bool = false
     var selectedItemId: Int32 = 0
-    var utf8Buffer: [UInt8] = []
+
+    // Explicitly owned reusable UTF-8 output buffer (zero escaping Array pointer hazards)
+    private var outputPtr: UnsafeMutablePointer<UInt8>? = nil
+    private var outputCapacity: Int = 0
+    private var outputLength: Int = 0
+
+    deinit {
+        outputPtr?.deallocate()
+    }
+
+    @discardableResult
+    func ensureInitialized() -> OpenPeachRuntimeRoot<${appTypeName}> {
+        if let existing = runtimeRoot {
+            return existing
+        }
+        let created = OpenPeachRuntimeRoot<${appTypeName}>()
+        runtimeRoot = created
+        return created
+    }
 
     func syncScreenMode() {
         if selectedItemId > 0 {
@@ -408,31 +591,153 @@ private final class OpenPeachWasmBridgeState {
         }
     }
 
-    func render() -> Int32 {
+    @discardableResult
+    func storeOutputUTF8(_ text: String) -> Int32 {
+        let bytes = Array(text.utf8)
+        let count = bytes.count
+        if count > outputCapacity {
+            outputPtr?.deallocate()
+            let newCapacity = max(count, max(outputCapacity * 2, 4096))
+            outputPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: newCapacity)
+            outputCapacity = newCapacity
+        }
+        if let ptr = outputPtr, count > 0 {
+            bytes.withUnsafeBytes { raw in
+                if let src = raw.baseAddress {
+                    UnsafeMutableRawPointer(ptr).copyMemory(from: src, byteCount: count)
+                }
+            }
+        }
+        outputLength = count
+        return Int32(count)
+    }
+
+    func getOutputPointer() -> UnsafePointer<UInt8>? {
+        if outputLength == 0 && outputPtr == nil {
+            _ = render(width: nil, height: nil, scale: nil)
+        }
+        guard let ptr = outputPtr else { return nil }
+        return UnsafePointer(ptr)
+    }
+
+    func getOutputLength() -> Int32 {
+        Int32(outputLength)
+    }
+
+    func render(width: Double? = nil, height: Double? = nil, scale: Double? = nil) -> Int32 {
+        let root = ensureInitialized()
         syncScreenMode()
-        let json = ${appTypeName}.renderOpenPeachSceneJSON()
-        utf8Buffer = Array(json.utf8)
-        return Int32(utf8Buffer.count)
+        let json = root.renderSceneJSON(width: width, height: height, scale: scale)
+        return storeOutputUTF8(json)
+    }
+
+    func dispatchEvent(jsonPtr: UnsafePointer<UInt8>?, jsonLen: Int32) -> Int32 {
+        let root = ensureInitialized()
+        guard let jsonPtr, jsonLen > 0 else {
+            _ = storeOutputUTF8(openPeachSerializeJSON([
+                "ok": false,
+                "code": "EMPTY_PAYLOAD",
+                "error": "Empty or null JSON event payload"
+            ]))
+            return -1
+        }
+
+        let data = Data(bytes: jsonPtr, count: Int(jsonLen))
+        guard let rawJSON = String(data: data, encoding: .utf8) else {
+            _ = storeOutputUTF8(openPeachSerializeJSON([
+                "ok": false,
+                "code": "INVALID_UTF8",
+                "error": "Event payload is not valid UTF-8"
+            ]))
+            return -2
+        }
+
+        let decoded: OpenPeachJSONValue
+        do {
+            decoded = try JSONDecoder().decode(OpenPeachJSONValue.self, from: data)
+        } catch {
+            _ = storeOutputUTF8(openPeachSerializeJSON([
+                "ok": false,
+                "code": "MALFORMED_JSON",
+                "error": "Malformed JSON event payload: \\(error)"
+            ]))
+            return -1
+        }
+
+        guard let eventObj = decoded.objectValue else {
+            _ = storeOutputUTF8(openPeachSerializeJSON([
+                "ok": false,
+                "code": "INVALID_EVENT_OBJECT",
+                "error": "Event payload must be a JSON object"
+            ]))
+            return -1
+        }
+
+        if let eventType = eventObj["type"]?.stringValue {
+            switch eventType {
+            case "toggle_favorites":
+                showFavoritesOnly.toggle()
+                selectedItemId = 0
+            case "select_landmark", "select_item":
+                if let idVal = eventObj["id"]?.intValue {
+                    selectedItemId = Int32(idVal)
+                }
+            case "navigate_back":
+                selectedItemId = 0
+            case "viewport", "resize":
+                let w = eventObj["width"]?.doubleValue ?? root.viewport.width
+                let h = eventObj["height"]?.doubleValue ?? root.viewport.height
+                let s = eventObj["scale"]?.doubleValue ?? root.viewport.scale
+                root.viewport = OpenPeachViewport(width: w, height: h, scale: s)
+            default:
+                break
+            }
+        }
+
+        root.recordEvent(eventObj, rawJSON: rawJSON)
+        syncScreenMode()
+        let json = root.renderSceneJSON()
+        return storeOutputUTF8(json)
     }
 }
 
+@_cdecl("op_app_init")
+public func op_app_init() -> Int32 {
+    _ = OpenPeachWasmBridgeState.shared.ensureInitialized()
+    return 0
+}
+
+@_cdecl("op_app_alloc")
+public func op_app_alloc(_ len: Int32) -> UnsafeMutablePointer<UInt8>? {
+    guard len > 0 else { return nil }
+    return UnsafeMutablePointer<UInt8>.allocate(capacity: Int(len))
+}
+
+@_cdecl("op_app_free")
+public func op_app_free(_ ptr: UnsafeMutablePointer<UInt8>?, _ len: Int32) {
+    guard let ptr else { return }
+    _ = len
+    ptr.deallocate()
+}
+
 @_cdecl("op_app_render")
-public func op_app_render() -> Int32 {
-    OpenPeachWasmBridgeState.shared.render()
+public func op_app_render(_ width: Double, _ height: Double, _ scale: Double) -> Int32 {
+    OpenPeachWasmBridgeState.shared.render(width: width, height: height, scale: scale)
+}
+
+@_cdecl("op_app_dispatch_event")
+public func op_app_dispatch_event(_ jsonPtr: UnsafePointer<UInt8>?, _ jsonLen: Int32) -> Int32 {
+    OpenPeachWasmBridgeState.shared.dispatchEvent(jsonPtr: jsonPtr, jsonLen: jsonLen)
 }
 
 @_cdecl("op_app_get_buf_ptr")
 public func op_app_get_buf_ptr() -> UnsafePointer<UInt8>? {
-    let state = OpenPeachWasmBridgeState.shared
-    if state.utf8Buffer.isEmpty {
-        _ = state.render()
-    }
-    return state.utf8Buffer.withUnsafeBufferPointer { $0.baseAddress }
+    OpenPeachWasmBridgeState.shared.getOutputPointer()
 }
 
 @_cdecl("op_app_get_buf_len")
 public func op_app_get_buf_len() -> Int32 {
-    Int32(OpenPeachWasmBridgeState.shared.utf8Buffer.count)
+    OpenPeachWasmBridgeState.shared.getOutputLength()
 }
 
 @_cdecl("op_landmarks_render")
@@ -601,6 +906,39 @@ function parseSwiftDiagnostics(output: string): SwiftCompilerDiagnostic[] {
   return diagnostics;
 }
 
+function syncSdkTargetSymlinks(cacheDir: string, discoveredTargets: DiscoveredSdkTarget[]): void {
+  const discoveredNames = new Set(discoveredTargets.map((t) => t.name));
+
+  // Remove any previously symlinked optional target directories that are no longer present
+  for (const opt of OPTIONAL_APPLE_FRAMEWORK_TARGETS) {
+    if (!discoveredNames.has(opt.name)) {
+      const staleDir = path.join(cacheDir, 'Sources', opt.name);
+      if (fs.existsSync(staleDir)) {
+        fs.rmSync(staleDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  for (const target of discoveredTargets) {
+    const destRoot = path.join(cacheDir, 'Sources', target.name);
+    fs.mkdirSync(destRoot, { recursive: true });
+    const expectedFiles = new Set<string>();
+
+    for (const absSrc of target.swiftFiles) {
+      const rel = path.relative(target.sourceDir, absSrc);
+      const destPath = path.join(destRoot, rel);
+      expectedFiles.add(destPath);
+      ensureSymlink(destPath, absSrc);
+    }
+
+    for (const existing of collectFilesRecursive(destRoot)) {
+      if (!expectedFiles.has(existing)) {
+        fs.rmSync(existing, { force: true });
+      }
+    }
+  }
+}
+
 /**
  * Scans an arbitrary SwiftUI project directory, generates an ephemeral SwiftPM
  * package under `.build/swiftwasm-cache/<project-hash>/`, and compiles it to
@@ -623,11 +961,18 @@ export function buildSwiftWasmProject(
   const cachedWasmPath = path.join(cacheDir, 'app.wasm');
   const cacheMetaPath = path.join(cacheDir, 'cache-meta.json');
 
+  const discoveredTargets = discoverAvailableSdkTargets(workspaceRoot);
+  const discoveredTargetNames = discoveredTargets.map((t) => t.name);
+  const appLanguageMode: SwiftLanguageMode =
+    options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
+
   const toolchainHash = computeToolchainHash(
     workspaceRoot,
     swiftSdk,
     scan.appStructName,
-    scan.rootViewName
+    scan.rootViewName,
+    discoveredTargets,
+    appLanguageMode
   );
   const buildKey = sha256Hex(`${scan.sourceSha256}:${toolchainHash}`);
 
@@ -670,6 +1015,8 @@ export function buildSwiftWasmProject(
             rootViewName: scan.rootViewName,
             scan,
             resourceFiles,
+            discoveredSdkTargets: discoveredTargetNames,
+            appLanguageMode,
           };
         }
       }
@@ -683,26 +1030,12 @@ export function buildSwiftWasmProject(
   fs.rmSync(cachedWasmPath, { force: true });
   fs.rmSync(cacheMetaPath, { force: true });
 
-  // 1. Generate ephemeral SwiftPM manifest & link OpenPeachSwiftUI SDK modules
-  writeFileIfChanged(path.join(cacheDir, 'Package.swift'), generatePackageSwift());
-
-  const sdkBase = path.join(workspaceRoot, 'swift/OpenPeachSwiftUI');
-  ensureSymlink(
-    path.join(cacheDir, 'Sources/CoreLocation/CoreLocation.swift'),
-    path.join(sdkBase, 'CoreLocation/CoreLocation.swift')
+  // 1. Generate ephemeral SwiftPM manifest & dynamically link OpenPeachSwiftUI SDK + optional Apple-framework modules
+  writeFileIfChanged(
+    path.join(cacheDir, 'Package.swift'),
+    generatePackageSwift(discoveredTargets, appLanguageMode)
   );
-  ensureSymlink(
-    path.join(cacheDir, 'Sources/SwiftUI/SwiftUI.swift'),
-    path.join(sdkBase, 'SwiftUI/SwiftUI.swift')
-  );
-  ensureSymlink(
-    path.join(cacheDir, 'Sources/MapKit/MapKit.swift'),
-    path.join(sdkBase, 'MapKit/MapKit.swift')
-  );
-  ensureSymlink(
-    path.join(cacheDir, 'Sources/LocalAuthentication/LocalAuthentication.swift'),
-    path.join(sdkBase, 'LocalAuthentication/LocalAuthentication.swift')
-  );
+  syncSdkTargetSymlinks(cacheDir, discoveredTargets);
 
   // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift
   syncAppSources(cacheDir, scan);
@@ -714,7 +1047,7 @@ export function buildSwiftWasmProject(
   // 3. Sync bundled JSON resources
   const resourceFiles = syncJsonResources(cacheDir, scan);
 
-  // 4. Ensure host macro plugin for `#Preview` support
+  // 4. Ensure host macro plugin for `#Preview` and optional `SwiftData` (`@Model`) support
   const macroBin = ensureMacroPluginBinary(workspaceRoot);
 
   // 5. Compile with SwiftWasm SDK
@@ -735,11 +1068,19 @@ export function buildSwiftWasmProject(
   ];
 
   if (macroBin) {
+    const macroModules = new Set<string>(['OpenPeachPreviewMacros']);
+    for (const target of discoveredTargets) {
+      if (target.usesMacroPlugin && target.macroPluginModules) {
+        for (const modName of target.macroPluginModules) {
+          macroModules.add(modName);
+        }
+      }
+    }
     buildArgs.push(
       '-Xswiftc',
       '-load-plugin-executable',
       '-Xswiftc',
-      `${macroBin}#OpenPeachPreviewMacros`
+      `${macroBin}#${Array.from(macroModules).join(',')}`
     );
   }
 
@@ -857,5 +1198,7 @@ export function buildSwiftWasmProject(
     rootViewName: scan.rootViewName,
     scan,
     resourceFiles,
+    discoveredSdkTargets: discoveredTargetNames,
+    appLanguageMode,
   };
 }

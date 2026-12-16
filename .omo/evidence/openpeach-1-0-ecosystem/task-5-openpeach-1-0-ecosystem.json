@@ -1,0 +1,83 @@
+{
+  "task": 5,
+  "plan": ".omo/plans/openpeach-1-0-ecosystem.md",
+  "title": "SwiftWasm Generic C-ABI Event Bridge, Safe UTF-8 Ownership, openpeach_host Defaults, Dynamic Apple-Framework Target Auto-Discovery & previewId Wasm Cache",
+  "branch": "ulw/e1-t05-swiftwasm-cabi",
+  "worktree": "/Users/indo/code/project/openpeach-wt/e1-t05-swiftwasm-cabi",
+  "status": "passed",
+  "completedAt": "2026-12-16T16:30:00+09:00",
+  "filesChanged": [
+    "swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift",
+    "packages/core/src/swiftwasm-builder.ts",
+    "packages/core/src/swiftwasm-runtime.ts",
+    "packages/core/src/index.ts",
+    "packages/core/test/swiftwasm-cabi-bridge.test.ts"
+  ],
+  "deliverables": {
+    "genericCAbiExports": [
+      "op_app_init",
+      "op_app_render",
+      "op_app_dispatch_event",
+      "op_app_alloc",
+      "op_app_free",
+      "op_app_get_buf_ptr",
+      "op_app_get_buf_len"
+    ],
+    "legacyLandmarksExportsPreserved": [
+      "op_landmarks_render",
+      "op_landmarks_get_buf_ptr",
+      "op_landmarks_get_buf_len",
+      "op_landmarks_toggle_favorites",
+      "op_landmarks_select_landmark",
+      "op_landmarks_navigate_back",
+      "op_landmarks_is_favorites_only",
+      "op_landmarks_current_screen_id"
+    ],
+    "safeUtf8Ownership": {
+      "swiftOutputBuffer": "Explicitly owned UnsafeMutablePointer<UInt8> with geometric reuse (eliminated escaping Array.withUnsafeBufferPointer baseAddress hazard)",
+      "hostDispatchLifecycle": "op_app_alloc -> fresh Uint8Array view write -> op_app_dispatch_event -> immediate output decode -> op_app_free in finally",
+      "leakCheck1000Events": "passed (1000 sequential multi-byte emoji+Korean UTF-8 JSON events, zero linear memory growth)"
+    },
+    "openpeachHostDefaults": [
+      "db_exec",
+      "db_query",
+      "sensor_read",
+      "media_pick",
+      "video_cmd",
+      "ble_scan"
+    ],
+    "previewIdWasmCache": {
+      "baseDbName": "openpeach-wasm-cache",
+      "namespacedPattern": "openpeach-wasm-cache-<sanitizedPreviewId>",
+      "helpers": ["sanitizePreviewId", "buildWasmCacheDbName", "createIndexedDBWasmByteCache"]
+    },
+    "swiftRuntimeStateHolder": "OpenPeachRuntimeRoot<RootApp: App> in swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift (App() instantiated once in op_app_init and retained across renders and events)",
+    "dynamicAppleFrameworkAutoDiscovery": {
+      "optionalTargets": ["SwiftData", "Charts", "PhotosUI", "AVKit", "CoreMotion", "CoreBluetooth"],
+      "macroPluginSupport": "OpenPeachPreviewMacros + OpenPeachSwiftDataMacros when SwiftData target present",
+      "perTargetSwiftLanguageMode": "Swift 6 defaults for OpenPeach SDK modules; detected .swiftLanguageMode(.v5) vs .swiftLanguageMode(.v6) for app executable target"
+    }
+  },
+  "verification": {
+    "primarySuite": {
+      "command": "bun test packages/core/test/swiftwasm-cabi-bridge.test.ts",
+      "exitCode": 0,
+      "passed": 6,
+      "failed": 0,
+      "assertions": 1125
+    },
+    "swiftWasmAndScannerRegression": {
+      "command": "bun test packages/core/test/swiftwasm-cabi-bridge.test.ts packages/core/test/swiftwasm-builder.test.ts packages/core/test/swiftwasm-cache.test.ts packages/core/test/swiftui-project-scanner.test.ts packages/core/test/g3-swiftwasm.test.ts",
+      "exitCode": 0,
+      "passed": 21,
+      "failed": 0,
+      "assertions": 1421
+    },
+    "adversarialChecks": {
+      "malformed_input": "Verified malformed JSON ('{not valid json'), non-object JSON ('[1, 2, 3]'), and empty payload ('') return structured negative status + error code without trapping, and subsequent valid events recover cleanly.",
+      "stale_state": "Bumped BRIDGE_GENERATOR_VERSION to openpeach-swiftwasm-bridge-v2 and included discoveredTargets + appLanguageMode in toolchainHash so stale v1 caches automatically invalidate.",
+      "dirty_worktree": "Cleaned temporary test symlinks, reverted unrelated test artifacts, verified clean git status before and after commit; never touched external-apps/.",
+      "misleading_success_output": "Inspected raw WebAssembly.Module.exports() on compiled .wasm binary, verified linear memory byteLength equality across 1,000 events, and asserted decoded multi-byte Korean+emoji payload echo in SceneTree JSON."
+    }
+  }
+}

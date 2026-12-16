@@ -385,10 +385,159 @@ public func openPeachSerializeJSON(_ value: Any) -> String {
     return "null"
 }
 
+public enum OpenPeachJSONValue: Decodable, Sendable, Equatable {
+    case null
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case string(String)
+    case array([OpenPeachJSONValue])
+    case object([String: OpenPeachJSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? container.decode(Int.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([OpenPeachJSONValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: OpenPeachJSONValue].self) {
+            self = .object(obj)
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
+        }
+    }
+
+    public var stringValue: String? {
+        if case .string(let s) = self { return s }
+        return nil
+    }
+
+    public var intValue: Int? {
+        switch self {
+        case .int(let i): return i
+        case .double(let d) where d.isFinite: return Int(d)
+        default: return nil
+        }
+    }
+
+    public var doubleValue: Double? {
+        switch self {
+        case .double(let d): return d
+        case .int(let i): return Double(i)
+        default: return nil
+        }
+    }
+
+    public var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
+
+    public var objectValue: [String: OpenPeachJSONValue]? {
+        if case .object(let o) = self { return o }
+        return nil
+    }
+}
+
+public struct OpenPeachViewport: Sendable, Equatable {
+    public var width: Double
+    public var height: Double
+    public var scale: Double
+
+    public init(width: Double = 393.0, height: Double = 852.0, scale: Double = 3.0) {
+        self.width = width.isFinite && width > 0 ? width : 393.0
+        self.height = height.isFinite && height > 0 ? height : 852.0
+        self.scale = scale.isFinite && scale > 0 ? scale : 3.0
+    }
+}
+
+public enum OpenPeachRuntimeEvent {
+    public nonisolated(unsafe) static var eventCount: Int = 0
+    public nonisolated(unsafe) static var lastEventType: String? = nil
+    public nonisolated(unsafe) static var lastPayloadText: String? = nil
+    public nonisolated(unsafe) static var lastEvent: [String: OpenPeachJSONValue]? = nil
+
+    public static func reset() {
+        eventCount = 0
+        lastEventType = nil
+        lastPayloadText = nil
+        lastEvent = nil
+    }
+}
+
+/// Long-lived runtime state holder that instantiates `App()` ONCE during `op_app_init()`
+/// and retains the instance across all `op_app_render` and `op_app_dispatch_event` cycles.
+public final class OpenPeachRuntimeRoot<RootApp: App> {
+    public private(set) var app: RootApp
+    public var viewport: OpenPeachViewport
+    public private(set) var initCount: Int
+    public private(set) var renderCount: Int
+    public private(set) var eventCount: Int
+    public private(set) var lastEventType: String?
+    public private(set) var lastEventJSON: String?
+    public var eventHandler: ((OpenPeachRuntimeRoot<RootApp>, [String: OpenPeachJSONValue]) -> Void)?
+
+    public init(viewport: OpenPeachViewport = OpenPeachViewport()) {
+        self.app = RootApp()
+        self.viewport = viewport
+        self.initCount = 1
+        self.renderCount = 0
+        self.eventCount = 0
+        self.lastEventType = nil
+        self.lastEventJSON = nil
+    }
+
+    public func renderSceneJSON(
+        width: Double? = nil,
+        height: Double? = nil,
+        scale: Double? = nil
+    ) -> String {
+        if let width, let height, let scale {
+            self.viewport = OpenPeachViewport(width: width, height: height, scale: scale)
+        }
+        renderCount += 1
+        var runtimeMeta: [String: Any] = [
+            "initCount": initCount,
+            "renderCount": renderCount,
+            "eventCount": eventCount
+        ]
+        if let lastEventType {
+            runtimeMeta["lastEventType"] = lastEventType
+        }
+        return app.renderOpenPeachSceneJSON(viewport: viewport, runtimeMeta: runtimeMeta)
+    }
+
+    public func recordEvent(_ event: [String: OpenPeachJSONValue], rawJSON: String) {
+        eventCount += 1
+        let eventType = event["type"]?.stringValue
+        lastEventType = eventType
+        lastEventJSON = rawJSON
+
+        OpenPeachRuntimeEvent.eventCount = eventCount
+        OpenPeachRuntimeEvent.lastEventType = eventType
+        OpenPeachRuntimeEvent.lastPayloadText = event["text"]?.stringValue
+            ?? event["payload"]?.stringValue
+            ?? event["message"]?.stringValue
+        OpenPeachRuntimeEvent.lastEvent = event
+
+        eventHandler?(self, event)
+    }
+}
+
 extension App {
-    public static func renderOpenPeachSceneJSON() -> String {
-        let app = Self()
-        let rootScene = app.body
+    public func renderOpenPeachSceneJSON(
+        viewport: OpenPeachViewport? = nil,
+        runtimeMeta: [String: Any]? = nil
+    ) -> String {
+        let rootScene = self.body
         let ctx = OpenPeachEvalContext()
         let rootNode: OpenPeachSceneNode
         if let rootEmitter = rootScene as? OpenPeachSceneRoot {
@@ -397,12 +546,22 @@ extension App {
             rootNode = OpenPeachSceneNode(type: "WindowGroup")
         }
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "sdk": "OpenPeachSwiftUI",
             "app": String(describing: Self.self),
             "screen": OpenPeachScreenMode.rawScreen,
             "root": rootNode.toDictionary()
         ]
+        if let viewport {
+            payload["viewport"] = [
+                "width": viewport.width,
+                "height": viewport.height,
+                "scale": viewport.scale
+            ]
+        }
+        if let runtimeMeta {
+            payload["runtime"] = runtimeMeta
+        }
 
         #if os(WASI)
         return openPeachSerializeJSON(payload)
@@ -413,6 +572,10 @@ extension App {
         }
         return openPeachSerializeJSON(payload)
         #endif
+    }
+
+    public static func renderOpenPeachSceneJSON() -> String {
+        Self().renderOpenPeachSceneJSON()
     }
 
     public static func main() {
