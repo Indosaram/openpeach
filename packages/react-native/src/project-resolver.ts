@@ -27,6 +27,23 @@ import {
   hasImplementedBridge,
   listImplementedBridgePackages,
 } from './bridges/registry.ts';
+import type {
+  ExpoRouterLayoutEntry,
+  ExpoRouterManifest,
+  ExpoRouterPresentation,
+  ExpoRouterRouteEntry,
+  ExpoRouterScreenOptions,
+  ExpoRouterSegment,
+} from './bridges/expo-router.ts';
+
+export type {
+  ExpoRouterLayoutEntry,
+  ExpoRouterManifest,
+  ExpoRouterPresentation,
+  ExpoRouterRouteEntry,
+  ExpoRouterScreenOptions,
+  ExpoRouterSegment,
+} from './bridges/expo-router.ts';
 
 // ============================================================================
 // Constants & Types
@@ -135,6 +152,8 @@ export interface ResolvedReactNativeProject {
   registryEntryPath?: string;
   /** Optional Expo Router `_layout.*` file when `projectKind === 'expo-router'`. */
   routerLayoutPath?: string;
+  /** Optional typed file-based route manifest when an Expo Router `app/` or `src/app/` dir exists. */
+  routerManifest?: ExpoRouterManifest;
   dependencies: Record<string, string>;
   devDependencies: Record<string, string>;
   tsconfigPaths: Record<string, string[]>;
@@ -747,6 +766,357 @@ export function serveProjectAsset(
 }
 
 // ============================================================================
+// Expo Router File-Based Route Scanner (`app/` or `src/app/`)
+// ============================================================================
+
+const EXPO_ROUTER_VALID_EXTS = ['.tsx', '.ts', '.jsx', '.js'] as const;
+const EXPO_ROUTER_IGNORED_BASENAMES = new Set(['+html', '+middleware', '+native-intent']);
+const EXPO_ROUTER_IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'build',
+  'dist',
+  '.next',
+  '__tests__',
+  'coverage',
+]);
+
+function toPosixPath(p: string): string {
+  return p.replace(/\\/g, '/');
+}
+const EXPO_ROUTER_PRESENTATIONS = new Set<ExpoRouterPresentation>([
+  'card',
+  'modal',
+  'transparentModal',
+  'fullScreenModal',
+  'containedModal',
+  'formSheet',
+]);
+
+function stripExpoRouterExtension(
+  filename: string,
+  platform: 'ios' | 'android' | 'web'
+): { stem: string; priority: number } | null {
+  if (filename.endsWith('.d.ts')) return null;
+  if (/\.(test|spec)\.(tsx?|jsx?)$/i.test(filename)) return null;
+  if (/\+api\.(tsx?|jsx?)$/i.test(filename)) return null;
+
+  const platformOrder =
+    platform === 'web'
+      ? ['.web', '']
+      : [`.${platform}`, '.native', ''];
+
+  for (let pIdx = 0; pIdx < platformOrder.length; pIdx++) {
+    const platSuffix = platformOrder[pIdx]!;
+    for (let eIdx = 0; eIdx < EXPO_ROUTER_VALID_EXTS.length; eIdx++) {
+      const ext = EXPO_ROUTER_VALID_EXTS[eIdx]!;
+      const fullSuffix = `${platSuffix}${ext}`;
+      if (filename.endsWith(fullSuffix)) {
+        const stem = filename.slice(0, -fullSuffix.length);
+        // Reject files targeting a different platform (e.g. `.android.tsx` when platform is `'ios'`)
+        if (platSuffix === '' && /\.(ios|android|web|native)$/i.test(stem)) {
+          return null;
+        }
+        return { stem, priority: pIdx * 10 + eIdx };
+      }
+    }
+  }
+  return null;
+}
+
+function parseExpoRouterSegment(raw: string): ExpoRouterSegment {
+  if (raw === '+not-found') {
+    return { raw, kind: 'not-found' };
+  }
+  if (raw === 'index') {
+    return { raw, kind: 'index' };
+  }
+  const groupMatch = /^\(([^)]+)\)$/.exec(raw);
+  if (groupMatch) {
+    return { raw, kind: 'group', groupName: groupMatch[1]! };
+  }
+  const optCatchMatch = /^\[\[\.\.\.([^\]]+)\]\]$/.exec(raw);
+  if (optCatchMatch) {
+    return { raw, kind: 'optional-catch-all', paramName: optCatchMatch[1]! };
+  }
+  const catchMatch = /^\[\.\.\.([^\]]+)\]$/.exec(raw);
+  if (catchMatch) {
+    return { raw, kind: 'catch-all', paramName: catchMatch[1]! };
+  }
+  const dynMatch = /^\[([^\]]+)\]$/.exec(raw);
+  if (dynMatch) {
+    return { raw, kind: 'dynamic', paramName: dynMatch[1]! };
+  }
+  return { raw, kind: 'static' };
+}
+
+function parseStaticLayoutScreenOptions(
+  source: string
+): Record<string, ExpoRouterScreenOptions> {
+  const result: Record<string, ExpoRouterScreenOptions> = {};
+  const tagRegex = /<(?:Stack|Tabs)\.Screen\b([\s\S]*?)(?:\/>|>)/g;
+  let match: RegExpExecArray | null;
+  while ((match = tagRegex.exec(source)) !== null) {
+    const attrs = match[1] ?? '';
+    const nameMatch = /\bname\s*=\s*(?:["']([^"']+)["']|\{\s*["']([^"']+)["']\s*\})/.exec(attrs);
+    const screenName = nameMatch?.[1] ?? nameMatch?.[2];
+    if (!screenName) continue;
+
+    const opts: ExpoRouterScreenOptions = {};
+    const presMatch = /\bpresentation\s*:\s*["']([^"']+)["']/.exec(attrs);
+    if (presMatch?.[1] && EXPO_ROUTER_PRESENTATIONS.has(presMatch[1] as ExpoRouterPresentation)) {
+      opts.presentation = presMatch[1] as ExpoRouterPresentation;
+    }
+    const titleMatch = /\btitle\s*:\s*["']([^"']+)["']/.exec(attrs);
+    if (titleMatch?.[1]) {
+      opts.title = titleMatch[1];
+    }
+    const headerShownMatch = /\bheaderShown\s*:\s*(true|false)/.exec(attrs);
+    if (headerShownMatch?.[1]) {
+      opts.headerShown = headerShownMatch[1] === 'true';
+    }
+    const tabLabelMatch = /\btabBarLabel\s*:\s*["']([^"']+)["']/.exec(attrs);
+    if (tabLabelMatch?.[1]) {
+      opts.tabBarLabel = tabLabelMatch[1];
+    }
+
+    if (Object.keys(opts).length > 0) {
+      result[screenName] = opts;
+    }
+  }
+  return result;
+}
+
+function computeRouteSpecificity(urlSegments: ExpoRouterSegment[], isIndex: boolean): number {
+  let score = isIndex ? 50 : 0;
+  if (urlSegments.length === 0) return score + 1000;
+  for (let i = 0; i < urlSegments.length; i++) {
+    const seg = urlSegments[i]!;
+    const weight = Math.max(1, 10 - i);
+    if (seg.kind === 'static') score += 100 * weight;
+    else if (seg.kind === 'dynamic') score += 20 * weight;
+    else if (seg.kind === 'catch-all') score += 5;
+    else if (seg.kind === 'optional-catch-all') score += 1;
+  }
+  return score;
+}
+
+/**
+ * Scans an Expo Router `app/` (or `src/app/`) directory into a typed, deterministic
+ * `ExpoRouterManifest` supporting nested `_layout.tsx`, index routes, static routes,
+ * dynamic segments (`[id]`, `[...slug]`, `[[...slug]]`), route groups (`(tabs)`, `(auth)`),
+ * `+not-found`, and static modal presentation options (`presentation: "modal"`).
+ */
+export function scanExpoRouterAppDir(
+  projectDir: string,
+  appDir: string,
+  platform: 'ios' | 'android' | 'web' = 'ios'
+): ExpoRouterManifest {
+  const resolvedProjectDir = path.resolve(projectDir);
+  const resolvedAppDir = path.resolve(appDir);
+  const appDirRelative = toPosixPath(path.relative(resolvedProjectDir, resolvedAppDir)) || 'app';
+
+  // Deduplicate platform-specific variants by routeKey (e.g. `index.ios.tsx` beats `index.tsx`)
+  const bestByKey = new Map<string, { filePath: string; priority: number }>();
+
+  function walk(dir: string): void {
+    if (!isDirectory(dir)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      if (EXPO_ROUTER_IGNORED_DIRS.has(entry.name)) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+
+      const parsedExt = stripExpoRouterExtension(entry.name, platform);
+      if (!parsedExt) continue;
+      const stem = parsedExt.stem;
+      if (EXPO_ROUTER_IGNORED_BASENAMES.has(stem)) continue;
+      // Ignore private helper files starting with `_` except `_layout`
+      if (stem.startsWith('_') && stem !== '_layout') continue;
+
+      const relDir = toPosixPath(path.relative(resolvedAppDir, dir));
+      const routeKey = relDir ? `${relDir}/${stem}` : stem;
+      const existing = bestByKey.get(routeKey);
+      if (!existing || parsedExt.priority < existing.priority) {
+        bestByKey.set(routeKey, { filePath: fullPath, priority: parsedExt.priority });
+      }
+    }
+  }
+
+  walk(resolvedAppDir);
+
+  const layouts: ExpoRouterLayoutEntry[] = [];
+  const rawRouteKeys: Array<{ routeKey: string; filePath: string }> = [];
+
+  for (const [routeKey, info] of bestByKey.entries()) {
+    const parts = routeKey.split('/');
+    const leaf = parts[parts.length - 1]!;
+    if (leaf === '_layout') {
+      const dirPath = parts.slice(0, -1).join('/');
+      const groups = parts
+        .slice(0, -1)
+        .map(parseExpoRouterSegment)
+        .filter((s) => s.kind === 'group' && s.groupName)
+        .map((s) => s.groupName!);
+      let screenOptions: Record<string, ExpoRouterScreenOptions> = {};
+      try {
+        const src = fs.readFileSync(info.filePath, 'utf8');
+        screenOptions = parseStaticLayoutScreenOptions(src);
+      } catch {
+        screenOptions = {};
+      }
+      layouts.push({
+        id: routeKey,
+        dirPath,
+        filePath: info.filePath,
+        relativePath: toPosixPath(path.relative(resolvedProjectDir, info.filePath)),
+        groups,
+        screenOptions,
+      });
+    } else {
+      rawRouteKeys.push({ routeKey, filePath: info.filePath });
+    }
+  }
+
+  layouts.sort((a, b) => {
+    const depthDiff = a.id.split('/').length - b.id.split('/').length;
+    return depthDiff !== 0 ? depthDiff : a.id.localeCompare(b.id);
+  });
+
+  const layoutByDir = new Map<string, ExpoRouterLayoutEntry>();
+  for (const layout of layouts) {
+    layoutByDir.set(layout.dirPath, layout);
+  }
+
+  const routes: ExpoRouterRouteEntry[] = [];
+  let notFoundRoute: ExpoRouterRouteEntry | undefined;
+
+  for (const { routeKey, filePath } of rawRouteKeys) {
+    const parts = routeKey.split('/');
+    const segments = parts.map(parseExpoRouterSegment);
+    const leaf = segments[segments.length - 1]!;
+    const isNotFound = leaf.kind === 'not-found';
+    const isIndex = leaf.kind === 'index';
+
+    const groups = segments
+      .filter((s) => s.kind === 'group' && s.groupName)
+      .map((s) => s.groupName!);
+
+    // Public URL segments exclude route groups and trailing `index`
+    const urlSegments = segments.filter((s, idx) => {
+      if (s.kind === 'group') return false;
+      if (s.kind === 'index' && idx === segments.length - 1) return false;
+      return true;
+    });
+
+    const paramNames = urlSegments
+      .filter((s) => s.paramName)
+      .map((s) => s.paramName!);
+    const isDynamic = paramNames.length > 0;
+
+    const pattern =
+      urlSegments.length === 0
+        ? '/'
+        : '/' +
+          urlSegments
+            .map((s) => {
+              if (s.kind === 'dynamic') return `:${s.paramName}`;
+              if (s.kind === 'catch-all' || s.kind === 'optional-catch-all') return `*${s.paramName}`;
+              return s.raw;
+            })
+            .join('/');
+
+    const pathnamePattern =
+      urlSegments.length === 0
+        ? '/'
+        : '/' + urlSegments.map((s) => s.raw).join('/');
+
+    // Build ordered ancestor layout chain from root `_layout` to nearest directory `_layout`
+    const dirParts = parts.slice(0, -1);
+    const layoutChain: string[] = [];
+    const rootLayout = layoutByDir.get('');
+    if (rootLayout) layoutChain.push(rootLayout.id);
+    for (let i = 0; i < dirParts.length; i++) {
+      const subDir = dirParts.slice(0, i + 1).join('/');
+      const layout = layoutByDir.get(subDir);
+      if (layout) layoutChain.push(layout.id);
+    }
+
+    // Resolve presentation from nearest enclosing layout's static `<Stack.Screen>` options
+    let presentation: ExpoRouterPresentation = 'card';
+    for (let i = layoutChain.length - 1; i >= 0; i--) {
+      const layout = layouts.find((l) => l.id === layoutChain[i]);
+      if (!layout) continue;
+      const relToLayout = layout.dirPath
+        ? routeKey.startsWith(`${layout.dirPath}/`)
+          ? routeKey.slice(layout.dirPath.length + 1)
+          : routeKey
+        : routeKey;
+      const opt = layout.screenOptions[relToLayout] ?? layout.screenOptions[routeKey];
+      if (opt?.presentation) {
+        presentation = opt.presentation;
+        break;
+      }
+    }
+
+    const entry: ExpoRouterRouteEntry = {
+      routeKey,
+      pattern,
+      pathnamePattern,
+      filePath,
+      relativePath: toPosixPath(path.relative(resolvedProjectDir, filePath)),
+      segments,
+      urlSegments,
+      groups,
+      layoutChain,
+      isIndex,
+      isNotFound,
+      isDynamic,
+      paramNames,
+      presentation,
+      specificity: computeRouteSpecificity(urlSegments, isIndex),
+    };
+
+    if (isNotFound) {
+      notFoundRoute = entry;
+    } else {
+      routes.push(entry);
+    }
+  }
+
+  routes.sort((a, b) => {
+    const specDiff = b.specificity - a.specificity;
+    return specDiff !== 0 ? specDiff : a.routeKey.localeCompare(b.routeKey);
+  });
+
+  const initialRoute =
+    routes.find((r) => r.pathnamePattern === '/')?.pathnamePattern ??
+    routes[0]?.pathnamePattern ??
+    '/';
+
+  return {
+    appDir: resolvedAppDir,
+    appDirRelative,
+    layouts,
+    routes,
+    notFoundRoute,
+    initialRoute,
+  };
+}
+
+// ============================================================================
 // Universal Project Resolver
 // ============================================================================
 
@@ -816,6 +1186,7 @@ export function resolveReactNativeProject(
   // 2. Detect project kind & resolve entry point
   let entryPath: string | null = null;
   let routerLayoutPath: string | undefined;
+  let routerManifest: ExpoRouterManifest | undefined;
   let registryEntryPath: string | undefined;
 
   const isExpoRouterMain =
@@ -824,6 +1195,23 @@ export function resolveReactNativeProject(
     packageMain === 'node_modules/expo/AppEntry.js' ||
     packageMain === 'expo/AppEntry' ||
     packageMain === 'expo/AppEntry.js';
+
+  const hasExpoRouterDep = 'expo-router' in dependencies || 'expo-router' in devDependencies;
+  const detectedAppDir = (() => {
+    for (const candidate of ['src/app', 'app']) {
+      const abs = path.join(resolvedDir, candidate);
+      if (isDirectory(abs)) return abs;
+    }
+    return null;
+  })();
+
+  if ((isExpoRouterMain || hasExpoRouterDep) && detectedAppDir) {
+    routerManifest = scanExpoRouterAppDir(resolvedDir, detectedAppDir, platform);
+    const rootLayout = routerManifest.layouts.find((l) => l.id === '_layout');
+    if (rootLayout) {
+      routerLayoutPath = rootLayout.filePath;
+    }
+  }
 
   if (isExpoRouterMain) {
     const routerCandidates = [
@@ -853,21 +1241,30 @@ export function resolveReactNativeProject(
       }
     }
 
-    const layoutCandidates = [
-      'src/app/_layout.tsx',
-      'src/app/_layout.ts',
-      'src/app/_layout.jsx',
-      'src/app/_layout.js',
-      'app/_layout.tsx',
-      'app/_layout.ts',
-      'app/_layout.jsx',
-      'app/_layout.js',
-    ];
-    for (const rel of layoutCandidates) {
-      const abs = path.join(resolvedDir, rel);
-      if (isFile(abs)) {
-        routerLayoutPath = abs;
-        break;
+    if (!entryPath && routerManifest && routerManifest.routes.length > 0) {
+      const idxRoute = routerManifest.routes.find((r) => r.isIndex) ?? routerManifest.routes[0];
+      if (idxRoute) {
+        entryPath = idxRoute.filePath;
+      }
+    }
+
+    if (!routerLayoutPath) {
+      const layoutCandidates = [
+        'src/app/_layout.tsx',
+        'src/app/_layout.ts',
+        'src/app/_layout.jsx',
+        'src/app/_layout.js',
+        'app/_layout.tsx',
+        'app/_layout.ts',
+        'app/_layout.jsx',
+        'app/_layout.js',
+      ];
+      for (const rel of layoutCandidates) {
+        const abs = path.join(resolvedDir, rel);
+        if (isFile(abs)) {
+          routerLayoutPath = abs;
+          break;
+        }
       }
     }
   } else if (packageMain && !isExpoAppEntryMain) {
@@ -952,6 +1349,7 @@ export function resolveReactNativeProject(
     entryPath,
     registryEntryPath,
     routerLayoutPath,
+    routerManifest,
     dependencies,
     devDependencies,
     tsconfigPaths,
@@ -1487,37 +1885,6 @@ export function createProjectResolverPlugin(
               contents: `
                 export const Snackbar = { LENGTH_SHORT: 1500, LENGTH_LONG: 2750, show() {}, dismiss() {} };
                 export default Snackbar;
-              `,
-              loader: 'js',
-            };
-
-          case 'expo-router':
-            return {
-              contents: `
-                import React from 'react';
-                import { View, Text } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
-                function NativeTabsTriggerLabel(props = {}) {
-                  return React.createElement(Text, { testID: 'native-tab-label' }, props.children);
-                }
-                function NativeTabsTriggerIcon(props = {}) {
-                  return React.createElement(View, { testID: 'native-tab-icon', ...props });
-                }
-                function NativeTabsTrigger(props = {}) {
-                  return React.createElement(View, { testID: 'native-tab-trigger', ...props }, props.children);
-                }
-                NativeTabsTrigger.Label = NativeTabsTriggerLabel;
-                NativeTabsTrigger.Icon = NativeTabsTriggerIcon;
-                export function NativeTabs(props = {}) {
-                  return React.createElement(View, { testID: 'native-tabs', ...props }, props.children);
-                }
-                NativeTabs.Trigger = NativeTabsTrigger;
-                export function Stack(props = {}) { return React.createElement(View, props, props.children); }
-                Stack.Screen = function StackScreen() { return null; };
-                export function Tabs(props = {}) { return React.createElement(View, props, props.children); }
-                Tabs.Screen = function TabsScreen() { return null; };
-                export function Link(props = {}) { return React.createElement(View, props, props.children); }
-                export function useRouter() { return { push() {}, replace() {}, back() {} }; }
-                export default { NativeTabs, Stack, Tabs, Link, useRouter };
               `,
               loader: 'js',
             };

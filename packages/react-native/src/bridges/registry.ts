@@ -67,6 +67,7 @@ export type ImplementedBridgeRegistryEntry = BridgeRegistryEntry & {
 
 export const EXPO_CORE_BRIDGE_PATH = path.resolve(import.meta.dir, './expo-core.ts');
 export const STORAGE_BRIDGE_PATH = path.resolve(import.meta.dir, './storage.ts');
+export const EXPO_ROUTER_BRIDGE_PATH = path.resolve(import.meta.dir, './expo-router.ts');
 
 /**
  * Authoritative declarative registry of RN / Expo bridges.
@@ -191,12 +192,41 @@ export const DEFAULT_BRIDGE_REGISTRY_ENTRIES: readonly BridgeRegistryEntry[] = [
   // --------------------------------------------------------------------------
   {
     packageName: 'expo-router',
-    status: 'planned',
+    status: 'implemented',
     wave: 2,
     category: 'navigation',
-    entrypoint: null,
+    entrypoint: EXPO_ROUTER_BRIDGE_PATH,
+    namedExports: [
+      'ExpoRouter',
+      'ExpoRouterProvider',
+      'ExpoRouterStore',
+      'createExpoRouterStore',
+      'expoRouterStore',
+      'resetExpoRouterStore',
+      'router',
+      'Stack',
+      'Tabs',
+      'Slot',
+      'Link',
+      'Redirect',
+      'Unmatched',
+      'NativeTabs',
+      'useRouter',
+      'useLocalSearchParams',
+      'useGlobalSearchParams',
+      'usePathname',
+      'useSegments',
+      'useFocusEffect',
+      'useNavigation',
+      'useRootNavigationState',
+      'matchExpoRoute',
+      'parseHref',
+      'parseDeepLinkToHref',
+      'normalizePathname',
+    ],
+    defaultExport: 'ExpoRouter',
     matchSubpaths: true,
-    description: 'Wave 2 slot: file-based navigation & URL routing bridge for Expo Router.',
+    description: 'File-based navigation, nested _layout composition, and Linking-synced Expo Router bridge.',
   },
   {
     packageName: 'react-native-reanimated',
