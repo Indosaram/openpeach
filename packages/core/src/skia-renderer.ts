@@ -38,6 +38,7 @@ import {
   getRegisteredSkiaFonts,
   registerSkiaFont,
 } from './font-registry.ts';
+import { rasterizeTextWithCoreText, type CoreTextSpan } from './ffi.ts';
 import {
   setTextMeasurer,
   type DamageRect,
@@ -345,6 +346,24 @@ function resolveNumericFontWeight(weight: string | number | undefined): number {
   return Number.isFinite(num) ? Math.min(900, Math.max(100, num)) : 400;
 }
 
+/**
+ * Apple CoreText `UIFont.systemFont(ofSize:)` optical tracking table for SF Pro.
+ * Applied when no explicit `letterSpacing` is provided and the system SF Pro font is used.
+ */
+function resolveAppleSystemTracking(fontSize: number): number | undefined {
+  if (fontSize <= 12) return undefined;
+  if (fontSize <= 13.5) return -0.08;
+  if (fontSize <= 14.5) return -0.15;
+  if (fontSize <= 15.5) return -0.23;
+  if (fontSize <= 16.5) return -0.31;
+  if (fontSize <= 17.5) return -0.43;
+  if (fontSize <= 20.5) return -0.45;
+  if (fontSize <= 23.5) return -0.26;
+  if (fontSize <= 27.5) return 0.36;
+  if (fontSize <= 33.5) return 0.38;
+  return 0.4;
+}
+
 function buildSkiaParagraph(
   ck: CanvasKit,
   provider: TypefaceFontProvider,
@@ -353,15 +372,24 @@ function buildSkiaParagraph(
   colorOverride?: string
 ): { builder: ParagraphBuilder; paragraph: Paragraph } {
   const fontSize = style.fontSize ?? 16;
+  // On iOS CoreText, minimumLineHeight does not crush a line below natural SF Pro metrics (~1.19x)
   const heightMultiplier =
-    style.lineHeight && style.lineHeight > 0 && fontSize > 0
+    style.lineHeight && style.lineHeight > fontSize * 1.19 && fontSize > 0
       ? style.lineHeight / fontSize
       : undefined;
   const numericWeight = resolveNumericFontWeight(style.fontWeight);
+  const families = resolveFontFamilies(style);
+  const usesSystemSF =
+    !style.fontFamily ||
+    families[0] === 'SF Pro' ||
+    families[0] === 'SF Pro Text' ||
+    families[0] === 'SF Pro Display';
   const letterSpacing =
     typeof style.letterSpacing === 'number' && Number.isFinite(style.letterSpacing)
       ? style.letterSpacing
-      : undefined;
+      : usesSystemSF
+        ? resolveAppleSystemTracking(fontSize)
+        : undefined;
 
   const paraStyle = new ck.ParagraphStyle({
     textAlign: mapTextAlign(ck, style.textAlign),
@@ -463,10 +491,18 @@ function measureTextSyncWithSkia(
           ? longestLine
           : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
+    // CoreText UIFont.systemFont(ofSize:).lineHeight is ~1.19336x snapped to 1/3pt (3x pixel grid),
+    // whereas Skia Paragraph.getHeight() rounds each line to integer pt (causing 0.33pt/block drift).
+    const lineCount = Math.max(1, lines.length);
+    const coreTextMinHeight =
+      style.lineHeight == null && fontSize > 0 && (lineCount > 1 || fontSize >= 34)
+        ? Math.ceil(lineCount * fontSize * 1.19336 * 3) / 3
+        : 0;
+    const effectiveHeight = Math.max(measuredHeight > 0 ? measuredHeight : fallbackLineHeight, coreTextMinHeight);
 
     const result: SkiaTextMetrics = {
       width: Math.min(layoutWidth, Math.ceil(measuredWidth + 0.5)),
-      height: Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100,
+      height: Math.ceil(effectiveHeight * 100) / 100,
       lines: lines.length > 0 ? lines : [content],
       lineMetrics,
     };
@@ -654,6 +690,11 @@ function loadNodeImageBytes(
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   }
   if (typeof node.imagePath === 'string' && node.imagePath.length > 0) {
+    if (node.imagePath.startsWith('data:')) {
+      const cleaned = node.imagePath.replace(/^data:[^;]+;base64,/, '');
+      const buf = Buffer.from(cleaned, 'base64');
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
     const cached = imageCache?.get(node.imagePath);
     if (cached) return cached;
     try {
@@ -1071,6 +1112,43 @@ function drawSvgPath(
   }
 }
 
+function collectInlineTextSpans(
+  node: LayoutNode,
+  baseWeight: number,
+  displayText: string
+): CoreTextSpan[] | undefined {
+  if (node.type !== 'Text' || !node.children || node.children.length === 0) {
+    return undefined;
+  }
+  const spans: CoreTextSpan[] = [];
+  let offset = 0;
+  let hasWeightOverride = false;
+  const walk = (n: LayoutNode, inheritedWeight: number): void => {
+    const w =
+      n.style?.fontWeight != null
+        ? resolveNumericFontWeight(n.style.fontWeight)
+        : inheritedWeight;
+    const textChildren = (n.children ?? []).filter((c) => c.type === 'Text');
+    if (textChildren.length === 0) {
+      const t = n.text ?? '';
+      if (t.length > 0) {
+        if (w !== baseWeight) hasWeightOverride = true;
+        spans.push({ start: offset, length: t.length, fontWeight: w });
+        offset += t.length;
+      }
+      return;
+    }
+    for (const child of textChildren) {
+      walk(child, w);
+    }
+  };
+  walk(node, baseWeight);
+  if (!hasWeightOverride || offset !== displayText.length) {
+    return undefined;
+  }
+  return spans;
+}
+
 function drawNodeText(
   ck: CanvasKit,
   canvas: Canvas,
@@ -1078,7 +1156,8 @@ function drawNodeText(
   w: number,
   h: number,
   node: LayoutNode,
-  style: NodeStyle
+  style: NodeStyle,
+  renderScale: number = 3
 ): void {
   const isTextNode =
     node.type === 'Text' ||
@@ -1105,9 +1184,13 @@ function drawNodeText(
       ? rawText.slice(0, selStart) + composing + rawText.slice(selEnd)
       : rawText;
 
-  const isPlaceholder = node.type === 'TextInput' && effectiveText.length === 0;
+  const preferPlaceholder =
+    node.type === 'TextInput' &&
+    Boolean((style as Record<string, unknown>).__preferPlaceholder) &&
+    Boolean(node.placeholder);
+  const isPlaceholder = node.type === 'TextInput' && (effectiveText.length === 0 || preferPlaceholder);
   const display =
-    effectiveText.length > 0
+    !isPlaceholder && effectiveText.length > 0
       ? effectiveText
       : isPlaceholder
         ? (node.placeholder ?? '')
@@ -1136,22 +1219,30 @@ function drawNodeText(
         : padTop;
 
     if (display) {
+      const placeholderColor =
+        typeof (style as Record<string, unknown>).__placeholderColor === 'string'
+          ? ((style as Record<string, unknown>).__placeholderColor as string)
+          : '#8E8E93';
       const built = buildSkiaParagraph(
         ck,
         provider,
         display,
         style,
-        isPlaceholder ? '#8E8E93' : style.color ?? '#1C1C1E'
+        isPlaceholder ? placeholderColor : style.color ?? '#1C1C1E'
       );
       builder = built.builder;
       paragraph = built.paragraph;
       paragraph.layout(innerW);
 
       paraH = paragraph.getHeight() || paraH;
+      const coreTextOpticalDy =
+        node.type === 'TextInput' && style.lineHeight == null && style.translateY == null
+          ? -Math.round(fontSize * 0.03 * 3) / 3
+          : 0;
       yOffset =
-        node.type === 'TextInput'
+        (node.type === 'TextInput'
           ? padTop + Math.max(0, (innerH - paraH) / 2)
-          : padTop;
+          : padTop) + coreTextOpticalDy;
 
       // Draw selection highlight behind text when a non-empty range is selected
       if (isFocusedInput && !isPlaceholder && selEnd > selStart) {
@@ -1190,7 +1281,97 @@ function drawNodeText(
         }
       }
 
-      canvas.drawParagraph(paragraph, padLeft, yOffset);
+      const families = resolveFontFamilies(style);
+      const isSystemSF =
+        !style.fontFamily ||
+        families[0] === 'SF Pro' ||
+        families[0] === 'SF Pro Text' ||
+        families[0] === 'SF Pro Display' ||
+        families[0] === 'SF Pro Rounded' ||
+        families[0] === 'SF Mono';
+      let drewWithCoreText = false;
+      if (isSystemSF && !isFocusedInput && node.type !== 'TextInput') {
+        const rgbaCol = toSkiaColor(
+          ck,
+          isPlaceholder ? placeholderColor : style.color ?? '#1C1C1E',
+          [0.11, 0.11, 0.118, 1]
+        );
+        const drawH = Math.max(innerH, paraH) + Math.ceil(fontSize * 0.25);
+        const skiaLines =
+          typeof paragraph.getLineMetrics === 'function' ? paragraph.getLineMetrics().length : 0;
+        const effectiveMaxLines =
+          typeof style.maxLines === 'number'
+            ? style.maxLines
+            : skiaLines === 1 && !display.includes('\n')
+              ? 1
+              : undefined;
+        const baseWeight = resolveNumericFontWeight(style.fontWeight);
+        const defaultOpticalTracking = resolveAppleSystemTracking(fontSize);
+        const explicitTracking =
+          typeof style.letterSpacing === 'number' && Number.isFinite(style.letterSpacing)
+            ? defaultOpticalTracking !== undefined &&
+              Math.abs(style.letterSpacing - defaultOpticalTracking) <= 0.12
+              ? undefined
+              : style.letterSpacing
+            : undefined;
+        const ctBitmap = rasterizeTextWithCoreText({
+          text: display,
+          widthPt: innerW,
+          heightPt: drawH,
+          scale: renderScale,
+          fontSize,
+          fontWeight: baseWeight,
+          colorR: rgbaCol[0] ?? 0,
+          colorG: rgbaCol[1] ?? 0,
+          colorB: rgbaCol[2] ?? 0,
+          colorA: rgbaCol[3] ?? 1,
+          textAlign:
+            style.textAlign === 'center'
+              ? 'center'
+              : style.textAlign === 'right'
+                ? 'right'
+                : 'left',
+          lineHeight: typeof style.lineHeight === 'number' ? style.lineHeight : undefined,
+          letterSpacing: explicitTracking,
+          maxLines: effectiveMaxLines,
+          isMonospace: families[0] === 'SF Mono',
+          isRounded: families[0] === 'SF Pro Rounded',
+        });
+        if (ctBitmap) {
+          const ctImg = ck.MakeImage(
+            {
+              width: ctBitmap.widthPx,
+              height: ctBitmap.heightPx,
+              alphaType: ck.AlphaType.Premul,
+              colorType: ck.ColorType.RGBA_8888,
+              colorSpace: ck.ColorSpace.SRGB,
+            },
+            ctBitmap.rgba,
+            ctBitmap.widthPx * 4
+          );
+          if (ctImg) {
+            const imgPaint = new ck.Paint();
+            imgPaint.setAntiAlias(true);
+            try {
+              const dstW = ctBitmap.widthPx / renderScale;
+              const dstH = ctBitmap.heightPx / renderScale;
+              canvas.drawImageRect(
+                ctImg,
+                ck.LTRBRect(0, 0, ctBitmap.widthPx, ctBitmap.heightPx),
+                ck.LTRBRect(padLeft, yOffset, padLeft + dstW, yOffset + dstH),
+                imgPaint
+              );
+              drewWithCoreText = true;
+            } finally {
+              imgPaint.delete();
+              ctImg.delete();
+            }
+          }
+        }
+      }
+      if (!drewWithCoreText) {
+        canvas.drawParagraph(paragraph, padLeft, yOffset);
+      }
     }
 
     // Draw Skia caret for focused TextInput
@@ -1560,7 +1741,7 @@ function paintNode(
     drawSvgPath(ck, canvas, r.width, r.height, node, style);
 
     // 5. Real Skia Paragraph text (if any)
-    drawNodeText(ck, canvas, provider, r.width, r.height, node, style);
+    drawNodeText(ck, canvas, provider, r.width, r.height, node, style, options.scale ?? 3);
 
     // 6. Optional hitbox debug overlay
     if (options.showHitboxes && node.testID) {
@@ -1570,7 +1751,10 @@ function paintNode(
     // Undo local node translation before painting children (child rects are in root coordinate space)
     canvas.restore();
 
-    const children = node.children ?? [];
+    const children =
+      node.type === 'Text' && typeof node.text === 'string' && node.text.length > 0
+        ? (node.children ?? []).filter((c) => c.type !== 'Text')
+        : (node.children ?? []);
     if (children.length > 0) {
       let paintOrder = children;
       if (children.length > 1 && children.some((c) => (c.style?.zIndex ?? 0) !== 0)) {

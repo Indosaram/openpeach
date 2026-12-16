@@ -325,16 +325,106 @@ function buildInlineNavBar(
 }
 
 /**
- * Builds an iOS 27.2 large-title navigation header (34pt Bold SF Pro).
+ * Builds an iOS 27.2 large-title navigation header (34pt Bold SF Pro),
+ * with optional trailing Liquid Glass toolbar action buttons.
  */
 function buildLargeTitleHeader(
   navTitle: string,
   viewportWidth: number,
-  rt: ResolvedLowerTheme
+  rt: ResolvedLowerTheme,
+  toolbarItems?: SwiftUISceneNode[]
 ): SceneNodeInput {
   const titleFontSize = scaleFontSize(34, rt.dtScale);
   const isScaled = rt.dtScale !== 1;
   const headerHeight = isScaled ? Math.ceil(65 + titleFontSize * 1.28 + 10) : 114;
+
+  const children: SceneNodeInput[] = [];
+
+  if (toolbarItems && toolbarItems.length > 0) {
+    const trailingButtons: SceneNodeInput[] = toolbarItems.map((item, idx) => {
+      const label = item.type === 'Label' ? item : findFirstByType(item, 'Label');
+      const sysImg = label?.systemImage ?? item.systemImage;
+      const svgPath = sysImg ? resolveSFSymbolPath(sysImg) : undefined;
+      const text = label?.text ?? item.text ?? '';
+      return {
+        type: 'View',
+        testID: `nav-toolbar-item-${idx}`,
+        accessibilityRole: 'button',
+        accessibilityLabel: text || sysImg || 'Toolbar Action',
+        action: { type: 'button', label: text || sysImg || 'Toolbar Action' },
+        style: {
+          width: 44,
+          height: 44,
+          borderRadius: 22,
+          cornerCurve: 'circular',
+          backgroundColor: rt.isDark ? 'rgba(44, 44, 46, 0.88)' : '#FFFFFF',
+          borderColor: rt.isDark ? 'rgba(255, 255, 255, 0.14)' : '#E5E5EA',
+          borderWidth: 0.75,
+          shadowColor: 'rgba(0, 0, 0, 0.08)',
+          shadowBlur: 10,
+          shadowOffsetY: 2,
+          justifyContent: 'center',
+          alignItems: 'center',
+        },
+        children: svgPath
+          ? [
+              {
+                type: 'View',
+                svgPath,
+                style: {
+                  width: 17,
+                  height: 17,
+                  color: rt.tokens.label,
+                },
+              },
+            ]
+          : [
+              {
+                type: 'Text',
+                text,
+                style: {
+                  fontFamily: 'SF Pro',
+                  fontSize: 17,
+                  fontWeight: '400',
+                  color: rt.tokens.label,
+                },
+              },
+            ],
+      };
+    });
+
+    children.push({
+      type: 'View',
+      testID: 'nav-toolbar-trailing',
+      style: {
+        position: 'absolute',
+        top: 8,
+        right: 16,
+        flexDirection: 'row',
+        gap: 8,
+        alignItems: 'center',
+      },
+      children: trailingButtons,
+    });
+  }
+
+  children.push({
+    type: 'Text',
+    testID: 'nav-large-title',
+    text: navTitle,
+    style: {
+      width: Math.max(100, viewportWidth - 34),
+      height: isScaled ? undefined : 41,
+      fontFamily: 'SF Pro',
+      fontSize: titleFontSize,
+      lineHeight: isScaled ? Math.round(titleFontSize * 1.22) : undefined,
+      fontWeight: '700',
+      letterSpacing: 0.37,
+      color: rt.tokens.label,
+      __dynamicTypeScaled: true,
+    },
+  });
+
   return {
     type: 'View',
     testID: 'nav-large-title-container',
@@ -344,24 +434,7 @@ function buildLargeTitleHeader(
       paddingLeft: 16,
       paddingTop: 65,
     },
-    children: [
-      {
-        type: 'Text',
-        testID: 'nav-large-title',
-        text: navTitle,
-        style: {
-          width: Math.max(100, viewportWidth - 34),
-          height: isScaled ? undefined : 41,
-          fontFamily: 'SF Pro',
-          fontSize: titleFontSize,
-          lineHeight: isScaled ? Math.round(titleFontSize * 1.22) : undefined,
-          fontWeight: '700',
-          letterSpacing: 0.37,
-          color: rt.tokens.label,
-          __dynamicTypeScaled: true,
-        },
-      },
-    ],
+    children,
   };
 }
 
@@ -868,6 +941,9 @@ function lowerSwiftUIButtonOrLabel(
   const text = textNode?.text ?? node.text ?? 'Button';
   const baseFontSize = textNode?.style?.fontSize ?? node.style?.fontSize ?? 17;
   const fontSize = scaleFontSize(baseFontSize, rt.dtScale);
+  const isCapsule = node.meta?.clipShape === 'Capsule';
+  const padH = node.style?.paddingLeft ?? 12;
+  const padV = node.style?.paddingTop ?? 8;
   return {
     type: 'View',
     accessibilityRole: 'button',
@@ -879,9 +955,12 @@ function lowerSwiftUIButtonOrLabel(
         'transparent',
         rt.theme.colorScheme
       ),
-      borderRadius: node.style?.borderRadius ?? 8,
-      paddingHorizontal: node.style?.paddingLeft ?? 12,
-      paddingVertical: node.style?.paddingTop ?? 8,
+      borderRadius: isCapsule ? 999 : (node.style?.borderRadius ?? 8),
+      cornerCurve: isCapsule ? 'circular' : undefined,
+      paddingHorizontal: padH,
+      paddingVertical: padV,
+      alignItems: 'center',
+      justifyContent: 'center',
       translateX,
     },
     children: [
@@ -891,8 +970,9 @@ function lowerSwiftUIButtonOrLabel(
         style: {
           fontFamily: 'SF Pro',
           fontSize,
-          lineHeight: rt.dtScale !== 1 ? Math.round(fontSize * 1.28) : undefined,
-          fontWeight: textNode?.style?.fontWeight ?? node.style?.fontWeight ?? '600',
+          lineHeight: rt.dtScale !== 1 ? Math.round(fontSize * 1.28) : Math.round(fontSize * 1.18),
+          fontWeight: textNode?.style?.fontWeight ?? node.style?.fontWeight ?? (isCapsule ? '400' : '600'),
+          letterSpacing: -0.43,
           color: resolveThemedColor(
             textNode?.style?.color ?? node.style?.color,
             rt.tokens.systemBlue,
@@ -1306,6 +1386,520 @@ function findTabViewRoot(node: SwiftUISceneNode | undefined): SwiftUISceneNode |
 }
 
 /**
+ * Lowers a single row inside a SwiftUI `Form` / `Section` using iOS 27.2 HIG metrics.
+ */
+function lowerFormRow(
+  item: SwiftUISceneNode,
+  cardWidth: number,
+  rowIndex: number,
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const labelFontSize = scaleFontSize(17, rt.dtScale);
+  const isScaled = rt.dtScale !== 1;
+  const rowHeight = isScaled ? Math.max(52, Math.ceil(labelFontSize * 1.55 + 20)) : 52;
+  const textY = isScaled ? Math.round((rowHeight - labelFontSize * 1.28) / 2) : 16;
+
+  if (item.type === 'Toggle') {
+    const toggleRow = lowerToggleRow(item, cardWidth, rt);
+    if (!isScaled) {
+      toggleRow.style = { ...toggleRow.style, height: 52.33 };
+    }
+    return toggleRow;
+  }
+
+  if (item.type === 'TextField') {
+    const val = (item.meta?.value as string | undefined) ?? item.text ?? '';
+    const placeholder = (item.meta?.placeholder as string | undefined) ?? '';
+    const displayText = val.length > 0 ? val : placeholder;
+    const isPlaceholder = val.length === 0 && placeholder.length > 0;
+    return {
+      type: 'View',
+      testID: `form-textfield-${rowIndex}`,
+      style: {
+        flexDirection: 'row',
+        width: cardWidth,
+        height: rowHeight,
+        paddingLeft: 20,
+        paddingRight: 20,
+      },
+      children: [
+        {
+          type: 'Text',
+          text: displayText,
+          style: {
+            flex: 1,
+            height: 22,
+            fontFamily: 'SF Pro',
+            fontSize: labelFontSize,
+            fontWeight: '400',
+            letterSpacing: -0.43,
+            color: isPlaceholder ? '#C5C5C7' : rt.tokens.label,
+            translateY: textY,
+            __dynamicTypeScaled: true,
+          },
+        },
+      ],
+    };
+  }
+
+  if (item.type === 'Picker') {
+    const pickerStyle = item.meta?.pickerStyle as string | undefined;
+    const optionsList = Array.isArray(item.meta?.options)
+      ? (item.meta!.options as string[])
+      : [];
+    const selectedIndex =
+      typeof item.meta?.selectedIndex === 'number' ? item.meta.selectedIndex : 0;
+    const selectedLabel =
+      typeof item.meta?.selectedLabel === 'string'
+        ? item.meta.selectedLabel
+        : optionsList[selectedIndex] ?? '';
+
+    if (pickerStyle === 'segmented' && optionsList.length > 0) {
+      const trackWidth = cardWidth - 40;
+      const trackHeight = 32;
+      const segCount = optionsList.length;
+      const innerWidth = trackWidth - 4;
+      const segWidth = innerWidth / segCount;
+
+      return {
+        type: 'View',
+        testID: `form-picker-segmented-${rowIndex}`,
+        style: {
+          width: cardWidth,
+          height: 61,
+          paddingLeft: 20,
+          paddingRight: 20,
+          paddingTop: 15,
+          paddingBottom: 14,
+        },
+        children: [
+          {
+            type: 'View',
+            style: {
+              flexDirection: 'row',
+              width: trackWidth,
+              height: trackHeight,
+              borderRadius: 16,
+              cornerCurve: 'circular',
+              backgroundColor: rt.isDark ? rt.tokens.secondarySystemFill : '#EEEEEF',
+              padding: 2,
+              alignItems: 'center',
+            },
+            children: optionsList.map((opt, idx) => {
+              const isSelected = idx === selectedIndex;
+              return {
+                type: 'View',
+                style: {
+                  width: segWidth,
+                  height: trackHeight - 4,
+                  borderRadius: 14,
+                  cornerCurve: 'circular',
+                  backgroundColor: isSelected
+                    ? rt.isDark
+                      ? '#636366'
+                      : '#FFFFFF'
+                    : 'transparent',
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                },
+                children: [
+                  {
+                    type: 'Text',
+                    text: opt,
+                    style: {
+                      fontFamily: 'SF Pro',
+                      fontSize: scaleFontSize(13, rt.dtScale),
+                      fontWeight: isSelected ? '600' : '500',
+                      color: rt.tokens.label,
+                      textAlign: 'center',
+                      __dynamicTypeScaled: true,
+                    },
+                  },
+                ],
+              };
+            }),
+          },
+        ],
+      };
+    }
+
+    // Default iOS menu Picker row: label on left, selected value + up/down chevron on right
+    const chevronUpDownPath =
+      'M6 3L10 7.5H2L6 3ZM6 15L2 10.5H10L6 15Z';
+    return {
+      type: 'View',
+      testID: `form-picker-${rowIndex}`,
+      style: {
+        flexDirection: 'row',
+        width: cardWidth,
+        height: rowHeight,
+        paddingLeft: 20,
+        paddingRight: 20,
+        alignItems: 'center',
+      },
+      children: [
+        {
+          type: 'Text',
+          text: item.text ?? '',
+          style: {
+            flex: 1,
+            height: 20,
+            fontFamily: 'SF Pro',
+            fontSize: labelFontSize,
+            fontWeight: '400',
+            letterSpacing: -0.43,
+            color: rt.tokens.label,
+            translateY: 0.67,
+            __dynamicTypeScaled: true,
+          },
+        },
+        {
+          type: 'Text',
+          text: selectedLabel,
+          style: {
+            height: 20,
+            fontFamily: 'SF Pro',
+            fontSize: labelFontSize,
+            fontWeight: '400',
+            letterSpacing: -0.43,
+            color: rt.isDark ? rt.tokens.secondaryLabel : '#8A8A8E',
+            translateY: 0.67,
+            __dynamicTypeScaled: true,
+          },
+        },
+        {
+          type: 'View',
+          style: { width: 5, height: 1 },
+        },
+        {
+          type: 'View',
+          svgPath: chevronUpDownPath,
+          style: {
+            width: 10,
+            height: 14,
+            color: rt.isDark ? rt.tokens.secondaryLabel : '#8A8A8E',
+          },
+        },
+      ],
+    };
+  }
+
+  if (item.type === 'Stepper') {
+    return {
+      type: 'View',
+      testID: `form-stepper-${rowIndex}`,
+      style: {
+        flexDirection: 'row',
+        width: cardWidth,
+        height: rowHeight,
+        paddingLeft: 20,
+        paddingRight: 20,
+        alignItems: 'center',
+      },
+      children: [
+        {
+          type: 'Text',
+          text: item.text ?? '',
+          style: {
+            flex: 1,
+            height: 20,
+            fontFamily: 'SF Pro',
+            fontSize: labelFontSize,
+            fontWeight: '400',
+            letterSpacing: -0.43,
+            color: rt.tokens.label,
+            __dynamicTypeScaled: true,
+          },
+        },
+        {
+          type: 'View',
+          style: {
+            flexDirection: 'row',
+            width: 94,
+            height: 32,
+            borderRadius: 16,
+            cornerCurve: 'circular',
+            backgroundColor: rt.isDark ? rt.tokens.secondarySystemFill : '#EEEEEF',
+            alignItems: 'center',
+          },
+          children: [
+            {
+              type: 'View',
+              style: {
+                width: 46.5,
+                height: 32,
+                justifyContent: 'center',
+                alignItems: 'center',
+              },
+              children: [
+                {
+                  type: 'Text',
+                  text: '−',
+                  style: {
+                    fontFamily: 'SF Pro',
+                    fontSize: 18,
+                    fontWeight: '400',
+                    color: rt.tokens.label,
+                    textAlign: 'center',
+                  },
+                },
+              ],
+            },
+            {
+              type: 'View',
+              style: {
+                width: 1,
+                height: 18,
+                backgroundColor: rt.isDark ? '#545458' : '#D1D1D6',
+              },
+            },
+            {
+              type: 'View',
+              style: {
+                width: 46.5,
+                height: 32,
+                justifyContent: 'center',
+                alignItems: 'center',
+              },
+              children: [
+                {
+                  type: 'Text',
+                  text: '+',
+                  style: {
+                    fontFamily: 'SF Pro',
+                    fontSize: 18,
+                    fontWeight: '400',
+                    color: rt.tokens.label,
+                    textAlign: 'center',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  if (item.type === 'NavigationLink') {
+    const labelText =
+      item.text ?? item.children?.find((c) => c.type === 'Text')?.text ?? '';
+    return {
+      type: 'View',
+      testID: `form-navlink-${rowIndex}`,
+      accessibilityRole: 'button',
+      action: { type: 'navigate', rowIndex },
+      style: {
+        flexDirection: 'row',
+        width: cardWidth,
+        height: rowHeight,
+        paddingLeft: 20,
+        paddingRight: 22.33,
+        alignItems: 'center',
+      },
+      children: [
+        {
+          type: 'Text',
+          text: labelText,
+          style: {
+            flex: 1,
+            height: 20,
+            fontFamily: 'SF Pro',
+            fontSize: labelFontSize,
+            fontWeight: '400',
+            letterSpacing: -0.43,
+            color: rt.tokens.label,
+            __dynamicTypeScaled: true,
+          },
+        },
+        {
+          type: 'View',
+          svgPath: SF_SYMBOLS['chevron.right'],
+          style: {
+            width: 7,
+            height: 12,
+            color: rt.isDark ? rt.tokens.systemGray3 : '#C5C5C7',
+          },
+        },
+      ],
+    };
+  }
+
+  if (item.type === 'Text') {
+    return {
+      type: 'View',
+      testID: `form-text-${rowIndex}`,
+      style: {
+        flexDirection: 'row',
+        width: cardWidth,
+        height: rowHeight,
+        paddingLeft: 20,
+        paddingRight: 20,
+      },
+      children: [
+        {
+          type: 'Text',
+          text: item.text ?? '',
+          style: {
+            flex: 1,
+            height: 22,
+            fontFamily: 'SF Pro',
+            fontSize: labelFontSize,
+            fontWeight: item.style?.fontWeight ?? '400',
+            letterSpacing: -0.43,
+            color: resolveThemedColor(item.style?.color, rt.tokens.label, rt.theme.colorScheme),
+            translateY: textY,
+            __dynamicTypeScaled: true,
+          },
+        },
+      ],
+    };
+  }
+
+  return lowerListRow(item, cardWidth, rowIndex, rt, options.resolveImage).node;
+}
+
+/**
+ * Lowers a SwiftUI `Form` into iOS 27.2 inset-grouped `Section` cards.
+ */
+function lowerFormNode(
+  formNode: SwiftUISceneNode,
+  viewportWidth: number,
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const cardWidth = viewportWidth - 32;
+  const rawChildren = formNode.children ?? [];
+
+  // Group top-level items into sections (wrapping bare non-Section items into an implicit section)
+  const sections: Array<{ header?: string; items: SwiftUISceneNode[] }> = [];
+  let loose: SwiftUISceneNode[] = [];
+  for (const child of rawChildren) {
+    if (child.type === 'Section') {
+      if (loose.length > 0) {
+        sections.push({ items: loose });
+        loose = [];
+      }
+      const header =
+        (typeof child.meta?.header === 'string' && child.meta.header.length > 0
+          ? child.meta.header
+          : typeof child.text === 'string' && child.text.length > 0
+            ? child.text
+            : undefined);
+      sections.push({ header, items: child.children ?? [] });
+    } else {
+      loose.push(child);
+    }
+  }
+  if (loose.length > 0) {
+    sections.push({ items: loose });
+  }
+
+  const formChildren: SceneNodeInput[] = [];
+  let rowIdx = 0;
+
+  sections.forEach((sec, secIdx) => {
+    const isFirst = secIdx === 0;
+    if (sec.header) {
+      formChildren.push({
+        type: 'View',
+        testID: `form-section-header-${secIdx}`,
+        style: {
+          width: viewportWidth,
+          paddingTop: isFirst ? 8 : 28,
+          paddingBottom: 10,
+          paddingLeft: 36,
+          paddingRight: 20,
+        },
+        children: [
+          {
+            type: 'Text',
+            text: sec.header,
+            style: {
+              fontFamily: 'SF Pro',
+              fontSize: scaleFontSize(17, rt.dtScale),
+              fontWeight: '600',
+              letterSpacing: -0.43,
+              color: rt.isDark ? rt.tokens.secondaryLabel : '#85858A',
+              __dynamicTypeScaled: true,
+            },
+          },
+        ],
+      });
+    } else if (!isFirst) {
+      formChildren.push({
+        type: 'View',
+        style: { width: viewportWidth, height: 35 },
+      });
+    }
+
+    const cardRows: SceneNodeInput[] = [];
+    for (let i = 0; i < sec.items.length; i++) {
+      const item = sec.items[i]!;
+      cardRows.push(lowerFormRow(item, cardWidth, rowIdx++, options, rt));
+      if (i < sec.items.length - 1) {
+        const sep = buildListSeparator(cardWidth, 20, rt);
+        sep.style = { ...sep.style, height: 0.67 };
+        if (sep.children?.[0]?.style) {
+          sep.children[0].style = { ...sep.children[0].style, translateY: -0.67 };
+        }
+        cardRows.push(sep);
+      }
+    }
+
+    formChildren.push({
+      type: 'View',
+      testID: `form-section-wrapper-${secIdx}`,
+      style: {
+        width: viewportWidth,
+        paddingLeft: 16,
+        paddingRight: 16,
+      },
+      children: [
+        {
+          type: 'View',
+          testID: `form-section-card-${secIdx}`,
+          style: {
+            flexDirection: 'column',
+            width: cardWidth,
+            borderRadius: 26,
+            cornerCurve: 'continuous',
+            backgroundColor: rt.tokens.secondarySystemGroupedBackground,
+            overflow: 'hidden',
+          },
+          children: cardRows,
+        },
+      ],
+    });
+  });
+
+  return {
+    type: 'View',
+    testID: 'swiftui-form-container',
+    scrollOffset: options.scrollOffset ?? 0,
+    style: {
+      flexDirection: 'column',
+      width: viewportWidth,
+    },
+    children: formChildren,
+  };
+}
+
+function findToolbarItems(node: SwiftUISceneNode | undefined): SwiftUISceneNode[] | undefined {
+  if (!node) return undefined;
+  const raw = node.meta?.toolbarItems;
+  if (Array.isArray(raw) && raw.length > 0) {
+    return raw as SwiftUISceneNode[];
+  }
+  for (const child of node.children ?? []) {
+    const found = findToolbarItems(child);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/**
  * Entry point: lowers ANY `SwiftUIScenePayload` into a complete iOS 27.2
  * OpenPeach `SceneNodeInput` ready for `computeLayout` + `renderSceneWithSkia`.
  */
@@ -1376,6 +1970,7 @@ export function lowerSwiftUIScene(
   }
 
   const { content, navTitle, isInlineNav } = unwrapRootContent(payload.root);
+  const toolbarItems = findToolbarItems(payload.root);
 
   const statusBar = buildIOSStatusBar({
     width,
@@ -1383,10 +1978,10 @@ export function lowerSwiftUIScene(
     colorScheme: rt.theme.colorScheme,
   });
 
-  if (content.type === 'List') {
-    const listRoot: SceneNodeInput = {
+  if (content.type === 'Form') {
+    const formRoot: SceneNodeInput = {
       type: 'View',
-      testID: 'landmarks-root',
+      testID: 'swiftui-form-root',
       theme: rt.theme,
       style: {
         flexDirection: 'column',
@@ -1397,8 +1992,38 @@ export function lowerSwiftUIScene(
       },
       children: [
         statusBar,
-        buildLargeTitleHeader(navTitle, width, rt),
-        lowerListNode(content, width, options, rt),
+        ...(navTitle
+          ? [
+              isInlineNav
+                ? buildInlineNavBar(navTitle, width, rt)
+                : buildLargeTitleHeader(navTitle, width, rt, toolbarItems),
+            ]
+          : []),
+        lowerFormNode(content, width, options, rt),
+      ],
+    };
+    return appendSwiftUIOverlays(formRoot, payload.root, width, height, options, rt);
+  }
+
+  if (content.type === 'List') {
+    const hasItems = (content.children?.length ?? 0) > 0;
+    const listRoot: SceneNodeInput = {
+      type: 'View',
+      testID: 'landmarks-root',
+      theme: rt.theme,
+      style: {
+        flexDirection: 'column',
+        width,
+        height,
+        backgroundColor: hasItems
+          ? rt.tokens.systemGroupedBackground
+          : rt.tokens.systemBackground,
+        overflow: 'hidden',
+      },
+      children: [
+        statusBar,
+        buildLargeTitleHeader(navTitle, width, rt, toolbarItems),
+        ...(hasItems ? [lowerListNode(content, width, options, rt)] : []),
       ],
     };
     return appendSwiftUIOverlays(listRoot, payload.root, width, height, options, rt);
@@ -1410,7 +2035,7 @@ export function lowerSwiftUIScene(
     if (isInlineNav) {
       children.push(buildInlineNavBar(navTitle, width, rt));
     } else if (navTitle) {
-      children.push(buildLargeTitleHeader(navTitle, width, rt));
+      children.push(buildLargeTitleHeader(navTitle, width, rt, toolbarItems));
     }
     children.push(...scrollItems);
 
@@ -1431,16 +2056,38 @@ export function lowerSwiftUIScene(
     return appendSwiftUIOverlays(detailRoot, payload.root, width, height, options, rt);
   }
 
-  // Generic VStack / HStack / ZStack / custom root view
+  // Generic VStack / HStack / ZStack / compact standalone root view (e.g. Button, Text)
+  const isCompactCenteredRoot =
+    !navTitle &&
+    (content.type === 'Button' || content.type === 'Text' || content.type === 'ProgressView');
+
   const children: SceneNodeInput[] = [statusBar];
   if (navTitle) {
     children.push(
       isInlineNav
         ? buildInlineNavBar(navTitle, width, rt)
-        : buildLargeTitleHeader(navTitle, width, rt)
+        : buildLargeTitleHeader(navTitle, width, rt, toolbarItems)
     );
   }
-  children.push(lowerGenericSwiftUINode(content, width, 0, options, rt));
+  const loweredContent = lowerGenericSwiftUINode(content, width, 0, options, rt);
+  if (isCompactCenteredRoot) {
+    // SwiftUI centers standalone root views inside the safe area (top 62pt, bottom 34pt)
+    children.push({
+      type: 'View',
+      testID: 'swiftui-safearea-center',
+      style: {
+        width,
+        height: Math.max(100, height - 54),
+        paddingTop: 8,
+        paddingBottom: 34,
+        justifyContent: 'center',
+        alignItems: 'center',
+      },
+      children: [loweredContent],
+    });
+  } else {
+    children.push(loweredContent);
+  }
 
   const genericRoot: SceneNodeInput = {
     type: 'View',
@@ -1450,11 +2097,13 @@ export function lowerSwiftUIScene(
       flexDirection: 'column',
       width,
       height,
-      backgroundColor: resolveThemedColor(
-        content.style?.backgroundColor,
-        rt.tokens.systemBackground,
-        rt.theme.colorScheme
-      ),
+      backgroundColor: isCompactCenteredRoot
+        ? rt.tokens.systemBackground
+        : resolveThemedColor(
+            content.style?.backgroundColor,
+            rt.tokens.systemBackground,
+            rt.theme.colorScheme
+          ),
       overflow: 'hidden',
     },
     children,

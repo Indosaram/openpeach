@@ -38,6 +38,11 @@ import {
 } from '../../qa/src/simctl-oracle.ts';
 import { bundleReactNativeApp, type BundledReactNativeApp } from './bundler.ts';
 import {
+  createProjectResolverPlugin,
+  resolveReactNativeProject,
+  type ResolvedReactNativeProject,
+} from './project-resolver.ts';
+import {
   compileAndLoadDeviceModule,
   type LoadedNativeModule,
   type OpenPeachDeviceNativeModule,
@@ -46,6 +51,8 @@ import type { SceneNode } from './index.ts';
 import { renderRoot, type OpenPeachRoot } from './reconciler.ts';
 
 export interface RunReactNativeAppOptions {
+  /** Optional path to the unmodified external RN/Expo project root directory (auto-resolves entry & plugins). */
+  projectDir?: string;
   /** Path to the unmodified external RN/Expo entry file. Defaults to `external-apps/expo-examples/blank/App.js`. */
   entryPath?: string;
   /** Optional path to native C/Swift module source. Defaults to `OpenPeachRNDeviceModule.c`. */
@@ -107,7 +114,9 @@ function shiftSubtree(node: LayoutNode, dx: number, dy: number): void {
  */
 export function applyReactNativeFlexLayout(
   node: LayoutNode,
-  containerRect?: Rect
+  containerRect?: Rect,
+  parentDirection?: 'column' | 'row',
+  parentAlign?: string
 ): LayoutNode {
   const style = node.style ?? {};
   const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
@@ -115,12 +124,21 @@ export function applyReactNativeFlexLayout(
   const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
   const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
 
-  if (containerRect && (style.flex ?? 0) > 0) {
-    if (style.width == null) {
-      node.modelRect.width = containerRect.width;
-    }
-    if (style.height == null) {
-      node.modelRect.height = containerRect.height;
+  if (containerRect) {
+    if (!parentDirection) {
+      // Root node: if flex > 0, fill container
+      if ((style.flex ?? 0) > 0) {
+        if (style.width == null) node.modelRect.width = containerRect.width;
+        if (style.height == null) node.modelRect.height = containerRect.height;
+      }
+    } else if (parentDirection === 'column') {
+      if (style.width == null && (parentAlign ?? 'stretch') === 'stretch') {
+        node.modelRect.width = containerRect.width;
+      }
+    } else {
+      if (style.height == null && (parentAlign ?? 'stretch') === 'stretch') {
+        node.modelRect.height = containerRect.height;
+      }
     }
     node.presentationRect = { ...node.modelRect };
   }
@@ -131,29 +149,121 @@ export function applyReactNativeFlexLayout(
   const innerH = Math.max(0, node.modelRect.height - padTop - padBottom);
   const innerRect: Rect = { x: innerX, y: innerY, width: innerW, height: innerH };
 
-  for (const child of node.children) {
-    applyReactNativeFlexLayout(child, innerRect);
-  }
-
   if (node.children.length === 0) {
     return node;
   }
 
-  const direction = style.flexDirection ?? 'column';
+  const direction: 'column' | 'row' = style.flexDirection === 'row' ? 'row' : 'column';
   const gap = style.gap ?? 0;
-  const totalGap = gap * Math.max(0, node.children.length - 1);
   const justify = style.justifyContent ?? 'flex-start';
   const align = style.alignItems ?? 'stretch';
 
+  const flowChildren = node.children.filter((c) => (c.style as any)?.position !== 'absolute');
+  const absChildren = node.children.filter((c) => (c.style as any)?.position === 'absolute');
+  const totalGap = gap * Math.max(0, flowChildren.length - 1);
+
+  // Distribute flex space along the main axis BEFORE recursing into children
+  if (style.flexWrap !== 'wrap' && flowChildren.length > 0) {
+    const totalFlex = flowChildren.reduce(
+      (sum, c) => sum + ((c.style?.flex ?? 0) > 0 ? (c.style?.flex ?? 0) : 0),
+      0
+    );
+    if (totalFlex > 0) {
+      if (direction === 'column') {
+        const fixedH =
+          flowChildren.reduce((sum, c) => {
+            const cs = c.style ?? {};
+            const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+            const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
+            return sum + mt + mb + ((cs.flex ?? 0) > 0 && cs.height == null ? 0 : c.modelRect.height);
+          }, 0) + totalGap;
+        const availH = Math.max(0, innerH - fixedH);
+        for (const c of flowChildren) {
+          const cf = c.style?.flex ?? 0;
+          if (cf > 0 && c.style?.height == null) {
+            c.modelRect.height = Math.round(((availH * cf) / totalFlex) * 100) / 100;
+            c.presentationRect = { ...c.modelRect };
+          }
+        }
+      } else {
+        const fixedW =
+          flowChildren.reduce((sum, c) => {
+            const cs = c.style ?? {};
+            const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
+            const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
+            return sum + ml + mr + ((cs.flex ?? 0) > 0 && cs.width == null ? 0 : c.modelRect.width);
+          }, 0) + totalGap;
+        const availW = Math.max(0, innerW - fixedW);
+        for (const c of flowChildren) {
+          const cf = c.style?.flex ?? 0;
+          if (cf > 0 && c.style?.width == null) {
+            c.modelRect.width = Math.round(((availW * cf) / totalFlex) * 100) / 100;
+            c.presentationRect = { ...c.modelRect };
+          }
+        }
+      }
+    }
+  }
+
+  for (const child of flowChildren) {
+    applyReactNativeFlexLayout(child, innerRect, direction, align);
+  }
+  for (const child of absChildren) {
+    const cs = (child.style ?? {}) as Record<string, any>;
+    if (
+      cs.width == null &&
+      typeof cs.left === 'number' &&
+      typeof cs.right === 'number'
+    ) {
+      child.modelRect.width = Math.max(0, node.modelRect.width - cs.left - cs.right);
+      child.presentationRect = { ...child.modelRect };
+    }
+    if (
+      cs.height == null &&
+      typeof cs.top === 'number' &&
+      typeof cs.bottom === 'number'
+    ) {
+      child.modelRect.height = Math.max(0, node.modelRect.height - cs.top - cs.bottom);
+      child.presentationRect = { ...child.modelRect };
+    }
+    applyReactNativeFlexLayout(child, innerRect);
+    let targetX = node.modelRect.x;
+    let targetY = node.modelRect.y;
+    if (typeof cs.left === 'number') targetX = node.modelRect.x + cs.left;
+    else if (typeof cs.right === 'number') targetX = node.modelRect.x + node.modelRect.width - child.modelRect.width - cs.right;
+    if (typeof cs.top === 'number') targetY = node.modelRect.y + cs.top;
+    else if (typeof cs.bottom === 'number') targetY = node.modelRect.y + node.modelRect.height - child.modelRect.height - cs.bottom;
+    shiftSubtree(child, targetX - child.modelRect.x, targetY - child.modelRect.y);
+  }
+
+  // If this node wasn't stretched to container width and has no explicit width, fit children
+  if (
+    parentDirection === 'column' &&
+    parentAlign &&
+    parentAlign !== 'stretch' &&
+    style.width == null &&
+    flowChildren.length > 0
+  ) {
+    const maxChildW = Math.max(...flowChildren.map((c) => c.modelRect.width));
+    const fitW = Math.min(containerRect?.width ?? innerW, maxChildW + padLeft + padRight);
+    if (fitW > 0 && fitW < node.modelRect.width) {
+      node.modelRect.width = Math.round(fitW * 100) / 100;
+      node.presentationRect = { ...node.modelRect };
+    }
+  }
+
+  const finalInnerW = Math.max(0, node.modelRect.width - padLeft - padRight);
+  const finalInnerH = Math.max(0, node.modelRect.height - padTop - padBottom);
+
   if (direction === 'column') {
     const contentH =
-      node.children.reduce((sum, c) => {
+      flowChildren.reduce((sum, c) => {
         const cs = c.style ?? {};
         const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
         const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
         return sum + mt + c.modelRect.height + mb;
       }, 0) + totalGap;
-    const freeH = Math.max(0, innerH - contentH);
+    const freeH = Math.max(0, finalInnerH - contentH);
 
     let startY = innerY;
     let extraGap = 0;
@@ -161,38 +271,44 @@ export function applyReactNativeFlexLayout(
       startY = innerY + freeH / 2;
     } else if (justify === 'flex-end') {
       startY = innerY + freeH;
-    } else if (justify === 'space-between' && node.children.length > 1) {
-      extraGap = freeH / (node.children.length - 1);
-    } else if (justify === 'space-around') {
-      extraGap = freeH / node.children.length;
+    } else if (justify === 'space-between' && flowChildren.length > 1) {
+      extraGap = freeH / (flowChildren.length - 1);
+    } else if (justify === 'space-around' && flowChildren.length > 0) {
+      extraGap = freeH / flowChildren.length;
       startY = innerY + extraGap / 2;
     }
 
     let cursorY = startY - (node.scrollOffset ?? 0);
-    for (const child of node.children) {
+    const isSingleChildInlineWrapper =
+      flowChildren.length === 1 && style.height == null && parentDirection === 'row';
+    for (let idx = 0; idx < flowChildren.length; idx++) {
+      const child = flowChildren[idx]!;
       const cs = child.style ?? {};
-      const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+      const rawMt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+      const mt = isSingleChildInlineWrapper && rawMt < 0 ? 0 : rawMt;
       const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
       const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
       const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
 
       let targetX = innerX + ml;
       if (align === 'center') {
-        targetX = innerX + (innerW - child.modelRect.width) / 2;
+        targetX = innerX + (finalInnerW - child.modelRect.width) / 2;
       } else if (align === 'flex-end') {
-        targetX = innerX + (innerW - child.modelRect.width) - mr;
+        targetX = innerX + (finalInnerW - child.modelRect.width) - mr;
       }
 
       const dx = targetX - child.modelRect.x;
       const dy = cursorY + mt - child.modelRect.y;
       shiftSubtree(child, dx, dy);
-      cursorY += mt + child.modelRect.height + mb + gap + extraGap;
+      const isLast = idx === flowChildren.length - 1;
+      const spacingAfter = !isLast && gap > 0 && mb > 0 ? Math.max(mb, gap) : mb + gap;
+      cursorY += mt + child.modelRect.height + spacingAfter + extraGap;
     }
   } else if (style.flexWrap === 'wrap') {
     let cursorX = innerX;
     let cursorY = innerY;
     let rowMaxH = 0;
-    for (const child of node.children) {
+    for (const child of flowChildren) {
       const cs = child.style ?? {};
       const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
       const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
@@ -201,7 +317,7 @@ export function applyReactNativeFlexLayout(
       const itemW = ml + child.modelRect.width + mr;
       const itemH = mt + child.modelRect.height + mb;
 
-      if (cursorX > innerX && cursorX + itemW > innerX + innerW + 0.5) {
+      if (cursorX > innerX && cursorX + itemW > innerX + finalInnerW + 0.5) {
         cursorX = innerX;
         cursorY += rowMaxH + gap;
         rowMaxH = 0;
@@ -220,8 +336,8 @@ export function applyReactNativeFlexLayout(
     }
   } else {
     const contentW =
-      node.children.reduce((sum, c) => sum + c.modelRect.width, 0) + totalGap;
-    const freeW = Math.max(0, innerW - contentW);
+      flowChildren.reduce((sum, c) => sum + c.modelRect.width, 0) + totalGap;
+    const freeW = Math.max(0, finalInnerW - contentW);
 
     let startX = innerX;
     let extraGap = 0;
@@ -229,20 +345,20 @@ export function applyReactNativeFlexLayout(
       startX = innerX + freeW / 2;
     } else if (justify === 'flex-end') {
       startX = innerX + freeW;
-    } else if (justify === 'space-between' && node.children.length > 1) {
-      extraGap = freeW / (node.children.length - 1);
-    } else if (justify === 'space-around') {
-      extraGap = freeW / node.children.length;
+    } else if (justify === 'space-between' && flowChildren.length > 1) {
+      extraGap = freeW / (flowChildren.length - 1);
+    } else if (justify === 'space-around' && flowChildren.length > 0) {
+      extraGap = freeW / flowChildren.length;
       startX = innerX + extraGap / 2;
     }
 
     let cursorX = startX;
-    for (const child of node.children) {
+    for (const child of flowChildren) {
       let targetY = innerY;
       if (align === 'center') {
-        targetY = innerY + (innerH - child.modelRect.height) / 2;
+        targetY = innerY + (finalInnerH - child.modelRect.height) / 2;
       } else if (align === 'flex-end') {
-        targetY = innerY + (innerH - child.modelRect.height);
+        targetY = innerY + (finalInnerH - child.modelRect.height);
       }
 
       const dx = cursorX - child.modelRect.x;
@@ -267,7 +383,32 @@ export async function runReactNativeApp(
     import.meta.dir,
     '../../../external-apps/expo-examples/blank/App.js'
   );
-  const entryPath = path.resolve(options.entryPath ?? defaultEntry);
+  let resolvedProject: ResolvedReactNativeProject | null = null;
+  if (options.projectDir) {
+    resolvedProject = resolveReactNativeProject(path.resolve(options.projectDir), {
+      platform: 'ios',
+      includeDataUris: true,
+    });
+  } else if (options.entryPath) {
+    let probeDir = path.dirname(path.resolve(options.entryPath));
+    for (let i = 0; i < 4; i++) {
+      if (fs.existsSync(path.join(probeDir, 'package.json'))) {
+        try {
+          resolvedProject = resolveReactNativeProject(probeDir, {
+            platform: 'ios',
+            includeDataUris: true,
+          });
+        } catch {
+          resolvedProject = null;
+        }
+        break;
+      }
+      const parent = path.dirname(probeDir);
+      if (parent === probeDir) break;
+      probeDir = parent;
+    }
+  }
+  const entryPath = path.resolve(options.entryPath ?? resolvedProject?.entryPath ?? defaultEntry);
 
   // 1. Compile and load real C native module from source via clang + bun:ffi
   const nativeModule = compileAndLoadDeviceModule({
@@ -282,16 +423,28 @@ export async function runReactNativeApp(
   const backgroundColor = options.backgroundColor ?? '#FFFFFF';
 
   // 2. Bundle unmodified external RN/Expo app with Metro-compatible Bun bundler
-  const bundle = await bundleReactNativeApp({ entryPath });
+  const bundle = await bundleReactNativeApp({
+    entryPath,
+    plugins: resolvedProject ? [createProjectResolverPlugin(resolvedProject)] : undefined,
+  });
 
-  // 3. Mount bundled default export App (functional or class) via real React + react-reconciler
-  const mod = await bundle.loadModule<{ default?: React.ComponentType }>();
-  if (typeof mod.default !== 'function') {
+  // 3. Mount bundled default export App (functional or class) or registerRootComponent via real React + react-reconciler
+  (globalThis as Record<string, unknown>).__openpeachRegisteredRoot = undefined;
+  const mod = await bundle.loadModule<{
+    default?: React.ComponentType;
+    App?: React.ComponentType;
+  }>();
+  const AppExport =
+    (typeof mod.default === 'function' ? mod.default : undefined) ??
+    (typeof mod.App === 'function' ? mod.App : undefined) ??
+    (typeof (globalThis as Record<string, unknown>).__openpeachRegisteredRoot === 'function'
+      ? ((globalThis as Record<string, unknown>).__openpeachRegisteredRoot as React.ComponentType)
+      : undefined);
+  if (typeof AppExport !== 'function') {
     throw new Error(
       `runReactNativeApp: bundled module "${entryPath}" does not have a default component export`
     );
   }
-  const AppExport = mod.default;
   const root = renderRoot(React.createElement(AppExport));
   const sceneTree = root.getSceneTree();
   if (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string') {

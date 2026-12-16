@@ -997,6 +997,19 @@ function buildVectorIconsModuleSource(familyHint?: string): string {
 import React from 'react';
 import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
 
+const VECTOR_ICON_SVG_PATHS = {
+  home: 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z',
+  'house.fill': 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z',
+  send: 'M2.01 21L23 12 2.01 3 2 10l15 2-15 2z',
+  'paperplane.fill': 'M2.01 21L23 12 2.01 3 2 10l15 2-15 2z',
+  explore: 'M12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19z',
+  'chevron-right': 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
+  code: 'M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z',
+  add: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
+  close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
+  refresh: 'M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z',
+};
+
 function createIconComponent(family) {
   function VectorIcon(props = {}) {
     const size = props.size ?? 18;
@@ -1004,9 +1017,11 @@ function createIconComponent(family) {
     const flatStyle = Array.isArray(props.style)
       ? Object.assign({}, ...props.style.filter(Boolean))
       : (props.style || {});
+    const svgPath = VECTOR_ICON_SVG_PATHS[name];
     return React.createElement(View, {
       testID: props.testID ?? ('vector-icon-' + family.toLowerCase() + '-' + name),
       accessibilityLabel: props.accessibilityLabel ?? (family + ':' + name),
+      svgPath,
       style: {
         width: size,
         height: size,
@@ -1088,14 +1103,18 @@ export function createProjectResolverPlugin(
         namespace: 'openpeach-project-adapter',
       }));
 
-      // 3. Common Expo / RN ecosystem adapters (aligned with stickersmash-runner.ts)
+      // 3. Common Expo / RN / React Navigation ecosystem adapters
       build.onResolve(
         {
           filter:
-            /^(react-native-safe-area-context|expo-image|expo-font|expo-symbols|@expo\/ui(\/.*)?|expo-image-picker|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot)$/,
+            /^(react-native-safe-area-context|expo|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|elements)|expo-image|expo-font|expo-symbols|@expo\/ui(\/.*)?|expo-image-picker|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar)$/,
         },
         (args) => ({
-          path: args.path.startsWith('@expo/ui') ? '@expo/ui' : args.path,
+          path: args.path.startsWith('@expo/ui')
+            ? '@expo/ui'
+            : args.path.startsWith('expo-router')
+              ? 'expo-router'
+              : args.path,
           namespace: 'openpeach-project-adapter',
         })
       );
@@ -1179,7 +1198,7 @@ export function createProjectResolverPlugin(
                 export function Image(props = {}) {
                   return React.createElement(RNImage, {
                     ...props,
-                    contentFit: props.contentFit ?? 'cover',
+                    contentFit: props.contentFit ?? 'contain',
                   });
                 }
                 export default { Image };
@@ -1223,16 +1242,25 @@ export function createProjectResolverPlugin(
                 import React from 'react';
                 import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
                 const PHOTO_SVG = ${JSON.stringify(SF_PHOTO_PATH)};
+                const SF_SYMBOL_PATHS = {
+                  photo: PHOTO_SVG,
+                  image: PHOTO_SVG,
+                  'house.fill': 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z',
+                  'paperplane.fill': 'M21.2 2.8C20.8 2.4 20.1 2.3 19.5 2.6L2.7 10.1C1.8 10.5 1.8 11.8 2.8 12.1L9.9 14.3L12.1 21.4C12.4 22.3 13.7 22.4 14.1 21.5L21.6 4.7C21.9 4.1 21.7 3.3 21.2 2.8Z',
+                };
                 export function SymbolView(props = {}) {
-                  const size = props.size ?? 18;
+                  const flatStyle = Array.isArray(props.style)
+                    ? Object.assign({}, ...props.style.filter(Boolean))
+                    : (props.style || {});
+                  const size = props.size ?? flatStyle.width ?? 18;
                   const color = props.tintColor ?? '#25292e';
                   const nameObj = typeof props.name === 'string'
                     ? props.name
                     : (props.name?.ios ?? props.name?.web ?? 'photo');
                   return React.createElement(View, {
                     testID: props.testID ?? ('symbol-' + nameObj),
-                    svgPath: nameObj === 'photo' || nameObj === 'image' ? PHOTO_SVG : undefined,
-                    style: { width: size, height: size, color, ...(props.style || {}) },
+                    svgPath: SF_SYMBOL_PATHS[nameObj],
+                    style: { width: size, height: size, color, ...flatStyle },
                   });
                 }
               `,
@@ -1244,6 +1272,7 @@ export function createProjectResolverPlugin(
               contents: `
                 import React from 'react';
                 import { View, Pressable, Text } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                const PHOTO_SVG = ${JSON.stringify(SF_PHOTO_PATH)};
                 export function BottomSheet(props = {}) {
                   if (!props.isPresented) return null;
                   return React.createElement(View, {
@@ -1258,10 +1287,63 @@ export function createProjectResolverPlugin(
                   return React.createElement(View, { testID: 'expo-ui-host', style: props.style }, props.children);
                 }
                 export function Button(props = {}) {
+                  const mods = Array.isArray(props.modifiers) ? props.modifiers : [];
+                  let btnStyle = 'automatic';
+                  let ctrlSize = 'regular';
+                  let fgColor = '#FFFFFF';
+                  let tintColor = '#007AFF';
+                  for (const m of mods) {
+                    if (!m || typeof m !== 'object') continue;
+                    if (m.buttonStyle) btnStyle = m.buttonStyle;
+                    if (m.controlSize) ctrlSize = m.controlSize;
+                    if (m.foregroundStyle) fgColor = m.foregroundStyle;
+                    if (m.tint) tintColor = m.tint;
+                  }
+                  const isProminent = btnStyle === 'borderedProminent';
+                  const isLarge = ctrlSize === 'large';
+                  const computedStyle = {
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 8,
+                    paddingHorizontal: isLarge ? 20 : 14,
+                    height: isLarge ? 50 : 38,
+                    borderRadius: isProminent ? (isLarge ? 25 : 10) : 0,
+                    backgroundColor: isProminent ? tintColor : 'transparent',
+                    ...(props.style || {}),
+                  };
+                  const children = [];
+                  if (props.systemImage) {
+                    children.push(
+                      React.createElement(View, {
+                        key: 'icon',
+                        testID: 'expo-ui-button-icon',
+                        svgPath: props.systemImage === 'photo' ? PHOTO_SVG : undefined,
+                        style: { width: 18, height: 18, color: fgColor },
+                      })
+                    );
+                  }
+                  if (props.label) {
+                    children.push(
+                      React.createElement(
+                        Text,
+                        {
+                          key: 'label',
+                          style: {
+                            color: fgColor,
+                            fontSize: isLarge ? 17 : 15,
+                            fontWeight: isProminent ? '500' : '400',
+                          },
+                        },
+                        props.label
+                      )
+                    );
+                  }
+                  if (props.children) children.push(props.children);
                   return React.createElement(
                     Pressable,
-                    { testID: props.testID ?? 'expo-ui-button', onPress: props.onPress, style: props.style },
-                    props.label ? React.createElement(Text, null, props.label) : props.children
+                    { testID: props.testID ?? 'expo-ui-button', onPress: props.onPress, style: computedStyle },
+                    ...children
                   );
                 }
                 export function buttonStyle(v) { return { buttonStyle: v }; }
@@ -1353,7 +1435,7 @@ export function createProjectResolverPlugin(
           case 'react-native-reanimated':
             return {
               contents: `
-                import { View, Text, Image } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import { View, Text, Image, ScrollView } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
                 export function clamp(val, min, max) { return Math.min(Math.max(val, min), max); }
                 export function useSharedValue(initial) {
                   let current = initial;
@@ -1364,10 +1446,313 @@ export function createProjectResolverPlugin(
                     set(v) { current = v; },
                   };
                 }
+                export function useAnimatedRef() { return { current: null }; }
+                export function useScrollViewOffset(_ref) { return useSharedValue(0); }
+                export function interpolate(value, inputRange, outputRange) {
+                  if (!Array.isArray(inputRange) || inputRange.length === 0) return value;
+                  if (value <= inputRange[0]) return outputRange[0];
+                  const last = inputRange.length - 1;
+                  if (value >= inputRange[last]) return outputRange[last];
+                  for (let i = 0; i < last; i++) {
+                    if (value >= inputRange[i] && value <= inputRange[i + 1]) {
+                      const t = (value - inputRange[i]) / ((inputRange[i + 1] - inputRange[i]) || 1);
+                      return outputRange[i] + t * (outputRange[i + 1] - outputRange[i]);
+                    }
+                  }
+                  return outputRange[0];
+                }
                 export function useAnimatedStyle(fn) { return fn(); }
                 export function withSpring(val) { return val; }
-                const Animated = { View, Text, Image };
+                export function withTiming(val) { return val; }
+                export function withSequence(...vals) { return vals[vals.length - 1] ?? 0; }
+                export function withRepeat(val) { return val; }
+                const Animated = { View, Text, Image, ScrollView };
                 export default Animated;
+              `,
+              loader: 'js',
+            };
+
+          case 'expo':
+            return {
+              contents: `
+                export function registerRootComponent(component) {
+                  globalThis.__openpeachRegisteredRoot = component;
+                }
+                export default { registerRootComponent };
+              `,
+              loader: 'js',
+            };
+
+          case '@expo/metro-runtime':
+            return {
+              contents: `export default {};`,
+              loader: 'js',
+            };
+
+          case 'expo-splash-screen':
+            return {
+              contents: `
+                export async function preventAutoHideAsync() { return true; }
+                export async function hideAsync() { return true; }
+                export default { preventAutoHideAsync, hideAsync };
+              `,
+              loader: 'js',
+            };
+
+          case 'expo-web-browser':
+            return {
+              contents: `
+                export async function openBrowserAsync(url) { return { type: 'opened', url }; }
+                export default { openBrowserAsync };
+              `,
+              loader: 'js',
+            };
+
+          case 'expo-blur':
+            return {
+              contents: `
+                import React from 'react';
+                import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                export function BlurView(props = {}) {
+                  return React.createElement(View, {
+                    ...props,
+                    style: { backgroundColor: 'rgba(248, 248, 248, 0.92)', ...(props.style || {}) },
+                  }, props.children);
+                }
+                export default { BlurView };
+              `,
+              loader: 'js',
+            };
+
+          case 'react-native-snackbar':
+            return {
+              contents: `
+                export const Snackbar = { LENGTH_SHORT: 1500, LENGTH_LONG: 2750, show() {}, dismiss() {} };
+                export default Snackbar;
+              `,
+              loader: 'js',
+            };
+
+          case 'expo-router':
+            return {
+              contents: `
+                import React from 'react';
+                import { View, Text } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                function NativeTabsTriggerLabel(props = {}) {
+                  return React.createElement(Text, { testID: 'native-tab-label' }, props.children);
+                }
+                function NativeTabsTriggerIcon(props = {}) {
+                  return React.createElement(View, { testID: 'native-tab-icon', ...props });
+                }
+                function NativeTabsTrigger(props = {}) {
+                  return React.createElement(View, { testID: 'native-tab-trigger', ...props }, props.children);
+                }
+                NativeTabsTrigger.Label = NativeTabsTriggerLabel;
+                NativeTabsTrigger.Icon = NativeTabsTriggerIcon;
+                export function NativeTabs(props = {}) {
+                  return React.createElement(View, { testID: 'native-tabs', ...props }, props.children);
+                }
+                NativeTabs.Trigger = NativeTabsTrigger;
+                export function Stack(props = {}) { return React.createElement(View, props, props.children); }
+                Stack.Screen = function StackScreen() { return null; };
+                export function Tabs(props = {}) { return React.createElement(View, props, props.children); }
+                Tabs.Screen = function TabsScreen() { return null; };
+                export function Link(props = {}) { return React.createElement(View, props, props.children); }
+                export function useRouter() { return { push() {}, replace() {}, back() {} }; }
+                export default { NativeTabs, Stack, Tabs, Link, useRouter };
+              `,
+              loader: 'js',
+            };
+
+          case '@react-navigation/native':
+            return {
+              contents: `
+                import React from 'react';
+                import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                export const DefaultTheme = {
+                  dark: false,
+                  colors: {
+                    primary: 'rgb(0, 122, 255)',
+                    background: 'rgb(242, 242, 242)',
+                    card: 'rgb(255, 255, 255)',
+                    text: 'rgb(28, 28, 30)',
+                    border: 'rgb(216, 216, 216)',
+                    notification: 'rgb(255, 59, 48)',
+                  },
+                };
+                export const DarkTheme = {
+                  dark: true,
+                  colors: {
+                    primary: 'rgb(10, 132, 255)',
+                    background: 'rgb(1, 1, 1)',
+                    card: 'rgb(18, 18, 18)',
+                    text: 'rgb(229, 229, 231)',
+                    border: 'rgb(39, 39, 41)',
+                    notification: 'rgb(255, 69, 58)',
+                  },
+                };
+                export function NavigationContainer(props = {}) {
+                  return React.createElement(View, { style: { flex: 1 } }, props.children);
+                }
+                export function createStaticNavigation(rootNav) {
+                  return function StaticNavigation(props = {}) {
+                    if (typeof props.onReady === 'function') {
+                      try { props.onReady(); } catch {}
+                    }
+                    const Comp = rootNav?.Component;
+                    return Comp
+                      ? React.createElement(Comp, { theme: props.theme ?? DefaultTheme })
+                      : null;
+                  };
+                }
+                export function useNavigation() { return { navigate() {}, goBack() {}, setOptions() {} }; }
+                export function useTheme() { return DefaultTheme; }
+                export function useRoute() { return { name: 'Home', params: {} }; }
+                export default { DefaultTheme, DarkTheme, NavigationContainer, createStaticNavigation, useNavigation, useTheme, useRoute };
+              `,
+              loader: 'js',
+            };
+
+          case '@react-navigation/native-stack':
+            return {
+              contents: `
+                import React from 'react';
+                import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                export function createNativeStackNavigator(config = {}) {
+                  const screens = config?.screens ?? {};
+                  const entries = Object.entries(screens);
+                  function NativeStackComponent(props = {}) {
+                    if (entries.length === 0) return null;
+                    const [, firstSpec] = entries[0];
+                    const screenOrNav = typeof firstSpec === 'function' ? firstSpec : firstSpec?.screen;
+                    const Target = typeof screenOrNav === 'function' ? screenOrNav : screenOrNav?.Component;
+                    if (!Target) return null;
+                    return React.createElement(View, { style: { flex: 1 } }, React.createElement(Target, props));
+                  }
+                  return { config, Component: NativeStackComponent };
+                }
+                export default { createNativeStackNavigator };
+              `,
+              loader: 'js',
+            };
+
+          case '@react-navigation/bottom-tabs':
+            return {
+              contents: `
+                import React, { useState } from 'react';
+                import { View, Text, Pressable } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                export function useBottomTabBarHeight() { return 83; }
+                export function createBottomTabNavigator(config = {}) {
+                  const screens = config?.screens ?? {};
+                  const entries = Object.entries(screens);
+                  function BottomTabsComponent(props = {}) {
+                    const [activeIdx, setActiveIdx] = useState(0);
+                    if (entries.length === 0) return null;
+                    const [, activeSpec] = entries[activeIdx] ?? entries[0];
+                    const ActiveScreen = typeof activeSpec === 'function' ? activeSpec : activeSpec?.screen;
+                    const primaryColor = props?.theme?.colors?.primary ?? '#0a7ea4';
+                    const inactiveColor = '#11181C';
+                    const tabCount = Math.max(1, entries.length);
+                    const pillWidth = Math.min(360, Math.max(189, tabCount * 94.5));
+                    const tabItems = entries.map(([name, spec], idx) => {
+                      const focused = idx === activeIdx;
+                      const color = focused ? primaryColor : inactiveColor;
+                      const opts = typeof spec === 'object' ? (spec.options ?? {}) : {};
+                      const label = opts.title ?? opts.tabBarLabel ?? name;
+                      const iconEl = typeof opts.tabBarIcon === 'function'
+                        ? opts.tabBarIcon({ focused, color, size: 24 })
+                        : null;
+                      return React.createElement(
+                        Pressable,
+                        {
+                          key: name,
+                          testID: 'tab-' + name.toLowerCase(),
+                          onPress: () => setActiveIdx(idx),
+                          style: {
+                            flex: 1,
+                            height: 54,
+                            borderRadius: 27,
+                            backgroundColor: focused ? '#EAEAEA' : 'transparent',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            paddingBottom: 1.5,
+                            gap: 0.5,
+                          },
+                        },
+                        iconEl,
+                        React.createElement(
+                          Text,
+                          { style: { fontSize: 10, fontWeight: '600', color } },
+                          label
+                        )
+                      );
+                    });
+                    return React.createElement(
+                      View,
+                      { style: { flex: 1, backgroundColor: '#FFFFFF' } },
+                      React.createElement(
+                        View,
+                        { style: { flex: 1 } },
+                        ActiveScreen ? React.createElement(ActiveScreen, props) : null
+                      ),
+                      React.createElement(
+                        View,
+                        {
+                          testID: 'bottom-tab-bar-container',
+                          style: {
+                            position: 'absolute',
+                            left: 0,
+                            right: 0,
+                            bottom: 21,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          },
+                        },
+                        React.createElement(
+                          View,
+                          {
+                            testID: 'bottom-tab-bar',
+                            style: {
+                              width: pillWidth,
+                              height: 62,
+                              borderRadius: 31,
+                              padding: 4,
+                              flexDirection: 'row',
+                              backgroundColor: '#FBFBFB',
+                              borderWidth: 0.5,
+                              borderColor: '#E5E5EA',
+                              alignItems: 'center',
+                            },
+                          },
+                          ...tabItems
+                        )
+                      )
+                    );
+                  }
+                  return { config, Component: BottomTabsComponent };
+                }
+                export default { createBottomTabNavigator, useBottomTabBarHeight };
+              `,
+              loader: 'js',
+            };
+
+          case '@react-navigation/elements':
+            return {
+              contents: `
+                import React from 'react';
+                import { Text as RNText, Pressable } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                export function Text(props = {}) { return React.createElement(RNText, props, props.children); }
+                export function Button(props = {}) {
+                  return React.createElement(
+                    Pressable,
+                    { onPress: props.onPress, style: props.style },
+                    React.createElement(RNText, null, props.children)
+                  );
+                }
+                export function PlatformPressable(props = {}) {
+                  return React.createElement(Pressable, props, props.children);
+                }
+                export default { Text, Button, PlatformPressable };
               `,
               loader: 'js',
             };

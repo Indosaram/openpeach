@@ -40,12 +40,71 @@ public struct MapCameraPosition: Equatable, Sendable {
     }
 }
 
-public struct Map: View, OpenPeachSceneEmit {
+public struct MapProxy {
+    public init() {}
+
+    public func convert(_ point: CGPoint, from space: CoordinateSpace) -> CLLocationCoordinate2D? {
+        _ = point
+        _ = space
+        return CLLocationCoordinate2D(latitude: 0, longitude: 0)
+    }
+}
+
+public struct MapReader<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let content: (MapProxy) -> Content
+
+    public init(@ViewBuilder content: @escaping (MapProxy) -> Content) {
+        self.content = content
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        evaluateOpenPeachView(content(MapProxy()), context: context)
+    }
+}
+
+public struct Annotation<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let title: String
+    public let coordinate: CLLocationCoordinate2D
+    private let content: Content
+
+    public init(_ title: String, coordinate: CLLocationCoordinate2D, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.coordinate = coordinate
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(
+            type: "MapAnnotation",
+            text: title,
+            children: [evaluateOpenPeachView(content, context: context)],
+            meta: [
+                "latitude": coordinate.latitude,
+                "longitude": coordinate.longitude
+            ]
+        )
+    }
+}
+
+public struct Map<Content: View>: View, OpenPeachSceneEmit {
     public typealias Body = Never
     public var position: Binding<MapCameraPosition>
+    private let content: Content?
 
-    public init(position: Binding<MapCameraPosition>) {
+    public init(position: Binding<MapCameraPosition>) where Content == EmptyView {
         self.position = position
+        self.content = nil
+    }
+
+    public init(initialPosition: MapCameraPosition, @ViewBuilder content: () -> Content) {
+        self.position = Binding.constant(initialPosition)
+        self.content = content()
     }
 
     public var body: Never {
@@ -62,10 +121,16 @@ public struct Map: View, OpenPeachSceneEmit {
         } else {
             label = "Map"
         }
+        var children: [OpenPeachSceneNode] = []
+        if let content {
+            let evaluated = evaluateOpenPeachView(content, context: context)
+            children = evaluated.type == "TupleView" || evaluated.type == "ForEach" ? evaluated.children : [evaluated]
+        }
         return OpenPeachSceneNode(
             type: "Map",
             text: label,
             style: OpenPeachStyle(backgroundColor: "#DCE8D5"),
+            children: children,
             meta: [
                 "latitude": reg?.center.latitude ?? 0,
                 "longitude": reg?.center.longitude ?? 0,

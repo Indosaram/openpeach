@@ -549,6 +549,8 @@ export function SafeAreaView(
     style: {
       flex: 1,
       flexDirection: 'column',
+      paddingTop: 62,
+      paddingBottom: 34,
       ...resolveStyle(props.style),
     },
     children: normalizeChildren(allChildren),

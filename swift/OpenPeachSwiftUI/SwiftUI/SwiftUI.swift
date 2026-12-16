@@ -1,4 +1,4 @@
-import Foundation
+@_exported import Foundation
 @_exported import Observation
 #if os(WASI)
 import WASILibc
@@ -184,9 +184,15 @@ public enum ColorScheme: String, Equatable, Hashable, CaseIterable, Sendable {
     case dark
 }
 
+public struct DismissAction: Sendable {
+    public init() {}
+    public func callAsFunction() {}
+}
+
 public struct EnvironmentValues: Sendable {
     public var colorScheme: ColorScheme
     public var dynamicTypeScale: Double
+    public var dismiss: DismissAction { DismissAction() }
 
     public init(
         colorScheme: ColorScheme = EnvironmentValues.defaultColorScheme,
@@ -616,6 +622,10 @@ public struct State<Value> {
         }
     }
 
+    public init(initialValue: Value) {
+        self.init(wrappedValue: initialValue)
+    }
+
     public var wrappedValue: Value {
         get { box.value }
         nonmutating set { box.value = newValue }
@@ -736,7 +746,7 @@ public struct Color: ShapeStyle, View, Equatable, Sendable, OpenPeachSceneEmit {
     public static let gray = Color(hex: "#8E8E93")
     public static let white = Color(hex: "#FFFFFF")
     public static let black = Color(hex: "#000000")
-    public static let blue = Color(hex: "#007AFF")
+    public static let blue = Color(hex: "#0088FF")
     public static let red = Color(hex: "#FF3B30")
     public static let green = Color(hex: "#34C759")
     public static let primary = Color(hex: "#000000")
@@ -1631,3 +1641,632 @@ public struct TabView<Content: View>: View, OpenPeachSceneEmit {
         )
     }
 }
+
+// MARK: - Generic SwiftUI Forms, Controls, Formatters & Modifiers
+
+public enum CoordinateSpace {
+    case global
+    case local
+    case named(AnyHashable)
+}
+
+@propertyWrapper
+public struct FocusState<Value: Hashable> {
+    public struct Binding {
+        private let get: () -> Value
+        private let set: (Value) -> Void
+
+        public init(get: @escaping () -> Value, set: @escaping (Value) -> Void) {
+            self.get = get
+            self.set = set
+        }
+
+        public var wrappedValue: Value {
+            get { get() }
+            nonmutating set { set(newValue) }
+        }
+    }
+
+    private final class Box {
+        var value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
+    private let box: Box
+
+    public init() where Value == Bool {
+        self.box = Box(false)
+    }
+
+    public init<T: Hashable>() where Value == T? {
+        self.box = Box(nil)
+    }
+
+    public var wrappedValue: Value {
+        get { box.value }
+        nonmutating set { box.value = newValue }
+    }
+
+    public var projectedValue: Binding {
+        Binding(get: { self.box.value }, set: { self.box.value = $0 })
+    }
+}
+
+public struct Capsule: Shape, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public init() {}
+    public var shapeName: String { "Capsule" }
+    public var body: Never { fatalError() }
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "Capsule")
+    }
+}
+
+extension Shape where Self == Circle {
+    public static var circle: Circle { Circle() }
+}
+
+extension Shape where Self == Capsule {
+    public static var capsule: Capsule { Capsule() }
+}
+
+public enum UIKeyboardType: Int, Sendable {
+    case `default` = 0
+    case numberPad = 4
+    case decimalPad = 8
+    case emailAddress = 7
+}
+
+public protocol PickerStyle {}
+public struct AutomaticPickerStyle: PickerStyle { public init() {} }
+public struct SegmentedPickerStyle: PickerStyle { public init() {} }
+public struct MenuPickerStyle: PickerStyle { public init() {} }
+public struct WheelPickerStyle: PickerStyle { public init() {} }
+public struct NavigationLinkPickerStyle: PickerStyle { public init() {} }
+
+extension PickerStyle where Self == AutomaticPickerStyle {
+    public static var automatic: AutomaticPickerStyle { AutomaticPickerStyle() }
+}
+extension PickerStyle where Self == SegmentedPickerStyle {
+    public static var segmented: SegmentedPickerStyle { SegmentedPickerStyle() }
+}
+extension PickerStyle where Self == MenuPickerStyle {
+    public static var menu: MenuPickerStyle { MenuPickerStyle() }
+}
+extension PickerStyle where Self == WheelPickerStyle {
+    public static var wheel: WheelPickerStyle { WheelPickerStyle() }
+}
+extension PickerStyle where Self == NavigationLinkPickerStyle {
+    public static var navigationLink: NavigationLinkPickerStyle { NavigationLinkPickerStyle() }
+}
+
+public struct ScrollBounceBehavior: Sendable {
+    public let name: String
+    public static let automatic = ScrollBounceBehavior(name: "automatic")
+    public static let always = ScrollBounceBehavior(name: "always")
+    public static let basedOnSize = ScrollBounceBehavior(name: "basedOnSize")
+}
+
+// MARK: - Format Styles (.currency, .percent)
+
+public struct OpenPeachCurrencyFormatStyle<V>: Sendable {
+    public let code: String
+    public init(code: String) { self.code = code }
+}
+
+public struct OpenPeachPercentFormatStyle<V>: Sendable {
+    public init() {}
+}
+
+public protocol OpenPeachFormatStyle {
+    associatedtype FormatInput
+    func openPeachFormat(_ value: FormatInput) -> String
+}
+
+private func formatCurrencyValue(_ amount: Double, code: String) -> String {
+    let symbol: String
+    switch code.uppercased() {
+    case "USD": symbol = "$"
+    case "EUR": symbol = "€"
+    case "GBP": symbol = "£"
+    case "JPY": symbol = "¥"
+    case "KRW": symbol = "₩"
+    default: symbol = "$"
+    }
+    let rounded = (amount * 100.0).rounded() / 100.0
+    let isNeg = rounded < 0
+    let absVal = abs(rounded)
+    let whole = Int(absVal)
+    let cents = Int(((absVal - Double(whole)) * 100.0).rounded())
+    let centsStr = cents < 10 ? "0\(cents)" : "\(cents)"
+    return "\(isNeg ? "-" : "")\(symbol)\(whole).\(centsStr)"
+}
+
+extension OpenPeachCurrencyFormatStyle: OpenPeachFormatStyle where V == Double {
+    public typealias FormatInput = Double
+    public func openPeachFormat(_ value: Double) -> String {
+        formatCurrencyValue(value, code: code)
+    }
+}
+
+public struct OpenPeachDecimalCurrencyFormatStyle: OpenPeachFormatStyle, Sendable {
+    public typealias FormatInput = Decimal
+    public let code: String
+    public init(code: String) { self.code = code }
+    public func openPeachFormat(_ value: Decimal) -> String {
+        let dbl = Double(value.description) ?? 0.0
+        return formatCurrencyValue(dbl, code: code)
+    }
+}
+
+extension OpenPeachPercentFormatStyle: OpenPeachFormatStyle where V == Int {
+    public typealias FormatInput = Int
+    public func openPeachFormat(_ value: Int) -> String {
+        "\(value)%"
+    }
+}
+
+extension OpenPeachFormatStyle where Self == OpenPeachCurrencyFormatStyle<Double> {
+    public static func currency(code: String) -> OpenPeachCurrencyFormatStyle<Double> {
+        OpenPeachCurrencyFormatStyle<Double>(code: code)
+    }
+}
+
+extension OpenPeachFormatStyle where Self == OpenPeachDecimalCurrencyFormatStyle {
+    public static func currency(code: String) -> OpenPeachDecimalCurrencyFormatStyle {
+        OpenPeachDecimalCurrencyFormatStyle(code: code)
+    }
+}
+
+extension OpenPeachFormatStyle where Self == OpenPeachPercentFormatStyle<Int> {
+    public static var percent: OpenPeachPercentFormatStyle<Int> {
+        OpenPeachPercentFormatStyle<Int>()
+    }
+}
+
+extension Text {
+    public init<F: OpenPeachFormatStyle>(_ input: F.FormatInput, format: F) {
+        self.init(format.openPeachFormat(input))
+    }
+
+    public func italic() -> Text {
+        self
+    }
+
+    public func font(_ font: Font) -> Text {
+        _ = font
+        return self
+    }
+
+    public static func + (lhs: Text, rhs: Text) -> Text {
+        let l = lhs.emitOpenPeachNode(context: OpenPeachEvalContext()).text ?? ""
+        let r = rhs.emitOpenPeachNode(context: OpenPeachEvalContext()).text ?? ""
+        return Text(l + r)
+    }
+}
+
+extension String.StringInterpolation {
+    public mutating func appendInterpolation<F: OpenPeachFormatStyle>(_ value: F.FormatInput, format: F) {
+        appendLiteral(format.openPeachFormat(value))
+    }
+}
+
+// MARK: - Form, Section, TextField, Picker, Stepper, AsyncImage, ProgressView
+
+public struct Form<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context)
+        return OpenPeachSceneNode(type: "Form", children: flattenTupleChildren(raw))
+    }
+}
+
+public struct Section<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let headerTitle: String?
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.headerTitle = nil
+        self.content = content()
+    }
+
+    public init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.headerTitle = title
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context)
+        var meta: [String: Any] = [:]
+        if let headerTitle {
+            meta["header"] = headerTitle
+        }
+        return OpenPeachSceneNode(
+            type: "Section",
+            text: headerTitle,
+            children: flattenTupleChildren(raw),
+            meta: meta
+        )
+    }
+}
+
+public struct TextField: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let title: String
+    public let formattedValue: String
+
+    public init(_ title: String, text: Binding<String>) {
+        self.title = title
+        self.formattedValue = text.wrappedValue
+    }
+
+    public init<F: OpenPeachFormatStyle>(_ title: String, value: Binding<F.FormatInput>, format: F) {
+        self.title = title
+        self.formattedValue = format.openPeachFormat(value.wrappedValue)
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(
+            type: "TextField",
+            text: formattedValue.isEmpty ? title : formattedValue,
+            meta: [
+                "placeholder": title,
+                "value": formattedValue
+            ]
+        )
+    }
+}
+
+public struct Picker<SelectionValue: Hashable, Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let title: String
+    public let selection: Binding<SelectionValue>
+    private let content: Content
+
+    public init(_ title: String, selection: Binding<SelectionValue>, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.selection = selection
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context)
+        let children = flattenTupleChildren(raw)
+        var optionLabels: [String] = []
+        var optionIds: [String] = []
+        func collect(_ nodes: [OpenPeachSceneNode]) {
+            for n in nodes {
+                if n.type == "ForEach" || n.type == "TupleView" {
+                    collect(n.children)
+                } else if let txt = n.text {
+                    optionLabels.append(txt)
+                    optionIds.append((n.meta["itemId"] as? String) ?? txt)
+                }
+            }
+        }
+        collect(children)
+        let selStr = String(describing: selection.wrappedValue)
+        var selectedLabel = optionLabels.first ?? selStr
+        var selectedIndex = 0
+        if let idx = optionIds.firstIndex(of: selStr) {
+            selectedIndex = idx
+            selectedLabel = optionLabels[idx]
+        } else if let idx = optionLabels.firstIndex(where: { $0 == selStr || $0 == "\(selStr)%" }) {
+            selectedIndex = idx
+            selectedLabel = optionLabels[idx]
+        } else if let intVal = selection.wrappedValue as? Int, intVal >= 0, intVal < optionLabels.count {
+            selectedIndex = intVal
+            selectedLabel = optionLabels[intVal]
+        }
+        return OpenPeachSceneNode(
+            type: "Picker",
+            text: title,
+            children: [],
+            meta: [
+                "selectedLabel": selectedLabel,
+                "selectedIndex": selectedIndex,
+                "selectedValue": selStr,
+                "options": optionLabels
+            ]
+        )
+    }
+}
+
+public struct Stepper: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let title: String
+    public let value: Binding<Int>
+
+    public init(_ title: String, value: Binding<Int>, in bounds: ClosedRange<Int>) {
+        self.title = title
+        self.value = value
+        _ = bounds
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(
+            type: "Stepper",
+            text: title,
+            meta: ["value": value.wrappedValue]
+        )
+    }
+}
+
+public struct ProgressView: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public init() {}
+    public var body: Never { fatalError() }
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "ProgressView")
+    }
+}
+
+public struct AsyncImage<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let url: URL?
+    private let contentNode: Content
+
+    public init<I: View>(
+        url: URL?,
+        scale: Double = 1,
+        @ViewBuilder content: @escaping (Image) -> I,
+        @ViewBuilder placeholder: @escaping () -> Content
+    ) {
+        self.url = url
+        _ = scale
+        _ = content
+        self.contentNode = placeholder()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        var meta: [String: Any] = [:]
+        if let url { meta["url"] = url.absoluteString }
+        return OpenPeachSceneNode(
+            type: "AsyncImage",
+            children: [evaluateOpenPeachView(contentNode, context: context)],
+            meta: meta
+        )
+    }
+}
+
+extension ForEach where Data == Range<Int>, ID == Int {
+    public init(_ data: Range<Int>, @ViewBuilder content: @escaping (Int) -> Content) {
+        self.init(data, id: \.self, content: content)
+    }
+
+    public func onDelete(perform action: ((IndexSet) -> Void)?) -> ModifiedView<Self> {
+        _ = action
+        return ModifiedView(content: self) { node in
+            node.meta["onDelete"] = true
+        }
+    }
+}
+
+extension ForEach {
+    public func onDelete(perform action: ((IndexSet) -> Void)?) -> ModifiedView<Self> {
+        _ = action
+        return ModifiedView(content: self) { node in
+            node.meta["onDelete"] = true
+        }
+    }
+}
+
+extension NavigationLink where LabelView == Text {
+    public init(_ title: String, @ViewBuilder destination: @escaping () -> Destination) {
+        self.init(destination: destination, label: { Text(title) })
+    }
+}
+
+extension Button where LabelView == Text {
+    public init(_ title: String, action: @escaping () -> Void) {
+        self.init(action: action, label: { Text(title) })
+    }
+}
+
+extension Button where LabelView == Label<Text, Image> {
+    public init(_ title: String, systemImage: String, action: @escaping () -> Void) {
+        self.init(action: action, label: { Label(title, systemImage: systemImage) })
+    }
+}
+
+extension Toggle where LabelView == Text {
+    public init(_ title: String, isOn: Binding<Bool>) {
+        self.init(isOn: isOn, label: { Text(title) })
+    }
+}
+
+extension Image {
+    public func scaledToFit() -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["contentMode"] = "contain"
+        }
+    }
+}
+
+extension View {
+    public func keyboardType(_ type: UIKeyboardType) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["keyboardType"] = type.rawValue
+        }
+    }
+
+    public func focused<V: Hashable>(_ binding: FocusState<V>.Binding) -> ModifiedView<Self> {
+        _ = binding
+        return ModifiedView(content: self) { _ in }
+    }
+
+    public func pickerStyle<S: PickerStyle>(_ style: S) -> ModifiedView<Self> {
+        let styleName: String
+        if style is SegmentedPickerStyle {
+            styleName = "segmented"
+        } else if style is WheelPickerStyle {
+            styleName = "wheel"
+        } else if style is MenuPickerStyle {
+            styleName = "menu"
+        } else if style is NavigationLinkPickerStyle {
+            styleName = "navigationLink"
+        } else {
+            styleName = "automatic"
+        }
+        return ModifiedView(content: self) { node in
+            node.meta["pickerStyle"] = styleName
+        }
+    }
+
+    public func toolbar<Content: View>(@ViewBuilder content: () -> Content) -> ModifiedView<Self> {
+        let built = content()
+        return ModifiedView(content: self) { node in
+            let evaluated = evaluateOpenPeachView(built, context: EnvironmentStack.current)
+            let items = flattenTupleChildren(evaluated).filter { $0.type != "EmptyView" }
+            if !items.isEmpty {
+                node.meta["toolbarItems"] = items.map { $0.toDictionary() }
+            }
+        }
+    }
+
+    public func disabled(_ disabled: Bool) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["disabled"] = disabled
+        }
+    }
+
+    public func scrollBounceBehavior(_ behavior: ScrollBounceBehavior) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["scrollBounceBehavior"] = behavior.name
+        }
+    }
+
+    public func task(_ action: @escaping () async -> Void) -> ModifiedView<Self> {
+        _ = action
+        return ModifiedView(content: self) { _ in }
+    }
+
+    public func sheet<Item: Identifiable, Content: View>(
+        item: Binding<Item?>,
+        @ViewBuilder content: @escaping (Item) -> Content
+    ) -> ModifiedView<Self> {
+        let current = item.wrappedValue
+        return ModifiedView(content: self) { node in
+            if let current {
+                let sheetNode = evaluateOpenPeachView(content(current), context: EnvironmentStack.current)
+                node.meta["sheetPresented"] = true
+                node.meta["sheetContent"] = sheetNode.toDictionary()
+            }
+        }
+    }
+
+    public func alert<A: View, M: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        @ViewBuilder actions: () -> A,
+        @ViewBuilder message: () -> M
+    ) -> ModifiedView<Self> {
+        let presented = isPresented.wrappedValue
+        _ = actions
+        _ = message
+        return ModifiedView(content: self) { node in
+            if presented {
+                node.meta["alertPresented"] = true
+                node.meta["alertTitle"] = title
+            }
+        }
+    }
+
+    public func onTapGesture(perform action: @escaping (CGPoint) -> Void) -> ModifiedView<Self> {
+        _ = action
+        return ModifiedView(content: self) { node in
+            node.meta["onTapGesture"] = true
+        }
+    }
+
+    public func background(_ style: Color) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.style.backgroundColor = style.hex
+        }
+    }
+}
+
+extension Array {
+    public mutating func remove(atOffsets offsets: IndexSet) {
+        for idx in offsets.sorted(by: >) {
+            if idx >= 0 && idx < self.count {
+                self.remove(at: idx)
+            }
+        }
+    }
+}
+
+#if os(WASI)
+extension URL {
+    public static var documentsDirectory: URL {
+        URL(fileURLWithPath: "/tmp")
+    }
+
+    public func appending(path: String) -> URL {
+        self.appendingPathComponent(path)
+    }
+}
+
+extension Data.WritingOptions {
+    public static var completeFileProtection: Data.WritingOptions { [] }
+}
+
+public struct URLRequest: Sendable {
+    public var url: URL?
+    public var httpMethod: String?
+    public var httpBody: Data?
+    private var headers: [String: String] = [:]
+
+    public init(url: URL) {
+        self.url = url
+    }
+
+    public mutating func setValue(_ value: String?, forHTTPHeaderField field: String) {
+        if let value {
+            headers[field] = value
+        } else {
+            headers.removeValue(forKey: field)
+        }
+    }
+}
+
+public struct URLResponse: Sendable {
+    public init() {}
+}
+
+public final class OpenPeachURLSession: @unchecked Sendable {
+    public static let shared = OpenPeachURLSession()
+    public init() {}
+
+    public func data(from url: URL) async throws -> (Data, URLResponse) {
+        _ = url
+        return (Data(), URLResponse())
+    }
+
+    public func upload(for request: URLRequest, from bodyData: Data) async throws -> (Data, URLResponse) {
+        _ = request
+        return (bodyData, URLResponse())
+    }
+}
+
+public typealias URLSession = OpenPeachURLSession
+#endif

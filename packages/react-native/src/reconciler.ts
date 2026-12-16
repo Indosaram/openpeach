@@ -277,6 +277,8 @@ function applyPropsToSceneNode(
     node.style = {
       flex: 1,
       flexDirection: 'column',
+      paddingTop: 62,
+      paddingBottom: 34,
       ...resolvedStyle,
     };
   } else if (sceneType === 'View') {
@@ -285,10 +287,12 @@ function applyPropsToSceneNode(
       ...resolvedStyle,
     };
   } else if (sceneType === 'Text') {
+    // Use natural iOS CoreText line metrics for RN Text (avoids artificial leading inflation)
+    const { lineHeight: _rnLineHeight, ...textStyle } = resolvedStyle;
     node.style = {
       fontSize: 14,
       color: '#000000',
-      ...resolvedStyle,
+      ...textStyle,
     };
   } else if (sceneType === 'ScrollView') {
     node.style = {
@@ -313,7 +317,9 @@ function applyPropsToSceneNode(
   } else if (sceneType === 'TextInput') {
     const rawVal = props.value ?? props.defaultValue ?? props.text ?? '';
     const valueStr = rawVal === '' ? '' : String(rawVal);
-    const showingPlaceholder = valueStr.length === 0 && Boolean(props.placeholder);
+    // On iOS RCTSinglelineTextInputView, non-string `value` (e.g. numeric 0) renders placeholder
+    const hasNonStringValue = props.value !== undefined && typeof props.value !== 'string';
+    const showingPlaceholder = (valueStr.length === 0 || hasNonStringValue) && Boolean(props.placeholder);
     const baseDefaults: SceneStyle =
       props.placeholderTextColor || resolvedStyle.backgroundColor || resolvedStyle.borderWidth === 0
         ? {
@@ -336,6 +342,12 @@ function applyPropsToSceneNode(
       ...resolvedStyle,
       ...(showingPlaceholder && props.placeholderTextColor
         ? { color: props.placeholderTextColor }
+        : {}),
+      ...(showingPlaceholder
+        ? ({
+            __preferPlaceholder: true,
+            __placeholderColor: props.placeholderTextColor ?? '#8E8E93',
+          } as Record<string, unknown>)
         : {}),
     };
   } else {
