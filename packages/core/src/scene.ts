@@ -256,6 +256,8 @@ export interface VectorDrawList {
 export interface SceneNodeProps {
   vectorDrawList?: VectorDrawList;
   svgPath?: string;
+  sfSymbol?: string;
+  systemImage?: string;
   [key: string]: unknown;
 }
 
@@ -338,6 +340,7 @@ export interface NodeStyle {
   maxLines?: number;
   ellipsis?: string;
   svgPath?: string;
+  sfSymbol?: string;
   contentMode?: 'cover' | 'contain' | 'fill';
   overflow?: 'visible' | 'hidden' | 'scroll';
   zIndex?: number;
@@ -391,6 +394,8 @@ export interface SceneNodeInput {
   imageBytes?: Uint8Array;
   contentMode?: 'cover' | 'contain' | 'fill';
   svgPath?: string;
+  sfSymbol?: string;
+  systemImage?: string;
   vectorDrawList?: VectorDrawList;
   props?: SceneNodeProps;
   accessibilityRole?: string;
@@ -2078,6 +2083,8 @@ export function computeDamageRects(
       !visualStylesEqual(prevNode.style, nextNode.style) ||
       (prevNode.svgPath ?? prevNode.props?.svgPath ?? null) !==
         (nextNode.svgPath ?? nextNode.props?.svgPath ?? null) ||
+      (prevNode.sfSymbol ?? prevNode.systemImage ?? prevNode.props?.sfSymbol ?? prevNode.props?.systemImage ?? null) !==
+        (nextNode.sfSymbol ?? nextNode.systemImage ?? nextNode.props?.sfSymbol ?? nextNode.props?.systemImage ?? null) ||
       JSON.stringify(prevNode.vectorDrawList ?? prevNode.props?.vectorDrawList ?? null) !==
         JSON.stringify(nextNode.vectorDrawList ?? nextNode.props?.vectorDrawList ?? null)
     ) {

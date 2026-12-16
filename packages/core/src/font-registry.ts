@@ -44,6 +44,12 @@ export interface LoadDefaultFontsResult {
   fallbackReason?: string;
 }
 
+export interface CrossPlatformFontCalibration {
+  letterSpacingAdjust: number;
+  lineHeightScale: number;
+  widthScale: number;
+}
+
 const DEFAULT_FAMILIES: Record<DefaultFontRole, string[]> = {
   sans: [
     'SF Pro',
@@ -376,4 +382,119 @@ export function getRegisteredSkiaFonts(): string[] {
 /** Clears queued custom font registrations (primarily for test isolation). */
 export function clearRegisteredSkiaFonts(): void {
   customSkiaFonts.clear();
+}
+
+const NEUTRAL_FONT_CALIBRATION: CrossPlatformFontCalibration = {
+  letterSpacingAdjust: 0,
+  lineHeightScale: 1,
+  widthScale: 1,
+};
+
+function normalizeFontFamilyName(family: string): string {
+  const first = family.split(',')[0] ?? family;
+  return first.trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+}
+
+function isAppleSansFamily(norm: string): boolean {
+  return (
+    norm === 'sf pro' ||
+    norm === 'sf pro text' ||
+    norm === 'sf pro display' ||
+    norm === 'sf pro rounded' ||
+    norm === 'sfns' ||
+    norm === '-apple-system' ||
+    norm === 'blinkmacsystemfont' ||
+    norm === 'system-ui'
+  );
+}
+
+function isAppleMonoFamily(norm: string): boolean {
+  return (
+    norm === 'sf mono' ||
+    norm === 'sfmono-regular' ||
+    norm === 'sfnsmono' ||
+    norm === 'menlo' ||
+    norm === 'ui-monospace'
+  );
+}
+
+function isInterFallbackFamily(norm: string): boolean {
+  return norm === 'inter' || norm.startsWith('inter ') || norm.startsWith('inter-');
+}
+
+function isJetBrainsMonoFallbackFamily(norm: string): boolean {
+  return (
+    norm === 'jetbrains mono' ||
+    norm === 'jetbrainsmono' ||
+    norm.startsWith('jetbrains mono ') ||
+    norm.startsWith('jetbrainsmono-')
+  );
+}
+
+/**
+ * Resolves the concrete active font family name loaded for a given role
+ * (`SF Pro` / `SF Mono` when native macOS system fonts are active;
+ * `Inter` / `JetBrains Mono` when bundled OFL fallback fonts are active).
+ */
+export function resolveActiveDefaultFontFamily(
+  role: DefaultFontRole,
+  options?: LoadDefaultFontsOptions
+): string {
+  const { entries } = resolveDefaultFontEntries(options);
+  const entry = entries.find((e) => e.role === role);
+  if (entry?.source === 'system-macos') {
+    if (role === 'mono') return 'SF Mono';
+    if (role === 'rounded') return 'SF Pro Rounded';
+    return 'SF Pro';
+  }
+  return role === 'mono' ? 'JetBrains Mono' : 'Inter';
+}
+
+/**
+ * Returns cross-platform font metric calibration adjustments when bundled OFL
+ * fallback fonts (`Inter`, `JetBrains Mono`) substitute for Apple system fonts
+ * (`SF Pro Text`, `SF Pro Display`, `-apple-system`, `SF Mono`, `Menlo`).
+ *
+ * Always returns neutral `{ letterSpacingAdjust: 0, lineHeightScale: 1, widthScale: 1 }`
+ * when native system SF Pro / SF Mono is active so macOS rendering stays bit-for-bit identical.
+ */
+export function getCrossPlatformFontCalibration(
+  requestedFamily: string,
+  activeFamily: string
+): CrossPlatformFontCalibration {
+  if (!requestedFamily || !activeFamily) {
+    return { ...NEUTRAL_FONT_CALIBRATION };
+  }
+
+  const req = normalizeFontFamilyName(requestedFamily);
+  const act = normalizeFontFamilyName(activeFamily);
+
+  if (!req || !act || req === act || isAppleSansFamily(act) || isAppleMonoFamily(act)) {
+    return { ...NEUTRAL_FONT_CALIBRATION };
+  }
+
+  if (isAppleSansFamily(req) && isInterFallbackFamily(act)) {
+    if (req === 'sf pro display') {
+      return {
+        letterSpacingAdjust: -0.025,
+        lineHeightScale: 0.985,
+        widthScale: 0.975,
+      };
+    }
+    return {
+      letterSpacingAdjust: -0.015,
+      lineHeightScale: 0.99,
+      widthScale: 0.982,
+    };
+  }
+
+  if (isAppleMonoFamily(req) && isJetBrainsMonoFallbackFamily(act)) {
+    return {
+      letterSpacingAdjust: -0.02,
+      lineHeightScale: 0.965,
+      widthScale: 0.98,
+    };
+  }
+
+  return { ...NEUTRAL_FONT_CALIBRATION };
 }
