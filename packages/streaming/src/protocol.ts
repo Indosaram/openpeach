@@ -178,10 +178,35 @@ export interface ControllerUpdateMessage {
   spectatorCount: number;
 }
 
+export type HmrErrorPhase = 'resolve' | 'bundle' | 'evaluate' | 'render';
+
+export interface HmrUpdateMessage {
+  type: 'hmr_update';
+  version: number;
+  changedFile: string;
+  rebuildMs: number;
+  bundleMs: number;
+  timestampMs: number;
+  statePreserved: boolean;
+  diff: SceneDiffPacket;
+}
+
+export interface HmrErrorMessage {
+  type: 'hmr_error';
+  version: number;
+  changedFile: string;
+  phase: HmrErrorPhase;
+  error: string;
+  rebuildMs: number;
+  timestampMs: number;
+}
+
 export type ServerStreamMessage =
   | SceneDiffPacket
   | RoleAssignedMessage
   | ControllerUpdateMessage
+  | HmrUpdateMessage
+  | HmrErrorMessage
   | { type: 'input_rejected'; reason: string; controllerId: string | null }
   | { type: 'error'; message: string };
 

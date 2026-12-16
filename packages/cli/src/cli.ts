@@ -49,6 +49,7 @@ import {
   createDeferredPackResponse,
 } from '../../core/src/split-sdk-pack.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
+import { HmrWatcher } from './hmr-watcher.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../..');
@@ -472,7 +473,8 @@ if (cmd === 'test') {
   const port = rawPort ? Number(rawPort) : 4173;
   const target = parseTargetArg(args);
   const devicePreset = parseDeviceArg(args);
-  await runServe(Number.isFinite(port) ? port : 4173, target, devicePreset);
+  const watchDir = parseFlagValue(args, '--watch');
+  await runServe(Number.isFinite(port) ? port : 4173, target, devicePreset, watchDir);
 } else if (cmd === 'build-swiftwasm') {
   const projectDir =
     parseFlagValue(args, '--project') ??
@@ -683,7 +685,8 @@ function parsePathnameAndSearch(reqUrl: string): { pathname: string; searchParam
 async function runServe(
   port: number,
   initialTarget: TargetPlatform = 'demo',
-  initialDevice: DevicePreset = resolveDevicePreset('iphone-17-pro')
+  initialDevice: DevicePreset = resolveDevicePreset('iphone-17-pro'),
+  watchDir?: string
 ) {
   const splitSdkPack = buildSplitSdkPack({ repoRoot: REPO_ROOT });
   let activeDevice: DevicePreset = initialDevice;
@@ -692,6 +695,11 @@ async function runServe(
   let app = session.app;
   let loop = session.loop;
   let recorder = session.recorder;
+  let hmrWatcher: HmrWatcher | null = null;
+  if (watchDir) {
+    hmrWatcher = new HmrWatcher({ projectDir: watchDir });
+    await hmrWatcher.start();
+  }
 
   let prevBroadcastScene: any = loop.scene;
   let streamSeq = 0;
@@ -1140,17 +1148,23 @@ async function runServe(
         );
 
         // Send full keyframe to newly joined client
-        const keyframe = encodeSceneDiff(null, loop.scene, {
-          seq: streamSeq,
-          frameNumber: loop.frameNumber,
-          displayTimestampMs: loop.displayTimestampMs,
-          sceneHash: loop.computeSceneHash(),
-          sentAtMs: Date.now(),
-          forceKeyframe: true,
-          accessibilityTree: buildAccessibilityTree(loop.scene),
-          springStates: loop.springs,
-        });
+        const keyframe = hmrWatcher
+          ? hmrWatcher.getInitialKeyframePacket()
+          : encodeSceneDiff(null, loop.scene, {
+              seq: streamSeq,
+              frameNumber: loop.frameNumber,
+              displayTimestampMs: loop.displayTimestampMs,
+              sceneHash: loop.computeSceneHash(),
+              sentAtMs: Date.now(),
+              forceKeyframe: true,
+              accessibilityTree: buildAccessibilityTree(loop.scene),
+              springStates: loop.springs,
+            });
         ws.send(JSON.stringify(keyframe));
+        const activeHmrError = hmrWatcher?.getStats().lastError;
+        if (activeHmrError) {
+          ws.send(JSON.stringify(activeHmrError));
+        }
 
         server.publish(
           SCENE_TOPIC,
@@ -1290,7 +1304,20 @@ async function runServe(
     },
   });
 
+  if (hmrWatcher) {
+    hmrWatcher.onMessage((msg) => {
+      server.publish(SCENE_TOPIC, JSON.stringify(msg));
+    });
+    const shutdownHmr = async () => {
+      await hmrWatcher?.stop();
+      server.stop(true);
+      process.exit(0);
+    };
+    process.once('SIGINT', () => void shutdownHmr());
+    process.once('SIGTERM', () => void shutdownHmr());
+  }
+
   console.log(
-    `OpenPeach Streaming Host listening on 127.0.0.1:${server.port} (target=${activeTarget})`
+    `OpenPeach Streaming Host listening on 127.0.0.1:${server.port} (target=${activeTarget}${watchDir ? `, watch=${path.resolve(watchDir)}` : ''})`
   );
 }

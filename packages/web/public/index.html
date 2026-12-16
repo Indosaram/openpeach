@@ -54,6 +54,77 @@
     .pill.spectator { color: var(--amber); border-color: rgba(255, 159, 10, 0.4); }
     .pill.ws-ok { color: #60a5fa; border-color: rgba(96, 165, 250, 0.4); }
     .pill.target-pill { color: #c084fc; border-color: rgba(192, 132, 252, 0.4); }
+    .pill.hmr-ok { color: var(--green); border-color: rgba(48, 209, 88, 0.45); }
+    .pill.hmr-err { color: #f87171; border-color: rgba(248, 113, 113, 0.55); background: rgba(127, 29, 29, 0.35); }
+    .hmr-hud {
+      position: absolute;
+      bottom: 24px;
+      right: 24px;
+      z-index: 4;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      background: rgba(15, 19, 28, 0.84);
+      color: var(--green);
+      border: 1px solid rgba(48, 209, 88, 0.45);
+      backdrop-filter: blur(8px);
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 180ms ease, transform 180ms ease;
+    }
+    .hmr-hud.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .hmr-hud.error {
+      color: #fca5a5;
+      border-color: rgba(248, 113, 113, 0.65);
+      background: rgba(69, 10, 10, 0.9);
+    }
+    .hmr-error-banner {
+      position: absolute;
+      inset: 64px 22px auto 22px;
+      z-index: 5;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: rgba(34, 12, 16, 0.95);
+      border: 1px solid rgba(248, 113, 113, 0.65);
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+      color: #fee2e2;
+      font-size: 12px;
+      max-height: 360px;
+      overflow: auto;
+    }
+    .hmr-error-banner.visible {
+      display: flex;
+    }
+    .hmr-error-title {
+      font-weight: 700;
+      color: #fca5a5;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .hmr-error-body {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 11px;
+      line-height: 1.4;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(248, 113, 113, 0.25);
+      border-radius: 8px;
+      padding: 8px;
+      color: #fecaca;
+    }
     .target-switcher {
       display: flex;
       align-items: center;
@@ -324,6 +395,14 @@
     <div id="target-status" class="target-status"></div>
     <div class="bezel" id="device-bezel" data-device="iphone-17-pro">
       <div class="island"></div>
+      <div id="hmr-error-banner" class="hmr-error-banner" role="alert" aria-live="assertive">
+        <div class="hmr-error-title">
+          <span id="hmr-error-heading">HMR Error</span>
+          <span id="hmr-error-meta"></span>
+        </div>
+        <pre id="hmr-error-body" class="hmr-error-body"></pre>
+      </div>
+      <div id="hmr-hud" class="hmr-hud" aria-live="polite">HMR: Ready</div>
       <canvas id="sim-canvas" width="402" height="874"></canvas>
       <input
         id="openpeach-ime-input"
@@ -714,6 +793,55 @@
       document.getElementById('m-viewers').textContent = `${1 + (spectatorCount || 0)} (${spectatorCount || 0} spec)`;
     }
 
+    window.__OPENPEACH_STATE__.hmr = {
+      status: 'idle',
+      version: 0,
+      rebuildMs: null,
+      changedFile: null,
+      error: null,
+    };
+
+    let hmrHudHideTimer = null;
+
+    function showHmrHud(text, isError = false) {
+      const hud = document.getElementById('hmr-hud');
+      if (!hud) return;
+      hud.textContent = text;
+      hud.className = isError ? 'hmr-hud visible error' : 'hmr-hud visible';
+      if (hmrHudHideTimer) {
+        clearTimeout(hmrHudHideTimer);
+        hmrHudHideTimer = null;
+      }
+      if (!isError) {
+        hmrHudHideTimer = setTimeout(() => {
+          hud.classList.remove('visible');
+        }, 3200);
+      }
+    }
+
+    function clearHmrErrorBanner() {
+      const banner = document.getElementById('hmr-error-banner');
+      if (banner) banner.classList.remove('visible');
+    }
+
+    function showHmrErrorBanner(msg) {
+      const banner = document.getElementById('hmr-error-banner');
+      const heading = document.getElementById('hmr-error-heading');
+      const meta = document.getElementById('hmr-error-meta');
+      const body = document.getElementById('hmr-error-body');
+      if (!banner) return;
+      if (heading) {
+        heading.textContent = `HMR ${msg.phase ? msg.phase.toUpperCase() : 'BUILD'} Error`;
+      }
+      if (meta) {
+        meta.textContent = msg.changedFile ? `${msg.changedFile} · v${msg.version || 0}` : `v${msg.version || 0}`;
+      }
+      if (body) {
+        body.textContent = msg.error || 'Unknown HMR error';
+      }
+      banner.classList.add('visible');
+    }
+
     function connectWebSocket() {
       const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
       ws = new WebSocket(`${proto}${location.host}/ws`);
@@ -750,6 +878,34 @@
           } else {
             document.getElementById('m-playout').textContent = label;
           }
+        } else if (msg.type === 'hmr_update') {
+          if (browserRuntime) return;
+          scrubbing = false;
+          clearHmrErrorBanner();
+          const latencyMs = Math.round(msg.rebuildMs || 0);
+          if (msg.diff) {
+            presentPacket(msg.diff, `HMR v${msg.version || 0} (${latencyMs}ms)`);
+          }
+          const stateTag = msg.statePreserved ? 'state kept' : 'remounted';
+          showHmrHud(`HMR v${msg.version || 0} · ${latencyMs}ms · ${stateTag}`, false);
+          window.__OPENPEACH_STATE__.hmr = {
+            status: 'ok',
+            version: msg.version || 0,
+            rebuildMs: msg.rebuildMs ?? 0,
+            changedFile: msg.changedFile || null,
+            statePreserved: Boolean(msg.statePreserved),
+            error: null,
+          };
+        } else if (msg.type === 'hmr_error') {
+          showHmrErrorBanner(msg);
+          showHmrHud(`HMR Error (${msg.phase || 'bundle'})`, true);
+          window.__OPENPEACH_STATE__.hmr = {
+            status: 'error',
+            version: msg.version || 0,
+            rebuildMs: msg.rebuildMs ?? 0,
+            changedFile: msg.changedFile || null,
+            error: msg.error || 'Unknown HMR error',
+          };
         }
       };
     }

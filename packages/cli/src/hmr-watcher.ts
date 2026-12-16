@@ -1,0 +1,755 @@
+/**
+ * @openpeach/cli — Bun-Native HMR File Watcher & Live WebSocket Scene HMR Loop
+ *
+ * Uses Bun's native `fs.watch` (recursive with debounce) and `Bun.build`
+ * (zero Node/npm/chokidar) to watch any arbitrary RN/Expo project directory,
+ * incrementally re-bundle on `.ts/.tsx/.js/.jsx/.json` changes, re-evaluate
+ * the component tree while preserving React root state where compatible,
+ * compute compact `SceneDiffPacket`s via `encodeSceneDiff`, and broadcast
+ * `hmr_update` / `hmr_error` messages over WebSocket.
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import React from 'react';
+import type { Server, ServerWebSocket } from 'bun';
+import {
+  buildAccessibilityTree,
+  computeLayout,
+  type LayoutNode,
+  type Rect,
+  type SceneNodeInput,
+} from '../../core/src/scene.ts';
+import { bundleReactNativeApp } from '../../react-native/src/bundler.ts';
+import {
+  createProjectResolverPlugin,
+  resolveReactNativeProject,
+  type ResolvedReactNativeProject,
+} from '../../react-native/src/project-resolver.ts';
+import { createOpenPeachRoot, type OpenPeachRoot } from '../../react-native/src/reconciler.ts';
+import { applyReactNativeFlexLayout } from '../../react-native/src/rn-runner.ts';
+import {
+  encodeSceneDiff,
+  stripSceneCallbacks,
+  type HmrErrorMessage,
+  type HmrErrorPhase,
+  type HmrUpdateMessage,
+  type SceneDiffPacket,
+  type SerializableSceneNode,
+} from '../../streaming/src/protocol.ts';
+
+const WATCHED_EXT_REGEX = /\.(tsx?|jsx?|json)$/i;
+const IGNORED_SEGMENTS = new Set([
+  'node_modules',
+  '.git',
+  '.expo',
+  'ios',
+  'android',
+  'build',
+  'dist',
+  '.next',
+  'coverage',
+  '.cache',
+  '.omo',
+]);
+
+export type HmrBroadcastMessage = HmrUpdateMessage | HmrErrorMessage;
+
+export interface HmrWatcherOptions {
+  /** Arbitrary RN/Expo project directory to watch. */
+  projectDir: string;
+  /** Debounce window in ms for fs.watch events. Defaults to `20`. */
+  debounceMs?: number;
+  /** Logical viewport width in points. Defaults to `402`. */
+  width?: number;
+  /** Logical viewport height in points. Defaults to `874`. */
+  height?: number;
+  /** Platform for platform-specific extension resolution. Defaults to `'ios'`. */
+  platform?: 'ios' | 'android' | 'web';
+  /** Optional callback invoked on every `hmr_update` or `hmr_error` broadcast. */
+  onMessage?: (msg: HmrBroadcastMessage) => void;
+}
+
+export interface HmrWatcherStats {
+  running: boolean;
+  projectDir: string;
+  projectName: string | null;
+  entryPath: string | null;
+  version: number;
+  updateCount: number;
+  errorCount: number;
+  lastRebuildMs: number | null;
+  p50RebuildMs: number;
+  maxRebuildMs: number;
+  latenciesMs: number[];
+  lastError: HmrErrorMessage | null;
+}
+
+export interface HmrServerOptions extends HmrWatcherOptions {
+  /** Hostname to bind. Defaults to `'127.0.0.1'`. */
+  hostname?: string;
+  /** Port to listen on (`0` for ephemeral OS-assigned port). Defaults to `0`. */
+  port?: number;
+}
+
+export interface HmrServerHandle {
+  readonly server: Server<{ clientId: string }>;
+  readonly watcher: HmrWatcher;
+  readonly port: number;
+  readonly httpUrl: string;
+  readonly wsUrl: string;
+  stop: () => Promise<void>;
+}
+
+function toPosixRelative(rootDir: string, filename: string): string {
+  const rel = path.isAbsolute(filename) ? path.relative(rootDir, filename) : filename;
+  return rel.split(path.sep).join('/').replace(/^\.\//, '');
+}
+
+function shouldWatchRelativePath(relPosix: string): boolean {
+  if (!relPosix || relPosix.startsWith('..')) return false;
+  const segments = relPosix.split('/');
+  for (const seg of segments) {
+    if (!seg || IGNORED_SEGMENTS.has(seg)) return false;
+  }
+  const base = segments[segments.length - 1] ?? '';
+  // Ignore temp/editor swap files
+  if (base.startsWith('.#') || base.endsWith('~') || base.endsWith('.tmp') || base.endsWith('.swp')) {
+    return false;
+  }
+  return WATCHED_EXT_REGEX.test(base);
+}
+
+function isHookMismatchError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('Rendered more hooks') ||
+    msg.includes('Rendered fewer hooks') ||
+    msg.includes('change in the order of Hooks') ||
+    msg.includes('Invalid hook call')
+  );
+}
+
+function computeSceneHash(scene: SerializableSceneNode | null): string {
+  const hasher = new Bun.CryptoHasher('sha256');
+  hasher.update(JSON.stringify(scene));
+  return hasher.digest('hex').slice(0, 12);
+}
+
+function computePercentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return sorted[idx]!;
+}
+
+export class HmrWatcher {
+  readonly projectDir: string;
+  readonly debounceMs: number;
+  readonly width: number;
+  readonly height: number;
+  readonly platform: 'ios' | 'android' | 'web';
+
+  private listeners = new Set<(msg: HmrBroadcastMessage) => void>();
+  private watcher: fs.FSWatcher | null = null;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private outDir: string | null = null;
+  private running = false;
+
+  private project: ResolvedReactNativeProject | null = null;
+  private root: OpenPeachRoot | null = null;
+  private activeAppComponent: React.ComponentType<any> | null = null;
+  private activeIsClassComponent = false;
+  private needsFreshRoot = false;
+  private capturedRenderError: unknown = null;
+
+  private currentScene: SerializableSceneNode | null = null;
+  private lastGoodScene: SerializableSceneNode | null = null;
+  private currentAccessibilityTree: unknown = null;
+  private currentSceneHash = '';
+
+  private version = 0;
+  private buildCounter = 0;
+  private lastBuildDir: string | null = null;
+  private seq = 0;
+  private frameNumber = 0;
+  private startedAtMs = Date.now();
+  private updateCount = 0;
+  private errorCount = 0;
+  private lastRebuildMs: number | null = null;
+  private latenciesMs: number[] = [];
+  private lastError: HmrErrorMessage | null = null;
+
+  private rebuilding = false;
+  private pendingChange: { relPath: string; detectedAt: number } | null = null;
+  private batchFirstDetectedAt: number | null = null;
+  private batchChangedFile: string | null = null;
+
+  private readonly HmrProxyRoot: React.FC<{ __hmrVersion: number }>;
+
+  constructor(options: HmrWatcherOptions) {
+    this.projectDir = path.resolve(options.projectDir);
+    this.debounceMs = Math.max(1, options.debounceMs ?? 20);
+    this.width = options.width ?? 402;
+    this.height = options.height ?? 874;
+    this.platform = options.platform ?? 'ios';
+
+    if (options.onMessage) {
+      this.listeners.add(options.onMessage);
+    }
+
+    // Stable React component shell whose Fiber hosts functional App hooks so
+    // `useState` / `useRef` / `useEffect` survive hot reloads when hook shape is compatible.
+    const self = this;
+    this.HmrProxyRoot = function HmrProxyRoot(_props: { __hmrVersion: number }) {
+      const Comp = self.activeAppComponent;
+      if (!Comp) return null;
+      if (self.activeIsClassComponent) {
+        return React.createElement(Comp);
+      }
+      return (Comp as (p: Record<string, unknown>) => React.ReactNode)({});
+    };
+  }
+
+  onMessage(listener: (msg: HmrBroadcastMessage) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  getProject(): ResolvedReactNativeProject | null {
+    return this.project;
+  }
+
+  getCurrentScene(): SerializableSceneNode | null {
+    return this.currentScene ? structuredClone(this.currentScene) : null;
+  }
+
+  getLastGoodScene(): SerializableSceneNode | null {
+    return this.lastGoodScene ? structuredClone(this.lastGoodScene) : null;
+  }
+
+  getInitialKeyframePacket(): SceneDiffPacket {
+    return encodeSceneDiff(null, this.currentScene, {
+      seq: this.seq,
+      frameNumber: this.frameNumber,
+      displayTimestampMs: Math.max(0, Date.now() - this.startedAtMs),
+      sceneHash: this.currentSceneHash,
+      sentAtMs: Date.now(),
+      forceKeyframe: true,
+      accessibilityTree: this.currentAccessibilityTree,
+    });
+  }
+
+  getStats(): HmrWatcherStats {
+    return {
+      running: this.running,
+      projectDir: this.projectDir,
+      projectName: this.project?.name ?? null,
+      entryPath: this.project?.entryPath ?? null,
+      version: this.version,
+      updateCount: this.updateCount,
+      errorCount: this.errorCount,
+      lastRebuildMs: this.lastRebuildMs,
+      p50RebuildMs: Math.round(computePercentile(this.latenciesMs, 50) * 100) / 100,
+      maxRebuildMs:
+        this.latenciesMs.length > 0 ? Math.round(Math.max(...this.latenciesMs) * 100) / 100 : 0,
+      latenciesMs: [...this.latenciesMs],
+      lastError: this.lastError ? { ...this.lastError } : null,
+    };
+  }
+
+  async start(): Promise<SceneDiffPacket> {
+    if (this.running) {
+      return this.getInitialKeyframePacket();
+    }
+    this.startedAtMs = Date.now();
+    this.outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-hmr-bundle-'));
+
+    // 1. Initial project resolution & mount
+    this.project = resolveReactNativeProject(this.projectDir, {
+      includeDataUris: true,
+      platform: this.platform,
+    });
+
+    const initial = await this.bundleAndEvaluate(true);
+    this.currentScene = initial.scene;
+    this.lastGoodScene = initial.scene;
+    this.currentAccessibilityTree = initial.accessibilityTree;
+    this.currentSceneHash = initial.sceneHash;
+    this.frameNumber = 1;
+
+    // 2. Start Bun-native recursive fs.watch
+    this.running = true;
+    this.watcher = fs.watch(this.projectDir, { recursive: true }, (_eventType, rawFilename) => {
+      if (!this.running || !rawFilename) return;
+      const relPosix = toPosixRelative(this.projectDir, String(rawFilename));
+      if (!shouldWatchRelativePath(relPosix)) return;
+      this.scheduleRebuild(relPosix);
+    });
+
+    this.watcher.on('error', (err) => {
+      if (!this.running) return;
+      const errMsg: HmrErrorMessage = {
+        type: 'hmr_error',
+        version: ++this.version,
+        changedFile: '',
+        phase: 'resolve',
+        error: err instanceof Error ? err.message : String(err),
+        rebuildMs: 0,
+        timestampMs: Date.now(),
+      };
+      this.errorCount += 1;
+      this.lastError = errMsg;
+      this.emit(errMsg);
+    });
+
+    return this.getInitialKeyframePacket();
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.pendingChange = null;
+    this.batchFirstDetectedAt = null;
+    this.batchChangedFile = null;
+
+    if (this.watcher) {
+      try {
+        this.watcher.close();
+      } catch {
+        // ignore close errors
+      }
+      this.watcher = null;
+    }
+
+    if (this.root && !this.root.isUnmounted()) {
+      try {
+        this.root.unmount();
+      } catch {
+        // ignore unmount errors
+      }
+    }
+    this.root = null;
+    this.activeAppComponent = null;
+
+    if (this.outDir && fs.existsSync(this.outDir)) {
+      try {
+        fs.rmSync(this.outDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    this.outDir = null;
+  }
+
+  private emit(msg: HmrBroadcastMessage): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(msg);
+      } catch {
+        // Never allow a listener error to crash the dev watcher
+      }
+    }
+  }
+
+  private scheduleRebuild(relPosix: string): void {
+    const now = performance.now();
+    if (this.batchFirstDetectedAt === null) {
+      this.batchFirstDetectedAt = now;
+    }
+    this.batchChangedFile = relPosix;
+
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      if (!this.running) return;
+      const changedFile = this.batchChangedFile ?? relPosix;
+      const detectedAt = this.batchFirstDetectedAt ?? performance.now();
+      this.batchFirstDetectedAt = null;
+      this.batchChangedFile = null;
+      void this.handleChange(changedFile, detectedAt);
+    }, this.debounceMs);
+  }
+
+  private async handleChange(changedFile: string, detectedAt: number): Promise<void> {
+    if (!this.running) return;
+    if (this.rebuilding) {
+      this.pendingChange = { relPath: changedFile, detectedAt };
+      return;
+    }
+
+    this.rebuilding = true;
+    try {
+      await this.executeRebuild(changedFile, detectedAt);
+    } finally {
+      this.rebuilding = false;
+      if (this.pendingChange && this.running) {
+        const next = this.pendingChange;
+        this.pendingChange = null;
+        void this.handleChange(next.relPath, next.detectedAt);
+      }
+    }
+  }
+
+  private createManagedRoot(): OpenPeachRoot {
+    return createOpenPeachRoot({
+      onUncaughtError: (error) => {
+        this.capturedRenderError = error;
+      },
+      onRecoverableError: () => {
+        // Ignore recoverable diagnostics during HMR
+      },
+    });
+  }
+
+  private layoutSceneTree(rawScene: any): {
+    laidOut: LayoutNode;
+    serializable: SerializableSceneNode;
+    accessibilityTree: unknown;
+    sceneHash: string;
+  } {
+    const viewport: Rect = { x: 0, y: 0, width: this.width, height: this.height };
+    const laidOut = applyReactNativeFlexLayout(
+      computeLayout(rawScene as SceneNodeInput, viewport),
+      viewport
+    );
+    const serializable = stripSceneCallbacks(laidOut);
+    if (!serializable) {
+      throw new Error('HmrWatcher: App component rendered an empty scene tree');
+    }
+    const accessibilityTree = buildAccessibilityTree(laidOut);
+    const sceneHash = computeSceneHash(serializable);
+    return { laidOut, serializable, accessibilityTree, sceneHash };
+  }
+
+  private async bundleAndEvaluate(isInitial: boolean): Promise<{
+    scene: SerializableSceneNode;
+    accessibilityTree: unknown;
+    sceneHash: string;
+    bundleMs: number;
+    statePreserved: boolean;
+  }> {
+    if (!this.project || !this.outDir) {
+      throw Object.assign(new Error('HmrWatcher: project not initialized'), {
+        hmrPhase: 'resolve' as HmrErrorPhase,
+      });
+    }
+
+    // 1. Bundle via Bun.build + createProjectResolverPlugin into a unique versioned dir
+    // so Bun's ESM module loader always evaluates fresh compiled output.
+    const prevBuildDir = this.lastBuildDir;
+    const versionOutDir = path.join(this.outDir, `v${++this.buildCounter}`);
+    let bundled;
+    try {
+      const resolverPlugin = createProjectResolverPlugin(this.project, {
+        assetMode: 'data-uri',
+        platform: this.platform,
+      });
+      bundled = await bundleReactNativeApp({
+        entryPath: this.project.entryPath,
+        outDir: versionOutDir,
+        plugins: [resolverPlugin],
+      });
+    } catch (err) {
+      try {
+        fs.rmSync(versionOutDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
+        hmrPhase: 'bundle' as HmrErrorPhase,
+      });
+    }
+    this.lastBuildDir = versionOutDir;
+    if (prevBuildDir && prevBuildDir !== versionOutDir) {
+      try {
+        fs.rmSync(prevBuildDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+
+    // 2. Load fresh ESM module (cache-busted by bundleReactNativeApp.loadModule)
+    let mod: { default?: React.ComponentType<any> };
+    try {
+      mod = await bundled.loadModule<{ default?: React.ComponentType<any> }>();
+    } catch (err) {
+      throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
+        hmrPhase: 'evaluate' as HmrErrorPhase,
+      });
+    }
+
+    if (typeof mod.default !== 'function') {
+      throw Object.assign(
+        new Error(
+          `HmrWatcher: entry "${this.project.entryPath}" does not export a default React component`
+        ),
+        { hmrPhase: 'evaluate' as HmrErrorPhase }
+      );
+    }
+
+    const NextApp = mod.default;
+    const nextIsClass = Boolean(NextApp.prototype && NextApp.prototype.isReactComponent);
+    const prevComponent = this.activeAppComponent;
+    const prevIsClass = this.activeIsClassComponent;
+
+    let statePreserved = !isInitial && !this.needsFreshRoot && !nextIsClass && !prevIsClass;
+
+    if (!this.root || this.root.isUnmounted() || this.needsFreshRoot) {
+      if (this.root && !this.root.isUnmounted()) {
+        try {
+          this.root.unmount();
+        } catch {
+          // ignore
+        }
+      }
+      this.root = this.createManagedRoot();
+      this.needsFreshRoot = false;
+      statePreserved = false;
+    }
+
+    // 3. Re-evaluate component tree on the persistent Fiber root
+    this.activeAppComponent = NextApp;
+    this.activeIsClassComponent = nextIsClass;
+    this.capturedRenderError = null;
+
+    const tryRender = (): any => {
+      this.capturedRenderError = null;
+      const tree = this.root!.render(
+        React.createElement(this.HmrProxyRoot, { __hmrVersion: this.version + 1 })
+      );
+      if (this.capturedRenderError) {
+        const err = this.capturedRenderError;
+        this.capturedRenderError = null;
+        throw err;
+      }
+      return tree;
+    };
+
+    let rawScene: any;
+    try {
+      rawScene = tryRender();
+    } catch (err) {
+      if (!isInitial && isHookMismatchError(err)) {
+        // Hook shape changed: fall back cleanly to a fresh React root without crashing
+        try {
+          this.root.unmount();
+        } catch {
+          // ignore
+        }
+        this.root = this.createManagedRoot();
+        statePreserved = false;
+        try {
+          rawScene = tryRender();
+        } catch (retryErr) {
+          this.activeAppComponent = prevComponent;
+          this.activeIsClassComponent = prevIsClass;
+          this.needsFreshRoot = true;
+          throw Object.assign(
+            retryErr instanceof Error ? retryErr : new Error(String(retryErr)),
+            { hmrPhase: 'render' as HmrErrorPhase }
+          );
+        }
+      } else {
+        this.activeAppComponent = prevComponent;
+        this.activeIsClassComponent = prevIsClass;
+        this.needsFreshRoot = true;
+        throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
+          hmrPhase: 'render' as HmrErrorPhase,
+        });
+      }
+    }
+
+    if (!rawScene || typeof rawScene !== 'object' || typeof rawScene.type !== 'string') {
+      this.activeAppComponent = prevComponent;
+      this.activeIsClassComponent = prevIsClass;
+      this.needsFreshRoot = true;
+      throw Object.assign(
+        new Error('HmrWatcher: App component did not return a valid SceneNode tree'),
+        { hmrPhase: 'render' as HmrErrorPhase }
+      );
+    }
+
+    const { serializable, accessibilityTree, sceneHash } = this.layoutSceneTree(rawScene);
+    return {
+      scene: serializable,
+      accessibilityTree,
+      sceneHash,
+      bundleMs: bundled.durationMs,
+      statePreserved,
+    };
+  }
+
+  private async executeRebuild(changedFile: string, detectedAt: number): Promise<void> {
+    if (!this.running) return;
+    const nextVersion = ++this.version;
+
+    try {
+      // Re-resolve project metadata when config files change
+      if (
+        changedFile === 'package.json' ||
+        changedFile === 'tsconfig.json' ||
+        !this.project
+      ) {
+        try {
+          this.project = resolveReactNativeProject(this.projectDir, {
+            includeDataUris: true,
+            platform: this.platform,
+          });
+        } catch (err) {
+          throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
+            hmrPhase: 'resolve' as HmrErrorPhase,
+          });
+        }
+      }
+
+      const prevScene = this.lastGoodScene;
+      const result = await this.bundleAndEvaluate(false);
+
+      this.frameNumber += 1;
+      const diff = encodeSceneDiff(prevScene, result.scene, {
+        seq: ++this.seq,
+        frameNumber: this.frameNumber,
+        displayTimestampMs: Math.max(0, Date.now() - this.startedAtMs),
+        sceneHash: result.sceneHash,
+        sentAtMs: Date.now(),
+        forceKeyframe: !prevScene,
+        accessibilityTree: result.accessibilityTree,
+      });
+
+      this.currentScene = result.scene;
+      this.lastGoodScene = result.scene;
+      this.currentAccessibilityTree = result.accessibilityTree;
+      this.currentSceneHash = result.sceneHash;
+      this.lastError = null;
+
+      const rebuildMs = Math.round((performance.now() - detectedAt) * 100) / 100;
+      this.lastRebuildMs = rebuildMs;
+      this.latenciesMs.push(rebuildMs);
+      this.updateCount += 1;
+
+      const updateMsg: HmrUpdateMessage = {
+        type: 'hmr_update',
+        version: nextVersion,
+        changedFile,
+        rebuildMs,
+        bundleMs: result.bundleMs,
+        timestampMs: Date.now(),
+        statePreserved: result.statePreserved,
+        diff,
+      };
+      this.emit(updateMsg);
+    } catch (err) {
+      const rebuildMs = Math.round((performance.now() - detectedAt) * 100) / 100;
+      const phase: HmrErrorPhase =
+        (err as { hmrPhase?: HmrErrorPhase })?.hmrPhase ?? 'bundle';
+      const errorText = err instanceof Error ? err.message : String(err);
+
+      const errMsg: HmrErrorMessage = {
+        type: 'hmr_error',
+        version: nextVersion,
+        changedFile,
+        phase,
+        error: errorText,
+        rebuildMs,
+        timestampMs: Date.now(),
+      };
+      this.errorCount += 1;
+      this.lastError = errMsg;
+      this.emit(errMsg);
+    }
+  }
+}
+
+/**
+ * Starts a self-contained Bun HTTP + WebSocket HMR dev server for an arbitrary
+ * RN/Expo project directory. Sends an initial keyframe on `/ws` connect and
+ * broadcasts live `hmr_update` / `hmr_error` frames on file edits.
+ */
+export async function startHmrServer(options: HmrServerOptions): Promise<HmrServerHandle> {
+  const HMR_TOPIC = 'openpeach-hmr';
+  const hostname = options.hostname ?? '127.0.0.1';
+  const port = options.port ?? 0;
+
+  const watcher = new HmrWatcher(options);
+  await watcher.start();
+
+  let nextClientId = 1;
+  const sockets = new Set<ServerWebSocket<{ clientId: string }>>();
+
+  const server = Bun.serve<{ clientId: string }>({
+    hostname,
+    port,
+    fetch(req, srv) {
+      const url = new URL(req.url);
+      if (url.pathname === '/ws') {
+        const clientId = `hmr-client-${nextClientId++}`;
+        if (srv.upgrade(req, { data: { clientId } })) {
+          return undefined;
+        }
+        return new Response('WebSocket upgrade failed', { status: 400 });
+      }
+      if (url.pathname === '/api/hmr/stats') {
+        return Response.json(watcher.getStats());
+      }
+      return new Response('OpenPeach HMR Server', { status: 200 });
+    },
+    websocket: {
+      open(ws) {
+        sockets.add(ws);
+        ws.subscribe(HMR_TOPIC);
+        ws.send(JSON.stringify(watcher.getInitialKeyframePacket()));
+        const lastError = watcher.getStats().lastError;
+        if (lastError) {
+          ws.send(JSON.stringify(lastError));
+        }
+      },
+      message() {
+        // Read-only HMR stream clients do not need to send messages
+      },
+      close(ws) {
+        sockets.delete(ws);
+        ws.unsubscribe(HMR_TOPIC);
+      },
+    },
+  });
+
+  const unsubscribe = watcher.onMessage((msg) => {
+    const payload = JSON.stringify(msg);
+    server.publish(HMR_TOPIC, payload);
+  });
+
+  const actualPort = server.port ?? port;
+  return {
+    server,
+    watcher,
+    port: actualPort,
+    httpUrl: `http://${hostname}:${actualPort}`,
+    wsUrl: `ws://${hostname}:${actualPort}/ws`,
+    async stop() {
+      unsubscribe();
+      await watcher.stop();
+      for (const ws of sockets) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      sockets.clear();
+      server.stop(true);
+    },
+  };
+}
