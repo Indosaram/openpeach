@@ -2,22 +2,51 @@
 
 **An open-source, Bun-powered clean-room mobile UI simulator that runs unmodified React Native/Expo and SwiftUI apps in the browser — without booting a mobile OS VM.**
 
+![OpenPeach Live Simulator Demo](docs/assets/openpeach-demo.gif)
+
 Instead of emulating an entire mobile operating system and streaming compressed video frames, OpenPeach replaces the platform at the **framework and compositor boundary**. React Native/Expo and SwiftUI (compiled to SwiftWasm) lower into a single deterministic `SceneTree` IR, rendered with **CanvasKit/Skia** in the browser and verified against real iOS Simulator baselines at **`< 1.0%` RGBA pixel diff across 16 unmodified upstream apps** (10 core + 6 complex apps with 0-line git diff).
 
 > OpenPeach is an independent MIT-licensed clean-room implementation inspired by the public architectural concepts in the [Peach white paper](https://peachsim.com/why). It contains no proprietary code, private frameworks, or binary assets from Apple, Google, or Peach.
 
-## How It Works
+## Visual Showcase
 
-```text
-React Native / Expo (.tsx/.js)  ──► Custom React Reconciler + OS/Expo Bridges ──┐
-SwiftUI (.swift)                ──► SwiftWasm Compiler (-Osize --strip-all)  ───┼──► Shared SceneTree IR
-Kotlin / Compose (.kt)          ──► OpenPeachCompose DSL                     ───┘          │
-                                                                                            ▼
-                                                                        CanvasKit / Skia + Native C++20 (bun:ffi)
-                                                                                            │
-                                                                                            ▼
-                                                           Browser Host + Mock Control Panel + WebSocket Scene Stream
+| Live RN / Expo + Mock Control Panel | Live SwiftUI (SwiftWasm) | Static Share Preview (Zero-Server) |
+| :---: | :---: | :---: |
+| ![React Native / Expo Simulator](docs/assets/simulator-rn-expo.png) | ![SwiftUI Landmarks Simulator](docs/assets/simulator-swiftui.png) | ![Static Share Preview](docs/assets/static-share-preview.png) |
+| Unmodified Expo app with iPhone 17 Pro bezel, Simulator Chrome, and interactive Mock Control Panel (GPS, Notifications, Network, BLE/Sensors). | Unmodified `SwiftUI-Landmarks` compiled to SwiftWasm and rendered via CanvasKit/Skia in the browser. | Self-contained `openpeach build` export served via `openpeach share --serve` at `/previews/demo/` with zero WebSocket server required. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Apps["Unmodified Mobile Apps (0-Line Git Diff)"]
+    RN["React Native / Expo\n(.tsx / .js)"]
+    SW["SwiftUI\n(.swift)"]
+  end
+
+  subgraph Toolchains["Framework-Boundary Compilers & Bridges"]
+    BB["Bun Bundler & Custom React Reconciler\n+ Unified Expo / OS Bridge Registry"]
+    SWW["SwiftWasm Compiler (-Osize --strip-all)\n+ Clean-Room SwiftUI / UIKit / CoreMotion / BLE"]
+  end
+
+  IR["Unified Deterministic SceneTree IR\n(Flexbox Layout · Theme Tokens · Hit-Testing)"]
+  SKIA["CanvasKit / Skia Compositor\n(OffscreenCanvas Worker + C++20 bun:ffi / Rust Wasm)"]
+
+  subgraph Delivery["Interactive Runtime, Sharing & Verification"]
+    LIVE["Live Browser Simulator\n(WebSocket HMR · Mock Control Panel · .oprec)"]
+    STATIC["Static Share Preview\n(openpeach build · --serve · S3 / R2 SigV4)"]
+    CI["16-App Parity CI\n(ubuntu-latest + macos-15 · <1.0% RGBA Diff)"]
+  end
+
+  RN --> BB --> IR
+  SW --> SWW --> IR
+  IR --> SKIA
+  SKIA --> LIVE
+  SKIA --> STATIC
+  SKIA --> CI
 ```
+
+## How It Works
 
 1. **React Native & Expo Runtime (`packages/react-native`)** — Custom `react-reconciler` host, Bun-native project resolver and bundler, clean-room primitives (`View`, `Text`, `TouchableOpacity`, `Pressable`, `TextInput`, `ScrollView`, `FlatList`, `StyleSheet`, `Animated.spring`, modals, alerts, navigation), and live OS/Expo bridges (`expo-location`, `expo-image-picker`, permissions, deep links, `AsyncStorage`, `SecureStore`).
 2. **SwiftUI → SwiftWasm Pipeline (`swift/`, `packages/core/src/swiftwasm-*.ts`)** — Scans arbitrary SwiftUI projects, compiles them to browser-ready `.wasm` with incremental caching, and lowers SwiftUI views into the shared `SceneTree` IR alongside clean-room `UIKit`, `SwiftUI` (including `.glassEffect()`), `CoreAnimation`, and `Foundation` modules.
