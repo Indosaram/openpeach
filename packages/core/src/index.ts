@@ -315,10 +315,18 @@ export type {
 } from './swiftui-project-scanner.ts';
 
 export {
+  CORE_SDK_TARGETS,
+  OPTIONAL_APPLE_FRAMEWORK_TARGETS,
+  discoverAvailableSdkTargets,
+  detectAppSwiftLanguageMode,
+  generatePackageSwift,
   buildSwiftWasmProject,
   SwiftWasmBuildError,
 } from './swiftwasm-builder.ts';
 export type {
+  SwiftLanguageMode,
+  AppleFrameworkTargetSpec,
+  DiscoveredSdkTarget,
   SwiftCompilerDiagnostic,
   BuildSwiftWasmOptions,
   SwiftWasmBuildResult,
@@ -327,6 +335,11 @@ export type {
 export {
   WASM_CACHE_DB_NAME,
   WASM_CACHE_STORE_NAME,
+  OPENPEACH_HOST_MODULE_NAME,
+  OPENPEACH_HOST_DEFAULT_FUNCTIONS,
+  sanitizePreviewId,
+  buildWasmCacheDbName,
+  createDefaultOpenPeachHostImports,
   normalizeEtag,
   extractSha256FromEtag,
   buildWasmCacheKey,
@@ -337,14 +350,21 @@ export {
   createIndexedDBWasmByteCache,
   loadSwiftWasmWithCache,
   instantiateSwiftWasmLandmarks,
+  instantiateSwiftWasmApp,
 } from './swiftwasm-runtime.ts';
 export type {
+  OpenPeachHostImports,
+  IndexedDBWasmCacheOptions,
   SwiftWasmBootTelemetry,
   WasmByteCacheEntry,
   WasmByteCacheStore,
   LoadSwiftWasmOptions,
   LoadedSwiftWasmResult,
   InstantiateSwiftWasmOptions,
+  SwiftWasmEventSuccessResult,
+  SwiftWasmEventErrorResult,
+  SwiftWasmEventResult,
+  SwiftWasmAppHandle,
   SwiftWasmLandmarksHandle,
 } from './swiftwasm-runtime.ts';
 

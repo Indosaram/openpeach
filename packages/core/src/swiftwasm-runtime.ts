@@ -11,6 +11,61 @@ import type { SwiftUIScenePayload } from './swiftui-engine.ts';
 
 export const WASM_CACHE_DB_NAME = 'openpeach-wasm-cache';
 export const WASM_CACHE_STORE_NAME = 'wasm-modules';
+export const OPENPEACH_HOST_MODULE_NAME = 'openpeach_host';
+export const OPENPEACH_HOST_DEFAULT_FUNCTIONS = [
+  'db_exec',
+  'db_query',
+  'sensor_read',
+  'media_pick',
+  'video_cmd',
+  'ble_scan',
+] as const;
+
+export function sanitizePreviewId(previewId: string): string {
+  return previewId
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+export function buildWasmCacheDbName(previewId?: string | null): string {
+  if (!previewId) return WASM_CACHE_DB_NAME;
+  const sanitized = sanitizePreviewId(previewId);
+  return sanitized.length > 0 ? `${WASM_CACHE_DB_NAME}-${sanitized}` : WASM_CACHE_DB_NAME;
+}
+
+export interface OpenPeachHostImports {
+  db_exec: (...args: number[]) => number;
+  db_query: (...args: number[]) => number;
+  sensor_read: (...args: number[]) => number;
+  media_pick: (...args: number[]) => number;
+  video_cmd: (...args: number[]) => number;
+  ble_scan: (...args: number[]) => number;
+  [fnName: string]: (...args: any[]) => any;
+}
+
+export function createDefaultOpenPeachHostImports(
+  overrides?: Partial<OpenPeachHostImports>
+): OpenPeachHostImports {
+  const base: OpenPeachHostImports = {
+    db_exec: () => 0,
+    db_query: () => 0,
+    sensor_read: () => 0,
+    media_pick: () => 0,
+    video_cmd: () => 0,
+    ble_scan: () => 0,
+  };
+  if (overrides) {
+    for (const [key, fn] of Object.entries(overrides)) {
+      if (typeof fn === 'function') {
+        base[key] = fn;
+      }
+    }
+  }
+  return base;
+}
 
 export interface SwiftWasmBootTelemetry {
   url: string;
@@ -60,16 +115,39 @@ export interface LoadedSwiftWasmResult {
   telemetry: Omit<SwiftWasmBootTelemetry, 'firstFrameMs'>;
 }
 
-export interface SwiftWasmLandmarksHandle {
-  render(): SwiftUIScenePayload;
+export interface SwiftWasmEventSuccessResult {
+  ok: true;
+  status: number;
+  scene: SwiftUIScenePayload;
+}
+
+export interface SwiftWasmEventErrorResult {
+  ok: false;
+  status: number;
+  code: string;
+  error: string;
+  raw?: string;
+}
+
+export type SwiftWasmEventResult = SwiftWasmEventSuccessResult | SwiftWasmEventErrorResult;
+
+export interface SwiftWasmAppHandle {
+  init(): number;
+  render(width?: number, height?: number, scale?: number): SwiftUIScenePayload;
+  dispatchEvent(event: Record<string, unknown> | string): SwiftWasmEventResult;
+  hasGenericCAbi(): boolean;
+  getMemoryByteLength(): number;
+  getStdout(): string;
+  getStderr(): string;
+  getBootTelemetry(): SwiftWasmBootTelemetry | null;
+}
+
+export interface SwiftWasmLandmarksHandle extends SwiftWasmAppHandle {
   toggleFavorites(): SwiftUIScenePayload;
   selectLandmark(id: number): SwiftUIScenePayload;
   navigateBack(): SwiftUIScenePayload;
   isFavoritesOnly(): boolean;
   currentScreenId(): string;
-  getStdout(): string;
-  getStderr(): string;
-  getBootTelemetry(): SwiftWasmBootTelemetry | null;
 }
 
 function nowMs(): number {
@@ -167,14 +245,36 @@ export class MemoryWasmByteCache implements WasmByteCacheStore {
   }
 }
 
+export interface IndexedDBWasmCacheOptions {
+  previewId?: string | null;
+  dbName?: string;
+  storeName?: string;
+}
+
 export class IndexedDBWasmByteCache implements WasmByteCacheStore {
   private readonly dbName: string;
   private readonly storeName: string;
   private dbPromise: Promise<IDBDatabase | null> | null = null;
 
-  constructor(dbName = WASM_CACHE_DB_NAME, storeName = WASM_CACHE_STORE_NAME) {
-    this.dbName = dbName;
-    this.storeName = storeName;
+  constructor(
+    dbNameOrOptions: string | IndexedDBWasmCacheOptions = WASM_CACHE_DB_NAME,
+    storeName = WASM_CACHE_STORE_NAME
+  ) {
+    if (typeof dbNameOrOptions === 'string') {
+      this.dbName = dbNameOrOptions;
+      this.storeName = storeName;
+    } else {
+      this.dbName = dbNameOrOptions.dbName ?? buildWasmCacheDbName(dbNameOrOptions.previewId);
+      this.storeName = dbNameOrOptions.storeName ?? storeName;
+    }
+  }
+
+  getDbName(): string {
+    return this.dbName;
+  }
+
+  getStoreName(): string {
+    return this.storeName;
   }
 
   private openDb(): Promise<IDBDatabase | null> {
@@ -303,10 +403,10 @@ export class IndexedDBWasmByteCache implements WasmByteCacheStore {
 }
 
 export function createIndexedDBWasmByteCache(
-  dbName = WASM_CACHE_DB_NAME,
+  dbNameOrOptions: string | IndexedDBWasmCacheOptions = WASM_CACHE_DB_NAME,
   storeName = WASM_CACHE_STORE_NAME
-): WasmByteCacheStore {
-  return new IndexedDBWasmByteCache(dbName, storeName);
+): IndexedDBWasmByteCache {
+  return new IndexedDBWasmByteCache(dbNameOrOptions, storeName);
 }
 
 /**
@@ -505,13 +605,18 @@ export interface InstantiateSwiftWasmOptions {
   wasmBytes?: ArrayBuffer | Uint8Array;
   wasmModule?: WebAssembly.Module;
   url?: string;
+  previewId?: string | null;
   expectedEtag?: string | null;
   expectedSha256?: string | null;
   cache?: WasmByteCacheStore | null;
   fetchFn?: typeof fetch;
   revalidateEtag?: boolean;
   disableStreaming?: boolean;
-  files: Record<string, Uint8Array | string>;
+  files?: Record<string, Uint8Array | string>;
+  /** Optional overrides for `openpeach_host` WASI/host bridge imports (`db_exec`, `db_query`, `sensor_read`, `media_pick`, `video_cmd`, `ble_scan`). */
+  hostImports?: Partial<OpenPeachHostImports>;
+  /** When true (default), invokes `op_app_init()` automatically after WASI `_start` if exported. */
+  autoInit?: boolean;
 }
 
 export async function instantiateSwiftWasmLandmarks(
@@ -524,7 +629,7 @@ export async function instantiateSwiftWasmLandmarks(
   const fileMap = new Map<string, VirtualFileEntry>();
   const fileList: VirtualFileEntry[] = [];
   let nextIno = 10n;
-  for (const [rawName, content] of Object.entries(options.files)) {
+  for (const [rawName, content] of Object.entries(options.files ?? {})) {
     const name = normalizeVirtualPath(rawName);
     if (!name) continue;
     const bytes = typeof content === 'string' ? encoder.encode(content) : content;
@@ -925,8 +1030,17 @@ export async function instantiateSwiftWasmLandmarks(
     },
   });
 
-  const imports = {
+  const openpeachHost = createDefaultOpenPeachHostImports(options.hostImports);
+  const openpeachHostProxy = new Proxy(openpeachHost, {
+    get(target, prop: string) {
+      if (prop in target) return target[prop];
+      return () => 0;
+    },
+  });
+
+  const imports: WebAssembly.Imports = {
     wasi_snapshot_preview1: wasiProxy,
+    [OPENPEACH_HOST_MODULE_NAME]: openpeachHostProxy,
   };
 
   let resolvedModule = options.wasmModule;
@@ -946,7 +1060,10 @@ export async function instantiateSwiftWasmLandmarks(
       url: options.url,
       expectedEtag: options.expectedEtag,
       expectedSha256: options.expectedSha256,
-      cache: options.cache !== undefined ? options.cache : createIndexedDBWasmByteCache(),
+      cache:
+        options.cache !== undefined
+          ? options.cache
+          : createIndexedDBWasmByteCache({ previewId: options.previewId }),
       fetchFn: options.fetchFn,
       revalidateEtag: options.revalidateEtag,
       disableStreaming: options.disableStreaming,
@@ -976,6 +1093,18 @@ export async function instantiateSwiftWasmLandmarks(
     exp._start();
   }
 
+  const hasGenericAbi =
+    typeof exp.op_app_init === 'function' &&
+    typeof exp.op_app_render === 'function' &&
+    typeof exp.op_app_dispatch_event === 'function' &&
+    typeof exp.op_app_alloc === 'function' &&
+    typeof exp.op_app_free === 'function';
+
+  // Instantiate App() once via op_app_init() if exported (unless autoInit === false)
+  if (options.autoInit !== false && typeof exp.op_app_init === 'function') {
+    (exp.op_app_init as () => number)();
+  }
+
   let bootTelemetry: SwiftWasmBootTelemetry | null = baseTelemetry
     ? {
         ...baseTelemetry,
@@ -987,17 +1116,45 @@ export async function instantiateSwiftWasmLandmarks(
     : null;
   let hasRecordedFirstRender = false;
 
-  function readBufferPayload(): SwiftUIScenePayload {
-    const ptr = (exp.op_landmarks_get_buf_ptr as () => number)();
-    const actualLen = (exp.op_landmarks_get_buf_len as () => number)();
-    const jsonText = decoder.decode(getU8().subarray(ptr, ptr + actualLen));
+  function readOutputBufferText(preferGeneric = true): string {
+    const getPtr =
+      preferGeneric && typeof exp.op_app_get_buf_ptr === 'function'
+        ? (exp.op_app_get_buf_ptr as () => number)
+        : (exp.op_landmarks_get_buf_ptr as () => number);
+    const getLen =
+      preferGeneric && typeof exp.op_app_get_buf_len === 'function'
+        ? (exp.op_app_get_buf_len as () => number)
+        : (exp.op_landmarks_get_buf_len as () => number);
+
+    const ptr = getPtr();
+    const actualLen = getLen();
+    if (!ptr || actualLen <= 0) return '';
+    // Read immediately from fresh memory view; never retain raw pointer across Wasm calls
+    return decoder.decode(getU8().subarray(ptr, ptr + actualLen));
+  }
+
+  function readBufferPayload(preferGeneric = true): SwiftUIScenePayload {
+    const jsonText = readOutputBufferText(preferGeneric);
     return JSON.parse(jsonText) as SwiftUIScenePayload;
   }
 
   return {
-    render() {
-      (exp.op_landmarks_render as () => number)();
-      const payload = readBufferPayload();
+    init() {
+      if (typeof exp.op_app_init === 'function') {
+        return (exp.op_app_init as () => number)();
+      }
+      return 0;
+    },
+    render(width?: number, height?: number, scale?: number) {
+      if (typeof exp.op_app_render === 'function') {
+        const w = typeof width === 'number' && Number.isFinite(width) && width > 0 ? width : 393;
+        const h = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : 852;
+        const s = typeof scale === 'number' && Number.isFinite(scale) && scale > 0 ? scale : 3;
+        (exp.op_app_render as (w: number, h: number, s: number) => number)(w, h, s);
+      } else {
+        (exp.op_landmarks_render as () => number)();
+      }
+      const payload = readBufferPayload(typeof exp.op_app_get_buf_ptr === 'function');
       if (bootTelemetry && !hasRecordedFirstRender) {
         hasRecordedFirstRender = true;
         bootTelemetry = {
@@ -1007,17 +1164,92 @@ export async function instantiateSwiftWasmLandmarks(
       }
       return payload;
     },
+    dispatchEvent(event: Record<string, unknown> | string): SwiftWasmEventResult {
+      if (
+        typeof exp.op_app_dispatch_event !== 'function' ||
+        typeof exp.op_app_alloc !== 'function' ||
+        typeof exp.op_app_free !== 'function'
+      ) {
+        return {
+          ok: false,
+          status: -ERRNO_NOSYS,
+          code: 'NOT_SUPPORTED',
+          error: 'WebAssembly module does not export generic C-ABI event bridge symbols',
+        };
+      }
+
+      const jsonText = typeof event === 'string' ? event : JSON.stringify(event);
+      const payloadBytes = encoder.encode(jsonText);
+      const len = payloadBytes.byteLength;
+      const ptr = len > 0 ? (exp.op_app_alloc as (n: number) => number)(len) : 0;
+
+      if (len > 0 && !ptr) {
+        return {
+          ok: false,
+          status: -12,
+          code: 'ALLOC_FAILED',
+          error: `op_app_alloc(${len}) returned null pointer`,
+        };
+      }
+
+      try {
+        if (len > 0) {
+          // Always acquire a fresh Uint8Array view after op_app_alloc in case linear memory grew
+          getU8().set(payloadBytes, ptr);
+        }
+        const status = (exp.op_app_dispatch_event as (p: number, l: number) => number)(ptr, len);
+        const outText = readOutputBufferText(true);
+
+        if (status < 0) {
+          try {
+            const parsed = JSON.parse(outText) as { code?: string; error?: string };
+            return {
+              ok: false,
+              status,
+              code: typeof parsed.code === 'string' ? parsed.code : 'EVENT_ERROR',
+              error: typeof parsed.error === 'string' ? parsed.error : `Event dispatch failed (status ${status})`,
+              raw: outText,
+            };
+          } catch {
+            return {
+              ok: false,
+              status,
+              code: 'EVENT_ERROR',
+              error: outText || `Event dispatch failed (status ${status})`,
+              raw: outText,
+            };
+          }
+        }
+
+        const scene = JSON.parse(outText) as SwiftUIScenePayload;
+        return {
+          ok: true,
+          status,
+          scene,
+        };
+      } finally {
+        if (ptr !== 0) {
+          (exp.op_app_free as (p: number, l: number) => void)(ptr, len);
+        }
+      }
+    },
+    hasGenericCAbi() {
+      return hasGenericAbi;
+    },
+    getMemoryByteLength() {
+      return memory ? memory.buffer.byteLength : 0;
+    },
     toggleFavorites() {
       (exp.op_landmarks_toggle_favorites as () => number)();
-      return readBufferPayload();
+      return readBufferPayload(false);
     },
     selectLandmark(id: number) {
       (exp.op_landmarks_select_landmark as (id: number) => number)(id);
-      return readBufferPayload();
+      return readBufferPayload(false);
     },
     navigateBack() {
       (exp.op_landmarks_navigate_back as () => number)();
-      return readBufferPayload();
+      return readBufferPayload(false);
     },
     isFavoritesOnly() {
       return (exp.op_landmarks_is_favorites_only as () => number)() === 1;
@@ -1038,3 +1270,5 @@ export async function instantiateSwiftWasmLandmarks(
     },
   };
 }
+
+export const instantiateSwiftWasmApp = instantiateSwiftWasmLandmarks;
