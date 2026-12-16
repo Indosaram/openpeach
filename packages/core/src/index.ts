@@ -112,3 +112,15 @@ export type {
   LandmarksRenderOptions,
   LandmarksRenderOutput,
 } from './landmarks-runner.ts';
+
+export {
+  scanSwiftUIProject,
+  SwiftProjectNotFoundError,
+} from './swiftui-project-scanner.ts';
+export type {
+  SwiftProjectType,
+  ScannedAssetVariant,
+  ScannedAssetImageset,
+  ScannedJsonResource,
+  ScannedSwiftUIProject,
+} from './swiftui-project-scanner.ts';
