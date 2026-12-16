@@ -6,7 +6,7 @@
  * `SceneNode` instances directly compatible with `@openpeach/core`.
  */
 
-import { createContext, type ReactNode } from 'react';
+import { createContext, isValidElement, type ReactNode } from 'react';
 import ReactReconciler from 'react-reconciler';
 import {
   ConcurrentRoot,
@@ -224,11 +224,10 @@ function applyPropsToSceneNode(
   node.testID = props.testID;
   node.disabled = props.disabled;
   node.placeholder = props.placeholder;
-  node.scrollOffset = props.scrollOffset;
+  node.scrollOffset = sceneType === 'ScrollView' ? (props.scrollOffset ?? 0) : props.scrollOffset;
   node.svgPath = props.svgPath;
-  node.contentMode = props.contentMode ?? props.resizeMode;
 
-  // Image source normalization
+  // Image source & contentMode normalization
   if (sceneType === 'Image') {
     const source = props.source;
     node.imagePath =
@@ -240,7 +239,15 @@ function applyPropsToSceneNode(
           : undefined);
     node.imageBase64 = props.imageBase64;
     node.imageBytes = props.imageBytes;
+    const rawMode = props.contentMode ?? props.contentFit ?? props.resizeMode ?? 'cover';
+    node.contentMode =
+      rawMode === 'contain' || rawMode === 'scale-down'
+        ? 'contain'
+        : rawMode === 'stretch' || rawMode === 'fill'
+          ? 'fill'
+          : 'cover';
   } else {
+    node.contentMode = props.contentMode ?? props.resizeMode;
     node.imagePath = props.imagePath;
     node.imageBase64 = props.imageBase64;
     node.imageBytes = props.imageBytes;
@@ -261,7 +268,13 @@ function applyPropsToSceneNode(
       : props.style;
   const resolvedStyle = resolveStyleProp(rawStyleProp);
 
-  if (sceneType === 'View') {
+  if (rawType === 'SafeAreaView') {
+    node.style = {
+      flex: 1,
+      flexDirection: 'column',
+      ...resolvedStyle,
+    };
+  } else if (sceneType === 'View') {
     node.style = {
       flexDirection: 'column',
       ...resolvedStyle,
@@ -271,6 +284,15 @@ function applyPropsToSceneNode(
       fontSize: 14,
       color: '#000000',
       ...resolvedStyle,
+    };
+  } else if (sceneType === 'ScrollView') {
+    node.style = {
+      flex: 1,
+      overflow: 'hidden',
+      flexDirection: props.horizontal ? 'row' : 'column',
+      ...(props.backgroundColor ? { backgroundColor: props.backgroundColor } : {}),
+      ...resolvedStyle,
+      ...resolveStyleProp(props.contentContainerStyle),
     };
   } else if (rawType === 'TouchableOpacity') {
     const activeOpacity = props.activeOpacity ?? 0.2;
@@ -282,6 +304,34 @@ function applyPropsToSceneNode(
     node.style = {
       ...resolvedStyle,
       opacity: computedOpacity,
+    };
+  } else if (sceneType === 'TextInput') {
+    const rawVal = props.value ?? props.defaultValue ?? props.text ?? '';
+    const valueStr = rawVal === '' ? '' : String(rawVal);
+    const showingPlaceholder = valueStr.length === 0 && Boolean(props.placeholder);
+    const baseDefaults: SceneStyle =
+      props.placeholderTextColor || resolvedStyle.backgroundColor || resolvedStyle.borderWidth === 0
+        ? {
+            backgroundColor: 'transparent',
+            fontSize: 15,
+            color: showingPlaceholder ? (props.placeholderTextColor ?? '#8E8E93') : '#1C1C1E',
+          }
+        : {
+            paddingVertical: 10,
+            paddingHorizontal: 12,
+            borderRadius: 10,
+            backgroundColor: '#F2F2F7',
+            borderColor: '#D1D1D6',
+            borderWidth: 1,
+            fontSize: 15,
+            color: '#1C1C1E',
+          };
+    node.style = {
+      ...baseDefaults,
+      ...resolvedStyle,
+      ...(showingPlaceholder && props.placeholderTextColor
+        ? { color: props.placeholderTextColor }
+        : {}),
     };
   } else {
     node.style = resolvedStyle;
@@ -313,10 +363,19 @@ function applyPropsToSceneNode(
     node.text = props.text ?? props.title;
   } else if (sceneType === 'TextInput') {
     const rawVal = props.value ?? props.defaultValue ?? props.text ?? '';
-    const valueStr = rawVal === 0 || rawVal === '' ? '' : String(rawVal);
+    const valueStr = rawVal === '' ? '' : String(rawVal);
     node.text = valueStr;
+    node.placeholder = props.placeholder ?? '';
     node.accessibilityRole = props.accessibilityRole ?? 'textbox';
-    node.accessibilityLabel = props.accessibilityLabel ?? props.placeholder;
+    node.accessibilityLabel = props.accessibilityLabel ?? props.placeholder ?? valueStr;
+  } else if (sceneType === 'ScrollView') {
+    node.accessibilityRole = props.accessibilityRole ?? 'scrollview';
+    node.accessibilityLabel = props.accessibilityLabel;
+    node.text = props.text;
+  } else if (sceneType === 'Image') {
+    node.accessibilityRole = props.accessibilityRole ?? 'image';
+    node.accessibilityLabel = props.accessibilityLabel;
+    node.text = props.text;
   } else {
     node.accessibilityRole = props.accessibilityRole;
     node.accessibilityLabel = props.accessibilityLabel;
@@ -703,6 +762,45 @@ export function flushSync<R>(fn?: () => R): R {
   }
 }
 
+function describeInvalidRootElement(element: unknown): string {
+  if (typeof element === 'function') {
+    return `function ${element.name || '(anonymous)'} — wrap with React.createElement(...)`;
+  }
+  if (typeof element === 'symbol') {
+    return `symbol ${String(element)}`;
+  }
+  if (typeof element === 'object' && element !== null) {
+    const keys = Object.keys(element as Record<string, unknown>).slice(0, 6).join(', ');
+    return `plain object {${keys}}`;
+  }
+  return typeof element;
+}
+
+function validateRootElement(element: unknown): void {
+  if (
+    element === null ||
+    element === undefined ||
+    typeof element === 'boolean' ||
+    typeof element === 'string' ||
+    typeof element === 'number' ||
+    typeof element === 'bigint'
+  ) {
+    return;
+  }
+  if (isValidElement(element)) {
+    return;
+  }
+  if (Array.isArray(element)) {
+    for (const item of element) {
+      validateRootElement(item);
+    }
+    return;
+  }
+  throw new TypeError(
+    `OpenPeach renderRoot: invalid root element (${describeInvalidRootElement(element)}). Expected a React element, string, number, boolean, null, or array of React nodes.`
+  );
+}
+
 /**
  * Create a lifecycle-managed OpenPeach React Fiber root that commits directly
  * into OpenPeach Scene IR (`SceneNode`).
@@ -781,6 +879,7 @@ export function createOpenPeachRoot(
       if (container.unmounted) {
         throw new Error('Cannot render into an unmounted OpenPeach root');
       }
+      validateRootElement(element);
       flushSync(() => {
         openPeachReconciler.updateContainerSync(element, fiberRoot, null, null);
       });
@@ -827,6 +926,20 @@ export function createOpenPeachRoot(
     },
   };
 
+  return root;
+}
+
+/**
+ * Mounts a React element into a new lifecycle-managed OpenPeach Fiber root,
+ * flushing initial render + passive effects synchronously, and returns the root.
+ */
+export function renderRoot(
+  element: ReactNode,
+  options?: CreateOpenPeachRootOptions
+): OpenPeachRoot {
+  validateRootElement(element);
+  const root = createOpenPeachRoot(options);
+  root.render(element);
   return root;
 }
 
