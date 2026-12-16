@@ -615,6 +615,7 @@
     <div class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
       <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
       <button class="target-btn" data-target="c1-showcase" role="tab" aria-selected="false">C1 Interactive</button>
+      <button class="target-btn" data-target="c3-demo" role="tab" aria-selected="false">C3 Bridges</button>
       <button class="target-btn" data-target="landmarks-wasm" role="tab" aria-selected="false">Landmarks (SwiftWasm)</button>
       <button class="target-btn" data-target="stickersmash-rn" role="tab" aria-selected="false">StickerSmash (RN)</button>
       <button class="target-btn" data-target="swift" role="tab" aria-selected="false">Swift 6</button>
@@ -947,6 +948,7 @@
     const TARGET_LABELS = {
       demo: 'iOS Demo',
       'c1-showcase': 'C1 Interactive',
+      'c3-demo': 'C3 Bridges',
       'landmarks-wasm': 'Landmarks (SwiftWasm)',
       'stickersmash-rn': 'StickerSmash (RN)',
       swift: 'Swift 6',
@@ -1005,7 +1007,12 @@
       buttons.forEach((btn) => { btn.disabled = true; });
       updateTargetUI(activeTarget, `Loading ${TARGET_LABELS[target] || target}...`, false);
       try {
-        if (target === 'landmarks-wasm' || target === 'stickersmash-rn' || target === 'c1-showcase') {
+        if (
+          target === 'landmarks-wasm' ||
+          target === 'stickersmash-rn' ||
+          target === 'c1-showcase' ||
+          target === 'c3-demo'
+        ) {
           const rtApi = window.OpenPeachBrowserRuntime;
           if (!rtApi) {
             throw new Error('OpenPeachBrowserRuntime bundle not loaded');
@@ -1018,13 +1025,20 @@
               height: LOGICAL_H,
               colorScheme: activeTheme.colorScheme,
               dynamicTypeScale: activeTheme.dynamicTypeScale,
+              onRender: (res) => {
+                if (browserRuntimeTarget === target) {
+                  presentBrowserResult(res);
+                }
+              },
             };
             rt =
               target === 'landmarks-wasm'
                 ? await rtApi.createBrowserLandmarksRuntime(themeOpts)
                 : target === 'c1-showcase'
                   ? await rtApi.createBrowserC1ShowcaseRuntime(themeOpts)
-                  : await rtApi.createBrowserStickerSmashRuntime(themeOpts);
+                  : target === 'c3-demo'
+                    ? await rtApi.createBrowserC3DemoRuntime(themeOpts)
+                    : await rtApi.createBrowserStickerSmashRuntime(themeOpts);
             browserRuntimeCache.set(target, rt);
           } else if (typeof rt.setDevice === 'function') {
             rt.setDevice(activeDevice);
@@ -1038,7 +1052,9 @@
               ? 'Running Swift 6.4.3 Wasm directly in browser'
               : target === 'c1-showcase'
                 ? 'Running OpenPeach C1 Interactive Showcase in browser'
-                : 'Running React Native StickerSmash in browser',
+                : target === 'c3-demo'
+                  ? 'Running OpenPeach C3 Bridges Studio in browser'
+                  : 'Running React Native StickerSmash in browser',
             false
           );
           const initialFrame =
@@ -1701,11 +1717,12 @@
     if (requestedInitialDevice) {
       switchDevicePreset(requestedInitialDevice);
     }
-    const requestedInitialTarget = initialParams.get('target');
+    const requestedInitialTarget = initialParams.get('target') || initialParams.get('app');
     if (
       requestedInitialTarget === 'landmarks-wasm' ||
       requestedInitialTarget === 'stickersmash-rn' ||
-      requestedInitialTarget === 'c1-showcase'
+      requestedInitialTarget === 'c1-showcase' ||
+      requestedInitialTarget === 'c3-demo'
     ) {
       switchTargetPlatform(requestedInitialTarget);
     } else {

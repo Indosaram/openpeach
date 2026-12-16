@@ -84,7 +84,12 @@ import {
   mockBridgeBus,
   resetMockBridgeBus,
   type BridgePermissionKey,
+  type ImagePickerAsset,
 } from '../../react-native/src/bridges/expo-core.ts';
+import {
+  AsyncStorage,
+  SecureStore,
+} from '../../react-native/src/bridges/storage.ts';
 import {
   createMockPanelController,
   GPS_PRESETS,
@@ -106,7 +111,7 @@ export interface LandmarkRecord {
 }
 
 export interface BrowserRenderResult {
-  target: 'landmarks-wasm' | 'stickersmash-rn' | 'c1-showcase';
+  target: 'landmarks-wasm' | 'stickersmash-rn' | 'c1-showcase' | 'c3-demo';
   screen: string;
   scene: any;
   accessibilityTree: any;
@@ -2547,6 +2552,1170 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   };
 }
 
+// ============================================================================
+// C3 Bridges & Mock Control Panel Studio Runtime (`?app=c3-demo` / `?target=c3-demo`)
+// ============================================================================
+
+const C3_ASYNC_STORAGE_KEY = 'c3:persisted-note';
+const C3_SECURE_STORE_KEY = 'c3_persisted_token';
+
+function c3LatLonToTileXY(lat: number, lon: number, zoom: number): { x: number; y: number } {
+  const n = Math.pow(2, zoom);
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const latRad = (clampedLat * Math.PI) / 180;
+  const x = ((lon + 180) / 360) * n;
+  const y = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
+  return { x, y };
+}
+
+function resolveC3LocationLabel(lat: number, lon: number): string {
+  for (const preset of GPS_PRESETS) {
+    if (
+      Math.abs(preset.latitude - lat) < 0.01 &&
+      Math.abs(preset.longitude - lon) < 0.01
+    ) {
+      return preset.label;
+    }
+  }
+  return 'Custom';
+}
+
+async function rasterizeImageUriToPngBase64(
+  uri: string,
+  targetW = 240,
+  targetH = 180
+): Promise<string | null> {
+  if (!uri) return null;
+  if (uri.startsWith('data:image/png;base64,') || uri.startsWith('data:image/jpeg;base64,')) {
+    return uri;
+  }
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+  return await new Promise<string | null>((resolve) => {
+    try {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(null);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          resolve(canvas.toDataURL('image/png'));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = uri;
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function drawOfflineFallbackVectorMap(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  lat: number,
+  lon: number,
+  dark: boolean
+): void {
+  const seed = Math.abs(Math.round(lat * 1000) * 31 + Math.round(lon * 1000) * 17);
+  ctx.fillStyle = dark ? '#182230' : '#EBF2F7';
+  ctx.fillRect(0, 0, w, h);
+
+  // Water body band
+  ctx.fillStyle = dark ? '#1D3557' : '#BDE0FE';
+  ctx.beginPath();
+  ctx.moveTo(0, h * (0.62 + ((seed % 7) * 0.02)));
+  ctx.bezierCurveTo(w * 0.3, h * 0.45, w * 0.65, h * 0.85, w, h * 0.58);
+  ctx.lineTo(w, h);
+  ctx.lineTo(0, h);
+  ctx.closePath();
+  ctx.fill();
+
+  // Park blocks
+  ctx.fillStyle = dark ? '#1E3A2F' : '#CDEAC0';
+  ctx.fillRect(36 + (seed % 40), 28, 128, 72);
+  ctx.fillRect(w - 190 - (seed % 30), 42, 134, 80);
+
+  // Subtle Web Mercator street grid
+  ctx.strokeStyle = dark ? 'rgba(148,163,184,0.22)' : 'rgba(100,116,139,0.22)';
+  ctx.lineWidth = 2;
+  for (let gx = 48; gx < w; gx += 64) {
+    ctx.beginPath();
+    ctx.moveTo(gx, 0);
+    ctx.lineTo(gx, h);
+    ctx.stroke();
+  }
+  for (let gy = 40; gy < h; gy += 56) {
+    ctx.beginPath();
+    ctx.moveTo(0, gy);
+    ctx.lineTo(w, gy);
+    ctx.stroke();
+  }
+
+  // Arterial highway
+  ctx.strokeStyle = dark ? '#F59E0B' : '#FBBF24';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(0, h * 0.36);
+  ctx.quadraticCurveTo(w * 0.5, h * 0.54, w, h * 0.28);
+  ctx.stroke();
+}
+
+async function renderC3MapCanvasPng(params: {
+  latitude: number;
+  longitude: number;
+  label: string;
+  offlineMode: boolean;
+  dark: boolean;
+  tileProxyBaseUrl: string;
+}): Promise<{
+  dataUrl: string;
+  renderMode: 'live-tiles' | 'offline-fallback';
+  tilesLoaded: number;
+  tileSources: string[];
+  attribution: string;
+}> {
+  const w = 704;
+  const h = 324;
+  const zoom = 12;
+
+  if (typeof document === 'undefined') {
+    return {
+      dataUrl: '',
+      renderMode: 'offline-fallback',
+      tilesLoaded: 0,
+      tileSources: [],
+      attribution: 'Offline Map Fallback',
+    };
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return {
+      dataUrl: '',
+      renderMode: 'offline-fallback',
+      tilesLoaded: 0,
+      tileSources: [],
+      attribution: 'Offline Map Fallback',
+    };
+  }
+
+  const centerTile = c3LatLonToTileXY(params.latitude, params.longitude, zoom);
+  const centerTx = Math.floor(centerTile.x);
+  const centerTy = Math.floor(centerTile.y);
+  const maxCoord = Math.pow(2, zoom);
+
+  let tilesLoaded = 0;
+  let onlineTilesLoaded = 0;
+  const tileSources: string[] = [];
+
+  // Always draw offline vector base first so there are never blank gaps
+  drawOfflineFallbackVectorMap(ctx, w, h, params.latitude, params.longitude, params.dark);
+
+  const offsets: Array<[number, number]> = [];
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      offsets.push([dx, dy]);
+    }
+  }
+
+  const tilePromises = offsets.map(async ([dx, dy]) => {
+    const tx = ((centerTx + dx) % maxCoord + maxCoord) % maxCoord;
+    const ty = centerTy + dy;
+    if (ty < 0 || ty >= maxCoord) return null;
+
+    const query = params.offlineMode ? '?style=standard&offline=1' : '?style=standard';
+    const url = `${params.tileProxyBaseUrl.replace(/\/+$/, '')}/${zoom}/${tx}/${ty}.png${query}`;
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) return null;
+      const sourceHeader = resp.headers.get('X-OpenPeach-Tile-Source') || 'network';
+      const blob = await resp.blob();
+      if (blob.size < 64) return null;
+      const bitmap = await createImageBitmap(blob);
+      const drawX = Math.round(w / 2 + (centerTx + dx - centerTile.x) * 256);
+      const drawY = Math.round(h / 2 + (centerTy + dy - centerTile.y) * 256);
+      return { bitmap, drawX, drawY, sourceHeader };
+    } catch {
+      return null;
+    }
+  });
+
+  const resolvedTiles = await Promise.all(tilePromises);
+  for (const tile of resolvedTiles) {
+    if (!tile) continue;
+    try {
+      ctx.drawImage(tile.bitmap, tile.drawX, tile.drawY, 256, 256);
+      tile.bitmap.close?.();
+      tilesLoaded += 1;
+      tileSources.push(tile.sourceHeader);
+      if (!params.offlineMode && tile.sourceHeader !== 'synthesized') {
+        onlineTilesLoaded += 1;
+      }
+    } catch {
+      // ignore draw error
+    }
+  }
+
+  const renderMode: 'live-tiles' | 'offline-fallback' =
+    !params.offlineMode && onlineTilesLoaded > 0 ? 'live-tiles' : 'offline-fallback';
+  const attribution =
+    renderMode === 'live-tiles' ? '© OpenStreetMap' : 'Offline Map Fallback';
+
+  // Center location halo + pin
+  const cx = w / 2;
+  const cy = h / 2;
+  ctx.fillStyle = 'rgba(0, 122, 255, 0.22)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 26, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 12, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#007AFF';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 8, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Top-left live/offline badge pill
+  const topLabel = `${params.label} · z${zoom} · ${renderMode === 'live-tiles' ? 'Live Tiles' : 'Offline Fallback'}`;
+  ctx.font = '600 18px -apple-system, BlinkMacSystemFont, sans-serif';
+  const topMetrics = ctx.measureText(topLabel);
+  const topPillW = Math.ceil(topMetrics.width) + 46;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.80)';
+  ctx.beginPath();
+  ctx.roundRect(14, 14, topPillW, 34, 17);
+  ctx.fill();
+  ctx.fillStyle = renderMode === 'live-tiles' ? '#4ADE80' : '#FBBF24';
+  ctx.beginPath();
+  ctx.arc(30, 31, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#F8FAFC';
+  ctx.fillText(topLabel, 44, 37);
+
+  // Bottom-right attribution pill
+  ctx.font = '600 16px -apple-system, BlinkMacSystemFont, sans-serif';
+  const attrMetrics = ctx.measureText(attribution);
+  const attrW = Math.ceil(attrMetrics.width) + 26;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.76)';
+  ctx.beginPath();
+  ctx.roundRect(w - attrW - 12, h - 38, attrW, 26, 8);
+  ctx.fill();
+  ctx.fillStyle = '#E2E8F0';
+  ctx.fillText(attribution, w - attrW + 1, h - 19);
+
+  return {
+    dataUrl: canvas.toDataURL('image/png'),
+    renderMode,
+    tilesLoaded,
+    tileSources,
+    attribution,
+  };
+}
+
+export async function createBrowserC3DemoRuntime(options?: {
+  device?: DevicePresetId | DevicePreset;
+  width?: number;
+  height?: number;
+  colorScheme?: ColorScheme;
+  dynamicTypeScale?: number;
+  tileProxyBaseUrl?: string;
+  onRender?: (result: BrowserRenderResult) => void;
+}) {
+  let activePreset = resolveDevicePreset(options?.device);
+  let width = options?.width ?? activePreset.width;
+  let height = options?.height ?? activePreset.height;
+  let theme: ThemeEnvironment = normalizeThemeEnvironment({
+    colorScheme: options?.colorScheme,
+    dynamicTypeScale: options?.dynamicTypeScale,
+  });
+  let statusBarHeight = activePreset.statusBarHeight;
+  const tileProxyBaseUrl = options?.tileProxyBaseUrl ?? '/api/map-tiles';
+  const onRender = options?.onRender;
+
+  let frameNumber = 0;
+  let lastLayoutTree: any = null;
+  let disposed = false;
+
+  // Storage state
+  let asyncStorageValue: string | null = null;
+  let secureStoreValue: string | null = null;
+  let storageRestoredOnBoot = false;
+  let storageStatusText = 'Ready';
+
+  // Location & MapView state
+  let locationPermission: 'granted' | 'denied' | 'undetermined' = 'granted';
+  let locationError: string | null = null;
+  let coords = { latitude: 37.5665, longitude: 126.978 }; // Default Seoul
+  let locationLabel = 'Seoul';
+  let offlineMapMode = false;
+  let mapImageBase64 = '';
+  let mapRenderMode: 'live-tiles' | 'offline-fallback' = 'live-tiles';
+  let mapTilesLoaded = 0;
+  let mapAttribution = '© OpenStreetMap';
+  let mapRequestSerial = 0;
+
+  // Image Picker state
+  let pickedImageUri: string | null = null;
+  let pickedImageBase64: string | null = null;
+  let pickedImageLabel = 'No photo selected';
+  let pickedImageCount = 0;
+  let lastSeenBusImageUri: string | null = null;
+
+  // Deep Link state
+  let lastDeepLink: string | null = null;
+  let deepLinkHistory: string[] = [];
+
+  function emitFrame(): BrowserRenderResult {
+    const res = render();
+    if (!disposed && onRender) {
+      onRender(res);
+    }
+    return res;
+  }
+
+  async function refreshMapView(): Promise<void> {
+    if (disposed || locationPermission === 'denied') return;
+    const serial = ++mapRequestSerial;
+    const mapRes = await renderC3MapCanvasPng({
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      label: locationLabel,
+      offlineMode: offlineMapMode,
+      dark: theme.colorScheme === 'dark',
+      tileProxyBaseUrl,
+    });
+    if (disposed || serial !== mapRequestSerial) return;
+    mapImageBase64 = mapRes.dataUrl;
+    mapRenderMode = mapRes.renderMode;
+    mapTilesLoaded = mapRes.tilesLoaded;
+    mapAttribution = mapRes.attribution;
+    emitFrame();
+  }
+
+  async function applyPickedAsset(asset: ImagePickerAsset): Promise<void> {
+    pickedImageUri = asset.uri;
+    pickedImageLabel = `${asset.fileName ?? 'photo.png'} (${asset.width}×${asset.height})`;
+    pickedImageCount += 1;
+    const png = await rasterizeImageUriToPngBase64(asset.uri, 240, 180);
+    if (disposed) return;
+    pickedImageBase64 = png;
+    emitFrame();
+  }
+
+  async function pickPhotoViaBridge(): Promise<void> {
+    try {
+      const perm = await ExpoImagePicker.getMediaLibraryPermissionsAsync();
+      if (perm.status === 'undetermined') {
+        await ExpoImagePicker.requestMediaLibraryPermissionsAsync();
+      }
+      const res = await ExpoImagePicker.launchImageLibraryAsync();
+      if (!res.canceled && res.assets.length > 0) {
+        await applyPickedAsset(res.assets[0]!);
+      }
+    } catch {
+      // Permission denied or canceled — never crash
+      emitFrame();
+    }
+  }
+
+  async function saveDemoStorage(): Promise<void> {
+    const noteVal = 'openpeach-c3-note-v1';
+    const tokenVal = 'sec-token-4242';
+    await AsyncStorage.setItem(C3_ASYNC_STORAGE_KEY, noteVal);
+    await SecureStore.setItemAsync(C3_SECURE_STORE_KEY, tokenVal);
+    asyncStorageValue = await AsyncStorage.getItem(C3_ASYNC_STORAGE_KEY);
+    secureStoreValue = await SecureStore.getItemAsync(C3_SECURE_STORE_KEY);
+    storageStatusText = 'Saved';
+    emitFrame();
+  }
+
+  async function clearDemoStorage(): Promise<void> {
+    await AsyncStorage.removeItem(C3_ASYNC_STORAGE_KEY);
+    await SecureStore.deleteItemAsync(C3_SECURE_STORE_KEY);
+    asyncStorageValue = null;
+    secureStoreValue = null;
+    storageRestoredOnBoot = false;
+    storageStatusText = 'Cleared';
+    emitFrame();
+  }
+
+  async function syncLocationPermissionFromBus(
+    nextPerm: 'granted' | 'denied' | 'undetermined'
+  ): Promise<void> {
+    locationPermission = nextPerm;
+    if (nextPerm === 'denied') {
+      try {
+        await ExpoLocation.getCurrentPositionAsync();
+      } catch (err) {
+        locationError = err instanceof Error ? err.message : 'Location permission denied';
+      }
+      emitFrame();
+    } else {
+      locationError = null;
+      const busLoc = mockBridgeBus.getLocationOverride();
+      if (busLoc) {
+        coords = { latitude: busLoc.latitude, longitude: busLoc.longitude };
+        locationLabel = resolveC3LocationLabel(coords.latitude, coords.longitude);
+      }
+      emitFrame();
+      void refreshMapView();
+    }
+  }
+
+  // 1. Restore persisted AsyncStorage + SecureStore on boot
+  try {
+    const [restoredNote, restoredToken] = await Promise.all([
+      AsyncStorage.getItem(C3_ASYNC_STORAGE_KEY),
+      SecureStore.getItemAsync(C3_SECURE_STORE_KEY),
+    ]);
+    asyncStorageValue = restoredNote;
+    secureStoreValue = restoredToken;
+    if (restoredNote || restoredToken) {
+      storageRestoredOnBoot = true;
+      storageStatusText = 'Restored';
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 2. Initialize location permission & watchPositionAsync
+  const initialPerm = await ExpoLocation.getForegroundPermissionsAsync();
+  if (initialPerm.status === 'undetermined') {
+    const reqPerm = await ExpoLocation.requestForegroundPermissionsAsync();
+    locationPermission = reqPerm.status;
+  } else {
+    locationPermission = initialPerm.status;
+  }
+
+  let locWatchSub: { remove: () => void } | null = null;
+  if (locationPermission !== 'denied') {
+    if (!mockBridgeBus.getLocationOverride()) {
+      mockBridgeBus.setLocation({
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+      });
+    } else {
+      const ov = mockBridgeBus.getLocationOverride()!;
+      coords = { latitude: ov.latitude, longitude: ov.longitude };
+      locationLabel = resolveC3LocationLabel(coords.latitude, coords.longitude);
+    }
+    try {
+      locWatchSub = await ExpoLocation.watchPositionAsync({}, (loc) => {
+        if (disposed) return;
+        if (mockBridgeBus.getPermission('location') === 'denied') return;
+        coords = {
+          latitude: loc.coords.latitude,
+          longitude: loc.coords.longitude,
+        };
+        locationLabel = resolveC3LocationLabel(coords.latitude, coords.longitude);
+        locationError = null;
+        emitFrame();
+        void refreshMapView();
+      });
+    } catch (err) {
+      locationError = err instanceof Error ? err.message : 'Location permission denied';
+    }
+  } else {
+    locationError = 'Location permission denied';
+  }
+
+  // 3. Subscribe to Linking deep-link events
+  const linkSub = Linking.addEventListener('url', (event) => {
+    if (disposed) return;
+    lastDeepLink = event.url;
+    deepLinkHistory = [...deepLinkHistory, event.url];
+    emitFrame();
+  });
+
+  // 4. Subscribe to MockBridgeBus state changes (permissions, location, mock photo selection)
+  const unsubBus = mockBridgeBus.subscribe((busState) => {
+    if (disposed) return;
+    if (busState.permissions.location !== locationPermission) {
+      void syncLocationPermissionFromBus(busState.permissions.location);
+    }
+    if (
+      busState.location &&
+      busState.permissions.location !== 'denied' &&
+      (Math.abs(busState.location.latitude - coords.latitude) > 1e-6 ||
+        Math.abs(busState.location.longitude - coords.longitude) > 1e-6)
+    ) {
+      coords = {
+        latitude: busState.location.latitude,
+        longitude: busState.location.longitude,
+      };
+      locationLabel = resolveC3LocationLabel(coords.latitude, coords.longitude);
+      emitFrame();
+      void refreshMapView();
+    }
+    const firstImg = busState.imagePickerAssets?.[0];
+    if (firstImg && firstImg.uri !== lastSeenBusImageUri) {
+      lastSeenBusImageUri = firstImg.uri;
+      void pickPhotoViaBridge();
+    }
+  });
+
+  function buildScene(): SceneNode {
+    const tokens = getThemeTokens(theme.colorScheme);
+    const dark = theme.colorScheme === 'dark';
+    const cardBg = dark ? '#1C1C1E' : '#FFFFFF';
+    const cardBorder = dark ? '#2C2C2E' : '#E5E7EB';
+    const subCardBg = dark ? '#2C2C2E' : '#F3F4F6';
+    const primaryText = dark ? '#F8FAFC' : '#0F172A';
+    const mutedText = dark ? '#94A3B8' : '#475569';
+    const accentBlue = '#007AFF';
+    const permGranted = locationPermission !== 'denied';
+
+    const mapWidth = Math.max(240, width - 48);
+    const mapInnerNode: SceneNode = permGranted
+      ? {
+          type: 'View',
+          testID: 'c3-mapview',
+          accessibilityLabel: `MapView centered at ${locationLabel} ${coords.latitude.toFixed(4)}, ${coords.longitude.toFixed(4)}`,
+          style: {
+            width: mapWidth,
+            height: 162,
+            borderRadius: 10,
+            overflow: 'hidden',
+            backgroundColor: dark ? '#182230' : '#EBF2F7',
+            borderWidth: 1,
+            borderColor: cardBorder,
+          },
+          imageBase64: mapImageBase64 || undefined,
+          children: [],
+        }
+      : {
+          type: 'View',
+          testID: 'c3-permission-denied-banner',
+          accessibilityLabel: 'Location Permission Denied Fallback',
+          style: {
+            width: mapWidth,
+            height: 162,
+            borderRadius: 10,
+            padding: 14,
+            gap: 8,
+            justifyContent: 'center',
+            alignItems: 'center',
+            backgroundColor: dark ? '#3B1219' : '#FEF2F2',
+            borderWidth: 1,
+            borderColor: dark ? '#991B1B' : '#FCA5A5',
+          },
+          children: [
+            {
+              type: 'View',
+              style: {
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                borderRadius: 999,
+                backgroundColor: '#EF4444',
+              },
+              children: [
+                {
+                  type: 'Text',
+                  text: 'LOCATION PERMISSION DENIED',
+                  style: { fontSize: 11, fontWeight: '700', color: '#FFFFFF' },
+                },
+              ],
+            },
+            {
+              type: 'Text',
+              text: locationError || 'Location permission denied',
+              style: {
+                fontSize: 14,
+                fontWeight: '700',
+                color: dark ? '#FECACA' : '#991B1B',
+                textAlign: 'center',
+              },
+            },
+            {
+              type: 'Text',
+              text: 'Grant Location in Mock Control Panel to resume GPS & MapView tiles.',
+              style: {
+                fontSize: 12,
+                color: dark ? '#FCA5A5' : '#B91C1C',
+                textAlign: 'center',
+              },
+            },
+          ],
+        };
+
+    const root: SceneNode = {
+      type: 'View',
+      testID: 'c3-demo-root',
+      style: {
+        width,
+        height,
+        backgroundColor: tokens.background,
+        flexDirection: 'column',
+      },
+      children: [
+        buildDeviceStatusBar(activePreset, {
+          style: getStatusBarStyleForColorScheme(theme.colorScheme),
+          time: '9:41',
+        }),
+        {
+          type: 'View',
+          testID: 'c3-content',
+          style: {
+            flex: 1,
+            paddingHorizontal: 14,
+            paddingTop: 6,
+            paddingBottom: 8,
+            gap: 10,
+          },
+          children: [
+            // Header
+            {
+              type: 'View',
+              style: {
+                height: 36,
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+              },
+              children: [
+                {
+                  type: 'Text',
+                  testID: 'c3-title',
+                  text: 'C3 Bridges Studio',
+                  style: { fontSize: 20, fontWeight: '700', color: primaryText },
+                },
+                {
+                  type: 'View',
+                  testID: 'c3-toggle-offline-map',
+                  accessibilityRole: 'button',
+                  accessibilityLabel: offlineMapMode ? 'Switch to Live Map' : 'Switch to Offline Map',
+                  style: {
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 999,
+                    backgroundColor: offlineMapMode ? '#F59E0B' : subCardBg,
+                    borderWidth: 1,
+                    borderColor: offlineMapMode ? '#D97706' : cardBorder,
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: offlineMapMode ? 'Offline Map: ON' : 'Live Tile Map',
+                      style: {
+                        fontSize: 11,
+                        fontWeight: '600',
+                        color: offlineMapMode ? '#FFFFFF' : primaryText,
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+
+            // Card 1: Location + Live Tile MapView
+            {
+              type: 'View',
+              testID: 'c3-location-card',
+              style: {
+                backgroundColor: cardBg,
+                borderRadius: 14,
+                borderWidth: 1,
+                borderColor: cardBorder,
+                padding: 10,
+                gap: 6,
+              },
+              children: [
+                {
+                  type: 'View',
+                  style: {
+                    flexDirection: 'row',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: 'Location & MapView',
+                      style: { fontSize: 13, fontWeight: '700', color: primaryText },
+                    },
+                    {
+                      type: 'View',
+                      testID: 'c3-location-status-badge',
+                      style: {
+                        width: 80,
+                        height: 22,
+                        borderRadius: 999,
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        backgroundColor: permGranted ? '#16A34A' : '#DC2626',
+                      },
+                      children: [
+                        {
+                          type: 'Text',
+                          text: permGranted ? 'GRANTED' : 'DENIED',
+                          style: {
+                            width: 72,
+                            fontSize: 10,
+                            fontWeight: '700',
+                            color: '#FFFFFF',
+                            textAlign: 'center',
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  type: 'Text',
+                  testID: 'c3-location-coords',
+                  text: permGranted
+                    ? `${locationLabel} · ${coords.latitude.toFixed(4)}, ${coords.longitude.toFixed(4)} (${mapRenderMode === 'live-tiles' ? 'Live Tiles' : 'Offline Fallback'})`
+                    : 'Permission denied — fallback UI active',
+                  style: { fontSize: 12, fontWeight: '500', color: mutedText },
+                },
+                mapInnerNode,
+              ],
+            },
+
+            // Card 2: AsyncStorage & SecureStore
+            {
+              type: 'View',
+              testID: 'c3-storage-card',
+              style: {
+                backgroundColor: cardBg,
+                borderRadius: 14,
+                borderWidth: 1,
+                borderColor: cardBorder,
+                padding: 10,
+                gap: 6,
+              },
+              children: [
+                {
+                  type: 'View',
+                  style: {
+                    flexDirection: 'row',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: `Storage (${storageStatusText})`,
+                      style: { fontSize: 13, fontWeight: '700', color: primaryText },
+                    },
+                    {
+                      type: 'View',
+                      style: { flexDirection: 'row', gap: 6 },
+                      children: [
+                        {
+                          type: 'View',
+                          testID: 'c3-save-storage-btn',
+                          accessibilityRole: 'button',
+                          accessibilityLabel: 'Save Storage',
+                          style: {
+                            paddingHorizontal: 10,
+                            paddingVertical: 4,
+                            borderRadius: 8,
+                            backgroundColor: accentBlue,
+                          },
+                          children: [
+                            {
+                              type: 'Text',
+                              text: 'Save',
+                              style: { fontSize: 11, fontWeight: '600', color: '#FFFFFF' },
+                            },
+                          ],
+                        },
+                        {
+                          type: 'View',
+                          testID: 'c3-clear-storage-btn',
+                          accessibilityRole: 'button',
+                          accessibilityLabel: 'Clear Storage',
+                          style: {
+                            paddingHorizontal: 8,
+                            paddingVertical: 4,
+                            borderRadius: 8,
+                            backgroundColor: subCardBg,
+                          },
+                          children: [
+                            {
+                              type: 'Text',
+                              text: 'Clear',
+                              style: { fontSize: 11, fontWeight: '600', color: mutedText },
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  type: 'View',
+                  testID: 'c3-async-storage-row',
+                  style: {
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderRadius: 8,
+                    backgroundColor: subCardBg,
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: `AsyncStorage: ${asyncStorageValue ?? '(empty)'}`,
+                      style: { fontSize: 12, fontWeight: '500', color: primaryText },
+                    },
+                  ],
+                },
+                {
+                  type: 'View',
+                  testID: 'c3-secure-store-row',
+                  style: {
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderRadius: 8,
+                    backgroundColor: subCardBg,
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: `SecureStore: ${secureStoreValue ?? '(empty)'}`,
+                      style: { fontSize: 12, fontWeight: '500', color: primaryText },
+                    },
+                  ],
+                },
+              ],
+            },
+
+            // Card 3: Image Picker
+            {
+              type: 'View',
+              testID: 'c3-image-card',
+              style: {
+                backgroundColor: cardBg,
+                borderRadius: 14,
+                borderWidth: 1,
+                borderColor: cardBorder,
+                padding: 10,
+                gap: 8,
+              },
+              children: [
+                {
+                  type: 'View',
+                  style: {
+                    flexDirection: 'row',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: 'Image Picker',
+                      style: { fontSize: 13, fontWeight: '700', color: primaryText },
+                    },
+                    {
+                      type: 'View',
+                      testID: 'c3-pick-photo-btn',
+                      accessibilityRole: 'button',
+                      accessibilityLabel: 'Pick Photo',
+                      style: {
+                        paddingHorizontal: 10,
+                        paddingVertical: 4,
+                        borderRadius: 8,
+                        backgroundColor: accentBlue,
+                      },
+                      children: [
+                        {
+                          type: 'Text',
+                          text: 'Pick Photo',
+                          style: { fontSize: 11, fontWeight: '600', color: '#FFFFFF' },
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  type: 'View',
+                  style: { flexDirection: 'row', gap: 10, alignItems: 'center' },
+                  children: [
+                    {
+                      type: 'View',
+                      testID: 'c3-picked-image',
+                      accessibilityLabel: pickedImageLabel,
+                      style: {
+                        width: 112,
+                        height: 76,
+                        borderRadius: 8,
+                        overflow: 'hidden',
+                        backgroundColor: subCardBg,
+                        borderWidth: 1,
+                        borderColor: cardBorder,
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                      },
+                      imageBase64: pickedImageBase64 || undefined,
+                      children: pickedImageBase64
+                        ? []
+                        : [
+                            {
+                              type: 'Text',
+                              text: 'No Image',
+                              style: { fontSize: 11, color: mutedText },
+                            },
+                          ],
+                    },
+                    {
+                      type: 'View',
+                      style: { flex: 1, gap: 4 },
+                      children: [
+                        {
+                          type: 'Text',
+                          testID: 'c3-picked-image-label',
+                          text: pickedImageLabel,
+                          style: { fontSize: 12, fontWeight: '600', color: primaryText },
+                        },
+                        {
+                          type: 'Text',
+                          text: 'Select a sample in Mock Panel or tap Pick Photo.',
+                          style: { fontSize: 11, color: mutedText },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+
+            // Card 4: Deep Link (Linking)
+            {
+              type: 'View',
+              testID: 'c3-deeplink-card',
+              style: {
+                backgroundColor: cardBg,
+                borderRadius: 14,
+                borderWidth: 1,
+                borderColor: cardBorder,
+                padding: 10,
+                gap: 6,
+              },
+              children: [
+                {
+                  type: 'View',
+                  style: {
+                    flexDirection: 'row',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: 'Deep Link (Linking)',
+                      style: { fontSize: 13, fontWeight: '700', color: primaryText },
+                    },
+                    {
+                      type: 'Text',
+                      testID: 'c3-deeplink-count',
+                      text: `${deepLinkHistory.length} received`,
+                      style: { fontSize: 11, fontWeight: '600', color: accentBlue },
+                    },
+                  ],
+                },
+                {
+                  type: 'View',
+                  testID: 'c3-deeplink-value',
+                  style: {
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    backgroundColor: subCardBg,
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: lastDeepLink ?? 'Waiting for deep link (e.g. myapp://profile/42)',
+                      style: {
+                        fontSize: 12,
+                        fontWeight: lastDeepLink ? '700' : '400',
+                        color: lastDeepLink ? accentBlue : mutedText,
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        ...buildDeviceChromeOverlay(activePreset, { colorScheme: theme.colorScheme }),
+      ],
+    };
+
+    return root;
+  }
+
+  function render(): BrowserRenderResult {
+    frameNumber += 1;
+    const raw = buildScene();
+    const layout = computeLayout(raw, { x: 0, y: 0, width, height });
+    lastLayoutTree = layout;
+    const accessibilityTree = buildAccessibilityTree(layout);
+    const sceneHash = hashString(
+      JSON.stringify({
+        locationPermission,
+        coords,
+        locationLabel,
+        offlineMapMode,
+        mapRenderMode,
+        mapTilesLoaded,
+        mapHash: mapImageBase64 ? hashString(mapImageBase64.slice(0, 512) + mapImageBase64.length) : '',
+        asyncStorageValue,
+        secureStoreValue,
+        pickedImageLabel,
+        pickedImageHash: pickedImageBase64 ? hashString(pickedImageBase64.slice(0, 512) + pickedImageBase64.length) : '',
+        lastDeepLink,
+        deepLinkCount: deepLinkHistory.length,
+        theme,
+      })
+    );
+
+    return {
+      target: 'c3-demo',
+      screen: 'c3-bridges-studio',
+      scene: layout,
+      accessibilityTree,
+      frameNumber,
+      sceneHash,
+      state: {
+        locationPermission,
+        locationError,
+        coords: { ...coords },
+        locationLabel,
+        offlineMapMode,
+        mapRenderMode,
+        mapTilesLoaded,
+        mapAttribution,
+        mapImagePresent: mapImageBase64.length > 100,
+        mapImageHash: mapImageBase64 ? hashString(mapImageBase64) : '',
+        asyncStorageValue,
+        secureStoreValue,
+        storageRestoredOnBoot,
+        storageStatusText,
+        pickedImageUri,
+        pickedImageLabel,
+        pickedImagePresent: Boolean(pickedImageBase64 && pickedImageBase64.length > 100),
+        pickedImageHash: pickedImageBase64 ? hashString(pickedImageBase64) : '',
+        pickedImageCount,
+        lastDeepLink,
+        deepLinkCount: deepLinkHistory.length,
+        colorScheme: theme.colorScheme,
+        dynamicTypeScale: theme.dynamicTypeScale,
+        deviceId: activePreset.id,
+      },
+    };
+  }
+
+  function getInteractiveRects(): Record<string, { x: number; y: number; width: number; height: number }> {
+    const rects: Record<string, { x: number; y: number; width: number; height: number }> = {};
+    if (!lastLayoutTree) return rects;
+    const ids = [
+      'c3-toggle-offline-map',
+      'c3-save-storage-btn',
+      'c3-clear-storage-btn',
+      'c3-pick-photo-btn',
+      'c3-mapview',
+      'c3-permission-denied-banner',
+      'c3-picked-image',
+      'c3-deeplink-value',
+    ];
+    for (const id of ids) {
+      const node = findNodeByTestID(lastLayoutTree, id);
+      const r = node?.presentationRect || node?.modelRect;
+      if (r) {
+        rects[id] = { x: r.x, y: r.y, width: r.width, height: r.height };
+      }
+    }
+    return rects;
+  }
+
+  function handleTap(x: number, y: number): BrowserRenderResult {
+    if (!lastLayoutTree) return render();
+    const hits = collectHitPath(lastLayoutTree, x, y);
+    const hasHit = (id: string) => hits.some((h) => h.testID === id);
+
+    if (hasHit('c3-save-storage-btn')) {
+      void saveDemoStorage();
+    } else if (hasHit('c3-clear-storage-btn')) {
+      void clearDemoStorage();
+    } else if (hasHit('c3-pick-photo-btn')) {
+      void pickPhotoViaBridge();
+    } else if (hasHit('c3-toggle-offline-map')) {
+      offlineMapMode = !offlineMapMode;
+      void refreshMapView();
+    }
+    return render();
+  }
+
+  function setOfflineMapMode(enabled: boolean): BrowserRenderResult {
+    offlineMapMode = enabled;
+    void refreshMapView();
+    return render();
+  }
+
+  function setTheme(next: Partial<ThemeEnvironment>): BrowserRenderResult {
+    theme = normalizeThemeEnvironment({
+      colorScheme: next.colorScheme ?? theme.colorScheme,
+      dynamicTypeScale: next.dynamicTypeScale ?? theme.dynamicTypeScale,
+    });
+    void refreshMapView();
+    return render();
+  }
+
+  function setDevice(device: DevicePresetId | DevicePreset): BrowserRenderResult {
+    activePreset = resolveDevicePreset(device);
+    width = activePreset.width;
+    height = activePreset.height;
+    statusBarHeight = activePreset.statusBarHeight;
+    return render();
+  }
+
+  function dispose(): void {
+    disposed = true;
+    locWatchSub?.remove();
+    linkSub.remove();
+    unsubBus();
+  }
+
+  // Trigger initial live tile MapView render asynchronously
+  if (locationPermission !== 'denied') {
+    void refreshMapView();
+  }
+
+  return {
+    render,
+    handleTap,
+    setTheme,
+    setDevice,
+    setOfflineMapMode,
+    saveDemoStorage,
+    clearDemoStorage,
+    pickPhotoViaBridge,
+    refreshMapView,
+    getInteractiveRects,
+    dispose,
+  };
+}
+
 export function mountMockControlPanel(
   controller: MockPanelController = createMockPanelController(mockBridgeBus)
 ): MockPanelController {
@@ -2825,6 +3994,7 @@ if (typeof window !== 'undefined') {
     createBrowserLandmarksRuntime,
     createBrowserStickerSmashRuntime,
     createBrowserC1ShowcaseRuntime,
+    createBrowserC3DemoRuntime,
     createBrowserScrollController,
     createIndexedDBWasmByteCache,
     loadSwiftWasmWithCache,
@@ -2841,6 +4011,8 @@ if (typeof window !== 'undefined') {
     ExpoLocation,
     ExpoImagePicker,
     Linking,
+    AsyncStorage,
+    SecureStore,
     clampDynamicTypeScale,
     getThemeTokens,
     LIGHT_THEME_TOKENS,
