@@ -1,0 +1,79 @@
+{
+  "plan": "openpeach-1-0-complete",
+  "taskId": "task-11-openpeach-1-0-complete",
+  "todo": 11,
+  "title": "Add universal openpeach run <dir> CLI with RN/Expo & SwiftUI auto-detection, static asset serving, and live HMR E2E",
+  "branch": "ulw/t11-openpeach-run",
+  "baseBranch": "ulw/int-8-14-19",
+  "baseSha": "ef91283013ad7d32ae5ce523db968f06db6fd4db",
+  "worktree": "/Users/indo/code/project/openpeach-wt/t11-openpeach-run",
+  "status": "passed",
+  "filesChanged": [
+    "packages/cli/src/cli.ts",
+    "packages/cli/src/hmr-watcher.ts",
+    "packages/web/public/index.html",
+    "packages/cli/test/c2-run-hmr-e2e.test.ts",
+    ".omo/evidence/openpeach-1-0-complete/c2-rn-before-hmr.png",
+    ".omo/evidence/openpeach-1-0-complete/c2-rn-after-hmr.png",
+    ".omo/evidence/openpeach-1-0-complete/c2-swiftui-landmarks.png",
+    ".omo/evidence/openpeach-1-0-complete/c2-agy-verdict.txt",
+    ".omo/evidence/openpeach-1-0-complete/task-11-openpeach-1-0-complete.json"
+  ],
+  "tests": {
+    "c2RunHmrE2E": {
+      "command": "bun test packages/cli/test/c2-run-hmr-e2e.test.ts",
+      "exitCode": 0,
+      "pass": 3,
+      "fail": 0,
+      "expectCalls": 48,
+      "files": 1
+    },
+    "regressionSuite": {
+      "command": "bun test packages/cli/test/hmr-watcher.test.ts packages/cli/test/c2-run-hmr-e2e.test.ts packages/web/test/mock-panel.test.ts",
+      "exitCode": 0,
+      "pass": 14,
+      "fail": 0,
+      "expectCalls": 239,
+      "files": 3
+    }
+  },
+  "verification": {
+    "rnExpoHmrE2E": {
+      "autoDetected": true,
+      "staticAssetRouteVerified": "/assets/project/assets/badge.svg",
+      "liveCanvasUpdatedWithoutReload": true,
+      "reactMountStatePreserved": true,
+      "consoleErrors": 0,
+      "pageExceptions": 0,
+      "cleanShutdownExitCode": 0,
+      "beforeScreenshot": ".omo/evidence/openpeach-1-0-complete/c2-rn-before-hmr.png",
+      "afterScreenshot": ".omo/evidence/openpeach-1-0-complete/c2-rn-after-hmr.png"
+    },
+    "swiftUiAutoDetectE2E": {
+      "projectDir": "external-apps/SwiftUI-Landmarks",
+      "autoDetected": true,
+      "wasmRouteVerified": "/assets/swiftwasm/app.wasm",
+      "jsonResourceRouteVerified": "/assets/project/resources/landmarkData.json",
+      "xcassetImageRouteVerified": "/assets/project/images/turtlerock.jpg",
+      "consoleErrors": 0,
+      "pageExceptions": 0,
+      "cleanShutdownExitCode": 0,
+      "externalAppsGitStatusClean": true,
+      "screenshot": ".omo/evidence/openpeach-1-0-complete/c2-swiftui-landmarks.png"
+    },
+    "failurePath": {
+      "nonexistentPathExitNonZero": true,
+      "emptyDirExitNonZero": true,
+      "clearUsageAndErrorOutput": true
+    },
+    "visualQa": {
+      "tool": "agy --dangerously-skip-permissions --disable-slash-commands -p",
+      "verdictFile": ".omo/evidence/openpeach-1-0-complete/c2-agy-verdict.txt",
+      "failCount": 0,
+      "screenshotsPassed": 3
+    },
+    "strayProcesses": 0,
+    "bunOnlyEnforced": true
+  },
+  "recordedAt": "2026-12-16T11:34:00+09:00"
+}

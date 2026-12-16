@@ -43,12 +43,24 @@ import { handleMapTileProxyRequest } from '../../core/src/map-renderer.ts';
 import {
   buildSwiftWasmProject,
   SwiftWasmBuildError,
+  type SwiftWasmBuildResult,
 } from '../../core/src/swiftwasm-builder.ts';
+import {
+  scanSwiftUIProject,
+  SwiftProjectNotFoundError,
+  type ScannedSwiftUIProject,
+} from '../../core/src/swiftui-project-scanner.ts';
 import {
   buildSplitSdkPack,
   createDeferredPackResponse,
 } from '../../core/src/split-sdk-pack.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
+import {
+  resolveReactNativeProject,
+  ProjectResolutionError,
+  STATIC_ASSET_MIME_TYPES,
+  type ResolvedReactNativeProject,
+} from '../../react-native/src/project-resolver.ts';
 import { HmrWatcher } from './hmr-watcher.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +71,24 @@ const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/Ope
 const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
 
 export type TargetPlatform = 'demo' | 'rn' | 'swift' | 'kotlin' | 'landmarks' | 'rn-external';
+
+type RunProjectContext =
+  | {
+      kind: 'rn';
+      projectDir: string;
+      rnProject: ResolvedReactNativeProject;
+      hmr: boolean;
+    }
+  | {
+      kind: 'swiftui';
+      projectDir: string;
+      swiftScan: ScannedSwiftUIProject;
+      swiftBuild: SwiftWasmBuildResult;
+      hmr: boolean;
+    };
+
+const RUN_USAGE =
+  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9]';
 
 const VALID_TARGETS: readonly TargetPlatform[] = [
   'demo',
@@ -468,6 +498,9 @@ if (cmd === 'test') {
     process.exit(1);
   }
   runReplay(filePath);
+} else if (cmd === 'run') {
+  const { dirArg, port, hmr, devicePreset } = parseRunArgs(args);
+  await runProject(dirArg, { port, hmr, devicePreset });
 } else if (cmd === 'serve') {
   const rawPort = parseFlagValue(args, '--port');
   const port = rawPort ? Number(rawPort) : 4173;
@@ -488,12 +521,207 @@ if (cmd === 'test') {
   console.log(`OpenPeach CLI v0.3.0 (Bun Native — Multi-Platform Bridge)
 
 Usage:
+  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9] Auto-detect RN/Expo or SwiftUI project and launch live simulator with HMR
   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]             Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
   openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
   openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
   openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]`);
+}
+
+function parseRunArgs(cliArgs: string[]): {
+  dirArg: string;
+  port: number;
+  hmr: boolean;
+  devicePreset: DevicePreset;
+} {
+  let dirArg: string | undefined;
+  const valueFlags = new Set(['--port', '--device']);
+  for (let i = 0; i < cliArgs.length; i++) {
+    const arg = cliArgs[i]!;
+    if (valueFlags.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--port=') || arg.startsWith('--device=') || arg === '--no-hmr') {
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      console.error(`Unknown option "${arg}".\n${RUN_USAGE}`);
+      process.exit(1);
+    }
+    if (!dirArg) {
+      dirArg = arg;
+    }
+  }
+
+  if (!dirArg) {
+    console.error(`Error: Missing project directory <dir>.\n${RUN_USAGE}`);
+    process.exit(1);
+  }
+
+  const rawPort = parseFlagValue(cliArgs, '--port');
+  const parsedPort = rawPort !== undefined ? Number(rawPort) : 4173;
+  if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+    console.error(`Error: Invalid --port "${rawPort}". Expected an integer between 0 and 65535.\n${RUN_USAGE}`);
+    process.exit(1);
+  }
+
+  const hmr = !cliArgs.includes('--no-hmr');
+  const devicePreset = parseDeviceArg(cliArgs);
+  return { dirArg, port: parsedPort, hmr, devicePreset };
+}
+
+function getMimeTypeForAsset(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  const known = STATIC_ASSET_MIME_TYPES[ext];
+  if (known) return known.mimeType;
+  if (ext === '.json') return 'application/json; charset=utf-8';
+  if (ext === '.gif') return 'image/gif';
+  if (ext === '.ico') return 'image/x-icon';
+  if (ext === '.woff2') return 'font/woff2';
+  if (ext === '.woff') return 'font/woff';
+  return 'application/octet-stream';
+}
+
+function serveWasmResponse(req: Request, absPath: string): Response {
+  const asset = getCachedWasmAsset(absPath);
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': 'application/wasm',
+    ETag: asset.etag,
+    Vary: 'Accept-Encoding',
+    'Cache-Control': 'no-cache',
+    'Access-Control-Expose-Headers': 'ETag',
+    'X-OpenPeach-Wasm-Bytes': String(asset.rawBytes.byteLength),
+  };
+  if (req.method === 'HEAD') {
+    return new Response(null, {
+      status: 200,
+      headers: baseHeaders,
+    });
+  }
+  const ifNoneMatch = req.headers.get('if-none-match');
+  if (ifNoneMatch && ifNoneMatch.trim() === asset.etag) {
+    return new Response(null, {
+      status: 304,
+      headers: baseHeaders,
+    });
+  }
+  if ((req.headers.get('accept-encoding') ?? '').includes('gzip')) {
+    if (!asset.gzipBytes) {
+      asset.gzipBytes = Bun.gzipSync(asset.rawBytes);
+    }
+    return new Response(asset.gzipBytes, {
+      headers: {
+        ...baseHeaders,
+        'Content-Encoding': 'gzip',
+      },
+    });
+  }
+  return new Response(asset.rawBytes, {
+    headers: baseHeaders,
+  });
+}
+
+async function runProject(
+  dirArg: string,
+  options: { port: number; hmr: boolean; devicePreset: DevicePreset }
+) {
+  const resolvedDir = path.resolve(dirArg);
+  if (!fs.existsSync(resolvedDir)) {
+    console.error(`Error: Project directory does not exist: ${resolvedDir}\n${RUN_USAGE}`);
+    process.exit(1);
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolvedDir);
+  } catch (err) {
+    console.error(
+      `Error: Unable to inspect project directory "${resolvedDir}": ${err instanceof Error ? err.message : String(err)}\n${RUN_USAGE}`
+    );
+    process.exit(1);
+  }
+  if (!stat.isDirectory()) {
+    console.error(`Error: Path is not a directory: ${resolvedDir}\n${RUN_USAGE}`);
+    process.exit(1);
+  }
+
+  const platform = options.devicePreset.platform === 'android' ? 'android' : 'ios';
+  let rnErr: unknown = null;
+  try {
+    const rnProject = resolveReactNativeProject(resolvedDir, {
+      includeDataUris: true,
+      platform,
+    });
+    await runServe(options.port, 'demo', options.devicePreset, undefined, {
+      kind: 'rn',
+      projectDir: resolvedDir,
+      rnProject,
+      hmr: options.hmr,
+    });
+    return;
+  } catch (err) {
+    if (!(err instanceof ProjectResolutionError)) {
+      console.error(
+        `Error: Failed to resolve React Native / Expo project at "${resolvedDir}": ${err instanceof Error ? err.message : String(err)}`
+      );
+      process.exit(1);
+    }
+    rnErr = err;
+  }
+
+  let swiftScan: ScannedSwiftUIProject | null = null;
+  let swiftErr: unknown = null;
+  try {
+    swiftScan = scanSwiftUIProject(resolvedDir);
+  } catch (err) {
+    if (!(err instanceof SwiftProjectNotFoundError)) {
+      console.error(
+        `Error: Failed to scan SwiftUI project at "${resolvedDir}": ${err instanceof Error ? err.message : String(err)}`
+      );
+      process.exit(1);
+    }
+    swiftErr = err;
+  }
+
+  if (swiftScan) {
+    let swiftBuild: SwiftWasmBuildResult;
+    try {
+      swiftBuild = buildSwiftWasmProject(resolvedDir, {
+        workspaceRoot: REPO_ROOT,
+      });
+    } catch (err) {
+      if (err instanceof SwiftWasmBuildError) {
+        console.error(`Error: SwiftWasm compilation failed for "${resolvedDir}": ${err.message}`);
+        if (err.stderr) console.error(err.stderr);
+        process.exit(err.exitCode || 1);
+      }
+      console.error(
+        `Error: SwiftWasm build failed for "${resolvedDir}": ${err instanceof Error ? err.message : String(err)}`
+      );
+      process.exit(1);
+    }
+
+    await runServe(options.port, 'demo', options.devicePreset, undefined, {
+      kind: 'swiftui',
+      projectDir: resolvedDir,
+      swiftScan,
+      swiftBuild,
+      hmr: options.hmr,
+    });
+    return;
+  }
+
+  const rnDetail = rnErr instanceof Error ? rnErr.message : String(rnErr ?? 'not detected');
+  const swiftDetail = swiftErr instanceof Error ? swiftErr.message : String(swiftErr ?? 'not detected');
+  console.error(
+    `Error: "${resolvedDir}" is neither a recognized React Native / Expo project nor a SwiftUI project.\n` +
+      `  - React Native / Expo check: ${rnDetail}\n` +
+      `  - SwiftUI check: ${swiftDetail}\n` +
+      `${RUN_USAGE}`
+  );
+  process.exit(1);
 }
 
 function runBuildSwiftWasm(projectDir: string, outWasmPath: string, forceRebuild = false) {
@@ -686,7 +914,8 @@ async function runServe(
   port: number,
   initialTarget: TargetPlatform = 'demo',
   initialDevice: DevicePreset = resolveDevicePreset('iphone-17-pro'),
-  watchDir?: string
+  watchDir?: string,
+  runContext?: RunProjectContext
 ) {
   const splitSdkPack = buildSplitSdkPack({ repoRoot: REPO_ROOT });
   let activeDevice: DevicePreset = initialDevice;
@@ -696,7 +925,51 @@ async function runServe(
   let loop = session.loop;
   let recorder = session.recorder;
   let hmrWatcher: HmrWatcher | null = null;
-  if (watchDir) {
+
+  const rnAssetRouteMap = new Map<string, { absolutePath: string; mimeType: string }>();
+  const swiftImageMap = new Map<string, string>();
+  const swiftJsonMap = new Map<string, string>();
+  let activeSwiftWasmPath: string | null = null;
+  let swiftWatcher: fs.FSWatcher | null = null;
+  let swiftDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let swiftReloadVersion = 0;
+
+  function refreshSwiftAssetMaps(scan: ScannedSwiftUIProject, build: SwiftWasmBuildResult) {
+    activeSwiftWasmPath = build.wasmPath;
+    swiftImageMap.clear();
+    for (const img of scan.assetImagesets) {
+      swiftImageMap.set(img.name, img.resolvedPath);
+      swiftImageMap.set(img.name.toLowerCase(), img.resolvedPath);
+    }
+    swiftJsonMap.clear();
+    for (const res of scan.jsonResources) {
+      swiftJsonMap.set(res.name, res.path);
+    }
+    for (const [name, absPath] of Object.entries(build.resourceFiles)) {
+      if (!swiftJsonMap.has(name)) {
+        swiftJsonMap.set(name, absPath);
+      }
+    }
+  }
+
+  if (runContext?.kind === 'rn') {
+    for (const asset of runContext.rnProject.assets) {
+      rnAssetRouteMap.set(asset.httpRoute, {
+        absolutePath: asset.absolutePath,
+        mimeType: asset.mimeType,
+      });
+    }
+    hmrWatcher = new HmrWatcher({
+      projectDir: runContext.projectDir,
+      width: activeDevice.width,
+      height: activeDevice.height,
+      platform: activeDevice.platform === 'android' ? 'android' : 'ios',
+      watch: runContext.hmr,
+    });
+    await hmrWatcher.start();
+  } else if (runContext?.kind === 'swiftui') {
+    refreshSwiftAssetMaps(runContext.swiftScan, runContext.swiftBuild);
+  } else if (watchDir) {
     hmrWatcher = new HmrWatcher({ projectDir: watchDir });
     await hmrWatcher.start();
   }
@@ -814,8 +1087,59 @@ async function runServe(
         return createDeferredPackResponse(splitSdkPack, req.headers.get('range'));
       }
 
+      if (pathname === '/api/run-config' && req.method === 'GET') {
+        if (runContext?.kind === 'rn') {
+          return Response.json({
+            mode: 'run',
+            projectType: 'rn',
+            projectDir: runContext.projectDir,
+            appName: runContext.rnProject.name,
+            device: activeDevice.id,
+            hmr: runContext.hmr,
+            assetsPrefix: '/assets/project',
+          });
+        }
+        if (runContext?.kind === 'swiftui') {
+          return Response.json({
+            mode: 'run',
+            projectType: 'swiftui',
+            projectDir: runContext.projectDir,
+            appName: runContext.swiftBuild.appStructName || path.basename(runContext.projectDir),
+            device: activeDevice.id,
+            hmr: runContext.hmr,
+            wasmUrl: '/assets/swiftwasm/app.wasm',
+            jsonResources: Array.from(swiftJsonMap.keys()),
+            imageAssets: runContext.swiftScan.assetImagesets.map((a) => a.name),
+          });
+        }
+        return Response.json({
+          mode: 'serve',
+          target: activeTarget,
+          device: activeDevice.id,
+        });
+      }
+
       if (pathname === '/api/scene' && req.method === 'GET') {
         const rawTarget = searchParams.get('target');
+        if (!rawTarget && hmrWatcher) {
+          const pkt = hmrWatcher.getInitialKeyframePacket();
+          const roleSnap = roles.getSnapshot();
+          return Response.json({
+            target: runContext?.kind === 'rn' ? 'rn-project' : activeTarget,
+            appName: runContext?.kind === 'rn' ? runContext.rnProject.name : app.appName,
+            profile: activeDevice,
+            frameNumber: pkt.frameNumber,
+            displayTimestampMs: pkt.displayTimestampMs,
+            sceneHash: pkt.sceneHash,
+            scene: pkt.fullScene,
+            accessibilityTree: pkt.accessibilityTree,
+            streaming: {
+              controllerId: roleSnap.controllerId,
+              spectatorCount: roleSnap.spectators.length,
+              recordingCommits: recorder.getStats().commitCount,
+            },
+          });
+        }
         if (!rawTarget || rawTarget === activeTarget) {
           return Response.json(buildScenePayload());
         }
@@ -998,11 +1322,88 @@ async function runServe(
         return new Response('CanvasKit WASM not found', { status: 404 });
       }
 
+      if (
+        (pathname === '/assets/swiftwasm/app.wasm' ||
+          (pathname === '/openpeach_landmarks.wasm' && runContext?.kind === 'swiftui')) &&
+        (req.method === 'GET' || req.method === 'HEAD')
+      ) {
+        if (activeSwiftWasmPath && fs.existsSync(activeSwiftWasmPath)) {
+          return serveWasmResponse(req, activeSwiftWasmPath);
+        }
+        return new Response('Compiled SwiftWasm binary not found', { status: 404 });
+      }
+
+      if (pathname.startsWith('/assets/project/') && req.method === 'GET') {
+        if (runContext?.kind === 'rn') {
+          const mapped = rnAssetRouteMap.get(pathname);
+          if (mapped && fs.existsSync(mapped.absolutePath)) {
+            return new Response(Bun.file(mapped.absolutePath), {
+              headers: {
+                'Content-Type': mapped.mimeType,
+                'Cache-Control': 'no-cache',
+              },
+            });
+          }
+          const rawRel = pathname.slice('/assets/project/'.length);
+          let decodedRel = rawRel;
+          try {
+            decodedRel = decodeURIComponent(rawRel);
+          } catch {
+            return new Response('Invalid asset path', { status: 400 });
+          }
+          const absAsset = path.resolve(runContext.projectDir, decodedRel);
+          const rootPrefix = runContext.projectDir.endsWith(path.sep)
+            ? runContext.projectDir
+            : `${runContext.projectDir}${path.sep}`;
+          if (absAsset.startsWith(rootPrefix) && fs.existsSync(absAsset) && fs.statSync(absAsset).isFile()) {
+            return new Response(Bun.file(absAsset), {
+              headers: {
+                'Content-Type': getMimeTypeForAsset(absAsset),
+                'Cache-Control': 'no-cache',
+              },
+            });
+          }
+          return new Response(`Project asset not found: ${pathname}`, { status: 404 });
+        }
+
+        if (runContext?.kind === 'swiftui') {
+          if (pathname.startsWith('/assets/project/images/')) {
+            const rawFile = path.basename(pathname);
+            const baseName = rawFile.replace(/\.(jpg|jpeg|png|webp|svg)$/i, '');
+            const found = swiftImageMap.get(baseName) ?? swiftImageMap.get(baseName.toLowerCase());
+            if (found && fs.existsSync(found)) {
+              return new Response(Bun.file(found), {
+                headers: {
+                  'Content-Type': getMimeTypeForAsset(found),
+                  'Cache-Control': 'public, max-age=86400',
+                },
+              });
+            }
+          } else if (pathname.startsWith('/assets/project/resources/')) {
+            const rawFile = path.basename(pathname);
+            const found = swiftJsonMap.get(rawFile);
+            if (found && fs.existsSync(found)) {
+              return new Response(Bun.file(found), {
+                headers: {
+                  'Content-Type': 'application/json; charset=utf-8',
+                  'Cache-Control': 'no-cache',
+                },
+              });
+            }
+          }
+          return new Response(`SwiftUI project asset not found: ${pathname}`, { status: 404 });
+        }
+      }
+
       if (pathname === '/assets/landmarks/landmarkData.json' && req.method === 'GET') {
-        const dataPath = path.join(
-          REPO_ROOT,
-          'external-apps/SwiftUI-Landmarks/Landmarks/Resources/landmarkData.json'
-        );
+        const dynamicJsonPath = swiftJsonMap.get('landmarkData.json');
+        const dataPath =
+          dynamicJsonPath && fs.existsSync(dynamicJsonPath)
+            ? dynamicJsonPath
+            : path.join(
+                REPO_ROOT,
+                'external-apps/SwiftUI-Landmarks/Landmarks/Resources/landmarkData.json'
+              );
         if (fs.existsSync(dataPath)) {
           return new Response(Bun.file(dataPath), {
             headers: {
@@ -1017,6 +1418,15 @@ async function runServe(
       if (pathname.startsWith('/assets/landmarks/images/') && req.method === 'GET') {
         const rawFile = path.basename(pathname);
         const baseName = rawFile.replace(/\.(jpg|jpeg|png)$/i, '');
+        const dynamicImage = swiftImageMap.get(baseName) ?? swiftImageMap.get(baseName.toLowerCase());
+        if (dynamicImage && fs.existsSync(dynamicImage)) {
+          return new Response(Bun.file(dynamicImage), {
+            headers: {
+              'Content-Type': getMimeTypeForAsset(dynamicImage),
+              'Cache-Control': 'public, max-age=86400',
+            },
+          });
+        }
         const imagesetDir = path.join(
           REPO_ROOT,
           'external-apps/SwiftUI-Landmarks/Landmarks/Assets.xcassets',
@@ -1139,11 +1549,23 @@ async function runServe(
 
         const roleMsg = roles.connect(clientId);
         ws.send(JSON.stringify(roleMsg));
+        const announcedTarget =
+          runContext?.kind === 'rn'
+            ? 'rn-project'
+            : runContext?.kind === 'swiftui'
+              ? 'landmarks-wasm'
+              : activeTarget;
+        const announcedAppName =
+          runContext?.kind === 'rn'
+            ? runContext.rnProject.name
+            : runContext?.kind === 'swiftui'
+              ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
+              : app.appName;
         ws.send(
           JSON.stringify({
             type: 'target_changed',
-            target: activeTarget,
-            appName: app.appName,
+            target: announcedTarget,
+            appName: announcedAppName,
           })
         );
 
@@ -1308,16 +1730,85 @@ async function runServe(
     hmrWatcher.onMessage((msg) => {
       server.publish(SCENE_TOPIC, JSON.stringify(msg));
     });
-    const shutdownHmr = async () => {
-      await hmrWatcher?.stop();
-      server.stop(true);
-      process.exit(0);
-    };
-    process.once('SIGINT', () => void shutdownHmr());
-    process.once('SIGTERM', () => void shutdownHmr());
   }
 
-  console.log(
-    `OpenPeach Streaming Host listening on 127.0.0.1:${server.port} (target=${activeTarget}${watchDir ? `, watch=${path.resolve(watchDir)}` : ''})`
-  );
+  if (runContext?.kind === 'swiftui' && runContext.hmr) {
+    const ignoredSwiftSegments = new Set(['.git', '.build', '.swiftpm', 'DerivedData', 'build']);
+    swiftWatcher = fs.watch(runContext.projectDir, { recursive: true }, (_evt, rawFilename) => {
+      if (!rawFilename) return;
+      const rel = String(rawFilename).split(path.sep).join('/');
+      const segments = rel.split('/');
+      if (segments.some((s) => ignoredSwiftSegments.has(s))) return;
+      if (!/\.(swift|json)$/i.test(rel)) return;
+      if (swiftDebounceTimer) clearTimeout(swiftDebounceTimer);
+      swiftDebounceTimer = setTimeout(() => {
+        swiftDebounceTimer = null;
+        try {
+          const rebuilt = buildSwiftWasmProject(runContext.projectDir, {
+            workspaceRoot: REPO_ROOT,
+          });
+          refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
+          swiftReloadVersion += 1;
+          server.publish(
+            SCENE_TOPIC,
+            JSON.stringify({
+              type: 'swiftwasm_reload',
+              version: swiftReloadVersion,
+              wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
+              changedFile: rel,
+            })
+          );
+        } catch (err) {
+          server.publish(
+            SCENE_TOPIC,
+            JSON.stringify({
+              type: 'hmr_error',
+              version: ++swiftReloadVersion,
+              changedFile: rel,
+              phase: 'bundle',
+              error: err instanceof Error ? err.message : String(err),
+              rebuildMs: 0,
+              timestampMs: Date.now(),
+            })
+          );
+        }
+      }, 250);
+    });
+  }
+
+  const shutdownServer = async () => {
+    if (swiftDebounceTimer) {
+      clearTimeout(swiftDebounceTimer);
+      swiftDebounceTimer = null;
+    }
+    if (swiftWatcher) {
+      try {
+        swiftWatcher.close();
+      } catch {
+        // ignore
+      }
+      swiftWatcher = null;
+    }
+    if (hmrWatcher) {
+      await hmrWatcher.stop();
+    }
+    server.stop(true);
+    process.exit(0);
+  };
+  process.once('SIGINT', () => void shutdownServer());
+  process.once('SIGTERM', () => void shutdownServer());
+
+  if (runContext) {
+    const appLabel =
+      runContext.kind === 'rn'
+        ? runContext.rnProject.name
+        : runContext.swiftBuild.appStructName || path.basename(runContext.projectDir);
+    console.log(
+      `OpenPeach Run listening on http://127.0.0.1:${server.port} (project=${runContext.kind}, app=${appLabel}, device=${activeDevice.id}, hmr=${runContext.hmr ? 'on' : 'off'}, dir=${runContext.projectDir})`
+    );
+  } else {
+    console.log(
+      `OpenPeach Streaming Host listening on 127.0.0.1:${server.port} (target=${activeTarget}${watchDir ? `, watch=${path.resolve(watchDir)}` : ''})`
+    );
+  }
 }
