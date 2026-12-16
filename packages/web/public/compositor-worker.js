@@ -1101,6 +1101,45 @@ self.onmessage = async (event) => {
     return;
   }
 
+  if (msg.type === 'resize') {
+    if (typeof msg.width === 'number' && msg.width > 0) logicalWidth = msg.width;
+    if (typeof msg.height === 'number' && msg.height > 0) logicalHeight = msg.height;
+    if (typeof msg.dpr === 'number' && msg.dpr > 0) dpr = msg.dpr;
+    if (canvas) {
+      canvas.width = Math.round(logicalWidth * dpr);
+      canvas.height = Math.round(logicalHeight * dpr);
+      if (skiaLoaded && CanvasKit) {
+        try {
+          if (skiaSurface && typeof skiaSurface.delete === 'function') {
+            skiaSurface.delete();
+          }
+        } catch {
+          // Ignore prior surface disposal error
+        }
+        skiaSurface = null;
+        if (typeof CanvasKit.MakeWebGLCanvasSurface === 'function') {
+          try {
+            skiaSurface = CanvasKit.MakeWebGLCanvasSurface(canvas);
+          } catch {
+            skiaSurface = null;
+          }
+        }
+        if (!skiaSurface && typeof CanvasKit.MakeSWCanvasSurface === 'function') {
+          try {
+            skiaSurface = CanvasKit.MakeSWCanvasSurface(canvas);
+          } catch {
+            skiaSurface = null;
+          }
+        }
+      } else if (typeof OffscreenCanvas !== 'undefined' && backdropCanvas) {
+        backdropCanvas = new OffscreenCanvas(canvas.width, canvas.height);
+        backdropCtx = backdropCanvas.getContext('2d');
+      }
+    }
+    if (currentScene) renderFrame(msg.frameNumber || 0);
+    return;
+  }
+
   if (msg.type === 'render') {
     currentScene = msg.scene;
     currentDamageRects = Array.isArray(msg.damageRects) ? msg.damageRects : [];

@@ -41,12 +41,18 @@ import {
   type TextLineMetric,
   type TextMetrics,
 } from './scene.ts';
+import {
+  resolveDevicePreset,
+  type DevicePreset,
+  type DevicePresetId,
+} from './device-presets.ts';
 
 export interface SkiaTextMetrics extends TextMetrics {
   lineMetrics: TextLineMetric[];
 }
 
 export interface SkiaRenderOptions {
+  device?: DevicePresetId | DevicePreset;
   width?: number;
   height?: number;
   scale?: number;
@@ -1539,13 +1545,16 @@ export async function renderSceneWithSkia(
   const ck = await getCanvasKit();
   const { fontProvider, fontLoaded } = initFontProvider(ck);
 
+  const preset = options.device !== undefined ? resolveDevicePreset(options.device) : null;
   const logicalWidth =
     options.width ??
+    preset?.width ??
     (root.modelRect && root.modelRect.width > 0 ? root.modelRect.width : 402);
   const logicalHeight =
     options.height ??
+    preset?.height ??
     (root.modelRect && root.modelRect.height > 0 ? root.modelRect.height : 874);
-  const scale = options.scale ?? 3;
+  const scale = options.scale ?? preset?.scale ?? 3;
 
   const pixelWidth = Math.max(1, Math.round(logicalWidth * scale));
   const pixelHeight = Math.max(1, Math.round(logicalHeight * scale));

@@ -71,9 +71,35 @@ export type {
 } from './focus-manager.ts';
 
 export {
+  DEVICE_PRESETS,
+  DEFAULT_DEVICE_PRESET_ID,
+  VALID_DEVICE_PRESET_IDS,
+  UnknownDevicePresetError,
+  isDevicePresetId,
+  resolveDevicePreset,
+  listDevicePresets,
+} from './device-presets.ts';
+export type {
+  DevicePresetId,
+  DeviceOS,
+  DeviceFormFactor,
+  SafeAreaInsets,
+  DeviceCutoutSpec,
+  DeviceHomeIndicatorSpec,
+  DeviceSplitViewSpec,
+  DevicePreset,
+} from './device-presets.ts';
+
+export {
   SF_SYMBOLS,
   resolveSFSymbolPath,
   buildIOSStatusBar,
+  buildDynamicIsland,
+  buildIPadOSStatusBar,
+  buildPixelStatusBar,
+  buildHomeIndicator,
+  buildDeviceStatusBar,
+  buildDeviceChromeOverlay,
   IOS_TAB_BAR_HEIGHT,
   buildIOSTabBar,
   buildIOSBackdrop,
@@ -82,6 +108,7 @@ export {
 } from './ios-chrome.ts';
 export type {
   IOSStatusBarOptions,
+  DeviceChromeOptions,
   IOSTabBarItem,
   IOSTabBarOptions,
   IOSBackdropOptions,
