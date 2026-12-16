@@ -242,6 +242,7 @@ export type { QATraceEntry, Point } from './qa.ts';
 export {
   compileAndRunLandmarksApp,
   resolveLandmarkAssetPath,
+  createXcassetsImageResolver,
   buildLandmarksSceneNode,
   renderLandmarksAppWithSkia,
 } from './landmarks-runner.ts';

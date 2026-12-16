@@ -368,7 +368,7 @@ function resolveDimension(val: number | string | undefined, available: number): 
     const trimmed = val.trim();
     if (trimmed.endsWith('%')) {
       const pct = parseFloat(trimmed.slice(0, -1));
-      if (Number.isFinite(pct)) return (available * pct) / 100;
+      if (Number.isFinite(pct)) return Math.round(((available * pct) / 100) * 3) / 3;
     }
     const parsed = parseFloat(trimmed);
     if (Number.isFinite(parsed)) return parsed;
@@ -452,8 +452,15 @@ export function computeLayout(
 
   if (node.type === 'Text' || node.type === 'TextInput') {
     const innerMax = Math.max(0, width - padLeft - padRight);
-    const displayText =
-      node.text && node.text.length > 0 ? node.text : (node.placeholder ?? '');
+    const preferPlaceholder =
+      node.type === 'TextInput' &&
+      Boolean((style as Record<string, unknown>).__preferPlaceholder) &&
+      Boolean(node.placeholder);
+    const displayText = preferPlaceholder
+      ? (node.placeholder ?? '')
+      : node.text && node.text.length > 0
+        ? node.text
+        : (node.placeholder ?? '');
     const metrics = measureText(displayText, style, innerMax);
     if (style.width == null && style.alignSelf !== 'stretch' && style.flex == null) {
       width = Math.min(available.width, metrics.width + padLeft + padRight);

@@ -193,6 +193,7 @@ function computeToolchainHash(
     'swift/OpenPeachSwiftUI/CoreLocation/CoreLocation.swift',
     'swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift',
     'swift/OpenPeachSwiftUI/MapKit/MapKit.swift',
+    'swift/OpenPeachSwiftUI/LocalAuthentication/LocalAuthentication.swift',
     'swift/OpenPeachSwiftUI/MacroPlugin/main.swift',
   ];
 
@@ -330,9 +331,15 @@ let package = Package(
             name: "MapKit",
             dependencies: ["CoreLocation", "SwiftUI"]
         ),
+        .target(
+            name: "LocalAuthentication"
+        ),
         .executableTarget(
             name: "${TARGET_NAME}",
-            dependencies: ["CoreLocation", "SwiftUI", "MapKit"],
+            dependencies: ["CoreLocation", "SwiftUI", "MapKit", "LocalAuthentication"],
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+            ],
             linkerSettings: [
                 .unsafeFlags(
                     [
@@ -527,7 +534,14 @@ function syncAppSources(cacheDir: string, scan: ScannedSwiftUIProject): void {
     expectedFiles.add(destPath);
 
     const raw = fs.readFileSync(absSrc, 'utf8');
-    const transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
+    let transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
+    // WASI FoundationEssentials marks Data.WritingOptions.atomic as unavailable; strip it in ephemeral copies only.
+    if (transformed.includes('.atomic')) {
+      transformed = transformed
+        .replace(/\[\s*\.atomic\s*,\s*/g, '[')
+        .replace(/,\s*\.atomic\s*\]/g, ']')
+        .replace(/\[\s*\.atomic\s*\]/g, '[]');
+    }
     writeFileIfChanged(destPath, transformed);
   }
 
@@ -684,6 +698,10 @@ export function buildSwiftWasmProject(
   ensureSymlink(
     path.join(cacheDir, 'Sources/MapKit/MapKit.swift'),
     path.join(sdkBase, 'MapKit/MapKit.swift')
+  );
+  ensureSymlink(
+    path.join(cacheDir, 'Sources/LocalAuthentication/LocalAuthentication.swift'),
+    path.join(sdkBase, 'LocalAuthentication/LocalAuthentication.swift')
   );
 
   // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift

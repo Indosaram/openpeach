@@ -35,3 +35,7 @@ export function nativeStepSpring(
     settled,
   };
 }
+
+export function rasterizeTextWithCoreText(): null {
+  return null;
+}

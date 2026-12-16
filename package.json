@@ -15,6 +15,7 @@
     "build:wasm": "cargo build --manifest-path native/wasm-engine/Cargo.toml --target wasm32-unknown-unknown --release && cp native/wasm-engine/target/wasm32-unknown-unknown/release/openpeach_engine.wasm packages/web/public/openpeach_engine.wasm",
     "serve": "bun packages/cli/src/cli.ts serve",
     "test": "bun test",
+    "bench:ci": "bun test packages/qa/test/c4-ten-app-benchmark.test.ts",
     "qa": "bun packages/cli/src/cli.ts test",
     "inspect": "bun packages/cli/src/cli.ts inspect",
     "test:swift": "swift test --package-path swift/OpenPeachKit && swift test --package-path swift/OpenPeachUI",
