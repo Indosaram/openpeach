@@ -134,7 +134,16 @@ export interface SceneNodeInput {
   glassEffect?: GlassEffectDescriptor;
   onPress?: (event?: PressEvent) => void;
   onChangeText?: (value: string) => void;
+  onSubmitEditing?: (value: string) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
   onScroll?: (deltaY: number) => void;
+  editable?: boolean;
+  focused?: boolean;
+  selectionStart?: number;
+  selectionEnd?: number;
+  caretVisible?: boolean;
+  composingText?: string;
   children?: SceneNodeInput[];
   [key: string]: unknown;
 }
@@ -177,7 +186,8 @@ export type DamageReason =
   | 'transform'
   | 'text'
   | 'glass'
-  | 'style';
+  | 'style'
+  | 'focus';
 
 export interface DamageRect extends Rect {
   nodeKey: string;
@@ -190,6 +200,7 @@ export interface AccessibilityNode {
   role: string;
   label: string | null;
   value?: string;
+  focused?: boolean;
   bounds: Rect;
   glassEffect?: GlassEffectDescriptor;
   children: AccessibilityNode[];
@@ -789,6 +800,17 @@ export function computeDamageRects(
       continue;
     }
 
+    if (
+      Boolean(prevNode.focused) !== Boolean(nextNode.focused) ||
+      (prevNode.selectionStart ?? null) !== (nextNode.selectionStart ?? null) ||
+      (prevNode.selectionEnd ?? null) !== (nextNode.selectionEnd ?? null) ||
+      Boolean(prevNode.caretVisible) !== Boolean(nextNode.caretVisible) ||
+      (prevNode.composingText ?? '') !== (nextNode.composingText ?? '')
+    ) {
+      damage.push({ ...nextVis, nodeKey: key, reason: 'focus' });
+      continue;
+    }
+
     if (!glassEffectsEqual(prevNode.glassEffect, nextNode.glassEffect)) {
       damage.push({ ...nextVis, nodeKey: key, reason: 'glass' });
       continue;
@@ -880,6 +902,7 @@ export function buildAccessibilityTree(node: LayoutNode | null): AccessibilityNo
     role: node.accessibilityRole ?? inferRole(node.type),
     label: node.accessibilityLabel ?? node.text ?? node.placeholder ?? null,
     value: node.type === 'TextInput' ? (node.text ?? '') : undefined,
+    ...(node.focused ? { focused: true } : {}),
     bounds: {
       x: Math.round(vis.x),
       y: Math.round(vis.y),

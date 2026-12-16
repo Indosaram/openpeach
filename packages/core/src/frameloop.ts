@@ -11,6 +11,12 @@
 
 import { nativeHash, nativeStepSpring, type SpringState } from './ffi.ts';
 import {
+  FocusManager,
+  findNodeByFocusKey,
+  findNodeKeyInTree,
+  isFocusableNode,
+} from './focus-manager.ts';
+import {
   computeDamageRects,
   computeLayout,
   hitTest,
@@ -36,14 +42,42 @@ export const DEVICE_PROFILES: Record<string, DeviceProfile> = {
 export type InputEvent =
   | { type: 'tap'; x: number; y: number; timestampMs?: number }
   | { type: 'text'; testID?: string; value: string; timestampMs?: number }
+  | {
+      type: 'key';
+      key: string;
+      shiftKey?: boolean;
+      ctrlKey?: boolean;
+      metaKey?: boolean;
+      altKey?: boolean;
+      timestampMs?: number;
+    }
+  | { type: 'compositionupdate'; value: string; timestampMs?: number }
+  | { type: 'compositionend'; value: string; timestampMs?: number }
+  | { type: 'selection'; selectionStart: number; selectionEnd?: number; timestampMs?: number }
+  | { type: 'blur'; timestampMs?: number }
   | { type: 'scroll'; testID?: string; x?: number; y?: number; deltaY: number; timestampMs?: number };
 
 interface QueuedInputEvent {
-  type: 'tap' | 'text' | 'scroll';
+  type:
+    | 'tap'
+    | 'text'
+    | 'key'
+    | 'compositionupdate'
+    | 'compositionend'
+    | 'selection'
+    | 'blur'
+    | 'scroll';
   x?: number;
   y?: number;
   testID?: string;
   value?: string;
+  key?: string;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  selectionStart?: number;
+  selectionEnd?: number;
   deltaY?: number;
   timestampMs: number;
 }
@@ -81,7 +115,16 @@ export class FrameLoop {
   springs: Map<string, SpringState> = new Map();
   scene: LayoutNode | null = null;
   lastDamageRects: DamageRect[] = [];
-  focusedTestId: string | null = null;
+  focusManager: FocusManager = new FocusManager();
+
+  get focusedTestId(): string | null {
+    return this.focusManager.focusedTestID;
+  }
+
+  set focusedTestId(value: string | null) {
+    this.focusManager.focusedTestID = value;
+    this.focusManager.focusedNodeKey = value ? `id:${value}` : null;
+  }
 
   constructor({ renderRoot, profile = 'iphone-17-pro', deterministic = true }: FrameLoopOptions) {
     this.renderRoot = renderRoot;
@@ -133,6 +176,10 @@ export class FrameLoop {
     const dtSec = dtMs > 0 ? dtMs / 1000 : 1 / this.profile.fps;
     this._applyPresentationSprings(laidOut, dtSec, 'root');
 
+    // 3b. Update caret blink and synchronize focus/selection state onto the laid-out scene
+    this.focusManager.updateBlink(this.displayTimestampMs);
+    this.focusManager.syncNodeFocusProps(laidOut);
+
     // 4. Compute damage rects between previous and current frame
     const damageRects = computeDamageRects(prevScene, laidOut);
 
@@ -152,21 +199,75 @@ export class FrameLoop {
   private _dispatchInput(evt: QueuedInputEvent): void {
     if (!this.scene) return;
 
+    const currentFocusedNode = findNodeByFocusKey(
+      this.scene,
+      this.focusManager.focusedNodeKey
+    );
+
     if (evt.type === 'tap' && evt.x != null && evt.y != null) {
       const target = hitTest(this.scene, evt.x, evt.y, true);
-      if (target) {
-        if (target.type === 'TextInput') {
-          this.focusedTestId = target.testID ?? null;
-        }
-        if (typeof target.onPress === 'function') {
-          target.onPress({ x: evt.x, y: evt.y, frameNumber: this.frameNumber });
-        }
+      if (target && isFocusableNode(target)) {
+        const nodeKey = findNodeKeyInTree(this.scene, target) ?? undefined;
+        this.focusManager.focus(target, nodeKey, this.displayTimestampMs, currentFocusedNode);
+      } else {
+        this.focusManager.blur(currentFocusedNode);
       }
+      if (target && typeof target.onPress === 'function') {
+        target.onPress({ x: evt.x, y: evt.y, frameNumber: this.frameNumber });
+      }
+    } else if (evt.type === 'key') {
+      this.focusManager.handleKeyDown(
+        currentFocusedNode,
+        {
+          key: evt.key ?? '',
+          shiftKey: evt.shiftKey,
+          ctrlKey: evt.ctrlKey,
+          metaKey: evt.metaKey,
+          altKey: evt.altKey,
+        },
+        this.displayTimestampMs
+      );
+    } else if (evt.type === 'compositionupdate') {
+      this.focusManager.handleCompositionUpdate(
+        currentFocusedNode,
+        evt.value,
+        this.displayTimestampMs
+      );
+    } else if (evt.type === 'compositionend') {
+      this.focusManager.handleCompositionEnd(
+        currentFocusedNode,
+        evt.value,
+        this.displayTimestampMs
+      );
+    } else if (evt.type === 'selection') {
+      if (currentFocusedNode && isFocusableNode(currentFocusedNode)) {
+        const textLen =
+          typeof currentFocusedNode.text === 'string' ? currentFocusedNode.text.length : 0;
+        this.focusManager.setSelection(
+          evt.selectionStart ?? 0,
+          evt.selectionEnd ?? evt.selectionStart ?? 0,
+          textLen
+        );
+        this.focusManager.caretVisible = true;
+        this.focusManager.lastCaretResetMs = this.displayTimestampMs;
+      }
+    } else if (evt.type === 'blur') {
+      this.focusManager.blur(currentFocusedNode);
     } else if (evt.type === 'text') {
       const targetId = evt.testID ?? this.focusedTestId;
       const target = this._findNode(this.scene, (n) => n.testID === targetId);
       if (target && typeof target.onChangeText === 'function') {
-        target.onChangeText(evt.value ?? '');
+        const nextVal = typeof evt.value === 'string' ? evt.value : '';
+        target.text = nextVal;
+        target.onChangeText(nextVal);
+        if (
+          this.focusManager.focusedNodeKey &&
+          findNodeKeyInTree(this.scene, target) === this.focusManager.focusedNodeKey
+        ) {
+          this.focusManager.setSelection(nextVal.length, nextVal.length, nextVal.length);
+          this.focusManager.caretVisible = true;
+          this.focusManager.lastCaretResetMs = this.displayTimestampMs;
+        }
       }
     } else if (evt.type === 'scroll') {
       const target = evt.testID
@@ -238,6 +339,15 @@ export class FrameLoop {
       t: node.type,
       id: node.testID ?? null,
       txt: node.text ?? null,
+      ...(node.focused
+        ? {
+            f: true,
+            ss: node.selectionStart ?? 0,
+            se: node.selectionEnd ?? 0,
+            cv: Boolean(node.caretVisible),
+            ct: node.composingText ?? '',
+          }
+        : {}),
       r: node.presentationRect,
       tr: node.presentationTransform,
       g: node.glassEffect ?? null,
