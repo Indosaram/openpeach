@@ -16,6 +16,7 @@ import {
   computeLayout,
   type SceneNode,
 } from '../../core/src/scene.ts';
+import { FocusManager } from '../../core/src/focus-manager.ts';
 import { buildIOSStatusBar, SF_SYMBOLS } from '../../core/src/ios-chrome.ts';
 import {
   lowerSwiftUIScene,
@@ -910,9 +911,178 @@ export async function createBrowserStickerSmashRuntime(options?: {
   };
 }
 
+export type BrowserKeyboardEvent =
+  | {
+      type: 'key';
+      key: string;
+      shiftKey?: boolean;
+      ctrlKey?: boolean;
+      metaKey?: boolean;
+      altKey?: boolean;
+    }
+  | { type: 'compositionupdate'; value: string }
+  | { type: 'compositionend'; value: string }
+  | { type: 'blur' };
+
+export interface BrowserKeyboardBridge {
+  syncFocus: (scene: any) => boolean;
+  focus: () => void;
+  blur: () => void;
+  isComposing: () => boolean;
+  destroy: () => void;
+}
+
+function findFocusedTextInput(node: any): any | null {
+  if (!node || typeof node !== 'object') return null;
+  if (node.type === 'TextInput' && node.focused) return node;
+  if (Array.isArray(node.children)) {
+    for (const ch of node.children) {
+      const found = findFocusedTextInput(ch);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * Bridges a hidden browser `<input>` element to OpenPeach keyboard & IME events
+ * (`keydown`, `input`, `compositionstart`, `compositionupdate`, `compositionend`,
+ * `Backspace`, `Delete`, `Enter`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `Escape`,
+ * and blur on outside tap).
+ */
+export function createBrowserKeyboardBridge(options: {
+  inputElement: HTMLInputElement;
+  onEvent: (event: BrowserKeyboardEvent) => void;
+}): BrowserKeyboardBridge {
+  const { inputElement, onEvent } = options;
+  let composing = false;
+  let lastCommittedComposition = '';
+  let lastCommittedAt = 0;
+
+  const SPECIAL_KEYS = new Set([
+    'Backspace',
+    'Delete',
+    'Enter',
+    'Escape',
+    'ArrowLeft',
+    'ArrowRight',
+    'Home',
+    'End',
+  ]);
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (composing || e.isComposing || e.keyCode === 229) {
+      return;
+    }
+    if (SPECIAL_KEYS.has(e.key)) {
+      e.preventDefault();
+      onEvent({
+        type: 'key',
+        key: e.key,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+      });
+      if (e.key === 'Escape') {
+        inputElement.blur();
+      }
+      inputElement.value = '';
+    }
+  };
+
+  const onCompositionStart = () => {
+    composing = true;
+  };
+
+  const onCompositionUpdate = (e: CompositionEvent) => {
+    composing = true;
+    onEvent({ type: 'compositionupdate', value: typeof e.data === 'string' ? e.data : '' });
+  };
+
+  const onCompositionEnd = (e: CompositionEvent) => {
+    composing = false;
+    const data = typeof e.data === 'string' ? e.data : inputElement.value;
+    lastCommittedComposition = data;
+    lastCommittedAt = Date.now();
+    inputElement.value = '';
+    if (data.length > 0) {
+      onEvent({ type: 'compositionend', value: data });
+    } else {
+      onEvent({ type: 'compositionupdate', value: '' });
+    }
+  };
+
+  const onInput = (e: Event) => {
+    const ie = e as InputEvent;
+    if (composing || ie.isComposing) {
+      return;
+    }
+    const text = inputElement.value;
+    inputElement.value = '';
+    if (!text) return;
+
+    // Avoid double-committing if browser fires `input` immediately after `compositionend`
+    if (text === lastCommittedComposition && Date.now() - lastCommittedAt < 50) {
+      lastCommittedComposition = '';
+      return;
+    }
+
+    if (text.length === 1) {
+      onEvent({ type: 'key', key: text });
+    } else {
+      onEvent({ type: 'compositionend', value: text });
+    }
+  };
+
+  inputElement.addEventListener('keydown', onKeyDown);
+  inputElement.addEventListener('compositionstart', onCompositionStart);
+  inputElement.addEventListener('compositionupdate', onCompositionUpdate);
+  inputElement.addEventListener('compositionend', onCompositionEnd);
+  inputElement.addEventListener('input', onInput);
+
+  return {
+    syncFocus(scene: any): boolean {
+      const focused = findFocusedTextInput(scene);
+      if (focused) {
+        if (document.activeElement !== inputElement) {
+          inputElement.focus({ preventScroll: true });
+        }
+        return true;
+      }
+      if (document.activeElement === inputElement) {
+        inputElement.blur();
+      }
+      return false;
+    },
+    focus() {
+      inputElement.focus({ preventScroll: true });
+    },
+    blur() {
+      composing = false;
+      inputElement.value = '';
+      if (document.activeElement === inputElement) {
+        inputElement.blur();
+      }
+    },
+    isComposing() {
+      return composing;
+    },
+    destroy() {
+      inputElement.removeEventListener('keydown', onKeyDown);
+      inputElement.removeEventListener('compositionstart', onCompositionStart);
+      inputElement.removeEventListener('compositionupdate', onCompositionUpdate);
+      inputElement.removeEventListener('compositionend', onCompositionEnd);
+      inputElement.removeEventListener('input', onInput);
+    },
+  };
+}
+
 // Expose globally for `packages/web/public/index.html`
 if (typeof window !== 'undefined') {
   (window as any).OpenPeachBrowserRuntime = {
+    FocusManager,
+    createBrowserKeyboardBridge,
     createBrowserLandmarksRuntime,
     createBrowserStickerSmashRuntime,
   };

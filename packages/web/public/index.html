@@ -115,6 +115,18 @@
       z-index: 2;
       pointer-events: none;
     }
+    .ime-bridge-input {
+      position: fixed;
+      left: -9999px;
+      top: 0;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+      border: 0;
+      padding: 0;
+      margin: 0;
+    }
     canvas {
       display: block;
       width: 393px;
@@ -252,6 +264,16 @@
     <div class="bezel">
       <div class="island"></div>
       <canvas id="sim-canvas" width="393" height="852"></canvas>
+      <input
+        id="openpeach-ime-input"
+        class="ime-bridge-input"
+        type="text"
+        aria-label="OpenPeach keyboard input"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+      />
     </div>
   </main>
 
@@ -560,6 +582,9 @@
           frameNumber: packet.frameNumber || 0,
         });
       }
+      if (keyboardBridge && currentScene) {
+        keyboardBridge.syncFocus(currentScene);
+      }
       document.getElementById('m-frame').textContent = `${packet.frameNumber} / ${packet.sceneHash || '-'}`;
       if (metaText) document.getElementById('m-playout').textContent = metaText;
       if (packet.accessibilityTree) {
@@ -643,6 +668,25 @@
       presentPacket({ isKeyframe: true, fullScene: data.scene, frameNumber: data.frameNumber, sceneHash: data.sceneHash, accessibilityTree: data.accessibilityTree, damageRects: [] }, 'http');
     }
 
+    // Hidden <input> IME/keyboard bridge wired via OpenPeachBrowserRuntime
+    const imeInputEl = document.getElementById('openpeach-ime-input');
+    const keyboardBridge =
+      imeInputEl &&
+      window.OpenPeachBrowserRuntime &&
+      typeof window.OpenPeachBrowserRuntime.createBrowserKeyboardBridge === 'function'
+        ? window.OpenPeachBrowserRuntime.createBrowserKeyboardBridge({
+            inputElement: imeInputEl,
+            onEvent: (evt) => {
+              if (browserRuntime && typeof browserRuntime.handleInput === 'function') {
+                const res = browserRuntime.handleInput(evt);
+                if (res) presentBrowserResult(res);
+                return;
+              }
+              sendInput(evt);
+            },
+          })
+        : null;
+
     // Pointer (tap) & Wheel (scroll) routing
     canvas.addEventListener('click', (e) => {
       const bounds = canvas.getBoundingClientRect();
@@ -651,9 +695,21 @@
       if (browserRuntime) {
         const res = browserRuntime.handleTap(x, y);
         if (res) presentBrowserResult(res);
+        else if (keyboardBridge) keyboardBridge.blur();
         return;
       }
       sendInput({ type: 'tap', x, y });
+    });
+
+    // Blur focused TextInput on outside tap (ignoring sidebar text controls)
+    document.addEventListener('pointerdown', (e) => {
+      if (!keyboardBridge) return;
+      if (e.target === canvas || e.target === imeInputEl) return;
+      if (e.target && e.target.closest && e.target.closest('.sidebar')) return;
+      keyboardBridge.blur();
+      if (!browserRuntime) {
+        sendInput({ type: 'blur' });
+      }
     });
 
     canvas.addEventListener('wheel', (e) => {

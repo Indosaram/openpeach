@@ -45,6 +45,7 @@ export {
   getCanvasKit,
   makeContinuousRoundedRectPath,
   measureTextWithSkia,
+  computeCaretXWithSkia,
   installSkiaTextMeasurer,
   renderSceneWithSkia,
   decodePngToRgba,
@@ -55,6 +56,19 @@ export type {
   SkiaRenderOptions,
   SkiaRenderResult,
 } from './skia-renderer.ts';
+
+export {
+  FocusManager,
+  getFocusNodeKey,
+  isFocusableNode,
+  findNodeKeyInTree,
+  findNodeByFocusKey,
+} from './focus-manager.ts';
+export type {
+  FocusState,
+  KeyInputPayload,
+  KeyHandleResult,
+} from './focus-manager.ts';
 
 export { SF_SYMBOLS, resolveSFSymbolPath, buildIOSStatusBar } from './ios-chrome.ts';
 export type { IOSStatusBarOptions } from './ios-chrome.ts';

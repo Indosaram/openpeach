@@ -437,6 +437,98 @@ export async function measureTextWithSkia(
   return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth);
 }
 
+function computeCaretXFromParagraph(
+  ck: CanvasKit,
+  provider: TypefaceFontProvider,
+  paragraph: Paragraph,
+  text: string,
+  selectionIndex: number,
+  style: NodeStyle,
+  layoutWidth: number
+): number {
+  if (!text || text.length === 0) return 0;
+  const clamped = Math.max(0, Math.min(text.length, Math.floor(selectionIndex)));
+  if (clamped <= 0) return 0;
+
+  try {
+    const rects = paragraph.getRectsForRange(
+      0,
+      clamped,
+      ck.RectHeightStyle.Max,
+      ck.RectWidthStyle.Tight
+    ) as Array<{ rect?: Float32Array | number[] } | Float32Array | number[]>;
+    if (Array.isArray(rects) && rects.length > 0) {
+      const last = rects[rects.length - 1]!;
+      const box =
+        last && typeof last === 'object' && 'rect' in last && last.rect
+          ? last.rect
+          : (last as Float32Array | number[]);
+      const right = typeof box?.[2] === 'number' ? box[2] : Number.NaN;
+      if (Number.isFinite(right) && right >= 0) {
+        return Math.round(right * 100) / 100;
+      }
+    }
+  } catch {
+    // Fall through to prefix paragraph measurement
+  }
+
+  // Fallback: measure prefix paragraph directly
+  let prefixBuilder: ParagraphBuilder | null = null;
+  let prefixParagraph: Paragraph | null = null;
+  try {
+    const prefix = text.slice(0, clamped);
+    const built = buildSkiaParagraph(ck, provider, prefix, style);
+    prefixBuilder = built.builder;
+    prefixParagraph = built.paragraph;
+    prefixParagraph.layout(layoutWidth);
+    const w = Math.max(prefixParagraph.getLongestLine(), prefixParagraph.getMaxIntrinsicWidth());
+    return Math.round(Math.max(0, w) * 100) / 100;
+  } finally {
+    prefixParagraph?.delete();
+    prefixBuilder?.delete();
+  }
+}
+
+/**
+ * Computes exact caret X offset (in logical px from text origin) at `selectionIndex`
+ * using real Skia glyph shaping and advance metrics.
+ */
+export async function computeCaretXWithSkia(
+  text: string | undefined | null,
+  selectionIndex: number,
+  style: NodeStyle = {},
+  maxWidth = Infinity
+): Promise<number> {
+  const content = typeof text === 'string' ? text : '';
+  if (content.length === 0 || !Number.isFinite(selectionIndex) || selectionIndex <= 0) {
+    return 0;
+  }
+  const ck = await getCanvasKit();
+  const { fontProvider } = initFontProvider(ck);
+  const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
+
+  let builder: ParagraphBuilder | null = null;
+  let paragraph: Paragraph | null = null;
+  try {
+    const built = buildSkiaParagraph(ck, fontProvider, content, style);
+    builder = built.builder;
+    paragraph = built.paragraph;
+    paragraph.layout(layoutWidth);
+    return computeCaretXFromParagraph(
+      ck,
+      fontProvider,
+      paragraph,
+      content,
+      selectionIndex,
+      style,
+      layoutWidth
+    );
+  } finally {
+    paragraph?.delete();
+    builder?.delete();
+  }
+}
+
 /**
  * Initializes CanvasKit + system fonts and installs real Skia text measurement
  * into `packages/core/src/scene.ts` so `measureText` and `computeLayout` use real font metrics.
@@ -925,15 +1017,35 @@ function drawNodeText(
     (typeof node.text === 'string' && node.text.length > 0 && (!node.children || node.children.length === 0));
   if (!isTextNode) return;
 
-  const isPlaceholder =
-    node.type === 'TextInput' && (!node.text || node.text.length === 0);
+  const rawText = typeof node.text === 'string' ? node.text : '';
+  const composing =
+    node.type === 'TextInput' && typeof node.composingText === 'string' ? node.composingText : '';
+  const rawSelStart =
+    typeof node.selectionStart === 'number' && Number.isFinite(node.selectionStart)
+      ? Math.max(0, Math.min(rawText.length, Math.floor(node.selectionStart)))
+      : rawText.length;
+  const rawSelEnd =
+    typeof node.selectionEnd === 'number' && Number.isFinite(node.selectionEnd)
+      ? Math.max(0, Math.min(rawText.length, Math.floor(node.selectionEnd)))
+      : rawSelStart;
+  const selStart = Math.min(rawSelStart, rawSelEnd);
+  const selEnd = Math.max(rawSelStart, rawSelEnd);
+
+  const effectiveText =
+    composing.length > 0
+      ? rawText.slice(0, selStart) + composing + rawText.slice(selEnd)
+      : rawText;
+
+  const isPlaceholder = node.type === 'TextInput' && effectiveText.length === 0;
   const display =
-    node.text && node.text.length > 0
-      ? node.text
+    effectiveText.length > 0
+      ? effectiveText
       : isPlaceholder
         ? (node.placeholder ?? '')
         : '';
-  if (!display) return;
+
+  const isFocusedInput = node.type === 'TextInput' && Boolean(node.focused);
+  if (!display && !isFocusedInput) return;
 
   const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
   const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
@@ -941,31 +1053,161 @@ function drawNodeText(
   const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
   const innerW = Math.max(1, w - padLeft - padRight);
   const innerH = Math.max(1, h - padTop - padBottom);
+  const fontSize = style.fontSize ?? 16;
 
   let builder: ParagraphBuilder | null = null;
   let paragraph: Paragraph | null = null;
+  let selPaint: Paint | null = null;
+  let caretPaint: Paint | null = null;
   try {
-    const built = buildSkiaParagraph(
-      ck,
-      provider,
-      display,
-      style,
-      isPlaceholder ? '#8E8E93' : style.color ?? '#1C1C1E'
-    );
-    builder = built.builder;
-    paragraph = built.paragraph;
-    paragraph.layout(innerW);
-
-    const paraH = paragraph.getHeight();
-    const yOffset =
+    let paraH = Math.round(fontSize * 1.25);
+    let yOffset =
       node.type === 'TextInput'
         ? padTop + Math.max(0, (innerH - paraH) / 2)
         : padTop;
 
-    canvas.drawParagraph(paragraph, padLeft, yOffset);
+    if (display) {
+      const built = buildSkiaParagraph(
+        ck,
+        provider,
+        display,
+        style,
+        isPlaceholder ? '#8E8E93' : style.color ?? '#1C1C1E'
+      );
+      builder = built.builder;
+      paragraph = built.paragraph;
+      paragraph.layout(innerW);
+
+      paraH = paragraph.getHeight() || paraH;
+      yOffset =
+        node.type === 'TextInput'
+          ? padTop + Math.max(0, (innerH - paraH) / 2)
+          : padTop;
+
+      // Draw selection highlight behind text when a non-empty range is selected
+      if (isFocusedInput && !isPlaceholder && selEnd > selStart) {
+        const startX = computeCaretXFromParagraph(
+          ck,
+          provider,
+          paragraph,
+          effectiveText,
+          selStart,
+          style,
+          innerW
+        );
+        const endX = computeCaretXFromParagraph(
+          ck,
+          provider,
+          paragraph,
+          effectiveText,
+          selEnd,
+          style,
+          innerW
+        );
+        if (endX > startX) {
+          selPaint = new ck.Paint();
+          selPaint.setAntiAlias(true);
+          selPaint.setStyle(ck.PaintStyle.Fill);
+          selPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 0.22));
+          canvas.drawRect(
+            ck.LTRBRect(
+              padLeft + startX,
+              yOffset,
+              Math.min(padLeft + innerW, padLeft + endX),
+              yOffset + paraH
+            ),
+            selPaint
+          );
+        }
+      }
+
+      canvas.drawParagraph(paragraph, padLeft, yOffset);
+    }
+
+    // Draw Skia caret for focused TextInput
+    if (isFocusedInput && node.caretVisible !== false) {
+      const caretIndex = composing.length > 0 ? selStart + composing.length : selEnd;
+      const caretOffsetX =
+        !isPlaceholder && paragraph && effectiveText.length > 0
+          ? computeCaretXFromParagraph(
+              ck,
+              provider,
+              paragraph,
+              effectiveText,
+              caretIndex,
+              style,
+              innerW
+            )
+          : 0;
+      const caretW = 2;
+      const caretX = Math.min(padLeft + innerW - caretW, padLeft + caretOffsetX + (caretOffsetX > 0 ? 1 : 0));
+      const caretH = Math.min(innerH, Math.max(fontSize * 1.15, paraH));
+      const caretTop = padTop + Math.max(0, (innerH - caretH) / 2);
+
+      caretPaint = new ck.Paint();
+      caretPaint.setAntiAlias(true);
+      caretPaint.setStyle(ck.PaintStyle.Fill);
+      caretPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 1));
+      canvas.drawRRect(
+        ck.RRectXY(ck.LTRBRect(caretX, caretTop, caretX + caretW, caretTop + caretH), 1, 1),
+        caretPaint
+      );
+    }
   } finally {
+    caretPaint?.delete();
+    selPaint?.delete();
     paragraph?.delete();
     builder?.delete();
+  }
+}
+
+function drawFocusRing(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  radius: number,
+  style: NodeStyle
+): void {
+  const haloPaint = new ck.Paint();
+  const ringPaint = new ck.Paint();
+  try {
+    // Soft outer focus halo
+    haloPaint.setAntiAlias(true);
+    haloPaint.setStyle(ck.PaintStyle.Stroke);
+    haloPaint.setStrokeWidth(4);
+    haloPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 0.24));
+    drawRoundedOrRect(
+      ck,
+      canvas,
+      -1,
+      -1,
+      w + 2,
+      h + 2,
+      radius > 0 ? radius + 1 : 0,
+      haloPaint,
+      style.cornerCurve
+    );
+
+    // Crisp 2px iOS blue focus border
+    ringPaint.setAntiAlias(true);
+    ringPaint.setStyle(ck.PaintStyle.Stroke);
+    ringPaint.setStrokeWidth(2);
+    ringPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 1));
+    drawRoundedOrRect(
+      ck,
+      canvas,
+      1,
+      1,
+      Math.max(0, w - 2),
+      Math.max(0, h - 2),
+      Math.max(0, radius - 1),
+      ringPaint,
+      style.cornerCurve
+    );
+  } finally {
+    ringPaint.delete();
+    haloPaint.delete();
   }
 }
 
@@ -1092,6 +1334,11 @@ function paintNode(
     } else {
       drawFillOrGradient(ck, canvas, r.width, r.height, radius, style);
       drawBorder(ck, canvas, r.width, r.height, radius, style);
+    }
+
+    // 2b. Active focus ring for focused TextInput
+    if (node.type === 'TextInput' && node.focused) {
+      drawFocusRing(ck, canvas, r.width, r.height, radius, style);
     }
 
     // 3. Raster image content (if any)
