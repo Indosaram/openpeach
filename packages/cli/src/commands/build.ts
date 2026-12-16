@@ -1,0 +1,882 @@
+/**
+ * @openpeach/cli — Self-Contained Static Export (`openpeach build`)
+ *
+ * Exports a React Native / Expo or SwiftUI project into a 100% self-contained
+ * static directory that runs completely client-side in any modern browser
+ * without a backend server or `/ws` WebSocket connection:
+ *
+ *   openpeach build <project-dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>]
+ *
+ * Emits:
+ *   - `index.html` (configured with `window.__OPENPEACH_STATIC_CONFIG__`, zero `/ws` calls)
+ *   - `manifest.json` (inventory of content-hashed assets, hashes, sizes, config)
+ *   - `compositor-worker.<hash>.js`
+ *   - `assets/browser-runtime.<hash>.js`
+ *   - `assets/app.<hash>.js` (RN/Expo) OR `assets/app.<hash>.wasm` (SwiftUI)
+ *   - `assets/openpeach_engine.<hash>.wasm`
+ *   - `canvaskit/canvaskit.<hash>.js`
+ *   - `canvaskit/canvaskit.<hash>.wasm`
+ *   - `fonts/*`
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { BunPlugin } from 'bun';
+import {
+  DEFAULT_DEVICE_PRESET_ID,
+  resolveDevicePreset,
+  type DevicePreset,
+  type DevicePresetId,
+} from '../../../core/src/device-presets.ts';
+import {
+  resolveBundledFontsDir,
+  resolveCanvasKitPaths,
+  resolveEngineWasmPath,
+  resolvePackageRoot,
+  resolveWebPublicDir,
+} from '../../../core/src/package-paths.ts';
+import { sanitizePreviewId } from '../../../core/src/swiftwasm-runtime.ts';
+import {
+  buildSwiftWasmProject,
+  SwiftWasmBuildError,
+} from '../../../core/src/swiftwasm-builder.ts';
+import {
+  scanSwiftUIProject,
+  SwiftProjectNotFoundError,
+} from '../../../core/src/swiftui-project-scanner.ts';
+import {
+  createCommunityStubFallbackPlugin,
+  createProjectResolverPlugin,
+  EXPO_CORE_BRIDGE_PATH,
+  EXPO_EXTENDED_BRIDGE_PATH,
+  EXPO_ROUTER_BRIDGE_PATH,
+  GESTURE_HANDLER_BRIDGE_PATH,
+  getImplementedBridgeEntry,
+  ProjectResolutionError,
+  REANIMATED_BRIDGE_PATH,
+  resolveReactNativeProject,
+  STORAGE_BRIDGE_PATH,
+  SVG_BRIDGE_PATH,
+  type ImplementedBridgeRegistryEntry,
+  type ResolvedReactNativeProject,
+} from '../../../react-native/src/index.ts';
+
+export const BUILD_USAGE =
+  'Usage: openpeach build <project-dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>]';
+
+export class StaticBuildError extends Error {
+  readonly exitCode: number;
+
+  constructor(message: string, exitCode = 1) {
+    super(message);
+    this.name = 'StaticBuildError';
+    this.exitCode = exitCode;
+  }
+}
+
+export interface ParsedBuildArgs {
+  projectDir: string;
+  outDir: string;
+  baseUrl: string;
+  previewId: string;
+  devicePreset: DevicePreset;
+}
+
+export interface BuildStaticPreviewOptions {
+  projectDir: string;
+  outDir?: string;
+  baseUrl?: string;
+  previewId?: string;
+  device?: DevicePresetId | DevicePreset;
+  workspaceRoot?: string;
+}
+
+export interface StaticExportFileRecord {
+  path: string;
+  sha256: string;
+  bytes: number;
+}
+
+export interface StaticExportManifest {
+  version: 1;
+  mode: 'static';
+  platform: 'rn' | 'swiftui';
+  appName: string;
+  previewId: string;
+  baseUrl: string;
+  device: DevicePresetId;
+  builtAt: string;
+  entryHtml: 'index.html';
+  manifestUrl: 'manifest.json';
+  appBundle?: string;
+  wasmUrl?: string;
+  compositorWorkerUrl: string;
+  browserRuntimeUrl: string;
+  assets: {
+    engineWasmUrl: string;
+    canvaskitJsUrl: string;
+    canvaskitWasmUrl: string;
+    fonts: string[];
+  };
+  files: StaticExportFileRecord[];
+}
+
+export interface BuildStaticPreviewResult {
+  outDir: string;
+  platform: 'rn' | 'swiftui';
+  manifest: StaticExportManifest;
+  durationMs: number;
+}
+
+export function normalizeBaseUrl(raw?: string): string {
+  if (!raw || !raw.trim() || raw.trim() === '.' || raw.trim() === './') {
+    return './';
+  }
+  const trimmed = raw.trim();
+  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+}
+
+export function parseFlagFromArgs(cliArgs: string[], flag: string): string | undefined {
+  for (let i = 0; i < cliArgs.length; i++) {
+    const arg = cliArgs[i]!;
+    if (arg === flag) {
+      const next = cliArgs[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw new StaticBuildError(`Missing value for ${flag}.\n${BUILD_USAGE}`);
+      }
+      return next;
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1);
+    }
+  }
+  return undefined;
+}
+
+export function parseBuildArgs(cliArgs: string[]): ParsedBuildArgs {
+  let projectDir: string | undefined;
+  const valueFlags = new Set(['--out', '--base-url', '--preview-id', '--device']);
+
+  for (let i = 0; i < cliArgs.length; i++) {
+    const arg = cliArgs[i]!;
+    if (valueFlags.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (
+      arg.startsWith('--out=') ||
+      arg.startsWith('--base-url=') ||
+      arg.startsWith('--preview-id=') ||
+      arg.startsWith('--device=')
+    ) {
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      throw new StaticBuildError(`Unknown option "${arg}".\n${BUILD_USAGE}`);
+    }
+    if (!projectDir) {
+      projectDir = arg;
+    }
+  }
+
+  if (!projectDir) {
+    throw new StaticBuildError(`Missing project directory <project-dir>.\n${BUILD_USAGE}`);
+  }
+
+  const outArg = parseFlagFromArgs(cliArgs, '--out');
+  const baseUrl = normalizeBaseUrl(parseFlagFromArgs(cliArgs, '--base-url'));
+  const rawPreviewId = parseFlagFromArgs(cliArgs, '--preview-id');
+  const rawDevice = parseFlagFromArgs(cliArgs, '--device') ?? DEFAULT_DEVICE_PRESET_ID;
+  const devicePreset = resolveDevicePreset(rawDevice);
+
+  const resolvedProjectDir = path.resolve(projectDir);
+  const outDir = outArg
+    ? path.resolve(outArg)
+    : path.join(resolvedProjectDir, 'dist-openpeach');
+
+  const derivedId =
+    rawPreviewId !== undefined
+      ? sanitizePreviewId(rawPreviewId) || 'default'
+      : sanitizePreviewId(path.basename(resolvedProjectDir)) || 'default';
+
+  return {
+    projectDir: resolvedProjectDir,
+    outDir,
+    baseUrl,
+    previewId: derivedId,
+    devicePreset,
+  };
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  const hasher = new Bun.CryptoHasher('sha256');
+  hasher.update(bytes);
+  return hasher.digest('hex');
+}
+
+function writeHashedFile(
+  stageDir: string,
+  relDir: string,
+  baseName: string,
+  ext: string,
+  bytes: Uint8Array,
+  files: StaticExportFileRecord[]
+): string {
+  const fullHash = sha256Hex(bytes);
+  const hash8 = fullHash.slice(0, 8);
+  const fileName = `${baseName}.${hash8}${ext}`;
+  const relPath = relDir ? `${relDir}/${fileName}` : fileName;
+  const absPath = path.join(stageDir, relPath);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, bytes);
+  files.push({
+    path: relPath,
+    sha256: fullHash,
+    bytes: bytes.byteLength,
+  });
+  return relPath;
+}
+
+function resolveBridgeHostKey(entrypoint: string): string | null {
+  const normalized = path.resolve(entrypoint);
+  if (normalized === path.resolve(EXPO_CORE_BRIDGE_PATH)) return '__bridge__:expo-core';
+  if (normalized === path.resolve(STORAGE_BRIDGE_PATH)) return '__bridge__:storage';
+  if (normalized === path.resolve(EXPO_ROUTER_BRIDGE_PATH)) return '__bridge__:expo-router';
+  if (normalized === path.resolve(REANIMATED_BRIDGE_PATH)) return '__bridge__:reanimated';
+  if (normalized === path.resolve(GESTURE_HANDLER_BRIDGE_PATH)) return '__bridge__:gesture-handler';
+  if (normalized === path.resolve(SVG_BRIDGE_PATH)) return '__bridge__:svg';
+  if (normalized === path.resolve(EXPO_EXTENDED_BRIDGE_PATH)) return '__bridge__:expo-extended';
+  if (normalized.endsWith(`${path.sep}mock-bus.ts`)) return '__bridge__:mock-bus';
+  return null;
+}
+
+function generateBrowserHostBridgeShim(entry: ImplementedBridgeRegistryEntry): string {
+  const hostKey = resolveBridgeHostKey(entry.entrypoint);
+  if (!hostKey) {
+    return `export default {};\n`;
+  }
+  const lines: string[] = [
+    `const __hostMod = (globalThis.__OPENPEACH_HOST_MODULES__ || {})[${JSON.stringify(hostKey)}] || {};`,
+  ];
+  const sourceExpr = entry.exportNamespace
+    ? `(__hostMod[${JSON.stringify(entry.exportNamespace)}] || __hostMod)`
+    : '__hostMod';
+  lines.push(`const __src = ${sourceExpr};`);
+
+  if (entry.namedExports && entry.namedExports.length > 0) {
+    for (const sym of entry.namedExports) {
+      if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(sym) && sym !== 'default') {
+        lines.push(
+          `export const ${sym} = __src[${JSON.stringify(sym)}] !== undefined ? __src[${JSON.stringify(sym)}] : __hostMod[${JSON.stringify(sym)}];`
+        );
+      }
+    }
+  }
+
+  if (entry.defaultExport) {
+    lines.push(
+      `export default (__hostMod[${JSON.stringify(entry.defaultExport)}] !== undefined ? __hostMod[${JSON.stringify(entry.defaultExport)}] : __src);`
+    );
+  } else {
+    lines.push(`export default __src;`);
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+function createBrowserStaticRnHostPlugin(fsShimPath: string): BunPlugin {
+  return {
+    name: 'openpeach-static-rn-host',
+    setup(build) {
+      build.onResolve({ filter: /^node:fs$/ }, () => ({ path: fsShimPath }));
+
+      build.onResolve({ filter: /^[^./]/ }, (args) => {
+        if (
+          args.path === 'react' ||
+          args.path === 'react/jsx-runtime' ||
+          args.path === 'react/jsx-dev-runtime'
+        ) {
+          return { path: args.path, namespace: 'openpeach-browser-host-react' };
+        }
+        if (args.path === 'react-native' || args.path === '@openpeach/react-native') {
+          return { path: args.path, namespace: 'openpeach-browser-host-rn' };
+        }
+        const bridgeEntry = getImplementedBridgeEntry(args.path);
+        if (bridgeEntry) {
+          return { path: bridgeEntry.packageName, namespace: 'openpeach-browser-host-bridge' };
+        }
+        return undefined;
+      });
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-browser-host-react' }, (args) => {
+        if (args.path === 'react') {
+          return {
+            contents: `
+              const React = globalThis.__OPENPEACH_HOST_MODULES__['react'];
+              module.exports = React;
+            `,
+            loader: 'js',
+          };
+        }
+        return {
+          contents: `
+            const mod = globalThis.__OPENPEACH_HOST_MODULES__[${JSON.stringify(args.path)}];
+            export const jsx = mod.jsx;
+            export const jsxs = mod.jsxs;
+            export const jsxDEV = mod.jsxDEV || mod.jsx;
+            export const Fragment = mod.Fragment;
+            export default mod;
+          `,
+          loader: 'js',
+        };
+      });
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-browser-host-rn' }, () => ({
+        contents: `
+          const rn = globalThis.__OPENPEACH_HOST_MODULES__['react-native'];
+          module.exports = rn;
+        `,
+        loader: 'js',
+      }));
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-browser-host-bridge' }, (args) => {
+        const entry = getImplementedBridgeEntry(args.path);
+        if (!entry) return undefined;
+        return {
+          contents: generateBrowserHostBridgeShim(entry),
+          loader: 'js',
+        };
+      });
+
+      // Metro parses `.js` files as JSX by default
+      build.onLoad({ filter: /\.js$/ }, async (args) => {
+        const contents = await Bun.file(args.path).text();
+        return { contents, loader: 'jsx' };
+      });
+    },
+  };
+}
+
+async function bundleRnAppForBrowser(
+  rnProject: ResolvedReactNativeProject,
+  repoRoot: string
+): Promise<Uint8Array> {
+  const fsShimPath = path.join(repoRoot, 'packages/web/src/browser-fs-shim.ts');
+  const tmpEntryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-rn-static-entry-'));
+  try {
+    const virtualEntryPath = path.join(tmpEntryDir, 'static-entry.tsx');
+    const virtualSource = [
+      `import * as AppModule from ${JSON.stringify(rnProject.entryPath)};`,
+      `globalThis.__OPENPEACH_STATIC_APP_MODULE__ = AppModule;`,
+      ``,
+    ].join('\n');
+    fs.writeFileSync(virtualEntryPath, virtualSource, 'utf8');
+
+    const result = await Bun.build({
+      entrypoints: [virtualEntryPath],
+      target: 'browser',
+      format: 'iife',
+      minify: true,
+      define: {
+        'process.env.NODE_ENV': '"production"',
+        'import.meta.url': '""',
+        'import.meta.dir': '"."',
+      },
+      plugins: [
+        createBrowserStaticRnHostPlugin(fsShimPath),
+        createProjectResolverPlugin(rnProject),
+        createCommunityStubFallbackPlugin(),
+      ],
+    });
+
+    if (!result.success || result.outputs.length === 0) {
+      const details = result.logs.map((l) => l.message || String(l)).join('\n');
+      throw new StaticBuildError(
+        `Failed to bundle React Native project "${rnProject.appName}" for browser static export:\n${details}`
+      );
+    }
+
+    const buf = await result.outputs[0]!.arrayBuffer();
+    return new Uint8Array(buf);
+  } finally {
+    fs.rmSync(tmpEntryDir, { recursive: true, force: true });
+  }
+}
+
+async function loadOrBuildBrowserRuntimeBytes(
+  repoRoot: string,
+  webPublicDir: string
+): Promise<Uint8Array> {
+  const prebuiltPath = path.join(webPublicDir, 'openpeach-browser-runtime.js');
+  const browserEntry = path.join(repoRoot, 'packages/web/src/browser-runtime.ts');
+  const ffiShim = path.join(repoRoot, 'packages/web/src/browser-ffi-shim.ts');
+  const fsShim = path.join(repoRoot, 'packages/web/src/browser-fs-shim.ts');
+  const rnIndexPath = path.join(repoRoot, 'packages/react-native/src/index.ts');
+
+  if (fs.existsSync(browserEntry)) {
+    const buildRes = await Bun.build({
+      entrypoints: [browserEntry],
+      target: 'browser',
+      format: 'iife',
+      minify: true,
+      define: {
+        'import.meta.url': '""',
+        'import.meta.dir': '"."',
+      },
+      plugins: [
+        {
+          name: 'browser-ffi-alias',
+          setup(build) {
+            build.onResolve({ filter: /^\.\/ffi(\.ts)?$/ }, () => ({ path: ffiShim }));
+            build.onResolve({ filter: /^node:fs$/ }, () => ({ path: fsShim }));
+            build.onResolve(
+              {
+                filter:
+                  /^\.\/(rn-runner|bundler|native-module-compiler|stickersmash-runner|project-resolver|bridges\/registry)\.ts$/,
+              },
+              (args) => {
+                if (args.importer === rnIndexPath) {
+                  return { path: args.path, namespace: 'browser-host-only-stub' };
+                }
+                return undefined;
+              }
+            );
+            build.onLoad({ filter: /.*/, namespace: 'browser-host-only-stub' }, () => ({
+              contents: `
+                export const compileNativeModuleSource = undefined;
+                export const compileAndRegisterNativeModule = undefined;
+                export const compileAndLoadDeviceModule = undefined;
+                export const createMetroCompatPlugin = undefined;
+                export const createCommunityStubFallbackPlugin = undefined;
+                export const resetCommunityStubDiagnostics = undefined;
+                export const bundleReactNativeApp = undefined;
+                export const applyReactNativeFlexLayout = undefined;
+                export const runReactNativeApp = undefined;
+                export const SIMCTL_LOCK_PATH = undefined;
+                export const DEFAULT_SIM_UDID = undefined;
+                export const DEFAULT_EVIDENCE_DIR = undefined;
+                export const compileAndLoadExpoHapticsModule = undefined;
+                export const bundleStickerSmashApp = undefined;
+                export const captureStickerSmashSimulatorBaseline = undefined;
+                export const runStickerSmashApp = undefined;
+                export const DEFAULT_ASSET_HTTP_PREFIX = undefined;
+                export const STATIC_ASSET_MIME_TYPES = undefined;
+                export const ProjectResolutionError = undefined;
+                export const resolveLocalNodeModule = undefined;
+                export const buildStaticAssetRecord = undefined;
+                export const serveProjectAsset = undefined;
+                export const resolveReactNativeProject = undefined;
+                export const scanExpoRouterAppDir = undefined;
+                export const createProjectResolverPlugin = undefined;
+                export const bundleResolvedReactNativeProject = undefined;
+                export const BRIDGE_REGISTRY = undefined;
+                export const DEFAULT_BRIDGE_REGISTRY_ENTRIES = undefined;
+                export const EXPO_CORE_BRIDGE_PATH = undefined;
+                export const STORAGE_BRIDGE_PATH = undefined;
+                export const EXPO_ROUTER_BRIDGE_PATH = undefined;
+                export const REANIMATED_BRIDGE_PATH = undefined;
+                export const GESTURE_HANDLER_BRIDGE_PATH = undefined;
+                export const SVG_BRIDGE_PATH = undefined;
+                export const EXPO_EXTENDED_BRIDGE_PATH = undefined;
+                export const extractCanonicalPackageName = undefined;
+                export const getBridgeEntry = undefined;
+                export const getImplementedBridgeEntry = undefined;
+                export const hasImplementedBridge = undefined;
+                export const isRegisteredBridgePackage = undefined;
+                export const listImplementedBridgePackages = undefined;
+                export const listRegisteredBridgePackages = undefined;
+                export const getImplementedBridgeEntrypoints = undefined;
+                export const registerBridgeEntry = undefined;
+                export const resetBridgeRegistry = undefined;
+                export const generateBridgeWrapperSource = undefined;
+              `,
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    if (buildRes.success && buildRes.outputs.length > 0) {
+      return new Uint8Array(await buildRes.outputs[0]!.arrayBuffer());
+    }
+  }
+
+  if (fs.existsSync(prebuiltPath)) {
+    return new Uint8Array(fs.readFileSync(prebuiltPath));
+  }
+
+  throw new StaticBuildError(
+    `Could not locate or build OpenPeach browser runtime (expected "${browserEntry}" or "${prebuiltPath}").`
+  );
+}
+
+function buildStaticIndexHtml(
+  templateHtml: string,
+  staticConfig: Record<string, unknown>,
+  baseUrl: string,
+  browserRuntimeRelPath: string
+): string {
+  const scriptSrc = `${baseUrl}${browserRuntimeRelPath.replace(/^\/+/, '')}`;
+  const serializedConfig = JSON.stringify(staticConfig).replace(/</g, '\\u003c');
+  const serializedPreviewId = JSON.stringify(String(staticConfig.previewId || 'default'));
+  const injection = [
+    `  <script>window.__OPENPEACH_PREVIEW_ID__ = ${serializedPreviewId}; window.__OPENPEACH_STATIC_CONFIG__ = ${serializedConfig};</script>`,
+    `  <script src="${scriptSrc}"></script>`,
+  ].join('\n');
+
+  const runtimeTag = '<script src="/openpeach-browser-runtime.js"></script>';
+  if (!templateHtml.includes(runtimeTag)) {
+    throw new StaticBuildError(
+      'Web shell template index.html is missing expected "/openpeach-browser-runtime.js" script tag.'
+    );
+  }
+
+  let html = templateHtml.replace(runtimeTag, injection);
+
+  // Ensure zero root-absolute worker fallback literal remains in static HTML
+  html = html.replace(
+    ": '/compositor-worker.js';",
+    `: ${JSON.stringify(String(staticConfig.compositorWorkerUrl || 'compositor-worker.js'))};`
+  );
+
+  return html;
+}
+
+function copyDirRecursive(srcDir: string, dstDir: string): void {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDirRecursive(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+/**
+ * Builds a 100% self-contained static preview directory for a React Native / Expo
+ * or SwiftUI project. Uses atomic staging so failed builds NEVER leave partial
+ * output directories behind.
+ */
+export async function buildStaticPreview(
+  options: BuildStaticPreviewOptions
+): Promise<BuildStaticPreviewResult> {
+  const startMs = performance.now();
+  const resolvedProjectDir = path.resolve(options.projectDir);
+
+  if (!fs.existsSync(resolvedProjectDir)) {
+    throw new StaticBuildError(
+      `Project directory does not exist: "${resolvedProjectDir}". Pass a valid React Native, Expo, or SwiftUI project directory.`
+    );
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolvedProjectDir);
+  } catch (err) {
+    throw new StaticBuildError(
+      `Unable to inspect project directory "${resolvedProjectDir}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!stat.isDirectory()) {
+    throw new StaticBuildError(
+      `Path is not a directory: "${resolvedProjectDir}". Pass a project directory containing package.json or SwiftUI sources.`
+    );
+  }
+
+  const devicePreset = resolveDevicePreset(options.device ?? DEFAULT_DEVICE_PRESET_ID);
+  const baseUrl = normalizeBaseUrl(options.baseUrl);
+  const previewId =
+    sanitizePreviewId(options.previewId ?? path.basename(resolvedProjectDir)) || 'default';
+  const outDir = options.outDir
+    ? path.resolve(options.outDir)
+    : path.join(resolvedProjectDir, 'dist-openpeach');
+  const repoRoot = options.workspaceRoot
+    ? path.resolve(options.workspaceRoot)
+    : resolvePackageRoot(import.meta.dir);
+  const webPublicDir = resolveWebPublicDir(import.meta.dir);
+
+  // 1. Detect project type BEFORE creating any output directory
+  const platformOs = devicePreset.os === 'android' ? 'android' : 'ios';
+  let rnProject: ResolvedReactNativeProject | null = null;
+  let rnErr: unknown = null;
+  try {
+    rnProject = resolveReactNativeProject(resolvedProjectDir, {
+      includeDataUris: true,
+      platform: platformOs,
+    });
+  } catch (err) {
+    if (!(err instanceof ProjectResolutionError)) {
+      throw new StaticBuildError(
+        `Failed to resolve React Native / Expo project at "${resolvedProjectDir}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    rnErr = err;
+  }
+
+  let swiftAppName: string | null = null;
+  let swiftErr: unknown = null;
+  if (!rnProject) {
+    try {
+      const scan = scanSwiftUIProject(resolvedProjectDir);
+      swiftAppName = scan.appStructName || scan.rootViewName || path.basename(resolvedProjectDir);
+    } catch (err) {
+      if (!(err instanceof SwiftProjectNotFoundError)) {
+        throw new StaticBuildError(
+          `Failed to scan SwiftUI project at "${resolvedProjectDir}": ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      swiftErr = err;
+    }
+  }
+
+  if (!rnProject && !swiftAppName) {
+    const rnDetail = rnErr instanceof Error ? rnErr.message : String(rnErr ?? 'not detected');
+    const swiftDetail = swiftErr instanceof Error ? swiftErr.message : String(swiftErr ?? 'not detected');
+    throw new StaticBuildError(
+      `"${resolvedProjectDir}" is neither a recognized React Native / Expo project nor a SwiftUI project.\n` +
+        `  - React Native / Expo check: ${rnDetail}\n` +
+        `  - SwiftUI check: ${swiftDetail}`
+    );
+  }
+
+  // 2. Stage all assets atomically in a temporary directory
+  const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-build-stage-'));
+  const files: StaticExportFileRecord[] = [];
+
+  try {
+    let platform: 'rn' | 'swiftui';
+    let appName: string;
+    let appBundleRelPath: string | undefined;
+    let wasmRelPath: string | undefined;
+
+    if (rnProject) {
+      platform = 'rn';
+      appName = rnProject.appName;
+      const appBytes = await bundleRnAppForBrowser(rnProject, repoRoot);
+      appBundleRelPath = writeHashedFile(stageDir, 'assets', 'app', '.js', appBytes, files);
+    } else {
+      platform = 'swiftui';
+      appName = swiftAppName!;
+      let swiftBuild;
+      try {
+        swiftBuild = buildSwiftWasmProject(resolvedProjectDir, {
+          workspaceRoot: repoRoot,
+        });
+      } catch (err) {
+        if (err instanceof SwiftWasmBuildError) {
+          throw new StaticBuildError(
+            `SwiftWasm compilation failed for "${resolvedProjectDir}": ${err.message}${err.stderr ? `\n${err.stderr}` : ''}`,
+            err.exitCode || 1
+          );
+        }
+        throw new StaticBuildError(
+          `SwiftWasm compilation failed for "${resolvedProjectDir}": ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      const wasmBytes = new Uint8Array(fs.readFileSync(swiftBuild.wasmPath));
+      wasmRelPath = writeHashedFile(stageDir, 'assets', 'app', '.wasm', wasmBytes, files);
+    }
+
+    // 3. Emit content-hashed browser runtime, compositor worker, engine Wasm, CanvasKit, and fonts
+    const browserRuntimeBytes = await loadOrBuildBrowserRuntimeBytes(repoRoot, webPublicDir);
+    const browserRuntimeRelPath = writeHashedFile(
+      stageDir,
+      'assets',
+      'browser-runtime',
+      '.js',
+      browserRuntimeBytes,
+      files
+    );
+
+    const workerSrcPath = path.join(webPublicDir, 'compositor-worker.js');
+    if (!fs.existsSync(workerSrcPath)) {
+      throw new StaticBuildError(`Missing compositor worker at "${workerSrcPath}".`);
+    }
+    const workerBytes = new Uint8Array(fs.readFileSync(workerSrcPath));
+    const compositorWorkerRelPath = writeHashedFile(
+      stageDir,
+      '',
+      'compositor-worker',
+      '.js',
+      workerBytes,
+      files
+    );
+
+    const engineWasmSrc = resolveEngineWasmPath(import.meta.dir);
+    if (!engineWasmSrc || !fs.existsSync(engineWasmSrc)) {
+      throw new StaticBuildError('Missing openpeach_engine.wasm required for static export.');
+    }
+    const engineWasmBytes = new Uint8Array(fs.readFileSync(engineWasmSrc));
+    const engineWasmRelPath = writeHashedFile(
+      stageDir,
+      'assets',
+      'openpeach_engine',
+      '.wasm',
+      engineWasmBytes,
+      files
+    );
+
+    const ckPaths = resolveCanvasKitPaths(import.meta.dir);
+    if (
+      !ckPaths.jsPath ||
+      !fs.existsSync(ckPaths.jsPath) ||
+      !ckPaths.wasmPath ||
+      !fs.existsSync(ckPaths.wasmPath)
+    ) {
+      throw new StaticBuildError(
+        'Missing CanvasKit assets (canvaskit.js / canvaskit.wasm) required for static export.'
+      );
+    }
+    const ckJsBytes = new Uint8Array(fs.readFileSync(ckPaths.jsPath));
+    const ckWasmBytes = new Uint8Array(fs.readFileSync(ckPaths.wasmPath));
+    const ckJsRelPath = writeHashedFile(stageDir, 'canvaskit', 'canvaskit', '.js', ckJsBytes, files);
+    const ckWasmRelPath = writeHashedFile(
+      stageDir,
+      'canvaskit',
+      'canvaskit',
+      '.wasm',
+      ckWasmBytes,
+      files
+    );
+
+    // Copy bundled fonts
+    const fontRelPaths: string[] = [];
+    const fontsSrcDir = resolveBundledFontsDir(import.meta.dir);
+    if (fontsSrcDir && fs.existsSync(fontsSrcDir)) {
+      const stageFontsDir = path.join(stageDir, 'fonts');
+      fs.mkdirSync(stageFontsDir, { recursive: true });
+      for (const entry of fs.readdirSync(fontsSrcDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (!/\.(ttf|otf|woff2?)$/i.test(entry.name)) continue;
+        const srcFont = path.join(fontsSrcDir, entry.name);
+        const bytes = new Uint8Array(fs.readFileSync(srcFont));
+        const dstFont = path.join(stageFontsDir, entry.name);
+        fs.writeFileSync(dstFont, bytes);
+        const relPath = `fonts/${entry.name}`;
+        fontRelPaths.push(relPath);
+        files.push({
+          path: relPath,
+          sha256: sha256Hex(bytes),
+          bytes: bytes.byteLength,
+        });
+      }
+    }
+
+    // 4. Build manifest.json & configured index.html
+    const manifest: StaticExportManifest = {
+      version: 1,
+      mode: 'static',
+      platform,
+      appName,
+      previewId,
+      baseUrl,
+      device: devicePreset.id,
+      builtAt: new Date().toISOString(),
+      entryHtml: 'index.html',
+      manifestUrl: 'manifest.json',
+      ...(appBundleRelPath ? { appBundle: appBundleRelPath } : {}),
+      ...(wasmRelPath ? { wasmUrl: wasmRelPath } : {}),
+      compositorWorkerUrl: compositorWorkerRelPath,
+      browserRuntimeUrl: browserRuntimeRelPath,
+      assets: {
+        engineWasmUrl: engineWasmRelPath,
+        canvaskitJsUrl: ckJsRelPath,
+        canvaskitWasmUrl: ckWasmRelPath,
+        fonts: fontRelPaths,
+      },
+      files,
+    };
+
+    const staticConfig = {
+      mode: 'static',
+      platform,
+      appName,
+      previewId,
+      baseUrl,
+      device: devicePreset.id,
+      manifestUrl: 'manifest.json',
+      ...(appBundleRelPath ? { appBundle: appBundleRelPath } : {}),
+      ...(wasmRelPath ? { wasmUrl: wasmRelPath } : {}),
+      compositorWorkerUrl: compositorWorkerRelPath,
+      browserRuntimeUrl: browserRuntimeRelPath,
+      assets: manifest.assets,
+    };
+
+    const templatePath = path.join(webPublicDir, 'index.html');
+    if (!fs.existsSync(templatePath)) {
+      throw new StaticBuildError(`Missing web shell template at "${templatePath}".`);
+    }
+    const templateHtml = fs.readFileSync(templatePath, 'utf8');
+    const finalHtml = buildStaticIndexHtml(
+      templateHtml,
+      staticConfig,
+      baseUrl,
+      browserRuntimeRelPath
+    );
+
+    const indexBytes = new TextEncoder().encode(finalHtml);
+    fs.writeFileSync(path.join(stageDir, 'index.html'), indexBytes);
+    files.push({
+      path: 'index.html',
+      sha256: sha256Hex(indexBytes),
+      bytes: indexBytes.byteLength,
+    });
+
+    const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
+    fs.writeFileSync(path.join(stageDir, 'manifest.json'), manifestJson, 'utf8');
+
+    // 5. Commit staged directory to `outDir` atomically
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(outDir), { recursive: true });
+    try {
+      fs.renameSync(stageDir, outDir);
+    } catch {
+      // Cross-device fallback (e.g. /tmp on a different volume)
+      copyDirRecursive(stageDir, outDir);
+    }
+
+    const durationMs = Math.round(performance.now() - startMs);
+    return {
+      outDir,
+      platform,
+      manifest,
+      durationMs,
+    };
+  } finally {
+    if (fs.existsSync(stageDir)) {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+  }
+}
+
+export async function runBuildCommand(cliArgs: string[]): Promise<void> {
+  try {
+    const parsed = parseBuildArgs(cliArgs);
+    const result = await buildStaticPreview({
+      projectDir: parsed.projectDir,
+      outDir: parsed.outDir,
+      baseUrl: parsed.baseUrl,
+      previewId: parsed.previewId,
+      device: parsed.devicePreset,
+    });
+    console.log(
+      `Built static OpenPeach preview (${result.platform}) in ${result.durationMs}ms:\n` +
+        `  Output:     ${result.outDir}\n` +
+        `  App:        ${result.manifest.appName}\n` +
+        `  Preview ID: ${result.manifest.previewId}\n` +
+        `  Base URL:   ${result.manifest.baseUrl}\n` +
+        `  Device:     ${result.manifest.device}\n` +
+        `  Files:      ${result.manifest.files.length} (+ manifest.json)`
+    );
+  } catch (err) {
+    if (err instanceof StaticBuildError) {
+      console.error(`Error: ${err.message}`);
+      process.exit(err.exitCode);
+    }
+    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}

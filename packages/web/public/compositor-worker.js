@@ -23,6 +23,7 @@ let skiaLoaded = false;
 let skiaFontLoaded = false;
 let webgpuAvailable = false;
 let assetBaseUrl = null;
+let assetOverrides = null;
 
 function normalizeBaseUrl(rawBaseUrl) {
   if (typeof rawBaseUrl === 'string' && rawBaseUrl.trim().length > 0) {
@@ -57,7 +58,9 @@ let wasmExports = null;
 let wasmLoaded = false;
 
 async function loadWasmEngine() {
-  const wasmUrl = resolveAssetUrl('openpeach_engine.wasm');
+  const wasmUrl = resolveAssetUrl(
+    (assetOverrides && assetOverrides.engineWasmUrl) || 'openpeach_engine.wasm'
+  );
   try {
     if (typeof WebAssembly === 'undefined' || typeof fetch !== 'function') {
       return false;
@@ -260,11 +263,18 @@ const skiaImageCache = new Map();
 async function initSkia(targetCanvas) {
   try {
     if (typeof importScripts !== 'function') return false;
-    importScripts(resolveAssetUrl('canvaskit/canvaskit.js'));
+    const ckJsPath = (assetOverrides && assetOverrides.canvaskitJsUrl) || 'canvaskit/canvaskit.js';
+    const ckWasmOverride = assetOverrides && assetOverrides.canvaskitWasmUrl;
+    importScripts(resolveAssetUrl(ckJsPath));
     if (typeof self.CanvasKitInit !== 'function') return false;
 
     const ck = await self.CanvasKitInit({
-      locateFile: (file) => resolveAssetUrl('canvaskit/' + file),
+      locateFile: (file) => {
+        if (ckWasmOverride && file === 'canvaskit.wasm') {
+          return resolveAssetUrl(ckWasmOverride);
+        }
+        return resolveAssetUrl('canvaskit/' + file);
+      },
     });
     if (!ck) return false;
 
@@ -1858,6 +1868,7 @@ self.onmessage = async (event) => {
     logicalHeight = msg.height || 852;
     dpr = msg.dpr || 1;
     assetBaseUrl = normalizeBaseUrl(msg.baseUrl);
+    assetOverrides = msg.assets && typeof msg.assets === 'object' ? msg.assets : null;
     canvas.width = Math.round(logicalWidth * dpr);
     canvas.height = Math.round(logicalHeight * dpr);
 

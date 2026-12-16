@@ -11,12 +11,16 @@
  *    using the generic `computeLayout` + `buildIOSStatusBar` engine.
  */
 
+import React from 'react';
+import * as ReactJSXRuntime from 'react/jsx-runtime';
+import * as ReactJSXDevRuntime from 'react/jsx-dev-runtime';
 import {
   buildAccessibilityTree,
   computeLayout,
   hitTest,
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
+import { SwiftDataHostStore } from '../../core/src/swiftdata-host.ts';
 import { FocusManager, findNodeByFocusKey, findNodeKeyInTree, isFocusableNode } from '../../core/src/focus-manager.ts';
 import { GestureRecognizer } from '../../core/src/gestures.ts';
 import {
@@ -68,15 +72,27 @@ import {
   type ThemeEnvironment,
 } from '../../core/src/theme-tokens.ts';
 import {
+  createDefaultOpenPeachHostImports,
   createIndexedDBWasmByteCache,
   instantiateSwiftWasmLandmarks,
   loadSwiftWasmWithCache,
+  sanitizePreviewId,
   WASM_CACHE_DB_NAME,
   WASM_CACHE_STORE_NAME,
   type SwiftWasmBootTelemetry,
   type SwiftWasmLandmarksHandle,
   type WasmByteCacheStore,
 } from '../../core/src/swiftwasm-runtime.ts';
+import * as ReactNativeRuntime from '../../react-native/src/index.ts';
+import { createOpenPeachRoot, type OpenPeachRoot } from '../../react-native/src/reconciler.ts';
+import * as MockBusBridge from '../../react-native/src/bridges/mock-bus.ts';
+import * as ExpoCoreBridge from '../../react-native/src/bridges/expo-core.ts';
+import * as StorageBridge from '../../react-native/src/bridges/storage.ts';
+import * as ExpoRouterBridge from '../../react-native/src/bridges/expo-router.ts';
+import * as ReanimatedBridge from '../../react-native/src/bridges/reanimated.ts';
+import * as GestureHandlerBridge from '../../react-native/src/bridges/gesture-handler.ts';
+import * as SvgBridge from '../../react-native/src/bridges/svg.ts';
+import * as ExpoExtendedBridge from '../../react-native/src/bridges/expo-extended.ts';
 import {
   ExpoImagePicker,
   ExpoLocation,
@@ -116,7 +132,13 @@ export interface LandmarkRecord {
 }
 
 export interface BrowserRenderResult {
-  target: 'landmarks-wasm' | 'stickersmash-rn' | 'c1-showcase' | 'c3-demo';
+  target:
+    | 'landmarks-wasm'
+    | 'stickersmash-rn'
+    | 'c1-showcase'
+    | 'c3-demo'
+    | 'rn-static'
+    | 'swiftui-static';
   screen: string;
   scene: any;
   accessibilityTree: any;
@@ -4353,6 +4375,585 @@ export function syncVideoSurfaceOverlays(
   return { mountedCount: videoNodes.length, headless: false, urls };
 }
 
+function registerBrowserHostModules(): Record<string, unknown> {
+  const hostModules: Record<string, unknown> = {
+    react: React,
+    'react/jsx-runtime': ReactJSXRuntime,
+    'react/jsx-dev-runtime': ReactJSXDevRuntime,
+    'react-native': ReactNativeRuntime,
+    '@openpeach/react-native': ReactNativeRuntime,
+    '__bridge__:mock-bus': MockBusBridge,
+    '__bridge__:expo-core': ExpoCoreBridge,
+    '__bridge__:storage': StorageBridge,
+    '__bridge__:expo-router': ExpoRouterBridge,
+    '__bridge__:reanimated': ReanimatedBridge,
+    '__bridge__:gesture-handler': GestureHandlerBridge,
+    '__bridge__:svg': SvgBridge,
+    '__bridge__:expo-extended': ExpoExtendedBridge,
+  };
+  (globalThis as any).__OPENPEACH_HOST_MODULES__ = hostModules;
+  return hostModules;
+}
+
+registerBrowserHostModules();
+
+async function loadStaticScript(url: string): Promise<void> {
+  if (typeof document === 'undefined') {
+    throw new Error(`Cannot load static bundle "${url}" outside a browser DOM.`);
+  }
+  await new Promise<void>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = url;
+    script.async = false;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error(`Failed to load static app bundle: ${url}`));
+    document.head.appendChild(script);
+  });
+}
+
+function resolveStaticComponent(mod: any): React.ComponentType<any> {
+  if (typeof mod === 'function') return mod;
+  if (mod && typeof mod.default === 'function') return mod.default;
+  if (mod && typeof mod.App === 'function') return mod.App;
+  if (mod && typeof mod.Root === 'function') return mod.Root;
+  if (mod && mod.default && typeof mod.default.default === 'function') return mod.default.default;
+  throw new Error(
+    'Static React Native bundle did not export a root React component (expected default, App, or Root export).'
+  );
+}
+
+function invokeNodePressHandler(node: any, x: number, y: number): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const event = {
+    nativeEvent: { locationX: x, locationY: y, pageX: x, pageY: y, timestamp: Date.now() },
+    persist() {},
+    preventDefault() {},
+    stopPropagation() {},
+  };
+  const handlers = [node.onPress, node.onClick, node.props?.onPress, node.props?.onClick];
+  for (const fn of handlers) {
+    if (typeof fn === 'function') {
+      fn(event);
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface BrowserReactNativeAppRuntimeOptions {
+  appBundleUrl?: string;
+  appModule?: unknown;
+  previewId?: string;
+  appName?: string;
+  device?: DevicePresetId | DevicePreset;
+  width?: number;
+  height?: number;
+  colorScheme?: ColorScheme;
+  dynamicTypeScale?: number;
+  onFrame?: (result: BrowserRenderResult) => void;
+}
+
+/**
+ * Client-side React Native / Expo runtime for self-contained `openpeach build` static exports.
+ * Executes the bundled RN app directly in the browser via OpenPeach's React Fiber reconciler,
+ * `MockBridgeBus`, `expo-router`, `reanimated`, `svg`, and `previewId`-isolated `storage.ts`
+ * with zero backend server or WebSocket connection.
+ */
+export async function createBrowserReactNativeAppRuntime(
+  options: BrowserReactNativeAppRuntimeOptions = {}
+) {
+  registerBrowserHostModules();
+
+  const sanitizedPreviewId = sanitizePreviewId(options.previewId || 'default') || 'default';
+  (globalThis as any).__OPENPEACH_PREVIEW_ID__ = sanitizedPreviewId;
+
+  let activePreset = resolveDevicePreset(options.device);
+  let width = options.width ?? activePreset.width;
+  let height = options.height ?? activePreset.height;
+  let theme: ThemeEnvironment = normalizeThemeEnvironment({
+    colorScheme: options.colorScheme,
+    dynamicTypeScale: options.dynamicTypeScale,
+  });
+
+  if (options.appBundleUrl && !options.appModule) {
+    (globalThis as any).__OPENPEACH_STATIC_APP_MODULE__ = undefined;
+    await loadStaticScript(options.appBundleUrl);
+  }
+
+  const rawModule =
+    options.appModule !== undefined
+      ? options.appModule
+      : (globalThis as any).__OPENPEACH_STATIC_APP_MODULE__;
+  const AppComponent = resolveStaticComponent(rawModule);
+
+  let frameNumber = 0;
+  let scrollY = 0;
+  let lastLayoutTree: any = null;
+  let lastResult: BrowserRenderResult | null = null;
+  const listeners = new Set<(res: BrowserRenderResult) => void>();
+  if (typeof options.onFrame === 'function') {
+    listeners.add(options.onFrame);
+  }
+
+  const scrollController = createBrowserScrollController({
+    minScroll: 0,
+    maxScroll: 480,
+    viewportSize: height,
+  });
+
+  let root: OpenPeachRoot | null = null;
+
+  function buildFrame(rawScene: any): BrowserRenderResult {
+    frameNumber += 1;
+    const isDark = theme.colorScheme === 'dark';
+    const rootBg = isDark ? '#0B0F19' : '#FFFFFF';
+    const contentNode: SceneNodeInput = rawScene
+      ? {
+          ...rawScene,
+          style: {
+            width,
+            minHeight: height,
+            ...(rawScene.style || {}),
+          },
+        }
+      : {
+          type: 'view',
+          testID: 'static-rn-empty',
+          style: { width, height, backgroundColor: rootBg },
+          children: [],
+        };
+
+    const statusBar = buildDeviceStatusBar(activePreset, {
+      style: getStatusBarStyleForColorScheme(theme.colorScheme),
+    });
+    const chromeOverlay = buildDeviceChromeOverlay(activePreset, {
+      colorScheme: theme.colorScheme,
+    });
+    const homeIndicator = buildHomeIndicator(activePreset, {
+      colorScheme: theme.colorScheme,
+    });
+
+    const viewportRoot: SceneNodeInput = {
+      type: 'view',
+      testID: 'static-rn-viewport',
+      style: {
+        width,
+        height,
+        backgroundColor: rootBg,
+        overflow: 'hidden',
+      },
+      children: [
+        {
+          type: 'view',
+          testID: 'static-rn-scroll-content',
+          presentationTransform: scrollY !== 0 ? { translateY: -scrollY } : undefined,
+          style: {
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width,
+            minHeight: height,
+          },
+          children: [contentNode],
+        },
+        statusBar,
+        ...(chromeOverlay ? [chromeOverlay] : []),
+        ...(homeIndicator ? [homeIndicator] : []),
+      ],
+    };
+
+    const laidOut = computeLayout(viewportRoot, { x: 0, y: 0, width, height }, { theme });
+    lastLayoutTree = laidOut;
+    const accessibilityTree = buildAccessibilityTree(laidOut);
+    const sceneHash = hashString(
+      JSON.stringify({
+        frameNumber,
+        previewId: sanitizedPreviewId,
+        width,
+        height,
+        scrollY,
+        colorScheme: theme.colorScheme,
+        dynamicTypeScale: theme.dynamicTypeScale,
+        a11y: accessibilityTree,
+      })
+    );
+
+    const result: BrowserRenderResult = {
+      target: 'rn-static',
+      screen: options.appName || 'rn-static',
+      scene: laidOut,
+      accessibilityTree,
+      frameNumber,
+      sceneHash,
+      state: {
+        mode: 'static',
+        platform: 'rn',
+        previewId: sanitizedPreviewId,
+        appName: options.appName || 'rn-static',
+        device: activePreset.id,
+        theme,
+        scrollY,
+        errors: root ? root.getErrors().length : 0,
+      },
+    };
+    lastResult = result;
+    return result;
+  }
+
+  function emitCurrentFrame(): BrowserRenderResult {
+    const res = buildFrame(root ? root.getSceneTree() : null);
+    for (const listener of listeners) {
+      try {
+        listener(res);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+    return res;
+  }
+
+  let initialized = false;
+  root = createOpenPeachRoot({
+    onCommit() {
+      if (initialized) {
+        emitCurrentFrame();
+      }
+    },
+  });
+
+  root.render(React.createElement(AppComponent, null));
+  initialized = true;
+  const initialResult = buildFrame(root.getSceneTree());
+
+  function getInteractiveRects(): Record<string, { x: number; y: number; width: number; height: number }> {
+    const rects: Record<string, { x: number; y: number; width: number; height: number }> = {};
+    const visit = (node: any) => {
+      if (!node || typeof node !== 'object') return;
+      const r = node.presentationRect || node.modelRect;
+      if (typeof node.testID === 'string' && node.testID.length > 0 && r) {
+        rects[node.testID] = { x: r.x, y: r.y, width: r.width, height: r.height };
+      }
+      if (Array.isArray(node.children)) {
+        for (const ch of node.children) visit(ch);
+      }
+    };
+    visit(lastLayoutTree);
+    return rects;
+  }
+
+  return {
+    getInteractiveRects,
+    getSnapshot(): BrowserRenderResult {
+      return lastResult || initialResult;
+    },
+    subscribe(listener: (res: BrowserRenderResult) => void): () => void {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    tap(x: number, y: number): BrowserRenderResult {
+      if (lastLayoutTree) {
+        const hitPath = collectHitPath(lastLayoutTree, x, y);
+        for (let i = hitPath.length - 1; i >= 0; i--) {
+          if (invokeNodePressHandler(hitPath[i], x, y)) {
+            break;
+          }
+        }
+      }
+      return emitCurrentFrame();
+    },
+    scrollBy(deltaY: number): BrowserRenderResult {
+      const next = scrollController.handleWheel(deltaY);
+      scrollY = Math.round(next.offset);
+      return emitCurrentFrame();
+    },
+    handleTouchStart(y: number, ts = Date.now()) {
+      scrollController.handleTouchStart(y, ts);
+    },
+    handleTouchMove(y: number, ts = Date.now()): BrowserRenderResult {
+      const next = scrollController.handleTouchMove(y, ts);
+      scrollY = Math.round(next.offset);
+      return emitCurrentFrame();
+    },
+    handleTouchEnd(ts = Date.now()): BrowserRenderResult {
+      const next = scrollController.handleTouchEnd(ts);
+      scrollY = Math.round(next.offset);
+      return emitCurrentFrame();
+    },
+    stepScroll(dtMs = 16.6667): BrowserRenderResult | null {
+      const st = scrollController.step(dtMs);
+      const nextY = Math.round(st.offset);
+      if (nextY === scrollY && st.settled) return null;
+      scrollY = nextY;
+      return emitCurrentFrame();
+    },
+    setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
+      activePreset = resolveDevicePreset(nextDevice);
+      width = activePreset.width;
+      height = activePreset.height;
+      scrollController.setBounds(480, height);
+      return emitCurrentFrame();
+    },
+    setTheme(patch: { colorScheme?: ColorScheme; dynamicTypeScale?: number }): BrowserRenderResult {
+      theme = normalizeThemeEnvironment({
+        colorScheme: patch.colorScheme ?? theme.colorScheme,
+        dynamicTypeScale: patch.dynamicTypeScale ?? theme.dynamicTypeScale,
+      });
+      return emitCurrentFrame();
+    },
+    destroy() {
+      listeners.clear();
+      if (root && !root.isUnmounted()) {
+        root.unmount();
+      }
+    },
+  };
+}
+
+export interface BrowserStaticSwiftWasmRuntimeOptions {
+  wasmUrl: string;
+  previewId?: string;
+  appName?: string;
+  device?: DevicePresetId | DevicePreset;
+  width?: number;
+  height?: number;
+  colorScheme?: ColorScheme;
+  dynamicTypeScale?: number;
+  files?: Record<string, string | Uint8Array>;
+  expectedEtag?: string | null;
+  cache?: WasmByteCacheStore | null;
+}
+
+/**
+ * Self-contained browser SwiftWasm runtime for `openpeach build` static exports.
+ * Loads the compiled `.wasm` from a `baseUrl`-relative path, wires `SwiftDataHost`
+ * (IndexedDB backend scoped by `previewId`) and `MockBridgeBus` into `openpeach_host`,
+ * and renders/handles taps completely offline without `/ws`.
+ */
+export async function createBrowserStaticSwiftWasmRuntime(
+  options: BrowserStaticSwiftWasmRuntimeOptions
+) {
+  const bootStartMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  const sanitizedPreviewId = sanitizePreviewId(options.previewId || 'default') || 'default';
+  (globalThis as any).__OPENPEACH_PREVIEW_ID__ = sanitizedPreviewId;
+
+  let activePreset = resolveDevicePreset(options.device);
+  let width = options.width ?? activePreset.width;
+  let height = options.height ?? activePreset.height;
+  let theme: ThemeEnvironment = normalizeThemeEnvironment({
+    colorScheme: options.colorScheme,
+    dynamicTypeScale: options.dynamicTypeScale,
+  });
+
+  const swiftDataHost = new SwiftDataHostStore({
+    previewId: sanitizedPreviewId,
+    backend: typeof indexedDB !== 'undefined' ? 'indexeddb' : 'memory',
+  });
+  if (typeof (swiftDataHost as any).ready === 'function') {
+    await (swiftDataHost as any).ready();
+  }
+
+  const wasmCache =
+    options.cache !== undefined
+      ? options.cache
+      : createIndexedDBWasmByteCache({ previewId: sanitizedPreviewId });
+
+  const loadedWasm = await loadSwiftWasmWithCache({
+    url: options.wasmUrl,
+    expectedEtag: options.expectedEtag,
+    cache: wasmCache,
+    revalidateEtag: false,
+  });
+
+  const hostImports = createDefaultOpenPeachHostImports({
+    db_exec: () => {
+      mockBridgeBus.recordCall('storage', 'swiftdata.db_exec', { previewId: sanitizedPreviewId }, { ok: true });
+      return 0;
+    },
+    db_query: () => {
+      mockBridgeBus.recordCall('storage', 'swiftdata.db_query', { previewId: sanitizedPreviewId }, { ok: true });
+      return 0;
+    },
+    sensor_read: () => {
+      const sensors = mockBridgeBus.getState().sensors;
+      mockBridgeBus.recordCall('sensors', 'sensor_read', {}, sensors);
+      return 0;
+    },
+    ble_scan: () => {
+      const ble = mockBridgeBus.getState().ble;
+      mockBridgeBus.recordCall('ble', 'ble_scan', {}, ble);
+      return 0;
+    },
+    media_pick: () => {
+      const picker = mockBridgeBus.getState().imagePicker;
+      mockBridgeBus.recordCall('image-picker', 'media_pick', {}, picker);
+      return 0;
+    },
+  });
+
+  const instStartMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+
+  const wasmHandle = await instantiateSwiftWasmLandmarks({
+    wasmModule: loadedWasm.module,
+    wasmBytes: loadedWasm.module ? undefined : loadedWasm.bytes,
+    files: options.files ?? {},
+    hostImports,
+  });
+
+  const instDurationMs =
+    (typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now()) - instStartMs;
+
+  let frameNumber = 0;
+  let scrollY = 0;
+  let lastPayload: SwiftUIScenePayload = wasmHandle.render(width, height, activePreset.scale);
+  let lastLayoutTree: any = null;
+  const scrollController = createBrowserScrollController({
+    minScroll: 0,
+    maxScroll: 480,
+    viewportSize: height,
+  });
+
+  const bootTelemetry: SwiftWasmBootTelemetry = {
+    ...loadedWasm.telemetry,
+    wasmCompileMs: Number(
+      (loadedWasm.telemetry.cacheHit
+        ? instDurationMs
+        : loadedWasm.telemetry.wasmCompileMs + instDurationMs
+      ).toFixed(2)
+    ),
+    firstFrameMs: Number(
+      (
+        (typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now()) - bootStartMs
+      ).toFixed(2)
+    ),
+  };
+
+  if (typeof window !== 'undefined') {
+    (window as any).__OPENPEACH_WASM_TELEMETRY__ = { ...bootTelemetry };
+  }
+
+  function buildFrame(payload: SwiftUIScenePayload): BrowserRenderResult {
+    lastPayload = payload;
+    frameNumber += 1;
+    const lowered = lowerSwiftUIScene(payload, {
+      width,
+      height,
+      colorScheme: theme.colorScheme,
+      dynamicTypeScale: theme.dynamicTypeScale,
+    });
+    const laidOut = computeLayout(lowered, { x: 0, y: 0, width, height }, { theme });
+    lastLayoutTree = laidOut;
+    const accessibilityTree = buildAccessibilityTree(laidOut);
+    const sceneHash = hashString(
+      JSON.stringify({
+        frameNumber,
+        previewId: sanitizedPreviewId,
+        screen: payload.screen,
+        scrollY,
+        colorScheme: theme.colorScheme,
+        dynamicTypeScale: theme.dynamicTypeScale,
+        a11yCount: accessibilityTree?.children?.length ?? 0,
+      })
+    );
+
+    return {
+      target: 'swiftui-static',
+      screen: payload.screen || options.appName || 'swiftui-static',
+      scene: laidOut,
+      accessibilityTree,
+      frameNumber,
+      sceneHash,
+      state: {
+        mode: 'static',
+        platform: 'swiftui',
+        previewId: sanitizedPreviewId,
+        appName: options.appName || 'swiftui-static',
+        device: activePreset.id,
+        theme,
+        scrollY,
+        swiftDataBackend: swiftDataHost.backend,
+      },
+    };
+  }
+
+  function getInteractiveRects(): Record<string, { x: number; y: number; width: number; height: number }> {
+    const rects: Record<string, { x: number; y: number; width: number; height: number }> = {};
+    const visit = (node: any) => {
+      if (!node || typeof node !== 'object') return;
+      const r = node.presentationRect || node.modelRect;
+      if (typeof node.testID === 'string' && node.testID.length > 0 && r) {
+        rects[node.testID] = { x: r.x, y: r.y, width: r.width, height: r.height };
+      }
+      if (Array.isArray(node.children)) {
+        for (const ch of node.children) visit(ch);
+      }
+    };
+    visit(lastLayoutTree);
+    return rects;
+  }
+
+  return {
+    swiftDataHost,
+    bootTelemetry,
+    getInteractiveRects,
+    getSnapshot(): BrowserRenderResult {
+      return buildFrame(wasmHandle.render(width, height, activePreset.scale));
+    },
+    tap(x: number, y: number): BrowserRenderResult {
+      let targetTestId: string | undefined;
+      if (lastLayoutTree) {
+        const hitPath = collectHitPath(lastLayoutTree, x, y);
+        for (let i = hitPath.length - 1; i >= 0; i--) {
+          if (typeof hitPath[i]?.testID === 'string' && hitPath[i].testID.length > 0) {
+            targetTestId = hitPath[i].testID;
+            break;
+          }
+        }
+      }
+      if (wasmHandle.hasGenericCAbi()) {
+        const evRes = wasmHandle.dispatchEvent({
+          type: 'tap',
+          x,
+          y,
+          testID: targetTestId ?? '',
+        });
+        if (evRes.ok) {
+          return buildFrame(evRes.scene);
+        }
+      }
+      return buildFrame(wasmHandle.render(width, height, activePreset.scale));
+    },
+    scrollBy(deltaY: number): BrowserRenderResult {
+      const next = scrollController.handleWheel(deltaY);
+      scrollY = Math.round(next.offset);
+      return buildFrame(lastPayload);
+    },
+    setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
+      activePreset = resolveDevicePreset(nextDevice);
+      width = activePreset.width;
+      height = activePreset.height;
+      scrollController.setBounds(480, height);
+      return buildFrame(wasmHandle.render(width, height, activePreset.scale));
+    },
+    setTheme(patch: { colorScheme?: ColorScheme; dynamicTypeScale?: number }): BrowserRenderResult {
+      theme = normalizeThemeEnvironment({
+        colorScheme: patch.colorScheme ?? theme.colorScheme,
+        dynamicTypeScale: patch.dynamicTypeScale ?? theme.dynamicTypeScale,
+      });
+      return buildFrame(lastPayload);
+    },
+  };
+}
+
 // Expose globally for `packages/web/public/index.html`
 if (typeof window !== 'undefined') {
   (window as any).OpenPeachBrowserRuntime = {
@@ -4372,6 +4973,8 @@ if (typeof window !== 'undefined') {
     createBrowserStickerSmashRuntime,
     createBrowserC1ShowcaseRuntime,
     createBrowserC3DemoRuntime,
+    createBrowserReactNativeAppRuntime,
+    createBrowserStaticSwiftWasmRuntime,
     createBrowserScrollController,
     createIndexedDBWasmByteCache,
     loadSwiftWasmWithCache,

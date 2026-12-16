@@ -69,6 +69,7 @@ import {
   type ResolvedReactNativeProject,
 } from '../../react-native/src/project-resolver.ts';
 import { HmrWatcher } from './hmr-watcher.ts';
+import { runBuildCommand } from './commands/build.ts';
 
 const REPO_ROOT = resolvePackageRoot();
 const WEB_PUBLIC_DIR = resolveWebPublicDir();
@@ -124,6 +125,7 @@ const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIM
 
 Usage:
   openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9] Auto-detect RN/Expo or SwiftUI project and launch live simulator with HMR
+  openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] Build self-contained static browser export (zero /ws server)
   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]             Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
   openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
@@ -570,6 +572,8 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
 } else if (cmd === 'run') {
   const { dirArg, port, hmr, devicePreset } = parseRunArgs(args);
   await runProject(dirArg, { port, hmr, devicePreset });
+} else if (cmd === 'build') {
+  await runBuildCommand(args);
 } else if (cmd === 'serve') {
   const rawPort = parseFlagValue(args, '--port');
   const port = rawPort ? Number(rawPort) : 4173;
