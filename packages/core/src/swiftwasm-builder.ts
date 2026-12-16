@@ -14,7 +14,12 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { scanSwiftUIProject, type ScannedSwiftUIProject } from './swiftui-project-scanner.ts';
+import {
+  scanSwiftUIProject,
+  type ScannedSwiftPackageDependency,
+  type ScannedSwiftUIProject,
+  type SwiftPackageDiagnostic,
+} from './swiftui-project-scanner.ts';
 
 const DEFAULT_WORKSPACE_ROOT = path.resolve(import.meta.dir, '../../..');
 const DEFAULT_SWIFT_SDK = 'swift-6.4.3-RELEASE_wasm';
@@ -111,6 +116,150 @@ export interface BuildSwiftWasmOptions {
   swiftLanguageMode?: SwiftLanguageMode;
 }
 
+export interface ExternalPackageCompatibilityRule {
+  /** Canonical lowercase SwiftPM package identities matched by this rule. */
+  identities: string[];
+  /** Optional product names matched by this rule (case-insensitive). */
+  products?: string[];
+  /** `'shim'` maps to an available OpenPeach local SDK target; `'skip'` skips with structured warning. */
+  action: 'shim' | 'skip';
+  /** Local OpenPeach SDK target name when `action === 'shim'`. */
+  shimTarget?: string;
+  /** Human-readable explanation included in structured diagnostics. */
+  reason: string;
+}
+
+export const KNOWN_INCOMPATIBLE_SWIFT_PACKAGES: readonly ExternalPackageCompatibilityRule[] = [
+  {
+    identities: ['sparkle'],
+    products: ['Sparkle'],
+    action: 'skip',
+    reason: 'Sparkle is a macOS-only binary framework incompatible with SwiftWasm/WASI.',
+  },
+  {
+    identities: ['firebase-ios-sdk'],
+    products: [
+      'FirebaseCore',
+      'FirebaseAnalytics',
+      'FirebaseAuth',
+      'FirebaseFirestore',
+      'FirebaseCrashlytics',
+      'FirebaseMessaging',
+    ],
+    action: 'skip',
+    reason: 'Firebase iOS SDK depends on Apple-only binary XCFrameworks and Objective-C runtimes.',
+  },
+  {
+    identities: ['swift-package-manager-google-mobile-ads', 'googlemobileads'],
+    products: ['GoogleMobileAds'],
+    action: 'skip',
+    reason: 'GoogleMobileAds is an iOS-only binary XCFramework incompatible with SwiftWasm/WASI.',
+  },
+  {
+    identities: ['realm-swift', 'realm-core'],
+    products: ['RealmSwift', 'Realm'],
+    action: 'skip',
+    reason: 'RealmSwift requires native Apple C++/Objective-C binary targets unsupported on WASI.',
+  },
+  {
+    identities: ['sentry-cocoa'],
+    products: ['Sentry'],
+    action: 'skip',
+    reason: 'Sentry Cocoa relies on Apple Mach/Objective-C crash reporting APIs unsupported on WASI.',
+  },
+  {
+    identities: ['lottie-ios'],
+    products: ['Lottie'],
+    action: 'skip',
+    reason: 'lottie-ios depends on UIKit/AppKit CoreAnimation APIs unavailable in SwiftWasm.',
+  },
+  {
+    identities: ['kingfisher'],
+    products: ['Kingfisher'],
+    action: 'skip',
+    reason: 'Kingfisher depends on UIKit/AppKit/ImageIO APIs unavailable in SwiftWasm.',
+  },
+  {
+    identities: ['sdwebimage', 'sdwebimageswiftui'],
+    products: ['SDWebImage', 'SDWebImageSwiftUI'],
+    action: 'skip',
+    reason: 'SDWebImage depends on Objective-C/UIKit image decoders unavailable in SwiftWasm.',
+  },
+  {
+    identities: ['snapkit'],
+    products: ['SnapKit'],
+    action: 'skip',
+    reason: 'SnapKit depends on UIKit/AppKit AutoLayout APIs unavailable in SwiftWasm.',
+  },
+  {
+    identities: ['alamofire'],
+    products: ['Alamofire'],
+    action: 'skip',
+    reason: 'Alamofire depends on Darwin URLSession/CFNetwork APIs unavailable in SwiftWasm.',
+  },
+  {
+    identities: ['purchases-ios'],
+    products: ['RevenueCat'],
+    action: 'skip',
+    reason: 'RevenueCat depends on Apple StoreKit APIs unavailable in SwiftWasm.',
+  },
+  {
+    identities: ['facebook-ios-sdk'],
+    products: ['FacebookCore', 'FacebookLogin'],
+    action: 'skip',
+    reason: 'Facebook iOS SDK depends on UIKit/Objective-C APIs unavailable in SwiftWasm.',
+  },
+  {
+    identities: ['swift-charts', 'charts'],
+    products: ['Charts'],
+    action: 'shim',
+    shimTarget: 'Charts',
+    reason: 'Mapped Charts dependency to OpenPeach built-in clean-room Charts SDK target.',
+  },
+  {
+    identities: ['swiftdata'],
+    products: ['SwiftData'],
+    action: 'shim',
+    shimTarget: 'SwiftData',
+    reason: 'Mapped SwiftData dependency to OpenPeach built-in clean-room SwiftData SDK target.',
+  },
+];
+
+export interface ResolvedSwiftPackageEntry {
+  identity: string;
+  url: string;
+  /** Exact SwiftPM `.package(...)` declaration line emitted into ephemeral `Package.swift`. */
+  packageClause: string;
+  pinningStrategy: 'resolved-revision' | 'resolved-version' | 'manifest-requirement' | 'local-path';
+  revision?: string;
+  version?: string;
+  branch?: string;
+  products: Array<{ name: string; package: string }>;
+}
+
+export interface ResolvedExternalDependenciesResult {
+  emittedDependencies: ResolvedSwiftPackageEntry[];
+  skippedDependencies: ScannedSwiftPackageDependency[];
+  shimmedDependencies: Array<{
+    dependency: ScannedSwiftPackageDependency;
+    shimTarget: string;
+  }>;
+  diagnostics: SwiftPackageDiagnostic[];
+}
+
+export interface PreparedEphemeralSwiftWasmPackage {
+  projectDir: string;
+  projectHash: string;
+  cacheDir: string;
+  packageSwiftPath: string;
+  packageSwiftContent: string;
+  discoveredTargets: DiscoveredSdkTarget[];
+  appLanguageMode: SwiftLanguageMode;
+  resolvedExternalDependencies: ResolvedExternalDependenciesResult;
+  resourceFiles: Record<string, string>;
+  scan: ScannedSwiftUIProject;
+}
+
 export interface SwiftWasmBuildResult {
   projectDir: string;
   projectHash: string;
@@ -131,6 +280,10 @@ export interface SwiftWasmBuildResult {
   discoveredSdkTargets: string[];
   /** Swift language mode applied to the compiled app executable target. */
   appLanguageMode: SwiftLanguageMode;
+  /** Resolved external SwiftPM dependencies emitted/shimmed/skipped in ephemeral Package.swift. */
+  resolvedExternalDependencies: ResolvedExternalDependenciesResult;
+  /** Structured diagnostics from scanning and resolving external SwiftPM dependencies. */
+  packageDiagnostics: SwiftPackageDiagnostic[];
 }
 
 interface CacheMeta {
@@ -325,13 +478,188 @@ export function detectAppSwiftLanguageMode(scan: ScannedSwiftUIProject): SwiftLa
   return 'v6';
 }
 
+function escapeSwiftString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function findCompatibilityRule(
+  dep: ScannedSwiftPackageDependency
+): ExternalPackageCompatibilityRule | null {
+  const idLower = dep.identity.toLowerCase();
+  const prodLowers = new Set(dep.products.map((p) => p.toLowerCase()));
+  for (const rule of KNOWN_INCOMPATIBLE_SWIFT_PACKAGES) {
+    if (rule.identities.includes(idLower)) return rule;
+    if (rule.products?.some((p) => prodLowers.has(p.toLowerCase()))) return rule;
+  }
+  return null;
+}
+
+/**
+ * Resolves discovered external SwiftPM dependencies into ephemeral `Package.swift`
+ * clauses (preferring exact pinned revisions/versions from `Package.resolved`),
+ * local OpenPeach SDK shims, or structured skip diagnostics for unsupported
+ * binary/Apple-only packages. Strictly read-only.
+ */
+export function resolveExternalSwiftDependencies(
+  scan: ScannedSwiftUIProject,
+  discoveredTargets: AppleFrameworkTargetSpec[] = [...CORE_SDK_TARGETS]
+): ResolvedExternalDependenciesResult {
+  const availableSdkTargets = new Set(discoveredTargets.map((t) => t.name));
+  const emittedDependencies: ResolvedSwiftPackageEntry[] = [];
+  const skippedDependencies: ScannedSwiftPackageDependency[] = [];
+  const shimmedDependencies: Array<{
+    dependency: ScannedSwiftPackageDependency;
+    shimTarget: string;
+  }> = [];
+  const diagnostics: SwiftPackageDiagnostic[] = [...(scan.packageDiagnostics ?? [])];
+  const existingDiagKeys = new Set(
+    diagnostics.map((d) => `${d.code}:${d.packageIdentity ?? ''}:${d.productName ?? ''}`)
+  );
+
+  const pushUniqueDiagnostic = (diag: SwiftPackageDiagnostic) => {
+    const key = `${diag.code}:${diag.packageIdentity ?? ''}:${diag.productName ?? ''}`;
+    if (!existingDiagKeys.has(key)) {
+      existingDiagKeys.add(key);
+      diagnostics.push(diag);
+    }
+  };
+
+  for (const dep of scan.swiftPackageDependencies ?? []) {
+    // 1. Skip binary targets (.binaryTarget / .xcframework) cleanly
+    if (dep.isBinaryTarget) {
+      skippedDependencies.push(dep);
+      pushUniqueDiagnostic({
+        code: 'UNSUPPORTED_BINARY_TARGET',
+        severity: 'warning',
+        message: `Skipping unsupported binary target "${dep.name ?? dep.identity}" (${dep.url}) for SwiftWasm/WASI.`,
+        packageIdentity: dep.identity,
+        packageUrl: dep.url,
+        productName: dep.products[0],
+      });
+      continue;
+    }
+
+    // 2. Check known Apple-only / UIKit-incompatible / shimmable package table
+    const rule = findCompatibilityRule(dep);
+    if (rule) {
+      if (rule.action === 'shim' && rule.shimTarget && availableSdkTargets.has(rule.shimTarget)) {
+        shimmedDependencies.push({ dependency: dep, shimTarget: rule.shimTarget });
+        pushUniqueDiagnostic({
+          code: 'APPLE_ONLY_PACKAGE_SHIMMED',
+          severity: 'info',
+          message: `${rule.reason} (package "${dep.identity}" -> OpenPeach "${rule.shimTarget}")`,
+          packageIdentity: dep.identity,
+          packageUrl: dep.url,
+          shimTarget: rule.shimTarget,
+        });
+        continue;
+      }
+
+      skippedDependencies.push(dep);
+      pushUniqueDiagnostic({
+        code: 'APPLE_ONLY_PACKAGE_SKIPPED',
+        severity: 'warning',
+        message: `Skipping incompatible external package "${dep.identity}": ${rule.reason}`,
+        packageIdentity: dep.identity,
+        packageUrl: dep.url,
+        productName: dep.products[0],
+      });
+      continue;
+    }
+
+    // 3. Emit compatible SwiftPM dependency with Package.resolved pinning when available
+    const pin = dep.resolvedPin;
+    const effectiveUrl = pin?.location || dep.url;
+    let packageClause: string;
+    let pinningStrategy: ResolvedSwiftPackageEntry['pinningStrategy'];
+    let revision: string | undefined;
+    let version: string | undefined;
+    let branch: string | undefined;
+
+    if (dep.requirement.kind === 'localPath') {
+      const resolvedLocalPath = path.resolve(scan.rootDir, dep.requirement.path ?? dep.url);
+      packageClause = `.package(path: "${escapeSwiftString(resolvedLocalPath)}")`;
+      pinningStrategy = 'local-path';
+    } else if (pin?.revision) {
+      revision = pin.revision;
+      version = pin.version;
+      branch = pin.branch;
+      const versionComment = pin.version ? ` /* pinned v${pin.version} */` : '';
+      packageClause = `.package(url: "${escapeSwiftString(effectiveUrl)}", revision: "${escapeSwiftString(pin.revision)}")${versionComment}`;
+      pinningStrategy = 'resolved-revision';
+    } else if (pin?.version) {
+      version = pin.version;
+      packageClause = `.package(url: "${escapeSwiftString(effectiveUrl)}", exact: "${escapeSwiftString(pin.version)}")`;
+      pinningStrategy = 'resolved-version';
+    } else if (pin?.branch) {
+      branch = pin.branch;
+      packageClause = `.package(url: "${escapeSwiftString(effectiveUrl)}", branch: "${escapeSwiftString(pin.branch)}")`;
+      pinningStrategy = 'resolved-version';
+    } else {
+      pinningStrategy = 'manifest-requirement';
+      const req = dep.requirement;
+      switch (req.kind) {
+        case 'exactVersion':
+          version = req.version ?? req.minimumVersion ?? '1.0.0';
+          packageClause = `.package(url: "${escapeSwiftString(effectiveUrl)}", exact: "${escapeSwiftString(version)}")`;
+          break;
+        case 'upToNextMinorVersion':
+          version = req.version ?? req.minimumVersion ?? '1.0.0';
+          packageClause = `.package(url: "${escapeSwiftString(effectiveUrl)}", .upToNextMinor(from: "${escapeSwiftString(version)}"))`;
+          break;
+        case 'versionRange':
+          version = req.minimumVersion ?? '1.0.0';
+          packageClause = `.package(url: "${escapeSwiftString(effectiveUrl)}", "${escapeSwiftString(req.minimumVersion ?? '1.0.0')}"..<"${escapeSwiftString(req.maximumVersion ?? '2.0.0')}")`;
+          break;
+        case 'branch':
+          branch = req.branch ?? 'main';
+          packageClause = `.package(url: "${escapeSwiftString(effectiveUrl)}", branch: "${escapeSwiftString(branch)}")`;
+          break;
+        case 'revision':
+          revision = req.revision ?? '';
+          packageClause = `.package(url: "${escapeSwiftString(effectiveUrl)}", revision: "${escapeSwiftString(revision)}")`;
+          break;
+        case 'upToNextMajorVersion':
+        default:
+          version = req.version ?? req.minimumVersion ?? '1.0.0';
+          packageClause = `.package(url: "${escapeSwiftString(effectiveUrl)}", from: "${escapeSwiftString(version)}")`;
+          break;
+      }
+    }
+
+    const products = dep.products.map((prodName) => ({
+      name: prodName,
+      package: dep.identity,
+    }));
+
+    emittedDependencies.push({
+      identity: dep.identity,
+      url: effectiveUrl,
+      packageClause,
+      pinningStrategy,
+      ...(revision ? { revision } : {}),
+      ...(version ? { version } : {}),
+      ...(branch ? { branch } : {}),
+      products,
+    });
+  }
+
+  return {
+    emittedDependencies,
+    skippedDependencies,
+    shimmedDependencies,
+    diagnostics,
+  };
+}
+
 function computeToolchainHash(
   workspaceRoot: string,
   swiftSdk: string,
   appStructName: string | null,
   rootViewName: string | null,
   discoveredTargets: DiscoveredSdkTarget[],
-  appLanguageMode: SwiftLanguageMode
+  appLanguageMode: SwiftLanguageMode,
+  resolvedExternalDeps?: ResolvedExternalDependenciesResult
 ): string {
   const hash = createHash('sha256');
   hash.update(`bridge:${BRIDGE_GENERATOR_VERSION}\n`);
@@ -340,6 +668,13 @@ function computeToolchainHash(
   hash.update(`rootView:${rootViewName ?? ''}\n`);
   hash.update(`appLanguageMode:${appLanguageMode}\n`);
   hash.update(`targets:${discoveredTargets.map((t) => t.name).join(',')}\n`);
+  if (resolvedExternalDeps && resolvedExternalDeps.emittedDependencies.length > 0) {
+    hash.update(
+      `externalDeps:${resolvedExternalDeps.emittedDependencies
+        .map((d) => `${d.identity}:${d.packageClause}:${d.products.map((p) => p.name).join('+')}`)
+        .join('|')}\n`
+    );
+  }
 
   for (const target of discoveredTargets) {
     for (const abs of target.swiftFiles) {
@@ -465,7 +800,8 @@ function detectFallbackViewName(scan: ScannedSwiftUIProject): string {
 
 export function generatePackageSwift(
   discoveredTargets: AppleFrameworkTargetSpec[] = [...CORE_SDK_TARGETS],
-  appLanguageMode: SwiftLanguageMode = 'v5'
+  appLanguageMode: SwiftLanguageMode = 'v5',
+  externalDependencies?: ResolvedExternalDependenciesResult
 ): string {
   const availableNames = new Set(discoveredTargets.map((t) => t.name));
 
@@ -480,7 +816,23 @@ export function generatePackageSwift(
     })
     .join('\n');
 
-  const execDeps = discoveredTargets.map((t) => `"${t.name}"`).join(', ');
+  const emittedExt = externalDependencies?.emittedDependencies ?? [];
+  const packageDependenciesBlock =
+    emittedExt.length > 0
+      ? `\n    dependencies: [\n${emittedExt
+          .map((d) => `        ${d.packageClause},`)
+          .join('\n')}\n    ],`
+      : '';
+
+  const execDepEntries: string[] = discoveredTargets.map((t) => `"${t.name}"`);
+  for (const ext of emittedExt) {
+    for (const prod of ext.products) {
+      execDepEntries.push(
+        `.product(name: "${escapeSwiftString(prod.name)}", package: "${escapeSwiftString(prod.package)}")`
+      );
+    }
+  }
+  const execDeps = execDepEntries.join(', ');
   const langModeSetting =
     appLanguageMode === 'v5' ? '.swiftLanguageMode(.v5)' : '.swiftLanguageMode(.v6)';
 
@@ -491,7 +843,7 @@ let package = Package(
     name: "${TARGET_NAME}",
     products: [
         .executable(name: "${TARGET_NAME}", targets: ["${TARGET_NAME}"]),
-    ],
+    ],${packageDependenciesBlock}
     targets: [
 ${targetBlocks}
         .executableTarget(
@@ -939,6 +1291,69 @@ function syncSdkTargetSymlinks(cacheDir: string, discoveredTargets: DiscoveredSd
   }
 }
 
+function assertCacheOutsideProjectDir(cacheDir: string, projectRootDir: string): void {
+  const rel = path.relative(projectRootDir, cacheDir);
+  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+    throw new Error(
+      `Refusing to write ephemeral SwiftWasm workspace inside scanned project directory ("${cacheDir}" is inside "${projectRootDir}")`
+    );
+  }
+}
+
+/**
+ * Scans a SwiftUI project read-only, resolves external SwiftPM dependencies,
+ * and materializes an ephemeral SwiftPM workspace under `cacheRoot/<project-hash>/`
+ * (NEVER inside the scanned project directory).
+ */
+export function prepareEphemeralSwiftWasmPackage(
+  projectDir: string,
+  options: BuildSwiftWasmOptions = {}
+): PreparedEphemeralSwiftWasmPackage {
+  const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
+  const cacheRoot = path.resolve(
+    options.cacheRoot ?? path.join(workspaceRoot, '.build/swiftwasm-cache')
+  );
+
+  const scan = scanSwiftUIProject(projectDir);
+  const projectHash = sha256Hex(scan.rootDir).slice(0, 16);
+  const cacheDir = path.join(cacheRoot, projectHash);
+  assertCacheOutsideProjectDir(cacheDir, scan.rootDir);
+
+  const discoveredTargets = discoverAvailableSdkTargets(workspaceRoot);
+  const appLanguageMode: SwiftLanguageMode =
+    options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
+  const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
+
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const packageSwiftContent = generatePackageSwift(
+    discoveredTargets,
+    appLanguageMode,
+    resolvedExternalDependencies
+  );
+  const packageSwiftPath = path.join(cacheDir, 'Package.swift');
+  writeFileIfChanged(packageSwiftPath, packageSwiftContent);
+  syncSdkTargetSymlinks(cacheDir, discoveredTargets);
+  syncAppSources(cacheDir, scan);
+  writeFileIfChanged(
+    path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift'),
+    generateWasmBridgeSwift(scan)
+  );
+  const resourceFiles = syncJsonResources(cacheDir, scan);
+
+  return {
+    projectDir: scan.rootDir,
+    projectHash,
+    cacheDir,
+    packageSwiftPath,
+    packageSwiftContent,
+    discoveredTargets,
+    appLanguageMode,
+    resolvedExternalDependencies,
+    resourceFiles,
+    scan,
+  };
+}
+
 /**
  * Scans an arbitrary SwiftUI project directory, generates an ephemeral SwiftPM
  * package under `.build/swiftwasm-cache/<project-hash>/`, and compiles it to
@@ -958,6 +1373,7 @@ export function buildSwiftWasmProject(
   const scan = scanSwiftUIProject(projectDir);
   const projectHash = sha256Hex(scan.rootDir).slice(0, 16);
   const cacheDir = path.join(cacheRoot, projectHash);
+  assertCacheOutsideProjectDir(cacheDir, scan.rootDir);
   const cachedWasmPath = path.join(cacheDir, 'app.wasm');
   const cacheMetaPath = path.join(cacheDir, 'cache-meta.json');
 
@@ -965,6 +1381,7 @@ export function buildSwiftWasmProject(
   const discoveredTargetNames = discoveredTargets.map((t) => t.name);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
+  const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
 
   const toolchainHash = computeToolchainHash(
     workspaceRoot,
@@ -972,7 +1389,8 @@ export function buildSwiftWasmProject(
     scan.appStructName,
     scan.rootViewName,
     discoveredTargets,
-    appLanguageMode
+    appLanguageMode,
+    resolvedExternalDependencies
   );
   const buildKey = sha256Hex(`${scan.sourceSha256}:${toolchainHash}`);
 
@@ -1017,6 +1435,8 @@ export function buildSwiftWasmProject(
             resourceFiles,
             discoveredSdkTargets: discoveredTargetNames,
             appLanguageMode,
+            resolvedExternalDependencies,
+            packageDiagnostics: resolvedExternalDependencies.diagnostics,
           };
         }
       }
@@ -1030,10 +1450,10 @@ export function buildSwiftWasmProject(
   fs.rmSync(cachedWasmPath, { force: true });
   fs.rmSync(cacheMetaPath, { force: true });
 
-  // 1. Generate ephemeral SwiftPM manifest & dynamically link OpenPeachSwiftUI SDK + optional Apple-framework modules
+  // 1. Generate ephemeral SwiftPM manifest & dynamically link OpenPeachSwiftUI SDK + optional Apple-framework modules + resolved external deps
   writeFileIfChanged(
     path.join(cacheDir, 'Package.swift'),
-    generatePackageSwift(discoveredTargets, appLanguageMode)
+    generatePackageSwift(discoveredTargets, appLanguageMode, resolvedExternalDependencies)
   );
   syncSdkTargetSymlinks(cacheDir, discoveredTargets);
 
@@ -1200,5 +1620,7 @@ export function buildSwiftWasmProject(
     resourceFiles,
     discoveredSdkTargets: discoveredTargetNames,
     appLanguageMode,
+    resolvedExternalDependencies,
+    packageDiagnostics: resolvedExternalDependencies.diagnostics,
   };
 }

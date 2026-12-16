@@ -315,6 +315,11 @@ export type {
 
 export {
   scanSwiftUIProject,
+  deriveSwiftPackageIdentity,
+  parsePackageResolved,
+  parsePackageSwiftDependencies,
+  parsePbxprojSwiftPackages,
+  scanSwiftPackageDependencies,
   SwiftProjectNotFoundError,
 } from './swiftui-project-scanner.ts';
 export type {
@@ -322,15 +327,24 @@ export type {
   ScannedAssetVariant,
   ScannedAssetImageset,
   ScannedJsonResource,
+  SwiftPackageRequirementKind,
+  SwiftPackageRequirement,
+  SwiftPackageResolvedPin,
+  ScannedSwiftPackageDependency,
+  SwiftPackageDiagnosticCode,
+  SwiftPackageDiagnostic,
   ScannedSwiftUIProject,
 } from './swiftui-project-scanner.ts';
 
 export {
   CORE_SDK_TARGETS,
   OPTIONAL_APPLE_FRAMEWORK_TARGETS,
+  KNOWN_INCOMPATIBLE_SWIFT_PACKAGES,
   discoverAvailableSdkTargets,
   detectAppSwiftLanguageMode,
+  resolveExternalSwiftDependencies,
   generatePackageSwift,
+  prepareEphemeralSwiftWasmPackage,
   buildSwiftWasmProject,
   SwiftWasmBuildError,
 } from './swiftwasm-builder.ts';
@@ -338,6 +352,10 @@ export type {
   SwiftLanguageMode,
   AppleFrameworkTargetSpec,
   DiscoveredSdkTarget,
+  ExternalPackageCompatibilityRule,
+  ResolvedSwiftPackageEntry,
+  ResolvedExternalDependenciesResult,
+  PreparedEphemeralSwiftWasmPackage,
   SwiftCompilerDiagnostic,
   BuildSwiftWasmOptions,
   SwiftWasmBuildResult,
