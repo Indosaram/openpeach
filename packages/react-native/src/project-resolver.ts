@@ -23,6 +23,10 @@ import {
   type BundleReactNativeOptions,
   type BundledReactNativeApp,
 } from './bundler.ts';
+import {
+  hasImplementedBridge,
+  listImplementedBridgePackages,
+} from './bridges/registry.ts';
 
 // ============================================================================
 // Constants & Types
@@ -60,20 +64,18 @@ const IGNORED_DIRS = new Set([
   'coverage',
 ]);
 
-/** Core modules handled by OpenPeach's runtime or Expo adapter shims. */
+/** Core modules handled by OpenPeach's runtime, unified bridge registry, or Expo adapter shims. */
 const CORE_SHIMMED_PACKAGES = new Set([
   'react',
   'react-dom',
   'react-native',
   '@openpeach/react-native',
+  ...listImplementedBridgePackages(),
   'expo',
   'expo-router',
   'expo-status-bar',
-  'expo-image',
-  'expo-font',
   'expo-symbols',
   'expo-haptics',
-  'expo-image-picker',
   'expo-media-library',
   '@expo/vector-icons',
   '@expo/ui',
@@ -514,7 +516,7 @@ function discoverLocalNodeModules(
   }
 
   for (const name of candidateNames) {
-    if (CORE_SHIMMED_PACKAGES.has(name)) continue;
+    if (CORE_SHIMMED_PACKAGES.has(name) || hasImplementedBridge(name)) continue;
     const resolved = resolveLocalNodeModule(projectDir, name, platform);
     if (resolved) {
       result[name] = resolved;
@@ -1104,19 +1106,26 @@ export function createProjectResolverPlugin(
       }));
 
       // 3. Common Expo / RN / React Navigation ecosystem adapters
+      // Never intercept packages backed by an implemented bridge in the unified BRIDGE_REGISTRY
+      // (e.g. expo-image, expo-font, expo-image-picker, expo-location, AsyncStorage, SecureStore).
       build.onResolve(
         {
           filter:
-            /^(react-native-safe-area-context|expo|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|elements)|expo-image|expo-font|expo-symbols|@expo\/ui(\/.*)?|expo-image-picker|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar)$/,
+            /^(react-native-safe-area-context|expo|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|elements)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar)$/,
         },
-        (args) => ({
-          path: args.path.startsWith('@expo/ui')
-            ? '@expo/ui'
-            : args.path.startsWith('expo-router')
-              ? 'expo-router'
-              : args.path,
-          namespace: 'openpeach-project-adapter',
-        })
+        (args) => {
+          if (hasImplementedBridge(args.path)) {
+            return undefined;
+          }
+          return {
+            path: args.path.startsWith('@expo/ui')
+              ? '@expo/ui'
+              : args.path.startsWith('expo-router')
+                ? 'expo-router'
+                : args.path,
+            namespace: 'openpeach-project-adapter',
+          };
+        }
       );
 
       // 4. @expo/material-symbols/*.xml
@@ -1190,51 +1199,8 @@ export function createProjectResolverPlugin(
               loader: 'js',
             };
 
-          case 'expo-image':
-            return {
-              contents: `
-                import React from 'react';
-                import { Image as RNImage } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
-                export function Image(props = {}) {
-                  return React.createElement(RNImage, {
-                    ...props,
-                    contentFit: props.contentFit ?? 'contain',
-                  });
-                }
-                export default { Image };
-              `,
-              loader: 'js',
-            };
-
-          case 'expo-font':
-            return {
-              contents: `
-                const loadedFonts = new Map();
-                export async function loadAsync(fontMap) {
-                  if (fontMap && typeof fontMap === 'object') {
-                    for (const [name, src] of Object.entries(fontMap)) {
-                      loadedFonts.set(name, src);
-                    }
-                  }
-                }
-                export function isLoaded(name) {
-                  return loadedFonts.has(name);
-                }
-                export function isLoading(_name) {
-                  return false;
-                }
-                export function useFonts(fontMap) {
-                  if (fontMap && typeof fontMap === 'object') {
-                    for (const [name, src] of Object.entries(fontMap)) {
-                      loadedFonts.set(name, src);
-                    }
-                  }
-                  return [true, null];
-                }
-                export default { loadAsync, isLoaded, isLoading, useFonts };
-              `,
-              loader: 'js',
-            };
+          // `expo-image` and `expo-font` are served exclusively by the unified bridge registry
+          // (`bridges/registry.ts` -> `bridges/expo-core.ts`) via `createMetroCompatPlugin`.
 
           case 'expo-symbols':
             return {
@@ -1355,16 +1321,8 @@ export function createProjectResolverPlugin(
               loader: 'js',
             };
 
-          case 'expo-image-picker':
-            return {
-              contents: `
-                export async function launchImageLibraryAsync() {
-                  return { canceled: true, assets: null };
-                }
-                export default { launchImageLibraryAsync };
-              `,
-              loader: 'js',
-            };
+          // `expo-image-picker` is served exclusively by the unified bridge registry
+          // (`bridges/registry.ts` -> `bridges/expo-core.ts`) via `createMetroCompatPlugin`.
 
           case 'expo-media-library':
             return {
@@ -1844,7 +1802,12 @@ export function createProjectResolverPlugin(
       // 8. Local project `node_modules` pure-JS package resolution
       build.onResolve({ filter: /^[^./]/ }, (args) => {
         const parsed = parsePackageSpecifier(args.path);
-        if (!parsed || CORE_SHIMMED_PACKAGES.has(parsed.pkgName)) {
+        if (
+          !parsed ||
+          CORE_SHIMMED_PACKAGES.has(parsed.pkgName) ||
+          hasImplementedBridge(args.path) ||
+          hasImplementedBridge(parsed.pkgName)
+        ) {
           return undefined;
         }
         const localPkg = resolveLocalNodeModule(resolved.projectDir, args.path, platform);
@@ -1859,8 +1822,12 @@ export function createProjectResolverPlugin(
 
 /**
  * Convenience helper that resolves any arbitrary RN/Expo project directory and
- * bundles it via `bundleReactNativeApp` with `createProjectResolverPlugin` +
- * `createMetroCompatPlugin`. Never mutates the target project directory.
+ * bundles it via `bundleReactNativeApp` with strict plugin precedence:
+ *   1. `createMetroCompatPlugin` (authoritative `BRIDGE_REGISTRY` bridges + React/RN)
+ *   2. `createProjectResolverPlugin` (project assets, tsconfig aliases, ecosystem adapters)
+ *   3. Caller-provided `options.plugins`
+ *   4. `createCommunityStubFallbackPlugin` (generic fallback stub for unshimmed modules)
+ * Never mutates the target project directory.
  */
 export async function bundleResolvedReactNativeProject(
   projectDirOrResolved: string | ResolvedReactNativeProject,
@@ -1876,6 +1843,9 @@ export async function bundleResolvedReactNativeProject(
     platform: options.platform,
   });
 
+  // `bundleReactNativeApp` prepends `createMetroCompatPlugin` (registry-backed real bridges)
+  // before `plugins` and appends `createCommunityStubFallbackPlugin` after `plugins`,
+  // guaranteeing real bridges always take precedence over project adapters and generic stubs.
   const bundled = await bundleReactNativeApp({
     entryPath: project.entryPath,
     outDir: options.outDir,
