@@ -39,6 +39,7 @@ export interface BundledReactNativeApp {
 }
 
 const OPENPEACH_RN_RUNTIME_PATH = path.resolve(import.meta.dir, './index.ts');
+const OPENPEACH_EXPO_CORE_PATH = path.resolve(import.meta.dir, './bridges/expo-core.ts');
 const REAL_REACT_PATH = require.resolve('react');
 const REAL_REACT_JSX_RUNTIME_PATH = require.resolve('react/jsx-runtime');
 const REAL_REACT_JSX_DEV_RUNTIME_PATH = require.resolve('react/jsx-dev-runtime');
@@ -96,10 +97,54 @@ export function createMetroCompatPlugin(
         }
       );
 
-      // Keep the absolute host React & OpenPeach RN runtime module paths external so
-      // the bundled ESM file imports the exact same singleton instances as `reconciler.ts`.
+      // Expo core bridges: expo-location, expo-image, expo-font, expo-image-picker
+      build.onResolve(
+        { filter: /^(expo-location|expo-image|expo-font|expo-image-picker)$/ },
+        (args) => {
+          if (args.path in extraAliases) {
+            return { path: path.resolve(extraAliases[args.path]!) };
+          }
+          return { path: args.path, namespace: 'openpeach-expo-bridge' };
+        }
+      );
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-expo-bridge' }, (args) => {
+        const corePath = JSON.stringify(OPENPEACH_EXPO_CORE_PATH);
+        if (args.path === 'expo-location') {
+          return {
+            contents: `import { ExpoLocation } from ${corePath};\nexport const { PermissionStatus, Accuracy, requestForegroundPermissionsAsync, getForegroundPermissionsAsync, getCurrentPositionAsync, watchPositionAsync } = ExpoLocation;\nexport default ExpoLocation;\n`,
+            loader: 'js',
+          };
+        }
+        if (args.path === 'expo-image') {
+          return {
+            contents: `import { ExpoImage } from ${corePath};\nexport const { Image } = ExpoImage;\nexport default ExpoImage;\n`,
+            loader: 'js',
+          };
+        }
+        if (args.path === 'expo-font') {
+          return {
+            contents: `import { ExpoFont } from ${corePath};\nexport const { useFonts, loadAsync, isLoaded, isLoading } = ExpoFont;\nexport default ExpoFont;\n`,
+            loader: 'js',
+          };
+        }
+        if (args.path === 'expo-image-picker') {
+          return {
+            contents: `import { ExpoImagePicker } from ${corePath};\nexport const { MediaTypeOptions, PermissionStatus, requestMediaLibraryPermissionsAsync, getMediaLibraryPermissionsAsync, requestCameraPermissionsAsync, getCameraPermissionsAsync, launchImageLibraryAsync, launchCameraAsync } = ExpoImagePicker;\nexport default ExpoImagePicker;\n`,
+            loader: 'js',
+          };
+        }
+        return undefined;
+      });
+
+      // Keep the absolute host React, OpenPeach RN runtime, & Expo core bridge module paths external so
+      // the bundled ESM file imports the exact same singleton instances as `reconciler.ts` & Mock Control Panel.
       build.onResolve({ filter: /.*/ }, (args) => {
-        if (realReactPaths.has(args.path) || args.path === OPENPEACH_RN_RUNTIME_PATH) {
+        if (
+          realReactPaths.has(args.path) ||
+          args.path === OPENPEACH_RN_RUNTIME_PATH ||
+          args.path === OPENPEACH_EXPO_CORE_PATH
+        ) {
           return { path: args.path, external: true };
         }
         return undefined;

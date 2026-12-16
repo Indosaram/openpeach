@@ -43,6 +43,10 @@ export type {
 
 export {
   getCanvasKit,
+  getSkiaFontProvider,
+  registerSkiaFont,
+  getRegisteredSkiaFonts,
+  clearRegisteredSkiaFonts,
   makeContinuousRoundedRectPath,
   measureTextWithSkia,
   computeCaretXWithSkia,

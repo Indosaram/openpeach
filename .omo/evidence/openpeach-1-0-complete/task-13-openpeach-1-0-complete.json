@@ -1,0 +1,85 @@
+{
+  "plan": "openpeach-1-0-complete",
+  "taskId": "task-13-openpeach-1-0-complete",
+  "todo": 13,
+  "title": "Add expo-location, expo-image, expo-font, expo-image-picker, and Linking bridges with reactive Mock Bridge Bus",
+  "branch": "ulw/t13-expo-bridges",
+  "worktree": "/Users/indo/code/project/openpeach-wt/t13-expo-bridges",
+  "status": "passed",
+  "tdd": {
+    "redCommand": "bun test packages/react-native/test/expo-bridges.test.ts",
+    "redExitCode": 1,
+    "redSummary": "Cannot find module '../src/bridges/expo-core.ts' (0 pass, 1 fail)",
+    "greenCommand": "bun test packages/react-native/test/expo-bridges.test.ts",
+    "greenExitCode": 0,
+    "greenSummary": "12 pass, 0 fail, 86 expect() calls across 1 file"
+  },
+  "filesChanged": [
+    "packages/core/src/font-registry.ts",
+    "packages/core/src/skia-renderer.ts",
+    "packages/core/src/index.ts",
+    "packages/react-native/src/bridges/expo-core.ts",
+    "packages/react-native/src/bundler.ts",
+    "packages/react-native/src/index.ts",
+    "packages/react-native/src/stickersmash-runner.ts",
+    "packages/react-native/test/expo-bridges.test.ts",
+    ".omo/evidence/openpeach-1-0-complete/task-13-openpeach-1-0-complete.json"
+  ],
+  "verification": {
+    "expoBridgesSuite": {
+      "command": "bun test packages/react-native/test/expo-bridges.test.ts",
+      "exitCode": 0,
+      "pass": 12,
+      "fail": 0,
+      "expectCalls": 86
+    },
+    "reactNativeRegressionSuite": {
+      "command": "bun test packages/react-native/test/expo-bridges.test.ts packages/react-native/test/react-native.test.ts packages/react-native/test/reconciler.test.ts packages/react-native/test/rn-reconciler-migration.test.ts packages/react-native/test/g2-stickersmash-upstream-native.test.ts",
+      "exitCode": 0,
+      "pass": 39,
+      "fail": 0,
+      "expectCalls": 357,
+      "note": "m4-rn-external.test.ts has 4/5 passing in worktree; its 5th test expects untracked simulator baseline .omo/evidence/m4-rn-sim.png absent in fresh worktree"
+    },
+    "skiaRendererRegression": {
+      "command": "bun test packages/core/test/skia-renderer.test.ts",
+      "exitCode": 0,
+      "pass": 3,
+      "fail": 0,
+      "expectCalls": 35
+    },
+    "bridgesVerified": {
+      "expoLocation": {
+        "grantedCoords": [37.5665, 126.978],
+        "watchPositionAndRemove": true,
+        "browserGeolocationFallback": true,
+        "deniedRejectsPermissionError": true
+      },
+      "expoImage": {
+        "sceneNodeType": "Image",
+        "contentFitMapping": true,
+        "placeholderAndTransitionSupported": true,
+        "reconcilerIntegration": true
+      },
+      "expoFont": {
+        "skiaTypefaceFontProviderHook": true,
+        "loadAsyncAndIsLoaded": true,
+        "useFontsReactHook": true
+      },
+      "expoImagePicker": {
+        "mockAssetReturn": true,
+        "browserFilePickerFallback": true,
+        "deniedCameraAndMediaLibraryReject": true
+      },
+      "linkingAndMockBridgeBus": {
+        "wiredInReactNativeIndex": true,
+        "deepLinkDeliveryAndRemove": true,
+        "reactiveStateSubscriptionAndCallLog": true,
+        "bundlerSingletonSharing": true
+      }
+    },
+    "externalAppsUntouched": true,
+    "bunOnlyEnforced": true
+  },
+  "recordedAt": "2026-12-16T10:28:00+09:00"
+}

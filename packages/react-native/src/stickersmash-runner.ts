@@ -369,7 +369,10 @@ function createStickerSmashMetroPlugin(
     setup(build) {
       // 1. React + JSX runtime (with lightweight hook shims for static/initial render)
       build.onResolve({ filter: /^react(\/jsx-(dev-)?runtime)?$/ }, (args) => {
-        if (args.importer === OPENPEACH_RN_RUNTIME_PATH) {
+        if (
+          args.importer === OPENPEACH_RN_RUNTIME_PATH ||
+          args.importer.endsWith('/bridges/expo-core.ts')
+        ) {
           return { path: 'react-for-rn', namespace: 'openpeach-react-for-rn' };
         }
         return {
