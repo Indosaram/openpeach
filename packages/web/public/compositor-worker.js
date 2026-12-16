@@ -22,15 +22,42 @@ let backendName = 'Skia-CanvasKit-Wasm';
 let skiaLoaded = false;
 let skiaFontLoaded = false;
 let webgpuAvailable = false;
+let assetBaseUrl = null;
+
+function normalizeBaseUrl(rawBaseUrl) {
+  if (typeof rawBaseUrl === 'string' && rawBaseUrl.trim().length > 0) {
+    const trimmed = rawBaseUrl.trim();
+    const withSlash = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+    try {
+      return new URL(withSlash).href;
+    } catch {
+      // Fall through to location-based default
+    }
+  }
+  try {
+    if (typeof self !== 'undefined' && self.location && typeof self.location.href === 'string') {
+      return new URL('./', self.location.href).href;
+    }
+  } catch {
+    // Ignore invalid location
+  }
+  return 'http://localhost/';
+}
+
+function resolveAssetUrl(relativePath, baseUrlOverride) {
+  const clean = String(relativePath || '').replace(/^\/+/, '');
+  const base = normalizeBaseUrl(baseUrlOverride !== undefined ? baseUrlOverride : assetBaseUrl);
+  return new URL(clean, base).href;
+}
 
 // ---------------------------------------------------------------------------
-// 1. WebAssembly Engine Loader (`./openpeach_engine.wasm`)
+// 1. WebAssembly Engine Loader (`openpeach_engine.wasm` resolved via baseUrl)
 // ---------------------------------------------------------------------------
 let wasmExports = null;
 let wasmLoaded = false;
 
 async function loadWasmEngine() {
-  const wasmUrl = './openpeach_engine.wasm';
+  const wasmUrl = resolveAssetUrl('openpeach_engine.wasm');
   try {
     if (typeof WebAssembly === 'undefined' || typeof fetch !== 'function') {
       return false;
@@ -102,8 +129,28 @@ function stepSpringValue(value, velocity, target, dt, cfg = DEFAULT_SPRING) {
   };
 }
 
+function finiteNumber(val, fallback) {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function clampUnit(val, fallback) {
+  const n = finiteNumber(val, fallback);
+  return Math.min(1, Math.max(0, n));
+}
+
 function resolveNodeTransform(node, nodeKey, dt) {
-  const target = node.presentationTransform || { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
+  const raw = node.presentationTransform || {};
+  const target = {
+    translateX: finiteNumber(raw.translateX, 0),
+    translateY: finiteNumber(raw.translateY, 0),
+    scale: finiteNumber(raw.scale, 1),
+    scaleX: finiteNumber(raw.scaleX, 1),
+    scaleY: finiteNumber(raw.scaleY, 1),
+    rotate: finiteNumber(raw.rotate, 0),
+    anchorX: finiteNumber(raw.anchorX, 0.5),
+    anchorY: finiteNumber(raw.anchorY, 0.5),
+    opacity: clampUnit(raw.opacity, 1),
+  };
   if (!node.spring) {
     return target;
   }
@@ -112,34 +159,63 @@ function resolveNodeTransform(node, nodeKey, dt) {
   let state = nodeSpringStates.get(nodeKey);
   if (!state) {
     state = {
-      tx: { value: target.translateX || 0, velocity: 0 },
-      ty: { value: target.translateY || 0, velocity: 0 },
-      scale: { value: target.scale ?? 1, velocity: 0 },
-      opacity: { value: target.opacity ?? 1, velocity: 0 },
+      tx: { value: target.translateX, velocity: 0 },
+      ty: { value: target.translateY, velocity: 0 },
+      scale: { value: target.scale, velocity: 0 },
+      scaleX: { value: target.scaleX, velocity: 0 },
+      scaleY: { value: target.scaleY, velocity: 0 },
+      rotate: { value: target.rotate, velocity: 0 },
+      anchorX: { value: target.anchorX, velocity: 0 },
+      anchorY: { value: target.anchorY, velocity: 0 },
+      opacity: { value: target.opacity, velocity: 0 },
     };
     nodeSpringStates.set(nodeKey, state);
     return target;
   }
 
-  state.tx = stepSpringValue(state.tx.value, state.tx.velocity, target.translateX || 0, dt, cfg);
-  state.ty = stepSpringValue(state.ty.value, state.ty.velocity, target.translateY || 0, dt, cfg);
-  state.scale = stepSpringValue(state.scale.value, state.scale.velocity, target.scale ?? 1, dt, cfg);
-  state.opacity = stepSpringValue(state.opacity.value, state.opacity.velocity, target.opacity ?? 1, dt, cfg);
+  state.tx = stepSpringValue(state.tx.value, state.tx.velocity, target.translateX, dt, cfg);
+  state.ty = stepSpringValue(state.ty.value, state.ty.velocity, target.translateY, dt, cfg);
+  state.scale = stepSpringValue(state.scale.value, state.scale.velocity, target.scale, dt, cfg);
+  state.scaleX = stepSpringValue(state.scaleX.value, state.scaleX.velocity, target.scaleX, dt, cfg);
+  state.scaleY = stepSpringValue(state.scaleY.value, state.scaleY.velocity, target.scaleY, dt, cfg);
+  state.rotate = stepSpringValue(state.rotate.value, state.rotate.velocity, target.rotate, dt, cfg);
+  state.anchorX = stepSpringValue(state.anchorX.value, state.anchorX.velocity, target.anchorX, dt, cfg);
+  state.anchorY = stepSpringValue(state.anchorY.value, state.anchorY.velocity, target.anchorY, dt, cfg);
+  state.opacity = stepSpringValue(state.opacity.value, state.opacity.velocity, target.opacity, dt, cfg);
 
   return {
     translateX: state.tx.value,
     translateY: state.ty.value,
     scale: state.scale.value,
-    opacity: state.opacity.value,
+    scaleX: state.scaleX.value,
+    scaleY: state.scaleY.value,
+    rotate: state.rotate.value,
+    anchorX: state.anchorX.value,
+    anchorY: state.anchorY.value,
+    opacity: clampUnit(state.opacity.value, 1),
   };
 }
+
+const NAMED_COLORS = {
+  transparent: [0, 0, 0, 0],
+  black: [0, 0, 0, 1],
+  white: [1, 1, 1, 1],
+  red: [1, 0, 0, 1],
+  green: [0, 0.502, 0, 1],
+  blue: [0, 0, 1, 1],
+  yellow: [1, 1, 0, 1],
+  orange: [1, 0.647, 0, 1],
+  purple: [0.502, 0, 0.502, 1],
+  pink: [1, 0.753, 0.796, 1],
+  cyan: [0, 1, 1, 1],
+  gray: [0.502, 0.502, 0.502, 1],
+  grey: [0.502, 0.502, 0.502, 1],
+};
 
 function parseColorToRGBA(colorStr, fallback = [0, 0, 0, 0]) {
   if (!colorStr || typeof colorStr !== 'string') return fallback;
   const s = colorStr.trim().toLowerCase();
-  if (s === 'transparent') return [0, 0, 0, 0];
-  if (s === 'white') return [1, 1, 1, 1];
-  if (s === 'black') return [0, 0, 0, 1];
+  if (NAMED_COLORS[s]) return NAMED_COLORS[s];
 
   if (s.startsWith('#')) {
     const hex = s.slice(1);
@@ -184,39 +260,53 @@ const skiaImageCache = new Map();
 async function initSkia(targetCanvas) {
   try {
     if (typeof importScripts !== 'function') return false;
-    importScripts('/canvaskit/canvaskit.js');
+    importScripts(resolveAssetUrl('canvaskit/canvaskit.js'));
     if (typeof self.CanvasKitInit !== 'function') return false;
 
     const ck = await self.CanvasKitInit({
-      locateFile: (file) => '/canvaskit/' + file,
+      locateFile: (file) => resolveAssetUrl('canvaskit/' + file),
     });
     if (!ck) return false;
 
     const provider = ck.TypefaceFontProvider.Make();
     let loadedFont = false;
-    const fontEntries = [
+    const fontGroups = [
       {
-        url: '/fonts/SFNS.ttf',
-        families: ['SF Pro', 'SF Pro Text', 'SF Pro Display', '-apple-system', 'system-ui', 'sans-serif'],
+        urls: [resolveAssetUrl('fonts/Inter-Variable.ttf'), resolveAssetUrl('fonts/SFNS.ttf')],
+        families: [
+          'SF Pro',
+          'SF Pro Text',
+          'SF Pro Display',
+          'Inter',
+          '-apple-system',
+          'BlinkMacSystemFont',
+          'system-ui',
+          'sans-serif',
+        ],
       },
       {
-        url: '/fonts/SFNSMono.ttf',
-        families: ['SF Mono', 'SFMono-Regular', 'ui-monospace', 'monospace'],
+        urls: [resolveAssetUrl('fonts/JetBrainsMono-Variable.ttf'), resolveAssetUrl('fonts/SFNSMono.ttf')],
+        families: ['SF Mono', 'SFMono-Regular', 'JetBrains Mono', 'ui-monospace', 'monospace'],
       },
     ];
 
-    for (const entry of fontEntries) {
-      try {
-        const resp = await fetch(entry.url);
-        if (resp.ok) {
-          const buf = await resp.arrayBuffer();
-          for (const fam of entry.families) {
-            provider.registerFont(buf, fam);
+    for (const group of fontGroups) {
+      for (const url of group.urls) {
+        try {
+          const resp = await fetch(url);
+          if (resp && resp.ok) {
+            const buf = await resp.arrayBuffer();
+            if (buf && buf.byteLength > 0) {
+              for (const fam of group.families) {
+                provider.registerFont(buf, fam);
+              }
+              loadedFont = true;
+              break;
+            }
           }
-          loadedFont = true;
+        } catch {
+          // Ignore missing font candidate and try next fallback
         }
-      } catch {
-        // Ignore missing font and continue
       }
     }
 
@@ -295,9 +385,50 @@ function skiaTextAlign(ck, align) {
   }
 }
 
-function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint) {
+function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
+  const r = Math.min(radius, w / 2, h / 2);
+  const p = Math.min(r * 1.2819, w / 2, h / 2);
+  const c1 = p - r * 0.5117;
+  const c2 = r * 0.095;
+
+  const right = x + w;
+  const bottom = y + h;
+
+  const svg =
+    `M ${x + p} ${y} ` +
+    `L ${right - p} ${y} ` +
+    `C ${right - p + c1} ${y} ${right - c2} ${y + c2} ${right} ${y + p} ` +
+    `L ${right} ${bottom - p} ` +
+    `C ${right} ${bottom - p + c1} ${right - c2} ${bottom - c2} ${right - p} ${bottom} ` +
+    `L ${x + p} ${bottom} ` +
+    `C ${x + p - c1} ${bottom} ${x + c2} ${bottom - c2} ${x} ${bottom - p} ` +
+    `L ${x} ${y + p} ` +
+    `C ${x} ${y + p - c1} ${x + c2} ${y + c2} ${x + p} ${y} Z`;
+  return ck.Path.MakeFromSVGString(svg);
+}
+
+function shouldUseContinuousCorner(w, h, radius, cornerCurve) {
+  if (radius <= 0) return false;
+  if (cornerCurve === 'circular') return false;
+  const minHalf = Math.min(w, h) / 2;
+  if (radius >= minHalf - 0.5) return false;
+  return cornerCurve === 'continuous' || radius >= 6;
+}
+
+function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurve) {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
   if (radius > 0) {
+    if (shouldUseContinuousCorner(w, h, radius, cornerCurve)) {
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+      if (path) {
+        try {
+          skCanvas.drawPath(path, paint);
+          return;
+        } finally {
+          path.delete();
+        }
+      }
+    }
     const r = Math.min(radius, w / 2, h / 2);
     skCanvas.drawRRect(ck.RRectXY(rect, r, r), paint);
   } else {
@@ -418,6 +549,641 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
   }
 }
 
+function computePresentationTransformMatrix(rect, transform) {
+  const tx = finiteNumber(transform && transform.translateX, 0);
+  const ty = finiteNumber(transform && transform.translateY, 0);
+  const uniformScale = finiteNumber(transform && transform.scale, 1);
+  const sx = uniformScale * finiteNumber(transform && transform.scaleX, 1);
+  const sy = uniformScale * finiteNumber(transform && transform.scaleY, 1);
+  const rotateRad = finiteNumber(transform && transform.rotate, 0);
+  const anchorX = finiteNumber(transform && transform.anchorX, 0.5);
+  const anchorY = finiteNumber(transform && transform.anchorY, 0.5);
+
+  const ax = rect.width * anchorX;
+  const ay = rect.height * anchorY;
+  const px = rect.x + ax + tx;
+  const py = rect.y + ay + ty;
+
+  const cos = Math.abs(rotateRad) > 1e-9 ? Math.cos(rotateRad) : 1;
+  const sin = Math.abs(rotateRad) > 1e-9 ? Math.sin(rotateRad) : 0;
+
+  const a = cos * sx;
+  const b = -sin * sy;
+  const c = px - a * ax - b * ay;
+  const d = sin * sx;
+  const e = cos * sy;
+  const f = py - d * ax - e * ay;
+
+  return [a, b, c, d, e, f, 0, 0, 1];
+}
+
+function applyPresentationTransform(skCanvas, rect, transform) {
+  const tx = finiteNumber(transform && transform.translateX, 0);
+  const ty = finiteNumber(transform && transform.translateY, 0);
+  const uniformScale = finiteNumber(transform && transform.scale, 1);
+  const sx = uniformScale * finiteNumber(transform && transform.scaleX, 1);
+  const sy = uniformScale * finiteNumber(transform && transform.scaleY, 1);
+  const rotateRad = finiteNumber(transform && transform.rotate, 0);
+  const anchorX = finiteNumber(transform && transform.anchorX, 0.5);
+  const anchorY = finiteNumber(transform && transform.anchorY, 0.5);
+
+  const ax = rect.width * anchorX;
+  const ay = rect.height * anchorY;
+  const px = rect.x + ax + tx;
+  const py = rect.y + ay + ty;
+
+  skCanvas.translate(px, py);
+  if (Math.abs(rotateRad) > 1e-9) {
+    skCanvas.rotate((rotateRad * 180) / Math.PI, 0, 0);
+  }
+  if (sx !== 1 || sy !== 1) {
+    skCanvas.scale(sx, sy);
+  }
+  skCanvas.translate(-ax, -ay);
+}
+
+function applyVectorTransformToCanvas(skCanvas, transform, refBounds) {
+  if (!transform || typeof transform !== 'object') return;
+  if (Array.isArray(transform.matrix) && transform.matrix.length === 6) {
+    const [a, b, c, d, e, f] = transform.matrix;
+    skCanvas.concat([
+      finiteNumber(a, 1),
+      finiteNumber(c, 0),
+      finiteNumber(e, 0),
+      finiteNumber(b, 0),
+      finiteNumber(d, 1),
+      finiteNumber(f, 0),
+      0,
+      0,
+      1,
+    ]);
+    return;
+  }
+
+  const tx = finiteNumber(transform.translateX, 0);
+  const ty = finiteNumber(transform.translateY, 0);
+  const uniformScale = finiteNumber(transform.scale, 1);
+  const sx = uniformScale * finiteNumber(transform.scaleX, 1);
+  const sy = uniformScale * finiteNumber(transform.scaleY, 1);
+  const rotateRad = finiteNumber(transform.rotate, 0);
+  const hasAnchor = transform.anchorX != null || transform.anchorY != null;
+  const ax = hasAnchor ? refBounds.x + refBounds.width * finiteNumber(transform.anchorX, 0.5) : 0;
+  const ay = hasAnchor ? refBounds.y + refBounds.height * finiteNumber(transform.anchorY, 0.5) : 0;
+
+  if (tx !== 0 || ty !== 0) {
+    skCanvas.translate(tx, ty);
+  }
+  if (Math.abs(rotateRad) > 1e-9 || sx !== 1 || sy !== 1) {
+    if (ax !== 0 || ay !== 0) skCanvas.translate(ax, ay);
+    if (Math.abs(rotateRad) > 1e-9) {
+      skCanvas.rotate((rotateRad * 180) / Math.PI, 0, 0);
+    }
+    if (sx !== 1 || sy !== 1) {
+      skCanvas.scale(sx, sy);
+    }
+    if (ax !== 0 || ay !== 0) skCanvas.translate(-ax, -ay);
+  }
+}
+
+function resolveWorkerStrokeCap(ck, cap) {
+  switch (cap) {
+    case 'round':
+      return ck.StrokeCap.Round;
+    case 'square':
+      return ck.StrokeCap.Square;
+    case 'butt':
+    default:
+      return ck.StrokeCap.Butt;
+  }
+}
+
+function resolveWorkerStrokeJoin(ck, join) {
+  switch (join) {
+    case 'round':
+      return ck.StrokeJoin.Round;
+    case 'bevel':
+      return ck.StrokeJoin.Bevel;
+    case 'miter':
+    default:
+      return ck.StrokeJoin.Miter;
+  }
+}
+
+function createWorkerVectorPaint(ck, paintVal, mode, paintStyle, opOpacity, objBounds) {
+  if (paintVal == null || paintVal === 'none' || paintVal === 'transparent') {
+    return null;
+  }
+
+  const baseAlpha =
+    clampUnit(opOpacity, 1) *
+    clampUnit(paintStyle && paintStyle.opacity, 1) *
+    clampUnit(mode === 'fill' ? paintStyle && paintStyle.fillOpacity : paintStyle && paintStyle.strokeOpacity, 1);
+  if (baseAlpha <= 0.001) return null;
+
+  let shader = null;
+  let pathEffect = null;
+  const paint = new ck.Paint();
+
+  try {
+    paint.setAntiAlias(true);
+    paint.setStyle(mode === 'fill' ? ck.PaintStyle.Fill : ck.PaintStyle.Stroke);
+
+    if (mode === 'stroke') {
+      const sw = finiteNumber(paintStyle && paintStyle.strokeWidth, 1);
+      if (sw <= 0) {
+        paint.delete();
+        return null;
+      }
+      paint.setStrokeWidth(sw);
+      paint.setStrokeCap(resolveWorkerStrokeCap(ck, paintStyle && paintStyle.strokeLineCap));
+      paint.setStrokeJoin(resolveWorkerStrokeJoin(ck, paintStyle && paintStyle.strokeLineJoin));
+      if (paintStyle && typeof paintStyle.strokeMiterLimit === 'number' && Number.isFinite(paintStyle.strokeMiterLimit)) {
+        paint.setStrokeMiter(Math.max(1, paintStyle.strokeMiterLimit));
+      }
+      if (paintStyle && Array.isArray(paintStyle.strokeDashArray) && paintStyle.strokeDashArray.length > 0) {
+        const clean = paintStyle.strokeDashArray.filter((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0);
+        const total = clean.reduce((sum, n) => sum + n, 0);
+        if (clean.length > 0 && total > 0) {
+          const evenDash = clean.length % 2 === 1 ? [...clean, ...clean] : clean;
+          const offset = finiteNumber(paintStyle.strokeDashOffset, 0);
+          pathEffect = ck.PathEffect.MakeDash(evenDash, offset);
+          if (pathEffect) {
+            paint.setPathEffect(pathEffect);
+          }
+        }
+      }
+    }
+
+    if (typeof paintVal === 'string') {
+      const [r, g, b, a] = parseColorToRGBA(paintVal, [0, 0, 0, 1]);
+      if (a * baseAlpha <= 0.001) {
+        if (pathEffect) pathEffect.delete();
+        paint.delete();
+        return null;
+      }
+      paint.setColor(ck.Color4f(r, g, b, a * baseAlpha));
+    } else if (paintVal.kind === 'solid') {
+      const [r, g, b, a] = parseColorToRGBA(paintVal.color, [0, 0, 0, 1]);
+      if (a * baseAlpha <= 0.001) {
+        if (pathEffect) pathEffect.delete();
+        paint.delete();
+        return null;
+      }
+      paint.setColor(ck.Color4f(r, g, b, a * baseAlpha));
+    } else if (paintVal.kind === 'linearGradient') {
+      const stops = Array.isArray(paintVal.stops)
+        ? paintVal.stops
+            .filter((s) => s && typeof s === 'object')
+            .map((s) => ({ offset: clampUnit(s.offset, 0), color: typeof s.color === 'string' ? s.color : '#000000' }))
+            .sort((a, b) => a.offset - b.offset)
+        : [];
+      if (stops.length === 0) {
+        console.warn('[OpenPeach VectorDrawList] Skipping linearGradient with 0 stops');
+        if (pathEffect) pathEffect.delete();
+        paint.delete();
+        return null;
+      }
+      if (stops.length === 1) {
+        const [r, g, b, a] = parseColorToRGBA(stops[0].color, [0, 0, 0, 1]);
+        paint.setColor(ck.Color4f(r, g, b, a * baseAlpha));
+      } else {
+        const isUserSpace = paintVal.units === 'userSpaceOnUse';
+        const bx = objBounds.x;
+        const by = objBounds.y;
+        const bw = objBounds.width > 0 ? objBounds.width : 1;
+        const bh = objBounds.height > 0 ? objBounds.height : 1;
+        const x1 = isUserSpace ? finiteNumber(paintVal.x1, 0) : bx + finiteNumber(paintVal.x1, 0) * bw;
+        const y1 = isUserSpace ? finiteNumber(paintVal.y1, 0) : by + finiteNumber(paintVal.y1, 0) * bh;
+        const x2 = isUserSpace ? finiteNumber(paintVal.x2, 1) : bx + finiteNumber(paintVal.x2, 1) * bw;
+        const y2 = isUserSpace ? finiteNumber(paintVal.y2, 0) : by + finiteNumber(paintVal.y2, 0) * bh;
+        const colors = stops.map((s) => {
+          const [r, g, b, a] = parseColorToRGBA(s.color, [0, 0, 0, 1]);
+          return ck.Color4f(r, g, b, a * baseAlpha);
+        });
+        const pos = stops.map((s) => s.offset);
+        shader = ck.Shader.MakeLinearGradient([x1, y1], [x2, y2], colors, pos, ck.TileMode.Clamp);
+        if (!shader) {
+          if (pathEffect) pathEffect.delete();
+          paint.delete();
+          return null;
+        }
+        paint.setShader(shader);
+      }
+    } else if (paintVal.kind === 'radialGradient') {
+      const stops = Array.isArray(paintVal.stops)
+        ? paintVal.stops
+            .filter((s) => s && typeof s === 'object')
+            .map((s) => ({ offset: clampUnit(s.offset, 0), color: typeof s.color === 'string' ? s.color : '#000000' }))
+            .sort((a, b) => a.offset - b.offset)
+        : [];
+      if (stops.length === 0) {
+        console.warn('[OpenPeach VectorDrawList] Skipping radialGradient with 0 stops');
+        if (pathEffect) pathEffect.delete();
+        paint.delete();
+        return null;
+      }
+      if (stops.length === 1) {
+        const [r, g, b, a] = parseColorToRGBA(stops[0].color, [0, 0, 0, 1]);
+        paint.setColor(ck.Color4f(r, g, b, a * baseAlpha));
+      } else {
+        const isUserSpace = paintVal.units === 'userSpaceOnUse';
+        const bx = objBounds.x;
+        const by = objBounds.y;
+        const bw = objBounds.width > 0 ? objBounds.width : 1;
+        const bh = objBounds.height > 0 ? objBounds.height : 1;
+        const cx = isUserSpace ? finiteNumber(paintVal.cx, 0.5) : bx + finiteNumber(paintVal.cx, 0.5) * bw;
+        const cy = isUserSpace ? finiteNumber(paintVal.cy, 0.5) : by + finiteNumber(paintVal.cy, 0.5) * bh;
+        const rVal = Math.max(0, finiteNumber(paintVal.r, 0.5));
+        const radius = Math.max(0.001, isUserSpace ? rVal : rVal * Math.max(bw, bh));
+        const colors = stops.map((s) => {
+          const [r, g, b, a] = parseColorToRGBA(s.color, [0, 0, 0, 1]);
+          return ck.Color4f(r, g, b, a * baseAlpha);
+        });
+        const pos = stops.map((s) => s.offset);
+        shader = ck.Shader.MakeRadialGradient([cx, cy], radius, colors, pos, ck.TileMode.Clamp);
+        if (!shader) {
+          if (pathEffect) pathEffect.delete();
+          paint.delete();
+          return null;
+        }
+        paint.setShader(shader);
+      }
+    }
+
+    return { paint, shader, pathEffect };
+  } catch (err) {
+    console.warn('[OpenPeach VectorDrawList] Failed to build paint:', err);
+    if (shader) shader.delete();
+    if (pathEffect) pathEffect.delete();
+    paint.delete();
+    return null;
+  }
+}
+
+function buildWorkerSkPathForOp(ck, op) {
+  try {
+    switch (op.type) {
+      case 'path': {
+        if (!op.d || typeof op.d !== 'string') return null;
+        let skPath = ck.Path.MakeFromSVGString(op.d);
+        if (!skPath) {
+          console.warn(`[OpenPeach VectorDrawList] Skipping malformed SVG path: "${op.d.slice(0, 80)}"`);
+          return null;
+        }
+        const fillRule = op.fillRule || (op.paint && op.paint.fillRule);
+        skPath.setFillType(fillRule === 'evenodd' ? ck.FillType.EvenOdd : ck.FillType.Winding);
+        if (op.trimStart != null || op.trimEnd != null) {
+          const start = clampUnit(op.trimStart, 0);
+          const end = Math.max(start, clampUnit(op.trimEnd, 1));
+          if (start > 0 || end < 1) {
+            if (end - start <= 1e-6) {
+              skPath.delete();
+              return null;
+            }
+            if (typeof skPath.makeTrimmed === 'function') {
+              const trimmed = skPath.makeTrimmed(start, end, false);
+              skPath.delete();
+              if (!trimmed) return null;
+              skPath = trimmed;
+            } else if (typeof skPath.trim === 'function') {
+              const trimmed = skPath.trim(start, end, false);
+              if (!trimmed) {
+                skPath.delete();
+                return null;
+              }
+            }
+          }
+        }
+        return skPath;
+      }
+      case 'rect': {
+        const w = Math.max(0, finiteNumber(op.width, 0));
+        const h = Math.max(0, finiteNumber(op.height, 0));
+        if (w <= 0 || h <= 0) return null;
+        const x = finiteNumber(op.x, 0);
+        const y = finiteNumber(op.y, 0);
+        const pb = new ck.PathBuilder();
+        try {
+          const rect = ck.LTRBRect(x, y, x + w, y + h);
+          const rx = Math.max(0, finiteNumber(op.rx != null ? op.rx : op.ry, 0));
+          const ry = Math.max(0, finiteNumber(op.ry != null ? op.ry : op.rx, 0));
+          if (rx > 0 || ry > 0) {
+            pb.addRRect(ck.RRectXY(rect, Math.min(rx, w / 2), Math.min(ry, h / 2)));
+          } else {
+            pb.addRect(rect);
+          }
+          return pb.detachAndDelete();
+        } catch (err) {
+          pb.delete();
+          throw err;
+        }
+      }
+      case 'circle': {
+        const r = Math.max(0, finiteNumber(op.r, 0));
+        if (r <= 0) return null;
+        const cx = finiteNumber(op.cx, 0);
+        const cy = finiteNumber(op.cy, 0);
+        const pb = new ck.PathBuilder();
+        try {
+          pb.addOval(ck.LTRBRect(cx - r, cy - r, cx + r, cy + r));
+          return pb.detachAndDelete();
+        } catch (err) {
+          pb.delete();
+          throw err;
+        }
+      }
+      case 'ellipse': {
+        const rx = Math.max(0, finiteNumber(op.rx, 0));
+        const ry = Math.max(0, finiteNumber(op.ry, 0));
+        if (rx <= 0 || ry <= 0) return null;
+        const cx = finiteNumber(op.cx, 0);
+        const cy = finiteNumber(op.cy, 0);
+        const pb = new ck.PathBuilder();
+        try {
+          pb.addOval(ck.LTRBRect(cx - rx, cy - ry, cx + rx, cy + ry));
+          return pb.detachAndDelete();
+        } catch (err) {
+          pb.delete();
+          throw err;
+        }
+      }
+      case 'line': {
+        const pb = new ck.PathBuilder();
+        try {
+          pb.moveTo(finiteNumber(op.x1, 0), finiteNumber(op.y1, 0));
+          pb.lineTo(finiteNumber(op.x2, 0), finiteNumber(op.y2, 0));
+          return pb.detachAndDelete();
+        } catch (err) {
+          pb.delete();
+          throw err;
+        }
+      }
+      case 'polyline': {
+        if (!Array.isArray(op.points) || op.points.length < 2) return null;
+        const pb = new ck.PathBuilder();
+        try {
+          pb.moveTo(finiteNumber(op.points[0][0], 0), finiteNumber(op.points[0][1], 0));
+          for (let i = 1; i < op.points.length; i++) {
+            pb.lineTo(finiteNumber(op.points[i][0], 0), finiteNumber(op.points[i][1], 0));
+          }
+          return pb.detachAndDelete();
+        } catch (err) {
+          pb.delete();
+          throw err;
+        }
+      }
+      case 'polygon': {
+        if (!Array.isArray(op.points) || op.points.length < 2) return null;
+        const pb = new ck.PathBuilder();
+        try {
+          pb.moveTo(finiteNumber(op.points[0][0], 0), finiteNumber(op.points[0][1], 0));
+          for (let i = 1; i < op.points.length; i++) {
+            pb.lineTo(finiteNumber(op.points[i][0], 0), finiteNumber(op.points[i][1], 0));
+          }
+          pb.close();
+          const fillRule = op.fillRule || (op.paint && op.paint.fillRule);
+          pb.setFillType(fillRule === 'evenodd' ? ck.FillType.EvenOdd : ck.FillType.Winding);
+          return pb.detachAndDelete();
+        } catch (err) {
+          pb.delete();
+          throw err;
+        }
+      }
+      default:
+        return null;
+    }
+  } catch (err) {
+    console.warn(`[OpenPeach VectorDrawList] Failed to build path for op "${op.type}":`, err);
+    return null;
+  }
+}
+
+function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPaint) {
+  if (!op || typeof op !== 'object') return;
+  const opOpacity = op.opacity != null ? clampUnit(op.opacity, 1) : 1;
+  if (opOpacity <= 0.001) return;
+
+  if (op.type === 'group') {
+    const mergedPaint =
+      inheritedPaint || op.paint ? { ...(inheritedPaint || {}), ...(op.paint || {}) } : undefined;
+    let layerPaint = null;
+    const useLayer = opOpacity < 0.999;
+    try {
+      if (useLayer) {
+        layerPaint = new ck.Paint();
+        layerPaint.setAlphaf(opOpacity);
+        skCanvas.saveLayer(layerPaint);
+      }
+      skCanvas.save();
+      applyVectorTransformToCanvas(skCanvas, op.transform, coordBounds);
+      const children = Array.isArray(op.children) ? op.children : [];
+      for (const child of children) {
+        drawWorkerVectorOp(skCanvas, ck, child, coordBounds, provider, mergedPaint);
+      }
+      skCanvas.restore();
+      if (useLayer) {
+        skCanvas.restore();
+      }
+    } finally {
+      if (layerPaint) layerPaint.delete();
+    }
+    return;
+  }
+
+  if (op.type === 'clipPath') {
+    let combinedClip = null;
+    let layerPaint = null;
+    const useLayer = opOpacity < 0.999;
+    try {
+      const pb = new ck.PathBuilder();
+      let hasAnyClip = false;
+      try {
+        const clipOps = Array.isArray(op.clipOps) ? op.clipOps : [];
+        for (const clipOp of clipOps) {
+          const part = buildWorkerSkPathForOp(ck, clipOp);
+          if (part) {
+            try {
+              pb.addPath(part);
+              hasAnyClip = true;
+            } finally {
+              part.delete();
+            }
+          }
+        }
+        if (!hasAnyClip) {
+          pb.delete();
+          return;
+        }
+        pb.setFillType(op.clipRule === 'evenodd' ? ck.FillType.EvenOdd : ck.FillType.Winding);
+        combinedClip = pb.detachAndDelete();
+      } catch (err) {
+        pb.delete();
+        throw err;
+      }
+
+      if (useLayer) {
+        layerPaint = new ck.Paint();
+        layerPaint.setAlphaf(opOpacity);
+        skCanvas.saveLayer(layerPaint);
+      }
+      skCanvas.save();
+      applyVectorTransformToCanvas(skCanvas, op.transform, coordBounds);
+      skCanvas.clipPath(combinedClip, ck.ClipOp.Intersect, true);
+      const children = Array.isArray(op.children) ? op.children : [];
+      for (const child of children) {
+        drawWorkerVectorOp(skCanvas, ck, child, coordBounds, provider, inheritedPaint);
+      }
+      skCanvas.restore();
+      if (useLayer) {
+        skCanvas.restore();
+      }
+    } finally {
+      if (layerPaint) layerPaint.delete();
+      if (combinedClip) combinedClip.delete();
+    }
+    return;
+  }
+
+  if (op.type === 'text') {
+    if (!provider || !op.text) return;
+    const mergedPaint = { ...(inheritedPaint || {}), ...(op.paint || {}) };
+    const fillVal = mergedPaint.fill;
+    const colorStr =
+      typeof fillVal === 'string'
+        ? fillVal
+        : fillVal && typeof fillVal === 'object' && fillVal.kind === 'solid'
+          ? fillVal.color
+          : '#1C1C1E';
+    const [r, g, b, a] = parseColorToRGBA(colorStr, [0.11, 0.11, 0.118, 1]);
+    const finalA = a * opOpacity * clampUnit(mergedPaint.opacity, 1) * clampUnit(mergedPaint.fillOpacity, 1);
+    if (finalA <= 0.001) return;
+
+    const fontSize = Math.max(1, finiteNumber(op.fontSize, 16));
+    let builder = null;
+    let paragraph = null;
+    try {
+      const pStyle = new ck.ParagraphStyle({
+        textAlign:
+          op.textAnchor === 'middle'
+            ? ck.TextAlign.Center
+            : op.textAnchor === 'end'
+              ? ck.TextAlign.Right
+              : ck.TextAlign.Left,
+        textStyle: {
+          color: ck.Color4f(r, g, b, finalA),
+          fontFamilies: op.fontFamily
+            ? [op.fontFamily, 'Inter', 'SF Pro', 'sans-serif']
+            : ['Inter', 'SF Pro', 'sans-serif'],
+          fontSize,
+          fontStyle: { weight: skiaFontWeight(ck, op.fontWeight) },
+        },
+      });
+      builder = ck.ParagraphBuilder.MakeFromFontProvider(pStyle, provider);
+      builder.addText(op.text);
+      paragraph = builder.build();
+      const layoutW = Math.max(coordBounds.width, fontSize * op.text.length * 2, 100);
+      paragraph.layout(layoutW);
+      const x = finiteNumber(op.x, 0);
+      const y = finiteNumber(op.y, 0);
+      const drawX =
+        op.textAnchor === 'middle'
+          ? x - layoutW / 2
+          : op.textAnchor === 'end'
+            ? x - layoutW
+            : x;
+      skCanvas.save();
+      applyVectorTransformToCanvas(skCanvas, op.transform, coordBounds);
+      skCanvas.drawParagraph(paragraph, drawX, y - fontSize);
+      skCanvas.restore();
+    } finally {
+      if (paragraph) paragraph.delete();
+      if (builder) builder.delete();
+    }
+    return;
+  }
+
+  const skPath = buildWorkerSkPathForOp(ck, op);
+  if (!skPath) return;
+
+  const mergedPaint = { ...(inheritedPaint || {}), ...(op.paint || {}) };
+  let fillBundle = null;
+  let strokeBundle = null;
+  try {
+    const tight = skPath.computeTightBounds();
+    const objBounds = {
+      x: Number.isFinite(tight[0]) ? tight[0] : coordBounds.x,
+      y: Number.isFinite(tight[1]) ? tight[1] : coordBounds.y,
+      width:
+        Number.isFinite(tight[2]) && Number.isFinite(tight[0]) && tight[2] > tight[0]
+          ? tight[2] - tight[0]
+          : coordBounds.width,
+      height:
+        Number.isFinite(tight[3]) && Number.isFinite(tight[1]) && tight[3] > tight[1]
+          ? tight[3] - tight[1]
+          : coordBounds.height,
+    };
+
+    fillBundle = createWorkerVectorPaint(ck, mergedPaint.fill, 'fill', mergedPaint, opOpacity, objBounds);
+    strokeBundle = createWorkerVectorPaint(ck, mergedPaint.stroke, 'stroke', mergedPaint, opOpacity, objBounds);
+
+    if (fillBundle || strokeBundle) {
+      skCanvas.save();
+      applyVectorTransformToCanvas(skCanvas, op.transform, objBounds);
+      if (fillBundle) {
+        skCanvas.drawPath(skPath, fillBundle.paint);
+      }
+      if (strokeBundle) {
+        skCanvas.drawPath(skPath, strokeBundle.paint);
+      }
+      skCanvas.restore();
+    }
+  } finally {
+    if (fillBundle) {
+      if (fillBundle.shader) fillBundle.shader.delete();
+      if (fillBundle.pathEffect) fillBundle.pathEffect.delete();
+      fillBundle.paint.delete();
+    }
+    if (strokeBundle) {
+      if (strokeBundle.shader) strokeBundle.shader.delete();
+      if (strokeBundle.pathEffect) strokeBundle.pathEffect.delete();
+      strokeBundle.paint.delete();
+    }
+    skPath.delete();
+  }
+}
+
+function drawVectorDrawList(skCanvas, ck, drawList, bounds, provider = skiaFontProvider) {
+  if (!drawList || !Array.isArray(drawList.ops) || drawList.ops.length === 0) return;
+  if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+
+  skCanvas.save();
+  try {
+    skCanvas.translate(bounds.x, bounds.y);
+    let coordBounds = { x: 0, y: 0, width: bounds.width, height: bounds.height };
+
+    if (drawList.viewBox) {
+      const vbW = Math.max(0, finiteNumber(drawList.viewBox.width, 0));
+      const vbH = Math.max(0, finiteNumber(drawList.viewBox.height, 0));
+      if (vbW > 0 && vbH > 0) {
+        const vbX = finiteNumber(drawList.viewBox.x, 0);
+        const vbY = finiteNumber(drawList.viewBox.y, 0);
+        const sc = Math.min(bounds.width / vbW, bounds.height / vbH);
+        const ox = (bounds.width - vbW * sc) / 2 - vbX * sc;
+        const oy = (bounds.height - vbH * sc) / 2 - vbY * sc;
+        skCanvas.translate(ox, oy);
+        skCanvas.scale(sc, sc);
+        coordBounds = { x: vbX, y: vbY, width: vbW, height: vbH };
+      }
+    }
+
+    for (const op of drawList.ops) {
+      drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider);
+    }
+  } finally {
+    skCanvas.restore();
+  }
+}
+
 function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
   if (!node) return;
   const r = node.presentationRect || node.modelRect;
@@ -442,12 +1208,7 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
     }
 
     skCanvas.save();
-    const cx = r.x + r.width / 2 + (tr.translateX || 0);
-    const cy = r.y + r.height / 2 + (tr.translateY || 0);
-    const s = tr.scale || 1;
-    skCanvas.translate(cx, cy);
-    if (s !== 1) skCanvas.scale(s, s);
-    skCanvas.translate(-r.width / 2, -r.height / 2);
+    applyPresentationTransform(skCanvas, r, tr);
 
     // Drop shadow
     if (st.shadowColor) {
@@ -459,7 +1220,7 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
         sp.setStyle(ck.PaintStyle.Fill);
         sp.setColor(skiaColor(ck, st.shadowColor, [0, 0, 0, 0.22]));
         sp.setMaskFilter(mf);
-        skiaDrawRRectOrRect(ck, skCanvas, st.shadowOffsetX ?? 0, st.shadowOffsetY ?? 4, r.width, r.height, radius, sp);
+        skiaDrawRRectOrRect(ck, skCanvas, st.shadowOffsetX ?? 0, st.shadowOffsetY ?? 4, r.width, r.height, radius, sp, st.cornerCurve);
       } finally {
         mf.delete();
         sp.delete();
@@ -487,7 +1248,7 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
           gp.setAntiAlias(true);
           gp.setStyle(ck.PaintStyle.Fill);
           gp.setShader(shader);
-          skiaDrawRRectOrRect(ck, skCanvas, 0, 0, r.width, r.height, radius, gp);
+          skiaDrawRRectOrRect(ck, skCanvas, 0, 0, r.width, r.height, radius, gp, st.cornerCurve);
         } finally {
           shader.delete();
           gp.delete();
@@ -500,7 +1261,7 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
             fp.setAntiAlias(true);
             fp.setStyle(ck.PaintStyle.Fill);
             fp.setColor(ck.Color4f(cr, cg, cb, ca));
-            skiaDrawRRectOrRect(ck, skCanvas, 0, 0, r.width, r.height, radius, fp);
+            skiaDrawRRectOrRect(ck, skCanvas, 0, 0, r.width, r.height, radius, fp, st.cornerCurve);
           } finally {
             fp.delete();
           }
@@ -523,7 +1284,8 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
             Math.max(0, r.width - st.borderWidth),
             Math.max(0, r.height - st.borderWidth),
             Math.max(0, radius - inset),
-            bp
+            bp,
+            st.cornerCurve
           );
         } finally {
           bp.delete();
@@ -624,28 +1386,57 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
       }
     }
 
-    // SVG vector path
-    const svgStr = node.svgPath || st.svgPath;
-    if (svgStr) {
-      const skPath = ck.Path.MakeFromSVGString(svgStr);
-      if (skPath) {
-        const vp = new ck.Paint();
-        try {
-          const bounds = skPath.computeTightBounds();
-          const bw = Math.max(0.001, bounds[2] - bounds[0]);
-          const bh = Math.max(0.001, bounds[3] - bounds[1]);
-          const sc = Math.min(r.width / bw, r.height / bh);
-          vp.setAntiAlias(true);
-          vp.setStyle(ck.PaintStyle.Fill);
-          vp.setColor(skiaColor(ck, st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]));
-          skCanvas.save();
-          skCanvas.translate((r.width - bw * sc) / 2 - bounds[0] * sc, (r.height - bh * sc) / 2 - bounds[1] * sc);
-          skCanvas.scale(sc, sc);
-          skCanvas.drawPath(skPath, vp);
-          skCanvas.restore();
-        } finally {
-          vp.delete();
-          skPath.delete();
+    // VectorDrawList or legacy SVG vector path
+    const vectorDrawList = node.vectorDrawList || (node.props && node.props.vectorDrawList);
+    if (vectorDrawList && Array.isArray(vectorDrawList.ops) && vectorDrawList.ops.length > 0) {
+      const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
+      const padR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
+      const padT = st.paddingTop ?? st.paddingVertical ?? st.padding ?? 0;
+      const padB = st.paddingBottom ?? st.paddingVertical ?? st.padding ?? 0;
+      drawVectorDrawList(
+        skCanvas,
+        ck,
+        vectorDrawList,
+        {
+          x: padL,
+          y: padT,
+          width: Math.max(1, r.width - padL - padR),
+          height: Math.max(1, r.height - padT - padB),
+        },
+        skiaFontProvider
+      );
+    } else {
+      const svgStr = node.svgPath || (node.props && node.props.svgPath) || st.svgPath;
+      if (svgStr) {
+        const skPath = ck.Path.MakeFromSVGString(svgStr);
+        if (skPath) {
+          const vp = new ck.Paint();
+          try {
+            const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
+            const padR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
+            const padT = st.paddingTop ?? st.paddingVertical ?? st.padding ?? 0;
+            const padB = st.paddingBottom ?? st.paddingVertical ?? st.padding ?? 0;
+            const innerW = Math.max(1, r.width - padL - padR);
+            const innerH = Math.max(1, r.height - padT - padB);
+            const bounds = skPath.computeTightBounds();
+            const bw = Math.max(0.001, bounds[2] - bounds[0]);
+            const bh = Math.max(0.001, bounds[3] - bounds[1]);
+            const sc = Math.min(innerW / bw, innerH / bh);
+            vp.setAntiAlias(true);
+            vp.setStyle(ck.PaintStyle.Fill);
+            vp.setColor(skiaColor(ck, st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]));
+            skCanvas.save();
+            skCanvas.translate(
+              padL + (innerW - bw * sc) / 2 - bounds[0] * sc,
+              padT + (innerH - bh * sc) / 2 - bounds[1] * sc
+            );
+            skCanvas.scale(sc, sc);
+            skCanvas.drawPath(skPath, vp);
+            skCanvas.restore();
+          } finally {
+            vp.delete();
+            skPath.delete();
+          }
         }
       }
     }
@@ -1066,6 +1857,7 @@ self.onmessage = async (event) => {
     logicalWidth = msg.width || 393;
     logicalHeight = msg.height || 852;
     dpr = msg.dpr || 1;
+    assetBaseUrl = normalizeBaseUrl(msg.baseUrl);
     canvas.width = Math.round(logicalWidth * dpr);
     canvas.height = Math.round(logicalHeight * dpr);
 
@@ -1170,3 +1962,17 @@ self.onmessage = async (event) => {
     });
   }
 };
+
+if (typeof self !== 'undefined') {
+  self.__OPENPEACH_COMPOSITOR_INTERNALS__ = {
+    normalizeBaseUrl,
+    resolveAssetUrl,
+    computePresentationTransformMatrix,
+    applyPresentationTransform,
+    drawVectorDrawList,
+    paintNodeSkia,
+    setFontProviderForTest(provider) {
+      skiaFontProvider = provider;
+    },
+  };
+}
