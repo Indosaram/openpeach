@@ -419,8 +419,16 @@ export {
 export type { CanvasKitPaths } from './package-paths.ts';
 
 export {
+  SF_SYMBOL_VECTOR_PATHS,
+  resolveSfSymbolPath,
+} from './sf-symbols.ts';
+export type { SfSymbolVectorSpec } from './sf-symbols.ts';
+
+export {
   resolveDefaultFontEntries,
   resolveDefaultFontPath,
+  resolveActiveDefaultFontFamily,
+  getCrossPlatformFontCalibration,
   loadDefaultFonts,
   attachSkiaFontProvider,
 } from './font-registry.ts';
@@ -432,6 +440,7 @@ export type {
   LoadDefaultFontsOptions,
   LoadedDefaultFont,
   LoadDefaultFontsResult,
+  CrossPlatformFontCalibration,
 } from './font-registry.ts';
 
 

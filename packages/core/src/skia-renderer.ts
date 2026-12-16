@@ -42,6 +42,7 @@ import {
   type LoadDefaultFontsResult,
 } from './font-registry.ts';
 import { resolveCanvasKitPaths } from './package-paths.ts';
+import { resolveSfSymbolPath } from './sf-symbols.ts';
 import { rasterizeTextWithCoreText, type CoreTextSpan } from './ffi.ts';
 import {
   getVisualRect,
@@ -1799,7 +1800,23 @@ function drawSvgPath(
     return;
   }
 
-  const svgStr = node.svgPath ?? node.props?.svgPath ?? style.svgPath;
+  let svgStr = node.svgPath ?? node.props?.svgPath ?? style.svgPath;
+  let sfFillRule: 'nonzero' | 'evenodd' | undefined;
+  if (!svgStr || typeof svgStr !== 'string') {
+    const sfSymbolName =
+      node.sfSymbol ??
+      node.systemImage ??
+      (typeof node.props?.sfSymbol === 'string' ? node.props.sfSymbol : undefined) ??
+      (typeof node.props?.systemImage === 'string' ? node.props.systemImage : undefined) ??
+      (typeof style.sfSymbol === 'string' ? style.sfSymbol : undefined);
+    if (sfSymbolName) {
+      const resolved = resolveSfSymbolPath(sfSymbolName);
+      if (resolved) {
+        svgStr = resolved.path;
+        sfFillRule = resolved.fillRule;
+      }
+    }
+  }
   if (!svgStr || typeof svgStr !== 'string') return;
 
   let skPath: SkPath | null = null;
@@ -1807,6 +1824,9 @@ function drawSvgPath(
   try {
     skPath = ck.Path.MakeFromSVGString(svgStr);
     if (!skPath) return;
+    if (sfFillRule === 'evenodd') {
+      skPath.setFillType(ck.FillType.EvenOdd);
+    }
 
     const bounds = skPath.computeTightBounds();
     const bw = Math.max(0.001, bounds[2]! - bounds[0]!);
