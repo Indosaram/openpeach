@@ -35,6 +35,12 @@
     "jetpack-compose"
   ],
   "dependencies": {
-    "canvaskit-wasm": "^0.42.0"
+    "canvaskit-wasm": "^0.42.0",
+    "react": "^19.3.1",
+    "react-reconciler": "^0.34.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-reconciler": "^0.34.1"
   }
 }
