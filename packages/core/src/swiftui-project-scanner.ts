@@ -44,6 +44,78 @@ export interface ScannedJsonResource {
   relativePath: string;
 }
 
+export type SwiftPackageRequirementKind =
+  | 'upToNextMajorVersion'
+  | 'upToNextMinorVersion'
+  | 'exactVersion'
+  | 'versionRange'
+  | 'branch'
+  | 'revision'
+  | 'localPath'
+  | 'unknown';
+
+export interface SwiftPackageRequirement {
+  kind: SwiftPackageRequirementKind;
+  version?: string;
+  minimumVersion?: string;
+  maximumVersion?: string;
+  branch?: string;
+  revision?: string;
+  path?: string;
+}
+
+export interface SwiftPackageResolvedPin {
+  /** Canonical lowercase SwiftPM package identity (e.g. `"swift-collections"`). */
+  identity: string;
+  kind: string;
+  location: string;
+  revision?: string;
+  version?: string;
+  branch?: string;
+  /** Schema version of `Package.resolved` (1, 2, or 3). */
+  resolvedVersion: number;
+}
+
+export interface ScannedSwiftPackageDependency {
+  /** Canonical lowercase SwiftPM package identity (e.g. `"swift-collections"`). */
+  identity: string;
+  /** Repository URL or local relative path. */
+  url: string;
+  /** Explicit package name if declared (e.g. `.package(name: "Foo", ...)`). */
+  name?: string;
+  /** Manifest source where this dependency was declared. */
+  source: 'Package.swift' | 'project.pbxproj' | 'Package.resolved';
+  /** Version/branch/revision requirement declared in the manifest. */
+  requirement: SwiftPackageRequirement;
+  /** Target product names referencing this package (e.g. `["OrderedCollections"]`). */
+  products: string[];
+  /** Matching pinned resolution from `Package.resolved` (v1/v2/v3), when present. */
+  resolvedPin?: SwiftPackageResolvedPin;
+  /** True when the dependency is a binary target (`.binaryTarget` / `.xcframework`). */
+  isBinaryTarget?: boolean;
+}
+
+export type SwiftPackageDiagnosticCode =
+  | 'MALFORMED_PACKAGE_RESOLVED'
+  | 'MALFORMED_PACKAGE_SWIFT'
+  | 'MALFORMED_PBXPROJ'
+  | 'UNSUPPORTED_BINARY_TARGET'
+  | 'APPLE_ONLY_PACKAGE_SKIPPED'
+  | 'APPLE_ONLY_PACKAGE_SHIMMED'
+  | 'LOCAL_PACKAGE_OUTSIDE_ROOT'
+  | 'UNRESOLVED_PRODUCT_DEPENDENCY';
+
+export interface SwiftPackageDiagnostic {
+  code: SwiftPackageDiagnosticCode;
+  severity: 'warning' | 'error' | 'info';
+  message: string;
+  sourceFile?: string;
+  packageIdentity?: string;
+  packageUrl?: string;
+  productName?: string;
+  shimTarget?: string;
+}
+
 export interface ScannedSwiftUIProject {
   projectType: SwiftProjectType;
   rootDir: string;
@@ -55,6 +127,14 @@ export interface ScannedSwiftUIProject {
   assetCatalogs: string[];
   assetImagesets: ScannedAssetImageset[];
   jsonResources: ScannedJsonResource[];
+  /** External SwiftPM dependencies parsed read-only from `Package.swift`, `Package.resolved`, and `.xcodeproj/project.pbxproj`. */
+  swiftPackageDependencies: ScannedSwiftPackageDependency[];
+  /** Pinned resolutions parsed read-only from `Package.resolved` (v1/v2/v3). */
+  resolvedPins: SwiftPackageResolvedPin[];
+  /** Path to `Package.resolved` if found (strictly read-only). */
+  packageResolvedPath: string | null;
+  /** Structured non-fatal diagnostics encountered while scanning SwiftPM/Xcode manifests. */
+  packageDiagnostics: SwiftPackageDiagnostic[];
   sourceSha256: string;
 }
 
@@ -452,18 +532,816 @@ function detectProjectType(rootDir: string): {
   };
 }
 
+/**
+ * Derives SwiftPM's canonical lowercase package identity from a repository URL or local path.
+ * Examples:
+ * - `https://github.com/apple/swift-collections.git` -> `swift-collections`
+ * - `git@github.com:pointfreeco/swift-parsing.git` -> `swift-parsing`
+ * - `../MyLocalPkg/` -> `mylocalpkg`
+ */
+export function deriveSwiftPackageIdentity(urlOrPath: string): string {
+  const trimmed = urlOrPath.trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+  if (!trimmed) return '';
+  const slashIdx = trimmed.lastIndexOf('/');
+  const colonIdx = trimmed.lastIndexOf(':');
+  const sepIdx = Math.max(slashIdx, colonIdx);
+  const lastSegment = sepIdx >= 0 ? trimmed.slice(sepIdx + 1) : trimmed;
+  return lastSegment.trim().toLowerCase();
+}
+
+function normalizeRepoLocationForMatch(url: string): string {
+  return url.trim().replace(/\/+$/, '').replace(/\.git$/i, '').toLowerCase();
+}
+
+function findMatchingDelimiter(
+  text: string,
+  openIndex: number,
+  openChar: string,
+  closeChar: string
+): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Parses `Package.resolved` (v1, v2, and v3) in strictly read-only mode.
+ * Returns structured `MALFORMED_PACKAGE_RESOLVED` diagnostics instead of throwing.
+ */
+export function parsePackageResolved(
+  content: string,
+  sourceFile?: string
+): { pins: SwiftPackageResolvedPin[]; diagnostics: SwiftPackageDiagnostic[] } {
+  const pins: SwiftPackageResolvedPin[] = [];
+  const diagnostics: SwiftPackageDiagnostic[] = [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (err) {
+    diagnostics.push({
+      code: 'MALFORMED_PACKAGE_RESOLVED',
+      severity: 'warning',
+      message: `Malformed Package.resolved JSON${sourceFile ? ` (${sourceFile})` : ''}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      sourceFile,
+    });
+    return { pins, diagnostics };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    diagnostics.push({
+      code: 'MALFORMED_PACKAGE_RESOLVED',
+      severity: 'warning',
+      message: `Malformed Package.resolved${sourceFile ? ` (${sourceFile})` : ''}: top-level value must be a JSON object`,
+      sourceFile,
+    });
+    return { pins, diagnostics };
+  }
+
+  const root = parsed as Record<string, unknown>;
+  const version = typeof root.version === 'number' ? root.version : 0;
+
+  // v2 / v3 schema: { version: 2|3, originHash?: string, pins: [...] }
+  if (version === 2 || version === 3) {
+    if (!Array.isArray(root.pins)) {
+      diagnostics.push({
+        code: 'MALFORMED_PACKAGE_RESOLVED',
+        severity: 'warning',
+        message: `Malformed Package.resolved v${version}${sourceFile ? ` (${sourceFile})` : ''}: missing "pins" array`,
+        sourceFile,
+      });
+      return { pins, diagnostics };
+    }
+
+    for (let idx = 0; idx < root.pins.length; idx += 1) {
+      const rawPin = root.pins[idx];
+      if (!rawPin || typeof rawPin !== 'object' || Array.isArray(rawPin)) {
+        diagnostics.push({
+          code: 'MALFORMED_PACKAGE_RESOLVED',
+          severity: 'warning',
+          message: `Malformed Package.resolved pin at index ${idx}: expected object`,
+          sourceFile,
+        });
+        continue;
+      }
+      const pinObj = rawPin as Record<string, unknown>;
+      const location = typeof pinObj.location === 'string' ? pinObj.location.trim() : '';
+      const rawIdentity = typeof pinObj.identity === 'string' ? pinObj.identity.trim() : '';
+      const identity = (rawIdentity || deriveSwiftPackageIdentity(location)).toLowerCase();
+      const kind = typeof pinObj.kind === 'string' ? pinObj.kind.trim() : 'remoteSourceControl';
+      const state =
+        pinObj.state && typeof pinObj.state === 'object' && !Array.isArray(pinObj.state)
+          ? (pinObj.state as Record<string, unknown>)
+          : null;
+
+      if (!identity || !location) {
+        diagnostics.push({
+          code: 'MALFORMED_PACKAGE_RESOLVED',
+          severity: 'warning',
+          message: `Malformed Package.resolved pin at index ${idx}: missing identity or location`,
+          sourceFile,
+        });
+        continue;
+      }
+
+      const revision =
+        state && typeof state.revision === 'string' && state.revision.trim()
+          ? state.revision.trim()
+          : undefined;
+      const pinVersion =
+        state && typeof state.version === 'string' && state.version.trim()
+          ? state.version.trim()
+          : undefined;
+      const branch =
+        state && typeof state.branch === 'string' && state.branch.trim()
+          ? state.branch.trim()
+          : undefined;
+
+      pins.push({
+        identity,
+        kind,
+        location,
+        ...(revision ? { revision } : {}),
+        ...(pinVersion ? { version: pinVersion } : {}),
+        ...(branch ? { branch } : {}),
+        resolvedVersion: version,
+      });
+    }
+
+    return { pins, diagnostics };
+  }
+
+  // v1 schema: { version: 1, object: { pins: [{ package, repositoryURL, state: { branch, revision, version } }] } }
+  if (version === 1) {
+    const obj =
+      root.object && typeof root.object === 'object' && !Array.isArray(root.object)
+        ? (root.object as Record<string, unknown>)
+        : null;
+    if (!obj || !Array.isArray(obj.pins)) {
+      diagnostics.push({
+        code: 'MALFORMED_PACKAGE_RESOLVED',
+        severity: 'warning',
+        message: `Malformed Package.resolved v1${sourceFile ? ` (${sourceFile})` : ''}: missing "object.pins" array`,
+        sourceFile,
+      });
+      return { pins, diagnostics };
+    }
+
+    for (let idx = 0; idx < obj.pins.length; idx += 1) {
+      const rawPin = obj.pins[idx];
+      if (!rawPin || typeof rawPin !== 'object' || Array.isArray(rawPin)) {
+        diagnostics.push({
+          code: 'MALFORMED_PACKAGE_RESOLVED',
+          severity: 'warning',
+          message: `Malformed Package.resolved v1 pin at index ${idx}: expected object`,
+          sourceFile,
+        });
+        continue;
+      }
+      const pinObj = rawPin as Record<string, unknown>;
+      const location =
+        typeof pinObj.repositoryURL === 'string' ? pinObj.repositoryURL.trim() : '';
+      const pkgName = typeof pinObj.package === 'string' ? pinObj.package.trim() : '';
+      const identity = (deriveSwiftPackageIdentity(location) || pkgName).toLowerCase();
+      const state =
+        pinObj.state && typeof pinObj.state === 'object' && !Array.isArray(pinObj.state)
+          ? (pinObj.state as Record<string, unknown>)
+          : null;
+
+      if (!identity || !location) {
+        diagnostics.push({
+          code: 'MALFORMED_PACKAGE_RESOLVED',
+          severity: 'warning',
+          message: `Malformed Package.resolved v1 pin at index ${idx}: missing package/repositoryURL`,
+          sourceFile,
+        });
+        continue;
+      }
+
+      const revision =
+        state && typeof state.revision === 'string' && state.revision.trim()
+          ? state.revision.trim()
+          : undefined;
+      const pinVersion =
+        state && typeof state.version === 'string' && state.version.trim()
+          ? state.version.trim()
+          : undefined;
+      const branch =
+        state && typeof state.branch === 'string' && state.branch.trim()
+          ? state.branch.trim()
+          : undefined;
+
+      pins.push({
+        identity,
+        kind: 'remoteSourceControl',
+        location,
+        ...(revision ? { revision } : {}),
+        ...(pinVersion ? { version: pinVersion } : {}),
+        ...(branch ? { branch } : {}),
+        resolvedVersion: 1,
+      });
+    }
+
+    return { pins, diagnostics };
+  }
+
+  diagnostics.push({
+    code: 'MALFORMED_PACKAGE_RESOLVED',
+    severity: 'warning',
+    message: `Unsupported or missing Package.resolved schema version (${String(root.version)})${
+      sourceFile ? ` in ${sourceFile}` : ''
+    }`,
+    sourceFile,
+  });
+  return { pins, diagnostics };
+}
+
+function parsePackageSwiftRequirement(argsBody: string): SwiftPackageRequirement {
+  const pathMatch = /\bpath\s*:\s*"([^"]+)"/.exec(argsBody);
+  if (pathMatch) {
+    return { kind: 'localPath', path: pathMatch[1]! };
+  }
+
+  const exactMatch =
+    /\bexact\s*:\s*"([^"]+)"/.exec(argsBody) ??
+    /\.exact\s*\(\s*"([^"]+)"\s*\)/.exec(argsBody);
+  if (exactMatch) {
+    return { kind: 'exactVersion', version: exactMatch[1]! };
+  }
+
+  const branchMatch =
+    /\bbranch\s*:\s*"([^"]+)"/.exec(argsBody) ??
+    /\.branch\s*\(\s*"([^"]+)"\s*\)/.exec(argsBody);
+  if (branchMatch) {
+    return { kind: 'branch', branch: branchMatch[1]! };
+  }
+
+  const revisionMatch =
+    /\brevision\s*:\s*"([^"]+)"/.exec(argsBody) ??
+    /\.revision\s*\(\s*"([^"]+)"\s*\)/.exec(argsBody);
+  if (revisionMatch) {
+    return { kind: 'revision', revision: revisionMatch[1]! };
+  }
+
+  const minorMatch = /\.upToNextMinor\s*\(\s*from\s*:\s*"([^"]+)"\s*\)/.exec(argsBody);
+  if (minorMatch) {
+    return { kind: 'upToNextMinorVersion', version: minorMatch[1]!, minimumVersion: minorMatch[1]! };
+  }
+
+  const majorMatch =
+    /\.upToNextMajor\s*\(\s*from\s*:\s*"([^"]+)"\s*\)/.exec(argsBody) ??
+    /\bfrom\s*:\s*"([^"]+)"/.exec(argsBody);
+  if (majorMatch) {
+    return { kind: 'upToNextMajorVersion', version: majorMatch[1]!, minimumVersion: majorMatch[1]! };
+  }
+
+  const rangeMatch = /"([^"]+)"\s*\.\.\s*[.<]\s*"([^"]+)"/.exec(argsBody);
+  if (rangeMatch) {
+    return {
+      kind: 'versionRange',
+      minimumVersion: rangeMatch[1]!,
+      maximumVersion: rangeMatch[2]!,
+    };
+  }
+
+  return { kind: 'unknown' };
+}
+
+/**
+ * Parses `.package(...)` dependency declarations, `.product(name:package:)` target references,
+ * and `.binaryTarget(...)` declarations from a SwiftPM `Package.swift` manifest (read-only).
+ */
+export function parsePackageSwiftDependencies(
+  content: string,
+  sourceFile?: string
+): { dependencies: ScannedSwiftPackageDependency[]; diagnostics: SwiftPackageDiagnostic[] } {
+  const cleaned = stripSwiftComments(content);
+  const dependencies: ScannedSwiftPackageDependency[] = [];
+  const diagnostics: SwiftPackageDiagnostic[] = [];
+  const byIdentity = new Map<string, ScannedSwiftPackageDependency>();
+  const byName = new Map<string, ScannedSwiftPackageDependency>();
+
+  // 1. Scan all `.package(...)` declarations using balanced parentheses
+  const pkgCallRe = /\.package\s*\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = pkgCallRe.exec(cleaned)) !== null) {
+    const openParen = cleaned.indexOf('(', match.index);
+    if (openParen < 0) continue;
+    const closeParen = findMatchingDelimiter(cleaned, openParen, '(', ')');
+    if (closeParen < 0) {
+      diagnostics.push({
+        code: 'MALFORMED_PACKAGE_SWIFT',
+        severity: 'warning',
+        message: `Unbalanced parentheses in .package(...) declaration${sourceFile ? ` (${sourceFile})` : ''}`,
+        sourceFile,
+      });
+      break;
+    }
+
+    const body = cleaned.slice(openParen + 1, closeParen);
+    const urlMatch = /\burl\s*:\s*"([^"]+)"/.exec(body);
+    const pathMatch = /\bpath\s*:\s*"([^"]+)"/.exec(body);
+    const nameMatch = /\bname\s*:\s*"([^"]+)"/.exec(body);
+
+    const urlOrPath = urlMatch?.[1] ?? pathMatch?.[1];
+    if (!urlOrPath) continue;
+
+    const identity = deriveSwiftPackageIdentity(urlOrPath);
+    if (!identity) continue;
+
+    const requirement = parsePackageSwiftRequirement(body);
+    const explicitName = nameMatch?.[1];
+
+    const existing = byIdentity.get(identity);
+    if (!existing) {
+      const dep: ScannedSwiftPackageDependency = {
+        identity,
+        url: urlOrPath,
+        ...(explicitName ? { name: explicitName } : {}),
+        source: 'Package.swift',
+        requirement,
+        products: [],
+      };
+      dependencies.push(dep);
+      byIdentity.set(identity, dep);
+      if (explicitName) {
+        byName.set(explicitName.toLowerCase(), dep);
+      }
+    }
+  }
+
+  // 2. Scan `.product(name: "...", package: "...")` references across targets
+  const productCallRe = /\.product\s*\(/g;
+  while ((match = productCallRe.exec(cleaned)) !== null) {
+    const openParen = cleaned.indexOf('(', match.index);
+    if (openParen < 0) continue;
+    const closeParen = findMatchingDelimiter(cleaned, openParen, '(', ')');
+    if (closeParen < 0) continue;
+
+    const body = cleaned.slice(openParen + 1, closeParen);
+    const prodNameMatch = /\bname\s*:\s*"([^"]+)"/.exec(body);
+    const pkgRefMatch = /\bpackage\s*:\s*"([^"]+)"/.exec(body);
+    if (!prodNameMatch || !pkgRefMatch) continue;
+
+    const productName = prodNameMatch[1]!;
+    const pkgKey = pkgRefMatch[1]!.toLowerCase();
+    const dep = byIdentity.get(pkgKey) ?? byName.get(pkgKey);
+    if (dep) {
+      if (!dep.products.includes(productName)) {
+        dep.products.push(productName);
+      }
+    }
+  }
+
+  // 3. Detect `.binaryTarget(...)` declarations (unsupported in SwiftWasm/WASI)
+  const binaryTargetRe = /\.binaryTarget\s*\(/g;
+  while ((match = binaryTargetRe.exec(cleaned)) !== null) {
+    const openParen = cleaned.indexOf('(', match.index);
+    if (openParen < 0) continue;
+    const closeParen = findMatchingDelimiter(cleaned, openParen, '(', ')');
+    if (closeParen < 0) continue;
+
+    const body = cleaned.slice(openParen + 1, closeParen);
+    const nameMatch = /\bname\s*:\s*"([^"]+)"/.exec(body);
+    const urlMatch = /\burl\s*:\s*"([^"]+)"/.exec(body);
+    const pathMatch = /\bpath\s*:\s*"([^"]+)"/.exec(body);
+    const binName = nameMatch?.[1] ?? 'UnknownBinaryTarget';
+    const location = urlMatch?.[1] ?? pathMatch?.[1] ?? '';
+    const identity = binName.toLowerCase();
+
+    const dep: ScannedSwiftPackageDependency = {
+      identity,
+      url: location || binName,
+      name: binName,
+      source: 'Package.swift',
+      requirement: pathMatch ? { kind: 'localPath', path: pathMatch[1]! } : { kind: 'unknown' },
+      products: [binName],
+      isBinaryTarget: true,
+    };
+    dependencies.push(dep);
+    diagnostics.push({
+      code: 'UNSUPPORTED_BINARY_TARGET',
+      severity: 'warning',
+      message: `Binary target "${binName}" declared in Package.swift is not supported for SwiftWasm/WASI and will be skipped.`,
+      sourceFile,
+      packageIdentity: identity,
+      packageUrl: location || undefined,
+      productName: binName,
+    });
+  }
+
+  return { dependencies, diagnostics };
+}
+
+function unquotePbxValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+  return trimmed;
+}
+
+function extractPbxScalarField(block: string, fieldName: string): string | undefined {
+  const re = new RegExp(`\\b${fieldName}\\s*=\\s*("(?:\\\\.|[^"\\\\])*"|[^;\\s{}]+)\\s*;`);
+  const m = re.exec(block);
+  return m ? unquotePbxValue(m[1]!) : undefined;
+}
+
+function extractPbxNestedBlock(block: string, fieldName: string): string | null {
+  const re = new RegExp(`\\b${fieldName}\\s*=\\s*\\{`);
+  const m = re.exec(block);
+  if (!m) return null;
+  const openBrace = m.index + m[0].length - 1;
+  const closeBrace = findMatchingDelimiter(block, openBrace, '{', '}');
+  if (closeBrace < 0) return null;
+  return block.slice(openBrace + 1, closeBrace);
+}
+
+/**
+ * Parses `XCRemoteSwiftPackageReference`, `XCLocalSwiftPackageReference`,
+ * `XCSwiftPackageProductDependency`, and `.xcframework` binary references
+ * from an Xcode `.xcodeproj/project.pbxproj` file (strictly read-only).
+ */
+export function parsePbxprojSwiftPackages(
+  content: string,
+  sourceFile?: string
+): { dependencies: ScannedSwiftPackageDependency[]; diagnostics: SwiftPackageDiagnostic[] } {
+  const dependencies: ScannedSwiftPackageDependency[] = [];
+  const diagnostics: SwiftPackageDiagnostic[] = [];
+  const remoteByObjectId = new Map<string, ScannedSwiftPackageDependency>();
+  const byIdentity = new Map<string, ScannedSwiftPackageDependency>();
+
+  // Scan top-level PBX object entries of the form:
+  //   <OBJ_ID> /* optional comment */ = { ... isa = ...; ... };
+  const entryHeaderRe = /^\s*([A-Za-z0-9_.-]+)(?:\s*\/\*[^*]*\*\/)?\s*=\s*\{/gm;
+  interface PbxObject {
+    id: string;
+    isa: string;
+    body: string;
+  }
+  const objects: PbxObject[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = entryHeaderRe.exec(content)) !== null) {
+    const id = match[1]!;
+    const openBrace = match.index + match[0].length - 1;
+    const closeBrace = findMatchingDelimiter(content, openBrace, '{', '}');
+    if (closeBrace < 0) continue;
+    const body = content.slice(openBrace + 1, closeBrace);
+    const isa = extractPbxScalarField(body, 'isa');
+    if (
+      isa === 'XCRemoteSwiftPackageReference' ||
+      isa === 'XCLocalSwiftPackageReference' ||
+      isa === 'XCSwiftPackageProductDependency' ||
+      isa === 'PBXFileReference'
+    ) {
+      objects.push({ id, isa, body });
+    }
+  }
+
+  // 1. Parse XCRemoteSwiftPackageReference & XCLocalSwiftPackageReference
+  for (const obj of objects) {
+    if (obj.isa === 'XCRemoteSwiftPackageReference') {
+      const repoUrl = extractPbxScalarField(obj.body, 'repositoryURL');
+      if (!repoUrl) continue;
+      const identity = deriveSwiftPackageIdentity(repoUrl);
+      if (!identity) continue;
+
+      const reqBlock = extractPbxNestedBlock(obj.body, 'requirement');
+      let requirement: SwiftPackageRequirement = { kind: 'unknown' };
+      if (reqBlock) {
+        const reqKind = extractPbxScalarField(reqBlock, 'kind') ?? 'unknown';
+        const minVer = extractPbxScalarField(reqBlock, 'minimumVersion');
+        const maxVer = extractPbxScalarField(reqBlock, 'maximumVersion');
+        const version = extractPbxScalarField(reqBlock, 'version');
+        const branch = extractPbxScalarField(reqBlock, 'branch');
+        const revision = extractPbxScalarField(reqBlock, 'revision');
+
+        if (reqKind === 'upToNextMajorVersion') {
+          requirement = {
+            kind: 'upToNextMajorVersion',
+            version: minVer ?? version,
+            minimumVersion: minVer ?? version,
+          };
+        } else if (reqKind === 'upToNextMinorVersion') {
+          requirement = {
+            kind: 'upToNextMinorVersion',
+            version: minVer ?? version,
+            minimumVersion: minVer ?? version,
+          };
+        } else if (reqKind === 'exactVersion') {
+          requirement = {
+            kind: 'exactVersion',
+            version: version ?? minVer,
+          };
+        } else if (reqKind === 'versionRange') {
+          requirement = {
+            kind: 'versionRange',
+            minimumVersion: minVer,
+            maximumVersion: maxVer,
+          };
+        } else if (reqKind === 'branch') {
+          requirement = { kind: 'branch', branch };
+        } else if (reqKind === 'revision') {
+          requirement = { kind: 'revision', revision };
+        }
+      }
+
+      const dep: ScannedSwiftPackageDependency = {
+        identity,
+        url: repoUrl,
+        source: 'project.pbxproj',
+        requirement,
+        products: [],
+      };
+      dependencies.push(dep);
+      remoteByObjectId.set(obj.id, dep);
+      byIdentity.set(identity, dep);
+    } else if (obj.isa === 'XCLocalSwiftPackageReference') {
+      const relPath = extractPbxScalarField(obj.body, 'relativePath');
+      if (!relPath) continue;
+      const identity = deriveSwiftPackageIdentity(relPath);
+      if (!identity) continue;
+      const dep: ScannedSwiftPackageDependency = {
+        identity,
+        url: relPath,
+        source: 'project.pbxproj',
+        requirement: { kind: 'localPath', path: relPath },
+        products: [],
+      };
+      dependencies.push(dep);
+      remoteByObjectId.set(obj.id, dep);
+      byIdentity.set(identity, dep);
+    }
+  }
+
+  // 2. Link XCSwiftPackageProductDependency -> XCRemoteSwiftPackageReference
+  for (const obj of objects) {
+    if (obj.isa !== 'XCSwiftPackageProductDependency') continue;
+    const productName = extractPbxScalarField(obj.body, 'productName');
+    if (!productName) continue;
+
+    // package = <ID> /* XCRemoteSwiftPackageReference "..." */;
+    const pkgFieldMatch =
+      /\bpackage\s*=\s*([A-Za-z0-9_.-]+)(?:\s*\/\*[^*]*?"([^"]+)"[^*]*?\*\/)?\s*;/.exec(obj.body);
+    const pkgId = pkgFieldMatch?.[1];
+    const pkgCommentName = pkgFieldMatch?.[2]?.toLowerCase();
+
+    const targetDep =
+      (pkgId ? remoteByObjectId.get(pkgId) : undefined) ??
+      (pkgCommentName ? byIdentity.get(pkgCommentName) : undefined);
+
+    if (targetDep) {
+      if (!targetDep.products.includes(productName)) {
+        targetDep.products.push(productName);
+      }
+    } else {
+      diagnostics.push({
+        code: 'UNRESOLVED_PRODUCT_DEPENDENCY',
+        severity: 'warning',
+        message: `XCSwiftPackageProductDependency "${productName}" references unknown package ID "${pkgId ?? 'none'}"`,
+        sourceFile,
+        productName,
+      });
+    }
+  }
+
+  // 3. Detect binary .xcframework references in PBXFileReference (unsupported in SwiftWasm/WASI)
+  for (const obj of objects) {
+    if (obj.isa !== 'PBXFileReference') continue;
+    const fileType = extractPbxScalarField(obj.body, 'lastKnownFileType') ?? '';
+    const refPath = extractPbxScalarField(obj.body, 'path') ?? '';
+    const refName = extractPbxScalarField(obj.body, 'name') ?? '';
+    if (
+      fileType === 'wrapper.xcframework' ||
+      refPath.toLowerCase().endsWith('.xcframework') ||
+      refName.toLowerCase().endsWith('.xcframework')
+    ) {
+      const display = (refName || path.basename(refPath)).replace(/\.xcframework$/i, '');
+      const identity = display.toLowerCase();
+      if (!byIdentity.has(identity)) {
+        const dep: ScannedSwiftPackageDependency = {
+          identity,
+          url: refPath || refName,
+          name: display,
+          source: 'project.pbxproj',
+          requirement: { kind: 'localPath', path: refPath || refName },
+          products: [display],
+          isBinaryTarget: true,
+        };
+        dependencies.push(dep);
+        byIdentity.set(identity, dep);
+      }
+      diagnostics.push({
+        code: 'UNSUPPORTED_BINARY_TARGET',
+        severity: 'warning',
+        message: `Unsupported binary XCFramework "${display}" referenced in project.pbxproj; skipping for SwiftWasm/WASI.`,
+        sourceFile,
+        packageIdentity: identity,
+        packageUrl: refPath || refName,
+        productName: display,
+      });
+    }
+  }
+
+  return { dependencies, diagnostics };
+}
+
+/**
+ * Discovers and merges external SwiftPM dependencies across `Package.swift`,
+ * `.xcodeproj/project.pbxproj`, and `Package.resolved` (v1/v2/v3) in strictly read-only mode.
+ */
+export function scanSwiftPackageDependencies(
+  rootDir: string,
+  projectType: SwiftProjectType,
+  projectFile: string | null
+): {
+  swiftPackageDependencies: ScannedSwiftPackageDependency[];
+  resolvedPins: SwiftPackageResolvedPin[];
+  packageResolvedPath: string | null;
+  packageDiagnostics: SwiftPackageDiagnostic[];
+} {
+  const dependencies: ScannedSwiftPackageDependency[] = [];
+  const byIdentity = new Map<string, ScannedSwiftPackageDependency>();
+  const diagnostics: SwiftPackageDiagnostic[] = [];
+
+  const mergeDep = (dep: ScannedSwiftPackageDependency) => {
+    const existing = byIdentity.get(dep.identity);
+    if (!existing) {
+      dependencies.push(dep);
+      byIdentity.set(dep.identity, dep);
+      return;
+    }
+    for (const prod of dep.products) {
+      if (!existing.products.includes(prod)) {
+        existing.products.push(prod);
+      }
+    }
+    if (dep.isBinaryTarget) {
+      existing.isBinaryTarget = true;
+    }
+  };
+
+  // 1. Parse .xcodeproj/project.pbxproj if present
+  if (projectType === 'xcodeproj' && projectFile) {
+    const pbxprojPath = path.join(projectFile, 'project.pbxproj');
+    if (fs.existsSync(pbxprojPath) && fs.statSync(pbxprojPath).isFile()) {
+      try {
+        const content = fs.readFileSync(pbxprojPath, 'utf8');
+        const parsed = parsePbxprojSwiftPackages(content, pbxprojPath);
+        for (const dep of parsed.dependencies) mergeDep(dep);
+        diagnostics.push(...parsed.diagnostics);
+      } catch (err) {
+        diagnostics.push({
+          code: 'MALFORMED_PBXPROJ',
+          severity: 'warning',
+          message: `Failed to read project.pbxproj (${pbxprojPath}): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          sourceFile: pbxprojPath,
+        });
+      }
+    }
+  }
+
+  // 2. Parse Package.swift if present at rootDir
+  const packageSwiftPath = path.join(rootDir, 'Package.swift');
+  if (fs.existsSync(packageSwiftPath) && fs.statSync(packageSwiftPath).isFile()) {
+    try {
+      const content = fs.readFileSync(packageSwiftPath, 'utf8');
+      const parsed = parsePackageSwiftDependencies(content, packageSwiftPath);
+      for (const dep of parsed.dependencies) mergeDep(dep);
+      diagnostics.push(...parsed.diagnostics);
+    } catch (err) {
+      diagnostics.push({
+        code: 'MALFORMED_PACKAGE_SWIFT',
+        severity: 'warning',
+        message: `Failed to read Package.swift (${packageSwiftPath}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        sourceFile: packageSwiftPath,
+      });
+    }
+  }
+
+  // 3. Locate and parse Package.resolved (Xcode workspace path first, then root Package.resolved)
+  const resolvedCandidates: string[] = [];
+  if (projectType === 'xcodeproj' && projectFile) {
+    resolvedCandidates.push(
+      path.join(projectFile, 'project.xcworkspace', 'xcshareddata', 'swiftpm', 'Package.resolved')
+    );
+  }
+  resolvedCandidates.push(path.join(rootDir, 'Package.resolved'));
+
+  let packageResolvedPath: string | null = null;
+  let resolvedPins: SwiftPackageResolvedPin[] = [];
+  for (const candidate of resolvedCandidates) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      packageResolvedPath = candidate;
+      try {
+        const content = fs.readFileSync(candidate, 'utf8');
+        const parsed = parsePackageResolved(content, candidate);
+        resolvedPins = parsed.pins;
+        diagnostics.push(...parsed.diagnostics);
+      } catch (err) {
+        diagnostics.push({
+          code: 'MALFORMED_PACKAGE_RESOLVED',
+          severity: 'warning',
+          message: `Failed to read Package.resolved (${candidate}): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+          sourceFile: candidate,
+        });
+      }
+      break;
+    }
+  }
+
+  // 4. Attach resolved pins to discovered dependencies by identity or normalized URL
+  if (resolvedPins.length > 0) {
+    const pinByIdentity = new Map<string, SwiftPackageResolvedPin>();
+    const pinByLocation = new Map<string, SwiftPackageResolvedPin>();
+    for (const pin of resolvedPins) {
+      pinByIdentity.set(pin.identity.toLowerCase(), pin);
+      pinByLocation.set(normalizeRepoLocationForMatch(pin.location), pin);
+    }
+
+    for (const dep of dependencies) {
+      const matched =
+        pinByIdentity.get(dep.identity.toLowerCase()) ??
+        pinByLocation.get(normalizeRepoLocationForMatch(dep.url));
+      if (matched) {
+        dep.resolvedPin = matched;
+      }
+    }
+  }
+
+  dependencies.sort((a, b) => a.identity.localeCompare(b.identity));
+  for (const dep of dependencies) {
+    dep.products.sort((a, b) => a.localeCompare(b));
+  }
+
+  return {
+    swiftPackageDependencies: dependencies,
+    resolvedPins,
+    packageResolvedPath,
+    packageDiagnostics: diagnostics,
+  };
+}
+
 function computeSourceSha256(
   rootDir: string,
   projectType: SwiftProjectType,
   projectFile: string | null,
   swiftSources: string[],
   jsonResources: ScannedJsonResource[],
-  assetImagesets: ScannedAssetImageset[]
+  assetImagesets: ScannedAssetImageset[],
+  packageResolvedPath: string | null
 ): string {
   const hash = createHash('sha256');
   hash.update(`projectType:${projectType}\n`);
   if (projectFile) {
     hash.update(`projectFile:${toPosixRelative(rootDir, projectFile)}\n`);
+    if (projectType === 'xcodeproj') {
+      const pbxprojPath = path.join(projectFile, 'project.pbxproj');
+      if (fs.existsSync(pbxprojPath) && fs.statSync(pbxprojPath).isFile()) {
+        hash.update(`pbxproj:${toPosixRelative(rootDir, pbxprojPath)}\n`);
+        hash.update(fs.readFileSync(pbxprojPath));
+        hash.update('\n');
+      }
+    } else if (fs.existsSync(projectFile) && fs.statSync(projectFile).isFile()) {
+      hash.update(`manifest:${toPosixRelative(rootDir, projectFile)}\n`);
+      hash.update(fs.readFileSync(projectFile));
+      hash.update('\n');
+    }
+  }
+
+  if (packageResolvedPath && fs.existsSync(packageResolvedPath)) {
+    hash.update(`packageResolved:${toPosixRelative(rootDir, packageResolvedPath)}\n`);
+    hash.update(fs.readFileSync(packageResolvedPath));
+    hash.update('\n');
   }
 
   for (const src of swiftSources) {
@@ -558,13 +1436,21 @@ export function scanSwiftUIProject(projectDir: string): ScannedSwiftUIProject {
   jsonResources.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 
   const { appStructName, rootViewName, entryFile } = detectAppEntry(swiftSources);
+  const {
+    swiftPackageDependencies,
+    resolvedPins,
+    packageResolvedPath,
+    packageDiagnostics,
+  } = scanSwiftPackageDependencies(rootDir, projectType, projectFile);
+
   const sourceSha256 = computeSourceSha256(
     rootDir,
     projectType,
     projectFile,
     swiftSources,
     jsonResources,
-    assetImagesets
+    assetImagesets,
+    packageResolvedPath
   );
 
   return {
@@ -578,6 +1464,10 @@ export function scanSwiftUIProject(projectDir: string): ScannedSwiftUIProject {
     assetCatalogs,
     assetImagesets,
     jsonResources,
+    swiftPackageDependencies,
+    resolvedPins,
+    packageResolvedPath,
+    packageDiagnostics,
     sourceSha256,
   };
 }
