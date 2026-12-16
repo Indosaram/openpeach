@@ -20,9 +20,9 @@
   <a href="#2-tier-github-actions-ci">CI &amp; Repo</a>
 </p>
 
-<img src="docs/assets/openpeach-demo.gif" alt="OpenPeach Live Simulator Demo — Dark/Light theme, Mock Control Panel, Sensors/BLE, and Live Canvas Interaction" width="90%" />
+<img src="docs/assets/openpeach-demo.gif" alt="OpenPeach 4-Beat Live Simulator Demo — RN/Expo Dark/Light, SceneTree Inspector & FPS HUD, SwiftUI/SwiftWasm, and Static Share" width="94%" />
 
-<p><sub><em>Live OpenPeach browser session running an unmodified Expo app with Dark/Light switching, interactive Mock Control Panel (GPS, Push Notifications, Network, BLE/Sensors), and real-time CanvasKit/Skia rendering.</em></sub></p>
+<p><sub><em>4-beat live showcase: unmodified React Native/Expo with Dark/Light switching, live SceneTree Layout Inspector &amp; FPS/p95 HUD, SwiftUI/SwiftWasm (<code>SwiftUI-Landmarks</code>), and Zero-Backend Static Share (<code>openpeach share --serve</code>).</em></sub></p>
 
 </div>
 
