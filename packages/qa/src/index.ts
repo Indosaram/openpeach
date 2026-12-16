@@ -75,3 +75,23 @@ export {
   type OracleGradeReport,
   type MultiScreenOracleReport,
 } from './simctl-oracle';
+
+export {
+  OPENPEACH_PR_COMMENT_MARKER,
+  DEFAULT_VISUAL_DIFF_THRESHOLD,
+  DEFAULT_GITHUB_API_BASE,
+  VisualReportError,
+  redactSecret,
+  normalizeVisualReport,
+  loadVisualReport,
+  formatVisualRegressionMarkdown,
+  resolvePrNumber,
+  parsePrCommentArgs,
+  postOrUpdateStickyPrComment,
+  runPrCommentCli,
+  type VisualRegressionAppEntry,
+  type NormalizedVisualRegressionReport,
+  type PrCommentCliOptions,
+  type PrCommentPublishMode,
+  type PrCommentPublishResult,
+} from './pr-comment';
