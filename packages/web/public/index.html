@@ -289,6 +289,26 @@
       <button id="btn-hitbox">Hitboxes</button>
     </div>
 
+    <div class="card" id="appearance-card">
+      <div class="section-title">Appearance &amp; Dynamic Type</div>
+      <div class="controls">
+        <button id="btn-color-scheme" type="button" aria-pressed="false">Mode: Light</button>
+      </div>
+      <input
+        id="dynamic-type-slider"
+        type="range"
+        min="0.85"
+        max="1.5"
+        step="0.05"
+        value="1.0"
+        aria-label="Dynamic Type Scale"
+      />
+      <div class="scrubber-meta">
+        <span>Dynamic Type Scale</span>
+        <span id="dynamic-type-value">1.00x</span>
+      </div>
+    </div>
+
     <div class="input-row">
       <input id="sim-text" type="text" placeholder="Type into task-input..." />
       <button id="btn-send-text">Send</button>
@@ -338,6 +358,7 @@
       screen: null,
       state: {},
       rects: {},
+      theme: { colorScheme: 'light', dynamicTypeScale: 1.0 },
       frameNumber: 0,
       lastRenderedFrame: 0,
       sceneHash: '',
@@ -444,6 +465,7 @@
 
     let currentScene = null;
     let activeTarget = 'demo';
+    const activeTheme = { colorScheme: 'light', dynamicTypeScale: 1.0 };
     let showDamage = false;
     let showHitboxes = false;
     let clientRole = 'spectator';
@@ -520,12 +542,18 @@
           }
           let rt = browserRuntimeCache.get(target);
           if (!rt) {
+            const themeOpts = {
+              width: LOGICAL_W,
+              height: LOGICAL_H,
+              colorScheme: activeTheme.colorScheme,
+              dynamicTypeScale: activeTheme.dynamicTypeScale,
+            };
             rt =
               target === 'landmarks-wasm'
-                ? await rtApi.createBrowserLandmarksRuntime({ width: LOGICAL_W, height: LOGICAL_H })
+                ? await rtApi.createBrowserLandmarksRuntime(themeOpts)
                 : target === 'c1-showcase'
-                  ? await rtApi.createBrowserC1ShowcaseRuntime({ width: LOGICAL_W, height: LOGICAL_H })
-                  : await rtApi.createBrowserStickerSmashRuntime({ width: LOGICAL_W, height: LOGICAL_H });
+                  ? await rtApi.createBrowserC1ShowcaseRuntime(themeOpts)
+                  : await rtApi.createBrowserStickerSmashRuntime(themeOpts);
             browserRuntimeCache.set(target, rt);
           }
           browserRuntime = rt;
@@ -540,7 +568,9 @@
                 : 'Running React Native StickerSmash in browser',
             false
           );
-          presentBrowserResult(rt.render());
+          const initialFrame =
+            typeof rt.setTheme === 'function' ? rt.setTheme(activeTheme) : rt.render();
+          presentBrowserResult(initialFrame);
           return;
         }
 
@@ -900,6 +930,63 @@
       e.target.classList.toggle('active', showHitboxes);
       if (worker) worker.postMessage({ type: 'set_overlays', showDamage, showHitboxes });
     });
+
+    // Semantic Light/Dark Mode toggle & Dynamic Type slider (instant re-render without reload)
+    const colorSchemeBtn = document.getElementById('btn-color-scheme');
+    const dynamicTypeSlider = document.getElementById('dynamic-type-slider');
+    const dynamicTypeValueEl = document.getElementById('dynamic-type-value');
+
+    function clampScale(val) {
+      const rtApi = window.OpenPeachBrowserRuntime;
+      if (rtApi && typeof rtApi.clampDynamicTypeScale === 'function') {
+        return rtApi.clampDynamicTypeScale(val);
+      }
+      const n = Number(val);
+      if (!Number.isFinite(n)) return 1.0;
+      return Math.min(1.5, Math.max(0.85, n));
+    }
+
+    function applyThemeChange(patch) {
+      if (patch && (patch.colorScheme === 'light' || patch.colorScheme === 'dark')) {
+        activeTheme.colorScheme = patch.colorScheme;
+      }
+      if (patch && patch.dynamicTypeScale !== undefined) {
+        activeTheme.dynamicTypeScale = clampScale(patch.dynamicTypeScale);
+      }
+      window.__OPENPEACH_STATE__.theme = { ...activeTheme };
+      if (colorSchemeBtn) {
+        const isDark = activeTheme.colorScheme === 'dark';
+        colorSchemeBtn.textContent = isDark ? 'Mode: Dark' : 'Mode: Light';
+        colorSchemeBtn.classList.toggle('active', isDark);
+        colorSchemeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+      }
+      if (dynamicTypeSlider) {
+        dynamicTypeSlider.value = String(activeTheme.dynamicTypeScale);
+      }
+      if (dynamicTypeValueEl) {
+        dynamicTypeValueEl.textContent = `${activeTheme.dynamicTypeScale.toFixed(2)}x`;
+      }
+      if (browserRuntime && typeof browserRuntime.setTheme === 'function') {
+        const res = browserRuntime.setTheme({ ...activeTheme });
+        if (res) presentBrowserResult(res);
+      } else {
+        sendStreamMessage({ type: 'theme', ...activeTheme });
+      }
+    }
+
+    if (colorSchemeBtn) {
+      colorSchemeBtn.addEventListener('click', () => {
+        applyThemeChange({
+          colorScheme: activeTheme.colorScheme === 'dark' ? 'light' : 'dark',
+        });
+      });
+    }
+
+    if (dynamicTypeSlider) {
+      dynamicTypeSlider.addEventListener('input', (e) => {
+        applyThemeChange({ dynamicTypeScale: Number(e.target.value) });
+      });
+    }
 
     // .oprec Recording Scrubber + Go-Live Resume
     async function syncRecording() {

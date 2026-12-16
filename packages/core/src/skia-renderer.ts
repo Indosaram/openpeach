@@ -47,6 +47,14 @@ import {
   type TextLineMetric,
   type TextMetrics,
 } from './scene.ts';
+import {
+  getThemeTokens,
+  normalizeThemeEnvironment,
+  resolveSemanticColor,
+  scaleFontSize,
+  type ColorScheme,
+  type ThemeEnvironment,
+} from './theme-tokens.ts';
 
 export { registerSkiaFont, getRegisteredSkiaFonts, clearRegisteredSkiaFonts };
 
@@ -59,6 +67,9 @@ export interface SkiaRenderOptions {
   height?: number;
   scale?: number;
   backgroundColor?: string;
+  colorScheme?: ColorScheme;
+  dynamicTypeScale?: number;
+  theme?: Partial<ThemeEnvironment>;
   showHitboxes?: boolean;
   showDamage?: boolean;
   damageRects?: DamageRect[];
@@ -470,11 +481,23 @@ function measureTextSyncWithSkia(
 export async function measureTextWithSkia(
   text: string | undefined | null,
   style: NodeStyle = {},
-  maxWidth = Infinity
+  maxWidth = Infinity,
+  dynamicTypeScale?: number
 ): Promise<SkiaTextMetrics> {
   const ck = await getCanvasKit();
   const { fontProvider } = initFontProvider(ck);
-  return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth);
+  const effectiveStyle: NodeStyle =
+    dynamicTypeScale != null && style.__dynamicTypeScaled !== true
+      ? {
+          ...style,
+          fontSize: scaleFontSize(style.fontSize ?? 16, dynamicTypeScale),
+          ...(typeof style.lineHeight === 'number' && style.lineHeight > 0
+            ? { lineHeight: scaleFontSize(style.lineHeight, dynamicTypeScale) }
+            : {}),
+          __dynamicTypeScaled: true,
+        }
+      : style;
+  return measureTextSyncWithSkia(ck, fontProvider, text, effectiveStyle, maxWidth);
 }
 
 function computeCaretXFromParagraph(
@@ -1355,6 +1378,77 @@ function rectsIntersect(a: ClipBounds, b: ClipBounds): boolean {
   );
 }
 
+function resolveSkiaRenderTheme(
+  root: LayoutNode,
+  options: SkiaRenderOptions
+): ThemeEnvironment | undefined {
+  if (
+    options.theme ||
+    options.colorScheme !== undefined ||
+    options.dynamicTypeScale !== undefined ||
+    root.theme
+  ) {
+    return normalizeThemeEnvironment({
+      colorScheme: options.theme?.colorScheme ?? options.colorScheme ?? root.theme?.colorScheme,
+      dynamicTypeScale:
+        options.theme?.dynamicTypeScale ??
+        options.dynamicTypeScale ??
+        root.theme?.dynamicTypeScale,
+    });
+  }
+  return undefined;
+}
+
+function resolveNodeStyleForTheme(
+  node: LayoutNode,
+  rawStyle: NodeStyle,
+  theme?: ThemeEnvironment
+): NodeStyle {
+  if (!theme) return rawStyle;
+  let next: NodeStyle | null = null;
+  const ensure = () => {
+    if (!next) next = { ...rawStyle };
+    return next;
+  };
+  if (typeof rawStyle.backgroundColor === 'string') {
+    const resolved = resolveSemanticColor(rawStyle.backgroundColor, theme.colorScheme);
+    if (resolved && resolved !== rawStyle.backgroundColor) {
+      ensure().backgroundColor = resolved;
+    }
+  }
+  if (typeof rawStyle.color === 'string') {
+    const resolved = resolveSemanticColor(rawStyle.color, theme.colorScheme);
+    if (resolved && resolved !== rawStyle.color) {
+      ensure().color = resolved;
+    }
+  }
+  if (typeof rawStyle.borderColor === 'string') {
+    const resolved = resolveSemanticColor(rawStyle.borderColor, theme.colorScheme);
+    if (resolved && resolved !== rawStyle.borderColor) {
+      ensure().borderColor = resolved;
+    }
+  }
+  const isTextLike = node.type === 'Text' || node.type === 'TextInput';
+  if (
+    isTextLike &&
+    node.allowFontScaling !== false &&
+    rawStyle.__dynamicTypeScaled !== true &&
+    theme.dynamicTypeScale !== 1
+  ) {
+    const copy = ensure();
+    const baseSize = typeof rawStyle.fontSize === 'number' ? rawStyle.fontSize : 16;
+    copy.fontSize = scaleFontSize(baseSize, theme.dynamicTypeScale);
+    if (typeof rawStyle.lineHeight === 'number' && rawStyle.lineHeight > 0) {
+      copy.lineHeight = scaleFontSize(rawStyle.lineHeight, theme.dynamicTypeScale);
+    }
+    copy.__dynamicTypeScaled = true;
+  }
+  if (isTextLike && !rawStyle.color) {
+    ensure().color = getThemeTokens(theme.colorScheme).label;
+  }
+  return next ?? rawStyle;
+}
+
 function paintNode(
   ck: CanvasKit,
   canvas: Canvas,
@@ -1362,7 +1456,8 @@ function paintNode(
   node: LayoutNode,
   options: SkiaRenderOptions,
   clipBounds: ClipBounds,
-  telemetry: SkiaPaintTelemetry
+  telemetry: SkiaPaintTelemetry,
+  activeTheme?: ThemeEnvironment
 ): void {
   if (!node) return;
   const r = node.presentationRect ?? node.modelRect;
@@ -1377,7 +1472,8 @@ function paintNode(
   const opacity = tr.opacity ?? 1;
   if (opacity <= 0.001) return;
 
-  const style = node.style ?? {};
+  const nodeTheme = node.theme ?? activeTheme;
+  const style = resolveNodeStyleForTheme(node, node.style ?? {}, nodeTheme);
   const s = tr.scale ?? 1;
   const cx = r.x + r.width / 2 + (tr.translateX ?? 0);
   const cy = r.y + r.height / 2 + (tr.translateY ?? 0);
@@ -1402,7 +1498,7 @@ function paintNode(
     }
     // Non-clipping container outside viewport: do not paint self, only check children
     for (const child of node.children ?? []) {
-      paintNode(ck, canvas, provider, child, options, clipBounds, telemetry);
+      paintNode(ck, canvas, provider, child, options, clipBounds, telemetry, nodeTheme);
     }
     return;
   }
@@ -1499,12 +1595,12 @@ function paintNode(
           style.cornerCurve
         );
         for (const child of paintOrder) {
-          paintNode(ck, canvas, provider, child, options, childClip, telemetry);
+          paintNode(ck, canvas, provider, child, options, childClip, telemetry, nodeTheme);
         }
         canvas.restore();
       } else {
         for (const child of paintOrder) {
-          paintNode(ck, canvas, provider, child, options, clipBounds, telemetry);
+          paintNode(ck, canvas, provider, child, options, clipBounds, telemetry, nodeTheme);
         }
       }
     }
@@ -1572,8 +1668,14 @@ export async function renderSceneWithSkia(
     }
 
     const canvas = surface.getCanvas();
-    const bg = options.backgroundColor
-      ? toSkiaColor(ck, options.backgroundColor, [1, 1, 1, 1])
+    const activeTheme = resolveSkiaRenderTheme(root, options);
+    const resolvedBg = options.backgroundColor
+      ? resolveSemanticColor(options.backgroundColor, activeTheme?.colorScheme ?? 'light')
+      : activeTheme
+        ? getThemeTokens(activeTheme.colorScheme).systemBackground
+        : undefined;
+    const bg = resolvedBg
+      ? toSkiaColor(ck, resolvedBg, [1, 1, 1, 1])
       : ck.Color4f(0, 0, 0, 0);
     canvas.clear(bg);
 
@@ -1587,7 +1689,7 @@ export async function renderSceneWithSkia(
 
     canvas.save();
     canvas.scale(scale, scale);
-    paintNode(ck, canvas, fontProvider, root, options, rootClip, telemetry);
+    paintNode(ck, canvas, fontProvider, root, options, rootClip, telemetry, activeTheme);
     if (options.showDamage && options.damageRects) {
       drawDamageOverlay(ck, canvas, options.damageRects);
     }

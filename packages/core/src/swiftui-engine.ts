@@ -20,6 +20,16 @@ import {
   type IOSAlertButtonSpec,
   type IOSTabBarItem,
 } from './ios-chrome.ts';
+import {
+  getStatusBarStyleForColorScheme,
+  getThemeTokens,
+  normalizeThemeEnvironment,
+  resolveSemanticColor,
+  scaleFontSize,
+  type ColorScheme,
+  type SemanticColorTokens,
+  type ThemeEnvironment,
+} from './theme-tokens.ts';
 
 export interface SwiftUISceneStyle {
   width?: number;
@@ -81,8 +91,44 @@ export interface SwiftUILowerOptions {
   resolveImage?: SwiftUIImageResolver;
   /** Vertical scroll offset in points (used by interactive browser scrolling). */
   scrollOffset?: number;
-  /** Optional status bar style override (defaults to 'dark'). */
+  /** Optional status bar style override (defaults to theme-appropriate style). */
   statusBarStyle?: 'dark' | 'light';
+  /** Active semantic color scheme ('light' | 'dark'). */
+  colorScheme?: ColorScheme;
+  /** Dynamic Type scale factor clamped strictly to [0.85, 1.5]. */
+  dynamicTypeScale?: number;
+  /** Optional combined theme environment (overrides individual colorScheme/dynamicTypeScale if set). */
+  theme?: Partial<ThemeEnvironment>;
+}
+
+interface ResolvedLowerTheme {
+  theme: ThemeEnvironment;
+  tokens: Readonly<SemanticColorTokens>;
+  isDark: boolean;
+  dtScale: number;
+}
+
+function resolveLowerTheme(options: SwiftUILowerOptions): ResolvedLowerTheme {
+  const theme = normalizeThemeEnvironment({
+    colorScheme: options.theme?.colorScheme ?? options.colorScheme,
+    dynamicTypeScale: options.theme?.dynamicTypeScale ?? options.dynamicTypeScale,
+  });
+  return {
+    theme,
+    tokens: getThemeTokens(theme.colorScheme),
+    isDark: theme.colorScheme === 'dark',
+    dtScale: theme.dynamicTypeScale,
+  };
+}
+
+function resolveThemedColor(
+  raw: string | undefined,
+  fallback: string,
+  colorScheme: ColorScheme
+): string {
+  if (!raw) return fallback;
+  const resolved = resolveSemanticColor(raw, colorScheme);
+  return resolved ?? fallback;
 }
 
 function findFirstByType(
@@ -189,8 +235,13 @@ function findNavigationTitle(node: SwiftUISceneNode | undefined): string | undef
 /**
  * Builds an iOS 27.2 inline navigation bar with Liquid Glass circular back button.
  */
-function buildInlineNavBar(navTitle: string, viewportWidth: number): SceneNodeInput {
+function buildInlineNavBar(
+  navTitle: string,
+  viewportWidth: number,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
   const sideWidth = 76;
+  const titleFontSize = scaleFontSize(17, rt.dtScale);
   return {
     type: 'View',
     testID: 'detail-nav-bar',
@@ -198,7 +249,7 @@ function buildInlineNavBar(navTitle: string, viewportWidth: number): SceneNodeIn
       flexDirection: 'row',
       width: viewportWidth,
       height: 62,
-      backgroundColor: '#FFFFFF',
+      backgroundColor: rt.tokens.systemBackground,
     },
     children: [
       {
@@ -222,10 +273,10 @@ function buildInlineNavBar(navTitle: string, viewportWidth: number): SceneNodeIn
               height: 44,
               borderRadius: 22,
               cornerCurve: 'circular',
-              backgroundColor: '#FFFFFF',
+              backgroundColor: rt.tokens.chromeControlBackground,
               borderWidth: 0.75,
-              borderColor: 'rgba(0, 0, 0, 0.06)',
-              shadowColor: 'rgba(0, 0, 0, 0.10)',
+              borderColor: rt.tokens.chromeControlBorder,
+              shadowColor: rt.isDark ? 'rgba(0, 0, 0, 0.35)' : 'rgba(0, 0, 0, 0.10)',
               shadowRadius: 8,
               shadowOffsetX: 0,
               shadowOffsetY: 2,
@@ -240,7 +291,7 @@ function buildInlineNavBar(navTitle: string, viewportWidth: number): SceneNodeIn
                 style: {
                   width: 10.67,
                   height: 18,
-                  color: '#000000',
+                  color: rt.tokens.label,
                 },
               },
             ],
@@ -251,16 +302,18 @@ function buildInlineNavBar(navTitle: string, viewportWidth: number): SceneNodeIn
         type: 'Text',
         testID: 'detail-nav-title',
         text: navTitle,
+        allowFontScaling: false,
         style: {
           width: Math.max(80, viewportWidth - sideWidth * 2),
-          height: 22,
+          height: Math.max(22, Math.ceil(titleFontSize * 1.3)),
           fontFamily: 'SF Pro',
-          fontSize: 17,
+          fontSize: titleFontSize,
           fontWeight: '600',
           letterSpacing: -0.43,
-          color: '#000000',
+          color: rt.tokens.label,
           textAlign: 'center',
           translateY: 20.33,
+          __dynamicTypeScaled: true,
         },
       },
       {
@@ -274,13 +327,20 @@ function buildInlineNavBar(navTitle: string, viewportWidth: number): SceneNodeIn
 /**
  * Builds an iOS 27.2 large-title navigation header (34pt Bold SF Pro).
  */
-function buildLargeTitleHeader(navTitle: string, viewportWidth: number): SceneNodeInput {
+function buildLargeTitleHeader(
+  navTitle: string,
+  viewportWidth: number,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const titleFontSize = scaleFontSize(34, rt.dtScale);
+  const isScaled = rt.dtScale !== 1;
+  const headerHeight = isScaled ? Math.ceil(65 + titleFontSize * 1.28 + 10) : 114;
   return {
     type: 'View',
     testID: 'nav-large-title-container',
     style: {
       width: viewportWidth,
-      height: 114,
+      height: headerHeight,
       paddingLeft: 16,
       paddingTop: 65,
     },
@@ -291,19 +351,25 @@ function buildLargeTitleHeader(navTitle: string, viewportWidth: number): SceneNo
         text: navTitle,
         style: {
           width: Math.max(100, viewportWidth - 34),
-          height: 41,
+          height: isScaled ? undefined : 41,
           fontFamily: 'SF Pro',
-          fontSize: 34,
+          fontSize: titleFontSize,
+          lineHeight: isScaled ? Math.round(titleFontSize * 1.22) : undefined,
           fontWeight: '700',
           letterSpacing: 0.37,
-          color: '#000000',
+          color: rt.tokens.label,
+          __dynamicTypeScaled: true,
         },
       },
     ],
   };
 }
 
-function buildListSeparator(cardWidth: number, insetLeft: number): SceneNodeInput {
+function buildListSeparator(
+  cardWidth: number,
+  insetLeft: number,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
   return {
     type: 'View',
     style: {
@@ -318,16 +384,23 @@ function buildListSeparator(cardWidth: number, insetLeft: number): SceneNodeInpu
         style: {
           width: Math.max(0, cardWidth - insetLeft - 20),
           height: 1,
-          backgroundColor: '#E8E8E8',
+          backgroundColor: rt.isDark ? rt.tokens.separator : '#E8E8E8',
         },
       },
     ],
   };
 }
 
-function lowerToggleRow(node: SwiftUISceneNode, cardWidth: number): SceneNodeInput {
+function lowerToggleRow(
+  node: SwiftUISceneNode,
+  cardWidth: number,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
   const labelText = node.text ?? node.children?.find((c) => c.type === 'Text')?.text ?? 'Toggle';
   const isOn = Boolean(node.isOn);
+  const labelFontSize = scaleFontSize(17, rt.dtScale);
+  const isScaled = rt.dtScale !== 1;
+  const rowHeight = isScaled ? Math.max(51.33, Math.ceil(labelFontSize * 1.55 + 20)) : 51.33;
 
   return {
     type: 'View',
@@ -338,7 +411,7 @@ function lowerToggleRow(node: SwiftUISceneNode, cardWidth: number): SceneNodeInp
     style: {
       flexDirection: 'row',
       width: cardWidth,
-      height: 51.33,
+      height: rowHeight,
       paddingLeft: 20,
       paddingRight: 18,
     },
@@ -349,13 +422,15 @@ function lowerToggleRow(node: SwiftUISceneNode, cardWidth: number): SceneNodeInp
         text: labelText,
         style: {
           flex: 1,
-          height: 22,
+          height: isScaled ? undefined : 22,
           fontFamily: 'SF Pro',
-          fontSize: 17,
+          fontSize: labelFontSize,
+          lineHeight: isScaled ? Math.round(labelFontSize * 1.28) : undefined,
           fontWeight: '400',
           letterSpacing: -0.43,
-          color: '#000000',
-          translateY: 16.33,
+          color: rt.tokens.label,
+          translateY: isScaled ? Math.round((rowHeight - labelFontSize * 1.28) / 2) : 16.33,
+          __dynamicTypeScaled: true,
         },
       },
       // iOS 27.2 Capsule Switch (63x28pt track, 37x24pt white capsule thumb)
@@ -364,8 +439,8 @@ function lowerToggleRow(node: SwiftUISceneNode, cardWidth: number): SceneNodeInp
         testID: 'favorites-only-switch-wrapper',
         style: {
           width: 63,
-          height: 51,
-          paddingTop: 12.33,
+          height: rowHeight,
+          paddingTop: isScaled ? Math.round((rowHeight - 28) / 2) : 12.33,
         },
         children: [
           {
@@ -376,7 +451,11 @@ function lowerToggleRow(node: SwiftUISceneNode, cardWidth: number): SceneNodeInp
               height: 28,
               borderRadius: 14,
               cornerCurve: 'circular',
-              backgroundColor: isOn ? '#34C759' : '#C5C5C7',
+              backgroundColor: isOn
+                ? rt.tokens.systemGreen
+                : rt.isDark
+                  ? rt.tokens.secondarySystemFill
+                  : '#C5C5C7',
               paddingTop: 2,
               paddingLeft: isOn ? 24 : 2,
             },
@@ -403,6 +482,7 @@ function lowerListRow(
   item: SwiftUISceneNode,
   cardWidth: number,
   rowIndex: number,
+  rt: ResolvedLowerTheme,
   resolveImage?: SwiftUIImageResolver
 ): { node: SceneNodeInput; separatorInset: number } {
   const isNavLink = item.type === 'NavigationLink';
@@ -424,7 +504,11 @@ function lowerListRow(
     leadingImageHeight = typeof firstImg.style?.height === 'number' ? firstImg.style.height : 50;
   }
 
-  const rowHeight = hasLeadingImage ? Math.max(44, leadingImageHeight + 29) : 44;
+  const isScaled = rt.dtScale !== 1;
+  const baseRowHeight = hasLeadingImage ? Math.max(44, leadingImageHeight + 29) : 44;
+  const rowHeight = isScaled
+    ? Math.max(baseRowHeight, Math.ceil(scaleFontSize(17, rt.dtScale) * 2.1 + 20))
+    : baseRowHeight;
   const rowChildren: SceneNodeInput[] = [];
 
   for (const child of rawChildren) {
@@ -450,7 +534,8 @@ function lowerListRow(
         },
       });
     } else if (child.type === 'Text' && typeof child.text === 'string') {
-      const fontSize = child.style?.fontSize ?? 17;
+      const baseFontSize = child.style?.fontSize ?? 17;
+      const fontSize = scaleFontSize(baseFontSize, rt.dtScale);
       const textH = Math.ceil(fontSize * 1.29);
       rowChildren.push({
         type: 'Text',
@@ -458,14 +543,18 @@ function lowerListRow(
         text: child.text,
         style: {
           flex: 1,
-          height: textH,
+          height: isScaled ? undefined : textH,
           fontFamily: 'SF Pro',
           fontSize,
+          lineHeight: isScaled ? Math.round(fontSize * 1.28) : undefined,
           fontWeight: child.style?.fontWeight ?? '400',
-          letterSpacing: fontSize === 17 ? -0.43 : undefined,
-          color: child.style?.color ?? '#000000',
+          letterSpacing: baseFontSize === 17 && !isScaled ? -0.43 : undefined,
+          color: resolveThemedColor(child.style?.color, rt.tokens.label, rt.theme.colorScheme),
           paddingLeft: hasLeadingImage ? 8 : 0,
-          translateY: Math.round(((rowHeight - textH) / 2 + 1.83) * 100) / 100,
+          translateY: isScaled
+            ? Math.max(8, Math.round(((rowHeight - textH) / 2) * 100) / 100)
+            : Math.round(((rowHeight - textH) / 2 + 1.83) * 100) / 100,
+          __dynamicTypeScaled: true,
         },
       });
     } else if (child.type === 'Image' && child.systemImage) {
@@ -478,7 +567,7 @@ function lowerListRow(
         style: {
           width: 18.67,
           height: 18,
-          color: child.style?.color ?? '#FFCC00',
+          color: resolveThemedColor(child.style?.color, rt.tokens.systemYellow, rt.theme.colorScheme),
           translateY: Math.round(((rowHeight - 18) / 2 + 0.5) * 100) / 100,
         },
       });
@@ -493,7 +582,7 @@ function lowerListRow(
       style: {
         width: 7,
         height: 12,
-        color: '#C5C5C7',
+        color: rt.isDark ? rt.tokens.systemGray3 : '#C5C5C7',
         translateY: Math.round(((rowHeight - 12) / 2 + 0.5) * 100) / 100,
         translateX: hasTrailingSymbol ? 14.33 : 0,
       },
@@ -512,7 +601,8 @@ function lowerListRow(
       style: {
         flexDirection: 'row',
         width: cardWidth,
-        height: rowHeight,
+        height: isScaled ? undefined : rowHeight,
+        paddingVertical: isScaled ? 10 : undefined,
         paddingLeft: 20,
         paddingRight: hasTrailingSymbol ? 36.67 : 22.33,
       },
@@ -527,7 +617,8 @@ function lowerListRow(
 function lowerListNode(
   listNode: SwiftUISceneNode,
   viewportWidth: number,
-  options: SwiftUILowerOptions
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
 ): SceneNodeInput {
   const cardWidth = viewportWidth - 32;
   const listItems = listNode.children ?? [];
@@ -537,26 +628,26 @@ function lowerListNode(
   for (let i = 0; i < listItems.length; i++) {
     const item = listItems[i]!;
     if (item.type === 'Toggle') {
-      cardChildren.push(lowerToggleRow(item, cardWidth));
+      cardChildren.push(lowerToggleRow(item, cardWidth, rt));
       if (i < listItems.length - 1) {
-        cardChildren.push(buildListSeparator(cardWidth, 20));
+        cardChildren.push(buildListSeparator(cardWidth, 20, rt));
       }
     } else if (item.type === 'Section') {
       // Flatten section children cleanly
       const secChildren = item.children ?? [];
       for (let j = 0; j < secChildren.length; j++) {
         const sub = secChildren[j]!;
-        const lowered = lowerListRow(sub, cardWidth, rowIdx++, options.resolveImage);
+        const lowered = lowerListRow(sub, cardWidth, rowIdx++, rt, options.resolveImage);
         cardChildren.push(lowered.node);
         if (j < secChildren.length - 1 || i < listItems.length - 1) {
-          cardChildren.push(buildListSeparator(cardWidth, lowered.separatorInset));
+          cardChildren.push(buildListSeparator(cardWidth, lowered.separatorInset, rt));
         }
       }
     } else {
-      const lowered = lowerListRow(item, cardWidth, rowIdx++, options.resolveImage);
+      const lowered = lowerListRow(item, cardWidth, rowIdx++, rt, options.resolveImage);
       cardChildren.push(lowered.node);
       if (i < listItems.length - 1) {
-        cardChildren.push(buildListSeparator(cardWidth, lowered.separatorInset));
+        cardChildren.push(buildListSeparator(cardWidth, lowered.separatorInset, rt));
       }
     }
   }
@@ -580,7 +671,7 @@ function lowerListNode(
           paddingBottom: 1,
           borderRadius: 26,
           cornerCurve: 'continuous',
-          backgroundColor: '#FFFFFF',
+          backgroundColor: rt.tokens.secondarySystemGroupedBackground,
           overflow: 'hidden',
         },
         children: cardChildren,
@@ -596,7 +687,8 @@ function lowerListNode(
 function lowerSwiftUIImage(
   node: SwiftUISceneNode,
   containerWidth: number,
-  options: SwiftUILowerOptions
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
 ): SceneNodeInput {
   if (node.systemImage) {
     const size = node.style?.width ?? node.style?.height ?? 22;
@@ -606,7 +698,7 @@ function lowerSwiftUIImage(
       style: {
         width: size,
         height: size,
-        color: node.style?.color ?? '#000000',
+        color: resolveThemedColor(node.style?.color, rt.tokens.label, rt.theme.colorScheme),
       },
     };
   }
@@ -748,12 +840,13 @@ function lowerSwiftUIImage(
  */
 function lowerSwiftUIButtonOrLabel(
   node: SwiftUISceneNode,
-  translateX: number
+  translateX: number,
+  rt: ResolvedLowerTheme
 ): SceneNodeInput {
   const label = node.type === 'Label' ? node : findFirstByType(node, 'Label');
   if (label && label.systemImage) {
     const svgPath = resolveSFSymbolPath(label.systemImage);
-    const color = label.style?.color ?? '#007AFF';
+    const color = resolveThemedColor(label.style?.color, rt.tokens.systemBlue, rt.theme.colorScheme);
     return {
       type: 'View',
       testID: 'detail-favorite-button',
@@ -773,13 +866,19 @@ function lowerSwiftUIButtonOrLabel(
 
   const textNode = node.children?.find((c) => c.type === 'Text');
   const text = textNode?.text ?? node.text ?? 'Button';
+  const baseFontSize = textNode?.style?.fontSize ?? node.style?.fontSize ?? 17;
+  const fontSize = scaleFontSize(baseFontSize, rt.dtScale);
   return {
     type: 'View',
     accessibilityRole: 'button',
     accessibilityLabel: text,
     action: { type: 'button', label: text },
     style: {
-      backgroundColor: node.style?.backgroundColor ?? 'transparent',
+      backgroundColor: resolveThemedColor(
+        node.style?.backgroundColor,
+        'transparent',
+        rt.theme.colorScheme
+      ),
       borderRadius: node.style?.borderRadius ?? 8,
       paddingHorizontal: node.style?.paddingLeft ?? 12,
       paddingVertical: node.style?.paddingTop ?? 8,
@@ -791,9 +890,15 @@ function lowerSwiftUIButtonOrLabel(
         text,
         style: {
           fontFamily: 'SF Pro',
-          fontSize: textNode?.style?.fontSize ?? node.style?.fontSize ?? 17,
+          fontSize,
+          lineHeight: rt.dtScale !== 1 ? Math.round(fontSize * 1.28) : undefined,
           fontWeight: textNode?.style?.fontWeight ?? node.style?.fontWeight ?? '600',
-          color: textNode?.style?.color ?? node.style?.color ?? '#007AFF',
+          color: resolveThemedColor(
+            textNode?.style?.color ?? node.style?.color,
+            rt.tokens.systemBlue,
+            rt.theme.colorScheme
+          ),
+          __dynamicTypeScaled: true,
         },
       },
     ],
@@ -807,15 +912,26 @@ function lowerSwiftUIHStack(
   node: SwiftUISceneNode,
   containerWidth: number,
   translateX: number,
-  options: SwiftUILowerOptions
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
 ): SceneNodeInput {
   const children = node.children ?? [];
   const hasSpacer = children.some((c) => c.type === 'Spacer');
-  const maxFontSize = children.reduce(
+  const maxBaseFontSize = children.reduce(
     (m, c) => Math.max(m, c.style?.fontSize ?? (c.type === 'Text' ? 17 : 0)),
     0
   );
-  const rowHeight = node.style?.height ?? (maxFontSize >= 28 ? 34 : maxFontSize >= 20 ? 28 : 20);
+  const isScaled = rt.dtScale !== 1;
+  const scaledMaxFont = scaleFontSize(maxBaseFontSize || 17, rt.dtScale);
+  const rowHeight =
+    node.style?.height ??
+    (isScaled
+      ? Math.ceil(scaledMaxFont * 1.32)
+      : maxBaseFontSize >= 28
+        ? 34
+        : maxBaseFontSize >= 20
+          ? 28
+          : 20);
   const loweredChildren: SceneNodeInput[] = [];
 
   for (let i = 0; i < children.length; i++) {
@@ -826,40 +942,50 @@ function lowerSwiftUIHStack(
         style: { flex: 1, height: rowHeight },
       });
     } else if (child.type === 'Text') {
-      const fontSize = child.style?.fontSize ?? 17;
+      const baseFontSize = child.style?.fontSize ?? 17;
+      const fontSize = scaleFontSize(baseFontSize, rt.dtScale);
       const isRightOfSpacer = hasSpacer && i > children.findIndex((c) => c.type === 'Spacer');
       // Estimate natural width or let computeLayout measure text
       const explicitW = child.style?.width;
       const textLen = (child.text ?? '').length;
       const approxW =
         explicitW ??
-        (fontSize === 28
-          ? Math.max(80, Math.round(textLen * 11.9))
-          : fontSize === 15
-            ? Math.max(60, Math.round(textLen * (isRightOfSpacer ? 7.5 : 7.6)))
-            : undefined);
+        (isScaled
+          ? undefined
+          : baseFontSize === 28
+            ? Math.max(80, Math.round(textLen * 11.9))
+            : baseFontSize === 15
+              ? Math.max(60, Math.round(textLen * (isRightOfSpacer ? 7.5 : 7.6)))
+              : undefined);
 
       loweredChildren.push({
         type: 'Text',
         text: child.text ?? '',
         style: {
           width: approxW,
-          height: rowHeight,
+          height: isScaled ? undefined : rowHeight,
           fontFamily: 'SF Pro',
           fontSize,
+          lineHeight: isScaled ? Math.round(fontSize * 1.28) : undefined,
           fontWeight: child.style?.fontWeight ?? '400',
-          letterSpacing: fontSize === 15 ? -0.24 : fontSize === 17 ? -0.43 : undefined,
-          color: child.style?.color ?? '#000000',
+          letterSpacing:
+            !isScaled && baseFontSize === 15
+              ? -0.24
+              : !isScaled && baseFontSize === 17
+                ? -0.43
+                : undefined,
+          color: resolveThemedColor(child.style?.color, rt.tokens.label, rt.theme.colorScheme),
           textAlign: isRightOfSpacer ? 'right' : 'left',
           translateX,
+          __dynamicTypeScaled: true,
         },
       });
     } else if (child.type === 'Button' || child.type === 'Label') {
-      loweredChildren.push(lowerSwiftUIButtonOrLabel(child, translateX));
+      loweredChildren.push(lowerSwiftUIButtonOrLabel(child, translateX, rt));
     } else if (child.type === 'Image') {
-      loweredChildren.push(lowerSwiftUIImage(child, containerWidth, options));
+      loweredChildren.push(lowerSwiftUIImage(child, containerWidth, options, rt));
     } else {
-      loweredChildren.push(lowerGenericSwiftUINode(child, containerWidth, translateX, options));
+      loweredChildren.push(lowerGenericSwiftUINode(child, containerWidth, translateX, options, rt));
     }
   }
 
@@ -868,7 +994,7 @@ function lowerSwiftUIHStack(
     style: {
       flexDirection: 'row',
       width: containerWidth,
-      height: rowHeight,
+      height: isScaled ? undefined : rowHeight,
       gap: hasSpacer ? 0 : 8,
       translateX,
     },
@@ -883,7 +1009,8 @@ function lowerSwiftUIVStack(
   node: SwiftUISceneNode,
   containerWidth: number,
   translateX: number,
-  options: SwiftUILowerOptions
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
 ): SceneNodeInput {
   const padLeft = node.style?.paddingLeft ?? 16;
   const padRight = node.style?.paddingRight ?? 16;
@@ -892,7 +1019,7 @@ function lowerSwiftUIVStack(
   const innerWidth = Math.max(0, containerWidth - padLeft - padRight);
 
   const children = (node.children ?? []).map((child) =>
-    lowerGenericSwiftUINode(child, innerWidth, translateX, options)
+    lowerGenericSwiftUINode(child, innerWidth, translateX, options, rt)
   );
 
   return {
@@ -906,7 +1033,7 @@ function lowerSwiftUIVStack(
       paddingLeft: padLeft,
       paddingRight: padRight,
       gap: 7,
-      backgroundColor: node.style?.backgroundColor,
+      backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
       borderRadius: node.style?.borderRadius,
       translateX,
     },
@@ -921,7 +1048,8 @@ function lowerGenericSwiftUINode(
   node: SwiftUISceneNode,
   containerWidth: number,
   translateX: number,
-  options: SwiftUILowerOptions
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
 ): SceneNodeInput {
   switch (node.type) {
     case 'Map': {
@@ -945,30 +1073,34 @@ function lowerGenericSwiftUINode(
         style: {
           width: options.width ?? 402,
           height: mapHeight,
-          backgroundColor: node.style?.backgroundColor ?? '#DFECBF',
+          backgroundColor: resolveThemedColor(
+            node.style?.backgroundColor,
+            rt.isDark ? '#1C261E' : '#DFECBF',
+            rt.theme.colorScheme
+          ),
           overflow: 'hidden',
         },
       };
     }
 
     case 'Image':
-      return lowerSwiftUIImage(node, options.width ?? containerWidth, options);
+      return lowerSwiftUIImage(node, options.width ?? containerWidth, options, rt);
 
     case 'HStack':
-      return lowerSwiftUIHStack(node, containerWidth, translateX, options);
+      return lowerSwiftUIHStack(node, containerWidth, translateX, options, rt);
 
     case 'VStack':
-      return lowerSwiftUIVStack(node, containerWidth, translateX, options);
+      return lowerSwiftUIVStack(node, containerWidth, translateX, options, rt);
 
     case 'ZStack':
       return {
         type: 'View',
         style: {
           width: containerWidth,
-          backgroundColor: node.style?.backgroundColor,
+          backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
         },
         children: (node.children ?? []).map((child) =>
-          lowerGenericSwiftUINode(child, containerWidth, translateX, options)
+          lowerGenericSwiftUINode(child, containerWidth, translateX, options, rt)
         ),
       };
 
@@ -979,7 +1111,7 @@ function lowerGenericSwiftUINode(
         style: {
           width: containerWidth,
           height: 1,
-          backgroundColor: '#E5E5EA',
+          backgroundColor: rt.isDark ? rt.tokens.separator : '#E5E5EA',
           translateX,
         },
       };
@@ -992,26 +1124,29 @@ function lowerGenericSwiftUINode(
 
     case 'Button':
     case 'Label':
-      return lowerSwiftUIButtonOrLabel(node, translateX);
+      return lowerSwiftUIButtonOrLabel(node, translateX, rt);
 
     case 'Toggle':
-      return lowerToggleRow(node, containerWidth);
+      return lowerToggleRow(node, containerWidth, rt);
 
     case 'Text': {
-      const fontSize = node.style?.fontSize ?? 17;
-      const isHeading = fontSize >= 22;
+      const baseFontSize = node.style?.fontSize ?? 17;
+      const fontSize = scaleFontSize(baseFontSize, rt.dtScale);
+      const isHeading = baseFontSize >= 22;
+      const isScaled = rt.dtScale !== 1;
       return {
         type: 'Text',
         text: node.text ?? '',
         style: {
           width: node.style?.width ?? containerWidth,
-          height: isHeading ? Math.ceil(fontSize * 1.27) : undefined,
+          height: isHeading && !isScaled ? Math.ceil(fontSize * 1.27) : undefined,
           fontFamily: 'SF Pro',
           fontSize,
           fontWeight: node.style?.fontWeight ?? '400',
-          lineHeight: isHeading ? undefined : Math.round(fontSize * 1.29),
-          color: node.style?.color ?? '#000000',
+          lineHeight: isHeading && !isScaled ? undefined : Math.round(fontSize * 1.29),
+          color: resolveThemedColor(node.style?.color, rt.tokens.label, rt.theme.colorScheme),
           translateX,
+          __dynamicTypeScaled: true,
         },
       };
     }
@@ -1022,10 +1157,10 @@ function lowerGenericSwiftUINode(
         style: {
           flexDirection: 'column',
           width: containerWidth,
-          backgroundColor: node.style?.backgroundColor,
+          backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
         },
         children: (node.children ?? []).map((child) =>
-          lowerGenericSwiftUINode(child, containerWidth, translateX, options)
+          lowerGenericSwiftUINode(child, containerWidth, translateX, options, rt)
         ),
       };
   }
@@ -1039,7 +1174,8 @@ function lowerGenericSwiftUINode(
 function lowerScrollView(
   scrollNode: SwiftUISceneNode,
   viewportWidth: number,
-  options: SwiftUILowerOptions
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
 ): SceneNodeInput[] {
   const scrollChildren = scrollNode.children ?? [];
 
@@ -1059,9 +1195,9 @@ function lowerScrollView(
 
   return scrollChildren.map((child) => {
     if (child.type === 'Map' || child.type === 'Image') {
-      return lowerGenericSwiftUINode(child, viewportWidth, 0, options);
+      return lowerGenericSwiftUINode(child, viewportWidth, 0, options, rt);
     }
-    return lowerGenericSwiftUINode(child, implicitContentWidth, contentTranslateX, options);
+    return lowerGenericSwiftUINode(child, implicitContentWidth, contentTranslateX, options, rt);
   });
 }
 
@@ -1102,7 +1238,8 @@ function appendSwiftUIOverlays(
   sourceNode: SwiftUISceneNode,
   width: number,
   height: number,
-  options: SwiftUILowerOptions
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
 ): SceneNodeInput {
   const overlays = collectSwiftUIOverlays(sourceNode);
   if (overlays.sheets.length === 0 && overlays.alerts.length === 0) {
@@ -1111,12 +1248,13 @@ function appendSwiftUIOverlays(
 
   const extraChildren: SceneNodeInput[] = [];
   overlays.sheets.forEach((sheet, idx) => {
-    const bodyNode = lowerGenericSwiftUINode(sheet.content, width - 40, 0, options);
+    const bodyNode = lowerGenericSwiftUINode(sheet.content, width - 40, 0, options, rt);
     extraChildren.push(
       buildIOSSheetCard({
         width,
         height,
         title: sheet.title,
+        colorScheme: rt.theme.colorScheme,
         zIndex: 1050 + idx * 10,
         children: [
           {
@@ -1142,6 +1280,7 @@ function appendSwiftUIOverlays(
         buttons: alert.buttons,
         width,
         height,
+        colorScheme: rt.theme.colorScheme,
         zIndex: 1100 + idx * 10,
       })
     );
@@ -1176,6 +1315,7 @@ export function lowerSwiftUIScene(
 ): SceneNodeInput {
   const width = options.width ?? 402;
   const height = options.height ?? 874;
+  const rt = resolveLowerTheme(options);
 
   // Handle TabView root (supports nested NavigationStack per tab + iOS bottom tab bar)
   const tabViewNode = findTabViewRoot(payload.root);
@@ -1213,11 +1353,12 @@ export function lowerSwiftUIScene(
     const tabRoot: SceneNodeInput = {
       type: 'View',
       testID: 'swiftui-tabview-root',
+      theme: rt.theme,
       style: {
         flexDirection: 'column',
         width,
         height,
-        backgroundColor: activeScene.style?.backgroundColor ?? '#FFFFFF',
+        backgroundColor: activeScene.style?.backgroundColor ?? rt.tokens.systemBackground,
         overflow: 'hidden',
       },
       children: [
@@ -1226,86 +1367,97 @@ export function lowerSwiftUIScene(
           width,
           tabs: tabItems,
           activeTabId,
+          colorScheme: rt.theme.colorScheme,
         }),
       ],
     };
 
-    return appendSwiftUIOverlays(tabRoot, payload.root, width, height, options);
+    return appendSwiftUIOverlays(tabRoot, payload.root, width, height, options, rt);
   }
 
   const { content, navTitle, isInlineNav } = unwrapRootContent(payload.root);
 
   const statusBar = buildIOSStatusBar({
     width,
-    style: options.statusBarStyle ?? 'dark',
+    style: options.statusBarStyle ?? getStatusBarStyleForColorScheme(rt.theme.colorScheme),
+    colorScheme: rt.theme.colorScheme,
   });
 
   if (content.type === 'List') {
     const listRoot: SceneNodeInput = {
       type: 'View',
       testID: 'landmarks-root',
+      theme: rt.theme,
       style: {
         flexDirection: 'column',
         width,
         height,
-        backgroundColor: '#F2F2F7',
+        backgroundColor: rt.tokens.systemGroupedBackground,
         overflow: 'hidden',
       },
       children: [
         statusBar,
-        buildLargeTitleHeader(navTitle, width),
-        lowerListNode(content, width, options),
+        buildLargeTitleHeader(navTitle, width, rt),
+        lowerListNode(content, width, options, rt),
       ],
     };
-    return appendSwiftUIOverlays(listRoot, payload.root, width, height, options);
+    return appendSwiftUIOverlays(listRoot, payload.root, width, height, options, rt);
   }
 
   if (content.type === 'ScrollView') {
-    const scrollItems = lowerScrollView(content, width, options);
+    const scrollItems = lowerScrollView(content, width, options, rt);
     const children: SceneNodeInput[] = [statusBar];
     if (isInlineNav) {
-      children.push(buildInlineNavBar(navTitle, width));
+      children.push(buildInlineNavBar(navTitle, width, rt));
     } else if (navTitle) {
-      children.push(buildLargeTitleHeader(navTitle, width));
+      children.push(buildLargeTitleHeader(navTitle, width, rt));
     }
     children.push(...scrollItems);
 
     const detailRoot: SceneNodeInput = {
       type: 'View',
       testID: 'landmarks-detail-root',
+      theme: rt.theme,
       scrollOffset: options.scrollOffset ?? 0,
       style: {
         flexDirection: 'column',
         width,
         height,
-        backgroundColor: '#FFFFFF',
+        backgroundColor: rt.tokens.systemBackground,
         overflow: 'hidden',
       },
       children,
     };
-    return appendSwiftUIOverlays(detailRoot, payload.root, width, height, options);
+    return appendSwiftUIOverlays(detailRoot, payload.root, width, height, options, rt);
   }
 
   // Generic VStack / HStack / ZStack / custom root view
   const children: SceneNodeInput[] = [statusBar];
   if (navTitle) {
     children.push(
-      isInlineNav ? buildInlineNavBar(navTitle, width) : buildLargeTitleHeader(navTitle, width)
+      isInlineNav
+        ? buildInlineNavBar(navTitle, width, rt)
+        : buildLargeTitleHeader(navTitle, width, rt)
     );
   }
-  children.push(lowerGenericSwiftUINode(content, width, 0, options));
+  children.push(lowerGenericSwiftUINode(content, width, 0, options, rt));
 
   const genericRoot: SceneNodeInput = {
     type: 'View',
     testID: 'swiftui-app-root',
+    theme: rt.theme,
     style: {
       flexDirection: 'column',
       width,
       height,
-      backgroundColor: content.style?.backgroundColor ?? '#FFFFFF',
+      backgroundColor: resolveThemedColor(
+        content.style?.backgroundColor,
+        rt.tokens.systemBackground,
+        rt.theme.colorScheme
+      ),
       overflow: 'hidden',
     },
     children,
   };
-  return appendSwiftUIOverlays(genericRoot, payload.root, width, height, options);
+  return appendSwiftUIOverlays(genericRoot, payload.root, width, height, options, rt);
 }

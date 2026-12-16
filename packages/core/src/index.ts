@@ -12,6 +12,29 @@ export {
 export type { SpringConfig, SpringState } from './ffi.ts';
 
 export {
+  DYNAMIC_TYPE_MIN_SCALE,
+  DYNAMIC_TYPE_MAX_SCALE,
+  DEFAULT_DYNAMIC_TYPE_SCALE,
+  DEFAULT_THEME_ENVIRONMENT,
+  LIGHT_THEME_TOKENS,
+  DARK_THEME_TOKENS,
+  SEMANTIC_THEME_TOKENS,
+  clampDynamicTypeScale,
+  normalizeThemeEnvironment,
+  getThemeTokens,
+  getStatusBarStyleForColorScheme,
+  isSemanticColorToken,
+  resolveSemanticColor,
+  scaleFontSize,
+} from './theme-tokens.ts';
+export type {
+  ColorScheme,
+  ThemeEnvironment,
+  SemanticColorTokens,
+  SemanticColorTokenName,
+} from './theme-tokens.ts';
+
+export {
   stepSpring,
   measureText,
   setTextMeasurer,
@@ -33,6 +56,7 @@ export type {
   PressEvent,
   SceneNodeInput,
   LayoutNode,
+  ComputeLayoutOptions,
   TextLineMetric,
   TextMetrics,
   TextMeasurer,
