@@ -12,6 +12,7 @@
 </p>
 
 <p>
+  <a href="docs/index.html">Landing Page</a> ·
   <a href="#visual-showcase">Showcase</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#capabilities">Capabilities</a> ·

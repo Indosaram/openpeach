@@ -1,423 +1,987 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenPeach — Multi-Worker Scene Streaming Simulator</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenPeach Studio — Hardware Simulator Workbench</title>
   <style>
-    :root {
-      --bg: #0c0f16;
-      --panel: #141923;
-      --surface: #0f131c;
-      --border: #252c3b;
-      --text: #e8edf5;
-      --muted: #8b95a8;
-      --accent: #ff8a65;
-      --blue: #0a84ff;
-      --green: #30d158;
-      --amber: #ff9f0a;
+    :root,
+    [data-theme="dark"] {
+      --surface-canvas: #0E0E10;
+      --surface-panel: #131313;
+      --surface-elevated: #1B1B1B;
+      --surface-glass: rgba(14, 14, 16, 0.92);
+      --ink-primary: #FFFFFF;
+      --ink-secondary: #AAAAAA;
+      --ink-tertiary: #71717A;
+      --ink-on-accent: #0E0E10;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-default: #232326;
+      --border-strong: #575757;
+      --accent-peach: #FF9473;
+      --accent-peach-hover: #FFA88C;
+      --accent-peach-soft: rgba(255, 148, 115, 0.14);
+      --wash-hover: rgba(255, 255, 255, 0.06);
+      --wash-active: rgba(255, 255, 255, 0.11);
+      --status-ok: #34D399;
+      --status-warn: #FBBF24;
+      --status-error: #F87171;
+
+      --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --radius-pill: 9999px;
+
+      --motion-micro: 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      --motion-standard: 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      --motion-emphasis: 340ms cubic-bezier(0.2, 0.8, 0.2, 1);
     }
+
+    [data-theme="light"] {
+      --surface-canvas: #F5F5F7;
+      --surface-panel: #FAFAFC;
+      --surface-elevated: #FFFFFF;
+      --surface-glass: rgba(245, 245, 247, 0.90);
+      --ink-primary: #0E0E10;
+      --ink-secondary: #52525B;
+      --ink-tertiary: #71717A;
+      --ink-on-accent: #FFFFFF;
+      --border-subtle: rgba(14, 14, 16, 0.08);
+      --border-default: #E4E4E7;
+      --border-strong: #A1A1AA;
+      --accent-peach: #C35039;
+      --accent-peach-hover: #A8422E;
+      --accent-peach-soft: rgba(195, 80, 57, 0.10);
+      --wash-hover: rgba(14, 14, 16, 0.05);
+      --wash-active: rgba(14, 14, 16, 0.09);
+      --status-ok: #008236;
+      --status-warn: #BB4D00;
+      --status-error: #C10007;
+    }
+
     * { box-sizing: border-box; }
-    body {
+
+    html, body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      display: grid;
-      grid-template-columns: minmax(460px, 1fr) 360px auto;
+      padding: 0;
       min-height: 100vh;
-      overflow-x: auto;
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
     }
-    .stage {
+
+    body {
       display: flex;
       flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 20px 24px;
-      gap: 12px;
-      min-width: 460px;
+      height: 100dvh;
+      overflow: hidden;
     }
-    .status-strip {
+
+    button:focus-visible,
+    select:focus-visible,
+    input:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid var(--accent-peach);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
+    /* Zone 1: Sticky Translucent Studio Topbar */
+    .studio-topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      height: 52px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 16px;
+      background: var(--surface-glass);
+      backdrop-filter: saturate(160%) blur(12px);
+      -webkit-backdrop-filter: saturate(160%) blur(12px);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .topbar-left,
+    .topbar-center,
+    .topbar-right {
       display: flex;
       align-items: center;
       gap: 10px;
-      font-size: 12px;
-      color: var(--muted);
+      min-width: 0;
     }
-    .pill {
-      padding: 3px 10px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--panel);
-      font-weight: 600;
-      font-size: 11px;
-    }
-    .pill.controller { color: var(--green); border-color: rgba(48, 209, 88, 0.4); }
-    .pill.spectator { color: var(--amber); border-color: rgba(255, 159, 10, 0.4); }
-    .pill.ws-ok { color: #60a5fa; border-color: rgba(96, 165, 250, 0.4); }
-    .pill.target-pill { color: #c084fc; border-color: rgba(192, 132, 252, 0.4); }
-    .pill.hmr-ok { color: var(--green); border-color: rgba(48, 209, 88, 0.45); }
-    .pill.hmr-err { color: #f87171; border-color: rgba(248, 113, 113, 0.55); background: rgba(127, 29, 29, 0.35); }
-    .hmr-hud {
-      position: absolute;
-      bottom: 24px;
-      right: 24px;
-      z-index: 4;
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 600;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      background: rgba(15, 19, 28, 0.84);
-      color: var(--green);
-      border: 1px solid rgba(48, 209, 88, 0.45);
-      backdrop-filter: blur(8px);
-      pointer-events: none;
-      opacity: 0;
-      transform: translateY(4px);
-      transition: opacity 180ms ease, transform 180ms ease;
-    }
-    .hmr-hud.visible {
-      opacity: 1;
-      transform: translateY(0);
-    }
-    .hmr-hud.error {
-      color: #fca5a5;
-      border-color: rgba(248, 113, 113, 0.65);
-      background: rgba(69, 10, 10, 0.9);
-    }
-    .hmr-error-banner {
-      position: absolute;
-      inset: 64px 22px auto 22px;
-      z-index: 5;
-      display: none;
-      flex-direction: column;
-      gap: 6px;
-      padding: 12px 14px;
-      border-radius: 14px;
-      background: rgba(34, 12, 16, 0.95);
-      border: 1px solid rgba(248, 113, 113, 0.65);
-      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
-      color: #fee2e2;
-      font-size: 12px;
-      max-height: 360px;
-      overflow: auto;
-    }
-    .hmr-error-banner.visible {
-      display: flex;
-    }
-    .hmr-error-title {
-      font-weight: 700;
-      color: #fca5a5;
-      display: flex;
-      justify-content: space-between;
+
+    .topbar-left { flex: 1 1 auto; }
+    .topbar-center { flex: 0 0 auto; }
+    .topbar-right { flex: 0 0 auto; }
+
+    .brand-lockup {
+      display: inline-flex;
       align-items: center;
       gap: 8px;
+      flex-shrink: 0;
+      padding-right: 4px;
     }
-    .hmr-error-body {
-      margin: 0;
-      white-space: pre-wrap;
-      word-break: break-word;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      font-size: 11px;
-      line-height: 1.4;
-      background: rgba(0, 0, 0, 0.35);
-      border: 1px solid rgba(248, 113, 113, 0.25);
-      border-radius: 8px;
-      padding: 8px;
-      color: #fecaca;
-    }
-    .target-switcher {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 5px;
-      flex-wrap: wrap;
-      justify-content: center;
-    }
-    .target-btn {
-      background: transparent;
-      color: var(--muted);
-      border: 1px solid transparent;
-      border-radius: 8px;
-      padding: 6px 12px;
-      font-size: 12px;
+
+    .brand-wordmark {
+      font-size: 14px;
       font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--ink-primary);
+    }
+
+    .brand-version {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--accent-peach);
+      background: var(--accent-peach-soft);
+      padding: 2px 7px;
+      border-radius: var(--radius-pill);
+    }
+
+    /* Segmented Target Switcher */
+    .target-switcher {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 3px;
+      background: var(--surface-panel);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      max-width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .target-switcher::-webkit-scrollbar { display: none; }
+
+    .target-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 7px;
       cursor: pointer;
-      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+      white-space: nowrap;
+      transition: background var(--motion-micro), color var(--motion-micro);
     }
     .target-btn:hover {
-      background: #1d2433;
-      color: var(--text);
+      color: var(--ink-primary);
+      background: var(--wash-hover);
     }
     .target-btn.active {
-      background: rgba(10, 132, 255, 0.18);
-      border-color: rgba(10, 132, 255, 0.55);
-      color: #93c5fd;
-    }
-    .target-btn:disabled {
-      opacity: 0.55;
-      cursor: wait;
-    }
-    .target-status {
-      min-height: 16px;
-      font-size: 11px;
-      color: var(--muted);
-      text-align: center;
-    }
-    .target-status.error { color: #f87171; }
-    .device-selector-wrap {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 4px 10px;
-      font-size: 12px;
-      color: var(--muted);
-    }
-    .device-selector-wrap label {
+      background: var(--surface-elevated);
+      color: var(--ink-primary);
       font-weight: 600;
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
     }
-    #device-selector {
-      background: var(--surface);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 4px 8px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .bezel {
+
+    /* Collaboration Toolbar */
+    .collab-toolbar {
       position: relative;
-      padding: 14px;
-      border-radius: 52px;
-      background: linear-gradient(145deg, #2a303d, #131720);
-      box-shadow: 0 32px 84px rgba(0, 0, 0, 0.6), inset 0 0 0 2px rgba(255, 255, 255, 0.08);
-      flex-shrink: 0;
-      transition: border-radius 160ms ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      background: var(--surface-panel);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
     }
-    .bezel[data-device="ipad-pro-11"] {
-      border-radius: 26px;
-      padding: 16px;
+
+    .device-selector-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 6px;
+      border-right: 1px solid var(--border-subtle);
+      margin-right: 2px;
     }
-    .bezel[data-device="pixel-9"] {
-      border-radius: 46px;
-      padding: 12px;
-    }
-    .island {
-      position: absolute;
-      top: 24px;
-      left: 50%;
-      transform: translateX(-50%);
-      width: 112px;
-      height: 30px;
-      border-radius: 16px;
-      background: #000;
-      z-index: 2;
-      pointer-events: none;
-    }
-    .bezel[data-device="ipad-pro-11"] .island {
+
+    .device-selector-wrap label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-tertiary);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
       display: none;
     }
-    .bezel[data-device="pixel-9"] .island {
+
+    .device-selector-wrap select {
+      appearance: none;
+      background: transparent;
+      color: var(--ink-primary);
+      border: none;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      height: 26px;
+      padding: 0 18px 0 4px;
+      cursor: pointer;
+      background-image: linear-gradient(45deg, transparent 50%, var(--ink-secondary) 50%), linear-gradient(135deg, var(--ink-secondary) 50%, transparent 50%);
+      background-position: calc(100% - 10px) 11px, calc(100% - 6px) 11px;
+      background-size: 4px 4px, 4px 4px;
+      background-repeat: no-repeat;
+    }
+    .device-selector-wrap select option {
+      background: var(--surface-elevated);
+      color: var(--ink-primary);
+    }
+
+    .toolbar-btn,
+    .mock-toggle-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background var(--motion-micro), color var(--motion-micro), border-color var(--motion-micro);
+    }
+    .toolbar-btn:hover,
+    .mock-toggle-btn:hover {
+      background: var(--wash-hover);
+      color: var(--ink-primary);
+    }
+    .toolbar-btn.active,
+    .mock-toggle-btn.active,
+    .mock-toggle-btn[aria-expanded="true"] {
+      background: var(--wash-active);
+      color: var(--ink-primary);
+    }
+    .toolbar-btn.active svg,
+    .mock-toggle-btn[aria-expanded="true"] svg {
+      color: var(--accent-peach);
+    }
+
+    .mock-toggle-btn {
+      height: 32px;
+      padding: 0 11px;
+      background: var(--surface-elevated);
+      border-color: var(--border-default);
+      color: var(--ink-primary);
+    }
+    .mock-toggle-btn:hover {
+      border-color: var(--border-strong);
+    }
+
+    /* Status Pill (Quiet Studio Telemetry) */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: var(--radius-pill);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      color: var(--ink-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .pill::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ink-tertiary);
+      flex-shrink: 0;
+    }
+    .pill.ws-ok {
+      color: var(--ink-primary);
+    }
+    .pill.ws-ok::before {
+      background: var(--status-ok);
+    }
+    .pill.controller::before {
+      background: var(--accent-peach);
+    }
+    .pill.spectator::before {
+      background: var(--status-warn);
+    }
+
+    /* QR Share Popover */
+    .qr-share-popover {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: 248px;
+      padding: 14px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.48);
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      z-index: 60;
+    }
+    .qr-share-popover.visible { display: flex; }
+
+    .qr-svg-box {
+      width: 100%;
+      aspect-ratio: 1;
+      background: #FFFFFF;
+      border-radius: var(--radius-md);
+      padding: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qr-svg-box svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .qr-share-url {
+      width: 100%;
+      height: 30px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: var(--surface-panel);
+      color: var(--ink-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    /* Main 3-Zone Workbench Body */
+    .workbench {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      align-items: stretch;
+      overflow: hidden;
+    }
+
+    /* Zone 2: Centered Hardware Stage */
+    .stage {
+      flex: 1 1 auto;
+      min-width: 0;
+      min-block-size: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      padding: 14px 20px 24px;
+      gap: 12px;
+      overflow: auto;
+      background-color: var(--surface-canvas);
+      background-image: radial-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    .status-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      max-width: 720px;
+    }
+    .status-strip .pill {
+      height: 22px;
+      font-size: 10.5px;
+      background: rgba(19, 19, 19, 0.82);
+      border-color: var(--border-subtle);
+    }
+    .status-strip .pill::before { display: none; }
+    .status-strip .pill.controller::before,
+    .status-strip .pill.spectator::before { display: inline-block; }
+
+    .target-status {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-tertiary);
+      min-height: 16px;
+      text-align: center;
+    }
+    .target-status.error { color: var(--status-error); }
+
+    /* Machined Dark-Titanium Hardware Bezel */
+    .bezel {
+      position: relative;
+      padding: 12px;
+      border-radius: 52px;
+      background: linear-gradient(160deg, #25262B 0%, #15161A 52%, #1C1D22 100%);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      box-shadow:
+        0 24px 64px rgba(0, 0, 0, 0.56),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14),
+        inset 0 0 0 1px rgba(0, 0, 0, 0.6);
+      flex-shrink: 0;
+      transition: border-radius var(--motion-emphasis);
+    }
+    .bezel[data-device="iphone-se"] { border-radius: 36px; }
+    .bezel[data-device="ipad-air"] { border-radius: 28px; }
+    .bezel[data-device="pixel-9"] { border-radius: 40px; }
+
+    .island {
+      position: absolute;
       top: 22px;
-      width: 18px;
-      height: 18px;
-      border-radius: 999px;
-    }
-    .ime-bridge-input {
-      position: fixed;
-      left: -9999px;
-      top: 0;
-      width: 1px;
-      height: 1px;
-      opacity: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 114px;
+      height: 30px;
+      border-radius: var(--radius-pill);
+      background: #070709;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      z-index: 5;
       pointer-events: none;
-      border: 0;
-      padding: 0;
-      margin: 0;
     }
-    canvas {
+    .bezel[data-device="iphone-se"] .island,
+    .bezel[data-device="ipad-air"] .island { display: none; }
+    .bezel[data-device="pixel-9"] .island {
+      width: 14px;
+      height: 14px;
+      top: 24px;
+    }
+
+    .bezel-stage-wrap {
+      position: relative;
+      border-radius: 42px;
+      overflow: hidden;
+      background: #000000;
+      line-height: 0;
+    }
+    .bezel[data-device="iphone-se"] .bezel-stage-wrap { border-radius: 26px; }
+    .bezel[data-device="ipad-air"] .bezel-stage-wrap { border-radius: 18px; }
+    .bezel[data-device="pixel-9"] .bezel-stage-wrap { border-radius: 30px; }
+
+    #sim-canvas {
       display: block;
       width: 402px;
       height: 874px;
-      border-radius: 40px;
-      background: #dce7f9;
       cursor: pointer;
+      touch-action: none;
+      background: #0B0B0D;
     }
-    .bezel[data-device="ipad-pro-11"] canvas {
-      border-radius: 16px;
+
+    .ime-bridge-input {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+      width: 1px;
+      height: 1px;
+      bottom: 8px;
+      left: 8px;
     }
-    .bezel[data-device="pixel-9"] canvas {
-      border-radius: 36px;
+
+    /* Overlays inside Hardware Bezel */
+    .safe-area-overlay {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      display: none;
+      z-index: 6;
+      border-top: 59px solid rgba(255, 148, 115, 0.16);
+      border-bottom: 34px solid rgba(255, 148, 115, 0.16);
+      box-shadow: inset 0 1px 0 rgba(255, 148, 115, 0.5), inset 0 -1px 0 rgba(255, 148, 115, 0.5);
     }
+    .safe-area-overlay.visible { display: block; }
+
+    .inspector-overlay {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      display: none;
+      z-index: 7;
+    }
+    .inspector-overlay.visible { display: block; }
+
+    .inspector-highlight-box {
+      position: absolute;
+      display: none;
+      border: 1.5px solid var(--accent-peach);
+      background: rgba(255, 148, 115, 0.16);
+      border-radius: 3px;
+      pointer-events: none;
+    }
+    .inspector-dim-badge {
+      position: absolute;
+      top: -22px;
+      left: 0;
+      background: var(--surface-elevated);
+      color: var(--accent-peach);
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      padding: 2px 6px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      line-height: 1.3;
+    }
+
+    .perf-hud {
+      position: absolute;
+      top: 66px;
+      right: 22px;
+      z-index: 8;
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 118px;
+      padding: 8px 10px;
+      border-radius: var(--radius-md);
+      background: rgba(14, 14, 16, 0.88);
+      backdrop-filter: blur(10px);
+      border: 1px solid var(--border-default);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      pointer-events: none;
+    }
+    .perf-hud.visible { display: flex; }
+    .perf-hud-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      color: var(--ink-secondary);
+    }
+    .perf-hud-row strong {
+      color: var(--ink-primary);
+      font-weight: 600;
+    }
+    #perf-fps { color: var(--status-ok); }
+
+    .hmr-hud {
+      position: absolute;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 9;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      background: rgba(19, 19, 19, 0.92);
+      border: 1px solid var(--border-default);
+      color: var(--ink-primary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--motion-standard);
+    }
+    .hmr-hud.visible { opacity: 1; }
+    .hmr-hud.error {
+      border-color: var(--status-error);
+      color: var(--status-error);
+    }
+
+    .hmr-error-banner {
+      position: absolute;
+      top: 64px;
+      left: 20px;
+      right: 20px;
+      z-index: 12;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 12px;
+      border-radius: var(--radius-md);
+      background: rgba(24, 14, 16, 0.96);
+      border: 1px solid var(--status-error);
+      color: var(--ink-primary);
+    }
+    .hmr-error-banner.visible { display: flex; }
+    .hmr-error-title {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--status-error);
+    }
+    .hmr-error-body {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-secondary);
+      white-space: pre-wrap;
+      max-height: 180px;
+      overflow: auto;
+    }
+
+    /* Zone 3: Right Studio Workbench Sidebar */
     .sidebar {
-      background: var(--panel);
-      border-left: 1px solid var(--border);
-      padding: 18px 20px;
+      width: 340px;
+      flex-shrink: 0;
+      min-block-size: 0;
+      overflow-y: auto;
+      background: var(--surface-panel);
+      border-left: 1px solid var(--border-subtle);
+      padding: 16px;
       display: flex;
       flex-direction: column;
       gap: 14px;
-      overflow-y: auto;
-      max-height: 100vh;
     }
-    h1 {
+
+    .sidebar-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .sidebar-header h1 {
       margin: 0;
-      font-size: 18px;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink-primary);
       display: flex;
       align-items: center;
       gap: 8px;
     }
     .badge {
-      font-size: 11px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: rgba(255, 138, 101, 0.16);
-      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      padding: 2px 7px;
+      border-radius: var(--radius-pill);
     }
+
     .section-title {
       font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
       text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--muted);
-      margin-bottom: 6px;
+      color: var(--ink-tertiary);
+      margin-bottom: 8px;
     }
-    .controls {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-    button {
-      background: #222938;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 7px 11px;
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    button:hover { background: #2b3345; }
-    button.primary { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
-    button.go-live { background: var(--green); border-color: var(--green); color: #052e16; font-weight: 700; }
-    button.active { border-color: var(--amber); color: var(--amber); }
-    .metrics {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 8px;
-      font-size: 12px;
-    }
-    .metric {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 9px 10px;
-    }
-    .metric span { display: block; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
-    .metric strong { font-size: 13px; font-family: ui-monospace, SFMono-Regular, monospace; }
+
     .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
       padding: 12px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 10px;
     }
-    .input-row {
+
+    .controls {
       display: flex;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 6px;
     }
-    input[type="text"] {
-      flex: 1;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 10px;
-      color: var(--text);
-      font-size: 13px;
-    }
-    input[type="range"] { width: 100%; accent-color: var(--blue); }
-    .scrubber-meta {
-      display: flex;
-      justify-content: space-between;
-      font-size: 11px;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      color: var(--muted);
-    }
-    pre {
-      margin: 0;
-      background: #0a0d13;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px;
-      font-size: 11px;
-      line-height: 1.45;
-      overflow: auto;
-      max-height: 300px;
-      color: #c5d0e6;
-    }
-    .mock-toggle-btn {
-      padding: 4px 11px;
-      border-radius: 999px;
-      border: 1px solid rgba(255, 138, 101, 0.55);
-      background: rgba(255, 138, 101, 0.14);
-      color: #ffb299;
-      font-size: 11px;
-      font-weight: 700;
+
+    .sidebar button,
+    .mock-drawer button {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: var(--surface-elevated);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
       cursor: pointer;
+      transition: background var(--motion-micro), border-color var(--motion-micro), transform var(--motion-micro);
     }
-    .mock-toggle-btn:hover {
-      background: rgba(255, 138, 101, 0.24);
+    .sidebar button:hover,
+    .mock-drawer button:hover {
+      background: var(--wash-hover);
+      border-color: var(--border-strong);
     }
-    .mock-toggle-btn.active {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #1a0d08;
+    .sidebar button:active,
+    .mock-drawer button:active {
+      transform: scale(0.985);
     }
-    .mock-drawer {
+    .sidebar button.active,
+    .mock-drawer button.active {
+      background: var(--wash-active);
+      border-color: var(--border-strong);
+      color: var(--ink-primary);
+    }
+    .sidebar button.primary,
+    .mock-drawer button.primary,
+    .sidebar button.go-live {
+      background: var(--accent-peach);
+      border-color: transparent;
+      color: var(--ink-on-accent);
+      font-weight: 600;
+    }
+    .sidebar button.primary:hover,
+    .mock-drawer button.primary:hover,
+    .sidebar button.go-live:hover {
+      background: var(--accent-peach-hover);
+    }
+
+    .icon-close-btn {
+      width: 28px !important;
+      height: 28px !important;
+      padding: 0 !important;
+      border-radius: 7px !important;
+      background: transparent !important;
+      border-color: transparent !important;
+      color: var(--ink-secondary) !important;
+    }
+    .icon-close-btn:hover {
+      background: var(--wash-hover) !important;
+      color: var(--ink-primary) !important;
+    }
+
+    /* SceneTree Layout Inspector Drawer */
+    .inspector-drawer {
       display: none;
-      width: 360px;
-      flex-shrink: 0;
-      background: #111622;
-      border-left: 1px solid var(--border);
-      padding: 16px 18px;
       flex-direction: column;
-      gap: 12px;
-      overflow-y: auto;
-      max-height: 100vh;
+      gap: 10px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      padding: 12px;
     }
-    .mock-drawer.open {
-      display: flex;
-    }
-    .mock-drawer-header {
+    .inspector-drawer.visible { display: flex; }
+    .inspector-drawer-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
     }
-    .mock-drawer-header h2 {
+    .inspector-drawer-header h3 {
       margin: 0;
-      font-size: 15px;
-      font-weight: 700;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent-peach);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .inspector-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .inspector-kv {
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .inspector-kv span {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-tertiary);
+    }
+    .inspector-kv strong {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .inspector-path {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-secondary);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 6px 8px;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    /* Inputs & Range Sliders */
+    input[type="text"] {
+      flex: 1;
+      min-width: 0;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: var(--surface-panel);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+    }
+    input[type="text"]::placeholder { color: var(--ink-tertiary); }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent-peach);
+      cursor: pointer;
+    }
+
+    .input-row {
       display: flex;
       align-items: center;
       gap: 6px;
     }
+
+    .scrubber-meta {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-secondary);
+    }
+
+    /* Collapsible Diagnostics Section */
+    details.workbench-details {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: 10px 12px;
+    }
+    details.workbench-details summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-secondary);
+      user-select: none;
+    }
+    details.workbench-details summary::-webkit-details-marker { display: none; }
+    details.workbench-details[open] summary {
+      margin-bottom: 10px;
+      color: var(--ink-primary);
+    }
+    .details-body {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .metric {
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 7px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .metric span {
+      font-size: 10px;
+      color: var(--ink-tertiary);
+    }
+    .metric strong {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-primary);
+    }
+
+    pre#a11y-tree,
+    .mock-log-pre {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      color: var(--ink-secondary);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      line-height: 1.45;
+      max-height: 170px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Collapsible Right-Hand Mock Control Panel Drawer */
+    .mock-drawer {
+      display: none;
+      width: 360px;
+      flex-shrink: 0;
+      min-block-size: 0;
+      overflow-y: auto;
+      background: var(--surface-panel);
+      border-left: 1px solid var(--border-default);
+      padding: 16px;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .mock-drawer.open { display: flex; }
+
+    .mock-drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .mock-drawer-header h2 {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
     .mock-section {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 11px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: 11px 12px;
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -429,723 +993,494 @@
       gap: 8px;
     }
     .mock-meta {
-      font-size: 11px;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-tertiary);
     }
     .mock-chips {
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
     }
-    .mock-chip {
-      background: #1b2232;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 5px 10px;
-      font-size: 12px;
-      font-weight: 600;
-    }
-    .mock-chip.active {
-      background: rgba(10, 132, 255, 0.22);
-      border-color: rgba(10, 132, 255, 0.7);
-      color: #93c5fd;
+    .mock-chips button {
+      height: 28px;
+      padding: 0 9px;
+      font-size: 11.5px;
     }
     .mock-coords-row {
-      display: grid;
-      grid-template-columns: 1fr 1fr auto;
+      display: flex;
       gap: 6px;
     }
-    .mock-coords-row input {
-      width: 100%;
-      min-width: 0;
-      background: #0b0f17;
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 6px 8px;
-      color: var(--text);
-      font-size: 12px;
-      font-family: ui-monospace, SFMono-Regular, monospace;
+    .mock-error {
+      font-size: 11px;
+      color: var(--status-error);
+      min-height: 0;
     }
     .mock-perms {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 5px;
     }
     .mock-perm-btn {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
       width: 100%;
-      background: #171e2c;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 7px 10px;
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--text);
+      justify-content: space-between !important;
+      padding: 0 10px !important;
+      background: var(--surface-panel) !important;
     }
     .perm-badge {
-      font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
       padding: 2px 7px;
-      border-radius: 999px;
-      background: rgba(139, 149, 168, 0.2);
-      color: var(--muted);
+      border-radius: var(--radius-pill);
+      background: var(--surface-elevated);
+      color: var(--ink-secondary);
     }
-    .mock-perm-btn.perm-granted {
-      border-color: rgba(48, 209, 88, 0.45);
+    .mock-perm-btn[data-status="granted"] .perm-badge {
+      color: var(--status-ok);
     }
-    .mock-perm-btn.perm-granted .perm-badge {
-      background: rgba(48, 209, 88, 0.2);
-      color: var(--green);
+    .mock-perm-btn[data-status="denied"] .perm-badge {
+      color: var(--status-error);
     }
-    .mock-perm-btn.perm-denied {
-      border-color: rgba(248, 113, 113, 0.45);
-    }
-    .mock-perm-btn.perm-denied .perm-badge {
-      background: rgba(248, 113, 113, 0.18);
-      color: #f87171;
-    }
+
     .mock-samples-grid {
       display: grid;
-      grid-template-columns: repeat(2, 1fr);
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 6px;
-    }
-    .mock-sample-btn {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      padding: 5px 7px;
-      border-radius: 8px;
-      background: #171e2c;
-      border: 1px solid var(--border);
-      color: var(--text);
-      font-size: 11px;
-      font-weight: 600;
-      text-align: left;
-    }
-    .mock-sample-btn.active {
-      border-color: rgba(255, 138, 101, 0.8);
-      background: rgba(255, 138, 101, 0.14);
-    }
-    .mock-sample-thumb {
-      width: 28px;
-      height: 22px;
-      border-radius: 4px;
-      object-fit: cover;
-      flex-shrink: 0;
-      border: 1px solid rgba(255, 255, 255, 0.12);
     }
     .mock-upload-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      font-size: 11px;
-      color: var(--muted);
+      font-size: 11.5px;
+      color: var(--ink-secondary);
     }
     .mock-upload-row input[type="file"] {
       max-width: 190px;
       font-size: 11px;
-      color: var(--muted);
+      color: var(--ink-secondary);
     }
     .mock-preview-box {
       display: flex;
       align-items: center;
-      gap: 8px;
-      padding: 6px 8px;
-      border-radius: 8px;
-      background: #0a0d13;
-      border: 1px solid var(--border);
-    }
-    .mock-preview-box img {
-      width: 44px;
-      height: 34px;
-      border-radius: 5px;
-      object-fit: cover;
-      display: none;
-    }
-    .mock-error {
-      display: none;
-      font-size: 11px;
-      color: #fca5a5;
-      background: rgba(248, 113, 113, 0.12);
-      border: 1px solid rgba(248, 113, 113, 0.35);
-      border-radius: 7px;
-      padding: 6px 8px;
-      line-height: 1.35;
-    }
-    .mock-log-pre {
-      max-height: 180px;
-      min-height: 92px;
-      font-size: 10.5px;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    /* Track P2: Collaboration Toolbar, Inspector, Perf HUD, Safe Area & QR Share */
-    .collab-toolbar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      padding: 6px 10px;
-      border-radius: 12px;
-      background: rgba(20, 25, 35, 0.92);
-      border: 1px solid var(--border);
-      position: relative;
-      z-index: 20;
-    }
-    .toolbar-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 5px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      font-size: 11.5px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
-    }
-    .toolbar-btn:hover {
-      border-color: rgba(96, 165, 250, 0.55);
-      background: rgba(30, 41, 59, 0.9);
-    }
-    .toolbar-btn.active {
-      background: rgba(10, 132, 255, 0.18);
-      border-color: rgba(10, 132, 255, 0.7);
-      color: #93c5fd;
-    }
-    .bezel-stage-wrap {
-      position: relative;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .canvas-overlay-layer {
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      z-index: 5;
-      overflow: hidden;
-      border-radius: inherit;
-    }
-    .safe-area-overlay {
-      display: none;
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      z-index: 6;
-    }
-    .safe-area-overlay.visible {
-      display: block;
-    }
-    .safe-area-band {
-      position: absolute;
-      background: rgba(56, 189, 248, 0.14);
-      border: 1px dashed rgba(56, 189, 248, 0.75);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 9.5px;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      color: #7dd3fc;
-      font-weight: 600;
-    }
-    .inspector-overlay {
-      display: none;
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      z-index: 7;
-    }
-    .inspector-overlay.visible {
-      display: block;
-    }
-    .inspector-highlight-box {
-      position: absolute;
-      border: 1.5px solid #38bdf8;
-      background: rgba(56, 189, 248, 0.16);
-      box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.6);
-      display: none;
-    }
-    .inspector-dim-badge {
-      position: absolute;
-      top: -20px;
-      left: 0;
-      padding: 1px 6px;
-      border-radius: 4px;
-      background: #0284c7;
-      color: #f8fafc;
-      font-size: 10px;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      font-weight: 600;
-      white-space: nowrap;
-    }
-    .perf-hud {
-      display: none;
-      position: absolute;
-      top: 10px;
-      right: 10px;
-      z-index: 8;
-      padding: 6px 9px;
-      border-radius: 9px;
-      background: rgba(12, 15, 22, 0.84);
-      border: 1px solid rgba(148, 163, 184, 0.28);
-      backdrop-filter: blur(8px);
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      font-size: 10.5px;
-      color: #e2e8f0;
-      line-height: 1.45;
-      pointer-events: none;
-      min-width: 132px;
-    }
-    .perf-hud.visible {
-      display: block;
-    }
-    .perf-hud-row {
-      display: flex;
-      justify-content: space-between;
       gap: 10px;
+      padding: 8px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
     }
-    .perf-hud-row strong {
-      color: #4ade80;
-    }
-    .inspector-drawer {
+    #mock-image-preview {
+      width: 40px;
+      height: 40px;
+      border-radius: 6px;
+      object-fit: cover;
+      background: var(--surface-elevated);
       display: none;
-      flex-direction: column;
-      gap: 8px;
-      padding: 10px 12px;
-      border-radius: 10px;
-      background: var(--panel);
-      border: 1px solid rgba(56, 189, 248, 0.45);
     }
-    .inspector-drawer.visible {
-      display: flex;
-    }
-    .inspector-drawer-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .inspector-drawer-header h3 {
-      margin: 0;
-      font-size: 12.5px;
-      color: #7dd3fc;
-    }
-    .inspector-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 6px;
-      font-size: 11px;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-    }
-    .inspector-kv {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 4px 7px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .inspector-kv span {
-      display: block;
-      font-size: 9.5px;
-      color: var(--muted);
-    }
-    .inspector-path {
-      font-size: 10.5px;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      color: #cbd5e1;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 5px 7px;
-      word-break: break-word;
-    }
-    .qr-share-popover {
-      display: none;
-      position: absolute;
-      top: calc(100% + 8px);
-      right: 0;
-      width: 240px;
-      padding: 12px;
-      border-radius: 12px;
-      background: rgba(15, 23, 42, 0.98);
-      border: 1px solid rgba(148, 163, 184, 0.35);
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
-      z-index: 40;
-      flex-direction: column;
-      align-items: center;
-      gap: 8px;
-    }
-    .qr-share-popover.visible {
-      display: flex;
-    }
-    .qr-svg-box {
-      background: #ffffff;
-      border-radius: 8px;
-      padding: 6px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .qr-share-url {
-      width: 100%;
-      font-size: 10.5px;
-      font-family: ui-monospace, SFMono-Regular, monospace;
-      color: #cbd5e1;
-      background: #0f172a;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 4px 6px;
-      text-overflow: ellipsis;
+    #mock-image-preview[src] { display: block; }
+
+    @media (max-width: 1023px) {
+      body { height: auto; overflow: auto; }
+      .studio-topbar { height: auto; flex-wrap: wrap; padding: 10px 12px; }
+      .workbench { flex-direction: column; overflow: visible; }
+      .sidebar, .mock-drawer { width: 100%; border-left: none; border-top: 1px solid var(--border-subtle); }
     }
   </style>
 </head>
 <body>
-  <main class="stage">
-    <div class="status-strip">
+  <header class="studio-topbar">
+    <div class="topbar-left">
+      <div class="brand-lockup">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--accent-peach)"/>
+          <path d="M9 16.5V7.5H13.2C15.1 7.5 16.3 8.6 16.3 10.3C16.3 12 15.1 13.1 13.2 13.1H11V16.5H9Z" fill="var(--ink-on-accent)"/>
+        </svg>
+        <span class="brand-wordmark">OpenPeach</span>
+        <span class="brand-version">v1.1</span>
+      </div>
+      <nav class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
+        <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
+        <button class="target-btn" data-target="c1-showcase" role="tab" aria-selected="false">C1 Interactive</button>
+        <button class="target-btn" data-target="c3-demo" role="tab" aria-selected="false">C3 Bridges</button>
+        <button class="target-btn" data-target="landmarks-wasm" role="tab" aria-selected="false">Landmarks</button>
+        <button class="target-btn" data-target="stickersmash-rn" role="tab" aria-selected="false">StickerSmash</button>
+        <button class="target-btn" data-target="swift" role="tab" aria-selected="false">Swift 6</button>
+        <button class="target-btn" data-target="rn" role="tab" aria-selected="false">React Native</button>
+        <button class="target-btn" data-target="kotlin" role="tab" aria-selected="false">Kotlin</button>
+      </nav>
+    </div>
+
+    <div class="topbar-center">
+      <div class="collab-toolbar" id="collab-toolbar" role="toolbar" aria-label="Simulator Collaboration Toolbar">
+        <div class="device-selector-wrap">
+          <label for="device-selector">Device</label>
+          <select id="device-selector" aria-label="Device Preset Selector">
+            <option value="iphone-16-pro" selected>iPhone 16 Pro (402×874 @3x)</option>
+            <option value="iphone-se">iPhone SE (375×667 @2x)</option>
+            <option value="ipad-air">iPad Air (820×1180 @2x)</option>
+            <option value="pixel-9">Pixel 9 (412×915 @2.625x)</option>
+          </select>
+        </div>
+        <button id="btn-rotate-device" type="button" class="toolbar-btn" aria-pressed="false" title="Toggle Portrait / Landscape">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M20 7v4h-4"/><path d="M19.5 11A8 8 0 0 0 16 5.5"/></svg>
+          <span>Rotate</span>
+        </button>
+        <button id="btn-toggle-safe-area" type="button" class="toolbar-btn" aria-pressed="false" title="Toggle Safe Area Guides">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><line x1="4" y1="8" x2="20" y2="8"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+          <span>Safe Area</span>
+        </button>
+        <button id="btn-toggle-inspector" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="inspector-drawer" title="Inspect SceneTree Layout">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>
+          <span>Inspect</span>
+        </button>
+        <button id="btn-toggle-perf" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="perf-hud" title="Toggle Live FPS & p95 HUD">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Perf</span>
+        </button>
+        <button id="btn-capture-png" type="button" class="toolbar-btn" title="Download Canvas PNG Screenshot">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>PNG</span>
+        </button>
+        <button id="btn-qr-share" type="button" class="toolbar-btn" aria-expanded="false" aria-controls="qr-share-popover" title="Share Preview QR Code">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3z"/><path d="M18 18h3v3h-3z"/></svg>
+          <span>QR</span>
+        </button>
+        <div id="qr-share-popover" class="qr-share-popover" role="dialog" aria-label="Share Preview QR Code" aria-hidden="true">
+          <div id="qr-svg-container" class="qr-svg-box"></div>
+          <input id="qr-share-url" class="qr-share-url" type="text" readonly aria-label="Preview Share URL" />
+          <button id="btn-copy-share-url" type="button" class="toolbar-btn" style="width:100%;justify-content:center;">Copy URL</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="topbar-right">
       <span id="pill-ws" class="pill">WS: Connecting</span>
-      <span id="pill-role" class="pill">Role: —</span>
-      <span id="pill-target" class="pill target-pill">Target: iOS Demo</span>
-      <span id="pill-device" class="pill">Device: iPhone 17 Pro (402×874 @3x)</span>
-      <span id="pill-gpu" class="pill">Skia: Initializing</span>
-      <span id="pill-font" class="pill">Font: Loading SF Pro</span>
       <button
         id="btn-toggle-mock-panel"
         type="button"
         class="mock-toggle-btn"
         aria-expanded="false"
         aria-controls="mock-control-panel"
-      >Mock Controls</button>
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/></svg>
+        <span>Mocks</span>
+      </button>
     </div>
-    <div class="collab-toolbar" id="collab-toolbar" role="toolbar" aria-label="Simulator Collaboration Toolbar">
-      <div class="device-selector-wrap">
-        <label for="device-selector">Device</label>
-        <select id="device-selector" aria-label="Device Preset Selector">
-          <option value="iphone-16-pro" selected>iPhone 16 Pro (402×874 @3x)</option>
-          <option value="iphone-se">iPhone SE (375×667 @2x)</option>
-          <option value="ipad-air">iPad Air (820×1180 @2x)</option>
-          <option value="pixel-9">Pixel 9 (412×915 @2.625x)</option>
-        </select>
+  </header>
+
+  <div class="workbench">
+    <main class="stage">
+      <div class="status-strip">
+        <span id="pill-role" class="pill">Role: —</span>
+        <span id="pill-target" class="pill target-pill">Target: iOS Demo</span>
+        <span id="pill-device" class="pill">Device: iPhone 17 Pro (402×874 @3x)</span>
+        <span id="pill-gpu" class="pill">Skia: Initializing</span>
+        <span id="pill-font" class="pill">Font: Loading SF Pro</span>
       </div>
-      <button id="btn-rotate-device" type="button" class="toolbar-btn" aria-pressed="false" title="Toggle Portrait / Landscape">Rotate</button>
-      <button id="btn-toggle-safe-area" type="button" class="toolbar-btn" aria-pressed="false" title="Toggle Safe Area Guides">Safe Area</button>
-      <button id="btn-toggle-inspector" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="inspector-drawer" title="Inspect SceneTree Layout">Inspect</button>
-      <button id="btn-toggle-perf" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="perf-hud" title="Toggle Live FPS & p95 HUD">Perf</button>
-      <button id="btn-capture-png" type="button" class="toolbar-btn" title="Download Canvas PNG Screenshot">Capture PNG</button>
-      <button id="btn-qr-share" type="button" class="toolbar-btn" aria-expanded="false" aria-controls="qr-share-popover" title="Share Preview QR Code">QR Share</button>
-      <div id="qr-share-popover" class="qr-share-popover" role="dialog" aria-label="Share Preview QR Code" aria-hidden="true">
-        <div id="qr-svg-container" class="qr-svg-box"></div>
-        <input id="qr-share-url" class="qr-share-url" type="text" readonly aria-label="Preview Share URL" />
-        <button id="btn-copy-share-url" type="button" class="toolbar-btn" style="width:100%;justify-content:center;">Copy URL</button>
-      </div>
-    </div>
-    <div class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
-      <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
-      <button class="target-btn" data-target="c1-showcase" role="tab" aria-selected="false">C1 Interactive</button>
-      <button class="target-btn" data-target="c3-demo" role="tab" aria-selected="false">C3 Bridges</button>
-      <button class="target-btn" data-target="landmarks-wasm" role="tab" aria-selected="false">Landmarks (SwiftWasm)</button>
-      <button class="target-btn" data-target="stickersmash-rn" role="tab" aria-selected="false">StickerSmash (RN)</button>
-      <button class="target-btn" data-target="swift" role="tab" aria-selected="false">Swift 6</button>
-      <button class="target-btn" data-target="rn" role="tab" aria-selected="false">React Native</button>
-      <button class="target-btn" data-target="kotlin" role="tab" aria-selected="false">Kotlin Compose</button>
-    </div>
-    <div id="target-status" class="target-status"></div>
-    <div class="bezel" id="device-bezel" data-device="iphone-17-pro">
-      <div class="island"></div>
-      <div id="hmr-error-banner" class="hmr-error-banner" role="alert" aria-live="assertive">
-        <div class="hmr-error-title">
-          <span id="hmr-error-heading">HMR Error</span>
-          <span id="hmr-error-meta"></span>
+      <div id="target-status" class="target-status"></div>
+
+      <div class="bezel" id="device-bezel" data-device="iphone-17-pro">
+        <div class="island"></div>
+        <div id="hmr-error-banner" class="hmr-error-banner" role="alert" aria-live="assertive">
+          <div class="hmr-error-title">
+            <span id="hmr-error-heading">HMR Error</span>
+            <span id="hmr-error-meta"></span>
+          </div>
+          <pre id="hmr-error-body" class="hmr-error-body"></pre>
         </div>
-        <pre id="hmr-error-body" class="hmr-error-body"></pre>
-      </div>
-      <div id="hmr-hud" class="hmr-hud" aria-live="polite">HMR: Ready</div>
-      <div id="perf-hud" class="perf-hud" aria-live="polite" aria-hidden="true">
-        <div class="perf-hud-row"><span>FPS</span><strong id="perf-fps">0</strong></div>
-        <div class="perf-hud-row"><span>Frame</span><strong id="perf-frame-ms">0.0ms</strong></div>
-        <div class="perf-hud-row"><span>p95</span><strong id="perf-p95-ms">0.0ms</strong></div>
-        <div class="perf-hud-row"><span>Backend</span><strong id="perf-backend">Skia</strong></div>
-      </div>
-      <div class="bezel-stage-wrap">
-        <canvas id="sim-canvas" width="402" height="874"></canvas>
-        <div id="safe-area-overlay" class="safe-area-overlay" aria-hidden="true"></div>
-        <div id="inspector-overlay" class="inspector-overlay" aria-hidden="true">
-          <div id="inspector-highlight-box" class="inspector-highlight-box">
-            <span id="inspector-dim-badge" class="inspector-dim-badge">0 × 0</span>
+        <div id="hmr-hud" class="hmr-hud" aria-live="polite">HMR: Ready</div>
+        <div id="perf-hud" class="perf-hud" aria-live="polite" aria-hidden="true">
+          <div class="perf-hud-row"><span>FPS</span><strong id="perf-fps">0</strong></div>
+          <div class="perf-hud-row"><span>Frame</span><strong id="perf-frame-ms">0.0ms</strong></div>
+          <div class="perf-hud-row"><span>p95</span><strong id="perf-p95-ms">0.0ms</strong></div>
+          <div class="perf-hud-row"><span>Backend</span><strong id="perf-backend">Skia</strong></div>
+        </div>
+        <div class="bezel-stage-wrap">
+          <canvas id="sim-canvas" width="402" height="874"></canvas>
+          <div id="safe-area-overlay" class="safe-area-overlay" aria-hidden="true"></div>
+          <div id="inspector-overlay" class="inspector-overlay" aria-hidden="true">
+            <div id="inspector-highlight-box" class="inspector-highlight-box">
+              <span id="inspector-dim-badge" class="inspector-dim-badge">0 × 0</span>
+            </div>
           </div>
         </div>
-      </div>
-      <input
-        id="openpeach-ime-input"
-        class="ime-bridge-input"
-        type="text"
-        aria-label="OpenPeach keyboard input"
-        autocomplete="off"
-        autocorrect="off"
-        autocapitalize="off"
-        spellcheck="false"
-      />
-    </div>
-  </main>
-
-  <aside class="sidebar">
-    <h1>OpenPeach <span class="badge">v0.3 Multi-Platform Host</span></h1>
-
-    <div class="controls">
-      <button class="primary" id="btn-qa">Run QA Replay</button>
-      <button id="btn-reset">Reset App</button>
-      <button id="btn-claim">Claim Control</button>
-      <button id="btn-damage">Damage Rects</button>
-      <button id="btn-hitbox">Hitboxes</button>
-    </div>
-
-    <section id="inspector-drawer" class="inspector-drawer" aria-label="SceneTree Layout Inspector" aria-hidden="true">
-      <div class="inspector-drawer-header">
-        <h3 id="inspector-node-title">Hover or click canvas to inspect</h3>
-        <button id="btn-close-inspector" type="button" class="toolbar-btn" aria-label="Close Inspector">✕</button>
-      </div>
-      <div class="inspector-grid" id="inspector-props-grid">
-        <div class="inspector-kv"><span>Type</span><strong id="insp-type">—</strong></div>
-        <div class="inspector-kv"><span>Frame</span><strong id="insp-frame">—</strong></div>
-        <div class="inspector-kv"><span>Background</span><strong id="insp-bg">—</strong></div>
-        <div class="inspector-kv"><span>Color / Font</span><strong id="insp-font">—</strong></div>
-        <div class="inspector-kv"><span>Radius</span><strong id="insp-radius">—</strong></div>
-        <div class="inspector-kv"><span>Padding</span><strong id="insp-padding">—</strong></div>
-      </div>
-      <div class="inspector-path" id="inspector-ancestor-path">Path: —</div>
-    </section>
-
-    <div class="card" id="appearance-card">
-      <div class="section-title">Appearance &amp; Dynamic Type</div>
-      <div class="controls">
-        <button id="btn-color-scheme" type="button" aria-pressed="false">Mode: Light</button>
-      </div>
-      <input
-        id="dynamic-type-slider"
-        type="range"
-        min="0.85"
-        max="1.5"
-        step="0.05"
-        value="1.0"
-        aria-label="Dynamic Type Scale"
-      />
-      <div class="scrubber-meta">
-        <span>Dynamic Type Scale</span>
-        <span id="dynamic-type-value">1.00x</span>
-      </div>
-    </div>
-
-    <div class="input-row">
-      <input id="sim-text" type="text" placeholder="Type into task-input..." />
-      <button id="btn-send-text">Send</button>
-    </div>
-
-    <div class="metrics">
-      <div class="metric"><span>Frame # / Hash</span><strong id="m-frame">0 / -</strong></div>
-      <div class="metric"><span>Playout Delay (p95)</span><strong id="m-playout">0ms (idle)</strong></div>
-      <div class="metric"><span>Worker Paint</span><strong id="m-paint">-</strong></div>
-      <div class="metric"><span>Viewers</span><strong id="m-viewers">1</strong></div>
-    </div>
-
-    <div class="card">
-      <div class="section-title">.oprec Timeline Scrubber &amp; Go-Live Resume</div>
-      <input id="scrubber" type="range" min="0" max="0" value="0" />
-      <div class="scrubber-meta">
-        <span id="scrub-label">Commit 0 / 0</span>
-        <span id="scrub-ts">0ms</span>
-      </div>
-      <div class="controls">
-        <button id="btn-load-rec">Sync Recording</button>
-        <button class="go-live" id="btn-go-live">Go Live Here</button>
-        <button id="btn-download-rec">Export .oprec</button>
-      </div>
-    </div>
-
-    <div>
-      <div class="section-title">Live Accessibility Tree (Presentation Layer)</div>
-      <pre id="a11y-tree">Connecting...</pre>
-    </div>
-  </aside>
-
-  <aside
-    id="mock-control-panel"
-    class="mock-drawer"
-    aria-label="Simulator Mock Control Panel"
-    aria-hidden="true"
-  >
-    <div class="mock-drawer-header">
-      <h2>Mock Control Panel <span class="badge">Live Bridge</span></h2>
-      <button id="btn-close-mock-panel" type="button" aria-label="Close Mock Control Panel">✕</button>
-    </div>
-
-    <section class="mock-section" aria-label="GPS Location Controls">
-      <div class="mock-row-header">
-        <div class="section-title" style="margin: 0;">GPS Location Presets</div>
-        <span id="mock-gps-current" class="mock-meta">Default (device/unset)</span>
-      </div>
-      <div id="mock-gps-presets" class="mock-chips"></div>
-      <div class="mock-coords-row">
-        <input id="mock-gps-lat" type="text" placeholder="Latitude" aria-label="Custom Latitude" />
-        <input id="mock-gps-lng" type="text" placeholder="Longitude" aria-label="Custom Longitude" />
-        <button id="mock-gps-apply" type="button">Apply</button>
-      </div>
-      <div id="mock-gps-error" class="mock-error" role="alert"></div>
-    </section>
-
-    <section class="mock-section" aria-label="Permission Toggles">
-      <div class="section-title" style="margin: 0;">Permissions</div>
-      <div id="mock-permissions-list" class="mock-perms">
-        <button type="button" class="mock-perm-btn" data-mock-perm="location" data-status="undetermined">
-          <span>Location</span>
-          <span class="perm-badge">undetermined</span>
-        </button>
-        <button type="button" class="mock-perm-btn" data-mock-perm="camera" data-status="undetermined">
-          <span>Camera</span>
-          <span class="perm-badge">undetermined</span>
-        </button>
-        <button type="button" class="mock-perm-btn" data-mock-perm="mediaLibrary" data-status="undetermined">
-          <span>Media Library</span>
-          <span class="perm-badge">undetermined</span>
-        </button>
-        <button type="button" class="mock-perm-btn" data-mock-perm="microphone" data-status="undetermined">
-          <span>Microphone</span>
-          <span class="perm-badge">undetermined</span>
-        </button>
-        <button type="button" class="mock-perm-btn" data-mock-perm="notifications" data-status="undetermined">
-          <span>Notifications</span>
-          <span class="perm-badge">undetermined</span>
-        </button>
-      </div>
-    </section>
-
-    <section class="mock-section" aria-label="Network Controls">
-      <div class="mock-row-header">
-        <div class="section-title" style="margin: 0;">Network (NetInfo)</div>
-        <span id="mock-network-status" class="mock-meta">Online · wifi</span>
-      </div>
-      <div id="mock-network-presets" class="mock-chips"></div>
-    </section>
-
-    <section class="mock-section" aria-label="Push Notification Trigger">
-      <div class="mock-row-header">
-        <div class="section-title" style="margin: 0;">Push Notification</div>
-        <span id="mock-notif-count" class="mock-meta">0 sent</span>
-      </div>
-      <div class="mock-coords-row">
-        <input id="mock-notif-title" type="text" placeholder="Title" value="OpenPeach Alert" aria-label="Notification Title" />
-        <input id="mock-notif-body" type="text" placeholder="Body" value="Test push message" aria-label="Notification Body" />
-        <button id="mock-notif-trigger" type="button" class="primary">Send</button>
-      </div>
-      <div id="mock-notif-error" class="mock-error" role="alert"></div>
-    </section>
-
-    <section class="mock-section" aria-label="Clipboard Inspector">
-      <div class="mock-row-header">
-        <div class="section-title" style="margin: 0;">Clipboard</div>
-        <span id="mock-clipboard-current" class="mock-meta">Empty</span>
-      </div>
-      <div class="input-row">
-        <input id="mock-clipboard-input" type="text" placeholder="Clipboard text..." aria-label="Clipboard Text" />
-        <button id="mock-clipboard-apply" type="button">Set</button>
-      </div>
-    </section>
-
-    <section class="mock-section" aria-label="Camera Mock Frame">
-      <div class="mock-row-header">
-        <div class="section-title" style="margin: 0;">Camera Mock Frame</div>
-        <span id="mock-camera-current" class="mock-meta">Default frame</span>
-      </div>
-      <div id="mock-camera-samples" class="mock-chips"></div>
-    </section>
-
-    <section class="mock-section" aria-label="Mock Image Picker">
-      <div class="section-title" style="margin: 0;">Mock Image Picker</div>
-      <div id="mock-image-samples" class="mock-samples-grid"></div>
-      <div class="mock-upload-row">
-        <label for="mock-image-upload">Custom photo</label>
-        <input id="mock-image-upload" type="file" accept="image/*" />
-      </div>
-      <div class="mock-preview-box">
-        <img id="mock-image-preview" alt="Selected mock photo preview" />
-        <span id="mock-image-caption" class="mock-meta">No mock photo selected</span>
-      </div>
-      <div id="mock-image-error" class="mock-error" role="alert"></div>
-    </section>
-
-    <section class="mock-section" aria-label="Deep Link Trigger">
-      <div class="section-title" style="margin: 0;">Deep-Link URL Trigger</div>
-      <div class="input-row">
         <input
-          id="mock-deeplink-input"
+          id="openpeach-ime-input"
+          class="ime-bridge-input"
           type="text"
-          value="myapp://landmarks/1001"
-          placeholder="myapp://route/path"
-          aria-label="Deep-link URL"
+          aria-label="OpenPeach keyboard input"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="off"
+          spellcheck="false"
         />
-        <button id="mock-deeplink-trigger" type="button" class="primary">Trigger</button>
       </div>
-      <div id="mock-deeplink-error" class="mock-error" role="alert"></div>
-      <div id="mock-deeplink-last" class="mock-meta">No deep link triggered yet</div>
-    </section>
+    </main>
 
-    <section class="mock-section" aria-label="Sensors and Bluetooth Controls">
-      <div class="mock-row-header">
-        <div class="section-title" style="margin: 0;">Sensors (Motion &amp; BLE)</div>
-        <span id="mock-sensor-summary" class="mock-meta">Accel (0.00, 0.00, -1.00)</span>
+    <aside class="sidebar" aria-label="Simulator Workbench">
+      <div class="sidebar-header">
+        <h1>Workbench <span class="badge">Multi-Platform</span></h1>
       </div>
-      <div id="mock-sensor-presets" class="mock-chips"></div>
-      <div class="input-row" style="gap: 4px; margin-top: 4px;">
-        <label for="mock-accel-x" class="mock-meta">AX</label>
-        <input id="mock-accel-x" type="range" min="-3" max="3" step="0.1" value="0" aria-label="Accelerometer X" />
-        <label for="mock-accel-y" class="mock-meta">AY</label>
-        <input id="mock-accel-y" type="range" min="-3" max="3" step="0.1" value="0" aria-label="Accelerometer Y" />
-        <label for="mock-accel-z" class="mock-meta">AZ</label>
-        <input id="mock-accel-z" type="range" min="-3" max="3" step="0.1" value="-1" aria-label="Accelerometer Z" />
-      </div>
-      <div class="input-row" style="gap: 4px; margin-top: 4px;">
-        <label for="mock-gyro-x" class="mock-meta">GX</label>
-        <input id="mock-gyro-x" type="range" min="-5" max="5" step="0.1" value="0" aria-label="Gyroscope X" />
-        <label for="mock-gyro-y" class="mock-meta">GY</label>
-        <input id="mock-gyro-y" type="range" min="-5" max="5" step="0.1" value="0" aria-label="Gyroscope Y" />
-        <label for="mock-gyro-z" class="mock-meta">GZ</label>
-        <input id="mock-gyro-z" type="range" min="-5" max="5" step="0.1" value="0" aria-label="Gyroscope Z" />
-      </div>
-      <div class="input-row" style="margin-top: 6px;">
-        <button id="mock-ble-add-hr" type="button">+ Heart Rate (180D)</button>
-        <span id="mock-ble-count" class="mock-meta">0 BLE devices</span>
-      </div>
-      <div id="mock-ble-list" style="display: flex; flex-direction: column; gap: 6px; margin-top: 4px;"></div>
-    </section>
 
-    <section class="mock-section" aria-label="Haptics, Share and FileSystem Event Log">
-      <div class="mock-row-header">
-        <div class="section-title" style="margin: 0;">Haptics / Share / FS</div>
-        <span id="mock-sdk-events-counts" class="mock-meta">0 haptics · 0 shares · 0 files</span>
-      </div>
-      <pre id="mock-sdk-events" class="mock-log-pre">No haptics, share, or virtual FS events yet.</pre>
-    </section>
-
-    <section class="mock-section" aria-label="Native Bridge Call Log">
-      <div class="mock-row-header">
-        <div class="section-title" style="margin: 0;">
-          Native Bridge Call Log (<span id="mock-call-log-count">0</span>)
+      <section id="inspector-drawer" class="inspector-drawer" aria-label="SceneTree Layout Inspector" aria-hidden="true">
+        <div class="inspector-drawer-header">
+          <h3 id="inspector-node-title">Hover or click canvas to inspect</h3>
+          <button id="btn-close-inspector" type="button" class="icon-close-btn" aria-label="Close Inspector">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
         </div>
-        <button id="mock-call-log-clear" type="button">Clear</button>
+        <div class="inspector-grid" id="inspector-props-grid">
+          <div class="inspector-kv"><span>Type</span><strong id="insp-type">—</strong></div>
+          <div class="inspector-kv"><span>Frame</span><strong id="insp-frame">—</strong></div>
+          <div class="inspector-kv"><span>Background</span><strong id="insp-bg">—</strong></div>
+          <div class="inspector-kv"><span>Color / Font</span><strong id="insp-font">—</strong></div>
+          <div class="inspector-kv"><span>Radius</span><strong id="insp-radius">—</strong></div>
+          <div class="inspector-kv"><span>Padding</span><strong id="insp-padding">—</strong></div>
+        </div>
+        <div class="inspector-path" id="inspector-ancestor-path">Path: —</div>
+      </section>
+
+      <div class="card">
+        <div class="section-title" style="margin-bottom: 0;">Session Controls</div>
+        <div class="controls">
+          <button class="primary" id="btn-qa">Run QA Replay</button>
+          <button id="btn-reset">Reset App</button>
+          <button id="btn-claim">Claim Control</button>
+          <button id="btn-damage">Damage Rects</button>
+          <button id="btn-hitbox">Hitboxes</button>
+        </div>
       </div>
-      <pre id="mock-call-log" class="mock-log-pre">Waiting for native bridge calls...</pre>
-    </section>
-  </aside>
+
+      <div class="card" id="appearance-card">
+        <div class="section-title" style="margin-bottom: 0;">Appearance &amp; Dynamic Type</div>
+        <div class="controls">
+          <button id="btn-color-scheme" type="button" aria-pressed="false">Mode: Light</button>
+        </div>
+        <input
+          id="dynamic-type-slider"
+          type="range"
+          min="0.85"
+          max="1.5"
+          step="0.05"
+          value="1.0"
+          aria-label="Dynamic Type Scale"
+        />
+        <div class="scrubber-meta">
+          <span>Dynamic Type Scale</span>
+          <span id="dynamic-type-value">1.00x</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title" style="margin-bottom: 0;">.oprec Timeline &amp; Replay</div>
+        <input id="scrubber" type="range" min="0" max="0" value="0" />
+        <div class="scrubber-meta">
+          <span id="scrub-label">Commit 0 / 0</span>
+          <span id="scrub-ts">0ms</span>
+        </div>
+        <div class="controls">
+          <button id="btn-load-rec">Sync</button>
+          <button class="go-live" id="btn-go-live">Go Live</button>
+          <button id="btn-download-rec">Export .oprec</button>
+        </div>
+      </div>
+
+      <details class="workbench-details">
+        <summary>
+          <span>Diagnostics &amp; Accessibility Tree</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+        </summary>
+        <div class="details-body">
+          <div class="input-row">
+            <input id="sim-text" type="text" placeholder="Type into focused input..." />
+            <button id="btn-send-text">Send</button>
+          </div>
+          <div class="metrics">
+            <div class="metric"><span>Frame # / Hash</span><strong id="m-frame">0 / -</strong></div>
+            <div class="metric"><span>Playout Delay (p95)</span><strong id="m-playout">0ms (idle)</strong></div>
+            <div class="metric"><span>Worker Paint</span><strong id="m-paint">-</strong></div>
+            <div class="metric"><span>Viewers</span><strong id="m-viewers">1</strong></div>
+          </div>
+          <div>
+            <div class="section-title">Accessibility Tree</div>
+            <pre id="a11y-tree">Connecting...</pre>
+          </div>
+        </div>
+      </details>
+    </aside>
+
+    <aside
+      id="mock-control-panel"
+      class="mock-drawer"
+      aria-label="Simulator Mock Control Panel"
+      aria-hidden="true"
+    >
+      <div class="mock-drawer-header">
+        <h2>Mock Controls <span class="badge">Live Bridge</span></h2>
+        <button id="btn-close-mock-panel" type="button" class="icon-close-btn" aria-label="Close Mock Control Panel">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <section class="mock-section" aria-label="GPS Location Controls">
+        <div class="mock-row-header">
+          <div class="section-title" style="margin: 0;">GPS Location Presets</div>
+          <span id="mock-gps-current" class="mock-meta">Default (device/unset)</span>
+        </div>
+        <div id="mock-gps-presets" class="mock-chips"></div>
+        <div class="mock-coords-row">
+          <input id="mock-gps-lat" type="text" placeholder="Latitude" aria-label="Custom Latitude" />
+          <input id="mock-gps-lng" type="text" placeholder="Longitude" aria-label="Custom Longitude" />
+          <button id="mock-gps-apply" type="button">Apply</button>
+        </div>
+        <div id="mock-gps-error" class="mock-error" role="alert"></div>
+      </section>
+
+      <section class="mock-section" aria-label="Permission Toggles">
+        <div class="section-title" style="margin: 0;">Permissions</div>
+        <div id="mock-permissions-list" class="mock-perms">
+          <button type="button" class="mock-perm-btn" data-mock-perm="location" data-status="undetermined">
+            <span>Location</span>
+            <span class="perm-badge">undetermined</span>
+          </button>
+          <button type="button" class="mock-perm-btn" data-mock-perm="camera" data-status="undetermined">
+            <span>Camera</span>
+            <span class="perm-badge">undetermined</span>
+          </button>
+          <button type="button" class="mock-perm-btn" data-mock-perm="mediaLibrary" data-status="undetermined">
+            <span>Media Library</span>
+            <span class="perm-badge">undetermined</span>
+          </button>
+          <button type="button" class="mock-perm-btn" data-mock-perm="microphone" data-status="undetermined">
+            <span>Microphone</span>
+            <span class="perm-badge">undetermined</span>
+          </button>
+          <button type="button" class="mock-perm-btn" data-mock-perm="notifications" data-status="undetermined">
+            <span>Notifications</span>
+            <span class="perm-badge">undetermined</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="mock-section" aria-label="Network Controls">
+        <div class="mock-row-header">
+          <div class="section-title" style="margin: 0;">Network (NetInfo)</div>
+          <span id="mock-network-status" class="mock-meta">Online · wifi</span>
+        </div>
+        <div id="mock-network-presets" class="mock-chips"></div>
+      </section>
+
+      <section class="mock-section" aria-label="Push Notification Trigger">
+        <div class="mock-row-header">
+          <div class="section-title" style="margin: 0;">Push Notification</div>
+          <span id="mock-notif-count" class="mock-meta">0 sent</span>
+        </div>
+        <div class="mock-coords-row">
+          <input id="mock-notif-title" type="text" placeholder="Title" value="OpenPeach Alert" aria-label="Notification Title" />
+          <input id="mock-notif-body" type="text" placeholder="Body" value="Test push message" aria-label="Notification Body" />
+          <button id="mock-notif-trigger" type="button" class="primary">Send</button>
+        </div>
+        <div id="mock-notif-error" class="mock-error" role="alert"></div>
+      </section>
+
+      <section class="mock-section" aria-label="Clipboard Inspector">
+        <div class="mock-row-header">
+          <div class="section-title" style="margin: 0;">Clipboard</div>
+          <span id="mock-clipboard-current" class="mock-meta">Empty</span>
+        </div>
+        <div class="input-row">
+          <input id="mock-clipboard-input" type="text" placeholder="Clipboard text..." aria-label="Clipboard Text" />
+          <button id="mock-clipboard-apply" type="button">Set</button>
+        </div>
+      </section>
+
+      <section class="mock-section" aria-label="Camera Mock Frame">
+        <div class="mock-row-header">
+          <div class="section-title" style="margin: 0;">Camera Mock Frame</div>
+          <span id="mock-camera-current" class="mock-meta">Default frame</span>
+        </div>
+        <div id="mock-camera-samples" class="mock-chips"></div>
+      </section>
+
+      <section class="mock-section" aria-label="Mock Image Picker">
+        <div class="section-title" style="margin: 0;">Mock Image Picker</div>
+        <div id="mock-image-samples" class="mock-samples-grid"></div>
+        <div class="mock-upload-row">
+          <label for="mock-image-upload">Custom photo</label>
+          <input id="mock-image-upload" type="file" accept="image/*" />
+        </div>
+        <div class="mock-preview-box">
+          <img id="mock-image-preview" alt="Selected mock photo preview" />
+          <span id="mock-image-caption" class="mock-meta">No mock photo selected</span>
+        </div>
+        <div id="mock-image-error" class="mock-error" role="alert"></div>
+      </section>
+
+      <section class="mock-section" aria-label="Deep Link Trigger">
+        <div class="section-title" style="margin: 0;">Deep-Link URL Trigger</div>
+        <div class="input-row">
+          <input
+            id="mock-deeplink-input"
+            type="text"
+            value="myapp://landmarks/1001"
+            placeholder="myapp://route/path"
+            aria-label="Deep-link URL"
+          />
+          <button id="mock-deeplink-trigger" type="button" class="primary">Trigger</button>
+        </div>
+        <div id="mock-deeplink-error" class="mock-error" role="alert"></div>
+        <div id="mock-deeplink-last" class="mock-meta">No deep link triggered yet</div>
+      </section>
+
+      <section class="mock-section" aria-label="Sensors and Bluetooth Controls">
+        <div class="mock-row-header">
+          <div class="section-title" style="margin: 0;">Sensors (Motion &amp; BLE)</div>
+          <span id="mock-sensor-summary" class="mock-meta">Accel (0.00, 0.00, -1.00)</span>
+        </div>
+        <div id="mock-sensor-presets" class="mock-chips"></div>
+        <div class="input-row" style="gap: 4px; margin-top: 4px;">
+          <label for="mock-accel-x" class="mock-meta">AX</label>
+          <input id="mock-accel-x" type="range" min="-3" max="3" step="0.1" value="0" aria-label="Accelerometer X" />
+          <label for="mock-accel-y" class="mock-meta">AY</label>
+          <input id="mock-accel-y" type="range" min="-3" max="3" step="0.1" value="0" aria-label="Accelerometer Y" />
+          <label for="mock-accel-z" class="mock-meta">AZ</label>
+          <input id="mock-accel-z" type="range" min="-3" max="3" step="0.1" value="-1" aria-label="Accelerometer Z" />
+        </div>
+        <div class="input-row" style="gap: 4px; margin-top: 4px;">
+          <label for="mock-gyro-x" class="mock-meta">GX</label>
+          <input id="mock-gyro-x" type="range" min="-5" max="5" step="0.1" value="0" aria-label="Gyroscope X" />
+          <label for="mock-gyro-y" class="mock-meta">GY</label>
+          <input id="mock-gyro-y" type="range" min="-5" max="5" step="0.1" value="0" aria-label="Gyroscope Y" />
+          <label for="mock-gyro-z" class="mock-meta">GZ</label>
+          <input id="mock-gyro-z" type="range" min="-5" max="5" step="0.1" value="0" aria-label="Gyroscope Z" />
+        </div>
+        <div class="input-row" style="margin-top: 6px;">
+          <button id="mock-ble-add-hr" type="button">+ Heart Rate (180D)</button>
+          <span id="mock-ble-count" class="mock-meta">0 BLE devices</span>
+        </div>
+        <div id="mock-ble-list" style="display: flex; flex-direction: column; gap: 6px; margin-top: 4px;"></div>
+      </section>
+
+      <section class="mock-section" aria-label="Haptics, Share and FileSystem Event Log">
+        <div class="mock-row-header">
+          <div class="section-title" style="margin: 0;">Haptics / Share / FS</div>
+          <span id="mock-sdk-events-counts" class="mock-meta">0 haptics · 0 shares · 0 files</span>
+        </div>
+        <pre id="mock-sdk-events" class="mock-log-pre">No haptics, share, or virtual FS events yet.</pre>
+      </section>
+
+      <section class="mock-section" aria-label="Native Bridge Call Log">
+        <div class="mock-row-header">
+          <div class="section-title" style="margin: 0;">
+            Native Bridge Call Log (<span id="mock-call-log-count">0</span>)
+          </div>
+          <button id="mock-call-log-clear" type="button">Clear</button>
+        </div>
+        <pre id="mock-call-log" class="mock-log-pre">Waiting for native bridge calls...</pre>
+      </section>
+    </aside>
+  </div>
 
   <script src="/openpeach-browser-runtime.js"></script>
   <script>
