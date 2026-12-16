@@ -1,5 +1,8 @@
 @_exported import Foundation
 @_exported import Observation
+#if canImport(CoreGraphics)
+@_exported import CoreGraphics
+#endif
 #if os(WASI)
 import WASILibc
 #endif

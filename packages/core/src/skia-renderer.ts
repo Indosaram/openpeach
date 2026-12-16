@@ -145,6 +145,15 @@ let ckInstance: CanvasKit | null = null;
 let fontProviderInstance: TypefaceFontProvider | null = null;
 let fontLoadedFlag = false;
 let lastDefaultFontResult: LoadDefaultFontsResult | null = null;
+let fontProviderEnvKey: string | null = null;
+
+function computeFontEnvPolicyKey(): string {
+  return [
+    process.env.OPENPEACH_USE_SYSTEM_FONTS ?? '',
+    process.env.OPENPEACH_DISABLE_SYSTEM_FONTS ?? '',
+    process.env.OPENPEACH_FONT_DIR ?? '',
+  ].join('|');
+}
 
 function resolveCanvasKitWasmDir(): string | null {
   try {
@@ -214,6 +223,7 @@ export function reloadSkiaDefaultFonts(
   fontProviderInstance = provider;
   fontLoadedFlag = loadedAny;
   lastDefaultFontResult = defaultFonts;
+  fontProviderEnvKey = computeFontEnvPolicyKey();
   SKIA_TEXT_MEASURE_CACHE.clear();
   return { fontProvider: provider, fontLoaded: loadedAny, defaultFonts };
 }
@@ -223,8 +233,20 @@ export function getLastDefaultFontLoadResult(): LoadDefaultFontsResult | null {
 }
 
 function initFontProvider(ck: CanvasKit): { fontProvider: TypefaceFontProvider; fontLoaded: boolean } {
-  if (fontProviderInstance) {
+  const currentEnvKey = computeFontEnvPolicyKey();
+  if (fontProviderInstance && fontProviderEnvKey === currentEnvKey) {
     return { fontProvider: fontProviderInstance, fontLoaded: fontLoadedFlag };
+  }
+
+  if (fontProviderInstance) {
+    try {
+      fontProviderInstance.delete();
+    } catch {
+      // Ignore prior provider disposal error
+    }
+    fontProviderInstance = null;
+    fontLoadedFlag = false;
+    SKIA_TEXT_MEASURE_CACHE.clear();
   }
 
   const provider = ck.TypefaceFontProvider.Make();
@@ -238,6 +260,7 @@ function initFontProvider(ck: CanvasKit): { fontProvider: TypefaceFontProvider; 
   fontProviderInstance = provider;
   fontLoadedFlag = loadedAny;
   lastDefaultFontResult = defaultFonts;
+  fontProviderEnvKey = currentEnvKey;
   return { fontProvider: provider, fontLoaded: loadedAny };
 }
 

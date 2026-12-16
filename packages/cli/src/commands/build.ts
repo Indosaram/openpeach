@@ -372,11 +372,23 @@ function generateBrowserHostBridgeShim(entry: ImplementedBridgeRegistryEntry): s
   return `${lines.join('\n')}\n`;
 }
 
-function createBrowserStaticRnHostPlugin(fsShimPath: string): BunPlugin {
+function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: string): BunPlugin {
+  const normalizedRnRuntimePath = path.resolve(rnRuntimePath);
   return {
     name: 'openpeach-static-rn-host',
     setup(build) {
       build.onResolve({ filter: /^node:fs$/ }, () => ({ path: fsShimPath }));
+
+      // Intercept absolute imports of OpenPeach's host RN runtime (emitted by
+      // `createProjectResolverPlugin` virtual shims like `@expo/vector-icons` and
+      // `react-native-safe-area-context`) so they bind to the browser host runtime
+      // instead of pulling `bun:ffi` / host-only modules into the browser bundle.
+      build.onResolve({ filter: /packages\/react-native\/src\/index\.ts$/ }, (args) => {
+        if (path.resolve(args.path) === normalizedRnRuntimePath) {
+          return { path: 'react-native', namespace: 'openpeach-browser-host-rn' };
+        }
+        return undefined;
+      });
 
       build.onResolve({ filter: /^[^./]/ }, (args) => {
         if (
@@ -471,7 +483,10 @@ async function bundleRnAppForBrowser(
         'import.meta.dir': '"."',
       },
       plugins: [
-        createBrowserStaticRnHostPlugin(fsShimPath),
+        createBrowserStaticRnHostPlugin(
+          fsShimPath,
+          path.join(repoRoot, 'packages/react-native/src/index.ts')
+        ),
         createProjectResolverPlugin(rnProject),
         createCommunityStubFallbackPlugin(),
       ],

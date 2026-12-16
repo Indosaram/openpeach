@@ -125,7 +125,12 @@ export function compileAndRunLandmarksApp(
   fs.mkdirSync(resourcesDir, { recursive: true });
 
   const macroSrc = path.join(root, 'swift/OpenPeachSwiftUI/MacroPlugin/main.swift');
-  const swiftUISrc = path.join(root, 'swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift');
+  const swiftUIDir = path.join(root, 'swift/OpenPeachSwiftUI/SwiftUI');
+  const swiftUISrcs = fs
+    .readdirSync(swiftUIDir)
+    .filter((f) => f.endsWith('.swift'))
+    .sort()
+    .map((f) => path.join(swiftUIDir, f));
   const mapKitSrc = path.join(root, 'swift/OpenPeachSwiftUI/MapKit/MapKit.swift');
 
   const macroBin = path.join(sdkDir, 'OpenPeachPreviewMacros');
@@ -141,7 +146,7 @@ export function compileAndRunLandmarksApp(
 
   if (
     options.forceRebuild ||
-    isStale([swiftUISrc, macroBin], [swiftUIDylib, swiftUIMod])
+    isStale([...swiftUISrcs, macroBin], [swiftUIDylib, swiftUIMod])
   ) {
     runSwiftc(
       [
@@ -151,7 +156,7 @@ export function compileAndRunLandmarksApp(
         'SwiftUI',
         '-load-plugin-executable',
         `${macroBin}#OpenPeachPreviewMacros`,
-        swiftUISrc,
+        ...swiftUISrcs,
         '-o',
         swiftUIDylib,
         '-emit-module-path',

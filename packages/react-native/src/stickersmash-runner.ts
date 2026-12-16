@@ -371,7 +371,7 @@ function createStickerSmashMetroPlugin(
       build.onResolve({ filter: /^react(\/jsx-(dev-)?runtime)?$/ }, (args) => {
         if (
           args.importer === OPENPEACH_RN_RUNTIME_PATH ||
-          args.importer.endsWith('/bridges/expo-core.ts')
+          args.importer.includes('/bridges/')
         ) {
           return { path: 'react-for-rn', namespace: 'openpeach-react-for-rn' };
         }
@@ -382,7 +382,54 @@ function createStickerSmashMetroPlugin(
       });
 
       build.onLoad({ filter: /.*/, namespace: 'openpeach-react-for-rn' }, () => ({
-        contents: `export default {};`,
+        contents: `
+          export const Fragment = Symbol.for('react.fragment');
+          export function createElement(type, props, ...children) {
+            return { $$typeof: Symbol.for('react.element'), type, props: { ...(props || {}), children: children.length <= 1 ? children[0] : children } };
+          }
+          export const jsx = createElement;
+          export const jsxs = createElement;
+          export const jsxDEV = createElement;
+          export function isValidElement(el) { return Boolean(el && typeof el === 'object' && 'type' in el); }
+          export function cloneElement(el, props, ...children) {
+            if (!isValidElement(el)) return el;
+            return { ...el, props: { ...(el.props || {}), ...(props || {}), ...(children.length ? { children: children.length === 1 ? children[0] : children } : {}) } };
+          }
+          export const Children = {
+            toArray(c) { return c == null ? [] : Array.isArray(c) ? c.flat() : [c]; },
+            map(c, fn) { return this.toArray(c).map(fn); },
+            forEach(c, fn) { this.toArray(c).forEach(fn); },
+            count(c) { return this.toArray(c).length; },
+          };
+          export function useState(initial) {
+            const value = typeof initial === 'function' ? initial() : initial;
+            return [value, () => {}];
+          }
+          export function useReducer(_r, initialArg, init) {
+            return [typeof init === 'function' ? init(initialArg) : initialArg, () => {}];
+          }
+          export function useEffect() {}
+          export function useLayoutEffect() {}
+          export function useRef(initial) { return { current: initial }; }
+          export function useCallback(fn) { return fn; }
+          export function useMemo(fn) { return fn(); }
+          export function createContext(defaultValue) {
+            const ctx = {
+              _currentValue: defaultValue,
+              Provider: ({ value, children }) => { ctx._currentValue = value; return children ?? null; },
+              Consumer: ({ children }) => (typeof children === 'function' ? children(ctx._currentValue) : null),
+            };
+            return ctx;
+          }
+          export function useContext(ctx) { return ctx ? ctx._currentValue : undefined; }
+          export function forwardRef(render) { return render; }
+          export function memo(comp) { return comp; }
+          export default {
+            Fragment, createElement, jsx, jsxs, jsxDEV, isValidElement, cloneElement, Children,
+            useState, useReducer, useEffect, useLayoutEffect, useRef, useCallback, useMemo,
+            createContext, useContext, forwardRef, memo,
+          };
+        `,
         loader: 'js',
       }));
 
@@ -394,15 +441,37 @@ function createStickerSmashMetroPlugin(
             const value = typeof initial === 'function' ? initial() : initial;
             return [value, () => {}];
           }
+          export function useReducer(reducer, initialArg, init) {
+            const value = typeof init === 'function' ? init(initialArg) : initialArg;
+            return [value, () => {}];
+          }
           export function useEffect(_fn, _deps) {}
+          export function useLayoutEffect(_fn, _deps) {}
           export function useRef(initial) {
             return { current: initial };
           }
           export function useCallback(fn) { return fn; }
           export function useMemo(fn) { return fn(); }
+          export function createContext(defaultValue) {
+            const ctx = {
+              _currentValue: defaultValue,
+              Provider: ({ value, children }) => {
+                ctx._currentValue = value;
+                return children ?? null;
+              },
+              Consumer: ({ children }) => (typeof children === 'function' ? children(ctx._currentValue) : null),
+            };
+            return ctx;
+          }
+          export function useContext(ctx) {
+            return ctx ? ctx._currentValue : undefined;
+          }
+          export function forwardRef(render) { return render; }
+          export function memo(comp) { return comp; }
           export default {
             Fragment, createElement, jsx, jsxs, jsxDEV,
-            useState, useEffect, useRef, useCallback, useMemo,
+            useState, useReducer, useEffect, useLayoutEffect, useRef, useCallback, useMemo,
+            createContext, useContext, forwardRef, memo,
           };
         `,
         loader: 'js',
@@ -455,8 +524,29 @@ function createStickerSmashMetroPlugin(
           export const buildStaticAssetRecord = undefined;
           export const serveProjectAsset = undefined;
           export const resolveReactNativeProject = undefined;
+          export const scanExpoRouterAppDir = undefined;
           export const createProjectResolverPlugin = undefined;
           export const bundleResolvedReactNativeProject = undefined;
+          export const BRIDGE_REGISTRY = undefined;
+          export const DEFAULT_BRIDGE_REGISTRY_ENTRIES = undefined;
+          export const EXPO_CORE_BRIDGE_PATH = undefined;
+          export const STORAGE_BRIDGE_PATH = undefined;
+          export const EXPO_ROUTER_BRIDGE_PATH = undefined;
+          export const REANIMATED_BRIDGE_PATH = undefined;
+          export const GESTURE_HANDLER_BRIDGE_PATH = undefined;
+          export const SVG_BRIDGE_PATH = undefined;
+          export const EXPO_EXTENDED_BRIDGE_PATH = undefined;
+          export const extractCanonicalPackageName = undefined;
+          export const getBridgeEntry = undefined;
+          export const getImplementedBridgeEntry = undefined;
+          export const hasImplementedBridge = undefined;
+          export const isRegisteredBridgePackage = undefined;
+          export const listImplementedBridgePackages = undefined;
+          export const listRegisteredBridgePackages = undefined;
+          export const getImplementedBridgeEntrypoints = undefined;
+          export const registerBridgeEntry = undefined;
+          export const resetBridgeRegistry = undefined;
+          export const generateBridgeWrapperSource = undefined;
         `,
         loader: 'js',
       }));
