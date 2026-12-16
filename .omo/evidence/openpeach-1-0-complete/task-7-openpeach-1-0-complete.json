@@ -1,0 +1,105 @@
+{
+  "task": "Todo 7 — Universal RN/Expo Project & Static Asset Resolver",
+  "plan": "openpeach-1-0-complete",
+  "branch": "ulw/t7-rn-resolver",
+  "worktree": "/Users/indo/code/project/openpeach-wt/t7-rn-resolver",
+  "baseCommit": "2be0c73dec4bcbf5b724c1a723f94d3cdda10cd9",
+  "commitMessage": "feat(rn): add universal RN/Expo project & static asset resolver",
+  "timestamp": "2026-12-16T10:28:00+09:00",
+  "filesChanged": [
+    "packages/react-native/src/project-resolver.ts",
+    "packages/react-native/src/bundler.ts",
+    "packages/react-native/src/stickersmash-runner.ts",
+    "packages/react-native/src/index.ts",
+    "packages/react-native/test/project-resolver.test.ts",
+    ".omo/evidence/openpeach-1-0-complete/task-7-openpeach-1-0-complete.json"
+  ],
+  "tdd": {
+    "redCommand": "bun test packages/react-native/test/project-resolver.test.ts",
+    "redExitCode": 1,
+    "redSummary": "0 pass, 1 fail (SyntaxError: Export named 'ProjectResolutionError' not found in module packages/react-native/src/index.ts)",
+    "greenCommand": "bun test packages/react-native/test/project-resolver.test.ts",
+    "greenExitCode": 0,
+    "greenSummary": "10 pass, 0 fail, 125 expect() calls across 1 file (163ms)"
+  },
+  "tests": {
+    "projectResolver": {
+      "command": "bun test packages/react-native/test/project-resolver.test.ts",
+      "pass": 10,
+      "fail": 0,
+      "expects": 125
+    },
+    "reactNativeUnitAndIntegration": {
+      "command": "bun test packages/react-native/test/project-resolver.test.ts packages/react-native/test/react-native.test.ts packages/react-native/test/reconciler.test.ts packages/react-native/test/rn-reconciler-migration.test.ts",
+      "files": [
+        "packages/react-native/test/project-resolver.test.ts",
+        "packages/react-native/test/react-native.test.ts",
+        "packages/react-native/test/reconciler.test.ts",
+        "packages/react-native/test/rn-reconciler-migration.test.ts"
+      ],
+      "pass": 32,
+      "fail": 0,
+      "expects": 336
+    },
+    "preExistingWorktreeOracleNotes": "m4-rn-external.test.ts (missing untracked m4-rn-sim.png baseline in worktree) and g2-stickersmash-upstream-native.test.ts (simulator oracle diff) were pre-existing worktree baseline failures unrelated to Todo 7; all 4 non-oracle RN suites (32 tests, 336 expects) pass 100%."
+  },
+  "resolvedApps": [
+    {
+      "dir": "external-apps/expo-examples/blank",
+      "name": "blank",
+      "projectKind": "expo",
+      "packageMain": null,
+      "entryPath": "external-apps/expo-examples/blank/App.js",
+      "assetCount": 0,
+      "bundledAndMounted": true
+    },
+    {
+      "dir": "external-apps/expo-examples/stickersmash",
+      "name": "stickersmash",
+      "projectKind": "expo-router",
+      "packageMain": "expo-router/entry",
+      "entryPath": "external-apps/expo-examples/stickersmash/src/app/(tabs)/index.tsx",
+      "routerLayoutPath": "external-apps/expo-examples/stickersmash/src/app/_layout.tsx",
+      "assetCount": 13,
+      "sampleAssets": [
+        "/assets/project/assets/images/background-image.png",
+        "/assets/project/assets/images/emoji1.png",
+        "/assets/project/assets/images/icon.png"
+      ],
+      "bundledAndServed": true
+    },
+    {
+      "dir": "external-apps/expo-typescript-starter",
+      "name": "expo-typescript-starter",
+      "projectKind": "expo",
+      "packageMain": "node_modules/expo/AppEntry.js",
+      "entryPath": "external-apps/expo-typescript-starter/App.tsx",
+      "assetCount": 2,
+      "sampleAssets": [
+        "/assets/project/assets/icon.png",
+        "/assets/project/assets/splash.png"
+      ],
+      "bundledAndMounted": true
+    },
+    {
+      "dir": "external-apps/react-native-calculator",
+      "name": "CalculaterApp",
+      "projectKind": "react-native-cli",
+      "packageMain": null,
+      "entryPath": "external-apps/react-native-calculator/App.js",
+      "registryEntryPath": "external-apps/react-native-calculator/index.js",
+      "assetCount": 2,
+      "bundledAndMounted": true
+    }
+  ],
+  "externalAppsCleanCheck": {
+    "allClean": true,
+    "repos": {
+      "external-apps/expo-examples": "",
+      "external-apps/expo-typescript-starter": "",
+      "external-apps/react-native-calculator": "",
+      "external-apps/expo-upstream": "",
+      "external-apps/SwiftUI-Landmarks": ""
+    }
+  }
+}
