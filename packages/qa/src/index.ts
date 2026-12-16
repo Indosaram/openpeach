@@ -95,3 +95,10 @@ export {
   type PrCommentPublishMode,
   type PrCommentPublishResult,
 } from './pr-comment';
+
+export {
+  validateCiWorkflowYaml,
+  assertValidCiWorkflowYaml,
+  CiWorkflowValidationError,
+  type CiWorkflowValidationResult,
+} from './ci-workflow-validator';

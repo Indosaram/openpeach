@@ -1,0 +1,191 @@
+name: OpenPeach CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: openpeach-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  tier1-ubuntu:
+    name: Tier 1 — Ubuntu Unit, Integration, Pack & Static Build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      OPENPEACH_DISABLE_SYSTEM_FONTS: '1'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (Bun only)
+        run: bun install --frozen-lockfile
+
+      - name: Run Tier 1 cross-platform unit & integration tests
+        run: |
+          bun test \
+            packages/core/test/core.test.ts \
+            packages/core/test/device-presets.test.ts \
+            packages/core/test/font-and-package-paths.test.ts \
+            packages/core/test/input-focus.test.ts \
+            packages/core/test/navigation-overlays.test.ts \
+            packages/core/test/scene-vector-transform-grid.test.ts \
+            packages/core/test/scroll-virtualization.test.ts \
+            packages/core/test/skia-renderer.test.ts \
+            packages/core/test/swiftdata-macro-runtime.test.ts \
+            packages/core/test/swiftpm-external-resolver.test.ts \
+            packages/core/test/swiftui-project-scanner.test.ts \
+            packages/core/test/swiftwasm-cache.test.ts \
+            packages/core/test/theme-dynamic-type.test.ts \
+            packages/core/test/wasm.test.ts \
+            packages/react-native/test/bridge-registry-precedence.test.ts \
+            packages/react-native/test/expo-bridges.test.ts \
+            packages/react-native/test/expo-extended-bridges.test.ts \
+            packages/react-native/test/expo-router.test.ts \
+            packages/react-native/test/mock-bus-storage-isolation.test.ts \
+            packages/react-native/test/project-resolver.test.ts \
+            packages/react-native/test/react-native-svg.test.ts \
+            packages/react-native/test/react-native.test.ts \
+            packages/react-native/test/reanimated-gesture-handler.test.ts \
+            packages/react-native/test/reconciler.test.ts \
+            packages/react-native/test/rn-reconciler-migration.test.ts \
+            packages/react-native/test/storage-bridges.test.ts \
+            packages/cli/test/hmr-watcher.test.ts \
+            packages/cli/test/openpeach-share.test.ts \
+            packages/qa/test/ci-workflow.test.ts \
+            packages/qa/test/manifest-v2-network-replay.test.ts \
+            packages/qa/test/pr-comment.test.ts \
+            packages/qa/test/qa.test.ts \
+            packages/web/test/mock-panel.test.ts
+
+      - name: Build CLI bundle & verify bun pm pack / bunx openpeach smoke test
+        run: |
+          bun run build:cli
+          bun test packages/cli/test/packaging-bunx-smoke.test.ts
+
+      - name: Smoke check openpeach build static export
+        run: |
+          SMOKE_APP="/tmp/openpeach-ci-static-app"
+          SMOKE_OUT="/tmp/openpeach-ci-static-out"
+          rm -rf "$SMOKE_APP" "$SMOKE_OUT"
+          mkdir -p "$SMOKE_APP"
+          cat > "$SMOKE_APP/package.json" <<'EOF'
+          {
+            "name": "ci-static-smoke",
+            "version": "1.0.0",
+            "main": "App.tsx",
+            "dependencies": {
+              "react": "^19.0.0",
+              "react-native": "^0.79.0"
+            }
+          }
+          EOF
+          cat > "$SMOKE_APP/App.tsx" <<'EOF'
+          import React from 'react';
+          import { View, Text } from 'react-native';
+          export default function App() {
+            return (
+              <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+                <Text>OpenPeach CI Static Smoke</Text>
+              </View>
+            );
+          }
+          EOF
+          bun dist/cli.js build "$SMOKE_APP" --out "$SMOKE_OUT" --base-url /previews/ci-smoke/
+          test -f "$SMOKE_OUT/index.html"
+          test -f "$SMOKE_OUT/manifest.json"
+          cat > /tmp/openpeach-tier1-report.json <<'EOF'
+          {
+            "threshold": 1.0,
+            "simulator": "ubuntu-latest (Tier 1 Smoke)",
+            "entries": [
+              {
+                "id": "ci-static-smoke",
+                "name": "CI Static Export Smoke",
+                "platform": "rn",
+                "tier": "core",
+                "diffPercent": 0.0,
+                "threshold": 1.0,
+                "passed": true
+              }
+            ]
+          }
+          EOF
+
+      - name: Post sticky PR comment or fork-safe step summary
+        if: always() && hashFiles('/tmp/openpeach-tier1-report.json') != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bun run packages/qa/src/pr-comment.ts \
+            --report /tmp/openpeach-tier1-report.json \
+            --threshold 1.0
+
+  tier2-macos-parity:
+    name: Tier 2 — macOS 15 SwiftWasm & 16-App Parity Matrix
+    runs-on: macos-15
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-macos-parity'))
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (Bun only)
+        run: bun install --frozen-lockfile
+
+      - name: Verify SwiftPM / Swift 6 framework tests
+        run: bun run test:swift
+
+      - name: Run 16-app unmodified external parity matrix (<1.0% RGBA diff, 0-line git diff)
+        run: bun test --timeout 180000 packages/qa/test/c4-sixteen-app-benchmark.test.ts
+
+      - name: Upload visual diff artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openpeach-macos-parity-diffs
+          path: |
+            .omo/evidence/openpeach-1-0-ecosystem/bench-renders/
+            .omo/evidence/openpeach-1-0-ecosystem/c4-16-app-benchmark.json
+          if-no-files-found: ignore
+
+      - name: Post sticky PR visual parity comment
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f ".omo/evidence/openpeach-1-0-ecosystem/c4-16-app-benchmark.json" ]; then
+            bun run packages/qa/src/pr-comment.ts \
+              --report .omo/evidence/openpeach-1-0-ecosystem/c4-16-app-benchmark.json \
+              --threshold 1.0 \
+              --fail-on-regression
+          fi

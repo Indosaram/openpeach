@@ -2,7 +2,7 @@
 
 **An open-source, Bun-powered clean-room mobile UI simulator that runs unmodified React Native/Expo and SwiftUI apps in the browser — without booting a mobile OS VM.**
 
-Instead of emulating an entire mobile operating system and streaming compressed video frames, OpenPeach replaces the platform at the **framework and compositor boundary**. React Native/Expo and SwiftUI (compiled to SwiftWasm) lower into a single deterministic `SceneTree` IR, rendered with **CanvasKit/Skia** in the browser and verified against real iOS Simulator baselines at **`< 1.0%` RGBA pixel diff across 10 unmodified upstream apps**.
+Instead of emulating an entire mobile operating system and streaming compressed video frames, OpenPeach replaces the platform at the **framework and compositor boundary**. React Native/Expo and SwiftUI (compiled to SwiftWasm) lower into a single deterministic `SceneTree` IR, rendered with **CanvasKit/Skia** in the browser and verified against real iOS Simulator baselines at **`< 1.0%` RGBA pixel diff across 16 unmodified upstream apps** (10 core + 6 complex apps with 0-line git diff).
 
 > OpenPeach is an independent MIT-licensed clean-room implementation inspired by the public architectural concepts in the [Peach white paper](https://peachsim.com/why). It contains no proprietary code, private frameworks, or binary assets from Apple, Google, or Peach.
 
@@ -66,28 +66,42 @@ bun packages/cli/src/cli.ts run ./examples/rn-app --device iphone-17-pro
 bun run serve
 ```
 
-### Bun CLI Reference (`openpeach`)
+### Bun CLI Reference (`bunx openpeach` / `openpeach`)
+
+OpenPeach ships as a single Bun-powered package (`bunx openpeach`) with zero `node`/`npm`/`npx` dependencies:
 
 ```bash
 # Auto-detect a React Native/Expo or SwiftUI project and launch with live WebSocket HMR
-openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+bunx openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+
+# Export a 100% self-contained static HTML/JS/Wasm preview (zero server required)
+bunx openpeach build <dir> [--out ./dist-openpeach] [--base-url ./] [--preview-id <id>] [--device iphone-17-pro]
+
+# Serve a static export locally (zero-cost) or upload to S3 / Cloudflare R2 via native SigV4
+bunx openpeach share <dir-or-dist> --serve [--port 4173]
+bunx openpeach share <dir-or-dist> --s3 s3://<bucket>/<prefix> [--endpoint <url>] [--public-url <url>]
 
 # Start the HTTP + WebSocket scene streaming hub for a built-in target
-openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+bunx openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
 
 # Compile a SwiftUI project into a stripped browser-ready .wasm binary
-openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]
+bunx openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]
 
 # Run deterministic headless QA replay
-openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]
+bunx openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]
 
 # Record and replay zero-pixel .oprec sessions with Go-Live Resume
-openpeach record [--out /tmp/session.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]
-openpeach replay /tmp/session.oprec
+bunx openpeach record [--out /tmp/session.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+bunx openpeach replay /tmp/session.oprec
 
 # Print the rendered accessibility tree as JSON
-openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+bunx openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
 ```
+
+## 2-Tier GitHub Actions CI (`.github/workflows/ci.yml`)
+
+- **Tier 1 (`ubuntu-latest`, every PR & push to `main`)**: Runs Bun-only (`oven-sh/setup-bun@v2`) unit & integration suites across `core`, `react-native`, `web`, `cli`, and `qa`, builds & smoke-tests the `bunx openpeach` tarball (`bun run build:cli` + `bun pm pack`), verifies `openpeach build` static export, and posts a fork-safe sticky PR summary via `packages/qa/src/pr-comment.ts` (falling back to `$GITHUB_STEP_SUMMARY` on read-only fork tokens, with zero paid secrets required).
+- **Tier 2 (`macos-15`, nightly `schedule`, `workflow_dispatch`, `run-macos-parity` PR label, or `main` push)**: Runs `bun run test:swift` and the full 16-app unmodified external parity matrix (`packages/qa/test/c4-sixteen-app-benchmark.test.ts`) enforcing `< 1.0%` RGBA pixel diff and 0-line git diff, uploads visual diff artifacts on failure, and posts sticky PR diff comments.
 
 Additional workspace scripts in `package.json`:
 
