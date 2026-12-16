@@ -137,20 +137,36 @@ function registerCommunityStubFallback(
             console.warn(diagnostic.message, diagnostic);
           }
         }
+        function makeStubProxy(pathParts) {
+          const fn = (...callArgs) => {
+            g.__openpeachCommunityCalls = g.__openpeachCommunityCalls || [];
+            g.__openpeachCommunityCalls.push({
+              module: modName,
+              method: pathParts.join('.') || 'default',
+              args: callArgs,
+            });
+            return undefined;
+          };
+          return new Proxy(fn, {
+            get(_t, prop) {
+              if (prop === '__esModule') return true;
+              if (prop === 'default') return rootStub;
+              if (prop === 'then' || typeof prop === 'symbol') return undefined;
+              if (prop === 'toString' || prop === 'valueOf') return () => pathParts.join('.');
+              return makeStubProxy([...pathParts, String(prop)]);
+            },
+          });
+        }
+        const rootStub = makeStubProxy([]);
         const stubProto = new Proxy({}, {
           get(_t, prop) {
             if (prop === '__esModule') return true;
-            if (prop === 'default') return stub;
+            if (prop === 'default') return rootStub;
             if (prop === 'then' || typeof prop === 'symbol') return undefined;
-            return (...callArgs) => {
-              g.__openpeachCommunityCalls = g.__openpeachCommunityCalls || [];
-              g.__openpeachCommunityCalls.push({ module: modName, method: String(prop), args: callArgs });
-              return undefined;
-            };
-          }
+            return makeStubProxy([String(prop)]);
+          },
         });
-        const stub = Object.create(stubProto);
-        module.exports = stub;
+        module.exports = Object.create(stubProto);
       `,
       loader: 'js',
     };

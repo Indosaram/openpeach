@@ -179,6 +179,8 @@ export interface ProjectResolverPluginOptions {
   assetMode?: StaticAssetMode;
   /** Target platform for platform-specific extensions (`.ios.tsx`, etc.). Defaults to `'ios'`. */
   platform?: 'ios' | 'android' | 'web';
+  /** Optional external overlay directories (e.g. `.cache/openpeach-ext-deps/<appId>`) for pure-JS `node_modules` resolution without mutating `external-apps/`. */
+  extraNodeModulesDirs?: string[];
 }
 
 export interface BundleResolvedProjectOptions
@@ -1189,8 +1191,25 @@ export function resolveReactNativeProject(
   let routerManifest: ExpoRouterManifest | undefined;
   let registryEntryPath: string | undefined;
 
+  const indexJsImportsExpoRouter = (() => {
+    for (const rel of ['index.js', 'index.ts', 'index.tsx']) {
+      const abs = path.join(resolvedDir, rel);
+      if (isFile(abs)) {
+        try {
+          const src = fs.readFileSync(abs, 'utf8');
+          if (/['"]expo-router\/entry['"]/.test(src)) return true;
+        } catch {
+          // ignore unreadable index file
+        }
+      }
+    }
+    return false;
+  })();
+
   const isExpoRouterMain =
-    packageMain === 'expo-router/entry' || Boolean(packageMain?.startsWith('expo-router/'));
+    packageMain === 'expo-router/entry' ||
+    Boolean(packageMain?.startsWith('expo-router/')) ||
+    indexJsImportsExpoRouter;
   const isExpoAppEntryMain =
     packageMain === 'node_modules/expo/AppEntry.js' ||
     packageMain === 'expo/AppEntry' ||
@@ -1408,6 +1427,9 @@ const VECTOR_ICON_SVG_PATHS = {
   add: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
   close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
   refresh: 'M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z',
+  left: 'M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z',
+  right: 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
+  arrowright: 'M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z',
 };
 
 function createIconComponent(family) {
@@ -1421,6 +1443,7 @@ function createIconComponent(family) {
     return React.createElement(View, {
       testID: props.testID ?? ('vector-icon-' + family.toLowerCase() + '-' + name),
       accessibilityLabel: props.accessibilityLabel ?? (family + ':' + name),
+      onPress: props.onPress,
       svgPath,
       style: {
         width: size,
@@ -1497,6 +1520,24 @@ export function createProjectResolverPlugin(
         namespace: 'openpeach-project-adapter',
       }));
 
+      // 1b. react-dom shim for pure-JS React libraries (e.g. @tanstack/react-query unstable_batchedUpdates)
+      build.onResolve({ filter: /^react-dom$/ }, () => ({
+        path: 'react-dom',
+        namespace: 'openpeach-project-adapter',
+      }));
+
+      // 1c. react-native-paper Material Design adapter
+      build.onResolve({ filter: /^react-native-paper(\/.*)?$/ }, () => ({
+        path: 'react-native-paper',
+        namespace: 'openpeach-project-adapter',
+      }));
+
+      // 1d. fetch-backed axios adapter (routes all HTTP calls through globalThis.fetch for NetworkReplayTape determinism)
+      build.onResolve({ filter: /^axios$/ }, () => ({
+        path: 'axios',
+        namespace: 'openpeach-project-adapter',
+      }));
+
       // 2. @expo/vector-icons and subpaths (e.g. @expo/vector-icons/Ionicons)
       build.onResolve({ filter: /^@expo\/vector-icons(\/.*)?$/ }, (args) => ({
         path: args.path,
@@ -1509,7 +1550,7 @@ export function createProjectResolverPlugin(
       build.onResolve(
         {
           filter:
-            /^(react-native-safe-area-context|expo|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|elements)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar)$/,
+            /^(react-native-safe-area-context|expo|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|stack|elements|core)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar)$/,
         },
         (args) => {
           if (hasImplementedBridge(args.path)) {
@@ -1539,6 +1580,209 @@ export function createProjectResolverPlugin(
 
       // 5. Adapter module loaders
       build.onLoad({ filter: /.*/, namespace: 'openpeach-project-adapter' }, (args) => {
+        if (args.path === 'axios') {
+          return {
+            contents: `
+              function joinUrl(baseURL, url) {
+                if (!url) return baseURL || '';
+                if (/^https?:\\/\\//i.test(url)) return url;
+                if (!baseURL) return url;
+                return baseURL.replace(/\\/+$/, '') + '/' + url.replace(/^\\/+/, '');
+              }
+              async function dispatchFetch(defaults, method, url, data, config = {}) {
+                const fullUrl = joinUrl(config.baseURL ?? defaults.baseURL, url);
+                const headers = Object.assign({}, defaults.headers?.common, defaults.headers, config.headers);
+                const init = { method: method.toUpperCase(), headers };
+                if (data !== undefined && method.toUpperCase() !== 'GET' && method.toUpperCase() !== 'HEAD') {
+                  init.body = typeof data === 'string' ? data : JSON.stringify(data);
+                  if (!headers['Content-Type'] && !headers['content-type']) {
+                    headers['Content-Type'] = 'application/json';
+                  }
+                }
+                const resp = await globalThis.fetch(fullUrl, init);
+                const text = await resp.text();
+                let parsed = text;
+                try { parsed = JSON.parse(text); } catch {}
+                if (!resp.ok) {
+                  const err = new Error('Request failed with status code ' + resp.status);
+                  err.response = { status: resp.status, statusText: resp.statusText, data: parsed, headers: {} };
+                  throw err;
+                }
+                return { status: resp.status, statusText: resp.statusText, data: parsed, headers: {}, config };
+              }
+              function createInstance(defaults = {}) {
+                const inst = (config) => dispatchFetch(defaults, config.method || 'GET', config.url || '', config.data, config);
+                inst.defaults = defaults;
+                inst.interceptors = {
+                  request: { use: () => 0, eject: () => {} },
+                  response: { use: () => 0, eject: () => {} },
+                };
+                inst.get = (url, cfg) => dispatchFetch(defaults, 'GET', url, undefined, cfg);
+                inst.delete = (url, cfg) => dispatchFetch(defaults, 'DELETE', url, undefined, cfg);
+                inst.head = (url, cfg) => dispatchFetch(defaults, 'HEAD', url, undefined, cfg);
+                inst.post = (url, data, cfg) => dispatchFetch(defaults, 'POST', url, data, cfg);
+                inst.put = (url, data, cfg) => dispatchFetch(defaults, 'PUT', url, data, cfg);
+                inst.patch = (url, data, cfg) => dispatchFetch(defaults, 'PATCH', url, data, cfg);
+                inst.request = (cfg) => dispatchFetch(defaults, cfg?.method || 'GET', cfg?.url || '', cfg?.data, cfg);
+                inst.create = (nextDefaults = {}) => createInstance(Object.assign({}, defaults, nextDefaults));
+                inst.CancelToken = {
+                  source: () => ({ token: {}, cancel: () => {} }),
+                };
+                inst.isCancel = () => false;
+                return inst;
+              }
+              const axios = createInstance({});
+              export const CancelToken = axios.CancelToken;
+              export const isCancel = axios.isCancel;
+              export const create = axios.create;
+              export default axios;
+            `,
+            loader: 'js',
+          };
+        }
+        if (args.path === 'react-dom') {
+          return {
+            contents: `
+              export const unstable_batchedUpdates = (fn) => fn();
+              export const flushSync = (fn) => fn();
+              export const createPortal = (children) => children;
+              export default { unstable_batchedUpdates, flushSync, createPortal };
+            `,
+            loader: 'js',
+          };
+        }
+        if (args.path === 'react-native-paper') {
+          return {
+            contents: `
+              import React from 'react';
+              import { View, Text as RNText, Pressable, Image } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+              export const DefaultTheme = {
+                dark: false,
+                colors: {
+                  primary: '#6200ee',
+                  background: '#f6f6f6',
+                  surface: '#ffffff',
+                  accent: '#03dac4',
+                  text: '#000000',
+                  onSurface: '#000000',
+                  disabled: '#9e9e9e',
+                  placeholder: '#757575',
+                  backdrop: 'rgba(0,0,0,0.5)',
+                  notification: '#f50057',
+                },
+              };
+              export const DarkTheme = {
+                dark: true,
+                colors: {
+                  primary: '#bb86fc',
+                  background: '#121212',
+                  surface: '#1e1e1e',
+                  accent: '#03dac6',
+                  text: '#ffffff',
+                  onSurface: '#ffffff',
+                  disabled: '#757575',
+                  placeholder: '#9e9e9e',
+                  backdrop: 'rgba(0,0,0,0.5)',
+                  notification: '#ff80ab',
+                },
+              };
+              export const MD3LightTheme = DefaultTheme;
+              export const MD3DarkTheme = DarkTheme;
+              export const Provider = ({ children }) => React.createElement(View, { style: { flex: 1 } }, children);
+              export const PaperProvider = Provider;
+              export const Text = ({ children, style, ...rest }) => React.createElement(RNText, { style, ...rest }, children);
+              export const Paragraph = ({ children, style, ...rest }) => React.createElement(RNText, { style: [{ fontSize: 14, color: '#333333' }, style], ...rest }, children);
+              export const Title = ({ children, style, ...rest }) => React.createElement(RNText, { style: [{ fontSize: 20, fontWeight: 'bold' }, style], ...rest }, children);
+              export const Button = ({ children, onPress, style, labelStyle, mode, testID, ...rest }) =>
+                React.createElement(
+                  Pressable,
+                  {
+                    onPress,
+                    testID,
+                    accessibilityLabel: typeof children === 'string' ? children : rest.accessibilityLabel,
+                    style: [
+                      {
+                        paddingVertical: 10,
+                        paddingHorizontal: 18,
+                        borderRadius: 6,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        marginVertical: 6,
+                        backgroundColor: mode === 'contained' ? '#6200ee' : mode === 'outlined' ? '#ffffff' : 'transparent',
+                        borderWidth: mode === 'outlined' ? 1 : 0,
+                        borderColor: '#6200ee',
+                      },
+                      style,
+                    ],
+                  },
+                  React.createElement(
+                    RNText,
+                    { style: [{ color: mode === 'contained' ? '#ffffff' : '#6200ee', fontSize: 15, fontWeight: '600' }, labelStyle] },
+                    children
+                  )
+                );
+              export const Switch = ({ value, onValueChange, style }) =>
+                React.createElement(
+                  Pressable,
+                  {
+                    onPress: () => onValueChange && onValueChange(!value),
+                    style: [{ width: 44, height: 24, borderRadius: 12, backgroundColor: value ? '#6200ee' : '#cccccc', padding: 2 }, style],
+                  },
+                  React.createElement(View, { style: { width: 20, height: 20, borderRadius: 10, backgroundColor: '#ffffff' } })
+                );
+              export const Appbar = {
+                Header: ({ children, style }) =>
+                  React.createElement(
+                    View,
+                    { style: [{ height: 56, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, backgroundColor: '#6200ee' }, style] },
+                    children
+                  ),
+                Content: ({ title, subtitle }) =>
+                  React.createElement(
+                    View,
+                    { style: { flex: 1 } },
+                    title ? React.createElement(RNText, { style: { color: '#ffffff', fontSize: 18, fontWeight: '700' } }, title) : null,
+                    subtitle ? React.createElement(RNText, { style: { color: '#e0e0e0', fontSize: 12 } }, subtitle) : null
+                  ),
+                Action: ({ icon, onPress }) =>
+                  React.createElement(
+                    Pressable,
+                    { onPress, accessibilityLabel: icon || 'action', style: { padding: 8 } },
+                    React.createElement(RNText, { style: { color: '#ffffff', fontSize: 14, fontWeight: '600' } }, icon || '•')
+                  ),
+                BackAction: ({ onPress }) =>
+                  React.createElement(
+                    Pressable,
+                    { onPress, accessibilityLabel: 'Back', style: { padding: 8 } },
+                    React.createElement(RNText, { style: { color: '#ffffff', fontSize: 16 } }, '←')
+                  ),
+              };
+              export const Card = Object.assign(
+                ({ children, style }) =>
+                  React.createElement(
+                    View,
+                    { style: [{ backgroundColor: '#ffffff', borderRadius: 10, padding: 12, marginVertical: 6, marginHorizontal: 12, borderWidth: 1, borderColor: '#e5e5ea' }, style] },
+                    children
+                  ),
+                {
+                  Cover: ({ source, style }) =>
+                    React.createElement(Image, { source, style: [{ width: '100%', height: 140, borderRadius: 8, marginBottom: 8 }, style] }),
+                  Title: ({ title, subtitle }) =>
+                    React.createElement(
+                      View,
+                      { style: { marginBottom: 4 } },
+                      title ? React.createElement(RNText, { style: { fontSize: 17, fontWeight: '700', color: '#111111' } }, title) : null,
+                      subtitle ? React.createElement(RNText, { style: { fontSize: 13, color: '#666666' } }, subtitle) : null
+                    ),
+                  Content: ({ children, style }) => React.createElement(View, { style }, children),
+                }
+              );
+              export const useTheme = () => DefaultTheme;
+              export default { Provider, PaperProvider, Text, Paragraph, Title, Button, Switch, Appbar, Card, DefaultTheme, DarkTheme, MD3LightTheme, MD3DarkTheme, useTheme };
+            `,
+            loader: 'js',
+          };
+        }
         if (args.path === 'expo-status-bar') {
           return {
             contents: `
@@ -1889,6 +2133,7 @@ export function createProjectResolverPlugin(
               loader: 'js',
             };
 
+          case '@react-navigation/core':
           case '@react-navigation/native':
             return {
               contents: `
@@ -1938,6 +2183,7 @@ export function createProjectResolverPlugin(
               loader: 'js',
             };
 
+          case '@react-navigation/stack':
           case '@react-navigation/native-stack':
             return {
               contents: `
@@ -1954,9 +2200,30 @@ export function createProjectResolverPlugin(
                     if (!Target) return null;
                     return React.createElement(View, { style: { flex: 1 } }, React.createElement(Target, props));
                   }
-                  return { config, Component: NativeStackComponent };
+                  function Screen() { return null; }
+                  function Navigator(props = {}) {
+                    const childList = React.Children.toArray(props.children).filter(Boolean);
+                    const initialName = props.initialRouteName;
+                    const activeChild =
+                      (initialName ? childList.find((c) => c?.props?.name === initialName) : null) ??
+                      childList[0];
+                    if (!activeChild || !activeChild.props) return null;
+                    const Comp = activeChild.props.component;
+                    const navProp = { navigate() {}, goBack() {}, push() {}, replace() {}, setOptions() {} };
+                    const routeProp = { name: activeChild.props.name || 'Screen', params: activeChild.props.initialParams || {} };
+                    if (typeof Comp === 'function') {
+                      return React.createElement(
+                        View,
+                        { style: { flex: 1 } },
+                        React.createElement(Comp, { navigation: navProp, route: routeProp })
+                      );
+                    }
+                    return React.createElement(View, { style: { flex: 1 } }, activeChild.props.children ?? null);
+                  }
+                  return { config, Component: NativeStackComponent, Navigator, Screen };
                 }
-                export default { createNativeStackNavigator };
+                export const createStackNavigator = createNativeStackNavigator;
+                export default { createNativeStackNavigator, createStackNavigator };
               `,
               loader: 'js',
             };
@@ -2166,7 +2433,13 @@ export function createProjectResolverPlugin(
         };
       });
 
-      // 8. Local project `node_modules` pure-JS package resolution
+      // 8. Local project `node_modules` pure-JS package resolution (plus optional external overlay dirs)
+      const extraSearchDirs = (options.extraNodeModulesDirs ?? []).map((d) => {
+        const resolvedOverlay = path.resolve(d);
+        return path.basename(resolvedOverlay) === 'node_modules'
+          ? path.dirname(resolvedOverlay)
+          : resolvedOverlay;
+      });
       build.onResolve({ filter: /^[^./]/ }, (args) => {
         const parsed = parsePackageSpecifier(args.path);
         if (
@@ -2180,6 +2453,12 @@ export function createProjectResolverPlugin(
         const localPkg = resolveLocalNodeModule(resolved.projectDir, args.path, platform);
         if (localPkg) {
           return { path: localPkg.entryPath };
+        }
+        for (const overlayDir of extraSearchDirs) {
+          const overlayPkg = resolveLocalNodeModule(overlayDir, args.path, platform);
+          if (overlayPkg) {
+            return { path: overlayPkg.entryPath };
+          }
         }
         return undefined;
       });

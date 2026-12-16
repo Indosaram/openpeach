@@ -1,0 +1,469 @@
+import { describe, expect, test } from 'bun:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  computeLayout,
+  installSkiaTextMeasurer,
+  renderSceneWithSkia,
+  type SceneNodeInput,
+} from '../../core/src/index.ts';
+import { buildIOSStatusBar } from '../../core/src/ios-chrome.ts';
+import {
+  applyReactNativeFlexLayout,
+  runReactNativeApp,
+} from '../../react-native/src/rn-runner.ts';
+import { resetStorageBridges } from '../../react-native/src/bridges/storage.ts';
+import { installDepsWithoutDirtyTree } from '../../../benchmarks/setup-external-apps.ts';
+import {
+  auditExternalAppGitClean,
+  loadBenchmarkManifest,
+  resolveBaselinePngPath,
+  resolveExternalAppsRoot,
+  type ManifestAppV2,
+} from '../src/manifest.ts';
+import { NetworkReplayTape } from '../src/network-replay.ts';
+import { gradeAgainstSimulator } from '../src/simctl-oracle.ts';
+
+// Match iOS Simulator San Francisco font baselines when running on macOS
+if (process.platform === 'darwin' && process.env.OPENPEACH_USE_SYSTEM_FONTS === undefined) {
+  process.env.OPENPEACH_USE_SYSTEM_FONTS = '1';
+}
+
+const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
+const EXTERNAL_APPS_ROOT = resolveExternalAppsRoot(REPO_ROOT);
+const MANIFEST_PATH = path.join(REPO_ROOT, 'benchmarks/external-apps-manifest.json');
+const OVERLAY_ROOT = path.join(REPO_ROOT, '.cache/openpeach-ext-deps');
+const BENCH_RENDERS_DIR = path.join(
+  EXTERNAL_APPS_ROOT,
+  '.omo/evidence/openpeach-1-0-ecosystem/bench-renders'
+);
+
+function dumpSceneText(node: any, out: string[] = []): string[] {
+  if (!node) return out;
+  if (typeof node.text === 'string' && node.text.length > 0) {
+    out.push(node.text);
+  }
+  for (const child of node.children ?? []) {
+    dumpSceneText(child, out);
+  }
+  return out;
+}
+
+function findSceneNode(node: any, predicate: (n: any) => boolean): any {
+  if (!node) return null;
+  if (predicate(node)) return node;
+  for (const child of node.children ?? []) {
+    const found = findSceneNode(child, predicate);
+    if (found) return found;
+  }
+  return null;
+}
+
+function countVectorDrawNodes(node: any): number {
+  if (!node) return 0;
+  let count = node.props?.vectorDrawList ? 1 : 0;
+  for (const child of node.children ?? []) {
+    count += countVectorDrawNodes(child);
+  }
+  return count;
+}
+
+async function renderSceneTreeAtViewport(
+  sceneTree: any,
+  logicalWidth: number,
+  logicalHeight: number,
+  scale: number,
+  outputPngPath: string,
+  backgroundColor = '#FFFFFF'
+) {
+  const rootBg =
+    (typeof sceneTree?.style?.backgroundColor === 'string' && sceneTree.style.backgroundColor) ||
+    backgroundColor;
+  const hex = rootBg.trim().replace(/^#/, '');
+  const isDarkBg =
+    hex.length === 6 &&
+    0.299 * parseInt(hex.slice(0, 2), 16) +
+      0.587 * parseInt(hex.slice(2, 4), 16) +
+      0.114 * parseInt(hex.slice(4, 6), 16) <
+      110;
+
+  const restoreMeasurer = await installSkiaTextMeasurer();
+  let screenLayout;
+  try {
+    const viewport = { x: 0, y: 0, width: logicalWidth, height: logicalHeight };
+    const laidOutApp = applyReactNativeFlexLayout(
+      computeLayout(sceneTree as unknown as SceneNodeInput, viewport),
+      viewport
+    );
+    const statusBar = computeLayout(
+      buildIOSStatusBar({
+        width: logicalWidth,
+        style: isDarkBg ? 'light' : 'dark',
+        boltCutoutColor: isDarkBg ? rootBg : undefined,
+      }),
+      { x: 0, y: 0, width: logicalWidth, height: 54 }
+    );
+    screenLayout = {
+      type: 'View',
+      testID: 'openpeach-rn-screen',
+      style: { backgroundColor },
+      modelRect: { ...viewport },
+      presentationRect: { ...viewport },
+      presentationTransform: { translateX: 0, translateY: 0, scale: 1, opacity: 1 },
+      children: [laidOutApp, statusBar],
+    };
+  } finally {
+    restoreMeasurer();
+  }
+
+  const rendered = await renderSceneWithSkia(screenLayout, {
+    width: logicalWidth,
+    height: logicalHeight,
+    scale,
+    backgroundColor,
+  });
+  fs.mkdirSync(path.dirname(outputPngPath), { recursive: true });
+  await Bun.write(outputPngPath, rendered.png);
+  return rendered;
+}
+
+async function withFrozenDate<T>(isoTimestamp: string, fn: () => Promise<T>): Promise<T> {
+  const RealDate = globalThis.Date;
+  const fixedMs = new RealDate(isoTimestamp).getTime();
+  class FrozenDate extends RealDate {
+    constructor(...args: any[]) {
+      if (args.length === 0) {
+        super(fixedMs);
+      } else {
+        super(...(args as [any]));
+      }
+    }
+    static override now(): number {
+      return fixedMs;
+    }
+  }
+  (globalThis as any).Date = FrozenDate;
+  try {
+    return await fn();
+  } finally {
+    (globalThis as any).Date = RealDate;
+  }
+}
+
+function ensureOverlayIfNeeded(app: ManifestAppV2, absAppDir: string): string[] {
+  if (app.id !== 'rn-query-boilerplate') return [];
+  const overlayDir = path.join(OVERLAY_ROOT, app.id);
+  const zustandMarker = path.join(overlayDir, 'node_modules', 'zustand');
+  const queryMarker = path.join(overlayDir, 'node_modules', '@tanstack', 'react-query');
+  if (!fs.existsSync(zustandMarker) || !fs.existsSync(queryMarker)) {
+    installDepsWithoutDirtyTree(app, absAppDir, OVERLAY_ROOT);
+  }
+  return [overlayDir];
+}
+
+describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Complex)', () => {
+  const manifest = loadBenchmarkManifest(MANIFEST_PATH);
+  const rnExpoApps = manifest.apps.filter(
+    (a) => a.platform === 'rn' || a.platform === 'expo'
+  );
+  const complexRnExpoApps = rnExpoApps.filter((a) => a.tier === 'complex');
+
+  test('rn/expo manifest v2 lists 5 core + 3 complex unmodified RN/Expo apps with committed baselines and replay fixtures', () => {
+    expect(manifest.schemaVersion).toBe(2);
+    expect(rnExpoApps.length).toBe(8);
+    expect(complexRnExpoApps.length).toBe(3);
+
+    const complexIds = complexRnExpoApps.map((a) => a.id).sort();
+    expect(complexIds).toEqual([
+      'expo-stepcounter',
+      'expo-tab-router',
+      'rn-query-boilerplate',
+    ]);
+
+    for (const app of rnExpoApps) {
+      expect(app.baselineDir.startsWith('benchmarks/baselines/')).toBe(true);
+      const initialBaseline = resolveBaselinePngPath(REPO_ROOT, app);
+      expect(fs.existsSync(initialBaseline)).toBe(true);
+      expect(fs.statSync(initialBaseline).size).toBeGreaterThan(1024);
+
+      if (app.networkReplayFixture) {
+        const fixtureAbs = path.join(REPO_ROOT, app.networkReplayFixture);
+        expect(fs.existsSync(fixtureAbs)).toBe(true);
+        const tape = NetworkReplayTape.loadFromFile(fixtureAbs);
+        expect(tape.getStats().recordedCount).toBeGreaterThan(0);
+      }
+
+      for (const step of app.interactionSteps ?? []) {
+        if (step.captureBaseline) {
+          const stepBaseline = resolveBaselinePngPath(REPO_ROOT, app, step.captureBaseline);
+          expect(fs.existsSync(stepBaseline)).toBe(true);
+          expect(fs.statSync(stepBaseline).size).toBeGreaterThan(1024);
+        }
+      }
+    }
+  });
+
+  test('rn/expo external-apps git checkouts have 0 modified/untracked files and 0-line git diff', () => {
+    const uniqueRepos = new Set(rnExpoApps.map((a) => a.repoDir));
+    expect(uniqueRepos.size).toBeGreaterThanOrEqual(6);
+
+    for (const repoDir of uniqueRepos) {
+      const repoPath = path.join(EXTERNAL_APPS_ROOT, repoDir);
+      expect(fs.existsSync(repoPath)).toBe(true);
+      const audit = auditExternalAppGitClean(repoPath);
+      expect(audit.clean).toBe(true);
+      expect(audit.statusLines).toEqual([]);
+      expect(audit.diffLines).toBe(0);
+    }
+  });
+
+  test(
+    'rn/expo renders all 8 unmodified RN/Expo apps (5 core + 3 complex) and multi-screen transitions at 1206x2622 @3x with < 1.0% RGBA diff',
+    async () => {
+      fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
+      const logicalWidth = manifest.simulator.width / manifest.simulator.scale;
+      const logicalHeight = manifest.simulator.height / manifest.simulator.scale;
+      const scale = manifest.simulator.scale;
+
+      for (const app of rnExpoApps) {
+        const absAppDir = fs.realpathSync(path.join(EXTERNAL_APPS_ROOT, app.appDir));
+        const absBaselinePng = resolveBaselinePngPath(REPO_ROOT, app);
+        const openpeachPngPath = path.join(BENCH_RENDERS_DIR, `${app.id}-openpeach.png`);
+        const diffPngPath = path.join(BENCH_RENDERS_DIR, `${app.id}-diff.png`);
+        const extraNodeModulesDirs = ensureOverlayIfNeeded(app, absAppDir);
+
+        let restoreFetch: (() => void) | null = null;
+        let tape: NetworkReplayTape | null = null;
+        if (app.id === 'rn-query-boilerplate') {
+          resetStorageBridges({ mode: 'memory' });
+        }
+        if (app.networkReplayFixture) {
+          tape = NetworkReplayTape.loadFromFile(
+            path.join(REPO_ROOT, app.networkReplayFixture)
+          );
+          restoreFetch = tape.installGlobalFetch({ strict: true });
+        }
+
+        const runOne = async () => {
+          const res = await runReactNativeApp({
+            projectDir: absAppDir,
+            extraNodeModulesDirs,
+            width: logicalWidth,
+            height: logicalHeight,
+            scale,
+            outputPngPath: openpeachPngPath,
+            simulatorBaselinePngPath: absBaselinePng,
+            diffHeatmapOutPath: diffPngPath,
+            threshold: 12,
+            maxDiffPercent: 1.0,
+          });
+
+          try {
+            expect(res.render.width).toBe(1206);
+            expect(res.render.height).toBe(2622);
+            expect(res.gradeReport).toBeDefined();
+            expect(res.gradeReport!.passed).toBe(true);
+            expect(res.gradeReport!.diffPercent).toBeLessThan(1.0);
+
+            // Complex app multi-screen / state / SVG+Reanimated interaction verification
+            if (app.id === 'expo-tab-router') {
+              const routeChecks: Array<{ relEntry: string; baseline: string; expectedText: string }> = [
+                { relEntry: 'app/(tabs)/home.tsx', baseline: 'home.png', expectedText: 'Home' },
+                { relEntry: 'app/(tabs)/account.tsx', baseline: 'account.png', expectedText: 'Account' },
+              ];
+              for (const check of routeChecks) {
+                const stepOut = path.join(BENCH_RENDERS_DIR, `${app.id}-${check.baseline}`);
+                const stepDiff = path.join(BENCH_RENDERS_DIR, `${app.id}-${check.baseline}-diff.png`);
+                const stepBaseline = resolveBaselinePngPath(REPO_ROOT, app, check.baseline);
+                const stepRes = await runReactNativeApp({
+                  projectDir: absAppDir,
+                  entryPath: path.join(absAppDir, check.relEntry),
+                  width: logicalWidth,
+                  height: logicalHeight,
+                  scale,
+                  outputPngPath: stepOut,
+                  simulatorBaselinePngPath: stepBaseline,
+                  diffHeatmapOutPath: stepDiff,
+                  threshold: 12,
+                  maxDiffPercent: 1.0,
+                });
+                try {
+                  expect(dumpSceneText(stepRes.sceneTree)).toContain(check.expectedText);
+                  expect(stepRes.gradeReport!.passed).toBe(true);
+                  expect(stepRes.gradeReport!.diffPercent).toBeLessThan(1.0);
+                } finally {
+                  stepRes.root.unmount();
+                }
+              }
+            } else if (app.id === 'rn-query-boilerplate') {
+              const initialTexts = dumpSceneText(res.sceneTree);
+              expect(initialTexts).toContain('Login');
+
+              await Bun.sleep(50);
+              const currentTree = res.root.getSceneTree();
+              const loginBtn = findSceneNode(
+                currentTree,
+                (n) => typeof n.onPress === 'function' && n.accessibilityLabel === 'Login'
+              );
+              expect(loginBtn).not.toBeNull();
+              loginBtn.onPress();
+              await Bun.sleep(250);
+
+              const postTree = res.root.getSceneTree();
+              const postTexts = dumpSceneText(postTree);
+              expect(postTexts).toContain('Rick and Morty');
+              expect(postTexts).toContain('Rick Sanchez');
+              expect(postTexts).toContain('Morty Smith');
+              expect(tape).not.toBeNull();
+              expect(tape!.getStats().hits).toBeGreaterThanOrEqual(1);
+              expect(tape!.getStats().misses).toBe(0);
+
+              const stepOut = path.join(BENCH_RENDERS_DIR, `${app.id}-characters.png`);
+              const stepDiff = path.join(BENCH_RENDERS_DIR, `${app.id}-characters-diff.png`);
+              const stepBaseline = resolveBaselinePngPath(REPO_ROOT, app, 'characters.png');
+              const postRender = await renderSceneTreeAtViewport(
+                postTree,
+                logicalWidth,
+                logicalHeight,
+                scale,
+                stepOut
+              );
+              const postGrade = await gradeAgainstSimulator({
+                screenName: `${app.id}-characters`,
+                expectedPngPath: stepBaseline,
+                actualRgba: postRender.rgba,
+                actualPngPath: stepOut,
+                width: postRender.width,
+                height: postRender.height,
+                diffHeatmapOutPath: stepDiff,
+                threshold: 12,
+                maxDiffPercent: 1.0,
+              });
+              expect(postGrade.passed).toBe(true);
+              expect(postGrade.diffPercent).toBeLessThan(1.0);
+            } else if (app.id === 'expo-stepcounter') {
+              expect(countVectorDrawNodes(res.sceneTree)).toBeGreaterThanOrEqual(1);
+              expect(dumpSceneText(res.sceneTree)).toContain('Thu Jan 15 2026');
+
+              const leftBtn = findSceneNode(
+                res.sceneTree,
+                (n) =>
+                  typeof n.onPress === 'function' &&
+                  String(n.accessibilityLabel ?? '').endsWith(':left')
+              );
+              expect(leftBtn).not.toBeNull();
+              leftBtn.onPress();
+              await Bun.sleep(50);
+
+              const postTree = res.root.getSceneTree();
+              expect(dumpSceneText(postTree)).toContain('Wed Jan 14 2026');
+              expect(countVectorDrawNodes(postTree)).toBeGreaterThanOrEqual(1);
+
+              const stepOut = path.join(BENCH_RENDERS_DIR, `${app.id}-prev-day.png`);
+              const stepDiff = path.join(BENCH_RENDERS_DIR, `${app.id}-prev-day-diff.png`);
+              const stepBaseline = resolveBaselinePngPath(REPO_ROOT, app, 'prev-day.png');
+              const postRender = await renderSceneTreeAtViewport(
+                postTree,
+                logicalWidth,
+                logicalHeight,
+                scale,
+                stepOut
+              );
+              const postGrade = await gradeAgainstSimulator({
+                screenName: `${app.id}-prev-day`,
+                expectedPngPath: stepBaseline,
+                actualRgba: postRender.rgba,
+                actualPngPath: stepOut,
+                width: postRender.width,
+                height: postRender.height,
+                diffHeatmapOutPath: stepDiff,
+                threshold: 12,
+                maxDiffPercent: 1.0,
+              });
+              expect(postGrade.passed).toBe(true);
+              expect(postGrade.diffPercent).toBeLessThan(1.0);
+            }
+          } finally {
+            res.root.unmount();
+          }
+        };
+
+        try {
+          if (app.id === 'expo-stepcounter') {
+            await withFrozenDate('2026-01-15T12:00:00.000Z', runOne);
+          } else {
+            await runOne();
+          }
+        } finally {
+          restoreFetch?.();
+        }
+      }
+
+      // Re-verify zero dirty tree across every RN/Expo external repo after rendering
+      for (const repoDir of new Set(rnExpoApps.map((a) => a.repoDir))) {
+        const audit = auditExternalAppGitClean(path.join(EXTERNAL_APPS_ROOT, repoDir));
+        expect(audit.clean).toBe(true);
+        expect(audit.statusLines).toEqual([]);
+        expect(audit.diffLines).toBe(0);
+      }
+    },
+    180_000
+  );
+
+  test(
+    'rn/expo benchmark comparator failure path: >2% pixel perturbation fails loudly with exact % diff and writes diff PNG',
+    async () => {
+      fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
+      const targetApp = complexRnExpoApps.find((a) => a.id === 'expo-stepcounter')!;
+      const absAppDir = path.join(EXTERNAL_APPS_ROOT, targetApp.appDir);
+      const absBaselinePng = resolveBaselinePngPath(REPO_ROOT, targetApp);
+      const logicalWidth = manifest.simulator.width / manifest.simulator.scale;
+      const logicalHeight = manifest.simulator.height / manifest.simulator.scale;
+      const diffPngPath = path.join(
+        BENCH_RENDERS_DIR,
+        'synthetic-perturbation-diff.png'
+      );
+
+      await withFrozenDate('2026-01-15T12:00:00.000Z', async () => {
+        const res = await runReactNativeApp({
+          projectDir: absAppDir,
+          width: logicalWidth,
+          height: logicalHeight,
+          scale: manifest.simulator.scale,
+        });
+        try {
+          const perturbedRgba = new Uint8Array(res.render.rgba);
+          const totalPixels = res.render.width * res.render.height;
+          const pixelsToPerturb = Math.floor(totalPixels * 0.05); // 5% > 2%
+          for (let i = 0; i < pixelsToPerturb; i++) {
+            const off = i * 4;
+            perturbedRgba[off] = 255;
+            perturbedRgba[off + 1] = 0;
+            perturbedRgba[off + 2] = 255;
+            perturbedRgba[off + 3] = 255;
+          }
+
+          const grade = await gradeAgainstSimulator({
+            screenName: 'expo-stepcounter-perturbed',
+            expectedPngPath: absBaselinePng,
+            actualRgba: perturbedRgba,
+            width: res.render.width,
+            height: res.render.height,
+            diffHeatmapOutPath: diffPngPath,
+            threshold: 12,
+            maxDiffPercent: 1.0,
+          });
+
+          expect(grade.passed).toBe(false);
+          expect(grade.diffPercent).toBeGreaterThan(2.0);
+          expect(grade.diffPixels).toBeGreaterThanOrEqual(pixelsToPerturb * 0.95);
+          expect(fs.existsSync(diffPngPath)).toBe(true);
+          expect(fs.statSync(diffPngPath).size).toBeGreaterThan(1024);
+        } finally {
+          res.root.unmount();
+        }
+      });
+    },
+    60_000
+  );
+});

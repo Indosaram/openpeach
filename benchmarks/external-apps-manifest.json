@@ -168,6 +168,83 @@
       "baselineDir": "benchmarks/baselines/swiftui-bucketlist",
       "baselinePng": "benchmarks/baselines/swiftui-bucketlist/initial.png",
       "license": "MIT"
+    },
+    {
+      "id": "expo-tab-router",
+      "name": "Expo Router Multi-Screen Tabs & Auth",
+      "tier": "complex",
+      "platform": "expo",
+      "framework": "react-native",
+      "repoUrl": "https://github.com/fredrikburmester/expo-tab-router-exmaple.git",
+      "commitSha": "ca365c9ad7bcd9a6d0bd3a50ff1f31b6e0073102",
+      "repoDir": "external-apps/expo-tab-router-exmaple",
+      "subdir": ".",
+      "appDir": "external-apps/expo-tab-router-exmaple",
+      "entry": "index.js",
+      "baselineDir": "benchmarks/baselines/expo-tab-router",
+      "baselinePng": "benchmarks/baselines/expo-tab-router/initial.png",
+      "interactionSteps": [
+        {
+          "name": "navigate-home-tab",
+          "action": "navigate",
+          "value": "/home",
+          "captureBaseline": "home.png"
+        },
+        {
+          "name": "navigate-account-tab",
+          "action": "navigate",
+          "value": "/account",
+          "captureBaseline": "account.png"
+        }
+      ]
+    },
+    {
+      "id": "rn-query-boilerplate",
+      "name": "React Native Zustand + TanStack Query Characters",
+      "tier": "complex",
+      "platform": "rn",
+      "framework": "react-native",
+      "repoUrl": "https://github.com/victorkvarghese/react-native-query-boilerplate.git",
+      "commitSha": "22f95fa286082a284a2dbd0ecf7433c487b7925d",
+      "repoDir": "external-apps/react-native-query-boilerplate",
+      "subdir": ".",
+      "appDir": "external-apps/react-native-query-boilerplate",
+      "entry": "index.js",
+      "baselineDir": "benchmarks/baselines/rn-query-boilerplate",
+      "baselinePng": "benchmarks/baselines/rn-query-boilerplate/initial.png",
+      "license": "MIT",
+      "networkReplayFixture": "benchmarks/fixtures/rn-query-boilerplate.json",
+      "interactionSteps": [
+        {
+          "name": "login-and-fetch-characters",
+          "action": "tap",
+          "target": "Login",
+          "captureBaseline": "characters.png"
+        }
+      ]
+    },
+    {
+      "id": "expo-stepcounter",
+      "name": "Expo StepCounter (react-native-svg + Reanimated)",
+      "tier": "complex",
+      "platform": "expo",
+      "framework": "react-native",
+      "repoUrl": "https://github.com/nikul6/StepCounter.git",
+      "commitSha": "771da7ef5e910c33da5e1ebc524cb2182bec349a",
+      "repoDir": "external-apps/StepCounter",
+      "subdir": ".",
+      "appDir": "external-apps/StepCounter",
+      "entry": "App.tsx",
+      "baselineDir": "benchmarks/baselines/expo-stepcounter",
+      "baselinePng": "benchmarks/baselines/expo-stepcounter/initial.png",
+      "interactionSteps": [
+        {
+          "name": "previous-day",
+          "action": "tap",
+          "target": "left",
+          "captureBaseline": "prev-day.png"
+        }
+      ]
     }
   ]
 }

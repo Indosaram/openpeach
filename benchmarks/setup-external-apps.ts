@@ -182,7 +182,7 @@ export function installDepsWithoutDirtyTree(
   fs.mkdirSync(overlayDir, { recursive: true });
   fs.copyFileSync(sourcePkgJson, path.join(overlayDir, 'package.json'));
 
-  const proc = Bun.spawnSync(['bun', 'install', '--no-lockfile'], {
+  const proc = Bun.spawnSync(['bun', 'install', '--no-lockfile', '--ignore-scripts'], {
     cwd: overlayDir,
     stdout: 'pipe',
     stderr: 'pipe',

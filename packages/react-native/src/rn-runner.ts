@@ -81,6 +81,8 @@ export interface RunReactNativeAppOptions {
   threshold?: number;
   /** Max allowed pixel diff percentage (exclusive). Defaults to `1.0`. */
   maxDiffPercent?: number;
+  /** Optional external overlay directories for pure-JS `node_modules` resolution without dirtying `external-apps/`. */
+  extraNodeModulesDirs?: string[];
 }
 
 export interface RunReactNativeAppResult {
@@ -433,7 +435,13 @@ export async function runReactNativeApp(
   // 2. Bundle unmodified external RN/Expo app with Metro-compatible Bun bundler
   const bundle = await bundleReactNativeApp({
     entryPath,
-    plugins: resolvedProject ? [createProjectResolverPlugin(resolvedProject)] : undefined,
+    plugins: resolvedProject
+      ? [
+          createProjectResolverPlugin(resolvedProject, {
+            extraNodeModulesDirs: options.extraNodeModulesDirs,
+          }),
+        ]
+      : undefined,
   });
 
   // 3. Mount bundled default export App (functional or class) or registerRootComponent via real React + react-reconciler
