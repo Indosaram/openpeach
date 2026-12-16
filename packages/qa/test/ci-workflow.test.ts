@@ -1,0 +1,161 @@
+import { describe, expect, test } from 'bun:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  assertValidCiWorkflowYaml,
+  CiWorkflowValidationError,
+  validateCiWorkflowYaml,
+} from '../src/ci-workflow-validator.ts';
+
+const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
+const CI_WORKFLOW_PATH = path.join(REPO_ROOT, '.github/workflows/ci.yml');
+
+describe('Todo 25 [C6] — 2-Tier GitHub Actions CI Workflow Guardrails', () => {
+  test('happy path: .github/workflows/ci.yml parses cleanly via Bun.YAML.parse and satisfies all 2-tier Bun-only guardrails', () => {
+    expect(fs.existsSync(CI_WORKFLOW_PATH)).toBe(true);
+    const yamlText = fs.readFileSync(CI_WORKFLOW_PATH, 'utf8');
+
+    // Verify real YAML parsing succeeds via Bun.YAML.parse
+    const parsed = Bun.YAML.parse(yamlText) as Record<string, any>;
+    expect(parsed).toBeDefined();
+    expect(typeof parsed).toBe('object');
+    expect(parsed.on).toBeDefined();
+    expect(parsed.on.pull_request).toBeDefined();
+    expect(parsed.on.push).toBeDefined();
+    expect(parsed.on.schedule).toBeDefined();
+    expect(parsed.on.workflow_dispatch).toBeDefined();
+
+    // Validate full guardrail suite
+    const result = assertValidCiWorkflowYaml(yamlText);
+    expect(result.valid).toBe(true);
+    expect(result.errors).toEqual([]);
+    expect(result.ubuntuJobs.length).toBeGreaterThanOrEqual(1);
+    expect(result.macosJobs.length).toBeGreaterThanOrEqual(1);
+
+    // Explicit structural assertions on Tier 1 and Tier 2 jobs
+    const ubuntuJob = parsed.jobs[result.ubuntuJobs[0]!];
+    const macosJob = parsed.jobs[result.macosJobs[0]!];
+
+    expect(ubuntuJob['runs-on']).toBe('ubuntu-latest');
+    expect(macosJob['runs-on']).toBe('macos-15');
+    expect(macosJob.if).toContain('schedule');
+    expect(macosJob.if).toContain('workflow_dispatch');
+    expect(macosJob.if).toContain('run-macos-parity');
+
+    // Verify oven-sh/setup-bun@v2 on both tiers
+    expect(
+      ubuntuJob.steps.some((s: any) => s.uses === 'oven-sh/setup-bun@v2')
+    ).toBe(true);
+    expect(
+      macosJob.steps.some((s: any) => s.uses === 'oven-sh/setup-bun@v2')
+    ).toBe(true);
+
+    // Verify pull-requests: write permission and pr-comment.ts usage
+    const perms = ubuntuJob.permissions ?? parsed.permissions;
+    expect(perms['pull-requests']).toBe('write');
+    expect(
+      ubuntuJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('packages/qa/src/pr-comment.ts')
+      )
+    ).toBe(true);
+    expect(
+      macosJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('packages/qa/src/pr-comment.ts')
+      )
+    ).toBe(true);
+
+    // Verify static export smoke check on ubuntu-latest
+    expect(
+      ubuntuJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('dist/cli.js build')
+      )
+    ).toBe(true);
+
+    // Verify macos-15 uploads failure diff artifacts
+    expect(
+      macosJob.steps.some(
+        (s: any) => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-artifact@v4')
+      )
+    ).toBe(true);
+  });
+
+  test('failure path: rejects workflow containing npx, npm, or node CLI invocations', () => {
+    const baseYaml = fs.readFileSync(CI_WORKFLOW_PATH, 'utf8');
+
+    const withNpx = baseYaml.replace(
+      'bun run build:cli',
+      'npx openpeach --version'
+    );
+    const npxRes = validateCiWorkflowYaml(withNpx);
+    expect(npxRes.valid).toBe(false);
+    expect(npxRes.errors.some((e) => e.includes('Bun-only') && e.includes('npx'))).toBe(true);
+
+    const withNpm = baseYaml.replace(
+      'bun install --frozen-lockfile',
+      'npm ci'
+    );
+    const npmRes = validateCiWorkflowYaml(withNpm);
+    expect(npmRes.valid).toBe(false);
+    expect(npmRes.errors.some((e) => e.includes('Bun-only') && e.includes('npm'))).toBe(true);
+
+    const withNode = baseYaml.replace(
+      'bun dist/cli.js build',
+      'node dist/cli.js build'
+    );
+    expect(() => assertValidCiWorkflowYaml(withNode)).toThrow(CiWorkflowValidationError);
+  });
+
+  test('failure path: rejects simctl or xcodebuild inside ubuntu-latest job', () => {
+    const baseYaml = fs.readFileSync(CI_WORKFLOW_PATH, 'utf8');
+
+    const withSimctl = baseYaml.replace(
+      'bun run build:cli',
+      'xcrun simctl list devices\n          bun run build:cli'
+    );
+    const simctlRes = validateCiWorkflowYaml(withSimctl);
+    expect(simctlRes.valid).toBe(false);
+    expect(simctlRes.errors.some((e) => e.includes('simctl'))).toBe(true);
+
+    const withXcodebuild = baseYaml.replace(
+      'bun run build:cli',
+      'xcodebuild -version\n          bun run build:cli'
+    );
+    const xcodeRes = validateCiWorkflowYaml(withXcodebuild);
+    expect(xcodeRes.valid).toBe(false);
+    expect(xcodeRes.errors.some((e) => e.includes('xcodebuild'))).toBe(true);
+  });
+
+  test('failure path: rejects workflow missing macos-15 tier, missing oven-sh/setup-bun@v2, or requiring Cloudflare secrets on ubuntu-latest', () => {
+    const baseYaml = fs.readFileSync(CI_WORKFLOW_PATH, 'utf8');
+
+    // Missing macos-15
+    const withoutMacos = baseYaml.replace('runs-on: macos-15', 'runs-on: ubuntu-24.04');
+    const noMacRes = validateCiWorkflowYaml(withoutMacos);
+    expect(noMacRes.valid).toBe(false);
+    expect(noMacRes.errors.some((e) => e.includes('macos-15'))).toBe(true);
+
+    // Missing oven-sh/setup-bun@v2
+    const withoutSetupBun = baseYaml.replace(
+      'uses: oven-sh/setup-bun@v2',
+      'uses: actions/setup-node@v4'
+    );
+    const noBunRes = validateCiWorkflowYaml(withoutSetupBun);
+    expect(noBunRes.valid).toBe(false);
+    expect(noBunRes.errors.some((e) => e.includes('oven-sh/setup-bun@v2'))).toBe(true);
+
+    // Requiring paid Cloudflare secret in Tier 1
+    const withCfSecret = baseYaml.replace(
+      'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}',
+      'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}'
+    );
+    const cfRes = validateCiWorkflowYaml(withCfSecret);
+    expect(cfRes.valid).toBe(false);
+    expect(cfRes.errors.some((e) => e.includes('Cloudflare'))).toBe(true);
+
+    // Malformed YAML syntax
+    const brokenYaml = 'name: broken\njobs:\n  tier1:\n    steps: [unterminated';
+    const syntaxRes = validateCiWorkflowYaml(brokenYaml);
+    expect(syntaxRes.valid).toBe(false);
+    expect(syntaxRes.errors.some((e) => e.includes('YAML syntax error'))).toBe(true);
+  });
+});
