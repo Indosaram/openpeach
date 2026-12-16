@@ -8,7 +8,7 @@
  * Zero app-specific identifiers or hardcoded screen layouts.
  */
 
-import type { SceneNodeInput } from './scene.ts';
+import type { SceneNodeInput, TimingAnimationConfig, TimingEasing, VectorDrawList } from './scene.ts';
 import {
   buildIOSAlertDialog,
   buildIOSSheetCard,
@@ -49,6 +49,9 @@ export interface SwiftUISceneStyle {
   borderWidth?: number;
   shadowRadius?: number;
   alignment?: string;
+  opacity?: number;
+  scale?: number;
+  rotate?: number;
 }
 
 export interface SwiftUISceneNode {
@@ -1207,8 +1210,377 @@ function lowerSwiftUIZStack(
   };
 }
 
+interface SwiftUIGridItemMeta {
+  kind?: 'fixed' | 'flexible' | 'adaptive';
+  size?: number;
+  minimum?: number;
+  maximum?: number;
+  spacing?: number;
+  alignment?: string;
+}
+
 /**
- * Lowers any generic SwiftUI node inside a ScrollView, VStack, HStack, or ZStack.
+ * Converts SwiftUI `GridItem[]` metadata into a Task 1 CSS/SwiftUI grid template string.
+ * Gracefully falls back to a single `1fr` track if items are empty or degenerate (zero NaN/div-by-zero).
+ */
+function resolveSwiftUIGridTemplate(
+  items: SwiftUIGridItemMeta[] | undefined,
+  availableSpan: number,
+  gap: number
+): string {
+  if (!Array.isArray(items) || items.length === 0) {
+    return '1fr';
+  }
+  const safeSpan = Number.isFinite(availableSpan) && availableSpan > 0 ? availableSpan : 390;
+  const safeGap = Number.isFinite(gap) && gap >= 0 ? gap : 0;
+  const tracks: string[] = [];
+
+  for (const item of items) {
+    if (item.kind === 'fixed') {
+      const px = Number.isFinite(item.size) && (item.size as number) > 0 ? (item.size as number) : 44;
+      tracks.push(`${Math.round(px * 100) / 100}px`);
+    } else if (item.kind === 'adaptive') {
+      const minPx =
+        Number.isFinite(item.minimum) && (item.minimum as number) > 0 ? (item.minimum as number) : 44;
+      const count = Math.max(1, Math.floor((safeSpan + safeGap) / (minPx + safeGap)));
+      tracks.push(`repeat(${count}, 1fr)`);
+    } else {
+      tracks.push('1fr');
+    }
+  }
+
+  return tracks.length > 0 ? tracks.join(' ') : '1fr';
+}
+
+function lowerGridCellChild(
+  child: SwiftUISceneNode,
+  gridWidth: number,
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme,
+  colSpan?: number
+): SceneNodeInput {
+  const lowered = lowerGenericSwiftUINode(child, gridWidth, 0, options, rt);
+  const nextStyle = { ...(lowered.style ?? {}) };
+  // Allow grid track layout to size cells unless the child explicitly set a fixed width
+  if (typeof child.style?.width !== 'number') {
+    nextStyle.width = '100%';
+  }
+  if (colSpan && colSpan > 1) {
+    nextStyle.gridColumnSpan = colSpan;
+  }
+  return {
+    ...lowered,
+    style: nextStyle,
+  };
+}
+
+function lowerSwiftUILazyVGrid(
+  node: SwiftUISceneNode,
+  containerWidth: number,
+  translateX: number,
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const columns = node.meta?.columns as SwiftUIGridItemMeta[] | undefined;
+  const rowGap = typeof node.meta?.spacing === 'number' && Number.isFinite(node.meta.spacing) ? Math.max(0, node.meta.spacing) : 8;
+  const colGap =
+    typeof node.meta?.columnSpacing === 'number' && Number.isFinite(node.meta.columnSpacing)
+      ? Math.max(0, node.meta.columnSpacing)
+      : rowGap;
+  const gridWidth = typeof node.style?.width === 'number' && node.style.width > 0 ? node.style.width : containerWidth;
+  const templateCols = resolveSwiftUIGridTemplate(columns, gridWidth, colGap);
+
+  const children = (node.children ?? []).map((child) => {
+    const colSpan = typeof child.meta?.gridCellColumns === 'number' ? Math.max(1, Math.floor(child.meta.gridCellColumns)) : undefined;
+    return lowerGridCellChild(child, gridWidth, options, rt, colSpan);
+  });
+
+  return {
+    type: 'View',
+    testID: 'swiftui-lazy-vgrid',
+    style: {
+      display: 'grid',
+      width: gridWidth,
+      gridTemplateColumns: templateCols,
+      gridColumnGap: colGap,
+      gridRowGap: rowGap,
+      backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
+      borderRadius: node.style?.borderRadius,
+      translateX,
+    },
+    children,
+  };
+}
+
+function lowerSwiftUILazyHGrid(
+  node: SwiftUISceneNode,
+  containerWidth: number,
+  translateX: number,
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const rows = node.meta?.rows as SwiftUIGridItemMeta[] | undefined;
+  const colGap = typeof node.meta?.spacing === 'number' && Number.isFinite(node.meta.spacing) ? Math.max(0, node.meta.spacing) : 8;
+  const rowGap =
+    typeof node.meta?.rowSpacing === 'number' && Number.isFinite(node.meta.rowSpacing)
+      ? Math.max(0, node.meta.rowSpacing)
+      : colGap;
+  const gridWidth = typeof node.style?.width === 'number' && node.style.width > 0 ? node.style.width : containerWidth;
+  const gridHeight = typeof node.style?.height === 'number' && node.style.height > 0 ? node.style.height : 200;
+  const templateRows = resolveSwiftUIGridTemplate(rows, gridHeight, rowGap);
+  const childList = node.children ?? [];
+  const rowCount = Math.max(1, Array.isArray(rows) ? rows.length : 1);
+  const colCount = Math.max(1, Math.ceil(childList.length / rowCount));
+
+  return {
+    type: 'View',
+    testID: 'swiftui-lazy-hgrid',
+    style: {
+      display: 'grid',
+      width: gridWidth,
+      height: gridHeight,
+      gridTemplateColumns: `repeat(${colCount}, 1fr)`,
+      gridTemplateRows: templateRows,
+      gridColumnGap: colGap,
+      gridRowGap: rowGap,
+      backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
+      borderRadius: node.style?.borderRadius,
+      translateX,
+    },
+    children: childList.map((child) => lowerGridCellChild(child, gridWidth, options, rt)),
+  };
+}
+
+function lowerSwiftUIGrid(
+  node: SwiftUISceneNode,
+  containerWidth: number,
+  translateX: number,
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const colGap =
+    typeof node.meta?.horizontalSpacing === 'number' && Number.isFinite(node.meta.horizontalSpacing)
+      ? Math.max(0, node.meta.horizontalSpacing)
+      : 8;
+  const rowGap =
+    typeof node.meta?.verticalSpacing === 'number' && Number.isFinite(node.meta.verticalSpacing)
+      ? Math.max(0, node.meta.verticalSpacing)
+      : 8;
+  const gridWidth = typeof node.style?.width === 'number' && node.style.width > 0 ? node.style.width : containerWidth;
+
+  let maxCols = 1;
+  const flattened: SceneNodeInput[] = [];
+  for (const child of node.children ?? []) {
+    if (child.type === 'GridRow') {
+      const rowCells = child.children ?? [];
+      let rowCols = 0;
+      for (const cell of rowCells) {
+        const span = typeof cell.meta?.gridCellColumns === 'number' ? Math.max(1, Math.floor(cell.meta.gridCellColumns)) : 1;
+        rowCols += span;
+        flattened.push(lowerGridCellChild(cell, gridWidth, options, rt, span));
+      }
+      if (rowCols > maxCols) maxCols = rowCols;
+    } else {
+      flattened.push(lowerGridCellChild(child, gridWidth, options, rt));
+    }
+  }
+
+  return {
+    type: 'View',
+    testID: 'swiftui-grid',
+    style: {
+      display: 'grid',
+      width: gridWidth,
+      gridTemplateColumns: `repeat(${maxCols}, 1fr)`,
+      gridColumnGap: colGap,
+      gridRowGap: rowGap,
+      backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
+      borderRadius: node.style?.borderRadius,
+      translateX,
+    },
+    children: flattened,
+  };
+}
+
+function lowerSwiftUIGeometryReader(
+  node: SwiftUISceneNode,
+  containerWidth: number,
+  translateX: number,
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const proposedW =
+    typeof node.style?.width === 'number' && node.style.width >= 0
+      ? node.style.width
+      : typeof node.meta?.proposedWidth === 'number' && node.meta.proposedWidth >= 0
+        ? node.meta.proposedWidth
+        : containerWidth;
+  const proposedH =
+    typeof node.style?.height === 'number' && node.style.height >= 0
+      ? node.style.height
+      : typeof node.meta?.proposedHeight === 'number' && node.meta.proposedHeight >= 0
+        ? node.meta.proposedHeight
+        : undefined;
+
+  return {
+    type: 'View',
+    testID: 'swiftui-geometry-reader',
+    style: {
+      flexDirection: 'column',
+      width: proposedW,
+      height: proposedH,
+      backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
+      translateX,
+    },
+    children: (node.children ?? []).map((child) =>
+      lowerGenericSwiftUINode(child, proposedW > 0 ? proposedW : containerWidth, 0, options, rt)
+    ),
+  };
+}
+
+function lowerSwiftUIVectorNode(
+  node: SwiftUISceneNode,
+  containerWidth: number,
+  translateX: number,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const vectorDrawList = node.meta?.vectorDrawList as VectorDrawList | undefined;
+  const vbWidth =
+    typeof vectorDrawList?.viewBox?.width === 'number' && Number.isFinite(vectorDrawList.viewBox.width)
+      ? Math.max(0, vectorDrawList.viewBox.width)
+      : undefined;
+  const vbHeight =
+    typeof vectorDrawList?.viewBox?.height === 'number' && Number.isFinite(vectorDrawList.viewBox.height)
+      ? Math.max(0, vectorDrawList.viewBox.height)
+      : undefined;
+  const width =
+    typeof node.style?.width === 'number' && Number.isFinite(node.style.width)
+      ? Math.max(0, node.style.width)
+      : vbWidth ?? containerWidth;
+  const height =
+    typeof node.style?.height === 'number' && Number.isFinite(node.style.height)
+      ? Math.max(0, node.style.height)
+      : vbHeight ?? (width > 0 ? width : 0);
+
+  return {
+    type: 'View',
+    testID: `swiftui-${node.type.toLowerCase()}`,
+    vectorDrawList,
+    style: {
+      width,
+      height,
+      backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
+      borderRadius: node.style?.borderRadius,
+      translateX,
+    },
+    children: [],
+  };
+}
+
+/**
+ * Applies SwiftUI PresentationTransform modifiers (`opacity`, `scale`, `rotate`, `offset`)
+ * and animation descriptors (`withAnimation`, `.animation`, `.transition`, `.matchedGeometryEffect`)
+ * onto a lowered `SceneNodeInput` so `FrameLoop` steps real compositor frames.
+ */
+function applySwiftUIAnimationAndTransforms(
+  lowered: SceneNodeInput,
+  node: SwiftUISceneNode
+): SceneNodeInput {
+  const style = { ...(lowered.style ?? {}) };
+  let styleChanged = false;
+
+  if (typeof node.style?.opacity === 'number' && Number.isFinite(node.style.opacity)) {
+    style.opacity = Math.max(0, Math.min(1, node.style.opacity));
+    styleChanged = true;
+  }
+  if (typeof node.style?.scale === 'number' && Number.isFinite(node.style.scale)) {
+    style.scale = node.style.scale;
+    styleChanged = true;
+  }
+  if (typeof node.style?.rotate === 'number' && Number.isFinite(node.style.rotate)) {
+    style.rotate = node.style.rotate;
+    styleChanged = true;
+  }
+  if (typeof node.style?.offsetX === 'number' && Number.isFinite(node.style.offsetX)) {
+    style.translateX = (style.translateX ?? 0) + node.style.offsetX;
+    styleChanged = true;
+  }
+  if (typeof node.style?.offsetY === 'number' && Number.isFinite(node.style.offsetY)) {
+    style.translateY = (style.translateY ?? 0) + node.style.offsetY;
+    styleChanged = true;
+  }
+  if (typeof node.meta?.anchorX === 'number' && Number.isFinite(node.meta.anchorX)) {
+    style.anchorX = node.meta.anchorX;
+    styleChanged = true;
+  }
+  if (typeof node.meta?.anchorY === 'number' && Number.isFinite(node.meta.anchorY)) {
+    style.anchorY = node.meta.anchorY;
+    styleChanged = true;
+  }
+
+  let spring = lowered.spring;
+  let timing = lowered.timing;
+  const animMeta = node.meta?.animation as
+    | {
+        kind?: 'spring' | 'timing';
+        stiffness?: number;
+        damping?: number;
+        mass?: number;
+        durationMs?: number;
+        easing?: TimingEasing;
+        delayMs?: number;
+      }
+    | undefined;
+
+  if (animMeta) {
+    if (animMeta.kind === 'spring') {
+      spring = {
+        stiffness: typeof animMeta.stiffness === 'number' ? animMeta.stiffness : 220,
+        damping: typeof animMeta.damping === 'number' ? animMeta.damping : 22,
+        mass: typeof animMeta.mass === 'number' ? animMeta.mass : 1,
+      };
+    } else if (animMeta.kind === 'timing') {
+      const timingCfg: TimingAnimationConfig = {
+        durationMs: typeof animMeta.durationMs === 'number' ? animMeta.durationMs : 300,
+        easing: animMeta.easing ?? 'easeInOut',
+        ...(typeof animMeta.delayMs === 'number' ? { delayMs: animMeta.delayMs } : {}),
+      };
+      timing = timingCfg;
+    }
+  }
+
+  const transition = node.meta?.transition;
+  const matchedGeometry = node.meta?.matchedGeometry;
+  const props =
+    transition || matchedGeometry
+      ? {
+          ...(lowered.props ?? {}),
+          ...(transition ? { transition } : {}),
+          ...(matchedGeometry ? { matchedGeometry } : {}),
+        }
+      : lowered.props;
+
+  const accessibilityId =
+    typeof node.meta?.accessibilityIdentifier === 'string' && node.meta.accessibilityIdentifier.length > 0
+      ? node.meta.accessibilityIdentifier
+      : undefined;
+
+  if (!styleChanged && spring === lowered.spring && timing === lowered.timing && props === lowered.props && !accessibilityId) {
+    return lowered;
+  }
+
+  return {
+    ...lowered,
+    ...(accessibilityId ? { testID: accessibilityId } : {}),
+    style,
+    ...(spring !== undefined ? { spring } : {}),
+    ...(timing !== undefined ? { timing } : {}),
+    ...(props !== undefined ? { props } : {}),
+  };
+}
+
+/**
+ * Lowers any generic SwiftUI node inside a ScrollView, VStack, HStack, ZStack, Grid, or GeometryReader.
  */
 function lowerGenericSwiftUINode(
   node: SwiftUISceneNode,
@@ -1217,6 +1589,7 @@ function lowerGenericSwiftUINode(
   options: SwiftUILowerOptions,
   rt: ResolvedLowerTheme
 ): SceneNodeInput {
+  let result: SceneNodeInput;
   switch (node.type) {
     case 'Map': {
       const mapHeight = typeof node.style?.height === 'number' ? node.style.height : 300;
@@ -1226,7 +1599,7 @@ function lowerGenericSwiftUINode(
         typeof node.meta?.latitudeDelta === 'number' ? node.meta.latitudeDelta : 0.2;
       const lonDelta =
         typeof node.meta?.longitudeDelta === 'number' ? node.meta.longitudeDelta : 0.2;
-      return {
+      result = {
         type: 'View',
         testID: 'detail-map-view',
         contentMode: 'fill',
@@ -1247,22 +1620,68 @@ function lowerGenericSwiftUINode(
           overflow: 'hidden',
         },
       };
+      break;
     }
 
     case 'Image':
-      return lowerSwiftUIImage(node, options.width ?? containerWidth, options, rt);
+      result = lowerSwiftUIImage(node, options.width ?? containerWidth, options, rt);
+      break;
 
     case 'HStack':
-      return lowerSwiftUIHStack(node, containerWidth, translateX, options, rt);
+      result = lowerSwiftUIHStack(node, containerWidth, translateX, options, rt);
+      break;
 
     case 'VStack':
-      return lowerSwiftUIVStack(node, containerWidth, translateX, options, rt);
+      result = lowerSwiftUIVStack(node, containerWidth, translateX, options, rt);
+      break;
 
     case 'ZStack':
-      return lowerSwiftUIZStack(node, containerWidth, translateX, options, rt);
+      result = lowerSwiftUIZStack(node, containerWidth, translateX, options, rt);
+      break;
+
+    case 'LazyVGrid':
+      result = lowerSwiftUILazyVGrid(node, containerWidth, translateX, options, rt);
+      break;
+
+    case 'LazyHGrid':
+      result = lowerSwiftUILazyHGrid(node, containerWidth, translateX, options, rt);
+      break;
+
+    case 'Grid':
+      result = lowerSwiftUIGrid(node, containerWidth, translateX, options, rt);
+      break;
+
+    case 'GeometryReader':
+      result = lowerSwiftUIGeometryReader(node, containerWidth, translateX, options, rt);
+      break;
+
+    case 'Canvas':
+    case 'Path':
+    case 'Shape':
+    case 'Stroke':
+    case 'Circle':
+      result = lowerSwiftUIVectorNode(node, containerWidth, translateX, rt);
+      break;
+
+    case 'Color': {
+      const colorW = typeof node.style?.width === 'number' ? node.style.width : containerWidth;
+      const colorH = typeof node.style?.height === 'number' ? node.style.height : 44;
+      result = {
+        type: 'View',
+        testID: 'swiftui-color',
+        style: {
+          width: colorW,
+          height: colorH,
+          backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
+          borderRadius: node.style?.borderRadius,
+          translateX,
+        },
+      };
+      break;
+    }
 
     case 'Divider':
-      return {
+      result = {
         type: 'View',
         testID: 'detail-divider',
         style: {
@@ -1272,26 +1691,30 @@ function lowerGenericSwiftUINode(
           translateX,
         },
       };
+      break;
 
     case 'Spacer':
-      return {
+      result = {
         type: 'View',
         style: { flex: 1 },
       };
+      break;
 
     case 'Button':
     case 'Label':
-      return lowerSwiftUIButtonOrLabel(node, translateX, rt);
+      result = lowerSwiftUIButtonOrLabel(node, translateX, rt);
+      break;
 
     case 'Toggle':
-      return lowerToggleRow(node, containerWidth, rt);
+      result = lowerToggleRow(node, containerWidth, rt);
+      break;
 
     case 'Text': {
       const baseFontSize = node.style?.fontSize ?? 17;
       const fontSize = scaleFontSize(baseFontSize, rt.dtScale);
       const isHeading = baseFontSize >= 22;
       const isScaled = rt.dtScale !== 1;
-      return {
+      result = {
         type: 'Text',
         text: node.text ?? '',
         style: {
@@ -1306,10 +1729,11 @@ function lowerGenericSwiftUINode(
           __dynamicTypeScaled: true,
         },
       };
+      break;
     }
 
     default:
-      return {
+      result = {
         type: 'View',
         style: {
           flexDirection: 'column',
@@ -1320,7 +1744,10 @@ function lowerGenericSwiftUINode(
           lowerGenericSwiftUINode(child, containerWidth, translateX, options, rt)
         ),
       };
+      break;
   }
+
+  return applySwiftUIAnimationAndTransforms(result, node);
 }
 
 /**
