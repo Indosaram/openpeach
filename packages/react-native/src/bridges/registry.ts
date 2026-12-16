@@ -20,7 +20,9 @@
  *      touching bundler precedence logic.
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
+import { resolvePackageRoot } from '../../../core/src/package-paths.ts';
 
 export type BridgeStatus = 'implemented' | 'planned';
 
@@ -65,13 +67,30 @@ export type ImplementedBridgeRegistryEntry = BridgeRegistryEntry & {
   entrypoint: string;
 };
 
-export const EXPO_CORE_BRIDGE_PATH = path.resolve(import.meta.dir, './expo-core.ts');
-export const STORAGE_BRIDGE_PATH = path.resolve(import.meta.dir, './storage.ts');
-export const EXPO_ROUTER_BRIDGE_PATH = path.resolve(import.meta.dir, './expo-router.ts');
-export const REANIMATED_BRIDGE_PATH = path.resolve(import.meta.dir, './reanimated.ts');
-export const GESTURE_HANDLER_BRIDGE_PATH = path.resolve(import.meta.dir, './gesture-handler.ts');
-export const SVG_BRIDGE_PATH = path.resolve(import.meta.dir, './svg.ts');
-export const EXPO_EXTENDED_BRIDGE_PATH = path.resolve(import.meta.dir, './expo-extended.ts');
+function resolveBridgePath(filename: string): string {
+  const localCandidate = path.resolve(import.meta.dir, `./${filename}`);
+  if (fs.existsSync(localCandidate)) {
+    return localCandidate;
+  }
+  const pkgRoot = resolvePackageRoot();
+  const repoCandidate = path.join(pkgRoot, 'packages/react-native/src/bridges', filename);
+  if (fs.existsSync(repoCandidate)) {
+    return repoCandidate;
+  }
+  const distCandidate = path.join(pkgRoot, 'dist/bridges', filename);
+  if (fs.existsSync(distCandidate)) {
+    return distCandidate;
+  }
+  return repoCandidate;
+}
+
+export const EXPO_CORE_BRIDGE_PATH = resolveBridgePath('expo-core.ts');
+export const STORAGE_BRIDGE_PATH = resolveBridgePath('storage.ts');
+export const EXPO_ROUTER_BRIDGE_PATH = resolveBridgePath('expo-router.ts');
+export const REANIMATED_BRIDGE_PATH = resolveBridgePath('reanimated.ts');
+export const GESTURE_HANDLER_BRIDGE_PATH = resolveBridgePath('gesture-handler.ts');
+export const SVG_BRIDGE_PATH = resolveBridgePath('svg.ts');
+export const EXPO_EXTENDED_BRIDGE_PATH = resolveBridgePath('expo-extended.ts');
 
 /**
  * Authoritative declarative registry of RN / Expo bridges.
@@ -261,6 +280,46 @@ export const DEFAULT_BRIDGE_REGISTRY_ENTRIES: readonly BridgeRegistryEntry[] = [
     wave: 2,
     category: 'animation',
     entrypoint: REANIMATED_BRIDGE_PATH,
+    namedExports: [
+      'REANIMATED_SHARED_VALUE_BRAND',
+      'REANIMATED_ANIMATION_BRAND',
+      'REANIMATED_STYLE_BRAND',
+      'Extrapolation',
+      'Extrapolate',
+      'Easing',
+      'interpolate',
+      'interpolateColor',
+      'stepReanimatedClock',
+      'attachReanimatedFrameLoop',
+      'detachReanimatedFrameLoop',
+      'getActiveReanimatedCount',
+      'resetReanimatedEngine',
+      'isAnimationDescriptor',
+      'isSharedValue',
+      'isReanimatedStyleHandle',
+      'withTiming',
+      'withSpring',
+      'withSequence',
+      'withDelay',
+      'withRepeat',
+      'makeMutable',
+      'cancelAnimation',
+      'useSharedValue',
+      'useDerivedValue',
+      'useAnimatedStyle',
+      'useAnimatedProps',
+      'runOnJS',
+      'runOnUI',
+      'createAnimatedComponent',
+      'clamp',
+      'useAnimatedRef',
+      'useScrollViewOffset',
+      'AnimatedView',
+      'AnimatedText',
+      'AnimatedImage',
+      'AnimatedScrollView',
+      'Animated',
+    ],
     defaultExport: 'Animated',
     description: 'Wave 2 bridge: FrameLoop-driven shared values, animated styles, and spring/timing engine.',
   },
@@ -270,6 +329,41 @@ export const DEFAULT_BRIDGE_REGISTRY_ENTRIES: readonly BridgeRegistryEntry[] = [
     wave: 2,
     category: 'gesture',
     entrypoint: GESTURE_HANDLER_BRIDGE_PATH,
+    namedExports: [
+      'Directions',
+      'State',
+      'TapGestureBuilder',
+      'PanGestureBuilder',
+      'PinchGestureBuilder',
+      'RotationGestureBuilder',
+      'LongPressGestureBuilder',
+      'FlingGestureBuilder',
+      'ComposedGesture',
+      'Gesture',
+      'createGestureRunner',
+      'getOrCreateGestureRunner',
+      'dispatchGesturePointerEvent',
+      'GestureHandlerRootView',
+      'GestureDetector',
+      'useTapGesture',
+      'usePanGesture',
+      'usePinchGesture',
+      'useRotationGesture',
+      'useLongPressGesture',
+      'useFlingGesture',
+      'useSimultaneousGestures',
+      'useExclusiveGestures',
+      'useRaceGestures',
+      'TouchableOpacity',
+      'TouchableHighlight',
+      'TouchableWithoutFeedback',
+      'RectButton',
+      'BorderlessButton',
+      'BaseButton',
+      'ScrollView',
+      'FlatList',
+      'TextInput',
+    ],
     description: 'Wave 2 bridge: multi-touch Gesture builders (Tap/Pan/Pinch/Rotation/LongPress/Fling) and combinators.',
   },
   {

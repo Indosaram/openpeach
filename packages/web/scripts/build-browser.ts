@@ -6,6 +6,7 @@ const entry = path.join(repoRoot, 'packages/web/src/browser-runtime.ts');
 const outDir = path.join(repoRoot, 'packages/web/public');
 const ffiShim = path.join(repoRoot, 'packages/web/src/browser-ffi-shim.ts');
 const fsShim = path.join(repoRoot, 'packages/web/src/browser-fs-shim.ts');
+const rnIndexPath = path.join(repoRoot, 'packages/react-native/src/index.ts');
 
 const result = await Bun.build({
   entrypoints: [entry],
@@ -14,6 +15,10 @@ const result = await Bun.build({
   target: 'browser',
   format: 'iife',
   minify: true,
+  define: {
+    'import.meta.url': '""',
+    'import.meta.dir': '"."',
+  },
   plugins: [
     {
       name: 'browser-ffi-alias',
@@ -23,6 +28,66 @@ const result = await Bun.build({
         }));
         build.onResolve({ filter: /^node:fs$/ }, () => ({
           path: fsShim,
+        }));
+        build.onResolve(
+          { filter: /^\.\/(rn-runner|bundler|native-module-compiler|stickersmash-runner|project-resolver|bridges\/registry)\.ts$/ },
+          (args) => {
+            if (args.importer === rnIndexPath) {
+              return { path: args.path, namespace: 'browser-host-only-stub' };
+            }
+            return undefined;
+          }
+        );
+        build.onLoad({ filter: /.*/, namespace: 'browser-host-only-stub' }, () => ({
+          contents: `
+            export const compileNativeModuleSource = undefined;
+            export const compileAndRegisterNativeModule = undefined;
+            export const compileAndLoadDeviceModule = undefined;
+            export const createMetroCompatPlugin = undefined;
+            export const createCommunityStubFallbackPlugin = undefined;
+            export const resetCommunityStubDiagnostics = undefined;
+            export const bundleReactNativeApp = undefined;
+            export const applyReactNativeFlexLayout = undefined;
+            export const runReactNativeApp = undefined;
+            export const SIMCTL_LOCK_PATH = undefined;
+            export const DEFAULT_SIM_UDID = undefined;
+            export const DEFAULT_EVIDENCE_DIR = undefined;
+            export const compileAndLoadExpoHapticsModule = undefined;
+            export const bundleStickerSmashApp = undefined;
+            export const captureStickerSmashSimulatorBaseline = undefined;
+            export const runStickerSmashApp = undefined;
+            export const DEFAULT_ASSET_HTTP_PREFIX = undefined;
+            export const STATIC_ASSET_MIME_TYPES = undefined;
+            export const ProjectResolutionError = undefined;
+            export const resolveLocalNodeModule = undefined;
+            export const buildStaticAssetRecord = undefined;
+            export const serveProjectAsset = undefined;
+            export const resolveReactNativeProject = undefined;
+            export const scanExpoRouterAppDir = undefined;
+            export const createProjectResolverPlugin = undefined;
+            export const bundleResolvedReactNativeProject = undefined;
+            export const BRIDGE_REGISTRY = undefined;
+            export const DEFAULT_BRIDGE_REGISTRY_ENTRIES = undefined;
+            export const EXPO_CORE_BRIDGE_PATH = undefined;
+            export const STORAGE_BRIDGE_PATH = undefined;
+            export const EXPO_ROUTER_BRIDGE_PATH = undefined;
+            export const REANIMATED_BRIDGE_PATH = undefined;
+            export const GESTURE_HANDLER_BRIDGE_PATH = undefined;
+            export const SVG_BRIDGE_PATH = undefined;
+            export const EXPO_EXTENDED_BRIDGE_PATH = undefined;
+            export const extractCanonicalPackageName = undefined;
+            export const getBridgeEntry = undefined;
+            export const getImplementedBridgeEntry = undefined;
+            export const hasImplementedBridge = undefined;
+            export const isRegisteredBridgePackage = undefined;
+            export const listImplementedBridgePackages = undefined;
+            export const listRegisteredBridgePackages = undefined;
+            export const getImplementedBridgeEntrypoints = undefined;
+            export const registerBridgeEntry = undefined;
+            export const resetBridgeRegistry = undefined;
+            export const generateBridgeWrapperSource = undefined;
+          `,
+          loader: 'js',
         }));
       },
     },

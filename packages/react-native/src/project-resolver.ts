@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BunPlugin } from 'bun';
+import { resolvePackageRoot } from '../../core/src/package-paths.ts';
 import {
   bundleReactNativeApp,
   type BundleReactNativeOptions,
@@ -102,7 +103,11 @@ const CORE_SHIMMED_PACKAGES = new Set([
   'react-native-view-shot',
 ]);
 
-const OPENPEACH_RN_RUNTIME_PATH = path.resolve(import.meta.dir, './index.ts');
+const OPENPEACH_RN_RUNTIME_PATH = (() => {
+  const local = path.resolve(import.meta.dir, './index.ts');
+  if (fs.existsSync(local)) return local;
+  return path.join(resolvePackageRoot(), 'packages/react-native/src/index.ts');
+})();
 
 export interface ResolvedProjectAsset {
   /** Absolute read-only path on disk. */

@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { BunPlugin, PluginBuilder } from 'bun';
+import { resolvePackageRoot } from '../../core/src/package-paths.ts';
 import {
   generateBridgeWrapperSource,
   getImplementedBridgeEntry,
@@ -70,7 +71,11 @@ export interface BundledReactNativeApp {
   loadModule: <T extends Record<string, unknown> = Record<string, unknown>>() => Promise<T>;
 }
 
-const OPENPEACH_RN_RUNTIME_PATH = path.resolve(import.meta.dir, './index.ts');
+const OPENPEACH_RN_RUNTIME_PATH = (() => {
+  const local = path.resolve(import.meta.dir, './index.ts');
+  if (fs.existsSync(local)) return local;
+  return path.join(resolvePackageRoot(), 'packages/react-native/src/index.ts');
+})();
 const REAL_REACT_PATH = require.resolve('react');
 const REAL_REACT_JSX_RUNTIME_PATH = require.resolve('react/jsx-runtime');
 const REAL_REACT_JSX_DEV_RUNTIME_PATH = require.resolve('react/jsx-dev-runtime');

@@ -95,7 +95,7 @@ class CdpClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`CDP call timed out: ${method}`));
-      }, 20_000);
+      }, 45_000);
       this.pending.set(id, {
         resolve: (val) => {
           clearTimeout(timer);
