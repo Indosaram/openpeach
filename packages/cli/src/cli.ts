@@ -30,6 +30,7 @@ import {
   buildLandmarksSceneNode,
   compileAndRunLandmarksApp,
 } from '../../core/src/landmarks-runner.ts';
+import { handleMapTileProxyRequest } from '../../core/src/map-renderer.ts';
 import {
   buildSplitSdkPack,
   createDeferredPackResponse,
@@ -853,6 +854,13 @@ async function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
         if (isTargetPlatform(requestedTarget) && requestedTarget !== activeTarget) {
           await switchTarget(requestedTarget);
         }
+      }
+
+      if (pathname.startsWith('/api/map-tiles/')) {
+        const tileResp = await handleMapTileProxyRequest(req, {
+          cacheDir: path.join(REPO_ROOT, '.cache', 'map-tiles'),
+        });
+        if (tileResp) return tileResp;
       }
 
       if (pathname === '/canvaskit/canvaskit.js') {

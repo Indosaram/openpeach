@@ -1,0 +1,49 @@
+{
+  "task": "Todo 15 — Upgrade MapView to default free OSM/Carto online tiles with .cache/map-tiles + IndexedDB cache, attribution, and offlineOnly fallback",
+  "plan": ".omo/plans/openpeach-1-0-complete.md",
+  "branch": "ulw/t15-live-map",
+  "worktree": "/Users/indo/code/project/openpeach-wt/t15-live-map",
+  "timestamp": "2026-12-16T01:02:00Z",
+  "filesChanged": [
+    "packages/core/src/map-renderer.ts",
+    "packages/core/src/map-tile-cache.ts",
+    "packages/core/src/skia-renderer.ts",
+    "packages/core/src/landmarks-runner.ts",
+    "packages/core/src/index.ts",
+    "packages/cli/src/cli.ts",
+    "packages/core/test/map-renderer-live.test.ts"
+  ],
+  "verification": {
+    "tddRedConfirmed": true,
+    "liveMapTestCommand": "bun test packages/core/test/map-renderer-live.test.ts",
+    "liveMapTestResult": {
+      "exitCode": 0,
+      "passed": 5,
+      "failed": 0,
+      "expectCalls": 84
+    },
+    "g1LandmarkDetailParity": {
+      "screen": "landmarks-detail",
+      "width": 1206,
+      "height": 2622,
+      "threshold": 24,
+      "maxDiffPercent": 1.0,
+      "diffPercent": 0.879343430318532,
+      "passed": true,
+      "offlineMapOnlyDefault": true
+    },
+    "externalAppsUnmodified": true,
+    "agyVisualQA": {
+      "command": "agy --dangerously-skip-permissions --disable-slash-commands -p ...",
+      "onlinePng": ".omo/evidence/openpeach-1-0-complete/mapview-seoul-online-attribution.png",
+      "offlinePng": ".omo/evidence/openpeach-1-0-complete/mapview-seoul-offline-fallback.png",
+      "verdictFile": ".omo/evidence/openpeach-1-0-complete/mapview-agy-verdict.txt",
+      "failCount": 0,
+      "checks": {
+        "continuousMapTilesNoSeams": "PASS",
+        "osmAttributionPillLegibleUnobtrusive": "PASS",
+        "offlineFallbackTopographicRoadClean": "PASS"
+      }
+    }
+  }
+}

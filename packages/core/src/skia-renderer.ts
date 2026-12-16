@@ -149,6 +149,13 @@ export async function getCanvasKit(): Promise<CanvasKit> {
   return ckPromise;
 }
 
+export function getSkiaFontProvider(ck: CanvasKit): {
+  fontProvider: TypefaceFontProvider;
+  fontLoaded: boolean;
+} {
+  return initFontProvider(ck);
+}
+
 function initFontProvider(ck: CanvasKit): { fontProvider: TypefaceFontProvider; fontLoaded: boolean } {
   if (fontProviderInstance) {
     return { fontProvider: fontProviderInstance, fontLoaded: fontLoadedFlag };

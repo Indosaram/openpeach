@@ -1,0 +1,16 @@
+Visual inspection of [mapview-seoul-online-attribution.png](file:///Users/indo/code/project/openpeach-wt/t15-live-map/.omo/evidence/openpeach-1-0-complete/mapview-seoul-online-attribution.png) and [mapview-seoul-offline-fallback.png](file:///Users/indo/code/project/openpeach-wt/t15-live-map/.omo/evidence/openpeach-1-0-complete/mapview-seoul-offline-fallback.png) (both 804×600 RGBA, fully opaque):
+
+1. **Clean, continuous map tiles with no broken/blank/corrupted regions or seams**: **PASS**
+   - Full opaque tile coverage across the 804×600 viewport (`min_alpha=255`, no blank/black/corrupted tiles).
+   - Adjacent 256×256 tiles align cleanly along both vertical (`x=88, 344, 600`) and horizontal (`y=125, 381`) tile boundaries, with primary yellow roads and secondary white streets joining continuously with zero gaps or seams.
+
+2. **Crisp, legible, unobtrusive `© OpenStreetMap` attribution pill in the bottom-right corner of the online PNG (not clipped, not overlapping poorly)**: **PASS**
+   - Positioned cleanly in the bottom-right corner (~177×34 px interior, ~13 px inset from both the right and bottom edges) with no clipping.
+   - Crisp anti-aliased `© OpenStreetMap` typography centered inside a subtly bordered white rounded pill; unobtrusive and does not obscure major road intersections or parks.
+   - Confirmed absent on [mapview-seoul-offline-fallback.png](file:///Users/indo/code/project/openpeach-wt/t15-live-map/.omo/evidence/openpeach-1-0-complete/mapview-seoul-offline-fallback.png).
+
+3. **Clean topographic/road rendering on the offline fallback PNG with no corruption or artifacts**: **PASS**
+   - Smooth concentric topographic contour rings, clean green park/terrain fills, crisp blue water body in the lower-left, and continuous cased road polylines with clean intersections.
+   - No tile seams, clipping glitches, or rendering artifacts anywhere in the frame.
+
+FAIL_COUNT: 0
