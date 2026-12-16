@@ -57,6 +57,13 @@ export interface SkiaRenderOptions {
   imageCache?: Map<string, Uint8Array>;
 }
 
+export interface SkiaPaintTelemetry {
+  paintedNodes: number;
+  culledNodes: number;
+  virtualizedTotalItems: number;
+  virtualizedRenderedItems: number;
+}
+
 export interface SkiaRenderResult {
   width: number;
   height: number;
@@ -65,6 +72,7 @@ export interface SkiaRenderResult {
   png: Uint8Array;
   backend: 'Skia-CanvasKit-Wasm';
   fontLoaded: boolean;
+  telemetry: SkiaPaintTelemetry;
 }
 
 interface FontRegistration {
@@ -1043,22 +1051,95 @@ function drawHitboxOverlay(
   }
 }
 
+interface ClipBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function intersectBounds(a: ClipBounds, b: ClipBounds): ClipBounds {
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.width, b.x + b.width);
+  const y2 = Math.min(a.y + a.height, b.y + b.height);
+  return {
+    x: x1,
+    y: y1,
+    width: Math.max(0, x2 - x1),
+    height: Math.max(0, y2 - y1),
+  };
+}
+
+function rectsIntersect(a: ClipBounds, b: ClipBounds): boolean {
+  if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return false;
+  return (
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
+
 function paintNode(
   ck: CanvasKit,
   canvas: Canvas,
   provider: TypefaceFontProvider,
   node: LayoutNode,
-  options: SkiaRenderOptions
+  options: SkiaRenderOptions,
+  clipBounds: ClipBounds,
+  telemetry: SkiaPaintTelemetry
 ): void {
   if (!node) return;
   const r = node.presentationRect ?? node.modelRect;
   if (!r) return;
+
+  // Skip invisible virtualization spacer nodes
+  if (node.key === '__virtual_leading_spacer' || node.key === '__virtual_trailing_spacer') {
+    return;
+  }
 
   const tr = node.presentationTransform ?? { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
   const opacity = tr.opacity ?? 1;
   if (opacity <= 0.001) return;
 
   const style = node.style ?? {};
+  const s = tr.scale ?? 1;
+  const cx = r.x + r.width / 2 + (tr.translateX ?? 0);
+  const cy = r.y + r.height / 2 + (tr.translateY ?? 0);
+  const scaledW = r.width * s;
+  const scaledH = r.height * s;
+  const shadowMargin = (style.shadowRadius ?? 0) * 2 + Math.abs(style.shadowOffsetY ?? 0);
+  const nodeBounds: ClipBounds = {
+    x: cx - scaledW / 2 - shadowMargin,
+    y: cy - scaledH / 2 - shadowMargin,
+    width: scaledW + shadowMargin * 2,
+    height: scaledH + shadowMargin * 2,
+  };
+
+  // O(visible) viewport culling: skip painting nodes completely outside the active clip rect
+  const hasChildren = (node.children?.length ?? 0) > 0;
+  const clipsChildren = style.overflow === 'hidden' || style.overflow === 'scroll';
+  const intersectsClip = rectsIntersect(nodeBounds, clipBounds);
+  if (!intersectsClip) {
+    telemetry.culledNodes += 1;
+    if (clipsChildren || !hasChildren) {
+      return;
+    }
+    // Non-clipping container outside viewport: do not paint self, only check children
+    for (const child of node.children ?? []) {
+      paintNode(ck, canvas, provider, child, options, clipBounds, telemetry);
+    }
+    return;
+  }
+
+  if (node.virtualization?.enabled) {
+    telemetry.virtualizedTotalItems += node.virtualization.totalItems;
+    telemetry.virtualizedRenderedItems += node.virtualization.renderedItems;
+  }
+
+  telemetry.paintedNodes += 1;
+
   const radius = style.borderRadius ?? 0;
   const glass = normalizeGlassConfig(node);
 
@@ -1074,9 +1155,6 @@ function paintNode(
 
     canvas.save();
 
-    const cx = r.x + r.width / 2 + (tr.translateX ?? 0);
-    const cy = r.y + r.height / 2 + (tr.translateY ?? 0);
-    const s = tr.scale ?? 1;
     canvas.translate(cx, cy);
     if (s !== 1) {
       canvas.scale(s, s);
@@ -1115,24 +1193,31 @@ function paintNode(
     if (children.length > 0) {
       const shouldClip = style.overflow === 'hidden' || style.overflow === 'scroll';
       if (shouldClip) {
+        const selfClip: ClipBounds = {
+          x: r.x + (tr.translateX ?? 0),
+          y: r.y + (tr.translateY ?? 0),
+          width: r.width,
+          height: r.height,
+        };
+        const childClip = intersectBounds(clipBounds, selfClip);
         canvas.save();
         clipRoundedOrRect(
           ck,
           canvas,
-          r.x + (tr.translateX ?? 0),
-          r.y + (tr.translateY ?? 0),
-          r.width,
-          r.height,
+          selfClip.x,
+          selfClip.y,
+          selfClip.width,
+          selfClip.height,
           radius,
           style.cornerCurve
         );
         for (const child of children) {
-          paintNode(ck, canvas, provider, child, options);
+          paintNode(ck, canvas, provider, child, options, childClip, telemetry);
         }
         canvas.restore();
       } else {
         for (const child of children) {
-          paintNode(ck, canvas, provider, child, options);
+          paintNode(ck, canvas, provider, child, options, clipBounds, telemetry);
         }
       }
     }
@@ -1205,9 +1290,17 @@ export async function renderSceneWithSkia(
       : ck.Color4f(0, 0, 0, 0);
     canvas.clear(bg);
 
+    const telemetry: SkiaPaintTelemetry = {
+      paintedNodes: 0,
+      culledNodes: 0,
+      virtualizedTotalItems: 0,
+      virtualizedRenderedItems: 0,
+    };
+    const rootClip: ClipBounds = { x: 0, y: 0, width: logicalWidth, height: logicalHeight };
+
     canvas.save();
     canvas.scale(scale, scale);
-    paintNode(ck, canvas, fontProvider, root, options);
+    paintNode(ck, canvas, fontProvider, root, options, rootClip, telemetry);
     if (options.showDamage && options.damageRects) {
       drawDamageOverlay(ck, canvas, options.damageRects);
     }
@@ -1245,6 +1338,7 @@ export async function renderSceneWithSkia(
       png,
       backend: 'Skia-CanvasKit-Wasm',
       fontLoaded,
+      telemetry,
     };
   } finally {
     snapshot?.delete();

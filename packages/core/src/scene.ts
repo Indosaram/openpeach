@@ -116,6 +116,28 @@ export interface PressEvent {
   frameNumber: number;
 }
 
+export interface VirtualizationMetadata {
+  enabled: boolean;
+  totalItems: number;
+  renderedItems: number;
+  startIndex: number;
+  endIndex: number;
+  overscan: number;
+  viewportSize: number;
+  totalContentSize: number;
+  leadingSpacerSize: number;
+  trailingSpacerSize: number;
+}
+
+export interface ScrollMetrics {
+  contentWidth: number;
+  contentHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  maxScrollX: number;
+  maxScrollY: number;
+}
+
 export interface SceneNodeInput {
   type: string;
   testID?: string;
@@ -129,6 +151,7 @@ export interface SceneNodeInput {
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
+  virtualization?: VirtualizationMetadata;
   style?: NodeStyle;
   spring?: boolean | Partial<SpringConfig>;
   glassEffect?: GlassEffectDescriptor;
@@ -143,6 +166,7 @@ export interface LayoutNode extends Omit<SceneNodeInput, 'children'> {
   modelRect: Rect;
   presentationRect: Rect;
   presentationTransform: PresentationTransform;
+  scrollMetrics?: ScrollMetrics;
   children: LayoutNode[];
 }
 
@@ -625,6 +649,31 @@ export function computeLayout(
     height: Math.round(finalH * 100) / 100,
   };
 
+  let scrollMetrics: ScrollMetrics | undefined;
+  if (node.type === 'ScrollView' || style.overflow === 'scroll') {
+    const isRowScroll = (style.flexDirection ?? 'column') === 'row';
+    const contentW = isRowScroll
+      ? (node.virtualization?.totalContentSize ??
+          laidOutFlow.reduce((s, c) => s + c.modelRect.width, 0) +
+            gap * Math.max(0, laidOutFlow.length - 1))
+      : innerWidth;
+    const contentH = !isRowScroll
+      ? (node.virtualization?.totalContentSize ??
+          laidOutFlow.reduce((s, c) => s + c.modelRect.height, 0) +
+            gap * Math.max(0, laidOutFlow.length - 1))
+      : Math.max(0, finalH - padTop - padBottom);
+    const vpW = Math.max(0, width - padLeft - padRight);
+    const vpH = Math.max(0, finalH - padTop - padBottom);
+    scrollMetrics = {
+      contentWidth: Math.round(contentW * 100) / 100,
+      contentHeight: Math.round(contentH * 100) / 100,
+      viewportWidth: Math.round(vpW * 100) / 100,
+      viewportHeight: Math.round(vpH * 100) / 100,
+      maxScrollX: Math.max(0, Math.round((contentW - vpW) * 100) / 100),
+      maxScrollY: Math.max(0, Math.round((contentH - vpH) * 100) / 100),
+    };
+  }
+
   return {
     ...node,
     glassEffect: node.glassEffect ? { ...node.glassEffect } : undefined,
@@ -636,6 +685,7 @@ export function computeLayout(
       scale: style.scale ?? 1,
       opacity: style.opacity ?? 1,
     },
+    ...(scrollMetrics ? { scrollMetrics } : {}),
     children: laidOutChildren,
   };
 }
