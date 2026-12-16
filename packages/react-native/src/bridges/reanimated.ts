@@ -1282,6 +1282,13 @@ export function useAnimatedStyle<T extends Record<string, unknown>>(
   return handleRef.current as unknown as T;
 }
 
+export function useAnimatedProps<T extends Record<string, unknown>>(
+  updater: () => T,
+  deps?: readonly unknown[]
+): T {
+  return useAnimatedStyle(updater, deps);
+}
+
 // ============================================================================
 // Worklet Helpers: runOnJS / runOnUI
 // ============================================================================
@@ -1318,6 +1325,12 @@ export function createAnimatedComponent<P extends Record<string, any>>(
   const AnimatedComponent: React.FC<P> = (props: P) => {
     const [, setTick] = useState(0);
     const handles = collectStyleHandles(props.style);
+    const animatedPropsHandle = isReanimatedStyleHandle(props.animatedProps)
+      ? props.animatedProps
+      : null;
+    if (animatedPropsHandle) {
+      handles.push(animatedPropsHandle);
+    }
 
     useEffect(() => {
       if (handles.length === 0) return;
@@ -1331,6 +1344,11 @@ export function createAnimatedComponent<P extends Record<string, any>>(
       };
     }, [handles.length]);
 
+    if (animatedPropsHandle) {
+      const { animatedProps: _ignored, ...rest } = props;
+      const evaluated = animatedPropsHandle.evaluate();
+      return React.createElement(Component as any, { ...rest, ...evaluated });
+    }
     return React.createElement(Component as any, props);
   };
   AnimatedComponent.displayName = `Animated(${typeof Component === 'string' ? Component : Component.displayName || Component.name || 'Component'})`;

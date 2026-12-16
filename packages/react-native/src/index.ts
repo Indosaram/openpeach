@@ -2139,4 +2139,26 @@ export {
   type ParsedSvgXmlResult,
 } from './bridges/svg.ts';
 
+const registeredApps = new Map<string, () => unknown>();
+
+export const AppRegistry = {
+  registerComponent(appKey: string, componentProvider: () => unknown): string {
+    registeredApps.set(appKey, componentProvider);
+    const comp = typeof componentProvider === 'function' ? componentProvider() : componentProvider;
+    (globalThis as Record<string, unknown>).__openpeachRegisteredRoot = comp;
+    return appKey;
+  },
+  getAppKeys(): string[] {
+    return Array.from(registeredApps.keys());
+  },
+  getRunnable(appKey: string): { run: () => unknown } | undefined {
+    const provider = registeredApps.get(appKey);
+    return provider ? { run: provider } : undefined;
+  },
+  runApplication(appKey: string): unknown {
+    return registeredApps.get(appKey)?.();
+  },
+};
+
+
 

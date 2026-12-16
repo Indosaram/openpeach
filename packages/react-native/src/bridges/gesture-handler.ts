@@ -1320,12 +1320,39 @@ export function useRaceGestures(...gestures: GestureDescriptor[]): GestureDescri
   return Gesture.Race(...gestures);
 }
 
+// Standard React Native Gesture Handler component wrappers
+function createPassthroughHost(hostType: string) {
+  return function GesturePassthrough(props: Record<string, any>) {
+    const { children, ...rest } = props ?? {};
+    return React.createElement(hostType, rest, children);
+  };
+}
+
+export const TouchableOpacity = createPassthroughHost('Pressable');
+export const TouchableHighlight = createPassthroughHost('Pressable');
+export const TouchableWithoutFeedback = createPassthroughHost('Pressable');
+export const RectButton = createPassthroughHost('Pressable');
+export const BorderlessButton = createPassthroughHost('Pressable');
+export const BaseButton = createPassthroughHost('Pressable');
+export const ScrollView = createPassthroughHost('ScrollView');
+export const FlatList = createPassthroughHost('FlatList');
+export const TextInput = createPassthroughHost('TextInput');
+
 export default {
   Directions,
   State,
   Gesture,
   GestureHandlerRootView,
   GestureDetector,
+  TouchableOpacity,
+  TouchableHighlight,
+  TouchableWithoutFeedback,
+  RectButton,
+  BorderlessButton,
+  BaseButton,
+  ScrollView,
+  FlatList,
+  TextInput,
   useTapGesture,
   usePanGesture,
   usePinchGesture,
