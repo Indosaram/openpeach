@@ -33,6 +33,12 @@ import CanvasKitInit, {
   type TypefaceFontProvider,
 } from 'canvaskit-wasm';
 import {
+  attachSkiaFontProvider,
+  clearRegisteredSkiaFonts,
+  getRegisteredSkiaFonts,
+  registerSkiaFont,
+} from './font-registry.ts';
+import {
   setTextMeasurer,
   type DamageRect,
   type GlassEffectDescriptor,
@@ -41,6 +47,8 @@ import {
   type TextLineMetric,
   type TextMetrics,
 } from './scene.ts';
+
+export { registerSkiaFont, getRegisteredSkiaFonts, clearRegisteredSkiaFonts };
 
 export interface SkiaTextMetrics extends TextMetrics {
   lineMetrics: TextLineMetric[];
@@ -185,6 +193,10 @@ function initFontProvider(ck: CanvasKit): { fontProvider: TypefaceFontProvider; 
     } catch {
       // Gracefully ignore missing/unreadable system fonts
     }
+  }
+
+  if (attachSkiaFontProvider(provider) > 0) {
+    loadedAny = true;
   }
 
   fontProviderInstance = provider;

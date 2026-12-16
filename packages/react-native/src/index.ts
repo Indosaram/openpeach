@@ -14,6 +14,7 @@ import {
 } from '../../core/src/ios-chrome.ts';
 import type { SceneNodeInput, VirtualizationMetadata } from '../../core/src/scene.ts';
 import { computeVirtualWindow } from '../../core/src/scroll-physics.ts';
+import { Linking } from './bridges/expo-core.ts';
 
 /**
  * Returns true when invoked inside an active React Fiber render pass
@@ -1587,11 +1588,54 @@ export default {
   Modal,
   Alert,
   PanResponder,
+  Linking,
   Platform,
   StyleSheet,
   Animated,
   NativeModules,
 };
+
+export {
+  Linking,
+  ExpoLocation,
+  ExpoImage,
+  ExpoFont,
+  ExpoImagePicker,
+  MockBridgeBus,
+  mockBridgeBus,
+  resetMockBridgeBus,
+  triggerMockDeepLink,
+  PermissionStatus,
+  Accuracy,
+  MediaTypeOptions,
+  type BridgePermissionKey,
+  type BridgePermissionValue,
+  type PermissionStatusValue,
+  type PermissionResponse,
+  type BridgeCallLogEntry,
+  type LocationObjectCoords,
+  type LocationObject,
+  type MockLocationOverride,
+  type LocationOptions,
+  type LocationSubscription,
+  type LocationCallback,
+  type ExpoImageContentFit,
+  type ExpoImageSource,
+  type ExpoImagePlaceholder,
+  type ExpoImageTransition,
+  type ExpoImageProps,
+  type FontSource,
+  type ImagePickerAsset,
+  type ImagePickerResult,
+  type ImagePickerOptions,
+  type BrowserFilePickerHandler,
+  type FontRegistryHook,
+  type LinkingSubscription,
+  type LinkingUrlListener,
+  type MockBridgeState,
+  type MockBridgeStateListener,
+  type BridgeCallLogListener,
+} from './bridges/expo-core.ts';
 
 // ============================================================================
 // M4 Re-exports: Native Module Compiler, Metro-Compat Bun Bundler, RN Runner
