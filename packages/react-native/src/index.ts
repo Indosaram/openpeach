@@ -1724,3 +1724,25 @@ export {
   type BundledResolvedProject,
 } from './project-resolver.ts';
 
+export {
+  AsyncStorage,
+  SecureStore,
+  SecureStoreInvalidKeyError,
+  SECURE_STORE_INVALID_KEY_MESSAGE,
+  validateSecureStoreKey,
+  createStorageBridges,
+  configureStorageBridges,
+  reloadStorageBridges,
+  resetStorageBridges,
+  type StorageNamespace,
+  type StorageBackendMode,
+  type StorageBridgeConfig,
+  type ResetStorageOptions,
+  type AsyncStorageCallback,
+  type AsyncStorageMultiCallback,
+  type AsyncStorageStatic,
+  type SecureStoreOptions,
+  type SecureStoreStatic,
+  type StorageBridgeInstance,
+} from './bridges/storage.ts';
+
