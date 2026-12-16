@@ -742,17 +742,29 @@ export function computeLayout(
     const cs = child.style ?? {};
     const absW = cs.width ?? (cs.left != null && cs.right != null ? Math.max(0, width - cs.left - cs.right) : width);
     const absH = cs.height ?? (cs.top != null && cs.bottom != null ? Math.max(0, finalH - cs.top - cs.bottom) : finalH);
+    const rightAnchoredHug = cs.left == null && cs.right != null && cs.width == null;
+    const bottomAnchoredHug = cs.top == null && cs.bottom != null && cs.height == null;
     const absX =
       available.x +
-      (cs.left != null ? cs.left : cs.right != null ? width - absW - cs.right : 0);
+      (cs.left != null ? cs.left : cs.right != null && !rightAnchoredHug ? width - absW - cs.right : 0);
     const absY =
       available.y +
-      (cs.top != null ? cs.top : cs.bottom != null ? finalH - absH - cs.bottom : 0);
-    return computeLayout(
+      (cs.top != null ? cs.top : cs.bottom != null && !bottomAnchoredHug ? finalH - absH - cs.bottom : 0);
+    const laid = computeLayout(
       child,
       { x: absX, y: absY, width: absW, height: absH },
       { stretchCrossAxis: false, theme: activeTheme }
     );
+    const shiftX = rightAnchoredHug
+      ? available.x + width - laid.modelRect.width - cs.right! - laid.modelRect.x
+      : 0;
+    const shiftY = bottomAnchoredHug
+      ? available.y + finalH - laid.modelRect.height - cs.bottom! - laid.modelRect.y
+      : 0;
+    if (shiftX !== 0 || shiftY !== 0) {
+      shiftLayoutSubtree(laid, shiftX, shiftY);
+    }
+    return laid;
   });
 
   // Preserve original child z-order

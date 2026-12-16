@@ -1,0 +1,76 @@
+# OpenPeach 1.0 — Todo 22 Unified CI & Visual QA Report
+
+- **Branch**: `ulw/t22-unified-qa`
+- **Base (`main`)**: `70e56a4333af812bd0b82baf47d7ee288e91e3a6`
+- **Merged (`ulw/t21-ten-app-bench`)**: `417e3a72845f2a6db65fa65703f818cdf06a00e2` (merge commit `593efbd`)
+- **Timestamp**: 2026-12-16T14:30:12+09:00
+
+## 1. Full `bun test` CI Gate
+- **Command**: `bun test` (full repository suite)
+- **Result**: **196 pass, 0 fail** (`3604 expect()` calls across `37` test files, `89.45s`)
+- **Integration & Visual Fixes Verified**:
+  1. `packages/core/test/p2-p3-browser-e2e.test.ts`: Increased headless Chrome `--window-size` from `1280,1040` to `1440,1240` so the StickerSmash bottom EmojiPicker modal (`pick-emoji1`) remains inside the viewport below the expanded multi-device/theme toolbar.
+  2. `packages/core/src/scene.ts`: Fixed `position: 'absolute'` right/bottom-anchored hug-content layout (`left == null && right != null && width == null`) to anchor against the laid-out child width after `computeLayout`, placing the `swiftui-iexpense` circular `+` toolbar button accurately in the top-right corner (`0.1713%` RGBA diff).
+  3. `packages/react-native/src/rn-runner.ts`: Fixed `applyReactNativeFlexLayout` shrink-to-fit width calculation for `flexDirection: 'row'` containers to sum child widths + margins + gaps rather than taking `Math.max`, eliminating right-edge text clipping on the `expo-stickersmash` `"Choose a photo"` pill button (`0.4013%` RGBA diff).
+  4. `packages/web/public/openpeach-browser-runtime.js`: Rebuilt cleanly via `bun packages/web/scripts/build-browser.ts` (`187.7KB`).
+
+## 2. 10-App Benchmark RGBA Diff Summary (`1206x2622 @3x`)
+| App ID | Framework | RGBA Diff vs Simulator | Gate (< 1.0%) |
+| --- | --- | ---: | --- |
+| `expo-blank` | React Native / Expo | 0.3187% | PASS |
+| `expo-stickersmash` | React Native / Expo | 0.4013% | PASS |
+| `expo-typescript-starter` | React Native / Expo | 0.6519% | PASS |
+| `react-native-calculator` | React Native / Expo | 0.8634% | PASS |
+| `expo-with-react-navigation` | React Native / Expo | 0.9114% | PASS |
+| `swiftui-landmarks` | SwiftUI | 0.7899% | PASS |
+| `swiftui-wesplit` | SwiftUI | 0.8552% | PASS |
+| `swiftui-iexpense` | SwiftUI | 0.1713% | PASS |
+| `swiftui-cupcake-corner` | SwiftUI | 0.6289% | PASS |
+| `swiftui-bucketlist` | SwiftUI | 0.2187% | PASS |
+
+## 3. Unified `agy` Visual QA Gate (41 Artifacts Inspected)
+- **Command**: `agy --dangerously-skip-permissions --disable-slash-commands -p ...`
+- **Artifacts**: 10 benchmark apps (30 PNGs: baseline + OpenPeach render + diff heatmap), 3 Dark Mode & Dynamic Type PNGs, 3 Multi-Device preset PNGs, 3 Mock Control Panel & C3 Bridge PNGs, and 2 Live/Offline MapView PNGs.
+
+### Per-Item Verdicts
+1. **Benchmark Apps (10/10 pass, 0 fail)**:
+   - `expo-blank`: **PASS** — White canvas, status bar, and centered `"Universal React with Expo"` text match closely.
+   - `expo-stickersmash`: **PASS** — Dark charcoal background, white status bar, rounded corgi photo, yellow `"Choose a photo"` pill button with icon (zero clipping), and `"Use this photo"` text align tightly.
+   - `expo-typescript-starter`: **PASS_WITH_MINOR_DIFF** — Clean white canvas and typography with a minor ~1-line vertical centering offset relative to Simulator.
+   - `expo-with-react-navigation`: **PASS_WITH_MINOR_DIFF** — Header React graphic, `"Welcome! 👋"`, Steps 1–3, and floating pill tab bar align closely with minor Explore icon orientation and active pill width diffs.
+   - `react-native-calculator`: **PASS** — Dark slate canvas, bordered inputs, and 3×3 navy currency grid align pixel-for-pixel.
+   - `swiftui-bucketlist`: **PASS** — Centered iOS blue `"Unlock Places"` pill button matches geometry and color cleanly.
+   - `swiftui-cupcake-corner`: **PASS_WITH_MINOR_DIFF** — Grouped form layout, title, toggle, stepper, and disclosure row match closely with minor picker chevron and stepper `−` contrast diffs.
+   - `swiftui-iexpense`: **PASS** — Large bold `"iExpense"` title and top-right circular `+` toolbar button with soft shadow match closely.
+   - `swiftui-landmarks`: **PASS** — Large `"Landmarks"` title, grouped card, `"Favorites only"` toggle, all 8 thumbnails, stars, dividers, and chevrons match tightly.
+   - `swiftui-wesplit`: **PASS_WITH_MINOR_DIFF** — Grouped form structure and 5-segment tip control align faithfully with minor US vs KR currency locale (`$0.00` vs `₩0`) and picker chevron diffs.
+2. **Dark Mode & Dynamic Type (3/3 pass, 0 fail)**:
+   - `theme-light.png`: **PASS** — Crisp `#F2F2F7` / `#FFFFFF` semantic hierarchy, dark status bar polarity, `#007AFF` accent.
+   - `theme-dark.png`: **PASS** — True `#000000` / `#1C1C1E` dark hierarchy, white status bar polarity, `#0A84FF` accent.
+   - `theme-dark-dt13.png`: **PASS** — Smooth 1.30x Dynamic Type reflow with zero text clipping or overlap.
+3. **Multi-Device Presets (3/3 pass, 0 fail)**:
+   - `device-iphone-17-pro.png`: **PASS** — Dynamic Island cutout, 59pt/34pt safe areas, iOS chrome (`402×874 @3x`).
+   - `device-ipad-pro-11.png`: **PASS** — iPadOS status bar, no cutout, responsive split-view (`834×1194 @2x`).
+   - `device-pixel-9.png`: **PASS** — Punch-hole cutout, Android Material status/gesture bar, responsive cards (`412×915 @2.625x`).
+4. **Mock Control Panel & C3 Bridges (3/3 pass, 0 fail)**:
+   - `mock-panel-open.png`: **PASS** — Non-overlapping right-hand drawer beside device preview with all controls and live bridge log.
+   - `c3-e2e-tokyo-photo.png`: **PASS** — Tokyo GPS, `GRANTED` badge, `© OpenStreetMap` tiled map, `tokyo-neon.svg`, and `myapp://profile/42` deep link verified.
+   - `c3-e2e-permission-denied.png`: **PASS** — Red `DENIED` badge and `LOCATION PERMISSION DENIED` fallback card rendered cleanly.
+5. **Live & Offline MapView (2/2 pass, 0 fail)**:
+   - `mapview-seoul-online-attribution.png`: **PASS_WITH_MINOR_DIFF** — Seamless multi-tile raster stitching with crisp `© OpenStreetMap` attribution pill (local mock tile server).
+   - `mapview-seoul-offline-fallback.png`: **PASS** — Crisp deterministic offline vector fallback with zero seams and omitted online attribution.
+
+OVERALL_VISUAL_VERDICT: PASS_WITH_MINOR_DIFF
+FAIL_COUNT: 0
+
+## 4. Bun-Only & Hygiene Verification
+- **Bun-only CLI audit (`grep -rnE '\b(node|npm|npx)\s+' package.json scripts/`)**: `ZERO_MATCHES` (0 CLI invocations of `node`, `npm`, or `npx`).
+- **`external-apps/` cleanliness (6/6 repositories)**:
+  - `external-apps/HackingWithSwift`: `git status --short` = `""`, `git diff` = `0` lines
+  - `external-apps/SwiftUI-Landmarks`: `git status --short` = `""`, `git diff` = `0` lines
+  - `external-apps/expo-examples`: `git status --short` = `""`, `git diff` = `0` lines
+  - `external-apps/expo-typescript-starter`: `git status --short` = `""`, `git diff` = `0` lines
+  - `external-apps/expo-upstream`: `git status --short` = `""`, `git diff` = `0` lines
+  - `external-apps/react-native-calculator`: `git status --short` = `""`, `git diff` = `0` lines
+- **Temp files (`/tmp/openpeach*`)**: Cleaned (0 remaining).
+- **Stray processes (`ps aux`)**: 0 stray openpeach or headless Chrome processes.

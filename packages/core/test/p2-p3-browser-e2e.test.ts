@@ -178,7 +178,7 @@ describe('P2 + P3 Browser-Native SwiftWasm & Real-Time Interaction E2E', () => {
             '--headless=new',
             `--remote-debugging-port=${cdpPort}`,
             `--user-data-dir=${userDataDir}`,
-            '--window-size=1280,1040',
+            '--window-size=1440,1240',
             '--no-first-run',
             '--no-default-browser-check',
             '--disable-background-networking',

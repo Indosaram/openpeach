@@ -244,8 +244,16 @@ export function applyReactNativeFlexLayout(
     style.width == null &&
     flowChildren.length > 0
   ) {
-    const maxChildW = Math.max(...flowChildren.map((c) => c.modelRect.width));
-    const fitW = Math.min(containerRect?.width ?? innerW, maxChildW + padLeft + padRight);
+    const childrenW =
+      direction === 'row'
+        ? flowChildren.reduce((sum, c) => {
+            const cs = c.style ?? {};
+            const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
+            const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
+            return sum + ml + c.modelRect.width + mr;
+          }, 0) + totalGap
+        : Math.max(...flowChildren.map((c) => c.modelRect.width));
+    const fitW = Math.min(containerRect?.width ?? innerW, childrenW + padLeft + padRight);
     if (fitW > 0 && fitW < node.modelRect.width) {
       node.modelRect.width = Math.round(fitW * 100) / 100;
       node.presentationRect = { ...node.modelRect };

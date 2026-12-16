@@ -1,7 +1,7 @@
 {
   "taskId": "task-21",
   "plan": "openpeach-1-0-complete",
-  "timestamp": "2026-12-16T05:04:14.168Z",
+  "timestamp": "2026-12-16T05:26:10.764Z",
   "simulator": {
     "name": "CW-iPhone17",
     "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
@@ -15,7 +15,7 @@
   "passed": 10,
   "failed": 0,
   "maxDiffPercent": 0.9114,
-  "averageDiffPercent": 0.6236,
+  "averageDiffPercent": 0.5811,
   "apps": [
     {
       "id": "expo-blank",
@@ -38,9 +38,9 @@
       "framework": "react-native",
       "width": 1206,
       "height": 2622,
-      "diffPixels": 25579,
+      "diffPixels": 12691,
       "totalPixels": 3162132,
-      "diffPercent": 0.8089,
+      "diffPercent": 0.4013,
       "passed": true,
       "usedNative": true,
       "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/expo-stickersmash.png",
@@ -128,9 +128,9 @@
       "framework": "swiftui",
       "width": 1206,
       "height": 2622,
-      "diffPixels": 5987,
+      "diffPixels": 5416,
       "totalPixels": 3162132,
-      "diffPercent": 0.1893,
+      "diffPercent": 0.1713,
       "passed": true,
       "usedNative": true,
       "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/swiftui-iexpense.png",
