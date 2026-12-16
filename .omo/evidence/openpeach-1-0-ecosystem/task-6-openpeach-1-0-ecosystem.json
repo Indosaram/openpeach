@@ -1,0 +1,78 @@
+{
+  "task_id": "todo-6-fonts-and-package-paths",
+  "plan": ".omo/plans/openpeach-1-0-ecosystem.md",
+  "branch": "ulw/e1-t06-fonts-paths",
+  "worktree": "/Users/indo/code/project/openpeach-wt/e1-t06-fonts-paths",
+  "timestamp": "2026-12-16T16:28:00+09:00",
+  "status": "passed",
+  "deliverables": {
+    "bundled_fonts": {
+      "dir": "packages/core/assets/fonts",
+      "files": [
+        {
+          "name": "Inter-Variable.ttf",
+          "bytes": 876576,
+          "license": "OFL-1.1",
+          "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf"
+        },
+        {
+          "name": "JetBrainsMono-Variable.ttf",
+          "bytes": 187208,
+          "license": "OFL-1.1",
+          "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf"
+        },
+        {
+          "name": "LICENSE.txt",
+          "bytes": 5007,
+          "license": "OFL-1.1"
+        }
+      ],
+      "total_bytes": 1068791,
+      "under_2mb_budget": true,
+      "copied_from_system_library_fonts": false
+    },
+    "package_paths_module": "packages/core/src/package-paths.ts",
+    "font_registry_module": "packages/core/src/font-registry.ts",
+    "core_index_exports": "packages/core/src/index.ts",
+    "cli_updated": "packages/cli/src/cli.ts",
+    "tdd_test_suite": "packages/core/test/font-and-package-paths.test.ts"
+  },
+  "verifications": [
+    {
+      "name": "tdd_font_and_package_paths_disabled_system_fonts",
+      "command": "OPENPEACH_DISABLE_SYSTEM_FONTS=1 bun test packages/core/test/font-and-package-paths.test.ts",
+      "exit_code": 0,
+      "passed": 7,
+      "failed": 0,
+      "assertions": 65,
+      "notes": "Verified CanvasKit resolution, bundled font loading (<2 MB), visible sans & mono glyph pixel rendering in CanvasKit SW surface, malformed/missing OPENPEACH_FONT_DIR graceful fallback, and cross-platform darwin/linux system font opt-in rules."
+    },
+    {
+      "name": "cli_live_http_endpoints_smoke",
+      "command": "OPENPEACH_DISABLE_SYSTEM_FONTS=1 OPENPEACH_FONT_DIR=/nonexistent bun -e '<fetch /canvaskit/* and /fonts/* from cli.ts serve>'",
+      "exit_code": 0,
+      "endpoints": {
+        "/canvaskit/canvaskit.js": { "status": 200, "bytes": 120877 },
+        "/canvaskit/canvaskit.wasm": { "status": 200, "bytes": 7317345 },
+        "/fonts/SFNS.ttf": { "status": 200, "bytes": 876576 },
+        "/fonts/SFNSMono.ttf": { "status": 200, "bytes": 187208 },
+        "/fonts/Inter-Variable.ttf": { "status": 200, "bytes": 876576 },
+        "/fonts/JetBrainsMono-Variable.ttf": { "status": 200, "bytes": 187208 }
+      }
+    },
+    {
+      "name": "full_core_and_cli_test_suite",
+      "command": "bun test packages/core/test/ packages/cli/test/",
+      "passed": 94,
+      "failed": 10,
+      "notes": "All 94 worktree-runnable tests (including all Chrome E2E, Skia, HMR, CLI, device-presets, theme, scroll, focus, and font/path tests) passed. The 10 failures are exclusively due to gitignored local artifacts absent in a fresh worktree (external-apps/*, native/engine/build/libopenpeach_engine.dylib, packages/web/public/openpeach_landmarks.wasm); zero regressions from this task."
+    }
+  ],
+  "adversarial_checks": {
+    "malformed_input": "OPENPEACH_FONT_DIR=/nonexistent, empty dir, and regular file all fall back cleanly to bundled packages/core/assets/fonts/ with fallbackReason and zero crash.",
+    "stale_state": "Re-ran TDD test suite and CLI HTTP smoke test after all edits; restored unrelated .omo/ evidence files touched by E2E suite.",
+    "dirty_worktree": "Verified clean git status after atomic commit.",
+    "misleading_success_output": "Verified actual rendered RGBA glyph pixel counts (>100 dark pixels each for sans and mono) in CanvasKit and exact HTTP 200 response byte lengths matching bundled TTFs.",
+    "ownership_guard": "git diff --name-only main excludes packages/core/src/skia-renderer.ts and external-apps/."
+  }
+}
