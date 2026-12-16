@@ -2433,6 +2433,31 @@ export function createProjectResolverPlugin(
         };
       });
 
+      // 7b. Relative source imports inside the resolved project directory
+      // (ensures deterministic `.ts`/`.tsx`/`.js`/platform extension resolution
+      // even when Bun.build runs inside a parent ESM workspace package).
+      const resolvedProjectRoot = path.resolve(resolved.projectDir);
+      const resolvedProjectRootPrefix = resolvedProjectRoot.endsWith(path.sep)
+        ? resolvedProjectRoot
+        : `${resolvedProjectRoot}${path.sep}`;
+      build.onResolve({ filter: /^\.\.?\// }, (args) => {
+        if (args.namespace !== 'file' || !args.resolveDir) return undefined;
+        if (STATIC_ASSET_EXT_REGEX.test(args.path)) return undefined;
+        const absResolveDir = path.resolve(args.resolveDir);
+        if (
+          absResolveDir !== resolvedProjectRoot &&
+          !absResolveDir.startsWith(resolvedProjectRootPrefix)
+        ) {
+          return undefined;
+        }
+        const candidate = path.resolve(absResolveDir, args.path);
+        const resolvedFile = resolveWithExtensions(candidate, platform);
+        if (resolvedFile && !STATIC_ASSET_EXT_REGEX.test(resolvedFile)) {
+          return { path: resolvedFile };
+        }
+        return undefined;
+      });
+
       // 8. Local project `node_modules` pure-JS package resolution (plus optional external overlay dirs)
       const extraSearchDirs = (options.extraNodeModulesDirs ?? []).map((d) => {
         const resolvedOverlay = path.resolve(d);
