@@ -206,10 +206,26 @@ public protocol EnvironmentKey {
     static var defaultValue: Self.Value { get }
 }
 
+public enum ScenePhase: String, Hashable, Sendable {
+    case active
+    case inactive
+    case background
+}
+
+public enum UserInterfaceSizeClass: String, Hashable, Sendable {
+    case compact
+    case regular
+}
+
 public struct EnvironmentValues: @unchecked Sendable {
     public var colorScheme: ColorScheme
     public var dynamicTypeScale: Double
     public var dismiss: DismissAction { DismissAction() }
+    public var accessibilityDifferentiateWithoutColor: Bool = false
+    public var accessibilityVoiceOverEnabled: Bool = false
+    public var scenePhase: ScenePhase = .active
+    public var horizontalSizeClass: UserInterfaceSizeClass? = .compact
+    public var verticalSizeClass: UserInterfaceSizeClass? = .regular
     private var customValues: [ObjectIdentifier: Any] = [:]
 
     public init(
@@ -1322,6 +1338,36 @@ public struct Color: ShapeStyle, View, Equatable, Sendable, OpenPeachSceneEmit {
         self.hex = hex
     }
 
+    public init(red: Double, green: Double, blue: Double, opacity: Double = 1.0) {
+        let r = max(0, min(255, Int((red * 255.0).rounded())))
+        let g = max(0, min(255, Int((green * 255.0).rounded())))
+        let b = max(0, min(255, Int((blue * 255.0).rounded())))
+        let a = max(0, min(255, Int((opacity * 255.0).rounded())))
+        let hexDigits = Array("0123456789ABCDEF")
+        func byteHex(_ v: Int) -> String {
+            String([hexDigits[(v >> 4) & 0xF], hexDigits[v & 0xF]])
+        }
+        if a >= 255 {
+            self.hex = "#\(byteHex(r))\(byteHex(g))\(byteHex(b))"
+        } else {
+            self.hex = "#\(byteHex(r))\(byteHex(g))\(byteHex(b))\(byteHex(a))"
+        }
+    }
+
+    public func opacity(_ opacity: Double) -> Color {
+        let clamped = max(0.0, min(1.0, opacity.isFinite ? opacity : 1.0))
+        let a = max(0, min(255, Int((clamped * 255.0).rounded())))
+        let hexDigits = Array("0123456789ABCDEF")
+        let aHex = String([hexDigits[(a >> 4) & 0xF], hexDigits[a & 0xF]])
+        let clean = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+        if clean.count == 6 {
+            return Color(hex: "#\(clean)\(aHex)")
+        } else if clean.count == 8 {
+            return Color(hex: "#\(clean.prefix(6))\(aHex)")
+        }
+        return self
+    }
+
     public static let yellow = Color(hex: "#FFCC00")
     public static let gray = Color(hex: "#8E8E93")
     public static let white = Color(hex: "#FFFFFF")
@@ -1367,6 +1413,44 @@ public struct Font: Equatable, Sendable {
     public static let body = Font(size: 17, weight: "400")
     public static let subheadline = Font(size: 15, weight: "400")
     public static let caption = Font(size: 12, weight: "400")
+
+    public enum Weight: String, Hashable, Sendable {
+        case ultraLight = "100"
+        case thin = "200"
+        case light = "300"
+        case regular = "400"
+        case medium = "500"
+        case semibold = "600"
+        case bold = "700"
+        case heavy = "800"
+        case black = "900"
+    }
+
+    public func bold() -> Font {
+        Font(size: size, weight: "700")
+    }
+
+    public func weight(_ weight: Font.Weight) -> Font {
+        Font(size: size, weight: weight.rawValue)
+    }
+}
+
+public enum TextAlignment: String, Hashable, Sendable {
+    case leading
+    case center
+    case trailing
+}
+
+public enum Axis: Int8, CaseIterable, Hashable, Sendable {
+    case horizontal
+    case vertical
+
+    public struct Set: OptionSet, Hashable, Sendable {
+        public let rawValue: Int8
+        public init(rawValue: Int8) { self.rawValue = rawValue }
+        public static let horizontal = Axis.Set(rawValue: 1 << 0)
+        public static let vertical = Axis.Set(rawValue: 1 << 1)
+    }
 }
 
 public struct HorizontalAlignment: Equatable, Sendable {
@@ -1831,6 +1915,12 @@ public struct Image: View, OpenPeachSceneEmit {
         self.uiImage = nil
     }
 
+    public init(decorative name: String) {
+        self.name = name
+        self.systemName = nil
+        self.uiImage = nil
+    }
+
     public init(systemName: String) {
         self.name = nil
         self.systemName = systemName
@@ -2061,9 +2151,13 @@ public struct Group<Content: View>: View, OpenPeachSceneEmit {
 
 public struct ScrollView<Content: View>: View, OpenPeachSceneEmit {
     public typealias Body = Never
+    private let axes: Axis.Set
+    private let showsIndicators: Bool
     private let content: Content
 
-    public init(@ViewBuilder content: () -> Content) {
+    public init(_ axes: Axis.Set = .vertical, showsIndicators: Bool = true, @ViewBuilder content: () -> Content) {
+        self.axes = axes
+        self.showsIndicators = showsIndicators
         self.content = content()
     }
 
@@ -2071,7 +2165,14 @@ public struct ScrollView<Content: View>: View, OpenPeachSceneEmit {
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
         let raw = evaluateOpenPeachView(content, context: context)
-        return OpenPeachSceneNode(type: "ScrollView", children: flattenTupleChildren(raw))
+        var meta: [String: Any] = [:]
+        if axes.contains(.horizontal) && !axes.contains(.vertical) {
+            meta["axis"] = "horizontal"
+        }
+        if !showsIndicators {
+            meta["showsIndicators"] = false
+        }
+        return OpenPeachSceneNode(type: "ScrollView", children: flattenTupleChildren(raw), meta: meta)
     }
 }
 
@@ -2325,6 +2426,57 @@ extension View {
         }
     }
 
+    public func frame(
+        minWidth: CGFloat? = nil,
+        idealWidth: CGFloat? = nil,
+        maxWidth: CGFloat? = nil,
+        minHeight: CGFloat? = nil,
+        idealHeight: CGFloat? = nil,
+        maxHeight: CGFloat? = nil,
+        alignment: Alignment = .center
+    ) -> ModifiedView<Self> {
+        ModifiedView(
+            content: self,
+            contextTransform: { ctx in
+                let nextW: CGFloat
+                if let maxWidth, maxWidth.isFinite {
+                    nextW = min(ctx.proposedSize.width, maxWidth)
+                } else if let idealWidth, idealWidth.isFinite {
+                    nextW = idealWidth
+                } else if let minWidth, minWidth.isFinite {
+                    nextW = max(ctx.proposedSize.width, minWidth)
+                } else {
+                    nextW = ctx.proposedSize.width
+                }
+                let nextH: CGFloat
+                if let maxHeight, maxHeight.isFinite {
+                    nextH = min(ctx.proposedSize.height, maxHeight)
+                } else if let idealHeight, idealHeight.isFinite {
+                    nextH = idealHeight
+                } else if let minHeight, minHeight.isFinite {
+                    nextH = max(ctx.proposedSize.height, minHeight)
+                } else {
+                    nextH = ctx.proposedSize.height
+                }
+                return ctx.withProposedSize(CGSize(width: max(0, nextW), height: max(0, nextH)))
+            }
+        ) { node in
+            if let maxWidth, maxWidth == .infinity {
+                node.style.width = nil
+                node.meta["maxWidth"] = "infinity"
+            } else if let maxWidth, maxWidth.isFinite {
+                node.style.width = Double(maxWidth)
+            }
+            if let maxHeight, maxHeight == .infinity {
+                node.style.height = nil
+                node.meta["maxHeight"] = "infinity"
+            } else if let maxHeight, maxHeight.isFinite {
+                node.style.height = Double(maxHeight)
+            }
+            node.style.alignment = alignment.rawValue
+        }
+    }
+
     public func opacity(_ opacity: Double) -> ModifiedView<Self> {
         ModifiedView(content: self) { node in
             node.style.opacity = max(0.0, min(1.0, opacity))
@@ -2521,6 +2673,7 @@ extension View {
 
     public func sheet<Content: View>(
         isPresented: Binding<Bool>,
+        onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) -> ModifiedView<Self> {
         let presented = isPresented.wrappedValue
@@ -2530,7 +2683,10 @@ extension View {
                 let ctx = EnvironmentStack.current
                 let dismissId = "sheet:dismiss"
                 let scopedDismissId = "sheet:dismiss:\(ctx.structuralPath)"
-                let dismissAction: () -> Void = { isPresented.wrappedValue = false }
+                let dismissAction: () -> Void = {
+                    isPresented.wrappedValue = false
+                    onDismiss?()
+                }
                 ctx.actionRegistry.register(id: dismissId, action: dismissAction)
                 ctx.actionRegistry.register(id: scopedDismissId, action: dismissAction)
                 let sheetNode = evaluateOpenPeachView(sheetView, context: ctx.withChildPath("sheet"))
@@ -2650,16 +2806,26 @@ public struct DragGesture {
     public struct Value {
         public var location: (x: Double, y: Double)
         public var startLocation: (x: Double, y: Double)
-        public var translation: (width: Double, height: Double)
+        public var translation: CGSize
 
         public init(
             location: (x: Double, y: Double) = (0, 0),
             startLocation: (x: Double, y: Double) = (0, 0),
-            translation: (width: Double, height: Double) = (0, 0)
+            translation: CGSize = .zero
         ) {
             self.location = location
             self.startLocation = startLocation
             self.translation = translation
+        }
+
+        public init(
+            location: (x: Double, y: Double) = (0, 0),
+            startLocation: (x: Double, y: Double) = (0, 0),
+            translation: (width: Double, height: Double)
+        ) {
+            self.location = location
+            self.startLocation = startLocation
+            self.translation = CGSize(width: translation.width, height: translation.height)
         }
     }
 
@@ -3141,6 +3307,62 @@ public struct TextField: View, OpenPeachSceneEmit {
                 "value": formattedValue
             ]
         )
+    }
+}
+
+public struct TextEditor: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let text: String
+
+    public init(text: Binding<String>) {
+        self.text = text.wrappedValue
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(
+            type: "TextField",
+            text: text,
+            meta: [
+                "multiline": "true",
+                "value": text
+            ]
+        )
+    }
+}
+
+public struct Menu<Label: View, Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let label: Label
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
+        self.content = content()
+        self.label = label()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let labelNode = evaluateOpenPeachView(label, context: context)
+        let contentNode = evaluateOpenPeachView(content, context: context)
+        var node = labelNode
+        node.meta["role"] = "menu"
+        node.meta["menuChildCount"] = String(flattenTupleChildren(contentNode).count)
+        return node
+    }
+}
+
+extension Menu where Label == Text {
+    public init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.init(content: content, label: { Text(title) })
+    }
+}
+
+extension Menu where Label == SwiftUI.Label<Text, Image> {
+    public init(_ title: String, systemImage: String, @ViewBuilder content: () -> Content) {
+        self.init(content: content, label: { SwiftUI.Label(title, systemImage: systemImage) })
     }
 }
 
@@ -3668,6 +3890,18 @@ extension View {
         )
     }
 
+    public func onTapGesture(count: Int = 1, perform action: @escaping () -> Void) -> ModifiedView<Self> {
+        let tapAction = action
+        return ModifiedView(content: self) { node in
+            let ctx = EnvironmentStack.current
+            let actionId = "tap:\(ctx.structuralPath)"
+            ctx.actionRegistry.register(id: actionId, action: tapAction)
+            node.meta["onTapGesture"] = true
+            node.meta["tapCount"] = count
+            node.meta["actionId"] = actionId
+        }
+    }
+
     public func onTapGesture(perform action: @escaping (CGPoint) -> Void) -> ModifiedView<Self> {
         _ = action
         return ModifiedView(content: self) { node in
@@ -3679,6 +3913,285 @@ extension View {
         ModifiedView(content: self) { node in
             node.style.backgroundColor = style.hex
         }
+    }
+
+    public func background<V: View>(_ background: V?, alignment: Alignment = .center) -> ModifiedView<Self> {
+        _ = alignment
+        let bgNode = background.map { evaluateOpenPeachView($0, context: EnvironmentStack.current) }
+        return ModifiedView(content: self) { node in
+            if let bgColor = bgNode?.style.backgroundColor, node.style.backgroundColor == nil {
+                node.style.backgroundColor = bgColor
+            }
+            if bgNode != nil {
+                node.meta["hasBackgroundView"] = true
+            }
+        }
+    }
+
+    public func allowsHitTesting(_ enabled: Bool) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["allowsHitTesting"] = enabled
+        }
+    }
+
+    public func accessibilityHidden(_ hidden: Bool) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["accessibilityHidden"] = hidden
+        }
+    }
+
+    public func accessibilityAddTraits(_ traits: AccessibilityTraits) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["accessibilityTraits"] = traits.rawValue
+        }
+    }
+
+    public func accessibilityLabel(_ label: String) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["accessibilityLabel"] = label
+        }
+    }
+
+    public func accessibilityHint(_ hint: String) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["accessibilityHint"] = hint
+        }
+    }
+
+    public func onReceive<P: OpenPeachPublisher>(
+        _ publisher: P,
+        perform action: @escaping (P.Output) -> Void
+    ) -> ModifiedView<Self> {
+        _ = publisher
+        _ = action
+        return ModifiedView(content: self) { node in
+            node.meta["onReceive"] = true
+        }
+    }
+
+    public func onChange<V: Equatable>(
+        of value: V,
+        _ action: @escaping () -> Void
+    ) -> ModifiedView<Self> {
+        _ = value
+        _ = action
+        return ModifiedView(content: self) { _ in }
+    }
+
+    public func onAppear(perform action: (() -> Void)? = nil) -> ModifiedView<Self> {
+        return ModifiedView(content: self) { node in
+            if let action {
+                let ctx = EnvironmentStack.current
+                let appearKey = "onAppear:\(ctx.structuralPath)"
+                let box = ctx.stateStore.box(forKey: appearKey, initial: { false })
+                if !box.value {
+                    box.value = true
+                    action()
+                }
+            }
+            node.meta["onAppear"] = true
+        }
+    }
+
+    public func fontWeight(_ weight: Font.Weight?) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            if let weight {
+                node.style.fontWeight = weight.rawValue
+            }
+        }
+    }
+
+    public func multilineTextAlignment(_ alignment: TextAlignment) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["multilineTextAlignment"] = alignment.rawValue
+        }
+    }
+
+    public func overlay<Overlay: View>(_ overlay: Overlay, alignment: Alignment = .center) -> ModifiedView<Self> {
+        self.overlay(alignment: alignment) { overlay }
+    }
+
+    public func containerRelativeFrame(
+        _ axes: Axis.Set,
+        _ length: @escaping (CGFloat, Axis) -> CGFloat
+    ) -> ModifiedView<Self> {
+        ModifiedView(
+            content: self,
+            contextTransform: { ctx in
+                var nextW = ctx.proposedSize.width
+                var nextH = ctx.proposedSize.height
+                if axes.contains(.horizontal) {
+                    nextW = max(0, length(ctx.proposedSize.width, .horizontal))
+                }
+                if axes.contains(.vertical) {
+                    nextH = max(0, length(ctx.proposedSize.height, .vertical))
+                }
+                let nextSize = CGSize(width: nextW, height: nextH)
+                return ctx.withProposedSize(nextSize, explicit: nextSize)
+            }
+        ) { node in
+            let ctx = EnvironmentStack.current
+            if axes.contains(.horizontal) {
+                node.style.width = Double(max(0, length(ctx.proposedSize.width, .horizontal)))
+            }
+            if axes.contains(.vertical) {
+                node.style.height = Double(max(0, length(ctx.proposedSize.height, .vertical)))
+            }
+        }
+    }
+}
+
+extension Shape {
+    public func strokeBorder(_ content: Color, lineWidth: CGFloat = 1) -> StrokedShape<Self> {
+        self.stroke(content, lineWidth: lineWidth)
+    }
+}
+
+public protocol OpenPeachButtonStyle {
+    var buttonStyleName: String { get }
+}
+
+public struct PlainButtonStyle: OpenPeachButtonStyle, Sendable {
+    public let buttonStyleName = "plain"
+    public init() {}
+}
+
+public struct BorderedButtonStyle: OpenPeachButtonStyle, Sendable {
+    public let buttonStyleName = "bordered"
+    public init() {}
+}
+
+public struct BorderedProminentButtonStyle: OpenPeachButtonStyle, Sendable {
+    public let buttonStyleName = "borderedProminent"
+    public init() {}
+}
+
+extension OpenPeachButtonStyle where Self == PlainButtonStyle {
+    public static var plain: PlainButtonStyle { PlainButtonStyle() }
+}
+
+extension OpenPeachButtonStyle where Self == BorderedButtonStyle {
+    public static var bordered: BorderedButtonStyle { BorderedButtonStyle() }
+}
+
+extension OpenPeachButtonStyle where Self == BorderedProminentButtonStyle {
+    public static var borderedProminent: BorderedProminentButtonStyle { BorderedProminentButtonStyle() }
+}
+
+extension View {
+    public func buttonStyle<S: OpenPeachButtonStyle>(_ style: S) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["buttonStyle"] = style.buttonStyleName
+        }
+    }
+
+    public func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> ModifiedView<Self> {
+        _ = regions
+        _ = edges
+        return ModifiedView(content: self) { node in
+            node.meta["ignoresSafeArea"] = true
+        }
+    }
+}
+
+public struct SafeAreaRegions: OptionSet, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let container = SafeAreaRegions(rawValue: 1 << 0)
+    public static let keyboard = SafeAreaRegions(rawValue: 1 << 1)
+    public static let all: SafeAreaRegions = [.container, .keyboard]
+}
+
+public struct AccessibilityTraits: OptionSet, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let isButton = AccessibilityTraits(rawValue: 1 << 0)
+    public static let isHeader = AccessibilityTraits(rawValue: 1 << 1)
+    public static let isSelected = AccessibilityTraits(rawValue: 1 << 2)
+    public static let isImage = AccessibilityTraits(rawValue: 1 << 3)
+    public static let isStaticText = AccessibilityTraits(rawValue: 1 << 4)
+}
+
+public enum ToolbarItemPlacement: String, Sendable {
+    case automatic
+    case topBarLeading
+    case topBarTrailing
+    case bottomBar
+    case navigationBarLeading
+    case navigationBarTrailing
+    case confirmationAction
+    case cancellationAction
+    case primaryAction
+    case principal
+}
+
+public struct ToolbarItem<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public let placement: ToolbarItemPlacement
+    private let content: Content
+
+    public init(placement: ToolbarItemPlacement = .automatic, @ViewBuilder content: () -> Content) {
+        self.placement = placement
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        var node = evaluateOpenPeachView(content, context: context)
+        node.meta["toolbarPlacement"] = placement.rawValue
+        return node
+    }
+}
+
+public struct EditButton: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    public init() {}
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        OpenPeachSceneNode(type: "Button", text: "Edit", meta: ["role": "editButton"])
+    }
+}
+
+public protocol OpenPeachPublisher {
+    associatedtype Output
+}
+
+public struct OpenPeachTimerPublisher: OpenPeachPublisher {
+    public typealias Output = Date
+    public let interval: TimeInterval
+    public init(interval: TimeInterval) { self.interval = interval }
+    public func autoconnect() -> OpenPeachTimerPublisher { self }
+}
+
+public struct OpenPeachRunLoop: Sendable {
+    public static let main = OpenPeachRunLoop()
+    public static let current = OpenPeachRunLoop()
+    public init() {}
+}
+
+public struct OpenPeachRunLoopMode: Sendable {
+    public static let common = OpenPeachRunLoopMode()
+    public static let `default` = OpenPeachRunLoopMode()
+    public init() {}
+}
+
+extension Timer {
+    public static func publish(
+        every interval: TimeInterval,
+        on runLoop: OpenPeachRunLoop,
+        in mode: OpenPeachRunLoopMode
+    ) -> OpenPeachTimerPublisher {
+        _ = runLoop
+        _ = mode
+        return OpenPeachTimerPublisher(interval: interval)
+    }
+}
+
+extension Shape where Self == RoundedRectangle {
+    public static func rect(cornerRadius: CGFloat) -> RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius)
     }
 }
 

@@ -56,7 +56,7 @@ public struct PersistentIdentifier: Equatable, Hashable, Codable, Sendable {
 
 // MARK: - PersistentModel Protocol
 
-public protocol PersistentModel: AnyObject, Identifiable {
+public protocol PersistentModel: AnyObject, Identifiable, Hashable {
     var persistentModelID: PersistentIdentifier { get set }
     var modelContext: ModelContext? { get set }
     static var schemaMetadata: [SchemaPropertyMetadata] { get }
@@ -67,6 +67,14 @@ public protocol PersistentModel: AnyObject, Identifiable {
 
 extension PersistentModel {
     public var id: PersistentIdentifier { persistentModelID }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.persistentModelID == rhs.persistentModelID
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(persistentModelID)
+    }
 
     public static var entityName: String {
         String(describing: Self.self)
@@ -720,5 +728,58 @@ extension View {
             configurations: [ModelConfiguration(isStoredInMemoryOnly: inMemory)]
         )
         return ModelContainerModifier(content: self, container: container)
+    }
+}
+
+public struct ModelContainerScene<Content: Scene>: Scene, OpenPeachSceneRoot {
+    public typealias Body = Never
+    public let content: Content
+    public let container: ModelContainer
+
+    public init(content: Content, container: ModelContainer) {
+        self.content = content
+        self.container = container
+    }
+
+    public var body: Never {
+        fatalError("ModelContainerScene is a primitive OpenPeachSwiftUI scene")
+    }
+
+    public func emitRootNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        ModelContainer.activeMainContext = container.mainContext
+        let nextContext = context.withEnvironmentValue(\.modelContext, container.mainContext)
+        if let root = content as? OpenPeachSceneRoot {
+            return root.emitRootNode(context: nextContext)
+        }
+        return OpenPeachSceneNode(type: "View")
+    }
+}
+
+extension Scene {
+    public func modelContainer(_ container: ModelContainer) -> ModelContainerScene<Self> {
+        ModelContainer.activeMainContext = container.mainContext
+        return ModelContainerScene(content: self, container: container)
+    }
+
+    public func modelContainer(
+        for modelType: any PersistentModel.Type,
+        inMemory: Bool = false
+    ) -> ModelContainerScene<Self> {
+        let container = ModelContainer(
+            for: [modelType],
+            configurations: [ModelConfiguration(isStoredInMemoryOnly: inMemory)]
+        )
+        return ModelContainerScene(content: self, container: container)
+    }
+
+    public func modelContainer(
+        for modelTypes: [any PersistentModel.Type],
+        inMemory: Bool = false
+    ) -> ModelContainerScene<Self> {
+        let container = ModelContainer(
+            for: modelTypes,
+            configurations: [ModelConfiguration(isStoredInMemoryOnly: inMemory)]
+        )
+        return ModelContainerScene(content: self, container: container)
     }
 }
