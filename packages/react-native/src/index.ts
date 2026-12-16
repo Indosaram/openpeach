@@ -5,6 +5,9 @@
  * (computeLayout, hitTest, findByTestId, buildAccessibilityTree, stepSpring).
  */
 
+import type { VirtualizationMetadata } from '../../core/src/scene.ts';
+import { computeVirtualWindow } from '../../core/src/scroll-physics.ts';
+
 export interface SceneStyle {
   flexDirection?: 'row' | 'column';
   flex?: number;
@@ -64,6 +67,7 @@ export interface SceneNode {
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
+  virtualization?: VirtualizationMetadata;
   disabled?: boolean;
   onPress?: () => void;
   onPressIn?: () => void;
@@ -517,8 +521,18 @@ export interface FlatListProps<ItemT> {
   data: ReadonlyArray<ItemT>;
   renderItem: (info: FlatListRenderItemInfo<ItemT>) => SceneNode;
   keyExtractor?: (item: ItemT, index: number) => string;
+  getItemLayout?: (
+    data: ReadonlyArray<ItemT> | null | undefined,
+    index: number
+  ) => { length: number; offset: number; index: number };
+  estimatedItemSize?: number;
+  viewportHeight?: number;
+  viewportWidth?: number;
+  overscan?: number;
+  virtualized?: boolean;
   horizontal?: boolean;
   scrollOffset?: number;
+  onScroll?: (offset: number) => void;
   style?: StyleProp<SceneStyle>;
   contentContainerStyle?: StyleProp<SceneStyle>;
   ListHeaderComponent?: SceneNode | (() => SceneNode | null) | null;
@@ -536,14 +550,41 @@ function resolveOptionalComponent(
 
 export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
   const children: SceneNode[] = [];
+  const resolvedStyle = resolveStyle(props.style);
+  const resolvedContentStyle = resolveStyle(props.contentContainerStyle);
+  const horizontal = Boolean(props.horizontal);
+  const scrollOffset = props.scrollOffset ?? 0;
+  const overscan = props.overscan ?? 128;
+  const virtualized = props.virtualized !== false;
+  const viewportSize = horizontal
+    ? (props.viewportWidth ?? (typeof resolvedStyle.width === 'number' ? resolvedStyle.width : 393))
+    : (props.viewportHeight ?? (typeof resolvedStyle.height === 'number' ? resolvedStyle.height : 852));
 
   const header = resolveOptionalComponent(props.ListHeaderComponent);
   if (header) children.push(header);
+  const headerSize =
+    header && typeof (horizontal ? header.style?.width : header.style?.height) === 'number'
+      ? Number(horizontal ? header.style?.width : header.style?.height)
+      : 0;
+
+  let virtualization: VirtualizationMetadata | undefined;
 
   if (props.data.length === 0) {
     const empty = resolveOptionalComponent(props.ListEmptyComponent);
     if (empty) children.push(empty);
-  } else {
+    virtualization = {
+      enabled: virtualized,
+      totalItems: 0,
+      renderedItems: 0,
+      startIndex: 0,
+      endIndex: -1,
+      overscan,
+      viewportSize,
+      totalContentSize: headerSize,
+      leadingSpacerSize: 0,
+      trailingSpacerSize: 0,
+    };
+  } else if (!virtualized) {
     props.data.forEach((item, index) => {
       const rendered = props.renderItem({ item, index });
       const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
@@ -552,22 +593,106 @@ export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
         children.push(props.ItemSeparatorComponent());
       }
     });
+  } else {
+    let peekedZero: SceneNode | null = null;
+    let itemSize: number | number[];
+    if (typeof props.estimatedItemSize === 'number' && props.estimatedItemSize > 0) {
+      itemSize = props.estimatedItemSize;
+    } else if (props.getItemLayout) {
+      const sample0 = props.getItemLayout(props.data, 0);
+      itemSize = sample0.length > 0 ? sample0.length : 56;
+    } else {
+      peekedZero = props.renderItem({ item: props.data[0]!, index: 0 });
+      const dim = horizontal ? peekedZero.style?.width : peekedZero.style?.height;
+      itemSize = typeof dim === 'number' && dim > 0 ? dim : 56;
+    }
+
+    const baseGap = Number(resolvedContentStyle.gap ?? resolvedStyle.gap ?? 0) || 0;
+    let sepSize = 0;
+    if (props.ItemSeparatorComponent) {
+      const sepSample = props.ItemSeparatorComponent();
+      const sDim = horizontal ? sepSample.style?.width : sepSample.style?.height;
+      sepSize = typeof sDim === 'number' && sDim > 0 ? sDim : 1;
+    }
+
+    const window = computeVirtualWindow({
+      itemCount: props.data.length,
+      scrollOffset,
+      viewportSize,
+      itemSize,
+      gap: baseGap + sepSize,
+      overscan,
+      headerSize,
+    });
+
+    if (window.leadingSpacerSize > 0) {
+      children.push({
+        type: 'View',
+        key: '__virtual_leading_spacer',
+        style: horizontal
+          ? { width: window.leadingSpacerSize, height: 1 }
+          : { height: window.leadingSpacerSize },
+        children: [],
+      });
+    }
+
+    if (window.visibleCount > 0) {
+      for (let index = window.startIndex; index <= window.endIndex; index++) {
+        const item = props.data[index]!;
+        const rendered =
+          index === 0 && peekedZero ? peekedZero : props.renderItem({ item, index });
+        const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
+        children.push({ ...rendered, key: rendered.key ?? key });
+        if (props.ItemSeparatorComponent && index < props.data.length - 1) {
+          children.push(props.ItemSeparatorComponent());
+        }
+      }
+    }
+
+    if (window.trailingSpacerSize > 0) {
+      children.push({
+        type: 'View',
+        key: '__virtual_trailing_spacer',
+        style: horizontal
+          ? { width: window.trailingSpacerSize, height: 1 }
+          : { height: window.trailingSpacerSize },
+        children: [],
+      });
+    }
+
+    virtualization = {
+      enabled: true,
+      totalItems: window.totalCount,
+      renderedItems: window.visibleCount,
+      startIndex: window.startIndex,
+      endIndex: window.endIndex,
+      overscan,
+      viewportSize,
+      totalContentSize: window.totalContentSize,
+      leadingSpacerSize: window.leadingSpacerSize,
+      trailingSpacerSize: window.trailingSpacerSize,
+    };
   }
 
   const footer = resolveOptionalComponent(props.ListFooterComponent);
   if (footer) children.push(footer);
 
-  return ScrollView(
+  const scrollNode = ScrollView(
     {
       testID: props.testID,
       horizontal: props.horizontal,
-      scrollOffset: props.scrollOffset ?? 0,
+      scrollOffset,
+      onScroll: props.onScroll,
       accessibilityRole: 'list',
       style: props.style,
       contentContainerStyle: props.contentContainerStyle,
     },
     ...children
   );
+  if (virtualization) {
+    scrollNode.virtualization = virtualization;
+  }
+  return scrollNode;
 }
 
 // ============================================================================

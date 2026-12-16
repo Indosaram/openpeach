@@ -17,6 +17,12 @@ import {
   type SceneNode,
 } from '../../core/src/scene.ts';
 import { FocusManager } from '../../core/src/focus-manager.ts';
+import {
+  applyRubberBandDrag,
+  stepScrollMomentum,
+  type ScrollMomentumState,
+  type ScrollPhysicsConfig,
+} from '../../core/src/scroll-physics.ts';
 import { buildIOSStatusBar, SF_SYMBOLS } from '../../core/src/ios-chrome.ts';
 import {
   lowerSwiftUIScene,
@@ -140,6 +146,142 @@ function hydrateBrowserImages(
   return clone;
 }
 
+export interface BrowserScrollControllerOptions {
+  minScroll?: number;
+  maxScroll?: number;
+  viewportSize?: number;
+  physics?: ScrollPhysicsConfig;
+}
+
+export interface BrowserScrollController {
+  handleWheel(deltaY: number, dtMs?: number): ScrollMomentumState;
+  handleTouchStart(y: number, timestampMs?: number): ScrollMomentumState;
+  handleTouchMove(y: number, timestampMs?: number): ScrollMomentumState;
+  handleTouchEnd(timestampMs?: number): ScrollMomentumState;
+  step(dtMs?: number): ScrollMomentumState;
+  setBounds(maxScroll: number, viewportSize?: number): void;
+  reset(offset?: number): void;
+  getState(): ScrollMomentumState;
+}
+
+/**
+ * Browser-side wheel + touch-drag inertial scroll controller with iOS rubber-banding.
+ */
+export function createBrowserScrollController(
+  options: BrowserScrollControllerOptions = {}
+): BrowserScrollController {
+  let state: ScrollMomentumState = {
+    offset: 0,
+    velocity: 0,
+    minScroll: options.minScroll ?? 0,
+    maxScroll: Math.max(options.minScroll ?? 0, options.maxScroll ?? 480),
+    viewportSize: options.viewportSize ?? 874,
+    settled: true,
+    dragging: false,
+  };
+  const physics = options.physics ?? {};
+  let lastTouchY = 0;
+  let lastTouchTs = 0;
+  let trackedVelocity = 0;
+
+  return {
+    handleWheel(deltaY: number, dtMs = 16.6667): ScrollMomentumState {
+      const safeDtSec = Math.max(1 / 240, (dtMs > 0 ? dtMs : 16.6667) / 1000);
+      const nextOffset = applyRubberBandDrag(
+        state.offset,
+        deltaY,
+        state.minScroll,
+        state.maxScroll,
+        state.viewportSize,
+        physics.rubberBandFactor
+      );
+      const impulseVel = (deltaY / safeDtSec) * 0.35;
+      state = {
+        ...state,
+        offset: nextOffset,
+        velocity: state.velocity * 0.5 + impulseVel,
+        settled: false,
+        dragging: false,
+      };
+      return { ...state };
+    },
+    handleTouchStart(y: number, timestampMs = Date.now()): ScrollMomentumState {
+      lastTouchY = y;
+      lastTouchTs = timestampMs;
+      trackedVelocity = 0;
+      state = {
+        ...state,
+        velocity: 0,
+        settled: false,
+        dragging: true,
+      };
+      return { ...state };
+    },
+    handleTouchMove(y: number, timestampMs = Date.now()): ScrollMomentumState {
+      // Dragging finger down (y increases) scrolls content toward y=0 (negative scroll delta)
+      const deltaY = lastTouchY - y;
+      const dtMs = Math.max(1, timestampMs - lastTouchTs);
+      const instVel = (deltaY / dtMs) * 1000;
+      trackedVelocity = trackedVelocity * 0.35 + instVel * 0.65;
+      lastTouchY = y;
+      lastTouchTs = timestampMs;
+
+      const nextOffset = applyRubberBandDrag(
+        state.offset,
+        deltaY,
+        state.minScroll,
+        state.maxScroll,
+        state.viewportSize,
+        physics.rubberBandFactor
+      );
+      state = {
+        ...state,
+        offset: nextOffset,
+        velocity: trackedVelocity,
+        settled: false,
+        dragging: true,
+      };
+      return { ...state };
+    },
+    handleTouchEnd(timestampMs = Date.now()): ScrollMomentumState {
+      const idleMs = Math.max(0, timestampMs - lastTouchTs);
+      const releaseVelocity = idleMs > 120 ? 0 : trackedVelocity;
+      state = {
+        ...state,
+        velocity: releaseVelocity,
+        settled: false,
+        dragging: false,
+      };
+      return { ...state };
+    },
+    step(dtMs = 16.6667): ScrollMomentumState {
+      if (state.settled || state.dragging) return { ...state };
+      state = stepScrollMomentum(state, dtMs / 1000, physics);
+      return { ...state };
+    },
+    setBounds(maxScroll: number, viewportSize?: number): void {
+      state = {
+        ...state,
+        maxScroll: Math.max(state.minScroll, maxScroll),
+        viewportSize: viewportSize ?? state.viewportSize,
+      };
+    },
+    reset(offset = 0): void {
+      trackedVelocity = 0;
+      state = {
+        ...state,
+        offset,
+        velocity: 0,
+        settled: true,
+        dragging: false,
+      };
+    },
+    getState(): ScrollMomentumState {
+      return { ...state };
+    },
+  };
+}
+
 export async function createBrowserLandmarksRuntime(options?: {
   width?: number;
   height?: number;
@@ -188,6 +330,11 @@ export async function createBrowserLandmarksRuntime(options?: {
   });
 
   let frameNumber = 0;
+  const scrollController = createBrowserScrollController({
+    minScroll: 0,
+    maxScroll: 480,
+    viewportSize: height,
+  });
   let scrollY = 0;
   let lastPayload: SwiftUIScenePayload = wasmHandle.render();
   let lastLayoutTree: any = null;
@@ -316,6 +463,7 @@ export async function createBrowserLandmarksRuntime(options?: {
       return buildFrame(wasmHandle.render());
     },
     toggleFavorites(): BrowserRenderResult {
+      scrollController.reset(0);
       scrollY = 0;
       const payload = wasmHandle.toggleFavorites();
       interactionLog.push({
@@ -327,6 +475,7 @@ export async function createBrowserLandmarksRuntime(options?: {
       return buildFrame(payload);
     },
     selectLandmark(id: number): BrowserRenderResult {
+      scrollController.reset(0);
       scrollY = 0;
       const payload = wasmHandle.selectLandmark(id);
       const lm = landmarkById.get(id);
@@ -339,6 +488,7 @@ export async function createBrowserLandmarksRuntime(options?: {
       return buildFrame(payload);
     },
     navigateBack(): BrowserRenderResult {
+      scrollController.reset(0);
       scrollY = 0;
       const payload = wasmHandle.navigateBack();
       interactionLog.push({
@@ -350,7 +500,8 @@ export async function createBrowserLandmarksRuntime(options?: {
       return buildFrame(payload);
     },
     scrollBy(deltaY: number): BrowserRenderResult {
-      scrollY = Math.max(0, Math.min(480, scrollY + deltaY));
+      const st = scrollController.handleWheel(deltaY);
+      scrollY = st.offset;
       interactionLog.push({
         action: 'scroll',
         detail: `scrollY=${scrollY}`,
@@ -358,6 +509,35 @@ export async function createBrowserLandmarksRuntime(options?: {
         ts: Date.now(),
       });
       return buildFrame(lastPayload);
+    },
+    handleWheel(deltaY: number, dtMs?: number): BrowserRenderResult {
+      const st = scrollController.handleWheel(deltaY, dtMs);
+      scrollY = st.offset;
+      return buildFrame(lastPayload);
+    },
+    handleTouchStart(y: number, timestampMs?: number): void {
+      scrollController.handleTouchStart(y, timestampMs);
+    },
+    handleTouchMove(y: number, timestampMs?: number): BrowserRenderResult {
+      const st = scrollController.handleTouchMove(y, timestampMs);
+      scrollY = st.offset;
+      return buildFrame(lastPayload);
+    },
+    handleTouchEnd(timestampMs?: number): BrowserRenderResult {
+      const st = scrollController.handleTouchEnd(timestampMs);
+      scrollY = st.offset;
+      return buildFrame(lastPayload);
+    },
+    stepScroll(dtMs = 16.6667): BrowserRenderResult | null {
+      const before = scrollController.getState();
+      if (before.settled || before.dragging) return null;
+      const after = scrollController.step(dtMs);
+      scrollY = after.offset;
+      return buildFrame(lastPayload);
+    },
+    isScrolling(): boolean {
+      const st = scrollController.getState();
+      return !st.settled && !st.dragging;
     },
     handleTap(x: number, y: number): BrowserRenderResult | null {
       if (!lastLayoutTree) return null;
@@ -1085,5 +1265,6 @@ if (typeof window !== 'undefined') {
     createBrowserKeyboardBridge,
     createBrowserLandmarksRuntime,
     createBrowserStickerSmashRuntime,
+    createBrowserScrollController,
   };
 }

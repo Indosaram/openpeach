@@ -96,6 +96,20 @@ export { FrameLoop, DEVICE_PROFILES } from './frameloop.ts';
 export type { DeviceProfile, InputEvent, FrameLoopOptions, FrameSnapshot } from './frameloop.ts';
 
 export {
+  DEFAULT_SCROLL_PHYSICS,
+  applyRubberBand,
+  applyRubberBandDrag,
+  stepScrollMomentum,
+  computeVirtualWindow,
+} from './scroll-physics.ts';
+export type {
+  ScrollPhysicsConfig,
+  ScrollMomentumState,
+  VirtualWindowInput,
+  VirtualWindowResult,
+} from './scroll-physics.ts';
+
+export {
   DeferredSDKRegistry,
   ByteRangeSliceLoader,
   SDKByteBudgetError,

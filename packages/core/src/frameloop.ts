@@ -25,6 +25,11 @@ import {
   type PresentationTransform,
   type SceneNodeInput,
 } from './scene.ts';
+import {
+  stepScrollMomentum,
+  type ScrollMomentumState,
+  type ScrollPhysicsConfig,
+} from './scroll-physics.ts';
 
 export interface DeviceProfile {
   name: string;
@@ -55,7 +60,23 @@ export type InputEvent =
   | { type: 'compositionend'; value: string; timestampMs?: number }
   | { type: 'selection'; selectionStart: number; selectionEnd?: number; timestampMs?: number }
   | { type: 'blur'; timestampMs?: number }
-  | { type: 'scroll'; testID?: string; x?: number; y?: number; deltaY: number; timestampMs?: number };
+  | {
+      type: 'scroll';
+      testID?: string;
+      x?: number;
+      y?: number;
+      deltaY: number;
+      velocityY?: number;
+      timestampMs?: number;
+    }
+  | {
+      type: 'scrollEnd';
+      testID?: string;
+      x?: number;
+      y?: number;
+      velocityY: number;
+      timestampMs?: number;
+    };
 
 interface QueuedInputEvent {
   type:
@@ -66,7 +87,8 @@ interface QueuedInputEvent {
     | 'compositionend'
     | 'selection'
     | 'blur'
-    | 'scroll';
+    | 'scroll'
+    | 'scrollEnd';
   x?: number;
   y?: number;
   testID?: string;
@@ -79,6 +101,7 @@ interface QueuedInputEvent {
   selectionStart?: number;
   selectionEnd?: number;
   deltaY?: number;
+  velocityY?: number;
   timestampMs: number;
 }
 
@@ -113,6 +136,8 @@ export class FrameLoop {
   missedFrames = 0;
   inputQueue: QueuedInputEvent[] = [];
   springs: Map<string, SpringState> = new Map();
+  scrollStates: Map<string, ScrollMomentumState> = new Map();
+  scrollPhysicsConfig: ScrollPhysicsConfig = {};
   scene: LayoutNode | null = null;
   lastDamageRects: DamageRect[] = [];
   focusManager: FocusManager = new FocusManager();
@@ -133,6 +158,15 @@ export class FrameLoop {
 
     // Initial mount commit
     this.step(0);
+  }
+
+  getScrollState(testID: string): ScrollMomentumState | null {
+    const state = this.scrollStates.get(testID);
+    return state ? { ...state } : null;
+  }
+
+  setScrollMomentum(testID: string, state: ScrollMomentumState): void {
+    this.scrollStates.set(testID, { ...state });
   }
 
   enqueueInput(event: InputEvent): void {
@@ -162,9 +196,18 @@ export class FrameLoop {
       this._dispatchInput(evt);
     }
 
+    // 1b. Step active inertial scroll momentum & rubber-band bounce-back
+    const dtSec = dtMs > 0 ? dtMs / 1000 : 1 / this.profile.fps;
+    if (dtMs > 0 && this.scrollStates.size > 0) {
+      this._stepScrollMomentumStates(dtSec);
+    }
+
     // 2. Render app tree & compute model layout
     const prevScene = this.scene;
     const rawTree = this.renderRoot();
+    if (this.scrollStates.size > 0) {
+      this._applyActiveScrollOverrides(rawTree);
+    }
     const laidOut = computeLayout(rawTree, {
       x: 0,
       y: 0,
@@ -173,7 +216,6 @@ export class FrameLoop {
     });
 
     // 3. Step spring animations on presentation layer (compositor-owned, native C++20)
-    const dtSec = dtMs > 0 ? dtMs / 1000 : 1 / this.profile.fps;
     this._applyPresentationSprings(laidOut, dtSec, 'root');
 
     // 3b. Update caret blink and synchronize focus/selection state onto the laid-out scene
@@ -281,6 +323,66 @@ export class FrameLoop {
       if (target && typeof target.onScroll === 'function') {
         target.onScroll(evt.deltaY ?? 0);
       }
+      if (target && typeof evt.velocityY === 'number' && evt.velocityY !== 0) {
+        this._initScrollMomentum(target, evt.velocityY, (target.scrollOffset ?? 0) + (evt.deltaY ?? 0));
+      }
+    } else if (evt.type === 'scrollEnd') {
+      const target = evt.testID
+        ? this._findNode(this.scene, (n) => n.testID === evt.testID)
+        : hitTest(
+            this.scene,
+            evt.x ?? this.profile.width / 2,
+            evt.y ?? this.profile.height / 2,
+            true
+          );
+      if (target) {
+        this._initScrollMomentum(target, evt.velocityY ?? 0, target.scrollOffset ?? 0);
+      }
+    }
+  }
+
+  private _initScrollMomentum(target: LayoutNode, velocityY: number, initialOffset: number): void {
+    const key = target.testID ?? '__default_scroll__';
+    const maxScroll = target.scrollMetrics?.maxScrollY ?? 0;
+    const viewportSize =
+      target.scrollMetrics?.viewportHeight ?? target.modelRect?.height ?? this.profile.height;
+    this.scrollStates.set(key, {
+      offset: initialOffset,
+      velocity: velocityY,
+      minScroll: 0,
+      maxScroll,
+      viewportSize,
+      settled: false,
+      dragging: false,
+    });
+  }
+
+  private _stepScrollMomentumStates(dtSec: number): void {
+    for (const [key, prev] of this.scrollStates.entries()) {
+      if (prev.settled) continue;
+      const next = stepScrollMomentum(prev, dtSec, this.scrollPhysicsConfig);
+      this.scrollStates.set(key, next);
+      const delta = next.offset - prev.offset;
+      if (delta !== 0 && this.scene) {
+        const target = this._findNode(this.scene, (n) => (n.testID ?? '__default_scroll__') === key);
+        if (target && typeof target.onScroll === 'function') {
+          target.onScroll(delta);
+        }
+      }
+    }
+  }
+
+  private _applyActiveScrollOverrides(node: SceneNodeInput): void {
+    const key = node.testID;
+    if (key && this.scrollStates.has(key)) {
+      const st = this.scrollStates.get(key)!;
+      // Apply overscroll or physics-driven offset when unsettled or out of bounds
+      if (!st.settled || st.offset < st.minScroll || st.offset > st.maxScroll) {
+        node.scrollOffset = st.offset;
+      }
+    }
+    for (const child of node.children ?? []) {
+      this._applyActiveScrollOverrides(child);
     }
   }
 
