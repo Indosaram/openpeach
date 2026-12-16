@@ -1,0 +1,52 @@
+{
+  "plan": "openpeach-1-0-ecosystem",
+  "taskId": "task-3-openpeach-1-0-ecosystem",
+  "todo": 3,
+  "title": "Browser-Safe MockBridgeBus Extraction & previewId-Namespaced Storage Isolation",
+  "branch": "ulw/e1-t03-mock-bus",
+  "worktree": "/Users/indo/code/project/openpeach-wt/e1-t03-mock-bus",
+  "status": "passed",
+  "filesChanged": [
+    "packages/react-native/src/bridges/mock-bus.ts",
+    "packages/react-native/src/bridges/expo-core.ts",
+    "packages/react-native/src/bridges/storage.ts",
+    "packages/react-native/src/index.ts",
+    "packages/web/src/mock-panel-controller.ts",
+    "packages/react-native/test/mock-bus-storage-isolation.test.ts",
+    ".omo/evidence/openpeach-1-0-ecosystem/task-3-openpeach-1-0-ecosystem.json"
+  ],
+  "verification": {
+    "unitAndIsolationSuite": {
+      "command": "bun test packages/react-native/test/mock-bus-storage-isolation.test.ts",
+      "exitCode": 0,
+      "pass": 9,
+      "fail": 0,
+      "expectCalls": 121
+    },
+    "browserBundleCheck": {
+      "command": "bun build packages/react-native/src/bridges/mock-bus.ts --target=browser --outdir=/tmp/op-t3-check && rm -rf /tmp/op-t3-check",
+      "exitCode": 0,
+      "outputFile": "mock-bus.js",
+      "bytes": 17311,
+      "zeroNodeOrBunImports": true,
+      "tempCleanedUp": true
+    },
+    "regressionSuite": {
+      "command": "bun test packages/react-native/test/mock-bus-storage-isolation.test.ts packages/react-native/test/expo-bridges.test.ts packages/react-native/test/storage-bridges.test.ts packages/react-native/test/reconciler.test.ts packages/react-native/test/react-native.test.ts packages/web/test/mock-panel.test.ts",
+      "exitCode": 0,
+      "pass": 51,
+      "fail": 0,
+      "expectCalls": 542,
+      "note": "All 51 tests in bridges, storage, reconciler, react-native, and web mock-panel (including headless Chrome CDP E2E) pass. The 4 external-apps-dependent test files in packages/react-native/test/ (rn-reconciler-migration, project-resolver, g2-stickersmash-upstream-native, m4-rn-external) expect untracked external-apps/ repositories absent in a fresh worktree."
+    },
+    "adversarialClasses": {
+      "malformed_input": "Verified sanitizePreviewId('../evil/id') -> 'evil-id' (no '..', '/', '\\', or ':') and purely unsafe/empty inputs ('../../..', '///', '   ', '') -> 'default'; overlong inputs capped at 64 chars.",
+      "stale_state": "Verified resetMockBridgeBus() clears all expanded channels and listeners so prior subscribers do not fire; resetStorageBridges() clears cached per-preview instances.",
+      "dirty_worktree": "Restored .omo/evidence/openpeach-1-0-complete/mock-panel-open.png modified by CDP test run; removed /tmp/op-t3-check.",
+      "misleading_success_output": "Verified actual browser bundle output contains zero node:fs/node:path/node:os references and raw localStorage/IndexedDB backing stores contain isolated preview-prefixed keys and DB names."
+    },
+    "externalAppsUntouched": true,
+    "bunOnlyEnforced": true
+  },
+  "recordedAt": "2026-12-16T16:27:00+09:00"
+}
