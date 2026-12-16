@@ -70,6 +70,7 @@ export const STORAGE_BRIDGE_PATH = path.resolve(import.meta.dir, './storage.ts')
 export const EXPO_ROUTER_BRIDGE_PATH = path.resolve(import.meta.dir, './expo-router.ts');
 export const REANIMATED_BRIDGE_PATH = path.resolve(import.meta.dir, './reanimated.ts');
 export const GESTURE_HANDLER_BRIDGE_PATH = path.resolve(import.meta.dir, './gesture-handler.ts');
+export const SVG_BRIDGE_PATH = path.resolve(import.meta.dir, './svg.ts');
 export const EXPO_EXTENDED_BRIDGE_PATH = path.resolve(import.meta.dir, './expo-extended.ts');
 
 /**
@@ -250,11 +251,38 @@ export const DEFAULT_BRIDGE_REGISTRY_ENTRIES: readonly BridgeRegistryEntry[] = [
   },
   {
     packageName: 'react-native-svg',
-    status: 'planned',
+    status: 'implemented',
     wave: 2,
     category: 'graphics',
-    entrypoint: null,
-    description: 'Wave 2 slot: vector SVG primitives rendered via OpenPeach Skia paths.',
+    entrypoint: SVG_BRIDGE_PATH,
+    namedExports: [
+      'Svg',
+      'Path',
+      'Rect',
+      'Circle',
+      'Ellipse',
+      'Line',
+      'Polyline',
+      'Polygon',
+      'G',
+      'Defs',
+      'LinearGradient',
+      'RadialGradient',
+      'Stop',
+      'ClipPath',
+      'Text',
+      'TSpan',
+      'SvgXml',
+      'parseSvgXml',
+      'parseSvgXmlToVectorDrawList',
+      'lowerSvgReactTreeToVectorDrawList',
+      'parseViewBox',
+      'parseSvgPoints',
+      'parseSvgTransform',
+    ],
+    defaultExport: 'Svg',
+    matchSubpaths: true,
+    description: 'Wave 2 bridge: vector SVG primitives and SvgXml lowered to OpenPeach CanvasKit VectorDrawList.',
   },
 
   // --------------------------------------------------------------------------

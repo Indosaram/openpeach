@@ -12,7 +12,12 @@ import {
   buildIOSSheetCard,
   type IOSAlertButtonSpec,
 } from '../../core/src/ios-chrome.ts';
-import type { SceneNodeInput, VirtualizationMetadata } from '../../core/src/scene.ts';
+import type {
+  SceneNodeInput,
+  SceneNodeProps,
+  VectorDrawList,
+  VirtualizationMetadata,
+} from '../../core/src/scene.ts';
 import { computeVirtualWindow } from '../../core/src/scroll-physics.ts';
 import {
   clampDynamicTypeScale,
@@ -101,6 +106,8 @@ export interface SceneNode {
   imageBytes?: Uint8Array;
   contentMode?: 'cover' | 'contain' | 'fill';
   svgPath?: string;
+  vectorDrawList?: VectorDrawList;
+  props?: SceneNodeProps;
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
@@ -1874,6 +1881,7 @@ export {
   EXPO_ROUTER_BRIDGE_PATH,
   REANIMATED_BRIDGE_PATH,
   GESTURE_HANDLER_BRIDGE_PATH,
+  SVG_BRIDGE_PATH,
   EXPO_EXTENDED_BRIDGE_PATH,
   extractCanonicalPackageName,
   getBridgeEntry,
@@ -2086,4 +2094,49 @@ export {
   type NetInfoState,
   type NetInfoChangeHandler,
 } from './bridges/expo-extended.ts';
+
+export {
+  Svg,
+  Path,
+  Rect,
+  Circle,
+  Ellipse,
+  Line,
+  Polyline,
+  Polygon,
+  G,
+  Defs,
+  LinearGradient,
+  RadialGradient,
+  Stop,
+  ClipPath,
+  Text as SvgText,
+  TSpan,
+  SvgXml,
+  parseSvgXml,
+  parseSvgXmlToVectorDrawList,
+  lowerSvgReactTreeToVectorDrawList,
+  parseViewBox,
+  parseSvgPoints,
+  parseSvgTransform,
+  type SvgProps,
+  type SvgXmlProps,
+  type PathProps,
+  type RectProps,
+  type CircleProps,
+  type EllipseProps,
+  type LineProps,
+  type PolylineProps,
+  type PolygonProps,
+  type GProps,
+  type DefsProps,
+  type LinearGradientProps,
+  type RadialGradientProps,
+  type StopProps,
+  type ClipPathProps,
+  type TextProps as SvgTextProps,
+  type TSpanProps,
+  type ParsedSvgXmlResult,
+} from './bridges/svg.ts';
+
 
