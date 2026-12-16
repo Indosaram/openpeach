@@ -32,6 +32,9 @@ public struct OpenPeachStyle {
     public var borderWidth: Double?
     public var shadowRadius: Double?
     public var alignment: String?
+    public var opacity: Double?
+    public var scale: Double?
+    public var rotate: Double?
 
     public init(
         width: Double? = nil,
@@ -50,7 +53,10 @@ public struct OpenPeachStyle {
         borderColor: String? = nil,
         borderWidth: Double? = nil,
         shadowRadius: Double? = nil,
-        alignment: String? = nil
+        alignment: String? = nil,
+        opacity: Double? = nil,
+        scale: Double? = nil,
+        rotate: Double? = nil
     ) {
         self.width = width
         self.height = height
@@ -69,6 +75,9 @@ public struct OpenPeachStyle {
         self.borderWidth = borderWidth
         self.shadowRadius = shadowRadius
         self.alignment = alignment
+        self.opacity = opacity
+        self.scale = scale
+        self.rotate = rotate
     }
 
     public func toDictionary() -> [String: Any] {
@@ -90,6 +99,9 @@ public struct OpenPeachStyle {
         if let borderWidth { d["borderWidth"] = borderWidth }
         if let shadowRadius { d["shadowRadius"] = shadowRadius }
         if let alignment { d["alignment"] = alignment }
+        if let opacity { d["opacity"] = opacity }
+        if let scale { d["scale"] = scale }
+        if let rotate { d["rotate"] = rotate }
         return d
     }
 }
@@ -247,6 +259,7 @@ public final class OpenPeachStateStore {
     public nonisolated(unsafe) static var shared = OpenPeachStateStore()
     private var storage: [String: AnyObject] = [:]
     public let observationCounter = OpenPeachObservationCounter()
+    public var activeAnimation: Animation? = nil
 
     public init() {}
 
@@ -265,6 +278,7 @@ public final class OpenPeachStateStore {
     public func reset() {
         storage.removeAll()
         observationCounter.reset()
+        activeAnimation = nil
     }
 }
 
@@ -356,6 +370,12 @@ public final class OpenPeachEvalContext {
     public var structuralPath: String
     public var navigationPathBinding: Binding<NavigationPath>?
     public var navigationDestinations: OpenPeachNavigationDestinationRegistry
+    public var proposedSize: CGSize
+    public var explicitFrameSize: CGSize?
+    public var safeAreaInsets: EdgeInsets
+    public var globalOrigin: CGPoint
+    public var namedCoordinateSpaces: [String: CGRect]
+    public var activeAnimation: Animation?
 
     public init(
         objects: [ObjectIdentifier: AnyObject] = [:],
@@ -366,7 +386,13 @@ public final class OpenPeachEvalContext {
         actionRegistry: OpenPeachActionRegistry = OpenPeachActionRegistry(),
         structuralPath: String = "root",
         navigationPathBinding: Binding<NavigationPath>? = nil,
-        navigationDestinations: OpenPeachNavigationDestinationRegistry = OpenPeachNavigationDestinationRegistry()
+        navigationDestinations: OpenPeachNavigationDestinationRegistry = OpenPeachNavigationDestinationRegistry(),
+        proposedSize: CGSize = CGSize(width: 402, height: 874),
+        explicitFrameSize: CGSize? = nil,
+        safeAreaInsets: EdgeInsets = EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0),
+        globalOrigin: CGPoint = .zero,
+        namedCoordinateSpaces: [String: CGRect] = [:],
+        activeAnimation: Animation? = nil
     ) {
         self.objects = objects
         self.environmentValues = environmentValues
@@ -377,22 +403,51 @@ public final class OpenPeachEvalContext {
         self.structuralPath = structuralPath
         self.navigationPathBinding = navigationPathBinding
         self.navigationDestinations = navigationDestinations
+        self.proposedSize = proposedSize
+        self.explicitFrameSize = explicitFrameSize
+        self.safeAreaInsets = safeAreaInsets
+        self.globalOrigin = globalOrigin
+        self.namedCoordinateSpaces = namedCoordinateSpaces
+        self.activeAnimation = activeAnimation
+    }
+
+    private func clone(
+        objects: [ObjectIdentifier: AnyObject]? = nil,
+        environmentValues: EnvironmentValues? = nil,
+        currentItemId: String?? = nil,
+        structuralPath: String? = nil,
+        navigationPathBinding: Binding<NavigationPath>?? = nil,
+        navigationDestinations: OpenPeachNavigationDestinationRegistry? = nil,
+        proposedSize: CGSize? = nil,
+        explicitFrameSize: CGSize?? = nil,
+        safeAreaInsets: EdgeInsets? = nil,
+        globalOrigin: CGPoint? = nil,
+        namedCoordinateSpaces: [String: CGRect]? = nil,
+        activeAnimation: Animation?? = nil
+    ) -> OpenPeachEvalContext {
+        OpenPeachEvalContext(
+            objects: objects ?? self.objects,
+            environmentValues: environmentValues ?? self.environmentValues,
+            currentItemId: currentItemId ?? self.currentItemId,
+            selectedDestination: selectedDestination,
+            stateStore: stateStore,
+            actionRegistry: actionRegistry,
+            structuralPath: structuralPath ?? self.structuralPath,
+            navigationPathBinding: navigationPathBinding ?? self.navigationPathBinding,
+            navigationDestinations: navigationDestinations ?? self.navigationDestinations,
+            proposedSize: proposedSize ?? self.proposedSize,
+            explicitFrameSize: explicitFrameSize ?? self.explicitFrameSize,
+            safeAreaInsets: safeAreaInsets ?? self.safeAreaInsets,
+            globalOrigin: globalOrigin ?? self.globalOrigin,
+            namedCoordinateSpaces: namedCoordinateSpaces ?? self.namedCoordinateSpaces,
+            activeAnimation: activeAnimation ?? self.activeAnimation
+        )
     }
 
     public func withObject<T: AnyObject>(_ obj: T) -> OpenPeachEvalContext {
         var copy = objects
         copy[ObjectIdentifier(T.self)] = obj
-        return OpenPeachEvalContext(
-            objects: copy,
-            environmentValues: environmentValues,
-            currentItemId: currentItemId,
-            selectedDestination: selectedDestination,
-            stateStore: stateStore,
-            actionRegistry: actionRegistry,
-            structuralPath: structuralPath,
-            navigationPathBinding: navigationPathBinding,
-            navigationDestinations: navigationDestinations
-        )
+        return clone(objects: copy)
     }
 
     public func withEnvironmentValue<V>(
@@ -401,17 +456,7 @@ public final class OpenPeachEvalContext {
     ) -> OpenPeachEvalContext {
         var nextValues = environmentValues
         nextValues[keyPath: keyPath] = value
-        return OpenPeachEvalContext(
-            objects: objects,
-            environmentValues: nextValues,
-            currentItemId: currentItemId,
-            selectedDestination: selectedDestination,
-            stateStore: stateStore,
-            actionRegistry: actionRegistry,
-            structuralPath: structuralPath,
-            navigationPathBinding: navigationPathBinding,
-            navigationDestinations: navigationDestinations
-        )
+        return clone(environmentValues: nextValues)
     }
 
     public func withColorScheme(_ scheme: ColorScheme) -> OpenPeachEvalContext {
@@ -419,62 +464,36 @@ public final class OpenPeachEvalContext {
     }
 
     public func withItemId(_ id: String) -> OpenPeachEvalContext {
-        OpenPeachEvalContext(
-            objects: objects,
-            environmentValues: environmentValues,
-            currentItemId: id,
-            selectedDestination: selectedDestination,
-            stateStore: stateStore,
-            actionRegistry: actionRegistry,
-            structuralPath: "\(structuralPath)[item:\(id)]",
-            navigationPathBinding: navigationPathBinding,
-            navigationDestinations: navigationDestinations
-        )
+        clone(currentItemId: .some(id), structuralPath: "\(structuralPath)[item:\(id)]")
     }
 
     public func withChildPath(_ segment: String) -> OpenPeachEvalContext {
-        OpenPeachEvalContext(
-            objects: objects,
-            environmentValues: environmentValues,
-            currentItemId: currentItemId,
-            selectedDestination: selectedDestination,
-            stateStore: stateStore,
-            actionRegistry: actionRegistry,
-            structuralPath: "\(structuralPath)/\(segment)",
-            navigationPathBinding: navigationPathBinding,
-            navigationDestinations: navigationDestinations
-        )
+        clone(structuralPath: "\(structuralPath)/\(segment)", explicitFrameSize: .some(nil))
     }
 
     public func withExplicitId(_ id: String) -> OpenPeachEvalContext {
-        OpenPeachEvalContext(
-            objects: objects,
-            environmentValues: environmentValues,
-            currentItemId: currentItemId,
-            selectedDestination: selectedDestination,
-            stateStore: stateStore,
-            actionRegistry: actionRegistry,
-            structuralPath: "\(structuralPath)#id:\(id)",
-            navigationPathBinding: navigationPathBinding,
-            navigationDestinations: navigationDestinations
-        )
+        clone(structuralPath: "\(structuralPath)#id:\(id)")
     }
 
     public func withNavigation(
         path: Binding<NavigationPath>,
         destinations: OpenPeachNavigationDestinationRegistry
     ) -> OpenPeachEvalContext {
-        OpenPeachEvalContext(
-            objects: objects,
-            environmentValues: environmentValues,
-            currentItemId: currentItemId,
-            selectedDestination: selectedDestination,
-            stateStore: stateStore,
-            actionRegistry: actionRegistry,
-            structuralPath: structuralPath,
-            navigationPathBinding: path,
-            navigationDestinations: destinations
-        )
+        clone(navigationPathBinding: .some(path), navigationDestinations: destinations)
+    }
+
+    public func withProposedSize(_ size: CGSize, explicit: CGSize? = nil) -> OpenPeachEvalContext {
+        clone(proposedSize: size, explicitFrameSize: .some(explicit))
+    }
+
+    public func withNamedCoordinateSpace(_ name: String, frame: CGRect) -> OpenPeachEvalContext {
+        var next = namedCoordinateSpaces
+        next[name] = frame
+        return clone(namedCoordinateSpaces: next)
+    }
+
+    public func withAnimation(_ animation: Animation?) -> OpenPeachEvalContext {
+        clone(activeAnimation: .some(animation))
     }
 
     public func object<T: AnyObject>(of type: T.Type) -> T? {
@@ -730,12 +749,20 @@ public final class OpenPeachRuntimeRoot<RootApp: App> {
         if let lastEventType {
             runtimeMeta["lastEventType"] = lastEventType
         }
+        let pendingAnimation = stateStore.activeAnimation
+        if let pendingAnimation {
+            runtimeMeta["activeAnimation"] = pendingAnimation.toDictionary()
+        }
         let ctx = OpenPeachEvalContext(
             stateStore: stateStore,
             actionRegistry: actionRegistry,
-            structuralPath: "root"
+            structuralPath: "root",
+            proposedSize: CGSize(width: viewport.width, height: viewport.height),
+            activeAnimation: pendingAnimation
         )
-        return app.renderOpenPeachSceneJSON(viewport: viewport, runtimeMeta: runtimeMeta, evalContext: ctx)
+        let json = app.renderOpenPeachSceneJSON(viewport: viewport, runtimeMeta: runtimeMeta, evalContext: ctx)
+        stateStore.activeAnimation = nil
+        return json
     }
 
     public func recordEvent(_ event: [String: OpenPeachJSONValue], rawJSON: String) {
@@ -750,6 +777,17 @@ public final class OpenPeachRuntimeRoot<RootApp: App> {
             ?? event["payload"]?.stringValue
             ?? event["message"]?.stringValue
         OpenPeachRuntimeEvent.lastEvent = event
+
+        // Bind the live runtime stateStore/actionRegistry to EnvironmentStack during event dispatch
+        // so withAnimation(_:_:) and environment lookups inside button closures target this runtime.
+        let previousEnv = EnvironmentStack.current
+        EnvironmentStack.current = OpenPeachEvalContext(
+            stateStore: stateStore,
+            actionRegistry: actionRegistry,
+            structuralPath: "root",
+            proposedSize: CGSize(width: viewport.width, height: viewport.height)
+        )
+        defer { EnvironmentStack.current = previousEnv }
 
         // Dispatch interactive SwiftUI actions registered during the previous render pass
         if let eventType {
@@ -1366,11 +1404,311 @@ public struct Edge: Sendable {
     }
 }
 
+public struct EdgeInsets: Equatable, Hashable, Sendable {
+    public var top: CGFloat
+    public var leading: CGFloat
+    public var bottom: CGFloat
+    public var trailing: CGFloat
+
+    public init(top: CGFloat = 0, leading: CGFloat = 0, bottom: CGFloat = 0, trailing: CGFloat = 0) {
+        self.top = top
+        self.leading = leading
+        self.bottom = bottom
+        self.trailing = trailing
+    }
+}
+
 public struct Animation: Equatable, Sendable {
-    public static let `default` = Animation()
-    public static let easeInOut = Animation()
-    public static let spring = Animation()
-    public init() {}
+    public enum Kind: String, Equatable, Sendable {
+        case spring
+        case timing
+    }
+
+    public let kind: Kind
+    public let durationMs: Double
+    public let easing: String
+    public let stiffness: Double
+    public let damping: Double
+    public let mass: Double
+    public let delayMs: Double
+
+    public init(
+        kind: Kind = .spring,
+        durationMs: Double = 300,
+        easing: String = "easeInOut",
+        stiffness: Double = 220,
+        damping: Double = 22,
+        mass: Double = 1.0,
+        delayMs: Double = 0
+    ) {
+        self.kind = kind
+        self.durationMs = max(0, durationMs)
+        self.easing = easing
+        self.stiffness = max(1, stiffness)
+        self.damping = max(1, damping)
+        self.mass = max(0.01, mass)
+        self.delayMs = max(0, delayMs)
+    }
+
+    public static let `default` = Animation(kind: .timing, durationMs: 300, easing: "easeInOut")
+    public static let linear = Animation(kind: .timing, durationMs: 300, easing: "linear")
+    public static let easeIn = Animation(kind: .timing, durationMs: 300, easing: "easeIn")
+    public static let easeOut = Animation(kind: .timing, durationMs: 300, easing: "easeOut")
+    public static let easeInOut = Animation(kind: .timing, durationMs: 300, easing: "easeInOut")
+    public static let spring = Animation.spring()
+    public static let bouncy = Animation.spring(response: 0.45, dampingFraction: 0.65)
+    public static let smooth = Animation.spring(response: 0.45, dampingFraction: 1.0)
+    public static let snappy = Animation.spring(response: 0.3, dampingFraction: 0.85)
+
+    public static func linear(duration: Double) -> Animation {
+        Animation(kind: .timing, durationMs: max(0, duration) * 1000.0, easing: "linear")
+    }
+
+    public static func easeIn(duration: Double) -> Animation {
+        Animation(kind: .timing, durationMs: max(0, duration) * 1000.0, easing: "easeIn")
+    }
+
+    public static func easeOut(duration: Double) -> Animation {
+        Animation(kind: .timing, durationMs: max(0, duration) * 1000.0, easing: "easeOut")
+    }
+
+    public static func easeInOut(duration: Double) -> Animation {
+        Animation(kind: .timing, durationMs: max(0, duration) * 1000.0, easing: "easeInOut")
+    }
+
+    public static func spring(
+        response: Double = 0.55,
+        dampingFraction: Double = 0.825,
+        blendDuration: Double = 0
+    ) -> Animation {
+        let safeResponse = max(0.05, response)
+        let safeDampingFrac = max(0.05, dampingFraction)
+        let omega = (2.0 * Double.pi) / safeResponse
+        let stiffness = omega * omega
+        let damping = 2.0 * safeDampingFrac * omega
+        return Animation(
+            kind: .spring,
+            durationMs: safeResponse * 1000.0,
+            easing: "spring",
+            stiffness: stiffness,
+            damping: damping,
+            mass: 1.0,
+            delayMs: max(0, blendDuration) * 1000.0
+        )
+    }
+
+    public func delay(_ delay: Double) -> Animation {
+        Animation(
+            kind: kind,
+            durationMs: durationMs,
+            easing: easing,
+            stiffness: stiffness,
+            damping: damping,
+            mass: mass,
+            delayMs: delayMs + max(0, delay) * 1000.0
+        )
+    }
+
+    public func speed(_ speed: Double) -> Animation {
+        let factor = max(0.01, speed)
+        return Animation(
+            kind: kind,
+            durationMs: durationMs / factor,
+            easing: easing,
+            stiffness: stiffness * factor * factor,
+            damping: damping * factor,
+            mass: mass,
+            delayMs: delayMs
+        )
+    }
+
+    internal func toDictionary() -> [String: Any] {
+        var dict: [String: Any] = [
+            "kind": kind.rawValue,
+            "durationMs": durationMs,
+            "easing": easing
+        ]
+        if kind == .spring {
+            dict["stiffness"] = stiffness
+            dict["damping"] = damping
+            dict["mass"] = mass
+        }
+        if delayMs > 0 {
+            dict["delayMs"] = delayMs
+        }
+        return dict
+    }
+}
+
+public func withAnimation<Result>(_ animation: Animation? = .default, _ body: () throws -> Result) rethrows -> Result {
+    let store = EnvironmentStack.current.stateStore
+    let prev = store.activeAnimation
+    if let animation {
+        store.activeAnimation = animation
+    }
+    let result = try body()
+    if animation == nil {
+        store.activeAnimation = prev
+    }
+    return result
+}
+
+public struct AnyTransition: @unchecked Sendable {
+    internal let descriptor: [String: Any]
+
+    private init(descriptor: [String: Any]) {
+        self.descriptor = descriptor
+    }
+
+    public static let identity = AnyTransition(descriptor: ["kind": "identity"])
+    public static let opacity = AnyTransition(descriptor: ["kind": "opacity", "fromOpacity": 0.0])
+    public static let slide = AnyTransition(descriptor: ["kind": "slide", "edge": "leading"])
+    public static let scale = AnyTransition.scale(scale: 0.01, anchor: .center)
+
+    public static func scale(scale: CGFloat, anchor: UnitPoint = .center) -> AnyTransition {
+        AnyTransition(descriptor: [
+            "kind": "scale",
+            "scale": Double(scale),
+            "anchorX": Double(anchor.x),
+            "anchorY": Double(anchor.y)
+        ])
+    }
+
+    public static func move(edge: Edge) -> AnyTransition {
+        AnyTransition(descriptor: [
+            "kind": "move",
+            "edge": String(describing: edge)
+        ])
+    }
+
+    public static func offset(x: CGFloat = 0, y: CGFloat = 0) -> AnyTransition {
+        AnyTransition(descriptor: [
+            "kind": "offset",
+            "x": Double(x),
+            "y": Double(y)
+        ])
+    }
+
+    public func combined(with other: AnyTransition) -> AnyTransition {
+        AnyTransition(descriptor: [
+            "kind": "combined",
+            "first": descriptor,
+            "second": other.descriptor
+        ])
+    }
+
+    public static func asymmetric(insertion: AnyTransition, removal: AnyTransition) -> AnyTransition {
+        AnyTransition(descriptor: [
+            "kind": "asymmetric",
+            "insertion": insertion.descriptor,
+            "removal": removal.descriptor
+        ])
+    }
+}
+
+public struct MatchedGeometryProperties: OptionSet, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let position = MatchedGeometryProperties(rawValue: 1 << 0)
+    public static let size = MatchedGeometryProperties(rawValue: 1 << 1)
+    public static let frame: MatchedGeometryProperties = [.position, .size]
+}
+
+@propertyWrapper
+public struct Namespace {
+    public struct ID: Hashable, Sendable {
+        public let rawId: String
+        internal init(_ rawId: String) { self.rawId = rawId }
+    }
+
+    public let wrappedValue: ID
+
+    public init() {
+        self.wrappedValue = ID("ns-\(UUID().uuidString)")
+    }
+}
+
+public struct GeometryProxy {
+    public let size: CGSize
+    public let safeAreaInsets: EdgeInsets
+    private let globalFrame: CGRect
+    private let namedFrames: [String: CGRect]
+
+    public init(
+        size: CGSize,
+        safeAreaInsets: EdgeInsets = EdgeInsets(),
+        globalFrame: CGRect? = nil,
+        namedFrames: [String: CGRect] = [:]
+    ) {
+        self.size = size
+        self.safeAreaInsets = safeAreaInsets
+        self.globalFrame = globalFrame ?? CGRect(origin: .zero, size: size)
+        self.namedFrames = namedFrames
+    }
+
+    public func frame(in coordinateSpace: CoordinateSpace) -> CGRect {
+        switch coordinateSpace {
+        case .local:
+            return CGRect(origin: .zero, size: size)
+        case .global:
+            return globalFrame
+        case .named(let name):
+            let key = String(describing: name.base)
+            if let spaceRect = namedFrames[key] {
+                return CGRect(
+                    x: globalFrame.origin.x - spaceRect.origin.x,
+                    y: globalFrame.origin.y - spaceRect.origin.y,
+                    width: size.width,
+                    height: size.height
+                )
+            }
+            return CGRect(origin: .zero, size: size)
+        }
+    }
+}
+
+public struct GeometryReader<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let content: (GeometryProxy) -> Content
+
+    public init(@ViewBuilder content: @escaping (GeometryProxy) -> Content) {
+        self.content = content
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        // 2-pass proposed-size evaluation: resolve proposed size from parent/frame first,
+        // then evaluate content closure with exact GeometryProxy measurements.
+        let resolvedSize = context.explicitFrameSize ?? context.proposedSize
+        let safeW = max(0.0, Double(resolvedSize.width))
+        let safeH = max(0.0, Double(resolvedSize.height))
+        let finalSize = CGSize(width: safeW, height: safeH)
+        let globalRect = CGRect(origin: context.globalOrigin, size: finalSize)
+        let proxy = GeometryProxy(
+            size: finalSize,
+            safeAreaInsets: context.safeAreaInsets,
+            globalFrame: globalRect,
+            namedFrames: context.namedCoordinateSpaces
+        )
+        let childCtx = context
+            .withChildPath("GeometryReader")
+            .withProposedSize(finalSize, explicit: nil)
+        let built = content(proxy)
+        let childNode = evaluateOpenPeachView(built, context: childCtx)
+        return OpenPeachSceneNode(
+            type: "GeometryReader",
+            style: OpenPeachStyle(
+                width: safeW > 0 ? safeW : nil,
+                height: safeH > 0 ? safeH : nil
+            ),
+            children: flattenTupleChildren(childNode),
+            meta: [
+                "proposedWidth": safeW,
+                "proposedHeight": safeH
+            ]
+        )
+    }
 }
 
 public enum NavigationBarItem {
@@ -1387,48 +1725,6 @@ public struct IconOnlyLabelStyle: LabelStyle {
 }
 extension LabelStyle where Self == IconOnlyLabelStyle {
     public static var iconOnly: IconOnlyLabelStyle { IconOnlyLabelStyle() }
-}
-
-// MARK: - Shapes
-
-public protocol Shape: View {
-    var shapeName: String { get }
-}
-
-public struct Circle: Shape, OpenPeachSceneEmit {
-    public typealias Body = Never
-    public init() {}
-    public var shapeName: String { "Circle" }
-    public var body: Never { fatalError() }
-
-    public func stroke<S: ShapeStyle>(_ content: S, lineWidth: CGFloat = 1) -> StrokedShape<Circle> {
-        let hex = (content as? Color)?.hex ?? "#FFFFFF"
-        return StrokedShape(shape: self, color: hex, lineWidth: Double(lineWidth))
-    }
-
-    public func stroke(_ color: Color, lineWidth: CGFloat = 1) -> StrokedShape<Circle> {
-        StrokedShape(shape: self, color: color.hex, lineWidth: Double(lineWidth))
-    }
-
-    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
-        OpenPeachSceneNode(type: "Circle")
-    }
-}
-
-public struct StrokedShape<S: Shape>: View, OpenPeachSceneEmit {
-    public typealias Body = Never
-    public let shape: S
-    public let color: String
-    public let lineWidth: Double
-    public var body: Never { fatalError() }
-
-    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
-        OpenPeachSceneNode(
-            type: "Stroke",
-            style: OpenPeachStyle(borderColor: color, borderWidth: lineWidth),
-            meta: ["shape": shape.shapeName]
-        )
-    }
 }
 
 // MARK: - Primitive Views
@@ -1584,7 +1880,7 @@ public struct Toggle<LabelView: View>: View, OpenPeachSceneEmit {
     }
 }
 
-private func flattenTupleChildren(_ node: OpenPeachSceneNode) -> [OpenPeachSceneNode] {
+internal func flattenTupleChildren(_ node: OpenPeachSceneNode) -> [OpenPeachSceneNode] {
     if node.type == "TupleView" || node.type == "ForEach" || node.type == "Group" {
         return node.children.flatMap { flattenTupleChildren($0) }
     }
@@ -1872,12 +2168,31 @@ public struct EnvironmentValueModifier<Content: View, V>: View, OpenPeachSceneEm
 public struct ModifiedView<Content: View>: View, OpenPeachSceneEmit {
     public typealias Body = Never
     let content: Content
+    let contextTransform: ((OpenPeachEvalContext) -> OpenPeachEvalContext)?
     let transform: (inout OpenPeachSceneNode) -> Void
     public var body: Never { fatalError() }
 
+    public init(
+        content: Content,
+        contextTransform: ((OpenPeachEvalContext) -> OpenPeachEvalContext)? = nil,
+        transform: @escaping (inout OpenPeachSceneNode) -> Void
+    ) {
+        self.content = content
+        self.contextTransform = contextTransform
+        self.transform = transform
+    }
+
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
-        var node = evaluateOpenPeachView(content, context: context)
+        let evalCtx = contextTransform?(context) ?? context
+        var node = evaluateOpenPeachView(content, context: evalCtx)
         transform(&node)
+        if let activeAnim = evalCtx.activeAnimation, node.meta["animation"] == nil {
+            if node.style.opacity != nil || node.style.scale != nil || node.style.rotate != nil
+                || node.style.offsetX != nil || node.style.offsetY != nil
+                || node.meta["transition"] != nil || node.meta["matchedGeometry"] != nil {
+                node.meta["animation"] = activeAnim.toDictionary()
+            }
+        }
         return node
     }
 }
@@ -1903,10 +2218,94 @@ extension View {
     }
 
     public func frame(width: CGFloat? = nil, height: CGFloat? = nil, alignment: Alignment = .center) -> ModifiedView<Self> {
-        ModifiedView(content: self) { node in
+        ModifiedView(
+            content: self,
+            contextTransform: { ctx in
+                let nextW = width ?? ctx.proposedSize.width
+                let nextH = height ?? ctx.proposedSize.height
+                let nextSize = CGSize(width: max(0, nextW), height: max(0, nextH))
+                let explicit: CGSize? = (width != nil || height != nil) ? nextSize : ctx.explicitFrameSize
+                return ctx.withProposedSize(nextSize, explicit: explicit)
+            }
+        ) { node in
             if let width { node.style.width = Double(width) }
             if let height { node.style.height = Double(height) }
             node.style.alignment = alignment.rawValue
+        }
+    }
+
+    public func opacity(_ opacity: Double) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.style.opacity = max(0.0, min(1.0, opacity))
+        }
+    }
+
+    public func scaleEffect(_ s: CGFloat, anchor: UnitPoint = .center) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.style.scale = Double(s)
+            node.meta["anchorX"] = Double(anchor.x)
+            node.meta["anchorY"] = Double(anchor.y)
+        }
+    }
+
+    public func rotationEffect(_ angle: Angle, anchor: UnitPoint = .center) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.style.rotate = angle.radians
+            node.meta["anchorX"] = Double(anchor.x)
+            node.meta["anchorY"] = Double(anchor.y)
+        }
+    }
+
+    public func animation<V: Equatable>(_ animation: Animation?, value: V) -> ModifiedView<Self> {
+        ModifiedView(
+            content: self,
+            contextTransform: { ctx in
+                ctx.withAnimation(animation)
+            }
+        ) { node in
+            if let animation {
+                node.meta["animation"] = animation.toDictionary()
+            } else {
+                node.meta.removeValue(forKey: "animation")
+            }
+        }
+    }
+
+    public func transition(_ t: AnyTransition) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["transition"] = t.descriptor
+        }
+    }
+
+    public func matchedGeometryEffect<ID: Hashable>(
+        id: ID,
+        in namespace: Namespace.ID,
+        properties: MatchedGeometryProperties = .frame,
+        anchor: UnitPoint = .center,
+        isSource: Bool = true
+    ) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["matchedGeometry"] = [
+                "id": String(describing: id),
+                "namespace": namespace.rawId,
+                "isSource": isSource,
+                "properties": properties.rawValue,
+                "anchorX": Double(anchor.x),
+                "anchorY": Double(anchor.y)
+            ]
+        }
+    }
+
+    public func coordinateSpace<T: Hashable>(name: T) -> ModifiedView<Self> {
+        let key = String(describing: name)
+        return ModifiedView(
+            content: self,
+            contextTransform: { ctx in
+                let rect = CGRect(origin: ctx.globalOrigin, size: ctx.explicitFrameSize ?? ctx.proposedSize)
+                return ctx.withNamedCoordinateSpace(key, frame: rect)
+            }
+        ) { node in
+            node.meta["coordinateSpace"] = key
         }
     }
 
@@ -1973,7 +2372,7 @@ extension View {
         }
     }
 
-    public func animation<V: Equatable>(_ animation: Animation?, value: V) -> ModifiedView<Self> {
+    public func listRowInsets(_ insets: EdgeInsets?) -> ModifiedView<Self> {
         ModifiedView(content: self) { _ in }
     }
 
@@ -2423,16 +2822,6 @@ public struct FocusState<Value: Hashable> {
 
     public var projectedValue: Binding {
         Binding(get: { self.box.value }, set: { self.box.value = $0 })
-    }
-}
-
-public struct Capsule: Shape, OpenPeachSceneEmit {
-    public typealias Body = Never
-    public init() {}
-    public var shapeName: String { "Capsule" }
-    public var body: Never { fatalError() }
-    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
-        OpenPeachSceneNode(type: "Capsule")
     }
 }
 
