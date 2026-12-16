@@ -1957,6 +1957,32 @@ self.onmessage = async (event) => {
     return;
   }
 
+  if (msg.type === 'capture_png') {
+    const requestId = msg.requestId;
+    try {
+      if (canvas && typeof canvas.convertToBlob === 'function') {
+        if (currentScene) renderFrame(msg.frameNumber || 0);
+        const blob = await canvas.convertToBlob({ type: 'image/png' });
+        self.postMessage({ type: 'capture_png_result', requestId, ok: true, blob });
+      } else {
+        self.postMessage({
+          type: 'capture_png_result',
+          requestId,
+          ok: false,
+          error: 'OffscreenCanvas.convertToBlob is unavailable',
+        });
+      }
+    } catch (err) {
+      self.postMessage({
+        type: 'capture_png_result',
+        requestId,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
   if (msg.type === 'step_spring') {
     const next = stepSpringValue(
       msg.value ?? 0,

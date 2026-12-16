@@ -585,6 +585,230 @@
       white-space: pre-wrap;
       word-break: break-word;
     }
+    /* Track P2: Collaboration Toolbar, Inspector, Perf HUD, Safe Area & QR Share */
+    .collab-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 12px;
+      background: rgba(20, 25, 35, 0.92);
+      border: 1px solid var(--border);
+      position: relative;
+      z-index: 20;
+    }
+    .toolbar-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+    .toolbar-btn:hover {
+      border-color: rgba(96, 165, 250, 0.55);
+      background: rgba(30, 41, 59, 0.9);
+    }
+    .toolbar-btn.active {
+      background: rgba(10, 132, 255, 0.18);
+      border-color: rgba(10, 132, 255, 0.7);
+      color: #93c5fd;
+    }
+    .bezel-stage-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .canvas-overlay-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 5;
+      overflow: hidden;
+      border-radius: inherit;
+    }
+    .safe-area-overlay {
+      display: none;
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 6;
+    }
+    .safe-area-overlay.visible {
+      display: block;
+    }
+    .safe-area-band {
+      position: absolute;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px dashed rgba(56, 189, 248, 0.75);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 9.5px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      color: #7dd3fc;
+      font-weight: 600;
+    }
+    .inspector-overlay {
+      display: none;
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 7;
+    }
+    .inspector-overlay.visible {
+      display: block;
+    }
+    .inspector-highlight-box {
+      position: absolute;
+      border: 1.5px solid #38bdf8;
+      background: rgba(56, 189, 248, 0.16);
+      box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.6);
+      display: none;
+    }
+    .inspector-dim-badge {
+      position: absolute;
+      top: -20px;
+      left: 0;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: #0284c7;
+      color: #f8fafc;
+      font-size: 10px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .perf-hud {
+      display: none;
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      z-index: 8;
+      padding: 6px 9px;
+      border-radius: 9px;
+      background: rgba(12, 15, 22, 0.84);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      backdrop-filter: blur(8px);
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 10.5px;
+      color: #e2e8f0;
+      line-height: 1.45;
+      pointer-events: none;
+      min-width: 132px;
+    }
+    .perf-hud.visible {
+      display: block;
+    }
+    .perf-hud-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .perf-hud-row strong {
+      color: #4ade80;
+    }
+    .inspector-drawer {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--panel);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+    }
+    .inspector-drawer.visible {
+      display: flex;
+    }
+    .inspector-drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .inspector-drawer-header h3 {
+      margin: 0;
+      font-size: 12.5px;
+      color: #7dd3fc;
+    }
+    .inspector-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+    }
+    .inspector-kv {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 7px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .inspector-kv span {
+      display: block;
+      font-size: 9.5px;
+      color: var(--muted);
+    }
+    .inspector-path {
+      font-size: 10.5px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      color: #cbd5e1;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 7px;
+      word-break: break-word;
+    }
+    .qr-share-popover {
+      display: none;
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: 240px;
+      padding: 12px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.98);
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+      z-index: 40;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+    .qr-share-popover.visible {
+      display: flex;
+    }
+    .qr-svg-box {
+      background: #ffffff;
+      border-radius: 8px;
+      padding: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qr-share-url {
+      width: 100%;
+      font-size: 10.5px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      color: #cbd5e1;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 6px;
+      text-overflow: ellipsis;
+    }
   </style>
 </head>
 <body>
@@ -604,13 +828,27 @@
         aria-controls="mock-control-panel"
       >Mock Controls</button>
     </div>
-    <div class="device-selector-wrap">
-      <label for="device-selector">Device</label>
-      <select id="device-selector" aria-label="Device Preset Selector">
-        <option value="iphone-17-pro" selected>iPhone 17 Pro (402×874 @3x)</option>
-        <option value="ipad-pro-11">iPad Pro 11&quot; (834×1194 @2x)</option>
-        <option value="pixel-9">Android Pixel 9 (412×915 @2.625x)</option>
-      </select>
+    <div class="collab-toolbar" id="collab-toolbar" role="toolbar" aria-label="Simulator Collaboration Toolbar">
+      <div class="device-selector-wrap">
+        <label for="device-selector">Device</label>
+        <select id="device-selector" aria-label="Device Preset Selector">
+          <option value="iphone-16-pro" selected>iPhone 16 Pro (402×874 @3x)</option>
+          <option value="iphone-se">iPhone SE (375×667 @2x)</option>
+          <option value="ipad-air">iPad Air (820×1180 @2x)</option>
+          <option value="pixel-9">Pixel 9 (412×915 @2.625x)</option>
+        </select>
+      </div>
+      <button id="btn-rotate-device" type="button" class="toolbar-btn" aria-pressed="false" title="Toggle Portrait / Landscape">Rotate</button>
+      <button id="btn-toggle-safe-area" type="button" class="toolbar-btn" aria-pressed="false" title="Toggle Safe Area Guides">Safe Area</button>
+      <button id="btn-toggle-inspector" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="inspector-drawer" title="Inspect SceneTree Layout">Inspect</button>
+      <button id="btn-toggle-perf" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="perf-hud" title="Toggle Live FPS & p95 HUD">Perf</button>
+      <button id="btn-capture-png" type="button" class="toolbar-btn" title="Download Canvas PNG Screenshot">Capture PNG</button>
+      <button id="btn-qr-share" type="button" class="toolbar-btn" aria-expanded="false" aria-controls="qr-share-popover" title="Share Preview QR Code">QR Share</button>
+      <div id="qr-share-popover" class="qr-share-popover" role="dialog" aria-label="Share Preview QR Code" aria-hidden="true">
+        <div id="qr-svg-container" class="qr-svg-box"></div>
+        <input id="qr-share-url" class="qr-share-url" type="text" readonly aria-label="Preview Share URL" />
+        <button id="btn-copy-share-url" type="button" class="toolbar-btn" style="width:100%;justify-content:center;">Copy URL</button>
+      </div>
     </div>
     <div class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
       <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
@@ -633,7 +871,21 @@
         <pre id="hmr-error-body" class="hmr-error-body"></pre>
       </div>
       <div id="hmr-hud" class="hmr-hud" aria-live="polite">HMR: Ready</div>
-      <canvas id="sim-canvas" width="402" height="874"></canvas>
+      <div id="perf-hud" class="perf-hud" aria-live="polite" aria-hidden="true">
+        <div class="perf-hud-row"><span>FPS</span><strong id="perf-fps">0</strong></div>
+        <div class="perf-hud-row"><span>Frame</span><strong id="perf-frame-ms">0.0ms</strong></div>
+        <div class="perf-hud-row"><span>p95</span><strong id="perf-p95-ms">0.0ms</strong></div>
+        <div class="perf-hud-row"><span>Backend</span><strong id="perf-backend">Skia</strong></div>
+      </div>
+      <div class="bezel-stage-wrap">
+        <canvas id="sim-canvas" width="402" height="874"></canvas>
+        <div id="safe-area-overlay" class="safe-area-overlay" aria-hidden="true"></div>
+        <div id="inspector-overlay" class="inspector-overlay" aria-hidden="true">
+          <div id="inspector-highlight-box" class="inspector-highlight-box">
+            <span id="inspector-dim-badge" class="inspector-dim-badge">0 × 0</span>
+          </div>
+        </div>
+      </div>
       <input
         id="openpeach-ime-input"
         class="ime-bridge-input"
@@ -657,6 +909,22 @@
       <button id="btn-damage">Damage Rects</button>
       <button id="btn-hitbox">Hitboxes</button>
     </div>
+
+    <section id="inspector-drawer" class="inspector-drawer" aria-label="SceneTree Layout Inspector" aria-hidden="true">
+      <div class="inspector-drawer-header">
+        <h3 id="inspector-node-title">Hover or click canvas to inspect</h3>
+        <button id="btn-close-inspector" type="button" class="toolbar-btn" aria-label="Close Inspector">✕</button>
+      </div>
+      <div class="inspector-grid" id="inspector-props-grid">
+        <div class="inspector-kv"><span>Type</span><strong id="insp-type">—</strong></div>
+        <div class="inspector-kv"><span>Frame</span><strong id="insp-frame">—</strong></div>
+        <div class="inspector-kv"><span>Background</span><strong id="insp-bg">—</strong></div>
+        <div class="inspector-kv"><span>Color / Font</span><strong id="insp-font">—</strong></div>
+        <div class="inspector-kv"><span>Radius</span><strong id="insp-radius">—</strong></div>
+        <div class="inspector-kv"><span>Padding</span><strong id="insp-padding">—</strong></div>
+      </div>
+      <div class="inspector-path" id="inspector-ancestor-path">Path: —</div>
+    </section>
 
     <div class="card" id="appearance-card">
       <div class="section-title">Appearance &amp; Dynamic Type</div>
@@ -984,6 +1252,13 @@
         } else if (msg.type === 'frame_rendered') {
           document.getElementById('m-paint').textContent = `${msg.renderTimeMs}ms (${msg.damageCount} dmg)`;
           window.__OPENPEACH_STATE__.lastRenderedFrame = msg.frameNumber || window.__OPENPEACH_STATE__.frameNumber;
+          if (typeof window.__OPENPEACH_ON_FRAME_RENDERED__ === 'function') {
+            window.__OPENPEACH_ON_FRAME_RENDERED__(msg);
+          }
+        } else if (msg.type === 'capture_png_result') {
+          if (typeof window.__OPENPEACH_ON_CAPTURE_RESULT__ === 'function') {
+            window.__OPENPEACH_ON_CAPTURE_RESULT__(msg);
+          }
         }
       };
     } else {
@@ -1852,7 +2127,440 @@
     if (deviceSelectEl) {
       deviceSelectEl.addEventListener('change', (e) => {
         const nextDevice = e.target.value;
-        if (nextDevice) switchDevicePreset(nextDevice);
+        if (nextDevice && typeof applyToolbarDevicePreset === 'function') {
+          applyToolbarDevicePreset(nextDevice, activeOrientation);
+        } else if (nextDevice) {
+          switchDevicePreset(nextDevice);
+        }
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // Track P2: SceneTree Layout Inspector, Live FPS/p95 HUD & Collaboration Toolbar
+    // Works identically in Live Simulator mode and Static Mode (Offline, zero /ws).
+    // ------------------------------------------------------------------------
+    let activeToolbarPresetId = 'iphone-16-pro';
+    let activeOrientation = 'portrait';
+    let inspectorActive = false;
+    let inspectorPinnedNode = null;
+    let perfHudActive = false;
+    let safeAreaVisible = false;
+    let pendingCaptureSeq = 0;
+    const pendingCaptures = new Map();
+
+    const perfTracker =
+      window.OpenPeachBrowserRuntime && window.OpenPeachBrowserRuntime.FrameTimeTracker
+        ? new window.OpenPeachBrowserRuntime.FrameTimeTracker(120)
+        : null;
+
+    const btnRotateDevice = document.getElementById('btn-rotate-device');
+    const btnToggleSafeArea = document.getElementById('btn-toggle-safe-area');
+    const btnToggleInspector = document.getElementById('btn-toggle-inspector');
+    const btnCloseInspector = document.getElementById('btn-close-inspector');
+    const btnTogglePerf = document.getElementById('btn-toggle-perf');
+    const btnCapturePng = document.getElementById('btn-capture-png');
+    const btnQrShare = document.getElementById('btn-qr-share');
+    const btnCopyShareUrl = document.getElementById('btn-copy-share-url');
+
+    const safeAreaOverlayEl = document.getElementById('safe-area-overlay');
+    const inspectorOverlayEl = document.getElementById('inspector-overlay');
+    const inspectorHighlightEl = document.getElementById('inspector-highlight-box');
+    const inspectorDimBadgeEl = document.getElementById('inspector-dim-badge');
+    const inspectorDrawerEl = document.getElementById('inspector-drawer');
+    const perfHudEl = document.getElementById('perf-hud');
+    const qrPopoverEl = document.getElementById('qr-share-popover');
+    const qrSvgContainerEl = document.getElementById('qr-svg-container');
+    const qrShareUrlEl = document.getElementById('qr-share-url');
+
+    function renderSafeAreaGuides() {
+      if (!safeAreaOverlayEl) return;
+      safeAreaOverlayEl.classList.toggle('visible', safeAreaVisible);
+      safeAreaOverlayEl.setAttribute('aria-hidden', String(!safeAreaVisible));
+      if (!safeAreaVisible) return;
+
+      const rtApi = window.OpenPeachBrowserRuntime;
+      const oriented =
+        rtApi && typeof rtApi.getOrientedPreset === 'function'
+          ? rtApi.getOrientedPreset(activeToolbarPresetId, activeOrientation)
+          : { width: LOGICAL_W, height: LOGICAL_H, safeArea: activePreset.safeArea || { top: 59, bottom: 34, left: 0, right: 0 } };
+      const sa = oriented.safeArea;
+      const w = Math.max(1, oriented.width);
+      const h = Math.max(1, oriented.height);
+      const bands = [];
+      if (sa.top > 0) {
+        bands.push(
+          `<div class="safe-area-band" style="top:0;left:0;right:0;height:${((sa.top / h) * 100).toFixed(2)}%;">Safe Top ${sa.top}pt</div>`
+        );
+      }
+      if (sa.bottom > 0) {
+        bands.push(
+          `<div class="safe-area-band" style="bottom:0;left:0;right:0;height:${((sa.bottom / h) * 100).toFixed(2)}%;">Safe Bottom ${sa.bottom}pt</div>`
+        );
+      }
+      if (sa.left > 0) {
+        bands.push(
+          `<div class="safe-area-band" style="top:0;bottom:0;left:0;width:${((sa.left / w) * 100).toFixed(2)}%;">L ${sa.left}</div>`
+        );
+      }
+      if (sa.right > 0) {
+        bands.push(
+          `<div class="safe-area-band" style="top:0;bottom:0;right:0;width:${((sa.right / w) * 100).toFixed(2)}%;">R ${sa.right}</div>`
+        );
+      }
+      safeAreaOverlayEl.innerHTML = bands.join('');
+    }
+
+    async function applyToolbarDevicePreset(presetId, orientation) {
+      const rtApi = window.OpenPeachBrowserRuntime;
+      if (!rtApi || typeof rtApi.getOrientedPreset !== 'function') {
+        await switchDevicePreset(presetId);
+        return;
+      }
+      const oriented = rtApi.getOrientedPreset(presetId, orientation || 'portrait');
+      activeToolbarPresetId = oriented.id;
+      activeOrientation = oriented.orientation;
+      activeDevice = oriented.runtimePresetId;
+      activePreset = {
+        ...activePreset,
+        id: oriented.runtimePresetId,
+        name: oriented.name,
+        shortLabel: `${oriented.name} (${oriented.width}×${oriented.height} @${oriented.scale}x)`,
+        width: oriented.width,
+        height: oriented.height,
+        scale: oriented.scale,
+        safeArea: oriented.safeArea,
+      };
+      LOGICAL_W = oriented.width;
+      LOGICAL_H = oriented.height;
+
+      const maxStageH = Math.max(540, window.innerHeight - 220);
+      const maxStageW = Math.max(460, window.innerWidth - 440);
+      const cssScale = Math.min(1, maxStageH / oriented.height, maxStageW / oriented.width);
+      canvas.style.width = `${Math.round(oriented.width * cssScale)}px`;
+      canvas.style.height = `${Math.round(oriented.height * cssScale)}px`;
+      if (bezelEl) {
+        bezelEl.setAttribute('data-device', oriented.runtimePresetId);
+        bezelEl.setAttribute('data-orientation', oriented.orientation);
+      }
+      if (deviceSelectEl && deviceSelectEl.value !== oriented.id) {
+        deviceSelectEl.value = oriented.id;
+      }
+      const devicePill = document.getElementById('pill-device');
+      if (devicePill) {
+        devicePill.textContent = `Device: ${oriented.name} (${oriented.width}×${oriented.height} ${oriented.orientation})`;
+      }
+      if (btnRotateDevice) {
+        btnRotateDevice.classList.toggle('active', oriented.orientation === 'landscape');
+        btnRotateDevice.setAttribute('aria-pressed', String(oriented.orientation === 'landscape'));
+      }
+
+      window.__OPENPEACH_STATE__.device = oriented.id;
+      window.__OPENPEACH_STATE__.orientation = oriented.orientation;
+      window.__OPENPEACH_STATE__.safeArea = oriented.safeArea;
+      window.__OPENPEACH_STATE__.viewport = {
+        width: oriented.width,
+        height: oriented.height,
+        scale: oriented.scale,
+      };
+
+      if (worker) {
+        worker.postMessage({
+          type: 'resize',
+          width: oriented.width,
+          height: oriented.height,
+          dpr,
+        });
+      }
+      renderSafeAreaGuides();
+
+      if (browserRuntime && typeof browserRuntime.setDevice === 'function') {
+        const res = browserRuntime.setDevice(oriented.runtimePresetId);
+        presentBrowserResult(res);
+        return;
+      }
+      if (IS_STATIC_MODE) return;
+
+      try {
+        await fetch('/api/device', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device: oriented.runtimePresetId }),
+        });
+      } catch {
+        // Standalone / offline mode
+      }
+    }
+
+    function updateInspectorUI(hit) {
+      if (!inspectorHighlightEl || !inspectorDimBadgeEl) return;
+      if (!hit) {
+        inspectorHighlightEl.style.display = 'none';
+        return;
+      }
+      const w = Math.max(1, LOGICAL_W);
+      const h = Math.max(1, LOGICAL_H);
+      inspectorHighlightEl.style.display = 'block';
+      inspectorHighlightEl.style.left = `${(hit.frame.x / w) * 100}%`;
+      inspectorHighlightEl.style.top = `${(hit.frame.y / h) * 100}%`;
+      inspectorHighlightEl.style.width = `${(hit.frame.width / w) * 100}%`;
+      inspectorHighlightEl.style.height = `${(hit.frame.height / h) * 100}%`;
+      inspectorDimBadgeEl.textContent = `${hit.type} · ${Math.round(hit.frame.width)}×${Math.round(hit.frame.height)}`;
+
+      const titleEl = document.getElementById('inspector-node-title');
+      if (titleEl) {
+        titleEl.textContent = hit.text ? `${hit.type} — "${hit.text.slice(0, 24)}"` : `${hit.type} (#${hit.id})`;
+      }
+      const setTxt = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val;
+      };
+      setTxt('insp-type', `${hit.type} (#${hit.id})`);
+      setTxt(
+        'insp-frame',
+        `x:${Math.round(hit.frame.x)} y:${Math.round(hit.frame.y)} w:${Math.round(hit.frame.width)} h:${Math.round(hit.frame.height)}`
+      );
+      setTxt('insp-bg', hit.style.backgroundColor || 'transparent');
+      setTxt(
+        'insp-font',
+        `${hit.style.color || 'inherit'}${hit.style.fontSize ? ` · ${hit.style.fontSize}px` : ''}`
+      );
+      setTxt(
+        'insp-radius',
+        hit.style.borderRadius !== undefined ? `${hit.style.borderRadius}px` : '0px'
+      );
+      setTxt(
+        'insp-padding',
+        `${hit.padding.top}/${hit.padding.right}/${hit.padding.bottom}/${hit.padding.left}`
+      );
+      const pathEl = document.getElementById('inspector-ancestor-path');
+      if (pathEl) {
+        pathEl.textContent = `Path: ${hit.ancestorPath.join(' › ')}`;
+      }
+    }
+
+    function setInspectorActive(active) {
+      inspectorActive = Boolean(active);
+      inspectorPinnedNode = null;
+      if (btnToggleInspector) {
+        btnToggleInspector.classList.toggle('active', inspectorActive);
+        btnToggleInspector.setAttribute('aria-pressed', String(inspectorActive));
+      }
+      if (inspectorOverlayEl) {
+        inspectorOverlayEl.classList.toggle('visible', inspectorActive);
+        inspectorOverlayEl.setAttribute('aria-hidden', String(!inspectorActive));
+      }
+      if (inspectorDrawerEl) {
+        inspectorDrawerEl.classList.toggle('visible', inspectorActive);
+        inspectorDrawerEl.setAttribute('aria-hidden', String(!inspectorActive));
+      }
+      if (!inspectorActive && inspectorHighlightEl) {
+        inspectorHighlightEl.style.display = 'none';
+      }
+    }
+
+    function inspectAtCanvasEvent(e, pinSelection) {
+      if (!inspectorActive || !currentScene) return;
+      const rtApi = window.OpenPeachBrowserRuntime;
+      if (!rtApi || typeof rtApi.hitTestSceneTree !== 'function') return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = ((e.clientX - rect.left) / rect.width) * LOGICAL_W;
+      const y = ((e.clientY - rect.top) / rect.height) * LOGICAL_H;
+      const hit = rtApi.hitTestSceneTree(currentScene, x, y);
+      if (pinSelection) {
+        inspectorPinnedNode = hit;
+      }
+      updateInspectorUI(hit || inspectorPinnedNode);
+    }
+
+    canvas.addEventListener(
+      'pointermove',
+      (e) => {
+        if (!inspectorActive || inspectorPinnedNode) return;
+        inspectAtCanvasEvent(e, false);
+      },
+      true
+    );
+    canvas.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (!inspectorActive) return;
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        inspectAtCanvasEvent(e, true);
+      },
+      true
+    );
+
+    if (btnToggleInspector) {
+      btnToggleInspector.addEventListener('click', () => setInspectorActive(!inspectorActive));
+    }
+    if (btnCloseInspector) {
+      btnCloseInspector.addEventListener('click', () => setInspectorActive(false));
+    }
+
+    if (btnRotateDevice) {
+      btnRotateDevice.addEventListener('click', () => {
+        const nextOrientation = activeOrientation === 'portrait' ? 'landscape' : 'portrait';
+        applyToolbarDevicePreset(activeToolbarPresetId, nextOrientation);
+      });
+    }
+
+    if (btnToggleSafeArea) {
+      btnToggleSafeArea.addEventListener('click', () => {
+        safeAreaVisible = !safeAreaVisible;
+        btnToggleSafeArea.classList.toggle('active', safeAreaVisible);
+        btnToggleSafeArea.setAttribute('aria-pressed', String(safeAreaVisible));
+        renderSafeAreaGuides();
+      });
+    }
+
+    function updatePerfHudDom() {
+      if (!perfHudActive || !perfTracker) return;
+      const m = perfTracker.getMetrics();
+      const fpsEl = document.getElementById('perf-fps');
+      const frameEl = document.getElementById('perf-frame-ms');
+      const p95El = document.getElementById('perf-p95-ms');
+      const backendEl = document.getElementById('perf-backend');
+      if (fpsEl) fpsEl.textContent = String(Math.round(m.fps));
+      if (frameEl) frameEl.textContent = `${m.lastFrameMs.toFixed(1)}ms`;
+      if (p95El) p95El.textContent = `${m.p95FrameMs.toFixed(1)}ms`;
+      if (backendEl) {
+        const gpuText = document.getElementById('pill-gpu')?.textContent || 'Skia';
+        backendEl.textContent = gpuText.replace(/^Skia:\s*/i, '').slice(0, 14);
+      }
+    }
+
+    let perfRafId = 0;
+    function perfRafLoop(ts) {
+      if (!perfHudActive) {
+        perfRafId = 0;
+        return;
+      }
+      if (perfTracker) {
+        perfTracker.recordTimestamp(ts);
+        updatePerfHudDom();
+      }
+      perfRafId = requestAnimationFrame(perfRafLoop);
+    }
+
+    window.__OPENPEACH_ON_FRAME_RENDERED__ = (msg) => {
+      if (perfTracker && typeof msg.renderTimeMs === 'number' && msg.renderTimeMs > 0) {
+        perfTracker.recordFrameDuration(msg.renderTimeMs);
+        updatePerfHudDom();
+      }
+    };
+
+    if (btnTogglePerf) {
+      btnTogglePerf.addEventListener('click', () => {
+        perfHudActive = !perfHudActive;
+        btnTogglePerf.classList.toggle('active', perfHudActive);
+        btnTogglePerf.setAttribute('aria-pressed', String(perfHudActive));
+        if (perfHudEl) {
+          perfHudEl.classList.toggle('visible', perfHudActive);
+          perfHudEl.setAttribute('aria-hidden', String(!perfHudActive));
+        }
+        if (perfHudActive && !perfRafId) {
+          perfRafId = requestAnimationFrame(perfRafLoop);
+        }
+      });
+    }
+
+    window.__OPENPEACH_ON_CAPTURE_RESULT__ = (msg) => {
+      const resolver = pendingCaptures.get(msg.requestId);
+      if (resolver) {
+        pendingCaptures.delete(msg.requestId);
+        resolver(msg);
+      }
+    };
+
+    function downloadPngBlob(blob) {
+      const rtApi = window.OpenPeachBrowserRuntime;
+      const appName =
+        (IS_STATIC_MODE && STATIC_CONFIG && STATIC_CONFIG.appName) ||
+        window.__OPENPEACH_STATE__.target ||
+        'preview';
+      const filename =
+        rtApi && typeof rtApi.buildCaptureFilename === 'function'
+          ? rtApi.buildCaptureFilename(appName)
+          : `openpeach-${appName}-${Date.now()}.png`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    if (btnCapturePng) {
+      btnCapturePng.addEventListener('click', async () => {
+        if (worker) {
+          const requestId = ++pendingCaptureSeq;
+          const result = await new Promise((resolve) => {
+            pendingCaptures.set(requestId, resolve);
+            worker.postMessage({
+              type: 'capture_png',
+              requestId,
+              frameNumber: window.__OPENPEACH_STATE__.frameNumber || 0,
+            });
+            setTimeout(() => {
+              if (pendingCaptures.has(requestId)) {
+                pendingCaptures.delete(requestId);
+                resolve({ ok: false, error: 'Timed out capturing canvas PNG' });
+              }
+            }, 3000);
+          });
+          if (result && result.ok && result.blob) {
+            downloadPngBlob(result.blob);
+            return;
+          }
+        }
+        if (typeof canvas.toBlob === 'function') {
+          canvas.toBlob((blob) => {
+            if (blob) downloadPngBlob(blob);
+          }, 'image/png');
+        }
+      });
+    }
+
+    if (btnQrShare && qrPopoverEl) {
+      btnQrShare.addEventListener('click', () => {
+        const nextOpen = !qrPopoverEl.classList.contains('visible');
+        qrPopoverEl.classList.toggle('visible', nextOpen);
+        qrPopoverEl.setAttribute('aria-hidden', String(!nextOpen));
+        btnQrShare.classList.toggle('active', nextOpen);
+        btnQrShare.setAttribute('aria-expanded', String(nextOpen));
+        if (nextOpen) {
+          const shareUrl = location.href;
+          if (qrShareUrlEl) qrShareUrlEl.value = shareUrl;
+          const rtApi = window.OpenPeachBrowserRuntime;
+          if (qrSvgContainerEl && rtApi && typeof rtApi.generateQrSvg === 'function') {
+            qrSvgContainerEl.innerHTML = rtApi.generateQrSvg(shareUrl, { size: 176 });
+          }
+        }
+      });
+    }
+
+    if (btnCopyShareUrl) {
+      btnCopyShareUrl.addEventListener('click', async () => {
+        const urlToCopy = (qrShareUrlEl && qrShareUrlEl.value) || location.href;
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(urlToCopy);
+          } else if (qrShareUrlEl) {
+            qrShareUrlEl.select();
+            document.execCommand('copy');
+          }
+          btnCopyShareUrl.textContent = 'Copied!';
+          setTimeout(() => {
+            btnCopyShareUrl.textContent = 'Copy URL';
+          }, 1400);
+        } catch {
+          btnCopyShareUrl.textContent = 'Copy Failed';
+          setTimeout(() => {
+            btnCopyShareUrl.textContent = 'Copy URL';
+          }, 1400);
+        }
       });
     }
 

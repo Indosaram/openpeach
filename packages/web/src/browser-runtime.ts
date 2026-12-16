@@ -21,6 +21,15 @@ import {
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
 import { SwiftDataHostStore } from '../../core/src/swiftdata-host.ts';
+import {
+  buildCaptureFilename,
+  DEVICE_TOOLBAR_PRESETS,
+  FrameTimeTracker,
+  generateQrSvg,
+  getOrientedPreset,
+  hitTestSceneTree,
+  resolveToolbarPreset,
+} from './inspector-controller.ts';
 import { FocusManager, findNodeByFocusKey, findNodeKeyInTree, isFocusableNode } from '../../core/src/focus-manager.ts';
 import { GestureRecognizer } from '../../core/src/gestures.ts';
 import {
@@ -5000,6 +5009,13 @@ if (typeof window !== 'undefined') {
     getThemeTokens,
     LIGHT_THEME_TOKENS,
     DARK_THEME_TOKENS,
+    DEVICE_TOOLBAR_PRESETS,
+    resolveToolbarPreset,
+    getOrientedPreset,
+    hitTestSceneTree,
+    FrameTimeTracker,
+    generateQrSvg,
+    buildCaptureFilename,
     lastBootTelemetry: null,
   };
 }
