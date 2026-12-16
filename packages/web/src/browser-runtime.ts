@@ -15,7 +15,7 @@ import {
   buildAccessibilityTree,
   computeLayout,
   hitTest,
-  type SceneNode,
+  type SceneNodeInput,
 } from '../../core/src/scene.ts';
 import { FocusManager, findNodeByFocusKey, findNodeKeyInTree, isFocusableNode } from '../../core/src/focus-manager.ts';
 import { GestureRecognizer } from '../../core/src/gestures.ts';
@@ -810,7 +810,7 @@ export async function createBrowserStickerSmashRuntime(options?: {
   function buildScene(): BrowserRenderResult {
     frameNumber += 1;
 
-    const imageContainer: SceneNode = {
+    const imageContainer: SceneNodeInput = {
       type: 'View',
       testID: 'stickersmash-image-container',
       style: {
@@ -852,7 +852,7 @@ export async function createBrowserStickerSmashRuntime(options?: {
       ],
     };
 
-    const footerChildren: SceneNode[] = !showAppOptions
+    const footerChildren: SceneNodeInput[] = !showAppOptions
       ? [
           {
             type: 'View',
@@ -995,7 +995,7 @@ export async function createBrowserStickerSmashRuntime(options?: {
           },
         ];
 
-    const modalNode: SceneNode | null = isModalVisible
+    const modalNode: SceneNodeInput | null = isModalVisible
       ? {
           type: 'View',
           testID: 'emoji-picker-modal',
@@ -1082,7 +1082,7 @@ export async function createBrowserStickerSmashRuntime(options?: {
         }
       : null;
 
-    const root: SceneNode = {
+    const root: SceneNodeInput = {
       type: 'View',
       testID: 'stickersmash-root',
       style: {
@@ -1567,7 +1567,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     return hits.some((h) => h.testID === targetTestID);
   }
 
-  function buildExploreContent(): SceneNode {
+  function buildExploreContent(): SceneNodeInput {
     if (nav.depth > 0) {
       const breadcrumb = nav.path
         .map((id) => C1_NAV_ROUTES.find((r) => r.id === id)?.title ?? id)
@@ -1637,7 +1637,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
                           style: { fontSize: 15, fontWeight: '600', color: '#FFFFFF' },
                         },
                       ],
-                    } as SceneNode,
+                    } as SceneNodeInput,
                   ]
                 : []),
               {
@@ -1690,7 +1690,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     });
     virtualRenderedCount = win.visibleCount;
 
-    const listChildren: SceneNode[] = [];
+    const listChildren: SceneNodeInput[] = [];
     if (win.leadingSpacerSize > 0) {
       listChildren.push({
         type: 'View',
@@ -1771,7 +1771,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
             color: '#1C1C1E',
           },
           children: [],
-        } as SceneNode,
+        } as SceneNodeInput,
         {
           type: 'View',
           style: {
@@ -1891,7 +1891,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     };
   }
 
-  function buildGesturesContent(): SceneNode {
+  function buildGesturesContent(): SceneNodeInput {
     const recentLogs = gestureLog.slice(-5);
     return {
       type: 'View',
@@ -1977,7 +1977,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     };
   }
 
-  function buildProfileContent(): SceneNode {
+  function buildProfileContent(): SceneNodeInput {
     return {
       type: 'View',
       testID: 'c1-profile-screen',
@@ -2021,7 +2021,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     const tokens = getThemeTokens(theme.colorScheme);
     const isDark = theme.colorScheme === 'dark';
 
-    const navBar: SceneNode = {
+    const navBar: SceneNodeInput = {
       type: 'View',
       testID: 'c1-nav-bar',
       style: {
@@ -2083,7 +2083,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
       })),
     });
 
-    const overlays: SceneNode[] = [];
+    const overlays: SceneNodeInput[] = [];
     if (modalOpen) {
       overlays.push(
         buildIOSSheetCard({
@@ -2140,7 +2140,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
               ],
             },
           ],
-        }) as unknown as SceneNode
+        }) as unknown as SceneNodeInput
       );
     }
 
@@ -2173,33 +2173,33 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
           onDismiss: () => {
             alertOpen = false;
           },
-        }) as unknown as SceneNode
+        }) as unknown as SceneNodeInput
       );
     }
 
     const statusBarStyle = getStatusBarStyleForColorScheme(theme.colorScheme);
-    const statusBarNodes: SceneNode[] =
+    const statusBarNodes: SceneNodeInput[] =
       activePreset.id === 'iphone-17-pro'
         ? [
             buildIOSStatusBar({
               width,
               style: statusBarStyle,
               colorScheme: theme.colorScheme,
-            }) as unknown as SceneNode,
-            buildDynamicIsland({ width }) as unknown as SceneNode,
+            }) as unknown as SceneNodeInput,
+            buildDynamicIsland({ width }) as unknown as SceneNodeInput,
             buildHomeIndicator({
               device: activePreset,
               width,
               height,
               style: statusBarStyle,
-            }) as unknown as SceneNode,
+            }) as unknown as SceneNodeInput,
           ]
         : [
             {
               type: 'View',
               testID: 'device-safe-area-top',
               style: { width, height: statusBarHeight },
-            } as unknown as SceneNode,
+            } as unknown as SceneNodeInput,
             ...(buildDeviceChromeOverlay({
               device: activePreset,
               width,
@@ -2207,10 +2207,10 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
               style: statusBarStyle,
               includeCutout: true,
               includeHomeIndicator: true,
-            }) as unknown as SceneNode[]),
+            }) as unknown as SceneNodeInput[]),
           ];
 
-    const root: SceneNode = {
+    const root: SceneNodeInput = {
       type: 'View',
       testID: 'c1-showcase-root',
       theme,
@@ -2232,7 +2232,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
           },
           children: [bodyNode],
         },
-        tabBar as unknown as SceneNode,
+        tabBar as unknown as SceneNodeInput,
         ...overlays,
       ],
     };
@@ -3072,7 +3072,7 @@ export async function createBrowserC3DemoRuntime(options?: {
     }
   });
 
-  function buildScene(): SceneNode {
+  function buildScene(): SceneNodeInput {
     const tokens = getThemeTokens(theme.colorScheme);
     const dark = theme.colorScheme === 'dark';
     const cardBg = dark ? '#1C1C1E' : '#FFFFFF';
@@ -3084,7 +3084,7 @@ export async function createBrowserC3DemoRuntime(options?: {
     const permGranted = locationPermission !== 'denied';
 
     const mapWidth = Math.max(240, width - 48);
-    const mapInnerNode: SceneNode = permGranted
+    const mapInnerNode: SceneNodeInput = permGranted
       ? {
           type: 'View',
           testID: 'c3-mapview',
@@ -3156,17 +3156,20 @@ export async function createBrowserC3DemoRuntime(options?: {
           ],
         };
 
-    const root: SceneNode = {
+    const root: SceneNodeInput = {
       type: 'View',
       testID: 'c3-demo-root',
       style: {
         width,
         height,
-        backgroundColor: tokens.background,
+        backgroundColor: tokens.systemBackground,
         flexDirection: 'column',
       },
       children: [
-        buildDeviceStatusBar(activePreset, {
+        buildDeviceStatusBar({
+          device: activePreset,
+          width,
+          height,
           style: getStatusBarStyleForColorScheme(theme.colorScheme),
           time: '9:41',
         }),
@@ -3557,7 +3560,12 @@ export async function createBrowserC3DemoRuntime(options?: {
             },
           ],
         },
-        ...buildDeviceChromeOverlay(activePreset, { colorScheme: theme.colorScheme }),
+        ...buildDeviceChromeOverlay({
+          device: activePreset,
+          width,
+          height,
+          style: getStatusBarStyleForColorScheme(theme.colorScheme),
+        }),
       ],
     };
 

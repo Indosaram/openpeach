@@ -647,7 +647,7 @@ async function runProject(
     process.exit(1);
   }
 
-  const platform = options.devicePreset.platform === 'android' ? 'android' : 'ios';
+  const platform = options.devicePreset.os === 'android' ? 'android' : 'ios';
   let rnErr: unknown = null;
   try {
     const rnProject = resolveReactNativeProject(resolvedDir, {
@@ -963,7 +963,7 @@ async function runServe(
       projectDir: runContext.projectDir,
       width: activeDevice.width,
       height: activeDevice.height,
-      platform: activeDevice.platform === 'android' ? 'android' : 'ios',
+      platform: activeDevice.os === 'android' ? 'android' : 'ios',
       watch: runContext.hmr,
     });
     await hmrWatcher.start();

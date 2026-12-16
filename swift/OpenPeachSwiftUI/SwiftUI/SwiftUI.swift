@@ -1211,7 +1211,7 @@ public struct NavigationSplitView<Sidebar: View, Detail: View>: View, OpenPeachS
                 children: [destNode],
                 meta: [
                     "activeScreen": "detail",
-                    "backTitle": sidebarNode.navigationTitle ?? "Landmarks",
+                    "backTitle": sidebarNode.navigationTitle ?? "Back",
                     "targetId": OpenPeachScreenMode.detailTargetId ?? ""
                 ]
             )
