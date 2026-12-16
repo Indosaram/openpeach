@@ -881,7 +881,30 @@
 
   <script src="/openpeach-browser-runtime.js"></script>
   <script>
-    let activeDevice = 'iphone-17-pro';
+    const STATIC_CONFIG =
+      window.__OPENPEACH_STATIC_CONFIG__ && window.__OPENPEACH_STATIC_CONFIG__.mode === 'static'
+        ? window.__OPENPEACH_STATIC_CONFIG__
+        : null;
+    const IS_STATIC_MODE = Boolean(STATIC_CONFIG);
+
+    function resolveStaticBaseHref() {
+      const rawBase = (STATIC_CONFIG && typeof STATIC_CONFIG.baseUrl === 'string' && STATIC_CONFIG.baseUrl.trim()) || './';
+      const normalizedBase = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+      return new URL(normalizedBase, location.href).href;
+    }
+
+    function resolveStaticAssetUrl(relPath) {
+      if (!relPath) return relPath;
+      if (/^(?:https?:|data:|blob:)/.test(relPath)) return relPath;
+      const clean = String(relPath).replace(/^\.\//, '').replace(/^\/+/, '');
+      return new URL(clean, resolveStaticBaseHref()).href;
+    }
+
+    if (IS_STATIC_MODE && STATIC_CONFIG.previewId) {
+      window.__OPENPEACH_PREVIEW_ID__ = STATIC_CONFIG.previewId;
+    }
+
+    let activeDevice = (IS_STATIC_MODE && STATIC_CONFIG.device) || 'iphone-17-pro';
     let activePreset =
       window.OpenPeachBrowserRuntime && typeof window.OpenPeachBrowserRuntime.resolveDevicePreset === 'function'
         ? window.OpenPeachBrowserRuntime.resolveDevicePreset(activeDevice)
@@ -923,9 +946,24 @@
     // 1. Multi-worker compositor setup (OffscreenCanvas + WebGPU detection / Canvas2D fallback)
     let worker = null;
     if (typeof Worker !== 'undefined' && typeof canvas.transferControlToOffscreen === 'function') {
-      worker = new Worker('/compositor-worker.js');
+      const workerUrl = IS_STATIC_MODE
+        ? resolveStaticAssetUrl(STATIC_CONFIG.compositorWorkerUrl || 'compositor-worker.js')
+        : '/compositor-worker.js';
+      const workerBaseUrl = IS_STATIC_MODE ? resolveStaticBaseHref() : `${location.origin}/`;
+      worker = new Worker(workerUrl);
       const offscreen = canvas.transferControlToOffscreen();
-      worker.postMessage({ type: 'init', canvas: offscreen, width: LOGICAL_W, height: LOGICAL_H, dpr }, [offscreen]);
+      worker.postMessage(
+        {
+          type: 'init',
+          canvas: offscreen,
+          width: LOGICAL_W,
+          height: LOGICAL_H,
+          dpr,
+          baseUrl: workerBaseUrl,
+          assets: IS_STATIC_MODE ? STATIC_CONFIG.assets || undefined : undefined,
+        },
+        [offscreen]
+      );
       worker.onmessage = (e) => {
         const msg = e.data;
         if (msg.type === 'ready') {
@@ -1296,6 +1334,14 @@
     }
 
     function connectWebSocket() {
+      if (IS_STATIC_MODE) {
+        const wsPill = document.getElementById('pill-ws');
+        if (wsPill) {
+          wsPill.textContent = 'Static Mode (Offline)';
+          wsPill.className = 'pill ws-ok';
+        }
+        return;
+      }
       const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
       ws = new WebSocket(`${proto}${location.host}/ws`);
       const wsPill = document.getElementById('pill-ws');
@@ -1656,6 +1702,7 @@
 
     // .oprec Recording Scrubber + Go-Live Resume
     async function syncRecording() {
+      if (IS_STATIC_MODE) return;
       const res = await fetch('/api/recording');
       const data = await res.json();
       recordedTimeline = data.timeline || [];
@@ -1771,6 +1818,10 @@
         return;
       }
 
+      if (IS_STATIC_MODE) {
+        return;
+      }
+
       try {
         const res = await fetch('/api/device', {
           method: 'POST',
@@ -1816,9 +1867,60 @@
     const requestedInitialDevice = initialParams.get('device');
     if (requestedInitialDevice) {
       switchDevicePreset(requestedInitialDevice);
+    } else if (IS_STATIC_MODE && STATIC_CONFIG.device) {
+      switchDevicePreset(STATIC_CONFIG.device);
     }
     const requestedInitialTarget = initialParams.get('target') || initialParams.get('app');
-    if (
+    if (IS_STATIC_MODE) {
+      (async () => {
+        const wsPill = document.getElementById('pill-ws');
+        if (wsPill) {
+          wsPill.textContent = 'Static Mode (Offline)';
+          wsPill.className = 'pill ws-ok';
+        }
+        window.__OPENPEACH_STATE__.staticMode = true;
+        window.__OPENPEACH_STATE__.previewId = STATIC_CONFIG.previewId || 'default';
+        window.__OPENPEACH_STATE__.staticConfig = STATIC_CONFIG;
+        const rtApi = window.OpenPeachBrowserRuntime;
+        try {
+          if (STATIC_CONFIG.platform === 'rn') {
+            updateTargetUI('rn-static', `Booting ${STATIC_CONFIG.appName || 'RN App'} (Static)...`, false);
+            browserRuntime = await rtApi.createBrowserReactNativeAppRuntime({
+              appBundleUrl: resolveStaticAssetUrl(STATIC_CONFIG.appBundle),
+              previewId: STATIC_CONFIG.previewId || 'default',
+              appName: STATIC_CONFIG.appName || 'rn-app',
+              device: activeDevice,
+              colorScheme: activeTheme.colorScheme,
+              dynamicTypeScale: activeTheme.dynamicTypeScale,
+              onFrame: (res) => presentBrowserResult(res),
+            });
+            presentBrowserResult(browserRuntime.getSnapshot());
+            updateTargetUI('rn-static', `Static RN: ${STATIC_CONFIG.appName || 'app'}`, false);
+          } else if (STATIC_CONFIG.platform === 'swiftui') {
+            updateTargetUI('swiftui-static', `Booting ${STATIC_CONFIG.appName || 'SwiftUI App'} (Static)...`, false);
+            browserRuntime = await rtApi.createBrowserStaticSwiftWasmRuntime({
+              wasmUrl: resolveStaticAssetUrl(STATIC_CONFIG.wasmUrl),
+              previewId: STATIC_CONFIG.previewId || 'default',
+              appName: STATIC_CONFIG.appName || 'swiftui-app',
+              device: activeDevice,
+              colorScheme: activeTheme.colorScheme,
+              dynamicTypeScale: activeTheme.dynamicTypeScale,
+            });
+            presentBrowserResult(browserRuntime.getSnapshot());
+            updateTargetUI('swiftui-static', `Static SwiftUI: ${STATIC_CONFIG.appName || 'app'}`, false);
+          } else {
+            throw new Error(`Unsupported static export platform: ${STATIC_CONFIG.platform}`);
+          }
+        } catch (err) {
+          window.__OPENPEACH_STATE__.staticBootError = err instanceof Error ? err.message : String(err);
+          updateTargetUI(
+            STATIC_CONFIG.platform || 'static',
+            err instanceof Error ? err.message : String(err),
+            true
+          );
+        }
+      })();
+    } else if (
       requestedInitialTarget === 'landmarks-wasm' ||
       requestedInitialTarget === 'stickersmash-rn' ||
       requestedInitialTarget === 'c1-showcase' ||
