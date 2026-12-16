@@ -21,6 +21,8 @@ export interface StorageBridgeConfig {
   mode?: StorageBackendMode;
   /** Optional file path for Bun JSON persistence across simulated reloads. */
   persistPath?: string;
+  /** Optional preview identifier used to isolate localStorage keys & IndexedDB databases. */
+  previewId?: string;
   /** Optional IndexedDB database name override. */
   dbName?: string;
   /** Optional localStorage prefix override. */
@@ -82,8 +84,76 @@ export const SECURE_STORE_INVALID_KEY_MESSAGE =
   'Invalid key provided to SecureStore. Keys must not be empty and contain only alphanumeric characters, ".", "-", and "_".';
 
 const SECURE_STORE_KEY_REGEX = /^[A-Za-z0-9._-]+$/;
-const DEFAULT_DB_NAME = 'openpeach-storage-bridges';
+export const DEFAULT_PREVIEW_ID = 'default';
+const DEFAULT_DB_NAME_PREFIX = 'openpeach-db';
+const DEFAULT_DB_NAME = `${DEFAULT_DB_NAME_PREFIX}-${DEFAULT_PREVIEW_ID}`;
 const DEFAULT_PREFIX = 'openpeach';
+const MAX_PREVIEW_ID_LENGTH = 64;
+
+/**
+ * Sanitizes an arbitrary preview identifier into a safe alphanumeric slug
+ * (`[A-Za-z0-9_-]+`, max 64 chars) or `'default'` when empty/invalid.
+ * Prevents path-traversal sequences (`..`, `/`, `\`) and key-delimiter injection (`:`).
+ */
+export function sanitizePreviewId(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_PREVIEW_ID;
+  const cleaned = raw
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, MAX_PREVIEW_ID_LENGTH)
+    .replace(/^[-_]+|[-_]+$/g, '');
+  return cleaned.length > 0 ? cleaned : DEFAULT_PREVIEW_ID;
+}
+
+/**
+ * Resolves the active sanitized `previewId` with precedence:
+ *   1. Explicit option (`explicitPreviewId`)
+ *   2. `globalThis.__OPENPEACH_PREVIEW_ID__`
+ *   3. Browser URL query `?previewId=...`
+ *   4. `'default'`
+ */
+export function resolvePreviewId(explicitPreviewId?: string): string {
+  if (explicitPreviewId !== undefined) {
+    return sanitizePreviewId(explicitPreviewId);
+  }
+  const g = globalThis as {
+    __OPENPEACH_PREVIEW_ID__?: unknown;
+    location?: { search?: unknown };
+  };
+  if (g.__OPENPEACH_PREVIEW_ID__ !== undefined && g.__OPENPEACH_PREVIEW_ID__ !== null) {
+    const rawGlobal = String(g.__OPENPEACH_PREVIEW_ID__).trim();
+    if (rawGlobal.length > 0) {
+      return sanitizePreviewId(rawGlobal);
+    }
+  }
+  const search = g.location?.search;
+  if (typeof search === 'string' && search.length > 0) {
+    try {
+      const params = new URLSearchParams(search);
+      const fromQuery = params.get('previewId');
+      if (fromQuery !== null && fromQuery.trim().length > 0) {
+        return sanitizePreviewId(fromQuery);
+      }
+    } catch {
+      // Ignore malformed location.search
+    }
+  }
+  return DEFAULT_PREVIEW_ID;
+}
+
+/** Returns the namespaced localStorage prefix (`openpeach:<previewId>`). */
+export function getStoragePrefix(previewId?: string, basePrefix: string = DEFAULT_PREFIX): string {
+  const safeId = resolvePreviewId(previewId);
+  return `${basePrefix}:${safeId}`;
+}
+
+/** Returns the namespaced IndexedDB database name (`openpeach-db-<previewId>`). */
+export function getStorageDbName(previewId?: string): string {
+  const safeId = resolvePreviewId(previewId);
+  return `${DEFAULT_DB_NAME_PREFIX}-${safeId}`;
+}
 
 export class SecureStoreInvalidKeyError extends Error {
   readonly code = 'ERR_SECURE_STORE_INVALID_KEY';
@@ -423,35 +493,43 @@ class IndexedDBDriver implements StorageDriver {
 // Driver Resolution & Bridge Factory
 // ============================================================================
 
-function resolveDriver(config: StorageBridgeConfig = {}): StorageDriver {
+interface ResolvedStorageDriver {
+  driver: StorageDriver;
+  previewId: string;
+  prefix: string;
+  dbName: string;
+}
+
+function resolveDriver(config: StorageBridgeConfig = {}): ResolvedStorageDriver {
   const mode = config.mode ?? 'auto';
-  const prefix = config.prefix ?? DEFAULT_PREFIX;
-  const dbName = config.dbName ?? DEFAULT_DB_NAME;
+  const previewId = resolvePreviewId(config.previewId);
+  const prefix = config.prefix ?? getStoragePrefix(previewId);
+  const dbName = config.dbName ?? getStorageDbName(previewId);
 
   if (mode === 'memory') {
-    return new MemoryFileDriver(config.persistPath);
+    return { driver: new MemoryFileDriver(config.persistPath), previewId, prefix, dbName };
   }
   if (mode === 'localStorage') {
-    return new LocalStorageDriver(prefix);
+    return { driver: new LocalStorageDriver(prefix), previewId, prefix, dbName };
   }
   if (mode === 'indexedDB') {
-    return new IndexedDBDriver(dbName, prefix);
+    return { driver: new IndexedDBDriver(dbName, prefix), previewId, prefix, dbName };
   }
 
   // Auto mode: explicit persistPath prefers MemoryFileDriver (Bun host / tests)
   if (config.persistPath) {
-    return new MemoryFileDriver(config.persistPath);
+    return { driver: new MemoryFileDriver(config.persistPath), previewId, prefix, dbName };
   }
 
   const g = globalThis as { indexedDB?: IDBFactory; localStorage?: Storage };
   if (typeof g.indexedDB !== 'undefined') {
-    return new IndexedDBDriver(dbName, prefix);
+    return { driver: new IndexedDBDriver(dbName, prefix), previewId, prefix, dbName };
   }
   if (typeof g.localStorage !== 'undefined') {
-    return new LocalStorageDriver(prefix);
+    return { driver: new LocalStorageDriver(prefix), previewId, prefix, dbName };
   }
 
-  return new MemoryFileDriver(config.persistPath);
+  return { driver: new MemoryFileDriver(config.persistPath), previewId, prefix, dbName };
 }
 
 function formatSecureStoreKey(key: string, options?: SecureStoreOptions): string {
@@ -460,6 +538,9 @@ function formatSecureStoreKey(key: string, options?: SecureStoreOptions): string
 }
 
 export interface StorageBridgeInstance {
+  readonly previewId: string;
+  readonly prefix: string;
+  readonly dbName: string;
   AsyncStorage: AsyncStorageStatic;
   SecureStore: SecureStoreStatic;
   reload(): Promise<void>;
@@ -467,7 +548,8 @@ export interface StorageBridgeInstance {
 }
 
 export function createStorageBridges(config: StorageBridgeConfig = {}): StorageBridgeInstance {
-  let driver = resolveDriver(config);
+  let resolved = resolveDriver(config);
+  let driver = resolved.driver;
 
   const asyncStorage: AsyncStorageStatic = {
     async getItem(key: string, callback?: AsyncStorageCallback<string | null>): Promise<string | null> {
@@ -655,6 +737,15 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
   };
 
   return {
+    get previewId(): string {
+      return resolved.previewId;
+    },
+    get prefix(): string {
+      return resolved.prefix;
+    },
+    get dbName(): string {
+      return resolved.dbName;
+    },
     AsyncStorage: asyncStorage,
     SecureStore: secureStore,
     async reload(): Promise<void> {
@@ -662,33 +753,63 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
     },
     async reset(): Promise<void> {
       await driver.clearAll();
-      driver = resolveDriver(config);
+      resolved = resolveDriver(config);
+      driver = resolved.driver;
     },
   };
 }
 
 // ============================================================================
-// Default Singleton Bridge Instance
+// Default Singleton Bridge Instance (Preview-Isolated)
 // ============================================================================
 
 let activeConfig: StorageBridgeConfig = {};
 let activeInstance: StorageBridgeInstance = createStorageBridges(activeConfig);
+const previewInstances = new Map<string, StorageBridgeInstance>([
+  [activeInstance.previewId, activeInstance],
+]);
+
+function getActiveInstance(): StorageBridgeInstance {
+  if (
+    activeConfig.previewId === undefined &&
+    activeConfig.prefix === undefined &&
+    activeConfig.dbName === undefined
+  ) {
+    const currentPreviewId = resolvePreviewId();
+    if (currentPreviewId !== activeInstance.previewId) {
+      let cached = previewInstances.get(currentPreviewId);
+      if (!cached) {
+        cached = createStorageBridges({ ...activeConfig, previewId: currentPreviewId });
+        previewInstances.set(currentPreviewId, cached);
+      }
+      activeInstance = cached;
+    }
+  }
+  return activeInstance;
+}
 
 export async function configureStorageBridges(config: StorageBridgeConfig): Promise<void> {
   activeConfig = { ...config };
   activeInstance = createStorageBridges(activeConfig);
+  previewInstances.clear();
+  previewInstances.set(activeInstance.previewId, activeInstance);
 }
 
 export async function reloadStorageBridges(): Promise<void> {
-  await activeInstance.reload();
+  await getActiveInstance().reload();
 }
 
 export async function resetStorageBridges(options: ResetStorageOptions = {}): Promise<void> {
-  await activeInstance.reset();
+  const seen = new Set<StorageBridgeInstance>([activeInstance, ...previewInstances.values()]);
+  for (const instance of seen) {
+    await instance.reset();
+  }
+  previewInstances.clear();
   if (!options.keepConfig) {
     activeConfig = {};
-    activeInstance = createStorageBridges(activeConfig);
   }
+  activeInstance = createStorageBridges(activeConfig);
+  previewInstances.set(activeInstance.previewId, activeInstance);
 }
 
 // ============================================================================
@@ -699,7 +820,7 @@ export function getItem(
   key: string,
   callback?: AsyncStorageCallback<string | null>
 ): Promise<string | null> {
-  return activeInstance.AsyncStorage.getItem(key, callback);
+  return getActiveInstance().AsyncStorage.getItem(key, callback);
 }
 
 export function setItem(
@@ -707,11 +828,11 @@ export function setItem(
   value: string,
   callback?: AsyncStorageCallback
 ): Promise<void> {
-  return activeInstance.AsyncStorage.setItem(key, value, callback);
+  return getActiveInstance().AsyncStorage.setItem(key, value, callback);
 }
 
 export function removeItem(key: string, callback?: AsyncStorageCallback): Promise<void> {
-  return activeInstance.AsyncStorage.removeItem(key, callback);
+  return getActiveInstance().AsyncStorage.removeItem(key, callback);
 }
 
 export function mergeItem(
@@ -719,45 +840,45 @@ export function mergeItem(
   value: string,
   callback?: AsyncStorageCallback
 ): Promise<void> {
-  return activeInstance.AsyncStorage.mergeItem(key, value, callback);
+  return getActiveInstance().AsyncStorage.mergeItem(key, value, callback);
 }
 
 export function multiGet(
   keys: readonly string[],
   callback?: AsyncStorageMultiCallback<readonly [string, string | null][]>
 ): Promise<readonly [string, string | null][]> {
-  return activeInstance.AsyncStorage.multiGet(keys, callback);
+  return getActiveInstance().AsyncStorage.multiGet(keys, callback);
 }
 
 export function multiSet(
   keyValuePairs: readonly [string, string][],
   callback?: AsyncStorageMultiCallback
 ): Promise<void> {
-  return activeInstance.AsyncStorage.multiSet(keyValuePairs, callback);
+  return getActiveInstance().AsyncStorage.multiSet(keyValuePairs, callback);
 }
 
 export function multiRemove(
   keys: readonly string[],
   callback?: AsyncStorageMultiCallback
 ): Promise<void> {
-  return activeInstance.AsyncStorage.multiRemove(keys, callback);
+  return getActiveInstance().AsyncStorage.multiRemove(keys, callback);
 }
 
 export function multiMerge(
   keyValuePairs: readonly [string, string][],
   callback?: AsyncStorageMultiCallback
 ): Promise<void> {
-  return activeInstance.AsyncStorage.multiMerge(keyValuePairs, callback);
+  return getActiveInstance().AsyncStorage.multiMerge(keyValuePairs, callback);
 }
 
 export function getAllKeys(
   callback?: AsyncStorageCallback<readonly string[]>
 ): Promise<readonly string[]> {
-  return activeInstance.AsyncStorage.getAllKeys(callback);
+  return getActiveInstance().AsyncStorage.getAllKeys(callback);
 }
 
 export function clear(callback?: AsyncStorageCallback): Promise<void> {
-  return activeInstance.AsyncStorage.clear(callback);
+  return getActiveInstance().AsyncStorage.clear(callback);
 }
 
 export const AsyncStorage: AsyncStorageStatic = {
@@ -778,11 +899,11 @@ export const AsyncStorage: AsyncStorageStatic = {
 // ============================================================================
 
 export function isAvailableAsync(): Promise<boolean> {
-  return activeInstance.SecureStore.isAvailableAsync();
+  return getActiveInstance().SecureStore.isAvailableAsync();
 }
 
 export function getItemAsync(key: string, options?: SecureStoreOptions): Promise<string | null> {
-  return activeInstance.SecureStore.getItemAsync(key, options);
+  return getActiveInstance().SecureStore.getItemAsync(key, options);
 }
 
 export function setItemAsync(
@@ -790,11 +911,11 @@ export function setItemAsync(
   value: string,
   options?: SecureStoreOptions
 ): Promise<void> {
-  return activeInstance.SecureStore.setItemAsync(key, value, options);
+  return getActiveInstance().SecureStore.setItemAsync(key, value, options);
 }
 
 export function deleteItemAsync(key: string, options?: SecureStoreOptions): Promise<void> {
-  return activeInstance.SecureStore.deleteItemAsync(key, options);
+  return getActiveInstance().SecureStore.deleteItemAsync(key, options);
 }
 
 export const SecureStore: SecureStoreStatic = {

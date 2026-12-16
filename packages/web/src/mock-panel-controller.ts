@@ -1,24 +1,43 @@
 /**
  * OpenPeach Simulator Mock Control Panel — Pure-TS State Controller
  *
- * Wired directly to the Task 13 `MockBridgeBus` singleton (`expo-core.ts`)
+ * Wired directly to the browser-safe `MockBridgeBus` singleton (`mock-bus.ts`)
  * so simulator UI controls and automated tests can live-override:
  *   1. GPS coordinates (Seoul, Joshua Tree, Tokyo, or Custom lat/lng)
- *   2. Permissions (location, camera, mediaLibrary: granted / denied)
+ *   2. Permissions (location, camera, mediaLibrary, microphone, notifications)
  *   3. Mock image picker sample photos + custom uploaded image files
  *   4. Deep-link URL triggers (`myapp://...`) with non-throwing inline validation
  *   5. Live native bridge call log stream
+ *   6. Wave 2–3 ecosystem channels (camera frame, audio/video playback,
+ *      notifications, haptics, clipboard, share log, virtual FS, network,
+ *      sensors, and BLE mock peripherals)
  */
 
 import {
   mockBridgeBus,
   type BridgeCallLogEntry,
+  type BridgeModuleName,
   type BridgePermissionKey,
   type BridgePermissionValue,
   type ImagePickerAsset,
+  type MockBlePeripheral,
   type MockBridgeBus,
+  type MockBridgeState,
+  type MockBridgeStateListener,
+  type MockCameraFrame,
+  type MockHapticEvent,
   type MockLocationOverride,
-} from '../../react-native/src/bridges/expo-core.ts';
+  type MockMediaPlaybackState,
+  type MockMediaState,
+  type MockNetworkState,
+  type MockNotificationInput,
+  type MockNotificationPayload,
+  type MockShareEntry,
+  type MockShareInput,
+  type SensorReading,
+  type SensorReadingInput,
+  type SensorType,
+} from '../../react-native/src/bridges/mock-bus.ts';
 
 export type GpsPresetId = 'seoul' | 'joshua-tree' | 'tokyo';
 
@@ -227,9 +246,36 @@ export interface MockPanelState {
   deepLinkError: string | null;
   lastDeepLink: string | null;
   callLog: BridgeCallLogEntry[];
+  // Wave 2–3 structured ecosystem state snapshots
+  cameraFrame: MockCameraFrame | null;
+  media: MockMediaState;
+  notifications: MockNotificationPayload[];
+  hapticLog: MockHapticEvent[];
+  clipboardText: string;
+  shareLog: MockShareEntry[];
+  virtualFsRoot: string;
+  virtualFileCount: number;
+  network: MockNetworkState;
+  sensors: Record<SensorType, SensorReading>;
+  blePeripherals: MockBlePeripheral[];
 }
 
 export type MockPanelStateListener = (state: MockPanelState) => void;
+
+function permissionKeyToModule(key: BridgePermissionKey): BridgeModuleName {
+  switch (key) {
+    case 'location':
+      return 'expo-location';
+    case 'microphone':
+      return 'expo-av';
+    case 'notifications':
+      return 'expo-notifications';
+    case 'camera':
+    case 'mediaLibrary':
+    default:
+      return 'expo-image-picker';
+  }
+}
 
 export class MockPanelController {
   private readonly bus: MockBridgeBus;
@@ -267,7 +313,22 @@ export class MockPanelController {
       deepLinkError: this.deepLinkError,
       lastDeepLink: busState.lastDeepLink,
       callLog: this.bus.getCallLog(),
+      cameraFrame: busState.cameraFrame,
+      media: busState.media,
+      notifications: busState.notifications,
+      hapticLog: busState.hapticLog,
+      clipboardText: busState.clipboardText,
+      shareLog: busState.shareLog,
+      virtualFsRoot: busState.virtualFsRoot,
+      virtualFileCount: busState.virtualFileCount,
+      network: busState.network,
+      sensors: busState.sensors,
+      blePeripherals: busState.blePeripherals,
     };
+  }
+
+  getBusState(): MockBridgeState {
+    return this.bus.getState();
   }
 
   subscribe(listener: MockPanelStateListener): () => void {
@@ -275,6 +336,10 @@ export class MockPanelController {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  subscribeBus(listener: MockBridgeStateListener): () => void {
+    return this.bus.subscribe(listener);
   }
 
   private emit(): void {
@@ -384,7 +449,7 @@ export class MockPanelController {
   setPermission(key: BridgePermissionKey, status: 'granted' | 'denied'): void {
     this.bus.setPermission(key, status);
     this.bus.recordCall({
-      module: key === 'location' ? 'expo-location' : 'expo-image-picker',
+      module: permissionKeyToModule(key),
       method: 'setMockPermission',
       args: [key, status],
       status: 'ok',
@@ -495,6 +560,79 @@ export class MockPanelController {
 
   clearCallLog(): void {
     this.bus.clearCallLog();
+  }
+
+  // ---- 6. Wave 2–3 Ecosystem Channel Controls ----
+
+  setCameraFrame(frame: MockCameraFrame | null): void {
+    this.bus.setCameraFrame(frame);
+  }
+
+  setMediaPlaybackState(
+    kind: 'audio' | 'video',
+    patch: Partial<MockMediaPlaybackState>
+  ): MockMediaPlaybackState {
+    return this.bus.setMediaPlaybackState(kind, patch);
+  }
+
+  triggerNotification(input: MockNotificationInput): MockNotificationPayload {
+    return this.bus.triggerMockNotification(input);
+  }
+
+  clearNotifications(): void {
+    this.bus.clearNotifications();
+  }
+
+  recordHaptic(kind: MockHapticEvent['kind'], style: string): MockHapticEvent {
+    return this.bus.recordHapticEvent(kind, style);
+  }
+
+  clearHapticLog(): void {
+    this.bus.clearHapticLog();
+  }
+
+  setClipboardText(text: string): void {
+    this.bus.setClipboardText(text);
+  }
+
+  recordShare(input: MockShareInput): MockShareEntry {
+    return this.bus.recordShare(input);
+  }
+
+  clearShareLog(): void {
+    this.bus.clearShareLog();
+  }
+
+  setVirtualFsRoot(root: string): void {
+    this.bus.setVirtualFsRoot(root);
+  }
+
+  setNetworkState(patch: Partial<MockNetworkState>): MockNetworkState {
+    return this.bus.setNetworkState(patch);
+  }
+
+  setSensorReading(sensor: SensorType, reading: SensorReadingInput): SensorReading {
+    return this.bus.setSensorReading(sensor, reading);
+  }
+
+  setSensorUpdateInterval(sensor: SensorType, intervalMs: number): void {
+    this.bus.setSensorUpdateInterval(sensor, intervalMs);
+  }
+
+  upsertBlePeripheral(peripheral: MockBlePeripheral): MockBlePeripheral {
+    return this.bus.upsertBlePeripheral(peripheral);
+  }
+
+  removeBlePeripheral(id: string): boolean {
+    return this.bus.removeBlePeripheral(id);
+  }
+
+  emitBleNotification(
+    peripheralId: string,
+    notifyValue: string | null,
+    characteristicUuid?: string
+  ): void {
+    this.bus.emitBleNotification(peripheralId, notifyValue, characteristicUuid);
   }
 
   dispose(): void {
