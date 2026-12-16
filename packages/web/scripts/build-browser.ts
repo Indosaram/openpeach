@@ -5,6 +5,7 @@ const repoRoot = path.resolve(import.meta.dir, '../../..');
 const entry = path.join(repoRoot, 'packages/web/src/browser-runtime.ts');
 const outDir = path.join(repoRoot, 'packages/web/public');
 const ffiShim = path.join(repoRoot, 'packages/web/src/browser-ffi-shim.ts');
+const fsShim = path.join(repoRoot, 'packages/web/src/browser-fs-shim.ts');
 
 const result = await Bun.build({
   entrypoints: [entry],
@@ -19,6 +20,9 @@ const result = await Bun.build({
       setup(build) {
         build.onResolve({ filter: /^\.\/ffi(\.ts)?$/ }, () => ({
           path: ffiShim,
+        }));
+        build.onResolve({ filter: /^node:fs$/ }, () => ({
+          path: fsShim,
         }));
       },
     },

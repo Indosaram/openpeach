@@ -67,6 +67,22 @@ import {
   type SwiftWasmLandmarksHandle,
   type WasmByteCacheStore,
 } from '../../core/src/swiftwasm-runtime.ts';
+import {
+  ExpoImagePicker,
+  ExpoLocation,
+  Linking,
+  mockBridgeBus,
+  resetMockBridgeBus,
+  type BridgePermissionKey,
+} from '../../react-native/src/bridges/expo-core.ts';
+import {
+  createMockPanelController,
+  GPS_PRESETS,
+  MOCK_IMAGE_SAMPLES,
+  MockPanelController,
+  validateDeepLinkUrl,
+  type MockPanelState,
+} from './mock-panel-controller.ts';
 
 export interface LandmarkRecord {
   id: number;
@@ -2453,6 +2469,267 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   };
 }
 
+export function mountMockControlPanel(
+  controller: MockPanelController = createMockPanelController(mockBridgeBus)
+): MockPanelController {
+  if (typeof document === 'undefined') {
+    return controller;
+  }
+
+  const panelEl = document.getElementById('mock-control-panel');
+  const toggleBtn = document.getElementById('btn-toggle-mock-panel');
+  const closeBtn = document.getElementById('btn-close-mock-panel');
+  const gpsPresetsEl = document.getElementById('mock-gps-presets');
+  const gpsLatInput = document.getElementById('mock-gps-lat') as HTMLInputElement | null;
+  const gpsLngInput = document.getElementById('mock-gps-lng') as HTMLInputElement | null;
+  const gpsApplyBtn = document.getElementById('mock-gps-apply');
+  const gpsCurrentEl = document.getElementById('mock-gps-current');
+  const gpsErrorEl = document.getElementById('mock-gps-error');
+  const permsContainer = document.getElementById('mock-permissions-list');
+  const samplesContainer = document.getElementById('mock-image-samples');
+  const uploadInput = document.getElementById('mock-image-upload') as HTMLInputElement | null;
+  const imagePreviewEl = document.getElementById('mock-image-preview') as HTMLImageElement | null;
+  const imageCaptionEl = document.getElementById('mock-image-caption');
+  const imageErrorEl = document.getElementById('mock-image-error');
+  const deepLinkInput = document.getElementById('mock-deeplink-input') as HTMLInputElement | null;
+  const deepLinkTriggerBtn = document.getElementById('mock-deeplink-trigger');
+  const deepLinkErrorEl = document.getElementById('mock-deeplink-error');
+  const deepLinkLastEl = document.getElementById('mock-deeplink-last');
+  const callLogEl = document.getElementById('mock-call-log');
+  const callLogCountEl = document.getElementById('mock-call-log-count');
+  const callLogClearBtn = document.getElementById('mock-call-log-clear');
+
+  // Render GPS preset buttons
+  if (gpsPresetsEl) {
+    gpsPresetsEl.innerHTML = '';
+    for (const preset of GPS_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mock-chip';
+      btn.dataset.gpsPreset = preset.id;
+      btn.textContent = `${preset.label}`;
+      btn.title = `${preset.latitude}, ${preset.longitude}`;
+      btn.addEventListener('click', () => {
+        controller.selectLocationPreset(preset.id);
+      });
+      gpsPresetsEl.appendChild(btn);
+    }
+  }
+
+  // Render sample image buttons
+  if (samplesContainer) {
+    samplesContainer.innerHTML = '';
+    for (const sample of MOCK_IMAGE_SAMPLES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mock-sample-btn';
+      btn.dataset.mockSample = sample.id;
+
+      const thumb = document.createElement('img');
+      thumb.src = sample.asset.uri;
+      thumb.alt = sample.label;
+      thumb.className = 'mock-sample-thumb';
+
+      const label = document.createElement('span');
+      label.textContent = sample.label;
+
+      btn.appendChild(thumb);
+      btn.appendChild(label);
+      btn.addEventListener('click', () => {
+        controller.selectSampleImage(sample.id);
+      });
+      samplesContainer.appendChild(btn);
+    }
+  }
+
+  // Wire panel toggle & close buttons
+  toggleBtn?.addEventListener('click', () => {
+    controller.toggle();
+  });
+  closeBtn?.addEventListener('click', () => {
+    controller.close();
+  });
+
+  // Wire custom GPS apply
+  gpsApplyBtn?.addEventListener('click', () => {
+    controller.setCustomLocation(gpsLatInput?.value ?? '', gpsLngInput?.value ?? '');
+  });
+
+  // Wire permission toggle buttons
+  if (permsContainer) {
+    permsContainer.querySelectorAll<HTMLButtonElement>('[data-mock-perm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.mockPerm as BridgePermissionKey | undefined;
+        if (key === 'location' || key === 'camera' || key === 'mediaLibrary') {
+          controller.togglePermission(key);
+        }
+      });
+    });
+  }
+
+  // Wire custom file upload handler
+  uploadInput?.addEventListener('change', () => {
+    const file = uploadInput.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      controller.handleCustomImageUpload({
+        name: file.name,
+        type: file.type,
+        size: file.size,
+        dataUrl: typeof reader.result === 'string' ? reader.result : '',
+      });
+    };
+    reader.readAsDataURL(file);
+  });
+
+  // Wire deep-link URL input & trigger button
+  deepLinkInput?.addEventListener('input', () => {
+    controller.setDeepLinkInput(deepLinkInput.value);
+  });
+  deepLinkInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      controller.triggerDeepLink(deepLinkInput.value);
+    }
+  });
+  deepLinkTriggerBtn?.addEventListener('click', () => {
+    controller.triggerDeepLink(deepLinkInput?.value ?? '');
+  });
+
+  // Wire call log clear button
+  callLogClearBtn?.addEventListener('click', () => {
+    controller.clearCallLog();
+  });
+
+  const renderState = (state: MockPanelState) => {
+    if (panelEl) {
+      panelEl.classList.toggle('open', state.isOpen);
+      panelEl.setAttribute('aria-hidden', state.isOpen ? 'false' : 'true');
+    }
+    if (document.body) {
+      document.body.dataset.mockPanelOpen = state.isOpen ? 'true' : 'false';
+    }
+    if (toggleBtn) {
+      toggleBtn.classList.toggle('active', state.isOpen);
+      toggleBtn.setAttribute('aria-expanded', state.isOpen ? 'true' : 'false');
+    }
+
+    // GPS presets + current coords
+    if (gpsPresetsEl) {
+      gpsPresetsEl.querySelectorAll<HTMLButtonElement>('[data-gps-preset]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.gpsPreset === state.activeLocationPreset);
+      });
+    }
+    if (state.location) {
+      if (gpsLatInput && document.activeElement !== gpsLatInput) {
+        gpsLatInput.value = String(state.location.latitude);
+      }
+      if (gpsLngInput && document.activeElement !== gpsLngInput) {
+        gpsLngInput.value = String(state.location.longitude);
+      }
+      if (gpsCurrentEl) {
+        gpsCurrentEl.textContent = `${state.location.latitude.toFixed(4)}, ${state.location.longitude.toFixed(4)}`;
+      }
+    } else if (gpsCurrentEl) {
+      gpsCurrentEl.textContent = 'Default (device/unset)';
+    }
+    if (gpsErrorEl) {
+      gpsErrorEl.textContent = state.locationError ?? '';
+      gpsErrorEl.style.display = state.locationError ? 'block' : 'none';
+    }
+
+    // Permissions
+    if (permsContainer) {
+      permsContainer.querySelectorAll<HTMLButtonElement>('[data-mock-perm]').forEach((btn) => {
+        const key = btn.dataset.mockPerm as BridgePermissionKey | undefined;
+        if (!key) return;
+        const status = state.permissions[key] ?? 'undetermined';
+        btn.dataset.status = status;
+        btn.classList.toggle('perm-granted', status === 'granted');
+        btn.classList.toggle('perm-denied', status === 'denied');
+        const badge = btn.querySelector('.perm-badge');
+        if (badge) {
+          badge.textContent = status;
+        }
+      });
+    }
+
+    // Mock image picker samples + preview
+    if (samplesContainer) {
+      samplesContainer.querySelectorAll<HTMLButtonElement>('[data-mock-sample]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.mockSample === state.selectedImageId);
+      });
+    }
+    if (imagePreviewEl && imageCaptionEl) {
+      if (state.selectedImageAsset) {
+        imagePreviewEl.src = state.selectedImageAsset.uri;
+        imagePreviewEl.style.display = 'block';
+        imageCaptionEl.textContent = `${state.selectedImageAsset.fileName ?? 'image'} (${state.selectedImageAsset.width}×${state.selectedImageAsset.height})`;
+      } else {
+        imagePreviewEl.style.display = 'none';
+        imageCaptionEl.textContent = 'No mock photo selected';
+      }
+    }
+    if (imageErrorEl) {
+      imageErrorEl.textContent = state.imageError ?? '';
+      imageErrorEl.style.display = state.imageError ? 'block' : 'none';
+    }
+
+    // Deep-link input & inline validation warning
+    if (deepLinkInput && document.activeElement !== deepLinkInput) {
+      deepLinkInput.value = state.deepLinkInput;
+    }
+    if (deepLinkErrorEl) {
+      deepLinkErrorEl.textContent = state.deepLinkError ?? '';
+      deepLinkErrorEl.style.display = state.deepLinkError ? 'block' : 'none';
+    }
+    if (deepLinkLastEl) {
+      deepLinkLastEl.textContent = state.lastDeepLink
+        ? `Last: ${state.lastDeepLink}`
+        : 'No deep link triggered yet';
+    }
+
+    // Live native bridge call log stream
+    if (callLogCountEl) {
+      callLogCountEl.textContent = String(state.callLog.length);
+    }
+    if (callLogEl) {
+      if (state.callLog.length === 0) {
+        callLogEl.textContent = 'Waiting for native bridge calls...';
+      } else {
+        const lines = state.callLog
+          .slice(-40)
+          .reverse()
+          .map((entry) => {
+            const time = new Date(entry.timestamp).toISOString().slice(11, 19);
+            const tag = entry.status === 'error' ? 'ERR' : 'OK';
+            const detail =
+              entry.status === 'error'
+                ? entry.error ?? 'error'
+                : entry.args && entry.args.length > 0
+                  ? JSON.stringify(entry.args)
+                  : entry.result !== undefined
+                    ? JSON.stringify(entry.result)
+                    : '';
+            const trimmedDetail = detail.length > 72 ? `${detail.slice(0, 69)}...` : detail;
+            return `[${time}] ${tag} ${entry.module}.${entry.method} ${trimmedDetail}`.trim();
+          });
+        callLogEl.textContent = lines.join('\n');
+      }
+    }
+  };
+
+  controller.subscribe(renderState);
+  renderState(controller.getState());
+
+  if (typeof window !== 'undefined') {
+    (window as any).__OPENPEACH_MOCK_PANEL__ = controller;
+  }
+
+  return controller;
+}
+
 // Expose globally for `packages/web/public/index.html`
 if (typeof window !== 'undefined') {
   (window as any).OpenPeachBrowserRuntime = {
@@ -2475,6 +2752,17 @@ if (typeof window !== 'undefined') {
     loadSwiftWasmWithCache,
     WASM_CACHE_DB_NAME,
     WASM_CACHE_STORE_NAME,
+    MockPanelController,
+    createMockPanelController,
+    mountMockControlPanel,
+    GPS_PRESETS,
+    MOCK_IMAGE_SAMPLES,
+    validateDeepLinkUrl,
+    mockBridgeBus,
+    resetMockBridgeBus,
+    ExpoLocation,
+    ExpoImagePicker,
+    Linking,
     lastBootTelemetry: null,
   };
 }
