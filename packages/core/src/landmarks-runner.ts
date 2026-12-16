@@ -47,6 +47,8 @@ export interface LandmarksRenderOptions {
   forceRebuild?: boolean;
   screen?: LandmarksScreen;
   landmarkId?: number;
+  /** Keep deterministic offline vector tiles for CI/Simulator parity (defaults to `true`). */
+  offlineMapOnly?: boolean;
 }
 
 export interface LandmarksRenderOutput extends LandmarksBuildResult {
@@ -454,6 +456,7 @@ export async function renderLandmarksAppWithSkia(
       region: mapViewNode.mapRegion as MapRegion,
       style: 'apple-light',
       cacheDir: path.join(projectRoot, '.cache', 'map-tiles'),
+      offlineOnly: options.offlineMapOnly ?? true,
     });
     if (tileMap.png) {
       mapViewNode.imageBytes = tileMap.png;

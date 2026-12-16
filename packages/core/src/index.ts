@@ -105,15 +105,29 @@ export type {
 } from './overlay-stack.ts';
 
 export {
+  DEFAULT_OSM_TILE_URL,
+  DEFAULT_CARTO_TILE_URL,
+  DEFAULT_MAP_TILE_URL,
+  DEFAULT_MAP_USER_AGENT,
+  DEFAULT_MAP_ATTRIBUTION,
+  MapTileCache,
   latLonToTileXY,
   tileXYToLatLon,
   computeWebMercatorZoom,
+  resolveMapTile,
+  handleMapTileProxyRequest,
   renderTileMapWithSkia,
 } from './map-renderer.ts';
 export type {
+  MapTileStyle,
   MapRegion,
   TileMapRenderOptions,
   TileMapRenderResult,
+  MapTileResolveOptions,
+  MapTileResolveResult,
+  MapTileProxyOptions,
+  MapTileCacheOptions,
+  MapTileFetchResult,
 } from './map-renderer.ts';
 
 export { lowerSwiftUIScene } from './swiftui-engine.ts';
