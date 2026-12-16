@@ -219,22 +219,164 @@ public struct EnvironmentValues: Sendable {
     }
 }
 
+// MARK: - Persistent Structural Identity State Store & Action / Navigation Registries
+
+public final class StateStorageBox<Value> {
+    public var value: Value
+    public init(_ value: Value) {
+        self.value = value
+    }
+}
+
+public protocol OpenPeachStateBacked {
+    func bindToStateStore(_ store: OpenPeachStateStore, key: String)
+}
+
+public final class OpenPeachObservationCounter: @unchecked Sendable {
+    public var invalidations: Int = 0
+    public init() {}
+    public func markInvalidated() {
+        invalidations += 1
+    }
+    public func reset() {
+        invalidations = 0
+    }
+}
+
+public final class OpenPeachStateStore {
+    public nonisolated(unsafe) static var shared = OpenPeachStateStore()
+    private var storage: [String: AnyObject] = [:]
+    public let observationCounter = OpenPeachObservationCounter()
+
+    public init() {}
+
+    public var count: Int { storage.count }
+    public var observationInvalidations: Int { observationCounter.invalidations }
+
+    public func box<Value>(forKey key: String, initial: () -> Value) -> StateStorageBox<Value> {
+        if let existing = storage[key] as? StateStorageBox<Value> {
+            return existing
+        }
+        let created = StateStorageBox(initial())
+        storage[key] = created
+        return created
+    }
+
+    public func reset() {
+        storage.removeAll()
+        observationCounter.reset()
+    }
+}
+
+public final class OpenPeachActionRegistry {
+    private var actionsById: [String: () -> Void] = [:]
+    private var actionsByLabel: [String: () -> Void] = [:]
+
+    public init() {}
+
+    public func reset() {
+        actionsById.removeAll()
+        actionsByLabel.removeAll()
+    }
+
+    public func register(id: String, label: String? = nil, action: @escaping () -> Void) {
+        actionsById[id] = action
+        if let label, !label.isEmpty {
+            actionsByLabel[label] = action
+        }
+    }
+
+    @discardableResult
+    public func invoke(actionId: String? = nil, label: String? = nil) -> Bool {
+        if let actionId, !actionId.isEmpty, let fn = actionsById[actionId] {
+            fn()
+            return true
+        }
+        if let label, !label.isEmpty, let fn = actionsByLabel[label] {
+            fn()
+            return true
+        }
+        return false
+    }
+
+    public var registeredActionIds: [String] {
+        Array(actionsById.keys).sorted()
+    }
+}
+
+public final class OpenPeachNavigationDestinationRegistry {
+    private var builders: [ObjectIdentifier: (AnyHashable, OpenPeachEvalContext) -> OpenPeachSceneNode?] = [:]
+
+    public init() {}
+
+    public func register<Data: Hashable, Destination: View>(
+        for dataType: Data.Type,
+        destination: @escaping (Data) -> Destination
+    ) {
+        let typeId = ObjectIdentifier(dataType)
+        builders[typeId] = { anyValue, ctx in
+            guard let typed = anyValue.base as? Data else { return nil }
+            let destView = destination(typed)
+            return evaluateOpenPeachView(
+                destView,
+                context: ctx.withChildPath("navDest:\(String(describing: dataType))(\(String(describing: typed)))")
+            )
+        }
+    }
+
+    public func resolve(_ value: AnyHashable, context: OpenPeachEvalContext) -> OpenPeachSceneNode? {
+        let baseType = type(of: value.base)
+        let typeId = ObjectIdentifier(baseType)
+        if let builder = builders[typeId] {
+            return builder(value, context)
+        }
+        return nil
+    }
+}
+
+public func openPeachBindStateProperties(of value: Any, store: OpenPeachStateStore, prefix: String) {
+    let mirror = Mirror(reflecting: value)
+    var slotIndex = 0
+    for child in mirror.children {
+        if let stateBacked = child.value as? OpenPeachStateBacked {
+            let propName = child.label ?? "slot\(slotIndex)"
+            stateBacked.bindToStateStore(store, key: "\(prefix).\(propName)#\(slotIndex)")
+        }
+        slotIndex += 1
+    }
+}
+
 public final class OpenPeachEvalContext {
     public var objects: [ObjectIdentifier: AnyObject] = [:]
     public var environmentValues: EnvironmentValues
     public var currentItemId: String?
     public let selectedDestination: OpenPeachDestinationHolder
+    public let stateStore: OpenPeachStateStore
+    public let actionRegistry: OpenPeachActionRegistry
+    public var structuralPath: String
+    public var navigationPathBinding: Binding<NavigationPath>?
+    public var navigationDestinations: OpenPeachNavigationDestinationRegistry
 
     public init(
         objects: [ObjectIdentifier: AnyObject] = [:],
         environmentValues: EnvironmentValues = EnvironmentValues(),
         currentItemId: String? = nil,
-        selectedDestination: OpenPeachDestinationHolder = OpenPeachDestinationHolder()
+        selectedDestination: OpenPeachDestinationHolder = OpenPeachDestinationHolder(),
+        stateStore: OpenPeachStateStore = OpenPeachStateStore.shared,
+        actionRegistry: OpenPeachActionRegistry = OpenPeachActionRegistry(),
+        structuralPath: String = "root",
+        navigationPathBinding: Binding<NavigationPath>? = nil,
+        navigationDestinations: OpenPeachNavigationDestinationRegistry = OpenPeachNavigationDestinationRegistry()
     ) {
         self.objects = objects
         self.environmentValues = environmentValues
         self.currentItemId = currentItemId
         self.selectedDestination = selectedDestination
+        self.stateStore = stateStore
+        self.actionRegistry = actionRegistry
+        self.structuralPath = structuralPath
+        self.navigationPathBinding = navigationPathBinding
+        self.navigationDestinations = navigationDestinations
     }
 
     public func withObject<T: AnyObject>(_ obj: T) -> OpenPeachEvalContext {
@@ -244,7 +386,12 @@ public final class OpenPeachEvalContext {
             objects: copy,
             environmentValues: environmentValues,
             currentItemId: currentItemId,
-            selectedDestination: selectedDestination
+            selectedDestination: selectedDestination,
+            stateStore: stateStore,
+            actionRegistry: actionRegistry,
+            structuralPath: structuralPath,
+            navigationPathBinding: navigationPathBinding,
+            navigationDestinations: navigationDestinations
         )
     }
 
@@ -258,7 +405,12 @@ public final class OpenPeachEvalContext {
             objects: objects,
             environmentValues: nextValues,
             currentItemId: currentItemId,
-            selectedDestination: selectedDestination
+            selectedDestination: selectedDestination,
+            stateStore: stateStore,
+            actionRegistry: actionRegistry,
+            structuralPath: structuralPath,
+            navigationPathBinding: navigationPathBinding,
+            navigationDestinations: navigationDestinations
         )
     }
 
@@ -271,7 +423,57 @@ public final class OpenPeachEvalContext {
             objects: objects,
             environmentValues: environmentValues,
             currentItemId: id,
-            selectedDestination: selectedDestination
+            selectedDestination: selectedDestination,
+            stateStore: stateStore,
+            actionRegistry: actionRegistry,
+            structuralPath: "\(structuralPath)[item:\(id)]",
+            navigationPathBinding: navigationPathBinding,
+            navigationDestinations: navigationDestinations
+        )
+    }
+
+    public func withChildPath(_ segment: String) -> OpenPeachEvalContext {
+        OpenPeachEvalContext(
+            objects: objects,
+            environmentValues: environmentValues,
+            currentItemId: currentItemId,
+            selectedDestination: selectedDestination,
+            stateStore: stateStore,
+            actionRegistry: actionRegistry,
+            structuralPath: "\(structuralPath)/\(segment)",
+            navigationPathBinding: navigationPathBinding,
+            navigationDestinations: navigationDestinations
+        )
+    }
+
+    public func withExplicitId(_ id: String) -> OpenPeachEvalContext {
+        OpenPeachEvalContext(
+            objects: objects,
+            environmentValues: environmentValues,
+            currentItemId: currentItemId,
+            selectedDestination: selectedDestination,
+            stateStore: stateStore,
+            actionRegistry: actionRegistry,
+            structuralPath: "\(structuralPath)#id:\(id)",
+            navigationPathBinding: navigationPathBinding,
+            navigationDestinations: navigationDestinations
+        )
+    }
+
+    public func withNavigation(
+        path: Binding<NavigationPath>,
+        destinations: OpenPeachNavigationDestinationRegistry
+    ) -> OpenPeachEvalContext {
+        OpenPeachEvalContext(
+            objects: objects,
+            environmentValues: environmentValues,
+            currentItemId: currentItemId,
+            selectedDestination: selectedDestination,
+            stateStore: stateStore,
+            actionRegistry: actionRegistry,
+            structuralPath: structuralPath,
+            navigationPathBinding: path,
+            navigationDestinations: destinations
         )
     }
 
@@ -306,8 +508,18 @@ private func evaluateCompositeView<V: View>(_ view: V, context: OpenPeachEvalCon
     if V.Body.self == Never.self {
         return OpenPeachSceneNode(type: String(describing: V.self))
     }
-    let body = view.body
-    return evaluateOpenPeachView(body, context: context)
+    let viewContext = context.withChildPath(String(describing: V.self))
+    openPeachBindStateProperties(of: view, store: viewContext.stateStore, prefix: viewContext.structuralPath)
+    let previous = EnvironmentStack.current
+    EnvironmentStack.current = viewContext
+    defer { EnvironmentStack.current = previous }
+    let counter = viewContext.stateStore.observationCounter
+    let body = withObservationTracking {
+        view.body
+    } onChange: {
+        counter.markInvalidated()
+    }
+    return evaluateOpenPeachView(body, context: viewContext)
 }
 
 // MARK: - Core Protocols: View, Scene, App
@@ -478,6 +690,8 @@ public enum OpenPeachRuntimeEvent {
 public final class OpenPeachRuntimeRoot<RootApp: App> {
     public private(set) var app: RootApp
     public var viewport: OpenPeachViewport
+    public let stateStore: OpenPeachStateStore
+    public let actionRegistry: OpenPeachActionRegistry
     public private(set) var initCount: Int
     public private(set) var renderCount: Int
     public private(set) var eventCount: Int
@@ -486,7 +700,10 @@ public final class OpenPeachRuntimeRoot<RootApp: App> {
     public var eventHandler: ((OpenPeachRuntimeRoot<RootApp>, [String: OpenPeachJSONValue]) -> Void)?
 
     public init(viewport: OpenPeachViewport = OpenPeachViewport()) {
+        self.stateStore = OpenPeachStateStore()
+        self.actionRegistry = OpenPeachActionRegistry()
         self.app = RootApp()
+        openPeachBindStateProperties(of: self.app, store: self.stateStore, prefix: "app/\(String(describing: RootApp.self))")
         self.viewport = viewport
         self.initCount = 1
         self.renderCount = 0
@@ -504,6 +721,7 @@ public final class OpenPeachRuntimeRoot<RootApp: App> {
             self.viewport = OpenPeachViewport(width: width, height: height, scale: scale)
         }
         renderCount += 1
+        actionRegistry.reset()
         var runtimeMeta: [String: Any] = [
             "initCount": initCount,
             "renderCount": renderCount,
@@ -512,7 +730,12 @@ public final class OpenPeachRuntimeRoot<RootApp: App> {
         if let lastEventType {
             runtimeMeta["lastEventType"] = lastEventType
         }
-        return app.renderOpenPeachSceneJSON(viewport: viewport, runtimeMeta: runtimeMeta)
+        let ctx = OpenPeachEvalContext(
+            stateStore: stateStore,
+            actionRegistry: actionRegistry,
+            structuralPath: "root"
+        )
+        return app.renderOpenPeachSceneJSON(viewport: viewport, runtimeMeta: runtimeMeta, evalContext: ctx)
     }
 
     public func recordEvent(_ event: [String: OpenPeachJSONValue], rawJSON: String) {
@@ -528,6 +751,28 @@ public final class OpenPeachRuntimeRoot<RootApp: App> {
             ?? event["message"]?.stringValue
         OpenPeachRuntimeEvent.lastEvent = event
 
+        // Dispatch interactive SwiftUI actions registered during the previous render pass
+        if let eventType {
+            switch eventType {
+            case "tap", "action", "press":
+                let actionId = event["actionId"]?.stringValue ?? event["id"]?.stringValue
+                let label = event["label"]?.stringValue ?? event["target"]?.stringValue ?? event["text"]?.stringValue
+                _ = actionRegistry.invoke(actionId: actionId, label: label)
+            case "dismiss_sheet":
+                _ = actionRegistry.invoke(actionId: event["actionId"]?.stringValue ?? "sheet:dismiss")
+            case "dismiss_full_screen_cover":
+                _ = actionRegistry.invoke(actionId: event["actionId"]?.stringValue ?? "fullScreenCover:dismiss")
+            case "dismiss_alert":
+                _ = actionRegistry.invoke(actionId: event["actionId"]?.stringValue ?? "alert:dismiss")
+            case "dismiss_confirmation_dialog":
+                _ = actionRegistry.invoke(actionId: event["actionId"]?.stringValue ?? "confirmationDialog:dismiss")
+            case "nav_back", "navigate_back", "pop":
+                _ = actionRegistry.invoke(actionId: "nav:back")
+            default:
+                break
+            }
+        }
+
         eventHandler?(self, event)
     }
 }
@@ -535,16 +780,20 @@ public final class OpenPeachRuntimeRoot<RootApp: App> {
 extension App {
     public func renderOpenPeachSceneJSON(
         viewport: OpenPeachViewport? = nil,
-        runtimeMeta: [String: Any]? = nil
+        runtimeMeta: [String: Any]? = nil,
+        evalContext: OpenPeachEvalContext? = nil
     ) -> String {
+        let ctx = evalContext ?? OpenPeachEvalContext()
+        let previous = EnvironmentStack.current
+        EnvironmentStack.current = ctx
         let rootScene = self.body
-        let ctx = OpenPeachEvalContext()
         let rootNode: OpenPeachSceneNode
         if let rootEmitter = rootScene as? OpenPeachSceneRoot {
             rootNode = rootEmitter.emitRootNode(context: ctx)
         } else {
             rootNode = OpenPeachSceneNode(type: "WindowGroup")
         }
+        EnvironmentStack.current = previous
 
         var payload: [String: Any] = [
             "sdk": "OpenPeachSwiftUI",
@@ -655,8 +904,8 @@ public struct ConditionalView<TrueContent: View, FalseContent: View>: View, Open
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
         switch storage {
-        case .first(let v): return evaluateOpenPeachView(v, context: context)
-        case .second(let v): return evaluateOpenPeachView(v, context: context)
+        case .first(let v): return evaluateOpenPeachView(v, context: context.withChildPath("true"))
+        case .second(let v): return evaluateOpenPeachView(v, context: context.withChildPath("false"))
         }
     }
 }
@@ -667,7 +916,7 @@ public struct OptionalView<Wrapped: View>: View, OpenPeachSceneEmit {
     public var body: Never { fatalError() }
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
         if let wrapped {
-            return evaluateOpenPeachView(wrapped, context: context)
+            return evaluateOpenPeachView(wrapped, context: context.withChildPath("some"))
         }
         return OpenPeachSceneNode(type: "EmptyView")
     }
@@ -680,7 +929,9 @@ public struct ArrayView<Element: View>: View, OpenPeachSceneEmit {
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
         OpenPeachSceneNode(
             type: "TupleView",
-            children: elements.map { evaluateOpenPeachView($0, context: context) }
+            children: elements.enumerated().map { idx, elem in
+                evaluateOpenPeachView(elem, context: context.withChildPath("a\(idx)"))
+            }
         )
     }
 }
@@ -693,16 +944,19 @@ public struct ViewBuilder {
 
     public static func buildBlock<C0: View, C1: View>(_ c0: C0, _ c1: C1) -> TupleView<(C0, C1)> {
         TupleView((c0, c1)) { ctx in
-            [evaluateOpenPeachView(c0, context: ctx), evaluateOpenPeachView(c1, context: ctx)]
+            [
+                evaluateOpenPeachView(c0, context: ctx.withChildPath("c0")),
+                evaluateOpenPeachView(c1, context: ctx.withChildPath("c1"))
+            ]
         }
     }
 
     public static func buildBlock<C0: View, C1: View, C2: View>(_ c0: C0, _ c1: C1, _ c2: C2) -> TupleView<(C0, C1, C2)> {
         TupleView((c0, c1, c2)) { ctx in
             [
-                evaluateOpenPeachView(c0, context: ctx),
-                evaluateOpenPeachView(c1, context: ctx),
-                evaluateOpenPeachView(c2, context: ctx)
+                evaluateOpenPeachView(c0, context: ctx.withChildPath("c0")),
+                evaluateOpenPeachView(c1, context: ctx.withChildPath("c1")),
+                evaluateOpenPeachView(c2, context: ctx.withChildPath("c2"))
             ]
         }
     }
@@ -712,10 +966,10 @@ public struct ViewBuilder {
     ) -> TupleView<(C0, C1, C2, C3)> {
         TupleView((c0, c1, c2, c3)) { ctx in
             [
-                evaluateOpenPeachView(c0, context: ctx),
-                evaluateOpenPeachView(c1, context: ctx),
-                evaluateOpenPeachView(c2, context: ctx),
-                evaluateOpenPeachView(c3, context: ctx)
+                evaluateOpenPeachView(c0, context: ctx.withChildPath("c0")),
+                evaluateOpenPeachView(c1, context: ctx.withChildPath("c1")),
+                evaluateOpenPeachView(c2, context: ctx.withChildPath("c2")),
+                evaluateOpenPeachView(c3, context: ctx.withChildPath("c3"))
             ]
         }
     }
@@ -725,11 +979,11 @@ public struct ViewBuilder {
     ) -> TupleView<(C0, C1, C2, C3, C4)> {
         TupleView((c0, c1, c2, c3, c4)) { ctx in
             [
-                evaluateOpenPeachView(c0, context: ctx),
-                evaluateOpenPeachView(c1, context: ctx),
-                evaluateOpenPeachView(c2, context: ctx),
-                evaluateOpenPeachView(c3, context: ctx),
-                evaluateOpenPeachView(c4, context: ctx)
+                evaluateOpenPeachView(c0, context: ctx.withChildPath("c0")),
+                evaluateOpenPeachView(c1, context: ctx.withChildPath("c1")),
+                evaluateOpenPeachView(c2, context: ctx.withChildPath("c2")),
+                evaluateOpenPeachView(c3, context: ctx.withChildPath("c3")),
+                evaluateOpenPeachView(c4, context: ctx.withChildPath("c4"))
             ]
         }
     }
@@ -739,12 +993,45 @@ public struct ViewBuilder {
     ) -> TupleView<(C0, C1, C2, C3, C4, C5)> {
         TupleView((c0, c1, c2, c3, c4, c5)) { ctx in
             [
-                evaluateOpenPeachView(c0, context: ctx),
-                evaluateOpenPeachView(c1, context: ctx),
-                evaluateOpenPeachView(c2, context: ctx),
-                evaluateOpenPeachView(c3, context: ctx),
-                evaluateOpenPeachView(c4, context: ctx),
-                evaluateOpenPeachView(c5, context: ctx)
+                evaluateOpenPeachView(c0, context: ctx.withChildPath("c0")),
+                evaluateOpenPeachView(c1, context: ctx.withChildPath("c1")),
+                evaluateOpenPeachView(c2, context: ctx.withChildPath("c2")),
+                evaluateOpenPeachView(c3, context: ctx.withChildPath("c3")),
+                evaluateOpenPeachView(c4, context: ctx.withChildPath("c4")),
+                evaluateOpenPeachView(c5, context: ctx.withChildPath("c5"))
+            ]
+        }
+    }
+
+    public static func buildBlock<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View>(
+        _ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6
+    ) -> TupleView<(C0, C1, C2, C3, C4, C5, C6)> {
+        TupleView((c0, c1, c2, c3, c4, c5, c6)) { ctx in
+            [
+                evaluateOpenPeachView(c0, context: ctx.withChildPath("c0")),
+                evaluateOpenPeachView(c1, context: ctx.withChildPath("c1")),
+                evaluateOpenPeachView(c2, context: ctx.withChildPath("c2")),
+                evaluateOpenPeachView(c3, context: ctx.withChildPath("c3")),
+                evaluateOpenPeachView(c4, context: ctx.withChildPath("c4")),
+                evaluateOpenPeachView(c5, context: ctx.withChildPath("c5")),
+                evaluateOpenPeachView(c6, context: ctx.withChildPath("c6"))
+            ]
+        }
+    }
+
+    public static func buildBlock<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View, C7: View>(
+        _ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6, _ c7: C7
+    ) -> TupleView<(C0, C1, C2, C3, C4, C5, C6, C7)> {
+        TupleView((c0, c1, c2, c3, c4, c5, c6, c7)) { ctx in
+            [
+                evaluateOpenPeachView(c0, context: ctx.withChildPath("c0")),
+                evaluateOpenPeachView(c1, context: ctx.withChildPath("c1")),
+                evaluateOpenPeachView(c2, context: ctx.withChildPath("c2")),
+                evaluateOpenPeachView(c3, context: ctx.withChildPath("c3")),
+                evaluateOpenPeachView(c4, context: ctx.withChildPath("c4")),
+                evaluateOpenPeachView(c5, context: ctx.withChildPath("c5")),
+                evaluateOpenPeachView(c6, context: ctx.withChildPath("c6")),
+                evaluateOpenPeachView(c7, context: ctx.withChildPath("c7"))
             ]
         }
     }
@@ -766,36 +1053,110 @@ public struct ViewBuilder {
     }
 }
 
-// MARK: - Property Wrappers: @State, @Binding, @Bindable, @Environment
+// MARK: - Property Wrappers: @State, @StateObject, @Binding, @Bindable, @Environment
 
-private final class StateBox<Value> {
-    var value: Value
-    init(_ value: Value) { self.value = value }
+private final class StateBoxHandle<Value> {
+    private let initialThunk: () -> Value
+    private var localBox: StateStorageBox<Value>? = nil
+    private var boundBox: StateStorageBox<Value>? = nil
+
+    init(_ initialThunk: @escaping () -> Value) {
+        self.initialThunk = initialThunk
+    }
+
+    func bind(to store: OpenPeachStateStore, key: String) {
+        self.boundBox = store.box(forKey: key, initial: initialThunk)
+    }
+
+    var activeBox: StateStorageBox<Value> {
+        if let boundBox {
+            return boundBox
+        }
+        if let localBox {
+            return localBox
+        }
+        let created = StateStorageBox(initialThunk())
+        self.localBox = created
+        return created
+    }
 }
 
 @propertyWrapper
-public struct State<Value> {
-    private let box: StateBox<Value>
+public struct State<Value>: OpenPeachStateBacked {
+    private let handle: StateBoxHandle<Value>
 
     public init(wrappedValue: Value) {
+        let initialValue: Value
         if OpenPeachScreenMode.isFavorites, Value.self == Bool.self, let flag = wrappedValue as? Bool, flag == false {
-            self.box = StateBox(true as! Value)
+            initialValue = true as! Value
         } else {
-            self.box = StateBox(wrappedValue)
+            initialValue = wrappedValue
         }
+        self.handle = StateBoxHandle { initialValue }
     }
 
     public init(initialValue: Value) {
         self.init(wrappedValue: initialValue)
     }
 
+    public func bindToStateStore(_ store: OpenPeachStateStore, key: String) {
+        handle.bind(to: store, key: key)
+    }
+
     public var wrappedValue: Value {
-        get { box.value }
-        nonmutating set { box.value = newValue }
+        get { handle.activeBox.value }
+        nonmutating set { handle.activeBox.value = newValue }
     }
 
     public var projectedValue: Binding<Value> {
-        Binding(get: { box.value }, set: { box.value = $0 })
+        let h = handle
+        return Binding(get: { h.activeBox.value }, set: { h.activeBox.value = $0 })
+    }
+}
+
+public protocol ObservableObject: AnyObject {}
+
+@propertyWrapper
+public struct Published<Value> {
+    public var wrappedValue: Value
+    public init(wrappedValue: Value) {
+        self.wrappedValue = wrappedValue
+    }
+    public var projectedValue: Binding<Value> {
+        Binding.constant(wrappedValue)
+    }
+}
+
+@propertyWrapper
+public struct StateObject<ObjectType: AnyObject>: OpenPeachStateBacked {
+    private let handle: StateBoxHandle<ObjectType>
+
+    public init(wrappedValue thunk: @autoclosure @escaping () -> ObjectType) {
+        self.handle = StateBoxHandle(thunk)
+    }
+
+    public func bindToStateStore(_ store: OpenPeachStateStore, key: String) {
+        handle.bind(to: store, key: key)
+    }
+
+    public var wrappedValue: ObjectType {
+        handle.activeBox.value
+    }
+
+    public var projectedValue: Binding<ObjectType> {
+        let h = handle
+        return Binding(get: { h.activeBox.value }, set: { h.activeBox.value = $0 })
+    }
+}
+
+@propertyWrapper
+public struct ObservedObject<ObjectType: AnyObject> {
+    public var wrappedValue: ObjectType
+    public init(wrappedValue: ObjectType) {
+        self.wrappedValue = wrappedValue
+    }
+    public var projectedValue: Binding<ObjectType> {
+        Binding.constant(wrappedValue)
     }
 }
 
@@ -973,6 +1334,22 @@ public struct Alignment: Equatable, Sendable {
     public static let trailing = Alignment(rawValue: "trailing")
     public static let top = Alignment(rawValue: "top")
     public static let bottom = Alignment(rawValue: "bottom")
+    public static let topLeading = Alignment(rawValue: "topLeading")
+    public static let topTrailing = Alignment(rawValue: "topTrailing")
+    public static let bottomLeading = Alignment(rawValue: "bottomLeading")
+    public static let bottomTrailing = Alignment(rawValue: "bottomTrailing")
+}
+
+public struct ButtonRole: Equatable, Sendable {
+    public let rawValue: String
+    public static let destructive = ButtonRole(rawValue: "destructive")
+    public static let cancel = ButtonRole(rawValue: "cancel")
+}
+
+public enum Visibility: String, Equatable, Sendable {
+    case automatic
+    case visible
+    case hidden
 }
 
 public struct Edge: Sendable {
@@ -1148,10 +1525,18 @@ public struct Label<Title: View, Icon: View>: View, OpenPeachSceneEmit {
 
 public struct Button<LabelView: View>: View, OpenPeachSceneEmit {
     public typealias Body = Never
-    private let action: () -> Void
+    public let role: ButtonRole?
+    public let action: () -> Void
     private let label: LabelView
 
     public init(action: @escaping () -> Void, @ViewBuilder label: () -> LabelView) {
+        self.role = nil
+        self.action = action
+        self.label = label()
+    }
+
+    public init(role: ButtonRole?, action: @escaping () -> Void, @ViewBuilder label: () -> LabelView) {
+        self.role = role
         self.action = action
         self.label = label()
     }
@@ -1159,7 +1544,20 @@ public struct Button<LabelView: View>: View, OpenPeachSceneEmit {
     public var body: Never { fatalError() }
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
-        OpenPeachSceneNode(type: "Button", children: [evaluateOpenPeachView(label, context: context)])
+        let labelNode = evaluateOpenPeachView(label, context: context.withChildPath("label"))
+        let labelText = labelNode.text ?? labelNode.children.compactMap(\.text).first
+        let actionId = "btn:\(context.structuralPath)"
+        context.actionRegistry.register(id: actionId, label: labelText, action: action)
+        var meta: [String: Any] = ["actionId": actionId]
+        if let role {
+            meta["role"] = role.rawValue
+        }
+        return OpenPeachSceneNode(
+            type: "Button",
+            text: labelText,
+            children: [labelNode],
+            meta: meta
+        )
     }
 }
 
@@ -1233,10 +1631,33 @@ public struct VStack<Content: View>: View, OpenPeachSceneEmit {
     public var body: Never { fatalError() }
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
-        let raw = evaluateOpenPeachView(content, context: context)
+        let raw = evaluateOpenPeachView(content, context: context.withChildPath("VStack"))
         var meta: [String: Any] = ["alignment": alignment.rawValue]
         if let spacing { meta["spacing"] = Double(spacing) }
         return OpenPeachSceneNode(type: "VStack", children: flattenTupleChildren(raw), meta: meta)
+    }
+}
+
+public struct ZStack<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let alignment: Alignment
+    private let content: Content
+
+    public init(alignment: Alignment = .center, @ViewBuilder content: () -> Content) {
+        self.alignment = alignment
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context.withChildPath("ZStack"))
+        return OpenPeachSceneNode(
+            type: "ZStack",
+            style: OpenPeachStyle(alignment: alignment.rawValue),
+            children: flattenTupleChildren(raw),
+            meta: ["alignment": alignment.rawValue]
+        )
     }
 }
 
@@ -1320,33 +1741,62 @@ public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content: View>
 
 public struct NavigationLink<LabelView: View, Destination: View>: View, OpenPeachSceneEmit {
     public typealias Body = Never
-    private let destination: () -> Destination
+    private let destination: (() -> Destination)?
+    private let navValue: AnyHashable?
     private let label: LabelView
 
     public init(@ViewBuilder destination: @escaping () -> Destination, @ViewBuilder label: @escaping () -> LabelView) {
         self.destination = destination
+        self.navValue = nil
         self.label = label()
+    }
+
+    public init<P: Hashable>(value: P?, @ViewBuilder label: () -> LabelView) where Destination == EmptyView {
+        self.destination = nil
+        self.navValue = value.map { AnyHashable($0) }
+        self.label = label()
+    }
+
+    public init<P: Hashable>(_ title: String, value: P?) where LabelView == Text, Destination == EmptyView {
+        self.destination = nil
+        self.navValue = value.map { AnyHashable($0) }
+        self.label = Text(title)
     }
 
     public var body: Never { fatalError() }
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
-        let labelNode = evaluateOpenPeachView(label, context: context)
+        let labelNode = evaluateOpenPeachView(label, context: context.withChildPath("navLinkLabel"))
+        let labelText = labelNode.text ?? labelNode.children.compactMap(\.text).first
         var meta: [String: Any] = [:]
         if let itemId = context.currentItemId {
             meta["itemId"] = itemId
         }
-        if let targetDetailId = OpenPeachScreenMode.detailTargetId {
+        if let navValue {
+            let actionId = "navlink:\(context.structuralPath):\(String(describing: navValue.base))"
+            meta["actionId"] = actionId
+            meta["navigationValue"] = String(describing: navValue.base)
+            meta["navigationValueType"] = String(describing: type(of: navValue.base))
+            if let pathBinding = context.navigationPathBinding {
+                let valueToPush = navValue
+                context.actionRegistry.register(id: actionId, label: labelText) {
+                    var next = pathBinding.wrappedValue
+                    next.append(anyHashable: valueToPush)
+                    pathBinding.wrappedValue = next
+                }
+            }
+        } else if let destination, let targetDetailId = OpenPeachScreenMode.detailTargetId {
             let matched = (targetDetailId.isEmpty && context.selectedDestination.node == nil)
                 || (context.currentItemId == targetDetailId)
             if matched {
-                let destNode = evaluateOpenPeachView(destination(), context: context)
+                let destNode = evaluateOpenPeachView(destination(), context: context.withChildPath("navDest"))
                 context.selectedDestination.node = destNode
                 meta["selected"] = true
             }
         }
         return OpenPeachSceneNode(
             type: "NavigationLink",
+            text: labelText,
             children: [labelNode],
             meta: meta
         )
@@ -1587,10 +2037,43 @@ extension View {
         let sheetView = presented ? content() : nil
         return ModifiedView(content: self) { node in
             if presented, let sheetView {
-                let sheetNode = evaluateOpenPeachView(sheetView, context: EnvironmentStack.current)
+                let ctx = EnvironmentStack.current
+                let dismissId = "sheet:dismiss"
+                let scopedDismissId = "sheet:dismiss:\(ctx.structuralPath)"
+                let dismissAction: () -> Void = { isPresented.wrappedValue = false }
+                ctx.actionRegistry.register(id: dismissId, action: dismissAction)
+                ctx.actionRegistry.register(id: scopedDismissId, action: dismissAction)
+                let sheetNode = evaluateOpenPeachView(sheetView, context: ctx.withChildPath("sheet"))
                 node.meta["sheet"] = [
                     "isPresented": true,
+                    "presentationStyle": "sheet",
+                    "dismissActionId": dismissId,
                     "content": sheetNode.toDictionary()
+                ]
+            }
+        }
+    }
+
+    public func fullScreenCover<Content: View>(
+        isPresented: Binding<Bool>,
+        @ViewBuilder content: () -> Content
+    ) -> ModifiedView<Self> {
+        let presented = isPresented.wrappedValue
+        let coverView = presented ? content() : nil
+        return ModifiedView(content: self) { node in
+            if presented, let coverView {
+                let ctx = EnvironmentStack.current
+                let dismissId = "fullScreenCover:dismiss"
+                let scopedDismissId = "fullScreenCover:dismiss:\(ctx.structuralPath)"
+                let dismissAction: () -> Void = { isPresented.wrappedValue = false }
+                ctx.actionRegistry.register(id: dismissId, action: dismissAction)
+                ctx.actionRegistry.register(id: scopedDismissId, action: dismissAction)
+                let coverNode = evaluateOpenPeachView(coverView, context: ctx.withChildPath("fullScreenCover"))
+                node.meta["sheet"] = [
+                    "isPresented": true,
+                    "presentationStyle": "fullScreenCover",
+                    "dismissActionId": dismissId,
+                    "content": coverNode.toDictionary()
                 ]
             }
         }
@@ -1605,10 +2088,26 @@ extension View {
         let presented = isPresented.wrappedValue
         return ModifiedView(content: self) { node in
             if presented {
+                let ctx = EnvironmentStack.current
+                let dismissId = "alert:dismiss"
+                let dismissAction: () -> Void = { isPresented.wrappedValue = false }
+                ctx.actionRegistry.register(id: dismissId, action: dismissAction)
+                var buttonDicts: [[String: Any]] = []
+                for (idx, btn) in buttons.enumerated() {
+                    let btnActionId = "alert:btn:\(idx):\(btn.text)"
+                    ctx.actionRegistry.register(id: btnActionId, label: btn.text, action: dismissAction)
+                    buttonDicts.append([
+                        "text": btn.text,
+                        "style": btn.style,
+                        "actionId": btnActionId
+                    ])
+                }
                 var alertDict: [String: Any] = [
                     "isPresented": true,
+                    "presentationStyle": "alert",
                     "title": title,
-                    "buttons": buttons.map { ["text": $0.text, "style": $0.style] }
+                    "dismissActionId": dismissId,
+                    "buttons": buttonDicts
                 ]
                 if let message {
                     alertDict["message"] = message
@@ -1707,20 +2206,24 @@ public struct OpenPeachAlertButton {
     }
 }
 
-public struct NavigationPath {
-    public private(set) var elements: [String] = []
+public struct NavigationPath: Equatable {
+    public private(set) var elements: [AnyHashable] = []
 
     public init() {}
 
-    public init(_ elements: [String]) {
-        self.elements = elements
+    public init<S: Sequence>(_ elements: S) where S.Element: Hashable {
+        self.elements = elements.map { AnyHashable($0) }
     }
 
     public var count: Int { elements.count }
     public var isEmpty: Bool { elements.isEmpty }
 
-    public mutating func append<V: CustomStringConvertible>(_ value: V) {
-        elements.append(value.description)
+    public mutating func append<V: Hashable>(_ value: V) {
+        elements.append(AnyHashable(value))
+    }
+
+    public mutating func append(anyHashable value: AnyHashable) {
+        elements.append(value)
     }
 
     public mutating func removeLast(_ k: Int = 1) {
@@ -1730,6 +2233,10 @@ public struct NavigationPath {
         } else {
             elements.removeLast(k)
         }
+    }
+
+    public var descriptionElements: [String] {
+        elements.map { String(describing: $0.base) }
     }
 }
 
@@ -1751,14 +2258,78 @@ public struct NavigationStack<Content: View>: View, OpenPeachSceneEmit {
     public var body: Never { fatalError() }
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
-        let rootNode = evaluateOpenPeachView(root, context: context)
-        let routeElements = path?.wrappedValue.elements ?? []
+        let stackKey = "\(context.structuralPath)/NavigationStack.internalPath"
+        let effectivePathBinding: Binding<NavigationPath>
+        if let path {
+            effectivePathBinding = path
+        } else {
+            let box = context.stateStore.box(forKey: stackKey, initial: { NavigationPath() })
+            effectivePathBinding = Binding(
+                get: { box.value },
+                set: { box.value = $0 }
+            )
+        }
+
+        let destinations = OpenPeachNavigationDestinationRegistry()
+        let navCtx = context
+            .withChildPath("NavigationStack")
+            .withNavigation(path: effectivePathBinding, destinations: destinations)
+
+        navCtx.actionRegistry.register(id: "nav:back", label: "Back") {
+            var next = effectivePathBinding.wrappedValue
+            next.removeLast(1)
+            effectivePathBinding.wrappedValue = next
+        }
+
+        let rootNode = evaluateOpenPeachView(root, context: navCtx)
+        let currentPath = effectivePathBinding.wrappedValue
+        let routeStrings = currentPath.descriptionElements
+
         var meta: [String: Any] = [
-            "depth": routeElements.count,
-            "path": routeElements
+            "depth": currentPath.count,
+            "path": routeStrings
         ]
-        if let destNode = context.selectedDestination.node {
-            meta["depth"] = max(1, routeElements.count)
+
+        // Type-erased NavigationPath destination resolution via .navigationDestination(for:)
+        if let topValue = currentPath.elements.last {
+            meta["activeScreen"] = "detail"
+            meta["backTitle"] = rootNode.navigationTitle ?? "Back"
+            if let resolvedDest = destinations.resolve(topValue, context: navCtx) {
+                return OpenPeachSceneNode(
+                    type: "NavigationStack",
+                    navigationTitle: resolvedDest.navigationTitle ?? String(describing: topValue.base),
+                    children: [resolvedDest],
+                    meta: meta
+                )
+            } else {
+                let typeName = String(describing: type(of: topValue.base))
+                let fallbackNode = OpenPeachSceneNode(
+                    type: "VStack",
+                    children: [
+                        OpenPeachSceneNode(
+                            type: "Text",
+                            text: "No navigationDestination registered for \(typeName)"
+                        )
+                    ],
+                    meta: [
+                        "unregisteredDestination": true,
+                        "destinationType": typeName,
+                        "destinationValue": String(describing: topValue.base)
+                    ]
+                )
+                meta["unregisteredDestination"] = true
+                meta["destinationType"] = typeName
+                return OpenPeachSceneNode(
+                    type: "NavigationStack",
+                    navigationTitle: typeName,
+                    children: [fallbackNode],
+                    meta: meta
+                )
+            }
+        }
+
+        if let destNode = navCtx.selectedDestination.node {
+            meta["depth"] = max(1, currentPath.count)
             meta["activeScreen"] = "detail"
             return OpenPeachSceneNode(
                 type: "NavigationStack",
@@ -1769,7 +2340,7 @@ public struct NavigationStack<Content: View>: View, OpenPeachSceneEmit {
         }
         return OpenPeachSceneNode(
             type: "NavigationStack",
-            navigationTitle: routeElements.last ?? rootNode.navigationTitle,
+            navigationTitle: routeStrings.last ?? rootNode.navigationTitle,
             children: [rootNode],
             meta: meta
         )
@@ -2243,6 +2814,10 @@ extension Button where LabelView == Text {
     public init(_ title: String, action: @escaping () -> Void) {
         self.init(action: action, label: { Text(title) })
     }
+
+    public init(_ title: String, role: ButtonRole?, action: @escaping () -> Void) {
+        self.init(role: role, action: action, label: { Text(title) })
+    }
 }
 
 extension Button where LabelView == Label<Text, Image> {
@@ -2322,7 +2897,120 @@ extension View {
         _ = action
         return ModifiedView(content: self) { _ in }
     }
+}
 
+public struct IdentifiedView<Content: View, ID: Hashable>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    let content: Content
+    let idValue: ID
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let idStr = String(describing: idValue)
+        var node = evaluateOpenPeachView(content, context: context.withExplicitId(idStr))
+        node.meta["explicitId"] = idStr
+        return node
+    }
+}
+
+public struct NavigationDestinationModifier<Content: View, D: Hashable, Destination: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    let content: Content
+    let dataType: D.Type
+    let destination: (D) -> Destination
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        context.navigationDestinations.register(for: dataType, destination: destination)
+        return evaluateOpenPeachView(content, context: context)
+    }
+}
+
+private func openPeachExtractAlertButtons(
+    from node: OpenPeachSceneNode,
+    tempActions: OpenPeachActionRegistry,
+    targetRegistry: OpenPeachActionRegistry,
+    dismissAction: @escaping () -> Void,
+    prefix: String
+) -> [[String: Any]] {
+    var result: [[String: Any]] = []
+    func walk(_ n: OpenPeachSceneNode) {
+        if n.type == "Button" {
+            let text = n.text ?? n.children.compactMap(\.text).first ?? "OK"
+            let role = (n.meta["role"] as? String) ?? "default"
+            let origActionId = n.meta["actionId"] as? String
+            let wrappedId = "\(prefix):btn:\(result.count):\(text)"
+            let wrappedAction: () -> Void = {
+                if let origActionId {
+                    _ = tempActions.invoke(actionId: origActionId)
+                }
+                dismissAction()
+            }
+            targetRegistry.register(id: wrappedId, label: text, action: wrappedAction)
+            result.append([
+                "text": text,
+                "style": role,
+                "actionId": wrappedId
+            ])
+            return
+        }
+        for child in n.children {
+            walk(child)
+        }
+    }
+    walk(node)
+    if result.isEmpty {
+        let defaultId = "\(prefix):btn:0:OK"
+        targetRegistry.register(id: defaultId, label: "OK", action: dismissAction)
+        result.append([
+            "text": "OK",
+            "style": "default",
+            "actionId": defaultId
+        ])
+    }
+    return result
+}
+
+private func openPeachExtractFirstText(from node: OpenPeachSceneNode) -> String? {
+    if let text = node.text, !text.isEmpty {
+        return text
+    }
+    for child in node.children {
+        if let found = openPeachExtractFirstText(from: child) {
+            return found
+        }
+    }
+    return nil
+}
+
+extension View {
+    public func id<ID: Hashable>(_ id: ID) -> IdentifiedView<Self, ID> {
+        IdentifiedView(content: self, idValue: id)
+    }
+
+    public func navigationDestination<D: Hashable, C: View>(
+        for data: D.Type,
+        @ViewBuilder destination: @escaping (D) -> C
+    ) -> NavigationDestinationModifier<Self, D, C> {
+        NavigationDestinationModifier(content: self, dataType: data, destination: destination)
+    }
+
+    public func accessibilityIdentifier(_ identifier: String) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["accessibilityIdentifier"] = identifier
+            if let existingActionId = node.meta["actionId"] as? String {
+                let ctx = EnvironmentStack.current
+                ctx.actionRegistry.register(id: identifier) {
+                    _ = ctx.actionRegistry.invoke(actionId: existingActionId)
+                }
+            }
+        }
+    }
+}
+
+extension View {
     public func sheet<Item: Identifiable, Content: View>(
         item: Binding<Item?>,
         @ViewBuilder content: @escaping (Item) -> Content
@@ -2330,9 +3018,51 @@ extension View {
         let current = item.wrappedValue
         return ModifiedView(content: self) { node in
             if let current {
-                let sheetNode = evaluateOpenPeachView(content(current), context: EnvironmentStack.current)
-                node.meta["sheetPresented"] = true
-                node.meta["sheetContent"] = sheetNode.toDictionary()
+                let ctx = EnvironmentStack.current
+                let dismissId = "sheet:dismiss"
+                let scopedDismissId = "sheet:dismiss:\(ctx.structuralPath)"
+                let dismissAction: () -> Void = { item.wrappedValue = nil }
+                ctx.actionRegistry.register(id: dismissId, action: dismissAction)
+                ctx.actionRegistry.register(id: scopedDismissId, action: dismissAction)
+                let sheetNode = evaluateOpenPeachView(
+                    content(current),
+                    context: ctx.withChildPath("sheetItem:\(String(describing: current.id))")
+                )
+                node.meta["sheet"] = [
+                    "isPresented": true,
+                    "presentationStyle": "sheet",
+                    "itemId": String(describing: current.id),
+                    "dismissActionId": dismissId,
+                    "content": sheetNode.toDictionary()
+                ]
+            }
+        }
+    }
+
+    public func fullScreenCover<Item: Identifiable, Content: View>(
+        item: Binding<Item?>,
+        @ViewBuilder content: @escaping (Item) -> Content
+    ) -> ModifiedView<Self> {
+        let current = item.wrappedValue
+        return ModifiedView(content: self) { node in
+            if let current {
+                let ctx = EnvironmentStack.current
+                let dismissId = "fullScreenCover:dismiss"
+                let scopedDismissId = "fullScreenCover:dismiss:\(ctx.structuralPath)"
+                let dismissAction: () -> Void = { item.wrappedValue = nil }
+                ctx.actionRegistry.register(id: dismissId, action: dismissAction)
+                ctx.actionRegistry.register(id: scopedDismissId, action: dismissAction)
+                let coverNode = evaluateOpenPeachView(
+                    content(current),
+                    context: ctx.withChildPath("fullScreenCoverItem:\(String(describing: current.id))")
+                )
+                node.meta["sheet"] = [
+                    "isPresented": true,
+                    "presentationStyle": "fullScreenCover",
+                    "itemId": String(describing: current.id),
+                    "dismissActionId": dismissId,
+                    "content": coverNode.toDictionary()
+                ]
             }
         }
     }
@@ -2344,14 +3074,118 @@ extension View {
         @ViewBuilder message: () -> M
     ) -> ModifiedView<Self> {
         let presented = isPresented.wrappedValue
-        _ = actions
-        _ = message
+        let actionsView = presented ? actions() : nil
+        let messageView = presented ? message() : nil
         return ModifiedView(content: self) { node in
-            if presented {
-                node.meta["alertPresented"] = true
-                node.meta["alertTitle"] = title
+            if presented, let actionsView, let messageView {
+                let ctx = EnvironmentStack.current
+                let dismissId = "alert:dismiss"
+                let dismissAction: () -> Void = { isPresented.wrappedValue = false }
+                ctx.actionRegistry.register(id: dismissId, action: dismissAction)
+
+                let tempActions = OpenPeachActionRegistry()
+                let actionsCtx = OpenPeachEvalContext(
+                    objects: ctx.objects,
+                    environmentValues: ctx.environmentValues,
+                    stateStore: ctx.stateStore,
+                    actionRegistry: tempActions,
+                    structuralPath: "\(ctx.structuralPath)/alertActions"
+                )
+                let actionsNode = evaluateOpenPeachView(actionsView, context: actionsCtx)
+                let buttons = openPeachExtractAlertButtons(
+                    from: actionsNode,
+                    tempActions: tempActions,
+                    targetRegistry: ctx.actionRegistry,
+                    dismissAction: dismissAction,
+                    prefix: "alert"
+                )
+                let msgNode = evaluateOpenPeachView(messageView, context: ctx.withChildPath("alertMessage"))
+                var alertDict: [String: Any] = [
+                    "isPresented": true,
+                    "presentationStyle": "alert",
+                    "title": title,
+                    "dismissActionId": dismissId,
+                    "buttons": buttons
+                ]
+                if let msgText = openPeachExtractFirstText(from: msgNode) {
+                    alertDict["message"] = msgText
+                }
+                node.meta["alert"] = alertDict
             }
         }
+    }
+
+    public func alert<A: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        @ViewBuilder actions: () -> A
+    ) -> ModifiedView<Self> {
+        self.alert(title, isPresented: isPresented, actions: actions, message: { EmptyView() })
+    }
+
+    public func confirmationDialog<A: View, M: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A,
+        @ViewBuilder message: () -> M
+    ) -> ModifiedView<Self> {
+        let presented = isPresented.wrappedValue
+        let actionsView = presented ? actions() : nil
+        let messageView = presented ? message() : nil
+        return ModifiedView(content: self) { node in
+            if presented, let actionsView, let messageView {
+                let ctx = EnvironmentStack.current
+                let dismissId = "confirmationDialog:dismiss"
+                let dismissAction: () -> Void = { isPresented.wrappedValue = false }
+                ctx.actionRegistry.register(id: dismissId, action: dismissAction)
+
+                let tempActions = OpenPeachActionRegistry()
+                let actionsCtx = OpenPeachEvalContext(
+                    objects: ctx.objects,
+                    environmentValues: ctx.environmentValues,
+                    stateStore: ctx.stateStore,
+                    actionRegistry: tempActions,
+                    structuralPath: "\(ctx.structuralPath)/confirmationDialogActions"
+                )
+                let actionsNode = evaluateOpenPeachView(actionsView, context: actionsCtx)
+                let buttons = openPeachExtractAlertButtons(
+                    from: actionsNode,
+                    tempActions: tempActions,
+                    targetRegistry: ctx.actionRegistry,
+                    dismissAction: dismissAction,
+                    prefix: "confirmationDialog"
+                )
+                let msgNode = evaluateOpenPeachView(messageView, context: ctx.withChildPath("confirmationDialogMessage"))
+                var dialogDict: [String: Any] = [
+                    "isPresented": true,
+                    "presentationStyle": "confirmationDialog",
+                    "title": title,
+                    "titleVisibility": titleVisibility.rawValue,
+                    "dismissActionId": dismissId,
+                    "buttons": buttons
+                ]
+                if let msgText = openPeachExtractFirstText(from: msgNode) {
+                    dialogDict["message"] = msgText
+                }
+                node.meta["alert"] = dialogDict
+            }
+        }
+    }
+
+    public func confirmationDialog<A: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A
+    ) -> ModifiedView<Self> {
+        self.confirmationDialog(
+            title,
+            isPresented: isPresented,
+            titleVisibility: titleVisibility,
+            actions: actions,
+            message: { EmptyView() }
+        )
     }
 
     public func onTapGesture(perform action: @escaping (CGPoint) -> Void) -> ModifiedView<Self> {

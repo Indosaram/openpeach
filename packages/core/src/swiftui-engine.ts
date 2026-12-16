@@ -1122,6 +1122,92 @@ function lowerSwiftUIVStack(
 }
 
 /**
+ * Maps a SwiftUI `Alignment` raw value to flexbox `justifyContent` (vertical) and `alignItems` (horizontal).
+ */
+function resolveZStackAlignment(alignment: string | undefined): {
+  justifyContent: 'flex-start' | 'center' | 'flex-end';
+  alignItems: 'flex-start' | 'center' | 'flex-end';
+} {
+  switch (alignment) {
+    case 'topLeading':
+      return { justifyContent: 'flex-start', alignItems: 'flex-start' };
+    case 'top':
+      return { justifyContent: 'flex-start', alignItems: 'center' };
+    case 'topTrailing':
+      return { justifyContent: 'flex-start', alignItems: 'flex-end' };
+    case 'leading':
+      return { justifyContent: 'center', alignItems: 'flex-start' };
+    case 'trailing':
+      return { justifyContent: 'center', alignItems: 'flex-end' };
+    case 'bottomLeading':
+      return { justifyContent: 'flex-end', alignItems: 'flex-start' };
+    case 'bottom':
+      return { justifyContent: 'flex-end', alignItems: 'center' };
+    case 'bottomTrailing':
+      return { justifyContent: 'flex-end', alignItems: 'flex-end' };
+    case 'center':
+    default:
+      return { justifyContent: 'center', alignItems: 'center' };
+  }
+}
+
+/**
+ * Lowers a SwiftUI `ZStack(alignment:content:)` to overlapping `position: 'absolute'`
+ * layers with deterministic `zIndex` ordering and SwiftUI alignment.
+ */
+function lowerSwiftUIZStack(
+  node: SwiftUISceneNode,
+  containerWidth: number,
+  translateX: number,
+  options: SwiftUILowerOptions,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const zWidth = typeof node.style?.width === 'number' ? node.style.width : containerWidth;
+  const alignment = (node.meta?.alignment as string | undefined) ?? 'center';
+  const { justifyContent, alignItems } = resolveZStackAlignment(alignment);
+
+  const rawChildren = (node.children ?? []).map((child) =>
+    lowerGenericSwiftUINode(child, zWidth, 0, options, rt)
+  );
+
+  let inferredHeight = typeof node.style?.height === 'number' ? node.style.height : 0;
+  for (const child of rawChildren) {
+    const ch = typeof child.style?.height === 'number' ? child.style.height : 0;
+    if (ch > inferredHeight) inferredHeight = ch;
+  }
+  const zHeight = inferredHeight > 0 ? inferredHeight : 44;
+
+  const layeredChildren: SceneNodeInput[] = rawChildren.map((child, idx) => ({
+    type: 'View',
+    testID: `zstack-layer-${idx}`,
+    style: {
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      width: zWidth,
+      height: zHeight,
+      justifyContent,
+      alignItems,
+      zIndex: idx,
+    },
+    children: [child],
+  }));
+
+  return {
+    type: 'View',
+    testID: 'swiftui-zstack',
+    style: {
+      width: zWidth,
+      height: zHeight,
+      backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
+      borderRadius: node.style?.borderRadius,
+      translateX,
+    },
+    children: layeredChildren,
+  };
+}
+
+/**
  * Lowers any generic SwiftUI node inside a ScrollView, VStack, HStack, or ZStack.
  */
 function lowerGenericSwiftUINode(
@@ -1173,16 +1259,7 @@ function lowerGenericSwiftUINode(
       return lowerSwiftUIVStack(node, containerWidth, translateX, options, rt);
 
     case 'ZStack':
-      return {
-        type: 'View',
-        style: {
-          width: containerWidth,
-          backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
-        },
-        children: (node.children ?? []).map((child) =>
-          lowerGenericSwiftUINode(child, containerWidth, translateX, options, rt)
-        ),
-      };
+      return lowerSwiftUIZStack(node, containerWidth, translateX, options, rt);
 
     case 'Divider':
       return {
@@ -1282,8 +1359,20 @@ function lowerScrollView(
 }
 
 interface SwiftUIOverlaySpec {
-  sheets: Array<{ title?: string; content: SwiftUISceneNode }>;
-  alerts: Array<{ title: string; message?: string; buttons?: IOSAlertButtonSpec[] }>;
+  sheets: Array<{
+    title?: string;
+    presentationStyle?: 'sheet' | 'fullScreenCover';
+    itemId?: string;
+    dismissActionId?: string;
+    content: SwiftUISceneNode;
+  }>;
+  alerts: Array<{
+    title: string;
+    presentationStyle?: 'alert' | 'confirmationDialog';
+    message?: string;
+    dismissActionId?: string;
+    buttons?: Array<IOSAlertButtonSpec & { actionId?: string }>;
+  }>;
 }
 
 function collectSwiftUIOverlays(
@@ -1292,21 +1381,57 @@ function collectSwiftUIOverlays(
 ): SwiftUIOverlaySpec {
   if (!node) return out;
   const sheetMeta = node.meta?.sheet as
-    | { isPresented?: boolean; title?: string; content?: SwiftUISceneNode }
+    | {
+        isPresented?: boolean;
+        presentationStyle?: 'sheet' | 'fullScreenCover';
+        title?: string;
+        itemId?: string;
+        dismissActionId?: string;
+        content?: SwiftUISceneNode;
+      }
     | undefined;
   if (sheetMeta?.isPresented && sheetMeta.content) {
-    out.sheets.push({ title: sheetMeta.title, content: sheetMeta.content });
+    out.sheets.push({
+      title: sheetMeta.title,
+      presentationStyle: sheetMeta.presentationStyle ?? 'sheet',
+      itemId: sheetMeta.itemId,
+      dismissActionId: sheetMeta.dismissActionId,
+      content: sheetMeta.content,
+    });
+  } else if (node.meta?.sheetPresented === true && node.meta?.sheetContent) {
+    // Backward-compatible fallback for legacy sheetPresented/sheetContent keys
+    out.sheets.push({
+      presentationStyle: 'sheet',
+      content: node.meta.sheetContent as SwiftUISceneNode,
+    });
   }
+
   const alertMeta = node.meta?.alert as
-    | { isPresented?: boolean; title?: string; message?: string; buttons?: IOSAlertButtonSpec[] }
+    | {
+        isPresented?: boolean;
+        presentationStyle?: 'alert' | 'confirmationDialog';
+        title?: string;
+        message?: string;
+        dismissActionId?: string;
+        buttons?: Array<IOSAlertButtonSpec & { actionId?: string }>;
+      }
     | undefined;
   if (alertMeta?.isPresented && alertMeta.title) {
     out.alerts.push({
       title: alertMeta.title,
+      presentationStyle: alertMeta.presentationStyle ?? 'alert',
       message: alertMeta.message,
+      dismissActionId: alertMeta.dismissActionId,
       buttons: alertMeta.buttons,
     });
+  } else if (node.meta?.alertPresented === true && typeof node.meta?.alertTitle === 'string') {
+    // Backward-compatible fallback for legacy alertPresented/alertTitle keys
+    out.alerts.push({
+      title: node.meta.alertTitle,
+      presentationStyle: 'alert',
+    });
   }
+
   for (const child of node.children ?? []) {
     collectSwiftUIOverlays(child, out);
   }
@@ -1328,28 +1453,30 @@ function appendSwiftUIOverlays(
 
   const extraChildren: SceneNodeInput[] = [];
   overlays.sheets.forEach((sheet, idx) => {
+    const isFullScreen = sheet.presentationStyle === 'fullScreenCover';
     const bodyNode = lowerGenericSwiftUINode(sheet.content, width - 40, 0, options, rt);
-    extraChildren.push(
-      buildIOSSheetCard({
-        width,
-        height,
-        title: sheet.title,
-        colorScheme: rt.theme.colorScheme,
-        zIndex: 1050 + idx * 10,
-        children: [
-          {
-            type: 'View',
-            style: {
-              width,
-              paddingHorizontal: 20,
-              paddingTop: 12,
-              flexDirection: 'column',
-            },
-            children: [bodyNode],
+    const sheetCard = buildIOSSheetCard({
+      width,
+      height,
+      sheetHeight: isFullScreen ? height : undefined,
+      title: sheet.title,
+      colorScheme: rt.theme.colorScheme,
+      zIndex: 1050 + idx * 10,
+      testID: isFullScreen ? 'ios-fullscreen-cover-overlay' : undefined,
+      children: [
+        {
+          type: 'View',
+          style: {
+            width,
+            paddingHorizontal: 20,
+            paddingTop: 12,
+            flexDirection: 'column',
           },
-        ],
-      })
-    );
+          children: [bodyNode],
+        },
+      ],
+    });
+    extraChildren.push(sheetCard);
   });
 
   overlays.alerts.forEach((alert, idx) => {
@@ -1362,6 +1489,7 @@ function appendSwiftUIOverlays(
         height,
         colorScheme: rt.theme.colorScheme,
         zIndex: 1100 + idx * 10,
+        testID: alert.presentationStyle === 'confirmationDialog' ? 'ios-confirmation-dialog-overlay' : undefined,
       })
     );
   });
