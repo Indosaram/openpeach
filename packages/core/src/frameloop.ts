@@ -31,6 +31,8 @@ import {
   type LayoutNode,
   type PresentationTransform,
   type SceneNodeInput,
+  type TimingAnimationConfig,
+  type TimingEasing,
 } from './scene.ts';
 import {
   stepScrollMomentum,
@@ -210,10 +212,51 @@ export interface FrameSnapshot {
   missedFrames: number;
 }
 
+export type FrameTickCallback = (dtMs: number, nowMs: number) => void;
+
+export interface TimingTrackState {
+  startValue: number;
+  targetValue: number;
+  currentValue: number;
+  elapsedMs: number;
+  durationMs: number;
+  delayMs: number;
+  easing: TimingEasing;
+  settled: boolean;
+}
+
+const DEFAULT_TIMING: Required<TimingAnimationConfig> = {
+  durationMs: 250,
+  easing: 'easeInOut',
+  delayMs: 0,
+};
+
+function applyTimingEasing(t: number, easing: TimingEasing): number {
+  const clamped = Math.min(1, Math.max(0, t));
+  switch (easing) {
+    case 'linear':
+      return clamped;
+    case 'easeIn':
+      return clamped * clamped;
+    case 'easeOut':
+      return 1 - (1 - clamped) * (1 - clamped);
+    case 'easeInOut':
+    default:
+      return clamped < 0.5
+        ? 2 * clamped * clamped
+        : 1 - Math.pow(-2 * clamped + 2, 2) / 2;
+  }
+}
+
 const ANIMATABLE_PROPS: readonly (keyof PresentationTransform)[] = [
   'translateX',
   'translateY',
   'scale',
+  'scaleX',
+  'scaleY',
+  'rotate',
+  'anchorX',
+  'anchorY',
   'opacity',
 ];
 
@@ -226,6 +269,7 @@ export class FrameLoop {
   missedFrames = 0;
   inputQueue: QueuedInputEvent[] = [];
   springs: Map<string, SpringState> = new Map();
+  timings: Map<string, TimingTrackState> = new Map();
   scrollStates: Map<string, ScrollMomentumState> = new Map();
   scrollPhysicsConfig: ScrollPhysicsConfig = {};
   scene: LayoutNode | null = null;
@@ -233,6 +277,7 @@ export class FrameLoop {
   focusManager: FocusManager = new FocusManager();
   gestureRecognizer: GestureRecognizer;
   private activeGesturePath: LayoutNode[] = [];
+  private frameTickSubscribers: Set<FrameTickCallback> = new Set();
 
   get focusedTestId(): string | null {
     return this.focusManager.focusedTestID;
@@ -295,16 +340,38 @@ export class FrameLoop {
   }
 
   /**
+   * Registers a callback invoked on every `step(dtMs)` tick with `(dtMs, nowMs)`
+   * before `renderRoot()` is evaluated. Returns an idempotent unsubscribe function.
+   */
+  subscribeFrameTick(cb: FrameTickCallback): () => void {
+    this.frameTickSubscribers.add(cb);
+    return () => {
+      this.frameTickSubscribers.delete(cb);
+    };
+  }
+
+  /**
    * Advances the simulator by one frame (default 16.6667ms for 60fps).
    */
   step(dtMs: number = 1000 / this.profile.fps): FrameSnapshot {
+    const safeDtMs = typeof dtMs === 'number' && Number.isFinite(dtMs) && dtMs >= 0 ? dtMs : 0;
     const frameBudgetMs = 1000 / this.profile.fps;
-    if (this.frameNumber > 0 && dtMs > frameBudgetMs * 1.5) {
-      this.missedFrames += Math.max(1, Math.floor(dtMs / frameBudgetMs) - 1);
+    if (this.frameNumber > 0 && safeDtMs > frameBudgetMs * 1.5) {
+      this.missedFrames += Math.max(1, Math.floor(safeDtMs / frameBudgetMs) - 1);
     }
 
     this.frameNumber += 1;
-    this.displayTimestampMs = Math.round((this.displayTimestampMs + dtMs) * 1000) / 1000;
+    this.displayTimestampMs = Math.round((this.displayTimestampMs + safeDtMs) * 1000) / 1000;
+
+    // 0. Notify frame tick subscribers before input/render
+    if (this.frameTickSubscribers.size > 0) {
+      const subscribers = Array.from(this.frameTickSubscribers);
+      for (const cb of subscribers) {
+        if (this.frameTickSubscribers.has(cb)) {
+          cb(safeDtMs, this.displayTimestampMs);
+        }
+      }
+    }
 
     // 1. Drain input queue up to displayTimestampMs
     const pending = this.inputQueue.filter((e) => e.timestampMs <= this.displayTimestampMs);
@@ -318,8 +385,8 @@ export class FrameLoop {
     this.gestureRecognizer.tick(this.displayTimestampMs);
 
     // 1b. Step active inertial scroll momentum & rubber-band bounce-back
-    const dtSec = dtMs > 0 ? dtMs / 1000 : 1 / this.profile.fps;
-    if (dtMs > 0 && this.scrollStates.size > 0) {
+    const dtSec = safeDtMs > 0 ? safeDtMs / 1000 : 1 / this.profile.fps;
+    if (safeDtMs > 0 && this.scrollStates.size > 0) {
       this._stepScrollMomentumStates(dtSec);
     }
 
@@ -336,8 +403,8 @@ export class FrameLoop {
       height: this.profile.height,
     });
 
-    // 3. Step spring animations on presentation layer (compositor-owned, native C++20)
-    this._applyPresentationSprings(laidOut, dtSec, 'root');
+    // 3. Step spring + timing animations on presentation layer (compositor-owned)
+    this._applyPresentationSprings(laidOut, dtSec, safeDtMs, 'root');
 
     // 3b. Update caret blink and synchronize focus/selection state onto the laid-out scene
     this.focusManager.updateBlink(this.displayTimestampMs);
@@ -604,30 +671,104 @@ export class FrameLoop {
     return null;
   }
 
-  private _applyPresentationSprings(node: LayoutNode, dtSec: number, path: string): void {
+  private _applyPresentationSprings(
+    node: LayoutNode,
+    dtSec: number,
+    dtMs: number,
+    path: string
+  ): void {
     const keyBase = node.testID ?? path;
 
     for (const prop of ANIMATABLE_PROPS) {
       const target = node.presentationTransform[prop];
-      const springKey = `${keyBase}:${prop}`;
-      if (!node.spring) {
-        this.springs.set(springKey, { value: target, velocity: 0, settled: true });
+      const trackKey = `${keyBase}:${prop}`;
+
+      if (node.spring) {
+        const prev = this.springs.get(trackKey) ?? { value: target, velocity: 0, settled: true };
+        const next = nativeStepSpring(
+          prev,
+          target,
+          dtSec,
+          node.spring === true ? undefined : node.spring
+        );
+        this.springs.set(trackKey, next);
+        const rounded = Math.round(next.value * 1000) / 1000;
+        node.presentationTransform[prop] =
+          prop === 'opacity' ? Math.min(1, Math.max(0, rounded)) : rounded;
+        // Keep timing state synchronized in case node switches animation modes
+        this.timings.delete(trackKey);
         continue;
       }
 
-      const prev = this.springs.get(springKey) ?? { value: target, velocity: 0, settled: true };
-      const next = nativeStepSpring(
-        prev,
-        target,
-        dtSec,
-        node.spring === true ? undefined : node.spring
-      );
-      this.springs.set(springKey, next);
-      node.presentationTransform[prop] = Math.round(next.value * 1000) / 1000;
+      if (node.timing) {
+        const cfg = node.timing === true ? {} : node.timing;
+        const durationMs =
+          typeof cfg.durationMs === 'number' && Number.isFinite(cfg.durationMs) && cfg.durationMs >= 0
+            ? cfg.durationMs
+            : DEFAULT_TIMING.durationMs;
+        const delayMs =
+          typeof cfg.delayMs === 'number' && Number.isFinite(cfg.delayMs) && cfg.delayMs >= 0
+            ? cfg.delayMs
+            : DEFAULT_TIMING.delayMs;
+        const easing: TimingEasing = cfg.easing ?? DEFAULT_TIMING.easing;
+
+        let track = this.timings.get(trackKey);
+        if (!track) {
+          track = {
+            startValue: target,
+            targetValue: target,
+            currentValue: target,
+            elapsedMs: durationMs + delayMs,
+            durationMs,
+            delayMs,
+            easing,
+            settled: true,
+          };
+        } else if (track.targetValue !== target) {
+          track = {
+            startValue: track.currentValue,
+            targetValue: target,
+            currentValue: track.currentValue,
+            elapsedMs: 0,
+            durationMs,
+            delayMs,
+            easing,
+            settled: false,
+          };
+        }
+
+        if (!track.settled) {
+          track.elapsedMs += Math.max(0, dtMs);
+          if (track.elapsedMs <= track.delayMs) {
+            track.currentValue = track.startValue;
+          } else if (track.durationMs <= 0) {
+            track.currentValue = track.targetValue;
+            track.settled = true;
+          } else {
+            const rawT = Math.min(1, (track.elapsedMs - track.delayMs) / track.durationMs);
+            const eased = applyTimingEasing(rawT, track.easing);
+            track.currentValue =
+              rawT >= 1
+                ? track.targetValue
+                : track.startValue + (track.targetValue - track.startValue) * eased;
+            track.settled = rawT >= 1;
+          }
+        }
+
+        this.timings.set(trackKey, track);
+        this.springs.set(trackKey, { value: track.currentValue, velocity: 0, settled: track.settled });
+        const rounded = Math.round(track.currentValue * 1000) / 1000;
+        node.presentationTransform[prop] =
+          prop === 'opacity' ? Math.min(1, Math.max(0, rounded)) : rounded;
+        continue;
+      }
+
+      this.springs.set(trackKey, { value: target, velocity: 0, settled: true });
+      this.timings.delete(trackKey);
     }
 
     (node.children ?? []).forEach((child, idx) => {
-      this._applyPresentationSprings(child, dtSec, `${path}.${idx}`);
+      this._applyPresentationSprings(child, dtSec, dtMs, `${path}.${idx}`);
     });
   }
 
@@ -642,6 +783,7 @@ export class FrameLoop {
 
   private _serializeForHash(node: LayoutNode | null): unknown {
     if (!node) return null;
+    const vectorDrawList = node.vectorDrawList ?? node.props?.vectorDrawList;
     return {
       t: node.type,
       id: node.testID ?? null,
@@ -658,6 +800,7 @@ export class FrameLoop {
       r: node.presentationRect,
       tr: node.presentationTransform,
       g: node.glassEffect ?? null,
+      ...(vectorDrawList ? { v: vectorDrawList } : {}),
       c: (node.children ?? []).map((ch) => this._serializeForHash(ch)),
     };
   }
