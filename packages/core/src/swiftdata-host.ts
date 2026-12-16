@@ -1,0 +1,723 @@
+/**
+ * OpenPeach SwiftData Host Persistence Engine (Universal: Bun SQLite + Browser IndexedDB)
+ *
+ * Implements the `openpeach_host.db_exec` and `openpeach_host.db_query` WASI/host
+ * bridge for `swift/OpenPeachSwiftUI/SwiftData/`:
+ *   - Under Bun (headless/CLI): backed by `bun:sqlite`, scoped strictly per `previewId`
+ *     at `<storageDir>/openpeach-swiftdata-<previewId>.sqlite` (or `:memory:`).
+ *   - Under Browser (or injected mock `IDBFactory`): backed by `IndexedDB` database
+ *     `openpeach-swiftdata-<previewId>` with synchronous write-through memory mirror
+ *     so synchronous Wasm host calls execute deterministically without blocking.
+ *
+ * Browser-safe: zero static `node:*` or `bun:*` top-level imports.
+ */
+
+import { sanitizePreviewId, type OpenPeachHostImports } from './swiftwasm-runtime.ts';
+
+export const SWIFTDATA_DB_PREFIX = 'openpeach-swiftdata';
+export const SWIFTDATA_IDB_STORE_NAME = 'models';
+
+export type SwiftDataBackendKind = 'sqlite' | 'indexeddb' | 'memory';
+
+export interface SwiftDataRow {
+  id: string;
+  entity: string;
+  properties: Record<string, unknown>;
+  updatedAt?: number;
+}
+
+export interface SwiftDataSortSpec {
+  property: string;
+  order?: 'asc' | 'desc';
+}
+
+export interface SwiftDataExecRequest {
+  op: 'init_schema' | 'upsert' | 'delete' | 'clear';
+  entity?: string;
+  id?: string;
+  properties?: Record<string, unknown>;
+  columns?: Array<{ name: string; typeName: string; isOptional?: boolean }>;
+}
+
+export interface SwiftDataExecResponse {
+  ok: boolean;
+  affected?: number;
+  code?: string;
+  error?: string;
+}
+
+export interface SwiftDataQueryRequest {
+  entity: string;
+  filter?: Record<string, unknown>;
+  rawFilterJSON?: string;
+  sort?: SwiftDataSortSpec[];
+  limit?: number;
+  offset?: number;
+}
+
+export interface SwiftDataQueryResponse {
+  ok: boolean;
+  rows?: SwiftDataRow[];
+  code?: string;
+  error?: string;
+}
+
+export interface CreateSwiftDataHostOptions {
+  /** Preview session identifier used to isolate SQLite files & IndexedDB databases. */
+  previewId?: string | null;
+  /** Force a specific backend ('sqlite' | 'indexeddb' | 'memory'); auto-detects when omitted. */
+  backend?: SwiftDataBackendKind;
+  /** Directory for SQLite `.sqlite` files under Bun (defaults to OS temp dir / `.openpeach-swiftdata`). */
+  storageDir?: string;
+  /** Explicit SQLite file path override (Bun only). */
+  sqlitePath?: string;
+  /** Store SQLite in `:memory:` instead of on disk (Bun only). */
+  inMemory?: boolean;
+  /** Optional custom IndexedDB factory (e.g. browser `globalThis.indexedDB` or test mock). */
+  indexedDB?: IDBFactory;
+}
+
+export function buildSwiftDataDbName(previewId?: string | null): string {
+  const sanitized = previewId ? sanitizePreviewId(previewId) : '';
+  return sanitized.length > 0
+    ? `${SWIFTDATA_DB_PREFIX}-${sanitized}`
+    : `${SWIFTDATA_DB_PREFIX}-default`;
+}
+
+function isBunRuntime(): boolean {
+  return typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
+}
+
+function dynamicImport(specifier: string): Promise<any> {
+  // Indirect dynamic import keeps `--target=browser` bundlers from resolving Bun/Node built-ins.
+  return new Function('s', 'return import(s);')(specifier);
+}
+
+const VALID_FILTER_OPS = new Set(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'contains', 'in']);
+
+interface ParsedFilterClause {
+  field: string;
+  op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte' | 'contains' | 'in';
+  value: unknown;
+}
+
+function parseAndValidateFilter(
+  rawFilterJSON: string | undefined,
+  filterObj: Record<string, unknown> | undefined
+): { ok: true; clauses: ParsedFilterClause[] } | { ok: false; error: string } {
+  let obj: Record<string, unknown> | undefined = filterObj;
+
+  if (rawFilterJSON !== undefined && rawFilterJSON.length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawFilterJSON);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Corrupted filter JSON: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'Filter payload must be a JSON object.' };
+    }
+    obj = parsed as Record<string, unknown>;
+  }
+
+  if (!obj) {
+    return { ok: true, clauses: [] };
+  }
+
+  const clauses: ParsedFilterClause[] = [];
+
+  // Form 1: { field: "rating", op: "gte", value: 4 }
+  if ('field' in obj || 'op' in obj) {
+    const field = obj.field;
+    const op = obj.op;
+    if (typeof field !== 'string' || field.trim().length === 0) {
+      return { ok: false, error: 'Filter clause missing non-empty string "field".' };
+    }
+    if (typeof op !== 'string' || !VALID_FILTER_OPS.has(op)) {
+      return { ok: false, error: `Unsupported filter operator "${String(op)}".` };
+    }
+    if (!('value' in obj)) {
+      return { ok: false, error: 'Filter clause missing "value".' };
+    }
+    clauses.push({
+      field,
+      op: op as ParsedFilterClause['op'],
+      value: obj.value,
+    });
+    return { ok: true, clauses };
+  }
+
+  // Form 2: { clauses: [ { field, op, value }, ... ] }
+  if ('clauses' in obj) {
+    if (!Array.isArray(obj.clauses)) {
+      return { ok: false, error: '"clauses" must be an array.' };
+    }
+    for (const rawClause of obj.clauses) {
+      if (!rawClause || typeof rawClause !== 'object' || Array.isArray(rawClause)) {
+        return { ok: false, error: 'Each filter clause must be an object.' };
+      }
+      const c = rawClause as Record<string, unknown>;
+      if (typeof c.field !== 'string' || c.field.trim().length === 0) {
+        return { ok: false, error: 'Filter clause missing non-empty string "field".' };
+      }
+      if (typeof c.op !== 'string' || !VALID_FILTER_OPS.has(c.op)) {
+        return { ok: false, error: `Unsupported filter operator "${String(c.op)}".` };
+      }
+      clauses.push({
+        field: c.field,
+        op: c.op as ParsedFilterClause['op'],
+        value: c.value,
+      });
+    }
+    return { ok: true, clauses };
+  }
+
+  // Form 3: { rating: { gte: 4 }, title: "Dune" }
+  for (const [field, condition] of Object.entries(obj)) {
+    if (condition && typeof condition === 'object' && !Array.isArray(condition)) {
+      const condEntries = Object.entries(condition as Record<string, unknown>);
+      if (condEntries.length === 0) {
+        return { ok: false, error: `Empty operator object for field "${field}".` };
+      }
+      for (const [op, val] of condEntries) {
+        if (!VALID_FILTER_OPS.has(op)) {
+          return { ok: false, error: `Unsupported filter operator "${op}" for field "${field}".` };
+        }
+        clauses.push({ field, op: op as ParsedFilterClause['op'], value: val });
+      }
+    } else {
+      clauses.push({ field, op: 'eq', value: condition });
+    }
+  }
+
+  return { ok: true, clauses };
+}
+
+function matchesClause(row: SwiftDataRow, clause: ParsedFilterClause): boolean {
+  const actual = clause.field === 'id' ? row.id : row.properties[clause.field];
+  const expected = clause.value;
+
+  switch (clause.op) {
+    case 'eq':
+      return actual === expected;
+    case 'ne':
+      return actual !== expected;
+    case 'gt':
+      return typeof actual === 'number' && typeof expected === 'number'
+        ? actual > expected
+        : String(actual ?? '') > String(expected ?? '');
+    case 'gte':
+      return typeof actual === 'number' && typeof expected === 'number'
+        ? actual >= expected
+        : String(actual ?? '') >= String(expected ?? '');
+    case 'lt':
+      return typeof actual === 'number' && typeof expected === 'number'
+        ? actual < expected
+        : String(actual ?? '') < String(expected ?? '');
+    case 'lte':
+      return typeof actual === 'number' && typeof expected === 'number'
+        ? actual <= expected
+        : String(actual ?? '') <= String(expected ?? '');
+    case 'contains':
+      return typeof actual === 'string' && typeof expected === 'string'
+        ? actual.includes(expected)
+        : false;
+    case 'in':
+      return Array.isArray(expected) ? expected.includes(actual) : false;
+  }
+}
+
+function compareValues(a: unknown, b: unknown): number {
+  if (a === b) return 0;
+  if (a === undefined || a === null) return -1;
+  if (b === undefined || b === null) return 1;
+  if (typeof a === 'number' && typeof b === 'number') {
+    return a - b;
+  }
+  return String(a).localeCompare(String(b));
+}
+
+function applyQueryModifiers(rows: SwiftDataRow[], req: SwiftDataQueryRequest, clauses: ParsedFilterClause[]): SwiftDataRow[] {
+  let result = clauses.length > 0 ? rows.filter((r) => clauses.every((c) => matchesClause(r, c))) : rows.slice();
+
+  if (Array.isArray(req.sort) && req.sort.length > 0) {
+    result.sort((a, b) => {
+      for (const spec of req.sort!) {
+        const av = spec.property === 'id' ? a.id : a.properties[spec.property];
+        const bv = spec.property === 'id' ? b.id : b.properties[spec.property];
+        const cmp = compareValues(av, bv);
+        if (cmp !== 0) {
+          return spec.order === 'desc' ? -cmp : cmp;
+        }
+      }
+      return a.id.localeCompare(b.id);
+    });
+  } else {
+    result.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0) || a.id.localeCompare(b.id));
+  }
+
+  const offset = typeof req.offset === 'number' && Number.isFinite(req.offset) && req.offset > 0
+    ? Math.floor(req.offset)
+    : 0;
+  if (offset > 0) {
+    result = result.slice(offset);
+  }
+
+  if (typeof req.limit === 'number' && Number.isFinite(req.limit) && req.limit >= 0) {
+    result = result.slice(0, Math.floor(req.limit));
+  }
+
+  return result;
+}
+
+interface StoredIdbRecord {
+  rowKey: string;
+  entity: string;
+  id: string;
+  properties: Record<string, unknown>;
+  updatedAt: number;
+}
+
+/**
+ * Preview-scoped SwiftData persistence host supporting both `bun:sqlite` and `IndexedDB`.
+ */
+export class SwiftDataHostStore {
+  readonly previewId: string;
+  readonly dbName: string;
+  readonly backend: SwiftDataBackendKind;
+  readonly sqlitePath: string | null;
+
+  private sqliteDb: any = null;
+  private idbFactory: IDBFactory | null = null;
+  private idbDb: IDBDatabase | null = null;
+  private readonly mirror = new Map<string, SwiftDataRow>();
+  private readonly pendingWrites: Array<Promise<void>> = [];
+  private initPromise: Promise<void>;
+  private closed = false;
+
+  constructor(options: CreateSwiftDataHostOptions = {}) {
+    this.previewId = options.previewId ? sanitizePreviewId(options.previewId) || 'default' : 'default';
+    this.dbName = buildSwiftDataDbName(this.previewId);
+
+    const requestedBackend = options.backend;
+    if (requestedBackend) {
+      this.backend = requestedBackend;
+    } else if (options.indexedDB) {
+      this.backend = 'indexeddb';
+    } else if (isBunRuntime()) {
+      this.backend = 'sqlite';
+    } else if (typeof globalThis.indexedDB !== 'undefined') {
+      this.backend = 'indexeddb';
+    } else {
+      this.backend = 'memory';
+    }
+
+    this.idbFactory = options.indexedDB ?? (typeof globalThis.indexedDB !== 'undefined' ? globalThis.indexedDB : null);
+
+    if (this.backend === 'sqlite') {
+      if (options.inMemory) {
+        this.sqlitePath = ':memory:';
+      } else if (options.sqlitePath) {
+        this.sqlitePath = options.sqlitePath;
+      } else if (options.storageDir) {
+        this.sqlitePath = `${options.storageDir.replace(/\/+$/, '')}/${this.dbName}.sqlite`;
+      } else {
+        this.sqlitePath = null;
+      }
+      this.initPromise = this.initSqlite(options);
+    } else if (this.backend === 'indexeddb') {
+      this.sqlitePath = null;
+      this.initPromise = this.initIndexedDb();
+    } else {
+      this.sqlitePath = null;
+      this.initPromise = Promise.resolve();
+    }
+  }
+
+  private async initSqlite(options: CreateSwiftDataHostOptions): Promise<void> {
+    const [{ Database }, fsMod, osMod, pathMod] = await Promise.all([
+      dynamicImport('bun:sqlite'),
+      dynamicImport('node:fs'),
+      dynamicImport('node:os'),
+      dynamicImport('node:path'),
+    ]);
+
+    let targetPath = this.sqlitePath;
+    if (!targetPath) {
+      const baseDir = options.storageDir ?? pathMod.join(osMod.tmpdir(), 'openpeach-swiftdata');
+      fsMod.mkdirSync(baseDir, { recursive: true });
+      targetPath = pathMod.join(baseDir, `${this.dbName}.sqlite`);
+      (this as { sqlitePath: string | null }).sqlitePath = targetPath;
+    } else if (targetPath !== ':memory:') {
+      fsMod.mkdirSync(pathMod.dirname(targetPath), { recursive: true });
+    }
+
+    const db = new Database(targetPath, { create: true });
+    db.run('PRAGMA journal_mode = WAL;');
+    db.run('PRAGMA busy_timeout = 5000;');
+    db.run(`
+      CREATE TABLE IF NOT EXISTS swiftdata_models (
+        entity TEXT NOT NULL,
+        id TEXT NOT NULL,
+        properties_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (entity, id)
+      );
+    `);
+    this.sqliteDb = db;
+  }
+
+  private async initIndexedDb(): Promise<void> {
+    if (!this.idbFactory) return;
+
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = this.idbFactory!.open(this.dbName, 1);
+      req.onupgradeneeded = () => {
+        const database = req.result;
+        if (!database.objectStoreNames.contains(SWIFTDATA_IDB_STORE_NAME)) {
+          database.createObjectStore(SWIFTDATA_IDB_STORE_NAME, { keyPath: 'rowKey' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error ?? new Error(`Failed to open IndexedDB ${this.dbName}`));
+    });
+
+    this.idbDb = db;
+
+    // Hydrate mirror from persisted IndexedDB records
+    const persisted = await new Promise<StoredIdbRecord[]>((resolve, reject) => {
+      const tx = db.transaction(SWIFTDATA_IDB_STORE_NAME, 'readonly');
+      const store = tx.objectStore(SWIFTDATA_IDB_STORE_NAME);
+      const getAllReq = store.getAll();
+      getAllReq.onsuccess = () => resolve((getAllReq.result as StoredIdbRecord[]) ?? []);
+      getAllReq.onerror = () => reject(getAllReq.error ?? new Error('IndexedDB getAll failed'));
+    });
+
+    this.mirror.clear();
+    for (const rec of persisted) {
+      if (rec && typeof rec.entity === 'string' && typeof rec.id === 'string') {
+        this.mirror.set(this.rowKey(rec.entity, rec.id), {
+          id: rec.id,
+          entity: rec.entity,
+          properties: rec.properties ?? {},
+          updatedAt: rec.updatedAt ?? 0,
+        });
+      }
+    }
+  }
+
+  private rowKey(entity: string, id: string): string {
+    return `${entity}::${id}`;
+  }
+
+  /** Wait until the backing SQLite or IndexedDB store is initialized and hydrated. */
+  async ready(): Promise<void> {
+    await this.initPromise;
+  }
+
+  /** Wait for all queued asynchronous IndexedDB write-through transactions to commit. */
+  async flush(): Promise<void> {
+    await this.initPromise;
+    if (this.pendingWrites.length === 0) return;
+    const batch = this.pendingWrites.splice(0, this.pendingWrites.length);
+    await Promise.all(batch);
+  }
+
+  private enqueueIdbWrite(fn: (store: IDBObjectStore) => void): void {
+    if (!this.idbDb || this.closed) return;
+    const db = this.idbDb;
+    const p = new Promise<void>((resolve, reject) => {
+      try {
+        const tx = db.transaction(SWIFTDATA_IDB_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(SWIFTDATA_IDB_STORE_NAME);
+        fn(store);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+      } catch (err) {
+        reject(err);
+      }
+    }).catch(() => {
+      // Never leave unhandled rejections on background write-through
+    });
+    this.pendingWrites.push(p);
+  }
+
+  /** Synchronous exec handler for `openpeach_host.db_exec`. */
+  exec(req: SwiftDataExecRequest): SwiftDataExecResponse {
+    if (this.closed) {
+      return { ok: false, code: 'STORE_CLOSED', error: 'SwiftDataHostStore is closed.' };
+    }
+    if (!req || typeof req !== 'object' || typeof req.op !== 'string') {
+      return { ok: false, code: 'INVALID_REQUEST', error: 'db_exec payload must include string "op".' };
+    }
+
+    try {
+      switch (req.op) {
+        case 'init_schema':
+          return { ok: true, affected: 0 };
+
+        case 'upsert': {
+          if (typeof req.entity !== 'string' || !req.entity || typeof req.id !== 'string' || !req.id) {
+            return { ok: false, code: 'INVALID_UPSERT', error: 'upsert requires non-empty entity and id.' };
+          }
+          const props = req.properties && typeof req.properties === 'object' ? req.properties : {};
+          const now = Date.now();
+
+          if (this.backend === 'sqlite' && this.sqliteDb) {
+            const stmt = this.sqliteDb.prepare(
+              'INSERT OR REPLACE INTO swiftdata_models (entity, id, properties_json, updated_at) VALUES (?, ?, ?, ?)'
+            );
+            stmt.run(req.entity, req.id, JSON.stringify(props), now);
+            return { ok: true, affected: 1 };
+          }
+
+          const key = this.rowKey(req.entity, req.id);
+          this.mirror.set(key, {
+            id: req.id,
+            entity: req.entity,
+            properties: { ...props },
+            updatedAt: now,
+          });
+          if (this.backend === 'indexeddb') {
+            const record: StoredIdbRecord = {
+              rowKey: key,
+              entity: req.entity,
+              id: req.id,
+              properties: { ...props },
+              updatedAt: now,
+            };
+            this.enqueueIdbWrite((store) => {
+              store.put(record);
+            });
+          }
+          return { ok: true, affected: 1 };
+        }
+
+        case 'delete': {
+          if (typeof req.entity !== 'string' || !req.entity || typeof req.id !== 'string' || !req.id) {
+            return { ok: true, affected: 0 };
+          }
+
+          if (this.backend === 'sqlite' && this.sqliteDb) {
+            const stmt = this.sqliteDb.prepare(
+              'DELETE FROM swiftdata_models WHERE entity = ? AND id = ?'
+            );
+            const info = stmt.run(req.entity, req.id);
+            const affected = typeof info?.changes === 'number' ? info.changes : 0;
+            return { ok: true, affected };
+          }
+
+          const key = this.rowKey(req.entity, req.id);
+          const existed = this.mirror.delete(key);
+          if (this.backend === 'indexeddb') {
+            this.enqueueIdbWrite((store) => {
+              store.delete(key);
+            });
+          }
+          return { ok: true, affected: existed ? 1 : 0 };
+        }
+
+        case 'clear': {
+          if (this.backend === 'sqlite' && this.sqliteDb) {
+            if (req.entity) {
+              const stmt = this.sqliteDb.prepare('DELETE FROM swiftdata_models WHERE entity = ?');
+              const info = stmt.run(req.entity);
+              return { ok: true, affected: typeof info?.changes === 'number' ? info.changes : 0 };
+            }
+            const info = this.sqliteDb.prepare('DELETE FROM swiftdata_models').run();
+            return { ok: true, affected: typeof info?.changes === 'number' ? info.changes : 0 };
+          }
+
+          let removed = 0;
+          if (req.entity) {
+            for (const [k, row] of Array.from(this.mirror.entries())) {
+              if (row.entity === req.entity) {
+                this.mirror.delete(k);
+                removed += 1;
+                if (this.backend === 'indexeddb') {
+                  this.enqueueIdbWrite((store) => {
+                    store.delete(k);
+                  });
+                }
+              }
+            }
+          } else {
+            removed = this.mirror.size;
+            this.mirror.clear();
+            if (this.backend === 'indexeddb') {
+              this.enqueueIdbWrite((store) => {
+                store.clear();
+              });
+            }
+          }
+          return { ok: true, affected: removed };
+        }
+
+        default:
+          return { ok: false, code: 'UNKNOWN_OP', error: `Unknown db_exec op: ${String((req as any).op)}` };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'EXEC_ERROR',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /** Synchronous query handler for `openpeach_host.db_query`. */
+  query(req: SwiftDataQueryRequest): SwiftDataQueryResponse {
+    if (this.closed) {
+      return { ok: false, code: 'STORE_CLOSED', error: 'SwiftDataHostStore is closed.' };
+    }
+    if (!req || typeof req !== 'object' || typeof req.entity !== 'string' || !req.entity) {
+      return { ok: false, code: 'INVALID_QUERY', error: 'db_query requires non-empty string "entity".' };
+    }
+
+    const parsedFilter = parseAndValidateFilter(req.rawFilterJSON, req.filter);
+    if (!parsedFilter.ok) {
+      return { ok: false, code: 'INVALID_FILTER', error: parsedFilter.error };
+    }
+
+    try {
+      let allEntityRows: SwiftDataRow[] = [];
+
+      if (this.backend === 'sqlite' && this.sqliteDb) {
+        const stmt = this.sqliteDb.prepare(
+          'SELECT id, entity, properties_json, updated_at FROM swiftdata_models WHERE entity = ?'
+        );
+        const dbRows = stmt.all(req.entity) as Array<{
+          id: string;
+          entity: string;
+          properties_json: string;
+          updated_at: number;
+        }>;
+        for (const r of dbRows) {
+          let props: Record<string, unknown> = {};
+          try {
+            props = JSON.parse(r.properties_json) as Record<string, unknown>;
+          } catch {
+            props = {};
+          }
+          allEntityRows.push({
+            id: r.id,
+            entity: r.entity,
+            properties: props,
+            updatedAt: r.updated_at,
+          });
+        }
+      } else {
+        for (const row of this.mirror.values()) {
+          if (row.entity === req.entity) {
+            allEntityRows.push({
+              id: row.id,
+              entity: row.entity,
+              properties: { ...row.properties },
+              updatedAt: row.updatedAt,
+            });
+          }
+        }
+      }
+
+      const filtered = applyQueryModifiers(allEntityRows, req, parsedFilter.clauses);
+      return { ok: true, rows: filtered };
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'QUERY_ERROR',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * Builds `openpeach_host.db_exec` and `openpeach_host.db_query` Wasm imports
+   * bound to the active Wasm instance's linear memory view.
+   */
+  createWasmHostImports(
+    getMemoryU8: () => Uint8Array
+  ): Pick<OpenPeachHostImports, 'db_exec' | 'db_query'> {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const invoke = (
+      isQuery: boolean,
+      reqPtr: number,
+      reqLen: number,
+      outPtr: number,
+      outCap: number
+    ): number => {
+      try {
+        const u8 = getMemoryU8();
+        const reqStr = decoder.decode(u8.subarray(reqPtr, reqPtr + reqLen));
+        let reqObj: any;
+        try {
+          reqObj = JSON.parse(reqStr);
+        } catch (err) {
+          const errBytes = encoder.encode(
+            JSON.stringify({
+              ok: false,
+              code: 'MALFORMED_JSON',
+              error: `Malformed request JSON: ${err instanceof Error ? err.message : String(err)}`,
+            })
+          );
+          if (errBytes.length > outCap) return -errBytes.length;
+          u8.set(errBytes, outPtr);
+          return errBytes.length;
+        }
+
+        const resp = isQuery ? this.query(reqObj) : this.exec(reqObj);
+        const respBytes = encoder.encode(JSON.stringify(resp));
+        if (respBytes.length > outCap) {
+          // Signal required buffer size so Swift can allocate and retry cleanly
+          return -respBytes.length;
+        }
+        u8.set(respBytes, outPtr);
+        return respBytes.length;
+      } catch {
+        return -1;
+      }
+    };
+
+    return {
+      db_exec: (reqPtr: number, reqLen: number, outPtr: number, outCap: number) =>
+        invoke(false, reqPtr, reqLen, outPtr, outCap),
+      db_query: (reqPtr: number, reqLen: number, outPtr: number, outCap: number) =>
+        invoke(true, reqPtr, reqLen, outPtr, outCap),
+    };
+  }
+
+  /** Close SQLite or IndexedDB handles cleanly without leaking locks. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.sqliteDb) {
+      try {
+        this.sqliteDb.close();
+      } catch {
+        // ignore close errors
+      }
+      this.sqliteDb = null;
+    }
+    if (this.idbDb) {
+      try {
+        this.idbDb.close();
+      } catch {
+        // ignore close errors
+      }
+      this.idbDb = null;
+    }
+  }
+}
+
+export async function createSwiftDataHostStore(
+  options: CreateSwiftDataHostOptions = {}
+): Promise<SwiftDataHostStore> {
+  const store = new SwiftDataHostStore(options);
+  await store.ready();
+  return store;
+}
