@@ -951,6 +951,7 @@
       'c3-demo': 'C3 Bridges',
       'landmarks-wasm': 'Landmarks (SwiftWasm)',
       'stickersmash-rn': 'StickerSmash (RN)',
+      'rn-project': 'RN Project (HMR)',
       swift: 'Swift 6',
       rn: 'React Native',
       kotlin: 'Kotlin Compose',
@@ -1002,7 +1003,7 @@
       }
     }
 
-    async function switchTargetPlatform(target) {
+    async function switchTargetPlatform(target, extraOptions = {}) {
       const buttons = Array.from(document.querySelectorAll('#target-switcher .target-btn'));
       buttons.forEach((btn) => { btn.disabled = true; });
       updateTargetUI(activeTarget, `Loading ${TARGET_LABELS[target] || target}...`, false);
@@ -1030,6 +1031,7 @@
                   presentBrowserResult(res);
                 }
               },
+              ...(extraOptions && extraOptions.wasmUrl ? { wasmUrl: extraOptions.wasmUrl } : {}),
             };
             rt =
               target === 'landmarks-wasm'
@@ -1129,11 +1131,17 @@
       if (keyboardBridge && currentScene) {
         keyboardBridge.syncFocus(currentScene);
       }
-      document.getElementById('m-frame').textContent = `${packet.frameNumber} / ${packet.sceneHash || '-'}`;
-      if (metaText) document.getElementById('m-playout').textContent = metaText;
+      if (currentScene) {
+        window.__OPENPEACH_STATE__.ready = true;
+      }
+      window.__OPENPEACH_STATE__.frameNumber = packet.frameNumber || 0;
+      window.__OPENPEACH_STATE__.sceneHash = packet.sceneHash || '';
       if (packet.accessibilityTree) {
+        window.__OPENPEACH_STATE__.accessibilityTree = packet.accessibilityTree;
         document.getElementById('a11y-tree').textContent = JSON.stringify(packet.accessibilityTree, null, 2);
       }
+      document.getElementById('m-frame').textContent = `${packet.frameNumber} / ${packet.sceneHash || '-'}`;
+      if (metaText) document.getElementById('m-playout').textContent = metaText;
     }
 
     function playoutLoop() {
@@ -1266,6 +1274,13 @@
             changedFile: msg.changedFile || null,
             error: msg.error || 'Unknown HMR error',
           };
+        } else if (msg.type === 'swiftwasm_reload') {
+          clearHmrErrorBanner();
+          showHmrHud(`SwiftWasm v${msg.version || 0} rebuilt`, false);
+          if (browserRuntimeTarget === 'landmarks-wasm') {
+            browserRuntimeCache.delete('landmarks-wasm');
+            switchTargetPlatform('landmarks-wasm', { wasmUrl: msg.wasmUrl });
+          }
         }
       };
     }
@@ -1726,8 +1741,32 @@
     ) {
       switchTargetPlatform(requestedInitialTarget);
     } else {
-      connectWebSocket();
-      setTimeout(syncRecording, 300);
+      (async () => {
+        try {
+          const cfgResp = await fetch('/api/run-config');
+          if (cfgResp.ok) {
+            const cfg = await cfgResp.json();
+            window.__OPENPEACH_STATE__.runConfig = cfg;
+            if (!requestedInitialDevice && cfg.device && cfg.device !== activeDevice) {
+              await switchDevicePreset(cfg.device);
+            }
+            if (cfg.mode === 'run' && cfg.projectType === 'swiftui') {
+              connectWebSocket();
+              await switchTargetPlatform('landmarks-wasm', { wasmUrl: cfg.wasmUrl });
+              return;
+            }
+            if (cfg.mode === 'run' && cfg.projectType === 'rn') {
+              updateTargetUI('rn-project', `Live RN Project: ${cfg.appName || 'app'}`, false);
+              connectWebSocket();
+              return;
+            }
+          }
+        } catch {
+          // Fall back to default streaming WebSocket mode
+        }
+        connectWebSocket();
+        setTimeout(syncRecording, 300);
+      })();
     }
   </script>
 </body>

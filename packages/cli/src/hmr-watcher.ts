@@ -67,6 +67,8 @@ export interface HmrWatcherOptions {
   height?: number;
   /** Platform for platform-specific extension resolution. Defaults to `'ios'`. */
   platform?: 'ios' | 'android' | 'web';
+  /** Enable recursive fs.watch for live HMR updates. Defaults to `true`. */
+  watch?: boolean;
   /** Optional callback invoked on every `hmr_update` or `hmr_error` broadcast. */
   onMessage?: (msg: HmrBroadcastMessage) => void;
 }
@@ -150,6 +152,7 @@ export class HmrWatcher {
   readonly width: number;
   readonly height: number;
   readonly platform: 'ios' | 'android' | 'web';
+  readonly watchEnabled: boolean;
 
   private listeners = new Set<(msg: HmrBroadcastMessage) => void>();
   private watcher: fs.FSWatcher | null = null;
@@ -194,6 +197,7 @@ export class HmrWatcher {
     this.width = options.width ?? 402;
     this.height = options.height ?? 874;
     this.platform = options.platform ?? 'ios';
+    this.watchEnabled = options.watch !== false;
 
     if (options.onMessage) {
       this.listeners.add(options.onMessage);
@@ -285,30 +289,32 @@ export class HmrWatcher {
     this.currentSceneHash = initial.sceneHash;
     this.frameNumber = 1;
 
-    // 2. Start Bun-native recursive fs.watch
+    // 2. Start Bun-native recursive fs.watch when enabled
     this.running = true;
-    this.watcher = fs.watch(this.projectDir, { recursive: true }, (_eventType, rawFilename) => {
-      if (!this.running || !rawFilename) return;
-      const relPosix = toPosixRelative(this.projectDir, String(rawFilename));
-      if (!shouldWatchRelativePath(relPosix)) return;
-      this.scheduleRebuild(relPosix);
-    });
+    if (this.watchEnabled) {
+      this.watcher = fs.watch(this.projectDir, { recursive: true }, (_eventType, rawFilename) => {
+        if (!this.running || !rawFilename) return;
+        const relPosix = toPosixRelative(this.projectDir, String(rawFilename));
+        if (!shouldWatchRelativePath(relPosix)) return;
+        this.scheduleRebuild(relPosix);
+      });
 
-    this.watcher.on('error', (err) => {
-      if (!this.running) return;
-      const errMsg: HmrErrorMessage = {
-        type: 'hmr_error',
-        version: ++this.version,
-        changedFile: '',
-        phase: 'resolve',
-        error: err instanceof Error ? err.message : String(err),
-        rebuildMs: 0,
-        timestampMs: Date.now(),
-      };
-      this.errorCount += 1;
-      this.lastError = errMsg;
-      this.emit(errMsg);
-    });
+      this.watcher.on('error', (err) => {
+        if (!this.running) return;
+        const errMsg: HmrErrorMessage = {
+          type: 'hmr_error',
+          version: ++this.version,
+          changedFile: '',
+          phase: 'resolve',
+          error: err instanceof Error ? err.message : String(err),
+          rebuildMs: 0,
+          timestampMs: Date.now(),
+        };
+        this.errorCount += 1;
+        this.lastError = errMsg;
+        this.emit(errMsg);
+      });
+    }
 
     return this.getInitialKeyframePacket();
   }
