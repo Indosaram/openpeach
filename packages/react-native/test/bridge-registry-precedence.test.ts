@@ -81,31 +81,31 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
       }
     });
 
-    test('declares extensible Wave 2 slots for core RN libraries and 10 Expo SDKs', () => {
-      const wave2Implemented = [
+    test('declares extensible Wave 2 slots for core RN libraries and implemented Wave 2 Expo SDKs', () => {
+      const wave2ImplementedCore = [
         'expo-router',
         'react-native-reanimated',
         'react-native-gesture-handler',
       ];
-      const wave2PlannedCore = [
+      const wave2Planned = [
         'react-native-svg',
-      ];
-      const wave2ExpoSdks = [
-        'expo-camera',
-        'expo-haptics',
-        'expo-notifications',
-        'expo-file-system',
-        'expo-av',
-        'expo-constants',
-        'expo-device',
-        'expo-clipboard',
-        'expo-sharing',
         'expo-linking',
       ];
+      const wave2ImplementedExpoSdks = [
+        'expo-camera',
+        'expo-av',
+        'expo-audio',
+        'expo-notifications',
+        'expo-haptics',
+        'expo-clipboard',
+        'expo-sharing',
+        'expo-file-system',
+        'expo-constants',
+        'expo-device',
+        '@react-native-community/netinfo',
+      ];
 
-      expect(wave2ExpoSdks.length).toBe(10);
-
-      for (const pkg of wave2Implemented) {
+      for (const pkg of wave2ImplementedCore) {
         expect(isRegisteredBridgePackage(pkg)).toBe(true);
         expect(hasImplementedBridge(pkg)).toBe(true);
         const entry = BRIDGE_REGISTRY.get(pkg);
@@ -115,13 +115,23 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
         expect(fs.existsSync(entry!.entrypoint!)).toBe(true);
       }
 
-      for (const pkg of [...wave2PlannedCore, ...wave2ExpoSdks]) {
+      for (const pkg of wave2Planned) {
         expect(isRegisteredBridgePackage(pkg)).toBe(true);
         expect(hasImplementedBridge(pkg)).toBe(false);
         const entry = BRIDGE_REGISTRY.get(pkg);
         expect(entry?.wave).toBe(2);
         expect(entry?.status).toBe('planned');
         expect(entry?.entrypoint).toBeNull();
+      }
+
+      for (const pkg of wave2ImplementedExpoSdks) {
+        expect(isRegisteredBridgePackage(pkg)).toBe(true);
+        expect(hasImplementedBridge(pkg)).toBe(true);
+        const entry = getImplementedBridgeEntry(pkg);
+        expect(entry?.wave).toBe(2);
+        expect(entry?.status).toBe('implemented');
+        expect(entry?.entrypoint.endsWith('bridges/expo-extended.ts')).toBe(true);
+        expect(fs.existsSync(entry!.entrypoint)).toBe(true);
       }
     });
 

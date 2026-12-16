@@ -93,10 +93,12 @@ import {
 import {
   createMockPanelController,
   GPS_PRESETS,
+  NETWORK_PRESETS,
   MOCK_IMAGE_SAMPLES,
   MockPanelController,
   validateDeepLinkUrl,
   type MockPanelState,
+  type NetworkPresetId,
 } from './mock-panel-controller.ts';
 
 export interface LandmarkRecord {
@@ -3753,6 +3755,53 @@ export function mountMockControlPanel(
   const callLogEl = document.getElementById('mock-call-log');
   const callLogCountEl = document.getElementById('mock-call-log-count');
   const callLogClearBtn = document.getElementById('mock-call-log-clear');
+  // Wave 2 Expo SDK Mock Panel DOM controls
+  const networkPresetsEl = document.getElementById('mock-network-presets');
+  const networkStatusEl = document.getElementById('mock-network-status');
+  const notifTitleInput = document.getElementById('mock-notif-title') as HTMLInputElement | null;
+  const notifBodyInput = document.getElementById('mock-notif-body') as HTMLInputElement | null;
+  const notifTriggerBtn = document.getElementById('mock-notif-trigger');
+  const notifErrorEl = document.getElementById('mock-notif-error');
+  const notifCountEl = document.getElementById('mock-notif-count');
+  const clipboardInput = document.getElementById('mock-clipboard-input') as HTMLInputElement | null;
+  const clipboardApplyBtn = document.getElementById('mock-clipboard-apply');
+  const clipboardCurrentEl = document.getElementById('mock-clipboard-current');
+  const cameraSamplesEl = document.getElementById('mock-camera-samples');
+  const cameraCurrentEl = document.getElementById('mock-camera-current');
+  const sdkEventsEl = document.getElementById('mock-sdk-events');
+  const sdkEventsCountsEl = document.getElementById('mock-sdk-events-counts');
+
+  // Render Network preset buttons (Wi-Fi / Cellular / Offline)
+  if (networkPresetsEl) {
+    networkPresetsEl.innerHTML = '';
+    for (const preset of NETWORK_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mock-chip';
+      btn.dataset.networkPreset = preset.id;
+      btn.textContent = preset.label;
+      btn.addEventListener('click', () => {
+        controller.setNetworkPreset(preset.id as NetworkPresetId);
+      });
+      networkPresetsEl.appendChild(btn);
+    }
+  }
+
+  // Render Camera mock frame sample chips
+  if (cameraSamplesEl) {
+    cameraSamplesEl.innerHTML = '';
+    for (const sample of MOCK_IMAGE_SAMPLES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mock-chip';
+      btn.dataset.cameraSample = sample.id;
+      btn.textContent = sample.label;
+      btn.addEventListener('click', () => {
+        controller.setCameraFramePreset(sample.id);
+      });
+      cameraSamplesEl.appendChild(btn);
+    }
+  }
 
   // Render GPS preset buttons
   if (gpsPresetsEl) {
@@ -3810,17 +3859,36 @@ export function mountMockControlPanel(
     controller.setCustomLocation(gpsLatInput?.value ?? '', gpsLngInput?.value ?? '');
   });
 
-  // Wire permission toggle buttons
+  // Wire permission toggle buttons (all 5 permissions)
   if (permsContainer) {
     permsContainer.querySelectorAll<HTMLButtonElement>('[data-mock-perm]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.mockPerm as BridgePermissionKey | undefined;
-        if (key === 'location' || key === 'camera' || key === 'mediaLibrary') {
+        if (
+          key === 'location' ||
+          key === 'camera' ||
+          key === 'mediaLibrary' ||
+          key === 'microphone' ||
+          key === 'notifications'
+        ) {
           controller.togglePermission(key);
         }
       });
     });
   }
+
+  // Wire Push Notification trigger
+  notifTriggerBtn?.addEventListener('click', () => {
+    controller.triggerMockPushNotification(
+      notifTitleInput?.value ?? '',
+      notifBodyInput?.value ?? ''
+    );
+  });
+
+  // Wire Clipboard inspector apply
+  clipboardApplyBtn?.addEventListener('click', () => {
+    controller.setClipboardText(clipboardInput?.value ?? '');
+  });
 
   // Wire custom file upload handler
   uploadInput?.addEventListener('change', () => {
@@ -3945,6 +4013,73 @@ export function mountMockControlPanel(
         : 'No deep link triggered yet';
     }
 
+    // Network (NetInfo) controls
+    if (networkStatusEl) {
+      networkStatusEl.textContent = state.network.isConnected
+        ? `Online · ${state.network.type}`
+        : 'Offline · none';
+    }
+    if (networkPresetsEl) {
+      const activeNetId = !state.network.isConnected
+        ? 'offline'
+        : state.network.type === 'cellular'
+          ? 'cellular'
+          : 'wifi';
+      networkPresetsEl.querySelectorAll<HTMLButtonElement>('[data-network-preset]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.networkPreset === activeNetId);
+      });
+    }
+
+    // Push Notification status & inline validation
+    if (notifCountEl) {
+      notifCountEl.textContent = `${state.notifications.length} sent`;
+    }
+    if (notifErrorEl) {
+      notifErrorEl.textContent = state.notificationError ?? '';
+      notifErrorEl.style.display = state.notificationError ? 'block' : 'none';
+    }
+
+    // Clipboard inspector
+    if (clipboardInput && document.activeElement !== clipboardInput) {
+      clipboardInput.value = state.clipboardText;
+    }
+    if (clipboardCurrentEl) {
+      clipboardCurrentEl.textContent = state.clipboardText
+        ? `${state.clipboardText.length} chars`
+        : 'Empty';
+    }
+
+    // Camera mock frame selector
+    if (cameraSamplesEl) {
+      cameraSamplesEl.querySelectorAll<HTMLButtonElement>('[data-camera-sample]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.cameraSample === state.selectedCameraFrameId);
+      });
+    }
+    if (cameraCurrentEl) {
+      cameraCurrentEl.textContent = state.cameraFrame
+        ? `${state.cameraFrame.width}×${state.cameraFrame.height} (${state.cameraFrame.facing ?? 'back'})`
+        : 'Default frame';
+    }
+
+    // Haptics / Share / FileSystem event log
+    if (sdkEventsCountsEl) {
+      sdkEventsCountsEl.textContent = `${state.hapticLog.length} haptics · ${state.shareLog.length} shares · ${state.virtualFileCount} files`;
+    }
+    if (sdkEventsEl) {
+      const lines: string[] = [];
+      for (const h of state.hapticLog.slice(-6).reverse()) {
+        lines.push(`[HAPTIC] ${h.kind}:${h.style}`);
+      }
+      for (const s of state.shareLog.slice(-6).reverse()) {
+        lines.push(`[SHARE] ${s.url ?? s.title ?? 'item'}`);
+      }
+      for (const f of Object.values(state.virtualFiles).slice(-6)) {
+        lines.push(`[VFS] ${f.path} (${f.size}B)`);
+      }
+      sdkEventsEl.textContent =
+        lines.length > 0 ? lines.join('\n') : 'No haptics, share, or virtual FS events yet.';
+    }
+
     // Live native bridge call log stream
     if (callLogCountEl) {
       callLogCountEl.textContent = String(state.callLog.length);
@@ -4012,6 +4147,7 @@ if (typeof window !== 'undefined') {
     createMockPanelController,
     mountMockControlPanel,
     GPS_PRESETS,
+    NETWORK_PRESETS,
     MOCK_IMAGE_SAMPLES,
     validateDeepLinkUrl,
     mockBridgeBus,
