@@ -19,6 +19,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import React from 'react';
 import {
   computeLayout,
   type LayoutNode,
@@ -42,6 +43,7 @@ import {
   type OpenPeachDeviceNativeModule,
 } from './native-module-compiler.ts';
 import type { SceneNode } from './index.ts';
+import { renderRoot, type OpenPeachRoot } from './reconciler.ts';
 
 export interface RunReactNativeAppOptions {
   /** Path to the unmodified external RN/Expo entry file. Defaults to `external-apps/expo-examples/blank/App.js`. */
@@ -77,6 +79,7 @@ export interface RunReactNativeAppOptions {
 export interface RunReactNativeAppResult {
   bundle: BundledReactNativeApp;
   nativeModule: LoadedNativeModule<OpenPeachDeviceNativeModule>;
+  root: OpenPeachRoot;
   sceneTree: SceneNode;
   layoutTree: LayoutNode;
   render: SkiaRenderResult;
@@ -281,24 +284,18 @@ export async function runReactNativeApp(
   // 2. Bundle unmodified external RN/Expo app with Metro-compatible Bun bundler
   const bundle = await bundleReactNativeApp({ entryPath });
 
-  // 3. Execute bundled default export App() to obtain the real OpenPeach SceneTree
-  const mod = await bundle.loadModule<{ default?: () => SceneNode }>();
+  // 3. Mount bundled default export App (functional or class) via real React + react-reconciler
+  const mod = await bundle.loadModule<{ default?: React.ComponentType }>();
   if (typeof mod.default !== 'function') {
     throw new Error(
       `runReactNativeApp: bundled module "${entryPath}" does not have a default component export`
     );
   }
-  const AppExport = mod.default as any;
-  const rawScene: SceneNode | SceneNode[] =
-    AppExport.prototype && typeof AppExport.prototype.render === 'function'
-      ? new AppExport({}).render()
-      : AppExport({});
-  const sceneTree: SceneNode = Array.isArray(rawScene)
-    ? rawScene.length === 1
-      ? rawScene[0]!
-      : { type: 'View', style: { flex: 1 }, children: rawScene }
-    : rawScene;
+  const AppExport = mod.default;
+  const root = renderRoot(React.createElement(AppExport));
+  const sceneTree = root.getSceneTree();
   if (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string') {
+    root.unmount();
     throw new Error(
       `runReactNativeApp: App() from "${entryPath}" did not return a valid SceneNode`
     );
@@ -395,6 +392,7 @@ export async function runReactNativeApp(
   return {
     bundle,
     nativeModule,
+    root,
     sceneTree,
     layoutTree: screenLayout,
     render,

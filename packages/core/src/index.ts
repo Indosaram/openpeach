@@ -45,6 +45,7 @@ export {
   getCanvasKit,
   makeContinuousRoundedRectPath,
   measureTextWithSkia,
+  computeCaretXWithSkia,
   installSkiaTextMeasurer,
   renderSceneWithSkia,
   decodePngToRgba,
@@ -56,8 +57,52 @@ export type {
   SkiaRenderResult,
 } from './skia-renderer.ts';
 
-export { SF_SYMBOLS, resolveSFSymbolPath, buildIOSStatusBar } from './ios-chrome.ts';
-export type { IOSStatusBarOptions } from './ios-chrome.ts';
+export {
+  FocusManager,
+  getFocusNodeKey,
+  isFocusableNode,
+  findNodeKeyInTree,
+  findNodeByFocusKey,
+} from './focus-manager.ts';
+export type {
+  FocusState,
+  KeyInputPayload,
+  KeyHandleResult,
+} from './focus-manager.ts';
+
+export {
+  SF_SYMBOLS,
+  resolveSFSymbolPath,
+  buildIOSStatusBar,
+  IOS_TAB_BAR_HEIGHT,
+  buildIOSTabBar,
+  buildIOSBackdrop,
+  buildIOSSheetCard,
+  buildIOSAlertDialog,
+} from './ios-chrome.ts';
+export type {
+  IOSStatusBarOptions,
+  IOSTabBarItem,
+  IOSTabBarOptions,
+  IOSBackdropOptions,
+  IOSSheetCardOptions,
+  IOSAlertButtonSpec,
+  IOSAlertDialogOptions,
+} from './ios-chrome.ts';
+
+export {
+  OverlayStack,
+  composeSceneWithOverlays,
+  NavigationStackController,
+  TabViewController,
+} from './overlay-stack.ts';
+export type {
+  OverlayKind,
+  OverlayEntry,
+  ComposeOverlaysOptions,
+  NavigationRoute,
+  TabDefinition,
+} from './overlay-stack.ts';
 
 export {
   latLonToTileXY,
@@ -80,6 +125,33 @@ export type {
 
 export { FrameLoop, DEVICE_PROFILES } from './frameloop.ts';
 export type { DeviceProfile, InputEvent, FrameLoopOptions, FrameSnapshot } from './frameloop.ts';
+
+export { GestureRecognizer } from './gestures.ts';
+export type {
+  GestureState,
+  SwipeDirection,
+  TapGestureEvent,
+  LongPressGestureEvent,
+  PanGestureEvent,
+  SwipeGestureEvent,
+  GestureRecognizerConfig,
+  GestureRecognizerCallbacks,
+  GestureRecognizerSnapshot,
+} from './gestures.ts';
+
+export {
+  DEFAULT_SCROLL_PHYSICS,
+  applyRubberBand,
+  applyRubberBandDrag,
+  stepScrollMomentum,
+  computeVirtualWindow,
+} from './scroll-physics.ts';
+export type {
+  ScrollPhysicsConfig,
+  ScrollMomentumState,
+  VirtualWindowInput,
+  VirtualWindowResult,
+} from './scroll-physics.ts';
 
 export {
   DeferredSDKRegistry,

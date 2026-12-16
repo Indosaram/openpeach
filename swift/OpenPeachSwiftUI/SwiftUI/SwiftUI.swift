@@ -1280,4 +1280,263 @@ extension View {
             node.meta["labelStyle"] = String(describing: S.self)
         }
     }
+
+    public func tabItem<V: View>(@ViewBuilder _ label: () -> V) -> ModifiedView<Self> {
+        let labelView = label()
+        return ModifiedView(content: self) { node in
+            let labelNode = evaluateOpenPeachView(labelView, context: EnvironmentStack.current)
+            if let text = labelNode.text {
+                node.meta["tabTitle"] = text
+            }
+            if let sysImg = labelNode.systemImage {
+                node.meta["tabSystemImage"] = sysImg
+            }
+            for child in labelNode.children {
+                if let text = child.text, node.meta["tabTitle"] == nil {
+                    node.meta["tabTitle"] = text
+                }
+                if let sysImg = child.systemImage, node.meta["tabSystemImage"] == nil {
+                    node.meta["tabSystemImage"] = sysImg
+                }
+            }
+        }
+    }
+
+    public func tag(_ value: Int) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["tabTag"] = value
+            node.meta["tabId"] = "tab-\(value)"
+        }
+    }
+
+    public func tag(_ value: String) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["tabId"] = value
+        }
+    }
+
+    public func sheet<Content: View>(
+        isPresented: Binding<Bool>,
+        @ViewBuilder content: () -> Content
+    ) -> ModifiedView<Self> {
+        let presented = isPresented.wrappedValue
+        let sheetView = presented ? content() : nil
+        return ModifiedView(content: self) { node in
+            if presented, let sheetView {
+                let sheetNode = evaluateOpenPeachView(sheetView, context: EnvironmentStack.current)
+                node.meta["sheet"] = [
+                    "isPresented": true,
+                    "content": sheetNode.toDictionary()
+                ]
+            }
+        }
+    }
+
+    public func alert(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        message: String? = nil,
+        buttons: [OpenPeachAlertButton] = [OpenPeachAlertButton(text: "OK", style: "default")]
+    ) -> ModifiedView<Self> {
+        let presented = isPresented.wrappedValue
+        return ModifiedView(content: self) { node in
+            if presented {
+                var alertDict: [String: Any] = [
+                    "isPresented": true,
+                    "title": title,
+                    "buttons": buttons.map { ["text": $0.text, "style": $0.style] }
+                ]
+                if let message {
+                    alertDict["message"] = message
+                }
+                node.meta["alert"] = alertDict
+            }
+        }
+    }
+
+    public func onLongPressGesture(
+        minimumDuration: Double = 0.5,
+        perform action: @escaping () -> Void = {}
+    ) -> ModifiedView<Self> {
+        _ = action
+        return ModifiedView(content: self) { node in
+            node.meta["onLongPressGesture"] = [
+                "minimumDuration": minimumDuration
+            ]
+        }
+    }
+
+    public func gesture(_ gesture: DragGesture) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["dragGesture"] = [
+                "minimumDistance": Double(gesture.minimumDistance)
+            ]
+        }
+    }
+
+    public func gesture(_ gesture: LongPressGesture) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["onLongPressGesture"] = [
+                "minimumDuration": gesture.minimumDuration
+            ]
+        }
+    }
+}
+
+// MARK: - Gesture Recognizers (LongPressGesture & DragGesture)
+
+public struct LongPressGesture {
+    public var minimumDuration: Double
+
+    public init(minimumDuration: Double = 0.5) {
+        self.minimumDuration = minimumDuration
+    }
+}
+
+public struct DragGesture {
+    public struct Value {
+        public var location: (x: Double, y: Double)
+        public var startLocation: (x: Double, y: Double)
+        public var translation: (width: Double, height: Double)
+
+        public init(
+            location: (x: Double, y: Double) = (0, 0),
+            startLocation: (x: Double, y: Double) = (0, 0),
+            translation: (width: Double, height: Double) = (0, 0)
+        ) {
+            self.location = location
+            self.startLocation = startLocation
+            self.translation = translation
+        }
+    }
+
+    public var minimumDistance: CGFloat
+    private var changedHandler: ((Value) -> Void)?
+    private var endedHandler: ((Value) -> Void)?
+
+    public init(minimumDistance: CGFloat = 10) {
+        self.minimumDistance = minimumDistance
+    }
+
+    public func onChanged(_ action: @escaping (Value) -> Void) -> DragGesture {
+        var copy = self
+        copy.changedHandler = action
+        return copy
+    }
+
+    public func onEnded(_ action: @escaping (Value) -> Void) -> DragGesture {
+        var copy = self
+        copy.endedHandler = action
+        return copy
+    }
+}
+
+// MARK: - Multi-Level NavigationStack, TabView & Alert Button Support
+
+public struct OpenPeachAlertButton {
+    public let text: String
+    public let style: String
+
+    public init(text: String, style: String = "default") {
+        self.text = text
+        self.style = style
+    }
+}
+
+public struct NavigationPath {
+    public private(set) var elements: [String] = []
+
+    public init() {}
+
+    public init(_ elements: [String]) {
+        self.elements = elements
+    }
+
+    public var count: Int { elements.count }
+    public var isEmpty: Bool { elements.isEmpty }
+
+    public mutating func append<V: CustomStringConvertible>(_ value: V) {
+        elements.append(value.description)
+    }
+
+    public mutating func removeLast(_ k: Int = 1) {
+        guard k > 0 else { return }
+        if k >= elements.count {
+            elements.removeAll()
+        } else {
+            elements.removeLast(k)
+        }
+    }
+}
+
+public struct NavigationStack<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let path: Binding<NavigationPath>?
+    private let root: Content
+
+    public init(@ViewBuilder root: () -> Content) {
+        self.path = nil
+        self.root = root()
+    }
+
+    public init(path: Binding<NavigationPath>, @ViewBuilder root: () -> Content) {
+        self.path = path
+        self.root = root()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let rootNode = evaluateOpenPeachView(root, context: context)
+        let routeElements = path?.wrappedValue.elements ?? []
+        var meta: [String: Any] = [
+            "depth": routeElements.count,
+            "path": routeElements
+        ]
+        if let destNode = context.selectedDestination.node {
+            meta["depth"] = max(1, routeElements.count)
+            meta["activeScreen"] = "detail"
+            return OpenPeachSceneNode(
+                type: "NavigationStack",
+                navigationTitle: destNode.navigationTitle ?? rootNode.navigationTitle,
+                children: [destNode],
+                meta: meta
+            )
+        }
+        return OpenPeachSceneNode(
+            type: "NavigationStack",
+            navigationTitle: routeElements.last ?? rootNode.navigationTitle,
+            children: [rootNode],
+            meta: meta
+        )
+    }
+}
+
+public struct TabView<Content: View>: View, OpenPeachSceneEmit {
+    public typealias Body = Never
+    private let selection: Binding<Int>?
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.selection = nil
+        self.content = content()
+    }
+
+    public init(selection: Binding<Int>, @ViewBuilder content: () -> Content) {
+        self.selection = selection
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
+        let raw = evaluateOpenPeachView(content, context: context)
+        let tabs = flattenTupleChildren(raw)
+        let selectedIndex = selection?.wrappedValue ?? 0
+        return OpenPeachSceneNode(
+            type: "TabView",
+            children: tabs,
+            meta: ["selectedIndex": selectedIndex]
+        )
+    }
 }

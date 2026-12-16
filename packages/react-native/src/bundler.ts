@@ -37,22 +37,36 @@ export interface BundledReactNativeApp {
 }
 
 const OPENPEACH_RN_RUNTIME_PATH = path.resolve(import.meta.dir, './index.ts');
+const REAL_REACT_PATH = require.resolve('react');
+const REAL_REACT_JSX_RUNTIME_PATH = require.resolve('react/jsx-runtime');
+const REAL_REACT_JSX_DEV_RUNTIME_PATH = require.resolve('react/jsx-dev-runtime');
 
 /**
- * Creates a Metro-compatible Bun build plugin that resolves `react-native` and
- * React JSX runtime imports to `@openpeach/react-native` and loads `.js` files
+ * Creates a Metro-compatible Bun build plugin that resolves `react`,
+ * `react/jsx-runtime`, and `react/jsx-dev-runtime` to real `react` (externalized
+ * to the host singleton so hooks & Fiber internals are shared with `reconciler.ts`),
+ * resolves `react-native` to `@openpeach/react-native`, and loads `.js` files
  * using the JSX loader (matching Metro's default `.js` JSX behavior).
  */
 export function createMetroCompatPlugin(
   extraAliases: Record<string, string> = {}
 ): BunPlugin {
+  const realReactMap = new Map<string, string>([
+    ['react', REAL_REACT_PATH],
+    ['react/jsx-runtime', REAL_REACT_JSX_RUNTIME_PATH],
+    ['react/jsx-dev-runtime', REAL_REACT_JSX_DEV_RUNTIME_PATH],
+  ]);
+
   const aliasMap = new Map<string, string>([
     ['react-native', OPENPEACH_RN_RUNTIME_PATH],
-    ['react', OPENPEACH_RN_RUNTIME_PATH],
-    ['react/jsx-runtime', OPENPEACH_RN_RUNTIME_PATH],
-    ['react/jsx-dev-runtime', OPENPEACH_RN_RUNTIME_PATH],
     ['@openpeach/react-native', OPENPEACH_RN_RUNTIME_PATH],
     ...Object.entries(extraAliases).map(([k, v]) => [k, path.resolve(v)] as const),
+  ]);
+
+  const realReactPaths = new Set<string>([
+    REAL_REACT_PATH,
+    REAL_REACT_JSX_RUNTIME_PATH,
+    REAL_REACT_JSX_DEV_RUNTIME_PATH,
   ]);
 
   return {
@@ -61,6 +75,14 @@ export function createMetroCompatPlugin(
       build.onResolve(
         { filter: /^(react-native|react(\/jsx-(dev-)?runtime)?|@openpeach\/react-native)$/ },
         (args) => {
+          // Explicit user alias override wins over defaults
+          if (args.path in extraAliases) {
+            return { path: path.resolve(extraAliases[args.path]!) };
+          }
+          const realReactTarget = realReactMap.get(args.path);
+          if (realReactTarget) {
+            return { path: args.path, namespace: 'openpeach-real-react' };
+          }
           if (args.path === 'react-native') {
             return { path: 'react-native', namespace: 'openpeach-rn-cjs' };
           }
@@ -72,15 +94,46 @@ export function createMetroCompatPlugin(
         }
       );
 
+      // Keep the absolute host React & OpenPeach RN runtime module paths external so
+      // the bundled ESM file imports the exact same singleton instances as `reconciler.ts`.
+      build.onResolve({ filter: /.*/ }, (args) => {
+        if (realReactPaths.has(args.path) || args.path === OPENPEACH_RN_RUNTIME_PATH) {
+          return { path: args.path, external: true };
+        }
+        return undefined;
+      });
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-real-react' }, (args) => {
+        const resolvedPath = realReactMap.get(args.path)!;
+        // Bun's bundler treats `react` imports via CJS interop (`__toESM(require_react())`),
+        // whereas `react/jsx-runtime` and `react/jsx-dev-runtime` use direct ESM named imports.
+        if (args.path === 'react') {
+          return {
+            contents: `import mod from ${JSON.stringify(resolvedPath)};\nmodule.exports = mod;\n`,
+            loader: 'js',
+          };
+        }
+        const hostMod = require(resolvedPath) as Record<string, unknown>;
+        const exportNames = Object.keys(hostMod).filter(
+          (k) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && k !== 'default'
+        );
+        const namedExports =
+          exportNames.length > 0 ? `export const { ${exportNames.join(', ')} } = mod;\n` : '';
+        return {
+          contents: `import mod from ${JSON.stringify(resolvedPath)};\n${namedExports}export default mod;\n`,
+          loader: 'js',
+        };
+      });
+
       build.onLoad({ filter: /.*/, namespace: 'openpeach-rn-cjs' }, () => ({
-        contents: `const rn = require(${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)}); module.exports = rn;`,
+        contents: `import * as rn from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};\nmodule.exports = rn;\n`,
         loader: 'js',
       }));
 
-      // Exclude host-side runner/oracle/compiler re-exports when bundling a mobile RN app
-      // so app bundles stay pure RN runtime + JSX without pulling in host CanvasKit/simctl.
+      // Exclude host-side runner/oracle/compiler/reconciler re-exports when bundling a mobile RN app
+      // so app bundles stay pure RN runtime without pulling in host CanvasKit/simctl/reconciler.
       build.onResolve(
-        { filter: /^\.\/(rn-runner|bundler|native-module-compiler)\.ts$/ },
+        { filter: /^\.\/(rn-runner|bundler|native-module-compiler|reconciler|stickersmash-runner)\.ts$/ },
         (args) => {
           if (args.importer === OPENPEACH_RN_RUNTIME_PATH) {
             return { path: args.path, namespace: 'openpeach-host-only' };
@@ -98,6 +151,19 @@ export function createMetroCompatPlugin(
           export const bundleReactNativeApp = undefined;
           export const applyReactNativeFlexLayout = undefined;
           export const runReactNativeApp = undefined;
+          export const openPeachReconciler = undefined;
+          export const flushSync = undefined;
+          export const createOpenPeachRoot = undefined;
+          export const renderRoot = undefined;
+          export const renderToSceneTree = undefined;
+          export const resolveContainerSceneTree = undefined;
+          export const SIMCTL_LOCK_PATH = undefined;
+          export const DEFAULT_SIM_UDID = undefined;
+          export const DEFAULT_EVIDENCE_DIR = undefined;
+          export const compileAndLoadExpoHapticsModule = undefined;
+          export const bundleStickerSmashApp = undefined;
+          export const captureStickerSmashSimulatorBaseline = undefined;
+          export const runStickerSmashApp = undefined;
         `,
         loader: 'js',
       }));

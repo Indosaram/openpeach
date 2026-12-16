@@ -103,6 +103,7 @@ export interface NodeStyle {
   svgPath?: string;
   contentMode?: 'cover' | 'contain' | 'fill';
   overflow?: 'visible' | 'hidden' | 'scroll';
+  zIndex?: number;
   translateX?: number;
   translateY?: number;
   scale?: number;
@@ -114,6 +115,28 @@ export interface PressEvent {
   x: number;
   y: number;
   frameNumber: number;
+}
+
+export interface VirtualizationMetadata {
+  enabled: boolean;
+  totalItems: number;
+  renderedItems: number;
+  startIndex: number;
+  endIndex: number;
+  overscan: number;
+  viewportSize: number;
+  totalContentSize: number;
+  leadingSpacerSize: number;
+  trailingSpacerSize: number;
+}
+
+export interface ScrollMetrics {
+  contentWidth: number;
+  contentHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  maxScrollX: number;
+  maxScrollY: number;
 }
 
 export interface SceneNodeInput {
@@ -129,12 +152,29 @@ export interface SceneNodeInput {
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
+  virtualization?: VirtualizationMetadata;
+  trapsHitTest?: boolean;
+  overlayRole?: 'backdrop' | 'modal' | 'sheet' | 'alert';
   style?: NodeStyle;
   spring?: boolean | Partial<SpringConfig>;
   glassEffect?: GlassEffectDescriptor;
   onPress?: (event?: PressEvent) => void;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   onChangeText?: (value: string) => void;
+  onSubmitEditing?: (value: string) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
   onScroll?: (deltaY: number) => void;
+  editable?: boolean;
+  focused?: boolean;
+  selectionStart?: number;
+  selectionEnd?: number;
+  caretVisible?: boolean;
+  composingText?: string;
   children?: SceneNodeInput[];
   [key: string]: unknown;
 }
@@ -143,6 +183,7 @@ export interface LayoutNode extends Omit<SceneNodeInput, 'children'> {
   modelRect: Rect;
   presentationRect: Rect;
   presentationTransform: PresentationTransform;
+  scrollMetrics?: ScrollMetrics;
   children: LayoutNode[];
 }
 
@@ -177,7 +218,8 @@ export type DamageReason =
   | 'transform'
   | 'text'
   | 'glass'
-  | 'style';
+  | 'style'
+  | 'focus';
 
 export interface DamageRect extends Rect {
   nodeKey: string;
@@ -190,6 +232,7 @@ export interface AccessibilityNode {
   role: string;
   label: string | null;
   value?: string;
+  focused?: boolean;
   bounds: Rect;
   glassEffect?: GlassEffectDescriptor;
   children: AccessibilityNode[];
@@ -625,6 +668,31 @@ export function computeLayout(
     height: Math.round(finalH * 100) / 100,
   };
 
+  let scrollMetrics: ScrollMetrics | undefined;
+  if (node.type === 'ScrollView' || style.overflow === 'scroll') {
+    const isRowScroll = (style.flexDirection ?? 'column') === 'row';
+    const contentW = isRowScroll
+      ? (node.virtualization?.totalContentSize ??
+          laidOutFlow.reduce((s, c) => s + c.modelRect.width, 0) +
+            gap * Math.max(0, laidOutFlow.length - 1))
+      : innerWidth;
+    const contentH = !isRowScroll
+      ? (node.virtualization?.totalContentSize ??
+          laidOutFlow.reduce((s, c) => s + c.modelRect.height, 0) +
+            gap * Math.max(0, laidOutFlow.length - 1))
+      : Math.max(0, finalH - padTop - padBottom);
+    const vpW = Math.max(0, width - padLeft - padRight);
+    const vpH = Math.max(0, finalH - padTop - padBottom);
+    scrollMetrics = {
+      contentWidth: Math.round(contentW * 100) / 100,
+      contentHeight: Math.round(contentH * 100) / 100,
+      viewportWidth: Math.round(vpW * 100) / 100,
+      viewportHeight: Math.round(vpH * 100) / 100,
+      maxScrollX: Math.max(0, Math.round((contentW - vpW) * 100) / 100),
+      maxScrollY: Math.max(0, Math.round((contentH - vpH) * 100) / 100),
+    };
+  }
+
   return {
     ...node,
     glassEffect: node.glassEffect ? { ...node.glassEffect } : undefined,
@@ -636,6 +704,7 @@ export function computeLayout(
       scale: style.scale ?? 1,
       opacity: style.opacity ?? 1,
     },
+    ...(scrollMetrics ? { scrollMetrics } : {}),
     children: laidOutChildren,
   };
 }
@@ -789,6 +858,17 @@ export function computeDamageRects(
       continue;
     }
 
+    if (
+      Boolean(prevNode.focused) !== Boolean(nextNode.focused) ||
+      (prevNode.selectionStart ?? null) !== (nextNode.selectionStart ?? null) ||
+      (prevNode.selectionEnd ?? null) !== (nextNode.selectionEnd ?? null) ||
+      Boolean(prevNode.caretVisible) !== Boolean(nextNode.caretVisible) ||
+      (prevNode.composingText ?? '') !== (nextNode.composingText ?? '')
+    ) {
+      damage.push({ ...nextVis, nodeKey: key, reason: 'focus' });
+      continue;
+    }
+
     if (!glassEffectsEqual(prevNode.glassEffect, nextNode.glassEffect)) {
       damage.push({ ...nextVis, nodeKey: key, reason: 'glass' });
       continue;
@@ -834,11 +914,40 @@ export function hitTest(
     return null;
   }
 
-  // Traverse in reverse paint order (top-most child first)
+  // Traverse in reverse paint order (highest zIndex first, then top-most child first)
   const children = node.children ?? [];
-  for (let i = children.length - 1; i >= 0; i--) {
-    const hit = hitTest(children[i]!, x, y, interactiveOnly);
+  let orderedChildren = children;
+  if (children.length > 1 && children.some((c) => (c.style?.zIndex ?? 0) !== 0)) {
+    orderedChildren = children
+      .map((child, idx) => ({ child, idx, z: child.style?.zIndex ?? 0 }))
+      .sort((a, b) => (a.z !== b.z ? a.z - b.z : a.idx - b.idx))
+      .map((entry) => entry.child);
+  }
+
+  for (let i = orderedChildren.length - 1; i >= 0; i--) {
+    const child = orderedChildren[i]!;
+    const hit = hitTest(child, x, y, interactiveOnly);
     if (hit) return hit;
+
+    // Strict overlay hit-test trapping: an active overlay/backdrop covering (x, y)
+    // blocks all pointer events from falling through to underlying siblings.
+    const isTrap =
+      child.trapsHitTest === true ||
+      child.overlayRole === 'backdrop' ||
+      child.overlayRole === 'modal' ||
+      child.overlayRole === 'sheet' ||
+      child.overlayRole === 'alert';
+    if (isTrap && (child.presentationTransform?.opacity ?? 1) > 0.01) {
+      const cVis = getVisualRect(child);
+      const insideTrap =
+        x >= cVis.x &&
+        x <= cVis.x + cVis.width &&
+        y >= cVis.y &&
+        y <= cVis.y + cVis.height;
+      if (insideTrap) {
+        return null;
+      }
+    }
   }
 
   if (!inside) return null;
@@ -880,6 +989,7 @@ export function buildAccessibilityTree(node: LayoutNode | null): AccessibilityNo
     role: node.accessibilityRole ?? inferRole(node.type),
     label: node.accessibilityLabel ?? node.text ?? node.placeholder ?? null,
     value: node.type === 'TextInput' ? (node.text ?? '') : undefined,
+    ...(node.focused ? { focused: true } : {}),
     bounds: {
       x: Math.round(vis.x),
       y: Math.round(vis.y),

@@ -1,0 +1,961 @@
+/**
+ * @openpeach/react-native — React Fiber Reconciler -> OpenPeach Scene IR
+ *
+ * Implements a complete `react-reconciler` mutation-mode HostConfig that
+ * creates, appends, inserts, updates, reorders, and removes OpenPeach
+ * `SceneNode` instances directly compatible with `@openpeach/core`.
+ */
+
+import { createContext, isValidElement, type ReactNode } from 'react';
+import ReactReconciler from 'react-reconciler';
+import {
+  ConcurrentRoot,
+  DefaultEventPriority,
+  DiscreteEventPriority,
+  NoEventPriority,
+} from 'react-reconciler/constants';
+import {
+  Animated,
+  StyleSheet,
+  type SceneNode,
+  type SceneStyle,
+  type StyleProp,
+} from './index.ts';
+
+// ============================================================================
+// Types
+// ============================================================================
+
+export type OpenPeachHostType = string;
+
+export type OpenPeachHostProps = Record<string, any>;
+
+export interface OpenPeachHostContext {
+  inText: boolean;
+}
+
+export interface OpenPeachErrorRecord {
+  kind: 'uncaught' | 'caught' | 'recoverable';
+  error: unknown;
+  componentStack?: string | null;
+}
+
+export interface OpenPeachContainer {
+  children: SceneNode[];
+  unmounted: boolean;
+  commitVersion: number;
+  errors: OpenPeachErrorRecord[];
+  onCommit?: (scene: SceneNode | null, container: OpenPeachContainer) => void;
+}
+
+export interface CreateOpenPeachRootOptions {
+  /** Called synchronously after every React commit while the root is mounted. */
+  onCommit?: (scene: SceneNode | null, container: OpenPeachContainer) => void;
+  /** Enable React StrictMode on the Fiber root (default: false). */
+  strictMode?: boolean;
+  /** Identifier prefix for React `useId()` (default: 'op'). */
+  identifierPrefix?: string;
+  /** Custom uncaught error handler. */
+  onUncaughtError?: (error: unknown, errorInfo: { componentStack?: string | null }) => void;
+  /** Custom ErrorBoundary caught error handler. */
+  onCaughtError?: (
+    error: unknown,
+    errorInfo: { componentStack?: string | null; errorBoundary?: unknown }
+  ) => void;
+  /** Custom recoverable error handler. */
+  onRecoverableError?: (error: unknown, errorInfo: { componentStack?: string | null }) => void;
+}
+
+export interface OpenPeachRoot {
+  /** Render a React element tree into the OpenPeach Scene IR container synchronously. */
+  render(element: ReactNode): SceneNode | null;
+  /** Unmount the React tree, flush all useEffect cleanups, and detach the container. */
+  unmount(): void;
+  /** Return the current root SceneNode (or a synthetic View wrapper for multi-root children, or null). */
+  getSceneTree(): SceneNode | null;
+  /** Return a shallow copy of top-level SceneNode children in the container. */
+  getChildren(): SceneNode[];
+  /** Return true if this root has been unmounted. */
+  isUnmounted(): boolean;
+  /** Return recorded React errors for diagnostics. */
+  getErrors(): readonly OpenPeachErrorRecord[];
+  /** Execute a state update callback and synchronously flush renders + passive effects. */
+  flushSync<R>(fn: () => R): R;
+  /** Underlying container state. */
+  readonly container: OpenPeachContainer;
+}
+
+// ============================================================================
+// Internal WeakMaps & Helpers
+// ============================================================================
+
+const ROOT_HOST_CONTEXT: OpenPeachHostContext = Object.freeze({ inText: false });
+const TEXT_HOST_CONTEXT: OpenPeachHostContext = Object.freeze({ inText: true });
+
+const parentMap = new WeakMap<SceneNode, SceneNode>();
+const explicitA11yLabelMap = new WeakMap<SceneNode, boolean>();
+const hiddenOpacityMap = new WeakMap<SceneNode, number | undefined>();
+
+let currentUpdatePriority: number = NoEventPriority;
+let forceSyncPriority = false;
+
+function normalizeSceneType(type: string): SceneNode['type'] {
+  switch (type) {
+    case 'View':
+    case 'SafeAreaView':
+    case 'StatusBar':
+      return 'View';
+    case 'Text':
+    case 'span':
+    case 'p':
+      return 'Text';
+    case 'Button':
+    case 'TouchableOpacity':
+    case 'Pressable':
+      return 'Button';
+    case 'TextInput':
+      return 'TextInput';
+    case 'ScrollView':
+      return 'ScrollView';
+    case 'Image':
+      return 'Image';
+    default:
+      return 'View';
+  }
+}
+
+function resolveStyleProp(style?: StyleProp<SceneStyle>): SceneStyle {
+  const flat = StyleSheet.flatten(style);
+  const resolved: SceneStyle = {};
+  for (const [k, v] of Object.entries(flat)) {
+    resolved[k] = v instanceof Animated.Value ? v.getValue() : v;
+  }
+  return resolved;
+}
+
+function collectTextContent(node: SceneNode): string {
+  if (node.children.length === 0) {
+    return node.text ?? '';
+  }
+  let out = '';
+  for (const child of node.children) {
+    out += collectTextContent(child);
+  }
+  return out;
+}
+
+function syncTextAncestors(node: SceneNode | undefined): void {
+  let current = node;
+  while (current && current.type === 'Text') {
+    const combined = collectTextContent(current);
+    current.text = combined;
+    if (!explicitA11yLabelMap.get(current)) {
+      current.accessibilityLabel = combined;
+    }
+    current = parentMap.get(current);
+  }
+}
+
+function appendChildToList(list: SceneNode[], child: SceneNode): void {
+  const existingIdx = list.indexOf(child);
+  if (existingIdx !== -1) {
+    list.splice(existingIdx, 1);
+  }
+  list.push(child);
+}
+
+function insertChildBeforeInList(
+  list: SceneNode[],
+  child: SceneNode,
+  beforeChild: SceneNode
+): void {
+  const existingIdx = list.indexOf(child);
+  if (existingIdx !== -1) {
+    list.splice(existingIdx, 1);
+  }
+  const beforeIdx = list.indexOf(beforeChild);
+  if (beforeIdx !== -1) {
+    list.splice(beforeIdx, 0, child);
+  } else {
+    list.push(child);
+  }
+}
+
+function removeChildFromList(list: SceneNode[], child: SceneNode): void {
+  const idx = list.indexOf(child);
+  if (idx !== -1) {
+    list.splice(idx, 1);
+  }
+}
+
+function extractFiberKey(internalHandle: any): string | undefined {
+  if (internalHandle && typeof internalHandle.key === 'string') {
+    return internalHandle.key;
+  }
+  return undefined;
+}
+
+function isDirectTextChild(type: string, props: OpenPeachHostProps): boolean {
+  if (normalizeSceneType(type) !== 'Text') {
+    return false;
+  }
+  const ch = props?.children;
+  return typeof ch === 'string' || typeof ch === 'number';
+}
+
+function applyPropsToSceneNode(
+  node: SceneNode,
+  rawType: string,
+  props: OpenPeachHostProps,
+  fiberKey?: string
+): void {
+  const sceneType = normalizeSceneType(rawType);
+  node.type = sceneType;
+
+  // Key: prefer explicit fiber key if present, else props.key
+  if (fiberKey !== undefined) {
+    node.key = fiberKey;
+  } else if (props.key !== undefined) {
+    node.key = String(props.key);
+  } else {
+    node.key = undefined;
+  }
+
+  node.testID = props.testID;
+  node.disabled = props.disabled;
+  node.placeholder = props.placeholder;
+  node.scrollOffset = sceneType === 'ScrollView' ? (props.scrollOffset ?? 0) : props.scrollOffset;
+  node.svgPath = props.svgPath;
+
+  // Image source & contentMode normalization
+  if (sceneType === 'Image') {
+    const source = props.source;
+    node.imagePath =
+      props.imagePath ??
+      (typeof source === 'string'
+        ? source
+        : source && typeof source === 'object' && typeof source.uri === 'string'
+          ? source.uri
+          : undefined);
+    node.imageBase64 = props.imageBase64;
+    node.imageBytes = props.imageBytes;
+    const rawMode = props.contentMode ?? props.contentFit ?? props.resizeMode ?? 'cover';
+    node.contentMode =
+      rawMode === 'contain' || rawMode === 'scale-down'
+        ? 'contain'
+        : rawMode === 'stretch' || rawMode === 'fill'
+          ? 'fill'
+          : 'cover';
+  } else {
+    node.contentMode = props.contentMode ?? props.resizeMode;
+    node.imagePath = props.imagePath;
+    node.imageBase64 = props.imageBase64;
+    node.imageBytes = props.imageBytes;
+  }
+
+  // Event handlers (respect disabled for interactive press handlers)
+  const isDisabled = Boolean(props.disabled);
+  node.onPress = isDisabled ? undefined : props.onPress;
+  node.onPressIn = isDisabled ? undefined : props.onPressIn;
+  node.onPressOut = isDisabled ? undefined : props.onPressOut;
+  node.onLongPress = isDisabled ? undefined : props.onLongPress;
+  node.onPanStart = isDisabled ? undefined : props.onPanStart;
+  node.onPanMove = isDisabled ? undefined : props.onPanMove;
+  node.onPanEnd = isDisabled ? undefined : props.onPanEnd;
+  node.onSwipe = isDisabled ? undefined : props.onSwipe;
+  node.onChangeText = props.onChangeText;
+  node.onScroll = props.onScroll;
+
+  // Resolve styles with type-specific defaults matching packages/react-native/src/index.ts
+  const rawStyleProp =
+    typeof props.style === 'function'
+      ? props.style({ pressed: Boolean(props.pressed) && !isDisabled })
+      : props.style;
+  const resolvedStyle = resolveStyleProp(rawStyleProp);
+
+  if (rawType === 'SafeAreaView') {
+    node.style = {
+      flex: 1,
+      flexDirection: 'column',
+      ...resolvedStyle,
+    };
+  } else if (sceneType === 'View') {
+    node.style = {
+      flexDirection: 'column',
+      ...resolvedStyle,
+    };
+  } else if (sceneType === 'Text') {
+    node.style = {
+      fontSize: 14,
+      color: '#000000',
+      ...resolvedStyle,
+    };
+  } else if (sceneType === 'ScrollView') {
+    node.style = {
+      flex: 1,
+      overflow: 'hidden',
+      flexDirection: props.horizontal ? 'row' : 'column',
+      ...(props.backgroundColor ? { backgroundColor: props.backgroundColor } : {}),
+      ...resolvedStyle,
+      ...resolveStyleProp(props.contentContainerStyle),
+    };
+  } else if (rawType === 'TouchableOpacity') {
+    const activeOpacity = props.activeOpacity ?? 0.2;
+    const computedOpacity = isDisabled
+      ? 0.4
+      : props.pressed
+        ? activeOpacity
+        : (resolvedStyle.opacity ?? 1);
+    node.style = {
+      ...resolvedStyle,
+      opacity: computedOpacity,
+    };
+  } else if (sceneType === 'TextInput') {
+    const rawVal = props.value ?? props.defaultValue ?? props.text ?? '';
+    const valueStr = rawVal === '' ? '' : String(rawVal);
+    const showingPlaceholder = valueStr.length === 0 && Boolean(props.placeholder);
+    const baseDefaults: SceneStyle =
+      props.placeholderTextColor || resolvedStyle.backgroundColor || resolvedStyle.borderWidth === 0
+        ? {
+            backgroundColor: 'transparent',
+            fontSize: 15,
+            color: showingPlaceholder ? (props.placeholderTextColor ?? '#8E8E93') : '#1C1C1E',
+          }
+        : {
+            paddingVertical: 10,
+            paddingHorizontal: 12,
+            borderRadius: 10,
+            backgroundColor: '#F2F2F7',
+            borderColor: '#D1D1D6',
+            borderWidth: 1,
+            fontSize: 15,
+            color: '#1C1C1E',
+          };
+    node.style = {
+      ...baseDefaults,
+      ...resolvedStyle,
+      ...(showingPlaceholder && props.placeholderTextColor
+        ? { color: props.placeholderTextColor }
+        : {}),
+    };
+  } else {
+    node.style = resolvedStyle;
+  }
+
+  // Text content & accessibility defaults
+  explicitA11yLabelMap.set(node, props.accessibilityLabel !== undefined);
+
+  if (sceneType === 'Text') {
+    node.accessibilityRole = props.accessibilityRole ?? 'text';
+    if (isDirectTextChild(rawType, props)) {
+      const textVal = String(props.children);
+      node.text = textVal;
+      node.accessibilityLabel = props.accessibilityLabel ?? textVal;
+    } else if (typeof props.text === 'string') {
+      node.text = props.text;
+      node.accessibilityLabel = props.accessibilityLabel ?? props.text;
+    } else if (node.children.length > 0) {
+      const combined = collectTextContent(node);
+      node.text = combined;
+      node.accessibilityLabel = props.accessibilityLabel ?? combined;
+    } else {
+      node.text = '';
+      node.accessibilityLabel = props.accessibilityLabel ?? '';
+    }
+  } else if (sceneType === 'Button') {
+    node.accessibilityRole = props.accessibilityRole ?? 'button';
+    node.accessibilityLabel = props.accessibilityLabel;
+    node.text = props.text ?? props.title;
+  } else if (sceneType === 'TextInput') {
+    const rawVal = props.value ?? props.defaultValue ?? props.text ?? '';
+    const valueStr = rawVal === '' ? '' : String(rawVal);
+    node.text = valueStr;
+    node.placeholder = props.placeholder ?? '';
+    node.accessibilityRole = props.accessibilityRole ?? 'textbox';
+    node.accessibilityLabel = props.accessibilityLabel ?? props.placeholder ?? valueStr;
+  } else if (sceneType === 'ScrollView') {
+    node.accessibilityRole = props.accessibilityRole ?? 'scrollview';
+    node.accessibilityLabel = props.accessibilityLabel;
+    node.text = props.text;
+  } else if (sceneType === 'Image') {
+    node.accessibilityRole = props.accessibilityRole ?? 'image';
+    node.accessibilityLabel = props.accessibilityLabel;
+    node.text = props.text;
+  } else {
+    node.accessibilityRole = props.accessibilityRole;
+    node.accessibilityLabel = props.accessibilityLabel;
+    node.text = props.text;
+  }
+}
+
+export function resolveContainerSceneTree(
+  container: OpenPeachContainer
+): SceneNode | null {
+  if (container.unmounted || container.children.length === 0) {
+    return null;
+  }
+  if (container.children.length === 1) {
+    return container.children[0];
+  }
+  return {
+    type: 'View',
+    style: { flexDirection: 'column' },
+    children: [...container.children],
+  };
+}
+
+// ============================================================================
+// React Reconciler HostConfig (Mutation Mode — React 19 / reconciler 0.34)
+// ============================================================================
+
+const HostTransitionContext = createContext<null>(null);
+
+const hostConfig: ReactReconciler.HostConfig<
+  OpenPeachHostType,
+  OpenPeachHostProps,
+  OpenPeachContainer,
+  SceneNode,
+  SceneNode,
+  SceneNode,
+  SceneNode,
+  never,
+  never,
+  SceneNode,
+  OpenPeachHostContext,
+  never,
+  ReturnType<typeof setTimeout>,
+  number,
+  null,
+  null,
+  null,
+  never,
+  never,
+  never
+> = {
+  // Modes
+  supportsMutation: true,
+  supportsPersistence: false,
+  supportsHydration: false,
+  supportsMicrotasks: true,
+  isPrimaryRenderer: true,
+  warnsIfNotActing: false,
+
+  // Renderer metadata
+  rendererVersion: '0.1.0',
+  rendererPackageName: '@openpeach/react-native',
+  extraDevToolsConfig: null,
+
+  bindToConsole(methodName: string, args: any[], _badgeName: string) {
+    const fn = (console as unknown as Record<string, (...a: any[]) => void>)[methodName];
+    return () => {
+      if (typeof fn === 'function') {
+        fn.apply(console, args);
+      }
+    };
+  },
+
+  // Scheduling & timeouts
+  scheduleTimeout: setTimeout,
+  cancelTimeout: clearTimeout,
+  noTimeout: -1,
+  scheduleMicrotask: queueMicrotask,
+
+  // Priorities & transitions (React 19)
+  NotPendingTransition: null,
+  HostTransitionContext,
+  setCurrentUpdatePriority(newPriority: number) {
+    currentUpdatePriority = newPriority;
+  },
+  getCurrentUpdatePriority() {
+    if (forceSyncPriority) {
+      return DiscreteEventPriority;
+    }
+    return currentUpdatePriority;
+  },
+  resolveUpdatePriority() {
+    if (forceSyncPriority) {
+      return DiscreteEventPriority;
+    }
+    if (currentUpdatePriority !== NoEventPriority) {
+      return currentUpdatePriority;
+    }
+    return DefaultEventPriority;
+  },
+  resetFormInstance() {},
+  requestPostPaintCallback(callback: (time: number) => void) {
+    queueMicrotask(() => callback(performance.now()));
+  },
+  shouldAttemptEagerTransition() {
+    return false;
+  },
+  trackSchedulerEvent() {},
+  resolveEventType() {
+    return null;
+  },
+  resolveEventTimeStamp() {
+    return -1.1;
+  },
+
+  // Suspense commit hooks
+  maySuspendCommit() {
+    return false;
+  },
+  maySuspendCommitOnUpdate() {
+    return false;
+  },
+  maySuspendCommitInSyncRender() {
+    return false;
+  },
+  preloadInstance() {
+    return true;
+  },
+  startSuspendingCommit() {
+    return null;
+  },
+  suspendInstance() {},
+  suspendOnActiveViewTransition() {},
+  waitForCommitToBeReady() {
+    return null;
+  },
+  getSuspendedCommitReason() {
+    return null;
+  },
+
+  // Host Context
+  getRootHostContext() {
+    return ROOT_HOST_CONTEXT;
+  },
+  getChildHostContext(parentHostContext, type) {
+    if (normalizeSceneType(type) === 'Text') {
+      return TEXT_HOST_CONTEXT;
+    }
+    return parentHostContext;
+  },
+  getPublicInstance(instance) {
+    return instance;
+  },
+
+  // Commit lifecycle
+  prepareForCommit() {
+    return null;
+  },
+  resetAfterCommit(container) {
+    container.commitVersion += 1;
+    if (!container.unmounted && container.onCommit) {
+      container.onCommit(resolveContainerSceneTree(container), container);
+    }
+  },
+  preparePortalMount() {},
+
+  // Instance creation
+  createInstance(type, props, _rootContainer, _hostContext, internalHandle) {
+    const node: SceneNode = {
+      type: normalizeSceneType(type),
+      style: {},
+      children: [],
+    };
+    applyPropsToSceneNode(node, type, props, extractFiberKey(internalHandle));
+    return node;
+  },
+
+  createTextInstance(text) {
+    const node: SceneNode = {
+      type: 'Text',
+      text,
+      accessibilityRole: 'text',
+      accessibilityLabel: text,
+      style: {
+        fontSize: 14,
+        color: '#000000',
+      },
+      children: [],
+    };
+    explicitA11yLabelMap.set(node, false);
+    return node;
+  },
+
+  shouldSetTextContent(type, props) {
+    return isDirectTextChild(type, props);
+  },
+
+  appendInitialChild(parentInstance, child) {
+    appendChildToList(parentInstance.children, child);
+    parentMap.set(child, parentInstance);
+    if (parentInstance.type === 'Text') {
+      syncTextAncestors(parentInstance);
+    }
+  },
+
+  finalizeInitialChildren() {
+    return false;
+  },
+
+  // Mutation methods
+  appendChild(parentInstance, child) {
+    appendChildToList(parentInstance.children, child);
+    parentMap.set(child, parentInstance);
+    if (parentInstance.type === 'Text') {
+      syncTextAncestors(parentInstance);
+    }
+  },
+
+  appendChildToContainer(container, child) {
+    if (container.unmounted) return;
+    appendChildToList(container.children, child);
+    parentMap.delete(child);
+  },
+
+  insertBefore(parentInstance, child, beforeChild) {
+    insertChildBeforeInList(parentInstance.children, child, beforeChild);
+    parentMap.set(child, parentInstance);
+    if (parentInstance.type === 'Text') {
+      syncTextAncestors(parentInstance);
+    }
+  },
+
+  insertInContainerBefore(container, child, beforeChild) {
+    if (container.unmounted) return;
+    insertChildBeforeInList(container.children, child, beforeChild);
+    parentMap.delete(child);
+  },
+
+  removeChild(parentInstance, child) {
+    removeChildFromList(parentInstance.children, child);
+    parentMap.delete(child);
+    if (parentInstance.type === 'Text') {
+      syncTextAncestors(parentInstance);
+    }
+  },
+
+  removeChildFromContainer(container, child) {
+    if (container.unmounted) return;
+    removeChildFromList(container.children, child);
+    parentMap.delete(child);
+  },
+
+  resetTextContent(instance) {
+    instance.text = '';
+    if (!explicitA11yLabelMap.get(instance)) {
+      instance.accessibilityLabel = '';
+    }
+    syncTextAncestors(parentMap.get(instance));
+  },
+
+  commitTextUpdate(textInstance, _oldText, newText) {
+    textInstance.text = newText;
+    if (!explicitA11yLabelMap.get(textInstance)) {
+      textInstance.accessibilityLabel = newText;
+    }
+    syncTextAncestors(parentMap.get(textInstance));
+  },
+
+  commitUpdate(instance, type, _prevProps, nextProps, internalHandle) {
+    applyPropsToSceneNode(instance, type, nextProps, extractFiberKey(internalHandle));
+    if (instance.type === 'Text') {
+      syncTextAncestors(parentMap.get(instance));
+    }
+  },
+
+  commitMount() {},
+
+  hideInstance(instance) {
+    if (!hiddenOpacityMap.has(instance)) {
+      hiddenOpacityMap.set(instance, instance.style.opacity);
+    }
+    instance.style = { ...instance.style, opacity: 0 };
+  },
+
+  hideTextInstance(textInstance) {
+    if (!hiddenOpacityMap.has(textInstance)) {
+      hiddenOpacityMap.set(textInstance, textInstance.style.opacity);
+    }
+    textInstance.text = '';
+    textInstance.style = { ...textInstance.style, opacity: 0 };
+    syncTextAncestors(parentMap.get(textInstance));
+  },
+
+  unhideInstance(instance, props) {
+    const prevOpacity = hiddenOpacityMap.get(instance);
+    hiddenOpacityMap.delete(instance);
+    const nextStyle = { ...instance.style };
+    if (props?.style && typeof props.style === 'object' && 'opacity' in props.style) {
+      nextStyle.opacity = props.style.opacity;
+    } else if (prevOpacity !== undefined) {
+      nextStyle.opacity = prevOpacity;
+    } else {
+      delete nextStyle.opacity;
+    }
+    instance.style = nextStyle;
+  },
+
+  unhideTextInstance(textInstance, text) {
+    const prevOpacity = hiddenOpacityMap.get(textInstance);
+    hiddenOpacityMap.delete(textInstance);
+    textInstance.text = text;
+    if (!explicitA11yLabelMap.get(textInstance)) {
+      textInstance.accessibilityLabel = text;
+    }
+    const nextStyle = { ...textInstance.style };
+    if (prevOpacity !== undefined) {
+      nextStyle.opacity = prevOpacity;
+    } else {
+      delete nextStyle.opacity;
+    }
+    textInstance.style = nextStyle;
+    syncTextAncestors(parentMap.get(textInstance));
+  },
+
+  clearContainer(container) {
+    if (container.unmounted) return;
+    for (const child of container.children) {
+      parentMap.delete(child);
+    }
+    container.children.length = 0;
+  },
+
+  // Scope & deletion hooks
+  getInstanceFromNode() {
+    return null;
+  },
+  beforeActiveInstanceBlur() {},
+  afterActiveInstanceBlur() {},
+  prepareScopeUpdate() {},
+  getInstanceFromScope() {
+    return null;
+  },
+  detachDeletedInstance(node) {
+    parentMap.delete(node);
+    hiddenOpacityMap.delete(node);
+    explicitA11yLabelMap.delete(node);
+  },
+};
+
+export const openPeachReconciler = ReactReconciler(hostConfig);
+
+// ============================================================================
+// Public Root, Synchronous Flush, and One-Shot Render APIs
+// ============================================================================
+
+/**
+ * Deterministically flush synchronous React state updates AND passive effects
+ * (`useEffect` mounts, updates, and cleanups).
+ */
+export function flushSync<R>(fn?: () => R): R {
+  const prevPriority = currentUpdatePriority;
+  const prevForceSync = forceSyncPriority;
+  currentUpdatePriority = DiscreteEventPriority;
+  forceSyncPriority = true;
+  try {
+    const result = fn
+      ? openPeachReconciler.flushSyncFromReconciler(fn)
+      : (openPeachReconciler.flushSyncFromReconciler() as unknown as R);
+    openPeachReconciler.flushSyncWork();
+    // Drain any passive effects and any state updates they schedule synchronously
+    let guard = 0;
+    while (guard < 50) {
+      const didFlush = openPeachReconciler.flushSyncFromReconciler(() =>
+        openPeachReconciler.flushPassiveEffects()
+      );
+      openPeachReconciler.flushSyncWork();
+      if (!didFlush) break;
+      guard += 1;
+    }
+    return result;
+  } finally {
+    forceSyncPriority = prevForceSync;
+    currentUpdatePriority = prevPriority;
+  }
+}
+
+function describeInvalidRootElement(element: unknown): string {
+  if (typeof element === 'function') {
+    return `function ${element.name || '(anonymous)'} — wrap with React.createElement(...)`;
+  }
+  if (typeof element === 'symbol') {
+    return `symbol ${String(element)}`;
+  }
+  if (typeof element === 'object' && element !== null) {
+    const keys = Object.keys(element as Record<string, unknown>).slice(0, 6).join(', ');
+    return `plain object {${keys}}`;
+  }
+  return typeof element;
+}
+
+function validateRootElement(element: unknown): void {
+  if (
+    element === null ||
+    element === undefined ||
+    typeof element === 'boolean' ||
+    typeof element === 'string' ||
+    typeof element === 'number' ||
+    typeof element === 'bigint'
+  ) {
+    return;
+  }
+  if (isValidElement(element)) {
+    return;
+  }
+  if (Array.isArray(element)) {
+    for (const item of element) {
+      validateRootElement(item);
+    }
+    return;
+  }
+  throw new TypeError(
+    `OpenPeach renderRoot: invalid root element (${describeInvalidRootElement(element)}). Expected a React element, string, number, boolean, null, or array of React nodes.`
+  );
+}
+
+/**
+ * Create a lifecycle-managed OpenPeach React Fiber root that commits directly
+ * into OpenPeach Scene IR (`SceneNode`).
+ */
+export function createOpenPeachRoot(
+  options: CreateOpenPeachRootOptions = {}
+): OpenPeachRoot {
+  const container: OpenPeachContainer = {
+    children: [],
+    unmounted: false,
+    commitVersion: 0,
+    errors: [],
+    onCommit: options.onCommit,
+  };
+
+  const onUncaughtError = (
+    error: unknown,
+    errorInfo: { componentStack?: string | null }
+  ) => {
+    container.errors.push({
+      kind: 'uncaught',
+      error,
+      componentStack: errorInfo?.componentStack,
+    });
+    if (options.onUncaughtError) {
+      options.onUncaughtError(error, errorInfo);
+    }
+  };
+
+  const onCaughtError = (
+    error: unknown,
+    errorInfo: { componentStack?: string | null; errorBoundary?: unknown }
+  ) => {
+    container.errors.push({
+      kind: 'caught',
+      error,
+      componentStack: errorInfo?.componentStack,
+    });
+    if (options.onCaughtError) {
+      options.onCaughtError(error, errorInfo);
+    }
+  };
+
+  const onRecoverableError = (
+    error: unknown,
+    errorInfo: { componentStack?: string | null }
+  ) => {
+    container.errors.push({
+      kind: 'recoverable',
+      error,
+      componentStack: errorInfo?.componentStack,
+    });
+    if (options.onRecoverableError) {
+      options.onRecoverableError(error, errorInfo);
+    }
+  };
+
+  const fiberRoot = openPeachReconciler.createContainer(
+    container,
+    ConcurrentRoot,
+    null,
+    Boolean(options.strictMode),
+    null,
+    options.identifierPrefix ?? 'op',
+    onUncaughtError,
+    onCaughtError,
+    onRecoverableError,
+    () => {},
+    null
+  );
+
+  const root: OpenPeachRoot = {
+    container,
+
+    render(element: ReactNode): SceneNode | null {
+      if (container.unmounted) {
+        throw new Error('Cannot render into an unmounted OpenPeach root');
+      }
+      validateRootElement(element);
+      flushSync(() => {
+        openPeachReconciler.updateContainerSync(element, fiberRoot, null, null);
+      });
+      return resolveContainerSceneTree(container);
+    },
+
+    unmount(): void {
+      if (container.unmounted) {
+        return;
+      }
+      // Suppress onCommit notifications during/after teardown while letting
+      // React cleanly unmount fibers and execute all useEffect cleanups.
+      const savedOnCommit = container.onCommit;
+      container.onCommit = undefined;
+      try {
+        flushSync(() => {
+          openPeachReconciler.updateContainerSync(null, fiberRoot, null, null);
+        });
+      } finally {
+        container.unmounted = true;
+        container.children.length = 0;
+        container.onCommit = savedOnCommit;
+      }
+    },
+
+    getSceneTree(): SceneNode | null {
+      return resolveContainerSceneTree(container);
+    },
+
+    getChildren(): SceneNode[] {
+      return [...container.children];
+    },
+
+    isUnmounted(): boolean {
+      return container.unmounted;
+    },
+
+    getErrors(): readonly OpenPeachErrorRecord[] {
+      return container.errors;
+    },
+
+    flushSync<R>(fn: () => R): R {
+      return flushSync(fn);
+    },
+  };
+
+  return root;
+}
+
+/**
+ * Mounts a React element into a new lifecycle-managed OpenPeach Fiber root,
+ * flushing initial render + passive effects synchronously, and returns the root.
+ */
+export function renderRoot(
+  element: ReactNode,
+  options?: CreateOpenPeachRootOptions
+): OpenPeachRoot {
+  validateRootElement(element);
+  const root = createOpenPeachRoot(options);
+  root.render(element);
+  return root;
+}
+
+/**
+ * Convenience one-shot helper: renders a React element synchronously into an
+ * OpenPeach Scene IR `SceneNode` tree and returns the resulting tree.
+ */
+export function renderToSceneTree(
+  element: ReactNode,
+  options?: CreateOpenPeachRootOptions
+): SceneNode | null {
+  const root = createOpenPeachRoot(options);
+  return root.render(element);
+}

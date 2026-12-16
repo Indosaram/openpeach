@@ -57,6 +57,13 @@ export interface SkiaRenderOptions {
   imageCache?: Map<string, Uint8Array>;
 }
 
+export interface SkiaPaintTelemetry {
+  paintedNodes: number;
+  culledNodes: number;
+  virtualizedTotalItems: number;
+  virtualizedRenderedItems: number;
+}
+
 export interface SkiaRenderResult {
   width: number;
   height: number;
@@ -65,6 +72,7 @@ export interface SkiaRenderResult {
   png: Uint8Array;
   backend: 'Skia-CanvasKit-Wasm';
   fontLoaded: boolean;
+  telemetry: SkiaPaintTelemetry;
 }
 
 interface FontRegistration {
@@ -350,6 +358,9 @@ function buildSkiaParagraph(
 // 3. Real Skia Text Shaping & Measurement
 // ---------------------------------------------------------------------------
 
+const SKIA_TEXT_MEASURE_CACHE = new Map<string, SkiaTextMetrics>();
+const SKIA_TEXT_MEASURE_CACHE_MAX = 2048;
+
 function measureTextSyncWithSkia(
   ck: CanvasKit,
   provider: TypefaceFontProvider,
@@ -372,6 +383,11 @@ function measureTextSyncWithSkia(
 
   const content = String(text);
   const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
+  const cacheKey = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${layoutWidth}|${content}`;
+  const cached = SKIA_TEXT_MEASURE_CACHE.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
 
   let builder: ParagraphBuilder | null = null;
   let paragraph: Paragraph | null = null;
@@ -412,12 +428,17 @@ function measureTextSyncWithSkia(
           : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
 
-    return {
+    const result: SkiaTextMetrics = {
       width: Math.min(layoutWidth, Math.ceil(measuredWidth + 0.5)),
       height: Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100,
       lines: lines.length > 0 ? lines : [content],
       lineMetrics,
     };
+    if (SKIA_TEXT_MEASURE_CACHE.size >= SKIA_TEXT_MEASURE_CACHE_MAX) {
+      SKIA_TEXT_MEASURE_CACHE.clear();
+    }
+    SKIA_TEXT_MEASURE_CACHE.set(cacheKey, result);
+    return result;
   } finally {
     paragraph?.delete();
     builder?.delete();
@@ -435,6 +456,98 @@ export async function measureTextWithSkia(
   const ck = await getCanvasKit();
   const { fontProvider } = initFontProvider(ck);
   return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth);
+}
+
+function computeCaretXFromParagraph(
+  ck: CanvasKit,
+  provider: TypefaceFontProvider,
+  paragraph: Paragraph,
+  text: string,
+  selectionIndex: number,
+  style: NodeStyle,
+  layoutWidth: number
+): number {
+  if (!text || text.length === 0) return 0;
+  const clamped = Math.max(0, Math.min(text.length, Math.floor(selectionIndex)));
+  if (clamped <= 0) return 0;
+
+  try {
+    const rects = paragraph.getRectsForRange(
+      0,
+      clamped,
+      ck.RectHeightStyle.Max,
+      ck.RectWidthStyle.Tight
+    ) as Array<{ rect?: Float32Array | number[] } | Float32Array | number[]>;
+    if (Array.isArray(rects) && rects.length > 0) {
+      const last = rects[rects.length - 1]!;
+      const box =
+        last && typeof last === 'object' && 'rect' in last && last.rect
+          ? last.rect
+          : (last as Float32Array | number[]);
+      const right = typeof box?.[2] === 'number' ? box[2] : Number.NaN;
+      if (Number.isFinite(right) && right >= 0) {
+        return Math.round(right * 100) / 100;
+      }
+    }
+  } catch {
+    // Fall through to prefix paragraph measurement
+  }
+
+  // Fallback: measure prefix paragraph directly
+  let prefixBuilder: ParagraphBuilder | null = null;
+  let prefixParagraph: Paragraph | null = null;
+  try {
+    const prefix = text.slice(0, clamped);
+    const built = buildSkiaParagraph(ck, provider, prefix, style);
+    prefixBuilder = built.builder;
+    prefixParagraph = built.paragraph;
+    prefixParagraph.layout(layoutWidth);
+    const w = Math.max(prefixParagraph.getLongestLine(), prefixParagraph.getMaxIntrinsicWidth());
+    return Math.round(Math.max(0, w) * 100) / 100;
+  } finally {
+    prefixParagraph?.delete();
+    prefixBuilder?.delete();
+  }
+}
+
+/**
+ * Computes exact caret X offset (in logical px from text origin) at `selectionIndex`
+ * using real Skia glyph shaping and advance metrics.
+ */
+export async function computeCaretXWithSkia(
+  text: string | undefined | null,
+  selectionIndex: number,
+  style: NodeStyle = {},
+  maxWidth = Infinity
+): Promise<number> {
+  const content = typeof text === 'string' ? text : '';
+  if (content.length === 0 || !Number.isFinite(selectionIndex) || selectionIndex <= 0) {
+    return 0;
+  }
+  const ck = await getCanvasKit();
+  const { fontProvider } = initFontProvider(ck);
+  const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
+
+  let builder: ParagraphBuilder | null = null;
+  let paragraph: Paragraph | null = null;
+  try {
+    const built = buildSkiaParagraph(ck, fontProvider, content, style);
+    builder = built.builder;
+    paragraph = built.paragraph;
+    paragraph.layout(layoutWidth);
+    return computeCaretXFromParagraph(
+      ck,
+      fontProvider,
+      paragraph,
+      content,
+      selectionIndex,
+      style,
+      layoutWidth
+    );
+  } finally {
+    paragraph?.delete();
+    builder?.delete();
+  }
 }
 
 /**
@@ -925,15 +1038,35 @@ function drawNodeText(
     (typeof node.text === 'string' && node.text.length > 0 && (!node.children || node.children.length === 0));
   if (!isTextNode) return;
 
-  const isPlaceholder =
-    node.type === 'TextInput' && (!node.text || node.text.length === 0);
+  const rawText = typeof node.text === 'string' ? node.text : '';
+  const composing =
+    node.type === 'TextInput' && typeof node.composingText === 'string' ? node.composingText : '';
+  const rawSelStart =
+    typeof node.selectionStart === 'number' && Number.isFinite(node.selectionStart)
+      ? Math.max(0, Math.min(rawText.length, Math.floor(node.selectionStart)))
+      : rawText.length;
+  const rawSelEnd =
+    typeof node.selectionEnd === 'number' && Number.isFinite(node.selectionEnd)
+      ? Math.max(0, Math.min(rawText.length, Math.floor(node.selectionEnd)))
+      : rawSelStart;
+  const selStart = Math.min(rawSelStart, rawSelEnd);
+  const selEnd = Math.max(rawSelStart, rawSelEnd);
+
+  const effectiveText =
+    composing.length > 0
+      ? rawText.slice(0, selStart) + composing + rawText.slice(selEnd)
+      : rawText;
+
+  const isPlaceholder = node.type === 'TextInput' && effectiveText.length === 0;
   const display =
-    node.text && node.text.length > 0
-      ? node.text
+    effectiveText.length > 0
+      ? effectiveText
       : isPlaceholder
         ? (node.placeholder ?? '')
         : '';
-  if (!display) return;
+
+  const isFocusedInput = node.type === 'TextInput' && Boolean(node.focused);
+  if (!display && !isFocusedInput) return;
 
   const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
   const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
@@ -941,31 +1074,161 @@ function drawNodeText(
   const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
   const innerW = Math.max(1, w - padLeft - padRight);
   const innerH = Math.max(1, h - padTop - padBottom);
+  const fontSize = style.fontSize ?? 16;
 
   let builder: ParagraphBuilder | null = null;
   let paragraph: Paragraph | null = null;
+  let selPaint: Paint | null = null;
+  let caretPaint: Paint | null = null;
   try {
-    const built = buildSkiaParagraph(
-      ck,
-      provider,
-      display,
-      style,
-      isPlaceholder ? '#8E8E93' : style.color ?? '#1C1C1E'
-    );
-    builder = built.builder;
-    paragraph = built.paragraph;
-    paragraph.layout(innerW);
-
-    const paraH = paragraph.getHeight();
-    const yOffset =
+    let paraH = Math.round(fontSize * 1.25);
+    let yOffset =
       node.type === 'TextInput'
         ? padTop + Math.max(0, (innerH - paraH) / 2)
         : padTop;
 
-    canvas.drawParagraph(paragraph, padLeft, yOffset);
+    if (display) {
+      const built = buildSkiaParagraph(
+        ck,
+        provider,
+        display,
+        style,
+        isPlaceholder ? '#8E8E93' : style.color ?? '#1C1C1E'
+      );
+      builder = built.builder;
+      paragraph = built.paragraph;
+      paragraph.layout(innerW);
+
+      paraH = paragraph.getHeight() || paraH;
+      yOffset =
+        node.type === 'TextInput'
+          ? padTop + Math.max(0, (innerH - paraH) / 2)
+          : padTop;
+
+      // Draw selection highlight behind text when a non-empty range is selected
+      if (isFocusedInput && !isPlaceholder && selEnd > selStart) {
+        const startX = computeCaretXFromParagraph(
+          ck,
+          provider,
+          paragraph,
+          effectiveText,
+          selStart,
+          style,
+          innerW
+        );
+        const endX = computeCaretXFromParagraph(
+          ck,
+          provider,
+          paragraph,
+          effectiveText,
+          selEnd,
+          style,
+          innerW
+        );
+        if (endX > startX) {
+          selPaint = new ck.Paint();
+          selPaint.setAntiAlias(true);
+          selPaint.setStyle(ck.PaintStyle.Fill);
+          selPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 0.22));
+          canvas.drawRect(
+            ck.LTRBRect(
+              padLeft + startX,
+              yOffset,
+              Math.min(padLeft + innerW, padLeft + endX),
+              yOffset + paraH
+            ),
+            selPaint
+          );
+        }
+      }
+
+      canvas.drawParagraph(paragraph, padLeft, yOffset);
+    }
+
+    // Draw Skia caret for focused TextInput
+    if (isFocusedInput && node.caretVisible !== false) {
+      const caretIndex = composing.length > 0 ? selStart + composing.length : selEnd;
+      const caretOffsetX =
+        !isPlaceholder && paragraph && effectiveText.length > 0
+          ? computeCaretXFromParagraph(
+              ck,
+              provider,
+              paragraph,
+              effectiveText,
+              caretIndex,
+              style,
+              innerW
+            )
+          : 0;
+      const caretW = 2;
+      const caretX = Math.min(padLeft + innerW - caretW, padLeft + caretOffsetX + (caretOffsetX > 0 ? 1 : 0));
+      const caretH = Math.min(innerH, Math.max(fontSize * 1.15, paraH));
+      const caretTop = padTop + Math.max(0, (innerH - caretH) / 2);
+
+      caretPaint = new ck.Paint();
+      caretPaint.setAntiAlias(true);
+      caretPaint.setStyle(ck.PaintStyle.Fill);
+      caretPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 1));
+      canvas.drawRRect(
+        ck.RRectXY(ck.LTRBRect(caretX, caretTop, caretX + caretW, caretTop + caretH), 1, 1),
+        caretPaint
+      );
+    }
   } finally {
+    caretPaint?.delete();
+    selPaint?.delete();
     paragraph?.delete();
     builder?.delete();
+  }
+}
+
+function drawFocusRing(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  radius: number,
+  style: NodeStyle
+): void {
+  const haloPaint = new ck.Paint();
+  const ringPaint = new ck.Paint();
+  try {
+    // Soft outer focus halo
+    haloPaint.setAntiAlias(true);
+    haloPaint.setStyle(ck.PaintStyle.Stroke);
+    haloPaint.setStrokeWidth(4);
+    haloPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 0.24));
+    drawRoundedOrRect(
+      ck,
+      canvas,
+      -1,
+      -1,
+      w + 2,
+      h + 2,
+      radius > 0 ? radius + 1 : 0,
+      haloPaint,
+      style.cornerCurve
+    );
+
+    // Crisp 2px iOS blue focus border
+    ringPaint.setAntiAlias(true);
+    ringPaint.setStyle(ck.PaintStyle.Stroke);
+    ringPaint.setStrokeWidth(2);
+    ringPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 1));
+    drawRoundedOrRect(
+      ck,
+      canvas,
+      1,
+      1,
+      Math.max(0, w - 2),
+      Math.max(0, h - 2),
+      Math.max(0, radius - 1),
+      ringPaint,
+      style.cornerCurve
+    );
+  } finally {
+    ringPaint.delete();
+    haloPaint.delete();
   }
 }
 
@@ -1043,22 +1306,95 @@ function drawHitboxOverlay(
   }
 }
 
+interface ClipBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function intersectBounds(a: ClipBounds, b: ClipBounds): ClipBounds {
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.width, b.x + b.width);
+  const y2 = Math.min(a.y + a.height, b.y + b.height);
+  return {
+    x: x1,
+    y: y1,
+    width: Math.max(0, x2 - x1),
+    height: Math.max(0, y2 - y1),
+  };
+}
+
+function rectsIntersect(a: ClipBounds, b: ClipBounds): boolean {
+  if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return false;
+  return (
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
+
 function paintNode(
   ck: CanvasKit,
   canvas: Canvas,
   provider: TypefaceFontProvider,
   node: LayoutNode,
-  options: SkiaRenderOptions
+  options: SkiaRenderOptions,
+  clipBounds: ClipBounds,
+  telemetry: SkiaPaintTelemetry
 ): void {
   if (!node) return;
   const r = node.presentationRect ?? node.modelRect;
   if (!r) return;
+
+  // Skip invisible virtualization spacer nodes
+  if (node.key === '__virtual_leading_spacer' || node.key === '__virtual_trailing_spacer') {
+    return;
+  }
 
   const tr = node.presentationTransform ?? { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
   const opacity = tr.opacity ?? 1;
   if (opacity <= 0.001) return;
 
   const style = node.style ?? {};
+  const s = tr.scale ?? 1;
+  const cx = r.x + r.width / 2 + (tr.translateX ?? 0);
+  const cy = r.y + r.height / 2 + (tr.translateY ?? 0);
+  const scaledW = r.width * s;
+  const scaledH = r.height * s;
+  const shadowMargin = (style.shadowRadius ?? 0) * 2 + Math.abs(style.shadowOffsetY ?? 0);
+  const nodeBounds: ClipBounds = {
+    x: cx - scaledW / 2 - shadowMargin,
+    y: cy - scaledH / 2 - shadowMargin,
+    width: scaledW + shadowMargin * 2,
+    height: scaledH + shadowMargin * 2,
+  };
+
+  // O(visible) viewport culling: skip painting nodes completely outside the active clip rect
+  const hasChildren = (node.children?.length ?? 0) > 0;
+  const clipsChildren = style.overflow === 'hidden' || style.overflow === 'scroll';
+  const intersectsClip = rectsIntersect(nodeBounds, clipBounds);
+  if (!intersectsClip) {
+    telemetry.culledNodes += 1;
+    if (clipsChildren || !hasChildren) {
+      return;
+    }
+    // Non-clipping container outside viewport: do not paint self, only check children
+    for (const child of node.children ?? []) {
+      paintNode(ck, canvas, provider, child, options, clipBounds, telemetry);
+    }
+    return;
+  }
+
+  if (node.virtualization?.enabled) {
+    telemetry.virtualizedTotalItems += node.virtualization.totalItems;
+    telemetry.virtualizedRenderedItems += node.virtualization.renderedItems;
+  }
+
+  telemetry.paintedNodes += 1;
+
   const radius = style.borderRadius ?? 0;
   const glass = normalizeGlassConfig(node);
 
@@ -1074,9 +1410,6 @@ function paintNode(
 
     canvas.save();
 
-    const cx = r.x + r.width / 2 + (tr.translateX ?? 0);
-    const cy = r.y + r.height / 2 + (tr.translateY ?? 0);
-    const s = tr.scale ?? 1;
     canvas.translate(cx, cy);
     if (s !== 1) {
       canvas.scale(s, s);
@@ -1092,6 +1425,11 @@ function paintNode(
     } else {
       drawFillOrGradient(ck, canvas, r.width, r.height, radius, style);
       drawBorder(ck, canvas, r.width, r.height, radius, style);
+    }
+
+    // 2b. Active focus ring for focused TextInput
+    if (node.type === 'TextInput' && node.focused) {
+      drawFocusRing(ck, canvas, r.width, r.height, radius, style);
     }
 
     // 3. Raster image content (if any)
@@ -1113,26 +1451,41 @@ function paintNode(
 
     const children = node.children ?? [];
     if (children.length > 0) {
+      let paintOrder = children;
+      if (children.length > 1 && children.some((c) => (c.style?.zIndex ?? 0) !== 0)) {
+        paintOrder = children
+          .map((child, idx) => ({ child, idx, z: child.style?.zIndex ?? 0 }))
+          .sort((a, b) => (a.z !== b.z ? a.z - b.z : a.idx - b.idx))
+          .map((entry) => entry.child);
+      }
+
       const shouldClip = style.overflow === 'hidden' || style.overflow === 'scroll';
       if (shouldClip) {
+        const selfClip: ClipBounds = {
+          x: r.x + (tr.translateX ?? 0),
+          y: r.y + (tr.translateY ?? 0),
+          width: r.width,
+          height: r.height,
+        };
+        const childClip = intersectBounds(clipBounds, selfClip);
         canvas.save();
         clipRoundedOrRect(
           ck,
           canvas,
-          r.x + (tr.translateX ?? 0),
-          r.y + (tr.translateY ?? 0),
-          r.width,
-          r.height,
+          selfClip.x,
+          selfClip.y,
+          selfClip.width,
+          selfClip.height,
           radius,
           style.cornerCurve
         );
-        for (const child of children) {
-          paintNode(ck, canvas, provider, child, options);
+        for (const child of paintOrder) {
+          paintNode(ck, canvas, provider, child, options, childClip, telemetry);
         }
         canvas.restore();
       } else {
-        for (const child of children) {
-          paintNode(ck, canvas, provider, child, options);
+        for (const child of paintOrder) {
+          paintNode(ck, canvas, provider, child, options, clipBounds, telemetry);
         }
       }
     }
@@ -1205,9 +1558,17 @@ export async function renderSceneWithSkia(
       : ck.Color4f(0, 0, 0, 0);
     canvas.clear(bg);
 
+    const telemetry: SkiaPaintTelemetry = {
+      paintedNodes: 0,
+      culledNodes: 0,
+      virtualizedTotalItems: 0,
+      virtualizedRenderedItems: 0,
+    };
+    const rootClip: ClipBounds = { x: 0, y: 0, width: logicalWidth, height: logicalHeight };
+
     canvas.save();
     canvas.scale(scale, scale);
-    paintNode(ck, canvas, fontProvider, root, options);
+    paintNode(ck, canvas, fontProvider, root, options, rootClip, telemetry);
     if (options.showDamage && options.damageRects) {
       drawDamageOverlay(ck, canvas, options.damageRects);
     }
@@ -1245,6 +1606,7 @@ export async function renderSceneWithSkia(
       png,
       backend: 'Skia-CanvasKit-Wasm',
       fontLoaded,
+      telemetry,
     };
   } finally {
     snapshot?.delete();

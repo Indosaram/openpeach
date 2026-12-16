@@ -34,7 +34,54 @@ export interface ScrollInputEvent {
   clientId?: string;
 }
 
-export type InputEvent = TapInputEvent | TextInputEvent | ScrollInputEvent;
+export interface KeyInputEvent {
+  type: 'key';
+  key: string;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  timestampMs?: number;
+  clientId?: string;
+}
+
+export interface CompositionUpdateInputEvent {
+  type: 'compositionupdate';
+  value: string;
+  timestampMs?: number;
+  clientId?: string;
+}
+
+export interface CompositionEndInputEvent {
+  type: 'compositionend';
+  value: string;
+  timestampMs?: number;
+  clientId?: string;
+}
+
+export interface SelectionInputEvent {
+  type: 'selection';
+  selectionStart: number;
+  selectionEnd?: number;
+  timestampMs?: number;
+  clientId?: string;
+}
+
+export interface BlurInputEvent {
+  type: 'blur';
+  timestampMs?: number;
+  clientId?: string;
+}
+
+export type InputEvent =
+  | TapInputEvent
+  | TextInputEvent
+  | KeyInputEvent
+  | CompositionUpdateInputEvent
+  | CompositionEndInputEvent
+  | SelectionInputEvent
+  | BlurInputEvent
+  | ScrollInputEvent;
 
 export interface Rect {
   x: number;

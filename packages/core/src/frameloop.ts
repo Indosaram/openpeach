@@ -11,6 +11,19 @@
 
 import { nativeHash, nativeStepSpring, type SpringState } from './ffi.ts';
 import {
+  FocusManager,
+  findNodeByFocusKey,
+  findNodeKeyInTree,
+  isFocusableNode,
+} from './focus-manager.ts';
+import {
+  GestureRecognizer,
+  type LongPressGestureEvent,
+  type PanGestureEvent,
+  type SwipeGestureEvent,
+  type TapGestureEvent,
+} from './gestures.ts';
+import {
   computeDamageRects,
   computeLayout,
   hitTest,
@@ -19,6 +32,11 @@ import {
   type PresentationTransform,
   type SceneNodeInput,
 } from './scene.ts';
+import {
+  stepScrollMomentum,
+  type ScrollMomentumState,
+  type ScrollPhysicsConfig,
+} from './scroll-physics.ts';
 
 export interface DeviceProfile {
   name: string;
@@ -35,16 +53,70 @@ export const DEVICE_PROFILES: Record<string, DeviceProfile> = {
 
 export type InputEvent =
   | { type: 'tap'; x: number; y: number; timestampMs?: number }
+  | { type: 'pointerDown'; x: number; y: number; timestampMs?: number }
+  | { type: 'pointerMove'; x: number; y: number; timestampMs?: number }
+  | { type: 'pointerUp'; x: number; y: number; timestampMs?: number }
+  | { type: 'pointerCancel'; timestampMs?: number }
   | { type: 'text'; testID?: string; value: string; timestampMs?: number }
-  | { type: 'scroll'; testID?: string; x?: number; y?: number; deltaY: number; timestampMs?: number };
+  | {
+      type: 'key';
+      key: string;
+      shiftKey?: boolean;
+      ctrlKey?: boolean;
+      metaKey?: boolean;
+      altKey?: boolean;
+      timestampMs?: number;
+    }
+  | { type: 'compositionupdate'; value: string; timestampMs?: number }
+  | { type: 'compositionend'; value: string; timestampMs?: number }
+  | { type: 'selection'; selectionStart: number; selectionEnd?: number; timestampMs?: number }
+  | { type: 'blur'; timestampMs?: number }
+  | {
+      type: 'scroll';
+      testID?: string;
+      x?: number;
+      y?: number;
+      deltaY: number;
+      velocityY?: number;
+      timestampMs?: number;
+    }
+  | {
+      type: 'scrollEnd';
+      testID?: string;
+      x?: number;
+      y?: number;
+      velocityY: number;
+      timestampMs?: number;
+    };
 
 interface QueuedInputEvent {
-  type: 'tap' | 'text' | 'scroll';
+  type:
+    | 'tap'
+    | 'pointerDown'
+    | 'pointerMove'
+    | 'pointerUp'
+    | 'pointerCancel'
+    | 'text'
+    | 'key'
+    | 'compositionupdate'
+    | 'compositionend'
+    | 'selection'
+    | 'blur'
+    | 'scroll'
+    | 'scrollEnd';
   x?: number;
   y?: number;
   testID?: string;
   value?: string;
+  key?: string;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  selectionStart?: number;
+  selectionEnd?: number;
   deltaY?: number;
+  velocityY?: number;
   timestampMs: number;
 }
 
@@ -79,17 +151,47 @@ export class FrameLoop {
   missedFrames = 0;
   inputQueue: QueuedInputEvent[] = [];
   springs: Map<string, SpringState> = new Map();
+  scrollStates: Map<string, ScrollMomentumState> = new Map();
+  scrollPhysicsConfig: ScrollPhysicsConfig = {};
   scene: LayoutNode | null = null;
   lastDamageRects: DamageRect[] = [];
-  focusedTestId: string | null = null;
+  focusManager: FocusManager = new FocusManager();
+  gestureRecognizer: GestureRecognizer;
+  private activeGesturePath: LayoutNode[] = [];
+
+  get focusedTestId(): string | null {
+    return this.focusManager.focusedTestID;
+  }
+
+  set focusedTestId(value: string | null) {
+    this.focusManager.focusedTestID = value;
+    this.focusManager.focusedNodeKey = value ? `id:${value}` : null;
+  }
 
   constructor({ renderRoot, profile = 'iphone-17-pro', deterministic = true }: FrameLoopOptions) {
     this.renderRoot = renderRoot;
     this.profile = DEVICE_PROFILES[profile] ?? DEVICE_PROFILES['iphone-17-pro']!;
     this.deterministic = deterministic;
+    this.gestureRecognizer = new GestureRecognizer({
+      onTap: (e: TapGestureEvent) => this._handleRecognizedTap(e),
+      onLongPress: (e: LongPressGestureEvent) => this._handleRecognizedLongPress(e),
+      onPanStart: (e: PanGestureEvent) => this._handleRecognizedPan('onPanStart', e),
+      onPanMove: (e: PanGestureEvent) => this._handleRecognizedPan('onPanMove', e),
+      onPanEnd: (e: PanGestureEvent) => this._handleRecognizedPan('onPanEnd', e),
+      onSwipe: (e: SwipeGestureEvent) => this._handleRecognizedSwipe(e),
+    });
 
     // Initial mount commit
     this.step(0);
+  }
+
+  getScrollState(testID: string): ScrollMomentumState | null {
+    const state = this.scrollStates.get(testID);
+    return state ? { ...state } : null;
+  }
+
+  setScrollMomentum(testID: string, state: ScrollMomentumState): void {
+    this.scrollStates.set(testID, { ...state });
   }
 
   enqueueInput(event: InputEvent): void {
@@ -119,9 +221,21 @@ export class FrameLoop {
       this._dispatchInput(evt);
     }
 
+    // 1a. Advance timer-based gesture recognizers (e.g. LongPress >= 500ms)
+    this.gestureRecognizer.tick(this.displayTimestampMs);
+
+    // 1b. Step active inertial scroll momentum & rubber-band bounce-back
+    const dtSec = dtMs > 0 ? dtMs / 1000 : 1 / this.profile.fps;
+    if (dtMs > 0 && this.scrollStates.size > 0) {
+      this._stepScrollMomentumStates(dtSec);
+    }
+
     // 2. Render app tree & compute model layout
     const prevScene = this.scene;
     const rawTree = this.renderRoot();
+    if (this.scrollStates.size > 0) {
+      this._applyActiveScrollOverrides(rawTree);
+    }
     const laidOut = computeLayout(rawTree, {
       x: 0,
       y: 0,
@@ -130,8 +244,11 @@ export class FrameLoop {
     });
 
     // 3. Step spring animations on presentation layer (compositor-owned, native C++20)
-    const dtSec = dtMs > 0 ? dtMs / 1000 : 1 / this.profile.fps;
     this._applyPresentationSprings(laidOut, dtSec, 'root');
+
+    // 3b. Update caret blink and synchronize focus/selection state onto the laid-out scene
+    this.focusManager.updateBlink(this.displayTimestampMs);
+    this.focusManager.syncNodeFocusProps(laidOut);
 
     // 4. Compute damage rects between previous and current frame
     const damageRects = computeDamageRects(prevScene, laidOut);
@@ -152,21 +269,87 @@ export class FrameLoop {
   private _dispatchInput(evt: QueuedInputEvent): void {
     if (!this.scene) return;
 
+    const currentFocusedNode = findNodeByFocusKey(
+      this.scene,
+      this.focusManager.focusedNodeKey
+    );
+
     if (evt.type === 'tap' && evt.x != null && evt.y != null) {
       const target = hitTest(this.scene, evt.x, evt.y, true);
-      if (target) {
-        if (target.type === 'TextInput') {
-          this.focusedTestId = target.testID ?? null;
-        }
-        if (typeof target.onPress === 'function') {
-          target.onPress({ x: evt.x, y: evt.y, frameNumber: this.frameNumber });
-        }
+      if (target && isFocusableNode(target)) {
+        const nodeKey = findNodeKeyInTree(this.scene, target) ?? undefined;
+        this.focusManager.focus(target, nodeKey, this.displayTimestampMs, currentFocusedNode);
+      } else {
+        this.focusManager.blur(currentFocusedNode);
       }
+      if (target && typeof target.onPress === 'function') {
+        target.onPress({ x: evt.x, y: evt.y, frameNumber: this.frameNumber });
+      }
+    } else if (evt.type === 'pointerDown' && evt.x != null && evt.y != null) {
+      const target = hitTest(this.scene, evt.x, evt.y, true);
+      this.activeGesturePath = target ? this._findNodePath(this.scene, target) : [];
+      this.gestureRecognizer.pointerDown(evt.x, evt.y, evt.timestampMs);
+    } else if (evt.type === 'pointerMove' && evt.x != null && evt.y != null) {
+      this.gestureRecognizer.pointerMove(evt.x, evt.y, evt.timestampMs);
+    } else if (evt.type === 'pointerUp' && evt.x != null && evt.y != null) {
+      this.gestureRecognizer.pointerUp(evt.x, evt.y, evt.timestampMs);
+      this.activeGesturePath = [];
+    } else if (evt.type === 'pointerCancel') {
+      this.gestureRecognizer.pointerCancel(evt.timestampMs);
+      this.activeGesturePath = [];
+    } else if (evt.type === 'key') {
+      this.focusManager.handleKeyDown(
+        currentFocusedNode,
+        {
+          key: evt.key ?? '',
+          shiftKey: evt.shiftKey,
+          ctrlKey: evt.ctrlKey,
+          metaKey: evt.metaKey,
+          altKey: evt.altKey,
+        },
+        this.displayTimestampMs
+      );
+    } else if (evt.type === 'compositionupdate') {
+      this.focusManager.handleCompositionUpdate(
+        currentFocusedNode,
+        evt.value,
+        this.displayTimestampMs
+      );
+    } else if (evt.type === 'compositionend') {
+      this.focusManager.handleCompositionEnd(
+        currentFocusedNode,
+        evt.value,
+        this.displayTimestampMs
+      );
+    } else if (evt.type === 'selection') {
+      if (currentFocusedNode && isFocusableNode(currentFocusedNode)) {
+        const textLen =
+          typeof currentFocusedNode.text === 'string' ? currentFocusedNode.text.length : 0;
+        this.focusManager.setSelection(
+          evt.selectionStart ?? 0,
+          evt.selectionEnd ?? evt.selectionStart ?? 0,
+          textLen
+        );
+        this.focusManager.caretVisible = true;
+        this.focusManager.lastCaretResetMs = this.displayTimestampMs;
+      }
+    } else if (evt.type === 'blur') {
+      this.focusManager.blur(currentFocusedNode);
     } else if (evt.type === 'text') {
       const targetId = evt.testID ?? this.focusedTestId;
       const target = this._findNode(this.scene, (n) => n.testID === targetId);
       if (target && typeof target.onChangeText === 'function') {
-        target.onChangeText(evt.value ?? '');
+        const nextVal = typeof evt.value === 'string' ? evt.value : '';
+        target.text = nextVal;
+        target.onChangeText(nextVal);
+        if (
+          this.focusManager.focusedNodeKey &&
+          findNodeKeyInTree(this.scene, target) === this.focusManager.focusedNodeKey
+        ) {
+          this.focusManager.setSelection(nextVal.length, nextVal.length, nextVal.length);
+          this.focusManager.caretVisible = true;
+          this.focusManager.lastCaretResetMs = this.displayTimestampMs;
+        }
       }
     } else if (evt.type === 'scroll') {
       const target = evt.testID
@@ -179,6 +362,138 @@ export class FrameLoop {
           );
       if (target && typeof target.onScroll === 'function') {
         target.onScroll(evt.deltaY ?? 0);
+      }
+      if (target && typeof evt.velocityY === 'number' && evt.velocityY !== 0) {
+        this._initScrollMomentum(target, evt.velocityY, (target.scrollOffset ?? 0) + (evt.deltaY ?? 0));
+      }
+    } else if (evt.type === 'scrollEnd') {
+      const target = evt.testID
+        ? this._findNode(this.scene, (n) => n.testID === evt.testID)
+        : hitTest(
+            this.scene,
+            evt.x ?? this.profile.width / 2,
+            evt.y ?? this.profile.height / 2,
+            true
+          );
+      if (target) {
+        this._initScrollMomentum(target, evt.velocityY ?? 0, target.scrollOffset ?? 0);
+      }
+    }
+  }
+
+  private _initScrollMomentum(target: LayoutNode, velocityY: number, initialOffset: number): void {
+    const key = target.testID ?? '__default_scroll__';
+    const maxScroll = target.scrollMetrics?.maxScrollY ?? 0;
+    const viewportSize =
+      target.scrollMetrics?.viewportHeight ?? target.modelRect?.height ?? this.profile.height;
+    this.scrollStates.set(key, {
+      offset: initialOffset,
+      velocity: velocityY,
+      minScroll: 0,
+      maxScroll,
+      viewportSize,
+      settled: false,
+      dragging: false,
+    });
+  }
+
+  private _stepScrollMomentumStates(dtSec: number): void {
+    for (const [key, prev] of this.scrollStates.entries()) {
+      if (prev.settled) continue;
+      const next = stepScrollMomentum(prev, dtSec, this.scrollPhysicsConfig);
+      this.scrollStates.set(key, next);
+      const delta = next.offset - prev.offset;
+      if (delta !== 0 && this.scene) {
+        const target = this._findNode(this.scene, (n) => (n.testID ?? '__default_scroll__') === key);
+        if (target && typeof target.onScroll === 'function') {
+          target.onScroll(delta);
+        }
+      }
+    }
+  }
+
+  private _applyActiveScrollOverrides(node: SceneNodeInput): void {
+    const key = node.testID;
+    if (key && this.scrollStates.has(key)) {
+      const st = this.scrollStates.get(key)!;
+      // Apply overscroll or physics-driven offset when unsettled or out of bounds
+      if (!st.settled || st.offset < st.minScroll || st.offset > st.maxScroll) {
+        node.scrollOffset = st.offset;
+      }
+    }
+    for (const child of node.children ?? []) {
+      this._applyActiveScrollOverrides(child);
+    }
+  }
+
+  private _findNodePath(root: LayoutNode | null, target: LayoutNode): LayoutNode[] {
+    if (!root) return [];
+    const path: LayoutNode[] = [];
+    const dfs = (node: LayoutNode): boolean => {
+      if (node === target) {
+        path.push(node);
+        return true;
+      }
+      for (const child of node.children ?? []) {
+        if (dfs(child)) {
+          path.push(node);
+          return true;
+        }
+      }
+      return false;
+    };
+    dfs(root);
+    return path; // deepest-first (target at index 0)
+  }
+
+  private _handleRecognizedTap(evt: TapGestureEvent): void {
+    if (!this.scene) return;
+    const currentFocusedNode = findNodeByFocusKey(
+      this.scene,
+      this.focusManager.focusedNodeKey
+    );
+    const deepest = this.activeGesturePath[0] ?? hitTest(this.scene, evt.x, evt.y, true);
+    if (deepest && isFocusableNode(deepest)) {
+      const nodeKey = findNodeKeyInTree(this.scene, deepest) ?? undefined;
+      this.focusManager.focus(deepest, nodeKey, this.displayTimestampMs, currentFocusedNode);
+    } else {
+      this.focusManager.blur(currentFocusedNode);
+    }
+    for (const node of this.activeGesturePath) {
+      if (typeof node.onPress === 'function') {
+        node.onPress({ x: evt.x, y: evt.y, frameNumber: this.frameNumber });
+        break;
+      }
+    }
+  }
+
+  private _handleRecognizedLongPress(evt: LongPressGestureEvent): void {
+    for (const node of this.activeGesturePath) {
+      if (typeof node.onLongPress === 'function') {
+        node.onLongPress(evt);
+        break;
+      }
+    }
+  }
+
+  private _handleRecognizedPan(
+    handlerName: 'onPanStart' | 'onPanMove' | 'onPanEnd',
+    evt: PanGestureEvent
+  ): void {
+    for (const node of this.activeGesturePath) {
+      const handler = node[handlerName];
+      if (typeof handler === 'function') {
+        handler(evt);
+        break;
+      }
+    }
+  }
+
+  private _handleRecognizedSwipe(evt: SwipeGestureEvent): void {
+    for (const node of this.activeGesturePath) {
+      if (typeof node.onSwipe === 'function') {
+        node.onSwipe(evt);
+        break;
       }
     }
   }
@@ -238,6 +553,15 @@ export class FrameLoop {
       t: node.type,
       id: node.testID ?? null,
       txt: node.text ?? null,
+      ...(node.focused
+        ? {
+            f: true,
+            ss: node.selectionStart ?? 0,
+            se: node.selectionEnd ?? 0,
+            cv: Boolean(node.caretVisible),
+            ct: node.composingText ?? '',
+          }
+        : {}),
       r: node.presentationRect,
       tr: node.presentationTransform,
       g: node.glassEffect ?? null,

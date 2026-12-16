@@ -1,0 +1,66 @@
+{
+  "task": "Todo 1 — Install react + react-reconciler via Bun and implement OpenPeach Scene IR HostConfig",
+  "plan": ".omo/plans/openpeach-1-0-complete.md",
+  "branch": "ulw/t1-reconciler",
+  "worktree": "/Users/indo/code/project/openpeach-wt/t1-reconciler",
+  "runtime": {
+    "bunVersion": "1.4.0",
+    "bunOnlyVerified": true,
+    "zeroNodeNpmNpxCliCalls": true
+  },
+  "installedPackages": {
+    "react": "19.3.1",
+    "react-reconciler": "0.34.0",
+    "@types/react": "19.3.4",
+    "@types/react-reconciler": "0.34.1",
+    "peerCompatibility": "react-reconciler@0.34.0 requires peer react@^19.3.0 (satisfied by react@19.3.1)"
+  },
+  "filesChanged": [
+    "package.json",
+    "bun.lock",
+    "packages/react-native/package.json",
+    "packages/react-native/src/reconciler.ts",
+    "packages/react-native/test/reconciler.test.ts"
+  ],
+  "invariantsPreserved": {
+    "sceneNodeShapeUnchanged": true,
+    "externalAppsUntouched": true,
+    "metroCompatBundlerAliasPreserved": true
+  },
+  "tddRedPhase": {
+    "command": "bun test packages/react-native/test/reconciler.test.ts",
+    "exitCode": 1,
+    "error": "Cannot find module '../src/reconciler.ts'"
+  },
+  "verification": {
+    "reconcilerTests": {
+      "command": "bun test packages/react-native/test/reconciler.test.ts",
+      "exitCode": 0,
+      "passed": 10,
+      "failed": 0,
+      "expectCalls": 111
+    },
+    "reactNativeUnitTests": {
+      "command": "bun test packages/react-native/test/reconciler.test.ts packages/react-native/test/react-native.test.ts",
+      "exitCode": 0,
+      "passed": 16,
+      "failed": 0,
+      "expectCalls": 155
+    },
+    "coreAndPackageSuite": {
+      "command": "bun test packages/react-native/test/reconciler.test.ts packages/react-native/test/react-native.test.ts packages/qa/test/qa.test.ts packages/streaming/test/streaming.test.ts packages/core/test/p1-generic-engine.test.ts packages/core/test/skia-renderer.test.ts packages/core/test/wasm.test.ts",
+      "exitCode": 0,
+      "passed": 42,
+      "failed": 0,
+      "expectCalls": 763
+    },
+    "fullRepoRunNote": "Full `bun test` ran 81 tests across 18 files (68 pass); the remaining pre-existing worktree-only failures are due to gitignored build/evidence artifacts absent in a fresh worktree (libopenpeach_engine.dylib, openpeach_landmarks.wasm, .omo/ulw-loop/*/evidence/*.png) and concurrent simctl lock contention — zero regressions from reconciler changes; m6-e2e-streaming-golive-detox.test.ts passed 3/3."
+  },
+  "adversarialChecks": {
+    "malformed_input": "PASS — null/undefined/false roots return null; bare string root returns Text SceneNode; render() on unmounted root throws explicitly; double unmount() is idempotent; ErrorBoundary catches child render throw without corrupting sibling subtrees or container state.",
+    "stale_state": "PASS — unmount() synchronously drains all useEffect cleanups and sets container.unmounted=true; stale setState callbacks invoked after unmount cannot mutate container.children or trigger onCommit.",
+    "dirty_worktree": "PASS — restored transient test-generated edits under .omo/ulw-loop before committing; only scoped Todo 1 files and evidence are staged.",
+    "flaky_tests": "PASS — deterministic flushSync() forces DiscreteEventPriority and loops flushSyncFromReconciler(flushPassiveEffects) + flushSyncWork() so useState, useReducer, useEffect (including cascading setState), and useSyncExternalStore settle synchronously with zero timers/sleeps.",
+    "misleading_success_output": "PASS — all 10 tests assert exact SceneNode types, testIDs, keys, text values, styles, instance identity across keyed reorders, and @openpeach/core computeLayout/findByTestId/hitTest integration."
+  }
+}

@@ -5,6 +5,35 @@
  * (computeLayout, hitTest, findByTestId, buildAccessibilityTree, stepSpring).
  */
 
+import React from 'react';
+import {
+  buildIOSAlertDialog,
+  buildIOSBackdrop,
+  buildIOSSheetCard,
+  type IOSAlertButtonSpec,
+} from '../../core/src/ios-chrome.ts';
+import type { SceneNodeInput, VirtualizationMetadata } from '../../core/src/scene.ts';
+import { computeVirtualWindow } from '../../core/src/scroll-physics.ts';
+
+/**
+ * Returns true when invoked inside an active React Fiber render pass
+ * (`react-reconciler`), false when called directly as a legacy SceneNode builder.
+ */
+function isInsideReactRender(): boolean {
+  const internals = (
+    React as unknown as {
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: {
+        H?: { useState?: (...args: unknown[]) => unknown } | null;
+      };
+    }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const dispatcher = internals?.H;
+  if (!dispatcher || typeof dispatcher.useState !== 'function') {
+    return false;
+  }
+  return dispatcher.useState.name !== 'throwInvalidHookError';
+}
+
 export interface SceneStyle {
   flexDirection?: 'row' | 'column';
   flex?: number;
@@ -64,10 +93,18 @@ export interface SceneNode {
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
+  virtualization?: VirtualizationMetadata;
   disabled?: boolean;
+  trapsHitTest?: boolean;
+  overlayRole?: 'backdrop' | 'modal' | 'sheet' | 'alert';
   onPress?: () => void;
   onPressIn?: () => void;
   onPressOut?: () => void;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   onChangeText?: (text: string) => void;
   onScroll?: (offset: number) => void;
   style: SceneStyle;
@@ -155,11 +192,19 @@ export interface ViewProps {
   testID?: string;
   accessibilityRole?: string;
   accessibilityLabel?: string;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   style?: StyleProp<SceneStyle>;
   children?: SceneChild;
 }
 
 export function View(props: ViewProps = {}, ...children: SceneChild[]): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement('View', props as Record<string, unknown>) as unknown as SceneNode;
+  }
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;
   return {
@@ -168,6 +213,11 @@ export function View(props: ViewProps = {}, ...children: SceneChild[]): SceneNod
     testID: props.testID,
     accessibilityRole: props.accessibilityRole,
     accessibilityLabel: props.accessibilityLabel,
+    onLongPress: props.onLongPress,
+    onPanStart: props.onPanStart,
+    onPanMove: props.onPanMove,
+    onPanEnd: props.onPanEnd,
+    onSwipe: props.onSwipe,
     style: {
       flexDirection: 'column',
       ...resolveStyle(props.style),
@@ -189,6 +239,12 @@ export function Text(
   propsOrContent: TextProps | string | number = '',
   ...rest: Array<string | number | TextProps | undefined>
 ): SceneNode {
+  if (isInsideReactRender()) {
+    if (typeof propsOrContent === 'object' && propsOrContent !== null) {
+      return React.createElement('Text', propsOrContent as Record<string, unknown>) as unknown as SceneNode;
+    }
+    return React.createElement('Text', null, propsOrContent) as unknown as SceneNode;
+  }
   if (typeof propsOrContent === 'string' || typeof propsOrContent === 'number') {
     const maybeProps =
       rest.length === 1 && typeof rest[0] === 'object' && rest[0] !== null
@@ -246,6 +302,11 @@ export interface TouchableOpacityProps {
   disabled?: boolean;
   accessibilityLabel?: string;
   onPress?: () => void;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   style?: StyleProp<SceneStyle>;
   children?: SceneChild;
 }
@@ -254,6 +315,12 @@ export function TouchableOpacity(
   props: TouchableOpacityProps = {},
   ...children: SceneChild[]
 ): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement(
+      'TouchableOpacity',
+      props as Record<string, unknown>
+    ) as unknown as SceneNode;
+  }
   const baseStyle = resolveStyle(props.style);
   const activeOpacity = props.activeOpacity ?? 0.2;
   const computedOpacity = props.disabled
@@ -272,6 +339,11 @@ export function TouchableOpacity(
     accessibilityLabel: props.accessibilityLabel,
     disabled: props.disabled,
     onPress: props.disabled ? undefined : props.onPress,
+    onLongPress: props.disabled ? undefined : props.onLongPress,
+    onPanStart: props.disabled ? undefined : props.onPanStart,
+    onPanMove: props.disabled ? undefined : props.onPanMove,
+    onPanEnd: props.disabled ? undefined : props.onPanEnd,
+    onSwipe: props.disabled ? undefined : props.onSwipe,
     style: {
       ...baseStyle,
       opacity: computedOpacity,
@@ -293,6 +365,11 @@ export interface PressableProps {
   onPress?: () => void;
   onPressIn?: () => void;
   onPressOut?: () => void;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   style?: StyleProp<SceneStyle> | ((state: PressableState) => StyleProp<SceneStyle>);
   children?: SceneChild | ((state: PressableState) => SceneChild);
 }
@@ -301,6 +378,14 @@ export function Pressable(
   props: PressableProps = {},
   ...extraChildren: SceneChild[]
 ): SceneNode {
+  if (isInsideReactRender()) {
+    const state: PressableState = { pressed: Boolean(props.pressed) && !props.disabled };
+    const resolvedProps: Record<string, unknown> = { ...props };
+    if (typeof props.children === 'function') {
+      resolvedProps.children = props.children(state);
+    }
+    return React.createElement('Pressable', resolvedProps) as unknown as SceneNode;
+  }
   const state: PressableState = { pressed: Boolean(props.pressed) && !props.disabled };
   const rawStyle = typeof props.style === 'function' ? props.style(state) : props.style;
   const resolvedStyle = resolveStyle(rawStyle);
@@ -319,6 +404,11 @@ export function Pressable(
     onPress: props.disabled ? undefined : props.onPress,
     onPressIn: props.disabled ? undefined : props.onPressIn,
     onPressOut: props.disabled ? undefined : props.onPressOut,
+    onLongPress: props.disabled ? undefined : props.onLongPress,
+    onPanStart: props.disabled ? undefined : props.onPanStart,
+    onPanMove: props.disabled ? undefined : props.onPanMove,
+    onPanEnd: props.disabled ? undefined : props.onPanEnd,
+    onSwipe: props.disabled ? undefined : props.onSwipe,
     style: resolvedStyle,
     children: allChildren,
   };
@@ -338,9 +428,11 @@ export interface TextInputProps {
 }
 
 export function TextInput(props: TextInputProps = {}): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement('TextInput', props as Record<string, unknown>) as unknown as SceneNode;
+  }
   const rawVal = props.value ?? props.defaultValue ?? '';
-  const value =
-    rawVal === 0 || rawVal === '' ? '' : String(rawVal);
+  const value = rawVal === '' ? '' : String(rawVal);
   const resolved = resolveStyle(props.style);
   const showingPlaceholder = value.length === 0 && Boolean(props.placeholder);
   const baseDefaults: SceneStyle =
@@ -400,6 +492,12 @@ export function ScrollView(
   props: ScrollViewProps = {},
   ...children: SceneChild[]
 ): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement(
+      'ScrollView',
+      props as Record<string, unknown>
+    ) as unknown as SceneNode;
+  }
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;
   const resolvedStyle = resolveStyle(props.style);
@@ -427,6 +525,12 @@ export function SafeAreaView(
   props: ViewProps = {},
   ...children: SceneChild[]
 ): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement(
+      'SafeAreaView',
+      props as Record<string, unknown>
+    ) as unknown as SceneNode;
+  }
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;
   return {
@@ -445,6 +549,9 @@ export function SafeAreaView(
 }
 
 export function StatusBar(_props: Record<string, unknown> = {}): SceneNode[] {
+  if (isInsideReactRender()) {
+    return null as unknown as SceneNode[];
+  }
   return [];
 }
 
@@ -467,6 +574,9 @@ export interface ImageProps {
 }
 
 export function Image(props: ImageProps = {}): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement('Image', props as Record<string, unknown>) as unknown as SceneNode;
+  }
   const src = props.source;
   const imagePath =
     typeof src === 'string'
@@ -517,8 +627,18 @@ export interface FlatListProps<ItemT> {
   data: ReadonlyArray<ItemT>;
   renderItem: (info: FlatListRenderItemInfo<ItemT>) => SceneNode;
   keyExtractor?: (item: ItemT, index: number) => string;
+  getItemLayout?: (
+    data: ReadonlyArray<ItemT> | null | undefined,
+    index: number
+  ) => { length: number; offset: number; index: number };
+  estimatedItemSize?: number;
+  viewportHeight?: number;
+  viewportWidth?: number;
+  overscan?: number;
+  virtualized?: boolean;
   horizontal?: boolean;
   scrollOffset?: number;
+  onScroll?: (offset: number) => void;
   style?: StyleProp<SceneStyle>;
   contentContainerStyle?: StyleProp<SceneStyle>;
   ListHeaderComponent?: SceneNode | (() => SceneNode | null) | null;
@@ -534,16 +654,105 @@ function resolveOptionalComponent(
   return typeof comp === 'function' ? comp() : comp;
 }
 
+function resolveOptionalReactComponent(
+  comp?: SceneNode | (() => SceneNode | null) | React.ReactNode | React.ComponentType | null,
+  key?: string
+): React.ReactNode {
+  if (!comp) return null;
+  if (typeof comp === 'function') {
+    return React.createElement(comp as React.ComponentType, key ? { key } : null);
+  }
+  if (React.isValidElement(comp) && key && comp.key == null) {
+    return React.cloneElement(comp, { key });
+  }
+  return comp as React.ReactNode;
+}
+
 export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
+  if (isInsideReactRender()) {
+    const reactChildren: React.ReactNode[] = [];
+
+    const header = resolveOptionalReactComponent(props.ListHeaderComponent, '__header__');
+    if (header) reactChildren.push(header);
+
+    const data = props.data ?? [];
+    if (data.length === 0) {
+      const empty = resolveOptionalReactComponent(props.ListEmptyComponent, '__empty__');
+      if (empty) reactChildren.push(empty);
+    } else {
+      data.forEach((item, index) => {
+        const rendered = props.renderItem({ item, index }) as unknown as React.ReactNode;
+        const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
+        if (React.isValidElement(rendered)) {
+          reactChildren.push(
+            rendered.key != null ? rendered : React.cloneElement(rendered, { key })
+          );
+        } else {
+          reactChildren.push(React.createElement(React.Fragment, { key }, rendered));
+        }
+        if (props.ItemSeparatorComponent && index < data.length - 1) {
+          reactChildren.push(
+            React.createElement(props.ItemSeparatorComponent as unknown as React.ComponentType, {
+              key: `__sep_${key}`,
+            })
+          );
+        }
+      });
+    }
+
+    const footer = resolveOptionalReactComponent(props.ListFooterComponent, '__footer__');
+    if (footer) reactChildren.push(footer);
+
+    return React.createElement(
+      'ScrollView',
+      {
+        testID: props.testID,
+        horizontal: props.horizontal,
+        scrollOffset: props.scrollOffset ?? 0,
+        accessibilityRole: 'list',
+        style: props.style,
+        contentContainerStyle: props.contentContainerStyle,
+      },
+      ...reactChildren
+    ) as unknown as SceneNode;
+  }
+
   const children: SceneNode[] = [];
+  const resolvedStyle = resolveStyle(props.style);
+  const resolvedContentStyle = resolveStyle(props.contentContainerStyle);
+  const horizontal = Boolean(props.horizontal);
+  const scrollOffset = props.scrollOffset ?? 0;
+  const overscan = props.overscan ?? 128;
+  const virtualized = props.virtualized !== false;
+  const viewportSize = horizontal
+    ? (props.viewportWidth ?? (typeof resolvedStyle.width === 'number' ? resolvedStyle.width : 393))
+    : (props.viewportHeight ?? (typeof resolvedStyle.height === 'number' ? resolvedStyle.height : 852));
 
   const header = resolveOptionalComponent(props.ListHeaderComponent);
   if (header) children.push(header);
+  const headerSize =
+    header && typeof (horizontal ? header.style?.width : header.style?.height) === 'number'
+      ? Number(horizontal ? header.style?.width : header.style?.height)
+      : 0;
+
+  let virtualization: VirtualizationMetadata | undefined;
 
   if (props.data.length === 0) {
     const empty = resolveOptionalComponent(props.ListEmptyComponent);
     if (empty) children.push(empty);
-  } else {
+    virtualization = {
+      enabled: virtualized,
+      totalItems: 0,
+      renderedItems: 0,
+      startIndex: 0,
+      endIndex: -1,
+      overscan,
+      viewportSize,
+      totalContentSize: headerSize,
+      leadingSpacerSize: 0,
+      trailingSpacerSize: 0,
+    };
+  } else if (!virtualized) {
     props.data.forEach((item, index) => {
       const rendered = props.renderItem({ item, index });
       const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
@@ -552,22 +761,106 @@ export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
         children.push(props.ItemSeparatorComponent());
       }
     });
+  } else {
+    let peekedZero: SceneNode | null = null;
+    let itemSize: number | number[];
+    if (typeof props.estimatedItemSize === 'number' && props.estimatedItemSize > 0) {
+      itemSize = props.estimatedItemSize;
+    } else if (props.getItemLayout) {
+      const sample0 = props.getItemLayout(props.data, 0);
+      itemSize = sample0.length > 0 ? sample0.length : 56;
+    } else {
+      peekedZero = props.renderItem({ item: props.data[0]!, index: 0 });
+      const dim = horizontal ? peekedZero.style?.width : peekedZero.style?.height;
+      itemSize = typeof dim === 'number' && dim > 0 ? dim : 56;
+    }
+
+    const baseGap = Number(resolvedContentStyle.gap ?? resolvedStyle.gap ?? 0) || 0;
+    let sepSize = 0;
+    if (props.ItemSeparatorComponent) {
+      const sepSample = props.ItemSeparatorComponent();
+      const sDim = horizontal ? sepSample.style?.width : sepSample.style?.height;
+      sepSize = typeof sDim === 'number' && sDim > 0 ? sDim : 1;
+    }
+
+    const window = computeVirtualWindow({
+      itemCount: props.data.length,
+      scrollOffset,
+      viewportSize,
+      itemSize,
+      gap: baseGap + sepSize,
+      overscan,
+      headerSize,
+    });
+
+    if (window.leadingSpacerSize > 0) {
+      children.push({
+        type: 'View',
+        key: '__virtual_leading_spacer',
+        style: horizontal
+          ? { width: window.leadingSpacerSize, height: 1 }
+          : { height: window.leadingSpacerSize },
+        children: [],
+      });
+    }
+
+    if (window.visibleCount > 0) {
+      for (let index = window.startIndex; index <= window.endIndex; index++) {
+        const item = props.data[index]!;
+        const rendered =
+          index === 0 && peekedZero ? peekedZero : props.renderItem({ item, index });
+        const key = props.keyExtractor ? props.keyExtractor(item, index) : String(index);
+        children.push({ ...rendered, key: rendered.key ?? key });
+        if (props.ItemSeparatorComponent && index < props.data.length - 1) {
+          children.push(props.ItemSeparatorComponent());
+        }
+      }
+    }
+
+    if (window.trailingSpacerSize > 0) {
+      children.push({
+        type: 'View',
+        key: '__virtual_trailing_spacer',
+        style: horizontal
+          ? { width: window.trailingSpacerSize, height: 1 }
+          : { height: window.trailingSpacerSize },
+        children: [],
+      });
+    }
+
+    virtualization = {
+      enabled: true,
+      totalItems: window.totalCount,
+      renderedItems: window.visibleCount,
+      startIndex: window.startIndex,
+      endIndex: window.endIndex,
+      overscan,
+      viewportSize,
+      totalContentSize: window.totalContentSize,
+      leadingSpacerSize: window.leadingSpacerSize,
+      trailingSpacerSize: window.trailingSpacerSize,
+    };
   }
 
   const footer = resolveOptionalComponent(props.ListFooterComponent);
   if (footer) children.push(footer);
 
-  return ScrollView(
+  const scrollNode = ScrollView(
     {
       testID: props.testID,
       horizontal: props.horizontal,
-      scrollOffset: props.scrollOffset ?? 0,
+      scrollOffset,
+      onScroll: props.onScroll,
       accessibilityRole: 'list',
       style: props.style,
       contentContainerStyle: props.contentContainerStyle,
     },
     ...children
   );
+  if (virtualization) {
+    scrollNode.virtualization = virtualization;
+  }
+  return scrollNode;
 }
 
 // ============================================================================
@@ -998,6 +1291,276 @@ export function useEffect(_effect: () => void | (() => void), _deps?: unknown[])
   // No-op during synchronous SceneTree snapshot rendering
 }
 
+// ============================================================================
+// Modal & Alert Overlays (iOS 27.2 Continuous-Squircle Sheets & Alerts)
+// ============================================================================
+
+export interface ModalProps {
+  key?: string;
+  testID?: string;
+  visible?: boolean;
+  transparent?: boolean;
+  animationType?: 'none' | 'slide' | 'fade';
+  presentationStyle?: 'fullScreen' | 'pageSheet' | 'formSheet' | 'overFullScreen';
+  sheetHeight?: number;
+  title?: string;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  onRequestClose?: () => void;
+  style?: StyleProp<SceneStyle>;
+  children?: SceneChild;
+}
+
+export function Modal(props: ModalProps = {}, ...children: SceneChild[]): SceneNode {
+  const visible = props.visible !== false;
+  if (!visible) {
+    return {
+      type: 'View',
+      key: props.key,
+      testID: props.testID ?? 'rn-modal-hidden',
+      trapsHitTest: false,
+      style: {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        opacity: 0,
+      },
+      children: [],
+    };
+  }
+
+  const allChildren =
+    props.children !== undefined ? [props.children, ...children] : children;
+  const normalized = normalizeChildren(allChildren);
+  const width = props.viewportWidth ?? 402;
+  const height = props.viewportHeight ?? 874;
+
+  if (props.presentationStyle === 'pageSheet' || props.presentationStyle === 'formSheet') {
+    const sheetNode = buildIOSSheetCard({
+      width,
+      height,
+      sheetHeight: props.sheetHeight,
+      title: props.title,
+      children: normalized as unknown as SceneNodeInput[],
+      onDismiss: props.onRequestClose,
+      zIndex: 1050,
+      testID: props.testID ?? 'rn-modal-sheet',
+    });
+    return sheetNode as unknown as SceneNode;
+  }
+
+  const resolvedStyle = resolveStyle(props.style);
+  const backdrop = buildIOSBackdrop({
+    width,
+    height,
+    color: props.transparent ? 'rgba(0, 0, 0, 0.42)' : '#FFFFFF',
+    zIndex: 1000,
+    testID: props.testID ? `${props.testID}-backdrop` : 'rn-modal-backdrop',
+    onPress: props.onRequestClose,
+  });
+
+  return {
+    type: 'View',
+    key: props.key,
+    testID: props.testID ?? 'rn-modal-overlay',
+    trapsHitTest: true,
+    overlayRole: 'modal',
+    style: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width,
+      height,
+      zIndex: 1000,
+      ...resolvedStyle,
+    },
+    children: [
+      backdrop as unknown as SceneNode,
+      {
+        type: 'View',
+        testID: props.testID ? `${props.testID}-content` : 'rn-modal-content',
+        trapsHitTest: true,
+        overlayRole: 'modal',
+        style: {
+          position: 'absolute',
+          left: 0,
+          top: 0,
+          width,
+          height,
+          flexDirection: 'column',
+          zIndex: 1001,
+        },
+        children: normalized,
+      },
+    ],
+  };
+}
+
+export interface AlertButton {
+  text: string;
+  style?: 'default' | 'cancel' | 'destructive';
+  onPress?: () => void;
+}
+
+export interface AlertOptions {
+  cancelable?: boolean;
+  onDismiss?: () => void;
+}
+
+export interface ActiveAlertState {
+  title: string;
+  message?: string;
+  buttons: AlertButton[];
+  options?: AlertOptions;
+}
+
+let activeAlertState: ActiveAlertState | null = null;
+
+export const Alert = {
+  alert(
+    title: string,
+    message?: string,
+    buttons?: AlertButton[],
+    options?: AlertOptions
+  ): void {
+    const normalizedButtons: AlertButton[] =
+      Array.isArray(buttons) && buttons.length > 0
+        ? buttons.map((b) => ({
+            text: b.text || 'OK',
+            style: b.style ?? 'default',
+            onPress: b.onPress,
+          }))
+        : [{ text: 'OK', style: 'default' }];
+
+    activeAlertState = {
+      title,
+      message,
+      buttons: normalizedButtons,
+      options,
+    };
+  },
+
+  dismiss(): void {
+    const prev = activeAlertState;
+    activeAlertState = null;
+    prev?.options?.onDismiss?.();
+  },
+
+  getActiveAlert(): ActiveAlertState | null {
+    return activeAlertState;
+  },
+
+  buildAlertNode(viewportWidth = 402, viewportHeight = 874): SceneNode | null {
+    if (!activeAlertState) return null;
+    const dialog = buildIOSAlertDialog({
+      title: activeAlertState.title,
+      message: activeAlertState.message,
+      buttons: activeAlertState.buttons as IOSAlertButtonSpec[],
+      width: viewportWidth,
+      height: viewportHeight,
+      onDismiss: () => Alert.dismiss(),
+      zIndex: 1100,
+    });
+    return dialog as unknown as SceneNode;
+  },
+};
+
+// ============================================================================
+// PanResponder (React Native Gesture Bridge)
+// ============================================================================
+
+export interface PanResponderGestureState {
+  dx: number;
+  dy: number;
+  vx: number;
+  vy: number;
+  moveX: number;
+  moveY: number;
+  x0: number;
+  y0: number;
+  numberActiveTouches: number;
+}
+
+export interface PanResponderCallbacks {
+  onStartShouldSetPanResponder?: (evt: unknown, gestureState: PanResponderGestureState) => boolean;
+  onMoveShouldSetPanResponder?: (evt: unknown, gestureState: PanResponderGestureState) => boolean;
+  onPanResponderGrant?: (evt: unknown, gestureState: PanResponderGestureState) => void;
+  onPanResponderMove?: (evt: unknown, gestureState: PanResponderGestureState) => void;
+  onPanResponderRelease?: (evt: unknown, gestureState: PanResponderGestureState) => void;
+  onPanResponderTerminate?: (evt: unknown, gestureState: PanResponderGestureState) => void;
+}
+
+export interface PanResponderHandlers {
+  onPanStart: (evt: any) => void;
+  onPanMove: (evt: any) => void;
+  onPanEnd: (evt: any) => void;
+}
+
+export interface PanResponderInstance {
+  panHandlers: PanResponderHandlers;
+}
+
+function toPanResponderGestureState(evt: any, activeTouches: number): PanResponderGestureState {
+  return {
+    dx: Number(evt?.deltaX ?? evt?.dx ?? 0),
+    dy: Number(evt?.deltaY ?? evt?.dy ?? 0),
+    vx: Number(evt?.velocityX ?? 0) / 1000,
+    vy: Number(evt?.velocityY ?? 0) / 1000,
+    moveX: Number(evt?.x ?? 0),
+    moveY: Number(evt?.y ?? 0),
+    x0: Number(evt?.startX ?? evt?.x ?? 0),
+    y0: Number(evt?.startY ?? evt?.y ?? 0),
+    numberActiveTouches: activeTouches,
+  };
+}
+
+export const PanResponder = {
+  create(config: PanResponderCallbacks = {}): PanResponderInstance {
+    let granted = false;
+
+    return {
+      panHandlers: {
+        onPanStart(evt: any) {
+          const gs = toPanResponderGestureState(evt, 1);
+          const shouldStart = config.onStartShouldSetPanResponder
+            ? config.onStartShouldSetPanResponder(evt, gs)
+            : config.onMoveShouldSetPanResponder
+              ? config.onMoveShouldSetPanResponder(evt, gs)
+              : true;
+          granted = Boolean(shouldStart);
+          if (granted) {
+            config.onPanResponderGrant?.(evt, gs);
+          }
+        },
+        onPanMove(evt: any) {
+          const gs = toPanResponderGestureState(evt, 1);
+          if (!granted) {
+            if (config.onMoveShouldSetPanResponder?.(evt, gs)) {
+              granted = true;
+              config.onPanResponderGrant?.(evt, gs);
+            } else {
+              return;
+            }
+          }
+          config.onPanResponderMove?.(evt, gs);
+        },
+        onPanEnd(evt: any) {
+          if (!granted) return;
+          const gs = toPanResponderGestureState(evt, 0);
+          granted = false;
+          if (evt?.state === 'cancelled') {
+            config.onPanResponderTerminate?.(evt, gs);
+          } else {
+            config.onPanResponderRelease?.(evt, gs);
+          }
+        },
+      },
+    };
+  },
+};
+
 export default {
   Component,
   PureComponent,
@@ -1021,6 +1584,9 @@ export default {
   TextInput,
   ScrollView,
   FlatList,
+  Modal,
+  Alert,
+  PanResponder,
   Platform,
   StyleSheet,
   Animated,
@@ -1058,6 +1624,22 @@ export {
   type RunReactNativeAppOptions,
   type RunReactNativeAppResult,
 } from './rn-runner.ts';
+
+export {
+  openPeachReconciler,
+  flushSync,
+  createOpenPeachRoot,
+  renderRoot,
+  renderToSceneTree,
+  resolveContainerSceneTree,
+  type OpenPeachHostType,
+  type OpenPeachHostProps,
+  type OpenPeachHostContext,
+  type OpenPeachErrorRecord,
+  type OpenPeachContainer,
+  type CreateOpenPeachRootOptions,
+  type OpenPeachRoot,
+} from './reconciler.ts';
 
 export {
   SIMCTL_LOCK_PATH,

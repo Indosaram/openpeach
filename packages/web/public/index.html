@@ -115,6 +115,18 @@
       z-index: 2;
       pointer-events: none;
     }
+    .ime-bridge-input {
+      position: fixed;
+      left: -9999px;
+      top: 0;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+      border: 0;
+      padding: 0;
+      margin: 0;
+    }
     canvas {
       display: block;
       width: 393px;
@@ -242,6 +254,7 @@
     </div>
     <div class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
       <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
+      <button class="target-btn" data-target="c1-showcase" role="tab" aria-selected="false">C1 Interactive</button>
       <button class="target-btn" data-target="landmarks-wasm" role="tab" aria-selected="false">Landmarks (SwiftWasm)</button>
       <button class="target-btn" data-target="stickersmash-rn" role="tab" aria-selected="false">StickerSmash (RN)</button>
       <button class="target-btn" data-target="swift" role="tab" aria-selected="false">Swift 6</button>
@@ -252,6 +265,16 @@
     <div class="bezel">
       <div class="island"></div>
       <canvas id="sim-canvas" width="393" height="852"></canvas>
+      <input
+        id="openpeach-ime-input"
+        class="ime-bridge-input"
+        type="text"
+        aria-label="OpenPeach keyboard input"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+      />
     </div>
   </main>
 
@@ -431,6 +454,7 @@
 
     const TARGET_LABELS = {
       demo: 'iOS Demo',
+      'c1-showcase': 'C1 Interactive',
       'landmarks-wasm': 'Landmarks (SwiftWasm)',
       'stickersmash-rn': 'StickerSmash (RN)',
       swift: 'Swift 6',
@@ -489,7 +513,7 @@
       buttons.forEach((btn) => { btn.disabled = true; });
       updateTargetUI(activeTarget, `Loading ${TARGET_LABELS[target] || target}...`, false);
       try {
-        if (target === 'landmarks-wasm' || target === 'stickersmash-rn') {
+        if (target === 'landmarks-wasm' || target === 'stickersmash-rn' || target === 'c1-showcase') {
           const rtApi = window.OpenPeachBrowserRuntime;
           if (!rtApi) {
             throw new Error('OpenPeachBrowserRuntime bundle not loaded');
@@ -499,13 +523,23 @@
             rt =
               target === 'landmarks-wasm'
                 ? await rtApi.createBrowserLandmarksRuntime({ width: LOGICAL_W, height: LOGICAL_H })
-                : await rtApi.createBrowserStickerSmashRuntime({ width: LOGICAL_W, height: LOGICAL_H });
+                : target === 'c1-showcase'
+                  ? await rtApi.createBrowserC1ShowcaseRuntime({ width: LOGICAL_W, height: LOGICAL_H })
+                  : await rtApi.createBrowserStickerSmashRuntime({ width: LOGICAL_W, height: LOGICAL_H });
             browserRuntimeCache.set(target, rt);
           }
           browserRuntime = rt;
           browserRuntimeTarget = target;
           scrubbing = false;
-          updateTargetUI(target, target === 'landmarks-wasm' ? 'Running Swift 6.4.3 Wasm directly in browser' : 'Running React Native StickerSmash in browser', false);
+          updateTargetUI(
+            target,
+            target === 'landmarks-wasm'
+              ? 'Running Swift 6.4.3 Wasm directly in browser'
+              : target === 'c1-showcase'
+                ? 'Running OpenPeach C1 Interactive Showcase in browser'
+                : 'Running React Native StickerSmash in browser',
+            false
+          );
           presentBrowserResult(rt.render());
           return;
         }
@@ -550,15 +584,31 @@
       });
     });
 
+    function cloneSceneForWorker(val) {
+      if (val === null || val === undefined || typeof val !== 'object') return val;
+      if (val instanceof Uint8Array) return val;
+      if (Array.isArray(val)) return val.map(cloneSceneForWorker);
+      const out = {};
+      for (const k of Object.keys(val)) {
+        const v = val[k];
+        if (typeof v === 'function') continue;
+        out[k] = cloneSceneForWorker(v);
+      }
+      return out;
+    }
+
     function presentPacket(packet, metaText) {
       currentScene = applySceneDiff(currentScene, packet);
       if (worker && currentScene) {
         worker.postMessage({
           type: 'render',
-          scene: currentScene,
+          scene: cloneSceneForWorker(currentScene),
           damageRects: packet.damageRects || [],
           frameNumber: packet.frameNumber || 0,
         });
+      }
+      if (keyboardBridge && currentScene) {
+        keyboardBridge.syncFocus(currentScene);
       }
       document.getElementById('m-frame').textContent = `${packet.frameNumber} / ${packet.sceneHash || '-'}`;
       if (metaText) document.getElementById('m-playout').textContent = metaText;
@@ -643,17 +693,164 @@
       presentPacket({ isKeyframe: true, fullScene: data.scene, frameNumber: data.frameNumber, sceneHash: data.sceneHash, accessibilityTree: data.accessibilityTree, damageRects: [] }, 'http');
     }
 
-    // Pointer (tap) & Wheel (scroll) routing
+    // Hidden <input> IME/keyboard bridge wired via OpenPeachBrowserRuntime
+    const imeInputEl = document.getElementById('openpeach-ime-input');
+    const keyboardBridge =
+      imeInputEl &&
+      window.OpenPeachBrowserRuntime &&
+      typeof window.OpenPeachBrowserRuntime.createBrowserKeyboardBridge === 'function'
+        ? window.OpenPeachBrowserRuntime.createBrowserKeyboardBridge({
+            inputElement: imeInputEl,
+            onEvent: (evt) => {
+              if (browserRuntime && typeof browserRuntime.handleInput === 'function') {
+                const res = browserRuntime.handleInput(evt);
+                if (res) presentBrowserResult(res);
+                return;
+              }
+              sendInput(evt);
+            },
+          })
+        : null;
+
+    // Pointer (tap + LongPress/Pan/Swipe gestures + touch-drag momentum) & Wheel (inertial scroll) routing
+    let scrollMomentumRaf = null;
+    let gestureTickInterval = null;
+    let isPointerDragging = false;
+    let pointerDownX = 0;
+    let pointerDownY = 0;
+    let pointerMovedDist = 0;
+
+    function startScrollMomentumLoop() {
+      if (scrollMomentumRaf != null) return;
+      let lastTs = performance.now();
+      const tick = (now) => {
+        const dtMs = Math.min(33.33, Math.max(1, now - lastTs));
+        lastTs = now;
+        if (browserRuntime && typeof browserRuntime.stepScroll === 'function') {
+          const res = browserRuntime.stepScroll(dtMs);
+          if (res) {
+            presentBrowserResult(res);
+            scrollMomentumRaf = requestAnimationFrame(tick);
+            return;
+          }
+        }
+        scrollMomentumRaf = null;
+      };
+      scrollMomentumRaf = requestAnimationFrame(tick);
+    }
+
+    function stopGestureTick() {
+      if (gestureTickInterval != null) {
+        clearInterval(gestureTickInterval);
+        gestureTickInterval = null;
+      }
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      if (!browserRuntime) return;
+      const bounds = canvas.getBoundingClientRect();
+      const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
+      const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
+      isPointerDragging = true;
+      pointerDownX = x;
+      pointerDownY = y;
+      pointerMovedDist = 0;
+
+      if (typeof browserRuntime.handlePointerDown === 'function') {
+        const res = browserRuntime.handlePointerDown(x, y, performance.now());
+        if (res) presentBrowserResult(res);
+        stopGestureTick();
+        if (typeof browserRuntime.tickGestures === 'function') {
+          gestureTickInterval = setInterval(() => {
+            if (!isPointerDragging || !browserRuntime || typeof browserRuntime.tickGestures !== 'function') {
+              stopGestureTick();
+              return;
+            }
+            const tickRes = browserRuntime.tickGestures(performance.now());
+            if (tickRes) presentBrowserResult(tickRes);
+          }, 50);
+        }
+        return;
+      }
+
+      if (typeof browserRuntime.handleTouchStart === 'function') {
+        browserRuntime.handleTouchStart(y, performance.now());
+      }
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (!isPointerDragging || !browserRuntime) return;
+      const bounds = canvas.getBoundingClientRect();
+      const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
+      const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
+      pointerMovedDist = Math.max(pointerMovedDist, Math.hypot(x - pointerDownX, y - pointerDownY));
+
+      if (typeof browserRuntime.handlePointerMove === 'function') {
+        if (pointerMovedDist > 4) {
+          const res = browserRuntime.handlePointerMove(x, y, performance.now());
+          if (res) presentBrowserResult(res);
+        }
+        return;
+      }
+
+      if (typeof browserRuntime.handleTouchMove === 'function' && pointerMovedDist > 4) {
+        const res = browserRuntime.handleTouchMove(y, performance.now());
+        if (res) presentBrowserResult(res);
+      }
+    });
+
+    const finishPointerDrag = (e) => {
+      if (!isPointerDragging) return;
+      isPointerDragging = false;
+      stopGestureTick();
+
+      if (browserRuntime && typeof browserRuntime.handlePointerUp === 'function') {
+        const bounds = canvas.getBoundingClientRect();
+        const x = e ? ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W : pointerDownX;
+        const y = e ? ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H : pointerDownY;
+        const res =
+          e && e.type === 'pointercancel' && typeof browserRuntime.handlePointerCancel === 'function'
+            ? browserRuntime.handlePointerCancel(performance.now())
+            : browserRuntime.handlePointerUp(x, y, performance.now());
+        if (res) presentBrowserResult(res);
+        startScrollMomentumLoop();
+        return;
+      }
+
+      if (pointerMovedDist > 4 && browserRuntime && typeof browserRuntime.handleTouchEnd === 'function') {
+        const res = browserRuntime.handleTouchEnd(performance.now());
+        if (res) presentBrowserResult(res);
+        startScrollMomentumLoop();
+      }
+    };
+    canvas.addEventListener('pointerup', finishPointerDrag);
+    canvas.addEventListener('pointercancel', finishPointerDrag);
     canvas.addEventListener('click', (e) => {
+      if (pointerMovedDist > 6) {
+        pointerMovedDist = 0;
+        return;
+      }
       const bounds = canvas.getBoundingClientRect();
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
       if (browserRuntime) {
         const res = browserRuntime.handleTap(x, y);
         if (res) presentBrowserResult(res);
+        else if (keyboardBridge) keyboardBridge.blur();
         return;
       }
       sendInput({ type: 'tap', x, y });
+    });
+
+    // Blur focused TextInput on outside tap (ignoring sidebar text controls)
+    document.addEventListener('pointerdown', (e) => {
+      if (!keyboardBridge) return;
+      if (e.target === canvas || e.target === imeInputEl) return;
+      if (e.target && e.target.closest && e.target.closest('.sidebar')) return;
+      keyboardBridge.blur();
+      if (!browserRuntime) {
+        sendInput({ type: 'blur' });
+      }
     });
 
     canvas.addEventListener('wheel', (e) => {
@@ -664,6 +861,7 @@
       if (browserRuntime && typeof browserRuntime.scrollBy === 'function') {
         const res = browserRuntime.scrollBy(Math.round(e.deltaY * 0.6));
         if (res) presentBrowserResult(res);
+        startScrollMomentumLoop();
         return;
       }
       sendInput({ type: 'scroll', x, y, deltaY: Math.round(e.deltaY * 0.6) });
@@ -777,7 +975,11 @@
 
     const initialParams = new URLSearchParams(location.search);
     const requestedInitialTarget = initialParams.get('target');
-    if (requestedInitialTarget === 'landmarks-wasm' || requestedInitialTarget === 'stickersmash-rn') {
+    if (
+      requestedInitialTarget === 'landmarks-wasm' ||
+      requestedInitialTarget === 'stickersmash-rn' ||
+      requestedInitialTarget === 'c1-showcase'
+    ) {
       switchTargetPlatform(requestedInitialTarget);
     } else {
       connectWebSocket();

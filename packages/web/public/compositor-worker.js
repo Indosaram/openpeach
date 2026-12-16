@@ -531,6 +531,46 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
       }
     }
 
+    // Active focus ring for focused TextInput (100% Skia)
+    if (node.type === 'TextInput' && node.focused) {
+      const haloPaint = new ck.Paint();
+      const ringPaint = new ck.Paint();
+      try {
+        haloPaint.setAntiAlias(true);
+        haloPaint.setStyle(ck.PaintStyle.Stroke);
+        haloPaint.setStrokeWidth(4);
+        haloPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 0.24));
+        skiaDrawRRectOrRect(
+          ck,
+          skCanvas,
+          -1,
+          -1,
+          r.width + 2,
+          r.height + 2,
+          radius > 0 ? radius + 1 : 0,
+          haloPaint
+        );
+
+        ringPaint.setAntiAlias(true);
+        ringPaint.setStyle(ck.PaintStyle.Stroke);
+        ringPaint.setStrokeWidth(2);
+        ringPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 1));
+        skiaDrawRRectOrRect(
+          ck,
+          skCanvas,
+          1,
+          1,
+          Math.max(0, r.width - 2),
+          Math.max(0, r.height - 2),
+          Math.max(0, radius - 1),
+          ringPaint
+        );
+      } finally {
+        ringPaint.delete();
+        haloPaint.delete();
+      }
+    }
+
     // Raster image (base64 data URI or cached bytes)
     if (node.imageBase64) {
       let skImg = skiaImageCache.get(node.imageBase64);
@@ -610,14 +650,33 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
       }
     }
 
-    // Real Skia ParagraphBuilder text rendering
+    // Real Skia ParagraphBuilder text rendering + TextInput caret/selection
     if (
       skiaFontProvider &&
       (node.type === 'Text' || node.type === 'TextInput')
     ) {
-      const isPlaceholder = node.type === 'TextInput' && (!node.text || node.text.length === 0);
-      const display = node.text && node.text.length > 0 ? node.text : node.placeholder || '';
-      if (display) {
+      const rawText = typeof node.text === 'string' ? node.text : '';
+      const composing =
+        node.type === 'TextInput' && typeof node.composingText === 'string' ? node.composingText : '';
+      const rawSelStart =
+        typeof node.selectionStart === 'number' && Number.isFinite(node.selectionStart)
+          ? Math.max(0, Math.min(rawText.length, Math.floor(node.selectionStart)))
+          : rawText.length;
+      const rawSelEnd =
+        typeof node.selectionEnd === 'number' && Number.isFinite(node.selectionEnd)
+          ? Math.max(0, Math.min(rawText.length, Math.floor(node.selectionEnd)))
+          : rawSelStart;
+      const selStart = Math.min(rawSelStart, rawSelEnd);
+      const selEnd = Math.max(rawSelStart, rawSelEnd);
+      const effectiveText =
+        composing.length > 0
+          ? rawText.slice(0, selStart) + composing + rawText.slice(selEnd)
+          : rawText;
+      const isPlaceholder = node.type === 'TextInput' && effectiveText.length === 0;
+      const display = effectiveText.length > 0 ? effectiveText : node.placeholder || '';
+      const isFocusedInput = node.type === 'TextInput' && Boolean(node.focused);
+
+      if (display || isFocusedInput) {
         const fontSize = st.fontSize || 16;
         const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
         const padR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
@@ -627,30 +686,103 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
         const innerH = Math.max(1, r.height - padT - padB);
         const heightMult = st.lineHeight && st.lineHeight > 0 ? st.lineHeight / fontSize : undefined;
 
-        const pStyle = new ck.ParagraphStyle({
-          textAlign: skiaTextAlign(ck, st.textAlign),
-          maxLines: st.maxLines || undefined,
-          ellipsis: st.ellipsis || (st.maxLines ? '…' : undefined),
-          textStyle: {
-            color: skiaColor(ck, isPlaceholder ? '#8E8E93' : st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
-            fontFamilies: st.fontFamily ? [st.fontFamily, 'SF Pro', 'sans-serif'] : ['SF Pro', 'SF Pro Text', 'sans-serif'],
-            fontSize,
-            fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
-            heightMultiplier: heightMult,
-            halfLeading: heightMult !== undefined,
-          },
-        });
-        const builder = ck.ParagraphBuilder.MakeFromFontProvider(pStyle, skiaFontProvider);
-        builder.addText(display);
-        const paragraph = builder.build();
+        let builder = null;
+        let paragraph = null;
+        let selPaint = null;
+        let caretPaint = null;
+        let paraH = Math.round(fontSize * 1.25);
+        let yPos = node.type === 'TextInput' ? padT + Math.max(0, (innerH - paraH) / 2) : padT;
+
+        const measureCaretOffset = (p, idx) => {
+          const clamped = Math.max(0, Math.min(effectiveText.length, Math.floor(idx)));
+          if (clamped <= 0 || !p) return 0;
+          try {
+            const rects = p.getRectsForRange(
+              0,
+              clamped,
+              ck.RectHeightStyle.Max,
+              ck.RectWidthStyle.Tight
+            );
+            if (Array.isArray(rects) && rects.length > 0) {
+              const last = rects[rects.length - 1];
+              const box = last && last.rect ? last.rect : last;
+              if (box && typeof box[2] === 'number' && Number.isFinite(box[2])) {
+                return Math.max(0, box[2]);
+              }
+            }
+          } catch {
+            // Fall back to longest line
+          }
+          return Math.max(0, p.getLongestLine());
+        };
+
         try {
-          paragraph.layout(innerW);
-          const paraH = paragraph.getHeight();
-          const yPos = node.type === 'TextInput' ? padT + Math.max(0, (innerH - paraH) / 2) : padT;
-          skCanvas.drawParagraph(paragraph, padL, yPos);
+          if (display) {
+            const pStyle = new ck.ParagraphStyle({
+              textAlign: skiaTextAlign(ck, st.textAlign),
+              maxLines: st.maxLines || undefined,
+              ellipsis: st.ellipsis || (st.maxLines ? '…' : undefined),
+              textStyle: {
+                color: skiaColor(ck, isPlaceholder ? '#8E8E93' : st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
+                fontFamilies: st.fontFamily ? [st.fontFamily, 'SF Pro', 'sans-serif'] : ['SF Pro', 'SF Pro Text', 'sans-serif'],
+                fontSize,
+                fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
+                heightMultiplier: heightMult,
+                halfLeading: heightMult !== undefined,
+              },
+            });
+            builder = ck.ParagraphBuilder.MakeFromFontProvider(pStyle, skiaFontProvider);
+            builder.addText(display);
+            paragraph = builder.build();
+            paragraph.layout(innerW);
+            paraH = paragraph.getHeight() || paraH;
+            yPos = node.type === 'TextInput' ? padT + Math.max(0, (innerH - paraH) / 2) : padT;
+
+            if (isFocusedInput && !isPlaceholder && selEnd > selStart) {
+              const sx = measureCaretOffset(paragraph, selStart);
+              const ex = measureCaretOffset(paragraph, selEnd);
+              if (ex > sx) {
+                selPaint = new ck.Paint();
+                selPaint.setAntiAlias(true);
+                selPaint.setStyle(ck.PaintStyle.Fill);
+                selPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 0.22));
+                skCanvas.drawRect(
+                  ck.LTRBRect(padL + sx, yPos, Math.min(padL + innerW, padL + ex), yPos + paraH),
+                  selPaint
+                );
+              }
+            }
+
+            skCanvas.drawParagraph(paragraph, padL, yPos);
+          }
+
+          if (isFocusedInput && node.caretVisible !== false) {
+            const caretIndex = composing.length > 0 ? selStart + composing.length : selEnd;
+            const caretOffsetX =
+              !isPlaceholder && paragraph && effectiveText.length > 0
+                ? measureCaretOffset(paragraph, caretIndex)
+                : 0;
+            const caretW = 2;
+            const caretX = Math.min(
+              padL + innerW - caretW,
+              padL + caretOffsetX + (caretOffsetX > 0 ? 1 : 0)
+            );
+            const caretH = Math.min(innerH, Math.max(fontSize * 1.15, paraH));
+            const caretTop = padT + Math.max(0, (innerH - caretH) / 2);
+            caretPaint = new ck.Paint();
+            caretPaint.setAntiAlias(true);
+            caretPaint.setStyle(ck.PaintStyle.Fill);
+            caretPaint.setColor(ck.Color4f(10 / 255, 132 / 255, 1, 1));
+            skCanvas.drawRRect(
+              ck.RRectXY(ck.LTRBRect(caretX, caretTop, caretX + caretW, caretTop + caretH), 1, 1),
+              caretPaint
+            );
+          }
         } finally {
-          paragraph.delete();
-          builder.delete();
+          if (caretPaint) caretPaint.delete();
+          if (selPaint) selPaint.delete();
+          if (paragraph) paragraph.delete();
+          if (builder) builder.delete();
         }
       }
     }
