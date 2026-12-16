@@ -580,7 +580,7 @@ interface OpenFd {
   bytes?: Uint8Array;
   offset: number;
   ino: bigint;
-  hostChannel?: 'db_exec' | 'db_query' | 'media_pick' | 'video_cmd';
+  hostChannel?: 'db_exec' | 'db_query' | 'media_pick' | 'video_cmd' | 'sensor_read' | 'ble_scan';
 }
 
 export interface SwiftWasmMediaAssetPayload {
@@ -747,6 +747,313 @@ export function createMockBusMediaBridge(bus: MockBridgeBusMediaAdapter): SwiftW
   };
 }
 
+export interface SwiftWasmSensorReadRequest {
+  op?: string;
+  sensor?: 'accelerometer' | 'gyroscope' | 'magnetometer' | 'deviceMotion' | string;
+  intervalMs?: number;
+}
+
+export interface SwiftWasmBleScanRequest {
+  op?:
+    | 'scan'
+    | 'connect'
+    | 'disconnect'
+    | 'discoverServices'
+    | 'discoverCharacteristics'
+    | 'readValue'
+    | 'setNotifyValue'
+    | 'writeValue'
+    | 'poll'
+    | string;
+  peripheralId?: string;
+  serviceUUID?: string;
+  serviceUUIDs?: string[];
+  characteristicUUID?: string;
+  characteristicUUIDs?: string[];
+  enabled?: boolean;
+  base64?: string;
+  withResponse?: boolean;
+}
+
+export interface SwiftWasmSensorBridge {
+  sensorRead(req: SwiftWasmSensorReadRequest): Record<string, unknown>;
+  bleScan(req: SwiftWasmBleScanRequest): Record<string, unknown>;
+  dispose?(): void;
+}
+
+export interface MockBridgeBusSensorAdapter {
+  getSensorReading(sensor: 'accelerometer' | 'gyroscope' | 'magnetometer'): {
+    x: number;
+    y: number;
+    z: number;
+    intervalMs: number;
+    timestamp: number;
+  };
+  setSensorUpdateInterval?(
+    sensor: 'accelerometer' | 'gyroscope' | 'magnetometer',
+    intervalMs: number
+  ): void;
+  getBlePeripherals(): Array<{
+    id: string;
+    name: string | null;
+    rssi: number;
+    services: string[];
+    characteristics: Array<{
+      uuid: string;
+      serviceUuid?: string;
+      value?: string | null;
+      notifyValue?: string | null;
+      isReadable?: boolean;
+      isWritableWithResponse?: boolean;
+      isWritableWithoutResponse?: boolean;
+      isNotifiable?: boolean;
+    }>;
+    notifyValue?: string | null;
+    connected?: boolean;
+    advertising?: boolean;
+  }>;
+  upsertBlePeripheral(peripheral: any): any;
+  addBleNotifyListener?(
+    listener: (event: {
+      peripheralId: string;
+      characteristicUuid?: string;
+      value?: string | null;
+      notifyValue?: string | null;
+      timestamp: number;
+    }) => void
+  ): () => void;
+  recordCall?(entry: {
+    module: any;
+    method: string;
+    args?: unknown[];
+    status: 'ok' | 'error';
+    result?: unknown;
+    error?: string;
+  }): unknown;
+}
+
+function parseMockBlePayloadToWire(raw: string | null | undefined): {
+  base64?: string;
+  value?: string;
+} {
+  if (raw === null || raw === undefined) return {};
+  const trimmed = raw.trim();
+  if (trimmed.toLowerCase().startsWith('hex:')) {
+    const hex = trimmed.slice(4).replace(/[^0-9a-fA-F]/g, '');
+    const byteCount = Math.floor(hex.length / 2);
+    const bytes = new Uint8Array(byteCount);
+    for (let i = 0; i < byteCount; i++) {
+      bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return { base64: bytesToBase64(bytes) };
+  }
+  if (trimmed.toLowerCase().startsWith('base64:')) {
+    return { base64: trimmed.slice(7).trim() };
+  }
+  return {
+    value: raw,
+    base64: bytesToBase64(new TextEncoder().encode(raw)),
+  };
+}
+
+/**
+ * Adapts a `MockBridgeBus` instance into a `SwiftWasmSensorBridge` so
+ * `CoreMotion` (`openpeach_host.sensor_read`) and `CoreBluetooth` (`openpeach_host.ble_scan`)
+ * share live reactive state with the Simulator Mock Control Panel.
+ */
+export function createMockBusSensorBridge(bus: MockBridgeBusSensorAdapter): SwiftWasmSensorBridge {
+  const pendingNotifications = new Map<
+    string,
+    Array<{ characteristicUUID?: string; base64?: string; value?: string; timestamp: number }>
+  >();
+
+  const unsubNotify = bus.addBleNotifyListener?.((event) => {
+    const list = pendingNotifications.get(event.peripheralId) ?? [];
+    const wire = parseMockBlePayloadToWire(event.value ?? event.notifyValue);
+    list.push({
+      ...(event.characteristicUuid ? { characteristicUUID: event.characteristicUuid.toUpperCase() } : {}),
+      ...wire,
+      timestamp: event.timestamp,
+    });
+    pendingNotifications.set(event.peripheralId, list);
+  });
+
+  const findPeripheral = (peripheralId: string | undefined) => {
+    if (!peripheralId) return undefined;
+    return bus.getBlePeripherals().find((p) => p.id === peripheralId);
+  };
+
+  return {
+    sensorRead(req: SwiftWasmSensorReadRequest): Record<string, unknown> {
+      const sensor = req.sensor ?? 'accelerometer';
+      if (
+        typeof req.intervalMs === 'number' &&
+        req.intervalMs > 0 &&
+        (sensor === 'accelerometer' || sensor === 'gyroscope' || sensor === 'magnetometer')
+      ) {
+        bus.setSensorUpdateInterval?.(sensor, req.intervalMs);
+      }
+      const accelerometer = bus.getSensorReading('accelerometer');
+      const gyroscope = bus.getSensorReading('gyroscope');
+      const magnetometer = bus.getSensorReading('magnetometer');
+      bus.recordCall?.({
+        module: 'expo-sensors',
+        method: `sensor_read:${sensor}`,
+        args: [req],
+        status: 'ok',
+        result: { accelerometer, gyroscope },
+      });
+      return {
+        ok: true,
+        accelerometer,
+        gyroscope,
+        magnetometer,
+      };
+    },
+
+    bleScan(req: SwiftWasmBleScanRequest): Record<string, unknown> {
+      const op = req.op ?? 'scan';
+      if (op === 'scan') {
+        const filterSet =
+          Array.isArray(req.serviceUUIDs) && req.serviceUUIDs.length > 0
+            ? new Set(req.serviceUUIDs.map((s) => s.toUpperCase()))
+            : null;
+        const peripherals = bus
+          .getBlePeripherals()
+          .filter((p) => p.advertising !== false)
+          .filter((p) => {
+            if (!filterSet) return true;
+            return p.services.some((s) => filterSet.has(s.toUpperCase()));
+          })
+          .map((p) => ({
+            id: p.id,
+            name: p.name,
+            rssi: p.rssi,
+            services: p.services,
+            connected: Boolean(p.connected),
+            advertising: p.advertising !== false,
+          }));
+        bus.recordCall?.({
+          module: 'react-native-ble-plx',
+          method: 'ble_scan:scan',
+          args: [req],
+          status: 'ok',
+          result: { count: peripherals.length },
+        });
+        return { ok: true, state: 'poweredOn', peripherals };
+      }
+
+      if (op === 'connect') {
+        const p = findPeripheral(req.peripheralId);
+        if (!p) {
+          return { ok: false, error: `Peripheral "${req.peripheralId ?? ''}" not found` };
+        }
+        bus.upsertBlePeripheral({ ...p, connected: true });
+        bus.recordCall?.({
+          module: 'react-native-ble-plx',
+          method: 'ble_scan:connect',
+          args: [p.id],
+          status: 'ok',
+        });
+        return { ok: true, connected: true, peripheralId: p.id };
+      }
+
+      if (op === 'disconnect') {
+        const p = findPeripheral(req.peripheralId);
+        if (p) {
+          bus.upsertBlePeripheral({ ...p, connected: false });
+        }
+        if (req.peripheralId) {
+          pendingNotifications.delete(req.peripheralId);
+        }
+        bus.recordCall?.({
+          module: 'react-native-ble-plx',
+          method: 'ble_scan:disconnect',
+          args: [req.peripheralId],
+          status: 'ok',
+        });
+        return { ok: true, connected: false };
+      }
+
+      if (op === 'discoverServices') {
+        const p = findPeripheral(req.peripheralId);
+        if (!p) return { ok: false, services: [] };
+        return { ok: true, services: p.services };
+      }
+
+      if (op === 'discoverCharacteristics') {
+        const p = findPeripheral(req.peripheralId);
+        if (!p) return { ok: false, characteristics: [] };
+        const svcUpper = req.serviceUUID?.toUpperCase();
+        const chars = p.characteristics
+          .filter((c) => !svcUpper || !c.serviceUuid || c.serviceUuid.toUpperCase() === svcUpper)
+          .map((c) => ({
+            uuid: c.uuid,
+            serviceUuid: c.serviceUuid ?? svcUpper ?? '',
+            isReadable: c.isReadable ?? true,
+            isWritableWithResponse: c.isWritableWithResponse ?? false,
+            isWritableWithoutResponse: c.isWritableWithoutResponse ?? false,
+            isNotifiable: c.isNotifiable ?? true,
+            ...parseMockBlePayloadToWire(c.value ?? c.notifyValue ?? p.notifyValue ?? null),
+          }));
+        return { ok: true, characteristics: chars };
+      }
+
+      if (op === 'readValue') {
+        const p = findPeripheral(req.peripheralId);
+        if (!p) return { ok: false };
+        const charUpper = req.characteristicUUID?.toUpperCase();
+        const ch = p.characteristics.find((c) => c.uuid.toUpperCase() === charUpper);
+        const raw = ch?.value ?? p.notifyValue ?? null;
+        return { ok: true, ...parseMockBlePayloadToWire(raw) };
+      }
+
+      if (op === 'setNotifyValue') {
+        const p = findPeripheral(req.peripheralId);
+        if (!p) return { ok: false, notifications: [] };
+        const queued = req.enabled ? (pendingNotifications.get(p.id) ?? []) : [];
+        if (req.enabled) {
+          pendingNotifications.set(p.id, []);
+        }
+        return { ok: true, enabled: Boolean(req.enabled), notifications: queued };
+      }
+
+      if (op === 'writeValue') {
+        const p = findPeripheral(req.peripheralId);
+        if (!p) return { ok: false };
+        const charUpper = req.characteristicUUID?.toUpperCase();
+        const updatedChars = p.characteristics.map((c) =>
+          c.uuid.toUpperCase() === charUpper && req.base64
+            ? { ...c, value: `base64:${req.base64}` }
+            : c
+        );
+        bus.upsertBlePeripheral({ ...p, characteristics: updatedChars });
+        return { ok: true };
+      }
+
+      if (op === 'poll') {
+        const p = findPeripheral(req.peripheralId);
+        if (!p || !p.connected) {
+          if (req.peripheralId) {
+            pendingNotifications.delete(req.peripheralId);
+          }
+          return { ok: true, connected: false, disconnected: true, notifications: [] };
+        }
+        const queued = pendingNotifications.get(p.id) ?? [];
+        pendingNotifications.set(p.id, []);
+        return { ok: true, connected: true, disconnected: false, notifications: queued };
+      }
+
+      return { ok: true };
+    },
+
+    dispose(): void {
+      unsubNotify?.();
+      pendingNotifications.clear();
+    },
+  };
+}
+
 const ERRNO_SUCCESS = 0;
 const ERRNO_BADF = 8;
 const ERRNO_INVAL = 28;
@@ -790,6 +1097,8 @@ export interface InstantiateSwiftWasmOptions {
   };
   /** Optional PhotosUI/AVKit media bridge (`media_pick` & `video_cmd`) backed by `MockBridgeBus`. */
   mediaBridge?: SwiftWasmMediaBridge;
+  /** Optional CoreMotion/CoreBluetooth sensor bridge (`sensor_read` & `ble_scan`) backed by `MockBridgeBus`. */
+  sensorBridge?: SwiftWasmSensorBridge;
   /** When true (default), invokes `op_app_init()` automatically after WASI `_start` if exported. */
   autoInit?: boolean;
 }
@@ -999,7 +1308,9 @@ export async function instantiateSwiftWasmLandmarks(
         norm === '.openpeach_host/db_exec' ||
         norm === '.openpeach_host/db_query' ||
         norm === '.openpeach_host/media_pick' ||
-        norm === '.openpeach_host/video_cmd'
+        norm === '.openpeach_host/video_cmd' ||
+        norm === '.openpeach_host/sensor_read' ||
+        norm === '.openpeach_host/ble_scan'
       ) {
         const channel = norm.endsWith('db_exec')
           ? 'db_exec'
@@ -1007,7 +1318,11 @@ export async function instantiateSwiftWasmLandmarks(
             ? 'db_query'
             : norm.endsWith('media_pick')
               ? 'media_pick'
-              : 'video_cmd';
+              : norm.endsWith('video_cmd')
+                ? 'video_cmd'
+                : norm.endsWith('sensor_read')
+                  ? 'sensor_read'
+                  : 'ble_scan';
         const fd = nextFd++;
         fds.set(fd, {
           kind: 'file',
@@ -1169,7 +1484,36 @@ export async function instantiateSwiftWasmLandmarks(
           combined.set(chunk, pos);
           pos += chunk.length;
         }
-        if (entry.hostChannel === 'media_pick' || entry.hostChannel === 'video_cmd') {
+        if (entry.hostChannel === 'sensor_read' || entry.hostChannel === 'ble_scan') {
+          try {
+            const reqObj = JSON.parse(decoder.decode(combined));
+            if (entry.hostChannel === 'sensor_read') {
+              const respObj = options.sensorBridge?.sensorRead
+                ? options.sensorBridge.sensorRead(reqObj)
+                : {
+                    ok: true,
+                    accelerometer: { x: 0, y: 0, z: -1, intervalMs: 100, timestamp: Date.now() },
+                    gyroscope: { x: 0, y: 0, z: 0, intervalMs: 100, timestamp: Date.now() },
+                    magnetometer: { x: 0, y: 0, z: 0, intervalMs: 100, timestamp: Date.now() },
+                  };
+              entry.bytes = encoder.encode(JSON.stringify(respObj));
+            } else {
+              const respObj = options.sensorBridge?.bleScan
+                ? options.sensorBridge.bleScan(reqObj)
+                : { ok: true, state: 'poweredOn', peripherals: [] };
+              entry.bytes = encoder.encode(JSON.stringify(respObj));
+            }
+            entry.offset = 0;
+          } catch (err) {
+            entry.bytes = encoder.encode(
+              JSON.stringify({
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+            entry.offset = 0;
+          }
+        } else if (entry.hostChannel === 'media_pick' || entry.hostChannel === 'video_cmd') {
           try {
             const reqObj = JSON.parse(decoder.decode(combined));
             if (entry.hostChannel === 'media_pick') {

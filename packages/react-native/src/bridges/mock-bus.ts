@@ -294,6 +294,7 @@ export interface MockBlePeripheral {
   characteristics: MockBleCharacteristic[];
   notifyValue: string | null;
   connected?: boolean;
+  advertising?: boolean;
 }
 
 export type BlePeripheralListener = (peripherals: MockBlePeripheral[]) => void;

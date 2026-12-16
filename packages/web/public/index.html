@@ -831,6 +831,35 @@
       <div id="mock-deeplink-last" class="mock-meta">No deep link triggered yet</div>
     </section>
 
+    <section class="mock-section" aria-label="Sensors and Bluetooth Controls">
+      <div class="mock-row-header">
+        <div class="section-title" style="margin: 0;">Sensors (Motion &amp; BLE)</div>
+        <span id="mock-sensor-summary" class="mock-meta">Accel (0.00, 0.00, -1.00)</span>
+      </div>
+      <div id="mock-sensor-presets" class="mock-chips"></div>
+      <div class="input-row" style="gap: 4px; margin-top: 4px;">
+        <label for="mock-accel-x" class="mock-meta">AX</label>
+        <input id="mock-accel-x" type="range" min="-3" max="3" step="0.1" value="0" aria-label="Accelerometer X" />
+        <label for="mock-accel-y" class="mock-meta">AY</label>
+        <input id="mock-accel-y" type="range" min="-3" max="3" step="0.1" value="0" aria-label="Accelerometer Y" />
+        <label for="mock-accel-z" class="mock-meta">AZ</label>
+        <input id="mock-accel-z" type="range" min="-3" max="3" step="0.1" value="-1" aria-label="Accelerometer Z" />
+      </div>
+      <div class="input-row" style="gap: 4px; margin-top: 4px;">
+        <label for="mock-gyro-x" class="mock-meta">GX</label>
+        <input id="mock-gyro-x" type="range" min="-5" max="5" step="0.1" value="0" aria-label="Gyroscope X" />
+        <label for="mock-gyro-y" class="mock-meta">GY</label>
+        <input id="mock-gyro-y" type="range" min="-5" max="5" step="0.1" value="0" aria-label="Gyroscope Y" />
+        <label for="mock-gyro-z" class="mock-meta">GZ</label>
+        <input id="mock-gyro-z" type="range" min="-5" max="5" step="0.1" value="0" aria-label="Gyroscope Z" />
+      </div>
+      <div class="input-row" style="margin-top: 6px;">
+        <button id="mock-ble-add-hr" type="button">+ Heart Rate (180D)</button>
+        <span id="mock-ble-count" class="mock-meta">0 BLE devices</span>
+      </div>
+      <div id="mock-ble-list" style="display: flex; flex-direction: column; gap: 6px; margin-top: 4px;"></div>
+    </section>
+
     <section class="mock-section" aria-label="Haptics, Share and FileSystem Event Log">
       <div class="mock-row-header">
         <div class="section-title" style="margin: 0;">Haptics / Share / FS</div>

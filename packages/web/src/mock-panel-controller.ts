@@ -100,6 +100,69 @@ export const GPS_PRESETS: readonly GpsPreset[] = [
   },
 ] as const;
 
+export type SensorPresetId = 'flat' | 'portrait' | 'tilt-left' | 'tilt-right' | 'shake';
+
+export interface SensorPreset {
+  id: SensorPresetId;
+  label: string;
+  accelerometer: { x: number; y: number; z: number };
+  gyroscope: { x: number; y: number; z: number };
+}
+
+export const SENSOR_PRESETS: readonly SensorPreset[] = [
+  {
+    id: 'flat',
+    label: 'Flat',
+    accelerometer: { x: 0, y: 0, z: -1 },
+    gyroscope: { x: 0, y: 0, z: 0 },
+  },
+  {
+    id: 'portrait',
+    label: 'Portrait',
+    accelerometer: { x: 0, y: -1, z: 0 },
+    gyroscope: { x: 0, y: 0, z: 0 },
+  },
+  {
+    id: 'tilt-left',
+    label: 'Tilt Left',
+    accelerometer: { x: -0.7, y: -0.6, z: -0.3 },
+    gyroscope: { x: 0.1, y: -0.8, z: 0.2 },
+  },
+  {
+    id: 'tilt-right',
+    label: 'Tilt Right',
+    accelerometer: { x: 0.7, y: -0.6, z: -0.3 },
+    gyroscope: { x: 0.1, y: 0.8, z: -0.2 },
+  },
+  {
+    id: 'shake',
+    label: 'Shake!',
+    accelerometer: { x: 2.4, y: -1.9, z: 1.5 },
+    gyroscope: { x: 3.2, y: -2.8, z: 4.1 },
+  },
+] as const;
+
+export const BLE_PRESET_PERIPHERALS: readonly MockBlePeripheral[] = [
+  {
+    id: 'ble-hr-180d',
+    name: 'OpenPeach HR Monitor',
+    rssi: -52,
+    services: ['180D'],
+    characteristics: [
+      {
+        uuid: '2A37',
+        serviceUuid: '180D',
+        value: 'hex:0048',
+        isReadable: true,
+        isNotifiable: true,
+      },
+    ],
+    notifyValue: 'hex:0048',
+    connected: false,
+    advertising: true,
+  },
+];
+
 export interface MockImageSample {
   id: string;
   label: string;
@@ -734,7 +797,36 @@ export class MockPanelController {
   }
 
   setSensorReading(sensor: SensorType, reading: SensorReadingInput): SensorReading {
-    return this.bus.setSensorReading(sensor, reading);
+    const next = this.bus.setSensorReading(sensor, reading);
+    this.bus.recordCall({
+      module: 'expo-sensors',
+      method: `setMockSensor:${sensor}`,
+      args: [reading],
+      status: 'ok',
+      result: next,
+    });
+    return next;
+  }
+
+  applySensorPreset(
+    presetId: SensorPresetId
+  ):
+    | { ok: true; accelerometer: SensorReading; gyroscope: SensorReading }
+    | { ok: false; error: string } {
+    const preset = SENSOR_PRESETS.find((p) => p.id === presetId);
+    if (!preset) {
+      return { ok: false, error: `Unknown sensor preset "${presetId}".` };
+    }
+    const accelerometer = this.bus.setSensorReading('accelerometer', preset.accelerometer);
+    const gyroscope = this.bus.setSensorReading('gyroscope', preset.gyroscope);
+    this.bus.recordCall({
+      module: 'expo-sensors',
+      method: 'applySensorPreset',
+      args: [presetId],
+      status: 'ok',
+      result: { accelerometer, gyroscope },
+    });
+    return { ok: true, accelerometer, gyroscope };
   }
 
   setSensorUpdateInterval(sensor: SensorType, intervalMs: number): void {
@@ -743,6 +835,68 @@ export class MockPanelController {
 
   upsertBlePeripheral(peripheral: MockBlePeripheral): MockBlePeripheral {
     return this.bus.upsertBlePeripheral(peripheral);
+  }
+
+  addMockBlePeripheral(
+    peripheral: Partial<MockBlePeripheral> & { id: string; services: string[] }
+  ): MockBlePeripheral {
+    const normalized: MockBlePeripheral = {
+      id: peripheral.id,
+      name: peripheral.name ?? peripheral.id,
+      rssi: typeof peripheral.rssi === 'number' ? peripheral.rssi : -55,
+      services: peripheral.services.map((s) => s.toUpperCase()),
+      characteristics:
+        peripheral.characteristics && peripheral.characteristics.length > 0
+          ? peripheral.characteristics
+          : [
+              {
+                uuid: '2A37',
+                serviceUuid: peripheral.services[0]?.toUpperCase() ?? '180D',
+                value: peripheral.notifyValue ?? null,
+                isReadable: true,
+                isNotifiable: true,
+              },
+            ],
+      notifyValue: peripheral.notifyValue ?? null,
+      connected: Boolean(peripheral.connected),
+      advertising: peripheral.advertising !== false,
+    };
+    const stored = this.bus.upsertBlePeripheral(normalized);
+    this.bus.recordCall({
+      module: 'react-native-ble-plx',
+      method: 'addMockBlePeripheral',
+      args: [stored.id, stored.services],
+      status: 'ok',
+      result: { id: stored.id, rssi: stored.rssi, advertising: stored.advertising },
+    });
+    return stored;
+  }
+
+  toggleBlePeripheralAdvertising(id: string): MockBlePeripheral | null {
+    const existing = this.bus.getBlePeripherals().find((p) => p.id === id);
+    if (!existing) return null;
+    const nextAdvertising = existing.advertising === false;
+    return this.bus.upsertBlePeripheral({ ...existing, advertising: nextAdvertising });
+  }
+
+  setBlePeripheralRssi(id: string, rssi: number): MockBlePeripheral | null {
+    const existing = this.bus.getBlePeripherals().find((p) => p.id === id);
+    if (!existing) return null;
+    return this.bus.upsertBlePeripheral({ ...existing, rssi: Math.round(rssi) });
+  }
+
+  setBlePeripheralConnected(id: string, connected: boolean): MockBlePeripheral | null {
+    const existing = this.bus.getBlePeripherals().find((p) => p.id === id);
+    if (!existing) return null;
+    const updated = this.bus.upsertBlePeripheral({ ...existing, connected });
+    this.bus.recordCall({
+      module: 'react-native-ble-plx',
+      method: connected ? 'connectMockBlePeripheral' : 'disconnectMockBlePeripheral',
+      args: [id],
+      status: 'ok',
+      result: { id, connected },
+    });
+    return updated;
   }
 
   removeBlePeripheral(id: string): boolean {
@@ -755,6 +909,12 @@ export class MockPanelController {
     characteristicUuid?: string
   ): void {
     this.bus.emitBleNotification(peripheralId, notifyValue, characteristicUuid);
+    this.bus.recordCall({
+      module: 'react-native-ble-plx',
+      method: 'emitBleNotification',
+      args: [peripheralId, characteristicUuid ?? 'default', notifyValue],
+      status: 'ok',
+    });
   }
 
   dispose(): void {

@@ -91,14 +91,17 @@ import {
   SecureStore,
 } from '../../react-native/src/bridges/storage.ts';
 import {
+  BLE_PRESET_PERIPHERALS,
   createMockPanelController,
   GPS_PRESETS,
   NETWORK_PRESETS,
   MOCK_IMAGE_SAMPLES,
   MockPanelController,
+  SENSOR_PRESETS,
   validateDeepLinkUrl,
   type MockPanelState,
   type NetworkPresetId,
+  type SensorPresetId,
 } from './mock-panel-controller.ts';
 
 export interface LandmarkRecord {
@@ -3770,6 +3773,63 @@ export function mountMockControlPanel(
   const cameraCurrentEl = document.getElementById('mock-camera-current');
   const sdkEventsEl = document.getElementById('mock-sdk-events');
   const sdkEventsCountsEl = document.getElementById('mock-sdk-events-counts');
+  // Wave 3c CoreMotion & CoreBluetooth Mock Panel DOM controls
+  const sensorSummaryEl = document.getElementById('mock-sensor-summary');
+  const sensorPresetsEl = document.getElementById('mock-sensor-presets');
+  const accelXInput = document.getElementById('mock-accel-x') as HTMLInputElement | null;
+  const accelYInput = document.getElementById('mock-accel-y') as HTMLInputElement | null;
+  const accelZInput = document.getElementById('mock-accel-z') as HTMLInputElement | null;
+  const gyroXInput = document.getElementById('mock-gyro-x') as HTMLInputElement | null;
+  const gyroYInput = document.getElementById('mock-gyro-y') as HTMLInputElement | null;
+  const gyroZInput = document.getElementById('mock-gyro-z') as HTMLInputElement | null;
+  const bleAddHrBtn = document.getElementById('mock-ble-add-hr');
+  const bleCountEl = document.getElementById('mock-ble-count');
+  const bleListEl = document.getElementById('mock-ble-list');
+
+  // Render Sensor preset buttons (Flat / Portrait / Tilt / Shake!)
+  if (sensorPresetsEl) {
+    sensorPresetsEl.innerHTML = '';
+    for (const preset of SENSOR_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mock-chip';
+      btn.dataset.sensorPreset = preset.id;
+      btn.textContent = preset.label;
+      btn.addEventListener('click', () => {
+        controller.applySensorPreset(preset.id as SensorPresetId);
+      });
+      sensorPresetsEl.appendChild(btn);
+    }
+  }
+
+  const pushAccelFromSliders = () => {
+    controller.setSensorReading('accelerometer', {
+      x: Number(accelXInput?.value ?? 0),
+      y: Number(accelYInput?.value ?? 0),
+      z: Number(accelZInput?.value ?? -1),
+    });
+  };
+  accelXInput?.addEventListener('input', pushAccelFromSliders);
+  accelYInput?.addEventListener('input', pushAccelFromSliders);
+  accelZInput?.addEventListener('input', pushAccelFromSliders);
+
+  const pushGyroFromSliders = () => {
+    controller.setSensorReading('gyroscope', {
+      x: Number(gyroXInput?.value ?? 0),
+      y: Number(gyroYInput?.value ?? 0),
+      z: Number(gyroZInput?.value ?? 0),
+    });
+  };
+  gyroXInput?.addEventListener('input', pushGyroFromSliders);
+  gyroYInput?.addEventListener('input', pushGyroFromSliders);
+  gyroZInput?.addEventListener('input', pushGyroFromSliders);
+
+  bleAddHrBtn?.addEventListener('click', () => {
+    const preset = BLE_PRESET_PERIPHERALS[0];
+    if (preset) {
+      controller.addMockBlePeripheral(preset);
+    }
+  });
 
   // Render Network preset buttons (Wi-Fi / Cellular / Offline)
   if (networkPresetsEl) {
@@ -4065,6 +4125,79 @@ export function mountMockControlPanel(
     if (sdkEventsCountsEl) {
       sdkEventsCountsEl.textContent = `${state.hapticLog.length} haptics · ${state.shareLog.length} shares · ${state.virtualFileCount} files`;
     }
+
+    // Sensors (CoreMotion & CoreBluetooth) controls
+    if (sensorSummaryEl) {
+      const a = state.sensors.accelerometer;
+      sensorSummaryEl.textContent = `Accel (${a.x.toFixed(2)}, ${a.y.toFixed(2)}, ${a.z.toFixed(2)})`;
+    }
+    if (accelXInput && document.activeElement !== accelXInput) {
+      accelXInput.value = String(state.sensors.accelerometer.x);
+    }
+    if (accelYInput && document.activeElement !== accelYInput) {
+      accelYInput.value = String(state.sensors.accelerometer.y);
+    }
+    if (accelZInput && document.activeElement !== accelZInput) {
+      accelZInput.value = String(state.sensors.accelerometer.z);
+    }
+    if (gyroXInput && document.activeElement !== gyroXInput) {
+      gyroXInput.value = String(state.sensors.gyroscope.x);
+    }
+    if (gyroYInput && document.activeElement !== gyroYInput) {
+      gyroYInput.value = String(state.sensors.gyroscope.y);
+    }
+    if (gyroZInput && document.activeElement !== gyroZInput) {
+      gyroZInput.value = String(state.sensors.gyroscope.z);
+    }
+    if (bleCountEl) {
+      bleCountEl.textContent = `${state.blePeripherals.length} BLE device${state.blePeripherals.length === 1 ? '' : 's'}`;
+    }
+    if (bleListEl) {
+      bleListEl.innerHTML = '';
+      for (const p of state.blePeripherals) {
+        const row = document.createElement('div');
+        row.className = 'mock-ble-row';
+        row.dataset.bleId = p.id;
+        row.style.cssText = 'border:1px solid #334155;border-radius:6px;padding:6px;font-size:11px;';
+
+        const header = document.createElement('div');
+        header.textContent = `${p.name ?? p.id} (${p.services.join(',')}) · ${p.rssi}dBm · ${p.connected ? 'Connected' : 'Disconnected'}`;
+        row.appendChild(header);
+
+        const actions = document.createElement('div');
+        actions.className = 'input-row';
+        actions.style.marginTop = '4px';
+
+        const advBtn = document.createElement('button');
+        advBtn.type = 'button';
+        advBtn.textContent = p.advertising === false ? 'Adv: OFF' : 'Adv: ON';
+        advBtn.addEventListener('click', () => controller.toggleBlePeripheralAdvertising(p.id));
+        actions.appendChild(advBtn);
+
+        const connBtn = document.createElement('button');
+        connBtn.type = 'button';
+        connBtn.textContent = p.connected ? 'Disconnect' : 'Connect';
+        connBtn.addEventListener('click', () => controller.setBlePeripheralConnected(p.id, !p.connected));
+        actions.appendChild(connBtn);
+
+        const payloadInput = document.createElement('input');
+        payloadInput.type = 'text';
+        payloadInput.value = p.notifyValue ?? 'hex:0048';
+        payloadInput.style.width = '72px';
+        actions.appendChild(payloadInput);
+
+        const notifyBtn = document.createElement('button');
+        notifyBtn.type = 'button';
+        notifyBtn.textContent = 'Notify';
+        notifyBtn.addEventListener('click', () =>
+          controller.emitBleNotification(p.id, payloadInput.value, p.characteristics[0]?.uuid)
+        );
+        actions.appendChild(notifyBtn);
+
+        row.appendChild(actions);
+        bleListEl.appendChild(row);
+      }
+    }
     if (sdkEventsEl) {
       const lines: string[] = [];
       for (const h of state.hapticLog.slice(-6).reverse()) {
@@ -4249,6 +4382,8 @@ if (typeof window !== 'undefined') {
     mountMockControlPanel,
     GPS_PRESETS,
     NETWORK_PRESETS,
+    SENSOR_PRESETS,
+    BLE_PRESET_PERIPHERALS,
     MOCK_IMAGE_SAMPLES,
     validateDeepLinkUrl,
     mockBridgeBus,
