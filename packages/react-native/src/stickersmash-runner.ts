@@ -430,6 +430,8 @@ function createStickerSmashMetroPlugin(
           export const compileAndRegisterNativeModule = undefined;
           export const compileAndLoadDeviceModule = undefined;
           export const createMetroCompatPlugin = undefined;
+          export const createCommunityStubFallbackPlugin = undefined;
+          export const resetCommunityStubDiagnostics = undefined;
           export const bundleReactNativeApp = undefined;
           export const applyReactNativeFlexLayout = undefined;
           export const runReactNativeApp = undefined;
