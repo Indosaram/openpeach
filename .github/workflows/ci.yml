@@ -54,6 +54,7 @@ jobs:
             packages/core/test/swiftpm-external-resolver.test.ts \
             packages/core/test/swiftui-project-scanner.test.ts \
             packages/core/test/swiftwasm-cache.test.ts \
+            packages/core/test/swiftwasm-cache-lock.test.ts \
             packages/core/test/theme-dynamic-type.test.ts \
             packages/core/test/wasm.test.ts \
             packages/react-native/test/bridge-registry-precedence.test.ts \
@@ -70,6 +71,7 @@ jobs:
             packages/react-native/test/storage-bridges.test.ts \
             packages/cli/test/hmr-watcher.test.ts \
             packages/cli/test/openpeach-share.test.ts \
+            packages/cli/test/static-bundle-split.test.ts \
             packages/qa/test/ci-workflow.test.ts \
             packages/qa/test/manifest-v2-network-replay.test.ts \
             packages/qa/test/pr-comment.test.ts \
@@ -161,6 +163,16 @@ jobs:
 
       - name: Install dependencies (Bun only)
         run: bun install --frozen-lockfile
+
+      - name: Cache SwiftWasm artifacts and SwiftPM build directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            .openpeach-cache/swiftwasm
+            .build
+          key: ${{ runner.os }}-swiftwasm-${{ hashFiles('swift/**/*.swift', 'swift/**/Package.swift', 'packages/core/src/swiftwasm-builder.ts', 'bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftwasm-
 
       - name: Verify SwiftPM / Swift 6 framework tests
         run: bun run test:swift

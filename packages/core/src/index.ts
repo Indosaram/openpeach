@@ -337,9 +337,16 @@ export type {
 } from './swiftui-project-scanner.ts';
 
 export {
+  SHARED_SWIFTWASM_CACHE_ENV,
+  DEFAULT_SWIFTWASM_COMPILER_FLAGS,
   CORE_SDK_TARGETS,
   OPTIONAL_APPLE_FRAMEWORK_TARGETS,
   KNOWN_INCOMPATIBLE_SWIFT_PACKAGES,
+  resolveSharedSwiftWasmCacheDir,
+  computeProjectSwiftWasmContentHash,
+  computeSwiftWasmContentHash,
+  acquireBuildLock,
+  withBuildLock,
   discoverAvailableSdkTargets,
   detectAppSwiftLanguageMode,
   resolveExternalSwiftDependencies,
@@ -349,6 +356,9 @@ export {
   SwiftWasmBuildError,
 } from './swiftwasm-builder.ts';
 export type {
+  BuildLockOptions,
+  BuildLockHandle,
+  SwiftWasmContentHashInput,
   SwiftLanguageMode,
   AppleFrameworkTargetSpec,
   DiscoveredSdkTarget,
