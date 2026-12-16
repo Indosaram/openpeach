@@ -1438,6 +1438,14 @@ function paintNode(
 
     const children = node.children ?? [];
     if (children.length > 0) {
+      let paintOrder = children;
+      if (children.length > 1 && children.some((c) => (c.style?.zIndex ?? 0) !== 0)) {
+        paintOrder = children
+          .map((child, idx) => ({ child, idx, z: child.style?.zIndex ?? 0 }))
+          .sort((a, b) => (a.z !== b.z ? a.z - b.z : a.idx - b.idx))
+          .map((entry) => entry.child);
+      }
+
       const shouldClip = style.overflow === 'hidden' || style.overflow === 'scroll';
       if (shouldClip) {
         const selfClip: ClipBounds = {
@@ -1458,12 +1466,12 @@ function paintNode(
           radius,
           style.cornerCurve
         );
-        for (const child of children) {
+        for (const child of paintOrder) {
           paintNode(ck, canvas, provider, child, options, childClip, telemetry);
         }
         canvas.restore();
       } else {
-        for (const child of children) {
+        for (const child of paintOrder) {
           paintNode(ck, canvas, provider, child, options, clipBounds, telemetry);
         }
       }

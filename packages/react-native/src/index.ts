@@ -5,7 +5,13 @@
  * (computeLayout, hitTest, findByTestId, buildAccessibilityTree, stepSpring).
  */
 
-import type { VirtualizationMetadata } from '../../core/src/scene.ts';
+import {
+  buildIOSAlertDialog,
+  buildIOSBackdrop,
+  buildIOSSheetCard,
+  type IOSAlertButtonSpec,
+} from '../../core/src/ios-chrome.ts';
+import type { SceneNodeInput, VirtualizationMetadata } from '../../core/src/scene.ts';
 import { computeVirtualWindow } from '../../core/src/scroll-physics.ts';
 
 export interface SceneStyle {
@@ -69,6 +75,8 @@ export interface SceneNode {
   scrollOffset?: number;
   virtualization?: VirtualizationMetadata;
   disabled?: boolean;
+  trapsHitTest?: boolean;
+  overlayRole?: 'backdrop' | 'modal' | 'sheet' | 'alert';
   onPress?: () => void;
   onPressIn?: () => void;
   onPressOut?: () => void;
@@ -1123,6 +1131,182 @@ export function useEffect(_effect: () => void | (() => void), _deps?: unknown[])
   // No-op during synchronous SceneTree snapshot rendering
 }
 
+// ============================================================================
+// Modal & Alert Overlays (iOS 27.2 Continuous-Squircle Sheets & Alerts)
+// ============================================================================
+
+export interface ModalProps {
+  key?: string;
+  testID?: string;
+  visible?: boolean;
+  transparent?: boolean;
+  animationType?: 'none' | 'slide' | 'fade';
+  presentationStyle?: 'fullScreen' | 'pageSheet' | 'formSheet' | 'overFullScreen';
+  sheetHeight?: number;
+  title?: string;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  onRequestClose?: () => void;
+  style?: StyleProp<SceneStyle>;
+  children?: SceneChild;
+}
+
+export function Modal(props: ModalProps = {}, ...children: SceneChild[]): SceneNode {
+  const visible = props.visible !== false;
+  if (!visible) {
+    return {
+      type: 'View',
+      key: props.key,
+      testID: props.testID ?? 'rn-modal-hidden',
+      trapsHitTest: false,
+      style: {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        opacity: 0,
+      },
+      children: [],
+    };
+  }
+
+  const allChildren =
+    props.children !== undefined ? [props.children, ...children] : children;
+  const normalized = normalizeChildren(allChildren);
+  const width = props.viewportWidth ?? 402;
+  const height = props.viewportHeight ?? 874;
+
+  if (props.presentationStyle === 'pageSheet' || props.presentationStyle === 'formSheet') {
+    const sheetNode = buildIOSSheetCard({
+      width,
+      height,
+      sheetHeight: props.sheetHeight,
+      title: props.title,
+      children: normalized as unknown as SceneNodeInput[],
+      onDismiss: props.onRequestClose,
+      zIndex: 1050,
+      testID: props.testID ?? 'rn-modal-sheet',
+    });
+    return sheetNode as unknown as SceneNode;
+  }
+
+  const resolvedStyle = resolveStyle(props.style);
+  const backdrop = buildIOSBackdrop({
+    width,
+    height,
+    color: props.transparent ? 'rgba(0, 0, 0, 0.42)' : '#FFFFFF',
+    zIndex: 1000,
+    testID: props.testID ? `${props.testID}-backdrop` : 'rn-modal-backdrop',
+    onPress: props.onRequestClose,
+  });
+
+  return {
+    type: 'View',
+    key: props.key,
+    testID: props.testID ?? 'rn-modal-overlay',
+    trapsHitTest: true,
+    overlayRole: 'modal',
+    style: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width,
+      height,
+      zIndex: 1000,
+      ...resolvedStyle,
+    },
+    children: [
+      backdrop as unknown as SceneNode,
+      {
+        type: 'View',
+        testID: props.testID ? `${props.testID}-content` : 'rn-modal-content',
+        trapsHitTest: true,
+        overlayRole: 'modal',
+        style: {
+          position: 'absolute',
+          left: 0,
+          top: 0,
+          width,
+          height,
+          flexDirection: 'column',
+          zIndex: 1001,
+        },
+        children: normalized,
+      },
+    ],
+  };
+}
+
+export interface AlertButton {
+  text: string;
+  style?: 'default' | 'cancel' | 'destructive';
+  onPress?: () => void;
+}
+
+export interface AlertOptions {
+  cancelable?: boolean;
+  onDismiss?: () => void;
+}
+
+export interface ActiveAlertState {
+  title: string;
+  message?: string;
+  buttons: AlertButton[];
+  options?: AlertOptions;
+}
+
+let activeAlertState: ActiveAlertState | null = null;
+
+export const Alert = {
+  alert(
+    title: string,
+    message?: string,
+    buttons?: AlertButton[],
+    options?: AlertOptions
+  ): void {
+    const normalizedButtons: AlertButton[] =
+      Array.isArray(buttons) && buttons.length > 0
+        ? buttons.map((b) => ({
+            text: b.text || 'OK',
+            style: b.style ?? 'default',
+            onPress: b.onPress,
+          }))
+        : [{ text: 'OK', style: 'default' }];
+
+    activeAlertState = {
+      title,
+      message,
+      buttons: normalizedButtons,
+      options,
+    };
+  },
+
+  dismiss(): void {
+    const prev = activeAlertState;
+    activeAlertState = null;
+    prev?.options?.onDismiss?.();
+  },
+
+  getActiveAlert(): ActiveAlertState | null {
+    return activeAlertState;
+  },
+
+  buildAlertNode(viewportWidth = 402, viewportHeight = 874): SceneNode | null {
+    if (!activeAlertState) return null;
+    const dialog = buildIOSAlertDialog({
+      title: activeAlertState.title,
+      message: activeAlertState.message,
+      buttons: activeAlertState.buttons as IOSAlertButtonSpec[],
+      width: viewportWidth,
+      height: viewportHeight,
+      onDismiss: () => Alert.dismiss(),
+      zIndex: 1100,
+    });
+    return dialog as unknown as SceneNode;
+  },
+};
+
 export default {
   Component,
   PureComponent,
@@ -1146,6 +1330,8 @@ export default {
   TextInput,
   ScrollView,
   FlatList,
+  Modal,
+  Alert,
   Platform,
   StyleSheet,
   Animated,
