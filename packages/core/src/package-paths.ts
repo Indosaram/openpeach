@@ -8,7 +8,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 export interface CanvasKitPaths {
   binDir: string;
@@ -17,7 +16,21 @@ export interface CanvasKitPaths {
   source: 'import-meta-resolve' | 'package-relative';
 }
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+function safeFileURLToPath(urlOrPath: string): string {
+  if (!urlOrPath.startsWith('file://')) {
+    return urlOrPath;
+  }
+  const decoded = decodeURIComponent(urlOrPath.slice('file://'.length));
+  if (/^\/[A-Za-z]:\//.test(decoded)) {
+    return decoded.slice(1);
+  }
+  return decoded;
+}
+
+const MODULE_DIR =
+  typeof import.meta.url === 'string'
+    ? path.dirname(safeFileURLToPath(import.meta.url))
+    : '.';
 
 function isOpenPeachRoot(dir: string): boolean {
   const pkgJsonPath = path.join(dir, 'package.json');
@@ -94,7 +107,7 @@ function resolveImportMetaPath(specifier: string): string | null {
     if (!resolved) {
       return null;
     }
-    return resolved.startsWith('file://') ? fileURLToPath(resolved) : resolved;
+    return safeFileURLToPath(resolved);
   } catch {
     return null;
   }

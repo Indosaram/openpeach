@@ -17,12 +17,15 @@ import {
   FrameLoop,
   QARunner,
   buildAccessibilityTree,
+  isNativeLoaded,
+  getNativeLibraryPath,
   resolveDevicePreset,
   VALID_DEVICE_PRESET_IDS,
   UnknownDevicePresetError,
   resolvePackageRoot,
   resolveBundledFontsDir,
   resolveWebPublicDir,
+  resolveEngineWasmPath,
   resolveCanvasKitPaths,
   resolveDefaultFontPath,
   type DevicePreset,
@@ -72,6 +75,63 @@ const WEB_PUBLIC_DIR = resolveWebPublicDir();
 const SCENE_TOPIC = 'scene';
 const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
 const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
+
+export interface RuntimeEngineInfo {
+  mode: 'native-dylib' | 'wasm-fallback' | 'pure-ts';
+  nativeLibraryPath: string | null;
+  engineWasmPath: string | null;
+}
+
+export function detectRuntimeEngine(): RuntimeEngineInfo {
+  if (isNativeLoaded()) {
+    return {
+      mode: 'native-dylib',
+      nativeLibraryPath: getNativeLibraryPath(),
+      engineWasmPath: null,
+    };
+  }
+  const wasmPath = resolveEngineWasmPath();
+  if (fs.existsSync(wasmPath)) {
+    return {
+      mode: 'wasm-fallback',
+      nativeLibraryPath: null,
+      engineWasmPath: wasmPath,
+    };
+  }
+  return {
+    mode: 'pure-ts',
+    nativeLibraryPath: null,
+    engineWasmPath: null,
+  };
+}
+
+function resolveCliVersion(): string {
+  try {
+    const pkgPath = path.join(REPO_ROOT, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+      if (parsed.version) return parsed.version;
+    }
+  } catch {
+    // Fall back to embedded release version
+  }
+  return '1.0.0';
+}
+
+const CLI_VERSION = resolveCliVersion();
+const RUNTIME_ENGINE = detectRuntimeEngine();
+const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIME_ENGINE.mode})
+
+Usage:
+  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9] Auto-detect RN/Expo or SwiftUI project and launch live simulator with HMR
+  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+  openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]             Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
+  openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
+  openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
+  openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
+  openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+  openpeach --version                                                                   Print CLI version
+  openpeach --help                                                                      Show this help message`;
 
 export type TargetPlatform = 'demo' | 'rn' | 'swift' | 'kotlin' | 'landmarks' | 'rn-external';
 
@@ -483,7 +543,13 @@ async function createTargetSession(
 
 const [cmd = 'help', ...args] = process.argv.slice(2);
 
-if (cmd === 'test') {
+if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
+  console.log(`openpeach v${CLI_VERSION}`);
+  process.exit(0);
+} else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
+  console.log(CLI_USAGE);
+  process.exit(0);
+} else if (cmd === 'test') {
   const devicePreset = parseDeviceArg(args);
   runTest(devicePreset);
 } else if (cmd === 'inspect') {
@@ -521,16 +587,8 @@ if (cmd === 'test') {
   const forceRebuild = args.includes('--force');
   runBuildSwiftWasm(projectDir, outWasm, forceRebuild);
 } else {
-  console.log(`OpenPeach CLI v0.3.0 (Bun Native — Multi-Platform Bridge)
-
-Usage:
-  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9] Auto-detect RN/Expo or SwiftUI project and launch live simulator with HMR
-  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
-  openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]             Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
-  openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
-  openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
-  openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
-  openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]`);
+  console.error(`Unknown command "${cmd}".\n\n${CLI_USAGE}`);
+  process.exit(1);
 }
 
 function parseRunArgs(cliArgs: string[]): {
