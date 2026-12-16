@@ -1,0 +1,219 @@
+{
+  "taskId": 20,
+  "plan": "openpeach-1-0-complete",
+  "branch": "ulw/t20-external-apps",
+  "timestamp": "2026-12-16T02:22:42.212Z",
+  "simulator": {
+    "name": "CW-iPhone17",
+    "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+    "runtime": "iOS 27.2",
+    "width": 1206,
+    "height": 2622,
+    "scale": 3
+  },
+  "summary": {
+    "totalApps": 10,
+    "reactNativeApps": 5,
+    "swiftuiApps": 5,
+    "allExternalReposClean": true,
+    "tmpSimBuildCleaned": true,
+    "allBaselines1206x2622": true
+  },
+  "manifestPath": "benchmarks/external-apps-manifest.json",
+  "externalRepoAudits": [
+    {
+      "repo": "react-native-calculator",
+      "headSha": "d4157b487da6500f6b45346a5814ef8d119353c9",
+      "statusShort": "",
+      "diffLines": 0,
+      "clean": true
+    },
+    {
+      "repo": "HackingWithSwift",
+      "headSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+      "statusShort": "",
+      "diffLines": 0,
+      "clean": true
+    },
+    {
+      "repo": "SwiftUI-Landmarks",
+      "headSha": "4fd33076c4e04002d26c7acefea50dd7f8280a4d",
+      "statusShort": "",
+      "diffLines": 0,
+      "clean": true
+    },
+    {
+      "repo": "expo-examples",
+      "headSha": "32b35603121a8b1a1d0b23bad97cd224116c4893",
+      "statusShort": "",
+      "diffLines": 0,
+      "clean": true
+    },
+    {
+      "repo": "expo-typescript-starter",
+      "headSha": "9a5a998050464d97af7f5159452233753e3f9406",
+      "statusShort": "",
+      "diffLines": 0,
+      "clean": true
+    },
+    {
+      "repo": "expo-upstream",
+      "headSha": "8172527ef99ffe9c267f943bb28a1b381293586a",
+      "statusShort": "",
+      "diffLines": 0,
+      "clean": true
+    }
+  ],
+  "apps": [
+    {
+      "id": "expo-blank",
+      "name": "Expo Blank",
+      "framework": "react-native",
+      "repoDir": "external-apps/expo-examples",
+      "appDir": "external-apps/expo-examples/blank",
+      "gitUrl": "https://github.com/expo/examples.git",
+      "commitSha": "32b35603121a8b1a1d0b23bad97cd224116c4893",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/expo-blank.png",
+      "pngBytes": 81238,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    },
+    {
+      "id": "expo-stickersmash",
+      "name": "Expo StickerSmash",
+      "framework": "react-native",
+      "repoDir": "external-apps/expo-examples",
+      "appDir": "external-apps/expo-examples/stickersmash",
+      "gitUrl": "https://github.com/expo/examples.git",
+      "commitSha": "32b35603121a8b1a1d0b23bad97cd224116c4893",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/expo-stickersmash.png",
+      "pngBytes": 1460955,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    },
+    {
+      "id": "expo-typescript-starter",
+      "name": "Expo TypeScript Starter",
+      "framework": "react-native",
+      "repoDir": "external-apps/expo-typescript-starter",
+      "appDir": "external-apps/expo-typescript-starter",
+      "gitUrl": "https://github.com/expo/typescript-starter-example",
+      "commitSha": "9a5a998050464d97af7f5159452233753e3f9406",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/expo-typescript-starter.png",
+      "pngBytes": 82290,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    },
+    {
+      "id": "react-native-calculator",
+      "name": "React Native Calculator",
+      "framework": "react-native",
+      "repoDir": "external-apps/react-native-calculator",
+      "appDir": "external-apps/react-native-calculator",
+      "gitUrl": "https://github.com/shubhu3dev/react-native-calculator.git",
+      "commitSha": "d4157b487da6500f6b45346a5814ef8d119353c9",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/react-native-calculator.png",
+      "pngBytes": 115970,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    },
+    {
+      "id": "expo-with-react-navigation",
+      "name": "Expo React Navigation Tabs & Stack",
+      "framework": "react-native",
+      "repoDir": "external-apps/expo-examples",
+      "appDir": "external-apps/expo-examples/with-react-navigation",
+      "gitUrl": "https://github.com/expo/examples.git",
+      "commitSha": "32b35603121a8b1a1d0b23bad97cd224116c4893",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/expo-with-react-navigation.png",
+      "pngBytes": 301592,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    },
+    {
+      "id": "swiftui-landmarks",
+      "name": "SwiftUI Landmarks",
+      "framework": "swiftui",
+      "repoDir": "external-apps/SwiftUI-Landmarks",
+      "appDir": "external-apps/SwiftUI-Landmarks",
+      "gitUrl": "https://github.com/iamageo/SwiftUI-Landmarks.git",
+      "commitSha": "4fd33076c4e04002d26c7acefea50dd7f8280a4d",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/swiftui-landmarks.png",
+      "pngBytes": 644535,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    },
+    {
+      "id": "swiftui-wesplit",
+      "name": "HackingWithSwift WeSplit (Project 1)",
+      "framework": "swiftui",
+      "repoDir": "external-apps/HackingWithSwift",
+      "appDir": "external-apps/HackingWithSwift/SwiftUI/project1",
+      "gitUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/swiftui-wesplit.png",
+      "pngBytes": 130207,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    },
+    {
+      "id": "swiftui-iexpense",
+      "name": "HackingWithSwift iExpense (Project 7)",
+      "framework": "swiftui",
+      "repoDir": "external-apps/HackingWithSwift",
+      "appDir": "external-apps/HackingWithSwift/SwiftUI/project7",
+      "gitUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/swiftui-iexpense.png",
+      "pngBytes": 91659,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    },
+    {
+      "id": "swiftui-cupcake-corner",
+      "name": "HackingWithSwift CupcakeCorner (Project 10)",
+      "framework": "swiftui",
+      "repoDir": "external-apps/HackingWithSwift",
+      "appDir": "external-apps/HackingWithSwift/SwiftUI/project10",
+      "gitUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/swiftui-cupcake-corner.png",
+      "pngBytes": 140242,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    },
+    {
+      "id": "swiftui-bucketlist",
+      "name": "HackingWithSwift BucketList (Project 14)",
+      "framework": "swiftui",
+      "repoDir": "external-apps/HackingWithSwift",
+      "appDir": "external-apps/HackingWithSwift/SwiftUI/project14",
+      "gitUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+      "license": "MIT",
+      "baselinePng": ".omo/evidence/openpeach-1-0-complete/baselines/swiftui-bucketlist.png",
+      "pngBytes": 80802,
+      "width": 1206,
+      "height": 2622,
+      "verified": true
+    }
+  ]
+}
