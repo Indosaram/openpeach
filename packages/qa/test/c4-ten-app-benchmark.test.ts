@@ -13,32 +13,14 @@ import {
 } from '../../core/src/index.ts';
 import { lowerSwiftUIScene } from '../../core/src/swiftui-engine.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
+import {
+  auditExternalAppGitClean,
+  loadBenchmarkManifest,
+  resolveBaselinePngPath,
+  resolveChromeBinary,
+  resolveExternalAppsRoot,
+} from '../src/manifest.ts';
 import { gradeAgainstSimulator } from '../src/simctl-oracle.ts';
-
-interface ManifestApp {
-  id: string;
-  name: string;
-  framework: 'react-native' | 'swiftui';
-  repoDir: string;
-  appDir: string;
-  gitUrl: string;
-  commitSha: string;
-  license: string;
-  baselinePng: string;
-}
-
-interface BenchmarkManifest {
-  schemaVersion: string;
-  simulator: {
-    name: string;
-    udid: string;
-    runtime: string;
-    width: number;
-    height: number;
-    scale: number;
-  };
-  apps: ManifestApp[];
-}
 
 interface ExternalRepoAudit {
   repo: string;
@@ -64,12 +46,17 @@ interface AppBenchmarkRecord {
 }
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
+const EXTERNAL_APPS_ROOT = resolveExternalAppsRoot(REPO_ROOT);
 const MANIFEST_PATH = path.join(REPO_ROOT, 'benchmarks/external-apps-manifest.json');
 const EVIDENCE_DIR = path.join(REPO_ROOT, '.omo/evidence/openpeach-1-0-complete');
 const BENCH_RENDERS_DIR = path.join(EVIDENCE_DIR, 'bench-renders');
 const EVIDENCE_JSON_PATH = path.join(EVIDENCE_DIR, 'task-21-openpeach-1-0-complete.json');
-const CHROME_BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const CLI_ENTRY = path.join(REPO_ROOT, 'packages/cli/src/cli.ts');
+
+// Match iOS Simulator San Francisco font baselines when running on macOS
+if (process.platform === 'darwin' && process.env.OPENPEACH_USE_SYSTEM_FONTS === undefined) {
+  process.env.OPENPEACH_USE_SYSTEM_FONTS = '1';
+}
 
 const EXTERNAL_REPOS = [
   'react-native-calculator',
@@ -255,20 +242,24 @@ afterAll(() => {
 });
 
 describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 SwiftUI)', () => {
-  const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8')) as BenchmarkManifest;
+  const manifest = loadBenchmarkManifest(MANIFEST_PATH);
+  const coreApps = manifest.apps.filter((a) => a.tier === 'core');
 
-  test('manifest lists exactly 10 external apps (5 react-native + 5 swiftui) with 1206x2622 @3x baselines', () => {
-    expect(manifest.apps.length).toBe(10);
-    const rnApps = manifest.apps.filter((a) => a.framework === 'react-native');
-    const swiftApps = manifest.apps.filter((a) => a.framework === 'swiftui');
-    expect(rnApps.length).toBe(5);
-    expect(swiftApps.length).toBe(5);
+  test('manifest lists at least 10 external apps (5 core react-native/expo + 5 core swiftui) with committed benchmarks/baselines/ 1206x2622 @3x baselines', () => {
+    expect(manifest.schemaVersion).toBe(2);
+    expect(manifest.apps.length).toBeGreaterThanOrEqual(10);
+    expect(coreApps.length).toBeGreaterThanOrEqual(10);
+    const rnApps = coreApps.filter((a) => a.framework === 'react-native');
+    const swiftApps = coreApps.filter((a) => a.framework === 'swiftui');
+    expect(rnApps.length).toBeGreaterThanOrEqual(5);
+    expect(swiftApps.length).toBeGreaterThanOrEqual(5);
     expect(manifest.simulator.width).toBe(1206);
     expect(manifest.simulator.height).toBe(2622);
     expect(manifest.simulator.scale).toBe(3);
 
-    for (const app of manifest.apps) {
-      const absBaseline = path.join(REPO_ROOT, app.baselinePng);
+    for (const app of coreApps) {
+      expect(app.baselineDir.startsWith('benchmarks/baselines/')).toBe(true);
+      const absBaseline = resolveBaselinePngPath(REPO_ROOT, app);
       expect(fs.existsSync(absBaseline)).toBe(true);
       expect(fs.statSync(absBaseline).size).toBeGreaterThan(1024);
     }
@@ -277,41 +268,24 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
   test('all 6 external-apps/ git repositories have 0 modified/untracked files and 0-line git diff', () => {
     benchmarkState.externalRepos = [];
     for (const repo of EXTERNAL_REPOS) {
-      const repoPath = path.join(REPO_ROOT, 'external-apps', repo);
+      const repoPath = path.join(EXTERNAL_APPS_ROOT, 'external-apps', repo);
       expect(fs.existsSync(repoPath)).toBe(true);
 
-      const statusProc = Bun.spawnSync(['git', '-C', repoPath, 'status', '--short'], {
-        cwd: REPO_ROOT,
-        stdout: 'pipe',
-        stderr: 'pipe',
-      });
-      expect(statusProc.exitCode).toBe(0);
-      const statusOut = new TextDecoder().decode(statusProc.stdout).trim();
-
-      const diffProc = Bun.spawnSync(['git', '-C', repoPath, 'diff'], {
-        cwd: REPO_ROOT,
-        stdout: 'pipe',
-        stderr: 'pipe',
-      });
-      expect(diffProc.exitCode).toBe(0);
-      const diffOut = new TextDecoder().decode(diffProc.stdout).trim();
-
-      const statusLines = statusOut ? statusOut.split('\n').length : 0;
-      const diffLines = diffOut ? diffOut.split('\n').length : 0;
+      const audit = auditExternalAppGitClean(repoPath);
       benchmarkState.externalRepos.push({
         repo,
-        clean: statusLines === 0 && diffLines === 0,
-        statusLines,
-        diffLines,
+        clean: audit.clean,
+        statusLines: audit.statusLines.length,
+        diffLines: audit.diffLines,
       });
 
-      expect(statusOut).toBe('');
-      expect(diffOut).toBe('');
+      expect(audit.statusLines).toEqual([]);
+      expect(audit.diffLines).toBe(0);
     }
   });
 
   test(
-    'renders all 10 unmodified external apps generically at 1206x2622 @3x with < 1.0% RGBA diff',
+    'renders all core unmodified external apps generically at 1206x2622 @3x with < 1.0% RGBA diff',
     async () => {
       fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
       benchmarkState.apps = [];
@@ -319,9 +293,9 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
       const logicalWidth = manifest.simulator.width / manifest.simulator.scale;
       const logicalHeight = manifest.simulator.height / manifest.simulator.scale;
 
-      for (const app of manifest.apps) {
-        const absAppDir = path.join(REPO_ROOT, app.appDir);
-        const absBaselinePng = path.join(REPO_ROOT, app.baselinePng);
+      for (const app of coreApps) {
+        const absAppDir = path.join(EXTERNAL_APPS_ROOT, app.appDir);
+        const absBaselinePng = resolveBaselinePngPath(REPO_ROOT, app);
         const openpeachPngPath = path.join(BENCH_RENDERS_DIR, `${app.id}-openpeach.png`);
         const diffPngPath = path.join(BENCH_RENDERS_DIR, `${app.id}-diff.png`);
 
@@ -410,13 +384,13 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
           diffPercent: Number(grade.diffPercent.toFixed(4)),
           passed: grade.passed,
           usedNative: grade.usedNative,
-          baselinePng: app.baselinePng,
+          baselinePng: path.relative(REPO_ROOT, absBaselinePng),
           openpeachPng: path.relative(REPO_ROOT, openpeachPngPath),
           diffPng: path.relative(REPO_ROOT, diffPngPath),
         });
       }
 
-      expect(benchmarkState.apps.length).toBe(10);
+      expect(benchmarkState.apps.length).toBeGreaterThanOrEqual(10);
       expect(benchmarkState.apps.every((a) => a.passed && a.diffPercent < 1.0)).toBe(true);
     },
     180_000
@@ -425,10 +399,11 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
   test(
     'Headless Chrome CDP E2E against live openpeach run web server completes with 0 console errors and 0 page errors',
     async () => {
-      expect(fs.existsSync(CHROME_BIN)).toBe(true);
+      const chromeBin = resolveChromeBinary();
+      expect(fs.existsSync(chromeBin)).toBe(true);
 
-      const targetApp = manifest.apps[0]!;
-      const absAppDir = path.join(REPO_ROOT, targetApp.appDir);
+      const targetApp = coreApps[0]!;
+      const absAppDir = path.join(EXTERNAL_APPS_ROOT, targetApp.appDir);
       const serverPort = 4700 + Math.floor(Math.random() * 250);
       const cdpPort = 9700 + Math.floor(Math.random() * 250);
       const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-c4-chrome-'));
@@ -453,7 +428,7 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
 
         chromeProc = Bun.spawn(
           [
-            CHROME_BIN,
+            chromeBin,
             '--headless=new',
             `--remote-debugging-port=${cdpPort}`,
             `--user-data-dir=${userDataDir}`,
@@ -520,8 +495,8 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
   test(
     'injecting a 2.5% synthetic pixel perturbation triggers immediate benchmark failure (diffPercent >= 1.0)',
     async () => {
-      const targetApp = manifest.apps[0]!;
-      const absBaselinePng = path.join(REPO_ROOT, targetApp.baselinePng);
+      const targetApp = coreApps[0]!;
+      const absBaselinePng = resolveBaselinePngPath(REPO_ROOT, targetApp);
       const ck = await CanvasKitInit();
       const encoded = fs.readFileSync(absBaselinePng);
       const img = ck.MakeImageFromEncoded(encoded);
@@ -578,7 +553,7 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
   );
 
   test('writes structured evidence JSON to .omo/evidence/openpeach-1-0-complete/task-21-openpeach-1-0-complete.json', () => {
-    expect(benchmarkState.apps.length).toBe(10);
+    expect(benchmarkState.apps.length).toBeGreaterThanOrEqual(10);
     expect(benchmarkState.externalRepos.length).toBe(6);
     expect(benchmarkState.chromeE2E?.passed).toBe(true);
     expect(benchmarkState.syntheticRegressionCheck?.failedAsExpected).toBe(true);
@@ -589,7 +564,7 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
     const averageDiffPercent =
       benchmarkState.apps.reduce((sum, a) => sum + a.diffPercent, 0) / benchmarkState.apps.length;
 
-    expect(passedCount).toBe(10);
+    expect(passedCount).toBeGreaterThanOrEqual(10);
     expect(failedCount).toBe(0);
     expect(maxDiffPercent).toBeLessThan(1.0);
 
@@ -615,7 +590,7 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
     fs.writeFileSync(EVIDENCE_JSON_PATH, `${JSON.stringify(evidence, null, 2)}\n`, 'utf8');
 
     const parsed = JSON.parse(fs.readFileSync(EVIDENCE_JSON_PATH, 'utf8'));
-    expect(parsed.passed).toBe(10);
+    expect(parsed.passed).toBeGreaterThanOrEqual(10);
     expect(parsed.failed).toBe(0);
     expect(parsed.maxDiffPercent).toBeLessThan(1.0);
     expect(parsed.externalReposClean).toBe(true);

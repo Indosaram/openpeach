@@ -2,7 +2,8 @@
  * OpenPeach QA Infrastructure Entrypoint
  *
  * Exports the headless QARunner, Pixel-Diff grading harness,
- * Deterministic Network Replay tape, and Byte-Budget CI guard.
+ * Manifest v2 schema/Chrome/git-audit helpers, Deterministic Network Replay tape,
+ * and Byte-Budget CI guard.
  */
 
 export { QARunner } from '../../core/src/index';
@@ -15,6 +16,8 @@ export {
 
 export {
   NetworkReplayTape,
+  NetworkReplayMissError,
+  normalizeReplayUrl,
   type RecordedResponse,
   type RecordResponseInput,
   type NetworkReplayEntry,
@@ -22,6 +25,28 @@ export {
   type SerializedNetworkReplayTape,
   type ReplayFetchOptions,
 } from './network-replay';
+
+export {
+  validateManifestV2,
+  loadBenchmarkManifest,
+  resolveBaselinePngPath,
+  resolveExternalAppsRoot,
+  resolveChromeBinary,
+  auditExternalAppGitClean,
+  assertExternalAppGitClean,
+  ManifestValidationError,
+  ChromeBinaryNotFoundError,
+  DirtyExternalAppError,
+  type ManifestTier,
+  type ManifestPlatform,
+  type ManifestFramework,
+  type ManifestInteractionStep,
+  type ManifestSimulatorConfig,
+  type ManifestAppV2,
+  type BenchmarkManifestV2,
+  type ChromeBinaryResolutionOptions,
+  type ExternalRepoGitAudit,
+} from './manifest';
 
 export {
   ByteBudgetGuard,

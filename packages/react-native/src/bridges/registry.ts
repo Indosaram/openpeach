@@ -633,5 +633,11 @@ export function generateBridgeWrapperSource(entry: ImplementedBridgeRegistryEntr
     return `import { ${imports} } from ${targetLiteral};\nexport { ${imports} };\n${defaultExportLine}`;
   }
 
-  return `export * from ${targetLiteral};\nimport * as __openpeachBridge from ${targetLiteral};\nexport default __openpeachBridge.default ?? __openpeachBridge;\n`;
+  const hostMod = require(path.resolve(entry.entrypoint)) as Record<string, unknown>;
+  const exportNames = Object.keys(hostMod).filter(
+    (k) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) && k !== 'default'
+  );
+  const namedReExports =
+    exportNames.length > 0 ? `export const { ${exportNames.join(', ')} } = __openpeachBridge;\n` : '';
+  return `import * as __openpeachBridge from ${targetLiteral};\n${namedReExports}export default __openpeachBridge.default ?? __openpeachBridge;\n`;
 }

@@ -1337,6 +1337,18 @@ export function createAnimatedComponent<P extends Record<string, any>>(
   return AnimatedComponent;
 }
 
+export function clamp(value: number, lowerBound: number, upperBound: number): number {
+  return Math.min(Math.max(value, lowerBound), upperBound);
+}
+
+export function useAnimatedRef<T = any>(): { current: T | null } {
+  return useRef<T | null>(null);
+}
+
+export function useScrollViewOffset(_ref?: { current: any }): SharedValue<number> {
+  return useSharedValue(0);
+}
+
 export const AnimatedView = createAnimatedComponent('View');
 export const AnimatedText = createAnimatedComponent('Text');
 export const AnimatedImage = createAnimatedComponent('Image');
