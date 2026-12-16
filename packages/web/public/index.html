@@ -96,12 +96,48 @@
       text-align: center;
     }
     .target-status.error { color: #f87171; }
+    .device-selector-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 4px 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .device-selector-wrap label {
+      font-weight: 600;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    #device-selector {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 4px 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
     .bezel {
       position: relative;
       padding: 14px;
       border-radius: 52px;
       background: linear-gradient(145deg, #2a303d, #131720);
       box-shadow: 0 32px 84px rgba(0, 0, 0, 0.6), inset 0 0 0 2px rgba(255, 255, 255, 0.08);
+      transition: border-radius 160ms ease;
+    }
+    .bezel[data-device="ipad-pro-11"] {
+      border-radius: 26px;
+      padding: 16px;
+    }
+    .bezel[data-device="pixel-9"] {
+      border-radius: 46px;
+      padding: 12px;
     }
     .island {
       position: absolute;
@@ -114,6 +150,15 @@
       background: #000;
       z-index: 2;
       pointer-events: none;
+    }
+    .bezel[data-device="ipad-pro-11"] .island {
+      display: none;
+    }
+    .bezel[data-device="pixel-9"] .island {
+      top: 22px;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
     }
     .ime-bridge-input {
       position: fixed;
@@ -129,11 +174,17 @@
     }
     canvas {
       display: block;
-      width: 393px;
-      height: 852px;
+      width: 402px;
+      height: 874px;
       border-radius: 40px;
       background: #dce7f9;
       cursor: pointer;
+    }
+    .bezel[data-device="ipad-pro-11"] canvas {
+      border-radius: 16px;
+    }
+    .bezel[data-device="pixel-9"] canvas {
+      border-radius: 36px;
     }
     .sidebar {
       background: var(--panel);
@@ -249,8 +300,17 @@
       <span id="pill-ws" class="pill">WS: Connecting</span>
       <span id="pill-role" class="pill">Role: —</span>
       <span id="pill-target" class="pill target-pill">Target: iOS Demo</span>
+      <span id="pill-device" class="pill">Device: iPhone 17 Pro (402×874 @3x)</span>
       <span id="pill-gpu" class="pill">Skia: Initializing</span>
       <span id="pill-font" class="pill">Font: Loading SF Pro</span>
+    </div>
+    <div class="device-selector-wrap">
+      <label for="device-selector">Device</label>
+      <select id="device-selector" aria-label="Device Preset Selector">
+        <option value="iphone-17-pro" selected>iPhone 17 Pro (402×874 @3x)</option>
+        <option value="ipad-pro-11">iPad Pro 11&quot; (834×1194 @2x)</option>
+        <option value="pixel-9">Android Pixel 9 (412×915 @2.625x)</option>
+      </select>
     </div>
     <div class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
       <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
@@ -262,9 +322,9 @@
       <button class="target-btn" data-target="kotlin" role="tab" aria-selected="false">Kotlin Compose</button>
     </div>
     <div id="target-status" class="target-status"></div>
-    <div class="bezel">
+    <div class="bezel" id="device-bezel" data-device="iphone-17-pro">
       <div class="island"></div>
-      <canvas id="sim-canvas" width="393" height="852"></canvas>
+      <canvas id="sim-canvas" width="402" height="874"></canvas>
       <input
         id="openpeach-ime-input"
         class="ime-bridge-input"
@@ -323,15 +383,33 @@
 
   <script src="/openpeach-browser-runtime.js"></script>
   <script>
-    const LOGICAL_W = 402;
-    const LOGICAL_H = 874;
+    let activeDevice = 'iphone-17-pro';
+    let activePreset =
+      window.OpenPeachBrowserRuntime && typeof window.OpenPeachBrowserRuntime.resolveDevicePreset === 'function'
+        ? window.OpenPeachBrowserRuntime.resolveDevicePreset(activeDevice)
+        : {
+            id: 'iphone-17-pro',
+            name: 'iPhone 17 Pro',
+            shortLabel: 'iPhone 17 Pro (402×874 @3x)',
+            width: 402,
+            height: 874,
+            scale: 3,
+            safeArea: { top: 59, bottom: 34, left: 0, right: 0 },
+          };
+    let LOGICAL_W = activePreset.width;
+    let LOGICAL_H = activePreset.height;
     const canvas = document.getElementById('sim-canvas');
+    const bezelEl = document.getElementById('device-bezel');
+    const deviceSelectEl = document.getElementById('device-selector');
     canvas.width = LOGICAL_W;
     canvas.height = LOGICAL_H;
     const dpr = window.devicePixelRatio || 1;
 
     window.__OPENPEACH_STATE__ = {
       target: 'demo',
+      device: activeDevice,
+      safeArea: activePreset.safeArea,
+      viewport: { width: LOGICAL_W, height: LOGICAL_H, scale: activePreset.scale },
       ready: false,
       skiaLoaded: false,
       fontLoaded: false,
@@ -522,11 +600,13 @@
           if (!rt) {
             rt =
               target === 'landmarks-wasm'
-                ? await rtApi.createBrowserLandmarksRuntime({ width: LOGICAL_W, height: LOGICAL_H })
+                ? await rtApi.createBrowserLandmarksRuntime({ device: activeDevice, width: LOGICAL_W, height: LOGICAL_H })
                 : target === 'c1-showcase'
-                  ? await rtApi.createBrowserC1ShowcaseRuntime({ width: LOGICAL_W, height: LOGICAL_H })
-                  : await rtApi.createBrowserStickerSmashRuntime({ width: LOGICAL_W, height: LOGICAL_H });
+                  ? await rtApi.createBrowserC1ShowcaseRuntime({ device: activeDevice, width: LOGICAL_W, height: LOGICAL_H })
+                  : await rtApi.createBrowserStickerSmashRuntime({ device: activeDevice, width: LOGICAL_W, height: LOGICAL_H });
             browserRuntimeCache.set(target, rt);
+          } else if (typeof rt.setDevice === 'function') {
+            rt.setDevice(activeDevice);
           }
           browserRuntime = rt;
           browserRuntimeTarget = target;
@@ -973,7 +1053,90 @@
       URL.revokeObjectURL(url);
     });
 
+    async function switchDevicePreset(nextDeviceId) {
+      const rtApi = window.OpenPeachBrowserRuntime;
+      if (!rtApi || typeof rtApi.resolveDevicePreset !== 'function') return;
+      const preset = rtApi.resolveDevicePreset(nextDeviceId);
+      activeDevice = preset.id;
+      activePreset = preset;
+      LOGICAL_W = preset.width;
+      LOGICAL_H = preset.height;
+
+      const maxStageH = Math.max(640, window.innerHeight - 190);
+      const cssScale = preset.height > maxStageH ? maxStageH / preset.height : 1;
+      canvas.style.width = `${Math.round(preset.width * cssScale)}px`;
+      canvas.style.height = `${Math.round(preset.height * cssScale)}px`;
+      if (bezelEl) bezelEl.setAttribute('data-device', preset.id);
+      if (deviceSelectEl && deviceSelectEl.value !== preset.id) {
+        deviceSelectEl.value = preset.id;
+      }
+      const devicePill = document.getElementById('pill-device');
+      if (devicePill) {
+        devicePill.textContent = `Device: ${preset.shortLabel || preset.name}`;
+      }
+
+      window.__OPENPEACH_STATE__.device = preset.id;
+      window.__OPENPEACH_STATE__.safeArea = preset.safeArea;
+      window.__OPENPEACH_STATE__.viewport = {
+        width: preset.width,
+        height: preset.height,
+        scale: preset.scale,
+      };
+
+      if (worker) {
+        worker.postMessage({
+          type: 'resize',
+          width: preset.width,
+          height: preset.height,
+          dpr,
+        });
+      }
+
+      if (browserRuntime && typeof browserRuntime.setDevice === 'function') {
+        const res = browserRuntime.setDevice(preset.id);
+        presentBrowserResult(res);
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/device', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device: preset.id }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.scene) {
+            presentPacket(
+              {
+                isKeyframe: true,
+                fullScene: data.scene,
+                frameNumber: data.frameNumber,
+                sceneHash: data.sceneHash,
+                accessibilityTree: data.accessibilityTree,
+                damageRects: [],
+              },
+              `device:${preset.id}`
+            );
+          }
+        }
+      } catch {
+        // Ignore when running standalone without streaming server
+      }
+    }
+
+    if (deviceSelectEl) {
+      deviceSelectEl.addEventListener('change', (e) => {
+        const nextDevice = e.target.value;
+        if (nextDevice) switchDevicePreset(nextDevice);
+      });
+    }
+
     const initialParams = new URLSearchParams(location.search);
+    const requestedInitialDevice = initialParams.get('device');
+    if (requestedInitialDevice) {
+      switchDevicePreset(requestedInitialDevice);
+    }
     const requestedInitialTarget = initialParams.get('target');
     if (
       requestedInitialTarget === 'landmarks-wasm' ||

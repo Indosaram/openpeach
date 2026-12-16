@@ -14,7 +14,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ServerWebSocket } from 'bun';
-import { FrameLoop, QARunner, buildAccessibilityTree } from '../../core/src/index.js';
+import {
+  FrameLoop,
+  QARunner,
+  buildAccessibilityTree,
+  resolveDevicePreset,
+  VALID_DEVICE_PRESET_IDS,
+  UnknownDevicePresetError,
+  type DevicePreset,
+  type DevicePresetId,
+} from '../../core/src/index.ts';
 import {
   GoLiveResumer,
   SceneRecorder,
@@ -102,6 +111,40 @@ function parseTargetArg(cliArgs: string[]): TargetPlatform {
   if (isTargetPlatform(raw)) return raw;
   console.error(`Invalid --target "${raw}". Expected one of: ${VALID_TARGETS.join(', ')}`);
   process.exit(1);
+}
+
+function parseDeviceArg(cliArgs: string[]): DevicePreset {
+  let hasFlag = false;
+  let raw: string | undefined;
+  for (let i = 0; i < cliArgs.length; i++) {
+    const arg = cliArgs[i]!;
+    if (arg === '--device') {
+      hasFlag = true;
+      const next = cliArgs[i + 1];
+      raw = next && !next.startsWith('--') ? next : '';
+      break;
+    }
+    if (arg.startsWith('--device=')) {
+      hasFlag = true;
+      raw = arg.slice('--device='.length);
+      break;
+    }
+  }
+  if (!hasFlag) {
+    return resolveDevicePreset('iphone-17-pro');
+  }
+  try {
+    return resolveDevicePreset(raw ?? '');
+  } catch (err) {
+    if (err instanceof UnknownDevicePresetError) {
+      console.error(err.message);
+      process.exit(1);
+    }
+    console.error(
+      `Invalid --device "${raw ?? ''}". Valid presets: ${VALID_DEVICE_PRESET_IDS.join(', ')}`
+    );
+    process.exit(1);
+  }
 }
 
 function extractSceneJson(rawStdout: string, label: string): any {
@@ -384,13 +427,16 @@ async function createTargetApp(target: TargetPlatform): Promise<TargetAppAdapter
   };
 }
 
-async function createTargetSession(target: TargetPlatform): Promise<TargetSession> {
+async function createTargetSession(
+  target: TargetPlatform,
+  devicePreset: DevicePreset = resolveDevicePreset('iphone-17-pro')
+): Promise<TargetSession> {
   const app = await createTargetApp(target);
-  const loop = new FrameLoop({ renderRoot: app.render, profile: 'iphone-17-pro' });
-  if (app.precomputedLayout) {
+  const loop = new FrameLoop({ renderRoot: app.render, profile: devicePreset.id });
+  if (app.precomputedLayout && devicePreset.id === 'iphone-17-pro') {
     loop.scene = structuredClone(app.precomputedLayout);
   }
-  const recorder = new SceneRecorder({ appName: app.appName, profile: 'iphone-17-pro' });
+  const recorder = new SceneRecorder({ appName: app.appName, profile: devicePreset.id });
   attachRecorderToLoop(loop, recorder);
   return {
     target,
@@ -404,13 +450,16 @@ async function createTargetSession(target: TargetPlatform): Promise<TargetSessio
 const [cmd = 'help', ...args] = process.argv.slice(2);
 
 if (cmd === 'test') {
-  runTest();
+  const devicePreset = parseDeviceArg(args);
+  runTest(devicePreset);
 } else if (cmd === 'inspect') {
   const target = parseTargetArg(args);
-  await runInspect(target);
+  const devicePreset = parseDeviceArg(args);
+  await runInspect(target, devicePreset);
 } else if (cmd === 'record') {
   const outPath = parseFlagValue(args, '--out') ?? '/tmp/session.oprec';
-  runRecord(outPath);
+  const devicePreset = parseDeviceArg(args);
+  runRecord(outPath, devicePreset);
 } else if (cmd === 'replay') {
   const filePath = args[0];
   if (!filePath) {
@@ -422,7 +471,8 @@ if (cmd === 'test') {
   const rawPort = parseFlagValue(args, '--port');
   const port = rawPort ? Number(rawPort) : 4173;
   const target = parseTargetArg(args);
-  await runServe(Number.isFinite(port) ? port : 4173, target);
+  const devicePreset = parseDeviceArg(args);
+  await runServe(Number.isFinite(port) ? port : 4173, target, devicePreset);
 } else if (cmd === 'build-swiftwasm') {
   const projectDir =
     parseFlagValue(args, '--project') ??
@@ -436,12 +486,12 @@ if (cmd === 'test') {
   console.log(`OpenPeach CLI v0.3.0 (Bun Native — Multi-Platform Bridge)
 
 Usage:
-  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external]   Launch WebSocket streaming & multi-platform host
+  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]             Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
-  openpeach test                                                                        Run deterministic headless QA replay
-  openpeach record [--out /tmp/s.oprec]                                                 Record session into compact .oprec JSONL
+  openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
+  openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
-  openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external]               Print accessibility tree of selected target`);
+  openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]`);
 }
 
 function runBuildSwiftWasm(projectDir: string, outWasmPath: string, forceRebuild = false) {
@@ -505,17 +555,17 @@ function attachRecorderToLoop(loop: any, recorder: SceneRecorder) {
   };
 }
 
-function runTest() {
+function runTest(devicePreset: DevicePreset = resolveDevicePreset('iphone-17-pro')) {
   const started = performance.now();
   const app = createCounterApp();
-  const loop = new FrameLoop({ renderRoot: app.render, profile: 'iphone-17-pro' });
+  const loop = new FrameLoop({ renderRoot: app.render, profile: devicePreset.id });
   const qa = new QARunner(loop);
 
   const trace = runDefaultQAFlow(qa);
   const elapsedMs = (performance.now() - started).toFixed(2);
 
   console.log(
-    `PASS OpenPeach QA Flow (${trace.length} actions, ${loop.frameNumber} frames, ${elapsedMs}ms)`
+    `PASS OpenPeach QA Flow (${trace.length} actions, ${loop.frameNumber} frames, device=${devicePreset.id}, ${elapsedMs}ms)`
   );
   for (const step of trace) {
     console.log(
@@ -524,17 +574,23 @@ function runTest() {
   }
 }
 
-async function runInspect(target: TargetPlatform) {
-  const session = await createTargetSession(target);
+async function runInspect(
+  target: TargetPlatform,
+  devicePreset: DevicePreset = resolveDevicePreset('iphone-17-pro')
+) {
+  const session = await createTargetSession(target, devicePreset);
   const tree = buildAccessibilityTree(session.loop.scene);
   console.log(JSON.stringify(tree, null, 2));
 }
 
-function runRecord(outPath: string) {
+function runRecord(
+  outPath: string,
+  devicePreset: DevicePreset = resolveDevicePreset('iphone-17-pro')
+) {
   const started = performance.now();
   const app = createCounterApp();
-  const loop = new FrameLoop({ renderRoot: app.render, profile: 'iphone-17-pro' });
-  const recorder = new SceneRecorder({ appName: 'counter-app', profile: 'iphone-17-pro' });
+  const loop = new FrameLoop({ renderRoot: app.render, profile: devicePreset.id });
+  const recorder = new SceneRecorder({ appName: 'counter-app', profile: devicePreset.id });
 
   attachRecorderToLoop(loop, recorder);
   recorder.recordNetworkResponse({
@@ -624,9 +680,14 @@ function parsePathnameAndSearch(reqUrl: string): { pathname: string; searchParam
   };
 }
 
-async function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
+async function runServe(
+  port: number,
+  initialTarget: TargetPlatform = 'demo',
+  initialDevice: DevicePreset = resolveDevicePreset('iphone-17-pro')
+) {
   const splitSdkPack = buildSplitSdkPack({ repoRoot: REPO_ROOT });
-  let session = await createTargetSession(initialTarget);
+  let activeDevice: DevicePreset = initialDevice;
+  let session = await createTargetSession(initialTarget, activeDevice);
   let activeTarget: TargetPlatform = session.target;
   let app = session.app;
   let loop = session.loop;
@@ -679,11 +740,17 @@ async function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
   }
 
   async function switchTarget(nextTarget: TargetPlatform) {
-    session = await createTargetSession(nextTarget);
+    session = await createTargetSession(nextTarget, activeDevice);
     activeTarget = session.target;
     app = session.app;
     loop = session.loop;
     recorder = session.recorder;
+    prevBroadcastScene = null;
+  }
+
+  async function switchDevice(nextDeviceId: DevicePresetId | string) {
+    activeDevice = resolveDevicePreset(nextDeviceId);
+    loop.setDeviceProfile(activeDevice.id);
     prevBroadcastScene = null;
   }
 
@@ -791,6 +858,29 @@ async function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
           return Response.json(
             { error: err instanceof Error ? err.message : String(err), target: body.target },
             { status: 500 }
+          );
+        }
+      }
+
+      if (pathname === '/api/device' && req.method === 'POST') {
+        let body: { device?: string };
+        try {
+          body = (await req.json()) as { device?: string };
+        } catch {
+          return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+        }
+        try {
+          await switchDevice(body.device ?? '');
+          const packet = makePacket(true);
+          srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+          return Response.json({
+            device: activeDevice,
+            ...buildScenePayload(),
+          });
+        } catch (err) {
+          return Response.json(
+            { error: err instanceof Error ? err.message : String(err) },
+            { status: 400 }
           );
         }
       }

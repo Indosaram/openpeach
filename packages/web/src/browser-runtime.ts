@@ -27,6 +27,10 @@ import {
   type ScrollPhysicsConfig,
 } from '../../core/src/scroll-physics.ts';
 import {
+  buildDeviceChromeOverlay,
+  buildDeviceStatusBar,
+  buildDynamicIsland,
+  buildHomeIndicator,
   buildIOSAlertDialog,
   buildIOSSheetCard,
   buildIOSStatusBar,
@@ -34,6 +38,15 @@ import {
   IOS_TAB_BAR_HEIGHT,
   SF_SYMBOLS,
 } from '../../core/src/ios-chrome.ts';
+import {
+  DEFAULT_DEVICE_PRESET_ID,
+  DEVICE_PRESETS,
+  VALID_DEVICE_PRESET_IDS,
+  listDevicePresets,
+  resolveDevicePreset,
+  type DevicePreset,
+  type DevicePresetId,
+} from '../../core/src/device-presets.ts';
 import {
   NavigationStackController,
   TabViewController,
@@ -305,6 +318,7 @@ export function createBrowserScrollController(
 }
 
 export async function createBrowserLandmarksRuntime(options?: {
+  device?: DevicePresetId | DevicePreset;
   width?: number;
   height?: number;
   wasmUrl?: string;
@@ -316,8 +330,9 @@ export async function createBrowserLandmarksRuntime(options?: {
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
       : Date.now();
-  const width = options?.width ?? 402;
-  const height = options?.height ?? 874;
+  let activePreset = resolveDevicePreset(options?.device);
+  let width = options?.width ?? activePreset.width;
+  let height = options?.height ?? activePreset.height;
   const wasmUrl = options?.wasmUrl ?? '/openpeach_landmarks.wasm';
   const wasmCache = options?.cache !== undefined ? options.cache : createIndexedDBWasmByteCache();
 
@@ -654,9 +669,21 @@ export async function createBrowserLandmarksRuntime(options?: {
       return null;
     },
     getInteractiveRects,
+    setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
+      activePreset = resolveDevicePreset(nextDevice);
+      width = activePreset.width;
+      height = activePreset.height;
+      scrollController.setBounds(scrollController.getState().maxScroll, height);
+      return buildFrame(lastPayload);
+    },
+    getDevice(): DevicePreset {
+      return activePreset;
+    },
     getState() {
       return {
         runtime: 'swift-6.4.3-wasm-browser',
+        device: activePreset.id,
+        safeArea: activePreset.safeArea,
         screen: lastPayload.screen || 'list',
         isFavoritesOnly: wasmHandle.isFavoritesOnly(),
         currentScreenId: wasmHandle.currentScreenId(),
@@ -673,11 +700,13 @@ export async function createBrowserLandmarksRuntime(options?: {
 // ---------------------------------------------------------------------------
 
 export async function createBrowserStickerSmashRuntime(options?: {
+  device?: DevicePresetId | DevicePreset;
   width?: number;
   height?: number;
 }) {
-  const width = options?.width ?? 402;
-  const height = options?.height ?? 874;
+  let activePreset = resolveDevicePreset(options?.device);
+  let width = options?.width ?? activePreset.width;
+  let height = options?.height ?? activePreset.height;
 
   const [bgDataUrl, emoji1, emoji2, emoji3] = await Promise.all([
     fetchAsDataUrl('/assets/stickersmash/background-image.png'),
@@ -1006,8 +1035,15 @@ export async function createBrowserStickerSmashRuntime(options?: {
         alignItems: 'center',
       },
       children: [
-        buildIOSStatusBar({ width, style: 'light' }),
-        { type: 'View', testID: 'stickersmash-top-spacer', style: { width, height: 88 } },
+        ...buildDeviceChromeOverlay({
+          device: activePreset,
+          width,
+          height,
+          style: 'light',
+          includeCutout: true,
+          includeHomeIndicator: true,
+        }),
+        { type: 'View', testID: 'stickersmash-top-spacer', style: { width, height: activePreset.safeArea.top + 29 } },
         imageContainer,
         {
           type: 'View',
@@ -1166,7 +1202,18 @@ export async function createBrowserStickerSmashRuntime(options?: {
         savedCount,
         bridgeCallCount: bridgeCalls.length,
         bridgeCalls: bridgeCalls.slice(-10),
+        device: activePreset.id,
+        safeArea: activePreset.safeArea,
       };
+    },
+    setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
+      activePreset = resolveDevicePreset(nextDevice);
+      width = activePreset.width;
+      height = activePreset.height;
+      return buildScene();
+    },
+    getDevice(): DevicePreset {
+      return activePreset;
     },
   };
 }
@@ -1368,13 +1415,15 @@ const C1_PLACES = Array.from({ length: 60 }, (_, idx) => ({
 }));
 
 export async function createBrowserC1ShowcaseRuntime(options?: {
+  device?: DevicePresetId | DevicePreset;
   width?: number;
   height?: number;
 }) {
-  const width = options?.width ?? 402;
-  const height = options?.height ?? 874;
+  let activePreset = resolveDevicePreset(options?.device);
+  let width = options?.width ?? activePreset.width;
+  let height = options?.height ?? activePreset.height;
   const navBarHeight = 48;
-  const statusBarHeight = 54;
+  let statusBarHeight = activePreset.statusBarHeight;
   const listViewportHeight = 420;
   const rowHeight = 56;
   const rowGap = 8;
@@ -2048,6 +2097,34 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
       );
     }
 
+    const statusBarNodes: SceneNode[] =
+      activePreset.id === 'iphone-17-pro'
+        ? [
+            buildIOSStatusBar({ width, style: 'dark' }) as unknown as SceneNode,
+            buildDynamicIsland({ width }) as unknown as SceneNode,
+            buildHomeIndicator({
+              device: activePreset,
+              width,
+              height,
+              style: 'dark',
+            }) as unknown as SceneNode,
+          ]
+        : [
+            {
+              type: 'View',
+              testID: 'device-safe-area-top',
+              style: { width, height: statusBarHeight },
+            } as unknown as SceneNode,
+            ...(buildDeviceChromeOverlay({
+              device: activePreset,
+              width,
+              height,
+              style: 'dark',
+              includeCutout: true,
+              includeHomeIndicator: true,
+            }) as unknown as SceneNode[]),
+          ];
+
     const root: SceneNode = {
       type: 'View',
       testID: 'c1-showcase-root',
@@ -2058,13 +2135,13 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         flexDirection: 'column',
       },
       children: [
-        buildIOSStatusBar({ width, style: 'dark' }),
+        ...statusBarNodes,
         navBar,
         {
           type: 'View',
           style: {
             width,
-            height: height - statusBarHeight - navBarHeight - IOS_TAB_BAR_HEIGHT,
+            height: Math.max(200, height - statusBarHeight - navBarHeight - IOS_TAB_BAR_HEIGHT),
             overflow: 'hidden',
           },
           children: [bodyNode],
@@ -2348,9 +2425,21 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
       return buildScene();
     },
     getInteractiveRects,
+    setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
+      activePreset = resolveDevicePreset(nextDevice);
+      width = activePreset.width;
+      height = activePreset.height;
+      statusBarHeight = activePreset.statusBarHeight;
+      return buildScene();
+    },
+    getDevice(): DevicePreset {
+      return activePreset;
+    },
     getState() {
       return {
         runtime: 'c1-showcase-browser',
+        device: activePreset.id,
+        safeArea: activePreset.safeArea,
         activeTab: tabCtrl.activeTab.id,
         navDepth: nav.depth,
         searchText,
@@ -2369,6 +2458,14 @@ if (typeof window !== 'undefined') {
   (window as any).OpenPeachBrowserRuntime = {
     FocusManager,
     GestureRecognizer,
+    DEFAULT_DEVICE_PRESET_ID,
+    DEVICE_PRESETS,
+    VALID_DEVICE_PRESET_IDS,
+    listDevicePresets,
+    resolveDevicePreset,
+    buildDeviceStatusBar,
+    buildDeviceChromeOverlay,
+    buildHomeIndicator,
     createBrowserKeyboardBridge,
     createBrowserLandmarksRuntime,
     createBrowserStickerSmashRuntime,

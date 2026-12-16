@@ -6,6 +6,11 @@
  */
 
 import type { SceneNodeInput } from './scene.ts';
+import {
+  resolveDevicePreset,
+  type DevicePreset,
+  type DevicePresetId,
+} from './device-presets.ts';
 
 /**
  * Built-in SF Symbols vector SVG path registry for crisp Skia rasterization.
@@ -914,3 +919,493 @@ export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeIn
   };
 }
 
+
+// ============================================================================
+// Multi-Device Chrome Builders (iPhone 17 Pro, iPad Pro 11", Android Pixel 9)
+// ============================================================================
+
+export interface DeviceChromeOptions {
+  device?: DevicePresetId | DevicePreset;
+  width?: number;
+  height?: number;
+  style?: 'dark' | 'light';
+  time?: string;
+  dateText?: string;
+  boltCutoutColor?: string;
+  includeCutout?: boolean;
+  includeHomeIndicator?: boolean;
+  zIndex?: number;
+}
+
+const ANDROID_SIGNAL_TRIANGLE_PATH = 'M 0 12 L 12 0 L 12 12 Z';
+
+/**
+ * Builds the iPhone 17 Pro Dynamic Island hardware pill (`122x35pt`, centered at `top: 11`).
+ */
+export function buildDynamicIsland(options: {
+  width?: number;
+  zIndex?: number;
+} = {}): SceneNodeInput {
+  const viewportWidth = options.width ?? 402;
+  const pillW = 122;
+  const pillH = 35;
+  const left = Math.round(((viewportWidth - pillW) / 2) * 100) / 100;
+  const zIndex = options.zIndex ?? 950;
+
+  return {
+    type: 'View',
+    testID: 'device-dynamic-island',
+    style: {
+      position: 'absolute',
+      left,
+      top: 11,
+      width: pillW,
+      height: pillH,
+      borderRadius: 17.5,
+      backgroundColor: '#000000',
+      zIndex,
+    },
+    children: [
+      {
+        type: 'View',
+        testID: 'device-dynamic-island-camera',
+        style: {
+          position: 'absolute',
+          left: 92,
+          top: 12,
+          width: 11,
+          height: 11,
+          borderRadius: 5.5,
+          backgroundColor: '#121A2B',
+        },
+        children: [
+          {
+            type: 'View',
+            style: {
+              position: 'absolute',
+              left: 3.5,
+              top: 3.0,
+              width: 3,
+              height: 3,
+              borderRadius: 1.5,
+              backgroundColor: '#2E436E',
+            },
+          },
+        ],
+      },
+    ],
+  };
+}
+
+/**
+ * Builds an iPadOS 27.2 status bar (`width x 24pt`) for iPad Pro 11" (834x1194 @2x).
+ */
+export function buildIPadOSStatusBar(options: DeviceChromeOptions = {}): SceneNodeInput {
+  const width = options.width ?? 834;
+  const style = options.style ?? 'dark';
+  const time = options.time ?? '9:41';
+  const dateText = options.dateText ?? 'Tue Dec 16';
+  const fg = style === 'light' ? '#FFFFFF' : '#000000';
+  const zIndex = options.zIndex ?? 940;
+
+  return {
+    type: 'View',
+    testID: 'ipados-status-bar',
+    style: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width,
+      height: 24,
+      backgroundColor: 'transparent',
+      zIndex,
+    },
+    children: [
+      {
+        type: 'Text',
+        testID: 'ipados-status-time',
+        text: time,
+        style: {
+          position: 'absolute',
+          left: 20,
+          top: 4.5,
+          width: 34,
+          height: 15,
+          fontFamily: 'SF Pro Text',
+          fontSize: 12.5,
+          fontWeight: '600',
+          letterSpacing: -0.2,
+          color: fg,
+        },
+      },
+      {
+        type: 'Text',
+        testID: 'ipados-status-date',
+        text: dateText,
+        style: {
+          position: 'absolute',
+          left: 58,
+          top: 4.5,
+          width: 82,
+          height: 15,
+          fontFamily: 'SF Pro Text',
+          fontSize: 12.5,
+          fontWeight: '500',
+          letterSpacing: -0.15,
+          color: fg,
+        },
+      },
+      {
+        type: 'View',
+        testID: 'ipados-status-wifi',
+        svgPath: SF_SYMBOLS['wifi'],
+        style: {
+          position: 'absolute',
+          left: width - 108,
+          top: 6,
+          width: 15,
+          height: 11,
+          color: fg,
+        },
+      },
+      {
+        type: 'Text',
+        testID: 'ipados-status-battery-pct',
+        text: '100%',
+        style: {
+          position: 'absolute',
+          left: width - 86,
+          top: 4.5,
+          width: 36,
+          height: 15,
+          fontFamily: 'SF Pro Text',
+          fontSize: 12,
+          fontWeight: '600',
+          letterSpacing: -0.2,
+          color: fg,
+          textAlign: 'right',
+        },
+      },
+      {
+        type: 'View',
+        testID: 'ipados-status-battery',
+        style: {
+          position: 'absolute',
+          left: width - 45,
+          top: 6,
+          width: 24,
+          height: 12,
+          borderRadius: 3.5,
+          backgroundColor: '#34C759',
+        },
+        children: [
+          {
+            type: 'View',
+            svgPath: SF_SYMBOLS['battery.bolt'],
+            style: {
+              position: 'absolute',
+              left: 8,
+              top: 1.5,
+              width: 7.5,
+              height: 9,
+              color: '#FFFFFF',
+            },
+          },
+        ],
+      },
+      {
+        type: 'View',
+        testID: 'ipados-status-battery-cap',
+        style: {
+          position: 'absolute',
+          left: width - 19.8,
+          top: 9.8,
+          width: 1.8,
+          height: 4.4,
+          borderRadius: 0.9,
+          backgroundColor: '#34C759',
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Builds an Android 15 Material status bar (`width x 44pt`) with centered punch-hole camera cutout
+ * for Android Pixel 9 (412x915 @2.625x).
+ */
+export function buildPixelStatusBar(options: DeviceChromeOptions = {}): SceneNodeInput {
+  const width = options.width ?? 412;
+  const style = options.style ?? 'dark';
+  const time = options.time ?? '9:41';
+  const includeCutout = options.includeCutout ?? true;
+  const fg = style === 'light' ? '#F4F4F6' : '#1C1B1F';
+  const mutedFg = style === 'light' ? 'rgba(244, 244, 246, 0.72)' : 'rgba(28, 27, 31, 0.65)';
+  const zIndex = options.zIndex ?? 940;
+  const holeSize = 20;
+  const holeLeft = Math.round(((width - holeSize) / 2) * 100) / 100;
+
+  const children: SceneNodeInput[] = [
+    {
+      type: 'Text',
+      testID: 'android-status-time',
+      text: time,
+      style: {
+        position: 'absolute',
+        left: 22,
+        top: 13.5,
+        width: 38,
+        height: 18,
+        fontFamily: 'SF Pro Text',
+        fontSize: 14,
+        fontWeight: '600',
+        letterSpacing: -0.1,
+        color: fg,
+      },
+    },
+    {
+      type: 'View',
+      testID: 'android-status-notif-dot',
+      style: {
+        position: 'absolute',
+        left: 62,
+        top: 19,
+        width: 5.5,
+        height: 5.5,
+        borderRadius: 2.75,
+        backgroundColor: mutedFg,
+      },
+    },
+    {
+      type: 'View',
+      testID: 'android-status-wifi',
+      svgPath: SF_SYMBOLS['wifi'],
+      style: {
+        position: 'absolute',
+        left: width - 74,
+        top: 16,
+        width: 15.5,
+        height: 11.5,
+        color: fg,
+      },
+    },
+    {
+      type: 'View',
+      testID: 'android-status-signal',
+      svgPath: ANDROID_SIGNAL_TRIANGLE_PATH,
+      style: {
+        position: 'absolute',
+        left: width - 52,
+        top: 16,
+        width: 12,
+        height: 12,
+        color: fg,
+      },
+    },
+    {
+      type: 'View',
+      testID: 'android-status-battery-cap',
+      style: {
+        position: 'absolute',
+        left: width - 31.75,
+        top: 14.5,
+        width: 4.5,
+        height: 1.8,
+        borderRadius: 0.7,
+        backgroundColor: fg,
+      },
+    },
+    {
+      type: 'View',
+      testID: 'android-status-battery',
+      style: {
+        position: 'absolute',
+        left: width - 34,
+        top: 16.5,
+        width: 9,
+        height: 12.5,
+        borderRadius: 2,
+        backgroundColor: fg,
+      },
+    },
+  ];
+
+  if (includeCutout) {
+    children.push({
+      type: 'View',
+      testID: 'device-punch-hole',
+      style: {
+        position: 'absolute',
+        left: holeLeft,
+        top: 12,
+        width: holeSize,
+        height: holeSize,
+        borderRadius: holeSize / 2,
+        backgroundColor: '#0A0A0D',
+        zIndex: zIndex + 5,
+      },
+      children: [
+        {
+          type: 'View',
+          testID: 'device-punch-hole-lens',
+          style: {
+            position: 'absolute',
+            left: 6,
+            top: 6,
+            width: 8,
+            height: 8,
+            borderRadius: 4,
+            backgroundColor: '#192234',
+          },
+          children: [
+            {
+              type: 'View',
+              style: {
+                position: 'absolute',
+                left: 2,
+                top: 2,
+                width: 2.5,
+                height: 2.5,
+                borderRadius: 1.25,
+                backgroundColor: '#3B5482',
+              },
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  return {
+    type: 'View',
+    testID: 'android-status-bar',
+    style: {
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      width,
+      height: 44,
+      backgroundColor: 'transparent',
+      zIndex,
+    },
+    children,
+  };
+}
+
+/**
+ * Builds the bottom safe-area home indicator (iOS / iPadOS) or Material gesture navigation bar (Pixel 9).
+ */
+export function buildHomeIndicator(options: {
+  device?: DevicePresetId | DevicePreset;
+  width?: number;
+  height?: number;
+  style?: 'dark' | 'light';
+  zIndex?: number;
+} = {}): SceneNodeInput {
+  const preset = resolveDevicePreset(options.device);
+  const viewportWidth = options.width ?? preset.width;
+  const viewportHeight = options.height ?? preset.height;
+  const style = options.style ?? 'dark';
+  const spec = preset.homeIndicator;
+  const left = Math.round(((viewportWidth - spec.width) / 2) * 100) / 100;
+  const top = viewportHeight - spec.bottom - spec.height;
+  const color =
+    spec.kind === 'android-gesture-bar'
+      ? style === 'light'
+        ? 'rgba(255, 255, 255, 0.85)'
+        : 'rgba(28, 27, 31, 0.72)'
+      : style === 'light'
+        ? 'rgba(255, 255, 255, 0.92)'
+        : 'rgba(0, 0, 0, 0.86)';
+
+  return {
+    type: 'View',
+    testID:
+      spec.kind === 'android-gesture-bar'
+        ? 'android-gesture-nav-bar'
+        : 'ios-home-indicator',
+    style: {
+      position: 'absolute',
+      left,
+      top,
+      width: spec.width,
+      height: spec.height,
+      borderRadius: spec.borderRadius,
+      backgroundColor: color,
+      zIndex: options.zIndex ?? 960,
+    },
+  };
+}
+
+/**
+ * Dispatches to the calibrated status bar for the requested device preset.
+ */
+export function buildDeviceStatusBar(options: DeviceChromeOptions = {}): SceneNodeInput {
+  const preset = resolveDevicePreset(options.device);
+  const width = options.width ?? preset.width;
+
+  if (preset.id === 'ipad-pro-11') {
+    return buildIPadOSStatusBar({ ...options, width });
+  }
+  if (preset.id === 'pixel-9') {
+    return buildPixelStatusBar({ ...options, width });
+  }
+  return buildIOSStatusBar({
+    width,
+    style: options.style,
+    time: options.time,
+    boltCutoutColor: options.boltCutoutColor,
+  });
+}
+
+/**
+ * Returns the complete overlay chrome nodes (status bar, hardware cutout if any, and bottom
+ * home indicator / gesture nav bar) for a device preset.
+ */
+export function buildDeviceChromeOverlay(options: DeviceChromeOptions = {}): SceneNodeInput[] {
+  const preset = resolveDevicePreset(options.device);
+  const width = options.width ?? preset.width;
+  const height = options.height ?? preset.height;
+  const includeCutout = options.includeCutout ?? true;
+  const includeHomeIndicator = options.includeHomeIndicator ?? true;
+  const zIndex = options.zIndex ?? 940;
+
+  const rawStatusBar = buildDeviceStatusBar({
+    ...options,
+    device: preset,
+    width,
+    height,
+    includeCutout,
+    zIndex,
+  });
+  const statusBar: SceneNodeInput = {
+    ...rawStatusBar,
+    style: {
+      ...rawStatusBar.style,
+      position: 'absolute',
+      left: 0,
+      top: 0,
+      zIndex,
+    },
+  };
+
+  const nodes: SceneNodeInput[] = [statusBar];
+
+  if (includeCutout && preset.cutout.kind === 'dynamic-island') {
+    nodes.push(buildDynamicIsland({ width, zIndex: zIndex + 10 }));
+  }
+
+  if (includeHomeIndicator) {
+    nodes.push(
+      buildHomeIndicator({
+        device: preset,
+        width,
+        height,
+        style: options.style,
+        zIndex: zIndex + 20,
+      })
+    );
+  }
+
+  return nodes;
+}

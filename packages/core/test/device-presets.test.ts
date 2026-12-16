@@ -1,0 +1,501 @@
+import { describe, expect, test } from 'bun:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  DEVICE_PRESETS,
+  VALID_DEVICE_PRESET_IDS,
+  UnknownDevicePresetError,
+  resolveDevicePreset,
+  listDevicePresets,
+  buildDeviceChromeOverlay,
+  buildIOSStatusBar,
+  buildIOSTabBar,
+  IOS_TAB_BAR_HEIGHT,
+  FrameLoop,
+  computeLayout,
+  renderSceneWithSkia,
+  decodePngToRgba,
+  installSkiaTextMeasurer,
+  type DevicePreset,
+  type DevicePresetId,
+  type SceneNodeInput,
+} from '../src/index.ts';
+import { createBrowserC1ShowcaseRuntime } from '../../web/src/browser-runtime.ts';
+
+const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
+const EVIDENCE_DIR = path.join(REPO_ROOT, '.omo/evidence/openpeach-1-0-complete');
+const CLI_ENTRY = path.join(REPO_ROOT, 'packages/cli/src/cli.ts');
+
+function buildDeviceShowcaseScene(preset: DevicePreset): SceneNodeInput {
+  const { width, height, safeArea } = preset;
+  const isAndroid = preset.os === 'android';
+  const isIPad = preset.os === 'ipados';
+  const bg = isAndroid ? '#F5F7F2' : '#F2F2F7';
+  const cardBg = '#FFFFFF';
+  const accent = isAndroid ? '#386A20' : '#007AFF';
+  const accentSoft = isAndroid ? '#E1F1D6' : '#E5F1FF';
+  const borderColor = isAndroid ? '#DDE5D7' : '#E5E5EA';
+  const titleColor = '#1C1C1E';
+  const mutedColor = '#636366';
+
+  const contentHeight = height - safeArea.top - safeArea.bottom;
+
+  const featureCards: Array<{ title: string; subtitle: string; badge: string }> = [
+    {
+      title: 'Viewport & Density',
+      subtitle: `${preset.width} × ${preset.height} pt @${preset.scale}x (${preset.physicalWidth} × ${preset.physicalHeight} px)`,
+      badge: `${preset.scale}x`,
+    },
+    {
+      title: 'Safe Area Insets',
+      subtitle: `Top ${safeArea.top}pt · Bottom ${safeArea.bottom}pt · Left ${safeArea.left}pt · Right ${safeArea.right}pt`,
+      badge: preset.os.toUpperCase(),
+    },
+    {
+      title: 'System Chrome',
+      subtitle:
+        preset.id === 'iphone-17-pro'
+          ? 'Dynamic Island + iOS 27.2 Status Bar + Home Indicator'
+          : preset.id === 'ipad-pro-11'
+            ? 'iPadOS 27.2 Status Bar + Split-Width Viewport + Home Indicator'
+            : 'Punch-Hole Camera + Android 15 Material Status & Gesture Bar',
+      badge: preset.formFactor,
+    },
+  ];
+
+  const renderCards = (cardWidth: number): SceneNodeInput[] =>
+    featureCards.map((item, idx) => ({
+      type: 'View',
+      testID: `device-card-${idx}`,
+      style: {
+        width: cardWidth,
+        padding: 16,
+        borderRadius: isAndroid ? 18 : 14,
+        backgroundColor: cardBg,
+        borderColor,
+        borderWidth: 1,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+      },
+      children: [
+        {
+          type: 'View',
+          style: {
+            width: cardWidth - 116,
+            flexDirection: 'column',
+            gap: 4,
+          },
+          children: [
+            {
+              type: 'Text',
+              text: item.title,
+              style: {
+                fontFamily: 'SF Pro Text',
+                fontSize: 16,
+                fontWeight: '600',
+                color: titleColor,
+              },
+            },
+            {
+              type: 'Text',
+              text: item.subtitle,
+              style: {
+                fontFamily: 'SF Pro Text',
+                fontSize: 13,
+                fontWeight: '400',
+                color: mutedColor,
+              },
+            },
+          ],
+        },
+        {
+          type: 'View',
+          style: {
+            width: 76,
+            height: 28,
+            borderRadius: 14,
+            backgroundColor: accentSoft,
+            alignItems: 'center',
+            justifyContent: 'center',
+          },
+          children: [
+            {
+              type: 'Text',
+              text: item.badge,
+              style: {
+                fontFamily: 'SF Pro Text',
+                fontSize: 12,
+                fontWeight: '600',
+                color: accent,
+                textAlign: 'center',
+              },
+            },
+          ],
+        },
+      ],
+    }));
+
+  const bodyNode: SceneNodeInput = isIPad
+    ? {
+        type: 'View',
+        testID: 'ipad-split-viewport',
+        style: {
+          width,
+          height: contentHeight,
+          flexDirection: 'row',
+        },
+        children: [
+          {
+            type: 'View',
+            testID: 'ipad-split-sidebar',
+            style: {
+              width: preset.splitView.sidebarWidth,
+              height: contentHeight,
+              backgroundColor: '#EAEAF0',
+              borderColor: '#D1D1D6',
+              borderWidth: 1,
+              padding: 20,
+              flexDirection: 'column',
+              gap: 12,
+            },
+            children: [
+              {
+                type: 'Text',
+                text: 'OpenPeach Devices',
+                style: {
+                  fontFamily: 'SF Pro Display',
+                  fontSize: 22,
+                  fontWeight: '700',
+                  color: titleColor,
+                },
+              },
+              ...(['iPhone 17 Pro', 'iPad Pro 11"', 'Android Pixel 9'] as const).map(
+                (label, idx): SceneNodeInput => ({
+                  type: 'View',
+                  testID: `ipad-sidebar-item-${idx}`,
+                  style: {
+                    width: preset.splitView.sidebarWidth - 40,
+                    height: 44,
+                    borderRadius: 10,
+                    backgroundColor: idx === 1 ? '#007AFF' : '#FFFFFF',
+                    paddingHorizontal: 14,
+                    justifyContent: 'center',
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: label,
+                      style: {
+                        fontFamily: 'SF Pro Text',
+                        fontSize: 15,
+                        fontWeight: idx === 1 ? '600' : '500',
+                        color: idx === 1 ? '#FFFFFF' : titleColor,
+                      },
+                    },
+                  ],
+                })
+              ),
+            ],
+          },
+          {
+            type: 'View',
+            testID: 'ipad-split-detail',
+            style: {
+              width: preset.splitView.detailWidth,
+              height: contentHeight,
+              padding: 28,
+              flexDirection: 'column',
+              gap: 16,
+            },
+            children: [
+              {
+                type: 'Text',
+                text: preset.name,
+                style: {
+                  fontFamily: 'SF Pro Display',
+                  fontSize: 30,
+                  fontWeight: '700',
+                  color: titleColor,
+                },
+              },
+              {
+                type: 'Text',
+                text: `Split-Width Detail Pane (${preset.splitView.sidebarWidth}pt + ${preset.splitView.detailWidth}pt = ${preset.width}pt)`,
+                style: {
+                  fontFamily: 'SF Pro Text',
+                  fontSize: 15,
+                  fontWeight: '400',
+                  color: mutedColor,
+                },
+              },
+              ...renderCards(preset.splitView.detailWidth - 56),
+            ],
+          },
+        ],
+      }
+    : {
+        type: 'View',
+        testID: 'phone-content-column',
+        style: {
+          width,
+          height: contentHeight,
+          paddingHorizontal: 18,
+          paddingTop: 14,
+          flexDirection: 'column',
+          gap: 14,
+        },
+        children: [
+          {
+            type: 'View',
+            testID: 'device-header-card',
+            style: {
+              width: width - 36,
+              padding: 18,
+              borderRadius: isAndroid ? 24 : 18,
+              backgroundColor: accent,
+              flexDirection: 'column',
+              gap: 6,
+            },
+            children: [
+              {
+                type: 'Text',
+                text: preset.name,
+                style: {
+                  fontFamily: 'SF Pro Display',
+                  fontSize: 26,
+                  fontWeight: '700',
+                  color: '#FFFFFF',
+                },
+              },
+              {
+                type: 'Text',
+                text: `${preset.os.toUpperCase()} ${preset.osVersion} · ${preset.width}×${preset.height} @${preset.scale}x`,
+                style: {
+                  fontFamily: 'SF Pro Text',
+                  fontSize: 14,
+                  fontWeight: '500',
+                  color: 'rgba(255, 255, 255, 0.9)',
+                },
+              },
+            ],
+          },
+          ...renderCards(width - 36),
+        ],
+      };
+
+  const tabBarNode: SceneNodeInput | null =
+    preset.id === 'iphone-17-pro'
+      ? buildIOSTabBar({
+          width,
+          activeTabId: 'devices',
+          tabs: [
+            { id: 'devices', title: 'Devices', systemImage: 'square.grid.2x2.fill' },
+            { id: 'explore', title: 'Explore', systemImage: 'house.fill' },
+            { id: 'settings', title: 'Settings', systemImage: 'gearshape.fill' },
+          ],
+        })
+      : null;
+
+  return {
+    type: 'View',
+    testID: `device-showcase-${preset.id}`,
+    style: {
+      width,
+      height,
+      backgroundColor: bg,
+      flexDirection: 'column',
+    },
+    children: [
+      {
+        type: 'View',
+        testID: 'device-safe-area-top',
+        style: { width, height: safeArea.top },
+      },
+      {
+        type: 'View',
+        testID: 'device-content-shell',
+        style: {
+          width,
+          height: tabBarNode ? contentHeight - IOS_TAB_BAR_HEIGHT + safeArea.bottom : contentHeight,
+          overflow: 'hidden',
+        },
+        children: [bodyNode],
+      },
+      ...(tabBarNode ? [tabBarNode] : []),
+      ...buildDeviceChromeOverlay({
+        device: preset,
+        width,
+        height,
+        style: 'dark',
+        includeCutout: true,
+        includeHomeIndicator: true,
+      }),
+    ],
+  };
+}
+
+describe('Todo 18 — Multi-Device Presets & Chrome', () => {
+  test('calibrated presets define exact dimensions, densities, cutouts, and safe areas', () => {
+    const presets = listDevicePresets();
+    expect(presets.map((p) => p.id)).toEqual(['iphone-17-pro', 'ipad-pro-11', 'pixel-9']);
+
+    const iphone = resolveDevicePreset('iphone-17-pro');
+    expect(iphone.width).toBe(402);
+    expect(iphone.height).toBe(874);
+    expect(iphone.scale).toBe(3);
+    expect(iphone.physicalWidth).toBe(1206);
+    expect(iphone.physicalHeight).toBe(2622);
+    expect(iphone.cutout.kind).toBe('dynamic-island');
+    expect(iphone.safeArea).toEqual({ top: 59, bottom: 34, left: 0, right: 0 });
+
+    const ipad = resolveDevicePreset('ipad-pro-11');
+    expect(ipad.width).toBe(834);
+    expect(ipad.height).toBe(1194);
+    expect(ipad.scale).toBe(2);
+    expect(ipad.physicalWidth).toBe(1668);
+    expect(ipad.physicalHeight).toBe(2388);
+    expect(ipad.cutout.kind).toBe('none');
+    expect(ipad.splitView.supported).toBe(true);
+    expect(ipad.splitView.sidebarWidth + ipad.splitView.detailWidth).toBe(834);
+    expect(ipad.safeArea).toEqual({ top: 24, bottom: 20, left: 0, right: 0 });
+
+    const pixel = resolveDevicePreset('pixel-9');
+    expect(pixel.width).toBe(412);
+    expect(pixel.height).toBe(915);
+    expect(pixel.scale).toBe(2.625);
+    expect(pixel.physicalWidth).toBe(1082);
+    expect(pixel.physicalHeight).toBe(2402);
+    expect(pixel.cutout.kind).toBe('punch-hole');
+    expect(pixel.homeIndicator.kind).toBe('android-gesture-bar');
+    expect(pixel.safeArea).toEqual({ top: 44, bottom: 24, left: 0, right: 0 });
+
+    // Default resolveDevicePreset() returns iphone-17-pro
+    expect(resolveDevicePreset().id).toBe('iphone-17-pro');
+
+    // Existing iPhone 17 Pro buildIOSStatusBar keeps exact 402x54 layout
+    const legacyStatus = buildIOSStatusBar();
+    expect(legacyStatus.testID).toBe('ios-status-bar');
+    expect(legacyStatus.style?.width).toBe(402);
+    expect(legacyStatus.style?.height).toBe(54);
+  });
+
+  test('resolveDevicePreset throws actionable error listing valid preset IDs for unknown device', () => {
+    expect(() => resolveDevicePreset('nokia-3310')).toThrow(UnknownDevicePresetError);
+    try {
+      resolveDevicePreset('nokia-3310');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).toContain('nokia-3310');
+      for (const validId of VALID_DEVICE_PRESET_IDS) {
+        expect(msg).toContain(validId);
+      }
+    }
+  });
+
+  test('switching iphone-17-pro -> ipad-pro-11 -> pixel-9 updates FrameLoop, safe areas, and renders distinct verified PNGs', async () => {
+    await installSkiaTextMeasurer();
+    fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+
+    let activePreset: DevicePreset = DEVICE_PRESETS['iphone-17-pro'];
+    const loop = new FrameLoop({
+      renderRoot: () => buildDeviceShowcaseScene(activePreset),
+      profile: 'iphone-17-pro',
+    });
+
+    const sequence: DevicePresetId[] = ['iphone-17-pro', 'ipad-pro-11', 'pixel-9'];
+    const renderedPngs = new Map<DevicePresetId, Uint8Array>();
+
+    for (const presetId of sequence) {
+      activePreset = resolveDevicePreset(presetId);
+      const snap = loop.setDeviceProfile(presetId);
+
+      expect(loop.profile.width).toBe(activePreset.width);
+      expect(loop.profile.height).toBe(activePreset.height);
+      expect(loop.profile.scale).toBe(activePreset.scale);
+      expect(loop.profile.safeArea).toEqual(activePreset.safeArea);
+      expect(snap.scene.modelRect.width).toBe(activePreset.width);
+      expect(snap.scene.modelRect.height).toBe(activePreset.height);
+
+      const rendered = await renderSceneWithSkia(snap.scene, {
+        device: presetId,
+        backgroundColor: '#FFFFFF',
+      });
+
+      expect(rendered.width).toBe(activePreset.physicalWidth);
+      expect(rendered.height).toBe(activePreset.physicalHeight);
+      expect(rendered.scale).toBe(activePreset.scale);
+
+      // Verify valid PNG magic header & decodable RGBA
+      expect(rendered.png[0]).toBe(0x89);
+      expect(rendered.png[1]).toBe(0x50);
+      expect(rendered.png[2]).toBe(0x4e);
+      expect(rendered.png[3]).toBe(0x47);
+      const decoded = await decodePngToRgba(rendered.png);
+      expect(decoded.width).toBe(activePreset.physicalWidth);
+      expect(decoded.height).toBe(activePreset.physicalHeight);
+      expect(decoded.rgba.length).toBe(activePreset.physicalWidth * activePreset.physicalHeight * 4);
+
+      const outPath = path.join(EVIDENCE_DIR, `device-${presetId}.png`);
+      fs.writeFileSync(outPath, rendered.png);
+      expect(fs.existsSync(outPath)).toBe(true);
+      renderedPngs.set(presetId, rendered.png);
+    }
+
+    // All three rendered PNGs must be distinct
+    const iphonePng = renderedPngs.get('iphone-17-pro')!;
+    const ipadPng = renderedPngs.get('ipad-pro-11')!;
+    const pixelPng = renderedPngs.get('pixel-9')!;
+    expect(Buffer.compare(Buffer.from(iphonePng), Buffer.from(ipadPng))).not.toBe(0);
+    expect(Buffer.compare(Buffer.from(iphonePng), Buffer.from(pixelPng))).not.toBe(0);
+    expect(Buffer.compare(Buffer.from(ipadPng), Buffer.from(pixelPng))).not.toBe(0);
+  });
+
+  test('browser runtime setDevice() re-computes layout, safe-area insets, and dimensions in real time', async () => {
+    const rt = await createBrowserC1ShowcaseRuntime({ device: 'iphone-17-pro' });
+    const initial = rt.render();
+    expect(initial.scene.modelRect.width).toBe(402);
+    expect(initial.scene.modelRect.height).toBe(874);
+    expect(rt.getState().device).toBe('iphone-17-pro');
+    expect(rt.getState().safeArea).toEqual({ top: 59, bottom: 34, left: 0, right: 0 });
+
+    const ipadRes = rt.setDevice('ipad-pro-11');
+    expect(ipadRes.scene.modelRect.width).toBe(834);
+    expect(ipadRes.scene.modelRect.height).toBe(1194);
+    expect(rt.getState().device).toBe('ipad-pro-11');
+    expect(rt.getState().safeArea).toEqual({ top: 24, bottom: 20, left: 0, right: 0 });
+
+    const pixelRes = rt.setDevice('pixel-9');
+    expect(pixelRes.scene.modelRect.width).toBe(412);
+    expect(pixelRes.scene.modelRect.height).toBe(915);
+    expect(rt.getState().device).toBe('pixel-9');
+    expect(rt.getState().safeArea).toEqual({ top: 44, bottom: 24, left: 0, right: 0 });
+  });
+
+  test('CLI --device flag accepts valid presets and exits non-zero listing valid presets for unknown device', () => {
+    // Failure path: unknown --device exits non-zero and lists valid presets
+    const badProc = Bun.spawnSync(['bun', CLI_ENTRY, 'inspect', '--device', 'galaxy-fold-99'], {
+      cwd: REPO_ROOT,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const badStderr = Buffer.from(badProc.stderr).toString('utf8');
+    expect(badProc.exitCode).not.toBe(0);
+    expect(badStderr).toContain('galaxy-fold-99');
+    expect(badStderr).toContain('iphone-17-pro');
+    expect(badStderr).toContain('ipad-pro-11');
+    expect(badStderr).toContain('pixel-9');
+
+    // Happy path: valid --device preset works on CLI test & inspect
+    const okProc = Bun.spawnSync(['bun', CLI_ENTRY, 'test', '--device', 'pixel-9'], {
+      cwd: REPO_ROOT,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    const okStdout = Buffer.from(okProc.stdout).toString('utf8');
+    expect(okProc.exitCode).toBe(0);
+    expect(okStdout).toContain('PASS OpenPeach QA Flow');
+    expect(okStdout).toContain('device=pixel-9');
+  });
+});

@@ -1,0 +1,19 @@
+1. **PASS** — [device-iphone-17-pro.png](file:///Users/indo/code/project/openpeach-wt/t18-device-presets/.omo/evidence/openpeach-1-0-complete/device-iphone-17-pro.png)
+   - Verified `1206x2622` RGBA PNG (`402x874 @3x`).
+   - Dynamic Island (`366x105px` with subtle front-camera lens detail) is centered horizontally (`x=420..785`), flanked cleanly by `9:41` on the left and 4-bar cellular, Wi-Fi, and green charging battery icons on the right with clear separation and no overlap.
+   - Blue hero card and three white detail cards render with crisp, legible typography and single-line right-aligned blue pill badges (`3x`, `IOS`, `phone`).
+   - Bottom iOS tab bar (`Devices` active, `Explore`, `Settings`) sits cleanly above a pixel-centered home indicator (`x=402..803`, `w=402px`) with no clipping or overlap.
+
+2. **PASS** — [device-ipad-pro-11.png](file:///Users/indo/code/project/openpeach-wt/t18-device-presets/.omo/evidence/openpeach-1-0-complete/device-ipad-pro-11.png)
+   - Verified `1668x2388` RGBA PNG (`834x1194 @2x`).
+   - Authentic flat iPadOS status bar with `9:41 Tue Dec 16` on the left and Wi-Fi, `100%`, and green charging battery on the right; no notch or Dynamic Island cutout.
+   - Clean split-width layout with left `OpenPeach Devices` sidebar (highlighting `iPad Pro 11"`) separated by a crisp hairline divider from the right detail viewport (`320pt + 514pt = 834pt`) and three legible cards with single-line badges (`2x`, `IPADOS`, `tablet`).
+   - Wide home indicator is centered at the bottom (`x=554..1113`, `w=560px`) within the bottom safe area with no clipping or overlap.
+
+3. **PASS** — [device-pixel-9.png](file:///Users/indo/code/project/openpeach-wt/t18-device-presets/.omo/evidence/openpeach-1-0-complete/device-pixel-9.png)
+   - Verified `1082x2402` RGBA PNG (`412x915 @2.625x`).
+   - Centered circular punch-hole camera cutout (`52x52px`, `x=515..566`) sits cleanly in the Android 15 Material status bar between `9:41 •` on the left and Material Wi-Fi, triangle signal, and vertical battery icons on the right with generous clearance.
+   - Material You green hero card and three light surface cards show crisp, legible typography and well-padded single-line pastel green badges (`2.625x`, `ANDROID`, `phone`) with no wrapping on `ANDROID`.
+   - Centered Android gesture navigation pill (`x=399..681`, `w=283px`) sits cleanly at the bottom with no clipping or overlap.
+
+FAIL_COUNT: 0

@@ -37,18 +37,93 @@ import {
   type ScrollMomentumState,
   type ScrollPhysicsConfig,
 } from './scroll-physics.ts';
+import {
+  DEVICE_PRESETS,
+  resolveDevicePreset,
+  type DeviceOS,
+  type DeviceFormFactor,
+  type DevicePreset,
+  type DevicePresetId,
+  type SafeAreaInsets,
+} from './device-presets.ts';
 
 export interface DeviceProfile {
+  id?: string;
   name: string;
+  os?: DeviceOS;
+  formFactor?: DeviceFormFactor;
   width: number;
   height: number;
   scale: number;
+  physicalWidth?: number;
+  physicalHeight?: number;
   fps: number;
+  statusBarHeight?: number;
+  homeIndicatorHeight?: number;
+  safeArea?: SafeAreaInsets;
 }
 
 export const DEVICE_PROFILES: Record<string, DeviceProfile> = {
-  'iphone-17-pro': { name: 'iPhone 17 Pro', width: 393, height: 852, scale: 3, fps: 60 },
-  'iphone-se': { name: 'iPhone SE', width: 375, height: 667, scale: 2, fps: 60 },
+  'iphone-17-pro': {
+    id: DEVICE_PRESETS['iphone-17-pro'].id,
+    name: DEVICE_PRESETS['iphone-17-pro'].name,
+    os: DEVICE_PRESETS['iphone-17-pro'].os,
+    formFactor: DEVICE_PRESETS['iphone-17-pro'].formFactor,
+    width: DEVICE_PRESETS['iphone-17-pro'].width,
+    height: DEVICE_PRESETS['iphone-17-pro'].height,
+    scale: DEVICE_PRESETS['iphone-17-pro'].scale,
+    physicalWidth: DEVICE_PRESETS['iphone-17-pro'].physicalWidth,
+    physicalHeight: DEVICE_PRESETS['iphone-17-pro'].physicalHeight,
+    fps: DEVICE_PRESETS['iphone-17-pro'].fps,
+    statusBarHeight: DEVICE_PRESETS['iphone-17-pro'].statusBarHeight,
+    homeIndicatorHeight: DEVICE_PRESETS['iphone-17-pro'].homeIndicatorHeight,
+    safeArea: { ...DEVICE_PRESETS['iphone-17-pro'].safeArea },
+  },
+  'ipad-pro-11': {
+    id: DEVICE_PRESETS['ipad-pro-11'].id,
+    name: DEVICE_PRESETS['ipad-pro-11'].name,
+    os: DEVICE_PRESETS['ipad-pro-11'].os,
+    formFactor: DEVICE_PRESETS['ipad-pro-11'].formFactor,
+    width: DEVICE_PRESETS['ipad-pro-11'].width,
+    height: DEVICE_PRESETS['ipad-pro-11'].height,
+    scale: DEVICE_PRESETS['ipad-pro-11'].scale,
+    physicalWidth: DEVICE_PRESETS['ipad-pro-11'].physicalWidth,
+    physicalHeight: DEVICE_PRESETS['ipad-pro-11'].physicalHeight,
+    fps: DEVICE_PRESETS['ipad-pro-11'].fps,
+    statusBarHeight: DEVICE_PRESETS['ipad-pro-11'].statusBarHeight,
+    homeIndicatorHeight: DEVICE_PRESETS['ipad-pro-11'].homeIndicatorHeight,
+    safeArea: { ...DEVICE_PRESETS['ipad-pro-11'].safeArea },
+  },
+  'pixel-9': {
+    id: DEVICE_PRESETS['pixel-9'].id,
+    name: DEVICE_PRESETS['pixel-9'].name,
+    os: DEVICE_PRESETS['pixel-9'].os,
+    formFactor: DEVICE_PRESETS['pixel-9'].formFactor,
+    width: DEVICE_PRESETS['pixel-9'].width,
+    height: DEVICE_PRESETS['pixel-9'].height,
+    scale: DEVICE_PRESETS['pixel-9'].scale,
+    physicalWidth: DEVICE_PRESETS['pixel-9'].physicalWidth,
+    physicalHeight: DEVICE_PRESETS['pixel-9'].physicalHeight,
+    fps: DEVICE_PRESETS['pixel-9'].fps,
+    statusBarHeight: DEVICE_PRESETS['pixel-9'].statusBarHeight,
+    homeIndicatorHeight: DEVICE_PRESETS['pixel-9'].homeIndicatorHeight,
+    safeArea: { ...DEVICE_PRESETS['pixel-9'].safeArea },
+  },
+  'iphone-se': {
+    id: 'iphone-se',
+    name: 'iPhone SE',
+    os: 'ios',
+    formFactor: 'phone',
+    width: 375,
+    height: 667,
+    scale: 2,
+    physicalWidth: 750,
+    physicalHeight: 1334,
+    fps: 60,
+    statusBarHeight: 20,
+    homeIndicatorHeight: 0,
+    safeArea: { top: 20, bottom: 0, left: 0, right: 0 },
+  },
 };
 
 export type InputEvent =
@@ -188,6 +263,24 @@ export class FrameLoop {
   getScrollState(testID: string): ScrollMomentumState | null {
     const state = this.scrollStates.get(testID);
     return state ? { ...state } : null;
+  }
+
+  /**
+   * Switches the active device profile at runtime and immediately re-computes layout.
+   */
+  setDeviceProfile(profile: DevicePresetId | DevicePreset | string): FrameSnapshot {
+    const resolved =
+      typeof profile === 'string' && DEVICE_PROFILES[profile]
+        ? DEVICE_PROFILES[profile]!
+        : (() => {
+            const preset = resolveDevicePreset(profile);
+            return DEVICE_PROFILES[preset.id]!;
+          })();
+    this.profile = {
+      ...resolved,
+      safeArea: resolved.safeArea ? { ...resolved.safeArea } : undefined,
+    };
+    return this.step(0);
   }
 
   setScrollMomentum(testID: string, state: ScrollMomentumState): void {
