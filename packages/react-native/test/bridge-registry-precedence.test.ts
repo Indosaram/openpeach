@@ -86,9 +86,9 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
         'expo-router',
         'react-native-reanimated',
         'react-native-gesture-handler',
+        'react-native-svg',
       ];
       const wave2Planned = [
-        'react-native-svg',
         'expo-linking',
       ];
       const wave2ImplementedExpoSdks = [

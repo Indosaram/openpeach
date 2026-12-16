@@ -1635,7 +1635,7 @@ function drawVectorOp(
             ? [op.fontFamily, 'Inter', 'SF Pro', 'sans-serif']
             : ['Inter', 'SF Pro', 'sans-serif'],
           fontSize,
-          fontStyle: { weight: toSkiaFontWeight(ck, op.fontWeight) },
+          fontStyle: { weight: mapFontWeight(ck, op.fontWeight) },
         },
       });
       builder = ck.ParagraphBuilder.MakeFromFontProvider(pStyle, provider);

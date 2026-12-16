@@ -328,6 +328,16 @@ function applyPropsToSceneNode(
   node.placeholder = props.placeholder;
   node.scrollOffset = sceneType === 'ScrollView' ? (props.scrollOffset ?? 0) : props.scrollOffset;
   node.svgPath = props.svgPath;
+  if (props.vectorDrawList !== undefined) {
+    node.vectorDrawList = props.vectorDrawList;
+    node.props = { ...(node.props ?? {}), vectorDrawList: props.vectorDrawList };
+  } else {
+    node.vectorDrawList = undefined;
+    if (node.props && 'vectorDrawList' in node.props) {
+      const { vectorDrawList: _removed, ...restProps } = node.props;
+      node.props = Object.keys(restProps).length > 0 ? restProps : undefined;
+    }
+  }
 
   // Image source & contentMode normalization
   if (sceneType === 'Image') {
