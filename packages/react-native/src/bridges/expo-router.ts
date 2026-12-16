@@ -1,0 +1,1584 @@
+/**
+ * @openpeach/react-native — Expo Router Runtime Bridge (`expo-router.ts`)
+ *
+ * Browser-safe, zero-DOM-history file-based router runtime for Expo Router apps:
+ *   - Typed `ExpoRouterManifest` route matching (static, index, `[id]`, `[...slug]`,
+ *     `[[...slug]]`, route groups `(tabs)` / `(auth)`, `+not-found`)
+ *   - Nested `_layout.tsx` composition via `<Slot>`, `<Stack>`, and `<Tabs>`
+ *   - SceneTree-lowered navigation headers, iOS bottom tab bars, and modal overlays
+ *   - Full hook suite: `useRouter`, `useLocalSearchParams`, `useGlobalSearchParams`,
+ *     `usePathname`, `useSegments`, `useFocusEffect`, `useNavigation`
+ *   - Bidirectional `Linking` / `MockBridgeBus` deep-link synchronization
+ *     (e.g. `myapp://item/42?tab=info` -> `/item/42` with `{ id: '42', tab: 'info' }`)
+ */
+
+import React, {
+  Children,
+  cloneElement,
+  createContext,
+  isValidElement,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
+import { mockBridgeBus } from './mock-bus.ts';
+
+// ============================================================================
+// 1. Typed Route Manifest & Navigation Types
+// ============================================================================
+
+export type ExpoRouterSegmentKind =
+  | 'static'
+  | 'index'
+  | 'dynamic'
+  | 'catch-all'
+  | 'optional-catch-all'
+  | 'group'
+  | 'not-found';
+
+export type ExpoRouterPresentation =
+  | 'card'
+  | 'modal'
+  | 'transparentModal'
+  | 'fullScreenModal'
+  | 'containedModal'
+  | 'formSheet';
+
+export interface ExpoRouterSegment {
+  raw: string;
+  kind: ExpoRouterSegmentKind;
+  paramName?: string;
+  groupName?: string;
+}
+
+export interface ExpoRouterScreenOptions {
+  title?: string;
+  headerShown?: boolean;
+  presentation?: ExpoRouterPresentation;
+  tabBarLabel?: string;
+  href?: string | null;
+  animation?: string;
+  gestureEnabled?: boolean;
+}
+
+export interface ExpoRouterLayoutEntry {
+  /** POSIX path relative to appDir without extension (e.g. `"_layout"`, `"(tabs)/_layout"`). */
+  id: string;
+  /** Directory prefix relative to appDir (e.g. `""`, `"(tabs)"`). */
+  dirPath: string;
+  /** Absolute file path on disk (optional when constructed synthetically in memory/browser). */
+  filePath: string;
+  /** POSIX relative path from projectDir. */
+  relativePath: string;
+  /** Enclosing route groups in order (e.g. `["tabs"]`). */
+  groups: string[];
+  /** Static `<Stack.Screen>` / `<Tabs.Screen>` options extracted at scan time. */
+  screenOptions: Record<string, ExpoRouterScreenOptions>;
+}
+
+export interface ExpoRouterRouteEntry {
+  /** Canonical route key relative to appDir without extension (e.g. `"(tabs)/index"`, `"item/[id]"`). */
+  routeKey: string;
+  /** Express-like URL pattern without route groups (e.g. `"/"`, `"/item/:id"`, `"/docs/*slug"`). */
+  pattern: string;
+  /** Expo Router pathname template (e.g. `"/"`, `"/settings"`, `"/item/[id]"`). */
+  pathnamePattern: string;
+  /** Absolute file path on disk. */
+  filePath: string;
+  /** POSIX relative path from projectDir. */
+  relativePath: string;
+  /** All segments including route groups. */
+  segments: ExpoRouterSegment[];
+  /** Public URL segments excluding route groups and trailing `index`. */
+  urlSegments: ExpoRouterSegment[];
+  /** Route groups enclosing this route (e.g. `["tabs"]`). */
+  groups: string[];
+  /** Ordered ancestor `_layout` IDs from root to nearest layout. */
+  layoutChain: string[];
+  isIndex: boolean;
+  isNotFound: boolean;
+  isDynamic: boolean;
+  paramNames: string[];
+  presentation: ExpoRouterPresentation;
+  /** Deterministic ranking score: higher wins (static > dynamic > catch-all). */
+  specificity: number;
+}
+
+export interface ExpoRouterManifest {
+  appDir: string;
+  appDirRelative: string;
+  layouts: ExpoRouterLayoutEntry[];
+  routes: ExpoRouterRouteEntry[];
+  notFoundRoute?: ExpoRouterRouteEntry;
+  initialRoute: string;
+}
+
+export type ExpoRouterHrefObject = {
+  pathname: string;
+  params?: Record<string, string | number | boolean | string[] | undefined | null>;
+};
+
+export type ExpoRouterHref = string | ExpoRouterHrefObject;
+
+export type ExpoRouterParams = Record<string, string | string[]>;
+
+export interface ExpoRouterMatchResult {
+  matched: boolean;
+  pathname: string;
+  search: string;
+  route: ExpoRouterRouteEntry | null;
+  routeKey: string;
+  segments: string[];
+  params: ExpoRouterParams;
+  presentation: ExpoRouterPresentation;
+}
+
+export interface ExpoRouterHistoryEntry {
+  pathname: string;
+  search: string;
+  params: ExpoRouterParams;
+  route: ExpoRouterRouteEntry | null;
+  routeKey: string;
+  segments: string[];
+  matched: boolean;
+  presentation: ExpoRouterPresentation;
+}
+
+export interface ExpoRouterInstance {
+  push(href: ExpoRouterHref): void;
+  replace(href: ExpoRouterHref): void;
+  navigate(href: ExpoRouterHref): void;
+  back(): void;
+  canGoBack(): boolean;
+  dismiss(count?: number): void;
+  dismissAll(): void;
+  canDismiss(): boolean;
+  setParams(params: Record<string, string | number | boolean | string[] | undefined | null>): void;
+}
+
+export type ExpoRouterComponentMap = Record<string, ComponentType<any>>;
+
+// ============================================================================
+// 2. URL Parsing, Deep-Link Normalization & Route Matching
+// ============================================================================
+
+export function isModalPresentation(presentation?: ExpoRouterPresentation): boolean {
+  return (
+    presentation === 'modal' ||
+    presentation === 'transparentModal' ||
+    presentation === 'fullScreenModal' ||
+    presentation === 'containedModal' ||
+    presentation === 'formSheet'
+  );
+}
+
+export function normalizePathname(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '/';
+  let cleaned = raw.trim();
+  const hashIdx = cleaned.indexOf('#');
+  if (hashIdx >= 0) cleaned = cleaned.slice(0, hashIdx);
+  const queryIdx = cleaned.indexOf('?');
+  if (queryIdx >= 0) cleaned = cleaned.slice(0, queryIdx);
+  if (!cleaned.startsWith('/')) cleaned = `/${cleaned}`;
+  cleaned = cleaned.replace(/\/{2,}/g, '/');
+  if (cleaned.length > 1 && cleaned.endsWith('/')) {
+    cleaned = cleaned.slice(0, -1);
+  }
+  return cleaned || '/';
+}
+
+function parseQueryString(search: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!search) return out;
+  const raw = search.startsWith('?') ? search.slice(1) : search;
+  if (!raw) return out;
+  for (const part of raw.split('&')) {
+    if (!part) continue;
+    const eqIdx = part.indexOf('=');
+    const key = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+    const val = eqIdx >= 0 ? part.slice(eqIdx + 1) : '';
+    try {
+      const decodedKey = decodeURIComponent(key.replace(/\+/g, ' '));
+      const decodedVal = decodeURIComponent(val.replace(/\+/g, ' '));
+      if (decodedKey) {
+        out[decodedKey] = decodedVal;
+      }
+    } catch {
+      if (key) out[key] = val;
+    }
+  }
+  return out;
+}
+
+function serializeQueryParams(params: Record<string, string | string[]>): string {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null) continue;
+    if (Array.isArray(v)) {
+      for (const item of v) {
+        parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(item))}`);
+      }
+    } else {
+      parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+    }
+  }
+  return parts.length > 0 ? `?${parts.join('&')}` : '';
+}
+
+/**
+ * Converts a deep-link URL (`myapp://item/42?tab=info`, `https://app.example/item/42`)
+ * or relative/absolute path into a normalized Expo Router href (`"/item/42?tab=info"`).
+ */
+export function parseDeepLinkToHref(url: string): string | null {
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('/')) {
+    const qIdx = trimmed.indexOf('?');
+    const pathPart = normalizePathname(qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed);
+    const searchPart = qIdx >= 0 ? trimmed.slice(qIdx).split('#')[0] ?? '' : '';
+    return `${pathPart}${searchPart}`;
+  }
+
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.*)$/.exec(trimmed);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase();
+    const rest = schemeMatch[2] ?? '';
+    const withoutHash = rest.split('#')[0] ?? '';
+    const qIdx = withoutHash.indexOf('?');
+    const authorityAndPath = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+    const searchPart = qIdx >= 0 ? withoutHash.slice(qIdx) : '';
+
+    if (scheme === 'http' || scheme === 'https') {
+      // Strip host for http/https universal links: https://example.com/item/42 -> /item/42
+      const slashIdx = authorityAndPath.indexOf('/');
+      const rawPath = slashIdx >= 0 ? authorityAndPath.slice(slashIdx) : '/';
+      return `${normalizePathname(rawPath)}${searchPart}`;
+    }
+
+    // Custom app scheme: myapp://item/42?tab=info -> /item/42?tab=info
+    // Note: authority segment ("item") is the first route segment!
+    const rawPath = authorityAndPath ? `/${authorityAndPath}` : '/';
+    return `${normalizePathname(rawPath)}${searchPart}`;
+  }
+
+  return null;
+}
+
+export function parseHref(href: ExpoRouterHref): {
+  pathname: string;
+  search: string;
+  queryParams: Record<string, string>;
+} {
+  if (typeof href === 'string') {
+    const deep = parseDeepLinkToHref(href);
+    const effective = deep ?? (href.startsWith('/') ? href : `/${href}`);
+    const hashIdx = effective.indexOf('#');
+    const clean = hashIdx >= 0 ? effective.slice(0, hashIdx) : effective;
+    const qIdx = clean.indexOf('?');
+    const rawPath = qIdx >= 0 ? clean.slice(0, qIdx) : clean;
+    const search = qIdx >= 0 ? clean.slice(qIdx) : '';
+    return {
+      pathname: normalizePathname(rawPath),
+      search,
+      queryParams: parseQueryString(search),
+    };
+  }
+
+  let rawPath = typeof href?.pathname === 'string' ? href.pathname : '/';
+  const remainingQuery: Record<string, string> = {};
+  const inputParams = href?.params ?? {};
+  const consumedKeys = new Set<string>();
+
+  // Interpolate `[id]` and `[...slug]` placeholders if caller passed template pathname
+  rawPath = rawPath.replace(/\[\[\.\.\.([^\]]+)\]\]|\[\.\.\.([^\]]+)\]|\[([^\]]+)\]/g, (full, optCatch, catchAll, dyn) => {
+    const key = optCatch || catchAll || dyn;
+    if (!key) return full;
+    const val = inputParams[key];
+    if (val === undefined || val === null) {
+      return optCatch ? '' : full;
+    }
+    consumedKeys.add(key);
+    if (Array.isArray(val)) {
+      return val.map((v) => encodeURIComponent(String(v))).join('/');
+    }
+    return encodeURIComponent(String(val));
+  });
+
+  const qIdx = rawPath.indexOf('?');
+  const existingQuery = qIdx >= 0 ? parseQueryString(rawPath.slice(qIdx)) : {};
+  Object.assign(remainingQuery, existingQuery);
+
+  for (const [k, v] of Object.entries(inputParams)) {
+    if (consumedKeys.has(k) || v === undefined || v === null) continue;
+    remainingQuery[k] = Array.isArray(v) ? v.join(',') : String(v);
+  }
+
+  const pathname = normalizePathname(qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath);
+  const search = serializeQueryParams(remainingQuery);
+  return { pathname, search, queryParams: remainingQuery };
+}
+
+function tryMatchRouteEntry(
+  route: ExpoRouterRouteEntry,
+  pathParts: string[]
+): ExpoRouterParams | null {
+  const urlSegs = route.urlSegments;
+  const params: ExpoRouterParams = {};
+
+  let pIdx = 0;
+  for (let sIdx = 0; sIdx < urlSegs.length; sIdx++) {
+    const seg = urlSegs[sIdx]!;
+    if (seg.kind === 'catch-all') {
+      if (pIdx >= pathParts.length) return null;
+      const rest = pathParts.slice(pIdx).map((part) => {
+        try {
+          return decodeURIComponent(part);
+        } catch {
+          return part;
+        }
+      });
+      if (seg.paramName) {
+        params[seg.paramName] = rest;
+      }
+      return params;
+    }
+    if (seg.kind === 'optional-catch-all') {
+      const rest = pathParts.slice(pIdx).map((part) => {
+        try {
+          return decodeURIComponent(part);
+        } catch {
+          return part;
+        }
+      });
+      if (seg.paramName && rest.length > 0) {
+        params[seg.paramName] = rest;
+      }
+      return params;
+    }
+    if (pIdx >= pathParts.length) {
+      return null;
+    }
+    const part = pathParts[pIdx]!;
+    if (seg.kind === 'dynamic') {
+      if (seg.paramName) {
+        try {
+          params[seg.paramName] = decodeURIComponent(part);
+        } catch {
+          params[seg.paramName] = part;
+        }
+      }
+      pIdx++;
+    } else if (seg.kind === 'static') {
+      if (part !== seg.raw) return null;
+      pIdx++;
+    }
+  }
+
+  if (pIdx !== pathParts.length) {
+    return null;
+  }
+  return params;
+}
+
+export function matchExpoRoute(
+  manifest: ExpoRouterManifest | null,
+  href: ExpoRouterHref
+): ExpoRouterMatchResult {
+  const { pathname, search, queryParams } = parseHref(href);
+  const pathParts = pathname === '/' ? [] : pathname.slice(1).split('/').filter(Boolean);
+
+  if (manifest && Array.isArray(manifest.routes)) {
+    const sorted = [...manifest.routes].sort((a, b) => b.specificity - a.specificity);
+    for (const route of sorted) {
+      if (route.isNotFound) continue;
+      const pathParams = tryMatchRouteEntry(route, pathParts);
+      if (pathParams !== null) {
+        const mergedParams: ExpoRouterParams = {
+          ...queryParams,
+          ...pathParams,
+        };
+        const segs = route.segments
+          .filter((s) => s.kind !== 'index')
+          .map((s) => s.raw);
+        return {
+          matched: true,
+          pathname,
+          search,
+          route,
+          routeKey: route.routeKey,
+          segments: segs,
+          params: mergedParams,
+          presentation: route.presentation,
+        };
+      }
+    }
+  }
+
+  const notFound = manifest?.notFoundRoute ?? null;
+  return {
+    matched: false,
+    pathname,
+    search,
+    route: notFound,
+    routeKey: notFound ? notFound.routeKey : '+not-found',
+    segments: ['+not-found'],
+    params: { ...queryParams },
+    presentation: 'card',
+  };
+}
+
+// ============================================================================
+// 3. Reactive ExpoRouterStore (Zero DOM History API dependency)
+// ============================================================================
+
+export type ExpoRouterListener = (entry: ExpoRouterHistoryEntry) => void;
+
+export interface CreateExpoRouterStoreOptions {
+  manifest?: ExpoRouterManifest | null;
+  components?: ExpoRouterComponentMap;
+  initialUrl?: string;
+  scheme?: string;
+  syncLinking?: boolean;
+}
+
+export class ExpoRouterStore {
+  private manifest: ExpoRouterManifest | null = null;
+  private components: Map<string, ComponentType<any>> = new Map();
+  private history: ExpoRouterHistoryEntry[] = [];
+  private index = 0;
+  private scheme = 'myapp';
+  private listeners = new Set<ExpoRouterListener>();
+  private unsubLinking: (() => void) | null = null;
+  private unsubCallLog: (() => void) | null = null;
+  private syncingFromRouter = false;
+
+  constructor(options: CreateExpoRouterStoreOptions = {}) {
+    if (options.scheme) this.scheme = options.scheme;
+    if (options.components) {
+      this.registerComponents(options.components);
+    }
+    this.manifest = options.manifest ?? null;
+    const initialHref =
+      options.initialUrl ??
+      parseDeepLinkToHref(mockBridgeBus.getInitialURL() ?? '') ??
+      this.manifest?.initialRoute ??
+      '/';
+    this.history = [this.createEntry(initialHref)];
+    this.index = 0;
+
+    if (options.syncLinking !== false) {
+      this.attachLinkingSync();
+    }
+  }
+
+  private createEntry(href: ExpoRouterHref): ExpoRouterHistoryEntry {
+    const m = matchExpoRoute(this.manifest, href);
+    return {
+      pathname: m.pathname,
+      search: m.search,
+      params: m.params,
+      route: m.route,
+      routeKey: m.routeKey,
+      segments: m.segments,
+      matched: m.matched,
+      presentation: m.presentation,
+    };
+  }
+
+  private emit(): void {
+    const current = this.getCurrentEntry();
+    for (const listener of Array.from(this.listeners)) {
+      listener(current);
+    }
+  }
+
+  private syncUrlToMockBus(entry: ExpoRouterHistoryEntry): void {
+    if (this.syncingFromRouter) return;
+    this.syncingFromRouter = true;
+    try {
+      const normalized = entry.pathname === '/' ? '' : entry.pathname.slice(1);
+      const url = `${this.scheme}://${normalized}${entry.search}`;
+      mockBridgeBus.setInitialURL(url);
+    } finally {
+      this.syncingFromRouter = false;
+    }
+  }
+
+  private attachLinkingSync(): void {
+    this.detachLinkingSync();
+
+    this.unsubLinking = mockBridgeBus.addLinkingListener(({ url }) => {
+      if (this.syncingFromRouter) return;
+      const href = parseDeepLinkToHref(url);
+      if (href) {
+        this.push(href, true);
+      }
+    });
+
+    this.unsubCallLog = mockBridgeBus.onCallLog((entry) => {
+      if (this.syncingFromRouter) return;
+      if (
+        entry.module === 'Linking' &&
+        entry.method === 'openURL' &&
+        entry.status === 'ok' &&
+        typeof entry.args?.[0] === 'string'
+      ) {
+        const href = parseDeepLinkToHref(entry.args[0]);
+        if (href) {
+          this.push(href, true);
+        }
+      }
+    });
+  }
+
+  detachLinkingSync(): void {
+    if (this.unsubLinking) {
+      this.unsubLinking();
+      this.unsubLinking = null;
+    }
+    if (this.unsubCallLog) {
+      this.unsubCallLog();
+      this.unsubCallLog = null;
+    }
+  }
+
+  setManifest(manifest: ExpoRouterManifest | null, initialUrl?: string): void {
+    this.manifest = manifest;
+    const current = this.history[this.index];
+    const targetHref =
+      initialUrl ??
+      (current ? `${current.pathname}${current.search}` : manifest?.initialRoute ?? '/');
+    this.history = [this.createEntry(targetHref)];
+    this.index = 0;
+    this.emit();
+  }
+
+  getManifest(): ExpoRouterManifest | null {
+    return this.manifest;
+  }
+
+  registerComponents(components: ExpoRouterComponentMap): void {
+    for (const [key, comp] of Object.entries(components)) {
+      if (comp) {
+        this.components.set(key, comp);
+      }
+    }
+  }
+
+  getComponent(key: string): ComponentType<any> | undefined {
+    return this.components.get(key);
+  }
+
+  getCurrentEntry(): ExpoRouterHistoryEntry {
+    return this.history[this.index] ?? this.createEntry('/');
+  }
+
+  getPreviousNonModalEntry(): ExpoRouterHistoryEntry | null {
+    for (let i = this.index - 1; i >= 0; i--) {
+      const entry = this.history[i];
+      if (entry && !isModalPresentation(entry.presentation)) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  getHistory(): readonly ExpoRouterHistoryEntry[] {
+    return this.history.slice(0, this.index + 1);
+  }
+
+  subscribe(listener: ExpoRouterListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  push(href: ExpoRouterHref, fromDeepLink = false): void {
+    const nextEntry = this.createEntry(href);
+    this.history = [...this.history.slice(0, this.index + 1), nextEntry];
+    this.index = this.history.length - 1;
+    mockBridgeBus.recordCall({
+      module: 'expo-router',
+      method: fromDeepLink ? 'deepLinkNavigate' : 'push',
+      args: [href],
+      status: 'ok',
+      result: { pathname: nextEntry.pathname, routeKey: nextEntry.routeKey, matched: nextEntry.matched },
+    });
+    if (!fromDeepLink) {
+      this.syncUrlToMockBus(nextEntry);
+    }
+    this.emit();
+  }
+
+  replace(href: ExpoRouterHref): void {
+    const nextEntry = this.createEntry(href);
+    const updated = this.history.slice(0, this.index + 1);
+    updated[this.index] = nextEntry;
+    this.history = updated;
+    mockBridgeBus.recordCall({
+      module: 'expo-router',
+      method: 'replace',
+      args: [href],
+      status: 'ok',
+      result: { pathname: nextEntry.pathname, routeKey: nextEntry.routeKey, matched: nextEntry.matched },
+    });
+    this.syncUrlToMockBus(nextEntry);
+    this.emit();
+  }
+
+  navigate(href: ExpoRouterHref): void {
+    const candidate = this.createEntry(href);
+    const current = this.getCurrentEntry();
+    if (candidate.pathname === current.pathname && candidate.search === current.search) {
+      return;
+    }
+    this.push(href);
+  }
+
+  canGoBack(): boolean {
+    return this.index > 0;
+  }
+
+  back(): void {
+    if (!this.canGoBack()) return;
+    this.index -= 1;
+    this.history = this.history.slice(0, this.index + 1);
+    const current = this.getCurrentEntry();
+    mockBridgeBus.recordCall({
+      module: 'expo-router',
+      method: 'back',
+      status: 'ok',
+      result: { pathname: current.pathname, routeKey: current.routeKey },
+    });
+    this.syncUrlToMockBus(current);
+    this.emit();
+  }
+
+  canDismiss(): boolean {
+    return this.index > 0;
+  }
+
+  dismiss(count = 1): void {
+    const steps = Math.max(1, Math.floor(count));
+    for (let i = 0; i < steps && this.canGoBack(); i++) {
+      this.index -= 1;
+    }
+    this.history = this.history.slice(0, this.index + 1);
+    const current = this.getCurrentEntry();
+    this.syncUrlToMockBus(current);
+    this.emit();
+  }
+
+  dismissAll(): void {
+    if (this.index === 0) return;
+    this.index = 0;
+    this.history = this.history.slice(0, 1);
+    const current = this.getCurrentEntry();
+    this.syncUrlToMockBus(current);
+    this.emit();
+  }
+
+  setParams(params: Record<string, string | number | boolean | string[] | undefined | null>): void {
+    const current = this.getCurrentEntry();
+    const nextParams: ExpoRouterParams = { ...current.params };
+    for (const [k, v] of Object.entries(params ?? {})) {
+      if (v === undefined || v === null) {
+        delete nextParams[k];
+      } else if (Array.isArray(v)) {
+        nextParams[k] = v.map(String);
+      } else {
+        nextParams[k] = String(v);
+      }
+    }
+    const pathParamSet = new Set(current.route?.paramNames ?? []);
+    const queryOnly: Record<string, string | string[]> = {};
+    for (const [k, v] of Object.entries(nextParams)) {
+      if (!pathParamSet.has(k)) {
+        queryOnly[k] = v;
+      }
+    }
+    const updatedEntry: ExpoRouterHistoryEntry = {
+      ...current,
+      params: nextParams,
+      search: serializeQueryParams(queryOnly),
+    };
+    const nextHistory = [...this.history];
+    nextHistory[this.index] = updatedEntry;
+    this.history = nextHistory;
+    mockBridgeBus.recordCall({
+      module: 'expo-router',
+      method: 'setParams',
+      args: [params],
+      status: 'ok',
+      result: { pathname: updatedEntry.pathname, params: updatedEntry.params },
+    });
+    this.syncUrlToMockBus(updatedEntry);
+    this.emit();
+  }
+
+  reset(initialUrl = '/'): void {
+    this.manifest = null;
+    this.components.clear();
+    this.history = [this.createEntry(initialUrl)];
+    this.index = 0;
+    this.emit();
+  }
+
+  asRouter(): ExpoRouterInstance {
+    return {
+      push: (href) => this.push(href),
+      replace: (href) => this.replace(href),
+      navigate: (href) => this.navigate(href),
+      back: () => this.back(),
+      canGoBack: () => this.canGoBack(),
+      dismiss: (count) => this.dismiss(count),
+      dismissAll: () => this.dismissAll(),
+      canDismiss: () => this.canDismiss(),
+      setParams: (params) => this.setParams(params),
+    };
+  }
+}
+
+export function createExpoRouterStore(options?: CreateExpoRouterStoreOptions): ExpoRouterStore {
+  return new ExpoRouterStore(options);
+}
+
+export const expoRouterStore = new ExpoRouterStore();
+
+export function resetExpoRouterStore(initialUrl = '/'): void {
+  expoRouterStore.reset(initialUrl);
+}
+
+export const router: ExpoRouterInstance = expoRouterStore.asRouter();
+
+// ============================================================================
+// 4. React Contexts & Hooks
+// ============================================================================
+
+interface RouterContextValue {
+  store: ExpoRouterStore;
+  entry: ExpoRouterHistoryEntry;
+}
+
+interface SlotContextValue {
+  childElement: ReactNode;
+  layoutEntry: ExpoRouterLayoutEntry | null;
+  activeEntry: ExpoRouterHistoryEntry;
+  underlyingElement: ReactNode | null;
+}
+
+interface RouteFocusContextValue {
+  routeKey: string;
+  isFocused: boolean;
+}
+
+const RouterContext = createContext<RouterContextValue | null>(null);
+const SlotContext = createContext<SlotContextValue | null>(null);
+const RouteFocusContext = createContext<RouteFocusContextValue>({
+  routeKey: '',
+  isFocused: true,
+});
+
+function useRouterStoreContext(): RouterContextValue {
+  const ctx = useContext(RouterContext);
+  if (ctx) return ctx;
+  return {
+    store: expoRouterStore,
+    entry: expoRouterStore.getCurrentEntry(),
+  };
+}
+
+export function useRouter(): ExpoRouterInstance {
+  const { store } = useRouterStoreContext();
+  return useMemo(() => store.asRouter(), [store]);
+}
+
+export function useLocalSearchParams<
+  T extends Record<string, string | string[]> = ExpoRouterParams,
+>(): T {
+  const { entry } = useRouterStoreContext();
+  return entry.params as T;
+}
+
+export function useGlobalSearchParams<
+  T extends Record<string, string | string[]> = ExpoRouterParams,
+>(): T {
+  const { entry } = useRouterStoreContext();
+  return entry.params as T;
+}
+
+export function usePathname(): string {
+  const { entry } = useRouterStoreContext();
+  return entry.pathname;
+}
+
+export function useSegments(): string[] {
+  const { entry } = useRouterStoreContext();
+  return entry.segments;
+}
+
+export function useFocusEffect(effect: () => void | (() => void)): void {
+  const focusCtx = useContext(RouteFocusContext);
+  const { entry } = useRouterStoreContext();
+  const activeKey = `${focusCtx.routeKey || entry.routeKey}:${focusCtx.isFocused ? '1' : '0'}`;
+
+  useEffect(() => {
+    if (!focusCtx.isFocused) return;
+    const cleanup = effect();
+    return () => {
+      if (typeof cleanup === 'function') {
+        cleanup();
+      }
+    };
+  }, [effect, activeKey, focusCtx.isFocused]);
+}
+
+export function useNavigation() {
+  const r = useRouter();
+  return useMemo(
+    () => ({
+      navigate: (nameOrHref: string, params?: Record<string, string>) => {
+        if (nameOrHref.startsWith('/')) {
+          r.navigate(params ? { pathname: nameOrHref, params } : nameOrHref);
+        } else {
+          r.navigate(params ? { pathname: `/${nameOrHref}`, params } : `/${nameOrHref}`);
+        }
+      },
+      goBack: () => r.back(),
+      canGoBack: () => r.canGoBack(),
+      setOptions: (_options: ExpoRouterScreenOptions) => {},
+    }),
+    [r]
+  );
+}
+
+export function useRootNavigationState() {
+  const { store, entry } = useRouterStoreContext();
+  const history = store.getHistory();
+  return {
+    key: 'expo-router-root',
+    index: history.length - 1,
+    routes: history.map((h, i) => ({
+      key: `${h.routeKey}-${i}`,
+      name: h.routeKey,
+      path: h.pathname,
+      params: h.params,
+    })),
+    stale: false,
+    type: 'stack',
+    current: entry,
+  };
+}
+
+// ============================================================================
+// 5. SceneTree-Lowered Navigation Components (`Slot`, `Stack`, `Tabs`, `Link`,
+//    `Redirect`, `Unmatched`, `ExpoRouterProvider`)
+// ============================================================================
+
+export function Unmatched(props: { pathname?: string } = {}): ReactElement {
+  const { entry } = useRouterStoreContext();
+  const r = useRouter();
+  const targetPath = props.pathname ?? entry.pathname;
+
+  return React.createElement(
+    'View',
+    {
+      testID: 'expo-router-not-found',
+      style: {
+        flex: 1,
+        backgroundColor: '#F2F2F7',
+        justifyContent: 'center',
+        alignItems: 'center',
+        padding: 24,
+        gap: 12,
+      },
+    },
+    React.createElement(
+      'Text',
+      {
+        testID: 'expo-router-not-found-title',
+        style: { fontSize: 22, fontWeight: '700', color: '#1C1C1E' },
+      },
+      'Unmatched Route'
+    ),
+    React.createElement(
+      'Text',
+      {
+        testID: 'expo-router-not-found-path',
+        style: { fontSize: 15, color: '#636366' },
+      },
+      `Page could not be found: ${targetPath}`
+    ),
+    React.createElement(
+      'Pressable',
+      {
+        testID: 'expo-router-not-found-home',
+        onPress: () => {
+          r.dismissAll();
+          r.replace('/');
+        },
+        style: {
+          marginTop: 8,
+          paddingHorizontal: 18,
+          paddingVertical: 10,
+          borderRadius: 10,
+          backgroundColor: '#007AFF',
+        },
+      },
+      React.createElement(
+        'Text',
+        { style: { color: '#FFFFFF', fontSize: 15, fontWeight: '600' } },
+        'Go Home'
+      )
+    )
+  );
+}
+
+export function Slot(): ReactElement | null {
+  const slot = useContext(SlotContext);
+  if (!slot || slot.childElement == null) {
+    return null;
+  }
+  return React.createElement(
+    'View',
+    { testID: 'expo-router-slot', style: { flex: 1 } },
+    slot.childElement
+  );
+}
+
+export interface StackScreenProps {
+  name?: string;
+  options?: ExpoRouterScreenOptions | ((args: { route: { name: string; params: ExpoRouterParams } }) => ExpoRouterScreenOptions);
+}
+
+function StackScreen(_props: StackScreenProps): null {
+  return null;
+}
+StackScreen.displayName = 'ExpoRouterStackScreen';
+
+export interface StackProps {
+  screenOptions?: ExpoRouterScreenOptions;
+  initialRouteName?: string;
+  children?: ReactNode;
+}
+
+function resolveScreenOptions(
+  raw: StackScreenProps['options'],
+  routeName: string,
+  params: ExpoRouterParams
+): ExpoRouterScreenOptions {
+  if (!raw) return {};
+  if (typeof raw === 'function') {
+    try {
+      return raw({ route: { name: routeName, params } }) ?? {};
+    } catch {
+      return {};
+    }
+  }
+  return raw;
+}
+
+function matchDeclaredScreenName(
+  declaredName: string,
+  activeEntry: ExpoRouterHistoryEntry,
+  layoutDirPrefix: string
+): boolean {
+  if (!declaredName) return false;
+  const normalizedDeclared = declaredName.replace(/^\/+|\/+$/g, '');
+  const fullKey = layoutDirPrefix
+    ? `${layoutDirPrefix}/${normalizedDeclared}`
+    : normalizedDeclared;
+  if (activeEntry.routeKey === fullKey || activeEntry.routeKey === normalizedDeclared) {
+    return true;
+  }
+  if (activeEntry.routeKey.startsWith(`${fullKey}/`)) {
+    return true;
+  }
+  if (
+    normalizedDeclared === 'index' &&
+    (activeEntry.pathname === '/' || activeEntry.routeKey === `${layoutDirPrefix}/index`)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function Stack(props: StackProps = {}): ReactElement {
+  const { store, entry } = useRouterStoreContext();
+  const slot = useContext(SlotContext);
+  const r = useRouter();
+
+  const layoutDir = slot?.layoutEntry?.dirPath ?? '';
+  const declaredScreens: Array<{ name: string; options: ExpoRouterScreenOptions }> = [];
+  Children.forEach(props.children, (child) => {
+    if (isValidElement<StackScreenProps>(child) && child.props?.name) {
+      declaredScreens.push({
+        name: child.props.name,
+        options: resolveScreenOptions(child.props.options, child.props.name, entry.params),
+      });
+    }
+  });
+
+  const matchedDeclared = declaredScreens.find((s) =>
+    matchDeclaredScreenName(s.name, entry, layoutDir)
+  );
+  const manifestDeclared =
+    slot?.layoutEntry?.screenOptions?.[entry.routeKey] ??
+    (matchedDeclared ? slot?.layoutEntry?.screenOptions?.[matchedDeclared.name] : undefined);
+
+  const mergedOptions: ExpoRouterScreenOptions = {
+    headerShown: true,
+    ...(props.screenOptions ?? {}),
+    ...(manifestDeclared ?? {}),
+    ...(matchedDeclared?.options ?? {}),
+  };
+
+  const effectivePresentation: ExpoRouterPresentation =
+    mergedOptions.presentation ?? entry.presentation ?? 'card';
+  const showAsModal = isModalPresentation(effectivePresentation);
+  const headerShown = mergedOptions.headerShown !== false;
+  const headerTitle =
+    mergedOptions.title ??
+    (entry.pathname === '/'
+      ? 'Home'
+      : entry.segments[entry.segments.length - 1] ?? entry.pathname);
+
+  const activeChild = slot?.childElement ?? null;
+
+  if (showAsModal) {
+    const modalContent = React.createElement(
+      'View',
+      {
+        testID: 'expo-router-modal',
+        style: {
+          position: 'absolute',
+          left: 0,
+          top: 0,
+          right: 0,
+          bottom: 0,
+          zIndex: 1050,
+          backgroundColor:
+            effectivePresentation === 'transparentModal'
+              ? 'rgba(0, 0, 0, 0.25)'
+              : 'rgba(0, 0, 0, 0.45)',
+          justifyContent:
+            effectivePresentation === 'fullScreenModal' ? 'flex-start' : 'flex-end',
+        },
+      },
+      React.createElement(
+        'View',
+        {
+          testID: 'expo-router-modal-sheet',
+          style: {
+            width: '100%',
+            minHeight: effectivePresentation === 'fullScreenModal' ? '100%' : 360,
+            backgroundColor: '#FFFFFF',
+            borderRadius: effectivePresentation === 'fullScreenModal' ? 0 : 24,
+            padding: 16,
+            gap: 12,
+          },
+        },
+        React.createElement(
+          'View',
+          {
+            testID: 'expo-router-modal-header',
+            style: {
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingBottom: 8,
+            },
+          },
+          React.createElement(
+            'Text',
+            {
+              testID: 'expo-router-modal-title',
+              style: { fontSize: 17, fontWeight: '600', color: '#1C1C1E' },
+            },
+            headerTitle
+          ),
+          React.createElement(
+            'Pressable',
+            {
+              testID: 'expo-router-modal-dismiss',
+              onPress: () => r.back(),
+              style: {
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                borderRadius: 8,
+                backgroundColor: '#E5E5EA',
+              },
+            },
+            React.createElement(
+              'Text',
+              { style: { fontSize: 14, fontWeight: '600', color: '#007AFF' } },
+              'Close'
+            )
+          )
+        ),
+        React.createElement(
+          'View',
+          { testID: 'expo-router-modal-body', style: { flex: 1 } },
+          activeChild
+        )
+      )
+    );
+
+    return React.createElement(
+      'View',
+      { testID: 'expo-router-stack', style: { flex: 1, position: 'relative' } },
+      slot?.underlyingElement ?? null,
+      modalContent
+    );
+  }
+
+  return React.createElement(
+    'View',
+    { testID: 'expo-router-stack', style: { flex: 1, flexDirection: 'column' } },
+    headerShown
+      ? React.createElement(
+          'View',
+          {
+            testID: 'expo-router-stack-header',
+            style: {
+              height: 48,
+              paddingHorizontal: 16,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              backgroundColor: '#F9F9FB',
+              borderBottomWidth: 1,
+              borderColor: '#E5E5EA',
+            },
+          },
+          store.canGoBack()
+            ? React.createElement(
+                'Pressable',
+                {
+                  testID: 'expo-router-stack-back',
+                  onPress: () => r.back(),
+                  style: { paddingHorizontal: 8, paddingVertical: 4 },
+                },
+                React.createElement(
+                  'Text',
+                  { style: { fontSize: 15, fontWeight: '600', color: '#007AFF' } },
+                  'Back'
+                )
+              )
+            : React.createElement('View', { style: { width: 48 } }),
+          React.createElement(
+            'Text',
+            {
+              testID: 'expo-router-stack-title',
+              style: { fontSize: 17, fontWeight: '600', color: '#1C1C1E' },
+            },
+            headerTitle
+          ),
+          React.createElement('View', { style: { width: 48 } })
+        )
+      : null,
+    React.createElement(
+      'View',
+      { testID: 'expo-router-stack-content', style: { flex: 1 } },
+      activeChild
+    )
+  );
+}
+Stack.Screen = StackScreen;
+
+export interface TabsScreenProps {
+  name?: string;
+  options?: ExpoRouterScreenOptions;
+}
+
+function TabsScreen(_props: TabsScreenProps): null {
+  return null;
+}
+TabsScreen.displayName = 'ExpoRouterTabsScreen';
+
+export interface TabsProps {
+  screenOptions?: ExpoRouterScreenOptions;
+  initialRouteName?: string;
+  children?: ReactNode;
+}
+
+interface TabItemDescriptor {
+  name: string;
+  title: string;
+  href: string;
+  routeKey: string;
+}
+
+export function Tabs(props: TabsProps = {}): ReactElement {
+  const { store, entry } = useRouterStoreContext();
+  const slot = useContext(SlotContext);
+  const r = useRouter();
+  const manifest = store.getManifest();
+  const layoutDir = slot?.layoutEntry?.dirPath ?? '';
+
+  const declaredTabs: TabItemDescriptor[] = [];
+  Children.forEach(props.children, (child) => {
+    if (isValidElement<TabsScreenProps>(child) && child.props?.name) {
+      const name = child.props.name;
+      const opts = child.props.options ?? {};
+      if (opts.href === null) return;
+      const routeKey = layoutDir ? `${layoutDir}/${name}` : name;
+      const href =
+        typeof opts.href === 'string'
+          ? opts.href
+          : name === 'index'
+            ? '/'
+            : `/${name}`;
+      declaredTabs.push({
+        name,
+        title: opts.tabBarLabel ?? opts.title ?? (name === 'index' ? 'Home' : name),
+        href,
+        routeKey,
+      });
+    }
+  });
+
+  // Fallback: auto-discover sibling tab routes from the manifest when Tabs has no explicit Screens
+  if (declaredTabs.length === 0 && manifest) {
+    for (const rt of manifest.routes) {
+      if (rt.isNotFound) continue;
+      const rtDir = rt.routeKey.includes('/')
+        ? rt.routeKey.slice(0, rt.routeKey.lastIndexOf('/'))
+        : '';
+      if (rtDir === layoutDir) {
+        const leaf = rt.routeKey.includes('/')
+          ? rt.routeKey.slice(rt.routeKey.lastIndexOf('/') + 1)
+          : rt.routeKey;
+        declaredTabs.push({
+          name: leaf,
+          title: leaf === 'index' ? 'Home' : leaf,
+          href: rt.pathnamePattern,
+          routeKey: rt.routeKey,
+        });
+      }
+    }
+  }
+
+  return React.createElement(
+    'View',
+    { testID: 'expo-router-tabs', style: { flex: 1, flexDirection: 'column' } },
+    React.createElement(
+      'View',
+      { testID: 'expo-router-tabs-content', style: { flex: 1 } },
+      slot?.childElement ?? null
+    ),
+    React.createElement(
+      'View',
+      {
+        testID: 'expo-router-tab-bar',
+        style: {
+          height: 58,
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-around',
+          backgroundColor: '#F9F9FB',
+          borderTopWidth: 1,
+          borderColor: '#E5E5EA',
+          paddingHorizontal: 8,
+        },
+      },
+      ...declaredTabs.map((tab) => {
+        const isActive =
+          entry.routeKey === tab.routeKey ||
+          entry.pathname === normalizePathname(tab.href);
+        return React.createElement(
+          'Pressable',
+          {
+            key: tab.name,
+            testID: `expo-router-tab-${tab.name}`,
+            accessibilityRole: 'tab',
+            accessibilityState: { selected: isActive },
+            onPress: () => r.navigate(tab.href),
+            style: {
+              flex: 1,
+              height: 44,
+              alignItems: 'center',
+              justifyContent: 'center',
+              borderRadius: 10,
+              backgroundColor: isActive ? 'rgba(0, 122, 255, 0.12)' : 'transparent',
+            },
+          },
+          React.createElement(
+            'Text',
+            {
+              testID: `expo-router-tab-label-${tab.name}`,
+              style: {
+                fontSize: 13,
+                fontWeight: isActive ? '700' : '500',
+                color: isActive ? '#007AFF' : '#636366',
+              },
+            },
+            tab.title
+          )
+        );
+      })
+    )
+  );
+}
+Tabs.Screen = TabsScreen;
+
+export interface LinkProps {
+  href: ExpoRouterHref;
+  replace?: boolean;
+  asChild?: boolean;
+  testID?: string;
+  style?: Record<string, unknown>;
+  onPress?: (event?: unknown) => void;
+  children?: ReactNode;
+}
+
+export function Link(props: LinkProps): ReactElement {
+  const r = useRouter();
+  const handlePress = useCallback(
+    (event?: unknown) => {
+      if (typeof props.onPress === 'function') {
+        props.onPress(event);
+      }
+      if (props.replace) {
+        r.replace(props.href);
+      } else {
+        r.push(props.href);
+      }
+    },
+    [props.onPress, props.replace, props.href, r]
+  );
+
+  if (props.asChild && isValidElement<Record<string, any>>(props.children)) {
+    const childOnPress = props.children.props?.onPress;
+    return cloneElement(props.children, {
+      testID: props.testID ?? props.children.props?.testID,
+      onPress: (event?: unknown) => {
+        if (typeof childOnPress === 'function') {
+          childOnPress(event);
+        }
+        handlePress(event);
+      },
+    });
+  }
+
+  const content =
+    typeof props.children === 'string' || typeof props.children === 'number'
+      ? React.createElement(
+          'Text',
+          { style: { color: '#007AFF', fontSize: 15, fontWeight: '500' } },
+          String(props.children)
+        )
+      : props.children;
+
+  return React.createElement(
+    'Pressable',
+    {
+      testID: props.testID ?? 'expo-router-link',
+      accessibilityRole: 'link',
+      onPress: handlePress,
+      style: props.style,
+    },
+    content
+  );
+}
+
+export interface RedirectProps {
+  href: ExpoRouterHref;
+}
+
+export function Redirect(props: RedirectProps): null {
+  const r = useRouter();
+  const hrefKey =
+    typeof props.href === 'string'
+      ? props.href
+      : `${props.href.pathname}?${JSON.stringify(props.href.params ?? {})}`;
+
+  useEffect(() => {
+    r.replace(props.href);
+  }, [r, hrefKey]);
+
+  return null;
+}
+
+// Backward-compatible NativeTabs export (used by Expo SDK 53+ templates)
+function NativeTabsTriggerLabel(props: { children?: ReactNode } = {}) {
+  return React.createElement('Text', { testID: 'native-tab-label' }, props.children);
+}
+function NativeTabsTriggerIcon(props: Record<string, unknown> = {}) {
+  return React.createElement('View', { testID: 'native-tab-icon', ...props });
+}
+function NativeTabsTrigger(props: { children?: ReactNode } & Record<string, unknown> = {}) {
+  return React.createElement('View', { testID: 'native-tab-trigger', ...props }, props.children);
+}
+NativeTabsTrigger.Label = NativeTabsTriggerLabel;
+NativeTabsTrigger.Icon = NativeTabsTriggerIcon;
+
+export function NativeTabs(props: { children?: ReactNode } & Record<string, unknown> = {}) {
+  return React.createElement('View', { testID: 'native-tabs', ...props }, props.children);
+}
+NativeTabs.Trigger = NativeTabsTrigger;
+
+// ============================================================================
+// 6. ExpoRouterProvider — Composes Nested `_layout.tsx` Chain Around Active Route
+// ============================================================================
+
+export interface ExpoRouterProviderProps {
+  manifest: ExpoRouterManifest;
+  components: ExpoRouterComponentMap;
+  initialUrl?: string;
+  store?: ExpoRouterStore;
+  children?: ReactNode;
+}
+
+function renderEntryWithLayouts(
+  store: ExpoRouterStore,
+  manifest: ExpoRouterManifest,
+  entry: ExpoRouterHistoryEntry,
+  isFocused: boolean,
+  underlyingElement: ReactNode | null
+): ReactNode {
+  const ScreenComp =
+    (entry.matched ? store.getComponent(entry.routeKey) : undefined) ??
+    (!entry.matched && manifest.notFoundRoute
+      ? store.getComponent(manifest.notFoundRoute.routeKey)
+      : undefined);
+
+  let currentElement: ReactNode = ScreenComp
+    ? React.createElement(
+        RouteFocusContext.Provider,
+        { value: { routeKey: entry.routeKey, isFocused } },
+        React.createElement(ScreenComp, { params: entry.params })
+      )
+    : React.createElement(
+        RouteFocusContext.Provider,
+        { value: { routeKey: '+not-found', isFocused } },
+        React.createElement(Unmatched, { pathname: entry.pathname })
+      );
+
+  const layoutChain =
+    entry.route?.layoutChain ??
+    (manifest.layouts.some((l) => l.id === '_layout') ? ['_layout'] : []);
+
+  // Compose layouts from innermost to outermost so `_layout` wraps `(tabs)/_layout` wraps screen
+  for (let i = layoutChain.length - 1; i >= 0; i--) {
+    const layoutId = layoutChain[i]!;
+    const LayoutComp = store.getComponent(layoutId);
+    const layoutEntry = manifest.layouts.find((l) => l.id === layoutId) ?? null;
+    if (!LayoutComp) continue;
+
+    const childForThisLayout = currentElement;
+    const isRootLayout = i === 0;
+    currentElement = React.createElement(
+      SlotContext.Provider,
+      {
+        key: `layout-${layoutId}`,
+        value: {
+          childElement: childForThisLayout,
+          layoutEntry,
+          activeEntry: entry,
+          underlyingElement: isRootLayout ? underlyingElement : null,
+        },
+      },
+      React.createElement(LayoutComp, null)
+    );
+  }
+
+  return currentElement;
+}
+
+export function ExpoRouterProvider(props: ExpoRouterProviderProps): ReactElement {
+  const storeRef = useRef<ExpoRouterStore>(props.store ?? expoRouterStore);
+  const store = storeRef.current;
+
+  // Initialize manifest & component map synchronously on first render
+  const initializedRef = useRef(false);
+  if (!initializedRef.current) {
+    initializedRef.current = true;
+    store.registerComponents(props.components);
+    store.setManifest(props.manifest, props.initialUrl);
+  }
+
+  const [entry, setEntry] = useState<ExpoRouterHistoryEntry>(() => store.getCurrentEntry());
+
+  useEffect(() => {
+    store.registerComponents(props.components);
+  }, [store, props.components]);
+
+  useEffect(() => {
+    const unsub = store.subscribe((next) => {
+      setEntry(next);
+    });
+    // Catch up if state changed before effect attached
+    setEntry(store.getCurrentEntry());
+    return unsub;
+  }, [store]);
+
+  const underlyingEntry = isModalPresentation(entry.presentation)
+    ? store.getPreviousNonModalEntry()
+    : null;
+
+  const underlyingElement = underlyingEntry
+    ? renderEntryWithLayouts(store, props.manifest, underlyingEntry, false, null)
+    : null;
+
+  const tree = renderEntryWithLayouts(store, props.manifest, entry, true, underlyingElement);
+
+  const ctxValue = useMemo<RouterContextValue>(
+    () => ({ store, entry }),
+    [store, entry]
+  );
+
+  return React.createElement(
+    RouterContext.Provider,
+    { value: ctxValue },
+    React.createElement(
+      'View',
+      { testID: 'expo-router-root', style: { flex: 1 } },
+      tree,
+      props.children ?? null
+    )
+  );
+}
+
+// ============================================================================
+// 7. Namespace & Default Export
+// ============================================================================
+
+export const ExpoRouter = {
+  ExpoRouterProvider,
+  ExpoRouterStore,
+  createExpoRouterStore,
+  expoRouterStore,
+  resetExpoRouterStore,
+  router,
+  Stack,
+  Tabs,
+  Slot,
+  Link,
+  Redirect,
+  Unmatched,
+  NativeTabs,
+  useRouter,
+  useLocalSearchParams,
+  useGlobalSearchParams,
+  usePathname,
+  useSegments,
+  useFocusEffect,
+  useNavigation,
+  useRootNavigationState,
+  matchExpoRoute,
+  parseHref,
+  parseDeepLinkToHref,
+  normalizePathname,
+};
+
+export default ExpoRouter;
