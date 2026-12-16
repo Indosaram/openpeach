@@ -45,8 +45,14 @@ import {
   type SwiftUIScenePayload,
 } from '../../core/src/swiftui-engine.ts';
 import {
+  createIndexedDBWasmByteCache,
   instantiateSwiftWasmLandmarks,
+  loadSwiftWasmWithCache,
+  WASM_CACHE_DB_NAME,
+  WASM_CACHE_STORE_NAME,
+  type SwiftWasmBootTelemetry,
   type SwiftWasmLandmarksHandle,
+  type WasmByteCacheStore,
 } from '../../core/src/swiftwasm-runtime.ts';
 
 export interface LandmarkRecord {
@@ -301,22 +307,33 @@ export function createBrowserScrollController(
 export async function createBrowserLandmarksRuntime(options?: {
   width?: number;
   height?: number;
+  wasmUrl?: string;
+  expectedEtag?: string | null;
+  cache?: WasmByteCacheStore | null;
+  revalidateEtag?: boolean;
 }) {
+  const bootStartMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
   const width = options?.width ?? 402;
   const height = options?.height ?? 874;
+  const wasmUrl = options?.wasmUrl ?? '/openpeach_landmarks.wasm';
+  const wasmCache = options?.cache !== undefined ? options.cache : createIndexedDBWasmByteCache();
 
-  const [wasmResp, dataResp] = await Promise.all([
-    fetch('/openpeach_landmarks.wasm'),
+  const [loadedWasm, dataResp] = await Promise.all([
+    loadSwiftWasmWithCache({
+      url: wasmUrl,
+      expectedEtag: options?.expectedEtag,
+      cache: wasmCache,
+      revalidateEtag: options?.revalidateEtag ?? true,
+    }),
     fetch('/assets/landmarks/landmarkData.json'),
   ]);
-  if (!wasmResp.ok) {
-    throw new Error(`Failed to fetch /openpeach_landmarks.wasm (HTTP ${wasmResp.status})`);
-  }
   if (!dataResp.ok) {
     throw new Error(`Failed to fetch /assets/landmarks/landmarkData.json (HTTP ${dataResp.status})`);
   }
 
-  const wasmBytes = new Uint8Array(await wasmResp.arrayBuffer());
   const landmarkJsonText = await dataResp.text();
   const landmarks: LandmarkRecord[] = JSON.parse(landmarkJsonText);
   const landmarkByName = new Map<string, LandmarkRecord>();
@@ -326,24 +343,36 @@ export async function createBrowserLandmarksRuntime(options?: {
     landmarkById.set(lm.id, lm);
   }
 
-  // Preload all landmark images as base64 data URIs so CanvasKit worker draws crisp photos immediately
+  // Preload all landmark images in parallel with SwiftWasm instantiation
   const imageCache = new Map<string, string>();
-  await Promise.all(
-    landmarks.map(async (lm) => {
-      const url = `/assets/landmarks/images/${lm.imageName}.jpg`;
-      const dataUrl = await fetchAsDataUrl(url);
-      if (dataUrl) {
-        imageCache.set(lm.imageName, dataUrl);
-        imageCache.set(url, dataUrl);
-      }
-    })
-  );
+  const instStartMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
 
-  // Instantiate unmodified SwiftUI-Landmarks Swift 6.4.3 Wasm directly in browser!
-  const wasmHandle: SwiftWasmLandmarksHandle = await instantiateSwiftWasmLandmarks({
-    wasmBytes,
-    files: { 'landmarkData.json': landmarkJsonText },
-  });
+  const [wasmHandle] = await Promise.all([
+    instantiateSwiftWasmLandmarks({
+      wasmModule: loadedWasm.module,
+      wasmBytes: loadedWasm.module ? undefined : loadedWasm.bytes,
+      files: { 'landmarkData.json': landmarkJsonText },
+    }),
+    Promise.all(
+      landmarks.map(async (lm) => {
+        const url = `/assets/landmarks/images/${lm.imageName}.jpg`;
+        const dataUrl = await fetchAsDataUrl(url);
+        if (dataUrl) {
+          imageCache.set(lm.imageName, dataUrl);
+          imageCache.set(url, dataUrl);
+        }
+      })
+    ),
+  ]);
+
+  const instEndMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  const instDurationMs = instEndMs - instStartMs;
 
   let frameNumber = 0;
   const scrollController = createBrowserScrollController({
@@ -355,6 +384,32 @@ export async function createBrowserLandmarksRuntime(options?: {
   let lastPayload: SwiftUIScenePayload = wasmHandle.render();
   let lastLayoutTree: any = null;
   const interactionLog: Array<{ action: string; detail: string; screen: string; ts: number }> = [];
+
+  const nowElapsed = () =>
+    (typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now()) - bootStartMs;
+
+  const bootTelemetry: SwiftWasmBootTelemetry = {
+    ...loadedWasm.telemetry,
+    wasmCompileMs: Number(
+      (loadedWasm.telemetry.cacheHit
+        ? instDurationMs
+        : loadedWasm.telemetry.wasmCompileMs + instDurationMs
+      ).toFixed(2)
+    ),
+    firstFrameMs: Number(nowElapsed().toFixed(2)),
+  };
+
+  function publishTelemetry() {
+    if (typeof window !== 'undefined') {
+      (window as any).__OPENPEACH_WASM_TELEMETRY__ = { ...bootTelemetry };
+      if ((window as any).OpenPeachBrowserRuntime) {
+        (window as any).OpenPeachBrowserRuntime.lastBootTelemetry = { ...bootTelemetry };
+      }
+    }
+  }
+  publishTelemetry();
 
   function buildFrame(payload: SwiftUIScenePayload): BrowserRenderResult {
     lastPayload = payload;
@@ -399,6 +454,11 @@ export async function createBrowserLandmarksRuntime(options?: {
       })
     );
 
+    if (frameNumber === 1) {
+      bootTelemetry.firstFrameMs = Number(nowElapsed().toFixed(2));
+      publishTelemetry();
+    }
+
     return {
       target: 'landmarks-wasm',
       screen: payload.screen || 'list',
@@ -413,6 +473,7 @@ export async function createBrowserLandmarksRuntime(options?: {
         currentScreenId: wasmHandle.currentScreenId(),
         visibleRowCount: countVisibleRows(laidOut),
         scrollY,
+        bootTelemetry: { ...bootTelemetry },
         interactionLog: interactionLog.slice(-12),
       },
     };
@@ -475,6 +536,9 @@ export async function createBrowserLandmarksRuntime(options?: {
   return {
     width,
     height,
+    getBootTelemetry(): SwiftWasmBootTelemetry {
+      return { ...bootTelemetry };
+    },
     render(): BrowserRenderResult {
       return buildFrame(wasmHandle.render());
     },
@@ -2310,5 +2374,10 @@ if (typeof window !== 'undefined') {
     createBrowserStickerSmashRuntime,
     createBrowserC1ShowcaseRuntime,
     createBrowserScrollController,
+    createIndexedDBWasmByteCache,
+    loadSwiftWasmWithCache,
+    WASM_CACHE_DB_NAME,
+    WASM_CACHE_STORE_NAME,
+    lastBootTelemetry: null,
   };
 }

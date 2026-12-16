@@ -225,3 +225,27 @@ export type {
   SwiftWasmBuildResult,
 } from './swiftwasm-builder.ts';
 
+export {
+  WASM_CACHE_DB_NAME,
+  WASM_CACHE_STORE_NAME,
+  normalizeEtag,
+  extractSha256FromEtag,
+  buildWasmCacheKey,
+  computeSha256Hex,
+  assertValidWasmCacheBytes,
+  MemoryWasmByteCache,
+  IndexedDBWasmByteCache,
+  createIndexedDBWasmByteCache,
+  loadSwiftWasmWithCache,
+  instantiateSwiftWasmLandmarks,
+} from './swiftwasm-runtime.ts';
+export type {
+  SwiftWasmBootTelemetry,
+  WasmByteCacheEntry,
+  WasmByteCacheStore,
+  LoadSwiftWasmOptions,
+  LoadedSwiftWasmResult,
+  InstantiateSwiftWasmOptions,
+  SwiftWasmLandmarksHandle,
+} from './swiftwasm-runtime.ts';
+

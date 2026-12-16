@@ -233,6 +233,37 @@ const base64ImageCache = new Map<string, string>();
 let cachedLandmarksScene: any = null;
 let cachedRnExternalResult: { sceneTree: any; layoutTree: any } | null = null;
 
+interface CachedWasmAsset {
+  mtimeMs: number;
+  size: number;
+  etag: string;
+  rawBytes: Uint8Array;
+  gzipBytes: Uint8Array | null;
+}
+
+const wasmAssetCache = new Map<string, CachedWasmAsset>();
+
+function getCachedWasmAsset(absPath: string): CachedWasmAsset {
+  const stat = fs.statSync(absPath);
+  const existing = wasmAssetCache.get(absPath);
+  if (existing && existing.mtimeMs === stat.mtimeMs && existing.size === stat.size) {
+    return existing;
+  }
+  const rawBytes = new Uint8Array(fs.readFileSync(absPath));
+  const hasher = new Bun.CryptoHasher('sha256');
+  hasher.update(rawBytes);
+  const sha256 = hasher.digest('hex');
+  const entry: CachedWasmAsset = {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    etag: `"sha256-${sha256}"`,
+    rawBytes,
+    gzipBytes: null,
+  };
+  wasmAssetCache.set(absPath, entry);
+  return entry;
+}
+
 function hydrateSceneImagesBase64(node: any): any {
   if (!node || typeof node !== 'object') return node;
   const clone: any = { ...node };
@@ -957,16 +988,42 @@ async function runServe(port: number, initialTarget: TargetPlatform = 'demo') {
               : ext === '.wasm'
                 ? 'application/wasm'
                 : 'text/plain; charset=utf-8';
-        if (ext === '.wasm' && (req.headers.get('accept-encoding') ?? '').includes('gzip')) {
-          const rawBytes = new Uint8Array(fs.readFileSync(absPath));
-          const gz = Bun.gzipSync(rawBytes);
-          return new Response(gz, {
-            headers: {
-              'Content-Type': mime,
-              'Content-Encoding': 'gzip',
-              Vary: 'Accept-Encoding',
-              'Cache-Control': 'public, max-age=3600',
-            },
+        if (ext === '.wasm') {
+          const asset = getCachedWasmAsset(absPath);
+          const baseHeaders: Record<string, string> = {
+            'Content-Type': mime,
+            ETag: asset.etag,
+            Vary: 'Accept-Encoding',
+            'Cache-Control': 'no-cache',
+            'Access-Control-Expose-Headers': 'ETag',
+            'X-OpenPeach-Wasm-Bytes': String(asset.rawBytes.byteLength),
+          };
+          if (req.method === 'HEAD') {
+            return new Response(null, {
+              status: 200,
+              headers: baseHeaders,
+            });
+          }
+          const ifNoneMatch = req.headers.get('if-none-match');
+          if (ifNoneMatch && ifNoneMatch.trim() === asset.etag) {
+            return new Response(null, {
+              status: 304,
+              headers: baseHeaders,
+            });
+          }
+          if ((req.headers.get('accept-encoding') ?? '').includes('gzip')) {
+            if (!asset.gzipBytes) {
+              asset.gzipBytes = Bun.gzipSync(asset.rawBytes);
+            }
+            return new Response(asset.gzipBytes, {
+              headers: {
+                ...baseHeaders,
+                'Content-Encoding': 'gzip',
+              },
+            });
+          }
+          return new Response(asset.rawBytes, {
+            headers: baseHeaders,
           });
         }
         return new Response(Bun.file(absPath), {
