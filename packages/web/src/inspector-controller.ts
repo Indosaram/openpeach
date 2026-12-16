@@ -168,7 +168,13 @@ function asFiniteNumber(value: unknown, fallback = 0): number {
 function extractFrame(
   node: Record<string, any>
 ): { x: number; y: number; width: number; height: number } | null {
-  const f = node.frame ?? node.bounds ?? node.rect ?? node.layout;
+  const f =
+    node.presentationRect ??
+    node.modelRect ??
+    node.frame ??
+    node.bounds ??
+    node.rect ??
+    node.layout;
   if (f && typeof f === 'object') {
     const x = asFiniteNumber(f.x ?? f.left, Number.NaN);
     const y = asFiniteNumber(f.y ?? f.top, Number.NaN);
@@ -230,7 +236,10 @@ function extractStyleMetadata(node: Record<string, any>): InspectorStyleMetadata
 
 function formatAncestorSegment(node: Record<string, any>): string {
   const type = typeof node.type === 'string' && node.type.trim() ? node.type : 'Node';
-  const id = typeof node.id === 'string' && node.id.trim() ? node.id : '';
+  const id =
+    (typeof node.id === 'string' && node.id.trim()) ||
+    (typeof node.testID === 'string' && node.testID.trim()) ||
+    '';
   const text = typeof node.text === 'string' && node.text.trim() ? node.text.trim() : '';
   if (id && id !== type) return `${type}#${id}`;
   if (text) {
@@ -316,7 +325,10 @@ export function hitTestSceneTree(
     }
 
     return {
-      id: typeof node.id === 'string' && node.id ? node.id : `node-${depth}`,
+      id:
+        (typeof node.id === 'string' && node.id) ||
+        (typeof node.testID === 'string' && node.testID) ||
+        `node-${depth}`,
       type: typeof node.type === 'string' && node.type ? node.type : 'Node',
       text: typeof node.text === 'string' ? node.text : null,
       label:

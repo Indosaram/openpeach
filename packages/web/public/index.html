@@ -1843,6 +1843,11 @@
     canvas.addEventListener('pointerup', finishPointerDrag);
     canvas.addEventListener('pointercancel', finishPointerDrag);
     canvas.addEventListener('click', (e) => {
+      if (inspectorActive) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
       if (pointerMovedDist > 6) {
         pointerMovedDist = 0;
         return;
@@ -1851,7 +1856,12 @@
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
       if (browserRuntime) {
-        const res = browserRuntime.handleTap(x, y);
+        const res =
+          typeof browserRuntime.handleTap === 'function'
+            ? browserRuntime.handleTap(x, y)
+            : typeof browserRuntime.tap === 'function'
+              ? browserRuntime.tap(x, y)
+              : null;
         if (res) presentBrowserResult(res);
         else if (keyboardBridge) keyboardBridge.blur();
         return;
@@ -2388,6 +2398,15 @@
         e.stopImmediatePropagation();
         e.preventDefault();
         inspectAtCanvasEvent(e, true);
+      },
+      true
+    );
+    canvas.addEventListener(
+      'click',
+      (e) => {
+        if (!inspectorActive) return;
+        e.stopImmediatePropagation();
+        e.preventDefault();
       },
       true
     );

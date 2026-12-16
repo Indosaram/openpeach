@@ -91,6 +91,51 @@ describe('Track P2 — hitTestSceneTree (Layout / SceneTree Inspector)', () => {
     expect(cardHit!.style.borderRadius).toBe(16);
   });
 
+  test('hit-tests real OpenPeach /api/scene presentationRect & modelRect nodes with testID', () => {
+    const liveApiScene = {
+      type: 'View',
+      testID: 'root-screen',
+      modelRect: { x: 0, y: 0, width: 402, height: 874 },
+      presentationRect: { x: 0, y: 0, width: 402, height: 874 },
+      style: { backgroundColor: '#0c0f16' },
+      children: [
+        {
+          type: 'Pressable',
+          testID: 'increment-btn',
+          modelRect: { x: 24, y: 200, width: 180, height: 48 },
+          presentationRect: { x: 24, y: 210, width: 180, height: 48 },
+          presentationTransform: { translateY: 10 },
+          style: { backgroundColor: '#2563eb', borderRadius: 12 },
+          children: [
+            {
+              type: 'Text',
+              text: '+1 Step',
+              modelRect: { x: 64, y: 222, width: 100, height: 24 },
+              style: { color: '#ffffff', fontSize: 16, fontWeight: '600' },
+            },
+          ],
+        },
+      ],
+    };
+
+    const hitText = hitTestSceneTree(liveApiScene, 90, 230);
+    expect(hitText).not.toBeNull();
+    expect(hitText!.type).toBe('Text');
+    expect(hitText!.text).toBe('+1 Step');
+    expect(hitText!.frame).toEqual({ x: 64, y: 222, width: 100, height: 24 });
+    expect(hitText!.ancestorPath).toEqual([
+      'View#root-screen',
+      'Pressable#increment-btn',
+      'Text("+1 Step")',
+    ]);
+
+    // Presentation rect shifted down to y=210..258; hitting y=252 hits Pressable via presentationRect
+    const hitBtn = hitTestSceneTree(liveApiScene, 40, 252);
+    expect(hitBtn).not.toBeNull();
+    expect(hitBtn!.id).toBe('increment-btn');
+    expect(hitBtn!.frame).toEqual({ x: 24, y: 210, width: 180, height: 48 });
+  });
+
   test('returns null on miss or malformed inputs without throwing', () => {
     expect(hitTestSceneTree(sampleTree, 500, 500)).toBeNull();
     expect(hitTestSceneTree(sampleTree, -10, 50)).toBeNull();
