@@ -428,8 +428,8 @@ describe('Todo 14 — Headless Chrome CDP Mock Control Panel E2E & Canvas Geomet
         })()`);
 
         expect(closedGeom.panelOpen).toBe(false);
-        expect(Math.round(closedGeom.canvas.width)).toBe(393);
-        expect(Math.round(closedGeom.canvas.height)).toBe(852);
+        expect(Math.round(closedGeom.canvas.width)).toBe(402);
+        expect(Math.round(closedGeom.canvas.height)).toBe(874);
 
         // 2. Click toggle button to OPEN the right-hand Mock Control Panel
         await cdp.evaluate(`document.getElementById('btn-toggle-mock-panel').click()`);
@@ -452,11 +452,11 @@ describe('Todo 14 — Headless Chrome CDP Mock Control Panel E2E & Canvas Geomet
         })()`);
 
         expect(openGeom.panelOpen).toBe(true);
-        // Zero shrink: exact 1:1 iPhone canvas dimensions preserved
+        // Zero shrink: exact 1:1 iPhone 17 Pro canvas dimensions preserved
         expect(Math.round(openGeom.canvas.width)).toBe(Math.round(closedGeom.canvas.width));
         expect(Math.round(openGeom.canvas.height)).toBe(Math.round(closedGeom.canvas.height));
-        expect(Math.round(openGeom.canvas.width)).toBe(393);
-        expect(Math.round(openGeom.canvas.height)).toBe(852);
+        expect(Math.round(openGeom.canvas.width)).toBe(402);
+        expect(Math.round(openGeom.canvas.height)).toBe(874);
         // Zero overlap: right-hand Mock Control Panel starts to the right of the canvas
         expect(openGeom.panel.width).toBeGreaterThanOrEqual(300);
         expect(openGeom.panel.left).toBeGreaterThanOrEqual(openGeom.canvas.right);
@@ -556,8 +556,8 @@ describe('Todo 14 — Headless Chrome CDP Mock Control Panel E2E & Canvas Geomet
           })()`
         );
         expect(reclosedGeom.panelOpen).toBe(false);
-        expect(Math.round(reclosedGeom.width)).toBe(393);
-        expect(Math.round(reclosedGeom.height)).toBe(852);
+        expect(Math.round(reclosedGeom.width)).toBe(402);
+        expect(Math.round(reclosedGeom.height)).toBe(874);
 
         // Zero uncaught page errors or console errors
         expect(cdp.pageErrors).toEqual([]);
