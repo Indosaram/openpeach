@@ -43,8 +43,230 @@ export interface PresentationTransform {
   translateX: number;
   translateY: number;
   scale: number;
+  scaleX: number;
+  scaleY: number;
+  rotate: number;
+  anchorX: number;
+  anchorY: number;
   opacity: number;
 }
+
+export type TimingEasing = 'linear' | 'easeIn' | 'easeOut' | 'easeInOut';
+
+export interface TimingAnimationConfig {
+  durationMs: number;
+  easing?: TimingEasing;
+  delayMs?: number;
+}
+
+export interface VectorViewBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface VectorGradientStop {
+  offset: number;
+  color: string;
+}
+
+export interface VectorLinearGradient {
+  kind: 'linearGradient';
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  stops: VectorGradientStop[];
+  units?: 'objectBoundingBox' | 'userSpaceOnUse';
+}
+
+export interface VectorRadialGradient {
+  kind: 'radialGradient';
+  cx: number;
+  cy: number;
+  r: number;
+  fx?: number;
+  fy?: number;
+  stops: VectorGradientStop[];
+  units?: 'objectBoundingBox' | 'userSpaceOnUse';
+}
+
+export type LinearGradient = VectorLinearGradient;
+export type RadialGradient = VectorRadialGradient;
+
+export interface VectorSolidPaint {
+  kind: 'solid';
+  color: string;
+}
+
+export type VectorPaint = string | VectorSolidPaint | VectorLinearGradient | VectorRadialGradient;
+export type StrokeLineCap = 'butt' | 'round' | 'square';
+export type StrokeLineJoin = 'miter' | 'round' | 'bevel';
+export type VectorFillRule = 'nonzero' | 'evenodd';
+
+export interface PaintStyle {
+  fill?: VectorPaint;
+  fillOpacity?: number;
+  fillRule?: VectorFillRule;
+  stroke?: VectorPaint;
+  strokeOpacity?: number;
+  strokeWidth?: number;
+  strokeLineCap?: StrokeLineCap;
+  strokeLineJoin?: StrokeLineJoin;
+  strokeMiterLimit?: number;
+  strokeDashArray?: number[];
+  strokeDashOffset?: number;
+  opacity?: number;
+}
+
+export interface VectorTransform {
+  translateX?: number;
+  translateY?: number;
+  scale?: number;
+  scaleX?: number;
+  scaleY?: number;
+  rotate?: number;
+  anchorX?: number;
+  anchorY?: number;
+  matrix?: [number, number, number, number, number, number];
+}
+
+export interface VectorPathOp {
+  type: 'path';
+  d: string;
+  fillRule?: VectorFillRule;
+  trimStart?: number;
+  trimEnd?: number;
+  paint?: PaintStyle;
+  transform?: VectorTransform;
+  opacity?: number;
+}
+
+export interface VectorRectOp {
+  type: 'rect';
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rx?: number;
+  ry?: number;
+  paint?: PaintStyle;
+  transform?: VectorTransform;
+  opacity?: number;
+}
+
+export interface VectorCircleOp {
+  type: 'circle';
+  cx: number;
+  cy: number;
+  r: number;
+  paint?: PaintStyle;
+  transform?: VectorTransform;
+  opacity?: number;
+}
+
+export interface VectorEllipseOp {
+  type: 'ellipse';
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  paint?: PaintStyle;
+  transform?: VectorTransform;
+  opacity?: number;
+}
+
+export interface VectorLineOp {
+  type: 'line';
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  paint?: PaintStyle;
+  transform?: VectorTransform;
+  opacity?: number;
+}
+
+export interface VectorPolylineOp {
+  type: 'polyline';
+  points: Array<[number, number]>;
+  paint?: PaintStyle;
+  transform?: VectorTransform;
+  opacity?: number;
+}
+
+export interface VectorPolygonOp {
+  type: 'polygon';
+  points: Array<[number, number]>;
+  fillRule?: VectorFillRule;
+  paint?: PaintStyle;
+  transform?: VectorTransform;
+  opacity?: number;
+}
+
+export interface VectorTextOp {
+  type: 'text';
+  x: number;
+  y: number;
+  text: string;
+  fontSize?: number;
+  fontFamily?: string;
+  fontWeight?: string | number;
+  textAnchor?: 'start' | 'middle' | 'end';
+  paint?: PaintStyle;
+  transform?: VectorTransform;
+  opacity?: number;
+}
+
+export interface VectorClipPathOp {
+  type: 'clipPath';
+  clipOps: VectorDrawOp[];
+  children: VectorDrawOp[];
+  clipRule?: VectorFillRule;
+  transform?: VectorTransform;
+  opacity?: number;
+}
+
+export interface VectorGroupOp {
+  type: 'group';
+  transform?: VectorTransform;
+  opacity?: number;
+  paint?: PaintStyle;
+  children: VectorDrawOp[];
+}
+
+export type VectorDrawOp =
+  | VectorPathOp
+  | VectorRectOp
+  | VectorCircleOp
+  | VectorEllipseOp
+  | VectorLineOp
+  | VectorPolylineOp
+  | VectorPolygonOp
+  | VectorTextOp
+  | VectorClipPathOp
+  | VectorGroupOp;
+
+export interface VectorDrawList {
+  viewBox?: VectorViewBox;
+  ops: VectorDrawOp[];
+}
+
+export interface SceneNodeProps {
+  vectorDrawList?: VectorDrawList;
+  svgPath?: string;
+  [key: string]: unknown;
+}
+
+export type GridAlignItems = 'start' | 'center' | 'end' | 'stretch' | 'flex-start' | 'flex-end';
+
+export type GridTrackSpec =
+  | { kind: 'px'; value: number }
+  | { kind: 'percent'; value: number }
+  | { kind: 'fr'; value: number }
+  | { kind: 'auto' }
+  | { kind: 'minmax'; min: { kind: 'px' | 'percent'; value: number }; max: { kind: 'px' | 'percent' | 'fr' | 'auto'; value: number } };
 
 export interface LinearGradientStyle {
   colors: string[];
@@ -54,6 +276,7 @@ export interface LinearGradientStyle {
 }
 
 export interface NodeStyle {
+  display?: 'flex' | 'grid';
   position?: 'relative' | 'absolute';
   top?: number;
   left?: number;
@@ -72,6 +295,13 @@ export interface NodeStyle {
     | 'space-around'
     | 'space-evenly';
   gap?: number;
+  gridTemplateColumns?: string | number | Array<string | number>;
+  gridTemplateRows?: string | number | Array<string | number>;
+  gridColumnGap?: number;
+  gridRowGap?: number;
+  gridColumnSpan?: number;
+  gridRowSpan?: number;
+  gridAlignItems?: GridAlignItems;
   margin?: number;
   marginVertical?: number;
   marginHorizontal?: number;
@@ -114,6 +344,11 @@ export interface NodeStyle {
   translateX?: number;
   translateY?: number;
   scale?: number;
+  scaleX?: number;
+  scaleY?: number;
+  rotate?: number;
+  anchorX?: number;
+  anchorY?: number;
   opacity?: number;
   [key: string]: unknown;
 }
@@ -156,6 +391,8 @@ export interface SceneNodeInput {
   imageBytes?: Uint8Array;
   contentMode?: 'cover' | 'contain' | 'fill';
   svgPath?: string;
+  vectorDrawList?: VectorDrawList;
+  props?: SceneNodeProps;
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
@@ -164,6 +401,7 @@ export interface SceneNodeInput {
   overlayRole?: 'backdrop' | 'modal' | 'sheet' | 'alert';
   style?: NodeStyle;
   spring?: boolean | Partial<SpringConfig>;
+  timing?: boolean | Partial<TimingAnimationConfig>;
   glassEffect?: GlassEffectDescriptor;
   onPress?: (event?: PressEvent) => void;
   onLongPress?: (event?: any) => void;
@@ -201,6 +439,8 @@ export interface LayoutNode extends Omit<SceneNodeInput, 'children' | 'theme'> {
   theme?: ThemeEnvironment;
   children: LayoutNode[];
 }
+
+export type SceneNode = LayoutNode;
 
 export interface TextLineMetric {
   startIndex: number;
@@ -426,6 +666,531 @@ function applyThemeToStyle(
   return next ?? rawStyle;
 }
 
+function finiteOr(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function finiteNonNeg(val: unknown, fallback = 0): number {
+  const n = finiteOr(val, fallback);
+  return n < 0 ? 0 : n;
+}
+
+function clamp01(val: unknown, fallback: number): number {
+  const n = finiteOr(val, fallback);
+  return Math.min(1, Math.max(0, n));
+}
+
+function normalizeFillRule(rule: unknown): VectorFillRule {
+  return rule === 'evenodd' ? 'evenodd' : 'nonzero';
+}
+
+function normalizeGradientStops(stops: unknown): VectorGradientStop[] {
+  if (!Array.isArray(stops)) return [];
+  return stops
+    .filter((s): s is VectorGradientStop => Boolean(s && typeof s === 'object'))
+    .map((s) => ({
+      offset: clamp01(s.offset, 0),
+      color: typeof s.color === 'string' ? s.color : '#000000',
+    }))
+    .sort((a, b) => a.offset - b.offset);
+}
+
+function normalizeVectorPaint(paint: VectorPaint | undefined): VectorPaint | undefined {
+  if (paint == null) return undefined;
+  if (typeof paint === 'string') return paint;
+  if (paint.kind === 'solid') {
+    return { kind: 'solid', color: typeof paint.color === 'string' ? paint.color : '#000000' };
+  }
+  if (paint.kind === 'linearGradient') {
+    return {
+      kind: 'linearGradient',
+      x1: finiteOr(paint.x1, 0),
+      y1: finiteOr(paint.y1, 0),
+      x2: finiteOr(paint.x2, 1),
+      y2: finiteOr(paint.y2, 0),
+      stops: normalizeGradientStops(paint.stops),
+      ...(paint.units ? { units: paint.units } : {}),
+    };
+  }
+  if (paint.kind === 'radialGradient') {
+    return {
+      kind: 'radialGradient',
+      cx: finiteOr(paint.cx, 0.5),
+      cy: finiteOr(paint.cy, 0.5),
+      r: finiteNonNeg(paint.r, 0.5),
+      ...(paint.fx != null ? { fx: finiteOr(paint.fx, 0.5) } : {}),
+      ...(paint.fy != null ? { fy: finiteOr(paint.fy, 0.5) } : {}),
+      stops: normalizeGradientStops(paint.stops),
+      ...(paint.units ? { units: paint.units } : {}),
+    };
+  }
+  return undefined;
+}
+
+export function normalizePaintStyle(style: PaintStyle | undefined): PaintStyle | undefined {
+  if (!style || typeof style !== 'object') return undefined;
+  const out: PaintStyle = {};
+  const fill = normalizeVectorPaint(style.fill);
+  if (fill !== undefined) out.fill = fill;
+  if (style.fillOpacity != null) out.fillOpacity = clamp01(style.fillOpacity, 1);
+  if (style.fillRule != null) out.fillRule = normalizeFillRule(style.fillRule);
+  const stroke = normalizeVectorPaint(style.stroke);
+  if (stroke !== undefined) out.stroke = stroke;
+  if (style.strokeOpacity != null) out.strokeOpacity = clamp01(style.strokeOpacity, 1);
+  if (style.strokeWidth != null) out.strokeWidth = finiteNonNeg(style.strokeWidth, 1);
+  if (
+    style.strokeLineCap === 'butt' ||
+    style.strokeLineCap === 'round' ||
+    style.strokeLineCap === 'square'
+  ) {
+    out.strokeLineCap = style.strokeLineCap;
+  }
+  if (
+    style.strokeLineJoin === 'miter' ||
+    style.strokeLineJoin === 'round' ||
+    style.strokeLineJoin === 'bevel'
+  ) {
+    out.strokeLineJoin = style.strokeLineJoin;
+  }
+  if (style.strokeMiterLimit != null) {
+    out.strokeMiterLimit = Math.max(1, finiteOr(style.strokeMiterLimit, 4));
+  }
+  if (Array.isArray(style.strokeDashArray)) {
+    out.strokeDashArray = style.strokeDashArray
+      .filter((n) => typeof n === 'number' && Number.isFinite(n))
+      .map((n) => (n < 0 ? 0 : n));
+  }
+  if (style.strokeDashOffset != null) out.strokeDashOffset = finiteOr(style.strokeDashOffset, 0);
+  if (style.opacity != null) out.opacity = clamp01(style.opacity, 1);
+  return out;
+}
+
+function normalizeVectorTransform(t: VectorTransform | undefined): VectorTransform | undefined {
+  if (!t || typeof t !== 'object') return undefined;
+  const out: VectorTransform = {};
+  if (t.translateX != null) out.translateX = finiteOr(t.translateX, 0);
+  if (t.translateY != null) out.translateY = finiteOr(t.translateY, 0);
+  if (t.scale != null) out.scale = finiteOr(t.scale, 1);
+  if (t.scaleX != null) out.scaleX = finiteOr(t.scaleX, 1);
+  if (t.scaleY != null) out.scaleY = finiteOr(t.scaleY, 1);
+  if (t.rotate != null) out.rotate = finiteOr(t.rotate, 0);
+  if (t.anchorX != null) out.anchorX = finiteOr(t.anchorX, 0.5);
+  if (t.anchorY != null) out.anchorY = finiteOr(t.anchorY, 0.5);
+  if (Array.isArray(t.matrix) && t.matrix.length === 6) {
+    out.matrix = [
+      finiteOr(t.matrix[0], 1),
+      finiteOr(t.matrix[1], 0),
+      finiteOr(t.matrix[2], 0),
+      finiteOr(t.matrix[3], 1),
+      finiteOr(t.matrix[4], 0),
+      finiteOr(t.matrix[5], 0),
+    ];
+  }
+  return out;
+}
+
+function normalizePoints(points: unknown): Array<[number, number]> {
+  if (!Array.isArray(points)) return [];
+  const out: Array<[number, number]> = [];
+  for (const pt of points) {
+    if (Array.isArray(pt) && pt.length >= 2) {
+      out.push([finiteOr(pt[0], 0), finiteOr(pt[1], 0)]);
+    }
+  }
+  return out;
+}
+
+export function normalizeVectorDrawOp(op: VectorDrawOp): VectorDrawOp {
+  const paint = 'paint' in op ? normalizePaintStyle(op.paint) : undefined;
+  const transform = normalizeVectorTransform(op.transform);
+  const opacity = op.opacity != null ? clamp01(op.opacity, 1) : undefined;
+  const common = {
+    ...(paint ? { paint } : {}),
+    ...(transform ? { transform } : {}),
+    ...(opacity != null ? { opacity } : {}),
+  };
+
+  switch (op.type) {
+    case 'path': {
+      const hasTrim = op.trimStart != null || op.trimEnd != null;
+      const trimStart = hasTrim ? clamp01(op.trimStart, 0) : undefined;
+      const rawTrimEnd = hasTrim ? clamp01(op.trimEnd, 1) : undefined;
+      const trimEnd =
+        trimStart != null && rawTrimEnd != null ? Math.max(trimStart, rawTrimEnd) : rawTrimEnd;
+      return {
+        type: 'path',
+        d: typeof op.d === 'string' ? op.d : '',
+        ...(op.fillRule != null ? { fillRule: normalizeFillRule(op.fillRule) } : {}),
+        ...(trimStart != null ? { trimStart } : {}),
+        ...(trimEnd != null ? { trimEnd } : {}),
+        ...common,
+      };
+    }
+    case 'rect':
+      return {
+        type: 'rect',
+        x: finiteOr(op.x, 0),
+        y: finiteOr(op.y, 0),
+        width: finiteNonNeg(op.width, 0),
+        height: finiteNonNeg(op.height, 0),
+        ...(op.rx != null ? { rx: finiteNonNeg(op.rx, 0) } : {}),
+        ...(op.ry != null ? { ry: finiteNonNeg(op.ry, 0) } : {}),
+        ...common,
+      };
+    case 'circle':
+      return {
+        type: 'circle',
+        cx: finiteOr(op.cx, 0),
+        cy: finiteOr(op.cy, 0),
+        r: finiteNonNeg(op.r, 0),
+        ...common,
+      };
+    case 'ellipse':
+      return {
+        type: 'ellipse',
+        cx: finiteOr(op.cx, 0),
+        cy: finiteOr(op.cy, 0),
+        rx: finiteNonNeg(op.rx, 0),
+        ry: finiteNonNeg(op.ry, 0),
+        ...common,
+      };
+    case 'line':
+      return {
+        type: 'line',
+        x1: finiteOr(op.x1, 0),
+        y1: finiteOr(op.y1, 0),
+        x2: finiteOr(op.x2, 0),
+        y2: finiteOr(op.y2, 0),
+        ...common,
+      };
+    case 'polyline':
+      return {
+        type: 'polyline',
+        points: normalizePoints(op.points),
+        ...common,
+      };
+    case 'polygon':
+      return {
+        type: 'polygon',
+        points: normalizePoints(op.points),
+        ...(op.fillRule != null ? { fillRule: normalizeFillRule(op.fillRule) } : {}),
+        ...common,
+      };
+    case 'text':
+      return {
+        type: 'text',
+        x: finiteOr(op.x, 0),
+        y: finiteOr(op.y, 0),
+        text: typeof op.text === 'string' ? op.text : '',
+        ...(op.fontSize != null ? { fontSize: finiteNonNeg(op.fontSize, 16) } : {}),
+        ...(typeof op.fontFamily === 'string' ? { fontFamily: op.fontFamily } : {}),
+        ...(op.fontWeight != null ? { fontWeight: op.fontWeight } : {}),
+        ...(op.textAnchor === 'start' || op.textAnchor === 'middle' || op.textAnchor === 'end'
+          ? { textAnchor: op.textAnchor }
+          : {}),
+        ...common,
+      };
+    case 'clipPath':
+      return {
+        type: 'clipPath',
+        clipOps: Array.isArray(op.clipOps) ? op.clipOps.map(normalizeVectorDrawOp) : [],
+        children: Array.isArray(op.children) ? op.children.map(normalizeVectorDrawOp) : [],
+        ...(op.clipRule != null ? { clipRule: normalizeFillRule(op.clipRule) } : {}),
+        ...(transform ? { transform } : {}),
+        ...(opacity != null ? { opacity } : {}),
+      };
+    case 'group':
+      return {
+        type: 'group',
+        ...common,
+        children: Array.isArray(op.children) ? op.children.map(normalizeVectorDrawOp) : [],
+      };
+  }
+}
+
+/**
+ * Deterministically validates and clamps a `VectorDrawList` so no op can throw
+ * or carry NaN/negative radii or inverted trim ranges (`trimStart > trimEnd`).
+ */
+export function normalizeVectorDrawList(
+  list: VectorDrawList | undefined
+): VectorDrawList | undefined {
+  if (!list || typeof list !== 'object') return undefined;
+  const viewBox = list.viewBox
+    ? {
+        x: finiteOr(list.viewBox.x, 0),
+        y: finiteOr(list.viewBox.y, 0),
+        width: finiteNonNeg(list.viewBox.width, 0),
+        height: finiteNonNeg(list.viewBox.height, 0),
+      }
+    : undefined;
+  const ops = Array.isArray(list.ops)
+    ? list.ops
+        .filter((op): op is VectorDrawOp => Boolean(op && typeof op === 'object' && typeof op.type === 'string'))
+        .map(normalizeVectorDrawOp)
+    : [];
+  return {
+    ...(viewBox ? { viewBox } : {}),
+    ops,
+  };
+}
+
+const DEFAULT_GRID_TRACKS: GridTrackSpec[] = [{ kind: 'fr', value: 1 }];
+const MAX_GRID_REPEAT_COUNT = 256;
+
+function tokenizeGridTemplate(raw: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let depth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === '(') {
+      depth += 1;
+      current += ch;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) return [];
+      current += ch;
+    } else if (/\s/.test(ch) && depth === 0) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = '';
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (depth !== 0) return [];
+  if (current.length > 0) tokens.push(current);
+  return tokens;
+}
+
+function parseSingleGridTrackToken(token: string): GridTrackSpec | null {
+  const t = token.trim().toLowerCase();
+  if (!t) return null;
+  if (t === 'auto') return { kind: 'auto' };
+
+  const frMatch = /^([0-9]*\.?[0-9]+)fr$/.exec(t);
+  if (frMatch) {
+    const val = parseFloat(frMatch[1]!);
+    if (Number.isFinite(val) && val > 0) return { kind: 'fr', value: val };
+    return null;
+  }
+
+  const pctMatch = /^([0-9]*\.?[0-9]+)%$/.exec(t);
+  if (pctMatch) {
+    const val = parseFloat(pctMatch[1]!);
+    if (Number.isFinite(val) && val >= 0) return { kind: 'percent', value: val };
+    return null;
+  }
+
+  const pxMatch = /^([0-9]*\.?[0-9]+)(?:px)?$/.exec(t);
+  if (pxMatch) {
+    const val = parseFloat(pxMatch[1]!);
+    if (Number.isFinite(val) && val >= 0) return { kind: 'px', value: val };
+    return null;
+  }
+
+  const minmaxMatch = /^minmax\(\s*([^,]+)\s*,\s*([^)]+)\s*\)$/.exec(t);
+  if (minmaxMatch) {
+    const minSpec = parseSingleGridTrackToken(minmaxMatch[1]!);
+    const maxSpec = parseSingleGridTrackToken(minmaxMatch[2]!);
+    if (
+      !minSpec ||
+      !maxSpec ||
+      (minSpec.kind !== 'px' && minSpec.kind !== 'percent') ||
+      maxSpec.kind === 'minmax'
+    ) {
+      return null;
+    }
+    return {
+      kind: 'minmax',
+      min: minSpec,
+      max:
+        maxSpec.kind === 'auto'
+          ? { kind: 'auto', value: 0 }
+          : { kind: maxSpec.kind, value: maxSpec.value },
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Parses a CSS/SwiftUI-compatible grid track template (`gridTemplateColumns` / `gridTemplateRows`).
+ * Unknown or malformed specs fall back deterministically to a single `1fr` track with zero NaN.
+ */
+export function parseGridTrackTemplate(
+  spec: string | number | Array<string | number> | undefined,
+  availableSize = 0,
+  gap = 0
+): GridTrackSpec[] {
+  if (spec == null) return [...DEFAULT_GRID_TRACKS];
+
+  if (typeof spec === 'number') {
+    if (!Number.isFinite(spec) || spec < 1) return [...DEFAULT_GRID_TRACKS];
+    const count = Math.min(MAX_GRID_REPEAT_COUNT, Math.floor(spec));
+    return Array.from({ length: count }, () => ({ kind: 'fr', value: 1 }));
+  }
+
+  if (Array.isArray(spec)) {
+    if (spec.length === 0) return [...DEFAULT_GRID_TRACKS];
+    const parsed: GridTrackSpec[] = [];
+    for (const item of spec) {
+      if (typeof item === 'number') {
+        if (!Number.isFinite(item) || item < 0) return [...DEFAULT_GRID_TRACKS];
+        parsed.push({ kind: 'px', value: item });
+      } else if (typeof item === 'string') {
+        const sub = parseGridTrackTemplate(item, availableSize, gap);
+        const tokens = tokenizeGridTemplate(item.trim());
+        if (tokens.length === 0) return [...DEFAULT_GRID_TRACKS];
+        // Validate single-string entry directly
+        if (tokens.length === 1 && !tokens[0]!.toLowerCase().startsWith('repeat(')) {
+          const single = parseSingleGridTrackToken(tokens[0]!);
+          if (!single) return [...DEFAULT_GRID_TRACKS];
+          parsed.push(single);
+        } else {
+          parsed.push(...sub);
+        }
+      } else {
+        return [...DEFAULT_GRID_TRACKS];
+      }
+    }
+    return parsed.length > 0 ? parsed : [...DEFAULT_GRID_TRACKS];
+  }
+
+  if (typeof spec !== 'string') return [...DEFAULT_GRID_TRACKS];
+  const trimmed = spec.trim();
+  if (!trimmed) return [...DEFAULT_GRID_TRACKS];
+
+  const tokens = tokenizeGridTemplate(trimmed);
+  if (tokens.length === 0) return [...DEFAULT_GRID_TRACKS];
+
+  const out: GridTrackSpec[] = [];
+  const safeAvail = finiteNonNeg(availableSize, 0);
+  const safeGap = finiteNonNeg(gap, 0);
+
+  for (const token of tokens) {
+    const repeatMatch = /^repeat\(\s*([^,]+)\s*,\s*(.+)\s*\)$/i.exec(token.trim());
+    if (repeatMatch) {
+      const countRaw = repeatMatch[1]!.trim().toLowerCase();
+      const bodyRaw = repeatMatch[2]!.trim();
+      const bodyTokens = tokenizeGridTemplate(bodyRaw);
+      if (bodyTokens.length === 0) return [...DEFAULT_GRID_TRACKS];
+      const bodyTracks: GridTrackSpec[] = [];
+      for (const bt of bodyTokens) {
+        const parsedTrack = parseSingleGridTrackToken(bt);
+        if (!parsedTrack) return [...DEFAULT_GRID_TRACKS];
+        bodyTracks.push(parsedTrack);
+      }
+
+      let count: number;
+      if (countRaw === 'auto-fill' || countRaw === 'auto-fit') {
+        const minTrackWidth = bodyTracks.reduce((sum, tr) => {
+          if (tr.kind === 'px') return sum + tr.value;
+          if (tr.kind === 'percent') return sum + (safeAvail * tr.value) / 100;
+          if (tr.kind === 'minmax') {
+            return (
+              sum +
+              (tr.min.kind === 'px' ? tr.min.value : (safeAvail * tr.min.value) / 100)
+            );
+          }
+          return sum + 64;
+        }, 0);
+        const unitSize = Math.max(1, minTrackWidth + safeGap * Math.max(0, bodyTracks.length - 1));
+        count = Math.max(1, Math.floor((safeAvail + safeGap) / (unitSize + safeGap)));
+      } else {
+        if (!/^\d+$/.test(countRaw)) return [...DEFAULT_GRID_TRACKS];
+        count = parseInt(countRaw, 10);
+        if (!Number.isFinite(count) || count < 1) return [...DEFAULT_GRID_TRACKS];
+      }
+
+      const capped = Math.min(MAX_GRID_REPEAT_COUNT, count);
+      for (let i = 0; i < capped; i++) {
+        for (const bt of bodyTracks) {
+          out.push(bt);
+        }
+      }
+      continue;
+    }
+
+    const single = parseSingleGridTrackToken(token);
+    if (!single) return [...DEFAULT_GRID_TRACKS];
+    out.push(single);
+  }
+
+  return out.length > 0 ? out : [...DEFAULT_GRID_TRACKS];
+}
+
+/**
+ * Resolves grid track pixel sizes deterministically given available axis space and gap.
+ * Guarantees every returned track size is finite and >= 0.
+ */
+export function resolveGridTrackSizes(
+  tracks: GridTrackSpec[],
+  availableSize: number,
+  gap = 0,
+  autoSizes?: number[]
+): number[] {
+  const safeTracks = tracks.length > 0 ? tracks : DEFAULT_GRID_TRACKS;
+  const safeAvail = finiteNonNeg(availableSize, 0);
+  const safeGap = finiteNonNeg(gap, 0);
+  const totalGap = safeGap * Math.max(0, safeTracks.length - 1);
+
+  const sizes = new Array<number>(safeTracks.length).fill(0);
+  let fixedSum = 0;
+  let totalFr = 0;
+
+  for (let i = 0; i < safeTracks.length; i++) {
+    const tr = safeTracks[i]!;
+    if (tr.kind === 'px') {
+      sizes[i] = finiteNonNeg(tr.value, 0);
+      fixedSum += sizes[i]!;
+    } else if (tr.kind === 'percent') {
+      sizes[i] = (safeAvail * finiteNonNeg(tr.value, 0)) / 100;
+      fixedSum += sizes[i]!;
+    } else if (tr.kind === 'auto') {
+      sizes[i] = finiteNonNeg(autoSizes?.[i], 0);
+      fixedSum += sizes[i]!;
+    } else if (tr.kind === 'fr') {
+      totalFr += finiteNonNeg(tr.value, 1);
+    } else if (tr.kind === 'minmax') {
+      const minPx =
+        tr.min.kind === 'px'
+          ? finiteNonNeg(tr.min.value, 0)
+          : (safeAvail * finiteNonNeg(tr.min.value, 0)) / 100;
+      if (tr.max.kind === 'fr') {
+        sizes[i] = minPx;
+        totalFr += finiteNonNeg(tr.max.value, 1);
+      } else if (tr.max.kind === 'px') {
+        sizes[i] = Math.max(minPx, finiteNonNeg(tr.max.value, minPx));
+        fixedSum += sizes[i]!;
+      } else if (tr.max.kind === 'percent') {
+        sizes[i] = Math.max(minPx, (safeAvail * finiteNonNeg(tr.max.value, 0)) / 100);
+        fixedSum += sizes[i]!;
+      } else {
+        sizes[i] = Math.max(minPx, finiteNonNeg(autoSizes?.[i], minPx));
+        fixedSum += sizes[i]!;
+      }
+    }
+  }
+
+  const remaining = Math.max(0, safeAvail - fixedSum - totalGap);
+  if (totalFr > 0) {
+    for (let i = 0; i < safeTracks.length; i++) {
+      const tr = safeTracks[i]!;
+      if (tr.kind === 'fr') {
+        sizes[i] = (remaining * finiteNonNeg(tr.value, 1)) / totalFr;
+      } else if (tr.kind === 'minmax' && tr.max.kind === 'fr') {
+        const share = (remaining * finiteNonNeg(tr.max.value, 1)) / totalFr;
+        sizes[i] = Math.max(sizes[i]!, share);
+      }
+    }
+  }
+
+  return sizes.map((s) => Math.round(finiteNonNeg(s, 0) * 100) / 100);
+}
+
 export function computeLayout(
   node: SceneNodeInput,
   available: Rect = { x: 0, y: 0, width: 393, height: 852 },
@@ -494,8 +1259,223 @@ export function computeLayout(
       : Math.max(0, available.height - padTop - padBottom);
 
   const laidOutFlow: LayoutNode[] = [];
+  const isGrid =
+    style.display === 'grid' ||
+    style.gridTemplateColumns != null ||
+    style.gridTemplateRows != null;
 
-  if (direction === 'row') {
+  if (isGrid) {
+    const colGap = finiteNonNeg(style.gridColumnGap ?? style.gap, 0);
+    const rowGap = finiteNonNeg(style.gridRowGap ?? style.gap, 0);
+    const colTracks = parseGridTrackTemplate(style.gridTemplateColumns, innerWidth, colGap);
+    const colCount = Math.max(1, colTracks.length);
+
+    // Occupancy-based auto-placement with gridColumnSpan & gridRowSpan
+    const occupied: boolean[][] = [];
+    const ensureRow = (r: number) => {
+      while (occupied.length <= r) {
+        occupied.push(new Array<boolean>(colCount).fill(false));
+      }
+    };
+    const canPlace = (r: number, c: number, rowSpan: number, colSpan: number): boolean => {
+      if (c + colSpan > colCount) return false;
+      for (let rr = r; rr < r + rowSpan; rr++) {
+        ensureRow(rr);
+        for (let cc = c; cc < c + colSpan; cc++) {
+          if (occupied[rr]![cc]) return false;
+        }
+      }
+      return true;
+    };
+    const markOccupied = (r: number, c: number, rowSpan: number, colSpan: number) => {
+      for (let rr = r; rr < r + rowSpan; rr++) {
+        ensureRow(rr);
+        for (let cc = c; cc < c + colSpan; cc++) {
+          occupied[rr]![cc] = true;
+        }
+      }
+    };
+
+    interface GridPlacement {
+      child: SceneNodeInput;
+      row: number;
+      col: number;
+      rowSpan: number;
+      colSpan: number;
+    }
+
+    const placements: GridPlacement[] = [];
+    let maxRowEnd = 0;
+
+    for (const child of flowChildren) {
+      const rawColSpan = finiteOr(child.style?.gridColumnSpan, 1);
+      const colSpan = Math.min(colCount, Math.max(1, Math.floor(rawColSpan)));
+      const rawRowSpan = finiteOr(child.style?.gridRowSpan, 1);
+      const rowSpan = Math.min(64, Math.max(1, Math.floor(rawRowSpan)));
+
+      let placedRow = 0;
+      let placedCol = 0;
+      let found = false;
+      for (let r = 0; !found; r++) {
+        for (let c = 0; c <= colCount - colSpan; c++) {
+          if (canPlace(r, c, rowSpan, colSpan)) {
+            placedRow = r;
+            placedCol = c;
+            found = true;
+            break;
+          }
+        }
+      }
+      markOccupied(placedRow, placedCol, rowSpan, colSpan);
+      maxRowEnd = Math.max(maxRowEnd, placedRow + rowSpan);
+      placements.push({ child, row: placedRow, col: placedCol, rowSpan, colSpan });
+    }
+
+    // Resolve column widths (pre-measure auto columns if present)
+    const hasAutoCol = colTracks.some(
+      (t) => t.kind === 'auto' || (t.kind === 'minmax' && t.max.kind === 'auto')
+    );
+    const autoColSizes = new Array<number>(colCount).fill(0);
+    if (hasAutoCol) {
+      for (const p of placements) {
+        if (p.colSpan === 1) {
+          const measured = computeLayout(
+            p.child,
+            { x: 0, y: 0, width: innerWidth, height: innerHeight },
+            { stretchCrossAxis: false, theme: activeTheme }
+          );
+          autoColSizes[p.col] = Math.max(autoColSizes[p.col]!, finiteNonNeg(measured.modelRect.width));
+        }
+      }
+    }
+    const colWidths = resolveGridTrackSizes(colTracks, innerWidth, colGap, autoColSizes);
+
+    // Precompute column X offsets
+    const colOffsets: number[] = [];
+    let accX = innerX;
+    for (let c = 0; c < colCount; c++) {
+      colOffsets.push(accX);
+      accX += colWidths[c]! + colGap;
+    }
+
+    const explicitRowTracks =
+      style.gridTemplateRows != null
+        ? parseGridTrackTemplate(style.gridTemplateRows, innerHeight, rowGap)
+        : [];
+    const totalRows = Math.max(explicitRowTracks.length, maxRowEnd);
+    const rowTracks: GridTrackSpec[] = Array.from({ length: totalRows }, (_, r) =>
+      r < explicitRowTracks.length ? explicitRowTracks[r]! : { kind: 'auto' }
+    );
+
+    const gridAlignRaw = style.gridAlignItems ?? style.alignItems ?? 'stretch';
+    const gridAlign: 'flex-start' | 'center' | 'flex-end' | 'stretch' =
+      gridAlignRaw === 'start'
+        ? 'flex-start'
+        : gridAlignRaw === 'end'
+          ? 'flex-end'
+          : gridAlignRaw;
+
+    // Pre-measure intrinsic heights for auto/implicit rows
+    const autoRowSizes = new Array<number>(totalRows).fill(0);
+    const spannedWidth = (col: number, colSpan: number): number => {
+      let w = 0;
+      for (let c = col; c < col + colSpan; c++) {
+        w += colWidths[c] ?? 0;
+      }
+      return w + colGap * Math.max(0, colSpan - 1);
+    };
+
+    const preMeasuredGrid = placements.map((p) => {
+      const cellW = spannedWidth(p.col, p.colSpan);
+      const measured = computeLayout(
+        p.child,
+        { x: 0, y: 0, width: cellW, height: innerHeight },
+        { stretchCrossAxis: gridAlign === 'stretch', theme: activeTheme }
+      );
+      if (p.rowSpan === 1) {
+        autoRowSizes[p.row] = Math.max(autoRowSizes[p.row]!, finiteNonNeg(measured.modelRect.height));
+      }
+      return measured;
+    });
+
+    // Ensure multi-row spanning items have sufficient combined row height
+    placements.forEach((p, idx) => {
+      if (p.rowSpan > 1) {
+        let currentSum = rowGap * (p.rowSpan - 1);
+        for (let r = p.row; r < p.row + p.rowSpan; r++) {
+          currentSum += autoRowSizes[r] ?? 0;
+        }
+        const needed = finiteNonNeg(preMeasuredGrid[idx]!.modelRect.height);
+        if (needed > currentSum) {
+          const extra = (needed - currentSum) / p.rowSpan;
+          for (let r = p.row; r < p.row + p.rowSpan; r++) {
+            autoRowSizes[r] = (autoRowSizes[r] ?? 0) + extra;
+          }
+        }
+      }
+    });
+
+    const rowHeights =
+      totalRows > 0
+        ? resolveGridTrackSizes(rowTracks, innerHeight, rowGap, autoRowSizes)
+        : [];
+
+    const rowOffsets: number[] = [];
+    let accY = innerY - (node.scrollOffset ?? 0);
+    for (let r = 0; r < totalRows; r++) {
+      rowOffsets.push(accY);
+      accY += rowHeights[r]! + rowGap;
+    }
+
+    const spannedHeight = (row: number, rowSpan: number): number => {
+      let h = 0;
+      for (let r = row; r < row + rowSpan; r++) {
+        h += rowHeights[r] ?? 0;
+      }
+      return h + rowGap * Math.max(0, rowSpan - 1);
+    };
+
+    placements.forEach((p) => {
+      const cellX = colOffsets[p.col] ?? innerX;
+      const cellY = rowOffsets[p.row] ?? innerY;
+      const cellW = spannedWidth(p.col, p.colSpan);
+      const cellH = spannedHeight(p.row, p.rowSpan);
+      const childAlign =
+        p.child.style?.alignSelf && p.child.style.alignSelf !== 'auto'
+          ? p.child.style.alignSelf
+          : gridAlign;
+
+      const laid = computeLayout(
+        p.child,
+        {
+          x: cellX,
+          y: cellY,
+          width: cellW,
+          height: cellH,
+        },
+        { stretchCrossAxis: childAlign === 'stretch', theme: activeTheme }
+      );
+
+      if (childAlign === 'stretch' && p.child.style?.height == null && laid.modelRect.height !== cellH) {
+        laid.modelRect.height = Math.round(cellH * 100) / 100;
+        laid.presentationRect = { ...laid.modelRect };
+      } else if (childAlign === 'center') {
+        const dy = (cellH - laid.modelRect.height) / 2;
+        shiftLayoutSubtree(laid, 0, dy);
+      } else if (childAlign === 'flex-end') {
+        const dy = cellH - laid.modelRect.height;
+        shiftLayoutSubtree(laid, 0, dy);
+      }
+
+      laidOutFlow.push(laid);
+    });
+
+    if (height == null) {
+      const totalRowH =
+        rowHeights.reduce((sum, h) => sum + h, 0) + rowGap * Math.max(0, totalRows - 1);
+      height = totalRowH + padTop + padBottom;
+    }
+  } else if (direction === 'row') {
     const isHugWidth = style.width == null && (style.flex ?? 0) === 0 && !stretchCrossAxis;
     const totalGap = gap * Math.max(0, flowChildren.length - 1);
     const flexChildren = flowChildren.filter((c) => (c.style?.flex ?? 0) > 0);
@@ -806,18 +1786,35 @@ export function computeLayout(
     };
   }
 
+  const rawVectorDrawList = node.vectorDrawList ?? node.props?.vectorDrawList;
+  const normalizedVectorDrawList = normalizeVectorDrawList(rawVectorDrawList);
+  const normalizedProps: SceneNodeProps | undefined =
+    node.props || normalizedVectorDrawList
+      ? {
+          ...(node.props ?? {}),
+          ...(normalizedVectorDrawList ? { vectorDrawList: normalizedVectorDrawList } : {}),
+        }
+      : undefined;
+
   return {
     ...node,
     style,
+    ...(normalizedVectorDrawList ? { vectorDrawList: normalizedVectorDrawList } : {}),
+    ...(normalizedProps ? { props: normalizedProps } : {}),
     ...(activeTheme ? { theme: activeTheme } : {}),
     glassEffect: node.glassEffect ? { ...node.glassEffect } : undefined,
     modelRect,
     presentationRect: { ...modelRect },
     presentationTransform: {
-      translateX: style.translateX ?? 0,
-      translateY: style.translateY ?? 0,
-      scale: style.scale ?? 1,
-      opacity: style.opacity ?? 1,
+      translateX: finiteOr(style.translateX, 0),
+      translateY: finiteOr(style.translateY, 0),
+      scale: finiteOr(style.scale, 1),
+      scaleX: finiteOr(style.scaleX, 1),
+      scaleY: finiteOr(style.scaleY, 1),
+      rotate: finiteOr(style.rotate, 0),
+      anchorX: finiteOr(style.anchorX, 0.5),
+      anchorY: finiteOr(style.anchorY, 0.5),
+      opacity: clamp01(style.opacity, 1),
     },
     ...(scrollMetrics ? { scrollMetrics } : {}),
     children: laidOutChildren,
@@ -825,25 +1822,108 @@ export function computeLayout(
 }
 
 /**
- * Computes the screen-space visual bounding rect of a node in the Presentation Layer.
+ * Computes the screen-space visual bounding rect (AABB) of a node in the Presentation Layer,
+ * accounting for translateX/Y, scale, scaleX/Y, rotate (radians), and anchorX/Y (default 0.5).
  */
 export function getVisualRect(node: LayoutNode): Rect {
   const rect = node.presentationRect ?? node.modelRect;
-  const tx = node.presentationTransform?.translateX ?? 0;
-  const ty = node.presentationTransform?.translateY ?? 0;
-  const scale = node.presentationTransform?.scale ?? 1;
+  const tr = node.presentationTransform;
+  const tx = finiteOr(tr?.translateX, 0);
+  const ty = finiteOr(tr?.translateY, 0);
+  const scale = finiteOr(tr?.scale, 1);
+  const sx = scale * finiteOr(tr?.scaleX, 1);
+  const sy = scale * finiteOr(tr?.scaleY, 1);
+  const rotate = finiteOr(tr?.rotate, 0);
+  const anchorX = finiteOr(tr?.anchorX, 0.5);
+  const anchorY = finiteOr(tr?.anchorY, 0.5);
 
-  const cx = rect.x + rect.width / 2 + tx;
-  const cy = rect.y + rect.height / 2 + ty;
-  const w = rect.width * scale;
-  const h = rect.height * scale;
+  const ax = rect.x + rect.width * anchorX;
+  const ay = rect.y + rect.height * anchorY;
+
+  if (Math.abs(rotate) < 1e-9) {
+    const x0 = ax + (rect.x - ax) * sx + tx;
+    const x1 = ax + (rect.x + rect.width - ax) * sx + tx;
+    const y0 = ay + (rect.y - ay) * sy + ty;
+    const y1 = ay + (rect.y + rect.height - ay) * sy + ty;
+    const minX = Math.min(x0, x1);
+    const maxX = Math.max(x0, x1);
+    const minY = Math.min(y0, y1);
+    const maxY = Math.max(y0, y1);
+    return {
+      x: Math.round(minX * 100) / 100,
+      y: Math.round(minY * 100) / 100,
+      width: Math.round((maxX - minX) * 100) / 100,
+      height: Math.round((maxY - minY) * 100) / 100,
+    };
+  }
+
+  const cos = Math.cos(rotate);
+  const sin = Math.sin(rotate);
+  const corners: Array<[number, number]> = [
+    [rect.x, rect.y],
+    [rect.x + rect.width, rect.y],
+    [rect.x + rect.width, rect.y + rect.height],
+    [rect.x, rect.y + rect.height],
+  ];
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const [px, py] of corners) {
+    const dx = (px - ax) * sx;
+    const dy = (py - ay) * sy;
+    const wx = ax + (dx * cos - dy * sin) + tx;
+    const wy = ay + (dx * sin + dy * cos) + ty;
+    if (wx < minX) minX = wx;
+    if (wx > maxX) maxX = wx;
+    if (wy < minY) minY = wy;
+    if (wy > maxY) maxY = wy;
+  }
 
   return {
-    x: Math.round((cx - w / 2) * 100) / 100,
-    y: Math.round((cy - h / 2) * 100) / 100,
-    width: Math.round(w * 100) / 100,
-    height: Math.round(h * 100) / 100,
+    x: Math.round(minX * 100) / 100,
+    y: Math.round(minY * 100) / 100,
+    width: Math.round((maxX - minX) * 100) / 100,
+    height: Math.round((maxY - minY) * 100) / 100,
   };
+}
+
+function pointInsidePresentedNode(node: LayoutNode, x: number, y: number): boolean {
+  const tr = node.presentationTransform;
+  const rotate = finiteOr(tr?.rotate, 0);
+  if (Math.abs(rotate) < 1e-9) {
+    const vis = getVisualRect(node);
+    return x >= vis.x && x <= vis.x + vis.width && y >= vis.y && y <= vis.y + vis.height;
+  }
+
+  const rect = node.presentationRect ?? node.modelRect;
+  const tx = finiteOr(tr?.translateX, 0);
+  const ty = finiteOr(tr?.translateY, 0);
+  const scale = finiteOr(tr?.scale, 1);
+  const sx = scale * finiteOr(tr?.scaleX, 1);
+  const sy = scale * finiteOr(tr?.scaleY, 1);
+  if (Math.abs(sx) < 1e-9 || Math.abs(sy) < 1e-9) return false;
+
+  const anchorX = finiteOr(tr?.anchorX, 0.5);
+  const anchorY = finiteOr(tr?.anchorY, 0.5);
+  const ax = rect.x + rect.width * anchorX;
+  const ay = rect.y + rect.height * anchorY;
+
+  const dx = x - tx - ax;
+  const dy = y - ty - ay;
+  const cos = Math.cos(-rotate);
+  const sin = Math.sin(-rotate);
+  const localX = ax + (dx * cos - dy * sin) / sx;
+  const localY = ay + (dx * sin + dy * cos) / sy;
+
+  return (
+    localX >= rect.x &&
+    localX <= rect.x + rect.width &&
+    localY >= rect.y &&
+    localY <= rect.y + rect.height
+  );
 }
 
 function unionRect(a: Rect, b: Rect): Rect {
@@ -962,6 +2042,11 @@ export function computeDamageRects(
       pt.translateX !== nt.translateX ||
       pt.translateY !== nt.translateY ||
       pt.scale !== nt.scale ||
+      pt.scaleX !== nt.scaleX ||
+      pt.scaleY !== nt.scaleY ||
+      pt.rotate !== nt.rotate ||
+      pt.anchorX !== nt.anchorX ||
+      pt.anchorY !== nt.anchorY ||
       pt.opacity !== nt.opacity
     ) {
       damage.push({ ...unionRect(prevVis, nextVis), nodeKey: key, reason: 'transform' });
@@ -989,7 +2074,13 @@ export function computeDamageRects(
       continue;
     }
 
-    if (!visualStylesEqual(prevNode.style, nextNode.style)) {
+    if (
+      !visualStylesEqual(prevNode.style, nextNode.style) ||
+      (prevNode.svgPath ?? prevNode.props?.svgPath ?? null) !==
+        (nextNode.svgPath ?? nextNode.props?.svgPath ?? null) ||
+      JSON.stringify(prevNode.vectorDrawList ?? prevNode.props?.vectorDrawList ?? null) !==
+        JSON.stringify(nextNode.vectorDrawList ?? nextNode.props?.vectorDrawList ?? null)
+    ) {
       damage.push({ ...nextVis, nodeKey: key, reason: 'style' });
     }
   }
@@ -1018,12 +2109,7 @@ export function hitTest(
     return null;
   }
 
-  const vis = getVisualRect(node);
-  const inside =
-    x >= vis.x &&
-    x <= vis.x + vis.width &&
-    y >= vis.y &&
-    y <= vis.y + vis.height;
+  const inside = pointInsidePresentedNode(node, x, y);
 
   if (!inside && node.style?.overflow === 'hidden') {
     return null;
@@ -1053,13 +2139,7 @@ export function hitTest(
       child.overlayRole === 'sheet' ||
       child.overlayRole === 'alert';
     if (isTrap && (child.presentationTransform?.opacity ?? 1) > 0.01) {
-      const cVis = getVisualRect(child);
-      const insideTrap =
-        x >= cVis.x &&
-        x <= cVis.x + cVis.width &&
-        y >= cVis.y &&
-        y <= cVis.y + cVis.height;
-      if (insideTrap) {
+      if (pointInsidePresentedNode(child, x, y)) {
         return null;
       }
     }

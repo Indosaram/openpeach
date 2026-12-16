@@ -5,11 +5,15 @@ export {
   nativeEngineVersion,
   nativeStepSpring,
   fallbackStepSpring,
+  fallbackHashU32,
+  fallbackHash,
+  fallbackRgbaDiffCount,
   nativeHash,
   nativeHashU32,
   nativeRgbaDiffCount,
+  createPureTsEngine,
 } from './ffi.ts';
-export type { SpringConfig, SpringState } from './ffi.ts';
+export type { SpringConfig, SpringState, OpenPeachEngine } from './ffi.ts';
 
 export {
   DYNAMIC_TYPE_MIN_SCALE,
@@ -39,6 +43,11 @@ export {
   measureText,
   setTextMeasurer,
   getTextMeasurer,
+  normalizePaintStyle,
+  normalizeVectorDrawOp,
+  normalizeVectorDrawList,
+  parseGridTrackTemplate,
+  resolveGridTrackSizes,
   computeLayout,
   getVisualRect,
   computeDamageRects,
@@ -52,10 +61,41 @@ export type {
   LinearGradientStyle,
   Rect,
   PresentationTransform,
+  TimingEasing,
+  TimingAnimationConfig,
+  VectorViewBox,
+  VectorGradientStop,
+  VectorLinearGradient,
+  VectorRadialGradient,
+  LinearGradient,
+  RadialGradient,
+  VectorSolidPaint,
+  VectorPaint,
+  StrokeLineCap,
+  StrokeLineJoin,
+  VectorFillRule,
+  PaintStyle,
+  VectorTransform,
+  VectorPathOp,
+  VectorRectOp,
+  VectorCircleOp,
+  VectorEllipseOp,
+  VectorLineOp,
+  VectorPolylineOp,
+  VectorPolygonOp,
+  VectorTextOp,
+  VectorClipPathOp,
+  VectorGroupOp,
+  VectorDrawOp,
+  VectorDrawList,
+  SceneNodeProps,
+  GridAlignItems,
+  GridTrackSpec,
   NodeStyle,
   PressEvent,
   SceneNodeInput,
   LayoutNode,
+  SceneNode,
   ComputeLayoutOptions,
   TextLineMetric,
   TextMetrics,
@@ -193,7 +233,14 @@ export type {
 } from './swiftui-engine.ts';
 
 export { FrameLoop, DEVICE_PROFILES } from './frameloop.ts';
-export type { DeviceProfile, InputEvent, FrameLoopOptions, FrameSnapshot } from './frameloop.ts';
+export type {
+  DeviceProfile,
+  InputEvent,
+  FrameLoopOptions,
+  FrameSnapshot,
+  FrameTickCallback,
+  TimingTrackState,
+} from './frameloop.ts';
 
 export { GestureRecognizer } from './gestures.ts';
 export type {

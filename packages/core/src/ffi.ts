@@ -1,13 +1,10 @@
 /**
  * OpenPeach Native Engine FFI Bridge (Bun FFI -> C++20 libopenpeach_engine)
  *
- * Loads `native/engine/build/libopenpeach_engine.<dylib|so|dll>` via `bun:ffi`
- * with clean, deterministic TypeScript fallback when the native library is not built.
+ * Lazily loads `native/engine/build/libopenpeach_engine.<dylib|so|dll>` via `bun:ffi`
+ * ONLY under the Bun runtime, with a browser-safe, deterministic pure-TypeScript
+ * fallback (`createPureTsEngine()`) so browser bundles never import `bun:ffi`.
  */
-
-import fs from 'node:fs';
-import path from 'node:path';
-import { dlopen, FFIType, ptr, suffix } from 'bun:ffi';
 
 export interface SpringConfig {
   stiffness: number;
@@ -22,12 +19,64 @@ export interface SpringState {
   settled?: boolean;
 }
 
+export interface OpenPeachEngine {
+  readonly isNative: boolean;
+  readonly libraryPath: string | null;
+  engineVersion(): string;
+  stepSpring(
+    state: SpringState,
+    target: number,
+    dtSec: number,
+    config?: Partial<SpringConfig>
+  ): Required<SpringState>;
+  hashU32(input: string | Uint8Array): number;
+  hash(input: string | Uint8Array): string;
+  rgbaDiffCount(
+    a: Uint8Array,
+    b: Uint8Array,
+    threshold?: number,
+    outHeatmap?: Uint8Array | null
+  ): number;
+}
+
 export const DEFAULT_SPRING: SpringConfig = {
   stiffness: 260,
   damping: 26,
   mass: 1,
   precision: 0.01,
 };
+
+type FfiPtr = number | bigint;
+
+interface BunFfiModule {
+  dlopen: (
+    path: string,
+    symbols: Record<string, { args: unknown[]; returns: unknown }>
+  ) => { symbols: Record<string, unknown> };
+  FFIType: {
+    f64: unknown;
+    i32: unknown;
+    u32: unknown;
+    u64: unknown;
+    u8: unknown;
+    ptr: unknown;
+    cstring: unknown;
+  };
+  ptr: (buf: ArrayBufferView) => FfiPtr;
+  suffix: string;
+}
+
+interface NodeFsModule {
+  existsSync(path: string): boolean;
+  mkdirSync(path: string, opts?: { recursive?: boolean }): void;
+  readFileSync(path: string, encoding: 'utf8'): string;
+  writeFileSync(path: string, data: string, encoding: 'utf8'): void;
+}
+
+interface NodePathModule {
+  resolve(...paths: string[]): string;
+  join(...paths: string[]): string;
+}
 
 interface NativeSymbols {
   op_step_spring: (
@@ -39,16 +88,16 @@ interface NativeSymbols {
     damping: number,
     mass: number,
     precision: number,
-    outValue: ReturnType<typeof ptr>,
-    outVelocity: ReturnType<typeof ptr>
+    outValue: FfiPtr,
+    outVelocity: FfiPtr
   ) => number;
-  op_fnv1a_hash: (data: ReturnType<typeof ptr>, len: number) => number;
+  op_fnv1a_hash: (data: FfiPtr, len: number) => number;
   op_rgba_diff_count: (
-    a: ReturnType<typeof ptr>,
-    b: ReturnType<typeof ptr>,
+    a: FfiPtr,
+    b: FfiPtr,
     pixelCount: number,
     threshold: number,
-    outHeatmap: ReturnType<typeof ptr> | null
+    outHeatmap: FfiPtr | null
   ) => number | bigint;
   op_engine_version: () => { toString(): string } | string;
 }
@@ -57,26 +106,75 @@ const textEncoder = new TextEncoder();
 const springOutValue = new Float64Array(1);
 const springOutVelocity = new Float64Array(1);
 
+let bunFfiModule: BunFfiModule | null = null;
+let nodeFsModule: NodeFsModule | null = null;
+let nodePathModule: NodePathModule | null = null;
 let nativeSymbols: NativeSymbols | null = null;
 let loadedLibPath: string | null = null;
 
-function resolveNativeLibraryPath(): string {
-  if (process.env.OPENPEACH_NATIVE_LIB) {
-    return path.resolve(process.env.OPENPEACH_NATIVE_LIB);
+function isBunRuntime(): boolean {
+  return (
+    typeof globalThis !== 'undefined' &&
+    typeof (globalThis as Record<string, unknown>).Bun !== 'undefined' &&
+    typeof (globalThis as Record<string, unknown>).window === 'undefined'
+  );
+}
+
+function loadBuiltinSync<T>(specifier: string): T | null {
+  if (!isBunRuntime()) return null;
+  try {
+    const req = typeof require === 'function' ? require : null;
+    if (req) {
+      return req(specifier) as T;
+    }
+  } catch {
+    // Fall back cleanly to pure-TS engine
   }
+  return null;
+}
+
+function ensureBunModules(): boolean {
+  if (!isBunRuntime()) return false;
+  if (!bunFfiModule) {
+    bunFfiModule = loadBuiltinSync<BunFfiModule>('bun:' + 'ffi');
+  }
+  if (!nodeFsModule) {
+    nodeFsModule = loadBuiltinSync<NodeFsModule>('node:' + 'fs');
+  }
+  if (!nodePathModule) {
+    nodePathModule = loadBuiltinSync<NodePathModule>('node:' + 'path');
+  }
+  return Boolean(bunFfiModule && nodeFsModule && nodePathModule);
+}
+
+function resolveNativeLibraryPath(): string | null {
+  if (!ensureBunModules() || !bunFfiModule || !nodePathModule) {
+    return null;
+  }
+  const proc = typeof process !== 'undefined' ? process : undefined;
+  if (proc?.env?.OPENPEACH_NATIVE_LIB) {
+    return nodePathModule.resolve(proc.env.OPENPEACH_NATIVE_LIB);
+  }
+  const suffix = bunFfiModule.suffix;
   const libFile =
-    process.platform === 'win32'
+    proc?.platform === 'win32'
       ? `openpeach_engine.${suffix}`
       : `libopenpeach_engine.${suffix}`;
-  return path.resolve(import.meta.dir, '../../../native/engine/build', libFile);
+  const metaDir = (import.meta as { dir?: string }).dir;
+  if (!metaDir) return null;
+  return nodePathModule.resolve(metaDir, '../../../native/engine/build', libFile);
 }
 
 function loadNativeEngine(): void {
+  if (!ensureBunModules() || !bunFfiModule || !nodeFsModule) {
+    return;
+  }
   const candidatePath = resolveNativeLibraryPath();
-  if (!fs.existsSync(candidatePath)) {
+  if (!candidatePath || !nodeFsModule.existsSync(candidatePath)) {
     return;
   }
 
+  const { dlopen, FFIType } = bunFfiModule;
   try {
     const lib = dlopen(candidatePath, {
       op_step_spring: {
@@ -186,7 +284,7 @@ export function nativeStepSpring(
   dtSec: number,
   config: Partial<SpringConfig> = DEFAULT_SPRING
 ): Required<SpringState> {
-  if (!nativeSymbols) {
+  if (!nativeSymbols || !bunFfiModule) {
     return fallbackStepSpring(state, target, dtSec, config);
   }
 
@@ -204,8 +302,8 @@ export function nativeStepSpring(
     damping,
     mass,
     precision,
-    ptr(springOutValue),
-    ptr(springOutVelocity)
+    bunFfiModule.ptr(springOutValue),
+    bunFfiModule.ptr(springOutVelocity)
   );
 
   return {
@@ -216,16 +314,12 @@ export function nativeStepSpring(
 }
 
 /**
- * Computes a deterministic 32-bit FNV-1a hash as an unsigned 32-bit integer.
+ * Pure TypeScript fallback for deterministic 32-bit FNV-1a hash (unsigned u32).
  */
-export function nativeHashU32(input: string | Uint8Array): number {
+export function fallbackHashU32(input: string | Uint8Array): number {
   const bytes = typeof input === 'string' ? textEncoder.encode(input) : input;
   if (bytes.byteLength === 0) {
     return 2166136261;
-  }
-
-  if (nativeSymbols) {
-    return nativeSymbols.op_fnv1a_hash(ptr(bytes), bytes.byteLength) >>> 0;
   }
 
   let h = 2166136261;
@@ -237,10 +331,92 @@ export function nativeHashU32(input: string | Uint8Array): number {
 }
 
 /**
+ * Pure TypeScript fallback for deterministic 32-bit FNV-1a hash (8-char lowercase hex).
+ */
+export function fallbackHash(input: string | Uint8Array): string {
+  return fallbackHashU32(input).toString(16).padStart(8, '0');
+}
+
+/**
+ * Computes a deterministic 32-bit FNV-1a hash as an unsigned 32-bit integer.
+ */
+export function nativeHashU32(input: string | Uint8Array): number {
+  const bytes = typeof input === 'string' ? textEncoder.encode(input) : input;
+  if (bytes.byteLength === 0) {
+    return 2166136261;
+  }
+
+  if (nativeSymbols && bunFfiModule) {
+    return nativeSymbols.op_fnv1a_hash(bunFfiModule.ptr(bytes), bytes.byteLength) >>> 0;
+  }
+
+  return fallbackHashU32(bytes);
+}
+
+/**
  * Computes a deterministic 32-bit FNV-1a hash as an 8-character lowercase hex string.
  */
 export function nativeHash(input: string | Uint8Array): string {
   return nativeHashU32(input).toString(16).padStart(8, '0');
+}
+
+/**
+ * Pure TypeScript fallback for RGBA8 pixel buffer diffing and heatmap generation.
+ */
+export function fallbackRgbaDiffCount(
+  a: Uint8Array,
+  b: Uint8Array,
+  threshold = 0,
+  outHeatmap: Uint8Array | null = null
+): number {
+  if (a.byteLength !== b.byteLength) {
+    throw new RangeError(
+      `nativeRgbaDiffCount: buffer length mismatch (${a.byteLength} vs ${b.byteLength})`
+    );
+  }
+  if (a.byteLength % 4 !== 0) {
+    throw new RangeError(
+      `nativeRgbaDiffCount: RGBA buffer length must be a multiple of 4 (got ${a.byteLength})`
+    );
+  }
+  if (outHeatmap && outHeatmap.byteLength < a.byteLength) {
+    throw new RangeError(
+      `nativeRgbaDiffCount: outHeatmap length (${outHeatmap.byteLength}) is smaller than input (${a.byteLength})`
+    );
+  }
+
+  const pixelCount = a.byteLength / 4;
+  if (pixelCount === 0) {
+    return 0;
+  }
+
+  const clampedThreshold = Math.max(0, Math.min(255, Math.floor(threshold)));
+  let diffCount = 0;
+  for (let i = 0; i < pixelCount; i++) {
+    const idx = i * 4;
+    const dr = Math.abs(a[idx]! - b[idx]!);
+    const dg = Math.abs(a[idx + 1]! - b[idx + 1]!);
+    const db = Math.abs(a[idx + 2]! - b[idx + 2]!);
+    const da = Math.abs(a[idx + 3]! - b[idx + 3]!);
+
+    if (Math.max(dr, dg, db, da) > clampedThreshold) {
+      diffCount += 1;
+      if (outHeatmap) {
+        outHeatmap[idx] = 255;
+        outHeatmap[idx + 1] = 45;
+        outHeatmap[idx + 2] = 85;
+        outHeatmap[idx + 3] = 255;
+      }
+    } else if (outHeatmap) {
+      const luma = (77 * a[idx]! + 150 * a[idx + 1]! + 29 * a[idx + 2]!) >> 8;
+      const dimmed = Math.floor(luma / 3);
+      outHeatmap[idx] = dimmed;
+      outHeatmap[idx + 1] = dimmed;
+      outHeatmap[idx + 2] = dimmed;
+      outHeatmap[idx + 3] = 255;
+    }
+  }
+  return diffCount;
 }
 
 /**
@@ -277,43 +453,34 @@ export function nativeRgbaDiffCount(
 
   const clampedThreshold = Math.max(0, Math.min(255, Math.floor(threshold)));
 
-  if (nativeSymbols) {
+  if (nativeSymbols && bunFfiModule) {
     const count = nativeSymbols.op_rgba_diff_count(
-      ptr(a),
-      ptr(b),
+      bunFfiModule.ptr(a),
+      bunFfiModule.ptr(b),
       pixelCount,
       clampedThreshold,
-      outHeatmap ? ptr(outHeatmap) : null
+      outHeatmap ? bunFfiModule.ptr(outHeatmap) : null
     );
     return Number(count);
   }
 
-  let diffCount = 0;
-  for (let i = 0; i < pixelCount; i++) {
-    const idx = i * 4;
-    const dr = Math.abs(a[idx]! - b[idx]!);
-    const dg = Math.abs(a[idx + 1]! - b[idx + 1]!);
-    const db = Math.abs(a[idx + 2]! - b[idx + 2]!);
-    const da = Math.abs(a[idx + 3]! - b[idx + 3]!);
+  return fallbackRgbaDiffCount(a, b, clampedThreshold, outHeatmap);
+}
 
-    if (Math.max(dr, dg, db, da) > clampedThreshold) {
-      diffCount += 1;
-      if (outHeatmap) {
-        outHeatmap[idx] = 255;
-        outHeatmap[idx + 1] = 45;
-        outHeatmap[idx + 2] = 85;
-        outHeatmap[idx + 3] = 255;
-      }
-    } else if (outHeatmap) {
-      const luma = (77 * a[idx]! + 150 * a[idx + 1]! + 29 * a[idx + 2]!) >> 8;
-      const dimmed = Math.floor(luma / 3);
-      outHeatmap[idx] = dimmed;
-      outHeatmap[idx + 1] = dimmed;
-      outHeatmap[idx + 2] = dimmed;
-      outHeatmap[idx + 3] = 255;
-    }
-  }
-  return diffCount;
+/**
+ * Creates a browser-safe, zero-FFI pure TypeScript OpenPeach engine instance
+ * with deterministic spring physics, FNV-1a hashing, and RGBA pixel diffing.
+ */
+export function createPureTsEngine(): OpenPeachEngine {
+  return {
+    isNative: false,
+    libraryPath: null,
+    engineVersion: () => 'openpeach-engine/fallback-ts',
+    stepSpring: fallbackStepSpring,
+    hashU32: fallbackHashU32,
+    hash: fallbackHash,
+    rgbaDiffCount: fallbackRgbaDiffCount,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -516,7 +683,7 @@ int op_rasterize_coretext(
 `;
 
 type CoreTextFn = (
-  utf8Text: ReturnType<typeof ptr>,
+  utf8Text: FfiPtr,
   textLen: number,
   widthPt: number,
   heightPt: number,
@@ -534,9 +701,9 @@ type CoreTextFn = (
   maxLines: number,
   isMonospace: number,
   isRounded: number,
-  spanTriples: ReturnType<typeof ptr>,
+  spanTriples: FfiPtr,
   spanCount: number,
-  outRgba: ReturnType<typeof ptr>,
+  outRgba: FfiPtr,
   outBufBytes: number
 ) => number;
 
@@ -546,22 +713,40 @@ let coreTextInitAttempted = false;
 function ensureCoreTextFn(): CoreTextFn | null {
   if (coreTextInitAttempted) return coreTextFn;
   coreTextInitAttempted = true;
-  if (typeof process === 'undefined' || process.platform !== 'darwin') {
+  if (
+    !ensureBunModules() ||
+    !bunFfiModule ||
+    !nodeFsModule ||
+    !nodePathModule ||
+    typeof process === 'undefined' ||
+    process.platform !== 'darwin'
+  ) {
     return null;
   }
+  const metaDir = (import.meta as { dir?: string }).dir;
+  if (!metaDir) return null;
   try {
-    const repoRoot = path.resolve(import.meta.dir, '../../..');
-    const buildDir = path.join(repoRoot, '.build');
-    fs.mkdirSync(buildDir, { recursive: true });
-    const srcPath = path.join(buildDir, 'openpeach_coretext.m');
-    const dylibPath = path.join(buildDir, 'libopenpeach_coretext.dylib');
+    const repoRoot = nodePathModule.resolve(metaDir, '../../..');
+    const buildDir = nodePathModule.join(repoRoot, '.build');
+    nodeFsModule.mkdirSync(buildDir, { recursive: true });
+    const srcPath = nodePathModule.join(buildDir, 'openpeach_coretext.m');
+    const dylibPath = nodePathModule.join(buildDir, 'libopenpeach_coretext.dylib');
     const needCompile =
-      !fs.existsSync(dylibPath) ||
-      !fs.existsSync(srcPath) ||
-      fs.readFileSync(srcPath, 'utf8') !== CORETEXT_OBJC_SOURCE;
+      !nodeFsModule.existsSync(dylibPath) ||
+      !nodeFsModule.existsSync(srcPath) ||
+      nodeFsModule.readFileSync(srcPath, 'utf8') !== CORETEXT_OBJC_SOURCE;
     if (needCompile) {
-      fs.writeFileSync(srcPath, CORETEXT_OBJC_SOURCE, 'utf8');
-      const res = Bun.spawnSync(
+      nodeFsModule.writeFileSync(srcPath, CORETEXT_OBJC_SOURCE, 'utf8');
+      const bunRuntime = (globalThis as Record<string, unknown>).Bun as
+        | {
+            spawnSync: (
+              cmd: string[],
+              opts: { stdout: string; stderr: string }
+            ) => { exitCode: number };
+          }
+        | undefined;
+      if (!bunRuntime?.spawnSync) return null;
+      const res = bunRuntime.spawnSync(
         [
           'clang',
           '-shared',
@@ -585,6 +770,7 @@ function ensureCoreTextFn(): CoreTextFn | null {
         return null;
       }
     }
+    const { dlopen, FFIType } = bunFfiModule;
     const lib = dlopen(dylibPath, {
       op_rasterize_coretext: {
         args: [
@@ -625,7 +811,14 @@ export function rasterizeTextWithCoreText(
   params: CoreTextRasterizeParams
 ): CoreTextRasterizedBitmap | null {
   const fn = ensureCoreTextFn();
-  if (!fn || !params.text || params.widthPt <= 0 || params.heightPt <= 0 || params.scale <= 0) {
+  if (
+    !fn ||
+    !bunFfiModule ||
+    !params.text ||
+    params.widthPt <= 0 ||
+    params.heightPt <= 0 ||
+    params.scale <= 0
+  ) {
     return null;
   }
   const widthPx = Math.ceil(params.widthPt * params.scale);
@@ -649,7 +842,7 @@ export function rasterizeTextWithCoreText(
     spanTriples[i * 3 + 2] = Math.round(sp.fontWeight);
   }
   const rc = fn(
-    ptr(utf8),
+    bunFfiModule.ptr(utf8),
     utf8.byteLength,
     params.widthPt,
     params.heightPt,
@@ -669,9 +862,9 @@ export function rasterizeTextWithCoreText(
     typeof params.maxLines === 'number' && params.maxLines > 0 ? Math.floor(params.maxLines) : 0,
     params.isMonospace ? 1 : 0,
     params.isRounded ? 1 : 0,
-    ptr(spanTriples),
+    bunFfiModule.ptr(spanTriples),
     validSpans.length,
-    ptr(rgba),
+    bunFfiModule.ptr(rgba),
     rgba.byteLength
   );
   if (rc !== 0) return null;
