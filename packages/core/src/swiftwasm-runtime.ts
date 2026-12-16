@@ -9,6 +9,57 @@
 
 import type { SwiftUIScenePayload } from './swiftui-engine.ts';
 
+export const WASM_CACHE_DB_NAME = 'openpeach-wasm-cache';
+export const WASM_CACHE_STORE_NAME = 'wasm-modules';
+
+export interface SwiftWasmBootTelemetry {
+  url: string;
+  wasmFetchMs: number;
+  wasmCompileMs: number;
+  firstFrameMs: number;
+  cacheHit: boolean;
+  etag: string | null;
+  sha256: string | null;
+  byteLength: number;
+  cacheInvalidated: boolean;
+  streamingCompiled: boolean;
+}
+
+export interface WasmByteCacheEntry {
+  cacheKey: string;
+  url: string;
+  etag: string | null;
+  sha256: string | null;
+  bytes: Uint8Array;
+  byteLength: number;
+  storedAt: number;
+}
+
+export interface WasmByteCacheStore {
+  getByUrl(url: string): Promise<WasmByteCacheEntry | null>;
+  put(entry: WasmByteCacheEntry): Promise<void>;
+  deleteByUrl(url: string): Promise<void>;
+  clear?(): Promise<void>;
+}
+
+export interface LoadSwiftWasmOptions {
+  url: string;
+  expectedEtag?: string | null;
+  expectedSha256?: string | null;
+  cache?: WasmByteCacheStore | null;
+  fetchFn?: typeof fetch;
+  /** When true (default), issues a lightweight HEAD request on warm cache lookup if expectedEtag/expectedSha256 is not explicitly provided. */
+  revalidateEtag?: boolean;
+  /** Disable WebAssembly.compileStreaming (for tests/fallbacks). */
+  disableStreaming?: boolean;
+}
+
+export interface LoadedSwiftWasmResult {
+  module?: WebAssembly.Module;
+  bytes: Uint8Array;
+  telemetry: Omit<SwiftWasmBootTelemetry, 'firstFrameMs'>;
+}
+
 export interface SwiftWasmLandmarksHandle {
   render(): SwiftUIScenePayload;
   toggleFavorites(): SwiftUIScenePayload;
@@ -18,6 +69,403 @@ export interface SwiftWasmLandmarksHandle {
   currentScreenId(): string;
   getStdout(): string;
   getStderr(): string;
+  getBootTelemetry(): SwiftWasmBootTelemetry | null;
+}
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+export function normalizeEtag(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function extractSha256FromEtag(etag: string | null): string | null {
+  if (!etag) return null;
+  const unquoted = etag.replace(/^W\//i, '').replace(/^"|"$/g, '');
+  const match = /^sha256-([0-9a-f]{64})$/i.exec(unquoted);
+  return match ? match[1].toLowerCase() : null;
+}
+
+export function buildWasmCacheKey(url: string, versionToken: string): string {
+  return `${url}::${versionToken}`;
+}
+
+export async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+    const buf =
+      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? (bytes.buffer as ArrayBuffer)
+        : bytes.slice().buffer;
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    const arr = new Uint8Array(digest);
+    let hex = '';
+    for (let i = 0; i < arr.length; i++) {
+      hex += arr[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+  // Deterministic FNV fallback if WebCrypto is unavailable
+  let h = 2166136261;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+export function assertValidWasmCacheBytes(value: unknown): Uint8Array {
+  if (typeof WebAssembly !== 'undefined' && value instanceof WebAssembly.Module) {
+    throw new TypeError(
+      'Refusing to store WebAssembly.Module in IndexedDB cache (Chromium throws DataCloneError); store raw ArrayBuffer/Uint8Array bytes instead.'
+    );
+  }
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
+  throw new TypeError('Wasm cache entry bytes must be a Uint8Array or ArrayBuffer.');
+}
+
+export class MemoryWasmByteCache implements WasmByteCacheStore {
+  private readonly map = new Map<string, WasmByteCacheEntry>();
+
+  async getByUrl(url: string): Promise<WasmByteCacheEntry | null> {
+    const found = this.map.get(url);
+    if (!found) return null;
+    return {
+      ...found,
+      bytes: new Uint8Array(found.bytes),
+    };
+  }
+
+  async put(entry: WasmByteCacheEntry): Promise<void> {
+    const bytes = assertValidWasmCacheBytes(entry.bytes);
+    this.map.set(entry.url, {
+      ...entry,
+      bytes: new Uint8Array(bytes),
+      byteLength: bytes.byteLength,
+    });
+  }
+
+  async deleteByUrl(url: string): Promise<void> {
+    this.map.delete(url);
+  }
+
+  async clear(): Promise<void> {
+    this.map.clear();
+  }
+
+  entries(): WasmByteCacheEntry[] {
+    return Array.from(this.map.values());
+  }
+}
+
+export class IndexedDBWasmByteCache implements WasmByteCacheStore {
+  private readonly dbName: string;
+  private readonly storeName: string;
+  private dbPromise: Promise<IDBDatabase | null> | null = null;
+
+  constructor(dbName = WASM_CACHE_DB_NAME, storeName = WASM_CACHE_STORE_NAME) {
+    this.dbName = dbName;
+    this.storeName = storeName;
+  }
+
+  private openDb(): Promise<IDBDatabase | null> {
+    if (typeof indexedDB === 'undefined') {
+      return Promise.resolve(null);
+    }
+    if (this.dbPromise) return this.dbPromise;
+    this.dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+      try {
+        const req = indexedDB.open(this.dbName, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(this.storeName)) {
+            db.createObjectStore(this.storeName, { keyPath: 'url' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return this.dbPromise;
+  }
+
+  async getByUrl(url: string): Promise<WasmByteCacheEntry | null> {
+    const db = await this.openDb();
+    if (!db) return null;
+    return await new Promise<WasmByteCacheEntry | null>((resolve) => {
+      try {
+        const tx = db.transaction(this.storeName, 'readonly');
+        const store = tx.objectStore(this.storeName);
+        const req = store.get(url);
+        req.onsuccess = () => {
+          const rec = req.result;
+          if (!rec || !rec.bytes) {
+            resolve(null);
+            return;
+          }
+          const bytes =
+            rec.bytes instanceof Uint8Array
+              ? rec.bytes
+              : rec.bytes instanceof ArrayBuffer
+                ? new Uint8Array(rec.bytes)
+                : null;
+          if (!bytes || bytes.byteLength === 0) {
+            resolve(null);
+            return;
+          }
+          resolve({
+            cacheKey: String(rec.cacheKey ?? buildWasmCacheKey(url, rec.etag ?? rec.sha256 ?? '')),
+            url: String(rec.url ?? url),
+            etag: normalizeEtag(rec.etag),
+            sha256: typeof rec.sha256 === 'string' ? rec.sha256 : null,
+            bytes,
+            byteLength: bytes.byteLength,
+            storedAt: typeof rec.storedAt === 'number' ? rec.storedAt : 0,
+          });
+        };
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async put(entry: WasmByteCacheEntry): Promise<void> {
+    const bytes = assertValidWasmCacheBytes(entry.bytes);
+    const db = await this.openDb();
+    if (!db) return;
+    // Store an owned ArrayBuffer/Uint8Array copy — NEVER a WebAssembly.Module
+    const record: WasmByteCacheEntry = {
+      cacheKey: entry.cacheKey,
+      url: entry.url,
+      etag: normalizeEtag(entry.etag),
+      sha256: entry.sha256 ?? null,
+      bytes: bytes.slice(),
+      byteLength: bytes.byteLength,
+      storedAt: entry.storedAt || Date.now(),
+    };
+    await new Promise<void>((resolve, reject) => {
+      try {
+        const tx = db.transaction(this.storeName, 'readwrite');
+        const store = tx.objectStore(this.storeName);
+        store.put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB put failed'));
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB put aborted'));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  async deleteByUrl(url: string): Promise<void> {
+    const db = await this.openDb();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(this.storeName, 'readwrite');
+        const store = tx.objectStore(this.storeName);
+        store.delete(url);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  async clear(): Promise<void> {
+    const db = await this.openDb();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(this.storeName, 'readwrite');
+        const store = tx.objectStore(this.storeName);
+        store.clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+}
+
+export function createIndexedDBWasmByteCache(
+  dbName = WASM_CACHE_DB_NAME,
+  storeName = WASM_CACHE_STORE_NAME
+): WasmByteCacheStore {
+  return new IndexedDBWasmByteCache(dbName, storeName);
+}
+
+/**
+ * Loads a SwiftWasm module using:
+ * 1. IndexedDB raw-byte cache on warm reload (ETag/SHA-256 validated, wasmFetchMs === 0 on hit).
+ * 2. WebAssembly.compileStreaming(fetch(url)) on cold load or after ETag/SHA-256 invalidation,
+ *    storing raw Uint8Array bytes (never WebAssembly.Module) into IndexedDB.
+ */
+export async function loadSwiftWasmWithCache(
+  options: LoadSwiftWasmOptions
+): Promise<LoadedSwiftWasmResult> {
+  const fetchImpl = options.fetchFn ?? fetch;
+  const cache = options.cache ?? null;
+  const expectedEtag = normalizeEtag(options.expectedEtag);
+  const expectedSha256 = options.expectedSha256 ?? null;
+  let cacheInvalidated = false;
+
+  if (cache) {
+    const cached = await cache.getByUrl(options.url);
+    if (cached && cached.bytes instanceof Uint8Array && cached.bytes.byteLength > 0) {
+      let isFresh = true;
+
+      if (expectedEtag !== null) {
+        isFresh = cached.etag === expectedEtag;
+      } else if (expectedSha256 !== null) {
+        const cachedSha = cached.sha256 ?? extractSha256FromEtag(cached.etag) ?? (await computeSha256Hex(cached.bytes));
+        isFresh = cachedSha === expectedSha256;
+      } else if (options.revalidateEtag !== false) {
+        try {
+          const headResp = await fetchImpl(options.url, {
+            method: 'HEAD',
+            cache: 'no-store',
+          });
+          if (headResp.ok) {
+            const serverEtag = normalizeEtag(headResp.headers.get('etag'));
+            if (serverEtag && cached.etag !== serverEtag) {
+              isFresh = false;
+            }
+          }
+        } catch {
+          // Offline or HEAD unsupported: serve cached bytes
+          isFresh = true;
+        }
+      }
+
+      if (isFresh) {
+        return {
+          bytes: cached.bytes,
+          telemetry: {
+            url: options.url,
+            wasmFetchMs: 0,
+            wasmCompileMs: 0,
+            cacheHit: true,
+            etag: cached.etag,
+            sha256: cached.sha256 ?? extractSha256FromEtag(cached.etag),
+            byteLength: cached.byteLength,
+            cacheInvalidated: false,
+            streamingCompiled: false,
+          },
+        };
+      }
+
+      // ETag or SHA-256 mismatch: invalidate stale IndexedDB entry
+      await cache.deleteByUrl(options.url);
+      cacheInvalidated = true;
+    }
+  }
+
+  // Cold network fetch (or post-invalidation re-fetch)
+  const fetchStart = nowMs();
+  const resp = await fetchImpl(options.url, {
+    cache: cacheInvalidated ? 'no-store' : 'default',
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch ${options.url} (HTTP ${resp.status})`);
+  }
+
+  const responseEtag = normalizeEtag(resp.headers.get('etag'));
+  const canStream =
+    !options.disableStreaming &&
+    typeof WebAssembly !== 'undefined' &&
+    typeof WebAssembly.compileStreaming === 'function' &&
+    typeof resp.clone === 'function';
+
+  let compiledModule: WebAssembly.Module | undefined;
+  let rawBytes: Uint8Array;
+  let streamingCompiled = false;
+  let wasmFetchMs: number;
+  let wasmCompileMs: number;
+
+  if (canStream) {
+    const bytesClone = resp.clone();
+    const compileStart = nowMs();
+    try {
+      const [mod, arrayBuf] = await Promise.all([
+        WebAssembly.compileStreaming(Promise.resolve(resp)),
+        bytesClone.arrayBuffer(),
+      ]);
+      const doneMs = nowMs();
+      compiledModule = mod;
+      rawBytes = new Uint8Array(arrayBuf);
+      streamingCompiled = true;
+      wasmFetchMs = Number(Math.max(0.01, doneMs - fetchStart).toFixed(2));
+      wasmCompileMs = Number(Math.max(0.01, doneMs - compileStart).toFixed(2));
+    } catch {
+      // Fallback if response MIME/stream is incompatible with compileStreaming
+      const arrayBuf = await bytesClone.arrayBuffer();
+      wasmFetchMs = Number(Math.max(0.01, nowMs() - fetchStart).toFixed(2));
+      rawBytes = new Uint8Array(arrayBuf);
+      const fallbackCompileStart = nowMs();
+      compiledModule = await WebAssembly.compile(rawBytes);
+      wasmCompileMs = Number(Math.max(0.01, nowMs() - fallbackCompileStart).toFixed(2));
+      streamingCompiled = false;
+    }
+  } else {
+    const arrayBuf = await resp.arrayBuffer();
+    wasmFetchMs = Number(Math.max(0.01, nowMs() - fetchStart).toFixed(2));
+    rawBytes = new Uint8Array(arrayBuf);
+    const compileStart = nowMs();
+    compiledModule = await WebAssembly.compile(rawBytes);
+    wasmCompileMs = Number(Math.max(0.01, nowMs() - compileStart).toFixed(2));
+    streamingCompiled = false;
+  }
+
+  const sha256FromEtag = extractSha256FromEtag(responseEtag);
+  const sha256 = sha256FromEtag ?? (responseEtag ? null : await computeSha256Hex(rawBytes));
+  const versionToken = responseEtag ?? sha256 ?? String(rawBytes.byteLength);
+
+  if (cache) {
+    try {
+      await cache.put({
+        cacheKey: buildWasmCacheKey(options.url, versionToken),
+        url: options.url,
+        etag: responseEtag,
+        sha256,
+        bytes: rawBytes,
+        byteLength: rawBytes.byteLength,
+        storedAt: Date.now(),
+      });
+    } catch {
+      // Best-effort cache write (e.g., quota exceeded in private mode)
+    }
+  }
+
+  return {
+    module: compiledModule,
+    bytes: rawBytes,
+    telemetry: {
+      url: options.url,
+      wasmFetchMs,
+      wasmCompileMs,
+      cacheHit: false,
+      etag: responseEtag,
+      sha256,
+      byteLength: rawBytes.byteLength,
+      cacheInvalidated,
+      streamingCompiled,
+    },
+  };
 }
 
 interface VirtualFileEntry {
@@ -53,10 +501,23 @@ function normalizeVirtualPath(raw: string): string {
   return p;
 }
 
-export async function instantiateSwiftWasmLandmarks(options: {
-  wasmBytes: ArrayBuffer | Uint8Array;
+export interface InstantiateSwiftWasmOptions {
+  wasmBytes?: ArrayBuffer | Uint8Array;
+  wasmModule?: WebAssembly.Module;
+  url?: string;
+  expectedEtag?: string | null;
+  expectedSha256?: string | null;
+  cache?: WasmByteCacheStore | null;
+  fetchFn?: typeof fetch;
+  revalidateEtag?: boolean;
+  disableStreaming?: boolean;
   files: Record<string, Uint8Array | string>;
-}): Promise<SwiftWasmLandmarksHandle> {
+}
+
+export async function instantiateSwiftWasmLandmarks(
+  options: InstantiateSwiftWasmOptions
+): Promise<SwiftWasmLandmarksHandle> {
+  const bootStartMs = nowMs();
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
@@ -464,14 +925,48 @@ export async function instantiateSwiftWasmLandmarks(options: {
     },
   });
 
-  const wasmInput =
-    options.wasmBytes instanceof Uint8Array
-      ? options.wasmBytes
-      : new Uint8Array(options.wasmBytes);
-
-  const { instance } = await WebAssembly.instantiate(wasmInput, {
+  const imports = {
     wasi_snapshot_preview1: wasiProxy,
-  });
+  };
+
+  let resolvedModule = options.wasmModule;
+  let resolvedBytes: Uint8Array | undefined =
+    options.wasmBytes !== undefined
+      ? options.wasmBytes instanceof Uint8Array
+        ? options.wasmBytes
+        : new Uint8Array(options.wasmBytes)
+      : undefined;
+  let baseTelemetry: Omit<SwiftWasmBootTelemetry, 'firstFrameMs'> | null = null;
+
+  if (!resolvedModule && !resolvedBytes) {
+    if (!options.url) {
+      throw new Error('instantiateSwiftWasmLandmarks requires wasmBytes, wasmModule, or url.');
+    }
+    const loaded = await loadSwiftWasmWithCache({
+      url: options.url,
+      expectedEtag: options.expectedEtag,
+      expectedSha256: options.expectedSha256,
+      cache: options.cache !== undefined ? options.cache : createIndexedDBWasmByteCache(),
+      fetchFn: options.fetchFn,
+      revalidateEtag: options.revalidateEtag,
+      disableStreaming: options.disableStreaming,
+    });
+    resolvedModule = loaded.module;
+    resolvedBytes = loaded.bytes;
+    baseTelemetry = loaded.telemetry;
+  }
+
+  let instance: WebAssembly.Instance;
+  const instStartMs = nowMs();
+  if (resolvedModule) {
+    instance = await WebAssembly.instantiate(resolvedModule, imports);
+  } else if (resolvedBytes) {
+    const result = await WebAssembly.instantiate(resolvedBytes, imports);
+    instance = result.instance;
+  } else {
+    throw new Error('No WebAssembly module or bytes available for instantiation.');
+  }
+  const instDurationMs = nowMs() - instStartMs;
 
   const exp = instance.exports as Record<string, any>;
   memory = exp.memory as WebAssembly.Memory;
@@ -480,6 +975,17 @@ export async function instantiateSwiftWasmLandmarks(options: {
   if (typeof exp._start === 'function') {
     exp._start();
   }
+
+  let bootTelemetry: SwiftWasmBootTelemetry | null = baseTelemetry
+    ? {
+        ...baseTelemetry,
+        wasmCompileMs: Number(
+          (baseTelemetry.cacheHit ? instDurationMs : baseTelemetry.wasmCompileMs + instDurationMs).toFixed(2)
+        ),
+        firstFrameMs: Number((nowMs() - bootStartMs).toFixed(2)),
+      }
+    : null;
+  let hasRecordedFirstRender = false;
 
   function readBufferPayload(): SwiftUIScenePayload {
     const ptr = (exp.op_landmarks_get_buf_ptr as () => number)();
@@ -491,7 +997,15 @@ export async function instantiateSwiftWasmLandmarks(options: {
   return {
     render() {
       (exp.op_landmarks_render as () => number)();
-      return readBufferPayload();
+      const payload = readBufferPayload();
+      if (bootTelemetry && !hasRecordedFirstRender) {
+        hasRecordedFirstRender = true;
+        bootTelemetry = {
+          ...bootTelemetry,
+          firstFrameMs: Number((nowMs() - bootStartMs).toFixed(2)),
+        };
+      }
+      return payload;
     },
     toggleFavorites() {
       (exp.op_landmarks_toggle_favorites as () => number)();
@@ -518,6 +1032,9 @@ export async function instantiateSwiftWasmLandmarks(options: {
     },
     getStderr() {
       return stderrChunks.join('');
+    },
+    getBootTelemetry() {
+      return bootTelemetry ? { ...bootTelemetry } : null;
     },
   };
 }
