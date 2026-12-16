@@ -37,7 +37,34 @@ import {
   type SensorReading,
   type SensorReadingInput,
   type SensorType,
+  type VirtualFileEntry,
 } from '../../react-native/src/bridges/mock-bus.ts';
+
+export type NetworkPresetId = 'wifi' | 'cellular' | 'offline';
+
+export interface NetworkPreset {
+  id: NetworkPresetId;
+  label: string;
+  state: MockNetworkState;
+}
+
+export const NETWORK_PRESETS: readonly NetworkPreset[] = [
+  {
+    id: 'wifi',
+    label: 'Wi-Fi',
+    state: { isConnected: true, type: 'wifi', isInternetReachable: true },
+  },
+  {
+    id: 'cellular',
+    label: 'Cellular (5G)',
+    state: { isConnected: true, type: 'cellular', isInternetReachable: true },
+  },
+  {
+    id: 'offline',
+    label: 'Offline',
+    state: { isConnected: false, type: 'none', isInternetReachable: false },
+  },
+] as const;
 
 export type GpsPresetId = 'seoul' | 'joshua-tree' | 'tokyo';
 
@@ -248,13 +275,16 @@ export interface MockPanelState {
   callLog: BridgeCallLogEntry[];
   // Wave 2–3 structured ecosystem state snapshots
   cameraFrame: MockCameraFrame | null;
+  selectedCameraFrameId: string | null;
   media: MockMediaState;
   notifications: MockNotificationPayload[];
+  notificationError: string | null;
   hapticLog: MockHapticEvent[];
   clipboardText: string;
   shareLog: MockShareEntry[];
   virtualFsRoot: string;
   virtualFileCount: number;
+  virtualFiles: Record<string, VirtualFileEntry>;
   network: MockNetworkState;
   sensors: Record<SensorType, SensorReading>;
   blePeripherals: MockBlePeripheral[];
@@ -287,6 +317,8 @@ export class MockPanelController {
   private imageError: string | null = null;
   private deepLinkInput = 'myapp://landmarks/1001';
   private deepLinkError: string | null = null;
+  private selectedCameraFrameId: string | null = null;
+  private notificationError: string | null = null;
 
   private readonly listeners = new Set<MockPanelStateListener>();
   private readonly unsubBusState: () => void;
@@ -314,13 +346,16 @@ export class MockPanelController {
       lastDeepLink: busState.lastDeepLink,
       callLog: this.bus.getCallLog(),
       cameraFrame: busState.cameraFrame,
+      selectedCameraFrameId: this.selectedCameraFrameId,
       media: busState.media,
       notifications: busState.notifications,
+      notificationError: this.notificationError,
       hapticLog: busState.hapticLog,
       clipboardText: busState.clipboardText,
       shareLog: busState.shareLog,
       virtualFsRoot: busState.virtualFsRoot,
       virtualFileCount: busState.virtualFileCount,
+      virtualFiles: this.bus.getVirtualFiles(),
       network: busState.network,
       sensors: busState.sensors,
       blePeripherals: busState.blePeripherals,
@@ -565,7 +600,35 @@ export class MockPanelController {
   // ---- 6. Wave 2–3 Ecosystem Channel Controls ----
 
   setCameraFrame(frame: MockCameraFrame | null): void {
+    this.selectedCameraFrameId = frame ? 'custom' : null;
     this.bus.setCameraFrame(frame);
+  }
+
+  setCameraFramePreset(
+    sampleId: string
+  ): { ok: true; frame: MockCameraFrame } | { ok: false; error: string } {
+    const sample = MOCK_IMAGE_SAMPLES.find((s) => s.id === sampleId);
+    if (!sample) {
+      return { ok: false, error: `Unknown camera frame sample "${sampleId}".` };
+    }
+    const frame: MockCameraFrame = {
+      uri: sample.asset.uri,
+      width: sample.asset.width,
+      height: sample.asset.height,
+      facing: 'back',
+      mimeType: sample.asset.mimeType,
+      timestamp: Date.now(),
+    };
+    this.selectedCameraFrameId = sample.id;
+    this.bus.setCameraFrame(frame);
+    this.bus.recordCall({
+      module: 'expo-camera',
+      method: 'setMockCameraFrame',
+      args: [sample.id],
+      status: 'ok',
+      result: { sampleId: sample.id, width: frame.width, height: frame.height },
+    });
+    return { ok: true, frame };
   }
 
   setMediaPlaybackState(
@@ -576,10 +639,34 @@ export class MockPanelController {
   }
 
   triggerNotification(input: MockNotificationInput): MockNotificationPayload {
+    this.notificationError = null;
     return this.bus.triggerMockNotification(input);
   }
 
+  triggerMockPushNotification(
+    title: string,
+    body: string,
+    data?: Record<string, unknown>
+  ): { ok: true; notification: MockNotificationPayload } | { ok: false; error: string } {
+    const cleanTitle = typeof title === 'string' ? title.trim() : '';
+    const cleanBody = typeof body === 'string' ? body.trim() : '';
+    if (!cleanTitle && !cleanBody) {
+      const error = 'Enter a notification title or body before triggering.';
+      this.notificationError = error;
+      this.emit();
+      return { ok: false, error };
+    }
+    this.notificationError = null;
+    const notification = this.bus.triggerMockNotification({
+      title: cleanTitle || 'OpenPeach Notification',
+      body: cleanBody,
+      data,
+    });
+    return { ok: true, notification };
+  }
+
   clearNotifications(): void {
+    this.notificationError = null;
     this.bus.clearNotifications();
   }
 
@@ -593,6 +680,12 @@ export class MockPanelController {
 
   setClipboardText(text: string): void {
     this.bus.setClipboardText(text);
+    this.bus.recordCall({
+      module: 'expo-clipboard',
+      method: 'setMockClipboard',
+      args: [String(text)],
+      status: 'ok',
+    });
   }
 
   recordShare(input: MockShareInput): MockShareEntry {
@@ -607,8 +700,37 @@ export class MockPanelController {
     this.bus.setVirtualFsRoot(root);
   }
 
+  getVirtualFiles(): Record<string, VirtualFileEntry> {
+    return this.bus.getVirtualFiles();
+  }
+
   setNetworkState(patch: Partial<MockNetworkState>): MockNetworkState {
     return this.bus.setNetworkState(patch);
+  }
+
+  setNetworkPreset(
+    presetId: NetworkPresetId
+  ): { ok: true; network: MockNetworkState } | { ok: false; error: string } {
+    const preset = NETWORK_PRESETS.find((p) => p.id === presetId);
+    if (!preset) {
+      return { ok: false, error: `Unknown network preset "${presetId}".` };
+    }
+    const next = this.bus.setNetworkState(preset.state);
+    this.bus.recordCall({
+      module: '@react-native-community/netinfo',
+      method: 'setMockNetworkPreset',
+      args: [presetId],
+      status: 'ok',
+      result: next,
+    });
+    return { ok: true, network: next };
+  }
+
+  toggleNetworkOnline(): MockNetworkState {
+    const current = this.bus.getNetworkState();
+    const nextPreset: NetworkPresetId = current.isConnected ? 'offline' : 'wifi';
+    const res = this.setNetworkPreset(nextPreset);
+    return res.ok ? res.network : this.bus.getNetworkState();
   }
 
   setSensorReading(sensor: SensorType, reading: SensorReadingInput): SensorReading {

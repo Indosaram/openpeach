@@ -750,7 +750,55 @@
           <span>Media Library</span>
           <span class="perm-badge">undetermined</span>
         </button>
+        <button type="button" class="mock-perm-btn" data-mock-perm="microphone" data-status="undetermined">
+          <span>Microphone</span>
+          <span class="perm-badge">undetermined</span>
+        </button>
+        <button type="button" class="mock-perm-btn" data-mock-perm="notifications" data-status="undetermined">
+          <span>Notifications</span>
+          <span class="perm-badge">undetermined</span>
+        </button>
       </div>
+    </section>
+
+    <section class="mock-section" aria-label="Network Controls">
+      <div class="mock-row-header">
+        <div class="section-title" style="margin: 0;">Network (NetInfo)</div>
+        <span id="mock-network-status" class="mock-meta">Online · wifi</span>
+      </div>
+      <div id="mock-network-presets" class="mock-chips"></div>
+    </section>
+
+    <section class="mock-section" aria-label="Push Notification Trigger">
+      <div class="mock-row-header">
+        <div class="section-title" style="margin: 0;">Push Notification</div>
+        <span id="mock-notif-count" class="mock-meta">0 sent</span>
+      </div>
+      <div class="mock-coords-row">
+        <input id="mock-notif-title" type="text" placeholder="Title" value="OpenPeach Alert" aria-label="Notification Title" />
+        <input id="mock-notif-body" type="text" placeholder="Body" value="Test push message" aria-label="Notification Body" />
+        <button id="mock-notif-trigger" type="button" class="primary">Send</button>
+      </div>
+      <div id="mock-notif-error" class="mock-error" role="alert"></div>
+    </section>
+
+    <section class="mock-section" aria-label="Clipboard Inspector">
+      <div class="mock-row-header">
+        <div class="section-title" style="margin: 0;">Clipboard</div>
+        <span id="mock-clipboard-current" class="mock-meta">Empty</span>
+      </div>
+      <div class="input-row">
+        <input id="mock-clipboard-input" type="text" placeholder="Clipboard text..." aria-label="Clipboard Text" />
+        <button id="mock-clipboard-apply" type="button">Set</button>
+      </div>
+    </section>
+
+    <section class="mock-section" aria-label="Camera Mock Frame">
+      <div class="mock-row-header">
+        <div class="section-title" style="margin: 0;">Camera Mock Frame</div>
+        <span id="mock-camera-current" class="mock-meta">Default frame</span>
+      </div>
+      <div id="mock-camera-samples" class="mock-chips"></div>
     </section>
 
     <section class="mock-section" aria-label="Mock Image Picker">
@@ -781,6 +829,14 @@
       </div>
       <div id="mock-deeplink-error" class="mock-error" role="alert"></div>
       <div id="mock-deeplink-last" class="mock-meta">No deep link triggered yet</div>
+    </section>
+
+    <section class="mock-section" aria-label="Haptics, Share and FileSystem Event Log">
+      <div class="mock-row-header">
+        <div class="section-title" style="margin: 0;">Haptics / Share / FS</div>
+        <span id="mock-sdk-events-counts" class="mock-meta">0 haptics · 0 shares · 0 files</span>
+      </div>
+      <pre id="mock-sdk-events" class="mock-log-pre">No haptics, share, or virtual FS events yet.</pre>
     </section>
 
     <section class="mock-section" aria-label="Native Bridge Call Log">
