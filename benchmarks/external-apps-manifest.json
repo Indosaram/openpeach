@@ -245,6 +245,54 @@
           "captureBaseline": "prev-day.png"
         }
       ]
+    },
+    {
+      "id": "swiftui-bookworm",
+      "name": "HackingWithSwift Bookworm (SwiftData + Sheet + Rating)",
+      "tier": "complex",
+      "platform": "swiftui",
+      "framework": "swiftui",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+      "repoDir": "external-apps/HackingWithSwift",
+      "subdir": "SwiftUI/project11",
+      "appDir": "external-apps/HackingWithSwift/SwiftUI/project11",
+      "entry": "Bookworm/BookwormApp.swift",
+      "baselineDir": "benchmarks/baselines/swiftui-bookworm",
+      "baselinePng": "benchmarks/baselines/swiftui-bookworm/initial.png",
+      "license": "MIT"
+    },
+    {
+      "id": "swiftui-moonshot",
+      "name": "HackingWithSwift Moonshot (LazyVGrid + NavigationStack + JSON)",
+      "tier": "complex",
+      "platform": "swiftui",
+      "framework": "swiftui",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+      "repoDir": "external-apps/HackingWithSwift",
+      "subdir": "SwiftUI/project8",
+      "appDir": "external-apps/HackingWithSwift/SwiftUI/project8",
+      "entry": "Moonshot/MoonshotApp.swift",
+      "baselineDir": "benchmarks/baselines/swiftui-moonshot",
+      "baselinePng": "benchmarks/baselines/swiftui-moonshot/initial.png",
+      "license": "MIT"
+    },
+    {
+      "id": "swiftui-flashzilla",
+      "name": "HackingWithSwift Flashzilla (ZStack + DragGesture + withAnimation)",
+      "tier": "complex",
+      "platform": "swiftui",
+      "framework": "swiftui",
+      "repoUrl": "https://github.com/twostraws/HackingWithSwift.git",
+      "commitSha": "e33c441213883dceb93c33f35744d45f3663a7b4",
+      "repoDir": "external-apps/HackingWithSwift",
+      "subdir": "SwiftUI/project17",
+      "appDir": "external-apps/HackingWithSwift/SwiftUI/project17",
+      "entry": "Flashzilla/FlashzillaApp.swift",
+      "baselineDir": "benchmarks/baselines/swiftui-flashzilla",
+      "baselinePng": "benchmarks/baselines/swiftui-flashzilla/initial.png",
+      "license": "MIT"
     }
   ]
 }

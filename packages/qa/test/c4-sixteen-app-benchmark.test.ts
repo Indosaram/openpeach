@@ -1,13 +1,18 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
+  buildSwiftWasmProject,
   computeLayout,
+  createXcassetsImageResolver,
   installSkiaTextMeasurer,
+  instantiateSwiftWasmLandmarks,
   renderSceneWithSkia,
   type SceneNodeInput,
 } from '../../core/src/index.ts';
 import { buildIOSStatusBar } from '../../core/src/ios-chrome.ts';
+import { lowerSwiftUIScene } from '../../core/src/swiftui-engine.ts';
 import {
   applyReactNativeFlexLayout,
   runReactNativeApp,
@@ -15,6 +20,8 @@ import {
 import { resetStorageBridges } from '../../react-native/src/bridges/storage.ts';
 import { installDepsWithoutDirtyTree } from '../../../benchmarks/setup-external-apps.ts';
 import {
+  DirtyExternalAppError,
+  assertExternalAppGitClean,
   auditExternalAppGitClean,
   loadBenchmarkManifest,
   resolveBaselinePngPath,
@@ -37,6 +44,46 @@ const BENCH_RENDERS_DIR = path.join(
   EXTERNAL_APPS_ROOT,
   '.omo/evidence/openpeach-1-0-ecosystem/bench-renders'
 );
+const ROLLUP_JSON_PATH = path.join(
+  EXTERNAL_APPS_ROOT,
+  '.omo/evidence/openpeach-1-0-ecosystem/c4-16-app-benchmark.json'
+);
+
+interface BenchmarkAppRollupEntry {
+  id: string;
+  name: string;
+  platform: string;
+  framework: string;
+  tier: string;
+  width: number;
+  height: number;
+  diffPixels: number;
+  totalPixels: number;
+  diffPercent: number;
+  renderTimeMs: number;
+  passed: boolean;
+  baselinePng: string;
+  openpeachPng: string;
+  diffPng: string;
+}
+
+const rollupRecords = new Map<string, BenchmarkAppRollupEntry>();
+
+function findXcassetsDir(appDir: string): string {
+  const stack = [appDir];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+      if (ent.name === '.git' || ent.name === '.build' || ent.name === 'node_modules') continue;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name.endsWith('.xcassets')) return full;
+        stack.push(full);
+      }
+    }
+  }
+  return appDir;
+}
 
 function dumpSceneText(node: any, out: string[] = []): string[] {
   if (!node) return out;
@@ -245,6 +292,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
         }
 
         const runOne = async () => {
+          const startedAt = performance.now();
           const res = await runReactNativeApp({
             projectDir: absAppDir,
             extraNodeModulesDirs,
@@ -257,6 +305,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
             threshold: 12,
             maxDiffPercent: 1.0,
           });
+          const renderTimeMs = Math.round(performance.now() - startedAt);
 
           try {
             expect(res.render.width).toBe(1206);
@@ -264,6 +313,24 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
             expect(res.gradeReport).toBeDefined();
             expect(res.gradeReport!.passed).toBe(true);
             expect(res.gradeReport!.diffPercent).toBeLessThan(1.0);
+
+            rollupRecords.set(app.id, {
+              id: app.id,
+              name: app.name,
+              platform: app.platform,
+              framework: app.framework,
+              tier: app.tier,
+              width: res.render.width,
+              height: res.render.height,
+              diffPixels: res.gradeReport!.diffPixels,
+              totalPixels: res.gradeReport!.totalPixels,
+              diffPercent: res.gradeReport!.diffPercent,
+              renderTimeMs,
+              passed: res.gradeReport!.passed,
+              baselinePng: app.baselinePng,
+              openpeachPng: openpeachPngPath,
+              diffPng: diffPngPath,
+            });
 
             // Complex app multi-screen / state / SVG+Reanimated interaction verification
             if (app.id === 'expo-tab-router') {
@@ -466,4 +533,195 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
     },
     60_000
   );
+});
+
+describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Complex & Full 16-App Rollup)', () => {
+  const manifest = loadBenchmarkManifest(MANIFEST_PATH);
+  const swiftUiApps = manifest.apps.filter((a) => a.platform === 'swiftui');
+  const complexSwiftUiApps = swiftUiApps.filter((a) => a.tier === 'complex');
+
+  afterAll(() => {
+    if (rollupRecords.size === manifest.apps.length) {
+      const orderedApps = manifest.apps
+        .map((a) => rollupRecords.get(a.id))
+        .filter((entry): entry is BenchmarkAppRollupEntry => Boolean(entry));
+      const uniqueRepos = Array.from(new Set(manifest.apps.map((a) => a.repoDir))).sort();
+      const repoAudits = uniqueRepos.map((repoDir) => {
+        const audit = auditExternalAppGitClean(path.join(EXTERNAL_APPS_ROOT, repoDir));
+        return {
+          repoDir,
+          clean: audit.clean,
+          statusLines: audit.statusLines.length,
+          diffLines: audit.diffLines,
+        };
+      });
+      const passedCount = orderedApps.filter((a) => a.passed).length;
+      const rollup = {
+        schemaVersion: 2,
+        generatedAt: new Date().toISOString(),
+        simulator: manifest.simulator,
+        maxAllowedDiffPercent: 1.0,
+        totalApps: orderedApps.length,
+        passedApps: passedCount,
+        allPassed: passedCount === manifest.apps.length && repoAudits.every((r) => r.clean),
+        externalRepos: repoAudits,
+        apps: orderedApps,
+      };
+      fs.mkdirSync(path.dirname(ROLLUP_JSON_PATH), { recursive: true });
+      fs.writeFileSync(ROLLUP_JSON_PATH, `${JSON.stringify(rollup, null, 2)}\n`, 'utf8');
+    }
+  });
+
+  test('manifest v2 lists all 16 unmodified external apps (10 core + 3 complex RN/Expo + 3 complex SwiftUI) with committed baselines', () => {
+    expect(manifest.schemaVersion).toBe(2);
+    expect(manifest.apps.length).toBe(16);
+    expect(manifest.apps.filter((a) => a.tier === 'core').length).toBe(10);
+    expect(manifest.apps.filter((a) => a.tier === 'complex').length).toBe(6);
+    expect(swiftUiApps.length).toBe(8);
+    expect(complexSwiftUiApps.length).toBe(3);
+
+    const complexSwiftIds = complexSwiftUiApps.map((a) => a.id).sort();
+    expect(complexSwiftIds).toEqual([
+      'swiftui-bookworm',
+      'swiftui-flashzilla',
+      'swiftui-moonshot',
+    ]);
+
+    for (const app of swiftUiApps) {
+      expect(app.baselineDir.startsWith('benchmarks/baselines/')).toBe(true);
+      const initialBaseline = resolveBaselinePngPath(REPO_ROOT, app);
+      expect(fs.existsSync(initialBaseline)).toBe(true);
+      expect(fs.statSync(initialBaseline).size).toBeGreaterThan(1024);
+    }
+  });
+
+  test(
+    'swiftui compiles and renders all 8 unmodified SwiftUI apps (5 core + 3 complex: Bookworm, Moonshot, Flashzilla) at 1206x2622 @3x with < 1.0% RGBA diff',
+    async () => {
+      fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
+      const logicalWidth = manifest.simulator.width / manifest.simulator.scale;
+      const logicalHeight = manifest.simulator.height / manifest.simulator.scale;
+      const scale = manifest.simulator.scale;
+
+      for (const app of swiftUiApps) {
+        const startedAt = performance.now();
+        const absAppDir = fs.realpathSync(path.join(EXTERNAL_APPS_ROOT, app.appDir));
+        const absBaselinePng = resolveBaselinePngPath(REPO_ROOT, app);
+        const openpeachPngPath = path.join(BENCH_RENDERS_DIR, `${app.id}-openpeach.png`);
+        const diffPngPath = path.join(BENCH_RENDERS_DIR, `${app.id}-diff.png`);
+
+        const built = buildSwiftWasmProject(absAppDir);
+        const wasmBytes = new Uint8Array(fs.readFileSync(built.wasmPath));
+        const files: Record<string, Uint8Array | string> = {
+          ...((built as { bundleFiles?: Record<string, Uint8Array | string> }).bundleFiles ?? {}),
+        };
+        for (const [k, filePath] of Object.entries(built.resourceFiles ?? {})) {
+          if (!(k in files)) {
+            files[k] = new Uint8Array(fs.readFileSync(filePath));
+          }
+        }
+
+        const handle = await instantiateSwiftWasmLandmarks({ wasmBytes, files });
+        const payload = handle.render();
+        const scene = lowerSwiftUIScene(payload, {
+          width: logicalWidth,
+          height: logicalHeight,
+          resolveImage: createXcassetsImageResolver(findXcassetsDir(absAppDir)),
+        });
+
+        const restoreMeasurer = await installSkiaTextMeasurer();
+        let rendered;
+        try {
+          const layout = computeLayout(scene, {
+            x: 0,
+            y: 0,
+            width: logicalWidth,
+            height: logicalHeight,
+          });
+          rendered = await renderSceneWithSkia(layout, {
+            width: logicalWidth,
+            height: logicalHeight,
+            scale,
+            backgroundColor: '#FFFFFF',
+          });
+        } finally {
+          restoreMeasurer();
+        }
+        await Bun.write(openpeachPngPath, rendered.png);
+
+        const grade = await gradeAgainstSimulator({
+          screenName: app.id,
+          expectedPngPath: absBaselinePng,
+          actualRgba: rendered.rgba,
+          actualPngPath: openpeachPngPath,
+          width: rendered.width,
+          height: rendered.height,
+          diffHeatmapOutPath: diffPngPath,
+          threshold: 12,
+          maxDiffPercent: 1.0,
+        });
+        const renderTimeMs = Math.round(performance.now() - startedAt);
+
+        expect(rendered.width).toBe(1206);
+        expect(rendered.height).toBe(2622);
+        expect(grade.passed).toBe(true);
+        expect(grade.diffPercent).toBeLessThan(1.0);
+
+        rollupRecords.set(app.id, {
+          id: app.id,
+          name: app.name,
+          platform: app.platform,
+          framework: app.framework,
+          tier: app.tier,
+          width: rendered.width,
+          height: rendered.height,
+          diffPixels: grade.diffPixels,
+          totalPixels: grade.totalPixels,
+          diffPercent: grade.diffPercent,
+          renderTimeMs,
+          passed: grade.passed,
+          baselinePng: app.baselinePng,
+          openpeachPng: openpeachPngPath,
+          diffPng: diffPngPath,
+        });
+      }
+
+      // Verify 0-line git diff across every external-apps repo after full SwiftUI run
+      for (const repoDir of new Set(manifest.apps.map((a) => a.repoDir))) {
+        const audit = auditExternalAppGitClean(path.join(EXTERNAL_APPS_ROOT, repoDir));
+        expect(audit.clean).toBe(true);
+        expect(audit.statusLines).toEqual([]);
+        expect(audit.diffLines).toBe(0);
+      }
+    },
+    180_000
+  );
+
+  test('dirty external-apps guard failure path: non-empty git status --porcelain throws DIRTY_EXTERNAL_APP immediately', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-dirty-guard-'));
+    try {
+      Bun.spawnSync(['git', 'init', '-q'], { cwd: tmpRepo });
+      Bun.spawnSync(['git', 'config', 'user.email', 'test@openpeach.dev'], { cwd: tmpRepo });
+      Bun.spawnSync(['git', 'config', 'user.name', 'OpenPeach Test'], { cwd: tmpRepo });
+      fs.writeFileSync(path.join(tmpRepo, 'README.md'), '# Clean\n', 'utf8');
+      Bun.spawnSync(['git', 'add', 'README.md'], { cwd: tmpRepo });
+      Bun.spawnSync(['git', 'commit', '-q', '-m', 'init'], { cwd: tmpRepo });
+
+      expect(() => assertExternalAppGitClean(tmpRepo)).not.toThrow();
+
+      // Introduce an untracked dirty file (simulating accidental bun.lock or patch)
+      fs.writeFileSync(path.join(tmpRepo, 'bun.lock'), 'dirty\n', 'utf8');
+      let caught: unknown;
+      try {
+        assertExternalAppGitClean(tmpRepo);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DirtyExternalAppError);
+      expect((caught as DirtyExternalAppError).code).toBe('DIRTY_EXTERNAL_APP');
+      expect((caught as Error).message).toContain('bun.lock');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
 });
