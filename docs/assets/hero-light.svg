@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="OpenPeach — Clean-Room Mobile UI Simulator">
+  <defs>
+    <linearGradient id="bg-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F6F8FA"/>
+    </linearGradient>
+    <radialGradient id="peach-glow-light" cx="18%" cy="48%" r="44%">
+      <stop offset="0%" stop-color="#FF8A65" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#FF6B4A" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="peach-mark-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFA082"/>
+      <stop offset="55%" stop-color="#F26743"/>
+      <stop offset="100%" stop-color="#D94526"/>
+    </linearGradient>
+    <linearGradient id="accent-line-light" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E54D2E" stop-opacity="0.75"/>
+      <stop offset="55%" stop-color="#E54D2E" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#D0D7DE" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid-light" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#E6EBF1" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Base Canvas -->
+  <rect width="1200" height="300" rx="16" fill="url(#bg-light)"/>
+  <rect width="1200" height="300" rx="16" fill="url(#grid-light)" opacity="0.8"/>
+  <rect width="1200" height="300" rx="16" fill="url(#peach-glow-light)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="15.5" fill="none" stroke="#CBD5E1" stroke-width="1.5"/>
+  <!-- Left Peach Accent Spine -->
+  <rect x="1.5" y="42" width="4" height="216" rx="2" fill="url(#peach-mark-light)"/>
+
+  <!-- Left Brand Block -->
+  <g transform="translate(64, 62)">
+    <!-- Minimalist Geometric Peach Mark -->
+    <rect x="0" y="0" width="56" height="56" rx="14" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1.25"/>
+    <circle cx="28" cy="31" r="15" fill="url(#peach-mark-light)"/>
+    <path d="M 28 16 C 28 10, 35 8, 39 11 C 35 15, 31 16, 28 16 Z" fill="#1A7F37"/>
+    <path d="M 28 18 C 23 23, 23 36, 28 44" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" opacity="0.45"/>
+
+    <!-- Eyebrow -->
+    <text x="72" y="22" fill="#C94124" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace" font-size="12" font-weight="600" letter-spacing="1.6">BUN-POWERED CLEAN-ROOM SIMULATOR</text>
+    <!-- Display Title -->
+    <text x="72" y="54" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', sans-serif" font-size="40" font-weight="700" letter-spacing="-1">OpenPeach</text>
+
+    <!-- Subtitle -->
+    <text x="0" y="96" fill="#24292F" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="18" font-weight="400">Run unmodified React Native/Expo &amp; SwiftUI apps in the browser.</text>
+    <text x="0" y="122" fill="#57606A" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="15" font-weight="400">Zero mobile OS VM · Unified SceneTree IR · CanvasKit/Skia · &lt;1.0% RGBA parity</text>
+
+    <!-- Hairline Rule -->
+    <rect x="0" y="144" width="540" height="1.5" fill="url(#accent-line-light)"/>
+
+    <!-- Telemetry Strip -->
+    <g transform="translate(0, 168)" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, monospace" font-size="12.5">
+      <text x="0" y="0" fill="#1F2328" font-weight="700">16 / 16</text>
+      <text x="58" y="0" fill="#57606A">unmodified apps &lt;1.0% diff</text>
+      <text x="272" y="0" fill="#D0D7DE">·</text>
+      <text x="288" y="0" fill="#1F2328" font-weight="700">1.79 MB</text>
+      <text x="350" y="0" fill="#57606A">bunx pack</text>
+      <text x="434" y="0" fill="#D0D7DE">·</text>
+      <text x="450" y="0" fill="#1F2328" font-weight="700">169x</text>
+      <text x="490" y="0" fill="#57606A">warm cache</text>
+    </g>
+  </g>
+
+  <!-- Right Architectural Schematic -->
+  <g transform="translate(740, 42)">
+    <!-- Framework Nodes -->
+    <rect x="0" y="18" width="146" height="46" rx="10" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1.25"/>
+    <circle cx="18" cy="41" r="4" fill="#0969DA"/>
+    <text x="30" y="38" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">RN / Expo</text>
+    <text x="30" y="53" fill="#57606A" font-family="'SF Mono', ui-monospace, monospace" font-size="10.5">Bun Reconciler</text>
+
+    <rect x="0" y="84" width="146" height="46" rx="10" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1.25"/>
+    <circle cx="18" cy="107" r="4" fill="#E54D2E"/>
+    <text x="30" y="104" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">SwiftUI</text>
+    <text x="30" y="119" fill="#57606A" font-family="'SF Mono', ui-monospace, monospace" font-size="10.5">SwiftWasm</text>
+
+    <rect x="0" y="150" width="146" height="46" rx="10" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1.25"/>
+    <circle cx="18" cy="173" r="4" fill="#1A7F37"/>
+    <text x="30" y="170" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">Static Share</text>
+    <text x="30" y="185" fill="#57606A" font-family="'SF Mono', ui-monospace, monospace" font-size="10.5">Zero-Server</text>
+
+    <!-- Connector Lines -->
+    <path d="M 146 41 C 176 41, 174 107, 202 107" fill="none" stroke="#D0D7DE" stroke-width="1.5"/>
+    <path d="M 146 107 L 202 107" fill="none" stroke="#E54D2E" stroke-width="1.75"/>
+    <path d="M 146 173 C 176 173, 174 107, 202 107" fill="none" stroke="#D0D7DE" stroke-width="1.5"/>
+
+    <!-- Unified IR + Skia Core -->
+    <rect x="202" y="64" width="106" height="86" rx="12" fill="#FFF8F5" stroke="#E54D2E" stroke-opacity="0.6" stroke-width="1.5"/>
+    <text x="255" y="96" text-anchor="middle" fill="#C94124" font-family="'SF Mono', ui-monospace, monospace" font-size="10.5" font-weight="700">SCENETREE</text>
+    <text x="255" y="116" text-anchor="middle" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13.5" font-weight="700">Skia / Wasm</text>
+    <text x="255" y="134" text-anchor="middle" fill="#57606A" font-family="'SF Mono', ui-monospace, monospace" font-size="10">73 SF Symbols</text>
+
+    <!-- Connector to Device -->
+    <path d="M 308 107 L 334 107" fill="none" stroke="#E54D2E" stroke-width="1.75"/>
+
+    <!-- Minimalist iPhone Frame -->
+    <rect x="334" y="12" width="102" height="192" rx="22" fill="#FFFFFF" stroke="#8C959F" stroke-width="2"/>
+    <rect x="367" y="21" width="36" height="7" rx="3.5" fill="#D0D7DE"/>
+    <!-- Mini UI Blocks inside Device -->
+    <rect x="346" y="38" width="78" height="44" rx="8" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
+    <rect x="354" y="48" width="38" height="6" rx="3" fill="#E54D2E" opacity="0.85"/>
+    <rect x="354" y="60" width="58" height="5" rx="2.5" fill="#8C959F"/>
+    <rect x="354" y="70" width="44" height="4" rx="2" fill="#D0D7DE"/>
+
+    <rect x="346" y="92" width="36" height="38" rx="8" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
+    <rect x="388" y="92" width="36" height="38" rx="8" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
+    <circle cx="364" cy="111" r="7" fill="#0969DA" opacity="0.25"/>
+    <circle cx="406" cy="111" r="7" fill="#1A7F37" opacity="0.25"/>
+
+    <rect x="346" y="140" width="78" height="24" rx="7" fill="#E54D2E" opacity="0.92"/>
+    <rect x="366" y="150" width="38" height="4" rx="2" fill="#FFFFFF" opacity="0.9"/>
+    <rect x="366" y="191" width="38" height="3.5" rx="1.75" fill="#8C959F"/>
+  </g>
+</svg>
