@@ -124,3 +124,14 @@ export type {
   ScannedJsonResource,
   ScannedSwiftUIProject,
 } from './swiftui-project-scanner.ts';
+
+export {
+  buildSwiftWasmProject,
+  SwiftWasmBuildError,
+} from './swiftwasm-builder.ts';
+export type {
+  SwiftCompilerDiagnostic,
+  BuildSwiftWasmOptions,
+  SwiftWasmBuildResult,
+} from './swiftwasm-builder.ts';
+

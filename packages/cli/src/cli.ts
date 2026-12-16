@@ -31,6 +31,10 @@ import {
   compileAndRunLandmarksApp,
 } from '../../core/src/landmarks-runner.ts';
 import {
+  buildSwiftWasmProject,
+  SwiftWasmBuildError,
+} from '../../core/src/swiftwasm-builder.ts';
+import {
   buildSplitSdkPack,
   createDeferredPackResponse,
 } from '../../core/src/split-sdk-pack.ts';
@@ -388,72 +392,48 @@ if (cmd === 'test') {
   const target = parseTargetArg(args);
   await runServe(Number.isFinite(port) ? port : 4173, target);
 } else if (cmd === 'build-swiftwasm') {
-  const pkgDir =
-    parseFlagValue(args, '--package') ?? path.join(REPO_ROOT, 'swift/OpenPeachLandmarksWasm');
+  const projectDir =
+    parseFlagValue(args, '--project') ??
+    parseFlagValue(args, '--package') ??
+    path.join(REPO_ROOT, 'external-apps/SwiftUI-Landmarks');
   const outWasm =
     parseFlagValue(args, '--out') ?? path.join(WEB_PUBLIC_DIR, 'openpeach_landmarks.wasm');
-  runBuildSwiftWasm(pkgDir, outWasm);
+  const forceRebuild = args.includes('--force');
+  runBuildSwiftWasm(projectDir, outWasm, forceRebuild);
 } else {
   console.log(`OpenPeach CLI v0.3.0 (Bun Native — Multi-Platform Bridge)
 
 Usage:
   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external]   Launch WebSocket streaming & multi-platform host
-  openpeach build-swiftwasm [--package <dir>] [--out <file.wasm>]                       Compile SwiftUI package to browser-ready .wasm (-Osize --strip-all)
+  openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]             Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
   openpeach test                                                                        Run deterministic headless QA replay
   openpeach record [--out /tmp/s.oprec]                                                 Record session into compact .oprec JSONL
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
   openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external]               Print accessibility tree of selected target`);
 }
 
-function runBuildSwiftWasm(packageDir: string, outWasmPath: string) {
-  const resolvedPkg = path.resolve(packageDir);
-  const resolvedOut = path.resolve(outWasmPath);
-  const swiftBin = path.join(process.env.HOME ?? '', '.swiftly/bin/swift');
-  const swiftExec = fs.existsSync(swiftBin) ? swiftBin : 'swift';
-  const macroBin = path.join(
-    REPO_ROOT,
-    '.build/openpeach-sdk/OpenPeachPreviewMacros#OpenPeachPreviewMacros'
-  );
-  const buildArgs = [
-    swiftExec,
-    'build',
-    '--package-path',
-    resolvedPkg,
-    '--swift-sdk',
-    'swift-6.4.3-RELEASE_wasm',
-    '-c',
-    'release',
-    '-Xswiftc',
-    '-Osize',
-    '-Xlinker',
-    '--strip-all',
-  ];
-  if (fs.existsSync(path.join(REPO_ROOT, '.build/openpeach-sdk/OpenPeachPreviewMacros'))) {
-    buildArgs.push('-Xswiftc', '-load-plugin-executable', '-Xswiftc', macroBin);
+function runBuildSwiftWasm(projectDir: string, outWasmPath: string, forceRebuild = false) {
+  try {
+    const result = buildSwiftWasmProject(projectDir, {
+      workspaceRoot: REPO_ROOT,
+      outWasmPath,
+      forceRebuild,
+    });
+    const rawBytes = fs.statSync(result.wasmPath).size;
+    const gzipBytes = Bun.gzipSync(new Uint8Array(fs.readFileSync(result.wasmPath))).byteLength;
+    const elapsedSec = (result.durationMs / 1000).toFixed(2);
+    const cacheTag = result.cacheHit ? 'CACHE HIT' : 'BUILT';
+    console.log(
+      `${cacheTag} ${result.wasmPath} (raw=${(rawBytes / 1048576).toFixed(2)} MB, gzip=${(gzipBytes / 1048576).toFixed(2)} MB, ${elapsedSec}s)`
+    );
+  } catch (err) {
+    if (err instanceof SwiftWasmBuildError) {
+      console.error(err.message);
+      if (err.stderr) console.error(err.stderr);
+      process.exit(err.exitCode || 1);
+    }
+    throw err;
   }
-  const started = performance.now();
-  const proc = Bun.spawnSync(buildArgs, { cwd: REPO_ROOT, stdout: 'pipe', stderr: 'pipe' });
-  if (proc.exitCode !== 0) {
-    console.error(new TextDecoder().decode(proc.stderr));
-    process.exit(proc.exitCode || 1);
-  }
-  const releaseDir = path.join(resolvedPkg, '.build/release');
-  const wasmFile = fs
-    .readdirSync(releaseDir)
-    .find((f) => f.endsWith('.wasm') && !f.startsWith('._'));
-  if (!wasmFile) {
-    console.error(`No .wasm output found in ${releaseDir}`);
-    process.exit(1);
-  }
-  const srcWasm = path.join(releaseDir, wasmFile);
-  fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-  fs.copyFileSync(srcWasm, resolvedOut);
-  const rawBytes = fs.statSync(resolvedOut).size;
-  const gzipBytes = Bun.gzipSync(new Uint8Array(fs.readFileSync(resolvedOut))).byteLength;
-  const elapsedSec = ((performance.now() - started) / 1000).toFixed(2);
-  console.log(
-    `BUILT ${resolvedOut} (raw=${(rawBytes / 1048576).toFixed(2)} MB, gzip=${(gzipBytes / 1048576).toFixed(2)} MB, ${elapsedSec}s)`
-  );
 }
 
 function attachRecorderToLoop(loop: any, recorder: SceneRecorder) {
