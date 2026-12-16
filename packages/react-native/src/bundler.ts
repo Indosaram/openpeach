@@ -37,6 +37,7 @@ export interface BundledReactNativeApp {
 }
 
 const OPENPEACH_RN_RUNTIME_PATH = path.resolve(import.meta.dir, './index.ts');
+const OPENPEACH_STORAGE_BRIDGE_PATH = path.resolve(import.meta.dir, './bridges/storage.ts');
 const REAL_REACT_PATH = require.resolve('react');
 const REAL_REACT_JSX_RUNTIME_PATH = require.resolve('react/jsx-runtime');
 const REAL_REACT_JSX_DEV_RUNTIME_PATH = require.resolve('react/jsx-dev-runtime');
@@ -60,6 +61,8 @@ export function createMetroCompatPlugin(
   const aliasMap = new Map<string, string>([
     ['react-native', OPENPEACH_RN_RUNTIME_PATH],
     ['@openpeach/react-native', OPENPEACH_RN_RUNTIME_PATH],
+    ['@react-native-async-storage/async-storage', OPENPEACH_STORAGE_BRIDGE_PATH],
+    ['expo-secure-store', OPENPEACH_STORAGE_BRIDGE_PATH],
     ...Object.entries(extraAliases).map(([k, v]) => [k, path.resolve(v)] as const),
   ]);
 
@@ -73,7 +76,10 @@ export function createMetroCompatPlugin(
     name: 'openpeach-metro-compat',
     setup(build) {
       build.onResolve(
-        { filter: /^(react-native|react(\/jsx-(dev-)?runtime)?|@openpeach\/react-native)$/ },
+        {
+          filter:
+            /^(react-native|react(\/jsx-(dev-)?runtime)?|@openpeach\/react-native|@react-native-async-storage\/async-storage|expo-secure-store)$/,
+        },
         (args) => {
           // Explicit user alias override wins over defaults
           if (args.path in extraAliases) {
@@ -86,6 +92,12 @@ export function createMetroCompatPlugin(
           if (args.path === 'react-native') {
             return { path: 'react-native', namespace: 'openpeach-rn-cjs' };
           }
+          if (
+            args.path === '@react-native-async-storage/async-storage' ||
+            args.path === 'expo-secure-store'
+          ) {
+            return { path: args.path, namespace: 'openpeach-storage-bridge' };
+          }
           const target = aliasMap.get(args.path);
           if (target) {
             return { path: target };
@@ -94,13 +106,80 @@ export function createMetroCompatPlugin(
         }
       );
 
-      // Keep the absolute host React & OpenPeach RN runtime module paths external so
-      // the bundled ESM file imports the exact same singleton instances as `reconciler.ts`.
+      // Keep the absolute host React, OpenPeach RN runtime, and storage bridge module paths
+      // external so bundled ESM files import the exact same singleton instances as the host.
       build.onResolve({ filter: /.*/ }, (args) => {
-        if (realReactPaths.has(args.path) || args.path === OPENPEACH_RN_RUNTIME_PATH) {
+        if (
+          realReactPaths.has(args.path) ||
+          args.path === OPENPEACH_RN_RUNTIME_PATH ||
+          args.path === OPENPEACH_STORAGE_BRIDGE_PATH
+        ) {
           return { path: args.path, external: true };
         }
         return undefined;
+      });
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-storage-bridge' }, (args) => {
+        if (args.path === '@react-native-async-storage/async-storage') {
+          return {
+            contents: `
+              import {
+                AsyncStorage,
+                getItem,
+                setItem,
+                removeItem,
+                mergeItem,
+                multiGet,
+                multiSet,
+                multiRemove,
+                multiMerge,
+                getAllKeys,
+                clear,
+                resetStorageBridges,
+              } from ${JSON.stringify(OPENPEACH_STORAGE_BRIDGE_PATH)};
+              export {
+                AsyncStorage,
+                getItem,
+                setItem,
+                removeItem,
+                mergeItem,
+                multiGet,
+                multiSet,
+                multiRemove,
+                multiMerge,
+                getAllKeys,
+                clear,
+                resetStorageBridges,
+              };
+              export default AsyncStorage;
+            `,
+            loader: 'js',
+          };
+        }
+        return {
+          contents: `
+            import {
+              SecureStore,
+              isAvailableAsync,
+              getItemAsync,
+              setItemAsync,
+              deleteItemAsync,
+              SecureStoreInvalidKeyError,
+              resetStorageBridges,
+            } from ${JSON.stringify(OPENPEACH_STORAGE_BRIDGE_PATH)};
+            export {
+              SecureStore,
+              isAvailableAsync,
+              getItemAsync,
+              setItemAsync,
+              deleteItemAsync,
+              SecureStoreInvalidKeyError,
+              resetStorageBridges,
+            };
+            export default SecureStore;
+          `,
+          loader: 'js',
+        };
       });
 
       build.onLoad({ filter: /.*/, namespace: 'openpeach-real-react' }, (args) => {
