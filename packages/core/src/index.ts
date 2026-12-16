@@ -368,3 +368,29 @@ export type {
   SwiftWasmLandmarksHandle,
 } from './swiftwasm-runtime.ts';
 
+export {
+  resolvePackageRoot,
+  resolveBundledFontsDir,
+  resolveWebPublicDir,
+  resolveEngineWasmPath,
+  resolveCanvasKitPaths,
+} from './package-paths.ts';
+export type { CanvasKitPaths } from './package-paths.ts';
+
+export {
+  resolveDefaultFontEntries,
+  resolveDefaultFontPath,
+  loadDefaultFonts,
+  attachSkiaFontProvider,
+} from './font-registry.ts';
+export type {
+  SkiaFontProviderTarget,
+  DefaultFontRole,
+  FontSourceKind,
+  ResolvedFontEntry,
+  LoadDefaultFontsOptions,
+  LoadedDefaultFont,
+  LoadDefaultFontsResult,
+} from './font-registry.ts';
+
+

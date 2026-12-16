@@ -12,7 +12,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { ServerWebSocket } from 'bun';
 import {
   FrameLoop,
@@ -21,6 +20,11 @@ import {
   resolveDevicePreset,
   VALID_DEVICE_PRESET_IDS,
   UnknownDevicePresetError,
+  resolvePackageRoot,
+  resolveBundledFontsDir,
+  resolveWebPublicDir,
+  resolveCanvasKitPaths,
+  resolveDefaultFontPath,
   type DevicePreset,
   type DevicePresetId,
 } from '../../core/src/index.ts';
@@ -63,9 +67,8 @@ import {
 } from '../../react-native/src/project-resolver.ts';
 import { HmrWatcher } from './hmr-watcher.ts';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, '../../..');
-const WEB_PUBLIC_DIR = path.resolve(__dirname, '../../web/public');
+const REPO_ROOT = resolvePackageRoot();
+const WEB_PUBLIC_DIR = resolveWebPublicDir();
 const SCENE_TOPIC = 'scene';
 const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
 const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
@@ -1297,7 +1300,7 @@ async function runServe(
       }
 
       if (pathname === '/canvaskit/canvaskit.js') {
-        const ckJsPath = path.join(REPO_ROOT, 'node_modules/canvaskit-wasm/bin/canvaskit.js');
+        const { jsPath: ckJsPath } = resolveCanvasKitPaths();
         if (fs.existsSync(ckJsPath)) {
           return new Response(Bun.file(ckJsPath), {
             headers: {
@@ -1310,7 +1313,7 @@ async function runServe(
       }
 
       if (pathname === '/canvaskit/canvaskit.wasm') {
-        const ckWasmPath = path.join(REPO_ROOT, 'node_modules/canvaskit-wasm/bin/canvaskit.wasm');
+        const { wasmPath: ckWasmPath } = resolveCanvasKitPaths();
         if (fs.existsSync(ckWasmPath)) {
           return new Response(Bun.file(ckWasmPath), {
             headers: {
@@ -1470,18 +1473,32 @@ async function runServe(
         return new Response(`StickerSmash asset ${rawFile} not found`, { status: 404 });
       }
 
-      if (pathname === '/fonts/SFNS.ttf' || pathname === '/fonts/SFNSMono.ttf') {
-        const fontFile = pathname === '/fonts/SFNS.ttf' ? 'SFNS.ttf' : 'SFNSMono.ttf';
-        const fontPath = path.join('/System/Library/Fonts', fontFile);
-        if (fs.existsSync(fontPath)) {
-          return new Response(Bun.file(fontPath), {
+      if (pathname.startsWith('/fonts/') && (req.method === 'GET' || req.method === 'HEAD')) {
+        const requestedFile = path.basename(pathname);
+        let fontPath: string | null = null;
+        if (requestedFile === 'SFNS.ttf') {
+          fontPath = resolveDefaultFontPath('sans');
+        } else if (requestedFile === 'SFNSMono.ttf') {
+          fontPath = resolveDefaultFontPath('mono');
+        } else if (requestedFile === 'SFNSRounded.ttf') {
+          fontPath = resolveDefaultFontPath('rounded');
+        } else if (requestedFile.endsWith('.ttf') || requestedFile.endsWith('.otf')) {
+          const bundledFontsDir = resolveBundledFontsDir();
+          const candidate = path.join(bundledFontsDir, requestedFile);
+          if (candidate.startsWith(bundledFontsDir) && fs.existsSync(candidate)) {
+            fontPath = candidate;
+          }
+        }
+        if (fontPath && fs.existsSync(fontPath)) {
+          const contentType = fontPath.endsWith('.otf') ? 'font/otf' : 'font/ttf';
+          return new Response(req.method === 'HEAD' ? null : Bun.file(fontPath), {
             headers: {
-              'Content-Type': 'font/ttf',
+              'Content-Type': contentType,
               'Cache-Control': 'public, max-age=86400',
             },
           });
         }
-        return new Response(`Font ${fontFile} not found`, { status: 404 });
+        return new Response(`Font ${requestedFile} not found`, { status: 404 });
       }
 
       const targetFile = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
