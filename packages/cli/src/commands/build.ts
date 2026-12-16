@@ -98,10 +98,15 @@ export interface StaticExportFileRecord {
   bytes: number;
 }
 
+export type StaticExportFramework = 'react-native' | 'expo' | 'swiftui';
+
 export interface StaticExportManifest {
   version: 1;
   mode: 'static';
   platform: 'rn' | 'swiftui';
+  framework: StaticExportFramework;
+  bundleBytes: number;
+  browserRuntimeBytes: number;
   appName: string;
   previewId: string;
   baseUrl: string;
@@ -506,15 +511,275 @@ async function bundleRnAppForBrowser(
   }
 }
 
-async function loadOrBuildBrowserRuntimeBytes(
-  repoRoot: string,
-  webPublicDir: string
-): Promise<Uint8Array> {
-  const prebuiltPath = path.join(webPublicDir, 'openpeach-browser-runtime.js');
-  const browserEntry = path.join(repoRoot, 'packages/web/src/browser-runtime.ts');
+export function detectRnFramework(projectDir: string): 'react-native' | 'expo' {
+  const pkgPath = path.join(projectDir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+      if ('expo' in deps || 'expo-router' in deps) {
+        return 'expo';
+      }
+    } catch {
+      // Ignore unreadable package.json
+    }
+  }
+  if (fs.existsSync(path.join(projectDir, 'app.json'))) {
+    try {
+      const appJson = JSON.parse(fs.readFileSync(path.join(projectDir, 'app.json'), 'utf8')) as Record<
+        string,
+        unknown
+      >;
+      if ('expo' in appJson) {
+        return 'expo';
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  return 'react-native';
+}
+
+export function createBrowserRuntimeSplitPlugin(
+  mode: 'full' | 'rn' | 'swiftui',
+  repoRoot: string
+): BunPlugin {
   const ffiShim = path.join(repoRoot, 'packages/web/src/browser-ffi-shim.ts');
   const fsShim = path.join(repoRoot, 'packages/web/src/browser-fs-shim.ts');
   const rnIndexPath = path.join(repoRoot, 'packages/react-native/src/index.ts');
+
+  return {
+    name: `browser-runtime-split-${mode}`,
+    setup(build) {
+      build.onResolve({ filter: /^\.\/ffi(\.ts)?$/ }, () => ({ path: ffiShim }));
+      build.onResolve({ filter: /^node:fs$/ }, () => ({ path: fsShim }));
+
+      if (mode === 'rn') {
+        // RN/Expo static exports exclude SwiftWasm host, SwiftData, and SwiftUI engine code
+        build.onResolve({ filter: /swiftwasm-runtime(\.ts)?$/ }, () => ({
+          path: 'swiftwasm-runtime-stub',
+          namespace: 'openpeach-rn-only-stub',
+        }));
+        build.onResolve({ filter: /swiftdata-host(\.ts)?$/ }, () => ({
+          path: 'swiftdata-host-stub',
+          namespace: 'openpeach-rn-only-stub',
+        }));
+        build.onResolve({ filter: /swiftui-engine(\.ts)?$/ }, () => ({
+          path: 'swiftui-engine-stub',
+          namespace: 'openpeach-rn-only-stub',
+        }));
+
+        build.onLoad({ filter: /.*/, namespace: 'openpeach-rn-only-stub' }, (args) => {
+          if (args.path === 'swiftwasm-runtime-stub') {
+            return {
+              contents: `
+                export const WASM_CACHE_DB_NAME = 'openpeach-wasm-cache';
+                export const WASM_CACHE_STORE_NAME = 'wasm-modules';
+                export const sanitizePreviewId = (id) => String(id || 'default').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
+                export const createDefaultOpenPeachHostImports = () => ({});
+                export const createIndexedDBWasmByteCache = () => null;
+                export const instantiateSwiftWasmLandmarks = async () => { throw new Error('SwiftWasm runtime excluded from RN static bundle'); };
+                export const loadSwiftWasmWithCache = async () => { throw new Error('SwiftWasm runtime excluded from RN static bundle'); };
+              `,
+              loader: 'js',
+            };
+          }
+          if (args.path === 'swiftdata-host-stub') {
+            return {
+              contents: `
+                export class SwiftDataHostStore {
+                  constructor() {}
+                  createImports() { return {}; }
+                  exec() { return ''; }
+                  query() { return '[]'; }
+                  reset() {}
+                }
+              `,
+              loader: 'js',
+            };
+          }
+          return {
+            contents: `
+              export const lowerSwiftUIScene = () => ({ type: 'View', children: [] });
+            `,
+            loader: 'js',
+          };
+        });
+      }
+
+      if (mode === 'swiftui') {
+        // SwiftUI static exports exclude React, react-reconciler, RN runtime, Reanimated, GestureHandler, SVG, and Expo Router bridges
+        build.onResolve({ filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-reconciler)$/ }, (args) => ({
+          path: args.path,
+          namespace: 'openpeach-swiftui-only-stub',
+        }));
+        build.onResolve({ filter: /packages\/react-native\/src\// }, (args) => ({
+          path: args.path,
+          namespace: 'openpeach-swiftui-only-stub',
+        }));
+        build.onResolve({ filter: /\.\.\/\.\.\/react-native\/src\// }, (args) => ({
+          path: args.path,
+          namespace: 'openpeach-swiftui-only-stub',
+        }));
+
+        build.onLoad({ filter: /.*/, namespace: 'openpeach-swiftui-only-stub' }, (args) => {
+          if (args.path.includes('expo-core') || args.path.includes('mock-bus')) {
+            return {
+              contents: `
+                const noop = () => {};
+                const asyncNoop = async () => ({});
+                export const mockBridgeBus = {
+                  setPermission: noop,
+                  getPermission: () => 'granted',
+                  setLocation: noop,
+                  getLocation: () => ({ latitude: 37.7749, longitude: -122.4194 }),
+                  setNetwork: noop,
+                  getNetwork: () => ({ isConnected: true, type: 'wifi' }),
+                  setSensor: noop,
+                  setBlePeripherals: noop,
+                  setImagePickerAsset: noop,
+                  emitDeepLink: noop,
+                  reset: noop,
+                  subscribe: () => noop,
+                  snapshot: () => ({}),
+                };
+                export const resetMockBridgeBus = noop;
+                export const ExpoImagePicker = { launchImageLibraryAsync: asyncNoop, launchCameraAsync: asyncNoop };
+                export const ExpoLocation = { getCurrentPositionAsync: asyncNoop, requestForegroundPermissionsAsync: asyncNoop };
+                export const Linking = { openURL: asyncNoop, getInitialURL: async () => null, addEventListener: () => ({ remove: noop }) };
+                export default {};
+              `,
+              loader: 'js',
+            };
+          }
+          if (args.path.includes('storage')) {
+            return {
+              contents: `
+                const mem = new Map();
+                export const AsyncStorage = {
+                  getItem: async (k) => (mem.has(k) ? mem.get(k) : null),
+                  setItem: async (k, v) => { mem.set(k, String(v)); },
+                  removeItem: async (k) => { mem.delete(k); },
+                  clear: async () => { mem.clear(); },
+                };
+                export const SecureStore = {
+                  getItemAsync: async (k) => (mem.has(k) ? mem.get(k) : null),
+                  setItemAsync: async (k, v) => { mem.set(k, String(v)); },
+                  deleteItemAsync: async (k) => { mem.delete(k); },
+                };
+                export default { AsyncStorage, SecureStore };
+              `,
+              loader: 'js',
+            };
+          }
+          if (args.path.includes('reconciler')) {
+            return {
+              contents: `
+                export const createOpenPeachRoot = () => {
+                  throw new Error('React Native reconciler excluded from SwiftUI static bundle');
+                };
+              `,
+              loader: 'js',
+            };
+          }
+          return {
+            contents: `
+              export const jsx = () => null;
+              export const jsxs = () => null;
+              export const jsxDEV = () => null;
+              export const Fragment = Symbol.for('react.fragment');
+              export const createElement = () => null;
+              export default {};
+            `,
+            loader: 'js',
+          };
+        });
+      }
+
+      build.onResolve(
+        {
+          filter:
+            /^\.\/(rn-runner|bundler|native-module-compiler|stickersmash-runner|project-resolver|bridges\/registry)\.ts$/,
+        },
+        (args) => {
+          if (args.importer === rnIndexPath) {
+            return { path: args.path, namespace: 'browser-host-only-stub' };
+          }
+          return undefined;
+        }
+      );
+      build.onLoad({ filter: /.*/, namespace: 'browser-host-only-stub' }, () => ({
+        contents: `
+          export const compileNativeModuleSource = undefined;
+          export const compileAndRegisterNativeModule = undefined;
+          export const compileAndLoadDeviceModule = undefined;
+          export const createMetroCompatPlugin = undefined;
+          export const createCommunityStubFallbackPlugin = undefined;
+          export const resetCommunityStubDiagnostics = undefined;
+          export const bundleReactNativeApp = undefined;
+          export const applyReactNativeFlexLayout = undefined;
+          export const runReactNativeApp = undefined;
+          export const SIMCTL_LOCK_PATH = undefined;
+          export const DEFAULT_SIM_UDID = undefined;
+          export const DEFAULT_EVIDENCE_DIR = undefined;
+          export const compileAndLoadExpoHapticsModule = undefined;
+          export const bundleStickerSmashApp = undefined;
+          export const captureStickerSmashSimulatorBaseline = undefined;
+          export const runStickerSmashApp = undefined;
+          export const DEFAULT_ASSET_HTTP_PREFIX = undefined;
+          export const STATIC_ASSET_MIME_TYPES = undefined;
+          export const ProjectResolutionError = undefined;
+          export const resolveLocalNodeModule = undefined;
+          export const buildStaticAssetRecord = undefined;
+          export const serveProjectAsset = undefined;
+          export const resolveReactNativeProject = undefined;
+          export const scanExpoRouterAppDir = undefined;
+          export const createProjectResolverPlugin = undefined;
+          export const bundleResolvedReactNativeProject = undefined;
+          export const BRIDGE_REGISTRY = undefined;
+          export const DEFAULT_BRIDGE_REGISTRY_ENTRIES = undefined;
+          export const EXPO_CORE_BRIDGE_PATH = undefined;
+          export const STORAGE_BRIDGE_PATH = undefined;
+          export const EXPO_ROUTER_BRIDGE_PATH = undefined;
+          export const REANIMATED_BRIDGE_PATH = undefined;
+          export const GESTURE_HANDLER_BRIDGE_PATH = undefined;
+          export const SVG_BRIDGE_PATH = undefined;
+          export const EXPO_EXTENDED_BRIDGE_PATH = undefined;
+          export const extractCanonicalPackageName = undefined;
+          export const getBridgeEntry = undefined;
+          export const getImplementedBridgeEntry = undefined;
+          export const hasImplementedBridge = undefined;
+          export const isRegisteredBridgePackage = undefined;
+          export const listImplementedBridgePackages = undefined;
+          export const listRegisteredBridgePackages = undefined;
+          export const getImplementedBridgeEntrypoints = undefined;
+          export const registerBridgeEntry = undefined;
+          export const resetBridgeRegistry = undefined;
+          export const generateBridgeWrapperSource = undefined;
+        `,
+        loader: 'js',
+      }));
+    },
+  };
+}
+
+export async function loadOrBuildBrowserRuntimeBytes(
+  repoRoot: string,
+  webPublicDir: string,
+  mode: 'full' | 'rn' | 'swiftui' = 'full'
+): Promise<Uint8Array> {
+  const splitPrebuiltName =
+    mode === 'rn'
+      ? 'openpeach-browser-runtime-rn.js'
+      : mode === 'swiftui'
+        ? 'openpeach-browser-runtime-swiftui.js'
+        : 'openpeach-browser-runtime.js';
+  const splitPrebuiltPath = path.join(webPublicDir, splitPrebuiltName);
+  const prebuiltPath = path.join(webPublicDir, 'openpeach-browser-runtime.js');
+  const browserEntry = path.join(repoRoot, 'packages/web/src/browser-runtime.ts');
 
   if (fs.existsSync(browserEntry)) {
     const buildRes = await Bun.build({
@@ -526,82 +791,15 @@ async function loadOrBuildBrowserRuntimeBytes(
         'import.meta.url': '""',
         'import.meta.dir': '"."',
       },
-      plugins: [
-        {
-          name: 'browser-ffi-alias',
-          setup(build) {
-            build.onResolve({ filter: /^\.\/ffi(\.ts)?$/ }, () => ({ path: ffiShim }));
-            build.onResolve({ filter: /^node:fs$/ }, () => ({ path: fsShim }));
-            build.onResolve(
-              {
-                filter:
-                  /^\.\/(rn-runner|bundler|native-module-compiler|stickersmash-runner|project-resolver|bridges\/registry)\.ts$/,
-              },
-              (args) => {
-                if (args.importer === rnIndexPath) {
-                  return { path: args.path, namespace: 'browser-host-only-stub' };
-                }
-                return undefined;
-              }
-            );
-            build.onLoad({ filter: /.*/, namespace: 'browser-host-only-stub' }, () => ({
-              contents: `
-                export const compileNativeModuleSource = undefined;
-                export const compileAndRegisterNativeModule = undefined;
-                export const compileAndLoadDeviceModule = undefined;
-                export const createMetroCompatPlugin = undefined;
-                export const createCommunityStubFallbackPlugin = undefined;
-                export const resetCommunityStubDiagnostics = undefined;
-                export const bundleReactNativeApp = undefined;
-                export const applyReactNativeFlexLayout = undefined;
-                export const runReactNativeApp = undefined;
-                export const SIMCTL_LOCK_PATH = undefined;
-                export const DEFAULT_SIM_UDID = undefined;
-                export const DEFAULT_EVIDENCE_DIR = undefined;
-                export const compileAndLoadExpoHapticsModule = undefined;
-                export const bundleStickerSmashApp = undefined;
-                export const captureStickerSmashSimulatorBaseline = undefined;
-                export const runStickerSmashApp = undefined;
-                export const DEFAULT_ASSET_HTTP_PREFIX = undefined;
-                export const STATIC_ASSET_MIME_TYPES = undefined;
-                export const ProjectResolutionError = undefined;
-                export const resolveLocalNodeModule = undefined;
-                export const buildStaticAssetRecord = undefined;
-                export const serveProjectAsset = undefined;
-                export const resolveReactNativeProject = undefined;
-                export const scanExpoRouterAppDir = undefined;
-                export const createProjectResolverPlugin = undefined;
-                export const bundleResolvedReactNativeProject = undefined;
-                export const BRIDGE_REGISTRY = undefined;
-                export const DEFAULT_BRIDGE_REGISTRY_ENTRIES = undefined;
-                export const EXPO_CORE_BRIDGE_PATH = undefined;
-                export const STORAGE_BRIDGE_PATH = undefined;
-                export const EXPO_ROUTER_BRIDGE_PATH = undefined;
-                export const REANIMATED_BRIDGE_PATH = undefined;
-                export const GESTURE_HANDLER_BRIDGE_PATH = undefined;
-                export const SVG_BRIDGE_PATH = undefined;
-                export const EXPO_EXTENDED_BRIDGE_PATH = undefined;
-                export const extractCanonicalPackageName = undefined;
-                export const getBridgeEntry = undefined;
-                export const getImplementedBridgeEntry = undefined;
-                export const hasImplementedBridge = undefined;
-                export const isRegisteredBridgePackage = undefined;
-                export const listImplementedBridgePackages = undefined;
-                export const listRegisteredBridgePackages = undefined;
-                export const getImplementedBridgeEntrypoints = undefined;
-                export const registerBridgeEntry = undefined;
-                export const resetBridgeRegistry = undefined;
-                export const generateBridgeWrapperSource = undefined;
-              `,
-              loader: 'js',
-            }));
-          },
-        },
-      ],
+      plugins: [createBrowserRuntimeSplitPlugin(mode, repoRoot)],
     });
     if (buildRes.success && buildRes.outputs.length > 0) {
       return new Uint8Array(await buildRes.outputs[0]!.arrayBuffer());
     }
+  }
+
+  if (fs.existsSync(splitPrebuiltPath)) {
+    return new Uint8Array(fs.readFileSync(splitPrebuiltPath));
   }
 
   if (fs.existsSync(prebuiltPath)) {
@@ -752,17 +950,22 @@ export async function buildStaticPreview(
 
   try {
     let platform: 'rn' | 'swiftui';
+    let framework: StaticExportFramework;
     let appName: string;
     let appBundleRelPath: string | undefined;
     let wasmRelPath: string | undefined;
+    let primaryAppBytesLen = 0;
 
     if (rnProject) {
       platform = 'rn';
+      framework = detectRnFramework(rnProject.projectDir);
       appName = rnProject.appName;
       const appBytes = await bundleRnAppForBrowser(rnProject, repoRoot);
+      primaryAppBytesLen = appBytes.byteLength;
       appBundleRelPath = writeHashedFile(stageDir, 'assets', 'app', '.js', appBytes, files);
     } else {
       platform = 'swiftui';
+      framework = 'swiftui';
       appName = swiftAppName!;
       let swiftBuild;
       try {
@@ -781,11 +984,16 @@ export async function buildStaticPreview(
         );
       }
       const wasmBytes = new Uint8Array(fs.readFileSync(swiftBuild.wasmPath));
+      primaryAppBytesLen = wasmBytes.byteLength;
       wasmRelPath = writeHashedFile(stageDir, 'assets', 'app', '.wasm', wasmBytes, files);
     }
 
-    // 3. Emit content-hashed browser runtime, compositor worker, engine Wasm, CanvasKit, and fonts
-    const browserRuntimeBytes = await loadOrBuildBrowserRuntimeBytes(repoRoot, webPublicDir);
+    // 3. Emit content-hashed framework-specific browser runtime, compositor worker, engine Wasm, CanvasKit, and fonts
+    const browserRuntimeBytes = await loadOrBuildBrowserRuntimeBytes(
+      repoRoot,
+      webPublicDir,
+      platform
+    );
     const browserRuntimeRelPath = writeHashedFile(
       stageDir,
       'assets',
@@ -794,6 +1002,7 @@ export async function buildStaticPreview(
       browserRuntimeBytes,
       files
     );
+    const totalBundleBytes = browserRuntimeBytes.byteLength + primaryAppBytesLen;
 
     const workerSrcPath = path.join(webPublicDir, 'compositor-worker.js');
     if (!fs.existsSync(workerSrcPath)) {
@@ -874,6 +1083,9 @@ export async function buildStaticPreview(
       version: 1,
       mode: 'static',
       platform,
+      framework,
+      bundleBytes: totalBundleBytes,
+      browserRuntimeBytes: browserRuntimeBytes.byteLength,
       appName,
       previewId,
       baseUrl,

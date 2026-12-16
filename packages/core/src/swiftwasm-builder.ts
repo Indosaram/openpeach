@@ -26,6 +26,50 @@ const DEFAULT_SWIFT_SDK = 'swift-6.4.3-RELEASE_wasm';
 const BRIDGE_GENERATOR_VERSION = 'openpeach-swiftwasm-bridge-v2';
 const TARGET_NAME = 'OpenPeachWasmApp';
 
+export const SHARED_SWIFTWASM_CACHE_ENV = 'OPENPEACH_SWIFTWASM_CACHE_DIR';
+export const DEFAULT_SWIFTWASM_COMPILER_FLAGS = [
+  '-c',
+  'release',
+  '-Xswiftc',
+  '-Osize',
+  '-Xlinker',
+  '--strip-all',
+] as const;
+
+export interface BuildLockOptions {
+  /** Maximum time to wait for an active lock before throwing (ms). Defaults to 180_000. */
+  timeoutMs?: number;
+  /** Age after which an existing lock is considered stale (ms). Defaults to 120_000. */
+  staleMs?: number;
+  /** Polling interval between lock acquisition attempts (ms). Defaults to 25. */
+  pollIntervalMs?: number;
+  /** Optional build identifier recorded inside the lock metadata file. */
+  buildKey?: string;
+}
+
+export interface BuildLockHandle {
+  lockPath: string;
+  pid: number;
+  acquiredAt: number;
+  recoveredStaleLock: boolean;
+  release: () => void;
+}
+
+export interface SwiftWasmContentHashInput {
+  /** Deterministic SHA-256 of the scanned Swift source files (or explicit file map). */
+  sourceSha256?: string;
+  /** Optional explicit map of relative Swift source path -> file contents. */
+  swiftSources?: Record<string, string>;
+  /** Generated or project `Package.swift` manifest content. */
+  packageSwift: string;
+  /** SwiftWasm SDK identifier. */
+  swiftSdk: string;
+  /** Compiler flags passed to `swift build`. */
+  compilerFlags: readonly string[];
+  /** Optional OpenPeach SDK/toolchain hash. */
+  toolchainHash?: string;
+}
+
 export type SwiftLanguageMode = 'v5' | 'v6';
 
 export interface AppleFrameworkTargetSpec {
@@ -104,8 +148,10 @@ export class SwiftWasmBuildError extends Error {
 export interface BuildSwiftWasmOptions {
   /** Override OpenPeach workspace root (defaults to repo root). */
   workspaceRoot?: string;
-  /** Override cache root directory (defaults to `<workspaceRoot>/.build/swiftwasm-cache`). */
+  /** Override ephemeral SwiftPM build root directory (defaults to `<workspaceRoot>/.build/swiftwasm-cache`). */
   cacheRoot?: string;
+  /** Override shared content-hashed `.wasm` cache directory (defaults to `OPENPEACH_SWIFTWASM_CACHE_DIR` or `<workspaceRoot>/.openpeach-cache/swiftwasm`). */
+  sharedCacheDir?: string;
   /** Optional output `.wasm` path to copy the compiled binary to. */
   outWasmPath?: string;
   /** Force full rebuild even when the SHA-256 cache matches. */
@@ -114,6 +160,12 @@ export interface BuildSwiftWasmOptions {
   swiftSdk?: string;
   /** Override detected Swift language mode for the app target (`'v5'` or `'v6'`). */
   swiftLanguageMode?: SwiftLanguageMode;
+  /** Optional extra compiler flags included in both `swift build` and the content hash. */
+  compilerFlags?: string[];
+  /** Cross-process lock acquisition timeout (ms). */
+  lockTimeoutMs?: number;
+  /** Age threshold for stale lock recovery (ms). */
+  staleLockMs?: number;
 }
 
 export interface ExternalPackageCompatibilityRule {
@@ -271,6 +323,10 @@ export interface SwiftWasmBuildResult {
   sourceSha256: string;
   toolchainHash: string;
   buildKey: string;
+  /** Content-addressed SHA-256 hash across Swift sources, Package.swift, toolchain, and compiler flags. */
+  contentHash: string;
+  /** Shared disk cache path (`<sharedCacheDir>/<contentHash>.wasm`). */
+  sharedCachePath: string;
   appStructName: string | null;
   rootViewName: string | null;
   scan: ScannedSwiftUIProject;
@@ -300,6 +356,189 @@ interface CacheMeta {
 
 function sha256Hex(input: string | Buffer | Uint8Array): string {
   return createHash('sha256').update(input).digest('hex');
+}
+
+/**
+ * Resolves the shared content-hashed SwiftWasm disk cache directory.
+ * Precedence: explicit `options.sharedCacheDir` > `OPENPEACH_SWIFTWASM_CACHE_DIR` env > `<workspaceRoot>/.openpeach-cache/swiftwasm`.
+ */
+export function resolveSharedSwiftWasmCacheDir(
+  workspaceRoot: string = DEFAULT_WORKSPACE_ROOT,
+  options: string | { sharedCacheDir?: string; env?: Record<string, string | undefined> } = {}
+): string {
+  const normalized = typeof options === 'string' ? { sharedCacheDir: options } : options;
+  if (normalized.sharedCacheDir && normalized.sharedCacheDir.trim().length > 0) {
+    return path.resolve(normalized.sharedCacheDir);
+  }
+  const env = normalized.env ?? process.env;
+  const envDir = env[SHARED_SWIFTWASM_CACHE_ENV];
+  if (envDir && envDir.trim().length > 0) {
+    return path.resolve(envDir);
+  }
+  return path.resolve(workspaceRoot, '.openpeach-cache/swiftwasm');
+}
+
+/**
+ * Computes a deterministic SHA-256 content hash across Swift source files,
+ * `Package.swift` manifest content, Swift SDK, compiler flags, and toolchain hash.
+ */
+export function computeSwiftWasmContentHash(input: SwiftWasmContentHashInput): string {
+  const hash = createHash('sha256');
+  hash.update(`bridge:${BRIDGE_GENERATOR_VERSION}\n`);
+  hash.update(`sdk:${input.swiftSdk}\n`);
+  if (input.toolchainHash) {
+    hash.update(`toolchain:${input.toolchainHash}\n`);
+  }
+  hash.update(`flags:${JSON.stringify([...input.compilerFlags])}\n`);
+  hash.update(`packageSwift:${sha256Hex(input.packageSwift)}\n`);
+  if (input.swiftSources) {
+    const keys = Object.keys(input.swiftSources).sort();
+    for (const relPath of keys) {
+      hash.update(`src:${relPath}:${sha256Hex(input.swiftSources[relPath]!)}\n`);
+    }
+  } else if (input.sourceSha256) {
+    hash.update(`sourceSha256:${input.sourceSha256}\n`);
+  }
+  return hash.digest('hex');
+}
+
+const SYNC_SLEEP_SAB = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(SYNC_SLEEP_SAB, 0, 0, ms);
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    // EPERM means the process exists but belongs to another user.
+    return code === 'EPERM';
+  }
+}
+
+function isLockFileStale(lockPath: string, staleMs: number): boolean {
+  try {
+    const stat = fs.statSync(lockPath);
+    const ageMs = Date.now() - stat.mtimeMs;
+    const raw = fs.readFileSync(lockPath, 'utf8').trim();
+    if (raw.length > 0) {
+      try {
+        const parsed = JSON.parse(raw) as { pid?: number; createdAt?: number };
+        if (typeof parsed.createdAt === 'number' && Date.now() - parsed.createdAt > staleMs) {
+          return true;
+        }
+        if (typeof parsed.pid === 'number' && parsed.pid > 0 && !isProcessAlive(parsed.pid)) {
+          return true;
+        }
+      } catch {
+        // Corrupt/unparseable lock file — treat as stale if older than 1s or staleMs
+        return ageMs > Math.min(staleMs, 1000);
+      }
+    }
+    return ageMs > staleMs;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'ENOENT';
+  }
+}
+
+/**
+ * Acquires an atomic cross-process file lock using `O_CREAT | O_EXCL` (`'wx'`),
+ * with automatic stale-lock recovery (dead PID or expired TTL) and bounded wait.
+ */
+export function acquireBuildLock(
+  lockPath: string,
+  options: BuildLockOptions = {}
+): BuildLockHandle {
+  const timeoutMs = options.timeoutMs ?? 180_000;
+  const staleMs = options.staleMs ?? 120_000;
+  const pollIntervalMs = Math.max(5, options.pollIntervalMs ?? 25);
+  const deadline = Date.now() + timeoutMs;
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  let recoveredStaleLock = false;
+
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        const payload = JSON.stringify({
+          pid: process.pid,
+          token,
+          createdAt: Date.now(),
+          buildKey: options.buildKey ?? null,
+        });
+        fs.writeSync(fd, `${payload}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      let released = false;
+      return {
+        lockPath,
+        pid: process.pid,
+        acquiredAt: Date.now(),
+        recoveredStaleLock,
+        release: () => {
+          if (released) return;
+          released = true;
+          try {
+            const raw = fs.readFileSync(lockPath, 'utf8');
+            if (raw.includes(token)) {
+              fs.unlinkSync(lockPath);
+            }
+          } catch {
+            // Already removed
+          }
+        },
+      };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') {
+        throw err;
+      }
+
+      if (isLockFileStale(lockPath, staleMs)) {
+        try {
+          fs.unlinkSync(lockPath);
+          recoveredStaleLock = true;
+        } catch {
+          // Another contender may have unlinked it simultaneously; retry
+        }
+        continue;
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Timed out after ${timeoutMs}ms waiting for SwiftWasm build lock at ${lockPath}`
+        );
+      }
+      sleepSyncMs(pollIntervalMs);
+    }
+  }
+}
+
+/**
+ * Executes `fn` while holding an atomic cross-process file lock, guaranteeing
+ * lock release in `finally`.
+ */
+export function withBuildLock<T>(
+  lockPath: string,
+  fn: (lock: BuildLockHandle) => T,
+  options: BuildLockOptions = {}
+): T {
+  const handle = acquireBuildLock(lockPath, options);
+  try {
+    return fn(handle);
+  } finally {
+    handle.release();
+  }
 }
 
 function hasValidWasmMagic(filePath: string): boolean {
@@ -1359,6 +1598,63 @@ export function prepareEphemeralSwiftWasmPackage(
  * package under `.build/swiftwasm-cache/<project-hash>/`, and compiles it to
  * a WebAssembly binary with SHA-256 incremental caching.
  */
+export function computeProjectSwiftWasmContentHash(
+  projectDir: string,
+  options: Pick<
+    BuildSwiftWasmOptions,
+    'workspaceRoot' | 'sharedCacheDir' | 'swiftSdk' | 'swiftLanguageMode' | 'compilerFlags'
+  > = {}
+): {
+  contentHash: string;
+  sharedCacheDir: string;
+  sharedCachePath: string;
+  packageSwift: string;
+  compilerFlags: string[];
+  sourceSha256: string;
+} {
+  const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
+  const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, options.sharedCacheDir);
+  const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
+  const scan = scanSwiftUIProject(projectDir);
+  const discoveredTargets = discoverAvailableSdkTargets(workspaceRoot);
+  const appLanguageMode: SwiftLanguageMode =
+    options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
+  const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
+  const packageSwift = generatePackageSwift(
+    discoveredTargets,
+    appLanguageMode,
+    resolvedExternalDependencies
+  );
+  const compilerFlags = [
+    ...DEFAULT_SWIFTWASM_COMPILER_FLAGS,
+    ...(options.compilerFlags ?? []),
+  ];
+  const toolchainHash = computeToolchainHash(
+    workspaceRoot,
+    swiftSdk,
+    scan.appStructName,
+    scan.rootViewName,
+    discoveredTargets,
+    appLanguageMode,
+    resolvedExternalDependencies
+  );
+  const contentHash = computeSwiftWasmContentHash({
+    sourceSha256: scan.sourceSha256,
+    packageSwift,
+    swiftSdk,
+    compilerFlags,
+    toolchainHash,
+  });
+  return {
+    contentHash,
+    sharedCacheDir,
+    sharedCachePath: path.join(sharedCacheDir, `${contentHash}.wasm`),
+    packageSwift,
+    compilerFlags,
+    sourceSha256: scan.sourceSha256,
+  };
+}
+
 export function buildSwiftWasmProject(
   projectDir: string,
   options: BuildSwiftWasmOptions = {}
@@ -1368,6 +1664,9 @@ export function buildSwiftWasmProject(
   const cacheRoot = path.resolve(
     options.cacheRoot ?? path.join(workspaceRoot, '.build/swiftwasm-cache')
   );
+  const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, {
+    sharedCacheDir: options.sharedCacheDir,
+  });
   const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
 
   const scan = scanSwiftUIProject(projectDir);
@@ -1382,6 +1681,15 @@ export function buildSwiftWasmProject(
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
+  const packageSwiftContent = generatePackageSwift(
+    discoveredTargets,
+    appLanguageMode,
+    resolvedExternalDependencies
+  );
+  const compilerFlags = [
+    ...DEFAULT_SWIFTWASM_COMPILER_FLAGS,
+    ...(options.compilerFlags ?? []),
+  ];
 
   const toolchainHash = computeToolchainHash(
     workspaceRoot,
@@ -1392,235 +1700,284 @@ export function buildSwiftWasmProject(
     appLanguageMode,
     resolvedExternalDependencies
   );
-  const buildKey = sha256Hex(`${scan.sourceSha256}:${toolchainHash}`);
+  const contentHash = computeSwiftWasmContentHash({
+    sourceSha256: scan.sourceSha256,
+    packageSwift: packageSwiftContent,
+    swiftSdk,
+    compilerFlags,
+    toolchainHash,
+  });
+  const buildKey = contentHash;
+  const sharedCachePath = path.join(sharedCacheDir, `${contentHash}.wasm`);
 
-  // Fast SHA-256 cache hit check (<100ms)
+  const resolveResourcesForCacheHit = (): Record<string, string> => {
+    if (scan.jsonResources.length === 0) return {};
+    const resourceFiles: Record<string, string> = {};
+    const resourcesDir = path.join(cacheDir, 'resources');
+    let allPresent = true;
+    for (const res of scan.jsonResources) {
+      const cachedRes = path.join(resourcesDir, res.name);
+      if (!fs.existsSync(cachedRes)) {
+        allPresent = false;
+        break;
+      }
+      resourceFiles[res.name] = cachedRes;
+    }
+    return allPresent ? resourceFiles : syncJsonResources(cacheDir, scan);
+  };
+
+  const buildHitResult = (wasmSourcePath: string): SwiftWasmBuildResult => {
+    const resourceFiles = resolveResourcesForCacheHit();
+    let finalWasmPath = wasmSourcePath;
+    if (options.outWasmPath) {
+      const resolvedOut = path.resolve(options.outWasmPath);
+      fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+      fs.copyFileSync(wasmSourcePath, resolvedOut);
+      finalWasmPath = resolvedOut;
+    }
+    const wasmBytesSize = fs.statSync(wasmSourcePath).size;
+    return {
+      projectDir: scan.rootDir,
+      projectHash,
+      cacheDir,
+      wasmPath: finalWasmPath,
+      wasmBytesSize,
+      cacheHit: true,
+      durationMs: performance.now() - started,
+      sourceSha256: scan.sourceSha256,
+      toolchainHash,
+      buildKey,
+      contentHash,
+      sharedCachePath,
+      appStructName: scan.appStructName,
+      rootViewName: scan.rootViewName,
+      scan,
+      resourceFiles,
+      discoveredSdkTargets: discoveredTargetNames,
+      appLanguageMode,
+      resolvedExternalDependencies,
+      packageDiagnostics: resolvedExternalDependencies.diagnostics,
+    };
+  };
+
+  // Fast-path 1: Shared content-hashed disk cache hit (<50ms, lock-free read)
+  if (!options.forceRebuild && hasValidWasmMagic(sharedCachePath)) {
+    return buildHitResult(sharedCachePath);
+  }
+
+  // Fast-path 2: Per-project incremental cache hit (promote to shared cache)
   if (!options.forceRebuild && fs.existsSync(cacheMetaPath) && hasValidWasmMagic(cachedWasmPath)) {
     try {
       const meta = JSON.parse(fs.readFileSync(cacheMetaPath, 'utf8')) as CacheMeta;
       if (meta.buildKey === buildKey) {
-        const resourceFiles: Record<string, string> = {};
-        const resourcesDir = path.join(cacheDir, 'resources');
-        let allResourcesPresent = true;
-        for (const res of scan.jsonResources) {
-          const cachedRes = path.join(resourcesDir, res.name);
-          if (!fs.existsSync(cachedRes)) {
-            allResourcesPresent = false;
-            break;
-          }
-          resourceFiles[res.name] = cachedRes;
+        try {
+          fs.mkdirSync(sharedCacheDir, { recursive: true });
+          const tmpShared = `${sharedCachePath}.tmp.${process.pid}.${Date.now()}`;
+          fs.copyFileSync(cachedWasmPath, tmpShared);
+          fs.renameSync(tmpShared, sharedCachePath);
+        } catch {
+          // Best-effort promotion
         }
-
-        if (allResourcesPresent) {
-          if (options.outWasmPath) {
-            const resolvedOut = path.resolve(options.outWasmPath);
-            fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-            fs.copyFileSync(cachedWasmPath, resolvedOut);
-          }
-          const wasmBytesSize = fs.statSync(cachedWasmPath).size;
-          return {
-            projectDir: scan.rootDir,
-            projectHash,
-            cacheDir,
-            wasmPath: options.outWasmPath ? path.resolve(options.outWasmPath) : cachedWasmPath,
-            wasmBytesSize,
-            cacheHit: true,
-            durationMs: performance.now() - started,
-            sourceSha256: scan.sourceSha256,
-            toolchainHash,
-            buildKey,
-            appStructName: scan.appStructName,
-            rootViewName: scan.rootViewName,
-            scan,
-            resourceFiles,
-            discoveredSdkTargets: discoveredTargetNames,
-            appLanguageMode,
-            resolvedExternalDependencies,
-            packageDiagnostics: resolvedExternalDependencies.diagnostics,
-          };
-        }
+        return buildHitResult(hasValidWasmMagic(sharedCachePath) ? sharedCachePath : cachedWasmPath);
       }
     } catch {
-      // Fall through to full rebuild on corrupt cache metadata
+      // Fall through to locked rebuild on corrupt cache metadata
     }
   }
 
-  // Cache miss: invalidate cached artifact before building so failures never leave stale/corrupt .wasm
-  fs.mkdirSync(cacheDir, { recursive: true });
-  fs.rmSync(cachedWasmPath, { force: true });
-  fs.rmSync(cacheMetaPath, { force: true });
-
-  // 1. Generate ephemeral SwiftPM manifest & dynamically link OpenPeachSwiftUI SDK + optional Apple-framework modules + resolved external deps
-  writeFileIfChanged(
-    path.join(cacheDir, 'Package.swift'),
-    generatePackageSwift(discoveredTargets, appLanguageMode, resolvedExternalDependencies)
-  );
-  syncSdkTargetSymlinks(cacheDir, discoveredTargets);
-
-  // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift
-  syncAppSources(cacheDir, scan);
-  writeFileIfChanged(
-    path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift'),
-    generateWasmBridgeSwift(scan)
-  );
-
-  // 3. Sync bundled JSON resources
-  const resourceFiles = syncJsonResources(cacheDir, scan);
-
-  // 4. Ensure host macro plugin for `#Preview` and optional `SwiftData` (`@Model`) support
-  const macroBin = ensureMacroPluginBinary(workspaceRoot);
-
-  // 5. Compile with SwiftWasm SDK
-  const swiftExec = resolveSwiftExecutable();
-  const buildArgs = [
-    swiftExec,
-    'build',
-    '--package-path',
-    cacheDir,
-    '--swift-sdk',
-    swiftSdk,
-    '-c',
-    'release',
-    '-Xswiftc',
-    '-Osize',
-    '-Xlinker',
-    '--strip-all',
-  ];
-
-  if (macroBin) {
-    const macroModules = new Set<string>(['OpenPeachPreviewMacros']);
-    for (const target of discoveredTargets) {
-      if (target.usesMacroPlugin && target.macroPluginModules) {
-        for (const modName of target.macroPluginModules) {
-          macroModules.add(modName);
-        }
+  // Cache miss: acquire cross-process build lock so parallel builds never contend
+  const lockPath = path.join(sharedCacheDir, '.build.lock');
+  return withBuildLock(
+    lockPath,
+    () => {
+      // Double-checked locking: another process may have populated the shared cache while we waited
+      if (!options.forceRebuild && hasValidWasmMagic(sharedCachePath)) {
+        return buildHitResult(sharedCachePath);
       }
+
+      // Invalidate per-project cached artifact before building so failures never leave stale/corrupt .wasm
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.mkdirSync(sharedCacheDir, { recursive: true });
+      fs.rmSync(cachedWasmPath, { force: true });
+      fs.rmSync(cacheMetaPath, { force: true });
+
+      // 1. Generate ephemeral SwiftPM manifest & dynamically link OpenPeachSwiftUI SDK + optional Apple-framework modules + resolved external deps
+      writeFileIfChanged(path.join(cacheDir, 'Package.swift'), packageSwiftContent);
+      syncSdkTargetSymlinks(cacheDir, discoveredTargets);
+
+      // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift
+      syncAppSources(cacheDir, scan);
+      writeFileIfChanged(
+        path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift'),
+        generateWasmBridgeSwift(scan)
+      );
+
+      // 3. Sync bundled JSON resources
+      const resourceFiles = syncJsonResources(cacheDir, scan);
+
+      // 4. Ensure host macro plugin for `#Preview` and optional `SwiftData` (`@Model`) support
+      const macroBin = ensureMacroPluginBinary(workspaceRoot);
+
+      // 5. Compile with SwiftWasm SDK
+      const swiftExec = resolveSwiftExecutable();
+      const buildArgs = [
+        swiftExec,
+        'build',
+        '--package-path',
+        cacheDir,
+        '--swift-sdk',
+        swiftSdk,
+        ...compilerFlags,
+      ];
+
+      if (macroBin) {
+        const macroModules = new Set<string>(['OpenPeachPreviewMacros']);
+        for (const target of discoveredTargets) {
+          if (target.usesMacroPlugin && target.macroPluginModules) {
+            for (const modName of target.macroPluginModules) {
+              macroModules.add(modName);
+            }
+          }
+        }
+        buildArgs.push(
+          '-Xswiftc',
+          '-load-plugin-executable',
+          '-Xswiftc',
+          `${macroBin}#${Array.from(macroModules).join(',')}`
+        );
+      }
+
+      const commandStr = buildArgs.join(' ');
+      const proc = Bun.spawnSync(buildArgs, {
+        cwd: workspaceRoot,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+
+      const stdout = new TextDecoder().decode(proc.stdout);
+      const stderr = new TextDecoder().decode(proc.stderr);
+
+      if (proc.exitCode !== 0) {
+        fs.rmSync(cachedWasmPath, { force: true });
+        fs.rmSync(cacheMetaPath, { force: true });
+        const combined = [stderr, stdout].filter(Boolean).join('\n');
+        const diagnostics = parseSwiftDiagnostics(combined);
+        const firstErr = diagnostics.find((d) => d.severity === 'error');
+        const summary = firstErr
+          ? `${firstErr.file}:${firstErr.line}:${firstErr.column}: ${firstErr.message}`
+          : (stderr || stdout || 'unknown SwiftWasm compiler failure').trim().split('\n')[0]!;
+
+        throw new SwiftWasmBuildError({
+          message: `SwiftWasm build failed (exit ${proc.exitCode}): ${summary}`,
+          exitCode: proc.exitCode,
+          stdout,
+          stderr,
+          diagnostics,
+          command: commandStr,
+          projectDir: scan.rootDir,
+          cacheDir,
+        });
+      }
+
+      const releaseDir = path.join(cacheDir, '.build/release');
+      const wasmFileName = fs.existsSync(releaseDir)
+        ? fs
+            .readdirSync(releaseDir)
+            .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')))
+        : undefined;
+
+      if (!wasmFileName) {
+        fs.rmSync(cachedWasmPath, { force: true });
+        fs.rmSync(cacheMetaPath, { force: true });
+        throw new SwiftWasmBuildError({
+          message: `SwiftWasm build succeeded but no .wasm output was found in ${releaseDir}`,
+          exitCode: 1,
+          stdout,
+          stderr,
+          diagnostics: [],
+          command: commandStr,
+          projectDir: scan.rootDir,
+          cacheDir,
+        });
+      }
+
+      const builtWasmPath = path.join(releaseDir, wasmFileName);
+      if (!hasValidWasmMagic(builtWasmPath)) {
+        fs.rmSync(cachedWasmPath, { force: true });
+        fs.rmSync(cacheMetaPath, { force: true });
+        throw new SwiftWasmBuildError({
+          message: `Compiled output ${builtWasmPath} does not have a valid WebAssembly header`,
+          exitCode: 1,
+          stdout,
+          stderr,
+          diagnostics: [],
+          command: commandStr,
+          projectDir: scan.rootDir,
+          cacheDir,
+        });
+      }
+
+      // Atomically commit compiled .wasm into BOTH shared content-hashed cache and per-project cache
+      const uniqueSuffix = `${process.pid}.${Date.now()}`;
+      const tmpShared = `${sharedCachePath}.tmp.${uniqueSuffix}`;
+      fs.copyFileSync(builtWasmPath, tmpShared);
+      fs.renameSync(tmpShared, sharedCachePath);
+
+      const tmpWasm = `${cachedWasmPath}.tmp.${uniqueSuffix}`;
+      fs.copyFileSync(sharedCachePath, tmpWasm);
+      fs.renameSync(tmpWasm, cachedWasmPath);
+
+      const wasmBytesSize = fs.statSync(sharedCachePath).size;
+      const meta: CacheMeta = {
+        buildKey,
+        sourceSha256: scan.sourceSha256,
+        toolchainHash,
+        bridgeVersion: BRIDGE_GENERATOR_VERSION,
+        swiftSdk,
+        appStructName: scan.appStructName,
+        rootViewName: scan.rootViewName,
+        wasmBytesSize,
+        builtAt: new Date().toISOString(),
+      };
+      const tmpMeta = `${cacheMetaPath}.tmp.${uniqueSuffix}`;
+      fs.writeFileSync(tmpMeta, JSON.stringify(meta, null, 2));
+      fs.renameSync(tmpMeta, cacheMetaPath);
+
+      let finalWasmPath = sharedCachePath;
+      if (options.outWasmPath) {
+        const resolvedOut = path.resolve(options.outWasmPath);
+        fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+        fs.copyFileSync(sharedCachePath, resolvedOut);
+        finalWasmPath = resolvedOut;
+      }
+
+      return {
+        projectDir: scan.rootDir,
+        projectHash,
+        cacheDir,
+        wasmPath: finalWasmPath,
+        wasmBytesSize,
+        cacheHit: false,
+        durationMs: performance.now() - started,
+        sourceSha256: scan.sourceSha256,
+        toolchainHash,
+        buildKey,
+        contentHash,
+        sharedCachePath,
+        appStructName: scan.appStructName,
+        rootViewName: scan.rootViewName,
+        scan,
+        resourceFiles,
+        discoveredSdkTargets: discoveredTargetNames,
+        appLanguageMode,
+        resolvedExternalDependencies,
+        packageDiagnostics: resolvedExternalDependencies.diagnostics,
+      };
+    },
+    {
+      timeoutMs: options.lockTimeoutMs,
+      staleMs: options.staleLockMs,
+      buildKey: contentHash,
     }
-    buildArgs.push(
-      '-Xswiftc',
-      '-load-plugin-executable',
-      '-Xswiftc',
-      `${macroBin}#${Array.from(macroModules).join(',')}`
-    );
-  }
-
-  const commandStr = buildArgs.join(' ');
-  const proc = Bun.spawnSync(buildArgs, {
-    cwd: workspaceRoot,
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-
-  const stdout = new TextDecoder().decode(proc.stdout);
-  const stderr = new TextDecoder().decode(proc.stderr);
-
-  if (proc.exitCode !== 0) {
-    fs.rmSync(cachedWasmPath, { force: true });
-    fs.rmSync(cacheMetaPath, { force: true });
-    const combined = [stderr, stdout].filter(Boolean).join('\n');
-    const diagnostics = parseSwiftDiagnostics(combined);
-    const firstErr = diagnostics.find((d) => d.severity === 'error');
-    const summary = firstErr
-      ? `${firstErr.file}:${firstErr.line}:${firstErr.column}: ${firstErr.message}`
-      : (stderr || stdout || 'unknown SwiftWasm compiler failure').trim().split('\n')[0]!;
-
-    throw new SwiftWasmBuildError({
-      message: `SwiftWasm build failed (exit ${proc.exitCode}): ${summary}`,
-      exitCode: proc.exitCode,
-      stdout,
-      stderr,
-      diagnostics,
-      command: commandStr,
-      projectDir: scan.rootDir,
-      cacheDir,
-    });
-  }
-
-  const releaseDir = path.join(cacheDir, '.build/release');
-  const wasmFileName = fs.existsSync(releaseDir)
-    ? fs
-        .readdirSync(releaseDir)
-        .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')))
-    : undefined;
-
-  if (!wasmFileName) {
-    fs.rmSync(cachedWasmPath, { force: true });
-    fs.rmSync(cacheMetaPath, { force: true });
-    throw new SwiftWasmBuildError({
-      message: `SwiftWasm build succeeded but no .wasm output was found in ${releaseDir}`,
-      exitCode: 1,
-      stdout,
-      stderr,
-      diagnostics: [],
-      command: commandStr,
-      projectDir: scan.rootDir,
-      cacheDir,
-    });
-  }
-
-  const builtWasmPath = path.join(releaseDir, wasmFileName);
-  if (!hasValidWasmMagic(builtWasmPath)) {
-    fs.rmSync(cachedWasmPath, { force: true });
-    fs.rmSync(cacheMetaPath, { force: true });
-    throw new SwiftWasmBuildError({
-      message: `Compiled output ${builtWasmPath} does not have a valid WebAssembly header`,
-      exitCode: 1,
-      stdout,
-      stderr,
-      diagnostics: [],
-      command: commandStr,
-      projectDir: scan.rootDir,
-      cacheDir,
-    });
-  }
-
-  // Atomically commit compiled .wasm and metadata into cache
-  const tmpWasm = `${cachedWasmPath}.tmp.${process.pid}`;
-  fs.copyFileSync(builtWasmPath, tmpWasm);
-  fs.renameSync(tmpWasm, cachedWasmPath);
-
-  const wasmBytesSize = fs.statSync(cachedWasmPath).size;
-  const meta: CacheMeta = {
-    buildKey,
-    sourceSha256: scan.sourceSha256,
-    toolchainHash,
-    bridgeVersion: BRIDGE_GENERATOR_VERSION,
-    swiftSdk,
-    appStructName: scan.appStructName,
-    rootViewName: scan.rootViewName,
-    wasmBytesSize,
-    builtAt: new Date().toISOString(),
-  };
-  const tmpMeta = `${cacheMetaPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpMeta, JSON.stringify(meta, null, 2));
-  fs.renameSync(tmpMeta, cacheMetaPath);
-
-  let finalWasmPath = cachedWasmPath;
-  if (options.outWasmPath) {
-    const resolvedOut = path.resolve(options.outWasmPath);
-    fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-    fs.copyFileSync(cachedWasmPath, resolvedOut);
-    finalWasmPath = resolvedOut;
-  }
-
-  return {
-    projectDir: scan.rootDir,
-    projectHash,
-    cacheDir,
-    wasmPath: finalWasmPath,
-    wasmBytesSize,
-    cacheHit: false,
-    durationMs: performance.now() - started,
-    sourceSha256: scan.sourceSha256,
-    toolchainHash,
-    buildKey,
-    appStructName: scan.appStructName,
-    rootViewName: scan.rootViewName,
-    scan,
-    resourceFiles,
-    discoveredSdkTargets: discoveredTargetNames,
-    appLanguageMode,
-    resolvedExternalDependencies,
-    packageDiagnostics: resolvedExternalDependencies.diagnostics,
-  };
+  );
 }

@@ -13,6 +13,7 @@ external-apps/
 
 .build/
 .cache/
+.openpeach-cache/
 packages/react-native/native/build/
 packages/web/public/openpeach_landmarks.wasm
 swift/OpenPeachLandmarksWasm/.build/
