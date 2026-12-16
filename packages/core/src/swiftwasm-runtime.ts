@@ -580,7 +580,171 @@ interface OpenFd {
   bytes?: Uint8Array;
   offset: number;
   ino: bigint;
-  hostChannel?: 'db_exec' | 'db_query';
+  hostChannel?: 'db_exec' | 'db_query' | 'media_pick' | 'video_cmd';
+}
+
+export interface SwiftWasmMediaAssetPayload {
+  id?: string;
+  uri?: string;
+  fileName?: string | null;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  base64?: string | null;
+}
+
+export interface SwiftWasmMediaPickRequest {
+  op?: string;
+  matching?: string;
+  maxSelectionCount?: number;
+}
+
+export interface SwiftWasmMediaPickResponse {
+  canceled: boolean;
+  assets: SwiftWasmMediaAssetPayload[];
+}
+
+export interface SwiftWasmVideoCommandRequest {
+  op?: string;
+  url?: string;
+  status?: string;
+  error?: string;
+  isLoaded?: boolean;
+  isPlaying?: boolean;
+  rate?: number;
+  positionMs?: number;
+  durationMs?: number;
+  isMuted?: boolean;
+  volume?: number;
+}
+
+export interface SwiftWasmMediaBridge {
+  pickMedia?: (req: SwiftWasmMediaPickRequest) => SwiftWasmMediaPickResponse;
+  videoCmd?: (req: SwiftWasmVideoCommandRequest) => { ok: boolean } | void;
+}
+
+export interface MockBridgeBusMediaAdapter {
+  getImagePickerAssets(): Array<{
+    uri: string;
+    width: number;
+    height: number;
+    fileName?: string | null;
+    mimeType?: string;
+    base64?: string | null;
+    bytes?: Uint8Array;
+  }> | null;
+  setMediaPlaybackState(
+    kind: 'audio' | 'video',
+    patch: {
+      uri?: string | null;
+      isLoaded?: boolean;
+      isPlaying?: boolean;
+      positionMs?: number;
+      durationMs?: number;
+      volume?: number;
+      isMuted?: boolean;
+      rate?: number;
+    }
+  ): unknown;
+  recordCall?(entry: {
+    module: string;
+    method: string;
+    args?: unknown[];
+    status: 'ok' | 'error';
+    result?: unknown;
+    error?: string;
+  }): unknown;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Adapts a `MockBridgeBus` instance into a `SwiftWasmMediaBridge` so
+ * `PhotosUI` (`openpeach_host.media_pick`) and `AVKit` (`openpeach_host.video_cmd`)
+ * share reactive state with the Simulator Mock Control Panel.
+ */
+export function createMockBusMediaBridge(bus: MockBridgeBusMediaAdapter): SwiftWasmMediaBridge {
+  return {
+    pickMedia(req: SwiftWasmMediaPickRequest): SwiftWasmMediaPickResponse {
+      const rawAssets = bus.getImagePickerAssets();
+      if (!rawAssets || rawAssets.length === 0) {
+        bus.recordCall?.({
+          module: 'PhotosUI',
+          method: 'media_pick',
+          args: [req],
+          status: 'ok',
+          result: { canceled: true, count: 0 },
+        });
+        return { canceled: true, assets: [] };
+      }
+
+      const maxCount =
+        typeof req.maxSelectionCount === 'number' && req.maxSelectionCount > 0
+          ? req.maxSelectionCount
+          : rawAssets.length;
+      const sliced = rawAssets.slice(0, maxCount).map((asset, idx) => {
+        let base64 = asset.base64 ?? null;
+        if (!base64 && asset.bytes && asset.bytes.byteLength > 0) {
+          base64 = bytesToBase64(asset.bytes);
+        } else if (!base64 && asset.uri?.startsWith('data:')) {
+          const commaIdx = asset.uri.indexOf(',');
+          if (commaIdx >= 0) {
+            base64 = asset.uri.slice(commaIdx + 1);
+          }
+        }
+        return {
+          id: asset.fileName ?? `mock-photo-${idx}`,
+          uri: asset.uri,
+          fileName: asset.fileName ?? null,
+          mimeType: asset.mimeType ?? 'image/png',
+          width: asset.width,
+          height: asset.height,
+          base64,
+        };
+      });
+
+      bus.recordCall?.({
+        module: 'PhotosUI',
+        method: 'media_pick',
+        args: [req],
+        status: 'ok',
+        result: { canceled: false, count: sliced.length },
+      });
+      return { canceled: false, assets: sliced };
+    },
+
+    videoCmd(req: SwiftWasmVideoCommandRequest): { ok: boolean } {
+      const isError = req.status === 'failed' || req.op === 'error';
+      bus.setMediaPlaybackState('video', {
+        uri: req.url ?? null,
+        isLoaded: Boolean(req.isLoaded && !isError),
+        isPlaying: Boolean(req.isPlaying && !isError),
+        positionMs: typeof req.positionMs === 'number' ? req.positionMs : 0,
+        durationMs: typeof req.durationMs === 'number' ? req.durationMs : 0,
+        rate: typeof req.rate === 'number' ? req.rate : 0,
+        isMuted: Boolean(req.isMuted),
+        volume: typeof req.volume === 'number' ? req.volume : 1,
+      });
+      bus.recordCall?.({
+        module: 'AVKit',
+        method: `video_cmd:${req.op ?? 'update'}`,
+        args: [req],
+        status: isError ? 'error' : 'ok',
+        result: { status: req.status, isPlaying: req.isPlaying, positionMs: req.positionMs },
+        error: isError ? req.error || 'Invalid media URL' : undefined,
+      });
+      return { ok: !isError };
+    },
+  };
 }
 
 const ERRNO_SUCCESS = 0;
@@ -624,6 +788,8 @@ export interface InstantiateSwiftWasmOptions {
       getMemoryU8: () => Uint8Array
     ): Partial<OpenPeachHostImports>;
   };
+  /** Optional PhotosUI/AVKit media bridge (`media_pick` & `video_cmd`) backed by `MockBridgeBus`. */
+  mediaBridge?: SwiftWasmMediaBridge;
   /** When true (default), invokes `op_app_init()` automatically after WASI `_start` if exported. */
   autoInit?: boolean;
 }
@@ -829,7 +995,19 @@ export async function instantiateSwiftWasmLandmarks(
         return ERRNO_SUCCESS;
       }
 
-      if (norm === '.openpeach_host/db_exec' || norm === '.openpeach_host/db_query') {
+      if (
+        norm === '.openpeach_host/db_exec' ||
+        norm === '.openpeach_host/db_query' ||
+        norm === '.openpeach_host/media_pick' ||
+        norm === '.openpeach_host/video_cmd'
+      ) {
+        const channel = norm.endsWith('db_exec')
+          ? 'db_exec'
+          : norm.endsWith('db_query')
+            ? 'db_query'
+            : norm.endsWith('media_pick')
+              ? 'media_pick'
+              : 'video_cmd';
         const fd = nextFd++;
         fds.set(fd, {
           kind: 'file',
@@ -837,7 +1015,7 @@ export async function instantiateSwiftWasmLandmarks(
           bytes: new Uint8Array(0),
           offset: 0,
           ino: nextIno++,
-          hostChannel: norm.endsWith('db_exec') ? 'db_exec' : 'db_query',
+          hostChannel: channel,
         });
         getView().setUint32(openedFdPtr, fd, true);
         return ERRNO_SUCCESS;
@@ -991,27 +1169,55 @@ export async function instantiateSwiftWasmLandmarks(
           combined.set(chunk, pos);
           pos += chunk.length;
         }
-        const host = options.swiftDataHost;
-        if (host && typeof host.exec === 'function' && typeof host.query === 'function') {
+        if (entry.hostChannel === 'media_pick' || entry.hostChannel === 'video_cmd') {
           try {
             const reqObj = JSON.parse(decoder.decode(combined));
-            const respObj =
-              entry.hostChannel === 'db_query' ? host.query(reqObj) : host.exec(reqObj);
-            entry.bytes = encoder.encode(JSON.stringify(respObj));
+            if (entry.hostChannel === 'media_pick') {
+              const respObj = options.mediaBridge?.pickMedia
+                ? options.mediaBridge.pickMedia(reqObj)
+                : { canceled: true, assets: [] };
+              entry.bytes = encoder.encode(JSON.stringify(respObj));
+            } else {
+              const respObj = options.mediaBridge?.videoCmd
+                ? (options.mediaBridge.videoCmd(reqObj) ?? { ok: true })
+                : { ok: true };
+              entry.bytes = encoder.encode(JSON.stringify(respObj));
+            }
             entry.offset = 0;
           } catch (err) {
             entry.bytes = encoder.encode(
               JSON.stringify({
+                canceled: true,
+                assets: [],
                 ok: false,
-                code: 'MALFORMED_JSON',
                 error: err instanceof Error ? err.message : String(err),
               })
             );
             entry.offset = 0;
           }
         } else {
-          entry.bytes = new Uint8Array(0);
-          entry.offset = 0;
+          const host = options.swiftDataHost;
+          if (host && typeof host.exec === 'function' && typeof host.query === 'function') {
+            try {
+              const reqObj = JSON.parse(decoder.decode(combined));
+              const respObj =
+                entry.hostChannel === 'db_query' ? host.query(reqObj) : host.exec(reqObj);
+              entry.bytes = encoder.encode(JSON.stringify(respObj));
+              entry.offset = 0;
+            } catch (err) {
+              entry.bytes = encoder.encode(
+                JSON.stringify({
+                  ok: false,
+                  code: 'MALFORMED_JSON',
+                  error: err instanceof Error ? err.message : String(err),
+                })
+              );
+              entry.offset = 0;
+            }
+          } else {
+            entry.bytes = new Uint8Array(0);
+            entry.offset = 0;
+          }
         }
         dv.setUint32(nwrittenPtr, total, true);
         return ERRNO_SUCCESS;

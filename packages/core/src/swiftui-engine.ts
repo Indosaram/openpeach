@@ -779,12 +779,22 @@ function lowerSwiftUIImage(
     };
   }
 
+  const inlineBase64 = typeof node.meta?.imageBase64 === 'string' && node.meta.imageBase64.length > 0
+    ? node.meta.imageBase64
+    : undefined;
+  const inlineBytes = inlineBase64
+    ? typeof Buffer !== 'undefined'
+      ? new Uint8Array(Buffer.from(inlineBase64, 'base64'))
+      : Uint8Array.from(atob(inlineBase64), (c) => c.charCodeAt(0))
+    : undefined;
   const resolved = node.imageName ? options.resolveImage?.(node.imageName) : null;
   const isResizable = Boolean(node.meta?.resizable);
   const clipShape = node.meta?.clipShape as string | undefined;
 
-  const intrinsicW = resolved?.intrinsicWidth ?? node.style?.width ?? containerWidth;
-  const intrinsicH = resolved?.intrinsicHeight ?? node.style?.height ?? 200;
+  const metaIntrinsicW = typeof node.meta?.intrinsicWidth === 'number' ? node.meta.intrinsicWidth : undefined;
+  const metaIntrinsicH = typeof node.meta?.intrinsicHeight === 'number' ? node.meta.intrinsicHeight : undefined;
+  const intrinsicW = resolved?.intrinsicWidth ?? metaIntrinsicW ?? node.style?.width ?? containerWidth;
+  const intrinsicH = resolved?.intrinsicHeight ?? metaIntrinsicH ?? node.style?.height ?? 200;
 
   const imgW = isResizable ? (node.style?.width ?? containerWidth) : (node.style?.width ?? intrinsicW);
   const imgH = isResizable ? (node.style?.height ?? intrinsicH) : (node.style?.height ?? intrinsicH);
@@ -897,9 +907,10 @@ function lowerSwiftUIImage(
 
   return {
     type: 'Image',
+    testID: inlineBase64 ? 'swiftui-uiimage' : undefined,
     imagePath: resolved?.imagePath,
-    imageBytes: resolved?.imageBytes,
-    imageBase64: resolved?.imageBase64,
+    imageBytes: resolved?.imageBytes ?? inlineBytes,
+    imageBase64: resolved?.imageBase64 ?? inlineBase64,
     contentMode: isResizable ? 'cover' : 'contain',
     style: {
       width: imgW,
@@ -908,6 +919,262 @@ function lowerSwiftUIImage(
       translateX: offsetX,
       translateY: offsetY,
     },
+  };
+}
+
+function formatMediaTimestamp(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * Lowers a SwiftUI `PhotosPicker` node into an interactive iOS-styled button.
+ */
+function lowerSwiftUIPhotosPicker(
+  node: SwiftUISceneNode,
+  containerWidth: number,
+  translateX: number,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const labelText = node.text ?? 'Select Photo';
+  const actionId = typeof node.meta?.actionId === 'string' ? node.meta.actionId : undefined;
+  const width = typeof node.style?.width === 'number' ? node.style.width : Math.min(containerWidth, 240);
+  const height = typeof node.style?.height === 'number' ? node.style.height : 40;
+
+  return {
+    type: 'View',
+    testID: 'swiftui-photos-picker',
+    accessibilityRole: 'button',
+    accessibilityLabel: labelText,
+    action: {
+      type: 'button',
+      label: labelText,
+      ...(actionId ? { id: actionId } : {}),
+    },
+    style: {
+      width,
+      height,
+      backgroundColor: rt.tokens.systemBlue,
+      borderRadius: node.style?.borderRadius ?? 10,
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      alignItems: 'center',
+      justifyContent: 'center',
+      translateX,
+    },
+    children: [
+      {
+        type: 'Text',
+        testID: 'swiftui-photos-picker-label',
+        text: labelText,
+        style: {
+          color: '#FFFFFF',
+          fontSize: scaleFontSize(15, rt.theme.dynamicTypeScale),
+          fontWeight: '600',
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Lowers a SwiftUI `AVKit.VideoPlayer` node into a SceneTree media container
+ * with Skia-rendered playback chrome (play/pause button, scrubber bar, timestamp)
+ * or an error-state placeholder chrome when the URL is invalid/empty.
+ */
+function lowerSwiftUIVideoPlayer(
+  node: SwiftUISceneNode,
+  containerWidth: number,
+  translateX: number,
+  rt: ResolvedLowerTheme
+): SceneNodeInput {
+  const width = typeof node.style?.width === 'number' ? node.style.width : containerWidth;
+  const height = typeof node.style?.height === 'number' ? node.style.height : 200;
+  const status = typeof node.meta?.status === 'string' ? node.meta.status : 'empty';
+  const videoUrl = typeof node.meta?.url === 'string' ? node.meta.url : (node.text ?? '');
+  const isPlaying = Boolean(node.meta?.isPlaying);
+  const currentTime = typeof node.meta?.currentTime === 'number' && Number.isFinite(node.meta.currentTime)
+    ? Math.max(0, node.meta.currentTime)
+    : 0;
+  const duration = typeof node.meta?.duration === 'number' && Number.isFinite(node.meta.duration)
+    ? Math.max(0, node.meta.duration)
+    : 0;
+  const isMuted = Boolean(node.meta?.isMuted);
+  const errorMessage = typeof node.meta?.errorMessage === 'string' ? node.meta.errorMessage : undefined;
+  const toggleActionId = typeof node.meta?.toggleActionId === 'string' ? node.meta.toggleActionId : undefined;
+
+  if (status === 'failed' || status === 'empty') {
+    const errText = errorMessage && errorMessage.length > 0 ? errorMessage : 'No video source available';
+    return {
+      type: 'View',
+      testID: 'swiftui-video-player',
+      accessibilityLabel: `VideoPlayer error: ${errText}`,
+      style: {
+        width,
+        height,
+        backgroundColor: '#1C1C1E',
+        borderRadius: node.style?.borderRadius ?? 12,
+        borderColor: '#FF453A',
+        borderWidth: 1,
+        padding: 16,
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexDirection: 'column',
+        gap: 6,
+        translateX,
+      },
+      children: [
+        {
+          type: 'Text',
+          testID: 'swiftui-video-error-title',
+          text: 'Unable to Load Video',
+          style: {
+            color: '#FF453A',
+            fontSize: scaleFontSize(15, rt.theme.dynamicTypeScale),
+            fontWeight: '700',
+          },
+        },
+        {
+          type: 'Text',
+          testID: 'swiftui-video-error-detail',
+          text: errText,
+          style: {
+            color: '#AEAEB2',
+            fontSize: scaleFontSize(12, rt.theme.dynamicTypeScale),
+            fontWeight: '400',
+          },
+        },
+      ],
+    };
+  }
+
+  const progress = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
+  const chromeHeight = 44;
+  const stageHeight = Math.max(40, height - chromeHeight);
+  const scrubberTrackWidth = Math.max(60, width - 160);
+  const scrubberFillWidth = Math.max(4, Math.round(scrubberTrackWidth * progress));
+  const timestampLabel = `${formatMediaTimestamp(currentTime)} / ${formatMediaTimestamp(duration)}`;
+
+  return {
+    type: 'View',
+    testID: 'swiftui-video-player',
+    accessibilityLabel: `VideoPlayer ${isPlaying ? 'playing' : 'paused'} ${timestampLabel}`,
+    style: {
+      width,
+      height,
+      backgroundColor: '#0B0D12',
+      borderRadius: node.style?.borderRadius ?? 12,
+      overflow: 'hidden',
+      flexDirection: 'column',
+      justifyContent: 'space-between',
+      translateX,
+    },
+    children: [
+      {
+        type: 'View',
+        testID: 'swiftui-video-stage',
+        style: {
+          width,
+          height: stageHeight,
+          backgroundColor: '#121620',
+          alignItems: 'center',
+          justifyContent: 'center',
+        },
+        children: [
+          {
+            type: 'Text',
+            testID: 'swiftui-video-status-badge',
+            text: isPlaying ? 'PLAYING' : 'PAUSED',
+            style: {
+              color: isPlaying ? '#30D158' : '#EBEBF5',
+              fontSize: scaleFontSize(13, rt.theme.dynamicTypeScale),
+              fontWeight: '600',
+            },
+          },
+        ],
+      },
+      {
+        type: 'View',
+        testID: 'swiftui-video-chrome',
+        style: {
+          width,
+          height: chromeHeight,
+          backgroundColor: '#1C1C1E',
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingHorizontal: 12,
+          gap: 10,
+        },
+        children: [
+          {
+            type: 'View',
+            testID: 'swiftui-video-play-pause',
+            accessibilityRole: 'button',
+            accessibilityLabel: isPlaying ? 'Pause' : 'Play',
+            action: {
+              type: 'button',
+              label: isPlaying ? 'Pause' : 'Play',
+              ...(toggleActionId ? { id: toggleActionId } : {}),
+            },
+            style: {
+              width: 28,
+              height: 28,
+              borderRadius: 14,
+              backgroundColor: rt.tokens.systemBlue,
+              alignItems: 'center',
+              justifyContent: 'center',
+            },
+            children: [
+              {
+                type: 'Text',
+                testID: 'swiftui-video-play-pause-icon',
+                text: isPlaying ? '||' : '>',
+                style: {
+                  color: '#FFFFFF',
+                  fontSize: 12,
+                  fontWeight: '700',
+                },
+              },
+            ],
+          },
+          {
+            type: 'View',
+            testID: 'swiftui-video-scrubber',
+            style: {
+              width: scrubberTrackWidth,
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: '#3A3A3C',
+              overflow: 'hidden',
+            },
+            children: [
+              {
+                type: 'View',
+                testID: 'swiftui-video-scrubber-fill',
+                style: {
+                  width: scrubberFillWidth,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: '#0A84FF',
+                },
+              },
+            ],
+          },
+          {
+            type: 'Text',
+            testID: 'swiftui-video-timestamp',
+            text: timestampLabel,
+            style: {
+              color: '#EBEBF5',
+              fontSize: 11,
+              fontWeight: '500',
+            },
+          },
+        ],
+      },
+    ],
   };
 }
 
@@ -2509,6 +2776,14 @@ function lowerGenericSwiftUINode(
 
     case 'Chart':
       result = lowerSwiftUIChart(node, containerWidth, translateX, rt);
+      break;
+
+    case 'PhotosPicker':
+      result = lowerSwiftUIPhotosPicker(node, containerWidth, translateX, rt);
+      break;
+
+    case 'VideoPlayer':
+      result = lowerSwiftUIVideoPlayer(node, containerWidth, translateX, rt);
       break;
 
     case 'Color': {

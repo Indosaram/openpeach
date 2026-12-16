@@ -380,6 +380,7 @@ export {
   loadSwiftWasmWithCache,
   instantiateSwiftWasmLandmarks,
   instantiateSwiftWasmApp,
+  createMockBusMediaBridge,
 } from './swiftwasm-runtime.ts';
 export type {
   OpenPeachHostImports,
@@ -395,6 +396,12 @@ export type {
   SwiftWasmEventResult,
   SwiftWasmAppHandle,
   SwiftWasmLandmarksHandle,
+  SwiftWasmMediaBridge,
+  SwiftWasmMediaPickRequest,
+  SwiftWasmMediaPickResponse,
+  SwiftWasmMediaAssetPayload,
+  SwiftWasmVideoCommandRequest,
+  MockBridgeBusMediaAdapter,
 } from './swiftwasm-runtime.ts';
 
 export {

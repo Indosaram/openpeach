@@ -4120,9 +4120,110 @@ export function mountMockControlPanel(
   return controller;
 }
 
+export interface BrowserVideoOverlaySyncResult {
+  mountedCount: number;
+  headless: boolean;
+  urls: string[];
+}
+
+/**
+ * Optional browser `<video>` surface hookup for SwiftUI `VideoPlayer` nodes.
+ * Headless-safe: cleanly returns a no-op result when `document` is absent (Bun / headless tests).
+ */
+export function syncVideoSurfaceOverlays(
+  sceneRoot: {
+    type?: string;
+    testID?: string;
+    style?: { width?: number; height?: number; translateX?: number; translateY?: number };
+    meta?: Record<string, unknown>;
+    children?: unknown[];
+  } | null,
+  containerEl?: HTMLElement | null
+): BrowserVideoOverlaySyncResult {
+  if (typeof document === 'undefined' || !containerEl || !sceneRoot) {
+    return { mountedCount: 0, headless: typeof document === 'undefined', urls: [] };
+  }
+
+  const videoNodes: Array<{
+    url: string;
+    isPlaying: boolean;
+    currentTime: number;
+    isMuted: boolean;
+    width: number;
+    height: number;
+  }> = [];
+
+  const visit = (node: any) => {
+    if (!node || typeof node !== 'object') return;
+    if (
+      node.testID === 'swiftui-video-player' &&
+      node.meta?.status === 'ready' &&
+      typeof node.meta?.videoUrl === 'string' &&
+      node.meta.videoUrl.length > 0
+    ) {
+      videoNodes.push({
+        url: node.meta.videoUrl,
+        isPlaying: Boolean(node.meta.isPlaying),
+        currentTime: typeof node.meta.currentTime === 'number' ? node.meta.currentTime : 0,
+        isMuted: Boolean(node.meta.isMuted),
+        width: typeof node.style?.width === 'number' ? node.style.width : 320,
+        height: typeof node.style?.height === 'number' ? node.style.height : 180,
+      });
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) visit(child);
+    }
+  };
+  visit(sceneRoot);
+
+  const existing = Array.from(containerEl.querySelectorAll<HTMLVideoElement>('video[data-openpeach-video]'));
+  for (let i = videoNodes.length; i < existing.length; i++) {
+    existing[i]?.remove();
+  }
+
+  const urls: string[] = [];
+  for (let i = 0; i < videoNodes.length; i++) {
+    const spec = videoNodes[i]!;
+    urls.push(spec.url);
+    let el = existing[i];
+    if (!el) {
+      el = document.createElement('video');
+      el.dataset.openpeachVideo = String(i);
+      el.playsInline = true;
+      el.controls = false;
+      el.style.position = 'absolute';
+      el.style.pointerEvents = 'none';
+      el.style.borderRadius = '12px';
+      el.style.objectFit = 'contain';
+      containerEl.appendChild(el);
+    }
+    if (el.src !== spec.url) {
+      el.src = spec.url;
+    }
+    el.muted = spec.isMuted;
+    el.style.width = `${spec.width}px`;
+    el.style.height = `${Math.max(0, spec.height - 44)}px`;
+    if (Math.abs((el.currentTime || 0) - spec.currentTime) > 0.5) {
+      try {
+        el.currentTime = spec.currentTime;
+      } catch {
+        // Ignore seek errors before browser metadata load
+      }
+    }
+    if (spec.isPlaying && el.paused) {
+      el.play?.().catch(() => {});
+    } else if (!spec.isPlaying && !el.paused) {
+      el.pause?.();
+    }
+  }
+
+  return { mountedCount: videoNodes.length, headless: false, urls };
+}
+
 // Expose globally for `packages/web/public/index.html`
 if (typeof window !== 'undefined') {
   (window as any).OpenPeachBrowserRuntime = {
+    syncVideoSurfaceOverlays,
     FocusManager,
     GestureRecognizer,
     DEFAULT_DEVICE_PRESET_ID,

@@ -1766,20 +1766,81 @@ public struct Text: View, OpenPeachSceneEmit {
     }
 }
 
+public final class UIImage: @unchecked Sendable {
+    public let data: Data
+    public let size: CGSize
+    public let mimeType: String
+
+    public init?(data: Data) {
+        guard !data.isEmpty else { return nil }
+        self.data = data
+        self.mimeType = UIImage.detectMimeType(data)
+        self.size = UIImage.detectDimensions(data)
+    }
+
+    public func pngData() -> Data? {
+        return data
+    }
+
+    public var base64DataURI: String {
+        return "data:\(mimeType);base64,\(data.base64EncodedString())"
+    }
+
+    private static func detectMimeType(_ data: Data) -> String {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.count >= 8,
+           bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 {
+            return "image/png"
+        }
+        if bytes.count >= 3, bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
+            return "image/jpeg"
+        }
+        if bytes.count >= 12,
+           bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+           bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 {
+            return "image/webp"
+        }
+        return "image/png"
+    }
+
+    private static func detectDimensions(_ data: Data) -> CGSize {
+        let bytes = [UInt8](data.prefix(24))
+        // PNG IHDR width (bytes 16..19) & height (bytes 20..23) big-endian
+        if bytes.count >= 24,
+           bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 {
+            let w = (Int(bytes[16]) << 24) | (Int(bytes[17]) << 16) | (Int(bytes[18]) << 8) | Int(bytes[19])
+            let h = (Int(bytes[20]) << 24) | (Int(bytes[21]) << 16) | (Int(bytes[22]) << 8) | Int(bytes[23])
+            if w > 0 && h > 0 {
+                return CGSize(width: Double(w), height: Double(h))
+            }
+        }
+        return CGSize(width: 120, height: 120)
+    }
+}
+
 public struct Image: View, OpenPeachSceneEmit {
     public typealias Body = Never
     public let name: String?
     public let systemName: String?
+    public let uiImage: UIImage?
     public var isResizable: Bool = false
 
     public init(_ name: String) {
         self.name = name
         self.systemName = nil
+        self.uiImage = nil
     }
 
     public init(systemName: String) {
         self.name = nil
         self.systemName = systemName
+        self.uiImage = nil
+    }
+
+    public init(uiImage: UIImage) {
+        self.name = nil
+        self.systemName = nil
+        self.uiImage = uiImage
     }
 
     public func resizable() -> Image {
@@ -1791,11 +1852,18 @@ public struct Image: View, OpenPeachSceneEmit {
     public var body: Never { fatalError() }
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
-        OpenPeachSceneNode(
+        var meta: [String: Any] = isResizable ? ["resizable": true] : [:]
+        if let uiImage {
+            meta["imageBase64"] = uiImage.data.base64EncodedString()
+            meta["mimeType"] = uiImage.mimeType
+            meta["intrinsicWidth"] = Double(uiImage.size.width)
+            meta["intrinsicHeight"] = Double(uiImage.size.height)
+        }
+        return OpenPeachSceneNode(
             type: "Image",
             imageName: name,
             systemImage: systemName,
-            meta: isResizable ? ["resizable": true] : [:]
+            meta: meta
         )
     }
 }
