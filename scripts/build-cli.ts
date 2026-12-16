@@ -54,6 +54,10 @@ const browserBuild = await Bun.build({
   target: 'browser',
   format: 'iife',
   minify: true,
+  define: {
+    'import.meta.url': '""',
+    'import.meta.dir': '"."',
+  },
   plugins: [
     {
       name: 'browser-ffi-alias',
