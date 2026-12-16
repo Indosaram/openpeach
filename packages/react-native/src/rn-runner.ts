@@ -454,7 +454,11 @@ export async function runReactNativeApp(
     );
   }
   const root = renderRoot(React.createElement(AppExport));
-  const sceneTree = root.getSceneTree();
+  let sceneTree = root.getSceneTree();
+  for (let attempt = 0; attempt < 20 && (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string'); attempt++) {
+    await Bun.sleep(10);
+    sceneTree = root.getSceneTree();
+  }
   if (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string') {
     root.unmount();
     throw new Error(

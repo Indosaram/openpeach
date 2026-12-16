@@ -404,9 +404,9 @@ function resolveExpoImageSource(
 }
 
 function mapContentFit(contentFit?: ExpoImageContentFit): 'cover' | 'contain' | 'fill' {
-  if (contentFit === 'contain' || contentFit === 'scale-down') return 'contain';
+  if (contentFit === 'cover') return 'cover';
   if (contentFit === 'fill') return 'fill';
-  return 'cover';
+  return 'contain';
 }
 
 export function ExpoImageComponent(props: ExpoImageProps = {}): SceneNode {

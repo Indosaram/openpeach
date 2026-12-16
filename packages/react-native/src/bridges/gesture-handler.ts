@@ -1262,12 +1262,79 @@ export function GestureDetector({ gesture, children }: GestureDetectorProps): Re
   return React.createElement('View', { gesture: runnerRef.current }, children);
 }
 
+export function useTapGesture(config?: Record<string, any>): GestureDescriptor {
+  const g = Gesture.Tap();
+  if (config?.numberOfTaps != null) g.numberOfTaps(config.numberOfTaps);
+  if (typeof config?.onStart === 'function') g.onStart(config.onStart);
+  if (typeof config?.onEnd === 'function') g.onEnd(config.onEnd);
+  return g;
+}
+
+export function usePanGesture(config?: Record<string, any>): GestureDescriptor {
+  const g = Gesture.Pan();
+  if (typeof config?.onBegin === 'function') g.onBegin(config.onBegin);
+  if (typeof config?.onStart === 'function') g.onStart(config.onStart);
+  if (typeof config?.onUpdate === 'function') g.onUpdate(config.onUpdate);
+  if (typeof config?.onChange === 'function') g.onChange(config.onChange);
+  if (typeof config?.onEnd === 'function') g.onEnd(config.onEnd);
+  if (typeof config?.onFinalize === 'function') g.onFinalize(config.onFinalize);
+  return g;
+}
+
+export function usePinchGesture(config?: Record<string, any>): GestureDescriptor {
+  const g = Gesture.Pinch();
+  if (typeof config?.onUpdate === 'function') g.onUpdate(config.onUpdate);
+  if (typeof config?.onEnd === 'function') g.onEnd(config.onEnd);
+  return g;
+}
+
+export function useRotationGesture(config?: Record<string, any>): GestureDescriptor {
+  const g = Gesture.Rotation();
+  if (typeof config?.onUpdate === 'function') g.onUpdate(config.onUpdate);
+  if (typeof config?.onEnd === 'function') g.onEnd(config.onEnd);
+  return g;
+}
+
+export function useLongPressGesture(config?: Record<string, any>): GestureDescriptor {
+  const g = Gesture.LongPress();
+  if (typeof config?.onStart === 'function') g.onStart(config.onStart);
+  if (typeof config?.onEnd === 'function') g.onEnd(config.onEnd);
+  return g;
+}
+
+export function useFlingGesture(config?: Record<string, any>): GestureDescriptor {
+  const g = Gesture.Fling();
+  if (typeof config?.onEnd === 'function') g.onEnd(config.onEnd);
+  return g;
+}
+
+export function useSimultaneousGestures(...gestures: GestureDescriptor[]): GestureDescriptor {
+  return Gesture.Simultaneous(...gestures);
+}
+
+export function useExclusiveGestures(...gestures: GestureDescriptor[]): GestureDescriptor {
+  return Gesture.Exclusive(...gestures);
+}
+
+export function useRaceGestures(...gestures: GestureDescriptor[]): GestureDescriptor {
+  return Gesture.Race(...gestures);
+}
+
 export default {
   Directions,
   State,
   Gesture,
   GestureHandlerRootView,
   GestureDetector,
+  useTapGesture,
+  usePanGesture,
+  usePinchGesture,
+  useRotationGesture,
+  useLongPressGesture,
+  useFlingGesture,
+  useSimultaneousGestures,
+  useExclusiveGestures,
+  useRaceGestures,
   createGestureRunner,
   dispatchGesturePointerEvent,
 };
