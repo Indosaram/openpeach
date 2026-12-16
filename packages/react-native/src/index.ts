@@ -100,6 +100,11 @@ export interface SceneNode {
   onPress?: () => void;
   onPressIn?: () => void;
   onPressOut?: () => void;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   onChangeText?: (text: string) => void;
   onScroll?: (offset: number) => void;
   style: SceneStyle;
@@ -187,6 +192,11 @@ export interface ViewProps {
   testID?: string;
   accessibilityRole?: string;
   accessibilityLabel?: string;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   style?: StyleProp<SceneStyle>;
   children?: SceneChild;
 }
@@ -203,6 +213,11 @@ export function View(props: ViewProps = {}, ...children: SceneChild[]): SceneNod
     testID: props.testID,
     accessibilityRole: props.accessibilityRole,
     accessibilityLabel: props.accessibilityLabel,
+    onLongPress: props.onLongPress,
+    onPanStart: props.onPanStart,
+    onPanMove: props.onPanMove,
+    onPanEnd: props.onPanEnd,
+    onSwipe: props.onSwipe,
     style: {
       flexDirection: 'column',
       ...resolveStyle(props.style),
@@ -287,6 +302,11 @@ export interface TouchableOpacityProps {
   disabled?: boolean;
   accessibilityLabel?: string;
   onPress?: () => void;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   style?: StyleProp<SceneStyle>;
   children?: SceneChild;
 }
@@ -319,6 +339,11 @@ export function TouchableOpacity(
     accessibilityLabel: props.accessibilityLabel,
     disabled: props.disabled,
     onPress: props.disabled ? undefined : props.onPress,
+    onLongPress: props.disabled ? undefined : props.onLongPress,
+    onPanStart: props.disabled ? undefined : props.onPanStart,
+    onPanMove: props.disabled ? undefined : props.onPanMove,
+    onPanEnd: props.disabled ? undefined : props.onPanEnd,
+    onSwipe: props.disabled ? undefined : props.onSwipe,
     style: {
       ...baseStyle,
       opacity: computedOpacity,
@@ -340,6 +365,11 @@ export interface PressableProps {
   onPress?: () => void;
   onPressIn?: () => void;
   onPressOut?: () => void;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   style?: StyleProp<SceneStyle> | ((state: PressableState) => StyleProp<SceneStyle>);
   children?: SceneChild | ((state: PressableState) => SceneChild);
 }
@@ -374,6 +404,11 @@ export function Pressable(
     onPress: props.disabled ? undefined : props.onPress,
     onPressIn: props.disabled ? undefined : props.onPressIn,
     onPressOut: props.disabled ? undefined : props.onPressOut,
+    onLongPress: props.disabled ? undefined : props.onLongPress,
+    onPanStart: props.disabled ? undefined : props.onPanStart,
+    onPanMove: props.disabled ? undefined : props.onPanMove,
+    onPanEnd: props.disabled ? undefined : props.onPanEnd,
+    onSwipe: props.disabled ? undefined : props.onSwipe,
     style: resolvedStyle,
     children: allChildren,
   };
@@ -1432,6 +1467,100 @@ export const Alert = {
   },
 };
 
+// ============================================================================
+// PanResponder (React Native Gesture Bridge)
+// ============================================================================
+
+export interface PanResponderGestureState {
+  dx: number;
+  dy: number;
+  vx: number;
+  vy: number;
+  moveX: number;
+  moveY: number;
+  x0: number;
+  y0: number;
+  numberActiveTouches: number;
+}
+
+export interface PanResponderCallbacks {
+  onStartShouldSetPanResponder?: (evt: unknown, gestureState: PanResponderGestureState) => boolean;
+  onMoveShouldSetPanResponder?: (evt: unknown, gestureState: PanResponderGestureState) => boolean;
+  onPanResponderGrant?: (evt: unknown, gestureState: PanResponderGestureState) => void;
+  onPanResponderMove?: (evt: unknown, gestureState: PanResponderGestureState) => void;
+  onPanResponderRelease?: (evt: unknown, gestureState: PanResponderGestureState) => void;
+  onPanResponderTerminate?: (evt: unknown, gestureState: PanResponderGestureState) => void;
+}
+
+export interface PanResponderHandlers {
+  onPanStart: (evt: any) => void;
+  onPanMove: (evt: any) => void;
+  onPanEnd: (evt: any) => void;
+}
+
+export interface PanResponderInstance {
+  panHandlers: PanResponderHandlers;
+}
+
+function toPanResponderGestureState(evt: any, activeTouches: number): PanResponderGestureState {
+  return {
+    dx: Number(evt?.deltaX ?? evt?.dx ?? 0),
+    dy: Number(evt?.deltaY ?? evt?.dy ?? 0),
+    vx: Number(evt?.velocityX ?? 0) / 1000,
+    vy: Number(evt?.velocityY ?? 0) / 1000,
+    moveX: Number(evt?.x ?? 0),
+    moveY: Number(evt?.y ?? 0),
+    x0: Number(evt?.startX ?? evt?.x ?? 0),
+    y0: Number(evt?.startY ?? evt?.y ?? 0),
+    numberActiveTouches: activeTouches,
+  };
+}
+
+export const PanResponder = {
+  create(config: PanResponderCallbacks = {}): PanResponderInstance {
+    let granted = false;
+
+    return {
+      panHandlers: {
+        onPanStart(evt: any) {
+          const gs = toPanResponderGestureState(evt, 1);
+          const shouldStart = config.onStartShouldSetPanResponder
+            ? config.onStartShouldSetPanResponder(evt, gs)
+            : config.onMoveShouldSetPanResponder
+              ? config.onMoveShouldSetPanResponder(evt, gs)
+              : true;
+          granted = Boolean(shouldStart);
+          if (granted) {
+            config.onPanResponderGrant?.(evt, gs);
+          }
+        },
+        onPanMove(evt: any) {
+          const gs = toPanResponderGestureState(evt, 1);
+          if (!granted) {
+            if (config.onMoveShouldSetPanResponder?.(evt, gs)) {
+              granted = true;
+              config.onPanResponderGrant?.(evt, gs);
+            } else {
+              return;
+            }
+          }
+          config.onPanResponderMove?.(evt, gs);
+        },
+        onPanEnd(evt: any) {
+          if (!granted) return;
+          const gs = toPanResponderGestureState(evt, 0);
+          granted = false;
+          if (evt?.state === 'cancelled') {
+            config.onPanResponderTerminate?.(evt, gs);
+          } else {
+            config.onPanResponderRelease?.(evt, gs);
+          }
+        },
+      },
+    };
+  },
+};
+
 export default {
   Component,
   PureComponent,
@@ -1457,6 +1586,7 @@ export default {
   FlatList,
   Modal,
   Alert,
+  PanResponder,
   Platform,
   StyleSheet,
   Animated,

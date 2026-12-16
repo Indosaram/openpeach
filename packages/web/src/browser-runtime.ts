@@ -14,16 +14,32 @@
 import {
   buildAccessibilityTree,
   computeLayout,
+  hitTest,
   type SceneNode,
 } from '../../core/src/scene.ts';
-import { FocusManager } from '../../core/src/focus-manager.ts';
+import { FocusManager, findNodeByFocusKey, findNodeKeyInTree, isFocusableNode } from '../../core/src/focus-manager.ts';
+import { GestureRecognizer } from '../../core/src/gestures.ts';
 import {
   applyRubberBandDrag,
+  computeVirtualWindow,
   stepScrollMomentum,
   type ScrollMomentumState,
   type ScrollPhysicsConfig,
 } from '../../core/src/scroll-physics.ts';
-import { buildIOSStatusBar, SF_SYMBOLS } from '../../core/src/ios-chrome.ts';
+import {
+  buildIOSAlertDialog,
+  buildIOSSheetCard,
+  buildIOSStatusBar,
+  buildIOSTabBar,
+  IOS_TAB_BAR_HEIGHT,
+  SF_SYMBOLS,
+} from '../../core/src/ios-chrome.ts';
+import {
+  NavigationStackController,
+  TabViewController,
+  type NavigationRoute,
+  type TabDefinition,
+} from '../../core/src/overlay-stack.ts';
 import {
   lowerSwiftUIScene,
   type SwiftUIScenePayload,
@@ -45,7 +61,7 @@ export interface LandmarkRecord {
 }
 
 export interface BrowserRenderResult {
-  target: 'landmarks-wasm' | 'stickersmash-rn';
+  target: 'landmarks-wasm' | 'stickersmash-rn' | 'c1-showcase';
   screen: string;
   scene: any;
   accessibilityTree: any;
@@ -1258,13 +1274,1041 @@ export function createBrowserKeyboardBridge(options: {
   };
 }
 
+// ---------------------------------------------------------------------------
+// C1 Interactive Showcase Browser Runtime (TextInput, FlatList, Modal/Alert,
+// 3-Level NavigationStack + TabView, and Tap/LongPress/Pan/Swipe Gestures)
+// ---------------------------------------------------------------------------
+
+const C1_NAV_ROUTES: NavigationRoute[] = [
+  { id: 'root', title: 'Explore' },
+  { id: 'level-1', title: 'National Parks' },
+  { id: 'level-2', title: 'Yosemite Valley' },
+  { id: 'level-3', title: 'Mist Trail' },
+];
+
+const C1_TABS: TabDefinition[] = [
+  { id: 'explore', title: 'Explore', systemImage: 'house.fill' },
+  { id: 'gestures', title: 'Gestures', systemImage: 'star.fill' },
+  { id: 'profile', title: 'Profile', systemImage: 'person.fill' },
+];
+
+const C1_PLACES = Array.from({ length: 60 }, (_, idx) => ({
+  id: `place-${idx + 1}`,
+  title:
+    idx === 0
+      ? 'OpenPeach Valley'
+      : idx === 1
+        ? 'Turtle Rock Overlook'
+        : `Sierra Trailhead #${idx + 1}`,
+  subtitle: `Elevation ${1200 + idx * 45}m · OpenPeach C1 List`,
+}));
+
+export async function createBrowserC1ShowcaseRuntime(options?: {
+  width?: number;
+  height?: number;
+}) {
+  const width = options?.width ?? 402;
+  const height = options?.height ?? 874;
+  const navBarHeight = 48;
+  const statusBarHeight = 54;
+  const listViewportHeight = 420;
+  const rowHeight = 56;
+  const rowGap = 8;
+
+  const focusManager = new FocusManager();
+  const nav = new NavigationStackController(C1_NAV_ROUTES[0]!);
+  const tabCtrl = new TabViewController(C1_TABS, 'explore');
+  const scrollController = createBrowserScrollController({
+    minScroll: 0,
+    maxScroll: Math.max(0, C1_PLACES.length * (rowHeight + rowGap) - listViewportHeight),
+    viewportSize: listViewportHeight,
+  });
+
+  let frameNumber = 0;
+  let searchText = '';
+  let scrollY = 0;
+  let modalOpen = false;
+  let alertOpen = false;
+  let backgroundTapCount = 0;
+  let tapCount = 0;
+  let longPressCount = 0;
+  let lastSwipeDirection = '';
+  let panDelta = { x: 0, y: 0 };
+  let virtualRenderedCount = 0;
+  let virtualTotalCount = C1_PLACES.length;
+  let lastLayoutTree: any = null;
+  const gestureLog: string[] = [];
+  let activePointerHitTestID: string | null = null;
+  let pointerDownOnList = false;
+
+  const gestureRecognizer = new GestureRecognizer({
+    onTap: (e) => {
+      if (activePointerHitTestID === 'c1-gesture-pad') {
+        tapCount += 1;
+        gestureLog.push(`Tap (${Math.round(e.x)}, ${Math.round(e.y)})`);
+      }
+    },
+    onLongPress: (e) => {
+      if (activePointerHitTestID === 'c1-gesture-pad') {
+        longPressCount += 1;
+        gestureLog.push(`LongPress (${Math.round(e.durationMs)}ms)`);
+      }
+    },
+    onPanMove: (e) => {
+      if (activePointerHitTestID === 'c1-gesture-pad') {
+        panDelta = { x: Math.round(e.deltaX), y: Math.round(e.deltaY) };
+      }
+    },
+    onPanEnd: (e) => {
+      if (activePointerHitTestID === 'c1-gesture-pad') {
+        panDelta = { x: Math.round(e.deltaX), y: Math.round(e.deltaY) };
+        gestureLog.push(`Pan end (${panDelta.x}, ${panDelta.y})`);
+      }
+    },
+    onSwipe: (e) => {
+      if (activePointerHitTestID === 'c1-gesture-pad') {
+        lastSwipeDirection = e.direction;
+        gestureLog.push(`Swipe ${e.direction}`);
+      }
+    },
+  });
+
+  function isNodeOrAncestor(node: any, x: number, y: number, targetTestID: string): boolean {
+    if (!node) return false;
+    const hits = collectHitPath(node, x, y);
+    return hits.some((h) => h.testID === targetTestID);
+  }
+
+  function buildExploreContent(): SceneNode {
+    if (nav.depth > 0) {
+      const breadcrumb = nav.path
+        .map((id) => C1_NAV_ROUTES.find((r) => r.id === id)?.title ?? id)
+        .join(' › ');
+      return {
+        type: 'View',
+        testID: 'c1-nav-detail-screen',
+        style: {
+          flex: 1,
+          padding: 16,
+          gap: 16,
+          backgroundColor: '#F2F2F7',
+        },
+        children: [
+          {
+            type: 'View',
+            style: {
+              backgroundColor: '#FFFFFF',
+              borderRadius: 16,
+              padding: 18,
+              gap: 10,
+              borderWidth: 1,
+              borderColor: '#E5E5EA',
+            },
+            children: [
+              {
+                type: 'Text',
+                text: `Navigation Depth ${nav.depth} / 3`,
+                style: { fontSize: 13, fontWeight: '600', color: '#007AFF' },
+              },
+              {
+                type: 'Text',
+                text: nav.current.title,
+                style: { fontSize: 22, fontWeight: '700', color: '#1C1C1E' },
+              },
+              {
+                type: 'Text',
+                text: breadcrumb,
+                style: { fontSize: 13, color: '#636366' },
+              },
+            ],
+          },
+          {
+            type: 'View',
+            style: {
+              flexDirection: 'row',
+              gap: 10,
+            },
+            children: [
+              ...(nav.depth < 3
+                ? [
+                    {
+                      type: 'Button',
+                      testID: 'c1-nav-push-btn',
+                      style: {
+                        flex: 1,
+                        height: 44,
+                        borderRadius: 12,
+                        backgroundColor: '#007AFF',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      },
+                      children: [
+                        {
+                          type: 'Text',
+                          text: `Push Level ${nav.depth + 1}`,
+                          style: { fontSize: 15, fontWeight: '600', color: '#FFFFFF' },
+                        },
+                      ],
+                    } as SceneNode,
+                  ]
+                : []),
+              {
+                type: 'Button',
+                testID: 'c1-nav-pop-btn',
+                style: {
+                  flex: 1,
+                  height: 44,
+                  borderRadius: 12,
+                  backgroundColor: '#E5E5EA',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                },
+                children: [
+                  {
+                    type: 'Text',
+                    text: 'Pop Back',
+                    style: { fontSize: 15, fontWeight: '600', color: '#1C1C1E' },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+    }
+
+    const q = searchText.trim().toLowerCase();
+    const filtered = q
+      ? C1_PLACES.filter(
+          (p) => p.title.toLowerCase().includes(q) || p.subtitle.toLowerCase().includes(q)
+        )
+      : C1_PLACES;
+    virtualTotalCount = filtered.length;
+
+    const maxScroll = Math.max(0, filtered.length * (rowHeight + rowGap) - listViewportHeight);
+    scrollController.setBounds(maxScroll, listViewportHeight);
+    if (scrollY > maxScroll) {
+      scrollY = maxScroll;
+      scrollController.reset(scrollY);
+    }
+
+    const win = computeVirtualWindow({
+      itemCount: filtered.length,
+      scrollOffset: scrollY,
+      viewportSize: listViewportHeight,
+      itemSize: rowHeight,
+      gap: rowGap,
+      overscan: 80,
+    });
+    virtualRenderedCount = win.visibleCount;
+
+    const listChildren: SceneNode[] = [];
+    if (win.leadingSpacerSize > 0) {
+      listChildren.push({
+        type: 'View',
+        testID: 'c1-list-leading-spacer',
+        style: { height: win.leadingSpacerSize },
+        children: [],
+      });
+    }
+    for (let i = win.startIndex; i <= win.endIndex && i < filtered.length; i++) {
+      const item = filtered[i]!;
+      listChildren.push({
+        type: 'View',
+        testID: `c1-row-${i}`,
+        style: {
+          height: rowHeight,
+          backgroundColor: '#FFFFFF',
+          borderRadius: 12,
+          paddingHorizontal: 14,
+          justifyContent: 'center',
+          borderWidth: 1,
+          borderColor: '#E5E5EA',
+        },
+        children: [
+          {
+            type: 'Text',
+            text: item.title,
+            style: { fontSize: 15, fontWeight: '600', color: '#1C1C1E' },
+          },
+          {
+            type: 'Text',
+            text: item.subtitle,
+            style: { fontSize: 12, color: '#8E8E93' },
+          },
+        ],
+      });
+    }
+    if (win.trailingSpacerSize > 0) {
+      listChildren.push({
+        type: 'View',
+        testID: 'c1-list-trailing-spacer',
+        style: { height: win.trailingSpacerSize },
+        children: [],
+      });
+    }
+
+    const isInputFocused = focusManager.focusedTestID === 'c1-search-input';
+
+    return {
+      type: 'View',
+      testID: 'c1-explore-content',
+      style: {
+        flex: 1,
+        paddingHorizontal: 16,
+        paddingTop: 12,
+        gap: 12,
+        backgroundColor: '#F2F2F7',
+      },
+      children: [
+        {
+          type: 'TextInput',
+          testID: 'c1-search-input',
+          text: searchText,
+          placeholder: 'Search places...',
+          editable: true,
+          focused: isInputFocused,
+          onChangeText: (next: string) => {
+            searchText = next;
+          },
+          style: {
+            width: width - 32,
+            height: 44,
+            borderRadius: 12,
+            paddingHorizontal: 14,
+            backgroundColor: '#FFFFFF',
+            borderWidth: isInputFocused ? 2 : 1,
+            borderColor: isInputFocused ? '#007AFF' : '#D1D1D6',
+            fontSize: 15,
+            color: '#1C1C1E',
+          },
+          children: [],
+        } as SceneNode,
+        {
+          type: 'View',
+          style: {
+            flexDirection: 'row',
+            gap: 8,
+            height: 40,
+          },
+          children: [
+            {
+              type: 'Button',
+              testID: 'c1-open-modal-btn',
+              style: {
+                flex: 1,
+                height: 40,
+                borderRadius: 10,
+                backgroundColor: '#007AFF',
+                alignItems: 'center',
+                justifyContent: 'center',
+              },
+              children: [
+                {
+                  type: 'Text',
+                  text: 'Modal',
+                  style: { fontSize: 14, fontWeight: '600', color: '#FFFFFF' },
+                },
+              ],
+            },
+            {
+              type: 'Button',
+              testID: 'c1-open-alert-btn',
+              style: {
+                flex: 1,
+                height: 40,
+                borderRadius: 10,
+                backgroundColor: '#5856D6',
+                alignItems: 'center',
+                justifyContent: 'center',
+              },
+              children: [
+                {
+                  type: 'Text',
+                  text: 'Alert',
+                  style: { fontSize: 14, fontWeight: '600', color: '#FFFFFF' },
+                },
+              ],
+            },
+            {
+              type: 'Button',
+              testID: 'c1-nav-push-btn',
+              style: {
+                flex: 1,
+                height: 40,
+                borderRadius: 10,
+                backgroundColor: '#34C759',
+                alignItems: 'center',
+                justifyContent: 'center',
+              },
+              children: [
+                {
+                  type: 'Text',
+                  text: 'Push L1',
+                  style: { fontSize: 14, fontWeight: '600', color: '#FFFFFF' },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          type: 'View',
+          style: {
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+          },
+          children: [
+            {
+              type: 'Text',
+              text: `Virtualized List (${filtered.length} items)`,
+              style: { fontSize: 13, fontWeight: '600', color: '#636366' },
+            },
+            {
+              type: 'Text',
+              text: `y=${Math.round(scrollY)} · ${virtualRenderedCount}/${virtualTotalCount}`,
+              style: { fontSize: 12, color: '#8E8E93' },
+            },
+          ],
+        },
+        {
+          type: 'ScrollView',
+          testID: 'c1-flatlist',
+          scrollOffset: scrollY,
+          style: {
+            height: listViewportHeight,
+            overflow: 'hidden',
+            borderRadius: 14,
+            backgroundColor: '#F2F2F7',
+          },
+          children: [
+            {
+              type: 'View',
+              testID: 'c1-flatlist-inner',
+              presentationTransform: {
+                translateX: 0,
+                translateY: -scrollY,
+                scale: 1,
+                opacity: 1,
+              },
+              style: {
+                flexDirection: 'column',
+                gap: rowGap,
+              },
+              children: listChildren,
+            } as any,
+          ],
+        },
+      ],
+    };
+  }
+
+  function buildGesturesContent(): SceneNode {
+    const recentLogs = gestureLog.slice(-5);
+    return {
+      type: 'View',
+      testID: 'c1-gestures-screen',
+      style: {
+        flex: 1,
+        padding: 16,
+        gap: 14,
+        backgroundColor: '#F2F2F7',
+      },
+      children: [
+        {
+          type: 'View',
+          testID: 'c1-gesture-pad',
+          style: {
+            height: 250,
+            borderRadius: 20,
+            backgroundColor: '#EBF3FF',
+            borderWidth: 2,
+            borderColor: '#007AFF',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+            gap: 10,
+          },
+          children: [
+            {
+              type: 'Text',
+              text: 'Interactive Gesture Pad',
+              style: { fontSize: 18, fontWeight: '700', color: '#007AFF' },
+            },
+            {
+              type: 'Text',
+              text: 'Hold >= 500ms for LongPress or Drag to Swipe',
+              style: { fontSize: 13, color: '#3A3A3C', textAlign: 'center' },
+            },
+            {
+              type: 'Text',
+              testID: 'c1-gesture-summary',
+              text: `LongPress: ${longPressCount}  ·  Swipe: ${lastSwipeDirection || 'none'}`,
+              style: { fontSize: 15, fontWeight: '600', color: '#1C1C1E' },
+            },
+            {
+              type: 'Text',
+              text: `Pan: (${panDelta.x}, ${panDelta.y})  ·  Taps: ${tapCount}`,
+              style: { fontSize: 13, color: '#636366' },
+            },
+          ],
+        },
+        {
+          type: 'View',
+          style: {
+            backgroundColor: '#FFFFFF',
+            borderRadius: 16,
+            padding: 16,
+            gap: 8,
+            borderWidth: 1,
+            borderColor: '#E5E5EA',
+          },
+          children: [
+            {
+              type: 'Text',
+              text: 'Gesture Event Log',
+              style: { fontSize: 14, fontWeight: '700', color: '#1C1C1E' },
+            },
+            ...(recentLogs.length > 0
+              ? recentLogs.map((entry, idx) => ({
+                  type: 'Text',
+                  testID: `c1-gesture-log-${idx}`,
+                  text: `• ${entry}`,
+                  style: { fontSize: 13, color: '#3A3A3C' },
+                }))
+              : [
+                  {
+                    type: 'Text',
+                    text: 'No gestures recorded yet.',
+                    style: { fontSize: 13, color: '#8E8E93' },
+                  },
+                ]),
+          ],
+        },
+      ],
+    };
+  }
+
+  function buildProfileContent(): SceneNode {
+    return {
+      type: 'View',
+      testID: 'c1-profile-screen',
+      style: {
+        flex: 1,
+        padding: 16,
+        gap: 12,
+        backgroundColor: '#F2F2F7',
+      },
+      children: [
+        {
+          type: 'View',
+          style: {
+            backgroundColor: '#FFFFFF',
+            borderRadius: 16,
+            padding: 18,
+            gap: 8,
+            borderWidth: 1,
+            borderColor: '#E5E5EA',
+          },
+          children: [
+            {
+              type: 'Text',
+              text: 'OpenPeach C1 Engine Status',
+              style: { fontSize: 18, fontWeight: '700', color: '#1C1C1E' },
+            },
+            {
+              type: 'Text',
+              text: 'Reconciler · FocusManager · ScrollPhysics · OverlayStack · Gestures',
+              style: { fontSize: 13, color: '#636366' },
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  function buildScene(): BrowserRenderResult {
+    frameNumber += 1;
+    const activeTabId = tabCtrl.activeTab.id;
+
+    const navBar: SceneNode = {
+      type: 'View',
+      testID: 'c1-nav-bar',
+      style: {
+        width,
+        height: navBarHeight,
+        backgroundColor: '#FFFFFF',
+        borderBottomWidth: 1,
+        borderColor: '#E5E5EA',
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        paddingHorizontal: 16,
+      },
+      children: [
+        nav.canGoBack && activeTabId === 'explore'
+          ? {
+              type: 'Button',
+              testID: 'c1-nav-back-btn',
+              style: { width: 70, height: 32, justifyContent: 'center' },
+              children: [
+                {
+                  type: 'Text',
+                  text: '‹ Back',
+                  style: { fontSize: 16, fontWeight: '600', color: '#007AFF' },
+                },
+              ],
+            }
+          : { type: 'View', style: { width: 70, height: 32 }, children: [] },
+        {
+          type: 'Text',
+          testID: 'c1-nav-title',
+          text:
+            activeTabId === 'explore'
+              ? nav.current.title
+              : activeTabId === 'gestures'
+                ? 'Gestures'
+                : 'Profile',
+          style: { fontSize: 17, fontWeight: '700', color: '#1C1C1E' },
+        },
+        { type: 'View', style: { width: 70, height: 32 }, children: [] },
+      ],
+    };
+
+    const bodyNode =
+      activeTabId === 'explore'
+        ? buildExploreContent()
+        : activeTabId === 'gestures'
+          ? buildGesturesContent()
+          : buildProfileContent();
+
+    const tabBar = buildIOSTabBar({
+      width,
+      activeTabId,
+      tabs: C1_TABS.map((t) => ({
+        id: t.id,
+        title: t.title,
+        systemImage: t.systemImage,
+      })),
+    });
+
+    const overlays: SceneNode[] = [];
+    if (modalOpen) {
+      overlays.push(
+        buildIOSSheetCard({
+          width,
+          height,
+          sheetHeight: 260,
+          title: 'Quick Actions Sheet',
+          testID: 'c1-modal-sheet',
+          zIndex: 1050,
+          onDismiss: () => {
+            modalOpen = false;
+          },
+          children: [
+            {
+              type: 'View',
+              style: {
+                width,
+                paddingHorizontal: 20,
+                paddingTop: 12,
+                gap: 18,
+              },
+              children: [
+                {
+                  type: 'Text',
+                  text: 'Background taps are trapped by the sheet backdrop.',
+                  style: {
+                    width: width - 40,
+                    fontSize: 15,
+                    color: '#3A3A3C',
+                    lineHeight: 21,
+                  },
+                },
+                {
+                  type: 'Button',
+                  testID: 'c1-modal-dismiss-btn',
+                  style: {
+                    width: width - 40,
+                    height: 46,
+                    borderRadius: 12,
+                    paddingHorizontal: 24,
+                    backgroundColor: '#007AFF',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  },
+                  children: [
+                    {
+                      type: 'Text',
+                      text: 'Done',
+                      style: { fontSize: 16, fontWeight: '600', color: '#FFFFFF', textAlign: 'center' },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }) as unknown as SceneNode
+      );
+    }
+
+    if (alertOpen) {
+      overlays.push(
+        buildIOSAlertDialog({
+          width,
+          height,
+          title: 'Confirm Action',
+          message: 'Overlay alerts trap background taps until dismissed.',
+          testID: 'c1-alert-dialog',
+          zIndex: 1100,
+          buttons: [
+            {
+              text: 'OK',
+              style: 'default',
+              onPress: () => {
+                alertOpen = false;
+              },
+            },
+            {
+              text: 'Cancel',
+              style: 'cancel',
+              onPress: () => {
+                alertOpen = false;
+              },
+            },
+          ],
+          onDismiss: () => {
+            alertOpen = false;
+          },
+        }) as unknown as SceneNode
+      );
+    }
+
+    const root: SceneNode = {
+      type: 'View',
+      testID: 'c1-showcase-root',
+      style: {
+        width,
+        height,
+        backgroundColor: '#F2F2F7',
+        flexDirection: 'column',
+      },
+      children: [
+        buildIOSStatusBar({ width, style: 'dark' }),
+        navBar,
+        {
+          type: 'View',
+          style: {
+            width,
+            height: height - statusBarHeight - navBarHeight - IOS_TAB_BAR_HEIGHT,
+            overflow: 'hidden',
+          },
+          children: [bodyNode],
+        },
+        tabBar as unknown as SceneNode,
+        ...overlays,
+      ],
+    };
+
+    const laidOut = computeLayout(root, { x: 0, y: 0, width, height });
+    focusManager.syncNodeFocusProps(laidOut);
+    lastLayoutTree = laidOut;
+    const accessibilityTree = buildAccessibilityTree(laidOut);
+    const sceneHash = hashString(
+      JSON.stringify({
+        activeTabId,
+        navDepth: nav.depth,
+        searchText,
+        scrollY: Math.round(scrollY),
+        modalOpen,
+        alertOpen,
+        longPressCount,
+        lastSwipeDirection,
+      })
+    );
+
+    return {
+      target: 'c1-showcase',
+      screen: `${activeTabId}:depth-${nav.depth}`,
+      scene: laidOut,
+      accessibilityTree,
+      frameNumber,
+      sceneHash,
+      state: {
+        runtime: 'c1-showcase-browser',
+        activeTab: activeTabId,
+        navDepth: nav.depth,
+        navPath: nav.path,
+        searchText,
+        inputFocused: focusManager.focusedTestID === 'c1-search-input',
+        scrollY: Math.round(scrollY),
+        virtualRenderedCount,
+        virtualTotalCount,
+        modalOpen,
+        alertOpen,
+        backgroundTapCount,
+        tapCount,
+        longPressCount,
+        lastSwipeDirection,
+        panDelta,
+      },
+    };
+  }
+
+  function getInteractiveRects() {
+    if (!lastLayoutTree) return {};
+    const ids = [
+      'c1-search-input',
+      'c1-flatlist',
+      'c1-open-modal-btn',
+      'c1-open-alert-btn',
+      'c1-modal-dismiss-btn',
+      'ios-alert-btn-0',
+      'ios-alert-btn-1',
+      'c1-nav-push-btn',
+      'c1-nav-pop-btn',
+      'c1-nav-back-btn',
+      'tab-item-explore',
+      'tab-item-gestures',
+      'tab-item-profile',
+      'c1-gesture-pad',
+    ];
+    const rects: Record<string, { x: number; y: number; width: number; height: number; cx: number; cy: number }> = {};
+    for (const id of ids) {
+      const node = findNodeByTestID(lastLayoutTree, id);
+      const r = node?.presentationRect || node?.modelRect;
+      if (r) {
+        rects[id] = {
+          x: r.x,
+          y: r.y,
+          width: r.width,
+          height: r.height,
+          cx: r.x + r.width / 2,
+          cy: r.y + r.height / 2,
+        };
+      }
+    }
+    return rects;
+  }
+
+  function findAncestorPath(root: any, target: any): any[] {
+    if (!root) return [];
+    const path: any[] = [];
+    const dfs = (n: any): boolean => {
+      if (n === target) {
+        path.push(n);
+        return true;
+      }
+      if (Array.isArray(n.children)) {
+        for (const ch of n.children) {
+          if (dfs(ch)) {
+            path.push(n);
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    dfs(root);
+    return path;
+  }
+
+  function handleTap(x: number, y: number): BrowserRenderResult | null {
+    if (!lastLayoutTree) return null;
+    const hit = hitTest(lastLayoutTree, x, y, true);
+    if (!hit) return null;
+
+    const currentFocused = findNodeByFocusKey(lastLayoutTree, focusManager.focusedNodeKey);
+    const hitAncestors = findAncestorPath(lastLayoutTree, hit);
+    const hitHasId = (id: string) => hitAncestors.some((n) => n.testID === id);
+
+    // Overlay hit handling (strictly respects trapsHitTest from hitTest())
+    if (hitHasId('c1-modal-sheet-backdrop') || hitHasId('c1-modal-dismiss-btn')) {
+      modalOpen = false;
+      focusManager.blur(currentFocused);
+      return buildScene();
+    }
+    if (hitHasId('c1-alert-dialog-backdrop') || hitHasId('ios-alert-btn-0') || hitHasId('ios-alert-btn-1')) {
+      alertOpen = false;
+      focusManager.blur(currentFocused);
+      return buildScene();
+    }
+    if (modalOpen || alertOpen) {
+      for (const n of hitAncestors) {
+        if (typeof n.onPress === 'function') {
+          n.onPress({ x, y, frameNumber });
+          return buildScene();
+        }
+      }
+      return buildScene();
+    }
+
+    if (hitHasId('c1-search-input')) {
+      backgroundTapCount += 1;
+      const inputNode = findNodeByTestID(lastLayoutTree, 'c1-search-input');
+      if (inputNode && isFocusableNode(inputNode)) {
+        const key = findNodeKeyInTree(lastLayoutTree, inputNode) ?? undefined;
+        focusManager.focus(inputNode, key, Date.now(), currentFocused);
+      }
+      return buildScene();
+    }
+
+    focusManager.blur(currentFocused);
+
+    if (hitHasId('c1-open-modal-btn')) {
+      modalOpen = true;
+      return buildScene();
+    }
+    if (hitHasId('c1-open-alert-btn')) {
+      alertOpen = true;
+      return buildScene();
+    }
+    if (hitHasId('c1-nav-push-btn')) {
+      const nextRoute = C1_NAV_ROUTES[nav.depth + 1];
+      if (nextRoute) nav.push(nextRoute);
+      return buildScene();
+    }
+    if (hitHasId('c1-nav-pop-btn') || hitHasId('c1-nav-back-btn')) {
+      nav.pop();
+      return buildScene();
+    }
+    if (hitHasId('tab-item-explore')) {
+      tabCtrl.selectTab('explore');
+      return buildScene();
+    }
+    if (hitHasId('tab-item-gestures')) {
+      tabCtrl.selectTab('gestures');
+      return buildScene();
+    }
+    if (hitHasId('tab-item-profile')) {
+      tabCtrl.selectTab('profile');
+      return buildScene();
+    }
+    if (hitHasId('c1-gesture-pad')) {
+      return buildScene();
+    }
+
+    backgroundTapCount += 1;
+    return buildScene();
+  }
+
+  return {
+    width,
+    height,
+    render(): BrowserRenderResult {
+      return buildScene();
+    },
+    handleTap,
+    handleInput(evt: BrowserKeyboardEvent): BrowserRenderResult | null {
+      if (!lastLayoutTree) return null;
+      const focusedNode = findNodeByFocusKey(lastLayoutTree, focusManager.focusedNodeKey);
+      const now = Date.now();
+      if (evt.type === 'key') {
+        focusManager.handleKeyDown(focusedNode, evt, now);
+      } else if (evt.type === 'compositionupdate') {
+        focusManager.handleCompositionUpdate(focusedNode, evt.value, now);
+      } else if (evt.type === 'compositionend') {
+        focusManager.handleCompositionEnd(focusedNode, evt.value, now);
+      } else if (evt.type === 'blur') {
+        focusManager.blur(focusedNode);
+      }
+      return buildScene();
+    },
+    handlePointerDown(x: number, y: number, timestampMs = Date.now()): BrowserRenderResult | null {
+      if (!lastLayoutTree) return null;
+      pointerDownOnList = !modalOpen && !alertOpen && isNodeOrAncestor(lastLayoutTree, x, y, 'c1-flatlist');
+      activePointerHitTestID =
+        !modalOpen && !alertOpen && isNodeOrAncestor(lastLayoutTree, x, y, 'c1-gesture-pad')
+          ? 'c1-gesture-pad'
+          : null;
+      if (pointerDownOnList) {
+        scrollController.handleTouchStart(y, timestampMs);
+      }
+      if (activePointerHitTestID) {
+        gestureRecognizer.pointerDown(x, y, timestampMs);
+      }
+      return null;
+    },
+    handlePointerMove(x: number, y: number, timestampMs = Date.now()): BrowserRenderResult | null {
+      if (pointerDownOnList) {
+        const st = scrollController.handleTouchMove(y, timestampMs);
+        scrollY = st.offset;
+        return buildScene();
+      }
+      if (activePointerHitTestID) {
+        gestureRecognizer.pointerMove(x, y, timestampMs);
+        return buildScene();
+      }
+      return null;
+    },
+    handlePointerUp(x: number, y: number, timestampMs = Date.now()): BrowserRenderResult | null {
+      let changed = false;
+      if (pointerDownOnList) {
+        const st = scrollController.handleTouchEnd(timestampMs);
+        scrollY = st.offset;
+        pointerDownOnList = false;
+        changed = true;
+      }
+      if (activePointerHitTestID) {
+        gestureRecognizer.pointerUp(x, y, timestampMs);
+        activePointerHitTestID = null;
+        changed = true;
+      }
+      return changed ? buildScene() : null;
+    },
+    handlePointerCancel(timestampMs = Date.now()): BrowserRenderResult | null {
+      pointerDownOnList = false;
+      if (activePointerHitTestID) {
+        gestureRecognizer.pointerCancel(timestampMs);
+        activePointerHitTestID = null;
+        return buildScene();
+      }
+      return null;
+    },
+    tickGestures(timestampMs = Date.now()): BrowserRenderResult | null {
+      if (!activePointerHitTestID) return null;
+      const before = longPressCount;
+      gestureRecognizer.tick(timestampMs);
+      return longPressCount !== before ? buildScene() : null;
+    },
+    scrollBy(deltaY: number): BrowserRenderResult {
+      const st = scrollController.handleWheel(deltaY);
+      scrollY = st.offset;
+      return buildScene();
+    },
+    stepScroll(dtMs = 16.6667): BrowserRenderResult | null {
+      const before = scrollController.getState();
+      if (before.settled || before.dragging) return null;
+      const after = scrollController.step(dtMs);
+      scrollY = after.offset;
+      return buildScene();
+    },
+    getInteractiveRects,
+    getState() {
+      return {
+        runtime: 'c1-showcase-browser',
+        activeTab: tabCtrl.activeTab.id,
+        navDepth: nav.depth,
+        searchText,
+        scrollY: Math.round(scrollY),
+        modalOpen,
+        alertOpen,
+        longPressCount,
+        lastSwipeDirection,
+      };
+    },
+  };
+}
+
 // Expose globally for `packages/web/public/index.html`
 if (typeof window !== 'undefined') {
   (window as any).OpenPeachBrowserRuntime = {
     FocusManager,
+    GestureRecognizer,
     createBrowserKeyboardBridge,
     createBrowserLandmarksRuntime,
     createBrowserStickerSmashRuntime,
+    createBrowserC1ShowcaseRuntime,
     createBrowserScrollController,
   };
 }

@@ -126,6 +126,19 @@ export type {
 export { FrameLoop, DEVICE_PROFILES } from './frameloop.ts';
 export type { DeviceProfile, InputEvent, FrameLoopOptions, FrameSnapshot } from './frameloop.ts';
 
+export { GestureRecognizer } from './gestures.ts';
+export type {
+  GestureState,
+  SwipeDirection,
+  TapGestureEvent,
+  LongPressGestureEvent,
+  PanGestureEvent,
+  SwipeGestureEvent,
+  GestureRecognizerConfig,
+  GestureRecognizerCallbacks,
+  GestureRecognizerSnapshot,
+} from './gestures.ts';
+
 export {
   DEFAULT_SCROLL_PHYSICS,
   applyRubberBand,

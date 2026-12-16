@@ -159,6 +159,11 @@ export interface SceneNodeInput {
   spring?: boolean | Partial<SpringConfig>;
   glassEffect?: GlassEffectDescriptor;
   onPress?: (event?: PressEvent) => void;
+  onLongPress?: (event?: any) => void;
+  onPanStart?: (event: any) => void;
+  onPanMove?: (event: any) => void;
+  onPanEnd?: (event: any) => void;
+  onSwipe?: (event: any) => void;
   onChangeText?: (value: string) => void;
   onSubmitEditing?: (value: string) => void;
   onFocus?: () => void;

@@ -258,6 +258,11 @@ function applyPropsToSceneNode(
   node.onPress = isDisabled ? undefined : props.onPress;
   node.onPressIn = isDisabled ? undefined : props.onPressIn;
   node.onPressOut = isDisabled ? undefined : props.onPressOut;
+  node.onLongPress = isDisabled ? undefined : props.onLongPress;
+  node.onPanStart = isDisabled ? undefined : props.onPanStart;
+  node.onPanMove = isDisabled ? undefined : props.onPanMove;
+  node.onPanEnd = isDisabled ? undefined : props.onPanEnd;
+  node.onSwipe = isDisabled ? undefined : props.onSwipe;
   node.onChangeText = props.onChangeText;
   node.onScroll = props.onScroll;
 

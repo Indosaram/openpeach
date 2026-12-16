@@ -1353,6 +1353,82 @@ extension View {
             }
         }
     }
+
+    public func onLongPressGesture(
+        minimumDuration: Double = 0.5,
+        perform action: @escaping () -> Void = {}
+    ) -> ModifiedView<Self> {
+        _ = action
+        return ModifiedView(content: self) { node in
+            node.meta["onLongPressGesture"] = [
+                "minimumDuration": minimumDuration
+            ]
+        }
+    }
+
+    public func gesture(_ gesture: DragGesture) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["dragGesture"] = [
+                "minimumDistance": Double(gesture.minimumDistance)
+            ]
+        }
+    }
+
+    public func gesture(_ gesture: LongPressGesture) -> ModifiedView<Self> {
+        ModifiedView(content: self) { node in
+            node.meta["onLongPressGesture"] = [
+                "minimumDuration": gesture.minimumDuration
+            ]
+        }
+    }
+}
+
+// MARK: - Gesture Recognizers (LongPressGesture & DragGesture)
+
+public struct LongPressGesture {
+    public var minimumDuration: Double
+
+    public init(minimumDuration: Double = 0.5) {
+        self.minimumDuration = minimumDuration
+    }
+}
+
+public struct DragGesture {
+    public struct Value {
+        public var location: (x: Double, y: Double)
+        public var startLocation: (x: Double, y: Double)
+        public var translation: (width: Double, height: Double)
+
+        public init(
+            location: (x: Double, y: Double) = (0, 0),
+            startLocation: (x: Double, y: Double) = (0, 0),
+            translation: (width: Double, height: Double) = (0, 0)
+        ) {
+            self.location = location
+            self.startLocation = startLocation
+            self.translation = translation
+        }
+    }
+
+    public var minimumDistance: CGFloat
+    private var changedHandler: ((Value) -> Void)?
+    private var endedHandler: ((Value) -> Void)?
+
+    public init(minimumDistance: CGFloat = 10) {
+        self.minimumDistance = minimumDistance
+    }
+
+    public func onChanged(_ action: @escaping (Value) -> Void) -> DragGesture {
+        var copy = self
+        copy.changedHandler = action
+        return copy
+    }
+
+    public func onEnded(_ action: @escaping (Value) -> Void) -> DragGesture {
+        var copy = self
+        copy.endedHandler = action
+        return copy
+    }
 }
 
 // MARK: - Multi-Level NavigationStack, TabView & Alert Button Support
