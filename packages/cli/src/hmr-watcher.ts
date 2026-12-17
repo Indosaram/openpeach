@@ -300,7 +300,8 @@ export class HmrWatcher {
       sentAtMs: Date.now(),
       forceKeyframe: true,
       accessibilityTree: this.currentAccessibilityTree,
-      // The dashboard's inline applier (packages/web/public/index.html) is positional-only.
+      // The dashboard applier (packages/web/public/index.html) reads pathScheme and handles both
+      // schemes; positional keeps this packet compatible with older dashboard builds.
       pathScheme: 'positional',
     });
   }

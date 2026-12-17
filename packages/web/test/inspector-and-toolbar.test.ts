@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEVICE_PRESETS } from '../../core/src/device-presets.ts';
 import {
   buildCaptureFilename,
   DEVICE_TOOLBAR_PRESETS,
@@ -227,7 +228,7 @@ describe('Track P2 — generateQrSvg (Pure-SVG Offline QR Share)', () => {
 describe('Track P2 — Device Presets, Rotation, Safe Area Math & Capture Filename', () => {
   test('exposes all 4 toolbar presets and rotates dimensions + Safe Area insets cleanly', () => {
     const names = DEVICE_TOOLBAR_PRESETS.map((p) => p.name);
-    expect(names).toEqual(['iPhone 16 Pro', 'iPhone SE', 'iPad Air', 'Pixel 9']);
+    expect(names).toEqual([DEVICE_PRESETS['iphone-17-pro'].name, 'iPhone SE', 'iPad Air', 'Pixel 9']);
 
     const portrait = getOrientedPreset('iphone-16-pro', 'portrait');
     expect(portrait.width).toBe(402);
@@ -289,11 +290,13 @@ describe('Track P2 — index.html & compositor-worker.js structural & static-mod
       expect(html).toContain(`id="${id}"`);
     }
 
-    // All 4 toolbar presets present
-    expect(html).toContain('value="iphone-16-pro"');
-    expect(html).toContain('value="iphone-se"');
-    expect(html).toContain('value="ipad-air"');
-    expect(html).toContain('value="pixel-9"');
+    // The toolbar menu is built from the runtime's DEVICE_TOOLBAR_PRESETS (checked live in
+    // dashboard-shell.test.ts), so the page carries no literal device options or names.
+    expect(html).toContain('window.OpenPeachBrowserRuntime.DEVICE_TOOLBAR_PRESETS');
+    for (const preset of DEVICE_TOOLBAR_PRESETS) {
+      expect(html).not.toContain(`value="${preset.id}"`);
+      expect(html).not.toContain(preset.shortLabel);
+    }
 
     // Only the single build.ts template script tag uses a root-absolute src="/..."
     const rootAbsoluteAttrs = html.match(/(?:src|href)=["']\/[^"']*["']/g) ?? [];

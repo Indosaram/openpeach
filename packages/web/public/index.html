@@ -10,8 +10,18 @@
   <meta property="og:site_name" content="OpenPeach" />
   <meta property="og:title" content="OpenPeach Studio — Hardware Simulator Workbench" />
   <meta property="og:description" content="A live OpenPeach simulator preview: unmodified React Native/Expo and SwiftUI apps running in the browser." />
-  <meta name="twitter:card" content="summary" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3E.t%7Bfill:%23C35039%7D.p%7Bfill:%23FFFFFF%7D.c%7Bstroke:%23C35039%7D@media (prefers-color-scheme:dark)%7B.t%7Bfill:%23FF9473%7D.p%7Bfill:%230E0E10%7D.c%7Bstroke:%23FF9473%7D%7D%3C/style%3E%3Crect class='t' x='2' y='2' width='20' height='20' rx='6'/%3E%3Cpath class='p' d='M12 6.5C9.5 6.5 7.5 8.5 7.5 11.2C7.5 14.4 10.1 16.7 12 17.8C13.9 16.7 16.5 14.4 16.5 11.2C16.5 8.5 14.5 6.5 12 6.5Z'/%3E%3Cpath class='c' d='M12 6.5V17.8' stroke-width='1.35' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <meta property="og:image" content="https://indosaram.github.io/openpeach/assets/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://indosaram.github.io/openpeach/assets/og-image.png" />
+  <meta name="twitter:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
+  <link rel="icon" href="./favicon.ico" sizes="32x32" />
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+  <link rel="manifest" href="./site.webmanifest" />
   <style>
     :root,
     [data-theme="dark"] {
@@ -1099,7 +1109,7 @@
     /* Below 1680px the collaboration tools go icon-only so every target tab stays visible. */
     @media (max-width: 1679px) {
       .collab-toolbar .toolbar-btn > span { display: none; }
-      .collab-toolbar .toolbar-btn { width: 30px; padding: 0; }
+      .collab-toolbar .toolbar-btn { width: 32px; padding: 0; }
       .collab-toolbar .qr-share-popover .toolbar-btn { width: 100%; padding: 0 9px; }
       .brand-version { display: none; }
       .target-btn { padding: 0 7px; }
@@ -1107,7 +1117,8 @@
 
     @media (max-width: 1023px) {
       body { height: auto; overflow: auto; }
-      .studio-topbar { height: auto; flex-wrap: wrap; padding: 10px 12px; }
+      /* The wrapped topbar is several rows tall here, so it scrolls away instead of pinning. */
+      .studio-topbar { position: static; height: auto; flex-wrap: wrap; padding: 10px 12px; }
       .topbar-left, .topbar-center { flex: 1 1 100%; }
       .target-switcher { min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
       /* Wrap instead of scrolling: a scroll container would clip the absolutely positioned QR popover. */
@@ -1156,33 +1167,29 @@
         <div class="device-selector-wrap">
           <label for="device-selector">Device</label>
           <select id="device-selector" aria-label="Device Preset Selector">
-            <option value="iphone-16-pro" selected>iPhone 16 Pro (402×874 @3x)</option>
-            <option value="iphone-se">iPhone SE (375×667 @2x)</option>
-            <option value="ipad-air">iPad Air (820×1180 @2x)</option>
-            <option value="pixel-9">Pixel 9 (412×915 @2.625x)</option>
           </select>
         </div>
-        <button id="btn-rotate-device" type="button" class="toolbar-btn" aria-pressed="false" title="Toggle Portrait / Landscape">
+        <button id="btn-rotate-device" type="button" class="toolbar-btn" aria-pressed="false" aria-label="Rotate device" title="Toggle Portrait / Landscape">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M20 7v4h-4"/><path d="M19.5 11A8 8 0 0 0 16 5.5"/></svg>
           <span>Rotate</span>
         </button>
-        <button id="btn-toggle-safe-area" type="button" class="toolbar-btn" aria-pressed="false" title="Toggle Safe Area Guides">
+        <button id="btn-toggle-safe-area" type="button" class="toolbar-btn" aria-pressed="false" aria-label="Safe Area guides" title="Toggle Safe Area Guides">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><line x1="4" y1="8" x2="20" y2="8"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
           <span>Safe Area</span>
         </button>
-        <button id="btn-toggle-inspector" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="inspector-drawer" title="Inspect SceneTree Layout">
+        <button id="btn-toggle-inspector" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="inspector-drawer" aria-label="Inspect layout" title="Inspect SceneTree Layout">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>
           <span>Inspect</span>
         </button>
-        <button id="btn-toggle-perf" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="perf-hud" title="Toggle Live FPS & p95 HUD">
+        <button id="btn-toggle-perf" type="button" class="toolbar-btn" aria-pressed="false" aria-controls="perf-hud" aria-label="Perf HUD" title="Toggle Live FPS & p95 HUD">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           <span>Perf</span>
         </button>
-        <button id="btn-capture-png" type="button" class="toolbar-btn" title="Download Canvas PNG Screenshot">
+        <button id="btn-capture-png" type="button" class="toolbar-btn" aria-label="PNG screenshot" title="Download Canvas PNG Screenshot">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
           <span>PNG</span>
         </button>
-        <button id="btn-qr-share" type="button" class="toolbar-btn" aria-expanded="false" aria-controls="qr-share-popover" title="Share Preview QR Code">
+        <button id="btn-qr-share" type="button" class="toolbar-btn" aria-expanded="false" aria-controls="qr-share-popover" aria-label="QR share link" title="Share Preview QR Code">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3z"/><path d="M18 18h3v3h-3z"/></svg>
           <span>QR</span>
         </button>
@@ -1214,7 +1221,7 @@
       <div class="status-strip">
         <span id="pill-role" class="pill">Role: —</span>
         <span id="pill-target" class="pill target-pill">Target: iOS Demo</span>
-        <span id="pill-device" class="pill">Device: iPhone 17 Pro (402×874 @3x)</span>
+        <span id="pill-device" class="pill">Device: —</span>
         <span id="pill-gpu" class="pill">Skia: Initializing</span>
         <span id="pill-font" class="pill">Font: Loading SF Pro</span>
       </div>
@@ -1547,24 +1554,63 @@
       window.__OPENPEACH_PREVIEW_ID__ = STATIC_CONFIG.previewId;
     }
 
-    let activeDevice = (IS_STATIC_MODE && STATIC_CONFIG.device) || 'iphone-17-pro';
-    let activePreset =
-      window.OpenPeachBrowserRuntime && typeof window.OpenPeachBrowserRuntime.resolveDevicePreset === 'function'
-        ? window.OpenPeachBrowserRuntime.resolveDevicePreset(activeDevice)
-        : {
-            id: 'iphone-17-pro',
-            name: 'iPhone 17 Pro',
-            shortLabel: 'iPhone 17 Pro (402×874 @3x)',
-            width: 402,
-            height: 874,
-            scale: 3,
-            safeArea: { top: 59, bottom: 34, left: 0, right: 0 },
-          };
+    let activeDevice = (IS_STATIC_MODE && STATIC_CONFIG.device) || window.OpenPeachBrowserRuntime.DEFAULT_DEVICE_PRESET_ID;
+    let activePreset = window.OpenPeachBrowserRuntime.resolveDevicePreset(activeDevice);
     let LOGICAL_W = activePreset.width;
     let LOGICAL_H = activePreset.height;
     const canvas = document.getElementById('sim-canvas');
     const bezelEl = document.getElementById('device-bezel');
     const deviceSelectEl = document.getElementById('device-selector');
+
+    // Device naming: the toolbar menu and the status pill both label devices through these helpers,
+    // reading names and metrics from the runtime's preset tables. A toolbar entry that uses a core
+    // preset's exact metrics is that core device, so it carries the core preset's name.
+    function toolbarDeviceName(toolbarPreset) {
+      const core = window.OpenPeachBrowserRuntime.DEVICE_PRESETS[toolbarPreset.runtimePresetId];
+      return core &&
+        core.width === toolbarPreset.width &&
+        core.height === toolbarPreset.height &&
+        core.scale === toolbarPreset.scale
+        ? core.name
+        : toolbarPreset.name;
+    }
+
+    function deviceLabel(name, width, height, scale, orientation) {
+      const dims = `${Math.round(width)}×${Math.round(height)} @${scale}x`;
+      return `${name} (${orientation === 'landscape' ? `${dims}, landscape` : dims})`;
+    }
+
+    function setDevicePill(label) {
+      const devicePill = document.getElementById('pill-device');
+      if (devicePill) devicePill.textContent = `Device: ${label}`;
+    }
+
+    function syncDeviceSelect(value, label) {
+      if (!deviceSelectEl) return;
+      let option = Array.from(deviceSelectEl.options).find((o) => o.value === value);
+      if (!option) {
+        option = new Option(label, value);
+        deviceSelectEl.add(option);
+      }
+      deviceSelectEl.value = value;
+    }
+
+    // The toolbar entry that is exactly the given core preset, if any.
+    function toolbarEntryForCorePreset(preset) {
+      return window.OpenPeachBrowserRuntime.DEVICE_TOOLBAR_PRESETS.find(
+        (p) => p.runtimePresetId === preset.id && toolbarDeviceName(p) === preset.name
+      );
+    }
+
+    for (const p of window.OpenPeachBrowserRuntime.DEVICE_TOOLBAR_PRESETS) {
+      deviceSelectEl.add(new Option(deviceLabel(toolbarDeviceName(p), p.width, p.height, p.scale), p.id));
+    }
+    {
+      const bootEntry = toolbarEntryForCorePreset(activePreset);
+      const bootLabel = deviceLabel(activePreset.name, activePreset.width, activePreset.height, activePreset.scale);
+      syncDeviceSelect(bootEntry ? bootEntry.id : activePreset.id, bootLabel);
+      setDevicePill(bootLabel);
+    }
     canvas.width = LOGICAL_W;
     canvas.height = LOGICAL_H;
     const dpr = window.devicePixelRatio || 1;
@@ -1675,55 +1721,112 @@
       document.getElementById('pill-gpu').textContent = 'Main-Thread Fallback';
     }
 
-    // 2. Client-side adaptive PlayoutBuffer (minTransit + p95Jitter capped at 50ms, idle bypass)
-    const playout = {
-      samples: [],
-      queue: [],
-      push(packet, nowMs) {
-        const transit = Math.max(0, nowMs - (packet.sentAtMs || nowMs));
-        this.samples.push(transit);
-        if (this.samples.length > 60) this.samples.shift();
-        const minT = Math.min(...this.samples);
-        const jitters = this.samples.map((s) => s - minT).sort((a, b) => a - b);
-        const p95 = jitters[Math.max(0, Math.min(jitters.length - 1, Math.ceil(0.95 * jitters.length) - 1))] || 0;
-        const target = Math.min(50, minT + p95);
+    // 2-3. Stream client: the page loads classic scripts only (no module graph, and the static
+    // export ships just this file plus the prebuilt runtime bundles), so this block mirrors
+    // PlayoutBuffer (packages/streaming/src/playout.ts) and applySceneDiff
+    // (packages/streaming/src/protocol.ts). packages/web/test/dashboard-stream-client.test.ts
+    // runs this exact block against the shared module to keep the two in lockstep.
+    // <dashboard-stream-client>
+    // Adaptive playout: target = minTransit + min(p95Jitter, maxBufferMs). Motion commits wait
+    // until sentAtMs + target in seq order; an idle commit bypasses the delay and releases the
+    // queued motion diffs (`flushed`), which must be applied before it.
+    function createPlayoutBuffer(options = {}) {
+      const windowSize = Math.max(1, options.windowSize ?? 60);
+      const maxBufferMs = Math.max(0, options.maxBufferMs ?? 50);
+      const round3 = (v) => Math.round(v * 1000) / 1000;
+      let samples = [];
+      let queue = [];
+      return {
+        computeMetrics() {
+          if (samples.length === 0) return { minTransitMs: 0, p95JitterMs: 0, targetDelayMs: 0 };
+          const minT = Math.min(...samples);
+          const jitters = samples.map((s) => s - minT).sort((a, b) => a - b);
+          const p95 = jitters[Math.max(0, Math.min(jitters.length - 1, Math.ceil(0.95 * jitters.length) - 1))];
+          return {
+            minTransitMs: round3(minT),
+            p95JitterMs: round3(p95),
+            targetDelayMs: round3(minT + Math.min(maxBufferMs, p95)),
+          };
+        },
+        push(packet, nowMs) {
+          const transit = Math.max(0, nowMs - packet.sentAtMs);
+          samples.push(Number.isFinite(transit) ? transit : 0);
+          if (samples.length > windowSize) samples.shift();
+          const { targetDelayMs } = this.computeMetrics();
 
-        if (!packet.inMotion) {
-          this.queue = [];
-          return { immediate: packet, delayMs: 0, bypassed: true, target };
-        }
-        const playoutAt = Math.max(nowMs, (packet.sentAtMs || nowMs) + target);
-        const delayMs = Math.max(0, playoutAt - nowMs);
-        if (delayMs <= 1 && this.queue.length === 0) {
-          return { immediate: packet, delayMs: 0, bypassed: false, target };
-        }
-        this.queue.push({ packet, playoutAt });
-        this.queue.sort((a, b) => a.playoutAt - b.playoutAt);
-        return { immediate: null, delayMs, bypassed: false, target };
-      },
-      drain(nowMs) {
-        const out = [];
-        while (this.queue.length && this.queue[0].playoutAt <= nowMs) {
-          out.push(this.queue.shift().packet);
-        }
-        return out;
-      },
-    };
+          if (!packet.inMotion) {
+            const flushed = queue.map((entry) => entry.packet);
+            queue = [];
+            return { immediate: packet, flushed, playoutAtMs: nowMs, delayMs: 0, bypassed: true, targetDelayMs };
+          }
+          const playoutAtMs = Math.max(nowMs, packet.sentAtMs + targetDelayMs);
+          if (playoutAtMs - nowMs <= 0.001 && queue.length === 0) {
+            return { immediate: packet, flushed: [], playoutAtMs: nowMs, delayMs: 0, bypassed: false, targetDelayMs };
+          }
+          // Insert by seq and keep playout times non-decreasing so diffs never play out of order.
+          let lo = 0;
+          let hi = queue.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (queue[mid].packet.seq <= packet.seq) lo = mid + 1;
+            else hi = mid;
+          }
+          const scheduledAtMs = lo > 0 ? Math.max(playoutAtMs, queue[lo - 1].playoutAtMs) : playoutAtMs;
+          queue.splice(lo, 0, { packet, playoutAtMs: scheduledAtMs });
+          for (let i = lo + 1; i < queue.length && queue[i].playoutAtMs < scheduledAtMs; i++) {
+            queue[i].playoutAtMs = scheduledAtMs;
+          }
+          return {
+            immediate: null,
+            flushed: [],
+            playoutAtMs: scheduledAtMs,
+            delayMs: round3(Math.max(0, scheduledAtMs - nowMs)),
+            bypassed: false,
+            targetDelayMs,
+          };
+        },
+        drain(nowMs) {
+          let count = 0;
+          while (count < queue.length && queue[count].playoutAtMs <= nowMs) count += 1;
+          return count === 0 ? [] : queue.splice(0, count).map((entry) => entry.packet);
+        },
+      };
+    }
 
-    // 3. Scene diff reconstruction
-    function flattenScene(node, path = '0', out = new Map()) {
+    // Scene diff reconstruction. Patch paths are 'positional' ("0.2.1", the default for packets
+    // without pathScheme) or 'keyed' (a child with a sibling-unique testID is `~<encoded testID>`).
+    function childSegments(children, scheme) {
+      if (scheme === 'positional') return children.map((_, i) => String(i));
+      const counts = new Map();
+      for (const child of children) {
+        if (child.testID !== undefined) counts.set(child.testID, (counts.get(child.testID) ?? 0) + 1);
+      }
+      return children.map((child, i) =>
+        child.testID !== undefined && counts.get(child.testID) === 1
+          ? `~${encodeURIComponent(child.testID).replace(/\./g, '%2E')}`
+          : String(i)
+      );
+    }
+
+    function flattenScene(node, scheme, path = '0', out = new Map()) {
       if (!node) return out;
       const { children = [], ...rest } = node;
-      out.set(path, { ...rest, childCount: children.length });
+      const segments = childSegments(children, scheme);
+      out.set(
+        path,
+        scheme === 'keyed'
+          ? { ...rest, childCount: children.length, childKeys: segments }
+          : { ...rest, childCount: children.length }
+      );
       for (let i = 0; i < children.length; i++) {
-        flattenScene(children[i], `${path}.${i}`, out);
+        flattenScene(children[i], scheme, `${path}.${segments[i]}`, out);
       }
       return out;
     }
 
     function applySceneDiff(prevScene, packet) {
       if (packet.isKeyframe) return packet.fullScene || null;
-      const flat = flattenScene(prevScene);
+      const flat = flattenScene(prevScene, packet.pathScheme ?? 'positional');
       for (const p of packet.patches || []) {
         if (p.op === 'remove') flat.delete(p.path);
         else if (p.op === 'upsert' && p.node) flat.set(p.path, p.node);
@@ -1731,16 +1834,19 @@
       function rebuild(path) {
         const entry = flat.get(path);
         if (!entry) return null;
-        const { childCount, ...rest } = entry;
+        const { childCount, childKeys, ...rest } = entry;
         const children = [];
         for (let i = 0; i < childCount; i++) {
-          const ch = rebuild(`${path}.${i}`);
+          const ch = rebuild(`${path}.${childKeys ? childKeys[i] : i}`);
           if (ch) children.push(ch);
         }
         return { ...rest, children };
       }
       return rebuild('0');
     }
+    // </dashboard-stream-client>
+
+    const playout = createPlayoutBuffer();
 
     let currentScene = null;
     let activeTarget = 'demo';
@@ -2069,7 +2175,8 @@
           const res = playout.push(msg, Date.now());
           const label = res.bypassed
             ? `0ms (idle bypass)`
-            : `${Math.round(res.target)}ms (motion)`;
+            : `${Math.round(res.targetDelayMs)}ms (motion)`;
+          for (const pkt of res.flushed) presentPacket(pkt, 'flushed');
           if (res.immediate) {
             presentPacket(res.immediate, label);
           } else {
@@ -2494,13 +2601,11 @@
 
       if (bezelEl) bezelEl.setAttribute('data-device', preset.id);
       fitDeviceToStage();
-      if (deviceSelectEl && deviceSelectEl.value !== preset.id) {
-        deviceSelectEl.value = preset.id;
-      }
-      const devicePill = document.getElementById('pill-device');
-      if (devicePill) {
-        devicePill.textContent = `Device: ${preset.shortLabel || preset.name}`;
-      }
+      const presetLabel = deviceLabel(preset.name, preset.width, preset.height, preset.scale);
+      const toolbarEntry = toolbarEntryForCorePreset(preset);
+      if (toolbarEntry) activeToolbarPresetId = toolbarEntry.id;
+      syncDeviceSelect(toolbarEntry ? toolbarEntry.id : preset.id, presetLabel);
+      setDevicePill(presetLabel);
 
       window.__OPENPEACH_STATE__.device = preset.id;
       window.__OPENPEACH_STATE__.safeArea = preset.safeArea;
@@ -2559,7 +2664,8 @@
     if (deviceSelectEl) {
       deviceSelectEl.addEventListener('change', (e) => {
         const nextDevice = e.target.value;
-        if (nextDevice && typeof applyToolbarDevicePreset === 'function') {
+        const isToolbarEntry = window.OpenPeachBrowserRuntime.DEVICE_TOOLBAR_PRESETS.some((p) => p.id === nextDevice);
+        if (isToolbarEntry) {
           applyToolbarDevicePreset(nextDevice, activeOrientation);
         } else if (nextDevice) {
           switchDevicePreset(nextDevice);
@@ -2571,7 +2677,7 @@
     // Track P2: SceneTree Layout Inspector, Live FPS/p95 HUD & Collaboration Toolbar
     // Works identically in Live Simulator mode and Static Mode (Offline, zero /ws).
     // ------------------------------------------------------------------------
-    let activeToolbarPresetId = 'iphone-16-pro';
+    let activeToolbarPresetId = (toolbarEntryForCorePreset(activePreset) || window.OpenPeachBrowserRuntime.resolveToolbarPreset(activeDevice)).id;
     let activeOrientation = 'portrait';
     let inspectorActive = false;
     let inspectorPinnedNode = null;
@@ -2615,7 +2721,7 @@
       const oriented =
         rtApi && typeof rtApi.getOrientedPreset === 'function'
           ? rtApi.getOrientedPreset(activeToolbarPresetId, activeOrientation)
-          : { width: LOGICAL_W, height: LOGICAL_H, safeArea: activePreset.safeArea || { top: 59, bottom: 34, left: 0, right: 0 } };
+          : { width: LOGICAL_W, height: LOGICAL_H, safeArea: activePreset.safeArea };
       const sa = oriented.safeArea;
       const w = Math.max(1, oriented.width);
       const h = Math.max(1, oriented.height);
@@ -2650,14 +2756,16 @@
         return;
       }
       const oriented = rtApi.getOrientedPreset(presetId, orientation || 'portrait');
+      const orientedName = toolbarDeviceName(oriented);
+      const orientedLabel = deviceLabel(orientedName, oriented.width, oriented.height, oriented.scale, oriented.orientation);
       activeToolbarPresetId = oriented.id;
       activeOrientation = oriented.orientation;
       activeDevice = oriented.runtimePresetId;
       activePreset = {
         ...activePreset,
         id: oriented.runtimePresetId,
-        name: oriented.name,
-        shortLabel: `${oriented.name} (${oriented.width}×${oriented.height} @${oriented.scale}x)`,
+        name: orientedName,
+        shortLabel: orientedLabel,
         width: oriented.width,
         height: oriented.height,
         scale: oriented.scale,
@@ -2671,13 +2779,8 @@
         bezelEl.setAttribute('data-orientation', oriented.orientation);
       }
       fitDeviceToStage();
-      if (deviceSelectEl && deviceSelectEl.value !== oriented.id) {
-        deviceSelectEl.value = oriented.id;
-      }
-      const devicePill = document.getElementById('pill-device');
-      if (devicePill) {
-        devicePill.textContent = `Device: ${oriented.name} (${oriented.width}×${oriented.height} ${oriented.orientation})`;
-      }
+      syncDeviceSelect(oriented.id, orientedLabel);
+      setDevicePill(orientedLabel);
       if (btnRotateDevice) {
         btnRotateDevice.classList.toggle('active', oriented.orientation === 'landscape');
         btnRotateDevice.setAttribute('aria-pressed', String(oriented.orientation === 'landscape'));

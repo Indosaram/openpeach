@@ -449,6 +449,53 @@ function skiaColor(ck, colorStr, fallback = [0, 0, 0, 0]) {
   return ck.Color4f(r, g, b, a);
 }
 
+// <worker-text-style>
+// Layout measures text with packages/core/src/skia-renderer.ts buildSkiaParagraph (Apple system
+// tracking plus wght/opsz variations); drawing with any other style makes glyph runs wider than
+// the laid-out box and wraps them. This is a classic worker with no module graph, so the rule is
+// mirrored here; packages/web/test/compositor-text-style.test.ts checks it against core layout.
+const SYSTEM_SF_FAMILIES = ['SF Pro', 'SF Pro Text', 'SF Pro Display'];
+const APPLE_SYSTEM_TRACKING = [
+  [12, undefined],
+  [13.5, -0.08],
+  [14.5, -0.15],
+  [15.5, -0.23],
+  [16.5, -0.31],
+  [17.5, -0.43],
+  [20.5, -0.45],
+  [23.5, -0.26],
+  [27.5, 0.36],
+  [33.5, 0.38],
+  [Infinity, 0.4],
+];
+
+function numericFontWeight(weight) {
+  if (weight == null) return 400;
+  const w = typeof weight === 'string' ? weight.trim().toLowerCase() : weight;
+  const named = { thin: 100, extralight: 200, ultralight: 200, light: 300, normal: 400, regular: 400, medium: 500, semibold: 600, demibold: 600, bold: 700, extrabold: 800, ultrabold: 800, heavy: 800, black: 900 };
+  if (typeof w === 'string' && named[w] !== undefined) return named[w];
+  const n = Number(w);
+  return Number.isFinite(n) && n > 0 ? n : 400;
+}
+
+function layoutTextStyleExtras(st, fontSize) {
+  const usesSystemSF = !st.fontFamily || SYSTEM_SF_FAMILIES.includes(st.fontFamily);
+  const letterSpacing =
+    typeof st.letterSpacing === 'number' && Number.isFinite(st.letterSpacing)
+      ? st.letterSpacing
+      : usesSystemSF
+        ? APPLE_SYSTEM_TRACKING.find(([maxSize]) => fontSize <= maxSize)[1]
+        : undefined;
+  return {
+    letterSpacing,
+    fontVariations: [
+      { axis: 'wght', value: numericFontWeight(st.fontWeight) },
+      { axis: 'opsz', value: fontSize },
+    ],
+  };
+}
+// </worker-text-style>
+
 function skiaFontWeight(ck, weight) {
   if (weight == null) return ck.FontWeight.Normal;
   const w = typeof weight === 'string' ? weight.trim().toLowerCase() : weight;
@@ -1596,6 +1643,7 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
                 fontFamilies: st.fontFamily ? [st.fontFamily, 'SF Pro', 'sans-serif'] : ['SF Pro', 'SF Pro Text', 'sans-serif'],
                 fontSize,
                 fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
+                ...layoutTextStyleExtras(st, fontSize),
                 heightMultiplier: heightMult,
                 halfLeading: heightMult !== undefined,
               },

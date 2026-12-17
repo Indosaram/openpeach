@@ -67,10 +67,11 @@ function toolbarPreset(
  * preset, `REFERENCE_DEVICE_METRICS`); toolbar IDs are kept stable for dashboard URLs.
  */
 export const DEVICE_TOOLBAR_PRESETS: readonly DeviceToolbarPreset[] = [
-  // iPhone 16 Pro and 17 Pro share one Xcode display profile (1206x2622 @3x, corner radius 62).
+  // iPhone 16 Pro and 17 Pro share one Xcode display profile (1206x2622 @3x, corner radius 62); the
+  // entry keeps its 'iphone-16-pro' ID for dashboard URLs but is the core iPhone 17 Pro preset.
   toolbarPreset(
     'iphone-16-pro',
-    'iPhone 16 Pro',
+    DEVICE_PRESETS['iphone-17-pro'].name,
     'iphone-17-pro',
     DEVICE_PRESETS['iphone-17-pro'],
     DEVICE_PRESETS['iphone-17-pro'].cutout.kind === 'dynamic-island'
