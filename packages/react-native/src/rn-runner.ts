@@ -56,7 +56,12 @@ import {
   type SafeAreaInsets,
 } from '../../core/src/device-presets.ts';
 import { applyDeviceToExpoBridges } from './bridges/expo-extended.ts';
-import { requestedStatusBarContentStyle, type SceneNode } from './index.ts';
+import {
+  NativeModules,
+  registerNativeModule,
+  requestedStatusBarContentStyle,
+  type SceneNode,
+} from './index.ts';
 import type { ExpoRouterManifest } from './bridges/expo-router.ts';
 import { renderRoot, type OpenPeachRoot } from './reconciler.ts';
 
@@ -817,6 +822,54 @@ export async function runReactNativeApp(
   // The bundle shares the host bridge singletons, so expo-device / expo-constants must describe this device first.
   const device = resolveDevicePreset(options.device);
   applyDeviceToExpoBridges(device);
+  // Register a clean `RNDeviceInfo` native module backed by the active device preset so
+  // `react-native-device-info` works seamlessly without requiring CocoaPods native linking.
+  if (!NativeModules.RNDeviceInfo) {
+    const deviceInfoBase: Record<string, unknown> = {
+      appName: 'OpenPeachApp',
+      appVersion: '1.0.0',
+      brand: 'Apple',
+      buildNumber: '1',
+      bundleId: 'com.openpeach.app',
+      deviceId: device.modelName ?? 'iPhone17,1',
+      deviceType: 'Handset',
+      isTablet: false,
+      model: device.modelName ?? 'iPhone 17 Pro',
+      systemName: 'iOS',
+      systemVersion: device.osVersion ?? '18.0',
+      getUniqueId: async () => 'openpeach-device-0001',
+      getUniqueIdSync: () => 'openpeach-device-0001',
+      getDeviceId: () => device.modelName ?? 'iPhone17,1',
+      getSystemName: () => 'iOS',
+      getSystemVersion: () => device.osVersion ?? '18.0',
+      getModel: () => device.modelName ?? 'iPhone 17 Pro',
+      getBrand: () => 'Apple',
+      getBundleId: () => 'com.openpeach.app',
+      getVersion: () => '1.0.0',
+      getBuildNumber: () => '1',
+      getApplicationName: () => 'OpenPeachApp',
+      getDeviceName: async () => device.modelName ?? 'iPhone 17 Pro',
+      getDeviceNameSync: () => device.modelName ?? 'iPhone 17 Pro',
+      getDeviceType: () => 'Handset',
+      isEmulator: async () => true,
+      isEmulatorSync: () => true,
+      isTabletSync: () => false,
+      hasNotch: () => true,
+      hasDynamicIsland: () => true,
+      addListener: () => {},
+      removeListeners: () => {},
+    };
+    const rnDeviceInfoProxy = new Proxy(deviceInfoBase, {
+      get(target, prop) {
+        if (typeof prop === 'string' && prop in target) return target[prop];
+        if (typeof prop === 'symbol' || prop === 'then') return undefined;
+        return typeof prop === 'string' && prop.endsWith('Sync')
+          ? () => ''
+          : async () => '';
+      },
+    });
+    registerNativeModule('RNDeviceInfo', rnDeviceInfoProxy);
+  }
   (globalThis as Record<string, unknown>).__openpeachRegisteredRoot = undefined;
   const mod = await bundle.loadModule<{
     default?: React.ComponentType;

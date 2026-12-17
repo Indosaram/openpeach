@@ -925,4 +925,197 @@ export const SecureStore: SecureStoreStatic = {
   deleteItemAsync,
 };
 
+// ============================================================================
+// `react-native-mmkv` Exports (In-Memory Sync KV Store + React Hooks)
+// ============================================================================
+
+export const Mode = {
+  SINGLE_PROCESS: 1,
+  MULTI_PROCESS: 2,
+} as const;
+
+const mmkvInstances = new Map<string, MMKV>();
+
+export class MMKV {
+  readonly id: string;
+  private readonly store = new Map<string, string | number | boolean | Uint8Array>();
+  private readonly listeners = new Set<(key: string) => void>();
+
+  constructor(config?: { id?: string; path?: string; encryptionKey?: string; mode?: number }) {
+    this.id = config?.id ?? 'mmkv.default';
+  }
+
+  private notify(key: string): void {
+    for (const listener of Array.from(this.listeners)) {
+      listener(key);
+    }
+  }
+
+  set(key: string, value: boolean | string | number | ArrayBuffer | Uint8Array): void {
+    if (value instanceof ArrayBuffer) {
+      this.store.set(key, new Uint8Array(value));
+    } else {
+      this.store.set(key, value);
+    }
+    this.notify(key);
+  }
+
+  getBoolean(key: string): boolean | undefined {
+    const val = this.store.get(key);
+    return typeof val === 'boolean' ? val : undefined;
+  }
+
+  getString(key: string): string | undefined {
+    const val = this.store.get(key);
+    return typeof val === 'string' ? val : undefined;
+  }
+
+  getNumber(key: string): number | undefined {
+    const val = this.store.get(key);
+    return typeof val === 'number' ? val : undefined;
+  }
+
+  getBuffer(key: string): Uint8Array | undefined {
+    const val = this.store.get(key);
+    return val instanceof Uint8Array ? val : undefined;
+  }
+
+  contains(key: string): boolean {
+    return this.store.has(key);
+  }
+
+  delete(key: string): void {
+    if (this.store.delete(key)) {
+      this.notify(key);
+    }
+  }
+
+  remove(key: string): boolean {
+    const existed = this.store.delete(key);
+    if (existed) this.notify(key);
+    return existed;
+  }
+
+  getAllKeys(): string[] {
+    return Array.from(this.store.keys());
+  }
+
+  clearAll(): void {
+    const keys = Array.from(this.store.keys());
+    this.store.clear();
+    for (const key of keys) this.notify(key);
+  }
+
+  recrypt(_key: string | undefined): void {}
+  trim(): void {}
+  get size(): number {
+    return this.store.size;
+  }
+
+  addOnValueChangedListener(onValueChanged: (key: string) => void): { remove: () => void } {
+    this.listeners.add(onValueChanged);
+    return {
+      remove: () => {
+        this.listeners.delete(onValueChanged);
+      },
+    };
+  }
+}
+
+export function createMMKV(config?: { id?: string; path?: string; encryptionKey?: string; mode?: number }): MMKV {
+  const id = config?.id ?? 'mmkv.default';
+  let inst = mmkvInstances.get(id);
+  if (!inst) {
+    inst = new MMKV(config);
+    mmkvInstances.set(id, inst);
+  }
+  return inst;
+}
+
+function getDefaultMMKV(instance?: MMKV): MMKV {
+  return instance ?? createMMKV();
+}
+
+export function useMMKV(config?: { id?: string; path?: string; encryptionKey?: string; mode?: number }): MMKV {
+  return createMMKV(config);
+}
+
+export function useMMKVString(
+  key: string,
+  instance?: MMKV,
+): [string | undefined, (value: string | ((current: string | undefined) => string | undefined) | undefined) => void] {
+  const mmkv = getDefaultMMKV(instance);
+  const current = mmkv.getString(key);
+  const setValue = (next: string | ((curr: string | undefined) => string | undefined) | undefined) => {
+    const resolved = typeof next === 'function' ? next(mmkv.getString(key)) : next;
+    if (resolved === undefined) mmkv.delete(key);
+    else mmkv.set(key, resolved);
+  };
+  return [current, setValue];
+}
+
+export function useMMKVNumber(
+  key: string,
+  instance?: MMKV,
+): [number | undefined, (value: number | ((current: number | undefined) => number | undefined) | undefined) => void] {
+  const mmkv = getDefaultMMKV(instance);
+  const current = mmkv.getNumber(key);
+  const setValue = (next: number | ((curr: number | undefined) => number | undefined) | undefined) => {
+    const resolved = typeof next === 'function' ? next(mmkv.getNumber(key)) : next;
+    if (resolved === undefined) mmkv.delete(key);
+    else mmkv.set(key, resolved);
+  };
+  return [current, setValue];
+}
+
+export function useMMKVBoolean(
+  key: string,
+  instance?: MMKV,
+): [boolean | undefined, (value: boolean | ((current: boolean | undefined) => boolean | undefined) | undefined) => void] {
+  const mmkv = getDefaultMMKV(instance);
+  const current = mmkv.getBoolean(key);
+  const setValue = (next: boolean | ((curr: boolean | undefined) => boolean | undefined) | undefined) => {
+    const resolved = typeof next === 'function' ? next(mmkv.getBoolean(key)) : next;
+    if (resolved === undefined) mmkv.delete(key);
+    else mmkv.set(key, resolved);
+  };
+  return [current, setValue];
+}
+
+export function useMMKVObject<T = unknown>(
+  key: string,
+  instance?: MMKV,
+): [T | undefined, (value: T | ((current: T | undefined) => T | undefined) | undefined) => void] {
+  const mmkv = getDefaultMMKV(instance);
+  const raw = mmkv.getString(key);
+  let current: T | undefined;
+  if (raw !== undefined) {
+    try {
+      current = JSON.parse(raw) as T;
+    } catch {
+      current = undefined;
+    }
+  }
+  const setValue = (next: T | ((curr: T | undefined) => T | undefined) | undefined) => {
+    const resolved = typeof next === 'function' ? (next as (c: T | undefined) => T | undefined)(current) : next;
+    if (resolved === undefined) mmkv.delete(key);
+    else mmkv.set(key, JSON.stringify(resolved));
+  };
+  return [current, setValue];
+}
+
+export function useMMKVBuffer(
+  key: string,
+  instance?: MMKV,
+): [Uint8Array | undefined, (value: Uint8Array | undefined) => void] {
+  const mmkv = getDefaultMMKV(instance);
+  return [
+    mmkv.getBuffer(key),
+    (next) => {
+      if (next === undefined) mmkv.delete(key);
+      else mmkv.set(key, next);
+    },
+  ];
+}
+
 export default AsyncStorage;

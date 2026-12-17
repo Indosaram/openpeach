@@ -84,6 +84,14 @@ export const Extrapolation = {
 
 export const Extrapolate = Extrapolation;
 
+export const ReduceMotion = {
+  System: 'system',
+  Always: 'always',
+  Never: 'never',
+} as const;
+
+export type ReduceMotionType = (typeof ReduceMotion)[keyof typeof ReduceMotion];
+
 export type ExtrapolationType = (typeof Extrapolation)[keyof typeof Extrapolation];
 
 export type ExtrapolationConfig =

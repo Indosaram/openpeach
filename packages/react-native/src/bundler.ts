@@ -223,7 +223,10 @@ export function createMetroCompatPlugin(
     name: 'openpeach-metro-compat',
     setup(build) {
       // 1. Authoritative resolution: explicit aliases > real React / RN > unified BRIDGE_REGISTRY
-      build.onResolve({ filter: /^[^./]/ }, (args) => {
+      // Exclude `#`-prefixed package.json subpath imports (e.g. `#platform`): in Bun's bundler,
+      // any `onResolve` filter matching a `#`-subpath import that returns `undefined` drops the
+      // package.json `imports` lookup instead of falling through.
+      build.onResolve({ filter: /^[^./#]/ }, (args) => {
         if (args.path in extraAliases) {
           return { path: path.resolve(extraAliases[args.path]!) };
         }
@@ -255,7 +258,8 @@ export function createMetroCompatPlugin(
 
       // 3. Keep host React, OpenPeach RN runtime, and all implemented bridge entrypoints
       // external so bundled ESM files share the exact same singleton instances as the host.
-      build.onResolve({ filter: /.*/ }, (args) => {
+      // Exclude `#`-prefixed package.json subpath imports so Bun resolves them natively.
+      build.onResolve({ filter: /^[^#]/ }, (args) => {
         const bridgeEntrypoints = getImplementedBridgeEntrypoints();
         if (
           realReactPaths.has(args.path) ||
@@ -349,11 +353,12 @@ export function createMetroCompatPlugin(
         registerCommunityStubFallback(build, extraAliases, options.diagnosticsSink);
       }
 
-      // Metro parses `.js` files as JSX by default (e.g., Expo's `App.js`) and strips
-      // Flow type annotations from plain `.js` files (including inside `node_modules`).
+      // Metro parses `.js` files as JSX by default (e.g., Expo's `App.js`), strips
+      // Flow type annotations from plain `.js` files (including inside `node_modules`),
+      // and tolerates Babel/bob-emitted ESM re-exports pointing at empty type-only `.js` files.
       build.onLoad({ filter: /\.js$/ }, async (args) => {
         const raw = await Bun.file(args.path).text();
-        const contents = maybeStripFlowTypes(raw);
+        const contents = stripEmptyModuleReexports(maybeStripFlowTypes(raw), args.path);
         return {
           contents,
           loader: 'jsx',
@@ -2761,3 +2766,71 @@ function maybeStripFlowTypes(source: string): string {
     return stripFlowTypes(source);
   }
 }
+
+function resolveRelativeJsTarget(fromFilePath: string, specifier: string): string | null {
+  const base = path.resolve(path.dirname(fromFilePath), specifier);
+  const candidates = [
+    base,
+    `${base}.ios.js`,
+    `${base}.native.js`,
+    `${base}.js`,
+    `${base}.mjs`,
+    path.join(base, 'index.js'),
+    path.join(base, 'index.mjs'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore missing candidate
+    }
+  }
+  return null;
+}
+
+function isRuntimeEmptyJsModule(content: string): boolean {
+  // Strip block comments, line comments, `"use strict"` directives, empty `export {}`, and semicolons/whitespace.
+  const stripped = content
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\r\n]*/g, '')
+    .replace(/(['"])use strict\1\s*;?/g, '')
+    .replace(/\bexport\s*\{\s*\}\s*;?/g, '')
+    .replace(/[\s;]+/g, '');
+  return stripped.length === 0;
+}
+
+const RELATIVE_NAMED_REEXPORT_REGEX =
+  /\bexport\s*\{[^}]*\}\s*from\s*(['"])(\.\.?\/[^'"]+)\1\s*;?/g;
+
+/**
+ * Strips ESM named re-exports (`export { Foo, Bar } from "./types"`) from plain
+ * `.js` modules when the resolved relative target file is runtime-empty (e.g. a
+ * TypeScript `types.ts` compiled by Babel / `react-native-builder-bob` without
+ * `export type`, leaving an empty `types.js` that strict ESM bundlers reject).
+ */
+export function stripEmptyModuleReexports(source: string, filePath: string): string {
+  if (!source.includes('export') || !source.includes('from')) {
+    return source;
+  }
+  const emptyCache = new Map<string, boolean>();
+  return source.replace(RELATIVE_NAMED_REEXPORT_REGEX, (match, _quote: string, specifier: string) => {
+    let isEmpty = emptyCache.get(specifier);
+    if (isEmpty === undefined) {
+      const targetPath = resolveRelativeJsTarget(filePath, specifier);
+      if (!targetPath) {
+        isEmpty = false;
+      } else {
+        try {
+          isEmpty = isRuntimeEmptyJsModule(fs.readFileSync(targetPath, 'utf8'));
+        } catch {
+          isEmpty = false;
+        }
+      }
+      emptyCache.set(specifier, isEmpty);
+    }
+    return isEmpty ? blankPreservingNewlines(match) : match;
+  });
+}
+

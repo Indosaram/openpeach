@@ -6,6 +6,11 @@
  */
 
 import React from 'react';
+
+// React Native / Metro always defines `__DEV__` on the global object.
+if (typeof (globalThis as Record<string, unknown>).__DEV__ === 'undefined') {
+  (globalThis as Record<string, unknown>).__DEV__ = false;
+}
 import {
   buildIOSAlertDialog,
   buildIOSBackdrop,
@@ -1224,6 +1229,14 @@ export const AccessibilityInfo = {
   setAccessibilityFocus(_reactTag: number): void {},
 };
 
+const appStateListeners = listenerRegistry<string>();
+export const AppState = {
+  currentState: 'active' as 'active' | 'background' | 'inactive' | 'unknown' | 'extension',
+  isAvailable: true,
+  addEventListener: (event: string, handler: (state: string) => void) =>
+    appStateListeners.add(event, handler),
+};
+
 /** UIManager: only the host components registered here exist as native view managers. */
 export const UIManager = {
   getViewManagerConfig: (_viewManagerName: string): null => null,
@@ -1580,6 +1593,381 @@ export const NativeModules: Record<string, Record<string, unknown> | undefined> 
     },
   }
 );
+
+export interface NativeEventSubscription {
+  remove: () => void;
+}
+
+/**
+ * Standard React Native `NativeEventEmitter` compatible with native modules
+ * (and safe when `nativeModule` is undefined in headless/web environments).
+ */
+export class NativeEventEmitter {
+  private readonly _nativeModule: Record<string, unknown> | null | undefined;
+  private readonly _listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+
+  constructor(nativeModule?: Record<string, unknown> | null) {
+    this._nativeModule = nativeModule;
+  }
+
+  addListener(
+    eventType: string,
+    listener: (...args: unknown[]) => void,
+    context?: unknown,
+  ): NativeEventSubscription {
+    const bound = context !== undefined ? listener.bind(context) : listener;
+    let set = this._listeners.get(eventType);
+    if (!set) {
+      set = new Set();
+      this._listeners.set(eventType, set);
+    }
+    set.add(bound);
+    const addNative = this._nativeModule?.addListener;
+    if (typeof addNative === 'function') {
+      try {
+        (addNative as (eventName: string) => void)(eventType);
+      } catch {
+        // ignore native stub error
+      }
+    }
+    return {
+      remove: () => {
+        set?.delete(bound);
+        const removeNative = this._nativeModule?.removeListeners;
+        if (typeof removeNative === 'function') {
+          try {
+            (removeNative as (count: number) => void)(1);
+          } catch {
+            // ignore
+          }
+        }
+      },
+    };
+  }
+
+  removeAllListeners(eventType?: string): void {
+    if (eventType === undefined) {
+      this._listeners.clear();
+      return;
+    }
+    const count = this._listeners.get(eventType)?.size ?? 0;
+    this._listeners.delete(eventType);
+    const removeNative = this._nativeModule?.removeListeners;
+    if (count > 0 && typeof removeNative === 'function') {
+      try {
+        (removeNative as (n: number) => void)(count);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  removeSubscription(subscription: NativeEventSubscription | null | undefined): void {
+    subscription?.remove();
+  }
+
+  listenerCount(eventType: string): number {
+    return this._listeners.get(eventType)?.size ?? 0;
+  }
+
+  emit(eventType: string, ...args: unknown[]): void {
+    const set = this._listeners.get(eventType);
+    if (!set) return;
+    for (const listener of Array.from(set)) {
+      listener(...args);
+    }
+  }
+}
+
+export const DeviceEventEmitter = new NativeEventEmitter();
+
+// Expo Modules Core JSI global (`globalThis.expo`) expected by Expo SDK 52+ packages
+// (e.g. `expo-modules-core`, `expo-localization`, `expo-splash-screen`, `expo-system-ui`).
+class ExpoGlobalEventEmitter extends NativeEventEmitter {
+  removeListener(eventType: string, listener: (...args: unknown[]) => void): void {
+    const map = (this as unknown as { _listeners: Map<string, Set<(...args: unknown[]) => void>> })._listeners;
+    map.get(eventType)?.delete(listener);
+  }
+}
+class ExpoGlobalNativeModule extends ExpoGlobalEventEmitter {}
+class ExpoGlobalSharedObject extends ExpoGlobalEventEmitter {
+  release(): void {}
+}
+class ExpoGlobalSharedRef extends ExpoGlobalSharedObject {
+  nativeRefType = 'unknown';
+}
+
+const expoDefaultModuleCache = new Map<string, Record<string, unknown>>();
+
+function createDefaultExpoNativeModule(moduleName: string): Record<string, unknown> {
+  const existing = expoDefaultModuleCache.get(moduleName);
+  if (existing) return existing;
+  const instance = new ExpoGlobalNativeModule() as unknown as Record<string, unknown>;
+  if (moduleName === 'ExpoLinking') {
+    instance.getLinkingURL = () => null;
+  } else if (moduleName === 'ExpoLocalization') {
+    instance.getLocales = () => [
+      {
+        languageTag: 'en-US',
+        languageCode: 'en',
+        regionCode: 'US',
+        textDirection: 'ltr',
+        digitGroupingSeparator: ',',
+        decimalSeparator: '.',
+        measurementSystem: 'us',
+        currencyCode: 'USD',
+        currencySymbol: '$',
+        temperatureUnit: 'fahrenheit',
+      },
+    ];
+    instance.getCalendars = () => [
+      {
+        calendar: 'gregory',
+        timeZone: 'America/Los_Angeles',
+        uses24hourClock: false,
+        firstWeekday: 1,
+      },
+    ];
+  }
+  const proxied = new Proxy(instance, {
+    get(target, prop, receiver) {
+      if (prop in target) return Reflect.get(target, prop, receiver);
+      if (typeof prop === 'symbol' || prop === 'then' || prop === '__esModule') return undefined;
+      return (..._args: unknown[]) => undefined;
+    },
+  });
+  expoDefaultModuleCache.set(moduleName, proxied);
+  return proxied;
+}
+
+const expoModulesProxy = new Proxy(
+  {} as Record<string, Record<string, unknown> | undefined>,
+  {
+    get(_target, prop) {
+      if (typeof prop !== 'string') return undefined;
+      return NativeModules[prop] ?? createDefaultExpoNativeModule(prop);
+    },
+    has(_target, prop) {
+      return typeof prop === 'string';
+    },
+  },
+);
+
+if (typeof (globalThis as Record<string, unknown>).expo === 'undefined') {
+  (globalThis as Record<string, unknown>).expo = {
+    EventEmitter: ExpoGlobalEventEmitter,
+    NativeModule: ExpoGlobalNativeModule,
+    SharedObject: ExpoGlobalSharedObject,
+    SharedRef: ExpoGlobalSharedRef,
+    modules: expoModulesProxy,
+  };
+}
+
+// React Native deep-import globals (`globalThis.nativeModuleProxy` and `globalThis.__turboModuleProxy`)
+// used by upstream `react-native/Libraries/BatchedBridge/NativeModules.js` and `TurboModuleRegistry.js`
+// when third-party libraries deep-import `react-native/Libraries/*` subpaths.
+const DEFAULT_BUILTIN_TURBO_MODULES: Record<string, Record<string, unknown>> = {
+  PlatformConstants: {
+    getConstants: () => ({
+      forceTouchAvailable: false,
+      interfaceIdiom: 'phone',
+      isTesting: false,
+      osVersion: String(Platform.Version ?? '18.0'),
+      reactNativeVersion: { major: 0, minor: 80, patch: 0, prerelease: null },
+      systemName: 'iOS',
+    }),
+  },
+  SourceCode: {
+    getConstants: () => ({
+      scriptURL: 'http://localhost:8081/index.bundle?platform=ios',
+    }),
+  },
+  StatusBarManager: {
+    getConstants: () => ({ HEIGHT: 54 }),
+    getHeight: (cb: (result: { height: number }) => void) => cb?.({ height: 54 }),
+    setStyle: () => {},
+    setHidden: () => {},
+    setNetworkActivityIndicatorVisible: () => {},
+  },
+  DeviceInfo: {
+    getConstants: () => ({
+      Dimensions: {
+        window: Dimensions.get('window'),
+        screen: Dimensions.get('screen'),
+      },
+      isIPhoneX_deprecated: true,
+    }),
+  },
+  UIManager: {
+    getConstants: () => ({}),
+    getConstantsForViewManager: () => ({}),
+    getDefaultEventTypes: () => [],
+    getViewManagerConfig: () => ({ Constants: {}, Commands: {}, NativeProps: {} }),
+    hasViewManagerConfig: () => true,
+    measure: (_tag: number, cb?: (x: number, y: number, w: number, h: number, px: number, py: number) => void) =>
+      cb?.(0, 0, 0, 0, 0, 0),
+    measureInWindow: (_tag: number, cb?: (x: number, y: number, w: number, h: number) => void) =>
+      cb?.(0, 0, 0, 0),
+    measureLayout: (_tag: number, _rel: number, _onFail?: () => void, onSuccess?: (x: number, y: number, w: number, h: number) => void) =>
+      onSuccess?.(0, 0, 0, 0),
+    dispatchViewManagerCommand: () => {},
+    createView: () => {},
+    updateView: () => {},
+    manageChildren: () => {},
+    setChildren: () => {},
+    configureNextLayoutAnimation: () => {},
+  },
+  KeyboardObserver: {
+    addListener: () => {},
+    removeListeners: () => {},
+  },
+  Appearance: {
+    getColorScheme: () => Appearance.getColorScheme(),
+    setColorScheme: (scheme: 'light' | 'dark' | null) => setColorScheme(scheme ?? 'light'),
+    addListener: () => {},
+    removeListeners: () => {},
+  },
+  AppState: {
+    getConstants: () => ({ initialAppState: 'active' }),
+    getCurrentAppState: (success?: (state: { app_state: string }) => void) =>
+      success?.({ app_state: 'active' }),
+    addListener: () => {},
+    removeListeners: () => {},
+  },
+  SettingsManager: {
+    getConstants: () => ({ settings: { AppleLocale: 'en_US', AppleLanguages: ['en-US'] } }),
+    setValues: () => {},
+    deleteValues: () => {},
+  },
+  I18nManager: {
+    getConstants: () => ({ isRTL: false, doLeftAndRightSwapInRTL: true, localeIdentifier: 'en_US' }),
+    allowRTL: () => {},
+    forceRTL: () => {},
+    swapLeftAndRightInRTL: () => {},
+  },
+};
+
+const fallbackTurboModuleCache = new Map<string, Record<string, unknown>>();
+
+function getFallbackTurboModule(name: string): Record<string, unknown> | null {
+  if (name === 'NativeReactNativeFeatureFlagsCxx') return null;
+  const cached = fallbackTurboModuleCache.get(name);
+  if (cached) return cached;
+  const mod = new Proxy(
+    {
+      getConstants: () => ({}),
+      addListener: () => {},
+      removeListeners: () => {},
+    } as Record<string, unknown>,
+    {
+      get(target, prop) {
+        if (typeof prop === 'string' && prop in target) return target[prop];
+        if (typeof prop === 'symbol' || prop === 'then' || prop === '__esModule') return undefined;
+        return (..._args: unknown[]) => undefined;
+      },
+    },
+  );
+  fallbackTurboModuleCache.set(name, mod);
+  return mod;
+}
+
+if (typeof (globalThis as Record<string, unknown>).nativeModuleProxy === 'undefined') {
+  (globalThis as Record<string, unknown>).nativeModuleProxy = NativeModules;
+}
+if (typeof (globalThis as Record<string, unknown>).__turboModuleProxy === 'undefined') {
+  (globalThis as Record<string, unknown>).__turboModuleProxy = (name: string) =>
+    NativeModules[name] ?? DEFAULT_BUILTIN_TURBO_MODULES[name] ?? getFallbackTurboModule(name);
+}
+
+const IOS_SEMANTIC_PLATFORM_COLORS: Readonly<Record<string, string>> = {
+  link: '#007AFF',
+  systemBlue: '#007AFF',
+  systemGreen: '#34C759',
+  systemRed: '#FF3B30',
+  systemOrange: '#FF9500',
+  systemYellow: '#FFCC00',
+  systemGray: '#8E8E93',
+  systemGray2: '#AEAEB2',
+  systemGray3: '#C7C7CC',
+  systemGray4: '#D1D1D6',
+  systemGray5: '#E5E5EA',
+  systemGray6: '#F2F2F7',
+  label: '#000000',
+  secondaryLabel: '#3C3C4399',
+  tertiaryLabel: '#3C3C434D',
+  placeholderText: '#3C3C434D',
+  separator: '#3C3C434A',
+  opaqueSeparator: '#C6C6C8',
+  systemBackground: '#FFFFFF',
+  secondarySystemBackground: '#F2F2F7',
+  tertiarySystemBackground: '#FFFFFF',
+  systemGroupedBackground: '#F2F2F7',
+  secondarySystemGroupedBackground: '#FFFFFF',
+};
+
+/** Standard React Native `PlatformColor(...names)` for iOS semantic colors. */
+export function PlatformColor(...names: string[]): string {
+  for (const name of names) {
+    const mapped = IOS_SEMANTIC_PLATFORM_COLORS[name];
+    if (mapped) return mapped;
+  }
+  return '#000000';
+}
+
+/** Standard React Native `DynamicColorIOS({ light, dark })` helper. */
+export function DynamicColorIOS(tuple: { light: string; dark: string }): string {
+  return Appearance.getColorScheme() === 'dark' ? tuple.dark : tuple.light;
+}
+
+/** Standard React Native `processColor(color)` helper (packs CSS hex/named/rgba into 0xAARRGGBB). */
+export function processColor(color: unknown): number | null {
+  if (color === null || color === undefined) return null;
+  if (typeof color === 'number' && Number.isFinite(color)) return color >>> 0;
+  if (typeof color !== 'string') return null;
+  const s = color.trim().toLowerCase();
+  if (!s || s === 'transparent') return 0x00000000;
+  if (s === 'black') return 0xff000000;
+  if (s === 'white') return 0xffffffff;
+  if (s.startsWith('#')) {
+    const hex = s.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0]! + hex[0]!, 16);
+      const g = parseInt(hex[1]! + hex[1]!, 16);
+      const b = parseInt(hex[2]! + hex[2]!, 16);
+      const a = hex.length === 4 ? parseInt(hex[3]! + hex[3]!, 16) : 255;
+      return ((a << 24) | (r << 16) | (g << 8) | b) >>> 0;
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) : 255;
+      return ((a << 24) | (r << 16) | (g << 8) | b) >>> 0;
+    }
+  }
+  return 0xff000000;
+}
+
+export const TurboModuleRegistry = {
+  get<T = Record<string, unknown>>(name: string): T | null {
+    const proxy = (globalThis as Record<string, unknown>).__turboModuleProxy;
+    if (typeof proxy === 'function') {
+      const mod = (proxy as (n: string) => unknown)(name);
+      if (mod != null) return mod as T;
+    }
+    const legacy = NativeModules[name] ?? DEFAULT_BUILTIN_TURBO_MODULES[name];
+    return (legacy ?? null) as T | null;
+  },
+  getEnforcing<T = Record<string, unknown>>(name: string): T {
+    const mod = TurboModuleRegistry.get<T>(name);
+    if (mod == null) {
+      throw new Error(
+        `TurboModuleRegistry.getEnforcing(...): '${name}' could not be found.`,
+      );
+    }
+    return mod;
+  },
+};
 
 // ============================================================================
 // React-Compatible JSX Runtime (createElement / jsx / jsxs / jsxDEV / Fragment)
@@ -2294,6 +2682,13 @@ export default {
   StyleSheet,
   Animated,
   NativeModules,
+  NativeEventEmitter,
+  DeviceEventEmitter,
+  TurboModuleRegistry,
+  PlatformColor,
+  DynamicColorIOS,
+  processColor,
+  AppState,
 };
 
 export {

@@ -3,7 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import React from 'react';
 import { afterAll, describe, expect, test } from 'bun:test';
-import { bundleReactNativeApp, hasFlowPragma, stripFlowTypes } from '../src/bundler.ts';
+import {
+  bundleReactNativeApp,
+  hasFlowPragma,
+  stripEmptyModuleReexports,
+  stripFlowTypes,
+} from '../src/bundler.ts';
 import {
   bundleResolvedReactNativeProject,
   resolveLocalNodeModule,
@@ -439,5 +444,87 @@ export default function DirectFlow(props: Props): React.Node {
 
     const wildcardCjs = resolveLocalNodeModule(projectDir, '@acme/telemetry/plugins/http', 'ios', 'commonjs');
     expect(wildcardCjs?.entryPath).toBe(path.join(pkgDir, 'dist', 'plugins', 'http.cjs'));
+  });
+
+  test('stripEmptyModuleReexports erases type-only re-exports targeting runtime-empty .js files (react-native-builder-bob)', async () => {
+    const projectDir = makeTempDir('openpeach-empty-reexport-');
+    const pkgDir = path.join(projectDir, 'node_modules', 'demo-edge-to-edge', 'dist', 'module');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ name: 'demo-app', version: '1.0.0', main: 'App.js' }),
+    );
+    fs.writeFileSync(
+      path.join(projectDir, 'node_modules', 'demo-edge-to-edge', 'package.json'),
+      JSON.stringify({ name: 'demo-edge-to-edge', version: '1.0.0', module: 'dist/module/index.js' }),
+    );
+    const indexPath = path.join(pkgDir, 'index.js');
+    const indexSrc = [
+      '"use strict";',
+      'export { SystemBars } from "./SystemBars";',
+      'export { SystemBarStyle, SystemBarsProps } from "./types";',
+      '//# sourceMappingURL=index.js.map',
+    ].join('\n');
+    fs.writeFileSync(indexPath, indexSrc);
+    fs.writeFileSync(path.join(pkgDir, 'SystemBars.js'), 'export const SystemBars = () => "bars";\n');
+    fs.writeFileSync(path.join(pkgDir, 'types.js'), '"use strict";\n//# sourceMappingURL=types.js.map\n');
+
+    const cleaned = stripEmptyModuleReexports(indexSrc, indexPath);
+    expect(cleaned).toContain('export { SystemBars } from "./SystemBars";');
+    expect(cleaned).not.toContain('SystemBarStyle');
+
+    fs.writeFileSync(
+      path.join(projectDir, 'App.js'),
+      'import { SystemBars } from "demo-edge-to-edge";\nexport default function App() { return SystemBars(); }\n',
+    );
+    const resolved = resolveReactNativeProject(projectDir);
+    const bundled = await bundleResolvedReactNativeProject(resolved);
+    const mod = await bundled.loadModule<{ default: () => string }>();
+    expect(mod.default()).toBe('bars');
+  });
+
+  test('bundles packages using package.json #subpath imports (e.g. #platform) without dropping declarations', async () => {
+    const projectDir = makeTempDir('openpeach-hash-imports-');
+    const pkgDir = path.join(projectDir, 'node_modules', '@acme', 'otel-like');
+    fs.mkdirSync(path.join(pkgDir, 'dist', 'node'), { recursive: true });
+    fs.writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ name: 'hash-app', version: '1.0.0', main: 'App.js' }),
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      JSON.stringify({
+        name: '@acme/otel-like',
+        version: '1.0.0',
+        exports: { '.': './dist/index.mjs' },
+        imports: {
+          '#platform': {
+            node: './dist/node/base.mjs',
+            default: './dist/node/base.mjs',
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, 'dist', 'node', 'base.mjs'),
+      'export class InstrumentationBase { constructor(n) { this.name = n; } }\n',
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, 'dist', 'index.mjs'),
+      'import { InstrumentationBase } from "#platform";\nexport { InstrumentationBase };\n',
+    );
+    fs.writeFileSync(
+      path.join(projectDir, 'App.js'),
+      [
+        'import { InstrumentationBase } from "@acme/otel-like";',
+        'class Sub extends InstrumentationBase {}',
+        'export default function App() { return new Sub("ok").name; }',
+      ].join('\n'),
+    );
+
+    const resolved = resolveReactNativeProject(projectDir);
+    const bundled = await bundleResolvedReactNativeProject(resolved);
+    const mod = await bundled.loadModule<{ default: () => string }>();
+    expect(mod.default()).toBe('ok');
   });
 });

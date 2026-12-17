@@ -2812,8 +2812,9 @@ export function createProjectResolverPlugin(
       });
 
       // 6. tsconfig.json path aliases (covers both assets like `@/assets/*` and source modules like `@/*`)
+      // Exclude `#`-prefixed package.json subpath imports so Bun resolves `package.json#imports` natively.
       if (Object.keys(resolved.tsconfigPaths).length > 0) {
-        build.onResolve({ filter: /^[^./]/ }, (args) => {
+        build.onResolve({ filter: /^[^./#]/ }, (args) => {
           const targets = resolveTsconfigAlias(args.path, resolved.projectDir, resolved.tsconfigPaths);
           for (const target of targets) {
             if (STATIC_ASSET_EXT_REGEX.test(target) && isFile(target)) {
@@ -2903,7 +2904,8 @@ export function createProjectResolverPlugin(
       });
 
       // 8. Local project `node_modules` pure-JS package resolution (plus optional external overlay dirs)
-      build.onResolve({ filter: /^[^./]/ }, (args) => {
+      // Exclude `#`-prefixed package.json subpath imports so Bun resolves `package.json#imports` natively.
+      build.onResolve({ filter: /^[^./#]/ }, (args) => {
         const parsed = parsePackageSpecifier(args.path);
         if (
           !parsed ||
