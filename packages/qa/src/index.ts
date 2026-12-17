@@ -18,6 +18,8 @@ export {
   NetworkReplayTape,
   NetworkReplayMissError,
   normalizeReplayUrl,
+  hashReplayRequestBody,
+  type ReplayRequestBody,
   type RecordedResponse,
   type RecordResponseInput,
   type NetworkReplayEntry,

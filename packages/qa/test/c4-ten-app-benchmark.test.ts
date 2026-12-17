@@ -54,7 +54,9 @@ const EVIDENCE_JSON_PATH = path.join(EVIDENCE_DIR, 'task-21-openpeach-1-0-comple
 const CLI_ENTRY = path.join(REPO_ROOT, 'packages/cli/src/cli.ts');
 
 // Match iOS Simulator San Francisco font baselines when running on macOS
-if (process.platform === 'darwin' && process.env.OPENPEACH_USE_SYSTEM_FONTS === undefined) {
+const forcedSystemFonts =
+  process.platform === 'darwin' && process.env.OPENPEACH_USE_SYSTEM_FONTS === undefined;
+if (forcedSystemFonts) {
   process.env.OPENPEACH_USE_SYSTEM_FONTS = '1';
 }
 
@@ -232,6 +234,8 @@ async function stopProcessGracefully(
 }
 
 afterAll(() => {
+  // Later test files in the same `bun test` process must not inherit the forced font policy.
+  if (forcedSystemFonts) delete process.env.OPENPEACH_USE_SYSTEM_FONTS;
   for (const dir of tempDirsToCleanup) {
     try {
       fs.rmSync(dir, { recursive: true, force: true });

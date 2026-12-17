@@ -106,7 +106,7 @@ describe('simctl-oracle (Real Xcode iOS Simulator Oracle Harness)', () => {
     expect(report.passed).toBe(true);
   }, 30_000);
 
-  test('synthetic 0.25% perturbation passes (< 1.0%) and writes valid magenta diff heatmap PNG + JSON report', async () => {
+  test('synthetic 0.25% perturbation passes (< 1.0%) and writes valid diff heatmap PNG + JSON report', async () => {
     const totalPixels = expectedShot.width * expectedShot.height;
     const targetDiffPixels = Math.round(totalPixels * 0.0025); // 0.25%
     const perturbedRgba = perturbRgbaPatch(expectedShot.rgba, targetDiffPixels);
@@ -126,7 +126,7 @@ describe('simctl-oracle (Real Xcode iOS Simulator Oracle Harness)', () => {
     expect(report.diffPercent).toBeCloseTo(0.25, 2);
     expect(report.passed).toBe(true);
 
-    // Verify heatmap PNG signature, dimensions, and magenta (#FF00FF) pixels
+    // Verify heatmap PNG signature, dimensions, and canonical diff-colour (255,45,85) pixels
     const heatmapBytes = new Uint8Array(await Bun.file(DIFF_HEATMAP_PATH).arrayBuffer());
     expect(Array.from(heatmapBytes.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -134,18 +134,18 @@ describe('simctl-oracle (Real Xcode iOS Simulator Oracle Harness)', () => {
     expect(decodedHeatmap.width).toBe(1206);
     expect(decodedHeatmap.height).toBe(2622);
 
-    let magentaPixels = 0;
+    let diffColourPixels = 0;
     for (let i = 0; i < decodedHeatmap.rgba.length; i += 4) {
       if (
         decodedHeatmap.rgba[i] === 255 &&
-        decodedHeatmap.rgba[i + 1] === 0 &&
-        decodedHeatmap.rgba[i + 2] === 255 &&
+        decodedHeatmap.rgba[i + 1] === 45 &&
+        decodedHeatmap.rgba[i + 2] === 85 &&
         decodedHeatmap.rgba[i + 3] === 255
       ) {
-        magentaPixels += 1;
+        diffColourPixels += 1;
       }
     }
-    expect(magentaPixels).toBe(targetDiffPixels);
+    expect(diffColourPixels).toBe(targetDiffPixels);
 
     // Verify JSON report on disk
     const reportJson = (await Bun.file(ORACLE_REPORT_PATH).json()) as typeof report;
@@ -211,4 +211,34 @@ describe('simctl-oracle (Real Xcode iOS Simulator Oracle Harness)', () => {
     expect(multi.maxObservedDiffPercent).toBeCloseTo(2.5, 2);
     expect(multi.averageDiffPercent).toBeCloseTo(1.25, 2);
   }, 30_000);
+});
+
+describe('gradeAgainstSimulator ignore bands', () => {
+  test('diffPercent is computed over graded (unmasked) pixels only', async () => {
+    const width = 100;
+    const height = 1000;
+    const expectedRgba = new Uint8Array(width * height * 4).fill(255);
+    const actualRgba = new Uint8Array(expectedRgba);
+    // 893 differing pixels inside the graded rows (1000 - 100 - 50 = 850 rows -> 85,000 px)
+    for (let i = 0; i < 893; i++) actualRgba[(200 * width + i) * 4] = 0;
+    // Differences inside the masked bands must not count
+    for (let i = 0; i < 500; i++) actualRgba[i * 4] = 0;
+
+    const report = await gradeAgainstSimulator({
+      screenName: 'ignore-band-denominator',
+      expectedRgba,
+      actualRgba,
+      width,
+      height,
+      ignoreTopPx: 100,
+      ignoreBottomPx: 50,
+      diffHeatmapOutPath: registerTemp('ignore-band-heatmap.png'),
+    });
+
+    expect(report.diffPixels).toBe(893);
+    expect(report.totalPixels).toBe(100_000);
+    expect(report.gradedPixels).toBe(85_000);
+    expect(report.diffPercent).toBeCloseTo((893 / 85_000) * 100, 9);
+    expect(report.passed).toBe(false);
+  });
 });

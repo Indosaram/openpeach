@@ -32,9 +32,15 @@ import { NetworkReplayTape } from '../src/network-replay.ts';
 import { gradeAgainstSimulator } from '../src/simctl-oracle.ts';
 
 // Match iOS Simulator San Francisco font baselines when running on macOS
-if (process.platform === 'darwin' && process.env.OPENPEACH_USE_SYSTEM_FONTS === undefined) {
+const forcedSystemFonts =
+  process.platform === 'darwin' && process.env.OPENPEACH_USE_SYSTEM_FONTS === undefined;
+if (forcedSystemFonts) {
   process.env.OPENPEACH_USE_SYSTEM_FONTS = '1';
 }
+// Later test files in the same `bun test` process must not inherit the forced font policy.
+afterAll(() => {
+  if (forcedSystemFonts) delete process.env.OPENPEACH_USE_SYSTEM_FONTS;
+});
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EXTERNAL_APPS_ROOT = resolveExternalAppsRoot(REPO_ROOT);
@@ -150,15 +156,15 @@ async function renderSceneTreeAtViewport(
       }),
       { x: 0, y: 0, width: logicalWidth, height: 54 }
     );
-    screenLayout = {
-      type: 'View',
-      testID: 'openpeach-rn-screen',
-      style: { backgroundColor },
-      modelRect: { ...viewport },
-      presentationRect: { ...viewport },
-      presentationTransform: { translateX: 0, translateY: 0, scale: 1, opacity: 1 },
-      children: [laidOutApp, statusBar],
-    };
+    const screenFrame = computeLayout(
+      {
+        type: 'View',
+        testID: 'openpeach-rn-screen',
+        style: { backgroundColor, width: logicalWidth, height: logicalHeight },
+      },
+      viewport
+    );
+    screenLayout = { ...screenFrame, children: [laidOutApp, statusBar] };
   } finally {
     restoreMeasurer();
   }
@@ -282,7 +288,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
         let restoreFetch: (() => void) | null = null;
         let tape: NetworkReplayTape | null = null;
         if (app.id === 'rn-query-boilerplate') {
-          resetStorageBridges({ mode: 'memory' });
+          resetStorageBridges();
         }
         if (app.networkReplayFixture) {
           tape = NetworkReplayTape.loadFromFile(
@@ -327,7 +333,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
               diffPercent: res.gradeReport!.diffPercent,
               renderTimeMs,
               passed: res.gradeReport!.passed,
-              baselinePng: app.baselinePng,
+              baselinePng: path.relative(REPO_ROOT, absBaselinePng),
               openpeachPng: openpeachPngPath,
               diffPng: diffPngPath,
             });
@@ -680,7 +686,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Com
           diffPercent: grade.diffPercent,
           renderTimeMs,
           passed: grade.passed,
-          baselinePng: app.baselinePng,
+          baselinePng: path.relative(REPO_ROOT, absBaselinePng),
           openpeachPng: openpeachPngPath,
           diffPng: diffPngPath,
         });

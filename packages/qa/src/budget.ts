@@ -34,6 +34,8 @@ export interface ByteBudgetReport {
   /** Exact bytes exceeding total budget (`Math.max(0, totalDeltaBytes)`). */
   totalOverflowBytes: number;
   modules: ModuleBudgetResult[];
+  /** Budgeted modules absent from the measurements; any entry fails the report. */
+  missingModules: string[];
   violations: string[];
 }
 
@@ -122,6 +124,15 @@ export class ByteBudgetGuard {
       }
     }
 
+    const missingModules = Object.keys(this.moduleBudgets)
+      .filter((moduleName) => !Object.prototype.hasOwnProperty.call(measuredModules, moduleName))
+      .sort();
+    for (const moduleName of missingModules) {
+      violations.push(
+        `Module "${moduleName}" has a byte budget (${this.moduleBudgets[moduleName]} bytes) but was not measured`
+      );
+    }
+
     const totalDeltaBytes = totalActualBytes - this.totalMaxBytes;
     const totalOverflowBytes = Math.max(0, totalDeltaBytes);
     const totalPassed = totalActualBytes <= this.totalMaxBytes;
@@ -132,7 +143,7 @@ export class ByteBudgetGuard {
       );
     }
 
-    const passed = totalPassed && modules.every((m) => m.passed);
+    const passed = totalPassed && missingModules.length === 0 && modules.every((m) => m.passed);
 
     return {
       passed,
@@ -141,6 +152,7 @@ export class ByteBudgetGuard {
       totalDeltaBytes,
       totalOverflowBytes,
       modules,
+      missingModules,
       violations,
     };
   }

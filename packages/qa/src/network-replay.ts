@@ -1,12 +1,14 @@
 /**
  * OpenPeach QA — Deterministic Network Replay Tape (Peach Section 06)
  *
- * Records and deterministically replays HTTP responses keyed by `(method, normalizedUrl)`,
+ * Records and deterministically replays HTTP responses keyed by
+ * `(method, normalizedUrl, requestBodyHash)` (bodies of GET/HEAD are ignored),
  * tracks cache hits/misses, provides a drop-in `fetch` wrapper and global `fetch`
  * interceptor (zero live network calls during benchmark runs), and serializes cleanly
  * to deterministic JSON fixtures for CI pipelines.
  */
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -29,8 +31,17 @@ export interface RecordResponseInput {
 export interface NetworkReplayEntry {
   method: string;
   url: string;
+  /**
+   * Hash of the request body the response was recorded for. Absent for
+   * body-less requests and for tapes recorded before body hashing; such
+   * entries match any body for their `(method, url)`.
+   */
+  requestBodyHash?: string;
   response: RecordedResponse;
 }
+
+/** Request body as accepted by the tape: raw text/bytes, or a precomputed hash. */
+export type ReplayRequestBody = string | Uint8Array | ArrayBuffer;
 
 export interface NetworkReplayStats {
   hits: number;
@@ -81,12 +92,74 @@ function normalizeMethod(method: string): string {
   return method.trim().toUpperCase();
 }
 
+/** Locale-independent ordering by Unicode code point. */
+function compareCodePoints(a: string, b: string): number {
+  const ai = a[Symbol.iterator]();
+  const bi = b[Symbol.iterator]();
+  for (;;) {
+    const an = ai.next();
+    const bn = bi.next();
+    if (an.done || bn.done) return an.done ? (bn.done ? 0 : -1) : 1;
+    const diff = an.value.codePointAt(0)! - bn.value.codePointAt(0)!;
+    if (diff !== 0) return diff;
+  }
+}
+
+/**
+ * Hashes a request body for replay keying. GET/HEAD bodies and empty bodies
+ * yield `undefined` (the request is keyed on method + URL only).
+ */
+export function hashReplayRequestBody(
+  method: string,
+  body: ReplayRequestBody | null | undefined
+): string | undefined {
+  const normalizedMethod = normalizeMethod(method);
+  if (body == null || normalizedMethod === 'GET' || normalizedMethod === 'HEAD') {
+    return undefined;
+  }
+  const bytes =
+    typeof body === 'string'
+      ? new TextEncoder().encode(body)
+      : body instanceof Uint8Array
+        ? body
+        : new Uint8Array(body);
+  if (bytes.byteLength === 0) return undefined;
+  return createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+}
+
+/**
+ * Reads a fetch request body for hashing without consuming it. Streams and
+ * FormData (random multipart boundary) cannot be hashed deterministically and
+ * return `undefined`.
+ */
+async function readFetchBody(
+  input: string | URL | Request,
+  init: RequestInit | undefined
+): Promise<Uint8Array | string | undefined> {
+  const body = init?.body;
+  if (body == null) {
+    if (typeof input !== 'string' && !(input instanceof URL) && input.body) {
+      return new Uint8Array(await input.clone().arrayBuffer());
+    }
+    return undefined;
+  }
+  if (typeof body === 'string') return body;
+  if (body instanceof URLSearchParams) return body.toString();
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) {
+    return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  }
+  if (body instanceof Blob) return new Uint8Array(await body.arrayBuffer());
+  return undefined;
+}
+
 /**
  * Normalizes a request URL for deterministic replay matching:
  * - Lowercases scheme and hostname for absolute URLs
  * - Strips default ports (`:80` for http, `:443` for https)
  * - Strips hash fragments (`#...`)
- * - Sorts query string parameters lexicographically by `(key, value)`
+ * - Sorts query string parameters by code point on `(key, value)`
+ * - Always writes the root path as `/` (`https://a.test` === `https://a.test/`)
  * - Preserves relative paths (e.g. `/v1/tasks?b=2&a=1` -> `/v1/tasks?a=1&b=2`)
  */
 export function normalizeReplayUrl(rawUrl: string): string {
@@ -101,8 +174,8 @@ export function normalizeReplayUrl(rawUrl: string): string {
     parsed.hash = '';
 
     const params = Array.from(parsed.searchParams.entries()).sort((a, b) => {
-      const keyCmp = a[0].localeCompare(b[0]);
-      return keyCmp !== 0 ? keyCmp : a[1].localeCompare(b[1]);
+      const keyCmp = compareCodePoints(a[0], b[0]);
+      return keyCmp !== 0 ? keyCmp : compareCodePoints(a[1], b[1]);
     });
     const sortedSearch =
       params.length > 0 ? `?${new URLSearchParams(params).toString()}` : '';
@@ -117,12 +190,7 @@ export function normalizeReplayUrl(rawUrl: string): string {
       (protocol === 'http:' && parsed.port === '80') ||
       (protocol === 'https:' && parsed.port === '443');
     const portPart = parsed.port && !isDefaultPort ? `:${parsed.port}` : '';
-    const pathname =
-      parsed.pathname === '/' && !trimmed.replace(/\?.*$/, '').endsWith('/')
-        ? ''
-        : parsed.pathname;
-
-    return `${protocol}//${host}${portPart}${pathname}${sortedSearch}`;
+    return `${protocol}//${host}${portPart}${parsed.pathname}${sortedSearch}`;
   } catch {
     return trimmed;
   }
@@ -130,26 +198,46 @@ export function normalizeReplayUrl(rawUrl: string): string {
 
 export class NetworkReplayTape {
   private readonly entries = new Map<string, NetworkReplayEntry>();
+  /** `method url` -> keys of every entry recorded for that request line. */
+  private readonly keysByRequestLine = new Map<string, Set<string>>();
   private hits = 0;
   private misses = 0;
 
   constructor(initialEntries: NetworkReplayEntry[] = []) {
     for (const entry of initialEntries) {
-      this.record(entry.method, entry.url, entry.response);
+      this.store(entry.method, entry.url, entry.requestBodyHash, entry.response);
     }
   }
 
-  static makeKey(method: string, url: string): string {
-    return `${normalizeMethod(method)} ${normalizeReplayUrl(url)}`;
+  static makeKey(method: string, url: string, requestBodyHash?: string): string {
+    const requestLine = `${normalizeMethod(method)} ${normalizeReplayUrl(url)}`;
+    return requestBodyHash ? `${requestLine} body:${requestBodyHash}` : requestLine;
   }
 
   /**
-   * Records (or overwrites) a deterministic HTTP response for `(method, normalizedUrl)`.
+   * Records (or overwrites) a deterministic HTTP response for
+   * `(method, normalizedUrl, requestBody)`. Omit `requestBody` for body-less
+   * requests; such an entry answers any body for its `(method, url)`.
    */
-  record(method: string, url: string, response: RecordResponseInput): void {
+  record(
+    method: string,
+    url: string,
+    response: RecordResponseInput,
+    requestBody?: ReplayRequestBody | null
+  ): void {
+    this.store(method, url, hashReplayRequestBody(method, requestBody), response);
+  }
+
+  private store(
+    method: string,
+    url: string,
+    requestBodyHash: string | undefined,
+    response: RecordResponseInput
+  ): void {
     const normalizedMethod = normalizeMethod(method);
     const normalizedUrl = normalizeReplayUrl(url);
-    const key = NetworkReplayTape.makeKey(normalizedMethod, normalizedUrl);
+    const key = NetworkReplayTape.makeKey(normalizedMethod, normalizedUrl, requestBodyHash);
+    const requestLine = NetworkReplayTape.makeKey(normalizedMethod, normalizedUrl);
     const normalizedResponse: RecordedResponse = cloneResponse({
       status: response.status,
       ...(response.statusText !== undefined ? { statusText: response.statusText } : {}),
@@ -161,8 +249,40 @@ export class NetworkReplayTape {
     this.entries.set(key, {
       method: normalizedMethod,
       url: normalizedUrl,
+      ...(requestBodyHash !== undefined ? { requestBodyHash } : {}),
       response: normalizedResponse,
     });
+    let keys = this.keysByRequestLine.get(requestLine);
+    if (!keys) {
+      keys = new Set();
+      this.keysByRequestLine.set(requestLine, keys);
+    }
+    keys.add(key);
+  }
+
+  /**
+   * Resolution order: exact body match, then a body-less entry for the same
+   * `(method, url)` (also what pre-body-hash tapes contain), then — only when
+   * the caller supplied no body — the single entry recorded for that request line.
+   */
+  private lookup(
+    method: string,
+    url: string,
+    requestBody: ReplayRequestBody | null | undefined
+  ): NetworkReplayEntry | undefined {
+    const requestBodyHash = hashReplayRequestBody(method, requestBody);
+    const requestLine = NetworkReplayTape.makeKey(method, url);
+    if (requestBodyHash !== undefined) {
+      const exact = this.entries.get(`${requestLine} body:${requestBodyHash}`);
+      if (exact) return exact;
+    }
+    const bodyless = this.entries.get(requestLine);
+    if (bodyless) return bodyless;
+    if (requestBodyHash === undefined) {
+      const keys = this.keysByRequestLine.get(requestLine);
+      if (keys?.size === 1) return this.entries.get(keys.values().next().value!);
+    }
+    return undefined;
   }
 
   /**
@@ -177,6 +297,7 @@ export class NetworkReplayTape {
       statusText?: string;
       headers?: Record<string, string>;
       recordedAt?: string;
+      requestBody?: ReplayRequestBody;
     } = {}
   ): void {
     this.record(method, url, {
@@ -188,23 +309,26 @@ export class NetworkReplayTape {
       },
       body: JSON.stringify(jsonBody),
       ...(options.recordedAt !== undefined ? { recordedAt: options.recordedAt } : {}),
-    });
+    }, options.requestBody);
   }
 
   /**
-   * Checks whether a response is recorded for `(method, url)` without modifying hit/miss stats.
+   * Checks whether a response is recorded for `(method, url, requestBody)` without modifying hit/miss stats.
    */
-  has(method: string, url: string): boolean {
-    return this.entries.has(NetworkReplayTape.makeKey(method, url));
+  has(method: string, url: string, requestBody?: ReplayRequestBody | null): boolean {
+    return this.lookup(method, url, requestBody) !== undefined;
   }
 
   /**
-   * Replays the recorded response for `(method, url)`, updating hit/miss counters.
+   * Replays the recorded response for `(method, url, requestBody)`, updating hit/miss counters.
    * Returns `null` on cache miss.
    */
-  replay(method: string, url: string): RecordedResponse | null {
-    const key = NetworkReplayTape.makeKey(method, url);
-    const entry = this.entries.get(key);
+  replay(
+    method: string,
+    url: string,
+    requestBody?: ReplayRequestBody | null
+  ): RecordedResponse | null {
+    const entry = this.lookup(method, url, requestBody);
     if (!entry) {
       this.misses += 1;
       return null;
@@ -216,8 +340,12 @@ export class NetworkReplayTape {
   /**
    * Replays the recorded response for `(method, url)` or throws `NetworkReplayMissError` (strict CI mode).
    */
-  replayOrThrow(method: string, url: string): RecordedResponse {
-    const res = this.replay(method, url);
+  replayOrThrow(
+    method: string,
+    url: string,
+    requestBody?: ReplayRequestBody | null
+  ): RecordedResponse {
+    const res = this.replay(method, url, requestBody);
     if (!res) {
       throw new NetworkReplayMissError(
         normalizeMethod(method),
@@ -246,7 +374,8 @@ export class NetworkReplayTape {
         (typeof input !== 'string' && !(input instanceof URL) ? input.method : undefined) ??
         'GET';
 
-      const replayed = this.replay(method, url);
+      const requestBody = await readFetchBody(input, init);
+      const replayed = this.replay(method, url, requestBody);
       if (replayed) {
         return new Response(replayed.body, {
           status: replayed.status,
@@ -268,7 +397,7 @@ export class NetworkReplayTape {
             statusText: liveRes.statusText,
             headers: headersObj,
             body: bodyText,
-          });
+          }, requestBody);
         }
         return liveRes;
       }
@@ -334,6 +463,7 @@ export class NetworkReplayTape {
 
   clear(): void {
     this.entries.clear();
+    this.keysByRequestLine.clear();
     this.resetStats();
   }
 
@@ -341,12 +471,15 @@ export class NetworkReplayTape {
    * Produces a plain object representation with deterministically sorted entries.
    */
   toObject(): SerializedNetworkReplayTape {
-    const sortedKeys = Array.from(this.entries.keys()).sort();
+    const sortedKeys = Array.from(this.entries.keys()).sort(compareCodePoints);
     const entries = sortedKeys.map((key) => {
       const entry = this.entries.get(key)!;
       return {
         method: entry.method,
         url: entry.url,
+        ...(entry.requestBodyHash !== undefined
+          ? { requestBodyHash: entry.requestBodyHash }
+          : {}),
         response: cloneResponse(entry.response),
       };
     });

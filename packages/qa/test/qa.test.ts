@@ -1,5 +1,5 @@
 import { describe, expect as bunExpect, test } from 'bun:test';
-import { FrameLoop } from '../../core/src/index';
+import { FrameLoop, fallbackRgbaDiffCount } from '../../core/src/index';
 import {
   QARunner,
   compareRgbaBuffers,
@@ -45,7 +45,23 @@ function mutatePixels(
 }
 
 describe('compareRgbaBuffers (Pixel-Diff Grading Harness)', () => {
-  test('passes at 0.20% diff (< 1.0% Peach publication bar) and highlights diffs in magenta', () => {
+  test('maxDiffPercent 0 means pixel-identical: identical buffers pass, a single differing pixel fails', () => {
+    const width = 10;
+    const height = 10;
+    const expected = createSolidRgbaBuffer(width, height, 40, 80, 120, 255);
+
+    const identical = compareRgbaBuffers(new Uint8Array(expected), expected, width, height, { maxDiffPercent: 0 });
+    bunExpect(identical.diffPixels).toBe(0);
+    bunExpect(identical.passed).toBe(true);
+
+    const actual = new Uint8Array(expected);
+    mutatePixels(actual, 1, 200, 10, 10, 255);
+    const oneOff = compareRgbaBuffers(actual, expected, width, height, { maxDiffPercent: 0 });
+    bunExpect(oneOff.diffPixels).toBe(1);
+    bunExpect(oneOff.passed).toBe(false);
+  });
+
+  test('passes at 0.20% diff (< 1.0% Peach publication bar) and highlights diffs in the canonical rgb(255,45,85) palette', () => {
     const width = 100;
     const height = 100; // 10,000 total pixels -> 20 diff pixels = 0.20%
     const expected = createSolidRgbaBuffer(width, height, 40, 80, 120, 255);
@@ -60,12 +76,12 @@ describe('compareRgbaBuffers (Pixel-Diff Grading Harness)', () => {
     bunExpect(result.passed).toBe(true);
     bunExpect(result.diffHeatmap.length).toBe(width * height * 4);
 
-    // Differing pixels must be solid magenta [255, 0, 255, 255]
+    // Differing pixels use the engine's canonical diff colour [255, 45, 85, 255]
     for (let p = 0; p < 20; p++) {
       const o = p * 4;
       bunExpect(result.diffHeatmap[o]).toBe(255);
-      bunExpect(result.diffHeatmap[o + 1]).toBe(0);
-      bunExpect(result.diffHeatmap[o + 2]).toBe(255);
+      bunExpect(result.diffHeatmap[o + 1]).toBe(45);
+      bunExpect(result.diffHeatmap[o + 2]).toBe(85);
       bunExpect(result.diffHeatmap[o + 3]).toBe(255);
     }
 
@@ -79,7 +95,7 @@ describe('compareRgbaBuffers (Pixel-Diff Grading Harness)', () => {
     }
   });
 
-  test('fails at 2.5% diff (exceeds < 1.0% Peach publication bar) with exact magenta heatmap count', () => {
+  test('fails at 2.5% diff (exceeds < 1.0% Peach publication bar) with exact heatmap diff-colour count', () => {
     const width = 100;
     const height = 100; // 10,000 total pixels -> 250 diff pixels = 2.5%
     const expected = createSolidRgbaBuffer(width, height, 255, 255, 255, 255);
@@ -93,18 +109,35 @@ describe('compareRgbaBuffers (Pixel-Diff Grading Harness)', () => {
     bunExpect(result.diffPercent).toBeCloseTo(2.5, 6);
     bunExpect(result.passed).toBe(false);
 
-    let magentaPixels = 0;
+    let diffColourPixels = 0;
     for (let i = 0; i < result.diffHeatmap.length; i += 4) {
       if (
         result.diffHeatmap[i] === 255 &&
-        result.diffHeatmap[i + 1] === 0 &&
-        result.diffHeatmap[i + 2] === 255 &&
+        result.diffHeatmap[i + 1] === 45 &&
+        result.diffHeatmap[i + 2] === 85 &&
         result.diffHeatmap[i + 3] === 255
       ) {
-        magentaPixels += 1;
+        diffColourPixels += 1;
       }
     }
-    bunExpect(magentaPixels).toBe(250);
+    bunExpect(diffColourPixels).toBe(250);
+  });
+
+  test('heatmap is byte-identical to the engine TS fallback (same output in native and fallback modes)', () => {
+    const width = 64;
+    const height = 32;
+    const expected = new Uint8Array(width * height * 4);
+    for (let i = 0; i < expected.length; i++) expected[i] = (i * 37 + 11) & 0xff;
+    const actual = new Uint8Array(expected);
+    for (let p = 0; p < 300; p += 3) actual[p * 4 + 1] = (actual[p * 4 + 1]! + 9) & 0xff;
+
+    const result = compareRgbaBuffers(actual, expected, width, height, { threshold: 4 });
+    const fallbackHeatmap = new Uint8Array(expected.length);
+    const fallbackCount = fallbackRgbaDiffCount(actual, expected, 4, fallbackHeatmap);
+
+    bunExpect(result.diffPixels).toBe(100);
+    bunExpect(result.diffPixels).toBe(fallbackCount);
+    bunExpect(Buffer.from(result.diffHeatmap).equals(Buffer.from(fallbackHeatmap))).toBe(true);
   });
 
   test('respects per-channel threshold and rejects mismatched buffer sizes', () => {
@@ -256,6 +289,21 @@ describe('ByteBudgetGuard (CI Bundle Byte-Budget Enforcement)', () => {
     bunExpect(() => guard.assert({ core: 21_250, sdk: 19_500 })).toThrow(
       /ByteBudgetGuard failed/
     );
+  });
+
+  test('fails when a budgeted module is missing from the measurements', () => {
+    const guard = new ByteBudgetGuard({
+      totalMaxBytes: 50_000,
+      modules: { core: 20_000, sdk: 15_000 },
+    });
+
+    const report = guard.evaluate({ core: 18_000 });
+
+    bunExpect(report.passed).toBe(false);
+    bunExpect(report.missingModules).toEqual(['sdk']);
+    bunExpect(report.violations.length).toBe(1);
+    bunExpect(report.violations[0]).toContain('"sdk"');
+    bunExpect(() => guard.assert({ core: 18_000 })).toThrow(/ByteBudgetGuard failed/);
   });
 
   test('measureBuffers computes accurate UTF-8 and binary byte sizes', () => {

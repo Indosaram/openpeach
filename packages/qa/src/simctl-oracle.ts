@@ -5,9 +5,10 @@
  * (`Bun.spawn` / `Bun.spawnSync` / `Bun.file` / `Bun.write`), decodes/encodes
  * PNGs directly with `canvaskit-wasm` (with strict `.delete()` cleanup), and
  * performs 1:1 RGBA8888 pixel-diff grading with C++ FFI (`nativeRgbaDiffCount`)
- * and magenta diff heatmap PNG generation.
+ * and diff heatmap PNG generation.
  */
 
+import { mkdirSync } from 'node:fs';
 import CanvasKitInit, { type CanvasKit } from 'canvaskit-wasm';
 import { compareRgbaBuffers } from './pixel-diff';
 
@@ -64,6 +65,8 @@ export interface OracleGradeReport {
   height: number;
   diffPixels: number;
   totalPixels: number;
+  /** Pixels outside the ignore bands; the denominator of `diffPercent`. */
+  gradedPixels: number;
   diffPercent: number;
   maxDiffPercent: number;
   threshold: number;
@@ -117,14 +120,7 @@ function getParentDir(filePath: string): string | null {
 function ensureParentDir(filePath: string): void {
   const dir = getParentDir(filePath);
   if (!dir) return;
-  const proc = Bun.spawnSync(['mkdir', '-p', dir], {
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-  if (proc.exitCode !== 0) {
-    const stderr = new TextDecoder().decode(proc.stderr).trim();
-    throw new Error(`Failed to create directory "${dir}": ${stderr || `exit ${proc.exitCode}`}`);
-  }
+  mkdirSync(dir, { recursive: true });
 }
 
 function runSimctlSync(
@@ -327,7 +323,7 @@ export function discoverSimulator(preferredNameOrUdid?: string): SimDevice {
         parseIosRuntimeVersion(b.runtime)
       );
       if (versionDiff !== 0) return versionDiff;
-      return b.name.localeCompare(a.name);
+      return b.name < a.name ? -1 : b.name > a.name ? 1 : 0;
     });
 
   let selected: SimDevice | undefined;
@@ -567,7 +563,7 @@ async function resolveRgbaInput(
 
 /**
  * Grades an actual frame against an expected simulator oracle frame using
- * `compareRgbaBuffers` (C++ FFI `nativeRgbaDiffCount`), writes a magenta diff
+ * `compareRgbaBuffers` (C++ FFI `nativeRgbaDiffCount`), writes a diff
  * heatmap PNG via `canvaskit-wasm`, and optionally emits a JSON report.
  */
 export async function gradeAgainstSimulator(params: GradeParams): Promise<OracleGradeReport> {
@@ -626,6 +622,11 @@ export async function gradeAgainstSimulator(params: GradeParams): Promise<Oracle
     threshold: params.threshold,
     maxDiffPercent: params.maxDiffPercent,
   });
+  // Masked rows were made identical above, so they add no diff pixels; they
+  // must not dilute the denominator either.
+  const gradedPixels = width * (height - ignoreTopPx - ignoreBottomPx);
+  const diffPercent = (diffResult.diffPixels / gradedPixels) * 100;
+  const passed = diffResult.diffPixels === 0 || diffPercent < diffResult.maxDiffPercent;
 
   const heatmapPng = await encodeRgbaToPng(diffResult.diffHeatmap, width, height);
   ensureParentDir(params.diffHeatmapOutPath);
@@ -637,10 +638,11 @@ export async function gradeAgainstSimulator(params: GradeParams): Promise<Oracle
     height: diffResult.height,
     diffPixels: diffResult.diffPixels,
     totalPixels: diffResult.totalPixels,
-    diffPercent: diffResult.diffPercent,
+    gradedPixels,
+    diffPercent,
     maxDiffPercent: diffResult.maxDiffPercent,
     threshold: diffResult.threshold,
-    passed: diffResult.passed,
+    passed,
     usedNative: diffResult.usedNative,
     expectedPngPath: params.expectedPngPath,
     actualPngPath: params.actualPngPath,

@@ -346,3 +346,54 @@ describe('Todo 19 — Zero-Dirty-Tree Setup & external-apps/ Git Invariant', () 
     expect((err as DirtyExternalAppError).statusLines.some((l) => l.includes('bun.lock'))).toBe(true);
   });
 });
+
+describe('NetworkReplayTape request keying', () => {
+  test('POST entries with different request bodies are kept apart and replayed by body', async () => {
+    const tape = new NetworkReplayTape();
+    const url = 'https://api.example.test/graphql';
+    tape.record('POST', url, { status: 200, body: '{"data":"A"}' }, '{"q":"A"}');
+    tape.record('POST', url, { status: 200, body: '{"data":"B"}' }, '{"q":"B"}');
+    expect(tape.getStats().recordedCount).toBe(2);
+
+    const reloaded = NetworkReplayTape.fromJSON(tape.toJSON());
+    const replayFetch = reloaded.createFetch();
+    const b = await replayFetch(url, { method: 'POST', body: '{"q":"B"}' });
+    const a = await replayFetch(new Request(url, { method: 'POST', body: '{"q":"A"}' }));
+    expect(await b.text()).toBe('{"data":"B"}');
+    expect(await a.text()).toBe('{"data":"A"}');
+    expect(reloaded.has('POST', url, '{"q":"C"}')).toBe(false);
+    // Ambiguous without a body: two candidates, no guess
+    expect(reloaded.has('POST', url)).toBe(false);
+  });
+
+  test('GET bodies are ignored and legacy tapes without body hashes still replay', () => {
+    const tape = new NetworkReplayTape();
+    tape.record('GET', 'https://api.example.test/items', { status: 200, body: 'x' }, 'ignored');
+    expect(tape.toObject().entries[0]!.requestBodyHash).toBeUndefined();
+
+    const legacy = NetworkReplayTape.fromObject({
+      version: 1,
+      entries: [
+        { method: 'POST', url: 'https://api.example.test/graphql', response: { status: 200, headers: {}, body: 'old' } },
+      ],
+    });
+    expect(legacy.replay('POST', 'https://api.example.test/graphql', '{"q":"any"}')?.body).toBe('old');
+
+    const single = new NetworkReplayTape();
+    single.record('POST', 'https://api.example.test/graphql', { status: 200, body: 'one' }, '{"q":"A"}');
+    expect(single.replay('POST', 'https://api.example.test/graphql')?.body).toBe('one');
+  });
+
+  test('root path matches with or without trailing slash', () => {
+    const tape = new NetworkReplayTape();
+    tape.record('GET', 'https://api.example.test', { status: 200, body: '' });
+    expect(tape.has('GET', 'https://api.example.test/')).toBe(true);
+    expect(normalizeReplayUrl('https://api.example.test?b=1')).toBe('https://api.example.test/?b=1');
+    expect(normalizeReplayUrl('https://api.example.test/?b=1')).toBe('https://api.example.test/?b=1');
+  });
+
+  test('query parameters sort by code point, not locale collation', () => {
+    // localeCompare puts "a" before "B" and "ä" before "b"; code-point order is B < a < b < ä
+    expect(normalizeReplayUrl('/q?a=1&%C3%A4=2&B=3&b=4')).toBe('/q?B=3&a=1&b=4&%C3%A4=2');
+  });
+});

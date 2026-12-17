@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "appId": "expo-with-react-navigation",
+  "baselinePng": "benchmarks/baselines/expo-with-react-navigation/initial.png",
+  "evidenceCopy": ".omo/evidence/openpeach-1-0-complete/baselines/expo-with-react-navigation.png",
+  "sha256": "e78b976e75e89e90b553b2e4e6c7cddbb081e9900d765a7ea0ab2183fc2e5e37",
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "capturedAt": "2026-12-16T23:07:05.630Z",
+  "replaces": {
+    "sha256": "b3506803130c45420d00fd7462a4bf115cb1fc5e05b61e56dc73dd97cc81a3e9",
+    "reason": "Previous oracle came from ExpoReactNavSim.app (dev.openpeach.t20.reactnav.sim), a hand-written UIKit mock with no React Native runtime; it ignored lineHeight 24, defaultSemiBold spans and the JS bottom tab bar."
+  },
+  "source": {
+    "repoUrl": "https://github.com/expo/examples.git",
+    "commitSha": "32b35603121a8b1a1d0b23bad97cd224116c4893",
+    "appDir": "external-apps/expo-examples/with-react-navigation",
+    "modified": false,
+    "resolvedVersions": {
+      "expo": "57.0.34",
+      "react-native": "0.86.0",
+      "@react-navigation/bottom-tabs": "7.22.1",
+      "react-native-screens": "4.25.2",
+      "expo-image": "57.0.5"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "steps": [
+      "cp -R external-apps/expo-examples/with-react-navigation /tmp/opfix-rnnav-cap/app",
+      "npm install --no-audit --no-fund",
+      "npx expo prebuild --platform ios --no-install",
+      "cd ios && pod install",
+      "xcodebuild -workspace expotemplatetabsreactnavigation.xcworkspace -scheme expotemplatetabsreactnavigation -configuration Release -sdk iphonesimulator -destination 'id=95557924-DA41-46D2-B839-57EAE7E9F19F' -derivedDataPath /tmp/opfix-rnnav-cap/dd CODE_SIGNING_ALLOWED=NO build"
+    ],
+    "configuration": "Release (embedded Hermes bytecode main.jsbundle, no Metro, no dev menu)",
+    "bundleId": "com.freedomzero.expo-template-tabs-react-navigation",
+    "nativeShellPatch": "The SDK 57 prebuild template (expo-template-bare-minimum 57.0.36) does not adopt the UIScene life cycle, which iOS 27 enforces (launch traps in _UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption). The generated ios/ shell was given the SDK 58 template (58.0.40) adoption verbatim: AppDelegate conforms to ExpoReactNativeFactoryProvider and no longer creates the window; SceneDelegate subclasses expo's ExpoAppSceneDelegate; Info.plist gains UIApplicationSceneManifest. No JS or app source changed."
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 (packages/qa/src/simctl-oracle.ts setStatusBarOverride defaults)",
+    "command": "xcrun simctl io <udid> screenshot --type=png",
+    "stability": "screenshots every 1.5 s after launch until consecutive frames were byte-identical (frames 1-5 identical; HelloWave animation runs 1.2 s)"
+  },
+  "validation": {
+    "paragraphLinePitchPx": {
+      "capture": 72,
+      "expectedFromLineHeight24At3x": 72,
+      "previousOracle": 57
+    },
+    "medianStemWidthPx": {
+      "regularSpan": 4,
+      "defaultSemiBoldSpan": 6,
+      "previousOracleSemiBoldSpan": 4
+    },
+    "tabBar": "full-width JS BottomTabBar from y=2342 px to the bottom edge (previous oracle: floating centred pill)"
+  }
+}
