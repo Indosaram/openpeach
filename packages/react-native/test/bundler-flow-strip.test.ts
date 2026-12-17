@@ -6,6 +6,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { bundleReactNativeApp, hasFlowPragma, stripFlowTypes } from '../src/bundler.ts';
 import {
   bundleResolvedReactNativeProject,
+  resolveLocalNodeModule,
   resolveReactNativeProject,
 } from '../src/project-resolver.ts';
 import { createOpenPeachRoot, type SceneNode } from '../src/index.ts';
@@ -325,5 +326,118 @@ export default function DirectFlow(props: Props): React.Node {
     expect(stripped).not.toContain('renders React.Node');
     expect(stripped).not.toContain('NativeRoot');
     expect(stripped).not.toContain('useRootTag');
+  });
+
+  test('strips modern Flow syntax: inline interface {}, component/hook decls, A => B, #private fields, casts/as fn types, multiline arrow returns, implies predicates, and match expressions', () => {
+    const src = [
+      '// @flow strict-local',
+      'function defineLazy<T>(target: interface {}, key: string): T => T {',
+      '  return (v) => v;',
+      '}',
+      '',
+      'type Decorator = string => string;',
+      'declare function isTyped(v: unknown): implies v is Uint8Array;',
+      '',
+      'component Box(ref?: any, "aria-label" as ariaLabel?: string = "box", ...props: any) renders any {',
+      '  return { ref, ariaLabel, props };',
+      '}',
+      '',
+      'hook useVal<T>(initial: T): T {',
+      '  return initial;',
+      '}',
+      '',
+      'class Emitter<T> {',
+      '  #registry: Map<string, T>;',
+      '  constructor() {',
+      '    this.#registry = new Map();',
+      '  }',
+      '  getRegions = (x: number): $ReadOnlyArray<{',
+      '    first: number,',
+      '    last: number,',
+      '  }> => [{ first: x, last: x + 1 }];',
+      '}',
+      '',
+      'const api = {',
+      '  bound: (defineLazy.bind(null, {}): (cb?: () => void) => void),',
+      '  flush: (() => {}) as () => void,',
+      '};',
+      '',
+      'function isRelevant(evt: string): boolean {',
+      '  return match (evt) {',
+      "    | 'topTouchStart'",
+      "    | 'topTouchEnd' => true,",
+      '    _ => false,',
+      '  };',
+      '}',
+      '',
+      'export { defineLazy, Box, useVal, Emitter, api, isRelevant };',
+    ].join('\n');
+
+    const stripped = stripFlowTypes(src);
+    const transpiler = new Bun.Transpiler({ loader: 'jsx' });
+    expect(() => transpiler.transformSync(stripped)).not.toThrow();
+
+    // Evaluate runtime behavior of stripped code
+    const runnable = stripped.replace(/export\s*\{[^}]+\};/, 'return { Box, useVal, Emitter, isRelevant };');
+    const mod = new Function(runnable)() as {
+      Box: (props: Record<string, unknown>) => { ref: unknown; ariaLabel: string; props: Record<string, unknown> };
+      useVal: <T>(v: T) => T;
+      Emitter: new () => { getRegions: (x: number) => Array<{ first: number; last: number }> };
+      isRelevant: (evt: string) => boolean;
+    };
+    expect(mod.Box({ ref: 'r1', extra: 42 })).toEqual({ ref: 'r1', ariaLabel: 'box', props: { extra: 42 } });
+    expect(mod.Box({ 'aria-label': 'custom' }).ariaLabel).toBe('custom');
+    expect(mod.useVal('ok')).toBe('ok');
+    expect(new mod.Emitter().getRegions(3)).toEqual([{ first: 3, last: 4 }]);
+    expect(mod.isRelevant('topTouchStart')).toBe(true);
+    expect(mod.isRelevant('topTouchEnd')).toBe(true);
+    expect(mod.isRelevant('topScroll')).toBe(false);
+  });
+
+  test('resolveLocalNodeModule resolves package.json exports subpaths (exact nested conditions and wildcard patterns)', () => {
+    const projectDir = makeTempDir('openpeach-pkg-exports-');
+    const pkgDir = path.join(projectDir, 'node_modules', '@acme', 'telemetry');
+    fs.mkdirSync(path.join(pkgDir, 'dist', 'plugins'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      JSON.stringify({
+        name: '@acme/telemetry',
+        version: '1.0.0',
+        main: './dist/index.cjs',
+        exports: {
+          '.': {
+            require: { types: './dist/index.d.cts', default: './dist/index.cjs' },
+            default: { types: './dist/index.d.mts', default: './dist/index.mjs' },
+          },
+          './incubating': {
+            require: { types: './dist/index-incubating.d.cts', default: './dist/index-incubating.cjs' },
+            default: { types: './dist/index-incubating.d.mts', default: './dist/index-incubating.mjs' },
+          },
+          './plugins/*': {
+            import: './dist/plugins/*.mjs',
+            require: './dist/plugins/*.cjs',
+          },
+        },
+      })
+    );
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'index.mjs'), 'export const root = true;\n');
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'index.cjs'), 'module.exports = { root: true };\n');
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'index-incubating.mjs'), 'export const ATTR = "inc";\n');
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'index-incubating.cjs'), 'module.exports = { ATTR: "inc" };\n');
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'plugins', 'http.mjs'), 'export const http = 1;\n');
+    fs.writeFileSync(path.join(pkgDir, 'dist', 'plugins', 'http.cjs'), 'module.exports = { http: 1 };\n');
+
+    const incSource = resolveLocalNodeModule(projectDir, '@acme/telemetry/incubating', 'ios', 'source');
+    expect(incSource?.entryPath).toBe(path.join(pkgDir, 'dist', 'index-incubating.mjs'));
+
+    const incCjs = resolveLocalNodeModule(projectDir, '@acme/telemetry/incubating', 'ios', 'commonjs');
+    expect(incCjs?.entryPath).toBe(path.join(pkgDir, 'dist', 'index-incubating.cjs'));
+
+    const wildcardSource = resolveLocalNodeModule(projectDir, '@acme/telemetry/plugins/http', 'ios', 'source');
+    expect(wildcardSource?.entryPath).toBe(path.join(pkgDir, 'dist', 'plugins', 'http.mjs'));
+
+    const wildcardCjs = resolveLocalNodeModule(projectDir, '@acme/telemetry/plugins/http', 'ios', 'commonjs');
+    expect(wildcardCjs?.entryPath).toBe(path.join(pkgDir, 'dist', 'plugins', 'http.cjs'));
   });
 });

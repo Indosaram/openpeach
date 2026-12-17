@@ -640,7 +640,7 @@ class FlowStripper {
   private prevKind: FlowTokenKind | null = null;
   private prevValue = '';
   private templateBraces: number[] = [];
-  private edits: Array<[number, number]> = [];
+  private edits: Array<[number, number, string?]> = [];
 
   constructor(source: string) {
     this.src = source;
@@ -671,6 +671,12 @@ class FlowStripper {
   private erase(start: number, end: number): void {
     if (end > start) {
       this.edits.push([start, end]);
+    }
+  }
+
+  private replace(start: number, end: number, replacement: string): void {
+    if (end >= start) {
+      this.edits.push([start, end, replacement]);
     }
   }
 
@@ -958,7 +964,13 @@ class FlowStripper {
         const p = this.peek();
         if (
           (p.kind === 'punct' && (p.value === '?' || p.value === '+' || p.value === '-' || p.value === '...')) ||
-          (p.kind === 'ident' && (p.value === 'typeof' || p.value === 'keyof' || p.value === 'readonly' || p.value === 'infer'))
+          (p.kind === 'ident' &&
+            (p.value === 'typeof' ||
+              p.value === 'keyof' ||
+              p.value === 'readonly' ||
+              p.value === 'infer' ||
+              p.value === 'implies' ||
+              p.value === 'asserts'))
         ) {
           this.next();
           consumedAny = true;
@@ -1008,6 +1020,23 @@ class FlowStripper {
         // `import('...').Foo`
         if (tok.kind === 'ident' && tok.value === 'import' && this.peek().kind === 'punct' && this.peek().value === '(') {
           this.skipBalanced('(', ')');
+        }
+        // Flow inline interface type: `interface { ... }` or `interface extends Foo { ... }`
+        if (tok.kind === 'ident' && tok.value === 'interface') {
+          if (this.peek().kind === 'ident' && this.peek().value === 'extends') {
+            this.next();
+            while (this.peek().kind !== 'eof' && !(this.peek().kind === 'punct' && this.peek().value === '{')) {
+              this.skipType(false);
+              if (this.peek().kind === 'punct' && this.peek().value === ',') {
+                this.next();
+                continue;
+              }
+              break;
+            }
+          }
+          if (this.peek().kind === 'punct' && this.peek().value === '{') {
+            this.skipBalanced('{', '}');
+          }
         }
         // Flow Component Syntax type: `component(...Props)`, `component<T>(x: T) renders React.Node`
         if (tok.kind === 'ident' && tok.value === 'component') {
@@ -1078,6 +1107,13 @@ class FlowStripper {
       // Postfix array / indexed access: `T[]`, `T['k']`
       while (this.peek().kind === 'punct' && this.peek().value === '[' && !this.peek().newlineBefore) {
         this.skipBalanced('[', ']');
+      }
+
+      // Unparenthesized Flow function type: `ArgType => ReturnType`
+      if (allowArrow && this.peek().kind === 'punct' && this.peek().value === '=>') {
+        this.next();
+        this.skipType(allowArrow);
+        break;
       }
 
       // Type predicate (`is Type` / `implies Type`)
@@ -1202,6 +1238,88 @@ class FlowStripper {
     }
   }
 
+  /**
+   * Transforms a Flow Component Syntax parameter list `(a: T, 'aria-label' as label?: string = 'x', ...rest: Rest)`
+   * into a destructured props parameter `({a, 'aria-label': label = 'x', ...rest})` (or `()` when empty).
+   */
+  private stripComponentParamList(): void {
+    const open = this.next(); // '('
+    if (open.kind !== 'punct' || open.value !== '(') return;
+
+    if (this.peek().kind === 'punct' && this.peek().value === ')') {
+      this.next();
+      return;
+    }
+
+    this.replace(open.start, open.end, '({');
+
+    while (true) {
+      const p = this.peek();
+      if (p.kind === 'eof') return;
+      if (p.kind === 'punct' && p.value === ')') {
+        const close = this.next();
+        this.replace(close.start, close.end, '})');
+        return;
+      }
+      if (p.kind === 'punct' && p.value === ',') {
+        this.next();
+        continue;
+      }
+
+      // Optional `...` rest parameter (`...props: ViewProps`)
+      if (p.kind === 'punct' && p.value === '...') {
+        this.next();
+      }
+
+      // Prop name (`ident`, `string`, or pattern)
+      const propTok = this.peek();
+      if (propTok.kind === 'ident' || propTok.kind === 'string') {
+        this.next();
+      } else if (propTok.kind === 'punct' && propTok.value === '{') {
+        this.skipBalanced('{', '}');
+      } else if (propTok.kind === 'punct' && propTok.value === '[') {
+        this.skipBalanced('[', ']');
+      } else {
+        this.next();
+        continue;
+      }
+
+      // Optional `as localBinding` -> `: localBinding`
+      if (this.peek().kind === 'ident' && this.peek().value === 'as') {
+        const asTok = this.next();
+        this.replace(asTok.start, asTok.end, ':');
+        const localTok = this.peek();
+        if (localTok.kind === 'ident') {
+          this.next();
+        } else if (localTok.kind === 'punct' && localTok.value === '{') {
+          this.skipBalanced('{', '}');
+        } else if (localTok.kind === 'punct' && localTok.value === '[') {
+          this.skipBalanced('[', ']');
+        }
+      }
+
+      // Optional `?` and `: Type`
+      const afterPat = this.peek();
+      if (afterPat.kind === 'punct' && (afterPat.value === '?' || afterPat.value === ':')) {
+        const annotStart = afterPat.start;
+        if (afterPat.value === '?') {
+          this.next();
+        }
+        if (this.peek().kind === 'punct' && this.peek().value === ':') {
+          this.next();
+          this.skipType();
+        }
+        this.erase(annotStart, this.pos);
+      }
+
+      // Optional default value `= expr`
+      if (this.peek().kind === 'punct' && this.peek().value === '=') {
+        this.next();
+        this.parseUntil(new Set([',', ')']));
+      }
+    }
+  }
+
   /** Strips optional `: ReturnType` and `%checks` after a parameter list `)`. */
   private stripReturnType(allowArrow = false): void {
     const p = this.peek();
@@ -1210,7 +1328,19 @@ class FlowStripper {
       this.next(); // :
       this.skipType(allowArrow);
       this.skipFlowPredicateIfPresent();
-      this.erase(start, this.pos);
+      const end = this.pos;
+      const nextTok = this.peek();
+      // JS forbids a newline between `)` and `=>` in arrow functions; collapse multiline return types before `=>`.
+      if (
+        !allowArrow &&
+        nextTok.kind === 'punct' &&
+        nextTok.value === '=>' &&
+        this.src.slice(start, nextTok.start).includes('\n')
+      ) {
+        this.replace(start, nextTok.start, ' ');
+      } else {
+        this.erase(start, end);
+      }
     } else if (p.kind === 'punct' && p.value === '%') {
       const start = p.start;
       this.skipFlowPredicateIfPresent();
@@ -1219,7 +1349,21 @@ class FlowStripper {
   }
 
   /** Checks if current `(` starts an arrow function `(params): Ret =>` or `(params) =>`. */
-  private isArrowFunctionStart(): boolean {
+  private isArrowFunctionStart(afterGenericTypeParams = false): boolean {
+    if (!afterGenericTypeParams) {
+      // A `(` immediately following a call target (`fn(...)`, `a()(...)`, `a[0](...)`) is a call,
+      // not an arrow function parameter list (fixes `(fn(x): (a) => void)` Flow casts).
+      if (
+        this.prevKind === 'ident' &&
+        !REGEX_PRECEDING_KEYWORDS.has(this.prevValue) &&
+        this.prevValue !== 'async'
+      ) {
+        return false;
+      }
+      if (this.prevKind === 'punct' && (this.prevValue === ')' || this.prevValue === ']')) {
+        return false;
+      }
+    }
     const saved = this.save();
     if (!this.skipBalanced('(', ')')) {
       this.restore(saved);
@@ -1254,7 +1398,7 @@ class FlowStripper {
       this.restore(saved);
       return false;
     }
-    const isArrow = this.isArrowFunctionStart();
+    const isArrow = this.isArrowFunctionStart(true);
     this.restore(saved);
     return isArrow;
   }
@@ -1824,6 +1968,7 @@ class FlowStripper {
       }
 
       // Property / method name
+      let isPrivateMember = false;
       const nameTok = this.peek();
       if (nameTok.kind === 'punct' && nameTok.value === '[') {
         // Could be computed method/field `[Symbol.iterator]()` OR Flow indexer `[key: string]: Value;`
@@ -1847,7 +1992,14 @@ class FlowStripper {
           this.restore(saved);
           this.parseBracketedExpr();
         }
+      } else if (nameTok.kind === 'punct' && nameTok.value === '#' && this.peekN(1).kind === 'ident') {
+        isPrivateMember = true;
+        this.next(); // #
+        this.next(); // private name ident
       } else if (nameTok.kind === 'ident' || nameTok.kind === 'string' || nameTok.kind === 'number') {
+        if (nameTok.kind === 'ident' && nameTok.value.startsWith('#')) {
+          isPrivateMember = true;
+        }
         this.next();
       } else {
         this.next();
@@ -1892,8 +2044,13 @@ class FlowStripper {
           this.next(); // =
           this.parseUntil(new Set([';', '}']), true);
           if (this.peek().kind === 'punct' && this.peek().value === ';') this.next();
+        } else if (isPrivateMember) {
+          // Private fields (`#foo: Type;`) must remain declared in the enclosing class (`#foo;`)
+          if (varianceRange) this.erase(varianceRange[0], varianceRange[1]);
+          this.erase(annotStart, annotEnd);
+          if (this.peek().kind === 'punct' && this.peek().value === ';') this.next();
         } else {
-          // Uninitialized type-only field (`prop: Type;`) -> erase entire field declaration (matches Babel/Metro)
+          // Uninitialized type-only public field (`prop: Type;`) -> erase entire field declaration (matches Babel/Metro)
           if (this.peek().kind === 'punct' && this.peek().value === ';') this.next();
           this.erase(memberStart, this.pos);
         }
@@ -2188,6 +2345,92 @@ class FlowStripper {
       return true;
     }
 
+    // Flow Component Syntax declaration: `component Name<T>(prop: T, ...rest: Rest) renders R { ... }`
+    if (
+      p.kind === 'ident' &&
+      p.value === 'component' &&
+      (atStmtStart ||
+        (this.prevKind === 'ident' && (this.prevValue === 'export' || this.prevValue === 'default'))) &&
+      !(this.prevKind === 'punct' && this.prevValue === '.')
+    ) {
+      const nameTok = this.peekN(1);
+      const afterName = this.peekN(2);
+      if (
+        !nameTok.newlineBefore &&
+        nameTok.kind === 'ident' &&
+        afterName.kind === 'punct' &&
+        (afterName.value === '(' || afterName.value === '<')
+      ) {
+        const saved = this.save();
+        const kwTok = this.next(); // component
+        this.next(); // Name
+        let ok = true;
+        if (this.peek().kind === 'punct' && this.peek().value === '<') {
+          const genStart = this.peek().start;
+          if (this.skipAngleBrackets()) {
+            this.erase(genStart, this.pos);
+          } else {
+            ok = false;
+          }
+        }
+        if (ok && this.peek().kind === 'punct' && this.peek().value === '(') {
+          this.replace(kwTok.start, kwTok.end, 'function');
+          this.stripComponentParamList();
+          if (this.peek().kind === 'ident' && this.peek().value === 'renders') {
+            const rendersStart = this.peek().start;
+            this.next(); // renders
+            if (this.peek().kind === 'punct' && (this.peek().value === '?' || this.peek().value === '*')) {
+              this.next();
+            }
+            this.skipType(false);
+            this.erase(rendersStart, this.pos);
+          }
+          this.stripReturnType(false);
+          return true;
+        }
+        this.restore(saved);
+      }
+    }
+
+    // Flow Hook Syntax declaration: `hook useName<T>(x: T): R { ... }`
+    if (
+      p.kind === 'ident' &&
+      p.value === 'hook' &&
+      (atStmtStart ||
+        (this.prevKind === 'ident' &&
+          (this.prevValue === 'export' || this.prevValue === 'default' || this.prevValue === 'async'))) &&
+      !(this.prevKind === 'punct' && this.prevValue === '.')
+    ) {
+      const nameTok = this.peekN(1);
+      const afterName = this.peekN(2);
+      if (
+        !nameTok.newlineBefore &&
+        nameTok.kind === 'ident' &&
+        afterName.kind === 'punct' &&
+        (afterName.value === '(' || afterName.value === '<')
+      ) {
+        const saved = this.save();
+        const kwTok = this.next(); // hook
+        this.next(); // useName
+        let ok = true;
+        if (this.peek().kind === 'punct' && this.peek().value === '<') {
+          const genStart = this.peek().start;
+          if (this.skipAngleBrackets()) {
+            this.erase(genStart, this.pos);
+          } else {
+            ok = false;
+          }
+        }
+        if (ok && this.peek().kind === 'punct' && this.peek().value === '(') {
+          this.replace(kwTok.start, kwTok.end, 'function');
+          this.stripParamList();
+          this.stripReturnType(false);
+          return true;
+        }
+        this.restore(saved);
+      }
+    }
+
     // `class` declaration / expression
     if (p.kind === 'ident' && p.value === 'class' && !(this.prevKind === 'punct' && this.prevValue === '.')) {
       this.next();
@@ -2216,9 +2459,22 @@ class FlowStripper {
     ) {
       const start = p.start;
       this.next(); // as / satisfies
-      this.skipType(false);
+      this.skipType(true);
       this.erase(start, this.pos);
       return false;
+    }
+
+    // Flow `match (expr) { pat => body, ... }` expression/statement desugaring
+    if (
+      p.kind === 'ident' &&
+      p.value === 'match' &&
+      !(this.prevKind === 'punct' && this.prevValue === '.') &&
+      this.peekN(1).kind === 'punct' &&
+      this.peekN(1).value === '('
+    ) {
+      if (this.tryDesugarFlowMatch()) {
+        return false;
+      }
     }
 
     // Parentheses: either arrow function `(params): Ret =>` or parenthesized expression `(expr: Type)`
@@ -2292,6 +2548,158 @@ class FlowStripper {
     return tok.kind === 'punct' && tok.value === ';';
   }
 
+  /**
+   * Desugars a Flow `match (expr) { | 'a' | 'b' => res, _ => fallback }` expression/statement
+   * into an equivalent IIFE `((__op_m) => { if (...) return ...; ... })(expr)`.
+   */
+  private tryDesugarFlowMatch(): boolean {
+    const saved = this.save();
+    const matchTok = this.next(); // 'match'
+    const openParen = this.peek();
+    if (openParen.kind !== 'punct' || openParen.value !== '(') {
+      this.restore(saved);
+      return false;
+    }
+    const discStart = openParen.end;
+    if (!this.skipBalanced('(', ')')) {
+      this.restore(saved);
+      return false;
+    }
+    const discEnd = this.pos - 1;
+    const openBrace = this.peek();
+    if (openBrace.kind !== 'punct' || openBrace.value !== '{') {
+      this.restore(saved);
+      return false;
+    }
+    this.next(); // '{'
+
+    const discRaw = stripFlowTypes(this.src.slice(discStart, discEnd).trim());
+    const statements: string[] = [];
+
+    while (true) {
+      const p = this.peek();
+      if (p.kind === 'eof') {
+        this.restore(saved);
+        return false;
+      }
+      if (p.kind === 'punct' && p.value === '}') {
+        this.next(); // '}'
+        break;
+      }
+
+      // Parse pattern list separated by `|` until `=>` or `if`
+      const patterns: string[] = [];
+      let isWildcard = false;
+      let guardRaw: string | null = null;
+
+      while (true) {
+        if (this.peek().kind === 'punct' && this.peek().value === '|') {
+          this.next();
+        }
+        const patStart = this.peek().start;
+        let patEnd = patStart;
+        let patTokens = 0;
+        let singleIdent: string | null = null;
+        while (true) {
+          const t = this.peek();
+          if (t.kind === 'eof') {
+            this.restore(saved);
+            return false;
+          }
+          if (t.kind === 'punct' && (t.value === '|' || t.value === '=>')) break;
+          if (t.kind === 'ident' && t.value === 'if' && this.peekN(1).kind === 'punct' && this.peekN(1).value === '(') {
+            break;
+          }
+          if (t.kind === 'punct' && t.value === '(') {
+            this.skipBalanced('(', ')');
+          } else if (t.kind === 'punct' && t.value === '{') {
+            this.skipBalanced('{', '}');
+          } else if (t.kind === 'punct' && t.value === '[') {
+            this.skipBalanced('[', ']');
+          } else {
+            this.next();
+            if (patTokens === 0 && t.kind === 'ident') singleIdent = t.value;
+          }
+          patTokens++;
+          patEnd = this.pos;
+        }
+        if (patTokens === 1 && singleIdent === '_') {
+          isWildcard = true;
+        } else if (patEnd > patStart) {
+          patterns.push(this.src.slice(patStart, patEnd).trim());
+        }
+
+        if (this.peek().kind === 'punct' && this.peek().value === '|') {
+          this.next();
+          continue;
+        }
+        break;
+      }
+
+      // Optional guard: `if (cond)`
+      if (this.peek().kind === 'ident' && this.peek().value === 'if' && this.peekN(1).kind === 'punct' && this.peekN(1).value === '(') {
+        this.next(); // if
+        const gStart = this.peek().end;
+        if (!this.skipBalanced('(', ')')) {
+          this.restore(saved);
+          return false;
+        }
+        guardRaw = stripFlowTypes(this.src.slice(gStart, this.pos - 1).trim());
+      }
+
+      if (this.peek().kind !== 'punct' || this.peek().value !== '=>') {
+        this.restore(saved);
+        return false;
+      }
+      this.next(); // '=>'
+
+      // Arm body: either `{ ... }` block or expression up to `,` / `}`
+      let bodyCode: string;
+      if (this.peek().kind === 'punct' && this.peek().value === '{') {
+        const bStart = this.peek().start;
+        if (!this.skipBalanced('{', '}')) {
+          this.restore(saved);
+          return false;
+        }
+        bodyCode = stripFlowTypes(this.src.slice(bStart, this.pos));
+      } else {
+        const eStart = this.peek().start;
+        let depth = 0;
+        while (true) {
+          const t = this.peek();
+          if (t.kind === 'eof') break;
+          if (depth === 0 && t.kind === 'punct' && (t.value === ',' || t.value === '}')) break;
+          if (t.kind === 'punct' && (t.value === '(' || t.value === '{' || t.value === '[')) depth++;
+          else if (t.kind === 'punct' && (t.value === ')' || t.value === '}' || t.value === ']')) depth = Math.max(0, depth - 1);
+          this.next();
+        }
+        const exprRaw = stripFlowTypes(this.src.slice(eStart, this.pos).trim());
+        bodyCode = `{ return (${exprRaw}); }`;
+      }
+
+      if (this.peek().kind === 'punct' && this.peek().value === ',') {
+        this.next();
+      }
+
+      const matchCond = isWildcard
+        ? 'true'
+        : patterns.map((pat) => `(__op_m === (${pat}))`).join(' || ') || 'false';
+      const fullCond = guardRaw ? `(${matchCond}) && (${guardRaw})` : matchCond;
+      if (fullCond === 'true') {
+        statements.push(bodyCode);
+      } else {
+        statements.push(`if (${fullCond}) ${bodyCode}`);
+      }
+    }
+
+    const matchEnd = this.pos;
+    const origNewlines = (this.src.slice(matchTok.start, matchEnd).match(/\n/g) ?? []).length;
+    const padding = origNewlines > 0 ? '\n'.repeat(origNewlines) : '';
+    const desugared = `((__op_m) => { ${statements.join(' ')} })(${discRaw})${padding}`;
+    this.replace(matchTok.start, matchEnd, desugared);
+    return true;
+  }
+
   run(): string {
     let atStmtStart = true;
     while (this.peek().kind !== 'eof') {
@@ -2302,23 +2710,30 @@ class FlowStripper {
 
     if (this.edits.length === 0) return this.src;
 
-    // Sort & merge overlapping edit ranges, replacing each with spaces/newlines
+    // Sort & merge overlapping blank-erasure ranges while preserving explicit replacements
     this.edits.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    const merged: Array<[number, number]> = [];
-    for (const [start, end] of this.edits) {
+    const merged: Array<[number, number, string?]> = [];
+    for (const [start, end, repl] of this.edits) {
       const last = merged[merged.length - 1];
       if (last && start <= last[1]) {
-        if (end > last[1]) last[1] = end;
+        if (last[2] === undefined && repl === undefined) {
+          if (end > last[1]) last[1] = end;
+        } else if (end <= last[1]) {
+          // Nested edit inside an already-recorded replacement/erasure range
+          continue;
+        } else {
+          merged.push([last[1], end, repl]);
+        }
       } else {
-        merged.push([start, end]);
+        merged.push([start, end, repl]);
       }
     }
 
     let out = '';
     let cursor = 0;
-    for (const [start, end] of merged) {
+    for (const [start, end, repl] of merged) {
       out += this.src.slice(cursor, start);
-      out += blankPreservingNewlines(this.src.slice(start, end));
+      out += repl !== undefined ? repl : blankPreservingNewlines(this.src.slice(start, end));
       cursor = end;
     }
     out += this.src.slice(cursor);

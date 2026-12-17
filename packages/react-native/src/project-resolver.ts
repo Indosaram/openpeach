@@ -460,20 +460,104 @@ function parsePackageSpecifier(specifier: string): { pkgName: string; subpath: s
   };
 }
 
-function extractExportTarget(exportsField: unknown): string | null {
+function extractExportTarget(
+  exportsField: unknown,
+  entry: 'source' | 'commonjs' = 'source'
+): string | null {
   if (typeof exportsField === 'string') return exportsField;
+  if (Array.isArray(exportsField)) {
+    for (const item of exportsField) {
+      const target = extractExportTarget(item, entry);
+      if (target) return target;
+    }
+    return null;
+  }
   if (!exportsField || typeof exportsField !== 'object') return null;
 
   const obj = exportsField as Record<string, unknown>;
   if ('.' in obj) {
-    return extractExportTarget(obj['.']);
+    return extractExportTarget(obj['.'], entry);
   }
-  for (const key of ['react-native', 'import', 'default', 'require']) {
+  const conditionOrder =
+    entry === 'commonjs'
+      ? ['require', 'react-native', 'default', 'import', 'browser', 'node']
+      : ['react-native', 'import', 'default', 'require', 'browser', 'node'];
+  for (const key of conditionOrder) {
     if (key in obj) {
-      const target = extractExportTarget(obj[key]);
+      const target = extractExportTarget(obj[key], entry);
       if (target) return target;
     }
   }
+  return null;
+}
+
+function resolvePackageExportTarget(
+  exportsField: unknown,
+  subpath: string | undefined,
+  entry: 'source' | 'commonjs' = 'source'
+): string | null {
+  if (!exportsField) return null;
+  if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+    return subpath ? null : extractExportTarget(exportsField, entry);
+  }
+  if (typeof exportsField !== 'object') return null;
+
+  const obj = exportsField as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const isSubpathMap = keys.some((k) => k === '.' || k.startsWith('./'));
+  if (!isSubpathMap) {
+    return subpath ? null : extractExportTarget(obj, entry);
+  }
+
+  const normalizedSubpath = subpath ? subpath.replace(/^\/+/, '') : '';
+  const exportKey = normalizedSubpath ? `./${normalizedSubpath}` : '.';
+
+  // 1. Exact subpath match (e.g. "./incubating" or ".")
+  if (exportKey in obj) {
+    return extractExportTarget(obj[exportKey], entry);
+  }
+
+  // 2. Wildcard pattern match (e.g. "./*" or "./subpath/*.js"), longest prefix first
+  const patternKeys = keys
+    .filter((k) => k.startsWith('./') && k.includes('*'))
+    .sort((a, b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length);
+
+  for (const patternKey of patternKeys) {
+    const starIdx = patternKey.indexOf('*');
+    if (starIdx !== patternKey.lastIndexOf('*')) continue;
+    const prefix = patternKey.slice(0, starIdx);
+    const suffix = patternKey.slice(starIdx + 1);
+    if (
+      exportKey.startsWith(prefix) &&
+      exportKey.endsWith(suffix) &&
+      exportKey.length >= prefix.length + suffix.length
+    ) {
+      const matched = exportKey.slice(
+        prefix.length,
+        suffix.length > 0 ? exportKey.length - suffix.length : exportKey.length
+      );
+      const rawTarget = extractExportTarget(obj[patternKey], entry);
+      if (rawTarget) {
+        return rawTarget.replace(/\*/g, matched);
+      }
+    }
+  }
+
+  // 3. Legacy trailing-slash prefix mapping (e.g. "./dist/": "./lib/")
+  const prefixKeys = keys
+    .filter((k) => k.startsWith('./') && k.endsWith('/'))
+    .sort((a, b) => b.length - a.length);
+
+  for (const prefixKey of prefixKeys) {
+    if (exportKey.startsWith(prefixKey)) {
+      const rest = exportKey.slice(prefixKey.length);
+      const rawTarget = extractExportTarget(obj[prefixKey], entry);
+      if (rawTarget && rawTarget.endsWith('/')) {
+        return `${rawTarget}${rest}`;
+      }
+    }
+  }
+
   return null;
 }
 
@@ -498,7 +582,41 @@ export function resolveLocalNodeModule(
     return null;
   }
 
+  const pkgJsonPath = path.join(pkgDir, 'package.json');
+  let pkgJson: {
+    'react-native'?: string;
+    module?: string;
+    main?: string;
+    exports?: unknown;
+  } | null = null;
+  if (isFile(pkgJsonPath)) {
+    try {
+      pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
+        'react-native'?: string;
+        module?: string;
+        main?: string;
+        exports?: unknown;
+      };
+    } catch {
+      pkgJson = null;
+    }
+  }
+
   if (parsed.subpath) {
+    if (pkgJson?.exports !== undefined) {
+      const exportTarget = resolvePackageExportTarget(pkgJson.exports, parsed.subpath, entry);
+      if (exportTarget) {
+        const exportResolved = resolveWithExtensions(path.resolve(pkgDir, exportTarget), platform);
+        if (exportResolved && PURE_JS_EXT_REGEX.test(exportResolved)) {
+          return {
+            name: parsed.pkgName,
+            packageDir: pkgDir,
+            entryPath: exportResolved,
+            isPureJs: true,
+          };
+        }
+      }
+    }
     const subResolved = resolveWithExtensions(path.join(pkgDir, parsed.subpath), platform);
     if (subResolved && PURE_JS_EXT_REGEX.test(subResolved)) {
       return {
@@ -511,26 +629,15 @@ export function resolveLocalNodeModule(
     return null;
   }
 
-  const pkgJsonPath = path.join(pkgDir, 'package.json');
   const candidateEntries: string[] = [];
 
-  if (isFile(pkgJsonPath)) {
-    try {
-      const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
-        'react-native'?: string;
-        module?: string;
-        main?: string;
-        exports?: unknown;
-      };
-      if (entry === 'commonjs' && typeof pkgJson.main === 'string') candidateEntries.push(pkgJson.main);
-      if (typeof pkgJson['react-native'] === 'string') candidateEntries.push(pkgJson['react-native']);
-      if (typeof pkgJson.module === 'string') candidateEntries.push(pkgJson.module);
-      const exportTarget = extractExportTarget(pkgJson.exports);
-      if (exportTarget) candidateEntries.push(exportTarget);
-      if (typeof pkgJson.main === 'string') candidateEntries.push(pkgJson.main);
-    } catch {
-      // Fall through to index.* lookup
-    }
+  if (pkgJson) {
+    if (entry === 'commonjs' && typeof pkgJson.main === 'string') candidateEntries.push(pkgJson.main);
+    if (typeof pkgJson['react-native'] === 'string') candidateEntries.push(pkgJson['react-native']);
+    if (typeof pkgJson.module === 'string') candidateEntries.push(pkgJson.module);
+    const exportTarget = resolvePackageExportTarget(pkgJson.exports, undefined, entry);
+    if (exportTarget) candidateEntries.push(exportTarget);
+    if (typeof pkgJson.main === 'string') candidateEntries.push(pkgJson.main);
   }
   candidateEntries.push('index.js', 'index.mjs', 'index.cjs', 'index.ts', 'index.tsx');
 
