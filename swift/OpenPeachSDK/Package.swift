@@ -1,0 +1,49 @@
+// swift-tools-version: 6.0
+//
+// OpenPeach clean-room Apple framework SDK (plan: .omo/plans/architecture-switch.md, decision D1).
+// One target per framework, named like the Apple module so app sources compile unmodified.
+// Every framework commits to the engine only through the C contract in
+// Sources/OpenPeachCommit/include/op_commit.h (mirrored by packages/core/src/scene-commit-format.ts).
+//
+// Phase 1 targets: OpenPeachCommit, CoreGraphics, QuartzCore, CoreText, UIKit and the Foundation
+// additions. SwiftUI joins in Phase 2 (moved from swift/OpenPeachSwiftUI), together with the other
+// framework shims.
+import PackageDescription
+
+let sdkTargets: [Target.Dependency] = [
+    "OpenPeachCommit", "OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit",
+]
+
+let package = Package(
+    name: "OpenPeachSDK",
+    products: [
+        .library(name: "OpenPeachCommit", targets: ["OpenPeachCommit"]),
+        .library(name: "OpenPeachFoundation", targets: ["OpenPeachFoundation"]),
+        .library(name: "CoreGraphics", targets: ["CoreGraphics"]),
+        .library(name: "QuartzCore", targets: ["QuartzCore"]),
+        .library(name: "CoreText", targets: ["CoreText"]),
+        .library(name: "UIKit", targets: ["UIKit"]),
+    ],
+    targets: [
+        // C contract: op codes, field ids, buffer layout, host imports and wasm exports.
+        .target(name: "OpenPeachCommit"),
+        // Foundation additions (run loop with CFRunLoop observer phases). Re-exports the toolchain's
+        // swift-foundation; the module cannot itself be named `Foundation` without shadowing it.
+        .target(name: "OpenPeachFoundation", path: "Sources/Foundation"),
+        .target(name: "CoreGraphics"),
+        .target(name: "QuartzCore", dependencies: ["CoreGraphics", "OpenPeachCommit"]),
+        .target(name: "CoreText", dependencies: ["CoreGraphics", "OpenPeachCommit"]),
+        .target(
+            name: "UIKit",
+            dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit"]
+        ),
+        // Host-side `swift test` unit tests, one per framework track. On a Darwin host these module
+        // names shadow Apple's, and XCTest's Foundation import then resolves them from the build
+        // directory, so every test target links the whole SDK.
+        .testTarget(name: "OpenPeachCommitTests", dependencies: sdkTargets),
+        .testTarget(name: "CoreGraphicsTests", dependencies: sdkTargets),
+        .testTarget(name: "QuartzCoreTests", dependencies: sdkTargets),
+        .testTarget(name: "CoreTextTests", dependencies: sdkTargets),
+        .testTarget(name: "UIKitTests", dependencies: sdkTargets),
+    ]
+)

@@ -1,0 +1,108 @@
+{
+  "name": "04-update-commit",
+  "description": "A later commit (sequence 2) against the tree of 01-single-layer extended with layer 3 (sequence-1 state not repeated): only dirty fields are written. Layer 2 gets a 3D transform (scale 0.5, translate z 10), opacity 0.5 and mask layer 3; layer 3 is hidden then removed from its parent and destroyed; the \"fade\" animation of layer 2 is removed and an empty key removes all animations of layer 1.",
+  "byteLength": 300,
+  "commit": {
+    "sequence": 2,
+    "ops": [
+      {
+        "op": "setLayer",
+        "id": 2,
+        "fields": [
+          {
+            "field": 5,
+            "value": {
+              "type": 6,
+              "value": [
+                0.5,
+                0,
+                0,
+                0,
+                0,
+                0.5,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                10,
+                1
+              ]
+            }
+          },
+          {
+            "field": 7,
+            "value": {
+              "type": 2,
+              "value": 0.5
+            }
+          },
+          {
+            "field": 21,
+            "value": {
+              "type": 1,
+              "value": 3
+            }
+          }
+        ]
+      },
+      {
+        "op": "setLayer",
+        "id": 3,
+        "fields": [
+          {
+            "field": 8,
+            "value": {
+              "type": 1,
+              "value": 1
+            }
+          }
+        ]
+      },
+      {
+        "op": "removeAnimation",
+        "id": 2,
+        "key": "fade"
+      },
+      {
+        "op": "removeAnimation",
+        "id": 1,
+        "key": ""
+      },
+      {
+        "op": "setLayer",
+        "id": 2,
+        "fields": [
+          {
+            "field": 21,
+            "value": {
+              "type": 1,
+              "value": 0
+            }
+          }
+        ]
+      },
+      {
+        "op": "remove",
+        "id": 3
+      },
+      {
+        "op": "destroy",
+        "id": 3
+      }
+    ]
+  },
+  "hex": [
+    "4f50434d01000000180000002c0100000700000002000000",
+    "05000000a8000000020000000300000005000600000000000000e03f0000000000000000000000000000000000000000000000000000000000000000000000000000e03f0000000000000000000000000000000000000000000000000000000000000000000000000000f03f0000000000000000000000000000000000000000000000000000000000002440000000000000f03f07000200000000000000e03f1500010003000000",
+    "050000001800000003000000010000000800010001000000",
+    "0800000014000000020000000400000066616465",
+    "08000000100000000100000000000000",
+    "050000001800000002000000010000001500010000000000",
+    "040000000c00000003000000",
+    "020000000c00000003000000"
+  ]
+}
