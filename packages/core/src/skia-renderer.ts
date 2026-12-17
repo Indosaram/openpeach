@@ -272,7 +272,8 @@ function initFontProvider(ck: CanvasKit): { fontProvider: TypefaceFontProvider; 
 // 2. Color, Typography & Style Mapping Helpers
 // ---------------------------------------------------------------------------
 
-function parseColorRGBA(colorStr: string | undefined | null, fallback: [number, number, number, number] = [0, 0, 0, 0]): [number, number, number, number] {
+/** Parses a CSS/RN colour string to straight RGBA in 0..1. */
+export function parseColorRGBA(colorStr: string | undefined | null, fallback: [number, number, number, number] = [0, 0, 0, 0]): [number, number, number, number] {
   if (!colorStr || typeof colorStr !== 'string') return fallback;
   const s = colorStr.trim().toLowerCase();
   if (NAMED_COLORS[s]) return NAMED_COLORS[s]!;

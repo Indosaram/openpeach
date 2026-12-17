@@ -243,6 +243,154 @@ export const IOS_CHROME_MEASUREMENTS: Record<'iphone-17-pro' | 'ipad-pro-11', IO
   },
 };
 
+/** sRGB colour, 0-255 per channel. */
+export type Rgb255 = readonly [number, number, number];
+
+/**
+ * iOS 26+ floating `UITabBar` (`_UITabBarVisualProvider_Floating`), as UIKit lays it out for
+ * react-native-screens' `RNSTabBarController` (expo-router `NativeTabs`). Frames come from an
+ * in-process probe (packages/react-native/native/uikit-view-probe.m) of the real StickerSmash
+ * Release build; colours are pixels of that app's real screenshot
+ * (benchmarks/baselines/expo-stickersmash/provenance.json). Item geometry is recorded per
+ * measured item count only.
+ */
+export interface IOSFloatingTabBarMeasurement {
+  source: 'UITabBar+_UITabBarItemPlatterView+_UITabButton probe';
+  /** UITabBar frame height at the bottom of the window; also the tab content's safeAreaInsets.bottom. */
+  barHeightPt: number;
+  /** The platter (glass capsule) is centred horizontally; distance from its bottom edge to the window bottom. */
+  platterBottomGapPt: number;
+  platterHeightPt: number;
+  /** Inset of the item buttons from the platter edges. */
+  buttonInsetPt: number;
+  buttonWidthPt: number;
+  buttonHeightPt: number;
+  /** Measured platter width per item count (buttons overlap; the pitch follows from it). */
+  platterWidthPtByItemCount: Readonly<Record<number, number>>;
+  /** Centre of the icon image view below the button's top edge. */
+  iconCenterYPt: number;
+  /** Label frame top below the button's top edge, and its font. */
+  labelTopPt: number;
+  labelFontSizePt: number;
+  /** `.SFUI-Medium` (UIFontWeightTrait 0.23) unselected, `.SFUI-Semibold` (0.30) selected. */
+  labelFontWeightNormal: 500;
+  labelFontWeightSelected: 600;
+  /** Unselected icon tint / label colour in the light appearance. */
+  normalItemColor: Rgb255;
+  /**
+   * Liquid-glass composite colours read from the screenshot over `backdrop` (the material samples
+   * what lies beneath it, so they hold for that backdrop).
+   */
+  glass: { backdrop: Rgb255; platter: Rgb255; selectionLens: Rgb255 };
+  /**
+   * Selected icon and label colour as composited under the selection lens, per app tintColor
+   * (lowercase #rrggbb), read from the same screenshot over `glass.backdrop`.
+   */
+  selectedItemColorByTint: Readonly<Record<string, Rgb255>>;
+}
+
+export const IOS_FLOATING_TAB_BAR_MEASUREMENTS: Partial<Record<DevicePresetId, IOSFloatingTabBarMeasurement>> = {
+  'iphone-17-pro': {
+    source: 'UITabBar+_UITabBarItemPlatterView+_UITabButton probe',
+    barHeightPt: 83,
+    platterBottomGapPt: 21,
+    platterHeightPt: 62,
+    buttonInsetPt: 4,
+    buttonWidthPt: 94,
+    buttonHeightPt: 54,
+    platterWidthPtByItemCount: { 2: 188 },
+    iconCenterYPt: 20,
+    labelTopPt: 35,
+    labelFontSizePt: 10,
+    labelFontWeightNormal: 500,
+    labelFontWeightSelected: 600,
+    normalItemColor: [0, 0, 0],
+    glass: { backdrop: [0x25, 0x29, 0x2e], platter: [149, 153, 158], selectionLens: [116, 121, 126] },
+    // StickerSmash (tintColor "#ffd33d"): median of the Home icon and label pixels.
+    selectedItemColorByTint: { '#ffd33d': [194, 154, 18] },
+  },
+};
+
+/**
+ * Default-appearance `UINavigationBar` that react-native-screens' native stack shows on iOS 27.2,
+ * from the in-process probe (packages/react-native/native/uikit-view-probe.m) of the real
+ * expo-tab-router Release build (benchmarks/baselines/expo-tab-router/provenance.json).
+ */
+export interface IOSNavigationBarMeasurement {
+  source: 'UINavigationBar+_UIBarBackground+UILabel probe';
+  /** Bar height below the top safe-area inset; the screen's content starts at its bottom edge. */
+  barHeightPt: number;
+  /** `_UIBarBackground` fill (covers the status bar area too). */
+  backgroundColor: Rgb255;
+  /** `_UIBarBackgroundShadowView`: a line just below the bar, over the content. */
+  shadowHeightPt: number;
+  shadowColorRgba: readonly [number, number, number, number];
+  /** Title label (`.SFUI-Semibold`, UIFontWeightTrait 0.30) centred horizontally. */
+  titleFontSizePt: number;
+  titleFontWeight: 600;
+  titleColor: Rgb255;
+  /** Title label vertical centre below the bar's top edge. */
+  titleCenterYPt: number;
+}
+
+export const IOS_NAVIGATION_BAR_MEASUREMENTS: Partial<Record<DevicePresetId, IOSNavigationBarMeasurement>> = {
+  'iphone-17-pro': {
+    source: 'UINavigationBar+_UIBarBackground+UILabel probe',
+    barHeightPt: 54,
+    backgroundColor: [255, 255, 255],
+    shadowHeightPt: 0.3333,
+    shadowColorRgba: [0, 0, 0, 0.3],
+    titleFontSizePt: 17,
+    titleFontWeight: 600,
+    titleColor: [28, 28, 30],
+    titleCenterYPt: 22,
+  },
+};
+
+export type SwiftUIControlSize = 'mini' | 'small' | 'regular' | 'large' | 'extraLarge';
+
+/**
+ * SwiftUI `Button` geometry on the iOS 27.2 runtime (`IOS_CHROME_MEASUREMENT_RUNTIME`), from
+ * `UIHostingController.sizeThatFits` and `ImageRenderer` in the simulator
+ * (packages/react-native/native/swiftui-button-probe.swift). Bordered and borderedProminent share
+ * these paddings and are capsules (corner radius = height / 2); borderless has no padding.
+ */
+export interface IOSSwiftUIButtonMeasurement {
+  source: 'UIHostingController.sizeThatFits + ImageRenderer probe';
+  controlSizes: Readonly<
+    Record<
+      SwiftUIControlSize,
+      { titleFontSizePt: number; borderedPaddingHorizontalPt: number; borderedPaddingVerticalPt: number }
+    >
+  >;
+  /** The title is regular weight in every style. */
+  titleFontWeight: 400;
+  /** HStack spacing between a `systemImage` and the title. */
+  iconTitleSpacingPt: number;
+  /**
+   * Size of the `systemImage` slot for the symbol "photo" per title font size: the outline
+   * (sf-symbol-glyphs `photo`, scaled by font size) centred in it.
+   */
+  photoSymbolSlotPtByFontSize: Readonly<Record<number, { width: number; height: number }>>;
+}
+
+export const IOS_SWIFTUI_BUTTON_MEASUREMENT: IOSSwiftUIButtonMeasurement = {
+  source: 'UIHostingController.sizeThatFits + ImageRenderer probe',
+  controlSizes: {
+    mini: { titleFontSizePt: 15, borderedPaddingHorizontalPt: 10, borderedPaddingVerticalPt: 5 },
+    small: { titleFontSizePt: 15, borderedPaddingHorizontalPt: 10, borderedPaddingVerticalPt: 5 },
+    regular: { titleFontSizePt: 17, borderedPaddingHorizontalPt: 12, borderedPaddingVerticalPt: 7 },
+    large: { titleFontSizePt: 17, borderedPaddingHorizontalPt: 20, borderedPaddingVerticalPt: 15 },
+    extraLarge: { titleFontSizePt: 17, borderedPaddingHorizontalPt: 20, borderedPaddingVerticalPt: 15 },
+  },
+  titleFontWeight: 400,
+  iconTitleSpacingPt: 8,
+  photoSymbolSlotPtByFontSize: {
+    15: { width: 21.3333, height: 16.3333 },
+    17: { width: 23.6667, height: 18 },
+  },
+};
+
 const IPHONE_17_PRO = IOS_CHROME_MEASUREMENTS['iphone-17-pro'];
 const IPAD_PRO_11 = IOS_CHROME_MEASUREMENTS['ipad-pro-11'];
 const IPHONE_17_PRO_WIDTH_PT = 402;

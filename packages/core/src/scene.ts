@@ -1608,8 +1608,8 @@ function layoutNode(
           { stretchCrossAxis: false, theme: activeTheme },
           cache
         );
-        const exactW = Math.ceil(measured.modelRect.width);
-        const exactH = Math.ceil(measured.modelRect.height);
+        const exactW = measured.modelRect.width;
+        const exactH = measured.modelRect.height;
         measured.modelRect.width = exactW;
         measured.modelRect.height = exactH;
         measured.presentationRect = { ...measured.modelRect, width: exactW + 6 };
