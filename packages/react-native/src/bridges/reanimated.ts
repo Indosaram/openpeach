@@ -1367,6 +1367,136 @@ export function useScrollViewOffset(_ref?: { current: any }): SharedValue<number
   return useSharedValue(0);
 }
 
+export function scrollTo(
+  animatedRef: { current: any } | null | undefined,
+  x: number,
+  y: number,
+  animated = true
+): void {
+  const target = animatedRef?.current;
+  if (target && typeof target.scrollTo === 'function') {
+    target.scrollTo({ x, y, animated });
+  }
+}
+
+export function useAnimatedReaction<T>(
+  prepare: () => T,
+  react: (prepared: T, previous: T | null) => void,
+  deps?: readonly unknown[]
+): void {
+  if (!isInsideReactRender()) {
+    const { result } = runWithTracking(prepare);
+    react(result, null);
+    return;
+  }
+
+  const prepareRef = useRef(prepare);
+  const reactRef = useRef(react);
+  prepareRef.current = prepare;
+  reactRef.current = react;
+
+  const prevRef = useRef<T | null>(null);
+  const initializedRef = useRef(false);
+
+  useEffect(() => {
+    let unsubs: Array<() => void> = [];
+
+    const evaluate = () => {
+      for (const u of unsubs) u();
+      unsubs = [];
+      const { result, deps: trackedDeps } = runWithTracking(() => prepareRef.current());
+      const prev = initializedRef.current ? prevRef.current : null;
+      if (!initializedRef.current || !Object.is(result, prevRef.current)) {
+        initializedRef.current = true;
+        prevRef.current = result;
+        reactRef.current(result, prev);
+      }
+      for (const sv of trackedDeps) {
+        unsubs.push(sv.addListener(evaluate));
+      }
+    };
+
+    evaluate();
+    return () => {
+      for (const u of unsubs) u();
+      unsubs = [];
+    };
+  }, deps ?? []);
+}
+
+export interface ReanimatedHandlerResult<TContext extends Record<string, unknown> = Record<string, unknown>> {
+  context: TContext;
+  doDependenciesDiffer: boolean;
+  useWeb: boolean;
+}
+
+export function useHandler<
+  T,
+  TContext extends Record<string, unknown> = Record<string, unknown>,
+>(handlers: T, dependencies?: readonly unknown[]): ReanimatedHandlerResult<TContext> {
+  if (!isInsideReactRender()) {
+    return {
+      context: {} as TContext,
+      doDependenciesDiffer: true,
+      useWeb: false,
+    };
+  }
+
+  const contextRef = useRef<TContext>({} as TContext);
+  const prevDepsRef = useRef<readonly unknown[] | undefined>(undefined);
+  const prevHandlersRef = useRef<T | undefined>(undefined);
+
+  let doDependenciesDiffer = false;
+  if (dependencies === undefined) {
+    doDependenciesDiffer = prevHandlersRef.current !== handlers;
+  } else if (
+    prevDepsRef.current === undefined ||
+    prevDepsRef.current.length !== dependencies.length
+  ) {
+    doDependenciesDiffer = true;
+  } else {
+    for (let i = 0; i < dependencies.length; i++) {
+      if (!Object.is(prevDepsRef.current[i], dependencies[i])) {
+        doDependenciesDiffer = true;
+        break;
+      }
+    }
+  }
+
+  prevDepsRef.current = dependencies;
+  prevHandlersRef.current = handlers;
+
+  return {
+    context: contextRef.current,
+    doDependenciesDiffer,
+    useWeb: false,
+  };
+}
+
+export function useEvent<T extends object = Record<string, unknown>>(
+  handler: (event: T) => void,
+  _eventNames?: readonly string[],
+  _rebuild?: boolean
+): (event: T) => void {
+  if (!isInsideReactRender()) {
+    return (event: T) => {
+      handler(event);
+    };
+  }
+
+  const handlerRef = useRef(handler);
+  handlerRef.current = handler;
+
+  const stableCallbackRef = useRef<((event: T) => void) | null>(null);
+  if (stableCallbackRef.current === null) {
+    stableCallbackRef.current = (event: T) => {
+      handlerRef.current(event);
+    };
+  }
+
+  return stableCallbackRef.current;
+}
+
 export const AnimatedView = createAnimatedComponent('View');
 export const AnimatedText = createAnimatedComponent('Text');
 export const AnimatedImage = createAnimatedComponent('Image');

@@ -43,6 +43,76 @@ import { iosSystemTextBoxHeight } from '../../../core/src/ios-system-font.ts';
 /** `DefaultTheme.colors.background` of @react-navigation/native, the screens' background colour. */
 const NAVIGATION_THEME_BACKGROUND = 'rgb(242, 242, 242)';
 
+const NAVIGATION_IOS_FONTS = {
+  regular: { fontFamily: 'System', fontWeight: '400' as const },
+  medium: { fontFamily: 'System', fontWeight: '500' as const },
+  bold: { fontFamily: 'System', fontWeight: '600' as const },
+  heavy: { fontFamily: 'System', fontWeight: '700' as const },
+};
+
+export interface NavigationTheme {
+  dark: boolean;
+  colors: {
+    primary: string;
+    background: string;
+    card: string;
+    text: string;
+    border: string;
+    notification: string;
+  };
+  fonts: {
+    regular: { fontFamily: string; fontWeight: string };
+    medium: { fontFamily: string; fontWeight: string };
+    bold: { fontFamily: string; fontWeight: string };
+    heavy: { fontFamily: string; fontWeight: string };
+  };
+}
+
+export const DefaultTheme: NavigationTheme = {
+  dark: false,
+  colors: {
+    primary: 'rgb(0, 122, 255)',
+    background: NAVIGATION_THEME_BACKGROUND,
+    card: 'rgb(255, 255, 255)',
+    text: 'rgb(28, 28, 30)',
+    border: 'rgb(216, 216, 216)',
+    notification: 'rgb(255, 59, 48)',
+  },
+  fonts: NAVIGATION_IOS_FONTS,
+};
+
+export const DarkTheme: NavigationTheme = {
+  dark: true,
+  colors: {
+    primary: 'rgb(10, 132, 255)',
+    background: 'rgb(1, 1, 1)',
+    card: 'rgb(18, 18, 18)',
+    text: 'rgb(229, 229, 231)',
+    border: 'rgb(39, 39, 41)',
+    notification: 'rgb(255, 69, 58)',
+  },
+  fonts: NAVIGATION_IOS_FONTS,
+};
+
+const NavigationThemeContext = createContext<NavigationTheme>(DefaultTheme);
+
+export interface ThemeProviderProps {
+  value?: NavigationTheme;
+  children?: ReactNode;
+}
+
+export function ThemeProvider(props: ThemeProviderProps): ReactElement {
+  return React.createElement(
+    NavigationThemeContext.Provider,
+    { value: props.value ?? DefaultTheme },
+    props.children ?? null
+  );
+}
+
+export function useTheme(): NavigationTheme {
+  return useContext(NavigationThemeContext);
+}
+
 // ============================================================================
 // 1. Typed Route Manifest & Navigation Types
 // ============================================================================
@@ -1896,6 +1966,10 @@ export const ExpoRouter = {
   parseHref,
   parseDeepLinkToHref,
   normalizePathname,
+  DefaultTheme,
+  DarkTheme,
+  ThemeProvider,
+  useTheme,
 };
 
 export default ExpoRouter;

@@ -471,6 +471,49 @@ export function TouchableOpacity(
   };
 }
 
+export interface TouchableHighlightProps extends TouchableOpacityProps {
+  underlayColor?: string;
+  onShowUnderlay?: () => void;
+  onHideUnderlay?: () => void;
+}
+
+export function TouchableHighlight(
+  props: TouchableHighlightProps = {},
+  ...children: SceneChild[]
+): SceneNode {
+  if (isInsideReactRender()) {
+    return React.createElement(
+      'TouchableOpacity',
+      props as Record<string, unknown>
+    ) as unknown as SceneNode;
+  }
+  const baseStyle = resolveStyle(props.style);
+  const allChildren =
+    props.children !== undefined ? [props.children, ...children] : children;
+
+  return {
+    type: 'Button',
+    key: props.key,
+    testID: props.testID,
+    accessibilityRole: 'button',
+    accessibilityLabel: props.accessibilityLabel,
+    disabled: props.disabled,
+    onPress: props.disabled ? undefined : props.onPress,
+    onLongPress: props.disabled ? undefined : props.onLongPress,
+    onPanStart: props.disabled ? undefined : props.onPanStart,
+    onPanMove: props.disabled ? undefined : props.onPanMove,
+    onPanEnd: props.disabled ? undefined : props.onPanEnd,
+    onSwipe: props.disabled ? undefined : props.onSwipe,
+    style: {
+      ...baseStyle,
+      ...(props.pressed && props.underlayColor
+        ? { backgroundColor: props.underlayColor }
+        : {}),
+    },
+    children: normalizeChildren(allChildren),
+  };
+}
+
 export interface PressableState {
   pressed: boolean;
 }
@@ -780,10 +823,30 @@ export const Platform = {
   Version: '27.2',
   isTV: false,
   isTesting: false,
+  constants: {
+    osVersion: '27.2',
+    interfaceIdiom: 'phone',
+    isTesting: false,
+    forceTouchAvailable: false,
+    reactNativeVersion: {
+      major: 0,
+      minor: 89,
+      patch: 1,
+      prerelease: null as string | null,
+    },
+  },
   select<T>(specifics: { ios?: T; android?: T; web?: T; native?: T; default?: T }): T | undefined {
     if (specifics.ios !== undefined) return specifics.ios;
     if (specifics.native !== undefined) return specifics.native;
     return specifics.default;
+  },
+};
+
+export const ReactNativeVersion = {
+  version: Platform.constants.reactNativeVersion,
+  getVersionString(): string {
+    const { major, minor, patch, prerelease } = Platform.constants.reactNativeVersion;
+    return `${major}.${minor}.${patch}${prerelease != null ? `-${prerelease}` : ''}`;
   },
 };
 
@@ -2212,6 +2275,7 @@ export default {
   Text,
   Image,
   TouchableOpacity,
+  TouchableHighlight,
   Pressable,
   TextInput,
   ScrollView,
@@ -2226,6 +2290,7 @@ export default {
   PanResponder,
   Linking,
   Platform,
+  ReactNativeVersion,
   StyleSheet,
   Animated,
   NativeModules,
