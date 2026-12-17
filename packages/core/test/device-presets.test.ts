@@ -21,6 +21,13 @@ import {
   type SceneNodeInput,
 } from '../src/index.ts';
 import { IOS_CHROME_MEASUREMENT_RUNTIME, IOS_CHROME_MEASUREMENTS } from '../src/device-presets.ts';
+import { DEVICE_PROFILES } from '../src/frameloop.ts';
+import {
+  OP_SCREEN_METRICS,
+  OP_STYLE,
+  screenMetricsFromDevicePreset,
+  writeScreenMetrics,
+} from '../src/scene-commit-format.ts';
 import { buildDynamicIsland, buildHomeIndicator } from '../src/ios-chrome.ts';
 import { createBrowserC1ShowcaseRuntime } from '../../web/src/browser-runtime.ts';
 
@@ -638,5 +645,78 @@ describe('Swift default device metrics', () => {
       preset.safeArea.bottom,
       preset.safeArea.right,
     ]);
+  });
+});
+
+describe('Task 3 — 120Hz ProMotion Presets, op_screen_metrics & FrameLoop Pacing', () => {
+  test('ProMotion presets use fps: 120 while non-ProMotion presets remain fps: 60 (no duplicate refreshRateHz)', () => {
+    const iphone = resolveDevicePreset('iphone-17-pro');
+    const ipad = resolveDevicePreset('ipad-pro-11');
+    const pixel = resolveDevicePreset('pixel-9');
+
+    expect(iphone.fps).toBe(120);
+    expect(ipad.fps).toBe(120);
+    expect(pixel.fps).toBe(60);
+    expect(DEVICE_PROFILES['iphone-se']!.fps).toBe(60);
+
+    // Ensure no split-brain refreshRateHz field was added
+    expect('refreshRateHz' in iphone).toBe(false);
+    expect('refreshRateHz' in ipad).toBe(false);
+    expect('refreshRateHz' in pixel).toBe(false);
+  });
+
+  test('fps propagates cleanly through op_screen_metrics.maximum_frames_per_second', () => {
+    for (const [id, expectedFps] of [
+      ['iphone-17-pro', 120],
+      ['ipad-pro-11', 120],
+      ['pixel-9', 60],
+    ] as const) {
+      const preset = resolveDevicePreset(id);
+      const metrics = screenMetricsFromDevicePreset(preset, {
+        orientation: 'portrait',
+        userInterfaceStyle: OP_STYLE.LIGHT,
+      });
+      expect(metrics.maximumFramesPerSecond).toBe(expectedFps);
+
+      const dv = new DataView(new ArrayBuffer(OP_SCREEN_METRICS.SIZE));
+      writeScreenMetrics(dv, 0, metrics);
+      expect(dv.getUint32(OP_SCREEN_METRICS.OFFSET_MAXIMUM_FRAMES_PER_SECOND, true)).toBe(expectedFps);
+    }
+  });
+
+  test('FrameLoop paces default and live ticks against active preset fps without 16.67ms assumptions', () => {
+    const loop = new FrameLoop({
+      renderRoot: (env) => ({
+        type: 'View',
+        testID: 'root',
+        style: { width: env.width, height: env.height },
+      }),
+      profile: 'iphone-17-pro',
+    });
+
+    expect(loop.targetFps).toBe(120);
+    expect(loop.frameDurationMs).toBeCloseTo(1000 / 120, 6);
+    expect(loop.frameDurationSec).toBeCloseTo(1 / 120, 6);
+
+    const f1 = loop.step();
+    expect(f1.displayTimestampMs).toBeCloseTo(8.333, 3);
+    expect(f1.missedFrames).toBe(0);
+
+    // At 120fps (8.333ms budget), a 15ms tick exceeds 1.5x budget -> missedFrames increments
+    const fStall120 = loop.step(15);
+    expect(fStall120.missedFrames).toBe(1);
+
+    // Switching to 60fps Pixel 9 updates frameDurationMs to 16.6667ms
+    loop.setDeviceProfile('pixel-9');
+    expect(loop.targetFps).toBe(60);
+    expect(loop.frameDurationMs).toBeCloseTo(1000 / 60, 6);
+    const beforeMissed = loop.missedFrames;
+    const fWithin60 = loop.step(15);
+    expect(fWithin60.missedFrames).toBe(beforeMissed);
+
+    // stepLive paces against monotonic timestamps
+    const live1 = loop.stepLive(1000);
+    const live2 = loop.stepLive(1008.333);
+    expect(live2.displayTimestampMs - live1.displayTimestampMs).toBeCloseTo(8.333, 3);
   });
 });

@@ -128,6 +128,9 @@ export {
   computeCaretXWithSkia,
   installSkiaTextMeasurer,
   renderSceneWithSkia,
+  shouldUseNativeCompositor,
+  createNativeOpcmCompositor,
+  renderOpcmWithSkia,
   decodePngToRgba,
   encodeRgbaToPng,
 } from './skia-renderer.ts';
@@ -135,7 +138,25 @@ export type {
   SkiaTextMetrics,
   SkiaRenderOptions,
   SkiaRenderResult,
+  OpcmRenderOptions,
+  OpcmRenderResult,
 } from './skia-renderer.ts';
+export {
+  OP_COMP_STATUS,
+  OP_COMP_BACKEND,
+  OP_COMP_FLAG,
+  OP_COMP_DEFAULT_CACHE_BUDGET_BYTES,
+  OP_COMP_STATS_BYTE_LENGTH,
+  isNativeCompositorAvailable,
+  getNativeCompositorLibraryPath,
+  NativeCompositorSession,
+} from './compositor-ffi.ts';
+export type {
+  OpCompBackendHint,
+  NativeCompositorBackendName,
+  NativeCompositorStats,
+  NativeCompositorCreateOptions,
+} from './compositor-ffi.ts';
 export { createSkiaTextMeasurer } from './skia-text-measurer.ts';
 
 export {

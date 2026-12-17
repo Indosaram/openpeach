@@ -82,6 +82,15 @@ import {
   type ThemeEnvironment,
 } from './theme-tokens.ts';
 import { parseColorRGBA } from './color.ts';
+import {
+  NativeCompositorSession,
+  OP_COMP_FLAG,
+  isNativeCompositorAvailable,
+  type NativeCompositorBackendName,
+  type NativeCompositorCreateOptions,
+  type NativeCompositorStats,
+} from './compositor-ffi.ts';
+import { SceneCommitApplier } from './scene-commit.ts';
 
 export { parseColorRGBA };
 
@@ -104,6 +113,34 @@ export interface SkiaRenderOptions {
   showDamage?: boolean;
   damageRects?: DamageRect[];
   imageCache?: Map<string, Uint8Array>;
+  /** Opt-in PNG encoding (default: true for snapshot compatibility in renderSceneWithSkia). */
+  encodePng?: boolean;
+}
+
+export interface OpcmRenderOptions {
+  device?: DevicePresetId | DevicePreset;
+  width?: number;
+  height?: number;
+  scale?: number;
+  frameTimeSec?: number;
+  forceFullRepaint?: boolean;
+  /** Opt-in PNG encoding (default: false for live 120fps loops; true for snapshot/QA). */
+  encodePng?: boolean;
+  /** Force 'canvaskit' fallback or 'native' compositor (default: 'auto' prefers native). */
+  backend?: 'auto' | 'native' | 'canvaskit';
+  /** Reuse an existing persistent NativeCompositorSession across frames. */
+  session?: NativeCompositorSession;
+}
+
+export interface OpcmRenderResult {
+  width: number;
+  height: number;
+  scale: number;
+  rgba: Uint8Array;
+  png: Uint8Array;
+  backend: 'Skia-Native-Compositor' | 'Skia-CanvasKit-Wasm';
+  nativeBackend?: NativeCompositorBackendName;
+  stats?: NativeCompositorStats;
 }
 
 export interface SkiaPaintTelemetry {
@@ -3078,11 +3115,16 @@ export async function renderSceneWithSkia(
     }
     const rgba = new Uint8Array(rawPixels.buffer, rawPixels.byteOffset, rawPixels.byteLength).slice();
 
-    const encoded = snapshot.encodeToBytes(ck.ImageFormat.PNG, 100);
-    if (!encoded) {
-      throw new Error('Image.encodeToBytes(PNG) returned null');
+    let png: Uint8Array;
+    if (options.encodePng === false) {
+      png = new Uint8Array(0);
+    } else {
+      const encoded = snapshot.encodeToBytes(ck.ImageFormat.PNG, 100);
+      if (!encoded) {
+        throw new Error('Image.encodeToBytes(PNG) returned null');
+      }
+      png = new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength).slice();
     }
-    const png = new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength).slice();
 
     return {
       width: pixelWidth,
@@ -3098,6 +3140,118 @@ export async function renderSceneWithSkia(
     snapshot?.delete();
     surface?.delete();
   }
+}
+
+/**
+ * Determines whether OPCM rendering should route through the native Skia C++ compositor
+ * via zero-copy `bun:ffi` (`libopenpeach_compositor.{dylib,so}`), falling back to
+ * `canvaskit-wasm` only when explicitly requested or unavailable during bootstrap.
+ */
+export function shouldUseNativeCompositor(backendOption: 'auto' | 'native' | 'canvaskit' = 'auto'): boolean {
+  if (backendOption === 'canvaskit') return false;
+  const envBackend =
+    typeof process !== 'undefined' && process.env
+      ? process.env.OPENPEACH_COMPOSITOR_BACKEND?.trim().toLowerCase()
+      : undefined;
+  if (backendOption !== 'native' && envBackend === 'canvaskit') {
+    return false;
+  }
+  return isNativeCompositorAvailable();
+}
+
+/**
+ * Creates a persistent native Skia C++ compositor session when available.
+ */
+export function createNativeOpcmCompositor(
+  options: NativeCompositorCreateOptions
+): NativeCompositorSession {
+  return new NativeCompositorSession(options);
+}
+
+/**
+ * Routes a binary `OPCM` scene commit buffer through the zero-copy native Skia C++
+ * compositor (`compositor-ffi.ts`) on Node/Bun, falling back to `canvaskit-wasm`
+ * only when explicitly requested or when the native library is unavailable.
+ * Defaults to `encodePng: false` for 120fps live loops; pass `encodePng: true` for snapshots.
+ */
+export async function renderOpcmWithSkia(
+  commitBuf: Uint8Array,
+  options: OpcmRenderOptions = {}
+): Promise<OpcmRenderResult> {
+  const preset = options.device !== undefined ? resolveDevicePreset(options.device) : null;
+  const defaultPreset = resolveDevicePreset();
+  const logicalWidth = options.width ?? preset?.width ?? defaultPreset.width;
+  const logicalHeight = options.height ?? preset?.height ?? defaultPreset.height;
+  const scale = options.scale ?? preset?.scale ?? defaultPreset.scale;
+  const pixelWidth = Math.max(1, Math.round(logicalWidth * scale));
+  const pixelHeight = Math.max(1, Math.round(logicalHeight * scale));
+  const frameTimeSec = options.frameTimeSec ?? 0;
+  const encodePng = options.encodePng === true;
+
+  if (shouldUseNativeCompositor(options.backend)) {
+    const ownedSession = options.session === undefined;
+    const session =
+      options.session ??
+      new NativeCompositorSession({
+        width: pixelWidth,
+        height: pixelHeight,
+        scale,
+      });
+    try {
+      if (session.width !== pixelWidth || session.height !== pixelHeight || session.scale !== scale) {
+        session.resize(pixelWidth, pixelHeight, scale);
+      }
+      const flags = options.forceFullRepaint
+        ? OP_COMP_FLAG.FORCE_FULL_REPAINT
+        : OP_COMP_FLAG.NONE;
+      session.commitAndRender(commitBuf, frameTimeSec, flags);
+      const rgba = ownedSession ? session.readPixels().slice() : session.readPixels();
+      const png = encodePng ? session.encodePng() : new Uint8Array(0);
+      const stats = session.getStats();
+      return {
+        width: pixelWidth,
+        height: pixelHeight,
+        scale,
+        rgba,
+        png,
+        backend: 'Skia-Native-Compositor',
+        nativeBackend: session.backend,
+        stats,
+      };
+    } finally {
+      if (ownedSession) {
+        session.destroy();
+      }
+    }
+  }
+
+  // Fallback path: SceneCommitApplier -> CanvasKit-Wasm
+  const applier = new SceneCommitApplier();
+  applier.applyBytes(commitBuf);
+  const sceneInput = applier.toSceneInput({ time: frameTimeSec }) ?? {
+    type: 'View',
+    style: { width: logicalWidth, height: logicalHeight },
+  };
+  const layoutRoot = computeLayout(sceneInput, {
+    x: 0,
+    y: 0,
+    width: logicalWidth,
+    height: logicalHeight,
+  });
+  const res = await renderSceneWithSkia(layoutRoot, {
+    width: logicalWidth,
+    height: logicalHeight,
+    scale,
+    encodePng,
+  });
+  return {
+    width: res.width,
+    height: res.height,
+    scale: res.scale,
+    rgba: res.rgba,
+    png: res.png,
+    backend: 'Skia-CanvasKit-Wasm',
+  };
 }
 
 // ---------------------------------------------------------------------------

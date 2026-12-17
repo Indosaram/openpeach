@@ -2239,6 +2239,7 @@ export async function instantiateSwiftWasmApp(
       if (patch.device !== undefined) {
         activePreset = resolveDevicePreset(patch.device);
         frameClockState.duration = 1 / activePreset.fps;
+        frameClockState.targetTimestamp = frameClockState.timestamp + frameClockState.duration;
       }
       if (patch.orientation !== undefined) {
         activeOrientation = patch.orientation;

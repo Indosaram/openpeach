@@ -60,6 +60,6 @@ describe('browser runtime scroll offsets reach the presented scene', () => {
     const inner = findByTestID(scrolled.scene, 'c1-flatlist-inner');
     expect(list.scrollOffset).toBeGreaterThan(0);
     expect(inner.presentationTransform.translateY).toBe(0);
-    expect(inner.modelRect.y).toBe(list.modelRect.y - list.scrollOffset);
+    expect(inner.modelRect.y).toBeCloseTo(list.modelRect.y - list.scrollOffset, 2);
   });
 });

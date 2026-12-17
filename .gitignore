@@ -1,6 +1,7 @@
 node_modules/
 .DS_Store
 native/engine/build/
+native/compositor/build/
 swift/OpenPeachUI/.build/
 swift/OpenPeachKit/.build/
 dist/
