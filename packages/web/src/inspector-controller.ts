@@ -80,7 +80,7 @@ export const DEVICE_TOOLBAR_PRESETS: readonly DeviceToolbarPreset[] = [
   toolbarPreset('ipad-air', 'iPad Air', 'ipad-pro-11', REFERENCE_DEVICE_METRICS['ipad-air-11'], false),
   toolbarPreset(
     'pixel-9',
-    'Pixel 9',
+    DEVICE_PRESETS['pixel-9'].name,
     'pixel-9',
     DEVICE_PRESETS['pixel-9'],
     DEVICE_PRESETS['pixel-9'].cutout.kind === 'dynamic-island'

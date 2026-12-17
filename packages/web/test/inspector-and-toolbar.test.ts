@@ -228,7 +228,12 @@ describe('Track P2 — generateQrSvg (Pure-SVG Offline QR Share)', () => {
 describe('Track P2 — Device Presets, Rotation, Safe Area Math & Capture Filename', () => {
   test('exposes all 4 toolbar presets and rotates dimensions + Safe Area insets cleanly', () => {
     const names = DEVICE_TOOLBAR_PRESETS.map((p) => p.name);
-    expect(names).toEqual([DEVICE_PRESETS['iphone-17-pro'].name, 'iPhone SE', 'iPad Air', 'Pixel 9']);
+    expect(names).toEqual([
+      DEVICE_PRESETS['iphone-17-pro'].name,
+      'iPhone SE',
+      'iPad Air',
+      DEVICE_PRESETS['pixel-9'].name,
+    ]);
 
     const portrait = getOrientedPreset('iphone-16-pro', 'portrait');
     expect(portrait.width).toBe(402);

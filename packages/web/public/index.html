@@ -1562,19 +1562,8 @@
     const bezelEl = document.getElementById('device-bezel');
     const deviceSelectEl = document.getElementById('device-selector');
 
-    // Device naming: the toolbar menu and the status pill both label devices through these helpers,
-    // reading names and metrics from the runtime's preset tables. A toolbar entry that uses a core
-    // preset's exact metrics is that core device, so it carries the core preset's name.
-    function toolbarDeviceName(toolbarPreset) {
-      const core = window.OpenPeachBrowserRuntime.DEVICE_PRESETS[toolbarPreset.runtimePresetId];
-      return core &&
-        core.width === toolbarPreset.width &&
-        core.height === toolbarPreset.height &&
-        core.scale === toolbarPreset.scale
-        ? core.name
-        : toolbarPreset.name;
-    }
-
+    // Device naming: the toolbar menu and the status pill both label devices through these helpers;
+    // toolbar entries carry the core preset's name, so both read one preset source.
     function deviceLabel(name, width, height, scale, orientation) {
       const dims = `${Math.round(width)}×${Math.round(height)} @${scale}x`;
       return `${name} (${orientation === 'landscape' ? `${dims}, landscape` : dims})`;
@@ -1598,12 +1587,12 @@
     // The toolbar entry that is exactly the given core preset, if any.
     function toolbarEntryForCorePreset(preset) {
       return window.OpenPeachBrowserRuntime.DEVICE_TOOLBAR_PRESETS.find(
-        (p) => p.runtimePresetId === preset.id && toolbarDeviceName(p) === preset.name
+        (p) => p.runtimePresetId === preset.id && p.name === preset.name
       );
     }
 
     for (const p of window.OpenPeachBrowserRuntime.DEVICE_TOOLBAR_PRESETS) {
-      deviceSelectEl.add(new Option(deviceLabel(toolbarDeviceName(p), p.width, p.height, p.scale), p.id));
+      deviceSelectEl.add(new Option(deviceLabel(p.name, p.width, p.height, p.scale), p.id));
     }
     {
       const bootEntry = toolbarEntryForCorePreset(activePreset);
@@ -2756,7 +2745,7 @@
         return;
       }
       const oriented = rtApi.getOrientedPreset(presetId, orientation || 'portrait');
-      const orientedName = toolbarDeviceName(oriented);
+      const orientedName = oriented.name;
       const orientedLabel = deviceLabel(orientedName, oriented.width, oriented.height, oriented.scale, oriented.orientation);
       activeToolbarPresetId = oriented.id;
       activeOrientation = oriented.orientation;
