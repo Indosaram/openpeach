@@ -227,7 +227,41 @@ struct FrameLayerRecord {
   SkIRect world_bounds = SkIRect::MakeEmpty();
   SkIRect subtree_world_bounds = SkIRect::MakeEmpty();
   SkIRect world_clip = SkIRect::MakeEmpty();
+  SkIRect rrect_world_bounds = SkIRect::MakeEmpty();
+  int32_t rrect_corner_radius_px = 0;
+  bool rrect_axis_aligned = true;
 };
+
+bool dirtyIntersectsRRectCornerFringe(
+    const SkIRect& dirty,
+    const FrameLayerRecord& rec) {
+  if (rec.rrect_world_bounds.isEmpty() || rec.rrect_corner_radius_px <= 0) {
+    return false;
+  }
+  if (!SkIRect::Intersects(dirty, rec.rrect_world_bounds)) {
+    return false;
+  }
+  if (dirty.contains(rec.rrect_world_bounds)) {
+    return false;
+  }
+  if (!rec.rrect_axis_aligned) {
+    return true;
+  }
+  const SkIRect& b = rec.rrect_world_bounds;
+  const int32_t r = rec.rrect_corner_radius_px;
+  const SkIRect corners[4] = {
+      SkIRect::MakeLTRB(b.fLeft, b.fTop, std::min(b.fRight, b.fLeft + r), std::min(b.fBottom, b.fTop + r)),
+      SkIRect::MakeLTRB(std::max(b.fLeft, b.fRight - r), b.fTop, b.fRight, std::min(b.fBottom, b.fTop + r)),
+      SkIRect::MakeLTRB(b.fLeft, std::max(b.fTop, b.fBottom - r), std::min(b.fRight, b.fLeft + r), b.fBottom),
+      SkIRect::MakeLTRB(std::max(b.fLeft, b.fRight - r), std::max(b.fTop, b.fBottom - r), b.fRight, b.fBottom),
+  };
+  for (const auto& c : corners) {
+    if (SkIRect::Intersects(dirty, c)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 bool matricesEqual(const SkM44& a, const SkM44& b) {
   float ma[16], mb[16];
@@ -1437,6 +1471,27 @@ struct op_compositor {
     rec.world_bounds = world_bounds;
     rec.subtree_world_bounds = subtree_bounds;
     rec.world_clip = effective_clip;
+    if (node.corner_radius > 0.0 && node.bounds_w > 0.0 && node.bounds_h > 0.0) {
+      const SkRect bounds_rect = SkRect::MakeXYWH(
+          0.0f, 0.0f,
+          static_cast<SkScalar>(node.bounds_w),
+          static_cast<SkScalar>(node.bounds_h));
+      SkRect rr_proj = openpeach::projectRectThroughM44(layer_world, bounds_rect);
+      if (!rr_proj.isEmpty()) {
+        rr_proj.outset(1.0f, 1.0f);
+        rec.rrect_world_bounds = openpeach::roundOutAndClip(rr_proj, effective_clip);
+        float m[16];
+        layer_world.getColMajor(m);
+        rec.rrect_axis_aligned =
+            std::fabs(m[1]) < 1e-5f && std::fabs(m[4]) < 1e-5f &&
+            std::fabs(m[3]) < 1e-5f && std::fabs(m[7]) < 1e-5f &&
+            std::fabs(m[15] - 1.0f) < 1e-5f;
+        const float max_scale = std::max(std::hypot(m[0], m[1]), std::hypot(m[4], m[5]));
+        const double clamped_r = std::min(node.corner_radius, std::min(node.bounds_w, node.bounds_h) * 0.5);
+        rec.rrect_corner_radius_px =
+            static_cast<int32_t>(std::ceil(clamped_r * static_cast<double>(max_scale))) + 2;
+      }
+    }
     out_records[layer_id] = rec;
 
     return subtree_bounds;
@@ -1960,7 +2015,11 @@ struct op_compositor {
         }
       }
 
-      // Invariant 2: Liquid Glass / backdropFilter blur dependency propagation (3 * sigma)
+      // Invariant 2 (backdrop blur 3*sigma) & RRect AA clip-boundary alignment:
+      // On CPU SkSurfaces::Raster, clipping a drawRRect/clipRRect across its curved corner
+      // fringe invokes SkEdgeClipper and alters analytic AA coverage vs full repaint.
+      // Expanding dirty_union to enclose any intersected RRect corner fringe keeps CPU
+      // and Metal 0-diff bit-exact while leaving unrelated flat interiors unexpanded.
       if (!dirty_union.isEmpty()) {
         bool expanded = true;
         int guard = 0;
@@ -1968,14 +2027,20 @@ struct op_compositor {
           expanded = false;
           for (const auto& kv : curr_records) {
             const auto& rec = kv.second;
-            if (rec.backdrop_blur_sigma <= 0.0 || rec.world_bounds.isEmpty()) continue;
-            const int32_t pad = static_cast<int32_t>(
-                std::ceil(3.0 * rec.backdrop_blur_sigma * static_cast<double>(scale)) + 2.0);
-            SkIRect glass_reach = rec.world_bounds.makeOutset(pad, pad);
-            if (!glass_reach.intersect(viewport_rect)) continue;
-            if (SkIRect::Intersects(dirty_union, glass_reach)) {
+            if (rec.backdrop_blur_sigma > 0.0 && !rec.world_bounds.isEmpty()) {
+              const int32_t pad = static_cast<int32_t>(
+                  std::ceil(3.0 * rec.backdrop_blur_sigma * static_cast<double>(scale)) + 2.0);
+              SkIRect glass_reach = rec.world_bounds.makeOutset(pad, pad);
+              if (glass_reach.intersect(viewport_rect) &&
+                  SkIRect::Intersects(dirty_union, glass_reach)) {
+                SkIRect before = dirty_union;
+                dirty_union.join(glass_reach);
+                if (dirty_union != before) expanded = true;
+              }
+            }
+            if (openpeach::dirtyIntersectsRRectCornerFringe(dirty_union, rec)) {
               SkIRect before = dirty_union;
-              dirty_union.join(glass_reach);
+              dirty_union.join(rec.rrect_world_bounds);
               if (dirty_union != before) expanded = true;
             }
           }
