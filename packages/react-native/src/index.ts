@@ -673,7 +673,6 @@ export function SafeAreaView(
     accessibilityRole: props.accessibilityRole,
     accessibilityLabel: props.accessibilityLabel,
     style: {
-      flex: 1,
       flexDirection: 'column',
       paddingTop: DEFAULT_SAFE_AREA_INSETS.top,
       paddingBottom: DEFAULT_SAFE_AREA_INSETS.bottom,

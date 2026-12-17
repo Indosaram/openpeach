@@ -109,6 +109,9 @@ describe('@openpeach/react-native reconciler fidelity regressions', () => {
     expect(findScene(onPixel, 's')?.style.paddingBottom).toBe(pixel.bottom);
 
     expect(SafeAreaView({ testID: 's' }).style.paddingTop).toBe(preset.top);
+    // RN's iOS SafeAreaView has no default style (Libraries/Components/SafeAreaView), in both paths.
+    expect(SafeAreaView({ testID: 's' }).style.flex).toBeUndefined();
+    expect(findScene(byDefault, 's')?.style.flex).toBeUndefined();
   });
 
   test('ScrollView contentContainerStyle styles an inner content container, not the scroll frame', () => {
