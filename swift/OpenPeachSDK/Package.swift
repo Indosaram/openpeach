@@ -46,6 +46,7 @@ let package = Package(
         .library(name: "PhotosUI", targets: ["PhotosUI"]),
         .library(name: "Charts", targets: ["Charts"]),
         .library(name: "SwiftData", targets: ["SwiftData"]),
+        .library(name: "ExpoModulesCore", targets: ["ExpoModulesCore"]),
     ],
     targets: [
         // C contract: op codes, field ids, buffer layout, host imports and wasm exports.
@@ -75,6 +76,11 @@ let package = Package(
         .target(name: "PhotosUI", dependencies: ["UIKit", "SwiftUI"]),
         .target(name: "Charts", dependencies: ["CoreGraphics", "QuartzCore", "UIKit", "SwiftUI"]),
         .target(name: "SwiftData", dependencies: ["SwiftUI"]),
+        // Phase 4: Clean-room ExpoModulesCore wasm32 port + HapticsModule + FontModule.
+        .target(
+            name: "ExpoModulesCore",
+            dependencies: ["OpenPeachFoundation", "CoreGraphics", "CoreText", "UIKit", "OpenPeachCommit"]
+        ),
         // Host-side `swift test` unit tests, one per framework track. On a Darwin host these module
         // names shadow Apple's, and XCTest's Foundation import then resolves them from the build
         // directory, so every test target links the whole SDK.
@@ -84,5 +90,6 @@ let package = Package(
         .testTarget(name: "CoreTextTests", dependencies: sdkTargets),
         .testTarget(name: "UIKitTests", dependencies: sdkTargets),
         .testTarget(name: "SwiftUITests", dependencies: allSDKTargets),
+        .testTarget(name: "ExpoModulesCoreTests", dependencies: sdkTargets + ["ExpoModulesCore"]),
     ]
 )
