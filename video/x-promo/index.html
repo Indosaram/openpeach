@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1080, height=1350" />
+    <script src="assets/vendor/gsap.min.js"></script>
+    <link rel="stylesheet" href="promo.css" />
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="18.5" data-fps="30" data-width="1080" data-height="1350">
+      <div id="bg" class="clip" data-start="0" data-duration="18.5" data-track-index="0"></div>
+      <div id="grid"></div>
+
+      <div id="stage">
+        <div id="rig-win" class="c">
+          <div id="win" class="win">
+            <div class="chrome">
+              <div class="dots"><i></i><i></i><i></i></div>
+              <div class="tabs">
+                <div id="tab-lm" class="tab lit"><i class="tab-ic"></i>Landmarks<span class="bar"></span></div>
+                <div id="tab-rn" class="tab"><i class="tab-ic"></i>Expo app<span class="bar"></span></div>
+                <div id="tab-ios" class="tab"><i class="tab-ic"></i>iOS demo<span class="bar"></span></div>
+              </div>
+              <div class="url mono"><b>localhost</b>&nbsp;&middot; no simulator &middot; no VM</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="rig-phone" class="c">
+          <div id="phone">
+            <div id="shadow"></div>
+            <div id="scr" class="screen">
+              <img id="s-lm" src="assets/screen-landmarks.png" alt="" />
+              <img id="s-rn" src="assets/screen-rn-expo.png" alt="" style="opacity: 0" />
+              <img id="s-ios" src="assets/screen-ios-demo.png" alt="" style="opacity: 0" />
+            </div>
+            <div id="sh-a" class="shard"></div>
+            <div id="sh-b" class="shard"></div>
+            <div id="sh-c" class="shard"></div>
+            <div id="sh-d" class="shard"></div>
+            <svg id="crack" aria-hidden="true" style="opacity: 0" viewBox="0 0 100 100" preserveAspectRatio="none">
+              <polyline id="crk1" points="62,0 48,18 0,34" fill="none" stroke="#FF9473" stroke-width="3" vector-effect="non-scaling-stroke" />
+              <polyline id="crk2" points="48,18 100,46" fill="none" stroke="#FF9473" stroke-width="3" vector-effect="non-scaling-stroke" />
+              <polyline id="crk3" points="0,34 52,80 38,100" fill="none" stroke="#FF9473" stroke-width="3" vector-effect="non-scaling-stroke" />
+              <polyline id="crk4" points="100,46 52,80" fill="none" stroke="#FF9473" stroke-width="3" vector-effect="non-scaling-stroke" />
+            </svg>
+          </div>
+        </div>
+
+        <div id="rig-rn" class="c" style="left: 300px; top: 800px">
+          <div id="card-rn" class="card" style="opacity: 0">
+            <div class="hd"><i style="background: #ffffff"></i>React Native</div>
+            <div class="ln mono">&lt;<b>View</b>&gt;</div>
+            <div class="ln mono">  &lt;<b>Text</b>&gt;Bridge Taps&lt;/<b>Text</b>&gt;</div>
+            <div class="ln mono">  &lt;<b>Pressable</b> /&gt;</div>
+            <div class="ln mono">  &lt;<b>FlatList</b> /&gt;</div>
+            <div class="ln mono">&lt;/<b>View</b>&gt;</div>
+          </div>
+        </div>
+        <div id="rig-sw" class="c" style="left: 780px; top: 800px">
+          <div id="card-sw" class="card" style="opacity: 0">
+            <div class="hd"><i style="background: var(--peach)"></i>SwiftUI</div>
+            <div class="ln mono"><b>NavigationView</b> {</div>
+            <div class="ln mono">  <b>List</b>(landmarks) {</div>
+            <div class="ln mono">    <b>Text</b>(name)</div>
+            <div class="ln mono">    <b>Image</b>(photo)</div>
+            <div class="ln mono">  }</div>
+          </div>
+        </div>
+
+        <div id="tree" style="position: absolute; inset: 0; opacity: 0">
+          <svg id="tree-svg" aria-hidden="true" viewBox="0 0 1080 1350">
+            <g stroke="rgba(255,148,115,0.7)" stroke-width="3" fill="none">
+              <line class="edge" x1="540" y1="520" x2="210" y2="730" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" />
+              <line class="edge" x1="540" y1="520" x2="430" y2="730" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" />
+              <line class="edge" x1="540" y1="520" x2="650" y2="730" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" />
+              <line class="edge" x1="540" y1="520" x2="870" y2="730" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" />
+              <line class="edge" x1="210" y1="730" x2="210" y2="930" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" />
+              <line class="edge" x1="430" y1="730" x2="430" y2="930" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" />
+              <line class="edge" x1="650" y1="730" x2="650" y2="930" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" />
+              <line class="edge" x1="870" y1="730" x2="870" y2="930" pathLength="1" stroke-dasharray="1" stroke-dashoffset="1" />
+            </g>
+          </svg>
+          <div class="node root mono" style="position: absolute; left: 540px; top: 520px">SceneTree</div>
+          <div class="node kid mono" style="position: absolute; left: 210px; top: 730px">rect</div>
+          <div class="node kid mono" style="position: absolute; left: 430px; top: 730px">text</div>
+          <div class="node kid mono" style="position: absolute; left: 650px; top: 730px">image</div>
+          <div class="node kid mono" style="position: absolute; left: 870px; top: 730px">clip</div>
+          <div class="node kid mono" style="position: absolute; left: 210px; top: 930px">rrect</div>
+          <div class="node kid mono" style="position: absolute; left: 430px; top: 930px">glyphs</div>
+          <div class="node kid mono" style="position: absolute; left: 650px; top: 930px">bitmap</div>
+          <div class="node kid mono" style="position: absolute; left: 870px; top: 930px">path</div>
+        </div>
+
+        <div id="rig-pix" class="c" style="top: 780px">
+          <div id="pix"></div>
+          <div id="paint-tag" class="mono" style="top: 400px; opacity: 0">CanvasKit <span class="peach">/</span> Skia</div>
+        </div>
+
+        <div id="rig-fan" class="c" style="top: 830px">
+          <div id="bw-lm" class="bw win" style="opacity: 0">
+            <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="mini-url mono">localhost &middot; SwiftUI</div></div>
+            <div class="bw-scr" style="background-image: url('assets/screen-landmarks.png')"></div>
+          </div>
+          <div id="bw-ios" class="bw win" style="opacity: 0">
+            <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="mini-url mono">localhost &middot; iOS demo</div></div>
+            <div class="bw-scr" style="background-image: url('assets/screen-ios-demo.png')"></div>
+          </div>
+          <div id="bw-rn" class="bw win" style="opacity: 0">
+            <div class="chrome"><div class="dots"><i></i><i></i><i></i></div><div class="mini-url mono">localhost &middot; Expo</div></div>
+            <div class="bw-scr" style="background-image: url('assets/screen-rn-expo.png')"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="c1" class="cap" style="opacity: 1">Your <span class="peach">mobile app.</span></div>
+      <div id="c2" class="cap">In a <span class="peach">browser tab.</span></div>
+      <div id="c3" class="cap"><span id="c3a" class="w">No simulator.</span> <span id="c3b" class="w peach">No VM.</span></div>
+      <div id="c4" class="cap" style="font-size: 72px">React Native <span class="peach">+</span> SwiftUI</div>
+      <div id="c5" class="cap">One <span class="peach">SceneTree.</span></div>
+      <div id="c6" class="cap">Painted to <span class="peach">pixels.</span></div>
+      <div id="c7" class="cap" style="font-size: 76px">Real apps. <span class="peach">No rewrite.</span></div>
+
+      <div id="end">
+        <img id="end-mark" src="assets/openpeach-mark.svg" alt="OpenPeach" />
+        <div id="end-word">OpenPeach</div>
+        <div id="end-line">Mobile apps, running in the browser.</div>
+        <div id="end-cli" class="mono"><span class="pr">$ </span><span id="cli-text"></span><span id="caret" class="caret"></span></div>
+        <div id="end-url" class="mono"><span>github.com/</span>Indosaram/openpeach</div>
+      </div>
+
+      <div id="slab"></div>
+    </div>
+    <script src="promo.js"></script>
+    <script>
+      window.__timelines = window.__timelines || {};
+      window.__timelines["main"] = window.buildPromo();
+    </script>
+  </body>
+</html>

@@ -21,3 +21,6 @@ swift/OpenPeachLandmarksWasm/.build/
 
 # HyperFrames render cache (video/hero and its mobile sub-project)
 .hyperframes/
+
+# X promo render output (published copies live in docs/assets/promo/)
+video/x-promo/out/
