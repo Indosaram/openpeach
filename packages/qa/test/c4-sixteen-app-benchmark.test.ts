@@ -9,12 +9,10 @@ import {
   installSkiaTextMeasurer,
   instantiateSwiftWasmLandmarks,
   renderSceneWithSkia,
-  type SceneNodeInput,
 } from '../../core/src/index.ts';
-import { buildIOSStatusBar } from '../../core/src/ios-chrome.ts';
 import { lowerSwiftUIScene } from '../../core/src/swiftui-engine.ts';
 import {
-  applyReactNativeFlexLayout,
+  renderReactNativeScene,
   runReactNativeApp,
 } from '../../react-native/src/rn-runner.ts';
 import { resetStorageBridges } from '../../react-native/src/bridges/storage.ts';
@@ -126,58 +124,16 @@ async function renderSceneTreeAtViewport(
   logicalWidth: number,
   logicalHeight: number,
   scale: number,
-  outputPngPath: string,
-  backgroundColor = '#FFFFFF'
+  outputPngPath: string
 ) {
-  const rootBg =
-    (typeof sceneTree?.style?.backgroundColor === 'string' && sceneTree.style.backgroundColor) ||
-    backgroundColor;
-  const hex = rootBg.trim().replace(/^#/, '');
-  const isDarkBg =
-    hex.length === 6 &&
-    0.299 * parseInt(hex.slice(0, 2), 16) +
-      0.587 * parseInt(hex.slice(2, 4), 16) +
-      0.114 * parseInt(hex.slice(4, 6), 16) <
-      110;
-
-  const restoreMeasurer = await installSkiaTextMeasurer();
-  let screenLayout;
-  try {
-    const viewport = { x: 0, y: 0, width: logicalWidth, height: logicalHeight };
-    const laidOutApp = applyReactNativeFlexLayout(
-      computeLayout(sceneTree as unknown as SceneNodeInput, viewport),
-      viewport
-    );
-    const statusBar = computeLayout(
-      buildIOSStatusBar({
-        width: logicalWidth,
-        style: isDarkBg ? 'light' : 'dark',
-        boltCutoutColor: isDarkBg ? rootBg : undefined,
-      }),
-      { x: 0, y: 0, width: logicalWidth, height: 54 }
-    );
-    const screenFrame = computeLayout(
-      {
-        type: 'View',
-        testID: 'openpeach-rn-screen',
-        style: { backgroundColor, width: logicalWidth, height: logicalHeight },
-      },
-      viewport
-    );
-    screenLayout = { ...screenFrame, children: [laidOutApp, statusBar] };
-  } finally {
-    restoreMeasurer();
-  }
-
-  const rendered = await renderSceneWithSkia(screenLayout, {
+  const { render } = await renderReactNativeScene(sceneTree, {
     width: logicalWidth,
     height: logicalHeight,
     scale,
-    backgroundColor,
   });
   fs.mkdirSync(path.dirname(outputPngPath), { recursive: true });
-  await Bun.write(outputPngPath, rendered.png);
-  return rendered;
+  await Bun.write(outputPngPath, render.png);
+  return render;
 }
 
 async function withFrozenDate<T>(isoTimestamp: string, fn: () => Promise<T>): Promise<T> {
@@ -340,33 +296,44 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
 
             // Complex app multi-screen / state / SVG+Reanimated interaction verification
             if (app.id === 'expo-tab-router') {
-              const routeChecks: Array<{ relEntry: string; baseline: string; expectedText: string }> = [
-                { relEntry: 'app/(tabs)/home.tsx', baseline: 'home.png', expectedText: 'Home' },
-                { relEntry: 'app/(tabs)/account.tsx', baseline: 'account.png', expectedText: 'Account' },
+              // Same path as the real captures: launch on (auth)/login, tap "Login" (AuthProvider
+              // redirects to /home), then tap the Account tab.
+              const steps: Array<{ press: (tree: any) => any; baseline: string; expectedText: string }> = [
+                {
+                  press: (tree) =>
+                    findSceneNode(tree, (n) => typeof n.onPress === 'function' && dumpSceneText(n).includes('Login')),
+                  baseline: 'home.png',
+                  expectedText: 'Home',
+                },
+                {
+                  press: (tree) => findSceneNode(tree, (n) => n.testID === 'tab-account'),
+                  baseline: 'account.png',
+                  expectedText: 'John Doe',
+                },
               ];
-              for (const check of routeChecks) {
-                const stepOut = path.join(BENCH_RENDERS_DIR, `${app.id}-${check.baseline}`);
-                const stepDiff = path.join(BENCH_RENDERS_DIR, `${app.id}-${check.baseline}-diff.png`);
-                const stepBaseline = resolveBaselinePngPath(REPO_ROOT, app, check.baseline);
-                const stepRes = await runReactNativeApp({
-                  projectDir: absAppDir,
-                  entryPath: path.join(absAppDir, check.relEntry),
-                  width: logicalWidth,
-                  height: logicalHeight,
-                  scale,
-                  outputPngPath: stepOut,
-                  simulatorBaselinePngPath: stepBaseline,
+              expect(dumpSceneText(res.sceneTree)).toContain('(auth)/login');
+              for (const step of steps) {
+                const target = step.press(res.root.getSceneTree());
+                expect(target).not.toBeNull();
+                res.root.flushSync(() => target.onPress());
+                const tree = res.root.getSceneTree();
+                expect(dumpSceneText(tree)).toContain(step.expectedText);
+                const stepOut = path.join(BENCH_RENDERS_DIR, `${app.id}-${step.baseline}`);
+                const stepDiff = path.join(BENCH_RENDERS_DIR, `${app.id}-${step.baseline}-diff.png`);
+                const stepRender = await renderSceneTreeAtViewport(tree, logicalWidth, logicalHeight, scale, stepOut);
+                const stepGrade = await gradeAgainstSimulator({
+                  screenName: `${app.id}-${step.baseline}`,
+                  expectedPngPath: resolveBaselinePngPath(REPO_ROOT, app, step.baseline),
+                  actualRgba: stepRender.rgba,
+                  actualPngPath: stepOut,
+                  width: stepRender.width,
+                  height: stepRender.height,
                   diffHeatmapOutPath: stepDiff,
                   threshold: 12,
                   maxDiffPercent: 1.0,
                 });
-                try {
-                  expect(dumpSceneText(stepRes.sceneTree)).toContain(check.expectedText);
-                  expect(stepRes.gradeReport!.passed).toBe(true);
-                  expect(stepRes.gradeReport!.diffPercent).toBeLessThan(1.0);
-                } finally {
-                  stepRes.root.unmount();
-                }
+                expect(stepGrade.passed).toBe(true);
+                expect(stepGrade.diffPercent).toBeLessThan(1.0);
               }
             } else if (app.id === 'rn-query-boilerplate') {
               const initialTexts = dumpSceneText(res.sceneTree);

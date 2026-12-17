@@ -3,11 +3,12 @@
  *   1. Compiles UNMODIFIED upstream `expo/expo` `HapticsModule.swift` against
  *      `swift/OpenPeachExpoModulesCore` via `swiftc` into `libExpoHaptics.dylib`
  *      and loads it into `NativeModules.ExpoHaptics` via `bun:ffi`.
- *   2. Bundles & executes UNMODIFIED `external-apps/expo-examples/stickersmash`
- *      (`src/app/(tabs)/index.tsx` + all imported components) via `Bun.build`
- *      with Metro-compatible adapters.
- *   3. Lays out and genuinely renders the StickerSmash SceneTree via M1
- *      `renderSceneWithSkia` at `402x874 @3x` (`1206x2622`).
+ *   2. Runs UNMODIFIED `external-apps/expo-examples/stickersmash` through
+ *      `runReactNativeApp`, which mounts it the way expo-router does (root
+ *      layout with NativeTabs around the index route).
+ *   3. Lays out and renders that scene via `renderSceneWithSkia` at
+ *      `402x874 @3x` (`1206x2622`). `bundleStickerSmashApp` still bundles the
+ *      index route alone for the bundling checks.
  *   4. Captures real iOS 27.2 Simulator (`CW-iPhone17`) ground-truth screenshot
  *      under `/tmp/openpeach-simctl.lock` mutex and grades via M2
  *      `gradeAgainstSimulator` (< 1.0% RGBA pixel diff).
@@ -29,26 +30,18 @@ import {
   registerNativeModule,
   type SceneNode,
 } from './index.ts';
-import { layoutReactNativeScene } from './rn-layout.ts';
 import { resolveDevicePreset } from '../../core/src/device-presets.ts';
 
 // Lazy host-only module loaders so mobile app bundles importing `@openpeach/react-native`
 // never pull host CanvasKit/simctl dependencies into temp-directory bundles.
-async function loadHostCoreAndQa() {
-  const scenePath = path.resolve(import.meta.dir, '../../core/src/scene.ts');
-  const skiaPath = path.resolve(import.meta.dir, '../../core/src/skia-renderer.ts');
+async function loadHostQa() {
   const qaPath = path.resolve(import.meta.dir, '../../qa/src/simctl-oracle.ts');
-  const [sceneMod, skiaMod, qaMod] = await Promise.all([
-    import(scenePath) as Promise<typeof import('../../core/src/scene.ts')>,
-    import(skiaPath) as Promise<typeof import('../../core/src/skia-renderer.ts')>,
-    import(qaPath) as Promise<typeof import('../../qa/src/simctl-oracle.ts')>,
-  ]);
-  return {
-    computeLayout: sceneMod.computeLayout,
-    installSkiaTextMeasurer: skiaMod.installSkiaTextMeasurer,
-    renderSceneWithSkia: skiaMod.renderSceneWithSkia,
-    gradeAgainstSimulator: qaMod.gradeAgainstSimulator,
-  };
+  return (await import(qaPath)) as typeof import('../../qa/src/simctl-oracle.ts');
+}
+
+async function loadHostRunner() {
+  const runnerPath = path.resolve(import.meta.dir, './rn-runner.ts');
+  return (await import(runnerPath)) as typeof import('./rn-runner.ts');
 }
 
 // ============================================================================
@@ -1282,7 +1275,6 @@ export interface RunStickerSmashOptions {
 
 export interface RunStickerSmashResult {
   haptics: CompiledExpoHapticsResult;
-  bundle: BundledStickerSmashApp;
   sceneTree: SceneNode;
   layoutTree: LayoutNode;
   render: SkiaRenderResult;
@@ -1311,53 +1303,21 @@ export async function runStickerSmashApp(
     forceRebuild: options.forceRebuildNative,
   });
 
-  // 2. Bundle unmodified `external-apps/expo-examples/stickersmash`
-  const bundle = await bundleStickerSmashApp({ projectRoot: root });
-
-  // 3. Execute unmodified `Index()` component to build real SceneTree
-  const mod = await bundle.loadModule<{ default?: () => SceneNode }>();
-  if (typeof mod.default !== 'function') {
-    throw new Error('StickerSmash bundle missing default Index() export');
-  }
-  const sceneTree = mod.default();
-  if (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string') {
-    throw new Error('StickerSmash Index() did not return a valid SceneNode');
-  }
-
-  // 4. Layout & genuinely render via M1 `renderSceneWithSkia` at 402x874 @3x (1206x2622)
-  const {
-    computeLayout,
-    installSkiaTextMeasurer,
-    renderSceneWithSkia,
-    gradeAgainstSimulator,
-  } = await loadHostCoreAndQa();
-
+  // 2. Run the unmodified app the way expo-router mounts it (root layout, NativeTabs, the index
+  //    route) and render it via Skia at the device preset (402x874 @3x = 1206x2622)
+  const { runReactNativeApp } = await loadHostRunner();
+  const { gradeAgainstSimulator } = await loadHostQa();
   const defaultDevice = resolveDevicePreset();
-  const logicalWidth = options.width ?? defaultDevice.width;
-  const logicalHeight = options.height ?? defaultDevice.height;
-  const scale = options.scale ?? defaultDevice.scale;
-  const restoreMeasurer = await installSkiaTextMeasurer();
-  let screenLayout: LayoutNode;
-  try {
-    screenLayout = layoutReactNativeScene(sceneTree, {
-      width: logicalWidth,
-      height: logicalHeight,
-      backgroundColor: '#25292e',
-      statusBarStyle: 'light',
-      boltCutoutColor: '#25292e',
-      screenTestID: 'openpeach-g2-stickersmash-screen',
-    });
-  } finally {
-    restoreMeasurer();
-  }
-
-  const render = await renderSceneWithSkia(screenLayout, {
-    width: logicalWidth,
-    height: logicalHeight,
-    scale,
-    backgroundColor: '#25292e',
+  const app = await runReactNativeApp({
+    projectDir: path.join(root, 'external-apps/expo-examples/stickersmash'),
+    width: options.width ?? defaultDevice.width,
+    height: options.height ?? defaultDevice.height,
+    scale: options.scale ?? defaultDevice.scale,
+    outputPngPath: openpeachPngPath,
   });
-  await Bun.write(openpeachPngPath, render.png);
+  app.root.unmount();
+  const { sceneTree, layoutTree, render } = app;
+  if (!sceneTree) throw new Error('StickerSmash rendered no scene tree');
 
   // 5. Capture real iOS 27.2 Simulator baseline if missing or requested
   if (options.recaptureSimulator || !fs.existsSync(simulatorPngPath)) {
@@ -1381,9 +1341,8 @@ export async function runStickerSmashApp(
 
   return {
     haptics,
-    bundle,
     sceneTree,
-    layoutTree: screenLayout,
+    layoutTree,
     render,
     openpeachPngPath,
     simulatorPngPath,

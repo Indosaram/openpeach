@@ -658,7 +658,7 @@ function resolvePaintValue(
 function buildPaintStyle(
   props: Record<string, unknown>,
   defs: SvgDefsContext,
-  inheritedHasPaint: boolean,
+  inheritedHasFill: boolean,
   allowDefaultFill: boolean,
   currentColor?: string
 ): PaintStyle | undefined {
@@ -737,16 +737,10 @@ function buildPaintStyle(
     hasAny = true;
   }
 
-  // Standard SVG default: shapes with neither explicit fill, explicit stroke,
-  // nor inherited paint default to black fill (unless fill="none" or fill="url(#missing)" was given).
+  // SVG's initial `fill` is black whatever the stroke (react-native-svg renders it so too), unless
+  // the shape or an ancestor sets fill (fill="none" or fill="url(#missing)" included).
   const hadExplicitFillProp = props.fill !== undefined && props.fill !== null && props.fill !== '';
-  if (
-    allowDefaultFill &&
-    !hadExplicitFillProp &&
-    paint.fill === undefined &&
-    paint.stroke === undefined &&
-    !inheritedHasPaint
-  ) {
+  if (allowDefaultFill && !hadExplicitFillProp && paint.fill === undefined && !inheritedHasFill) {
     paint.fill = '#000000';
     hasAny = true;
   }
@@ -895,7 +889,7 @@ function wrapWithClipPathIfNeeded(
 function lowerAstNode(
   node: SvgAstNode,
   defs: SvgDefsContext,
-  inheritedHasPaint: boolean,
+  inheritedHasFill: boolean,
   currentColor?: string
 ): VectorDrawOp | null {
   const props = node.props;
@@ -912,9 +906,9 @@ function lowerAstNode(
 
     case 'svg':
     case 'g': {
-      const paint = buildPaintStyle(props, defs, inheritedHasPaint, false, nextColor);
+      const paint = buildPaintStyle(props, defs, inheritedHasFill, false, nextColor);
       const nextInherited =
-        inheritedHasPaint || Boolean(paint?.fill !== undefined || paint?.stroke !== undefined);
+        inheritedHasFill || paint?.fill !== undefined;
       const children = lowerAstChildren(node.children, defs, nextInherited, nextColor);
       if (children.length === 0) return null;
       const transform = parseSvgTransform(props, true);
@@ -931,7 +925,7 @@ function lowerAstNode(
     case 'path': {
       const d = typeof props.d === 'string' ? props.d.trim() : '';
       if (!d) return null;
-      const paint = buildPaintStyle(props, defs, inheritedHasPaint, true, nextColor);
+      const paint = buildPaintStyle(props, defs, inheritedHasFill, true, nextColor);
       const transform = parseSvgTransform(props, true);
       const fillRuleRaw = props.fillRule ?? props['fill-rule'];
       const trimStart = parseOptionalNumber(props.trimStart);
@@ -959,7 +953,7 @@ function lowerAstNode(
       if (width <= 0 || height <= 0) return null;
       const rx = parseOptionalNumber(props.rx);
       const ry = parseOptionalNumber(props.ry);
-      const paint = buildPaintStyle(props, defs, inheritedHasPaint, true, nextColor);
+      const paint = buildPaintStyle(props, defs, inheritedHasFill, true, nextColor);
       const transform = parseSvgTransform(props, false);
       const op: VectorDrawOp = {
         type: 'rect',
@@ -981,7 +975,7 @@ function lowerAstNode(
       const cy = parseFiniteNumber(props.cy, 0);
       const r = Math.max(0, parseFiniteNumber(props.r, 0));
       if (r <= 0) return null;
-      const paint = buildPaintStyle(props, defs, inheritedHasPaint, true, nextColor);
+      const paint = buildPaintStyle(props, defs, inheritedHasFill, true, nextColor);
       const transform = parseSvgTransform(props, true);
       const op: VectorDrawOp = {
         type: 'circle',
@@ -1001,7 +995,7 @@ function lowerAstNode(
       const rx = Math.max(0, parseFiniteNumber(props.rx, 0));
       const ry = Math.max(0, parseFiniteNumber(props.ry, 0));
       if (rx <= 0 || ry <= 0) return null;
-      const paint = buildPaintStyle(props, defs, inheritedHasPaint, true, nextColor);
+      const paint = buildPaintStyle(props, defs, inheritedHasFill, true, nextColor);
       const transform = parseSvgTransform(props, true);
       const op: VectorDrawOp = {
         type: 'ellipse',
@@ -1021,7 +1015,7 @@ function lowerAstNode(
       const y1 = parseFiniteNumber(props.y1, 0);
       const x2 = parseFiniteNumber(props.x2, 0);
       const y2 = parseFiniteNumber(props.y2, 0);
-      const paint = buildPaintStyle(props, defs, inheritedHasPaint, false, nextColor);
+      const paint = buildPaintStyle(props, defs, inheritedHasFill, false, nextColor);
       const transform = parseSvgTransform(props, true);
       const op: VectorDrawOp = {
         type: 'line',
@@ -1041,7 +1035,7 @@ function lowerAstNode(
         props.points as string | ReadonlyArray<readonly [number, number]> | undefined
       );
       if (pts.length < 2) return null;
-      const paint = buildPaintStyle(props, defs, inheritedHasPaint, false, nextColor);
+      const paint = buildPaintStyle(props, defs, inheritedHasFill, false, nextColor);
       const transform = parseSvgTransform(props, true);
       const op: VectorDrawOp = {
         type: 'polyline',
@@ -1058,7 +1052,7 @@ function lowerAstNode(
         props.points as string | ReadonlyArray<readonly [number, number]> | undefined
       );
       if (pts.length < 2) return null;
-      const paint = buildPaintStyle(props, defs, inheritedHasPaint, true, nextColor);
+      const paint = buildPaintStyle(props, defs, inheritedHasFill, true, nextColor);
       const transform = parseSvgTransform(props, true);
       const fillRuleRaw = props.fillRule ?? props['fill-rule'];
       const op: VectorDrawOp = {
@@ -1078,7 +1072,7 @@ function lowerAstNode(
     case 'tspan': {
       const x = parseFiniteNumber(props.x, 0) + parseFiniteNumber(props.dx, 0);
       const y = parseFiniteNumber(props.y, 0) + parseFiniteNumber(props.dy, 0);
-      const paint = buildPaintStyle(props, defs, inheritedHasPaint, true, nextColor);
+      const paint = buildPaintStyle(props, defs, inheritedHasFill, true, nextColor);
       const transform = parseSvgTransform(props, false);
       const fontSize = parseOptionalNumber(props.fontSize ?? props['font-size']);
       const fontFamily =
@@ -1142,7 +1136,7 @@ function lowerAstNode(
             const spanPaint = buildPaintStyle(
               child.props,
               defs,
-              Boolean(paint?.fill !== undefined || paint?.stroke !== undefined || inheritedHasPaint),
+              paint?.fill !== undefined || inheritedHasFill,
               false,
               nextColor
             );
@@ -1210,13 +1204,13 @@ function lowerAstNode(
 function lowerAstChildren(
   children: Array<SvgAstNode | string>,
   defs: SvgDefsContext,
-  inheritedHasPaint: boolean,
+  inheritedHasFill: boolean,
   currentColor?: string
 ): VectorDrawOp[] {
   const ops: VectorDrawOp[] = [];
   for (const child of children) {
     if (typeof child === 'string') continue;
-    const lowered = lowerAstNode(child, defs, inheritedHasPaint, currentColor);
+    const lowered = lowerAstNode(child, defs, inheritedHasFill, currentColor);
     if (lowered) {
       ops.push(lowered);
     }
@@ -1546,6 +1540,11 @@ export function parseSvgXmlToVectorDrawList(
 // React Components
 // ============================================================================
 
+function hasStyleKey(style: unknown, key: string): boolean {
+  if (Array.isArray(style)) return style.some((s) => hasStyleKey(s, key));
+  return !!style && typeof style === 'object' && (style as Record<string, unknown>)[key] !== undefined;
+}
+
 function resolveSvgContainerStyle(
   props: SvgProps,
   fallbackWidth?: number,
@@ -1581,6 +1580,13 @@ export const Svg: TaggedSvgComponent<SvgProps> = (props: SvgProps) => {
     props.children
   );
   const style = resolveSvgContainerStyle(props, undefined, undefined, vectorDrawList.viewBox);
+  // react-native-svg's Svg: `if (width === undefined && height === undefined) width = height = '100%'`
+  // (props and style merged).
+  const sized = (key: 'width' | 'height') => props[key] !== undefined || hasStyleKey(props.style, key);
+  if (!sized('width') && !sized('height')) {
+    style.width = '100%';
+    style.height = '100%';
+  }
 
   return React.createElement('View', {
     testID: props.testID,

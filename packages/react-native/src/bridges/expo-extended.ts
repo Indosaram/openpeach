@@ -1656,7 +1656,15 @@ const DEFAULT_DEVICE_STATE: ExpoDeviceState = expoDeviceStateFromPreset(resolveD
  * Points expo-device and expo-constants at the device an app is running on. Call it when an RN
  * app starts for a device and again whenever the simulated device switches.
  */
+let activeDevicePreset: DevicePreset = resolveDevicePreset();
+
+/** Device the app is running on, as last set by `applyDeviceToExpoBridges`. */
+export function getActiveDevicePreset(): DevicePreset {
+  return activeDevicePreset;
+}
+
 export function applyDeviceToExpoBridges(device: DevicePreset): void {
+  activeDevicePreset = device;
   configureExpoDevice(expoDeviceStateFromPreset(device));
   configureExpoConstants({
     deviceName: `${device.name} (OpenPeach Simulator)`,

@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "appId": "rn-query-boilerplate",
+  "baselinePngs": {
+    "initial.png": {
+      "sha256": "faf475a3a444d82a57215b0f56ce2b06bbcffcaaa91deae9bbe7694df6239560",
+      "capturedAt": "2026-12-17T05:08:48Z",
+      "replacesSha256": "7bfb2c266d5c5f9b7d46fcfd5b6b12d653d8e87670e48532bca5d1b5edf48ba0"
+    },
+    "characters.png": {
+      "sha256": "1d3d7e55c9a438e238aafa8151389c5d27ac3f6847651d3d31d84f065d502322",
+      "capturedAt": "2026-12-17T05:09:37Z",
+      "replacesSha256": "7a67626b2c2549aa7dc7d0f70f535fbbb062d88b48c28e0f08b9efb4aff7242d"
+    }
+  },
+  "evidenceCopies": [],
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "replaces": {
+    "reason": "The previous initial.png was an OpenPeach render (byte-identical to .omo/evidence/openpeach-1-0-ecosystem/bench-renders/rn-query-boilerplate-openpeach.png) and characters.png another self-render. The real app starts in its dark theme (createThemeSlice isDarkMode: true) under a @react-navigation/stack header, and the characters list shows the API images."
+  },
+  "source": {
+    "repoUrl": "https://github.com/victorkvarghese/react-native-query-boilerplate.git",
+    "commitSha": "22f95fa286082a284a2dbd0ecf7433c487b7925d",
+    "appDir": "external-apps/react-native-query-boilerplate",
+    "modified": false,
+    "modifiedCheck": "Every tracked file outside ios/ and android/ is byte-identical to the build copy",
+    "resolvedVersions": {
+      "react-native": "0.70.6",
+      "react-native-paper": "5.0.0-rc.10",
+      "@react-navigation/stack": "6.3.5",
+      "@tanstack/react-query": "4.18.0",
+      "zustand": "4.1.4",
+      "react-native-vector-icons": "9.2.0",
+      "react-native-screens": "3.18.2"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "steps": [
+      "cp -R external-apps/react-native-query-boilerplate /tmp/opf-rnfid4/apps/rnquery",
+      "npx yarn@1.22.22 install --frozen-lockfile --ignore-scripts (the committed yarn.lock; its postinstall only runs pod install)",
+      "cd ios && pod install",
+      "xcodebuild -workspace RNZustandBoilerPlate.xcworkspace -scheme RNZustandBoilerPlate -configuration Release -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=15.0 'GCC_PREPROCESSOR_DEFINITIONS=$(inherited) _LIBCPP_ENABLE_CXX17_REMOVED_UNARY_BINARY_FUNCTION' 'WARNING_CFLAGS=$(inherited) -Wno-error ...' build (CI=true NODE_OPTIONS=--openssl-legacy-provider RCT_NO_LAUNCH_PACKAGER=1, private TMPDIR)"
+    ],
+    "configuration": "Release on the Hermes engine (hermes_enabled: true, hermes.framework embedded). The RN 0.70 bundle phase found no hermesc for the source-built hermes-engine pod, so main.jsbundle is plain JS (__DEV__=false) that Hermes evaluates at launch.",
+    "bundleId": "org.reactjs.native.example.RNZustandBoilerPlate",
+    "toolchainAdaptations": [
+      "ios/Podfile: :flipper_configuration => FlipperConfiguration.disabled (Debug-only Flipper pods do not compile with Xcode 27; Release never links Flipper).",
+      "boost 1.76.0 source URL in node_modules/react-native/third-party-podspecs/boost.podspec moved from boostorg.jfrog.io (no longer serves it) to archives.boost.io; archive sha256 f0397ba6e982c4450f27bf32a2a83292aba035b827a5623a14636ea583318c41 matches the podspec.",
+      "node_modules/react-native/scripts/react_native_pods_utils/script_phases.rb: ERB.new(template, 0, '->') -> ERB.new(template, trim_mode: '->'), the Ruby 3+ signature (Ruby 4.0.9 here).",
+      "node_modules podspecs: File.exists?/Dir.exists? -> File.exist?/Dir.exist? (removed in Ruby 3.2+).",
+      "node_modules/react-native-screens/android/src/main/AndroidManifest.xml: package attribute restored from its build.gradle namespace, because RN CLI 9.3.2 config (run by use_native_modules!) rejects namespace-only manifests. Android only; not part of the iOS app.",
+      "Build settings only: deployment target 15.0, the libc++ define above (boost 1.76 uses std::unary_function) and warning flags."
+    ],
+    "nativeShellPatch": "iOS 27 enforces UIScene adoption: a SceneDelegate attaches the app window to the scene and Info.plist gains UIApplicationSceneManifest (ios/ folder of the build copy only)."
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "command": "XCUIScreen.main.screenshot().pngRepresentation from an XCUITest runner (test-without-building) attached to the already-running app; testCapture for launch screens, testTapThenCapture (CAP_TAP: accessibility labels or \"@x,y\" window points tapped in order) for the others",
+    "stability": "frames every 1.5 s until two consecutive frames were byte-identical (frames 3 and 4)",
+    "alphaConverted": "XCUIScreen PNG is RGBA with alpha 255 everywhere; stored as RGB with identical pixel values",
+    "launch": "xcrun simctl launch <udid> org.reactjs.native.example.RNZustandBoilerPlate",
+    "interactions": {
+      "initial.png": "none",
+      "characters.png": "CAP_TAP=\"@201,481.5\" (the outlined Login button, XCUI {149.3, 461.3, 103.3, 40.3}); the list then loads https://rickandmortyapi.com/api/character over the network"
+    }
+  },
+  "validation": {
+    "mainJsbundle": "starts with `var __BUNDLE_START_TIME__=...,__DEV__=false` (RN 0.70 release bundle)",
+    "frameworks": "hermes.framework embedded"
+  }
+}

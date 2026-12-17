@@ -18,6 +18,7 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import React from 'react';
 import {
@@ -29,6 +30,7 @@ import {
 import { buildIOSStatusBar } from '../../core/src/ios-chrome.ts';
 import {
   installSkiaTextMeasurer,
+  parseColorRGBA,
   renderSceneWithSkia,
   type SkiaRenderResult,
 } from '../../core/src/skia-renderer.ts';
@@ -55,6 +57,7 @@ import {
 } from '../../core/src/device-presets.ts';
 import { applyDeviceToExpoBridges } from './bridges/expo-extended.ts';
 import type { SceneNode } from './index.ts';
+import type { ExpoRouterManifest } from './bridges/expo-router.ts';
 import { renderRoot, type OpenPeachRoot } from './reconciler.ts';
 
 export interface RunReactNativeAppOptions {
@@ -113,6 +116,50 @@ export interface RunReactNativeAppResult {
   gradeReport?: OracleGradeReport;
 }
 
+/**
+ * expo-router opens `/` at launch (or the URL of the route file a caller asks for), so a route
+ * renders inside its whole `_layout` chain rather than on its own.
+ */
+function expoRouterInitialUrl(manifest: ExpoRouterManifest, routeFile: string | undefined): string {
+  if (!routeFile) return '/';
+  const abs = path.resolve(routeFile);
+  const route = manifest.routes.find((r) => path.resolve(r.filePath) === abs);
+  if (!route) {
+    throw new Error(`runReactNativeApp: "${routeFile}" is not a route of the expo-router app`);
+  }
+  return route.pathnamePattern;
+}
+
+/** Writes an entry module that mounts every layout and route of the app under ExpoRouterProvider. */
+function writeExpoRouterAppEntry(manifest: ExpoRouterManifest, initialUrl: string): string {
+  const files = [
+    ...manifest.layouts.map((l) => ({ key: l.id, filePath: l.filePath })),
+    ...manifest.routes.map((r) => ({ key: r.routeKey, filePath: r.filePath })),
+    ...(manifest.notFoundRoute
+      ? [{ key: manifest.notFoundRoute.routeKey, filePath: manifest.notFoundRoute.filePath }]
+      : []),
+  ];
+  const imports = files.map((f, i) => `import * as M${i} from ${JSON.stringify(f.filePath)};`);
+  const components = files.map((f, i) => `  ${JSON.stringify(f.key)}: M${i}.default,`);
+  const source = [
+    "import React from 'react';",
+    "import { ExpoRouterProvider } from 'expo-router';",
+    ...imports,
+    `const manifest = ${JSON.stringify(manifest)};`,
+    'const components = {',
+    ...components,
+    '};',
+    'export default function ExpoRouterApp() {',
+    `  return React.createElement(ExpoRouterProvider, { manifest, components, initialUrl: ${JSON.stringify(initialUrl)} });`,
+    '}',
+    '',
+  ].join('\n');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-expo-router-'));
+  const file = path.join(dir, 'expo-router-app.js');
+  fs.writeFileSync(file, source);
+  return file;
+}
+
 function shiftSubtree(node: LayoutNode, dx: number, dy: number): void {
   if (dx === 0 && dy === 0) return;
   node.modelRect = {
@@ -135,7 +182,8 @@ export function applyReactNativeFlexLayout(
   node: LayoutNode,
   containerRect?: Rect,
   parentDirection?: 'column' | 'row',
-  parentAlign?: string
+  parentAlign?: string,
+  parentWraps = false
 ): LayoutNode {
   const style = node.style ?? {};
   const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
@@ -187,6 +235,15 @@ export function applyReactNativeFlexLayout(
       (sum, c) => sum + ((c.style?.flex ?? 0) > 0 ? (c.style?.flex ?? 0) : 0),
       0
     );
+    // `flex: n` resolves to flexBasis 0, and Yoga floors every flex basis at the item's own
+    // padding + border on that axis (YGNodeComputeFlexBasisForChild); only the rest is shared.
+    const flexBasis = (cs: NonNullable<LayoutNode['style']>, axis: 'column' | 'row'): number =>
+      2 * (cs.borderWidth ?? 0) +
+      (axis === 'column'
+        ? (cs.paddingTop ?? cs.paddingVertical ?? cs.padding ?? 0) +
+          (cs.paddingBottom ?? cs.paddingVertical ?? cs.padding ?? 0)
+        : (cs.paddingLeft ?? cs.paddingHorizontal ?? cs.padding ?? 0) +
+          (cs.paddingRight ?? cs.paddingHorizontal ?? cs.padding ?? 0));
     if (totalFlex > 0) {
       if (direction === 'column') {
         const fixedH =
@@ -194,13 +251,19 @@ export function applyReactNativeFlexLayout(
             const cs = c.style ?? {};
             const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
             const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
-            return sum + mt + mb + ((cs.flex ?? 0) > 0 && cs.height == null ? 0 : c.modelRect.height);
+            return (
+              sum +
+              mt +
+              mb +
+              ((cs.flex ?? 0) > 0 && cs.height == null ? flexBasis(cs, 'column') : c.modelRect.height)
+            );
           }, 0) + totalGap;
         const availH = Math.max(0, innerH - fixedH);
         for (const c of flowChildren) {
           const cf = c.style?.flex ?? 0;
           if (cf > 0 && c.style?.height == null) {
-            c.modelRect.height = Math.round(((availH * cf) / totalFlex) * 100) / 100;
+            c.modelRect.height =
+              Math.round((flexBasis(c.style ?? {}, 'column') + (availH * cf) / totalFlex) * 100) / 100;
             c.presentationRect = { ...c.modelRect };
           }
         }
@@ -210,13 +273,19 @@ export function applyReactNativeFlexLayout(
             const cs = c.style ?? {};
             const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
             const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
-            return sum + ml + mr + ((cs.flex ?? 0) > 0 && cs.width == null ? 0 : c.modelRect.width);
+            return (
+              sum +
+              ml +
+              mr +
+              ((cs.flex ?? 0) > 0 && cs.width == null ? flexBasis(cs, 'row') : c.modelRect.width)
+            );
           }, 0) + totalGap;
         const availW = Math.max(0, innerW - fixedW);
         for (const c of flowChildren) {
           const cf = c.style?.flex ?? 0;
           if (cf > 0 && c.style?.width == null) {
-            c.modelRect.width = Math.round(((availW * cf) / totalFlex) * 100) / 100;
+            c.modelRect.width =
+              Math.round((flexBasis(c.style ?? {}, 'row') + (availW * cf) / totalFlex) * 100) / 100;
             c.presentationRect = { ...c.modelRect };
           }
         }
@@ -225,7 +294,7 @@ export function applyReactNativeFlexLayout(
   }
 
   for (const child of flowChildren) {
-    applyReactNativeFlexLayout(child, innerRect, direction, align);
+    applyReactNativeFlexLayout(child, innerRect, direction, align, style.flexWrap === 'wrap');
   }
   for (const child of absChildren) {
     const cs = (child.style ?? {}) as Record<string, any>;
@@ -248,8 +317,12 @@ export function applyReactNativeFlexLayout(
     applyReactNativeFlexLayout(child, innerRect);
     let targetX = node.modelRect.x;
     let targetY = node.modelRect.y;
+    // Without insets on the cross axis, Yoga aligns an absolute child by alignSelf / alignItems.
+    const absAlign = cs.alignSelf && cs.alignSelf !== 'auto' ? cs.alignSelf : align;
     if (typeof cs.left === 'number') targetX = node.modelRect.x + cs.left;
     else if (typeof cs.right === 'number') targetX = node.modelRect.x + node.modelRect.width - child.modelRect.width - cs.right;
+    else if (direction === 'column' && absAlign === 'center') targetX = innerX + (innerW - child.modelRect.width) / 2;
+    else if (direction === 'column' && absAlign === 'flex-end') targetX = innerX + innerW - child.modelRect.width;
     if (typeof cs.top === 'number') targetY = node.modelRect.y + cs.top;
     else if (typeof cs.bottom === 'number') targetY = node.modelRect.y + node.modelRect.height - child.modelRect.height - cs.bottom;
     shiftSubtree(child, targetX - child.modelRect.x, targetY - child.modelRect.y);
@@ -291,16 +364,18 @@ export function applyReactNativeFlexLayout(
         return sum + mt + c.modelRect.height + mb;
       }, 0) + totalGap;
     // Yoga sizes an auto-height column to its children's margin boxes (negative margins included)
-    // unless its parent sizes it: flex in a column parent, or cross-axis stretch in a row parent.
+    // unless its parent sizes it: flex in a column parent, or cross-axis stretch in a row parent
+    // (in a wrapping row that stretch is per line, applied once the lines are known).
     // Text is measured as one paragraph (nested spans are inline runs, not flex children).
     const sizedByParent =
       !containerRect ||
       node.type === 'Text' ||
       ((style.flex ?? 0) > 0 && parentDirection !== 'row') ||
       (parentDirection === 'row' &&
+        !parentWraps &&
         (style.alignSelf ?? 'auto') === 'auto' &&
         (parentAlign ?? 'stretch') === 'stretch') ||
-      (parentDirection === 'row' && style.alignSelf === 'stretch');
+      (parentDirection === 'row' && !parentWraps && style.alignSelf === 'stretch');
     if (style.height == null && !sizedByParent && flowChildren.length > 0) {
       const autoH = Math.max(0, contentH) + padTop + padBottom;
       if (Math.abs(autoH - node.modelRect.height) > 1e-6) {
@@ -333,10 +408,11 @@ export function applyReactNativeFlexLayout(
       const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
       const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
 
+      const childAlign = cs.alignSelf && cs.alignSelf !== 'auto' ? cs.alignSelf : align;
       let targetX = innerX + ml;
-      if (align === 'center') {
+      if (childAlign === 'center') {
         targetX = innerX + (finalInnerW - child.modelRect.width) / 2;
-      } else if (align === 'flex-end') {
+      } else if (childAlign === 'flex-end') {
         targetX = innerX + (finalInnerW - child.modelRect.width) - mr;
       }
 
@@ -347,6 +423,48 @@ export function applyReactNativeFlexLayout(
       cursorY += mt + child.modelRect.height + mb + gap + extraGap;
     }
   } else if (style.flexWrap === 'wrap') {
+    // Break into lines first: a line is as tall as its tallest margin box, and stretched items
+    // fill their own line only.
+    const marginsY = (c: LayoutNode): number => {
+      const cs = c.style ?? {};
+      return (
+        (cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0) +
+        (cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0)
+      );
+    };
+    const marginsX = (c: LayoutNode): number => {
+      const cs = c.style ?? {};
+      return (
+        (cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0) +
+        (cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0)
+      );
+    };
+    const lines: LayoutNode[][] = [];
+    let lineW = 0;
+    for (const child of flowChildren) {
+      const itemW = marginsX(child) + child.modelRect.width;
+      const line = lines.at(-1);
+      if (!line || (line.length > 0 && lineW + itemW > finalInnerW + 0.5)) {
+        lines.push([child]);
+        lineW = itemW + gap;
+      } else {
+        line.push(child);
+        lineW += itemW + gap;
+      }
+    }
+    for (const line of lines) {
+      const lineH = Math.max(...line.map((c) => marginsY(c) + c.modelRect.height));
+      for (const c of line) {
+        const cs = c.style ?? {};
+        const alignSelf = cs.alignSelf ?? 'auto';
+        const stretches = alignSelf === 'stretch' || (alignSelf === 'auto' && align === 'stretch');
+        if (stretches && cs.height == null) {
+          c.modelRect.height = Math.round((lineH - marginsY(c)) * 100) / 100;
+          c.presentationRect = { ...c.modelRect };
+        }
+      }
+    }
+
     let cursorX = innerX;
     let cursorY = innerY;
     let rowMaxH = 0;
@@ -377,8 +495,18 @@ export function applyReactNativeFlexLayout(
       node.presentationRect = { ...node.modelRect };
     }
   } else {
+    const marginLeft = (c: LayoutNode): number => {
+      const cs = c.style ?? {};
+      return cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
+    };
+    const marginRight = (c: LayoutNode): number => {
+      const cs = c.style ?? {};
+      return cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
+    };
+    // Yoga lays a row out by margin boxes, as the column branch does.
     const contentW =
-      flowChildren.reduce((sum, c) => sum + c.modelRect.width, 0) + totalGap;
+      flowChildren.reduce((sum, c) => sum + marginLeft(c) + c.modelRect.width + marginRight(c), 0) +
+      totalGap;
     const freeW = Math.max(0, finalInnerW - contentW);
 
     let startX = innerX;
@@ -403,14 +531,93 @@ export function applyReactNativeFlexLayout(
         targetY = innerY + (finalInnerH - child.modelRect.height);
       }
 
-      const dx = cursorX - child.modelRect.x;
+      const dx = cursorX + marginLeft(child) - child.modelRect.x;
       const dy = targetY - child.modelRect.y;
       shiftSubtree(child, dx, dy);
-      cursorX += child.modelRect.width + gap + extraGap;
+      cursorX += marginLeft(child) + child.modelRect.width + marginRight(child) + gap + extraGap;
     }
   }
 
   return node;
+}
+
+/**
+ * Lays out a React Native scene tree at a viewport (Yoga semantics, Skia text metrics) under the
+ * iOS status bar and renders it with Skia. `runReactNativeApp` renders each commit through this,
+ * as do callers that render a later commit after an interaction.
+ */
+export async function renderReactNativeScene(
+  sceneTree: SceneNode,
+  options: { width: number; height: number; scale: number; backgroundColor?: string; includeStatusBar?: boolean }
+): Promise<{ layoutTree: LayoutNode; render: SkiaRenderResult }> {
+  const { width, height, scale } = options;
+  const backgroundColor = options.backgroundColor ?? '#FFFFFF';
+  // Detect dark root background for automatic iOS status bar contrast
+  const rootBg =
+    (typeof sceneTree.style?.backgroundColor === 'string' && sceneTree.style.backgroundColor) ||
+    backgroundColor;
+  const isDarkBg = (() => {
+    const [r, g, b, a] = parseColorRGBA(rootBg);
+    return a > 0 && (0.299 * r + 0.587 * g + 0.114 * b) * 255 < 110;
+  })();
+
+  // Layout using real Skia text metrics + RN Flexbox alignment
+  const restoreMeasurer = await installSkiaTextMeasurer();
+  let screenLayout: LayoutNode;
+  try {
+    const viewport: Rect = { x: 0, y: 0, width: width, height: height };
+    const laidOutApp = applyReactNativeFlexLayout(
+      computeLayout(sceneTree as unknown as SceneNodeInput, viewport),
+      viewport
+    );
+
+    const screenChildren: LayoutNode[] = [laidOutApp];
+    if (options.includeStatusBar !== false) {
+      screenChildren.push(
+        computeLayout(
+          buildIOSStatusBar({
+            width: width,
+            style: isDarkBg ? 'light' : 'dark',
+            boltCutoutColor: isDarkBg ? rootBg : undefined,
+          }),
+          // buildIOSStatusBar draws the iPhone status bar, so its height is the iPhone preset's.
+          { x: 0, y: 0, width: width, height: resolveDevicePreset('iphone-17-pro').statusBarHeight }
+        )
+      );
+    }
+
+    screenLayout = {
+      type: 'View',
+      testID: 'openpeach-rn-screen',
+      style: { backgroundColor },
+      modelRect: { ...viewport },
+      presentationRect: { ...viewport },
+      presentationTransform: {
+        translateX: 0,
+        translateY: 0,
+        scale: 1,
+        scaleX: 1,
+        scaleY: 1,
+        rotate: 0,
+        anchorX: 0.5,
+        anchorY: 0.5,
+        opacity: 1,
+      },
+      children: screenChildren,
+    };
+  } finally {
+    restoreMeasurer();
+  }
+
+  // Render via the Skia / CanvasKit WASM renderer
+  const render = await renderSceneWithSkia(screenLayout, {
+    width: width,
+    height: height,
+    scale,
+    backgroundColor,
+  });
+
+  return { layoutTree: screenLayout, render };
 }
 
 /**
@@ -450,7 +657,11 @@ export async function runReactNativeApp(
       probeDir = parent;
     }
   }
-  const entryPath = path.resolve(options.entryPath ?? resolvedProject?.entryPath ?? defaultEntry);
+  const routerManifest =
+    resolvedProject?.projectKind === 'expo-router' ? resolvedProject.routerManifest : undefined;
+  const entryPath = routerManifest
+    ? writeExpoRouterAppEntry(routerManifest, expoRouterInitialUrl(routerManifest, options.entryPath))
+    : path.resolve(options.entryPath ?? resolvedProject?.entryPath ?? defaultEntry);
 
   // 1. Compile and load real C native module from source via clang + bun:ffi
   const nativeModule = compileAndLoadDeviceModule({
@@ -512,75 +723,12 @@ export async function runReactNativeApp(
     );
   }
 
-  // Detect dark root background for automatic iOS status bar contrast
-  const rootBg =
-    (typeof sceneTree.style?.backgroundColor === 'string' && sceneTree.style.backgroundColor) ||
-    backgroundColor;
-  const isDarkBg = (() => {
-    const hex = rootBg.trim().replace(/^#/, '');
-    if (hex.length === 6) {
-      const r = parseInt(hex.slice(0, 2), 16);
-      const g = parseInt(hex.slice(2, 4), 16);
-      const b = parseInt(hex.slice(4, 6), 16);
-      return 0.299 * r + 0.587 * g + 0.114 * b < 110;
-    }
-    return false;
-  })();
-
-  // 4. Layout using real Skia text metrics + RN Flexbox alignment
-  const restoreMeasurer = await installSkiaTextMeasurer();
-  let screenLayout: LayoutNode;
-  try {
-    const viewport: Rect = { x: 0, y: 0, width: logicalWidth, height: logicalHeight };
-    const laidOutApp = applyReactNativeFlexLayout(
-      computeLayout(sceneTree as unknown as SceneNodeInput, viewport),
-      viewport
-    );
-
-    const screenChildren: LayoutNode[] = [laidOutApp];
-    if (options.includeStatusBar !== false) {
-      screenChildren.push(
-        computeLayout(
-          buildIOSStatusBar({
-            width: logicalWidth,
-            style: isDarkBg ? 'light' : 'dark',
-            boltCutoutColor: isDarkBg ? rootBg : undefined,
-          }),
-          // buildIOSStatusBar draws the iPhone status bar, so its height is the iPhone preset's.
-          { x: 0, y: 0, width: logicalWidth, height: resolveDevicePreset('iphone-17-pro').statusBarHeight }
-        )
-      );
-    }
-
-    screenLayout = {
-      type: 'View',
-      testID: 'openpeach-rn-screen',
-      style: { backgroundColor },
-      modelRect: { ...viewport },
-      presentationRect: { ...viewport },
-      presentationTransform: {
-        translateX: 0,
-        translateY: 0,
-        scale: 1,
-        scaleX: 1,
-        scaleY: 1,
-        rotate: 0,
-        anchorX: 0.5,
-        anchorY: 0.5,
-        opacity: 1,
-      },
-      children: screenChildren,
-    };
-  } finally {
-    restoreMeasurer();
-  }
-
-  // 5. Render genuinely via M1 Skia / CanvasKit WASM renderer
-  const render = await renderSceneWithSkia(screenLayout, {
+  const { layoutTree: screenLayout, render } = await renderReactNativeScene(sceneTree, {
     width: logicalWidth,
     height: logicalHeight,
     scale,
     backgroundColor,
+    includeStatusBar: options.includeStatusBar,
   });
 
   if (options.outputPngPath) {

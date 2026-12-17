@@ -28,6 +28,20 @@ import React, {
   type ReactNode,
 } from 'react';
 import { mockBridgeBus } from './mock-bus.ts';
+import { getActiveDevicePreset } from './expo-extended.ts';
+import { TAB_BAR_SF_SYMBOL_GLYPHS } from './sf-symbol-glyphs.ts';
+import { SafeAreaInsetsContext } from '../index.ts';
+import {
+  IOS_FLOATING_TAB_BAR_MEASUREMENTS,
+  IOS_NAVIGATION_BAR_MEASUREMENTS,
+  type IOSFloatingTabBarMeasurement,
+  type SafeAreaInsets,
+  type Rgb255,
+} from '../../../core/src/device-presets.ts';
+import { iosSystemTextBoxHeight } from '../../../core/src/ios-system-font.ts';
+
+/** `DefaultTheme.colors.background` of @react-navigation/native, the screens' background colour. */
+const NAVIGATION_THEME_BACKGROUND = 'rgb(242, 242, 242)';
 
 // ============================================================================
 // 1. Typed Route Manifest & Navigation Types
@@ -1046,11 +1060,14 @@ export function Stack(props: StackProps = {}): ReactElement {
     mergedOptions.presentation ?? entry.presentation ?? 'card';
   const showAsModal = isModalPresentation(effectivePresentation);
   const headerShown = mergedOptions.headerShown !== false;
+  // native-stack falls back to the route name: the route key relative to this layout.
   const headerTitle =
     mergedOptions.title ??
-    (entry.pathname === '/'
-      ? 'Home'
-      : entry.segments[entry.segments.length - 1] ?? entry.pathname);
+    matchedDeclared?.name ??
+    (layoutDir && entry.routeKey.startsWith(`${layoutDir}/`)
+      ? entry.routeKey.slice(layoutDir.length + 1)
+      : entry.routeKey);
+  const insets = useContext(SafeAreaInsetsContext);
 
   const activeChild = slot?.childElement ?? null;
 
@@ -1141,56 +1158,76 @@ export function Stack(props: StackProps = {}): ReactElement {
     );
   }
 
+  const bar = IOS_NAVIGATION_BAR_MEASUREMENTS[getActiveDevicePreset().id];
+  if (headerShown && !bar) {
+    throw new Error(`expo-router Stack: no measured UINavigationBar for ${getActiveDevicePreset().id}`);
+  }
+  const headerHeight = headerShown && bar ? insets.top + bar.barHeightPt : 0;
   return React.createElement(
     'View',
     { testID: 'expo-router-stack', style: { flex: 1, flexDirection: 'column' } },
-    headerShown
+    headerShown && bar
       ? React.createElement(
           'View',
           {
             testID: 'expo-router-stack-header',
-            style: {
-              height: 48,
-              paddingHorizontal: 16,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              backgroundColor: '#F9F9FB',
-              borderBottomWidth: 1,
-              borderColor: '#E5E5EA',
-            },
+            style: { height: headerHeight, backgroundColor: rgbCss(bar.backgroundColor) },
           },
           store.canGoBack()
-            ? React.createElement(
-                'Pressable',
-                {
-                  testID: 'expo-router-stack-back',
-                  onPress: () => r.back(),
-                  style: { paddingHorizontal: 8, paddingVertical: 4 },
-                },
-                React.createElement(
-                  'Text',
-                  { style: { fontSize: 15, fontWeight: '600', color: '#007AFF' } },
-                  'Back'
-                )
-              )
-            : React.createElement('View', { style: { width: 48 } }),
+            ? React.createElement('Pressable', {
+                testID: 'expo-router-stack-back',
+                onPress: () => r.back(),
+                style: { position: 'absolute', left: 0, top: insets.top, width: bar.barHeightPt, height: bar.barHeightPt },
+              })
+            : null,
           React.createElement(
             'Text',
             {
               testID: 'expo-router-stack-title',
-              style: { fontSize: 17, fontWeight: '600', color: '#1C1C1E' },
+              style: {
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                top:
+                  insets.top +
+                  bar.titleCenterYPt -
+                  iosSystemTextBoxHeight(1, bar.titleFontSizePt, getActiveDevicePreset().scale) / 2,
+                textAlign: 'center',
+                fontSize: bar.titleFontSizePt,
+                fontWeight: String(bar.titleFontWeight),
+                color: rgbCss(bar.titleColor),
+              },
             },
             headerTitle
-          ),
-          React.createElement('View', { style: { width: 48 } })
+          )
         )
       : null,
     React.createElement(
       'View',
-      { testID: 'expo-router-stack-content', style: { flex: 1 } },
-      activeChild
-    )
+      {
+        testID: 'expo-router-stack-content',
+        // react-native-screens gives each screen the navigation theme's background.
+        style: { flex: 1, backgroundColor: NAVIGATION_THEME_BACKGROUND },
+      },
+      React.createElement(
+        SafeAreaInsetsContext.Provider,
+        { value: headerShown ? { ...insets, top: 0 } : insets },
+        activeChild
+      )
+    ),
+    headerShown && bar
+      ? React.createElement('View', {
+          testID: 'expo-router-stack-header-shadow',
+          style: {
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            top: headerHeight,
+            height: bar.shadowHeightPt,
+            backgroundColor: `rgba(${bar.shadowColorRgba.join(', ')})`,
+          },
+        })
+      : null
   );
 }
 Stack.Screen = StackScreen;
@@ -1206,9 +1243,62 @@ function TabsScreen(_props: TabsScreenProps): null {
 TabsScreen.displayName = 'ExpoRouterTabsScreen';
 
 export interface TabsProps {
-  screenOptions?: ExpoRouterScreenOptions;
+  screenOptions?: ExpoRouterScreenOptions & Record<string, unknown>;
   initialRouteName?: string;
+  /** @react-navigation/bottom-tabs `tabBar`: renders the bar from `{ state, descriptors, navigation, insets }`. */
+  tabBar?: (props: BottomTabBarProps) => ReactNode;
   children?: ReactNode;
+}
+
+interface BottomTabBarProps {
+  state: { index: number; routes: Array<{ key: string; name: string }> };
+  descriptors: Record<string, { options: Record<string, unknown> }>;
+  navigation: { navigate: (name: string) => void };
+  insets: SafeAreaInsets;
+}
+
+/**
+ * @react-navigation/elements `Header` on a portrait iPhone: `getDefaultHeaderHeight` is 44 plus the
+ * top inset, on the theme's card colour, with an iOS shadow of the border colour at opacity 0.85
+ * and a hairline offset.
+ */
+const ELEMENTS_HEADER_HEIGHT_IOS_PORTRAIT = 44;
+const NAVIGATION_THEME_CARD = 'rgb(255, 255, 255)';
+const NAVIGATION_THEME_TEXT = 'rgb(28, 28, 30)';
+const ELEMENTS_HEADER_SHADOW = 'rgba(216, 216, 216, 0.85)';
+
+function ElementsHeader(props: { title: string; insets: SafeAreaInsets }): ReactElement {
+  const height = props.insets.top + ELEMENTS_HEADER_HEIGHT_IOS_PORTRAIT;
+  return React.createElement(
+    'View',
+    { testID: 'navigation-header', style: { height, backgroundColor: NAVIGATION_THEME_CARD } },
+    React.createElement(
+      'Text',
+      {
+        style: {
+          position: 'absolute',
+          left: 0,
+          right: 0,
+          top: props.insets.top + (ELEMENTS_HEADER_HEIGHT_IOS_PORTRAIT - iosSystemTextBoxHeight(1, 17, getActiveDevicePreset().scale)) / 2,
+          textAlign: 'center',
+          fontSize: 17,
+          fontWeight: '600',
+          color: NAVIGATION_THEME_TEXT,
+        },
+      },
+      props.title
+    ),
+    React.createElement('View', {
+      style: {
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        top: height,
+        height: 1 / getActiveDevicePreset().scale,
+        backgroundColor: ELEMENTS_HEADER_SHADOW,
+      },
+    })
+  );
 }
 
 interface TabItemDescriptor {
@@ -1220,6 +1310,7 @@ interface TabItemDescriptor {
 
 export function Tabs(props: TabsProps = {}): ReactElement {
   const { store, entry } = useRouterStoreContext();
+  const insets = useContext(SafeAreaInsetsContext);
   const slot = useContext(SlotContext);
   const r = useRouter();
   const manifest = store.getManifest();
@@ -1266,6 +1357,53 @@ export function Tabs(props: TabsProps = {}): ReactElement {
         });
       }
     }
+  }
+
+  if (props.tabBar) {
+    const screenOptionsByName: Record<string, Record<string, unknown>> = {};
+    Children.forEach(props.children, (child) => {
+      if (isValidElement<{ name?: string; options?: Record<string, unknown> }>(child) && child.props?.name) {
+        screenOptionsByName[child.props.name] = { ...(props.screenOptions ?? {}), ...(child.props.options ?? {}) };
+      }
+    });
+    const routes = declaredTabs.map((t) => ({ key: t.name, name: t.name }));
+    const index = Math.max(
+      0,
+      declaredTabs.findIndex((t) => entry.routeKey === t.routeKey || entry.pathname === normalizePathname(t.href))
+    );
+    const focusedOptions = screenOptionsByName[routes[index]?.name ?? ''] ?? {};
+    const tabBarProps: BottomTabBarProps = {
+      state: { index, routes },
+      descriptors: Object.fromEntries(routes.map((rt) => [rt.key, { options: screenOptionsByName[rt.name] ?? {} }])),
+      navigation: {
+        navigate: (name) => {
+          const tab = declaredTabs.find((t) => t.name === name);
+          if (tab) r.navigate(tab.href);
+        },
+      },
+      insets,
+    };
+    // BottomTabView: the screen column, then whatever `tabBar` renders.
+    return React.createElement(
+      'View',
+      { testID: 'expo-router-tabs', style: { flex: 1, flexDirection: 'column' } },
+      React.createElement(
+        'View',
+        { testID: 'expo-router-tabs-content', style: { flex: 1, backgroundColor: NAVIGATION_THEME_BACKGROUND } },
+        focusedOptions.headerShown !== false
+          ? React.createElement(ElementsHeader, {
+              title: typeof focusedOptions.title === 'string' ? focusedOptions.title : (routes[index]?.name ?? ''),
+              insets,
+            })
+          : null,
+        React.createElement(
+          SafeAreaInsetsContext.Provider,
+          { value: focusedOptions.headerShown !== false ? { ...insets, top: 0 } : insets },
+          React.createElement('View', { style: { flex: 1 } }, slot?.childElement ?? null)
+        )
+      ),
+      props.tabBar(tabBarProps)
+    );
   }
 
   return React.createElement(
@@ -1409,21 +1547,200 @@ export function Redirect(props: RedirectProps): null {
   return null;
 }
 
-// Backward-compatible NativeTabs export (used by Expo SDK 53+ templates)
-function NativeTabsTriggerLabel(props: { children?: ReactNode } = {}) {
-  return React.createElement('Text', { testID: 'native-tab-label' }, props.children);
+// expo-router/native-tabs: `NativeTabs` is react-native-screens' native tab bar controller, so on
+// iOS 26+ it draws UIKit's floating tab bar. Triggers only describe the tabs; NativeTabs reads them.
+function NativeTabsTriggerLabel(_props: { children?: ReactNode } = {}): null {
+  return null;
 }
-function NativeTabsTriggerIcon(props: Record<string, unknown> = {}) {
-  return React.createElement('View', { testID: 'native-tab-icon', ...props });
+function NativeTabsTriggerIcon(_props: NativeTabsIconProps = {}): null {
+  return null;
 }
-function NativeTabsTrigger(props: { children?: ReactNode } & Record<string, unknown> = {}) {
-  return React.createElement('View', { testID: 'native-tab-trigger', ...props }, props.children);
+function NativeTabsTrigger(_props: { name?: string; children?: ReactNode } = {}): null {
+  return null;
 }
 NativeTabsTrigger.Label = NativeTabsTriggerLabel;
 NativeTabsTrigger.Icon = NativeTabsTriggerIcon;
 
-export function NativeTabs(props: { children?: ReactNode } & Record<string, unknown> = {}) {
-  return React.createElement('View', { testID: 'native-tabs', ...props }, props.children);
+interface NativeTabsIconProps {
+  sf?: string | { default?: string; selected?: string };
+}
+
+interface NativeTabDescriptor {
+  name: string;
+  label: string;
+  sfDefault?: string;
+  sfSelected?: string;
+}
+
+function readNativeTabTriggers(children: ReactNode): NativeTabDescriptor[] {
+  const tabs: NativeTabDescriptor[] = [];
+  Children.forEach(children, (trigger) => {
+    if (!isValidElement<{ name?: string; children?: ReactNode }>(trigger) || !trigger.props.name) return;
+    const tab: NativeTabDescriptor = { name: trigger.props.name, label: trigger.props.name };
+    Children.forEach(trigger.props.children, (part) => {
+      if (!isValidElement(part)) return;
+      if (part.type === NativeTabsTriggerLabel) {
+        tab.label = Children.toArray((part.props as { children?: ReactNode }).children).join('');
+      } else if (part.type === NativeTabsTriggerIcon) {
+        const sf = (part.props as NativeTabsIconProps).sf;
+        tab.sfDefault = typeof sf === 'string' ? sf : sf?.default;
+        tab.sfSelected = typeof sf === 'string' ? sf : (sf?.selected ?? sf?.default);
+      }
+    });
+    tabs.push(tab);
+  });
+  return tabs;
+}
+
+const rgbCss = (c: Rgb255): string => `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+
+/** The selected item's colour as the glass selection lens composites the app's tintColor. */
+function selectedItemColor(m: IOSFloatingTabBarMeasurement, tintColor: string): string {
+  const key = tintColor.trim().toLowerCase();
+  const measured = m.selectedItemColorByTint[key];
+  if (!measured) {
+    throw new Error(`NativeTabs: no measured selected-item colour for tintColor ${key} (IOS_FLOATING_TAB_BAR_MEASUREMENTS)`);
+  }
+  return rgbCss(measured);
+}
+
+function floatingTabBarItem(
+  m: IOSFloatingTabBarMeasurement,
+  tab: NativeTabDescriptor,
+  left: number,
+  selected: boolean,
+  tintColor: string
+): ReactElement {
+  const color = selected ? selectedItemColor(m, tintColor) : rgbCss(m.normalItemColor);
+  const symbol = selected ? tab.sfSelected : tab.sfDefault;
+  const glyph = symbol ? TAB_BAR_SF_SYMBOL_GLYPHS[symbol] : undefined;
+  return React.createElement(
+    'View',
+    {
+      key: tab.name,
+      testID: `native-tab-${tab.name}`,
+      accessibilityRole: 'tab',
+      accessibilityState: { selected },
+      style: { position: 'absolute', left, top: m.buttonInsetPt, width: m.buttonWidthPt, height: m.buttonHeightPt },
+    },
+    selected
+      ? React.createElement('View', {
+          testID: 'native-tab-selection-lens',
+          style: {
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            width: m.buttonWidthPt,
+            height: m.buttonHeightPt,
+            borderRadius: m.buttonHeightPt / 2,
+            backgroundColor: rgbCss(m.glass.selectionLens),
+          },
+        })
+      : null,
+    glyph
+      ? React.createElement('View', {
+          testID: `native-tab-icon-${symbol}`,
+          vectorDrawList: {
+            viewBox: { x: 0, y: 0, width: glyph.width, height: glyph.height },
+            ops: [{ type: 'path', d: glyph.d, paint: { fill: color } }],
+          },
+          style: {
+            position: 'absolute',
+            left: (m.buttonWidthPt - glyph.width) / 2,
+            top: m.iconCenterYPt - glyph.height / 2,
+            width: glyph.width,
+            height: glyph.height,
+          },
+        })
+      : null,
+    React.createElement(
+      'Text',
+      {
+        testID: `native-tab-label-${tab.name}`,
+        style: {
+          position: 'absolute',
+          left: 0,
+          top: m.labelTopPt,
+          width: m.buttonWidthPt,
+          textAlign: 'center',
+          fontSize: m.labelFontSizePt,
+          fontWeight: String(selected ? m.labelFontWeightSelected : m.labelFontWeightNormal),
+          color,
+        },
+      },
+      tab.label
+    )
+  );
+}
+
+export function NativeTabs(
+  props: { children?: ReactNode; tintColor?: string; backgroundColor?: string } = {}
+): ReactElement {
+  const { entry } = useRouterStoreContext();
+  const slot = useContext(SlotContext);
+  const insets = useContext(SafeAreaInsetsContext);
+  const device = getActiveDevicePreset();
+  const tabs = readNativeTabTriggers(props.children);
+  const m = IOS_FLOATING_TAB_BAR_MEASUREMENTS[device.id];
+  const platterWidth = m?.platterWidthPtByItemCount[tabs.length];
+  if (!m || platterWidth === undefined) {
+    throw new Error(
+      `expo-router NativeTabs: no measured iOS floating tab bar for ${device.id} with ${tabs.length} tabs ` +
+        '(IOS_FLOATING_TAB_BAR_MEASUREMENTS)'
+    );
+  }
+  const layoutDir = slot?.layoutEntry?.dirPath ?? '';
+  const selectedIndex = Math.max(
+    0,
+    tabs.findIndex((t) => (layoutDir ? `${layoutDir}/${t.name}` : t.name) === entry.routeKey)
+  );
+  const pitch = tabs.length > 1 ? (platterWidth - 2 * m.buttonInsetPt - m.buttonWidthPt) / (tabs.length - 1) : 0;
+  const tintColor = props.tintColor ?? rgbCss(m.normalItemColor);
+
+  return React.createElement(
+    'View',
+    { testID: 'native-tabs', style: { flex: 1 } },
+    React.createElement(
+      'View',
+      { testID: 'native-tabs-screen', style: { flex: 1, backgroundColor: props.backgroundColor } },
+      React.createElement(
+        SafeAreaInsetsContext.Provider,
+        { value: { ...insets, bottom: m.barHeightPt } },
+        slot?.childElement ?? null
+      )
+    ),
+    React.createElement(
+      'View',
+      {
+        testID: 'native-tab-bar',
+        accessibilityRole: 'tabbar',
+        style: {
+          position: 'absolute',
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: m.barHeightPt,
+          alignItems: 'center',
+        },
+      },
+      React.createElement(
+        'View',
+        {
+          testID: 'native-tab-bar-platter',
+          style: {
+            marginTop: m.barHeightPt - m.platterBottomGapPt - m.platterHeightPt,
+            width: platterWidth,
+            height: m.platterHeightPt,
+            borderRadius: m.platterHeightPt / 2,
+            backgroundColor: rgbCss(m.glass.platter),
+          },
+        },
+        ...tabs.map((tab, i) =>
+          floatingTabBarItem(m, tab, m.buttonInsetPt + i * pitch, i === selectedIndex, tintColor)
+        )
+      )
+    )
+  );
 }
 NativeTabs.Trigger = NativeTabsTrigger;
 

@@ -42,6 +42,12 @@ export const DEFAULT_SAFE_AREA_INSETS: SafeAreaInsets = Object.freeze({
   ...resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).safeArea,
 });
 
+/**
+ * Safe-area insets that apply to the subtree, like UIKit's per-view `safeAreaInsets`: the root
+ * provides the device's, and a container such as a tab bar controller raises them for its content.
+ */
+export const SafeAreaInsetsContext = React.createContext<SafeAreaInsets>(DEFAULT_SAFE_AREA_INSETS);
+
 function isInsideReactRender(): boolean {
   const internals = (
     React as unknown as {
@@ -603,10 +609,11 @@ export function SafeAreaView(
   ...children: SceneChild[]
 ): SceneNode {
   if (isInsideReactRender()) {
-    return React.createElement(
-      'SafeAreaView',
-      props as Record<string, unknown>
-    ) as unknown as SceneNode;
+    const safeAreaInsets = React.useContext(SafeAreaInsetsContext);
+    return React.createElement('SafeAreaView', {
+      ...(props as Record<string, unknown>),
+      safeAreaInsets,
+    }) as unknown as SceneNode;
   }
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;

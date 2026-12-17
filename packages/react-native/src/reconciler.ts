@@ -6,7 +6,7 @@
  * `SceneNode` instances directly compatible with `@openpeach/core`.
  */
 
-import { createContext, isValidElement, type ReactNode } from 'react';
+import { createContext, createElement, isValidElement, type ReactNode } from 'react';
 import ReactReconciler from 'react-reconciler';
 import {
   ConcurrentRoot,
@@ -17,6 +17,7 @@ import {
 import {
   Animated,
   DEFAULT_SAFE_AREA_INSETS,
+  SafeAreaInsetsContext,
   setWindowDimensions,
   StyleSheet,
   type SceneNode,
@@ -560,7 +561,10 @@ function applyPropsToSceneNode(
   const resolvedStyle = resolveStyleProp(rawStyleProp);
 
   if (rawType === 'SafeAreaView') {
-    const insets = instanceSafeAreaMap.get(node) ?? DEFAULT_SAFE_AREA_INSETS;
+    const insets =
+      (props.safeAreaInsets as SafeAreaInsets | undefined) ??
+      instanceSafeAreaMap.get(node) ??
+      DEFAULT_SAFE_AREA_INSETS;
     node.style = {
       flex: 1,
       flexDirection: 'column',
@@ -1193,7 +1197,12 @@ export function createOpenPeachRoot(
       }
       validateRootElement(element);
       flushSync(() => {
-        openPeachReconciler.updateContainerSync(element, fiberRoot, null, null);
+        openPeachReconciler.updateContainerSync(
+          createElement(SafeAreaInsetsContext.Provider, { value: container.safeArea }, element),
+          fiberRoot,
+          null,
+          null
+        );
       });
       return resolveContainerSceneTree(container);
     },

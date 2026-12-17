@@ -29,6 +29,8 @@ import {
   listImplementedBridgePackages,
 } from './bridges/registry.ts';
 import { SF_SYMBOL_GLYPHS } from './bridges/sf-symbol-glyphs.ts';
+import { VECTOR_ICON_FONTS } from './bridges/vector-icon-glyphs.ts';
+import { IOS_SWIFTUI_BUTTON_MEASUREMENT } from '../../core/src/device-presets.ts';
 import type {
   ExpoRouterLayoutEntry,
   ExpoRouterManifest,
@@ -109,6 +111,11 @@ const OPENPEACH_RN_RUNTIME_PATH = (() => {
   if (fs.existsSync(local)) return local;
   return path.join(resolvePackageRoot(), 'packages/react-native/src/index.ts');
 })();
+
+const IOS_SYSTEM_FONT_MODULE_PATH = path.resolve(
+  path.dirname(OPENPEACH_RN_RUNTIME_PATH),
+  '../../core/src/ios-system-font.ts'
+);
 
 export interface ResolvedProjectAsset {
   /** Absolute read-only path on disk. */
@@ -1398,11 +1405,6 @@ export function resolveReactNativeProject(
 // Metro-Compatible Universal Project Bundler Plugin
 // ============================================================================
 
-const SF_PHOTO_PATH =
-  'M 3.0 3.0 L 15.0 3.0 C 16.1 3.0 17.0 3.9 17.0 5.0 L 17.0 13.0 C 17.0 14.1 16.1 15.0 15.0 15.0 L 3.0 15.0 C 1.9 15.0 1.0 14.1 1.0 13.0 L 1.0 5.0 C 1.0 3.9 1.9 3.0 3.0 3.0 Z ' +
-  'M 3.0 4.3 C 2.61 4.3 2.3 4.61 2.3 5.0 L 2.3 11.4 L 4.9 9.1 C 5.25 8.8 5.75 8.8 6.1 9.1 L 7.4 10.3 L 10.7 7.1 C 11.1 6.72 11.72 6.72 12.1 7.12 L 15.7 10.8 L 15.7 5.0 C 15.7 4.61 15.39 4.3 15.0 4.3 Z ' +
-  'M 5.6 5.5 C 6.43 5.5 7.1 6.17 7.1 7.0 C 7.1 7.83 6.43 8.5 5.6 8.5 C 4.77 8.5 4.1 7.83 4.1 7.0 C 4.1 6.17 4.77 5.5 5.6 5.5 Z';
-
 const VECTOR_ICON_FAMILIES = [
   'AntDesign',
   'Entypo',
@@ -1427,41 +1429,40 @@ function buildVectorIconsModuleSource(familyHint?: string): string {
 
   return `
 import React from 'react';
-import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+import { View, Dimensions } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
 
-const VECTOR_ICON_SVG_PATHS = {
-  home: 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z',
-  'house.fill': 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z',
-  send: 'M2.01 21L23 12 2.01 3 2 10l15 2-15 2z',
-  'paperplane.fill': 'M2.01 21L23 12 2.01 3 2 10l15 2-15 2z',
-  explore: 'M12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19z',
-  'chevron-right': 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
-  code: 'M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z',
-  add: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
-  close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
-  refresh: 'M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z',
-  left: 'M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z',
-  right: 'M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
-  arrowright: 'M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8z',
-};
+const VECTOR_ICON_FONTS = ${JSON.stringify(VECTOR_ICON_FONTS)};
 
+// react-native-vector-icons renders <Text style={{ fontFamily, fontSize: size, color }}>{glyph}</Text>:
+// a one-line box as wide as the glyph advance and as tall as the font's ascender + descender, with
+// the outline on the baseline. RN ceils Text sizes to the device pixel grid.
 function createIconComponent(family) {
   function VectorIcon(props = {}) {
-    const size = props.size ?? 18;
+    const size = props.size ?? 12;
     const name = props.name ?? 'icon';
     const flatStyle = Array.isArray(props.style)
       ? Object.assign({}, ...props.style.filter(Boolean))
       : (props.style || {});
-    const svgPath = VECTOR_ICON_SVG_PATHS[name];
+    const font = VECTOR_ICON_FONTS[family];
+    const glyph = font?.glyphs[name];
+    if (!glyph) {
+      throw new Error('@expo/vector-icons: no extracted glyph ' + family + '/' + name + ' (vector-icon-glyphs.ts)');
+    }
+    const scale = Dimensions.get('window').scale;
+    const k = size / font.unitsPerEm;
+    const lineHeight = font.ascender + font.descender;
+    const color = props.color ?? flatStyle.color ?? '#000000';
     return React.createElement(View, {
       testID: props.testID ?? ('vector-icon-' + family.toLowerCase() + '-' + name),
       accessibilityLabel: props.accessibilityLabel ?? (family + ':' + name),
       onPress: props.onPress,
-      svgPath,
+      vectorDrawList: {
+        viewBox: { x: 0, y: -font.ascender, width: glyph.advance, height: lineHeight },
+        ops: [{ type: 'path', d: glyph.d, paint: { fill: color } }],
+      },
       style: {
-        width: size,
-        height: size,
-        color: props.color ?? '#000000',
+        width: Math.ceil(glyph.advance * k * scale) / scale,
+        height: Math.ceil(lineHeight * k * scale) / scale,
         ...flatStyle,
       },
     });
@@ -1484,6 +1485,21 @@ export default DefaultIcon;
  *  - Common Expo / RN community adapters (`expo-image`, `expo-font`, `expo-symbols`, `react-native-safe-area-context`, etc.)
  *  - Local `node_modules` pure-JS packages
  */
+/**
+ * Major version of @react-navigation/bottom-tabs the project runs: its own dependency, else the one
+ * expo-router brings (expo-router 1.x and 2.x use v6, later ones v7).
+ */
+function bottomTabsMajor(resolved: ResolvedReactNativeProject): number {
+  const major = (range: string | undefined) => {
+    const m = range?.match(/(\d+)/);
+    return m ? Number(m[1]) : undefined;
+  };
+  const declared = major(resolved.dependencies['@react-navigation/bottom-tabs']);
+  if (declared !== undefined) return declared;
+  const router = major(resolved.dependencies['expo-router']);
+  return router !== undefined && router < 3 ? 6 : 7;
+}
+
 export function createProjectResolverPlugin(
   resolved: ResolvedReactNativeProject,
   options: ProjectResolverPluginOptions = {}
@@ -1840,26 +1856,28 @@ export function createProjectResolverPlugin(
             return {
               contents: `
                 import React from 'react';
-                import { View, StyleSheet, DEFAULT_SAFE_AREA_INSETS } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import { View, StyleSheet, SafeAreaInsetsContext } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                export { SafeAreaInsetsContext };
+                export function useSafeAreaInsets() {
+                  return { ...React.useContext(SafeAreaInsetsContext) };
+                }
                 export function SafeAreaView(props = {}) {
+                  const insets = useSafeAreaInsets();
                   const flat = StyleSheet.flatten(props.style);
                   return React.createElement(View, {
                     ...props,
                     testID: props.testID ?? 'safe-area-view',
                     style: {
-                      paddingTop: DEFAULT_SAFE_AREA_INSETS.top,
-                      paddingBottom: DEFAULT_SAFE_AREA_INSETS.bottom,
-                      paddingLeft: DEFAULT_SAFE_AREA_INSETS.left,
-                      paddingRight: DEFAULT_SAFE_AREA_INSETS.right,
+                      paddingTop: insets.top,
+                      paddingBottom: insets.bottom,
+                      paddingLeft: insets.left,
+                      paddingRight: insets.right,
                       ...flat,
                     },
                   });
                 }
                 export function SafeAreaProvider(props = {}) {
                   return React.createElement(View, props);
-                }
-                export function useSafeAreaInsets() {
-                  return { ...DEFAULT_SAFE_AREA_INSETS };
                 }
               `,
               loader: 'js',
@@ -1905,8 +1923,10 @@ export function createProjectResolverPlugin(
             return {
               contents: `
                 import React from 'react';
-                import { View, Pressable, Text as RNText } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
-                const PHOTO_SVG = ${JSON.stringify(SF_PHOTO_PATH)};
+                import { View, Pressable, Dimensions, Text as RNText } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import { iosSystemTextBoxHeight } from ${JSON.stringify(IOS_SYSTEM_FONT_MODULE_PATH)};
+                const BUTTON = ${JSON.stringify(IOS_SWIFTUI_BUTTON_MEASUREMENT)};
+                const PHOTO_GLYPH = ${JSON.stringify(SF_SYMBOL_GLYPHS.photo)};
                 export function BottomSheet(props = {}) {
                   if (!props.isPresented) return null;
                   return React.createElement(View, {
@@ -1924,7 +1944,7 @@ export function createProjectResolverPlugin(
                   const mods = Array.isArray(props.modifiers) ? props.modifiers : [];
                   let btnStyle = 'automatic';
                   let ctrlSize = 'regular';
-                  let fgColor = '#FFFFFF';
+                  let fgColor = undefined;
                   let tintColor = '#007AFF';
                   for (const m of mods) {
                     if (!m || typeof m !== 'object') continue;
@@ -1933,42 +1953,50 @@ export function createProjectResolverPlugin(
                     if (m.foregroundStyle) fgColor = m.foregroundStyle;
                     if (m.tint) tintColor = m.tint;
                   }
+                  const size = BUTTON.controlSizes[ctrlSize];
+                  if (!size) throw new Error('@expo/ui Button: unmeasured controlSize ' + ctrlSize);
                   const isProminent = btnStyle === 'borderedProminent';
-                  const isLarge = ctrlSize === 'large';
-                  const computedStyle = {
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 8,
-                    paddingHorizontal: isLarge ? 20 : 14,
-                    height: isLarge ? 50 : 38,
-                    borderRadius: isProminent ? (isLarge ? 25 : 10) : 0,
-                    backgroundColor: isProminent ? tintColor : 'transparent',
-                    ...(props.style || {}),
-                  };
+                  const isBordered = isProminent || btnStyle === 'bordered';
+                  const color = fgColor ?? (isProminent ? '#FFFFFF' : tintColor);
+                  const fontSize = size.titleFontSizePt;
+                  const padH = isBordered ? size.borderedPaddingHorizontalPt : 0;
+                  const padV = isBordered ? size.borderedPaddingVerticalPt : 0;
                   const children = [];
                   if (props.systemImage) {
+                    const slot = BUTTON.photoSymbolSlotPtByFontSize[fontSize];
+                    if (props.systemImage !== 'photo' || !slot) {
+                      throw new Error('@expo/ui Button: unmeasured systemImage ' + props.systemImage + ' at ' + fontSize + 'pt');
+                    }
+                    // SwiftUI sizes the Label's symbol image to the measured slot; the outline (a
+                    // UIImage(systemName:) box at body size) is drawn aspect-fit into it.
+                    const k = Math.min(slot.width / PHOTO_GLYPH.width, slot.height / PHOTO_GLYPH.height);
+                    const gw = PHOTO_GLYPH.width * k;
+                    const gh = PHOTO_GLYPH.height * k;
                     children.push(
                       React.createElement(View, {
                         key: 'icon',
                         testID: 'expo-ui-button-icon',
-                        svgPath: props.systemImage === 'photo' ? PHOTO_SVG : undefined,
-                        style: { width: 18, height: 18, color: fgColor },
-                      })
+                        style: { width: slot.width, height: slot.height },
+                      }, React.createElement(View, {
+                        vectorDrawList: {
+                          viewBox: { x: 0, y: 0, width: PHOTO_GLYPH.width, height: PHOTO_GLYPH.height },
+                          ops: [{ type: 'path', d: PHOTO_GLYPH.d, paint: { fill: color } }],
+                        },
+                        style: {
+                          position: 'absolute',
+                          left: (slot.width - gw) / 2,
+                          top: (slot.height - gh) / 2,
+                          width: gw,
+                          height: gh,
+                        },
+                      }))
                     );
                   }
                   if (props.label) {
                     children.push(
                       React.createElement(
                         RNText,
-                        {
-                          key: 'label',
-                          style: {
-                            color: fgColor,
-                            fontSize: isLarge ? 17 : 15,
-                            fontWeight: isProminent ? '500' : '400',
-                          },
-                        },
+                        { key: 'label', testID: 'expo-ui-button-title', style: { color, fontSize, fontWeight: String(BUTTON.titleFontWeight) } },
                         props.label
                       )
                     );
@@ -1976,7 +2004,22 @@ export function createProjectResolverPlugin(
                   if (props.children) children.push(props.children);
                   return React.createElement(
                     Pressable,
-                    { testID: props.testID ?? 'expo-ui-button', onPress: props.onPress, style: computedStyle },
+                    {
+                      testID: props.testID ?? 'expo-ui-button',
+                      onPress: props.onPress,
+                      style: {
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        alignSelf: 'center',
+                        gap: BUTTON.iconTitleSpacingPt,
+                        paddingHorizontal: padH,
+                        paddingVertical: padV,
+                        // Capsule: half the button height (title line box + vertical padding).
+                        borderRadius: isBordered ? (iosSystemTextBoxHeight(1, fontSize, Dimensions.get('window').scale) + 2 * padV) / 2 : 0,
+                        backgroundColor: isProminent ? tintColor : 'transparent',
+                        ...(props.style || {}),
+                      },
+                    },
                     ...children
                   );
                 }
@@ -2308,14 +2351,15 @@ export function createProjectResolverPlugin(
             return {
               contents: `
                 import React, { useState } from 'react';
-                import { View, Text, Pressable, StyleSheet, DEFAULT_SAFE_AREA_INSETS } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import { View, Text, Pressable, StyleSheet, SafeAreaInsetsContext } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
                 import { DefaultTheme } from '@react-navigation/native';
                 const TABBAR_HEIGHT_UIKIT = 49;
+                const IOS_TAB_BAR_INSET_REDUCTION = ${bottomTabsMajor(resolved) < 7 ? 4 : 0};
                 const ICON_SIZE_WIDE = 31;
                 const ICON_SIZE_TALL = 28;
                 const ICON_SIZE_ROUND = 25;
                 export function useBottomTabBarHeight() {
-                  return TABBAR_HEIGHT_UIKIT + DEFAULT_SAFE_AREA_INSETS.bottom;
+                  return TABBAR_HEIGHT_UIKIT + Math.max(React.useContext(SafeAreaInsetsContext).bottom - IOS_TAB_BAR_INSET_REDUCTION, 0);
                 }
                 function parseRgb(c) {
                   const s = String(c).trim();
@@ -2331,83 +2375,123 @@ export function createProjectResolverPlugin(
                   const cb = parseRgb(b);
                   return '#' + ca.map((v, i) => Math.round((v + cb[i]) / 2).toString(16).padStart(2, '0')).join('').toUpperCase();
                 }
+                // v7 BottomTabBar: one item per route, rendered from each descriptor's options.
+                export function BottomTabBar({ state, descriptors, navigation, insets, theme: themeProp } = {}) {
+                  const safe = insets ?? React.useContext(SafeAreaInsetsContext);
+                  // v6 getPaddingBottom: Math.max(insets.bottom - Platform.select({ ios: 4, default: 0 }), 0);
+                  // v7 pads by the whole inset.
+                  const paddingBottom = Math.max(safe.bottom - IOS_TAB_BAR_INSET_REDUCTION, 0);
+                  const theme = themeProp ?? DefaultTheme;
+                  const colors = theme.colors ?? DefaultTheme.colors;
+                  const fonts = theme.fonts ?? DefaultTheme.fonts;
+                  const focusedRoute = state.routes[state.index];
+                  const activeOptions = descriptors[focusedRoute.key]?.options ?? {};
+                  const backgroundElement = typeof activeOptions.tabBarBackground === 'function'
+                    ? activeOptions.tabBarBackground()
+                    : null;
+                  const tabItems = state.routes.map((route, idx) => {
+                    const focused = idx === state.index;
+                    const opts = descriptors[route.key]?.options ?? {};
+                    const activeTintColor = opts.tabBarActiveTintColor ?? colors.primary;
+                    const inactiveTintColor = opts.tabBarInactiveTintColor ?? mixHalfHex(colors.text, colors.card);
+                    const color = focused ? activeTintColor : inactiveTintColor;
+                    const label = typeof opts.tabBarLabel === 'string' ? opts.tabBarLabel : (opts.title ?? route.name);
+                    const icon = typeof opts.tabBarIcon === 'function'
+                      ? React.createElement(
+                          View,
+                          { style: { width: ICON_SIZE_WIDE, height: ICON_SIZE_TALL } },
+                          React.createElement(
+                            View,
+                            {
+                              style: {
+                                position: 'absolute',
+                                alignSelf: 'center',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                height: '100%',
+                                width: '100%',
+                              },
+                            },
+                            opts.tabBarIcon({ focused, color, size: ICON_SIZE_ROUND })
+                          )
+                        )
+                      : null;
+                    const labelEl = opts.tabBarShowLabel === false
+                      ? null
+                      : React.createElement(
+                          Text,
+                          { style: [{ textAlign: 'center', fontSize: 10 }, fonts.medium, { color }, opts.tabBarLabelStyle] },
+                          label
+                        );
+                    const Button = typeof opts.tabBarButton === 'function' ? opts.tabBarButton : Pressable;
+                    return React.createElement(
+                      View,
+                      { key: route.key, style: [{ flex: 1, borderRadius: 0 }, opts.tabBarItemStyle] },
+                      React.createElement(
+                        Button,
+                        {
+                          testID: opts.tabBarButtonTestID ?? 'tab-' + route.name.toLowerCase(),
+                          accessibilityRole: 'tab',
+                          accessibilityState: { selected: focused },
+                          onPress: () => navigation.navigate(route.name),
+                          style: {
+                            alignItems: 'center',
+                            borderRadius: 10,
+                            flex: 1,
+                            backgroundColor: 'transparent',
+                            justifyContent: 'flex-start',
+                            flexDirection: 'column',
+                            padding: 5,
+                          },
+                        },
+                        icon,
+                        labelEl
+                      )
+                    );
+                  });
+                  return React.createElement(
+                    View,
+                    {
+                      testID: 'bottom-tab-bar',
+                      style: [
+                        {
+                          borderTopWidth: StyleSheet.hairlineWidth,
+                          backgroundColor: backgroundElement != null ? 'transparent' : colors.card,
+                          borderColor: colors.border,
+                          height: TABBAR_HEIGHT_UIKIT + paddingBottom,
+                          paddingBottom,
+                          paddingHorizontal: Math.max(safe.left, safe.right),
+                        },
+                        activeOptions.tabBarStyle,
+                      ],
+                    },
+                    React.createElement(
+                      View,
+                      { style: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 } },
+                      backgroundElement
+                    ),
+                    React.createElement(
+                      View,
+                      { style: { flex: 1, flexDirection: 'row' } },
+                      ...tabItems
+                    )
+                  );
+                }
                 export function createBottomTabNavigator(config = {}) {
                   const screens = config?.screens ?? {};
                   const entries = Object.entries(screens);
                   function BottomTabsComponent(props = {}) {
                     const [activeIdx, setActiveIdx] = useState(0);
                     if (entries.length === 0) return null;
-                    const theme = props?.theme ?? DefaultTheme;
-                    const colors = theme.colors ?? DefaultTheme.colors;
-                    const fonts = theme.fonts ?? DefaultTheme.fonts;
                     const optionsOf = (spec) => ({
                       ...(config.screenOptions ?? {}),
                       ...(typeof spec === 'object' ? (spec.options ?? {}) : {}),
                     });
                     const [, activeSpec] = entries[activeIdx] ?? entries[0];
                     const ActiveScreen = typeof activeSpec === 'function' ? activeSpec : activeSpec?.screen;
-                    const activeOptions = optionsOf(activeSpec);
-                    const activeTintColor = activeOptions.tabBarActiveTintColor ?? colors.primary;
-                    const inactiveTintColor = activeOptions.tabBarInactiveTintColor ?? mixHalfHex(colors.text, colors.card);
-                    const backgroundElement = typeof activeOptions.tabBarBackground === 'function'
-                      ? activeOptions.tabBarBackground()
-                      : null;
-                    const tabItems = entries.map(([name, spec], idx) => {
-                      const focused = idx === activeIdx;
-                      const opts = optionsOf(spec);
-                      const color = focused ? activeTintColor : inactiveTintColor;
-                      const label = typeof opts.tabBarLabel === 'string' ? opts.tabBarLabel : (opts.title ?? name);
-                      const icon = typeof opts.tabBarIcon === 'function'
-                        ? React.createElement(
-                            View,
-                            { style: { width: ICON_SIZE_WIDE, height: ICON_SIZE_TALL } },
-                            React.createElement(
-                              View,
-                              {
-                                style: {
-                                  position: 'absolute',
-                                  alignSelf: 'center',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  height: '100%',
-                                  width: '100%',
-                                },
-                              },
-                              opts.tabBarIcon({ focused, color, size: ICON_SIZE_ROUND })
-                            )
-                          )
-                        : null;
-                      const labelEl = opts.tabBarShowLabel === false
-                        ? null
-                        : React.createElement(
-                            Text,
-                            { style: [{ textAlign: 'center', fontSize: 10 }, fonts.medium, { color }, opts.tabBarLabelStyle] },
-                            label
-                          );
-                      const Button = typeof opts.tabBarButton === 'function' ? opts.tabBarButton : Pressable;
-                      return React.createElement(
-                        View,
-                        { key: name, style: [{ flex: 1, borderRadius: 0 }, opts.tabBarItemStyle] },
-                        React.createElement(
-                          Button,
-                          {
-                            testID: opts.tabBarButtonTestID ?? 'tab-' + name.toLowerCase(),
-                            onPress: () => setActiveIdx(idx),
-                            style: {
-                              alignItems: 'center',
-                              borderRadius: 10,
-                              flex: 1,
-                              backgroundColor: 'transparent',
-                              justifyContent: 'flex-start',
-                              flexDirection: 'column',
-                              padding: 5,
-                            },
-                          },
-                          icon,
-                          labelEl
-                        )
-                      );
-                    });
+                    const state = { index: activeIdx, routes: entries.map(([name]) => ({ key: name, name })) };
+                    const descriptors = Object.fromEntries(entries.map(([name, spec]) => [name, { options: optionsOf(spec) }]));
+                    const navigation = { navigate: (name) => setActiveIdx(entries.findIndex(([n]) => n === name)) };
                     return React.createElement(
                       View,
                       { style: { flex: 1, flexDirection: 'column' } },
@@ -2416,38 +2500,12 @@ export function createProjectResolverPlugin(
                         { style: { flex: 1 } },
                         ActiveScreen ? React.createElement(ActiveScreen, props) : null
                       ),
-                      React.createElement(
-                        View,
-                        {
-                          testID: 'bottom-tab-bar',
-                          style: [
-                            {
-                              borderTopWidth: StyleSheet.hairlineWidth,
-                              backgroundColor: backgroundElement != null ? 'transparent' : colors.card,
-                              borderColor: colors.border,
-                              height: TABBAR_HEIGHT_UIKIT + DEFAULT_SAFE_AREA_INSETS.bottom,
-                              paddingBottom: DEFAULT_SAFE_AREA_INSETS.bottom,
-                              paddingHorizontal: Math.max(DEFAULT_SAFE_AREA_INSETS.left, DEFAULT_SAFE_AREA_INSETS.right),
-                            },
-                            activeOptions.tabBarStyle,
-                          ],
-                        },
-                        React.createElement(
-                          View,
-                          { style: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 } },
-                          backgroundElement
-                        ),
-                        React.createElement(
-                          View,
-                          { style: { flex: 1, flexDirection: 'row' } },
-                          ...tabItems
-                        )
-                      )
+                      React.createElement(BottomTabBar, { state, descriptors, navigation, theme: props?.theme })
                     );
                   }
                   return { config, Component: BottomTabsComponent };
                 }
-                export default { createBottomTabNavigator, useBottomTabBarHeight };
+                export default { createBottomTabNavigator, useBottomTabBarHeight, BottomTabBar };
               `,
               loader: 'js',
             };

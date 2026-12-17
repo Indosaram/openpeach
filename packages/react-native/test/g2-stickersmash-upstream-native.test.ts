@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import {
   DEFAULT_EVIDENCE_DIR,
   Image,
@@ -13,6 +13,17 @@ import {
   runStickerSmashApp,
   type SceneNode,
 } from '../src/index.ts';
+
+// Match iOS Simulator San Francisco font baselines when running on macOS (as the C4 benchmark does)
+const forcedSystemFonts =
+  process.platform === 'darwin' && process.env.OPENPEACH_USE_SYSTEM_FONTS === undefined;
+if (forcedSystemFonts) {
+  process.env.OPENPEACH_USE_SYSTEM_FONTS = '1';
+}
+// Later test files in the same `bun test` process must not inherit the forced font policy.
+afterAll(() => {
+  if (forcedSystemFonts) delete process.env.OPENPEACH_USE_SYSTEM_FONTS;
+});
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EXPO_EXAMPLES_REPO = path.join(REPO_ROOT, 'external-apps/expo-examples');

@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "appId": "expo-stepcounter",
+  "baselinePngs": {
+    "initial.png": {
+      "sha256": "9fdd6266069c38933c8bfed735910813f1407d2a8d1f1293235ba23d7335d7ba",
+      "capturedAt": "2026-12-17T04:32:22Z",
+      "replacesSha256": "86487ce8ad404fc329130158615529431dacc34d2af4fc3017914f14ecaf3b52"
+    },
+    "prev-day.png": {
+      "sha256": "457f171e02cf5dcc065d9e4c2d2ec0882ab46144a71a7c6cee30a8cfe55cd627",
+      "capturedAt": "2026-12-17T04:36:36Z",
+      "replacesSha256": "613a697e70577ddd436387c910dd7c3df2fd248a0077d698e4618f9b8a025a92"
+    }
+  },
+  "evidenceCopies": [],
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "replaces": {
+    "reason": "Both previous PNGs were OpenPeach renders (byte-identical to .omo/evidence/openpeach-1-0-ecosystem/bench-renders/expo-stepcounter-openpeach.png and -prev-day.png), not simulator captures."
+  },
+  "source": {
+    "repoUrl": "https://github.com/nikul6/StepCounter.git",
+    "commitSha": "771da7ef5e910c33da5e1ebc524cb2182bec349a",
+    "appDir": "external-apps/StepCounter",
+    "modified": false,
+    "modifiedCheck": "App.tsx, app.json, package.json, babel.config.js and src/** byte-identical to the build copy",
+    "resolvedVersions": {
+      "expo": "49.0.7",
+      "react-native": "0.72.3",
+      "react-native-health": "1.18.0",
+      "react-native-svg": "13.9.0",
+      "react-native-reanimated": "3.3.0",
+      "expo-status-bar": "1.6.0"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "steps": [
+      "cp -R external-apps/StepCounter /tmp/opf-rnfid4/apps/stepcounter",
+      "npm install --no-audit --no-fund (package-lock.json)",
+      "cd ios && pod install",
+      "xcodebuild -workspace StepCounter.xcworkspace -scheme StepCounter -configuration Release -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=15.0 'WARNING_CFLAGS=$(inherited) -Wno-error ...' build (CI=true NODE_OPTIONS=--openssl-legacy-provider RCT_NO_LAUNCH_PACKAGER=1, private TMPDIR)"
+    ],
+    "configuration": "Release with Hermes; main.jsbundle is Hermes bytecode embedded in the app",
+    "bundleId": "com.StepCounter",
+    "toolchainAdaptations": [
+      "node_modules/react-native/third-party-podspecs/boost.podspec: source URL moved from boostorg.jfrog.io (no longer serves the archive) to archives.boost.io; the archive sha256 f0397ba6e982c4450f27bf32a2a83292aba035b827a5623a14636ea583318c41 matches the podspec checksum.",
+      "Build settings only: deployment target 15.0 (Xcode 27 minimum) and warning flags; no source change."
+    ],
+    "nativeShellPatch": "iOS 27 enforces UIScene adoption: a SceneDelegate attaches the RCTAppDelegate window to the scene and Info.plist gains UIApplicationSceneManifest (generated ios/ folder only)."
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "command": "XCUIScreen.main.screenshot().pngRepresentation from an XCUITest runner (test-without-building) attached to the already-running app; testCapture for launch screens, testTapThenCapture (CAP_TAP: accessibility labels or \"@x,y\" window points tapped in order) for the others",
+    "stability": "frames every 1.5 s until two consecutive frames were byte-identical (frames 3 and 4)",
+    "alphaConverted": "XCUIScreen PNG is RGBA with alpha 255 everywhere; stored as RGB with identical pixel values",
+    "launch": "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=timeshift.dylib SIMCTL_CHILD_OP_FAKE_EPOCH=1768478400 xcrun simctl launch <udid> com.StepCounter",
+    "clock": "The benchmark freezes Date at 2026-01-15T12:00:00Z. A capture-only dylib (interposes gettimeofday/clock_gettime(CLOCK_REALTIME)/time with a constant offset; monotonic clocks untouched) started the app clock at that instant, so the screen shows \"Thu Jan 15 2026\". The app binary is not modified.",
+    "interactions": {
+      "initial.png": "none",
+      "prev-day.png": "CAP_TAP=\"@93.5,99.8\" (centre of the left AntDesign chevron, XCUI frame {81.3, 87.7, 24.3, 24.3}); XCUI then reads \"Wed Jan 14 2026\""
+    },
+    "healthKit": "No HealthKit samples on the simulator: steps, distance and flights read 0, which the ring shows as the round-cap dot of a zero-length dash."
+  },
+  "validation": {
+    "mainJsbundle": "Hermes bytecode (magic c6 1f bc 03)",
+    "frameworks": "hermes.framework embedded",
+    "executable": "exports RCTBridge / RCTAppDelegate symbols (React Native 0.72.3 from pods)"
+  }
+}
