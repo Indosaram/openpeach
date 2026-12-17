@@ -26,6 +26,11 @@
     "packages/web/public/openpeach-browser-runtime-rn.js",
     "packages/web/public/openpeach-browser-runtime-swiftui.js",
     "packages/web/public/openpeach_engine.wasm",
+    "docs/favicon.ico",
+    "docs/favicon.svg",
+    "docs/apple-touch-icon.png",
+    "docs/site.webmanifest",
+    "docs/icon-*.png",
     "swift/OpenPeachSwiftUI/",
     "README.md",
     "LICENSE"

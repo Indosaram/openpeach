@@ -80,6 +80,9 @@ import { runShareCommand } from './commands/share.ts';
 
 const REPO_ROOT = resolvePackageRoot();
 const WEB_PUBLIC_DIR = resolveWebPublicDir();
+// Favicons and the web app manifest are maintained once, in docs/ (the GitHub Pages site).
+const BRAND_ASSET_DIR = path.join(REPO_ROOT, 'docs');
+const BRAND_ASSET_ROUTE = /^\/(favicon\.ico|favicon\.svg|apple-touch-icon\.png|site\.webmanifest|icon-[a-z0-9-]+\.png)$/;
 const SCENE_TOPIC = 'scene';
 const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
 const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
@@ -647,6 +650,7 @@ function getMimeTypeForAsset(filePath: string): string {
   if (ext === '.json') return 'application/json; charset=utf-8';
   if (ext === '.gif') return 'image/gif';
   if (ext === '.ico') return 'image/x-icon';
+  if (ext === '.webmanifest') return 'application/manifest+json';
   if (ext === '.woff2') return 'font/woff2';
   if (ext === '.woff') return 'font/woff';
   return 'application/octet-stream';
@@ -1585,6 +1589,17 @@ async function runServe(
         return new Response(`Font ${requestedFile} not found`, { status: 404 });
       }
 
+      const brandAsset = BRAND_ASSET_ROUTE.exec(pathname);
+      if (brandAsset && (req.method === 'GET' || req.method === 'HEAD')) {
+        const absBrandPath = path.resolve(BRAND_ASSET_DIR, brandAsset[1]);
+        if (absBrandPath.startsWith(BRAND_ASSET_DIR + path.sep) && fs.existsSync(absBrandPath)) {
+          return new Response(req.method === 'HEAD' ? null : Bun.file(absBrandPath), {
+            headers: { 'Content-Type': getMimeTypeForAsset(absBrandPath) },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      }
+
       const targetFile = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
       const absPath = path.join(WEB_PUBLIC_DIR, targetFile);
       if (absPath.startsWith(WEB_PUBLIC_DIR) && fs.existsSync(absPath)) {
@@ -1633,6 +1648,17 @@ async function runServe(
           }
           return new Response(asset.rawBytes, {
             headers: baseHeaders,
+          });
+        }
+        if (ext === '.html') {
+          // og:url names the page as this request reached it, so shared links point back to this host.
+          const pageUrl = new URL(pathname, new URL(req.url).origin).href;
+          const html = (await Bun.file(absPath).text()).replace(
+            '</head>',
+            `  <meta property="og:url" content="${Bun.escapeHTML(pageUrl)}" />\n</head>`
+          );
+          return new Response(html, {
+            headers: { 'Content-Type': mime },
           });
         }
         return new Response(Bun.file(absPath), {

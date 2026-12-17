@@ -307,6 +307,8 @@ function sha256Hex(bytes: Uint8Array): string {
   return hasher.digest('hex');
 }
 
+const STATIC_BRAND_ASSET_NAME = /^(?:favicon\.ico|favicon\.svg|apple-touch-icon\.png|site\.webmanifest|icon-[a-z0-9-]+\.png)$/;
+
 function writeHashedFile(
   stageDir: string,
   relDir: string,
@@ -1140,6 +1142,22 @@ export async function buildStaticPreview(
       sha256: sha256Hex(indexBytes),
       bytes: indexBytes.byteLength,
     });
+
+    // Favicons and the web app manifest, linked relatively from index.html's <head>; docs/ is their
+    // single source (the same files the GitHub Pages site and `openpeach serve` use).
+    const brandAssetDir = path.join(repoRoot, 'docs');
+    const brandAssetNames = fs.existsSync(brandAssetDir)
+      ? fs
+          .readdirSync(brandAssetDir)
+          .filter((name) => STATIC_BRAND_ASSET_NAME.test(name))
+          .sort()
+      : [];
+    for (const name of brandAssetNames) {
+      const bytes = new Uint8Array(fs.readFileSync(path.join(brandAssetDir, name)));
+      fs.writeFileSync(path.join(stageDir, name), bytes);
+      files.push({ path: name, sha256: sha256Hex(bytes), bytes: bytes.byteLength });
+    }
+
 
     const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
     fs.writeFileSync(path.join(stageDir, 'manifest.json'), manifestJson, 'utf8');

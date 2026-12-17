@@ -84,6 +84,19 @@ describe('Todo 13 [C5] — Single-Package bunx openpeach CLI Bundle & Pack Smoke
     expect(entries).toContain('package/packages/web/public/openpeach_engine.wasm');
     expect(entries).toContain('package/README.md');
     expect(entries).toContain('package/LICENSE');
+    // Brand assets served by `serve` and copied by static export resolve from docs/ in an installed package.
+    const webManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'docs/site.webmanifest'), 'utf8')) as {
+      icons: Array<{ src: string }>;
+    };
+    for (const asset of [
+      'favicon.ico',
+      'favicon.svg',
+      'apple-touch-icon.png',
+      'site.webmanifest',
+      ...webManifest.icons.map((icon) => icon.src.replace(/^\.\//, '')),
+    ]) {
+      expect(entries).toContain(`package/docs/${asset}`);
+    }
     expect(entries.some((e) => e.startsWith('package/swift/OpenPeachSwiftUI/'))).toBe(true);
 
     // Forbidden blobs & proprietary/internal files

@@ -410,6 +410,17 @@ describe('openpeach build — Self-Contained Static Export', () => {
     const indexHtml = fs.readFileSync(path.join(outDir, 'index.html'), 'utf8');
     expect(indexHtml).toContain('"platform":"swiftui"');
     expect(indexHtml).not.toMatch(/\b(?:src|href)="\/(?!\/)/);
+
+    // Every icon/manifest link in <head>, and every icon the web manifest lists, resolves in the export.
+    const docsDir = path.join(REPO_ROOT, 'docs');
+    const headLinks = [...indexHtml.matchAll(/<link rel="(?:icon|apple-touch-icon|manifest)" href="([^"]+)"/g)].map((m) => m[1]!);
+    expect(headLinks.length).toBe(4);
+    const webManifest = JSON.parse(fs.readFileSync(path.join(outDir, 'site.webmanifest'), 'utf8')) as { icons: Array<{ src: string }> };
+    const exported = [...headLinks.map((href) => path.join(outDir, href)), ...webManifest.icons.map((icon) => path.join(outDir, icon.src))];
+    for (const file of exported) {
+      expect(fs.readFileSync(file).equals(fs.readFileSync(path.join(docsDir, path.basename(file))))).toBe(true);
+      expect(result.manifest.files.some((f) => f.path === path.basename(file))).toBe(true);
+    }
   }, 90000);
 
   test('5. Headless Chrome CDP E2E: subpath /previews/test-42/ renders non-blank Skia canvas with ZERO 404s, ZERO /ws attempts, and isolated previewId storage', async () => {
