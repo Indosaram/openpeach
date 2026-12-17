@@ -6,25 +6,30 @@
  * Live Simulator mode and Static (Offline) export mode.
  */
 
-export type DeviceOrientation = 'portrait' | 'landscape';
+import {
+  DEVICE_PRESETS,
+  REFERENCE_DEVICE_METRICS,
+  type DevicePresetId,
+  type ReferenceDeviceMetrics,
+  type SafeAreaInsets,
+} from '../../core/src/device-presets.ts';
 
-export interface SafeAreaInsets {
-  top: number;
-  bottom: number;
-  left: number;
-  right: number;
-}
+export type { SafeAreaInsets };
+
+export type DeviceOrientation = 'portrait' | 'landscape';
 
 export interface DeviceToolbarPreset {
   id: 'iphone-16-pro' | 'iphone-se' | 'ipad-air' | 'pixel-9';
   /** Closest core simulator preset ID for runtime layout sync. */
-  runtimePresetId: 'iphone-17-pro' | 'ipad-pro-11' | 'pixel-9';
+  runtimePresetId: DevicePresetId;
   name: string;
   shortLabel: string;
   width: number;
   height: number;
   scale: number;
   safeArea: SafeAreaInsets;
+  /** Safe-area insets of the same device rotated to landscape. */
+  safeAreaLandscape: SafeAreaInsets;
   hasDynamicIsland: boolean;
   hasHomeIndicator: boolean;
   cornerRadius: number;
@@ -34,59 +39,51 @@ export interface OrientedDevicePreset extends DeviceToolbarPreset {
   orientation: DeviceOrientation;
 }
 
+function toolbarPreset(
+  id: DeviceToolbarPreset['id'],
+  name: string,
+  runtimePresetId: DevicePresetId,
+  metrics: ReferenceDeviceMetrics,
+  hasDynamicIsland: boolean
+): DeviceToolbarPreset {
+  return {
+    id,
+    runtimePresetId,
+    name,
+    shortLabel: `${name} (${Math.round(metrics.width)}×${Math.round(metrics.height)} @${metrics.scale}x)`,
+    width: metrics.width,
+    height: metrics.height,
+    scale: metrics.scale,
+    safeArea: { ...metrics.safeArea },
+    safeAreaLandscape: { ...metrics.safeAreaLandscape },
+    hasDynamicIsland,
+    hasHomeIndicator: metrics.homeIndicatorHeight > 0,
+    cornerRadius: metrics.cornerRadius,
+  };
+}
+
+/**
+ * Toolbar devices. Metrics come from the core device presets (or, for devices without a runtime
+ * preset, `REFERENCE_DEVICE_METRICS`); toolbar IDs are kept stable for dashboard URLs.
+ */
 export const DEVICE_TOOLBAR_PRESETS: readonly DeviceToolbarPreset[] = [
-  {
-    id: 'iphone-16-pro',
-    runtimePresetId: 'iphone-17-pro',
-    name: 'iPhone 16 Pro',
-    shortLabel: 'iPhone 16 Pro (402×874 @3x)',
-    width: 402,
-    height: 874,
-    scale: 3,
-    safeArea: { top: 59, bottom: 34, left: 0, right: 0 },
-    hasDynamicIsland: true,
-    hasHomeIndicator: true,
-    cornerRadius: 55,
-  },
-  {
-    id: 'iphone-se',
-    runtimePresetId: 'iphone-17-pro',
-    name: 'iPhone SE',
-    shortLabel: 'iPhone SE (375×667 @2x)',
-    width: 375,
-    height: 667,
-    scale: 2,
-    safeArea: { top: 20, bottom: 0, left: 0, right: 0 },
-    hasDynamicIsland: false,
-    hasHomeIndicator: false,
-    cornerRadius: 16,
-  },
-  {
-    id: 'ipad-air',
-    runtimePresetId: 'ipad-pro-11',
-    name: 'iPad Air',
-    shortLabel: 'iPad Air (820×1180 @2x)',
-    width: 820,
-    height: 1180,
-    scale: 2,
-    safeArea: { top: 24, bottom: 20, left: 0, right: 0 },
-    hasDynamicIsland: false,
-    hasHomeIndicator: true,
-    cornerRadius: 24,
-  },
-  {
-    id: 'pixel-9',
-    runtimePresetId: 'pixel-9',
-    name: 'Pixel 9',
-    shortLabel: 'Pixel 9 (412×915 @2.625x)',
-    width: 412,
-    height: 915,
-    scale: 2.625,
-    safeArea: { top: 36, bottom: 24, left: 0, right: 0 },
-    hasDynamicIsland: false,
-    hasHomeIndicator: true,
-    cornerRadius: 42,
-  },
+  // iPhone 16 Pro and 17 Pro share one Xcode display profile (1206x2622 @3x, corner radius 62).
+  toolbarPreset(
+    'iphone-16-pro',
+    'iPhone 16 Pro',
+    'iphone-17-pro',
+    DEVICE_PRESETS['iphone-17-pro'],
+    DEVICE_PRESETS['iphone-17-pro'].cutout.kind === 'dynamic-island'
+  ),
+  toolbarPreset('iphone-se', 'iPhone SE', 'iphone-17-pro', REFERENCE_DEVICE_METRICS['iphone-se-3'], false),
+  toolbarPreset('ipad-air', 'iPad Air', 'ipad-pro-11', REFERENCE_DEVICE_METRICS['ipad-air-11'], false),
+  toolbarPreset(
+    'pixel-9',
+    'Pixel 9',
+    'pixel-9',
+    DEVICE_PRESETS['pixel-9'],
+    DEVICE_PRESETS['pixel-9'].cutout.kind === 'dynamic-island'
+  ),
 ];
 
 export function resolveToolbarPreset(id?: string | null): DeviceToolbarPreset {
@@ -108,20 +105,16 @@ export function getOrientedPreset(
     return {
       ...base,
       safeArea: { ...base.safeArea },
+      safeAreaLandscape: { ...base.safeAreaLandscape },
       orientation: 'portrait',
     };
   }
-  const sideInset = base.hasDynamicIsland ? base.safeArea.top : Math.max(base.safeArea.left, 0);
   return {
     ...base,
     width: base.height,
     height: base.width,
-    safeArea: {
-      top: 0,
-      bottom: base.hasHomeIndicator ? Math.min(21, base.safeArea.bottom || 21) : 0,
-      left: sideInset,
-      right: sideInset,
-    },
+    safeArea: { ...base.safeAreaLandscape },
+    safeAreaLandscape: { ...base.safeAreaLandscape },
     orientation: 'landscape',
   };
 }

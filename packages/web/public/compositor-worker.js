@@ -103,6 +103,19 @@ async function loadWasmEngine() {
 
 const DEFAULT_SPRING = { stiffness: 180, damping: 22, mass: 1, precision: 0.01 };
 const nodeSpringStates = new Map();
+// Spring keys resolved during the frame being painted; states for keys not seen are pruned.
+let springKeysSeenThisFrame = null;
+
+function beginSpringFrame() {
+  springKeysSeenThisFrame = new Set();
+}
+
+function endSpringFrame() {
+  for (const key of nodeSpringStates.keys()) {
+    if (!springKeysSeenThisFrame.has(key)) nodeSpringStates.delete(key);
+  }
+  springKeysSeenThisFrame = null;
+}
 
 function stepSpringValue(value, velocity, target, dt, cfg = DEFAULT_SPRING) {
   const stiffness = cfg.stiffness ?? DEFAULT_SPRING.stiffness;
@@ -157,6 +170,7 @@ function resolveNodeTransform(node, nodeKey, dt) {
   if (!node.spring) {
     return target;
   }
+  if (springKeysSeenThisFrame) springKeysSeenThisFrame.add(nodeKey);
 
   const cfg = typeof node.spring === 'object' ? node.spring : DEFAULT_SPRING;
   let state = nodeSpringStates.get(nodeKey);
@@ -258,7 +272,73 @@ function parseColorToRGBA(colorStr, fallback = [0, 0, 0, 0]) {
 let CanvasKit = null;
 let skiaSurface = null;
 let skiaFontProvider = null;
+// Decoded SkImages keyed by a cheap fingerprint of the data URI. Map order is LRU order;
+// evicted images are .delete()'d. Failed decodes are remembered so they are not retried per frame.
+const SKIA_IMAGE_CACHE_LIMIT = 64;
+const SKIA_FAILED_IMAGE_LIMIT = 256;
 const skiaImageCache = new Map();
+const skiaFailedImageKeys = new Set();
+
+/**
+ * Bounded-cost fingerprint of a (possibly multi-MB) base64 string: its length plus two FNV-style
+ * lanes over the head, the tail (where PNG CRC / JPEG EOI data lives) and a strided sample.
+ */
+function imageDataKey(data) {
+  const n = data.length;
+  const WINDOW = 1024;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9747b28c;
+  const mix = (i) => {
+    const code = data.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ code, 0x5bd1e995);
+  };
+  if (n <= WINDOW * 3) {
+    for (let i = 0; i < n; i++) mix(i);
+  } else {
+    for (let i = 0; i < WINDOW; i++) mix(i);
+    const step = Math.max(1, Math.floor((n - 2 * WINDOW) / WINDOW));
+    for (let i = WINDOW; i < n - WINDOW; i += step) mix(i);
+    for (let i = n - WINDOW; i < n; i++) mix(i);
+  }
+  return n + ':' + (h1 >>> 0).toString(36) + ':' + (h2 >>> 0).toString(36);
+}
+
+function getCachedSkImage(ck, data) {
+  const key = imageDataKey(data);
+  const cached = skiaImageCache.get(key);
+  if (cached) {
+    skiaImageCache.delete(key);
+    skiaImageCache.set(key, cached);
+    return cached;
+  }
+  if (skiaFailedImageKeys.has(key)) return null;
+
+  let skImg = null;
+  try {
+    const bin = atob(data.replace(/^data:[^;]+;base64,/, ''));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    skImg = ck.MakeImageFromEncoded(bytes);
+  } catch {
+    skImg = null;
+  }
+  if (!skImg) {
+    skiaFailedImageKeys.add(key);
+    if (skiaFailedImageKeys.size > SKIA_FAILED_IMAGE_LIMIT) {
+      skiaFailedImageKeys.delete(skiaFailedImageKeys.values().next().value);
+    }
+    return null;
+  }
+
+  skiaImageCache.set(key, skImg);
+  if (skiaImageCache.size > SKIA_IMAGE_CACHE_LIMIT) {
+    const [oldestKey, oldestImg] = skiaImageCache.entries().next().value;
+    skiaImageCache.delete(oldestKey);
+    oldestImg.delete();
+  }
+  return skImg;
+}
 
 async function initSkia(targetCanvas) {
   try {
@@ -1345,19 +1425,7 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
 
     // Raster image (base64 data URI or cached bytes)
     if (node.imageBase64) {
-      let skImg = skiaImageCache.get(node.imageBase64);
-      if (!skImg) {
-        try {
-          const b64 = node.imageBase64.replace(/^data:[^;]+;base64,/, '');
-          const bin = atob(b64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          skImg = ck.MakeImageFromEncoded(bytes);
-          if (skImg) skiaImageCache.set(node.imageBase64, skImg);
-        } catch {
-          skImg = null;
-        }
-      }
+      const skImg = getCachedSkImage(ck, node.imageBase64);
       if (skImg) {
         const ip = new ck.Paint();
         try {
@@ -1602,18 +1670,15 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
       }
     }
 
-    skCanvas.restore();
+    // Children keep root-space rects but inherit this node's transform (about its anchor):
+    // undo only the local origin shift so the canvas maps root space through the parent matrix.
+    skCanvas.translate(-r.x, -r.y);
 
     const children = node.children || [];
     if (children.length > 0) {
       if (st.overflow === 'hidden' || st.overflow === 'scroll') {
         skCanvas.save();
-        const clipRect = ck.LTRBRect(
-          r.x + (tr.translateX || 0),
-          r.y + (tr.translateY || 0),
-          r.x + (tr.translateX || 0) + r.width,
-          r.y + (tr.translateY || 0) + r.height
-        );
+        const clipRect = ck.LTRBRect(r.x, r.y, r.x + r.width, r.y + r.height);
         if (radius > 0) {
           const cr = Math.min(radius, r.width / 2, r.height / 2);
           skCanvas.clipRRect(ck.RRectXY(clipRect, cr, cr), ck.ClipOp.Intersect, true);
@@ -1630,6 +1695,8 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
         }
       }
     }
+
+    skCanvas.restore();
 
     if (usedOpacityLayer) {
       skCanvas.restore();
@@ -1648,7 +1715,9 @@ function renderFrameSkia(frameNumber, dt) {
   skCanvas.clear(ck.Color4f(0.86, 0.91, 0.98, 1.0));
   skCanvas.save();
   skCanvas.scale(dpr, dpr);
+  beginSpringFrame();
   paintNodeSkia(ck, skCanvas, currentScene, true, '0', dt);
+  endSpringFrame();
 
   if (showDamage && currentDamageRects && currentDamageRects.length > 0) {
     const df = new ck.Paint();
@@ -1801,7 +1870,9 @@ function paintNode2D(node, isRoot = false, path = '0', dt = 1 / 60) {
 
   ctx.save();
   ctx.globalAlpha *= tr.opacity ?? 1;
-  ctx.translate(r.x + (tr.translateX || 0), r.y + (tr.translateY || 0));
+  // Row-major [a, b, c, d, e, f] -> Canvas2D transform(a, d, b, e, c, f)
+  const m = computePresentationTransformMatrix(r, tr);
+  ctx.transform(m[0], m[3], m[1], m[4], m[2], m[5]);
   if (st.backgroundColor) {
     ctx.fillStyle = st.backgroundColor;
     ctx.fillRect(0, 0, r.width, r.height);
@@ -1813,12 +1884,14 @@ function paintNode2D(node, isRoot = false, path = '0', dt = 1 / 60) {
     ctx.textBaseline = 'middle';
     ctx.fillText(display, st.paddingLeft ?? st.padding ?? 0, r.height / 2);
   }
-  ctx.restore();
 
+  // Children inherit this node's transform and opacity (their rects are in root space)
+  ctx.translate(-r.x, -r.y);
   const children = node.children || [];
   for (let i = 0; i < children.length; i++) {
     paintNode2D(children[i], false, `${path}.${i}`, dt);
   }
+  ctx.restore();
 }
 
 let lastFrameTimestamp = 0;
@@ -1839,7 +1912,9 @@ function renderFrame(frameNumber = 0) {
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, logicalWidth, logicalHeight);
+  beginSpringFrame();
   paintNode2D(currentScene, true, '0', dt);
+  endSpringFrame();
   ctx.restore();
 
   const renderTimeMs = Math.round((performance.now() - t0) * 100) / 100;

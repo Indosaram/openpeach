@@ -232,16 +232,13 @@ describe('Track P2 — Device Presets, Rotation, Safe Area Math & Capture Filena
     const portrait = getOrientedPreset('iphone-16-pro', 'portrait');
     expect(portrait.width).toBe(402);
     expect(portrait.height).toBe(874);
-    expect(portrait.safeArea).toEqual({ top: 59, bottom: 34, left: 0, right: 0 });
+    expect(portrait.safeArea).toEqual({ top: 62, bottom: 34, left: 0, right: 0 });
 
     const landscape = getOrientedPreset('iphone-16-pro', 'landscape');
     expect(landscape.orientation).toBe('landscape');
     expect(landscape.width).toBe(874);
     expect(landscape.height).toBe(402);
-    expect(landscape.safeArea.top).toBe(0);
-    expect(landscape.safeArea.left).toBe(59);
-    expect(landscape.safeArea.right).toBe(59);
-    expect(landscape.safeArea.bottom).toBe(21);
+    expect(landscape.safeArea).toEqual({ top: 0, bottom: 20, left: 62, right: 62 });
 
     const seLandscape = getOrientedPreset('iphone-se', 'landscape');
     expect(seLandscape.width).toBe(667);

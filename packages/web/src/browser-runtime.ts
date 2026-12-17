@@ -18,8 +18,11 @@ import {
   buildAccessibilityTree,
   computeLayout,
   hitTest,
+  mapPointIntoChildren,
+  setTextMeasurer,
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
+import { createSkiaTextMeasurer } from '../../core/src/skia-text-measurer.ts';
 import { SwiftDataHostStore } from '../../core/src/swiftdata-host.ts';
 import {
   buildCaptureFilename,
@@ -190,13 +193,17 @@ function collectHitPath(node: any, x: number, y: number, out: any[] = []): any[]
   if (!node) return out;
   const r = node.presentationRect || node.modelRect;
   if (!r) return out;
-  const inside = x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+  // Undo this node's presentation transform: its rect and its children's rects are laid out
+  // in the untransformed space.
+  const local = mapPointIntoChildren(node, x, y);
+  if (!local) return out;
+  const inside = local.x >= r.x && local.x <= r.x + r.width && local.y >= r.y && local.y <= r.y + r.height;
   if (inside) {
     out.push(node);
   }
   if (Array.isArray(node.children)) {
     for (const ch of node.children) {
-      collectHitPath(ch, x, y, out);
+      collectHitPath(ch, local.x, local.y, out);
     }
   }
   return out;
@@ -277,7 +284,7 @@ export function createBrowserScrollController(
     velocity: 0,
     minScroll: options.minScroll ?? 0,
     maxScroll: Math.max(options.minScroll ?? 0, options.maxScroll ?? 480),
-    viewportSize: options.viewportSize ?? 874,
+    viewportSize: options.viewportSize ?? resolveDevicePreset().height,
     settled: true,
     dragging: false,
   };
@@ -395,6 +402,7 @@ export async function createBrowserLandmarksRuntime(options?: {
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
 }) {
+  await ensureBrowserSkiaTextMeasurer();
   const bootStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
@@ -524,9 +532,11 @@ export async function createBrowserLandmarksRuntime(options?: {
         findNodeByTestID(lowered, 'landmarks-list-card-wrapper') ||
         findNodeByTestID(lowered, 'detail-content-vstack');
       if (scrollTarget) {
-        scrollTarget.presentationTransform = {
-          ...(scrollTarget.presentationTransform || {}),
-          translateY: -scrollY,
+        // computeLayout derives presentationTransform from style, so the offset goes there
+        const targetStyle = scrollTarget.style ?? {};
+        scrollTarget.style = {
+          ...targetStyle,
+          translateY: (typeof targetStyle.translateY === 'number' ? targetStyle.translateY : 0) - scrollY,
         };
       }
     }
@@ -794,6 +804,7 @@ export async function createBrowserStickerSmashRuntime(options?: {
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
 }) {
+  await ensureBrowserSkiaTextMeasurer();
   let activePreset = resolveDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
@@ -1526,6 +1537,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   colorScheme?: ColorScheme;
   dynamicTypeScale?: number;
 }) {
+  await ensureBrowserSkiaTextMeasurer();
   let activePreset = resolveDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
@@ -1909,12 +1921,6 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
             {
               type: 'View',
               testID: 'c1-flatlist-inner',
-              presentationTransform: {
-                translateX: 0,
-                translateY: -scrollY,
-                scale: 1,
-                opacity: 1,
-              },
               style: {
                 flexDirection: 'column',
                 gap: rowGap,
@@ -2875,6 +2881,7 @@ export async function createBrowserC3DemoRuntime(options?: {
   tileProxyBaseUrl?: string;
   onRender?: (result: BrowserRenderResult) => void;
 }) {
+  await ensureBrowserSkiaTextMeasurer();
   let activePreset = resolveDevicePreset(options?.device);
   let width = options?.width ?? activePreset.width;
   let height = options?.height ?? activePreset.height;
@@ -4406,6 +4413,71 @@ function registerBrowserHostModules(): Record<string, unknown> {
 
 registerBrowserHostModules();
 
+const BROWSER_FONT_GROUPS: Array<{ files: string[]; families: string[] }> = [
+  {
+    files: ['fonts/Inter-Variable.ttf', 'fonts/SFNS.ttf'],
+    families: ['SF Pro', 'SF Pro Text', 'SF Pro Display', 'Inter', '-apple-system', 'BlinkMacSystemFont', 'system-ui', 'sans-serif'],
+  },
+  {
+    files: ['fonts/JetBrainsMono-Variable.ttf', 'fonts/SFNSMono.ttf'],
+    families: ['SF Mono', 'SFMono-Regular', 'JetBrains Mono', 'ui-monospace', 'monospace'],
+  },
+];
+
+let browserTextMeasurerReady: Promise<void> | null = null;
+
+/**
+ * Loads CanvasKit + the compositor worker's fonts in the page and installs a Skia text
+ * measurer, so `computeLayout` sizes text with the same paragraphs the compositor paints.
+ * Outside a browser DOM (Bun tests) the currently installed measurer is left untouched.
+ */
+function ensureBrowserSkiaTextMeasurer(): Promise<void> {
+  if (typeof document === 'undefined') return Promise.resolve();
+  browserTextMeasurerReady ??= installBrowserSkiaTextMeasurer().catch((err) => {
+    browserTextMeasurerReady = null;
+    console.warn('[OpenPeach] Skia text measurer unavailable; text layout falls back to estimates:', err);
+  });
+  return browserTextMeasurerReady;
+}
+
+async function installBrowserSkiaTextMeasurer(): Promise<void> {
+  const rawConfig = (window as any).__OPENPEACH_STATIC_CONFIG__;
+  const staticConfig = rawConfig && rawConfig.mode === 'static' ? rawConfig : null;
+  const rawBase = (staticConfig && typeof staticConfig.baseUrl === 'string' && staticConfig.baseUrl.trim()) || '/';
+  const baseHref = new URL(rawBase.endsWith('/') ? rawBase : `${rawBase}/`, location.href).href;
+  const resolveAsset = (relPath: string) => new URL(relPath.replace(/^\.?\/+/, ''), baseHref).href;
+  const assets = staticConfig?.assets ?? {};
+
+  if (typeof (globalThis as any).CanvasKitInit !== 'function') {
+    await loadStaticScript(resolveAsset(assets.canvaskitJsUrl || 'canvaskit/canvaskit.js'));
+  }
+  const ck = await (globalThis as any).CanvasKitInit({
+    locateFile: (file: string) =>
+      file === 'canvaskit.wasm' && assets.canvaskitWasmUrl
+        ? resolveAsset(assets.canvaskitWasmUrl)
+        : resolveAsset(`canvaskit/${file}`),
+  });
+
+  const provider = ck.TypefaceFontProvider.Make();
+  let loadedFont = false;
+  for (const group of BROWSER_FONT_GROUPS) {
+    for (const file of group.files) {
+      const resp = await fetch(resolveAsset(file)).catch(() => null);
+      if (!resp || !resp.ok) continue;
+      const buf = await resp.arrayBuffer();
+      if (buf.byteLength === 0) continue;
+      for (const family of group.families) provider.registerFont(buf, family);
+      loadedFont = true;
+      break;
+    }
+  }
+  if (!loadedFont) {
+    provider.delete();
+    throw new Error('no fonts could be loaded from /fonts/');
+  }
+  setTextMeasurer(createSkiaTextMeasurer(ck, provider));
+}
+
 async function loadStaticScript(url: string): Promise<void> {
   if (typeof document === 'undefined') {
     throw new Error(`Cannot load static bundle "${url}" outside a browser DOM.`);
@@ -4471,6 +4543,7 @@ export interface BrowserReactNativeAppRuntimeOptions {
 export async function createBrowserReactNativeAppRuntime(
   options: BrowserReactNativeAppRuntimeOptions = {}
 ) {
+  await ensureBrowserSkiaTextMeasurer();
   registerBrowserHostModules();
 
   const sanitizedPreviewId = sanitizePreviewId(options.previewId || 'default') || 'default';
@@ -4532,14 +4605,12 @@ export async function createBrowserReactNativeAppRuntime(
           children: [],
         };
 
-    const statusBar = buildDeviceStatusBar(activePreset, {
+    // Status bar, hardware cutout and home indicator / gesture bar for the active device preset.
+    const deviceChrome = buildDeviceChromeOverlay({
+      device: activePreset,
+      width,
+      height,
       style: getStatusBarStyleForColorScheme(theme.colorScheme),
-    });
-    const chromeOverlay = buildDeviceChromeOverlay(activePreset, {
-      colorScheme: theme.colorScheme,
-    });
-    const homeIndicator = buildHomeIndicator(activePreset, {
-      colorScheme: theme.colorScheme,
     });
 
     const viewportRoot: SceneNodeInput = {
@@ -4555,8 +4626,8 @@ export async function createBrowserReactNativeAppRuntime(
         {
           type: 'view',
           testID: 'static-rn-scroll-content',
-          presentationTransform: scrollY !== 0 ? { translateY: -scrollY } : undefined,
           style: {
+            translateY: -scrollY,
             position: 'absolute',
             top: 0,
             left: 0,
@@ -4565,9 +4636,7 @@ export async function createBrowserReactNativeAppRuntime(
           },
           children: [contentNode],
         },
-        statusBar,
-        ...(chromeOverlay ? [chromeOverlay] : []),
-        ...(homeIndicator ? [homeIndicator] : []),
+        ...deviceChrome,
       ],
     };
 
@@ -4622,16 +4691,24 @@ export async function createBrowserReactNativeAppRuntime(
   }
 
   let initialized = false;
-  root = createOpenPeachRoot({
-    onCommit() {
-      if (initialized) {
-        emitCurrentFrame();
-      }
-    },
-  });
+  function mountRoot(): OpenPeachRoot {
+    initialized = false;
+    const next = createOpenPeachRoot({
+      safeArea: activePreset.safeArea,
+      window: { width, height, scale: activePreset.scale },
+      onCommit() {
+        if (initialized) {
+          emitCurrentFrame();
+        }
+      },
+    });
+    next.render(React.createElement(AppComponent, null));
+    initialized = true;
+    return next;
+  }
 
-  root.render(React.createElement(AppComponent, null));
-  initialized = true;
+  ExpoExtendedBridge.applyDeviceToExpoBridges(activePreset);
+  root = mountRoot();
   const initialResult = buildFrame(root.getSceneTree());
 
   function getInteractiveRects(): Record<string, { x: number; y: number; width: number; height: number }> {
@@ -4696,10 +4773,25 @@ export async function createBrowserReactNativeAppRuntime(
       return emitCurrentFrame();
     },
     setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
+      const prevSafeArea = activePreset.safeArea;
       activePreset = resolveDevicePreset(nextDevice);
+      ExpoExtendedBridge.applyDeviceToExpoBridges(activePreset);
       width = activePreset.width;
       height = activePreset.height;
       scrollController.setBounds(480, height);
+      ReactNativeRuntime.setWindowDimensions({ width, height, scale: activePreset.scale });
+      const nextSafeArea = activePreset.safeArea;
+      if (
+        nextSafeArea.top !== prevSafeArea.top ||
+        nextSafeArea.bottom !== prevSafeArea.bottom ||
+        nextSafeArea.left !== prevSafeArea.left ||
+        nextSafeArea.right !== prevSafeArea.right
+      ) {
+        // SafeAreaView insets are bound when the root mounts, so remount the app for the new device.
+        initialized = false;
+        root?.unmount();
+        root = mountRoot();
+      }
       return emitCurrentFrame();
     },
     setTheme(patch: { colorScheme?: ColorScheme; dynamicTypeScale?: number }): BrowserRenderResult {
@@ -4733,6 +4825,65 @@ export interface BrowserStaticSwiftWasmRuntimeOptions {
 }
 
 /**
+ * `openpeach_host` imports for static SwiftWasm exports: every host call is logged to
+ * `MockBridgeBus` (with the current mock state as its result) and returns 0.
+ */
+export function createStaticSwiftWasmHostImports(previewId: string) {
+  return createDefaultOpenPeachHostImports({
+    db_exec: () => {
+      mockBridgeBus.recordCall({
+        module: 'storage',
+        method: 'swiftdata.db_exec',
+        args: [{ previewId }],
+        status: 'ok',
+        result: { ok: true },
+      });
+      return 0;
+    },
+    db_query: () => {
+      mockBridgeBus.recordCall({
+        module: 'storage',
+        method: 'swiftdata.db_query',
+        args: [{ previewId }],
+        status: 'ok',
+        result: { ok: true },
+      });
+      return 0;
+    },
+    sensor_read: () => {
+      mockBridgeBus.recordCall({
+        module: 'sensors',
+        method: 'sensor_read',
+        args: [],
+        status: 'ok',
+        result: mockBridgeBus.getState().sensors,
+      });
+      return 0;
+    },
+    ble_scan: () => {
+      mockBridgeBus.recordCall({
+        module: 'ble',
+        method: 'ble_scan',
+        args: [],
+        status: 'ok',
+        result: mockBridgeBus.getState().blePeripherals,
+      });
+      return 0;
+    },
+    media_pick: () => {
+      mockBridgeBus.recordCall({
+        module: 'image-picker',
+        method: 'media_pick',
+        args: [],
+        status: 'ok',
+        result: mockBridgeBus.getState().imagePickerAssets,
+      });
+      return 0;
+    },
+  });
+}
+
+/**
  * Self-contained browser SwiftWasm runtime for `openpeach build` static exports.
  * Loads the compiled `.wasm` from a `baseUrl`-relative path, wires `SwiftDataHost`
  * (IndexedDB backend scoped by `previewId`) and `MockBridgeBus` into `openpeach_host`,
@@ -4741,6 +4892,7 @@ export interface BrowserStaticSwiftWasmRuntimeOptions {
 export async function createBrowserStaticSwiftWasmRuntime(
   options: BrowserStaticSwiftWasmRuntimeOptions
 ) {
+  await ensureBrowserSkiaTextMeasurer();
   const bootStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
@@ -4776,31 +4928,7 @@ export async function createBrowserStaticSwiftWasmRuntime(
     revalidateEtag: false,
   });
 
-  const hostImports = createDefaultOpenPeachHostImports({
-    db_exec: () => {
-      mockBridgeBus.recordCall('storage', 'swiftdata.db_exec', { previewId: sanitizedPreviewId }, { ok: true });
-      return 0;
-    },
-    db_query: () => {
-      mockBridgeBus.recordCall('storage', 'swiftdata.db_query', { previewId: sanitizedPreviewId }, { ok: true });
-      return 0;
-    },
-    sensor_read: () => {
-      const sensors = mockBridgeBus.getState().sensors;
-      mockBridgeBus.recordCall('sensors', 'sensor_read', {}, sensors);
-      return 0;
-    },
-    ble_scan: () => {
-      const ble = mockBridgeBus.getState().ble;
-      mockBridgeBus.recordCall('ble', 'ble_scan', {}, ble);
-      return 0;
-    },
-    media_pick: () => {
-      const picker = mockBridgeBus.getState().imagePicker;
-      mockBridgeBus.recordCall('image-picker', 'media_pick', {}, picker);
-      return 0;
-    },
-  });
+  const hostImports = createStaticSwiftWasmHostImports(sanitizedPreviewId);
 
   const instStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'

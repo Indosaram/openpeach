@@ -2197,7 +2197,7 @@
       pointerMovedDist = 0;
 
       if (typeof browserRuntime.handlePointerDown === 'function') {
-        const res = browserRuntime.handlePointerDown(x, y, performance.now());
+        const res = browserRuntime.handlePointerDown(x, y, e.timeStamp);
         if (res) presentBrowserResult(res);
         stopGestureTick();
         if (typeof browserRuntime.tickGestures === 'function') {
@@ -2214,7 +2214,7 @@
       }
 
       if (typeof browserRuntime.handleTouchStart === 'function') {
-        browserRuntime.handleTouchStart(y, performance.now());
+        browserRuntime.handleTouchStart(y, e.timeStamp);
       }
     });
 
@@ -2227,14 +2227,14 @@
 
       if (typeof browserRuntime.handlePointerMove === 'function') {
         if (pointerMovedDist > 4) {
-          const res = browserRuntime.handlePointerMove(x, y, performance.now());
+          const res = browserRuntime.handlePointerMove(x, y, e.timeStamp);
           if (res) presentBrowserResult(res);
         }
         return;
       }
 
       if (typeof browserRuntime.handleTouchMove === 'function' && pointerMovedDist > 4) {
-        const res = browserRuntime.handleTouchMove(y, performance.now());
+        const res = browserRuntime.handleTouchMove(y, e.timeStamp);
         if (res) presentBrowserResult(res);
       }
     });
@@ -2243,6 +2243,8 @@
       if (!isPointerDragging) return;
       isPointerDragging = false;
       stopGestureTick();
+      // Event time, not handler time: velocity must reflect when the finger moved.
+      const eventTime = e ? e.timeStamp : performance.now();
 
       if (browserRuntime && typeof browserRuntime.handlePointerUp === 'function') {
         const bounds = canvas.getBoundingClientRect();
@@ -2250,15 +2252,15 @@
         const y = e ? ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H : pointerDownY;
         const res =
           e && e.type === 'pointercancel' && typeof browserRuntime.handlePointerCancel === 'function'
-            ? browserRuntime.handlePointerCancel(performance.now())
-            : browserRuntime.handlePointerUp(x, y, performance.now());
+            ? browserRuntime.handlePointerCancel(eventTime)
+            : browserRuntime.handlePointerUp(x, y, eventTime);
         if (res) presentBrowserResult(res);
         startScrollMomentumLoop();
         return;
       }
 
       if (pointerMovedDist > 4 && browserRuntime && typeof browserRuntime.handleTouchEnd === 'function') {
-        const res = browserRuntime.handleTouchEnd(performance.now());
+        const res = browserRuntime.handleTouchEnd(eventTime);
         if (res) presentBrowserResult(res);
         startScrollMomentumLoop();
       }
