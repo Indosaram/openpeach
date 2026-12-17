@@ -1,18 +1,31 @@
 import Foundation
 import OpenPeachCommit
+import OpenPeachFoundation
 import XCTest
 @testable import CoreGraphics
 @testable import QuartzCore
 
-// Thread-safe capture buffer for host `op_commit` and `op_clock_now` imports in tests.
+// Thread-safe capture buffer for host `op_commit`, `op_clock_now`, `op_frame_clock`,
+// and `op_presentation_value` imports in tests.
 private final class HostCommitCapture: @unchecked Sendable {
     static let shared = HostCommitCapture()
     var commits: [[UInt8]] = []
     var clockNow: Double = 0
+    var frameClockEnabled: Bool = false
+    var frameClock = op_frame_clock_t()
+    var presentationValues: [UInt64: [UInt8]] = [:]
 
     func reset(clock: Double = 0) {
         commits.removeAll()
         clockNow = clock
+        frameClockEnabled = false
+        frameClock = op_frame_clock_t()
+        presentationValues.removeAll()
+    }
+
+    func setPresentationValue(layerId: UInt32, fieldId: UInt32, bytes: [UInt8]) {
+        let key = (UInt64(layerId) << 32) | UInt64(fieldId)
+        presentationValues[key] = bytes
     }
 }
 
@@ -29,21 +42,52 @@ private func testHostClockNow() -> Double {
     HostCommitCapture.shared.clockNow
 }
 
+private func testHostFrameClock(_ out: UnsafeMutablePointer<op_frame_clock_t>?) -> Int32 {
+    guard HostCommitCapture.shared.frameClockEnabled, let out else {
+        return Int32(OP_STATUS_UNAVAILABLE)
+    }
+    out.pointee = HostCommitCapture.shared.frameClock
+    return Int32(OP_STATUS_OK)
+}
+
+private func testHostPresentationValue(
+    _ layerId: UInt32,
+    _ fieldId: UInt32,
+    _ out: UnsafeMutablePointer<UInt8>?,
+    _ capacity: UInt32
+) -> Int32 {
+    let key = (UInt64(layerId) << 32) | UInt64(fieldId)
+    guard let bytes = HostCommitCapture.shared.presentationValues[key] else {
+        return Int32(OP_STATUS_NOT_FOUND)
+    }
+    guard let out, Int(capacity) >= bytes.count else {
+        return Int32(OP_STATUS_BUFFER_TOO_SMALL)
+    }
+    for i in 0..<bytes.count {
+        out[i] = bytes[i]
+    }
+    return Int32(bytes.count)
+}
+
 final class QuartzCoreTests: XCTestCase {
     private var hostTable = op_host_imports_t()
 
     override func setUp() {
         super.setUp()
         CATransaction._resetForTesting()
+        CADisplayLink._resetForTesting()
         HostCommitCapture.shared.reset(clock: 0)
         hostTable = op_host_imports_t()
         hostTable.commit = testHostCommit
         hostTable.clock_now = testHostClockNow
+        hostTable.frame_clock = testHostFrameClock
+        hostTable.presentation_value = testHostPresentationValue
         withUnsafePointer(to: &hostTable) { op_host_set_imports($0) }
     }
 
     override func tearDown() {
         op_host_set_imports(nil)
+        CADisplayLink._resetForTesting()
         CATransaction._resetForTesting()
         super.tearDown()
     }
@@ -447,5 +491,402 @@ final class QuartzCoreTests: XCTestCase {
         // Header magic 'OPCM' and op_count == 3 (CREATE, SET_LAYER, SET_CONTENT)
         XCTAssertEqual(Array(bytes[0..<4]), [0x4F, 0x50, 0x43, 0x4D])
         XCTAssertEqual(bytes[16], 3)
+    }
+
+    // MARK: - CADisplayLink (120Hz Host Clock, Pause, Invalidate, FrameRateRange)
+
+    func testCADisplayLink120HzHostClockAndRunLoop() {
+        let dt = 1.0 / 120.0
+        var receivedTimestamps: [CFTimeInterval] = []
+        var receivedTargets: [CFTimeInterval] = []
+        var receivedDurations: [CFTimeInterval] = []
+
+        let link = CADisplayLink { dl in
+            receivedTimestamps.append(dl.timestamp)
+            receivedTargets.append(dl.targetTimestamp)
+            receivedDurations.append(dl.duration)
+        }
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        XCTAssertEqual(link.preferredFrameRateRange.minimum, 80)
+        XCTAssertEqual(link.preferredFrameRateRange.maximum, 120)
+        XCTAssertEqual(link.preferredFrameRateRange.preferred, 120)
+        XCTAssertEqual(CAFrameRateRange.default, CAFrameRateRange(minimum: 0, maximum: 0, preferred: nil))
+
+        link.add(to: RunLoop.main, forMode: .common)
+        XCTAssertTrue(CADisplayLink._hasActiveLinks)
+
+        HostCommitCapture.shared.frameClockEnabled = true
+        for frame in 0..<5 {
+            let t = Double(frame) * dt
+            HostCommitCapture.shared.clockNow = t
+            HostCommitCapture.shared.frameClock = op_frame_clock_t(
+                timestamp: t,
+                target_timestamp: t + dt,
+                duration: dt,
+                frame_index: UInt32(frame),
+                reserved: 0
+            )
+            CADisplayLink._tick()
+        }
+
+        XCTAssertEqual(receivedTimestamps.count, 5)
+        for i in 0..<5 {
+            let expectedT = Double(i) * dt
+            XCTAssertEqual(receivedTimestamps[i], expectedT, accuracy: 1e-9)
+            XCTAssertEqual(receivedDurations[i], dt, accuracy: 1e-9)
+            XCTAssertEqual(receivedTargets[i], receivedTimestamps[i] + receivedDurations[i], accuracy: 1e-9)
+        }
+
+        // Verify OpenPeachRunLoop.main.runTurn drives the registered display link as well.
+        let runLoopTime = 5.0 * dt
+        HostCommitCapture.shared.clockNow = runLoopTime
+        HostCommitCapture.shared.frameClock = op_frame_clock_t(
+            timestamp: runLoopTime,
+            target_timestamp: runLoopTime + dt,
+            duration: dt,
+            frame_index: 5,
+            reserved: 0
+        )
+        _ = OpenPeachRunLoop.main.runTurn(now: runLoopTime)
+        XCTAssertEqual(receivedTimestamps.count, 6)
+        XCTAssertEqual(receivedTimestamps[5], runLoopTime, accuracy: 1e-9)
+
+        link.invalidate()
+        XCTAssertFalse(CADisplayLink._hasActiveLinks)
+    }
+
+    func testCADisplayLinkPreferredFramesPerSecondThrottling() {
+        let dt = 1.0 / 120.0
+        var count = 0
+        let link = CADisplayLink { _ in
+            count += 1
+        }
+        link.preferredFramesPerSecond = 60
+        link.add(to: RunLoop.main, forMode: .default)
+
+        for frame in 0..<10 {
+            CADisplayLink._tick(timestamp: Double(frame) * dt, duration: dt)
+        }
+        // At 60fps on a 120Hz clock, 10 ticks fire on frames 0, 2, 4, 6, 8 -> 5 callbacks.
+        XCTAssertEqual(count, 5)
+        link.invalidate()
+    }
+
+    func testCADisplayLinkPauseAndInvalidateStopsImmediately() {
+        let dt = 1.0 / 120.0
+        var fireCount = 0
+        var selfInvalidatingCount = 0
+
+        let link = CADisplayLink { _ in
+            fireCount += 1
+        }
+        link.add(to: RunLoop.main, forMode: .default)
+
+        CADisplayLink._tick(timestamp: 0.0, duration: dt)
+        XCTAssertEqual(fireCount, 1)
+
+        // Pause suppresses callbacks.
+        link.isPaused = true
+        XCTAssertFalse(CADisplayLink._hasActiveLinks)
+        CADisplayLink._tick(timestamp: dt, duration: dt)
+        CADisplayLink._tick(timestamp: 2 * dt, duration: dt)
+        XCTAssertEqual(fireCount, 1)
+
+        // Resume restores callbacks.
+        link.isPaused = false
+        XCTAssertTrue(CADisplayLink._hasActiveLinks)
+        CADisplayLink._tick(timestamp: 3 * dt, duration: dt)
+        XCTAssertEqual(fireCount, 2)
+
+        // Invalidate stops callbacks immediately and permanently.
+        link.invalidate()
+        XCTAssertTrue(link.isInvalidated)
+        CADisplayLink._tick(timestamp: 4 * dt, duration: dt)
+        XCTAssertEqual(fireCount, 2)
+
+        // Re-adding an invalidated link must remain a no-op.
+        link.add(to: RunLoop.main, forMode: .default)
+        CADisplayLink._tick(timestamp: 5 * dt, duration: dt)
+        XCTAssertEqual(fireCount, 2)
+
+        // Self-invalidating from inside the callback stops immediately on subsequent frames.
+        let selfStop = CADisplayLink { dl in
+            selfInvalidatingCount += 1
+            dl.invalidate()
+        }
+        selfStop.add(to: RunLoop.main, forMode: .default)
+        CADisplayLink._tick(timestamp: 6 * dt, duration: dt)
+        CADisplayLink._tick(timestamp: 7 * dt, duration: dt)
+        XCTAssertEqual(selfInvalidatingCount, 1)
+        XCTAssertTrue(selfStop.isInvalidated)
+    }
+
+    // MARK: - CALayer.presentation() Interpolation (Basic, Spring, Keyframe, Host-Backed)
+
+    func testPresentationBasicAnimationMidFlight() {
+        HostCommitCapture.shared.clockNow = 0.0
+        let layer = CALayer()
+        layer.bounds = CGRect(x: 0, y: 0, width: 40, height: 40)
+        layer.position = CGPoint(x: 100, y: 200)
+        layer.opacity = 0.2
+        layer.cornerRadius = 20
+        layer.borderWidth = 4
+        layer.shadowOpacity = 0.8
+        layer.shadowRadius = 10
+        layer.backgroundColor = CGColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
+
+        let posAnim = CABasicAnimation(keyPath: "position")
+        posAnim.fromValue = CGPoint(x: 0, y: 0)
+        posAnim.toValue = CGPoint(x: 100, y: 200)
+        posAnim.duration = 1.0
+        posAnim.timingFunction = CAMediaTimingFunction(name: .linear)
+        layer.add(posAnim, forKey: "position")
+
+        let opacityAnim = CABasicAnimation(keyPath: "opacity")
+        opacityAnim.fromValue = 1.0
+        opacityAnim.toValue = 0.2
+        opacityAnim.duration = 1.0
+        opacityAnim.timingFunction = CAMediaTimingFunction(name: .linear)
+        layer.add(opacityAnim, forKey: "opacity")
+
+        let radiusAnim = CABasicAnimation(keyPath: "cornerRadius")
+        radiusAnim.fromValue = 0.0
+        radiusAnim.toValue = 20.0
+        radiusAnim.duration = 1.0
+        radiusAnim.timingFunction = CAMediaTimingFunction(name: .linear)
+        layer.add(radiusAnim, forKey: "cornerRadius")
+
+        let colorAnim = CABasicAnimation(keyPath: "backgroundColor")
+        colorAnim.fromValue = CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+        colorAnim.toValue = CGColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
+        colorAnim.duration = 1.0
+        colorAnim.timingFunction = CAMediaTimingFunction(name: .linear)
+        layer.add(colorAnim, forKey: "backgroundColor")
+
+        CATransaction.flush()
+        XCTAssertFalse(CATransaction.hasPendingCommit)
+
+        // Sample at t = 0.5 (exact midpoint).
+        HostCommitCapture.shared.clockNow = 0.5
+        guard let pres = layer.presentation() else {
+            return XCTFail("presentation() must return a layer")
+        }
+        XCTAssertTrue(pres !== layer)
+        XCTAssertTrue(pres.model() === layer)
+        XCTAssertFalse(CATransaction.hasPendingCommit, "presentation() must not dirty or register commit ops")
+
+        XCTAssertEqual(Double(pres.position.x), 50.0, accuracy: 1e-6)
+        XCTAssertEqual(Double(pres.position.y), 100.0, accuracy: 1e-6)
+        XCTAssertEqual(Double(pres.opacity), 0.6, accuracy: 1e-6)
+        XCTAssertEqual(Double(pres.cornerRadius), 10.0, accuracy: 1e-6)
+        let bg = pres.backgroundColor?.extendedSRGBComponents ?? []
+        XCTAssertEqual(bg.count, 4)
+        XCTAssertEqual(bg[0], 0.5, accuracy: 1e-6)
+        XCTAssertEqual(bg[1], 0.5, accuracy: 1e-6)
+        XCTAssertEqual(bg[2], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(bg[3], 1.0, accuracy: 1e-6)
+
+        // Model layer remains at target values.
+        XCTAssertEqual(layer.position, CGPoint(x: 100, y: 200))
+        XCTAssertEqual(layer.opacity, 0.2)
+    }
+
+    func testPresentationSpringAnimationMidFlight() {
+        HostCommitCapture.shared.clockNow = 0.0
+        let layer = CALayer()
+        layer.position = CGPoint(x: 100, y: 0)
+
+        let spring = CASpringAnimation(keyPath: "position")
+        spring.mass = 1.0
+        spring.stiffness = 100.0
+        spring.damping = 10.0
+        spring.initialVelocity = 0.0
+        spring.fromValue = CGPoint(x: 0, y: 0)
+        spring.toValue = CGPoint(x: 100, y: 0)
+        spring.duration = 1.5
+        layer.add(spring, forKey: "position")
+        CATransaction.flush()
+
+        // Evaluate at t = 0.5 and compare against exact WebKit SpringSolver closed-form value.
+        HostCommitCapture.shared.clockNow = 0.5
+        guard let pres = layer.presentation() else {
+            return XCTFail("presentation() must return a layer")
+        }
+        let w0 = (100.0 / 1.0).squareRoot() // 10.0
+        let zeta = 10.0 / (2.0 * (100.0 * 1.0).squareRoot()) // 0.5
+        let wd = w0 * (1.0 - zeta * zeta).squareRoot()
+        let b = (zeta * w0) / wd
+        let expectedProgress = 1.0 - exp(-0.5 * zeta * w0) * (cos(wd * 0.5) + b * sin(wd * 0.5))
+
+        XCTAssertEqual(Double(pres.position.x), 100.0 * expectedProgress, accuracy: 1e-6)
+        XCTAssertEqual(Double(pres.position.y), 0.0, accuracy: 1e-6)
+    }
+
+    func testPresentationKeyframeAnimationMidFlight() {
+        HostCommitCapture.shared.clockNow = 0.0
+        let layer = CALayer()
+        layer.position = CGPoint(x: 100, y: 100)
+
+        let kf = CAKeyframeAnimation(keyPath: "position")
+        kf.values = [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: 100, y: 0),
+            CGPoint(x: 100, y: 100),
+        ]
+        kf.keyTimes = [0.0, 0.5, 1.0]
+        kf.duration = 1.0
+        kf.timingFunction = CAMediaTimingFunction(name: .linear)
+        layer.add(kf, forKey: "path")
+        CATransaction.flush()
+
+        HostCommitCapture.shared.clockNow = 0.25
+        let p25 = layer.presentation()!.position
+        XCTAssertEqual(Double(p25.x), 50.0, accuracy: 1e-6)
+        XCTAssertEqual(Double(p25.y), 0.0, accuracy: 1e-6)
+
+        HostCommitCapture.shared.clockNow = 0.5
+        let p50 = layer.presentation()!.position
+        XCTAssertEqual(Double(p50.x), 100.0, accuracy: 1e-6)
+        XCTAssertEqual(Double(p50.y), 0.0, accuracy: 1e-6)
+
+        HostCommitCapture.shared.clockNow = 0.75
+        let p75 = layer.presentation()!.position
+        XCTAssertEqual(Double(p75.x), 100.0, accuracy: 1e-6)
+        XCTAssertEqual(Double(p75.y), 50.0, accuracy: 1e-6)
+    }
+
+    func testPresentationQueriesHostOpPresentationValue() {
+        let layer = CALayer()
+        layer.position = CGPoint(x: 200, y: 300)
+        layer.opacity = 1.0
+        CATransaction.flush()
+
+        func encodeF64(_ v: Double) -> [UInt8] {
+            var bits = v.bitPattern.littleEndian
+            return withUnsafeBytes(of: &bits) { Array($0) }
+        }
+
+        // Host compositor reports presentation position (77.5, 88.25) and opacity 0.42.
+        HostCommitCapture.shared.setPresentationValue(
+            layerId: layer.openPeachLayerId,
+            fieldId: UInt32(OP_FIELD_POSITION),
+            bytes: encodeF64(77.5) + encodeF64(88.25)
+        )
+        HostCommitCapture.shared.setPresentationValue(
+            layerId: layer.openPeachLayerId,
+            fieldId: UInt32(OP_FIELD_OPACITY),
+            bytes: encodeF64(0.42)
+        )
+
+        let pres = layer.presentation()!
+        XCTAssertEqual(Double(pres.position.x), 77.5, accuracy: 1e-9)
+        XCTAssertEqual(Double(pres.position.y), 88.25, accuracy: 1e-9)
+        XCTAssertEqual(Double(pres.opacity), 0.42, accuracy: 1e-6)
+    }
+
+    // MARK: - Mid-Flight Animation Interruption & Zero-Jump Retargeting
+
+    func testMidFlightPositionAnimationInterruptZeroJump() {
+        HostCommitCapture.shared.clockNow = 0.0
+        let layer = CALayer()
+        layer.position = CGPoint(x: 0, y: 0)
+        CATransaction.flush()
+
+        // Start animation: (0, 0) -> (100, 0) over 1.0s linear.
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(1.0)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .linear))
+        layer.position = CGPoint(x: 100, y: 0)
+        CATransaction.commit()
+
+        // Advance to t = 0.4: presentation should be at x = 40.
+        HostCommitCapture.shared.clockNow = 0.4
+        let beforeInterrupt = layer.presentation()!.position
+        XCTAssertEqual(Double(beforeInterrupt.x), 40.0, accuracy: 1e-6)
+        XCTAssertEqual(Double(beforeInterrupt.y), 0.0, accuracy: 1e-6)
+
+        // Interrupt mid-flight at t = 0.4 with new target (200, 0) over 1.0s linear.
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(1.0)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .linear))
+        layer.position = CGPoint(x: 200, y: 0)
+        CATransaction.commit()
+
+        // Immediately at t = 0.4: presentation must be exactly 40.0 (ZERO JUMP).
+        let rightAfterInterrupt = layer.presentation()!.position
+        XCTAssertEqual(Double(rightAfterInterrupt.x), Double(beforeInterrupt.x), accuracy: 1e-9)
+        XCTAssertEqual(Double(rightAfterInterrupt.y), Double(beforeInterrupt.y), accuracy: 1e-9)
+
+        // Halfway through the retargeted animation (t = 0.9): midpoint of 40 -> 200 is 120.
+        HostCommitCapture.shared.clockNow = 0.9
+        let midRetarget = layer.presentation()!.position
+        XCTAssertEqual(Double(midRetarget.x), 120.0, accuracy: 1e-6)
+
+        // End of retargeted animation (t = 1.4): reaches 200.
+        HostCommitCapture.shared.clockNow = 1.4
+        let endRetarget = layer.presentation()!.position
+        XCTAssertEqual(Double(endRetarget.x), 200.0, accuracy: 1e-6)
+    }
+
+    // MARK: - Implicit CALayer.action(forKey:) & CATransaction.disableActions
+
+    func testImplicitActionGenerationAndDisableActions() {
+        HostCommitCapture.shared.clockNow = 1.0
+        let layer = CALayer()
+        layer.position = CGPoint(x: 10, y: 20)
+        layer.opacity = 1.0
+
+        // defaultAction(forKey:) returns CABasicAnimation for animatable keys and nil for non-animatable.
+        XCTAssertTrue(CALayer.defaultAction(forKey: "position") is CABasicAnimation)
+        XCTAssertTrue(CALayer.defaultAction(forKey: "opacity") is CABasicAnimation)
+        XCTAssertNil(CALayer.defaultAction(forKey: "hidden"))
+        XCTAssertNil(CALayer.defaultAction(forKey: "masksToBounds"))
+
+        // Root layers do not produce implicit actions.
+        let root = CALayer(openPeachKind: UInt32(OP_KIND_ROOT))
+        XCTAssertNil(root.action(forKey: "position"))
+
+        // Active CATransaction with actions enabled generates implicit CABasicAnimation.
+        let easeOut = CAMediaTimingFunction(name: .easeOut)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.6)
+        CATransaction.setAnimationTimingFunction(easeOut)
+
+        let queriedAction = layer.action(forKey: "position") as? CABasicAnimation
+        XCTAssertNotNil(queriedAction)
+        XCTAssertEqual(queriedAction?.duration ?? 0, 0.6, accuracy: 1e-9)
+        XCTAssertEqual(queriedAction?.timingFunction, easeOut)
+
+        layer.position = CGPoint(x: 90, y: 120)
+        let attached = layer.animation(forKey: "position") as? CABasicAnimation
+        XCTAssertNotNil(attached)
+        XCTAssertEqual(attached?.keyPath, "position")
+        XCTAssertEqual(attached?.fromValue as? CGPoint, CGPoint(x: 10, y: 20))
+        XCTAssertEqual(attached?.toValue as? CGPoint, CGPoint(x: 90, y: 120))
+        XCTAssertEqual(attached?.duration ?? 0, 0.6, accuracy: 1e-9)
+        XCTAssertEqual(attached?.timingFunction, easeOut)
+        CATransaction.commit()
+
+        // Active CATransaction with disableActions = true suppresses action(forKey:) and implicit animations.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        XCTAssertNil(layer.action(forKey: "opacity"))
+        layer.opacity = 0.25
+        XCTAssertNil(layer.animation(forKey: "opacity"))
+        CATransaction.commit()
+
+        // Delegate returning NSNull suppresses implicit animations.
+        final class SuppressingDelegate: CALayerDelegate {
+            func action(for layer: CALayer, forKey event: String) -> (any CAAction)? {
+                NSNull()
+            }
+        }
+        let delegate = SuppressingDelegate()
+        layer.delegate = delegate
+        CATransaction.begin()
+        XCTAssertNil(layer.action(forKey: "cornerRadius"))
+        layer.cornerRadius = 12
+        XCTAssertNil(layer.animation(forKey: "cornerRadius"))
+        CATransaction.commit()
     }
 }

@@ -83,7 +83,7 @@ final class OPTransactionCoordinator: @unchecked Sendable {
     }
 
     private enum PendingAnimOp {
-        case add(layerId: UInt32, key: String, animation: CAAnimation, defaultDuration: CFTimeInterval, defaultTimingFunction: CAMediaTimingFunction?)
+        case add(layer: CALayer, layerId: UInt32, key: String, animation: CAAnimation, defaultDuration: CFTimeInterval, defaultTimingFunction: CAMediaTimingFunction?)
         case remove(layerId: UInt32, key: String)
     }
 
@@ -99,6 +99,7 @@ final class OPTransactionCoordinator: @unchecked Sendable {
     private var pendingCompletions: [() -> Void] = []
 
     private var createdLayers: [(id: UInt32, kind: UInt32)] = []
+    private var pendingInitialLayers: [CALayer] = []
     private var dirtyLayers: [CALayer] = []
     private var dirtyLayerIds: Set<UInt32> = []
     private var treeOps: [PendingTreeOp] = []
@@ -206,6 +207,10 @@ final class OPTransactionCoordinator: @unchecked Sendable {
         }
     }
 
+    var hasActiveTransaction: Bool {
+        withLock { !stack.isEmpty }
+    }
+
     var hasPendingCommit: Bool {
         withLock {
             !createdLayers.isEmpty
@@ -220,12 +225,18 @@ final class OPTransactionCoordinator: @unchecked Sendable {
         withLock { sequence }
     }
 
-    func registerNewLayer(kind: UInt32) -> (id: UInt32, generation: UInt64) {
+    func registerNewLayer(kind: UInt32) -> (id: UInt32, generation: UInt64, inActiveTransaction: Bool) {
         withLock {
             let id = nextLayerId
             nextLayerId &+= 1
             createdLayers.append((id: id, kind: kind))
-            return (id, generation)
+            return (id, generation, !stack.isEmpty)
+        }
+    }
+
+    func registerInitialTransactionLayer(_ layer: CALayer) {
+        withLock {
+            pendingInitialLayers.append(layer)
         }
     }
 
@@ -250,11 +261,12 @@ final class OPTransactionCoordinator: @unchecked Sendable {
         }
     }
 
-    func recordAddAnimation(layerId: UInt32, key: String, animation: CAAnimation) {
+    func recordAddAnimation(layer: CALayer, key: String, animation: CAAnimation) {
         withLock {
             let frame = currentFrame
             animOps.append(.add(
-                layerId: layerId,
+                layer: layer,
+                layerId: layer.openPeachLayerId,
                 key: key,
                 animation: animation,
                 defaultDuration: frame.animationDuration,
@@ -279,6 +291,7 @@ final class OPTransactionCoordinator: @unchecked Sendable {
     func flush() {
         let snapshot: (
             created: [(id: UInt32, kind: UInt32)],
+            initialLayers: [CALayer],
             dirty: [CALayer],
             tree: [PendingTreeOp],
             anims: [PendingAnimOp],
@@ -287,6 +300,7 @@ final class OPTransactionCoordinator: @unchecked Sendable {
         ) = withLock {
             let result = (
                 created: createdLayers,
+                initialLayers: pendingInitialLayers,
                 dirty: dirtyLayers,
                 tree: treeOps,
                 anims: animOps,
@@ -294,6 +308,7 @@ final class OPTransactionCoordinator: @unchecked Sendable {
                 completions: pendingCompletions
             )
             createdLayers.removeAll(keepingCapacity: true)
+            pendingInitialLayers.removeAll(keepingCapacity: true)
             dirtyLayers.removeAll(keepingCapacity: true)
             dirtyLayerIds.removeAll(keepingCapacity: true)
             treeOps.removeAll(keepingCapacity: true)
@@ -301,6 +316,10 @@ final class OPTransactionCoordinator: @unchecked Sendable {
             destroyedLayerIds.removeAll(keepingCapacity: true)
             pendingCompletions.removeAll(keepingCapacity: true)
             return result
+        }
+
+        for layer in snapshot.initialLayers {
+            layer.markInitialTransactionFlushed()
         }
 
         // Run displayIfNeeded() on dirty layers before encoding fields/contents.
@@ -334,10 +353,15 @@ final class OPTransactionCoordinator: @unchecked Sendable {
             }
         }
 
+        let destroyedSet = Set(snapshot.destroyed)
         let commitTime = op_clock_now()
         for op in snapshot.anims {
             switch op {
-            case let .add(layerId, key, animation, defaultDuration, defaultTimingFunction):
+            case let .add(layer, layerId, key, animation, defaultDuration, defaultTimingFunction):
+                if destroyedSet.contains(layerId) {
+                    continue
+                }
+                layer.markAnimationCommitted(key: key, commitTime: commitTime)
                 if let commitAnim = OPAnimationEncoder.makeCommitAnimation(
                     layerId: layerId,
                     key: key,
@@ -374,20 +398,22 @@ final class OPTransactionCoordinator: @unchecked Sendable {
     }
 
     func resetForTesting() {
-        let released: [CALayer] = withLock {
+        let released: ([CALayer], [CALayer]) = withLock {
             generation &+= 1
             nextLayerId = 1
             sequence = 0
             stack.removeAll()
             pendingCompletions.removeAll()
             createdLayers.removeAll()
+            let oldInitial = pendingInitialLayers
+            pendingInitialLayers.removeAll()
             let old = dirtyLayers
             dirtyLayers.removeAll()
             dirtyLayerIds.removeAll()
             treeOps.removeAll()
             animOps.removeAll()
             destroyedLayerIds.removeAll()
-            return old
+            return (old, oldInitial)
         }
         _ = released
     }

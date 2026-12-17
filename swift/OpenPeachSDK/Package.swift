@@ -71,7 +71,7 @@ let package = Package(
         // swift-foundation; the module cannot itself be named `Foundation` without shadowing it.
         .target(name: "OpenPeachFoundation", path: "Sources/Foundation"),
         .target(name: "CoreGraphics"),
-        .target(name: "QuartzCore", dependencies: ["CoreGraphics", "OpenPeachCommit"]),
+        .target(name: "QuartzCore", dependencies: ["OpenPeachFoundation", "CoreGraphics", "OpenPeachCommit"]),
         .target(name: "CoreText", dependencies: ["CoreGraphics", "OpenPeachCommit"]),
         .target(
             name: "UIKit",
