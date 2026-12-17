@@ -7,6 +7,8 @@ import {
   buildSwiftWasmProjectAsync,
   computeOpenPeachSdkHash,
   computeProjectSwiftWasmContentHash,
+  computeStagedSwiftRelativePaths,
+  discoverLocalSwiftPackageTargets,
   OPENPEACH_SDK_PRODUCTS,
   prepareEphemeralSwiftWasmPackage,
   SwiftWasmBuildError,
@@ -343,4 +345,282 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     expect(fwHash.contentHash).not.toBe(legacyHash.contentHash);
     expect(instantiateSwiftWasmApp).toBe(instantiateSwiftWasmLandmarks);
   });
+
+  test(
+    'preserves relative subdirectories and deterministically disambiguates colliding Swift basenames so SwiftPM compiles cleanly',
+    async () => {
+      const dupDir = makeTempDir('openpeach-dup-filenames-');
+      fs.mkdirSync(path.join(dupDir, 'FeatureA'), { recursive: true });
+      fs.mkdirSync(path.join(dupDir, 'FeatureB'), { recursive: true });
+      fs.mkdirSync(path.join(dupDir, 'Views'), { recursive: true });
+
+      fs.writeFileSync(
+        path.join(dupDir, 'DupDemoApp.swift'),
+        `import SwiftUI
+
+@main
+struct DupDemoApp: App {
+    var body: some Scene {
+        WindowGroup {
+            HomeView()
+        }
+    }
+}
+`
+      );
+      fs.writeFileSync(
+        path.join(dupDir, 'Views/HomeView.swift'),
+        `import SwiftUI
+
+struct HomeView: View {
+    var body: some View {
+        VStack {
+            Text(FeatureAImages.title)
+            Text(FeatureBImages.title)
+        }
+    }
+}
+`
+      );
+      fs.writeFileSync(
+        path.join(dupDir, 'FeatureA/Images.swift'),
+        `enum FeatureAImages {
+    static let title = "From FeatureA Images"
+}
+`
+      );
+      fs.writeFileSync(
+        path.join(dupDir, 'FeatureB/Images.swift'),
+        `enum FeatureBImages {
+    static let title = "From FeatureB Images"
+}
+`
+      );
+
+      // Verify deterministic disambiguation preserves subdirectories and keeps non-colliding paths untouched
+      const staged = computeStagedSwiftRelativePaths(dupDir, [
+        path.join(dupDir, 'Views/HomeView.swift'),
+        path.join(dupDir, 'FeatureA/Images.swift'),
+        path.join(dupDir, 'FeatureB/Images.swift'),
+      ]);
+      const byRel = new Map(staged.map((s) => [s.relPosix, s.stagedRelPosix]));
+      expect(byRel.get('Views/HomeView.swift')).toBe('Views/HomeView.swift');
+      expect(byRel.get('FeatureA/Images.swift')).toMatch(/^FeatureA\/Images__FeatureA_[a-f0-9]{8}\.swift$/);
+      expect(byRel.get('FeatureB/Images.swift')).toMatch(/^FeatureB\/Images__FeatureB_[a-f0-9]{8}\.swift$/);
+      expect(path.posix.basename(byRel.get('FeatureA/Images.swift')!)).not.toBe(
+        path.posix.basename(byRel.get('FeatureB/Images.swift')!)
+      );
+
+      // End-to-end compile & render verifies swiftc no longer fails with `filename "Images.swift" used twice`
+      const result = buildSwiftWasmProject(dupDir, { sharedCacheDir });
+      tempCacheDirs.push(result.cacheDir);
+
+      expect(fs.existsSync(result.wasmPath)).toBe(true);
+      const wasmBytes = new Uint8Array(fs.readFileSync(result.wasmPath));
+      const handle = await instantiateSwiftWasmLandmarks({ wasmBytes });
+      const scene = handle.render();
+      const texts = collectTexts(scene.root);
+      expect(texts).toContain('From FeatureA Images');
+      expect(texts).toContain('From FeatureB Images');
+    },
+    COMPILE_TIMEOUT_MS
+  );
+
+  test(
+    'discovers nested local SwiftPM library targets (excluding plugins, macros, and tests) and compiles app importing them',
+    async () => {
+      const localPkgRoot = makeTempDir('openpeach-local-spm-');
+      fs.mkdirSync(path.join(localPkgRoot, 'App'), { recursive: true });
+      fs.mkdirSync(path.join(localPkgRoot, 'CoreKit/Sources'), { recursive: true });
+      fs.mkdirSync(path.join(localPkgRoot, 'CoreKit/Tests/CoreKitTests'), { recursive: true });
+      fs.mkdirSync(path.join(localPkgRoot, 'CoreKit/Plugins/GenPlugin'), { recursive: true });
+      fs.mkdirSync(path.join(localPkgRoot, 'CoreKit/Sources/CoreMacros'), { recursive: true });
+      fs.mkdirSync(path.join(localPkgRoot, 'CoreKit/Sources/CoreMacroSupport'), { recursive: true });
+      fs.mkdirSync(path.join(localPkgRoot, 'FeatureKit'), { recursive: true });
+
+      // Local package 1: CoreKit with library target + excluded test/plugin/macro/helper targets
+      fs.writeFileSync(
+        path.join(localPkgRoot, 'CoreKit/Package.swift'),
+        `// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "CoreKit",
+    platforms: [.iOS(.v17)],
+    products: [
+        .library(name: "CoreKit", targets: ["CoreKit"]),
+        .plugin(name: "GenPlugin", targets: ["GenPlugin"]),
+    ],
+    targets: [
+        .target(
+            name: "CoreKit",
+            dependencies: [],
+            path: "Sources",
+            exclude: ["CoreMacros", "CoreMacroSupport"],
+            plugins: [.plugin(name: "GenPlugin")]
+        ),
+        .target(
+            name: "CoreMacroSupport",
+            path: "Sources/CoreMacroSupport"
+        ),
+        .macro(
+            name: "CoreMacros",
+            dependencies: ["CoreMacroSupport"],
+            path: "Sources/CoreMacros"
+        ),
+        .plugin(
+            name: "GenPlugin",
+            capability: .buildTool(),
+            path: "Plugins/GenPlugin"
+        ),
+        .testTarget(
+            name: "CoreKitTests",
+            dependencies: ["CoreKit"],
+            path: "Tests/CoreKitTests"
+        ),
+    ]
+)
+`
+      );
+      fs.writeFileSync(
+        path.join(localPkgRoot, 'CoreKit/Sources/CoreGreeting.swift'),
+        `public enum CoreGreeting {
+    public static let message = "Hello from CoreKit"
+}
+`
+      );
+      fs.writeFileSync(
+        path.join(localPkgRoot, 'CoreKit/Sources/CoreMacroSupport/MacroHelper.swift'),
+        `import SwiftSyntax // must never be compiled in wasm32\n`
+      );
+      fs.writeFileSync(
+        path.join(localPkgRoot, 'CoreKit/Sources/CoreMacros/MacroPlugin.swift'),
+        `import SwiftCompilerPlugin // must never be compiled in wasm32\n`
+      );
+      fs.writeFileSync(
+        path.join(localPkgRoot, 'CoreKit/Plugins/GenPlugin/Plugin.swift'),
+        `import PackagePlugin // must never be compiled in wasm32\n`
+      );
+      fs.writeFileSync(
+        path.join(localPkgRoot, 'CoreKit/Tests/CoreKitTests/CoreKitTests.swift'),
+        `import XCTest\n`
+      );
+
+      // Local package 2: FeatureKit (path: ".", type: .dynamic) depending on CoreKit and SwiftUI
+      fs.writeFileSync(
+        path.join(localPkgRoot, 'FeatureKit/Package.swift'),
+        `// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "FeatureKit",
+    products: [
+        .library(name: "FeatureKit", type: .dynamic, targets: ["FeatureKit"]),
+    ],
+    dependencies: [
+        .package(path: "../CoreKit"),
+    ],
+    targets: [
+        .target(
+            name: "FeatureKit",
+            dependencies: [
+                .product(name: "CoreKit", package: "CoreKit"),
+            ],
+            path: "."
+        ),
+    ]
+)
+`
+      );
+      fs.writeFileSync(
+        path.join(localPkgRoot, 'FeatureKit/FeatureBanner.swift'),
+        `import SwiftUI
+import CoreKit
+
+public struct FeatureBanner: View {
+    public init() {}
+
+    public var body: some View {
+        VStack {
+            Text(CoreGreeting.message)
+            Text("Rendered via FeatureKit")
+        }
+    }
+}
+`
+      );
+
+      // Main App importing both local packages
+      fs.writeFileSync(
+        path.join(localPkgRoot, 'App/LocalPkgApp.swift'),
+        `import SwiftUI
+import CoreKit
+import FeatureKit
+
+@main
+struct LocalPkgApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
+
+struct ContentView: View {
+    var body: some View {
+        VStack {
+            FeatureBanner()
+            Text("App sees: \\(CoreGreeting.message)")
+        }
+    }
+}
+`
+      );
+
+      // Verify discovery excludes tests, plugins, macros, and macro-only helper targets
+      const discovered = discoverLocalSwiftPackageTargets(localPkgRoot);
+      expect(discovered.map((t) => t.name)).toEqual(['CoreKit', 'FeatureKit']);
+      const featureTarget = discovered.find((t) => t.name === 'FeatureKit')!;
+      expect(featureTarget.localDependencies).toEqual(['CoreKit']);
+
+      const prepared = prepareEphemeralSwiftWasmPackage(localPkgRoot, {
+        workspaceRoot: WORKTREE_ROOT,
+      });
+      tempCacheDirs.push(prepared.cacheDir);
+
+      expect(prepared.localPackageTargets.map((t) => t.name)).toEqual(['CoreKit', 'FeatureKit']);
+      expect(prepared.packageSwiftContent).toContain('name: "CoreKit"');
+      expect(prepared.packageSwiftContent).toContain('name: "FeatureKit"');
+      expect(prepared.packageSwiftContent).not.toContain('CoreKitTests');
+      expect(prepared.packageSwiftContent).not.toContain('GenPlugin');
+      expect(prepared.packageSwiftContent).not.toContain('CoreMacros');
+      expect(prepared.packageSwiftContent).not.toContain('CoreMacroSupport');
+      // Local package sources must be staged under Sources/<TargetName>, NOT duplicated in AppSources
+      expect(
+        fs.existsSync(path.join(prepared.cacheDir, 'Sources/CoreKit/CoreGreeting.swift'))
+      ).toBe(true);
+      expect(
+        fs.existsSync(path.join(prepared.cacheDir, 'Sources/FeatureKit/FeatureBanner.swift'))
+      ).toBe(true);
+      expect(
+        fs.existsSync(
+          path.join(prepared.cacheDir, 'Sources/OpenPeachWasmApp/AppSources/CoreKit/Sources/CoreGreeting.swift')
+        )
+      ).toBe(false);
+
+      // End-to-end compile & render verifies `import CoreKit` and `import FeatureKit` work in wasm32
+      const result = buildSwiftWasmProject(localPkgRoot, { sharedCacheDir });
+      tempCacheDirs.push(result.cacheDir);
+
+      expect(fs.existsSync(result.wasmPath)).toBe(true);
+      const wasmBytes = new Uint8Array(fs.readFileSync(result.wasmPath));
+      const handle = await instantiateSwiftWasmLandmarks({ wasmBytes });
+      const scene = handle.render();
+      const texts = collectTexts(scene.root);
+      expect(texts).toContain('Hello from CoreKit');
+      expect(texts).toContain('Rendered via FeatureKit');
+      expect(texts).toContain('App sees: Hello from CoreKit');
+    },
+    COMPILE_TIMEOUT_MS
+  );
 });

@@ -357,6 +357,31 @@ export interface ResolvedExternalDependenciesResult {
   diagnostics: SwiftPackageDiagnostic[];
 }
 
+export interface DiscoveredLocalSwiftPackageTarget {
+  /** SwiftPM library target name (e.g. `FoodTruckKit`, `BackyardBirdsData`). */
+  name: string;
+  /** Absolute path to the local package directory containing `Package.swift`. */
+  packageDir: string;
+  /** Absolute path to the local `Package.swift` manifest file. */
+  manifestPath: string;
+  /** Absolute path to the resolved source root directory for this target. */
+  sourceDir: string;
+  /** Sorted absolute paths of `.swift` files belonging to this target. */
+  swiftFiles: string[];
+  /** Dependencies on other discovered local library targets. */
+  localDependencies: string[];
+  /** Raw target/product dependency names parsed from `Package.swift`. */
+  rawDependencies: string[];
+  /** Detected Swift language mode (`'v5'` or `'v6'`) for this local package. */
+  languageMode: SwiftLanguageMode;
+}
+
+export interface StagedSwiftSourceEntry {
+  absSrc: string;
+  relPosix: string;
+  stagedRelPosix: string;
+}
+
 export interface PreparedEphemeralSwiftWasmPackage {
   projectDir: string;
   projectHash: string;
@@ -364,6 +389,7 @@ export interface PreparedEphemeralSwiftWasmPackage {
   packageSwiftPath: string;
   packageSwiftContent: string;
   discoveredTargets: DiscoveredSdkTarget[];
+  localPackageTargets: DiscoveredLocalSwiftPackageTarget[];
   appLanguageMode: SwiftLanguageMode;
   pipeline: SwiftPipeline;
   resolvedExternalDependencies: ResolvedExternalDependenciesResult;
@@ -1108,6 +1134,744 @@ export function resolveExternalSwiftDependencies(
   };
 }
 
+const LOCAL_PACKAGE_EXCLUDED_DIRS = new Set([
+  '.git',
+  '.build',
+  '.swiftpm',
+  'DerivedData',
+  'build',
+  'node_modules',
+  'Pods',
+  'Carthage',
+  'xcuserdata',
+  'Preview Content',
+]);
+const LOCAL_PACKAGE_MANIFEST_RE = /^Package(?:@swift-[^/]+)?\.swift$/;
+const LOCAL_PACKAGE_TEST_FILE_RE = /(?:UI)?Tests?\.swift$/;
+
+function isExcludedLocalPackageDir(dirName: string): boolean {
+  if (LOCAL_PACKAGE_EXCLUDED_DIRS.has(dirName)) return true;
+  if (dirName.endsWith('.xcodeproj') || dirName.endsWith('.xcworkspace')) return true;
+  if (dirName === 'Tests' || dirName === 'Test' || dirName === 'UITests') return true;
+  if (dirName.endsWith('Tests') || dirName.endsWith('UITests')) return true;
+  return false;
+}
+
+function isPathWithinRoot(rootDir: string, candidatePath: string): boolean {
+  const rel = path.relative(path.resolve(rootDir), path.resolve(candidatePath));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function stripSwiftCommentsForManifest(source: string): string {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  let inString = false;
+  let blockDepth = 0;
+
+  while (i < n) {
+    const ch = source[i]!;
+    const next = i + 1 < n ? source[i + 1]! : '';
+
+    if (blockDepth > 0) {
+      if (ch === '/' && next === '*') {
+        blockDepth += 1;
+        i += 2;
+      } else if (ch === '*' && next === '/') {
+        blockDepth -= 1;
+        i += 2;
+      } else {
+        if (ch === '\n') out += '\n';
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < n) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && source[i] !== '\n') i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      blockDepth = 1;
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function findBalancedDelimiterEnd(
+  text: string,
+  openIndex: number,
+  openChar: string,
+  closeChar: string
+): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function extractTopLevelNamedArray(block: string, label: string): string | null {
+  const labelRe = new RegExp(`(?:^|[,\\s(])${label}\\s*:\\s*\\[`, 'g');
+  let depthParen = 0;
+  let depthBracket = 0;
+  let inString = false;
+
+  for (let i = 0; i < block.length; i += 1) {
+    const ch = block[i]!;
+    if (inString) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (depthParen === 0 && depthBracket === 0) {
+      labelRe.lastIndex = i;
+      const match = labelRe.exec(block);
+      if (match && match.index === i) {
+        const bracketOpen = match.index + match[0].length - 1;
+        const bracketClose = findBalancedDelimiterEnd(block, bracketOpen, '[', ']');
+        if (bracketClose !== -1) {
+          return block.slice(bracketOpen + 1, bracketClose);
+        }
+        return null;
+      }
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+  }
+  return null;
+}
+
+function extractTopLevelNamedString(block: string, label: string): string | null {
+  const labelRe = new RegExp(`(?:^|[,\\s(])${label}\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`, 'g');
+  let depthParen = 0;
+  let depthBracket = 0;
+  let inString = false;
+
+  for (let i = 0; i < block.length; i += 1) {
+    const ch = block[i]!;
+    if (inString) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (depthParen === 0 && depthBracket === 0) {
+      labelRe.lastIndex = i;
+      const match = labelRe.exec(block);
+      if (match && match.index === i) {
+        return match[1]!.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+      }
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+  }
+  return null;
+}
+
+function parseSwiftStringArrayLiteral(arrayBody: string): string[] {
+  const out: string[] = [];
+  const strRe = /"((?:[^"\\]|\\.)*)"/g;
+  let match: RegExpExecArray | null;
+  while ((match = strRe.exec(arrayBody)) !== null) {
+    out.push(match[1]!.replace(/\\"/g, '"').replace(/\\\\/g, '\\'));
+  }
+  return out;
+}
+
+function parseTargetDependenciesArray(arrayBody: string): string[] {
+  const deps: string[] = [];
+  const seen = new Set<string>();
+  const add = (name: string) => {
+    const trimmed = name.trim();
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      deps.push(trimmed);
+    }
+  };
+
+  // Split top-level comma-separated entries inside `dependencies: [...]`
+  let start = 0;
+  let depthParen = 0;
+  let depthBracket = 0;
+  let inString = false;
+  const entries: string[] = [];
+
+  for (let i = 0; i <= arrayBody.length; i += 1) {
+    const ch = i < arrayBody.length ? arrayBody[i]! : ',';
+    if (inString) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === ',' && depthParen === 0 && depthBracket === 0) {
+      const piece = arrayBody.slice(start, i).trim();
+      if (piece.length > 0) entries.push(piece);
+      start = i + 1;
+    }
+  }
+
+  for (const entry of entries) {
+    // Plain string literal: "BackyardBirdsData"
+    const plainMatch = /^"((?:[^"\\]|\\.)*)"$/.exec(entry);
+    if (plainMatch) {
+      add(plainMatch[1]!);
+      continue;
+    }
+    // .target(name: "Foo", ...) | .byName(name: "Foo", ...) | .product(name: "Foo", package: "Bar", ...)
+    const callMatch =
+      /(?:Target\.Dependency)?\.(?:target|byName|product)\s*\(([\s\S]*)\)\s*$/.exec(entry);
+    if (callMatch) {
+      const name = extractTopLevelNamedString(callMatch[1]!, 'name');
+      if (name) add(name);
+    }
+  }
+
+  return deps;
+}
+
+function detectManifestLanguageMode(rawManifest: string): SwiftLanguageMode {
+  const toolsMatch = /\/\/\s*swift-tools-version:\s*(\d+)(?:\.(\d+))?/i.exec(rawManifest);
+  if (toolsMatch) {
+    const major = Number(toolsMatch[1]);
+    if (Number.isFinite(major) && major < 6) {
+      return 'v5';
+    }
+  }
+  if (
+    /\.swiftLanguageMode\(\s*\.v5\s*\)/.test(rawManifest) ||
+    /swiftLanguageVersions\s*:\s*\[[^\]]*\.v5/.test(rawManifest)
+  ) {
+    return 'v5';
+  }
+  return 'v6';
+}
+
+interface ParsedManifestTargetEntry {
+  kind: 'target' | 'testTarget' | 'executableTarget' | 'plugin' | 'macro' | 'binaryTarget' | 'systemLibrary';
+  name: string;
+  path?: string;
+  exclude: string[];
+  sources?: string[];
+  rawDependencies: string[];
+}
+
+function parseLocalManifestTargets(strippedManifest: string): {
+  hasProductsBlock: boolean;
+  libraryProductTargets: Set<string>;
+  targets: ParsedManifestTargetEntry[];
+} {
+  const pkgOpenMatch = /Package\s*\(/.exec(strippedManifest);
+  const pkgBody = pkgOpenMatch
+    ? (() => {
+        const openIdx = pkgOpenMatch.index + pkgOpenMatch[0].length - 1;
+        const closeIdx = findBalancedDelimiterEnd(strippedManifest, openIdx, '(', ')');
+        return closeIdx !== -1 ? strippedManifest.slice(openIdx + 1, closeIdx) : strippedManifest;
+      })()
+    : strippedManifest;
+
+  const productsArray = extractTopLevelNamedArray(pkgBody, 'products');
+  const hasProductsBlock = productsArray !== null;
+  const libraryProductTargets = new Set<string>();
+
+  if (productsArray) {
+    const libRe = /(?:Product)?\.library\s*\(/g;
+    let libMatch: RegExpExecArray | null;
+    while ((libMatch = libRe.exec(productsArray)) !== null) {
+      const openIdx = libMatch.index + libMatch[0].length - 1;
+      const closeIdx = findBalancedDelimiterEnd(productsArray, openIdx, '(', ')');
+      if (closeIdx === -1) break;
+      const libBody = productsArray.slice(openIdx + 1, closeIdx);
+      const targetsArr = extractTopLevelNamedArray(libBody, 'targets');
+      if (targetsArr) {
+        for (const tName of parseSwiftStringArrayLiteral(targetsArr)) {
+          libraryProductTargets.add(tName);
+        }
+      }
+      libRe.lastIndex = closeIdx + 1;
+    }
+  }
+
+  const targetsArray = extractTopLevelNamedArray(pkgBody, 'targets');
+  const targets: ParsedManifestTargetEntry[] = [];
+  if (!targetsArray) {
+    return { hasProductsBlock, libraryProductTargets, targets };
+  }
+
+  // Scan top-level `.target(...)`, `.testTarget(...)`, `.plugin(...)`, `.macro(...)`, etc.
+  const targetCallRe =
+    /(?:Target)?\.(target|testTarget|executableTarget|plugin|macro|binaryTarget|systemLibrary)\s*\(/g;
+  let i = 0;
+  let depthParen = 0;
+  let depthBracket = 0;
+  let inString = false;
+
+  while (i < targetsArray.length) {
+    const ch = targetsArray[i]!;
+    if (inString) {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      i += 1;
+      continue;
+    }
+    if (depthParen === 0 && depthBracket === 0) {
+      targetCallRe.lastIndex = i;
+      const match = targetCallRe.exec(targetsArray);
+      if (match && match.index === i) {
+        const kind = match[1] as ParsedManifestTargetEntry['kind'];
+        const openIdx = match.index + match[0].length - 1;
+        const closeIdx = findBalancedDelimiterEnd(targetsArray, openIdx, '(', ')');
+        if (closeIdx === -1) break;
+        const body = targetsArray.slice(openIdx + 1, closeIdx);
+        const name = extractTopLevelNamedString(body, 'name');
+        if (name) {
+          const targetPath = extractTopLevelNamedString(body, 'path') ?? undefined;
+          const excludeArr = extractTopLevelNamedArray(body, 'exclude');
+          const sourcesArr = extractTopLevelNamedArray(body, 'sources');
+          const depsArr = extractTopLevelNamedArray(body, 'dependencies');
+          targets.push({
+            kind,
+            name,
+            ...(targetPath !== undefined ? { path: targetPath } : {}),
+            exclude: excludeArr ? parseSwiftStringArrayLiteral(excludeArr) : [],
+            ...(sourcesArr ? { sources: parseSwiftStringArrayLiteral(sourcesArr) } : {}),
+            rawDependencies: depsArr ? parseTargetDependenciesArray(depsArr) : [],
+          });
+        }
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    i += 1;
+  }
+
+  return { hasProductsBlock, libraryProductTargets, targets };
+}
+
+function collectLocalTargetSwiftFiles(
+  sourceDir: string,
+  pkgDir: string,
+  excludeRelPaths: string[],
+  includeSourcesRelPaths?: string[]
+): string[] {
+  if (!fs.existsSync(sourceDir)) return [];
+  const normalizedExcludes = excludeRelPaths
+    .map((e) => e.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+    .filter((e) => e.length > 0);
+  const normalizedSources = includeSourcesRelPaths
+    ?.map((s) => s.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+    .filter((s) => s.length > 0);
+
+  const isExcludedRel = (relPosix: string): boolean => {
+    for (const ex of normalizedExcludes) {
+      if (relPosix === ex || relPosix.startsWith(`${ex}/`)) return true;
+    }
+    return false;
+  };
+
+  const isIncludedBySources = (relPosix: string): boolean => {
+    if (!normalizedSources || normalizedSources.length === 0) return true;
+    for (const inc of normalizedSources) {
+      if (relPosix === inc || relPosix.startsWith(`${inc}/`)) return true;
+    }
+    return false;
+  };
+
+  const out: string[] = [];
+  const resolvedPkgDir = path.resolve(pkgDir);
+
+  const walk = (current: string) => {
+    const entries = fs.readdirSync(current, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(current, entry.name);
+      const relPosix = path.relative(sourceDir, full).split(path.sep).join('/');
+      if (isExcludedRel(relPosix)) continue;
+
+      if (entry.isDirectory()) {
+        if (isExcludedLocalPackageDir(entry.name)) continue;
+        // Never descend into a nested sub-package that has its own Package.swift
+        if (
+          path.resolve(full) !== resolvedPkgDir &&
+          fs.existsSync(path.join(full, 'Package.swift'))
+        ) {
+          continue;
+        }
+        walk(full);
+      } else if (entry.name.endsWith('.swift')) {
+        if (LOCAL_PACKAGE_MANIFEST_RE.test(entry.name)) continue;
+        if (LOCAL_PACKAGE_TEST_FILE_RE.test(entry.name)) continue;
+        if (!isIncludedBySources(relPosix)) continue;
+        out.push(full);
+      }
+    }
+  };
+
+  walk(sourceDir);
+  out.sort((a, b) => a.localeCompare(b));
+  return out;
+}
+
+/**
+ * Computes deterministic staged relative paths for Swift source files within a single SwiftPM
+ * target. Preserves relative subdirectory structure and disambiguates any colliding basenames
+ * (case-insensitively) so `swiftc` never fails with `filename "<X>.swift" used twice`.
+ */
+export function computeStagedSwiftRelativePaths(
+  rootDir: string,
+  swiftFiles: readonly string[]
+): StagedSwiftSourceEntry[] {
+  const normalized = swiftFiles.map((absSrc) => {
+    let relPosix = path.relative(rootDir, absSrc).split(path.sep).join('/');
+    if (!relPosix || relPosix.startsWith('..') || path.isAbsolute(relPosix)) {
+      relPosix = path.basename(absSrc);
+    }
+    return { absSrc, relPosix };
+  });
+
+  const basenameCounts = new Map<string, number>();
+  for (const item of normalized) {
+    const lowerBase = path.posix.basename(item.relPosix).toLowerCase();
+    basenameCounts.set(lowerBase, (basenameCounts.get(lowerBase) ?? 0) + 1);
+  }
+
+  const usedBasenamesLower = new Set<string>();
+  const results: StagedSwiftSourceEntry[] = [];
+
+  for (const item of normalized) {
+    const base = path.posix.basename(item.relPosix);
+    const lowerBase = base.toLowerCase();
+    const dir = path.posix.dirname(item.relPosix);
+
+    if ((basenameCounts.get(lowerBase) ?? 0) <= 1 && !usedBasenamesLower.has(lowerBase)) {
+      usedBasenamesLower.add(lowerBase);
+      results.push({
+        absSrc: item.absSrc,
+        relPosix: item.relPosix,
+        stagedRelPosix: item.relPosix,
+      });
+      continue;
+    }
+
+    const ext = path.posix.extname(base);
+    const stem = base.slice(0, base.length - ext.length);
+    const dirSlug =
+      (dir === '.' ? 'root' : dir)
+        .replace(/[^A-Za-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 24) || 'sub';
+    const shortHash = sha256Hex(item.relPosix).slice(0, 8);
+
+    let candidateBase = `${stem}__${dirSlug}_${shortHash}${ext}`;
+    let collisionIdx = 2;
+    while (usedBasenamesLower.has(candidateBase.toLowerCase())) {
+      candidateBase = `${stem}__${dirSlug}_${shortHash}_${collisionIdx}${ext}`;
+      collisionIdx += 1;
+    }
+    usedBasenamesLower.add(candidateBase.toLowerCase());
+
+    const stagedRelPosix = dir === '.' ? candidateBase : `${dir}/${candidateBase}`;
+    results.push({
+      absSrc: item.absSrc,
+      relPosix: item.relPosix,
+      stagedRelPosix,
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Discovers local sibling/nested SwiftPM `Package.swift` library targets inside a scanned
+ * SwiftUI project root so they can be compiled as first-class wasm32 library targets in the
+ * ephemeral SwiftWasm `Package.swift`. Automatically excludes test targets, build-tool/command
+ * plugins, macro plugins, binary targets, system libraries, and executable targets.
+ */
+export function discoverLocalSwiftPackageTargets(
+  projectRootDir: string,
+  reservedTargetNames: ReadonlySet<string> = new Set([TARGET_NAME])
+): DiscoveredLocalSwiftPackageTarget[] {
+  const resolvedRoot = path.resolve(projectRootDir);
+  if (!fs.existsSync(resolvedRoot)) return [];
+
+  const manifestPaths: string[] = [];
+  const walk = (currentDir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    if (path.resolve(currentDir) !== resolvedRoot) {
+      const primaryManifest = path.join(currentDir, 'Package.swift');
+      if (fs.existsSync(primaryManifest)) {
+        manifestPaths.push(primaryManifest);
+      } else {
+        const versioned = entries
+          .filter((e) => !e.isDirectory() && LOCAL_PACKAGE_MANIFEST_RE.test(e.name))
+          .map((e) => e.name)
+          .sort((a, b) => a.localeCompare(b));
+        if (versioned.length > 0) {
+          manifestPaths.push(path.join(currentDir, versioned[0]!));
+        }
+      }
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.')) continue;
+      if (isExcludedLocalPackageDir(entry.name)) continue;
+      walk(path.join(currentDir, entry.name));
+    }
+  };
+
+  walk(resolvedRoot);
+  manifestPaths.sort((a, b) => a.localeCompare(b));
+
+  const discoveredByName = new Map<string, DiscoveredLocalSwiftPackageTarget>();
+
+  for (const manifestPath of manifestPaths) {
+    const pkgDir = path.dirname(manifestPath);
+    let rawManifest: string;
+    try {
+      rawManifest = fs.readFileSync(manifestPath, 'utf8');
+    } catch {
+      continue;
+    }
+
+    const languageMode = detectManifestLanguageMode(rawManifest);
+    const stripped = stripSwiftCommentsForManifest(rawManifest);
+    const parsed = parseLocalManifestTargets(stripped);
+    if (parsed.targets.length === 0) continue;
+
+    const regularTargets = parsed.targets.filter((t) => t.kind === 'target');
+    if (regularTargets.length === 0) continue;
+
+    // Determine which regular `.target(...)` entries belong to library products vs non-wasm helpers
+    const regularByName = new Map(regularTargets.map((t) => [t.name, t]));
+    let selectedNames: Set<string>;
+
+    if (parsed.hasProductsBlock) {
+      selectedNames = new Set<string>();
+      const queue = [...parsed.libraryProductTargets].filter((n) => regularByName.has(n));
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (selectedNames.has(current)) continue;
+        selectedNames.add(current);
+        const targetEntry = regularByName.get(current);
+        if (targetEntry) {
+          for (const dep of targetEntry.rawDependencies) {
+            if (regularByName.has(dep) && !selectedNames.has(dep)) {
+              queue.push(dep);
+            }
+          }
+        }
+      }
+    } else {
+      // No `products:` block: exclude targets that are exclusively referenced by non-library targets
+      const excludedHelperNames = new Set<string>();
+      for (const nonLib of parsed.targets) {
+        if (nonLib.kind !== 'target') {
+          for (const dep of nonLib.rawDependencies) {
+            if (regularByName.has(dep)) excludedHelperNames.add(dep);
+          }
+        }
+      }
+      selectedNames = new Set(
+        regularTargets.map((t) => t.name).filter((name) => !excludedHelperNames.has(name))
+      );
+    }
+
+    for (const target of regularTargets) {
+      if (!selectedNames.has(target.name)) continue;
+      if (reservedTargetNames.has(target.name)) continue;
+      if (discoveredByName.has(target.name)) continue;
+
+      let sourceDir: string;
+      if (target.path !== undefined) {
+        sourceDir = path.resolve(pkgDir, target.path);
+      } else {
+        const defaultSourcesNamed = path.join(pkgDir, 'Sources', target.name);
+        const altSourceNamed = path.join(pkgDir, 'Source', target.name);
+        const defaultSourcesRoot = path.join(pkgDir, 'Sources');
+        if (fs.existsSync(defaultSourcesNamed)) {
+          sourceDir = defaultSourcesNamed;
+        } else if (fs.existsSync(altSourceNamed)) {
+          sourceDir = altSourceNamed;
+        } else if (regularTargets.length === 1 && fs.existsSync(defaultSourcesRoot)) {
+          sourceDir = defaultSourcesRoot;
+        } else {
+          continue;
+        }
+      }
+
+      if (!isPathWithinRoot(resolvedRoot, sourceDir)) continue;
+      const swiftFiles = collectLocalTargetSwiftFiles(
+        sourceDir,
+        pkgDir,
+        target.exclude,
+        target.sources
+      );
+      if (swiftFiles.length === 0) continue;
+
+      discoveredByName.set(target.name, {
+        name: target.name,
+        packageDir: pkgDir,
+        manifestPath,
+        sourceDir,
+        swiftFiles,
+        localDependencies: [],
+        rawDependencies: target.rawDependencies,
+        languageMode,
+      });
+    }
+  }
+
+  // Resolve inter-target local dependencies & break any cycles deterministically
+  const allTargets = Array.from(discoveredByName.values()).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
+  for (const target of allTargets) {
+    target.localDependencies = target.rawDependencies.filter(
+      (dep) => dep !== target.name && discoveredByName.has(dep)
+    );
+  }
+
+  // Break any dependency cycles using DFS
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const breakCycles = (name: string) => {
+    if (visited.has(name)) return;
+    visiting.add(name);
+    const target = discoveredByName.get(name)!;
+    const safeDeps: string[] = [];
+    for (const dep of target.localDependencies) {
+      if (visiting.has(dep)) continue;
+      safeDeps.push(dep);
+      breakCycles(dep);
+    }
+    target.localDependencies = safeDeps;
+    visiting.delete(name);
+    visited.add(name);
+  };
+  for (const target of allTargets) {
+    breakCycles(target.name);
+  }
+
+  return allTargets;
+}
+
+function filterRedundantExternalDependencies(
+  emittedExt: ResolvedSwiftPackageEntry[],
+  localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[]
+): ResolvedSwiftPackageEntry[] {
+  if (localPackageTargets.length === 0 || emittedExt.length === 0) return emittedExt;
+  const localNames = new Set(localPackageTargets.map((t) => t.name));
+  const localPkgDirs = new Set(localPackageTargets.map((t) => path.resolve(t.packageDir)));
+
+  return emittedExt.filter((ext) => {
+    if (ext.pinningStrategy === 'local-path') {
+      const pathMatch = /path:\s*"([^"]+)"/.exec(ext.packageClause);
+      if (pathMatch && localPkgDirs.has(path.resolve(pathMatch[1]!))) {
+        return false;
+      }
+      if (ext.products.length > 0 && ext.products.every((p) => localNames.has(p.name))) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
 function computeToolchainHash(
   workspaceRoot: string,
   swiftSdk: string,
@@ -1115,7 +1879,8 @@ function computeToolchainHash(
   rootViewName: string | null,
   discoveredTargets: DiscoveredSdkTarget[],
   appLanguageMode: SwiftLanguageMode,
-  resolvedExternalDeps?: ResolvedExternalDependenciesResult
+  resolvedExternalDeps?: ResolvedExternalDependenciesResult,
+  localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[] = []
 ): string {
   const hash = createHash('sha256');
   hash.update(`bridge:${BRIDGE_GENERATOR_VERSION}\n`);
@@ -1124,6 +1889,13 @@ function computeToolchainHash(
   hash.update(`rootView:${rootViewName ?? ''}\n`);
   hash.update(`appLanguageMode:${appLanguageMode}\n`);
   hash.update(`targets:${discoveredTargets.map((t) => t.name).join(',')}\n`);
+  if (localPackageTargets.length > 0) {
+    hash.update(
+      `localTargets:${localPackageTargets
+        .map((t) => `${t.name}:${t.languageMode}:${t.localDependencies.join('+')}`)
+        .join('|')}\n`
+    );
+  }
   if (resolvedExternalDeps && resolvedExternalDeps.emittedDependencies.length > 0) {
     hash.update(
       `externalDeps:${resolvedExternalDeps.emittedDependencies
@@ -1262,17 +2034,51 @@ function detectFallbackViewName(scan: ScannedSwiftUIProject): string {
 export function generateFrameworkPackageSwift(
   sdkPackagePath: string,
   appLanguageMode: SwiftLanguageMode = 'v5',
-  externalDependencies?: ResolvedExternalDependenciesResult
+  externalDependencies?: ResolvedExternalDependenciesResult,
+  localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[] = []
 ): string {
-  const emittedExt = externalDependencies?.emittedDependencies ?? [];
+  const emittedExt = filterRedundantExternalDependencies(
+    externalDependencies?.emittedDependencies ?? [],
+    localPackageTargets
+  );
   const packageDepLines: string[] = [
     `        .package(path: "${escapeSwiftString(sdkPackagePath)}"),`,
     ...emittedExt.map((d) => `        ${d.packageClause},`),
   ];
 
-  const execDepEntries: string[] = OPENPEACH_SDK_PRODUCTS.map(
+  const sdkProductEntries: string[] = OPENPEACH_SDK_PRODUCTS.map(
     (prod) => `.product(name: "${prod}", package: "OpenPeachSDK")`
   );
+  const externalProductByName = new Map<string, string>();
+  for (const ext of emittedExt) {
+    for (const prod of ext.products) {
+      externalProductByName.set(
+        prod.name,
+        `.product(name: "${escapeSwiftString(prod.name)}", package: "${escapeSwiftString(prod.package)}")`
+      );
+    }
+  }
+
+  const localTargetBlocks = localPackageTargets
+    .map((localTarget) => {
+      const deps: string[] = [
+        ...sdkProductEntries,
+        ...localTarget.localDependencies.map((d) => `"${escapeSwiftString(d)}"`),
+      ];
+      for (const rawDep of localTarget.rawDependencies) {
+        const extProd = externalProductByName.get(rawDep);
+        if (extProd && !deps.includes(extProd)) deps.push(extProd);
+      }
+      const localLangMode =
+        localTarget.languageMode === 'v5' ? '.swiftLanguageMode(.v5)' : '.swiftLanguageMode(.v6)';
+      return `        .target(\n            name: "${escapeSwiftString(localTarget.name)}",\n            dependencies: [${deps.join(', ')}],\n            swiftSettings: [\n                ${localLangMode},\n            ]\n        ),`;
+    })
+    .join('\n');
+
+  const execDepEntries: string[] = [
+    ...sdkProductEntries,
+    ...localPackageTargets.map((t) => `"${escapeSwiftString(t.name)}"`),
+  ];
   for (const ext of emittedExt) {
     for (const prod of ext.products) {
       execDepEntries.push(
@@ -1287,6 +2093,8 @@ export function generateFrameworkPackageSwift(
     .map((sym) => `                        "-Xlinker", "--export-if-defined=${sym}",`)
     .join('\n');
 
+  const localTargetsPrefix = localTargetBlocks.length > 0 ? `${localTargetBlocks}\n` : '';
+
   return `// swift-tools-version: 6.0
 import PackageDescription
 
@@ -1299,7 +2107,7 @@ let package = Package(
 ${packageDepLines.join('\n')}
     ],
     targets: [
-        .executableTarget(
+${localTargetsPrefix}        .executableTarget(
             name: "${TARGET_NAME}",
             dependencies: [${execDeps}],
             swiftSettings: [
@@ -1591,22 +2399,50 @@ function seedAppScratchFromPrebuiltSdk(cacheDir: string, sdkScratchPath: string)
 export function generatePackageSwift(
   discoveredTargets: AppleFrameworkTargetSpec[] = [...CORE_SDK_TARGETS],
   appLanguageMode: SwiftLanguageMode = 'v5',
-  externalDependencies?: ResolvedExternalDependenciesResult
+  externalDependencies?: ResolvedExternalDependenciesResult,
+  localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[] = []
 ): string {
   const availableNames = new Set(discoveredTargets.map((t) => t.name));
 
-  const targetBlocks = discoveredTargets
-    .map((target) => {
-      const deps = target.dependencies.filter((d) => availableNames.has(d));
-      const depsLine =
-        deps.length > 0
-          ? `,\n            dependencies: [${deps.map((d) => `"${d}"`).join(', ')}]`
-          : '';
-      return `        .target(\n            name: "${target.name}"${depsLine}\n        ),`;
-    })
-    .join('\n');
+  const emittedExt = filterRedundantExternalDependencies(
+    externalDependencies?.emittedDependencies ?? [],
+    localPackageTargets
+  );
+  const externalProductByName = new Map<string, string>();
+  for (const ext of emittedExt) {
+    for (const prod of ext.products) {
+      externalProductByName.set(
+        prod.name,
+        `.product(name: "${escapeSwiftString(prod.name)}", package: "${escapeSwiftString(prod.package)}")`
+      );
+    }
+  }
 
-  const emittedExt = externalDependencies?.emittedDependencies ?? [];
+  const sdkTargetBlocks = discoveredTargets.map((target) => {
+    const deps = target.dependencies.filter((d) => availableNames.has(d));
+    const depsLine =
+      deps.length > 0
+        ? `,\n            dependencies: [${deps.map((d) => `"${d}"`).join(', ')}]`
+        : '';
+    return `        .target(\n            name: "${target.name}"${depsLine}\n        ),`;
+  });
+
+  const localTargetBlocks = localPackageTargets.map((localTarget) => {
+    const deps: string[] = [
+      ...discoveredTargets.map((t) => `"${escapeSwiftString(t.name)}"`),
+      ...localTarget.localDependencies.map((d) => `"${escapeSwiftString(d)}"`),
+    ];
+    for (const rawDep of localTarget.rawDependencies) {
+      const extProd = externalProductByName.get(rawDep);
+      if (extProd && !deps.includes(extProd)) deps.push(extProd);
+    }
+    const localLangMode =
+      localTarget.languageMode === 'v5' ? '.swiftLanguageMode(.v5)' : '.swiftLanguageMode(.v6)';
+    return `        .target(\n            name: "${escapeSwiftString(localTarget.name)}",\n            dependencies: [${deps.join(', ')}],\n            swiftSettings: [\n                ${localLangMode},\n            ]\n        ),`;
+  });
+
+  const targetBlocks = [...sdkTargetBlocks, ...localTargetBlocks].join('\n');
+
   const packageDependenciesBlock =
     emittedExt.length > 0
       ? `\n    dependencies: [\n${emittedExt
@@ -1614,7 +2450,10 @@ export function generatePackageSwift(
           .join('\n')}\n    ],`
       : '';
 
-  const execDepEntries: string[] = discoveredTargets.map((t) => `"${t.name}"`);
+  const execDepEntries: string[] = [
+    ...discoveredTargets.map((t) => `"${t.name}"`),
+    ...localPackageTargets.map((t) => `"${escapeSwiftString(t.name)}"`),
+  ];
   for (const ext of emittedExt) {
     for (const prod of ext.products) {
       execDepEntries.push(
@@ -1969,31 +2808,153 @@ function collectFilesRecursive(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-function syncAppSources(cacheDir: string, scan: ScannedSwiftUIProject, pipeline: SwiftPipeline = 'legacy'): void {
+function sanitizeSwiftSourceForWasm(raw: string, pipeline: SwiftPipeline): string {
+  let transformed = raw;
+  if (pipeline === 'legacy') {
+    transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
+  } else if (raw.includes('@UIApplicationMain')) {
+    transformed = raw.replace(/@UIApplicationMain\b/g, '@main');
+  }
+  // WASI FoundationEssentials marks Data.WritingOptions.atomic as unavailable; strip it in ephemeral copies only.
+  if (transformed.includes('.atomic')) {
+    transformed = transformed
+      .replace(/\[\s*\.atomic\s*,\s*/g, '[')
+      .replace(/,\s*\.atomic\s*\]/g, ']')
+      .replace(/\[\s*\.atomic\s*\]/g, '[]');
+  }
+  return transformed;
+}
+
+function findNestedLocalPackageDirs(projectRootDir: string): string[] {
+  const resolvedRoot = path.resolve(projectRootDir);
+  if (!fs.existsSync(resolvedRoot)) return [];
+
+  const dirs: string[] = [];
+  const walk = (currentDir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    if (path.resolve(currentDir) !== resolvedRoot) {
+      const hasManifest = entries.some(
+        (e) => !e.isDirectory() && LOCAL_PACKAGE_MANIFEST_RE.test(e.name)
+      );
+      if (hasManifest) {
+        dirs.push(path.resolve(currentDir));
+      }
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.')) continue;
+      if (isExcludedLocalPackageDir(entry.name)) continue;
+      walk(path.join(currentDir, entry.name));
+    }
+  };
+
+  walk(resolvedRoot);
+  dirs.sort((a, b) => a.localeCompare(b));
+  return dirs;
+}
+
+function collectLocalOwnedSwiftFiles(
+  localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[],
+  projectRootDir?: string
+): { ownedFiles: Set<string>; localPackageDirs: string[] } {
+  const ownedFiles = new Set<string>();
+  const dirSet = new Set<string>();
+  for (const target of localPackageTargets) {
+    dirSet.add(path.resolve(target.packageDir));
+    for (const absSrc of target.swiftFiles) {
+      ownedFiles.add(path.resolve(absSrc));
+    }
+  }
+  if (projectRootDir) {
+    for (const pkgDir of findNestedLocalPackageDirs(projectRootDir)) {
+      dirSet.add(pkgDir);
+    }
+  }
+  return { ownedFiles, localPackageDirs: Array.from(dirSet) };
+}
+
+function syncLocalPackageTargets(
+  cacheDir: string,
+  localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[],
+  activeNonLocalTargetNames: ReadonlySet<string>,
+  pipeline: SwiftPipeline = 'legacy'
+): void {
+  const sourcesRoot = path.join(cacheDir, 'Sources');
+  fs.mkdirSync(sourcesRoot, { recursive: true });
+
+  const activeLocalNames = new Set(localPackageTargets.map((t) => t.name));
+
+  // Remove stale target directories left over from previously discovered local packages
+  for (const entry of fs.readdirSync(sourcesRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    if (
+      entry.name !== TARGET_NAME &&
+      !activeNonLocalTargetNames.has(entry.name) &&
+      !activeLocalNames.has(entry.name)
+    ) {
+      fs.rmSync(path.join(sourcesRoot, entry.name), { recursive: true, force: true });
+    }
+  }
+
+  for (const target of localPackageTargets) {
+    const destRoot = path.join(sourcesRoot, target.name);
+    fs.mkdirSync(destRoot, { recursive: true });
+    const expectedFiles = new Set<string>();
+
+    const stagedEntries = computeStagedSwiftRelativePaths(target.sourceDir, target.swiftFiles);
+    for (const entry of stagedEntries) {
+      const destPath = path.join(destRoot, entry.stagedRelPosix);
+      expectedFiles.add(destPath);
+      const raw = fs.readFileSync(entry.absSrc, 'utf8');
+      const transformed = sanitizeSwiftSourceForWasm(raw, pipeline);
+      writeFileIfChanged(destPath, transformed);
+    }
+
+    for (const existing of collectFilesRecursive(destRoot)) {
+      if (!expectedFiles.has(existing)) {
+        fs.rmSync(existing, { force: true });
+      }
+    }
+  }
+}
+
+function syncAppSources(
+  cacheDir: string,
+  scan: ScannedSwiftUIProject,
+  pipeline: SwiftPipeline = 'legacy',
+  excluded?: { ownedFiles: ReadonlySet<string>; localPackageDirs: readonly string[] }
+): void {
   const appSourcesRoot = path.join(cacheDir, 'Sources', TARGET_NAME, 'AppSources');
   fs.mkdirSync(appSourcesRoot, { recursive: true });
 
-  const expectedFiles = new Set<string>();
+  const appSwiftSources =
+    excluded && (excluded.ownedFiles.size > 0 || excluded.localPackageDirs.length > 0)
+      ? scan.swiftSources.filter((absSrc) => {
+          const resolved = path.resolve(absSrc);
+          if (excluded.ownedFiles.has(resolved)) return false;
+          for (const pkgDir of excluded.localPackageDirs) {
+            if (isPathWithinRoot(pkgDir, resolved)) return false;
+          }
+          return true;
+        })
+      : scan.swiftSources;
 
-  for (const absSrc of scan.swiftSources) {
-    const relPosix = path.relative(scan.rootDir, absSrc).split(path.sep).join('/');
-    const destPath = path.join(appSourcesRoot, relPosix);
+  const expectedFiles = new Set<string>();
+  const stagedEntries = computeStagedSwiftRelativePaths(scan.rootDir, appSwiftSources);
+
+  for (const entry of stagedEntries) {
+    const destPath = path.join(appSourcesRoot, entry.stagedRelPosix);
     expectedFiles.add(destPath);
 
-    const raw = fs.readFileSync(absSrc, 'utf8');
-    let transformed = raw;
-    if (pipeline === 'legacy') {
-      transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
-    } else if (raw.includes('@UIApplicationMain')) {
-      transformed = raw.replace(/@UIApplicationMain\b/g, '@main');
-    }
-    // WASI FoundationEssentials marks Data.WritingOptions.atomic as unavailable; strip it in ephemeral copies only.
-    if (transformed.includes('.atomic')) {
-      transformed = transformed
-        .replace(/\[\s*\.atomic\s*,\s*/g, '[')
-        .replace(/,\s*\.atomic\s*\]/g, ']')
-        .replace(/\[\s*\.atomic\s*\]/g, '[]');
-    }
+    const raw = fs.readFileSync(entry.absSrc, 'utf8');
+    const transformed = sanitizeSwiftSourceForWasm(raw, pipeline);
     writeFileIfChanged(destPath, transformed);
   }
 
@@ -2140,6 +3101,13 @@ export function prepareEphemeralSwiftWasmPackage(
 
   const discoveredTargets =
     pipeline === 'framework' ? [] : discoverAvailableSdkTargets(workspaceRoot);
+  const reservedTargetNames = new Set<string>([
+    TARGET_NAME,
+    ...discoveredTargets.map((t) => t.name),
+    ...(pipeline === 'framework' ? OPENPEACH_SDK_PRODUCTS : []),
+  ]);
+  const localPackageTargets = discoverLocalSwiftPackageTargets(scan.rootDir, reservedTargetNames);
+  const localOwnedSwiftFiles = collectLocalOwnedSwiftFiles(localPackageTargets, scan.rootDir);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
@@ -2148,14 +3116,25 @@ export function prepareEphemeralSwiftWasmPackage(
   const sdkPackageDir = path.join(workspaceRoot, 'swift/OpenPeachSDK');
   const packageSwiftContent =
     pipeline === 'framework'
-      ? generateFrameworkPackageSwift(sdkPackageDir, appLanguageMode, resolvedExternalDependencies)
-      : generatePackageSwift(discoveredTargets, appLanguageMode, resolvedExternalDependencies);
+      ? generateFrameworkPackageSwift(
+          sdkPackageDir,
+          appLanguageMode,
+          resolvedExternalDependencies,
+          localPackageTargets
+        )
+      : generatePackageSwift(
+          discoveredTargets,
+          appLanguageMode,
+          resolvedExternalDependencies,
+          localPackageTargets
+        );
   const packageSwiftPath = path.join(cacheDir, 'Package.swift');
   writeFileIfChanged(packageSwiftPath, packageSwiftContent);
 
   const bridgePath = path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift');
   if (pipeline === 'framework') {
-    syncAppSources(cacheDir, scan, 'framework');
+    syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'framework');
+    syncAppSources(cacheDir, scan, 'framework', localOwnedSwiftFiles);
     const fwBridge = generateFrameworkWasmBridgeSwift(scan);
     if (fwBridge !== null) {
       writeFileIfChanged(bridgePath, fwBridge);
@@ -2164,7 +3143,8 @@ export function prepareEphemeralSwiftWasmPackage(
     }
   } else {
     syncSdkTargetSymlinks(cacheDir, discoveredTargets);
-    syncAppSources(cacheDir, scan, 'legacy');
+    syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'legacy');
+    syncAppSources(cacheDir, scan, 'legacy', localOwnedSwiftFiles);
     writeFileIfChanged(bridgePath, generateWasmBridgeSwift(scan));
   }
   const resourceFiles = syncJsonResources(cacheDir, scan);
@@ -2176,6 +3156,7 @@ export function prepareEphemeralSwiftWasmPackage(
     packageSwiftPath,
     packageSwiftContent,
     discoveredTargets,
+    localPackageTargets,
     appLanguageMode,
     pipeline,
     resolvedExternalDependencies,
@@ -2211,6 +3192,12 @@ export function computeProjectSwiftWasmContentHash(
   const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const discoveredTargets =
     pipeline === 'framework' ? [] : discoverAvailableSdkTargets(workspaceRoot);
+  const reservedTargetNames = new Set<string>([
+    TARGET_NAME,
+    ...discoveredTargets.map((t) => t.name),
+    ...(pipeline === 'framework' ? OPENPEACH_SDK_PRODUCTS : []),
+  ]);
+  const localPackageTargets = discoverLocalSwiftPackageTargets(scan.rootDir, reservedTargetNames);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
@@ -2220,15 +3207,27 @@ export function computeProjectSwiftWasmContentHash(
       : null;
   const packageSwift =
     pipeline === 'framework'
-      ? generateFrameworkPackageSwift(sdkInfo!.sdkPackageDir, appLanguageMode, resolvedExternalDependencies)
-      : generatePackageSwift(discoveredTargets, appLanguageMode, resolvedExternalDependencies);
+      ? generateFrameworkPackageSwift(
+          sdkInfo!.sdkPackageDir,
+          appLanguageMode,
+          resolvedExternalDependencies,
+          localPackageTargets
+        )
+      : generatePackageSwift(
+          discoveredTargets,
+          appLanguageMode,
+          resolvedExternalDependencies,
+          localPackageTargets
+        );
   const compilerFlags = [
     ...DEFAULT_SWIFTWASM_COMPILER_FLAGS,
     ...(options.compilerFlags ?? []),
   ];
   const toolchainHash =
     pipeline === 'framework'
-      ? sha256Hex(`pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\n`)
+      ? sha256Hex(
+          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\n`
+        )
       : computeToolchainHash(
           workspaceRoot,
           swiftSdk,
@@ -2236,7 +3235,8 @@ export function computeProjectSwiftWasmContentHash(
           scan.rootViewName,
           discoveredTargets,
           appLanguageMode,
-          resolvedExternalDependencies
+          resolvedExternalDependencies,
+          localPackageTargets
         );
   const contentHash = computeSwiftWasmContentHash({
     sourceSha256: scan.sourceSha256,
@@ -2284,6 +3284,13 @@ function planSwiftWasmBuild(
     pipeline === 'framework'
       ? [...OPENPEACH_SDK_PRODUCTS]
       : discoveredTargets.map((t) => t.name);
+  const reservedTargetNames = new Set<string>([
+    TARGET_NAME,
+    ...discoveredTargets.map((t) => t.name),
+    ...(pipeline === 'framework' ? OPENPEACH_SDK_PRODUCTS : []),
+  ]);
+  const localPackageTargets = discoverLocalSwiftPackageTargets(scan.rootDir, reservedTargetNames);
+  const localOwnedSwiftFiles = collectLocalOwnedSwiftFiles(localPackageTargets, scan.rootDir);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
@@ -2296,8 +3303,18 @@ function planSwiftWasmBuild(
     : undefined;
   const packageSwiftContent =
     pipeline === 'framework'
-      ? generateFrameworkPackageSwift(sdkInfo!.sdkPackageDir, appLanguageMode, resolvedExternalDependencies)
-      : generatePackageSwift(discoveredTargets, appLanguageMode, resolvedExternalDependencies);
+      ? generateFrameworkPackageSwift(
+          sdkInfo!.sdkPackageDir,
+          appLanguageMode,
+          resolvedExternalDependencies,
+          localPackageTargets
+        )
+      : generatePackageSwift(
+          discoveredTargets,
+          appLanguageMode,
+          resolvedExternalDependencies,
+          localPackageTargets
+        );
   const compilerFlags = [
     ...DEFAULT_SWIFTWASM_COMPILER_FLAGS,
     ...(options.compilerFlags ?? []),
@@ -2305,7 +3322,9 @@ function planSwiftWasmBuild(
 
   const toolchainHash =
     pipeline === 'framework'
-      ? sha256Hex(`pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\n`)
+      ? sha256Hex(
+          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\n`
+        )
       : computeToolchainHash(
           workspaceRoot,
           swiftSdk,
@@ -2313,7 +3332,8 @@ function planSwiftWasmBuild(
           scan.rootViewName,
           discoveredTargets,
           appLanguageMode,
-          resolvedExternalDependencies
+          resolvedExternalDependencies,
+          localPackageTargets
         );
   const contentHash = computeSwiftWasmContentHash({
     sourceSha256: scan.sourceSha256,
@@ -2417,7 +3437,8 @@ function planSwiftWasmBuild(
     const bridgePath = path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift');
 
     if (pipeline === 'framework') {
-      syncAppSources(cacheDir, scan, 'framework');
+      syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'framework');
+      syncAppSources(cacheDir, scan, 'framework', localOwnedSwiftFiles);
       const fwBridge = generateFrameworkWasmBridgeSwift(scan);
       if (fwBridge !== null) {
         writeFileIfChanged(bridgePath, fwBridge);
@@ -2429,8 +3450,9 @@ function planSwiftWasmBuild(
       }
     } else {
       syncSdkTargetSymlinks(cacheDir, discoveredTargets);
+      syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'legacy');
       // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift
-      syncAppSources(cacheDir, scan, 'legacy');
+      syncAppSources(cacheDir, scan, 'legacy', localOwnedSwiftFiles);
       writeFileIfChanged(bridgePath, generateWasmBridgeSwift(scan));
     }
 
