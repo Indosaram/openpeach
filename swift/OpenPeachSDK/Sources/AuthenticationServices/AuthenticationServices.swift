@@ -5,11 +5,19 @@
 
 import Foundation
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
 
 // MARK: - Presentation Anchor
 
 public typealias ASPresentationAnchor = UIWindow
+#else
+// MARK: - Presentation Anchor
+
+public final class ASPresentationAnchor: @unchecked Sendable {
+    public init() {}
+}
+#endif
 
 // MARK: - Errors & Scopes
 
