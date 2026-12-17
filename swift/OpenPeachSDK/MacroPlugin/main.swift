@@ -4,6 +4,9 @@ import Foundation
 /// Implements Swift's length-prefixed JSON macro plugin protocol (protocolVersion 1) for:
 ///   - `OpenPeachPreviewMacros.PreviewMacro` (`#Preview`)
 ///   - `OpenPeachSwiftDataMacros.ModelMacro` (`@Model` attached member + extension macro)
+///   - `OpenPeachSwiftDataMacros.AttributeMacro` (`@Attribute` attached peer macro)
+///   - `OpenPeachSwiftDataMacros.RelationshipMacro` (`@Relationship` attached peer macro)
+///   - `OpenPeachSwiftDataMacros.TransientMacro` (`@Transient` attached peer macro)
 ///   - `OpenPeachSwiftDataMacros.PredicateMacro` (`#Predicate` freestanding expression macro)
 
 private func readExact(_ count: Int) -> Data? {
@@ -428,6 +431,15 @@ while let header = readExact(8) {
             writeMessage([
                 "expandMacroResult": [
                     "expandedSource": expanded,
+                    "diagnostics": []
+                ]
+            ])
+        } else if moduleName == "OpenPeachSwiftDataMacros"
+            && (typeName == "AttributeMacro" || typeName == "RelationshipMacro" || typeName == "TransientMacro")
+        {
+            writeMessage([
+                "expandMacroResult": [
+                    "expandedSource": "",
                     "diagnostics": []
                 ]
             ])

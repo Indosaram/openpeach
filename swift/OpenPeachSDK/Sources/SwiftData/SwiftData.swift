@@ -1,6 +1,200 @@
 import Foundation
 import SwiftUI
 
+// MARK: - Schema Options & SwiftData Macros
+
+public enum Schema {
+    public enum Attribute {
+        public struct Option: Equatable, Hashable, Sendable {
+            public let rawValue: String
+
+            public init(rawValue: String) {
+                self.rawValue = rawValue
+            }
+
+            public static let unique = Option(rawValue: "unique")
+            public static let externalStorage = Option(rawValue: "externalStorage")
+            public static let allowsCloudEncryption = Option(rawValue: "allowsCloudEncryption")
+            public static let spotlight = Option(rawValue: "spotlight")
+            public static let ephemeral = Option(rawValue: "ephemeral")
+            public static let preserveValueOnDeletion = Option(rawValue: "preserveValueOnDeletion")
+
+            public static func transformable(by transformerName: String) -> Option {
+                Option(rawValue: "transformable:\(transformerName)")
+            }
+        }
+    }
+
+    public enum Relationship {
+        public enum DeleteRule: String, Equatable, Hashable, Sendable {
+            case nullify
+            case cascade
+            case deny
+            case noAction
+        }
+
+        public struct Option: Equatable, Hashable, Sendable {
+            public let rawValue: String
+
+            public init(rawValue: String) {
+                self.rawValue = rawValue
+            }
+
+            public static let unique = Option(rawValue: "unique")
+        }
+    }
+}
+
+@attached(
+    member,
+    names:
+        named(persistentModelID),
+        named(modelContext),
+        named(schemaMetadata),
+        named(encodeModelProperties),
+        named(notifyModelPropertyChanged),
+        named(init)
+)
+@attached(extension, conformances: PersistentModel)
+public macro Model() = #externalMacro(
+    module: "OpenPeachSwiftDataMacros",
+    type: "ModelMacro"
+)
+
+@attached(peer)
+public macro Attribute(
+    _ options: Schema.Attribute.Option...,
+    originalName: String? = nil,
+    hashModifier: String? = nil
+) = #externalMacro(
+    module: "OpenPeachSwiftDataMacros",
+    type: "AttributeMacro"
+)
+
+@attached(peer)
+public macro Relationship(
+    _ options: Schema.Relationship.Option...,
+    deleteRule: Schema.Relationship.DeleteRule = .nullify,
+    minimumModelCount: Int? = 0,
+    maximumModelCount: Int? = 0,
+    originalName: String? = nil,
+    inverse: AnyKeyPath? = nil,
+    hashModifier: String? = nil
+) = #externalMacro(
+    module: "OpenPeachSwiftDataMacros",
+    type: "RelationshipMacro"
+)
+
+@attached(peer)
+public macro Transient() = #externalMacro(
+    module: "OpenPeachSwiftDataMacros",
+    type: "TransientMacro"
+)
+
+@freestanding(expression)
+public macro Predicate<T>(
+    _ body: (T) -> Bool
+) -> Predicate<T> = #externalMacro(
+    module: "OpenPeachSwiftDataMacros",
+    type: "PredicateMacro"
+)
+
+// MARK: - Value Encoding / Decoding Helpers for @Model Macro
+
+public protocol _OpenPeachOptionalProtocol {
+    static var _wrappedNilValue: Self { get }
+    static func _decodeWrapped(_ raw: Any?) -> Self
+    func _unwrapForEncoding() -> Any?
+}
+
+extension Optional: _OpenPeachOptionalProtocol {
+    public static var _wrappedNilValue: Optional<Wrapped> { nil }
+
+    public static func _decodeWrapped(_ raw: Any?) -> Optional<Wrapped> {
+        if raw == nil || raw is NSNull {
+            return nil
+        }
+        return decodeSwiftDataValue(raw, as: Wrapped.self)
+    }
+
+    public func _unwrapForEncoding() -> Any? {
+        switch self {
+        case .none: return nil
+        case .some(let wrapped): return encodeSwiftDataValue(wrapped)
+        }
+    }
+}
+
+public func encodeSwiftDataValue(_ value: Any) -> Any {
+    if let opt = value as? _OpenPeachOptionalProtocol {
+        return opt._unwrapForEncoding() ?? NSNull()
+    }
+    if let s = value as? String { return s }
+    if let i = value as? Int { return i }
+    if let i64 = value as? Int64 { return i64 }
+    if let d = value as? Double { return d.isFinite ? d : 0.0 }
+    if let f = value as? Float { return f.isFinite ? Double(f) : 0.0 }
+    if let b = value as? Bool { return b }
+    if let date = value as? Date { return date.timeIntervalSince1970 }
+    if let uuid = value as? UUID { return uuid.uuidString }
+    if let data = value as? Data { return data.base64EncodedString() }
+    if let arr = value as? [String] { return arr }
+    if let arr = value as? [Int] { return arr }
+    if let arr = value as? [Double] { return arr }
+    return String(describing: value)
+}
+
+public func decodeSwiftDataValue<T>(_ raw: Any?, as type: T.Type) -> T {
+    if let optType = T.self as? _OpenPeachOptionalProtocol.Type {
+        return optType._decodeWrapped(raw) as! T
+    }
+    if let direct = raw as? T {
+        return direct
+    }
+    if T.self == String.self {
+        return (raw.map { String(describing: $0) } ?? "") as! T
+    }
+    if T.self == Int.self {
+        if let d = raw as? Double { return Int(d) as! T }
+        if let s = raw as? String, let parsed = Int(s) { return parsed as! T }
+        return 0 as! T
+    }
+    if T.self == Int64.self {
+        if let i = raw as? Int { return Int64(i) as! T }
+        return Int64(0) as! T
+    }
+    if T.self == Double.self {
+        if let i = raw as? Int { return Double(i) as! T }
+        if let s = raw as? String, let parsed = Double(s) { return parsed as! T }
+        return 0.0 as! T
+    }
+    if T.self == Float.self {
+        if let d = raw as? Double { return Float(d) as! T }
+        return Float(0.0) as! T
+    }
+    if T.self == Bool.self {
+        if let i = raw as? Int { return (i != 0) as! T }
+        if let s = raw as? String { return (s.lowercased() == "true" || s == "1") as! T }
+        return false as! T
+    }
+    if T.self == Date.self {
+        if let d = raw as? Double { return Date(timeIntervalSince1970: d) as! T }
+        return Date(timeIntervalSince1970: 0) as! T
+    }
+    if T.self == UUID.self {
+        if let s = raw as? String, let uuid = UUID(uuidString: s) { return uuid as! T }
+        return UUID() as! T
+    }
+    if T.self == Data.self {
+        if let s = raw as? String, let data = Data(base64Encoded: s) { return data as! T }
+        return Data() as! T
+    }
+    if T.self == [String].self { return [String]() as! T }
+    if T.self == [Int].self { return [Int]() as! T }
+    if T.self == [Double].self { return [Double]() as! T }
+    fatalError("OpenPeachSwiftData: Unsupported property type \(T.self) for value \(String(describing: raw))")
+}
+
 // MARK: - Schema & PersistentIdentifier
 
 public struct SchemaPropertyMetadata: Equatable, Hashable, Sendable {
@@ -56,9 +250,16 @@ public extension PersistentModel {
 
 public struct Predicate<T>: @unchecked Sendable {
     private let evaluator: (T) -> Bool
+    public let sourceExpression: String?
 
     public init(_ evaluator: @escaping (T) -> Bool) {
         self.evaluator = evaluator
+        self.sourceExpression = nil
+    }
+
+    public init(evaluate: @escaping (T) -> Bool, sourceExpression: String? = nil) {
+        self.evaluator = evaluate
+        self.sourceExpression = sourceExpression
     }
 
     public func evaluate(_ value: T) -> Bool {
@@ -149,6 +350,8 @@ public final class ModelContext: @unchecked Sendable {
     }
 
     public func save() throws {}
+
+    public func notifyModelMutated(_ model: any PersistentModel, propertyName: String) {}
 
     public func fetch<T: PersistentModel>(_ descriptor: FetchDescriptor<T> = FetchDescriptor<T>()) throws -> [T] {
         let entity = T.entityName

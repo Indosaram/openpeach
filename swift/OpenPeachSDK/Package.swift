@@ -11,7 +11,7 @@
 import PackageDescription
 
 let sdkTargets: [Target.Dependency] = [
-    "OpenPeachCommit", "OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit", "Combine", "UniformTypeIdentifiers", "OSLog",
+    "OpenPeachCommit", "OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit", "Combine", "UniformTypeIdentifiers", "OSLog", "os",
 ]
 
 let allSDKTargets: [Target.Dependency] = sdkTargets + [
@@ -25,6 +25,12 @@ let allSDKTargets: [Target.Dependency] = sdkTargets + [
     "PhotosUI",
     "Charts",
     "SwiftData",
+    "StoreKit",
+    "AuthenticationServices",
+    "WeatherKit",
+    "ActivityKit",
+    "AppIntents",
+    "WidgetKit",
 ]
 
 let package = Package(
@@ -43,12 +49,19 @@ let package = Package(
         .library(name: "CoreBluetooth", targets: ["CoreBluetooth"]),
         .library(name: "UniformTypeIdentifiers", targets: ["UniformTypeIdentifiers"]),
         .library(name: "OSLog", targets: ["OSLog"]),
+        .library(name: "os", targets: ["os"]),
         .library(name: "Combine", targets: ["Combine"]),
         .library(name: "MapKit", targets: ["MapKit"]),
         .library(name: "AVKit", targets: ["AVKit"]),
         .library(name: "PhotosUI", targets: ["PhotosUI"]),
         .library(name: "Charts", targets: ["Charts"]),
         .library(name: "SwiftData", targets: ["SwiftData"]),
+        .library(name: "StoreKit", targets: ["StoreKit"]),
+        .library(name: "AuthenticationServices", targets: ["AuthenticationServices"]),
+        .library(name: "WeatherKit", targets: ["WeatherKit"]),
+        .library(name: "ActivityKit", targets: ["ActivityKit"]),
+        .library(name: "AppIntents", targets: ["AppIntents"]),
+        .library(name: "WidgetKit", targets: ["WidgetKit"]),
         .library(name: "ExpoModulesCore", targets: ["ExpoModulesCore"]),
     ],
     targets: [
@@ -87,11 +100,29 @@ let package = Package(
             exclude: ["HostBridge"]
         ),
         .target(name: "OSLog"),
+        .target(
+            name: "osHostBridge",
+            path: "Sources/os/HostBridge"
+        ),
+        .target(
+            name: "os",
+            dependencies: [
+                "OSLog",
+                .target(name: "osHostBridge", condition: .when(platforms: [.macOS])),
+            ],
+            exclude: ["HostBridge"]
+        ),
         .target(name: "MapKit", dependencies: ["CoreLocation", "CoreGraphics", "UIKit", "SwiftUI"]),
         .target(name: "AVKit", dependencies: ["UIKit", "SwiftUI"]),
         .target(name: "PhotosUI", dependencies: ["UIKit", "SwiftUI"]),
         .target(name: "Charts", dependencies: ["CoreGraphics", "QuartzCore", "UIKit", "SwiftUI"]),
         .target(name: "SwiftData", dependencies: ["SwiftUI"]),
+        .target(name: "StoreKit", dependencies: ["SwiftUI"]),
+        .target(name: "AuthenticationServices", dependencies: ["UIKit", "SwiftUI"]),
+        .target(name: "WeatherKit", dependencies: ["CoreLocation"]),
+        .target(name: "ActivityKit"),
+        .target(name: "AppIntents", dependencies: ["SwiftUI"]),
+        .target(name: "WidgetKit", dependencies: ["CoreGraphics", "SwiftUI", "AppIntents", "ActivityKit"]),
         // Phase 4: Clean-room ExpoModulesCore wasm32 port + HapticsModule + FontModule.
         .target(
             name: "ExpoModulesCore",
@@ -106,7 +137,24 @@ let package = Package(
         .testTarget(name: "CoreTextTests", dependencies: sdkTargets),
         .testTarget(name: "UIKitTests", dependencies: sdkTargets),
         .testTarget(name: "SwiftUITests", dependencies: allSDKTargets),
-        .testTarget(name: "AppleShimTests", dependencies: ["UniformTypeIdentifiers", "OSLog", "Combine"]),
+        .testTarget(
+            name: "AppleShimTests",
+            dependencies: [
+                "UniformTypeIdentifiers",
+                "OSLog",
+                "Combine",
+                "CoreLocation",
+                "StoreKit",
+                "AuthenticationServices",
+                "WeatherKit",
+                "ActivityKit",
+                "AppIntents",
+                "WidgetKit",
+                "SwiftUI",
+                "UIKit",
+                "os",
+            ]
+        ),
         .testTarget(name: "ExpoModulesCoreTests", dependencies: sdkTargets + ["ExpoModulesCore"]),
     ]
 )

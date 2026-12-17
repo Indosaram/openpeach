@@ -228,3 +228,77 @@ public struct Logger: Sendable {
         log(level: .fault, message)
     }
 }
+
+public func os_log(_ type: OSLogType = .default, log: OSLog = .default, _ message: String) {
+    Logger(log).log(level: type, OSLogMessage(stringLiteral: message))
+}
+
+public struct OSAllocatedUnfairLock<State>: @unchecked Sendable {
+    private final class Storage: @unchecked Sendable {
+        let lock = NSLock()
+        var state: State
+
+        init(state: State) {
+            self.state = state
+        }
+    }
+
+    private let storage: Storage
+
+    public init(initialState: State) {
+        self.storage = Storage(state: initialState)
+    }
+
+    public init(uncheckedState initialState: State) {
+        self.storage = Storage(state: initialState)
+    }
+
+    public func withLock<R>(_ body: (inout State) throws -> R) rethrows -> R {
+        storage.lock.lock()
+        defer { storage.lock.unlock() }
+        return try body(&storage.state)
+    }
+
+    public func withLockUnchecked<R>(_ body: (inout State) throws -> R) rethrows -> R {
+        storage.lock.lock()
+        defer { storage.lock.unlock() }
+        return try body(&storage.state)
+    }
+
+    public func withLockIfAvailable<R>(_ body: (inout State) throws -> R) rethrows -> R? {
+        guard storage.lock.try() else { return nil }
+        defer { storage.lock.unlock() }
+        return try body(&storage.state)
+    }
+
+    public func lock() {
+        storage.lock.lock()
+    }
+
+    public func unlock() {
+        storage.lock.unlock()
+    }
+
+    public func lockIfAvailable() -> Bool {
+        storage.lock.try()
+    }
+}
+
+public extension OSAllocatedUnfairLock where State == Void {
+    init() {
+        self.init(initialState: ())
+    }
+
+    func withLock<R>(_ body: () throws -> R) rethrows -> R {
+        storage.lock.lock()
+        defer { storage.lock.unlock() }
+        return try body()
+    }
+
+    func withLockIfAvailable<R>(_ body: () throws -> R) rethrows -> R? {
+        guard storage.lock.try() else { return nil }
+        defer { storage.lock.unlock() }
+        return try body()
+    }
+}
+

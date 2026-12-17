@@ -1,0 +1,387 @@
+// Clean-room AuthenticationServices shim for OpenPeachSDK (host + wasm32).
+// Provides ASAuthorization, ASAuthorizationAppleIDProvider, ASAuthorizationAppleIDCredential,
+// ASAuthorizationController (+ Delegate & PresentationContextProviding),
+// ASWebAuthenticationSession, and SignInWithAppleButton.
+
+import Foundation
+import SwiftUI
+import UIKit
+
+// MARK: - Presentation Anchor
+
+public typealias ASPresentationAnchor = UIWindow
+
+// MARK: - Errors & Scopes
+
+public struct ASAuthorizationError: Error, Equatable, Hashable, Sendable {
+    public enum Code: Int, Equatable, Hashable, Sendable {
+        case unknown = 1000
+        case canceled = 1001
+        case invalidResponse = 1002
+        case notHandled = 1003
+        case failed = 1004
+        case notInteractive = 1005
+    }
+
+    public let code: Code
+
+    public init(_ code: Code) {
+        self.code = code
+    }
+
+    public static let unknown = ASAuthorizationError(.unknown)
+    public static let canceled = ASAuthorizationError(.canceled)
+    public static let invalidResponse = ASAuthorizationError(.invalidResponse)
+    public static let notHandled = ASAuthorizationError(.notHandled)
+    public static let failed = ASAuthorizationError(.failed)
+    public static let notInteractive = ASAuthorizationError(.notInteractive)
+}
+
+public struct ASWebAuthenticationSessionError: Error, Equatable, Hashable, Sendable {
+    public enum Code: Int, Equatable, Hashable, Sendable {
+        case canceledLogin = 1
+        case presentationContextNotProvided = 2
+        case presentationContextInvalid = 3
+    }
+
+    public let code: Code
+
+    public init(_ code: Code) {
+        self.code = code
+    }
+
+    public static let canceledLogin = ASWebAuthenticationSessionError(.canceledLogin)
+    public static let presentationContextNotProvided = ASWebAuthenticationSessionError(.presentationContextNotProvided)
+    public static let presentationContextInvalid = ASWebAuthenticationSessionError(.presentationContextInvalid)
+}
+
+public struct ASAuthorizationScope: RawRepresentable, Equatable, Hashable, Sendable {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public static let fullName = ASAuthorizationScope(rawValue: "name")
+    public static let email = ASAuthorizationScope(rawValue: "email")
+}
+
+public enum ASUserDetectionStatus: Int, Equatable, Hashable, Sendable {
+    case unsupported = 0
+    case unknown = 1
+    case likelyReal = 2
+}
+
+// MARK: - Provider / Request / Credential Base Protocols & Classes
+
+public protocol ASAuthorizationProvider: AnyObject {}
+
+public protocol ASAuthorizationCredential: AnyObject {}
+
+open class ASAuthorizationRequest: @unchecked Sendable {
+    public let provider: ASAuthorizationProvider
+
+    public init(provider: ASAuthorizationProvider) {
+        self.provider = provider
+    }
+}
+
+public final class ASAuthorization: @unchecked Sendable {
+    public struct OpenIDOperation: RawRepresentable, Equatable, Hashable, Sendable {
+        public let rawValue: String
+        public init(rawValue: String) { self.rawValue = rawValue }
+
+        public static let operationImplicit = OpenIDOperation(rawValue: "implicit")
+        public static let operationLogin = OpenIDOperation(rawValue: "login")
+        public static let operationRefresh = OpenIDOperation(rawValue: "refresh")
+        public static let operationLogout = OpenIDOperation(rawValue: "logout")
+    }
+
+    public let provider: ASAuthorizationProvider
+    public let credential: ASAuthorizationCredential
+
+    public init(provider: ASAuthorizationProvider, credential: ASAuthorizationCredential) {
+        self.provider = provider
+        self.credential = credential
+    }
+}
+
+// MARK: - Apple ID Provider, Request, Credential
+
+public final class ASAuthorizationAppleIDRequest: ASAuthorizationRequest, @unchecked Sendable {
+    public var requestedScopes: [ASAuthorizationScope]?
+    public var requestedOperation: ASAuthorization.OpenIDOperation = .operationImplicit
+    public var user: String?
+    public var state: String?
+    public var nonce: String?
+}
+
+public final class ASAuthorizationAppleIDCredential: ASAuthorizationCredential, @unchecked Sendable {
+    public let user: String
+    public let email: String?
+    public let fullName: PersonNameComponents?
+    public let identityToken: Data?
+    public let authorizationCode: Data?
+    public let state: String?
+    public let authorizedScopes: [ASAuthorizationScope]
+    public let realUserStatus: ASUserDetectionStatus
+
+    public init(
+        user: String,
+        email: String? = nil,
+        fullName: PersonNameComponents? = nil,
+        identityToken: Data? = nil,
+        authorizationCode: Data? = nil,
+        state: String? = nil,
+        authorizedScopes: [ASAuthorizationScope] = [],
+        realUserStatus: ASUserDetectionStatus = .likelyReal
+    ) {
+        self.user = user
+        self.email = email
+        self.fullName = fullName
+        self.identityToken = identityToken
+        self.authorizationCode = authorizationCode
+        self.state = state
+        self.authorizedScopes = authorizedScopes
+        self.realUserStatus = realUserStatus
+    }
+}
+
+public final class ASAuthorizationAppleIDProvider: ASAuthorizationProvider, @unchecked Sendable {
+    public enum CredentialState: Int, Equatable, Hashable, Sendable {
+        case revoked = 0
+        case authorized = 1
+        case notFound = 2
+        case transferred = 3
+    }
+
+    public init() {}
+
+    public func createRequest() -> ASAuthorizationAppleIDRequest {
+        ASAuthorizationAppleIDRequest(provider: self)
+    }
+
+    public func getCredentialState(
+        forUserID userID: String,
+        completion: @escaping @Sendable (CredentialState, Error?) -> Void
+    ) {
+        completion(userID.isEmpty ? .notFound : .authorized, nil)
+    }
+
+    public func credentialState(forUserID userID: String) async throws -> CredentialState {
+        userID.isEmpty ? .notFound : .authorized
+    }
+}
+
+// MARK: - Password Provider / Credential
+
+public final class ASAuthorizationPasswordRequest: ASAuthorizationRequest, @unchecked Sendable {}
+
+public final class ASAuthorizationPasswordProvider: ASAuthorizationProvider, @unchecked Sendable {
+    public init() {}
+
+    public func createRequest() -> ASAuthorizationPasswordRequest {
+        ASAuthorizationPasswordRequest(provider: self)
+    }
+}
+
+public final class ASPasswordCredential: ASAuthorizationCredential, @unchecked Sendable {
+    public let user: String
+    public let password: String
+
+    public init(user: String, password: String) {
+        self.user = user
+        self.password = password
+    }
+}
+
+// MARK: - Authorization Controller
+
+public protocol ASAuthorizationControllerDelegate: AnyObject {
+    func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithAuthorization authorization: ASAuthorization
+    )
+    func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithError error: Error
+    )
+}
+
+public extension ASAuthorizationControllerDelegate {
+    func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithAuthorization authorization: ASAuthorization
+    ) {}
+
+    func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithError error: Error
+    ) {}
+}
+
+public protocol ASAuthorizationControllerPresentationContextProviding: AnyObject {
+    func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor
+}
+
+public final class ASAuthorizationController: @unchecked Sendable {
+    public let authorizationRequests: [ASAuthorizationRequest]
+    public weak var delegate: ASAuthorizationControllerDelegate?
+    public weak var presentationContextProvider: ASAuthorizationControllerPresentationContextProviding?
+
+    public init(authorizationRequests: [ASAuthorizationRequest]) {
+        self.authorizationRequests = authorizationRequests
+    }
+
+    public func performRequests() {
+        guard let first = authorizationRequests.first else {
+            delegate?.authorizationController(controller: self, didCompleteWithError: ASAuthorizationError.notHandled)
+            return
+        }
+        if let appleReq = first as? ASAuthorizationAppleIDRequest {
+            let credential = ASAuthorizationAppleIDCredential(
+                user: appleReq.user ?? "openpeach-apple-user",
+                email: "user@example.com",
+                fullName: PersonNameComponents(givenName: "OpenPeach", familyName: "User"),
+                state: appleReq.state,
+                authorizedScopes: appleReq.requestedScopes ?? []
+            )
+            let auth = ASAuthorization(provider: appleReq.provider, credential: credential)
+            delegate?.authorizationController(controller: self, didCompleteWithAuthorization: auth)
+        } else {
+            delegate?.authorizationController(controller: self, didCompleteWithError: ASAuthorizationError.notHandled)
+        }
+    }
+
+    public func performAutoFillAssistedRequests() {
+        performRequests()
+    }
+
+    public func cancel() {
+        delegate?.authorizationController(controller: self, didCompleteWithError: ASAuthorizationError.canceled)
+    }
+}
+
+// MARK: - ASWebAuthenticationSession
+
+public protocol ASWebAuthenticationPresentationContextProviding: AnyObject {
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor
+}
+
+public final class ASWebAuthenticationSession: @unchecked Sendable {
+    public typealias CompletionHandler = (URL?, Error?) -> Void
+
+    public let url: URL
+    public let callbackURLScheme: String?
+    public var prefersEphemeralWebBrowserSession: Bool = false
+    public weak var presentationContextProvider: ASWebAuthenticationPresentationContextProviding?
+    private let completionHandler: CompletionHandler
+    private var isStarted = false
+
+    public init(
+        url URL: URL,
+        callbackURLScheme: String?,
+        completionHandler: @escaping CompletionHandler
+    ) {
+        self.url = URL
+        self.callbackURLScheme = callbackURLScheme
+        self.completionHandler = completionHandler
+    }
+
+    @discardableResult
+    public func start() -> Bool {
+        isStarted = true
+        return true
+    }
+
+    public func cancel() {
+        if isStarted {
+            isStarted = false
+            completionHandler(nil, ASWebAuthenticationSessionError.canceledLogin)
+        }
+    }
+}
+
+public struct WebAuthenticationSession: Sendable {
+    public init() {}
+
+    public func authenticate(
+        using url: URL,
+        callbackURLScheme: String,
+        preferredBrowserSession: BrowserSession = .shared
+    ) async throws -> URL {
+        url
+    }
+
+    public enum BrowserSession: Sendable {
+        case shared
+        case ephemeral
+    }
+}
+
+private struct WebAuthenticationSessionKey: EnvironmentKey {
+    static let defaultValue = WebAuthenticationSession()
+}
+
+public extension EnvironmentValues {
+    var webAuthenticationSession: WebAuthenticationSession {
+        get { self[WebAuthenticationSessionKey.self] }
+        set { self[WebAuthenticationSessionKey.self] = newValue }
+    }
+}
+
+// MARK: - SignInWithAppleButton
+
+public struct SignInWithAppleButton: View {
+    public enum Label: String, Equatable, Hashable, Sendable {
+        case signIn = "Sign in with Apple"
+        case `continue` = "Continue with Apple"
+        case signUp = "Sign up with Apple"
+    }
+
+    public enum Style: Equatable, Hashable, Sendable {
+        case black
+        case white
+        case whiteOutline
+    }
+
+    public let label: Label
+    private let onRequest: (ASAuthorizationAppleIDRequest) -> Void
+    private let onCompletion: (Result<ASAuthorization, Error>) -> Void
+
+    public init(
+        _ label: Label = .signIn,
+        onRequest: @escaping (ASAuthorizationAppleIDRequest) -> Void,
+        onCompletion: @escaping (Result<ASAuthorization, Error>) -> Void
+    ) {
+        self.label = label
+        self.onRequest = onRequest
+        self.onCompletion = onCompletion
+    }
+
+    public func triggerSignIn() {
+        let provider = ASAuthorizationAppleIDProvider()
+        let request = provider.createRequest()
+        onRequest(request)
+        let credential = ASAuthorizationAppleIDCredential(
+            user: request.user ?? "openpeach-apple-user",
+            email: "user@example.com",
+            fullName: PersonNameComponents(givenName: "OpenPeach", familyName: "User"),
+            state: request.state,
+            authorizedScopes: request.requestedScopes ?? []
+        )
+        onCompletion(.success(ASAuthorization(provider: provider, credential: credential)))
+    }
+
+    public var body: some View {
+        Button(label.rawValue) {
+            triggerSignIn()
+        }
+    }
+}
+
+public extension View {
+    func signInWithAppleButtonStyle(_ style: SignInWithAppleButton.Style) -> some View {
+        self
+    }
+}

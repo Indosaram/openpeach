@@ -43,12 +43,19 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'CoreBluetooth',
   'UniformTypeIdentifiers',
   'OSLog',
+  'os',
   'Combine',
   'MapKit',
   'AVKit',
   'PhotosUI',
   'Charts',
   'SwiftData',
+  'StoreKit',
+  'AuthenticationServices',
+  'WeatherKit',
+  'ActivityKit',
+  'AppIntents',
+  'WidgetKit',
 ] as const;
 
 export const DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS = [
@@ -144,7 +151,14 @@ export const OPTIONAL_APPLE_FRAMEWORK_TARGETS: readonly AppleFrameworkTargetSpec
   { name: 'CoreBluetooth', dependencies: [] },
   { name: 'UniformTypeIdentifiers', dependencies: [] },
   { name: 'OSLog', dependencies: [] },
+  { name: 'os', dependencies: ['OSLog'] },
   { name: 'Combine', dependencies: [] },
+  { name: 'StoreKit', dependencies: ['SwiftUI'] },
+  { name: 'AuthenticationServices', dependencies: ['SwiftUI'] },
+  { name: 'WeatherKit', dependencies: ['CoreLocation'] },
+  { name: 'ActivityKit', dependencies: [] },
+  { name: 'AppIntents', dependencies: ['SwiftUI'] },
+  { name: 'WidgetKit', dependencies: ['SwiftUI', 'AppIntents', 'ActivityKit'] },
 ];
 
 export interface SwiftCompilerDiagnostic {
@@ -3493,8 +3507,8 @@ function planSwiftWasmBuild(
     // 3. Sync bundled JSON resources
     const resourceFiles = syncJsonResources(cacheDir, scan);
 
-    // 4. Ensure host macro plugin for `#Preview` and optional `SwiftData` (`@Model`) support (legacy SwiftUI)
-    const macroBin = pipeline === 'legacy' ? ensureMacroPluginBinary(workspaceRoot) : null;
+    // 4. Ensure host macro plugin for `#Preview` and `SwiftData` (`@Model`/`@Attribute`/`@Relationship`/`@Transient`/`#Predicate`)
+    const macroBin = ensureMacroPluginBinary(workspaceRoot);
 
     // 5. Compile with SwiftWasm SDK
     const swiftExec = resolveSwiftExecutable();
@@ -3510,6 +3524,9 @@ function planSwiftWasmBuild(
 
     if (macroBin) {
       const macroModules = new Set<string>(['OpenPeachPreviewMacros']);
+      if (pipeline === 'framework') {
+        macroModules.add('OpenPeachSwiftDataMacros');
+      }
       for (const target of discoveredTargets) {
         if (target.usesMacroPlugin && target.macroPluginModules) {
           for (const modName of target.macroPluginModules) {

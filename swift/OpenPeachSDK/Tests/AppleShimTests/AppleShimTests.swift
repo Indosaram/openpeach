@@ -1,10 +1,18 @@
+import ActivityKit
+import AppIntents
+import AuthenticationServices
 import Combine
+import CoreLocation
 import Foundation
 import OSLog
+import StoreKit
+import SwiftUI
 import Testing
 import UniformTypeIdentifiers
+import WeatherKit
+import WidgetKit
 
-@Suite("Apple Shims (UniformTypeIdentifiers, OSLog & Combine)")
+@Suite("Apple Shims", .serialized)
 struct AppleShimTests {
     // MARK: - UniformTypeIdentifiers
 
@@ -259,5 +267,325 @@ struct AppleShimTests {
             .sink { debounced.append($0) }
             .store(in: &bag)
         #expect(debounced == [123])
+    }
+
+    // MARK: - OSAllocatedUnfairLock & os_log
+
+    @Test("OSAllocatedUnfairLock stateful and void locking plus os_log")
+    func osAllocatedUnfairLockAndOSLog() {
+        let counterLock = OSAllocatedUnfairLock(initialState: 10)
+        let updated = counterLock.withLock { state -> Int in
+            state += 5
+            return state
+        }
+        #expect(updated == 15)
+
+        let optionalRead = counterLock.withLockIfAvailable { $0 }
+        #expect(optionalRead == 15)
+
+        let voidLock = OSAllocatedUnfairLock()
+        let ok = voidLock.withLock { true }
+        #expect(ok)
+
+        OSLogStore.clear()
+        os_log(.info, log: OSLog(subsystem: "com.openpeach.os", category: "Lock"), "lock ok")
+        #expect(OSLogStore.recentRecords().last?.message == "lock ok")
+    }
+
+    // MARK: - StoreKit
+
+    @Test("StoreKit Product lookup, purchase, VerificationResult, and entitlements")
+    func storeKitProductsPurchaseAndEntitlements() async throws {
+        OpenPeachStoreKitRegistry.reset()
+        let subInfo = Product.SubscriptionInfo(
+            subscriptionGroupID: "pro.group",
+            subscriptionPeriod: .monthly
+        )
+        let product = Product(
+            id: "com.openpeach.pro.monthly",
+            type: .autoRenewable,
+            displayName: "Pro Monthly",
+            description: "Monthly pro access",
+            price: Decimal(string: "4.99")!,
+            displayPrice: "$4.99",
+            subscription: subInfo
+        )
+        OpenPeachStoreKitRegistry.register(product)
+
+        let fetched = try await Product.products(for: ["com.openpeach.pro.monthly", "missing"])
+        #expect(fetched.count == 1)
+        #expect(fetched.first?.displayPrice == "$4.99")
+        #expect(AppStore.canMakePayments)
+
+        let purchaseResult = try await product.purchase()
+        guard case .success(let verification) = purchaseResult else {
+            Issue.record("Expected purchase success")
+            return
+        }
+        let tx = try verification.payloadValue
+        #expect(tx.productID == "com.openpeach.pro.monthly")
+        await tx.finish()
+
+        var entitlementIDs: [String] = []
+        for await item in Transaction.currentEntitlements {
+            entitlementIDs.append(item.unsafePayloadValue.productID)
+        }
+        #expect(entitlementIDs == ["com.openpeach.pro.monthly"])
+
+        let statuses = try await subInfo.status
+        #expect(statuses.count == 1)
+        #expect(statuses.first?.state == .subscribed)
+        OpenPeachStoreKitRegistry.reset()
+    }
+
+    // MARK: - AuthenticationServices
+
+    private final class AuthDelegateSpy: ASAuthorizationControllerDelegate {
+        var authorizedUser: String?
+        var lastError: Error?
+
+        func authorizationController(
+            controller: ASAuthorizationController,
+            didCompleteWithAuthorization authorization: ASAuthorization
+        ) {
+            if let cred = authorization.credential as? ASAuthorizationAppleIDCredential {
+                authorizedUser = cred.user
+            }
+        }
+
+        func authorizationController(
+            controller: ASAuthorizationController,
+            didCompleteWithError error: Error
+        ) {
+            lastError = error
+        }
+    }
+
+    @Test("AuthenticationServices Apple ID controller, web auth session, and SignInWithAppleButton")
+    func authenticationServicesFlow() async throws {
+        let provider = ASAuthorizationAppleIDProvider()
+        let request = provider.createRequest()
+        request.requestedScopes = [.fullName, .email]
+        request.user = "apple-user-42"
+
+        let controller = ASAuthorizationController(authorizationRequests: [request])
+        let spy = AuthDelegateSpy()
+        controller.delegate = spy
+        controller.performRequests()
+        #expect(spy.authorizedUser == "apple-user-42")
+        #expect(spy.lastError == nil)
+
+        let state = try await provider.credentialState(forUserID: "apple-user-42")
+        #expect(state == .authorized)
+
+        var canceledError: Error?
+        let session = ASWebAuthenticationSession(
+            url: URL(string: "https://example.com/auth")!,
+            callbackURLScheme: "openpeach"
+        ) { _, err in
+            canceledError = err
+        }
+        #expect(session.start())
+        session.cancel()
+        #expect((canceledError as? ASWebAuthenticationSessionError)?.code == .canceledLogin)
+
+        var buttonCompletedUser: String?
+        let button = SignInWithAppleButton(.signIn, onRequest: { req in
+            req.requestedScopes = [.email]
+            req.user = "btn-user-7"
+        }, onCompletion: { result in
+            if case .success(let auth) = result,
+               let cred = auth.credential as? ASAuthorizationAppleIDCredential
+            {
+                buttonCompletedUser = cred.user
+            }
+        })
+        button.triggerSignIn()
+        #expect(buttonCompletedUser == "btn-user-7")
+    }
+
+    // MARK: - WeatherKit
+
+    @Test("WeatherKit WeatherService returns current, hourly, and daily forecasts")
+    func weatherKitServiceAndForecasts() async throws {
+        let location = CLLocation(latitude: 37.3349, longitude: -122.0090)
+        let weather = try await WeatherService.shared.weather(for: location)
+        #expect(weather.hourlyForecast.count == 24)
+        #expect(weather.dailyForecast.count == 7)
+        #expect(weather.currentWeather.condition == .partlyCloudy)
+
+        let currentOnly = try await WeatherService.shared.weather(for: location, including: .current)
+        #expect(currentOnly.temperature.unit == .celsius)
+
+        let dailyOnly = try await WeatherService.shared.weather(for: location, including: .daily)
+        #expect(dailyOnly.first?.highTemperature.value ?? 0 > dailyOnly.first?.lowTemperature.value ?? 999)
+    }
+
+    // MARK: - ActivityKit
+
+    private struct SampleTruckAttributes: ActivityAttributes {
+        struct ContentState: Codable, Hashable, Sendable {
+            let status: String
+            let remainingMinutes: Int
+        }
+
+        let orderNumber: String
+    }
+
+    @Test("ActivityKit request, update, and end lifecycle")
+    func activityKitLifecycle() async throws {
+        let authInfo = ActivityAuthorizationInfo()
+        #expect(authInfo.areActivitiesEnabled)
+
+        let initial = ActivityContent(
+            state: SampleTruckAttributes.ContentState(status: "Baking", remainingMinutes: 10),
+            relevanceScore: 1.0
+        )
+        let activity = try Activity.request(
+            attributes: SampleTruckAttributes(orderNumber: "ORD-1"),
+            content: initial
+        )
+        #expect(activity.activityState == .active)
+        #expect(Activity<SampleTruckAttributes>.activities.contains(where: { $0.id == activity.id }))
+
+        await activity.update(
+            ActivityContent(state: SampleTruckAttributes.ContentState(status: "Ready", remainingMinutes: 0))
+        )
+        #expect(activity.content.state.status == "Ready")
+
+        await activity.end(nil, dismissalPolicy: .immediate)
+        #expect(activity.activityState == .dismissed)
+        #expect(!Activity<SampleTruckAttributes>.activities.contains(where: { $0.id == activity.id }))
+    }
+
+    // MARK: - AppIntents
+
+    private enum SampleFlavor: String, AppEnum {
+        case glazed
+        case chocolate
+
+        static var typeDisplayRepresentation: TypeDisplayRepresentation { "Flavor" }
+        static var caseDisplayRepresentations: [SampleFlavor: DisplayRepresentation] {
+            [.glazed: "Glazed", .chocolate: "Chocolate"]
+        }
+    }
+
+    private struct SampleDonutEntity: AppEntity {
+        struct Query: EntityQuery {
+            func entities(for identifiers: [String]) async throws -> [SampleDonutEntity] {
+                identifiers.map { SampleDonutEntity(id: $0, name: "Donut \($0)") }
+            }
+        }
+
+        typealias DefaultQuery = Query
+        static var typeDisplayRepresentation: TypeDisplayRepresentation { "Donut" }
+
+        let id: String
+        let name: String
+
+        var displayRepresentation: DisplayRepresentation {
+            DisplayRepresentation(title: AppIntents.LocalizedStringResource(name))
+        }
+    }
+
+    private struct OrderDonutIntent: WidgetConfigurationIntent {
+        static var title: AppIntents.LocalizedStringResource { "Order Donut" }
+
+        @Parameter(title: "Count", default: 2)
+        var count: Int
+
+        init() {}
+
+        func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {
+            result(value: count, dialog: "Ordered \(count) donuts")
+        }
+    }
+
+    private struct SampleShortcuts: AppShortcutsProvider {
+        static var appShortcuts: [AppShortcut] {
+            AppShortcut(
+                intent: OrderDonutIntent(),
+                phrases: ["Order donuts in \(\.applicationName)"],
+                shortTitle: "Order Donuts",
+                systemImageName: "bag"
+            )
+        }
+    }
+
+    @Test("AppIntents intent execution, entities, enums, and shortcuts")
+    func appIntentsExecutionAndEntities() async throws {
+        var intent = OrderDonutIntent()
+        intent.count = 6
+        let output = try await intent.perform()
+        #expect(output.value == 6)
+        #expect(output.dialog.full.description == "Ordered 6 donuts")
+
+        let entities = try await SampleDonutEntity.defaultQuery.entities(for: ["1", "2"])
+        #expect(entities.count == 2)
+        #expect(SampleFlavor.caseDisplayRepresentations[.glazed]?.title.description == "Glazed")
+        #expect(SampleShortcuts.appShortcuts.count == 1)
+        #expect(SampleShortcuts.appShortcuts.first?.phrases.first == "Order donuts in ${applicationName}")
+    }
+
+    // MARK: - WidgetKit
+
+    private struct SampleTimelineEntry: TimelineEntry {
+        let date: Date
+        let title: String
+    }
+
+    private struct SampleTimelineProvider: TimelineProvider {
+        func placeholder(in context: Context) -> SampleTimelineEntry {
+            SampleTimelineEntry(date: Date(), title: "Placeholder")
+        }
+
+        func getSnapshot(in context: Context, completion: @escaping (SampleTimelineEntry) -> Void) {
+            completion(SampleTimelineEntry(date: Date(), title: "Snapshot"))
+        }
+
+        func getTimeline(in context: Context, completion: @escaping (Timeline<SampleTimelineEntry>) -> Void) {
+            completion(Timeline(entries: [SampleTimelineEntry(date: Date(), title: "Live")], policy: .atEnd))
+        }
+    }
+
+    private struct SampleWidget: Widget {
+        var body: some WidgetConfiguration {
+            StaticConfiguration(kind: "com.openpeach.widget", provider: SampleTimelineProvider()) { entry in
+                Text(entry.title)
+            }
+            .configurationDisplayName("Sample Widget")
+            .description("Shows sample data")
+            .supportedFamilies([.systemSmall, .systemMedium])
+        }
+    }
+
+    @Test("WidgetKit StaticConfiguration, Timeline, WidgetCenter, and ActivityConfiguration")
+    func widgetKitConfigurationsAndCenter() {
+        let widget = SampleWidget()
+        let config = widget.body
+        #expect(config is ModifiedWidgetConfiguration<ModifiedWidgetConfiguration<ModifiedWidgetConfiguration<StaticConfiguration<Text>>>>)
+
+        WidgetCenter.shared._resetCounters()
+        WidgetCenter.shared.reloadTimelines(ofKind: "com.openpeach.widget")
+        WidgetCenter.shared.reloadAllTimelines()
+        #expect(WidgetCenter.shared._reloadedKinds == ["com.openpeach.widget"])
+        #expect(WidgetCenter.shared._reloadedAllCount == 1)
+
+        let activityConfig = ActivityConfiguration(for: SampleTruckAttributes.self) { context in
+            Text(context.state.status)
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    Text(context.attributes.orderNumber)
+                }
+            } compactLeading: {
+                Text("T")
+            } compactTrailing: {
+                Text("\(context.state.remainingMinutes)m")
+            } minimal: {
+                Text("T")
+            }
+        }
+        _ = activityConfig.activityBackgroundTint(.black)
     }
 }
