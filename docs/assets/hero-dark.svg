@@ -41,8 +41,6 @@
   <rect width="1200" height="300" rx="16" fill="url(#peach-glow-dark)"/>
   <rect width="1200" height="300" rx="16" fill="url(#teal-glow-dark)"/>
   <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="15.5" fill="none" stroke="#3B475C" stroke-width="1.5"/>
-  <!-- Left Peach Accent Spine -->
-  <rect x="1.5" y="38" width="4.5" height="224" rx="2.25" fill="url(#peach-mark-dark)"/>
 
   <!-- Left Brand Block -->
   <g transform="translate(56, 54)">
@@ -115,7 +113,7 @@
     <text x="260" y="92" text-anchor="middle" fill="#FFA082" font-family="'SF Mono', ui-monospace, monospace" font-size="10" font-weight="700">SCENETREE IR</text>
     <text x="260" y="114" text-anchor="middle" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="14" font-weight="700">Skia / Wasm</text>
     <rect x="220" y="126" width="80" height="18" rx="9" fill="#064E3B"/>
-    <text x="260" y="138" text-anchor="middle" fill="#34D399" font-family="'SF Mono', ui-monospace, monospace" font-size="9.5" font-weight="700">60 FPS · HUD</text>
+    <text x="260" y="138" text-anchor="middle" fill="#34D399" font-family="'SF Mono', ui-monospace, monospace" font-size="9.5" font-weight="700">FPS/p95 HUD</text>
 
     <!-- Connector to Device -->
     <path d="M 316 110 L 340 110" fill="none" stroke="#FF7A59" stroke-width="2"/>

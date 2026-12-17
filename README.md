@@ -12,7 +12,7 @@
 </p>
 
 <p>
-  <a href="docs/index.html">Landing Page</a> ·
+  <a href="https://indosaram.github.io/openpeach/">Landing Page</a> ·
   <a href="#visual-showcase">Showcase</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#capabilities">Capabilities</a> ·
@@ -21,9 +21,9 @@
   <a href="#2-tier-github-actions-ci">CI &amp; Repo</a>
 </p>
 
-<img src="docs/assets/openpeach-demo.gif" alt="OpenPeach 4-Beat Live Simulator Demo — RN/Expo Dark/Light, SceneTree Inspector & FPS HUD, SwiftUI/SwiftWasm, and Static Share" width="94%" />
+<img src="docs/assets/openpeach-demo.gif" alt="OpenPeach 5-Beat Live Simulator Demo — RN/Expo, Light/Dark Switching, SceneTree Inspector, SwiftUI/SwiftWasm, and Static Share" width="94%" />
 
-<p><sub><em>4-beat live showcase: unmodified React Native/Expo with Dark/Light switching, live SceneTree Layout Inspector &amp; FPS/p95 HUD, SwiftUI/SwiftWasm (<code>SwiftUI-Landmarks</code>), and Zero-Backend Static Share (<code>openpeach share --serve</code>).</em></sub></p>
+<p><sub><em>5-beat live showcase: unmodified React Native/Expo, Light/Dark switching, live SceneTree Layout Inspector, SwiftUI/SwiftWasm (<code>SwiftUI-Landmarks</code>), and Zero-Backend Static Share (<code>openpeach share --serve</code>).</em></sub></p>
 
 </div>
 

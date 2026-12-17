@@ -20,12 +20,6 @@
       <stop offset="52%" stop-color="#F26743"/>
       <stop offset="100%" stop-color="#D94526"/>
     </linearGradient>
-    <linearGradient id="spine-light" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#F25C38"/>
-      <stop offset="35%" stop-color="#2563EB"/>
-      <stop offset="70%" stop-color="#059669"/>
-      <stop offset="100%" stop-color="#7C3AED"/>
-    </linearGradient>
     <linearGradient id="accent-line-light" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#F25C38"/>
       <stop offset="33%" stop-color="#2563EB"/>
@@ -47,8 +41,6 @@
   <rect width="1200" height="300" rx="16" fill="url(#peach-glow-light)"/>
   <rect width="1200" height="300" rx="16" fill="url(#sky-glow-light)"/>
   <rect x="0.75" y="0.75" width="1198.5" height="298.5" rx="15.5" fill="none" stroke="#BFDBFE" stroke-width="1.5"/>
-  <!-- Left Multi-Stop Brand Spine -->
-  <rect x="1.5" y="34" width="5" height="232" rx="2.5" fill="url(#spine-light)"/>
 
   <!-- Left Brand Block -->
   <g transform="translate(56, 52)">
@@ -121,7 +113,7 @@
     <text x="260" y="92" text-anchor="middle" fill="#38BDF8" font-family="'SF Mono', ui-monospace, monospace" font-size="10" font-weight="700">SCENETREE IR</text>
     <text x="260" y="114" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="14" font-weight="700">Skia / Wasm</text>
     <rect x="220" y="126" width="80" height="18" rx="9" fill="#059669"/>
-    <text x="260" y="138" text-anchor="middle" fill="#FFFFFF" font-family="'SF Mono', ui-monospace, monospace" font-size="9.5" font-weight="700">60 FPS · HUD</text>
+    <text x="260" y="138" text-anchor="middle" fill="#FFFFFF" font-family="'SF Mono', ui-monospace, monospace" font-size="9.5" font-weight="700">FPS/p95 HUD</text>
 
     <!-- Connector to Device -->
     <path d="M 316 110 L 340 110" fill="none" stroke="#7C3AED" stroke-width="2.2"/>

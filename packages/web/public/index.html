@@ -4,6 +4,14 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>OpenPeach Studio — Hardware Simulator Workbench</title>
+  <meta name="description" content="OpenPeach Studio runs unmodified React Native/Expo and SwiftUI apps in the browser on a simulated iPhone, iPad or Pixel, with live inspection, QA replay and shareable previews." />
+  <meta name="theme-color" content="#0E0E10" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="OpenPeach" />
+  <meta property="og:title" content="OpenPeach Studio — Hardware Simulator Workbench" />
+  <meta property="og:description" content="A live OpenPeach simulator preview: unmodified React Native/Expo and SwiftUI apps running in the browser." />
+  <meta name="twitter:card" content="summary" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3E.t%7Bfill:%23C35039%7D.p%7Bfill:%23FFFFFF%7D.c%7Bstroke:%23C35039%7D@media (prefers-color-scheme:dark)%7B.t%7Bfill:%23FF9473%7D.p%7Bfill:%230E0E10%7D.c%7Bstroke:%23FF9473%7D%7D%3C/style%3E%3Crect class='t' x='2' y='2' width='20' height='20' rx='6'/%3E%3Cpath class='p' d='M12 6.5C9.5 6.5 7.5 8.5 7.5 11.2C7.5 14.4 10.1 16.7 12 17.8C13.9 16.7 16.5 14.4 16.5 11.2C16.5 8.5 14.5 6.5 12 6.5Z'/%3E%3Cpath class='c' d='M12 6.5V17.8' stroke-width='1.35' stroke-linecap='round'/%3E%3C/svg%3E" />
   <style>
     :root,
     [data-theme="dark"] {
@@ -13,7 +21,7 @@
       --surface-glass: rgba(14, 14, 16, 0.92);
       --ink-primary: #FFFFFF;
       --ink-secondary: #AAAAAA;
-      --ink-tertiary: #71717A;
+      --ink-tertiary: #8E8E96;
       --ink-on-accent: #0E0E10;
       --border-subtle: rgba(255, 255, 255, 0.08);
       --border-default: #232326;
@@ -170,6 +178,9 @@
       scrollbar-width: none;
     }
     .target-switcher::-webkit-scrollbar { display: none; }
+    .target-switcher.has-more-start { -webkit-mask-image: linear-gradient(to right, transparent, #000 28px); mask-image: linear-gradient(to right, transparent, #000 28px); }
+    .target-switcher.has-more-end { -webkit-mask-image: linear-gradient(to left, transparent, #000 28px); mask-image: linear-gradient(to left, transparent, #000 28px); }
+    .target-switcher.has-more-start.has-more-end { -webkit-mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent); mask-image: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent); }
 
     .target-btn {
       appearance: none;
@@ -396,26 +407,32 @@
       flex-direction: column;
       align-items: center;
       justify-content: flex-start;
-      padding: 14px 20px 24px;
-      gap: 12px;
+      padding: 12px 20px 16px;
+      gap: 8px;
       overflow: auto;
       background-color: var(--surface-canvas);
       background-image: radial-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px);
       background-size: 24px 24px;
     }
 
+    /* One non-wrapping row so the strip height never changes and the device keeps its native size when it fits. */
     .status-strip {
       display: flex;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       align-items: center;
-      justify-content: center;
+      justify-content: safe center;
       gap: 6px;
-      max-width: 720px;
+      max-width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+      flex-shrink: 0;
     }
+    .status-strip::-webkit-scrollbar { display: none; }
     .status-strip .pill {
+      flex-shrink: 0;
       height: 22px;
       font-size: 10.5px;
-      background: rgba(19, 19, 19, 0.82);
+      background: color-mix(in srgb, var(--surface-panel) 82%, transparent);
       border-color: var(--border-subtle);
     }
     .status-strip .pill::before { display: none; }
@@ -540,7 +557,7 @@
       border-radius: 4px;
       padding: 2px 6px;
       font-family: var(--font-mono);
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 600;
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
@@ -669,7 +686,7 @@
     }
     .badge {
       font-family: var(--font-mono);
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 500;
       color: var(--ink-secondary);
       background: var(--surface-elevated);
@@ -808,7 +825,7 @@
       min-width: 0;
     }
     .inspector-kv span {
-      font-size: 10px;
+      font-size: 11px;
       text-transform: uppercase;
       letter-spacing: 0.06em;
       color: var(--ink-tertiary);
@@ -917,7 +934,7 @@
       gap: 2px;
     }
     .metric span {
-      font-size: 10px;
+      font-size: 11px;
       color: var(--ink-tertiary);
     }
     .metric strong {
@@ -1078,11 +1095,34 @@
       background: var(--surface-elevated);
       display: none;
     }
-    #mock-image-preview[src] { display: block; }
+
+    /* Below 1680px the collaboration tools go icon-only so every target tab stays visible. */
+    @media (max-width: 1679px) {
+      .collab-toolbar .toolbar-btn > span { display: none; }
+      .collab-toolbar .toolbar-btn { width: 30px; padding: 0; }
+      .collab-toolbar .qr-share-popover .toolbar-btn { width: 100%; padding: 0 9px; }
+      .brand-version { display: none; }
+      .target-btn { padding: 0 7px; }
+    }
 
     @media (max-width: 1023px) {
       body { height: auto; overflow: auto; }
       .studio-topbar { height: auto; flex-wrap: wrap; padding: 10px 12px; }
+      .topbar-left, .topbar-center { flex: 1 1 100%; }
+      .target-switcher { min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+      /* Wrap instead of scrolling: a scroll container would clip the absolutely positioned QR popover. */
+      .collab-toolbar { min-width: 0; max-width: 100%; flex-wrap: wrap; height: auto; }
+      .topbar-right { margin-left: auto; }
+      .status-strip { flex-wrap: wrap; justify-content: center; }
+      .status-strip .pill { font-size: 12px; }
+      /* Touch-sized controls and a 12px text floor on the stacked phone/tablet layout. */
+      .target-btn, .toolbar-btn, .mock-toggle-btn, .device-selector-wrap select { height: 36px; }
+      .collab-toolbar .toolbar-btn { width: 36px; }
+      .sidebar button, .mock-drawer button { min-height: 36px; }
+      .device-selector-wrap select { background-position: calc(100% - 10px) 16px, calc(100% - 6px) 16px; }
+      .pill, .target-status, .hmr-hud, .hmr-error-body, .badge, .section-title, .inspector-kv span, .inspector-kv strong,
+      .inspector-path, .scrubber-meta, details.workbench-details summary, .metric span, .metric strong, .mock-log-pre,
+      .mock-meta, .mock-chips button, .mock-error, .perm-badge, .mock-upload-row, .mock-upload-row input[type="file"] { font-size: 12px; }
       .workbench { flex-direction: column; overflow: visible; }
       .sidebar, .mock-drawer { width: 100%; border-left: none; border-top: 1px solid var(--border-subtle); }
     }
@@ -1100,14 +1140,14 @@
         <span class="brand-version">v1.1</span>
       </div>
       <nav class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
-        <button class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
-        <button class="target-btn" data-target="c1-showcase" role="tab" aria-selected="false">C1 Interactive</button>
-        <button class="target-btn" data-target="c3-demo" role="tab" aria-selected="false">C3 Bridges</button>
-        <button class="target-btn" data-target="landmarks-wasm" role="tab" aria-selected="false">Landmarks</button>
-        <button class="target-btn" data-target="stickersmash-rn" role="tab" aria-selected="false">StickerSmash</button>
-        <button class="target-btn" data-target="swift" role="tab" aria-selected="false">Swift 6</button>
-        <button class="target-btn" data-target="rn" role="tab" aria-selected="false">React Native</button>
-        <button class="target-btn" data-target="kotlin" role="tab" aria-selected="false">Kotlin</button>
+        <button type="button" class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
+        <button type="button" class="target-btn" data-target="c1-showcase" role="tab" aria-selected="false">C1 Interactive</button>
+        <button type="button" class="target-btn" data-target="c3-demo" role="tab" aria-selected="false">C3 Bridges</button>
+        <button type="button" class="target-btn" data-target="landmarks-wasm" role="tab" aria-selected="false">Landmarks</button>
+        <button type="button" class="target-btn" data-target="stickersmash-rn" role="tab" aria-selected="false">StickerSmash</button>
+        <button type="button" class="target-btn" data-target="swift" role="tab" aria-selected="false">Swift 6</button>
+        <button type="button" class="target-btn" data-target="rn" role="tab" aria-selected="false">React Native</button>
+        <button type="button" class="target-btn" data-target="kotlin" role="tab" aria-selected="false">Kotlin</button>
       </nav>
     </div>
 
@@ -1192,8 +1232,8 @@
         <div id="hmr-hud" class="hmr-hud" aria-live="polite">HMR: Ready</div>
         <div id="perf-hud" class="perf-hud" aria-live="polite" aria-hidden="true">
           <div class="perf-hud-row"><span>FPS</span><strong id="perf-fps">0</strong></div>
-          <div class="perf-hud-row"><span>Frame</span><strong id="perf-frame-ms">0.0ms</strong></div>
-          <div class="perf-hud-row"><span>p95</span><strong id="perf-p95-ms">0.0ms</strong></div>
+          <div class="perf-hud-row"><span>Render</span><strong id="perf-frame-ms">—</strong></div>
+          <div class="perf-hud-row"><span>p95</span><strong id="perf-p95-ms">—</strong></div>
           <div class="perf-hud-row"><span>Backend</span><strong id="perf-backend">Skia</strong></div>
         </div>
         <div class="bezel-stage-wrap">
@@ -1244,11 +1284,11 @@
       <div class="card">
         <div class="section-title" style="margin-bottom: 0;">Session Controls</div>
         <div class="controls">
-          <button class="primary" id="btn-qa">Run QA Replay</button>
-          <button id="btn-reset">Reset App</button>
-          <button id="btn-claim">Claim Control</button>
-          <button id="btn-damage">Damage Rects</button>
-          <button id="btn-hitbox">Hitboxes</button>
+          <button type="button" class="primary" id="btn-qa">Run QA Replay</button>
+          <button type="button" id="btn-reset">Reset App</button>
+          <button type="button" id="btn-claim">Claim Control</button>
+          <button type="button" id="btn-damage">Damage Rects</button>
+          <button type="button" id="btn-hitbox">Hitboxes</button>
         </div>
       </div>
 
@@ -1280,9 +1320,9 @@
           <span id="scrub-ts">0ms</span>
         </div>
         <div class="controls">
-          <button id="btn-load-rec">Sync</button>
-          <button class="go-live" id="btn-go-live">Go Live</button>
-          <button id="btn-download-rec">Export .oprec</button>
+          <button type="button" id="btn-load-rec">Sync</button>
+          <button type="button" class="go-live" id="btn-go-live">Go Live</button>
+          <button type="button" id="btn-download-rec">Export .oprec</button>
         </div>
       </div>
 
@@ -1294,7 +1334,7 @@
         <div class="details-body">
           <div class="input-row">
             <input id="sim-text" type="text" placeholder="Type into focused input..." />
-            <button id="btn-send-text">Send</button>
+            <button type="button" id="btn-send-text">Send</button>
           </div>
           <div class="metrics">
             <div class="metric"><span>Frame # / Hash</span><strong id="m-frame">0 / -</strong></div>
@@ -1411,7 +1451,7 @@
           <input id="mock-image-upload" type="file" accept="image/*" />
         </div>
         <div class="mock-preview-box">
-          <img id="mock-image-preview" alt="Selected mock photo preview" />
+          <img id="mock-image-preview" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt="Selected mock asset preview" />
           <span id="mock-image-caption" class="mock-meta">No mock photo selected</span>
         </div>
         <div id="mock-image-error" class="mock-error" role="alert"></div>
@@ -1528,6 +1568,41 @@
     canvas.width = LOGICAL_W;
     canvas.height = LOGICAL_H;
     const dpr = window.devicePixelRatio || 1;
+
+    // Scale the device so the whole bezel fits the stage: width and height on the
+    // desktop studio shell, width only on the stacked (< 1024px) layout where the page scrolls.
+    const stageEl = document.querySelector('.stage');
+    const stackedLayoutQuery = window.matchMedia('(max-width: 1023px)');
+    function fitDeviceToStage() {
+      if (!stageEl || !bezelEl) return;
+      const stageStyle = getComputedStyle(stageEl);
+      const bezelStyle = getComputedStyle(bezelEl);
+      const px = (v) => parseFloat(v) || 0;
+      const bezelChromeX = px(bezelStyle.paddingLeft) + px(bezelStyle.paddingRight) + px(bezelStyle.borderLeftWidth) + px(bezelStyle.borderRightWidth);
+      const bezelChromeY = px(bezelStyle.paddingTop) + px(bezelStyle.paddingBottom) + px(bezelStyle.borderTopWidth) + px(bezelStyle.borderBottomWidth);
+      const availW = stageEl.clientWidth - px(stageStyle.paddingLeft) - px(stageStyle.paddingRight) - bezelChromeX;
+      let scale = availW / LOGICAL_W;
+      if (!stackedLayoutQuery.matches) {
+        const gap = px(stageStyle.rowGap);
+        let siblingsH = 0;
+        for (const child of stageEl.children) {
+          if (child === bezelEl || getComputedStyle(child).display === 'none') continue;
+          siblingsH += child.offsetHeight + gap;
+        }
+        const availH = stageEl.clientHeight - px(stageStyle.paddingTop) - px(stageStyle.paddingBottom) - siblingsH - bezelChromeY;
+        scale = Math.min(scale, availH / LOGICAL_H);
+      }
+      scale = Math.max(0.3, Math.min(1, scale));
+      canvas.style.width = `${Math.round(LOGICAL_W * scale)}px`;
+      canvas.style.height = `${Math.round(LOGICAL_H * scale)}px`;
+    }
+    if (stageEl && typeof ResizeObserver === 'function') {
+      const stageResizeObserver = new ResizeObserver(() => fitDeviceToStage());
+      for (const el of [stageEl, ...stageEl.children]) {
+        if (el !== bezelEl) stageResizeObserver.observe(el);
+      }
+    }
+    fitDeviceToStage();
 
     window.__OPENPEACH_STATE__ = {
       target: 'demo',
@@ -1837,6 +1912,19 @@
         if (nextTarget) switchTargetPlatform(nextTarget);
       });
     });
+
+    // Fade the clipped edge(s) of the target switcher so off-screen tabs stay discoverable.
+    const targetSwitcherEl = document.getElementById('target-switcher');
+    function updateTargetSwitcherOverflow() {
+      const { scrollLeft, scrollWidth, clientWidth } = targetSwitcherEl;
+      targetSwitcherEl.classList.toggle('has-more-start', scrollLeft > 1);
+      targetSwitcherEl.classList.toggle('has-more-end', scrollLeft + clientWidth < scrollWidth - 1);
+    }
+    targetSwitcherEl.addEventListener('scroll', updateTargetSwitcherOverflow, { passive: true });
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(updateTargetSwitcherOverflow).observe(targetSwitcherEl);
+    }
+    updateTargetSwitcherOverflow();
 
     function cloneSceneForWorker(val) {
       if (val === null || val === undefined || typeof val !== 'object') return val;
@@ -2402,11 +2490,8 @@
       LOGICAL_W = preset.width;
       LOGICAL_H = preset.height;
 
-      const maxStageH = Math.max(640, window.innerHeight - 190);
-      const cssScale = preset.height > maxStageH ? maxStageH / preset.height : 1;
-      canvas.style.width = `${Math.round(preset.width * cssScale)}px`;
-      canvas.style.height = `${Math.round(preset.height * cssScale)}px`;
       if (bezelEl) bezelEl.setAttribute('data-device', preset.id);
+      fitDeviceToStage();
       if (deviceSelectEl && deviceSelectEl.value !== preset.id) {
         deviceSelectEl.value = preset.id;
       }
@@ -2493,10 +2578,11 @@
     let pendingCaptureSeq = 0;
     const pendingCaptures = new Map();
 
-    const perfTracker =
-      window.OpenPeachBrowserRuntime && window.OpenPeachBrowserRuntime.FrameTimeTracker
-        ? new window.OpenPeachBrowserRuntime.FrameTimeTracker(120)
-        : null;
+    // Two separate windows: rAF intervals give the displayed frame rate, compositor
+    // renderTimeMs gives the cost of drawing a scene frame. Mixing them made both meaningless.
+    const RuntimeFrameTimeTracker = window.OpenPeachBrowserRuntime && window.OpenPeachBrowserRuntime.FrameTimeTracker;
+    const perfDisplayTracker = RuntimeFrameTimeTracker ? new RuntimeFrameTimeTracker(120) : null;
+    const perfRenderTracker = RuntimeFrameTimeTracker ? new RuntimeFrameTimeTracker(120) : null;
 
     const btnRotateDevice = document.getElementById('btn-rotate-device');
     const btnToggleSafeArea = document.getElementById('btn-toggle-safe-area');
@@ -2578,15 +2664,11 @@
       LOGICAL_W = oriented.width;
       LOGICAL_H = oriented.height;
 
-      const maxStageH = Math.max(540, window.innerHeight - 220);
-      const maxStageW = Math.max(460, window.innerWidth - 440);
-      const cssScale = Math.min(1, maxStageH / oriented.height, maxStageW / oriented.width);
-      canvas.style.width = `${Math.round(oriented.width * cssScale)}px`;
-      canvas.style.height = `${Math.round(oriented.height * cssScale)}px`;
       if (bezelEl) {
         bezelEl.setAttribute('data-device', oriented.runtimePresetId);
         bezelEl.setAttribute('data-orientation', oriented.orientation);
       }
+      fitDeviceToStage();
       if (deviceSelectEl && deviceSelectEl.value !== oriented.id) {
         deviceSelectEl.value = oriented.id;
       }
@@ -2770,15 +2852,17 @@
     }
 
     function updatePerfHudDom() {
-      if (!perfHudActive || !perfTracker) return;
-      const m = perfTracker.getMetrics();
+      if (!perfHudActive || !perfDisplayTracker || !perfRenderTracker) return;
+      const display = perfDisplayTracker.getMetrics();
+      const render = perfRenderTracker.getMetrics();
       const fpsEl = document.getElementById('perf-fps');
       const frameEl = document.getElementById('perf-frame-ms');
       const p95El = document.getElementById('perf-p95-ms');
       const backendEl = document.getElementById('perf-backend');
-      if (fpsEl) fpsEl.textContent = String(Math.round(m.fps));
-      if (frameEl) frameEl.textContent = `${m.lastFrameMs.toFixed(1)}ms`;
-      if (p95El) p95El.textContent = `${m.p95FrameMs.toFixed(1)}ms`;
+      if (fpsEl) fpsEl.textContent = String(Math.round(display.fps));
+      // No scene frame is drawn while the app is idle; show that instead of a stale or zero cost.
+      if (frameEl) frameEl.textContent = render.sampleCount ? `${render.lastFrameMs.toFixed(1)}ms` : '—';
+      if (p95El) p95El.textContent = render.sampleCount ? `${render.p95FrameMs.toFixed(1)}ms` : '—';
       if (backendEl) {
         const gpuText = document.getElementById('pill-gpu')?.textContent || 'Skia';
         backendEl.textContent = gpuText.replace(/^Skia:\s*/i, '').slice(0, 14);
@@ -2791,16 +2875,16 @@
         perfRafId = 0;
         return;
       }
-      if (perfTracker) {
-        perfTracker.recordTimestamp(ts);
+      if (perfDisplayTracker) {
+        perfDisplayTracker.recordTimestamp(ts);
         updatePerfHudDom();
       }
       perfRafId = requestAnimationFrame(perfRafLoop);
     }
 
     window.__OPENPEACH_ON_FRAME_RENDERED__ = (msg) => {
-      if (perfTracker && typeof msg.renderTimeMs === 'number' && msg.renderTimeMs > 0) {
-        perfTracker.recordFrameDuration(msg.renderTimeMs);
+      if (perfRenderTracker && typeof msg.renderTimeMs === 'number' && msg.renderTimeMs > 0) {
+        perfRenderTracker.recordFrameDuration(msg.renderTimeMs);
         updatePerfHudDom();
       }
     };
@@ -2815,6 +2899,8 @@
           perfHudEl.setAttribute('aria-hidden', String(!perfHudActive));
         }
         if (perfHudActive && !perfRafId) {
+          // Start from a clean window so the gap while the HUD was hidden is not counted as a frame.
+          if (perfDisplayTracker) perfDisplayTracker.reset();
           perfRafId = requestAnimationFrame(perfRafLoop);
         }
       });

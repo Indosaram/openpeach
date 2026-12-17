@@ -417,19 +417,26 @@ describe('Todo 14 — Headless Chrome CDP Mock Control Panel E2E & Canvas Geomet
         // 1. Measure #sim-canvas bounding box when panel is CLOSED
         const closedGeom = await cdp.evaluate<{
           canvas: { left: number; right: number; top: number; bottom: number; width: number; height: number };
+          bezelBottom: number;
+          stageBottom: number;
           panelOpen: boolean;
         }>(`(() => {
           const c = document.getElementById('sim-canvas').getBoundingClientRect();
           const p = document.getElementById('mock-control-panel');
           return {
             canvas: { left: c.left, right: c.right, top: c.top, bottom: c.bottom, width: c.width, height: c.height },
+            bezelBottom: document.getElementById('device-bezel').getBoundingClientRect().bottom,
+            stageBottom: document.querySelector('.stage').getBoundingClientRect().bottom,
             panelOpen: p.classList.contains('open'),
           };
         })()`);
 
         expect(closedGeom.panelOpen).toBe(false);
-        expect(Math.round(closedGeom.canvas.width)).toBe(402);
-        expect(Math.round(closedGeom.canvas.height)).toBe(874);
+        // The device scales down only as far as needed to fit the stage: iPhone 17 Pro
+        // aspect ratio preserved, never larger than 1:1, and the whole bezel stays visible.
+        expect(closedGeom.canvas.width).toBeLessThanOrEqual(402);
+        expect(Math.abs(closedGeom.canvas.height - (closedGeom.canvas.width * 874) / 402)).toBeLessThanOrEqual(1);
+        expect(closedGeom.bezelBottom).toBeLessThanOrEqual(closedGeom.stageBottom);
 
         // 2. Click toggle button to OPEN the right-hand Mock Control Panel
         await cdp.evaluate(`document.getElementById('btn-toggle-mock-panel').click()`);
@@ -452,11 +459,9 @@ describe('Todo 14 — Headless Chrome CDP Mock Control Panel E2E & Canvas Geomet
         })()`);
 
         expect(openGeom.panelOpen).toBe(true);
-        // Zero shrink: exact 1:1 iPhone 17 Pro canvas dimensions preserved
+        // Zero shrink: opening the panel keeps the exact closed canvas dimensions
         expect(Math.round(openGeom.canvas.width)).toBe(Math.round(closedGeom.canvas.width));
         expect(Math.round(openGeom.canvas.height)).toBe(Math.round(closedGeom.canvas.height));
-        expect(Math.round(openGeom.canvas.width)).toBe(402);
-        expect(Math.round(openGeom.canvas.height)).toBe(874);
         // Zero overlap: right-hand Mock Control Panel starts to the right of the canvas
         expect(openGeom.panel.width).toBeGreaterThanOrEqual(300);
         expect(openGeom.panel.left).toBeGreaterThanOrEqual(openGeom.canvas.right);
@@ -556,8 +561,8 @@ describe('Todo 14 — Headless Chrome CDP Mock Control Panel E2E & Canvas Geomet
           })()`
         );
         expect(reclosedGeom.panelOpen).toBe(false);
-        expect(Math.round(reclosedGeom.width)).toBe(402);
-        expect(Math.round(reclosedGeom.height)).toBe(874);
+        expect(Math.round(reclosedGeom.width)).toBe(Math.round(closedGeom.canvas.width));
+        expect(Math.round(reclosedGeom.height)).toBe(Math.round(closedGeom.canvas.height));
 
         // Zero uncaught page errors or console errors
         expect(cdp.pageErrors).toEqual([]);

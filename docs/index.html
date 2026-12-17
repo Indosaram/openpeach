@@ -7,10 +7,26 @@
   <meta name="description" content="OpenPeach is an independent MIT-licensed, Bun-powered mobile UI simulator. Run unmodified React Native/Expo and SwiftUI apps in the browser with deterministic CanvasKit/Skia rendering and under 1.0% pixel diff across 16 upstream apps." />
   <meta property="og:title" content="OpenPeach — Run mobile apps in the browser. Zero mobile OS VM." />
   <meta property="og:description" content="Framework-boundary mobile UI simulation for unmodified React Native/Expo and SwiftUI apps. 16/16 apps under 1.0% RGBA diff, 169x warm SwiftWasm cache, 1.79 MB Bun CLI." />
+  <link rel="canonical" href="https://indosaram.github.io/openpeach/" />
   <meta property="og:type" content="website" />
-  <meta property="og:image" content="./assets/simulator-rn-expo.png" />
+  <meta property="og:site_name" content="OpenPeach" />
+  <meta property="og:locale" content="en_US" />
+  <meta property="og:url" content="https://indosaram.github.io/openpeach/" />
+  <meta property="og:image" content="https://indosaram.github.io/openpeach/assets/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
   <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="OpenPeach — Run mobile apps in the browser. Zero mobile OS VM." />
+  <meta name="twitter:description" content="Framework-boundary mobile UI simulation for unmodified React Native/Expo and SwiftUI apps. 16/16 apps under 1.0% RGBA diff, 169x warm SwiftWasm cache, 1.79 MB Bun CLI." />
+  <meta name="twitter:image" content="https://indosaram.github.io/openpeach/assets/og-image.png" />
+  <meta name="twitter:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
   <meta name="theme-color" content="#F5F5F7" />
+  <link rel="icon" href="./favicon.ico" sizes="32x32" />
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+  <link rel="manifest" href="./site.webmanifest" />
   <style>
     :root {
       --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -1234,6 +1250,11 @@
       .cli-bar {
         width: 100%;
       }
+      .cli-bar-code {
+        font-size: 12.5px;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
       .stat-bar {
         grid-template-columns: 1fr;
       }
@@ -1376,13 +1397,13 @@
               <div class="stage-title">openpeach run ./app --device iphone-17-pro</div>
               <div class="stage-badge tabular">
                 <span class="stage-badge-dot" aria-hidden="true"></span>
-                <span>60 FPS · Skia</span>
+                <span>Live FPS · Skia</span>
               </div>
             </div>
             <div class="stage-media">
               <img
                 src="./assets/openpeach-demo.gif"
-                alt="OpenPeach 4-beat live browser simulator demo: React Native/Expo with Dark/Light switching, SceneTree Layout Inspector and FPS HUD, SwiftUI/SwiftWasm, and Zero-Backend Static Share"
+                alt="OpenPeach 5-beat live browser simulator demo: React Native/Expo, Light/Dark switching, SceneTree Layout Inspector, SwiftUI/SwiftWasm, and Zero-Backend Static Share"
                 width="1024"
                 height="576"
                 loading="eager"

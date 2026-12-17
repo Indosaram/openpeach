@@ -13,6 +13,7 @@ OpenPeach pairs **precision systems engineering** with **quiet editorial warmth*
 - **Surgical Warm Peach Accent**: Warm peach (`#FF9473` in Dark, `#C35039` in Light) is reserved strictly for primary actions, live focus rings, and key architectural signal lines—never smeared across card backgrounds or decorative gradients.
 - **Zero-Noise Visual Grammar**: No emojis in product UI (strictly inline `16px`/`18px` crisp stroke SVGs), no neon glows, no heavy multi-layer drop shadows, and no decorative coloured left-borders (`border-l-2`) on active tabs or list rows.
 - **Clean-Room Brand Boundary**: OpenPeach is an independent open-source project. All copy, diagrams, icons, wordmarks, and simulator chrome belong strictly to OpenPeach—never reusing third-party trademarks, logos, or proprietary assets.
+- **Brand Mark & Share Assets**: The peach mark (rounded `--accent-peach` tile, `--ink-on-accent` peach, accent crease) is the favicon on every surface. `bun scripts/build-brand-assets.ts` regenerates the landing favicons, app icons, web manifest, the 1200x630 Open Graph card (`docs/assets/og-image.png`) and the 1280x640 GitHub social preview (`docs/assets/social-preview.png`) from these tokens; the dashboard inlines the same `favicon.svg` as a data URI so served, static-export and packaged builds need no extra files.
 
 ---
 
@@ -31,7 +32,7 @@ Extracted directly from `peachsim.com/why` runtime computed styles: `#0E0E10` (`
 | `--surface-glass` | `rgba(14, 14, 16, 0.92)` | `rgba(245, 245, 247, 0.90)` | Sticky top studio command bar (`backdrop-filter: blur(12px)`) |
 | `--ink-primary` | `#FFFFFF` | `#0E0E10` | Headings, active labels, primary metrics |
 | `--ink-secondary` | `#AAAAAA` | `#52525B` | Descriptions, secondary controls, table cells |
-| `--ink-tertiary` | `#71717A` | `#71717A` | Placeholders, timestamps, subtle metadata |
+| `--ink-tertiary` | `#8E8E96` | `#71717A` | Placeholders, timestamps, subtle metadata |
 | `--ink-on-accent` | `#0E0E10` | `#FFFFFF` | High-contrast label text on `--accent-peach` fills |
 | `--border-subtle` | `rgba(255, 255, 255, 0.08)` | `rgba(14, 14, 16, 0.08)` | Structural hairlines, section dividers, table rules |
 | `--border-default` | `#232326` | `#E4E4E7` | Cards, inputs, drawers, segmented control tracks |
@@ -156,7 +157,7 @@ OpenPeach uses **tonal layering + hairline strokes** instead of heavy drop shado
 
 ## 8. Accessibility Constraints & Accepted Debt
 
-- **Contrast (WCAG 2.1 AA)**: All body text and UI labels meet `>= 4.5:1` (`#FFFFFF` on `#0E0E10` = `19.2:1`; `#AAAAAA` on `#131313` = `8.1:1`; `#0E0E10` on `#FF9473` = `9.1:1`; `#FFFFFF` on `#C35039` = `4.6:1`; `#52525B` on `#FFFFFF` = `7.5:1`).
+- **Contrast (WCAG 2.1 AA)**: All body text and UI labels meet `>= 4.5:1` (`#FFFFFF` on `#0E0E10` = `19.2:1`; `#AAAAAA` on `#131313` = `8.1:1`; `#8E8E96` (dark `--ink-tertiary`) on `#1B1B1B` = `5.2:1`; `#0E0E10` on `#FF9473` = `9.1:1`; `#FFFFFF` on `#C35039` = `4.6:1`; `#52525B` on `#FFFFFF` = `7.5:1`).
 - **Keyboard & Focus**: Every interactive button, segmented option, slider, and drawer close trigger is reachable via `Tab`, supports `Enter`/`Space`, closes popovers on `Escape`, and displays a clear `:focus-visible` ring (`2px solid var(--accent-peach)`).
 - **ARIA & Landmarks**: Use semantic `<header>`, `<nav>`, `<main>`, `<aside>`, `<footer>`, `aria-pressed` on toggle buttons, `aria-expanded` on drawer triggers, `role="alert"` on HMR/validation banners, and `aria-label` on all icon-only buttons.
 - **Preserved Simulator DOM Contract**: All existing runtime element IDs in `packages/web/public/index.html` (e.g., `#sim-canvas`, `#device-bezel`, `#device-selector`, `#target-switcher`, `#collab-toolbar`, `#inspector-drawer`, `#mock-control-panel`, `#perf-hud`, `#hmr-hud`, `#qr-share-popover`, `#scrubber`, `#a11y-tree`, and all `#btn-*` / `#mock-*` / `#insp-*` / `#pill-*` hooks) MUST remain intact so `browser-runtime.ts` and all 368 Bun tests continue passing with zero regressions.
