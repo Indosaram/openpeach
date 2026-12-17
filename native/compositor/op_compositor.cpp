@@ -2,22 +2,34 @@
 #include "op_backend.h"
 #include "op_commit.h"
 
+#include "include/core/SkBlurTypes.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColor.h"
+#include "include/core/SkColorFilter.h"
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkData.h"
 #include "include/core/SkFontMgr.h"
 #include "include/core/SkImage.h"
+#include "include/core/SkImageFilter.h"
 #include "include/core/SkImageInfo.h"
 #include "include/core/SkM44.h"
+#include "include/core/SkMaskFilter.h"
 #include "include/core/SkPaint.h"
 #include "include/core/SkPath.h"
 #include "include/core/SkPathBuilder.h"
 #include "include/core/SkPathEffect.h"
+#include "include/core/SkPicture.h"
+#include "include/core/SkPictureRecorder.h"
 #include "include/core/SkRRect.h"
 #include "include/core/SkRect.h"
+#include "include/core/SkSamplingOptions.h"
+#include "include/core/SkShader.h"
 #include "include/core/SkSurface.h"
+#include "include/core/SkTileMode.h"
 #include "include/effects/SkDashPathEffect.h"
+#include "include/effects/SkGradientShader.h"
+#include "include/effects/SkImageFilters.h"
+#include "include/effects/SkTrimPathEffect.h"
 #include "include/encode/SkPngEncoder.h"
 #include "include/gpu/ganesh/GrDirectContext.h"
 #include "modules/skparagraph/include/FontCollection.h"
@@ -34,6 +46,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -45,6 +59,7 @@ namespace openpeach {
 namespace {
 
 constexpr uint32_t kMaxViewportDim = 16384u;
+constexpr uint64_t kGlyphCacheNamespaceBit = 1ULL << 63;
 
 using Clock = std::chrono::steady_clock;
 
@@ -58,13 +73,28 @@ struct Rgba {
   double b = 0.0;
   double a = 0.0;
 
-  SkColor toSkColor() const {
+  SkColor toSkColor(double alpha_mul = 1.0) const {
     auto clamp255 = [](double v) -> U8CPU {
       const double c = std::clamp(v, 0.0, 1.0);
       return static_cast<U8CPU>(std::lround(c * 255.0));
     };
-    return SkColorSetARGB(clamp255(a), clamp255(r), clamp255(g), clamp255(b));
+    return SkColorSetARGB(clamp255(a * alpha_mul), clamp255(r), clamp255(g), clamp255(b));
   }
+
+  bool operator==(const Rgba& o) const {
+    return r == o.r && g == o.g && b == o.b && a == o.a;
+  }
+  bool operator!=(const Rgba& o) const { return !(*this == o); }
+};
+
+struct LinearGradientData {
+  bool enabled = false;
+  double x0 = 0.0;
+  double y0 = 0.0;
+  double x1 = 0.0;
+  double y1 = 1.0;
+  std::vector<SkColor> colors;
+  std::vector<SkScalar> positions;
 };
 
 struct ShapeData {
@@ -104,6 +134,12 @@ struct TextData {
   double max_line_height = 0.0;
   double line_height_multiple = 0.0;
   std::vector<TextRunData> runs;
+};
+
+struct ImageContentData {
+  uint32_t image_id = 0;
+  uint32_t rendering_mode = OP_IMAGE_RENDERING_ORIGINAL;
+  Rgba tint{0.0, 0.0, 0.0, 0.0};
 };
 
 struct LayerNode {
@@ -147,13 +183,264 @@ struct LayerNode {
   double shadow_radius = 3.0;
   double shadow_offset_x = 0.0;
   double shadow_offset_y = -3.0;
+  bool has_shadow_path = false;
+  SkPath shadow_path;
   uint32_t mask_layer = 0;
+  double contents_rect_x = 0.0;
+  double contents_rect_y = 0.0;
+  double contents_rect_w = 1.0;
+  double contents_rect_h = 1.0;
+  uint32_t contents_gravity = OP_GRAVITY_RESIZE;
   double contents_scale = 1.0;
+  bool is_double_sided = true;
+
+  // Extended compositor effects (Liquid Glass / linear gradients)
+  double backdrop_blur_sigma = 0.0;
+  Rgba backdrop_tint{0.0, 0.0, 0.0, 0.0};
+  LinearGradientData gradient;
 
   uint32_t content_kind = OP_CONTENT_NONE;
   TextData text_content;
+  ImageContentData image_content;
   std::vector<ShapeData> shapes;
+
+  // Versioning for dirty-rect & local-space SkPicture caching (Invariant 6)
+  uint64_t local_content_version = 1;
+  uint64_t visual_version = 1;
+  sk_sp<SkPicture> cached_picture;
+  uint64_t cached_picture_version = 0;
+  uint64_t cached_picture_image_gen = 0;
 };
+
+struct FrameLayerRecord {
+  uint32_t id = 0;
+  uint32_t parent_id = 0;
+  uint32_t z_order_index = 0;
+  uint64_t local_content_version = 0;
+  uint64_t visual_version = 0;
+  uint64_t mask_visual_version = 0;
+  uint64_t image_gen = 0;
+  double opacity = 1.0;
+  bool hidden = false;
+  double backdrop_blur_sigma = 0.0;
+  SkM44 world_matrix = SkM44();
+  SkIRect world_bounds = SkIRect::MakeEmpty();
+  SkIRect subtree_world_bounds = SkIRect::MakeEmpty();
+  SkIRect world_clip = SkIRect::MakeEmpty();
+};
+
+bool matricesEqual(const SkM44& a, const SkM44& b) {
+  float ma[16], mb[16];
+  a.getColMajor(ma);
+  b.getColMajor(mb);
+  for (int i = 0; i < 16; ++i) {
+    if (std::fabs(ma[i] - mb[i]) > 1e-5f) return false;
+  }
+  return true;
+}
+
+bool isIdentityArray(const std::array<double, 16>& t) {
+  return t[0] == 1.0 && t[5] == 1.0 && t[10] == 1.0 && t[15] == 1.0 &&
+         t[1] == 0.0 && t[2] == 0.0 && t[3] == 0.0 &&
+         t[4] == 0.0 && t[6] == 0.0 && t[7] == 0.0 &&
+         t[8] == 0.0 && t[9] == 0.0 && t[11] == 0.0 &&
+         t[12] == 0.0 && t[13] == 0.0 && t[14] == 0.0;
+}
+
+SkM44 arrayToSkM44(const std::array<double, 16>& t) {
+  return SkM44(
+      static_cast<SkScalar>(t[0]),  static_cast<SkScalar>(t[4]),
+      static_cast<SkScalar>(t[8]),  static_cast<SkScalar>(t[12]),
+      static_cast<SkScalar>(t[1]),  static_cast<SkScalar>(t[5]),
+      static_cast<SkScalar>(t[9]),  static_cast<SkScalar>(t[13]),
+      static_cast<SkScalar>(t[2]),  static_cast<SkScalar>(t[6]),
+      static_cast<SkScalar>(t[10]), static_cast<SkScalar>(t[14]),
+      static_cast<SkScalar>(t[3]),  static_cast<SkScalar>(t[7]),
+      static_cast<SkScalar>(t[11]), static_cast<SkScalar>(t[15]));
+}
+
+SkM44 computeLocalLayerMatrix(const LayerNode& node) {
+  const SkScalar tx = static_cast<SkScalar>(node.pos_x - node.anchor_x * node.bounds_w);
+  const SkScalar ty = static_cast<SkScalar>(node.pos_y - node.anchor_y * node.bounds_h);
+  SkM44 m = SkM44::Translate(tx, ty, 0.0f);
+  if (!isIdentityArray(node.transform)) {
+    const SkScalar ax = static_cast<SkScalar>(node.anchor_x * node.bounds_w);
+    const SkScalar ay = static_cast<SkScalar>(node.anchor_y * node.bounds_h);
+    m.preTranslate(ax, ay, 0.0f);
+    m.preConcat(arrayToSkM44(node.transform));
+    m.preTranslate(-ax, -ay, 0.0f);
+  }
+  return m;
+}
+
+SkM44 computeChildTransformMatrix(const LayerNode& node, const SkM44& layer_world) {
+  SkM44 m = layer_world;
+  if (!isIdentityArray(node.sublayer_transform)) {
+    const SkScalar ax = static_cast<SkScalar>(node.anchor_x * node.bounds_w);
+    const SkScalar ay = static_cast<SkScalar>(node.anchor_y * node.bounds_h);
+    m.preTranslate(ax, ay, 0.0f);
+    m.preConcat(arrayToSkM44(node.sublayer_transform));
+    m.preTranslate(-ax, -ay, 0.0f);
+  }
+  if (node.bounds_x != 0.0 || node.bounds_y != 0.0) {
+    m.preTranslate(static_cast<SkScalar>(-node.bounds_x),
+                   static_cast<SkScalar>(-node.bounds_y),
+                   0.0f);
+  }
+  return m;
+}
+
+SkRect projectRectThroughM44(const SkM44& m, const SkRect& r) {
+  if (r.isEmpty()) return SkRect::MakeEmpty();
+  const SkV4 corners[4] = {
+      m.map(r.fLeft,  r.fTop,    0.0f, 1.0f),
+      m.map(r.fRight, r.fTop,    0.0f, 1.0f),
+      m.map(r.fRight, r.fBottom, 0.0f, 1.0f),
+      m.map(r.fLeft,  r.fBottom, 0.0f, 1.0f),
+  };
+  float min_x = std::numeric_limits<float>::infinity();
+  float min_y = std::numeric_limits<float>::infinity();
+  float max_x = -std::numeric_limits<float>::infinity();
+  float max_y = -std::numeric_limits<float>::infinity();
+  for (const auto& c : corners) {
+    const float inv_w = (std::fabs(c.w) > 1e-6f) ? (1.0f / c.w) : 1.0f;
+    const float px = c.x * inv_w;
+    const float py = c.y * inv_w;
+    if (!std::isfinite(px) || !std::isfinite(py)) continue;
+    min_x = std::min(min_x, px);
+    min_y = std::min(min_y, py);
+    max_x = std::max(max_x, px);
+    max_y = std::max(max_y, py);
+  }
+  if (!std::isfinite(min_x) || !std::isfinite(min_y) ||
+      !std::isfinite(max_x) || !std::isfinite(max_y)) {
+    return SkRect::MakeEmpty();
+  }
+  return SkRect::MakeLTRB(min_x, min_y, max_x, max_y);
+}
+
+SkIRect roundOutAndClip(const SkRect& r, const SkIRect& clip) {
+  if (r.isEmpty() || clip.isEmpty()) return SkIRect::MakeEmpty();
+  SkIRect out = r.roundOut();
+  if (!out.intersect(clip)) {
+    return SkIRect::MakeEmpty();
+  }
+  return out;
+}
+
+SkRRect makeLayerRRect(const LayerNode& node, const SkRect& rect) {
+  SkRRect rrect;
+  if (node.corner_radius > 0.0 && rect.width() > 0.0f && rect.height() > 0.0f) {
+    const SkScalar max_r = std::min(rect.width(), rect.height()) * 0.5f;
+    const SkScalar r = std::min(static_cast<SkScalar>(node.corner_radius), max_r);
+    SkVector radii[4] = {
+        {(node.masked_corners & OP_CORNER_MIN_X_MIN_Y) ? r : 0.0f,
+         (node.masked_corners & OP_CORNER_MIN_X_MIN_Y) ? r : 0.0f},
+        {(node.masked_corners & OP_CORNER_MAX_X_MIN_Y) ? r : 0.0f,
+         (node.masked_corners & OP_CORNER_MAX_X_MIN_Y) ? r : 0.0f},
+        {(node.masked_corners & OP_CORNER_MAX_X_MAX_Y) ? r : 0.0f,
+         (node.masked_corners & OP_CORNER_MAX_X_MAX_Y) ? r : 0.0f},
+        {(node.masked_corners & OP_CORNER_MIN_X_MAX_Y) ? r : 0.0f,
+         (node.masked_corners & OP_CORNER_MIN_X_MAX_Y) ? r : 0.0f},
+    };
+    rrect.setRectRadii(rect, radii);
+  } else {
+    rrect.setRect(rect);
+  }
+  return rrect;
+}
+
+// Invariant 1: Compute local visual bounds including shadowRadius + abs(shadowOffset),
+// borderWidth, vector stroke miter outsets, and anti-aliasing guard margin.
+SkRect computeLocalVisualBounds(const LayerNode& node) {
+  SkRect local = SkRect::MakeXYWH(
+      0.0f, 0.0f,
+      static_cast<SkScalar>(std::max(0.0, node.bounds_w)),
+      static_cast<SkScalar>(std::max(0.0, node.bounds_h)));
+
+  if (!node.masks_to_bounds) {
+    for (const auto& shape : node.shapes) {
+      SkRect sb = shape.path.getBounds();
+      if (!sb.isEmpty()) {
+        if (shape.stroke.a > 0.0 && shape.line_width > 0.0) {
+          const SkScalar miter_factor =
+              (shape.line_join == OP_LINE_JOIN_MITER)
+                  ? static_cast<SkScalar>(std::max(1.0, std::min(shape.miter_limit, 10.0)) * 0.5)
+                  : 0.5f;
+          const SkScalar pad = static_cast<SkScalar>(shape.line_width) * miter_factor + 1.0f;
+          sb.outset(pad, pad);
+        }
+        local.join(sb);
+      }
+    }
+  }
+
+  // Border outset (stroke is centered on the layer boundary)
+  if (node.border_width > 0.0 && node.border_color.a > 0.0 &&
+      node.bounds_w > 0.0 && node.bounds_h > 0.0) {
+    const SkScalar border_pad = static_cast<SkScalar>(node.border_width * 0.5 + 1.0);
+    SkRect border_rect = SkRect::MakeXYWH(
+        0.0f, 0.0f,
+        static_cast<SkScalar>(node.bounds_w),
+        static_cast<SkScalar>(node.bounds_h));
+    border_rect.outset(border_pad, border_pad);
+    local.join(border_rect);
+  }
+
+  // Shadow outset (3 * sigma + shadowOffset)
+  if (node.shadow_opacity > 0.0 && node.shadow_color.a > 0.0) {
+    SkRect shadow_base =
+        node.has_shadow_path
+            ? node.shadow_path.getBounds()
+            : SkRect::MakeXYWH(0.0f, 0.0f,
+                               static_cast<SkScalar>(std::max(0.0, node.bounds_w)),
+                               static_cast<SkScalar>(std::max(0.0, node.bounds_h)));
+    if (!shadow_base.isEmpty()) {
+      const SkScalar blur_pad = static_cast<SkScalar>(std::ceil(3.0 * std::max(0.0, node.shadow_radius)) + 2.0);
+      shadow_base.offset(static_cast<SkScalar>(node.shadow_offset_x),
+                         static_cast<SkScalar>(node.shadow_offset_y));
+      shadow_base.outset(blur_pad, blur_pad);
+      local.join(shadow_base);
+    }
+  }
+
+  // Anti-aliasing / rotated-edge / text-overshoot guard margin on non-empty bounds
+  if (!local.isEmpty()) {
+    const SkScalar guard =
+        (node.content_kind == OP_CONTENT_TEXT && !node.masks_to_bounds) ? 4.0f : 2.0f;
+    local.outset(guard, guard);
+  }
+  return local;
+}
+
+uint64_t fnv1aHashBytes(const void* data, size_t len, uint64_t seed = 14695981039346656037ULL) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  uint64_t h = seed;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<uint64_t>(p[i]);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+uint64_t hashTextData(const TextData& td, float max_width) {
+  uint64_t h = 14695981039346656037ULL;
+  h = fnv1aHashBytes(&td.alignment, sizeof(td.alignment), h);
+  h = fnv1aHashBytes(&td.line_break_mode, sizeof(td.line_break_mode), h);
+  h = fnv1aHashBytes(&td.number_of_lines, sizeof(td.number_of_lines), h);
+  h = fnv1aHashBytes(&td.line_spacing, sizeof(td.line_spacing), h);
+  h = fnv1aHashBytes(&max_width, sizeof(max_width), h);
+  for (const auto& run : td.runs) {
+    h = fnv1aHashBytes(run.text.data(), run.text.size(), h);
+    h = fnv1aHashBytes(run.font_family.data(), run.font_family.size(), h);
+    h = fnv1aHashBytes(&run.font_size, sizeof(run.font_size), h);
+    h = fnv1aHashBytes(&run.font_weight, sizeof(run.font_weight), h);
+    h = fnv1aHashBytes(&run.font_traits, sizeof(run.font_traits), h);
+    h = fnv1aHashBytes(&run.foreground, sizeof(run.foreground), h);
+    h = fnv1aHashBytes(&run.kern, sizeof(run.kern), h);
+  }
+  return h | kGlyphCacheNamespaceBit;
+}
 
 class BinaryReader {
  public:
@@ -204,6 +491,16 @@ class BinaryReader {
     const size_t padded = (static_cast<size_t>(byte_len) + 3u) & ~static_cast<size_t>(3u);
     if (remaining() < padded) return false;
     out.assign(reinterpret_cast<const char*>(data_ + pos_), byte_len);
+    pos_ += padded;
+    return true;
+  }
+
+  bool readBytes(std::vector<uint8_t>& out) {
+    uint32_t byte_len = 0;
+    if (!readU32(byte_len)) return false;
+    const size_t padded = (static_cast<size_t>(byte_len) + 3u) & ~static_cast<size_t>(3u);
+    if (remaining() < padded) return false;
+    out.assign(data_ + pos_, data_ + pos_ + byte_len);
     pos_ += padded;
     return true;
   }
@@ -324,6 +621,123 @@ class BinaryReader {
   size_t pos_;
 };
 
+// Combined decoded SkImage + glyph/CoreText paragraph bitmap LRU cache (<= 128 MB)
+struct CombinedCacheEntry {
+  uint64_t key = 0;
+  uint64_t byte_size = 0;
+  sk_sp<SkImage> image;
+  std::shared_ptr<skia::textlayout::Paragraph> paragraph;
+};
+
+class CombinedLruCache {
+ public:
+  explicit CombinedLruCache(uint64_t budget_bytes = OP_COMP_DEFAULT_CACHE_BUDGET_BYTES)
+      : budget_bytes_(budget_bytes) {}
+
+  uint64_t bytes() const { return current_bytes_; }
+  uint64_t budget() const { return budget_bytes_; }
+  uint64_t evictions() const { return eviction_count_; }
+
+  void setBudget(uint64_t new_budget) {
+    budget_bytes_ = new_budget;
+    evictToBudget();
+  }
+
+  void clear() {
+    map_.clear();
+    list_.clear();
+    current_bytes_ = 0;
+  }
+
+  sk_sp<SkImage> getImage(uint32_t image_id) {
+    const uint64_t key = static_cast<uint64_t>(image_id);
+    auto it = map_.find(key);
+    if (it == map_.end()) return nullptr;
+    list_.splice(list_.begin(), list_, it->second);
+    return it->second->image;
+  }
+
+  bool putImage(uint32_t image_id, sk_sp<SkImage> img, uint64_t byte_size) {
+    if (!img) return false;
+    const uint64_t key = static_cast<uint64_t>(image_id);
+    eraseKey(key);
+    if (byte_size > budget_bytes_) {
+      // Never exceed the hard cap: evict stale entries and refuse oversized retention.
+      evictToBudget();
+      eviction_count_ += 1;
+      return false;
+    }
+    while (current_bytes_ + byte_size > budget_bytes_ && !list_.empty()) {
+      evictBack();
+    }
+    CombinedCacheEntry entry;
+    entry.key = key;
+    entry.byte_size = byte_size;
+    entry.image = std::move(img);
+    list_.push_front(std::move(entry));
+    map_[key] = list_.begin();
+    current_bytes_ += byte_size;
+    return true;
+  }
+
+  std::shared_ptr<skia::textlayout::Paragraph> getParagraph(uint64_t glyph_key) {
+    auto it = map_.find(glyph_key);
+    if (it == map_.end()) return nullptr;
+    list_.splice(list_.begin(), list_, it->second);
+    return it->second->paragraph;
+  }
+
+  void putParagraph(uint64_t glyph_key,
+                    std::shared_ptr<skia::textlayout::Paragraph> para,
+                    uint64_t estimated_bytes) {
+    if (!para) return;
+    eraseKey(glyph_key);
+    if (estimated_bytes > budget_bytes_) return;
+    while (current_bytes_ + estimated_bytes > budget_bytes_ && !list_.empty()) {
+      evictBack();
+    }
+    CombinedCacheEntry entry;
+    entry.key = glyph_key;
+    entry.byte_size = estimated_bytes;
+    entry.paragraph = std::move(para);
+    list_.push_front(std::move(entry));
+    map_[glyph_key] = list_.begin();
+    current_bytes_ += estimated_bytes;
+  }
+
+ private:
+  void eraseKey(uint64_t key) {
+    auto it = map_.find(key);
+    if (it == map_.end()) return;
+    const uint64_t sz = it->second->byte_size;
+    current_bytes_ = (current_bytes_ >= sz) ? (current_bytes_ - sz) : 0;
+    list_.erase(it->second);
+    map_.erase(it);
+  }
+
+  void evictBack() {
+    if (list_.empty()) return;
+    const auto& back = list_.back();
+    const uint64_t sz = back.byte_size;
+    map_.erase(back.key);
+    current_bytes_ = (current_bytes_ >= sz) ? (current_bytes_ - sz) : 0;
+    list_.pop_back();
+    eviction_count_ += 1;
+  }
+
+  void evictToBudget() {
+    while (current_bytes_ > budget_bytes_ && !list_.empty()) {
+      evictBack();
+    }
+  }
+
+  uint64_t budget_bytes_ = OP_COMP_DEFAULT_CACHE_BUDGET_BYTES;
+  uint64_t current_bytes_ = 0;
+  uint64_t eviction_count_ = 0;
+  std::list<CombinedCacheEntry> list_;
+  std::unordered_map<uint64_t, std::list<CombinedCacheEntry>::iterator> map_;
+};
+
 }  // namespace
 }  // namespace openpeach
 
@@ -339,6 +753,14 @@ struct op_compositor {
 
   std::unordered_map<uint32_t, openpeach::LayerNode> layers;
   uint32_t root_layer_id = 0;
+
+  // Combined decoded SkImage + glyph/paragraph LRU cache (<= 128 MB)
+  openpeach::CombinedLruCache lru_cache{OP_COMP_DEFAULT_CACHE_BUDGET_BYTES};
+  std::unordered_map<uint32_t, uint64_t> image_generations;
+
+  // Previous frame state for 6-invariant dirty-rect damage calculation
+  bool has_rendered_once = false;
+  std::unordered_map<uint32_t, openpeach::FrameLayerRecord> prev_frame_records;
 
   op_comp_stats_t stats{};
 
@@ -361,11 +783,19 @@ struct op_compositor {
     surface = std::move(new_surface);
     width = w;
     height = h;
+    has_rendered_once = false;
+    prev_frame_records.clear();
     stats.viewport_width = w;
     stats.viewport_height = h;
     stats.viewport_pixel_area = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
     stats.surface_alloc_count += 1;
     return true;
+  }
+
+  void syncCacheStats() {
+    stats.cache_bytes = lru_cache.bytes();
+    stats.cache_budget_bytes = lru_cache.budget();
+    stats.cache_evictions = lru_cache.evictions();
   }
 
   void detachFromParent(openpeach::LayerNode& node) {
@@ -494,6 +924,7 @@ struct op_compositor {
             } else {
               kids.insert(kids.begin() + static_cast<std::ptrdiff_t>(index), layer_id);
             }
+            cit->second.visual_version += 1;
           }
           break;
         }
@@ -503,6 +934,7 @@ struct op_compositor {
           auto it = layers.find(layer_id);
           if (it != layers.end()) {
             detachFromParent(it->second);
+            it->second.visual_version += 1;
           }
           break;
         }
@@ -514,6 +946,9 @@ struct op_compositor {
           }
           auto it = layers.find(layer_id);
           openpeach::LayerNode* node = (it != layers.end()) ? &it->second : nullptr;
+
+          bool local_changed = false;
+          bool visual_changed = false;
 
           for (uint32_t f = 0; f < field_count; ++f) {
             uint16_t field_id = 0;
@@ -530,124 +965,326 @@ struct op_compositor {
             }
 
             switch (field_id) {
-              case OP_FIELD_BOUNDS:
+              case OP_FIELD_BOUNDS: {
+                double bx = 0, by = 0, bw = 0, bh = 0;
                 if (value_type != OP_VT_RECT ||
-                    !rec.readF64(node->bounds_x) || !rec.readF64(node->bounds_y) ||
-                    !rec.readF64(node->bounds_w) || !rec.readF64(node->bounds_h)) {
+                    !rec.readF64(bx) || !rec.readF64(by) ||
+                    !rec.readF64(bw) || !rec.readF64(bh)) {
                   return OP_COMP_ERR_INVALID_COMMIT;
                 }
-                break;
-              case OP_FIELD_POSITION:
-                if (value_type != OP_VT_VEC2 ||
-                    !rec.readF64(node->pos_x) || !rec.readF64(node->pos_y)) {
-                  return OP_COMP_ERR_INVALID_COMMIT;
+                if (bx != node->bounds_x || by != node->bounds_y ||
+                    bw != node->bounds_w || bh != node->bounds_h) {
+                  node->bounds_x = bx;
+                  node->bounds_y = by;
+                  node->bounds_w = bw;
+                  node->bounds_h = bh;
+                  local_changed = true;
+                  visual_changed = true;
                 }
                 break;
-              case OP_FIELD_ANCHOR_POINT:
-                if (value_type != OP_VT_VEC2 ||
-                    !rec.readF64(node->anchor_x) || !rec.readF64(node->anchor_y)) {
+              }
+              case OP_FIELD_POSITION: {
+                double px = 0, py = 0;
+                if (value_type != OP_VT_VEC2 || !rec.readF64(px) || !rec.readF64(py)) {
                   return OP_COMP_ERR_INVALID_COMMIT;
                 }
-                break;
-              case OP_FIELD_Z_POSITION:
-                if (value_type != OP_VT_F64 || !rec.readF64(node->z_position)) {
-                  return OP_COMP_ERR_INVALID_COMMIT;
+                if (px != node->pos_x || py != node->pos_y) {
+                  node->pos_x = px;
+                  node->pos_y = py;
+                  visual_changed = true;
                 }
                 break;
-              case OP_FIELD_TRANSFORM:
+              }
+              case OP_FIELD_ANCHOR_POINT: {
+                double ax = 0, ay = 0;
+                if (value_type != OP_VT_VEC2 || !rec.readF64(ax) || !rec.readF64(ay)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (ax != node->anchor_x || ay != node->anchor_y) {
+                  node->anchor_x = ax;
+                  node->anchor_y = ay;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_Z_POSITION: {
+                double z = 0;
+                if (value_type != OP_VT_F64 || !rec.readF64(z)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (z != node->z_position) {
+                  node->z_position = z;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_TRANSFORM: {
                 if (value_type != OP_VT_TRANSFORM3D) return OP_COMP_ERR_INVALID_COMMIT;
-                for (double& m : node->transform) {
+                std::array<double, 16> next{};
+                for (double& m : next) {
                   if (!rec.readF64(m)) return OP_COMP_ERR_INVALID_COMMIT;
                 }
+                if (next != node->transform) {
+                  node->transform = next;
+                  visual_changed = true;
+                }
                 break;
-              case OP_FIELD_SUBLAYER_TRANSFORM:
+              }
+              case OP_FIELD_SUBLAYER_TRANSFORM: {
                 if (value_type != OP_VT_TRANSFORM3D) return OP_COMP_ERR_INVALID_COMMIT;
-                for (double& m : node->sublayer_transform) {
+                std::array<double, 16> next{};
+                for (double& m : next) {
                   if (!rec.readF64(m)) return OP_COMP_ERR_INVALID_COMMIT;
                 }
-                break;
-              case OP_FIELD_OPACITY:
-                if (value_type != OP_VT_F64 || !rec.readF64(node->opacity)) {
-                  return OP_COMP_ERR_INVALID_COMMIT;
+                if (next != node->sublayer_transform) {
+                  node->sublayer_transform = next;
+                  visual_changed = true;
                 }
                 break;
+              }
+              case OP_FIELD_OPACITY: {
+                double op = 1.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(op)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (op != node->opacity) {
+                  node->opacity = op;
+                  visual_changed = true;
+                }
+                break;
+              }
               case OP_FIELD_HIDDEN: {
                 uint32_t v = 0;
                 if (value_type != OP_VT_U32 || !rec.readU32(v)) return OP_COMP_ERR_INVALID_COMMIT;
-                node->hidden = (v != 0);
+                const bool h = (v != 0);
+                if (h != node->hidden) {
+                  node->hidden = h;
+                  visual_changed = true;
+                }
                 break;
               }
-              case OP_FIELD_BACKGROUND_COLOR:
-                if (value_type != OP_VT_COLOR || !rec.readColor(node->background_color)) {
+              case OP_FIELD_BACKGROUND_COLOR: {
+                openpeach::Rgba c;
+                if (value_type != OP_VT_COLOR || !rec.readColor(c)) {
                   return OP_COMP_ERR_INVALID_COMMIT;
                 }
-                break;
-              case OP_FIELD_CORNER_RADIUS:
-                if (value_type != OP_VT_F64 || !rec.readF64(node->corner_radius)) {
-                  return OP_COMP_ERR_INVALID_COMMIT;
+                if (c != node->background_color) {
+                  node->background_color = c;
+                  local_changed = true;
+                  visual_changed = true;
                 }
                 break;
-              case OP_FIELD_CORNER_CURVE:
-                if (value_type != OP_VT_U32 || !rec.readU32(node->corner_curve)) {
+              }
+              case OP_FIELD_CORNER_RADIUS: {
+                double cr = 0.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(cr)) {
                   return OP_COMP_ERR_INVALID_COMMIT;
                 }
-                break;
-              case OP_FIELD_MASKED_CORNERS:
-                if (value_type != OP_VT_U32 || !rec.readU32(node->masked_corners)) {
-                  return OP_COMP_ERR_INVALID_COMMIT;
+                if (cr != node->corner_radius) {
+                  node->corner_radius = cr;
+                  local_changed = true;
+                  visual_changed = true;
                 }
                 break;
-              case OP_FIELD_BORDER_WIDTH:
-                if (value_type != OP_VT_F64 || !rec.readF64(node->border_width)) {
+              }
+              case OP_FIELD_CORNER_CURVE: {
+                uint32_t cc = 0;
+                if (value_type != OP_VT_U32 || !rec.readU32(cc)) {
                   return OP_COMP_ERR_INVALID_COMMIT;
                 }
-                break;
-              case OP_FIELD_BORDER_COLOR:
-                if (value_type != OP_VT_COLOR || !rec.readColor(node->border_color)) {
-                  return OP_COMP_ERR_INVALID_COMMIT;
+                if (cc != node->corner_curve) {
+                  node->corner_curve = cc;
+                  local_changed = true;
+                  visual_changed = true;
                 }
                 break;
+              }
+              case OP_FIELD_MASKED_CORNERS: {
+                uint32_t mc = 0;
+                if (value_type != OP_VT_U32 || !rec.readU32(mc)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (mc != node->masked_corners) {
+                  node->masked_corners = mc;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_BORDER_WIDTH: {
+                double bw = 0.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(bw)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (bw != node->border_width) {
+                  node->border_width = bw;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_BORDER_COLOR: {
+                openpeach::Rgba bc;
+                if (value_type != OP_VT_COLOR || !rec.readColor(bc)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (bc != node->border_color) {
+                  node->border_color = bc;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
               case OP_FIELD_MASKS_TO_BOUNDS: {
                 uint32_t v = 0;
                 if (value_type != OP_VT_U32 || !rec.readU32(v)) return OP_COMP_ERR_INVALID_COMMIT;
-                node->masks_to_bounds = (v != 0);
+                const bool m = (v != 0);
+                if (m != node->masks_to_bounds) {
+                  node->masks_to_bounds = m;
+                  local_changed = true;
+                  visual_changed = true;
+                }
                 break;
               }
-              case OP_FIELD_SHADOW_COLOR:
-                if (value_type != OP_VT_COLOR || !rec.readColor(node->shadow_color)) {
+              case OP_FIELD_SHADOW_COLOR: {
+                openpeach::Rgba sc;
+                if (value_type != OP_VT_COLOR || !rec.readColor(sc)) {
                   return OP_COMP_ERR_INVALID_COMMIT;
                 }
-                break;
-              case OP_FIELD_SHADOW_OPACITY:
-                if (value_type != OP_VT_F64 || !rec.readF64(node->shadow_opacity)) {
-                  return OP_COMP_ERR_INVALID_COMMIT;
+                if (sc != node->shadow_color) {
+                  node->shadow_color = sc;
+                  local_changed = true;
+                  visual_changed = true;
                 }
                 break;
-              case OP_FIELD_SHADOW_RADIUS:
-                if (value_type != OP_VT_F64 || !rec.readF64(node->shadow_radius)) {
+              }
+              case OP_FIELD_SHADOW_OPACITY: {
+                double so = 0.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(so)) {
                   return OP_COMP_ERR_INVALID_COMMIT;
                 }
-                break;
-              case OP_FIELD_SHADOW_OFFSET:
-                if (value_type != OP_VT_VEC2 ||
-                    !rec.readF64(node->shadow_offset_x) || !rec.readF64(node->shadow_offset_y)) {
-                  return OP_COMP_ERR_INVALID_COMMIT;
+                if (so != node->shadow_opacity) {
+                  node->shadow_opacity = so;
+                  local_changed = true;
+                  visual_changed = true;
                 }
                 break;
-              case OP_FIELD_MASK_LAYER:
-                if (value_type != OP_VT_U32 || !rec.readU32(node->mask_layer)) {
+              }
+              case OP_FIELD_SHADOW_RADIUS: {
+                double sr = 0.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(sr)) {
                   return OP_COMP_ERR_INVALID_COMMIT;
                 }
-                break;
-              case OP_FIELD_CONTENTS_SCALE:
-                if (value_type != OP_VT_F64 || !rec.readF64(node->contents_scale)) {
-                  return OP_COMP_ERR_INVALID_COMMIT;
+                if (sr != node->shadow_radius) {
+                  node->shadow_radius = sr;
+                  local_changed = true;
+                  visual_changed = true;
                 }
                 break;
+              }
+              case OP_FIELD_SHADOW_OFFSET: {
+                double ox = 0.0, oy = 0.0;
+                if (value_type != OP_VT_VEC2 || !rec.readF64(ox) || !rec.readF64(oy)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (ox != node->shadow_offset_x || oy != node->shadow_offset_y) {
+                  node->shadow_offset_x = ox;
+                  node->shadow_offset_y = oy;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_SHADOW_PATH: {
+                if (value_type != OP_VT_BYTES) return OP_COMP_ERR_INVALID_COMMIT;
+                std::vector<uint8_t> bytes;
+                if (!rec.readBytes(bytes)) return OP_COMP_ERR_INVALID_COMMIT;
+                if (bytes.empty()) {
+                  node->has_shadow_path = false;
+                  node->shadow_path = SkPath();
+                } else {
+                  openpeach::BinaryReader pr(bytes.data(), bytes.size());
+                  SkPath sp;
+                  if (pr.readPath(sp)) {
+                    node->shadow_path = std::move(sp);
+                    node->has_shadow_path = true;
+                  } else {
+                    node->has_shadow_path = false;
+                  }
+                }
+                local_changed = true;
+                visual_changed = true;
+                break;
+              }
+              case OP_FIELD_MASK_LAYER: {
+                uint32_t ml = 0;
+                if (value_type != OP_VT_U32 || !rec.readU32(ml)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (ml != node->mask_layer) {
+                  node->mask_layer = ml;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_CONTENTS_RECT: {
+                double cx = 0, cy = 0, cw = 1, ch = 1;
+                if (value_type != OP_VT_RECT ||
+                    !rec.readF64(cx) || !rec.readF64(cy) ||
+                    !rec.readF64(cw) || !rec.readF64(ch)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                node->contents_rect_x = cx;
+                node->contents_rect_y = cy;
+                node->contents_rect_w = cw;
+                node->contents_rect_h = ch;
+                local_changed = true;
+                visual_changed = true;
+                break;
+              }
+              case OP_FIELD_CONTENTS_GRAVITY: {
+                uint32_t g = OP_GRAVITY_RESIZE;
+                if (value_type != OP_VT_U32 || !rec.readU32(g)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (g != node->contents_gravity) {
+                  node->contents_gravity = g;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_CONTENTS_SCALE: {
+                double cs = 1.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(cs)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (cs != node->contents_scale) {
+                  node->contents_scale = cs;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_IS_DOUBLE_SIDED: {
+                uint32_t ds = 1;
+                if (value_type != OP_VT_U32 || !rec.readU32(ds)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                node->is_double_sided = (ds != 0);
+                visual_changed = true;
+                break;
+              }
               default:
                 if (!rec.skipTypedValue(value_type)) return OP_COMP_ERR_INVALID_COMMIT;
                 break;
             }
+          }
+
+          if (node) {
+            if (local_changed) node->local_content_version += 1;
+            if (visual_changed) node->visual_version += 1;
           }
           break;
         }
@@ -664,6 +1301,16 @@ struct op_compositor {
           node.shapes.clear();
           if (content_kind == OP_CONTENT_TEXT) {
             if (!rec.readText(node.text_content)) return OP_COMP_ERR_INVALID_COMMIT;
+          } else if (content_kind == OP_CONTENT_IMAGE) {
+            uint32_t image_id = 0;
+            uint32_t rendering_mode = 0;
+            openpeach::Rgba tint;
+            if (!rec.readU32(image_id) || !rec.readU32(rendering_mode) || !rec.readColor(tint)) {
+              return OP_COMP_ERR_INVALID_COMMIT;
+            }
+            node.image_content.image_id = image_id;
+            node.image_content.rendering_mode = rendering_mode;
+            node.image_content.tint = tint;
           } else if (content_kind == OP_CONTENT_PATH) {
             openpeach::ShapeData shape;
             if (!rec.readShape(shape)) return OP_COMP_ERR_INVALID_COMMIT;
@@ -678,6 +1325,8 @@ struct op_compositor {
               node.shapes.push_back(std::move(shape));
             }
           }
+          node.local_content_version += 1;
+          node.visual_version += 1;
           break;
         }
         case OP_CODE_ADD_ANIMATION:
@@ -695,8 +1344,115 @@ struct op_compositor {
     return OP_COMP_OK;
   }
 
+  std::vector<uint32_t> getSortedChildren(const openpeach::LayerNode& node) const {
+    std::vector<uint32_t> sorted = node.children;
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [this](uint32_t a, uint32_t b) {
+                       auto ia = layers.find(a);
+                       auto ib = layers.find(b);
+                       const double za = (ia != layers.end()) ? ia->second.z_position : 0.0;
+                       const double zb = (ib != layers.end()) ? ib->second.z_position : 0.0;
+                       return za < zb;
+                     });
+    return sorted;
+  }
+
+  // Collect world bounds and metadata for every visible layer (Invariants 1, 3, 4)
+  SkIRect collectFrameRecordsRecursive(
+      uint32_t layer_id,
+      uint32_t z_order_index,
+      const SkM44& parent_world,
+      const SkIRect& parent_clip,
+      std::unordered_map<uint32_t, openpeach::FrameLayerRecord>& out_records) {
+    auto it = layers.find(layer_id);
+    if (it == layers.end()) return SkIRect::MakeEmpty();
+    const openpeach::LayerNode& node = it->second;
+    if (node.hidden || node.opacity <= 0.0) return SkIRect::MakeEmpty();
+
+    const SkM44 layer_world = parent_world * openpeach::computeLocalLayerMatrix(node);
+    const SkRect local_visual = openpeach::computeLocalVisualBounds(node);
+    SkIRect effective_clip = parent_clip;
+
+    // Mask layer clip (Invariant 3)
+    uint64_t mask_ver = 0;
+    if (node.mask_layer != 0) {
+      auto mit = layers.find(node.mask_layer);
+      if (mit != layers.end()) {
+        mask_ver = mit->second.visual_version;
+        const SkM44 mask_world = layer_world * openpeach::computeLocalLayerMatrix(mit->second);
+        const SkRect mask_local = SkRect::MakeXYWH(
+            0.0f, 0.0f,
+            static_cast<SkScalar>(std::max(0.0, mit->second.bounds_w)),
+            static_cast<SkScalar>(std::max(0.0, mit->second.bounds_h)));
+        const SkRect mask_proj = openpeach::projectRectThroughM44(mask_world, mask_local);
+        effective_clip = openpeach::roundOutAndClip(mask_proj, effective_clip);
+      }
+    }
+
+    const SkRect proj_visual = openpeach::projectRectThroughM44(layer_world, local_visual);
+    const SkIRect world_bounds = openpeach::roundOutAndClip(proj_visual, effective_clip);
+
+    // Child clip (masks_to_bounds)
+    SkIRect child_clip = effective_clip;
+    if (node.masks_to_bounds) {
+      const SkRect bounds_rect = SkRect::MakeXYWH(
+          0.0f, 0.0f,
+          static_cast<SkScalar>(std::max(0.0, node.bounds_w)),
+          static_cast<SkScalar>(std::max(0.0, node.bounds_h)));
+      const SkRect clip_proj = openpeach::projectRectThroughM44(layer_world, bounds_rect);
+      child_clip = openpeach::roundOutAndClip(clip_proj, effective_clip);
+    }
+
+    SkIRect subtree_bounds = world_bounds;
+    if (!node.children.empty()) {
+      const SkM44 child_world = openpeach::computeChildTransformMatrix(node, layer_world);
+      const auto sorted = getSortedChildren(node);
+      for (uint32_t idx = 0; idx < static_cast<uint32_t>(sorted.size()); ++idx) {
+        const SkIRect cb = collectFrameRecordsRecursive(
+            sorted[idx], idx, child_world, child_clip, out_records);
+        if (!cb.isEmpty()) {
+          subtree_bounds.join(cb);
+        }
+      }
+    }
+
+    uint64_t img_gen = 0;
+    if (node.content_kind == OP_CONTENT_IMAGE) {
+      auto git = image_generations.find(node.image_content.image_id);
+      if (git != image_generations.end()) img_gen = git->second;
+    }
+
+    openpeach::FrameLayerRecord rec;
+    rec.id = layer_id;
+    rec.parent_id = node.parent_id;
+    rec.z_order_index = z_order_index;
+    rec.local_content_version = node.local_content_version;
+    rec.visual_version = node.visual_version;
+    rec.mask_visual_version = mask_ver;
+    rec.image_gen = img_gen;
+    rec.opacity = node.opacity;
+    rec.hidden = node.hidden;
+    rec.backdrop_blur_sigma = node.backdrop_blur_sigma;
+    rec.world_matrix = layer_world;
+    rec.world_bounds = world_bounds;
+    rec.subtree_world_bounds = subtree_bounds;
+    rec.world_clip = effective_clip;
+    out_records[layer_id] = rec;
+
+    return subtree_bounds;
+  }
+
   void drawTextContent(SkCanvas* canvas, const openpeach::LayerNode& node) {
     if (!font_collection || !unicode || node.text_content.runs.empty()) return;
+
+    const SkScalar max_width =
+        node.bounds_w > 0.0 ? static_cast<SkScalar>(node.bounds_w) : static_cast<SkScalar>(width);
+    const uint64_t glyph_key = openpeach::hashTextData(node.text_content, max_width);
+    auto cached_para = lru_cache.getParagraph(glyph_key);
+    if (cached_para) {
+      cached_para->paint(canvas, 0.0f, 0.0f);
+      return;
+    }
 
     skia::textlayout::ParagraphStyle para_style;
     switch (node.text_content.alignment) {
@@ -720,162 +1476,221 @@ struct op_compositor {
     auto builder = skia::textlayout::ParagraphBuilder::make(para_style, font_collection, unicode);
     if (!builder) return;
 
+    size_t total_chars = 0;
+    double max_font_size = 17.0;
     for (const auto& run : node.text_content.runs) {
       skia::textlayout::TextStyle ts;
       ts.setColor(run.foreground.toSkColor());
-      ts.setFontSize(static_cast<SkScalar>(run.font_size > 0.0 ? run.font_size : 17.0));
+      const double fsize = run.font_size > 0.0 ? run.font_size : 17.0;
+      max_font_size = std::max(max_font_size, fsize);
+      ts.setFontSize(static_cast<SkScalar>(fsize));
       if (!run.font_family.empty()) {
         ts.setFontFamilies({SkString(run.font_family.c_str())});
+      }
+      if (run.kern != 0.0) {
+        ts.setLetterSpacing(static_cast<SkScalar>(run.kern));
       }
       builder->pushStyle(ts);
       builder->addText(run.text.c_str(), run.text.size());
       builder->pop();
+      total_chars += run.text.size();
     }
 
-    auto paragraph = builder->Build();
-    if (!paragraph) return;
-    const SkScalar max_width =
-        node.bounds_w > 0.0 ? static_cast<SkScalar>(node.bounds_w) : static_cast<SkScalar>(width);
-    paragraph->layout(max_width);
-    paragraph->paint(canvas, 0.0f, 0.0f);
+    std::unique_ptr<skia::textlayout::Paragraph> built = builder->Build();
+    if (!built) return;
+    built->layout(max_width);
+    built->paint(canvas, 0.0f, 0.0f);
+
+    // Store shaped paragraph / glyph bitmap footprint in combined <= 128 MB LRU cache
+    const uint64_t est_bytes = std::max<uint64_t>(
+        512ULL,
+        static_cast<uint64_t>(total_chars) *
+            static_cast<uint64_t>(std::max(12.0, max_font_size) * std::max(12.0, max_font_size)));
+    std::shared_ptr<skia::textlayout::Paragraph> shared_para(std::move(built));
+    lru_cache.putParagraph(glyph_key, std::move(shared_para), est_bytes);
   }
 
-  void drawLayerRecursive(SkCanvas* canvas, uint32_t layer_id) {
-    auto it = layers.find(layer_id);
-    if (it == layers.end()) return;
-    const openpeach::LayerNode& node = it->second;
-    if (node.hidden || node.opacity <= 0.0) return;
+  void drawImageContent(SkCanvas* canvas, const openpeach::LayerNode& node, const SkRect& rect) {
+    if (rect.isEmpty()) return;
+    sk_sp<SkImage> img = lru_cache.getImage(node.image_content.image_id);
+    if (!img) return;
 
-    canvas->save();
+    const SkScalar iw = static_cast<SkScalar>(img->width());
+    const SkScalar ih = static_cast<SkScalar>(img->height());
+    if (iw <= 0.0f || ih <= 0.0f) return;
 
-    const SkScalar tx = static_cast<SkScalar>(node.pos_x - node.anchor_x * node.bounds_w);
-    const SkScalar ty = static_cast<SkScalar>(node.pos_y - node.anchor_y * node.bounds_h);
-    canvas->translate(tx, ty);
+    const SkRect src = SkRect::MakeXYWH(
+        static_cast<SkScalar>(node.contents_rect_x) * iw,
+        static_cast<SkScalar>(node.contents_rect_y) * ih,
+        static_cast<SkScalar>(node.contents_rect_w) * iw,
+        static_cast<SkScalar>(node.contents_rect_h) * ih);
 
-    const SkScalar ax = static_cast<SkScalar>(node.anchor_x * node.bounds_w);
-    const SkScalar ay = static_cast<SkScalar>(node.anchor_y * node.bounds_h);
-    const bool is_identity =
-        node.transform[0] == 1.0 && node.transform[5] == 1.0 &&
-        node.transform[10] == 1.0 && node.transform[15] == 1.0 &&
-        node.transform[1] == 0.0 && node.transform[2] == 0.0 && node.transform[3] == 0.0 &&
-        node.transform[4] == 0.0 && node.transform[6] == 0.0 && node.transform[7] == 0.0 &&
-        node.transform[8] == 0.0 && node.transform[9] == 0.0 && node.transform[11] == 0.0 &&
-        node.transform[12] == 0.0 && node.transform[13] == 0.0 && node.transform[14] == 0.0;
-    if (!is_identity) {
-      canvas->translate(ax, ay);
-      SkM44 m(
-          static_cast<SkScalar>(node.transform[0]),  static_cast<SkScalar>(node.transform[4]),
-          static_cast<SkScalar>(node.transform[8]),  static_cast<SkScalar>(node.transform[12]),
-          static_cast<SkScalar>(node.transform[1]),  static_cast<SkScalar>(node.transform[5]),
-          static_cast<SkScalar>(node.transform[9]),  static_cast<SkScalar>(node.transform[13]),
-          static_cast<SkScalar>(node.transform[2]),  static_cast<SkScalar>(node.transform[6]),
-          static_cast<SkScalar>(node.transform[10]), static_cast<SkScalar>(node.transform[14]),
-          static_cast<SkScalar>(node.transform[3]),  static_cast<SkScalar>(node.transform[7]),
-          static_cast<SkScalar>(node.transform[11]), static_cast<SkScalar>(node.transform[15]));
-      canvas->concat(m);
-      canvas->translate(-ax, -ay);
+    SkRect dst = rect;
+    if (node.contents_gravity == OP_GRAVITY_RESIZE_ASPECT ||
+        node.contents_gravity == OP_GRAVITY_RESIZE_ASPECT_FILL) {
+      const SkScalar sx = rect.width() / std::max(1.0f, src.width());
+      const SkScalar sy = rect.height() / std::max(1.0f, src.height());
+      const SkScalar s = (node.contents_gravity == OP_GRAVITY_RESIZE_ASPECT)
+                             ? std::min(sx, sy)
+                             : std::max(sx, sy);
+      const SkScalar dw = src.width() * s;
+      const SkScalar dh = src.height() * s;
+      dst = SkRect::MakeXYWH(
+          rect.fLeft + (rect.width() - dw) * 0.5f,
+          rect.fTop + (rect.height() - dh) * 0.5f,
+          dw, dh);
     }
 
+    SkPaint paint;
+    paint.setAntiAlias(true);
+    if (node.image_content.rendering_mode == OP_IMAGE_RENDERING_TEMPLATE) {
+      paint.setColorFilter(
+          SkColorFilters::Blend(node.image_content.tint.toSkColor(), SkBlendMode::kSrcIn));
+    }
+    const SkSamplingOptions sampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
+    canvas->drawImageRect(img, src, dst, sampling, &paint, SkCanvas::kFast_SrcRectConstraint);
+  }
+
+  void drawShapesContent(SkCanvas* canvas, const openpeach::LayerNode& node) {
+    for (const auto& shape : node.shapes) {
+      if (shape.fill.a > 0.0) {
+        SkPaint fill_paint;
+        fill_paint.setAntiAlias(true);
+        fill_paint.setStyle(SkPaint::kFill_Style);
+        fill_paint.setColor(shape.fill.toSkColor());
+        canvas->drawPath(shape.path, fill_paint);
+      }
+      if (shape.stroke.a > 0.0 && shape.line_width > 0.0) {
+        SkPaint stroke_paint;
+        stroke_paint.setAntiAlias(true);
+        stroke_paint.setStyle(SkPaint::kStroke_Style);
+        stroke_paint.setStrokeWidth(static_cast<SkScalar>(shape.line_width));
+        stroke_paint.setColor(shape.stroke.toSkColor());
+        stroke_paint.setStrokeMiter(static_cast<SkScalar>(shape.miter_limit));
+
+        switch (shape.line_cap) {
+          case OP_LINE_CAP_ROUND: stroke_paint.setStrokeCap(SkPaint::kRound_Cap); break;
+          case OP_LINE_CAP_SQUARE: stroke_paint.setStrokeCap(SkPaint::kSquare_Cap); break;
+          default: stroke_paint.setStrokeCap(SkPaint::kButt_Cap); break;
+        }
+        switch (shape.line_join) {
+          case OP_LINE_JOIN_ROUND: stroke_paint.setStrokeJoin(SkPaint::kRound_Join); break;
+          case OP_LINE_JOIN_BEVEL: stroke_paint.setStrokeJoin(SkPaint::kBevel_Join); break;
+          default: stroke_paint.setStrokeJoin(SkPaint::kMiter_Join); break;
+        }
+
+        sk_sp<SkPathEffect> effect;
+        if (shape.stroke_start > 0.0 || shape.stroke_end < 1.0) {
+          effect = SkTrimPathEffect::Make(
+              static_cast<SkScalar>(std::clamp(shape.stroke_start, 0.0, 1.0)),
+              static_cast<SkScalar>(std::clamp(shape.stroke_end, 0.0, 1.0)));
+        }
+        if (!shape.dashes.empty()) {
+          std::vector<SkScalar> intervals;
+          intervals.reserve(shape.dashes.size());
+          for (double d : shape.dashes) intervals.push_back(static_cast<SkScalar>(d));
+          auto dash = SkDashPathEffect::Make(intervals, static_cast<SkScalar>(shape.dash_phase));
+          effect = effect ? SkPathEffect::MakeCompose(dash, effect) : dash;
+        }
+        if (effect) stroke_paint.setPathEffect(std::move(effect));
+        canvas->drawPath(shape.path, stroke_paint);
+      }
+    }
+  }
+
+  // Draws the local-space content of a layer (shadow, background/gradient, content, and
+  // optionally border if leaf). Independent of position/transform/opacity (Invariant 6).
+  void drawLayerLocalBody(SkCanvas* canvas, const openpeach::LayerNode& node, bool include_border) {
     const SkRect rect = SkRect::MakeXYWH(
         0.0f, 0.0f,
         static_cast<SkScalar>(std::max(0.0, node.bounds_w)),
         static_cast<SkScalar>(std::max(0.0, node.bounds_h)));
+    const SkRRect rrect = openpeach::makeLayerRRect(node, rect);
 
-    SkRRect rrect;
-    if (node.corner_radius > 0.0) {
-      const SkScalar r = static_cast<SkScalar>(node.corner_radius);
-      SkVector radii[4] = {
-          {(node.masked_corners & OP_CORNER_MIN_X_MIN_Y) ? r : 0.0f,
-           (node.masked_corners & OP_CORNER_MIN_X_MIN_Y) ? r : 0.0f},
-          {(node.masked_corners & OP_CORNER_MAX_X_MIN_Y) ? r : 0.0f,
-           (node.masked_corners & OP_CORNER_MAX_X_MIN_Y) ? r : 0.0f},
-          {(node.masked_corners & OP_CORNER_MAX_X_MAX_Y) ? r : 0.0f,
-           (node.masked_corners & OP_CORNER_MAX_X_MAX_Y) ? r : 0.0f},
-          {(node.masked_corners & OP_CORNER_MIN_X_MAX_Y) ? r : 0.0f,
-           (node.masked_corners & OP_CORNER_MIN_X_MAX_Y) ? r : 0.0f},
-      };
-      rrect.setRectRadii(rect, radii);
-    } else {
-      rrect.setRect(rect);
-    }
-
-    const bool use_alpha_layer = node.opacity < 0.999;
-    if (use_alpha_layer) {
-      SkPaint layer_paint;
-      layer_paint.setAlphaf(static_cast<float>(std::clamp(node.opacity, 0.0, 1.0)));
-      canvas->saveLayer(nullptr, &layer_paint);
-    }
-
-    if (node.background_color.a > 0.0 && rect.width() > 0.0f && rect.height() > 0.0f) {
-      SkPaint bg;
-      bg.setAntiAlias(true);
-      bg.setColor(node.background_color.toSkColor());
-      if (node.corner_radius > 0.0) {
-        canvas->drawRRect(rrect, bg);
-      } else {
-        canvas->drawRect(rect, bg);
+    // 1. Drop shadow (drawn outside masks_to_bounds clip)
+    if (node.shadow_opacity > 0.0 && node.shadow_color.a > 0.0 &&
+        (node.has_shadow_path || (!rect.isEmpty()))) {
+      SkPaint shadow_paint;
+      shadow_paint.setAntiAlias(true);
+      shadow_paint.setColor(node.shadow_color.toSkColor(node.shadow_opacity));
+      if (node.shadow_radius > 0.0) {
+        shadow_paint.setMaskFilter(
+            SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, static_cast<SkScalar>(node.shadow_radius)));
       }
-    }
-
-    if (node.masks_to_bounds && rect.width() > 0.0f && rect.height() > 0.0f) {
-      if (node.corner_radius > 0.0) {
-        canvas->clipRRect(rrect, true);
+      canvas->save();
+      canvas->translate(static_cast<SkScalar>(node.shadow_offset_x),
+                        static_cast<SkScalar>(node.shadow_offset_y));
+      if (node.has_shadow_path) {
+        canvas->drawPath(node.shadow_path, shadow_paint);
+      } else if (node.corner_radius > 0.0) {
+        canvas->drawRRect(rrect, shadow_paint);
       } else {
-        canvas->clipRect(rect, true);
+        canvas->drawRect(rect, shadow_paint);
       }
+      canvas->restore();
     }
 
-    if (node.content_kind == OP_CONTENT_TEXT) {
-      drawTextContent(canvas, node);
-    } else if (node.content_kind == OP_CONTENT_PATH || node.content_kind == OP_CONTENT_VECTOR) {
-      for (const auto& shape : node.shapes) {
-        if (shape.fill.a > 0.0) {
-          SkPaint fill_paint;
-          fill_paint.setAntiAlias(true);
-          fill_paint.setStyle(SkPaint::kFill_Style);
-          fill_paint.setColor(shape.fill.toSkColor());
-          canvas->drawPath(shape.path, fill_paint);
+    // 2. Background color or Linear Gradient
+    if (rect.width() > 0.0f && rect.height() > 0.0f) {
+      if (node.gradient.enabled && node.gradient.colors.size() >= 2) {
+        SkPaint gp;
+        gp.setAntiAlias(true);
+        SkPoint pts[2] = {
+            SkPoint::Make(static_cast<SkScalar>(node.gradient.x0) * rect.width(),
+                          static_cast<SkScalar>(node.gradient.y0) * rect.height()),
+            SkPoint::Make(static_cast<SkScalar>(node.gradient.x1) * rect.width(),
+                          static_cast<SkScalar>(node.gradient.y1) * rect.height()),
+        };
+        const SkScalar* pos_ptr =
+            (node.gradient.positions.size() == node.gradient.colors.size())
+                ? node.gradient.positions.data()
+                : nullptr;
+        gp.setShader(SkGradientShader::MakeLinear(
+            pts,
+            node.gradient.colors.data(),
+            pos_ptr,
+            static_cast<int>(node.gradient.colors.size()),
+            SkTileMode::kClamp));
+        if (node.corner_radius > 0.0) {
+          canvas->drawRRect(rrect, gp);
+        } else {
+          canvas->drawRect(rect, gp);
         }
-        if (shape.stroke.a > 0.0 && shape.line_width > 0.0) {
-          SkPaint stroke_paint;
-          stroke_paint.setAntiAlias(true);
-          stroke_paint.setStyle(SkPaint::kStroke_Style);
-          stroke_paint.setStrokeWidth(static_cast<SkScalar>(shape.line_width));
-          stroke_paint.setColor(shape.stroke.toSkColor());
-          stroke_paint.setStrokeMiter(static_cast<SkScalar>(shape.miter_limit));
-          if (!shape.dashes.empty()) {
-            std::vector<SkScalar> intervals;
-            intervals.reserve(shape.dashes.size());
-            for (double d : shape.dashes) intervals.push_back(static_cast<SkScalar>(d));
-            stroke_paint.setPathEffect(
-                SkDashPathEffect::Make(intervals, static_cast<SkScalar>(shape.dash_phase)));
-          }
-          canvas->drawPath(shape.path, stroke_paint);
+      } else if (node.background_color.a > 0.0) {
+        SkPaint bg;
+        bg.setAntiAlias(true);
+        bg.setColor(node.background_color.toSkColor());
+        if (node.corner_radius > 0.0) {
+          canvas->drawRRect(rrect, bg);
+        } else {
+          canvas->drawRect(rect, bg);
         }
       }
     }
 
-    if (node.bounds_x != 0.0 || node.bounds_y != 0.0) {
-      canvas->translate(static_cast<SkScalar>(-node.bounds_x),
-                        static_cast<SkScalar>(-node.bounds_y));
-    }
-
-    if (!node.children.empty()) {
-      std::vector<uint32_t> sorted_children = node.children;
-      std::stable_sort(sorted_children.begin(), sorted_children.end(),
-                       [this](uint32_t a, uint32_t b) {
-                         auto ia = layers.find(a);
-                         auto ib = layers.find(b);
-                         const double za = (ia != layers.end()) ? ia->second.z_position : 0.0;
-                         const double zb = (ib != layers.end()) ? ib->second.z_position : 0.0;
-                         return za < zb;
-                       });
-      for (uint32_t child_id : sorted_children) {
-        drawLayerRecursive(canvas, child_id);
+    // 3. Content (clipped if masks_to_bounds)
+    const bool has_content = (node.content_kind != OP_CONTENT_NONE);
+    if (has_content) {
+      canvas->save();
+      if (node.masks_to_bounds && rect.width() > 0.0f && rect.height() > 0.0f) {
+        if (node.corner_radius > 0.0) {
+          canvas->clipRRect(rrect, true);
+        } else {
+          canvas->clipRect(rect, true);
+        }
       }
+      if (node.content_kind == OP_CONTENT_TEXT) {
+        drawTextContent(canvas, node);
+      } else if (node.content_kind == OP_CONTENT_IMAGE) {
+        drawImageContent(canvas, node, rect);
+      } else if (node.content_kind == OP_CONTENT_PATH || node.content_kind == OP_CONTENT_VECTOR) {
+        drawShapesContent(canvas, node);
+      }
+      canvas->restore();
     }
 
-    if (node.border_width > 0.0 && node.border_color.a > 0.0 &&
+    // 4. Border (when included in local picture for leaf layers)
+    if (include_border && node.border_width > 0.0 && node.border_color.a > 0.0 &&
         rect.width() > 0.0f && rect.height() > 0.0f) {
       SkPaint border_paint;
       border_paint.setAntiAlias(true);
@@ -888,6 +1703,187 @@ struct op_compositor {
         canvas->drawRect(rect, border_paint);
       }
     }
+  }
+
+  void drawLayerRecursive(
+      SkCanvas* canvas,
+      uint32_t layer_id,
+      const SkIRect& dirty_clip,
+      const std::unordered_map<uint32_t, openpeach::FrameLayerRecord>& frame_records) {
+    auto it = layers.find(layer_id);
+    if (it == layers.end()) return;
+    openpeach::LayerNode& node = it->second;
+    if (node.hidden || node.opacity <= 0.0) return;
+
+    // Cull entire subtree if its physical world bounds don't intersect the dirty rect
+    auto rit = frame_records.find(layer_id);
+    if (rit != frame_records.end()) {
+      if (!SkIRect::Intersects(rit->second.subtree_world_bounds, dirty_clip)) {
+        return;
+      }
+    }
+
+    canvas->save();
+
+    const SkScalar tx = static_cast<SkScalar>(node.pos_x - node.anchor_x * node.bounds_w);
+    const SkScalar ty = static_cast<SkScalar>(node.pos_y - node.anchor_y * node.bounds_h);
+    canvas->translate(tx, ty);
+
+    const SkScalar ax = static_cast<SkScalar>(node.anchor_x * node.bounds_w);
+    const SkScalar ay = static_cast<SkScalar>(node.anchor_y * node.bounds_h);
+    if (!openpeach::isIdentityArray(node.transform)) {
+      canvas->translate(ax, ay);
+      canvas->concat(openpeach::arrayToSkM44(node.transform));
+      canvas->translate(-ax, -ay);
+    }
+
+    const SkRect rect = SkRect::MakeXYWH(
+        0.0f, 0.0f,
+        static_cast<SkScalar>(std::max(0.0, node.bounds_w)),
+        static_cast<SkScalar>(std::max(0.0, node.bounds_h)));
+    const SkRRect rrect = openpeach::makeLayerRRect(node, rect);
+
+    const bool use_alpha_layer = node.opacity < 0.999;
+    const bool use_mask_layer =
+        (node.mask_layer != 0 && layers.find(node.mask_layer) != layers.end());
+
+    if (use_alpha_layer) {
+      SkPaint layer_paint;
+      layer_paint.setAlphaf(static_cast<float>(std::clamp(node.opacity, 0.0, 1.0)));
+      canvas->saveLayer(nullptr, &layer_paint);
+    }
+
+    if (use_mask_layer) {
+      canvas->saveLayer(nullptr, nullptr);
+    }
+
+    const bool self_intersects_dirty =
+        (rit == frame_records.end()) ||
+        SkIRect::Intersects(rit->second.world_bounds, dirty_clip);
+
+    // Liquid Glass / backdropFilter blur (drawn live against persistent surface)
+    if (self_intersects_dirty && node.backdrop_blur_sigma > 0.0 &&
+        rect.width() > 0.0f && rect.height() > 0.0f) {
+      canvas->save();
+      if (node.corner_radius > 0.0) {
+        canvas->clipRRect(rrect, true);
+      } else {
+        canvas->clipRect(rect, true);
+      }
+      sk_sp<SkImageFilter> blur = SkImageFilters::Blur(
+          static_cast<SkScalar>(node.backdrop_blur_sigma),
+          static_cast<SkScalar>(node.backdrop_blur_sigma),
+          SkTileMode::kClamp,
+          nullptr);
+      SkCanvas::SaveLayerRec slr(&rect, nullptr, blur.get(), 0);
+      canvas->saveLayer(slr);
+      canvas->restore();
+
+      if (node.backdrop_tint.a > 0.0) {
+        SkPaint tint_paint;
+        tint_paint.setAntiAlias(true);
+        tint_paint.setColor(node.backdrop_tint.toSkColor());
+        if (node.corner_radius > 0.0) {
+          canvas->drawRRect(rrect, tint_paint);
+        } else {
+          canvas->drawRect(rect, tint_paint);
+        }
+      }
+      canvas->restore();
+    }
+
+    // Invariant 6: Local-space SkPicture caching (transform/opacity independent)
+    const bool is_leaf = node.children.empty();
+    const bool can_use_picture = (node.backdrop_blur_sigma <= 0.0) && !use_mask_layer;
+    if (self_intersects_dirty) {
+      if (can_use_picture) {
+        uint64_t cur_img_gen = 0;
+        if (node.content_kind == OP_CONTENT_IMAGE) {
+          auto git = image_generations.find(node.image_content.image_id);
+          if (git != image_generations.end()) cur_img_gen = git->second;
+        }
+        const uint64_t expected_ver =
+            (node.local_content_version << 1) | (is_leaf ? 1ULL : 0ULL);
+        if (node.cached_picture &&
+            node.cached_picture_version == expected_ver &&
+            node.cached_picture_image_gen == cur_img_gen) {
+          stats.picture_cache_hits += 1;
+          canvas->drawPicture(node.cached_picture);
+        } else {
+          stats.picture_cache_misses += 1;
+          SkPictureRecorder recorder;
+          const SkRect local_bounds = openpeach::computeLocalVisualBounds(node);
+          SkCanvas* rec_canvas = recorder.beginRecording(local_bounds);
+          drawLayerLocalBody(rec_canvas, node, is_leaf);
+          node.cached_picture = recorder.finishRecordingAsPicture();
+          node.cached_picture_version = expected_ver;
+          node.cached_picture_image_gen = cur_img_gen;
+          if (node.cached_picture) {
+            canvas->drawPicture(node.cached_picture);
+          }
+        }
+      } else {
+        drawLayerLocalBody(canvas, node, is_leaf);
+      }
+    }
+
+    // Children (with masks_to_bounds, sublayer_transform, and bounds origin scroll offset)
+    if (!is_leaf) {
+      canvas->save();
+      if (node.masks_to_bounds && rect.width() > 0.0f && rect.height() > 0.0f) {
+        if (node.corner_radius > 0.0) {
+          canvas->clipRRect(rrect, true);
+        } else {
+          canvas->clipRect(rect, true);
+        }
+      }
+      if (!openpeach::isIdentityArray(node.sublayer_transform)) {
+        canvas->translate(ax, ay);
+        canvas->concat(openpeach::arrayToSkM44(node.sublayer_transform));
+        canvas->translate(-ax, -ay);
+      }
+      if (node.bounds_x != 0.0 || node.bounds_y != 0.0) {
+        canvas->translate(static_cast<SkScalar>(-node.bounds_x),
+                          static_cast<SkScalar>(-node.bounds_y));
+      }
+      const auto sorted_children = getSortedChildren(node);
+      for (uint32_t child_id : sorted_children) {
+        drawLayerRecursive(canvas, child_id, dirty_clip, frame_records);
+      }
+      canvas->restore();
+
+      // Draw border above children for non-leaf layers
+      if (self_intersects_dirty && node.border_width > 0.0 && node.border_color.a > 0.0 &&
+          rect.width() > 0.0f && rect.height() > 0.0f) {
+        SkPaint border_paint;
+        border_paint.setAntiAlias(true);
+        border_paint.setStyle(SkPaint::kStroke_Style);
+        border_paint.setStrokeWidth(static_cast<SkScalar>(node.border_width));
+        border_paint.setColor(node.border_color.toSkColor());
+        if (node.corner_radius > 0.0) {
+          canvas->drawRRect(rrect, border_paint);
+        } else {
+          canvas->drawRect(rect, border_paint);
+        }
+      }
+    }
+
+    // Apply mask_layer via kDstIn alpha compositing
+    if (use_mask_layer) {
+      SkPaint mask_paint;
+      mask_paint.setBlendMode(SkBlendMode::kDstIn);
+      canvas->saveLayer(nullptr, &mask_paint);
+      auto mit = layers.find(node.mask_layer);
+      if (mit != layers.end()) {
+        const auto& mnode = mit->second;
+        canvas->save();
+        canvas->concat(openpeach::computeLocalLayerMatrix(mnode));
+        drawLayerLocalBody(canvas, mnode, true);
+        canvas->restore();
+      }
+      canvas->restore();
+      canvas->restore();
+    }
 
     if (use_alpha_layer) {
       canvas->restore();
@@ -895,7 +1891,7 @@ struct op_compositor {
     canvas->restore();
   }
 
-  int32_t renderFrame(double frame_time_sec, uint32_t /*flags*/) {
+  int32_t renderFrame(double frame_time_sec, uint32_t flags) {
     if (!surface || !backend) return OP_COMP_ERR_RENDER_FAILED;
     if (!std::isfinite(frame_time_sec)) return OP_COMP_ERR_INVALID_ARG;
 
@@ -903,32 +1899,149 @@ struct op_compositor {
     SkCanvas* canvas = surface->getCanvas();
     if (!canvas) return OP_COMP_ERR_RENDER_FAILED;
 
-    canvas->save();
-    canvas->clear(SK_ColorTRANSPARENT);
-    if (scale > 0.0f && scale != 1.0f) {
-      canvas->scale(static_cast<SkScalar>(scale), static_cast<SkScalar>(scale));
-    }
+    const SkIRect viewport_rect = SkIRect::MakeWH(
+        static_cast<int32_t>(width), static_cast<int32_t>(height));
+    const SkM44 root_world = SkM44::Scale(
+        static_cast<SkScalar>(scale), static_cast<SkScalar>(scale), 1.0f);
 
+    // 1. Collect current frame world bounds & metadata (Invariants 1 & 3)
+    std::unordered_map<uint32_t, openpeach::FrameLayerRecord> curr_records;
+    curr_records.reserve(layers.size());
     if (root_layer_id != 0 && layers.find(root_layer_id) != layers.end()) {
-      drawLayerRecursive(canvas, root_layer_id);
+      collectFrameRecordsRecursive(root_layer_id, 0, root_world, viewport_rect, curr_records);
     } else {
+      uint32_t idx = 0;
       for (const auto& kv : layers) {
         if (kv.second.parent_id == 0) {
-          drawLayerRecursive(canvas, kv.first);
+          collectFrameRecordsRecursive(kv.first, idx++, root_world, viewport_rect, curr_records);
         }
       }
     }
 
-    canvas->restore();
-    backend->flush(surface.get());
+    // 2. Compute 6-invariant dirty union
+    const bool force_full =
+        !has_rendered_once || ((flags & OP_COMP_FLAG_FORCE_FULL_REPAINT) != 0);
+    SkIRect dirty_union = SkIRect::MakeEmpty();
+
+    if (force_full) {
+      dirty_union = viewport_rect;
+    } else {
+      // Invariant 4: deleted / hidden layers dirty their previous world bounds
+      for (const auto& kv : prev_frame_records) {
+        if (curr_records.find(kv.first) == curr_records.end()) {
+          dirty_union.join(kv.second.world_bounds);
+        }
+      }
+
+      // Added, mutated, reparented, or z-reordered layers dirty old + new world bounds
+      for (const auto& kv : curr_records) {
+        const auto& curr = kv.second;
+        auto pit = prev_frame_records.find(kv.first);
+        if (pit == prev_frame_records.end()) {
+          dirty_union.join(curr.world_bounds);
+          continue;
+        }
+        const auto& prev = pit->second;
+        const bool changed =
+            prev.local_content_version != curr.local_content_version ||
+            prev.visual_version != curr.visual_version ||
+            prev.mask_visual_version != curr.mask_visual_version ||
+            prev.image_gen != curr.image_gen ||
+            prev.parent_id != curr.parent_id ||
+            prev.z_order_index != curr.z_order_index ||
+            prev.hidden != curr.hidden ||
+            std::fabs(prev.opacity - curr.opacity) > 1e-6 ||
+            std::fabs(prev.backdrop_blur_sigma - curr.backdrop_blur_sigma) > 1e-6 ||
+            prev.world_clip != curr.world_clip ||
+            !openpeach::matricesEqual(prev.world_matrix, curr.world_matrix);
+        if (changed) {
+          dirty_union.join(prev.world_bounds);
+          dirty_union.join(curr.world_bounds);
+        }
+      }
+
+      // Invariant 2: Liquid Glass / backdropFilter blur dependency propagation (3 * sigma)
+      if (!dirty_union.isEmpty()) {
+        bool expanded = true;
+        int guard = 0;
+        while (expanded && guard++ < 8) {
+          expanded = false;
+          for (const auto& kv : curr_records) {
+            const auto& rec = kv.second;
+            if (rec.backdrop_blur_sigma <= 0.0 || rec.world_bounds.isEmpty()) continue;
+            const int32_t pad = static_cast<int32_t>(
+                std::ceil(3.0 * rec.backdrop_blur_sigma * static_cast<double>(scale)) + 2.0);
+            SkIRect glass_reach = rec.world_bounds.makeOutset(pad, pad);
+            if (!glass_reach.intersect(viewport_rect)) continue;
+            if (SkIRect::Intersects(dirty_union, glass_reach)) {
+              SkIRect before = dirty_union;
+              dirty_union.join(glass_reach);
+              if (dirty_union != before) expanded = true;
+            }
+          }
+        }
+      }
+
+      if (!dirty_union.isEmpty()) {
+        if (!dirty_union.intersect(viewport_rect)) {
+          dirty_union = SkIRect::MakeEmpty();
+        }
+      }
+    }
+
+    // 3. Invariant 5: Clip persistent surface to dirty_union and clear ONLY dirty region
+    const uint64_t dirty_area =
+        dirty_union.isEmpty()
+            ? 0ULL
+            : static_cast<uint64_t>(dirty_union.width()) *
+                  static_cast<uint64_t>(dirty_union.height());
+    const bool is_full_repaint =
+        force_full || (dirty_area >= stats.viewport_pixel_area && stats.viewport_pixel_area > 0);
+
+    if (!dirty_union.isEmpty()) {
+      canvas->save();
+      canvas->clipIRect(dirty_union);
+
+      // Explicit kClear inside clipped dirty region prevents translucent alpha accumulation
+      SkPaint clear_paint;
+      clear_paint.setBlendMode(SkBlendMode::kClear);
+      canvas->drawIRect(dirty_union, clear_paint);
+
+      if (scale > 0.0f && scale != 1.0f) {
+        canvas->scale(static_cast<SkScalar>(scale), static_cast<SkScalar>(scale));
+      }
+
+      if (root_layer_id != 0 && layers.find(root_layer_id) != layers.end()) {
+        drawLayerRecursive(canvas, root_layer_id, dirty_union, curr_records);
+      } else {
+        for (const auto& kv : layers) {
+          if (kv.second.parent_id == 0) {
+            drawLayerRecursive(canvas, kv.first, dirty_union, curr_records);
+          }
+        }
+      }
+
+      canvas->restore();
+      backend->flush(surface.get());
+    }
+
+    prev_frame_records = std::move(curr_records);
+    has_rendered_once = true;
 
     const auto end = openpeach::Clock::now();
     stats.frame_count += 1;
-    stats.full_repaint_count += 1;
-    stats.dirty_rect_count = 1;
-    stats.dirty_pixel_area = stats.viewport_pixel_area;
+    if (is_full_repaint) {
+      stats.full_repaint_count += 1;
+    }
+    stats.dirty_rect_count = dirty_union.isEmpty() ? 0u : 1u;
+    stats.dirty_pixel_area = dirty_area;
+    stats.dirty_area_ratio =
+        (stats.viewport_pixel_area > 0)
+            ? static_cast<double>(dirty_area) / static_cast<double>(stats.viewport_pixel_area)
+            : 0.0;
     stats.last_frame_ms = openpeach::elapsedMs(start, end);
     stats.last_frame_time_sec = frame_time_sec;
+    syncCacheStats();
     return OP_COMP_OK;
   }
 };
@@ -985,7 +2098,12 @@ OP_COMP_API op_comp_handle_t op_comp_create(
 
 OP_COMP_API void op_comp_destroy(op_comp_handle_t handle) {
   if (!handle) return;
+  handle->lru_cache.clear();
+  handle->layers.clear();
+  handle->prev_frame_records.clear();
   handle->surface.reset();
+  handle->font_collection.reset();
+  handle->unicode.reset();
   handle->backend.reset();
   delete handle;
 }
@@ -1006,7 +2124,10 @@ OP_COMP_API int32_t op_comp_resize(
     return OP_COMP_ERR_INVALID_VIEWPORT;
   }
   if (handle->width == width && handle->height == height) {
-    handle->scale = scale;
+    if (handle->scale != scale) {
+      handle->scale = scale;
+      handle->has_rendered_once = false;
+    }
     return OP_COMP_OK;
   }
   if (!handle->allocatePersistentSurface(width, height)) {
@@ -1111,6 +2232,7 @@ OP_COMP_API int32_t op_comp_get_stats(
   if (!handle || !stats_out) {
     return OP_COMP_ERR_INVALID_ARG;
   }
+  handle->syncCacheStats();
   *stats_out = handle->stats;
   return OP_COMP_OK;
 }
@@ -1123,6 +2245,140 @@ OP_COMP_API const char* op_comp_backend_name(uint32_t backend_kind) {
     case OP_COMP_BACKEND_CPU: return "cpu";
     default: return "unknown";
   }
+}
+
+OP_COMP_API int32_t op_comp_register_image(
+    op_comp_handle_t handle,
+    uint32_t image_id,
+    const uint8_t* data_ptr,
+    size_t data_len) {
+  if (!handle || !data_ptr || data_len == 0 || image_id == 0) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  sk_sp<SkData> data = SkData::MakeWithCopy(data_ptr, data_len);
+  if (!data) return OP_COMP_ERR_RENDER_FAILED;
+  sk_sp<SkImage> img = SkImages::DeferredFromEncodedData(std::move(data));
+  if (!img) return OP_COMP_ERR_INVALID_ARG;
+  // Force raster decode so decoded RGBA bytes are accounted accurately in the LRU cap.
+  sk_sp<SkImage> raster = img->makeRasterImage(nullptr);
+  if (!raster) raster = std::move(img);
+
+  const uint64_t byte_size =
+      static_cast<uint64_t>(std::max(1, raster->width())) *
+      static_cast<uint64_t>(std::max(1, raster->height())) * 4ULL;
+  handle->lru_cache.putImage(image_id, std::move(raster), byte_size);
+  handle->image_generations[image_id] += 1;
+  handle->syncCacheStats();
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_register_image_rgba(
+    op_comp_handle_t handle,
+    uint32_t image_id,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t* rgba_ptr,
+    size_t rgba_len) {
+  if (!handle || !rgba_ptr || image_id == 0 || width == 0 || height == 0 ||
+      width > openpeach::kMaxViewportDim || height > openpeach::kMaxViewportDim) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  const uint64_t required = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+  if (rgba_len < required) {
+    return OP_COMP_ERR_BUFFER_TOO_SMALL;
+  }
+  const SkImageInfo info = SkImageInfo::Make(
+      static_cast<int>(width),
+      static_cast<int>(height),
+      kRGBA_8888_SkColorType,
+      kPremul_SkAlphaType,
+      SkColorSpace::MakeSRGB());
+  sk_sp<SkData> copy = SkData::MakeWithCopy(rgba_ptr, static_cast<size_t>(required));
+  if (!copy) return OP_COMP_ERR_RENDER_FAILED;
+  sk_sp<SkImage> img = SkImages::RasterFromData(info, std::move(copy), static_cast<size_t>(width) * 4u);
+  if (!img) return OP_COMP_ERR_RENDER_FAILED;
+
+  handle->lru_cache.putImage(image_id, std::move(img), required);
+  handle->image_generations[image_id] += 1;
+  handle->syncCacheStats();
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_set_layer_backdrop_blur(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    double sigma,
+    double tint_r,
+    double tint_g,
+    double tint_b,
+    double tint_a) {
+  if (!handle || !std::isfinite(sigma)) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  auto it = handle->layers.find(layer_id);
+  if (it == handle->layers.end()) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  auto& node = it->second;
+  node.backdrop_blur_sigma = std::max(0.0, sigma);
+  node.backdrop_tint = {tint_r, tint_g, tint_b, tint_a};
+  node.local_content_version += 1;
+  node.visual_version += 1;
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_set_layer_gradient(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    double x0,
+    double y0,
+    double x1,
+    double y1,
+    const uint32_t* argb_colors,
+    const float* positions,
+    uint32_t count) {
+  if (!handle) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  auto it = handle->layers.find(layer_id);
+  if (it == handle->layers.end()) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  auto& node = it->second;
+  if (count < 2 || !argb_colors) {
+    node.gradient.enabled = false;
+    node.gradient.colors.clear();
+    node.gradient.positions.clear();
+  } else {
+    node.gradient.enabled = true;
+    node.gradient.x0 = x0;
+    node.gradient.y0 = y0;
+    node.gradient.x1 = x1;
+    node.gradient.y1 = y1;
+    node.gradient.colors.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      node.gradient.colors[i] = static_cast<SkColor>(argb_colors[i]);
+    }
+    if (positions) {
+      node.gradient.positions.assign(positions, positions + count);
+    } else {
+      node.gradient.positions.clear();
+    }
+  }
+  node.local_content_version += 1;
+  node.visual_version += 1;
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_set_cache_budget(
+    op_comp_handle_t handle,
+    uint64_t budget_bytes) {
+  if (!handle || budget_bytes == 0) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  handle->lru_cache.setBudget(budget_bytes);
+  handle->syncCacheStats();
+  return OP_COMP_OK;
 }
 
 }  // extern "C"

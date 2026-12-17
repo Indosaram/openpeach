@@ -49,7 +49,7 @@ enum op_comp_render_flags_t {
 /**
  * Fixed-layout C struct written directly into caller-owned typed array memory
  * (zero per-frame JSON serialization across bun:ffi).
- * Total size: 120 bytes, naturally 8-byte aligned with zero padding holes.
+ * Total size: 136 bytes, naturally 8-byte aligned with zero padding holes.
  */
 typedef struct op_comp_stats_t {
   uint32_t struct_size;          /* offset 0:   sizeof(op_comp_stats_t) */
@@ -72,6 +72,8 @@ typedef struct op_comp_stats_t {
   double   last_frame_time_sec;  /* offset 96:  last monotonic frameTimeSec */
   uint64_t commit_count;         /* offset 104: total OPCM commits applied */
   uint64_t last_commit_seq;      /* offset 112: last OPCM header sequence */
+  uint64_t cache_evictions;      /* offset 120: total LRU cache evictions */
+  double   dirty_area_ratio;     /* offset 128: dirty_pixel_area / viewport_pixel_area */
 } op_comp_stats_t;
 
 /**
@@ -156,6 +158,62 @@ OP_COMP_API int32_t op_comp_get_stats(
  * Returns a static null-terminated backend name ("metal", "vulkan", "egl", "cpu").
  */
 OP_COMP_API const char* op_comp_backend_name(uint32_t backend_kind);
+
+/**
+ * Registers encoded image bytes (PNG/JPEG/WebP) into the combined <=128 MB LRU
+ * decoded SkImage + glyph/CoreText bitmap cache under `image_id`.
+ */
+OP_COMP_API int32_t op_comp_register_image(
+    op_comp_handle_t handle,
+    uint32_t image_id,
+    const uint8_t* data_ptr,
+    size_t data_len);
+
+/**
+ * Registers raw RGBA_8888 pixel data into the combined <=128 MB LRU SkImage cache
+ * under `image_id`.
+ */
+OP_COMP_API int32_t op_comp_register_image_rgba(
+    op_comp_handle_t handle,
+    uint32_t image_id,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t* rgba_ptr,
+    size_t rgba_len);
+
+/**
+ * Configures Liquid Glass / backdropFilter blur on `layer_id` (sigma <= 0 disables).
+ */
+OP_COMP_API int32_t op_comp_set_layer_backdrop_blur(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    double sigma,
+    double tint_r,
+    double tint_g,
+    double tint_b,
+    double tint_a);
+
+/**
+ * Configures a linear gradient background on `layer_id` (count < 2 clears gradient).
+ */
+OP_COMP_API int32_t op_comp_set_layer_gradient(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    double x0,
+    double y0,
+    double x1,
+    double y1,
+    const uint32_t* argb_colors,
+    const float* positions,
+    uint32_t count);
+
+/**
+ * Updates the hard LRU cache ceiling in bytes (default 128 MB = 134,217,728 bytes)
+ * and immediately evicts least-recently-used entries if over budget.
+ */
+OP_COMP_API int32_t op_comp_set_cache_budget(
+    op_comp_handle_t handle,
+    uint64_t budget_bytes);
 
 #ifdef __cplusplus
 }
