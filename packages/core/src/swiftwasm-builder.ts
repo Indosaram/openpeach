@@ -43,6 +43,7 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'CoreBluetooth',
   'UniformTypeIdentifiers',
   'OSLog',
+  'Combine',
   'MapKit',
   'AVKit',
   'PhotosUI',
@@ -143,6 +144,7 @@ export const OPTIONAL_APPLE_FRAMEWORK_TARGETS: readonly AppleFrameworkTargetSpec
   { name: 'CoreBluetooth', dependencies: [] },
   { name: 'UniformTypeIdentifiers', dependencies: [] },
   { name: 'OSLog', dependencies: [] },
+  { name: 'Combine', dependencies: [] },
 ];
 
 export interface SwiftCompilerDiagnostic {
@@ -833,7 +835,7 @@ function resolveSwiftcExecutable(): string {
  * unmodified `#Preview { ... }` declarations compile cleanly in Wasm builds.
  */
 function ensureMacroPluginBinary(workspaceRoot: string): string | null {
-  const macroSrc = path.join(workspaceRoot, 'swift/OpenPeachSwiftUI/MacroPlugin/main.swift');
+  const macroSrc = path.join(workspaceRoot, 'swift/OpenPeachSDK/MacroPlugin/main.swift');
   if (!fs.existsSync(macroSrc)) return null;
 
   const sdkDir = path.join(workspaceRoot, '.build/openpeach-sdk');
@@ -1937,7 +1939,7 @@ function computeToolchainHash(
     }
   }
 
-  const macroRel = 'swift/OpenPeachSwiftUI/MacroPlugin/main.swift';
+  const macroRel = 'swift/OpenPeachSDK/MacroPlugin/main.swift';
   const macroAbs = path.join(workspaceRoot, macroRel);
   hash.update(`file:${macroRel}\n`);
   if (fs.existsSync(macroAbs)) {

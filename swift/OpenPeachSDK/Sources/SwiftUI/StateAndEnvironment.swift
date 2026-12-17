@@ -1,91 +1,13 @@
+import Combine
 import Foundation
 import UIKit
 
-// MARK: - ObservableObject & @Published
+// MARK: - ObservableObject & @Published (re-exported from Combine)
 
-public final class ObjectWillChangePublisher: @unchecked Sendable {
-    private var listeners: [UUID: () -> Void] = [:]
-
-    public init() {}
-
-    @discardableResult
-    public func subscribe(_ listener: @escaping () -> Void) -> UUID {
-        let token = UUID()
-        listeners[token] = listener
-        return token
-    }
-
-    public func unsubscribe(_ token: UUID) {
-        listeners.removeValue(forKey: token)
-    }
-
-    public func send() {
-        for listener in listeners.values {
-            listener()
-        }
-    }
-}
-
-public protocol ObservableObject: AnyObject {
-    var objectWillChange: ObjectWillChangePublisher { get }
-}
-
-private final class _ObservableObjectPublisherTable: @unchecked Sendable {
-    static let shared = _ObservableObjectPublisherTable()
-    private var publishers: [ObjectIdentifier: ObjectWillChangePublisher] = [:]
-
-    func publisher(for object: AnyObject) -> ObjectWillChangePublisher {
-        let key = ObjectIdentifier(object)
-        if let existing = publishers[key] {
-            return existing
-        }
-        let pub = ObjectWillChangePublisher()
-        publishers[key] = pub
-        return pub
-    }
-}
-
-public extension ObservableObject {
-    var objectWillChange: ObjectWillChangePublisher {
-        _ObservableObjectPublisherTable.shared.publisher(for: self)
-    }
-}
-
-@propertyWrapper
-public final class Published<Value>: @unchecked Sendable {
-    private var _value: Value
-    internal weak var _enclosingPublisher: ObjectWillChangePublisher?
-
-    public init(wrappedValue: Value) {
-        self._value = wrappedValue
-    }
-
-    public var wrappedValue: Value {
-        get { _value }
-        set {
-            _enclosingPublisher?.send()
-            _value = newValue
-        }
-    }
-
-    public static subscript<EnclosingSelf: ObservableObject>(
-        _enclosingInstance instance: EnclosingSelf,
-        wrapped wrappedKeyPath: ReferenceWritableKeyPath<EnclosingSelf, Value>,
-        storage storageKeyPath: ReferenceWritableKeyPath<EnclosingSelf, Published<Value>>
-    ) -> Value {
-        get {
-            let storage = instance[keyPath: storageKeyPath]
-            storage._enclosingPublisher = instance.objectWillChange
-            return storage._value
-        }
-        set {
-            let storage = instance[keyPath: storageKeyPath]
-            storage._enclosingPublisher = instance.objectWillChange
-            instance.objectWillChange.send()
-            storage._value = newValue
-        }
-    }
-}
+public typealias ObjectWillChangePublisher = Combine.ObservableObjectPublisher
+public typealias ObservableObjectPublisher = Combine.ObservableObjectPublisher
+public typealias ObservableObject = Combine.ObservableObject
+public typealias Published = Combine.Published
 
 // MARK: - Dynamic Property Binding Hook
 
@@ -102,7 +24,7 @@ internal protocol _OpenPeachDynamicProperty {
 @MainActor
 internal final class _OpenPeachStateStore {
     private var boxes: [String: AnyObject] = [:]
-    private var subscriptions: [String: (publisher: ObjectWillChangePublisher, token: UUID)] = [:]
+    private var subscriptions: [String: AnyCancellable] = [:]
 
     func stateBox<Value>(
         forKey key: String,
@@ -139,21 +61,18 @@ internal final class _OpenPeachStateStore {
         key: String,
         onInvalidate: @escaping @MainActor () -> Void
     ) {
-        if let prev = subscriptions[key] {
-            prev.publisher.unsubscribe(prev.token)
-        }
-        let pub = object.objectWillChange
-        let token = pub.subscribe {
+        subscriptions[key]?.cancel()
+        let cancellable = object.objectWillChange.sink { _ in
             MainActor.assumeIsolated {
                 onInvalidate()
             }
         }
-        subscriptions[key] = (pub, token)
+        subscriptions[key] = cancellable
     }
 
     func clear() {
         for (_, sub) in subscriptions {
-            sub.publisher.unsubscribe(sub.token)
+            sub.cancel()
         }
         subscriptions.removeAll()
         boxes.removeAll()

@@ -1,9 +1,10 @@
+import Combine
 import Foundation
 import OSLog
 import Testing
 import UniformTypeIdentifiers
 
-@Suite("Apple Shims (UniformTypeIdentifiers & OSLog)")
+@Suite("Apple Shims (UniformTypeIdentifiers, OSLog & Combine)")
 struct AppleShimTests {
     // MARK: - UniformTypeIdentifiers
 
@@ -110,5 +111,153 @@ struct AppleShimTests {
         let beforeCount = OSLogStore.recentRecords().count
         disabled.error("Should not record")
         #expect(OSLogStore.recentRecords().count == beforeCount)
+    }
+
+    // MARK: - Combine
+
+    private enum SampleError: Error, Equatable {
+        case boom
+    }
+
+    private final class CounterModel: ObservableObject {
+        @Published var count: Int = 0
+        var assignedLabel: String = ""
+    }
+
+    @Test("Combine subjects, cancellables, and ObservableObject/@Published")
+    func combineSubjectsCancellablesAndPublished() {
+        var bag = Set<AnyCancellable>()
+        var listBag: [AnyCancellable] = []
+
+        let passthrough = PassthroughSubject<Int, Never>()
+        var seen: [Int] = []
+        passthrough.sink { seen.append($0) }.store(in: &bag)
+        passthrough.send(1)
+        passthrough.send(2)
+        bag.removeAll()
+        passthrough.send(3)
+        #expect(seen == [1, 2])
+
+        let current = CurrentValueSubject<String, Never>("init")
+        var values: [String] = []
+        current.sink { values.append($0) }.store(in: &listBag)
+        current.value = "next"
+        #expect(values == ["init", "next"])
+
+        let model = CounterModel()
+        var willChangeCount = 0
+        var publishedValues: [Int] = []
+        model.objectWillChange.sink { willChangeCount += 1 }.store(in: &bag)
+        model.$count.sink { publishedValues.append($0) }.store(in: &bag)
+        model.count = 10
+        model.count = 20
+        #expect(willChangeCount == 2)
+        #expect(publishedValues == [0, 10, 20])
+
+        Just("assigned").assign(to: \.assignedLabel, on: model).store(in: &bag)
+        #expect(model.assignedLabel == "assigned")
+
+        Just(99).assign(to: &model.$count)
+        #expect(model.count == 99)
+    }
+
+    @Test("Combine publishers (Just, Empty, Fail, Future, Deferred) and operators")
+    func combinePublishersAndOperators() {
+        var bag = Set<AnyCancellable>()
+
+        // Empty & Fail
+        var emptyFinished = false
+        Empty<Int, Never>().sink(
+            receiveCompletion: { if case .finished = $0 { emptyFinished = true } },
+            receiveValue: { _ in }
+        ).store(in: &bag)
+        #expect(emptyFinished)
+
+        var failedError: SampleError?
+        Fail<Int, SampleError>(error: .boom).sink(
+            receiveCompletion: { if case .failure(let e) = $0 { failedError = e } },
+            receiveValue: { _ in }
+        ).store(in: &bag)
+        #expect(failedError == .boom)
+
+        // Future & Deferred
+        var futureValue: Int?
+        Future<Int, Never> { promise in promise(.success(42)) }
+            .sink { futureValue = $0 }
+            .store(in: &bag)
+        #expect(futureValue == 42)
+
+        var deferredCalls = 0
+        let deferred = Deferred { () -> Just<Int> in
+            deferredCalls += 1
+            return Just(7)
+        }
+        #expect(deferredCalls == 0)
+        var deferredOut: Int?
+        deferred.sink { deferredOut = $0 }.store(in: &bag)
+        #expect(deferredCalls == 1)
+        #expect(deferredOut == 7)
+
+        // map, compactMap, filter, removeDuplicates, dropFirst, prefix, eraseToAnyPublisher
+        let input = PassthroughSubject<String, Never>()
+        var transformed: [Int] = []
+        let erased: AnyPublisher<Int, Never> = input
+            .compactMap { Int($0) }
+            .filter { $0 > 0 }
+            .removeDuplicates()
+            .dropFirst(1)
+            .prefix(2)
+            .map { $0 * 10 }
+            .receive(on: ImmediateScheduler.shared)
+            .subscribe(on: ImmediateScheduler.shared)
+            .eraseToAnyPublisher()
+        erased.sink { transformed.append($0) }.store(in: &bag)
+        for item in ["bad", "-1", "1", "1", "2", "2", "3", "4"] {
+            input.send(item)
+        }
+        #expect(transformed == [20, 30])
+
+        // flatMap, combineLatest, merge, zip, debounce, delay
+        let flatIn = PassthroughSubject<Int, Never>()
+        var flatOut: [Int] = []
+        flatIn.flatMap { Just($0 + 1) }.sink { flatOut.append($0) }.store(in: &bag)
+        flatIn.send(5)
+        flatIn.send(6)
+        #expect(flatOut == [6, 7])
+
+        let a = PassthroughSubject<Int, Never>()
+        let b = PassthroughSubject<String, Never>()
+        var combined: [String] = []
+        a.combineLatest(b).sink { combined.append("\($0.0)-\($0.1)") }.store(in: &bag)
+        a.send(1)
+        b.send("x")
+        a.send(2)
+        #expect(combined == ["1-x", "2-x"])
+
+        let m1 = PassthroughSubject<Int, Never>()
+        let m2 = PassthroughSubject<Int, Never>()
+        var merged: [Int] = []
+        m1.merge(with: m2).sink { merged.append($0) }.store(in: &bag)
+        m1.send(10)
+        m2.send(20)
+        #expect(merged == [10, 20])
+
+        let z1 = PassthroughSubject<Int, Never>()
+        let z2 = PassthroughSubject<String, Never>()
+        var zipped: [String] = []
+        z1.zip(z2).sink { zipped.append("\($0.0):\($0.1)") }.store(in: &bag)
+        z1.send(1)
+        z1.send(2)
+        z2.send("a")
+        z2.send("b")
+        #expect(zipped == ["1:a", "2:b"])
+
+        var debounced: [Int] = []
+        Just(123)
+            .debounce(for: .milliseconds(10), scheduler: ImmediateScheduler.shared)
+            .delay(for: .milliseconds(5), scheduler: ImmediateScheduler.shared)
+            .sink { debounced.append($0) }
+            .store(in: &bag)
+        #expect(debounced == [123])
     }
 }

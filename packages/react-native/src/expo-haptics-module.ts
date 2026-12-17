@@ -100,7 +100,7 @@ export function compileAndLoadExpoHapticsModule(options: {
 
   fs.mkdirSync(outDir, { recursive: true });
 
-  const macroSrc = path.join(root, 'swift/OpenPeachSwiftUI/MacroPlugin/main.swift');
+  const macroSrc = path.join(root, 'swift/OpenPeachSDK/MacroPlugin/main.swift');
   const uiKitSrc = path.join(root, 'swift/OpenPeachExpoModulesCore/UIKit.swift');
   const expoCoreSrc = path.join(root, 'swift/OpenPeachExpoModulesCore/ExpoModulesCore.swift');
   const bridgeSrc = path.join(root, 'swift/OpenPeachExpoModulesCore/HapticsBridge.swift');

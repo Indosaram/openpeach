@@ -11,7 +11,7 @@
 import PackageDescription
 
 let sdkTargets: [Target.Dependency] = [
-    "OpenPeachCommit", "OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit", "UniformTypeIdentifiers", "OSLog",
+    "OpenPeachCommit", "OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit", "Combine", "UniformTypeIdentifiers", "OSLog",
 ]
 
 let allSDKTargets: [Target.Dependency] = sdkTargets + [
@@ -43,6 +43,7 @@ let package = Package(
         .library(name: "CoreBluetooth", targets: ["CoreBluetooth"]),
         .library(name: "UniformTypeIdentifiers", targets: ["UniformTypeIdentifiers"]),
         .library(name: "OSLog", targets: ["OSLog"]),
+        .library(name: "Combine", targets: ["Combine"]),
         .library(name: "MapKit", targets: ["MapKit"]),
         .library(name: "AVKit", targets: ["AVKit"]),
         .library(name: "PhotosUI", targets: ["PhotosUI"]),
@@ -66,9 +67,10 @@ let package = Package(
         // Phase 2: SwiftUI hosted directly on UIKit/CALayer (zero JSON).
         .target(
             name: "SwiftUI",
-            dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit", "UIKit"]
+            dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit", "UIKit", "Combine"]
         ),
-        // Phase 2: 9 Apple framework shims.
+        // Phase 2: Apple framework shims.
+        .target(name: "Combine"),
         .target(name: "CoreLocation"),
         .target(name: "LocalAuthentication"),
         .target(name: "CoreMotion"),
@@ -104,7 +106,7 @@ let package = Package(
         .testTarget(name: "CoreTextTests", dependencies: sdkTargets),
         .testTarget(name: "UIKitTests", dependencies: sdkTargets),
         .testTarget(name: "SwiftUITests", dependencies: allSDKTargets),
-        .testTarget(name: "AppleShimTests", dependencies: ["UniformTypeIdentifiers", "OSLog"]),
+        .testTarget(name: "AppleShimTests", dependencies: ["UniformTypeIdentifiers", "OSLog", "Combine"]),
         .testTarget(name: "ExpoModulesCoreTests", dependencies: sdkTargets + ["ExpoModulesCore"]),
     ]
 )

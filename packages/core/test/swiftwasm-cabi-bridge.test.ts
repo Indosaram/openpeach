@@ -409,26 +409,34 @@ struct StatefulBridgeApp: App {
         expect(currentNames).toContain(core.name);
       }
 
-      // 2. Create an isolated workspace root with all 6 optional Apple-framework modules present
+      // 2. Create an isolated workspace root with all optional Apple-framework modules present
       const fakeWorkspace = makeTempDir('openpeach-sdk-autodiscover-');
       const fakeSdkRoot = path.join(fakeWorkspace, 'swift/OpenPeachSwiftUI');
+      const fakeUnifiedSdkSources = path.join(fakeWorkspace, 'swift/OpenPeachSDK/Sources');
       fs.mkdirSync(fakeSdkRoot, { recursive: true });
+      fs.mkdirSync(fakeUnifiedSdkSources, { recursive: true });
 
-      // Symlink core SDK dirs + MacroPlugin from real worktree
-      for (const dirName of [
-        'CoreLocation',
-        'SwiftUI',
-        'MapKit',
-        'LocalAuthentication',
-        'MacroPlugin',
-      ]) {
+      // Symlink legacy SwiftUI/MapKit dirs from OpenPeachSwiftUI
+      for (const dirName of ['SwiftUI', 'MapKit']) {
         fs.symlinkSync(
           path.join(WORKTREE_ROOT, 'swift/OpenPeachSwiftUI', dirName),
           path.join(fakeSdkRoot, dirName)
         );
       }
 
-      // Add minimal Swift stubs for all 6 optional Wave 3 frameworks
+      // Symlink unified core SDK dirs + MacroPlugin from OpenPeachSDK
+      for (const dirName of ['CoreLocation', 'LocalAuthentication']) {
+        fs.symlinkSync(
+          path.join(WORKTREE_ROOT, 'swift/OpenPeachSDK/Sources', dirName),
+          path.join(fakeUnifiedSdkSources, dirName)
+        );
+      }
+      fs.symlinkSync(
+        path.join(WORKTREE_ROOT, 'swift/OpenPeachSDK/MacroPlugin'),
+        path.join(fakeWorkspace, 'swift/OpenPeachSDK/MacroPlugin')
+      );
+
+      // Add minimal Swift stubs for all optional Apple-framework targets
       const optionalStubs: Record<string, string> = {
         SwiftData: 'import SwiftUI\npublic struct OpenPeachSwiftDataProbe: Sendable { public init() {} }\n',
         Charts: 'import SwiftUI\npublic struct OpenPeachChartsProbe: Sendable { public init() {} }\n',
@@ -436,6 +444,9 @@ struct StatefulBridgeApp: App {
         AVKit: 'import SwiftUI\npublic struct OpenPeachAVKitProbe: Sendable { public init() {} }\n',
         CoreMotion: 'public struct OpenPeachCoreMotionProbe: Sendable { public init() {} }\n',
         CoreBluetooth: 'public struct OpenPeachCoreBluetoothProbe: Sendable { public init() {} }\n',
+        UniformTypeIdentifiers: 'public struct OpenPeachUTTypeProbe: Sendable { public init() {} }\n',
+        OSLog: 'public struct OpenPeachOSLogProbe: Sendable { public init() {} }\n',
+        Combine: 'public struct OpenPeachCombineProbe: Sendable { public init() {} }\n',
       };
 
       for (const [name, code] of Object.entries(optionalStubs)) {
