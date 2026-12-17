@@ -356,14 +356,14 @@ public struct Path: Equatable, Sendable {
         addRect(rect)
     }
 
-    public init(roundedRect rect: CGRect, cornerSize: CGSize) {
+    public init(roundedRect rect: CGRect, cornerSize: CGSize, style: RoundedCornerStyle = .continuous) {
         self.init()
-        addRoundedRect(in: rect, cornerSize: cornerSize)
+        addRoundedRect(in: rect, cornerSize: cornerSize, style: style)
     }
 
-    public init(roundedRect rect: CGRect, cornerRadius: CGFloat) {
+    public init(roundedRect rect: CGRect, cornerRadius: CGFloat, style: RoundedCornerStyle = .continuous) {
         self.init()
-        addRoundedRect(in: rect, cornerSize: CGSize(width: cornerRadius, height: cornerRadius))
+        addRoundedRect(in: rect, cornerSize: CGSize(width: cornerRadius, height: cornerRadius), style: style)
     }
 
     public init(ellipseIn rect: CGRect) {
@@ -546,7 +546,7 @@ public struct Path: Equatable, Sendable {
         recordPoint(x + w, y + h)
     }
 
-    public mutating func addRoundedRect(in rect: CGRect, cornerSize: CGSize) {
+    public mutating func addRoundedRect(in rect: CGRect, cornerSize: CGSize, style: RoundedCornerStyle = .continuous) {
         let w = Double(rect.width)
         let h = Double(rect.height)
         guard w.isFinite && h.isFinite && w > 0 && h > 0 else { return }
@@ -557,6 +557,10 @@ public struct Path: Equatable, Sendable {
         let ry = min(max(0.0, Double(cornerSize.height)), h / 2.0)
         if rx <= 0 || ry <= 0 {
             addRect(rect)
+            return
+        }
+        if style == .continuous && rx == ry {
+            addSwiftUIContinuousRoundedRect(x: x, y: y, w: w, h: h, r: rx)
             return
         }
         commands.append("M \(fmtNum(x + rx)) \(fmtNum(y))")
@@ -576,6 +580,43 @@ public struct Path: Equatable, Sendable {
     public mutating func closeSubpath() {
         guard !commands.isEmpty else { return }
         commands.append("Z")
+    }
+
+    /// SwiftUI's `RoundedCornerStyle.continuous` outline, mirrored from
+    /// packages/core/src/skia-renderer.ts `swiftUIContinuousRoundedRectCommands` (measured from
+    /// iOS 27.2 `RoundedRectangle(style: .continuous).path(in:)` dumps; see the source there).
+    private mutating func addSwiftUIContinuousRoundedRect(x: Double, y: Double, w: Double, h: Double, r: Double) {
+        let edge = Double(Float(1.528665))
+        let fullLead = (Double(Float(1.08849)), Double(Float(0.868407)))
+        let shortLead = (Double(Float(0.96)), Double(Float(0.82)))
+        let ax = Double(Float(0.631494)), ay = Double(Float(0.0749114))
+        let bx = Double(Float(0.372824)), by = Double(Float(0.16906))
+        func lead(_ side: Double) -> (Double, Double, Double) {
+            let e = min(edge * r, side / 2.0) / r
+            let t = (e - 1.0) / (edge - 1.0)
+            return (e, shortLead.0 + t * (fullLead.0 - shortLead.0), shortLead.1 + t * (fullLead.1 - shortLead.1))
+        }
+        let corners: [(Double, Double, Double, Double, Double, Double, Double, Double)] = [
+            (x + w, y + h, 0, 1, -1, 0, h, w),
+            (x, y + h, -1, 0, 0, -1, w, h),
+            (x, y, 0, -1, 1, 0, h, w),
+            (x + w, y, 1, 0, 0, 1, w, h),
+        ]
+        commands.append("M \(fmtNum(x + w)) \(fmtNum(y + h / 2.0))")
+        for c in corners {
+            func at(_ a: Double, _ b: Double) -> String {
+                "\(fmtNum(c.0 - a * r * c.2 + b * r * c.4)) \(fmtNum(c.1 - a * r * c.3 + b * r * c.5))"
+            }
+            let (ei, c1i, c2i) = lead(c.6)
+            let (eo, c1o, c2o) = lead(c.7)
+            commands.append("L \(at(ei, 0))")
+            commands.append("C \(at(c1i, 0)) \(at(c2i, 0)) \(at(ax, ay))")
+            commands.append("C \(at(bx, by)) \(at(by, bx)) \(at(ay, ax))")
+            commands.append("C \(at(0, c2o)) \(at(0, c1o)) \(at(0, eo))")
+        }
+        commands.append("Z")
+        recordPoint(x, y)
+        recordPoint(x + w, y + h)
     }
 
     public mutating func addPath(_ other: Path) {
@@ -919,23 +960,31 @@ public struct Rectangle: Shape, OpenPeachSceneEmit {
     }
 }
 
+public enum RoundedCornerStyle: Sendable, Equatable {
+    case circular
+    case continuous
+}
+
 public struct RoundedRectangle: Shape, OpenPeachSceneEmit {
     public typealias Body = Never
     public let cornerSize: CGSize
+    public let style: RoundedCornerStyle
 
-    public init(cornerRadius: CGFloat) {
+    public init(cornerRadius: CGFloat, style: RoundedCornerStyle = .continuous) {
         self.cornerSize = CGSize(width: cornerRadius, height: cornerRadius)
+        self.style = style
     }
 
-    public init(cornerSize: CGSize) {
+    public init(cornerSize: CGSize, style: RoundedCornerStyle = .continuous) {
         self.cornerSize = cornerSize
+        self.style = style
     }
 
     public var shapeName: String { "RoundedRectangle" }
     public var body: Never { fatalError() }
 
     public func path(in rect: CGRect) -> Path {
-        Path(roundedRect: rect, cornerSize: cornerSize)
+        Path(roundedRect: rect, cornerSize: cornerSize, style: style)
     }
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {
@@ -945,13 +994,14 @@ public struct RoundedRectangle: Shape, OpenPeachSceneEmit {
 
 public struct Capsule: Shape, OpenPeachSceneEmit {
     public typealias Body = Never
-    public init() {}
+    public let style: RoundedCornerStyle
+    public init(style: RoundedCornerStyle = .continuous) { self.style = style }
     public var shapeName: String { "Capsule" }
     public var body: Never { fatalError() }
 
     public func path(in rect: CGRect) -> Path {
         let r = min(rect.width, rect.height) / 2.0
-        return Path(roundedRect: rect, cornerRadius: r)
+        return Path(roundedRect: rect, cornerRadius: r, style: style)
     }
 
     public func emitOpenPeachNode(context: OpenPeachEvalContext) -> OpenPeachSceneNode {

@@ -120,6 +120,8 @@ export {
   getRegisteredSkiaFonts,
   clearRegisteredSkiaFonts,
   makeContinuousRoundedRectPath,
+  continuousRoundedRectCommands,
+  swiftUIContinuousRoundedRectCommands,
   computePresentationTransformMatrix,
   applyPresentationTransform,
   drawVectorDrawList,

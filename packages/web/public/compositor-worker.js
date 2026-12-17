@@ -531,7 +531,50 @@ const CONTINUOUS_CORNER_CUBICS = [
   [0, 0.8684069440630023, 0, 1.088492957618529, 0, 1.5286649847295823],
 ];
 
-function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
+// SwiftUI's own RoundedCornerStyle.continuous, mirrored from packages/core/src/skia-renderer.ts
+// (swiftUIContinuousRoundedRectCommands); see the measurement and its source there.
+const SWIFTUI_CORNER_EDGE = Math.fround(1.528665);
+const SWIFTUI_CORNER_FULL_LEAD = [Math.fround(1.08849), Math.fround(0.868407)];
+const SWIFTUI_CORNER_SHORT_LEAD = [Math.fround(0.96), Math.fround(0.82)];
+const SWIFTUI_CORNER_MIDDLE = [Math.fround(0.631494), Math.fround(0.0749114), Math.fround(0.372824), Math.fround(0.16906)];
+
+function swiftUIContinuousRoundedRectCommands(x, y, w, h, radius) {
+  const r = Math.min(radius, w / 2, h / 2);
+  const [ax, ay, bx, by] = SWIFTUI_CORNER_MIDDLE;
+  const corners = [
+    [x + w, y + h, 0, 1, -1, 0, h, w],
+    [x, y + h, -1, 0, 0, -1, w, h],
+    [x, y, 0, -1, 1, 0, h, w],
+    [x + w, y, 1, 0, 0, 1, w, h],
+  ];
+  const lead = (side) => {
+    const e = Math.min(SWIFTUI_CORNER_EDGE * r, side / 2) / r;
+    const t = (e - 1) / (SWIFTUI_CORNER_EDGE - 1);
+    return [
+      e,
+      SWIFTUI_CORNER_SHORT_LEAD[0] + t * (SWIFTUI_CORNER_FULL_LEAD[0] - SWIFTUI_CORNER_SHORT_LEAD[0]),
+      SWIFTUI_CORNER_SHORT_LEAD[1] + t * (SWIFTUI_CORNER_FULL_LEAD[1] - SWIFTUI_CORNER_SHORT_LEAD[1]),
+    ];
+  };
+  const at = (c, a, b) => [c[0] - a * r * c[2] + b * r * c[4], c[1] - a * r * c[3] + b * r * c[5]];
+  const cmds = [['M', x + w, y + h / 2]];
+  for (const c of corners) {
+    const [ei, c1i, c2i] = lead(c[6]);
+    const [eo, c1o, c2o] = lead(c[7]);
+    cmds.push(['L', ...at(c, ei, 0)]);
+    cmds.push(['C', ...at(c, c1i, 0), ...at(c, c2i, 0), ...at(c, ax, ay)]);
+    cmds.push(['C', ...at(c, bx, by), ...at(c, by, bx), ...at(c, ay, ax)]);
+    cmds.push(['C', ...at(c, 0, c2o), ...at(c, 0, c1o), ...at(c, 0, eo)]);
+  }
+  cmds.push(['Z']);
+  return cmds;
+}
+
+function makeContinuousRoundedRectPath(ck, x, y, w, h, radius, style = 'continuous') {
+  if (style === 'swiftui-continuous') {
+    const cmds = swiftUIContinuousRoundedRectCommands(x, y, w, h, radius);
+    return ck.Path.MakeFromSVGString(cmds.map((cmd) => cmd.join(' ')).join(' '));
+  }
   const r = Math.min(radius, w / 2, h / 2);
   const corners = [
     [x + w, y, 1, 0, 0, 1],
@@ -564,17 +607,18 @@ function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
   }
 }
 
-function shouldUseContinuousCorner(radius, cornerCurve) {
-  if (radius <= 0) return false;
-  if (cornerCurve !== undefined) return cornerCurve === 'continuous';
-  return radius >= 6;
+function continuousCornerStyle(radius, cornerCurve) {
+  if (radius <= 0) return null;
+  if (cornerCurve !== undefined) return cornerCurve === 'circular' ? null : cornerCurve;
+  return radius >= 6 ? 'continuous' : null;
 }
 
 function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurve) {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
   if (radius > 0) {
-    if (shouldUseContinuousCorner(radius, cornerCurve)) {
-      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+    const style = continuousCornerStyle(radius, cornerCurve);
+    if (style !== null) {
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, style);
       if (path) {
         try {
           skCanvas.drawPath(path, paint);

@@ -1260,6 +1260,9 @@ function lowerSwiftUIButtonOrLabel(
         rt.theme.colorScheme
       ),
       borderRadius: isCapsule ? 999 : (node.style?.borderRadius ?? 8),
+      // On screen this capsule is circular: the iOS 27.2 Flashzilla oracle's "Start Again" button
+      // (.background(.white).clipShape(.capsule)) matches circular arcs pixel for pixel, although
+      // ImageRenderer draws the same view with the continuous capsule path.
       cornerCurve: isCapsule ? 'circular' : undefined,
       paddingHorizontal: padH,
       paddingVertical: padV,

@@ -13,7 +13,7 @@ import {
   type SceneNodeInput,
 } from '../src/index.ts';
 import { resolveDevicePreset } from '../src/device-presets.ts';
-import { continuousRoundedRectCommands } from '../src/skia-renderer.ts';
+import { continuousRoundedRectCommands, swiftUIContinuousRoundedRectCommands } from '../src/skia-renderer.ts';
 
 function buildSampleScene(withGlass: boolean): SceneNodeInput {
   return {
@@ -496,5 +496,52 @@ describe('continuous corners match iOS 27.2 Core Animation', () => {
     expect(continuous.rgba[44 * 4]).toBe(255);
     expect(circular.rgba[44 * 4]).toBeLessThan(128);
     expect(countDiffering(continuous.rgba, circular.rgba, 8)).toBeGreaterThan(200);
+  });
+});
+
+interface SwiftUICornerFixture {
+  cases: Array<{
+    kind: 'roundedRectangle' | 'capsule';
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    r: number;
+    elements: Array<[string, ...number[]]>;
+  }>;
+}
+
+const swiftUICornerFixture: SwiftUICornerFixture = JSON.parse(
+  readFileSync(new URL('./fixtures/swiftui-continuous-corners.json', import.meta.url), 'utf8')
+);
+
+describe('swiftui-continuous corners match iOS 27.2 SwiftUI paths', () => {
+  test('RoundedRectangle(.continuous) and Capsule(.continuous) control points equal the dumped SwiftUI paths', () => {
+    // Ratios r / min(w, h) 0.1, 0.4, 0.45, 0.5, 0.6 (clamped), the island, the home indicator, capsules, an offset rect.
+    expect(swiftUICornerFixture.cases.length).toBe(12);
+    for (const c of swiftUICornerFixture.cases) {
+      const generated = swiftUIContinuousRoundedRectCommands(c.x, c.y, c.w, c.h, c.r);
+      expect(generated.map((cmd): string => cmd[0])).toEqual(c.elements.map((e) => e[0]));
+      const tolerance = 1e-7 * Math.max(c.w, c.h);
+      generated.forEach((cmd, i) => {
+        const want = c.elements[i]!.slice(1) as number[];
+        const got = cmd.slice(1) as number[];
+        want.forEach((v, j) => expect(Math.abs(got[j]! - v)).toBeLessThan(tolerance));
+      });
+    }
+  });
+
+  test('SwiftUI corners shorten their lead-in at half a side instead of overlapping like CA corners', () => {
+    const swiftui = swiftUIContinuousRoundedRectCommands(0, 0, 200, 100, 50);
+    const ca = continuousRoundedRectCommands(0, 0, 200, 100, 50);
+    // Bottom-right corner starts at half the right side (y = 50), not 1.528665r above the corner.
+    expect(swiftui[1]).toEqual(['L', 200, 50]);
+    expect(ca[0]).toEqual(['M', 1.528665 * 50, 0]);
+    for (const cmd of swiftui) {
+      for (let i = 1; i < cmd.length; i += 2) {
+        expect(cmd[i] as number).toBeGreaterThanOrEqual(0);
+        expect(cmd[i] as number).toBeLessThanOrEqual(200);
+      }
+    }
   });
 });

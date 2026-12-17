@@ -793,8 +793,78 @@ export function continuousRoundedRectCommands(
 }
 
 /**
- * SkPath of `continuousRoundedRectCommands`. When the corners overlap (1.528665r beyond half a side)
- * the outline is intersected with its bounds so strokes and clips see the simple outer contour.
+ * SwiftUI's `RoundedCornerStyle.continuous` path (`RoundedRectangle(cornerRadius:style: .continuous)`,
+ * `Capsule(style: .continuous)`, both SwiftUI defaults), as measured in the iOS 27.2 (24B8117)
+ * simulator: CGPathApply of `.path(in:).cgPath` for 39 rects (r / min(w, h) 0.04 to 0.8, capsules
+ * 144x5 to 2000x1000, an offset rect). Every dumped coordinate is reproduced to 2.4e-8 of the size.
+ *
+ * The constants are the CA corner's, stored as Float32 (the dumps show `Float(1.08849)` =
+ * 1.0884900093078613 where CA has 1.088492957618529). The radius is clamped to min(w, h) / 2 (a
+ * Capsule is the r = min(w, h) / 2 case). Unlike CA, each corner's extent along a side is
+ * e = min(1.528665r, side / 2), so corners never overlap; the middle cubic is fixed, and the two
+ * control points on the side move linearly in e from (1.08849r, 0.868407r) at e = 1.528665r to
+ * (0.96r, 0.82r) at e = r. Dumped extremes, 2000x1000: r 100 gives (1.52866494655609r,
+ * 1.08849000930786r, 0.868407011032104r); r 500 gives (r, 0.959999978542328r, 0.819999992847443r).
+ * The path starts at the middle of the right edge and runs clockwise from the bottom-right corner.
+ */
+const F32 = Math.fround;
+const SWIFTUI_CORNER_EDGE = F32(1.528665);
+const SWIFTUI_CORNER_FULL_LEAD: readonly [number, number] = [F32(1.08849), F32(0.868407)];
+const SWIFTUI_CORNER_SHORT_LEAD: readonly [number, number] = [F32(0.96), F32(0.82)];
+const SWIFTUI_CORNER_MIDDLE: readonly [number, number, number, number] = [
+  F32(0.631494),
+  F32(0.0749114),
+  F32(0.372824),
+  F32(0.16906),
+];
+
+export function swiftUIContinuousRoundedRectCommands(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number
+): ContinuousRoundedRectCommand[] {
+  const r = Math.min(radius, w / 2, h / 2);
+  const [ax, ay, bx, by] = SWIFTUI_CORNER_MIDDLE;
+  // Corner point, incoming edge direction, outgoing edge direction, incoming and outgoing side lengths.
+  const corners: ReadonlyArray<readonly [number, number, number, number, number, number, number, number]> = [
+    [x + w, y + h, 0, 1, -1, 0, h, w],
+    [x, y + h, -1, 0, 0, -1, w, h],
+    [x, y, 0, -1, 1, 0, h, w],
+    [x + w, y, 1, 0, 0, 1, w, h],
+  ];
+  const lead = (side: number): [number, number, number] => {
+    const e = Math.min(SWIFTUI_CORNER_EDGE * r, side / 2) / r;
+    const t = (e - 1) / (SWIFTUI_CORNER_EDGE - 1);
+    return [
+      e,
+      SWIFTUI_CORNER_SHORT_LEAD[0] + t * (SWIFTUI_CORNER_FULL_LEAD[0] - SWIFTUI_CORNER_SHORT_LEAD[0]),
+      SWIFTUI_CORNER_SHORT_LEAD[1] + t * (SWIFTUI_CORNER_FULL_LEAD[1] - SWIFTUI_CORNER_SHORT_LEAD[1]),
+    ];
+  };
+  const at = (c: readonly number[], a: number, b: number): [number, number] => [
+    c[0] - a * r * c[2] + b * r * c[4],
+    c[1] - a * r * c[3] + b * r * c[5],
+  ];
+  const commands: ContinuousRoundedRectCommand[] = [['M', x + w, y + h / 2]];
+  for (const c of corners) {
+    const [ei, c1i, c2i] = lead(c[6]);
+    const [eo, c1o, c2o] = lead(c[7]);
+    commands.push(['L', ...at(c, ei, 0)]);
+    commands.push(['C', ...at(c, c1i, 0), ...at(c, c2i, 0), ...at(c, ax, ay)]);
+    commands.push(['C', ...at(c, bx, by), ...at(c, by, bx), ...at(c, ay, ax)]);
+    commands.push(['C', ...at(c, 0, c2o), ...at(c, 0, c1o), ...at(c, 0, eo)]);
+  }
+  commands.push(['Z']);
+  return commands;
+}
+
+/**
+ * SkPath of `continuousRoundedRectCommands` (style 'continuous') or
+ * `swiftUIContinuousRoundedRectCommands` ('swiftui-continuous'). When CA corners overlap (1.528665r
+ * beyond half a side) the outline is intersected with its bounds so strokes and clips see the simple
+ * outer contour; SwiftUI corners never overlap.
  */
 export function makeContinuousRoundedRectPath(
   ck: CanvasKit,
@@ -802,15 +872,17 @@ export function makeContinuousRoundedRectPath(
   y: number,
   w: number,
   h: number,
-  radius: number
+  radius: number,
+  style: 'continuous' | 'swiftui-continuous' = 'continuous'
 ): SkPath | null {
-  const svg = continuousRoundedRectCommands(x, y, w, h, radius)
-    .map((cmd) => cmd.join(' '))
-    .join(' ');
-  const path = ck.Path.MakeFromSVGString(svg);
+  const commands =
+    style === 'swiftui-continuous'
+      ? swiftUIContinuousRoundedRectCommands(x, y, w, h, radius)
+      : continuousRoundedRectCommands(x, y, w, h, radius);
+  const path = ck.Path.MakeFromSVGString(commands.map((cmd) => cmd.join(' ')).join(' '));
   if (path === null) return null;
   const extent = CONTINUOUS_CORNER_EDGE * Math.min(radius, w / 2, h / 2);
-  if (extent <= w / 2 && extent <= h / 2) return path;
+  if (style === 'swiftui-continuous' || (extent <= w / 2 && extent <= h / 2)) return path;
   const bounds = ck.Path.MakeFromSVGString(`M ${x} ${y} H ${x + w} V ${y + h} H ${x} Z`);
   if (bounds === null) return path;
   try {
@@ -825,16 +897,17 @@ export function makeContinuousRoundedRectPath(
 
 /**
  * An explicit `cornerCurve` wins. Front ends that mean CALayer's circular default (React Native
- * without `borderCurve: 'continuous'`, SwiftUI `Circle` clips) set 'circular'; an unset curve keeps
- * the scene default for engine-authored iOS chrome: continuous from a 6pt radius up.
+ * without `borderCurve: 'continuous'`, SwiftUI `Circle` clips) set 'circular', SwiftUI shapes set
+ * 'swiftui-continuous'; an unset curve keeps the scene default for engine-authored iOS chrome: CA
+ * continuous from a 6pt radius up. Returns the continuous style to draw, or null for circular.
  */
-function shouldUseContinuousCorner(
+function continuousCornerStyle(
   radius: number,
-  cornerCurve?: 'continuous' | 'circular'
-): boolean {
-  if (radius <= 0) return false;
-  if (cornerCurve !== undefined) return cornerCurve === 'continuous';
-  return radius >= 6;
+  cornerCurve?: NodeStyle['cornerCurve']
+): 'continuous' | 'swiftui-continuous' | null {
+  if (radius <= 0) return null;
+  if (cornerCurve !== undefined) return cornerCurve === 'circular' ? null : cornerCurve;
+  return radius >= 6 ? 'continuous' : null;
 }
 
 function drawRoundedOrRect(
@@ -846,12 +919,13 @@ function drawRoundedOrRect(
   h: number,
   radius: number,
   paint: Paint,
-  cornerCurve?: 'continuous' | 'circular'
+  cornerCurve?: NodeStyle['cornerCurve']
 ): void {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
   if (radius > 0) {
-    if (shouldUseContinuousCorner(radius, cornerCurve)) {
-      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+    const style = continuousCornerStyle(radius, cornerCurve);
+    if (style !== null) {
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, style);
       if (path) {
         try {
           canvas.drawPath(path, paint);
@@ -876,11 +950,12 @@ function clipRoundedOrRect(
   w: number,
   h: number,
   radius: number,
-  cornerCurve?: 'continuous' | 'circular'
+  cornerCurve?: NodeStyle['cornerCurve']
 ): void {
   if (radius > 0) {
-    if (shouldUseContinuousCorner(radius, cornerCurve)) {
-      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+    const style = continuousCornerStyle(radius, cornerCurve);
+    if (style !== null) {
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, style);
       if (path) {
         try {
           canvas.clipPath(path, ck.ClipOp.Intersect, true);

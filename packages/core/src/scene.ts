@@ -331,7 +331,12 @@ export interface NodeStyle {
   backgroundColor?: string;
   linearGradient?: LinearGradientStyle;
   borderRadius?: number;
-  cornerCurve?: 'continuous' | 'circular';
+  /**
+   * 'continuous' is Core Animation's `CALayerCornerCurve.continuous`; 'swiftui-continuous' is
+   * SwiftUI's own `RoundedCornerStyle.continuous` path (RoundedRectangle, Capsule), which differs
+   * from CA's once the corner extent reaches half a side.
+   */
+  cornerCurve?: 'continuous' | 'swiftui-continuous' | 'circular';
   borderColor?: string;
   borderWidth?: number;
   shadowColor?: string;
