@@ -38,7 +38,7 @@ import {
 } from '../../../core/src/package-paths.ts';
 import { sanitizePreviewId } from '../../../core/src/swiftwasm-runtime.ts';
 import {
-  buildSwiftWasmProject,
+  buildSwiftWasmProjectAsync,
   SwiftWasmBuildError,
 } from '../../../core/src/swiftwasm-builder.ts';
 import {
@@ -500,7 +500,7 @@ async function bundleRnAppForBrowser(
     if (!result.success || result.outputs.length === 0) {
       const details = result.logs.map((l) => l.message || String(l)).join('\n');
       throw new StaticBuildError(
-        `Failed to bundle React Native project "${rnProject.appName}" for browser static export:\n${details}`
+        `Failed to bundle React Native project "${rnProject.name}" for browser static export:\n${details}`
       );
     }
 
@@ -898,7 +898,7 @@ export async function buildStaticPreview(
   const repoRoot = options.workspaceRoot
     ? path.resolve(options.workspaceRoot)
     : resolvePackageRoot(import.meta.dir);
-  const webPublicDir = resolveWebPublicDir(import.meta.dir);
+  const webPublicDir = resolveWebPublicDir();
 
   // 1. Detect project type BEFORE creating any output directory
   const platformOs = devicePreset.os === 'android' ? 'android' : 'ios';
@@ -959,7 +959,7 @@ export async function buildStaticPreview(
     if (rnProject) {
       platform = 'rn';
       framework = detectRnFramework(rnProject.projectDir);
-      appName = rnProject.appName;
+      appName = rnProject.name;
       const appBytes = await bundleRnAppForBrowser(rnProject, repoRoot);
       primaryAppBytesLen = appBytes.byteLength;
       appBundleRelPath = writeHashedFile(stageDir, 'assets', 'app', '.js', appBytes, files);
@@ -969,7 +969,7 @@ export async function buildStaticPreview(
       appName = swiftAppName!;
       let swiftBuild;
       try {
-        swiftBuild = buildSwiftWasmProject(resolvedProjectDir, {
+        swiftBuild = await buildSwiftWasmProjectAsync(resolvedProjectDir, {
           workspaceRoot: repoRoot,
         });
       } catch (err) {
@@ -1018,7 +1018,7 @@ export async function buildStaticPreview(
       files
     );
 
-    const engineWasmSrc = resolveEngineWasmPath(import.meta.dir);
+    const engineWasmSrc = resolveEngineWasmPath();
     if (!engineWasmSrc || !fs.existsSync(engineWasmSrc)) {
       throw new StaticBuildError('Missing openpeach_engine.wasm required for static export.');
     }
@@ -1032,7 +1032,7 @@ export async function buildStaticPreview(
       files
     );
 
-    const ckPaths = resolveCanvasKitPaths(import.meta.dir);
+    const ckPaths = resolveCanvasKitPaths();
     if (
       !ckPaths.jsPath ||
       !fs.existsSync(ckPaths.jsPath) ||
@@ -1057,7 +1057,7 @@ export async function buildStaticPreview(
 
     // Copy bundled fonts
     const fontRelPaths: string[] = [];
-    const fontsSrcDir = resolveBundledFontsDir(import.meta.dir);
+    const fontsSrcDir = resolveBundledFontsDir();
     if (fontsSrcDir && fs.existsSync(fontsSrcDir)) {
       const stageFontsDir = path.join(stageDir, 'fonts');
       fs.mkdirSync(stageFontsDir, { recursive: true });

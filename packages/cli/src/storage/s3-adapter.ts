@@ -224,7 +224,10 @@ function encodeCanonicalQuery(searchParams: URLSearchParams): string {
   searchParams.forEach((value, key) => {
     entries.push([encodeRfc3986(key), encodeRfc3986(value)]);
   });
-  entries.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+  // SigV4 requires byte-order sorting of the encoded names, then values. Encoded
+  // strings are ASCII, so code-unit comparison is byte order (localeCompare is not).
+  const byteOrder = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  entries.sort((a, b) => byteOrder(a[0], b[0]) || byteOrder(a[1], b[1]));
   return entries.map(([k, v]) => `${k}=${v}`).join('&');
 }
 

@@ -10,8 +10,10 @@
  */
 
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import React from 'react';
 import type { Server, ServerWebSocket } from 'bun';
 import {
@@ -21,6 +23,11 @@ import {
   type Rect,
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
+import {
+  resolveDevicePreset,
+  type DevicePreset,
+  type SafeAreaInsets,
+} from '../../core/src/device-presets.ts';
 import { bundleReactNativeApp } from '../../react-native/src/bundler.ts';
 import {
   createProjectResolverPlugin,
@@ -29,6 +36,7 @@ import {
 } from '../../react-native/src/project-resolver.ts';
 import { createOpenPeachRoot, type OpenPeachRoot } from '../../react-native/src/reconciler.ts';
 import { applyReactNativeFlexLayout } from '../../react-native/src/rn-runner.ts';
+import { applyDeviceToExpoBridges } from '../../react-native/src/bridges/expo-extended.ts';
 import {
   encodeSceneDiff,
   stripSceneCallbacks,
@@ -61,9 +69,14 @@ export interface HmrWatcherOptions {
   projectDir: string;
   /** Debounce window in ms for fs.watch events. Defaults to `20`. */
   debounceMs?: number;
-  /** Logical viewport width in points. Defaults to `402`. */
+  /**
+   * Device preset (id or preset) supplying the default viewport size and the
+   * `SafeAreaView` insets. Defaults to `'iphone-17-pro'`.
+   */
+  device?: string | DevicePreset;
+  /** Logical viewport width in points. Defaults to the device preset's width. */
   width?: number;
-  /** Logical viewport height in points. Defaults to `874`. */
+  /** Logical viewport height in points. Defaults to the device preset's height. */
   height?: number;
   /** Platform for platform-specific extension resolution. Defaults to `'ios'`. */
   platform?: 'ios' | 'android' | 'web';
@@ -139,6 +152,40 @@ function computeSceneHash(scene: SerializableSceneNode | null): string {
   return hasher.digest('hex').slice(0, 12);
 }
 
+/**
+ * Evaluates a freshly bundled ESM app without growing Bun's module registry.
+ * `import()` of a cache-busted URL registers a new module record (and keeps its
+ * source alive) on every rebuild, and `require` + cache eviction still retains
+ * memory per evaluation. Re-emitting the bundle as CommonJS (host modules stay
+ * external, so React and the runtime remain shared instances) and running it
+ * through `vm` keeps heap flat across rebuilds.
+ */
+async function evaluateBundleIsolated<T>(bundlePath: string): Promise<T> {
+  const cjs = await Bun.build({
+    entrypoints: [bundlePath],
+    format: 'cjs',
+    target: 'bun',
+    external: ['*'],
+  });
+  if (!cjs.success || cjs.outputs.length === 0) {
+    throw new Error(
+      `HmrWatcher: failed to re-emit bundle as CommonJS:\n${cjs.logs.map((l) => l.message).join('\n')}`
+    );
+  }
+  const code = await cjs.outputs[0]!.text();
+  // Bun's CJS output is a single `(function(exports, require, module, __filename, __dirname) {...})`.
+  const factory = vm.runInThisContext(code, { filename: bundlePath }) as (
+    exports: unknown,
+    require: NodeJS.Require,
+    module: { exports: unknown },
+    filename: string,
+    dirname: string
+  ) => void;
+  const module = { exports: {} as unknown };
+  factory(module.exports, createRequire(bundlePath), module, bundlePath, path.dirname(bundlePath));
+  return module.exports as T;
+}
+
 function computePercentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -153,6 +200,8 @@ export class HmrWatcher {
   readonly height: number;
   readonly platform: 'ios' | 'android' | 'web';
   readonly watchEnabled: boolean;
+  readonly safeArea: SafeAreaInsets;
+  readonly device: DevicePreset;
 
   private listeners = new Set<(msg: HmrBroadcastMessage) => void>();
   private watcher: fs.FSWatcher | null = null;
@@ -194,8 +243,11 @@ export class HmrWatcher {
   constructor(options: HmrWatcherOptions) {
     this.projectDir = path.resolve(options.projectDir);
     this.debounceMs = Math.max(1, options.debounceMs ?? 20);
-    this.width = options.width ?? 402;
-    this.height = options.height ?? 874;
+    const device = resolveDevicePreset(options.device);
+    this.width = options.width ?? device.width;
+    this.height = options.height ?? device.height;
+    this.safeArea = { ...device.safeArea };
+    this.device = device;
     this.platform = options.platform ?? 'ios';
     this.watchEnabled = options.watch !== false;
 
@@ -248,6 +300,8 @@ export class HmrWatcher {
       sentAtMs: Date.now(),
       forceKeyframe: true,
       accessibilityTree: this.currentAccessibilityTree,
+      // The dashboard's inline applier (packages/web/public/index.html) is positional-only.
+      pathScheme: 'positional',
     });
   }
 
@@ -282,6 +336,8 @@ export class HmrWatcher {
       platform: this.platform,
     });
 
+    // The app bundle shares the host bridge singletons: expo-device / expo-constants describe this device.
+    applyDeviceToExpoBridges(this.device);
     const initial = await this.bundleAndEvaluate(true);
     this.currentScene = initial.scene;
     this.lastGoodScene = initial.scene;
@@ -411,6 +467,8 @@ export class HmrWatcher {
 
   private createManagedRoot(): OpenPeachRoot {
     return createOpenPeachRoot({
+      safeArea: this.safeArea,
+      window: { width: this.width, height: this.height, scale: this.device.scale },
       onUncaughtError: (error) => {
         this.capturedRenderError = error;
       },
@@ -487,10 +545,12 @@ export class HmrWatcher {
       }
     }
 
-    // 2. Load fresh ESM module (cache-busted by bundleReactNativeApp.loadModule)
+    // 2. Evaluate the fresh bundle outside the module registry (see evaluateBundleIsolated)
     let mod: { default?: React.ComponentType<any> };
     try {
-      mod = await bundled.loadModule<{ default?: React.ComponentType<any> }>();
+      mod = await evaluateBundleIsolated<{ default?: React.ComponentType<any> }>(
+        bundled.bundlePath
+      );
     } catch (err) {
       throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
         hmrPhase: 'evaluate' as HmrErrorPhase,
@@ -633,6 +693,8 @@ export class HmrWatcher {
         sentAtMs: Date.now(),
         forceKeyframe: !prevScene,
         accessibilityTree: result.accessibilityTree,
+        // hmr_update diffs reach the dashboard, whose inline applier is positional-only.
+        pathScheme: 'positional',
       });
 
       this.currentScene = result.scene;

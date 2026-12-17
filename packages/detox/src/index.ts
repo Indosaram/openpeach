@@ -6,6 +6,8 @@
  * and `FrameLoop`.
  */
 
+import { getVisualRectInScene } from '../../core/src/scene.ts';
+
 export interface SceneRect {
   x: number;
   y: number;
@@ -32,13 +34,22 @@ export interface SceneNode {
   children?: SceneNode[];
 }
 
+export interface DetoxTraceEntry {
+  action: 'tap' | 'typeText' | 'scroll';
+  target: string;
+  value?: string;
+  deltaY?: number;
+  frame: number;
+  hash: string;
+}
+
 export interface QARunnerLike {
   loop: {
     scene: SceneNode | null;
     enqueueInput(event: Record<string, unknown>): void;
     step(dtMs?: number): { frameNumber: number; sceneHash: string; scene: SceneNode };
   };
-  trace: Array<Record<string, unknown>>;
+  trace: DetoxTraceEntry[];
   tap(testIDOrPoint: string | { x: number; y: number }): unknown;
   typeText(testID: string, value: string): unknown;
   scroll(testID: string, deltaY: number): unknown;
@@ -109,16 +120,15 @@ function findMatchingNode(root: SceneNode | null, matcher: DetoxMatcher): SceneN
   return null;
 }
 
-function getCenterPoint(node: SceneNode): { x: number; y: number } {
-  const rect = node.presentationRect ?? node.modelRect;
-  if (!rect) {
+function getCenterPoint(root: SceneNode | null, node: SceneNode): { x: number; y: number } {
+  if (!node.presentationRect && !node.modelRect) {
     throw new Error('DetoxDriver: matched node has no layout rect');
   }
-  const tx = node.presentationTransform?.translateX ?? 0;
-  const ty = node.presentationTransform?.translateY ?? 0;
+  // On-screen center: the node's rect under its own and its ancestors' transforms
+  const rect = getVisualRectInScene(root, node)!;
   return {
-    x: rect.x + tx + rect.width / 2,
-    y: rect.y + ty + rect.height / 2,
+    x: rect.x + rect.width / 2,
+    y: rect.y + rect.height / 2,
   };
 }
 
@@ -165,7 +175,7 @@ export function createDetoxDriver(qaRunner: QARunnerLike): DetoxDriver {
         if (node.testID) {
           qaRunner.tap(node.testID);
         } else {
-          qaRunner.tap(getCenterPoint(node));
+          qaRunner.tap(getCenterPoint(qaRunner.loop.scene, node));
         }
       },
 
@@ -175,7 +185,7 @@ export function createDetoxDriver(qaRunner: QARunnerLike): DetoxDriver {
           qaRunner.typeText(node.testID, text);
         } else {
           // Focus by tapping center, then dispatch text input on the FrameLoop
-          const pt = getCenterPoint(node);
+          const pt = getCenterPoint(qaRunner.loop.scene, node);
           qaRunner.tap(pt);
           qaRunner.loop.enqueueInput({ type: 'text', value: text });
           const frame = qaRunner.loop.step();
@@ -194,7 +204,7 @@ export function createDetoxDriver(qaRunner: QARunnerLike): DetoxDriver {
         if (node.testID) {
           qaRunner.scroll(node.testID, deltaY);
         } else {
-          const pt = getCenterPoint(node);
+          const pt = getCenterPoint(qaRunner.loop.scene, node);
           qaRunner.loop.enqueueInput({ type: 'scroll', x: pt.x, y: pt.y, deltaY });
           const frame = qaRunner.loop.step();
           qaRunner.trace.push({

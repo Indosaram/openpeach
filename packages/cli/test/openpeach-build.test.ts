@@ -354,6 +354,8 @@ describe('openpeach build — Self-Contained Static Export', () => {
 
     expect(manifest.mode).toBe('static');
     expect(manifest.platform).toBe('rn');
+    // Regression: appName must come from the resolved project's package.json name
+    expect(manifest.appName).toBe('static-rn-demo');
     expect(manifest.previewId).toBe('rn-preview-42');
     expect(manifest.baseUrl).toBe('./');
     expect(manifest.appBundle).toMatch(/^assets\/app\.[0-9a-f]{8}\.js$/);

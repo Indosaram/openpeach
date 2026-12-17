@@ -611,3 +611,32 @@ describe('openpeach share --upload s3 — pure-Bun AWS SigV4 adapter', () => {
     forbiddenS3.stop(true);
   });
 });
+
+describe('AWS SigV4 canonical query', () => {
+  const awsExample = {
+    region: 'us-east-1',
+    accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+    secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    now: new Date('2013-05-24T00:00:00Z'),
+  };
+
+  test('matches the AWS S3 documented GET Bucket (List Objects) example signature', async () => {
+    const signed = await signAwsV4Request({
+      ...awsExample,
+      method: 'GET',
+      url: 'https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J',
+    });
+    expect(signed.authorization).toBe(
+      'AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7'
+    );
+  });
+
+  test('sorts encoded query names then values in byte order, not locale order', async () => {
+    const signed = await signAwsV4Request({
+      ...awsExample,
+      method: 'GET',
+      url: 'https://examplebucket.s3.amazonaws.com/?b=1&a=2&Z=3&_x=4&A-b=5&a=1&a=B',
+    });
+    expect(signed.canonicalRequest.split('\n')[2]).toBe('A-b=5&Z=3&_x=4&a=1&a=2&a=B&b=1');
+  });
+});

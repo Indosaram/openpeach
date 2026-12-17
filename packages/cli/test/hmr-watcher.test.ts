@@ -9,9 +9,11 @@ import {
   type SceneDiffPacket,
   type SerializableSceneNode,
 } from '../../streaming/src/index.ts';
+import { resolveDevicePreset } from '../../core/src/device-presets.ts';
 import {
   HmrWatcher,
   startHmrServer,
+  type HmrBroadcastMessage,
   type HmrServerHandle,
 } from '../src/hmr-watcher.ts';
 
@@ -352,5 +354,102 @@ export default function App() {
     fs.writeFileSync(appFilePath, makeSampleAppSource('Post Stop Edit'), 'utf8');
     await Bun.sleep(60);
     expect(received.length).toBe(countBefore);
+  });
+});
+
+describe('HmrWatcher module isolation and device preset', () => {
+  test('rebuilds do not grow the module registry', async () => {
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-hmr-registry-'));
+    const appPath = path.join(projectDir, 'App.tsx');
+    fs.writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ name: 'hmr-registry-app', version: '1.0.0', main: 'App.tsx' }),
+      'utf8'
+    );
+    fs.writeFileSync(appPath, makeSampleAppSource('Registry 0'), 'utf8');
+    const watcher = new HmrWatcher({ projectDir, debounceMs: 5 });
+    const bundleEntries = () =>
+      Object.keys(require.cache).filter((k) => k.includes('openpeach-hmr-bundle-')).length;
+    try {
+      await watcher.start();
+      const before = bundleEntries();
+      for (let i = 1; i <= 12; i++) {
+        const next = new Promise<HmrBroadcastMessage>((resolve) => {
+          const off = watcher.onMessage((msg) => {
+            if (msg.type === 'hmr_update' && collectAllText(watcher.getCurrentScene()).includes(`Registry ${i}`)) {
+              off();
+              resolve(msg);
+            }
+          });
+        });
+        fs.writeFileSync(appPath, makeSampleAppSource(`Registry ${i}`), 'utf8');
+        expect((await next).type).toBe('hmr_update');
+      }
+      expect(watcher.getStats().updateCount).toBeGreaterThanOrEqual(12);
+      expect(bundleEntries()).toBe(before);
+      expect(bundleEntries()).toBe(0);
+    } finally {
+      await watcher.stop();
+      fs.rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  test('hmr_update diffs are positional and apply with a positional-only applier', async () => {
+    const listSource = (ids: string[]) => `import React from 'react';
+import { View, Text } from 'react-native';
+export default function App() {
+  return (
+    <View testID="list-root">
+      ${ids.map((id) => `<Text testID="row-${id}">Row ${id}</Text>`).join('\n      ')}
+    </View>
+  );
+}
+`;
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-hmr-positional-'));
+    const appPath = path.join(projectDir, 'App.tsx');
+    fs.writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ name: 'hmr-positional-app', version: '1.0.0', main: 'App.tsx' }),
+      'utf8'
+    );
+    fs.writeFileSync(appPath, listSource(['a', 'b', 'c']), 'utf8');
+    const watcher = new HmrWatcher({ projectDir, debounceMs: 5 });
+    try {
+      const keyframe = await watcher.start();
+      expect(keyframe.pathScheme).toBe('positional');
+      // The dashboard applier ignores pathScheme, i.e. it is the legacy positional applier.
+      const positionalApply = (prev: SerializableSceneNode | null, packet: SceneDiffPacket) => {
+        const { pathScheme: _ignored, ...legacy } = packet;
+        return applySceneDiff(prev, legacy);
+      };
+      let dashboardScene = positionalApply(null, keyframe);
+
+      const update = new Promise<HmrUpdateMessage>((resolve) => {
+        const off = watcher.onMessage((msg) => {
+          if (msg.type === 'hmr_update') {
+            off();
+            resolve(msg);
+          }
+        });
+      });
+      // Inserting a keyed row at the top is where keyed and positional paths diverge.
+      fs.writeFileSync(appPath, listSource(['z', 'a', 'b', 'c']), 'utf8');
+      const msg = await update;
+      expect(msg.diff.pathScheme).toBe('positional');
+      dashboardScene = positionalApply(dashboardScene, msg.diff);
+      expect(dashboardScene).toEqual(watcher.getCurrentScene());
+      expect(collectAllText(dashboardScene)).toEqual(['Row z', 'Row a', 'Row b', 'Row c']);
+    } finally {
+      await watcher.stop();
+      fs.rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  test('device preset supplies viewport size and SafeAreaView insets', () => {
+    const preset = resolveDevicePreset('pixel-9');
+    const watcher = new HmrWatcher({ projectDir: os.tmpdir(), device: 'pixel-9', watch: false });
+    expect(watcher.width).toBe(preset.width);
+    expect(watcher.height).toBe(preset.height);
+    expect(watcher.safeArea).toEqual(preset.safeArea);
   });
 });

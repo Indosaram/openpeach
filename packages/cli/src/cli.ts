@@ -28,8 +28,10 @@ import {
   resolveEngineWasmPath,
   resolveCanvasKitPaths,
   resolveDefaultFontPath,
+  installSkiaTextMeasurer,
   type DevicePreset,
   type DevicePresetId,
+  type RenderEnvironment,
 } from '../../core/src/index.ts';
 import {
   GoLiveResumer,
@@ -48,7 +50,7 @@ import {
 } from '../../core/src/landmarks-runner.ts';
 import { handleMapTileProxyRequest } from '../../core/src/map-renderer.ts';
 import {
-  buildSwiftWasmProject,
+  buildSwiftWasmProjectAsync,
   SwiftWasmBuildError,
   type SwiftWasmBuildResult,
 } from '../../core/src/swiftwasm-builder.ts';
@@ -62,13 +64,17 @@ import {
   createDeferredPackResponse,
 } from '../../core/src/split-sdk-pack.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
+import { applyDeviceToExpoBridges } from '../../react-native/src/bridges/expo-extended.ts';
+import { createRebuildScheduler } from './rebuild-scheduler.ts';
 import {
   resolveReactNativeProject,
   ProjectResolutionError,
   STATIC_ASSET_MIME_TYPES,
+  serveProjectAsset,
   type ResolvedReactNativeProject,
 } from '../../react-native/src/project-resolver.ts';
 import { HmrWatcher } from './hmr-watcher.ts';
+import { normalizeBridgeRootScene } from './bridge-scene.ts';
 import { runBuildCommand } from './commands/build.ts';
 import { runShareCommand } from './commands/share.ts';
 
@@ -175,7 +181,7 @@ interface TargetAppAdapter {
   target: TargetPlatform;
   appName: string;
   state: Record<string, unknown>;
-  render: () => any;
+  render: (environment: RenderEnvironment) => any;
   precomputedLayout?: any;
 }
 
@@ -270,29 +276,7 @@ function extractSceneJson(rawStdout: string, label: string): any {
   }
 }
 
-function normalizeBridgeRootScene(rawScene: any, fallbackBg: string): any {
-  if (!rawScene || typeof rawScene !== 'object') {
-    throw new Error('Bridge scene payload must be a JSON object.');
-  }
-  const style = rawScene.style && typeof rawScene.style === 'object' ? { ...rawScene.style } : {};
-  if (style.width == null) style.width = 393;
-  if (style.height == null) style.height = 852;
-  if (style.paddingTop == null && style.padding == null) {
-    style.paddingTop = 58;
-  } else if (style.paddingTop == null && typeof style.padding === 'number' && style.padding < 54) {
-    style.paddingTop = 58;
-  }
-  if (!style.backgroundColor) {
-    style.backgroundColor = fallbackBg;
-  }
-  return {
-    ...rawScene,
-    style,
-    children: Array.isArray(rawScene.children) ? rawScene.children : [],
-  };
-}
-
-function loadSwiftSceneIR(): any {
+function loadSwiftSceneIR(devicePreset: DevicePreset): any {
   const attempts: Array<{ label: string; cmd: string[] }> = [
     {
       label: 'OpenPeachSwiftApp',
@@ -316,7 +300,7 @@ function loadSwiftSceneIR(): any {
 
     if (proc.exitCode === 0 && stdout.trim().length > 0) {
       const parsed = extractSceneJson(stdout, `Swift (${attempt.label})`);
-      return normalizeBridgeRootScene(parsed, '#E9EEF8');
+      return normalizeBridgeRootScene(parsed, '#E9EEF8', devicePreset);
     }
     errors.push(
       `${attempt.label} (exit ${proc.exitCode}): ${(stderr || stdout || 'no output').trim().slice(0, 300)}`
@@ -326,7 +310,7 @@ function loadSwiftSceneIR(): any {
   throw new Error(`Swift bridge failed. ${errors.join(' | ')}`);
 }
 
-function loadKotlinSceneIR(): any {
+function loadKotlinSceneIR(devicePreset: DevicePreset): any {
   if (!fs.existsSync(KOTLIN_SOURCE_PATH)) {
     throw new Error(`Kotlin source not found at ${KOTLIN_SOURCE_PATH}`);
   }
@@ -368,19 +352,19 @@ function loadKotlinSceneIR(): any {
   }
 
   const parsed = extractSceneJson(stdout, 'Kotlin Compose');
-  return normalizeBridgeRootScene(parsed, '#F6F5F8');
+  return normalizeBridgeRootScene(parsed, '#F6F5F8', devicePreset);
 }
 
 const base64ImageCache = new Map<string, string>();
 let cachedLandmarksScene: any = null;
-let cachedRnExternalResult: { sceneTree: any; layoutTree: any } | null = null;
+const rnExternalResultCache = new Map<DevicePresetId, { sceneTree: any; layoutTree: any }>();
 
 interface CachedWasmAsset {
   mtimeMs: number;
   size: number;
   etag: string;
-  rawBytes: Uint8Array;
-  gzipBytes: Uint8Array | null;
+  rawBytes: Uint8Array<ArrayBuffer>;
+  gzipBytes: Uint8Array<ArrayBuffer> | null;
 }
 
 const wasmAssetCache = new Map<string, CachedWasmAsset>();
@@ -440,32 +424,40 @@ function loadLandmarksSceneIR(): any {
   return structuredClone(cachedLandmarksScene);
 }
 
-async function loadRnExternalScene(): Promise<{ sceneTree: any; layoutTree: any }> {
-  if (cachedRnExternalResult) {
+async function loadRnExternalScene(
+  devicePreset: DevicePreset
+): Promise<{ sceneTree: any; layoutTree: any }> {
+  const cached = rnExternalResultCache.get(devicePreset.id);
+  if (cached) {
     return {
-      sceneTree: structuredClone(cachedRnExternalResult.sceneTree),
-      layoutTree: structuredClone(cachedRnExternalResult.layoutTree),
+      sceneTree: structuredClone(cached.sceneTree),
+      layoutTree: structuredClone(cached.layoutTree),
     };
   }
   const entryPath = path.join(REPO_ROOT, 'external-apps/expo-examples/blank/App.js');
   const result = await runReactNativeApp({
     entryPath,
-    width: 393,
-    height: 852,
+    width: devicePreset.width,
+    height: devicePreset.height,
     scale: 1,
+    device: devicePreset,
+    safeArea: devicePreset.safeArea,
     includeStatusBar: true,
   });
-  cachedRnExternalResult = {
+  rnExternalResultCache.set(devicePreset.id, {
     sceneTree: result.sceneTree,
     layoutTree: result.layoutTree,
-  };
+  });
   return {
     sceneTree: structuredClone(result.sceneTree),
     layoutTree: structuredClone(result.layoutTree),
   };
 }
 
-async function createTargetApp(target: TargetPlatform): Promise<TargetAppAdapter> {
+async function createTargetApp(
+  target: TargetPlatform,
+  devicePreset: DevicePreset
+): Promise<TargetAppAdapter> {
   if (target === 'demo') {
     const demo = createCounterApp();
     return {
@@ -487,7 +479,7 @@ async function createTargetApp(target: TargetPlatform): Promise<TargetAppAdapter
   }
 
   if (target === 'swift') {
-    const swiftScene = loadSwiftSceneIR();
+    const swiftScene = loadSwiftSceneIR(devicePreset);
     return {
       target: 'swift',
       appName: 'swift-openpeach',
@@ -507,7 +499,7 @@ async function createTargetApp(target: TargetPlatform): Promise<TargetAppAdapter
   }
 
   if (target === 'rn-external') {
-    const rnExternal = await loadRnExternalScene();
+    const rnExternal = await loadRnExternalScene(devicePreset);
     return {
       target: 'rn-external',
       appName: 'expo-blank-rn',
@@ -517,7 +509,7 @@ async function createTargetApp(target: TargetPlatform): Promise<TargetAppAdapter
     };
   }
 
-  const kotlinScene = loadKotlinSceneIR();
+  const kotlinScene = loadKotlinSceneIR(devicePreset);
   return {
     target: 'kotlin',
     appName: 'kotlin-compose',
@@ -530,7 +522,9 @@ async function createTargetSession(
   target: TargetPlatform,
   devicePreset: DevicePreset = resolveDevicePreset('iphone-17-pro')
 ): Promise<TargetSession> {
-  const app = await createTargetApp(target);
+  const app = await createTargetApp(target, devicePreset);
+  // Installed after app creation: the RN/Landmarks runners uninstall the measurer when they finish.
+  await installSkiaTextMeasurer();
   const loop = new FrameLoop({ renderRoot: app.render, profile: devicePreset.id });
   if (app.precomputedLayout && devicePreset.id === 'iphone-17-pro') {
     loop.scene = structuredClone(app.precomputedLayout);
@@ -556,6 +550,7 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   process.exit(0);
 } else if (cmd === 'test') {
   const devicePreset = parseDeviceArg(args);
+  await installSkiaTextMeasurer();
   runTest(devicePreset);
 } else if (cmd === 'inspect') {
   const target = parseTargetArg(args);
@@ -564,6 +559,7 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
 } else if (cmd === 'record') {
   const outPath = parseFlagValue(args, '--out') ?? '/tmp/session.oprec';
   const devicePreset = parseDeviceArg(args);
+  await installSkiaTextMeasurer();
   runRecord(outPath, devicePreset);
 } else if (cmd === 'replay') {
   const filePath = args[0];
@@ -571,6 +567,7 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
     console.error('Usage: openpeach replay <file.oprec>');
     process.exit(1);
   }
+  await installSkiaTextMeasurer();
   runReplay(filePath);
 } else if (cmd === 'run') {
   const { dirArg, port, hmr, devicePreset } = parseRunArgs(args);
@@ -594,7 +591,7 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const outWasm =
     parseFlagValue(args, '--out') ?? path.join(WEB_PUBLIC_DIR, 'openpeach_landmarks.wasm');
   const forceRebuild = args.includes('--force');
-  runBuildSwiftWasm(projectDir, outWasm, forceRebuild);
+  await runBuildSwiftWasm(projectDir, outWasm, forceRebuild);
 } else {
   console.error(`Unknown command "${cmd}".\n\n${CLI_USAGE}`);
   process.exit(1);
@@ -758,7 +755,7 @@ async function runProject(
   if (swiftScan) {
     let swiftBuild: SwiftWasmBuildResult;
     try {
-      swiftBuild = buildSwiftWasmProject(resolvedDir, {
+      swiftBuild = await buildSwiftWasmProjectAsync(resolvedDir, {
         workspaceRoot: REPO_ROOT,
       });
     } catch (err) {
@@ -794,9 +791,9 @@ async function runProject(
   process.exit(1);
 }
 
-function runBuildSwiftWasm(projectDir: string, outWasmPath: string, forceRebuild = false) {
+async function runBuildSwiftWasm(projectDir: string, outWasmPath: string, forceRebuild = false) {
   try {
-    const result = buildSwiftWasmProject(projectDir, {
+    const result = await buildSwiftWasmProjectAsync(projectDir, {
       workspaceRoot: REPO_ROOT,
       outWasmPath,
       forceRebuild,
@@ -996,7 +993,6 @@ async function runServe(
   let recorder = session.recorder;
   let hmrWatcher: HmrWatcher | null = null;
 
-  const rnAssetRouteMap = new Map<string, { absolutePath: string; mimeType: string }>();
   const swiftImageMap = new Map<string, string>();
   const swiftJsonMap = new Map<string, string>();
   let activeSwiftWasmPath: string | null = null;
@@ -1022,20 +1018,17 @@ async function runServe(
     }
   }
 
-  if (runContext?.kind === 'rn') {
-    for (const asset of runContext.rnProject.assets) {
-      rnAssetRouteMap.set(asset.httpRoute, {
-        absolutePath: asset.absolutePath,
-        mimeType: asset.mimeType,
-      });
-    }
-    hmrWatcher = new HmrWatcher({
-      projectDir: runContext.projectDir,
-      width: activeDevice.width,
-      height: activeDevice.height,
+  function createRnHmrWatcher(context: Extract<RunProjectContext, { kind: 'rn' }>): HmrWatcher {
+    return new HmrWatcher({
+      projectDir: context.projectDir,
+      device: activeDevice,
       platform: activeDevice.os === 'android' ? 'android' : 'ios',
-      watch: runContext.hmr,
+      watch: context.hmr,
     });
+  }
+
+  if (runContext?.kind === 'rn') {
+    hmrWatcher = createRnHmrWatcher(runContext);
     await hmrWatcher.start();
   } else if (runContext?.kind === 'swiftui') {
     refreshSwiftAssetMaps(runContext.swiftScan, runContext.swiftBuild);
@@ -1077,6 +1070,7 @@ async function runServe(
 
   function makePacket(forceKeyframe = false): SceneDiffPacket {
     const packet = encodeSceneDiff(forceKeyframe ? null : prevBroadcastScene, loop.scene, {
+      pathScheme: 'positional',
       seq: ++streamSeq,
       frameNumber: loop.frameNumber,
       displayTimestampMs: loop.displayTimestampMs,
@@ -1101,8 +1095,23 @@ async function runServe(
 
   async function switchDevice(nextDeviceId: DevicePresetId | string) {
     activeDevice = resolveDevicePreset(nextDeviceId);
+    // A cached rn-external scene skips runReactNativeApp, so point the expo bridges at the device here.
+    applyDeviceToExpoBridges(activeDevice);
     loop.setDeviceProfile(activeDevice.id);
     prevBroadcastScene = null;
+    if (activeTarget === 'rn-external') {
+      // The rn-external scene bakes in the device viewport and SafeAreaView insets, so rebuild it.
+      await switchTarget(activeTarget);
+    }
+    if (runContext?.kind === 'rn' && hmrWatcher) {
+      // The RN root's viewport and SafeAreaView insets are fixed per watcher, so remount for the new device.
+      await hmrWatcher.stop();
+      hmrWatcher = createRnHmrWatcher(runContext);
+      await hmrWatcher.start();
+      hmrWatcher.onMessage((msg) => {
+        server.publish(SCENE_TOPIC, JSON.stringify(msg));
+      });
+    }
   }
 
   async function resetSession(targetOverride?: TargetPlatform) {
@@ -1110,7 +1119,8 @@ async function runServe(
   }
 
   async function goLiveAtTarget(target: { frameNumber?: number; timestampMs?: number }) {
-    const freshApp = await createTargetApp(activeTarget);
+    const freshApp = await createTargetApp(activeTarget, activeDevice);
+    await installSkiaTextMeasurer();
     const resumer = new GoLiveResumer(recorder.toRecording());
     const live = resumer.goLiveAt({
       frameNumber: target.frameNumber,
@@ -1273,7 +1283,7 @@ async function runServe(
         }
         try {
           await switchDevice(body.device ?? '');
-          const packet = makePacket(true);
+          const packet = hmrWatcher ? hmrWatcher.getInitialKeyframePacket() : makePacket(true);
           srv.publish(SCENE_TOPIC, JSON.stringify(packet));
           return Response.json({
             device: activeDevice,
@@ -1405,11 +1415,11 @@ async function runServe(
 
       if (pathname.startsWith('/assets/project/') && req.method === 'GET') {
         if (runContext?.kind === 'rn') {
-          const mapped = rnAssetRouteMap.get(pathname);
-          if (mapped && fs.existsSync(mapped.absolutePath)) {
-            return new Response(Bun.file(mapped.absolutePath), {
+          const served = serveProjectAsset(runContext.rnProject, pathname);
+          if (served) {
+            return new Response(served.bytes, {
               headers: {
-                'Content-Type': mapped.mimeType,
+                'Content-Type': served.mimeType,
                 'Cache-Control': 'no-cache',
               },
             });
@@ -1425,7 +1435,14 @@ async function runServe(
           const rootPrefix = runContext.projectDir.endsWith(path.sep)
             ? runContext.projectDir
             : `${runContext.projectDir}${path.sep}`;
-          if (absAsset.startsWith(rootPrefix) && fs.existsSync(absAsset) && fs.statSync(absAsset).isFile()) {
+          if (
+            absAsset.startsWith(rootPrefix) &&
+            fs.existsSync(absAsset) &&
+            fs.statSync(absAsset).isFile() &&
+            fs.realpathSync(absAsset).startsWith(
+              fs.realpathSync(runContext.projectDir).replace(/[\\/]*$/, path.sep)
+            )
+          ) {
             return new Response(Bun.file(absAsset), {
               headers: {
                 'Content-Type': getMimeTypeForAsset(absAsset),
@@ -1657,6 +1674,7 @@ async function runServe(
         const keyframe = hmrWatcher
           ? hmrWatcher.getInitialKeyframePacket()
           : encodeSceneDiff(null, loop.scene, {
+              pathScheme: 'positional',
               seq: streamSeq,
               frameNumber: loop.frameNumber,
               displayTimestampMs: loop.displayTimestampMs,
@@ -1702,7 +1720,8 @@ async function runServe(
             );
             return;
           }
-          loop.enqueueInput({ ...msg.event, clientId });
+          const event: InputEvent = { ...msg.event, clientId };
+          loop.enqueueInput(event);
           loop.step();
           const packet = makePacket(false);
           server.publish(SCENE_TOPIC, JSON.stringify(packet));
@@ -1817,6 +1836,36 @@ async function runServe(
   }
 
   if (runContext?.kind === 'swiftui' && runContext.hmr) {
+    const swiftRebuilds = createRebuildScheduler({
+      build: () => buildSwiftWasmProjectAsync(runContext.projectDir, { workspaceRoot: REPO_ROOT }),
+      onBuilt(rebuilt, changedFile) {
+        refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
+        swiftReloadVersion += 1;
+        server.publish(
+          SCENE_TOPIC,
+          JSON.stringify({
+            type: 'swiftwasm_reload',
+            version: swiftReloadVersion,
+            wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
+            changedFile,
+          })
+        );
+      },
+      onError(err, changedFile) {
+        server.publish(
+          SCENE_TOPIC,
+          JSON.stringify({
+            type: 'hmr_error',
+            version: ++swiftReloadVersion,
+            changedFile,
+            phase: 'bundle',
+            error: err instanceof Error ? err.message : String(err),
+            rebuildMs: 0,
+            timestampMs: Date.now(),
+          })
+        );
+      },
+    });
     const ignoredSwiftSegments = new Set(['.git', '.build', '.swiftpm', 'DerivedData', 'build']);
     swiftWatcher = fs.watch(runContext.projectDir, { recursive: true }, (_evt, rawFilename) => {
       if (!rawFilename) return;
@@ -1827,35 +1876,7 @@ async function runServe(
       if (swiftDebounceTimer) clearTimeout(swiftDebounceTimer);
       swiftDebounceTimer = setTimeout(() => {
         swiftDebounceTimer = null;
-        try {
-          const rebuilt = buildSwiftWasmProject(runContext.projectDir, {
-            workspaceRoot: REPO_ROOT,
-          });
-          refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
-          swiftReloadVersion += 1;
-          server.publish(
-            SCENE_TOPIC,
-            JSON.stringify({
-              type: 'swiftwasm_reload',
-              version: swiftReloadVersion,
-              wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
-              changedFile: rel,
-            })
-          );
-        } catch (err) {
-          server.publish(
-            SCENE_TOPIC,
-            JSON.stringify({
-              type: 'hmr_error',
-              version: ++swiftReloadVersion,
-              changedFile: rel,
-              phase: 'bundle',
-              error: err instanceof Error ? err.message : String(err),
-              rebuildMs: 0,
-              timestampMs: Date.now(),
-            })
-          );
-        }
+        void swiftRebuilds.request(rel);
       }, 250);
     });
   }
