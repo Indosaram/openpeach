@@ -219,12 +219,12 @@ export interface FabricBridgeStats {
   handleStats: ReturnType<WasmJsiHostBridge['getHandleStats']>;
 }
 
-export interface FabricWasmExports extends WasmJsiExports {
+export type FabricWasmExports = WasmJsiExports & {
   _initialize?: () => void;
   openpeach_scene_commit?: (...args: number[]) => number;
   openpeach_scene_commit_ptr?: () => number;
   openpeach_scene_commit_len?: () => number;
-}
+};
 
 export interface LoadedFabricWasmModule {
   readonly instance: WebAssembly.Instance;
