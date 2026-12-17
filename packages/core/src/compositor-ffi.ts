@@ -39,6 +39,50 @@ export const OP_COMP_FLAG = {
 
 export const OP_COMP_DEFAULT_CACHE_BUDGET_BYTES = 134_217_728; // 128 MB
 export const OP_COMP_STATS_BYTE_LENGTH = 136;
+export const OP_COMP_PRESENTATION_BYTE_LENGTH = 192;
+
+export const OP_COMP_SV_MAGIC = 0x5653504f; // 'OPSV'
+export const OP_COMP_SV_VERSION = 1;
+export const OP_COMP_SV_HEADER_BYTES = 32;
+
+export const OP_COMP_SV_OP = {
+  IDENTITY: 0,
+  AFFINE: 1,
+  INTERPOLATE: 2,
+} as const;
+
+export const OP_COMP_EXTRAPOLATE = {
+  EXTEND: 0,
+  CLAMP: 1,
+  IDENTITY: 2,
+} as const;
+
+export interface NativeLayerPresentation {
+  layerId: number;
+  activeAnimCount: number;
+  opacity: number;
+  posX: number;
+  posY: number;
+  boundsX: number;
+  boundsY: number;
+  boundsW: number;
+  boundsH: number;
+  transform: number[];
+}
+
+export interface NativeSharedValueBindOptions {
+  layerId: number;
+  fieldId: number;
+  component?: number;
+  slotIndex: number;
+  opKind?: number;
+  scale?: number;
+  bias?: number;
+  inputRange?: readonly number[];
+  outputRange?: readonly number[];
+  extrapolateLeft?: number;
+  extrapolateRight?: number;
+}
 
 export type NativeCompositorBackendName = 'metal' | 'vulkan' | 'egl' | 'cpu' | 'unknown';
 
@@ -166,6 +210,37 @@ interface NativeCompositorSymbols {
     count: number
   ) => number;
   op_comp_set_cache_budget: (handle: FfiPtr, budgetBytes: number | bigint) => number;
+  op_comp_attach_shared_values: (handle: FfiPtr, sabPtr: FfiPtr, sabByteLen: number) => number;
+  op_comp_detach_shared_values: (handle: FfiPtr) => number;
+  op_comp_bind_shared_value: (
+    handle: FfiPtr,
+    layerId: number,
+    fieldId: number,
+    component: number,
+    slotIndex: number,
+    opKind: number,
+    scale: number,
+    bias: number,
+    inputRangePtr: FfiPtr | null,
+    outputRangePtr: FfiPtr | null,
+    rangeCount: number,
+    extrapolateLeft: number,
+    extrapolateRight: number
+  ) => number;
+  op_comp_unbind_layer_shared_values: (handle: FfiPtr, layerId: number) => number;
+  op_comp_get_presentation_layer: (
+    handle: FfiPtr,
+    layerId: number,
+    frameTimeSec: number,
+    outPresPtr: FfiPtr
+  ) => number;
+  op_comp_cancel_animation: (
+    handle: FfiPtr,
+    layerId: number,
+    keyPtr: FfiPtr | null,
+    frameTimeSec: number,
+    outPresPtr: FfiPtr | null
+  ) => number;
 }
 
 let bunFfiModule: BunFfiModule | null = null;
@@ -342,6 +417,44 @@ function ensureNativeCompositorLoaded(): NativeCompositorSymbols | null {
         args: [FFIType.ptr, FFIType.u64],
         returns: FFIType.i32,
       },
+      op_comp_attach_shared_values: {
+        args: [FFIType.ptr, FFIType.ptr, FFIType.u64],
+        returns: FFIType.i32,
+      },
+      op_comp_detach_shared_values: {
+        args: [FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      op_comp_bind_shared_value: {
+        args: [
+          FFIType.ptr,
+          FFIType.u32,
+          FFIType.u32,
+          FFIType.u32,
+          FFIType.u32,
+          FFIType.u32,
+          FFIType.f64,
+          FFIType.f64,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.u32,
+          FFIType.u32,
+          FFIType.u32,
+        ],
+        returns: FFIType.i32,
+      },
+      op_comp_unbind_layer_shared_values: {
+        args: [FFIType.ptr, FFIType.u32],
+        returns: FFIType.i32,
+      },
+      op_comp_get_presentation_layer: {
+        args: [FFIType.ptr, FFIType.u32, FFIType.f64, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      op_comp_cancel_animation: {
+        args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.f64, FFIType.ptr],
+        returns: FFIType.i32,
+      },
     });
     nativeSymbols = lib.symbols as unknown as NativeCompositorSymbols;
     loadedLibPath = libPath;
@@ -443,6 +556,12 @@ export class NativeCompositorSession {
   // Pre-allocated out-pointer scratch for op_comp_encode_png
   private readonly outPngPtrBuf = new BigUint64Array(1);
   private readonly outPngLenBuf = new BigUint64Array(1);
+  // Pre-allocated 192-byte buffer for op_comp_presentation_t
+  private readonly presBuf = new ArrayBuffer(OP_COMP_PRESENTATION_BYTE_LENGTH);
+  private readonly presU32 = new Uint32Array(this.presBuf);
+  private readonly presF64 = new Float64Array(this.presBuf);
+  // Keep strong reference to attached SharedArrayBuffer view while bound
+  private attachedSabView: Uint8Array | null = null;
 
   constructor(options: NativeCompositorCreateOptions) {
     const syms = ensureNativeCompositorLoaded();
@@ -750,10 +869,133 @@ export class NativeCompositorSession {
     }
   }
 
+  private readPresentationScratch(): NativeLayerPresentation {
+    const u32 = this.presU32;
+    const f64 = this.presF64;
+    const transform = new Array<number>(16);
+    for (let i = 0; i < 16; i++) {
+      transform[i] = f64[8 + i] ?? 0;
+    }
+    return {
+      layerId: u32[0] ?? 0,
+      activeAnimCount: u32[1] ?? 0,
+      opacity: f64[1] ?? 1,
+      posX: f64[2] ?? 0,
+      posY: f64[3] ?? 0,
+      boundsX: f64[4] ?? 0,
+      boundsY: f64[5] ?? 0,
+      boundsW: f64[6] ?? 0,
+      boundsH: f64[7] ?? 0,
+      transform,
+    };
+  }
+
+  /**
+   * Attaches a lock-free OPSV SharedArrayBuffer so `tickAndRender` polls
+   * worker-updated shared values directly from shared memory at 120Hz.
+   */
+  attachSharedValues(sabOrView: SharedArrayBuffer | Uint8Array): void {
+    const h = this.requireHandle();
+    const view = sabOrView instanceof Uint8Array ? sabOrView : new Uint8Array(sabOrView);
+    const rc = this.syms.op_comp_attach_shared_values(h, this.ffi.ptr(view), view.byteLength);
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_comp_attach_shared_values failed with ${statusName(rc)}`);
+    }
+    this.attachedSabView = view;
+  }
+
+  detachSharedValues(): void {
+    const h = this.requireHandle();
+    this.syms.op_comp_detach_shared_values(h);
+    this.attachedSabView = null;
+  }
+
+  bindSharedValue(options: NativeSharedValueBindOptions): void {
+    const h = this.requireHandle();
+    const opKind = options.opKind ?? OP_COMP_SV_OP.IDENTITY;
+    const inArr =
+      options.inputRange && options.inputRange.length > 0
+        ? new Float64Array(options.inputRange)
+        : null;
+    const outArr =
+      options.outputRange && options.outputRange.length > 0
+        ? new Float64Array(options.outputRange)
+        : null;
+    const rangeCount = inArr && outArr ? Math.min(inArr.length, outArr.length) : 0;
+    const rc = this.syms.op_comp_bind_shared_value(
+      h,
+      options.layerId >>> 0,
+      options.fieldId >>> 0,
+      (options.component ?? 255) >>> 0,
+      options.slotIndex >>> 0,
+      opKind >>> 0,
+      options.scale ?? 1.0,
+      options.bias ?? 0.0,
+      inArr ? this.ffi.ptr(inArr) : null,
+      outArr ? this.ffi.ptr(outArr) : null,
+      rangeCount >>> 0,
+      (options.extrapolateLeft ?? OP_COMP_EXTRAPOLATE.EXTEND) >>> 0,
+      (options.extrapolateRight ?? OP_COMP_EXTRAPOLATE.EXTEND) >>> 0
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(
+        `op_comp_bind_shared_value(layer=${options.layerId}, slot=${options.slotIndex}) failed with ${statusName(rc)}`
+      );
+    }
+  }
+
+  unbindLayerSharedValues(layerId: number): void {
+    const h = this.requireHandle();
+    const rc = this.syms.op_comp_unbind_layer_shared_values(h, layerId >>> 0);
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_comp_unbind_layer_shared_values(${layerId}) failed with ${statusName(rc)}`);
+    }
+  }
+
+  getPresentationLayer(layerId: number, frameTimeSec: number): NativeLayerPresentation {
+    const h = this.requireHandle();
+    const rc = this.syms.op_comp_get_presentation_layer(
+      h,
+      layerId >>> 0,
+      frameTimeSec,
+      this.ffi.ptr(this.presU32)
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(
+        `op_comp_get_presentation_layer(layer=${layerId}) failed with ${statusName(rc)}`
+      );
+    }
+    return this.readPresentationScratch();
+  }
+
+  cancelAnimation(
+    layerId: number,
+    key: string | null,
+    frameTimeSec: number
+  ): NativeLayerPresentation {
+    const h = this.requireHandle();
+    const keyBytes =
+      key && key.length > 0 ? new TextEncoder().encode(`${key}\0`) : null;
+    const rc = this.syms.op_comp_cancel_animation(
+      h,
+      layerId >>> 0,
+      keyBytes ? this.ffi.ptr(keyBytes) : null,
+      frameTimeSec,
+      this.ffi.ptr(this.presU32)
+    );
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(
+        `op_comp_cancel_animation(layer=${layerId}, key=${key ?? ''}) failed with ${statusName(rc)}`
+      );
+    }
+    return this.readPresentationScratch();
+  }
+
   destroy(): void {
     if (this.handle !== null) {
       this.syms.op_comp_destroy(this.handle);
       this.handle = null;
+      this.attachedSabView = null;
     }
   }
 }
