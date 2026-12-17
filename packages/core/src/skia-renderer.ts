@@ -44,6 +44,7 @@ import {
 import { resolveCanvasKitPaths } from './package-paths.ts';
 import { resolveSfSymbolPath } from './sf-symbols.ts';
 import { rasterizeTextWithCoreText, type CoreTextSpan } from './ffi.ts';
+import { iosSystemTextBoxHeight } from './ios-system-font.ts';
 import {
   composeNodeTransform,
   getVisualRectWithAncestors,
@@ -472,6 +473,9 @@ function buildSkiaParagraph(
 const SKIA_TEXT_MEASURE_CACHE = new Map<string, SkiaTextMetrics>();
 const SKIA_TEXT_MEASURE_CACHE_MAX = 2048;
 
+/** RN iOS ceils measured text to the screen's pixel grid (RCTCeilPixelValue). */
+const TEXT_PIXEL_SCALE = resolveDevicePreset().scale;
+
 function measureTextSyncWithSkia(
   ck: CanvasKit,
   provider: TypefaceFontProvider,
@@ -538,18 +542,15 @@ function measureTextSyncWithSkia(
           ? longestLine
           : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
-    // CoreText UIFont.systemFont(ofSize:).lineHeight is ~1.19336x snapped to 1/3pt (3x pixel grid),
-    // whereas Skia Paragraph.getHeight() rounds each line to integer pt (causing 0.33pt/block drift).
-    const lineCount = Math.max(1, lines.length);
-    const coreTextMinHeight =
-      style.lineHeight == null && fontSize > 0 && (lineCount > 1 || fontSize >= 34)
-        ? Math.ceil(lineCount * fontSize * 1.19336 * 3) / 3
-        : 0;
-    const effectiveHeight = Math.max(measuredHeight > 0 ? measuredHeight : fallbackLineHeight, coreTextMinHeight);
+    // Without an explicit lineHeight the line box is UIFont.lineHeight, not Skia's whole-point line.
+    const height =
+      style.lineHeight == null && fontSize > 0
+        ? Math.round(iosSystemTextBoxHeight(Math.max(1, lines.length), fontSize, TEXT_PIXEL_SCALE) * 100) / 100
+        : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
 
     const result: SkiaTextMetrics = {
       width: Math.min(layoutWidth, Math.ceil(measuredWidth + 0.5)),
-      height: Math.ceil(effectiveHeight * 100) / 100,
+      height,
       lines: lines.length > 0 ? lines : [content],
       lineMetrics,
     };
@@ -2226,6 +2227,28 @@ function drawFocusRing(
   }
 }
 
+type BorderSide = 'Top' | 'Right' | 'Bottom' | 'Left';
+const BORDER_SIDES: readonly BorderSide[] = ['Top', 'Right', 'Bottom', 'Left'];
+
+/**
+ * Per-side border width/color resolved the way React Native does: `border<Side>Width` and
+ * `border<Side>Color` override the shorthand `borderWidth` / `borderColor`.
+ */
+function resolveBorderSides(
+  style: NodeStyle
+): Record<BorderSide, { width: number; color: string | undefined }> {
+  const sides = {} as Record<BorderSide, { width: number; color: string | undefined }>;
+  for (const side of BORDER_SIDES) {
+    const sideWidth = style[`border${side}Width`];
+    const sideColor = style[`border${side}Color`];
+    sides[side] = {
+      width: typeof sideWidth === 'number' ? sideWidth : (style.borderWidth ?? 0),
+      color: typeof sideColor === 'string' ? sideColor : style.borderColor,
+    };
+  }
+  return sides;
+}
+
 function drawBorder(
   ck: CanvasKit,
   canvas: Canvas,
@@ -2234,6 +2257,14 @@ function drawBorder(
   radius: number,
   style: NodeStyle
 ): void {
+  const sides = resolveBorderSides(style);
+  const uniform = BORDER_SIDES.every(
+    (s) => sides[s].width === sides.Top.width && sides[s].color === sides.Top.color
+  );
+  if (!uniform) {
+    drawPerSideBorder(ck, canvas, w, h, radius, style, sides);
+    return;
+  }
   if (!style.borderWidth || style.borderWidth <= 0 || !style.borderColor) return;
   const paint = new ck.Paint();
   try {
@@ -2254,6 +2285,73 @@ function drawBorder(
       style.cornerCurve
     );
   } finally {
+    paint.delete();
+  }
+}
+
+/**
+ * Non-uniform borders (e.g. React Navigation's `borderTopWidth: StyleSheet.hairlineWidth` tab
+ * bar edge). Like React Native's RCTBorderDrawing, each side fills the band between the outer
+ * edge and the inset inner edge, split from its neighbours along the corner diagonals.
+ */
+function drawPerSideBorder(
+  ck: CanvasKit,
+  canvas: Canvas,
+  w: number,
+  h: number,
+  radius: number,
+  style: NodeStyle,
+  sides: Record<BorderSide, { width: number; color: string | undefined }>
+): void {
+  const t = Math.max(0, sides.Top.width);
+  const r = Math.max(0, sides.Right.width);
+  const b = Math.max(0, sides.Bottom.width);
+  const l = Math.max(0, sides.Left.width);
+  const wedges: Record<BorderSide, number[]> = {
+    Top: [0, 0, w, 0, w - r, t, l, t],
+    Right: [w, 0, w, h, w - r, h - b, w - r, t],
+    Bottom: [w, h, 0, h, l, h - b, w - r, h - b],
+    Left: [0, h, 0, 0, l, t, l, h - b],
+  };
+  const innerW = Math.max(0, w - l - r);
+  const innerH = Math.max(0, h - t - b);
+  const innerRadius = Math.max(0, radius - Math.max(t, r, b, l));
+  const paint = new ck.Paint();
+  canvas.save();
+  try {
+    paint.setAntiAlias(true);
+    paint.setStyle(ck.PaintStyle.Fill);
+    clipRoundedOrRect(ck, canvas, 0, 0, w, h, radius, style.cornerCurve);
+    if (innerW > 0 && innerH > 0) {
+      const innerRect = ck.LTRBRect(l, t, l + innerW, t + innerH);
+      const clampedInner = Math.min(innerRadius, innerW / 2, innerH / 2);
+      canvas.clipRRect(ck.RRectXY(innerRect, clampedInner, clampedInner), ck.ClipOp.Difference, true);
+    }
+    for (const side of BORDER_SIDES) {
+      const { width, color } = sides[side];
+      if (width <= 0 || !color) continue;
+      const [x0, y0, x1, y1, x2, y2, x3, y3] = wedges[side] as [
+        number, number, number, number, number, number, number, number,
+      ];
+      const pb = new ck.PathBuilder();
+      pb.moveTo(x0, y0);
+      pb.lineTo(x1, y1);
+      pb.lineTo(x2, y2);
+      pb.lineTo(x3, y3);
+      pb.close();
+      const wedge = pb.detachAndDelete();
+      canvas.save();
+      try {
+        canvas.clipPath(wedge, ck.ClipOp.Intersect, true);
+        paint.setColor(toSkiaColor(ck, color, [0, 0, 0, 0]));
+        canvas.drawRect(ck.LTRBRect(0, 0, w, h), paint);
+      } finally {
+        canvas.restore();
+        wedge.delete();
+      }
+    }
+  } finally {
+    canvas.restore();
     paint.delete();
   }
 }

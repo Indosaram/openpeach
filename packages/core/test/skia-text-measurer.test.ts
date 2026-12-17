@@ -8,6 +8,8 @@ import {
   setTextMeasurer,
 } from '../src/index.ts';
 import { getCanvasKit } from '../src/skia-renderer.ts';
+import { IOS_SYSTEM_FONT_VERTICAL_METRICS } from '../src/ios-system-font.ts';
+import { resolveDevicePreset } from '../src/device-presets.ts';
 
 const SAMPLES: Array<{ text: string; style: Record<string, unknown>; maxWidth: number }> = [
   { text: 'iiiiiiiiiiiiiiiiiiii', style: { fontSize: 17 }, maxWidth: Infinity },
@@ -68,5 +70,27 @@ describe('createSkiaTextMeasurer (CanvasKit-injected measurer for live layout)',
     const narrow = measureText('iiiiiiiiiiiiiiiiiiii', { fontSize: 17 });
     const wide = measureText('WWWWWWWWWWWWWWWWWWWW', { fontSize: 17 });
     expect(wide.width).toBeGreaterThan(narrow.width * 3);
+  });
+
+  test('text without lineHeight is as tall as its UIFont.lineHeight lines ceiled to the pixel grid (RCTCeilPixelValue)', async () => {
+    const { scale } = resolveDevicePreset('iphone-17-pro');
+    const { ascender, descender, unitsPerEm } = IOS_SYSTEM_FONT_VERTICAL_METRICS;
+    const ck = await getCanvasKit();
+    const measurer = createSkiaTextMeasurer(ck, getSkiaFontProvider(ck).fontProvider);
+    const cases = [
+      { text: 'DOLLAR', fontSize: 15, maxWidth: Infinity, lines: 1 },
+      { text: 'DOLLAR', fontSize: 17, maxWidth: Infinity, lines: 1 },
+      { text: 'Result', fontSize: 30, maxWidth: Infinity, lines: 1 },
+      { text: 'Hello world, this is a wrapped sentence', fontSize: 17, maxWidth: 150, lines: 2 },
+    ];
+    for (const { text, fontSize, maxWidth, lines } of cases) {
+      const pixelGrid = Math.ceil((lines * fontSize * (ascender + descender) * scale) / unitsPerEm) / scale;
+      // Stored on the layout's centipoint grid (computeLayout rounds rects to 0.01pt).
+      const expected = Math.round(pixelGrid * 100) / 100;
+      const painted = await measureTextWithSkia(text, { fontSize }, maxWidth);
+      expect(painted.lines.length).toBe(lines);
+      expect(painted.height).toBe(expected);
+      expect(measurer(text, { fontSize }, maxWidth)!.height).toBe(expected);
+    }
   });
 });

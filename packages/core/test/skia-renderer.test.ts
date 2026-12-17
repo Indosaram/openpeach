@@ -10,6 +10,7 @@ import {
   renderSceneWithSkia,
   type SceneNodeInput,
 } from '../src/index.ts';
+import { resolveDevicePreset } from '../src/device-presets.ts';
 
 function buildSampleScene(withGlass: boolean): SceneNodeInput {
   return {
@@ -282,6 +283,47 @@ describe('OpenPeach Real Skia / CanvasKit Rendering Engine (M1)', () => {
     expect(at(size / 2, size / 2)).toBe(255);
     // Just inside the ring the ring's shadow falls inward
     expect(at(size / 2, 10 + ringWidth + 2)).toBeLessThan(255);
+  });
+
+  test('side-specific borders paint only their own edge (React Navigation hairline tab bar top border)', async () => {
+    const { scale } = resolveDevicePreset('iphone-17-pro');
+    const hairline = 1 / scale; // StyleSheet.hairlineWidth: one device pixel
+    const w = 40;
+    const h = 20;
+    const scene = computeLayout(
+      {
+        type: 'View',
+        style: { width: w, height: h * 2, backgroundColor: '#FFFFFF' },
+        children: [
+          {
+            type: 'View',
+            testID: 'tab-bar',
+            style: { width: w, height: h, borderTopWidth: hairline, borderColor: 'rgb(216, 216, 216)' },
+          },
+          {
+            type: 'View',
+            testID: 'left-edge',
+            style: { width: w, height: h, borderLeftWidth: 2, borderLeftColor: '#FF0000' },
+          },
+        ],
+      },
+      { x: 0, y: 0, width: w, height: h * 2 }
+    );
+    const res = await renderSceneWithSkia(scene, { width: w, height: h * 2, scale, backgroundColor: '#FFFFFF' });
+    const pw = w * scale;
+    const px = (x: number, y: number) => Array.from(res.rgba.subarray((y * pw + x) * 4, (y * pw + x) * 4 + 3));
+    // Top hairline: exactly the first device row of the tab bar, across its full width
+    for (const x of [0, pw / 2, pw - 1]) expect(px(x, 0)).toEqual([216, 216, 216]);
+    expect(px(pw / 2, 1)).toEqual([255, 255, 255]);
+    // No other edge of the tab bar is painted
+    expect(px(0, h * scale - 1)).toEqual([255, 255, 255]);
+    expect(px(pw - 1, (h * scale) / 2)).toEqual([255, 255, 255]);
+    // borderLeftColor paints a 2pt band on the left edge only
+    const midY = h * scale + (h * scale) / 2;
+    expect(px(0, midY)).toEqual([255, 0, 0]);
+    expect(px(2 * scale - 1, midY)).toEqual([255, 0, 0]);
+    expect(px(2 * scale, midY)).toEqual([255, 255, 255]);
+    expect(px(pw - 1, midY)).toEqual([255, 255, 255]);
   });
 
   test('encodeRgbaToPng and decodePngToRgba round-trip accurately', async () => {

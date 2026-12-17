@@ -13,6 +13,8 @@
 
 import type { CanvasKit, EmbindEnumEntity, Paragraph, ParagraphBuilder, TypefaceFontProvider } from 'canvaskit-wasm';
 import type { NodeStyle, TextLineMetric, TextMeasurer, TextMetrics } from './scene.ts';
+import { resolveDevicePreset } from './device-presets.ts';
+import { iosSystemTextBoxHeight } from './ios-system-font.ts';
 
 const MEASURE_CACHE_MAX = 2048;
 
@@ -184,17 +186,15 @@ function measureWithParagraph(
           ? longestLine
           : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
-    // CoreText snaps system line height to ~1.19336x on the 1/3pt grid; Skia rounds per line.
-    const lineCount = Math.max(1, lines.length);
-    const coreTextMinHeight =
-      style.lineHeight == null && fontSize > 0 && (lineCount > 1 || fontSize >= 34)
-        ? Math.ceil(lineCount * fontSize * 1.19336 * 3) / 3
-        : 0;
-    const effectiveHeight = Math.max(measuredHeight > 0 ? measuredHeight : fallbackLineHeight, coreTextMinHeight);
+    // Without an explicit lineHeight the line box is UIFont.lineHeight, not Skia's whole-point line.
+    const height =
+      style.lineHeight == null && fontSize > 0
+        ? Math.round(iosSystemTextBoxHeight(Math.max(1, lines.length), fontSize, resolveDevicePreset().scale) * 100) / 100
+        : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
 
     return {
       width: Math.min(layoutWidth, Math.ceil(measuredWidth + 0.5)),
-      height: Math.ceil(effectiveHeight * 100) / 100,
+      height,
       lines: lines.length > 0 ? lines : [content],
       lineMetrics,
     };

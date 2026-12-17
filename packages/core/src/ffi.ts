@@ -6,6 +6,8 @@
  * fallback (`createPureTsEngine()`) so browser bundles never import `bun:ffi`.
  */
 
+import { IOS_SYSTEM_FONT_VERTICAL_METRICS } from './ios-system-font.ts';
+
 export interface SpringConfig {
   stiffness: number;
   damping: number;
@@ -546,18 +548,7 @@ export interface CoreTextRasterizedBitmap {
   rgba: Uint8Array;
 }
 
-/**
- * Vertical metrics (`hhea`, font units) of the iOS system font, read from the iOS 27.2 simulator
- * runtime's `System/Library/Fonts/Core/SFUI.ttf` (`SFUIRounded.ttf` and `SFUIMono.ttf` carry the
- * same values). They define `UIFont.ascender` / `descender` / `lineHeight` on iOS. The host's
- * macOS `SFNS.ttf` uses different metrics (1980 / -432), so the rasterizer cannot read them from
- * `NSFont`.
- */
-export const IOS_SYSTEM_FONT_VERTICAL_METRICS = Object.freeze({
-  unitsPerEm: 2048,
-  ascender: 1950,
-  descender: 494,
-});
+export { IOS_SYSTEM_FONT_VERTICAL_METRICS };
 
 const CORETEXT_OBJC_SOURCE = `
 #import <CoreText/CoreText.h>
