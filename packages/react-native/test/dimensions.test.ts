@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import React from 'react';
 import { DEFAULT_DEVICE_PRESET_ID, resolveDevicePreset } from '../../core/src/device-presets.ts';
 import {
@@ -14,10 +14,13 @@ import { createOpenPeachRoot, flushSync } from '../src/reconciler.ts';
 const defaultPreset = resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID);
 const initialTypeScale = getDynamicTypeScale();
 
-afterEach(() => {
+// Dimensions is process-global and other test files mount roots for other devices.
+function resetWindow() {
   setWindowDimensions(defaultPreset);
   setDynamicTypeScale(initialTypeScale);
-});
+}
+beforeEach(resetWindow);
+afterEach(resetWindow);
 
 function findText(node: any): string | null {
   if (!node || typeof node !== 'object') return null;

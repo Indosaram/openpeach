@@ -5,6 +5,7 @@
  */
 
 import { DEFAULT_SPRING, nativeStepSpring, type SpringConfig, type SpringState } from './ffi.ts';
+import { resolveDevicePreset } from './device-presets.ts';
 import {
   clampDynamicTypeScale,
   normalizeThemeEnvironment,
@@ -1277,7 +1278,7 @@ function layoutCached(
 
 export function computeLayout(
   node: SceneNodeInput,
-  available: Rect = { x: 0, y: 0, width: 393, height: 852 },
+  available: Rect = { x: 0, y: 0, width: resolveDevicePreset().width, height: resolveDevicePreset().height },
   options: ComputeLayoutOptions = {}
 ): LayoutNode {
   return layoutNode(node, available, options, new Map());

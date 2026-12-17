@@ -482,7 +482,7 @@ export async function runReactNativeApp(
   }
   const root = renderRoot(React.createElement(AppExport), {
     safeArea: options.safeArea ?? device.safeArea,
-    window: { width: logicalWidth, height: logicalHeight, scale },
+    window: { width: logicalWidth, height: logicalHeight, scale: device.scale },
   });
   let sceneTree = root.getSceneTree();
   for (let attempt = 0; attempt < 20 && (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string'); attempt++) {

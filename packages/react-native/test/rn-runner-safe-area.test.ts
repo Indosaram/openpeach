@@ -5,6 +5,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { DEVICE_PRESETS } from '../../core/src/device-presets.ts';
 import { findByTestId } from '../../core/src/scene.ts';
 import { runReactNativeApp } from '../src/rn-runner.ts';
+import { Dimensions } from '../src/index.ts';
 import { DeviceType, ExpoConstants, ExpoDevice, resetExtendedBridges } from '../src/bridges/expo-extended.ts';
 
 const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-rn-safe-area-'));
@@ -47,6 +48,23 @@ afterAll(() => {
 });
 
 describe('runReactNativeApp device safe area', () => {
+  test('Dimensions reports the device pixel ratio, not the 1x render scale', async () => {
+    const ipad = DEVICE_PRESETS['ipad-pro-11'];
+    const result = await runReactNativeApp({
+      entryPath,
+      device: 'ipad-pro-11',
+      width: ipad.width,
+      height: ipad.height,
+      scale: 1,
+      includeStatusBar: false,
+    });
+    try {
+      expect(Dimensions.get('window')).toMatchObject({ width: ipad.width, height: ipad.height, scale: ipad.scale });
+    } finally {
+      result.root.unmount();
+    }
+  });
+
   test('SafeAreaView uses the safeArea option (ipad-pro-11 preset insets)', async () => {
     const ipad = DEVICE_PRESETS['ipad-pro-11'];
     const result = await runReactNativeApp({

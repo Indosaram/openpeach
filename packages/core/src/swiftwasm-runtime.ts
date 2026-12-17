@@ -8,6 +8,7 @@
  */
 
 import type { SwiftUIScenePayload } from './swiftui-engine.ts';
+import { resolveDevicePreset } from './device-presets.ts';
 
 export const WASM_CACHE_DB_NAME = 'openpeach-wasm-cache';
 export const WASM_CACHE_STORE_NAME = 'wasm-modules';
@@ -1768,9 +1769,10 @@ export async function instantiateSwiftWasmLandmarks(
     },
     render(width?: number, height?: number, scale?: number) {
       if (typeof exp.op_app_render === 'function') {
-        const w = typeof width === 'number' && Number.isFinite(width) && width > 0 ? width : 393;
-        const h = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : 852;
-        const s = typeof scale === 'number' && Number.isFinite(scale) && scale > 0 ? scale : 3;
+        const preset = resolveDevicePreset();
+        const w = typeof width === 'number' && Number.isFinite(width) && width > 0 ? width : preset.width;
+        const h = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : preset.height;
+        const s = typeof scale === 'number' && Number.isFinite(scale) && scale > 0 ? scale : preset.scale;
         (exp.op_app_render as (w: number, h: number, s: number) => number)(w, h, s);
       } else {
         (exp.op_landmarks_render as () => number)();

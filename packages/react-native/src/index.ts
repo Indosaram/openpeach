@@ -806,8 +806,8 @@ export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
   const overscan = props.overscan ?? 128;
   const virtualized = props.virtualized !== false;
   const viewportSize = horizontal
-    ? (props.viewportWidth ?? (typeof resolvedStyle.width === 'number' ? resolvedStyle.width : 393))
-    : (props.viewportHeight ?? (typeof resolvedStyle.height === 'number' ? resolvedStyle.height : 852));
+    ? (props.viewportWidth ?? (typeof resolvedStyle.width === 'number' ? resolvedStyle.width : currentWindowSize().width))
+    : (props.viewportHeight ?? (typeof resolvedStyle.height === 'number' ? resolvedStyle.height : currentWindowSize().height));
 
   const header = resolveOptionalComponent(props.ListHeaderComponent);
   if (header) children.push(header);
