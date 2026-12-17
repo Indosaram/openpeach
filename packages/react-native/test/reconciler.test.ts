@@ -640,5 +640,23 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     expect(cTree.text).toBe('ready');
     cRoot.unmount();
   });
+
+  test('borderRadius keeps CALayer circular corners unless borderCurve is continuous (RCTView)', () => {
+    const tree = renderToSceneTree(
+      h(
+        'View',
+        { testID: 'root' },
+        h('View', { testID: 'default', style: { width: 80, height: 40, borderRadius: 12 } }),
+        h('View', { testID: 'continuous', style: { width: 80, height: 40, borderRadius: 12, borderCurve: 'continuous' } }),
+        h('View', { testID: 'square', style: { width: 80, height: 40, borderCurve: 'continuous' } })
+      )
+    );
+    if (!tree) throw new Error('empty tree');
+    const styleOf = (id: string) => (findByTestId(computeLayout(tree, { x: 0, y: 0, width: 200, height: 200 }), id)?.style ?? {}) as Record<string, unknown>;
+    expect(styleOf('default').cornerCurve).toBe('circular');
+    expect(styleOf('continuous').cornerCurve).toBe('continuous');
+    expect(styleOf('continuous').borderCurve).toBeUndefined();
+    expect(styleOf('square').cornerCurve).toBeUndefined();
+  });
 });
 

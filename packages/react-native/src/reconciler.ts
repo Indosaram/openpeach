@@ -380,7 +380,21 @@ function resolveStyleProp(style?: StyleProp<SceneStyle>): SceneStyle {
   }
   resolveYogaLtrEdgesAndFlex(resolved);
   resolveLayerShadow(resolved);
+  resolveBorderCurve(resolved);
   return resolved;
+}
+
+/**
+ * RCTView sets `layer.cornerCurve` from `borderCurve`: continuous only for 'continuous', otherwise
+ * CALayer's circular default, at every radius.
+ */
+function resolveBorderCurve(style: SceneStyle): void {
+  const record = style as Record<string, unknown>;
+  const borderCurve = record.borderCurve;
+  delete record.borderCurve;
+  if (typeof style.borderRadius === 'number' && style.borderRadius > 0) {
+    style.cornerCurve = borderCurve === 'continuous' ? 'continuous' : 'circular';
+  }
 }
 
 /**
