@@ -203,6 +203,30 @@ function clampSize(size: number, min: number | undefined, max: number | undefine
   return typeof min === 'number' ? Math.max(capped, min) : capped;
 }
 
+/** Parses React Native / Yoga `aspectRatio` (width / height) from a positive number or `"w/h"` string. */
+function parseAspectRatio(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.includes('/')) {
+      const parts = trimmed.split('/');
+      if (parts.length !== 2) return undefined;
+      const num = Number(parts[0]?.trim());
+      const den = Number(parts[1]?.trim());
+      if (Number.isFinite(num) && Number.isFinite(den) && num > 0 && den > 0) {
+        return num / den;
+      }
+      return undefined;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
 function shiftSubtree(node: LayoutNode, dx: number, dy: number): void {
   if (dx === 0 && dy === 0) return;
   node.modelRect = {
@@ -310,6 +334,8 @@ export function applyReactNativeFlexLayout(
   parentWraps = false
 ): LayoutNode {
   const style = node.style ?? {};
+  const rawStyle = style as Record<string, unknown>;
+  const aspectRatio = parseAspectRatio(rawStyle.aspectRatio);
   // Yoga lays children out inside border + padding.
   const border = style.borderWidth ?? 0;
   const padTop = (style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0) + border;
@@ -327,7 +353,7 @@ export function applyReactNativeFlexLayout(
     } else if (parentDirection === 'column') {
       // Yoga stretches an item's margin box across the line.
       const selfAlign = style.alignSelf && style.alignSelf !== 'auto' ? style.alignSelf : parentAlign ?? 'stretch';
-      if (style.width == null && selfAlign === 'stretch') {
+      if (style.width == null && selfAlign === 'stretch' && !(aspectRatio != null && style.height != null)) {
         const mx =
           (style.marginLeft ?? style.marginHorizontal ?? style.margin ?? 0) +
           (style.marginRight ?? style.marginHorizontal ?? style.margin ?? 0);
@@ -335,7 +361,8 @@ export function applyReactNativeFlexLayout(
       }
     } else {
       const selfAlign = style.alignSelf && style.alignSelf !== 'auto' ? style.alignSelf : parentAlign ?? 'stretch';
-      if (style.height == null && selfAlign === 'stretch') {
+      // In a wrapping row, cross-axis stretch is per flex line (applied once lines are broken).
+      if (style.height == null && !parentWraps && selfAlign === 'stretch' && !(aspectRatio != null && style.width != null)) {
         const my =
           (style.marginTop ?? style.marginVertical ?? style.margin ?? 0) +
           (style.marginBottom ?? style.marginVertical ?? style.margin ?? 0);
@@ -343,6 +370,25 @@ export function applyReactNativeFlexLayout(
       }
     }
     node.presentationRect = { ...node.modelRect };
+  }
+
+  // Apply Yoga aspectRatio (width / height) when one axis is auto.
+  if (aspectRatio != null) {
+    if (style.height != null && style.width == null) {
+      node.modelRect.width = Math.round(clampSize(node.modelRect.height * aspectRatio, style.minWidth, style.maxWidth) * 100) / 100;
+      node.presentationRect = { ...node.modelRect };
+    } else if (style.width != null && style.height == null) {
+      node.modelRect.height = Math.round(clampSize(node.modelRect.width / aspectRatio, style.minHeight, style.maxHeight) * 100) / 100;
+      node.presentationRect = { ...node.modelRect };
+    } else if (style.width == null && style.height == null) {
+      if (node.modelRect.width > 0) {
+        node.modelRect.height = Math.round(clampSize(node.modelRect.width / aspectRatio, style.minHeight, style.maxHeight) * 100) / 100;
+        node.presentationRect = { ...node.modelRect };
+      } else if (node.modelRect.height > 0) {
+        node.modelRect.width = Math.round(clampSize(node.modelRect.height * aspectRatio, style.minWidth, style.maxWidth) * 100) / 100;
+        node.presentationRect = { ...node.modelRect };
+      }
+    }
   }
 
   const innerX = node.modelRect.x + padLeft;
@@ -356,7 +402,9 @@ export function applyReactNativeFlexLayout(
   }
 
   const direction: 'column' | 'row' = style.flexDirection === 'row' ? 'row' : 'column';
-  const gap = style.gap ?? 0;
+  const rowGap = typeof rawStyle.rowGap === 'number' ? rawStyle.rowGap : (style.gap ?? 0);
+  const columnGap = typeof rawStyle.columnGap === 'number' ? rawStyle.columnGap : (style.gap ?? 0);
+  const gap = direction === 'column' ? rowGap : columnGap;
   const justify = style.justifyContent ?? 'flex-start';
   const align = style.alignItems ?? 'stretch';
 
@@ -508,6 +556,7 @@ export function applyReactNativeFlexLayout(
     const sizedByParent =
       !containerRect ||
       node.type === 'Text' ||
+      (aspectRatio != null && style.height == null) ||
       (((style.flex ?? 0) > 0 || (style.flexGrow ?? 0) > 0) && parentDirection !== 'row') ||
       (parentDirection === 'row' &&
         !parentWraps &&
@@ -587,13 +636,16 @@ export function applyReactNativeFlexLayout(
       const line = lines.at(-1);
       if (!line || (line.length > 0 && lineW + itemW > finalInnerW + 0.5)) {
         lines.push([child]);
-        lineW = itemW + gap;
+        lineW = itemW + columnGap;
       } else {
         line.push(child);
-        lineW += itemW + gap;
+        lineW += itemW + columnGap;
       }
     }
-    for (const line of lines) {
+
+    let cursorY = innerY;
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      const line = lines[lineIdx]!;
       const lineH = Math.max(...line.map((c) => marginsY(c) + c.modelRect.height));
       for (const c of line) {
         const cs = c.style ?? {};
@@ -604,33 +656,53 @@ export function applyReactNativeFlexLayout(
           c.presentationRect = { ...c.modelRect };
         }
       }
-    }
 
-    let cursorX = innerX;
-    let cursorY = innerY;
-    let rowMaxH = 0;
-    for (const child of flowChildren) {
-      const cs = child.style ?? {};
-      const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
-      const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
-      const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
-      const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
-      const itemW = ml + child.modelRect.width + mr;
-      const itemH = mt + child.modelRect.height + mb;
+      const lineContentW =
+        line.reduce((sum, c) => sum + marginsX(c) + c.modelRect.width, 0) +
+        columnGap * Math.max(0, line.length - 1);
+      const remainingW = finalInnerW - lineContentW;
+      const freeW = Math.max(0, remainingW);
 
-      if (cursorX > innerX && cursorX + itemW > innerX + finalInnerW + 0.5) {
-        cursorX = innerX;
-        cursorY += rowMaxH + gap;
-        rowMaxH = 0;
+      let cursorX = innerX;
+      let extraGap = 0;
+      if (justify === 'center') {
+        cursorX = innerX + remainingW / 2;
+      } else if (justify === 'flex-end') {
+        cursorX = innerX + remainingW;
+      } else if (justify === 'space-between' && line.length > 1) {
+        extraGap = freeW / (line.length - 1);
+      } else if (justify === 'space-around' && line.length > 0) {
+        extraGap = freeW / line.length;
+        cursorX = innerX + extraGap / 2;
+      } else if (justify === 'space-evenly' && line.length > 0) {
+        extraGap = freeW / (line.length + 1);
+        cursorX = innerX + extraGap;
       }
 
-      const dx = cursorX + ml - child.modelRect.x;
-      const dy = cursorY + mt - child.modelRect.y;
-      shiftSubtree(child, dx, dy);
-      cursorX += itemW + gap;
-      rowMaxH = Math.max(rowMaxH, itemH);
+      for (const child of line) {
+        const cs = child.style ?? {};
+        const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+        const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
+        const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
+        const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;
+        const childAlign = cs.alignSelf && cs.alignSelf !== 'auto' ? cs.alignSelf : align;
+        let targetY = cursorY + mt;
+        if (childAlign === 'center') {
+          targetY = cursorY + mt + (lineH - mt - mb - child.modelRect.height) / 2;
+        } else if (childAlign === 'flex-end') {
+          targetY = cursorY + lineH - mb - child.modelRect.height;
+        }
+
+        const dx = cursorX + ml - child.modelRect.x;
+        const dy = targetY - child.modelRect.y;
+        shiftSubtree(child, dx, dy);
+        cursorX += ml + child.modelRect.width + mr + columnGap + extraGap;
+      }
+
+      cursorY += lineH + (lineIdx < lines.length - 1 ? rowGap : 0);
     }
-    const wrappedH = Math.max(0, cursorY + rowMaxH - innerY) + padTop + padBottom;
+
+    const wrappedH = Math.max(0, cursorY - innerY) + padTop + padBottom;
     if (style.height == null && wrappedH > node.modelRect.height) {
       node.modelRect.height = Math.round(wrappedH * 100) / 100;
       node.presentationRect = { ...node.modelRect };

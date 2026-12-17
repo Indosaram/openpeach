@@ -1902,6 +1902,22 @@ if (typeof (globalThis as Record<string, unknown>).__turboModuleProxy === 'undef
   (globalThis as Record<string, unknown>).__turboModuleProxy = (name: string) =>
     NativeModules[name] ?? DEFAULT_BUILTIN_TURBO_MODULES[name] ?? getFallbackTurboModule(name);
 }
+// React Native iOS ships with Hermes as its default JS engine; libraries and templates inspect
+// `globalThis.HermesInternal.getRuntimeProperties()` to detect Hermes and display engine metadata.
+if (typeof (globalThis as Record<string, unknown>).HermesInternal === 'undefined') {
+  (globalThis as Record<string, unknown>).HermesInternal = {
+    getRuntimeProperties: () => ({
+      'Bytecode Version': 96,
+      Build: 'Release',
+      GC: 'hades',
+      'OSS Release Version': `for RN ${ReactNativeVersion.getVersionString()}`,
+      'Static Builtins': false,
+      'VM Experiments': 0,
+    }),
+    hasPromise: () => true,
+    useEngineQueue: () => true,
+  };
+}
 
 const IOS_SEMANTIC_PLATFORM_COLORS: Readonly<Record<string, string>> = {
   link: '#007AFF',
