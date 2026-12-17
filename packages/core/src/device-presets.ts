@@ -312,6 +312,43 @@ export const IOS_FLOATING_TAB_BAR_MEASUREMENTS: Partial<Record<DevicePresetId, I
 };
 
 /**
+ * `UISwitch` on iOS 27.2 (light appearance), from packages/react-native/native/uiswitch-probe.swift
+ * run in the simulator: it keeps its own size at the origin of the frame it is given (React Native's
+ * Switch gives it Yoga's 51 x 31), draws a capsule track and a liquid-glass thumb, and
+ * `tintColor` does not colour the off track. The rn-query-boilerplate capture confirms the on-state
+ * geometry (track 63 x 28 at the switch origin, thumb 37 x 24 inset 2) and colours.
+ */
+export interface IOSSwitchMeasurement {
+  source: string;
+  widthPt: number;
+  heightPt: number;
+  trackCornerRadiusPt: number;
+  thumbWidthPt: number;
+  thumbHeightPt: number;
+  thumbInsetPt: number;
+  /** Track under the tint layer (`tertiaryLabelColor`), visible when off. */
+  baseTrackColor: Rgb255;
+  baseTrackAlpha: number;
+  /** `onTintColor` default (systemGreen) and thumb default (`_controlForegroundColor`). */
+  defaultOnTintColor: Rgb255;
+  defaultThumbColor: Rgb255;
+}
+
+export const IOS_SWITCH_MEASUREMENT: IOSSwitchMeasurement = {
+  source: 'UISwitch probe (packages/react-native/native/uiswitch-probe.swift), iOS 27.2 simulator',
+  widthPt: 63,
+  heightPt: 28,
+  trackCornerRadiusPt: 14,
+  thumbWidthPt: 37,
+  thumbHeightPt: 24,
+  thumbInsetPt: 2,
+  baseTrackColor: [60, 60, 67],
+  baseTrackAlpha: 0.298,
+  defaultOnTintColor: [52, 199, 89],
+  defaultThumbColor: [255, 255, 255],
+};
+
+/**
  * Default-appearance `UINavigationBar` that react-native-screens' native stack shows on iOS 27.2,
  * from the in-process probe (packages/react-native/native/uikit-view-probe.m) of the real
  * expo-tab-router Release build (benchmarks/baselines/expo-tab-router/provenance.json).

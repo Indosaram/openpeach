@@ -286,6 +286,8 @@ export interface NodeStyle {
   right?: number;
   bottom?: number;
   flex?: number;
+  /** Yoga flexGrow (a zero flexBasis makes it `flex`; otherwise it grows from the content size). */
+  flexGrow?: number;
   flexDirection?: 'row' | 'column';
   flexWrap?: 'nowrap' | 'wrap' | 'wrap-reverse';
   alignItems?: 'flex-start' | 'center' | 'flex-end' | 'stretch';
@@ -312,6 +314,11 @@ export interface NodeStyle {
   marginBottom?: number;
   marginLeft?: number;
   marginRight?: number;
+  /** Yoga size bounds (max applies first, then min). */
+  minWidth?: number;
+  maxWidth?: number;
+  minHeight?: number;
+  maxHeight?: number;
   padding?: number;
   paddingVertical?: number;
   paddingHorizontal?: number;
@@ -442,6 +449,11 @@ export interface SceneNodeInput extends SceneNodeFields {
 export interface ComputeLayoutOptions {
   stretchCrossAxis?: boolean;
   theme?: Partial<ThemeEnvironment>;
+  /**
+   * Yoga's box model (React Native): `borderWidth` takes layout space inside the box, as padding
+   * does. Off for SwiftUI, whose strokes draw over the content without moving it.
+   */
+  borderBox?: boolean;
 }
 
 export interface LayoutNode extends SceneNodeFields {
@@ -1299,10 +1311,11 @@ function layoutNode(
         })
       : undefined;
   const style = applyThemeToStyle(node, node.style ?? {}, activeTheme);
-  const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
-  const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
-  const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
-  const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
+  const border = options.borderBox ? style.borderWidth ?? 0 : 0;
+  const padTop = (style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0) + border;
+  const padBottom = (style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0) + border;
+  const padLeft = (style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0) + border;
+  const padRight = (style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0) + border;
 
   const resolvedW = resolveDimension(style.width, available.width);
   const resolvedH = resolveDimension(style.height, available.height);
@@ -1438,7 +1451,7 @@ function layoutNode(
             cache,
             p.child,
             { x: 0, y: 0, width: innerWidth, height: innerHeight },
-            { stretchCrossAxis: false, theme: activeTheme }
+            { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox }
           );
           autoColMeasured[idx] = measured;
           autoColSizes[p.col] = Math.max(autoColSizes[p.col]!, finiteNonNeg(measured.modelRect.width));
@@ -1492,7 +1505,7 @@ function layoutNode(
               cache,
               p.child,
               { x: 0, y: 0, width: cellW, height: innerHeight },
-              { stretchCrossAxis: gridAlign === 'stretch', theme: activeTheme }
+              { stretchCrossAxis: gridAlign === 'stretch', theme: activeTheme, borderBox: options.borderBox }
             );
       if (p.rowSpan === 1) {
         autoRowSizes[p.row] = Math.max(autoRowSizes[p.row]!, finiteNonNeg(measured.modelRect.height));
@@ -1562,7 +1575,7 @@ function layoutNode(
             width: cellW,
             height: cellH,
           },
-          { stretchCrossAxis: childAlign === 'stretch', theme: activeTheme }
+          { stretchCrossAxis: childAlign === 'stretch', theme: activeTheme, borderBox: options.borderBox }
         );
       }
 
@@ -1593,6 +1606,11 @@ function layoutNode(
 
     let fixedWidth = 0;
     const preMeasureWidth = innerWidth;
+    // Yoga sizes a row by its children's margin boxes.
+    for (const child of flowChildren) {
+      const cs = child.style ?? {};
+      fixedWidth += (cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0) + (cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0);
+    }
     const preMeasured = flowChildren.map((child) => {
       if ((child.style?.flex ?? 0) > 0) return null;
       if (isHugWidth && child.type === 'Text' && child.style?.width == null) {
@@ -1605,7 +1623,7 @@ function layoutNode(
         const measured = layoutNode(
           { ...child, style: textStyle },
           { x: 0, y: 0, width: 1000, height: 1000 },
-          { stretchCrossAxis: false, theme: activeTheme },
+          { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox },
           cache
         );
         const exactW = measured.modelRect.width;
@@ -1625,7 +1643,7 @@ function layoutNode(
           width: innerWidth,
           height: innerHeight,
         },
-        { stretchCrossAxis: false, theme: activeTheme }
+        { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox }
       );
       fixedWidth += measured.modelRect.width;
       return measured;
@@ -1673,7 +1691,7 @@ function layoutNode(
             // A non-numeric height (e.g. '50%') is resolved by the child against this box.
             height: typeof child.style?.height === 'number' ? child.style.height : innerHeight,
           },
-          { stretchCrossAxis: (style.alignItems ?? 'stretch') === 'stretch', theme: activeTheme }
+          { stretchCrossAxis: (style.alignItems ?? 'stretch') === 'stretch', theme: activeTheme, borderBox: options.borderBox }
         );
       } else if (isHugWidth && child.type === 'Text' && child.style?.width == null) {
         laid = preMeasured[idx]!;
@@ -1695,13 +1713,19 @@ function layoutNode(
               width: childW,
               height: innerHeight,
             },
-            { stretchCrossAxis: false, theme: activeTheme }
+            { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox }
           );
         }
       }
       laidOutFlow.push(laid);
       cursorX += laid.modelRect.width + gap + extraGap;
-      maxChildHeight = Math.max(maxChildHeight, laid.modelRect.height);
+      const cs = child.style ?? {};
+      maxChildHeight = Math.max(
+        maxChildHeight,
+        (cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0) +
+          laid.modelRect.height +
+          (cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0)
+      );
     });
 
     if (height == null) {
@@ -1743,7 +1767,7 @@ function layoutNode(
           width: innerWidth,
           height: innerHeight,
         },
-        { stretchCrossAxis: childStretch, theme: activeTheme }
+        { stretchCrossAxis: childStretch, theme: activeTheme, borderBox: options.borderBox }
       );
       fixedHeight += measured.modelRect.height;
       return measured;
@@ -1778,7 +1802,7 @@ function layoutNode(
             width: childW,
             height: childH,
           },
-          { stretchCrossAxis: childStretch, theme: activeTheme }
+          { stretchCrossAxis: childStretch, theme: activeTheme, borderBox: options.borderBox }
         );
         // Ensure proportional flex height is honored when child has no explicit height
         if (child.style?.height == null && Math.abs(laid.modelRect.height - childH) > 0.5) {
@@ -1794,13 +1818,31 @@ function layoutNode(
       cursorY += laid.modelRect.height + gap;
     });
 
-    // Shrink-to-fit width for non-stretched column containers without explicit width
-    if (!stretchCrossAxis && style.width == null && laidOutFlow.length > 0) {
-      const maxChildW = laidOutFlow.reduce((m, c) => Math.max(m, c.modelRect.width), 0);
+    // Shrink-to-fit width for non-stretched column containers without explicit width (Yoga: the
+    // widest child margin box; an empty view is only its padding and border). A Text keeps its
+    // measured paragraph: nested Text children are inline runs of it.
+    if (!stretchCrossAxis && style.width == null && laidOutFlow.length > 0 && node.type !== 'Text') {
+      const maxChildW = laidOutFlow.reduce((m, c) => {
+        const cs = c.style ?? {};
+        const mx = (cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0) + (cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0);
+        return Math.max(m, c.modelRect.width + mx);
+      }, 0);
       if (maxChildW > 0) {
         innerWidth = maxChildW;
         width = maxChildW + padLeft + padRight;
       }
+    } else if (
+      options.borderBox &&
+      !stretchCrossAxis &&
+      style.width == null &&
+      (style.flex ?? 0) === 0 &&
+      node.type === 'View' &&
+      flowChildren.length === 0 &&
+      !node.svgPath &&
+      !node.vectorDrawList
+    ) {
+      innerWidth = 0;
+      width = padLeft + padRight;
     }
 
     const contentH =
@@ -1843,6 +1885,10 @@ function layoutNode(
     });
   }
 
+  if (typeof style.maxWidth === 'number') width = Math.min(width, style.maxWidth);
+  if (typeof style.minWidth === 'number') width = Math.max(width, style.minWidth);
+  if (height != null && typeof style.maxHeight === 'number') height = Math.min(height, style.maxHeight);
+  if (height != null && typeof style.minHeight === 'number') height = Math.max(height, style.minHeight);
   const finalH = height ?? 0;
 
   // Layout position: 'absolute' children relative to this container's border box
@@ -1868,7 +1914,7 @@ function layoutNode(
       cache,
       child,
       { x: absX, y: absY, width: availW, height: availH },
-      { stretchCrossAxis: false, theme: activeTheme }
+      { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox }
     );
     const shiftX = rightAnchoredHug
       ? available.x + width - laid.modelRect.width - cs.right! - laid.modelRect.x
@@ -1938,7 +1984,7 @@ function layoutNode(
     style,
     ...(normalizedVectorDrawList ? { vectorDrawList: normalizedVectorDrawList } : {}),
     ...(normalizedProps ? { props: normalizedProps } : {}),
-    ...(activeTheme ? { theme: activeTheme } : {}),
+    ...(activeTheme ? { theme: activeTheme, borderBox: options.borderBox } : {}),
     glassEffect: node.glassEffect ? { ...node.glassEffect } : undefined,
     modelRect,
     presentationRect: { ...modelRect },

@@ -106,17 +106,26 @@ function buildParagraph(
       : undefined;
   const numericWeight = resolveNumericFontWeight(style.fontWeight);
   const families = resolveFontFamilies(style);
+  // 'System' is React Native's name for the system font (RCTFont), i.e. SF Pro.
   const usesSystemSF =
     !style.fontFamily ||
+    families[0] === 'System' ||
     families[0] === 'SF Pro' ||
     families[0] === 'SF Pro Text' ||
     families[0] === 'SF Pro Display';
-  const letterSpacing =
-    typeof style.letterSpacing === 'number' && Number.isFinite(style.letterSpacing)
+  // Measure as the CoreText rasterizer draws: an explicit letterSpacing is NSKern, which CoreText
+  // adds to SF Pro's optical tracking; a value within 0.12 of that tracking stands for it.
+  const opticalTracking = usesSystemSF ? resolveAppleSystemTracking(fontSize) : undefined;
+  const explicitKern =
+    typeof style.letterSpacing === 'number' &&
+    Number.isFinite(style.letterSpacing) &&
+    !(opticalTracking !== undefined && Math.abs(style.letterSpacing - opticalTracking) <= 0.12)
       ? style.letterSpacing
-      : usesSystemSF
-        ? resolveAppleSystemTracking(fontSize)
-        : undefined;
+      : undefined;
+  const letterSpacing =
+    opticalTracking === undefined && explicitKern === undefined
+      ? undefined
+      : (opticalTracking ?? 0) + (explicitKern ?? 0);
 
   const paraStyle = new ck.ParagraphStyle({
     textAlign: mapTextAlign(ck, style.textAlign),
