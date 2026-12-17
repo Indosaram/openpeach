@@ -145,6 +145,7 @@ let package = Package(
                 "Combine",
                 "CoreLocation",
                 "StoreKit",
+                "SwiftData",
                 "AuthenticationServices",
                 "WeatherKit",
                 "ActivityKit",

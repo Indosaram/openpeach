@@ -6,6 +6,7 @@ import CoreLocation
 import Foundation
 import OSLog
 import StoreKit
+import SwiftData
 import SwiftUI
 import Testing
 import UniformTypeIdentifiers
@@ -336,6 +337,123 @@ struct AppleShimTests {
         #expect(statuses.count == 1)
         #expect(statuses.first?.state == .subscribed)
         OpenPeachStoreKitRegistry.reset()
+    }
+
+    @Test("StoreKit Product price and subscription period format styles")
+    func storeKitPriceAndSubscriptionPeriodFormatStyles() throws {
+        let subInfo = Product.SubscriptionInfo(
+            subscriptionGroupID: "pro.group",
+            subscriptionPeriod: .monthly
+        )
+        let product = Product(
+            id: "com.openpeach.pro.monthly",
+            type: .autoRenewable,
+            displayName: "Pro Monthly",
+            price: Decimal(string: "9.99")!,
+            displayPrice: "$9.99",
+            subscription: subInfo
+        )
+
+        let price: Decimal = Decimal(string: "4.99")!
+        #expect(price.formatted(product.priceFormatStyle) == "$4.99")
+
+        let euroStyle = Product.PriceFormatStyle(currencyCode: "EUR")
+        #expect(price.formatted(euroStyle) == "€4.99")
+        let localizedStyle = euroStyle.locale(Locale(identifier: "en_US"))
+        #expect(localizedStyle.currencyCode == "EUR")
+
+        let unit = Product.SubscriptionPeriod.Unit.month
+        #expect(unit.localizedDescription == "month")
+        #expect(unit.formatted() == "month")
+        #expect(unit.formatted(product.subscriptionPeriodUnitFormatStyle) == "month")
+
+        let period = Product.SubscriptionPeriod(unit: .year, value: 2)
+        #expect(period.formatted() == "2 years")
+        #expect(period.formatted(product.subscriptionPeriodFormatStyle) == "2 years")
+        #expect(Product.SubscriptionPeriod.monthly.formatted() == "1 month")
+
+        let encodedPriceStyle = try JSONEncoder().encode(product.priceFormatStyle)
+        let decodedPriceStyle = try JSONDecoder().decode(Product.PriceFormatStyle.self, from: encodedPriceStyle)
+        #expect(decodedPriceStyle == product.priceFormatStyle)
+
+        let encodedUnitStyle = try JSONEncoder().encode(product.subscriptionPeriodUnitFormatStyle)
+        let decodedUnitStyle = try JSONDecoder().decode(
+            Product.SubscriptionPeriod.Unit.FormatStyle.self,
+            from: encodedUnitStyle
+        )
+        #expect(decodedUnitStyle == product.subscriptionPeriodUnitFormatStyle)
+    }
+
+    // MARK: - SwiftData
+
+    private final class SampleSwiftDataRecord: PersistentModel {
+        var persistentModelID: PersistentIdentifier
+        var modelContext: ModelContext?
+        var name: String
+        var createdAt: Date
+
+        static var schemaMetadata: [SchemaPropertyMetadata] {
+            [
+                SchemaPropertyMetadata(name: "name", typeName: "String"),
+                SchemaPropertyMetadata(name: "createdAt", typeName: "Date"),
+            ]
+        }
+
+        init(name: String, createdAt: Date = Date()) {
+            self.persistentModelID = PersistentIdentifier(entityName: "SampleSwiftDataRecord")
+            self.name = name
+            self.createdAt = createdAt
+        }
+
+        required init(openPeachPersistentID: PersistentIdentifier, openPeachProperties dict: [String: Any]) {
+            self.persistentModelID = openPeachPersistentID
+            self.name = decodeSwiftDataValue(dict["name"], as: String.self)
+            self.createdAt = decodeSwiftDataValue(dict["createdAt"], as: Date.self)
+        }
+
+        func encodeModelProperties() -> [String: Any] {
+            [
+                "name": encodeSwiftDataValue(name),
+                "createdAt": encodeSwiftDataValue(createdAt),
+            ]
+        }
+
+        func notifyModelPropertyChanged(_ propertyName: String) {
+            modelContext?.notifyModelMutated(self, propertyName: propertyName)
+        }
+    }
+
+    @Test("SwiftData Schema, ModelConfiguration, ModelContainer, and FetchDescriptor")
+    func swiftDataSchemaAndContainerAPIs() throws {
+        let schema = Schema([SampleSwiftDataRecord.self], version: Schema.Version(1, 2, 0))
+        #expect(schema.entities.count == 1)
+        #expect(schema.version == Schema.Version(1, 2, 0))
+        #expect(Schema.Version(1, 0, 0) < Schema.Version(1, 2, 0))
+
+        let config = ModelConfiguration(
+            "test-store",
+            schema: schema,
+            isStoredInMemoryOnly: true,
+            allowsSave: true
+        )
+        #expect(config.name == "test-store")
+        #expect(config.isStoredInMemoryOnly)
+
+        let container = ModelContainer(for: schema, configurations: config)
+        #expect(container.modelTypes.count == 1)
+
+        let older = SampleSwiftDataRecord(name: "Alpha", createdAt: Date(timeIntervalSince1970: 100))
+        let newer = SampleSwiftDataRecord(name: "Beta", createdAt: Date(timeIntervalSince1970: 200))
+        container.mainContext.insert(older)
+        container.mainContext.insert(newer)
+
+        let descriptor = FetchDescriptor<SampleSwiftDataRecord>(
+            predicate: Predicate { $0.name != "Gamma" },
+            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+        )
+        let fetched = try container.mainContext.fetch(descriptor)
+        #expect(fetched.map(\.name) == ["Beta", "Alpha"])
+        #expect(try container.mainContext.fetchCount(descriptor) == 2)
     }
 
     // MARK: - AuthenticationServices

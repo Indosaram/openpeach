@@ -230,22 +230,69 @@ public struct Product: Identifiable, Equatable, Hashable, Sendable {
     }
 
     public struct SubscriptionPeriod: Equatable, Hashable, Sendable {
-        public enum Unit: String, Equatable, Hashable, Sendable {
+        public enum Unit: String, Equatable, Hashable, Codable, Sendable {
             case day
             case week
             case month
             case year
 
-            public struct FormatStyle: Sendable {
-                public init() {}
+            public struct FormatStyle: Foundation.FormatStyle, Equatable, Hashable, Codable, Sendable {
+                public typealias FormatInput = Product.SubscriptionPeriod.Unit
+                public typealias FormatOutput = String
+
+                public var locale: Locale
+
+                public init(locale: Locale = .current) {
+                    self.locale = locale
+                }
+
+                public func format(_ value: Product.SubscriptionPeriod.Unit) -> String {
+                    value.localizedDescription
+                }
+
+                public func locale(_ locale: Locale) -> Product.SubscriptionPeriod.Unit.FormatStyle {
+                    FormatStyle(locale: locale)
+                }
+            }
+
+            public var localizedDescription: String {
+                rawValue
             }
 
             public func formatted() -> String {
-                rawValue
+                formatted(FormatStyle())
             }
 
             public func formatted(_ style: FormatStyle) -> String {
-                rawValue
+                style.format(self)
+            }
+
+            public func formatted<S: Foundation.FormatStyle>(
+                _ style: S
+            ) -> S.FormatOutput where S.FormatInput == Product.SubscriptionPeriod.Unit {
+                style.format(self)
+            }
+        }
+
+        public struct FormatStyle: Foundation.FormatStyle, Equatable, Hashable, Codable, Sendable {
+            public typealias FormatInput = Product.SubscriptionPeriod
+            public typealias FormatOutput = String
+
+            public var locale: Locale
+
+            public init(locale: Locale = .current) {
+                self.locale = locale
+            }
+
+            public func format(_ value: Product.SubscriptionPeriod) -> String {
+                if value.value == 1 {
+                    return "1 \(value.unit.localizedDescription)"
+                }
+                return "\(value.value) \(value.unit.localizedDescription)s"
+            }
+
+            public func locale(_ locale: Locale) -> Product.SubscriptionPeriod.FormatStyle {
+                FormatStyle(locale: locale)
             }
         }
 
@@ -255,6 +302,20 @@ public struct Product: Identifiable, Equatable, Hashable, Sendable {
         public init(unit: Unit, value: Int) {
             self.unit = unit
             self.value = value
+        }
+
+        public func formatted() -> String {
+            formatted(FormatStyle())
+        }
+
+        public func formatted(_ style: FormatStyle) -> String {
+            style.format(self)
+        }
+
+        public func formatted<S: Foundation.FormatStyle>(
+            _ style: S
+        ) -> S.FormatOutput where S.FormatInput == Product.SubscriptionPeriod {
+            style.format(self)
         }
 
         public static let weekly = SubscriptionPeriod(unit: .week, value: 1)
@@ -483,7 +544,10 @@ public struct Product: Identifiable, Equatable, Hashable, Sendable {
         return .success(.verified(tx))
     }
 
-    public struct PriceFormatStyle: Sendable {
+    public struct PriceFormatStyle: Foundation.FormatStyle, Equatable, Hashable, Codable, Sendable {
+        public typealias FormatInput = Decimal
+        public typealias FormatOutput = String
+
         public let currencyCode: String
         public let locale: Locale
 
@@ -493,12 +557,33 @@ public struct Product: Identifiable, Equatable, Hashable, Sendable {
         }
 
         public func format(_ value: Decimal) -> String {
-            "$\(value)"
+            let symbol: String
+            switch currencyCode.uppercased() {
+            case "USD": symbol = "$"
+            case "EUR": symbol = "€"
+            case "GBP": symbol = "£"
+            case "JPY": symbol = "¥"
+            case "KRW": symbol = "₩"
+            default: symbol = "\(currencyCode) "
+            }
+            return "\(symbol)\(value)"
+        }
+
+        public func locale(_ locale: Locale) -> Product.PriceFormatStyle {
+            PriceFormatStyle(currencyCode: currencyCode, locale: locale)
         }
     }
 
     public var priceFormatStyle: PriceFormatStyle {
         PriceFormatStyle()
+    }
+
+    public var subscriptionPeriodFormatStyle: Product.SubscriptionPeriod.FormatStyle {
+        SubscriptionPeriod.FormatStyle()
+    }
+
+    public var subscriptionPeriodUnitFormatStyle: Product.SubscriptionPeriod.Unit.FormatStyle {
+        SubscriptionPeriod.Unit.FormatStyle()
     }
 
     public var currentEntitlement: VerificationResult<Transaction>? {

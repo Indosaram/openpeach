@@ -1,9 +1,51 @@
-import Foundation
+@_exported import Foundation
 import SwiftUI
 
 // MARK: - Schema Options & SwiftData Macros
 
-public enum Schema {
+public protocol VersionedSchema {
+    static var versionIdentifier: Schema.Version { get }
+    static var models: [any PersistentModel.Type] { get }
+}
+
+public protocol SchemaMigrationPlan {
+    static var schemas: [any VersionedSchema.Type] { get }
+}
+
+public final class Schema: @unchecked Sendable {
+    public struct Version: Comparable, Equatable, Hashable, Codable, Sendable {
+        public let major: Int
+        public let minor: Int
+        public let patch: Int
+
+        public init(_ major: Int, _ minor: Int, _ patch: Int) {
+            self.major = major
+            self.minor = minor
+            self.patch = patch
+        }
+
+        public static func < (lhs: Version, rhs: Version) -> Bool {
+            if lhs.major != rhs.major { return lhs.major < rhs.major }
+            if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+            return lhs.patch < rhs.patch
+        }
+    }
+
+    public let entities: [any PersistentModel.Type]
+    public let version: Version
+
+    public init(
+        _ types: [any PersistentModel.Type] = [],
+        version: Version = Version(1, 0, 0)
+    ) {
+        self.entities = types
+        self.version = version
+    }
+
+    public convenience init(versionedSchema: any VersionedSchema.Type) {
+        self.init(versionedSchema.models, version: versionedSchema.versionIdentifier)
+    }
+
     public enum Attribute {
         public struct Option: Equatable, Hashable, Sendable {
             public let rawValue: String
@@ -314,13 +356,64 @@ public struct FetchDescriptor<T: PersistentModel> {
 
 // MARK: - ModelConfiguration, ModelContainer & ModelContext
 
-public struct ModelConfiguration: Sendable {
-    public let name: String
-    public let isStoredInMemoryOnly: Bool
+public struct ModelConfiguration: @unchecked Sendable {
+    public struct GroupContainer: Equatable, Hashable, Sendable {
+        public let identifier: String?
+        public static let automatic = GroupContainer(identifier: nil)
+        public static let none = GroupContainer(identifier: "")
+        public static func identifier(_ id: String) -> GroupContainer {
+            GroupContainer(identifier: id)
+        }
+    }
 
-    public init(_ name: String = "default", isStoredInMemoryOnly: Bool = false) {
-        self.name = name
+    public struct CloudKitDatabase: Equatable, Hashable, Sendable {
+        public let identifier: String?
+        public static let automatic = CloudKitDatabase(identifier: nil)
+        public static let none = CloudKitDatabase(identifier: "")
+        public static func `private`(_ id: String) -> CloudKitDatabase {
+            CloudKitDatabase(identifier: id)
+        }
+    }
+
+    public let name: String
+    public let schema: Schema?
+    public let isStoredInMemoryOnly: Bool
+    public let allowsSave: Bool
+    public let groupContainer: GroupContainer
+    public let cloudKitDatabase: CloudKitDatabase
+    public let url: URL?
+
+    public init(
+        _ name: String? = nil,
+        schema: Schema? = nil,
+        isStoredInMemoryOnly: Bool = false,
+        allowsSave: Bool = true,
+        groupContainer: GroupContainer = .automatic,
+        cloudKitDatabase: CloudKitDatabase = .automatic
+    ) {
+        self.name = name ?? "default"
+        self.schema = schema
         self.isStoredInMemoryOnly = isStoredInMemoryOnly
+        self.allowsSave = allowsSave
+        self.groupContainer = groupContainer
+        self.cloudKitDatabase = cloudKitDatabase
+        self.url = nil
+    }
+
+    public init(
+        _ name: String? = nil,
+        schema: Schema? = nil,
+        url: URL,
+        allowsSave: Bool = true,
+        cloudKitDatabase: CloudKitDatabase = .automatic
+    ) {
+        self.name = name ?? "default"
+        self.schema = schema
+        self.isStoredInMemoryOnly = false
+        self.allowsSave = allowsSave
+        self.groupContainer = .automatic
+        self.cloudKitDatabase = cloudKitDatabase
+        self.url = url
     }
 }
 
@@ -390,6 +483,7 @@ public final class ModelContext: @unchecked Sendable {
 public final class ModelContainer: @unchecked Sendable {
     public nonisolated(unsafe) static var activeMainContext: ModelContext?
 
+    public let schema: Schema
     public let modelTypes: [any PersistentModel.Type]
     public let configurations: [ModelConfiguration]
     public lazy var mainContext: ModelContext = {
@@ -399,11 +493,47 @@ public final class ModelContainer: @unchecked Sendable {
     }()
 
     public init(
+        for schema: Schema,
+        migrationPlan: (any SchemaMigrationPlan.Type)? = nil,
+        configurations: [ModelConfiguration] = [ModelConfiguration()]
+    ) {
+        self.schema = schema
+        self.modelTypes = schema.entities
+        self.configurations = configurations.isEmpty ? [ModelConfiguration()] : configurations
+    }
+
+    public convenience init(
+        for schema: Schema,
+        migrationPlan: (any SchemaMigrationPlan.Type)? = nil,
+        configurations: ModelConfiguration...
+    ) {
+        self.init(
+            for: schema,
+            migrationPlan: migrationPlan,
+            configurations: configurations.isEmpty ? [ModelConfiguration()] : configurations
+        )
+    }
+
+    public convenience init(
         for modelTypes: [any PersistentModel.Type],
         configurations: [ModelConfiguration] = [ModelConfiguration()]
     ) {
-        self.modelTypes = modelTypes
-        self.configurations = configurations
+        self.init(
+            for: Schema(modelTypes),
+            configurations: configurations
+        )
+    }
+
+    public convenience init(
+        for modelTypes: any PersistentModel.Type...,
+        migrationPlan: (any SchemaMigrationPlan.Type)? = nil,
+        configurations: ModelConfiguration...
+    ) {
+        self.init(
+            for: Schema(modelTypes),
+            migrationPlan: migrationPlan,
+            configurations: configurations.isEmpty ? [ModelConfiguration()] : configurations
+        )
     }
 
     public convenience init(
@@ -411,7 +541,7 @@ public final class ModelContainer: @unchecked Sendable {
         configurations: ModelConfiguration...
     ) {
         self.init(
-            for: [modelType],
+            for: Schema([modelType]),
             configurations: configurations.isEmpty ? [ModelConfiguration()] : configurations
         )
     }
