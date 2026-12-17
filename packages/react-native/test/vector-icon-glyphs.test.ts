@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  VECTOR_ICON_FONTS,
   expoVectorIconsRange,
   generatedVectorIconFont,
   generatedVectorIconPackage,
@@ -10,26 +9,11 @@ import {
   readVectorIconFont,
   sourceStringLiterals,
   vectorIconFamilySources,
-  type VectorIconFont,
 } from '../src/bridges/vector-icon-glyphs.ts';
 
 const FIXTURE = join(import.meta.dir, 'fixtures/react-native-vector-icons');
 
-function pinnedPackage(font: VectorIconFont): [string, string] {
-  const spec = font.source.split(' ')[0]!;
-  const at = spec.lastIndexOf('@');
-  return [spec.slice(0, at), spec.slice(at + 1)];
-}
-
 describe('vector icon glyphs from the shipped fonts', () => {
-  test('the glyphs the shim embeds are the generated ones', () => {
-    for (const [family, pinned] of Object.entries(VECTOR_ICON_FONTS)) {
-      const [pkg, version] = pinnedPackage(pinned);
-      const font = generatedVectorIconFont(pkg, version, family, 'default', Object.keys(pinned.glyphs));
-      expect({ ...font, source: pinned.source }).toEqual(pinned);
-    }
-  });
-
   test('every family of each generated package is present', () => {
     const families = Object.keys(generatedVectorIconPackage('@expo/vector-icons', '15.1.1').families).sort();
     expect(families).toEqual([
@@ -96,4 +80,3 @@ describe('vector icon glyphs from the shipped fonts', () => {
     ]);
   });
 });
-

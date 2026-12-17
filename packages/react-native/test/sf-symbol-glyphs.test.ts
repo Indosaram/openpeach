@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { SF_SYMBOL_GLYPHS, TAB_BAR_SF_SYMBOL_GLYPHS } from '../src/bridges/sf-symbol-glyphs.ts';
+import { getSfSymbolGlyph, getTabBarSfSymbolGlyph } from '../src/bridges/sf-symbol-glyphs.ts';
 import {
   referencedSfSymbolNames,
   sfSymbolGlyph,
@@ -33,15 +33,18 @@ describe('SF Symbols generated from the iOS 27.2 runtime', () => {
     });
   });
 
-  test('the glyphs the shims embed are the generated ones and match UIKit within 0.1% coverage', () => {
-    for (const [name, glyph] of Object.entries(SF_SYMBOL_GLYPHS)) {
-      expect(sfSymbolGlyph('symbol-view', name)).toEqual(glyph);
-      expect(sfSymbolSetInfo('symbol-view').residual[name]).toBeUndefined();
+  test('runtime lookup resolves both symbol-view and tab-bar glyphs from the generated sets', () => {
+    for (const name of ['house.fill', 'info.circle.fill', 'gearshape.fill', 'bell.badge', 'star.fill']) {
+      const symbolViewGlyph = getSfSymbolGlyph('symbol-view', name);
+      expect(symbolViewGlyph).toEqual(sfSymbolGlyph('symbol-view', name));
+      expect(symbolViewGlyph?.d.startsWith('M')).toBe(true);
+
+      const tabBarGlyph = getTabBarSfSymbolGlyph(name);
+      expect(tabBarGlyph).toEqual(sfSymbolGlyph('tab-bar', name));
+      expect(tabBarGlyph?.d.startsWith('M')).toBe(true);
     }
-    for (const [name, glyph] of Object.entries(TAB_BAR_SF_SYMBOL_GLYPHS)) {
-      expect(sfSymbolGlyph('tab-bar', name)).toEqual(glyph);
-      expect(sfSymbolSetInfo('tab-bar').residual[name]).toBeUndefined();
-    }
+    expect(getSfSymbolGlyph('symbol-view', 'not.a.symbol')).toBeUndefined();
+    expect(getTabBarSfSymbolGlyph('not.a.symbol')).toBeUndefined();
   });
 
   test('legacy alias names resolve to their canonical symbol', () => {
@@ -50,6 +53,7 @@ describe('SF Symbols generated from the iOS 27.2 runtime', () => {
     ) as Record<string, string>;
     const [alias, canonical] = Object.entries(aliases).find(([, c]) => sfSymbolGlyph('symbol-view', c))!;
     expect(sfSymbolGlyph('symbol-view', alias)).toEqual(sfSymbolGlyph('symbol-view', canonical));
+    expect(getTabBarSfSymbolGlyph(alias)).toEqual(sfSymbolGlyph('tab-bar', canonical));
   });
 
   test('symbols outside the benchmark apps are available and unknown names are not', () => {

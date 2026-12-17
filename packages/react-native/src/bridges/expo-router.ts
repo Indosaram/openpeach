@@ -29,7 +29,7 @@ import React, {
 } from 'react';
 import { mockBridgeBus } from './mock-bus.ts';
 import { getActiveDevicePreset } from './expo-extended.ts';
-import { TAB_BAR_SF_SYMBOL_GLYPHS } from './sf-symbol-glyphs.ts';
+import { getTabBarSfSymbolGlyph } from './sf-symbol-glyphs.ts';
 import { SafeAreaInsetsContext } from '../index.ts';
 import {
   IOS_FLOATING_TAB_BAR_MEASUREMENTS,
@@ -1613,7 +1613,7 @@ function floatingTabBarItem(
 ): ReactElement {
   const color = selected ? selectedItemColor(m, tintColor) : rgbCss(m.normalItemColor);
   const symbol = selected ? tab.sfSelected : tab.sfDefault;
-  const glyph = symbol ? TAB_BAR_SF_SYMBOL_GLYPHS[symbol] : undefined;
+  const glyph = symbol ? getTabBarSfSymbolGlyph(symbol) : undefined;
   return React.createElement(
     'View',
     {

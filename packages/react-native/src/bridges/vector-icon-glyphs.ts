@@ -13,7 +13,6 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import PINNED_VECTOR_ICON_FONTS from './generated/vector-icon-fonts.json';
 
 export interface VectorIconGlyph {
   codepoint: number;
@@ -33,13 +32,6 @@ export interface VectorIconFont {
   lineGap: number;
   glyphs: Record<string, VectorIconGlyph>;
 }
-
-/**
- * The glyphs the bundled vector-icons shim embeds today, from @expo/vector-icons@13.0.0 and
- * react-native-vector-icons@9.2.0 (test/vector-icon-glyphs.test.ts keeps them equal to
- * generated/vector-icons/).
- */
-export const VECTOR_ICON_FONTS: Record<string, VectorIconFont> = PINNED_VECTOR_ICON_FONTS;
 
 type Point = { x: number; y: number; implied: boolean };
 

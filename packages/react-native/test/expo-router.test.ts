@@ -26,6 +26,7 @@ import {
 import {
   ExpoRouterProvider,
   Link,
+  NativeTabs,
   Redirect,
   Slot,
   Stack,
@@ -706,5 +707,55 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
     const bridgeSource = fs.readFileSync(EXPO_ROUTER_BRIDGE_PATH, 'utf8');
     expect(bridgeSource).not.toMatch(/window\.history/);
     expect(Unmatched).toBeDefined();
+  });
+
+  test('NativeTabs resolves arbitrary SF Symbols from the generated tab-bar glyph set', () => {
+    const projectDir = createMultiScreenExpoFixture();
+    const manifest = scanExpoRouterAppDir(projectDir, path.join(projectDir, 'app'));
+    const store = createExpoRouterStore({ manifest, initialUrl: '/', syncLinking: false });
+    const root = createOpenPeachRoot();
+
+    root.render(
+      React.createElement(ExpoRouterProvider, {
+        manifest,
+        store,
+        components: {
+          _layout: () => React.createElement(Slot),
+          '(tabs)/_layout': () => {
+            const TabsComp = NativeTabs as React.ComponentType<{ tintColor?: string; children?: React.ReactNode }>;
+            const TriggerComp = NativeTabs.Trigger as React.ComponentType<{ name?: string; children?: React.ReactNode }>;
+            const IconComp = NativeTabs.Trigger.Icon as React.ComponentType<{ sf?: { default?: string; selected?: string } }>;
+            const LabelComp = NativeTabs.Trigger.Label as React.ComponentType<{ children?: React.ReactNode }>;
+            return React.createElement(
+              TabsComp,
+              { tintColor: '#ffd33d' },
+              React.createElement(
+                TriggerComp,
+                { name: 'index' },
+                React.createElement(IconComp, { sf: { default: 'star', selected: 'star.fill' } }),
+                React.createElement(LabelComp, null, 'Favorites')
+              ),
+              React.createElement(
+                TriggerComp,
+                { name: 'settings' },
+                React.createElement(IconComp, { sf: { default: 'gearshape', selected: 'gearshape.fill' } }),
+                React.createElement(LabelComp, null, 'Settings')
+              )
+            );
+          },
+          '(tabs)/index': () => React.createElement('View', { testID: 'favorites-screen' }),
+          '(tabs)/settings': () => React.createElement('View', { testID: 'settings-screen' }),
+        },
+      })
+    );
+
+    const tree = root.getSceneTree();
+    const starIcon = findByTestID(tree, 'native-tab-icon-star.fill');
+    const gearIcon = findByTestID(tree, 'native-tab-icon-gearshape');
+    expect(starIcon).not.toBeNull();
+    expect(gearIcon).not.toBeNull();
+    expect(starIcon?.vectorDrawList?.ops.length).toBeGreaterThan(0);
+    expect(gearIcon?.vectorDrawList?.ops.length).toBeGreaterThan(0);
+    root.unmount();
   });
 });
