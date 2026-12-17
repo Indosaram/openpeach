@@ -17,7 +17,9 @@ import { SafeAreaView, View } from 'react-native';
 export default function App() {
   return React.createElement(
     SafeAreaView,
-    { testID: 'safe-root' },
+    // RN's iOS SafeAreaView has no default style (Libraries/Components/SafeAreaView/SafeAreaView.js):
+    // it fills the window, and so takes every inset as padding, only when the app styles it flex: 1.
+    { testID: 'safe-root', style: { flex: 1 } },
     React.createElement(View, { testID: 'safe-child', style: { height: 10 } })
   );
 }

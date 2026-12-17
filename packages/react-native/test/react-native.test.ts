@@ -3,6 +3,7 @@ import { DEVICE_PRESETS } from '../../core/src/device-presets.ts';
 import { computeLayout, findByTestId, hitTest } from '../../core/src/scene.ts';
 import {
   Animated,
+  createManualFrameDriver,
   FlatList,
   NativeModules,
   Pressable,
@@ -14,6 +15,7 @@ import {
   View,
   getCallbackIdentity,
   getNativeCallbackRecord,
+  setAnimationFrameDriver,
   getNativeModuleRecord,
   invokeNativeCallback,
   listNativeModules,
@@ -166,37 +168,45 @@ describe('@openpeach/react-native', () => {
   });
 
   test('Animated.Value and Animated.spring step deterministically and settle at target', () => {
-    const translateY = new Animated.Value(100);
-    const observed: number[] = [];
-    const listenerId = translateY.addListener(({ value }) => observed.push(value));
+    // RN springs advance on animation frames and read Date.now(); a manual driver steps both.
+    const driver = createManualFrameDriver();
+    const previousDriver = setAnimationFrameDriver(driver);
+    try {
+      const translateY = new Animated.Value(100);
+      const observed: number[] = [];
+      const listenerId = translateY.addListener(({ value }) => observed.push(value));
 
-    const anim = Animated.spring(translateY, {
-      toValue: 0,
-      stiffness: 260,
-      damping: 26,
-      mass: 1,
-    });
+      let finished: boolean | undefined;
+      Animated.spring(translateY, {
+        toValue: 0,
+        stiffness: 260,
+        damping: 26,
+        mass: 1,
+        useNativeDriver: false,
+      }).start((res) => {
+        finished = res.finished;
+      });
 
-    const firstFrame = anim.step(1 / 60);
-    expect(firstFrame.value).toBeLessThan(100);
-    expect(firstFrame.settled).toBe(false);
+      driver.advanceFrame();
+      const firstFrame = translateY.__getValue();
+      expect(firstFrame).toBeLessThan(100);
+      expect(finished).toBeUndefined();
 
-    // Animated.View resolves Animated.Value into numeric Scene IR style
-    const midNode = Animated.View({
-      testID: 'sheet',
-      style: { translateY },
-    });
-    expect(midNode.style.translateY).toBe(firstFrame.value);
+      // Animated.View resolves Animated.Value into numeric Scene IR style
+      const midNode = Animated.View({
+        testID: 'sheet',
+        style: { translateY },
+      });
+      expect(midNode.style.translateY).toBe(firstFrame);
 
-    let finished = false;
-    anim.start((res) => {
-      finished = res.finished;
-    });
-
-    expect(finished).toBe(true);
-    expect(translateY.getValue()).toBe(0);
-    expect(observed.length).toBeGreaterThan(5);
-    translateY.removeListener(listenerId);
+      expect(driver.runUntilIdle({ maxFrames: 600 }).idle).toBe(true);
+      expect(finished).toBe(true);
+      expect(translateY.__getValue()).toBe(0);
+      expect(observed.length).toBeGreaterThan(5);
+      translateY.removeListener(listenerId);
+    } finally {
+      setAnimationFrameDriver(previousDriver);
+    }
   });
 
   test('NativeModules supports Expo/TurboModule/Nitro registration with instance and callback identity', () => {

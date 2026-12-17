@@ -56,7 +56,7 @@ import {
   type SafeAreaInsets,
 } from '../../core/src/device-presets.ts';
 import { applyDeviceToExpoBridges } from './bridges/expo-extended.ts';
-import type { SceneNode } from './index.ts';
+import { requestedStatusBarContentStyle, type SceneNode } from './index.ts';
 import type { ExpoRouterManifest } from './bridges/expo-router.ts';
 import { renderRoot, type OpenPeachRoot } from './reconciler.ts';
 
@@ -160,6 +160,12 @@ function writeExpoRouterAppEntry(manifest: ExpoRouterManifest, initialUrl: strin
   return file;
 }
 
+/** Yoga's size bounds: max applies first, then min. */
+function clampSize(size: number, min: number | undefined, max: number | undefined): number {
+  const capped = typeof max === 'number' ? Math.min(size, max) : size;
+  return typeof min === 'number' ? Math.max(capped, min) : capped;
+}
+
 function shiftSubtree(node: LayoutNode, dx: number, dy: number): void {
   if (dx === 0 && dy === 0) return;
   node.modelRect = {
@@ -171,6 +177,87 @@ function shiftSubtree(node: LayoutNode, dx: number, dy: number): void {
   for (const child of node.children) {
     shiftSubtree(child, dx, dy);
   }
+}
+
+const MAX_SAFE_AREA_LAYOUT_PASSES = 4;
+
+/**
+ * Downloads every http(s) Image source in the tree over `fetch`, as RCTImageLoader does over the
+ * network (a test installs a replay tape on `fetch`), keyed by URI for the renderer.
+ */
+async function loadRemoteImages(layout: LayoutNode): Promise<Map<string, Uint8Array>> {
+  const uris = new Set<string>();
+  const collect = (node: LayoutNode) => {
+    if (node.type === 'Image' && typeof node.imagePath === 'string' && /^https?:\/\//.test(node.imagePath)) {
+      uris.add(node.imagePath);
+    }
+    for (const child of node.children) collect(child);
+  };
+  collect(layout);
+  const images = new Map<string, Uint8Array>();
+  await Promise.all(
+    [...uris].map(async (uri) => {
+      const response = await fetch(uri);
+      if (!response.ok) throw new Error(`Image ${uri} failed to load: HTTP ${response.status}`);
+      images.set(uri, new Uint8Array(await response.arrayBuffer()));
+    })
+  );
+  return images;
+}
+
+/**
+ * Sets each SafeAreaView's padding to the part of the window's safe-area insets its laid-out frame
+ * overlaps (UIView.safeAreaInsets, which RCTSafeAreaView applies as padding). Returns whether any
+ * padding changed. `layout` is `computeLayout`'s tree for `scene`, node for node.
+ */
+function resolveSafeAreaViewInsets(scene: SceneNode, layout: LayoutNode, window: Rect): boolean {
+  let changed = false;
+  const window_ = scene.safeAreaWindowInsets;
+  if (window_ && scene.style) {
+    const r = layout.modelRect;
+    const overlap = (inset: number, distance: number, extent: number) =>
+      Math.min(extent, Math.max(0, inset - distance));
+    const padding = {
+      paddingTop: overlap(window_.top, r.y - window.y, r.height),
+      paddingBottom: overlap(window_.bottom, window.y + window.height - (r.y + r.height), r.height),
+      paddingLeft: overlap(window_.left, r.x - window.x, r.width),
+      paddingRight: overlap(window_.right, window.x + window.width - (r.x + r.width), r.width),
+    };
+    for (const [key, value] of Object.entries(padding) as Array<[keyof typeof padding, number]>) {
+      if (Math.abs((scene.style[key] ?? 0) - value) > 1e-6) {
+        scene.style[key] = value;
+        changed = true;
+      }
+    }
+  }
+  const children = scene.children ?? [];
+  if (children.length !== layout.children.length) {
+    throw new Error(`resolveSafeAreaViewInsets: scene and layout trees differ under ${scene.type}`);
+  }
+  for (let i = 0; i < children.length; i++) {
+    if (resolveSafeAreaViewInsets(children[i]!, layout.children[i]!, window)) changed = true;
+  }
+  return changed;
+}
+
+function findLayoutNodeByTestID(node: LayoutNode, testID: string): LayoutNode | null {
+  if (node.testID === testID) return node;
+  for (const child of node.children) {
+    const found = findLayoutNodeByTestID(child, testID);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** The background of the last-painted opaque view under a point (tree order is paint order). */
+function backdropColorAt(node: LayoutNode, x: number, y: number): string | undefined {
+  const r = node.modelRect;
+  if (x < r.x || y < r.y || x > r.x + r.width || y > r.y + r.height) return undefined;
+  let color: string | undefined;
+  const bg = node.style?.backgroundColor;
+  if (typeof bg === 'string' && parseColorRGBA(bg)[3] >= 1) color = bg;
+  for (const child of node.children) color = backdropColorAt(child, x, y) ?? color;
+  return color;
 }
 
 /**
@@ -186,10 +273,12 @@ export function applyReactNativeFlexLayout(
   parentWraps = false
 ): LayoutNode {
   const style = node.style ?? {};
-  const padTop = style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0;
-  const padBottom = style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0;
-  const padLeft = style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0;
-  const padRight = style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0;
+  // Yoga lays children out inside border + padding.
+  const border = style.borderWidth ?? 0;
+  const padTop = (style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0) + border;
+  const padBottom = (style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0) + border;
+  const padLeft = (style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0) + border;
+  const padRight = (style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0) + border;
 
   if (containerRect) {
     if (!parentDirection) {
@@ -199,12 +288,21 @@ export function applyReactNativeFlexLayout(
         if (style.height == null) node.modelRect.height = containerRect.height;
       }
     } else if (parentDirection === 'column') {
-      if (style.width == null && (parentAlign ?? 'stretch') === 'stretch') {
-        node.modelRect.width = containerRect.width;
+      // Yoga stretches an item's margin box across the line.
+      const selfAlign = style.alignSelf && style.alignSelf !== 'auto' ? style.alignSelf : parentAlign ?? 'stretch';
+      if (style.width == null && selfAlign === 'stretch') {
+        const mx =
+          (style.marginLeft ?? style.marginHorizontal ?? style.margin ?? 0) +
+          (style.marginRight ?? style.marginHorizontal ?? style.margin ?? 0);
+        node.modelRect.width = clampSize(containerRect.width - mx, style.minWidth, style.maxWidth);
       }
     } else {
-      if (style.height == null && (parentAlign ?? 'stretch') === 'stretch') {
-        node.modelRect.height = containerRect.height;
+      const selfAlign = style.alignSelf && style.alignSelf !== 'auto' ? style.alignSelf : parentAlign ?? 'stretch';
+      if (style.height == null && selfAlign === 'stretch') {
+        const my =
+          (style.marginTop ?? style.marginVertical ?? style.margin ?? 0) +
+          (style.marginBottom ?? style.marginVertical ?? style.margin ?? 0);
+        node.modelRect.height = clampSize(containerRect.height - my, style.minHeight, style.maxHeight);
       }
     }
     node.presentationRect = { ...node.modelRect };
@@ -231,10 +329,11 @@ export function applyReactNativeFlexLayout(
 
   // Distribute flex space along the main axis BEFORE recursing into children
   if (style.flexWrap !== 'wrap' && flowChildren.length > 0) {
-    const totalFlex = flowChildren.reduce(
-      (sum, c) => sum + ((c.style?.flex ?? 0) > 0 ? (c.style?.flex ?? 0) : 0),
-      0
-    );
+    // `flex: n` grows from a zero basis; a lone `flexGrow` (auto basis) grows from the item's
+    // content size, which the measured rect already is.
+    const growOf = (cs: NonNullable<LayoutNode['style']>): number =>
+      (cs.flex ?? 0) > 0 ? (cs.flex ?? 0) : Math.max(0, cs.flexGrow ?? 0);
+    const totalFlex = flowChildren.reduce((sum, c) => sum + growOf(c.style ?? {}), 0);
     // `flex: n` resolves to flexBasis 0, and Yoga floors every flex basis at the item's own
     // padding + border on that axis (YGNodeComputeFlexBasisForChild); only the rest is shared.
     const flexBasis = (cs: NonNullable<LayoutNode['style']>, axis: 'column' | 'row'): number =>
@@ -260,10 +359,11 @@ export function applyReactNativeFlexLayout(
           }, 0) + totalGap;
         const availH = Math.max(0, innerH - fixedH);
         for (const c of flowChildren) {
-          const cf = c.style?.flex ?? 0;
-          if (cf > 0 && c.style?.height == null) {
-            c.modelRect.height =
-              Math.round((flexBasis(c.style ?? {}, 'column') + (availH * cf) / totalFlex) * 100) / 100;
+          const cs = c.style ?? {};
+          const grow = growOf(cs);
+          if (grow > 0 && cs.height == null) {
+            const basis = (cs.flex ?? 0) > 0 ? flexBasis(cs, 'column') : c.modelRect.height;
+            c.modelRect.height = Math.round((basis + (availH * grow) / totalFlex) * 100) / 100;
             c.presentationRect = { ...c.modelRect };
           }
         }
@@ -282,10 +382,11 @@ export function applyReactNativeFlexLayout(
           }, 0) + totalGap;
         const availW = Math.max(0, innerW - fixedW);
         for (const c of flowChildren) {
-          const cf = c.style?.flex ?? 0;
-          if (cf > 0 && c.style?.width == null) {
-            c.modelRect.width =
-              Math.round((flexBasis(c.style ?? {}, 'row') + (availW * cf) / totalFlex) * 100) / 100;
+          const cs = c.style ?? {};
+          const grow = growOf(cs);
+          if (grow > 0 && cs.width == null) {
+            const basis = (cs.flex ?? 0) > 0 ? flexBasis(cs, 'row') : c.modelRect.width;
+            c.modelRect.width = Math.round((basis + (availW * grow) / totalFlex) * 100) / 100;
             c.presentationRect = { ...c.modelRect };
           }
         }
@@ -370,28 +471,31 @@ export function applyReactNativeFlexLayout(
     const sizedByParent =
       !containerRect ||
       node.type === 'Text' ||
-      ((style.flex ?? 0) > 0 && parentDirection !== 'row') ||
+      (((style.flex ?? 0) > 0 || (style.flexGrow ?? 0) > 0) && parentDirection !== 'row') ||
       (parentDirection === 'row' &&
         !parentWraps &&
         (style.alignSelf ?? 'auto') === 'auto' &&
         (parentAlign ?? 'stretch') === 'stretch') ||
       (parentDirection === 'row' && !parentWraps && style.alignSelf === 'stretch');
     if (style.height == null && !sizedByParent && flowChildren.length > 0) {
-      const autoH = Math.max(0, contentH) + padTop + padBottom;
+      const autoH = clampSize(Math.max(0, contentH) + padTop + padBottom, style.minHeight, style.maxHeight);
       if (Math.abs(autoH - node.modelRect.height) > 1e-6) {
         node.modelRect.height = Math.round(autoH * 100) / 100;
         node.presentationRect = { ...node.modelRect };
         finalInnerH = Math.max(0, node.modelRect.height - padTop - padBottom);
       }
     }
-    const freeH = Math.max(0, finalInnerH - contentH);
+    // Yoga centres / end-aligns overflowing children too (negative free space); the space-*
+    // modes fall back to flex-start.
+    const remainingH = finalInnerH - contentH;
+    const freeH = Math.max(0, remainingH);
 
     let startY = innerY;
     let extraGap = 0;
     if (justify === 'center') {
-      startY = innerY + freeH / 2;
+      startY = innerY + remainingH / 2;
     } else if (justify === 'flex-end') {
-      startY = innerY + freeH;
+      startY = innerY + remainingH;
     } else if (justify === 'space-between' && flowChildren.length > 1) {
       extraGap = freeH / (flowChildren.length - 1);
     } else if (justify === 'space-around' && flowChildren.length > 0) {
@@ -507,14 +611,15 @@ export function applyReactNativeFlexLayout(
     const contentW =
       flowChildren.reduce((sum, c) => sum + marginLeft(c) + c.modelRect.width + marginRight(c), 0) +
       totalGap;
-    const freeW = Math.max(0, finalInnerW - contentW);
+    const remainingW = finalInnerW - contentW;
+    const freeW = Math.max(0, remainingW);
 
     let startX = innerX;
     let extraGap = 0;
     if (justify === 'center') {
-      startX = innerX + freeW / 2;
+      startX = innerX + remainingW / 2;
     } else if (justify === 'flex-end') {
-      startX = innerX + freeW;
+      startX = innerX + remainingW;
     } else if (justify === 'space-between' && flowChildren.length > 1) {
       extraGap = freeW / (flowChildren.length - 1);
     } else if (justify === 'space-around' && flowChildren.length > 0) {
@@ -524,11 +629,16 @@ export function applyReactNativeFlexLayout(
 
     let cursorX = startX;
     for (const child of flowChildren) {
-      let targetY = innerY;
-      if (align === 'center') {
-        targetY = innerY + (finalInnerH - child.modelRect.height) / 2;
-      } else if (align === 'flex-end') {
-        targetY = innerY + (finalInnerH - child.modelRect.height);
+      // Yoga aligns each item's margin box on the cross axis.
+      const cs = child.style ?? {};
+      const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+      const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
+      const childAlign = cs.alignSelf && cs.alignSelf !== 'auto' ? cs.alignSelf : align;
+      let targetY = innerY + mt;
+      if (childAlign === 'center') {
+        targetY = innerY + mt + (finalInnerH - mt - mb - child.modelRect.height) / 2;
+      } else if (childAlign === 'flex-end') {
+        targetY = innerY + finalInnerH - mb - child.modelRect.height;
       }
 
       const dx = cursorX + marginLeft(child) - child.modelRect.x;
@@ -566,24 +676,39 @@ export async function renderReactNativeScene(
   let screenLayout: LayoutNode;
   try {
     const viewport: Rect = { x: 0, y: 0, width: width, height: height };
-    const laidOutApp = applyReactNativeFlexLayout(
-      computeLayout(sceneTree as unknown as SceneNodeInput, viewport),
-      viewport
-    );
+    const layoutApp = () =>
+      applyReactNativeFlexLayout(
+        computeLayout(sceneTree as unknown as SceneNodeInput, viewport, { borderBox: true }),
+        viewport
+      );
+    let laidOutApp = layoutApp();
+    // As in RN, a SafeAreaView's insets follow from its frame, which follows from its insets: lay out
+    // again until they agree (a view's frame settles within a few passes).
+    for (let pass = 0; pass < MAX_SAFE_AREA_LAYOUT_PASSES && resolveSafeAreaViewInsets(sceneTree, laidOutApp, viewport); pass++) {
+      laidOutApp = layoutApp();
+    }
 
     const screenChildren: LayoutNode[] = [laidOutApp];
     if (options.includeStatusBar !== false) {
-      screenChildren.push(
+      const statusBarStyle = requestedStatusBarContentStyle() ?? (isDarkBg ? 'light' : 'dark');
+      const layoutStatusBar = (boltCutoutColor: string | undefined) =>
         computeLayout(
-          buildIOSStatusBar({
-            width: width,
-            style: isDarkBg ? 'light' : 'dark',
-            boltCutoutColor: isDarkBg ? rootBg : undefined,
-          }),
+          buildIOSStatusBar({ width: width, style: statusBarStyle, boltCutoutColor }),
           // buildIOSStatusBar draws the iPhone status bar, so its height is the iPhone preset's.
           { x: 0, y: 0, width: width, height: resolveDevicePreset('iphone-17-pro').statusBarHeight }
-        )
-      );
+        );
+      let statusBar = layoutStatusBar(isDarkBg ? rootBg : undefined);
+      // The light-content bolt is cut out of the battery fill, so it shows the app drawn behind it.
+      const bolt = statusBarStyle === 'light' ? findLayoutNodeByTestID(statusBar, 'ios-status-battery-bolt') : null;
+      const behindBolt = bolt
+        ? backdropColorAt(
+            laidOutApp,
+            bolt.modelRect.x + bolt.modelRect.width / 2,
+            bolt.modelRect.y + bolt.modelRect.height / 2
+          )
+        : undefined;
+      if (behindBolt) statusBar = layoutStatusBar(behindBolt);
+      screenChildren.push(statusBar);
     }
 
     screenLayout = {
@@ -615,6 +740,7 @@ export async function renderReactNativeScene(
     height: height,
     scale,
     backgroundColor,
+    imageCache: await loadRemoteImages(screenLayout),
   });
 
   return { layoutTree: screenLayout, render };
@@ -717,9 +843,13 @@ export async function runReactNativeApp(
     sceneTree = root.getSceneTree();
   }
   if (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string') {
+    const errors = root
+      .getErrors()
+      .map((e) => (e.error instanceof Error ? e.error.message : String(e.error)))
+      .join('; ');
     root.unmount();
     throw new Error(
-      `runReactNativeApp: App() from "${entryPath}" did not return a valid SceneNode`
+      `runReactNativeApp: App() from "${entryPath}" did not return a valid SceneNode${errors ? ` (React errors: ${errors})` : ''}`
     );
   }
 

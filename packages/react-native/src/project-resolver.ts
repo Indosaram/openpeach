@@ -85,6 +85,21 @@ const IGNORED_DIRS = new Set([
   'coverage',
 ]);
 
+/**
+ * Pure-JS UI libraries whose adapters are replaced by the real package when the project has it
+ * installed: they draw with RN primitives and Animated, which the runtime implements. Native-backed
+ * pieces stay adapted: @react-navigation/native-stack and expo-router's stacks and tabs draw UIKit
+ * views (react-native-screens), which the adapters render from measured iOS values.
+ */
+const REAL_JS_UI_PACKAGES = new Set([
+  'react-native-paper',
+  '@react-navigation/native',
+  '@react-navigation/core',
+  '@react-navigation/elements',
+  '@react-navigation/stack',
+  '@react-navigation/bottom-tabs',
+]);
+
 /** Core modules handled by OpenPeach's runtime, unified bridge registry, or Expo adapter shims. */
 const CORE_SHIMMED_PACKAGES = new Set([
   'react',
@@ -452,7 +467,8 @@ function extractExportTarget(exportsField: unknown): string | null {
 export function resolveLocalNodeModule(
   projectDir: string,
   specifier: string,
-  platform: 'ios' | 'android' | 'web' = 'ios'
+  platform: 'ios' | 'android' | 'web' = 'ios',
+  entry: 'source' | 'commonjs' = 'source'
 ): LocalPackageResolution | null {
   const parsed = parsePackageSpecifier(specifier);
   if (!parsed) return null;
@@ -489,6 +505,7 @@ export function resolveLocalNodeModule(
         main?: string;
         exports?: unknown;
       };
+      if (entry === 'commonjs' && typeof pkgJson.main === 'string') candidateEntries.push(pkgJson.main);
       if (typeof pkgJson['react-native'] === 'string') candidateEntries.push(pkgJson['react-native']);
       if (typeof pkgJson.module === 'string') candidateEntries.push(pkgJson.module);
       const exportTarget = extractExportTarget(pkgJson.exports);
@@ -1506,6 +1523,21 @@ export function createProjectResolverPlugin(
 ): BunPlugin {
   const assetMode: StaticAssetMode = options.assetMode ?? 'data-uri';
   const platform = options.platform ?? 'ios';
+  const extraSearchDirs = (options.extraNodeModulesDirs ?? []).map((d) => {
+    const resolvedOverlay = path.resolve(d);
+    return path.basename(resolvedOverlay) === 'node_modules'
+      ? path.dirname(resolvedOverlay)
+      : resolvedOverlay;
+  });
+  const usesRealPackage = (specifier: string): boolean => {
+    const parsed = parsePackageSpecifier(specifier);
+    return (
+      parsed !== null &&
+      REAL_JS_UI_PACKAGES.has(parsed.pkgName) &&
+      resolved.projectKind !== 'expo-router' &&
+      [resolved.projectDir, ...extraSearchDirs].some((dir) => resolveLocalNodeModule(dir, parsed.pkgName, platform) !== null)
+    );
+  };
 
   const getOrCreateAsset = (absPath: string): ResolvedProjectAsset | null => {
     const existing = resolved.assetsByAbsolutePath[absPath];
@@ -1561,10 +1593,11 @@ export function createProjectResolverPlugin(
       }));
 
       // 1c. react-native-paper Material Design adapter
-      build.onResolve({ filter: /^react-native-paper(\/.*)?$/ }, () => ({
-        path: 'react-native-paper',
-        namespace: 'openpeach-project-adapter',
-      }));
+      build.onResolve({ filter: /^react-native-paper(\/.*)?$/ }, (args) =>
+        usesRealPackage(args.path)
+          ? undefined
+          : { path: 'react-native-paper', namespace: 'openpeach-project-adapter' }
+      );
 
       // 1d. fetch-backed axios adapter (routes all HTTP calls through globalThis.fetch for NetworkReplayTape determinism)
       build.onResolve({ filter: /^axios$/ }, () => ({
@@ -1572,8 +1605,9 @@ export function createProjectResolverPlugin(
         namespace: 'openpeach-project-adapter',
       }));
 
-      // 2. @expo/vector-icons and subpaths (e.g. @expo/vector-icons/Ionicons)
-      build.onResolve({ filter: /^@expo\/vector-icons(\/.*)?$/ }, (args) => ({
+      // 2. @expo/vector-icons and subpaths (e.g. @expo/vector-icons/Ionicons), and the
+      // react-native-vector-icons family modules it wraps (same components, same fonts).
+      build.onResolve({ filter: /^(@expo\/vector-icons(\/.*)?|react-native-vector-icons\/[A-Za-z0-9]+)$/ }, (args) => ({
         path: args.path,
         namespace: 'openpeach-project-adapter',
       }));
@@ -1587,7 +1621,7 @@ export function createProjectResolverPlugin(
             /^(react-native-safe-area-context|expo|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|stack|elements|core)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar)$/,
         },
         (args) => {
-          if (hasImplementedBridge(args.path)) {
+          if (hasImplementedBridge(args.path) || usesRealPackage(args.path)) {
             return undefined;
           }
           return {
@@ -1843,6 +1877,12 @@ export function createProjectResolverPlugin(
           };
         }
 
+        if (args.path.startsWith('react-native-vector-icons/')) {
+          return {
+            contents: buildVectorIconsModuleSource(args.path.slice('react-native-vector-icons/'.length)),
+            loader: 'js',
+          };
+        }
         if (args.path === '@expo/vector-icons' || args.path.startsWith('@expo/vector-icons/')) {
           const subpath = args.path.includes('/') ? args.path.split('/').slice(2).join('/') : undefined;
           return {
@@ -1856,28 +1896,64 @@ export function createProjectResolverPlugin(
             return {
               contents: `
                 import React from 'react';
-                import { View, StyleSheet, SafeAreaInsetsContext } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import { View, StyleSheet, Dimensions, SafeAreaInsetsContext, DEFAULT_SAFE_AREA_INSETS } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
                 export { SafeAreaInsetsContext };
+                const windowFrame = () => {
+                  const { width, height } = Dimensions.get('window');
+                  return { x: 0, y: 0, width, height };
+                };
+                export const SafeAreaFrameContext = React.createContext(null);
+                export const initialWindowMetrics = { frame: windowFrame(), insets: { ...DEFAULT_SAFE_AREA_INSETS } };
+                export const initialWindowSafeAreaInsets = initialWindowMetrics.insets;
                 export function useSafeAreaInsets() {
                   return { ...React.useContext(SafeAreaInsetsContext) };
                 }
+                export const useSafeArea = useSafeAreaInsets;
+                export function useSafeAreaFrame() {
+                  return React.useContext(SafeAreaFrameContext) ?? windowFrame();
+                }
+                export function SafeAreaConsumer(props) {
+                  return props.children(useSafeAreaInsets());
+                }
+                export function withSafeAreaInsets(Component) {
+                  return React.forwardRef((props, ref) =>
+                    React.createElement(Component, { ...props, insets: useSafeAreaInsets(), ref })
+                  );
+                }
+                // SafeAreaView.tsx: edges default to all four; an edge left out keeps the style padding.
                 export function SafeAreaView(props = {}) {
                   const insets = useSafeAreaInsets();
-                  const flat = StyleSheet.flatten(props.style);
+                  const flat = StyleSheet.flatten(props.style) ?? {};
+                  const edges = props.edges ?? ['top', 'right', 'bottom', 'left'];
+                  const has = (e) => (Array.isArray(edges) ? edges.includes(e) : edges[e] != null && edges[e] !== 'off');
+                  const pad = (edge, key) => (has(edge) ? insets[edge] + (flat[key] ?? flat.padding ?? 0) : flat[key]);
                   return React.createElement(View, {
                     ...props,
                     testID: props.testID ?? 'safe-area-view',
                     style: {
-                      paddingTop: insets.top,
-                      paddingBottom: insets.bottom,
-                      paddingLeft: insets.left,
-                      paddingRight: insets.right,
                       ...flat,
+                      paddingTop: pad('top', 'paddingTop'),
+                      paddingRight: pad('right', 'paddingRight'),
+                      paddingBottom: pad('bottom', 'paddingBottom'),
+                      paddingLeft: pad('left', 'paddingLeft'),
                     },
                   });
                 }
-                export function SafeAreaProvider(props = {}) {
-                  return React.createElement(View, props);
+                // SafeAreaContext.tsx: the provider is a native view styled { flex: 1 } that publishes the
+                // window frame and the device insets to its subtree.
+                export function SafeAreaProvider({ children, style, initialMetrics, initialSafeAreaInsets, ...rest } = {}) {
+                  const parentInsets = React.useContext(SafeAreaInsetsContext);
+                  const insets = initialMetrics?.insets ?? initialSafeAreaInsets ?? parentInsets;
+                  const frame = initialMetrics?.frame ?? windowFrame();
+                  return React.createElement(
+                    View,
+                    { ...rest, style: [{ flex: 1 }, style] },
+                    React.createElement(
+                      SafeAreaFrameContext.Provider,
+                      { value: frame },
+                      React.createElement(SafeAreaInsetsContext.Provider, { value: insets }, children)
+                    )
+                  );
                 }
               `,
               loader: 'js',
@@ -2620,17 +2696,17 @@ export function createProjectResolverPlugin(
       // even when Bun.build runs inside a parent ESM workspace package).
       // Real paths: Bun reports resolveDir with symlinks resolved (e.g. macOS /var -> /private/var).
       const resolvedProjectRoot = fs.realpathSync(path.resolve(resolved.projectDir));
-      const resolvedProjectRootPrefix = resolvedProjectRoot.endsWith(path.sep)
-        ? resolvedProjectRoot
-        : `${resolvedProjectRoot}${path.sep}`;
+      // Metro applies platform extensions to every module it resolves, so the overlay node_modules
+      // (installed outside the project) get them too, e.g. @react-navigation's useDocumentTitle.native.js.
+      const platformResolvedRoots = [
+        resolvedProjectRoot,
+        ...extraSearchDirs.filter((d) => fs.existsSync(d)).map((d) => fs.realpathSync(d)),
+      ];
       build.onResolve({ filter: /^\.\.?\// }, (args) => {
         if (args.namespace !== 'file' || !args.resolveDir) return undefined;
         if (STATIC_ASSET_EXT_REGEX.test(args.path)) return undefined;
         const absResolveDir = fs.realpathSync(path.resolve(args.resolveDir));
-        if (
-          absResolveDir !== resolvedProjectRoot &&
-          !absResolveDir.startsWith(resolvedProjectRootPrefix)
-        ) {
+        if (!platformResolvedRoots.some((root) => absResolveDir === root || absResolveDir.startsWith(root + path.sep))) {
           return undefined;
         }
         const candidate = path.resolve(absResolveDir, args.path);
@@ -2642,12 +2718,6 @@ export function createProjectResolverPlugin(
       });
 
       // 8. Local project `node_modules` pure-JS package resolution (plus optional external overlay dirs)
-      const extraSearchDirs = (options.extraNodeModulesDirs ?? []).map((d) => {
-        const resolvedOverlay = path.resolve(d);
-        return path.basename(resolvedOverlay) === 'node_modules'
-          ? path.dirname(resolvedOverlay)
-          : resolvedOverlay;
-      });
       build.onResolve({ filter: /^[^./]/ }, (args) => {
         const parsed = parsePackageSpecifier(args.path);
         if (
@@ -2658,12 +2728,16 @@ export function createProjectResolverPlugin(
         ) {
           return undefined;
         }
-        const localPkg = resolveLocalNodeModule(resolved.projectDir, args.path, platform);
+        // Real UI packages load their CommonJS build: Metro executes CommonJS, where an import cycle
+        // (react-native-paper's theming <-> themes) reads a not-yet-initialised binding as undefined
+        // instead of throwing like ES modules do.
+        const entry = REAL_JS_UI_PACKAGES.has(parsed.pkgName) ? 'commonjs' : 'source';
+        const localPkg = resolveLocalNodeModule(resolved.projectDir, args.path, platform, entry);
         if (localPkg) {
           return { path: localPkg.entryPath };
         }
         for (const overlayDir of extraSearchDirs) {
-          const overlayPkg = resolveLocalNodeModule(overlayDir, args.path, platform);
+          const overlayPkg = resolveLocalNodeModule(overlayDir, args.path, platform, entry);
           if (overlayPkg) {
             return { path: overlayPkg.entryPath };
           }

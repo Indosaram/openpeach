@@ -345,6 +345,7 @@ export const DEFAULT_BRIDGE_REGISTRY_ENTRIES: readonly BridgeRegistryEntry[] = [
       'dispatchGesturePointerEvent',
       'GestureHandlerRootView',
       'GestureDetector',
+      'PanGestureHandler',
       'useTapGesture',
       'usePanGesture',
       'usePinchGesture',

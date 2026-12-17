@@ -15,7 +15,7 @@ import {
   NoEventPriority,
 } from 'react-reconciler/constants';
 import {
-  Animated,
+  AnimatedNode,
   DEFAULT_SAFE_AREA_INSETS,
   SafeAreaInsetsContext,
   setWindowDimensions,
@@ -31,6 +31,8 @@ import {
   type ReanimatedStyleHandle,
 } from './bridges/reanimated.ts';
 import type { SafeAreaInsets } from '../../core/src/device-presets.ts';
+import { parseColorRGBA } from '../../core/src/color.ts';
+import { setAnimationFrameBatcher } from './animated.ts';
 
 // ============================================================================
 // Types
@@ -58,6 +60,8 @@ export interface OpenPeachContainer {
   /** Safe-area insets applied by `SafeAreaView` (the active device profile's `safeArea`). */
   safeArea: SafeAreaInsets;
   onCommit?: (scene: SceneNode | null, container: OpenPeachContainer) => void;
+  /** Pending `waitForScene` checks, run after every commit. */
+  commitListeners: Set<(scene: SceneNode | null) => void>;
 }
 
 export interface CreateOpenPeachRootOptions {
@@ -100,6 +104,11 @@ export interface OpenPeachRoot {
   getErrors(): readonly OpenPeachErrorRecord[];
   /** Execute a state update callback and synchronously flush renders + passive effects. */
   flushSync<R>(fn: () => R): R;
+  /**
+   * Resolves with the scene once the current tree, or the tree of a later commit, satisfies
+   * `predicate`; rejects if no commit does within `timeoutMs`.
+   */
+  waitForScene(predicate: (scene: SceneNode) => boolean, options: { timeoutMs: number }): Promise<SceneNode>;
   /** Underlying container state. */
   readonly container: OpenPeachContainer;
 }
@@ -191,7 +200,7 @@ function parseAngleToRadians(raw: unknown): number | undefined {
 }
 
 function unwrapAnimatedScalar(v: unknown): unknown {
-  if (v instanceof Animated.Value) return v.getValue();
+  if (v instanceof AnimatedNode) return v.__getValue();
   if (isSharedValue(v)) return v.value;
   return v;
 }
@@ -337,6 +346,16 @@ function normalizeSceneType(type: string): SceneNode['type'] {
   }
 }
 
+const SAFE_AREA_IGNORED_PADDING = [
+  'padding',
+  'paddingVertical',
+  'paddingHorizontal',
+  'paddingTop',
+  'paddingBottom',
+  'paddingLeft',
+  'paddingRight',
+] as const;
+
 function resolveStyleProp(style?: StyleProp<SceneStyle>): SceneStyle {
   const flat = StyleSheet.flatten(style);
   const resolved: SceneStyle = {};
@@ -359,7 +378,61 @@ function resolveStyleProp(style?: StyleProp<SceneStyle>): SceneStyle {
     }
     resolved[k] = v;
   }
+  resolveYogaLtrEdgesAndFlex(resolved);
+  resolveLayerShadow(resolved);
   return resolved;
+}
+
+/**
+ * RCTView hands the shadow props to its CALayer: `shadowOpacity` (CALayer default 0, so a lone
+ * `shadowColor` casts nothing) scales the colour's alpha, `shadowOffset` is a { width, height }
+ * object (CALayer default 0, -3) and `shadowRadius` defaults to 3.
+ */
+function resolveLayerShadow(style: SceneStyle): void {
+  const record = style as Record<string, unknown>;
+  if (record.shadowColor === undefined && record.shadowOpacity === undefined && record.shadowOffset === undefined) {
+    return;
+  }
+  const opacity = typeof record.shadowOpacity === 'number' ? record.shadowOpacity : 0;
+  const offset = record.shadowOffset as { width?: number; height?: number } | undefined;
+  delete record.shadowOpacity;
+  delete record.shadowOffset;
+  if (typeof record.shadowColor !== 'string' || opacity <= 0) {
+    delete record.shadowColor;
+    delete record.shadowRadius;
+    return;
+  }
+  const [r, g, b, a] = parseColorRGBA(record.shadowColor);
+  record.shadowColor = `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${a * Math.min(1, opacity)})`;
+  record.shadowOffsetX = offset?.width ?? 0;
+  record.shadowOffsetY = offset?.height ?? -3;
+  record.shadowRadius = typeof record.shadowRadius === 'number' ? record.shadowRadius : 3;
+}
+
+/**
+ * Yoga resolves `*Start` / `*End` edges by layout direction (LTR here, as I18nManager reports) and
+ * lets them win over Left / Right; and `flexGrow: g` on a zero `flexBasis` is exactly `flex: g`
+ * (YGResolveFlexGrow / YGNodeResolveFlexBasis), the form the layout engine distributes.
+ */
+function resolveYogaLtrEdgesAndFlex(style: SceneStyle): void {
+  const edges: Array<[string, string]> = [
+    ['marginStart', 'marginLeft'],
+    ['marginEnd', 'marginRight'],
+    ['paddingStart', 'paddingLeft'],
+    ['paddingEnd', 'paddingRight'],
+    ['start', 'left'],
+    ['end', 'right'],
+  ];
+  const record = style as Record<string, unknown>;
+  for (const [logical, physical] of edges) {
+    const value = record[logical];
+    if (typeof value !== 'number') continue;
+    record[physical] = value;
+    delete record[logical];
+  }
+  if (record.flexBasis === 0 && typeof record.flexGrow === 'number' && record.flexGrow > 0) {
+    record.flex = record.flexGrow;
+  }
 }
 
 function collectTextContent(node: SceneNode): string {
@@ -371,6 +444,21 @@ function collectTextContent(node: SceneNode): string {
     out += collectTextContent(child);
   }
   return out;
+}
+
+function recursiveAccessibilityLabel(node: SceneNode): string | undefined {
+  const labels: string[] = [];
+  const visit = (n: SceneNode) => {
+    for (const child of n.children) {
+      if (child.type === 'Text') {
+        if (child.accessibilityLabel) labels.push(child.accessibilityLabel);
+      } else {
+        visit(child);
+      }
+    }
+  };
+  visit(node);
+  return labels.length > 0 ? labels.join(' ') : undefined;
 }
 
 function syncTextAncestors(node: SceneNode | undefined): void {
@@ -565,15 +653,19 @@ function applyPropsToSceneNode(
       (props.safeAreaInsets as SafeAreaInsets | undefined) ??
       instanceSafeAreaMap.get(node) ??
       DEFAULT_SAFE_AREA_INSETS;
+    // RCTSafeAreaShadowView ignores padding styles: its padding is the window insets its frame
+    // overlaps. Start from the full insets (exact for a full-window view); the renderer refines them
+    // from the laid-out frame (resolveSafeAreaViewInsets).
+    const style: SceneStyle = { flexDirection: 'column', ...resolvedStyle };
+    for (const key of SAFE_AREA_IGNORED_PADDING) delete (style as Record<string, unknown>)[key];
     node.style = {
-      flex: 1,
-      flexDirection: 'column',
+      ...style,
       paddingTop: insets.top,
       paddingBottom: insets.bottom,
-      ...(insets.left ? { paddingLeft: insets.left } : {}),
-      ...(insets.right ? { paddingRight: insets.right } : {}),
-      ...resolvedStyle,
+      paddingLeft: insets.left,
+      paddingRight: insets.right,
     };
+    node.safeAreaWindowInsets = insets;
   } else if (sceneType === 'View') {
     node.style = {
       flexDirection: 'column',
@@ -688,7 +780,18 @@ function applyPropsToSceneNode(
     }
   } else if (sceneType === 'Button') {
     node.accessibilityRole = props.accessibilityRole ?? 'button';
-    node.accessibilityLabel = props.accessibilityLabel;
+    delete node.accessibilityLabel;
+    if (props.accessibilityLabel !== undefined) {
+      node.accessibilityLabel = props.accessibilityLabel;
+    } else {
+      // An accessible RCTView without a label reads its descendants' labels
+      // (RCTRecursiveAccessibilityLabel), so a pressable is named by the text inside it.
+      Object.defineProperty(node, 'accessibilityLabel', {
+        get: () => recursiveAccessibilityLabel(node),
+        enumerable: true,
+        configurable: true,
+      });
+    }
     node.text = props.text ?? props.title;
   } else if (sceneType === 'TextInput') {
     const rawVal = props.value ?? props.defaultValue ?? props.text ?? '';
@@ -867,6 +970,10 @@ const hostConfig: ReactReconciler.HostConfig<
     container.commitVersion += 1;
     if (!container.unmounted && container.onCommit) {
       container.onCommit(resolveContainerSceneTree(container), container);
+    }
+    if (!container.unmounted && container.commitListeners.size > 0) {
+      const scene = resolveContainerSceneTree(container);
+      for (const listener of [...container.commitListeners]) listener(scene);
     }
   },
   preparePortalMount() {},
@@ -1076,6 +1183,9 @@ export function flushSync<R>(fn?: () => R): R {
   }
 }
 
+// Animated re-renders the components one frame touches; commit them together, like a native frame.
+setAnimationFrameBatcher((run) => flushSync(run));
+
 function describeInvalidRootElement(element: unknown): string {
   if (typeof element === 'function') {
     return `function ${element.name || '(anonymous)'} — wrap with React.createElement(...)`;
@@ -1130,6 +1240,7 @@ export function createOpenPeachRoot(
     errors: [],
     safeArea: options.safeArea ?? DEFAULT_SAFE_AREA_INSETS,
     onCommit: options.onCommit,
+    commitListeners: new Set(),
   };
 
   const onUncaughtError = (
@@ -1244,6 +1355,28 @@ export function createOpenPeachRoot(
 
     flushSync<R>(fn: () => R): R {
       return flushSync(fn);
+    },
+
+    waitForScene(predicate, { timeoutMs }): Promise<SceneNode> {
+      const current = resolveContainerSceneTree(container);
+      if (current && predicate(current)) return Promise.resolve(current);
+      return new Promise((resolve, reject) => {
+        const settle = () => {
+          clearTimeout(timer);
+          container.commitListeners.delete(listener);
+        };
+        const listener = (scene: SceneNode | null) => {
+          if (scene && predicate(scene)) {
+            settle();
+            resolve(scene);
+          }
+        };
+        const timer = setTimeout(() => {
+          settle();
+          reject(new Error(`waitForScene: no commit matched within ${timeoutMs} ms`));
+        }, timeoutMs);
+        container.commitListeners.add(listener);
+      });
     },
   };
 

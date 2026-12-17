@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import React from 'react';
 import {
   clearRegisteredSkiaFonts,
   getRegisteredSkiaFonts,
 } from '../../core/src/skia-renderer.ts';
 import {
   BRIDGE_REGISTRY,
+  DEFAULT_SAFE_AREA_INSETS,
   EXPO_CORE_BRIDGE_PATH,
   STORAGE_BRIDGE_PATH,
   bundleReactNativeApp,
@@ -22,6 +24,7 @@ import {
   resetMockBridgeBus,
   type BridgeCallLogEntry,
 } from '../src/index.ts';
+import { renderToSceneTree } from '../src/reconciler.ts';
 
 const createdTempDirs: string[] = [];
 
@@ -383,10 +386,12 @@ export function invokeUnimplemented() {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Unimpl from 'react-native-unimplemented-xyz';
 
-export function checkTiers() {
-  const insets = useSafeAreaInsets();
-  const res = Unimpl.ping();
-  return { insets, res };
+export const observed = {};
+
+export function TierProbe() {
+  observed.insets = useSafeAreaInsets();
+  observed.res = Unimpl.ping();
+  return null;
 }
 `,
         'utf8'
@@ -402,15 +407,18 @@ export function checkTiers() {
         ]);
 
         const mod = await bundled.loadModule<{
-          checkTiers: () => {
-            insets: { top: number; bottom: number; left: number; right: number };
-            res: unknown;
+          TierProbe: () => null;
+          observed: {
+            insets?: { top: number; bottom: number; left: number; right: number };
+            res?: unknown;
           };
         }>();
 
-        const out = mod.checkTiers();
-        expect(out.insets).toEqual({ top: 62, bottom: 34, left: 0, right: 0 });
-        expect(out.res).toBeUndefined();
+        // Hooks only run inside a render, as in a real app.
+        renderToSceneTree(React.createElement(mod.TierProbe));
+        expect(mod.observed.insets).toEqual({ ...DEFAULT_SAFE_AREA_INSETS });
+        expect('res' in mod.observed).toBe(true);
+        expect(mod.observed.res).toBeUndefined();
       } finally {
         warnSpy.mockRestore();
       }

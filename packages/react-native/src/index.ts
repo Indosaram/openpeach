@@ -28,7 +28,49 @@ import {
 } from '../../core/src/theme-tokens.ts';
 import { Linking } from './bridges/expo-core.ts';
 import {
+  AnimatedEvent,
+  AnimatedInterpolation,
+  AnimatedNode,
+  AnimatedValue,
+  AnimatedValueXY,
+  add,
+  attachNativeEvent,
+  createAnimatedComponent,
+  decay,
+  delay,
+  diffClamp,
+  divide,
+  event,
+  forkEvent,
+  loop,
+  modulo,
+  multiply,
+  parallel,
+  resolveAnimatedProps,
+  sequence,
+  setAnimatedInteractionHooks,
+  spring,
+  stagger,
+  subtract,
+  timing,
+  unforkEvent,
+} from './animated.ts';
+
+export {
+  AnimatedNode,
+  AnimatedValue,
+  Easing,
+  createManualFrameDriver,
+  setAnimationFrameDriver,
+  getAnimationFrameDriver,
+  type AnimationFrameDriver,
+  type ManualFrameDriver,
+  type CompositeAnimation,
+  type EndResult,
+} from './animated.ts';
+import {
   DEFAULT_DEVICE_PRESET_ID,
+  IOS_SWITCH_MEASUREMENT,
   resolveDevicePreset,
   type SafeAreaInsets,
 } from '../../core/src/device-presets.ts';
@@ -125,6 +167,11 @@ export interface SceneNode {
   svgPath?: string;
   vectorDrawList?: VectorDrawList;
   props?: SceneNodeProps;
+  /**
+   * Set on a `SafeAreaView`: the window's safe-area insets. Like RCTSafeAreaView, its padding is
+   * the part of those insets its own frame overlaps (resolved after layout), not its style padding.
+   */
+  safeAreaWindowInsets?: SafeAreaInsets;
   accessibilityRole?: string;
   accessibilityLabel?: string;
   scrollOffset?: number;
@@ -168,8 +215,8 @@ function normalizeChildren(children: SceneChild[]): SceneNode[] {
 }
 
 function resolveAnimatedValue(val: unknown): unknown {
-  if (val instanceof AnimatedValue) {
-    return val.getValue();
+  if (val instanceof AnimatedNode) {
+    return val.__getValue();
   }
   return val;
 }
@@ -191,18 +238,28 @@ export type NamedStyles<T> = { [P in keyof T]: SceneStyle };
 
 const DEFAULT_PIXEL_RATIO = resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).scale;
 
+const ABSOLUTE_FILL = Object.freeze({
+  position: 'absolute' as const,
+  top: 0,
+  right: 0,
+  bottom: 0,
+  left: 0,
+});
+
 export const StyleSheet = {
   // React Native: `PixelRatio.roundToNearestPixel(0.4)`, or one physical pixel when that rounds to 0.
   hairlineWidth:
     Math.round(0.4 * DEFAULT_PIXEL_RATIO) / DEFAULT_PIXEL_RATIO || 1 / DEFAULT_PIXEL_RATIO,
 
-  absoluteFillObject: Object.freeze({
-    position: 'absolute' as const,
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-  }),
+  absoluteFillObject: ABSOLUTE_FILL,
+  // RN registers absoluteFillObject as a style; here a style is its object.
+  absoluteFill: ABSOLUTE_FILL,
+
+  /** Two styles as one: the pair, or whichever one is set (StyleSheet.compose). */
+  compose<S>(style1: StyleProp<S> | null | undefined, style2: StyleProp<S> | null | undefined): StyleProp<S> | null | undefined {
+    if (style1 != null && style2 != null) return [style1, style2] as unknown as StyleProp<S>;
+    return style1 != null ? style1 : style2;
+  },
 
   create<T extends NamedStyles<T>>(styles: T): Readonly<T> {
     const frozen: Record<string, SceneStyle> = {};
@@ -223,7 +280,7 @@ export const StyleSheet = {
  */
 export type AnimatedSceneStyle = {
   [K in keyof SceneStyle]: number extends NonNullable<SceneStyle[K]>
-    ? SceneStyle[K] | AnimatedValue
+    ? SceneStyle[K] | AnimatedNode
     : SceneStyle[K];
 };
 
@@ -258,19 +315,11 @@ export interface ViewProps {
   children?: SceneChild;
 }
 
-export interface AnimatedViewProps extends Omit<ViewProps, 'style'> {
-  style?: StyleProp<AnimatedSceneStyle>;
-}
-
 export function View(props: ViewProps = {}, ...children: SceneChild[]): SceneNode {
   return buildView(props, children);
 }
 
-function AnimatedView(props: AnimatedViewProps = {}, ...children: SceneChild[]): SceneNode {
-  return buildView(props, children);
-}
-
-function buildView(props: AnimatedViewProps, children: SceneChild[]): SceneNode {
+function buildView(props: ViewProps, children: SceneChild[]): SceneNode {
   if (isInsideReactRender()) {
     return React.createElement('View', props as Record<string, unknown>) as unknown as SceneNode;
   }
@@ -636,11 +685,45 @@ export function SafeAreaView(
   };
 }
 
-export function StatusBar(_props: Record<string, unknown> = {}): SceneNode[] {
+export type StatusBarStyle = 'default' | 'light-content' | 'dark-content';
+
+// Libraries/Components/StatusBar/StatusBar.js: every mounted <StatusBar> pushes its props on a stack
+// and the newest entry that sets a value wins over the defaults set by StatusBar.setBarStyle.
+const statusBarPropsStack: Array<{ barStyle?: StatusBarStyle }> = [];
+let statusBarDefaultBarStyle: StatusBarStyle = 'default';
+
+function useStatusBarEntry(barStyle: StatusBarStyle | undefined): void {
+  const entry = React.useRef<{ barStyle?: StatusBarStyle }>({}).current;
+  React.useLayoutEffect(() => {
+    entry.barStyle = barStyle;
+  }, [entry, barStyle]);
+  React.useLayoutEffect(() => {
+    statusBarPropsStack.push(entry);
+    return () => {
+      statusBarPropsStack.splice(statusBarPropsStack.indexOf(entry), 1);
+    };
+  }, [entry]);
+}
+
+export function StatusBar(props: { barStyle?: StatusBarStyle } & Record<string, unknown> = {}): SceneNode[] {
   if (isInsideReactRender()) {
+    useStatusBarEntry(props.barStyle);
     return null as unknown as SceneNode[];
   }
   return [];
+}
+StatusBar.setBarStyle = (style: StatusBarStyle): void => {
+  statusBarDefaultBarStyle = style;
+};
+
+/**
+ * The status bar content style the app asked for ('light-content' -> 'light', 'dark-content' ->
+ * 'dark'), or undefined while it is 'default'.
+ */
+export function requestedStatusBarContentStyle(): 'light' | 'dark' | undefined {
+  const fromStack = statusBarPropsStack.findLast((e) => e.barStyle !== undefined)?.barStyle;
+  const barStyle = fromStack ?? statusBarDefaultBarStyle;
+  return barStyle === 'light-content' ? 'light' : barStyle === 'dark-content' ? 'dark' : undefined;
 }
 
 export type ImageSourcePropType =
@@ -952,127 +1035,339 @@ export function FlatList<ItemT>(props: FlatListProps<ItemT>): SceneNode {
 }
 
 // ============================================================================
-// Animated (CoreAnimation-compatible damped harmonic oscillator spring)
+// Animated (RN 0.70 semantics, ./animated.ts)
 // ============================================================================
 
-export type AnimatedListener = (event: { value: number }) => void;
-
-export class AnimatedValue {
-  private value: number;
-  private listeners = new Map<string, AnimatedListener>();
-  private nextListenerId = 1;
-
-  constructor(initialValue: number) {
-    this.value = initialValue;
-  }
-
-  getValue(): number {
-    return this.value;
-  }
-
-  setValue(next: number): void {
-    this.value = next;
-    for (const listener of this.listeners.values()) {
-      listener({ value: next });
+/**
+ * Animated host components keep the SceneNode-builder call form outside React rendering
+ * (`Animated.View({ style: { translateY } })` resolves the values once); inside React they are
+ * `createAnimatedComponent` wrappers that re-render when their values change.
+ */
+function animatedHost<P extends object>(
+  Host: (props: P, ...children: SceneChild[]) => SceneNode
+): (props?: P, ...children: SceneChild[]) => SceneNode {
+  const Wrapped = createAnimatedComponent(Host as unknown as React.ComponentType<P>);
+  function AnimatedHost(props: P = {} as P, ...children: SceneChild[]): SceneNode {
+    if (!isInsideReactRender()) {
+      return Host(resolveAnimatedProps(props as Record<string, unknown>) as P, ...children);
     }
+    return Wrapped(props as P & Record<string, unknown>) as unknown as SceneNode;
   }
-
-  addListener(callback: AnimatedListener): string {
-    const id = `anim_listener_${this.nextListenerId++}`;
-    this.listeners.set(id, callback);
-    return id;
-  }
-
-  removeListener(id: string): void {
-    this.listeners.delete(id);
-  }
-
-  removeAllListeners(): void {
-    this.listeners.clear();
-  }
-}
-
-export interface SpringAnimationConfig {
-  toValue: number;
-  stiffness?: number;
-  damping?: number;
-  mass?: number;
-  velocity?: number;
-  precision?: number;
-}
-
-export interface CompositeAnimation {
-  start: (callback?: (result: { finished: boolean }) => void) => void;
-  stop: () => void;
-  step: (dtSec: number) => { value: number; velocity: number; settled: boolean };
-}
-
-function springAnimation(
-  animatedValue: AnimatedValue,
-  config: SpringAnimationConfig
-): CompositeAnimation {
-  const stiffness = config.stiffness ?? 260;
-  const damping = config.damping ?? 26;
-  const mass = Math.max(0.001, config.mass ?? 1);
-  const precision = config.precision ?? 0.01;
-  let velocity = config.velocity ?? 0;
-  let stopped = false;
-
-  const step = (dtSec: number) => {
-    const clampedDt = Math.min(Math.max(dtSec, 0.001), 0.05);
-    const current = animatedValue.getValue();
-    const displacement = current - config.toValue;
-    const acceleration = (-stiffness * displacement - damping * velocity) / mass;
-
-    const nextVelocity = velocity + acceleration * clampedDt;
-    const nextValue = current + nextVelocity * clampedDt;
-
-    const settled =
-      Math.abs(nextValue - config.toValue) <= precision &&
-      Math.abs(nextVelocity) <= precision;
-
-    velocity = settled ? 0 : nextVelocity;
-    const finalValue = settled ? config.toValue : nextValue;
-    animatedValue.setValue(finalValue);
-
-    return { value: finalValue, velocity, settled };
-  };
-
-  return {
-    step,
-    stop() {
-      stopped = true;
-    },
-    start(callback) {
-      stopped = false;
-      const dt = 1 / 60;
-      let settled = false;
-      for (let i = 0; i < 600; i++) {
-        if (stopped) {
-          callback?.({ finished: false });
-          return;
-        }
-        const res = step(dt);
-        if (res.settled) {
-          settled = true;
-          break;
-        }
-      }
-      if (!settled && !stopped) {
-        animatedValue.setValue(config.toValue);
-        settled = true;
-      }
-      callback?.({ finished: settled });
-    },
-  };
+  AnimatedHost.displayName = Wrapped.displayName;
+  return AnimatedHost;
 }
 
 export const Animated = {
   Value: AnimatedValue,
-  spring: springAnimation,
-  View: AnimatedView,
-  Text,
+  ValueXY: AnimatedValueXY,
+  Interpolation: AnimatedInterpolation,
+  Node: AnimatedNode,
+  Event: AnimatedEvent,
+  decay,
+  timing,
+  spring,
+  add,
+  subtract,
+  divide,
+  multiply,
+  modulo,
+  diffClamp,
+  delay,
+  sequence,
+  parallel,
+  stagger,
+  loop,
+  event,
+  createAnimatedComponent,
+  attachNativeEvent,
+  forkEvent,
+  unforkEvent,
+  View: animatedHost(View),
+  Text: animatedHost(Text as (props: TextProps, ...children: SceneChild[]) => SceneNode),
+  Image: animatedHost(Image),
+  ScrollView: animatedHost(ScrollView),
+  FlatList: animatedHost(FlatList as (props: FlatListProps<unknown>) => SceneNode),
 };
+
+// ============================================================================
+// Platform services without native UI here: I18nManager, Keyboard, BackHandler, AccessibilityInfo,
+// UIManager, findNodeHandle
+// ============================================================================
+
+/** I18nManager on an LTR (en_US) device, as the simulator captures run. */
+export const I18nManager = {
+  isRTL: false,
+  doLeftAndRightSwapInRTL: true,
+  getConstants: () => ({ isRTL: false, doLeftAndRightSwapInRTL: true, localeIdentifier: 'en_US' }),
+  allowRTL(_allow: boolean): void {},
+  forceRTL(_force: boolean): void {},
+  swapLeftAndRightInRTL(_swap: boolean): void {},
+};
+
+type Subscription = { remove: () => void };
+function listenerRegistry<E extends string>() {
+  const listeners = new Map<E, Set<(...args: any[]) => unknown>>();
+  return {
+    add(event: E, listener: (...args: any[]) => unknown): Subscription {
+      if (!listeners.has(event)) listeners.set(event, new Set());
+      listeners.get(event)!.add(listener);
+      return { remove: () => listeners.get(event)?.delete(listener) };
+    },
+    remove(event: E, listener: (...args: any[]) => unknown): void {
+      listeners.get(event)?.delete(listener);
+    },
+    clear(event?: E): void {
+      if (event) listeners.delete(event);
+      else listeners.clear();
+    },
+    emit(event: E, ...args: unknown[]): unknown[] {
+      return [...(listeners.get(event) ?? [])].map((l) => l(...args));
+    },
+  };
+}
+
+const keyboardListeners = listenerRegistry<string>();
+/** No software keyboard is shown in a render: it never becomes visible and reports no metrics. */
+export const Keyboard = {
+  addListener: (event: string, listener: (e: unknown) => void) => keyboardListeners.add(event, listener),
+  removeListener: (event: string, listener: (e: unknown) => void) => keyboardListeners.remove(event, listener),
+  removeAllListeners: (event?: string) => keyboardListeners.clear(event),
+  dismiss(): void {},
+  isVisible: () => false,
+  metrics: () => undefined,
+  scheduleLayoutAnimation(_event: unknown): void {},
+};
+
+const backHandlerListeners = listenerRegistry<'hardwareBackPress'>();
+/** BackHandler (iOS has no hardware back button; listeners run only when invoked explicitly). */
+export const BackHandler = {
+  addEventListener: (event: 'hardwareBackPress', handler: () => boolean | null | undefined) =>
+    backHandlerListeners.add(event, handler),
+  removeEventListener: (event: 'hardwareBackPress', handler: () => boolean | null | undefined) =>
+    backHandlerListeners.remove(event, handler),
+  exitApp(): void {},
+};
+
+const accessibilityListeners = listenerRegistry<string>();
+/** VoiceOver, Reduce Motion and the other accessibility settings are off in the simulator captures. */
+export const AccessibilityInfo = {
+  isScreenReaderEnabled: () => Promise.resolve(false),
+  isReduceMotionEnabled: () => Promise.resolve(false),
+  isBoldTextEnabled: () => Promise.resolve(false),
+  isGrayscaleEnabled: () => Promise.resolve(false),
+  isInvertColorsEnabled: () => Promise.resolve(false),
+  isReduceTransparencyEnabled: () => Promise.resolve(false),
+  addEventListener: (event: string, handler: (enabled: boolean) => void) => accessibilityListeners.add(event, handler),
+  announceForAccessibility(_announcement: string): void {},
+  setAccessibilityFocus(_reactTag: number): void {},
+};
+
+/** UIManager: only the host components registered here exist as native view managers. */
+export const UIManager = {
+  getViewManagerConfig: (_viewManagerName: string): null => null,
+  hasViewManagerConfig: (_viewManagerName: string) => false,
+  setLayoutAnimationEnabledExperimental(_enabled: boolean): void {},
+};
+
+/** The host instance of a ref (OpenPeach hosts are SceneNodes, which stand in for native tags). */
+export function findNodeHandle(componentOrHandle: unknown): unknown {
+  return componentOrHandle ?? null;
+}
+
+/**
+ * TouchableWithoutFeedback adds no view: it attaches its press handlers to its only child
+ * (Libraries/Components/Touchable/TouchableWithoutFeedback.js clones the child).
+ */
+export function TouchableWithoutFeedback(props: {
+  children?: React.ReactNode;
+  onPress?: (e?: unknown) => void;
+  onPressIn?: (e?: unknown) => void;
+  onPressOut?: (e?: unknown) => void;
+  onLongPress?: (e?: unknown) => void;
+  disabled?: boolean;
+  testID?: string;
+  accessibilityLabel?: string;
+  accessibilityRole?: string;
+}) {
+  const child = React.Children.only(props.children) as React.ReactElement<Record<string, unknown>>;
+  const disabled = Boolean(props.disabled);
+  return React.cloneElement(child, {
+    onPress: disabled ? undefined : props.onPress,
+    onPressIn: disabled ? undefined : props.onPressIn,
+    onPressOut: disabled ? undefined : props.onPressOut,
+    onLongPress: disabled ? undefined : props.onLongPress,
+    testID: props.testID ?? child.props.testID,
+    accessibilityLabel: props.accessibilityLabel ?? child.props.accessibilityLabel,
+    accessibilityRole: props.accessibilityRole ?? child.props.accessibilityRole,
+  });
+}
+
+// ============================================================================
+// Switch (Libraries/Components/Switch/Switch.js -> RCTSwitch, a UISwitch)
+// ============================================================================
+
+export interface SwitchProps {
+  value?: boolean;
+  disabled?: boolean;
+  onValueChange?: (value: boolean) => void;
+  onChange?: (event: { nativeEvent: { value: boolean } }) => void;
+  thumbColor?: string;
+  trackColor?: { true?: string | null; false?: string | null };
+  ios_backgroundColor?: string;
+  style?: StyleProp<SceneStyle>;
+  testID?: string;
+  accessibilityLabel?: string;
+}
+
+const rgbaCss = (c: readonly number[], a = 1) => `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${a})`;
+
+/**
+ * Yoga sizes the switch view to { width: 51, height: 31 }; the UISwitch inside keeps its measured
+ * size at that frame's origin (IOS_SWITCH_MEASUREMENT), so it can overhang the Yoga box.
+ */
+export function Switch(props: SwitchProps = {}): SceneNode {
+  const m = IOS_SWITCH_MEASUREMENT;
+  const on = props.value === true;
+  const flat = StyleSheet.flatten(props.style);
+  const toggle = () => {
+    const next = !on;
+    props.onChange?.({ nativeEvent: { value: next } });
+    props.onValueChange?.(next);
+  };
+  const track = (key: string, color: string) =>
+    View({
+      key,
+      style: {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        width: m.widthPt,
+        height: m.heightPt,
+        borderRadius: m.trackCornerRadiusPt,
+        backgroundColor: color,
+      },
+    });
+  return View(
+    {
+      testID: props.testID,
+      accessibilityRole: 'switch',
+      accessibilityLabel: props.accessibilityLabel,
+      onPress: props.disabled ? undefined : toggle,
+      style: {
+        width: 51,
+        height: 31,
+        ...flat,
+        ...(props.ios_backgroundColor == null ? {} : { backgroundColor: props.ios_backgroundColor, borderRadius: 16 }),
+      },
+      children: [
+        track('track', rgbaCss(m.baseTrackColor, m.baseTrackAlpha)),
+        on ? track('tint', props.trackColor?.true ?? rgbaCss(m.defaultOnTintColor)) : null,
+        View({
+      key: 'thumb',
+      style: {
+        position: 'absolute',
+        left: on ? m.widthPt - m.thumbInsetPt - m.thumbWidthPt : m.thumbInsetPt,
+        top: m.thumbInsetPt,
+        width: m.thumbWidthPt,
+        height: m.thumbHeightPt,
+        borderRadius: m.thumbHeightPt / 2,
+            backgroundColor: props.thumbColor ?? rgbaCss(m.defaultThumbColor),
+          },
+        }),
+      ],
+    } as ViewProps
+  );
+}
+
+// ============================================================================
+// InteractionManager (Libraries/Interaction/InteractionManager.js)
+// ============================================================================
+
+type InteractionTask = (() => unknown) | { run: () => unknown; name?: string } | { gen: () => Promise<unknown>; name?: string };
+
+const interactionSet = new Set<number>();
+const addInteractionSet = new Set<number>();
+const deleteInteractionSet = new Set<number>();
+const interactionTaskQueue: InteractionTask[] = [];
+const interactionListeners: Record<string, Set<() => void>> = { interactionStart: new Set(), interactionComplete: new Set() };
+let interactionUpdateScheduled = false;
+let interactionTaskRunning = false;
+let nextInteractionHandle = 0;
+
+function scheduleInteractionUpdate(): void {
+  if (interactionUpdateScheduled) return;
+  interactionUpdateScheduled = true;
+  setImmediate(processInteractionUpdate);
+}
+
+function processInteractionUpdate(): void {
+  interactionUpdateScheduled = false;
+  const interactionCount = interactionSet.size;
+  addInteractionSet.forEach((h) => interactionSet.add(h));
+  deleteInteractionSet.forEach((h) => interactionSet.delete(h));
+  const nextInteractionCount = interactionSet.size;
+  if (interactionCount !== 0 && nextInteractionCount === 0) {
+    interactionListeners.interactionComplete!.forEach((l) => l());
+  } else if (interactionCount === 0 && nextInteractionCount !== 0) {
+    interactionListeners.interactionStart!.forEach((l) => l());
+  }
+  addInteractionSet.clear();
+  deleteInteractionSet.clear();
+  while (nextInteractionCount === 0 && !interactionTaskRunning && interactionTaskQueue.length > 0) {
+    const task = interactionTaskQueue.shift()!;
+    if (typeof task === 'function') task();
+    else if ('run' in task) task.run();
+    else {
+      // PromiseTask: later tasks wait until the generated promise settles (TaskQueue).
+      interactionTaskRunning = true;
+      task.gen().finally(() => {
+        interactionTaskRunning = false;
+        scheduleInteractionUpdate();
+      });
+    }
+  }
+}
+
+export const InteractionManager = {
+  Events: { interactionStart: 'interactionStart', interactionComplete: 'interactionComplete' } as const,
+  runAfterInteractions(task?: InteractionTask | null) {
+    const queued: InteractionTask[] = [];
+    const promise = new Promise<void>((resolve) => {
+      scheduleInteractionUpdate();
+      if (task) queued.push(task);
+      queued.push({ run: resolve, name: 'resolve' });
+      interactionTaskQueue.push(...queued);
+    });
+    return {
+      then: promise.then.bind(promise),
+      done: promise.then.bind(promise),
+      cancel() {
+        for (const t of queued) {
+          const i = interactionTaskQueue.indexOf(t);
+          if (i !== -1) interactionTaskQueue.splice(i, 1);
+        }
+      },
+    };
+  },
+  createInteractionHandle(): number {
+    scheduleInteractionUpdate();
+    const handle = ++nextInteractionHandle;
+    addInteractionSet.add(handle);
+    return handle;
+  },
+  clearInteractionHandle(handle: number): void {
+    scheduleInteractionUpdate();
+    addInteractionSet.delete(handle);
+    deleteInteractionSet.add(handle);
+  },
+  addListener(eventType: 'interactionStart' | 'interactionComplete', listener: () => void) {
+    interactionListeners[eventType]!.add(listener);
+    return { remove: () => interactionListeners[eventType]!.delete(listener) };
+  },
+  setDeadline(_deadline: number): void {},
+};
+
+setAnimatedInteractionHooks(InteractionManager);
 
 // ============================================================================
 // NativeModules Registry (Expo / TurboModule / Nitro-style + Identity Tracking)

@@ -16,7 +16,9 @@ export interface RecordedResponse {
   status: number;
   statusText?: string;
   headers: Record<string, string>;
+  /** Response text, or the bytes in base64 when `bodyEncoding` is 'base64' (images, binaries). */
   body: string;
+  bodyEncoding?: 'base64';
   recordedAt?: string;
 }
 
@@ -25,6 +27,7 @@ export interface RecordResponseInput {
   statusText?: string;
   headers?: Record<string, string>;
   body: string;
+  bodyEncoding?: 'base64';
   recordedAt?: string;
 }
 
@@ -84,8 +87,16 @@ function cloneResponse(res: RecordedResponse): RecordedResponse {
     ...(res.statusText !== undefined ? { statusText: res.statusText } : {}),
     headers: { ...res.headers },
     body: res.body,
+    ...(res.bodyEncoding !== undefined ? { bodyEncoding: res.bodyEncoding } : {}),
     ...(res.recordedAt !== undefined ? { recordedAt: res.recordedAt } : {}),
   };
+}
+
+/** Text-like media types are kept as text on the tape; anything else is stored as base64 bytes. */
+function isTextContentType(contentType: string | null): boolean {
+  if (!contentType) return true;
+  const type = contentType.split(';')[0]!.trim().toLowerCase();
+  return type.startsWith('text/') || /(^|[/+])(json|xml|javascript|x-www-form-urlencoded)$/.test(type);
 }
 
 function normalizeMethod(method: string): string {
@@ -243,6 +254,7 @@ export class NetworkReplayTape {
       ...(response.statusText !== undefined ? { statusText: response.statusText } : {}),
       headers: { ...(response.headers ?? {}) },
       body: response.body,
+      ...(response.bodyEncoding !== undefined ? { bodyEncoding: response.bodyEncoding } : {}),
       ...(response.recordedAt !== undefined ? { recordedAt: response.recordedAt } : {}),
     });
 
@@ -377,7 +389,8 @@ export class NetworkReplayTape {
       const requestBody = await readFetchBody(input, init);
       const replayed = this.replay(method, url, requestBody);
       if (replayed) {
-        return new Response(replayed.body, {
+        const body = replayed.bodyEncoding === 'base64' ? Buffer.from(replayed.body, 'base64') : replayed.body;
+        return new Response(body, {
           status: replayed.status,
           statusText: replayed.statusText,
           headers: replayed.headers,
@@ -387,16 +400,20 @@ export class NetworkReplayTape {
       if (options.fallbackFetch) {
         const liveRes = await options.fallbackFetch(input, init);
         if (options.recordOnMiss) {
-          const bodyText = await liveRes.clone().text();
           const headersObj: Record<string, string> = {};
           liveRes.headers.forEach((value, key) => {
             headersObj[key] = value;
           });
+          const binary = !isTextContentType(liveRes.headers.get('content-type'));
+          const body = binary
+            ? Buffer.from(await liveRes.clone().arrayBuffer()).toString('base64')
+            : await liveRes.clone().text();
           this.record(method, url, {
             status: liveRes.status,
             statusText: liveRes.statusText,
             headers: headersObj,
-            body: bodyText,
+            body,
+            ...(binary ? { bodyEncoding: 'base64' as const } : {}),
           }, requestBody);
         }
         return liveRes;

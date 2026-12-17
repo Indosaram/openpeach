@@ -11,7 +11,8 @@
  *     and velocity-threshold Fling) + `pointercancel` -> `onFinalize(event, false)`.
  */
 
-import React, { cloneElement, isValidElement, useRef, type ReactElement, type ReactNode } from 'react';
+import React, { cloneElement, isValidElement, useMemo, useRef, type ReactElement, type ReactNode } from 'react';
+import { AnimatedEvent } from '../animated.ts';
 import { MultiTouchGestureTracker, type SwipeDirection } from '../../../core/src/gestures.ts';
 
 // ============================================================================
@@ -1241,6 +1242,72 @@ export function GestureHandlerRootView({
     ? [{ flex: 1 }, ...style]
     : { flex: 1, ...(style ?? {}) };
   return React.createElement('View', { ...rest, style: mergedStyle }, children);
+}
+
+type HandlerEventProp = ((event: { nativeEvent: Record<string, unknown> }) => void) | AnimatedEvent | undefined;
+
+export interface PanGestureHandlerProps {
+  children?: ReactNode;
+  enabled?: boolean;
+  minDist?: number;
+  minPointers?: number;
+  maxPointers?: number;
+  activeOffsetX?: number | [number, number];
+  activeOffsetY?: number | [number, number];
+  failOffsetX?: number | [number, number];
+  failOffsetY?: number | [number, number];
+  onGestureEvent?: HandlerEventProp;
+  onHandlerStateChange?: HandlerEventProp;
+  [key: string]: unknown;
+}
+
+function dispatchHandlerEvent(handler: HandlerEventProp, nativeEvent: Record<string, unknown>): void {
+  if (!handler) return;
+  // Animated.event(..., { useNativeDriver: true }) hands an AnimatedEvent to the handler prop.
+  const fn = handler instanceof AnimatedEvent ? handler.__getHandler() : handler;
+  fn({ nativeEvent });
+}
+
+/**
+ * The pre-2.0 `PanGestureHandler` component (still exported by RNGH 2): it drives its child with a Pan
+ * gesture and reports `onGestureEvent` updates and `onHandlerStateChange` transitions as
+ * `{ nativeEvent }`, the shape @react-navigation/stack's Card consumes.
+ */
+export function PanGestureHandler(props: PanGestureHandlerProps): ReactElement {
+  const { children, enabled = true, onGestureEvent, onHandlerStateChange } = props;
+  const gesture = useMemo(() => {
+    let state: GestureHandlerState = State.UNDETERMINED;
+    const transition = (event: PanEvent, next: GestureHandlerState) => {
+      const oldState = state;
+      state = next;
+      dispatchHandlerEvent(onHandlerStateChange, { ...event, state: next, oldState });
+    };
+    const pan = Gesture.Pan().enabled(enabled);
+    if (props.minDist !== undefined) pan.minDistance(props.minDist);
+    if (props.minPointers !== undefined) pan.minPointers(props.minPointers);
+    if (props.maxPointers !== undefined) pan.maxPointers(props.maxPointers);
+    if (props.activeOffsetX !== undefined) pan.activeOffsetX(props.activeOffsetX);
+    if (props.activeOffsetY !== undefined) pan.activeOffsetY(props.activeOffsetY);
+    if (props.failOffsetX !== undefined) pan.failOffsetX(props.failOffsetX);
+    if (props.failOffsetY !== undefined) pan.failOffsetY(props.failOffsetY);
+    return pan
+      .onBegin((e) => transition(e, State.BEGAN))
+      .onStart((e) => transition(e, State.ACTIVE))
+      .onUpdate((e) => dispatchHandlerEvent(onGestureEvent, { ...e, state: State.ACTIVE }))
+      .onEnd((e, success) => transition(e, success ? State.END : State.FAILED));
+  }, [
+    enabled,
+    onGestureEvent,
+    onHandlerStateChange,
+    props.minDist,
+    props.minPointers,
+    props.maxPointers,
+    props.activeOffsetX,
+    props.activeOffsetY,
+    props.failOffsetX,
+    props.failOffsetY,
+  ]);
+  return GestureDetector({ gesture, children });
 }
 
 export interface GestureDetectorProps {

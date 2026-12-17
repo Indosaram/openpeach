@@ -16,7 +16,16 @@ import {
   runReactNativeApp,
 } from '../../react-native/src/rn-runner.ts';
 import { resetStorageBridges } from '../../react-native/src/bridges/storage.ts';
-import { installDepsWithoutDirtyTree } from '../../../benchmarks/setup-external-apps.ts';
+import {
+  createManualFrameDriver,
+  getAnimationFrameDriver,
+  setAnimationFrameDriver,
+  type ManualFrameDriver,
+} from '../../react-native/src/index.ts';
+import {
+  installDepsWithoutDirtyTree,
+  overlayMatchesSource,
+} from '../../../benchmarks/setup-external-apps.ts';
 import {
   DirtyExternalAppError,
   assertExternalAppGitClean,
@@ -162,9 +171,7 @@ async function withFrozenDate<T>(isoTimestamp: string, fn: () => Promise<T>): Pr
 function ensureOverlayIfNeeded(app: ManifestAppV2, absAppDir: string): string[] {
   if (app.id !== 'rn-query-boilerplate') return [];
   const overlayDir = path.join(OVERLAY_ROOT, app.id);
-  const zustandMarker = path.join(overlayDir, 'node_modules', 'zustand');
-  const queryMarker = path.join(overlayDir, 'node_modules', '@tanstack', 'react-query');
-  if (!fs.existsSync(zustandMarker) || !fs.existsSync(queryMarker)) {
+  if (!overlayMatchesSource(absAppDir, overlayDir)) {
     installDepsWithoutDirtyTree(app, absAppDir, OVERLAY_ROOT);
   }
   return [overlayDir];
@@ -243,6 +250,10 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
 
         let restoreFetch: (() => void) | null = null;
         let tape: NetworkReplayTape | null = null;
+        // Animations (e.g. the stack card transition) advance only when the test steps frames.
+        const frameDriver: ManualFrameDriver = createManualFrameDriver({ startTimeMs: 0, frameMs: 1000 / 60 });
+        const previousFrameDriver = getAnimationFrameDriver();
+        setAnimationFrameDriver(frameDriver);
         if (app.id === 'rn-query-boilerplate') {
           resetStorageBridges();
         }
@@ -339,15 +350,22 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
               const initialTexts = dumpSceneText(res.sceneTree);
               expect(initialTexts).toContain('Login');
 
-              await Bun.sleep(50);
-              const currentTree = res.root.getSceneTree();
               const loginBtn = findSceneNode(
-                currentTree,
+                res.root.getSceneTree(),
                 (n) => typeof n.onPress === 'function' && n.accessibilityLabel === 'Login'
               );
               expect(loginBtn).not.toBeNull();
               loginBtn.onPress();
-              await Bun.sleep(250);
+              // The characters query resolves from the tape and commits the list; then the stack
+              // card transition runs to rest frame by frame.
+              await res.root.waitForScene(
+                (tree) => {
+                  const texts = dumpSceneText(tree);
+                  return texts.includes('Rick Sanchez') && texts.includes('Morty Smith');
+                },
+                { timeoutMs: 10_000 }
+              );
+              expect(frameDriver.runUntilIdle({ maxFrames: 600 }).idle).toBe(true);
 
               const postTree = res.root.getSceneTree();
               const postTexts = dumpSceneText(postTree);
@@ -393,9 +411,10 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
               );
               expect(leftBtn).not.toBeNull();
               leftBtn.onPress();
-              await Bun.sleep(50);
-
-              const postTree = res.root.getSceneTree();
+              const postTree = await res.root.waitForScene(
+                (tree) => dumpSceneText(tree).includes('Wed Jan 14 2026'),
+                { timeoutMs: 10_000 }
+              );
               expect(dumpSceneText(postTree)).toContain('Wed Jan 14 2026');
               expect(countVectorDrawNodes(postTree)).toBeGreaterThanOrEqual(1);
 
@@ -436,6 +455,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
           }
         } finally {
           restoreFetch?.();
+          setAnimationFrameDriver(previousFrameDriver);
         }
       }
 

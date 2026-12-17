@@ -361,12 +361,11 @@ function createStickerSmashMetroPlugin(
   return {
     name: 'openpeach-stickersmash-metro',
     setup(build) {
-      // 1. React + JSX runtime (with lightweight hook shims for static/initial render)
+      // 1. React + JSX runtime (with lightweight hook shims for static/initial render). The runtime's
+      // own modules (index.ts, animated.ts, bridges/) get the element-only React: the hook shim below
+      // re-exports from index.ts, so handing it to a module index.ts imports would form a cycle.
       build.onResolve({ filter: /^react(\/jsx-(dev-)?runtime)?$/ }, (args) => {
-        if (
-          args.importer === OPENPEACH_RN_RUNTIME_PATH ||
-          args.importer.includes('/bridges/')
-        ) {
+        if (args.importer.startsWith(path.dirname(OPENPEACH_RN_RUNTIME_PATH) + path.sep)) {
           return { path: 'react-for-rn', namespace: 'openpeach-react-for-rn' };
         }
         return {

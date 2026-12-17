@@ -146,10 +146,39 @@ function runGit(args: string[], cwd: string): string {
   return stdout;
 }
 
+const APP_LOCKFILES = ['bun.lock', 'yarn.lock', 'package-lock.json'] as const;
+const OVERLAY_LOCK_STAMP = '.openpeach-source-lock';
+
+/** The app's committed lockfile and its sha256 (what the real iOS build installed), if any. */
+function sourceLockfile(absAppDir: string): { name: string; sha256: string } | null {
+  for (const name of APP_LOCKFILES) {
+    const p = path.join(absAppDir, name);
+    if (fs.existsSync(p)) {
+      return { name, sha256: new Bun.CryptoHasher('sha256').update(fs.readFileSync(p)).digest('hex') };
+    }
+  }
+  return null;
+}
+
+/** True when the overlay was installed from the app's current package.json + lockfile. */
+export function overlayMatchesSource(absAppDir: string, overlayDir: string): boolean {
+  const stamp = path.join(overlayDir, OVERLAY_LOCK_STAMP);
+  if (!fs.existsSync(stamp) || !fs.existsSync(path.join(overlayDir, 'node_modules'))) return false;
+  return fs.readFileSync(stamp, 'utf8') === overlayStampFor(absAppDir);
+}
+
+function overlayStampFor(absAppDir: string): string {
+  const pkgSha = new Bun.CryptoHasher('sha256').update(fs.readFileSync(path.join(absAppDir, 'package.json'))).digest('hex');
+  const lock = sourceLockfile(absAppDir);
+  return JSON.stringify({ packageJson: pkgSha, lockfile: lock });
+}
+
 /**
- * Installs JS dependencies for an external app into an external overlay directory
- * using `bun install --no-lockfile`, guaranteeing that the `external-apps/<repo>`
- * checkout itself is NEVER touched or dirtied with `node_modules/` or `bun.lock`.
+ * Installs JS dependencies for an external app into an external overlay directory, from the app's
+ * committed lockfile when it has one (bun migrates yarn.lock / package-lock.json and keeps the
+ * locked versions, so renders use the same library versions as the real build), guaranteeing that
+ * the `external-apps/<repo>` checkout itself is NEVER touched or dirtied with `node_modules/` or
+ * `bun.lock`.
  */
 export function installDepsWithoutDirtyTree(
   app: ManifestAppV2,
@@ -181,8 +210,15 @@ export function installDepsWithoutDirtyTree(
 
   fs.mkdirSync(overlayDir, { recursive: true });
   fs.copyFileSync(sourcePkgJson, path.join(overlayDir, 'package.json'));
+  for (const name of [...APP_LOCKFILES, 'bun.lockb']) fs.rmSync(path.join(overlayDir, name), { force: true });
+  fs.rmSync(path.join(overlayDir, OVERLAY_LOCK_STAMP), { force: true });
+  const lock = sourceLockfile(absAppDir);
+  if (lock) fs.copyFileSync(path.join(absAppDir, lock.name), path.join(overlayDir, lock.name));
 
-  const proc = Bun.spawnSync(['bun', 'install', '--no-lockfile', '--ignore-scripts'], {
+  const installArgs = lock
+    ? ['bun', 'install', '--ignore-scripts']
+    : ['bun', 'install', '--no-lockfile', '--ignore-scripts'];
+  const proc = Bun.spawnSync(installArgs, {
     cwd: overlayDir,
     stdout: 'pipe',
     stderr: 'pipe',
@@ -191,9 +227,10 @@ export function installDepsWithoutDirtyTree(
     const stderr = new TextDecoder().decode(proc.stderr).trim();
     const stdout = new TextDecoder().decode(proc.stdout).trim();
     throw new Error(
-      `bun install --no-lockfile failed for ${app.id} in overlay ${overlayDir}: ${stderr || stdout}`
+      `${installArgs.join(' ')} failed for ${app.id} in overlay ${overlayDir}: ${stderr || stdout}`
     );
   }
+  fs.writeFileSync(path.join(overlayDir, OVERLAY_LOCK_STAMP), overlayStampFor(absAppDir));
 
   return {
     appId: app.id,

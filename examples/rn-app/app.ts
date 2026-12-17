@@ -249,7 +249,11 @@ const styles = StyleSheet.create({
 
 export function createReactNativeApp(): ReactNativeAppInstance {
   const bridge = ensureDeviceBridgeModule();
-  const scaleAnim = new Animated.Value(1);
+  const initialCardScale = 1;
+  const scaleAnim = new Animated.Value(initialCardScale);
+  scaleAnim.addListener(({ value }) => {
+    state.cardScale = Math.round(value * 1000) / 1000;
+  });
 
   const state: ReactNativeAppState = {
     taps: 0,
@@ -257,7 +261,7 @@ export function createReactNativeApp(): ReactNativeAppInstance {
     draftTitle: '',
     scrollOffset: 0,
     hapticCount: bridge.getHapticCount(),
-    cardScale: scaleAnim.getValue(),
+    cardScale: initialCardScale,
     items: [
       { id: 'rn-1', title: 'Fabric Layout -> Scene IR', category: 'Fabric', likes: 4, done: true },
       { id: 'rn-2', title: 'TurboModule Haptics Bridge', category: 'TurboModule', likes: 3, done: false },
@@ -272,7 +276,6 @@ export function createReactNativeApp(): ReactNativeAppInstance {
       stiffness: 290,
       damping: 22,
     }).start();
-    state.cardScale = Math.round(scaleAnim.getValue() * 1000) / 1000;
   }
 
   function render(environment: RenderEnvironment = renderEnvironmentForDevice()): SceneNode {

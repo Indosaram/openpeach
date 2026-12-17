@@ -4,6 +4,7 @@ import path from 'node:path';
 import React, { Component, useEffect, useState, useSyncExternalStore } from 'react';
 import { describe, expect, test } from 'bun:test';
 import {
+  DEFAULT_SAFE_AREA_INSETS,
   FlatList,
   Image,
   Pressable,
@@ -126,7 +127,11 @@ describe('Todo 2: Real React + react-reconciler migration (primitives, bundler, 
       expect(tree).not.toBeNull();
       expect(tree!.type).toBe('View');
       expect(tree!.testID).toBe('fiber-safe');
-      expect(tree!.style.flex).toBe(1);
+      // RCTSafeAreaView has no default style (Libraries/Components/SafeAreaView/SafeAreaView.js); its
+      // padding is the window insets (a root view starts with all of them).
+      expect(tree!.style.flex).toBeUndefined();
+      expect(tree!.style.paddingTop).toBe(DEFAULT_SAFE_AREA_INSETS.top);
+      expect(tree!.style.paddingBottom).toBe(DEFAULT_SAFE_AREA_INSETS.bottom);
       expect(findNode(tree, (n) => n.testID === 'fiber-text')?.text).toBe('Fiber Text');
       expect(findNode(tree, (n) => n.testID === 'fiber-img')?.imagePath).toBe('/tmp/b.png');
       expect(findNode(tree, (n) => n.testID === 'fiber-img')?.contentMode).toBe('contain');
