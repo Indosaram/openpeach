@@ -411,6 +411,8 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(iphoneM.dynamicIsland).toEqual({
       source: 'UIScreen._exclusionArea',
       rectPx: { left: 415, top: 42, width: 375, height: 110 },
+      drawnSizeSource: 'SBUISystemApertureLayoutMetrics._inertSize',
+      drawnSizePt: { width: 376 / 3, height: 110 / 3 },
       cornerRadiusSource: 'SBUISystemApertureLayoutMetrics.minimumContinuousCornerRadius',
       cornerRadiusPx: 55,
       cornerCurve: 'continuous',
@@ -420,12 +422,12 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
       kind: 'dynamic-island',
       left: 415 / 3,
       top: 14,
-      width: 125,
+      width: 376 / 3,
       height: 110 / 3,
       borderRadius: 55 / 3,
     });
-    // The island sits one device pixel left of centre: 415 px left, 416 px right.
-    expect(iphone.physicalWidth - 415 - 375).toBe(416);
+    // The drawn island (376 px) is centred on the panel: 415 px on each side.
+    expect(iphone.physicalWidth - 415 - 376).toBe(415);
 
     expect(iphoneM.homeIndicator.source).toBe('MTLumaDodgePillSettings+MTLumaDodgePillView');
     expect(iphone.homeIndicator).toEqual({
@@ -471,7 +473,7 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(island.style).toMatchObject({
       left: 415 / 3,
       top: 14,
-      width: 125,
+      width: 376 / 3,
       height: 110 / 3,
       borderRadius: 55 / 3,
       backgroundColor: '#000000',

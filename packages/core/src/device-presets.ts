@@ -14,7 +14,11 @@
  *   Island panel) landscape reading, iOS 27.0; iPhone 17 Pro itself has no landscape reading there.
  * - iphone-17-pro Dynamic Island rect 415,42 375x110 px = 138.333,14 125x36.667 pt: UIScreen
  *   `_exclusionArea` (UISDisplaySingleRectShape) read in the iOS 27.2 (24B8117) simulator, matching
- *   `_peripheryInsets.top` 50.667. The simdevicetype has no island geometry (sensor_bar_class_04.pdf
+ *   `_peripheryInsets.top` 50.667. The island SpringBoard draws is SpringBoardUIServices
+ *   `SBUISystemApertureLayoutMetrics._inertSize` 125.333x36.667pt = 376x110px (equal to
+ *   `minimumCompactSize` and `sensorRegionSize`), one pixel wider than the exclusion rect; at the
+ *   exclusion rect's left edge (415px) that box is exactly centred on the 1206px panel. The cutout
+ *   uses the drawn size and the exclusion rect's origin. The simdevicetype has no island geometry (sensor_bar_class_04.pdf
  *   is an empty 393x47 page; the framebuffer mask holds only the 62pt corners), and simctl
  *   screenshots/recordings exclude the island and the home indicator.
  * - Dynamic Island corner radius 18.333pt = 55px, continuous corner curve: SpringBoardUIServices
@@ -197,6 +201,9 @@ export interface IOSChromeMeasurement {
   dynamicIsland: {
     source: 'UIScreen._exclusionArea';
     rectPx: PixelRect;
+    /** Size of the island SpringBoard draws in its inert state, points. */
+    drawnSizeSource: 'SBUISystemApertureLayoutMetrics._inertSize';
+    drawnSizePt: { width: number; height: number };
     cornerRadiusSource: 'SBUISystemApertureLayoutMetrics.minimumContinuousCornerRadius';
     cornerRadiusPx: number;
     cornerCurve: 'continuous';
@@ -227,6 +234,8 @@ export const IOS_CHROME_MEASUREMENTS: Record<'iphone-17-pro' | 'ipad-pro-11', IO
     dynamicIsland: {
       source: 'UIScreen._exclusionArea',
       rectPx: { left: 415, top: 42, width: 375, height: 110 },
+      drawnSizeSource: 'SBUISystemApertureLayoutMetrics._inertSize',
+      drawnSizePt: { width: 376 / 3, height: 110 / 3 },
       cornerRadiusSource: 'SBUISystemApertureLayoutMetrics.minimumContinuousCornerRadius',
       cornerRadiusPx: 55,
       cornerCurve: 'continuous',
@@ -453,11 +462,12 @@ function dynamicIslandCutout(m: IOSChromeMeasurement): DeviceCutoutSpec {
     return { kind: 'none', left: 0, width: 0, height: 0, top: 0, borderRadius: 0 };
   }
   const rect = m.dynamicIsland.rectPx;
+  const drawn = m.dynamicIsland.drawnSizePt;
   return {
     kind: 'dynamic-island',
     left: rect.left / m.scale,
-    width: rect.width / m.scale,
-    height: rect.height / m.scale,
+    width: drawn.width,
+    height: drawn.height,
     top: rect.top / m.scale,
     borderRadius: m.dynamicIsland.cornerRadiusPx / m.scale,
   };
