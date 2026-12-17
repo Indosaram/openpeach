@@ -63,7 +63,9 @@
     "react-reconciler": "^0.34.0"
   },
   "devDependencies": {
+    "@types/bun": "^1.4.5",
     "@types/react": "^19.3.4",
-    "@types/react-reconciler": "^0.34.1"
+    "@types/react-reconciler": "^0.34.1",
+    "typescript": "5.9"
   }
 }
