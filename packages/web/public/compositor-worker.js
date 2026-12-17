@@ -522,40 +522,58 @@ function skiaTextAlign(ck, align) {
   }
 }
 
+// Core Animation continuous corners, mirrored from packages/core/src/skia-renderer.ts
+// (continuousRoundedRectCommands); see the measurement and its source there.
+const CONTINUOUS_CORNER_EDGE = 1.528665;
+const CONTINUOUS_CORNER_CUBICS = [
+  [1.088492957618529, 0, 0.8684069440630023, 0, 0.6314937928309925, 0.074911387847016],
+  [0.37282382662574665, 0.16905955604437, 0.16905955604437, 0.37282382662574665, 0.074911387847016, 0.6314937928309925],
+  [0, 0.8684069440630023, 0, 1.088492957618529, 0, 1.5286649847295823],
+];
+
 function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
   const r = Math.min(radius, w / 2, h / 2);
-  const p = Math.min(r * 1.2819, w / 2, h / 2);
-  const c1 = p - r * 0.5117;
-  const c2 = r * 0.095;
-
-  const right = x + w;
-  const bottom = y + h;
-
-  const svg =
-    `M ${x + p} ${y} ` +
-    `L ${right - p} ${y} ` +
-    `C ${right - p + c1} ${y} ${right - c2} ${y + c2} ${right} ${y + p} ` +
-    `L ${right} ${bottom - p} ` +
-    `C ${right} ${bottom - p + c1} ${right - c2} ${bottom - c2} ${right - p} ${bottom} ` +
-    `L ${x + p} ${bottom} ` +
-    `C ${x + p - c1} ${bottom} ${x + c2} ${bottom - c2} ${x} ${bottom - p} ` +
-    `L ${x} ${y + p} ` +
-    `C ${x} ${y + p - c1} ${x + c2} ${y + c2} ${x + p} ${y} Z`;
-  return ck.Path.MakeFromSVGString(svg);
+  const corners = [
+    [x + w, y, 1, 0, 0, 1],
+    [x + w, y + h, 0, 1, -1, 0],
+    [x, y + h, -1, 0, 0, -1],
+    [x, y, 0, -1, 1, 0],
+  ];
+  const at = (c, a, b) => [c[0] - a * r * c[2] + b * r * c[4], c[1] - a * r * c[3] + b * r * c[5]];
+  const cmds = [['M', ...at(corners[3], 0, CONTINUOUS_CORNER_EDGE)]];
+  for (const corner of corners) {
+    cmds.push(['L', ...at(corner, CONTINUOUS_CORNER_EDGE, 0)]);
+    for (const k of CONTINUOUS_CORNER_CUBICS) {
+      cmds.push(['C', ...at(corner, k[0], k[1]), ...at(corner, k[2], k[3]), ...at(corner, k[4], k[5])]);
+    }
+  }
+  cmds.push(['Z']);
+  const path = ck.Path.MakeFromSVGString(cmds.map((cmd) => cmd.join(' ')).join(' '));
+  if (path === null) return null;
+  const extent = CONTINUOUS_CORNER_EDGE * r;
+  if (extent <= w / 2 && extent <= h / 2) return path;
+  const bounds = ck.Path.MakeFromSVGString(`M ${x} ${y} H ${x + w} V ${y + h} H ${x} Z`);
+  if (bounds === null) return path;
+  try {
+    const resolved = ck.Path.MakeFromOp(path, bounds, ck.PathOp.Intersect);
+    if (resolved === null) return path;
+    path.delete();
+    return resolved;
+  } finally {
+    bounds.delete();
+  }
 }
 
-function shouldUseContinuousCorner(w, h, radius, cornerCurve) {
+function shouldUseContinuousCorner(radius, cornerCurve) {
   if (radius <= 0) return false;
-  if (cornerCurve === 'circular') return false;
-  const minHalf = Math.min(w, h) / 2;
-  if (radius >= minHalf - 0.5) return false;
-  return cornerCurve === 'continuous' || radius >= 6;
+  if (cornerCurve !== undefined) return cornerCurve === 'continuous';
+  return radius >= 6;
 }
 
 function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurve) {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
   if (radius > 0) {
-    if (shouldUseContinuousCorner(w, h, radius, cornerCurve)) {
+    if (shouldUseContinuousCorner(radius, cornerCurve)) {
       const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
       if (path) {
         try {

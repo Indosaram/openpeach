@@ -719,10 +719,82 @@ function loadNodeImageBytes(
 }
 
 /**
- * Constructs an iOS continuous squircle rounded-rectangle SkPath using smooth
- * cubic Bezier corner transitions (matching Apple CALayerCornerCurve.continuous).
- * Falls back to circular RRect when the shape is a full circle/capsule or
- * `cornerCurve === 'circular'`.
+ * Core Animation's continuous corner (`CALayerCornerCurve.continuous`), as measured in the iOS 27.2
+ * (24B8117) simulator. Source: UIKit's `+[UIBezierPath
+ * _continuousRoundedCARectBezierPath:withRoundedCorners:cornerRadius:segments:]` (segments 16), whose
+ * CGPathApply elements were dumped for 26 rects (r / min(w, h) from 0.04 to 0.8, including the
+ * Dynamic Island 125.333x36.667 r18.333 and the home indicators 144x5 / 273x5.5 r4). A black CALayer
+ * with that cornerRadius and cornerCurve, rasterised with renderInContext at 8x, matches each path's
+ * fill to within the renderer's antialiasing residue (<= 65/255 on edge pixels; the same residue
+ * separates the layer from UIBezierPath(roundedRect:cornerRadius:) where the two paths are
+ * identical), while the circular layer differs by up to 255.
+ *
+ * Every corner is three cubics with fixed multiples of r, the same in all 26 dumps to <= 1e-14:
+ * the shape never degrades as r approaches min(w, h) / 2. Corners keep their full 1.528665r extent
+ * and simply overlap, the straight edge running backwards between them (the Dynamic Island's right
+ * side runs from y = 1.528665r back up to h - 1.528665r). CA itself does not clamp a continuous
+ * radius (a layer at r 60 and r 50 on 200x100 differ by 64864 px at 8x); the scene's borderRadius is
+ * clamped to min(w, h) / 2 the way RN Fabric normalises radii before they reach the layer.
+ *
+ * Corner-local coordinates `(a, b)` in units of r: `a` back along the incoming edge from the true
+ * corner, `b` along the outgoing edge. Top-right corner of the r 25 dump on 200x100: lead-in
+ * (38.216625, 0), first cubic (172.78767605953678, 0) (178.28982639842494, 0)
+ * (184.21265517922518, 1.8727846961754011).
+ */
+const CONTINUOUS_CORNER_EDGE = 1.528665;
+const CONTINUOUS_CORNER_CUBICS: ReadonlyArray<readonly [number, number, number, number, number, number]> = [
+  [1.088492957618529, 0, 0.8684069440630023, 0, 0.6314937928309925, 0.074911387847016],
+  [0.37282382662574665, 0.16905955604437, 0.16905955604437, 0.37282382662574665, 0.074911387847016, 0.6314937928309925],
+  [0, 0.8684069440630023, 0, 1.088492957618529, 0, 1.5286649847295823],
+];
+
+export type ContinuousRoundedRectCommand =
+  | readonly ['M' | 'L', number, number]
+  | readonly ['C', number, number, number, number, number, number]
+  | readonly ['Z'];
+
+/**
+ * The CA continuous rounded rect as path commands (clockwise from the top edge, as CA emits it), with
+ * the radius clamped to min(w, h) / 2. Overlapping corners make the outline self-intersecting; fill
+ * it with the non-zero rule or resolve it with `makeContinuousRoundedRectPath`.
+ */
+export function continuousRoundedRectCommands(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number
+): ContinuousRoundedRectCommand[] {
+  const r = Math.min(radius, w / 2, h / 2);
+  const left = x;
+  const top = y;
+  const right = x + w;
+  const bottom = y + h;
+  // Corner point, incoming edge direction u, outgoing edge direction v.
+  const corners: ReadonlyArray<readonly [number, number, number, number, number, number]> = [
+    [right, top, 1, 0, 0, 1],
+    [right, bottom, 0, 1, -1, 0],
+    [left, bottom, -1, 0, 0, -1],
+    [left, top, 0, -1, 1, 0],
+  ];
+  const at = (c: readonly number[], a: number, b: number): [number, number] => [
+    c[0] - a * r * c[2] + b * r * c[4],
+    c[1] - a * r * c[3] + b * r * c[5],
+  ];
+  const commands: ContinuousRoundedRectCommand[] = [['M', ...at(corners[3], 0, CONTINUOUS_CORNER_EDGE)]];
+  for (const corner of corners) {
+    commands.push(['L', ...at(corner, CONTINUOUS_CORNER_EDGE, 0)]);
+    for (const k of CONTINUOUS_CORNER_CUBICS) {
+      commands.push(['C', ...at(corner, k[0], k[1]), ...at(corner, k[2], k[3]), ...at(corner, k[4], k[5])]);
+    }
+  }
+  commands.push(['Z']);
+  return commands;
+}
+
+/**
+ * SkPath of `continuousRoundedRectCommands`. When the corners overlap (1.528665r beyond half a side)
+ * the outline is intersected with its bounds so strokes and clips see the simple outer contour.
  */
 export function makeContinuousRoundedRectPath(
   ck: CanvasKit,
@@ -732,41 +804,37 @@ export function makeContinuousRoundedRectPath(
   h: number,
   radius: number
 ): SkPath | null {
-  const r = Math.min(radius, w / 2, h / 2);
-  // Apple CALayerCornerCurve.continuous approximation: gentle curvature ramp
-  // starting at ~1.2819*r (clamped to half-edge) with smooth C2-like Bezier handles.
-  const p = Math.min(r * 1.2819, w / 2, h / 2);
-  const c1 = p - r * 0.5117;
-  const c2 = r * 0.095;
-
-  const right = x + w;
-  const bottom = y + h;
-
-  const svg =
-    `M ${x + p} ${y} ` +
-    `L ${right - p} ${y} ` +
-    `C ${right - p + c1} ${y} ${right - c2} ${y + c2} ${right} ${y + p} ` +
-    `L ${right} ${bottom - p} ` +
-    `C ${right} ${bottom - p + c1} ${right - c2} ${bottom - c2} ${right - p} ${bottom} ` +
-    `L ${x + p} ${bottom} ` +
-    `C ${x + p - c1} ${bottom} ${x + c2} ${bottom - c2} ${x} ${bottom - p} ` +
-    `L ${x} ${y + p} ` +
-    `C ${x} ${y + p - c1} ${x + c2} ${y + c2} ${x + p} ${y} Z`;
-  return ck.Path.MakeFromSVGString(svg);
+  const svg = continuousRoundedRectCommands(x, y, w, h, radius)
+    .map((cmd) => cmd.join(' '))
+    .join(' ');
+  const path = ck.Path.MakeFromSVGString(svg);
+  if (path === null) return null;
+  const extent = CONTINUOUS_CORNER_EDGE * Math.min(radius, w / 2, h / 2);
+  if (extent <= w / 2 && extent <= h / 2) return path;
+  const bounds = ck.Path.MakeFromSVGString(`M ${x} ${y} H ${x + w} V ${y + h} H ${x} Z`);
+  if (bounds === null) return path;
+  try {
+    const resolved = ck.Path.MakeFromOp(path, bounds, ck.PathOp.Intersect);
+    if (resolved === null) return path;
+    path.delete();
+    return resolved;
+  } finally {
+    bounds.delete();
+  }
 }
 
+/**
+ * An explicit `cornerCurve` wins. Front ends that mean CALayer's circular default (React Native
+ * without `borderCurve: 'continuous'`, SwiftUI `Circle` clips) set 'circular'; an unset curve keeps
+ * the scene default for engine-authored iOS chrome: continuous from a 6pt radius up.
+ */
 function shouldUseContinuousCorner(
-  w: number,
-  h: number,
   radius: number,
   cornerCurve?: 'continuous' | 'circular'
 ): boolean {
   if (radius <= 0) return false;
-  if (cornerCurve === 'circular') return false;
-  // Full circles & pills are geometrically circular arcs, not squircles
-  const minHalf = Math.min(w, h) / 2;
-  if (radius >= minHalf - 0.5) return false;
-  return cornerCurve === 'continuous' || radius >= 6;
+  if (cornerCurve !== undefined) return cornerCurve === 'continuous';
+  return radius >= 6;
 }
 
 function drawRoundedOrRect(
@@ -782,7 +850,7 @@ function drawRoundedOrRect(
 ): void {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
   if (radius > 0) {
-    if (shouldUseContinuousCorner(w, h, radius, cornerCurve)) {
+    if (shouldUseContinuousCorner(radius, cornerCurve)) {
       const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
       if (path) {
         try {
@@ -811,7 +879,7 @@ function clipRoundedOrRect(
   cornerCurve?: 'continuous' | 'circular'
 ): void {
   if (radius > 0) {
-    if (shouldUseContinuousCorner(w, h, radius, cornerCurve)) {
+    if (shouldUseContinuousCorner(radius, cornerCurve)) {
       const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
       if (path) {
         try {
