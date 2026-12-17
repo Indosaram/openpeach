@@ -64,21 +64,49 @@ export interface SceneRecorderOptions {
   appName?: string;
   profile?: string;
   keyframeInterval?: number;
+  /**
+   * Maximum retained commits (default 108000, 30 min at 60fps). When exceeded, the
+   * oldest commits are evicted a whole keyframe group at a time, so the oldest
+   * retained commit is always a keyframe and every retained commit stays scrubbable.
+   */
+  maxCommits?: number;
+  /**
+   * Maximum retained input entries (default 100000, oldest evicted first).
+   * Go-Live replays from the first input, so evicting inputs makes it approximate.
+   */
+  maxInputs?: number;
+  /** Maximum retained network entries (default 10000, oldest evicted first). */
+  maxNetworkEntries?: number;
+}
+
+function jsonlLineBytes(line: OprecLine): number {
+  return Buffer.byteLength(JSON.stringify(line), 'utf8') + 1; // + trailing newline
 }
 
 export class SceneRecorder {
   private readonly header: OprecHeader;
   private readonly keyframeInterval: number;
+  private readonly maxCommits: number;
+  private readonly maxInputs: number;
+  private readonly maxNetworkEntries: number;
   private seq = 0;
   private commitSeq = 0;
   private prevScene: any = null;
-  private lines: OprecLine[] = [];
   private inputs: OprecInputEntry[] = [];
   private commits: OprecCommitEntry[] = [];
   private network: OprecNetworkEntry[] = [];
+  /** Serialized JSONL size of each retained entry, parallel to the entry arrays. */
+  private inputBytes: number[] = [];
+  private commitBytes: number[] = [];
+  private networkBytes: number[] = [];
+  private byteSize: number;
+  private evictedCount = 0;
 
   constructor(options: SceneRecorderOptions = {}) {
     this.keyframeInterval = Math.max(1, options.keyframeInterval ?? 30);
+    this.maxCommits = Math.max(1, options.maxCommits ?? 108_000);
+    this.maxInputs = Math.max(1, options.maxInputs ?? 100_000);
+    this.maxNetworkEntries = Math.max(1, options.maxNetworkEntries ?? 10_000);
     this.header = {
       kind: 'header',
       version: 1,
@@ -86,7 +114,23 @@ export class SceneRecorder {
       profile: options.profile ?? 'iphone-17-pro',
       createdAtIso: new Date().toISOString(),
     };
-    this.lines.push(this.header);
+    this.byteSize = jsonlLineBytes(this.header);
+  }
+
+  private evictOldest(entries: OprecLine[], bytes: number[], count: number): void {
+    entries.splice(0, count);
+    for (const size of bytes.splice(0, count)) this.byteSize -= size;
+    this.evictedCount += count;
+  }
+
+  private evictCommitGroups(): void {
+    while (this.commits.length > this.maxCommits) {
+      // Drop the oldest keyframe group: everything before the next keyframe.
+      let next = 1;
+      while (next < this.commits.length && !this.commits[next].diff.isKeyframe) next += 1;
+      if (next >= this.commits.length) return; // only one group left; keep it scrubbable
+      this.evictOldest(this.commits, this.commitBytes, next);
+    }
   }
 
   recordInput(event: InputEvent, frameNumber: number, timestampMs: number): OprecInputEntry {
@@ -98,7 +142,12 @@ export class SceneRecorder {
       event: { ...event },
     };
     this.inputs.push(entry);
-    this.lines.push(entry);
+    const size = jsonlLineBytes(entry);
+    this.inputBytes.push(size);
+    this.byteSize += size;
+    if (this.inputs.length > this.maxInputs) {
+      this.evictOldest(this.inputs, this.inputBytes, this.inputs.length - this.maxInputs);
+    }
     return entry;
   }
 
@@ -135,7 +184,10 @@ export class SceneRecorder {
       diff,
     };
     this.commits.push(entry);
-    this.lines.push(entry);
+    const size = jsonlLineBytes(entry);
+    this.commitBytes.push(size);
+    this.byteSize += size;
+    this.evictCommitGroups();
     return entry;
   }
 
@@ -158,7 +210,16 @@ export class SceneRecorder {
       ...(params.headers ? { headers: { ...params.headers } } : {}),
     };
     this.network.push(entry);
-    this.lines.push(entry);
+    const size = jsonlLineBytes(entry);
+    this.networkBytes.push(size);
+    this.byteSize += size;
+    if (this.network.length > this.maxNetworkEntries) {
+      this.evictOldest(
+        this.network,
+        this.networkBytes,
+        this.network.length - this.maxNetworkEntries
+      );
+    }
     return entry;
   }
 
@@ -172,7 +233,21 @@ export class SceneRecorder {
   }
 
   toJSONL(): string {
-    return this.lines.map((line) => JSON.stringify(line)).join('\n') + '\n';
+    // Merge the three seq-ordered streams back into recording order.
+    const out: string[] = [JSON.stringify(this.header)];
+    let i = 0;
+    let c = 0;
+    let n = 0;
+    const { inputs, commits, network } = this;
+    while (i < inputs.length || c < commits.length || n < network.length) {
+      const iSeq = i < inputs.length ? inputs[i].seq : Infinity;
+      const cSeq = c < commits.length ? commits[c].seq : Infinity;
+      const nSeq = n < network.length ? network[n].seq : Infinity;
+      if (iSeq <= cSeq && iSeq <= nSeq) out.push(JSON.stringify(inputs[i++]));
+      else if (cSeq <= nSeq) out.push(JSON.stringify(commits[c++]));
+      else out.push(JSON.stringify(network[n++]));
+    }
+    return out.join('\n') + '\n';
   }
 
   getStats(): {
@@ -181,8 +256,8 @@ export class SceneRecorder {
     networkCount: number;
     byteSize: number;
     durationMs: number;
+    evictedCount: number;
   } {
-    const jsonl = this.toJSONL();
     const lastCommit = this.commits[this.commits.length - 1];
     const firstCommit = this.commits[0];
     const durationMs =
@@ -192,8 +267,9 @@ export class SceneRecorder {
       commitCount: this.commits.length,
       inputCount: this.inputs.length,
       networkCount: this.network.length,
-      byteSize: new TextEncoder().encode(jsonl).byteLength,
+      byteSize: this.byteSize,
       durationMs: Math.round(durationMs * 1000) / 1000,
+      evictedCount: this.evictedCount,
     };
   }
 
@@ -389,10 +465,46 @@ export class GoLiveResumer {
     const { app, loop } = options.createSession();
     const anyLoop = loop as any;
 
+    // Recorded display timestamp of every committed frame. Replay steps each frame by
+    // the recorded per-frame dt (not a fixed 1/fps), so variable-frame-time sessions
+    // replay springs, momentum and gesture timing exactly.
+    const frameTimestamps = new Map<number, number>();
+    for (const c of commits) frameTimestamps.set(c.frameNumber, c.timestampMs);
+    const sortedFrames = [...frameTimestamps.keys()].sort((a, b) => a - b);
+    const timestampForFrame = (frame: number): number | undefined => {
+      const exact = frameTimestamps.get(frame);
+      if (exact !== undefined) return exact;
+      // Uncommitted frame: interpolate between the surrounding commits.
+      let lo = 0;
+      let hi = sortedFrames.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (sortedFrames[mid] < frame) lo = mid + 1;
+        else hi = mid;
+      }
+      const after = sortedFrames[lo];
+      const before = sortedFrames[lo - 1];
+      if (after === undefined || before === undefined) return undefined;
+      const t0 = frameTimestamps.get(before)!;
+      const t1 = frameTimestamps.get(after)!;
+      return Math.round((t0 + ((t1 - t0) * (frame - before)) / (after - before)) * 1000) / 1000;
+    };
+
     // Group recorded inputs that occurred at or before targetFrameNumber
     const eligibleInputs = this.recording.inputs
       .filter((inp) => inp.frameNumber <= targetFrameNumber && inp.timestampMs <= targetTimestampMs)
       .sort((a, b) => a.frameNumber - b.frameNumber || a.seq - b.seq);
+    // Inputs keep their exact original timestamps so gesture recognizers see the
+    // recorded timing: the event's own timestamp when it carried one, else the display
+    // time at enqueue (the previous frame's timestamp, which FrameLoop.enqueueInput
+    // defaulted to live), else the recorded frame timestamp.
+    const replayInput = (inp: OprecInputEntry) => {
+      anyLoop.enqueueInput({
+        ...inp.event,
+        timestampMs:
+          inp.event.timestampMs ?? timestampForFrame(inp.frameNumber - 1) ?? inp.timestampMs,
+      });
+    };
 
     const inputsByFrame = new Map<number, OprecInputEntry[]>();
     for (const inp of eligibleInputs) {
@@ -409,7 +521,7 @@ export class GoLiveResumer {
     // Handle any inputs recorded on frame 1 (if any)
     if (inputsByFrame.has(currentFrame)) {
       for (const inp of inputsByFrame.get(currentFrame)!) {
-        anyLoop.enqueueInput({ ...inp.event, timestampMs: anyLoop.displayTimestampMs });
+        replayInput(inp);
         replayedInputs += 1;
       }
     }
@@ -419,11 +531,16 @@ export class GoLiveResumer {
       const frameInputs = inputsByFrame.get(nextFrameNumber);
       if (frameInputs) {
         for (const inp of frameInputs) {
-          anyLoop.enqueueInput({ ...inp.event, timestampMs: anyLoop.displayTimestampMs });
+          replayInput(inp);
           replayedInputs += 1;
         }
       }
-      anyLoop.step();
+      const frameTimestampMs = timestampForFrame(nextFrameNumber);
+      if (frameTimestampMs === undefined) {
+        anyLoop.step();
+      } else {
+        anyLoop.step(Math.max(0, frameTimestampMs - (anyLoop.displayTimestampMs ?? 0)));
+      }
     }
 
     const networkCache = new Map<string, OprecNetworkEntry[]>();

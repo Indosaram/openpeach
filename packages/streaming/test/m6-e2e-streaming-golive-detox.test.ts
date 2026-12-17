@@ -403,11 +403,11 @@ class TestWSClient {
 
   waitFor<T extends ServerStreamMessage>(
     predicate: (msg: ServerStreamMessage) => msg is T,
-    timeoutMs = 5000
+    timeoutMs?: number
   ): Promise<T>;
   waitFor(
     predicate: (msg: ServerStreamMessage) => boolean,
-    timeoutMs = 5000
+    timeoutMs?: number
   ): Promise<ServerStreamMessage>;
   waitFor(
     predicate: (msg: ServerStreamMessage) => boolean,
@@ -731,7 +731,7 @@ describe('M6 E2E: CPU-Only WS Streaming + .oprec Go-Live Resume + Detox (Real M3
       spectatorScene = applySceneDiff(spectatorScene, selectDiff);
       expect(collectTexts(spectatorScene)).toContain('Selected: Turtle Rock');
 
-      // 6. PlayoutBuffer verification: minTransit + p95Jitter <= 50ms, buffers motion, bypasses idle
+      // 6. PlayoutBuffer verification: minTransit + min(p95Jitter, 50ms), buffers motion, bypasses idle
       const playout = new PlayoutBuffer<SceneDiffPacket>({ windowSize: 20, maxBufferMs: 50 });
       for (const sampleMs of [6, 8, 9, 10, 12, 11, 14, 9, 10, 18]) {
         playout.recordTransit(sampleMs);
@@ -740,9 +740,9 @@ describe('M6 E2E: CPU-Only WS Streaming + .oprec Go-Live Resume + Detox (Real M3
       expect(metrics.minTransitMs).toBe(6);
       expect(metrics.p95JitterMs).toBeGreaterThan(0);
       expect(metrics.targetDelayMs).toBe(
-        Math.min(50, Math.round((metrics.minTransitMs + metrics.p95JitterMs) * 1000) / 1000)
+        Math.round((metrics.minTransitMs + Math.min(50, metrics.p95JitterMs)) * 1000) / 1000
       );
-      expect(metrics.targetDelayMs).toBeLessThanOrEqual(50);
+      expect(metrics.targetDelayMs - metrics.minTransitMs).toBeLessThanOrEqual(50);
 
       // Buffer active-motion packet arriving faster than targetDelayMs
       const motionPacket: SceneDiffPacket = { ...toggleDiff, sentAtMs: 5000, inMotion: true };

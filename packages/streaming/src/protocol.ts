@@ -6,6 +6,12 @@
  * input locking with unlimited spectator viewers.
  */
 
+import {
+  composeNodeTransform,
+  getVisualRectWithAncestors,
+  type AffineMatrix2D,
+} from '../../core/src/scene.ts';
+
 export type ClientRole = 'controller' | 'spectator';
 
 export interface TapInputEvent {
@@ -144,9 +150,21 @@ export interface SpringDescriptor {
 export interface SceneNodePatch {
   op: 'upsert' | 'remove';
   path: string;
-  /** Shallow node payload without children array (children are addressed by path). */
-  node?: Omit<SerializableSceneNode, 'children'> & { childCount: number };
+  /**
+   * Shallow node payload without children array (children are addressed by path).
+   * Under the 'keyed' path scheme, `childKeys` lists the child path segments in order.
+   */
+  node?: Omit<SerializableSceneNode, 'children'> & { childCount: number; childKeys?: string[] };
 }
+
+/**
+ * How patch paths address children:
+ * - 'positional': dot-joined child indexes ("0.2.1"); the legacy wire format.
+ * - 'keyed': a child with a sibling-unique testID uses the segment `~<encoded testID>`,
+ *   others fall back to their index, so inserting into a keyed list only re-sends
+ *   the new child plus the parent's shallow record.
+ */
+export type ScenePathScheme = 'positional' | 'keyed';
 
 export interface SceneDiffPacket {
   type: 'scene_diff';
@@ -157,6 +175,8 @@ export interface SceneDiffPacket {
   sceneHash: string;
   isKeyframe: boolean;
   inMotion: boolean;
+  /** Absent on legacy packets, which are positional. */
+  pathScheme?: ScenePathScheme;
   patches: SceneNodePatch[];
   springs: SpringDescriptor[];
   damageRects: Rect[];
@@ -270,49 +290,140 @@ export function stripSceneCallbacks(node: any): SerializableSceneNode | null {
   return out;
 }
 
-type FlatNode = Omit<SerializableSceneNode, 'children'> & { childCount: number };
+type FlatNode = Omit<SerializableSceneNode, 'children'> & { childCount: number; childKeys?: string[] };
 
+function childSegments(children: SerializableSceneNode[], scheme: ScenePathScheme): string[] {
+  if (scheme === 'positional') return children.map((_, i) => String(i));
+  const counts = new Map<string, number>();
+  for (const child of children) {
+    if (child.testID !== undefined) counts.set(child.testID, (counts.get(child.testID) ?? 0) + 1);
+  }
+  return children.map((child, i) =>
+    child.testID !== undefined && counts.get(child.testID) === 1
+      ? `~${encodeURIComponent(child.testID).replace(/\./g, '%2E')}`
+      : String(i)
+  );
+}
+
+/**
+ * Flattens a scene into path -> shallow node records. When `positions` is given it
+ * receives path -> positional path, the key FrameLoop uses for testID-less springs.
+ * When `visualRects` is given it receives path -> on-screen AABB, which includes every
+ * ancestor's presentation transform (children are laid out in root space but drawn under it).
+ */
 function flattenScene(
   node: SerializableSceneNode | null,
+  scheme: ScenePathScheme,
   path = '0',
-  out = new Map<string, FlatNode>()
+  out = new Map<string, FlatNode>(),
+  positions?: Map<string, string>,
+  positionalPath = '0',
+  visualRects?: Map<string, Rect | null>,
+  parentMatrix: AffineMatrix2D | null = null
 ): Map<string, FlatNode> {
   if (!node) return out;
+  positions?.set(path, positionalPath);
+  visualRects?.set(
+    path,
+    node.presentationRect || node.modelRect ? getVisualRectWithAncestors(node, parentMatrix) : null
+  );
+  const childMatrix = visualRects ? composeNodeTransform(node, parentMatrix) : null;
   const { children, ...rest } = node;
-  out.set(path, { ...rest, childCount: children.length });
+  const segments = childSegments(children, scheme);
+  out.set(
+    path,
+    scheme === 'keyed'
+      ? { ...rest, childCount: children.length, childKeys: segments }
+      : { ...rest, childCount: children.length }
+  );
   for (let i = 0; i < children.length; i++) {
-    flattenScene(children[i], `${path}.${i}`, out);
+    flattenScene(
+      children[i],
+      scheme,
+      `${path}.${segments[i]}`,
+      out,
+      positions,
+      `${positionalPath}.${i}`,
+      visualRects,
+      childMatrix
+    );
   }
   return out;
 }
 
-function getVisualRect(node: FlatNode): Rect | null {
-  const base = node.presentationRect ?? node.modelRect;
-  if (!base) return null;
-  const tx = node.presentationTransform?.translateX ?? 0;
-  const ty = node.presentationTransform?.translateY ?? 0;
+/** Structural equality for JSON-shaped values (scene nodes carry no functions after stripping). */
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!jsonEqual(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  let aCount = 0;
+  for (const key in ao) {
+    if (ao[key] === undefined) continue;
+    aCount += 1;
+    if (!jsonEqual(ao[key], bo[key])) return false;
+  }
+  let bCount = 0;
+  for (const key in bo) if (bo[key] !== undefined) bCount += 1;
+  return aCount === bCount;
+}
+
+function rectArea(r: Rect): number {
+  return r.width * r.height;
+}
+
+function unionRect(a: Rect, b: Rect): Rect {
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
   return {
-    x: Math.round((base.x + tx) * 100) / 100,
-    y: Math.round((base.y + ty) * 100) / 100,
-    width: Math.round(base.width * 100) / 100,
-    height: Math.round(base.height * 100) / 100,
+    x,
+    y,
+    width: Math.max(a.x + a.width, b.x + b.width) - x,
+    height: Math.max(a.y + a.height, b.y + b.height) - y,
   };
 }
 
+function intersectionArea(a: Rect, b: Rect): number {
+  const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+/**
+ * Merges contained and overlapping damage rects. Two overlapping rects are
+ * replaced by their union only when the union repaints no more area than the
+ * two rects painted separately (so L-shaped neighbours are kept apart).
+ */
 function mergeDamageRects(rects: Rect[]): Rect[] {
-  if (rects.length <= 1) return rects;
-  // Deduplicate identical rects
-  const seen = new Set<string>();
-  const unique: Rect[] = [];
+  const out: Rect[] = [];
   for (const r of rects) {
     if (r.width <= 0 || r.height <= 0) continue;
-    const key = `${r.x},${r.y},${r.width},${r.height}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      unique.push(r);
+    let current = r;
+    let merged = true;
+    while (merged) {
+      merged = false;
+      for (let i = 0; i < out.length; i++) {
+        const other = out[i];
+        const overlap = intersectionArea(current, other);
+        if (overlap <= 0) continue;
+        const union = unionRect(current, other);
+        if (rectArea(union) <= rectArea(current) + rectArea(other)) {
+          out.splice(i, 1);
+          current = union;
+          merged = true;
+          break;
+        }
+      }
     }
+    out.push(current);
   }
-  return unique;
+  return out;
 }
 
 export interface EncodeDiffOptions {
@@ -324,6 +435,8 @@ export interface EncodeDiffOptions {
   forceKeyframe?: boolean;
   accessibilityTree?: unknown;
   springStates?: Map<string, { value: number; velocity: number; settled?: boolean }>;
+  /** Patch path addressing (default 'keyed'). Use 'positional' for legacy clients. */
+  pathScheme?: ScenePathScheme;
 }
 
 /**
@@ -338,9 +451,13 @@ export function encodeSceneDiff(
   const prevScene = stripSceneCallbacks(prevRaw);
   const nextScene = stripSceneCallbacks(nextRaw);
   const isKeyframe = Boolean(options.forceKeyframe || !prevScene);
+  const pathScheme = options.pathScheme ?? 'keyed';
 
-  const prevFlat = flattenScene(prevScene);
-  const nextFlat = flattenScene(nextScene);
+  const prevVisualRects = new Map<string, Rect | null>();
+  const prevFlat = flattenScene(prevScene, pathScheme, '0', new Map(), undefined, '0', prevVisualRects);
+  const nextPositions = new Map<string, string>();
+  const nextVisualRects = new Map<string, Rect | null>();
+  const nextFlat = flattenScene(nextScene, pathScheme, '0', new Map(), nextPositions, '0', nextVisualRects);
 
   const patches: SceneNodePatch[] = [];
   const springs: SpringDescriptor[] = [];
@@ -349,21 +466,21 @@ export function encodeSceneDiff(
 
   for (const [path, nextNode] of nextFlat.entries()) {
     const prevNode = prevFlat.get(path);
-    const changed = !prevNode || JSON.stringify(prevNode) !== JSON.stringify(nextNode);
+    const changed = !prevNode || !jsonEqual(prevNode, nextNode);
+    const nextRect = nextVisualRects.get(path) ?? null;
+    const prevRect = prevNode ? (prevVisualRects.get(path) ?? null) : null;
+    // An unchanged node still moves on screen when an ancestor's transform changes
+    const movedByAncestor = !changed && !jsonEqual(prevRect, nextRect);
 
-    if (changed) {
-      if (!isKeyframe) {
-        patches.push({ op: 'upsert', path, node: nextNode });
-      }
-      const nextRect = getVisualRect(nextNode);
+    if (changed && !isKeyframe) {
+      patches.push({ op: 'upsert', path, node: nextNode });
+    }
+    if (changed || movedByAncestor) {
       if (nextRect) rawDamage.push(nextRect);
-      if (prevNode) {
-        const prevRect = getVisualRect(prevNode);
-        if (prevRect) rawDamage.push(prevRect);
-        if (prevNode.scrollOffset !== nextNode.scrollOffset) {
-          inMotion = true;
-        }
-      }
+      if (prevRect) rawDamage.push(prevRect);
+    }
+    if (changed && prevNode && prevNode.scrollOffset !== nextNode.scrollOffset) {
+      inMotion = true;
     }
 
     // Extract native spring animation descriptors for spring-driven nodes
@@ -372,7 +489,7 @@ export function encodeSceneDiff(
         typeof nextNode.spring === 'object'
           ? { ...DEFAULT_SPRING_VALUES, ...nextNode.spring }
           : DEFAULT_SPRING_VALUES;
-      const keyBase = nextNode.testID ?? path;
+      const keyBase = nextNode.testID ?? nextPositions.get(path) ?? path;
 
       for (const prop of ANIM_PROPS) {
         const prevVal = prevNode?.presentationTransform?.[prop];
@@ -406,12 +523,12 @@ export function encodeSceneDiff(
     }
   }
 
-  for (const [path, prevNode] of prevFlat.entries()) {
+  for (const path of prevFlat.keys()) {
     if (!nextFlat.has(path)) {
       if (!isKeyframe) {
         patches.push({ op: 'remove', path });
       }
-      const prevRect = getVisualRect(prevNode);
+      const prevRect = prevVisualRects.get(path);
       if (prevRect) rawDamage.push(prevRect);
     }
   }
@@ -425,6 +542,7 @@ export function encodeSceneDiff(
     sceneHash: options.sceneHash,
     isKeyframe,
     inMotion,
+    pathScheme,
     patches,
     springs,
     damageRects: mergeDamageRects(rawDamage),
@@ -447,7 +565,8 @@ export function applySceneDiff(
     return packet.fullScene ? structuredClone(packet.fullScene) : null;
   }
 
-  const flat = flattenScene(prevScene);
+  const scheme: ScenePathScheme = packet.pathScheme ?? 'positional';
+  const flat = flattenScene(prevScene, scheme);
 
   for (const patch of packet.patches) {
     if (patch.op === 'remove') {
@@ -460,10 +579,10 @@ export function applySceneDiff(
   function rebuild(path: string): SerializableSceneNode | null {
     const entry = flat.get(path);
     if (!entry) return null;
-    const { childCount, ...rest } = entry;
+    const { childCount, childKeys, ...rest } = entry;
     const children: SerializableSceneNode[] = [];
     for (let i = 0; i < childCount; i++) {
-      const child = rebuild(`${path}.${i}`);
+      const child = rebuild(`${path}.${childKeys ? childKeys[i] : i}`);
       if (child) children.push(child);
     }
     return {

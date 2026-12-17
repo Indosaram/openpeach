@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { FrameLoop, QARunner, buildAccessibilityTree, findByTestId } from '../../core/src/index.js';
+import {
+  FrameLoop,
+  QARunner,
+  buildAccessibilityTree,
+  findByTestId,
+  type LayoutNode,
+} from '../../core/src/index.js';
 import { createCounterApp } from '../../../examples/counter-app/app.ts';
 import {
   PlayoutBuffer,
@@ -10,6 +16,12 @@ import {
   encodeSceneDiff,
   stripSceneCallbacks,
 } from '../src/index.ts';
+
+function mustFindByTestId(scene: LayoutNode | null, testID: string): LayoutNode {
+  const node = findByTestId(scene, testID);
+  if (!node) throw new Error(`testID "${testID}" not found in scene`);
+  return node;
+}
 
 describe('CPU-only scene streaming protocol', () => {
   test('encodes keyframe and incremental diffs with spring descriptors and damage rects', () => {
@@ -31,7 +43,7 @@ describe('CPU-only scene streaming protocol', () => {
     expect(keyframe.patches.length).toBe(0);
 
     // Tap +1 Increment to mutate counter text and trigger spring animation on counter-card
-    const incBtn = findByTestId(loop.scene, 'btn-inc');
+    const incBtn = mustFindByTestId(loop.scene, 'btn-inc');
     expect(incBtn).toBeTruthy();
     loop.enqueueInput({
       type: 'tap',
@@ -61,6 +73,58 @@ describe('CPU-only scene streaming protocol', () => {
     const reconstructedKey = applySceneDiff(null, keyframe);
     const reconstructedNext = applySceneDiff(reconstructedKey, diff);
     expect(reconstructedNext).toEqual(stripSceneCallbacks(nextFrame.scene));
+  });
+
+  test('keys list children by testID so inserting at the top only sends the new row', () => {
+    const row = (id: string) => ({ type: 'Text', testID: id, text: `Row ${id}`, children: [{ type: 'Text', text: id }] });
+    const list = (ids: string[]) => ({ type: 'ScrollView', testID: 'list', children: ids.map(row) });
+    const before = list(['a', 'b', 'c', 'd', 'e']);
+    const after = list(['z', 'a', 'b', 'c', 'd', 'e']);
+    const meta = { seq: 2, frameNumber: 2, displayTimestampMs: 16, sceneHash: '' };
+
+    const keyframe = encodeSceneDiff(null, before, { ...meta, seq: 1 });
+    const diff = encodeSceneDiff(before, after, meta);
+    expect(diff.pathScheme).toBe('keyed');
+    // Parent's shallow record (new child order) + new row + its child
+    expect(diff.patches.map((p) => p.path).sort()).toEqual(['0', '0.~z', '0.~z.0']);
+    expect(applySceneDiff(applySceneDiff(null, keyframe), diff)).toEqual(stripSceneCallbacks(after));
+
+    // Legacy positional packets (no pathScheme on the wire) still apply
+    const positional = encodeSceneDiff(before, after, { ...meta, pathScheme: 'positional' });
+    expect(positional.patches.length).toBeGreaterThan(10);
+    const { pathScheme: _omitted, ...legacy } = positional;
+    expect(applySceneDiff(stripSceneCallbacks(before), legacy)).toEqual(stripSceneCallbacks(after));
+
+    // Duplicate and dotted testIDs fall back / escape safely
+    const dup = { type: 'View', children: [row('x.y'), row('dup'), row('dup')] };
+    const dupNext = { type: 'View', children: [row('new'), row('x.y'), row('dup'), row('dup')] };
+    const dupDiff = encodeSceneDiff(dup, dupNext, meta);
+    expect(applySceneDiff(stripSceneCallbacks(dup), dupDiff)).toEqual(stripSceneCallbacks(dupNext));
+  });
+
+  test('merges overlapping and contained damage rects and accounts for scale', () => {
+    const box = (testID: string, rect: { x: number; y: number; width: number; height: number }, text: string, scale = 1) => ({
+      type: 'View',
+      testID,
+      text,
+      presentationRect: rect,
+      presentationTransform: { translateX: 0, translateY: 0, scale, opacity: 1 },
+      children: [],
+    });
+    const scene = (t: string, scale = 1) => ({
+      type: 'View',
+      children: [
+        box('outer', { x: 0, y: 0, width: 100, height: 100 }, t),
+        box('inner', { x: 10, y: 10, width: 20, height: 20 }, t),
+        box('overlap', { x: 50, y: 0, width: 100, height: 100 }, t),
+        box('far', { x: 400, y: 400, width: 10, height: 10 }, t, scale),
+      ],
+    });
+    const diff = encodeSceneDiff(scene('a'), scene('b', 2), { seq: 2, frameNumber: 2, displayTimestampMs: 16, sceneHash: '' });
+    expect(diff.damageRects).toContainEqual({ x: 0, y: 0, width: 150, height: 100 });
+    // Scaled 2x about its center: prev 10x10 contained in the 20x20 next rect
+    expect(diff.damageRects).toContainEqual({ x: 395, y: 395, width: 20, height: 20 });
+    expect(diff.damageRects.length).toBe(2);
   });
 
   test('enforces single controller lock, spectator viewers, and failover promotion', () => {
@@ -128,12 +192,79 @@ describe('PlayoutBuffer (Peach Section 10)', () => {
     expect(ready.length).toBe(1);
     expect(ready[0].seq).toBe(1);
 
-    // Extreme network jitter should cap targetDelayMs at 50ms
+    // Extreme network jitter caps only the jitter component at 50ms: 30 + min(80, 50)
     const highJitter = new PlayoutBuffer({ windowSize: 10, maxBufferMs: 50 });
     for (const t of [30, 35, 40, 80, 95, 110]) {
       highJitter.recordTransit(t);
     }
-    expect(highJitter.computeMetrics().targetDelayMs).toBe(50);
+    expect(highJitter.computeMetrics().p95JitterMs).toBe(80);
+    expect(highJitter.computeMetrics().targetDelayMs).toBe(80);
+  });
+
+  test('keeps smoothing jitter on a slow link (80 +/- 10ms transit)', () => {
+    const buf = new PlayoutBuffer({ windowSize: 60, maxBufferMs: 50 });
+    let buffered = 0;
+    for (let i = 0; i < 120; i++) {
+      const sentAtMs = i * 16;
+      const transitMs = 70 + ((i * 7) % 21); // 70..90ms
+      const res = buf.push({ seq: i, sentAtMs, inMotion: true }, sentAtMs + transitMs);
+      if (res.immediate === null) {
+        buffered += 1;
+        // Delay applied = target - transit, landing every packet at sentAt + target
+        expect(res.delayMs).toBeCloseTo(buf.computeMetrics().targetDelayMs - transitMs, 3);
+      }
+    }
+    const metrics = buf.computeMetrics();
+    expect(metrics.minTransitMs).toBe(70);
+    expect(metrics.targetDelayMs).toBe(70 + metrics.p95JitterMs);
+    expect(buffered).toBeGreaterThan(100);
+  });
+
+  test('idle bypass flushes queued incremental diffs in order instead of dropping them', () => {
+    const mk = (y: number, text: string) => ({
+      type: 'View',
+      children: [
+        { type: 'Text', text, presentationRect: { x: 0, y, width: 10, height: 10 } },
+        { type: 'View', scrollOffset: y },
+      ],
+    });
+    const s0 = mk(0, 'a');
+    const s1 = mk(10, 'a');
+    const s2 = mk(10, 'b');
+    const meta = (seq: number) => ({ seq, frameNumber: seq, displayTimestampMs: seq * 16, sceneHash: '', sentAtMs: seq * 16 });
+    const key = encodeSceneDiff(null, s0, meta(1));
+    const d1 = encodeSceneDiff(s0, s1, meta(2));
+    const d2 = encodeSceneDiff(s1, s2, meta(3));
+    expect(d1.inMotion).toBe(true);
+    expect(d2.inMotion).toBe(false);
+
+    const buf = new PlayoutBuffer<typeof d1>({ maxBufferMs: 50 });
+    buf.recordTransit(5);
+    buf.recordTransit(30);
+    let client = applySceneDiff(null, key);
+    const r1 = buf.push(d1, 37);
+    expect(r1.immediate).toBeNull();
+    const r2 = buf.push(d2, 54);
+    expect(r2.bypassed).toBe(true);
+    expect(r2.flushed.map((p) => p.seq)).toEqual([2]);
+    for (const p of [...r2.flushed, r2.immediate!]) client = applySceneDiff(client, p);
+    expect(buf.drainReady(Number.MAX_SAFE_INTEGER)).toEqual([]);
+    expect(client?.children[1].scrollOffset).toBe(10);
+    expect(client).toEqual(stripSceneCallbacks(s2));
+  });
+
+  test('never plays a later seq before an earlier one when the target delay shrinks', () => {
+    const buf = new PlayoutBuffer({ windowSize: 3, maxBufferMs: 50 });
+    // Large jitter while seq 1 arrives, then the window slides to a tight link.
+    buf.recordTransit(10);
+    buf.recordTransit(50);
+    const first = buf.push({ seq: 1, sentAtMs: 100, inMotion: true }, 112);
+    buf.recordTransit(10);
+    buf.recordTransit(10);
+    const second = buf.push({ seq: 2, sentAtMs: 110, inMotion: true }, 121);
+    expect(second.playoutAtMs).toBeGreaterThanOrEqual(first.playoutAtMs);
+    expect(buf.nextPlayoutAtMs()).toBe(first.playoutAtMs);
+    expect(buf.drainReady(second.playoutAtMs).map((p) => p.seq)).toEqual([1, 2]);
   });
 
   test('bypasses buffering delay when idle for zero-latency tap feedback', () => {
@@ -152,6 +283,7 @@ describe('PlayoutBuffer (Peach Section 10)', () => {
     expect(idleRes.bypassed).toBe(true);
     expect(idleRes.delayMs).toBe(0);
     expect(idleRes.immediate?.seq).toBe(2);
+    expect(idleRes.flushed.map((p) => p.seq)).toEqual([1]);
     expect(buf.getStats().bufferedCount).toBe(0);
     expect(buf.getStats().bypassedCount).toBe(1);
   });
@@ -193,7 +325,7 @@ describe('.oprec SceneRecorder & GoLiveResumer', () => {
     });
 
     // Action 1: tap +1 Increment
-    const incBtn = findByTestId(loop.scene, 'btn-inc');
+    const incBtn = mustFindByTestId(loop.scene, 'btn-inc');
     dispatchAndRecord({
       type: 'tap',
       x: incBtn.presentationRect.x + incBtn.presentationRect.width / 2,
@@ -206,7 +338,7 @@ describe('.oprec SceneRecorder & GoLiveResumer', () => {
 
     // Action 2: type task & add it
     dispatchAndRecord({ type: 'text', testID: 'task-input', value: 'Resume Test Task' });
-    const addBtn = findByTestId(loop.scene, 'btn-add-task');
+    const addBtn = mustFindByTestId(loop.scene, 'btn-add-task');
     const afterAddFrame = dispatchAndRecord({
       type: 'tap',
       x: addBtn.presentationRect.x + addBtn.presentationRect.width / 2,
@@ -224,7 +356,7 @@ describe('.oprec SceneRecorder & GoLiveResumer', () => {
     expect(app.state.tasks[0]).toBe('Resume Test Task');
 
     // Action 3: tap Reset (later in timeline)
-    const resetBtn = findByTestId(loop.scene, 'btn-reset');
+    const resetBtn = mustFindByTestId(loop.scene, 'btn-reset');
     dispatchAndRecord({
       type: 'tap',
       x: resetBtn.presentationRect.x + resetBtn.presentationRect.width / 2,
@@ -279,5 +411,81 @@ describe('.oprec SceneRecorder & GoLiveResumer', () => {
     expect(live.app.state.count).toBe(2);
     liveQA.assertText('counter-value', 'Count: 2');
     expect(afterAddFrame.frameNumber).toBeLessThan(checkpointFrame);
+  });
+});
+
+describe('.oprec replay determinism and bounded buffers', () => {
+  const recordVariableSession = (recorder: SceneRecorder) => {
+    const app = createCounterApp();
+    const loop = new FrameLoop({ renderRoot: app.render, profile: 'iphone-17-pro' });
+    const commit = () =>
+      recorder.recordCommit({
+        frameNumber: loop.frameNumber,
+        displayTimestampMs: loop.displayTimestampMs,
+        sceneHash: loop.computeSceneHash(),
+        scene: loop.scene,
+        springStates: loop.springs,
+      });
+    commit();
+    const dts = [7, 23.5, 11, 31, 9, 16.667, 40, 5, 13, 27];
+    const inc = mustFindByTestId(loop.scene, 'btn-inc');
+    dts.forEach((dt, i) => {
+      if (i === 0 || i === 4) {
+        const event = {
+          type: 'tap' as const,
+          x: inc.presentationRect.x + inc.presentationRect.width / 2,
+          y: inc.presentationRect.y + inc.presentationRect.height / 2,
+          timestampMs: loop.displayTimestampMs + dt / 3,
+        };
+        loop.enqueueInput(event);
+        const frame = loop.step(dt);
+        recorder.recordInput(event, frame.frameNumber, frame.displayTimestampMs);
+      } else {
+        loop.step(dt);
+      }
+      commit();
+    });
+    return { app, loop };
+  };
+
+  test('Go-Live replays recorded per-frame dt and exact input timestamps', () => {
+    const recorder = new SceneRecorder({ appName: 'counter-app' });
+    const { app, loop } = recordVariableSession(recorder);
+    const resumer = GoLiveResumer.fromJSONL(recorder.toJSONL());
+    const live = resumer.goLiveAt({
+      createSession: () => {
+        const freshApp = createCounterApp();
+        return { app: freshApp, loop: new FrameLoop({ renderRoot: freshApp.render, profile: 'iphone-17-pro' }) };
+      },
+    });
+    expect(live.finalFrameNumber).toBe(loop.frameNumber);
+    expect(live.loop.displayTimestampMs).toBe(loop.displayTimestampMs);
+    expect(live.app.state.count).toBe(app.state.count);
+    expect(live.sceneHash).toBe(loop.computeSceneHash());
+  });
+
+  test('evicts oldest keyframe groups past maxCommits and tracks byteSize incrementally', () => {
+    const recorder = new SceneRecorder({ keyframeInterval: 4, maxCommits: 10, maxNetworkEntries: 2 });
+    for (let i = 1; i <= 25; i++) {
+      recorder.recordCommit({
+        frameNumber: i,
+        displayTimestampMs: i * 16,
+        sceneHash: String(i),
+        scene: { type: 'View', children: [{ type: 'Text', text: `frame ${i}`, children: [] }] },
+      });
+      recorder.recordNetworkResponse({ url: `/api/${i}`, status: 200, body: i, timestampMs: i * 16 });
+    }
+    const stats = recorder.getStats();
+    expect(stats.commitCount).toBeLessThanOrEqual(10);
+    expect(stats.networkCount).toBe(2);
+    expect(stats.evictedCount).toBeGreaterThan(0);
+    expect(stats.byteSize).toBe(Buffer.byteLength(recorder.toJSONL(), 'utf8'));
+
+    const resumer = GoLiveResumer.fromJSONL(recorder.toJSONL());
+    const timeline = resumer.getTimeline();
+    expect(timeline[0].isKeyframe).toBe(true);
+    expect(timeline[timeline.length - 1].frameNumber).toBe(25);
+    expect(resumer.scrubToIndex(0).scene?.children[0].text).toBe(`frame ${timeline[0].frameNumber}`);
+    expect(resumer.scrubToFrame(25).scene?.children[0].text).toBe('frame 25');
   });
 });
