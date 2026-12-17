@@ -122,7 +122,7 @@ export const DEVICE_PROFILES: Record<string, DeviceProfile> = {
     scale: REFERENCE_DEVICE_METRICS['iphone-se-3'].scale,
     physicalWidth: REFERENCE_DEVICE_METRICS['iphone-se-3'].physicalWidth,
     physicalHeight: REFERENCE_DEVICE_METRICS['iphone-se-3'].physicalHeight,
-    fps: DEVICE_PRESETS['iphone-17-pro'].fps,
+    fps: 60,
     statusBarHeight: REFERENCE_DEVICE_METRICS['iphone-se-3'].statusBarHeight,
     homeIndicatorHeight: REFERENCE_DEVICE_METRICS['iphone-se-3'].homeIndicatorHeight,
     safeArea: { ...REFERENCE_DEVICE_METRICS['iphone-se-3'].safeArea },
@@ -436,6 +436,22 @@ export class FrameLoop {
   private _trackPrevScene: LayoutNode | null = null;
   private _trackPrevIndex: Map<string, LayoutNode> | null = null;
   private _sceneHasher = new SceneHasher();
+  private _lastLiveTickMs: number | null = null;
+
+  /** Active target refresh rate (Hz / fps) from the active device preset. */
+  get targetFps(): number {
+    return this.profile.fps;
+  }
+
+  /** Nominal frame budget in milliseconds (`1000 / profile.fps`, e.g. `8.333ms` at 120fps). */
+  get frameDurationMs(): number {
+    return 1000 / this.profile.fps;
+  }
+
+  /** Nominal frame duration in seconds (`1 / profile.fps`, e.g. `1/120s` on ProMotion). */
+  get frameDurationSec(): number {
+    return 1 / this.profile.fps;
+  }
 
   get focusedTestId(): string | null {
     return this.focusManager.focusedTestID;
@@ -509,11 +525,26 @@ export class FrameLoop {
   }
 
   /**
-   * Advances the simulator by one frame (default 16.6667ms for 60fps).
+   * Paces a live tick against the active device preset's `fps` using monotonic wall/host timestamps.
+   * On the first live tick (or non-increasing timestamp), advances by one nominal frame (`frameDurationMs`).
    */
-  step(dtMs: number = 1000 / this.profile.fps): FrameSnapshot {
+  stepLive(nowMs: number = performance.now()): FrameSnapshot {
+    const safeNow = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : performance.now();
+    const dtMs =
+      this._lastLiveTickMs !== null && safeNow > this._lastLiveTickMs
+        ? safeNow - this._lastLiveTickMs
+        : this.frameDurationMs;
+    this._lastLiveTickMs = safeNow;
+    return this.step(dtMs);
+  }
+
+  /**
+   * Advances the simulator by one frame (defaults to `1000 / this.profile.fps` ms:
+   * ~8.3333ms at 120fps on ProMotion presets, ~16.6667ms at 60fps on 60Hz presets).
+   */
+  step(dtMs: number = this.frameDurationMs): FrameSnapshot {
     const safeDtMs = typeof dtMs === 'number' && Number.isFinite(dtMs) && dtMs >= 0 ? dtMs : 0;
-    const frameBudgetMs = 1000 / this.profile.fps;
+    const frameBudgetMs = this.frameDurationMs;
     if (this.frameNumber > 0 && safeDtMs > frameBudgetMs * 1.5) {
       this.missedFrames += Math.max(1, Math.floor(safeDtMs / frameBudgetMs) - 1);
     }

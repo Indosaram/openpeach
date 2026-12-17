@@ -272,12 +272,265 @@ function parseColorToRGBA(colorStr, fallback = [0, 0, 0, 0]) {
 let CanvasKit = null;
 let skiaSurface = null;
 let skiaFontProvider = null;
-// Decoded SkImages keyed by a cheap fingerprint of the data URI. Map order is LRU order;
-// evicted images are .delete()'d. Failed decodes are remembered so they are not retried per frame.
-const SKIA_IMAGE_CACHE_LIMIT = 64;
+let skiaSurfaceWidthPx = 0;
+let skiaSurfaceHeightPx = 0;
+let webglContextLost = false;
+let forceFullRepaint = true;
+let prevNodeRecords = null;
+let lastFrameNumber = 0;
+let boundContextCanvas = null;
+let boundContextLostHandler = null;
+let boundContextRestoredHandler = null;
+
+// Combined <= 128 MB (134,217,728 bytes) LRU budget across decoded SkImage & local-space SkPicture caches.
+const SKIA_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 const SKIA_FAILED_IMAGE_LIMIT = 256;
+let skiaCacheMaxBytes = SKIA_CACHE_MAX_BYTES;
+let cacheTouchSeq = 0;
+let skiaImageCacheBytes = 0;
+let skiaPictureCacheBytes = 0;
+// Map<key, { img, bytes, lastUsedSeq }>
 const skiaImageCache = new Map();
+// Map<key, { picture, bytes, width, height, lastUsedSeq }>
+const skiaPictureCache = new Map();
 const skiaFailedImageKeys = new Set();
+
+const skiaLifecycleStats = {
+  skImageAllocCount: 0,
+  skImageDeleteCount: 0,
+  skPictureAllocCount: 0,
+  skPictureDeleteCount: 0,
+  skSurfaceAllocCount: 0,
+  skSurfaceDeleteCount: 0,
+  surfaceReuseCount: 0,
+  pictureCacheHits: 0,
+  pictureCacheMisses: 0,
+  contextLostCount: 0,
+  contextRestoredCount: 0,
+  pngEncodeCount: 0,
+  lastDirtyRect: null,
+  lastDirtyAreaRatio: 1,
+  lastDirtyRectClipped: false,
+};
+
+function totalSkiaCacheBytes() {
+  return skiaImageCacheBytes + skiaPictureCacheBytes;
+}
+
+function getLiveHandleCount() {
+  return (
+    (skiaLifecycleStats.skImageAllocCount - skiaLifecycleStats.skImageDeleteCount) +
+    (skiaLifecycleStats.skPictureAllocCount - skiaLifecycleStats.skPictureDeleteCount) +
+    (skiaLifecycleStats.skSurfaceAllocCount - skiaLifecycleStats.skSurfaceDeleteCount)
+  );
+}
+
+function getSkiaLifecycleStats() {
+  return {
+    ...skiaLifecycleStats,
+    cacheBytes: totalSkiaCacheBytes(),
+    imageCacheBytes: skiaImageCacheBytes,
+    pictureCacheBytes: skiaPictureCacheBytes,
+    imageCacheEntries: skiaImageCache.size,
+    pictureCacheEntries: skiaPictureCache.size,
+    cacheMaxBytes: skiaCacheMaxBytes,
+    liveHandleCount: getLiveHandleCount(),
+    webglContextLost,
+    surfaceReady: Boolean(skiaSurface),
+  };
+}
+
+function deleteSkImageEntry(key, entry) {
+  skiaImageCache.delete(key);
+  skiaImageCacheBytes = Math.max(0, skiaImageCacheBytes - entry.bytes);
+  try {
+    if (entry.img && typeof entry.img.delete === 'function') {
+      entry.img.delete();
+    }
+  } finally {
+    skiaLifecycleStats.skImageDeleteCount += 1;
+  }
+}
+
+function deleteSkPictureEntry(key, entry) {
+  skiaPictureCache.delete(key);
+  skiaPictureCacheBytes = Math.max(0, skiaPictureCacheBytes - entry.bytes);
+  try {
+    if (entry.picture && typeof entry.picture.delete === 'function') {
+      entry.picture.delete();
+    }
+  } finally {
+    skiaLifecycleStats.skPictureDeleteCount += 1;
+  }
+}
+
+function evictSkiaCachesToBudget(maxBytes = skiaCacheMaxBytes) {
+  while (totalSkiaCacheBytes() > maxBytes) {
+    const oldestImgPair = skiaImageCache.entries().next().value;
+    const oldestPicPair = skiaPictureCache.entries().next().value;
+    if (!oldestImgPair && !oldestPicPair) break;
+
+    if (oldestImgPair && oldestPicPair) {
+      if (oldestImgPair[1].lastUsedSeq <= oldestPicPair[1].lastUsedSeq) {
+        deleteSkImageEntry(oldestImgPair[0], oldestImgPair[1]);
+      } else {
+        deleteSkPictureEntry(oldestPicPair[0], oldestPicPair[1]);
+      }
+    } else if (oldestImgPair) {
+      deleteSkImageEntry(oldestImgPair[0], oldestImgPair[1]);
+    } else {
+      deleteSkPictureEntry(oldestPicPair[0], oldestPicPair[1]);
+    }
+  }
+}
+
+function evictAllSkiaCaches() {
+  for (const [key, entry] of Array.from(skiaImageCache.entries())) {
+    deleteSkImageEntry(key, entry);
+  }
+  for (const [key, entry] of Array.from(skiaPictureCache.entries())) {
+    deleteSkPictureEntry(key, entry);
+  }
+  skiaImageCacheBytes = 0;
+  skiaPictureCacheBytes = 0;
+  skiaFailedImageKeys.clear();
+}
+
+function disposeSkiaSurface() {
+  if (!skiaSurface) return;
+  const oldSurface = skiaSurface;
+  skiaSurface = null;
+  skiaSurfaceWidthPx = 0;
+  skiaSurfaceHeightPx = 0;
+  try {
+    if (typeof oldSurface.delete === 'function') {
+      oldSurface.delete();
+    }
+  } finally {
+    skiaLifecycleStats.skSurfaceDeleteCount += 1;
+  }
+}
+
+function createSkiaSurface(ck, targetCanvas) {
+  if (!ck || !targetCanvas) return null;
+  let surface = null;
+  let resolvedBackend = 'Skia-CanvasKit-Wasm';
+  if (typeof ck.MakeWebGLCanvasSurface === 'function') {
+    try {
+      surface = ck.MakeWebGLCanvasSurface(targetCanvas);
+      if (surface) {
+        resolvedBackend = 'Skia-CanvasKit-WebGL';
+      }
+    } catch {
+      surface = null;
+    }
+  }
+  if (!surface && typeof ck.MakeSWCanvasSurface === 'function') {
+    try {
+      surface = ck.MakeSWCanvasSurface(targetCanvas);
+      if (surface) {
+        resolvedBackend = 'Skia-CanvasKit-Wasm';
+      }
+    } catch {
+      surface = null;
+    }
+  }
+  if (surface) {
+    skiaSurface = surface;
+    skiaSurfaceWidthPx = targetCanvas.width || Math.round(logicalWidth * dpr);
+    skiaSurfaceHeightPx = targetCanvas.height || Math.round(logicalHeight * dpr);
+    backendName = resolvedBackend;
+    skiaLifecycleStats.skSurfaceAllocCount += 1;
+    forceFullRepaint = true;
+    prevNodeRecords = null;
+  }
+  return surface;
+}
+
+function teardownSkiaResources(options = {}) {
+  evictAllSkiaCaches();
+  disposeSkiaSurface();
+  prevNodeRecords = null;
+  forceFullRepaint = true;
+  if (options.includeFontProvider && skiaFontProvider) {
+    try {
+      if (typeof skiaFontProvider.delete === 'function') {
+        skiaFontProvider.delete();
+      }
+    } catch {
+      // Ignore font provider disposal errors
+    }
+    skiaFontProvider = null;
+    skiaFontLoaded = false;
+  }
+}
+
+function handleWebGLContextLost(event) {
+  if (event && typeof event.preventDefault === 'function') {
+    event.preventDefault();
+  }
+  webglContextLost = true;
+  skiaLifecycleStats.contextLostCount += 1;
+  // Full SkImage / SkPicture / SkSurface teardown on context loss
+  evictAllSkiaCaches();
+  disposeSkiaSurface();
+  prevNodeRecords = null;
+  forceFullRepaint = true;
+  if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+    self.postMessage({
+      type: 'webgl_context_lost',
+      liveHandleCount: getLiveHandleCount(),
+      stats: getSkiaLifecycleStats(),
+    });
+  }
+}
+
+function handleWebGLContextRestored() {
+  webglContextLost = false;
+  skiaLifecycleStats.contextRestoredCount += 1;
+  if (skiaLoaded && CanvasKit && canvas) {
+    disposeSkiaSurface();
+    createSkiaSurface(CanvasKit, canvas);
+  }
+  prevNodeRecords = null;
+  forceFullRepaint = true;
+  if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+    self.postMessage({
+      type: 'webgl_context_restored',
+      backend: backendName,
+      surfaceReady: Boolean(skiaSurface),
+      liveHandleCount: getLiveHandleCount(),
+      stats: getSkiaLifecycleStats(),
+    });
+  }
+  if (currentScene && skiaSurface) {
+    renderFrame(lastFrameNumber, { encodePng: false });
+  }
+}
+
+function detachWebGLContextListeners() {
+  if (boundContextCanvas && typeof boundContextCanvas.removeEventListener === 'function') {
+    if (boundContextLostHandler) {
+      boundContextCanvas.removeEventListener('webglcontextlost', boundContextLostHandler);
+    }
+    if (boundContextRestoredHandler) {
+      boundContextCanvas.removeEventListener('webglcontextrestored', boundContextRestoredHandler);
+    }
+  }
+  boundContextCanvas = null;
+  boundContextLostHandler = null;
+  boundContextRestoredHandler = null;
+}
+
+function attachWebGLContextListeners(targetCanvas) {
+  detachWebGLContextListeners();
+  if (!targetCanvas || typeof targetCanvas.addEventListener !== 'function') return;
+  boundContextCanvas = targetCanvas;
+  boundContextLostHandler = (e) => handleWebGLContextLost(e);
+  boundContextRestoredHandler = () => handleWebGLContextRestored();
+  targetCanvas.addEventListener('webglcontextlost', boundContextLostHandler, false);
+  targetCanvas.addEventListener('webglcontextrestored', boundContextRestoredHandler, false);
+}
 
 /**
  * Bounded-cost fingerprint of a (possibly multi-MB) base64 string: its length plus two FNV-style
@@ -304,19 +557,34 @@ function imageDataKey(data) {
   return n + ':' + (h1 >>> 0).toString(36) + ':' + (h2 >>> 0).toString(36);
 }
 
+function estimateSkImageBytes(skImg, fallbackByteLen = 0) {
+  try {
+    const w = typeof skImg.width === 'function' ? skImg.width() : 0;
+    const h = typeof skImg.height === 'function' ? skImg.height() : 0;
+    if (w > 0 && h > 0) return Math.max(64, Math.ceil(w * h * 4));
+  } catch {
+    // Fall back to encoded size estimate
+  }
+  return Math.max(64, fallbackByteLen * 4);
+}
+
 function getCachedSkImage(ck, data) {
+  if (webglContextLost || !ck || typeof data !== 'string' || data.length === 0) return null;
   const key = imageDataKey(data);
   const cached = skiaImageCache.get(key);
   if (cached) {
+    cached.lastUsedSeq = ++cacheTouchSeq;
     skiaImageCache.delete(key);
     skiaImageCache.set(key, cached);
-    return cached;
+    return cached.img;
   }
   if (skiaFailedImageKeys.has(key)) return null;
 
   let skImg = null;
+  let decodedByteLen = 0;
   try {
     const bin = atob(data.replace(/^data:[^;]+;base64,/, ''));
+    decodedByteLen = bin.length;
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     skImg = ck.MakeImageFromEncoded(bytes);
@@ -331,13 +599,441 @@ function getCachedSkImage(ck, data) {
     return null;
   }
 
-  skiaImageCache.set(key, skImg);
-  if (skiaImageCache.size > SKIA_IMAGE_CACHE_LIMIT) {
-    const [oldestKey, oldestImg] = skiaImageCache.entries().next().value;
-    skiaImageCache.delete(oldestKey);
-    oldestImg.delete();
+  skiaLifecycleStats.skImageAllocCount += 1;
+  const estimatedBytes = estimateSkImageBytes(skImg, decodedByteLen);
+  const entry = { img: skImg, bytes: estimatedBytes, lastUsedSeq: ++cacheTouchSeq };
+  skiaImageCache.set(key, entry);
+  skiaImageCacheBytes += estimatedBytes;
+  evictSkiaCachesToBudget(skiaCacheMaxBytes);
+  // If a single image exceeded the entire budget and was immediately evicted, return null cleanly.
+  return skiaImageCache.has(key) ? skImg : null;
+}
+
+// ---------------------------------------------------------------------------
+// 2b. 6-Invariant Dirty-Rect Engine & Local-Space SkPicture Cache
+// ---------------------------------------------------------------------------
+const IDENTITY_MATRIX_2D = [1, 0, 0, 0, 1, 0];
+
+function mulMatrix2D(p, c) {
+  return [
+    p[0] * c[0] + p[1] * c[3],
+    p[0] * c[1] + p[1] * c[4],
+    p[0] * c[2] + p[1] * c[5] + p[2],
+    p[3] * c[0] + p[4] * c[3],
+    p[3] * c[1] + p[4] * c[4],
+    p[3] * c[2] + p[4] * c[5] + p[5],
+  ];
+}
+
+function transformRect2D(m, rect) {
+  if (!rect || rect.width <= 0 || rect.height <= 0) {
+    return { x: 0, y: 0, width: 0, height: 0 };
   }
-  return skImg;
+  const x0 = rect.x;
+  const y0 = rect.y;
+  const x1 = rect.x + rect.width;
+  const y1 = rect.y + rect.height;
+  const px0 = m[0] * x0 + m[1] * y0 + m[2];
+  const py0 = m[3] * x0 + m[4] * y0 + m[5];
+  const px1 = m[0] * x1 + m[1] * y0 + m[2];
+  const py1 = m[3] * x1 + m[4] * y0 + m[5];
+  const px2 = m[0] * x0 + m[1] * y1 + m[2];
+  const py2 = m[3] * x0 + m[4] * y1 + m[5];
+  const px3 = m[0] * x1 + m[1] * y1 + m[2];
+  const py3 = m[3] * x1 + m[4] * y1 + m[5];
+  const minX = Math.min(px0, px1, px2, px3);
+  const minY = Math.min(py0, py1, py2, py3);
+  const maxX = Math.max(px0, px1, px2, px3);
+  const maxY = Math.max(py0, py1, py2, py3);
+  return { x: minX, y: minY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) };
+}
+
+function intersectRects(a, b) {
+  if (!a || !b || a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return null;
+  const x0 = Math.max(a.x, b.x);
+  const y0 = Math.max(a.y, b.y);
+  const x1 = Math.min(a.x + a.width, b.x + b.width);
+  const y1 = Math.min(a.y + a.height, b.y + b.height);
+  if (x1 <= x0 || y1 <= y0) return null;
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+function unionRects(a, b) {
+  if (!a || a.width <= 0 || a.height <= 0) return b && b.width > 0 && b.height > 0 ? { ...b } : null;
+  if (!b || b.width <= 0 || b.height <= 0) return { ...a };
+  const x0 = Math.min(a.x, b.x);
+  const y0 = Math.min(a.y, b.y);
+  const x1 = Math.max(a.x + a.width, b.x + b.width);
+  const y1 = Math.max(a.y + a.height, b.y + b.height);
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+function rectsIntersect(a, b) {
+  if (!a || !b || a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return false;
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
+function expandRect(rect, pad) {
+  if (!rect || rect.width <= 0 || rect.height <= 0 || !pad || pad <= 0) return rect;
+  return {
+    x: rect.x - pad,
+    y: rect.y - pad,
+    width: rect.width + pad * 2,
+    height: rect.height + pad * 2,
+  };
+}
+
+function snapRectOutward(rect, viewport) {
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  const x0 = Math.max(viewport.x, Math.floor(rect.x));
+  const y0 = Math.max(viewport.y, Math.floor(rect.y));
+  const x1 = Math.min(viewport.x + viewport.width, Math.ceil(rect.x + rect.width));
+  const y1 = Math.min(viewport.y + viewport.height, Math.ceil(rect.y + rect.height));
+  if (x1 <= x0 || y1 <= y0) return null;
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+// Invariant 1: Expand local bounds by shadowRadius + abs(shadowOffset) + borderWidth + focus halo / vector stroke outsets.
+function computeLocalVisualBounds(node, r) {
+  const st = node.style || {};
+  let minX = 0;
+  let minY = 0;
+  let maxX = Math.max(0, finiteNumber(r.width, 0));
+  let maxY = Math.max(0, finiteNumber(r.height, 0));
+
+  if (st.shadowColor) {
+    const sigma = Math.max(0.5, (st.shadowRadius ?? 12) * 0.5);
+    const blurPad = Math.ceil(sigma * 3);
+    const ox = finiteNumber(st.shadowOffsetX, 0);
+    const oy = finiteNumber(st.shadowOffsetY, 4);
+    minX = Math.min(minX, ox - blurPad);
+    minY = Math.min(minY, oy - blurPad);
+    maxX = Math.max(maxX, r.width + ox + blurPad);
+    maxY = Math.max(maxY, r.height + oy + blurPad);
+  }
+
+  const borderW = finiteNumber(st.borderWidth, 0);
+  if (borderW > 0) {
+    const pad = Math.ceil(borderW);
+    minX -= pad;
+    minY -= pad;
+    maxX += pad;
+    maxY += pad;
+  }
+
+  if (node.type === 'TextInput' && node.focused) {
+    minX -= 4;
+    minY -= 4;
+    maxX += 4;
+    maxY += 4;
+  }
+
+  const vectorDrawList = node.vectorDrawList || (node.props && node.props.vectorDrawList);
+  if (vectorDrawList && Array.isArray(vectorDrawList.ops) && vectorDrawList.ops.length > 0) {
+    let maxStroke = 0;
+    for (const op of vectorDrawList.ops) {
+      const sw = op && op.paint ? finiteNumber(op.paint.strokeWidth, 0) : 0;
+      if (sw > maxStroke) maxStroke = sw;
+    }
+    if (maxStroke > 0) {
+      const pad = Math.ceil(maxStroke * 2);
+      minX -= pad;
+      minY -= pad;
+      maxX += pad;
+      maxY += pad;
+    }
+  }
+
+  return { x: minX, y: minY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) };
+}
+
+function getGlassBlurSigma(node) {
+  const glassCfg = node.glassEffect || node.glass || (node.style && node.style.backdropFilter ? node.style : null);
+  if (!glassCfg) return 0;
+  const cfg = typeof glassCfg === 'object' ? glassCfg : {};
+  return Math.max(1.5, (cfg.blurRadius ?? 20) * 0.5);
+}
+
+// Local-space content fingerprint: excludes presentationTransform, opacity, and world position (r.x, r.y)
+// so transform & opacity animations replay cached local-space SkPictures without re-recording (Invariant 6).
+function computeLocalContentKey(node, r, isRoot) {
+  const st = node.style || {};
+  const imgKey = typeof node.imageBase64 === 'string' && node.imageBase64.length > 0 ? imageDataKey(node.imageBase64) : '';
+  const vec = node.vectorDrawList || (node.props && node.props.vectorDrawList);
+  const svgStr = node.svgPath || (node.props && node.props.svgPath) || st.svgPath || '';
+  return JSON.stringify([
+    node.type || '',
+    isRoot ? 1 : 0,
+    r.width,
+    r.height,
+    st.backgroundColor || '',
+    st.linearGradient || null,
+    st.borderRadius || 0,
+    st.cornerCurve || '',
+    st.borderWidth || 0,
+    st.borderColor || '',
+    st.shadowColor || '',
+    st.shadowRadius ?? null,
+    st.shadowOffsetX ?? null,
+    st.shadowOffsetY ?? null,
+    st.objectFit || '',
+    st.color || '',
+    st.fontFamily || '',
+    st.fontSize || 0,
+    st.fontWeight || '',
+    st.textAlign || '',
+    st.lineHeight || 0,
+    st.letterSpacing ?? null,
+    st.maxLines || 0,
+    st.ellipsis || '',
+    st.padding ?? null,
+    st.paddingHorizontal ?? null,
+    st.paddingVertical ?? null,
+    st.paddingLeft ?? null,
+    st.paddingRight ?? null,
+    st.paddingTop ?? null,
+    st.paddingBottom ?? null,
+    node.text ?? '',
+    node.placeholder ?? '',
+    node.focused ? 1 : 0,
+    node.caretVisible === false ? 0 : 1,
+    node.selectionStart ?? null,
+    node.selectionEnd ?? null,
+    node.composingText ?? '',
+    node.glassEffect || node.glass || null,
+    imgKey,
+    svgStr,
+    vec ? JSON.stringify(vec) : '',
+    showHitboxes && node.testID ? node.testID : '',
+  ]);
+}
+
+function collectSceneLayerRecords(rootNode, viewportRect, dt) {
+  const records = new Map();
+  const glassLayers = [];
+  let zCounter = 0;
+
+  function walk(node, isRoot, parentKey, path, ancestorMatrix, ancestorClip) {
+    if (!node) return;
+    const r = node.presentationRect || node.modelRect;
+    if (!r) return;
+
+    const nodeKey = node.testID ? `id:${node.testID}` : `path:${path}`;
+    const tr = resolveNodeTransform(node, node.testID || path, dt);
+    const opacity = tr.opacity ?? 1;
+    const localM9 = computePresentationTransformMatrix(r, tr);
+    const localM6 = [localM9[0], localM9[1], localM9[2], localM9[3], localM9[4], localM9[5]];
+    const worldMatrix = mulMatrix2D(ancestorMatrix, localM6);
+
+    // Invariants 1 & 3: local visual outsets projected through ancestor transforms & clipped by ancestor clips
+    const localVisual = computeLocalVisualBounds(node, r);
+    const rawWorldBounds = transformRect2D(worldMatrix, localVisual);
+    const clippedWorldBounds = ancestorClip ? intersectRects(rawWorldBounds, ancestorClip) : rawWorldBounds;
+    const glassSigma = getGlassBlurSigma(node);
+    const localContentHash = computeLocalContentKey(node, r, isRoot);
+    const transformHash = `${worldMatrix[0].toFixed(4)},${worldMatrix[1].toFixed(4)},${worldMatrix[2].toFixed(2)},${worldMatrix[3].toFixed(4)},${worldMatrix[4].toFixed(4)},${worldMatrix[5].toFixed(2)},${opacity.toFixed(4)}`;
+
+    const rec = {
+      key: nodeKey,
+      parentKey,
+      zIndex: zCounter++,
+      worldBounds: clippedWorldBounds,
+      localContentHash,
+      transformHash,
+      hasGlass: glassSigma > 0,
+      glassSigma,
+    };
+    records.set(nodeKey, rec);
+    if (glassSigma > 0 && clippedWorldBounds) {
+      glassLayers.push(rec);
+    }
+
+    const st = node.style || {};
+    const childAncestorMatrix = mulMatrix2D(worldMatrix, [1, 0, -r.x, 0, 1, -r.y]);
+    let childClip = ancestorClip;
+    if (st.overflow === 'hidden' || st.overflow === 'scroll' || st.masksToBounds) {
+      const ownClipWorld = transformRect2D(worldMatrix, { x: 0, y: 0, width: r.width, height: r.height });
+      childClip = childClip ? intersectRects(childClip, ownClipWorld) : ownClipWorld;
+    }
+
+    const children = node.children || [];
+    for (let i = 0; i < children.length; i++) {
+      walk(children[i], false, nodeKey, `${path}.${i}`, childAncestorMatrix, childClip);
+    }
+  }
+
+  walk(rootNode, true, null, '0', IDENTITY_MATRIX_2D, viewportRect);
+  return { records, glassLayers };
+}
+
+function computeDirtyUnionForFrame(prevRecords, currRecords, glassLayers, extraDamageRects, viewportRect) {
+  if (!prevRecords || forceFullRepaint) {
+    return { dirtyUnion: { ...viewportRect }, isFullRepaint: true, isEmpty: false };
+  }
+
+  let dirtyUnion = null;
+
+  // Invariant 4: deleted layers dirty their old world bounds
+  for (const [key, prev] of prevRecords.entries()) {
+    if (!currRecords.has(key) && prev.worldBounds) {
+      dirtyUnion = unionRects(dirtyUnion, prev.worldBounds);
+    }
+  }
+
+  // Added, reparented, or mutated layers dirty both old and new world bounds
+  const survivingByParentPrev = new Map();
+  const survivingByParentCurr = new Map();
+
+  for (const [key, prev] of prevRecords.entries()) {
+    const curr = currRecords.get(key);
+    if (curr && prev.parentKey === curr.parentKey) {
+      const pKey = prev.parentKey ?? '__root__';
+      if (!survivingByParentPrev.has(pKey)) survivingByParentPrev.set(pKey, []);
+      survivingByParentPrev.get(pKey).push(key);
+    }
+  }
+
+  for (const [key, curr] of currRecords.entries()) {
+    const prev = prevRecords.get(key);
+    if (!prev) {
+      if (curr.worldBounds) dirtyUnion = unionRects(dirtyUnion, curr.worldBounds);
+      continue;
+    }
+    if (prev.parentKey === curr.parentKey) {
+      const pKey = curr.parentKey ?? '__root__';
+      if (!survivingByParentCurr.has(pKey)) survivingByParentCurr.set(pKey, []);
+      survivingByParentCurr.get(pKey).push(key);
+    }
+    if (
+      prev.parentKey !== curr.parentKey ||
+      prev.localContentHash !== curr.localContentHash ||
+      prev.transformHash !== curr.transformHash
+    ) {
+      if (prev.worldBounds) dirtyUnion = unionRects(dirtyUnion, prev.worldBounds);
+      if (curr.worldBounds) dirtyUnion = unionRects(dirtyUnion, curr.worldBounds);
+    }
+  }
+
+  // Invariant 4 (z-reorder): surviving siblings under the same parent whose relative order changed
+  for (const [pKey, prevOrder] of survivingByParentPrev.entries()) {
+    const currOrder = survivingByParentCurr.get(pKey);
+    if (!currOrder || currOrder.length !== prevOrder.length) continue;
+    for (let i = 0; i < prevOrder.length; i++) {
+      if (prevOrder[i] !== currOrder[i]) {
+        const key = currOrder[i];
+        const prev = prevRecords.get(key);
+        const curr = currRecords.get(key);
+        if (prev && prev.worldBounds) dirtyUnion = unionRects(dirtyUnion, prev.worldBounds);
+        if (curr && curr.worldBounds) dirtyUnion = unionRects(dirtyUnion, curr.worldBounds);
+      }
+    }
+  }
+
+  if (Array.isArray(extraDamageRects)) {
+    for (const r of extraDamageRects) {
+      if (r && r.width > 0 && r.height > 0) {
+        dirtyUnion = unionRects(dirtyUnion, r);
+      }
+    }
+  }
+
+  if (!dirtyUnion) {
+    return { dirtyUnion: null, isFullRepaint: false, isEmpty: true };
+  }
+
+  // Invariant 2: Liquid Glass / backdropFilter dependency propagation (3 * sigma)
+  if (glassLayers.length > 0) {
+    const expandedGlass = new Set();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const gl of glassLayers) {
+        if (expandedGlass.has(gl.key) || !gl.worldBounds) continue;
+        const pad = Math.ceil(gl.glassSigma * 3);
+        const glassReach = expandRect(gl.worldBounds, pad);
+        if (rectsIntersect(dirtyUnion, glassReach)) {
+          dirtyUnion = unionRects(dirtyUnion, glassReach);
+          expandedGlass.add(gl.key);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  const snapped = snapRectOutward(dirtyUnion, viewportRect);
+  if (!snapped) {
+    return { dirtyUnion: null, isFullRepaint: false, isEmpty: true };
+  }
+  const fullArea = Math.max(1, viewportRect.width * viewportRect.height);
+  const dirtyArea = snapped.width * snapped.height;
+  const isFullRepaint = dirtyArea >= fullArea * 0.999;
+  return { dirtyUnion: snapped, isFullRepaint, isEmpty: false };
+}
+
+function estimateSkPictureBytes(picture, r) {
+  try {
+    if (picture && typeof picture.approximateBytesUsed === 'function') {
+      const b = picture.approximateBytesUsed();
+      if (typeof b === 'number' && Number.isFinite(b) && b > 0) return Math.max(256, Math.ceil(b));
+    }
+  } catch {
+    // Fall back to area-based estimate
+  }
+  const area = Math.max(1, finiteNumber(r.width, 1) * finiteNumber(r.height, 1));
+  return Math.max(512, Math.min(262144, Math.ceil(area * 2)));
+}
+
+function getOrRecordLocalSkPicture(ck, node, r, isRoot) {
+  if (webglContextLost || !ck || typeof ck.PictureRecorder !== 'function') return null;
+  const glassCfg = node.glassEffect || node.glass || null;
+  const st = node.style || {};
+  // Backdrop-dependent glass layers and root ambient wallpaper are painted directly against the live surface.
+  if (glassCfg || (isRoot && !st.linearGradient && !st.backgroundColor)) return null;
+
+  const key = computeLocalContentKey(node, r, isRoot);
+  const cached = skiaPictureCache.get(key);
+  if (cached) {
+    cached.lastUsedSeq = ++cacheTouchSeq;
+    skiaPictureCache.delete(key);
+    skiaPictureCache.set(key, cached);
+    skiaLifecycleStats.pictureCacheHits += 1;
+    return cached.picture;
+  }
+
+  skiaLifecycleStats.pictureCacheMisses += 1;
+  const localVisual = computeLocalVisualBounds(node, r);
+  const cullRect = ck.LTRBRect(
+    localVisual.x,
+    localVisual.y,
+    localVisual.x + Math.max(1, localVisual.width),
+    localVisual.y + Math.max(1, localVisual.height)
+  );
+  const recorder = new ck.PictureRecorder();
+  let picture = null;
+  try {
+    const recCanvas = recorder.beginRecording(cullRect);
+    paintNodeLocalContentSkia(ck, recCanvas, node, r, isRoot);
+    picture = recorder.finishRecordingAsPicture();
+  } finally {
+    if (typeof recorder.delete === 'function') {
+      recorder.delete();
+    }
+  }
+  if (!picture) return null;
+
+  skiaLifecycleStats.skPictureAllocCount += 1;
+  const bytes = estimateSkPictureBytes(picture, r);
+  const entry = {
+    picture,
+    bytes,
+    width: r.width,
+    height: r.height,
+    lastUsedSeq: ++cacheTouchSeq,
+  };
+  skiaPictureCache.set(key, entry);
+  skiaPictureCacheBytes += bytes;
+  evictSkiaCachesToBudget(skiaCacheMaxBytes);
+  return skiaPictureCache.has(key) ? picture : null;
 }
 
 async function initSkia(targetCanvas) {
@@ -400,44 +1096,22 @@ async function initSkia(targetCanvas) {
       }
     }
 
-    let surface = null;
-    let resolvedBackend = 'Skia-CanvasKit-Wasm';
-    if (typeof ck.MakeWebGLCanvasSurface === 'function') {
-      try {
-        surface = ck.MakeWebGLCanvasSurface(targetCanvas);
-        if (surface) {
-          resolvedBackend = 'Skia-CanvasKit-WebGL';
-        }
-      } catch {
-        surface = null;
-      }
-    }
-    if (!surface && typeof ck.MakeSWCanvasSurface === 'function') {
-      try {
-        surface = ck.MakeSWCanvasSurface(targetCanvas);
-        if (surface) {
-          resolvedBackend = 'Skia-CanvasKit-Wasm';
-        }
-      } catch {
-        surface = null;
-      }
-    }
-
+    const surface = createSkiaSurface(ck, targetCanvas);
     if (!surface) {
       provider.delete();
       return false;
     }
 
     CanvasKit = ck;
-    skiaSurface = surface;
     skiaFontProvider = provider;
     skiaLoaded = true;
     skiaFontLoaded = loadedFont;
-    backendName = resolvedBackend;
+    webglContextLost = false;
+    attachWebGLContextListeners(targetCanvas);
     return true;
   } catch {
     CanvasKit = null;
-    skiaSurface = null;
+    disposeSkiaSurface();
     skiaLoaded = false;
     skiaFontLoaded = false;
     return false;
@@ -1336,31 +2010,10 @@ function drawVectorDrawList(skCanvas, ck, drawList, bounds, provider = skiaFontP
   }
 }
 
-function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
-  if (!node) return;
-  const r = node.presentationRect || node.modelRect;
-  if (!r) return;
-
-  const tr = resolveNodeTransform(node, node.testID || path, dt);
-  const opacity = tr.opacity ?? 1;
-  if (opacity <= 0.001) return;
-
+function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
   const st = node.style || {};
   const radius = st.borderRadius || 0;
   const glassCfg = node.glassEffect || node.glass || null;
-
-  let opacityPaint = null;
-  const usedOpacityLayer = opacity < 0.999;
-
-  try {
-    if (usedOpacityLayer) {
-      opacityPaint = new ck.Paint();
-      opacityPaint.setAlphaf(Math.max(0, Math.min(1, opacity)));
-      skCanvas.saveLayer(opacityPaint);
-    }
-
-    skCanvas.save();
-    applyPresentationTransform(skCanvas, r, tr);
 
     // Drop shadow
     if (st.shadowColor) {
@@ -1732,6 +2385,40 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
         hp.delete();
       }
     }
+}
+
+function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
+  if (!node) return;
+  const r = node.presentationRect || node.modelRect;
+  if (!r) return;
+
+  const tr = resolveNodeTransform(node, node.testID || path, dt);
+  const opacity = tr.opacity ?? 1;
+  if (opacity <= 0.001) return;
+
+  const st = node.style || {};
+  const radius = st.borderRadius || 0;
+
+  let opacityPaint = null;
+  const usedOpacityLayer = opacity < 0.999;
+
+  try {
+    if (usedOpacityLayer) {
+      opacityPaint = new ck.Paint();
+      opacityPaint.setAlphaf(Math.max(0, Math.min(1, opacity)));
+      skCanvas.saveLayer(opacityPaint);
+    }
+
+    skCanvas.save();
+    applyPresentationTransform(skCanvas, r, tr);
+
+    // Invariant 6: Replay cached local-space SkPicture when available (transform/opacity independent)
+    const cachedPicture = getOrRecordLocalSkPicture(ck, node, r, isRoot);
+    if (cachedPicture && typeof skCanvas.drawPicture === 'function') {
+      skCanvas.drawPicture(cachedPicture);
+    } else {
+      paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot);
+    }
 
     // Children keep root-space rects but inherit this node's transform (about its anchor):
     // undo only the local origin shift so the canvas maps root space through the parent matrix.
@@ -1769,54 +2456,136 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
   }
 }
 
-function renderFrameSkia(frameNumber, dt) {
-  if (!CanvasKit || !skiaSurface || !currentScene) return;
+function renderFrameSkia(frameNumber, dt, options = {}) {
+  if (webglContextLost || !CanvasKit || !skiaSurface || !currentScene) return null;
   const t0 = performance.now();
   const ck = CanvasKit;
+  const encodePng = options.encodePng === true;
   const skCanvas = skiaSurface.getCanvas();
+  const viewportRect = { x: 0, y: 0, width: logicalWidth, height: logicalHeight };
+  const viewportArea = Math.max(1, viewportRect.width * viewportRect.height);
 
-  skCanvas.clear(ck.Color4f(0.86, 0.91, 0.98, 1.0));
-  skCanvas.save();
-  skCanvas.scale(dpr, dpr);
-  beginSpringFrame();
-  paintNodeSkia(ck, skCanvas, currentScene, true, '0', dt);
-  endSpringFrame();
+  // Persistent surface reuse accounting
+  skiaLifecycleStats.surfaceReuseCount += 1;
 
-  if (showDamage && currentDamageRects && currentDamageRects.length > 0) {
-    const df = new ck.Paint();
-    const ds = new ck.Paint();
-    try {
-      df.setStyle(ck.PaintStyle.Fill);
-      df.setColor(ck.Color4f(0.96, 0.62, 0.04, 0.16));
-      ds.setAntiAlias(true);
-      ds.setStyle(ck.PaintStyle.Stroke);
-      ds.setStrokeWidth(1.5);
-      ds.setColor(ck.Color4f(0.96, 0.62, 0.04, 0.95));
-      for (const rect of currentDamageRects) {
-        const rr = ck.LTRBRect(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
-        skCanvas.drawRect(rr, df);
-        skCanvas.drawRect(rr, ds);
+  // Collect current layer world bounds & compute 6-invariant dirty union
+  const { records: currRecords, glassLayers } = collectSceneLayerRecords(currentScene, viewportRect, dt);
+  const { dirtyUnion, isFullRepaint, isEmpty } = computeDirtyUnionForFrame(
+    prevNodeRecords,
+    currRecords,
+    glassLayers,
+    currentDamageRects,
+    viewportRect
+  );
+  prevNodeRecords = currRecords;
+  forceFullRepaint = false;
+
+  const dirtyAreaRatio = isEmpty
+    ? 0
+    : Math.min(1, ((dirtyUnion.width * dirtyUnion.height) / viewportArea));
+  const dirtyRectClipped = !isFullRepaint;
+
+  skiaLifecycleStats.lastDirtyRect = dirtyUnion ? { ...dirtyUnion } : null;
+  skiaLifecycleStats.lastDirtyAreaRatio = dirtyAreaRatio;
+  skiaLifecycleStats.lastDirtyRectClipped = dirtyRectClipped;
+
+  if (!isEmpty) {
+    skCanvas.save();
+    skCanvas.scale(dpr, dpr);
+
+    // Invariant 5: Clip persistent surface to dirty union and clear ONLY the clipped dirty region before repaint
+    if (dirtyRectClipped && dirtyUnion) {
+      const clipSkRect = ck.LTRBRect(
+        dirtyUnion.x,
+        dirtyUnion.y,
+        dirtyUnion.x + dirtyUnion.width,
+        dirtyUnion.y + dirtyUnion.height
+      );
+      skCanvas.clipRect(clipSkRect, ck.ClipOp.Intersect, false);
+      if (ck.BlendMode && ck.BlendMode.Clear !== undefined) {
+        const clearPaint = new ck.Paint();
+        try {
+          clearPaint.setStyle(ck.PaintStyle.Fill);
+          clearPaint.setBlendMode(ck.BlendMode.Clear);
+          skCanvas.drawRect(clipSkRect, clearPaint);
+        } finally {
+          clearPaint.delete();
+        }
       }
-    } finally {
-      df.delete();
-      ds.delete();
+      skCanvas.clear(ck.Color4f(0.86, 0.91, 0.98, 1.0));
+    } else {
+      skCanvas.clear(ck.Color4f(0.86, 0.91, 0.98, 1.0));
+    }
+
+    beginSpringFrame();
+    paintNodeSkia(ck, skCanvas, currentScene, true, '0', dt);
+    endSpringFrame();
+
+    if (showDamage && currentDamageRects && currentDamageRects.length > 0) {
+      const df = new ck.Paint();
+      const ds = new ck.Paint();
+      try {
+        df.setStyle(ck.PaintStyle.Fill);
+        df.setColor(ck.Color4f(0.96, 0.62, 0.04, 0.16));
+        ds.setAntiAlias(true);
+        ds.setStyle(ck.PaintStyle.Stroke);
+        ds.setStrokeWidth(1.5);
+        ds.setColor(ck.Color4f(0.96, 0.62, 0.04, 0.95));
+        for (const rect of currentDamageRects) {
+          const rr = ck.LTRBRect(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+          skCanvas.drawRect(rr, df);
+          skCanvas.drawRect(rr, ds);
+        }
+      } finally {
+        df.delete();
+        ds.delete();
+      }
+    }
+
+    skCanvas.restore();
+    skiaSurface.flush();
+  }
+
+  let pngBytes = null;
+  if (encodePng && typeof skiaSurface.makeImageSnapshot === 'function') {
+    const snapshot = skiaSurface.makeImageSnapshot();
+    if (snapshot) {
+      try {
+        pngBytes = typeof snapshot.encodeToBytes === 'function' ? snapshot.encodeToBytes() : null;
+        skiaLifecycleStats.pngEncodeCount += 1;
+      } finally {
+        if (typeof snapshot.delete === 'function') {
+          snapshot.delete();
+        }
+      }
     }
   }
 
-  skCanvas.restore();
-  skiaSurface.flush();
-
   const renderTimeMs = Math.round((performance.now() - t0) * 100) / 100;
-  self.postMessage({
+  const payload = {
     type: 'frame_rendered',
     frameNumber,
     renderTimeMs,
     damageCount: currentDamageRects.length,
+    dirtyRectClipped,
+    dirtyAreaRatio,
+    dirtyRect: dirtyUnion,
+    surfaceReused: skiaLifecycleStats.surfaceReuseCount > 1,
+    encodePng,
+    pngBytes,
+    cacheBytes: totalSkiaCacheBytes(),
+    pictureCacheHits: skiaLifecycleStats.pictureCacheHits,
+    pictureCacheMisses: skiaLifecycleStats.pictureCacheMisses,
+    liveHandleCount: getLiveHandleCount(),
     backend: backendName,
     skiaLoaded,
     fontLoaded: skiaFontLoaded,
     wasmLoaded,
-  });
+  };
+  if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+    self.postMessage(payload);
+  }
+  return payload;
 }
 
 // ---------------------------------------------------------------------------
@@ -1959,18 +2728,19 @@ function paintNode2D(node, isRoot = false, path = '0', dt = 1 / 60) {
 
 let lastFrameTimestamp = 0;
 
-function renderFrame(frameNumber = 0) {
-  if (!currentScene) return;
+function renderFrame(frameNumber = 0, options = {}) {
+  lastFrameNumber = frameNumber;
+  if (!currentScene) return null;
   const now = performance.now();
-  const dt = lastFrameTimestamp > 0 ? Math.min(0.05, Math.max(0.001, (now - lastFrameTimestamp) / 1000)) : 1 / 60;
+  const dt = lastFrameTimestamp > 0 ? Math.min(0.05, Math.max(0.001, (now - lastFrameTimestamp) / 1000)) : 1 / 120;
   lastFrameTimestamp = now;
 
-  if (skiaLoaded && CanvasKit && skiaSurface) {
-    renderFrameSkia(frameNumber, dt);
-    return;
+  if (skiaLoaded && CanvasKit) {
+    if (webglContextLost || !skiaSurface) return null;
+    return renderFrameSkia(frameNumber, dt, options);
   }
 
-  if (!ctx) return;
+  if (!ctx) return null;
   const t0 = performance.now();
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1981,16 +2751,21 @@ function renderFrame(frameNumber = 0) {
   ctx.restore();
 
   const renderTimeMs = Math.round((performance.now() - t0) * 100) / 100;
-  self.postMessage({
+  const payload = {
     type: 'frame_rendered',
     frameNumber,
     renderTimeMs,
     damageCount: currentDamageRects.length,
+    encodePng: options.encodePng === true,
     backend: backendName,
     skiaLoaded,
     fontLoaded: skiaFontLoaded,
     wasmLoaded,
-  });
+  };
+  if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+    self.postMessage(payload);
+  }
+  return payload;
 }
 
 // ---------------------------------------------------------------------------
@@ -2038,7 +2813,7 @@ self.onmessage = async (event) => {
       webgpuAvailable,
       wasmLoaded,
     });
-    if (currentScene) renderFrame(0);
+    if (currentScene) renderFrame(0, { encodePng: false });
     return;
   }
 
@@ -2047,51 +2822,68 @@ self.onmessage = async (event) => {
     if (typeof msg.height === 'number' && msg.height > 0) logicalHeight = msg.height;
     if (typeof msg.dpr === 'number' && msg.dpr > 0) dpr = msg.dpr;
     if (canvas) {
-      canvas.width = Math.round(logicalWidth * dpr);
-      canvas.height = Math.round(logicalHeight * dpr);
-      if (skiaLoaded && CanvasKit) {
-        try {
-          if (skiaSurface && typeof skiaSurface.delete === 'function') {
-            skiaSurface.delete();
-          }
-        } catch {
-          // Ignore prior surface disposal error
+      const nextWidthPx = Math.round(logicalWidth * dpr);
+      const nextHeightPx = Math.round(logicalHeight * dpr);
+      const dimsChanged =
+        nextWidthPx !== skiaSurfaceWidthPx || nextHeightPx !== skiaSurfaceHeightPx || !skiaSurface;
+      canvas.width = nextWidthPx;
+      canvas.height = nextHeightPx;
+      if (skiaLoaded && CanvasKit && !webglContextLost) {
+        if (dimsChanged) {
+          disposeSkiaSurface();
+          createSkiaSurface(CanvasKit, canvas);
         }
-        skiaSurface = null;
-        if (typeof CanvasKit.MakeWebGLCanvasSurface === 'function') {
-          try {
-            skiaSurface = CanvasKit.MakeWebGLCanvasSurface(canvas);
-          } catch {
-            skiaSurface = null;
-          }
-        }
-        if (!skiaSurface && typeof CanvasKit.MakeSWCanvasSurface === 'function') {
-          try {
-            skiaSurface = CanvasKit.MakeSWCanvasSurface(canvas);
-          } catch {
-            skiaSurface = null;
-          }
-        }
+        forceFullRepaint = true;
       } else if (typeof OffscreenCanvas !== 'undefined' && backdropCanvas) {
         backdropCanvas = new OffscreenCanvas(canvas.width, canvas.height);
         backdropCtx = backdropCanvas.getContext('2d');
       }
     }
-    if (currentScene) renderFrame(msg.frameNumber || 0);
+    if (currentScene) renderFrame(msg.frameNumber || 0, { encodePng: false });
     return;
   }
 
   if (msg.type === 'render') {
     currentScene = msg.scene;
     currentDamageRects = Array.isArray(msg.damageRects) ? msg.damageRects : [];
-    renderFrame(msg.frameNumber || 0);
+    renderFrame(msg.frameNumber || 0, { encodePng: msg.encodePng === true });
     return;
   }
 
   if (msg.type === 'set_overlays') {
     if (typeof msg.showHitboxes === 'boolean') showHitboxes = msg.showHitboxes;
     if (typeof msg.showDamage === 'boolean') showDamage = msg.showDamage;
-    renderFrame(msg.frameNumber || 0);
+    forceFullRepaint = true;
+    renderFrame(msg.frameNumber || 0, { encodePng: false });
+    return;
+  }
+
+  if (msg.type === 'webglcontextlost') {
+    handleWebGLContextLost(null);
+    return;
+  }
+
+  if (msg.type === 'webglcontextrestored') {
+    handleWebGLContextRestored();
+    return;
+  }
+
+  if (msg.type === 'dispose') {
+    detachWebGLContextListeners();
+    teardownSkiaResources({ includeFontProvider: msg.includeFontProvider === true });
+    self.postMessage({
+      type: 'disposed',
+      liveHandleCount: getLiveHandleCount(),
+      stats: getSkiaLifecycleStats(),
+    });
+    return;
+  }
+
+  if (msg.type === 'get_stats') {
+    self.postMessage({
+      type: 'stats',
+      stats: getSkiaLifecycleStats(),
+    });
     return;
   }
 
@@ -2099,9 +2891,29 @@ self.onmessage = async (event) => {
     const requestId = msg.requestId;
     try {
       if (canvas && typeof canvas.convertToBlob === 'function') {
-        if (currentScene) renderFrame(msg.frameNumber || 0);
+        if (currentScene) renderFrame(msg.frameNumber || 0, { encodePng: false });
         const blob = await canvas.convertToBlob({ type: 'image/png' });
+        skiaLifecycleStats.pngEncodeCount += 1;
         self.postMessage({ type: 'capture_png_result', requestId, ok: true, blob });
+      } else if (skiaLoaded && CanvasKit && skiaSurface && !webglContextLost) {
+        const rendered = currentScene
+          ? renderFrame(msg.frameNumber || 0, { encodePng: true })
+          : null;
+        if (rendered && rendered.pngBytes) {
+          self.postMessage({
+            type: 'capture_png_result',
+            requestId,
+            ok: true,
+            pngBytes: rendered.pngBytes,
+          });
+        } else {
+          self.postMessage({
+            type: 'capture_png_result',
+            requestId,
+            ok: false,
+            error: 'OffscreenCanvas.convertToBlob is unavailable',
+          });
+        }
       } else {
         self.postMessage({
           type: 'capture_png_result',
@@ -2126,7 +2938,7 @@ self.onmessage = async (event) => {
       msg.value ?? 0,
       msg.velocity ?? 0,
       msg.target ?? 0,
-      msg.dt ?? 1 / 60,
+      msg.dt ?? 1 / 120,
       msg.config || DEFAULT_SPRING
     );
     self.postMessage({
@@ -2140,14 +2952,83 @@ self.onmessage = async (event) => {
 
 if (typeof self !== 'undefined') {
   self.__OPENPEACH_COMPOSITOR_INTERNALS__ = {
+    SKIA_CACHE_MAX_BYTES,
     normalizeBaseUrl,
     resolveAssetUrl,
     computePresentationTransformMatrix,
     applyPresentationTransform,
     drawVectorDrawList,
     paintNodeSkia,
+    paintNodeLocalContentSkia,
+    computeLocalVisualBounds,
+    computeLocalContentKey,
+    collectSceneLayerRecords,
+    computeDirtyUnionForFrame,
+    getCachedSkImage,
+    getOrRecordLocalSkPicture,
+    evictSkiaCachesToBudget,
+    evictAllSkiaCaches,
+    disposeSkiaSurface,
+    createSkiaSurface,
+    teardownSkiaResources,
+    attachWebGLContextListeners,
+    detachWebGLContextListeners,
+    handleWebGLContextLost,
+    handleWebGLContextRestored,
+    renderFrame,
+    renderFrameSkia,
+    getLiveHandleCount,
+    getSkiaLifecycleStats,
     setFontProviderForTest(provider) {
       skiaFontProvider = provider;
+    },
+    setCacheMaxBytesForTest(maxBytes) {
+      skiaCacheMaxBytes = typeof maxBytes === 'number' && maxBytes > 0 ? maxBytes : SKIA_CACHE_MAX_BYTES;
+      evictSkiaCachesToBudget(skiaCacheMaxBytes);
+    },
+    initForTest({ ck, targetCanvas, width = 402, height = 874, devicePixelRatio = 1, fontProvider = null }) {
+      detachWebGLContextListeners();
+      teardownSkiaResources({ includeFontProvider: false });
+      skiaLifecycleStats.skImageAllocCount = 0;
+      skiaLifecycleStats.skImageDeleteCount = 0;
+      skiaLifecycleStats.skPictureAllocCount = 0;
+      skiaLifecycleStats.skPictureDeleteCount = 0;
+      skiaLifecycleStats.skSurfaceAllocCount = 0;
+      skiaLifecycleStats.skSurfaceDeleteCount = 0;
+      skiaLifecycleStats.surfaceReuseCount = 0;
+      skiaLifecycleStats.pictureCacheHits = 0;
+      skiaLifecycleStats.pictureCacheMisses = 0;
+      skiaLifecycleStats.contextLostCount = 0;
+      skiaLifecycleStats.contextRestoredCount = 0;
+      skiaLifecycleStats.pngEncodeCount = 0;
+      skiaLifecycleStats.lastDirtyRect = null;
+      skiaLifecycleStats.lastDirtyAreaRatio = 1;
+      skiaLifecycleStats.lastDirtyRectClipped = false;
+      skiaCacheMaxBytes = SKIA_CACHE_MAX_BYTES;
+      canvas = targetCanvas;
+      logicalWidth = width;
+      logicalHeight = height;
+      dpr = devicePixelRatio;
+      if (canvas) {
+        canvas.width = Math.round(logicalWidth * dpr);
+        canvas.height = Math.round(logicalHeight * dpr);
+      }
+      CanvasKit = ck;
+      skiaFontProvider = fontProvider;
+      skiaLoaded = Boolean(ck);
+      webglContextLost = false;
+      currentScene = null;
+      currentDamageRects = [];
+      prevNodeRecords = null;
+      forceFullRepaint = true;
+      createSkiaSurface(ck, targetCanvas);
+      attachWebGLContextListeners(targetCanvas);
+      return getSkiaLifecycleStats();
+    },
+    renderSceneForTest(scene, options = {}) {
+      currentScene = scene;
+      currentDamageRects = Array.isArray(options.damageRects) ? options.damageRects : [];
+      return renderFrame(options.frameNumber ?? 0, { encodePng: options.encodePng === true });
     },
   };
 }
