@@ -14,8 +14,7 @@ import type { SwiftUISceneNode } from '../src/swiftui-engine.ts';
 const WORKTREE_ROOT = path.resolve(import.meta.dir, '../../..');
 const LANDMARKS_DIR = path.join(WORKTREE_ROOT, 'external-apps/SwiftUI-Landmarks');
 
-// Cold SwiftWasm compiles routinely exceed 120s on a loaded machine.
-const COMPILE_TIMEOUT_MS = 600_000;
+import { SWIFTWASM_COLD_COMPILE_TIMEOUT_MS as COMPILE_TIMEOUT_MS } from './swiftwasm-compile-timeout.ts';
 
 const tempDirs: string[] = [];
 const tempCacheDirs: string[] = [];

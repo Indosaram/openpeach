@@ -12,6 +12,7 @@ import {
   buildSwiftWasmProject,
   prepareEphemeralSwiftWasmPackage,
 } from '../src/swiftwasm-builder.ts';
+import { SWIFTWASM_COLD_COMPILE_TIMEOUT_MS } from './swiftwasm-compile-timeout.ts';
 
 const createdTempDirs: string[] = [];
 
@@ -709,6 +710,6 @@ struct ContentView: View {
       // 4. Verify ZERO files created/modified in BOTH the app repo and the helper package repo
       assertZeroGitDiff(appDir);
       assertZeroGitDiff(helperPkgDir);
-    }, 120000);
+    }, SWIFTWASM_COLD_COMPILE_TIMEOUT_MS);
   });
 });

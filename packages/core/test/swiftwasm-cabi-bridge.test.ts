@@ -21,6 +21,7 @@ import {
   sanitizePreviewId,
 } from '../src/swiftwasm-runtime.ts';
 import type { SwiftUISceneNode } from '../src/swiftui-engine.ts';
+import { SWIFTWASM_COLD_COMPILE_TIMEOUT_MS } from './swiftwasm-compile-timeout.ts';
 
 const WORKTREE_ROOT = path.resolve(import.meta.dir, '../../..');
 const LEGACY_LANDMARKS_WASM = path.join(WORKTREE_ROOT, 'packages/web/public/openpeach_landmarks.wasm');
@@ -265,7 +266,7 @@ struct StatefulBridgeApp: App {
       handle.navigateBack();
       expect(handle.currentScreenId()).toBe('list');
     },
-    120_000
+    SWIFTWASM_COLD_COMPILE_TIMEOUT_MS
   );
 
   test(
@@ -518,6 +519,6 @@ struct AutoDiscoverApp: App {
       expect(built.discoveredSdkTargets).toContain('PhotosUI');
       expect(built.discoveredSdkTargets).toContain('AVKit');
     },
-    120_000
+    SWIFTWASM_COLD_COMPILE_TIMEOUT_MS
   );
 });
