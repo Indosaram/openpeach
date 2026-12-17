@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "appId": "heldout-jinxiansen-swiftui",
+  "source": {
+    "repoUrl": "https://github.com/Jinxiansen/SwiftUI.git",
+    "commitSha": "d8192c12098f80f8a4bd2387a969f010c38c5773",
+    "appDir": "external-apps/heldout/Jinxiansen-SwiftUI",
+    "license": "MIT",
+    "modified": false
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "configuration": "Release, iphonesimulator, CODE_SIGNING_ALLOWED=NO",
+    "steps": [
+      "rsync repo to build dir",
+      "xcodebuild -project Example/Example.xcodeproj -scheme Example -configuration Release -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=15.0 build"
+    ],
+    "bundleId": "com.jinxiansen.Example",
+    "toolchainAdaptations": [
+      "IPHONEOS_DEPLOYMENT_TARGET=15.0 build setting (project says 13.0; Xcode 27 supports 15.0-27.2). No source change."
+    ]
+  },
+  "capture": {
+    "simulator": {
+      "name": "opgen-A-heldout (temporary, deleted after capture)",
+      "udid": "E947B077-16AB-41B2-BA7A-71B48CF9EFCD",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "method": "xcrun simctl launch <bundleId>, then an XCUITest runner (XCUIScreen.main.screenshot) saved a frame every 1.5 s until two consecutive frames were byte-identical",
+    "framesTaken": 4,
+    "settled": true
+  },
+  "captures": {
+    "initial.png": {
+      "sha256": "d83f9d6f54963ff5fb65aaa534c8d2056a7e6f596cc842a98463753738f2bf79",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "capturedAt": "2026-12-17T08:42:33.060Z"
+    }
+  }
+}

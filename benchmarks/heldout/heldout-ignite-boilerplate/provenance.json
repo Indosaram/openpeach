@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "appId": "heldout-ignite-boilerplate",
+  "source": {
+    "repoUrl": "https://github.com/infinitered/ignite.git",
+    "commitSha": "9433d3e7d532b8b2902f5108ae9e42d0255c1338",
+    "appDir": "external-apps/heldout/ignite/boilerplate",
+    "license": "MIT",
+    "modified": false,
+    "resolvedVersions": {
+      "expo": "55.0.5",
+      "react-native": "0.83.2",
+      "react": "19.2.0",
+      "@react-navigation/native": "7.5.4",
+      "react-native-screens": "4.23.0"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "configuration": "Release (embedded Hermes bytecode main.jsbundle, no Metro)",
+    "steps": [
+      "rsync ignite/boilerplate to build dir",
+      "npm install --no-audit --no-fund",
+      "CI=1 npx expo prebuild --platform ios --no-install",
+      "cd ios && pod install",
+      "UIScene shell patch (see nativeShellPatch)",
+      "xcodebuild -workspace HelloWorld.xcworkspace -scheme HelloWorld -configuration Release -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=15.1 build (CI=true RCT_NO_LAUNCH_PACKAGER=1 ENTRY_FILE=/private/tmp/opgen-A/b/heldout-ignite-boilerplate/app/index.tsx, clean private TMPDIR)"
+    ],
+    "bundleId": "com.helloworld",
+    "toolchainAdaptations": [
+      "IPHONEOS_DEPLOYMENT_TARGET=15.1 (pods declare 13.4; Xcode 27 minimum 15.0).",
+      "ENTRY_FILE set to realpath under /private/tmp so Metro matches its canonical projectRoot."
+    ],
+    "nativeShellPatch": "iOS 27 traps apps without UIScene adoption (_UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption). SDK 55 expo has no ExpoAppSceneDelegate, so AppDelegate no longer creates the window and a 15-line SceneDelegate creates UIWindow(windowScene:) and calls reactNativeFactory.startReactNative(withModuleName: \"main\", in: window, launchOptions: nil); Info.plist gains UIApplicationSceneManifest. No JS or app source changed."
+  },
+  "capture": {
+    "simulator": {
+      "name": "opgen-A-heldout (temporary, deleted after capture)",
+      "udid": "E947B077-16AB-41B2-BA7A-71B48CF9EFCD",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "method": "xcrun simctl launch <bundleId>, then an XCUITest runner (XCUIScreen.main.screenshot) saved a frame every 1.5 s until two consecutive frames were byte-identical",
+    "framesTaken": 4,
+    "settled": true
+  },
+  "captures": {
+    "initial.png": {
+      "sha256": "f7e8c27b9ea38c2a1f99c8a65ff3227c754b8813e4128e24675861dcb46e806a",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "capturedAt": "2026-12-17T12:02:39.603Z"
+    }
+  }
+}

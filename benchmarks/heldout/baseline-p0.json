@@ -1,0 +1,177 @@
+{
+  "schemaVersion": 1,
+  "pipeline": "legacy",
+  "generatedAt": "2026-12-17T12:09:27.411Z",
+  "simulator": {
+    "name": "iPhone 17 Pro",
+    "runtime": "iOS 27.2",
+    "width": 1206,
+    "height": 2622,
+    "scale": 3
+  },
+  "threshold": 12,
+  "splitMethod": "Within each platform (rn+expo, swiftui) apps are sorted by sha256(id); even positions go to dev, odd to test.",
+  "dev": {
+    "captures": 5,
+    "gradedCaptures": 0,
+    "renderFailures": 5,
+    "meanDiffPercentOfGraded": null,
+    "gradedUnder1Percent": 0
+  },
+  "test": {
+    "captures": 5,
+    "gradedCaptures": 1,
+    "renderFailures": 4,
+    "meanDiffPercentOfGraded": 12.905533355343799,
+    "gradedUnder1Percent": 0
+  },
+  "apps": [
+    {
+      "id": "heldout-supabase-user-management",
+      "platform": "expo",
+      "split": "test",
+      "renderTimeMs": 947,
+      "asyncAppErrors": [
+        "Cannot destructure property 'claims' from null or undefined value",
+        "Cannot destructure property 'claims' from null or undefined value"
+      ],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "graded",
+          "diffPercent": 12.905533355343799,
+          "diffPixels": 408090,
+          "gradedPixels": 3162132,
+          "renderPng": ".omo/evidence/heldout/heldout-supabase-user-management-openpeach.png",
+          "diffPng": ".omo/evidence/heldout/heldout-supabase-user-management-diff.png"
+        }
+      ]
+    },
+    {
+      "id": "heldout-ignite-boilerplate",
+      "platform": "expo",
+      "split": "dev",
+      "renderTimeMs": 1624,
+      "asyncAppErrors": [],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "render-failed",
+          "firstError": "Bundle failed: Expected \"{\" but found \"=>\" (/Users/indo/code/project/openpeach/.cache/openpeach-heldout-deps/heldout-ignite-boilerplate/node_modules/react-native/Libraries/ReactNative/getNativeComponentAttributes.js:166:36)"
+        }
+      ]
+    },
+    {
+      "id": "heldout-rn-community-template",
+      "platform": "rn",
+      "split": "dev",
+      "renderTimeMs": 933,
+      "asyncAppErrors": [],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "render-failed",
+          "firstError": "Bundle failed: Expected \";\" but found \"(\" (/Users/indo/code/project/openpeach/.cache/openpeach-heldout-deps/heldout-rn-community-template/node_modules/react-native/Libraries/ReactNative/AppContainer.js:27:30)"
+        }
+      ]
+    },
+    {
+      "id": "heldout-otel-demo-app",
+      "platform": "expo",
+      "split": "dev",
+      "renderTimeMs": 534,
+      "asyncAppErrors": [],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "render-failed",
+          "firstError": "Bundle failed: Could not resolve: \"@opentelemetry/semantic-conventions/incubating\". Maybe you need to \"bun install\"? (/Users/indo/code/project/openpeach/external-apps/heldout/opentelemetry-demo/src/react-native-app/hooks/useTracer.ts:21:8)"
+        }
+      ]
+    },
+    {
+      "id": "heldout-mealstogo",
+      "platform": "expo",
+      "split": "test",
+      "renderTimeMs": 1706,
+      "asyncAppErrors": [],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "render-failed",
+          "firstError": "Bundle failed: Could not resolve: \"styled-components/native\". Maybe you need to \"bun install\"? (/Users/indo/code/project/openpeach/external-apps/heldout/MealsToGo/App.js:3:31)"
+        }
+      ]
+    },
+    {
+      "id": "heldout-obytes-template",
+      "platform": "expo",
+      "split": "test",
+      "renderTimeMs": 1359,
+      "asyncAppErrors": [],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "render-failed",
+          "firstError": "Bundle failed: invalid @ rule encountered: '@theme' (:5:7)"
+        }
+      ]
+    },
+    {
+      "id": "heldout-scrumdinger-sedlacek",
+      "platform": "swiftui",
+      "split": "test",
+      "renderTimeMs": 11292,
+      "asyncAppErrors": [],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "render-failed",
+          "firstError": "SwiftWasm build failed (exit 1): error: '497a119df06725ea': product 'plugin:SwiftLintBuildToolPlugin' required by package '497a119df06725ea' target 'OpenPeachWasmApp' not found in package 'swiftlint'. Did you mean '.product(name: \"swiftlint_SwiftLintBuildToolPlugin\", package: \"swiftlint\")'?"
+        }
+      ]
+    },
+    {
+      "id": "heldout-food-truck",
+      "platform": "swiftui",
+      "split": "dev",
+      "renderTimeMs": 20048,
+      "asyncAppErrors": [],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "render-failed",
+          "firstError": "SwiftWasm build failed (exit 1): /Users/indo/code/project/openpeach/.build/swiftwasm-cache/3188ea0c372e5ec7/Sources/OpenPeachWasmApp/AppSources/App/Account/AccountView.swift:9:8: no such module 'FoodTruckKit'"
+        }
+      ]
+    },
+    {
+      "id": "heldout-jinxiansen-swiftui",
+      "platform": "swiftui",
+      "split": "test",
+      "renderTimeMs": 4349,
+      "asyncAppErrors": [],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "render-failed",
+          "firstError": "SwiftWasm build failed (exit 1): /Users/indo/code/project/openpeach/.build/swiftwasm-cache/af602e56285e13c6/Sources/OpenPeachWasmApp/AppSources/Example/Example/AppDelegate.swift:9:8: no such module 'UIKit'"
+        }
+      ]
+    },
+    {
+      "id": "heldout-backyard-birds",
+      "platform": "swiftui",
+      "split": "dev",
+      "renderTimeMs": 2570,
+      "asyncAppErrors": [],
+      "captures": [
+        {
+          "capture": "initial.png",
+          "status": "render-failed",
+          "firstError": "SwiftWasm build failed (exit 1): error: filename \"Images.swift\" used twice: '/Users/indo/code/project/openpeach/.build/swiftwasm-cache/56352d3313071761/Sources/OpenPeachWasmApp/AppSources/BackyardBirdsUI/Images.swift' and '/Users/indo/code/project/openpeach/.build/swiftwasm-cache/56352d3313071761/Sources/OpenPeachWasmApp/AppSources/LayeredArtworkLibrary/Images.swift'"
+        }
+      ]
+    }
+  ]
+}

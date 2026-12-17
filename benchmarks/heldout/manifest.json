@@ -1,0 +1,206 @@
+{
+  "schemaVersion": 1,
+  "simulator": {
+    "name": "iPhone 17 Pro",
+    "runtime": "iOS 27.2",
+    "width": 1206,
+    "height": 2622,
+    "scale": 3
+  },
+  "apps": [
+    {
+      "id": "heldout-supabase-user-management",
+      "name": "Supabase Expo User Management",
+      "tier": "core",
+      "platform": "expo",
+      "framework": "react-native",
+      "repoUrl": "https://github.com/supabase/supabase.git",
+      "commitSha": "9bba286dfc054a01c08d5eb69e42f319750f8c3a",
+      "repoDir": "external-apps/heldout/supabase",
+      "subdir": "examples/user-management/expo-user-management",
+      "appDir": "external-apps/heldout/supabase/examples/user-management/expo-user-management",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-supabase-user-management",
+      "sparse": true,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "Apache-2.0",
+      "buildEnv": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://heldout-placeholder.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY": "sb_publishable_heldout_placeholder"
+      }
+    },
+    {
+      "id": "heldout-ignite-boilerplate",
+      "name": "Ignite boilerplate",
+      "tier": "core",
+      "platform": "expo",
+      "framework": "react-native",
+      "repoUrl": "https://github.com/infinitered/ignite.git",
+      "commitSha": "9433d3e7d532b8b2902f5108ae9e42d0255c1338",
+      "repoDir": "external-apps/heldout/ignite",
+      "subdir": "boilerplate",
+      "appDir": "external-apps/heldout/ignite/boilerplate",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-ignite-boilerplate",
+      "sparse": true,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "MIT"
+    },
+    {
+      "id": "heldout-rn-community-template",
+      "name": "React Native community template",
+      "tier": "core",
+      "platform": "rn",
+      "framework": "react-native",
+      "repoUrl": "https://github.com/react-native-community/template.git",
+      "commitSha": "363612b14c300d31b289dc33ccd2911487dbaf26",
+      "repoDir": "external-apps/heldout/rn-community-template",
+      "subdir": "template",
+      "appDir": "external-apps/heldout/rn-community-template/template",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-rn-community-template",
+      "sparse": false,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "MIT"
+    },
+    {
+      "id": "heldout-otel-demo-app",
+      "name": "OpenTelemetry demo React Native app",
+      "tier": "core",
+      "platform": "expo",
+      "framework": "react-native",
+      "repoUrl": "https://github.com/open-telemetry/opentelemetry-demo.git",
+      "commitSha": "d7ac9e9c2d58223716bc1d401a241194dc49cd96",
+      "repoDir": "external-apps/heldout/opentelemetry-demo",
+      "subdir": "src/react-native-app",
+      "appDir": "external-apps/heldout/opentelemetry-demo/src/react-native-app",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-otel-demo-app",
+      "sparse": true,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "heldout-mealstogo",
+      "name": "MealsToGo",
+      "tier": "core",
+      "platform": "expo",
+      "framework": "react-native",
+      "repoUrl": "https://github.com/mobinni/MealsToGo.git",
+      "commitSha": "b03a39da2e9df3b42b6e010823e3d5b9604d9116",
+      "repoDir": "external-apps/heldout/MealsToGo",
+      "subdir": ".",
+      "appDir": "external-apps/heldout/MealsToGo",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-mealstogo",
+      "sparse": false,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "none declared (no LICENSE file)"
+    },
+    {
+      "id": "heldout-obytes-template",
+      "name": "Obytes React Native template",
+      "tier": "core",
+      "platform": "expo",
+      "framework": "react-native",
+      "repoUrl": "https://github.com/obytes/react-native-template-obytes.git",
+      "commitSha": "fd9b358ed11913d2a49fd9ffa6582fe03ba130e7",
+      "repoDir": "external-apps/heldout/react-native-template-obytes",
+      "subdir": ".",
+      "appDir": "external-apps/heldout/react-native-template-obytes",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-obytes-template",
+      "sparse": false,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "MIT"
+    },
+    {
+      "id": "heldout-scrumdinger-sedlacek",
+      "name": "Scrumdinger (JamesSedlacek)",
+      "tier": "core",
+      "platform": "swiftui",
+      "framework": "swiftui",
+      "repoUrl": "https://github.com/JamesSedlacek/Scrumdinger.git",
+      "commitSha": "d575833721b0428ab407ceef10a7d43cffb7ad9f",
+      "repoDir": "external-apps/heldout/Scrumdinger",
+      "subdir": ".",
+      "appDir": "external-apps/heldout/Scrumdinger",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-scrumdinger-sedlacek",
+      "sparse": false,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "MIT"
+    },
+    {
+      "id": "heldout-food-truck",
+      "name": "Apple Food Truck sample",
+      "tier": "core",
+      "platform": "swiftui",
+      "framework": "swiftui",
+      "repoUrl": "https://github.com/apple/sample-food-truck.git",
+      "commitSha": "3954a769e99f3cc53297d94f2b960ceb2665b3d6",
+      "repoDir": "external-apps/heldout/sample-food-truck",
+      "subdir": ".",
+      "appDir": "external-apps/heldout/sample-food-truck",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-food-truck",
+      "sparse": false,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "Apple Sample Code License"
+    },
+    {
+      "id": "heldout-jinxiansen-swiftui",
+      "name": "Jinxiansen SwiftUI examples",
+      "tier": "core",
+      "platform": "swiftui",
+      "framework": "swiftui",
+      "repoUrl": "https://github.com/Jinxiansen/SwiftUI.git",
+      "commitSha": "d8192c12098f80f8a4bd2387a969f010c38c5773",
+      "repoDir": "external-apps/heldout/Jinxiansen-SwiftUI",
+      "subdir": ".",
+      "appDir": "external-apps/heldout/Jinxiansen-SwiftUI",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-jinxiansen-swiftui",
+      "sparse": false,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "MIT"
+    },
+    {
+      "id": "heldout-backyard-birds",
+      "name": "Apple Backyard Birds sample",
+      "tier": "core",
+      "platform": "swiftui",
+      "framework": "swiftui",
+      "repoUrl": "https://github.com/apple/sample-backyard-birds.git",
+      "commitSha": "1843d5655bf884b501e2889ad9862ec58978fdbe",
+      "repoDir": "external-apps/heldout/sample-backyard-birds",
+      "subdir": ".",
+      "appDir": "external-apps/heldout/sample-backyard-birds",
+      "entry": "",
+      "baselineDir": "benchmarks/heldout/heldout-backyard-birds",
+      "sparse": false,
+      "captures": [
+        "initial.png"
+      ],
+      "license": "Apple Sample Code License"
+    }
+  ]
+}

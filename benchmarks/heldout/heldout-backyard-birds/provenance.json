@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "appId": "heldout-backyard-birds",
+  "source": {
+    "repoUrl": "https://github.com/apple/sample-backyard-birds.git",
+    "commitSha": "1843d5655bf884b501e2889ad9862ec58978fdbe",
+    "appDir": "external-apps/heldout/sample-backyard-birds",
+    "license": "Apple Sample Code License",
+    "modified": false
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "configuration": "Release, iphonesimulator, CODE_SIGNING_ALLOWED=NO",
+    "steps": [
+      "rsync repo to build dir",
+      "xcodebuild -project \"Backyard Birds.xcodeproj\" -scheme \"Backyard Birds\" -configuration Release -destination id=<udid> CODE_SIGNING_ALLOWED=NO -skipPackagePluginValidation -skipMacroValidation build"
+    ],
+    "bundleId": "com.example.apple-samplecode.Backyard-Birds",
+    "toolchainAdaptations": [
+      "Built with -destination only (no -sdk iphonesimulator), because forcing the SDK also builds the watchOS app into the same product path (\"Multiple commands produce\")."
+    ]
+  },
+  "capture": {
+    "simulator": {
+      "name": "opgen-A-heldout (temporary, deleted after capture)",
+      "udid": "E947B077-16AB-41B2-BA7A-71B48CF9EFCD",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "method": "xcrun simctl launch <bundleId>, then an XCUITest runner (XCUIScreen.main.screenshot) saved a frame every 1.5 s until two consecutive frames were byte-identical",
+    "framesTaken": 4,
+    "settled": true
+  },
+  "captures": {
+    "initial.png": {
+      "sha256": "a9d063849d59aaa1c7d575a7f8c030144a6a3e0d4a57397ef12e9745cafe201e",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "capturedAt": "2026-12-17T08:49:55.034Z"
+    }
+  }
+}

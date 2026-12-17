@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "appId": "heldout-obytes-template",
+  "source": {
+    "repoUrl": "https://github.com/obytes/react-native-template-obytes.git",
+    "commitSha": "fd9b358ed11913d2a49fd9ffa6582fe03ba130e7",
+    "appDir": "external-apps/heldout/react-native-template-obytes",
+    "license": "MIT",
+    "modified": false,
+    "resolvedVersions": {
+      "expo": "54.0.32",
+      "react-native": "0.81.5",
+      "react": "19.1.0",
+      "expo-router": "6.0.22"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "configuration": "Release (embedded Hermes bytecode main.jsbundle, no Metro)",
+    "steps": [
+      "rsync react-native-template-obytes to build dir",
+      "npx -y pnpm@10.12.3 install --frozen-lockfile",
+      "CI=1 npx expo prebuild --platform ios --no-install",
+      "cd ios && pod install",
+      "UIScene shell patch (see nativeShellPatch)",
+      "xcodebuild -workspace ObytesApp.xcworkspace -scheme ObytesApp -configuration Release -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=15.1 build (CI=true RCT_NO_LAUNCH_PACKAGER=1, clean private TMPDIR)"
+    ],
+    "bundleId": "com.obytes.development",
+    "toolchainAdaptations": [
+      "IPHONEOS_DEPLOYMENT_TARGET=15.1 (pods declare 13.4; Xcode 27 minimum 15.0)."
+    ],
+    "nativeShellPatch": "iOS 27 traps apps without UIScene adoption (_UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption). SDK 54 expo has no ExpoAppSceneDelegate, so AppDelegate no longer creates the window and a 15-line SceneDelegate creates UIWindow(windowScene:) and calls reactNativeFactory.startReactNative(withModuleName: \"main\", in: window, launchOptions: nil); Info.plist gains UIApplicationSceneManifest. No JS or app source changed."
+  },
+  "capture": {
+    "simulator": {
+      "name": "opgen-A-heldout (temporary, deleted after capture)",
+      "udid": "E947B077-16AB-41B2-BA7A-71B48CF9EFCD",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "method": "xcrun simctl launch <bundleId>, then an XCUITest runner (XCUIScreen.main.screenshot) saved a frame every 1.5 s until two consecutive frames were byte-identical",
+    "framesTaken": 4,
+    "settled": true
+  },
+  "captures": {
+    "initial.png": {
+      "sha256": "f58585107fef339f187a59e810eb2aa596e7dee760bef69dc37e3a3ae5f5276e",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "capturedAt": "2026-12-17T11:49:35.973Z"
+    }
+  }
+}

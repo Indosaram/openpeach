@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "method": "Within each platform (rn+expo, swiftui) apps are sorted by sha256(id); even positions go to dev, odd to test.",
+  "dev": [
+    "heldout-backyard-birds",
+    "heldout-food-truck",
+    "heldout-ignite-boilerplate",
+    "heldout-otel-demo-app",
+    "heldout-rn-community-template"
+  ],
+  "test": [
+    "heldout-jinxiansen-swiftui",
+    "heldout-mealstogo",
+    "heldout-obytes-template",
+    "heldout-scrumdinger-sedlacek",
+    "heldout-supabase-user-management"
+  ]
+}

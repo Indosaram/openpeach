@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "appId": "heldout-otel-demo-app",
+  "source": {
+    "repoUrl": "https://github.com/open-telemetry/opentelemetry-demo.git",
+    "commitSha": "d7ac9e9c2d58223716bc1d401a241194dc49cd96",
+    "appDir": "external-apps/heldout/opentelemetry-demo/src/react-native-app",
+    "license": "Apache-2.0",
+    "modified": false,
+    "resolvedVersions": {
+      "expo": "58.1.2",
+      "react-native": "0.88.1",
+      "react": "19.3.1",
+      "expo-router": "58.1.0",
+      "react-native-screens": "4.31.0"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "configuration": "Release (embedded Hermes bytecode main.jsbundle, no Metro)",
+    "steps": [
+      "rsync src/react-native-app to build dir",
+      "npm ci --no-audit --no-fund (package-lock.json)",
+      "CI=1 npx expo prebuild --platform ios --no-install",
+      "cd ios && pod install",
+      "xcodebuild -workspace AstronomyShopApp.xcworkspace -scheme AstronomyShopApp -configuration Release -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build (CI=true RCT_NO_LAUNCH_PACKAGER=1, clean private TMPDIR)"
+    ],
+    "bundleId": "io.opentelemetry.reactnativeapp",
+    "nativeShellPatch": "none: the SDK 58 prebuild template adopts UIScene.",
+    "runtimeState": "No OpenTelemetry demo backend is running, so the Products screen shows its empty-state message (deterministic offline state)."
+  },
+  "capture": {
+    "simulator": {
+      "name": "opgen-A-heldout (temporary, deleted after capture)",
+      "udid": "E947B077-16AB-41B2-BA7A-71B48CF9EFCD",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "method": "xcrun simctl launch <bundleId>, then an XCUITest runner (XCUIScreen.main.screenshot) saved a frame every 1.5 s until two consecutive frames were byte-identical",
+    "framesTaken": 4,
+    "settled": true
+  },
+  "captures": {
+    "initial.png": {
+      "sha256": "945713ac2932ec8a1857c04b4b923cafaffa2a9c8c2927b757b56cbb45418e4d",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "capturedAt": "2026-12-17T09:13:53.540Z"
+    }
+  }
+}

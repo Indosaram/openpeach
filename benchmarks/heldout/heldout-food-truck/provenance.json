@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "appId": "heldout-food-truck",
+  "source": {
+    "repoUrl": "https://github.com/apple/sample-food-truck.git",
+    "commitSha": "3954a769e99f3cc53297d94f2b960ceb2665b3d6",
+    "appDir": "external-apps/heldout/sample-food-truck",
+    "license": "Apple Sample Code License",
+    "modified": false
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "configuration": "Release, iphonesimulator, CODE_SIGNING_ALLOWED=NO",
+    "steps": [
+      "rsync repo (no .git) to /tmp/opgen-A/b/heldout-food-truck/src",
+      "xcodebuild -project \"Food Truck.xcodeproj\" -scheme \"Food Truck\" -configuration Release -sdk iphonesimulator -destination id=<udid> CODE_SIGNING_ALLOWED=NO build"
+    ],
+    "bundleId": "com.example.apple-samplecode.Food-Truck"
+  },
+  "capture": {
+    "simulator": {
+      "name": "opgen-A-heldout (temporary, deleted after capture)",
+      "udid": "E947B077-16AB-41B2-BA7A-71B48CF9EFCD",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "method": "xcrun simctl launch <bundleId>, then an XCUITest runner (XCUIScreen.main.screenshot) saved a frame every 1.5 s until two consecutive frames were byte-identical",
+    "framesTaken": 40,
+    "settled": false,
+    "note": "The launch screen never settles: the truck header artwork animates continuously (frames 30-40 differ only in rows 37-1104 of the header). initial.png is frame 40 (60 s after launch)."
+  },
+  "captures": {
+    "initial.png": {
+      "sha256": "e4ab43a9534c599a61035df5903820d18411784ed5410ae80da804afb6e43f75",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "capturedAt": "2026-12-17T08:40:55.535Z"
+    }
+  }
+}

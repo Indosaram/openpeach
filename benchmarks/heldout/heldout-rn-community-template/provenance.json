@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "appId": "heldout-rn-community-template",
+  "source": {
+    "repoUrl": "https://github.com/react-native-community/template.git",
+    "commitSha": "363612b14c300d31b289dc33ccd2911487dbaf26",
+    "appDir": "external-apps/heldout/rn-community-template/template",
+    "license": "MIT",
+    "modified": false,
+    "resolvedVersions": {
+      "react-native": "0.89.1",
+      "react": "19.3.0",
+      "react-native-safe-area-context": "5.11.1",
+      "@react-native/new-app-screen": "0.89.1"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "configuration": "Release (embedded Hermes bytecode main.jsbundle, no Metro)",
+    "steps": [
+      "rsync template/ to build dir",
+      "npm install --no-audit --no-fund",
+      "cd ios && pod install",
+      "xcodebuild -workspace HelloWorld.xcworkspace -scheme HelloWorld -configuration Release -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build (env CI=true RCT_NO_LAUNCH_PACKAGER=1, private TMPDIR)"
+    ],
+    "bundleId": "org.reactjs.native.example.HelloWorld",
+    "nativeShellPatch": "none: the 0.89 template already adopts UIScene."
+  },
+  "capture": {
+    "simulator": {
+      "name": "opgen-A-heldout (temporary, deleted after capture)",
+      "udid": "E947B077-16AB-41B2-BA7A-71B48CF9EFCD",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "method": "xcrun simctl launch <bundleId>, then an XCUITest runner (XCUIScreen.main.screenshot) saved a frame every 1.5 s until two consecutive frames were byte-identical",
+    "framesTaken": 4,
+    "settled": true
+  },
+  "captures": {
+    "initial.png": {
+      "sha256": "444887fc234ce86d94fe660dd7e4b885f5fb007e8d9c24aad79fbc8b45b21b52",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "capturedAt": "2026-12-17T08:43:29.506Z"
+    }
+  }
+}
