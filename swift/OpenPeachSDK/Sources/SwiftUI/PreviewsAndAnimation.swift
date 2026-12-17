@@ -35,15 +35,51 @@ public enum InterfaceOrientation: Equatable, Hashable, Sendable {
     case landscapeRight
 }
 
+@MainActor @preconcurrency
 public protocol PreviewProvider {
     associatedtype Previews: View
-    @ViewBuilder static var previews: Self.Previews { get }
+    @MainActor @preconcurrency @ViewBuilder static var previews: Self.Previews { get }
     static var platform: PreviewPlatform? { get }
 }
 
 public extension PreviewProvider {
     static var platform: PreviewPlatform? { nil }
 }
+
+// MARK: - #Preview Macro & Traits
+
+public enum Preview {
+    public enum ViewTraits {}
+}
+
+public struct PreviewTrait<T>: Sendable {
+    public init() {}
+}
+
+public extension PreviewTrait where T == Preview.ViewTraits {
+    static var sizeThatFitsLayout: PreviewTrait<Preview.ViewTraits> { .init() }
+    static var landscapeLeft: PreviewTrait<Preview.ViewTraits> { .init() }
+    static var landscapeRight: PreviewTrait<Preview.ViewTraits> { .init() }
+    static var portrait: PreviewTrait<Preview.ViewTraits> { .init() }
+    static var portraitUpsideDown: PreviewTrait<Preview.ViewTraits> { .init() }
+    static func fixedLayout(width: CGFloat, height: CGFloat) -> PreviewTrait<Preview.ViewTraits> {
+        _ = (width, height)
+        return .init()
+    }
+}
+
+@freestanding(declaration)
+public macro Preview(
+    _ name: String? = nil,
+    traits: PreviewTrait<Preview.ViewTraits>...,
+    body: @escaping @MainActor () -> any View
+) = #externalMacro(module: "OpenPeachPreviewMacros", type: "PreviewMacro")
+
+@freestanding(declaration)
+public macro Preview(
+    _ name: String? = nil,
+    body: @escaping @MainActor () -> any View
+) = #externalMacro(module: "OpenPeachPreviewMacros", type: "PreviewMacro")
 
 public extension View {
     func previewDisplayName(_ value: String?) -> Self {
@@ -100,7 +136,7 @@ public struct _OpenPeachAnimation: Equatable, Hashable, Sendable {
     }
 
     public static func spring(
-        duration: TimeInterval = 0.5,
+        duration: TimeInterval,
         bounce: Double = 0.0,
         blendDuration: TimeInterval = 0
     ) -> _OpenPeachAnimation {

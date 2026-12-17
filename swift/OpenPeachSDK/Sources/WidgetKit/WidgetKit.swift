@@ -166,22 +166,28 @@ public extension WidgetConfiguration {
     }
 }
 
+private struct _WidgetUncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 public struct StaticConfiguration<Content: View>: WidgetConfiguration {
     public let kind: String
-    private let renderEntry: () -> Content
+    private let renderEntry: @MainActor () -> Content
 
     public init<Provider: TimelineProvider>(
         kind: String,
         provider: Provider,
-        @ViewBuilder content: @escaping (Provider.Entry) -> Content
+        @ViewBuilder content: @escaping @MainActor (Provider.Entry) -> Content
     ) {
         self.kind = kind
+        let boxed = _WidgetUncheckedSendableBox(value: provider)
         self.renderEntry = {
-            let entry = provider.placeholder(in: TimelineProviderContext())
+            let entry = boxed.value.placeholder(in: TimelineProviderContext())
             return content(entry)
         }
     }
 
+    @MainActor
     public func makePlaceholderView() -> Content {
         renderEntry()
     }
@@ -189,17 +195,18 @@ public struct StaticConfiguration<Content: View>: WidgetConfiguration {
 
 public struct AppIntentConfiguration<Content: View>: WidgetConfiguration {
     public let kind: String
-    private let renderEntry: () -> Content
+    private let renderEntry: @MainActor () -> Content
 
     public init<Provider: AppIntentTimelineProvider>(
         kind: String,
         intent: Provider.Intent.Type,
         provider: Provider,
-        @ViewBuilder content: @escaping (Provider.Entry) -> Content
+        @ViewBuilder content: @escaping @MainActor (Provider.Entry) -> Content
     ) {
         self.kind = kind
+        let boxed = _WidgetUncheckedSendableBox(value: provider)
         self.renderEntry = {
-            let entry = provider.placeholder(in: TimelineProviderContext())
+            let entry = boxed.value.placeholder(in: TimelineProviderContext())
             return content(entry)
         }
     }
@@ -207,15 +214,17 @@ public struct AppIntentConfiguration<Content: View>: WidgetConfiguration {
     public init<Provider: AppIntentTimelineProvider>(
         kind: String,
         provider: Provider,
-        @ViewBuilder content: @escaping (Provider.Entry) -> Content
+        @ViewBuilder content: @escaping @MainActor (Provider.Entry) -> Content
     ) {
         self.kind = kind
+        let boxed = _WidgetUncheckedSendableBox(value: provider)
         self.renderEntry = {
-            let entry = provider.placeholder(in: TimelineProviderContext())
+            let entry = boxed.value.placeholder(in: TimelineProviderContext())
             return content(entry)
         }
     }
 
+    @MainActor
     public func makePlaceholderView() -> Content {
         renderEntry()
     }
@@ -233,6 +242,12 @@ public protocol WidgetBundle {
     associatedtype Body: Widget
     @WidgetBundleBuilder var body: Body { get }
     init()
+}
+
+public extension WidgetBundle {
+    static func main() {
+        _ = Self()
+    }
 }
 
 public struct EmptyWidget: Widget {
@@ -321,6 +336,7 @@ public struct DynamicIslandExpandedRegion<Content: View>: View {
     }
 }
 
+@MainActor @preconcurrency
 @resultBuilder
 public struct DynamicIslandExpandedContentBuilder {
     public static func buildBlock<Content: View>(_ content: Content) -> Content {
@@ -357,7 +373,8 @@ public struct DynamicIslandExpandedContentBuilder {
     }
 }
 
-public struct DynamicIsland {
+public struct DynamicIsland: Sendable {
+    @MainActor @preconcurrency
     public init<Expanded: View, CompactLeading: View, CompactTrailing: View, Minimal: View>(
         @DynamicIslandExpandedContentBuilder expanded: () -> Expanded,
         @ViewBuilder compactLeading: () -> CompactLeading,
@@ -378,13 +395,80 @@ public struct DynamicIsland {
 public enum DynamicIslandPlacement: Sendable {
     case all
     case expanded
+    case compactLeading
+    case compactTrailing
+    case minimal
+}
+
+public enum DynamicIslandPreviewKind: Sendable {
+    case compact
+    case minimal
+    case expanded
+}
+
+public enum ContentPreviewKind: Sendable {
+    case content
+    case dynamicIsland(DynamicIslandPreviewKind)
+}
+
+public struct WidgetPreviewContext: Sendable {
+    public let family: WidgetFamily
+    public init(family: WidgetFamily) {
+        self.family = family
+    }
+}
+
+public struct ActivityPreviewContext: View, Sendable {
+    public typealias Body = EmptyView
+    public init() {}
+    public var body: EmptyView { EmptyView() }
+}
+
+public extension ActivityAttributes {
+    @MainActor @preconcurrency
+    func previewContext(_ state: ContentState, viewKind: ContentPreviewKind) -> ActivityPreviewContext {
+        _ = (state, viewKind)
+        return ActivityPreviewContext()
+    }
+}
+
+public extension View {
+    func previewContext(_ context: WidgetPreviewContext) -> Self {
+        _ = context
+        return self
+    }
+
+    func previewContext(_ context: ActivityPreviewContext) -> Self {
+        _ = context
+        return self
+    }
+
+    func dynamicIsland(verticalPlacement: DynamicIslandExpandedVerticalPlacement) -> Self {
+        _ = verticalPlacement
+        return self
+    }
+
+    func activityBackgroundTint(_ color: Color?) -> Self {
+        _ = color
+        return self
+    }
+
+    func activitySystemActionForegroundColor(_ color: Color?) -> Self {
+        _ = color
+        return self
+    }
+}
+
+public enum DynamicIslandExpandedVerticalPlacement: Sendable {
+    case belowIfTooWide
+    case above
 }
 
 public struct ActivityConfiguration<Attributes: ActivityAttributes>: WidgetConfiguration {
     public init<Content: View>(
         for attributesType: Attributes.Type,
-        @ViewBuilder content: @escaping (ActivityViewContext<Attributes>) -> Content,
-        dynamicIsland: @escaping (ActivityViewContext<Attributes>) -> DynamicIsland
+        @ViewBuilder content: @escaping @MainActor (ActivityViewContext<Attributes>) -> Content,
+        dynamicIsland: @escaping @MainActor (ActivityViewContext<Attributes>) -> DynamicIsland
     ) {
         _ = attributesType
         _ = content

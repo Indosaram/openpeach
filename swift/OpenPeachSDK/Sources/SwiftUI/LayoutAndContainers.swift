@@ -153,6 +153,7 @@ public extension _OpenPeachLayout {
         cache = makeCache(subviews: subviews)
     }
 
+    @MainActor @preconcurrency
     func callAsFunction<V: View>(@ViewBuilder _ content: () -> V) -> _LayoutContainerView<Self, V> {
         _LayoutContainerView(layout: self, content: content())
     }
@@ -426,7 +427,70 @@ public extension _OpenPeachLabeledContent where Label == Text, Content == Text {
 
 // MARK: - Gauge
 
-public protocol GaugeStyle: Sendable {}
+public struct GaugeStyleConfiguration {
+    public struct Label: View {
+        private let content: AnyView
+        public var body: AnyView { content }
+        public init<V: View>(_ view: V) { self.content = AnyView(view) }
+    }
+    public struct CurrentValueLabel: View {
+        private let content: AnyView
+        public var body: AnyView { content }
+        public init<V: View>(_ view: V) { self.content = AnyView(view) }
+    }
+    public struct MinimumValueLabel: View {
+        private let content: AnyView
+        public var body: AnyView { content }
+        public init<V: View>(_ view: V) { self.content = AnyView(view) }
+    }
+    public struct MaximumValueLabel: View {
+        private let content: AnyView
+        public var body: AnyView { content }
+        public init<V: View>(_ view: V) { self.content = AnyView(view) }
+    }
+    public struct MarkedValueLabels: View {
+        private let content: AnyView
+        public var body: AnyView { content }
+        public init<V: View>(_ view: V) { self.content = AnyView(view) }
+    }
+
+    public var value: Double
+    public var label: Label?
+    public var currentValueLabel: CurrentValueLabel?
+    public var minimumValueLabel: MinimumValueLabel?
+    public var maximumValueLabel: MaximumValueLabel?
+    public var markedValueLabels: MarkedValueLabels?
+
+    public init(
+        value: Double = 0,
+        label: Label? = nil,
+        currentValueLabel: CurrentValueLabel? = nil,
+        minimumValueLabel: MinimumValueLabel? = nil,
+        maximumValueLabel: MaximumValueLabel? = nil,
+        markedValueLabels: MarkedValueLabels? = nil
+    ) {
+        self.value = value
+        self.label = label
+        self.currentValueLabel = currentValueLabel
+        self.minimumValueLabel = minimumValueLabel
+        self.maximumValueLabel = maximumValueLabel
+        self.markedValueLabels = markedValueLabels
+    }
+}
+
+@MainActor @preconcurrency
+public protocol GaugeStyle {
+    associatedtype Body: View = EmptyView
+    typealias Configuration = GaugeStyleConfiguration
+    @MainActor @preconcurrency @ViewBuilder func makeBody(configuration: Self.Configuration) -> Self.Body
+}
+
+public extension GaugeStyle where Body == EmptyView {
+    @MainActor @preconcurrency func makeBody(configuration: Self.Configuration) -> EmptyView {
+        _ = configuration
+        return EmptyView()
+    }
+}
 
 public struct DefaultGaugeStyle: GaugeStyle { public init() {} }
 public struct AccessoryCircularGaugeStyle: GaugeStyle { public init() {} }

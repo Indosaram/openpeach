@@ -186,4 +186,27 @@ public struct LocalizedStringResource: ExpressibleByStringLiteral, ExpressibleBy
     }
 }
 
+public extension Measurement {
+    func formatted() -> String {
+        "\(value) \(unit.symbol)"
+    }
+}
+
 #endif
+
+public extension AttributeScopes {
+    struct OpenPeachTextAttributes: AttributeScope {
+        public let kern: KernAttribute
+    }
+}
+
+public enum KernAttribute: CodableAttributedStringKey {
+    public typealias Value = Double
+    public static let name = "OpenPeachKern"
+}
+
+public extension AttributeDynamicLookup {
+    subscript<T: AttributedStringKey>(dynamicMember keyPath: KeyPath<AttributeScopes.OpenPeachTextAttributes, T>) -> T {
+        self[T.self]
+    }
+}

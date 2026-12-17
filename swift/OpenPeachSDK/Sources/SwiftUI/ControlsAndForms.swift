@@ -1,0 +1,938 @@
+import CoreGraphics
+import Foundation
+import UIKit
+
+// MARK: - LocalizedStringKey
+
+public struct LocalizedStringKey: ExpressibleByStringLiteral, ExpressibleByStringInterpolation, Equatable, Hashable, Sendable {
+    public let key: String
+
+    public init(_ value: String) {
+        self.key = value
+    }
+
+    public init(stringLiteral value: String) {
+        self.key = value
+    }
+
+    public struct StringInterpolation: StringInterpolationProtocol {
+        public var output: String = ""
+
+        public init(literalCapacity: Int, interpolationCount: Int) {
+            output.reserveCapacity(literalCapacity + interpolationCount * 8)
+        }
+
+        public mutating func appendLiteral(_ literal: String) {
+            output.append(literal)
+        }
+
+        public mutating func appendInterpolation<T>(_ value: T) {
+            output.append(String(describing: value))
+        }
+
+        public mutating func appendInterpolation(_ value: Text) {
+            output.append(value.content)
+        }
+
+        public mutating func appendInterpolation(_ value: Image) {
+            _ = value
+        }
+
+        public mutating func appendInterpolation<F: FormatStyle>(_ input: F.FormatInput, format: F) where F.FormatOutput == String {
+            output.append(format.format(input))
+        }
+
+        public mutating func appendInterpolation<T>(_ value: T, specifier: String) {
+            _ = specifier
+            output.append(String(describing: value))
+        }
+    }
+
+    public init(stringInterpolation: StringInterpolation) {
+        self.key = stringInterpolation.output
+    }
+}
+
+// MARK: - Form, Picker, Menu, Link, AsyncImage, ViewThatFits
+
+public struct Form<Content: View>: View {
+    public let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: some View {
+        List { content }
+    }
+}
+
+public struct Picker<Label: View, SelectionValue: Hashable, Content: View>: View {
+    public let selection: Binding<SelectionValue>
+    public let label: Label
+    public let content: Content
+
+    public init(
+        selection: Binding<SelectionValue>,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder label: () -> Label
+    ) {
+        self.selection = selection
+        self.content = content()
+        self.label = label()
+    }
+
+    public var body: some View {
+        HStack {
+            label
+            content
+        }
+    }
+}
+
+public extension Picker where Label == Text {
+    init(
+        _ title: String,
+        selection: Binding<SelectionValue>,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.selection = selection
+        self.label = Text(title)
+        self.content = content()
+    }
+
+    init(
+        _ titleKey: LocalizedStringKey,
+        selection: Binding<SelectionValue>,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.selection = selection
+        self.label = Text(titleKey)
+        self.content = content()
+    }
+}
+
+public protocol PickerStyle {}
+public struct DefaultPickerStyle: PickerStyle, Sendable { public init() {} }
+public struct SegmentedPickerStyle: PickerStyle, Sendable { public init() {} }
+public struct MenuPickerStyle: PickerStyle, Sendable { public init() {} }
+public struct InlinePickerStyle: PickerStyle, Sendable { public init() {} }
+public struct WheelPickerStyle: PickerStyle, Sendable { public init() {} }
+public struct NavigationLinkPickerStyle: PickerStyle, Sendable { public init() {} }
+public struct PalettePickerStyle: PickerStyle, Sendable { public init() {} }
+
+public extension PickerStyle where Self == DefaultPickerStyle { static var automatic: DefaultPickerStyle { .init() } }
+public extension PickerStyle where Self == SegmentedPickerStyle { static var segmented: SegmentedPickerStyle { .init() } }
+public extension PickerStyle where Self == MenuPickerStyle { static var menu: MenuPickerStyle { .init() } }
+public extension PickerStyle where Self == InlinePickerStyle { static var inline: InlinePickerStyle { .init() } }
+public extension PickerStyle where Self == WheelPickerStyle { static var wheel: WheelPickerStyle { .init() } }
+public extension PickerStyle where Self == NavigationLinkPickerStyle { static var navigationLink: NavigationLinkPickerStyle { .init() } }
+public extension PickerStyle where Self == PalettePickerStyle { static var palette: PalettePickerStyle { .init() } }
+
+public extension View {
+    func pickerStyle<S: PickerStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+}
+
+public struct Menu<Label: View, Content: View>: View {
+    public let label: Label
+    public let content: Content
+
+    public init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
+        self.content = content()
+        self.label = label()
+    }
+
+    public init(
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder label: () -> Label,
+        primaryAction: @escaping () -> Void
+    ) {
+        _ = primaryAction
+        self.content = content()
+        self.label = label()
+    }
+
+    public var body: some View {
+        label
+    }
+}
+
+public extension Menu where Label == Text {
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.label = Text(title)
+        self.content = content()
+    }
+
+    init(_ titleKey: LocalizedStringKey, @ViewBuilder content: () -> Content) {
+        self.label = Text(titleKey)
+        self.content = content()
+    }
+
+    init(_ title: String, @ViewBuilder content: () -> Content, primaryAction: @escaping () -> Void) {
+        _ = primaryAction
+        self.label = Text(title)
+        self.content = content()
+    }
+}
+
+public extension Menu where Label == SwiftUI.Label<Text, Image> {
+    init(_ title: String, systemImage: String, @ViewBuilder content: () -> Content) {
+        self.label = SwiftUI.Label(title, systemImage: systemImage)
+        self.content = content()
+    }
+
+    init(_ titleKey: LocalizedStringKey, systemImage: String, @ViewBuilder content: () -> Content) {
+        self.label = SwiftUI.Label(titleKey, systemImage: systemImage)
+        self.content = content()
+    }
+}
+
+public struct Link<Label: View>: View {
+    public let destination: URL
+    public let label: Label
+
+    public init(destination: URL, @ViewBuilder label: () -> Label) {
+        self.destination = destination
+        self.label = label()
+    }
+
+    public var body: some View {
+        Button(action: {}) {
+            label
+        }
+    }
+}
+
+public extension Link where Label == Text {
+    init(_ title: String, destination: URL) {
+        self.destination = destination
+        self.label = Text(title)
+    }
+
+    init(_ titleKey: LocalizedStringKey, destination: URL) {
+        self.destination = destination
+        self.label = Text(titleKey)
+    }
+}
+
+public enum AsyncImagePhase {
+    case empty
+    case success(Image)
+    case failure(Error)
+
+    public var image: Image? {
+        if case .success(let img) = self { return img }
+        return nil
+    }
+
+    public var error: Error? {
+        if case .failure(let err) = self { return err }
+        return nil
+    }
+}
+
+public struct AsyncImage<Content: View>: View {
+    private let rendered: Content
+
+    public init(url: URL?, scale: CGFloat = 1) where Content == Image {
+        self.rendered = Image(url?.absoluteString ?? "")
+        _ = scale
+    }
+
+    public init<I: View, P: View>(
+        url: URL?,
+        scale: CGFloat = 1,
+        @ViewBuilder content: @escaping (Image) -> I,
+        @ViewBuilder placeholder: @escaping () -> P
+    ) where Content == _ConditionalContent<I, P> {
+        _ = scale
+        if let url {
+            self.rendered = _ConditionalContent(storage: .trueContent(content(Image(url.absoluteString))))
+        } else {
+            self.rendered = _ConditionalContent(storage: .falseContent(placeholder()))
+        }
+    }
+
+    public init(
+        url: URL?,
+        scale: CGFloat = 1,
+        @ViewBuilder content: @escaping (AsyncImagePhase) -> Content
+    ) {
+        _ = scale
+        if let url {
+            self.rendered = content(.success(Image(url.absoluteString)))
+        } else {
+            self.rendered = content(.empty)
+        }
+    }
+
+    public var body: some View {
+        rendered
+    }
+}
+
+public struct ViewThatFits<Content: View>: View {
+    public let axes: Axis.Set
+    public let content: Content
+
+    public init(in axes: Axis.Set = [.horizontal, .vertical], @ViewBuilder content: () -> Content) {
+        self.axes = axes
+        self.content = content()
+    }
+
+    public var body: some View {
+        content
+    }
+}
+
+// MARK: - LazyVGrid, LazyHGrid, GridItem
+
+public struct GridItem: Equatable, Hashable, Sendable {
+    public enum Size: Equatable, Hashable, Sendable {
+        case fixed(CGFloat)
+        case flexible(minimum: CGFloat = 10, maximum: CGFloat = .infinity)
+        case adaptive(minimum: CGFloat, maximum: CGFloat = .infinity)
+    }
+
+    public var size: Size
+    public var spacing: CGFloat?
+    public var alignment: Alignment?
+
+    public init(
+        _ size: Size = .flexible(),
+        spacing: CGFloat? = nil,
+        alignment: Alignment? = nil
+    ) {
+        self.size = size
+        self.spacing = spacing
+        self.alignment = alignment
+    }
+}
+
+public struct LazyVGrid<Content: View>: View {
+    public let columns: [GridItem]
+    public let alignment: HorizontalAlignment
+    public let spacing: CGFloat?
+    public let content: Content
+
+    public init(
+        columns: [GridItem],
+        alignment: HorizontalAlignment = .center,
+        spacing: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.columns = columns
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: alignment, spacing: spacing) {
+            content
+        }
+    }
+}
+
+public struct LazyHGrid<Content: View>: View {
+    public let rows: [GridItem]
+    public let alignment: VerticalAlignment
+    public let spacing: CGFloat?
+    public let content: Content
+
+    public init(
+        rows: [GridItem],
+        alignment: VerticalAlignment = .center,
+        spacing: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.rows = rows
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        HStack(alignment: alignment, spacing: spacing) {
+            content
+        }
+    }
+}
+
+// MARK: - Table, TableColumn, TableRow, TableStyle
+
+public protocol TableColumnContent {
+    associatedtype TableRowValue: Identifiable
+}
+
+public struct TableColumn<RowValue: Identifiable, Sort, Content: View, Label: View>: TableColumnContent {
+    public typealias TableRowValue = RowValue
+    public let title: String
+
+    @MainActor @preconcurrency
+    public init(_ title: String, @ViewBuilder content: @escaping @MainActor (RowValue) -> Content) where Sort == Never, Label == Text {
+        self.title = title
+        _ = content
+    }
+
+    @_disfavoredOverload
+    @MainActor @preconcurrency
+    public init(_ titleKey: LocalizedStringKey, @ViewBuilder content: @escaping @MainActor (RowValue) -> Content) where Sort == Never, Label == Text {
+        self.title = titleKey.key
+        _ = content
+    }
+
+    @MainActor @preconcurrency
+    public init(
+        _ title: String,
+        value keyPath: KeyPath<RowValue, String>
+    ) where Sort == KeyPathComparator<RowValue>, Content == Text, Label == Text {
+        self.title = title
+        _ = keyPath
+    }
+
+    @_disfavoredOverload
+    @MainActor @preconcurrency
+    public init(
+        _ titleKey: LocalizedStringKey,
+        value keyPath: KeyPath<RowValue, String>
+    ) where Sort == KeyPathComparator<RowValue>, Content == Text, Label == Text {
+        self.title = titleKey.key
+        _ = keyPath
+    }
+
+    @MainActor @preconcurrency
+    public init<V: Comparable>(
+        _ title: String,
+        value keyPath: KeyPath<RowValue, V>,
+        @ViewBuilder content: @escaping @MainActor (RowValue) -> Content
+    ) where Sort == KeyPathComparator<RowValue>, Label == Text {
+        self.title = title
+        _ = (keyPath, content)
+    }
+
+    @_disfavoredOverload
+    @MainActor @preconcurrency
+    public init<V: Comparable>(
+        _ titleKey: LocalizedStringKey,
+        value keyPath: KeyPath<RowValue, V>,
+        @ViewBuilder content: @escaping @MainActor (RowValue) -> Content
+    ) where Sort == KeyPathComparator<RowValue>, Label == Text {
+        self.title = titleKey.key
+        _ = (keyPath, content)
+    }
+
+    @MainActor @preconcurrency
+    public init<V: Comparable>(
+        _ title: String,
+        value keyPath: KeyPath<RowValue, V?>,
+        @ViewBuilder content: @escaping @MainActor (RowValue) -> Content
+    ) where Sort == KeyPathComparator<RowValue>, Label == Text {
+        self.title = title
+        _ = (keyPath, content)
+    }
+
+    @MainActor @preconcurrency
+    public init(
+        _ title: String,
+        sortUsing comparator: Sort,
+        @ViewBuilder content: @escaping @MainActor (RowValue) -> Content
+    ) where Label == Text {
+        self.title = title
+        _ = (comparator, content)
+    }
+
+    public func width(_ width: CGFloat? = nil) -> Self {
+        _ = width
+        return self
+    }
+
+    public func width(min: CGFloat? = nil, ideal: CGFloat? = nil, max: CGFloat? = nil) -> Self {
+        _ = (min, ideal, max)
+        return self
+    }
+}
+
+public struct _TableColumnsBuilderResult<RowValue: Identifiable>: TableColumnContent {
+    public typealias TableRowValue = RowValue
+    public init() {}
+}
+
+@MainActor @preconcurrency
+@resultBuilder
+public struct TableColumnBuilder<RowValue: Identifiable> {
+    public static func buildExpression<C: TableColumnContent>(
+        _ column: C
+    ) -> C where C.TableRowValue == RowValue { column }
+    public static func buildBlock() -> _TableColumnsBuilderResult<RowValue> { .init() }
+    public static func buildBlock<C: TableColumnContent>(_ c: C) -> C where C.TableRowValue == RowValue { c }
+    public static func buildBlock<C0: TableColumnContent, C1: TableColumnContent>(_ c0: C0, _ c1: C1) -> _TableColumnsBuilderResult<RowValue> where C0.TableRowValue == RowValue, C1.TableRowValue == RowValue { .init() }
+    public static func buildBlock<C0: TableColumnContent, C1: TableColumnContent, C2: TableColumnContent>(_ c0: C0, _ c1: C1, _ c2: C2) -> _TableColumnsBuilderResult<RowValue> where C0.TableRowValue == RowValue, C1.TableRowValue == RowValue, C2.TableRowValue == RowValue { .init() }
+    public static func buildBlock<C0: TableColumnContent, C1: TableColumnContent, C2: TableColumnContent, C3: TableColumnContent>(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3) -> _TableColumnsBuilderResult<RowValue> where C0.TableRowValue == RowValue, C1.TableRowValue == RowValue, C2.TableRowValue == RowValue, C3.TableRowValue == RowValue { .init() }
+    public static func buildBlock<C0: TableColumnContent, C1: TableColumnContent, C2: TableColumnContent, C3: TableColumnContent, C4: TableColumnContent>(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4) -> _TableColumnsBuilderResult<RowValue> where C0.TableRowValue == RowValue, C1.TableRowValue == RowValue, C2.TableRowValue == RowValue, C3.TableRowValue == RowValue, C4.TableRowValue == RowValue { .init() }
+    public static func buildBlock<C0: TableColumnContent, C1: TableColumnContent, C2: TableColumnContent, C3: TableColumnContent, C4: TableColumnContent, C5: TableColumnContent>(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5) -> _TableColumnsBuilderResult<RowValue> where C0.TableRowValue == RowValue, C1.TableRowValue == RowValue, C2.TableRowValue == RowValue, C3.TableRowValue == RowValue, C4.TableRowValue == RowValue, C5.TableRowValue == RowValue { .init() }
+    public static func buildBlock<C0: TableColumnContent, C1: TableColumnContent, C2: TableColumnContent, C3: TableColumnContent, C4: TableColumnContent, C5: TableColumnContent, C6: TableColumnContent>(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6) -> _TableColumnsBuilderResult<RowValue> where C0.TableRowValue == RowValue, C1.TableRowValue == RowValue, C2.TableRowValue == RowValue, C3.TableRowValue == RowValue, C4.TableRowValue == RowValue, C5.TableRowValue == RowValue, C6.TableRowValue == RowValue { .init() }
+    public static func buildOptional<C: TableColumnContent>(_ c: C?) -> _TableColumnsBuilderResult<RowValue> where C.TableRowValue == RowValue { .init() }
+    public static func buildEither<C: TableColumnContent>(first: C) -> _TableColumnsBuilderResult<RowValue> where C.TableRowValue == RowValue { .init() }
+    public static func buildEither<C: TableColumnContent>(second: C) -> _TableColumnsBuilderResult<RowValue> where C.TableRowValue == RowValue { .init() }
+}
+
+public protocol TableRowContent {
+    associatedtype TableRowValue: Identifiable
+}
+
+public struct TableRow<Value: Identifiable>: TableRowContent {
+    public typealias TableRowValue = Value
+    public let value: Value
+    public init(_ value: Value) { self.value = value }
+}
+
+public struct _TableRowsBuilderResult<Value: Identifiable>: TableRowContent {
+    public typealias TableRowValue = Value
+    public init() {}
+}
+
+extension ForEach: TableRowContent where Content: TableRowContent {
+    public typealias TableRowValue = Content.TableRowValue
+}
+
+public extension ForEach where Data.Element: Identifiable, ID == Data.Element.ID, Content: TableRowContent, Content.TableRowValue == Data.Element {
+    init(
+        _ data: Data,
+        @TableRowBuilder<Data.Element> content: @escaping (Data.Element) -> Content
+    ) {
+        self.init(data, id: \.id, _content: content)
+    }
+}
+
+public extension ForEach where Content: TableRowContent {
+    init(
+        _ data: Data,
+        id: KeyPath<Data.Element, ID>,
+        @TableRowBuilder<Content.TableRowValue> content: @escaping (Data.Element) -> Content
+    ) {
+        self.init(data, id: id, _content: content)
+    }
+}
+
+extension Section: TableRowContent where Parent == EmptyView, Footer == EmptyView, Content: TableRowContent {
+    public typealias TableRowValue = Content.TableRowValue
+}
+
+public extension Section where Parent == EmptyView, Footer == EmptyView, Content: TableRowContent {
+    @MainActor
+    init<Value: Identifiable>(@TableRowBuilder<Value> content: () -> Content) where Content.TableRowValue == Value {
+        self.init(_header: EmptyView(), _content: content(), _footer: EmptyView())
+    }
+}
+
+@MainActor @preconcurrency
+@resultBuilder
+public struct TableRowBuilder<Value: Identifiable> {
+    public static func buildBlock() -> _TableRowsBuilderResult<Value> { .init() }
+    public static func buildBlock<R: TableRowContent>(_ r: R) -> R where R.TableRowValue == Value { r }
+    public static func buildBlock<R0: TableRowContent, R1: TableRowContent>(_ r0: R0, _ r1: R1) -> _TableRowsBuilderResult<Value> where R0.TableRowValue == Value, R1.TableRowValue == Value { .init() }
+    public static func buildExpression<R: TableRowContent>(_ r: R) -> R where R.TableRowValue == Value { r }
+    public static func buildOptional<R: TableRowContent>(_ r: R?) -> _TableRowsBuilderResult<Value> where R.TableRowValue == Value { .init() }
+    public static func buildEither<R: TableRowContent>(first: R) -> _TableRowsBuilderResult<Value> where R.TableRowValue == Value { .init() }
+    public static func buildEither<R: TableRowContent>(second: R) -> _TableRowsBuilderResult<Value> where R.TableRowValue == Value { .init() }
+}
+
+public struct Table<Value: Identifiable, Columns: TableColumnContent>: View where Columns.TableRowValue == Value {
+    public init<Data: RandomAccessCollection>(
+        _ data: Data,
+        @TableColumnBuilder<Value> columns: () -> Columns
+    ) where Data.Element == Value {
+        _ = (data, columns())
+    }
+
+    public init<Data: RandomAccessCollection>(
+        _ data: Data,
+        selection: Binding<Value.ID?>,
+        @TableColumnBuilder<Value> columns: () -> Columns
+    ) where Data.Element == Value {
+        _ = (data, selection, columns())
+    }
+
+    public init<Data: RandomAccessCollection>(
+        _ data: Data,
+        selection: Binding<Set<Value.ID>>,
+        @TableColumnBuilder<Value> columns: () -> Columns
+    ) where Data.Element == Value {
+        _ = (data, selection, columns())
+    }
+
+    public init<Data: RandomAccessCollection, Sort>(
+        _ data: Data,
+        sortOrder: Binding<[Sort]>,
+        @TableColumnBuilder<Value> columns: () -> Columns
+    ) where Data.Element == Value {
+        _ = (data, sortOrder, columns())
+    }
+
+    public init<Data: RandomAccessCollection, Sort>(
+        _ data: Data,
+        selection: Binding<Value.ID?>,
+        sortOrder: Binding<[Sort]>,
+        @TableColumnBuilder<Value> columns: () -> Columns
+    ) where Data.Element == Value {
+        _ = (data, selection, sortOrder, columns())
+    }
+
+    public init<Data: RandomAccessCollection, Sort>(
+        _ data: Data,
+        selection: Binding<Set<Value.ID>>,
+        sortOrder: Binding<[Sort]>,
+        @TableColumnBuilder<Value> columns: () -> Columns
+    ) where Data.Element == Value {
+        _ = (data, selection, sortOrder, columns())
+    }
+
+    public init<Rows: TableRowContent>(
+        of valueType: Value.Type,
+        @TableColumnBuilder<Value> columns: () -> Columns,
+        @TableRowBuilder<Value> rows: () -> Rows
+    ) where Rows.TableRowValue == Value {
+        _ = (valueType, columns(), rows())
+    }
+
+    public init<Rows: TableRowContent>(
+        of valueType: Value.Type,
+        selection: Binding<Value.ID?>,
+        @TableColumnBuilder<Value> columns: () -> Columns,
+        @TableRowBuilder<Value> rows: () -> Rows
+    ) where Rows.TableRowValue == Value {
+        _ = (valueType, selection, columns(), rows())
+    }
+
+    public init<Rows: TableRowContent, Sort>(
+        of valueType: Value.Type,
+        selection: Binding<Value.ID?>,
+        sortOrder: Binding<[Sort]>,
+        @TableColumnBuilder<Value> columns: () -> Columns,
+        @TableRowBuilder<Value> rows: () -> Rows
+    ) where Rows.TableRowValue == Value {
+        _ = (valueType, selection, sortOrder, columns(), rows())
+    }
+
+    public init<Rows: TableRowContent>(
+        @TableColumnBuilder<Value> columns: () -> Columns,
+        @TableRowBuilder<Value> rows: () -> Rows
+    ) where Rows.TableRowValue == Value {
+        _ = (columns(), rows())
+    }
+
+    public init<Rows: TableRowContent>(
+        selection: Binding<Value.ID?>,
+        @TableColumnBuilder<Value> columns: () -> Columns,
+        @TableRowBuilder<Value> rows: () -> Rows
+    ) where Rows.TableRowValue == Value {
+        _ = (selection, columns(), rows())
+    }
+
+    public init<Rows: TableRowContent>(
+        selection: Binding<Set<Value.ID>>,
+        @TableColumnBuilder<Value> columns: () -> Columns,
+        @TableRowBuilder<Value> rows: () -> Rows
+    ) where Rows.TableRowValue == Value {
+        _ = (selection, columns(), rows())
+    }
+
+    public init<Rows: TableRowContent, Sort: SortComparator>(
+        selection: Binding<Value.ID?>,
+        sortOrder: Binding<[Sort]>,
+        @TableColumnBuilder<Value> columns: () -> Columns,
+        @TableRowBuilder<Value> rows: () -> Rows
+    ) where Rows.TableRowValue == Value, Sort.Compared == Value {
+        _ = (selection, sortOrder, columns(), rows())
+    }
+
+    public init<Rows: TableRowContent, Sort: SortComparator>(
+        selection: Binding<Set<Value.ID>>,
+        sortOrder: Binding<[Sort]>,
+        @TableColumnBuilder<Value> columns: () -> Columns,
+        @TableRowBuilder<Value> rows: () -> Rows
+    ) where Rows.TableRowValue == Value, Sort.Compared == Value {
+        _ = (selection, sortOrder, columns(), rows())
+    }
+
+    public var body: some View {
+        EmptyView()
+    }
+}
+
+public protocol FormStyle {}
+public struct AutomaticFormStyle: FormStyle, Sendable { public init() {} }
+public struct GroupedFormStyle: FormStyle, Sendable { public init() {} }
+public struct ColumnsFormStyle: FormStyle, Sendable { public init() {} }
+
+public extension FormStyle where Self == AutomaticFormStyle { static var automatic: AutomaticFormStyle { .init() } }
+public extension FormStyle where Self == GroupedFormStyle { static var grouped: GroupedFormStyle { .init() } }
+public extension FormStyle where Self == ColumnsFormStyle { static var columns: ColumnsFormStyle { .init() } }
+
+public protocol MenuStyle {}
+public struct AutomaticMenuStyle: MenuStyle, Sendable { public init() {} }
+public struct BorderlessButtonMenuStyle: MenuStyle, Sendable { public init() {} }
+public struct ButtonMenuStyle: MenuStyle, Sendable { public init() {} }
+
+public extension MenuStyle where Self == AutomaticMenuStyle { static var automatic: AutomaticMenuStyle { .init() } }
+public extension MenuStyle where Self == BorderlessButtonMenuStyle { static var borderlessButton: BorderlessButtonMenuStyle { .init() } }
+public extension MenuStyle where Self == ButtonMenuStyle { static var button: ButtonMenuStyle { .init() } }
+
+public extension View {
+    func formStyle<S: FormStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+
+    func menuStyle<S: MenuStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+
+    func menuIndicator(_ visibility: Visibility) -> Self {
+        _ = visibility
+        return self
+    }
+}
+
+public protocol TableStyle {}
+public struct AutomaticTableStyle: TableStyle, Sendable { public init() {} }
+public struct InsetTableStyle: TableStyle, Sendable { public init() {} }
+
+public extension TableStyle where Self == AutomaticTableStyle { static var automatic: AutomaticTableStyle { .init() } }
+public extension TableStyle where Self == InsetTableStyle { static var inset: InsetTableStyle { .init() } }
+
+public extension View {
+    func tableStyle<S: TableStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+}
+
+// MARK: - LabelStyle & ButtonStyle
+
+public struct LabelStyleConfiguration {
+    public struct Title: View {
+        private let content: AnyView
+        public var body: AnyView { content }
+        public init<V: View>(_ view: V) { self.content = AnyView(view) }
+    }
+
+    public struct Icon: View {
+        private let content: AnyView
+        public var body: AnyView { content }
+        public init<V: View>(_ view: V) { self.content = AnyView(view) }
+    }
+
+    public let title: Title
+    public let icon: Icon
+
+    public init(title: Title, icon: Icon) {
+        self.title = title
+        self.icon = icon
+    }
+}
+
+public protocol LabelStyle {
+    associatedtype Body: View
+    typealias Configuration = LabelStyleConfiguration
+    @MainActor @ViewBuilder func makeBody(configuration: Self.Configuration) -> Self.Body
+}
+
+public struct DefaultLabelStyle: LabelStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        HStack { configuration.icon; configuration.title }
+    }
+}
+
+public struct TitleOnlyLabelStyle: LabelStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.title
+    }
+}
+
+public struct IconOnlyLabelStyle: LabelStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.icon
+    }
+}
+
+public struct TitleAndIconLabelStyle: LabelStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        HStack { configuration.icon; configuration.title }
+    }
+}
+
+public extension LabelStyle where Self == DefaultLabelStyle { static var automatic: DefaultLabelStyle { .init() } }
+public extension LabelStyle where Self == TitleOnlyLabelStyle { static var titleOnly: TitleOnlyLabelStyle { .init() } }
+public extension LabelStyle where Self == IconOnlyLabelStyle { static var iconOnly: IconOnlyLabelStyle { .init() } }
+public extension LabelStyle where Self == TitleAndIconLabelStyle { static var titleAndIcon: TitleAndIconLabelStyle { .init() } }
+
+public struct ButtonStyleConfiguration {
+    public struct Label: View {
+        private let content: AnyView
+        public var body: AnyView { content }
+        public init<V: View>(_ view: V) { self.content = AnyView(view) }
+    }
+
+    public let label: Label
+    public let isPressed: Bool
+
+    public init(label: Label, isPressed: Bool = false) {
+        self.label = label
+        self.isPressed = isPressed
+    }
+}
+
+public protocol ButtonStyle {
+    associatedtype Body: View
+    typealias Configuration = ButtonStyleConfiguration
+    @MainActor @ViewBuilder func makeBody(configuration: Self.Configuration) -> Self.Body
+}
+
+public struct DefaultButtonStyle: ButtonStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
+public struct PlainButtonStyle: ButtonStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
+public struct BorderedButtonStyle: ButtonStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
+public struct BorderedProminentButtonStyle: ButtonStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
+public struct BorderlessButtonStyle: ButtonStyle {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
+public extension ButtonStyle where Self == DefaultButtonStyle { static var automatic: DefaultButtonStyle { .init() } }
+public extension ButtonStyle where Self == PlainButtonStyle { static var plain: PlainButtonStyle { .init() } }
+public extension ButtonStyle where Self == BorderedButtonStyle { static var bordered: BorderedButtonStyle { .init() } }
+public extension ButtonStyle where Self == BorderedProminentButtonStyle { static var borderedProminent: BorderedProminentButtonStyle { .init() } }
+public extension ButtonStyle where Self == BorderlessButtonStyle { static var borderless: BorderlessButtonStyle { .init() } }
+
+public extension View {
+    func labelStyle<S: LabelStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+
+    func buttonStyle<S: ButtonStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+}
+
+// MARK: - Alert
+
+public struct Alert {
+    public struct Button {
+        public let label: Text
+        public let action: (() -> Void)?
+
+        public static func `default`(_ label: Text, action: (() -> Void)? = nil) -> Button {
+            Button(label: label, action: action)
+        }
+
+        public static func cancel(_ label: Text, action: (() -> Void)? = nil) -> Button {
+            Button(label: label, action: action)
+        }
+
+        public static func cancel(_ action: (() -> Void)? = nil) -> Button {
+            Button(label: Text("Cancel"), action: action)
+        }
+
+        public static func destructive(_ label: Text, action: (() -> Void)? = nil) -> Button {
+            Button(label: label, action: action)
+        }
+    }
+
+    public let title: Text
+    public let message: Text?
+    public let primaryButton: Button?
+    public let secondaryButton: Button?
+
+    public init(title: Text, message: Text? = nil, dismissButton: Button? = nil) {
+        self.title = title
+        self.message = message
+        self.primaryButton = dismissButton
+        self.secondaryButton = nil
+    }
+
+    public init(title: Text, message: Text? = nil, primaryButton: Button, secondaryButton: Button) {
+        self.title = title
+        self.message = message
+        self.primaryButton = primaryButton
+        self.secondaryButton = secondaryButton
+    }
+}
+
+public extension View {
+    func alert(isPresented: Binding<Bool>, content: () -> Alert) -> Self {
+        _ = (isPresented, content)
+        return self
+    }
+
+    func alert<Item: Identifiable>(item: Binding<Item?>, content: (Item) -> Alert) -> Self {
+        _ = (item, content)
+        return self
+    }
+
+    func alert<A: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        @ViewBuilder actions: () -> A
+    ) -> Self {
+        _ = (title, isPresented, actions())
+        return self
+    }
+
+    func alert<A: View, M: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        @ViewBuilder actions: () -> A,
+        @ViewBuilder message: () -> M
+    ) -> Self {
+        _ = (title, isPresented, actions(), message())
+        return self
+    }
+
+    func alert<A: View, M: View, T>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        presenting data: T?,
+        @ViewBuilder actions: (T) -> A,
+        @ViewBuilder message: (T) -> M
+    ) -> Self {
+        _ = (title, isPresented, data, actions, message)
+        return self
+    }
+
+    func alert<A: View, M: View>(
+        _ titleKey: LocalizedStringKey,
+        isPresented: Binding<Bool>,
+        @ViewBuilder actions: () -> A,
+        @ViewBuilder message: () -> M
+    ) -> Self {
+        _ = (titleKey, isPresented, actions(), message())
+        return self
+    }
+}

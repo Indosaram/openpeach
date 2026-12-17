@@ -4,6 +4,113 @@ import Foundation
 import SwiftUI
 import UIKit
 
+// MARK: - MKMapView & Configuration Types
+
+public typealias CLLocationDirection = Double
+
+public class MKPointOfInterestFilter: @unchecked Sendable {
+    public static let includingAll = MKPointOfInterestFilter()
+    public static let excludingAll = MKPointOfInterestFilter()
+    public init() {}
+}
+
+open class MKMapConfiguration: @unchecked Sendable {
+    public enum ElevationStyle: Int, Equatable, Hashable, Sendable {
+        case flat = 0
+        case realistic = 1
+    }
+
+    public var elevationStyle: ElevationStyle = .flat
+    public init() {}
+}
+
+open class MKStandardMapConfiguration: MKMapConfiguration, @unchecked Sendable {
+    public enum EmphasisStyle: Int, Equatable, Hashable, Sendable {
+        case `default` = 0
+        case muted = 1
+    }
+
+    public var emphasisStyle: EmphasisStyle = .default
+    public var pointOfInterestFilter: MKPointOfInterestFilter?
+    public var showsTraffic: Bool = false
+
+    public override init() {
+        super.init()
+    }
+
+    public init(elevationStyle: ElevationStyle, emphasisStyle: EmphasisStyle = .default) {
+        super.init()
+        self.elevationStyle = elevationStyle
+        self.emphasisStyle = emphasisStyle
+    }
+
+    public init(emphasisStyle: EmphasisStyle) {
+        super.init()
+        self.emphasisStyle = emphasisStyle
+    }
+}
+
+open class MKMapCamera: @unchecked Sendable {
+    public var centerCoordinate: CLLocationCoordinate2D
+    public var centerCoordinateDistance: CLLocationDistance
+    public var heading: CLLocationDirection
+    public var pitch: CGFloat
+
+    public init(
+        lookingAtCenter centerCoordinate: CLLocationCoordinate2D,
+        fromDistance distance: CLLocationDistance,
+        pitch: CGFloat,
+        heading: CLLocationDirection
+    ) {
+        self.centerCoordinate = centerCoordinate
+        self.centerCoordinateDistance = distance
+        self.pitch = pitch
+        self.heading = heading
+    }
+
+    public convenience init(
+        lookingAtCenter centerCoordinate: CLLocationCoordinate2D,
+        fromEyeCoordinate eyeCoordinate: CLLocationCoordinate2D,
+        eyeAltitude: CLLocationDistance
+    ) {
+        _ = eyeCoordinate
+        self.init(lookingAtCenter: centerCoordinate, fromDistance: eyeAltitude, pitch: 0, heading: 0)
+    }
+}
+
+@MainActor
+open class MKMapView: UIView {
+    public var preferredConfiguration: MKMapConfiguration = MKStandardMapConfiguration()
+    public var region: MKCoordinateRegion = MKCoordinateRegion(
+        center: CLLocationCoordinate2D(latitude: 0, longitude: 0),
+        span: MKCoordinateSpan(latitudeDelta: 0.1, longitudeDelta: 0.1)
+    )
+    public var camera: MKMapCamera = MKMapCamera(
+        lookingAtCenter: CLLocationCoordinate2D(latitude: 0, longitude: 0),
+        fromDistance: 1000,
+        pitch: 0,
+        heading: 0
+    )
+    public var isZoomEnabled: Bool = true
+    public var isScrollEnabled: Bool = true
+    public var isPitchEnabled: Bool = true
+    public var isRotateEnabled: Bool = true
+    public var showsUserLocation: Bool = false
+    public var showsCompass: Bool = true
+    public var showsScale: Bool = false
+    public var pointOfInterestFilter: MKPointOfInterestFilter?
+
+    public func setRegion(_ region: MKCoordinateRegion, animated: Bool) {
+        _ = animated
+        self.region = region
+    }
+
+    public func setCamera(_ camera: MKMapCamera, animated: Bool) {
+        _ = animated
+        self.camera = camera
+    }
+}
+
 public struct MKCoordinateSpan: Equatable, Sendable {
     public var latitudeDelta: CLLocationDegrees
     public var longitudeDelta: CLLocationDegrees

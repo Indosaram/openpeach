@@ -9,14 +9,15 @@ public struct _OpenPeachInitTag: Sendable {
 
 // MARK: - View Protocol
 
+@MainActor @preconcurrency
 public protocol View {
     associatedtype Body: View
-    @ViewBuilder var body: Self.Body { get }
+    @MainActor @preconcurrency @ViewBuilder var body: Self.Body { get }
 }
 
 extension Never: View {
     public typealias Body = Never
-    public var body: Never { fatalError("Never has no body") }
+    nonisolated public var body: Never { fatalError("Never has no body") }
 }
 
 // MARK: - EmptyView
@@ -79,6 +80,7 @@ public struct AnyView: View {
 
 // MARK: - ViewBuilder
 
+@MainActor @preconcurrency
 @resultBuilder
 public struct ViewBuilder {
     public static func buildBlock() -> EmptyView { EmptyView() }
@@ -187,8 +189,7 @@ public struct Group<Content: View>: View {
 
 // MARK: - ForEach
 
-public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content: View>: View {
-    public typealias Body = Never
+public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content> {
     public let data: Data
     public let idKeyPath: KeyPath<Data.Element, ID>
     public let content: (Data.Element) -> Content
@@ -197,16 +198,29 @@ public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content: View>
         _ data: Data,
         id: KeyPath<Data.Element, ID>,
         @ViewBuilder content: @escaping (Data.Element) -> Content
-    ) {
+    ) where Content: View {
         self.data = data
         self.idKeyPath = id
         self.content = content
     }
 
+    public init(
+        _ data: Data,
+        id: KeyPath<Data.Element, ID>,
+        _content: @escaping (Data.Element) -> Content
+    ) {
+        self.data = data
+        self.idKeyPath = id
+        self.content = _content
+    }
+}
+
+extension ForEach: View where Content: View {
+    public typealias Body = Never
     public var body: Never { fatalError("ForEach is a primitive view") }
 }
 
-extension ForEach where Data.Element: Identifiable, ID == Data.Element.ID {
+extension ForEach where Data.Element: Identifiable, ID == Data.Element.ID, Content: View {
     public init(
         _ data: Data,
         @ViewBuilder content: @escaping (Data.Element) -> Content
@@ -215,7 +229,7 @@ extension ForEach where Data.Element: Identifiable, ID == Data.Element.ID {
     }
 }
 
-extension ForEach where Data == Range<Int>, ID == Int {
+extension ForEach where Data == Range<Int>, ID == Int, Content: View {
     public init(
         _ data: Range<Int>,
         @ViewBuilder content: @escaping (Int) -> Content
@@ -226,13 +240,15 @@ extension ForEach where Data == Range<Int>, ID == Int {
 
 // MARK: - App & Scene
 
+@MainActor @preconcurrency
 public protocol Scene {
     associatedtype Body: Scene
-    @SceneBuilder var body: Self.Body { get }
+    @MainActor @preconcurrency @SceneBuilder var body: Self.Body { get }
 }
 
 extension Never: Scene {}
 
+@MainActor @preconcurrency
 @resultBuilder
 public struct SceneBuilder {
     public static func buildBlock<Content: Scene>(_ content: Content) -> Content {
@@ -256,10 +272,11 @@ public struct WindowGroup<Content: View>: Scene {
     public var body: Never { fatalError("WindowGroup is a primitive scene") }
 }
 
+@MainActor @preconcurrency
 public protocol App {
     associatedtype Body: Scene
-    init()
-    @SceneBuilder var body: Self.Body { get }
+    @MainActor @preconcurrency init()
+    @MainActor @preconcurrency @SceneBuilder var body: Self.Body { get }
 }
 
 extension App {

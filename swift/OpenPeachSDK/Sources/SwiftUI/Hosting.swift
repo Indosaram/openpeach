@@ -33,6 +33,36 @@ public extension UIViewRepresentable where Coordinator == Void {
     @MainActor func makeCoordinator() -> Void { () }
 }
 
+// MARK: - UIViewControllerRepresentable
+
+public struct UIViewControllerRepresentableContext<Representable: UIViewControllerRepresentable> {
+    public let coordinator: Representable.Coordinator
+    public let environment: EnvironmentValues
+
+    internal init(coordinator: Representable.Coordinator, environment: EnvironmentValues) {
+        self.coordinator = coordinator
+        self.environment = environment
+    }
+}
+
+public protocol UIViewControllerRepresentable: View where Body == Never {
+    associatedtype UIViewControllerType: UIViewController
+    associatedtype Coordinator = Void
+
+    @MainActor func makeUIViewController(context: Context) -> UIViewControllerType
+    @MainActor func updateUIViewController(_ uiViewController: UIViewControllerType, context: Context)
+    @MainActor func makeCoordinator() -> Coordinator
+}
+
+public extension UIViewControllerRepresentable {
+    typealias Context = UIViewControllerRepresentableContext<Self>
+    var body: Never { fatalError("UIViewControllerRepresentable is a primitive view") }
+}
+
+public extension UIViewControllerRepresentable where Coordinator == Void {
+    @MainActor func makeCoordinator() -> Void { () }
+}
+
 // MARK: - Interactive View & Navigation Metadata Sink
 
 @MainActor
@@ -314,7 +344,7 @@ private func _flattenExistentialView<V: View>(_ v: V, context: _OpenPeachRenderC
     _flattenNodes(v, context: context)
 }
 
-extension ForEach: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable {
+extension ForEach: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable where Content: View {
     @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode] {
         var nodes: [_RenderedNode] = []
         for (idx, element) in data.enumerated() {
@@ -720,7 +750,7 @@ internal protocol _SectionExtractable {
     @MainActor func _extractListSection(context: _OpenPeachRenderContext) -> _SwiftUIListSectionData
 }
 
-extension Section: _SectionExtractable, _OpenPeachPrimitiveRenderable {
+extension Section: _SectionExtractable, _OpenPeachPrimitiveRenderable where Parent: View, Content: View, Footer: View {
     @MainActor func _extractListSection(context: _OpenPeachRenderContext) -> _SwiftUIListSectionData {
         let headerTitle = (header as? Text)?.content
         let footerTitle = (footer as? Text)?.content
@@ -1128,7 +1158,7 @@ extension _PaddingModifierView: _OpenPeachPrimitiveRenderable {
 extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let child = _renderAnyView(content, context: context.child("bgContent"))
-        let bg = _renderAnyView(background, context: context.child("bg", proposedSize: child.size))
+        let bg = _renderAnyView(_background, context: context.child("bg", proposedSize: child.size))
         let container = UIView(frame: CGRect(origin: .zero, size: child.size))
         container.backgroundColor = .clear
         let bgSize = CGSize(

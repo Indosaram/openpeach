@@ -5,7 +5,7 @@ import UIKit
 
 // MARK: - Path
 
-public struct Path: Shape, Equatable {
+public struct Path: Equatable {
     public typealias Body = Never
     private var _cgPath: CGMutablePath
 
@@ -136,6 +136,8 @@ public struct Path: Shape, Equatable {
     }
 }
 
+extension Path: Shape {}
+
 // MARK: - Shape Protocol
 
 public protocol Shape: View {
@@ -174,6 +176,45 @@ public extension Shape {
             strokeStyle: style
         )
     }
+
+    func scale(_ scale: CGFloat, anchor: UnitPoint = .center, _op: _OpenPeachInitTag = .init()) -> ScaledShape<Self> {
+        _ = _op
+        return ScaledShape(shape: self, scale: CGSize(width: scale, height: scale), anchor: anchor)
+    }
+
+    func scale(x: CGFloat = 1, y: CGFloat = 1, anchor: UnitPoint = .center, _op: _OpenPeachInitTag = .init()) -> ScaledShape<Self> {
+        _ = _op
+        return ScaledShape(shape: self, scale: CGSize(width: x, height: y), anchor: anchor)
+    }
+}
+
+public struct ScaledShape<Content: Shape>: Shape {
+    public typealias Body = Never
+    public var shape: Content
+    public var scale: CGSize
+    public var anchor: UnitPoint
+
+    public init(shape: Content, scale: CGSize, anchor: UnitPoint = .center) {
+        self.shape = shape
+        self.scale = scale
+        self.anchor = anchor
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        let scaledRect = CGRect(
+            x: rect.minX + rect.width * anchor.x * (1 - scale.width),
+            y: rect.minY + rect.height * anchor.y * (1 - scale.height),
+            width: rect.width * scale.width,
+            height: rect.height * scale.height
+        )
+        return shape.path(in: scaledRect)
+    }
+}
+
+extension ScaledShape: InsettableShape where Content: InsettableShape {
+    public func inset(by amount: CGFloat) -> ScaledShape<Content.InsetShape> {
+        ScaledShape<Content.InsetShape>(shape: shape.inset(by: amount), scale: scale, anchor: anchor)
+    }
 }
 
 public struct _StyledShapeView<S: Shape>: View {
@@ -186,57 +227,140 @@ public struct _StyledShapeView<S: Shape>: View {
     public var body: Never { fatalError() }
 }
 
+public enum RoundedCornerStyle: Equatable, Hashable, Sendable {
+    case circular
+    case continuous
+}
+
+public protocol InsettableShape: Shape {
+    associatedtype InsetShape: InsettableShape
+    func inset(by amount: CGFloat) -> Self.InsetShape
+}
+
+public extension InsettableShape {
+    func strokeBorder<S: ShapeStyle>(
+        _ content: S,
+        style: StrokeStyle,
+        antialiased: Bool = true
+    ) -> _StyledShapeView<Self> {
+        _ = antialiased
+        return stroke(content, style: style)
+    }
+
+    func strokeBorder<S: ShapeStyle>(
+        _ content: S,
+        lineWidth: CGFloat = 1,
+        antialiased: Bool = true
+    ) -> _StyledShapeView<Self> {
+        _ = antialiased
+        return stroke(content, lineWidth: lineWidth)
+    }
+
+    func strokeBorder(
+        style: StrokeStyle,
+        antialiased: Bool = true
+    ) -> _StyledShapeView<Self> {
+        strokeBorder(Color.primary, style: style, antialiased: antialiased)
+    }
+
+    func strokeBorder(
+        lineWidth: CGFloat = 1,
+        antialiased: Bool = true
+    ) -> _StyledShapeView<Self> {
+        strokeBorder(Color.primary, lineWidth: lineWidth, antialiased: antialiased)
+    }
+}
+
 // MARK: - Concrete Shapes
 
-public struct Rectangle: Shape, Equatable, Sendable {
+public struct Rectangle: InsettableShape, Equatable, Sendable {
     public typealias Body = Never
+    private var insetAmount: CGFloat = 0
     public init(_op: _OpenPeachInitTag = .init()) { _ = _op }
 
+    public func inset(by amount: CGFloat) -> Rectangle {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
     public func path(in rect: CGRect) -> Path {
-        Path(rect)
+        Path(rect.insetBy(dx: insetAmount, dy: insetAmount))
     }
 }
 
-public struct RoundedRectangle: Shape, Equatable, Sendable {
+public struct RoundedRectangle: InsettableShape, Equatable, Sendable {
     public typealias Body = Never
     public var cornerSize: CGSize
+    public var style: RoundedCornerStyle
+    private var insetAmount: CGFloat = 0
 
-    public init(cornerRadius: CGFloat, _op: _OpenPeachInitTag = .init()) {
+    public init(cornerRadius: CGFloat, style: RoundedCornerStyle = .circular, _op: _OpenPeachInitTag = .init()) {
         _ = _op
         self.cornerSize = CGSize(width: cornerRadius, height: cornerRadius)
+        self.style = style
     }
 
-    public init(cornerSize: CGSize, _op: _OpenPeachInitTag = .init()) {
+    public init(cornerSize: CGSize, style: RoundedCornerStyle = .continuous, _op: _OpenPeachInitTag = .init()) {
         _ = _op
         self.cornerSize = cornerSize
+        self.style = style
+    }
+
+    public func inset(by amount: CGFloat) -> RoundedRectangle {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
     }
 
     public func path(in rect: CGRect) -> Path {
-        let clampedW = min(cornerSize.width, rect.width / 2)
-        let clampedH = min(cornerSize.height, rect.height / 2)
-        return Path(roundedRect: rect, cornerSize: CGSize(width: clampedW, height: clampedH))
-    }
-}
-
-public struct Capsule: Shape, Equatable, Sendable {
-    public typealias Body = Never
-    public init(_op: _OpenPeachInitTag = .init()) { _ = _op }
-
-    public func path(in rect: CGRect) -> Path {
-        let r = min(rect.width, rect.height) / 2
-        return Path(roundedRect: rect, cornerRadius: r)
+        let insetRect = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        let clampedW = min(max(0, cornerSize.width - insetAmount), insetRect.width / 2)
+        let clampedH = min(max(0, cornerSize.height - insetAmount), insetRect.height / 2)
+        return Path(roundedRect: insetRect, cornerSize: CGSize(width: clampedW, height: clampedH))
     }
 }
 
-public struct Circle: Shape, Equatable, Sendable {
+public struct Capsule: InsettableShape, Equatable, Sendable {
     public typealias Body = Never
-    public init(_op: _OpenPeachInitTag = .init()) { _ = _op }
+    public var style: RoundedCornerStyle
+    private var insetAmount: CGFloat = 0
+
+    public init(style: RoundedCornerStyle = .circular, _op: _OpenPeachInitTag = .init()) {
+        _ = _op
+        self.style = style
+    }
+
+    public func inset(by amount: CGFloat) -> Capsule {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
 
     public func path(in rect: CGRect) -> Path {
-        let diameter = min(rect.width, rect.height)
+        let insetRect = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        let r = min(insetRect.width, insetRect.height) / 2
+        return Path(roundedRect: insetRect, cornerRadius: r)
+    }
+}
+
+public struct Circle: InsettableShape, Equatable, Sendable {
+    public typealias Body = Never
+    private var insetAmount: CGFloat = 0
+    public init(_op: _OpenPeachInitTag = .init()) { _ = _op }
+
+    public func inset(by amount: CGFloat) -> Circle {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        let insetRect = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        let diameter = min(insetRect.width, insetRect.height)
         let circleRect = CGRect(
-            x: rect.midX - diameter / 2,
-            y: rect.midY - diameter / 2,
+            x: insetRect.midX - diameter / 2,
+            y: insetRect.midY - diameter / 2,
             width: diameter,
             height: diameter
         )
@@ -244,12 +368,35 @@ public struct Circle: Shape, Equatable, Sendable {
     }
 }
 
-public struct Ellipse: Shape, Equatable, Sendable {
+public struct Ellipse: InsettableShape, Equatable, Sendable {
     public typealias Body = Never
+    private var insetAmount: CGFloat = 0
     public init(_op: _OpenPeachInitTag = .init()) { _ = _op }
 
+    public func inset(by amount: CGFloat) -> Ellipse {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
     public func path(in rect: CGRect) -> Path {
-        Path(ellipseIn: rect)
+        Path(ellipseIn: rect.insetBy(dx: insetAmount, dy: insetAmount))
+    }
+}
+
+public struct ContainerRelativeShape: InsettableShape, Equatable, Sendable {
+    public typealias Body = Never
+    private var insetAmount: CGFloat = 0
+    public init(_op: _OpenPeachInitTag = .init()) { _ = _op }
+
+    public func inset(by amount: CGFloat) -> ContainerRelativeShape {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        Path(roundedRect: rect.insetBy(dx: insetAmount, dy: insetAmount), cornerRadius: 8)
     }
 }
 

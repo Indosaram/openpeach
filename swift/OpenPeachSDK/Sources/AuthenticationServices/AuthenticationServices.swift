@@ -336,11 +336,55 @@ public extension EnvironmentValues {
         get { self[WebAuthenticationSessionKey.self] }
         set { self[WebAuthenticationSessionKey.self] = newValue }
     }
+
+    var authorizationController: AuthorizationController {
+        get { self[AuthorizationControllerKey.self] }
+        set { self[AuthorizationControllerKey.self] = newValue }
+    }
+}
+
+public struct AuthorizationController: Sendable {
+    public struct PreferImmediatelyAvailableCredentialsOptions: OptionSet, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+        public static let preferImmediatelyAvailableCredentials = Self(rawValue: 1 << 0)
+    }
+
+    public init() {}
+
+    public func performRequest(_ request: ASAuthorizationRequest) async throws -> ASAuthorization {
+        try await performRequests([request])
+    }
+
+    public func performRequests(
+        _ requests: [ASAuthorizationRequest],
+        options: PreferImmediatelyAvailableCredentialsOptions = []
+    ) async throws -> ASAuthorization {
+        _ = options
+        guard let first = requests.first else {
+            throw ASAuthorizationError.notHandled
+        }
+        if let appleReq = first as? ASAuthorizationAppleIDRequest {
+            let credential = ASAuthorizationAppleIDCredential(
+                user: appleReq.user ?? "openpeach-apple-user",
+                email: "user@example.com",
+                fullName: PersonNameComponents(givenName: "OpenPeach", familyName: "User"),
+                state: appleReq.state,
+                authorizedScopes: appleReq.requestedScopes ?? []
+            )
+            return ASAuthorization(provider: appleReq.provider, credential: credential)
+        }
+        throw ASAuthorizationError.notHandled
+    }
+}
+
+private struct AuthorizationControllerKey: EnvironmentKey {
+    static let defaultValue = AuthorizationController()
 }
 
 // MARK: - SignInWithAppleButton
 
-public struct SignInWithAppleButton: View {
+public struct SignInWithAppleButton {
     public enum Label: String, Equatable, Hashable, Sendable {
         case signIn = "Sign in with Apple"
         case `continue` = "Continue with Apple"
@@ -380,8 +424,10 @@ public struct SignInWithAppleButton: View {
         )
         onCompletion(.success(ASAuthorization(provider: provider, credential: credential)))
     }
+}
 
-    public var body: some View {
+extension SignInWithAppleButton: View {
+    @MainActor public var body: some View {
         Button(label.rawValue) {
             triggerSignIn()
         }

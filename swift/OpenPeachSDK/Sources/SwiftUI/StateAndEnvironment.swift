@@ -153,8 +153,9 @@ public typealias State<Value> = _OpenPeachState<Value>
 
 // MARK: - @Binding
 
+@dynamicMemberLookup
 @propertyWrapper
-public struct Binding<Value> {
+public struct _OpenPeachBinding<Value> {
     private let getter: () -> Value
     private let setter: (Value) -> Void
 
@@ -164,8 +165,8 @@ public struct Binding<Value> {
         self.setter = set
     }
 
-    public static func constant(_ value: Value) -> Binding<Value> {
-        Binding(get: { value }, set: { _ in })
+    public static func constant(_ value: Value) -> _OpenPeachBinding<Value> {
+        _OpenPeachBinding(get: { value }, set: { _ in })
     }
 
     public var wrappedValue: Value {
@@ -173,8 +174,19 @@ public struct Binding<Value> {
         nonmutating set { setter(newValue) }
     }
 
-    public var projectedValue: Binding<Value> { self }
+    public var projectedValue: _OpenPeachBinding<Value> { self }
+
+    public subscript<Subject>(
+        dynamicMember keyPath: WritableKeyPath<Value, Subject>
+    ) -> _OpenPeachBinding<Subject> {
+        _OpenPeachBinding<Subject>(
+            get: { self.wrappedValue[keyPath: keyPath] },
+            set: { self.wrappedValue[keyPath: keyPath] = $0 }
+        )
+    }
 }
+
+public typealias Binding<Value> = _OpenPeachBinding<Value>
 
 // MARK: - @ObservedObject
 
@@ -233,10 +245,12 @@ internal final class _StateObjectStorageRef<ObjectType: ObservableObject>: @unch
     }
 }
 
+@MainActor @preconcurrency
 @propertyWrapper
 public struct StateObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
     private let _ref: _StateObjectStorageRef<ObjectType>
 
+    @MainActor @preconcurrency
     public init(wrappedValue thunk: @autoclosure @escaping () -> ObjectType) {
         self._ref = _StateObjectStorageRef(factory: thunk)
     }
@@ -385,6 +399,501 @@ public struct _OpenPeachEnvironmentValues {
     public var verticalSizeClass: UserInterfaceSizeClass? {
         get { self[VerticalSizeClassKey.self] }
         set { self[VerticalSizeClassKey.self] = newValue }
+    }
+
+    public var isLuminanceReduced: Bool {
+        get { self[IsLuminanceReducedKey.self] }
+        set { self[IsLuminanceReducedKey.self] = newValue }
+    }
+
+    public var dynamicTypeSize: DynamicTypeSize {
+        get { self[DynamicTypeSizeKey.self] }
+        set { self[DynamicTypeSizeKey.self] = newValue }
+    }
+
+    public var layoutDirection: LayoutDirection {
+        get { self[LayoutDirectionKey.self] }
+        set { self[LayoutDirectionKey.self] = newValue }
+    }
+
+    public var openURL: OpenURLAction {
+        get { self[OpenURLKey.self] }
+        set { self[OpenURLKey.self] = newValue }
+    }
+
+    public var requestReview: RequestReviewAction {
+        get { self[RequestReviewKey.self] }
+        set { self[RequestReviewKey.self] = newValue }
+    }
+}
+
+public enum DynamicTypeSize: Int, CaseIterable, Comparable, Equatable, Hashable, Sendable {
+    case xSmall = 0
+    case small = 1
+    case medium = 2
+    case large = 3
+    case xLarge = 4
+    case xxLarge = 5
+    case xxxLarge = 6
+    case accessibility1 = 7
+    case accessibility2 = 8
+    case accessibility3 = 9
+    case accessibility4 = 10
+    case accessibility5 = 11
+
+    public var isAccessibilitySize: Bool {
+        rawValue >= DynamicTypeSize.accessibility1.rawValue
+    }
+
+    public static func < (lhs: DynamicTypeSize, rhs: DynamicTypeSize) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+public enum LayoutDirection: Equatable, Hashable, CaseIterable, Sendable {
+    case leftToRight
+    case rightToLeft
+}
+
+public struct OpenURLAction: @unchecked Sendable {
+    private let handler: (URL) -> Void
+
+    public init(handler: @escaping (URL) -> Void = { _ in }) {
+        self.handler = handler
+    }
+
+    public func callAsFunction(_ url: URL) {
+        handler(url)
+    }
+
+    public func callAsFunction(_ url: URL, completion: @escaping (_ accepted: Bool) -> Void) {
+        handler(url)
+        completion(true)
+    }
+}
+
+public struct RequestReviewAction: @unchecked Sendable {
+    private let handler: () -> Void
+
+    public init(handler: @escaping () -> Void = {}) {
+        self.handler = handler
+    }
+
+    public func callAsFunction() {
+        handler()
+    }
+}
+
+private struct IsLuminanceReducedKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct DynamicTypeSizeKey: EnvironmentKey {
+    static let defaultValue: DynamicTypeSize = .large
+}
+
+private struct LayoutDirectionKey: EnvironmentKey {
+    static let defaultValue: LayoutDirection = .leftToRight
+}
+
+private struct OpenURLKey: EnvironmentKey {
+    static let defaultValue: OpenURLAction = OpenURLAction()
+}
+
+private struct RequestReviewKey: EnvironmentKey {
+    static let defaultValue: RequestReviewAction = RequestReviewAction()
+}
+
+// MARK: - @AppStorage, @SceneStorage, @EnvironmentObject, @FocusState, @ScaledMetric
+
+@propertyWrapper
+public struct AppStorage<Value>: _OpenPeachDynamicProperty {
+    private let key: String
+    private let store: UserDefaults?
+    private let _ref: _StateStorageRef<Value>
+    private let _persist: (Value) -> Void
+
+    private init(key: String, defaultValue: Value, store: UserDefaults?, read: () -> Value?, write: @escaping (Value) -> Void) {
+        self.key = key
+        self.store = store
+        self._ref = _StateStorageRef(initialValue: read() ?? defaultValue)
+        self._persist = write
+    }
+
+    public var wrappedValue: Value {
+        get { _ref.box.value }
+        nonmutating set {
+            _ref.box.value = newValue
+            _persist(newValue)
+            if let invalidate = _ref.box.onInvalidate {
+                MainActor.assumeIsolated { invalidate() }
+            }
+        }
+    }
+
+    public var projectedValue: Binding<Value> {
+        let ref = _ref
+        let persist = _persist
+        return Binding(
+            get: { ref.box.value },
+            set: { newValue in
+                ref.box.value = newValue
+                persist(newValue)
+                if let invalidate = ref.box.onInvalidate {
+                    MainActor.assumeIsolated { invalidate() }
+                }
+            }
+        )
+    }
+
+    @MainActor
+    internal func _bind(
+        store: _OpenPeachStateStore,
+        key: String,
+        environment: EnvironmentValues,
+        onInvalidate: @escaping @MainActor () -> Void
+    ) {
+        _ = environment
+        _ref.box = store.stateBox(forKey: "AppStorage:\(self.key):\(key)", initialValue: _ref.box.value, onInvalidate: onInvalidate)
+    }
+}
+
+public extension AppStorage where Value == Bool {
+    init(wrappedValue: Bool, _ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: wrappedValue,
+            store: store,
+            read: { ud.object(forKey: key) as? Bool },
+            write: { ud.set($0, forKey: key) }
+        )
+    }
+}
+
+public extension AppStorage where Value == Int {
+    init(wrappedValue: Int, _ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: wrappedValue,
+            store: store,
+            read: { ud.object(forKey: key) as? Int },
+            write: { ud.set($0, forKey: key) }
+        )
+    }
+}
+
+public extension AppStorage where Value == Double {
+    init(wrappedValue: Double, _ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: wrappedValue,
+            store: store,
+            read: { ud.object(forKey: key) as? Double },
+            write: { ud.set($0, forKey: key) }
+        )
+    }
+}
+
+public extension AppStorage where Value == String {
+    init(wrappedValue: String, _ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: wrappedValue,
+            store: store,
+            read: { ud.string(forKey: key) },
+            write: { ud.set($0, forKey: key) }
+        )
+    }
+}
+
+public extension AppStorage where Value == Data {
+    init(wrappedValue: Data, _ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: wrappedValue,
+            store: store,
+            read: { ud.data(forKey: key) },
+            write: { ud.set($0, forKey: key) }
+        )
+    }
+}
+
+public extension AppStorage where Value == URL {
+    init(wrappedValue: URL, _ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: wrappedValue,
+            store: store,
+            read: { ud.string(forKey: key).flatMap(URL.init(string:)) },
+            write: { ud.set($0.absoluteString, forKey: key) }
+        )
+    }
+}
+
+public extension AppStorage where Value: RawRepresentable, Value.RawValue == String {
+    init(wrappedValue: Value, _ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: wrappedValue,
+            store: store,
+            read: { ud.string(forKey: key).flatMap(Value.init(rawValue:)) },
+            write: { ud.set($0.rawValue, forKey: key) }
+        )
+    }
+}
+
+public extension AppStorage where Value: RawRepresentable, Value.RawValue == Int {
+    init(wrappedValue: Value, _ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: wrappedValue,
+            store: store,
+            read: { (ud.object(forKey: key) as? Int).flatMap(Value.init(rawValue:)) },
+            write: { ud.set($0.rawValue, forKey: key) }
+        )
+    }
+}
+
+public extension AppStorage where Value == Bool? {
+    init(_ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: nil,
+            store: store,
+            read: { ud.object(forKey: key) as? Bool },
+            write: { if let v = $0 { ud.set(v, forKey: key) } else { ud.removeObject(forKey: key) } }
+        )
+    }
+}
+
+public extension AppStorage where Value == Int? {
+    init(_ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: nil,
+            store: store,
+            read: { ud.object(forKey: key) as? Int },
+            write: { if let v = $0 { ud.set(v, forKey: key) } else { ud.removeObject(forKey: key) } }
+        )
+    }
+}
+
+public extension AppStorage where Value == Double? {
+    init(_ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: nil,
+            store: store,
+            read: { ud.object(forKey: key) as? Double },
+            write: { if let v = $0 { ud.set(v, forKey: key) } else { ud.removeObject(forKey: key) } }
+        )
+    }
+}
+
+public extension AppStorage where Value == String? {
+    init(_ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: nil,
+            store: store,
+            read: { ud.string(forKey: key) },
+            write: { if let v = $0 { ud.set(v, forKey: key) } else { ud.removeObject(forKey: key) } }
+        )
+    }
+}
+
+public extension AppStorage where Value == Data? {
+    init(_ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: nil,
+            store: store,
+            read: { ud.data(forKey: key) },
+            write: { if let v = $0 { ud.set(v, forKey: key) } else { ud.removeObject(forKey: key) } }
+        )
+    }
+}
+
+public extension AppStorage where Value == URL? {
+    init(_ key: String, store: UserDefaults? = nil) {
+        let ud = store ?? .standard
+        self.init(
+            key: key,
+            defaultValue: nil,
+            store: store,
+            read: { ud.string(forKey: key).flatMap(URL.init(string:)) },
+            write: { if let v = $0 { ud.set(v.absoluteString, forKey: key) } else { ud.removeObject(forKey: key) } }
+        )
+    }
+}
+
+@propertyWrapper
+public struct SceneStorage<Value>: _OpenPeachDynamicProperty {
+    private let key: String
+    private let _ref: _StateStorageRef<Value>
+
+    public init(wrappedValue: Value, _ key: String) {
+        self.key = key
+        self._ref = _StateStorageRef(initialValue: wrappedValue)
+    }
+
+    public var wrappedValue: Value {
+        get { _ref.box.value }
+        nonmutating set {
+            _ref.box.value = newValue
+            if let invalidate = _ref.box.onInvalidate {
+                MainActor.assumeIsolated { invalidate() }
+            }
+        }
+    }
+
+    public var projectedValue: Binding<Value> {
+        let ref = _ref
+        return Binding(
+            get: { ref.box.value },
+            set: { newValue in
+                ref.box.value = newValue
+                if let invalidate = ref.box.onInvalidate {
+                    MainActor.assumeIsolated { invalidate() }
+                }
+            }
+        )
+    }
+
+    @MainActor
+    internal func _bind(
+        store: _OpenPeachStateStore,
+        key: String,
+        environment: EnvironmentValues,
+        onInvalidate: @escaping @MainActor () -> Void
+    ) {
+        _ = environment
+        _ref.box = store.stateBox(forKey: "SceneStorage:\(self.key):\(key)", initialValue: _ref.box.value, onInvalidate: onInvalidate)
+    }
+}
+
+@propertyWrapper
+public struct EnvironmentObject<ObjectType: ObservableObject> {
+    @dynamicMemberLookup
+    public struct Wrapper {
+        private let object: ObjectType
+        init(_ object: ObjectType) { self.object = object }
+
+        public subscript<Subject>(
+            dynamicMember keyPath: ReferenceWritableKeyPath<ObjectType, Subject>
+        ) -> Binding<Subject> {
+            Binding(
+                get: { object[keyPath: keyPath] },
+                set: { object[keyPath: keyPath] = $0 }
+            )
+        }
+    }
+
+    private var _storage: ObjectType?
+
+    public init() {
+        self._storage = nil
+    }
+
+    public init(wrappedValue: ObjectType) {
+        self._storage = wrappedValue
+    }
+
+    public var wrappedValue: ObjectType {
+        guard let obj = _storage else {
+            fatalError("No ObservableObject of type \(ObjectType.self) found in EnvironmentObject.")
+        }
+        return obj
+    }
+
+    public var projectedValue: Wrapper {
+        Wrapper(wrappedValue)
+    }
+}
+
+@propertyWrapper
+public struct FocusState<Value: Hashable>: _OpenPeachDynamicProperty {
+    public struct Binding {
+        fileprivate let ref: _StateStorageRef<Value>
+        public var wrappedValue: Value {
+            get { ref.box.value }
+            nonmutating set { ref.box.value = newValue }
+        }
+    }
+
+    private let _ref: _StateStorageRef<Value>
+
+    public init() where Value == Bool {
+        self._ref = _StateStorageRef(initialValue: false)
+    }
+
+    public init<T: Hashable>() where Value == T? {
+        self._ref = _StateStorageRef(initialValue: nil)
+    }
+
+    public var wrappedValue: Value {
+        get { _ref.box.value }
+        nonmutating set {
+            _ref.box.value = newValue
+            if let invalidate = _ref.box.onInvalidate {
+                MainActor.assumeIsolated { invalidate() }
+            }
+        }
+    }
+
+    public var projectedValue: Binding {
+        Binding(ref: _ref)
+    }
+
+    @MainActor
+    internal func _bind(
+        store: _OpenPeachStateStore,
+        key: String,
+        environment: EnvironmentValues,
+        onInvalidate: @escaping @MainActor () -> Void
+    ) {
+        _ = environment
+        _ref.box = store.stateBox(forKey: "FocusState:\(key)", initialValue: _ref.box.value, onInvalidate: onInvalidate)
+    }
+}
+
+@propertyWrapper
+public struct ScaledMetric<Value: BinaryFloatingPoint>: Sendable where Value: Sendable {
+    public let wrappedValue: Value
+
+    public init(wrappedValue: Value, relativeTo textStyle: Font.TextStyle = .body) {
+        _ = textStyle
+        self.wrappedValue = wrappedValue
+    }
+}
+
+public extension View {
+    func environmentObject<T: ObservableObject>(_ object: T) -> Self {
+        _ = object
+        return self
+    }
+
+    func focused(_ condition: FocusState<Bool>.Binding) -> Self {
+        _ = condition
+        return self
+    }
+
+    func focused<Value: Hashable>(_ binding: FocusState<Value>.Binding, equals value: Value) -> Self {
+        _ = (binding, value)
+        return self
     }
 }
 

@@ -25,6 +25,46 @@ public struct Text: View {
         self.content = content
     }
 
+    public init(
+        _ key: LocalizedStringKey,
+        tableName: String? = nil,
+        bundle: Bundle? = nil,
+        comment: StaticString? = nil
+    ) {
+        _ = (tableName, bundle, comment)
+        self.content = key.key
+    }
+
+    public init(_ attributedString: AttributedString) {
+        self.content = String(attributedString.characters)
+    }
+
+    public init(
+        timerInterval: ClosedRange<Date>,
+        pauseTime: Date? = nil,
+        countsDown: Bool = true,
+        showsHours: Bool = true
+    ) {
+        _ = (pauseTime, countsDown, showsHours)
+        let seconds = max(0, Int(timerInterval.upperBound.timeIntervalSince(timerInterval.lowerBound)))
+        let mins = seconds / 60
+        let secs = seconds % 60
+        self.content = String(format: "%d:%02d", mins, secs)
+    }
+
+    public init(_ date: Date, style: Text.DateStyle) {
+        _ = style
+        self.content = "\(date)"
+    }
+
+    public enum DateStyle: Equatable, Hashable, Sendable {
+        case time
+        case date
+        case relative
+        case offset
+        case timer
+    }
+
     public var body: Never { fatalError("Text is a primitive view") }
 
     public func font(_ font: Font?) -> Text {
@@ -49,6 +89,20 @@ public struct Text: View {
         var copy = self
         copy.isItalic = true
         return copy
+    }
+
+    public func monospacedDigit() -> Text {
+        self
+    }
+
+    public func kerning(_ kerning: CGFloat) -> Text {
+        _ = kerning
+        return self
+    }
+
+    public func tracking(_ tracking: CGFloat) -> Text {
+        _ = tracking
+        return self
     }
 }
 
@@ -75,6 +129,12 @@ public struct Image: View {
         case stretch
     }
 
+    public enum Scale: Equatable, Hashable, Sendable {
+        case small
+        case medium
+        case large
+    }
+
     public enum Orientation: UInt8, CaseIterable, Equatable, Hashable, Sendable {
         case up
         case upMirrored
@@ -94,6 +154,10 @@ public struct Image: View {
 
     public init(_ name: String) {
         self.source = .named(name)
+    }
+
+    public init(_ resource: ImageResource) {
+        self.source = .named(resource.name)
     }
 
     public init(_ name: String, bundle: Bundle?) {
@@ -160,6 +224,11 @@ public struct Image: View {
         var copy = self
         copy.isAntialiased = isAntialiased
         return copy
+    }
+
+    public func symbolRenderingMode(_ mode: SymbolRenderingMode?) -> Image {
+        _ = mode
+        return self
     }
 }
 
@@ -313,8 +382,7 @@ public struct ScrollView<Content: View>: View {
     public var body: Never { fatalError("ScrollView is a primitive view") }
 }
 
-public struct Section<Parent: View, Content: View, Footer: View>: View {
-    public typealias Body = Never
+public struct Section<Parent, Content, Footer> {
     public let header: Parent
     public let content: Content
     public let footer: Footer
@@ -323,7 +391,7 @@ public struct Section<Parent: View, Content: View, Footer: View>: View {
         @ViewBuilder content: () -> Content,
         @ViewBuilder header: () -> Parent,
         @ViewBuilder footer: () -> Footer
-    ) {
+    ) where Parent: View, Content: View, Footer: View {
         self.header = header()
         self.content = content()
         self.footer = footer()
@@ -333,16 +401,25 @@ public struct Section<Parent: View, Content: View, Footer: View>: View {
         header: Parent,
         footer: Footer,
         @ViewBuilder content: () -> Content
-    ) {
+    ) where Parent: View, Content: View, Footer: View {
         self.header = header
         self.content = content()
         self.footer = footer
     }
 
+    internal init(_header: Parent, _content: Content, _footer: Footer) {
+        self.header = _header
+        self.content = _content
+        self.footer = _footer
+    }
+}
+
+extension Section: View where Parent: View, Content: View, Footer: View {
+    public typealias Body = Never
     public var body: Never { fatalError("Section is a primitive view") }
 }
 
-extension Section where Parent == EmptyView, Footer == EmptyView {
+extension Section where Parent == EmptyView, Content: View, Footer == EmptyView {
     public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content) {
         _ = _op
         self.header = EmptyView()
@@ -351,7 +428,7 @@ extension Section where Parent == EmptyView, Footer == EmptyView {
     }
 }
 
-extension Section where Parent == Text, Footer == EmptyView {
+extension Section where Parent == Text, Content: View, Footer == EmptyView {
     public init(_ header: String, _op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content) {
         _ = _op
         self.header = Text(header)
@@ -360,7 +437,7 @@ extension Section where Parent == Text, Footer == EmptyView {
     }
 }
 
-extension Section where Footer == EmptyView {
+extension Section where Parent: View, Content: View, Footer == EmptyView {
     public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content, @ViewBuilder header: () -> Parent) {
         _ = _op
         self.header = header()
@@ -382,6 +459,22 @@ public struct List<Content: View>: View {
 }
 
 extension List {
+    public init<SelectionValue: Hashable>(
+        selection: Binding<SelectionValue?>?,
+        @ViewBuilder content: () -> Content
+    ) {
+        _ = selection
+        self.content = content()
+    }
+
+    public init<SelectionValue: Hashable>(
+        selection: Binding<Set<SelectionValue>>?,
+        @ViewBuilder content: () -> Content
+    ) {
+        _ = selection
+        self.content = content()
+    }
+
     public init<Data: RandomAccessCollection, ID: Hashable, RowContent: View>(
         _ data: Data,
         id: KeyPath<Data.Element, ID>,
@@ -390,10 +483,29 @@ extension List {
         self.content = ForEach(data, id: id, content: rowContent)
     }
 
+    public init<Data: RandomAccessCollection, ID: Hashable, SelectionValue: Hashable, RowContent: View>(
+        _ data: Data,
+        id: KeyPath<Data.Element, ID>,
+        selection: Binding<SelectionValue?>?,
+        @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
+    ) where Content == ForEach<Data, ID, RowContent> {
+        _ = selection
+        self.content = ForEach(data, id: id, content: rowContent)
+    }
+
     public init<Data: RandomAccessCollection, RowContent: View>(
         _ data: Data,
         @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
     ) where Data.Element: Identifiable, Content == ForEach<Data, Data.Element.ID, RowContent> {
+        self.content = ForEach(data, content: rowContent)
+    }
+
+    public init<Data: RandomAccessCollection, SelectionValue: Hashable, RowContent: View>(
+        _ data: Data,
+        selection: Binding<SelectionValue?>?,
+        @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
+    ) where Data.Element: Identifiable, Content == ForEach<Data, Data.Element.ID, RowContent> {
+        _ = selection
         self.content = ForEach(data, content: rowContent)
     }
 }
@@ -481,23 +593,58 @@ extension NavigationLink where Label == Text {
     }
 }
 
+extension NavigationLink where Destination == Never {
+    public init<P: Hashable>(value: P?, @ViewBuilder label: () -> Label) {
+        _ = value
+        self.destination = { fatalError("Value-based NavigationLink has no inline destination") }
+        self.label = label()
+    }
+}
+
+extension NavigationLink where Label == Text, Destination == Never {
+    public init<P: Hashable>(_ title: String, value: P?) {
+        _ = value
+        self.destination = { fatalError("Value-based NavigationLink has no inline destination") }
+        self.label = Text(title)
+    }
+
+    public init<P: Hashable>(_ titleKey: LocalizedStringKey, value: P?) {
+        _ = value
+        self.destination = { fatalError("Value-based NavigationLink has no inline destination") }
+        self.label = Text(titleKey)
+    }
+}
+
 public enum ToolbarItemPlacement: Equatable, Hashable, Sendable {
     case automatic
     case navigationBarLeading
     case navigationBarTrailing
     case topBarLeading
     case topBarTrailing
+    case bottomBar
+    case status
     case primaryAction
+    case secondaryAction
     case cancellationAction
     case confirmationAction
+    case destructiveAction
     case principal
+    case navigation
+    case keyboard
 }
 
-public struct ToolbarItem {
+@MainActor @preconcurrency
+public protocol ToolbarContent {
+    var _toolbarItems: [ToolbarItem] { get }
+}
+
+public struct ToolbarItem: ToolbarContent {
     public let placement: ToolbarItemPlacement
     internal let titleText: String?
     internal let action: (() -> Void)?
     internal let contentView: AnyView
+
+    public var _toolbarItems: [ToolbarItem] { [self] }
 
     public init<Content: View>(
         placement: ToolbarItemPlacement = .automatic,
@@ -519,26 +666,86 @@ public struct ToolbarItem {
     }
 }
 
+public struct ToolbarItemGroup<Content: View>: ToolbarContent {
+    public let placement: ToolbarItemPlacement
+    public let content: Content
+
+    public init(placement: ToolbarItemPlacement = .automatic, @ViewBuilder content: () -> Content) {
+        self.placement = placement
+        self.content = content()
+    }
+
+    public var _toolbarItems: [ToolbarItem] {
+        [ToolbarItem(placement: placement) { content }]
+    }
+}
+
+public struct ToolbarTitleMenu<Content: View>: ToolbarContent {
+    public let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var _toolbarItems: [ToolbarItem] {
+        [ToolbarItem(placement: .principal) { content }]
+    }
+}
+
+@MainActor
 internal protocol _ToolbarButtonExtractable {
     var _toolbarTitle: String? { get }
     var _toolbarAction: (() -> Void)? { get }
 }
 
+@MainActor @preconcurrency
 @resultBuilder
 public struct ToolbarContentBuilder {
+    public static func buildBlock() -> [ToolbarItem] { [] }
+    public static func buildBlock(_ items: ToolbarContent...) -> [ToolbarItem] {
+        items.flatMap { $0._toolbarItems }
+    }
     public static func buildBlock(_ items: ToolbarItem...) -> [ToolbarItem] {
         items
+    }
+    public static func buildOptional(_ items: [ToolbarItem]?) -> [ToolbarItem] {
+        items ?? []
+    }
+    public static func buildEither(first items: [ToolbarItem]) -> [ToolbarItem] { items }
+    public static func buildEither(second items: [ToolbarItem]) -> [ToolbarItem] { items }
+    public static func buildExpression(_ item: ToolbarItem) -> [ToolbarItem] { [item] }
+    public static func buildExpression<C: ToolbarContent>(_ item: C) -> [ToolbarItem] { item._toolbarItems }
+    public static func buildExpression<V: View>(_ view: V) -> [ToolbarItem] {
+        [ToolbarItem(placement: .automatic) { view }]
+    }
+    public static func buildBlock(_ items: [ToolbarItem]...) -> [ToolbarItem] {
+        items.flatMap { $0 }
     }
 }
 
 // MARK: - Controls: Button, Toggle, TextField, Label, ProgressView, Slider
 
+public struct ButtonRole: Equatable, Hashable, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static let destructive = ButtonRole(rawValue: "destructive")
+    public static let cancel = ButtonRole(rawValue: "cancel")
+}
+
 public struct Button<Label: View>: View, _ToolbarButtonExtractable {
     public typealias Body = Never
+    public let role: ButtonRole?
     public let action: () -> Void
     public let label: Label
 
     public init(action: @escaping () -> Void, @ViewBuilder label: () -> Label) {
+        self.role = nil
+        self.action = action
+        self.label = label()
+    }
+
+    public init(role: ButtonRole?, action: @escaping () -> Void, @ViewBuilder label: () -> Label) {
+        self.role = role
         self.action = action
         self.label = label()
     }
@@ -556,8 +763,29 @@ public struct Button<Label: View>: View, _ToolbarButtonExtractable {
 
 extension Button where Label == Text {
     public init(_ title: String, action: @escaping () -> Void) {
+        self.role = nil
         self.action = action
         self.label = Text(title)
+    }
+
+    public init(_ title: String, role: ButtonRole?, action: @escaping () -> Void) {
+        self.role = role
+        self.action = action
+        self.label = Text(title)
+    }
+
+    @_disfavoredOverload
+    public init(_ titleKey: LocalizedStringKey, action: @escaping () -> Void) {
+        self.role = nil
+        self.action = action
+        self.label = Text(titleKey.key)
+    }
+
+    @_disfavoredOverload
+    public init(_ titleKey: LocalizedStringKey, role: ButtonRole?, action: @escaping () -> Void) {
+        self.role = role
+        self.action = action
+        self.label = Text(titleKey.key)
     }
 }
 
@@ -586,8 +814,19 @@ public struct TextField: View {
     public let placeholder: String
     public let text: Binding<String>
 
-    public init(_ title: String, text: Binding<String>) {
-        self.placeholder = title
+    public init(_ title: String, text: Binding<String>, prompt: Text? = nil) {
+        self.placeholder = prompt?.content ?? title
+        self.text = text
+    }
+
+    public init(_ titleKey: LocalizedStringKey, text: Binding<String>, prompt: Text? = nil) {
+        self.placeholder = prompt?.content ?? titleKey.key
+        self.text = text
+    }
+
+    public init(text: Binding<String>, prompt: Text? = nil, @ViewBuilder label: () -> some View) {
+        _ = label()
+        self.placeholder = prompt?.content ?? ""
         self.text = text
     }
 
@@ -599,8 +838,13 @@ public struct SecureField: View {
     public let placeholder: String
     public let text: Binding<String>
 
-    public init(_ title: String, text: Binding<String>) {
-        self.placeholder = title
+    public init(_ title: String, text: Binding<String>, prompt: Text? = nil) {
+        self.placeholder = prompt?.content ?? title
+        self.text = text
+    }
+
+    public init(_ titleKey: LocalizedStringKey, text: Binding<String>, prompt: Text? = nil) {
+        self.placeholder = prompt?.content ?? titleKey.key
         self.text = text
     }
 
@@ -628,6 +872,21 @@ extension Label where Title == Text, Icon == Image {
     public init(_ title: String, systemImage: String) {
         self.title = Text(title)
         self.icon = Image(systemName: systemImage)
+    }
+
+    public init(_ titleKey: LocalizedStringKey, systemImage: String) {
+        self.title = Text(titleKey)
+        self.icon = Image(systemName: systemImage)
+    }
+
+    public init(_ title: String, image: String) {
+        self.title = Text(title)
+        self.icon = Image(image)
+    }
+
+    public init(_ titleKey: LocalizedStringKey, image: String) {
+        self.title = Text(titleKey)
+        self.icon = Image(image)
     }
 }
 

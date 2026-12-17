@@ -7,7 +7,58 @@ import UIKit
 
 public protocol ShapeStyle {}
 
-public struct Color: View, ShapeStyle, Equatable, Hashable, Sendable {
+public struct ShadowStyle: Equatable, Hashable, Sendable {
+    public enum Kind: Equatable, Hashable, Sendable {
+        case drop
+        case inner
+    }
+    public let kind: Kind
+    public let color: Color
+    public let radius: CGFloat
+    public let x: CGFloat
+    public let y: CGFloat
+
+    public static func drop(
+        color: Color = Color(.sRGBLinear, white: 0, opacity: 0.33),
+        radius: CGFloat,
+        x: CGFloat = 0,
+        y: CGFloat = 0
+    ) -> ShadowStyle {
+        ShadowStyle(kind: .drop, color: color, radius: radius, x: x, y: y)
+    }
+
+    public static func inner(
+        color: Color = Color(.sRGBLinear, white: 0, opacity: 0.55),
+        radius: CGFloat,
+        x: CGFloat = 0,
+        y: CGFloat = 0
+    ) -> ShadowStyle {
+        ShadowStyle(kind: .inner, color: color, radius: radius, x: x, y: y)
+    }
+}
+
+public extension ShapeStyle {
+    func shadow(_ style: ShadowStyle) -> AnyShapeStyle {
+        _ = style
+        return AnyShapeStyle(self)
+    }
+}
+
+public extension ShapeStyle where Self == AnyShapeStyle {
+    static func shadow(_ style: ShadowStyle) -> AnyShapeStyle {
+        _ = style
+        return AnyShapeStyle(Color.clear)
+    }
+}
+
+public struct AnyGradient: ShapeStyle, Equatable, Hashable, Sendable {
+    public let color: Color
+    public init(_ color: Color) {
+        self.color = color
+    }
+}
+
+public struct Color: ShapeStyle, Equatable, Hashable, Sendable {
     public typealias Body = Never
 
     public enum RGBColorSpace: Equatable, Hashable, Sendable {
@@ -22,8 +73,21 @@ public struct Color: View, ShapeStyle, Equatable, Hashable, Sendable {
         self.uiColor = uiColor
     }
 
+    public init(uiColor: UIColor) {
+        self.uiColor = uiColor
+    }
+
+    public var gradient: AnyGradient {
+        AnyGradient(self)
+    }
+
     public init(_ name: String, bundle: Bundle? = nil) {
         _ = (name, bundle)
+        self.uiColor = .label
+    }
+
+    public init(_ resource: ColorResource) {
+        _ = resource
         self.uiColor = .label
     }
 
@@ -177,6 +241,20 @@ internal func _resolveShapeStyleColor(_ style: any ShapeStyle, fallback: UIColor
 // MARK: - Font
 
 public struct Font: Equatable, Hashable, Sendable {
+    public enum TextStyle: CaseIterable, Equatable, Hashable, Sendable {
+        case largeTitle
+        case title
+        case title2
+        case title3
+        case headline
+        case subheadline
+        case body
+        case callout
+        case footnote
+        case caption
+        case caption2
+    }
+
     public enum Weight: Equatable, Hashable, Sendable {
         case ultraLight, thin, light, regular, medium, semibold, bold, heavy, black
 
@@ -326,6 +404,70 @@ public struct Edge: Equatable, Hashable, Sendable {
     }
 }
 
+public enum HorizontalEdge: Int8, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case leading
+    case trailing
+
+    public struct Set: OptionSet, Equatable, Hashable, Sendable {
+        public let rawValue: Int8
+        public init(rawValue: Int8) { self.rawValue = rawValue }
+
+        public static let leading = Set(rawValue: 1 << 0)
+        public static let trailing = Set(rawValue: 1 << 1)
+        public static let all: Set = [.leading, .trailing]
+    }
+}
+
+public enum VerticalEdge: Int8, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case top
+    case bottom
+
+    public struct Set: OptionSet, Equatable, Hashable, Sendable {
+        public let rawValue: Int8
+        public init(rawValue: Int8) { self.rawValue = rawValue }
+
+        public static let top = Set(rawValue: 1 << 0)
+        public static let bottom = Set(rawValue: 1 << 1)
+        public static let all: Set = [.top, .bottom]
+    }
+}
+
+@dynamicMemberLookup
+public struct ImageResource: Equatable, Hashable, Sendable {
+    public let name: String
+
+    public init(name: String, bundle: Bundle = .main) {
+        _ = bundle
+        self.name = name
+    }
+
+    public static subscript(dynamicMember name: String) -> ImageResource {
+        ImageResource(name: name)
+    }
+
+    public subscript(dynamicMember name: String) -> ImageResource {
+        ImageResource(name: "\(self.name)/\(name)")
+    }
+}
+
+@dynamicMemberLookup
+public struct ColorResource: Equatable, Hashable, Sendable {
+    public let name: String
+
+    public init(name: String, bundle: Bundle = .main) {
+        _ = bundle
+        self.name = name
+    }
+
+    public static subscript(dynamicMember name: String) -> ColorResource {
+        ColorResource(name: name)
+    }
+
+    public subscript(dynamicMember name: String) -> ColorResource {
+        ColorResource(name: "\(self.name)/\(name)")
+    }
+}
+
 public struct EdgeInsets: Equatable, Hashable, Sendable {
     public var top: CGFloat
     public var leading: CGFloat
@@ -340,7 +482,10 @@ public struct EdgeInsets: Equatable, Hashable, Sendable {
     }
 }
 
-public struct Axis: Equatable, Hashable, Sendable {
+public enum Axis: Int8, CaseIterable, Equatable, Hashable, Sendable {
+    case horizontal
+    case vertical
+
     public struct Set: OptionSet, Equatable, Hashable, Sendable {
         public let rawValue: Int
         public init(rawValue: Int) { self.rawValue = rawValue }
@@ -528,8 +673,13 @@ public struct _PaddingModifierView<Content: View>: View {
 public struct _BackgroundModifierView<Content: View, Background: View>: View {
     public typealias Body = Never
     public let content: Content
-    public let background: Background
+    internal let _background: Background
     public let alignment: Alignment
+    public init(content: Content, background: Background, alignment: Alignment) {
+        self.content = content
+        self._background = background
+        self.alignment = alignment
+    }
     public var body: Never { fatalError() }
 }
 
@@ -907,6 +1057,24 @@ public extension View {
         return _SheetModifierView(content: self, isPresented: isPresented, sheetContent: content)
     }
 
+    func sheet<Item: Identifiable, SheetContent: View>(
+        item: Binding<Item?>,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping (Item) -> SheetContent
+    ) -> Self {
+        _ = (item, onDismiss, content)
+        return self
+    }
+
+    func labelsHidden() -> Self { self }
+
+    func fixedSize() -> Self { self }
+
+    func fixedSize(horizontal: Bool, vertical: Bool) -> Self {
+        _ = (horizontal, vertical)
+        return self
+    }
+
     func ignoresSafeArea() -> Self { self }
     func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> Self {
         _ = (regions, edges)
@@ -922,6 +1090,17 @@ public extension View {
     }
     func scaledToFit() -> Self { self }
     func scaledToFill() -> Self { self }
+    func background(ignoresSafeAreaEdges edges: Edge.Set = .all) -> Self {
+        _ = edges
+        return self
+    }
+    func background<S: Shape>(
+        in shape: S,
+        fillStyle: FillStyle = FillStyle()
+    ) -> Self {
+        _ = (shape, fillStyle)
+        return self
+    }
     func background<S: ShapeStyle>(
         _ style: S,
         ignoresSafeAreaEdges edges: Edge.Set = .all
@@ -976,6 +1155,14 @@ public extension View {
         _ = (opaque, colorMode)
         return self
     }
+    func colorMultiply(_ color: Color) -> Self {
+        _ = color
+        return self
+    }
+    func flipsForRightToLeftLayoutDirection(_ enabled: Bool) -> Self {
+        _ = enabled
+        return self
+    }
     func task(
         priority: TaskPriority = .userInitiated,
         _ action: @escaping @Sendable () async -> Void
@@ -991,6 +1178,320 @@ public extension View {
         _ = (value, priority, action)
         return self
     }
+
+    func onChange<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> Self {
+        _ = (value, action)
+        return self
+    }
+
+    func onChange<V: Equatable>(of value: V, initial: Bool = false, _ action: @escaping () -> Void) -> Self {
+        if initial { action() }
+        _ = value
+        return self
+    }
+
+    func onChange<V: Equatable>(of value: V, initial: Bool = false, _ action: @escaping (V, V) -> Void) -> Self {
+        if initial { action(value, value) }
+        return self
+    }
+
+    func hidden() -> Self { self }
+
+    func imageScale(_ scale: Image.Scale) -> Self {
+        _ = scale
+        return self
+    }
+
+    func symbolRenderingMode(_ mode: SymbolRenderingMode?) -> Self {
+        _ = mode
+        return self
+    }
+
+    func layoutPriority(_ value: Double) -> Self {
+        _ = value
+        return self
+    }
+
+    func listRowInsets(_ insets: EdgeInsets?) -> Self {
+        _ = insets
+        return self
+    }
+
+    func badge(_ count: Int) -> Self {
+        _ = count
+        return self
+    }
+
+    func badge(_ label: String?) -> Self {
+        _ = label
+        return self
+    }
+
+    func badge(_ label: Text?) -> Self {
+        _ = label
+        return self
+    }
+
+    func badge(_ key: LocalizedStringKey?) -> Self {
+        _ = key
+        return self
+    }
+
+    func safeAreaInset<V: View>(
+        edge: VerticalEdge,
+        alignment: HorizontalAlignment = .center,
+        spacing: CGFloat? = nil,
+        @ViewBuilder content: () -> V
+    ) -> Self {
+        _ = (edge, alignment, spacing, content())
+        return self
+    }
+
+    func safeAreaInset<V: View>(
+        edge: HorizontalEdge,
+        alignment: VerticalAlignment = .center,
+        spacing: CGFloat? = nil,
+        @ViewBuilder content: () -> V
+    ) -> Self {
+        _ = (edge, alignment, spacing, content())
+        return self
+    }
+
+    func backgroundStyle<S: ShapeStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+
+    func headerProminence(_ prominence: Prominence) -> Self {
+        _ = prominence
+        return self
+    }
+
+    func navigationDestination<D: Hashable, C: View>(
+        for data: D.Type,
+        @ViewBuilder destination: @escaping (D) -> C
+    ) -> Self {
+        _ = (data, destination)
+        return self
+    }
+
+    func navigationDestination<V: View>(
+        isPresented: Binding<Bool>,
+        @ViewBuilder destination: () -> V
+    ) -> Self {
+        _ = (isPresented, destination)
+        return self
+    }
+
+    func navigationDestination<D: Hashable, C: View>(
+        item: Binding<D?>,
+        @ViewBuilder destination: @escaping (D) -> C
+    ) -> Self {
+        _ = (item, destination)
+        return self
+    }
+    func tag<V: Hashable>(_ tag: V) -> Self {
+        _ = tag
+        return self
+    }
+    func searchable(
+        text: Binding<String>,
+        placement: SearchFieldPlacement = .automatic,
+        prompt: Text? = nil
+    ) -> Self {
+        _ = (text, placement, prompt)
+        return self
+    }
+    func searchable(
+        text: Binding<String>,
+        placement: SearchFieldPlacement = .automatic,
+        prompt: String
+    ) -> Self {
+        _ = (text, placement, prompt)
+        return self
+    }
+    func searchable(
+        text: Binding<String>,
+        placement: SearchFieldPlacement = .automatic,
+        prompt: LocalizedStringKey
+    ) -> Self {
+        _ = (text, placement, prompt)
+        return self
+    }
+    func textContentType(_ textContentType: UITextContentType?) -> Self {
+        _ = textContentType
+        return self
+    }
+    func dynamicTypeSize(_ size: DynamicTypeSize) -> Self {
+        _ = size
+        return self
+    }
+    func dynamicTypeSize<T: RangeExpression>(_ range: T) -> Self where T.Bound == DynamicTypeSize {
+        _ = range
+        return self
+    }
+    func listItemTint(_ tint: Color?) -> Self {
+        _ = tint
+        return self
+    }
+    func listItemTint(_ tint: ListItemTint?) -> Self {
+        _ = tint
+        return self
+    }
+    func symbolVariant(_ variant: SymbolVariants) -> Self {
+        _ = variant
+        return self
+    }
+    func contentTransition(_ transition: ContentTransition) -> Self {
+        _ = transition
+        return self
+    }
+    func blendMode(_ blendMode: BlendMode) -> Self {
+        _ = blendMode
+        return self
+    }
+    func navigationTitle(_ titleKey: LocalizedStringKey) -> _NavigationTitleModifierView<Self> {
+        _NavigationTitleModifierView(content: self, title: titleKey.key)
+    }
+    func containerShape<T: InsettableShape>(_ shape: T) -> Self {
+        _ = shape
+        return self
+    }
+}
+
+extension Color: View {}
+
+public struct SearchFieldPlacement: Sendable {
+    public enum NavigationBarDrawerDisplayMode: Sendable {
+        case automatic
+        case always
+    }
+    internal let rawValue: String
+    private init(_ rawValue: String) { self.rawValue = rawValue }
+    public static let automatic = SearchFieldPlacement("automatic")
+    public static let toolbar = SearchFieldPlacement("toolbar")
+    public static let sidebar = SearchFieldPlacement("sidebar")
+    public static let navigationBarDrawer = SearchFieldPlacement("navigationBarDrawer")
+    public static func navigationBarDrawer(displayMode: NavigationBarDrawerDisplayMode) -> SearchFieldPlacement {
+        _ = displayMode
+        return .navigationBarDrawer
+    }
+}
+
+public struct UITextContentType: RawRepresentable, Equatable, Hashable, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static let name = UITextContentType(rawValue: "name")
+    public static let namePrefix = UITextContentType(rawValue: "namePrefix")
+    public static let givenName = UITextContentType(rawValue: "givenName")
+    public static let middleName = UITextContentType(rawValue: "middleName")
+    public static let familyName = UITextContentType(rawValue: "familyName")
+    public static let nameSuffix = UITextContentType(rawValue: "nameSuffix")
+    public static let nickname = UITextContentType(rawValue: "nickname")
+    public static let organizationName = UITextContentType(rawValue: "organizationName")
+    public static let jobTitle = UITextContentType(rawValue: "jobTitle")
+    public static let location = UITextContentType(rawValue: "location")
+    public static let fullStreetAddress = UITextContentType(rawValue: "fullStreetAddress")
+    public static let streetAddressLine1 = UITextContentType(rawValue: "streetAddressLine1")
+    public static let streetAddressLine2 = UITextContentType(rawValue: "streetAddressLine2")
+    public static let addressCity = UITextContentType(rawValue: "addressCity")
+    public static let addressState = UITextContentType(rawValue: "addressState")
+    public static let addressCityAndState = UITextContentType(rawValue: "addressCityAndState")
+    public static let sublocality = UITextContentType(rawValue: "sublocality")
+    public static let countryName = UITextContentType(rawValue: "countryName")
+    public static let postalCode = UITextContentType(rawValue: "postalCode")
+    public static let telephoneNumber = UITextContentType(rawValue: "telephoneNumber")
+    public static let emailAddress = UITextContentType(rawValue: "emailAddress")
+    public static let URL = UITextContentType(rawValue: "URL")
+    public static let creditCardNumber = UITextContentType(rawValue: "creditCardNumber")
+    public static let username = UITextContentType(rawValue: "username")
+    public static let password = UITextContentType(rawValue: "password")
+    public static let newPassword = UITextContentType(rawValue: "newPassword")
+    public static let oneTimeCode = UITextContentType(rawValue: "oneTimeCode")
+}
+
+public struct ListItemTint: Sendable {
+    internal enum Storage: Sendable {
+        case fixed(Color)
+        case preferred(Color)
+        case monochrome
+    }
+    internal let storage: Storage
+    public static func fixed(_ tint: Color) -> ListItemTint { ListItemTint(storage: .fixed(tint)) }
+    public static func preferred(_ tint: Color) -> ListItemTint { ListItemTint(storage: .preferred(tint)) }
+    public static let monochrome = ListItemTint(storage: .monochrome)
+}
+
+public struct SymbolVariants: Equatable, Hashable, Sendable {
+    internal let rawValue: Int
+    private init(_ rawValue: Int) { self.rawValue = rawValue }
+    public static let none = SymbolVariants(0)
+    public static let fill = SymbolVariants(1 << 0)
+    public static let circle = SymbolVariants(1 << 1)
+    public static let square = SymbolVariants(1 << 2)
+    public static let rectangle = SymbolVariants(1 << 3)
+    public static let slash = SymbolVariants(1 << 4)
+    public var fill: SymbolVariants { SymbolVariants(rawValue | SymbolVariants.fill.rawValue) }
+    public var circle: SymbolVariants { SymbolVariants(rawValue | SymbolVariants.circle.rawValue) }
+    public var square: SymbolVariants { SymbolVariants(rawValue | SymbolVariants.square.rawValue) }
+    public var rectangle: SymbolVariants { SymbolVariants(rawValue | SymbolVariants.rectangle.rawValue) }
+    public var slash: SymbolVariants { SymbolVariants(rawValue | SymbolVariants.slash.rawValue) }
+    public func contains(_ other: SymbolVariants) -> Bool {
+        (rawValue & other.rawValue) == other.rawValue
+    }
+}
+
+public struct ContentTransition: Equatable, Sendable {
+    internal let rawValue: String
+    private init(_ rawValue: String) { self.rawValue = rawValue }
+    public static let identity = ContentTransition("identity")
+    public static let interpolate = ContentTransition("interpolate")
+    public static let opacity = ContentTransition("opacity")
+    public static func numericText(countsDown: Bool = false) -> ContentTransition {
+        ContentTransition(countsDown ? "numericTextDown" : "numericTextUp")
+    }
+    public static func numericText(value: Double) -> ContentTransition {
+        _ = value
+        return ContentTransition("numericTextValue")
+    }
+}
+
+public enum BlendMode: Equatable, Hashable, Sendable {
+    case normal
+    case multiply
+    case screen
+    case overlay
+    case darken
+    case lighten
+    case colorDodge
+    case colorBurn
+    case softLight
+    case hardLight
+    case difference
+    case exclusion
+    case hue
+    case saturation
+    case color
+    case luminosity
+    case sourceAtop
+    case destinationOver
+    case destinationOut
+    case plusDarker
+    case plusLighter
+}
+
+public enum Prominence: Equatable, Hashable, Sendable {
+    case standard
+    case increased
+}
+
+public struct SymbolRenderingMode: Equatable, Hashable, Sendable {
+    internal let rawValue: String
+    private init(_ rawValue: String) { self.rawValue = rawValue }
+    public static let monochrome = SymbolRenderingMode("monochrome")
+    public static let multicolor = SymbolRenderingMode("multicolor")
+    public static let hierarchical = SymbolRenderingMode("hierarchical")
+    public static let palette = SymbolRenderingMode("palette")
 }
 
 public enum ControlSize: CaseIterable, Equatable, Hashable, Sendable {

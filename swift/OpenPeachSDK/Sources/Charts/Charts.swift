@@ -129,6 +129,116 @@ public protocol ChartContent {
     func collectOpenPeachMarks() -> [OpenPeachChartMark]
 }
 
+public enum AnnotationPosition: Equatable, Hashable, Sendable {
+    case automatic
+    case top
+    case bottom
+    case leading
+    case trailing
+    case topLeading
+    case topTrailing
+    case bottomLeading
+    case bottomTrailing
+    case overlay
+}
+
+public extension ChartContent {
+    func foregroundStyle<S: ShapeStyle>(_ style: S) -> _ChartContentArray {
+        let color = style as? Color
+        let updated = collectOpenPeachMarks().map { mark -> OpenPeachChartMark in
+            var copy = mark
+            if let color { copy.color = color }
+            return copy
+        }
+        return _ChartContentArray(marks: updated)
+    }
+
+    func foregroundStyle<V: Plottable>(by value: PlottableValue<V>) -> _ChartContentArray {
+        let series = value.boxed().stringValue
+        let updated = collectOpenPeachMarks().map { mark -> OpenPeachChartMark in
+            var copy = mark
+            copy.series = series
+            return copy
+        }
+        return _ChartContentArray(marks: updated)
+    }
+
+    func cornerRadius(_ radius: CGFloat, style: RoundedCornerStyle = .continuous) -> _ChartContentArray {
+        _ = style
+        let updated = collectOpenPeachMarks().map { mark -> OpenPeachChartMark in
+            var copy = mark
+            copy.cornerRadius = radius
+            return copy
+        }
+        return _ChartContentArray(marks: updated)
+    }
+
+    func interpolationMethod(_ method: InterpolationMethod) -> _ChartContentArray {
+        _ = method
+        return _ChartContentArray(marks: collectOpenPeachMarks())
+    }
+
+    func symbol(_ symbol: BasicChartSymbolShape) -> _ChartContentArray {
+        _ = symbol
+        return _ChartContentArray(marks: collectOpenPeachMarks())
+    }
+
+    func symbol<V: Plottable>(by value: PlottableValue<V>) -> _ChartContentArray {
+        _ = value
+        return _ChartContentArray(marks: collectOpenPeachMarks())
+    }
+
+    func symbol<Content: View>(@ViewBuilder content: () -> Content) -> _ChartContentArray {
+        _ = content()
+        return _ChartContentArray(marks: collectOpenPeachMarks())
+    }
+
+    func lineStyle(_ style: StrokeStyle) -> _ChartContentArray {
+        let updated = collectOpenPeachMarks().map { mark -> OpenPeachChartMark in
+            var copy = mark
+            copy.lineWidth = style.lineWidth
+            return copy
+        }
+        return _ChartContentArray(marks: updated)
+    }
+
+    func opacity(_ opacity: Double) -> _ChartContentArray {
+        _ = opacity
+        return _ChartContentArray(marks: collectOpenPeachMarks())
+    }
+
+    func annotation<Content: View>(
+        position: AnnotationPosition = .automatic,
+        alignment: Alignment = .center,
+        spacing: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> _ChartContentArray {
+        _ = (position, alignment, spacing, content())
+        return _ChartContentArray(marks: collectOpenPeachMarks())
+    }
+}
+
+extension SwiftUI.ForEach: ChartContent where Content: ChartContent {
+    public init(
+        _ data: Data,
+        id: KeyPath<Data.Element, ID>,
+        @ChartContentBuilder content: @escaping (Data.Element) -> Content
+    ) {
+        self.init(data, id: id, _content: content)
+    }
+
+    public init(
+        _ data: Data,
+        @ChartContentBuilder content: @escaping (Data.Element) -> Content
+    ) where Data.Element: Identifiable, ID == Data.Element.ID {
+        self.init(data, id: \.id, _content: content)
+    }
+
+    public func collectOpenPeachMarks() -> [OpenPeachChartMark] {
+        data.flatMap { content($0).collectOpenPeachMarks() }
+    }
+}
+
 public struct _ChartContentArray: ChartContent {
     public let marks: [OpenPeachChartMark]
     public init(marks: [OpenPeachChartMark]) { self.marks = marks }
@@ -179,7 +289,8 @@ public struct BarMark: ChartContent {
         var copy = self; copy.mark.series = value.boxed().stringValue; return copy
     }
 
-    public func cornerRadius(_ radius: CGFloat) -> BarMark {
+    public func cornerRadius(_ radius: CGFloat, style: RoundedCornerStyle = .continuous) -> BarMark {
+        _ = style
         var copy = self; copy.mark.cornerRadius = radius; return copy
     }
 }
@@ -192,6 +303,14 @@ public struct LineMark: ChartContent {
         y: PlottableValue<Y>
     ) {
         self.mark = OpenPeachChartMark(kind: "line", x: x.boxed(), y: y.boxed())
+    }
+
+    public init<X: Plottable, Y: Plottable, S: Plottable>(
+        x: PlottableValue<X>,
+        y: PlottableValue<Y>,
+        series: PlottableValue<S>
+    ) {
+        self.mark = OpenPeachChartMark(kind: "line", x: x.boxed(), y: y.boxed(), series: series.boxed().stringValue)
     }
 
     public func collectOpenPeachMarks() -> [OpenPeachChartMark] { [mark] }
@@ -215,11 +334,104 @@ public struct AreaMark: ChartContent {
         self.mark = OpenPeachChartMark(kind: "area", x: x.boxed(), y: y.boxed())
     }
 
+    public init<X: Plottable, Y: Plottable, S: Plottable>(
+        x: PlottableValue<X>,
+        y: PlottableValue<Y>,
+        series: PlottableValue<S>
+    ) {
+        self.mark = OpenPeachChartMark(kind: "area", x: x.boxed(), y: y.boxed(), series: series.boxed().stringValue)
+    }
+
+    public init<X: Plottable, Y: Plottable>(
+        x: PlottableValue<X>,
+        yStart: PlottableValue<Y>,
+        yEnd: PlottableValue<Y>
+    ) {
+        _ = yStart
+        self.mark = OpenPeachChartMark(kind: "area", x: x.boxed(), y: yEnd.boxed())
+    }
+
+    public init<X: Plottable, Y: Plottable, S: Plottable>(
+        x: PlottableValue<X>,
+        yStart: PlottableValue<Y>,
+        yEnd: PlottableValue<Y>,
+        series: PlottableValue<S>
+    ) {
+        _ = yStart
+        self.mark = OpenPeachChartMark(kind: "area", x: x.boxed(), y: yEnd.boxed(), series: series.boxed().stringValue)
+    }
+
     public func collectOpenPeachMarks() -> [OpenPeachChartMark] { [mark] }
 
     public func foregroundStyle(_ color: Color) -> AreaMark {
         var copy = self; copy.mark.color = color; return copy
     }
+}
+
+public struct RectangleMark: ChartContent {
+    private var mark: OpenPeachChartMark
+
+    public init<X: Plottable, Y: Plottable>(
+        x: PlottableValue<X>,
+        y: PlottableValue<Y>,
+        width: MarkDimension = .automatic,
+        height: MarkDimension = .automatic
+    ) {
+        _ = (width, height)
+        self.mark = OpenPeachChartMark(kind: "rectangle", x: x.boxed(), y: y.boxed())
+    }
+
+    public init<X: Plottable, Y: Plottable>(
+        x: PlottableValue<X>,
+        yStart: PlottableValue<Y>,
+        yEnd: PlottableValue<Y>,
+        width: MarkDimension = .automatic
+    ) {
+        _ = (yStart, width)
+        self.mark = OpenPeachChartMark(kind: "rectangle", x: x.boxed(), y: yEnd.boxed())
+    }
+
+    public init<X: Plottable, Y: Plottable>(
+        xStart: PlottableValue<X>,
+        xEnd: PlottableValue<X>,
+        y: PlottableValue<Y>,
+        height: MarkDimension = .automatic
+    ) {
+        _ = (xEnd, height)
+        self.mark = OpenPeachChartMark(kind: "rectangle", x: xStart.boxed(), y: y.boxed())
+    }
+
+    public init<X: Plottable, Y: Plottable>(
+        xStart: PlottableValue<X>? = nil,
+        xEnd: PlottableValue<X>? = nil,
+        yStart: PlottableValue<Y>? = nil,
+        yEnd: PlottableValue<Y>? = nil
+    ) {
+        _ = (xEnd, yStart)
+        self.mark = OpenPeachChartMark(kind: "rectangle", x: xStart?.boxed(), y: yEnd?.boxed())
+    }
+
+    public init<X: Plottable>(
+        xStart: PlottableValue<X>,
+        xEnd: PlottableValue<X>,
+        yStart: CGFloat? = nil,
+        yEnd: CGFloat? = nil
+    ) {
+        _ = (xEnd, yStart, yEnd)
+        self.mark = OpenPeachChartMark(kind: "rectangle", x: xStart.boxed())
+    }
+
+    public init<Y: Plottable>(
+        xStart: CGFloat? = nil,
+        xEnd: CGFloat? = nil,
+        yStart: PlottableValue<Y>,
+        yEnd: PlottableValue<Y>
+    ) {
+        _ = (xStart, xEnd, yEnd)
+        self.mark = OpenPeachChartMark(kind: "rectangle", y: yStart.boxed())
+    }
+
+    public func collectOpenPeachMarks() -> [OpenPeachChartMark] { [mark] }
 }
 
 public struct PointMark: ChartContent {
@@ -412,11 +624,260 @@ public struct Chart<Content: ChartContent>: UIViewRepresentable {
     }
 }
 
+// MARK: - Chart Axes & Bins
+
+public protocol AxisContent {}
+public protocol AxisMark {}
+
+public struct _AxisContentGroup: AxisContent {
+    public init() {}
+}
+
+public struct _AxisMarkGroup: AxisMark {
+    public init() {}
+}
+
+@MainActor @preconcurrency
+@resultBuilder
+public struct AxisContentBuilder {
+    public static func buildBlock() -> _AxisContentGroup { .init() }
+    public static func buildBlock(_ components: AxisContent...) -> _AxisContentGroup { .init() }
+    public static func buildOptional(_ component: AxisContent?) -> _AxisContentGroup { .init() }
+    public static func buildEither(first component: AxisContent) -> _AxisContentGroup { .init() }
+    public static func buildEither(second component: AxisContent) -> _AxisContentGroup { .init() }
+}
+
+@MainActor @preconcurrency
+@resultBuilder
+public struct AxisMarkBuilder {
+    public static func buildBlock() -> _AxisMarkGroup { .init() }
+    public static func buildBlock<C: AxisMark>(_ component: C) -> C { component }
+    public static func buildBlock(_ components: AxisMark...) -> _AxisMarkGroup { .init() }
+    public static func buildOptional(_ component: AxisMark?) -> _AxisMarkGroup { .init() }
+    public static func buildEither(first component: AxisMark) -> _AxisMarkGroup { .init() }
+    public static func buildEither(second component: AxisMark) -> _AxisMarkGroup { .init() }
+}
+
+public struct AxisValue: @unchecked Sendable {
+    public let index: Int
+    public let count: Int
+    private let _raw: Any?
+
+    public init(index: Int = 0, count: Int = 0, raw: Any? = nil) {
+        self.index = index
+        self.count = count
+        self._raw = raw
+    }
+
+    public func `as`<T: Plottable>(_ type: T.Type) -> T? {
+        _raw as? T
+    }
+}
+
+public enum AxisMarkPreset: Sendable {
+    case automatic
+    case aligned
+    case extended
+    case inset
+}
+
+public enum AxisMarkPosition: Sendable {
+    case automatic
+    case leading
+    case trailing
+    case top
+    case bottom
+}
+
+public struct AxisMarkValues: Sendable {
+    public static var automatic: AxisMarkValues { .init() }
+    public static func automatic(desiredCount: Int? = nil, roundLowerBound: Bool = true, roundUpperBound: Bool = true) -> AxisMarkValues {
+        _ = (desiredCount, roundLowerBound, roundUpperBound)
+        return .init()
+    }
+    public static func stride<T>(by step: T, roundLowerBound: Bool = true, roundUpperBound: Bool = true) -> AxisMarkValues {
+        _ = (step, roundLowerBound, roundUpperBound)
+        return .init()
+    }
+    public static func stride(by component: Calendar.Component, count: Int = 1, roundLowerBound: Bool = false, roundUpperBound: Bool = false, calendar: Calendar = .current) -> AxisMarkValues {
+        _ = (component, count, roundLowerBound, roundUpperBound, calendar)
+        return .init()
+    }
+    public init() {}
+}
+
+public struct AxisMarks<Content: AxisMark>: AxisContent {
+    @MainActor @preconcurrency
+    public init(
+        preset: AxisMarkPreset = .automatic,
+        position: AxisMarkPosition = .automatic,
+        values: AxisMarkValues = .automatic,
+        @AxisMarkBuilder content: @MainActor (AxisValue) -> Content
+    ) {
+        _ = (preset, position, values, content(AxisValue()))
+    }
+
+    @MainActor @preconcurrency
+    public init<Data: RandomAccessCollection>(
+        preset: AxisMarkPreset = .automatic,
+        position: AxisMarkPosition = .automatic,
+        values: Data,
+        @AxisMarkBuilder content: @MainActor (AxisValue) -> Content
+    ) {
+        _ = (preset, position, values, content(AxisValue()))
+    }
+
+    public init(
+        preset: AxisMarkPreset = .automatic,
+        position: AxisMarkPosition = .automatic,
+        values: AxisMarkValues = .automatic
+    ) where Content == _AxisMarkGroup {
+        _ = (preset, position, values)
+    }
+
+    public init<Data: RandomAccessCollection>(
+        preset: AxisMarkPreset = .automatic,
+        position: AxisMarkPosition = .automatic,
+        values: Data
+    ) where Content == _AxisMarkGroup {
+        _ = (preset, position, values)
+    }
+}
+
+public struct AxisGridLine: AxisMark {
+    public init(centered: Bool? = nil, stroke: StrokeStyle? = nil) {
+        _ = (centered, stroke)
+    }
+    public func foregroundStyle<S: ShapeStyle>(_ style: S) -> Self { _ = style; return self }
+}
+
+public struct AxisTick: AxisMark {
+    public init(centered: Bool? = nil, length: MarkDimension? = nil, stroke: StrokeStyle? = nil) {
+        _ = (centered, length, stroke)
+    }
+    public func foregroundStyle<S: ShapeStyle>(_ style: S) -> Self { _ = style; return self }
+}
+
+public struct AxisValueLabel<Content: View>: AxisMark {
+    @MainActor @preconcurrency
+    public init(
+        centered: Bool? = nil,
+        anchor: UnitPoint? = nil,
+        multiLabelAlignment: Alignment? = nil,
+        collisionResolution: AxisValueLabelCollisionResolution = .automatic,
+        horizontalSpacing: CGFloat? = nil,
+        verticalSpacing: CGFloat? = nil,
+        @ViewBuilder content: @MainActor () -> Content
+    ) {
+        _ = (centered, anchor, multiLabelAlignment, collisionResolution, horizontalSpacing, verticalSpacing, content())
+    }
+
+    public init(
+        centered: Bool? = nil,
+        anchor: UnitPoint? = nil,
+        multiLabelAlignment: Alignment? = nil,
+        collisionResolution: AxisValueLabelCollisionResolution = .automatic,
+        horizontalSpacing: CGFloat? = nil,
+        verticalSpacing: CGFloat? = nil
+    ) where Content == EmptyView {
+        _ = (centered, anchor, multiLabelAlignment, collisionResolution, horizontalSpacing, verticalSpacing)
+    }
+
+    public init<F: FormatStyle>(
+        format: F,
+        centered: Bool? = nil,
+        anchor: UnitPoint? = nil,
+        multiLabelAlignment: Alignment? = nil,
+        collisionResolution: AxisValueLabelCollisionResolution = .automatic,
+        horizontalSpacing: CGFloat? = nil,
+        verticalSpacing: CGFloat? = nil
+    ) where Content == EmptyView {
+        _ = (format, centered, anchor, multiLabelAlignment, collisionResolution, horizontalSpacing, verticalSpacing)
+    }
+
+    public func foregroundStyle<S: ShapeStyle>(_ style: S) -> Self { _ = style; return self }
+    public func font(_ font: Font?) -> Self { _ = font; return self }
+}
+
+public enum AxisValueLabelCollisionResolution: Sendable {
+    case automatic
+    case greedy
+    case disabled
+}
+
+public struct DateBins: Sendable {
+    public let thresholds: [Date]
+
+    public init(unit: Calendar.Component, by count: Int = 1, range: ClosedRange<Date>, calendar: Calendar = .current) {
+        var result: [Date] = []
+        var current = range.lowerBound
+        while current <= range.upperBound && result.count < 256 {
+            result.append(current)
+            guard let next = calendar.date(byAdding: unit, value: max(1, count), to: current), next > current else {
+                break
+            }
+            current = next
+        }
+        self.thresholds = result
+    }
+}
+
+public protocol ScaleDomain {}
+
+public struct AutomaticScaleDomain: ScaleDomain, Sendable {
+    public let includesZero: Bool?
+    public let reversed: Bool
+
+    public init(includesZero: Bool? = nil, reversed: Bool = false) {
+        self.includesZero = includesZero
+        self.reversed = reversed
+    }
+
+    public static var automatic: AutomaticScaleDomain {
+        AutomaticScaleDomain()
+    }
+
+    public static func automatic(
+        includesZero: Bool? = nil,
+        reversed: Bool = false
+    ) -> AutomaticScaleDomain {
+        AutomaticScaleDomain(includesZero: includesZero, reversed: reversed)
+    }
+}
+
+public extension ChartContent {
+    func mask<Content: ChartContent>(@ChartContentBuilder content: () -> Content) -> Self {
+        _ = content()
+        return self
+    }
+}
+
+public struct ChartPlotContent: View {
+    public init() {}
+    public var body: some View { EmptyView() }
+}
+
 // MARK: - Chart View Modifiers
 
 public extension View {
+    func chartPlotStyle<Content: View>(@ViewBuilder content: @escaping (ChartPlotContent) -> Content) -> Self {
+        _ = content(ChartPlotContent())
+        return self
+    }
     func chartXAxis(_ visibility: Visibility) -> Self { _ = visibility; return self }
     func chartYAxis(_ visibility: Visibility) -> Self { _ = visibility; return self }
+    func chartXAxis<Content: AxisContent>(@AxisContentBuilder content: () -> Content) -> Self {
+        _ = content()
+        return self
+    }
+    func chartYAxis<Content: AxisContent>(@AxisContentBuilder content: () -> Content) -> Self {
+        _ = content()
+        return self
+    }
+    func chartXScale(domain: AutomaticScaleDomain) -> Self { _ = domain; return self }
+    func chartYScale(domain: AutomaticScaleDomain) -> Self { _ = domain; return self }
+    func chartXScale<Domain>(domain: Domain) -> Self { _ = domain; return self }
+    func chartYScale<Domain>(domain: Domain) -> Self { _ = domain; return self }
     func chartLegend(_ visibility: Visibility) -> Self { _ = visibility; return self }
     func chartLegend(
         position: ChartLegendPosition,
