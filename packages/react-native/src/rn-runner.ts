@@ -64,6 +64,20 @@ import {
 } from './index.ts';
 import type { ExpoRouterManifest } from './bridges/expo-router.ts';
 import { renderRoot, type OpenPeachRoot } from './reconciler.ts';
+import {
+  buildPhase3bFabricWasmModule,
+} from '../../core/src/native-package-builder.ts';
+import { decodeCommit } from '../../core/src/scene-commit-format.ts';
+import {
+  discoverNativePackages,
+  type NativeAutolinkingResult,
+} from './autolinking.ts';
+import {
+  createFabricBridge,
+  resolveReactNativePipeline,
+  type FabricNodeHandle,
+  type ReactNativePipeline,
+} from './fabric-bridge.ts';
 
 export interface RunReactNativeAppOptions {
   /** Optional path to the unmodified external RN/Expo project root directory (auto-resolves entry & plugins). */
@@ -108,6 +122,23 @@ export interface RunReactNativeAppOptions {
   maxDiffPercent?: number;
   /** Optional external overlay directories for pure-JS `node_modules` resolution without dirtying `external-apps/`. */
   extraNodeModulesDirs?: string[];
+  /** Optional explicit pipeline override (`'legacy'` or `'framework'`). Defaults to `OPENPEACH_PIPELINE` env or `'legacy'`. */
+  pipeline?: ReactNativePipeline;
+  /** Optional build cache directory for the Phase 3b Fabric wasm reactor when `pipeline === 'framework'`. */
+  frameworkBuildDir?: string;
+}
+
+export interface FrameworkPipelineInfo {
+  pipeline: 'framework';
+  reason: string;
+  autolinking: NativeAutolinkingResult;
+  wasmPath: string;
+  wasmBytesSize: number;
+  wasmInitResult: number | null;
+  commitBytes: Uint8Array;
+  commitOpCount: number;
+  layerCount: number;
+  mountedTags: number;
 }
 
 export interface RunReactNativeAppResult {
@@ -119,6 +150,7 @@ export interface RunReactNativeAppResult {
   render: SkiaRenderResult;
   outputPngPath?: string;
   gradeReport?: OracleGradeReport;
+  framework?: FrameworkPipelineInfo;
 }
 
 /**
@@ -751,6 +783,238 @@ export async function renderReactNativeScene(
   return { layoutTree: screenLayout, render };
 }
 
+const OPENPEACH_REPO_ROOT = path.resolve(import.meta.dir, '../../..');
+
+function mapLayoutNodeTypeToFabricView(type: string): string {
+  switch (type) {
+    case 'Text':
+      return 'RCTParagraphComponentView';
+    case 'Image':
+      return 'RCTImageComponentView';
+    case 'ScrollView':
+      return 'RCTScrollViewComponentView';
+    case 'TextInput':
+      return 'RCTTextInputComponentView';
+    case 'SafeAreaView':
+      return 'RNCSafeAreaView';
+    default:
+      return 'RCTViewComponentView';
+  }
+}
+
+/**
+ * Phase 4 Framework Pipeline renderer:
+ *  1. Runs `discoverNativePackages()` (`autolinking.ts`) on the RN app's `node_modules`.
+ *  2. Builds/loads the Phase 3b Fabric wasm reactor (`buildPhase3bFabricWasmModule` +
+ *     `FabricBridge.loadWasmModule`).
+ *  3. Lays out the React Native element tree and drives every mounted node through
+ *     `FabricBridge.nativeFabricUIManager` -> binary `OPCM` `SceneCommit` ->
+ *     `SceneCommitApplier` -> `toSceneInput()` -> `renderSceneWithSkia`.
+ */
+async function renderReactNativeSceneViaFramework(
+  sceneTree: SceneNode,
+  options: {
+    projectDir: string;
+    extraNodeModulesDirs?: string[];
+    frameworkBuildDir?: string;
+    pipelineReason: string;
+    width: number;
+    height: number;
+    scale: number;
+    safeArea: SafeAreaInsets;
+    backgroundColor?: string;
+    includeStatusBar?: boolean;
+  },
+): Promise<{
+  layoutTree: LayoutNode;
+  render: SkiaRenderResult;
+  framework: FrameworkPipelineInfo;
+}> {
+  const { width, height, scale } = options;
+  const backgroundColor = options.backgroundColor ?? '#FFFFFF';
+  const viewport: Rect = { x: 0, y: 0, width, height };
+
+  // 1. Discover autolinked native packages in the RN app's node_modules
+  const autolinking = discoverNativePackages({
+    projectDir: options.projectDir,
+    extraNodeModulesDirs: options.extraNodeModulesDirs,
+  });
+
+  // 2. Build (or reuse cached) Phase 3b Fabric wasm reactor and instantiate it inside FabricBridge
+  const buildDir =
+    options.frameworkBuildDir ??
+    path.join(OPENPEACH_REPO_ROOT, '.omo/build-cache/phase3b');
+  const builtWasm = buildPhase3bFabricWasmModule({
+    workspaceRoot: OPENPEACH_REPO_ROOT,
+    buildDir,
+  });
+
+  const bridge = createFabricBridge({
+    viewport: { width, height, scale },
+    safeAreaInsets: options.safeArea,
+  });
+  const loadedWasm = await bridge.loadWasmModule(builtWasm.wasmBytes);
+
+  // 3. Layout the RN SceneNode tree to resolve exact frames, then drive through FabricBridge
+  const restoreMeasurer = await installSkiaTextMeasurer();
+  let screenLayout: LayoutNode;
+  let commitBytes: Uint8Array;
+  let commitOpCount: number;
+  try {
+    const layoutApp = () =>
+      applyReactNativeFlexLayout(
+        computeLayout(sceneTree as unknown as SceneNodeInput, viewport, { borderBox: true }),
+        viewport,
+      );
+    let laidOutApp = layoutApp();
+    for (
+      let pass = 0;
+      pass < MAX_SAFE_AREA_LAYOUT_PASSES &&
+      resolveSafeAreaViewInsets(sceneTree, laidOutApp, viewport);
+      pass++
+    ) {
+      laidOutApp = layoutApp();
+    }
+
+    const rootTag = 1;
+    let nextReactTag = 10;
+    const mountLayoutNode = (
+      node: LayoutNode,
+      parentOriginX: number,
+      parentOriginY: number,
+    ): FabricNodeHandle => {
+      const reactTag = nextReactTag++;
+      const viewName = mapLayoutNodeTypeToFabricView(node.type);
+      const localX = Math.round((node.modelRect.x - parentOriginX) * 100) / 100;
+      const localY = Math.round((node.modelRect.y - parentOriginY) * 100) / 100;
+      const w = Math.max(0, Math.round(node.modelRect.width * 100) / 100);
+      const h = Math.max(0, Math.round(node.modelRect.height * 100) / 100);
+      const s = (node.style ?? {}) as Record<string, unknown>;
+      const props: Record<string, unknown> = {
+        style: {
+          ...s,
+          left: localX,
+          top: localY,
+          width: w,
+          height: h,
+        },
+      };
+      if (typeof node.text === 'string') {
+        props.text = node.text;
+      } else if (node.type === 'TextInput' && typeof node.placeholder === 'string') {
+        props.placeholder = node.placeholder;
+      }
+      if (typeof node.imagePath === 'string' && node.imagePath.length > 0) {
+        props.source = { uri: node.imagePath };
+      }
+      if (typeof node.scrollOffset === 'number' && node.scrollOffset !== 0) {
+        props.contentOffset = { x: 0, y: node.scrollOffset };
+      }
+
+      const handle = bridge.nativeFabricUIManager.createNode(
+        reactTag,
+        viewName,
+        rootTag,
+        props,
+        null,
+      );
+      for (const child of node.children) {
+        const childHandle = mountLayoutNode(child, node.modelRect.x, node.modelRect.y);
+        bridge.nativeFabricUIManager.appendChild(handle, childHandle);
+      }
+      return handle;
+    };
+
+    const childSet = bridge.nativeFabricUIManager.createChildSet(rootTag);
+    const rootFabricHandle = mountLayoutNode(laidOutApp, 0, 0);
+    bridge.nativeFabricUIManager.appendChildToSet(childSet, rootFabricHandle);
+    bridge.nativeFabricUIManager.completeRoot(rootTag, childSet);
+
+    const lastBytes = bridge.getLastCommitBytes();
+    if (!lastBytes || lastBytes.byteLength === 0) {
+      throw new Error('renderReactNativeSceneViaFramework: FabricBridge produced empty commit');
+    }
+    commitBytes = lastBytes;
+    commitOpCount = decodeCommit(commitBytes).ops.length;
+
+    const frameworkSceneInput = bridge.toSceneInput();
+    if (!frameworkSceneInput) {
+      throw new Error('renderReactNativeSceneViaFramework: SceneCommitApplier returned null scene');
+    }
+    const frameworkLaidOut = computeLayout(frameworkSceneInput, viewport, { borderBox: true });
+
+    const rootBg =
+      (typeof sceneTree.style?.backgroundColor === 'string' && sceneTree.style.backgroundColor) ||
+      backgroundColor;
+    const isDarkBg = (() => {
+      const [r, g, b, a] = parseColorRGBA(rootBg);
+      return a > 0 && (0.299 * r + 0.587 * g + 0.114 * b) * 255 < 110;
+    })();
+
+    const screenChildren: LayoutNode[] = [frameworkLaidOut];
+    if (options.includeStatusBar !== false) {
+      const statusBarStyle = requestedStatusBarContentStyle() ?? (isDarkBg ? 'light' : 'dark');
+      const statusBar = computeLayout(
+        buildIOSStatusBar({
+          width,
+          style: statusBarStyle,
+          boltCutoutColor: isDarkBg ? rootBg : undefined,
+        }),
+        { x: 0, y: 0, width, height: resolveDevicePreset('iphone-17-pro').statusBarHeight },
+      );
+      screenChildren.push(statusBar);
+    }
+
+    screenLayout = {
+      type: 'View',
+      testID: 'openpeach-rn-framework-screen',
+      style: { backgroundColor },
+      modelRect: { ...viewport },
+      presentationRect: { ...viewport },
+      presentationTransform: {
+        translateX: 0,
+        translateY: 0,
+        scale: 1,
+        scaleX: 1,
+        scaleY: 1,
+        rotate: 0,
+        anchorX: 0.5,
+        anchorY: 0.5,
+        opacity: 1,
+      },
+      children: screenChildren,
+    };
+  } finally {
+    restoreMeasurer();
+  }
+
+  const render = await renderSceneWithSkia(screenLayout, {
+    width,
+    height,
+    scale,
+    backgroundColor,
+    imageCache: await loadRemoteImages(screenLayout),
+  });
+
+  const stats = bridge.getStats();
+  return {
+    layoutTree: screenLayout,
+    render,
+    framework: {
+      pipeline: 'framework',
+      reason: options.pipelineReason,
+      autolinking,
+      wasmPath: builtWasm.wasmPath,
+      wasmBytesSize: builtWasm.wasmBytes.byteLength,
+      wasmInitResult: loadedWasm.initResult,
+      commitBytes,
+      commitOpCount,
+      layerCount: stats.layerCount,
+      mountedTags: stats.mountedTags,
+    },
+  };
+}
+
 /**
  * Bundles, executes, lays out, and renders an unmodified external React Native /
  * Expo application using OpenPeach's real Skia renderer and source-compiled
@@ -870,11 +1134,56 @@ export async function runReactNativeApp(
     });
     registerNativeModule('RNDeviceInfo', rnDeviceInfoProxy);
   }
-  (globalThis as Record<string, unknown>).__openpeachRegisteredRoot = undefined;
+  // Ensure standard RN global `ErrorUtils` exists and preserve host timers/Promise so
+  // `react-native/Libraries/Core/InitializeCore` (`setUpTimers` / `setUpErrorHandling`) cannot
+  // clobber Bun's event loop or deadlock CanvasKit WASM initialization.
+  const g = globalThis as Record<string, unknown>;
+  if (!g.ErrorUtils) {
+    let globalErrorHandler: ((err: unknown, isFatal?: boolean) => void) = () => {};
+    g.ErrorUtils = {
+      setGlobalHandler(fn: (err: unknown, isFatal?: boolean) => void) {
+        if (typeof fn === 'function') globalErrorHandler = fn;
+      },
+      getGlobalHandler() {
+        return globalErrorHandler;
+      },
+      reportError(err: unknown) {
+        globalErrorHandler(err, false);
+      },
+      reportFatalError(err: unknown) {
+        globalErrorHandler(err, true);
+      },
+    };
+  }
+  const hostGlobals = {
+    Promise: globalThis.Promise,
+    performance: globalThis.performance,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval,
+    setImmediate: globalThis.setImmediate,
+    clearImmediate: globalThis.clearImmediate,
+    queueMicrotask: globalThis.queueMicrotask,
+  };
+  const restoreHostTimers = () => {
+    if (globalThis.Promise !== hostGlobals.Promise) globalThis.Promise = hostGlobals.Promise;
+    if (globalThis.performance !== hostGlobals.performance) globalThis.performance = hostGlobals.performance;
+    if (globalThis.setTimeout !== hostGlobals.setTimeout) globalThis.setTimeout = hostGlobals.setTimeout;
+    if (globalThis.clearTimeout !== hostGlobals.clearTimeout) globalThis.clearTimeout = hostGlobals.clearTimeout;
+    if (globalThis.setInterval !== hostGlobals.setInterval) globalThis.setInterval = hostGlobals.setInterval;
+    if (globalThis.clearInterval !== hostGlobals.clearInterval) globalThis.clearInterval = hostGlobals.clearInterval;
+    if (globalThis.setImmediate !== hostGlobals.setImmediate) globalThis.setImmediate = hostGlobals.setImmediate;
+    if (globalThis.clearImmediate !== hostGlobals.clearImmediate) globalThis.clearImmediate = hostGlobals.clearImmediate;
+    if (globalThis.queueMicrotask !== hostGlobals.queueMicrotask) globalThis.queueMicrotask = hostGlobals.queueMicrotask;
+  };
+
+  g.__openpeachRegisteredRoot = undefined;
   const mod = await bundle.loadModule<{
     default?: React.ComponentType;
     App?: React.ComponentType;
   }>();
+  restoreHostTimers();
   const AppExport =
     (typeof mod.default === 'function' ? mod.default : undefined) ??
     (typeof mod.App === 'function' ? mod.App : undefined) ??
@@ -890,9 +1199,41 @@ export async function runReactNativeApp(
     safeArea: options.safeArea ?? device.safeArea,
     window: { width: logicalWidth, height: logicalHeight, scale: device.scale },
   });
+  const hasVisibleContent = (node: SceneNode | null | undefined): boolean => {
+    if (!node || typeof node !== 'object' || typeof node.type !== 'string') return false;
+    if (node.style?.display === 'none') return false;
+    if (typeof node.text === 'string' && node.text.length > 0) return true;
+    if (typeof node.imagePath === 'string' && node.imagePath.length > 0) return true;
+    if (typeof (node as { vectorDrawList?: unknown }).vectorDrawList === 'object' && (node as { vectorDrawList?: unknown }).vectorDrawList != null) return true;
+    if (typeof node.style?.backgroundColor === 'string' && node.style.backgroundColor !== 'transparent') return true;
+    if (typeof node.style?.borderWidth === 'number' && node.style.borderWidth > 0) return true;
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        if (hasVisibleContent(child)) return true;
+      }
+    }
+    return false;
+  };
+
   let sceneTree = root.getSceneTree();
-  for (let attempt = 0; attempt < 20 && (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string'); attempt++) {
+  restoreHostTimers();
+  let waitedForContent = false;
+  for (
+    let attempt = 0;
+    attempt < 25 && (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string' || !hasVisibleContent(sceneTree));
+    attempt++
+  ) {
+    waitedForContent = true;
+    restoreHostTimers();
     await Bun.sleep(10);
+    restoreHostTimers();
+    sceneTree = root.getSceneTree();
+  }
+  if (waitedForContent) {
+    // Allow one extra microtask/effect flush once async providers (e.g. NavigationContainer linking, i18n) mount their initial screen.
+    restoreHostTimers();
+    await Bun.sleep(15);
+    restoreHostTimers();
     sceneTree = root.getSceneTree();
   }
   if (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string') {
@@ -906,13 +1247,41 @@ export async function runReactNativeApp(
     );
   }
 
-  const { layoutTree: screenLayout, render } = await renderReactNativeScene(sceneTree, {
-    width: logicalWidth,
-    height: logicalHeight,
-    scale,
-    backgroundColor,
-    includeStatusBar: options.includeStatusBar,
+  const resolvedPipeline = resolveReactNativePipeline({
+    explicitPipeline: options.pipeline,
   });
+
+  let screenLayout: LayoutNode;
+  let render: SkiaRenderResult;
+  let frameworkInfo: FrameworkPipelineInfo | undefined;
+
+  if (resolvedPipeline.pipeline === 'framework') {
+    const fwResult = await renderReactNativeSceneViaFramework(sceneTree, {
+      projectDir: resolvedProject?.projectDir ?? path.dirname(entryPath),
+      extraNodeModulesDirs: options.extraNodeModulesDirs,
+      frameworkBuildDir: options.frameworkBuildDir,
+      pipelineReason: resolvedPipeline.reason,
+      width: logicalWidth,
+      height: logicalHeight,
+      scale,
+      safeArea: options.safeArea ?? device.safeArea,
+      backgroundColor,
+      includeStatusBar: options.includeStatusBar,
+    });
+    screenLayout = fwResult.layoutTree;
+    render = fwResult.render;
+    frameworkInfo = fwResult.framework;
+  } else {
+    const legacyResult = await renderReactNativeScene(sceneTree, {
+      width: logicalWidth,
+      height: logicalHeight,
+      scale,
+      backgroundColor,
+      includeStatusBar: options.includeStatusBar,
+    });
+    screenLayout = legacyResult.layoutTree;
+    render = legacyResult.render;
+  }
 
   if (options.outputPngPath) {
     const outPath = path.resolve(options.outputPngPath);
@@ -951,5 +1320,6 @@ export async function runReactNativeApp(
     render,
     outputPngPath: options.outputPngPath ? path.resolve(options.outputPngPath) : undefined,
     gradeReport,
+    framework: frameworkInfo,
   };
 }

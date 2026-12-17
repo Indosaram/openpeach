@@ -2552,10 +2552,16 @@ export function createProjectResolverPlugin(
                       : null;
                   };
                 }
-                export function useNavigation() { return { navigate() {}, goBack() {}, setOptions() {} }; }
+                export const NavigationContext = React.createContext(undefined);
+                export const NavigationRouteContext = React.createContext(undefined);
+                export function useNavigation() {
+                  return React.useContext(NavigationContext) ?? { navigate() {}, goBack() {}, setOptions() {}, addListener() { return () => {}; }, getParent() { return undefined; }, getState() { return { index: 0, routes: [] }; }, isFocused() { return true; } };
+                }
                 export function useTheme() { return DefaultTheme; }
-                export function useRoute() { return { name: 'Home', params: {} }; }
-                export default { DefaultTheme, DarkTheme, NavigationContainer, createStaticNavigation, useNavigation, useTheme, useRoute };
+                export function useRoute() {
+                  return React.useContext(NavigationRouteContext) ?? { key: 'Home-0', name: 'Home', params: {} };
+                }
+                export default { DefaultTheme, DarkTheme, NavigationContainer, NavigationContext, NavigationRouteContext, createStaticNavigation, useNavigation, useTheme, useRoute };
               `,
               loader: 'js',
             };
@@ -2565,7 +2571,20 @@ export function createProjectResolverPlugin(
             return {
               contents: `
                 import React from 'react';
+                import * as ReactNavigationNative from '@react-navigation/native';
                 import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                const NavContext = ReactNavigationNative.NavigationContext;
+                const RouteContext = ReactNavigationNative.NavigationRouteContext;
+                function wrapWithNavContexts(element, navProp, routeProp) {
+                  let wrapped = element;
+                  if (RouteContext && RouteContext.Provider) {
+                    wrapped = React.createElement(RouteContext.Provider, { value: routeProp }, wrapped);
+                  }
+                  if (NavContext && NavContext.Provider) {
+                    wrapped = React.createElement(NavContext.Provider, { value: navProp }, wrapped);
+                  }
+                  return wrapped;
+                }
                 export function createNativeStackNavigator(config = {}) {
                   const screens = config?.screens ?? {};
                   const entries = Object.entries(screens);
@@ -2578,26 +2597,89 @@ export function createProjectResolverPlugin(
                     return React.createElement(View, { style: { flex: 1 } }, React.createElement(Target, props));
                   }
                   function Screen() { return null; }
+                  function Group() { return null; }
+                  function flattenScreens(children, inheritedOptions) {
+                    const result = [];
+                    React.Children.forEach(children, (child) => {
+                      if (!child || !React.isValidElement(child)) return;
+                      if (child.type === React.Fragment) {
+                        result.push(...flattenScreens(child.props?.children, inheritedOptions));
+                      } else if (child.type === Group) {
+                        const groupOpts = child.props?.screenOptions;
+                        const merged = groupOpts
+                          ? (inheritedOptions ? [inheritedOptions, groupOpts] : [groupOpts])
+                          : inheritedOptions;
+                        result.push(...flattenScreens(child.props?.children, merged));
+                      } else {
+                        result.push({ element: child, groupOptions: inheritedOptions });
+                      }
+                    });
+                    return result;
+                  }
+                  function resolveOpts(optOrFn, navProp, routeProp) {
+                    if (!optOrFn) return {};
+                    if (typeof optOrFn === 'function') {
+                      try { return optOrFn({ navigation: navProp, route: routeProp }) || {}; } catch { return {}; }
+                    }
+                    return typeof optOrFn === 'object' ? optOrFn : {};
+                  }
                   function Navigator(props = {}) {
-                    const childList = React.Children.toArray(props.children).filter(Boolean);
+                    const childEntries = flattenScreens(props.children, null);
                     const initialName = props.initialRouteName;
-                    const activeChild =
-                      (initialName ? childList.find((c) => c?.props?.name === initialName) : null) ??
-                      childList[0];
-                    if (!activeChild || !activeChild.props) return null;
+                    const activeEntry =
+                      (initialName ? childEntries.find((e) => e.element?.props?.name === initialName) : null) ??
+                      childEntries[0];
+                    if (!activeEntry || !activeEntry.element || !activeEntry.element.props) return null;
+                    const activeChild = activeEntry.element;
                     const Comp = activeChild.props.component;
-                    const navProp = { navigate() {}, goBack() {}, push() {}, replace() {}, setOptions() {} };
-                    const routeProp = { name: activeChild.props.name || 'Screen', params: activeChild.props.initialParams || {} };
+                    const routeName = activeChild.props.name || 'Screen';
+                    const routeProp = { key: routeName + '-0', name: routeName, params: activeChild.props.initialParams || {} };
+                    const navProp = {
+                      navigate() {},
+                      goBack() {},
+                      push() {},
+                      replace() {},
+                      setOptions() {},
+                      dispatch() {},
+                      addListener() { return () => {}; },
+                      removeListener() {},
+                      isFocused() { return true; },
+                      canGoBack() { return false; },
+                      getParent() { return undefined; },
+                      getState() { return { index: 0, routes: [routeProp], routeNames: [routeName], type: 'stack', stale: false, key: 'stack-0' }; },
+                    };
+                    const navOpts = resolveOpts(props.screenOptions, navProp, routeProp);
+                    const groupOptsList = Array.isArray(activeEntry.groupOptions)
+                      ? activeEntry.groupOptions.map((o) => resolveOpts(o, navProp, routeProp))
+                      : [];
+                    const screenOpts = resolveOpts(activeChild.props.options, navProp, routeProp);
+                    const contentStyles = [
+                      { flex: 1 },
+                      navOpts.contentStyle,
+                      ...groupOptsList.map((o) => o.contentStyle),
+                      screenOpts.contentStyle,
+                    ].filter(Boolean);
                     if (typeof Comp === 'function') {
                       return React.createElement(
                         View,
-                        { style: { flex: 1 } },
-                        React.createElement(Comp, { navigation: navProp, route: routeProp })
+                        { style: contentStyles },
+                        wrapWithNavContexts(
+                          React.createElement(Comp, { navigation: navProp, route: routeProp }),
+                          navProp,
+                          routeProp
+                        )
                       );
                     }
-                    return React.createElement(View, { style: { flex: 1 } }, activeChild.props.children ?? null);
+                    const renderChild = typeof activeChild.props.children === 'function'
+                      ? activeChild.props.children({ navigation: navProp, route: routeProp })
+                      : (activeChild.props.children ?? null);
+                    return React.createElement(
+                      View,
+                      { style: contentStyles },
+                      wrapWithNavContexts(renderChild, navProp, routeProp)
+                    );
                   }
-                  return { config, Component: NativeStackComponent, Navigator, Screen };
+                  return { config, Component: NativeStackComponent, Navigator, Screen, Group };
                 }
                 export const createStackNavigator = createNativeStackNavigator;
                 export default { createNativeStackNavigator, createStackNavigator };

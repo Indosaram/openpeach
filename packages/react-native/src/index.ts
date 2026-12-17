@@ -732,6 +732,30 @@ export function SafeAreaView(
   };
 }
 
+export interface KeyboardAvoidingViewProps extends ViewProps {
+  behavior?: 'height' | 'position' | 'padding';
+  contentContainerStyle?: StyleProp;
+  enabled?: boolean;
+  keyboardVerticalOffset?: number;
+}
+
+export function KeyboardAvoidingView(
+  props: KeyboardAvoidingViewProps = {},
+  ...children: SceneChild[]
+): SceneNode {
+  const {
+    behavior: _behavior,
+    contentContainerStyle,
+    enabled: _enabled,
+    keyboardVerticalOffset: _keyboardVerticalOffset,
+    ...rest
+  } = props;
+  const viewProps: ViewProps = contentContainerStyle
+    ? { ...rest, style: [rest.style, contentContainerStyle] }
+    : rest;
+  return View(viewProps, ...children);
+}
+
 export type StatusBarStyle = 'default' | 'light-content' | 'dark-content';
 
 // Libraries/Components/StatusBar/StatusBar.js: every mounted <StatusBar> pushes its props on a stack

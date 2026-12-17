@@ -1481,25 +1481,51 @@ export function useHandler<
   };
 }
 
+export interface ReanimatedEventHandler<T extends object = Record<string, unknown>> {
+  (event: T): void;
+  registerForEvents: (viewTag: number, fallbackEventName?: string) => void;
+  unregisterFromEvents: (viewTag: number) => void;
+  workletEventHandler: {
+    registerForEvents: (viewTag: number, fallbackEventName?: string) => void;
+    unregisterFromEvents: (viewTag: number) => void;
+    updateWorklet: (worklet: unknown) => void;
+  };
+}
+
+function attachEventHandlerMethods<T extends object>(
+  fn: (event: T) => void
+): ReanimatedEventHandler<T> {
+  const noop = () => {};
+  const annotated = fn as ReanimatedEventHandler<T>;
+  annotated.registerForEvents = noop;
+  annotated.unregisterFromEvents = noop;
+  annotated.workletEventHandler = {
+    registerForEvents: noop,
+    unregisterFromEvents: noop,
+    updateWorklet: noop,
+  };
+  return annotated;
+}
+
 export function useEvent<T extends object = Record<string, unknown>>(
   handler: (event: T) => void,
   _eventNames?: readonly string[],
   _rebuild?: boolean
-): (event: T) => void {
+): ReanimatedEventHandler<T> {
   if (!isInsideReactRender()) {
-    return (event: T) => {
+    return attachEventHandlerMethods((event: T) => {
       handler(event);
-    };
+    });
   }
 
   const handlerRef = useRef(handler);
   handlerRef.current = handler;
 
-  const stableCallbackRef = useRef<((event: T) => void) | null>(null);
+  const stableCallbackRef = useRef<ReanimatedEventHandler<T> | null>(null);
   if (stableCallbackRef.current === null) {
-    stableCallbackRef.current = (event: T) => {
+    stableCallbackRef.current = attachEventHandlerMethods((event: T) => {
       handlerRef.current(event);
-    };
+    });
   }
 
   return stableCallbackRef.current;
