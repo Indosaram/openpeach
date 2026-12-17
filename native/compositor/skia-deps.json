@@ -1,0 +1,24 @@
+{
+  "version": "m144-e2e6623374-4",
+  "source": "https://github.com/JetBrains/skia-pack/releases/tag/m144-e2e6623374-4",
+  "artifacts": {
+    "darwin-arm64": {
+      "filename": "Skia-m144-e2e6623374-4-macos-Release-arm64.zip",
+      "url": "https://github.com/JetBrains/skia-pack/releases/download/m144-e2e6623374-4/Skia-m144-e2e6623374-4-macos-Release-arm64.zip",
+      "sha256": "5ec2f81f28bf79ce4b9fd744dd183b3f718cb72a742a8465ae44f395a7bfb411",
+      "size": 36214866
+    },
+    "linux-x64": {
+      "filename": "Skia-m144-e2e6623374-4-linux-Release-x64.zip",
+      "url": "https://github.com/JetBrains/skia-pack/releases/download/m144-e2e6623374-4/Skia-m144-e2e6623374-4-linux-Release-x64.zip",
+      "sha256": "895628ecaf8f60dee5b4c3b04574a290335408049110a008d79ad4668382a79b",
+      "size": 49703089
+    },
+    "linux-arm64": {
+      "filename": "Skia-m144-e2e6623374-4-linux-Release-arm64.zip",
+      "url": "https://github.com/JetBrains/skia-pack/releases/download/m144-e2e6623374-4/Skia-m144-e2e6623374-4-linux-Release-arm64.zip",
+      "sha256": "2c66dc45e6ede6fa87682d617a390059894592d3d0cd2d7f72afded830fb3a9e",
+      "size": 49598856
+    }
+  }
+}

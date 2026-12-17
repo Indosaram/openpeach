@@ -1,0 +1,391 @@
+#include "op_compositor.h"
+#include "op_commit.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                       \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " (" << #cond   \
+                << "): " << (msg) << "\n";                                     \
+      ++g_failures;                                                            \
+    }                                                                          \
+  } while (0)
+
+class CommitBuilder {
+ public:
+  explicit CommitBuilder(uint32_t seq) : seq_(seq) {
+    buf_.resize(OP_COMMIT_HEADER_SIZE, 0);
+  }
+
+  void beginRecord(uint16_t opcode) {
+    cur_rec_start_ = buf_.size();
+    appendU16(opcode);
+    appendU16(0);
+    appendU32(0);
+  }
+
+  void endRecord() {
+    while ((buf_.size() & 3u) != 0) buf_.push_back(0);
+    uint32_t rec_len = static_cast<uint32_t>(buf_.size() - cur_rec_start_);
+    std::memcpy(buf_.data() + cur_rec_start_ + 4, &rec_len, 4);
+    ++op_count_;
+  }
+
+  void appendU8(uint8_t v) { buf_.push_back(v); }
+  void appendU16(uint16_t v) {
+    size_t off = buf_.size();
+    buf_.resize(off + 2);
+    std::memcpy(buf_.data() + off, &v, 2);
+  }
+  void appendU32(uint32_t v) {
+    size_t off = buf_.size();
+    buf_.resize(off + 4);
+    std::memcpy(buf_.data() + off, &v, 4);
+  }
+  void appendF64(double v) {
+    size_t off = buf_.size();
+    buf_.resize(off + 8);
+    std::memcpy(buf_.data() + off, &v, 8);
+  }
+  void appendString(const std::string& s) {
+    appendU32(static_cast<uint32_t>(s.size()));
+    buf_.insert(buf_.end(), s.begin(), s.end());
+    while ((buf_.size() & 3u) != 0) buf_.push_back(0);
+  }
+
+  void addCreate(uint32_t id, uint32_t kind) {
+    beginRecord(OP_CODE_CREATE);
+    appendU32(id);
+    appendU32(kind);
+    endRecord();
+  }
+
+  void addInsert(uint32_t parent_id, uint32_t layer_id, uint32_t index) {
+    beginRecord(OP_CODE_INSERT);
+    appendU32(parent_id);
+    appendU32(layer_id);
+    appendU32(index);
+    endRecord();
+  }
+
+  void addSetRectLayer(uint32_t id, double x, double y, double w, double h,
+                       double r, double g, double b, double a, double radius) {
+    beginRecord(OP_CODE_SET_LAYER);
+    appendU32(id);
+    appendU32(4);  // bounds, position, background_color, corner_radius
+
+    appendU16(OP_FIELD_BOUNDS);
+    appendU8(OP_VT_RECT);
+    appendU8(0);
+    appendF64(0.0);
+    appendF64(0.0);
+    appendF64(w);
+    appendF64(h);
+
+    appendU16(OP_FIELD_POSITION);
+    appendU8(OP_VT_VEC2);
+    appendU8(0);
+    appendF64(x + w * 0.5);
+    appendF64(y + h * 0.5);
+
+    appendU16(OP_FIELD_BACKGROUND_COLOR);
+    appendU8(OP_VT_COLOR);
+    appendU8(0);
+    appendF64(r);
+    appendF64(g);
+    appendF64(b);
+    appendF64(a);
+
+    appendU16(OP_FIELD_CORNER_RADIUS);
+    appendU8(OP_VT_F64);
+    appendU8(0);
+    appendF64(radius);
+
+    endRecord();
+  }
+
+  void addSetPosition(uint32_t id, double cx, double cy) {
+    beginRecord(OP_CODE_SET_LAYER);
+    appendU32(id);
+    appendU32(1);
+    appendU16(OP_FIELD_POSITION);
+    appendU8(OP_VT_VEC2);
+    appendU8(0);
+    appendF64(cx);
+    appendF64(cy);
+    endRecord();
+  }
+
+  void addSetTextContent(uint32_t id, const std::string& text) {
+    beginRecord(OP_CODE_SET_CONTENT);
+    appendU32(id);
+    appendU32(OP_CONTENT_TEXT);
+    appendU32(OP_TEXT_ALIGN_LEFT);
+    appendU32(OP_LINE_BREAK_WORD_WRAP);
+    appendU32(1);  // number_of_lines
+    appendU32(1);  // run_count
+    appendF64(0.0);
+    appendF64(0.0);
+    appendF64(0.0);
+    appendF64(0.0);
+    appendString(text);
+    appendString("");  // system font
+    appendF64(18.0);
+    appendF64(0.0);
+    appendU32(0);
+    appendF64(1.0);
+    appendF64(1.0);
+    appendF64(1.0);
+    appendF64(1.0);
+    appendF64(0.0);
+    appendU32(0);
+    appendU32(0);
+    appendF64(0.0);
+    endRecord();
+  }
+
+  std::vector<uint8_t> finish() {
+    uint32_t magic = OP_COMMIT_MAGIC;
+    uint16_t major = OP_COMMIT_VERSION_MAJOR;
+    uint16_t minor = OP_COMMIT_VERSION_MINOR;
+    uint32_t header_size = OP_COMMIT_HEADER_SIZE;
+    uint32_t byte_len = static_cast<uint32_t>(buf_.size());
+    std::memcpy(buf_.data() + 0, &magic, 4);
+    std::memcpy(buf_.data() + 4, &major, 2);
+    std::memcpy(buf_.data() + 6, &minor, 2);
+    std::memcpy(buf_.data() + 8, &header_size, 4);
+    std::memcpy(buf_.data() + 12, &byte_len, 4);
+    std::memcpy(buf_.data() + 16, &op_count_, 4);
+    std::memcpy(buf_.data() + 20, &seq_, 4);
+    return buf_;
+  }
+
+ private:
+  uint32_t seq_ = 1;
+  uint32_t op_count_ = 0;
+  size_t cur_rec_start_ = 0;
+  std::vector<uint8_t> buf_;
+};
+
+void printStats(const char* label, const op_comp_stats_t& s) {
+  std::cout << "[" << label << "] op_comp_stats_t {"
+            << " struct_size=" << s.struct_size
+            << ", backend=" << op_comp_backend_name(s.backend_kind)
+            << " (" << s.backend_kind << ")"
+            << ", viewport=" << s.viewport_width << "x" << s.viewport_height
+            << ", surface_alloc_count=" << s.surface_alloc_count
+            << ", frame_count=" << s.frame_count
+            << ", layer_count=" << s.layer_count
+            << ", active_anim_count=" << s.active_anim_count
+            << ", commit_count=" << s.commit_count
+            << ", last_commit_seq=" << s.last_commit_seq
+            << ", cache_budget_bytes=" << s.cache_budget_bytes
+            << ", last_frame_ms=" << s.last_frame_ms
+            << ", last_frame_time_sec=" << s.last_frame_time_sec
+            << " }\n";
+}
+
+void testPersistentSurface120Frames() {
+  int32_t status = -999;
+  const uint32_t W = 390;
+  const uint32_t H = 844;
+  op_comp_handle_t comp = op_comp_create(W, H, 1.0f, OP_COMP_BACKEND_AUTO, &status);
+  CHECK(status == OP_COMP_OK && comp != nullptr, "op_comp_create should succeed");
+  if (!comp) return;
+
+  op_comp_stats_t stats{};
+  CHECK(op_comp_get_stats(comp, &stats) == OP_COMP_OK, "op_comp_get_stats should succeed");
+  CHECK(stats.struct_size == sizeof(op_comp_stats_t), "struct_size matches");
+  CHECK(stats.surface_alloc_count == 1, "initial surface_alloc_count == 1");
+
+  const char* env_backend = std::getenv("OPENPEACH_COMPOSITOR_BACKEND");
+#if defined(__APPLE__)
+  if (!env_backend || std::string(env_backend).empty() || std::string(env_backend) == "auto") {
+    CHECK(stats.backend_kind == OP_COMP_BACKEND_METAL,
+          "macOS default backend should be Metal");
+  }
+#endif
+  if (env_backend && std::string(env_backend) == "cpu") {
+    CHECK(stats.backend_kind == OP_COMP_BACKEND_CPU,
+          "OPENPEACH_COMPOSITOR_BACKEND=cpu must select CPU backend");
+  }
+
+  // Initial OPCM commit: root + colored card + text layer.
+  CommitBuilder init(1);
+  init.addCreate(1, OP_KIND_ROOT);
+  init.addSetRectLayer(1, 0, 0, W, H, 0.1, 0.1, 0.12, 1.0, 0.0);
+  init.addCreate(2, OP_KIND_LAYER);
+  init.addSetRectLayer(2, 20, 40, 200, 120, 0.2, 0.5, 0.95, 1.0, 16.0);
+  init.addInsert(1, 2, 0);
+  init.addCreate(3, OP_KIND_TEXT);
+  init.addSetRectLayer(3, 36, 70, 168, 40, 0.0, 0.0, 0.0, 0.0, 0.0);
+  init.addSetTextContent(3, "OpenPeach 120Hz");
+  init.addInsert(1, 3, 1);
+  auto initBuf = init.finish();
+
+  CHECK(op_comp_commit_and_render(comp, initBuf.data(), initBuf.size(), 0.0, OP_COMP_FLAG_NONE) ==
+            OP_COMP_OK,
+        "initial commit_and_render should succeed");
+
+  // Run 119 more frames (mix of commit_and_render and tick_and_render) -> 120 total frames.
+  for (uint32_t i = 1; i < 120; ++i) {
+    double t = static_cast<double>(i) / 120.0;
+    if ((i % 2) == 0) {
+      CommitBuilder upd(i + 1);
+      upd.addSetPosition(2, 120.0 + std::sin(t * 6.28318) * 10.0, 100.0);
+      auto buf = upd.finish();
+      CHECK(op_comp_commit_and_render(comp, buf.data(), buf.size(), t, OP_COMP_FLAG_NONE) ==
+                OP_COMP_OK,
+            "commit_and_render frame should succeed");
+    } else {
+      CHECK(op_comp_tick_and_render(comp, t, OP_COMP_FLAG_NONE) == OP_COMP_OK,
+            "tick_and_render frame should succeed");
+    }
+  }
+
+  CHECK(op_comp_get_stats(comp, &stats) == OP_COMP_OK, "get_stats after 120 frames");
+  printStats("120-frame-run", stats);
+
+  CHECK(stats.surface_alloc_count == 1,
+        "persistent SkSurface must be reused across 120 frames (surface_alloc_count == 1)");
+  CHECK(stats.frame_count == 120, "frame_count must be 120");
+  CHECK(stats.layer_count == 3, "layer_count must be 3");
+
+  // No-op resize must keep surface_alloc_count == 1.
+  CHECK(op_comp_resize(comp, W, H, 1.0f) == OP_COMP_OK, "same-size resize should succeed");
+  CHECK(op_comp_get_stats(comp, &stats) == OP_COMP_OK, "get_stats after no-op resize");
+  CHECK(stats.surface_alloc_count == 1, "no-op resize must not reallocate SkSurface");
+
+  // Read RGBA pixels into caller-owned reusable buffer.
+  std::vector<uint8_t> pixels(static_cast<size_t>(W) * H * 4u, 0);
+  CHECK(op_comp_read_pixels(comp, pixels.data(), pixels.size()) == OP_COMP_OK,
+        "op_comp_read_pixels should succeed");
+
+  // Sample center of blue card (around x=120, y=100) -> blue channel should dominate.
+  const size_t idx = (100u * W + 120u) * 4u;
+  CHECK(pixels[idx + 2] > 180 && pixels[idx + 3] == 255,
+        "rendered card pixel should have expected blue channel and opaque alpha");
+
+  // Opt-in PNG encode + op_comp_free_buf.
+  uint8_t* png_ptr = nullptr;
+  size_t png_len = 0;
+  CHECK(op_comp_encode_png(comp, &png_ptr, &png_len) == OP_COMP_OK,
+        "op_comp_encode_png should succeed");
+  CHECK(png_ptr != nullptr && png_len > 64, "encoded PNG should be non-empty");
+  if (png_ptr && png_len >= 8) {
+    const uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    CHECK(std::memcmp(png_ptr, png_sig, 8) == 0, "PNG magic header must match");
+  }
+  op_comp_free_buf(png_ptr);
+
+  // Actual resize increments surface_alloc_count to 2.
+  CHECK(op_comp_resize(comp, 400, 800, 1.0f) == OP_COMP_OK, "actual resize should succeed");
+  CHECK(op_comp_get_stats(comp, &stats) == OP_COMP_OK, "get_stats after actual resize");
+  CHECK(stats.surface_alloc_count == 2, "actual resize should increment surface_alloc_count to 2");
+
+  // Invalid 0x0 resize must fail cleanly without destroying surface.
+  CHECK(op_comp_resize(comp, 0, 0, 1.0f) == OP_COMP_ERR_INVALID_VIEWPORT,
+        "0x0 resize must return OP_COMP_ERR_INVALID_VIEWPORT");
+
+  op_comp_destroy(comp);
+}
+
+void testEdgeCasesAndCpuDeterminism() {
+  // 1. Zero-dimension / invalid viewport rejection (no SIGSEGV/abort).
+  int32_t status = 0;
+  CHECK(op_comp_create(0, 0, 1.0f, OP_COMP_BACKEND_AUTO, &status) == nullptr &&
+            status == OP_COMP_ERR_INVALID_VIEWPORT,
+        "0x0 viewport must return nullptr + OP_COMP_ERR_INVALID_VIEWPORT");
+  CHECK(op_comp_create(390, 0, 1.0f, OP_COMP_BACKEND_AUTO, &status) == nullptr &&
+            status == OP_COMP_ERR_INVALID_VIEWPORT,
+        "390x0 viewport must return OP_COMP_ERR_INVALID_VIEWPORT");
+  CHECK(op_comp_create(0, 844, 1.0f, OP_COMP_BACKEND_AUTO, &status) == nullptr &&
+            status == OP_COMP_ERR_INVALID_VIEWPORT,
+        "0x844 viewport must return OP_COMP_ERR_INVALID_VIEWPORT");
+  CHECK(op_comp_create(100, 100, 0.0f, OP_COMP_BACKEND_AUTO, &status) == nullptr &&
+            status == OP_COMP_ERR_INVALID_VIEWPORT,
+        "scale=0 must return OP_COMP_ERR_INVALID_VIEWPORT");
+
+  // 2. Deterministic SIMD CPU smoke path across two independent instances.
+  auto renderCpuOnce = [&]() -> std::vector<uint8_t> {
+    int32_t st = 0;
+    op_comp_handle_t c = op_comp_create(128, 128, 1.0f, OP_COMP_BACKEND_CPU, &st);
+    CHECK(st == OP_COMP_OK && c != nullptr, "CPU backend create should succeed");
+    if (!c) return {};
+
+    CommitBuilder cb(1);
+    cb.addCreate(1, OP_KIND_ROOT);
+    cb.addSetRectLayer(1, 0, 0, 128, 128, 0.05, 0.08, 0.12, 1.0, 0.0);
+    cb.addCreate(2, OP_KIND_LAYER);
+    cb.addSetRectLayer(2, 16, 16, 96, 96, 0.9, 0.3, 0.2, 1.0, 12.0);
+    cb.addInsert(1, 2, 0);
+    auto buf = cb.finish();
+
+    CHECK(op_comp_commit_and_render(c, buf.data(), buf.size(), 0.0, OP_COMP_FLAG_NONE) ==
+              OP_COMP_OK,
+          "CPU commit_and_render should succeed");
+
+    // 3. Malformed OPCM inputs must fail cleanly.
+    const uint8_t bad_magic[24] = {'B', 'A', 'D', '!', 1, 0, 0, 0};
+    CHECK(op_comp_commit_and_render(c, bad_magic, sizeof(bad_magic), 0.1, 0) ==
+              OP_COMP_ERR_INVALID_COMMIT,
+          "bad OPCM magic must return OP_COMP_ERR_INVALID_COMMIT");
+    CHECK(op_comp_commit_and_render(c, nullptr, 16, 0.1, 0) == OP_COMP_ERR_INVALID_COMMIT,
+          "null commit_ptr with non-zero len must return OP_COMP_ERR_INVALID_COMMIT");
+    const uint8_t truncated[8] = {'O', 'P', 'C', 'M', 1, 0, 0, 0};
+    CHECK(op_comp_commit_and_render(c, truncated, sizeof(truncated), 0.1, 0) ==
+              OP_COMP_ERR_INVALID_COMMIT,
+          "truncated OPCM header must return OP_COMP_ERR_INVALID_COMMIT");
+
+    // 4. Undersized pixel buffer rejection.
+    uint8_t tiny[16];
+    CHECK(op_comp_read_pixels(c, tiny, sizeof(tiny)) == OP_COMP_ERR_BUFFER_TOO_SMALL,
+          "undersized pixel buffer must return OP_COMP_ERR_BUFFER_TOO_SMALL");
+
+    op_comp_stats_t s{};
+    CHECK(op_comp_get_stats(c, &s) == OP_COMP_OK, "CPU get_stats");
+    CHECK(s.backend_kind == OP_COMP_BACKEND_CPU, "CPU stats backend_kind == CPU");
+    CHECK(s.surface_alloc_count == 1, "CPU surface_alloc_count == 1");
+    printStats("cpu-smoke", s);
+
+    std::vector<uint8_t> out(128u * 128u * 4u, 0);
+    CHECK(op_comp_read_pixels(c, out.data(), out.size()) == OP_COMP_OK, "CPU read_pixels");
+    op_comp_destroy(c);
+    return out;
+  };
+
+  auto runA = renderCpuOnce();
+  auto runB = renderCpuOnce();
+  CHECK(!runA.empty() && runA == runB, "SIMD CPU rendering must be bit-identical across runs");
+
+  // 5. Null-handle safety.
+  op_comp_destroy(nullptr);
+  op_comp_free_buf(nullptr);
+  CHECK(op_comp_tick_and_render(nullptr, 0.0, 0) == OP_COMP_ERR_INVALID_ARG,
+        "null handle tick returns INVALID_ARG");
+}
+
+}  // namespace
+
+int main() {
+  testPersistentSurface120Frames();
+  testEdgeCasesAndCpuDeterminism();
+  if (g_failures != 0) {
+    std::cerr << "op_compositor_tests FAILED with " << g_failures << " failure(s)\n";
+    return 1;
+  }
+  std::cout << "op_compositor_tests PASSED (all assertions green)\n";
+  return 0;
+}
