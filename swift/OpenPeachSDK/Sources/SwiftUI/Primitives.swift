@@ -1,0 +1,609 @@
+import CoreGraphics
+import Foundation
+import QuartzCore
+import UIKit
+
+// MARK: - Text
+
+public struct Text: View {
+    public typealias Body = Never
+    public let content: String
+    internal var fontOverride: Font?
+    internal var foregroundColorOverride: UIColor?
+    internal var isBold: Bool = false
+    internal var isItalic: Bool = false
+
+    public init(_ content: String) {
+        self.content = content
+    }
+
+    public init<S: StringProtocol>(_ content: S) {
+        self.content = String(content)
+    }
+
+    public init(verbatim content: String) {
+        self.content = content
+    }
+
+    public var body: Never { fatalError("Text is a primitive view") }
+
+    public func font(_ font: Font?) -> Text {
+        var copy = self
+        copy.fontOverride = font
+        return copy
+    }
+
+    public func foregroundColor(_ color: Color?) -> Text {
+        var copy = self
+        copy.foregroundColorOverride = color?.uiColor
+        return copy
+    }
+
+    public func bold() -> Text {
+        var copy = self
+        copy.isBold = true
+        return copy
+    }
+
+    public func italic() -> Text {
+        var copy = self
+        copy.isItalic = true
+        return copy
+    }
+}
+
+// MARK: - Image
+
+public struct Image: View {
+    public typealias Body = Never
+
+    public enum Source: Sendable {
+        case named(String)
+        case system(String)
+        case uiImage(UIImage)
+    }
+
+    public let source: Source
+    internal var isResizable: Bool = false
+    internal var renderingMode: UIImage.RenderingMode?
+
+    public init(_ name: String) {
+        self.source = .named(name)
+    }
+
+    public init(systemName: String) {
+        self.source = .system(systemName)
+    }
+
+    public init(uiImage: UIImage) {
+        self.source = .uiImage(uiImage)
+    }
+
+    public var body: Never { fatalError("Image is a primitive view") }
+
+    public func resizable() -> Image {
+        var copy = self
+        copy.isResizable = true
+        return copy
+    }
+
+    public func renderingMode(_ mode: UIImage.RenderingMode?) -> Image {
+        var copy = self
+        copy.renderingMode = mode
+        return copy
+    }
+}
+
+// MARK: - Spacer & Divider
+
+public struct Spacer: View {
+    public typealias Body = Never
+    public let minLength: CGFloat?
+
+    public init() {
+        self.minLength = nil
+    }
+
+    public init(minLength: CGFloat) {
+        self.minLength = minLength
+    }
+
+    public var body: Never { fatalError("Spacer is a primitive view") }
+}
+
+public struct Divider: View {
+    public typealias Body = Never
+    public init(_op: _OpenPeachInitTag = .init()) { _ = _op }
+    public var body: Never { fatalError("Divider is a primitive view") }
+}
+
+// MARK: - Stacks
+
+public struct VStack<Content: View>: View {
+    public typealias Body = Never
+    public let alignment: HorizontalAlignment
+    public let spacing: CGFloat?
+    public let content: Content
+
+    public init(
+        alignment: HorizontalAlignment = .center,
+        spacing: CGFloat? = nil,
+        _op: _OpenPeachInitTag = .init(),
+        @ViewBuilder content: () -> Content
+    ) {
+        _ = _op
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: Never { fatalError("VStack is a primitive view") }
+}
+
+public struct HStack<Content: View>: View {
+    public typealias Body = Never
+    public let alignment: VerticalAlignment
+    public let spacing: CGFloat?
+    public let content: Content
+
+    public init(
+        alignment: VerticalAlignment = .center,
+        spacing: CGFloat? = nil,
+        _op: _OpenPeachInitTag = .init(),
+        @ViewBuilder content: () -> Content
+    ) {
+        _ = _op
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: Never { fatalError("HStack is a primitive view") }
+}
+
+public struct ZStack<Content: View>: View {
+    public typealias Body = Never
+    public let alignment: Alignment
+    public let content: Content
+
+    public init(
+        alignment: Alignment = .center,
+        _op: _OpenPeachInitTag = .init(),
+        @ViewBuilder content: () -> Content
+    ) {
+        _ = _op
+        self.alignment = alignment
+        self.content = content()
+    }
+
+    public var body: Never { fatalError("ZStack is a primitive view") }
+}
+
+public struct LazyVStack<Content: View>: View {
+    public typealias Body = Never
+    public let alignment: HorizontalAlignment
+    public let spacing: CGFloat?
+    public let content: Content
+
+    public init(
+        alignment: HorizontalAlignment = .center,
+        spacing: CGFloat? = nil,
+        _op: _OpenPeachInitTag = .init(),
+        @ViewBuilder content: () -> Content
+    ) {
+        _ = _op
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: Never { fatalError("LazyVStack is a primitive view") }
+}
+
+public struct LazyHStack<Content: View>: View {
+    public typealias Body = Never
+    public let alignment: VerticalAlignment
+    public let spacing: CGFloat?
+    public let content: Content
+
+    public init(
+        alignment: VerticalAlignment = .center,
+        spacing: CGFloat? = nil,
+        _op: _OpenPeachInitTag = .init(),
+        @ViewBuilder content: () -> Content
+    ) {
+        _ = _op
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: Never { fatalError("LazyHStack is a primitive view") }
+}
+
+// MARK: - ScrollView, List & Section
+
+public struct ScrollView<Content: View>: View {
+    public typealias Body = Never
+    public let axes: Axis.Set
+    public let showsIndicators: Bool
+    public let content: Content
+
+    public init(
+        _ axes: Axis.Set = .vertical,
+        showsIndicators: Bool = true,
+        _op: _OpenPeachInitTag = .init(),
+        @ViewBuilder content: () -> Content
+    ) {
+        _ = _op
+        self.axes = axes
+        self.showsIndicators = showsIndicators
+        self.content = content()
+    }
+
+    public var body: Never { fatalError("ScrollView is a primitive view") }
+}
+
+public struct Section<Parent: View, Content: View, Footer: View>: View {
+    public typealias Body = Never
+    public let header: Parent
+    public let content: Content
+    public let footer: Footer
+
+    public init(
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder header: () -> Parent,
+        @ViewBuilder footer: () -> Footer
+    ) {
+        self.header = header()
+        self.content = content()
+        self.footer = footer()
+    }
+
+    public init(
+        header: Parent,
+        footer: Footer,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.header = header
+        self.content = content()
+        self.footer = footer
+    }
+
+    public var body: Never { fatalError("Section is a primitive view") }
+}
+
+extension Section where Parent == EmptyView, Footer == EmptyView {
+    public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content) {
+        _ = _op
+        self.header = EmptyView()
+        self.content = content()
+        self.footer = EmptyView()
+    }
+}
+
+extension Section where Parent == Text, Footer == EmptyView {
+    public init(_ header: String, _op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content) {
+        _ = _op
+        self.header = Text(header)
+        self.content = content()
+        self.footer = EmptyView()
+    }
+}
+
+extension Section where Footer == EmptyView {
+    public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content, @ViewBuilder header: () -> Parent) {
+        _ = _op
+        self.header = header()
+        self.content = content()
+        self.footer = EmptyView()
+    }
+}
+
+public struct List<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+
+    public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content) {
+        _ = _op
+        self.content = content()
+    }
+
+    public var body: Never { fatalError("List is a primitive view") }
+}
+
+extension List {
+    public init<Data: RandomAccessCollection, ID: Hashable, RowContent: View>(
+        _ data: Data,
+        id: KeyPath<Data.Element, ID>,
+        @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
+    ) where Content == ForEach<Data, ID, RowContent> {
+        self.content = ForEach(data, id: id, content: rowContent)
+    }
+
+    public init<Data: RandomAccessCollection, RowContent: View>(
+        _ data: Data,
+        @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
+    ) where Data.Element: Identifiable, Content == ForEach<Data, Data.Element.ID, RowContent> {
+        self.content = ForEach(data, content: rowContent)
+    }
+}
+
+// MARK: - Navigation & Toolbar
+
+public struct NavigationPath: Equatable {
+    private var elements: [AnyHashable] = []
+
+    public init() {}
+
+    public var count: Int { elements.count }
+    public var isEmpty: Bool { elements.isEmpty }
+
+    public mutating func append<V: Hashable>(_ value: V) {
+        elements.append(AnyHashable(value))
+    }
+
+    public mutating func removeLast(_ k: Int = 1) {
+        let countToRemove = min(max(0, k), elements.count)
+        elements.removeLast(countToRemove)
+    }
+}
+
+public struct NavigationStack<Content: View>: View {
+    public typealias Body = Never
+    public let root: Content
+
+    public init(@ViewBuilder root: () -> Content) {
+        self.root = root()
+    }
+
+    public init(path: Binding<NavigationPath>, @ViewBuilder root: () -> Content) {
+        _ = path
+        self.root = root()
+    }
+
+    public var body: Never { fatalError("NavigationStack is a primitive view") }
+}
+
+public struct NavigationView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: Never { fatalError("NavigationView is a primitive view") }
+}
+
+public struct NavigationLink<Label: View, Destination: View>: View {
+    public typealias Body = Never
+    public let destination: () -> Destination
+    public let label: Label
+
+    public init(
+        @ViewBuilder destination: @escaping () -> Destination,
+        @ViewBuilder label: () -> Label
+    ) {
+        self.destination = destination
+        self.label = label()
+    }
+
+    public init(
+        destination: Destination,
+        @ViewBuilder label: () -> Label
+    ) {
+        self.destination = { destination }
+        self.label = label()
+    }
+
+    public var body: Never { fatalError("NavigationLink is a primitive view") }
+}
+
+extension NavigationLink where Label == Text {
+    public init(_ title: String, @ViewBuilder destination: @escaping () -> Destination) {
+        self.destination = destination
+        self.label = Text(title)
+    }
+
+    public init(_ title: String, destination: Destination) {
+        self.destination = { destination }
+        self.label = Text(title)
+    }
+}
+
+public enum ToolbarItemPlacement: Equatable, Hashable, Sendable {
+    case automatic
+    case navigationBarLeading
+    case navigationBarTrailing
+    case topBarLeading
+    case topBarTrailing
+    case primaryAction
+    case cancellationAction
+    case confirmationAction
+    case principal
+}
+
+public struct ToolbarItem {
+    public let placement: ToolbarItemPlacement
+    internal let titleText: String?
+    internal let action: (() -> Void)?
+    internal let contentView: AnyView
+
+    public init<Content: View>(
+        placement: ToolbarItemPlacement = .automatic,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.placement = placement
+        let built = content()
+        self.contentView = AnyView(built)
+        if let btn = built as? _ToolbarButtonExtractable {
+            self.titleText = btn._toolbarTitle
+            self.action = btn._toolbarAction
+        } else if let txt = built as? Text {
+            self.titleText = txt.content
+            self.action = nil
+        } else {
+            self.titleText = nil
+            self.action = nil
+        }
+    }
+}
+
+internal protocol _ToolbarButtonExtractable {
+    var _toolbarTitle: String? { get }
+    var _toolbarAction: (() -> Void)? { get }
+}
+
+@resultBuilder
+public struct ToolbarContentBuilder {
+    public static func buildBlock(_ items: ToolbarItem...) -> [ToolbarItem] {
+        items
+    }
+}
+
+// MARK: - Controls: Button, Toggle, TextField, Label, ProgressView, Slider
+
+public struct Button<Label: View>: View, _ToolbarButtonExtractable {
+    public typealias Body = Never
+    public let action: () -> Void
+    public let label: Label
+
+    public init(action: @escaping () -> Void, @ViewBuilder label: () -> Label) {
+        self.action = action
+        self.label = label()
+    }
+
+    public var body: Never { fatalError("Button is a primitive view") }
+
+    internal var _toolbarTitle: String? {
+        (label as? Text)?.content
+    }
+
+    internal var _toolbarAction: (() -> Void)? {
+        action
+    }
+}
+
+extension Button where Label == Text {
+    public init(_ title: String, action: @escaping () -> Void) {
+        self.action = action
+        self.label = Text(title)
+    }
+}
+
+public struct Toggle<Label: View>: View {
+    public typealias Body = Never
+    public let isOn: Binding<Bool>
+    public let label: Label
+
+    public init(isOn: Binding<Bool>, @ViewBuilder label: () -> Label) {
+        self.isOn = isOn
+        self.label = label()
+    }
+
+    public var body: Never { fatalError("Toggle is a primitive view") }
+}
+
+extension Toggle where Label == Text {
+    public init(_ title: String, isOn: Binding<Bool>) {
+        self.isOn = isOn
+        self.label = Text(title)
+    }
+}
+
+public struct TextField: View {
+    public typealias Body = Never
+    public let placeholder: String
+    public let text: Binding<String>
+
+    public init(_ title: String, text: Binding<String>) {
+        self.placeholder = title
+        self.text = text
+    }
+
+    public var body: Never { fatalError("TextField is a primitive view") }
+}
+
+public struct SecureField: View {
+    public typealias Body = Never
+    public let placeholder: String
+    public let text: Binding<String>
+
+    public init(_ title: String, text: Binding<String>) {
+        self.placeholder = title
+        self.text = text
+    }
+
+    public var body: Never { fatalError("SecureField is a primitive view") }
+}
+
+public struct Label<Title: View, Icon: View>: View {
+    public let title: Title
+    public let icon: Icon
+
+    public init(@ViewBuilder title: () -> Title, @ViewBuilder icon: () -> Icon) {
+        self.title = title()
+        self.icon = icon()
+    }
+
+    public var body: some View {
+        HStack(spacing: 8) {
+            icon
+            title
+        }
+    }
+}
+
+extension Label where Title == Text, Icon == Image {
+    public init(_ title: String, systemImage: String) {
+        self.title = Text(title)
+        self.icon = Image(systemName: systemImage)
+    }
+}
+
+public struct ProgressView: View {
+    public typealias Body = Never
+    public let value: Double?
+    public let total: Double
+
+    public init() {
+        self.value = nil
+        self.total = 1.0
+    }
+
+    public init(value: Double, total: Double = 1.0) {
+        self.value = value
+        self.total = total
+    }
+
+    public var body: Never { fatalError("ProgressView is a primitive view") }
+}
+
+// MARK: - GeometryReader
+
+public struct GeometryProxy: Sendable {
+    public let size: CGSize
+    public let safeAreaInsets: EdgeInsets
+
+    public init(size: CGSize, safeAreaInsets: EdgeInsets = EdgeInsets()) {
+        self.size = size
+        self.safeAreaInsets = safeAreaInsets
+    }
+
+    public func frame(in coordinateSpace: CoordinateSpace) -> CGRect {
+        _ = coordinateSpace
+        return CGRect(origin: .zero, size: size)
+    }
+}
+
+public struct GeometryReader<Content: View>: View {
+    public typealias Body = Never
+    public let content: (GeometryProxy) -> Content
+
+    public init(@ViewBuilder content: @escaping (GeometryProxy) -> Content) {
+        self.content = content
+    }
+
+    public var body: Never { fatalError("GeometryReader is a primitive view") }
+}

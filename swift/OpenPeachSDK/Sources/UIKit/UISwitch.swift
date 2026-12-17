@@ -1,0 +1,152 @@
+import CoreGraphics
+import Foundation
+import QuartzCore
+
+/// Clean-room `UISwitch` backed by a capsule track `CALayer` and circular thumb `CALayer`.
+@MainActor
+open class UISwitch: UIView {
+    public static let defaultSize = CGSize(width: 51, height: 31)
+    private static let thumbInset: CGFloat = 2
+
+    // MARK: - Backing Layers
+
+    public let trackLayer: CALayer = CALayer()
+    public let thumbLayer: CALayer = CALayer()
+
+    // MARK: - Properties
+
+    private var _isOn: Bool = false
+
+    open var isOn: Bool {
+        get { _isOn }
+        set { setOn(newValue, animated: false) }
+    }
+
+    open var onTintColor: UIColor? {
+        didSet { _updateAppearance() }
+    }
+
+    open var offTintColor: UIColor = .systemFill {
+        didSet { _updateAppearance() }
+    }
+
+    open var thumbTintColor: UIColor? {
+        didSet { _updateAppearance() }
+    }
+
+    open var isEnabled: Bool = true {
+        didSet {
+            isUserInteractionEnabled = isEnabled
+            alpha = isEnabled ? 1.0 : 0.5
+        }
+    }
+
+    /// Closure invoked whenever the user toggles the switch.
+    open var onValueChanged: ((UISwitch) -> Void)?
+
+    // MARK: - Initialization
+
+    public override init(frame: CGRect) {
+        let initialFrame = frame.size == .zero
+            ? CGRect(origin: frame.origin, size: Self.defaultSize)
+            : frame
+        super.init(frame: initialFrame)
+        _setupLayers()
+        _setupTapGesture()
+    }
+
+    private func _setupLayers() {
+        backgroundColor = .clear
+        isOpaque = false
+
+        layer.addSublayer(trackLayer)
+
+        thumbLayer.shadowColor = UIColor.black.cgColor
+        thumbLayer.shadowOpacity = 0.18
+        thumbLayer.shadowRadius = 2.0
+        thumbLayer.shadowOffset = CGSize(width: 0, height: 1.5)
+        layer.addSublayer(thumbLayer)
+
+        _updateAppearance()
+        _layoutSwitchLayers()
+    }
+
+    private func _setupTapGesture() {
+        let tap = UITapGestureRecognizer { [weak self] _ in
+            self?.toggle()
+        }
+        addGestureRecognizer(tap)
+    }
+
+    // MARK: - State Changes
+
+    open func setOn(_ on: Bool, animated: Bool) {
+        let changed = (_isOn != on)
+        _isOn = on
+        guard changed || thumbLayer.bounds.size == .zero else {
+            _updateAppearance()
+            return
+        }
+        if animated {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.22)
+            _updateAppearance()
+            _layoutSwitchLayers()
+            CATransaction.commit()
+        } else {
+            _updateAppearance()
+            _layoutSwitchLayers()
+        }
+    }
+
+    /// Toggles `isOn` and invokes `onValueChanged` when enabled.
+    public func toggle(animated: Bool = true) {
+        guard isEnabled else { return }
+        setOn(!_isOn, animated: animated)
+        onValueChanged?(self)
+    }
+
+    // MARK: - Sizing & Layout
+
+    open override var intrinsicContentSize: CGSize {
+        Self.defaultSize
+    }
+
+    open override func sizeThatFits(_ size: CGSize) -> CGSize {
+        _ = size
+        return Self.defaultSize
+    }
+
+    open override func layoutSubviews() {
+        super.layoutSubviews()
+        _layoutSwitchLayers()
+    }
+
+    open override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        _updateAppearance()
+    }
+
+    private func _updateAppearance() {
+        let trackColor = _isOn ? (onTintColor ?? .systemGreen) : offTintColor
+        trackLayer.backgroundColor = trackColor.resolvedColor(with: traitCollection).cgColor
+
+        let thumbColor = thumbTintColor ?? .white
+        thumbLayer.backgroundColor = thumbColor.resolvedColor(with: traitCollection).cgColor
+    }
+
+    private func _layoutSwitchLayers() {
+        let w = bounds.width > 0 ? bounds.width : Self.defaultSize.width
+        let h = bounds.height > 0 ? bounds.height : Self.defaultSize.height
+
+        trackLayer.frame = CGRect(x: 0, y: 0, width: w, height: h)
+        trackLayer.cornerRadius = h / 2
+
+        let thumbDiameter = max(0, h - Self.thumbInset * 2)
+        let thumbX: CGFloat = _isOn
+            ? max(Self.thumbInset, w - Self.thumbInset - thumbDiameter)
+            : Self.thumbInset
+        thumbLayer.frame = CGRect(x: thumbX, y: Self.thumbInset, width: thumbDiameter, height: thumbDiameter)
+        thumbLayer.cornerRadius = thumbDiameter / 2
+    }
+}

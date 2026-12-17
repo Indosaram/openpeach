@@ -1,0 +1,1391 @@
+import CoreGraphics
+import Foundation
+import QuartzCore
+import UIKit
+
+// MARK: - UIViewRepresentable
+
+public struct UIViewRepresentableContext<Representable: UIViewRepresentable> {
+    public let coordinator: Representable.Coordinator
+    public let environment: EnvironmentValues
+
+    internal init(coordinator: Representable.Coordinator, environment: EnvironmentValues) {
+        self.coordinator = coordinator
+        self.environment = environment
+    }
+}
+
+public protocol UIViewRepresentable: View where Body == Never {
+    associatedtype UIViewType: UIView
+    associatedtype Coordinator = Void
+
+    @MainActor func makeUIView(context: Context) -> UIViewType
+    @MainActor func updateUIView(_ uiView: UIViewType, context: Context)
+    @MainActor func makeCoordinator() -> Coordinator
+}
+
+public extension UIViewRepresentable {
+    typealias Context = UIViewRepresentableContext<Self>
+    var body: Never { fatalError("UIViewRepresentable is a primitive view") }
+}
+
+public extension UIViewRepresentable where Coordinator == Void {
+    @MainActor func makeCoordinator() -> Void { () }
+}
+
+// MARK: - Interactive View & Navigation Metadata Sink
+
+@MainActor
+public final class _OpenPeachInteractiveView: UIView {
+    public var onTapAction: (() -> Void)?
+
+    public func triggerTap() {
+        onTapAction?()
+    }
+}
+
+@MainActor
+internal final class _NavigationMetadataSink {
+    var title: String?
+    var displayMode: NavigationBarItem.TitleDisplayMode?
+    var toolbarItems: [ToolbarItem] = []
+
+    func apply(to controller: UIViewController) {
+        if let title {
+            controller.title = title
+            controller.navigationItem.title = title
+        }
+        if let displayMode {
+            switch displayMode {
+            case .automatic:
+                controller.navigationItem.largeTitleDisplayMode = .automatic
+            case .inline:
+                controller.navigationItem.largeTitleDisplayMode = .never
+            case .large:
+                controller.navigationItem.largeTitleDisplayMode = .always
+            }
+        }
+        if !toolbarItems.isEmpty {
+            var left: [UIBarButtonItem] = []
+            var right: [UIBarButtonItem] = []
+            for item in toolbarItems {
+                let barItem = UIBarButtonItem(
+                    title: item.titleText ?? "Action",
+                    style: item.placement == .confirmationAction ? .done : .plain,
+                    action: item.action
+                )
+                switch item.placement {
+                case .navigationBarLeading, .topBarLeading, .cancellationAction:
+                    left.append(barItem)
+                default:
+                    right.append(barItem)
+                }
+            }
+            if !left.isEmpty {
+                controller.navigationItem.leftBarButtonItems = left
+            }
+            if !right.isEmpty {
+                controller.navigationItem.rightBarButtonItems = right
+            }
+        }
+    }
+}
+
+// MARK: - Render Context & Rendered Node
+
+@MainActor
+internal struct _OpenPeachRenderContext {
+    let stateStore: _OpenPeachStateStore
+    var environment: EnvironmentValues
+    var structuralPath: String
+    var proposedSize: CGSize
+    var font: Font
+    var foregroundColor: UIColor
+    var tintColor: UIColor
+    var multilineTextAlignment: NSTextAlignment
+    var lineLimit: Int?
+    let onInvalidate: @MainActor () -> Void
+    weak var navigationController: UINavigationController?
+    weak var navigationSink: _NavigationMetadataSink?
+
+    func child(_ segment: String, proposedSize: CGSize? = nil) -> _OpenPeachRenderContext {
+        var copy = self
+        copy.structuralPath = "\(structuralPath)/\(segment)"
+        if let proposedSize {
+            copy.proposedSize = proposedSize
+        }
+        return copy
+    }
+}
+
+@MainActor
+internal struct _RenderedNode {
+    var view: UIView
+    var size: CGSize
+    var isSpacer: Bool = false
+    var spacerMinLength: CGFloat = 0
+    var expandsWidth: Bool = false
+    var expandsHeight: Bool = false
+}
+
+// MARK: - Dynamic Property Binding
+
+@MainActor
+internal func _bindDynamicProperties(of value: Any, context: _OpenPeachRenderContext) {
+    let mirror = Mirror(reflecting: value)
+    for (idx, child) in mirror.children.enumerated() {
+        if let prop = child.value as? _OpenPeachDynamicProperty {
+            let label = child.label ?? "p\(idx)"
+            prop._bind(
+                store: context.stateStore,
+                key: "\(context.structuralPath).\(label)",
+                environment: context.environment,
+                onInvalidate: context.onInvalidate
+            )
+        }
+    }
+}
+
+// MARK: - Primitive Render Protocol
+
+internal protocol _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode
+}
+
+internal protocol _OpenPeachMultiChildRenderable {
+    @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode]
+}
+
+// MARK: - Alignment Position Helper
+
+private func _alignedOrigin(
+    childSize: CGSize,
+    containerSize: CGSize,
+    alignment: Alignment
+) -> CGPoint {
+    let x: CGFloat
+    switch alignment.horizontal {
+    case .leading: x = 0
+    case .center: x = (containerSize.width - childSize.width) / 2
+    case .trailing: x = containerSize.width - childSize.width
+    }
+    let y: CGFloat
+    switch alignment.vertical {
+    case .top: y = 0
+    case .center, .firstTextBaseline, .lastTextBaseline: y = (containerSize.height - childSize.height) / 2
+    case .bottom: y = containerSize.height - childSize.height
+    }
+    return CGPoint(x: x, y: y)
+}
+
+// MARK: - Core View Dispatcher
+
+@MainActor
+internal func _renderAnyView<V: View>(_ view: V, context: _OpenPeachRenderContext) -> _RenderedNode {
+    if let primitive = view as? _OpenPeachPrimitiveRenderable {
+        return primitive._renderNode(context: context)
+    }
+    if let representable = view as? any UIViewRepresentable {
+        return _renderRepresentable(representable, context: context)
+    }
+    if let shape = view as? any Shape {
+        return _renderShape(
+            shape,
+            fillColor: context.foregroundColor,
+            fillStyle: FillStyle(),
+            strokeColor: nil,
+            strokeStyle: nil,
+            context: context
+        )
+    }
+    if V.Body.self == Never.self {
+        let empty = UIView(frame: .zero)
+        return _RenderedNode(view: empty, size: .zero)
+    }
+    _bindDynamicProperties(of: view, context: context)
+    let typeName = String(describing: V.self)
+    return _renderAnyView(view.body, context: context.child(typeName))
+}
+
+@MainActor
+private func _renderRepresentable<R: UIViewRepresentable>(
+    _ rep: R,
+    context: _OpenPeachRenderContext
+) -> _RenderedNode {
+    let coordinator = rep.makeCoordinator()
+    let repCtx = UIViewRepresentableContext<R>(coordinator: coordinator, environment: context.environment)
+    let view = rep.makeUIView(context: repCtx)
+    let size = CGSize(
+        width: context.proposedSize.width > 0 ? context.proposedSize.width : 200,
+        height: context.proposedSize.height > 0 ? context.proposedSize.height : 120
+    )
+    view.frame = CGRect(origin: .zero, size: size)
+    rep.updateUIView(view, context: repCtx)
+    return _RenderedNode(view: view, size: size)
+}
+
+@MainActor
+private func _flattenNodes<V: View>(_ view: V, context: _OpenPeachRenderContext) -> [_RenderedNode] {
+    if view is EmptyView {
+        return []
+    }
+    if let multi = view as? _OpenPeachMultiChildRenderable {
+        return multi._renderChildren(context: context)
+    }
+    return [_renderAnyView(view, context: context)]
+}
+
+// MARK: - Primitive Render Conformances
+
+extension EmptyView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        _ = context
+        return _RenderedNode(view: UIView(frame: .zero), size: .zero)
+    }
+}
+
+extension AnyView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        _render(context)
+    }
+}
+
+extension Group: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode] {
+        _flattenNodes(content, context: context.child("Group"))
+    }
+
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let children = _renderChildren(context: context)
+        if children.count == 1 { return children[0] }
+        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize)
+    }
+}
+
+extension _ConditionalContent: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode] {
+        switch storage {
+        case .trueContent(let t): return _flattenNodes(t, context: context.child("true"))
+        case .falseContent(let f): return _flattenNodes(f, context: context.child("false"))
+        }
+    }
+
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        switch storage {
+        case .trueContent(let t): return _renderAnyView(t, context: context.child("true"))
+        case .falseContent(let f): return _renderAnyView(f, context: context.child("false"))
+        }
+    }
+}
+
+extension _ViewArray: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode] {
+        views.enumerated().flatMap { idx, v in
+            _flattenNodes(v, context: context.child("arr_\(idx)"))
+        }
+    }
+
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let children = _renderChildren(context: context)
+        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize)
+    }
+}
+
+extension TupleView: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode] {
+        let mirror = Mirror(reflecting: value)
+        var result: [_RenderedNode] = []
+        for (idx, child) in mirror.children.enumerated() {
+            if let v = child.value as? any View {
+                result.append(contentsOf: _flattenExistentialView(v, context: context.child("t\(idx)")))
+            }
+        }
+        return result
+    }
+
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let children = _renderChildren(context: context)
+        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize)
+    }
+}
+
+@MainActor
+private func _flattenExistentialView<V: View>(_ v: V, context: _OpenPeachRenderContext) -> [_RenderedNode] {
+    _flattenNodes(v, context: context)
+}
+
+extension ForEach: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode] {
+        var nodes: [_RenderedNode] = []
+        for (idx, element) in data.enumerated() {
+            let key = String(describing: element[keyPath: idKeyPath])
+            let childCtx = context.child("fe_\(idx)_\(key)")
+            nodes.append(contentsOf: _flattenNodes(content(element), context: childCtx))
+        }
+        return nodes
+    }
+
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let children = _renderChildren(context: context)
+        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize)
+    }
+}
+
+// MARK: - Text, Image, Color, Spacer, Divider
+
+extension Text: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let label = UILabel()
+        var resolvedFont = fontOverride ?? context.font
+        if isBold { resolvedFont = resolvedFont.bold() }
+        if isItalic { resolvedFont = resolvedFont.italic() }
+        label.font = resolvedFont.uiFont
+        label.textColor = foregroundColorOverride ?? context.foregroundColor
+        label.textAlignment = context.multilineTextAlignment
+        label.numberOfLines = context.lineLimit ?? 0
+        label.text = content
+
+        let fitLimit = CGSize(
+            width: context.proposedSize.width > 0 ? context.proposedSize.width : 10000,
+            height: context.proposedSize.height > 0 ? context.proposedSize.height : 10000
+        )
+        let measured = label.sizeThatFits(fitLimit)
+        let w = measured.width > 0 ? min(fitLimit.width, measured.width) : CGFloat(content.count) * (resolvedFont.size * 0.55)
+        let h = measured.height > 0 ? measured.height : resolvedFont.size * 1.25
+        let size = CGSize(width: w, height: h)
+        label.frame = CGRect(origin: .zero, size: size)
+        return _RenderedNode(view: label, size: size)
+    }
+}
+
+extension Image: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let uiImg: UIImage?
+        switch source {
+        case .named(let name):
+            uiImg = UIImage(named: name)
+        case .system(let name):
+            uiImg = UIImage(systemName: name)
+        case .uiImage(let img):
+            uiImg = img
+        }
+        let iv = UIImageView(frame: .zero)
+        if let uiImg {
+            if let mode = renderingMode {
+                iv.image = uiImg.withRenderingMode(mode)
+            } else {
+                iv.image = uiImg
+            }
+        }
+        iv.tintColor = context.foregroundColor
+        iv.contentMode = isResizable ? .scaleAspectFit : .center
+
+        let defaultSize: CGSize
+        if isResizable && context.proposedSize.width > 0 && context.proposedSize.height > 0 {
+            defaultSize = context.proposedSize
+        } else if let s = uiImg?.size, s.width > 0 && s.height > 0 {
+            defaultSize = s
+        } else {
+            defaultSize = CGSize(width: 24, height: 24)
+        }
+        iv.frame = CGRect(origin: .zero, size: defaultSize)
+        return _RenderedNode(
+            view: iv,
+            size: defaultSize,
+            expandsWidth: isResizable,
+            expandsHeight: isResizable
+        )
+    }
+}
+
+extension Color: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let v = UIView()
+        v.backgroundColor = uiColor
+        let size = CGSize(
+            width: context.proposedSize.width > 0 ? context.proposedSize.width : 10,
+            height: context.proposedSize.height > 0 ? context.proposedSize.height : 10
+        )
+        v.frame = CGRect(origin: .zero, size: size)
+        return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
+    }
+}
+
+extension Spacer: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        _ = context
+        let minLen = minLength ?? 0
+        let v = UIView(frame: .zero)
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        return _RenderedNode(
+            view: v,
+            size: CGSize(width: minLen, height: minLen),
+            isSpacer: true,
+            spacerMinLength: minLen,
+            expandsWidth: true,
+            expandsHeight: true
+        )
+    }
+}
+
+extension Divider: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let w = context.proposedSize.width > 0 ? context.proposedSize.width : 100
+        let v = UIView(frame: CGRect(x: 0, y: 0, width: w, height: 1))
+        v.backgroundColor = .separator
+        return _RenderedNode(view: v, size: CGSize(width: w, height: 1), expandsWidth: true)
+    }
+}
+
+// MARK: - Shapes
+
+@MainActor
+internal func _renderShape<S: Shape>(
+    _ shape: S,
+    fillColor: UIColor?,
+    fillStyle: FillStyle,
+    strokeColor: UIColor?,
+    strokeStyle: StrokeStyle?,
+    context: _OpenPeachRenderContext
+) -> _RenderedNode {
+    let size = CGSize(
+        width: context.proposedSize.width > 0 ? context.proposedSize.width : 40,
+        height: context.proposedSize.height > 0 ? context.proposedSize.height : 40
+    )
+    let shapeView = _OpenPeachShapeView(frame: CGRect(origin: .zero, size: size))
+    shapeView.configure(
+        pathProvider: { rect in shape.path(in: rect).cgPath },
+        fillColor: fillColor,
+        fillRule: fillStyle.isEOFilled ? .evenOdd : .nonZero,
+        strokeColor: strokeColor,
+        strokeStyle: strokeStyle
+    )
+    return _RenderedNode(view: shapeView, size: size, expandsWidth: true, expandsHeight: true)
+}
+
+extension _StyledShapeView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        _renderShape(
+            shape,
+            fillColor: fillColor,
+            fillStyle: fillStyle,
+            strokeColor: strokeColor,
+            strokeStyle: strokeStyle,
+            context: context
+        )
+    }
+}
+
+// MARK: - Stack Layout Engines
+
+@MainActor
+private func _layoutVStack(
+    children: [_RenderedNode],
+    alignment: HorizontalAlignment,
+    spacing: CGFloat,
+    proposed: CGSize
+) -> _RenderedNode {
+    let container = UIView()
+    container.backgroundColor = .clear
+    guard !children.isEmpty else {
+        return _RenderedNode(view: container, size: .zero)
+    }
+
+    let totalSpacing = spacing * CGFloat(max(0, children.count - 1))
+    let spacerCount = children.filter(\.isSpacer).count
+    let fixedHeight = children.reduce(CGFloat(0)) { acc, child in
+        acc + (child.isSpacer ? child.spacerMinLength : child.size.height)
+    }
+    let remainingH = max(0, proposed.height - fixedHeight - totalSpacing)
+    let extraPerSpacer = (spacerCount > 0 && proposed.height > 0) ? remainingH / CGFloat(spacerCount) : 0
+
+    let maxChildWidth = children.reduce(CGFloat(0)) { max($0, $1.isSpacer ? 0 : $1.size.width) }
+    let containerW = max(maxChildWidth, spacerCount > 0 && proposed.width > 0 ? proposed.width : maxChildWidth)
+
+    var cursorY: CGFloat = 0
+    for (idx, child) in children.enumerated() {
+        let childH = child.isSpacer ? (child.spacerMinLength + extraPerSpacer) : child.size.height
+        let childW = child.expandsWidth && !child.isSpacer && containerW > 0 ? min(containerW, child.size.width) : child.size.width
+        let x: CGFloat
+        switch alignment {
+        case .leading: x = 0
+        case .center: x = (containerW - childW) / 2
+        case .trailing: x = containerW - childW
+        }
+        child.view.frame = CGRect(x: x, y: cursorY, width: childW, height: childH)
+        container.addSubview(child.view)
+        cursorY += childH
+        if idx < children.count - 1 {
+            cursorY += spacing
+        }
+    }
+
+    let size = CGSize(width: containerW, height: cursorY)
+    container.frame = CGRect(origin: .zero, size: size)
+    return _RenderedNode(view: container, size: size, expandsHeight: spacerCount > 0)
+}
+
+@MainActor
+private func _layoutHStack(
+    children: [_RenderedNode],
+    alignment: VerticalAlignment,
+    spacing: CGFloat,
+    proposed: CGSize
+) -> _RenderedNode {
+    let container = UIView()
+    container.backgroundColor = .clear
+    guard !children.isEmpty else {
+        return _RenderedNode(view: container, size: .zero)
+    }
+
+    let totalSpacing = spacing * CGFloat(max(0, children.count - 1))
+    let spacerCount = children.filter(\.isSpacer).count
+    let fixedWidth = children.reduce(CGFloat(0)) { acc, child in
+        acc + (child.isSpacer ? child.spacerMinLength : child.size.width)
+    }
+    let remainingW = max(0, proposed.width - fixedWidth - totalSpacing)
+    let extraPerSpacer = (spacerCount > 0 && proposed.width > 0) ? remainingW / CGFloat(spacerCount) : 0
+
+    let maxChildHeight = children.reduce(CGFloat(0)) { max($0, $1.isSpacer ? 0 : $1.size.height) }
+    let containerH = maxChildHeight
+
+    var cursorX: CGFloat = 0
+    for (idx, child) in children.enumerated() {
+        let childW = child.isSpacer ? (child.spacerMinLength + extraPerSpacer) : child.size.width
+        let childH = child.size.height
+        let y: CGFloat
+        switch alignment {
+        case .top: y = 0
+        case .center, .firstTextBaseline, .lastTextBaseline: y = (containerH - childH) / 2
+        case .bottom: y = containerH - childH
+        }
+        child.view.frame = CGRect(x: cursorX, y: y, width: childW, height: childH)
+        container.addSubview(child.view)
+        cursorX += childW
+        if idx < children.count - 1 {
+            cursorX += spacing
+        }
+    }
+
+    let size = CGSize(width: cursorX, height: containerH)
+    container.frame = CGRect(origin: .zero, size: size)
+    return _RenderedNode(view: container, size: size, expandsWidth: spacerCount > 0)
+}
+
+extension VStack: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let children = _flattenNodes(content, context: context.child("VStack"))
+        return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize)
+    }
+}
+
+extension LazyVStack: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let children = _flattenNodes(content, context: context.child("LazyVStack"))
+        return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize)
+    }
+}
+
+extension HStack: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let children = _flattenNodes(content, context: context.child("HStack"))
+        return _layoutHStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize)
+    }
+}
+
+extension LazyHStack: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let children = _flattenNodes(content, context: context.child("LazyHStack"))
+        return _layoutHStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize)
+    }
+}
+
+extension ZStack: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let children = _flattenNodes(content, context: context.child("ZStack"))
+        let container = UIView()
+        container.backgroundColor = .clear
+        guard !children.isEmpty else { return _RenderedNode(view: container, size: .zero) }
+
+        let maxW = children.reduce(CGFloat(0)) { max($0, $1.size.width) }
+        let maxH = children.reduce(CGFloat(0)) { max($0, $1.size.height) }
+        let size = CGSize(width: maxW, height: maxH)
+
+        for child in children {
+            let origin = _alignedOrigin(childSize: child.size, containerSize: size, alignment: alignment)
+            child.view.frame = CGRect(origin: origin, size: child.size)
+            container.addSubview(child.view)
+        }
+        container.frame = CGRect(origin: .zero, size: size)
+        return _RenderedNode(view: container, size: size)
+    }
+}
+
+// MARK: - ScrollView, List, Section
+
+extension ScrollView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let viewport = CGSize(
+            width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
+            height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
+        )
+        let scrollView = UIScrollView(frame: CGRect(origin: .zero, size: viewport))
+        scrollView.showsVerticalScrollIndicator = showsIndicators && axes.contains(.vertical)
+        scrollView.showsHorizontalScrollIndicator = showsIndicators && axes.contains(.horizontal)
+
+        let childProposal = CGSize(
+            width: axes.contains(.horizontal) ? 10000 : viewport.width,
+            height: axes.contains(.vertical) ? 10000 : viewport.height
+        )
+        let childNode = _renderAnyView(content, context: context.child("ScrollView", proposedSize: childProposal))
+        childNode.view.frame = CGRect(origin: .zero, size: childNode.size)
+        scrollView.addSubview(childNode.view)
+        scrollView.contentSize = childNode.size
+        return _RenderedNode(view: scrollView, size: viewport, expandsWidth: true, expandsHeight: true)
+    }
+}
+
+@MainActor
+internal struct _SwiftUIListSectionData {
+    var headerTitle: String?
+    var footerTitle: String?
+    var rows: [_RenderedNode]
+}
+
+@MainActor
+internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewDelegate {
+    let sections: [_SwiftUIListSectionData]
+
+    init(sections: [_SwiftUIListSectionData]) {
+        self.sections = sections
+    }
+
+    func numberOfSections(in tableView: UITableView) -> Int {
+        _ = tableView
+        return sections.count
+    }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        _ = tableView
+        guard section >= 0 && section < sections.count else { return 0 }
+        return sections[section].rows.count
+    }
+
+    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        _ = tableView
+        guard section >= 0 && section < sections.count else { return nil }
+        return sections[section].headerTitle
+    }
+
+    func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        _ = tableView
+        guard section >= 0 && section < sections.count else { return nil }
+        return sections[section].footerTitle
+    }
+
+    func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+        _ = tableView
+        guard indexPath.section < sections.count,
+              indexPath.row < sections[indexPath.section].rows.count
+        else { return 44 }
+        return max(44, sections[indexPath.section].rows[indexPath.row].size.height + 16)
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "SwiftUIRow", for: indexPath)
+        let row = sections[indexPath.section].rows[indexPath.row]
+        cell.textLabel?.isHidden = true
+        for sub in cell.contentView.subviews where sub !== cell.textLabel && sub !== cell.detailTextLabel && sub !== cell.imageView {
+            sub.removeFromSuperview()
+        }
+        let h = max(44, row.size.height + 16)
+        row.view.frame = CGRect(
+            x: 16,
+            y: max(0, (h - row.size.height) / 2),
+            width: row.size.width,
+            height: row.size.height
+        )
+        cell.contentView.addSubview(row.view)
+        return cell
+    }
+}
+
+@MainActor
+private final class _HostedTableView: UITableView {
+    var retainedDataSource: _SwiftUIListDataSource?
+}
+
+internal protocol _SectionExtractable {
+    @MainActor func _extractListSection(context: _OpenPeachRenderContext) -> _SwiftUIListSectionData
+}
+
+extension Section: _SectionExtractable, _OpenPeachPrimitiveRenderable {
+    @MainActor func _extractListSection(context: _OpenPeachRenderContext) -> _SwiftUIListSectionData {
+        let headerTitle = (header as? Text)?.content
+        let footerTitle = (footer as? Text)?.content
+        let rows = _flattenNodes(content, context: context.child("Section"))
+        return _SwiftUIListSectionData(headerTitle: headerTitle, footerTitle: footerTitle, rows: rows)
+    }
+
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var nodes: [_RenderedNode] = []
+        if !(header is EmptyView) {
+            nodes.append(_renderAnyView(header, context: context.child("header")))
+        }
+        nodes.append(contentsOf: _flattenNodes(content, context: context.child("content")))
+        if !(footer is EmptyView) {
+            nodes.append(_renderAnyView(footer, context: context.child("footer")))
+        }
+        return _layoutVStack(children: nodes, alignment: .leading, spacing: 6, proposed: context.proposedSize)
+    }
+}
+
+extension List: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let viewport = CGSize(
+            width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
+            height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
+        )
+        let rowCtx = context.child("List", proposedSize: CGSize(width: max(0, viewport.width - 64), height: 44))
+        var sections: [_SwiftUIListSectionData] = []
+
+        if let sec = content as? _SectionExtractable {
+            sections.append(sec._extractListSection(context: rowCtx))
+        } else {
+            let mirror = Mirror(reflecting: content)
+            var looseRows: [_RenderedNode] = []
+            if String(describing: type(of: content)).hasPrefix("TupleView<") {
+                if let tupleVal = mirror.children.first?.value {
+                    let tupleMirror = Mirror(reflecting: tupleVal)
+                    for (idx, item) in tupleMirror.children.enumerated() {
+                        if let sec = item.value as? _SectionExtractable {
+                            if !looseRows.isEmpty {
+                                sections.append(_SwiftUIListSectionData(headerTitle: nil, footerTitle: nil, rows: looseRows))
+                                looseRows.removeAll()
+                            }
+                            sections.append(sec._extractListSection(context: rowCtx.child("s\(idx)")))
+                        } else if let v = item.value as? any View {
+                            looseRows.append(contentsOf: _flattenExistentialView(v, context: rowCtx.child("r\(idx)")))
+                        }
+                    }
+                }
+                if !looseRows.isEmpty {
+                    sections.append(_SwiftUIListSectionData(headerTitle: nil, footerTitle: nil, rows: looseRows))
+                }
+            } else {
+                let rows = _flattenNodes(content, context: rowCtx)
+                sections.append(_SwiftUIListSectionData(headerTitle: nil, footerTitle: nil, rows: rows))
+            }
+        }
+
+        let table = _HostedTableView(frame: CGRect(origin: .zero, size: viewport), style: .insetGrouped)
+        table.register(UITableViewCell.self, forCellReuseIdentifier: "SwiftUIRow")
+        let ds = _SwiftUIListDataSource(sections: sections)
+        table.retainedDataSource = ds
+        table.dataSource = ds
+        table.tableDelegate = ds
+        table.reloadData()
+        table.layoutIfNeeded()
+        return _RenderedNode(view: table, size: viewport, expandsWidth: true, expandsHeight: true)
+    }
+}
+
+// MARK: - NavigationStack, NavigationView, NavigationLink
+
+@MainActor
+private final class _HostedNavContainerView: UIView {
+    let navController: UINavigationController
+    init(navController: UINavigationController, frame: CGRect) {
+        self.navController = navController
+        super.init(frame: frame)
+        addSubview(navController.view)
+        navController.view.frame = bounds
+        navController.view.layoutIfNeeded()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        navController.view.frame = bounds
+        navController.view.layoutIfNeeded()
+    }
+}
+
+extension NavigationStack: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        _renderNavigationContainer(rootView: root, pathKey: "NavigationStack", context: context)
+    }
+}
+
+extension NavigationView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        _renderNavigationContainer(rootView: content, pathKey: "NavigationView", context: context)
+    }
+}
+
+@MainActor
+private func _renderNavigationContainer<Root: View>(
+    rootView: Root,
+    pathKey: String,
+    context: _OpenPeachRenderContext
+) -> _RenderedNode {
+    let viewport = CGSize(
+        width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
+        height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
+    )
+    let navBox = context.stateStore.stateBox(
+        forKey: "\(context.structuralPath)/\(pathKey).navController",
+        initialValue: UINavigationController(),
+        onInvalidate: context.onInvalidate
+    )
+    let nav = navBox.value
+
+    let rootVC: UIViewController
+    if let existingRoot = nav.viewControllers.first {
+        rootVC = existingRoot
+    } else {
+        rootVC = UIViewController()
+        nav.setViewControllers([rootVC], animated: false)
+    }
+
+    let sink = _NavigationMetadataSink()
+    var innerCtx = context.child(pathKey, proposedSize: CGSize(width: viewport.width, height: max(0, viewport.height - UINavigationBar.standardHeight)))
+    innerCtx.navigationController = nav
+    innerCtx.navigationSink = sink
+
+    let renderedRoot = _renderAnyView(rootView, context: innerCtx)
+    sink.apply(to: rootVC)
+
+    // Mount rendered root view into rootVC.view
+    for sub in rootVC.view.subviews {
+        sub.removeFromSuperview()
+    }
+    renderedRoot.view.frame = CGRect(origin: .zero, size: renderedRoot.size)
+    rootVC.view.addSubview(renderedRoot.view)
+
+    let container = _HostedNavContainerView(navController: nav, frame: CGRect(origin: .zero, size: viewport))
+    return _RenderedNode(view: container, size: viewport, expandsWidth: true, expandsHeight: true)
+}
+
+extension NavigationLink: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var labelCtx = context.child("NavLinkLabel")
+        labelCtx.foregroundColor = context.tintColor
+        let labelNode = _renderAnyView(label, context: labelCtx)
+
+        let interactive = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: labelNode.size))
+        interactive.backgroundColor = .clear
+        labelNode.view.frame = CGRect(origin: .zero, size: labelNode.size)
+        interactive.addSubview(labelNode.view)
+
+        let nav = context.navigationController
+        let destBuilder = destination
+        let pushAction: () -> Void = {
+            MainActor.assumeIsolated {
+                guard let nav else { return }
+                let hostVC = UIHostingController(rootView: destBuilder())
+                nav.pushViewController(hostVC, animated: true)
+            }
+        }
+        interactive.onTapAction = pushAction
+        let tap = UITapGestureRecognizer { _ in pushAction() }
+        interactive.addGestureRecognizer(tap)
+
+        return _RenderedNode(view: interactive, size: labelNode.size)
+    }
+}
+
+// MARK: - Controls: Button, Toggle, TextField, SecureField, ProgressView
+
+extension Button: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var labelCtx = context.child("ButtonLabel")
+        labelCtx.foregroundColor = context.tintColor
+        let labelNode = _renderAnyView(label, context: labelCtx)
+
+        let hitW = max(44, labelNode.size.width + 16)
+        let hitH = max(36, labelNode.size.height + 12)
+        let size = CGSize(width: hitW, height: hitH)
+
+        let btnView = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: size))
+        btnView.backgroundColor = .clear
+        btnView.isUserInteractionEnabled = context.environment.isEnabled
+        btnView.alpha = context.environment.isEnabled ? 1.0 : 0.4
+
+        labelNode.view.frame = CGRect(
+            x: (hitW - labelNode.size.width) / 2,
+            y: (hitH - labelNode.size.height) / 2,
+            width: labelNode.size.width,
+            height: labelNode.size.height
+        )
+        btnView.addSubview(labelNode.view)
+
+        let handler = action
+        let isEnabled = context.environment.isEnabled
+        btnView.onTapAction = {
+            guard isEnabled else { return }
+            handler()
+        }
+        let tap = UITapGestureRecognizer { _ in
+            guard isEnabled else { return }
+            handler()
+        }
+        btnView.addGestureRecognizer(tap)
+        return _RenderedNode(view: btnView, size: size)
+    }
+}
+
+extension Toggle: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let labelNode = _renderAnyView(label, context: context.child("ToggleLabel"))
+        let uiSwitch = UISwitch(frame: CGRect(origin: .zero, size: UISwitch.defaultSize))
+        uiSwitch.setOn(isOn.wrappedValue, animated: false)
+        uiSwitch.onTintColor = context.tintColor
+        uiSwitch.isEnabled = context.environment.isEnabled
+        let binding = isOn
+        uiSwitch.onValueChanged = { sw in
+            binding.wrappedValue = sw.isOn
+        }
+
+        let spacing: CGFloat = 12
+        let w = max(labelNode.size.width + spacing + UISwitch.defaultSize.width, min(context.proposedSize.width, 320))
+        let h = max(labelNode.size.height, UISwitch.defaultSize.height)
+        let container = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
+        container.backgroundColor = .clear
+
+        labelNode.view.frame = CGRect(
+            x: 0,
+            y: (h - labelNode.size.height) / 2,
+            width: labelNode.size.width,
+            height: labelNode.size.height
+        )
+        uiSwitch.frame = CGRect(
+            x: w - UISwitch.defaultSize.width,
+            y: (h - UISwitch.defaultSize.height) / 2,
+            width: UISwitch.defaultSize.width,
+            height: UISwitch.defaultSize.height
+        )
+        container.addSubview(labelNode.view)
+        container.addSubview(uiSwitch)
+        return _RenderedNode(view: container, size: CGSize(width: w, height: h))
+    }
+}
+
+extension TextField: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let w = context.proposedSize.width > 0 ? min(context.proposedSize.width, 320) : 220
+        let h: CGFloat = 36
+        let box = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
+        box.backgroundColor = .secondarySystemBackground
+        box.layer.cornerRadius = 8
+        box.layer.borderWidth = 0.5
+        box.layer.borderColor = UIColor.separator.cgColor
+
+        let label = UILabel(frame: CGRect(x: 10, y: 0, width: max(0, w - 20), height: h))
+        let current = text.wrappedValue
+        label.text = current.isEmpty ? placeholder : current
+        label.textColor = current.isEmpty ? .placeholderText : context.foregroundColor
+        label.font = context.font.uiFont
+        box.addSubview(label)
+        return _RenderedNode(view: box, size: CGSize(width: w, height: h))
+    }
+}
+
+extension SecureField: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let w = context.proposedSize.width > 0 ? min(context.proposedSize.width, 320) : 220
+        let h: CGFloat = 36
+        let box = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
+        box.backgroundColor = .secondarySystemBackground
+        box.layer.cornerRadius = 8
+        box.layer.borderWidth = 0.5
+        box.layer.borderColor = UIColor.separator.cgColor
+
+        let label = UILabel(frame: CGRect(x: 10, y: 0, width: max(0, w - 20), height: h))
+        let current = text.wrappedValue
+        label.text = current.isEmpty ? placeholder : String(repeating: "•", count: current.count)
+        label.textColor = current.isEmpty ? .placeholderText : context.foregroundColor
+        label.font = context.font.uiFont
+        box.addSubview(label)
+        return _RenderedNode(view: box, size: CGSize(width: w, height: h))
+    }
+}
+
+extension ProgressView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let w = context.proposedSize.width > 0 ? min(context.proposedSize.width, 240) : 160
+        let h: CGFloat = 6
+        let track = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
+        track.backgroundColor = .systemFill
+        track.layer.cornerRadius = h / 2
+        track.clipsToBounds = true
+        let ratio = value.map { max(0, min(1, $0 / max(0.0001, total))) } ?? 0.5
+        let fill = UIView(frame: CGRect(x: 0, y: 0, width: w * CGFloat(ratio), height: h))
+        fill.backgroundColor = context.tintColor
+        track.addSubview(fill)
+        return _RenderedNode(view: track, size: CGSize(width: w, height: h))
+    }
+}
+
+extension GeometryReader: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let size = CGSize(
+            width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
+            height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
+        )
+        let proxy = GeometryProxy(size: size)
+        let child = _renderAnyView(content(proxy), context: context.child("GeometryReader", proposedSize: size))
+        let container = UIView(frame: CGRect(origin: .zero, size: size))
+        container.backgroundColor = .clear
+        child.view.frame = CGRect(origin: .zero, size: child.size)
+        container.addSubview(child.view)
+        return _RenderedNode(view: container, size: size, expandsWidth: true, expandsHeight: true)
+    }
+}
+
+// MARK: - Modifier Render Conformances
+
+extension _ViewModifier_Content: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        _renderContent(context)
+    }
+}
+
+extension ModifiedContent: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let baseContent = content
+        let placeholder = _ViewModifier_Content<Modifier> { ctx in
+            _renderAnyView(baseContent, context: ctx)
+        }
+        return _renderAnyView(modifier.body(content: placeholder), context: context.child("Mod"))
+    }
+}
+
+extension _FrameModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var childProposal = context.proposedSize
+        if let width { childProposal.width = width }
+        else if let maxWidth, maxWidth.isFinite { childProposal.width = min(childProposal.width, maxWidth) }
+        if let height { childProposal.height = height }
+        else if let maxHeight, maxHeight.isFinite { childProposal.height = min(childProposal.height, maxHeight) }
+
+        let child = _renderAnyView(content, context: context.child("frame", proposedSize: childProposal))
+
+        var finalW = width ?? child.size.width
+        if let minWidth { finalW = max(finalW, minWidth) }
+        if let maxWidth {
+            if maxWidth == .infinity {
+                finalW = max(finalW, context.proposedSize.width)
+            } else {
+                finalW = min(finalW, maxWidth)
+            }
+        }
+
+        var finalH = height ?? child.size.height
+        if let minHeight { finalH = max(finalH, minHeight) }
+        if let maxHeight {
+            if maxHeight == .infinity {
+                finalH = max(finalH, context.proposedSize.height)
+            } else {
+                finalH = min(finalH, maxHeight)
+            }
+        }
+
+        let finalSize = CGSize(width: finalW, height: finalH)
+        let container = UIView(frame: CGRect(origin: .zero, size: finalSize))
+        container.backgroundColor = .clear
+        let childSize = CGSize(
+            width: child.expandsWidth ? finalW : child.size.width,
+            height: child.expandsHeight ? finalH : child.size.height
+        )
+        let origin = _alignedOrigin(childSize: childSize, containerSize: finalSize, alignment: alignment)
+        child.view.frame = CGRect(origin: origin, size: childSize)
+        child.view.layoutIfNeeded()
+        container.addSubview(child.view)
+        return _RenderedNode(view: container, size: finalSize)
+    }
+}
+
+extension _PaddingModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let innerProposal = CGSize(
+            width: max(0, context.proposedSize.width - insets.leading - insets.trailing),
+            height: max(0, context.proposedSize.height - insets.top - insets.bottom)
+        )
+        let child = _renderAnyView(content, context: context.child("pad", proposedSize: innerProposal))
+        let finalSize = CGSize(
+            width: child.size.width + insets.leading + insets.trailing,
+            height: child.size.height + insets.top + insets.bottom
+        )
+        let container = UIView(frame: CGRect(origin: .zero, size: finalSize))
+        container.backgroundColor = .clear
+        child.view.frame = CGRect(origin: CGPoint(x: insets.leading, y: insets.top), size: child.size)
+        container.addSubview(child.view)
+        return _RenderedNode(view: container, size: finalSize)
+    }
+}
+
+extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let child = _renderAnyView(content, context: context.child("bgContent"))
+        let bg = _renderAnyView(background, context: context.child("bg", proposedSize: child.size))
+        let container = UIView(frame: CGRect(origin: .zero, size: child.size))
+        container.backgroundColor = .clear
+        let bgSize = CGSize(
+            width: bg.expandsWidth ? child.size.width : bg.size.width,
+            height: bg.expandsHeight ? child.size.height : bg.size.height
+        )
+        let bgOrigin = _alignedOrigin(childSize: bgSize, containerSize: child.size, alignment: alignment)
+        bg.view.frame = CGRect(origin: bgOrigin, size: bgSize)
+        bg.view.layoutIfNeeded()
+        child.view.frame = CGRect(origin: .zero, size: child.size)
+        container.addSubview(bg.view)
+        container.addSubview(child.view)
+        return _RenderedNode(view: container, size: child.size)
+    }
+}
+
+extension _OverlayModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let child = _renderAnyView(content, context: context.child("ovContent"))
+        let ov = _renderAnyView(overlay, context: context.child("ov", proposedSize: child.size))
+        let container = UIView(frame: CGRect(origin: .zero, size: child.size))
+        container.backgroundColor = .clear
+        child.view.frame = CGRect(origin: .zero, size: child.size)
+        let ovSize = CGSize(
+            width: ov.expandsWidth ? child.size.width : ov.size.width,
+            height: ov.expandsHeight ? child.size.height : ov.size.height
+        )
+        let ovOrigin = _alignedOrigin(childSize: ovSize, containerSize: child.size, alignment: alignment)
+        ov.view.frame = CGRect(origin: ovOrigin, size: ovSize)
+        ov.view.layoutIfNeeded()
+        container.addSubview(child.view)
+        container.addSubview(ov.view)
+        return _RenderedNode(view: container, size: child.size)
+    }
+}
+
+extension _ContextModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var next = context
+        mutateContext(&next)
+        return _renderAnyView(content, context: next)
+    }
+}
+
+extension _LayerModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let child = _renderAnyView(content, context: context)
+        applyToView(child.view, child.size)
+        return child
+    }
+}
+
+extension _ClipShapeModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let child = _renderAnyView(content, context: context)
+        let maskLayer = CAShapeLayer()
+        let rect = CGRect(origin: .zero, size: child.size)
+        maskLayer.frame = rect
+        maskLayer.path = shape.path(in: rect).cgPath
+        child.view.layer.mask = maskLayer
+        child.view.clipsToBounds = true
+        return child
+    }
+}
+
+extension _TapGestureModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let child = _renderAnyView(content, context: context)
+        let wrapper = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: child.size))
+        wrapper.backgroundColor = .clear
+        child.view.frame = CGRect(origin: .zero, size: child.size)
+        wrapper.addSubview(child.view)
+        wrapper.onTapAction = action
+        let tap = UITapGestureRecognizer { _ in action() }
+        tap.numberOfTapsRequired = max(1, count)
+        wrapper.addGestureRecognizer(tap)
+        return _RenderedNode(view: wrapper, size: child.size)
+    }
+}
+
+extension _NavigationTitleModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        context.navigationSink?.title = title
+        return _renderAnyView(content, context: context)
+    }
+}
+
+extension _NavigationDisplayModeModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        context.navigationSink?.displayMode = mode
+        return _renderAnyView(content, context: context)
+    }
+}
+
+extension _ToolbarModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        context.navigationSink?.toolbarItems.append(contentsOf: items)
+        return _renderAnyView(content, context: context)
+    }
+}
+
+extension _SheetModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let base = _renderAnyView(content, context: context.child("sheetBase"))
+        guard isPresented.wrappedValue else { return base }
+
+        let container = UIView(frame: CGRect(origin: .zero, size: base.size))
+        base.view.frame = CGRect(origin: .zero, size: base.size)
+        container.addSubview(base.view)
+
+        var sheetCtx = context.child("sheet", proposedSize: base.size)
+        let binding = isPresented
+        sheetCtx.environment.dismiss = DismissAction {
+            binding.wrappedValue = false
+        }
+        let sheetNode = _renderAnyView(sheetContent(), context: sheetCtx)
+        let sheetWrapper = UIView(frame: CGRect(origin: .zero, size: base.size))
+        sheetWrapper.backgroundColor = .systemBackground
+        sheetWrapper.layer.cornerRadius = 16
+        sheetWrapper.clipsToBounds = true
+        sheetNode.view.frame = CGRect(origin: .zero, size: sheetNode.size)
+        sheetWrapper.addSubview(sheetNode.view)
+        container.addSubview(sheetWrapper)
+        return _RenderedNode(view: container, size: base.size)
+    }
+}
+
+// MARK: - _UIHostingView<Content: View>
+
+/// Clean-room `_UIHostingView` that renders a SwiftUI view hierarchy directly into UIKit views
+/// and `CALayer`s (committed via `CATransaction.flush()`, with zero JSON serialization).
+@MainActor
+open class _UIHostingView<Content: View>: UIView {
+    public var rootView: Content {
+        didSet {
+            _invalidateTree()
+        }
+    }
+
+    internal let _stateStore = _OpenPeachStateStore()
+    internal weak var _hostingController: UIViewController?
+    private var _needsRender: Bool = true
+    private var _renderedRootView: UIView?
+    public private(set) var renderCount: Int = 0
+
+    public init(rootView: Content) {
+        self.rootView = rootView
+        super.init(frame: UIScreen.main.bounds)
+        backgroundColor = .systemBackground
+        setNeedsLayout()
+    }
+
+    internal func _invalidateTree() {
+        _needsRender = true
+        setNeedsLayout()
+    }
+
+    open override func layoutSubviews() {
+        super.layoutSubviews()
+        if _needsRender || _renderedRootView == nil {
+            _renderTree()
+        } else if let rendered = _renderedRootView {
+            let origin = _alignedOrigin(childSize: rendered.frame.size, containerSize: bounds.size, alignment: .center)
+            rendered.frame = CGRect(origin: origin, size: rendered.frame.size)
+            rendered.layoutIfNeeded()
+        }
+    }
+
+    open override func sizeThatFits(_ size: CGSize) -> CGSize {
+        let context = _makeRenderContext(proposedSize: size, sink: nil)
+        let node = _renderAnyView(rootView, context: context)
+        return node.size
+    }
+
+    /// Forces an immediate render pass (and optional `CATransaction.flush()`).
+    public func renderNow(flush: Bool = false) {
+        _renderTree()
+        if flush {
+            CATransaction.flush()
+        }
+    }
+
+    private func _makeRenderContext(
+        proposedSize: CGSize,
+        sink: _NavigationMetadataSink?
+    ) -> _OpenPeachRenderContext {
+        var env = EnvironmentValues()
+        env.colorScheme = traitCollection.userInterfaceStyle == .dark ? .dark : .light
+        return _OpenPeachRenderContext(
+            stateStore: _stateStore,
+            environment: env,
+            structuralPath: "root",
+            proposedSize: proposedSize,
+            font: .body,
+            foregroundColor: .label,
+            tintColor: tintColor ?? .systemBlue,
+            multilineTextAlignment: .left,
+            lineLimit: nil,
+            onInvalidate: { [weak self] in
+                self?._invalidateTree()
+            },
+            navigationController: _hostingController?.navigationController,
+            navigationSink: sink
+        )
+    }
+
+    private func _renderTree() {
+        _needsRender = false
+        let targetSize = bounds.size == .zero ? UIScreen.main.bounds.size : bounds.size
+        let sink = _NavigationMetadataSink()
+        let context = _makeRenderContext(proposedSize: targetSize, sink: sink)
+
+        _renderedRootView?.removeFromSuperview()
+        let node = _renderAnyView(rootView, context: context)
+
+        if let vc = _hostingController {
+            sink.apply(to: vc)
+        }
+
+        let origin = _alignedOrigin(childSize: node.size, containerSize: targetSize, alignment: .center)
+        node.view.frame = CGRect(origin: origin, size: node.size)
+        addSubview(node.view)
+        node.view.layoutIfNeeded()
+        _renderedRootView = node.view
+        renderCount += 1
+    }
+}
+
+// MARK: - UIHostingController<Content: View>
+
+/// Clean-room `UIHostingController` embedding `_UIHostingView<Content>` inside a `UIViewController`.
+@MainActor
+open class UIHostingController<Content: View>: UIViewController {
+    public let hostingView: _UIHostingView<Content>
+
+    public var rootView: Content {
+        get { hostingView.rootView }
+        set { hostingView.rootView = newValue }
+    }
+
+    public init(rootView: Content) {
+        self.hostingView = _UIHostingView(rootView: rootView)
+        super.init()
+        self.hostingView._hostingController = self
+    }
+
+    open override func loadView() {
+        view = hostingView
+    }
+
+    open override func viewDidLoad() {
+        super.viewDidLoad()
+        hostingView.setNeedsLayout()
+    }
+
+    open override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        hostingView.setNeedsLayout()
+    }
+}

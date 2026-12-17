@@ -5,13 +5,26 @@
 // Every framework commits to the engine only through the C contract in
 // Sources/OpenPeachCommit/include/op_commit.h (mirrored by packages/core/src/scene-commit-format.ts).
 //
-// Phase 1 targets: OpenPeachCommit, CoreGraphics, QuartzCore, CoreText, UIKit and the Foundation
-// additions. SwiftUI joins in Phase 2 (moved from swift/OpenPeachSwiftUI), together with the other
-// framework shims.
+// Phase 1 targets: OpenPeachCommit, OpenPeachFoundation, CoreGraphics, QuartzCore, CoreText, UIKit.
+// Phase 2 targets: SwiftUI (hosted directly on UIKit) and 9 Apple framework shims (Charts, MapKit,
+// SwiftData, AVKit, PhotosUI, CoreMotion, CoreBluetooth, CoreLocation, LocalAuthentication).
 import PackageDescription
 
 let sdkTargets: [Target.Dependency] = [
     "OpenPeachCommit", "OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit",
+]
+
+let allSDKTargets: [Target.Dependency] = sdkTargets + [
+    "SwiftUI",
+    "CoreLocation",
+    "LocalAuthentication",
+    "CoreMotion",
+    "CoreBluetooth",
+    "MapKit",
+    "AVKit",
+    "PhotosUI",
+    "Charts",
+    "SwiftData",
 ]
 
 let package = Package(
@@ -23,6 +36,16 @@ let package = Package(
         .library(name: "QuartzCore", targets: ["QuartzCore"]),
         .library(name: "CoreText", targets: ["CoreText"]),
         .library(name: "UIKit", targets: ["UIKit"]),
+        .library(name: "SwiftUI", targets: ["SwiftUI"]),
+        .library(name: "CoreLocation", targets: ["CoreLocation"]),
+        .library(name: "LocalAuthentication", targets: ["LocalAuthentication"]),
+        .library(name: "CoreMotion", targets: ["CoreMotion"]),
+        .library(name: "CoreBluetooth", targets: ["CoreBluetooth"]),
+        .library(name: "MapKit", targets: ["MapKit"]),
+        .library(name: "AVKit", targets: ["AVKit"]),
+        .library(name: "PhotosUI", targets: ["PhotosUI"]),
+        .library(name: "Charts", targets: ["Charts"]),
+        .library(name: "SwiftData", targets: ["SwiftData"]),
     ],
     targets: [
         // C contract: op codes, field ids, buffer layout, host imports and wasm exports.
@@ -37,6 +60,21 @@ let package = Package(
             name: "UIKit",
             dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit"]
         ),
+        // Phase 2: SwiftUI hosted directly on UIKit/CALayer (zero JSON).
+        .target(
+            name: "SwiftUI",
+            dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit", "UIKit"]
+        ),
+        // Phase 2: 9 Apple framework shims.
+        .target(name: "CoreLocation"),
+        .target(name: "LocalAuthentication"),
+        .target(name: "CoreMotion"),
+        .target(name: "CoreBluetooth"),
+        .target(name: "MapKit", dependencies: ["CoreLocation", "CoreGraphics", "UIKit", "SwiftUI"]),
+        .target(name: "AVKit", dependencies: ["UIKit", "SwiftUI"]),
+        .target(name: "PhotosUI", dependencies: ["UIKit", "SwiftUI"]),
+        .target(name: "Charts", dependencies: ["CoreGraphics", "QuartzCore", "UIKit", "SwiftUI"]),
+        .target(name: "SwiftData", dependencies: ["SwiftUI"]),
         // Host-side `swift test` unit tests, one per framework track. On a Darwin host these module
         // names shadow Apple's, and XCTest's Foundation import then resolves them from the build
         // directory, so every test target links the whole SDK.
@@ -45,5 +83,6 @@ let package = Package(
         .testTarget(name: "QuartzCoreTests", dependencies: sdkTargets),
         .testTarget(name: "CoreTextTests", dependencies: sdkTargets),
         .testTarget(name: "UIKitTests", dependencies: sdkTargets),
+        .testTarget(name: "SwiftUITests", dependencies: allSDKTargets),
     ]
 )
