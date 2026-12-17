@@ -539,6 +539,21 @@ open class UIScrollView: UIView {
         _ensurePhysicsTimer(startingAt: timestamp)
     }
 
+    /// Immediately arrests active deceleration or offset animation on touch-down,
+    /// matching real iOS `UIScrollView` coasting-arrest semantics.
+    /// Returns `true` when deceleration was active and has now been stopped.
+    @discardableResult
+    internal func _arrestDecelerationForTouch() -> Bool {
+        guard isDecelerating else { return false }
+        _stopPhysicsTimer()
+        _offsetAnimation = nil
+        _velocity = .zero
+        isDecelerating = false
+        _lastPhysicsTimestamp = nil
+        delegate?.scrollViewDidEndDecelerating(self)
+        return true
+    }
+
     // MARK: - Deterministic Physics Step
 
     /// Deterministically advances scroll momentum, rubber-band bounce-back, or animated

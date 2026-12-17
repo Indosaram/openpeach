@@ -542,4 +542,208 @@ final class InputScrollTests: XCTestCase {
         XCTAssertFalse(scrollView.stepScrollPhysics(at: 1.6))
         XCTAssertEqual(scrollView.contentOffset.x, 300, accuracy: 0.01)
     }
+
+    // MARK: - Scroll-Coasting Tap Parity (Fling -> Tap While Coasting -> Tap at Rest)
+
+    @MainActor
+    private final class CoastingTableHarness: NSObject, UITableViewDataSource, UITableViewDelegate {
+        let rowCount: Int
+        let rowHeight: CGFloat
+        var selectedIndexPaths: [IndexPath] = []
+        var scrollEvents: [String] = []
+
+        init(rowCount: Int = 30, rowHeight: CGFloat = 50) {
+            self.rowCount = rowCount
+            self.rowHeight = rowHeight
+        }
+
+        func numberOfSections(in tableView: UITableView) -> Int { 1 }
+
+        func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+            rowCount
+        }
+
+        func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+            rowHeight
+        }
+
+        func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+            let cell = tableView.dequeueReusableCell(withIdentifier: "RowCell", for: indexPath)
+            cell.textLabel?.text = "Row \(indexPath.row)"
+            return cell
+        }
+
+        func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+            selectedIndexPaths.append(indexPath)
+        }
+
+        func scrollViewWillBeginDecelerating(_ scrollView: UIScrollView) {
+            scrollEvents.append("willBeginDecelerating")
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            scrollEvents.append("didEndDecelerating")
+        }
+    }
+
+    func testTableViewFlingTapWhileCoastingArrestsScrollWithoutActivatingRowThenTapAtRestActivates() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tableView = UITableView(frame: CGRect(x: 0, y: 0, width: 390, height: 500), style: .plain)
+        tableView.contentInsetAdjustmentBehavior = .never
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "RowCell")
+
+        let harness = CoastingTableHarness(rowCount: 30, rowHeight: 50)
+        tableView.dataSource = harness
+        tableView.tableDelegate = harness
+        window.addSubview(tableView)
+        window.makeKeyAndVisible()
+        tableView.reloadData()
+
+        XCTAssertEqual(tableView.contentSize.height, 1500, accuracy: 0.01)
+        XCTAssertFalse(tableView.isDecelerating)
+        XCTAssertTrue(harness.selectedIndexPaths.isEmpty)
+
+        // 1. Fling the table upward (drag finger up fast -> positive scroll velocity)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), 195, 380, 1.00, 1)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_MOVED), 195, 300, 1.02, 1)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_MOVED), 195, 200, 1.04, 1)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), 195, 200, 1.05, 1)
+
+        XCTAssertTrue(tableView.isDecelerating, "Fling must enter decelerating/coasting state")
+        XCTAssertGreaterThan(tableView.currentScrollVelocity.y, 100)
+        XCTAssertTrue(harness.selectedIndexPaths.isEmpty, "Fling itself must not select a row")
+
+        // 2. Advance several frames while coasting
+        let offsetAfterFling = tableView.contentOffset.y
+        var t = 1.05
+        for _ in 0..<8 {
+            t += 1.0 / 60.0
+            XCTAssertTrue(tableView.stepScrollPhysics(at: t))
+        }
+        let coastingOffset = tableView.contentOffset.y
+        XCTAssertGreaterThan(coastingOffset, offsetAfterFling + 20, "List should be actively coasting")
+        XCTAssertTrue(tableView.isDecelerating)
+
+        // 3. Tap a visible row while still coasting -> touch-down immediately arrests scroll
+        //    and touch-up MUST NOT activate the row.
+        let tapX = 195.0
+        let tapY = 175.0
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), tapX, tapY, t + 0.01, 2)
+
+        XCTAssertFalse(tableView.isDecelerating, "Touch-down while coasting must immediately arrest deceleration")
+        XCTAssertEqual(tableView.currentScrollVelocity, .zero, "Velocity must drop to 0 on arresting touch-down")
+        XCTAssertEqual(tableView.contentOffset.y, coastingOffset, accuracy: 0.001)
+
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), tapX, tapY, t + 0.05, 2)
+
+        XCTAssertTrue(harness.selectedIndexPaths.isEmpty, "Tap while coasting must NOT fire didSelectRowAt")
+        XCTAssertNil(tableView.indexPathForSelectedRow, "Tap while coasting must NOT select any row")
+
+        // 4. Subsequent physics ticks must NOT move contentOffset further
+        for i in 1...10 {
+            let stillMoving = tableView.stepScrollPhysics(at: t + 0.05 + Double(i) / 60.0)
+            XCTAssertFalse(stillMoving)
+            XCTAssertEqual(tableView.contentOffset.y, coastingOffset, accuracy: 0.001)
+        }
+        XCTAssertFalse(tableView.isDecelerating)
+
+        // 5. Subsequent tap at rest MUST activate the tapped row exactly once
+        let expectedRow = Int((coastingOffset + CGFloat(tapY)) / 50.0)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), tapX, tapY, t + 0.50, 3)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), tapX, tapY, t + 0.54, 3)
+
+        XCTAssertEqual(harness.selectedIndexPaths, [IndexPath(row: expectedRow, section: 0)])
+        XCTAssertEqual(tableView.indexPathForSelectedRow, IndexPath(row: expectedRow, section: 0))
+    }
+
+    func testScrollViewCoastingArrestSwallowsChildControlAndTapGestureThenRestActivates() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let headerButton = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 60))
+        var headerTaps = 0
+        headerButton.addGestureRecognizer(UITapGestureRecognizer { _ in headerTaps += 1 })
+        window.addSubview(headerButton)
+
+        let scrollView = UIScrollView(frame: CGRect(x: 0, y: 60, width: 390, height: 500))
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.contentSize = CGSize(width: 390, height: 2000)
+        window.addSubview(scrollView)
+
+        // Child view with custom touchUpInside-style responder handlers AND a UITapGestureRecognizer
+        let childControl = UIView(frame: CGRect(x: 0, y: 200, width: 390, height: 100))
+        var controlTouchBeganCount = 0
+        var controlTouchEndedCount = 0
+        var childTapCount = 0
+        childControl.setTouchHandlers(
+            began: { _, _ in controlTouchBeganCount += 1 },
+            ended: { _, _ in controlTouchEndedCount += 1 }
+        )
+        childControl.addGestureRecognizer(UITapGestureRecognizer { _ in childTapCount += 1 })
+        scrollView.addSubview(childControl)
+        window.makeKeyAndVisible()
+
+        // Start coasting and advance a few ticks so childControl is in the viewport
+        scrollView.beginDecelerating(velocity: CGPoint(x: 0, y: 1200), at: 1.0)
+        XCTAssertTrue(scrollView.stepScrollPhysics(at: 1.10))
+        XCTAssertTrue(scrollView.isDecelerating)
+        let offsetBeforeHeaderTap = scrollView.contentOffset.y
+        XCTAssertGreaterThan(offsetBeforeHeaderTap, 80)
+
+        // Tapping sibling header OUTSIDE the coasting scroll view activates header and does NOT arrest scroll
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), 100, 30, 1.11, 10)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), 100, 30, 1.13, 10)
+        XCTAssertEqual(headerTaps, 1)
+        XCTAssertTrue(scrollView.isDecelerating, "Tap outside scroll view must not arrest scroll")
+
+        // Compute window Y inside childControl at current scroll offset
+        let arrestedOffset = scrollView.contentOffset.y
+        let childWindowY = Double(60 + (250 - arrestedOffset))
+
+        // Tap childControl while coasting -> arrests scroll, swallows BOTH tap recognizer and view touches
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), 195, childWindowY, 1.15, 11)
+        XCTAssertFalse(scrollView.isDecelerating)
+        XCTAssertEqual(scrollView.currentScrollVelocity, .zero)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), 195, childWindowY, 1.18, 11)
+
+        XCTAssertEqual(childTapCount, 0, "Child tap recognizer must not fire on coast-arresting tap")
+        XCTAssertEqual(controlTouchBeganCount, 0, "Child touchesBegan must not fire on coast-arresting tap")
+        XCTAssertEqual(controlTouchEndedCount, 0, "Child touchesEnded must not fire on coast-arresting tap")
+
+        // Subsequent ticks keep offset frozen
+        XCTAssertFalse(scrollView.stepScrollPhysics(at: 1.25))
+        XCTAssertEqual(scrollView.contentOffset.y, arrestedOffset, accuracy: 0.001)
+
+        // Subsequent tap at rest activates childControl
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), 195, childWindowY, 1.30, 12)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), 195, childWindowY, 1.33, 12)
+        XCTAssertEqual(childTapCount, 1)
+    }
+
+    func testTableViewCoastingCatchAndDragContinuesScrollingWithoutActivatingRow() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let tableView = UITableView(frame: CGRect(x: 0, y: 0, width: 390, height: 500), style: .plain)
+        tableView.contentInsetAdjustmentBehavior = .never
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "RowCell")
+
+        let harness = CoastingTableHarness(rowCount: 30, rowHeight: 50)
+        tableView.dataSource = harness
+        tableView.tableDelegate = harness
+        window.addSubview(tableView)
+        window.makeKeyAndVisible()
+        tableView.reloadData()
+
+        tableView.beginDecelerating(velocity: CGPoint(x: 0, y: 1200), at: 1.0)
+        XCTAssertTrue(tableView.stepScrollPhysics(at: 1.05))
+        let caughtOffset = tableView.contentOffset.y
+        XCTAssertTrue(tableView.isDecelerating)
+
+        // Catch while coasting and drag upward 60pt -> should scroll further without selecting any row
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), 195, 300, 1.06, 20)
+        XCTAssertFalse(tableView.isDecelerating)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_MOVED), 195, 240, 1.12, 20)
+        XCTAssertTrue(tableView.isDragging)
+        XCTAssertGreaterThan(tableView.contentOffset.y, caughtOffset + 40)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), 195, 240, 1.30, 20)
+
+        XCTAssertTrue(harness.selectedIndexPaths.isEmpty)
+    }
 }

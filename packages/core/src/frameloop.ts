@@ -430,6 +430,7 @@ export class FrameLoop {
   focusManager: FocusManager = new FocusManager();
   gestureRecognizer: GestureRecognizer;
   private activeGesturePath: LayoutNode[] = [];
+  private _gestureArrestedScroll = false;
   private frameTickSubscribers: Set<FrameTickCallback> = new Set();
   private _visitedTrackKeys: Set<string> = new Set();
   private _trackPrevScene: LayoutNode | null = null;
@@ -602,6 +603,12 @@ export class FrameLoop {
 
     if (evt.type === 'tap' && evt.x != null && evt.y != null) {
       const target = hitTest(this.scene, evt.x, evt.y, true);
+      const path = target ? this._findNodePath(this.scene, target) : [];
+      if (this._arrestCoastingScrollAncestors(path)) {
+        // Real iOS UIScrollView behavior: tapping while coasting arrests deceleration
+        // at the current offset and swallows row/control activation.
+        return;
+      }
       if (target && isFocusableNode(target)) {
         const nodeKey = findNodeKeyInTree(this.scene, target) ?? undefined;
         this.focusManager.focus(target, nodeKey, this.displayTimestampMs, currentFocusedNode);
@@ -614,15 +621,18 @@ export class FrameLoop {
     } else if (evt.type === 'pointerDown' && evt.x != null && evt.y != null) {
       const target = hitTest(this.scene, evt.x, evt.y, true);
       this.activeGesturePath = target ? this._findNodePath(this.scene, target) : [];
+      this._gestureArrestedScroll = this._arrestCoastingScrollAncestors(this.activeGesturePath);
       this.gestureRecognizer.pointerDown(evt.x, evt.y, evt.timestampMs);
     } else if (evt.type === 'pointerMove' && evt.x != null && evt.y != null) {
       this.gestureRecognizer.pointerMove(evt.x, evt.y, evt.timestampMs);
     } else if (evt.type === 'pointerUp' && evt.x != null && evt.y != null) {
       this.gestureRecognizer.pointerUp(evt.x, evt.y, evt.timestampMs);
       this.activeGesturePath = [];
+      this._gestureArrestedScroll = false;
     } else if (evt.type === 'pointerCancel') {
       this.gestureRecognizer.pointerCancel(evt.timestampMs);
       this.activeGesturePath = [];
+      this._gestureArrestedScroll = false;
     } else if (evt.type === 'key') {
       this.focusManager.handleKeyDown(
         currentFocusedNode,
@@ -738,12 +748,48 @@ export class FrameLoop {
     }
   }
 
+  private _isScrollContainerNode(node: Pick<SceneNodeInput, 'type' | 'style' | 'onScroll'> & { scrollMetrics?: unknown }): boolean {
+    return (
+      node.type === 'ScrollView' ||
+      node.style?.overflow === 'scroll' ||
+      typeof node.onScroll === 'function' ||
+      node.scrollMetrics != null
+    );
+  }
+
+  private _arrestCoastingScrollAncestors(path: LayoutNode[]): boolean {
+    let arrested = false;
+    for (const node of path) {
+      const key =
+        node.testID ?? (this._isScrollContainerNode(node) ? '__default_scroll__' : undefined);
+      if (!key) continue;
+      const state = this.scrollStates.get(key);
+      if (state && !state.settled && !state.dragging) {
+        this.scrollStates.set(key, {
+          ...state,
+          velocity: 0,
+          settled: true,
+          dragging: false,
+        });
+        arrested = true;
+      }
+    }
+    return arrested;
+  }
+
   private _applyActiveScrollOverrides(node: SceneNodeInput): void {
-    const key = node.testID;
+    const key =
+      node.testID ?? (this._isScrollContainerNode(node) ? '__default_scroll__' : undefined);
     if (key && this.scrollStates.has(key)) {
       const st = this.scrollStates.get(key)!;
-      // Apply overscroll or physics-driven offset when unsettled or out of bounds
-      if (!st.settled || st.offset < st.minScroll || st.offset > st.maxScroll) {
+      // Apply overscroll or physics-driven offset when unsettled, out of bounds,
+      // or when the ScrollView is unmanaged (no onScroll callback updating scrollOffset).
+      if (
+        !st.settled ||
+        st.offset < st.minScroll ||
+        st.offset > st.maxScroll ||
+        typeof node.onScroll !== 'function'
+      ) {
         node.scrollOffset = st.offset;
       }
     }
@@ -773,7 +819,7 @@ export class FrameLoop {
   }
 
   private _handleRecognizedTap(evt: TapGestureEvent): void {
-    if (!this.scene) return;
+    if (!this.scene || this._gestureArrestedScroll) return;
     const currentFocusedNode = findNodeByFocusKey(
       this.scene,
       this.focusManager.focusedNodeKey
@@ -794,6 +840,7 @@ export class FrameLoop {
   }
 
   private _handleRecognizedLongPress(evt: LongPressGestureEvent): boolean {
+    if (this._gestureArrestedScroll) return false;
     for (const node of this.activeGesturePath) {
       if (typeof node.onLongPress === 'function') {
         node.onLongPress(evt);

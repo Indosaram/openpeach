@@ -95,7 +95,22 @@ open class UIEvent {
             let probeEvent = UIEvent(type: .touches, timestamp: timestamp, allTouches: nil)
             let hitView = window.hitTest(point, with: probeEvent)
 
-            let recognizers = hitView.map { _collectGestureRecognizers(from: $0) } ?? []
+            let arrestedScrollViews = hitView.map { _arrestDeceleratingScrollViews(from: $0) } ?? []
+            let didArrestScroll = !arrestedScrollViews.isEmpty
+
+            var recognizers = hitView.map { _collectGestureRecognizers(from: $0) } ?? []
+            if didArrestScroll {
+                recognizers = recognizers.filter { gr in
+                    // Keep the arrested scroll view's own pan recognizer so a catch-and-drag
+                    // continues smoothly, while suppressing tap/control recognizers inside
+                    // the arrested scroll view so the arresting touch never activates a row.
+                    if arrestedScrollViews.contains(where: { $0.panGestureRecognizer === gr }) {
+                        return true
+                    }
+                    guard let grView = gr.view else { return false }
+                    return !arrestedScrollViews.contains(where: { _isDescendant(grView, of: $0) })
+                }
+            }
             for gr in recognizers {
                 if gr._isTerminalState && !gr._hasActiveTouches {
                     gr.reset()
@@ -122,7 +137,7 @@ open class UIEvent {
             )
             let touchSet: Set<UITouch> = [touch]
 
-            var cancelledViewTouches = false
+            var cancelledViewTouches = didArrestScroll
             for gr in recognizers where gr.isEnabled {
                 gr._deliverTouchesBegan(touchSet, with: event)
                 if gr.cancelsTouchesInView && (gr.state == .began || gr.state == .ended) {
@@ -236,6 +251,29 @@ open class UIEvent {
             }
         }
         return best
+    }
+
+    private static func _arrestDeceleratingScrollViews(from view: UIView) -> [UIScrollView] {
+        var arrested: [UIScrollView] = []
+        var cursor: UIView? = view
+        while let current = cursor {
+            if let scrollView = current as? UIScrollView, scrollView._arrestDecelerationForTouch() {
+                arrested.append(scrollView)
+            }
+            cursor = current.superview
+        }
+        return arrested
+    }
+
+    private static func _isDescendant(_ view: UIView, of ancestor: UIView) -> Bool {
+        var cursor: UIView? = view
+        while let current = cursor {
+            if current === ancestor {
+                return true
+            }
+            cursor = current.superview
+        }
+        return false
     }
 
     private static func _collectGestureRecognizers(from view: UIView) -> [UIGestureRecognizer] {
