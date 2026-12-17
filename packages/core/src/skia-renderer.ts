@@ -19,6 +19,7 @@ import CanvasKitInit, {
   type Canvas,
   type CanvasKit,
   type Color,
+  type ColorFilter,
   type EmbindEnumEntity,
   type Image as SkImage,
   type ImageFilter,
@@ -47,6 +48,7 @@ import { rasterizeTextWithCoreText, type CoreTextSpan } from './ffi.ts';
 import { iosSystemTextBoxHeight } from './ios-system-font.ts';
 import {
   composeNodeTransform,
+  computeLayout,
   getVisualRectWithAncestors,
   normalizeVectorDrawList,
   setTextMeasurer,
@@ -58,6 +60,7 @@ import {
   type PaintStyle,
   type PresentationTransform,
   type Rect,
+  type SceneNodeInput,
   type TextLineMetric,
   type TextMetrics,
   type VectorDrawList,
@@ -765,16 +768,17 @@ export function continuousRoundedRectCommands(
   y: number,
   w: number,
   h: number,
-  radius: number
+  radius: number,
+  maskedCorners = 15
 ): ContinuousRoundedRectCommand[] {
   const r = Math.min(radius, w / 2, h / 2);
   const [ax, ay, bx, by] = CONTINUOUS_CORNER_MIDDLE;
-  // Corner point, incoming edge direction, outgoing edge direction, incoming and outgoing side lengths.
-  const corners: ReadonlyArray<readonly [number, number, number, number, number, number, number, number]> = [
-    [x + w, y + h, 0, 1, -1, 0, h, w],
-    [x, y + h, -1, 0, 0, -1, w, h],
-    [x, y, 0, -1, 1, 0, h, w],
-    [x + w, y, 1, 0, 0, 1, w, h],
+  // Corner point, incoming edge direction, outgoing edge direction, incoming and outgoing side lengths, CACornerMask bit.
+  const corners: ReadonlyArray<readonly [number, number, number, number, number, number, number, number, number]> = [
+    [x + w, y + h, 0, 1, -1, 0, h, w, 8],
+    [x, y + h, -1, 0, 0, -1, w, h, 4],
+    [x, y, 0, -1, 1, 0, h, w, 1],
+    [x + w, y, 1, 0, 0, 1, w, h, 2],
   ];
   const lead = (side: number): [number, number, number] => {
     const e = Math.min(CONTINUOUS_CORNER_EDGE * r, side / 2) / r;
@@ -791,6 +795,10 @@ export function continuousRoundedRectCommands(
   ];
   const commands: ContinuousRoundedRectCommand[] = [['M', x + w, y + h / 2]];
   for (const c of corners) {
+    if ((maskedCorners & c[8]) === 0) {
+      commands.push(['L', c[0], c[1]]);
+      continue;
+    }
     const [ei, c1i, c2i] = lead(c[6]);
     const [eo, c1o, c2o] = lead(c[7]);
     commands.push(['L', ...at(c, ei, 0)]);
@@ -809,10 +817,11 @@ export function makeContinuousRoundedRectPath(
   y: number,
   w: number,
   h: number,
-  radius: number
+  radius: number,
+  maskedCorners = 15
 ): SkPath | null {
   return ck.Path.MakeFromSVGString(
-    continuousRoundedRectCommands(x, y, w, h, radius)
+    continuousRoundedRectCommands(x, y, w, h, radius, maskedCorners)
       .map((cmd) => cmd.join(' '))
       .join(' ')
   );
@@ -829,6 +838,24 @@ function shouldUseContinuousCorner(radius: number, cornerCurve?: NodeStyle['corn
   return radius >= 6;
 }
 
+function makeCircularRRect(
+  ck: CanvasKit,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  clampedR: number,
+  maskedCorners: number
+): Float32Array {
+  const mask = maskedCorners & 15;
+  if (mask === 15) return ck.RRectXY(ck.LTRBRect(x, y, x + w, y + h), clampedR, clampedR);
+  const tl = mask & 1 ? clampedR : 0;
+  const tr = mask & 2 ? clampedR : 0;
+  const bl = mask & 4 ? clampedR : 0;
+  const br = mask & 8 ? clampedR : 0;
+  return Float32Array.of(x, y, x + w, y + h, tl, tl, tr, tr, br, br, bl, bl);
+}
+
 function drawRoundedOrRect(
   ck: CanvasKit,
   canvas: Canvas,
@@ -838,12 +865,14 @@ function drawRoundedOrRect(
   h: number,
   radius: number,
   paint: Paint,
-  cornerCurve?: NodeStyle['cornerCurve']
+  cornerCurve?: NodeStyle['cornerCurve'],
+  maskedCorners = 15
 ): void {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
-  if (radius > 0) {
+  const mask = maskedCorners & 15;
+  if (radius > 0 && mask !== 0) {
     if (shouldUseContinuousCorner(radius, cornerCurve)) {
-      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, mask);
       if (path) {
         try {
           canvas.drawPath(path, paint);
@@ -854,7 +883,7 @@ function drawRoundedOrRect(
       }
     }
     const clampedR = Math.min(radius, w / 2, h / 2);
-    canvas.drawRRect(ck.RRectXY(rect, clampedR, clampedR), paint);
+    canvas.drawRRect(makeCircularRRect(ck, x, y, w, h, clampedR, mask), paint);
   } else {
     canvas.drawRect(rect, paint);
   }
@@ -868,11 +897,13 @@ function clipRoundedOrRect(
   w: number,
   h: number,
   radius: number,
-  cornerCurve?: NodeStyle['cornerCurve']
+  cornerCurve?: NodeStyle['cornerCurve'],
+  maskedCorners = 15
 ): void {
-  if (radius > 0) {
+  const mask = maskedCorners & 15;
+  if (radius > 0 && mask !== 0) {
     if (shouldUseContinuousCorner(radius, cornerCurve)) {
-      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, mask);
       if (path) {
         try {
           canvas.clipPath(path, ck.ClipOp.Intersect, true);
@@ -884,7 +915,7 @@ function clipRoundedOrRect(
     }
     const clampedR = Math.min(radius, w / 2, h / 2);
     canvas.clipRRect(
-      ck.RRectXY(ck.LTRBRect(x, y, x + w, y + h), clampedR, clampedR),
+      makeCircularRRect(ck, x, y, w, h, clampedR, mask),
       ck.ClipOp.Intersect,
       true
     );
@@ -915,6 +946,21 @@ function drawShadow(
     const sigma = Math.max(0.5, shadowRadius * 0.5);
     blur = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, sigma, true);
     paint.setMaskFilter(blur);
+    if (style.shadowPath) {
+      const spath = ck.Path.MakeFromSVGString(style.shadowPath);
+      if (spath) {
+        try {
+          paint.setStyle(ck.PaintStyle.Fill);
+          canvas.save();
+          canvas.translate(offsetX, offsetY);
+          canvas.drawPath(spath, paint);
+          canvas.restore();
+        } finally {
+          spath.delete();
+        }
+        return;
+      }
+    }
     if (strokeOnly && style.borderWidth) {
       // A layer whose only painted content is its border casts the border ring's shadow
       // (CALayer shadows follow content alpha), inward as well as outward.
@@ -930,11 +976,12 @@ function drawShadow(
         Math.max(0, h - style.borderWidth),
         Math.max(0, radius - inset),
         paint,
-        style.cornerCurve
+        style.cornerCurve,
+        style.maskedCorners
       );
     } else {
       paint.setStyle(ck.PaintStyle.Fill);
-      drawRoundedOrRect(ck, canvas, offsetX, offsetY, w, h, radius, paint, style.cornerCurve);
+      drawRoundedOrRect(ck, canvas, offsetX, offsetY, w, h, radius, paint, style.cornerCurve, style.maskedCorners);
     }
   } finally {
     blur?.delete();
@@ -1061,7 +1108,7 @@ function drawFillOrGradient(
       paint.setAntiAlias(true);
       paint.setStyle(ck.PaintStyle.Fill);
       paint.setShader(shader);
-      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint, style.cornerCurve);
+      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint, style.cornerCurve, style.maskedCorners);
     } finally {
       shader?.delete();
       paint.delete();
@@ -1077,7 +1124,7 @@ function drawFillOrGradient(
       paint.setAntiAlias(true);
       paint.setStyle(ck.PaintStyle.Fill);
       paint.setColor(ck.Color4f(r, g, b, a));
-      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint, style.cornerCurve);
+      drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint, style.cornerCurve, style.maskedCorners);
     } finally {
       paint.delete();
     }
@@ -1099,6 +1146,7 @@ function drawRasterImage(
 
   let img: SkImage | null = null;
   let paint: Paint | null = null;
+  let tintFilter: ColorFilter | null = null;
   try {
     img = ck.MakeImageFromEncoded(bytes);
     if (!img) return;
@@ -1106,31 +1154,66 @@ function drawRasterImage(
     const imgH = img.height();
     if (imgW <= 0 || imgH <= 0) return;
 
-    const mode = node.contentMode ?? style.contentMode ?? 'cover';
-    let srcRect = ck.LTRBRect(0, 0, imgW, imgH);
+    const cRect = style.contentsRect;
+    const baseSrcX = cRect ? cRect[0] * imgW : 0;
+    const baseSrcY = cRect ? cRect[1] * imgH : 0;
+    const baseSrcW = cRect ? cRect[2] * imgW : imgW;
+    const baseSrcH = cRect ? cRect[3] * imgH : imgH;
+    if (baseSrcW <= 0 || baseSrcH <= 0) return;
+
+    let srcRect = ck.LTRBRect(baseSrcX, baseSrcY, baseSrcX + baseSrcW, baseSrcY + baseSrcH);
     let dstRect = ck.LTRBRect(0, 0, w, h);
 
-    if (mode === 'cover') {
-      const scale = Math.max(w / imgW, h / imgH);
-      const cropW = w / scale;
-      const cropH = h / scale;
-      const sx = (imgW - cropW) / 2;
-      const sy = (imgH - cropH) / 2;
-      srcRect = ck.LTRBRect(sx, sy, sx + cropW, sy + cropH);
-    } else if (mode === 'contain') {
-      const scale = Math.min(w / imgW, h / imgH);
-      const drawW = imgW * scale;
-      const drawH = imgH * scale;
-      const dx = (w - drawW) / 2;
-      const dy = (h - drawH) / 2;
+    if (style.contentsGravity) {
+      const contentsScale =
+        typeof style.contentsScale === 'number' && style.contentsScale > 0 ? style.contentsScale : 1;
+      const drawW = baseSrcW / contentsScale;
+      const drawH = baseSrcH / contentsScale;
+      const g = style.contentsGravity;
+      const dx =
+        g === 'left' || g === 'topLeft' || g === 'bottomLeft'
+          ? 0
+          : g === 'right' || g === 'topRight' || g === 'bottomRight'
+            ? w - drawW
+            : (w - drawW) / 2;
+      const dy =
+        g === 'top' || g === 'topLeft' || g === 'topRight'
+          ? 0
+          : g === 'bottom' || g === 'bottomLeft' || g === 'bottomRight'
+            ? h - drawH
+            : (h - drawH) / 2;
       dstRect = ck.LTRBRect(dx, dy, dx + drawW, dy + drawH);
+    } else {
+      const mode = node.contentMode ?? style.contentMode ?? 'cover';
+      if (mode === 'cover') {
+        const scale = Math.max(w / baseSrcW, h / baseSrcH);
+        const cropW = w / scale;
+        const cropH = h / scale;
+        const sx = baseSrcX + (baseSrcW - cropW) / 2;
+        const sy = baseSrcY + (baseSrcH - cropH) / 2;
+        srcRect = ck.LTRBRect(sx, sy, sx + cropW, sy + cropH);
+      } else if (mode === 'contain') {
+        const scale = Math.min(w / baseSrcW, h / baseSrcH);
+        const drawW = baseSrcW * scale;
+        const drawH = baseSrcH * scale;
+        const dx = (w - drawW) / 2;
+        const dy = (h - drawH) / 2;
+        dstRect = ck.LTRBRect(dx, dy, dx + drawW, dy + drawH);
+      }
     }
 
     paint = new ck.Paint();
     paint.setAntiAlias(true);
+    if (style.contentsTintColor) {
+      tintFilter = ck.ColorFilter.MakeBlend(
+        toSkiaColor(ck, style.contentsTintColor, [0, 0, 0, 1]),
+        ck.BlendMode.SrcIn
+      );
+      paint.setColorFilter(tintFilter);
+    }
 
     canvas.save();
-    clipRoundedOrRect(ck, canvas, 0, 0, w, h, radius, style.cornerCurve);
+    clipRoundedOrRect(ck, canvas, 0, 0, w, h, radius, style.cornerCurve, style.maskedCorners);
     if (typeof (canvas as unknown as Record<string, unknown>).drawImageRectOptions === 'function') {
       (canvas as unknown as {
         drawImageRectOptions: (
@@ -1147,6 +1230,7 @@ function drawRasterImage(
     }
     canvas.restore();
   } finally {
+    tintFilter?.delete();
     paint?.delete();
     img?.delete();
   }
@@ -2300,7 +2384,8 @@ function drawBorder(
       Math.max(0, h - style.borderWidth),
       Math.max(0, radius - inset),
       paint,
-      style.cornerCurve
+      style.cornerCurve,
+      style.maskedCorners
     );
   } finally {
     paint.delete();
@@ -2517,6 +2602,30 @@ function resolveNodeStyleForTheme(
   return next ?? rawStyle;
 }
 
+function catransform3dToSkM44(t: readonly number[]): number[] {
+  return [
+    t[0]!, t[4]!, t[8]!, t[12]!,
+    t[1]!, t[5]!, t[9]!, t[13]!,
+    t[2]!, t[6]!, t[10]!, t[14]!,
+    t[3]!, t[7]!, t[11]!, t[15]!,
+  ];
+}
+
+/** True when a CATransform3D maps the layer's front face (z=0, normal +z) away from the camera. */
+function isBackFacing3D(t: readonly number[]): boolean {
+  const w0 = t[15]!;
+  const wx = t[3]! + t[15]!;
+  const wy = t[7]! + t[15]!;
+  if (w0 === 0 || wx === 0 || wy === 0) return true;
+  const x0 = t[12]! / w0;
+  const y0 = t[13]! / w0;
+  const xx = (t[0]! + t[12]!) / wx;
+  const yx = (t[1]! + t[13]!) / wx;
+  const xy = (t[4]! + t[12]!) / wy;
+  const yy = (t[5]! + t[13]!) / wy;
+  return (xx - x0) * (yy - y0) - (yx - y0) * (xy - x0) <= 0;
+}
+
 function paintNode(
   ck: CanvasKit,
   canvas: Canvas,
@@ -2553,6 +2662,13 @@ function paintNode(
 
   const nodeTheme = node.theme ?? activeTheme;
   const style = resolveNodeStyleForTheme(node, node.style ?? {}, nodeTheme);
+  if (style.hidden === true) return;
+  const hasTransform3d = Array.isArray(style.transform3d) && style.transform3d.length === 16;
+  const hasSublayerTransform =
+    Array.isArray(style.sublayerTransform) && style.sublayerTransform.length === 16;
+  if (style.doubleSided === false && hasTransform3d && isBackFacing3D(style.transform3d!)) {
+    return;
+  }
   // Visual bounds in root space, including every ancestor's presentation transform
   const visRect = getVisualRectWithAncestors(node, parentMatrix);
   const childMatrix = composeNodeTransform(node, parentMatrix);
@@ -2567,7 +2683,8 @@ function paintNode(
   // O(visible) viewport culling: skip painting nodes completely outside the active clip rect
   const hasChildren = (node.children?.length ?? 0) > 0;
   const clipsChildren = style.overflow === 'hidden' || style.overflow === 'scroll';
-  const intersectsClip = rectsIntersect(nodeBounds, clipBounds);
+  const intersectsClip =
+    hasTransform3d || hasSublayerTransform || rectsIntersect(nodeBounds, clipBounds);
   if (!intersectsClip) {
     telemetry.culledNodes += 1;
     if (clipsChildren || !hasChildren) {
@@ -2585,8 +2702,10 @@ function paintNode(
 
   const radius = style.borderRadius ?? 0;
   const glass = normalizeGlassConfig(node);
+  const hasMask = style.mask != null;
 
   let opacityPaint: Paint | null = null;
+  let maskPaint: Paint | null = null;
   const usedOpacityLayer = opacity < 0.999;
 
   try {
@@ -2597,7 +2716,19 @@ function paintNode(
     }
 
     canvas.save();
-    applyPresentationTransform(canvas, r, tr);
+    if (hasTransform3d) {
+      const ax = r.width * finiteNumber(tr.anchorX, 0.5);
+      const ay = r.height * finiteNumber(tr.anchorY, 0.5);
+      canvas.translate(r.x + ax, r.y + ay);
+      canvas.concat(catransform3dToSkM44(style.transform3d!));
+      canvas.translate(-ax, -ay);
+    } else {
+      applyPresentationTransform(canvas, r, tr);
+    }
+
+    if (hasMask) {
+      canvas.saveLayer();
+    }
 
     if (intersectsClip) {
       // 1. Drop shadow behind the node
@@ -2620,7 +2751,9 @@ function paintNode(
         drawLiquidGlass(ck, canvas, r.width, r.height, radius, style, glass);
       } else {
         drawFillOrGradient(ck, canvas, r.width, r.height, radius, style);
-        drawBorder(ck, canvas, r.width, r.height, radius, style);
+        if (!style.borderOverSublayers) {
+          drawBorder(ck, canvas, r.width, r.height, radius, style);
+        }
       }
 
       // 2b. Active focus ring for focused TextInput
@@ -2645,13 +2778,21 @@ function paintNode(
 
     // Children keep root-space rects but inherit this node's transform (about its anchor):
     // undo only the local origin shift, so the canvas maps root space through `childMatrix`.
-    canvas.translate(-r.x, -r.y);
-
     const children =
       node.type === 'Text' && typeof node.text === 'string' && node.text.length > 0
         ? (node.children ?? []).filter((c) => c.type !== 'Text')
         : (node.children ?? []);
     if (children.length > 0) {
+      canvas.save();
+      if (hasSublayerTransform) {
+        const ax = r.width * finiteNumber(tr.anchorX, 0.5);
+        const ay = r.height * finiteNumber(tr.anchorY, 0.5);
+        canvas.translate(ax, ay);
+        canvas.concat(catransform3dToSkM44(style.sublayerTransform!));
+        canvas.translate(-ax, -ay);
+      }
+      canvas.translate(-r.x, -r.y);
+
       let paintOrder = children;
       if (children.length > 1 && children.some((c) => (c.style?.zIndex ?? 0) !== 0)) {
         paintOrder = children
@@ -2663,9 +2804,10 @@ function paintNode(
       const shouldClip = style.overflow === 'hidden' || style.overflow === 'scroll';
       if (shouldClip) {
         // Clip in the transformed space; cull children against its root-space AABB
-        const childClip = intersectBounds(clipBounds, visRect);
+        const childClip =
+          hasTransform3d || hasSublayerTransform ? clipBounds : intersectBounds(clipBounds, visRect);
         canvas.save();
-        clipRoundedOrRect(ck, canvas, r.x, r.y, r.width, r.height, radius, style.cornerCurve);
+        clipRoundedOrRect(ck, canvas, r.x, r.y, r.width, r.height, radius, style.cornerCurve, style.maskedCorners);
         for (const child of paintOrder) {
           paintNode(ck, canvas, provider, child, options, childClip, telemetry, nodeTheme, childMatrix);
         }
@@ -2675,6 +2817,35 @@ function paintNode(
           paintNode(ck, canvas, provider, child, options, clipBounds, telemetry, nodeTheme, childMatrix);
         }
       }
+      canvas.restore();
+    }
+
+    if (intersectsClip && !glass && style.borderOverSublayers) {
+      drawBorder(ck, canvas, r.width, r.height, radius, style);
+    }
+
+    if (hasMask) {
+      const maskWrapper: SceneNodeInput = {
+        type: 'View',
+        style: { width: Math.max(1, r.width), height: Math.max(1, r.height) },
+        children: [style.mask!],
+      };
+      const maskClip: ClipBounds = {
+        x: 0,
+        y: 0,
+        width: Math.max(1, r.width),
+        height: Math.max(1, r.height),
+      };
+      const maskRoot = computeLayout(maskWrapper, maskClip);
+      const maskNode = maskRoot.children[0];
+      maskPaint = new ck.Paint();
+      maskPaint.setBlendMode(ck.BlendMode.DstIn);
+      canvas.saveLayer(maskPaint);
+      if (maskNode) {
+        paintNode(ck, canvas, provider, maskNode, options, maskClip, telemetry, nodeTheme, null);
+      }
+      canvas.restore();
+      canvas.restore();
     }
 
     canvas.restore();
@@ -2683,6 +2854,7 @@ function paintNode(
       canvas.restore();
     }
   } finally {
+    maskPaint?.delete();
     opacityPaint?.delete();
   }
 }

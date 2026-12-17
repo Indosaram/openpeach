@@ -333,12 +333,18 @@ export interface NodeStyle {
   borderRadius?: number;
   /** iOS continuous corners (CALayer `.continuous`, SwiftUI `.continuous`) or circular arcs. */
   cornerCurve?: 'continuous' | 'circular';
+  /** CACornerMask bitmask: 1=topLeft, 2=topRight, 4=bottomLeft, 8=bottomRight (default all 4 = 15). */
+  maskedCorners?: number;
   borderColor?: string;
   borderWidth?: number;
+  /** When true, composites the border above contents and sublayers (CALayer behavior). */
+  borderOverSublayers?: boolean;
   shadowColor?: string;
   shadowRadius?: number;
   shadowOffsetX?: number;
   shadowOffsetY?: number;
+  /** SVG path data in local node coordinates for CALayer.shadowPath. */
+  shadowPath?: string;
   color?: string;
   fontFamily?: string;
   fontSize?: number;
@@ -351,6 +357,23 @@ export interface NodeStyle {
   svgPath?: string;
   sfSymbol?: string;
   contentMode?: 'cover' | 'contain' | 'fill';
+  /** Non-scaling visual contents gravity (CALayer.contentsGravity). */
+  contentsGravity?:
+    | 'center'
+    | 'top'
+    | 'bottom'
+    | 'left'
+    | 'right'
+    | 'topLeft'
+    | 'topRight'
+    | 'bottomLeft'
+    | 'bottomRight';
+  /** Intrinsic scale factor for unscaled contentsGravity placement (CALayer.contentsScale). */
+  contentsScale?: number;
+  /** Unit-coordinate sub-rectangle [x, y, width, height] of image contents (CALayer.contentsRect). */
+  contentsRect?: [number, number, number, number];
+  /** Template image tint color (UIImage.RenderingMode.alwaysTemplate). */
+  contentsTintColor?: string;
   overflow?: 'visible' | 'hidden' | 'scroll';
   zIndex?: number;
   translateX?: number;
@@ -361,6 +384,16 @@ export interface NodeStyle {
   rotate?: number;
   anchorX?: number;
   anchorY?: number;
+  /** Full 4x4 row-vector CATransform3D (16 elements) when not representable as skew-free 2D affine. */
+  transform3d?: number[];
+  /** Full 4x4 row-vector CATransform3D (16 elements) applied to sublayers about the anchor point. */
+  sublayerTransform?: number[];
+  /** When true, hides the layer and all its sublayers (CALayer.isHidden). */
+  hidden?: boolean;
+  /** When false, hides the layer when back-facing under a 3D transform (CALayer.isDoubleSided). */
+  doubleSided?: boolean;
+  /** Alpha mask layer whose alpha channel masks this layer and its sublayers (CALayer.mask). */
+  mask?: SceneNodeInput;
   opacity?: number;
   [key: string]: unknown;
 }
