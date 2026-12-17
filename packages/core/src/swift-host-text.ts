@@ -1,0 +1,226 @@
+/**
+ * Host side of the SDK's text measurement (plan: .omo/plans/architecture-switch.md, track T4).
+ *
+ * `op_text_measure` (op_commit.h) hands the engine a `text` encoding (the same bytes a TEXT
+ * SET_CONTENT carries) and a wrap width. The host maps it onto the scene IR's text style with
+ * `commitTextToSceneText` and measures it with the installed Skia measurer
+ * (`skia-text-measurer.ts`), so UILabel and CoreText size text with the same paragraph the
+ * compositor paints. The commit applier maps TEXT content through the same function.
+ */
+import type { NodeStyle, TextMeasurer, TextMetrics } from './scene.ts';
+import { getTextMeasurer } from './scene.ts';
+import { IOS_SYSTEM_FONT_VERTICAL_METRICS } from './ios-system-font.ts';
+import {
+  CommitFormatError,
+  type CommitText,
+  type Rgba,
+  decodeCommitText,
+  OP_LINE_BREAK,
+  OP_STATUS,
+  OP_TEXT_ALIGN,
+  OP_TEXT_METRICS,
+} from './scene-commit-format.ts';
+
+/**
+ * `UIFont.Weight` raw values, read on the iOS 27.2 simulator runtime (24B8117, Xcode 27.2) by
+ * printing `Double(UIFont.Weight.<name>.rawValue)`; the SDK's UIFont.swift carries the same values.
+ * Each maps to the CSS weight React Native's RCTFont.mm pairs it with (100 = ultraLight,
+ * 200 = thin, ... 900 = black).
+ */
+export const UIFONT_WEIGHTS: ReadonlyArray<{ raw: number; css: number }> = Object.freeze([
+  { raw: -0.800000011920929, css: 100 },
+  { raw: -0.6000000238418579, css: 200 },
+  { raw: -0.4000000059604645, css: 300 },
+  { raw: 0, css: 400 },
+  { raw: 0.23000000417232513, css: 500 },
+  { raw: 0.30000001192092896, css: 600 },
+  { raw: 0.4000000059604645, css: 700 },
+  { raw: 0.5600000023841858, css: 800 },
+  { raw: 0.6200000047683716, css: 900 },
+]);
+
+export function cssWeightFromUIFontWeight(raw: number): number {
+  let best = UIFONT_WEIGHTS[3]!;
+  for (const weight of UIFONT_WEIGHTS) {
+    if (Math.abs(weight.raw - raw) < Math.abs(best.raw - raw)) best = weight;
+  }
+  return best.css;
+}
+
+function cssColor([r, g, b, a]: Rgba): string {
+  const channel = (value: number) => Math.round(Math.min(1, Math.max(0, value)) * 255);
+  return `rgba(${channel(r)}, ${channel(g)}, ${channel(b)}, ${Math.min(1, Math.max(0, a))})`;
+}
+
+function textAlign(alignment: number): NodeStyle['textAlign'] {
+  switch (alignment) {
+    case OP_TEXT_ALIGN.CENTER:
+      return 'center';
+    case OP_TEXT_ALIGN.RIGHT:
+      return 'right';
+    case OP_TEXT_ALIGN.JUSTIFIED:
+      return 'justify';
+    case OP_TEXT_ALIGN.NATURAL:
+      return 'start';
+    default:
+      return 'left';
+  }
+}
+
+/** `UIFont.lineHeight` of the system font: (ascender + descender) / unitsPerEm per point. */
+function systemFontLineHeight(fontSize: number): number {
+  const { ascender, descender, unitsPerEm } = IOS_SYSTEM_FONT_VERTICAL_METRICS;
+  return (fontSize * (ascender + descender)) / unitsPerEm;
+}
+
+/**
+ * NSParagraphStyle line height: the natural line height times `lineHeightMultiple`, clamped to
+ * `minimumLineHeight`/`maximumLineHeight` (0 = no bound). Returns undefined when the natural
+ * line box applies. The natural height is known for the system font only; a custom family is
+ * pinned only by equal minimum and maximum line heights.
+ */
+function paragraphLineHeight(text: CommitText, fontSize: number, systemFont: boolean): number | undefined {
+  const { minimumLineHeight: min, maximumLineHeight: max, lineHeightMultiple: multiple } = text;
+  if (min > 0 && min === max) return min;
+  if (!systemFont || (min <= 0 && max <= 0 && multiple <= 0)) return undefined;
+  const natural = systemFontLineHeight(fontSize);
+  let height = multiple > 0 ? natural * multiple : natural;
+  if (max > 0) height = Math.min(height, max);
+  if (min > 0) height = Math.max(height, min);
+  return height === natural ? undefined : height;
+}
+
+export interface SceneText {
+  text: string;
+  style: NodeStyle;
+}
+
+/**
+ * Maps a commit `text` onto the scene IR's text string and style. The scene IR carries one style
+ * per text node, so the paragraph takes the first run's font, color and kern; the strings of all
+ * runs are joined. `NSLineBreakMode` truncation modes draw an ellipsis on the last allowed line,
+ * the wrapping and clipping modes cut it without one.
+ */
+export function commitTextToSceneText(text: CommitText): SceneText {
+  const content = text.runs.map((run) => run.text).join('');
+  const first = text.runs[0];
+  const style: NodeStyle = { textAlign: textAlign(text.alignment), __dynamicTypeScaled: true };
+  if (first) {
+    style.fontSize = first.fontSize;
+    style.fontWeight = cssWeightFromUIFontWeight(first.fontWeight);
+    style.color = cssColor(first.color);
+    if (first.fontFamily.length > 0) style.fontFamily = first.fontFamily;
+    if (first.kern !== 0) style.letterSpacing = first.kern;
+    const lineHeight = paragraphLineHeight(text, first.fontSize, first.fontFamily.length === 0);
+    if (lineHeight !== undefined) style.lineHeight = lineHeight;
+  }
+  if (text.numberOfLines > 0) {
+    style.maxLines = text.numberOfLines;
+    const truncates =
+      text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_HEAD ||
+      text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_TAIL ||
+      text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_MIDDLE;
+    style.ellipsis = truncates ? '\u2026' : '';
+  }
+  return { text: content, style };
+}
+
+export interface CommitTextMetrics {
+  width: number;
+  height: number;
+  firstBaseline: number;
+  lastBaseline: number;
+  lineCount: number;
+  truncated: boolean;
+}
+
+const EMPTY_METRICS: CommitTextMetrics = Object.freeze({
+  width: 0,
+  height: 0,
+  firstBaseline: 0,
+  lastBaseline: 0,
+  lineCount: 0,
+  truncated: false,
+});
+
+function requireLineMetrics(metrics: TextMetrics): NonNullable<TextMetrics['lineMetrics']> {
+  const lines = metrics.lineMetrics;
+  if (!lines || lines.length === 0) {
+    throw new Error('the installed text measurer returned no paragraph line metrics');
+  }
+  return lines;
+}
+
+/**
+ * Measures a commit `text` wrapped at `maxWidth` (<= 0 or non-finite = unbounded) with the
+ * renderer's paragraph. Empty text measures zero, as CoreText sizes an empty attributed string.
+ * `truncated` is set when `numberOfLines` cut lines the unbounded paragraph has.
+ */
+export function measureCommitText(text: CommitText, maxWidth: number, measurer: TextMeasurer): CommitTextMetrics {
+  const scene = commitTextToSceneText(text);
+  if (scene.text.length === 0) return EMPTY_METRICS;
+  const width = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : Infinity;
+  const measured = measurer(scene.text, scene.style, width);
+  if (!measured) throw new Error('the installed text measurer declined the paragraph');
+  const lines = requireLineMetrics(measured);
+  let truncated = false;
+  if (scene.style.maxLines !== undefined) {
+    const { maxLines: _maxLines, ellipsis: _ellipsis, ...unbounded } = scene.style;
+    const full = measurer(scene.text, unbounded, width);
+    if (!full) throw new Error('the installed text measurer declined the paragraph');
+    truncated = requireLineMetrics(full).length > lines.length;
+  }
+  return {
+    width: measured.width,
+    height: measured.height,
+    firstBaseline: lines[0]!.baseline,
+    lastBaseline: lines[lines.length - 1]!.baseline,
+    lineCount: lines.length,
+    truncated,
+  };
+}
+
+export function writeTextMetrics(view: DataView, byteOffset: number, metrics: CommitTextMetrics): void {
+  const m = OP_TEXT_METRICS;
+  view.setFloat64(byteOffset + m.OFFSET_WIDTH, metrics.width, true);
+  view.setFloat64(byteOffset + m.OFFSET_HEIGHT, metrics.height, true);
+  view.setFloat64(byteOffset + m.OFFSET_FIRST_BASELINE, metrics.firstBaseline, true);
+  view.setFloat64(byteOffset + m.OFFSET_LAST_BASELINE, metrics.lastBaseline, true);
+  view.setUint32(byteOffset + m.OFFSET_LINE_COUNT, metrics.lineCount, true);
+  view.setUint32(byteOffset + m.OFFSET_TRUNCATED, metrics.truncated ? 1 : 0, true);
+}
+
+export interface TextMeasureImportOptions {
+  /** The wasm instance's linear memory (re-read per call, since memory.grow replaces the buffer). */
+  memory: () => ArrayBuffer;
+  /** Defaults to the measurer installed with `setTextMeasurer` (the Skia measurer at runtime). */
+  measurer?: () => TextMeasurer | null;
+}
+
+/**
+ * The `op_text_measure(text, length, max_width, out)` host import over wasm memory. Returns
+ * OP_STATUS.OK, OP_STATUS.UNAVAILABLE when no measurer is installed, or OP_STATUS.INVALID for a
+ * malformed `text` encoding or an out-of-bounds pointer.
+ */
+export function createTextMeasureImport(
+  options: TextMeasureImportOptions
+): (textPtr: number, length: number, maxWidth: number, outPtr: number) => number {
+  const resolveMeasurer = options.measurer ?? getTextMeasurer;
+  return (textPtr, length, maxWidth, outPtr) => {
+    const measurer = resolveMeasurer();
+    if (!measurer) return OP_STATUS.UNAVAILABLE;
+    const buffer = options.memory();
+    if (textPtr + length > buffer.byteLength || outPtr + OP_TEXT_METRICS.SIZE > buffer.byteLength) {
+      return OP_STATUS.INVALID;
+    }
+    let text: CommitText;
+    try {
+      text = decodeCommitText(new Uint8Array(buffer, textPtr, length));
+    } catch (error) {
+      if (error instanceof CommitFormatError) return OP_STATUS.INVALID;
+      throw error;
+    }
+    writeTextMetrics(new DataView(buffer), outPtr, measureCommitText(text, maxWidth, measurer));
+    return OP_STATUS.OK;
+  };
+}

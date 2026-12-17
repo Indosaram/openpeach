@@ -1,0 +1,139 @@
+import CoreGraphics
+import Foundation
+import OpenPeachCommit
+
+/// Clean-room UIImage backed by engine-resolved image ids (`op_image_info`) or `CGImage`.
+open class UIImage: @unchecked Sendable {
+    public enum RenderingMode: Int, Equatable, Hashable, Sendable {
+        case automatic = 0
+        case alwaysOriginal = 1
+        case alwaysTemplate = 2
+    }
+
+    public let size: CGSize
+    public let scale: CGFloat
+    public let cgImage: CGImage?
+    public let renderingMode: RenderingMode
+    public let openPeachImageId: UInt32
+    public let openPeachName: String?
+    public let openPeachTintColor: UIColor?
+
+    public init(
+        cgImage: CGImage,
+        scale: CGFloat = 1,
+        renderingMode: RenderingMode = .automatic
+    ) {
+        let resolvedScale = scale > 0 ? scale : 1
+        self.cgImage = cgImage
+        self.scale = resolvedScale
+        self.size = CGSize(
+            width: CGFloat(cgImage.width) / resolvedScale,
+            height: CGFloat(cgImage.height) / resolvedScale
+        )
+        self.renderingMode = renderingMode
+        self.openPeachImageId = cgImage.openPeachImageId
+        self.openPeachName = nil
+        self.openPeachTintColor = nil
+    }
+
+    private init(
+        imageId: UInt32,
+        size: CGSize,
+        scale: CGFloat,
+        cgImage: CGImage?,
+        renderingMode: RenderingMode,
+        name: String?,
+        tintColor: UIColor?
+    ) {
+        self.openPeachImageId = imageId
+        self.size = size
+        self.scale = scale
+        self.cgImage = cgImage
+        self.renderingMode = renderingMode
+        self.openPeachName = name
+        self.openPeachTintColor = tintColor
+    }
+
+    public convenience init?(named name: String) {
+        self.init(named: name, in: nil, compatibleWith: nil)
+    }
+
+    public convenience init?(
+        named name: String,
+        in bundle: Bundle?,
+        compatibleWith traitCollection: UITraitCollection?
+    ) {
+        guard let resolved = Self.resolveHostImage(named: name) else { return nil }
+        self.init(
+            imageId: resolved.imageId,
+            size: resolved.size,
+            scale: resolved.scale,
+            cgImage: resolved.cgImage,
+            renderingMode: .automatic,
+            name: name,
+            tintColor: nil
+        )
+    }
+
+    public convenience init?(systemName: String) {
+        let resolved = Self.resolveHostImage(named: "sf:\(systemName)")
+            ?? Self.resolveHostImage(named: systemName)
+        guard let resolved else { return nil }
+        self.init(
+            imageId: resolved.imageId,
+            size: resolved.size,
+            scale: resolved.scale,
+            cgImage: resolved.cgImage,
+            renderingMode: .alwaysTemplate,
+            name: systemName,
+            tintColor: nil
+        )
+    }
+
+    public func withRenderingMode(_ renderingMode: RenderingMode) -> UIImage {
+        UIImage(
+            imageId: openPeachImageId,
+            size: size,
+            scale: scale,
+            cgImage: cgImage,
+            renderingMode: renderingMode,
+            name: openPeachName,
+            tintColor: openPeachTintColor
+        )
+    }
+
+    public func withTintColor(_ color: UIColor, renderingMode: RenderingMode = .alwaysOriginal) -> UIImage {
+        UIImage(
+            imageId: openPeachImageId,
+            size: size,
+            scale: scale,
+            cgImage: cgImage,
+            renderingMode: renderingMode,
+            name: openPeachName,
+            tintColor: color
+        )
+    }
+
+    private struct ResolvedImage {
+        let imageId: UInt32
+        let size: CGSize
+        let scale: CGFloat
+        let cgImage: CGImage
+    }
+
+    private static func resolveHostImage(named name: String) -> ResolvedImage? {
+        guard !name.isEmpty else { return nil }
+        var info = op_image_info_t()
+        let utf8 = Array(name.utf8)
+        let imageId = utf8.withUnsafeBufferPointer { buffer in
+            op_image_info(buffer.baseAddress, UInt32(buffer.count), &info)
+        }
+        guard imageId > 0 else { return nil }
+        let resolvedScale = info.scale > 0 ? CGFloat(info.scale) : 1
+        let resolvedSize = CGSize(width: CGFloat(info.width), height: CGFloat(info.height))
+        let pixelWidth = max(0, Int((info.width * Double(resolvedScale)).rounded()))
+        let pixelHeight = max(0, Int((info.height * Double(resolvedScale)).rounded()))
+        let cg = CGImage(openPeachImageId: UInt32(imageId), width: pixelWidth, height: pixelHeight)
+        return ResolvedImage(imageId: UInt32(imageId), size: resolvedSize, scale: resolvedScale, cgImage: cg)
+    }
+}

@@ -1,0 +1,641 @@
+import CoreGraphics
+import Foundation
+import OpenPeachCommit
+import QuartzCore
+
+/// Clean-room UIView backed by a `QuartzCore.CALayer`.
+@MainActor
+open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
+    // MARK: - Supporting Types
+
+    public enum ContentMode: Int, Equatable, Hashable, Sendable {
+        case scaleToFill = 0
+        case scaleAspectFit = 1
+        case scaleAspectFill = 2
+        case redraw = 3
+        case center = 4
+        case top = 5
+        case bottom = 6
+        case left = 7
+        case right = 8
+        case topLeft = 9
+        case topRight = 10
+        case bottomLeft = 11
+        case bottomRight = 12
+
+        public var openPeachContentsGravity: CALayerContentsGravity {
+            switch self {
+            case .scaleToFill, .redraw: return .resize
+            case .scaleAspectFit: return .resizeAspect
+            case .scaleAspectFill: return .resizeAspectFill
+            case .center: return .center
+            case .top: return .top
+            case .bottom: return .bottom
+            case .left: return .left
+            case .right: return .right
+            case .topLeft: return .topLeft
+            case .topRight: return .topRight
+            case .bottomLeft: return .bottomLeft
+            case .bottomRight: return .bottomRight
+            }
+        }
+    }
+
+    public struct AutoresizingMask: OptionSet, Equatable, Hashable, Sendable {
+        public let rawValue: UInt
+        public init(rawValue: UInt) { self.rawValue = rawValue }
+
+        public static let flexibleLeftMargin = AutoresizingMask(rawValue: 1 << 0)
+        public static let flexibleWidth = AutoresizingMask(rawValue: 1 << 1)
+        public static let flexibleRightMargin = AutoresizingMask(rawValue: 1 << 2)
+        public static let flexibleTopMargin = AutoresizingMask(rawValue: 1 << 3)
+        public static let flexibleHeight = AutoresizingMask(rawValue: 1 << 4)
+        public static let flexibleBottomMargin = AutoresizingMask(rawValue: 1 << 5)
+    }
+
+    public enum TintAdjustmentMode: Int, Equatable, Hashable, Sendable {
+        case automatic = 0
+        case normal = 1
+        case dimmed = 2
+    }
+
+    public static let noIntrinsicMetric: CGFloat = -1
+
+    // MARK: - Layer
+
+    open class var openPeachLayerKind: UInt32 { UInt32(OP_KIND_LAYER) }
+    open class var layerClass: CALayer.Type { CALayer.self }
+
+    public let layer: CALayer
+
+    // MARK: - Hierarchy State
+
+    public private(set) weak var superview: UIView?
+    public private(set) var subviews: [UIView] = []
+    internal weak var _viewController: UIViewController?
+
+    open var window: UIWindow? {
+        superview?.window
+    }
+
+    open override var next: UIResponder? {
+        _viewController ?? superview
+    }
+
+    // MARK: - Stored UI Properties
+
+    private var _backgroundColor: UIColor?
+    private var _tintColor: UIColor?
+    private var _lastSafeAreaInsets: UIEdgeInsets = .zero
+
+    open var isUserInteractionEnabled: Bool = true
+    open var isOpaque: Bool = true
+    open var tag: Int = 0
+    open var accessibilityIdentifier: String?
+    open var accessibilityLabel: String?
+
+    open var autoresizesSubviews: Bool = true
+    open var autoresizingMask: AutoresizingMask = []
+    open var translatesAutoresizingMaskIntoConstraints: Bool = true
+    open var tintAdjustmentMode: TintAdjustmentMode = .automatic
+
+    open var contentMode: ContentMode = .scaleToFill {
+        didSet {
+            layer.contentsGravity = contentMode.openPeachContentsGravity
+            if contentMode == .redraw {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    open var overrideUserInterfaceStyle: UIUserInterfaceStyle = .unspecified {
+        didSet {
+            guard overrideUserInterfaceStyle != oldValue else { return }
+            let previous = _cachedTraitCollection
+            _propagateTraitCollectionChange(previous: previous)
+        }
+    }
+
+    private var _cachedTraitCollection: UITraitCollection = UIScreen.main.traitCollection
+
+    // MARK: - Initialization
+
+    public init(frame: CGRect) {
+        self.layer = CALayer(openPeachKind: Self.openPeachLayerKind)
+        super.init()
+        self.layer.delegate = self
+        self.layer.contentsScale = UIScreen.main.scale
+        self._cachedTraitCollection = traitCollection
+        if frame != .zero {
+            self.layer.frame = frame
+        }
+    }
+
+    public convenience override init() {
+        self.init(frame: .zero)
+    }
+
+    // MARK: - Geometry
+
+    open var frame: CGRect {
+        get { layer.frame }
+        set {
+            let oldSize = layer.bounds.size
+            let oldFrame = layer.frame
+            layer.frame = newValue
+            let newSize = layer.bounds.size
+            if newSize != oldSize {
+                if autoresizesSubviews {
+                    resizeSubviews(withOldSize: oldSize)
+                }
+                setNeedsLayout()
+            }
+            if newValue != oldFrame {
+                _updateSafeAreaInsetsIfNeeded()
+            }
+        }
+    }
+
+    open var bounds: CGRect {
+        get { layer.bounds }
+        set {
+            let oldSize = layer.bounds.size
+            layer.bounds = newValue
+            if newValue.size != oldSize {
+                if autoresizesSubviews {
+                    resizeSubviews(withOldSize: oldSize)
+                }
+                setNeedsLayout()
+                _updateSafeAreaInsetsIfNeeded()
+            }
+        }
+    }
+
+    open var center: CGPoint {
+        get { layer.position }
+        set {
+            let old = layer.position
+            layer.position = newValue
+            if newValue != old {
+                _updateSafeAreaInsetsIfNeeded()
+            }
+        }
+    }
+
+    open var transform: CGAffineTransform {
+        get { layer.affineTransform() }
+        set { layer.setAffineTransform(newValue) }
+    }
+
+    // MARK: - Appearance
+
+    open var alpha: CGFloat {
+        get { CGFloat(layer.opacity) }
+        set { layer.opacity = Float(newValue) }
+    }
+
+    open var isHidden: Bool {
+        get { layer.isHidden }
+        set { layer.isHidden = newValue }
+    }
+
+    open var clipsToBounds: Bool {
+        get { layer.masksToBounds }
+        set { layer.masksToBounds = newValue }
+    }
+
+    open var backgroundColor: UIColor? {
+        get { _backgroundColor }
+        set {
+            _backgroundColor = newValue
+            _applyResolvedBackgroundColor()
+        }
+    }
+
+    open var tintColor: UIColor! {
+        get { _tintColor ?? superview?.tintColor ?? .systemBlue }
+        set {
+            _tintColor = newValue
+            _propagateTintColorChange()
+        }
+    }
+
+    open func tintColorDidChange() {}
+
+    private func _applyResolvedBackgroundColor() {
+        layer.backgroundColor = _backgroundColor?.resolvedColor(with: traitCollection).cgColor
+    }
+
+    private func _propagateTintColorChange() {
+        tintColorDidChange()
+        for child in subviews where child._tintColor == nil {
+            child._propagateTintColorChange()
+        }
+    }
+
+    // MARK: - View Hierarchy
+
+    open func addSubview(_ view: UIView) {
+        insertSubview(view, at: subviews.count)
+    }
+
+    open func insertSubview(_ view: UIView, at index: Int) {
+        let movingWithinSameSuperview = (view.superview === self)
+        let oldWindow = view.window
+        let newWindow = self.window
+
+        if movingWithinSameSuperview {
+            if let existing = subviews.firstIndex(where: { $0 === view }) {
+                subviews.remove(at: existing)
+            }
+        } else {
+            if view.superview != nil {
+                view.removeFromSuperview()
+            }
+            view.willMove(toSuperview: self)
+            if oldWindow !== newWindow {
+                view._notifyWillMove(toWindow: newWindow)
+            }
+        }
+
+        let clampedIndex = max(0, min(index, subviews.count))
+        subviews.insert(view, at: clampedIndex)
+        view.superview = self
+        layer.insertSublayer(view.layer, at: UInt32(clampedIndex))
+
+        if !movingWithinSameSuperview {
+            view.didMoveToSuperview()
+            if oldWindow !== newWindow {
+                view._notifyDidMoveToWindow()
+            }
+            didAddSubview(view)
+            view._propagateTraitCollectionChange(previous: view._cachedTraitCollection)
+            view._updateSafeAreaInsetsIfNeeded()
+            if view._tintColor == nil {
+                view._propagateTintColorChange()
+            }
+        }
+        setNeedsLayout()
+    }
+
+    open func insertSubview(_ view: UIView, belowSubview siblingSubview: UIView) {
+        guard let idx = subviews.firstIndex(where: { $0 === siblingSubview }) else {
+            insertSubview(view, at: 0)
+            return
+        }
+        insertSubview(view, at: idx)
+    }
+
+    open func insertSubview(_ view: UIView, aboveSubview siblingSubview: UIView) {
+        guard let idx = subviews.firstIndex(where: { $0 === siblingSubview }) else {
+            addSubview(view)
+            return
+        }
+        insertSubview(view, at: idx + 1)
+    }
+
+    open func bringSubviewToFront(_ view: UIView) {
+        guard view.superview === self else { return }
+        insertSubview(view, at: subviews.count)
+    }
+
+    open func sendSubviewToBack(_ view: UIView) {
+        guard view.superview === self else { return }
+        insertSubview(view, at: 0)
+    }
+
+    open func removeFromSuperview() {
+        guard let parent = superview else { return }
+        let hadWindow = (window != nil)
+        parent.willRemoveSubview(self)
+        willMove(toSuperview: nil)
+        if hadWindow {
+            _notifyWillMove(toWindow: nil)
+        }
+        parent.subviews.removeAll { $0 === self }
+        layer.removeFromSuperlayer()
+        superview = nil
+        didMoveToSuperview()
+        if hadWindow {
+            _notifyDidMoveToWindow()
+        }
+        _updateSafeAreaInsetsIfNeeded()
+    }
+
+    open func isDescendant(of view: UIView) -> Bool {
+        var cursor: UIView? = self
+        while let current = cursor {
+            if current === view { return true }
+            cursor = current.superview
+        }
+        return false
+    }
+
+    open func viewWithTag(_ tag: Int) -> UIView? {
+        if self.tag == tag { return self }
+        for child in subviews {
+            if let match = child.viewWithTag(tag) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    open func willMove(toSuperview newSuperview: UIView?) {}
+    open func didMoveToSuperview() {}
+    open func willMove(toWindow newWindow: UIWindow?) {}
+    open func didMoveToWindow() {}
+    open func didAddSubview(_ subview: UIView) {}
+    open func willRemoveSubview(_ subview: UIView) {}
+
+    internal func _notifyWillMove(toWindow newWindow: UIWindow?) {
+        willMove(toWindow: newWindow)
+        for child in subviews {
+            child._notifyWillMove(toWindow: newWindow)
+        }
+    }
+
+    internal func _notifyDidMoveToWindow() {
+        didMoveToWindow()
+        for child in subviews {
+            child._notifyDidMoveToWindow()
+        }
+    }
+
+    // MARK: - Layout & Autoresizing
+
+    open func setNeedsLayout() {
+        layer.setNeedsLayout()
+    }
+
+    open func layoutIfNeeded() {
+        _layoutSubtreeIfNeeded()
+    }
+
+    internal func _layoutSubtreeIfNeeded() {
+        if layer.needsLayout() {
+            layer.layoutIfNeeded()
+        }
+        for child in subviews {
+            child._layoutSubtreeIfNeeded()
+        }
+    }
+
+    internal func _performLayoutFromLayer() {
+        traitCollection.performAsCurrent {
+            _viewController?.viewWillLayoutSubviews()
+            layoutSubviews()
+            _viewController?.viewDidLayoutSubviews()
+        }
+    }
+
+    open func layoutSubviews() {}
+
+    open func resizeSubviews(withOldSize oldSize: CGSize) {
+        let newSize = bounds.size
+        guard newSize != oldSize else { return }
+        for child in subviews {
+            child.resize(withOldSuperviewSize: oldSize, newSuperviewSize: newSize)
+        }
+    }
+
+    private func resize(withOldSuperviewSize oldSuper: CGSize, newSuperviewSize newSuper: CGSize) {
+        guard !autoresizingMask.isEmpty else { return }
+        let dx = newSuper.width - oldSuper.width
+        let dy = newSuper.height - oldSuper.height
+        var rect = frame
+
+        if dx != 0 {
+            let (newX, newW) = Self.resizeAxis(
+                origin: rect.origin.x,
+                length: rect.size.width,
+                oldParent: oldSuper.width,
+                delta: dx,
+                flexMin: autoresizingMask.contains(.flexibleLeftMargin),
+                flexLength: autoresizingMask.contains(.flexibleWidth),
+                flexMax: autoresizingMask.contains(.flexibleRightMargin)
+            )
+            rect.origin.x = newX
+            rect.size.width = newW
+        }
+
+        if dy != 0 {
+            let (newY, newH) = Self.resizeAxis(
+                origin: rect.origin.y,
+                length: rect.size.height,
+                oldParent: oldSuper.height,
+                delta: dy,
+                flexMin: autoresizingMask.contains(.flexibleTopMargin),
+                flexLength: autoresizingMask.contains(.flexibleHeight),
+                flexMax: autoresizingMask.contains(.flexibleBottomMargin)
+            )
+            rect.origin.y = newY
+            rect.size.height = newH
+        }
+
+        if rect != frame {
+            frame = rect
+        }
+    }
+
+    private static func resizeAxis(
+        origin: CGFloat,
+        length: CGFloat,
+        oldParent: CGFloat,
+        delta: CGFloat,
+        flexMin: Bool,
+        flexLength: Bool,
+        flexMax: Bool
+    ) -> (CGFloat, CGFloat) {
+        let minMargin = origin
+        let maxMargin = oldParent - (origin + length)
+
+        var totalFlex: CGFloat = 0
+        var flexCount: CGFloat = 0
+        if flexMin { totalFlex += minMargin; flexCount += 1 }
+        if flexLength { totalFlex += length; flexCount += 1 }
+        if flexMax { totalFlex += maxMargin; flexCount += 1 }
+
+        guard flexCount > 0 else { return (origin, length) }
+
+        var newOrigin = origin
+        var newLength = length
+
+        if totalFlex > 0 {
+            if flexMin {
+                newOrigin += delta * (minMargin / totalFlex)
+            }
+            if flexLength {
+                newLength += delta * (length / totalFlex)
+            }
+        } else {
+            let share = delta / flexCount
+            if flexMin { newOrigin += share }
+            if flexLength { newLength += share }
+        }
+
+        return (newOrigin, max(0, newLength))
+    }
+
+    // MARK: - Safe Area
+
+    open var safeAreaInsets: UIEdgeInsets {
+        guard let parent = superview else {
+            return _viewController?.additionalSafeAreaInsets ?? .zero
+        }
+        let parentSafe = parent.safeAreaInsets
+        let parentBounds = parent.bounds
+        let f = frame
+
+        var top = max(0, min(f.height, (parentBounds.minY + parentSafe.top) - f.minY))
+        var left = max(0, min(f.width, (parentBounds.minX + parentSafe.left) - f.minX))
+        var bottom = max(0, min(f.height, f.maxY - (parentBounds.maxY - parentSafe.bottom)))
+        var right = max(0, min(f.width, f.maxX - (parentBounds.maxX - parentSafe.right)))
+
+        if let additional = _viewController?.additionalSafeAreaInsets {
+            top += additional.top
+            left += additional.left
+            bottom += additional.bottom
+            right += additional.right
+        }
+        return UIEdgeInsets(top: top, left: left, bottom: bottom, right: right)
+    }
+
+    open func safeAreaInsetsDidChange() {}
+
+    internal func _updateSafeAreaInsetsIfNeeded() {
+        let current = safeAreaInsets
+        if current != _lastSafeAreaInsets {
+            _lastSafeAreaInsets = current
+            safeAreaInsetsDidChange()
+            _viewController?.viewSafeAreaInsetsDidChange()
+            setNeedsLayout()
+        }
+        for child in subviews {
+            child._updateSafeAreaInsetsIfNeeded()
+        }
+    }
+
+    // MARK: - Traits
+
+    open var traitCollection: UITraitCollection {
+        let base = superview?.traitCollection ?? UIScreen.main.traitCollection
+        if overrideUserInterfaceStyle != .unspecified {
+            return UITraitCollection(traitsFrom: [base, UITraitCollection(userInterfaceStyle: overrideUserInterfaceStyle)])
+        }
+        return base
+    }
+
+    open func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        _applyResolvedBackgroundColor()
+    }
+
+    internal func _propagateTraitCollectionChange(previous: UITraitCollection?) {
+        let current = traitCollection
+        _cachedTraitCollection = current
+        if current != previous {
+            current.performAsCurrent {
+                traitCollectionDidChange(previous)
+                _viewController?.traitCollectionDidChange(previous)
+            }
+        }
+        for child in subviews {
+            child._propagateTraitCollectionChange(previous: child._cachedTraitCollection)
+        }
+    }
+
+    // MARK: - Sizing
+
+    open var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
+    }
+
+    open func invalidateIntrinsicContentSize() {}
+
+    open func sizeThatFits(_ size: CGSize) -> CGSize {
+        bounds.size
+    }
+
+    open func sizeToFit() {
+        let fitting = sizeThatFits(bounds.size)
+        frame = CGRect(origin: frame.origin, size: fitting)
+    }
+
+    // MARK: - Coordinate Conversion
+
+    open func convert(_ point: CGPoint, to view: UIView?) -> CGPoint {
+        layer.convert(point, to: view?.layer)
+    }
+
+    open func convert(_ point: CGPoint, from view: UIView?) -> CGPoint {
+        layer.convert(point, from: view?.layer)
+    }
+
+    open func convert(_ rect: CGRect, to view: UIView?) -> CGRect {
+        layer.convert(rect, to: view?.layer)
+    }
+
+    open func convert(_ rect: CGRect, from view: UIView?) -> CGRect {
+        layer.convert(rect, from: view?.layer)
+    }
+
+    // MARK: - Hit Testing (hooks for T5; `event` is `Any?` until T5 adds `UIEvent`)
+
+    open func point(inside point: CGPoint, with event: Any? = nil) -> Bool {
+        bounds.contains(point)
+    }
+
+    open func hitTest(_ point: CGPoint, with event: Any? = nil) -> UIView? {
+        guard isUserInteractionEnabled, !isHidden, alpha > 0.01 else { return nil }
+        guard self.point(inside: point, with: event) else { return nil }
+        for child in subviews.reversed() {
+            let converted = convert(point, to: child)
+            if let hit = child.hitTest(converted, with: event) {
+                return hit
+            }
+        }
+        return self
+    }
+
+    // MARK: - Drawing & CALayerDelegate
+
+    open func setNeedsDisplay() {
+        layer.setNeedsDisplay()
+    }
+
+    open func draw(_ rect: CGRect) {}
+
+    nonisolated public func draw(_ layer: CALayer, in ctx: CGContext) {
+        nonisolated(unsafe) let unsafeCtx = ctx
+        let drawBounds = layer.bounds
+        MainActor.assumeIsolated {
+            UIGraphicsPushContext(unsafeCtx)
+            defer { UIGraphicsPopContext() }
+            self.traitCollection.performAsCurrent {
+                self.draw(drawBounds)
+            }
+        }
+    }
+
+    nonisolated public func layoutSublayers(of layer: CALayer) {
+        MainActor.assumeIsolated {
+            self._performLayoutFromLayer()
+        }
+    }
+
+    // MARK: - Block Animation Convenience
+
+    public class func animate(
+        withDuration duration: TimeInterval,
+        animations: () -> Void,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        if let completion {
+            CATransaction.setCompletionBlock { completion(true) }
+        }
+        animations()
+        CATransaction.commit()
+    }
+}
