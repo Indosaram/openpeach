@@ -457,4 +457,26 @@ final class SwiftUITests: XCTestCase {
         XCTAssertEqual(fetched.count, 1)
         XCTAssertEqual(fetched.first?.title, "Hello SwiftData")
     }
+
+    @MainActor
+    func testSwiftUIAppMainMountsWindowAndEmitsBinaryCommit() {
+        struct SampleApp: App {
+            var body: some Scene {
+                WindowGroup {
+                    VStack {
+                        Text("OpenPeach SwiftUI Cutover")
+                    }
+                }
+            }
+        }
+
+        SwiftUITestHostState.shared.reset()
+        SampleApp.main()
+
+        XCTAssertNotNil(_openPeachMountedSwiftUIWindow)
+        XCTAssertFalse(SwiftUITestHostState.shared.commits.isEmpty)
+        let summary = summarizeBinaryCommit(SwiftUITestHostState.shared.commits.last!)
+        XCTAssertEqual(summary.magic, UInt32(OP_COMMIT_MAGIC))
+        XCTAssertTrue(summary.hasTextContent)
+    }
 }

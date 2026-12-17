@@ -1389,3 +1389,36 @@ open class UIHostingController<Content: View>: UIViewController {
         hostingView.setNeedsLayout()
     }
 }
+
+// MARK: - SwiftUI App / Scene Mounting onto UIWindow -> SceneCommit
+
+@MainActor
+internal protocol _OpenPeachSceneMountable {
+    func _makeRootViewController() -> UIViewController
+}
+
+extension WindowGroup: _OpenPeachSceneMountable {
+    @MainActor
+    internal func _makeRootViewController() -> UIViewController {
+        UIHostingController(rootView: content())
+    }
+}
+
+@MainActor
+internal var _openPeachMountedSwiftUIWindow: UIWindow?
+
+@MainActor
+internal func _mountSwiftUIScene<S: Scene>(_ scene: S) {
+    if let mountable = scene as? any _OpenPeachSceneMountable {
+        let rootVC = mountable._makeRootViewController()
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = rootVC
+        window.makeKeyAndVisible()
+        _openPeachMountedSwiftUIWindow = window
+        _ = UIApplication.shared._runLoopTick()
+        return
+    }
+    if S.Body.self != Never.self {
+        _mountSwiftUIScene(scene.body)
+    }
+}

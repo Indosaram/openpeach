@@ -6,20 +6,17 @@ let package = Package(
     products: [
         .executable(name: "OpenPeachLandmarksWasm", targets: ["OpenPeachLandmarksWasm"]),
     ],
+    dependencies: [
+        .package(path: "../OpenPeachSDK"),
+    ],
     targets: [
-        .target(
-            name: "CoreLocation"
-        ),
-        .target(
-            name: "SwiftUI"
-        ),
-        .target(
-            name: "MapKit",
-            dependencies: ["CoreLocation", "SwiftUI"]
-        ),
         .executableTarget(
             name: "OpenPeachLandmarksWasm",
-            dependencies: ["CoreLocation", "SwiftUI", "MapKit"],
+            dependencies: [
+                .product(name: "CoreLocation", package: "OpenPeachSDK"),
+                .product(name: "SwiftUI", package: "OpenPeachSDK"),
+                .product(name: "MapKit", package: "OpenPeachSDK"),
+            ],
             linkerSettings: [
                 .unsafeFlags(
                     [

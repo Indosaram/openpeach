@@ -264,6 +264,6 @@ extension App {
     @MainActor
     public static func main() {
         let app = Self()
-        _ = app.body
+        _mountSwiftUIScene(app.body)
     }
 }

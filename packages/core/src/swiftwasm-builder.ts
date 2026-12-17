@@ -36,6 +36,18 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'QuartzCore',
   'CoreText',
   'UIKit',
+  'SwiftUI',
+  'CoreLocation',
+  'LocalAuthentication',
+  'CoreMotion',
+  'CoreBluetooth',
+  'UniformTypeIdentifiers',
+  'OSLog',
+  'MapKit',
+  'AVKit',
+  'PhotosUI',
+  'Charts',
+  'SwiftData',
 ] as const;
 
 export const DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS = [
@@ -129,6 +141,8 @@ export const OPTIONAL_APPLE_FRAMEWORK_TARGETS: readonly AppleFrameworkTargetSpec
   { name: 'AVKit', dependencies: ['SwiftUI'] },
   { name: 'CoreMotion', dependencies: [] },
   { name: 'CoreBluetooth', dependencies: [] },
+  { name: 'UniformTypeIdentifiers', dependencies: [] },
+  { name: 'OSLog', dependencies: [] },
 ];
 
 export interface SwiftCompilerDiagnostic {
@@ -878,6 +892,7 @@ function collectSwiftFilesSorted(dir: string): string[] {
  */
 export function discoverAvailableSdkTargets(workspaceRoot: string): DiscoveredSdkTarget[] {
   const sdkBase = path.join(workspaceRoot, 'swift/OpenPeachSwiftUI');
+  const openPeachSdkSources = path.join(workspaceRoot, 'swift/OpenPeachSDK/Sources');
   const discovered: DiscoveredSdkTarget[] = [];
 
   const allSpecs: Array<{ spec: AppleFrameworkTargetSpec; isOptional: boolean }> = [
@@ -886,8 +901,17 @@ export function discoverAvailableSdkTargets(workspaceRoot: string): DiscoveredSd
   ];
 
   for (const { spec, isOptional } of allSpecs) {
-    const sourceDir = path.join(sdkBase, spec.name);
-    const swiftFiles = collectSwiftFilesSorted(sourceDir);
+    const legacyDir = path.join(sdkBase, spec.name);
+    let sourceDir = legacyDir;
+    let swiftFiles = collectSwiftFilesSorted(legacyDir);
+    if (swiftFiles.length === 0) {
+      const unifiedDir = path.join(openPeachSdkSources, spec.name);
+      const unifiedFiles = collectSwiftFilesSorted(unifiedDir);
+      if (unifiedFiles.length > 0) {
+        sourceDir = unifiedDir;
+        swiftFiles = unifiedFiles;
+      }
+    }
     if (swiftFiles.length > 0) {
       discovered.push({
         ...spec,
@@ -2390,7 +2414,15 @@ function seedAppScratchFromPrebuiltSdk(cacheDir: string, sdkScratchPath: string)
   const appBuildDir = path.join(cacheDir, '.build');
   if (fs.existsSync(appBuildDir) || !fs.existsSync(sdkScratchPath)) return;
   try {
-    fs.cpSync(sdkScratchPath, appBuildDir, { recursive: true, force: false, errorOnExist: false });
+    fs.cpSync(sdkScratchPath, appBuildDir, {
+      recursive: true,
+      force: false,
+      errorOnExist: false,
+      filter: (src) => {
+        const base = path.basename(src);
+        return base !== 'ModuleCache.noindex' && base !== 'ModuleCache';
+      },
+    });
   } catch {
     // Best-effort seed; SwiftPM will compile cleanly if seeding fails.
   }

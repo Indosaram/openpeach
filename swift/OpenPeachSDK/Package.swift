@@ -11,7 +11,7 @@
 import PackageDescription
 
 let sdkTargets: [Target.Dependency] = [
-    "OpenPeachCommit", "OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit",
+    "OpenPeachCommit", "OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit", "UniformTypeIdentifiers", "OSLog",
 ]
 
 let allSDKTargets: [Target.Dependency] = sdkTargets + [
@@ -41,6 +41,8 @@ let package = Package(
         .library(name: "LocalAuthentication", targets: ["LocalAuthentication"]),
         .library(name: "CoreMotion", targets: ["CoreMotion"]),
         .library(name: "CoreBluetooth", targets: ["CoreBluetooth"]),
+        .library(name: "UniformTypeIdentifiers", targets: ["UniformTypeIdentifiers"]),
+        .library(name: "OSLog", targets: ["OSLog"]),
         .library(name: "MapKit", targets: ["MapKit"]),
         .library(name: "AVKit", targets: ["AVKit"]),
         .library(name: "PhotosUI", targets: ["PhotosUI"]),
@@ -71,6 +73,18 @@ let package = Package(
         .target(name: "LocalAuthentication"),
         .target(name: "CoreMotion"),
         .target(name: "CoreBluetooth"),
+        .target(
+            name: "UniformTypeIdentifiersHostBridge",
+            path: "Sources/UniformTypeIdentifiers/HostBridge"
+        ),
+        .target(
+            name: "UniformTypeIdentifiers",
+            dependencies: [
+                .target(name: "UniformTypeIdentifiersHostBridge", condition: .when(platforms: [.macOS])),
+            ],
+            exclude: ["HostBridge"]
+        ),
+        .target(name: "OSLog"),
         .target(name: "MapKit", dependencies: ["CoreLocation", "CoreGraphics", "UIKit", "SwiftUI"]),
         .target(name: "AVKit", dependencies: ["UIKit", "SwiftUI"]),
         .target(name: "PhotosUI", dependencies: ["UIKit", "SwiftUI"]),
@@ -90,6 +104,7 @@ let package = Package(
         .testTarget(name: "CoreTextTests", dependencies: sdkTargets),
         .testTarget(name: "UIKitTests", dependencies: sdkTargets),
         .testTarget(name: "SwiftUITests", dependencies: allSDKTargets),
+        .testTarget(name: "AppleShimTests", dependencies: ["UniformTypeIdentifiers", "OSLog"]),
         .testTarget(name: "ExpoModulesCoreTests", dependencies: sdkTargets + ["ExpoModulesCore"]),
     ]
 )
