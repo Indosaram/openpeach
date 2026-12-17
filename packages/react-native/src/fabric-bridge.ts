@@ -11,6 +11,7 @@
 
 import {
   createWasmJsiHostImports,
+  type WasmJsiExports,
   type WasmJsiHostBridge,
 } from '../../core/src/native-package-builder.ts';
 import {
@@ -218,6 +219,25 @@ export interface FabricBridgeStats {
   handleStats: ReturnType<WasmJsiHostBridge['getHandleStats']>;
 }
 
+export interface FabricWasmExports extends WasmJsiExports {
+  _initialize?: () => void;
+  openpeach_scene_commit?: (...args: number[]) => number;
+  openpeach_scene_commit_ptr?: () => number;
+  openpeach_scene_commit_len?: () => number;
+}
+
+export interface LoadedFabricWasmModule {
+  readonly instance: WebAssembly.Instance;
+  readonly exports: FabricWasmExports;
+  readonly initResult: number | null;
+  /**
+   * Invokes the wasm module's `openpeach_scene_commit` export, copies the binary
+   * `OP_COMMIT` buffer from wasm linear memory, applies it to `SceneCommitApplier`,
+   * and returns the raw commit bytes.
+   */
+  commitFromWasm: (...args: number[]) => Uint8Array;
+}
+
 export interface FabricBridge {
   readonly applier: SceneCommitApplier;
   readonly jsiBridge: WasmJsiHostBridge;
@@ -226,6 +246,10 @@ export interface FabricBridge {
   readonly turboModuleProxy: (name: string) => Record<string, unknown> | null;
   registerTurboModule: (name: string, mod: Record<string, unknown>) => void;
   bindWasmInstance: (instance: WebAssembly.Instance) => void;
+  loadWasmModule: (
+    wasmBytes: Uint8Array | ArrayBuffer,
+    options?: { callInit?: boolean; extraImports?: WebAssembly.Imports },
+  ) => Promise<LoadedFabricWasmModule>;
   dispatchEvent: (eventTarget: unknown, type: string, payload?: unknown) => boolean;
   toSceneInput: (options?: SceneInputOptions) => SceneNodeInput | null;
   getLastCommitBytes: () => Uint8Array | null;
@@ -910,6 +934,53 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     },
     bindWasmInstance(instance) {
       jsiBridge.bindInstance(instance);
+    },
+    async loadWasmModule(wasmBytes, loadOptions) {
+      const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
+      const importObject: WebAssembly.Imports = {
+        ...jsiBridge.imports,
+        ...(loadOptions?.extraImports ?? {}),
+      };
+      const instantiated = await WebAssembly.instantiate(bytes, importObject);
+      const instance =
+        'instance' in instantiated ? instantiated.instance : (instantiated as unknown as WebAssembly.Instance);
+      jsiBridge.bindInstance(instance);
+      const exports = instance.exports as FabricWasmExports;
+      if (typeof exports._initialize === 'function') {
+        exports._initialize();
+      }
+      let initResult: number | null = null;
+      if (loadOptions?.callInit !== false && typeof exports.op_jsi_init === 'function') {
+        initResult = exports.op_jsi_init();
+      }
+      return {
+        instance,
+        exports,
+        initResult,
+        commitFromWasm(...args: number[]) {
+          if (typeof exports.openpeach_scene_commit !== 'function') {
+            throw new Error('Loaded Fabric wasm module does not export openpeach_scene_commit');
+          }
+          const returnedLen = exports.openpeach_scene_commit(...args);
+          const ptr =
+            typeof exports.openpeach_scene_commit_ptr === 'function'
+              ? exports.openpeach_scene_commit_ptr()
+              : 0;
+          const len =
+            typeof exports.openpeach_scene_commit_len === 'function'
+              ? exports.openpeach_scene_commit_len()
+              : returnedLen;
+          if (ptr <= 0 || len <= 0) {
+            throw new Error(`openpeach_scene_commit produced empty buffer (ptr=${ptr}, len=${len})`);
+          }
+          const commitCopy = new Uint8Array(exports.memory.buffer, ptr, len).slice();
+          lastCommitBytes = commitCopy;
+          applier.applyBytes(commitCopy);
+          sequence = Math.max(sequence, applier.sequence);
+          commitCount += 1;
+          return commitCopy;
+        },
+      };
     },
     dispatchEvent(eventTarget, type, payload) {
       if (!eventHandler) return false;
