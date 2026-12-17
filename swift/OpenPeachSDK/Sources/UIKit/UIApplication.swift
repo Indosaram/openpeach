@@ -8,11 +8,17 @@ import QuartzCore
 
 @MainActor
 public protocol UIApplicationDelegate: AnyObject {
+    init()
     var window: UIWindow? { get set }
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration
     func applicationWillResignActive(_ application: UIApplication)
     func applicationDidBecomeActive(_ application: UIApplication)
     func applicationDidEnterBackground(_ application: UIApplication)
@@ -33,10 +39,42 @@ public extension UIApplicationDelegate {
         true
     }
 
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+    }
+
     func applicationWillResignActive(_ application: UIApplication) {}
     func applicationDidBecomeActive(_ application: UIApplication) {}
     func applicationDidEnterBackground(_ application: UIApplication) {}
     func applicationWillEnterForeground(_ application: UIApplication) {}
+
+    static func main() {
+        let delegate = Self()
+        let app = UIApplication.shared
+        app.delegate = delegate
+        _ = delegate.application(app, didFinishLaunchingWithOptions: nil)
+        if app.windows.isEmpty {
+            let session = UISceneSession(role: .windowApplication)
+            let options = UIScene.ConnectionOptions()
+            let config = delegate.application(
+                app,
+                configurationForConnecting: session,
+                options: options
+            )
+            if let sceneDelegateType = config.delegateClass as? (any UISceneDelegate.Type) {
+                let sceneDelegate = sceneDelegateType.init()
+                let windowScene = UIWindowScene(session: session, connectionOptions: options)
+                windowScene.delegate = sceneDelegate
+                app._registerScene(windowScene, delegate: sceneDelegate)
+                sceneDelegate.scene(windowScene, willConnectTo: session, options: options)
+            }
+        }
+        _ = app._runLoopTick()
+    }
 }
 
 // MARK: - UIApplication
@@ -53,6 +91,8 @@ open class UIApplication: UIResponder {
     open var delegate: (any UIApplicationDelegate)?
     public private(set) var windows: [UIWindow] = []
     public private(set) weak var keyWindow: UIWindow?
+    internal var _connectedScenes: [UIScene] = []
+    internal var _sceneDelegates: [AnyObject] = []
 
     private var layoutObserver: OpenPeachRunLoop.Observer?
     private var commitObserver: OpenPeachRunLoop.Observer?
@@ -71,6 +111,13 @@ open class UIApplication: UIResponder {
         if !windows.contains(where: { $0 === window }) {
             windows.append(window)
         }
+    }
+
+    internal func _registerScene(_ scene: UIScene, delegate: any UISceneDelegate) {
+        if !_connectedScenes.contains(where: { $0 === scene }) {
+            _connectedScenes.append(scene)
+        }
+        _sceneDelegates.append(delegate)
     }
 
     internal func _setKeyWindow(_ window: UIWindow) {

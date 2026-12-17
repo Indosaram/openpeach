@@ -151,15 +151,15 @@ open class UIColor: Equatable, Hashable, @unchecked Sendable, _CTTextColor {
 
     // MARK: - Dynamic iOS System Colors
 
-    public static let systemRed = dynamic(light: rgba(255, 59, 48), dark: rgba(255, 69, 58))
+    public static let systemRed = dynamic(light: rgba(255, 56, 60), dark: rgba(255, 66, 69))
     public static let systemGreen = dynamic(light: rgba(52, 199, 89), dark: rgba(48, 209, 88))
-    public static let systemBlue = dynamic(light: rgba(0, 122, 255), dark: rgba(10, 132, 255))
-    public static let systemOrange = dynamic(light: rgba(255, 149, 0), dark: rgba(255, 159, 10))
+    public static let systemBlue = dynamic(light: rgba(0, 136, 255), dark: rgba(0, 145, 255))
+    public static let systemOrange = dynamic(light: rgba(255, 141, 40), dark: rgba(255, 146, 48))
     public static let systemYellow = dynamic(light: rgba(255, 204, 0), dark: rgba(255, 214, 10))
     public static let systemPink = dynamic(light: rgba(255, 45, 85), dark: rgba(255, 55, 95))
-    public static let systemPurple = dynamic(light: rgba(175, 82, 222), dark: rgba(191, 90, 242))
+    public static let systemPurple = dynamic(light: rgba(203, 48, 224), dark: rgba(219, 52, 242))
     public static let systemTeal = dynamic(light: rgba(48, 176, 199), dark: rgba(64, 200, 224))
-    public static let systemIndigo = dynamic(light: rgba(88, 86, 214), dark: rgba(94, 92, 230))
+    public static let systemIndigo = dynamic(light: rgba(97, 85, 245), dark: rgba(109, 124, 255))
     public static let systemMint = dynamic(light: rgba(0, 199, 190), dark: rgba(99, 230, 226))
     public static let systemCyan = dynamic(light: rgba(50, 173, 230), dark: rgba(100, 210, 255))
     public static let systemBrown = dynamic(light: rgba(162, 132, 94), dark: rgba(172, 142, 104))

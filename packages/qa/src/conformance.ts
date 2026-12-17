@@ -8,8 +8,36 @@
  * and writes structured JSON summary reports + optional diff heatmap PNGs.
  */
 
-import { mkdirSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  computeLayout,
+  installSkiaTextMeasurer,
+  renderSceneWithSkia,
+  resolveDevicePreset,
+  type SceneNodeInput,
+} from '../../core/src/index';
+import { buildDeviceChromeOverlay } from '../../core/src/ios-chrome';
+import { CommitApplyError, SceneCommitApplier } from '../../core/src/scene-commit';
+import {
+  CommitFormatError,
+  OP_SCREEN_METRICS,
+  OP_STATUS,
+  OP_STYLE,
+  OP_WASM_EXPORTS,
+  screenMetricsFromDevicePreset,
+  writeScreenMetrics,
+} from '../../core/src/scene-commit-format';
+import { createTextMeasureImport } from '../../core/src/swift-host-text';
 import { compareRgbaBuffers } from './pixel-diff';
 import { decodePngToRgba, encodeRgbaToPng, type DecodedRgbaImage } from './simctl-oracle';
 
@@ -641,4 +669,633 @@ export async function gradeConformanceSuite(
   }
 
   return summary;
+}
+
+// =============================================================================
+// Real End-to-End UIKit Conformance Pipeline (OpenPeachSDK SwiftWasm ->
+// CATransaction.flush() -> op_commit -> SceneCommitApplier -> SkiaRenderer)
+// =============================================================================
+
+const UIKIT_CONFORMANCE_TARGET_NAME = 'UIKitConformanceWasm';
+const DEFAULT_SWIFT_WASM_SDK = 'swift-6.4.3-RELEASE_wasm';
+
+const UIKIT_CONFORMANCE_SDK_PRODUCTS = [
+  'OpenPeachCommit',
+  'OpenPeachFoundation',
+  'CoreGraphics',
+  'QuartzCore',
+  'CoreText',
+  'UIKit',
+] as const;
+
+export interface BuildUIKitConformanceWasmOptions {
+  repoRoot?: string;
+  appSourcesDir?: string;
+  swiftSdk?: string;
+  forceRebuild?: boolean;
+}
+
+export interface BuildUIKitConformanceWasmResult {
+  wasmPath: string;
+  wasmBytes: Uint8Array;
+  cacheHit: boolean;
+  sourceHash: string;
+}
+
+export interface RenderUIKitConformanceScreenOptions {
+  wasmBytes: Uint8Array;
+  screenId: string;
+  interfaceStyle?: 'light' | 'dark';
+  width?: number;
+  height?: number;
+  scale?: number;
+  includeDeviceChrome?: boolean;
+  includeCutout?: boolean;
+  outPngPath?: string;
+}
+
+export interface RenderUIKitConformanceScreenResult {
+  screenId: string;
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+  png: Uint8Array;
+  commitCount: number;
+  layerCount: number;
+  outPngPath?: string;
+}
+
+export interface RunUIKitConformanceSuiteOptions {
+  repoRoot?: string;
+  suiteDir?: string;
+  evidenceDir?: string;
+  screenIds?: string[];
+  forceRebuild?: boolean;
+  includeDeviceChrome?: boolean;
+  includeCutout?: boolean;
+}
+
+function resolveSwiftExecutablePath(): string {
+  const envSwift = process.env.OPENPEACH_SWIFT_BIN;
+  if (envSwift && existsSync(envSwift)) return envSwift;
+  const swiftly = join(homedir(), '.swiftly/bin/swift');
+  if (existsSync(swiftly)) return swiftly;
+  return 'swift';
+}
+
+function collectFilesSorted(dir: string, exts: readonly string[]): string[] {
+  if (!existsSync(dir)) return [];
+  const results: string[] = [];
+  const walk = (cur: string) => {
+    for (const ent of readdirSync(cur, { withFileTypes: true })) {
+      if (ent.name === '.git' || ent.name === '.build' || ent.name === 'node_modules') continue;
+      const full = join(cur, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (exts.some((ext) => ent.name.endsWith(ext))) {
+        results.push(full);
+      }
+    }
+  };
+  walk(dir);
+  results.sort();
+  return results;
+}
+
+function computeTreeHash(dirs: readonly string[], extraSalt: string): string {
+  const hasher = new Bun.CryptoHasher('sha256');
+  hasher.update(extraSalt);
+  for (const dir of dirs) {
+    const files = collectFilesSorted(dir, ['.swift', '.c', '.h', '.modulemap']);
+    for (const filePath of files) {
+      hasher.update(relative(dir, filePath));
+      hasher.update('\0');
+      hasher.update(readFileSync(filePath));
+      hasher.update('\0');
+    }
+  }
+  return hasher.digest('hex');
+}
+
+function writeIfChanged(filePath: string, content: string | Uint8Array): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  if (existsSync(filePath)) {
+    const existing = readFileSync(filePath);
+    const next = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content);
+    if (existing.equals(next)) return;
+  }
+  writeFileSync(filePath, content);
+}
+
+function syncDirectorySwiftFiles(srcDir: string, dstDir: string): void {
+  mkdirSync(dstDir, { recursive: true });
+  const srcFiles = collectFilesSorted(srcDir, ['.swift']);
+  const expected = new Set<string>();
+  for (const src of srcFiles) {
+    const rel = relative(srcDir, src);
+    const dst = join(dstDir, rel);
+    expected.add(dst);
+    writeIfChanged(dst, readFileSync(src));
+  }
+  for (const existing of collectFilesSorted(dstDir, ['.swift'])) {
+    if (!expected.has(existing)) {
+      rmSync(existing, { force: true });
+    }
+  }
+}
+
+/**
+ * Compiles the unmodified `benchmarks/conformance/uikit/UIKitConformanceApp/Sources`
+ * against the local `swift/OpenPeachSDK` package into a real SwiftWasm executable
+ * with SHA-256 incremental caching.
+ */
+export function buildUIKitConformanceWasm(
+  options: BuildUIKitConformanceWasmOptions = {}
+): BuildUIKitConformanceWasmResult {
+  const repoRoot = resolve(options.repoRoot ?? resolve(import.meta.dir, '../../..'));
+  const appSourcesDir = resolve(
+    options.appSourcesDir ?? resolve(repoRoot, 'benchmarks/conformance/uikit/UIKitConformanceApp/Sources')
+  );
+  const sdkPackageDir = resolve(repoRoot, 'swift/OpenPeachSDK');
+  const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_WASM_SDK;
+
+  const pkgDir = resolve(repoRoot, '.build/uikit-conformance-wasm');
+  const cachedWasmPath = join(pkgDir, `${UIKIT_CONFORMANCE_TARGET_NAME}.cached.wasm`);
+  const cachedHashPath = join(pkgDir, `${UIKIT_CONFORMANCE_TARGET_NAME}.cached.sha256`);
+
+  const sourceHash = computeTreeHash(
+    [appSourcesDir, join(sdkPackageDir, 'Sources')],
+    `uikit-conformance-v1|${swiftSdk}\n`
+  );
+
+  if (
+    !options.forceRebuild &&
+    existsSync(cachedWasmPath) &&
+    existsSync(cachedHashPath) &&
+    readFileSync(cachedHashPath, 'utf8').trim() === sourceHash
+  ) {
+    return {
+      wasmPath: cachedWasmPath,
+      wasmBytes: new Uint8Array(readFileSync(cachedWasmPath)),
+      cacheHit: true,
+      sourceHash,
+    };
+  }
+
+  const targetSourcesDir = join(pkgDir, 'Sources', UIKIT_CONFORMANCE_TARGET_NAME);
+  syncDirectorySwiftFiles(appSourcesDir, targetSourcesDir);
+
+  const sdkDeps = UIKIT_CONFORMANCE_SDK_PRODUCTS.map(
+    (prod) => `.product(name: "${prod}", package: "OpenPeachSDK")`
+  ).join(', ');
+  const exportFlags = Object.keys(OP_WASM_EXPORTS)
+    .map((sym) => `                        "-Xlinker", "--export-if-defined=${sym}",`)
+    .join('\n');
+
+  const packageSwift = `// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "${UIKIT_CONFORMANCE_TARGET_NAME}",
+    products: [
+        .executable(name: "${UIKIT_CONFORMANCE_TARGET_NAME}", targets: ["${UIKIT_CONFORMANCE_TARGET_NAME}"]),
+    ],
+    dependencies: [
+        .package(path: "${sdkPackageDir.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"),
+    ],
+    targets: [
+        .executableTarget(
+            name: "${UIKIT_CONFORMANCE_TARGET_NAME}",
+            dependencies: [${sdkDeps}],
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+                .unsafeFlags(["-default-isolation=MainActor"]),
+            ],
+            linkerSettings: [
+                .unsafeFlags(
+                    [
+                        "-Xlinker", "--strip-all",
+${exportFlags}
+                    ],
+                    .when(platforms: [.wasi])
+                ),
+            ]
+        ),
+    ]
+)
+`;
+  writeIfChanged(join(pkgDir, 'Package.swift'), packageSwift);
+
+  const swiftExec = resolveSwiftExecutablePath();
+  const buildProc = Bun.spawnSync(
+    [
+      swiftExec,
+      'build',
+      '--package-path',
+      pkgDir,
+      '--swift-sdk',
+      swiftSdk,
+      '-c',
+      'release',
+      '-Xswiftc',
+      '-Osize',
+      '-Xlinker',
+      '--strip-all',
+    ],
+    {
+      cwd: repoRoot,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    }
+  );
+
+  if (buildProc.exitCode !== 0) {
+    const stderr = buildProc.stderr.toString();
+    const stdout = buildProc.stdout.toString();
+    throw new Error(
+      `buildUIKitConformanceWasm failed (exit ${buildProc.exitCode}):\n${stderr || stdout}`
+    );
+  }
+
+  const binPathProc = Bun.spawnSync(
+    [
+      swiftExec,
+      'build',
+      '--package-path',
+      pkgDir,
+      '--swift-sdk',
+      swiftSdk,
+      '-c',
+      'release',
+      '--show-bin-path',
+    ],
+    {
+      cwd: repoRoot,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    }
+  );
+  const binDir = binPathProc.stdout.toString().trim();
+  const candidates = [
+    join(binDir, `${UIKIT_CONFORMANCE_TARGET_NAME}.wasm`),
+    join(binDir, UIKIT_CONFORMANCE_TARGET_NAME),
+  ];
+  const builtWasmPath = candidates.find((p) => existsSync(p));
+  if (!builtWasmPath) {
+    throw new Error(
+      `buildUIKitConformanceWasm: could not locate compiled wasm in ${binDir} (checked ${candidates.join(', ')})`
+    );
+  }
+
+  const wasmBytes = new Uint8Array(readFileSync(builtWasmPath));
+  writeFileSync(cachedWasmPath, wasmBytes);
+  writeFileSync(cachedHashPath, `${sourceHash}\n`, 'utf8');
+
+  return {
+    wasmPath: cachedWasmPath,
+    wasmBytes,
+    cacheHit: false,
+    sourceHash,
+  };
+}
+
+/**
+ * Instantiates the compiled UIKitConformanceApp SwiftWasm binary for a single screen,
+ * drives `_start()` -> `AppDelegate.main()` -> `SceneDelegate` -> `CATransaction.flush()` ->
+ * `op_commit` -> `SceneCommitApplier`, and renders the resulting scene tree through `SkiaRenderer`.
+ */
+export async function renderUIKitConformanceScreen(
+  options: RenderUIKitConformanceScreenOptions
+): Promise<RenderUIKitConformanceScreenResult> {
+  const preset = resolveDevicePreset('iphone-17-pro');
+  const scale = options.scale ?? preset.scale;
+  const physicalWidth = options.width ?? Math.round(preset.width * scale);
+  const physicalHeight = options.height ?? Math.round(preset.height * scale);
+  const logicalWidth = physicalWidth / scale;
+  const logicalHeight = physicalHeight / scale;
+  const interfaceStyle = options.interfaceStyle ?? 'light';
+  const includeDeviceChrome = options.includeDeviceChrome ?? true;
+  const includeCutout = options.includeCutout ?? false;
+
+  const forcedSystemFonts =
+    process.platform === 'darwin' && process.env.OPENPEACH_USE_SYSTEM_FONTS === undefined;
+  if (forcedSystemFonts) {
+    process.env.OPENPEACH_USE_SYSTEM_FONTS = '1';
+  }
+
+  const restoreMeasurer = await installSkiaTextMeasurer();
+  try {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const argv = ['openpeach_app.wasm', '--screen', options.screenId];
+    const envVars = [
+      'OPENPEACH_RUNTIME=swiftwasm',
+      `CONFORMANCE_SCREEN=${options.screenId}`,
+    ];
+
+    let memory!: WebAssembly.Memory;
+    const getView = () => new DataView(memory.buffer);
+    const getU8 = () => new Uint8Array(memory.buffer);
+
+    const ERRNO_SUCCESS = 0;
+    const ERRNO_BADF = 8;
+    const ERRNO_NOSYS = 52;
+
+    const wasi: Record<string, (...args: any[]) => any> = {
+      args_sizes_get(argcPtr: number, argvBufSizePtr: number) {
+        const dv = getView();
+        dv.setUint32(argcPtr, argv.length, true);
+        let total = 0;
+        for (const a of argv) total += encoder.encode(a).length + 1;
+        dv.setUint32(argvBufSizePtr, total, true);
+        return ERRNO_SUCCESS;
+      },
+      args_get(argvPtr: number, argvBufPtr: number) {
+        const dv = getView();
+        const u8 = getU8();
+        let bufOffset = argvBufPtr;
+        for (let i = 0; i < argv.length; i++) {
+          dv.setUint32(argvPtr + i * 4, bufOffset, true);
+          const bytes = encoder.encode(argv[i]!);
+          u8.set(bytes, bufOffset);
+          u8[bufOffset + bytes.length] = 0;
+          bufOffset += bytes.length + 1;
+        }
+        return ERRNO_SUCCESS;
+      },
+      environ_sizes_get(countPtr: number, bufSizePtr: number) {
+        const dv = getView();
+        dv.setUint32(countPtr, envVars.length, true);
+        let total = 0;
+        for (const e of envVars) total += encoder.encode(e).length + 1;
+        dv.setUint32(bufSizePtr, total, true);
+        return ERRNO_SUCCESS;
+      },
+      environ_get(environPtr: number, environBufPtr: number) {
+        const dv = getView();
+        const u8 = getU8();
+        let bufOffset = environBufPtr;
+        for (let i = 0; i < envVars.length; i++) {
+          dv.setUint32(environPtr + i * 4, bufOffset, true);
+          const bytes = encoder.encode(envVars[i]!);
+          u8.set(bytes, bufOffset);
+          u8[bufOffset + bytes.length] = 0;
+          bufOffset += bytes.length + 1;
+        }
+        return ERRNO_SUCCESS;
+      },
+      clock_res_get(_id: number, resPtr: number) {
+        getView().setBigUint64(resPtr, 1_000_000n, true);
+        return ERRNO_SUCCESS;
+      },
+      clock_time_get(_id: number, _precision: bigint, timePtr: number) {
+        getView().setBigUint64(timePtr, BigInt(Date.now()) * 1_000_000n, true);
+        return ERRNO_SUCCESS;
+      },
+      random_get(bufPtr: number, bufLen: number) {
+        const target = getU8().subarray(bufPtr, bufPtr + bufLen);
+        for (let i = 0; i < bufLen; i++) target[i] = (i * 73 + 19) & 0xff;
+        return ERRNO_SUCCESS;
+      },
+      fd_write(fd: number, iovsPtr: number, iovsLen: number, nwrittenPtr: number) {
+        if (fd !== 1 && fd !== 2) return ERRNO_BADF;
+        const dv = getView();
+        let written = 0;
+        for (let i = 0; i < iovsLen; i++) {
+          written += dv.getUint32(iovsPtr + i * 8 + 4, true);
+        }
+        dv.setUint32(nwrittenPtr, written, true);
+        return ERRNO_SUCCESS;
+      },
+      fd_fdstat_get(fd: number, statPtr: number) {
+        if (fd > 2) return ERRNO_BADF;
+        const dv = getView();
+        dv.setUint8(statPtr, 2);
+        dv.setUint16(statPtr + 2, 0, true);
+        dv.setBigUint64(statPtr + 8, 0xffffffffn, true);
+        dv.setBigUint64(statPtr + 16, 0xffffffffn, true);
+        return ERRNO_SUCCESS;
+      },
+      fd_prestat_get() {
+        return ERRNO_BADF;
+      },
+      fd_close() {
+        return ERRNO_SUCCESS;
+      },
+      proc_exit(code: number) {
+        if (code !== 0) {
+          throw new Error(`UIKitConformanceWasm(${options.screenId}) exited with code ${code}`);
+        }
+      },
+    };
+    const wasiProxy = new Proxy(wasi, {
+      get(target, prop: string) {
+        if (prop in target) return target[prop];
+        return () => ERRNO_NOSYS;
+      },
+    });
+
+    const applier = new SceneCommitApplier();
+    let commitCount = 0;
+    const textMeasureImport = createTextMeasureImport({
+      memory: () => memory.buffer,
+    });
+
+    const openpeachHost: Record<string, (...args: number[]) => number> = {
+      op_commit(bytesPtr: number, length: number): number {
+        if (!memory) return OP_STATUS.UNAVAILABLE;
+        const bufLen = memory.buffer.byteLength;
+        if (bytesPtr < 0 || length < 0 || bytesPtr + length > bufLen) {
+          return OP_STATUS.INVALID;
+        }
+        try {
+          const bytes = new Uint8Array(memory.buffer, bytesPtr, length);
+          applier.applyBytes(bytes);
+          commitCount++;
+          return OP_STATUS.OK;
+        } catch (err) {
+          if (err instanceof CommitFormatError || err instanceof CommitApplyError) {
+            return OP_STATUS.INVALID;
+          }
+          throw err;
+        }
+      },
+      op_screen_metrics(outPtr: number): number {
+        if (!memory) return OP_STATUS.UNAVAILABLE;
+        if (outPtr < 0 || outPtr + OP_SCREEN_METRICS.SIZE > memory.buffer.byteLength) {
+          return OP_STATUS.INVALID;
+        }
+        const metrics = screenMetricsFromDevicePreset(preset, {
+          orientation: 'portrait',
+          userInterfaceStyle: interfaceStyle === 'dark' ? OP_STYLE.DARK : OP_STYLE.LIGHT,
+        });
+        writeScreenMetrics(getView(), outPtr, metrics);
+        return OP_STATUS.OK;
+      },
+      op_text_measure: textMeasureImport,
+      op_clock_now(): number {
+        return 0;
+      },
+      op_frame_clock(): number {
+        return OP_STATUS.UNAVAILABLE;
+      },
+      op_image_info(): number {
+        return OP_STATUS.NOT_FOUND;
+      },
+      op_font_register(): number {
+        return OP_STATUS.UNAVAILABLE;
+      },
+      op_presentation_value(): number {
+        return OP_STATUS.NOT_FOUND;
+      },
+      op_log(ptr: number, len: number): number {
+        if (memory && ptr >= 0 && len > 0 && ptr + len <= memory.buffer.byteLength) {
+          void decoder.decode(getU8().subarray(ptr, ptr + len));
+        }
+        return OP_STATUS.OK;
+      },
+    };
+    const openpeachHostProxy = new Proxy(openpeachHost, {
+      get(target, prop: string) {
+        if (prop in target) return target[prop];
+        return () => 0;
+      },
+    });
+
+    const instantiated = await WebAssembly.instantiate(options.wasmBytes, {
+      wasi_snapshot_preview1: wasiProxy,
+      openpeach_host: openpeachHostProxy,
+    });
+    const exp = instantiated.instance.exports as Record<string, any>;
+    memory = exp.memory as WebAssembly.Memory;
+
+    if (typeof exp._start === 'function') {
+      exp._start();
+    }
+    if (commitCount === 0 && typeof exp.op_run_loop_tick === 'function') {
+      exp.op_run_loop_tick();
+    }
+
+    const appScene = applier.toSceneInput();
+    if (!appScene) {
+      throw new Error(
+        `renderUIKitConformanceScreen(${options.screenId}): Wasm app committed empty scene tree (commits=${commitCount})`
+      );
+    }
+
+    let rootScene: SceneNodeInput = appScene;
+    if (includeDeviceChrome) {
+      const chromeNodes = buildDeviceChromeOverlay({
+        device: preset,
+        width: logicalWidth,
+        height: logicalHeight,
+        style: interfaceStyle === 'dark' ? 'light' : 'dark',
+        includeCutout,
+        includeHomeIndicator: false,
+      });
+      rootScene = {
+        id: `conformance-shell-${options.screenId}`,
+        type: 'View',
+        style: {
+          width: logicalWidth,
+          height: logicalHeight,
+          backgroundColor: interfaceStyle === 'dark' ? '#000000' : '#FFFFFF',
+          overflow: 'hidden',
+        },
+        children: [appScene, ...chromeNodes],
+      };
+    }
+
+    const layout = computeLayout(rootScene, {
+      x: 0,
+      y: 0,
+      width: logicalWidth,
+      height: logicalHeight,
+    });
+    const rendered = await renderSceneWithSkia(layout, {
+      width: logicalWidth,
+      height: logicalHeight,
+      scale,
+      backgroundColor: interfaceStyle === 'dark' ? '#000000' : '#FFFFFF',
+    });
+
+    if (options.outPngPath) {
+      ensureParentDir(options.outPngPath);
+      await Bun.write(options.outPngPath, rendered.png);
+    }
+
+    return {
+      screenId: options.screenId,
+      width: rendered.width,
+      height: rendered.height,
+      rgba: rendered.rgba,
+      png: rendered.png,
+      commitCount,
+      layerCount: applier.layerCount,
+      outPngPath: options.outPngPath,
+    };
+  } finally {
+    restoreMeasurer();
+    if (forcedSystemFonts) {
+      delete process.env.OPENPEACH_USE_SYSTEM_FONTS;
+    }
+  }
+}
+
+/**
+ * End-to-end UIKit Conformance runner: compiles `UIKitConformanceApp` to SwiftWasm,
+ * executes all 8 screens through `OpenPeachSDK` -> `CATransaction.flush()` -> `op_commit` ->
+ * `SceneCommitApplier` -> `SkiaRenderer`, writes renders + diff PNGs + `uikit-summary.json`,
+ * and returns the graded summary.
+ */
+export async function runUIKitConformanceSuite(
+  options: RunUIKitConformanceSuiteOptions = {}
+): Promise<ConformanceSuiteSummary> {
+  const repoRoot = resolve(options.repoRoot ?? resolve(import.meta.dir, '../../..'));
+  const suiteDir = resolve(options.suiteDir ?? resolve(repoRoot, 'benchmarks/conformance/uikit'));
+  const evidenceDir = resolve(options.evidenceDir ?? resolve(repoRoot, '.omo/evidence/conformance'));
+  const rendersDir = join(evidenceDir, 'renders');
+  const diffsDir = join(evidenceDir, 'diffs');
+  const summaryOutPath = join(evidenceDir, 'uikit-summary.json');
+
+  const manifest = await loadConformanceManifest(suiteDir);
+  const built = buildUIKitConformanceWasm({
+    repoRoot,
+    forceRebuild: options.forceRebuild,
+  });
+
+  const selectedScreens = options.screenIds
+    ? manifest.screens.filter((s) => options.screenIds!.includes(s.id))
+    : manifest.screens;
+
+  const actuals: ConformanceActualInput[] = [];
+  for (const screen of selectedScreens) {
+    const outPngPath = join(rendersDir, `${screen.id}.png`);
+    const rendered = await renderUIKitConformanceScreen({
+      wasmBytes: built.wasmBytes,
+      screenId: screen.id,
+      interfaceStyle: screen.interfaceStyle ?? 'light',
+      width: screen.width,
+      height: screen.height,
+      scale: screen.scale,
+      includeDeviceChrome: options.includeDeviceChrome ?? true,
+      includeCutout: options.includeCutout ?? false,
+      outPngPath,
+    });
+    actuals.push({
+      screenId: screen.id,
+      actualPngPath: outPngPath,
+      actualRgba: rendered.rgba,
+      width: rendered.width,
+      height: rendered.height,
+    });
+  }
+
+  return gradeConformanceSuite({
+    suiteDir,
+    actuals,
+    screenIds: options.screenIds,
+    diffHeatmapDir: diffsDir,
+    summaryOutPath,
+  });
 }

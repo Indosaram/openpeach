@@ -30,6 +30,12 @@ open class UIViewController: UIResponder, UITraitEnvironment {
         super.init()
     }
 
+    public init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
+        _ = nibNameOrNil
+        _ = nibBundleOrNil
+        super.init()
+    }
+
     // MARK: - View Loading
 
     open var isViewLoaded: Bool { _view != nil }

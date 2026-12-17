@@ -931,7 +931,8 @@ function drawShadow(
   h: number,
   radius: number,
   style: NodeStyle,
-  strokeOnly = false
+  strokeOnly = false,
+  caLayerShadow = false
 ): void {
   if (!style.shadowColor) return;
   const shadowRadius = style.shadowRadius ?? 12;
@@ -943,7 +944,7 @@ function drawShadow(
   try {
     paint.setAntiAlias(true);
     paint.setColor(toSkiaColor(ck, style.shadowColor, [0, 0, 0, 0.22]));
-    const sigma = Math.max(0.5, shadowRadius * 0.5);
+    const sigma = Math.max(0.5, caLayerShadow ? shadowRadius : shadowRadius * 0.5);
     blur = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, sigma, true);
     paint.setMaskFilter(blur);
     if (style.shadowPath) {
@@ -2100,13 +2101,15 @@ function drawNodeText(
       paragraph = built.paragraph;
       paragraph.layout(innerW);
 
+      const isVerticallyCentered =
+        node.type === 'TextInput' || node.props?.textVerticalAlign === 'center';
       paraH = paragraph.getHeight() || paraH;
       const coreTextOpticalDy =
         node.type === 'TextInput' && style.lineHeight == null && style.translateY == null
           ? -Math.round(fontSize * 0.03 * 3) / 3
           : 0;
       yOffset =
-        (node.type === 'TextInput'
+        (isVerticallyCentered
           ? padTop + Math.max(0, (innerH - paraH) / 2)
           : padTop) + coreTextOpticalDy;
 
@@ -2181,9 +2184,57 @@ function drawNodeText(
               ? undefined
               : style.letterSpacing
             : undefined;
+        const isSingleLineClip =
+          effectiveMaxLines === 1 &&
+          (style.ellipsis === '' || node.props?.lineBreakMode === 2);
+        const ctWidthPt = isSingleLineClip
+          ? Math.min(Math.floor(4096 / renderScale), Math.max(innerW, 1300))
+          : innerW;
+        // CoreText CTFrame centers wrapped lines including trailing spaces; UIKit trims
+        // trailing whitespace on wrapped lines before centering. Split wrapped centered
+        // lines with explicit '\n' (trimming trailing spaces) so centering matches UIKit.
+        let ctDisplayText = display;
+        if (
+          style.textAlign === 'center' &&
+          skiaLines > 1 &&
+          !display.includes('\n') &&
+          typeof paragraph.getLineMetrics === 'function'
+        ) {
+          const lineMetrics = paragraph.getLineMetrics();
+          if (lineMetrics.length > 1) {
+            const parts: string[] = [];
+            const limit =
+              effectiveMaxLines && effectiveMaxLines > 0
+                ? Math.min(lineMetrics.length, effectiveMaxLines)
+                : lineMetrics.length;
+            for (let li = 0; li < limit; li++) {
+              const lm = lineMetrics[li] as {
+                startIndex?: number;
+                endExcludingWhitespaces?: number;
+                endIndex?: number;
+              };
+              if (typeof lm.startIndex === 'number') {
+                const endIdx =
+                  typeof lm.endExcludingWhitespaces === 'number'
+                    ? lm.endExcludingWhitespaces
+                    : (lm.endIndex ?? display.length);
+                parts.push(display.slice(lm.startIndex, endIdx));
+              }
+            }
+            if (parts.length === limit) {
+              ctDisplayText = parts.join('\n');
+            }
+          }
+        }
+        const ctLineHeight =
+          typeof style.lineHeight === 'number'
+            ? style.lineHeight
+            : isVerticallyCentered
+              ? fontSize * 1.19
+              : undefined;
         const ctBitmap = rasterizeTextWithCoreText({
-          text: display,
-          widthPt: innerW,
+          text: ctDisplayText,
+          widthPt: ctWidthPt,
           heightPt: drawH,
           scale: renderScale,
           fontSize,
@@ -2198,9 +2249,9 @@ function drawNodeText(
               : style.textAlign === 'right'
                 ? 'right'
                 : 'left',
-          lineHeight: typeof style.lineHeight === 'number' ? style.lineHeight : undefined,
+          lineHeight: ctLineHeight,
           letterSpacing: explicitTracking,
-          maxLines: effectiveMaxLines,
+          maxLines: isSingleLineClip ? 1 : effectiveMaxLines,
           isMonospace: families[0] === 'SF Mono',
           isRounded: families[0] === 'SF Pro Rounded',
           spans: isPlaceholder ? undefined : collectInlineTextSpans(node, baseWeight, display),
@@ -2223,12 +2274,38 @@ function drawNodeText(
             try {
               const dstW = ctBitmap.widthPx / renderScale;
               const dstH = ctBitmap.heightPx / renderScale;
+              let ctYOffset = yOffset;
+              if (isVerticallyCentered) {
+                const sfLineH =
+                  typeof style.lineHeight === 'number' && style.lineHeight > 0
+                    ? style.lineHeight
+                    : fontSize * (fontSize >= 20 ? 1.18 : 1.19);
+                const visibleLines =
+                  effectiveMaxLines && effectiveMaxLines > 0
+                    ? Math.min(Math.max(1, skiaLines || 1), effectiveMaxLines)
+                    : Math.max(1, skiaLines || 1);
+                const ctParaH = visibleLines * sfLineH;
+                ctYOffset =
+                  padTop +
+                  Math.floor(Math.max(0, (innerH - ctParaH) / 2) * renderScale) / renderScale;
+              }
+              if (isSingleLineClip) {
+                canvas.save();
+                canvas.clipRect(
+                  ck.LTRBRect(padLeft, 0, padLeft + innerW, h),
+                  ck.ClipOp.Intersect,
+                  true
+                );
+              }
               canvas.drawImageRect(
                 ctImg,
                 ck.LTRBRect(0, 0, ctBitmap.widthPx, ctBitmap.heightPx),
-                ck.LTRBRect(padLeft, yOffset, padLeft + dstW, yOffset + dstH),
+                ck.LTRBRect(padLeft, ctYOffset, padLeft + dstW, ctYOffset + dstH),
                 imgPaint
               );
+              if (isSingleLineClip) {
+                canvas.restore();
+              }
               drewWithCoreText = true;
             } finally {
               imgPaint.delete();
@@ -2744,7 +2821,37 @@ function paintNode(
         !node.imagePath &&
         !node.svgPath &&
         !node.vectorDrawList;
-      drawShadow(ck, canvas, r.width, r.height, radius, style, paintsOnlyBorder);
+      let shadowCornerRadius = radius;
+      let shadowStyle = style;
+      if (
+        style.shadowColor &&
+        !style.shadowPath &&
+        shadowCornerRadius === 0 &&
+        parseColorRGBA(style.backgroundColor)[3] === 0 &&
+        Array.isArray(node.children) &&
+        node.children.length === 1
+      ) {
+        const onlyChild = node.children[0]!;
+        const childR = onlyChild.style?.borderRadius ?? 0;
+        if (childR > 0) {
+          shadowCornerRadius = childR;
+          shadowStyle = {
+            ...style,
+            cornerCurve: onlyChild.style?.cornerCurve ?? style.cornerCurve,
+            maskedCorners: onlyChild.style?.maskedCorners ?? style.maskedCorners,
+          };
+        }
+      }
+      drawShadow(
+        ck,
+        canvas,
+        r.width,
+        r.height,
+        shadowCornerRadius,
+        shadowStyle,
+        paintsOnlyBorder,
+        Boolean((style as Record<string, unknown>).__caLayerShadow)
+      );
 
       // 2. Surface fill: Liquid Glass OR solid/gradient fill + border
       if (glass) {
@@ -2765,7 +2872,15 @@ function paintNode(
       drawRasterImage(ck, canvas, r.width, r.height, radius, node, style, options.imageCache);
 
       // 4. VectorDrawList or legacy SVG vector / SF Symbol path (if any)
-      drawSvgPath(ck, canvas, r.width, r.height, node, style, provider);
+      const clipSelfContent = style.overflow === 'hidden' || style.overflow === 'scroll';
+      if (clipSelfContent && (node.vectorDrawList || node.props?.vectorDrawList || node.svgPath)) {
+        canvas.save();
+        clipRoundedOrRect(ck, canvas, 0, 0, r.width, r.height, radius, style.cornerCurve, style.maskedCorners);
+        drawSvgPath(ck, canvas, r.width, r.height, node, style, provider);
+        canvas.restore();
+      } else {
+        drawSvgPath(ck, canvas, r.width, r.height, node, style, provider);
+      }
 
       // 5. Real Skia Paragraph text (if any)
       drawNodeText(ck, canvas, provider, r.width, r.height, node, style, options.scale ?? 3);

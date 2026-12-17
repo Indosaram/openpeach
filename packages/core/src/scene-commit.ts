@@ -1057,6 +1057,7 @@ function layerStyle(v: Float64Array, originX: number, originY: number, shadowPat
     style.shadowRadius = v[S_SHADOW_RADIUS];
     style.shadowOffsetX = v[S_SHADOW_OFFSET];
     style.shadowOffsetY = v[S_SHADOW_OFFSET + 1];
+    (style as Record<string, unknown>).__caLayerShadow = true;
     if (shadowPath) style.shadowPath = svgPathData(shadowPath, v[S_BOUNDS]!, v[S_BOUNDS + 1]!);
   }
   return style;
@@ -1200,6 +1201,11 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
     text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_HEAD ||
     text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_MIDDLE;
   style.ellipsis = truncates ? '\u2026' : '';
+  node.props = {
+    ...(node.props ?? {}),
+    textVerticalAlign: 'center',
+    lineBreakMode: text.lineBreakMode,
+  };
   if (text.minimumLineHeight > 0 && text.minimumLineHeight === text.maximumLineHeight) {
     style.lineHeight = text.minimumLineHeight;
   }

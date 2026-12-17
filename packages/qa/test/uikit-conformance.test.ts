@@ -8,6 +8,7 @@ import {
   gradeConformanceSuite,
   loadConformanceManifest,
   loadConformanceProvenance,
+  runUIKitConformanceSuite,
   verifyConformanceFixtures,
 } from '../src/conformance';
 import { compareRgbaBuffers } from '../src/pixel-diff';
@@ -255,3 +256,43 @@ describe('Conformance Grader (packages/qa/src/conformance.ts)', () => {
     expect(screen2.passed).toBe(false);
   });
 });
+
+describe('UIKit End-to-End SwiftWasm -> SceneCommit -> Skia Conformance', () => {
+  test(
+    'renders all 8 unmodified UIKitConformanceApp screens through OpenPeachSDK SwiftWasm and grades < 1.0% diff against iOS 27.2 captures',
+    async () => {
+      const evidenceDir = resolve(REPO_ROOT, '.omo/evidence/conformance');
+      const summary = await runUIKitConformanceSuite({
+        suiteDir: UIKIT_SUITE_DIR,
+        evidenceDir,
+      });
+
+      expect(summary.suiteId).toBe('uikit-conformance');
+      expect(summary.totalScreens).toBe(8);
+      expect(summary.missingScreens).toBe(0);
+      expect(summary.threshold).toBe(DEFAULT_CONFORMANCE_THRESHOLD);
+      expect(summary.maxDiffPercent).toBe(DEFAULT_CONFORMANCE_MAX_DIFF_PERCENT);
+      expect(summary.results.map((r) => r.screenId)).toEqual([...EXPECTED_SCREEN_IDS]);
+
+      for (const result of summary.results) {
+        expect(result.status).toBe('passed');
+        expect(result.passed).toBe(true);
+        expect(result.width).toBe(1206);
+        expect(result.height).toBe(2622);
+        expect(result.diffPercent).toBeLessThan(1.0);
+        expect(result.actualPngPath).toBeDefined();
+        expect(await Bun.file(result.actualPngPath!).exists()).toBe(true);
+        expect(result.diffHeatmapOutPath).toBeDefined();
+        expect(await Bun.file(result.diffHeatmapOutPath!).exists()).toBe(true);
+      }
+
+      expect(summary.passedScreens).toBe(8);
+      expect(summary.failedScreens).toBe(0);
+      expect(summary.allPassed).toBe(true);
+      expect(summary.maxObservedDiffPercent).toBeLessThan(1.0);
+      expect(await Bun.file(resolve(evidenceDir, 'uikit-summary.json')).exists()).toBe(true);
+    },
+    300_000
+  );
+});
+

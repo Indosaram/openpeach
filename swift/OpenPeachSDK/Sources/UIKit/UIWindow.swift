@@ -15,6 +15,8 @@ open class UIWindow: UIView {
         }
     }
 
+    open weak var windowScene: UIWindowScene?
+
     public private(set) var isKeyWindow: Bool = false
     open var windowLevel: CGFloat = 0
 
@@ -59,6 +61,12 @@ open class UIWindow: UIView {
 
     public convenience init() {
         self.init(frame: UIScreen.main.bounds)
+    }
+
+    public convenience init(windowScene: UIWindowScene) {
+        self.init(frame: windowScene.screen.bounds)
+        self.windowScene = windowScene
+        self.screen = windowScene.screen
     }
 
     open func makeKey() {

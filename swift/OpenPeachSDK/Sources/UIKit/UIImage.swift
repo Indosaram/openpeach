@@ -17,6 +17,7 @@ open class UIImage: @unchecked Sendable {
     public let openPeachImageId: UInt32
     public let openPeachName: String?
     public let openPeachTintColor: UIColor?
+    public let openPeachRecordedShapes: [OPShape]?
 
     public init(
         cgImage: CGImage,
@@ -34,6 +35,23 @@ open class UIImage: @unchecked Sendable {
         self.openPeachImageId = cgImage.openPeachImageId
         self.openPeachName = nil
         self.openPeachTintColor = nil
+        self.openPeachRecordedShapes = nil
+    }
+
+    public init(
+        openPeachRecordedShapes: [OPShape],
+        size: CGSize,
+        scale: CGFloat = 1,
+        renderingMode: RenderingMode = .alwaysOriginal
+    ) {
+        self.openPeachImageId = 0
+        self.size = size
+        self.scale = scale > 0 ? scale : 1
+        self.cgImage = nil
+        self.renderingMode = renderingMode
+        self.openPeachName = nil
+        self.openPeachTintColor = nil
+        self.openPeachRecordedShapes = openPeachRecordedShapes
     }
 
     private init(
@@ -43,7 +61,8 @@ open class UIImage: @unchecked Sendable {
         cgImage: CGImage?,
         renderingMode: RenderingMode,
         name: String?,
-        tintColor: UIColor?
+        tintColor: UIColor?,
+        recordedShapes: [OPShape]? = nil
     ) {
         self.openPeachImageId = imageId
         self.size = size
@@ -52,6 +71,7 @@ open class UIImage: @unchecked Sendable {
         self.renderingMode = renderingMode
         self.openPeachName = name
         self.openPeachTintColor = tintColor
+        self.openPeachRecordedShapes = recordedShapes
     }
 
     public convenience init?(named name: String) {
@@ -98,7 +118,8 @@ open class UIImage: @unchecked Sendable {
             cgImage: cgImage,
             renderingMode: renderingMode,
             name: openPeachName,
-            tintColor: openPeachTintColor
+            tintColor: openPeachTintColor,
+            recordedShapes: openPeachRecordedShapes
         )
     }
 
@@ -110,7 +131,8 @@ open class UIImage: @unchecked Sendable {
             cgImage: cgImage,
             renderingMode: renderingMode,
             name: openPeachName,
-            tintColor: color
+            tintColor: color,
+            recordedShapes: openPeachRecordedShapes
         )
     }
 
