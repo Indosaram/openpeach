@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "appId": "expo-stickersmash",
+  "baselinePng": "benchmarks/baselines/expo-stickersmash/initial.png",
+  "evidenceCopies": [
+    ".omo/evidence/openpeach-1-0-complete/baselines/expo-stickersmash.png",
+    ".omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence/g2-stickersmash-sim.png"
+  ],
+  "sha256": "2e7878c850b9dd203b596e999527bebf3de10bd8341fc64fd9f5adae314d689f",
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "capturedAt": "2026-12-17T03:00:00Z",
+  "replaces": {
+    "sha256": "50ab418b0447029763b52d100739c3c9416182b3959d2dedace8cb867e85b3cc",
+    "reason": "Previous oracle came from StickerSmashSim.app (dev.openpeach.g2.stickersmash.sim, built by captureStickerSmashSimulatorBaseline in packages/react-native/src/stickersmash-runner.ts), a hand-written UIKit mock with no React Native runtime. It drew no expo-router NativeTabs tab bar, so its layout ignored the tab bar's bottom safe-area inset, and it drew a light status bar."
+  },
+  "source": {
+    "repoUrl": "https://github.com/expo/examples.git",
+    "commitSha": "32b35603121a8b1a1d0b23bad97cd224116c4893",
+    "appDir": "external-apps/expo-examples/stickersmash",
+    "modified": false,
+    "dependencyOverride": "package.json pins react-native 0.88.0-rc.1, but every ~58.0.x Expo module npm resolves today needs RN 0.88 final: the precompiled ExpoModulesCore references _OBJC_CLASS_$_RCTStatusBarAppearance (ExpoRootViewController.swift), which React.framework 0.88.0-rc.1 lacks, so the rc.1 build is killed by dyld at launch ('Symbol not found', crash reports StickerSmash-2026-12-17-1022/1105/1117). The build installs react-native@0.88.1 (expo/bundledNativeModules.json for expo 58.0.26) with `npm install --no-save`; package.json, app source and assets are unchanged.",
+    "resolvedVersions": {
+      "expo": "58.0.26",
+      "expo-modules-core": "58.1.0",
+      "react-native": "0.88.1",
+      "expo-router": "58.0.35",
+      "@expo/ui": "58.0.30",
+      "expo-image": "58.0.19",
+      "expo-image-picker": "58.0.10",
+      "expo-media-library": "58.0.15",
+      "expo-symbols": "58.0.5",
+      "react-native-screens": "4.28.0",
+      "react-native-reanimated": "4.7.0",
+      "react-native-safe-area-context": "5.9.1",
+      "hermes-compiler": "260318099.0.5"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "steps": [
+      "cp -R external-apps/expo-examples/stickersmash /tmp/opf-rnfid4/sticker",
+      "npm install --no-audit --no-fund",
+      "CI=1 npx expo prebuild --platform ios --no-install",
+      "npm install --no-audit --no-fund --no-save react-native@0.88.1",
+      "cd ios && pod install",
+      "xcodebuild -workspace StickerSmash.xcworkspace -scheme StickerSmash -configuration Release -sdk iphonesimulator -destination 'id=95557924-DA41-46D2-B839-57EAE7E9F19F' -derivedDataPath /tmp/opf-rnfid4/dd-sticker CODE_SIGNING_ALLOWED=NO build"
+    ],
+    "configuration": "Release (embedded Hermes bytecode main.jsbundle, no Metro, no dev menu)",
+    "bundleId": "com.freedomzero.StickerSmash",
+    "nativeShellPatch": "None: the SDK 58 prebuild template already adopts the UIScene life cycle (Info.plist UIApplicationSceneManifest present)."
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 (packages/qa/src/simctl-oracle.ts setStatusBarOverride defaults)",
+    "privacy": "xcrun simctl privacy <udid> grant photos-add and photos com.freedomzero.StickerSmash before launch: index.tsx calls MediaLibrary.usePermissions({ writeOnly: true }).requestPermission() on mount, which would otherwise cover the screen with the system permission alert.",
+    "launch": "xcrun simctl terminate <udid> <every app launched during capture>; xcrun simctl launch <udid> com.freedomzero.StickerSmash",
+    "command": "XCUIScreen.main.screenshot().pngRepresentation from an XCUITest runner (test-without-building) attached to the already-running app, as for expo-blank and react-native-calculator; `xcrun simctl io <udid> screenshot` still hangs on this host (stuck `simctl io` clients).",
+    "stability": "frames every 1.5 s after launch until two consecutive frames were byte-identical (frames 1-4 identical)"
+  },
+  "validation": {
+    "mainJsbundleMagic": "c61fbc03c103191f (Hermes bytecode)",
+    "frameworks": ["React.framework", "hermesvm.framework", "ExpoModulesCore.framework", "ReactNativeDependencies.framework"],
+    "reactFrameworkDefines": "_OBJC_CLASS_$_RCTStatusBarAppearance (React Native 0.88.1)",
+    "screen": "expo-router NativeTabs: the iOS 27 UITabBar (Home selected, About) floats above the home indicator; the 320x440 background-image.png with borderRadius 18, the @expo/ui SwiftUI 'Choose a photo' borderedProminent button and the borderless 'Use this photo' button sit above it."
+  }
+}

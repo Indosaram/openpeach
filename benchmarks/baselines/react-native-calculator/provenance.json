@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "appId": "react-native-calculator",
+  "baselinePng": "benchmarks/baselines/react-native-calculator/initial.png",
+  "evidenceCopies": [
+    ".omo/evidence/openpeach-1-0-complete/baselines/react-native-calculator.png"
+  ],
+  "sha256": "eaeaac7ccae55b4bcd0289401842f50147e949abffb6094af32806d571bdf0db",
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "capturedAt": "2026-12-17T01:32:59.000Z",
+  "replaces": {
+    "sha256": "6102b084f446b0fdfe22cb048d56e63b3c3a96709bf81c4ea8790eb361c1a23c",
+    "reason": "Previous oracle came from RNCalculatorSim.app (dev.openpeach.t20.rncalc.sim), a hand-written UIKit mock with no React Native runtime. The real capture differs from it in 0.79% of pixels (all within y<=1895 px): text baselines and button border hairlines."
+  },
+  "source": {
+    "repoUrl": "https://github.com/shubhu3dev/react-native-calculator.git",
+    "commitSha": "d4157b487da6500f6b45346a5814ef8d119353c9",
+    "appDir": "external-apps/react-native-calculator",
+    "modified": false,
+    "modifiedCheck": "App.js, index.js, app.json, package.json, babel.config.js and metro.config.js byte-identical to the build copy",
+    "resolvedVersions": {
+      "react-native": "0.63.4",
+      "react": "16.13.1"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "steps": [
+      "cp -R external-apps/react-native-calculator /tmp/opf-rnoracle/calc",
+      "npm install --no-audit --no-fund (package-lock.json)",
+      "cd ios && pod install",
+      "TMPDIR=/tmp/opf-rnoracle/tmp-calc NODE_OPTIONS=--openssl-legacy-provider CI=true RCT_NO_LAUNCH_PACKAGER=1 CCC_OVERRIDE_OPTIONS='+-Wno-error' xcodebuild -workspace CalculaterApp.xcworkspace -scheme CalculaterApp -configuration Release -sdk iphonesimulator -destination 'id=95557924-DA41-46D2-B839-57EAE7E9F19F' -derivedDataPath /tmp/opf-rnoracle/dd-calc CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=15.0 'WARNING_CFLAGS=$(inherited) -Wno-error -Wno-unknown-warning-option -Wno-deprecated-literal-operator -Wno-bitwise-instead-of-logical -Wno-unused-but-set-variable -Wno-deprecated-declarations -Wno-incompatible-function-pointer-types -Wno-implicit-function-declaration' build"
+    ],
+    "configuration": "Release (plain JS main.jsbundle with __DEV__=false on JavaScriptCore, the RN 0.63 default; no Metro, no dev menu)",
+    "bundleId": "org.reactjs.native.example.CalculaterApp",
+    "toolchainAdaptations": [
+      "Podfile: removed use_flipper!/flipper_post_install (Debug-only pods that do not compile with Xcode 27); Release builds never link Flipper.",
+      "Build settings only: deployment target 15.0 (Xcode 27 minimum) and warning flags so 2020-era RN 0.63 C++/ObjC compiles with clang 27; no source change.",
+      "Bundle phase environment: CI=true (Metro watcher EMFILE), NODE_OPTIONS=--openssl-legacy-provider (Metro md4 hash on Node 22), private TMPDIR (metro-cache ENOTEMPTY)."
+    ],
+    "nativeShellPatch": "iOS 27 enforces UIScene adoption. AppDelegate.m still creates RCTBridge/RCTRootView but stores the root view controller instead of creating the window; a 15-line SceneDelegate.m creates the UIWindow for the window scene with that controller; Info.plist gains UIApplicationSceneManifest (single scene, SceneDelegate). No JS or app source changed."
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 (packages/qa/src/simctl-oracle.ts setStatusBarOverride defaults)",
+    "launch": "xcrun simctl terminate <udid> <every app launched during capture>; xcrun simctl launch <udid> org.reactjs.native.example.CalculaterApp",
+    "command": "XCUIScreen.main.screenshot().pngRepresentation from an XCUITest runner (test-without-building) attached to the already-running app; `xcrun simctl io <udid> screenshot` hung on this host because another process held ~510 stuck `simctl io` clients",
+    "captureMethodCheck": "The same method re-captured the existing real expo-with-react-navigation oracle (sha e78b976e…, taken with simctl io): 1206x2622, 99.985% of pixels identical; the only differing pixels (487, all inside y<=118 px) are the status-bar battery bolt, drawn black by XCUIScreen and grey by simctl io.",
+    "stability": "frames every 1.5 s after launch until two consecutive frames were pixel-identical (frames 3 and 4 identical)",
+    "alphaConverted": "XCUIScreen PNG is RGBA with alpha 255 everywhere; stored as RGB with identical pixel values"
+  },
+  "validation": {
+    "mainJsbundle": "starts with `var __BUNDLE_START_TIME__=...,__DEV__=false` and contains __fbBatchedBridge (RN 0.63 bridge bundle)",
+    "executable": "defines +[RCTBridge initialize] (React Native 0.63.4 from pods)"
+  }
+}

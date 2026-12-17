@@ -28,6 +28,7 @@ import {
   hasImplementedBridge,
   listImplementedBridgePackages,
 } from './bridges/registry.ts';
+import { SF_SYMBOL_GLYPHS } from './bridges/sf-symbol-glyphs.ts';
 import type {
   ExpoRouterLayoutEntry,
   ExpoRouterManifest,
@@ -330,6 +331,18 @@ function readTsconfigPaths(projectDir: string): Record<string, string[]> {
   }
 }
 
+// @expo/metro-config sourceExts (getLanguageExtensionsInOrder: ts, tsx, js, jsx). metro-resolver tries,
+// per extension, `.<platform>.<ext>`, then `.native.<ext>`, then `.<ext>`.
+const METRO_SOURCE_EXTS = ['ts', 'tsx', 'js', 'jsx'] as const;
+
+function metroFileCandidates(base: string, platform: string): string[] {
+  return METRO_SOURCE_EXTS.flatMap((ext) => [
+    `${base}.${platform}.${ext}`,
+    `${base}.native.${ext}`,
+    `${base}.${ext}`,
+  ]);
+}
+
 function resolveWithExtensions(
   basePath: string,
   platform: 'ios' | 'android' | 'web' = 'ios',
@@ -337,26 +350,8 @@ function resolveWithExtensions(
 ): string | null {
   const candidates = [
     basePath,
-    `${basePath}.tsx`,
-    `${basePath}.ts`,
-    `${basePath}.jsx`,
-    `${basePath}.js`,
-    `${basePath}.${platform}.tsx`,
-    `${basePath}.${platform}.ts`,
-    `${basePath}.${platform}.jsx`,
-    `${basePath}.${platform}.js`,
-    `${basePath}.native.tsx`,
-    `${basePath}.native.ts`,
-    `${basePath}.native.jsx`,
-    `${basePath}.native.js`,
-    path.join(basePath, 'index.tsx'),
-    path.join(basePath, 'index.ts'),
-    path.join(basePath, 'index.jsx'),
-    path.join(basePath, 'index.js'),
-    path.join(basePath, `index.${platform}.tsx`),
-    path.join(basePath, `index.${platform}.ts`),
-    path.join(basePath, `index.${platform}.jsx`),
-    path.join(basePath, `index.${platform}.js`),
+    ...metroFileCandidates(basePath, platform),
+    ...metroFileCandidates(path.join(basePath, 'index'), platform),
   ];
 
   for (const candidate of candidates) {
@@ -1878,25 +1873,27 @@ export function createProjectResolverPlugin(
               contents: `
                 import React from 'react';
                 import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
-                const PHOTO_SVG = ${JSON.stringify(SF_PHOTO_PATH)};
-                const SF_SYMBOL_PATHS = {
-                  photo: PHOTO_SVG,
-                  image: PHOTO_SVG,
-                  'house.fill': 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z',
-                  'paperplane.fill': 'M21.2 2.8C20.8 2.4 20.1 2.3 19.5 2.6L2.7 10.1C1.8 10.5 1.8 11.8 2.8 12.1L9.9 14.3L12.1 21.4C12.4 22.3 13.7 22.4 14.1 21.5L21.6 4.7C21.9 4.1 21.7 3.3 21.2 2.8Z',
-                };
+                const SF_SYMBOL_GLYPHS = ${JSON.stringify(SF_SYMBOL_GLYPHS)};
                 export function SymbolView(props = {}) {
                   const flatStyle = Array.isArray(props.style)
                     ? Object.assign({}, ...props.style.filter(Boolean))
                     : (props.style || {});
-                  const size = props.size ?? flatStyle.width ?? 18;
+                  // expo-symbols SymbolView.ios.tsx: size defaults to 24 and props.style overrides it.
+                  const size = props.size || 24;
                   const color = props.tintColor ?? '#25292e';
                   const nameObj = typeof props.name === 'string'
                     ? props.name
                     : (props.name?.ios ?? props.name?.web ?? 'photo');
+                  const glyph = SF_SYMBOL_GLYPHS[nameObj];
                   return React.createElement(View, {
                     testID: props.testID ?? ('symbol-' + nameObj),
-                    svgPath: SF_SYMBOL_PATHS[nameObj],
+                    // UIImageView scaleAspectFit of the UIImage box (glyph.width x glyph.height pt).
+                    vectorDrawList: glyph
+                      ? {
+                          viewBox: { x: 0, y: 0, width: glyph.width, height: glyph.height },
+                          ops: [{ type: 'path', d: glyph.d, paint: { fill: color } }],
+                        }
+                      : undefined,
                     style: { width: size, height: size, color, ...flatStyle },
                   });
                 }
@@ -1908,7 +1905,7 @@ export function createProjectResolverPlugin(
             return {
               contents: `
                 import React from 'react';
-                import { View, Pressable, Text } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import { View, Pressable, Text as RNText } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
                 const PHOTO_SVG = ${JSON.stringify(SF_PHOTO_PATH)};
                 export function BottomSheet(props = {}) {
                   if (!props.isPresented) return null;
@@ -1963,7 +1960,7 @@ export function createProjectResolverPlugin(
                   if (props.label) {
                     children.push(
                       React.createElement(
-                        Text,
+                        RNText,
                         {
                           key: 'label',
                           style: {
@@ -1987,7 +1984,46 @@ export function createProjectResolverPlugin(
                 export function controlSize(v) { return { controlSize: v }; }
                 export function foregroundStyle(v) { return { foregroundStyle: v }; }
                 export function tint(v) { return { tint: v }; }
-                export default { BottomSheet, RNHostView, Host, Button, buttonStyle, controlSize, foregroundStyle, tint };
+                export function font(v) { return { font: v }; }
+                export function frame(v) { return { frame: v }; }
+                export function background(color, shape) { return { background: { color, shape } }; }
+                export const shapes = { circle: () => ({ shape: 'circle' }) };
+                function modifierValue(props, key) {
+                  const mods = Array.isArray(props.modifiers) ? props.modifiers : [];
+                  let value;
+                  for (const m of mods) if (m && typeof m === 'object' && key in m) value = m[key];
+                  return value;
+                }
+                export function VStack(props = {}) {
+                  return React.createElement(
+                    View,
+                    { testID: 'expo-ui-vstack', style: { flexDirection: 'column', alignItems: 'center', gap: props.spacing ?? 0 } },
+                    props.children
+                  );
+                }
+                export function Text(props = {}) {
+                  const f = modifierValue(props, 'font');
+                  return React.createElement(
+                    RNText,
+                    { style: { color: modifierValue(props, 'foregroundStyle'), fontSize: f?.size, fontWeight: f?.weight } },
+                    props.children
+                  );
+                }
+                export function Image(props = {}) {
+                  const fr = modifierValue(props, 'frame');
+                  const bg = modifierValue(props, 'background');
+                  return React.createElement(View, {
+                    testID: 'expo-ui-image-' + props.systemName,
+                    style: {
+                      width: fr?.width ?? props.size,
+                      height: fr?.height ?? props.size,
+                      color: props.color,
+                      backgroundColor: bg?.color,
+                      borderRadius: bg?.shape?.shape === 'circle' && fr ? Math.min(fr.width, fr.height) / 2 : undefined,
+                    },
+                  });
+                }
+                export default { BottomSheet, RNHostView, Host, Button, VStack, Text, Image, buttonStyle, controlSize, foregroundStyle, tint, font, frame, background, shapes };
               `,
               loader: 'js',
             };
@@ -2524,14 +2560,15 @@ export function createProjectResolverPlugin(
       // 7b. Relative source imports inside the resolved project directory
       // (ensures deterministic `.ts`/`.tsx`/`.js`/platform extension resolution
       // even when Bun.build runs inside a parent ESM workspace package).
-      const resolvedProjectRoot = path.resolve(resolved.projectDir);
+      // Real paths: Bun reports resolveDir with symlinks resolved (e.g. macOS /var -> /private/var).
+      const resolvedProjectRoot = fs.realpathSync(path.resolve(resolved.projectDir));
       const resolvedProjectRootPrefix = resolvedProjectRoot.endsWith(path.sep)
         ? resolvedProjectRoot
         : `${resolvedProjectRoot}${path.sep}`;
       build.onResolve({ filter: /^\.\.?\// }, (args) => {
         if (args.namespace !== 'file' || !args.resolveDir) return undefined;
         if (STATIC_ASSET_EXT_REGEX.test(args.path)) return undefined;
-        const absResolveDir = path.resolve(args.resolveDir);
+        const absResolveDir = fs.realpathSync(path.resolve(args.resolveDir));
         if (
           absResolveDir !== resolvedProjectRoot &&
           !absResolveDir.startsWith(resolvedProjectRootPrefix)

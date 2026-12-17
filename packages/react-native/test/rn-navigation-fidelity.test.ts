@@ -67,6 +67,31 @@ afterAll(() => {
   fs.rmSync(fixtureDir, { recursive: true, force: true });
 });
 
+// HelloWave (expo with-react-navigation): an auto-height wrapper whose only child has a negative
+// marginTop, centred in a row next to a taller sibling.
+const negativeMarginEntry = writeFixture(
+  'NegativeMargin.js',
+  `import React from 'react';
+import { View } from 'react-native';
+export default function App() {
+  return React.createElement(
+    View,
+    { style: { flex: 1 } },
+    React.createElement(
+      View,
+      { testID: 'row', style: { flexDirection: 'row', alignItems: 'center', gap: 8 } },
+      React.createElement(View, { testID: 'title', style: { width: 100, height: 32 } }),
+      React.createElement(
+        View,
+        { testID: 'wave' },
+        React.createElement(View, { testID: 'emoji', style: { width: 29, height: 32, marginTop: -6 } })
+      )
+    )
+  );
+}
+`
+);
+
 describe('React Native layout and React Navigation fidelity', () => {
   test('a column gap adds to the margins between children (Yoga)', async () => {
     const result = await runReactNativeApp({
@@ -80,6 +105,28 @@ describe('React Native layout and React Navigation fidelity', () => {
       const first = findByTestId(result.layoutTree, 'first')!;
       const second = findByTestId(result.layoutTree, 'second')!;
       expect(second.modelRect.y - (first.modelRect.y + first.modelRect.height)).toBe(8 + 16);
+    } finally {
+      result.root.unmount();
+    }
+  });
+
+  test('a negative marginTop shrinks its auto-height parent and offsets the child (Yoga)', async () => {
+    const result = await runReactNativeApp({
+      entryPath: negativeMarginEntry,
+      width: preset.width,
+      height: preset.height,
+      scale: 1,
+      includeStatusBar: false,
+    });
+    try {
+      const row = findByTestId(result.layoutTree, 'row')!;
+      const wave = findByTestId(result.layoutTree, 'wave')!;
+      const emoji = findByTestId(result.layoutTree, 'emoji')!;
+      // Yoga: wrapper height = child margin box = 32 - 6; centred in the 32pt row; child at -6.
+      expect(row.modelRect.height).toBe(32);
+      expect(wave.modelRect.height).toBe(32 - 6);
+      expect(wave.modelRect.y - row.modelRect.y).toBe((32 - (32 - 6)) / 2);
+      expect(emoji.modelRect.y - wave.modelRect.y).toBe(-6);
     } finally {
       result.root.unmount();
     }

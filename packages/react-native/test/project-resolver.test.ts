@@ -11,6 +11,7 @@ import {
   serveProjectAsset,
   type SceneNode,
 } from '../src/index.ts';
+import { SF_SYMBOL_GLYPHS } from '../src/bridges/sf-symbol-glyphs.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EXTERNAL_APPS_ROOT = path.join(REPO_ROOT, 'external-apps');
@@ -419,6 +420,88 @@ export default function App() { return <View testID="exts-root" />; }
       expect(mod.EXTS.otf?.kind).toBe('font');
       expect(mod.EXTS.otf?.httpRoute).toBe('/assets/project/assets/Display.otf');
       expect(mod.EXTS.otf?.dataUri.startsWith('data:font/otf;base64,')).toBe(true);
+    });
+  });
+
+  describe('Metro platform resolution and expo-symbols on iOS', () => {
+    test('a .ios.tsx sibling wins over the plain .tsx file for relative and tsconfig-alias imports (metro-resolver order)', async () => {
+      const fixtureDir = makeTempDir('openpeach-platform-ext-');
+      fs.mkdirSync(path.join(fixtureDir, 'components'), { recursive: true });
+      fs.writeFileSync(
+        path.join(fixtureDir, 'package.json'),
+        JSON.stringify({ name: 'platform-ext', main: './App.tsx', dependencies: { 'react-native': '0.86.0' } })
+      );
+      fs.writeFileSync(
+        path.join(fixtureDir, 'tsconfig.json'),
+        JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['./*'] } } })
+      );
+      fs.writeFileSync(path.join(fixtureDir, 'components/Icon.tsx'), `export const PLATFORM = 'default';\n`);
+      fs.writeFileSync(path.join(fixtureDir, 'components/Icon.ios.tsx'), `export const PLATFORM = 'ios';\n`);
+      fs.writeFileSync(
+        path.join(fixtureDir, 'App.tsx'),
+        `
+import React from 'react';
+import { View } from 'react-native';
+import { PLATFORM as viaAlias } from '@/components/Icon';
+import { PLATFORM as viaRelative } from './components/Icon';
+export const RESOLVED = { viaAlias, viaRelative };
+export default function App() { return <View />; }
+`
+      );
+      const resolved = resolveReactNativeProject(fixtureDir, { platform: 'ios' });
+      const bundled = await bundleResolvedReactNativeProject(resolved);
+      const mod = await bundled.loadModule<{ RESOLVED: { viaAlias: string; viaRelative: string } }>();
+      expect(mod.RESOLVED).toEqual({ viaAlias: 'ios', viaRelative: 'ios' });
+    });
+
+    test('expo-symbols SymbolView draws the UIKit SF Symbol glyph aspect-fit in its UIImage box (default size 24)', async () => {
+      const fixtureDir = makeTempDir('openpeach-expo-symbols-');
+      fs.writeFileSync(
+        path.join(fixtureDir, 'package.json'),
+        JSON.stringify({ name: 'expo-symbols-fixture', main: './App.tsx', dependencies: { 'expo-symbols': '~57.0.0', 'react-native': '0.86.0' } })
+      );
+      fs.writeFileSync(
+        path.join(fixtureDir, 'App.tsx'),
+        `
+import React from 'react';
+import { View } from 'react-native';
+import { SymbolView } from 'expo-symbols';
+export default function App() {
+  return (
+    <View>
+      <SymbolView testID="sized" name="house.fill" tintColor="#0a7ea4" resizeMode="scaleAspectFit" style={{ width: 28, height: 28 }} />
+      <SymbolView testID="default" name="paperplane.fill" />
+    </View>
+  );
+}
+`
+      );
+      const resolved = resolveReactNativeProject(fixtureDir, { platform: 'ios' });
+      const bundled = await bundleResolvedReactNativeProject(resolved);
+      const mod = await bundled.loadModule<{ default: () => React.ReactElement }>();
+      const root = renderRoot(React.createElement(mod.default));
+      try {
+        const find = (n: SceneNode | null, id: string): SceneNode | undefined => {
+          if (!n) return undefined;
+          if (n.testID === id) return n;
+          for (const c of n.children) {
+            const hit = find(c, id);
+            if (hit) return hit;
+          }
+          return undefined;
+        };
+        const sized = find(root.getSceneTree(), 'sized')!;
+        const house = SF_SYMBOL_GLYPHS['house.fill']!;
+        expect(sized.style.width).toBe(28);
+        expect(sized.vectorDrawList?.viewBox).toEqual({ x: 0, y: 0, width: house.width, height: house.height });
+        expect(sized.vectorDrawList?.ops).toEqual([{ type: 'path', d: house.d, paint: { fill: '#0a7ea4' } }]);
+        const fallback = find(root.getSceneTree(), 'default')!;
+        expect(fallback.style.width).toBe(24);
+        expect(fallback.style.height).toBe(24);
+        expect(fallback.vectorDrawList?.ops[0]).toMatchObject({ d: SF_SYMBOL_GLYPHS['paperplane.fill']!.d });
+      } finally {
+        root.unmount();
+      }
     });
   });
 

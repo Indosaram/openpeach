@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "appId": "expo-blank",
+  "baselinePng": "benchmarks/baselines/expo-blank/initial.png",
+  "evidenceCopies": [
+    ".omo/evidence/openpeach-1-0-complete/baselines/expo-blank.png",
+    ".omo/ulw-loop/openpeach-peach-parity-20261215-2108/evidence/m4-rn-sim.png"
+  ],
+  "sha256": "7af2587fa20ae8af434d2d1eabdd1e0d81403fb22b2befd4f967c484a4eab52b",
+  "width": 1206,
+  "height": 2622,
+  "scale": 3,
+  "capturedAt": "2026-12-17T01:22:02.000Z",
+  "replaces": {
+    "sha256": "b9c8af77c585cc845d8b070610a4d32df249f03b58bf7b442de867dd128eed1a",
+    "reason": "Previous oracle came from OpenPeachRNOracle.app (dev.openpeach.rn-oracle), a hand-written UIKit mock with no React Native runtime that only drew the text \"Universal React with Expo\"."
+  },
+  "source": {
+    "repoUrl": "https://github.com/expo/examples.git",
+    "commitSha": "32b35603121a8b1a1d0b23bad97cd224116c4893",
+    "appDir": "external-apps/expo-examples/blank",
+    "modified": false,
+    "resolvedVersions": {
+      "expo": "57.0.34",
+      "expo-modules-core": "57.0.26",
+      "react-native": "0.86.0",
+      "hermes-engine": "250829098.0.14"
+    }
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "cocoapods": "1.17.0",
+    "node": "22.23.0",
+    "steps": [
+      "cp -R external-apps/expo-examples/blank /tmp/opf-rnoracle/blank",
+      "npm install --no-audit --no-fund",
+      "npx expo prebuild --platform ios --no-install",
+      "cd ios && pod install",
+      "xcodebuild -workspace blank.xcworkspace -scheme blank -configuration Release -sdk iphonesimulator -destination 'id=95557924-DA41-46D2-B839-57EAE7E9F19F' -derivedDataPath /tmp/opf-rnoracle/dd-blank CODE_SIGNING_ALLOWED=NO build"
+    ],
+    "configuration": "Release (embedded Hermes bytecode main.jsbundle, no Metro, no dev menu)",
+    "bundleId": "com.freedomzero.blank",
+    "nativeShellPatch": "The SDK 57 prebuild template does not adopt the UIScene life cycle, which iOS 27 enforces. The generated ios/ shell was given the expo-template-bare-minimum 58.0.40 adoption verbatim (same patch as expo-with-react-navigation): AppDelegate conforms to ExpoReactNativeFactoryProvider and no longer creates the window; SceneDelegate from the template; Info.plist gains UIApplicationSceneManifest. No JS or app source changed."
+  },
+  "capture": {
+    "simulator": {
+      "name": "CW-iPhone17",
+      "udid": "95557924-DA41-46D2-B839-57EAE7E9F19F",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)"
+    },
+    "appearance": "light",
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 (packages/qa/src/simctl-oracle.ts setStatusBarOverride defaults)",
+    "launch": "xcrun simctl terminate <udid> <every app launched during capture>; xcrun simctl launch <udid> com.freedomzero.blank",
+    "command": "XCUIScreen.main.screenshot().pngRepresentation from an XCUITest runner (test-without-building) attached to the already-running app; `xcrun simctl io <udid> screenshot` hung on this host because another process held ~510 stuck `simctl io` clients",
+    "captureMethodCheck": "The same method re-captured the existing real expo-with-react-navigation oracle (sha e78b976e…, taken with simctl io): 1206x2622, 99.985% of pixels identical; the only differing pixels (487, all inside y<=118 px) are the status-bar battery bolt, drawn black by XCUIScreen and grey by simctl io.",
+    "stability": "frames every 1.5 s after launch until two consecutive frames were pixel-identical (frames 3 and 4 identical)",
+    "alphaConverted": "XCUIScreen PNG is RGBA with alpha 255 everywhere; stored as RGB with identical pixel values"
+  },
+  "validation": {
+    "mainJsbundleMagic": "c61fbc03c103191f (Hermes bytecode)",
+    "frameworks": [
+      "React.framework",
+      "hermesvm.framework",
+      "ExpoModulesCore.framework",
+      "ReactNativeDependencies.framework"
+    ],
+    "appDelegate": "ExpoReactNativeFactory symbols present in the executable"
+  }
+}

@@ -404,7 +404,8 @@ function resolveExpoImageSource(
 }
 
 function mapContentFit(contentFit?: ExpoImageContentFit): 'cover' | 'contain' | 'fill' {
-  if (contentFit === 'cover') return 'cover';
+  // expo-image `resolveContentFit` (src/utils.ts): an unset contentFit is 'cover'.
+  if (contentFit === undefined || contentFit === 'cover') return 'cover';
   if (contentFit === 'fill') return 'fill';
   return 'contain';
 }

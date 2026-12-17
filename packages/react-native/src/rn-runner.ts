@@ -280,7 +280,7 @@ export function applyReactNativeFlexLayout(
   }
 
   const finalInnerW = Math.max(0, node.modelRect.width - padLeft - padRight);
-  const finalInnerH = Math.max(0, node.modelRect.height - padTop - padBottom);
+  let finalInnerH = Math.max(0, node.modelRect.height - padTop - padBottom);
 
   if (direction === 'column') {
     const contentH =
@@ -290,6 +290,25 @@ export function applyReactNativeFlexLayout(
         const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
         return sum + mt + c.modelRect.height + mb;
       }, 0) + totalGap;
+    // Yoga sizes an auto-height column to its children's margin boxes (negative margins included)
+    // unless its parent sizes it: flex in a column parent, or cross-axis stretch in a row parent.
+    // Text is measured as one paragraph (nested spans are inline runs, not flex children).
+    const sizedByParent =
+      !containerRect ||
+      node.type === 'Text' ||
+      ((style.flex ?? 0) > 0 && parentDirection !== 'row') ||
+      (parentDirection === 'row' &&
+        (style.alignSelf ?? 'auto') === 'auto' &&
+        (parentAlign ?? 'stretch') === 'stretch') ||
+      (parentDirection === 'row' && style.alignSelf === 'stretch');
+    if (style.height == null && !sizedByParent && flowChildren.length > 0) {
+      const autoH = Math.max(0, contentH) + padTop + padBottom;
+      if (Math.abs(autoH - node.modelRect.height) > 1e-6) {
+        node.modelRect.height = Math.round(autoH * 100) / 100;
+        node.presentationRect = { ...node.modelRect };
+        finalInnerH = Math.max(0, node.modelRect.height - padTop - padBottom);
+      }
+    }
     const freeH = Math.max(0, finalInnerH - contentH);
 
     let startY = innerY;
@@ -306,13 +325,10 @@ export function applyReactNativeFlexLayout(
     }
 
     let cursorY = startY - (node.scrollOffset ?? 0);
-    const isSingleChildInlineWrapper =
-      flowChildren.length === 1 && style.height == null && parentDirection === 'row';
     for (let idx = 0; idx < flowChildren.length; idx++) {
       const child = flowChildren[idx]!;
       const cs = child.style ?? {};
-      const rawMt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
-      const mt = isSingleChildInlineWrapper && rawMt < 0 ? 0 : rawMt;
+      const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
       const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
       const ml = cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;
       const mr = cs.marginRight ?? cs.marginHorizontal ?? cs.margin ?? 0;

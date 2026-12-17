@@ -219,6 +219,15 @@ describe('Todo 13: Expo & Native Core Bridges', () => {
       expect(node.style?.borderRadius).toBe(16);
     });
 
+    test('an unset contentFit scales to cover, as expo-image resolveContentFit does', () => {
+      const node = ExpoImage.Image({
+        testID: 'react-logo',
+        source: { uri: 'file:///tmp/partial-react-logo.png' },
+        style: { width: 290, height: 178 },
+      });
+      expect(node.contentMode).toBe('cover');
+    });
+
     test('renders inside React reconciler with bytes/placeholder fallback', () => {
       const sampleBytes = new Uint8Array([137, 80, 78, 71]);
       function DemoScreen() {
