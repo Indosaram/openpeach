@@ -38,6 +38,7 @@ import {
   useRouter,
   useSegments,
   type ExpoRouterComponentMap,
+  type StackProps,
 } from '../src/bridges/expo-router.ts';
 
 const createdTempDirs: string[] = [];
@@ -301,7 +302,7 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
       return React.createElement(
         'View',
         { testID: 'root-layout-wrapper', style: { flex: 1 } },
-        React.createElement(
+        React.createElement<StackProps>(
           Stack,
           { screenOptions: { headerShown: true } },
           React.createElement(Stack.Screen, { name: '(tabs)', options: { headerShown: false } }),
@@ -485,7 +486,7 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
     expect(findByTestID(tree, 'screen-item')).not.toBeNull();
 
     // Render modal SceneTree with CanvasKit/Skia to confirm crisp non-empty PNG output
-    const layout = computeLayout(tree!, 390, 844);
+    const layout = computeLayout(tree!, { x: 0, y: 0, width: 390, height: 844 });
     const rendered = await renderSceneWithSkia(layout, { width: 390, height: 844, scale: 1 });
     expect(rendered.png.byteLength).toBeGreaterThan(500);
 

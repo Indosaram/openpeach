@@ -96,9 +96,9 @@ describe('Todo 2: Real React + react-reconciler migration (primitives, bundler, 
               testID: 'fiber-press',
               pressed: true,
               style: ({ pressed }: { pressed: boolean }) => ({ opacity: pressed ? 0.4 : 1 }),
-            },
-            ({ pressed }: { pressed: boolean }) =>
-              h(Text as any, { testID: 'fiber-press-label' }, pressed ? 'Pressed' : 'Idle')
+              children: ({ pressed }: { pressed: boolean }) =>
+                h(Text as any, { testID: 'fiber-press-label' }, pressed ? 'Pressed' : 'Idle'),
+            }
           ),
           h(
             ScrollView as any,

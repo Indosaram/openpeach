@@ -481,9 +481,11 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     const laidOut = computeLayout(tree, { x: 0, y: 0, width: 393, height: 852 });
     const foundText = findByTestId(laidOut, 'multi-text');
     expect(foundText).not.toBeNull();
+    if (!foundText) throw new Error('foundText not found');
     expect(foundText.text).toBe('Items: 1 pcs');
     const foundBtn = findByTestId(laidOut, 'action-btn');
     expect(foundBtn).not.toBeNull();
+    if (!foundBtn) throw new Error('foundBtn not found');
     const hit = hitTest(
       laidOut,
       foundBtn.modelRect.x + 5,

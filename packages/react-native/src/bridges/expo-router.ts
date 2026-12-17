@@ -1461,7 +1461,7 @@ function renderEntryWithLayouts(
     : React.createElement(
         RouteFocusContext.Provider,
         { value: { routeKey: '+not-found', isFocused } },
-        React.createElement(Unmatched, { pathname: entry.pathname })
+        React.createElement<{ pathname?: string }>(Unmatched, { pathname: entry.pathname })
       );
 
   const layoutChain =
@@ -1475,7 +1475,7 @@ function renderEntryWithLayouts(
     const layoutEntry = manifest.layouts.find((l) => l.id === layoutId) ?? null;
     if (!LayoutComp) continue;
 
-    const childForThisLayout = currentElement;
+    const childForThisLayout: ReactNode = currentElement;
     const isRootLayout = i === 0;
     currentElement = React.createElement(
       SlotContext.Provider,

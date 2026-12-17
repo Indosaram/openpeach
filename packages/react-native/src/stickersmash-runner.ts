@@ -30,6 +30,7 @@ import {
   type SceneNode,
 } from './index.ts';
 import { layoutReactNativeScene } from './rn-layout.ts';
+import { resolveDevicePreset } from '../../core/src/device-presets.ts';
 
 // Lazy host-only module loaders so mobile app bundles importing `@openpeach/react-native`
 // never pull host CanvasKit/simctl dependencies into temp-directory bundles.
@@ -551,7 +552,7 @@ function createStickerSmashMetroPlugin(
         loader: 'js',
       }));
 
-      // 3. react-native-safe-area-context -> SafeAreaView with iOS 27.2 iPhone 17 safe area insets
+      // 3. react-native-safe-area-context -> SafeAreaView with the default device preset's safe-area insets
       build.onResolve({ filter: /^react-native-safe-area-context$/ }, () => ({
         path: 'react-native-safe-area-context',
         namespace: 'openpeach-expo-adapter',
@@ -605,15 +606,17 @@ function createStickerSmashMetroPlugin(
           case 'react-native-safe-area-context':
             return {
               contents: `
-                import { View, StyleSheet } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import { View, StyleSheet, DEFAULT_SAFE_AREA_INSETS } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
                 export function SafeAreaView(props = {}) {
                   const flat = StyleSheet.flatten(props.style);
                   return View({
                     ...props,
                     testID: props.testID ?? 'safe-area-view',
                     style: {
-                      paddingTop: 62,
-                      paddingBottom: 34,
+                      paddingTop: DEFAULT_SAFE_AREA_INSETS.top,
+                      paddingBottom: DEFAULT_SAFE_AREA_INSETS.bottom,
+                      paddingLeft: DEFAULT_SAFE_AREA_INSETS.left,
+                      paddingRight: DEFAULT_SAFE_AREA_INSETS.right,
                       ...flat,
                     },
                   });
@@ -622,7 +625,7 @@ function createStickerSmashMetroPlugin(
                   return View(props);
                 }
                 export function useSafeAreaInsets() {
-                  return { top: 62, bottom: 34, left: 0, right: 0 };
+                  return { ...DEFAULT_SAFE_AREA_INSETS };
                 }
               `,
               loader: 'js',
@@ -1049,16 +1052,26 @@ export async function captureStickerSmashSimulatorBaseline(options: {
 final class StickerSmashViewController: UIViewController {
   override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
-  override func viewDidLoad() {
-    super.viewDidLoad()
+  private var didBuildLayout = false
+
+  // Layout reads the real window safe-area insets, which UIKit only provides once the view is in
+  // the window, so the one-time build runs on the first layout pass instead of viewDidLoad.
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    guard !didBuildLayout, view.window != nil else { return }
+    didBuildLayout = true
+    buildLayout()
+  }
+
+  private func buildLayout() {
     let darkBg = UIColor(red: 0x25 / 255.0, green: 0x29 / 255.0, blue: 0x2e / 255.0, alpha: 1.0)
     let yellow = UIColor(red: 0xff / 255.0, green: 0xd3 / 255.0, blue: 0x3d / 255.0, alpha: 1.0)
     view.backgroundColor = darkBg
 
     let screenW = view.bounds.width
     let screenH = view.bounds.height
-    let safeTop: CGFloat = 62.0
-    let safeBottom: CGFloat = 34.0
+    let safeTop = view.safeAreaInsets.top
+    let safeBottom = view.safeAreaInsets.bottom
     let availableH = screenH - safeTop - safeBottom
     let imageContainerH = availableH * 0.75 // flex: 1 vs flex: 1/3
     let footerY = safeTop + imageContainerH
@@ -1319,9 +1332,10 @@ export async function runStickerSmashApp(
     gradeAgainstSimulator,
   } = await loadHostCoreAndQa();
 
-  const logicalWidth = options.width ?? 402;
-  const logicalHeight = options.height ?? 874;
-  const scale = options.scale ?? 3;
+  const defaultDevice = resolveDevicePreset();
+  const logicalWidth = options.width ?? defaultDevice.width;
+  const logicalHeight = options.height ?? defaultDevice.height;
+  const scale = options.scale ?? defaultDevice.scale;
   const restoreMeasurer = await installSkiaTextMeasurer();
   let screenLayout: LayoutNode;
   try {

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import React from 'react';
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { listDevicePresets, resolveDevicePreset } from '../../core/src/device-presets.ts';
 import {
   Audio,
   CameraView,
@@ -23,7 +24,10 @@ import {
   ResizeMode,
   Video,
   bundleReactNativeApp,
+  configureExpoConstants,
+  configureExpoDevice,
   createAudioPlayer,
+  expoDeviceStateFromPreset,
   flushSync,
   mockBridgeBus,
   renderRoot,
@@ -419,14 +423,44 @@ describe('Todo 10: 10 High-Frequency Expo SDK Bridges & Mock Control Panel UI', 
       expect(Array.isArray(ExpoConstants.systemFonts)).toBe(true);
       expect(ExpoConstants.systemFonts.length).toBeGreaterThan(0);
 
+      const preset = resolveDevicePreset();
       expect(ExpoDevice.isDevice).toBe(false);
-      expect(ExpoDevice.brand).toBe('Apple');
-      expect(ExpoDevice.manufacturer).toBe('Apple');
-      expect(ExpoDevice.modelName).toBe('iPhone 17 Pro');
+      expect(ExpoDevice.brand).toBe(preset.brand);
+      expect(ExpoDevice.manufacturer).toBe(preset.manufacturer);
+      expect(ExpoDevice.modelName).toBe(preset.modelName);
       expect(ExpoDevice.osName).toBe('iOS');
-      expect(ExpoDevice.osVersion).toBe('18.0');
+      expect(ExpoDevice.osVersion).toBe(preset.osVersion);
       expect(ExpoDevice.deviceType).toBe(DeviceType.PHONE);
       expect(await ExpoDevice.getDeviceTypeAsync()).toBe(DeviceType.PHONE);
+    });
+
+    test('expo-device identity follows each device preset and resets to the default preset', () => {
+      const expected = {
+        'iphone-17-pro': { osName: 'iOS', deviceType: DeviceType.PHONE },
+        'ipad-pro-11': { osName: 'iPadOS', deviceType: DeviceType.TABLET },
+        'pixel-9': { osName: 'Android', deviceType: DeviceType.PHONE },
+      } as const;
+      for (const preset of listDevicePresets()) {
+        configureExpoDevice(expoDeviceStateFromPreset(preset));
+        expect(ExpoDevice.brand).toBe(preset.brand);
+        expect(ExpoDevice.manufacturer).toBe(preset.manufacturer);
+        expect(ExpoDevice.modelName).toBe(preset.modelName);
+        expect(ExpoDevice.osVersion).toBe(preset.osVersion);
+        expect(ExpoDevice.osName).toBe(expected[preset.id].osName);
+        expect(ExpoDevice.deviceType).toBe(expected[preset.id].deviceType);
+      }
+      resetExtendedBridges();
+      expect(ExpoDevice.modelName).toBe(resolveDevicePreset().modelName);
+      expect(ExpoDevice.osVersion).toBe(resolveDevicePreset().osVersion);
+    });
+
+    test('expo-constants statusBarHeight is the default device preset value, also after reset', () => {
+      const presetStatusBarHeight = resolveDevicePreset().statusBarHeight;
+      expect(ExpoConstants.statusBarHeight).toBe(presetStatusBarHeight);
+      configureExpoConstants({ statusBarHeight: presetStatusBarHeight + 7 });
+      expect(ExpoConstants.statusBarHeight).toBe(presetStatusBarHeight + 7);
+      resetExtendedBridges();
+      expect(ExpoConstants.statusBarHeight).toBe(presetStatusBarHeight);
     });
   });
 
@@ -556,7 +590,7 @@ export async function runAllTenBridges() {
       expect(res.canShare).toBe(true);
       expect(res.fileText).toBe('ok-utf8');
       expect(res.appName).toBe('OpenPeachApp');
-      expect(res.modelName).toBe('iPhone 17 Pro');
+      expect(res.modelName).toBe(resolveDevicePreset().modelName);
       expect(res.netType).toBe('wifi');
       expect(mockBridgeBus.getClipboardText()).toBe('bundled-clip');
       expect(mockBridgeBus.getHapticLog().length).toBe(1);

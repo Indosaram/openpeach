@@ -16,6 +16,7 @@ import {
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
 import { buildIOSStatusBar } from '../../core/src/ios-chrome.ts';
+import { resolveDevicePreset } from '../../core/src/device-presets.ts';
 import type { SceneNode } from './index.ts';
 
 export interface ReactNativeLayoutOptions {
@@ -35,8 +36,8 @@ export function layoutReactNativeScene(
   sceneTree: SceneNode | SceneNodeInput,
   options: ReactNativeLayoutOptions = {}
 ): LayoutNode {
-  const width = options.width ?? 402;
-  const height = options.height ?? 874;
+  const width = options.width ?? resolveDevicePreset().width;
+  const height = options.height ?? resolveDevicePreset().height;
   const viewport: Rect = { x: 0, y: 0, width, height };
   const bg =
     options.backgroundColor ??

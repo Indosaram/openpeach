@@ -104,7 +104,7 @@ describe('Todo 13: Expo & Native Core Bridges', () => {
 
     test('falls back to browser navigator.geolocation when no mock location override is set', async () => {
       mockBridgeBus.setPermission('location', 'granted');
-      let clearWatchCalledWith: number | null = null;
+      const clearWatch: { calledWith: number | null } = { calledWith: null };
 
       Object.defineProperty(globalThis, 'navigator', {
         value: {
@@ -165,7 +165,7 @@ describe('Todo 13: Expo & Native Core Bridges', () => {
               return 77;
             },
             clearWatch: (id: number) => {
-              clearWatchCalledWith = id;
+              clearWatch.calledWith = id;
             },
           },
         },
@@ -182,7 +182,7 @@ describe('Todo 13: Expo & Native Core Bridges', () => {
       expect(seen.length).toBe(1);
       expect(seen[0]!.coords.latitude).toBe(37.5519);
       sub.remove();
-      expect(clearWatchCalledWith).toBe(77);
+      expect(clearWatch.calledWith).toBe(77);
     });
 
     test('failure path: denied permission rejects getCurrentPositionAsync and watchPositionAsync', async () => {
@@ -241,6 +241,7 @@ describe('Todo 13: Expo & Native Core Bridges', () => {
       }
 
       const tree = renderToSceneTree(React.createElement(DemoScreen));
+      if (!tree) throw new Error('DemoScreen rendered no scene tree');
       const img1 = tree.children?.[0];
       const img2 = tree.children?.[1];
 
@@ -295,6 +296,7 @@ describe('Todo 13: Expo & Native Core Bridges', () => {
       }
 
       const tree = renderToSceneTree(React.createElement(FontConsumer));
+      if (!tree) throw new Error('FontConsumer rendered no scene tree');
       expect(observedLoaded).toBe(true);
       expect(observedError).toBeNull();
       expect(tree.text).toBe('ready');

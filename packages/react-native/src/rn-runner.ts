@@ -47,6 +47,13 @@ import {
   type LoadedNativeModule,
   type OpenPeachDeviceNativeModule,
 } from './native-module-compiler.ts';
+import {
+  resolveDevicePreset,
+  type DevicePreset,
+  type DevicePresetId,
+  type SafeAreaInsets,
+} from '../../core/src/device-presets.ts';
+import { applyDeviceToExpoBridges } from './bridges/expo-extended.ts';
 import type { SceneNode } from './index.ts';
 import { renderRoot, type OpenPeachRoot } from './reconciler.ts';
 
@@ -59,12 +66,22 @@ export interface RunReactNativeAppOptions {
   nativeModuleSourcePath?: string;
   /** Force recompiling the native module `.dylib` from source. */
   forceRebuildNativeModule?: boolean;
-  /** Logical viewport width in points (defaults to native module screen width: 402). */
+  /** Logical viewport width in points (defaults to the native module's screen width). */
   width?: number;
-  /** Logical viewport height in points (defaults to native module screen height: 874). */
+  /** Logical viewport height in points (defaults to the native module's screen height). */
   height?: number;
   /** Pixel scale factor (defaults to native module screen scale: 3). */
   scale?: number;
+  /**
+   * Device the app runs on. expo-device / expo-constants report this preset, and it supplies the
+   * default `safeArea`. Defaults to the default preset (`iphone-17-pro`).
+   */
+  device?: DevicePresetId | DevicePreset;
+  /**
+   * Safe-area insets of the target device (e.g. `resolveDevicePreset(id).safeArea`), applied as
+   * `SafeAreaView` padding. Defaults to `device`'s `safeArea`.
+   */
+  safeArea?: SafeAreaInsets;
   /** Screen background color. Defaults to `#FFFFFF`. */
   backgroundColor?: string;
   /** Whether to render the iOS 27.2 9:41 status bar overlay via Skia. Defaults to `true`. */
@@ -310,9 +327,8 @@ export function applyReactNativeFlexLayout(
       const dx = targetX - child.modelRect.x;
       const dy = cursorY + mt - child.modelRect.y;
       shiftSubtree(child, dx, dy);
-      const isLast = idx === flowChildren.length - 1;
-      const spacingAfter = !isLast && gap > 0 && mb > 0 ? Math.max(mb, gap) : mb + gap;
-      cursorY += mt + child.modelRect.height + spacingAfter + extraGap;
+      // Yoga places `gap` between margin boxes: a child's margins and the gap add up.
+      cursorY += mt + child.modelRect.height + mb + gap + extraGap;
     }
   } else if (style.flexWrap === 'wrap') {
     let cursorX = innerX;
@@ -444,7 +460,10 @@ export async function runReactNativeApp(
       : undefined,
   });
 
-  // 3. Mount bundled default export App (functional or class) or registerRootComponent via real React + react-reconciler
+  // 3. Mount bundled default export App (functional or class) or registerRootComponent via real React + react-reconciler.
+  // The bundle shares the host bridge singletons, so expo-device / expo-constants must describe this device first.
+  const device = resolveDevicePreset(options.device);
+  applyDeviceToExpoBridges(device);
   (globalThis as Record<string, unknown>).__openpeachRegisteredRoot = undefined;
   const mod = await bundle.loadModule<{
     default?: React.ComponentType;
@@ -461,7 +480,10 @@ export async function runReactNativeApp(
       `runReactNativeApp: bundled module "${entryPath}" does not have a default component export`
     );
   }
-  const root = renderRoot(React.createElement(AppExport));
+  const root = renderRoot(React.createElement(AppExport), {
+    safeArea: options.safeArea ?? device.safeArea,
+    window: { width: logicalWidth, height: logicalHeight, scale },
+  });
   let sceneTree = root.getSceneTree();
   for (let attempt = 0; attempt < 20 && (!sceneTree || typeof sceneTree !== 'object' || typeof sceneTree.type !== 'string'); attempt++) {
     await Bun.sleep(10);
@@ -508,7 +530,8 @@ export async function runReactNativeApp(
             style: isDarkBg ? 'light' : 'dark',
             boltCutoutColor: isDarkBg ? rootBg : undefined,
           }),
-          { x: 0, y: 0, width: logicalWidth, height: 54 }
+          // buildIOSStatusBar draws the iPhone status bar, so its height is the iPhone preset's.
+          { x: 0, y: 0, width: logicalWidth, height: resolveDevicePreset('iphone-17-pro').statusBarHeight }
         )
       );
     }
@@ -519,7 +542,17 @@ export async function runReactNativeApp(
       style: { backgroundColor },
       modelRect: { ...viewport },
       presentationRect: { ...viewport },
-      presentationTransform: { translateX: 0, translateY: 0, scale: 1, opacity: 1 },
+      presentationTransform: {
+        translateX: 0,
+        translateY: 0,
+        scale: 1,
+        scaleX: 1,
+        scaleY: 1,
+        rotate: 0,
+        anchorX: 0.5,
+        anchorY: 0.5,
+        opacity: 1,
+      },
       children: screenChildren,
     };
   } finally {

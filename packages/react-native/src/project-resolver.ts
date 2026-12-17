@@ -174,7 +174,7 @@ export interface ResolvedReactNativeProject {
 }
 
 export interface ServedProjectAsset {
-  bytes: Uint8Array;
+  bytes: Uint8Array<ArrayBuffer>;
   mimeType: string;
   asset: ResolvedProjectAsset;
 }
@@ -570,6 +570,15 @@ function safeRealpath(p: string): string {
   }
 }
 
+/**
+ * True when `filePath` lives inside `rootDir` after resolving symlinks on both sides,
+ * so a symlink inside the project cannot expose files outside it.
+ */
+function isRealPathInsideRoot(rootDir: string, filePath: string): boolean {
+  const rel = path.relative(safeRealpath(rootDir), safeRealpath(filePath));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 export function buildStaticAssetRecord(
   projectDir: string,
   absolutePath: string,
@@ -722,6 +731,8 @@ function discoverProjectAssets(
   const assetsByAbsolutePath: Record<string, ResolvedProjectAsset> = {};
 
   for (const [absPath, refs] of refMap.entries()) {
+    // Only files whose real path stays inside the project are servable over HTTP
+    if (!isRealPathInsideRoot(projectDir, absPath)) continue;
     const record = buildStaticAssetRecord(
       projectDir,
       absPath,
@@ -748,7 +759,7 @@ export function serveProjectAsset(
   requestPathname: string
 ): ServedProjectAsset | null {
   const cleanPath = requestPathname.split('?')[0]?.split('#')[0] ?? '';
-  let asset = resolved.assetRouteMap[cleanPath];
+  let asset: ResolvedProjectAsset | undefined = resolved.assetRouteMap[cleanPath];
 
   if (!asset) {
     try {
@@ -764,6 +775,8 @@ export function serveProjectAsset(
   }
 
   if (!asset || !isFile(asset.absolutePath)) return null;
+  // Re-check at serve time: a symlink may have been created or retargeted since discovery
+  if (!isRealPathInsideRoot(resolved.projectDir, asset.absolutePath)) return null;
   const bytes = new Uint8Array(fs.readFileSync(asset.absolutePath));
   return {
     bytes,
@@ -1496,7 +1509,9 @@ export function createProjectResolverPlugin(
         );
         if (refreshed) {
           resolved.assetsByAbsolutePath[absPath] = refreshed;
-          resolved.assetRouteMap[refreshed.httpRoute] = refreshed;
+          if (isRealPathInsideRoot(resolved.projectDir, absPath)) {
+            resolved.assetRouteMap[refreshed.httpRoute] = refreshed;
+          }
           return refreshed;
         }
       }
@@ -1511,8 +1526,11 @@ export function createProjectResolverPlugin(
     );
     if (!created) return null;
     resolved.assetsByAbsolutePath[absPath] = created;
-    resolved.assetRouteMap[created.httpRoute] = created;
-    resolved.assets.push(created);
+    // Out-of-root files (e.g. overlay node_modules) may be inlined but never get an HTTP route
+    if (isRealPathInsideRoot(resolved.projectDir, absPath)) {
+      resolved.assetRouteMap[created.httpRoute] = created;
+      resolved.assets.push(created);
+    }
     return created;
   };
 
@@ -1827,20 +1845,26 @@ export function createProjectResolverPlugin(
             return {
               contents: `
                 import React from 'react';
-                import { View, StyleSheet } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import { View, StyleSheet, DEFAULT_SAFE_AREA_INSETS } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
                 export function SafeAreaView(props = {}) {
                   const flat = StyleSheet.flatten(props.style);
                   return React.createElement(View, {
                     ...props,
                     testID: props.testID ?? 'safe-area-view',
-                    style: { paddingTop: 62, paddingBottom: 34, ...flat },
+                    style: {
+                      paddingTop: DEFAULT_SAFE_AREA_INSETS.top,
+                      paddingBottom: DEFAULT_SAFE_AREA_INSETS.bottom,
+                      paddingLeft: DEFAULT_SAFE_AREA_INSETS.left,
+                      paddingRight: DEFAULT_SAFE_AREA_INSETS.right,
+                      ...flat,
+                    },
                   });
                 }
                 export function SafeAreaProvider(props = {}) {
                   return React.createElement(View, props);
                 }
                 export function useSafeAreaInsets() {
-                  return { top: 62, bottom: 34, left: 0, right: 0 };
+                  return { ...DEFAULT_SAFE_AREA_INSETS };
                 }
               `,
               loader: 'js',
@@ -2144,6 +2168,12 @@ export function createProjectResolverPlugin(
               contents: `
                 import React from 'react';
                 import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                const IOS_FONTS = {
+                  regular: { fontFamily: 'System', fontWeight: '400' },
+                  medium: { fontFamily: 'System', fontWeight: '500' },
+                  bold: { fontFamily: 'System', fontWeight: '600' },
+                  heavy: { fontFamily: 'System', fontWeight: '700' },
+                };
                 export const DefaultTheme = {
                   dark: false,
                   colors: {
@@ -2154,6 +2184,7 @@ export function createProjectResolverPlugin(
                     border: 'rgb(216, 216, 216)',
                     notification: 'rgb(255, 59, 48)',
                   },
+                  fonts: IOS_FONTS,
                 };
                 export const DarkTheme = {
                   dark: true,
@@ -2165,6 +2196,7 @@ export function createProjectResolverPlugin(
                     border: 'rgb(39, 39, 41)',
                     notification: 'rgb(255, 69, 58)',
                   },
+                  fonts: IOS_FONTS,
                 };
                 export function NavigationContainer(props = {}) {
                   return React.createElement(View, { style: { flex: 1 } }, props.children);
@@ -2234,59 +2266,115 @@ export function createProjectResolverPlugin(
             };
 
           case '@react-navigation/bottom-tabs':
+            // Port of @react-navigation/bottom-tabs v7 `BottomTabBar` / `BottomTabItem` /
+            // `TabBarIcon` (UIKit variant, labels below icons on a portrait iPhone). Every size
+            // and colour below comes from that source.
             return {
               contents: `
                 import React, { useState } from 'react';
-                import { View, Text, Pressable } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
-                export function useBottomTabBarHeight() { return 83; }
+                import { View, Text, Pressable, StyleSheet, DEFAULT_SAFE_AREA_INSETS } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                import { DefaultTheme } from '@react-navigation/native';
+                const TABBAR_HEIGHT_UIKIT = 49;
+                const ICON_SIZE_WIDE = 31;
+                const ICON_SIZE_TALL = 28;
+                const ICON_SIZE_ROUND = 25;
+                export function useBottomTabBarHeight() {
+                  return TABBAR_HEIGHT_UIKIT + DEFAULT_SAFE_AREA_INSETS.bottom;
+                }
+                function parseRgb(c) {
+                  const s = String(c).trim();
+                  const m = s.match(/^rgba?\\(([^)]+)\\)$/i);
+                  if (m) return m[1].split(',').slice(0, 3).map((v) => Number.parseFloat(v));
+                  const hex = s.replace('#', '');
+                  const full = hex.length === 3 ? hex.split('').map((h) => h + h).join('') : hex.slice(0, 6);
+                  return [0, 2, 4].map((i) => Number.parseInt(full.slice(i, i + 2), 16));
+                }
+                // \`Color(a).mix(Color(b), 0.5).hex()\` from the \`color\` package (equal alpha).
+                function mixHalfHex(a, b) {
+                  const ca = parseRgb(a);
+                  const cb = parseRgb(b);
+                  return '#' + ca.map((v, i) => Math.round((v + cb[i]) / 2).toString(16).padStart(2, '0')).join('').toUpperCase();
+                }
                 export function createBottomTabNavigator(config = {}) {
                   const screens = config?.screens ?? {};
                   const entries = Object.entries(screens);
                   function BottomTabsComponent(props = {}) {
                     const [activeIdx, setActiveIdx] = useState(0);
                     if (entries.length === 0) return null;
+                    const theme = props?.theme ?? DefaultTheme;
+                    const colors = theme.colors ?? DefaultTheme.colors;
+                    const fonts = theme.fonts ?? DefaultTheme.fonts;
+                    const optionsOf = (spec) => ({
+                      ...(config.screenOptions ?? {}),
+                      ...(typeof spec === 'object' ? (spec.options ?? {}) : {}),
+                    });
                     const [, activeSpec] = entries[activeIdx] ?? entries[0];
                     const ActiveScreen = typeof activeSpec === 'function' ? activeSpec : activeSpec?.screen;
-                    const primaryColor = props?.theme?.colors?.primary ?? '#0a7ea4';
-                    const inactiveColor = '#11181C';
-                    const tabCount = Math.max(1, entries.length);
-                    const pillWidth = Math.min(360, Math.max(189, tabCount * 94.5));
+                    const activeOptions = optionsOf(activeSpec);
+                    const activeTintColor = activeOptions.tabBarActiveTintColor ?? colors.primary;
+                    const inactiveTintColor = activeOptions.tabBarInactiveTintColor ?? mixHalfHex(colors.text, colors.card);
+                    const backgroundElement = typeof activeOptions.tabBarBackground === 'function'
+                      ? activeOptions.tabBarBackground()
+                      : null;
                     const tabItems = entries.map(([name, spec], idx) => {
                       const focused = idx === activeIdx;
-                      const color = focused ? primaryColor : inactiveColor;
-                      const opts = typeof spec === 'object' ? (spec.options ?? {}) : {};
-                      const label = opts.title ?? opts.tabBarLabel ?? name;
-                      const iconEl = typeof opts.tabBarIcon === 'function'
-                        ? opts.tabBarIcon({ focused, color, size: 24 })
+                      const opts = optionsOf(spec);
+                      const color = focused ? activeTintColor : inactiveTintColor;
+                      const label = typeof opts.tabBarLabel === 'string' ? opts.tabBarLabel : (opts.title ?? name);
+                      const icon = typeof opts.tabBarIcon === 'function'
+                        ? React.createElement(
+                            View,
+                            { style: { width: ICON_SIZE_WIDE, height: ICON_SIZE_TALL } },
+                            React.createElement(
+                              View,
+                              {
+                                style: {
+                                  position: 'absolute',
+                                  alignSelf: 'center',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  height: '100%',
+                                  width: '100%',
+                                },
+                              },
+                              opts.tabBarIcon({ focused, color, size: ICON_SIZE_ROUND })
+                            )
+                          )
                         : null;
+                      const labelEl = opts.tabBarShowLabel === false
+                        ? null
+                        : React.createElement(
+                            Text,
+                            { style: [{ textAlign: 'center', fontSize: 10 }, fonts.medium, { color }, opts.tabBarLabelStyle] },
+                            label
+                          );
+                      const Button = typeof opts.tabBarButton === 'function' ? opts.tabBarButton : Pressable;
                       return React.createElement(
-                        Pressable,
-                        {
-                          key: name,
-                          testID: 'tab-' + name.toLowerCase(),
-                          onPress: () => setActiveIdx(idx),
-                          style: {
-                            flex: 1,
-                            height: 54,
-                            borderRadius: 27,
-                            backgroundColor: focused ? '#EAEAEA' : 'transparent',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            paddingBottom: 1.5,
-                            gap: 0.5,
-                          },
-                        },
-                        iconEl,
+                        View,
+                        { key: name, style: [{ flex: 1, borderRadius: 0 }, opts.tabBarItemStyle] },
                         React.createElement(
-                          Text,
-                          { style: { fontSize: 10, fontWeight: '600', color } },
-                          label
+                          Button,
+                          {
+                            testID: opts.tabBarButtonTestID ?? 'tab-' + name.toLowerCase(),
+                            onPress: () => setActiveIdx(idx),
+                            style: {
+                              alignItems: 'center',
+                              borderRadius: 10,
+                              flex: 1,
+                              backgroundColor: 'transparent',
+                              justifyContent: 'flex-start',
+                              flexDirection: 'column',
+                              padding: 5,
+                            },
+                          },
+                          icon,
+                          labelEl
                         )
                       );
                     });
                     return React.createElement(
                       View,
-                      { style: { flex: 1, backgroundColor: '#FFFFFF' } },
+                      { style: { flex: 1, flexDirection: 'column' } },
                       React.createElement(
                         View,
                         { style: { flex: 1 } },
@@ -2295,32 +2383,27 @@ export function createProjectResolverPlugin(
                       React.createElement(
                         View,
                         {
-                          testID: 'bottom-tab-bar-container',
-                          style: {
-                            position: 'absolute',
-                            left: 0,
-                            right: 0,
-                            bottom: 21,
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                          },
+                          testID: 'bottom-tab-bar',
+                          style: [
+                            {
+                              borderTopWidth: StyleSheet.hairlineWidth,
+                              backgroundColor: backgroundElement != null ? 'transparent' : colors.card,
+                              borderColor: colors.border,
+                              height: TABBAR_HEIGHT_UIKIT + DEFAULT_SAFE_AREA_INSETS.bottom,
+                              paddingBottom: DEFAULT_SAFE_AREA_INSETS.bottom,
+                              paddingHorizontal: Math.max(DEFAULT_SAFE_AREA_INSETS.left, DEFAULT_SAFE_AREA_INSETS.right),
+                            },
+                            activeOptions.tabBarStyle,
+                          ],
                         },
                         React.createElement(
                           View,
-                          {
-                            testID: 'bottom-tab-bar',
-                            style: {
-                              width: pillWidth,
-                              height: 62,
-                              borderRadius: 31,
-                              padding: 4,
-                              flexDirection: 'row',
-                              backgroundColor: '#FBFBFB',
-                              borderWidth: 0.5,
-                              borderColor: '#E5E5EA',
-                              alignItems: 'center',
-                            },
-                          },
+                          { style: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 } },
+                          backgroundElement
+                        ),
+                        React.createElement(
+                          View,
+                          { style: { flex: 1, flexDirection: 'row' } },
                           ...tabItems
                         )
                       )

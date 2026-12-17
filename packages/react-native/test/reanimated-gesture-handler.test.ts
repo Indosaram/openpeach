@@ -66,11 +66,11 @@ import {
   State,
   createGestureRunner,
   dispatchGesturePointerEvent,
-  type PinchGestureUpdateEvent,
-  type RotationGestureUpdateEvent,
-  type FlingGestureEvent,
-  type PanGestureUpdateEvent,
-  type TapGestureEvent,
+  type PinchEvent,
+  type RotationEvent,
+  type FlingEvent,
+  type PanEvent,
+  type TapEvent,
   type LongPressEvent,
 } from '../src/bridges/gesture-handler.ts';
 
@@ -286,7 +286,7 @@ describe('Todo 8: Reanimated Frame-Clock Engine & Multi-Touch Gesture Handler', 
       let translateXRef!: SharedValue<number>;
       let rotateDegRef!: SharedValue<number>;
       let scaleRef!: SharedValue<number>;
-      const pinchUpdates: PinchGestureUpdateEvent[] = [];
+      const pinchUpdates: PinchEvent[] = [];
 
       const AnimatedCard = createAnimatedComponent(Animated.View);
 
@@ -484,8 +484,8 @@ describe('Todo 8: Reanimated Frame-Clock Engine & Multi-Touch Gesture Handler', 
     });
 
     test('Gesture.Fling triggers on fast directional swipe and ignores slow drags', () => {
-      const started: FlingGestureEvent[] = [];
-      const ended: Array<{ e: FlingGestureEvent; success: boolean }> = [];
+      const started: FlingEvent[] = [];
+      const ended: Array<{ e: FlingEvent; success: boolean }> = [];
 
       const fling = Gesture.Fling()
         .direction(Directions.RIGHT)
@@ -512,7 +512,7 @@ describe('Todo 8: Reanimated Frame-Clock Engine & Multi-Touch Gesture Handler', 
 
     test('Gesture.Rotation, Gesture.Tap, Gesture.Pan, and Gesture.LongPress fire full lifecycles', () => {
       // Rotation
-      const rotUpdates: RotationGestureUpdateEvent[] = [];
+      const rotUpdates: RotationEvent[] = [];
       const rotRunner = createGestureRunner(
         Gesture.Rotation().onUpdate((e) => rotUpdates.push(e))
       );
@@ -526,7 +526,7 @@ describe('Todo 8: Reanimated Frame-Clock Engine & Multi-Touch Gesture Handler', 
       expect(Math.abs(rotUpdates[rotUpdates.length - 1]!.rotation)).toBeCloseTo(Math.PI / 2, 2);
 
       // Double Tap
-      const taps: TapGestureEvent[] = [];
+      const taps: TapEvent[] = [];
       const doubleTapRunner = createGestureRunner(
         Gesture.Tap()
           .numberOfTaps(2)
@@ -542,7 +542,7 @@ describe('Todo 8: Reanimated Frame-Clock Engine & Multi-Touch Gesture Handler', 
       expect(taps.length).toBe(1);
 
       // Pan
-      const panUpdates: PanGestureUpdateEvent[] = [];
+      const panUpdates: PanEvent[] = [];
       const panRunner = createGestureRunner(
         Gesture.Pan()
           .minDistance(5)
@@ -593,7 +593,7 @@ describe('Todo 8: Reanimated Frame-Clock Engine & Multi-Touch Gesture Handler', 
 
       // Race: Pan wins over LongPress when user drags; LongPress receives onFinalize(_, false)
       let panActivated = false;
-      let longPressFinalizedSuccess: boolean | null = null;
+      const longPressFinalized: { success: boolean | null } = { success: null };
       const raceRunner = createGestureRunner(
         Gesture.Race(
           Gesture.Pan()
@@ -604,14 +604,14 @@ describe('Todo 8: Reanimated Frame-Clock Engine & Multi-Touch Gesture Handler', 
           Gesture.LongPress()
             .minDuration(500)
             .onFinalize((_e, success) => {
-              longPressFinalizedSuccess = success;
+              longPressFinalized.success = success;
             })
         )
       );
       raceRunner.handlePointerEvent({ type: 'pointerdown', pointerId: 1, x: 20, y: 20, timestampMs: 0 });
       raceRunner.handlePointerEvent({ type: 'pointermove', pointerId: 1, x: 60, y: 20, timestampMs: 32 });
       expect(panActivated).toBe(true);
-      expect(longPressFinalizedSuccess).toBe(false);
+      expect(longPressFinalized.success).toBe(false);
     });
   });
 
@@ -736,8 +736,8 @@ export default TestApp;
         // Must NOT emit community stub diagnostics for either library
         const stubDiags = result.diagnostics.filter(
           (d) =>
-            d.specifier === 'react-native-reanimated' ||
-            d.specifier === 'react-native-gesture-handler'
+            d.module === 'react-native-reanimated' ||
+            d.module === 'react-native-gesture-handler'
         );
         expect(stubDiags).toEqual([]);
         // Browser bundle must contain zero Node/Bun-only runtime imports

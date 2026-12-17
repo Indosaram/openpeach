@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
+import { DEVICE_PRESETS } from '../../core/src/device-presets.ts';
 import { computeLayout, findByTestId, hitTest } from '../../core/src/scene.ts';
 import {
   Animated,
@@ -41,7 +42,7 @@ describe('@openpeach/react-native', () => {
 
     expect(Object.isFrozen(styles)).toBe(true);
     expect(Object.isFrozen(styles.card)).toBe(true);
-    expect(StyleSheet.hairlineWidth).toBe(0.5);
+    expect(StyleSheet.hairlineWidth).toBe(1 / DEVICE_PRESETS['iphone-17-pro'].scale);
 
     const merged = StyleSheet.flatten([styles.card, false, [styles.highlighted]]);
     expect(merged).toEqual({
@@ -84,6 +85,7 @@ describe('@openpeach/react-native', () => {
     const laidOut = computeLayout(listNode, { x: 0, y: 0, width: 393, height: 852 });
     const found = findByTestId(laidOut, 'label-p2');
     expect(found).not.toBeNull();
+    if (!found) throw new Error('found not found');
     expect(found.text).toBe('Yellow Peach');
     expect(found.modelRect.height).toBeGreaterThan(0);
   });
@@ -126,8 +128,9 @@ describe('@openpeach/react-native', () => {
     const laidOut = computeLayout(idleNode, { x: 0, y: 0, width: 200, height: 60 });
     const hit = hitTest(laidOut, 50, 20);
     expect(hit).not.toBeNull();
+    if (!hit) throw new Error('hit not found');
     expect(hit.testID).toBe('cta-btn');
-    hit.onPress();
+    hit.onPress?.();
     expect(presses).toBe(1);
 
     const disabledNode = Pressable({ testID: 'disabled-btn', disabled: true, onPress });

@@ -26,6 +26,12 @@ import {
   type NetworkConnectionType,
   type PermissionResponse,
 } from './mock-bus.ts';
+import {
+  resolveDevicePreset,
+  type DeviceFormFactor,
+  type DeviceOS,
+  type DevicePreset,
+} from '../../../core/src/device-presets.ts';
 
 // ============================================================================
 // Shared Preview-ID & Error Helpers (100% Browser-Safe)
@@ -152,7 +158,14 @@ export async function takePictureAsync(
     width: mockFrame?.width ?? 1080,
     height: mockFrame?.height ?? 1920,
     ...(base64Value !== undefined ? { base64: base64Value } : {}),
-    ...(options.exif ? { exif: { Make: 'Apple', Model: 'iPhone 17 Pro (OpenPeach)' } } : {}),
+    ...(options.exif
+      ? {
+          exif: {
+            Make: resolveDevicePreset().manufacturer,
+            Model: `${resolveDevicePreset().modelName} (OpenPeach)`,
+          },
+        }
+      : {}),
   };
 
   mockBridgeBus.recordCall({
@@ -1534,8 +1547,8 @@ const DEFAULT_EXPO_CONFIG: ExpoConfigShape = {
 };
 
 let expoConfigState: ExpoConfigShape = { ...DEFAULT_EXPO_CONFIG };
-let constantsDeviceName = 'iPhone 17 Pro (OpenPeach Simulator)';
-let constantsStatusBarHeight = 59;
+let constantsDeviceName = `${resolveDevicePreset().name} (OpenPeach Simulator)`;
+let constantsStatusBarHeight = resolveDevicePreset().statusBarHeight;
 
 export function configureExpoConstants(overrides: {
   expoConfig?: Partial<ExpoConfigShape>;
@@ -1602,7 +1615,7 @@ export const DeviceType = {
 
 export type DeviceTypeValue = (typeof DeviceType)[keyof typeof DeviceType];
 
-interface ExpoDeviceState {
+export interface ExpoDeviceState {
   isDevice: boolean;
   brand: string;
   manufacturer: string;
@@ -1612,15 +1625,44 @@ interface ExpoDeviceState {
   deviceType: DeviceTypeValue;
 }
 
-const DEFAULT_DEVICE_STATE: ExpoDeviceState = {
-  isDevice: false,
-  brand: 'Apple',
-  manufacturer: 'Apple',
-  modelName: 'iPhone 17 Pro',
-  osName: 'iOS',
-  osVersion: '18.0',
-  deviceType: DeviceType.PHONE,
+/** expo-device `osName` per platform (https://docs.expo.dev/versions/latest/sdk/device/). */
+const EXPO_OS_NAME: Record<DeviceOS, string> = {
+  ios: 'iOS',
+  ipados: 'iPadOS',
+  android: 'Android',
 };
+
+const EXPO_DEVICE_TYPE: Record<DeviceFormFactor, DeviceTypeValue> = {
+  phone: DeviceType.PHONE,
+  tablet: DeviceType.TABLET,
+};
+
+export function expoDeviceStateFromPreset(preset: DevicePreset): ExpoDeviceState {
+  return {
+    // OpenPeach is a simulator, never a physical device.
+    isDevice: false,
+    brand: preset.brand,
+    manufacturer: preset.manufacturer,
+    modelName: preset.modelName,
+    osName: EXPO_OS_NAME[preset.os],
+    osVersion: preset.osVersion,
+    deviceType: EXPO_DEVICE_TYPE[preset.formFactor],
+  };
+}
+
+const DEFAULT_DEVICE_STATE: ExpoDeviceState = expoDeviceStateFromPreset(resolveDevicePreset());
+
+/**
+ * Points expo-device and expo-constants at the device an app is running on. Call it when an RN
+ * app starts for a device and again whenever the simulated device switches.
+ */
+export function applyDeviceToExpoBridges(device: DevicePreset): void {
+  configureExpoDevice(expoDeviceStateFromPreset(device));
+  configureExpoConstants({
+    deviceName: `${device.name} (OpenPeach Simulator)`,
+    statusBarHeight: device.statusBarHeight,
+  });
+}
 
 let expoDeviceState: ExpoDeviceState = { ...DEFAULT_DEVICE_STATE };
 
@@ -1767,7 +1809,7 @@ export function resetExtendedBridges(): void {
   activeNotificationHandler = null;
   previewVirtualFs.clear();
   expoConfigState = { ...DEFAULT_EXPO_CONFIG };
-  constantsDeviceName = 'iPhone 17 Pro (OpenPeach Simulator)';
-  constantsStatusBarHeight = 59;
+  constantsDeviceName = `${resolveDevicePreset().name} (OpenPeach Simulator)`;
+  constantsStatusBarHeight = resolveDevicePreset().statusBarHeight;
   expoDeviceState = { ...DEFAULT_DEVICE_STATE };
 }

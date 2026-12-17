@@ -19,6 +19,7 @@ import type {
   VirtualizationMetadata,
 } from '../../core/src/scene.ts';
 import { computeVirtualWindow } from '../../core/src/scroll-physics.ts';
+import type { GestureDescriptor, GestureRunner } from './bridges/gesture-handler.ts';
 import {
   clampDynamicTypeScale,
   getThemeTokens,
@@ -26,11 +27,21 @@ import {
   type ThemeEnvironment,
 } from '../../core/src/theme-tokens.ts';
 import { Linking } from './bridges/expo-core.ts';
+import {
+  DEFAULT_DEVICE_PRESET_ID,
+  resolveDevicePreset,
+  type SafeAreaInsets,
+} from '../../core/src/device-presets.ts';
 
 /**
  * Returns true when invoked inside an active React Fiber render pass
  * (`react-reconciler`), false when called directly as a legacy SceneNode builder.
  */
+/** Safe-area insets of the default device profile (`iphone-17-pro`), used by `SafeAreaView`. */
+export const DEFAULT_SAFE_AREA_INSETS: SafeAreaInsets = Object.freeze({
+  ...resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).safeArea,
+});
+
 function isInsideReactRender(): boolean {
   const internals = (
     React as unknown as {
@@ -125,9 +136,12 @@ export interface SceneNode {
   onSwipe?: (event: any) => void;
   onChangeText?: (text: string) => void;
   onScroll?: (offset: number) => void;
-  gesture?: unknown;
+  /** Gesture attached via `GestureDetector` (react-native-gesture-handler bridge). */
+  gesture?: GestureDescriptor | GestureRunner;
   style: SceneStyle;
   children: SceneNode[];
+  // Mirrors core `SceneNodeInput` so RN trees can be laid out and hit-tested directly.
+  [key: string]: unknown;
 }
 
 export type SceneChild = SceneNode | string | number | boolean | null | undefined | SceneChild[];
@@ -154,8 +168,8 @@ function resolveAnimatedValue(val: unknown): unknown {
   return val;
 }
 
-function resolveStyle(style?: StyleProp<SceneStyle>): SceneStyle {
-  const flat = StyleSheet.flatten(style);
+function resolveStyle(style?: StyleProp<AnimatedSceneStyle>): SceneStyle {
+  const flat = flattenStyleProp(style);
   const resolved: SceneStyle = {};
   for (const [k, v] of Object.entries(flat)) {
     resolved[k] = resolveAnimatedValue(v);
@@ -169,8 +183,12 @@ function resolveStyle(style?: StyleProp<SceneStyle>): SceneStyle {
 
 export type NamedStyles<T> = { [P in keyof T]: SceneStyle };
 
+const DEFAULT_PIXEL_RATIO = resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).scale;
+
 export const StyleSheet = {
-  hairlineWidth: 0.5,
+  // React Native: `PixelRatio.roundToNearestPixel(0.4)`, or one physical pixel when that rounds to 0.
+  hairlineWidth:
+    Math.round(0.4 * DEFAULT_PIXEL_RATIO) / DEFAULT_PIXEL_RATIO || 1 / DEFAULT_PIXEL_RATIO,
 
   absoluteFillObject: Object.freeze({
     position: 'absolute' as const,
@@ -189,18 +207,32 @@ export const StyleSheet = {
   },
 
   flatten(style?: StyleProp<SceneStyle>): SceneStyle {
-    if (!style) return {};
-    if (!Array.isArray(style)) {
-      return { ...(style as SceneStyle) };
-    }
-    const merged: SceneStyle = {};
-    for (const item of style) {
-      if (!item) continue;
-      Object.assign(merged, StyleSheet.flatten(item));
-    }
-    return merged;
+    return flattenStyleProp(style);
   },
 };
+
+/**
+ * Style accepted by `Animated.*` components: every numeric field may also carry an
+ * `Animated.Value`, which is read when the style is resolved (and by the reconciler).
+ */
+export type AnimatedSceneStyle = {
+  [K in keyof SceneStyle]: number extends NonNullable<SceneStyle[K]>
+    ? SceneStyle[K] | AnimatedValue
+    : SceneStyle[K];
+};
+
+function flattenStyleProp<S extends object>(style: StyleProp<S> | undefined): Partial<S> {
+  if (!style) return {};
+  if (!Array.isArray(style)) {
+    return { ...(style as S) };
+  }
+  const merged: Partial<S> = {};
+  for (const item of style) {
+    if (!item) continue;
+    Object.assign(merged, flattenStyleProp<S>(item));
+  }
+  return merged;
+}
 
 // ============================================================================
 // Core React Native Primitives -> OpenPeach Scene IR
@@ -220,7 +252,19 @@ export interface ViewProps {
   children?: SceneChild;
 }
 
+export interface AnimatedViewProps extends Omit<ViewProps, 'style'> {
+  style?: StyleProp<AnimatedSceneStyle>;
+}
+
 export function View(props: ViewProps = {}, ...children: SceneChild[]): SceneNode {
+  return buildView(props, children);
+}
+
+function AnimatedView(props: AnimatedViewProps = {}, ...children: SceneChild[]): SceneNode {
+  return buildView(props, children);
+}
+
+function buildView(props: AnimatedViewProps, children: SceneChild[]): SceneNode {
   if (isInsideReactRender()) {
     return React.createElement('View', props as Record<string, unknown>) as unknown as SceneNode;
   }
@@ -256,7 +300,8 @@ export interface TextProps {
 
 export function Text(
   propsOrContent: TextProps | string | number = '',
-  ...rest: Array<string | number | TextProps | undefined>
+  // Content-first calls pass TextProps after the text: Text('Hi', { testID }).
+  ...rest: Array<SceneChild | TextProps>
 ): SceneNode {
   if (isInsideReactRender()) {
     if (typeof propsOrContent === 'object' && propsOrContent !== null) {
@@ -520,6 +565,7 @@ export function ScrollView(
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;
   const resolvedStyle = resolveStyle(props.style);
+  const contentChildren = normalizeChildren(allChildren);
   return {
     type: 'ScrollView',
     key: props.key,
@@ -534,9 +580,21 @@ export function ScrollView(
       flexDirection: props.horizontal ? 'row' : 'column',
       ...(props.backgroundColor ? { backgroundColor: props.backgroundColor } : {}),
       ...resolvedStyle,
-      ...resolveStyle(props.contentContainerStyle),
     },
-    children: normalizeChildren(allChildren),
+    // contentContainerStyle styles an inner content container, not the scroll frame
+    children:
+      props.contentContainerStyle == null
+        ? contentChildren
+        : [
+            {
+              type: 'View',
+              style: {
+                flexDirection: props.horizontal ? 'row' : 'column',
+                ...resolveStyle(props.contentContainerStyle),
+              },
+              children: contentChildren,
+            },
+          ],
   };
 }
 
@@ -561,8 +619,10 @@ export function SafeAreaView(
     style: {
       flex: 1,
       flexDirection: 'column',
-      paddingTop: 62,
-      paddingBottom: 34,
+      paddingTop: DEFAULT_SAFE_AREA_INSETS.top,
+      paddingBottom: DEFAULT_SAFE_AREA_INSETS.bottom,
+      ...(DEFAULT_SAFE_AREA_INSETS.left ? { paddingLeft: DEFAULT_SAFE_AREA_INSETS.left } : {}),
+      ...(DEFAULT_SAFE_AREA_INSETS.right ? { paddingRight: DEFAULT_SAFE_AREA_INSETS.right } : {}),
       ...resolveStyle(props.style),
     },
     children: normalizeChildren(allChildren),
@@ -1003,7 +1063,7 @@ function springAnimation(
 export const Animated = {
   Value: AnimatedValue,
   spring: springAnimation,
-  View,
+  View: AnimatedView,
   Text,
 };
 
@@ -1355,8 +1415,8 @@ export function Modal(props: ModalProps = {}, ...children: SceneChild[]): SceneN
   const allChildren =
     props.children !== undefined ? [props.children, ...children] : children;
   const normalized = normalizeChildren(allChildren);
-  const width = props.viewportWidth ?? 402;
-  const height = props.viewportHeight ?? 874;
+  const width = props.viewportWidth ?? resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).width;
+  const height = props.viewportHeight ?? resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).height;
 
   if (props.presentationStyle === 'pageSheet' || props.presentationStyle === 'formSheet') {
     const sheetNode = buildIOSSheetCard({
@@ -1473,7 +1533,10 @@ export const Alert = {
     return activeAlertState;
   },
 
-  buildAlertNode(viewportWidth = 402, viewportHeight = 874): SceneNode | null {
+  buildAlertNode(
+    viewportWidth = resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).width,
+    viewportHeight = resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).height
+  ): SceneNode | null {
     if (!activeAlertState) return null;
     const dialog = buildIOSAlertDialog({
       title: activeAlertState.title,
@@ -1735,6 +1798,96 @@ export function useDynamicTypeScale(): number {
   return scale;
 }
 
+/** React Native `ScaledSize`: logical points, pixel ratio and the text-size multiplier. */
+export interface ScaledSize {
+  width: number;
+  height: number;
+  scale: number;
+  fontScale: number;
+}
+
+export interface WindowMetrics {
+  width: number;
+  height: number;
+  scale: number;
+}
+
+export type DimensionsChangeListener = (dimensions: { window: ScaledSize; screen: ScaledSize }) => void;
+
+const defaultWindowPreset = resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID);
+let activeWindowMetrics: WindowMetrics = {
+  width: defaultWindowPreset.width,
+  height: defaultWindowPreset.height,
+  scale: defaultWindowPreset.scale,
+};
+let windowSnapshot: ScaledSize | null = null;
+const dimensionsListeners = new Set<DimensionsChangeListener>();
+
+function currentWindowSize(): ScaledSize {
+  if (!windowSnapshot || windowSnapshot.fontScale !== activeDynamicTypeScale) {
+    windowSnapshot = { ...activeWindowMetrics, fontScale: activeDynamicTypeScale };
+  }
+  return windowSnapshot;
+}
+
+function emitDimensionsChange(): void {
+  const size = currentWindowSize();
+  for (const listener of dimensionsListeners) {
+    listener({ window: size, screen: size });
+  }
+}
+
+/**
+ * Points `Dimensions` / `useWindowDimensions` at the simulated device. Hosts call this when they
+ * mount an app or switch the device preset.
+ */
+export function setWindowDimensions(metrics: WindowMetrics): ScaledSize {
+  const { width, height, scale } = metrics;
+  if (
+    width !== activeWindowMetrics.width ||
+    height !== activeWindowMetrics.height ||
+    scale !== activeWindowMetrics.scale
+  ) {
+    activeWindowMetrics = { width, height, scale };
+    windowSnapshot = null;
+    emitDimensionsChange();
+  }
+  return currentWindowSize();
+}
+
+// The simulated app owns the whole display, so `window` and `screen` report the same size (as on iOS).
+export const Dimensions = {
+  get(_dim: 'window' | 'screen'): ScaledSize {
+    return currentWindowSize();
+  },
+
+  addEventListener(_type: 'change', listener: DimensionsChangeListener): { remove(): void } {
+    dimensionsListeners.add(listener);
+    return {
+      remove() {
+        dimensionsListeners.delete(listener);
+      },
+    };
+  },
+};
+
+function subscribeWindow(onStoreChange: () => void): () => void {
+  const dims = Dimensions.addEventListener('change', onStoreChange);
+  const appearance = Appearance.addChangeListener(onStoreChange);
+  return () => {
+    dims.remove();
+    appearance.remove();
+  };
+}
+
+/** Reactive hook returning the simulated window size; re-renders on device or Dynamic Type changes. */
+export function useWindowDimensions(): ScaledSize {
+  if (!isInsideReactRender()) {
+    return currentWindowSize();
+  }
+  return React.useSyncExternalStore(subscribeWindow, currentWindowSize, currentWindowSize);
+}
+
 export default {
   Component,
   PureComponent,
@@ -1746,6 +1899,8 @@ export default {
   useEffect,
   useColorScheme,
   useDynamicTypeScale,
+  useWindowDimensions,
+  Dimensions,
   createElement,
   jsx,
   jsxs,
@@ -2061,6 +2216,8 @@ export {
   ExpoDevice,
   DeviceType,
   configureExpoDevice,
+  expoDeviceStateFromPreset,
+  applyDeviceToExpoBridges,
   NetInfo,
   NetInfoStateType,
   useNetInfo,

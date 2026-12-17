@@ -16,16 +16,20 @@ import {
 } from 'react-reconciler/constants';
 import {
   Animated,
+  DEFAULT_SAFE_AREA_INSETS,
+  setWindowDimensions,
   StyleSheet,
   type SceneNode,
   type SceneStyle,
   type StyleProp,
+  type WindowMetrics,
 } from './index.ts';
 import {
   isReanimatedStyleHandle,
   isSharedValue,
   type ReanimatedStyleHandle,
 } from './bridges/reanimated.ts';
+import type { SafeAreaInsets } from '../../core/src/device-presets.ts';
 
 // ============================================================================
 // Types
@@ -50,12 +54,21 @@ export interface OpenPeachContainer {
   unmounted: boolean;
   commitVersion: number;
   errors: OpenPeachErrorRecord[];
+  /** Safe-area insets applied by `SafeAreaView` (the active device profile's `safeArea`). */
+  safeArea: SafeAreaInsets;
   onCommit?: (scene: SceneNode | null, container: OpenPeachContainer) => void;
 }
 
 export interface CreateOpenPeachRootOptions {
   /** Called synchronously after every React commit while the root is mounted. */
   onCommit?: (scene: SceneNode | null, container: OpenPeachContainer) => void;
+  /**
+   * Safe-area insets of the active device profile, applied as `SafeAreaView` padding
+   * (default: the `iphone-17-pro` preset's `safeArea`).
+   */
+  safeArea?: SafeAreaInsets;
+  /** Active device size reported to the app through `Dimensions` / `useWindowDimensions`. */
+  window?: WindowMetrics;
   /** Enable React StrictMode on the Fiber root (default: false). */
   strictMode?: boolean;
   /** Identifier prefix for React `useId()` (default: 'op'). */
@@ -99,8 +112,54 @@ const TEXT_HOST_CONTEXT: OpenPeachHostContext = Object.freeze({ inText: true });
 
 const parentMap = new WeakMap<SceneNode, SceneNode>();
 const explicitA11yLabelMap = new WeakMap<SceneNode, boolean>();
-const hiddenOpacityMap = new WeakMap<SceneNode, number | undefined>();
+/** Visible (pre-hide) style of instances hidden by Suspense; presence marks the node hidden. */
+const hiddenStyleMap = new WeakMap<SceneNode, SceneStyle>();
+/** Children array that currently holds each node (O(1) membership checks). */
+const childListMap = new WeakMap<SceneNode, SceneNode[]>();
+/** Inner content container of ScrollViews that have a `contentContainerStyle`. */
+const scrollContentMap = new WeakMap<SceneNode, SceneNode>();
+/** Safe-area insets of the root a `SafeAreaView` instance was created in. */
+const instanceSafeAreaMap = new WeakMap<SceneNode, SafeAreaInsets>();
 const reanimatedStyleUnsubs = new WeakMap<SceneNode, Array<() => void>>();
+
+/**
+ * Style overlay emulating RN `display: 'none'` for Suspense-hidden instances: the
+ * node leaves the flow (absolute, zero-size), and opacity 0 makes `hitTest` skip
+ * its whole subtree.
+ */
+const HIDDEN_INSTANCE_STYLE: SceneStyle = Object.freeze({
+  position: 'absolute',
+  top: 0,
+  left: 0,
+  width: 0,
+  height: 0,
+  overflow: 'hidden',
+  opacity: 0,
+});
+
+/** Assigns a node's visible style, keeping the hidden overlay while Suspense hides it. */
+function commitNodeStyle(node: SceneNode, style: SceneStyle): void {
+  if (hiddenStyleMap.has(node)) {
+    hiddenStyleMap.set(node, style);
+    node.style = { ...style, ...HIDDEN_INSTANCE_STYLE };
+  } else {
+    node.style = style;
+  }
+}
+
+function hideNode(node: SceneNode): void {
+  if (!hiddenStyleMap.has(node)) {
+    hiddenStyleMap.set(node, node.style);
+  }
+  node.style = { ...hiddenStyleMap.get(node), ...HIDDEN_INSTANCE_STYLE };
+}
+
+function unhideNode(node: SceneNode): void {
+  const visible = hiddenStyleMap.get(node);
+  if (visible === undefined) return;
+  hiddenStyleMap.delete(node);
+  node.style = visible;
+}
 
 function clearReanimatedSubscriptions(node: SceneNode): void {
   const unsubs = reanimatedStyleUnsubs.get(node);
@@ -136,32 +195,99 @@ function unwrapAnimatedScalar(v: unknown): unknown {
   return v;
 }
 
+/**
+ * Composes an RN `transform` array in list order (each entry post-multiplied, about
+ * the view center, exactly like RN's matrix composition) and decomposes the result
+ * into the Scene IR transform `p' = anchor + R(rotate) * S(scaleX, scaleY) * (p - anchor) + t`.
+ *
+ * So `[{ scale: 2 }, { translateX: 10 }]` yields `translateX: 20`, and a translate
+ * after a rotate moves along the rotated axes. Limits: only translateX/Y, scale,
+ * scaleX/Y and rotate/rotateZ are supported (skew, perspective, matrix and 3D
+ * rotations are ignored), and any shear produced by a non-uniform scale applied
+ * before a rotation is dropped because the Scene IR has no skew component.
+ */
 function applyTransformArrayToStyle(transform: unknown, out: SceneStyle): void {
   if (!Array.isArray(transform)) return;
+  // Affine matrix [[a, c, tx], [b, d, ty]] accumulated as M = M1 * M2 * ... * Mn
+  let a = 1;
+  let b = 0;
+  let c = 0;
+  let d = 1;
+  let tx = 0;
+  let ty = 0;
+  let hasTranslate = false;
+  let hasRotate = false;
+  let hasAxisScale = false;
+  let hasScale = false;
+  const translate = (dx: number, dy: number) => {
+    tx += a * dx + c * dy;
+    ty += b * dx + d * dy;
+    hasTranslate = true;
+  };
+  const scaleBy = (sx: number, sy: number) => {
+    a *= sx;
+    b *= sx;
+    c *= sy;
+    d *= sy;
+  };
   for (const entry of transform) {
     if (!entry || typeof entry !== 'object') continue;
     for (const [key, rawVal] of Object.entries(entry as Record<string, unknown>)) {
       const val = unwrapAnimatedScalar(rawVal);
       if (key === 'translateX' && typeof val === 'number' && Number.isFinite(val)) {
-        out.translateX = (typeof out.translateX === 'number' ? out.translateX : 0) + val;
+        translate(val, 0);
       } else if (key === 'translateY' && typeof val === 'number' && Number.isFinite(val)) {
-        out.translateY = (typeof out.translateY === 'number' ? out.translateY : 0) + val;
+        translate(0, val);
       } else if (key === 'scale' && typeof val === 'number' && Number.isFinite(val)) {
-        out.scale = (typeof out.scale === 'number' ? out.scale : 1) * val;
+        scaleBy(val, val);
+        hasScale = true;
       } else if (key === 'scaleX' && typeof val === 'number' && Number.isFinite(val)) {
-        out.scaleX = (typeof out.scaleX === 'number' ? out.scaleX : 1) * val;
+        scaleBy(val, 1);
+        hasAxisScale = true;
       } else if (key === 'scaleY' && typeof val === 'number' && Number.isFinite(val)) {
-        out.scaleY = (typeof out.scaleY === 'number' ? out.scaleY : 1) * val;
+        scaleBy(1, val);
+        hasAxisScale = true;
       } else if (
         (key === 'rotate' || key === 'rotateZ') &&
         (typeof val === 'number' || typeof val === 'string')
       ) {
         const rad = parseAngleToRadians(val);
         if (rad !== undefined) {
-          out.rotate = (typeof out.rotate === 'number' ? out.rotate : 0) + rad;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          const na = a * cos + c * sin;
+          const nb = b * cos + d * sin;
+          c = c * cos - a * sin;
+          d = d * cos - b * sin;
+          a = na;
+          b = nb;
+          hasRotate = true;
         }
       }
     }
+  }
+
+  let rotate = 0;
+  let sx = a;
+  let sy = d;
+  if (hasRotate) {
+    rotate = Math.atan2(b, a);
+    sx = Math.hypot(a, b);
+    sy = sx === 0 ? Math.hypot(c, d) : (a * d - b * c) / sx;
+  }
+
+  if (hasTranslate) {
+    out.translateX = (typeof out.translateX === 'number' ? out.translateX : 0) + tx;
+    out.translateY = (typeof out.translateY === 'number' ? out.translateY : 0) + ty;
+  }
+  if (hasRotate) {
+    out.rotate = (typeof out.rotate === 'number' ? out.rotate : 0) + rotate;
+  }
+  if (hasAxisScale || (hasScale && Math.abs(sx - sy) > 1e-9)) {
+    out.scaleX = (typeof out.scaleX === 'number' ? out.scaleX : 1) * sx;
+    out.scaleY = (typeof out.scaleY === 'number' ? out.scaleY : 1) * sy;
+  } else if (hasScale) {
+    out.scale = (typeof out.scale === 'number' ? out.scale : 1) * sx;
   }
 }
 
@@ -258,12 +384,19 @@ function syncTextAncestors(node: SceneNode | undefined): void {
   }
 }
 
+/** Index of `child` in `list`, scanning from the end (appends/removals cluster there). */
+function indexInList(list: SceneNode[], child: SceneNode): number {
+  if (childListMap.get(child) !== list) return -1;
+  return list.lastIndexOf(child);
+}
+
 function appendChildToList(list: SceneNode[], child: SceneNode): void {
-  const existingIdx = list.indexOf(child);
+  const existingIdx = indexInList(list, child);
   if (existingIdx !== -1) {
     list.splice(existingIdx, 1);
   }
   list.push(child);
+  childListMap.set(child, list);
 }
 
 function insertChildBeforeInList(
@@ -271,23 +404,61 @@ function insertChildBeforeInList(
   child: SceneNode,
   beforeChild: SceneNode
 ): void {
-  const existingIdx = list.indexOf(child);
+  const existingIdx = indexInList(list, child);
   if (existingIdx !== -1) {
     list.splice(existingIdx, 1);
   }
-  const beforeIdx = list.indexOf(beforeChild);
+  const beforeIdx = indexInList(list, beforeChild);
   if (beforeIdx !== -1) {
     list.splice(beforeIdx, 0, child);
   } else {
     list.push(child);
   }
+  childListMap.set(child, list);
 }
 
 function removeChildFromList(list: SceneNode[], child: SceneNode): void {
-  const idx = list.indexOf(child);
+  const idx = indexInList(list, child);
   if (idx !== -1) {
     list.splice(idx, 1);
+    childListMap.delete(child);
   }
+}
+
+/** Children array React mutates for `parent` (a ScrollView's inner content container, if any). */
+function hostChildList(parent: SceneNode): SceneNode[] {
+  return (scrollContentMap.get(parent) ?? parent).children;
+}
+
+/**
+ * Applies RN `contentContainerStyle` to an inner content container (like RCTScrollContentView)
+ * instead of the ScrollView's own frame, moving the hosted children between the two.
+ */
+function syncScrollContentContainer(node: SceneNode, props: OpenPeachHostProps): void {
+  const existing = scrollContentMap.get(node);
+  if (node.type !== 'ScrollView' || props.contentContainerStyle == null) {
+    if (existing) {
+      node.children = existing.children;
+      scrollContentMap.delete(node);
+      for (const child of node.children) parentMap.set(child, node);
+    }
+    return;
+  }
+  const contentStyle: SceneStyle = {
+    flexDirection: props.horizontal ? 'row' : 'column',
+    ...resolveStyleProp(props.contentContainerStyle),
+  };
+  if (existing) {
+    existing.style = contentStyle;
+    return;
+  }
+  const content: SceneNode = {
+    type: 'View',
+    style: contentStyle,
+    children: node.children,
+  };
+  node.children = [content];
+  scrollContentMap.set(node, content);
 }
 
 function extractFiberKey(internalHandle: any): string | undefined {
@@ -389,11 +560,14 @@ function applyPropsToSceneNode(
   const resolvedStyle = resolveStyleProp(rawStyleProp);
 
   if (rawType === 'SafeAreaView') {
+    const insets = instanceSafeAreaMap.get(node) ?? DEFAULT_SAFE_AREA_INSETS;
     node.style = {
       flex: 1,
       flexDirection: 'column',
-      paddingTop: 62,
-      paddingBottom: 34,
+      paddingTop: insets.top,
+      paddingBottom: insets.bottom,
+      ...(insets.left ? { paddingLeft: insets.left } : {}),
+      ...(insets.right ? { paddingRight: insets.right } : {}),
       ...resolvedStyle,
     };
   } else if (sceneType === 'View') {
@@ -402,12 +576,12 @@ function applyPropsToSceneNode(
       ...resolvedStyle,
     };
   } else if (sceneType === 'Text') {
-    // Use natural iOS CoreText line metrics for RN Text (avoids artificial leading inflation)
-    const { lineHeight: _rnLineHeight, ...textStyle } = resolvedStyle;
+    // No default lineHeight: natural CoreText line metrics apply unless the style sets one,
+    // in which case RN iOS lays each line out at exactly `lineHeight`.
     node.style = {
       fontSize: 14,
       color: '#000000',
-      ...textStyle,
+      ...resolvedStyle,
     };
   } else if (sceneType === 'ScrollView') {
     node.style = {
@@ -416,7 +590,6 @@ function applyPropsToSceneNode(
       flexDirection: props.horizontal ? 'row' : 'column',
       ...(props.backgroundColor ? { backgroundColor: props.backgroundColor } : {}),
       ...resolvedStyle,
-      ...resolveStyleProp(props.contentContainerStyle),
     };
   } else if (rawType === 'TouchableOpacity') {
     const activeOpacity = props.activeOpacity ?? 0.2;
@@ -468,12 +641,14 @@ function applyPropsToSceneNode(
   } else {
     node.style = resolvedStyle;
   }
+  commitNodeStyle(node, node.style);
+  syncScrollContentContainer(node, props);
 
   if (reanimatedHandles.length > 0) {
     const syncAnimatedStyle = () => {
       const nextResolved = resolveStyleProp(rawStyleProp);
-      node.style = {
-        ...node.style,
+      commitNodeStyle(node, {
+        ...(hiddenStyleMap.get(node) ?? node.style),
         translateX: nextResolved.translateX,
         translateY: nextResolved.translateY,
         scale: nextResolved.scale,
@@ -481,7 +656,7 @@ function applyPropsToSceneNode(
         scaleY: nextResolved.scaleY,
         rotate: nextResolved.rotate,
         ...nextResolved,
-      };
+      });
     };
     const unsubs = reanimatedHandles.map((h) => h.subscribe(syncAnimatedStyle));
     reanimatedStyleUnsubs.set(node, unsubs);
@@ -693,12 +868,15 @@ const hostConfig: ReactReconciler.HostConfig<
   preparePortalMount() {},
 
   // Instance creation
-  createInstance(type, props, _rootContainer, _hostContext, internalHandle) {
+  createInstance(type, props, rootContainer, _hostContext, internalHandle) {
     const node: SceneNode = {
       type: normalizeSceneType(type),
       style: {},
       children: [],
     };
+    if (type === 'SafeAreaView') {
+      instanceSafeAreaMap.set(node, rootContainer.safeArea);
+    }
     applyPropsToSceneNode(node, type, props, extractFiberKey(internalHandle));
     return node;
   },
@@ -724,7 +902,7 @@ const hostConfig: ReactReconciler.HostConfig<
   },
 
   appendInitialChild(parentInstance, child) {
-    appendChildToList(parentInstance.children, child);
+    appendChildToList(hostChildList(parentInstance), child);
     parentMap.set(child, parentInstance);
     if (parentInstance.type === 'Text') {
       syncTextAncestors(parentInstance);
@@ -737,7 +915,7 @@ const hostConfig: ReactReconciler.HostConfig<
 
   // Mutation methods
   appendChild(parentInstance, child) {
-    appendChildToList(parentInstance.children, child);
+    appendChildToList(hostChildList(parentInstance), child);
     parentMap.set(child, parentInstance);
     if (parentInstance.type === 'Text') {
       syncTextAncestors(parentInstance);
@@ -751,7 +929,7 @@ const hostConfig: ReactReconciler.HostConfig<
   },
 
   insertBefore(parentInstance, child, beforeChild) {
-    insertChildBeforeInList(parentInstance.children, child, beforeChild);
+    insertChildBeforeInList(hostChildList(parentInstance), child, beforeChild);
     parentMap.set(child, parentInstance);
     if (parentInstance.type === 'Text') {
       syncTextAncestors(parentInstance);
@@ -765,7 +943,7 @@ const hostConfig: ReactReconciler.HostConfig<
   },
 
   removeChild(parentInstance, child) {
-    removeChildFromList(parentInstance.children, child);
+    removeChildFromList(hostChildList(parentInstance), child);
     parentMap.delete(child);
     if (parentInstance.type === 'Text') {
       syncTextAncestors(parentInstance);
@@ -803,50 +981,27 @@ const hostConfig: ReactReconciler.HostConfig<
 
   commitMount() {},
 
+  // Suspense hides instances like RN `display: 'none'`: no layout space, no hit-testing.
   hideInstance(instance) {
-    if (!hiddenOpacityMap.has(instance)) {
-      hiddenOpacityMap.set(instance, instance.style.opacity);
-    }
-    instance.style = { ...instance.style, opacity: 0 };
+    hideNode(instance);
   },
 
   hideTextInstance(textInstance) {
-    if (!hiddenOpacityMap.has(textInstance)) {
-      hiddenOpacityMap.set(textInstance, textInstance.style.opacity);
-    }
     textInstance.text = '';
-    textInstance.style = { ...textInstance.style, opacity: 0 };
+    hideNode(textInstance);
     syncTextAncestors(parentMap.get(textInstance));
   },
 
-  unhideInstance(instance, props) {
-    const prevOpacity = hiddenOpacityMap.get(instance);
-    hiddenOpacityMap.delete(instance);
-    const nextStyle = { ...instance.style };
-    if (props?.style && typeof props.style === 'object' && 'opacity' in props.style) {
-      nextStyle.opacity = props.style.opacity;
-    } else if (prevOpacity !== undefined) {
-      nextStyle.opacity = prevOpacity;
-    } else {
-      delete nextStyle.opacity;
-    }
-    instance.style = nextStyle;
+  unhideInstance(instance) {
+    unhideNode(instance);
   },
 
   unhideTextInstance(textInstance, text) {
-    const prevOpacity = hiddenOpacityMap.get(textInstance);
-    hiddenOpacityMap.delete(textInstance);
+    unhideNode(textInstance);
     textInstance.text = text;
     if (!explicitA11yLabelMap.get(textInstance)) {
       textInstance.accessibilityLabel = text;
     }
-    const nextStyle = { ...textInstance.style };
-    if (prevOpacity !== undefined) {
-      nextStyle.opacity = prevOpacity;
-    } else {
-      delete nextStyle.opacity;
-    }
-    textInstance.style = nextStyle;
     syncTextAncestors(parentMap.get(textInstance));
   },
 
@@ -854,6 +1009,7 @@ const hostConfig: ReactReconciler.HostConfig<
     if (container.unmounted) return;
     for (const child of container.children) {
       parentMap.delete(child);
+      childListMap.delete(child);
     }
     container.children.length = 0;
   },
@@ -871,7 +1027,10 @@ const hostConfig: ReactReconciler.HostConfig<
   detachDeletedInstance(node) {
     clearReanimatedSubscriptions(node);
     parentMap.delete(node);
-    hiddenOpacityMap.delete(node);
+    childListMap.delete(node);
+    hiddenStyleMap.delete(node);
+    scrollContentMap.delete(node);
+    instanceSafeAreaMap.delete(node);
     explicitA11yLabelMap.delete(node);
   },
 };
@@ -959,11 +1118,13 @@ function validateRootElement(element: unknown): void {
 export function createOpenPeachRoot(
   options: CreateOpenPeachRootOptions = {}
 ): OpenPeachRoot {
+  if (options.window) setWindowDimensions(options.window);
   const container: OpenPeachContainer = {
     children: [],
     unmounted: false,
     commitVersion: 0,
     errors: [],
+    safeArea: options.safeArea ?? DEFAULT_SAFE_AREA_INSETS,
     onCommit: options.onCommit,
   };
 
