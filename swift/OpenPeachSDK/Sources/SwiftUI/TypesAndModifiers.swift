@@ -9,10 +9,26 @@ public protocol ShapeStyle {}
 
 public struct Color: View, ShapeStyle, Equatable, Hashable, Sendable {
     public typealias Body = Never
+
+    public enum RGBColorSpace: Equatable, Hashable, Sendable {
+        case sRGB
+        case sRGBLinear
+        case displayP3
+    }
+
     public let uiColor: UIColor
 
     public init(_ uiColor: UIColor) {
         self.uiColor = uiColor
+    }
+
+    public init(_ name: String, bundle: Bundle? = nil) {
+        _ = (name, bundle)
+        self.uiColor = .label
+    }
+
+    public init(cgColor: CGColor) {
+        self.uiColor = UIColor(cgColor: cgColor)
     }
 
     public init(red: Double, green: Double, blue: Double, opacity: Double = 1.0) {
@@ -24,8 +40,18 @@ public struct Color: View, ShapeStyle, Equatable, Hashable, Sendable {
         )
     }
 
+    public init(_ colorSpace: RGBColorSpace, red: Double, green: Double, blue: Double, opacity: Double = 1.0) {
+        _ = colorSpace
+        self.init(red: red, green: green, blue: blue, opacity: opacity)
+    }
+
     public init(white: Double, opacity: Double = 1.0) {
         self.uiColor = UIColor(white: CGFloat(white), alpha: CGFloat(opacity))
+    }
+
+    public init(_ colorSpace: RGBColorSpace, white: Double, opacity: Double = 1.0) {
+        _ = colorSpace
+        self.init(white: white, opacity: opacity)
     }
 
     public init(hue: Double, saturation: Double, brightness: Double, opacity: Double = 1.0) {
@@ -72,7 +98,9 @@ public struct Color: View, ShapeStyle, Equatable, Hashable, Sendable {
     public static let accentColor = Color(.systemBlue)
 }
 
-public struct HierarchicalShapeStyle: ShapeStyle, Sendable {
+public typealias HierarchicalShapeStyle = _OpenPeachHierarchicalShapeStyle
+
+public struct _OpenPeachHierarchicalShapeStyle: ShapeStyle, Sendable {
     public let level: Int
     public static let primary = HierarchicalShapeStyle(level: 0)
     public static let secondary = HierarchicalShapeStyle(level: 1)
@@ -112,6 +140,36 @@ internal func _resolveShapeStyleColor(_ style: any ShapeStyle, fallback: UIColor
         case 2: return .tertiaryLabel
         default: return .quaternaryLabel
         }
+    }
+    if let material = style as? Material {
+        return material.resolvedUIColor
+    }
+    if let gradient = style as? Gradient {
+        return gradient.primaryColor.uiColor
+    }
+    if let linear = style as? LinearGradient {
+        return linear.gradient.primaryColor.uiColor
+    }
+    if let radial = style as? RadialGradient {
+        return radial.gradient.primaryColor.uiColor
+    }
+    if let angular = style as? AngularGradient {
+        return angular.gradient.primaryColor.uiColor
+    }
+    if let elliptical = style as? EllipticalGradient {
+        return elliptical.gradient.primaryColor.uiColor
+    }
+    if let erased = style as? AnyShapeStyle {
+        return _resolveShapeStyleColor(erased.base, fallback: fallback)
+    }
+    if style is BackgroundStyle {
+        return .systemBackground
+    }
+    if style is ForegroundStyle {
+        return .label
+    }
+    if style is TintShapeStyle {
+        return .systemBlue
     }
     return fallback
 }
@@ -323,20 +381,39 @@ public enum ContentMode: Equatable, Hashable, Sendable {
     case fill
 }
 
-public struct Angle: Equatable, Hashable, Sendable {
+public struct _OpenPeachAngle: Equatable, Hashable, Comparable, AdditiveArithmetic, Sendable {
     public var radians: Double
     public var degrees: Double {
         get { radians * 180.0 / .pi }
         set { radians = newValue * .pi / 180.0 }
     }
 
+    public init() { self.radians = 0 }
     public init(radians: Double) { self.radians = radians }
     public init(degrees: Double) { self.radians = degrees * .pi / 180.0 }
 
-    public static func degrees(_ degrees: Double) -> Angle { Angle(degrees: degrees) }
-    public static func radians(_ radians: Double) -> Angle { Angle(radians: radians) }
-    public static let zero = Angle(radians: 0)
+    public static func degrees(_ degrees: Double) -> _OpenPeachAngle { _OpenPeachAngle(degrees: degrees) }
+    public static func radians(_ radians: Double) -> _OpenPeachAngle { _OpenPeachAngle(radians: radians) }
+    public static let zero = _OpenPeachAngle(radians: 0)
+
+    public static func < (lhs: _OpenPeachAngle, rhs: _OpenPeachAngle) -> Bool {
+        lhs.radians < rhs.radians
+    }
+
+    public static prefix func - (angle: _OpenPeachAngle) -> _OpenPeachAngle {
+        _OpenPeachAngle(radians: -angle.radians)
+    }
+
+    public static func + (lhs: _OpenPeachAngle, rhs: _OpenPeachAngle) -> _OpenPeachAngle {
+        _OpenPeachAngle(radians: lhs.radians + rhs.radians)
+    }
+
+    public static func - (lhs: _OpenPeachAngle, rhs: _OpenPeachAngle) -> _OpenPeachAngle {
+        _OpenPeachAngle(radians: lhs.radians - rhs.radians)
+    }
 }
+
+public typealias Angle = _OpenPeachAngle
 
 public struct UnitPoint: Equatable, Hashable, Sendable {
     public var x: CGFloat
@@ -831,6 +908,57 @@ public extension View {
     }
 
     func ignoresSafeArea() -> Self { self }
+    func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> Self {
+        _ = (regions, edges)
+        return self
+    }
+    func aspectRatio(_ aspectRatio: CGFloat? = nil, contentMode: ContentMode) -> Self {
+        _ = (aspectRatio, contentMode)
+        return self
+    }
+    func aspectRatio(_ aspectRatio: CGSize, contentMode: ContentMode) -> Self {
+        _ = (aspectRatio, contentMode)
+        return self
+    }
+    func scaledToFit() -> Self { self }
+    func scaledToFill() -> Self { self }
+    func background<S: ShapeStyle>(
+        _ style: S,
+        ignoresSafeAreaEdges edges: Edge.Set = .all
+    ) -> _BackgroundModifierView<Self, Color> {
+        _ = edges
+        return _BackgroundModifierView(
+            content: self,
+            background: Color(_resolveShapeStyleColor(style, fallback: .clear)),
+            alignment: .center
+        )
+    }
+    func background<S: ShapeStyle, T: Shape>(
+        _ style: S,
+        in shape: T,
+        fillStyle: FillStyle = FillStyle()
+    ) -> _BackgroundModifierView<Self, _StyledShapeView<T>> {
+        _BackgroundModifierView(
+            content: self,
+            background: shape.fill(style, style: fillStyle),
+            alignment: .center
+        )
+    }
+    func foregroundStyle<S1: ShapeStyle, S2: ShapeStyle>(
+        _ primary: S1,
+        _ secondary: S2
+    ) -> _ContextModifierView<Self> {
+        _ = secondary
+        return foregroundStyle(primary)
+    }
+    func foregroundStyle<S1: ShapeStyle, S2: ShapeStyle, S3: ShapeStyle>(
+        _ primary: S1,
+        _ secondary: S2,
+        _ tertiary: S3
+    ) -> _ContextModifierView<Self> {
+        _ = (secondary, tertiary)
+        return foregroundStyle(primary)
+    }
     func onAppear(perform action: (() -> Void)? = nil) -> Self {
         action?()
         return self
@@ -839,4 +967,44 @@ public extension View {
         _ = action
         return self
     }
+    func controlSize(_ controlSize: ControlSize) -> Self {
+        _ = controlSize
+        return self
+    }
+    func compositingGroup() -> Self { self }
+    func drawingGroup(opaque: Bool = false, colorMode: ColorRenderingMode = .nonLinear) -> Self {
+        _ = (opaque, colorMode)
+        return self
+    }
+    func task(
+        priority: TaskPriority = .userInitiated,
+        _ action: @escaping @Sendable () async -> Void
+    ) -> Self {
+        _ = (priority, action)
+        return self
+    }
+    func task<T: Equatable>(
+        id value: T,
+        priority: TaskPriority = .userInitiated,
+        _ action: @escaping @Sendable () async -> Void
+    ) -> Self {
+        _ = (value, priority, action)
+        return self
+    }
+}
+
+public enum ControlSize: CaseIterable, Equatable, Hashable, Sendable {
+    case mini
+    case small
+    case regular
+    case large
+    case extraLarge
+}
+
+public struct SafeAreaRegions: OptionSet, Equatable, Hashable, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+    public static let container = SafeAreaRegions(rawValue: 1 << 0)
+    public static let keyboard = SafeAreaRegions(rawValue: 1 << 1)
+    public static let all: SafeAreaRegions = [.container, .keyboard]
 }

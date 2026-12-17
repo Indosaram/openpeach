@@ -1,5 +1,5 @@
 @_exported import CoreGraphics
-@_exported import Foundation
+@_exported import OpenPeachFoundation
 @_exported import QuartzCore
 @_exported import UIKit
 
@@ -21,7 +21,9 @@ extension Never: View {
 
 // MARK: - EmptyView
 
-public struct EmptyView: View {
+public typealias EmptyView = _OpenPeachEmptyView
+
+public struct _OpenPeachEmptyView: View {
     public typealias Body = Never
     public init() {}
     public var body: Never { fatalError("EmptyView is a primitive view") }

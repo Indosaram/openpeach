@@ -63,12 +63,62 @@ public struct Image: View {
         case uiImage(UIImage)
     }
 
+    public enum Interpolation: Equatable, Hashable, Sendable {
+        case none
+        case low
+        case medium
+        case high
+    }
+
+    public enum ResizingMode: Equatable, Hashable, Sendable {
+        case tile
+        case stretch
+    }
+
+    public enum Orientation: UInt8, CaseIterable, Equatable, Hashable, Sendable {
+        case up
+        case upMirrored
+        case down
+        case downMirrored
+        case left
+        case leftMirrored
+        case right
+        case rightMirrored
+    }
+
     public let source: Source
     internal var isResizable: Bool = false
     internal var renderingMode: UIImage.RenderingMode?
+    internal var interpolationQuality: Interpolation = .low
+    internal var isAntialiased: Bool = true
 
     public init(_ name: String) {
         self.source = .named(name)
+    }
+
+    public init(_ name: String, bundle: Bundle?) {
+        _ = bundle
+        self.source = .named(name)
+    }
+
+    public init(_ name: String, bundle: Bundle? = nil, label: Text) {
+        _ = (bundle, label)
+        self.source = .named(name)
+    }
+
+    public init(decorative name: String, bundle: Bundle? = nil) {
+        _ = bundle
+        self.source = .named(name)
+    }
+
+    public init(_ cgImage: CGImage, scale: CGFloat, orientation: Image.Orientation = .up, label: Text) {
+        _ = (cgImage, scale, orientation, label)
+        self.source = .named("")
+    }
+
+    public init(decorative cgImage: CGImage, scale: CGFloat, orientation: Image.Orientation = .up) {
+        _ = (cgImage, scale, orientation)
+        self.source = .named("")
     }
 
     public init(systemName: String) {
@@ -87,9 +137,28 @@ public struct Image: View {
         return copy
     }
 
+    public func resizable(capInsets: EdgeInsets, resizingMode: ResizingMode = .stretch) -> Image {
+        _ = (capInsets, resizingMode)
+        var copy = self
+        copy.isResizable = true
+        return copy
+    }
+
     public func renderingMode(_ mode: UIImage.RenderingMode?) -> Image {
         var copy = self
         copy.renderingMode = mode
+        return copy
+    }
+
+    public func interpolation(_ interpolation: Interpolation) -> Image {
+        var copy = self
+        copy.interpolationQuality = interpolation
+        return copy
+    }
+
+    public func antialiased(_ isAntialiased: Bool) -> Image {
+        var copy = self
+        copy.isAntialiased = isAntialiased
         return copy
     }
 }

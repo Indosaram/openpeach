@@ -1,0 +1,369 @@
+import CoreGraphics
+import Foundation
+import UIKit
+
+// MARK: - Gradient
+
+public struct _OpenPeachGradient: ShapeStyle, Equatable, Hashable, Sendable {
+    public struct Stop: Equatable, Hashable, Sendable {
+        public var color: Color
+        public var location: CGFloat
+
+        public init(color: Color, location: CGFloat) {
+            self.color = color
+            self.location = location
+        }
+    }
+
+    public var stops: [Stop]
+
+    public init(stops: [Stop]) {
+        self.stops = stops
+    }
+
+    public init(colors: [Color]) {
+        guard !colors.isEmpty else {
+            self.stops = []
+            return
+        }
+        if colors.count == 1 {
+            self.stops = [Stop(color: colors[0], location: 0)]
+            return
+        }
+        let denom = CGFloat(colors.count - 1)
+        self.stops = colors.enumerated().map { idx, color in
+            Stop(color: color, location: CGFloat(idx) / denom)
+        }
+    }
+
+    internal var primaryColor: Color {
+        stops.first?.color ?? .clear
+    }
+}
+
+public typealias Gradient = _OpenPeachGradient
+
+// MARK: - LinearGradient
+
+public struct _OpenPeachLinearGradient: View, ShapeStyle, Equatable, Hashable, Sendable {
+    public let gradient: Gradient
+    public let startPoint: UnitPoint
+    public let endPoint: UnitPoint
+
+    public init(gradient: Gradient, startPoint: UnitPoint, endPoint: UnitPoint) {
+        self.gradient = gradient
+        self.startPoint = startPoint
+        self.endPoint = endPoint
+    }
+
+    public init(colors: [Color], startPoint: UnitPoint, endPoint: UnitPoint) {
+        self.init(gradient: Gradient(colors: colors), startPoint: startPoint, endPoint: endPoint)
+    }
+
+    public init(stops: [Gradient.Stop], startPoint: UnitPoint, endPoint: UnitPoint) {
+        self.init(gradient: Gradient(stops: stops), startPoint: startPoint, endPoint: endPoint)
+    }
+
+    public var body: some View {
+        gradient.primaryColor
+    }
+}
+
+public typealias LinearGradient = _OpenPeachLinearGradient
+
+// MARK: - RadialGradient
+
+public struct _OpenPeachRadialGradient: View, ShapeStyle, Equatable, Hashable, Sendable {
+    public let gradient: Gradient
+    public let center: UnitPoint
+    public let startRadius: CGFloat
+    public let endRadius: CGFloat
+
+    public init(gradient: Gradient, center: UnitPoint, startRadius: CGFloat, endRadius: CGFloat) {
+        self.gradient = gradient
+        self.center = center
+        self.startRadius = startRadius
+        self.endRadius = endRadius
+    }
+
+    public init(colors: [Color], center: UnitPoint, startRadius: CGFloat, endRadius: CGFloat) {
+        self.init(gradient: Gradient(colors: colors), center: center, startRadius: startRadius, endRadius: endRadius)
+    }
+
+    public init(stops: [Gradient.Stop], center: UnitPoint, startRadius: CGFloat, endRadius: CGFloat) {
+        self.init(gradient: Gradient(stops: stops), center: center, startRadius: startRadius, endRadius: endRadius)
+    }
+
+    public var body: some View {
+        gradient.primaryColor
+    }
+}
+
+public typealias RadialGradient = _OpenPeachRadialGradient
+
+// MARK: - AngularGradient
+
+public struct _OpenPeachAngularGradient: View, ShapeStyle, Equatable, Hashable, Sendable {
+    public let gradient: Gradient
+    public let center: UnitPoint
+    public let startAngle: Angle
+    public let endAngle: Angle
+
+    public init(gradient: Gradient, center: UnitPoint, startAngle: Angle = .zero, endAngle: Angle = .zero) {
+        self.gradient = gradient
+        self.center = center
+        self.startAngle = startAngle
+        self.endAngle = endAngle
+    }
+
+    public init(gradient: Gradient, center: UnitPoint, angle: Angle = .zero) {
+        self.init(gradient: gradient, center: center, startAngle: angle, endAngle: Angle(degrees: angle.degrees + 360))
+    }
+
+    public init(colors: [Color], center: UnitPoint, startAngle: Angle = .zero, endAngle: Angle = .zero) {
+        self.init(gradient: Gradient(colors: colors), center: center, startAngle: startAngle, endAngle: endAngle)
+    }
+
+    public init(colors: [Color], center: UnitPoint, angle: Angle = .zero) {
+        self.init(gradient: Gradient(colors: colors), center: center, angle: angle)
+    }
+
+    public init(stops: [Gradient.Stop], center: UnitPoint, startAngle: Angle = .zero, endAngle: Angle = .zero) {
+        self.init(gradient: Gradient(stops: stops), center: center, startAngle: startAngle, endAngle: endAngle)
+    }
+
+    public init(stops: [Gradient.Stop], center: UnitPoint, angle: Angle = .zero) {
+        self.init(gradient: Gradient(stops: stops), center: center, angle: angle)
+    }
+
+    public var body: some View {
+        gradient.primaryColor
+    }
+}
+
+public typealias AngularGradient = _OpenPeachAngularGradient
+
+// MARK: - EllipticalGradient
+
+public struct _OpenPeachEllipticalGradient: View, ShapeStyle, Equatable, Hashable, Sendable {
+    public let gradient: Gradient
+    public let center: UnitPoint
+    public let startRadiusFraction: CGFloat
+    public let endRadiusFraction: CGFloat
+
+    public init(
+        gradient: Gradient,
+        center: UnitPoint = .center,
+        startRadiusFraction: CGFloat = 0,
+        endRadiusFraction: CGFloat = 0.5
+    ) {
+        self.gradient = gradient
+        self.center = center
+        self.startRadiusFraction = startRadiusFraction
+        self.endRadiusFraction = endRadiusFraction
+    }
+
+    public init(
+        colors: [Color],
+        center: UnitPoint = .center,
+        startRadiusFraction: CGFloat = 0,
+        endRadiusFraction: CGFloat = 0.5
+    ) {
+        self.init(
+            gradient: Gradient(colors: colors),
+            center: center,
+            startRadiusFraction: startRadiusFraction,
+            endRadiusFraction: endRadiusFraction
+        )
+    }
+
+    public init(
+        stops: [Gradient.Stop],
+        center: UnitPoint = .center,
+        startRadiusFraction: CGFloat = 0,
+        endRadiusFraction: CGFloat = 0.5
+    ) {
+        self.init(
+            gradient: Gradient(stops: stops),
+            center: center,
+            startRadiusFraction: startRadiusFraction,
+            endRadiusFraction: endRadiusFraction
+        )
+    }
+
+    public var body: some View {
+        gradient.primaryColor
+    }
+}
+
+public typealias EllipticalGradient = _OpenPeachEllipticalGradient
+
+// MARK: - ShapeStyle Extensions (Material, Hierarchical, Semantic, AnyShapeStyle)
+
+public typealias AnyShapeStyle = _OpenPeachAnyShapeStyle
+
+public struct _OpenPeachAnyShapeStyle: ShapeStyle, @unchecked Sendable {
+    internal let base: any ShapeStyle
+
+    public init<S: ShapeStyle>(_ style: S) {
+        self.base = style
+    }
+}
+
+public typealias Material = _OpenPeachMaterial
+
+public struct _OpenPeachMaterial: ShapeStyle, Equatable, Hashable, Sendable {
+    public enum Kind: String, Equatable, Hashable, Sendable {
+        case ultraThin
+        case thin
+        case regular
+        case thick
+        case ultraThick
+        case bar
+    }
+
+    public let kind: Kind
+
+    public init(kind: Kind) {
+        self.kind = kind
+    }
+
+    public static let ultraThinMaterial = Material(kind: .ultraThin)
+    public static let thinMaterial = Material(kind: .thin)
+    public static let regularMaterial = Material(kind: .regular)
+    public static let thickMaterial = Material(kind: .thick)
+    public static let ultraThickMaterial = Material(kind: .ultraThick)
+    public static let bar = Material(kind: .bar)
+
+    public static let ultraThin = ultraThinMaterial
+    public static let thin = thinMaterial
+    public static let regular = regularMaterial
+    public static let thick = thickMaterial
+    public static let ultraThick = ultraThickMaterial
+
+    internal var resolvedUIColor: UIColor {
+        switch kind {
+        case .ultraThin: return UIColor.systemBackground.withAlphaComponent(0.55)
+        case .thin: return UIColor.systemBackground.withAlphaComponent(0.7)
+        case .regular: return UIColor.systemBackground.withAlphaComponent(0.82)
+        case .thick: return UIColor.systemBackground.withAlphaComponent(0.92)
+        case .ultraThick: return UIColor.systemBackground.withAlphaComponent(0.97)
+        case .bar: return UIColor.secondarySystemBackground.withAlphaComponent(0.9)
+        }
+    }
+}
+
+public typealias BackgroundStyle = _OpenPeachBackgroundStyle
+
+public struct _OpenPeachBackgroundStyle: ShapeStyle, Equatable, Hashable, Sendable {
+    public init() {}
+}
+
+public typealias ForegroundStyle = _OpenPeachForegroundStyle
+
+public struct _OpenPeachForegroundStyle: ShapeStyle, Equatable, Hashable, Sendable {
+    public init() {}
+}
+
+public typealias TintShapeStyle = _OpenPeachTintShapeStyle
+
+public struct _OpenPeachTintShapeStyle: ShapeStyle, Equatable, Hashable, Sendable {
+    public init() {}
+}
+
+public extension ShapeStyle where Self == Material {
+    static var ultraThinMaterial: Material { .ultraThinMaterial }
+    static var thinMaterial: Material { .thinMaterial }
+    static var regularMaterial: Material { .regularMaterial }
+    static var thickMaterial: Material { .thickMaterial }
+    static var ultraThickMaterial: Material { .ultraThickMaterial }
+    static var bar: Material { .bar }
+}
+
+public extension ShapeStyle where Self == HierarchicalShapeStyle {
+    static var tertiary: HierarchicalShapeStyle { .tertiary }
+    static var quaternary: HierarchicalShapeStyle { .quaternary }
+}
+
+public extension ShapeStyle where Self == BackgroundStyle {
+    static var background: BackgroundStyle { BackgroundStyle() }
+}
+
+public extension ShapeStyle where Self == ForegroundStyle {
+    static var foreground: ForegroundStyle { ForegroundStyle() }
+}
+
+public extension ShapeStyle where Self == TintShapeStyle {
+    static var tint: TintShapeStyle { TintShapeStyle() }
+}
+
+public extension ShapeStyle where Self == LinearGradient {
+    static func linearGradient(
+        _ gradient: Gradient,
+        startPoint: UnitPoint,
+        endPoint: UnitPoint
+    ) -> LinearGradient {
+        LinearGradient(gradient: gradient, startPoint: startPoint, endPoint: endPoint)
+    }
+
+    static func linearGradient(
+        colors: [Color],
+        startPoint: UnitPoint,
+        endPoint: UnitPoint
+    ) -> LinearGradient {
+        LinearGradient(colors: colors, startPoint: startPoint, endPoint: endPoint)
+    }
+
+    static func linearGradient(
+        stops: [Gradient.Stop],
+        startPoint: UnitPoint,
+        endPoint: UnitPoint
+    ) -> LinearGradient {
+        LinearGradient(stops: stops, startPoint: startPoint, endPoint: endPoint)
+    }
+}
+
+public extension ShapeStyle where Self == RadialGradient {
+    static func radialGradient(
+        _ gradient: Gradient,
+        center: UnitPoint,
+        startRadius: CGFloat,
+        endRadius: CGFloat
+    ) -> RadialGradient {
+        RadialGradient(gradient: gradient, center: center, startRadius: startRadius, endRadius: endRadius)
+    }
+
+    static func radialGradient(
+        colors: [Color],
+        center: UnitPoint,
+        startRadius: CGFloat,
+        endRadius: CGFloat
+    ) -> RadialGradient {
+        RadialGradient(colors: colors, center: center, startRadius: startRadius, endRadius: endRadius)
+    }
+}
+
+public extension ShapeStyle where Self == AngularGradient {
+    static func angularGradient(
+        _ gradient: Gradient,
+        center: UnitPoint,
+        startAngle: Angle,
+        endAngle: Angle
+    ) -> AngularGradient {
+        AngularGradient(gradient: gradient, center: center, startAngle: startAngle, endAngle: endAngle)
+    }
+
+    static func conicGradient(
+        _ gradient: Gradient,
+        center: UnitPoint,
+        angle: Angle = .zero
+    ) -> AngularGradient {
+        AngularGradient(gradient: gradient, center: center, angle: angle)
+    }
+}
+
+public extension ShapeStyle {
+    func opacity(_ opacity: Double) -> Color {
+        Color(_resolveShapeStyleColor(self, fallback: .label).withAlphaComponent(CGFloat(opacity)))
+    }
+}

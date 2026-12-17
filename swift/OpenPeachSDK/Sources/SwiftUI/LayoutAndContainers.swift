@@ -1,0 +1,634 @@
+import CoreGraphics
+import Foundation
+import UIKit
+
+// MARK: - ProposedViewSize & Custom Layout Protocol
+
+public struct _OpenPeachProposedViewSize: Equatable, Hashable, Sendable {
+    public var width: CGFloat?
+    public var height: CGFloat?
+
+    public static let zero = _OpenPeachProposedViewSize(width: 0, height: 0)
+    public static let unspecified = _OpenPeachProposedViewSize(width: nil, height: nil)
+    public static let infinity = _OpenPeachProposedViewSize(width: .infinity, height: .infinity)
+
+    public init(width: CGFloat?, height: CGFloat?) {
+        self.width = width
+        self.height = height
+    }
+
+    public init(_ size: CGSize) {
+        self.width = size.width
+        self.height = size.height
+    }
+
+    public func replacingUnspecifiedDimensions(by size: CGSize = CGSize(width: 10, height: 10)) -> CGSize {
+        CGSize(width: width ?? size.width, height: height ?? size.height)
+    }
+}
+
+public typealias ProposedViewSize = _OpenPeachProposedViewSize
+
+public protocol LayoutValueKey {
+    associatedtype Value
+    static var defaultValue: Self.Value { get }
+}
+
+public struct ViewSpacing: Equatable, Hashable, Sendable {
+    public static let zero = ViewSpacing()
+    public init() {}
+
+    public mutating func formUnion(_ other: ViewSpacing, edges: Edge.Set = .all) {
+        _ = (other, edges)
+    }
+
+    public func distance(to next: ViewSpacing, along axis: Axis) -> CGFloat {
+        _ = (next, axis)
+        return 8
+    }
+}
+
+public struct ViewDimensions: Equatable, Sendable {
+    public let width: CGFloat
+    public let height: CGFloat
+
+    public init(width: CGFloat, height: CGFloat) {
+        self.width = width
+        self.height = height
+    }
+
+    public subscript(guide: HorizontalAlignment) -> CGFloat {
+        switch guide {
+        case .leading: return 0
+        case .center: return width / 2
+        case .trailing: return width
+        }
+    }
+
+    public subscript(guide: VerticalAlignment) -> CGFloat {
+        switch guide {
+        case .top: return 0
+        case .center: return height / 2
+        case .bottom, .firstTextBaseline, .lastTextBaseline: return height
+        }
+    }
+}
+
+public struct LayoutSubview: Equatable, Sendable {
+    public let priority: Double
+    public let spacing: ViewSpacing
+    private let intrinsicSize: CGSize
+
+    public init(
+        intrinsicSize: CGSize = CGSize(width: 44, height: 44),
+        priority: Double = 0,
+        spacing: ViewSpacing = ViewSpacing()
+    ) {
+        self.intrinsicSize = intrinsicSize
+        self.priority = priority
+        self.spacing = spacing
+    }
+
+    public func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize {
+        CGSize(
+            width: proposal.width ?? intrinsicSize.width,
+            height: proposal.height ?? intrinsicSize.height
+        )
+    }
+
+    public func dimensions(in proposal: ProposedViewSize) -> ViewDimensions {
+        let size = sizeThatFits(proposal)
+        return ViewDimensions(width: size.width, height: size.height)
+    }
+
+    public func place(
+        at position: CGPoint,
+        anchor: UnitPoint = .topLeading,
+        proposal: ProposedViewSize
+    ) {
+        _ = (position, anchor, proposal)
+    }
+
+    public subscript<K: LayoutValueKey>(key: K.Type) -> K.Value {
+        K.defaultValue
+    }
+}
+
+public struct LayoutSubviews: RandomAccessCollection, Equatable, Sendable {
+    private let elements: [LayoutSubview]
+
+    public init(_ elements: [LayoutSubview] = []) {
+        self.elements = elements
+    }
+
+    public var startIndex: Int { elements.startIndex }
+    public var endIndex: Int { elements.endIndex }
+
+    public subscript(index: Int) -> LayoutSubview {
+        elements[index]
+    }
+}
+
+public protocol _OpenPeachLayout {
+    associatedtype Cache = Void
+    typealias Subviews = LayoutSubviews
+
+    func makeCache(subviews: Self.Subviews) -> Self.Cache
+    func updateCache(_ cache: inout Self.Cache, subviews: Self.Subviews)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Self.Subviews, cache: inout Self.Cache) -> CGSize
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Self.Subviews, cache: inout Self.Cache)
+}
+
+public typealias Layout = _OpenPeachLayout
+
+public extension _OpenPeachLayout where Cache == Void {
+    func makeCache(subviews: Self.Subviews) -> Void {
+        _ = subviews
+    }
+}
+
+public extension _OpenPeachLayout {
+    func updateCache(_ cache: inout Self.Cache, subviews: Self.Subviews) {
+        _ = subviews
+        cache = makeCache(subviews: subviews)
+    }
+
+    func callAsFunction<V: View>(@ViewBuilder _ content: () -> V) -> _LayoutContainerView<Self, V> {
+        _LayoutContainerView(layout: self, content: content())
+    }
+}
+
+public struct _LayoutContainerView<L: Layout, Content: View>: View {
+    public let layout: L
+    public let content: Content
+
+    public init(layout: L, content: Content) {
+        self.layout = layout
+        self.content = content
+    }
+
+    public var body: some View {
+        ZStack {
+            content
+        }
+    }
+}
+
+// MARK: - Grid & GridRow
+
+public struct _OpenPeachGrid<Content: View>: View {
+    public let alignment: Alignment
+    public let horizontalSpacing: CGFloat?
+    public let verticalSpacing: CGFloat?
+    public let content: Content
+
+    public init(
+        alignment: Alignment = .center,
+        horizontalSpacing: CGFloat? = nil,
+        verticalSpacing: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.alignment = alignment
+        self.horizontalSpacing = horizontalSpacing
+        self.verticalSpacing = verticalSpacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: alignment.horizontal, spacing: verticalSpacing) {
+            content
+        }
+    }
+}
+
+public typealias Grid<Content: View> = _OpenPeachGrid<Content>
+
+public struct _OpenPeachGridRow<Content: View>: View {
+    public let alignment: VerticalAlignment?
+    public let content: Content
+
+    public init(alignment: VerticalAlignment? = nil, @ViewBuilder content: () -> Content) {
+        self.alignment = alignment
+        self.content = content()
+    }
+
+    public var body: some View {
+        HStack(alignment: alignment ?? .center) {
+            content
+        }
+    }
+}
+
+public typealias GridRow<Content: View> = _OpenPeachGridRow<Content>
+
+public extension View {
+    func gridCellColumns(_ count: Int) -> Self {
+        _ = count
+        return self
+    }
+
+    func gridCellAnchor(_ anchor: UnitPoint) -> Self {
+        _ = anchor
+        return self
+    }
+
+    func gridColumnAlignment(_ guide: HorizontalAlignment) -> Self {
+        _ = guide
+        return self
+    }
+
+    func gridCellUnsizedAxes(_ axes: Axis.Set) -> Self {
+        _ = axes
+        return self
+    }
+}
+
+// MARK: - NavigationSplitView
+
+public enum NavigationSplitViewVisibility: Equatable, Hashable, Sendable {
+    case automatic
+    case all
+    case doubleColumn
+    case detailOnly
+}
+
+public enum NavigationSplitViewColumn: Equatable, Hashable, Sendable {
+    case sidebar
+    case content
+    case detail
+}
+
+public protocol NavigationSplitViewStyle: Sendable {}
+
+public struct AutomaticNavigationSplitViewStyle: NavigationSplitViewStyle {
+    public init() {}
+}
+
+public struct BalancedNavigationSplitViewStyle: NavigationSplitViewStyle {
+    public init() {}
+}
+
+public struct ProminentDetailNavigationSplitViewStyle: NavigationSplitViewStyle {
+    public init() {}
+}
+
+public extension NavigationSplitViewStyle where Self == AutomaticNavigationSplitViewStyle {
+    static var automatic: AutomaticNavigationSplitViewStyle { AutomaticNavigationSplitViewStyle() }
+}
+
+public extension NavigationSplitViewStyle where Self == BalancedNavigationSplitViewStyle {
+    static var balanced: BalancedNavigationSplitViewStyle { BalancedNavigationSplitViewStyle() }
+}
+
+public extension NavigationSplitViewStyle where Self == ProminentDetailNavigationSplitViewStyle {
+    static var prominentDetail: ProminentDetailNavigationSplitViewStyle { ProminentDetailNavigationSplitViewStyle() }
+}
+
+public struct _OpenPeachNavigationSplitView<Sidebar: View, Content: View, Detail: View>: View {
+    public let sidebar: Sidebar
+    public let content: Content
+    public let detail: Detail
+
+    public init(
+        @ViewBuilder sidebar: () -> Sidebar,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder detail: () -> Detail
+    ) {
+        self.sidebar = sidebar()
+        self.content = content()
+        self.detail = detail()
+    }
+
+    public init(
+        columnVisibility: Binding<NavigationSplitViewVisibility>,
+        @ViewBuilder sidebar: () -> Sidebar,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder detail: () -> Detail
+    ) {
+        _ = columnVisibility
+        self.sidebar = sidebar()
+        self.content = content()
+        self.detail = detail()
+    }
+
+    public init(
+        columnVisibility: Binding<NavigationSplitViewVisibility>,
+        preferredCompactColumn: Binding<NavigationSplitViewColumn>,
+        @ViewBuilder sidebar: () -> Sidebar,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder detail: () -> Detail
+    ) {
+        _ = (columnVisibility, preferredCompactColumn)
+        self.sidebar = sidebar()
+        self.content = content()
+        self.detail = detail()
+    }
+
+    public var body: some View {
+        NavigationStack {
+            HStack(alignment: .top, spacing: 0) {
+                sidebar
+                content
+                detail
+            }
+        }
+    }
+}
+
+public typealias NavigationSplitView<Sidebar: View, Content: View, Detail: View> = _OpenPeachNavigationSplitView<Sidebar, Content, Detail>
+
+public extension _OpenPeachNavigationSplitView where Content == EmptyView {
+    init(
+        @ViewBuilder sidebar: () -> Sidebar,
+        @ViewBuilder detail: () -> Detail
+    ) {
+        self.sidebar = sidebar()
+        self.content = EmptyView()
+        self.detail = detail()
+    }
+
+    init(
+        columnVisibility: Binding<NavigationSplitViewVisibility>,
+        @ViewBuilder sidebar: () -> Sidebar,
+        @ViewBuilder detail: () -> Detail
+    ) {
+        _ = columnVisibility
+        self.sidebar = sidebar()
+        self.content = EmptyView()
+        self.detail = detail()
+    }
+
+    init(
+        columnVisibility: Binding<NavigationSplitViewVisibility>,
+        preferredCompactColumn: Binding<NavigationSplitViewColumn>,
+        @ViewBuilder sidebar: () -> Sidebar,
+        @ViewBuilder detail: () -> Detail
+    ) {
+        _ = (columnVisibility, preferredCompactColumn)
+        self.sidebar = sidebar()
+        self.content = EmptyView()
+        self.detail = detail()
+    }
+}
+
+public extension View {
+    func navigationSplitViewStyle<S: NavigationSplitViewStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+
+    func navigationSplitViewColumnWidth(_ width: CGFloat) -> Self {
+        _ = width
+        return self
+    }
+
+    func navigationSplitViewColumnWidth(min: CGFloat? = nil, ideal: CGFloat, max: CGFloat? = nil) -> Self {
+        _ = (min, ideal, max)
+        return self
+    }
+}
+
+// MARK: - LabeledContent
+
+public typealias LabeledContent<Label: View, Content: View> = _OpenPeachLabeledContent<Label, Content>
+
+public struct _OpenPeachLabeledContent<Label: View, Content: View>: View {
+    public let label: Label
+    public let content: Content
+
+    public init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
+        self.content = content()
+        self.label = label()
+    }
+
+    public var body: some View {
+        HStack {
+            label
+            Spacer()
+            content
+        }
+    }
+}
+
+public extension _OpenPeachLabeledContent where Label == Text {
+    init<S: StringProtocol>(_ title: S, @ViewBuilder content: () -> Content) {
+        self.label = Text(title)
+        self.content = content()
+    }
+}
+
+public extension _OpenPeachLabeledContent where Label == Text, Content == Text {
+    init<S1: StringProtocol, S2: StringProtocol>(_ title: S1, value: S2) {
+        self.label = Text(title)
+        self.content = Text(value)
+    }
+}
+
+// MARK: - Gauge
+
+public protocol GaugeStyle: Sendable {}
+
+public struct DefaultGaugeStyle: GaugeStyle { public init() {} }
+public struct AccessoryCircularGaugeStyle: GaugeStyle { public init() {} }
+public struct AccessoryCircularCapacityGaugeStyle: GaugeStyle { public init() {} }
+public struct AccessoryLinearGaugeStyle: GaugeStyle { public init() {} }
+public struct AccessoryLinearCapacityGaugeStyle: GaugeStyle { public init() {} }
+public struct LinearCapacityGaugeStyle: GaugeStyle { public init() {} }
+
+public extension GaugeStyle where Self == DefaultGaugeStyle {
+    static var automatic: DefaultGaugeStyle { DefaultGaugeStyle() }
+}
+public extension GaugeStyle where Self == AccessoryCircularGaugeStyle {
+    static var accessoryCircular: AccessoryCircularGaugeStyle { AccessoryCircularGaugeStyle() }
+}
+public extension GaugeStyle where Self == AccessoryCircularCapacityGaugeStyle {
+    static var accessoryCircularCapacity: AccessoryCircularCapacityGaugeStyle { AccessoryCircularCapacityGaugeStyle() }
+}
+public extension GaugeStyle where Self == AccessoryLinearGaugeStyle {
+    static var accessoryLinear: AccessoryLinearGaugeStyle { AccessoryLinearGaugeStyle() }
+}
+public extension GaugeStyle where Self == AccessoryLinearCapacityGaugeStyle {
+    static var accessoryLinearCapacity: AccessoryLinearCapacityGaugeStyle { AccessoryLinearCapacityGaugeStyle() }
+}
+public extension GaugeStyle where Self == LinearCapacityGaugeStyle {
+    static var linearCapacity: LinearCapacityGaugeStyle { LinearCapacityGaugeStyle() }
+}
+
+public typealias Gauge<Label: View, CurrentValueLabel: View, BoundsLabel: View, MarkedValueLabels: View> = _OpenPeachGauge<Label, CurrentValueLabel, BoundsLabel, MarkedValueLabels>
+
+public struct _OpenPeachGauge<Label: View, CurrentValueLabel: View, BoundsLabel: View, MarkedValueLabels: View>: View {
+    public let value: Double
+    public let bounds: ClosedRange<Double>
+    public let label: Label
+    public let currentValueLabel: CurrentValueLabel
+    public let minimumValueLabel: BoundsLabel
+    public let maximumValueLabel: BoundsLabel
+    public let markedValueLabels: MarkedValueLabels
+
+    public init<V: BinaryFloatingPoint>(
+        value: V,
+        in bounds: ClosedRange<V> = 0...1,
+        @ViewBuilder label: () -> Label,
+        @ViewBuilder currentValueLabel: () -> CurrentValueLabel,
+        @ViewBuilder minimumValueLabel: () -> BoundsLabel,
+        @ViewBuilder maximumValueLabel: () -> BoundsLabel,
+        @ViewBuilder markedValueLabels: () -> MarkedValueLabels
+    ) {
+        self.value = Double(value)
+        self.bounds = Double(bounds.lowerBound)...Double(bounds.upperBound)
+        self.label = label()
+        self.currentValueLabel = currentValueLabel()
+        self.minimumValueLabel = minimumValueLabel()
+        self.maximumValueLabel = maximumValueLabel()
+        self.markedValueLabels = markedValueLabels()
+    }
+
+    public var body: some View {
+        let span = max(bounds.upperBound - bounds.lowerBound, 0.0001)
+        let normalized = min(max((value - bounds.lowerBound) / span, 0), 1)
+        return VStack(alignment: .leading, spacing: 4) {
+            label
+            ProgressView(value: normalized, total: 1.0)
+            HStack {
+                minimumValueLabel
+                Spacer()
+                currentValueLabel
+                Spacer()
+                maximumValueLabel
+            }
+        }
+    }
+}
+
+public extension _OpenPeachGauge where CurrentValueLabel == EmptyView, BoundsLabel == EmptyView, MarkedValueLabels == EmptyView {
+    init<V: BinaryFloatingPoint>(
+        value: V,
+        in bounds: ClosedRange<V> = 0...1,
+        @ViewBuilder label: () -> Label
+    ) {
+        self.init(
+            value: value,
+            in: bounds,
+            label: label,
+            currentValueLabel: { EmptyView() },
+            minimumValueLabel: { EmptyView() },
+            maximumValueLabel: { EmptyView() },
+            markedValueLabels: { EmptyView() }
+        )
+    }
+}
+
+public extension _OpenPeachGauge where BoundsLabel == EmptyView, MarkedValueLabels == EmptyView {
+    init<V: BinaryFloatingPoint>(
+        value: V,
+        in bounds: ClosedRange<V> = 0...1,
+        @ViewBuilder label: () -> Label,
+        @ViewBuilder currentValueLabel: () -> CurrentValueLabel
+    ) {
+        self.init(
+            value: value,
+            in: bounds,
+            label: label,
+            currentValueLabel: currentValueLabel,
+            minimumValueLabel: { EmptyView() },
+            maximumValueLabel: { EmptyView() },
+            markedValueLabels: { EmptyView() }
+        )
+    }
+}
+
+public extension _OpenPeachGauge where MarkedValueLabels == EmptyView {
+    init<V: BinaryFloatingPoint>(
+        value: V,
+        in bounds: ClosedRange<V> = 0...1,
+        @ViewBuilder label: () -> Label,
+        @ViewBuilder currentValueLabel: () -> CurrentValueLabel,
+        @ViewBuilder minimumValueLabel: () -> BoundsLabel,
+        @ViewBuilder maximumValueLabel: () -> BoundsLabel
+    ) {
+        self.init(
+            value: value,
+            in: bounds,
+            label: label,
+            currentValueLabel: currentValueLabel,
+            minimumValueLabel: minimumValueLabel,
+            maximumValueLabel: maximumValueLabel,
+            markedValueLabels: { EmptyView() }
+        )
+    }
+}
+
+public extension View {
+    func gaugeStyle<S: GaugeStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+}
+
+// MARK: - ContentUnavailableView
+
+public typealias ContentUnavailableView<Label: View, Description: View, Actions: View> = _OpenPeachContentUnavailableView<Label, Description, Actions>
+
+public struct _OpenPeachContentUnavailableView<Label: View, Description: View, Actions: View>: View {
+    public let label: Label
+    public let description: Description
+    public let actions: Actions
+
+    public init(
+        @ViewBuilder label: () -> Label,
+        @ViewBuilder description: () -> Description = { EmptyView() },
+        @ViewBuilder actions: () -> Actions = { EmptyView() }
+    ) {
+        self.label = label()
+        self.description = description()
+        self.actions = actions()
+    }
+
+    public var body: some View {
+        VStack(alignment: .center, spacing: 8) {
+            label
+            description
+            actions
+        }
+    }
+}
+
+public extension _OpenPeachContentUnavailableView where Label == SwiftUI.Label<Text, Image>, Description == Text?, Actions == EmptyView {
+    init(_ title: String, systemImage name: String, description: Text? = nil) {
+        self.label = SwiftUI.Label(title, systemImage: name)
+        self.description = description
+        self.actions = EmptyView()
+    }
+
+    init(_ title: String, image name: String, description: Text? = nil) {
+        self.label = SwiftUI.Label(title: { Text(title) }, icon: { Image(name) })
+        self.description = description
+        self.actions = EmptyView()
+    }
+}
+
+public extension _OpenPeachContentUnavailableView where Label == SwiftUI.Label<Text, Image>, Description == Text, Actions == EmptyView {
+    static var search: ContentUnavailableView<SwiftUI.Label<Text, Image>, Text, EmptyView> {
+        ContentUnavailableView(
+            label: { SwiftUI.Label("No Results", systemImage: "magnifyingglass") },
+            description: { Text("Check the spelling or try a new search.") },
+            actions: { EmptyView() }
+        )
+    }
+
+    static func search(text: String) -> ContentUnavailableView<SwiftUI.Label<Text, Image>, Text, EmptyView> {
+        ContentUnavailableView(
+            label: { SwiftUI.Label("No Results for \"\(text)\"", systemImage: "magnifyingglass") },
+            description: { Text("Check the spelling or try a new search.") },
+            actions: { EmptyView() }
+        )
+    }
+}
+
+extension Optional: View where Wrapped: View {
+    public var body: some View {
+        if let wrapped = self {
+            wrapped
+        }
+    }
+}

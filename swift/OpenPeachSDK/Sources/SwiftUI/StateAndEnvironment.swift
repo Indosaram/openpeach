@@ -301,7 +301,38 @@ private struct IsEnabledKey: EnvironmentKey {
     static let defaultValue: Bool = true
 }
 
-public struct EnvironmentValues {
+private struct DisplayScaleKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 2.0
+}
+
+private struct LocaleKey: EnvironmentKey {
+    static let defaultValue: Locale = .current
+}
+
+private struct CalendarKey: EnvironmentKey {
+    static let defaultValue: Calendar = .current
+}
+
+private struct TimeZoneKey: EnvironmentKey {
+    static let defaultValue: TimeZone = .current
+}
+
+public enum UserInterfaceSizeClass: Equatable, Hashable, Sendable {
+    case compact
+    case regular
+}
+
+private struct HorizontalSizeClassKey: EnvironmentKey {
+    static let defaultValue: UserInterfaceSizeClass? = .compact
+}
+
+private struct VerticalSizeClassKey: EnvironmentKey {
+    static let defaultValue: UserInterfaceSizeClass? = .regular
+}
+
+public typealias EnvironmentValues = _OpenPeachEnvironmentValues
+
+public struct _OpenPeachEnvironmentValues {
     private var storage: [ObjectIdentifier: Any] = [:]
 
     public init() {}
@@ -324,6 +355,36 @@ public struct EnvironmentValues {
     public var isEnabled: Bool {
         get { self[IsEnabledKey.self] }
         set { self[IsEnabledKey.self] = newValue }
+    }
+
+    public var displayScale: CGFloat {
+        get { self[DisplayScaleKey.self] }
+        set { self[DisplayScaleKey.self] = newValue }
+    }
+
+    public var locale: Locale {
+        get { self[LocaleKey.self] }
+        set { self[LocaleKey.self] = newValue }
+    }
+
+    public var calendar: Calendar {
+        get { self[CalendarKey.self] }
+        set { self[CalendarKey.self] = newValue }
+    }
+
+    public var timeZone: TimeZone {
+        get { self[TimeZoneKey.self] }
+        set { self[TimeZoneKey.self] = newValue }
+    }
+
+    public var horizontalSizeClass: UserInterfaceSizeClass? {
+        get { self[HorizontalSizeClassKey.self] }
+        set { self[HorizontalSizeClassKey.self] = newValue }
+    }
+
+    public var verticalSizeClass: UserInterfaceSizeClass? {
+        get { self[VerticalSizeClassKey.self] }
+        set { self[VerticalSizeClassKey.self] = newValue }
     }
 }
 
