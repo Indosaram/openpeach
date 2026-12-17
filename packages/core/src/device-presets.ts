@@ -103,6 +103,10 @@ export interface IOSHomeIndicatorSpec extends HomeIndicatorGeometry {
 
 export interface AndroidGestureBarSpec extends HomeIndicatorGeometry {
   kind: 'android-gesture-bar';
+  /** Handle colour over light content (SystemUI `navigation_bar_home_handle_dark_color`). */
+  onLightContent: HomeIndicatorTint;
+  /** Handle colour over dark content (SystemUI `navigation_bar_home_handle_light_color`). */
+  onDarkContent: HomeIndicatorTint;
 }
 
 export type DeviceHomeIndicatorSpec = IOSHomeIndicatorSpec | AndroidGestureBarSpec;
@@ -160,6 +164,8 @@ export const VALID_DEVICE_PRESET_IDS: readonly DevicePresetId[] = [
 
 /** Pixel 9 (tokay) display density: 420 dpi / 160. */
 const PIXEL_9_DENSITY = 420 / 160;
+/** AOSP SystemUI dimens.xml `navigation_handle_radius`. */
+const PIXEL_9_NAV_HANDLE_RADIUS_DP = 2;
 const PIXEL_9_WIDTH_PX = 1080;
 const PIXEL_9_HEIGHT_PX = 2424;
 /** Height of config_mainBuiltInDisplayCutoutRectApproximation (and so the status bar), px. */
@@ -596,12 +602,17 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
       top: (PIXEL_9_CUTOUT_CENTER_Y_PX - PIXEL_9_CUTOUT_RADIUS_PX) / PIXEL_9_DENSITY,
       borderRadius: PIXEL_9_CUTOUT_RADIUS_PX / PIXEL_9_DENSITY,
     },
+    // AOSP SystemUI res/values: dimens.xml navigation_home_handle_width 108dp, navigation_handle_bottom
+    // 10dp, navigation_handle_radius 2dp (NavigationHandle draws a 2 x radius tall pill); colors.xml
+    // navigation_bar_home_handle_light_color #EBffffff and _dark_color #99000000 (ARGB).
     homeIndicator: {
       kind: 'android-gesture-bar',
       width: 108,
-      height: 4,
+      height: 2 * PIXEL_9_NAV_HANDLE_RADIUS_DP,
       bottom: 10,
-      borderRadius: 2,
+      borderRadius: PIXEL_9_NAV_HANDLE_RADIUS_DP,
+      onLightContent: { color: '#000000', opacity: 0x99 / 0xff },
+      onDarkContent: { color: '#ffffff', opacity: 0xeb / 0xff },
     },
     splitView: {
       supported: false,

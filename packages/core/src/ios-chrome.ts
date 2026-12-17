@@ -1312,12 +1312,7 @@ export function buildHomeIndicator(options: {
   const spec = preset.homeIndicator;
   const left = Math.round(((viewportWidth - spec.width) / 2) * 100) / 100;
   const top = viewportHeight - spec.bottom - spec.height;
-  const color =
-    spec.kind === 'android-gesture-bar'
-      ? style === 'light'
-        ? 'rgba(255, 255, 255, 0.85)'
-        : 'rgba(28, 27, 31, 0.72)'
-      : tintToRgba(style === 'light' ? spec.onDarkContent : spec.onLightContent);
+  const color = tintToRgba(style === 'light' ? spec.onDarkContent : spec.onLightContent);
 
   return {
     type: 'View',

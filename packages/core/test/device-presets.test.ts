@@ -485,6 +485,17 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(onDark.style?.width).toBe(273);
   });
 
+  test('Pixel 9 gesture handle uses AOSP SystemUI geometry and ARGB handle colours', () => {
+    // colors.xml: navigation_bar_home_handle_dark_color #99000000, _light_color #EBffffff.
+    const onLight = buildHomeIndicator({ device: 'pixel-9', style: 'dark' });
+    expect(onLight.style?.backgroundColor).toBe(`rgba(0, 0, 0, ${0x99 / 0xff})`);
+    const onDark = buildHomeIndicator({ device: 'pixel-9', style: 'light' });
+    expect(onDark.style?.backgroundColor).toBe(`rgba(255, 255, 255, ${0xeb / 0xff})`);
+    // dimens.xml: navigation_home_handle_width 108dp, navigation_handle_radius 2dp, _bottom 10dp.
+    expect(onDark.style).toMatchObject({ width: 108, height: 4, borderRadius: 2 });
+    expect(onDark.style?.top).toBe(DEVICE_PRESETS['pixel-9'].height - 10 - 4);
+  });
+
   test('resolveDevicePreset throws actionable error listing valid preset IDs for unknown device', () => {
     expect(() => resolveDevicePreset('nokia-3310')).toThrow(UnknownDevicePresetError);
     try {
