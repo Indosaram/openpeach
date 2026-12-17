@@ -324,6 +324,7 @@ export const DEFAULT_BRIDGE_REGISTRY_ENTRIES: readonly BridgeRegistryEntry[] = [
       'isReanimatedStyleHandle',
       'withTiming',
       'withSpring',
+      'withDecay',
       'withSequence',
       'withDelay',
       'withRepeat',

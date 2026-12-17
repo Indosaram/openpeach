@@ -42,6 +42,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -655,6 +656,554 @@ class BinaryReader {
   size_t pos_;
 };
 
+struct AnimValue {
+  uint32_t type = 0;
+  std::vector<double> comps;
+};
+
+struct LayerAnimation {
+  std::string key;
+  uint16_t field = 0;
+  uint8_t component = OP_COMPONENT_ALL;
+  uint8_t kind = OP_ANIM_BASIC;
+  uint32_t flags = 0;
+  uint32_t fill_mode = OP_FILL_MODE_REMOVED;
+  uint32_t calculation_mode = OP_CALCULATION_LINEAR;
+  double begin_time = 0.0;
+  double duration = 0.0;
+  double speed = 1.0;
+  double time_offset = 0.0;
+  double repeat_count = 0.0;
+  double repeat_duration = 0.0;
+  std::array<double, 4> timing = {0.0, 0.0, 1.0, 1.0};
+  std::array<double, 4> spring = {1.0, 100.0, 10.0, 0.0};
+  bool has_from = false;
+  bool has_to = false;
+  bool has_by = false;
+  AnimValue from;
+  AnimValue to;
+  AnimValue by;
+  std::vector<AnimValue> kf_values;
+  std::vector<double> kf_times;
+  std::vector<std::array<double, 4>> kf_timings;
+};
+
+struct SharedValueBinding {
+  uint32_t field_id = 0;
+  uint32_t component = OP_COMPONENT_ALL;
+  uint32_t slot_index = 0;
+  uint32_t op_kind = OP_COMP_SV_OP_IDENTITY;
+  double scale = 1.0;
+  double bias = 0.0;
+  std::vector<double> input_range;
+  std::vector<double> output_range;
+  uint32_t extrapolate_left = OP_COMP_EXTRAPOLATE_EXTEND;
+  uint32_t extrapolate_right = OP_COMP_EXTRAPOLATE_EXTEND;
+};
+
+enum class AnimEvalStatus { Inactive, Active, Finished };
+
+struct AnimEvalState {
+  AnimEvalStatus status = AnimEvalStatus::Inactive;
+  double fraction = 0.0;
+  double iteration_time = 0.0;
+  int64_t iteration = 0;
+};
+
+double animIterationDuration(const LayerAnimation& a) {
+  return a.duration * ((a.flags & OP_ANIM_FLAG_AUTOREVERSES) ? 2.0 : 1.0);
+}
+
+double animActiveDuration(const LayerAnimation& a) {
+  if (a.repeat_duration > 0.0) return a.repeat_duration;
+  return animIterationDuration(a) * (a.repeat_count > 0.0 ? a.repeat_count : 1.0);
+}
+
+AnimEvalState evaluateAnimState(const LayerAnimation& a, double time) {
+  AnimEvalState st;
+  const double local = (time - a.begin_time) * a.speed + a.time_offset;
+  const double active = animActiveDuration(a);
+  const bool fills_backwards =
+      (a.fill_mode == OP_FILL_MODE_BACKWARDS || a.fill_mode == OP_FILL_MODE_BOTH);
+  const bool fills_forwards =
+      (a.fill_mode == OP_FILL_MODE_FORWARDS || a.fill_mode == OP_FILL_MODE_BOTH);
+  double t = 0.0;
+  if (local < 0.0) {
+    if (!fills_backwards) {
+      st.status = AnimEvalStatus::Inactive;
+      return st;
+    }
+    t = 0.0;
+  } else if (local >= active) {
+    if ((a.flags & OP_ANIM_FLAG_REMOVED_ON_COMPLETION) || !fills_forwards) {
+      st.status = AnimEvalStatus::Finished;
+      return st;
+    }
+    t = active;
+  } else {
+    t = local;
+  }
+  st.status = AnimEvalStatus::Active;
+  if (!(a.duration > 0.0)) {
+    st.fraction = 1.0;
+    st.iteration_time = 0.0;
+    st.iteration = 0;
+    return st;
+  }
+  const double iter_dur = animIterationDuration(a);
+  int64_t iter = static_cast<int64_t>(std::floor(t / iter_dur));
+  double within = t - static_cast<double>(iter) * iter_dur;
+  if (t >= active && t > 0.0 && within == 0.0) {
+    iter -= 1;
+    within = iter_dur;
+  }
+  if ((a.flags & OP_ANIM_FLAG_AUTOREVERSES) && within > a.duration) {
+    within = iter_dur - within;
+  }
+  st.fraction = std::clamp(within / a.duration, 0.0, 1.0);
+  st.iteration_time = within;
+  st.iteration = iter;
+  return st;
+}
+
+double cubicBezierEase(double x, const std::array<double, 4>& q) {
+  if (x <= 0.0) return 0.0;
+  if (x >= 1.0) return 1.0;
+  const double x1 = q[0], y1 = q[1], x2 = q[2], y2 = q[3];
+  const double cx = 3.0 * x1;
+  const double bx = 3.0 * (x2 - x1) - cx;
+  const double ax = 1.0 - cx - bx;
+  const double cy = 3.0 * y1;
+  const double by = 3.0 * (y2 - y1) - cy;
+  const double ay = 1.0 - cy - by;
+  auto sampleX = [&](double t) { return ((ax * t + bx) * t + cx) * t; };
+  auto sampleY = [&](double t) { return ((ay * t + by) * t + cy) * t; };
+  auto slopeX = [&](double t) { return (3.0 * ax * t + 2.0 * bx) * t + cx; };
+  constexpr double kEps = 1e-7;
+  double t = x;
+  for (int i = 0; i < 8; ++i) {
+    const double err = sampleX(t) - x;
+    if (std::fabs(err) < kEps) return sampleY(t);
+    const double slope = slopeX(t);
+    if (std::fabs(slope) < 1e-6) break;
+    t -= err / slope;
+  }
+  double lo = 0.0, hi = 1.0;
+  t = x;
+  for (int i = 0; i < 24 && lo < hi; ++i) {
+    const double val = sampleX(t);
+    if (std::fabs(val - x) < kEps) break;
+    if (x > val) lo = t;
+    else hi = t;
+    t = 0.5 * (lo + hi);
+    if (hi - lo < kEps) break;
+  }
+  return sampleY(t);
+}
+
+double springProgress(double t, double mass, double stiffness, double damping, double initial_velocity) {
+  const double safe_mass = std::max(1e-4, mass);
+  const double safe_stiff = std::max(1e-3, stiffness);
+  const double safe_damp = std::max(1e-3, damping);
+  const double w0 = std::sqrt(safe_stiff / safe_mass);
+  const double zeta = safe_damp / (2.0 * std::sqrt(safe_stiff * safe_mass));
+  if (zeta < 1.0) {
+    const double wd = w0 * std::sqrt(1.0 - zeta * zeta);
+    const double b = (zeta * w0 - initial_velocity) / wd;
+    return 1.0 - std::exp(-t * zeta * w0) * (std::cos(wd * t) + b * std::sin(wd * t));
+  }
+  const double b = w0 - initial_velocity;
+  return 1.0 - (1.0 + b * t) * std::exp(-t * w0);
+}
+
+std::array<double, 16> concat3D(const std::array<double, 16>& a, const std::array<double, 16>& b) {
+  std::array<double, 16> out{};
+  for (int col = 0; col < 4; ++col) {
+    for (int row = 0; row < 4; ++row) {
+      double sum = 0.0;
+      for (int k = 0; k < 4; ++k) {
+        sum += a[static_cast<size_t>(k * 4 + row)] * b[static_cast<size_t>(col * 4 + k)];
+      }
+      out[static_cast<size_t>(col * 4 + row)] = sum;
+    }
+  }
+  return out;
+}
+
+std::array<double, 16> transformFunctionMatrix(uint32_t component, double value) {
+  std::array<double, 16> m = {
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, 0, 1};
+  const double c = std::cos(value);
+  const double s = std::sin(value);
+  switch (component) {
+    case OP_COMPONENT_TRANSLATION_X: m[12] = value; break;
+    case OP_COMPONENT_TRANSLATION_Y: m[13] = value; break;
+    case OP_COMPONENT_TRANSLATION_Z: m[14] = value; break;
+    case OP_COMPONENT_SCALE: m[0] = value; m[5] = value; m[10] = value; break;
+    case OP_COMPONENT_SCALE_X: m[0] = value; break;
+    case OP_COMPONENT_SCALE_Y: m[5] = value; break;
+    case OP_COMPONENT_SCALE_Z: m[10] = value; break;
+    case OP_COMPONENT_ROTATION_X: m[5] = c; m[6] = s; m[9] = -s; m[10] = c; break;
+    case OP_COMPONENT_ROTATION_Y: m[0] = c; m[2] = -s; m[8] = s; m[10] = c; break;
+    case OP_COMPONENT_ROTATION_Z: m[0] = c; m[1] = s; m[4] = -s; m[5] = c; break;
+    default: break;
+  }
+  return m;
+}
+
+double evaluateSharedValueOp(const SharedValueBinding& b, double raw) {
+  if (!std::isfinite(raw)) return 0.0;
+  if (b.op_kind == OP_COMP_SV_OP_IDENTITY) {
+    return raw;
+  }
+  if (b.op_kind == OP_COMP_SV_OP_AFFINE) {
+    return raw * b.scale + b.bias;
+  }
+  if (b.op_kind == OP_COMP_SV_OP_INTERPOLATE) {
+    const size_t n = std::min(b.input_range.size(), b.output_range.size());
+    if (n == 0) return raw;
+    if (n == 1) return b.output_range[0];
+    if (raw <= b.input_range[0]) {
+      if (b.extrapolate_left == OP_COMP_EXTRAPOLATE_CLAMP) return b.output_range[0];
+      if (b.extrapolate_left == OP_COMP_EXTRAPOLATE_IDENTITY) return raw;
+      const double span = b.input_range[1] - b.input_range[0];
+      if (span == 0.0) return b.output_range[0];
+      return b.output_range[0] + ((raw - b.input_range[0]) / span) * (b.output_range[1] - b.output_range[0]);
+    }
+    if (raw >= b.input_range[n - 1]) {
+      if (b.extrapolate_right == OP_COMP_EXTRAPOLATE_CLAMP) return b.output_range[n - 1];
+      if (b.extrapolate_right == OP_COMP_EXTRAPOLATE_IDENTITY) return raw;
+      const double span = b.input_range[n - 1] - b.input_range[n - 2];
+      if (span == 0.0) return b.output_range[n - 1];
+      return b.output_range[n - 2] + ((raw - b.input_range[n - 2]) / span) * (b.output_range[n - 1] - b.output_range[n - 2]);
+    }
+    for (size_t i = 0; i + 1 < n; ++i) {
+      if (raw >= b.input_range[i] && raw <= b.input_range[i + 1]) {
+        const double span = b.input_range[i + 1] - b.input_range[i];
+        if (span == 0.0) return b.output_range[i + 1];
+        const double ratio = (raw - b.input_range[i]) / span;
+        return b.output_range[i] + ratio * (b.output_range[i + 1] - b.output_range[i]);
+      }
+    }
+    return b.output_range[n - 1];
+  }
+  return raw;
+}
+
+double extractScalarField(const LayerNode& node, uint32_t field_id, uint32_t component) {
+  switch (field_id) {
+    case OP_FIELD_OPACITY: return node.opacity;
+    case OP_FIELD_CORNER_RADIUS: return node.corner_radius;
+    case OP_FIELD_BORDER_WIDTH: return node.border_width;
+    case OP_FIELD_Z_POSITION: return node.z_position;
+    case OP_FIELD_SHADOW_OPACITY: return node.shadow_opacity;
+    case OP_FIELD_SHADOW_RADIUS: return node.shadow_radius;
+    case OP_FIELD_POSITION:
+      return (component == OP_COMPONENT_Y) ? node.pos_y : node.pos_x;
+    case OP_FIELD_BOUNDS:
+      if (component == OP_COMPONENT_Y) return node.bounds_y;
+      if (component == OP_COMPONENT_WIDTH) return node.bounds_w;
+      if (component == OP_COMPONENT_HEIGHT) return node.bounds_h;
+      return node.bounds_x;
+    case OP_FIELD_TRANSFORM:
+      if (component == OP_COMPONENT_TRANSLATION_X) return node.transform[12];
+      if (component == OP_COMPONENT_TRANSLATION_Y) return node.transform[13];
+      if (component == OP_COMPONENT_TRANSLATION_Z) return node.transform[14];
+      if (component == OP_COMPONENT_SCALE || component == OP_COMPONENT_SCALE_X) return node.transform[0];
+      if (component == OP_COMPONENT_SCALE_Y) return node.transform[5];
+      if (component == OP_COMPONENT_SCALE_Z) return node.transform[10];
+      return 0.0;
+    default:
+      return 0.0;
+  }
+}
+
+void applyScalarField(LayerNode& node, uint32_t field_id, uint32_t component, double val, bool additive) {
+  if (!std::isfinite(val)) return;
+  switch (field_id) {
+    case OP_FIELD_OPACITY:
+      node.opacity = std::clamp(additive ? (node.opacity + val) : val, 0.0, 1.0);
+      break;
+    case OP_FIELD_CORNER_RADIUS:
+      node.corner_radius = std::max(0.0, additive ? (node.corner_radius + val) : val);
+      break;
+    case OP_FIELD_BORDER_WIDTH:
+      node.border_width = std::max(0.0, additive ? (node.border_width + val) : val);
+      break;
+    case OP_FIELD_Z_POSITION:
+      node.z_position = additive ? (node.z_position + val) : val;
+      break;
+    case OP_FIELD_SHADOW_OPACITY:
+      node.shadow_opacity = std::clamp(additive ? (node.shadow_opacity + val) : val, 0.0, 1.0);
+      break;
+    case OP_FIELD_SHADOW_RADIUS:
+      node.shadow_radius = std::max(0.0, additive ? (node.shadow_radius + val) : val);
+      break;
+    case OP_FIELD_POSITION:
+      if (component == OP_COMPONENT_Y) {
+        node.pos_y = additive ? (node.pos_y + val) : val;
+      } else {
+        node.pos_x = additive ? (node.pos_x + val) : val;
+      }
+      break;
+    case OP_FIELD_BOUNDS:
+      if (component == OP_COMPONENT_X) node.bounds_x = additive ? (node.bounds_x + val) : val;
+      else if (component == OP_COMPONENT_Y) node.bounds_y = additive ? (node.bounds_y + val) : val;
+      else if (component == OP_COMPONENT_WIDTH) node.bounds_w = std::max(0.0, additive ? (node.bounds_w + val) : val);
+      else if (component == OP_COMPONENT_HEIGHT) node.bounds_h = std::max(0.0, additive ? (node.bounds_h + val) : val);
+      break;
+    case OP_FIELD_TRANSFORM: {
+      const auto mat = transformFunctionMatrix(component, val);
+      node.transform = additive ? concat3D(mat, node.transform) : mat;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+std::vector<double> evaluateAnimVector(
+    const LayerAnimation& a,
+    const AnimEvalState& st,
+    const std::vector<double>& model_val) {
+  auto lerpVec = [](const std::vector<double>& u, const std::vector<double>& v, double p) {
+    const size_t n = std::min(u.size(), v.size());
+    std::vector<double> out(n, 0.0);
+    for (size_t i = 0; i < n; ++i) out[i] = u[i] + (v[i] - u[i]) * p;
+    return out;
+  };
+
+  if (a.kind == OP_ANIM_KEYFRAME && !a.kf_values.empty()) {
+    const size_t count = a.kf_values.size();
+    if (count == 1) return a.kf_values[0].comps;
+    std::vector<double> times(count, 0.0);
+    if (a.kf_times.size() == count) {
+      times = a.kf_times;
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        times[i] = static_cast<double>(i) / static_cast<double>(count - 1);
+      }
+    }
+    const double f = st.fraction;
+    if (f <= times.front()) return a.kf_values.front().comps;
+    if (f >= times.back()) return a.kf_values.back().comps;
+    for (size_t i = 0; i + 1 < count; ++i) {
+      if (f >= times[i] && f <= times[i + 1]) {
+        const double span = times[i + 1] - times[i];
+        double local_p = (span > 0.0) ? ((f - times[i]) / span) : 1.0;
+        if (a.calculation_mode == OP_CALCULATION_DISCRETE) {
+          return a.kf_values[i].comps;
+        }
+        if (i < a.kf_timings.size()) {
+          local_p = cubicBezierEase(local_p, a.kf_timings[i]);
+        }
+        return lerpVec(a.kf_values[i].comps, a.kf_values[i + 1].comps, local_p);
+      }
+    }
+    return a.kf_values.back().comps;
+  }
+
+  std::vector<double> from = model_val;
+  std::vector<double> to = model_val;
+  if (a.has_from && a.has_to) {
+    from = a.from.comps;
+    to = a.to.comps;
+  } else if (a.has_from && a.has_by) {
+    from = a.from.comps;
+    to = from;
+    for (size_t i = 0; i < std::min(to.size(), a.by.comps.size()); ++i) to[i] += a.by.comps[i];
+  } else if (a.has_by && a.has_to) {
+    to = a.to.comps;
+    from = to;
+    for (size_t i = 0; i < std::min(from.size(), a.by.comps.size()); ++i) from[i] -= a.by.comps[i];
+  } else if (a.has_from) {
+    from = a.from.comps;
+  } else if (a.has_to) {
+    to = a.to.comps;
+  } else if (a.has_by) {
+    to = from;
+    for (size_t i = 0; i < std::min(to.size(), a.by.comps.size()); ++i) to[i] += a.by.comps[i];
+  }
+
+  double p = 0.0;
+  if (a.kind == OP_ANIM_SPRING) {
+    p = springProgress(st.iteration_time, a.spring[0], a.spring[1], a.spring[2], a.spring[3]);
+  } else {
+    p = cubicBezierEase(st.fraction, a.timing);
+  }
+  return lerpVec(from, to, p);
+}
+
+void applyAnimationToLayer(LayerNode& node, const LayerNode& model, const LayerAnimation& a, const AnimEvalState& st) {
+  const bool additive = (a.flags & OP_ANIM_FLAG_ADDITIVE) != 0;
+  if (a.component != OP_COMPONENT_ALL) {
+    const double base_val = extractScalarField(model, a.field, a.component);
+    const auto evaluated = evaluateAnimVector(a, st, {base_val});
+    if (!evaluated.empty()) {
+      applyScalarField(node, a.field, a.component, evaluated[0], additive);
+    }
+    return;
+  }
+  switch (a.field) {
+    case OP_FIELD_OPACITY:
+    case OP_FIELD_CORNER_RADIUS:
+    case OP_FIELD_BORDER_WIDTH:
+    case OP_FIELD_Z_POSITION:
+    case OP_FIELD_SHADOW_OPACITY:
+    case OP_FIELD_SHADOW_RADIUS: {
+      const double base_val = extractScalarField(model, a.field, OP_COMPONENT_ALL);
+      const auto ev = evaluateAnimVector(a, st, {base_val});
+      if (!ev.empty()) applyScalarField(node, a.field, OP_COMPONENT_ALL, ev[0], additive);
+      break;
+    }
+    case OP_FIELD_POSITION: {
+      const auto ev = evaluateAnimVector(a, st, {model.pos_x, model.pos_y});
+      if (ev.size() >= 2) {
+        node.pos_x = additive ? (node.pos_x + ev[0]) : ev[0];
+        node.pos_y = additive ? (node.pos_y + ev[1]) : ev[1];
+      }
+      break;
+    }
+    case OP_FIELD_BOUNDS: {
+      const auto ev = evaluateAnimVector(a, st, {model.bounds_x, model.bounds_y, model.bounds_w, model.bounds_h});
+      if (ev.size() >= 4) {
+        node.bounds_x = additive ? (node.bounds_x + ev[0]) : ev[0];
+        node.bounds_y = additive ? (node.bounds_y + ev[1]) : ev[1];
+        node.bounds_w = std::max(0.0, additive ? (node.bounds_w + ev[2]) : ev[2]);
+        node.bounds_h = std::max(0.0, additive ? (node.bounds_h + ev[3]) : ev[3]);
+      }
+      break;
+    }
+    case OP_FIELD_BACKGROUND_COLOR: {
+      const auto ev = evaluateAnimVector(a, st, {model.background_color.r, model.background_color.g, model.background_color.b, model.background_color.a});
+      if (ev.size() >= 4) {
+        node.background_color.r = std::clamp(additive ? (node.background_color.r + ev[0]) : ev[0], 0.0, 1.0);
+        node.background_color.g = std::clamp(additive ? (node.background_color.g + ev[1]) : ev[1], 0.0, 1.0);
+        node.background_color.b = std::clamp(additive ? (node.background_color.b + ev[2]) : ev[2], 0.0, 1.0);
+        node.background_color.a = std::clamp(additive ? (node.background_color.a + ev[3]) : ev[3], 0.0, 1.0);
+      }
+      break;
+    }
+    case OP_FIELD_TRANSFORM: {
+      std::vector<double> mvec(model.transform.begin(), model.transform.end());
+      const auto ev = evaluateAnimVector(a, st, mvec);
+      if (ev.size() >= 16) {
+        std::array<double, 16> mat{};
+        for (size_t i = 0; i < 16; ++i) mat[i] = ev[i];
+        node.transform = additive ? concat3D(mat, node.transform) : mat;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+bool readTypedAnimValue(BinaryReader& r, AnimValue& out) {
+  uint32_t vtype = 0;
+  if (!r.readU32(vtype)) return false;
+  out.type = vtype;
+  out.comps.clear();
+  switch (vtype) {
+    case OP_VT_U32: {
+      uint32_t v = 0;
+      if (!r.readU32(v)) return false;
+      out.comps.push_back(static_cast<double>(v));
+      return true;
+    }
+    case OP_VT_F64: {
+      double v = 0.0;
+      if (!r.readF64(v)) return false;
+      out.comps.push_back(v);
+      return true;
+    }
+    case OP_VT_VEC2: {
+      out.comps.resize(2);
+      return r.readF64(out.comps[0]) && r.readF64(out.comps[1]);
+    }
+    case OP_VT_RECT:
+    case OP_VT_COLOR: {
+      out.comps.resize(4);
+      for (size_t i = 0; i < 4; ++i) {
+        if (!r.readF64(out.comps[i])) return false;
+      }
+      return true;
+    }
+    case OP_VT_TRANSFORM3D: {
+      out.comps.resize(16);
+      for (size_t i = 0; i < 16; ++i) {
+        if (!r.readF64(out.comps[i])) return false;
+      }
+      return true;
+    }
+    case OP_VT_BYTES: {
+      std::vector<uint8_t> tmp;
+      return r.readBytes(tmp);
+    }
+    default:
+      return false;
+  }
+}
+
+bool readAnimationRecord(BinaryReader& r, uint32_t& out_layer_id, LayerAnimation& out) {
+  uint32_t raw_flags = 0;
+  if (!r.readU32(out_layer_id) || !r.readString(out.key) ||
+      !r.readU16(out.field) || !r.readU8(out.component) || !r.readU8(out.kind) ||
+      !r.readU32(raw_flags) || !r.readU32(out.fill_mode) || !r.readU32(out.calculation_mode) ||
+      !r.readF64(out.begin_time) || !r.readF64(out.duration) || !r.readF64(out.speed) ||
+      !r.readF64(out.time_offset) || !r.readF64(out.repeat_count) || !r.readF64(out.repeat_duration)) {
+    return false;
+  }
+  const uint32_t has_value_mask =
+      OP_ANIM_FLAG_HAS_FROM | OP_ANIM_FLAG_HAS_TO | OP_ANIM_FLAG_HAS_BY | OP_ANIM_FLAG_HAS_KEY_TIMES;
+  out.flags = raw_flags & ~has_value_mask;
+  for (size_t i = 0; i < 4; ++i) {
+    if (!r.readF64(out.timing[i])) return false;
+  }
+  for (size_t i = 0; i < 4; ++i) {
+    if (!r.readF64(out.spring[i])) return false;
+  }
+  if (out.kind == OP_ANIM_KEYFRAME) {
+    uint32_t count = 0;
+    if (!r.readU32(count)) return false;
+    out.kf_values.resize(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!readTypedAnimValue(r, out.kf_values[i])) return false;
+    }
+    if (raw_flags & OP_ANIM_FLAG_HAS_KEY_TIMES) {
+      out.kf_times.resize(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        if (!r.readF64(out.kf_times[i])) return false;
+      }
+    }
+    uint32_t timings_count = 0;
+    if (!r.readU32(timings_count)) return false;
+    out.kf_timings.resize(timings_count);
+    for (uint32_t i = 0; i < timings_count; ++i) {
+      for (size_t j = 0; j < 4; ++j) {
+        if (!r.readF64(out.kf_timings[i][j])) return false;
+      }
+    }
+  } else {
+    if (raw_flags & OP_ANIM_FLAG_HAS_FROM) {
+      out.has_from = true;
+      if (!readTypedAnimValue(r, out.from)) return false;
+    }
+    if (raw_flags & OP_ANIM_FLAG_HAS_TO) {
+      out.has_to = true;
+      if (!readTypedAnimValue(r, out.to)) return false;
+    }
+    if (raw_flags & OP_ANIM_FLAG_HAS_BY) {
+      out.has_by = true;
+      if (!readTypedAnimValue(r, out.by)) return false;
+    }
+  }
+  return true;
+}
+
 // Combined decoded SkImage + glyph/CoreText paragraph bitmap LRU cache (<= 128 MB)
 struct CombinedCacheEntry {
   uint64_t key = 0;
@@ -786,7 +1335,15 @@ struct op_compositor {
   float scale = 1.0f;
 
   std::unordered_map<uint32_t, openpeach::LayerNode> layers;
+  std::unordered_map<uint32_t, std::vector<openpeach::LayerAnimation>> layer_animations;
+  std::unordered_map<uint32_t, std::vector<openpeach::SharedValueBinding>> layer_sv_bindings;
+  std::unordered_map<uint32_t, openpeach::LayerNode> presented_layers;
   uint32_t root_layer_id = 0;
+
+  // Caller-owned lock-free SharedArrayBuffer (OPSV header + Float64Array slots)
+  const uint8_t* sab_ptr = nullptr;
+  size_t sab_byte_len = 0;
+  std::vector<double> sv_snapshot;
 
   // Combined decoded SkImage + glyph/paragraph LRU cache (<= 128 MB)
   openpeach::CombinedLruCache lru_cache{OP_COMP_DEFAULT_CACHE_BUDGET_BYTES};
@@ -936,6 +1493,9 @@ struct op_compositor {
               if (cit != layers.end()) cit->second.parent_id = 0;
             }
             layers.erase(it);
+            layer_animations.erase(layer_id);
+            layer_sv_bindings.erase(layer_id);
+            presented_layers.erase(layer_id);
             if (root_layer_id == layer_id) root_layer_id = 0;
           }
           break;
@@ -1363,8 +1923,48 @@ struct op_compositor {
           node.visual_version += 1;
           break;
         }
-        case OP_CODE_ADD_ANIMATION:
-        case OP_CODE_REMOVE_ANIMATION:
+        case OP_CODE_ADD_ANIMATION: {
+          uint32_t layer_id = 0;
+          openpeach::LayerAnimation anim;
+          if (!openpeach::readAnimationRecord(rec, layer_id, anim)) {
+            return OP_COMP_ERR_INVALID_COMMIT;
+          }
+          if (layers.find(layer_id) == layers.end()) {
+            return OP_COMP_ERR_INVALID_COMMIT;
+          }
+          auto& vec = layer_animations[layer_id];
+          vec.erase(
+              std::remove_if(vec.begin(), vec.end(),
+                             [&](const openpeach::LayerAnimation& existing) {
+                               return existing.key == anim.key;
+                             }),
+              vec.end());
+          vec.push_back(std::move(anim));
+          break;
+        }
+        case OP_CODE_REMOVE_ANIMATION: {
+          uint32_t layer_id = 0;
+          std::string key;
+          if (!rec.readU32(layer_id) || !rec.readString(key)) {
+            return OP_COMP_ERR_INVALID_COMMIT;
+          }
+          auto ait = layer_animations.find(layer_id);
+          if (ait != layer_animations.end()) {
+            if (key.empty()) {
+              layer_animations.erase(ait);
+            } else {
+              auto& vec = ait->second;
+              vec.erase(
+                  std::remove_if(vec.begin(), vec.end(),
+                                 [&](const openpeach::LayerAnimation& existing) {
+                                   return existing.key == key;
+                                 }),
+                  vec.end());
+              if (vec.empty()) layer_animations.erase(ait);
+            }
+          }
+          break;
+        }
         default:
           break;
       }
@@ -1391,6 +1991,169 @@ struct op_compositor {
     return sorted;
   }
 
+  void pollSharedValues() {
+    if (!sab_ptr || sab_byte_len < OP_COMP_SV_HEADER_BYTES) {
+      sv_snapshot.clear();
+      return;
+    }
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint32_t capacity = 0;
+    std::memcpy(&magic, sab_ptr + 0, 4);
+    std::memcpy(&version, sab_ptr + 4, 4);
+    std::memcpy(&capacity, sab_ptr + 8, 4);
+    if (magic != OP_COMP_SV_MAGIC || version != OP_COMP_SV_VERSION || capacity == 0) {
+      return;
+    }
+    const size_t max_slots = (sab_byte_len - OP_COMP_SV_HEADER_BYTES) / sizeof(double);
+    const size_t count = std::min(static_cast<size_t>(capacity), max_slots);
+    if (count == 0) return;
+
+    if (sv_snapshot.size() != count) {
+      sv_snapshot.assign(count, 0.0);
+    }
+
+    const auto* seq_ptr = reinterpret_cast<const uint32_t*>(sab_ptr + 16);
+    const double* slots_ptr = reinterpret_cast<const double*>(sab_ptr + OP_COMP_SV_HEADER_BYTES);
+    std::vector<double> tmp(count, 0.0);
+
+    for (int attempt = 0; attempt < 64; ++attempt) {
+      const uint32_t seq1 = __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE);
+      if ((seq1 & 1u) != 0u) {
+        continue;
+      }
+      std::memcpy(tmp.data(), slots_ptr, count * sizeof(double));
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      const uint32_t seq2 = __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE);
+      if (seq1 == seq2) {
+        sv_snapshot.swap(tmp);
+        return;
+      }
+    }
+  }
+
+  openpeach::LayerNode evaluatePresentationForLayer(
+      const openpeach::LayerNode& model,
+      double frame_time_sec,
+      uint32_t* out_active_count,
+      bool prune_finished) {
+    openpeach::LayerNode pres = model;
+    uint32_t active_for_layer = 0;
+
+    auto ait = layer_animations.find(model.id);
+    if (ait != layer_animations.end()) {
+      auto& vec = ait->second;
+      for (auto it = vec.begin(); it != vec.end();) {
+        const auto st = openpeach::evaluateAnimState(*it, frame_time_sec);
+        if (st.status == openpeach::AnimEvalStatus::Finished) {
+          if (prune_finished && (it->flags & OP_ANIM_FLAG_REMOVED_ON_COMPLETION)) {
+            it = vec.erase(it);
+            continue;
+          }
+          ++it;
+          continue;
+        }
+        if (st.status == openpeach::AnimEvalStatus::Active) {
+          openpeach::applyAnimationToLayer(pres, model, *it, st);
+          active_for_layer += 1;
+        }
+        ++it;
+      }
+      if (prune_finished && vec.empty()) {
+        layer_animations.erase(ait);
+      }
+    }
+
+    auto bit = layer_sv_bindings.find(model.id);
+    if (bit != layer_sv_bindings.end() && !sv_snapshot.empty()) {
+      bool transform_touched = false;
+      std::array<double, 16> composed_transform = pres.transform;
+      for (const auto& b : bit->second) {
+        if (b.slot_index >= sv_snapshot.size()) continue;
+        const double raw = sv_snapshot[b.slot_index];
+        const double val = openpeach::evaluateSharedValueOp(b, raw);
+        if (b.field_id == OP_FIELD_TRANSFORM && b.component != OP_COMPONENT_ALL) {
+          const auto mat = openpeach::transformFunctionMatrix(b.component, val);
+          composed_transform =
+              transform_touched ? openpeach::concat3D(composed_transform, mat) : mat;
+          transform_touched = true;
+        } else {
+          openpeach::applyScalarField(pres, b.field_id, b.component, val, false);
+        }
+        active_for_layer += 1;
+      }
+      if (transform_touched) {
+        pres.transform = composed_transform;
+      }
+    }
+
+    if (out_active_count) *out_active_count = active_for_layer;
+    return pres;
+  }
+
+  void evaluateAllPresentations(double frame_time_sec) {
+    pollSharedValues();
+    presented_layers.clear();
+    uint32_t total_active = 0;
+
+    std::vector<uint32_t> animated_ids;
+    animated_ids.reserve(layer_animations.size() + layer_sv_bindings.size());
+    for (const auto& kv : layer_animations) animated_ids.push_back(kv.first);
+    for (const auto& kv : layer_sv_bindings) {
+      if (layer_animations.find(kv.first) == layer_animations.end()) {
+        animated_ids.push_back(kv.first);
+      }
+    }
+
+    for (uint32_t id : animated_ids) {
+      auto lit = layers.find(id);
+      if (lit == layers.end()) continue;
+      uint32_t active_for_layer = 0;
+      openpeach::LayerNode pres =
+          evaluatePresentationForLayer(lit->second, frame_time_sec, &active_for_layer, true);
+      total_active += active_for_layer;
+      if (active_for_layer > 0) {
+        presented_layers[id] = std::move(pres);
+      }
+    }
+    stats.active_anim_count = total_active;
+  }
+
+  openpeach::LayerNode* findEffectiveLayerMut(uint32_t layer_id) {
+    auto pit = presented_layers.find(layer_id);
+    if (pit != presented_layers.end()) return &pit->second;
+    auto lit = layers.find(layer_id);
+    if (lit != layers.end()) return &lit->second;
+    return nullptr;
+  }
+
+  const openpeach::LayerNode* findEffectiveLayer(uint32_t layer_id) const {
+    auto pit = presented_layers.find(layer_id);
+    if (pit != presented_layers.end()) return &pit->second;
+    auto lit = layers.find(layer_id);
+    if (lit != layers.end()) return &lit->second;
+    return nullptr;
+  }
+
+  static void fillPresentationStruct(
+      const openpeach::LayerNode& pres,
+      uint32_t active_anim_count,
+      op_comp_presentation_t* out_pres) {
+    if (!out_pres) return;
+    out_pres->layer_id = pres.id;
+    out_pres->active_anim_count = active_anim_count;
+    out_pres->opacity = pres.opacity;
+    out_pres->pos_x = pres.pos_x;
+    out_pres->pos_y = pres.pos_y;
+    out_pres->bounds_x = pres.bounds_x;
+    out_pres->bounds_y = pres.bounds_y;
+    out_pres->bounds_w = pres.bounds_w;
+    out_pres->bounds_h = pres.bounds_h;
+    for (size_t i = 0; i < 16; ++i) {
+      out_pres->transform[i] = pres.transform[i];
+    }
+  }
+
   // Collect world bounds and metadata for every visible layer (Invariants 1, 3, 4)
   SkIRect collectFrameRecordsRecursive(
       uint32_t layer_id,
@@ -1398,9 +2161,9 @@ struct op_compositor {
       const SkM44& parent_world,
       const SkIRect& parent_clip,
       std::unordered_map<uint32_t, openpeach::FrameLayerRecord>& out_records) {
-    auto it = layers.find(layer_id);
-    if (it == layers.end()) return SkIRect::MakeEmpty();
-    const openpeach::LayerNode& node = it->second;
+    const openpeach::LayerNode* node_ptr = findEffectiveLayer(layer_id);
+    if (!node_ptr) return SkIRect::MakeEmpty();
+    const openpeach::LayerNode& node = *node_ptr;
     if (node.hidden || node.opacity <= 0.0) return SkIRect::MakeEmpty();
 
     const SkM44 layer_world = parent_world * openpeach::computeLocalLayerMatrix(node);
@@ -1765,9 +2528,9 @@ struct op_compositor {
       uint32_t layer_id,
       const SkIRect& dirty_clip,
       const std::unordered_map<uint32_t, openpeach::FrameLayerRecord>& frame_records) {
-    auto it = layers.find(layer_id);
-    if (it == layers.end()) return;
-    openpeach::LayerNode& node = it->second;
+    openpeach::LayerNode* node_ptr = findEffectiveLayerMut(layer_id);
+    if (!node_ptr) return;
+    openpeach::LayerNode& node = *node_ptr;
     if (node.hidden || node.opacity <= 0.0) return;
 
     // Cull entire subtree if its physical world bounds don't intersect the dirty rect
@@ -1958,6 +2721,9 @@ struct op_compositor {
         static_cast<int32_t>(width), static_cast<int32_t>(height));
     const SkM44 root_world = SkM44::Scale(
         static_cast<SkScalar>(scale), static_cast<SkScalar>(scale), 1.0f);
+
+    // 0. Poll lock-free SharedArrayBuffer & evaluate OPCM animations at frame_time_sec
+    evaluateAllPresentations(frame_time_sec);
 
     // 1. Collect current frame world bounds & metadata (Invariants 1 & 3)
     std::unordered_map<uint32_t, openpeach::FrameLayerRecord> curr_records;
@@ -2163,6 +2929,12 @@ OP_COMP_API op_comp_handle_t op_comp_create(
 
 OP_COMP_API void op_comp_destroy(op_comp_handle_t handle) {
   if (!handle) return;
+  handle->sab_ptr = nullptr;
+  handle->sab_byte_len = 0;
+  handle->sv_snapshot.clear();
+  handle->layer_animations.clear();
+  handle->layer_sv_bindings.clear();
+  handle->presented_layers.clear();
   handle->lru_cache.clear();
   handle->layers.clear();
   handle->prev_frame_records.clear();
@@ -2443,6 +3215,178 @@ OP_COMP_API int32_t op_comp_set_cache_budget(
   }
   handle->lru_cache.setBudget(budget_bytes);
   handle->syncCacheStats();
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_attach_shared_values(
+    op_comp_handle_t handle,
+    const uint8_t* sab_ptr,
+    size_t sab_byte_len) {
+  if (!handle || !sab_ptr || sab_byte_len < OP_COMP_SV_HEADER_BYTES) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  std::memcpy(&magic, sab_ptr + 0, 4);
+  std::memcpy(&version, sab_ptr + 4, 4);
+  if (magic != OP_COMP_SV_MAGIC || version != OP_COMP_SV_VERSION) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  handle->sab_ptr = sab_ptr;
+  handle->sab_byte_len = sab_byte_len;
+  handle->pollSharedValues();
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_detach_shared_values(op_comp_handle_t handle) {
+  if (!handle) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  handle->sab_ptr = nullptr;
+  handle->sab_byte_len = 0;
+  handle->sv_snapshot.clear();
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_bind_shared_value(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    uint32_t field_id,
+    uint32_t component,
+    uint32_t slot_index,
+    uint32_t op_kind,
+    double scale,
+    double bias,
+    const double* input_range,
+    const double* output_range,
+    uint32_t range_count,
+    uint32_t extrapolate_left,
+    uint32_t extrapolate_right) {
+  if (!handle || handle->layers.find(layer_id) == handle->layers.end()) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  if (!std::isfinite(scale) || !std::isfinite(bias)) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  if (op_kind == OP_COMP_SV_OP_INTERPOLATE &&
+      (range_count == 0 || !input_range || !output_range)) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+
+  openpeach::SharedValueBinding binding;
+  binding.field_id = field_id;
+  binding.component = component;
+  binding.slot_index = slot_index;
+  binding.op_kind = op_kind;
+  binding.scale = scale;
+  binding.bias = bias;
+  binding.extrapolate_left = extrapolate_left;
+  binding.extrapolate_right = extrapolate_right;
+  if (op_kind == OP_COMP_SV_OP_INTERPOLATE && range_count > 0) {
+    binding.input_range.assign(input_range, input_range + range_count);
+    binding.output_range.assign(output_range, output_range + range_count);
+  }
+
+  auto& vec = handle->layer_sv_bindings[layer_id];
+  vec.erase(
+      std::remove_if(vec.begin(), vec.end(),
+                     [&](const openpeach::SharedValueBinding& b) {
+                       return b.field_id == field_id && b.component == component;
+                     }),
+      vec.end());
+  vec.push_back(std::move(binding));
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_unbind_layer_shared_values(
+    op_comp_handle_t handle,
+    uint32_t layer_id) {
+  if (!handle) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  handle->layer_sv_bindings.erase(layer_id);
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_get_presentation_layer(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    double frame_time_sec,
+    op_comp_presentation_t* out_pres) {
+  if (!handle || !out_pres || !std::isfinite(frame_time_sec)) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  auto it = handle->layers.find(layer_id);
+  if (it == handle->layers.end()) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  handle->pollSharedValues();
+  uint32_t active_count = 0;
+  const openpeach::LayerNode pres =
+      handle->evaluatePresentationForLayer(it->second, frame_time_sec, &active_count, false);
+  op_compositor::fillPresentationStruct(pres, active_count, out_pres);
+  return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_cancel_animation(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    const char* key,
+    double frame_time_sec,
+    op_comp_presentation_t* out_pres) {
+  if (!handle || !std::isfinite(frame_time_sec)) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  auto it = handle->layers.find(layer_id);
+  if (it == handle->layers.end()) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  handle->pollSharedValues();
+  uint32_t active_before = 0;
+  openpeach::LayerNode frozen =
+      handle->evaluatePresentationForLayer(it->second, frame_time_sec, &active_before, false);
+
+  // Freeze the model layer's animatable fields to exact current presentation() values
+  it->second.opacity = frozen.opacity;
+  it->second.pos_x = frozen.pos_x;
+  it->second.pos_y = frozen.pos_y;
+  it->second.bounds_x = frozen.bounds_x;
+  it->second.bounds_y = frozen.bounds_y;
+  it->second.bounds_w = frozen.bounds_w;
+  it->second.bounds_h = frozen.bounds_h;
+  it->second.transform = frozen.transform;
+  it->second.corner_radius = frozen.corner_radius;
+  it->second.background_color = frozen.background_color;
+  it->second.border_width = frozen.border_width;
+  it->second.z_position = frozen.z_position;
+  it->second.shadow_opacity = frozen.shadow_opacity;
+  it->second.shadow_radius = frozen.shadow_radius;
+  it->second.visual_version += 1;
+
+  const std::string key_str = key ? std::string(key) : std::string();
+  auto ait = handle->layer_animations.find(layer_id);
+  if (ait != handle->layer_animations.end()) {
+    if (key_str.empty()) {
+      handle->layer_animations.erase(ait);
+    } else {
+      auto& vec = ait->second;
+      vec.erase(
+          std::remove_if(vec.begin(), vec.end(),
+                         [&](const openpeach::LayerAnimation& a) {
+                           return a.key == key_str;
+                         }),
+          vec.end());
+      if (vec.empty()) handle->layer_animations.erase(ait);
+    }
+  }
+  if (key_str.empty()) {
+    handle->layer_sv_bindings.erase(layer_id);
+  }
+  handle->presented_layers.erase(layer_id);
+
+  if (out_pres) {
+    op_compositor::fillPresentationStruct(it->second, 0u, out_pres);
+  }
   return OP_COMP_OK;
 }
 

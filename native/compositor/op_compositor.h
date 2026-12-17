@@ -215,6 +215,107 @@ OP_COMP_API int32_t op_comp_set_cache_budget(
     op_comp_handle_t handle,
     uint64_t budget_bytes);
 
+/* SharedArrayBuffer lock-free shared-value table header constants ('OPSV') */
+#define OP_COMP_SV_MAGIC        (0x5653504FU)
+#define OP_COMP_SV_VERSION      (1U)
+#define OP_COMP_SV_HEADER_BYTES (32U)
+
+/* Shared-value binding operations */
+enum op_comp_sv_op_t {
+  OP_COMP_SV_OP_IDENTITY = 0,
+  OP_COMP_SV_OP_AFFINE = 1,
+  OP_COMP_SV_OP_INTERPOLATE = 2,
+};
+
+/* Extrapolation modes for OP_COMP_SV_OP_INTERPOLATE */
+enum op_comp_extrapolate_t {
+  OP_COMP_EXTRAPOLATE_EXTEND = 0,
+  OP_COMP_EXTRAPOLATE_CLAMP = 1,
+  OP_COMP_EXTRAPOLATE_IDENTITY = 2,
+};
+
+/**
+ * Fixed-layout presentation snapshot of a layer at `frame_time_sec`.
+ * Total size: 192 bytes, naturally 8-byte aligned.
+ */
+typedef struct op_comp_presentation_t {
+  uint32_t layer_id;          /* offset 0 */
+  uint32_t active_anim_count; /* offset 4 */
+  double opacity;             /* offset 8 */
+  double pos_x;               /* offset 16 */
+  double pos_y;               /* offset 24 */
+  double bounds_x;            /* offset 32 */
+  double bounds_y;            /* offset 40 */
+  double bounds_w;            /* offset 48 */
+  double bounds_h;            /* offset 56 */
+  double transform[16];       /* offset 64..191 (column-major 4x4) */
+} op_comp_presentation_t;
+
+/**
+ * Attaches a caller-owned SharedArrayBuffer containing a lock-free OPSV header
+ * + Float64Array shared-value slots polled by the compositor at 120Hz.
+ * Caller must keep the buffer alive until `op_comp_detach_shared_values` or
+ * `op_comp_destroy`.
+ */
+OP_COMP_API int32_t op_comp_attach_shared_values(
+    op_comp_handle_t handle,
+    const uint8_t* sab_ptr,
+    size_t sab_byte_len);
+
+/**
+ * Detaches any previously attached shared-value SharedArrayBuffer.
+ */
+OP_COMP_API int32_t op_comp_detach_shared_values(op_comp_handle_t handle);
+
+/**
+ * Binds a shared-value slot in the attached SharedArrayBuffer to a layer field
+ * (and optional transform/rect/vec2 component) with identity, affine, or
+ * piecewise-linear interpolate mapping evaluated on the compositor thread.
+ */
+OP_COMP_API int32_t op_comp_bind_shared_value(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    uint32_t field_id,
+    uint32_t component,
+    uint32_t slot_index,
+    uint32_t op_kind,
+    double scale,
+    double bias,
+    const double* input_range,
+    const double* output_range,
+    uint32_t range_count,
+    uint32_t extrapolate_left,
+    uint32_t extrapolate_right);
+
+/**
+ * Removes all shared-value bindings for `layer_id`.
+ */
+OP_COMP_API int32_t op_comp_unbind_layer_shared_values(
+    op_comp_handle_t handle,
+    uint32_t layer_id);
+
+/**
+ * Evaluates and returns the presentation values of `layer_id` at `frame_time_sec`
+ * (including active OPCM animations and lock-free SharedArrayBuffer bindings).
+ */
+OP_COMP_API int32_t op_comp_get_presentation_layer(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    double frame_time_sec,
+    op_comp_presentation_t* out_pres);
+
+/**
+ * Cancels an animation (`key`, or all animations when `key` is NULL/empty) on
+ * `layer_id`, freezing its model state to the exact current `presentation()`
+ * value at `frame_time_sec` and optionally returning the frozen snapshot.
+ */
+OP_COMP_API int32_t op_comp_cancel_animation(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    const char* key,
+    double frame_time_sec,
+    op_comp_presentation_t* out_pres);
+
 #ifdef __cplusplus
 }
 #endif
