@@ -2,12 +2,14 @@ import { describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  renderLandmarksAppWithSkia,
-  type SwiftUISceneNode,
-} from '../../core/src/landmarks-runner.ts';
+  loadSwiftUIProject,
+  renderSwiftUISceneWithSkia,
+} from '../../core/src/swiftui-project-runtime.ts';
+import type { SwiftUISceneNode } from '../../core/src/swiftui-engine.ts';
 import { gradeAgainstSimulator } from '../src/simctl-oracle.ts';
 
 const PROJECT_ROOT = path.resolve(import.meta.dir, '../../..');
+const LANDMARKS_DIR = path.join(PROJECT_ROOT, 'external-apps/SwiftUI-Landmarks');
 const EVIDENCE_DIR = path.join(
   PROJECT_ROOT,
   '.omo/ulw-loop/openpeach-peach-parity-20261215-2108/evidence'
@@ -50,17 +52,20 @@ describe('M3 — Unmodified SwiftUI-Landmarks on OpenPeach Clean-Room SDK', () =
     async () => {
       expect(fs.existsSync(SIM_LIST_PNG)).toBe(true);
 
-      const output = await renderLandmarksAppWithSkia({
-        projectRoot: PROJECT_ROOT,
-        sceneOutPath: SCENE_OUT_PATH,
+      const runtime = await loadSwiftUIProject(LANDMARKS_DIR);
+      const scene = runtime.handle.render();
+      fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+      await Bun.write(SCENE_OUT_PATH, JSON.stringify(scene));
+      const output = await renderSwiftUISceneWithSkia(runtime, scene, {
         pngOutPath: OPENPEACH_LIST_PNG,
+        mapTileCacheDir: path.join(PROJECT_ROOT, '.cache', 'map-tiles'),
       });
 
       // 1. Validate real SwiftUI SceneTree JSON emitted by compiled unmodified LandmarksApp
-      expect(output.scene.sdk).toBe('OpenPeachSwiftUI');
-      expect(output.scene.app).toBe('LandmarksApp');
+      expect(scene.sdk).toBe('OpenPeachSwiftUI');
+      expect(scene.app).toBe('LandmarksApp');
 
-      const navSplit = findNode(output.scene.root, 'NavigationSplitView');
+      const navSplit = findNode(scene.root, 'NavigationSplitView');
       expect(navSplit).not.toBeNull();
       expect(navSplit?.navigationTitle).toBe('Landmarks');
 

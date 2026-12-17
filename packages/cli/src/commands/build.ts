@@ -704,7 +704,7 @@ export function createBrowserRuntimeSplitPlugin(
       build.onResolve(
         {
           filter:
-            /^\.\/(rn-runner|bundler|native-module-compiler|stickersmash-runner|project-resolver|bridges\/registry)\.ts$/,
+            /^\.\/(rn-runner|bundler|native-module-compiler|project-resolver|bridges\/registry)\.ts$/,
         },
         (args) => {
           if (args.importer === rnIndexPath) {
@@ -724,13 +724,6 @@ export function createBrowserRuntimeSplitPlugin(
           export const bundleReactNativeApp = undefined;
           export const applyReactNativeFlexLayout = undefined;
           export const runReactNativeApp = undefined;
-          export const SIMCTL_LOCK_PATH = undefined;
-          export const DEFAULT_SIM_UDID = undefined;
-          export const DEFAULT_EVIDENCE_DIR = undefined;
-          export const compileAndLoadExpoHapticsModule = undefined;
-          export const bundleStickerSmashApp = undefined;
-          export const captureStickerSmashSimulatorBaseline = undefined;
-          export const runStickerSmashApp = undefined;
           export const DEFAULT_ASSET_HTTP_PREFIX = undefined;
           export const STATIC_ASSET_MIME_TYPES = undefined;
           export const ProjectResolutionError = undefined;

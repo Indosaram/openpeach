@@ -297,7 +297,7 @@ export function createMetroCompatPlugin(
       // Exclude host-side runner/oracle/compiler/reconciler/project-resolver re-exports when bundling a mobile RN app
       // so app bundles stay pure RN runtime without pulling in host CanvasKit/simctl/reconciler/fs.
       build.onResolve(
-        { filter: /^\.\/(rn-runner|bundler|native-module-compiler|reconciler|stickersmash-runner|project-resolver)\.ts$/ },
+        { filter: /^\.\/(rn-runner|bundler|native-module-compiler|reconciler|project-resolver)\.ts$/ },
         (args) => {
           if (args.importer === OPENPEACH_RN_RUNTIME_PATH) {
             return { path: args.path, namespace: 'openpeach-host-only' };
@@ -323,13 +323,6 @@ export function createMetroCompatPlugin(
           export const renderRoot = undefined;
           export const renderToSceneTree = undefined;
           export const resolveContainerSceneTree = undefined;
-          export const SIMCTL_LOCK_PATH = undefined;
-          export const DEFAULT_SIM_UDID = undefined;
-          export const DEFAULT_EVIDENCE_DIR = undefined;
-          export const compileAndLoadExpoHapticsModule = undefined;
-          export const bundleStickerSmashApp = undefined;
-          export const captureStickerSmashSimulatorBaseline = undefined;
-          export const runStickerSmashApp = undefined;
           export const DEFAULT_ASSET_HTTP_PREFIX = undefined;
           export const STATIC_ASSET_MIME_TYPES = undefined;
           export const ProjectResolutionError = undefined;

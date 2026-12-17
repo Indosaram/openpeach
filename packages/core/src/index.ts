@@ -121,7 +121,6 @@ export {
   clearRegisteredSkiaFonts,
   makeContinuousRoundedRectPath,
   continuousRoundedRectCommands,
-  swiftUIContinuousRoundedRectCommands,
   computePresentationTransformMatrix,
   applyPresentationTransform,
   drawVectorDrawList,
@@ -244,6 +243,9 @@ export type {
   ResolvedImageAsset,
   SwiftUIImageResolver,
   SwiftUILowerOptions,
+  SwiftUISceneStyle,
+  SwiftUISceneNode,
+  SwiftUIScenePayload,
 } from './swiftui-engine.ts';
 
 export { FrameLoop, DEVICE_PROFILES, renderEnvironmentForDevice } from './frameloop.ts';
@@ -308,20 +310,17 @@ export { QARunner } from './qa.ts';
 export type { QATraceEntry, Point } from './qa.ts';
 
 export {
-  compileAndRunLandmarksApp,
-  resolveLandmarkAssetPath,
   createXcassetsImageResolver,
-  buildLandmarksSceneNode,
-  renderLandmarksAppWithSkia,
-} from './landmarks-runner.ts';
+  createAssetCatalogsImageResolver,
+  loadSwiftUIProject,
+  lowerSwiftUIProjectScene,
+  renderSwiftUISceneWithSkia,
+} from './swiftui-project-runtime.ts';
 export type {
-  SwiftUISceneStyle,
-  SwiftUISceneNode,
-  SwiftUIScenePayload,
-  LandmarksBuildResult,
-  LandmarksRenderOptions,
-  LandmarksRenderOutput,
-} from './landmarks-runner.ts';
+  SwiftUIProjectRuntime,
+  RenderSwiftUISceneOptions,
+  RenderedSwiftUIScene,
+} from './swiftui-project-runtime.ts';
 
 export {
   scanSwiftUIProject,

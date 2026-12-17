@@ -2,9 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  runLandmarksOnOpenPeach,
-  type SwiftUISceneNode,
-} from '../../core/src/landmarks-runner.ts';
+  loadSwiftUIProject,
+  renderSwiftUISceneWithSkia,
+} from '../../core/src/swiftui-project-runtime.ts';
+import type { SwiftUISceneNode, SwiftUIScenePayload } from '../../core/src/swiftui-engine.ts';
 import {
   gradeAgainstSimulator,
   runMultiScreenOracle,
@@ -35,6 +36,38 @@ const DIFF_DETAIL_PNG = path.join(G1_EVIDENCE_DIR, 'g1-landmarks-diff-detail.png
 const SCENE_FAVORITES_JSON = path.join(G1_EVIDENCE_DIR, 'g1-landmarks-scene-favorites.json');
 const SCENE_DETAIL_JSON = path.join(G1_EVIDENCE_DIR, 'g1-landmarks-scene-detail.json');
 const REPORT_JSON_PATH = path.join(G1_EVIDENCE_DIR, 'g1-landmarks-multiscreen-report.json');
+
+const LANDMARKS_DIR = path.join(PROJECT_ROOT, 'external-apps/SwiftUI-Landmarks');
+const MAP_TILE_CACHE_DIR = path.join(PROJECT_ROOT, '.cache', 'map-tiles');
+
+/**
+ * Renders one screen of a fresh app instance: the generic C ABI event (if any) is the
+ * first thing the app sees, so its initial `@State` is created for that screen.
+ */
+async function renderScreen(
+  event: Record<string, unknown> | null,
+  pngOutPath: string,
+  sceneOutPath?: string
+) {
+  const runtime = await loadSwiftUIProject(LANDMARKS_DIR);
+  let scene: SwiftUIScenePayload;
+  if (event) {
+    const result = runtime.handle.dispatchEvent(event);
+    if (!result.ok) throw new Error(`Landmarks rejected ${JSON.stringify(event)}: ${JSON.stringify(result)}`);
+    scene = result.scene;
+  } else {
+    scene = runtime.handle.render();
+  }
+  if (sceneOutPath) {
+    fs.mkdirSync(path.dirname(sceneOutPath), { recursive: true });
+    await Bun.write(sceneOutPath, JSON.stringify(scene));
+  }
+  const { renderResult } = await renderSwiftUISceneWithSkia(runtime, scene, {
+    pngOutPath,
+    mapTileCacheDir: MAP_TILE_CACHE_DIR,
+  });
+  return { scene, renderResult };
+}
 
 function findNode(node: SwiftUISceneNode | undefined, type: string): SwiftUISceneNode | null {
   if (!node) return null;
@@ -71,11 +104,7 @@ describe('G1 — Multi-Screen Unmodified SwiftUI-Landmarks (list, favorites, det
       expect(fs.existsSync(SIM_DETAIL_PNG)).toBe(true);
 
       // 1. Render `list` screen from unmodified SwiftUI-Landmarks
-      const listOut = await runLandmarksOnOpenPeach({
-        projectRoot: PROJECT_ROOT,
-        screen: 'list',
-        pngOutPath: OPENPEACH_LIST_PNG,
-      });
+      const listOut = await renderScreen(null, OPENPEACH_LIST_PNG);
       expect(listOut.scene.sdk).toBe('OpenPeachSwiftUI');
       expect(listOut.scene.app).toBe('LandmarksApp');
       expect(listOut.scene.screen).toBe('list');
@@ -88,12 +117,11 @@ describe('G1 — Multi-Screen Unmodified SwiftUI-Landmarks (list, favorites, det
       expect(listOut.renderResult.backend).toBe('Skia-CanvasKit-Wasm');
 
       // 2. Render `favorites` screen (showFavoritesOnly = true evaluated inside unmodified LandmarkList)
-      const favOut = await runLandmarksOnOpenPeach({
-        projectRoot: PROJECT_ROOT,
-        screen: 'favorites',
-        sceneOutPath: SCENE_FAVORITES_JSON,
-        pngOutPath: OPENPEACH_FAVORITES_PNG,
-      });
+      const favOut = await renderScreen(
+        { type: 'toggle_favorites' },
+        OPENPEACH_FAVORITES_PNG,
+        SCENE_FAVORITES_JSON
+      );
       expect(favOut.scene.screen).toBe('favorites');
       const favList = findNode(favOut.scene.root, 'List');
       expect(favList?.children?.length).toBe(4); // 1 Toggle + 3 favorite landmarks
@@ -111,13 +139,11 @@ describe('G1 — Multi-Screen Unmodified SwiftUI-Landmarks (list, favorites, det
       expect(favOut.renderResult.height).toBe(2622);
 
       // 3. Render `detail:1001` screen (unmodified NavigationLink destination LandmarkDetail for Turtle Rock)
-      const detailOut = await runLandmarksOnOpenPeach({
-        projectRoot: PROJECT_ROOT,
-        screen: 'detail',
-        landmarkId: 1001,
-        sceneOutPath: SCENE_DETAIL_JSON,
-        pngOutPath: OPENPEACH_DETAIL_PNG,
-      });
+      const detailOut = await renderScreen(
+        { type: 'select_item', id: 1001 },
+        OPENPEACH_DETAIL_PNG,
+        SCENE_DETAIL_JSON
+      );
       expect(detailOut.scene.screen).toBe('detail:1001');
       const detailNav = findNode(detailOut.scene.root, 'NavigationSplitView');
       expect(detailNav?.navigationTitle).toBe('Turtle Rock');

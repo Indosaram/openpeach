@@ -1,18 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
+import { createElement, type ReactNode } from 'react';
 import {
-  DEFAULT_EVIDENCE_DIR,
   Image,
   NativeModules,
-  SIMCTL_LOCK_PATH,
-  bundleStickerSmashApp,
-  compileAndLoadExpoHapticsModule,
   getNativeModuleRecord,
   resetNativeModules,
-  runStickerSmashApp,
   type SceneNode,
 } from '../src/index.ts';
+import { compileAndLoadExpoHapticsModule } from '../src/expo-haptics-module.ts';
+import { bundleResolvedReactNativeProject } from '../src/project-resolver.ts';
+import { renderToSceneTree } from '../src/reconciler.ts';
+import { runReactNativeApp } from '../src/rn-runner.ts';
+import { loadBenchmarkManifest, resolveBaselinePngPath } from '../../qa/src/manifest.ts';
+import { gradeAgainstSimulator } from '../../qa/src/simctl-oracle.ts';
 
 // Match iOS Simulator San Francisco font baselines when running on macOS (as the C4 benchmark does)
 const forcedSystemFonts =
@@ -28,15 +30,18 @@ afterAll(() => {
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EXPO_EXAMPLES_REPO = path.join(REPO_ROOT, 'external-apps/expo-examples');
 const EXPO_UPSTREAM_REPO = path.join(REPO_ROOT, 'external-apps/expo-upstream');
-const STICKERSMASH_ENTRY = path.join(
-  EXPO_EXAMPLES_REPO,
-  'stickersmash/src/app/(tabs)/index.tsx'
-);
+const STICKERSMASH_DIR = path.join(EXPO_EXAMPLES_REPO, 'stickersmash');
+const STICKERSMASH_ENTRY = path.join(STICKERSMASH_DIR, 'src/app/(tabs)/index.tsx');
+const STICKERSMASH_LAYOUT = path.join(STICKERSMASH_DIR, 'src/app/_layout.tsx');
+const manifest = loadBenchmarkManifest(path.join(REPO_ROOT, 'benchmarks/external-apps-manifest.json'));
 const UPSTREAM_HAPTICS_SWIFT = path.join(
   EXPO_UPSTREAM_REPO,
   'packages/expo-haptics/ios/HapticsModule.swift'
 );
-const EVIDENCE_DIR = path.join(REPO_ROOT, DEFAULT_EVIDENCE_DIR);
+const EVIDENCE_DIR = path.join(
+  REPO_ROOT,
+  '.omo/ulw-loop/openpeach-deep-parity-20261215-2207/evidence'
+);
 
 function findNodes(root: SceneNode, predicate: (node: SceneNode) => boolean): SceneNode[] {
   const out: SceneNode[] = [];
@@ -128,28 +133,32 @@ describe('G2: Unmodified StickerSmash + Real Upstream expo/expo HapticsModule.sw
     ]);
   }, 30_000);
 
-  test('bundles unmodified multi-component stickersmash app and resolves real PNG assets', async () => {
-    const bundle = await bundleStickerSmashApp({ projectRoot: REPO_ROOT });
+  test('bundles unmodified stickersmash through the generic project resolver and resolves real PNG assets', async () => {
+    const bundle = await bundleResolvedReactNativeProject(STICKERSMASH_DIR);
 
+    expect(bundle.project.projectKind).toBe('expo-router');
+    expect(bundle.project.routerLayoutPath).toBe(STICKERSMASH_LAYOUT);
     expect(bundle.entryPath).toBe(STICKERSMASH_ENTRY);
     expect(fs.existsSync(bundle.bundlePath)).toBe(true);
     expect(bundle.bytes).toBeGreaterThan(1000);
-    expect(bundle.resolvedComponents.length).toBeGreaterThanOrEqual(7);
-    expect(
-      bundle.resolvedAssets.some((p) => p.endsWith('assets/images/background-image.png'))
-    ).toBe(true);
 
-    const mod = await bundle.loadModule<{ default: () => SceneNode }>();
+    const background = bundle.project.assets.find(
+      (a) => a.relativePath === 'assets/images/background-image.png'
+    );
+    expect(background).toBeDefined();
+    expect(fs.existsSync(background!.absolutePath)).toBe(true);
+
+    const mod = await bundle.loadModule<{ default: () => ReactNode }>();
     expect(typeof mod.default).toBe('function');
 
-    const tree = mod.default();
+    const tree = renderToSceneTree(createElement(mod.default));
+    if (!tree) throw new Error('stickersmash index route rendered no scene tree');
     expect(tree.type).toBe('View');
     expect(tree.style.backgroundColor).toBe('#25292e');
 
     const images = findNodes(tree, (n) => n.type === 'Image');
     expect(images.length).toBe(1);
-    expect(images[0]?.imagePath?.endsWith('assets/images/background-image.png')).toBe(true);
-    expect(fs.existsSync(images[0]!.imagePath!)).toBe(true);
+    expect(`data:${background!.mimeType};base64,${images[0]?.imageBase64}`).toBe(background!.dataUri);
     expect(images[0]?.style.width).toBe(320);
     expect(images[0]?.style.height).toBe(440);
     expect(images[0]?.style.borderRadius).toBe(18);
@@ -159,11 +168,17 @@ describe('G2: Unmodified StickerSmash + Real Upstream expo/expo HapticsModule.sw
     expect(texts).toContain('Use this photo');
   });
 
-  test('renders unmodified stickersmash via Skia at 1206x2622 and achieves <1.0% RGBA diff vs iOS 27.2 Simulator', async () => {
-    const result = await runStickerSmashApp({
-      projectRoot: REPO_ROOT,
-      evidenceDir: EVIDENCE_DIR,
+  test('renders unmodified stickersmash through the generic runner at 1206x2622 and achieves <1.0% RGBA diff vs its iOS 27.2 Simulator oracle', async () => {
+    const app = manifest.apps.find((a) => a.id === 'expo-stickersmash');
+    expect(app).toBeDefined();
+    const simulatorPngPath = resolveBaselinePngPath(REPO_ROOT, app!);
+    const openpeachPngPath = path.join(EVIDENCE_DIR, 'g2-stickersmash-openpeach.png');
+
+    const result = await runReactNativeApp({
+      projectDir: STICKERSMASH_DIR,
+      outputPngPath: openpeachPngPath,
     });
+    result.root.unmount();
 
     expect(result.render.backend).toBe('Skia-CanvasKit-Wasm');
     expect(result.render.width).toBe(1206);
@@ -171,19 +186,19 @@ describe('G2: Unmodified StickerSmash + Real Upstream expo/expo HapticsModule.sw
     expect(result.render.scale).toBe(3);
     expect(result.render.fontLoaded).toBe(true);
 
-    expect(result.gradeReport.width).toBe(1206);
-    expect(result.gradeReport.height).toBe(2622);
-    expect(result.gradeReport.usedNative).toBe(true);
-    expect(result.gradeReport.passed).toBe(true);
-    expect(result.gradeReport.diffPercent).toBeLessThan(0.5);
-
-    expect(fs.existsSync(result.openpeachPngPath)).toBe(true);
-    expect(fs.existsSync(result.simulatorPngPath)).toBe(true);
-    expect(fs.existsSync(result.diffPngPath)).toBe(true);
-    expect(fs.existsSync(result.reportJsonPath)).toBe(true);
-
-    // Ensure temporary simulator app dir & simctl lock are cleaned up
-    expect(fs.existsSync('/tmp/openpeach-g2-stickersmash-sim')).toBe(false);
-    expect(fs.existsSync(SIMCTL_LOCK_PATH)).toBe(false);
+    const gradeReport = await gradeAgainstSimulator({
+      screenName: 'g2-stickersmash',
+      expectedPngPath: simulatorPngPath,
+      actualPngPath: openpeachPngPath,
+      diffHeatmapOutPath: path.join(EVIDENCE_DIR, 'g2-stickersmash-diff.png'),
+      reportOutPath: path.join(EVIDENCE_DIR, 'g2-stickersmash-report.json'),
+      threshold: 16,
+      maxDiffPercent: 1.0,
+    });
+    expect(gradeReport.width).toBe(1206);
+    expect(gradeReport.height).toBe(2622);
+    expect(gradeReport.usedNative).toBe(true);
+    expect(gradeReport.passed).toBe(true);
+    expect(gradeReport.diffPercent).toBeLessThan(0.5);
   }, 30_000);
 });

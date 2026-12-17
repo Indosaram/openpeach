@@ -44,10 +44,7 @@ import {
 } from '../../streaming/src/index.ts';
 import { createCounterApp, runDefaultQAFlow } from '../../../examples/counter-app/app.ts';
 import { createReactNativeApp } from '../../../examples/rn-app/app.ts';
-import {
-  buildLandmarksSceneNode,
-  compileAndRunLandmarksApp,
-} from '../../core/src/landmarks-runner.ts';
+import { loadSwiftUIProject, lowerSwiftUIProjectScene } from '../../core/src/swiftui-project-runtime.ts';
 import { handleMapTileProxyRequest } from '../../core/src/map-renderer.ts';
 import {
   buildSwiftWasmProjectAsync,
@@ -359,7 +356,7 @@ function loadKotlinSceneIR(devicePreset: DevicePreset): any {
 }
 
 const base64ImageCache = new Map<string, string>();
-let cachedLandmarksScene: any = null;
+const landmarksSceneCache = new Map<DevicePresetId, any>();
 const rnExternalResultCache = new Map<DevicePresetId, { sceneTree: any; layoutTree: any }>();
 
 interface CachedWasmAsset {
@@ -413,18 +410,16 @@ function hydrateSceneImagesBase64(node: any): any {
   return clone;
 }
 
-function loadLandmarksSceneIR(): any {
-  if (cachedLandmarksScene) {
-    return structuredClone(cachedLandmarksScene);
+async function loadLandmarksSceneIR(devicePreset: DevicePreset): Promise<any> {
+  const cached = landmarksSceneCache.get(devicePreset.id);
+  if (cached) {
+    return structuredClone(cached);
   }
-  const assetsRoot = path.join(
-    REPO_ROOT,
-    'external-apps/SwiftUI-Landmarks/Landmarks/Assets.xcassets'
-  );
-  const built = compileAndRunLandmarksApp(REPO_ROOT);
-  const sceneNode = buildLandmarksSceneNode(built.scene, assetsRoot);
-  cachedLandmarksScene = hydrateSceneImagesBase64(sceneNode);
-  return structuredClone(cachedLandmarksScene);
+  const runtime = await loadSwiftUIProject(path.join(REPO_ROOT, 'external-apps/SwiftUI-Landmarks'));
+  const payload = runtime.handle.render(devicePreset.width, devicePreset.height, devicePreset.scale);
+  const sceneNode = hydrateSceneImagesBase64(lowerSwiftUIProjectScene(runtime, payload, devicePreset));
+  landmarksSceneCache.set(devicePreset.id, sceneNode);
+  return structuredClone(sceneNode);
 }
 
 async function loadRnExternalScene(
@@ -492,7 +487,7 @@ async function createTargetApp(
   }
 
   if (target === 'landmarks') {
-    const landmarksScene = loadLandmarksSceneIR();
+    const landmarksScene = await loadLandmarksSceneIR(devicePreset);
     return {
       target: 'landmarks',
       appName: 'swiftui-landmarks',
@@ -526,7 +521,7 @@ async function createTargetSession(
   devicePreset: DevicePreset = resolveDevicePreset('iphone-17-pro')
 ): Promise<TargetSession> {
   const app = await createTargetApp(target, devicePreset);
-  // Installed after app creation: the RN/Landmarks runners uninstall the measurer when they finish.
+  // Installed after app creation: the RN runner uninstalls the measurer when it finishes.
   await installSkiaTextMeasurer();
   const loop = new FrameLoop({ renderRoot: app.render, profile: devicePreset.id });
   if (app.precomputedLayout && devicePreset.id === 'iphone-17-pro') {

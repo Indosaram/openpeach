@@ -2380,22 +2380,6 @@ export {
 } from './reconciler.ts';
 
 export {
-  SIMCTL_LOCK_PATH,
-  DEFAULT_SIM_UDID,
-  DEFAULT_EVIDENCE_DIR,
-  compileAndLoadExpoHapticsModule,
-  bundleStickerSmashApp,
-  captureStickerSmashSimulatorBaseline,
-  runStickerSmashApp,
-  type RecordedHapticEvent,
-  type ExpoHapticsNativeModule,
-  type CompiledExpoHapticsResult,
-  type BundledStickerSmashApp,
-  type RunStickerSmashOptions,
-  type RunStickerSmashResult,
-} from './stickersmash-runner.ts';
-
-export {
   DEFAULT_ASSET_HTTP_PREFIX,
   STATIC_ASSET_MIME_TYPES,
   ProjectResolutionError,

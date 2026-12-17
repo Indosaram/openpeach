@@ -6,8 +6,9 @@ import {
   FrameLoop,
   QARunner,
   buildAccessibilityTree,
-  buildLandmarksSceneNode,
-  compileAndRunLandmarksApp,
+  createXcassetsImageResolver,
+  loadSwiftUIProject,
+  lowerSwiftUIProjectScene,
   findByTestId,
   type LayoutNode,
   type SceneNodeInput,
@@ -146,7 +147,10 @@ function createInteractiveLandmarksApp(
 
   const render = (): SceneNodeInput => {
     const filtered = filterSwiftLandmarksPayload(basePayload, state.showFavoritesOnly);
-    const root = buildLandmarksSceneNode(filtered, assetsRoot);
+    const root = lowerSwiftUIProjectScene(
+      { resolveImage: createXcassetsImageResolver(assetsRoot) },
+      filtered
+    );
 
     const toggleRow = findSceneInputByTestId(root, 'row-favorites-toggle');
     if (toggleRow) {
@@ -459,8 +463,10 @@ let rnRunResult: RunReactNativeAppResult;
 
 beforeAll(async () => {
   fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
-  const built = compileAndRunLandmarksApp(PROJECT_ROOT);
-  landmarksScenePayload = built.scene;
+  const landmarks = await loadSwiftUIProject(
+    path.join(PROJECT_ROOT, 'external-apps/SwiftUI-Landmarks')
+  );
+  landmarksScenePayload = landmarks.handle.render();
   rnRunResult = await runReactNativeApp({ includeStatusBar: true });
 });
 
