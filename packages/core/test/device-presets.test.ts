@@ -20,6 +20,8 @@ import {
   type DevicePresetId,
   type SceneNodeInput,
 } from '../src/index.ts';
+import { IOS_CHROME_MEASUREMENT_RUNTIME, IOS_CHROME_MEASUREMENTS } from '../src/device-presets.ts';
+import { buildDynamicIsland, buildHomeIndicator } from '../src/ios-chrome.ts';
 import { createBrowserC1ShowcaseRuntime } from '../../web/src/browser-runtime.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
@@ -376,6 +378,7 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(pixel.cornerRadius).toBe(132 / 2.625);
     expect(pixel.cutout).toEqual({
       kind: 'punch-hole',
+      left: 497.5 / 2.625,
       width: 84 / 2.625,
       height: 84 / 2.625,
       top: 44.5 / 2.625,
@@ -395,6 +398,91 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(legacyStatus.testID).toBe('ios-status-bar');
     expect(legacyStatus.style?.width).toBe(402);
     expect(legacyStatus.style?.height).toBe(54);
+  });
+
+  test('iOS Dynamic Island and home indicator come from the recorded iOS 27.2 simulator measurements', () => {
+    expect(IOS_CHROME_MEASUREMENT_RUNTIME).toEqual({
+      runtime: 'com.apple.CoreSimulator.SimRuntime.iOS-27-2',
+      build: '24B8117',
+      measuredOn: '2026-12-17',
+    });
+
+    const iphoneM = IOS_CHROME_MEASUREMENTS['iphone-17-pro'];
+    expect(iphoneM.dynamicIsland).toEqual({
+      source: 'UIScreen._exclusionArea',
+      rectPx: { left: 415, top: 42, width: 375, height: 110 },
+      cornerRadius: 'capsule-not-measured',
+    });
+    const iphone = resolveDevicePreset('iphone-17-pro');
+    expect(iphone.cutout).toEqual({
+      kind: 'dynamic-island',
+      left: 415 / 3,
+      top: 14,
+      width: 125,
+      height: 110 / 3,
+      borderRadius: 55 / 3,
+    });
+    // The island sits one device pixel left of centre: 415 px left, 416 px right.
+    expect(iphone.physicalWidth - 415 - 375).toBe(416);
+
+    expect(iphoneM.homeIndicator.source).toBe('MTLumaDodgePillSettings+MTLumaDodgePillView');
+    expect(iphone.homeIndicator).toEqual({
+      kind: 'ios-home-indicator',
+      width: 144,
+      height: 5,
+      bottom: 8,
+      borderRadius: 2.5,
+      onLightContent: { color: '#000000', opacity: (255 - 102) / 255 },
+      onDarkContent: { color: '#FFFFFF', opacity: 153 / 255 },
+    });
+
+    const ipadM = IOS_CHROME_MEASUREMENTS['ipad-pro-11'];
+    expect(ipadM.dynamicIsland).toBeNull();
+    const ipad = resolveDevicePreset('ipad-pro-11');
+    expect(ipad.homeIndicator).toEqual({
+      kind: 'ios-home-indicator',
+      width: 273,
+      height: 5.5,
+      bottom: 7.5,
+      borderRadius: 2.75,
+      onLightContent: { color: '#000000', opacity: (255 - 100) / 255 },
+      onDarkContent: { color: '#FFFFFF', opacity: 155 / 255 },
+    });
+
+    // The settings-derived geometry matches the pill rendered at device scale.
+    for (const id of ['iphone-17-pro', 'ipad-pro-11'] as const) {
+      const m = IOS_CHROME_MEASUREMENTS[id];
+      const preset = resolveDevicePreset(id);
+      const rect = m.homeIndicator.renderedRectPx;
+      expect(m.scale).toBe(preset.scale);
+      expect(rect.width / m.scale).toBe(preset.homeIndicator.width);
+      expect(rect.height / m.scale).toBe(preset.homeIndicator.height);
+      expect(rect.left / m.scale).toBe((preset.width - preset.homeIndicator.width) / 2);
+      expect(preset.physicalHeight - rect.top - rect.height).toBe(
+        preset.homeIndicator.bottom * m.scale
+      );
+    }
+  });
+
+  test('chrome builders draw the measured island and home-indicator tints', () => {
+    const island = buildDynamicIsland();
+    expect(island.style).toMatchObject({
+      left: 415 / 3,
+      top: 14,
+      width: 125,
+      height: 110 / 3,
+      borderRadius: 55 / 3,
+      backgroundColor: '#000000',
+    });
+    expect(island.children).toBeUndefined();
+    expect(buildDynamicIsland({ width: 412 }).style?.left).toBe(415 / 3 + 5);
+
+    const onLight = buildHomeIndicator({ device: 'iphone-17-pro', style: 'dark' });
+    expect(onLight.style?.backgroundColor).toBe(`rgba(0, 0, 0, ${(255 - 102) / 255})`);
+    expect(onLight.style?.top).toBe(874 - 8 - 5);
+    const onDark = buildHomeIndicator({ device: 'ipad-pro-11', style: 'light' });
+    expect(onDark.style?.backgroundColor).toBe(`rgba(255, 255, 255, ${155 / 255})`);
+    expect(onDark.style?.width).toBe(273);
   });
 
   test('resolveDevicePreset throws actionable error listing valid preset IDs for unknown device', () => {

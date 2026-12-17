@@ -10,6 +10,7 @@ import {
   resolveDevicePreset,
   type DevicePreset,
   type DevicePresetId,
+  type HomeIndicatorTint,
 } from './device-presets.ts';
 
 const IPHONE_PRESET = resolveDevicePreset('iphone-17-pro');
@@ -966,16 +967,16 @@ export interface DeviceChromeOptions {
 const ANDROID_SIGNAL_TRIANGLE_PATH = 'M 0 12 L 12 0 L 12 12 Z';
 
 /**
- * Builds the iPhone 17 Pro Dynamic Island hardware pill (`122x35pt`, centered at `top: 11`).
+ * Builds the iPhone 17 Pro Dynamic Island from the preset's measured cutout rect, keeping its
+ * offset from the screen centre when the viewport width differs from the preset width.
  */
 export function buildDynamicIsland(options: {
   width?: number;
   zIndex?: number;
 } = {}): SceneNodeInput {
   const viewportWidth = options.width ?? IPHONE_PRESET.width;
-  const pillW = IPHONE_PRESET.cutout.width;
-  const pillH = IPHONE_PRESET.cutout.height;
-  const left = Math.round(((viewportWidth - pillW) / 2) * 100) / 100;
+  const cutout = IPHONE_PRESET.cutout;
+  const left = cutout.left + (viewportWidth - IPHONE_PRESET.width) / 2;
   const zIndex = options.zIndex ?? 950;
 
   return {
@@ -984,42 +985,13 @@ export function buildDynamicIsland(options: {
     style: {
       position: 'absolute',
       left,
-      top: IPHONE_PRESET.cutout.top,
-      width: pillW,
-      height: pillH,
-      borderRadius: 17.5,
+      top: cutout.top,
+      width: cutout.width,
+      height: cutout.height,
+      borderRadius: cutout.borderRadius,
       backgroundColor: '#000000',
       zIndex,
     },
-    children: [
-      {
-        type: 'View',
-        testID: 'device-dynamic-island-camera',
-        style: {
-          position: 'absolute',
-          left: 92,
-          top: 12,
-          width: 11,
-          height: 11,
-          borderRadius: 5.5,
-          backgroundColor: '#121A2B',
-        },
-        children: [
-          {
-            type: 'View',
-            style: {
-              position: 'absolute',
-              left: 3.5,
-              top: 3.0,
-              width: 3,
-              height: 3,
-              borderRadius: 1.5,
-              backgroundColor: '#2E436E',
-            },
-          },
-        ],
-      },
-    ],
   };
 }
 
@@ -1318,6 +1290,11 @@ export function buildPixelStatusBar(options: DeviceChromeOptions = {}): SceneNod
   };
 }
 
+function tintToRgba(tint: HomeIndicatorTint): string {
+  const value = Number.parseInt(tint.color.slice(1), 16);
+  return `rgba(${(value >> 16) & 0xff}, ${(value >> 8) & 0xff}, ${value & 0xff}, ${tint.opacity})`;
+}
+
 /**
  * Builds the bottom safe-area home indicator (iOS / iPadOS) or Material gesture navigation bar (Pixel 9).
  */
@@ -1340,9 +1317,7 @@ export function buildHomeIndicator(options: {
       ? style === 'light'
         ? 'rgba(255, 255, 255, 0.85)'
         : 'rgba(28, 27, 31, 0.72)'
-      : style === 'light'
-        ? 'rgba(255, 255, 255, 0.92)'
-        : 'rgba(0, 0, 0, 0.86)';
+      : tintToRgba(style === 'light' ? spec.onDarkContent : spec.onLightContent);
 
   return {
     type: 'View',

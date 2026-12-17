@@ -12,9 +12,23 @@
  *   (https://screens.guide/devices/iphone-17-pro, UIWindow.safeAreaInsets + statusBarManager, iOS 27.0).
  * - iphone-17-pro landscape safe area 0/20/62/62: screens.guide iPhone 17 (same 402x874 Dynamic
  *   Island panel) landscape reading, iOS 27.0; iPhone 17 Pro itself has no landscape reading there.
- * - iphone-17-pro Dynamic Island (122x35 at 11pt) and home indicator (134x5 at 8pt): NOT verified.
- *   Apple publishes neither, the simulator profile has no sensor-housing geometry, and
- *   `simctl io screenshot` excludes the island (checked on iOS 27.2 24B8117); kept as calibrated.
+ * - iphone-17-pro Dynamic Island rect 415,42 375x110 px = 138.333,14 125x36.667 pt: UIScreen
+ *   `_exclusionArea` (UISDisplaySingleRectShape) read in the iOS 27.2 (24B8117) simulator, matching
+ *   `_peripheryInsets.top` 50.667. The simdevicetype has no island geometry (sensor_bar_class_04.pdf
+ *   is an empty 393x47 page; the framebuffer mask holds only the 62pt corners), and simctl
+ *   screenshots/recordings exclude the island and the home indicator.
+ * - Dynamic Island corner radius = height / 2 (capsule): NOT measured. UIKit exposes the island as a
+ *   plain rect and no capture path in this toolchain renders it (Simulator.app is not installed).
+ * - Home indicator geometry: MaterialKit MTLumaDodgePillSettings defaults + MTLumaDodgePillView
+ *   suggestedSizeForContentWidth:screen:settings: / suggestedEdgeSpacingForScreen: (what
+ *   SpringBoard's home grabber uses), iOS 27.2 simulator: iPhone 17 Pro 144x5pt, 8pt from the
+ *   bottom; iPad Pro 11" (M5) 273x5.5pt, 7.5pt from the bottom; CALayer cornerRadius 4 (continuous,
+ *   masksToBounds), which Core Animation clamps to height / 2. A real MTLumaDodgePillView rendered
+ *   in a plain app and screenshotted at device scale gave the same boxes: 387,2583 432x15 px @3x
+ *   and 561,2394 546x11 px @2x.
+ * - Home indicator colour: centre pixel of that rendered pill, sRGB. Style 3 (black, used on bright
+ *   content) on white: 102 (iPhone) / 100 (iPad). Style 4 (white, used on dark content) on black:
+ *   153 / 155. Stored as black / white overlays whose opacity reproduces those values.
  * - ipad-pro-11 (current M4/M5 panel) 834x1210 @2x, 1668x2420 px, corner radius 30: Xcode profiles
  *   "iPad Pro 11-inch (M4).simdevicetype" and "(M5)" capabilities.plist (identical values).
  * - ipad-pro-11 safe area 32/20/0/0 (portrait and landscape), status bar 32: screens.guide
@@ -58,19 +72,40 @@ export interface SafeAreaInsets {
 
 export interface DeviceCutoutSpec {
   kind: 'dynamic-island' | 'punch-hole' | 'none';
+  /** Offset from the left screen edge, points / dp (the island is not exactly centred). */
+  left: number;
   width: number;
   height: number;
   top: number;
   borderRadius: number;
 }
 
-export interface DeviceHomeIndicatorSpec {
-  kind: 'ios-home-indicator' | 'android-gesture-bar';
+interface HomeIndicatorGeometry {
   width: number;
   height: number;
   bottom: number;
   borderRadius: number;
 }
+
+/** A solid overlay colour (`#RRGGBB`) drawn at `opacity`. */
+export interface HomeIndicatorTint {
+  color: string;
+  opacity: number;
+}
+
+export interface IOSHomeIndicatorSpec extends HomeIndicatorGeometry {
+  kind: 'ios-home-indicator';
+  /** Tint over light content (dark status-bar glyphs). */
+  onLightContent: HomeIndicatorTint;
+  /** Tint over dark content (light status-bar glyphs). */
+  onDarkContent: HomeIndicatorTint;
+}
+
+export interface AndroidGestureBarSpec extends HomeIndicatorGeometry {
+  kind: 'android-gesture-bar';
+}
+
+export type DeviceHomeIndicatorSpec = IOSHomeIndicatorSpec | AndroidGestureBarSpec;
 
 export interface DeviceSplitViewSpec {
   supported: boolean;
@@ -129,13 +164,128 @@ const PIXEL_9_WIDTH_PX = 1080;
 const PIXEL_9_HEIGHT_PX = 2424;
 /** Height of config_mainBuiltInDisplayCutoutRectApproximation (and so the status bar), px. */
 const PIXEL_9_CUTOUT_BOUND_PX = 173;
-/** config_mainBuiltInDisplayCutout: circle radius 42px centred at y = 86.5px. */
+/** config_mainBuiltInDisplayCutout: circle radius 42px centred at (539.5, 86.5)px. */
 const PIXEL_9_CUTOUT_RADIUS_PX = 42;
+const PIXEL_9_CUTOUT_CENTER_X_PX = 539.5;
 const PIXEL_9_CUTOUT_CENTER_Y_PX = 86.5;
 const PIXEL_9_CORNER_RADIUS_PX = 132;
 /** AOSP status_bar_height_default / gestural navigation_bar_height. */
 const ANDROID_STATUS_BAR_DEFAULT_DP = 24;
 const ANDROID_GESTURE_NAV_HEIGHT_DP = 24;
+
+interface PixelRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Raw iOS chrome readings from the iOS 27.2 simulator; the presets below are derived from these. */
+export interface IOSChromeMeasurement {
+  scale: number;
+  dynamicIsland: {
+    source: 'UIScreen._exclusionArea';
+    rectPx: PixelRect;
+    cornerRadius: 'capsule-not-measured';
+  } | null;
+  homeIndicator: {
+    source: 'MTLumaDodgePillSettings+MTLumaDodgePillView';
+    widthPt: number;
+    heightPt: number;
+    bottomPt: number;
+    layerCornerRadiusPt: number;
+    /** Bounding box of a real MTLumaDodgePillView rendered in a plain app, device pixels. */
+    renderedRectPx: PixelRect;
+    /** sRGB centre-pixel grey: style 3 (black) on white, style 4 (white) on black. */
+    grayOnWhite: number;
+    grayOnBlack: number;
+  };
+}
+
+export const IOS_CHROME_MEASUREMENT_RUNTIME = {
+  runtime: 'com.apple.CoreSimulator.SimRuntime.iOS-27-2',
+  build: '24B8117',
+  measuredOn: '2026-12-17',
+} as const;
+
+export const IOS_CHROME_MEASUREMENTS: Record<'iphone-17-pro' | 'ipad-pro-11', IOSChromeMeasurement> = {
+  'iphone-17-pro': {
+    scale: 3,
+    dynamicIsland: {
+      source: 'UIScreen._exclusionArea',
+      rectPx: { left: 415, top: 42, width: 375, height: 110 },
+      cornerRadius: 'capsule-not-measured',
+    },
+    homeIndicator: {
+      source: 'MTLumaDodgePillSettings+MTLumaDodgePillView',
+      widthPt: 144,
+      heightPt: 5,
+      bottomPt: 8,
+      layerCornerRadiusPt: 4,
+      renderedRectPx: { left: 387, top: 2583, width: 432, height: 15 },
+      grayOnWhite: 102,
+      grayOnBlack: 153,
+    },
+  },
+  'ipad-pro-11': {
+    scale: 2,
+    dynamicIsland: null,
+    homeIndicator: {
+      source: 'MTLumaDodgePillSettings+MTLumaDodgePillView',
+      widthPt: 273,
+      heightPt: 5.5,
+      bottomPt: 7.5,
+      layerCornerRadiusPt: 4,
+      renderedRectPx: { left: 561, top: 2394, width: 546, height: 11 },
+      grayOnWhite: 100,
+      grayOnBlack: 155,
+    },
+  },
+};
+
+const IPHONE_17_PRO = IOS_CHROME_MEASUREMENTS['iphone-17-pro'];
+const IPAD_PRO_11 = IOS_CHROME_MEASUREMENTS['ipad-pro-11'];
+const IPHONE_17_PRO_WIDTH_PT = 402;
+const IPAD_PRO_11_WIDTH_PT = 834;
+
+function dynamicIslandCutout(m: IOSChromeMeasurement): DeviceCutoutSpec {
+  if (m.dynamicIsland === null) {
+    return { kind: 'none', left: 0, width: 0, height: 0, top: 0, borderRadius: 0 };
+  }
+  const rect = m.dynamicIsland.rectPx;
+  return {
+    kind: 'dynamic-island',
+    left: rect.left / m.scale,
+    width: rect.width / m.scale,
+    height: rect.height / m.scale,
+    top: rect.top / m.scale,
+    borderRadius: rect.height / m.scale / 2,
+  };
+}
+
+function iosHomeIndicator(m: IOSChromeMeasurement): IOSHomeIndicatorSpec {
+  const h = m.homeIndicator;
+  return {
+    kind: 'ios-home-indicator',
+    width: h.widthPt,
+    height: h.heightPt,
+    bottom: h.bottomPt,
+    // Core Animation clamps a layer's cornerRadius to half its shorter side.
+    borderRadius: Math.min(h.layerCornerRadiusPt, h.heightPt / 2),
+    onLightContent: blackOverlayOnWhite(h.grayOnWhite),
+    onDarkContent: whiteOverlayOnBlack(h.grayOnBlack),
+  };
+}
+
+/** Black overlay whose opacity turns white into the measured grey level. */
+function blackOverlayOnWhite(gray: number): HomeIndicatorTint {
+  return { color: '#000000', opacity: (255 - gray) / 255 };
+}
+
+/** White overlay whose opacity turns black into the measured grey level. */
+function whiteOverlayOnBlack(gray: number): HomeIndicatorTint {
+  return { color: '#FFFFFF', opacity: gray / 255 };
+}
 
 const PIXEL_9_WIDTH_DP = PIXEL_9_WIDTH_PX / PIXEL_9_DENSITY;
 const PIXEL_9_HEIGHT_DP = PIXEL_9_HEIGHT_PX / PIXEL_9_DENSITY;
@@ -152,9 +302,9 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
     brand: 'Apple',
     manufacturer: 'Apple',
     modelName: 'iPhone 17 Pro',
-    width: 402,
+    width: IPHONE_17_PRO_WIDTH_PT,
     height: 874,
-    scale: 3,
+    scale: IPHONE_17_PRO.scale,
     physicalWidth: 1206,
     physicalHeight: 2622,
     fps: 60,
@@ -173,25 +323,13 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
       left: 62,
       right: 62,
     },
-    cutout: {
-      kind: 'dynamic-island',
-      width: 122,
-      height: 35,
-      top: 11,
-      borderRadius: 17.5,
-    },
-    homeIndicator: {
-      kind: 'ios-home-indicator',
-      width: 134,
-      height: 5,
-      bottom: 8,
-      borderRadius: 2.5,
-    },
+    cutout: dynamicIslandCutout(IPHONE_17_PRO),
+    homeIndicator: iosHomeIndicator(IPHONE_17_PRO),
     splitView: {
       supported: false,
       defaultMode: 'single',
       sidebarWidth: 0,
-      detailWidth: 402,
+      detailWidth: IPHONE_17_PRO_WIDTH_PT,
     },
   },
   'ipad-pro-11': {
@@ -204,9 +342,9 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
     brand: 'Apple',
     manufacturer: 'Apple',
     modelName: 'iPad Pro 11-inch (M5)',
-    width: 834,
+    width: IPAD_PRO_11_WIDTH_PT,
     height: 1210,
-    scale: 2,
+    scale: IPAD_PRO_11.scale,
     physicalWidth: 1668,
     physicalHeight: 2420,
     fps: 60,
@@ -225,20 +363,8 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
       left: 0,
       right: 0,
     },
-    cutout: {
-      kind: 'none',
-      width: 0,
-      height: 0,
-      top: 0,
-      borderRadius: 0,
-    },
-    homeIndicator: {
-      kind: 'ios-home-indicator',
-      width: 280,
-      height: 5,
-      bottom: 8,
-      borderRadius: 2.5,
-    },
+    cutout: dynamicIslandCutout(IPAD_PRO_11),
+    homeIndicator: iosHomeIndicator(IPAD_PRO_11),
     splitView: {
       supported: true,
       defaultMode: 'split',
@@ -279,6 +405,7 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
     },
     cutout: {
       kind: 'punch-hole',
+      left: (PIXEL_9_CUTOUT_CENTER_X_PX - PIXEL_9_CUTOUT_RADIUS_PX) / PIXEL_9_DENSITY,
       width: (2 * PIXEL_9_CUTOUT_RADIUS_PX) / PIXEL_9_DENSITY,
       height: (2 * PIXEL_9_CUTOUT_RADIUS_PX) / PIXEL_9_DENSITY,
       top: (PIXEL_9_CUTOUT_CENTER_Y_PX - PIXEL_9_CUTOUT_RADIUS_PX) / PIXEL_9_DENSITY,
