@@ -522,25 +522,16 @@ function skiaTextAlign(ck, align) {
   }
 }
 
-// Core Animation continuous corners, mirrored from packages/core/src/skia-renderer.ts
-// (continuousRoundedRectCommands); see the measurement and its source there.
-const CONTINUOUS_CORNER_EDGE = 1.528665;
-const CONTINUOUS_CORNER_CUBICS = [
-  [1.088492957618529, 0, 0.8684069440630023, 0, 0.6314937928309925, 0.074911387847016],
-  [0.37282382662574665, 0.16905955604437, 0.16905955604437, 0.37282382662574665, 0.074911387847016, 0.6314937928309925],
-  [0, 0.8684069440630023, 0, 1.088492957618529, 0, 1.5286649847295823],
-];
+// iOS continuous corners as they reach the screen, mirrored from packages/core/src/skia-renderer.ts
+// (continuousRoundedRectCommands); see the on-screen measurement and its source there.
+const CONTINUOUS_CORNER_EDGE = Math.fround(1.528665);
+const CONTINUOUS_CORNER_FULL_LEAD = [Math.fround(1.08849), Math.fround(0.868407)];
+const CONTINUOUS_CORNER_SHORT_LEAD = [Math.fround(0.96), Math.fround(0.82)];
+const CONTINUOUS_CORNER_MIDDLE = [Math.fround(0.631494), Math.fround(0.0749114), Math.fround(0.372824), Math.fround(0.16906)];
 
-// SwiftUI's own RoundedCornerStyle.continuous, mirrored from packages/core/src/skia-renderer.ts
-// (swiftUIContinuousRoundedRectCommands); see the measurement and its source there.
-const SWIFTUI_CORNER_EDGE = Math.fround(1.528665);
-const SWIFTUI_CORNER_FULL_LEAD = [Math.fround(1.08849), Math.fround(0.868407)];
-const SWIFTUI_CORNER_SHORT_LEAD = [Math.fround(0.96), Math.fround(0.82)];
-const SWIFTUI_CORNER_MIDDLE = [Math.fround(0.631494), Math.fround(0.0749114), Math.fround(0.372824), Math.fround(0.16906)];
-
-function swiftUIContinuousRoundedRectCommands(x, y, w, h, radius) {
+function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
   const r = Math.min(radius, w / 2, h / 2);
-  const [ax, ay, bx, by] = SWIFTUI_CORNER_MIDDLE;
+  const [ax, ay, bx, by] = CONTINUOUS_CORNER_MIDDLE;
   const corners = [
     [x + w, y + h, 0, 1, -1, 0, h, w],
     [x, y + h, -1, 0, 0, -1, w, h],
@@ -548,12 +539,12 @@ function swiftUIContinuousRoundedRectCommands(x, y, w, h, radius) {
     [x + w, y, 1, 0, 0, 1, w, h],
   ];
   const lead = (side) => {
-    const e = Math.min(SWIFTUI_CORNER_EDGE * r, side / 2) / r;
-    const t = (e - 1) / (SWIFTUI_CORNER_EDGE - 1);
+    const e = Math.min(CONTINUOUS_CORNER_EDGE * r, side / 2) / r;
+    const t = (e - 1) / (CONTINUOUS_CORNER_EDGE - 1);
     return [
       e,
-      SWIFTUI_CORNER_SHORT_LEAD[0] + t * (SWIFTUI_CORNER_FULL_LEAD[0] - SWIFTUI_CORNER_SHORT_LEAD[0]),
-      SWIFTUI_CORNER_SHORT_LEAD[1] + t * (SWIFTUI_CORNER_FULL_LEAD[1] - SWIFTUI_CORNER_SHORT_LEAD[1]),
+      CONTINUOUS_CORNER_SHORT_LEAD[0] + t * (CONTINUOUS_CORNER_FULL_LEAD[0] - CONTINUOUS_CORNER_SHORT_LEAD[0]),
+      CONTINUOUS_CORNER_SHORT_LEAD[1] + t * (CONTINUOUS_CORNER_FULL_LEAD[1] - CONTINUOUS_CORNER_SHORT_LEAD[1]),
     ];
   };
   const at = (c, a, b) => [c[0] - a * r * c[2] + b * r * c[4], c[1] - a * r * c[3] + b * r * c[5]];
@@ -567,58 +558,20 @@ function swiftUIContinuousRoundedRectCommands(x, y, w, h, radius) {
     cmds.push(['C', ...at(c, 0, c2o), ...at(c, 0, c1o), ...at(c, 0, eo)]);
   }
   cmds.push(['Z']);
-  return cmds;
+  return ck.Path.MakeFromSVGString(cmds.map((cmd) => cmd.join(' ')).join(' '));
 }
 
-function makeContinuousRoundedRectPath(ck, x, y, w, h, radius, style = 'continuous') {
-  if (style === 'swiftui-continuous') {
-    const cmds = swiftUIContinuousRoundedRectCommands(x, y, w, h, radius);
-    return ck.Path.MakeFromSVGString(cmds.map((cmd) => cmd.join(' ')).join(' '));
-  }
-  const r = Math.min(radius, w / 2, h / 2);
-  const corners = [
-    [x + w, y, 1, 0, 0, 1],
-    [x + w, y + h, 0, 1, -1, 0],
-    [x, y + h, -1, 0, 0, -1],
-    [x, y, 0, -1, 1, 0],
-  ];
-  const at = (c, a, b) => [c[0] - a * r * c[2] + b * r * c[4], c[1] - a * r * c[3] + b * r * c[5]];
-  const cmds = [['M', ...at(corners[3], 0, CONTINUOUS_CORNER_EDGE)]];
-  for (const corner of corners) {
-    cmds.push(['L', ...at(corner, CONTINUOUS_CORNER_EDGE, 0)]);
-    for (const k of CONTINUOUS_CORNER_CUBICS) {
-      cmds.push(['C', ...at(corner, k[0], k[1]), ...at(corner, k[2], k[3]), ...at(corner, k[4], k[5])]);
-    }
-  }
-  cmds.push(['Z']);
-  const path = ck.Path.MakeFromSVGString(cmds.map((cmd) => cmd.join(' ')).join(' '));
-  if (path === null) return null;
-  const extent = CONTINUOUS_CORNER_EDGE * r;
-  if (extent <= w / 2 && extent <= h / 2) return path;
-  const bounds = ck.Path.MakeFromSVGString(`M ${x} ${y} H ${x + w} V ${y + h} H ${x} Z`);
-  if (bounds === null) return path;
-  try {
-    const resolved = ck.Path.MakeFromOp(path, bounds, ck.PathOp.Intersect);
-    if (resolved === null) return path;
-    path.delete();
-    return resolved;
-  } finally {
-    bounds.delete();
-  }
-}
-
-function continuousCornerStyle(radius, cornerCurve) {
-  if (radius <= 0) return null;
-  if (cornerCurve !== undefined) return cornerCurve === 'circular' ? null : cornerCurve;
-  return radius >= 6 ? 'continuous' : null;
+function shouldUseContinuousCorner(radius, cornerCurve) {
+  if (radius <= 0) return false;
+  if (cornerCurve !== undefined) return cornerCurve === 'continuous';
+  return radius >= 6;
 }
 
 function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurve) {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
   if (radius > 0) {
-    const style = continuousCornerStyle(radius, cornerCurve);
-    if (style !== null) {
-      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, style);
+    if (shouldUseContinuousCorner(radius, cornerCurve)) {
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
       if (path) {
         try {
           skCanvas.drawPath(path, paint);

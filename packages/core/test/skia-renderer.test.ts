@@ -13,7 +13,7 @@ import {
   type SceneNodeInput,
 } from '../src/index.ts';
 import { resolveDevicePreset } from '../src/device-presets.ts';
-import { continuousRoundedRectCommands, swiftUIContinuousRoundedRectCommands } from '../src/skia-renderer.ts';
+import { continuousRoundedRectCommands } from '../src/skia-renderer.ts';
 
 function buildSampleScene(withGlass: boolean): SceneNodeInput {
   return {
@@ -357,149 +357,7 @@ describe('OpenPeach Real Skia / CanvasKit Rendering Engine (M1)', () => {
   });
 });
 
-interface ContinuousCornerFixture {
-  cases: Array<{ w: number; h: number; r: number; elements: Array<[string, ...number[]]> }>;
-}
-
-const continuousCornerFixture: ContinuousCornerFixture = JSON.parse(
-  readFileSync(new URL('./fixtures/ios-continuous-corners.json', import.meta.url), 'utf8')
-);
-
-/**
- * CA's dump repeats each corner's first cubic end point as a zero-length line and closes with a line
- * back to the start instead of `Z`; drop both so the remaining elements line up one to one.
- */
-function dumpedCommands(elements: Array<[string, ...number[]]>): Array<[string, ...number[]]> {
-  const out: Array<[string, ...number[]]> = [];
-  let pen: [number, number] = [0, 0];
-  for (const [verb, ...pts] of elements) {
-    if (verb === 'L' && pts[0] === pen[0] && pts[1] === pen[1]) continue;
-    out.push([verb, ...pts]);
-    pen = [pts[pts.length - 2]!, pts[pts.length - 1]!];
-  }
-  return out.slice(0, -1);
-}
-
-function findDumpedCase(w: number, h: number, r: number) {
-  const found = continuousCornerFixture.cases.find(
-    (c) => Math.abs(c.w - w) < 1e-9 && Math.abs(c.h - h) < 1e-9 && Math.abs(c.r - r) < 1e-9
-  );
-  if (!found) throw new Error(`no dumped case ${w}x${h} r${r}`);
-  return found;
-}
-
-function expectCommandsToMatchDump(
-  actual: ReturnType<typeof continuousRoundedRectCommands>,
-  elements: Array<[string, ...number[]]>
-) {
-  const expected = dumpedCommands(elements);
-  const generated = actual.filter((cmd) => cmd[0] !== 'Z');
-  expect(generated.map((cmd): string => cmd[0])).toEqual(expected.map((cmd) => cmd[0]));
-  generated.forEach((cmd, i) => {
-    const want = expected[i]!.slice(1) as number[];
-    const got = cmd.slice(1) as number[];
-    want.forEach((v, j) => expect(Math.abs(got[j]! - v)).toBeLessThan(1e-9));
-  });
-}
-
-describe('continuous corners match iOS 27.2 Core Animation', () => {
-  test('path control points equal the dumped CA paths at r / min(w, h) 0.1 to 0.5', () => {
-    const cases: Array<[number, number, number]> = [
-      [200, 100, 10],
-      [200, 100, 25],
-      [200, 100, 40],
-      [200, 100, 45],
-      [100, 100, 50],
-      [125 + 1 / 3, 36 + 2 / 3, 18 + 1 / 3],
-    ];
-    for (const [w, h, r] of cases) {
-      const dumped = findDumpedCase(w, h, r);
-      expectCommandsToMatchDump(continuousRoundedRectCommands(0, 0, dumped.w, dumped.h, dumped.r), dumped.elements);
-    }
-  });
-
-  test('a radius above half the short side clamps to min(w, h) / 2 (ratio 0.6 draws the 0.5 path)', () => {
-    const half = findDumpedCase(200, 100, 50);
-    expectCommandsToMatchDump(continuousRoundedRectCommands(0, 0, 200, 100, 60), half.elements);
-    const shifted = continuousRoundedRectCommands(10, 20, 200, 100, 50);
-    expect(shifted[0]).toEqual(['M', 10 + 1.528665 * 50, 20]);
-  });
-
-  test('a continuous pill renders the overlapping CA corners, while circular stays a capsule', async () => {
-    const w = 200;
-    const h = 100;
-    const render = (cornerCurve: 'continuous' | 'circular') =>
-      renderSceneWithSkia(
-        computeLayout(
-          {
-            type: 'View',
-            style: { width: w, height: h, backgroundColor: '#FFFFFF' },
-            children: [
-              { type: 'View', style: { width: w, height: h, borderRadius: h / 2, cornerCurve, backgroundColor: '#000000' } },
-            ],
-          },
-          { x: 0, y: 0, width: w, height: h }
-        ),
-        { width: w, height: h, scale: 1, backgroundColor: '#FFFFFF' }
-      );
-    const continuous = await render('continuous');
-    const circular = await render('circular');
-
-    const ck = await getCanvasKit();
-    const surface = ck.MakeSurface(w, h);
-    if (!surface) throw new Error('Failed to create CanvasKit surface');
-    const raw = ck.Path.MakeFromSVGString(
-      continuousRoundedRectCommands(0, 0, w, h, h / 2)
-        .map((cmd) => cmd.join(' '))
-        .join(' ')
-    );
-    if (!raw) throw new Error('Failed to build the raw CA outline');
-    const paint = new ck.Paint();
-    let reference: Uint8Array;
-    try {
-      paint.setColor(ck.BLACK);
-      paint.setAntiAlias(true);
-      const canvas = surface.getCanvas();
-      canvas.clear(ck.WHITE);
-      canvas.drawPath(raw, paint);
-      const img = surface.makeImageSnapshot();
-      try {
-        const pixels = img.readPixels(0, 0, {
-          width: w,
-          height: h,
-          colorType: ck.ColorType.RGBA_8888,
-          alphaType: ck.AlphaType.Unpremul,
-          colorSpace: ck.ColorSpace.SRGB,
-        });
-        if (!pixels) throw new Error('readPixels returned null');
-        reference = new Uint8Array(pixels);
-      } finally {
-        img.delete();
-      }
-    } finally {
-      raw.delete();
-      paint.delete();
-      surface.delete();
-    }
-
-    const countDiffering = (a: Uint8Array, b: Uint8Array, tolerance: number) => {
-      let n = 0;
-      for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i]! - b[i]!) > tolerance) n++;
-      return n;
-    };
-    // The renderer's bounds-resolved outline covers the raw CA outline's non-zero fill; the only
-    // differences are antialiasing on the overlapping side edges (<= 16/255), where Skia sums the
-    // coverage of the two folded edges of the raw path.
-    expect(countDiffering(continuous.rgba, reference, 16)).toBe(0);
-    // Along the top edge the CA corner is still clear of row 0 at x = 44, where the circular arc has
-    // already reached it (it starts its flat run at x = r = 50).
-    expect(continuous.rgba[44 * 4]).toBe(255);
-    expect(circular.rgba[44 * 4]).toBeLessThan(128);
-    expect(countDiffering(continuous.rgba, circular.rgba, 8)).toBeGreaterThan(200);
-  });
-});
-
-interface SwiftUICornerFixture {
+interface DumpedPathFixture {
   cases: Array<{
     kind: 'roundedRectangle' | 'capsule';
     x: number;
@@ -511,16 +369,21 @@ interface SwiftUICornerFixture {
   }>;
 }
 
-const swiftUICornerFixture: SwiftUICornerFixture = JSON.parse(
-  readFileSync(new URL('./fixtures/swiftui-continuous-corners.json', import.meta.url), 'utf8')
-);
+interface OnScreenEdgeFixture {
+  scale: number;
+  cases: Array<{ id: string; w: number; h: number; r: number; leftEdge: number[]; topEdge: number[] }>;
+}
 
-describe('swiftui-continuous corners match iOS 27.2 SwiftUI paths', () => {
-  test('RoundedRectangle(.continuous) and Capsule(.continuous) control points equal the dumped SwiftUI paths', () => {
+const readFixture = <T>(name: string): T =>
+  JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
+
+describe('continuous corners match iOS 27.2', () => {
+  test('control points equal the dumped SwiftUI RoundedRectangle / Capsule (.continuous) paths', () => {
     // Ratios r / min(w, h) 0.1, 0.4, 0.45, 0.5, 0.6 (clamped), the island, the home indicator, capsules, an offset rect.
-    expect(swiftUICornerFixture.cases.length).toBe(12);
-    for (const c of swiftUICornerFixture.cases) {
-      const generated = swiftUIContinuousRoundedRectCommands(c.x, c.y, c.w, c.h, c.r);
+    const fixture = readFixture<DumpedPathFixture>('swiftui-continuous-corners.json');
+    expect(fixture.cases.length).toBe(12);
+    for (const c of fixture.cases) {
+      const generated = continuousRoundedRectCommands(c.x, c.y, c.w, c.h, c.r);
       expect(generated.map((cmd): string => cmd[0])).toEqual(c.elements.map((e) => e[0]));
       const tolerance = 1e-7 * Math.max(c.w, c.h);
       generated.forEach((cmd, i) => {
@@ -531,17 +394,73 @@ describe('swiftui-continuous corners match iOS 27.2 SwiftUI paths', () => {
     }
   });
 
-  test('SwiftUI corners shorten their lead-in at half a side instead of overlapping like CA corners', () => {
-    const swiftui = swiftUIContinuousRoundedRectCommands(0, 0, 200, 100, 50);
-    const ca = continuousRoundedRectCommands(0, 0, 200, 100, 50);
-    // Bottom-right corner starts at half the right side (y = 50), not 1.528665r above the corner.
-    expect(swiftui[1]).toEqual(['L', 200, 50]);
-    expect(ca[0]).toEqual(['M', 1.528665 * 50, 0]);
-    for (const cmd of swiftui) {
+  test('corners shorten their lead-in at half a side instead of overlapping', () => {
+    const commands = continuousRoundedRectCommands(0, 0, 200, 100, 50);
+    // The bottom-right corner starts at half the right side (y = 50), not 1.528665r above the corner.
+    expect(commands[1]).toEqual(['L', 200, 50]);
+    for (const cmd of commands) {
       for (let i = 1; i < cmd.length; i += 2) {
         expect(cmd[i] as number).toBeGreaterThanOrEqual(0);
         expect(cmd[i] as number).toBeLessThanOrEqual(200);
       }
     }
+  });
+
+  test('rendered edges follow the XCUITest screenshot of real continuous and circular layers', async () => {
+    const fixture = readFixture<OnScreenEdgeFixture>('ios-onscreen-corner-edges.json');
+    const byId = new Map(fixture.cases.map((c) => [c.id, c]));
+    const meanDiff = (a: number[], b: number[]) => a.reduce((s, v, i) => s + Math.abs(v - b[i]!), 0) / a.length;
+    const screen = (id: string) => {
+      const c = byId.get(id);
+      if (!c) throw new Error(`missing on-screen case ${id}`);
+      return c;
+    };
+    // On screen a CALayer continuous pill, a SwiftUI Capsule and .clipShape(.capsule) are the same shape.
+    const caPill = screen('caContinuousPill');
+    for (const id of ['swiftUICapsulePill', 'swiftUIClipCapsulePill']) {
+      expect(meanDiff(screen(id).leftEdge, caPill.leftEdge)).toBeLessThan(0.01);
+      expect(meanDiff(screen(id).topEdge, caPill.topEdge)).toBeLessThan(0.01);
+    }
+
+    const renderedEdges = async (c: OnScreenEdgeFixture['cases'][number], cornerCurve: 'continuous' | 'circular') => {
+      const scene = computeLayout(
+        {
+          type: 'View',
+          style: { width: c.w, height: c.h, backgroundColor: '#FFFFFF' },
+          children: [{ type: 'View', style: { width: c.w, height: c.h, borderRadius: c.r, cornerCurve, backgroundColor: '#000000' } }],
+        },
+        { x: 0, y: 0, width: c.w, height: c.h }
+      );
+      const res = await renderSceneWithSkia(scene, { width: c.w, height: c.h, scale: fixture.scale, backgroundColor: '#FFFFFF' });
+      const pw = c.leftEdge.length === 0 ? 0 : c.topEdge.length;
+      const ph = c.leftEdge.length;
+      const cov = (x: number, y: number) => 1 - res.rgba[(y * pw + x) * 4]! / 255;
+      const leftEdge: number[] = [];
+      const topEdge: number[] = [];
+      for (let y = 0; y < ph; y++) {
+        let s = 0;
+        for (let x = 0; x < pw / 2; x++) s += cov(x, y);
+        leftEdge.push(pw / 2 - s);
+      }
+      for (let x = 0; x < pw; x++) {
+        let s = 0;
+        for (let y = 0; y < ph / 2; y++) s += cov(x, y);
+        topEdge.push(ph / 2 - s);
+      }
+      return meanDiff([...leftEdge, ...topEdge], [...c.leftEdge, ...c.topEdge]);
+    };
+
+    // Measured mean edge errors (device px), continuous construction vs circular arcs:
+    // pill 0.468 vs 0.876, r45 0.414 vs 0.797, island 0.141 vs 0.231, r25 0.184 vs 0.426.
+    for (const id of ['caContinuousPill', 'swiftUIRoundedRect45', 'caContinuousIsland', 'swiftUIRoundedRect25']) {
+      const continuous = await renderedEdges(screen(id), 'continuous');
+      const circular = await renderedEdges(screen(id), 'circular');
+      expect(continuous).toBeLessThan(0.5);
+      expect(continuous).toBeLessThan(circular);
+    }
+    // A circular layer stays circular: 0.151 against circular arcs, 1.0 against continuous corners.
+    const circularPill = screen('caCircularPill');
+    expect(await renderedEdges(circularPill, 'circular')).toBeLessThan(0.2);
+    expect(await renderedEdges(circularPill, 'continuous')).toBeGreaterThan(0.5);
   });
 });
