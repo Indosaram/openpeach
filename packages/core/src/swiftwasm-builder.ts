@@ -20,12 +20,30 @@ import {
   type ScannedSwiftPackageDependency,
   type ScannedSwiftUIProject,
   type SwiftPackageDiagnostic,
+  type SwiftPipeline,
 } from './swiftui-project-scanner.ts';
+import { OP_WASM_EXPORTS } from './scene-commit-format.ts';
 
 const DEFAULT_WORKSPACE_ROOT = path.resolve(import.meta.dir, '../../..');
 const DEFAULT_SWIFT_SDK = 'swift-6.4.3-RELEASE_wasm';
 const BRIDGE_GENERATOR_VERSION = 'openpeach-swiftwasm-bridge-v2';
 const TARGET_NAME = 'OpenPeachWasmApp';
+
+export const OPENPEACH_SDK_PRODUCTS = [
+  'OpenPeachCommit',
+  'OpenPeachFoundation',
+  'CoreGraphics',
+  'QuartzCore',
+  'CoreText',
+  'UIKit',
+] as const;
+
+export const DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS = [
+  '-c',
+  'release',
+  '-Xswiftc',
+  '-Osize',
+] as const;
 
 export const SHARED_SWIFTWASM_CACHE_ENV = 'OPENPEACH_SWIFTWASM_CACHE_DIR';
 export const DEFAULT_SWIFTWASM_COMPILER_FLAGS = [
@@ -153,6 +171,34 @@ export class SwiftWasmBuildError extends Error {
   }
 }
 
+export interface BuildOpenPeachSdkOptions {
+  /** Override OpenPeach workspace root (defaults to repo root). */
+  workspaceRoot?: string;
+  /** Override shared content-hashed cache directory (defaults to `OPENPEACH_SWIFTWASM_CACHE_DIR` or `<workspaceRoot>/.openpeach-cache/swiftwasm`). */
+  sharedCacheDir?: string;
+  /** Override Swift SDK identifier (defaults to `swift-6.4.3-RELEASE_wasm`). */
+  swiftSdk?: string;
+  /** Optional extra compiler flags included in both `swift build` and the SDK content hash. */
+  compilerFlags?: string[];
+  /** Force full SDK rebuild even when the content-hashed prebuilt cache matches. */
+  forceRebuild?: boolean;
+  /** Cross-process lock acquisition timeout (ms). */
+  lockTimeoutMs?: number;
+  /** Age threshold for stale lock recovery (ms). */
+  staleLockMs?: number;
+}
+
+export interface OpenPeachSdkPrebuiltResult {
+  sdkPackageDir: string;
+  sdkHash: string;
+  cacheDir: string;
+  scratchPath: string;
+  swiftSdk: string;
+  products: string[];
+  cacheHit: boolean;
+  durationMs: number;
+}
+
 export interface BuildSwiftWasmOptions {
   /** Override OpenPeach workspace root (defaults to repo root). */
   workspaceRoot?: string;
@@ -168,6 +214,10 @@ export interface BuildSwiftWasmOptions {
   swiftSdk?: string;
   /** Override detected Swift language mode for the app target (`'v5'` or `'v6'`). */
   swiftLanguageMode?: SwiftLanguageMode;
+  /** Optional explicit pipeline override (`'framework'` or `'legacy'`); defaults to scanner capability + `OPENPEACH_PIPELINE`. */
+  pipeline?: SwiftPipeline;
+  /** Optional environment map passed to scanner for `OPENPEACH_PIPELINE` resolution. */
+  env?: Record<string, string | undefined>;
   /** Optional extra compiler flags included in both `swift build` and the content hash. */
   compilerFlags?: string[];
   /** Cross-process lock acquisition timeout (ms). */
@@ -315,6 +365,7 @@ export interface PreparedEphemeralSwiftWasmPackage {
   packageSwiftContent: string;
   discoveredTargets: DiscoveredSdkTarget[];
   appLanguageMode: SwiftLanguageMode;
+  pipeline: SwiftPipeline;
   resolvedExternalDependencies: ResolvedExternalDependenciesResult;
   resourceFiles: Record<string, string>;
   scan: ScannedSwiftUIProject;
@@ -337,6 +388,9 @@ export interface SwiftWasmBuildResult {
   sharedCachePath: string;
   appStructName: string | null;
   rootViewName: string | null;
+  pipeline: SwiftPipeline;
+  /** Prebuilt `swift/OpenPeachSDK` cache directory used when `pipeline === 'framework'`. */
+  sdkPrebuiltCacheDir?: string;
   scan: ScannedSwiftUIProject;
   /** Map of JSON resource filename -> absolute path in cache resources dir. */
   resourceFiles: Record<string, string>;
@@ -1200,6 +1254,340 @@ function detectFallbackViewName(scan: ScannedSwiftUIProject): string {
   return firstFound ?? 'ContentView';
 }
 
+/**
+ * Generates an ephemeral `Package.swift` for the framework pipeline (`UIKit` / `QuartzCore` /
+ * `OpenPeachSDK`), linking the app executable against the local `swift/OpenPeachSDK` package
+ * and exporting all `op_commit.h` wasm entry points (`--export-if-defined`).
+ */
+export function generateFrameworkPackageSwift(
+  sdkPackagePath: string,
+  appLanguageMode: SwiftLanguageMode = 'v5',
+  externalDependencies?: ResolvedExternalDependenciesResult
+): string {
+  const emittedExt = externalDependencies?.emittedDependencies ?? [];
+  const packageDepLines: string[] = [
+    `        .package(path: "${escapeSwiftString(sdkPackagePath)}"),`,
+    ...emittedExt.map((d) => `        ${d.packageClause},`),
+  ];
+
+  const execDepEntries: string[] = OPENPEACH_SDK_PRODUCTS.map(
+    (prod) => `.product(name: "${prod}", package: "OpenPeachSDK")`
+  );
+  for (const ext of emittedExt) {
+    for (const prod of ext.products) {
+      execDepEntries.push(
+        `.product(name: "${escapeSwiftString(prod.name)}", package: "${escapeSwiftString(prod.package)}")`
+      );
+    }
+  }
+  const execDeps = execDepEntries.join(', ');
+  const langModeSetting =
+    appLanguageMode === 'v5' ? '.swiftLanguageMode(.v5)' : '.swiftLanguageMode(.v6)';
+  const exportFlags = Object.keys(OP_WASM_EXPORTS)
+    .map((sym) => `                        "-Xlinker", "--export-if-defined=${sym}",`)
+    .join('\n');
+
+  return `// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "${TARGET_NAME}",
+    products: [
+        .executable(name: "${TARGET_NAME}", targets: ["${TARGET_NAME}"]),
+    ],
+    dependencies: [
+${packageDepLines.join('\n')}
+    ],
+    targets: [
+        .executableTarget(
+            name: "${TARGET_NAME}",
+            dependencies: [${execDeps}],
+            swiftSettings: [
+                ${langModeSetting},
+            ],
+            linkerSettings: [
+                .unsafeFlags(
+                    [
+                        "-Xlinker", "--strip-all",
+${exportFlags}
+                    ],
+                    .when(platforms: [.wasi])
+                ),
+            ]
+        ),
+    ]
+)
+`;
+}
+
+const SDK_SOURCE_FILE_RE = /\.(swift|c|h|m|mm|cpp|modulemap)$/i;
+
+function collectSdkFilesSorted(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const out: string[] = [];
+  const walk = (current: string) => {
+    const entries = fs.readdirSync(current, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (SDK_SOURCE_FILE_RE.test(entry.name)) {
+        out.push(full);
+      }
+    }
+  };
+  walk(dir);
+  out.sort((a, b) => a.localeCompare(b));
+  return out;
+}
+
+/**
+ * Computes a deterministic SHA-256 content hash across `swift/OpenPeachSDK/Package.swift`,
+ * all source/header files under `swift/OpenPeachSDK/Sources/`, the SwiftWasm SDK id, and
+ * compiler flags. Used to key the prebuilt SDK cache under `.openpeach-cache/swiftwasm`.
+ */
+export function computeOpenPeachSdkHash(
+  options: Pick<BuildOpenPeachSdkOptions, 'workspaceRoot' | 'swiftSdk' | 'compilerFlags'> = {}
+): {
+  sdkPackageDir: string;
+  sdkHash: string;
+  swiftSdk: string;
+  compilerFlags: string[];
+  files: string[];
+} {
+  const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
+  const sdkPackageDir = path.join(workspaceRoot, 'swift/OpenPeachSDK');
+  const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
+  const compilerFlags = [
+    ...DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS,
+    ...(options.compilerFlags ?? []),
+  ];
+
+  const manifestPath = path.join(sdkPackageDir, 'Package.swift');
+  const sourcesDir = path.join(sdkPackageDir, 'Sources');
+  const sourceFiles = collectSdkFilesSorted(sourcesDir);
+  const files = fs.existsSync(manifestPath) ? [manifestPath, ...sourceFiles] : sourceFiles;
+
+  const hash = createHash('sha256');
+  hash.update(`openpeach-sdk-prebuilt-v1\n`);
+  hash.update(`sdk:${swiftSdk}\n`);
+  hash.update(`flags:${JSON.stringify(compilerFlags)}\n`);
+  for (const abs of files) {
+    const rel = path.relative(sdkPackageDir, abs).split(path.sep).join('/');
+    hash.update(`file:${rel}\n`);
+    hash.update(fs.readFileSync(abs));
+    hash.update('\n');
+  }
+
+  return {
+    sdkPackageDir,
+    sdkHash: hash.digest('hex'),
+    swiftSdk,
+    compilerFlags,
+    files,
+  };
+}
+
+interface SdkPrebuiltMeta {
+  sdkHash: string;
+  swiftSdk: string;
+  compilerFlags: string[];
+  products: string[];
+  builtAt: string;
+}
+
+function isSdkPrebuiltValid(metaPath: string, scratchPath: string, expectedHash: string): boolean {
+  if (!fs.existsSync(metaPath) || !fs.existsSync(scratchPath)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<SdkPrebuiltMeta>;
+    return parsed.sdkHash === expectedHash;
+  } catch {
+    return false;
+  }
+}
+
+function buildSdkPrebuiltPlan(options: BuildOpenPeachSdkOptions = {}) {
+  const started = performance.now();
+  const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
+  const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, {
+    sharedCacheDir: options.sharedCacheDir,
+  });
+  const info = computeOpenPeachSdkHash(options);
+  const cacheDir = path.join(sharedCacheDir, `sdk-${info.sdkHash.slice(0, 16)}`);
+  const scratchPath = path.join(cacheDir, '.build');
+  const metaPath = path.join(cacheDir, 'sdk-meta.json');
+  const lockPath = path.join(sharedCacheDir, '.sdk-build.lock');
+  const swiftExec = resolveSwiftExecutable();
+  const args = [
+    swiftExec,
+    'build',
+    '--package-path',
+    info.sdkPackageDir,
+    '--scratch-path',
+    scratchPath,
+    '--swift-sdk',
+    info.swiftSdk,
+    ...info.compilerFlags,
+  ];
+  const commandStr = args.join(' ');
+
+  const hitResult = (): OpenPeachSdkPrebuiltResult | null => {
+    if (!options.forceRebuild && isSdkPrebuiltValid(metaPath, scratchPath, info.sdkHash)) {
+      return {
+        sdkPackageDir: info.sdkPackageDir,
+        sdkHash: info.sdkHash,
+        cacheDir,
+        scratchPath,
+        swiftSdk: info.swiftSdk,
+        products: [...OPENPEACH_SDK_PRODUCTS],
+        cacheHit: true,
+        durationMs: performance.now() - started,
+      };
+    }
+    return null;
+  };
+
+  const prepare = () => {
+    fs.mkdirSync(sharedCacheDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.rmSync(metaPath, { force: true });
+  };
+
+  const complete = (proc: SwiftWasmCompileOutput): OpenPeachSdkPrebuiltResult => {
+    if (proc.exitCode !== 0) {
+      fs.rmSync(metaPath, { force: true });
+      const combined = [proc.stderr, proc.stdout].filter(Boolean).join('\n');
+      const diagnostics = parseSwiftDiagnostics(combined);
+      const firstErr = diagnostics.find((d) => d.severity === 'error');
+      const summary = firstErr
+        ? `${firstErr.file}:${firstErr.line}:${firstErr.column}: ${firstErr.message}`
+        : (proc.stderr || proc.stdout || 'unknown OpenPeachSDK build failure').trim().split('\n')[0]!;
+      throw new SwiftWasmBuildError({
+        message: `OpenPeachSDK prebuilt build failed (exit ${proc.exitCode}): ${summary}`,
+        exitCode: proc.exitCode,
+        stdout: proc.stdout,
+        stderr: proc.stderr,
+        diagnostics,
+        command: commandStr,
+        projectDir: info.sdkPackageDir,
+        cacheDir,
+      });
+    }
+    const meta: SdkPrebuiltMeta = {
+      sdkHash: info.sdkHash,
+      swiftSdk: info.swiftSdk,
+      compilerFlags: info.compilerFlags,
+      products: [...OPENPEACH_SDK_PRODUCTS],
+      builtAt: new Date().toISOString(),
+    };
+    const tmpMeta = `${metaPath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpMeta, JSON.stringify(meta, null, 2));
+    fs.renameSync(tmpMeta, metaPath);
+    return {
+      sdkPackageDir: info.sdkPackageDir,
+      sdkHash: info.sdkHash,
+      cacheDir,
+      scratchPath,
+      swiftSdk: info.swiftSdk,
+      products: [...OPENPEACH_SDK_PRODUCTS],
+      cacheHit: false,
+      durationMs: performance.now() - started,
+    };
+  };
+
+  return {
+    workspaceRoot,
+    lockPath,
+    lockOptions: {
+      timeoutMs: options.lockTimeoutMs,
+      staleMs: options.staleLockMs,
+      buildKey: `sdk-${info.sdkHash}`,
+    },
+    args,
+    hitResult,
+    prepare,
+    complete,
+  };
+}
+
+/**
+ * Builds `swift/OpenPeachSDK` for SwiftWasm into a content-hashed prebuilt cache
+ * under `.openpeach-cache/swiftwasm/sdk-<hash>/`. Subsequent builds with unchanged SDK
+ * sources return immediately with `cacheHit: true`.
+ */
+export function buildOpenPeachSdkPrebuilt(
+  options: BuildOpenPeachSdkOptions = {}
+): OpenPeachSdkPrebuiltResult {
+  const plan = buildSdkPrebuiltPlan(options);
+  const hit = plan.hitResult();
+  if (hit) return hit;
+
+  return withBuildLock(
+    plan.lockPath,
+    (lock) => {
+      const lockedHit = plan.hitResult();
+      if (lockedHit) return lockedHit;
+      plan.prepare();
+      lock.refresh();
+      const proc = Bun.spawnSync(plan.args, {
+        cwd: plan.workspaceRoot,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      lock.refresh();
+      return plan.complete({
+        exitCode: proc.exitCode,
+        stdout: new TextDecoder().decode(proc.stdout),
+        stderr: new TextDecoder().decode(proc.stderr),
+      });
+    },
+    plan.lockOptions
+  );
+}
+
+/**
+ * Async variant of {@link buildOpenPeachSdkPrebuilt} that keeps the event loop responsive.
+ */
+export async function buildOpenPeachSdkPrebuiltAsync(
+  options: BuildOpenPeachSdkOptions = {}
+): Promise<OpenPeachSdkPrebuiltResult> {
+  const plan = buildSdkPrebuiltPlan(options);
+  const hit = plan.hitResult();
+  if (hit) return hit;
+
+  return withBuildLockAsync(
+    plan.lockPath,
+    async () => {
+      const lockedHit = plan.hitResult();
+      if (lockedHit) return lockedHit;
+      plan.prepare();
+      const proc = Bun.spawn(plan.args, {
+        cwd: plan.workspaceRoot,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return plan.complete({ exitCode, stdout, stderr });
+    },
+    plan.lockOptions
+  );
+}
+
+function seedAppScratchFromPrebuiltSdk(cacheDir: string, sdkScratchPath: string): void {
+  const appBuildDir = path.join(cacheDir, '.build');
+  if (fs.existsSync(appBuildDir) || !fs.existsSync(sdkScratchPath)) return;
+  try {
+    fs.cpSync(sdkScratchPath, appBuildDir, { recursive: true, force: false, errorOnExist: false });
+  } catch {
+    // Best-effort seed; SwiftPM will compile cleanly if seeding fails.
+  }
+}
+
 export function generatePackageSwift(
   discoveredTargets: AppleFrameworkTargetSpec[] = [...CORE_SDK_TARGETS],
   appLanguageMode: SwiftLanguageMode = 'v5',
@@ -1581,7 +1969,7 @@ function collectFilesRecursive(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-function syncAppSources(cacheDir: string, scan: ScannedSwiftUIProject): void {
+function syncAppSources(cacheDir: string, scan: ScannedSwiftUIProject, pipeline: SwiftPipeline = 'legacy'): void {
   const appSourcesRoot = path.join(cacheDir, 'Sources', TARGET_NAME, 'AppSources');
   fs.mkdirSync(appSourcesRoot, { recursive: true });
 
@@ -1593,7 +1981,12 @@ function syncAppSources(cacheDir: string, scan: ScannedSwiftUIProject): void {
     expectedFiles.add(destPath);
 
     const raw = fs.readFileSync(absSrc, 'utf8');
-    let transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
+    let transformed = raw;
+    if (pipeline === 'legacy') {
+      transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
+    } else if (raw.includes('@UIApplicationMain')) {
+      transformed = raw.replace(/@UIApplicationMain\b/g, '@main');
+    }
     // WASI FoundationEssentials marks Data.WritingOptions.atomic as unavailable; strip it in ephemeral copies only.
     if (transformed.includes('.atomic')) {
       transformed = transformed
@@ -1610,6 +2003,29 @@ function syncAppSources(cacheDir: string, scan: ScannedSwiftUIProject): void {
       fs.rmSync(existing, { force: true });
     }
   }
+}
+
+function frameworkNeedsSynthesizedEntry(scan: ScannedSwiftUIProject): boolean {
+  for (const absSrc of scan.swiftSources) {
+    if (path.basename(absSrc) === 'main.swift') return false;
+    const raw = fs.readFileSync(absSrc, 'utf8');
+    if (/@main\b/.test(raw) || /@UIApplicationMain\b/.test(raw)) return false;
+  }
+  return true;
+}
+
+function generateFrameworkWasmBridgeSwift(scan: ScannedSwiftUIProject): string | null {
+  if (!frameworkNeedsSynthesizedEntry(scan)) return null;
+  return `import Foundation
+import UIKit
+
+@main
+struct OpenPeachFrameworkEntry {
+    static func main() {
+        // WASI _start entry point for UIKit/OpenPeachSDK apps without an explicit @main or main.swift.
+    }
+}
+`;
 }
 
 function syncJsonResources(
@@ -1716,30 +2132,41 @@ export function prepareEphemeralSwiftWasmPackage(
     options.cacheRoot ?? path.join(workspaceRoot, '.build/swiftwasm-cache')
   );
 
-  const scan = scanSwiftUIProject(projectDir);
+  const scan = scanSwiftUIProject(projectDir, { env: options.env });
+  const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const projectHash = sha256Hex(scan.rootDir).slice(0, 16);
   const cacheDir = path.join(cacheRoot, projectHash);
   assertCacheOutsideProjectDir(cacheDir, scan.rootDir);
 
-  const discoveredTargets = discoverAvailableSdkTargets(workspaceRoot);
+  const discoveredTargets =
+    pipeline === 'framework' ? [] : discoverAvailableSdkTargets(workspaceRoot);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
 
   fs.mkdirSync(cacheDir, { recursive: true });
-  const packageSwiftContent = generatePackageSwift(
-    discoveredTargets,
-    appLanguageMode,
-    resolvedExternalDependencies
-  );
+  const sdkPackageDir = path.join(workspaceRoot, 'swift/OpenPeachSDK');
+  const packageSwiftContent =
+    pipeline === 'framework'
+      ? generateFrameworkPackageSwift(sdkPackageDir, appLanguageMode, resolvedExternalDependencies)
+      : generatePackageSwift(discoveredTargets, appLanguageMode, resolvedExternalDependencies);
   const packageSwiftPath = path.join(cacheDir, 'Package.swift');
   writeFileIfChanged(packageSwiftPath, packageSwiftContent);
-  syncSdkTargetSymlinks(cacheDir, discoveredTargets);
-  syncAppSources(cacheDir, scan);
-  writeFileIfChanged(
-    path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift'),
-    generateWasmBridgeSwift(scan)
-  );
+
+  const bridgePath = path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift');
+  if (pipeline === 'framework') {
+    syncAppSources(cacheDir, scan, 'framework');
+    const fwBridge = generateFrameworkWasmBridgeSwift(scan);
+    if (fwBridge !== null) {
+      writeFileIfChanged(bridgePath, fwBridge);
+    } else {
+      fs.rmSync(bridgePath, { force: true });
+    }
+  } else {
+    syncSdkTargetSymlinks(cacheDir, discoveredTargets);
+    syncAppSources(cacheDir, scan, 'legacy');
+    writeFileIfChanged(bridgePath, generateWasmBridgeSwift(scan));
+  }
   const resourceFiles = syncJsonResources(cacheDir, scan);
 
   return {
@@ -1750,6 +2177,7 @@ export function prepareEphemeralSwiftWasmPackage(
     packageSwiftContent,
     discoveredTargets,
     appLanguageMode,
+    pipeline,
     resolvedExternalDependencies,
     resourceFiles,
     scan,
@@ -1757,7 +2185,7 @@ export function prepareEphemeralSwiftWasmPackage(
 }
 
 /**
- * Scans an arbitrary SwiftUI project directory, generates an ephemeral SwiftPM
+ * Scans an arbitrary SwiftUI/UIKit project directory, generates an ephemeral SwiftPM
  * package under `.build/swiftwasm-cache/<project-hash>/`, and compiles it to
  * a WebAssembly binary with SHA-256 incremental caching.
  */
@@ -1765,7 +2193,7 @@ export function computeProjectSwiftWasmContentHash(
   projectDir: string,
   options: Pick<
     BuildSwiftWasmOptions,
-    'workspaceRoot' | 'sharedCacheDir' | 'swiftSdk' | 'swiftLanguageMode' | 'compilerFlags'
+    'workspaceRoot' | 'sharedCacheDir' | 'swiftSdk' | 'swiftLanguageMode' | 'compilerFlags' | 'pipeline' | 'env'
   > = {}
 ): {
   contentHash: string;
@@ -1774,33 +2202,42 @@ export function computeProjectSwiftWasmContentHash(
   packageSwift: string;
   compilerFlags: string[];
   sourceSha256: string;
+  pipeline: SwiftPipeline;
 } {
   const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
   const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, options.sharedCacheDir);
   const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
-  const scan = scanSwiftUIProject(projectDir);
-  const discoveredTargets = discoverAvailableSdkTargets(workspaceRoot);
+  const scan = scanSwiftUIProject(projectDir, { env: options.env });
+  const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
+  const discoveredTargets =
+    pipeline === 'framework' ? [] : discoverAvailableSdkTargets(workspaceRoot);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
-  const packageSwift = generatePackageSwift(
-    discoveredTargets,
-    appLanguageMode,
-    resolvedExternalDependencies
-  );
+  const sdkInfo =
+    pipeline === 'framework'
+      ? computeOpenPeachSdkHash({ workspaceRoot, swiftSdk })
+      : null;
+  const packageSwift =
+    pipeline === 'framework'
+      ? generateFrameworkPackageSwift(sdkInfo!.sdkPackageDir, appLanguageMode, resolvedExternalDependencies)
+      : generatePackageSwift(discoveredTargets, appLanguageMode, resolvedExternalDependencies);
   const compilerFlags = [
     ...DEFAULT_SWIFTWASM_COMPILER_FLAGS,
     ...(options.compilerFlags ?? []),
   ];
-  const toolchainHash = computeToolchainHash(
-    workspaceRoot,
-    swiftSdk,
-    scan.appStructName,
-    scan.rootViewName,
-    discoveredTargets,
-    appLanguageMode,
-    resolvedExternalDependencies
-  );
+  const toolchainHash =
+    pipeline === 'framework'
+      ? sha256Hex(`pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\n`)
+      : computeToolchainHash(
+          workspaceRoot,
+          swiftSdk,
+          scan.appStructName,
+          scan.rootViewName,
+          discoveredTargets,
+          appLanguageMode,
+          resolvedExternalDependencies
+        );
   const contentHash = computeSwiftWasmContentHash({
     sourceSha256: scan.sourceSha256,
     packageSwift,
@@ -1815,6 +2252,7 @@ export function computeProjectSwiftWasmContentHash(
     packageSwift,
     compilerFlags,
     sourceSha256: scan.sourceSha256,
+    pipeline,
   };
 }
 
@@ -1832,37 +2270,51 @@ function planSwiftWasmBuild(
   });
   const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
 
-  const scan = scanSwiftUIProject(projectDir);
+  const scan = scanSwiftUIProject(projectDir, { env: options.env });
+  const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
   const projectHash = sha256Hex(scan.rootDir).slice(0, 16);
   const cacheDir = path.join(cacheRoot, projectHash);
   assertCacheOutsideProjectDir(cacheDir, scan.rootDir);
   const cachedWasmPath = path.join(cacheDir, 'app.wasm');
   const cacheMetaPath = path.join(cacheDir, 'cache-meta.json');
 
-  const discoveredTargets = discoverAvailableSdkTargets(workspaceRoot);
-  const discoveredTargetNames = discoveredTargets.map((t) => t.name);
+  const discoveredTargets =
+    pipeline === 'framework' ? [] : discoverAvailableSdkTargets(workspaceRoot);
+  const discoveredTargetNames =
+    pipeline === 'framework'
+      ? [...OPENPEACH_SDK_PRODUCTS]
+      : discoveredTargets.map((t) => t.name);
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
-  const packageSwiftContent = generatePackageSwift(
-    discoveredTargets,
-    appLanguageMode,
-    resolvedExternalDependencies
-  );
+  const sdkInfo =
+    pipeline === 'framework'
+      ? computeOpenPeachSdkHash({ workspaceRoot, swiftSdk })
+      : null;
+  const sdkPrebuiltCacheDir = sdkInfo
+    ? path.join(sharedCacheDir, `sdk-${sdkInfo.sdkHash.slice(0, 16)}`)
+    : undefined;
+  const packageSwiftContent =
+    pipeline === 'framework'
+      ? generateFrameworkPackageSwift(sdkInfo!.sdkPackageDir, appLanguageMode, resolvedExternalDependencies)
+      : generatePackageSwift(discoveredTargets, appLanguageMode, resolvedExternalDependencies);
   const compilerFlags = [
     ...DEFAULT_SWIFTWASM_COMPILER_FLAGS,
     ...(options.compilerFlags ?? []),
   ];
 
-  const toolchainHash = computeToolchainHash(
-    workspaceRoot,
-    swiftSdk,
-    scan.appStructName,
-    scan.rootViewName,
-    discoveredTargets,
-    appLanguageMode,
-    resolvedExternalDependencies
-  );
+  const toolchainHash =
+    pipeline === 'framework'
+      ? sha256Hex(`pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\n`)
+      : computeToolchainHash(
+          workspaceRoot,
+          swiftSdk,
+          scan.appStructName,
+          scan.rootViewName,
+          discoveredTargets,
+          appLanguageMode,
+          resolvedExternalDependencies
+        );
   const contentHash = computeSwiftWasmContentHash({
     sourceSha256: scan.sourceSha256,
     packageSwift: packageSwiftContent,
@@ -1914,6 +2366,8 @@ function planSwiftWasmBuild(
       sharedCachePath,
       appStructName: scan.appStructName,
       rootViewName: scan.rootViewName,
+      pipeline,
+      ...(sdkPrebuiltCacheDir ? { sdkPrebuiltCacheDir } : {}),
       scan,
       resourceFiles,
       discoveredSdkTargets: discoveredTargetNames,
@@ -1951,29 +2405,40 @@ function planSwiftWasmBuild(
     return null;
   };
 
-  const prepare = (): PreparedSwiftWasmCompile => {
+  const prepare = (sdkPrebuilt?: OpenPeachSdkPrebuiltResult): PreparedSwiftWasmCompile => {
     // Invalidate per-project cached artifact before building so failures never leave stale/corrupt .wasm
     fs.mkdirSync(cacheDir, { recursive: true });
     fs.mkdirSync(sharedCacheDir, { recursive: true });
     fs.rmSync(cachedWasmPath, { force: true });
     fs.rmSync(cacheMetaPath, { force: true });
 
-    // 1. Generate ephemeral SwiftPM manifest & dynamically link OpenPeachSwiftUI SDK + optional Apple-framework modules + resolved external deps
+    // 1. Generate ephemeral SwiftPM manifest & link SDK targets (framework OpenPeachSDK or legacy OpenPeachSwiftUI)
     writeFileIfChanged(path.join(cacheDir, 'Package.swift'), packageSwiftContent);
-    syncSdkTargetSymlinks(cacheDir, discoveredTargets);
+    const bridgePath = path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift');
 
-    // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift
-    syncAppSources(cacheDir, scan);
-    writeFileIfChanged(
-      path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift'),
-      generateWasmBridgeSwift(scan)
-    );
+    if (pipeline === 'framework') {
+      syncAppSources(cacheDir, scan, 'framework');
+      const fwBridge = generateFrameworkWasmBridgeSwift(scan);
+      if (fwBridge !== null) {
+        writeFileIfChanged(bridgePath, fwBridge);
+      } else {
+        fs.rmSync(bridgePath, { force: true });
+      }
+      if (sdkPrebuilt) {
+        seedAppScratchFromPrebuiltSdk(cacheDir, sdkPrebuilt.scratchPath);
+      }
+    } else {
+      syncSdkTargetSymlinks(cacheDir, discoveredTargets);
+      // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift
+      syncAppSources(cacheDir, scan, 'legacy');
+      writeFileIfChanged(bridgePath, generateWasmBridgeSwift(scan));
+    }
 
     // 3. Sync bundled JSON resources
     const resourceFiles = syncJsonResources(cacheDir, scan);
 
-    // 4. Ensure host macro plugin for `#Preview` and optional `SwiftData` (`@Model`) support
-    const macroBin = ensureMacroPluginBinary(workspaceRoot);
+    // 4. Ensure host macro plugin for `#Preview` and optional `SwiftData` (`@Model`) support (legacy SwiftUI)
+    const macroBin = pipeline === 'legacy' ? ensureMacroPluginBinary(workspaceRoot) : null;
 
     // 5. Compile with SwiftWasm SDK
     const swiftExec = resolveSwiftExecutable();
@@ -2122,6 +2587,8 @@ function planSwiftWasmBuild(
       sharedCachePath,
       appStructName: scan.appStructName,
       rootViewName: scan.rootViewName,
+      pipeline,
+      ...(sdkPrebuiltCacheDir ? { sdkPrebuiltCacheDir } : {}),
       scan,
       resourceFiles,
       discoveredSdkTargets: discoveredTargetNames,
@@ -2131,8 +2598,21 @@ function planSwiftWasmBuild(
     };
   };
 
+  const sdkPrebuiltOptions: BuildOpenPeachSdkOptions | null =
+    pipeline === 'framework'
+      ? {
+          workspaceRoot,
+          sharedCacheDir,
+          swiftSdk,
+          lockTimeoutMs: options.lockTimeoutMs,
+          staleLockMs: options.staleLockMs,
+        }
+      : null;
+
   return {
     workspaceRoot,
+    pipeline,
+    sdkPrebuiltOptions,
     lockPath: path.join(sharedCacheDir, '.build.lock'),
     lockOptions: {
       timeoutMs: options.lockTimeoutMs,
@@ -2164,6 +2644,8 @@ interface SwiftWasmCompileOutput {
 
 interface SwiftWasmBuildPlan {
   workspaceRoot: string;
+  pipeline: SwiftPipeline;
+  sdkPrebuiltOptions: BuildOpenPeachSdkOptions | null;
   lockPath: string;
   lockOptions: BuildLockOptions;
   /** Lock-free shared / per-project cache fast paths. */
@@ -2171,13 +2653,13 @@ interface SwiftWasmBuildPlan {
   /** Shared cache re-check performed after the build lock is held. */
   lockedHit: () => SwiftWasmBuildResult | null;
   /** Writes the ephemeral SwiftPM package and returns the compiler invocation. */
-  prepare: () => PreparedSwiftWasmCompile;
+  prepare: (sdkPrebuilt?: OpenPeachSdkPrebuiltResult) => PreparedSwiftWasmCompile;
   /** Validates compiler output and commits the `.wasm` into the caches. */
   complete: (prepared: PreparedSwiftWasmCompile, proc: SwiftWasmCompileOutput) => SwiftWasmBuildResult;
 }
 
 /**
- * Builds a SwiftUI project to `.wasm`. Blocks the calling thread for the whole compile
+ * Builds a SwiftUI or UIKit project to `.wasm`. Blocks the calling thread for the whole compile
  * (minutes on a cold cache); async callers should use {@link buildSwiftWasmProjectAsync}.
  */
 export function buildSwiftWasmProject(
@@ -2188,13 +2670,18 @@ export function buildSwiftWasmProject(
   const hit = plan.cachedHit();
   if (hit) return hit;
 
+  // Ensure prebuilt OpenPeachSDK cache before acquiring the app build lock (separate lock file)
+  const sdkPrebuilt = plan.sdkPrebuiltOptions
+    ? buildOpenPeachSdkPrebuilt(plan.sdkPrebuiltOptions)
+    : undefined;
+
   // Cache miss: acquire cross-process build lock so parallel builds never contend
   return withBuildLock(
     plan.lockPath,
     (lock) => {
       const lockedHit = plan.lockedHit();
       if (lockedHit) return lockedHit;
-      const prepared = plan.prepare();
+      const prepared = plan.prepare(sdkPrebuilt);
       // The heartbeat timer cannot fire while spawnSync blocks; refresh around the compile.
       lock.refresh();
       const proc = Bun.spawnSync(prepared.args, {
@@ -2225,12 +2712,16 @@ export async function buildSwiftWasmProjectAsync(
   const hit = plan.cachedHit();
   if (hit) return hit;
 
+  const sdkPrebuilt = plan.sdkPrebuiltOptions
+    ? await buildOpenPeachSdkPrebuiltAsync(plan.sdkPrebuiltOptions)
+    : undefined;
+
   return withBuildLockAsync(
     plan.lockPath,
     async () => {
       const lockedHit = plan.lockedHit();
       if (lockedHit) return lockedHit;
-      const prepared = plan.prepare();
+      const prepared = plan.prepare(sdkPrebuilt);
       const proc = Bun.spawn(prepared.args, {
         cwd: plan.workspaceRoot,
         stdout: 'pipe',

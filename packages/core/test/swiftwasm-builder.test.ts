@@ -5,10 +5,14 @@ import path from 'node:path';
 import {
   buildSwiftWasmProject,
   buildSwiftWasmProjectAsync,
+  computeOpenPeachSdkHash,
+  computeProjectSwiftWasmContentHash,
+  OPENPEACH_SDK_PRODUCTS,
+  prepareEphemeralSwiftWasmPackage,
   SwiftWasmBuildError,
   type SwiftWasmBuildResult,
 } from '../src/swiftwasm-builder.ts';
-import { instantiateSwiftWasmLandmarks } from '../src/swiftwasm-runtime.ts';
+import { instantiateSwiftWasmApp, instantiateSwiftWasmLandmarks } from '../src/swiftwasm-runtime.ts';
 import type { SwiftUISceneNode } from '../src/swiftui-engine.ts';
 
 const WORKTREE_ROOT = path.resolve(import.meta.dir, '../../..');
@@ -276,4 +280,67 @@ struct BrokenApp: App {
     },
     COMPILE_TIMEOUT_MS
   );
+
+  test('computes deterministic OpenPeachSDK prebuilt hash and prepares framework Package.swift for UIKit apps', () => {
+    const hash1 = computeOpenPeachSdkHash({ workspaceRoot: WORKTREE_ROOT });
+    const hash2 = computeOpenPeachSdkHash({ workspaceRoot: WORKTREE_ROOT });
+    expect(hash1.sdkHash).toMatch(/^[a-f0-9]{64}$/);
+    expect(hash1.sdkHash).toBe(hash2.sdkHash);
+    expect(hash1.sdkPackageDir).toBe(path.join(WORKTREE_ROOT, 'swift/OpenPeachSDK'));
+    expect(hash1.files.length).toBeGreaterThan(0);
+
+    const uikitDir = makeTempDir('openpeach-uikit-prepare-');
+    fs.writeFileSync(
+      path.join(uikitDir, 'AppDelegate.swift'),
+      `import UIKit
+
+@UIApplicationMain
+class AppDelegate: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+}
+`
+    );
+
+    const prepared = prepareEphemeralSwiftWasmPackage(uikitDir, {
+      workspaceRoot: WORKTREE_ROOT,
+      env: {},
+    });
+    tempCacheDirs.push(prepared.cacheDir);
+
+    expect(prepared.pipeline).toBe('framework');
+    expect(prepared.packageSwiftContent).toContain('.package(path:');
+    expect(prepared.packageSwiftContent).toContain('swift/OpenPeachSDK');
+    for (const product of OPENPEACH_SDK_PRODUCTS) {
+      expect(prepared.packageSwiftContent).toContain(
+        `.product(name: "${product}", package: "OpenPeachSDK")`
+      );
+    }
+    expect(prepared.packageSwiftContent).toContain('--export-if-defined=op_dispatch_touch');
+    expect(prepared.packageSwiftContent).toContain('--export-if-defined=op_run_loop_tick');
+
+    // @UIApplicationMain is rewritten to @main in the ephemeral copy while source stays untouched
+    const copiedDelegate = fs.readFileSync(
+      path.join(prepared.cacheDir, 'Sources/OpenPeachWasmApp/AppSources/AppDelegate.swift'),
+      'utf8'
+    );
+    expect(copiedDelegate).toContain('@main');
+    expect(copiedDelegate).not.toContain('@UIApplicationMain');
+    expect(fs.readFileSync(path.join(uikitDir, 'AppDelegate.swift'), 'utf8')).toContain(
+      '@UIApplicationMain'
+    );
+
+    // Content hash differs between legacy and framework pipelines via OPENPEACH_PIPELINE override
+    const fwHash = computeProjectSwiftWasmContentHash(uikitDir, {
+      workspaceRoot: WORKTREE_ROOT,
+      env: { OPENPEACH_PIPELINE: 'framework' },
+    });
+    const legacyHash = computeProjectSwiftWasmContentHash(uikitDir, {
+      workspaceRoot: WORKTREE_ROOT,
+      env: { OPENPEACH_PIPELINE: 'legacy' },
+    });
+    expect(fwHash.pipeline).toBe('framework');
+    expect(legacyHash.pipeline).toBe('legacy');
+    expect(fwHash.contentHash).not.toBe(legacyHash.contentHash);
+    expect(instantiateSwiftWasmApp).toBe(instantiateSwiftWasmLandmarks);
+  });
 });

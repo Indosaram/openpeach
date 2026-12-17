@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  OPENPEACH_PIPELINE_ENV,
+  resolveOpenPeachPipeline,
   scanSwiftUIProject,
   SwiftProjectNotFoundError,
   type ScannedSwiftUIProject,
@@ -264,5 +266,124 @@ final class PeachDemoTests: XCTestCase {}
     expect(proc.exitCode).toBe(0);
     const stdout = new TextDecoder().decode(proc.stdout).trim();
     expect(stdout).toBe('');
+  });
+
+  test('detects UIKit @UIApplicationMain, @main UIApplicationDelegate, and UIApplicationMain() entry points', () => {
+    // 1. @UIApplicationMain
+    const attrDir = makeTempDir('openpeach-uikit-attr-');
+    fs.writeFileSync(
+      path.join(attrDir, 'AppDelegate.swift'),
+      `import UIKit
+
+@UIApplicationMain
+class LegacyDelegate: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+}
+`
+    );
+    const attrScan = scanSwiftUIProject(attrDir, { env: {} });
+    expect(attrScan.appFramework).toBe('uikit');
+    expect(attrScan.entryKind).toBe('uikit-app-delegate');
+    expect(attrScan.appDelegateName).toBe('LegacyDelegate');
+    expect(attrScan.appStructName).toBeNull();
+    expect(attrScan.entryFile).toBe(path.join(attrDir, 'AppDelegate.swift'));
+    expect(attrScan.pipeline).toBe('framework');
+
+    // 2. @main with UIApplicationDelegate
+    const mainDelDir = makeTempDir('openpeach-uikit-main-delegate-');
+    fs.writeFileSync(
+      path.join(mainDelDir, 'AppDelegate.swift'),
+      `import UIKit
+
+@main
+final class ModernAppDelegate: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+}
+`
+    );
+    const mainDelScan = scanSwiftUIProject(mainDelDir, { env: {} });
+    expect(mainDelScan.appFramework).toBe('uikit');
+    expect(mainDelScan.entryKind).toBe('uikit-app-delegate');
+    expect(mainDelScan.appDelegateName).toBe('ModernAppDelegate');
+    expect(mainDelScan.pipeline).toBe('framework');
+
+    // 3. Explicit UIApplicationMain(...) in main.swift
+    const mainCallDir = makeTempDir('openpeach-uikit-main-call-');
+    fs.writeFileSync(
+      path.join(mainCallDir, 'main.swift'),
+      `import UIKit
+
+UIApplicationMain(
+    CommandLine.argc,
+    CommandLine.unsafeArgv,
+    nil,
+    NSStringFromClass(CustomAppDelegate.self)
+)
+`
+    );
+    fs.writeFileSync(
+      path.join(mainCallDir, 'CustomAppDelegate.swift'),
+      `import UIKit
+
+class CustomAppDelegate: UIResponder, UIApplicationDelegate {}
+`
+    );
+    const mainCallScan = scanSwiftUIProject(mainCallDir, { env: {} });
+    expect(mainCallScan.appFramework).toBe('uikit');
+    expect(mainCallScan.entryKind).toBe('uikit-main');
+    expect(mainCallScan.appDelegateName).toBe('CustomAppDelegate');
+    expect(mainCallScan.entryFile).toBe(path.join(mainCallDir, 'main.swift'));
+    expect(mainCallScan.pipeline).toBe('framework');
+  });
+
+  test('selects pipeline by capability and honors OPENPEACH_PIPELINE=legacy|framework override', () => {
+    const swiftUiDir = makeTempDir('openpeach-pipeline-swiftui-');
+    fs.writeFileSync(
+      path.join(swiftUiDir, 'DemoApp.swift'),
+      `import SwiftUI
+
+@main
+struct DemoApp: App {
+    var body: some Scene {
+        WindowGroup { Text("Hi") }
+    }
+}
+`
+    );
+
+    const defaultSwiftUI = scanSwiftUIProject(swiftUiDir, { env: {} });
+    expect(defaultSwiftUI.appFramework).toBe('swiftui');
+    expect(defaultSwiftUI.entryKind).toBe('swiftui-app');
+    expect(defaultSwiftUI.pipeline).toBe('legacy');
+
+    const forcedFramework = scanSwiftUIProject(swiftUiDir, {
+      env: { [OPENPEACH_PIPELINE_ENV]: 'framework' },
+    });
+    expect(forcedFramework.pipeline).toBe('framework');
+    expect(forcedFramework.pipelineReason).toBe('env:OPENPEACH_PIPELINE=framework');
+
+    const uikitDir = makeTempDir('openpeach-pipeline-uikit-');
+    fs.writeFileSync(
+      path.join(uikitDir, 'AppDelegate.swift'),
+      `import UIKit
+
+@main
+class AppDelegate: UIResponder, UIApplicationDelegate {}
+`
+    );
+    const forcedLegacy = scanSwiftUIProject(uikitDir, {
+      env: { [OPENPEACH_PIPELINE_ENV]: 'legacy' },
+    });
+    expect(forcedLegacy.pipeline).toBe('legacy');
+    expect(forcedLegacy.pipelineReason).toBe('env:OPENPEACH_PIPELINE=legacy');
+
+    expect(
+      resolveOpenPeachPipeline({ appFramework: 'uikit', entryKind: 'uikit-app-delegate' }, {})
+        .pipeline
+    ).toBe('framework');
+    expect(
+      resolveOpenPeachPipeline({ appFramework: 'swiftui', entryKind: 'swiftui-app' }, {})
+        .pipeline
+    ).toBe('legacy');
   });
 });

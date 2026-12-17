@@ -86,15 +86,19 @@ import {
 import {
   createDefaultOpenPeachHostImports,
   createIndexedDBWasmByteCache,
+  instantiateSwiftWasmApp,
   instantiateSwiftWasmLandmarks,
   loadSwiftWasmWithCache,
   sanitizePreviewId,
   WASM_CACHE_DB_NAME,
   WASM_CACHE_STORE_NAME,
   type SwiftWasmBootTelemetry,
+  type SwiftWasmImageInfoEntry,
   type SwiftWasmLandmarksHandle,
   type WasmByteCacheStore,
 } from '../../core/src/swiftwasm-runtime.ts';
+import { SceneCommitApplier, type ResolvedImage } from '../../core/src/scene-commit.ts';
+import { OP_TOUCH_PHASE, type ScreenOrientation } from '../../core/src/scene-commit-format.ts';
 import * as ReactNativeRuntime from '../../react-native/src/index.ts';
 import { createOpenPeachRoot, type OpenPeachRoot } from '../../react-native/src/reconciler.ts';
 import * as MockBusBridge from '../../react-native/src/bridges/mock-bus.ts';
@@ -150,7 +154,8 @@ export interface BrowserRenderResult {
     | 'c1-showcase'
     | 'c3-demo'
     | 'rn-static'
-    | 'swiftui-static';
+    | 'swiftui-static'
+    | 'swiftwasm-framework';
   screen: string;
   scene: any;
   accessibilityTree: any;
@@ -5091,6 +5096,238 @@ export async function createBrowserStaticSwiftWasmRuntime(
   };
 }
 
+export interface BrowserFrameworkRuntimeOptions {
+  wasmUrl?: string;
+  wasmBytes?: ArrayBuffer | Uint8Array;
+  wasmModule?: WebAssembly.Module;
+  previewId?: string;
+  appName?: string;
+  device?: DevicePresetId | DevicePreset;
+  orientation?: ScreenOrientation;
+  width?: number;
+  height?: number;
+  colorScheme?: ColorScheme;
+  dynamicTypeScale?: number;
+  files?: Record<string, string | Uint8Array>;
+  expectedEtag?: string | null;
+  cache?: WasmByteCacheStore | null;
+  commitApplier?: SceneCommitApplier;
+  clockNow?: () => number;
+  resolveImage?: (imageId: number) => ResolvedImage | null | undefined;
+  resolveImageInfo?: (name: string) => SwiftWasmImageInfoEntry | null | undefined;
+  registerFont?: (bytes: Uint8Array) => string | null | undefined;
+}
+
+/**
+ * Framework-pipeline browser runtime (Track T7): instantiates an OpenPeachSDK Wasm app
+ * via `instantiateSwiftWasmApp`, applies binary `CATransaction.commit()` buffers into
+ * `SceneCommitApplier` for the Skia renderer (`computeLayout`), and forwards pointer/touch
+ * events directly to the SDK's `op_dispatch_touch` export.
+ */
+export async function createBrowserFrameworkRuntime(
+  options: BrowserFrameworkRuntimeOptions
+) {
+  await ensureBrowserSkiaTextMeasurer();
+  const bootStartMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  const sanitizedPreviewId = sanitizePreviewId(options.previewId || 'default') || 'default';
+
+  let activePreset = resolveDevicePreset(options.device);
+  let orientation: ScreenOrientation = options.orientation ?? 'portrait';
+  let width = options.width ?? (orientation === 'portrait' ? activePreset.width : activePreset.height);
+  let height = options.height ?? (orientation === 'portrait' ? activePreset.height : activePreset.width);
+  let theme: ThemeEnvironment = normalizeThemeEnvironment({
+    colorScheme: options.colorScheme,
+    dynamicTypeScale: options.dynamicTypeScale,
+  });
+
+  const commitApplier =
+    options.commitApplier ??
+    new SceneCommitApplier({
+      resolveImage: options.resolveImage,
+    });
+
+  const wasmHandle = await instantiateSwiftWasmApp({
+    wasmModule: options.wasmModule,
+    wasmBytes: options.wasmBytes,
+    url: options.wasmUrl,
+    previewId: sanitizedPreviewId,
+    expectedEtag: options.expectedEtag,
+    cache: options.cache,
+    files: options.files ?? {},
+    commitApplier,
+    device: activePreset,
+    orientation,
+    colorScheme: theme.colorScheme,
+    clockNow: options.clockNow,
+    resolveImageInfo: options.resolveImageInfo,
+    registerFont: options.registerFont,
+  });
+
+  // Flush the initial run-loop turn so the SDK commits its first layer tree.
+  wasmHandle.runLoopTick();
+
+  const clockNow =
+    options.clockNow ??
+    (() =>
+      (typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now()) / 1000);
+
+  let frameNumber = 0;
+
+  function buildFrame(presentationTime?: number): BrowserRenderResult {
+    frameNumber += 1;
+    const committedTree = commitApplier.toSceneInput(
+      presentationTime !== undefined ? { time: presentationTime } : {}
+    );
+    const sceneInput: SceneNodeInput = committedTree ?? {
+      type: 'View',
+      key: 'framework-empty-root',
+      style: {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        width,
+        height,
+      },
+      children: [],
+    };
+    const laidOut = computeLayout(sceneInput, { x: 0, y: 0, width, height }, { theme });
+    const accessibilityTree = buildAccessibilityTree(laidOut);
+    const sceneHash = hashString(
+      JSON.stringify({
+        frameNumber,
+        previewId: sanitizedPreviewId,
+        sequence: commitApplier.sequence,
+        layerCount: commitApplier.layerCount,
+        width,
+        height,
+        orientation,
+        colorScheme: theme.colorScheme,
+        a11yCount: accessibilityTree?.children?.length ?? 0,
+      })
+    );
+
+    return {
+      target: 'swiftwasm-framework',
+      screen: options.appName || 'framework',
+      scene: laidOut,
+      accessibilityTree,
+      frameNumber,
+      sceneHash,
+      state: {
+        mode: 'framework',
+        pipeline: 'framework',
+        previewId: sanitizedPreviewId,
+        appName: options.appName || 'framework',
+        device: activePreset.id,
+        orientation,
+        theme,
+        sequence: commitApplier.sequence,
+        layerCount: commitApplier.layerCount,
+        bootDurationMs: Number(
+          (
+            (typeof performance !== 'undefined' && typeof performance.now === 'function'
+              ? performance.now()
+              : Date.now()) - bootStartMs
+          ).toFixed(2)
+        ),
+      },
+    };
+  }
+
+  function dispatchTouchAndRender(
+    phase: number,
+    x: number,
+    y: number,
+    timestamp?: number,
+    touchId = 1
+  ): BrowserRenderResult {
+    const t = timestamp ?? clockNow();
+    wasmHandle.dispatchTouch(phase, x, y, t, touchId);
+    wasmHandle.runLoopTick({ timestamp: t });
+    return buildFrame(t);
+  }
+
+  return {
+    commitApplier,
+    wasmHandle,
+    bootTelemetry: wasmHandle.getBootTelemetry(),
+    getSnapshot(presentationTime?: number): BrowserRenderResult {
+      return buildFrame(presentationTime);
+    },
+    tick(timestamp?: number): BrowserRenderResult {
+      const t = timestamp ?? clockNow();
+      wasmHandle.runLoopTick({ timestamp: t });
+      return buildFrame(t);
+    },
+    dispatchTouch: dispatchTouchAndRender,
+    pointerDown(x: number, y: number, touchId = 1, timestamp?: number): BrowserRenderResult {
+      return dispatchTouchAndRender(OP_TOUCH_PHASE.BEGAN, x, y, timestamp, touchId);
+    },
+    pointerMove(x: number, y: number, touchId = 1, timestamp?: number): BrowserRenderResult {
+      return dispatchTouchAndRender(OP_TOUCH_PHASE.MOVED, x, y, timestamp, touchId);
+    },
+    pointerUp(x: number, y: number, touchId = 1, timestamp?: number): BrowserRenderResult {
+      return dispatchTouchAndRender(OP_TOUCH_PHASE.ENDED, x, y, timestamp, touchId);
+    },
+    pointerCancel(x: number, y: number, touchId = 1, timestamp?: number): BrowserRenderResult {
+      return dispatchTouchAndRender(OP_TOUCH_PHASE.CANCELLED, x, y, timestamp, touchId);
+    },
+    tap(x: number, y: number, touchId = 1): BrowserRenderResult {
+      const t = clockNow();
+      wasmHandle.dispatchTouch(OP_TOUCH_PHASE.BEGAN, x, y, t, touchId);
+      wasmHandle.dispatchTouch(OP_TOUCH_PHASE.ENDED, x, y, t + 0.016, touchId);
+      wasmHandle.runLoopTick({ timestamp: t + 0.016 });
+      return buildFrame(t + 0.016);
+    },
+    dispatchKey(phase: number, keyCode: number, modifiers = 0, timestamp?: number): BrowserRenderResult {
+      const t = timestamp ?? clockNow();
+      wasmHandle.dispatchKey(phase, keyCode, modifiers, t);
+      wasmHandle.runLoopTick({ timestamp: t });
+      return buildFrame(t);
+    },
+    insertText(text: string): BrowserRenderResult {
+      wasmHandle.insertText(text);
+      wasmHandle.runLoopTick();
+      return buildFrame();
+    },
+    deleteBackward(): BrowserRenderResult {
+      wasmHandle.deleteBackward();
+      wasmHandle.runLoopTick();
+      return buildFrame();
+    },
+    setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
+      activePreset = resolveDevicePreset(nextDevice);
+      width = orientation === 'portrait' ? activePreset.width : activePreset.height;
+      height = orientation === 'portrait' ? activePreset.height : activePreset.width;
+      wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
+      wasmHandle.runLoopTick();
+      return buildFrame();
+    },
+    setOrientation(nextOrientation: ScreenOrientation): BrowserRenderResult {
+      orientation = nextOrientation;
+      width = orientation === 'portrait' ? activePreset.width : activePreset.height;
+      height = orientation === 'portrait' ? activePreset.height : activePreset.width;
+      wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
+      wasmHandle.runLoopTick();
+      return buildFrame();
+    },
+    setTheme(patch: { colorScheme?: ColorScheme; dynamicTypeScale?: number }): BrowserRenderResult {
+      theme = normalizeThemeEnvironment({
+        colorScheme: patch.colorScheme ?? theme.colorScheme,
+        dynamicTypeScale: patch.dynamicTypeScale ?? theme.dynamicTypeScale,
+      });
+      wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
+      wasmHandle.runLoopTick();
+      return buildFrame();
+    },
+  };
+}
+
 // Expose globally for `packages/web/public/index.html`
 if (typeof window !== 'undefined') {
   (window as any).OpenPeachBrowserRuntime = {
@@ -5112,6 +5349,7 @@ if (typeof window !== 'undefined') {
     createBrowserC3DemoRuntime,
     createBrowserReactNativeAppRuntime,
     createBrowserStaticSwiftWasmRuntime,
+    createBrowserFrameworkRuntime,
     createBrowserScrollController,
     createIndexedDBWasmByteCache,
     loadSwiftWasmWithCache,

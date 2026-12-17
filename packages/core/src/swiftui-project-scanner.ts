@@ -12,6 +12,56 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export type SwiftProjectType = 'xcodeproj' | 'swiftpm' | 'swift-directory';
+export type SwiftAppFramework = 'swiftui' | 'uikit' | 'mixed' | 'unknown';
+export type SwiftAppEntryKind = 'swiftui-app' | 'uikit-app-delegate' | 'uikit-main' | 'unknown';
+export type SwiftPipeline = 'legacy' | 'framework';
+
+export const OPENPEACH_PIPELINE_ENV = 'OPENPEACH_PIPELINE';
+
+export interface SwiftPipelineCapabilities {
+  appFramework: SwiftAppFramework;
+  entryKind: SwiftAppEntryKind;
+  hasSwiftUIImport?: boolean;
+  hasUIKitImport?: boolean;
+}
+
+export interface ScanSwiftProjectOptions {
+  /** Optional environment map for `OPENPEACH_PIPELINE` override resolution (defaults to `process.env`). */
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * Capability-based pipeline selection (`framework` vs `legacy`) with temporary
+ * `OPENPEACH_PIPELINE=legacy|framework` environment override for A/B grading.
+ * Never branches on app names.
+ */
+export function resolveOpenPeachPipeline(
+  capabilities: SwiftPipelineCapabilities,
+  env: Record<string, string | undefined> = process.env
+): { pipeline: SwiftPipeline; reason: string } {
+  const rawOverride = env[OPENPEACH_PIPELINE_ENV];
+  if (typeof rawOverride === 'string') {
+    const normalized = rawOverride.trim().toLowerCase();
+    if (normalized === 'framework') {
+      return { pipeline: 'framework', reason: `env:${OPENPEACH_PIPELINE_ENV}=framework` };
+    }
+    if (normalized === 'legacy') {
+      return { pipeline: 'legacy', reason: `env:${OPENPEACH_PIPELINE_ENV}=legacy` };
+    }
+  }
+
+  // UIKit apps (UIApplicationMain / UIApplicationDelegate / UIKit-only entry points)
+  // require the clean-room framework SDK commit pipeline.
+  if (
+    capabilities.entryKind === 'uikit-app-delegate' ||
+    capabilities.entryKind === 'uikit-main' ||
+    capabilities.appFramework === 'uikit'
+  ) {
+    return { pipeline: 'framework', reason: `capability:${capabilities.entryKind !== 'unknown' ? capabilities.entryKind : 'uikit'}` };
+  }
+
+  return { pipeline: 'legacy', reason: 'capability:swiftui-legacy' };
+}
 
 export interface ScannedAssetVariant {
   filename: string;
@@ -122,7 +172,17 @@ export interface ScannedSwiftUIProject {
   projectFile: string | null;
   appStructName: string | null;
   rootViewName: string | null;
+  /** Detected UIKit `UIApplicationDelegate` class name when present (e.g. `AppDelegate`). */
+  appDelegateName: string | null;
   entryFile: string | null;
+  /** Primary UI framework detected from imports and entry point (`swiftui`, `uikit`, `mixed`, `unknown`). */
+  appFramework: SwiftAppFramework;
+  /** Entry-point mechanism detected (`swiftui-app`, `uikit-app-delegate`, `uikit-main`, `unknown`). */
+  entryKind: SwiftAppEntryKind;
+  /** Selected compilation/runtime pipeline (`framework` vs `legacy`), honoring `OPENPEACH_PIPELINE`. */
+  pipeline: SwiftPipeline;
+  /** Human-readable reason for the selected pipeline (capability rule or env override). */
+  pipelineReason: string;
   swiftSources: string[];
   assetCatalogs: string[];
   assetImagesets: ScannedAssetImageset[];
@@ -381,31 +441,184 @@ function extractRootViewFromAppBody(appBody: string): string | null {
 function detectAppEntry(swiftSources: string[]): {
   appStructName: string | null;
   rootViewName: string | null;
+  appDelegateName: string | null;
   entryFile: string | null;
+  entryKind: SwiftAppEntryKind;
+  appFramework: SwiftAppFramework;
+  hasSwiftUIImport: boolean;
+  hasUIKitImport: boolean;
 } {
   const mainAppRe =
     /@main\b(?:\s+@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?)*\s+(?:(?:public|internal|private|fileprivate|final)\s+)*struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^{]*\bApp\b[^{]*\{/;
+  const uiApplicationMainAttrRe =
+    /@UIApplicationMain\b(?:\s+@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?)*\s+(?:(?:public|internal|private|fileprivate|final|open)\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+  const mainAppDelegateRe =
+    /@main\b(?:\s+@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?)*\s+(?:(?:public|internal|private|fileprivate|final|open)\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^{]*\bUIApplicationDelegate\b/;
+  const uiApplicationMainCallRe = /\bUIApplicationMain\s*\(/;
+  const delegateClassRe =
+    /(?:(?:public|internal|private|fileprivate|final|open)\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^{]*\bUIApplicationDelegate\b/;
+  const importSwiftUIRe = /^\s*(?:@_exported\s+)?import\s+SwiftUI\b/m;
+  const importUIKitRe = /^\s*(?:@_exported\s+)?import\s+UIKit\b/m;
+
+  let hasSwiftUIImport = false;
+  let hasUIKitImport = false;
+
+  let swiftUiEntry: { appStructName: string; rootViewName: string | null; entryFile: string } | null = null;
+  let uikitAttrOrMainDelegate: { appDelegateName: string; entryFile: string } | null = null;
+  let uikitMainCall: { appDelegateName: string | null; entryFile: string } | null = null;
+  let fallbackDelegate: { appDelegateName: string; entryFile: string } | null = null;
+  let fallbackUIKitMainSwift: string | null = null;
 
   for (const filePath of swiftSources) {
     const raw = fs.readFileSync(filePath, 'utf8');
     const stripped = stripSwiftComments(raw);
-    const match = mainAppRe.exec(stripped);
-    if (!match) continue;
 
-    const appStructName = match[1]!;
-    const openBrace = match.index + match[0].length - 1;
-    const closeBrace = findMatchingBrace(stripped, openBrace);
-    const appBody =
-      closeBrace === -1 ? stripped.slice(openBrace + 1) : stripped.slice(openBrace + 1, closeBrace);
+    const fileHasSwiftUI = importSwiftUIRe.test(stripped);
+    const fileHasUIKit = importUIKitRe.test(stripped);
+    if (fileHasSwiftUI) hasSwiftUIImport = true;
+    if (fileHasUIKit) hasUIKitImport = true;
 
+    if (!swiftUiEntry) {
+      const match = mainAppRe.exec(stripped);
+      if (match) {
+        const appStructName = match[1]!;
+        const openBrace = match.index + match[0].length - 1;
+        const closeBrace = findMatchingBrace(stripped, openBrace);
+        const appBody =
+          closeBrace === -1 ? stripped.slice(openBrace + 1) : stripped.slice(openBrace + 1, closeBrace);
+        swiftUiEntry = {
+          appStructName,
+          rootViewName: extractRootViewFromAppBody(appBody),
+          entryFile: filePath,
+        };
+      }
+    }
+
+    if (!uikitAttrOrMainDelegate) {
+      const uiAttrMatch = uiApplicationMainAttrRe.exec(stripped);
+      if (uiAttrMatch) {
+        uikitAttrOrMainDelegate = {
+          appDelegateName: uiAttrMatch[1]!,
+          entryFile: filePath,
+        };
+      } else {
+        const mainDelegateMatch = mainAppDelegateRe.exec(stripped);
+        if (mainDelegateMatch) {
+          uikitAttrOrMainDelegate = {
+            appDelegateName: mainDelegateMatch[1]!,
+            entryFile: filePath,
+          };
+        }
+      }
+    }
+
+    if (!uikitMainCall && uiApplicationMainCallRe.test(stripped)) {
+      const nsStringMatch = /NSStringFromClass\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\.self\s*\)/.exec(stripped);
+      uikitMainCall = {
+        appDelegateName: nsStringMatch ? nsStringMatch[1]! : null,
+        entryFile: filePath,
+      };
+    }
+
+    if (!fallbackDelegate) {
+      const delMatch = delegateClassRe.exec(stripped);
+      if (delMatch) {
+        fallbackDelegate = {
+          appDelegateName: delMatch[1]!,
+          entryFile: filePath,
+        };
+      }
+    }
+
+    if (!fallbackUIKitMainSwift && fileHasUIKit && path.basename(filePath) === 'main.swift') {
+      fallbackUIKitMainSwift = filePath;
+    }
+  }
+
+  const appFramework: SwiftAppFramework =
+    hasSwiftUIImport && hasUIKitImport
+      ? 'mixed'
+      : hasUIKitImport
+        ? 'uikit'
+        : hasSwiftUIImport
+          ? 'swiftui'
+          : 'unknown';
+
+  if (swiftUiEntry) {
     return {
-      appStructName,
-      rootViewName: extractRootViewFromAppBody(appBody),
-      entryFile: filePath,
+      appStructName: swiftUiEntry.appStructName,
+      rootViewName: swiftUiEntry.rootViewName,
+      appDelegateName: uikitAttrOrMainDelegate?.appDelegateName ?? fallbackDelegate?.appDelegateName ?? null,
+      entryFile: swiftUiEntry.entryFile,
+      entryKind: 'swiftui-app',
+      appFramework,
+      hasSwiftUIImport,
+      hasUIKitImport,
     };
   }
 
-  return { appStructName: null, rootViewName: null, entryFile: null };
+  if (uikitAttrOrMainDelegate) {
+    return {
+      appStructName: null,
+      rootViewName: null,
+      appDelegateName: uikitAttrOrMainDelegate.appDelegateName,
+      entryFile: uikitAttrOrMainDelegate.entryFile,
+      entryKind: 'uikit-app-delegate',
+      appFramework: appFramework === 'unknown' ? 'uikit' : appFramework,
+      hasSwiftUIImport,
+      hasUIKitImport,
+    };
+  }
+
+  if (uikitMainCall) {
+    return {
+      appStructName: null,
+      rootViewName: null,
+      appDelegateName: uikitMainCall.appDelegateName ?? fallbackDelegate?.appDelegateName ?? null,
+      entryFile: uikitMainCall.entryFile,
+      entryKind: 'uikit-main',
+      appFramework: appFramework === 'unknown' ? 'uikit' : appFramework,
+      hasSwiftUIImport,
+      hasUIKitImport,
+    };
+  }
+
+  if (fallbackDelegate && hasUIKitImport) {
+    return {
+      appStructName: null,
+      rootViewName: null,
+      appDelegateName: fallbackDelegate.appDelegateName,
+      entryFile: fallbackDelegate.entryFile,
+      entryKind: 'uikit-app-delegate',
+      appFramework,
+      hasSwiftUIImport,
+      hasUIKitImport,
+    };
+  }
+
+  if (fallbackUIKitMainSwift) {
+    return {
+      appStructName: null,
+      rootViewName: null,
+      appDelegateName: null,
+      entryFile: fallbackUIKitMainSwift,
+      entryKind: 'uikit-main',
+      appFramework,
+      hasSwiftUIImport,
+      hasUIKitImport,
+    };
+  }
+
+  return {
+    appStructName: null,
+    rootViewName: null,
+    appDelegateName: null,
+    entryFile: null,
+    entryKind: 'unknown',
+    appFramework,
+    hasSwiftUIImport,
+    hasUIKitImport,
+  };
 }
 
 function scaleScore(scale: string | null): number {
@@ -1372,7 +1585,10 @@ function computeSourceSha256(
  * Throws `SwiftProjectNotFoundError` if `projectDir` does not exist, is not
  * a directory, or contains no app `.swift` source files.
  */
-export function scanSwiftUIProject(projectDir: string): ScannedSwiftUIProject {
+export function scanSwiftUIProject(
+  projectDir: string,
+  options: ScanSwiftProjectOptions = {}
+): ScannedSwiftUIProject {
   const rootDir = path.resolve(projectDir);
   if (!fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
     throw new SwiftProjectNotFoundError(rootDir, 'directory does not exist');
@@ -1435,7 +1651,20 @@ export function scanSwiftUIProject(projectDir: string): ScannedSwiftUIProject {
   assetImagesets.sort((a, b) => a.name.localeCompare(b.name));
   jsonResources.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 
-  const { appStructName, rootViewName, entryFile } = detectAppEntry(swiftSources);
+  const {
+    appStructName,
+    rootViewName,
+    appDelegateName,
+    entryFile,
+    entryKind,
+    appFramework,
+    hasSwiftUIImport,
+    hasUIKitImport,
+  } = detectAppEntry(swiftSources);
+  const { pipeline, reason: pipelineReason } = resolveOpenPeachPipeline(
+    { appFramework, entryKind, hasSwiftUIImport, hasUIKitImport },
+    options.env
+  );
   const {
     swiftPackageDependencies,
     resolvedPins,
@@ -1459,7 +1688,12 @@ export function scanSwiftUIProject(projectDir: string): ScannedSwiftUIProject {
     projectFile,
     appStructName,
     rootViewName,
+    appDelegateName,
     entryFile,
+    appFramework,
+    entryKind,
+    pipeline,
+    pipelineReason,
     swiftSources,
     assetCatalogs,
     assetImagesets,

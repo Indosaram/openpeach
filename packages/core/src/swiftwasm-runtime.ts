@@ -8,7 +8,30 @@
  */
 
 import type { SwiftUIScenePayload } from './swiftui-engine.ts';
-import { resolveDevicePreset } from './device-presets.ts';
+import {
+  resolveDevicePreset,
+  type DevicePreset,
+  type DevicePresetId,
+} from './device-presets.ts';
+import type { SceneNodeInput, TextMeasurer } from './scene.ts';
+import {
+  CommitApplyError,
+  SceneCommitApplier,
+  type ResolvedImage,
+  type SceneInputOptions,
+} from './scene-commit.ts';
+import {
+  CommitFormatError,
+  OP_FRAME_CLOCK,
+  OP_IMAGE_INFO,
+  OP_SCREEN_METRICS,
+  OP_STATUS,
+  OP_STYLE,
+  screenMetricsFromDevicePreset,
+  writeScreenMetrics,
+  type ScreenOrientation,
+} from './scene-commit-format.ts';
+import { createTextMeasureImport } from './swift-host-text.ts';
 
 export const WASM_CACHE_DB_NAME = 'openpeach-wasm-cache';
 export const WASM_CACHE_STORE_NAME = 'wasm-modules';
@@ -20,6 +43,14 @@ export const OPENPEACH_HOST_DEFAULT_FUNCTIONS = [
   'media_pick',
   'video_cmd',
   'ble_scan',
+  'op_commit',
+  'op_screen_metrics',
+  'op_text_measure',
+  'op_image_info',
+  'op_font_register',
+  'op_clock_now',
+  'op_frame_clock',
+  'op_presentation_value',
 ] as const;
 
 export function sanitizePreviewId(previewId: string): string {
@@ -44,6 +75,14 @@ export interface OpenPeachHostImports {
   media_pick: (...args: number[]) => number;
   video_cmd: (...args: number[]) => number;
   ble_scan: (...args: number[]) => number;
+  op_commit: (...args: number[]) => number;
+  op_screen_metrics: (...args: number[]) => number;
+  op_text_measure: (...args: number[]) => number;
+  op_image_info: (...args: number[]) => number;
+  op_font_register: (...args: number[]) => number;
+  op_clock_now: (...args: number[]) => number;
+  op_frame_clock: (...args: number[]) => number;
+  op_presentation_value: (...args: number[]) => number;
   [fnName: string]: (...args: any[]) => any;
 }
 
@@ -57,6 +96,14 @@ export function createDefaultOpenPeachHostImports(
     media_pick: () => 0,
     video_cmd: () => 0,
     ble_scan: () => 0,
+    op_commit: () => 0,
+    op_screen_metrics: () => 0,
+    op_text_measure: () => 0,
+    op_image_info: () => 0,
+    op_font_register: () => 0,
+    op_clock_now: () => 0,
+    op_frame_clock: () => 0,
+    op_presentation_value: () => 0,
   };
   if (overrides) {
     for (const [key, fn] of Object.entries(overrides)) {
@@ -132,11 +179,59 @@ export interface SwiftWasmEventErrorResult {
 
 export type SwiftWasmEventResult = SwiftWasmEventSuccessResult | SwiftWasmEventErrorResult;
 
+export interface SwiftWasmFrameClockState {
+  timestamp: number;
+  targetTimestamp: number;
+  duration: number;
+  frameIndex: number;
+}
+
+export interface SwiftWasmImageInfoEntry extends ResolvedImage {
+  /** Optional stable image id (> 0); auto-assigned when omitted. */
+  id?: number;
+  /** Image width in points. */
+  width: number;
+  /** Image height in points. */
+  height: number;
+  /** Scale factor (defaults to 1). */
+  scale?: number;
+}
+
+export interface SwiftWasmScreenConfigPatch {
+  device?: DevicePresetId | DevicePreset;
+  orientation?: ScreenOrientation;
+  colorScheme?: 'light' | 'dark';
+}
+
 export interface SwiftWasmAppHandle {
   init(): number;
   render(width?: number, height?: number, scale?: number): SwiftUIScenePayload;
   dispatchEvent(event: Record<string, unknown> | string): SwiftWasmEventResult;
   hasGenericCAbi(): boolean;
+  /** True when the module exports the framework commit-channel entry points (`op_run_loop_tick` / `op_dispatch_touch`) or has committed layers. */
+  hasCommitChannel(): boolean;
+  /** Returns the `SceneCommitApplier` receiving binary commits from `op_commit`. */
+  getCommitApplier(): SceneCommitApplier;
+  /** Materializes the latest committed layer tree into a `SceneNodeInput` for `computeLayout`/Skia. */
+  getCommitScene(options?: SceneInputOptions): SceneNodeInput | null;
+  /** Runs one SDK run-loop tick (`op_run_loop_tick`), updating `op_frame_clock` first. Returns `OP_TICK_*` bits. */
+  runLoopTick(frameClock?: Partial<SwiftWasmFrameClockState>): number;
+  /** Forwards a touch event in window points to the SDK's `op_dispatch_touch` export. Returns 1 if handled. */
+  dispatchTouch(
+    phase: number,
+    x: number,
+    y: number,
+    timestamp?: number,
+    touchId?: number
+  ): number;
+  /** Forwards a key event to the SDK's `op_dispatch_key` export. */
+  dispatchKey(phase: number, keyCode: number, modifiers?: number, timestamp?: number): number;
+  /** Inserts UTF-8 text via `op_alloc` + `op_insert_text` + `op_free`. */
+  insertText(text: string): void;
+  /** Calls `op_delete_backward` if exported. */
+  deleteBackward(): void;
+  /** Updates device/orientation/colorScheme backing `op_screen_metrics` and notifies `op_screen_did_change`. */
+  setScreenConfig(patch: SwiftWasmScreenConfigPatch): void;
   getMemoryByteLength(): number;
   getStdout(): string;
   getStderr(): string;
@@ -1100,11 +1195,29 @@ export interface InstantiateSwiftWasmOptions {
   mediaBridge?: SwiftWasmMediaBridge;
   /** Optional CoreMotion/CoreBluetooth sensor bridge (`sensor_read` & `ble_scan`) backed by `MockBridgeBus`. */
   sensorBridge?: SwiftWasmSensorBridge;
+  /** Optional `SceneCommitApplier` receiving binary commits from `op_commit` (defaults to a fresh instance). */
+  commitApplier?: SceneCommitApplier;
+  /** Optional callback fired after `op_commit` applies a commit buffer. */
+  onCommit?: (sequence: number, applier: SceneCommitApplier) => void;
+  /** Active device preset backing `op_screen_metrics` and `op_frame_clock` (defaults to `resolveDevicePreset()`). */
+  device?: DevicePresetId | DevicePreset;
+  /** Screen orientation backing `op_screen_metrics` (defaults to `'portrait'`). */
+  orientation?: ScreenOrientation;
+  /** User interface style backing `op_screen_metrics` (defaults to `'light'`). */
+  colorScheme?: 'light' | 'dark';
+  /** Monotonic host clock in seconds backing `op_clock_now` and `op_presentation_value` (defaults to `performance.now() / 1000`). */
+  clockNow?: () => number;
+  /** Text measurer provider backing `op_text_measure` (defaults to `getTextMeasurer`). */
+  textMeasurer?: () => TextMeasurer | null;
+  /** Resolves named or bundle images for `op_image_info` and maps image ids into `SceneCommitApplier`. */
+  resolveImageInfo?: (name: string) => SwiftWasmImageInfoEntry | null | undefined;
+  /** Registers font bytes for `op_font_register` and returns the registered family name. */
+  registerFont?: (bytes: Uint8Array) => string | null | undefined;
   /** When true (default), invokes `op_app_init()` automatically after WASI `_start` if exported. */
   autoInit?: boolean;
 }
 
-export async function instantiateSwiftWasmLandmarks(
+export async function instantiateSwiftWasmApp(
   options: InstantiateSwiftWasmOptions
 ): Promise<SwiftWasmLandmarksHandle> {
   const bootStartMs = nowMs();
@@ -1152,7 +1265,7 @@ export async function instantiateSwiftWasmLandmarks(
     dv.setBigUint64(ptr + 56, nowNs, true);
   }
 
-  const argv = ['openpeach_landmarks.wasm'];
+  const argv = ['openpeach_app.wasm'];
   const envVars: string[] = ['OPENPEACH_RUNTIME=swiftwasm'];
 
   const wasi: Record<string, (...args: any[]) => any> = {
@@ -1646,10 +1759,178 @@ export async function instantiateSwiftWasmLandmarks(
     },
   });
 
+  const resolvedImagesById = new Map<number, ResolvedImage>();
+  const imageIdsByName = new Map<string, { id: number; width: number; height: number; scale: number }>();
+  let nextImageId = 1;
+
+  const commitApplier =
+    options.commitApplier ??
+    new SceneCommitApplier({
+      resolveImage: (imageId) => resolvedImagesById.get(imageId),
+    });
+
+  let activePreset: DevicePreset = resolveDevicePreset(options.device);
+  let activeOrientation: ScreenOrientation = options.orientation ?? 'portrait';
+  let activeColorScheme: 'light' | 'dark' = options.colorScheme ?? 'light';
+  const clockNow = options.clockNow ?? (() => nowMs() / 1000);
+  const frameClockState: SwiftWasmFrameClockState = {
+    timestamp: clockNow(),
+    targetTimestamp: clockNow() + 1 / activePreset.fps,
+    duration: 1 / activePreset.fps,
+    frameIndex: 0,
+  };
+
+  const textMeasureImport = createTextMeasureImport({
+    memory: () => memory.buffer,
+    measurer: options.textMeasurer,
+  });
+
+  const frameworkHostImports: Partial<OpenPeachHostImports> = {
+    op_commit(bytesPtr: number, length: number): number {
+      if (!memory) return OP_STATUS.UNAVAILABLE;
+      const bufLen = memory.buffer.byteLength;
+      if (bytesPtr < 0 || length < 0 || bytesPtr + length > bufLen) {
+        return OP_STATUS.INVALID;
+      }
+      try {
+        const bytes = new Uint8Array(memory.buffer, bytesPtr, length);
+        const sequence = commitApplier.applyBytes(bytes);
+        options.onCommit?.(sequence, commitApplier);
+        return OP_STATUS.OK;
+      } catch (err) {
+        if (err instanceof CommitFormatError || err instanceof CommitApplyError) {
+          return OP_STATUS.INVALID;
+        }
+        throw err;
+      }
+    },
+    op_screen_metrics(outPtr: number): number {
+      if (!memory) return OP_STATUS.UNAVAILABLE;
+      if (outPtr < 0 || outPtr + OP_SCREEN_METRICS.SIZE > memory.buffer.byteLength) {
+        return OP_STATUS.INVALID;
+      }
+      const metrics = screenMetricsFromDevicePreset(activePreset, {
+        orientation: activeOrientation,
+        userInterfaceStyle: activeColorScheme === 'dark' ? OP_STYLE.DARK : OP_STYLE.LIGHT,
+      });
+      writeScreenMetrics(getView(), outPtr, metrics);
+      return OP_STATUS.OK;
+    },
+    op_text_measure: textMeasureImport,
+    op_image_info(namePtr: number, nameLength: number, outPtr: number): number {
+      if (!memory) return OP_STATUS.UNAVAILABLE;
+      const bufLen = memory.buffer.byteLength;
+      if (
+        namePtr < 0 ||
+        nameLength < 0 ||
+        namePtr + nameLength > bufLen ||
+        outPtr < 0 ||
+        outPtr + OP_IMAGE_INFO.SIZE > bufLen
+      ) {
+        return OP_STATUS.INVALID;
+      }
+      const name = decoder.decode(getU8().subarray(namePtr, namePtr + nameLength));
+      let cached = imageIdsByName.get(name);
+      if (!cached) {
+        const resolved = options.resolveImageInfo?.(name);
+        if (!resolved) return OP_STATUS.NOT_FOUND;
+        const id =
+          typeof resolved.id === 'number' && Number.isInteger(resolved.id) && resolved.id > 0
+            ? resolved.id
+            : nextImageId++;
+        if (id >= nextImageId) nextImageId = id + 1;
+        cached = {
+          id,
+          width: resolved.width,
+          height: resolved.height,
+          scale: resolved.scale ?? 1,
+        };
+        imageIdsByName.set(name, cached);
+        resolvedImagesById.set(id, {
+          ...(resolved.imagePath !== undefined ? { imagePath: resolved.imagePath } : {}),
+          ...(resolved.imageBytes !== undefined ? { imageBytes: resolved.imageBytes } : {}),
+          ...(resolved.imageBase64 !== undefined ? { imageBase64: resolved.imageBase64 } : {}),
+        });
+      }
+      const dv = getView();
+      dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_WIDTH, cached.width, true);
+      dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_HEIGHT, cached.height, true);
+      dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_SCALE, cached.scale, true);
+      return cached.id;
+    },
+    op_font_register(
+      dataPtr: number,
+      length: number,
+      familyOutPtr: number,
+      familyCapacity: number
+    ): number {
+      if (!memory) return OP_STATUS.UNAVAILABLE;
+      const bufLen = memory.buffer.byteLength;
+      if (
+        dataPtr < 0 ||
+        length < 0 ||
+        dataPtr + length > bufLen ||
+        familyOutPtr < 0 ||
+        familyCapacity < 0 ||
+        familyOutPtr + familyCapacity > bufLen
+      ) {
+        return OP_STATUS.INVALID;
+      }
+      if (!options.registerFont) return OP_STATUS.UNAVAILABLE;
+      const fontBytes = getU8().slice(dataPtr, dataPtr + length);
+      const family = options.registerFont(fontBytes);
+      if (!family || family.length === 0) return OP_STATUS.INVALID;
+      const encoded = encoder.encode(family);
+      if (encoded.byteLength > familyCapacity) return OP_STATUS.BUFFER_TOO_SMALL;
+      getU8().set(encoded, familyOutPtr);
+      return encoded.byteLength;
+    },
+    op_clock_now(): number {
+      return clockNow();
+    },
+    op_frame_clock(outPtr: number): number {
+      if (!memory) return OP_STATUS.UNAVAILABLE;
+      if (outPtr < 0 || outPtr + OP_FRAME_CLOCK.SIZE > memory.buffer.byteLength) {
+        return OP_STATUS.INVALID;
+      }
+      const dv = getView();
+      dv.setFloat64(outPtr + OP_FRAME_CLOCK.OFFSET_TIMESTAMP, frameClockState.timestamp, true);
+      dv.setFloat64(
+        outPtr + OP_FRAME_CLOCK.OFFSET_TARGET_TIMESTAMP,
+        frameClockState.targetTimestamp,
+        true
+      );
+      dv.setFloat64(outPtr + OP_FRAME_CLOCK.OFFSET_DURATION, frameClockState.duration, true);
+      dv.setUint32(outPtr + OP_FRAME_CLOCK.OFFSET_FRAME_INDEX, frameClockState.frameIndex >>> 0, true);
+      dv.setUint32(outPtr + OP_FRAME_CLOCK.OFFSET_FRAME_INDEX + 4, 0, true);
+      return OP_STATUS.OK;
+    },
+    op_presentation_value(
+      layerId: number,
+      fieldId: number,
+      outPtr: number,
+      capacity: number
+    ): number {
+      if (!memory) return OP_STATUS.UNAVAILABLE;
+      if (outPtr < 0 || capacity < 0 || outPtr + capacity > memory.buffer.byteLength) {
+        return OP_STATUS.INVALID;
+      }
+      return commitApplier.writePresentationValue(
+        layerId,
+        fieldId,
+        clockNow(),
+        getView(),
+        outPtr,
+        capacity
+      );
+    },
+  };
+
   const swiftDataImports = options.swiftDataHost
     ? options.swiftDataHost.createWasmHostImports(() => getU8())
     : undefined;
   const openpeachHost = createDefaultOpenPeachHostImports({
+    ...frameworkHostImports,
     ...(swiftDataImports ?? {}),
     ...(options.hostImports ?? {}),
   });
@@ -1676,7 +1957,7 @@ export async function instantiateSwiftWasmLandmarks(
 
   if (!resolvedModule && !resolvedBytes) {
     if (!options.url) {
-      throw new Error('instantiateSwiftWasmLandmarks requires wasmBytes, wasmModule, or url.');
+      throw new Error('instantiateSwiftWasmApp requires wasmBytes, wasmModule, or url.');
     }
     const loaded = await loadSwiftWasmWithCache({
       url: options.url,
@@ -1859,6 +2140,116 @@ export async function instantiateSwiftWasmLandmarks(
     hasGenericCAbi() {
       return hasGenericAbi;
     },
+    hasCommitChannel() {
+      return (
+        typeof exp.op_run_loop_tick === 'function' ||
+        typeof exp.op_dispatch_touch === 'function' ||
+        commitApplier.sequence > 0
+      );
+    },
+    getCommitApplier() {
+      return commitApplier;
+    },
+    getCommitScene(sceneOptions?: SceneInputOptions) {
+      return commitApplier.toSceneInput(sceneOptions);
+    },
+    runLoopTick(frameClock?: Partial<SwiftWasmFrameClockState>) {
+      const duration = frameClock?.duration ?? 1 / activePreset.fps;
+      const timestamp = frameClock?.timestamp ?? clockNow();
+      frameClockState.timestamp = timestamp;
+      frameClockState.duration = duration;
+      frameClockState.targetTimestamp = frameClock?.targetTimestamp ?? timestamp + duration;
+      frameClockState.frameIndex = frameClock?.frameIndex ?? frameClockState.frameIndex + 1;
+      if (typeof exp.op_run_loop_tick === 'function') {
+        return (exp.op_run_loop_tick as () => number)();
+      }
+      return 0;
+    },
+    dispatchTouch(
+      phase: number,
+      x: number,
+      y: number,
+      timestamp?: number,
+      touchId = 1
+    ) {
+      if (typeof exp.op_dispatch_touch === 'function') {
+        const t = timestamp ?? clockNow();
+        return (
+          exp.op_dispatch_touch as (
+            phase: number,
+            x: number,
+            y: number,
+            timestamp: number,
+            touchId: number
+          ) => number
+        )(phase >>> 0, x, y, t, touchId >>> 0);
+      }
+      return 0;
+    },
+    dispatchKey(phase: number, keyCode: number, modifiers = 0, timestamp?: number) {
+      if (typeof exp.op_dispatch_key === 'function') {
+        const t = timestamp ?? clockNow();
+        return (
+          exp.op_dispatch_key as (
+            phase: number,
+            keyCode: number,
+            modifiers: number,
+            timestamp: number
+          ) => number
+        )(phase >>> 0, keyCode >>> 0, modifiers >>> 0, t);
+      }
+      return 0;
+    },
+    insertText(text: string) {
+      if (typeof exp.op_insert_text !== 'function') return;
+      const bytes = encoder.encode(text);
+      const len = bytes.byteLength;
+      if (len === 0) {
+        (exp.op_insert_text as (ptr: number, len: number) => void)(0, 0);
+        return;
+      }
+      const alloc =
+        typeof exp.op_alloc === 'function'
+          ? (exp.op_alloc as (n: number) => number)
+          : typeof exp.op_app_alloc === 'function'
+            ? (exp.op_app_alloc as (n: number) => number)
+            : null;
+      const free =
+        typeof exp.op_free === 'function'
+          ? (exp.op_free as (p: number) => void)
+          : typeof exp.op_app_free === 'function'
+            ? (p: number) => (exp.op_app_free as (p: number, n: number) => void)(p, len)
+            : null;
+      if (!alloc) return;
+      const ptr = alloc(len);
+      if (!ptr) return;
+      try {
+        getU8().set(bytes, ptr);
+        (exp.op_insert_text as (p: number, l: number) => void)(ptr, len);
+      } finally {
+        free?.(ptr);
+      }
+    },
+    deleteBackward() {
+      if (typeof exp.op_delete_backward === 'function') {
+        (exp.op_delete_backward as () => void)();
+      }
+    },
+    setScreenConfig(patch: SwiftWasmScreenConfigPatch) {
+      if (patch.device !== undefined) {
+        activePreset = resolveDevicePreset(patch.device);
+        frameClockState.duration = 1 / activePreset.fps;
+      }
+      if (patch.orientation !== undefined) {
+        activeOrientation = patch.orientation;
+      }
+      if (patch.colorScheme !== undefined) {
+        activeColorScheme = patch.colorScheme;
+      }
+      if (typeof exp.op_screen_did_change === 'function') {
+        (exp.op_screen_did_change as () => void)();
+      }
+    },
     getMemoryByteLength() {
       return memory ? memory.buffer.byteLength : 0;
     },
@@ -1894,4 +2285,7 @@ export async function instantiateSwiftWasmLandmarks(
   };
 }
 
-export const instantiateSwiftWasmApp = instantiateSwiftWasmLandmarks;
+/**
+ * @deprecated Use {@link instantiateSwiftWasmApp} instead.
+ */
+export const instantiateSwiftWasmLandmarks = instantiateSwiftWasmApp;
