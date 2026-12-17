@@ -11,7 +11,7 @@ import {
   serveProjectAsset,
   type SceneNode,
 } from '../src/index.ts';
-import { SF_SYMBOL_GLYPHS } from '../src/bridges/sf-symbol-glyphs.ts';
+import { sfSymbolGlyph } from '../src/bridges/generated/sf-symbols.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EXTERNAL_APPS_ROOT = path.join(REPO_ROOT, 'external-apps');
@@ -491,14 +491,14 @@ export default function App() {
           return undefined;
         };
         const sized = find(root.getSceneTree(), 'sized')!;
-        const house = SF_SYMBOL_GLYPHS['house.fill']!;
+        const house = sfSymbolGlyph('symbol-view', 'house.fill')!;
         expect(sized.style.width).toBe(28);
         expect(sized.vectorDrawList?.viewBox).toEqual({ x: 0, y: 0, width: house.width, height: house.height });
         expect(sized.vectorDrawList?.ops).toEqual([{ type: 'path', d: house.d, paint: { fill: '#0a7ea4' } }]);
         const fallback = find(root.getSceneTree(), 'default')!;
         expect(fallback.style.width).toBe(24);
         expect(fallback.style.height).toBe(24);
-        expect(fallback.vectorDrawList?.ops[0]).toMatchObject({ d: SF_SYMBOL_GLYPHS['paperplane.fill']!.d });
+        expect(fallback.vectorDrawList?.ops[0]).toMatchObject({ d: sfSymbolGlyph('symbol-view', 'paperplane.fill')!.d });
       } finally {
         root.unmount();
       }

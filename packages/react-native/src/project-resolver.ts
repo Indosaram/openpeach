@@ -28,8 +28,16 @@ import {
   hasImplementedBridge,
   listImplementedBridgePackages,
 } from './bridges/registry.ts';
-import { SF_SYMBOL_GLYPHS } from './bridges/sf-symbol-glyphs.ts';
-import { VECTOR_ICON_FONTS } from './bridges/vector-icon-glyphs.ts';
+import { referencedSfSymbolNames, sfSymbolGlyph, sfSymbolGlyphs } from './bridges/generated/sf-symbols.ts';
+import {
+  expoVectorIconsRange,
+  generatedVectorIconFont,
+  generatedVectorIconVersion,
+  readVectorIconFont,
+  sourceStringLiterals,
+  vectorIconFamilySources,
+  type VectorIconFont,
+} from './bridges/vector-icon-glyphs.ts';
 import { IOS_SWIFTUI_BUTTON_MEASUREMENT } from '../../core/src/device-presets.ts';
 import type {
   ExpoRouterLayoutEntry,
@@ -1439,7 +1447,62 @@ const VECTOR_ICON_FAMILIES = [
   'Zocial',
 ] as const;
 
-function buildVectorIconsModuleSource(familyHint?: string): string {
+const PROJECT_SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs']);
+const projectSourceCache = new Map<string, string[]>();
+
+/** Text of the project's own source files (not node_modules), where icon and symbol names are written. */
+function projectSourceTexts(projectDir: string): string[] {
+  let texts = projectSourceCache.get(projectDir);
+  if (texts) return texts;
+  texts = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+      const p = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(p);
+      else if (PROJECT_SOURCE_EXTENSIONS.has(path.extname(entry.name))) texts!.push(fs.readFileSync(p, 'utf8'));
+    }
+  };
+  walk(projectDir);
+  projectSourceCache.set(projectDir, texts);
+  return texts;
+}
+
+/**
+ * The icon fonts the project's vector-icons components draw, with the glyphs its sources name: read
+ * from the installed package when there is one, else from the generated copy of the version the
+ * project declares (or the one its Expo SDK pins).
+ */
+function projectVectorIconFonts(
+  resolved: ResolvedReactNativeProject,
+  searchDirs: string[],
+  pkg: '@expo/vector-icons' | 'react-native-vector-icons'
+): Record<string, VectorIconFont> {
+  const sources = projectSourceTexts(resolved.projectDir);
+  const names = sourceStringLiterals(sources);
+  const usedFamily = (family: string) => sources.some((s) => new RegExp('\\b' + family + '\\b').test(s));
+  const fonts: Record<string, VectorIconFont> = {};
+  const installed = searchDirs.map((d) => path.join(d, 'node_modules', pkg)).find((d) => isDirectory(d));
+  if (installed) {
+    const version = (JSON.parse(fs.readFileSync(path.join(installed, 'package.json'), 'utf8')) as { version: string }).version;
+    for (const [family, source] of Object.entries(vectorIconFamilySources(installed))) {
+      const ttf = source.fonts.default;
+      if (ttf && usedFamily(family)) fonts[family] = readVectorIconFont(ttf, source.glyphmap, `${pkg}@${version} ${path.basename(ttf)}`, names);
+    }
+    return fonts;
+  }
+  const deps = { ...resolved.devDependencies, ...resolved.dependencies };
+  const range = deps[pkg] ?? (pkg === '@expo/vector-icons' ? expoVectorIconsRange(deps) : undefined);
+  const version = range ? generatedVectorIconVersion(pkg, range) : undefined;
+  if (!version) return fonts;
+  for (const family of VECTOR_ICON_FAMILIES.filter(usedFamily)) {
+    const font = generatedVectorIconFont(pkg, version, family, 'default', names);
+    if (font) fonts[family] = font;
+  }
+  return fonts;
+}
+
+function buildVectorIconsModuleSource(fonts: Record<string, VectorIconFont>, familyHint?: string): string {
   const familyExports = VECTOR_ICON_FAMILIES.map(
     (fam) => `export const ${fam} = createIconComponent(${JSON.stringify(fam)});`
   ).join('\n');
@@ -1448,7 +1511,7 @@ function buildVectorIconsModuleSource(familyHint?: string): string {
 import React from 'react';
 import { View, Dimensions } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
 
-const VECTOR_ICON_FONTS = ${JSON.stringify(VECTOR_ICON_FONTS)};
+const VECTOR_ICON_FONTS = ${JSON.stringify(fonts)};
 
 // react-native-vector-icons renders <Text style={{ fontFamily, fontSize: size, color }}>{glyph}</Text>:
 // a one-line box as wide as the glyph advance and as tall as the font's ascender + descender, with
@@ -1463,7 +1526,7 @@ function createIconComponent(family) {
     const font = VECTOR_ICON_FONTS[family];
     const glyph = font?.glyphs[name];
     if (!glyph) {
-      throw new Error('@expo/vector-icons: no extracted glyph ' + family + '/' + name + ' (vector-icon-glyphs.ts)');
+      throw new Error('@expo/vector-icons: no glyph ' + family + '/' + name + ' in the project fonts (vector-icon-glyphs.ts)');
     }
     const scale = Dimensions.get('window').scale;
     const k = size / font.unitsPerEm;
@@ -1879,14 +1942,20 @@ export function createProjectResolverPlugin(
 
         if (args.path.startsWith('react-native-vector-icons/')) {
           return {
-            contents: buildVectorIconsModuleSource(args.path.slice('react-native-vector-icons/'.length)),
+            contents: buildVectorIconsModuleSource(
+              projectVectorIconFonts(resolved, [resolved.projectDir, ...extraSearchDirs], 'react-native-vector-icons'),
+              args.path.slice('react-native-vector-icons/'.length)
+            ),
             loader: 'js',
           };
         }
         if (args.path === '@expo/vector-icons' || args.path.startsWith('@expo/vector-icons/')) {
           const subpath = args.path.includes('/') ? args.path.split('/').slice(2).join('/') : undefined;
           return {
-            contents: buildVectorIconsModuleSource(subpath || undefined),
+            contents: buildVectorIconsModuleSource(
+              projectVectorIconFonts(resolved, [resolved.projectDir, ...extraSearchDirs], '@expo/vector-icons'),
+              subpath || undefined
+            ),
             loader: 'js',
           };
         }
@@ -1967,7 +2036,7 @@ export function createProjectResolverPlugin(
               contents: `
                 import React from 'react';
                 import { View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
-                const SF_SYMBOL_GLYPHS = ${JSON.stringify(SF_SYMBOL_GLYPHS)};
+                const SF_SYMBOL_GLYPHS = ${JSON.stringify(sfSymbolGlyphs('symbol-view', referencedSfSymbolNames(projectSourceTexts(resolved.projectDir))))};
                 export function SymbolView(props = {}) {
                   const flatStyle = Array.isArray(props.style)
                     ? Object.assign({}, ...props.style.filter(Boolean))
@@ -2002,7 +2071,7 @@ export function createProjectResolverPlugin(
                 import { View, Pressable, Dimensions, Text as RNText } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
                 import { iosSystemTextBoxHeight } from ${JSON.stringify(IOS_SYSTEM_FONT_MODULE_PATH)};
                 const BUTTON = ${JSON.stringify(IOS_SWIFTUI_BUTTON_MEASUREMENT)};
-                const PHOTO_GLYPH = ${JSON.stringify(SF_SYMBOL_GLYPHS.photo)};
+                const PHOTO_GLYPH = ${JSON.stringify(sfSymbolGlyph('symbol-view', 'photo'))};
                 export function BottomSheet(props = {}) {
                   if (!props.isPresented) return null;
                   return React.createElement(View, {
