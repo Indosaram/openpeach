@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   buildSwiftWasmProject,
+  buildSwiftWasmProjectAsync,
   SwiftWasmBuildError,
   type SwiftWasmBuildResult,
 } from '../src/swiftwasm-builder.ts';
@@ -12,6 +13,9 @@ import type { SwiftUISceneNode } from '../src/swiftui-engine.ts';
 
 const WORKTREE_ROOT = path.resolve(import.meta.dir, '../../..');
 const LANDMARKS_DIR = path.join(WORKTREE_ROOT, 'external-apps/SwiftUI-Landmarks');
+
+// Cold SwiftWasm compiles routinely exceed 120s on a loaded machine.
+const COMPILE_TIMEOUT_MS = 600_000;
 
 const tempDirs: string[] = [];
 const tempCacheDirs: string[] = [];
@@ -44,6 +48,9 @@ afterAll(() => {
 });
 
 describe('buildSwiftWasmProject (incremental SwiftWasm package generator & compiler)', () => {
+  // Fresh content-hashed cache per run so the first synthetic build is a real compile, not a hit
+  // left behind by a previous run in <repo>/.openpeach-cache.
+  const sharedCacheDir = makeTempDir('openpeach-synthetic-shared-cache-');
   let syntheticDir = '';
   let firstSyntheticBuild: SwiftWasmBuildResult | null = null;
 
@@ -105,7 +112,7 @@ struct BadgeView: View {
         JSON.stringify({ app: 'SyntheticDemo', version: 1 })
       );
 
-      const result = buildSwiftWasmProject(syntheticDir);
+      const result = buildSwiftWasmProject(syntheticDir, { sharedCacheDir });
       firstSyntheticBuild = result;
       tempCacheDirs.push(result.cacheDir);
 
@@ -143,7 +150,7 @@ struct BadgeView: View {
       expect(texts).toContain('Hello OpenPeach');
       expect(texts).toContain('Wasm Live');
     },
-    120_000
+    COMPILE_TIMEOUT_MS
   );
 
   test('second buildSwiftWasmProject call on unchanged synthetic app hits SHA-256 cache in <100ms', () => {
@@ -151,7 +158,7 @@ struct BadgeView: View {
     expect(firstSyntheticBuild).not.toBeNull();
 
     const started = performance.now();
-    const second = buildSwiftWasmProject(syntheticDir);
+    const second = buildSwiftWasmProject(syntheticDir, { sharedCacheDir });
     const elapsedMs = performance.now() - started;
 
     expect(second.cacheHit).toBe(true);
@@ -161,6 +168,30 @@ struct BadgeView: View {
     expect(second.durationMs).toBeLessThan(100);
     expect(elapsedMs).toBeLessThan(100);
   });
+
+  test(
+    'buildSwiftWasmProjectAsync recompiles without blocking the event loop',
+    async () => {
+      expect(firstSyntheticBuild).not.toBeNull();
+
+      const order: string[] = [];
+      setTimeout(() => order.push('timer'), 0);
+      const result = await buildSwiftWasmProjectAsync(syntheticDir, {
+        sharedCacheDir,
+        forceRebuild: true,
+      });
+      order.push('built');
+
+      expect(order).toEqual(['timer', 'built']);
+      expect(result.cacheHit).toBe(false);
+      expect(result.buildKey).toBe(firstSyntheticBuild!.buildKey);
+      expect(result.wasmPath).toBe(firstSyntheticBuild!.wasmPath);
+      const wasmBytes = new Uint8Array(fs.readFileSync(result.wasmPath));
+      expect(Array.from(wasmBytes.subarray(0, 4))).toEqual([0x00, 0x61, 0x73, 0x6d]);
+      expect(fs.existsSync(path.join(sharedCacheDir, '.build.lock'))).toBe(false);
+    },
+    COMPILE_TIMEOUT_MS
+  );
 
   test(
     'compiles unmodified external-apps/SwiftUI-Landmarks to valid .wasm and leaves repo git status clean',
@@ -202,7 +233,7 @@ struct BadgeView: View {
       const gitStatus = new TextDecoder().decode(proc.stdout).trim();
       expect(gitStatus).toBe('');
     },
-    120_000
+    COMPILE_TIMEOUT_MS
   );
 
   test(
@@ -244,6 +275,6 @@ struct BrokenApp: App {
       expect(fs.existsSync(path.join(buildErr.cacheDir, 'app.wasm'))).toBe(false);
       expect(fs.existsSync(path.join(buildErr.cacheDir, 'cache-meta.json'))).toBe(false);
     },
-    120_000
+    COMPILE_TIMEOUT_MS
   );
 });

@@ -44,9 +44,10 @@ function collectTextsFromLayout(node: LayoutNode): string[] {
 }
 
 function assertNoNaNInVectorDrawList(vdl: VectorDrawList | undefined): void {
-  expect(vdl).toBeDefined();
-  expect(Number.isFinite(vdl!.viewBox.width)).toBe(true);
-  expect(Number.isFinite(vdl!.viewBox.height)).toBe(true);
+  const viewBox = vdl?.viewBox;
+  expect(viewBox).toBeDefined();
+  expect(Number.isFinite(viewBox?.width)).toBe(true);
+  expect(Number.isFinite(viewBox?.height)).toBe(true);
   const serialized = JSON.stringify(vdl);
   expect(serialized).not.toContain('NaN');
   expect(serialized).not.toContain('Infinity');

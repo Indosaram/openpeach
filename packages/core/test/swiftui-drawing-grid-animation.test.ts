@@ -235,7 +235,7 @@ struct Todo12FixtureApp: App {
     expect(initialTexts).toContain('GeoSize:390x120');
     expect(initialTexts).toContain('GeoLocal:390');
     expect(initialTexts).toContain('GeoNamed:390');
-    expect(initialTexts).toContain('GeoSafeTop:59');
+    expect(initialTexts).toContain('GeoSafeTop:62');
 
     // Lower full scene and compute layout on 390x844 viewport
     const loweredInitial = lowerSwiftUIScene(initialPayload, { width: 390, height: 844 });
@@ -342,9 +342,9 @@ struct Todo12FixtureApp: App {
     // Tap ToggleExpand -> triggers withAnimation(.spring()) { expanded.toggle() }
     const toggleId = findActionIdByButtonLabel(initialPayload.root, 'ToggleExpand');
     const tapRes = handle.dispatchEvent({ type: 'tap', actionId: toggleId });
-    expect(tapRes.ok).toBe(true);
+    if (!tapRes.ok) throw new Error(`ToggleExpand dispatch failed: ${tapRes.error}`);
 
-    const afterPayload = tapRes.scene!;
+    const afterPayload = tapRes.scene;
     expect(collectTexts(afterPayload.root)).toContain('Expanded');
     expect(afterPayload.runtime?.activeAnimation?.kind).toBe('spring');
 

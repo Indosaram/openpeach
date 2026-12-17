@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   acquireBuildLock,
+  acquireBuildLockAsync,
   buildSwiftWasmProject,
   computeProjectSwiftWasmContentHash,
   computeSwiftWasmContentHash,
@@ -270,7 +271,7 @@ console.log(workerId + ':' + result);
     expect(fs.existsSync(lockPath)).toBe(false);
   });
 
-  test('acquireBuildLock recovers stale locks from dead PIDs and expired TTL timestamps', () => {
+  test('acquireBuildLock recovers stale locks from dead PIDs and expired remote heartbeats', () => {
     const dir = makeTempDir('openpeach-swift-stale-lock-');
     const lockPath = path.join(dir, '.build.lock');
 
@@ -286,16 +287,19 @@ console.log(workerId + ':' + result);
     deadHandle.release();
     expect(fs.existsSync(lockPath)).toBe(false);
 
-    // Case 2: Expired TTL lock file even if PID is alive
+    // Case 2: Expired heartbeat of a holder on another host (its PID cannot be probed from here)
     fs.writeFileSync(
       lockPath,
       JSON.stringify({
         pid: process.pid,
+        host: 'some-other-build-host.invalid',
         createdAt: Date.now() - 60_000,
         buildKey: 'expired-ttl',
       }),
       'utf8'
     );
+    const oldMtime = new Date(Date.now() - 60_000);
+    fs.utimesSync(lockPath, oldMtime, oldMtime);
     const expiredHandle = acquireBuildLock(lockPath, {
       timeoutMs: 2_000,
       staleMs: 500,
@@ -304,5 +308,159 @@ console.log(workerId + ':' + result);
     expect(expiredHandle.recoveredStaleLock).toBe(true);
     expiredHandle.release();
     expect(fs.existsSync(lockPath)).toBe(false);
+  });
+  test('acquireBuildLock never takes a lock from a live holder on this host, however old the lock is', () => {
+    const dir = makeTempDir('openpeach-swift-live-lock-');
+    const lockPath = path.join(dir, '.build.lock');
+    const oldMtime = new Date(Date.now() - 600_000);
+
+    // With and without the host field (lock files written before hosts were recorded)
+    for (const host of [os.hostname(), undefined]) {
+      const content = JSON.stringify({
+        pid: process.pid,
+        host,
+        token: 'live-holder',
+        createdAt: Date.now() - 600_000,
+        buildKey: 'long-build',
+      });
+      fs.writeFileSync(lockPath, content, 'utf8');
+      fs.utimesSync(lockPath, oldMtime, oldMtime);
+
+      expect(() =>
+        acquireBuildLock(lockPath, { timeoutMs: 200, staleMs: 500, pollIntervalMs: 10 })
+      ).toThrow(/Timed out after 200ms/);
+      expect(fs.readFileSync(lockPath, 'utf8')).toBe(content);
+    }
+  });
+
+  test('stale lock takeover is serialized by the O_EXCL takeover guard', () => {
+    const dir = makeTempDir('openpeach-swift-takeover-guard-');
+    const lockPath = path.join(dir, '.build.lock');
+    const guardPath = `${lockPath}.takeover`;
+    const staleContent = JSON.stringify({ pid: 999_999_999, createdAt: Date.now(), buildKey: 'dead' });
+    fs.writeFileSync(lockPath, staleContent, 'utf8');
+    // A live contender is mid-takeover: nobody else may replace or delete the lock meanwhile
+    fs.writeFileSync(guardPath, JSON.stringify({ pid: process.pid, host: os.hostname() }), 'utf8');
+
+    expect(() => acquireBuildLock(lockPath, { timeoutMs: 200, pollIntervalMs: 10 })).toThrow(
+      /Timed out after 200ms/
+    );
+    expect(fs.readFileSync(lockPath, 'utf8')).toBe(staleContent);
+
+    // Once the contender's guard is gone, the stale lock is replaced (not deleted) atomically
+    fs.rmSync(guardPath);
+    const handle = acquireBuildLock(lockPath, { timeoutMs: 2_000, pollIntervalMs: 10 });
+    expect(handle.recoveredStaleLock).toBe(true);
+    expect(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid).toBe(process.pid);
+    expect(fs.existsSync(guardPath)).toBe(false);
+    handle.release();
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  test('BuildLockHandle.refresh() renews the lock heartbeat (mtime) of the held lock only', () => {
+    const dir = makeTempDir('openpeach-swift-lock-heartbeat-');
+    const lockPath = path.join(dir, '.build.lock');
+    const handle = acquireBuildLock(lockPath, { timeoutMs: 2_000 });
+    try {
+      const oldMtime = new Date(Date.now() - 600_000);
+      fs.utimesSync(lockPath, oldMtime, oldMtime);
+      handle.refresh();
+      expect(Date.now() - fs.statSync(lockPath).mtimeMs).toBeLessThan(60_000);
+    } finally {
+      handle.release();
+    }
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  test('acquireBuildLockAsync waits for a busy lock without blocking the event loop', async () => {
+    const dir = makeTempDir('openpeach-swift-async-lock-');
+    const lockPath = path.join(dir, '.build.lock');
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, host: os.hostname(), token: 'busy', createdAt: Date.now() }),
+      'utf8'
+    );
+
+    const order: string[] = [];
+    setTimeout(() => order.push('timer'), 0);
+    const waited = acquireBuildLockAsync(lockPath, { timeoutMs: 200, pollIntervalMs: 20 }).then(
+      () => order.push('acquired'),
+      (err: Error) => order.push(`rejected:${err.message.includes('Timed out')}`)
+    );
+    await waited;
+    expect(order).toEqual(['timer', 'rejected:true']);
+
+    fs.rmSync(lockPath);
+    const handle = await acquireBuildLockAsync(lockPath, { timeoutMs: 2_000 });
+    expect(handle.pid).toBe(process.pid);
+    handle.release();
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  test('concurrent processes racing to recover one stale lock: exactly one takes it over, sections never overlap', async () => {
+    const dir = makeTempDir('openpeach-swift-stale-race-');
+    const lockPath = path.join(dir, '.build.lock');
+    const logPath = path.join(dir, 'events.ndjson');
+    const workerPath = path.join(dir, 'worker.ts');
+    const builderModuleUrl = new URL('../src/swiftwasm-builder.ts', import.meta.url).href;
+    fs.writeFileSync(
+      workerPath,
+      `import fs from 'node:fs';
+import { withBuildLock } from ${JSON.stringify(builderModuleUrl)};
+const [workerId, lockPath, logPath] = process.argv.slice(2) as [string, string, string];
+withBuildLock(
+  lockPath,
+  (lock) => {
+    fs.appendFileSync(logPath, JSON.stringify({ workerId, event: 'enter', recovered: lock.recoveredStaleLock }) + '\\n');
+    Bun.sleepSync(30);
+    fs.appendFileSync(logPath, JSON.stringify({ workerId, event: 'exit' }) + '\\n');
+  },
+  { timeoutMs: 20_000, pollIntervalMs: 5 }
+);
+`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 999_999_999, createdAt: Date.now() - 600_000, buildKey: 'crashed' }),
+      'utf8'
+    );
+
+    const procs = ['w1', 'w2', 'w3', 'w4'].map((id) =>
+      Bun.spawn([process.execPath, workerPath, id, lockPath, logPath], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+    );
+    const outputs = await Promise.all(
+      procs.map(async (p) => ({
+        code: await p.exited,
+        stderr: (await new Response(p.stderr).text()).trim(),
+      }))
+    );
+    for (const out of outputs) {
+      expect(out.stderr).toBe('');
+      expect(out.code).toBe(0);
+    }
+
+    const events = fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { workerId: string; event: string; recovered?: boolean });
+    expect(events.length).toBe(8);
+    let activeHolder: string | null = null;
+    for (const ev of events) {
+      if (ev.event === 'enter') {
+        expect(activeHolder).toBeNull();
+        activeHolder = ev.workerId;
+      } else {
+        expect(activeHolder).toBe(ev.workerId);
+        activeHolder = null;
+      }
+    }
+    expect(events.filter((ev) => ev.recovered === true).length).toBe(1);
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(`${lockPath}.takeover`)).toBe(false);
   });
 });

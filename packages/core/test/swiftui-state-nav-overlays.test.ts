@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { buildSwiftWasmProject } from '../src/swiftwasm-builder';
 import { instantiateSwiftWasmApp } from '../src/swiftwasm-runtime';
 import { lowerSwiftUIScene, type SwiftUISceneNode } from '../src/swiftui-engine';
-import { computeLayout, type SceneNodeInput } from '../src/scene';
+import { computeLayout, type NodeStyle, type SceneNodeInput } from '../src/scene';
 
 function findSwiftNodes(
   node: SwiftUISceneNode | null | undefined,
@@ -426,8 +426,8 @@ struct Todo11FixtureApp: App {
   test('ZStack alignment matrix and legacy sheetPresented/alertPresented fallback lowering', () => {
     const alignments: Array<{
       swift: string;
-      justifyContent: string;
-      alignItems: string;
+      justifyContent: NodeStyle['justifyContent'];
+      alignItems: NodeStyle['alignItems'];
     }> = [
       { swift: 'topLeading', justifyContent: 'flex-start', alignItems: 'flex-start' },
       { swift: 'top', justifyContent: 'flex-start', alignItems: 'center' },

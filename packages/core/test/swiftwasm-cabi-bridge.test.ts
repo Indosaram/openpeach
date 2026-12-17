@@ -476,16 +476,8 @@ struct StatefulBridgeApp: App {
       expect(
         detectAppSwiftLanguageMode({
           projectType: 'swiftpm',
-          rootDir: legacyDir,
           projectFile: path.join(legacyDir, 'Package.swift'),
-          appStructName: null,
-          rootViewName: 'LegacyView',
-          entryFile: path.join(legacyDir, 'App.swift'),
           swiftSources: [path.join(legacyDir, 'App.swift')],
-          assetCatalogs: [],
-          assetImagesets: [],
-          jsonResources: [],
-          sourceSha256: 'abc',
         })
       ).toBe('v5');
 

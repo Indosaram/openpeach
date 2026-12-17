@@ -13,6 +13,7 @@
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   scanSwiftUIProject,
@@ -39,9 +40,13 @@ export const DEFAULT_SWIFTWASM_COMPILER_FLAGS = [
 export interface BuildLockOptions {
   /** Maximum time to wait for an active lock before throwing (ms). Defaults to 180_000. */
   timeoutMs?: number;
-  /** Age after which an existing lock is considered stale (ms). Defaults to 120_000. */
+  /**
+   * Heartbeat age after which a lock whose holder cannot be probed (another host, or no PID
+   * recorded) is considered stale (ms). A holder on this host whose PID is alive always keeps
+   * the lock regardless of age. Defaults to 120_000.
+   */
   staleMs?: number;
-  /** Polling interval between lock acquisition attempts (ms). Defaults to 25. */
+  /** Initial polling interval between lock acquisition attempts (ms); backs off up to 250ms. Defaults to 25. */
   pollIntervalMs?: number;
   /** Optional build identifier recorded inside the lock metadata file. */
   buildKey?: string;
@@ -52,6 +57,8 @@ export interface BuildLockHandle {
   pid: number;
   acquiredAt: number;
   recoveredStaleLock: boolean;
+  /** Refreshes the lock heartbeat (mtime). Also runs on a timer while the event loop is free. */
+  refresh: () => void;
   release: () => void;
 }
 
@@ -115,7 +122,8 @@ export interface SwiftCompilerDiagnostic {
 }
 
 export class SwiftWasmBuildError extends Error {
-  readonly exitCode: number;
+  /** Compiler exit code, or `null` when the process was terminated by a signal (e.g. timeout kill). */
+  readonly exitCode: number | null;
   readonly stdout: string;
   readonly stderr: string;
   readonly diagnostics: SwiftCompilerDiagnostic[];
@@ -125,7 +133,7 @@ export class SwiftWasmBuildError extends Error {
 
   constructor(params: {
     message: string;
-    exitCode: number;
+    exitCode: number | null;
     stdout: string;
     stderr: string;
     diagnostics: SwiftCompilerDiagnostic[];
@@ -409,6 +417,11 @@ function sleepSyncMs(ms: number): void {
   Atomics.wait(SYNC_SLEEP_SAB, 0, 0, ms);
 }
 
+/** Max poll interval for lock waiting; the interval backs off from `pollIntervalMs` up to this. */
+const MAX_LOCK_POLL_INTERVAL_MS = 250;
+/** A takeover guard is held only for a few syscalls; one this old (or whose PID is dead) was abandoned. */
+const TAKEOVER_GUARD_STALE_MS = 10_000;
+
 function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -421,106 +434,240 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function isLockFileStale(lockPath: string, staleMs: number): boolean {
+interface ObservedLockFile {
+  ino: number;
+  mtimeMs: number;
+  raw: string;
+}
+
+function observeLockFile(filePath: string): ObservedLockFile | null {
   try {
-    const stat = fs.statSync(lockPath);
-    const ageMs = Date.now() - stat.mtimeMs;
-    const raw = fs.readFileSync(lockPath, 'utf8').trim();
-    if (raw.length > 0) {
-      try {
-        const parsed = JSON.parse(raw) as { pid?: number; createdAt?: number };
-        if (typeof parsed.createdAt === 'number' && Date.now() - parsed.createdAt > staleMs) {
-          return true;
-        }
-        if (typeof parsed.pid === 'number' && parsed.pid > 0 && !isProcessAlive(parsed.pid)) {
-          return true;
-        }
-      } catch {
-        // Corrupt/unparseable lock file — treat as stale if older than 1s or staleMs
-        return ageMs > Math.min(staleMs, 1000);
-      }
-    }
-    return ageMs > staleMs;
+    const stat = fs.statSync(filePath);
+    return { ino: stat.ino, mtimeMs: stat.mtimeMs, raw: fs.readFileSync(filePath, 'utf8').trim() };
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return code === 'ENOENT';
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
   }
 }
 
 /**
- * Acquires an atomic cross-process file lock using `O_CREAT | O_EXCL` (`'wx'`),
- * with automatic stale-lock recovery (dead PID or expired TTL) and bounded wait.
+ * A lock whose holder runs on this host is stale only when its PID is dead: a live holder
+ * always keeps the lock, however long its build runs. Holders that cannot be probed (another
+ * host, no PID recorded) are stale once their heartbeat (mtime) is older than `staleMs`.
+ */
+function isLockHolderStale(observed: ObservedLockFile, staleMs: number): boolean {
+  const ageMs = Date.now() - observed.mtimeMs;
+  let parsed: { pid?: unknown; host?: unknown };
+  try {
+    parsed = JSON.parse(observed.raw) as { pid?: unknown; host?: unknown };
+  } catch {
+    // Corrupt/unparseable lock file; lock files are written whole, so only a crash leaves one.
+    return ageMs > Math.min(staleMs, 1000);
+  }
+  const sameHost = parsed.host === undefined || parsed.host === os.hostname();
+  if (sameHost && typeof parsed.pid === 'number' && parsed.pid > 0) {
+    return !isProcessAlive(parsed.pid);
+  }
+  return ageMs > staleMs;
+}
+
+type LockAttempt = BuildLockHandle | 'retry' | 'wait';
+
+interface LockAttemptContext {
+  lockPath: string;
+  staleMs: number;
+  buildKey: string | null;
+  token: string;
+}
+
+function createBuildLockHandle(
+  ctx: LockAttemptContext,
+  recoveredStaleLock: boolean
+): BuildLockHandle {
+  const { lockPath, token } = ctx;
+  const ownIno = fs.statSync(lockPath).ino;
+  const ownsLockFile = (): boolean => {
+    try {
+      return fs.statSync(lockPath).ino === ownIno;
+    } catch {
+      return false;
+    }
+  };
+  const refresh = (): void => {
+    if (!ownsLockFile()) return;
+    const now = new Date();
+    try {
+      fs.utimesSync(lockPath, now, now);
+    } catch {
+      // Lock vanished between stat and touch; nothing to refresh
+    }
+  };
+  const heartbeatMs = Math.max(250, Math.min(30_000, Math.floor(ctx.staleMs / 4)));
+  const heartbeat = setInterval(refresh, heartbeatMs);
+  heartbeat.unref?.();
+
+  let released = false;
+  return {
+    lockPath,
+    pid: process.pid,
+    acquiredAt: Date.now(),
+    recoveredStaleLock,
+    refresh,
+    release: () => {
+      if (released) return;
+      released = true;
+      clearInterval(heartbeat);
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        if (raw.includes(token)) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // Already removed
+      }
+    },
+  };
+}
+
+function isTakeoverGuardStale(guardPath: string): boolean {
+  const observed = observeLockFile(guardPath);
+  if (!observed) return false;
+  const ageMs = Date.now() - observed.mtimeMs;
+  try {
+    const parsed = JSON.parse(observed.raw) as { pid?: unknown; host?: unknown };
+    if (parsed.host === os.hostname() && typeof parsed.pid === 'number' && parsed.pid > 0) {
+      return !isProcessAlive(parsed.pid);
+    }
+  } catch {
+    // Guard is written right after creation; an empty one older than 1s was abandoned
+    return ageMs > 1000;
+  }
+  return ageMs > TAKEOVER_GUARD_STALE_MS;
+}
+
+/**
+ * Replaces a stale lock while holding the `O_EXCL` takeover guard, and only if the lock file
+ * is still the exact file (inode and content) observed as stale. Contenders therefore can
+ * never both win, and nobody replaces a lock that was freshly created in the meantime.
+ */
+function takeOverStaleLock(
+  ctx: LockAttemptContext,
+  stale: ObservedLockFile,
+  ownLockTmpPath: string
+): LockAttempt {
+  const guardPath = `${ctx.lockPath}.takeover`;
+  let guardFd: number;
+  try {
+    guardFd = fs.openSync(guardPath, 'wx');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+    if (isTakeoverGuardStale(guardPath)) {
+      fs.rmSync(guardPath, { force: true });
+      return 'retry';
+    }
+    return 'wait';
+  }
+  try {
+    fs.writeSync(guardFd, JSON.stringify({ pid: process.pid, host: os.hostname() }));
+    fs.closeSync(guardFd);
+    const current = observeLockFile(ctx.lockPath);
+    if (!current) return 'retry';
+    if (current.ino !== stale.ino || current.raw !== stale.raw) return 'retry';
+    if (!isLockHolderStale(current, ctx.staleMs)) return 'wait';
+    fs.renameSync(ownLockTmpPath, ctx.lockPath);
+    return createBuildLockHandle(ctx, true);
+  } finally {
+    fs.rmSync(guardPath, { force: true });
+  }
+}
+
+/** One non-blocking acquisition attempt shared by the sync and async lock APIs. */
+function attemptBuildLock(ctx: LockAttemptContext): LockAttempt {
+  // Lock files are created whole: write to a private temp file, then hard-link it into place,
+  // which fails with EEXIST when the lock is held. Readers never see a half-written lock.
+  const tmpPath = `${ctx.lockPath}.${ctx.token}.tmp`;
+  const payload = JSON.stringify({
+    pid: process.pid,
+    host: os.hostname(),
+    token: ctx.token,
+    createdAt: Date.now(),
+    buildKey: ctx.buildKey,
+  });
+  fs.writeFileSync(tmpPath, `${payload}\n`);
+  try {
+    try {
+      fs.linkSync(tmpPath, ctx.lockPath);
+      return createBuildLockHandle(ctx, false);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+    }
+    const observed = observeLockFile(ctx.lockPath);
+    if (!observed) return 'retry';
+    if (!isLockHolderStale(observed, ctx.staleMs)) return 'wait';
+    return takeOverStaleLock(ctx, observed, tmpPath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+}
+
+function prepareLockAttempt(lockPath: string, options: BuildLockOptions) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const timeoutMs = options.timeoutMs ?? 180_000;
+  return {
+    ctx: {
+      lockPath,
+      staleMs: options.staleMs ?? 120_000,
+      buildKey: options.buildKey ?? null,
+      token: `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+    } satisfies LockAttemptContext,
+    timeoutMs,
+    deadline: Date.now() + timeoutMs,
+    pollIntervalMs: Math.max(5, options.pollIntervalMs ?? 25),
+  };
+}
+
+function lockTimeoutError(timeoutMs: number, lockPath: string): Error {
+  return new Error(`Timed out after ${timeoutMs}ms waiting for SwiftWasm build lock at ${lockPath}`);
+}
+
+/**
+ * Acquires an atomic cross-process file lock (hard-link create, `O_EXCL` guarded stale
+ * takeover) with bounded wait. A holder on this host whose PID is alive is never displaced;
+ * see {@link BuildLockOptions.staleMs}. Blocks the calling thread while waiting; prefer
+ * {@link acquireBuildLockAsync} from async code.
  */
 export function acquireBuildLock(
   lockPath: string,
   options: BuildLockOptions = {}
 ): BuildLockHandle {
-  const timeoutMs = options.timeoutMs ?? 180_000;
-  const staleMs = options.staleMs ?? 120_000;
-  const pollIntervalMs = Math.max(5, options.pollIntervalMs ?? 25);
-  const deadline = Date.now() + timeoutMs;
-  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  let recoveredStaleLock = false;
-
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-
+  const { ctx, timeoutMs, deadline, ...wait } = prepareLockAttempt(lockPath, options);
+  let pollIntervalMs = wait.pollIntervalMs;
   while (true) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx');
-      try {
-        const payload = JSON.stringify({
-          pid: process.pid,
-          token,
-          createdAt: Date.now(),
-          buildKey: options.buildKey ?? null,
-        });
-        fs.writeSync(fd, `${payload}\n`);
-      } finally {
-        fs.closeSync(fd);
-      }
+    const attempt = attemptBuildLock(ctx);
+    if (attempt === 'retry') continue;
+    if (attempt !== 'wait') return attempt;
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) throw lockTimeoutError(timeoutMs, lockPath);
+    sleepSyncMs(Math.min(pollIntervalMs, remainingMs));
+    pollIntervalMs = Math.min(MAX_LOCK_POLL_INTERVAL_MS, Math.ceil(pollIntervalMs * 1.5));
+  }
+}
 
-      let released = false;
-      return {
-        lockPath,
-        pid: process.pid,
-        acquiredAt: Date.now(),
-        recoveredStaleLock,
-        release: () => {
-          if (released) return;
-          released = true;
-          try {
-            const raw = fs.readFileSync(lockPath, 'utf8');
-            if (raw.includes(token)) {
-              fs.unlinkSync(lockPath);
-            }
-          } catch {
-            // Already removed
-          }
-        },
-      };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'EEXIST') {
-        throw err;
-      }
-
-      if (isLockFileStale(lockPath, staleMs)) {
-        try {
-          fs.unlinkSync(lockPath);
-          recoveredStaleLock = true;
-        } catch {
-          // Another contender may have unlinked it simultaneously; retry
-        }
-        continue;
-      }
-
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `Timed out after ${timeoutMs}ms waiting for SwiftWasm build lock at ${lockPath}`
-        );
-      }
-      sleepSyncMs(pollIntervalMs);
-    }
+/** Event-loop friendly variant of {@link acquireBuildLock}. */
+export async function acquireBuildLockAsync(
+  lockPath: string,
+  options: BuildLockOptions = {}
+): Promise<BuildLockHandle> {
+  const { ctx, timeoutMs, deadline, ...wait } = prepareLockAttempt(lockPath, options);
+  let pollIntervalMs = wait.pollIntervalMs;
+  while (true) {
+    const attempt = attemptBuildLock(ctx);
+    if (attempt === 'retry') continue;
+    if (attempt !== 'wait') return attempt;
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) throw lockTimeoutError(timeoutMs, lockPath);
+    await Bun.sleep(Math.min(pollIntervalMs, remainingMs));
+    pollIntervalMs = Math.min(MAX_LOCK_POLL_INTERVAL_MS, Math.ceil(pollIntervalMs * 1.5));
   }
 }
 
@@ -536,6 +683,20 @@ export function withBuildLock<T>(
   const handle = acquireBuildLock(lockPath, options);
   try {
     return fn(handle);
+  } finally {
+    handle.release();
+  }
+}
+
+/** Async variant of {@link withBuildLock}; the heartbeat keeps the lock fresh while `fn` awaits. */
+export async function withBuildLockAsync<T>(
+  lockPath: string,
+  fn: (lock: BuildLockHandle) => Promise<T>,
+  options: BuildLockOptions = {}
+): Promise<T> {
+  const handle = await acquireBuildLockAsync(lockPath, options);
+  try {
+    return await fn(handle);
   } finally {
     handle.release();
   }
@@ -664,7 +825,9 @@ export function discoverAvailableSdkTargets(workspaceRoot: string): DiscoveredSd
  * Detects whether an external SwiftUI project requires legacy Swift 5 language mode
  * (`.swiftLanguageMode(.v5)`) vs Swift 6 concurrency-safe defaults (`.swiftLanguageMode(.v6)`).
  */
-export function detectAppSwiftLanguageMode(scan: ScannedSwiftUIProject): SwiftLanguageMode {
+export function detectAppSwiftLanguageMode(
+  scan: Pick<ScannedSwiftUIProject, 'projectType' | 'projectFile' | 'swiftSources'>
+): SwiftLanguageMode {
   if (scan.projectFile && path.basename(scan.projectFile).startsWith('Package')) {
     try {
       const manifest = fs.readFileSync(scan.projectFile, 'utf8');
@@ -1655,10 +1818,10 @@ export function computeProjectSwiftWasmContentHash(
   };
 }
 
-export function buildSwiftWasmProject(
+function planSwiftWasmBuild(
   projectDir: string,
-  options: BuildSwiftWasmOptions = {}
-): SwiftWasmBuildResult {
+  options: BuildSwiftWasmOptions
+): SwiftWasmBuildPlan {
   const started = performance.now();
   const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
   const cacheRoot = path.resolve(
@@ -1760,224 +1923,326 @@ export function buildSwiftWasmProject(
     };
   };
 
-  // Fast-path 1: Shared content-hashed disk cache hit (<50ms, lock-free read)
-  if (!options.forceRebuild && hasValidWasmMagic(sharedCachePath)) {
-    return buildHitResult(sharedCachePath);
-  }
-
-  // Fast-path 2: Per-project incremental cache hit (promote to shared cache)
-  if (!options.forceRebuild && fs.existsSync(cacheMetaPath) && hasValidWasmMagic(cachedWasmPath)) {
-    try {
-      const meta = JSON.parse(fs.readFileSync(cacheMetaPath, 'utf8')) as CacheMeta;
-      if (meta.buildKey === buildKey) {
-        try {
-          fs.mkdirSync(sharedCacheDir, { recursive: true });
-          const tmpShared = `${sharedCachePath}.tmp.${process.pid}.${Date.now()}`;
-          fs.copyFileSync(cachedWasmPath, tmpShared);
-          fs.renameSync(tmpShared, sharedCachePath);
-        } catch {
-          // Best-effort promotion
-        }
-        return buildHitResult(hasValidWasmMagic(sharedCachePath) ? sharedCachePath : cachedWasmPath);
-      }
-    } catch {
-      // Fall through to locked rebuild on corrupt cache metadata
+  const cachedHit = (): SwiftWasmBuildResult | null => {
+    // Fast-path 1: Shared content-hashed disk cache hit (<50ms, lock-free read)
+    if (!options.forceRebuild && hasValidWasmMagic(sharedCachePath)) {
+      return buildHitResult(sharedCachePath);
     }
-  }
 
-  // Cache miss: acquire cross-process build lock so parallel builds never contend
-  const lockPath = path.join(sharedCacheDir, '.build.lock');
-  return withBuildLock(
-    lockPath,
-    () => {
-      // Double-checked locking: another process may have populated the shared cache while we waited
-      if (!options.forceRebuild && hasValidWasmMagic(sharedCachePath)) {
-        return buildHitResult(sharedCachePath);
+    // Fast-path 2: Per-project incremental cache hit (promote to shared cache)
+    if (!options.forceRebuild && fs.existsSync(cacheMetaPath) && hasValidWasmMagic(cachedWasmPath)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(cacheMetaPath, 'utf8')) as CacheMeta;
+        if (meta.buildKey === buildKey) {
+          try {
+            fs.mkdirSync(sharedCacheDir, { recursive: true });
+            const tmpShared = `${sharedCachePath}.tmp.${process.pid}.${Date.now()}`;
+            fs.copyFileSync(cachedWasmPath, tmpShared);
+            fs.renameSync(tmpShared, sharedCachePath);
+          } catch {
+            // Best-effort promotion
+          }
+          return buildHitResult(hasValidWasmMagic(sharedCachePath) ? sharedCachePath : cachedWasmPath);
+        }
+      } catch {
+        // Fall through to locked rebuild on corrupt cache metadata
       }
+    }
+    return null;
+  };
 
-      // Invalidate per-project cached artifact before building so failures never leave stale/corrupt .wasm
-      fs.mkdirSync(cacheDir, { recursive: true });
-      fs.mkdirSync(sharedCacheDir, { recursive: true });
-      fs.rmSync(cachedWasmPath, { force: true });
-      fs.rmSync(cacheMetaPath, { force: true });
+  const prepare = (): PreparedSwiftWasmCompile => {
+    // Invalidate per-project cached artifact before building so failures never leave stale/corrupt .wasm
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.mkdirSync(sharedCacheDir, { recursive: true });
+    fs.rmSync(cachedWasmPath, { force: true });
+    fs.rmSync(cacheMetaPath, { force: true });
 
-      // 1. Generate ephemeral SwiftPM manifest & dynamically link OpenPeachSwiftUI SDK + optional Apple-framework modules + resolved external deps
-      writeFileIfChanged(path.join(cacheDir, 'Package.swift'), packageSwiftContent);
-      syncSdkTargetSymlinks(cacheDir, discoveredTargets);
+    // 1. Generate ephemeral SwiftPM manifest & dynamically link OpenPeachSwiftUI SDK + optional Apple-framework modules + resolved external deps
+    writeFileIfChanged(path.join(cacheDir, 'Package.swift'), packageSwiftContent);
+    syncSdkTargetSymlinks(cacheDir, discoveredTargets);
 
-      // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift
-      syncAppSources(cacheDir, scan);
-      writeFileIfChanged(
-        path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift'),
-        generateWasmBridgeSwift(scan)
-      );
+    // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift
+    syncAppSources(cacheDir, scan);
+    writeFileIfChanged(
+      path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift'),
+      generateWasmBridgeSwift(scan)
+    );
 
-      // 3. Sync bundled JSON resources
-      const resourceFiles = syncJsonResources(cacheDir, scan);
+    // 3. Sync bundled JSON resources
+    const resourceFiles = syncJsonResources(cacheDir, scan);
 
-      // 4. Ensure host macro plugin for `#Preview` and optional `SwiftData` (`@Model`) support
-      const macroBin = ensureMacroPluginBinary(workspaceRoot);
+    // 4. Ensure host macro plugin for `#Preview` and optional `SwiftData` (`@Model`) support
+    const macroBin = ensureMacroPluginBinary(workspaceRoot);
 
-      // 5. Compile with SwiftWasm SDK
-      const swiftExec = resolveSwiftExecutable();
-      const buildArgs = [
-        swiftExec,
-        'build',
-        '--package-path',
-        cacheDir,
-        '--swift-sdk',
-        swiftSdk,
-        ...compilerFlags,
-      ];
+    // 5. Compile with SwiftWasm SDK
+    const swiftExec = resolveSwiftExecutable();
+    const buildArgs = [
+      swiftExec,
+      'build',
+      '--package-path',
+      cacheDir,
+      '--swift-sdk',
+      swiftSdk,
+      ...compilerFlags,
+    ];
 
-      if (macroBin) {
-        const macroModules = new Set<string>(['OpenPeachPreviewMacros']);
-        for (const target of discoveredTargets) {
-          if (target.usesMacroPlugin && target.macroPluginModules) {
-            for (const modName of target.macroPluginModules) {
-              macroModules.add(modName);
-            }
+    if (macroBin) {
+      const macroModules = new Set<string>(['OpenPeachPreviewMacros']);
+      for (const target of discoveredTargets) {
+        if (target.usesMacroPlugin && target.macroPluginModules) {
+          for (const modName of target.macroPluginModules) {
+            macroModules.add(modName);
           }
         }
-        buildArgs.push(
-          '-Xswiftc',
-          '-load-plugin-executable',
-          '-Xswiftc',
-          `${macroBin}#${Array.from(macroModules).join(',')}`
-        );
       }
+      buildArgs.push(
+        '-Xswiftc',
+        '-load-plugin-executable',
+        '-Xswiftc',
+        `${macroBin}#${Array.from(macroModules).join(',')}`
+      );
+    }
 
-      const commandStr = buildArgs.join(' ');
-      const proc = Bun.spawnSync(buildArgs, {
-        cwd: workspaceRoot,
-        stdout: 'pipe',
-        stderr: 'pipe',
-      });
+    return { args: buildArgs, commandStr: buildArgs.join(' '), resourceFiles };
+  };
 
-      const stdout = new TextDecoder().decode(proc.stdout);
-      const stderr = new TextDecoder().decode(proc.stderr);
+  const complete = (
+    prepared: PreparedSwiftWasmCompile,
+    proc: SwiftWasmCompileOutput
+  ): SwiftWasmBuildResult => {
+    const { commandStr, resourceFiles } = prepared;
+    const { stdout, stderr } = proc;
+    if (proc.exitCode !== 0) {
+      fs.rmSync(cachedWasmPath, { force: true });
+      fs.rmSync(cacheMetaPath, { force: true });
+      const combined = [stderr, stdout].filter(Boolean).join('\n');
+      const diagnostics = parseSwiftDiagnostics(combined);
+      const firstErr = diagnostics.find((d) => d.severity === 'error');
+      const summary = firstErr
+        ? `${firstErr.file}:${firstErr.line}:${firstErr.column}: ${firstErr.message}`
+        : (stderr || stdout || 'unknown SwiftWasm compiler failure').trim().split('\n')[0]!;
 
-      if (proc.exitCode !== 0) {
-        fs.rmSync(cachedWasmPath, { force: true });
-        fs.rmSync(cacheMetaPath, { force: true });
-        const combined = [stderr, stdout].filter(Boolean).join('\n');
-        const diagnostics = parseSwiftDiagnostics(combined);
-        const firstErr = diagnostics.find((d) => d.severity === 'error');
-        const summary = firstErr
-          ? `${firstErr.file}:${firstErr.line}:${firstErr.column}: ${firstErr.message}`
-          : (stderr || stdout || 'unknown SwiftWasm compiler failure').trim().split('\n')[0]!;
-
-        throw new SwiftWasmBuildError({
-          message: `SwiftWasm build failed (exit ${proc.exitCode}): ${summary}`,
-          exitCode: proc.exitCode,
-          stdout,
-          stderr,
-          diagnostics,
-          command: commandStr,
-          projectDir: scan.rootDir,
-          cacheDir,
-        });
-      }
-
-      const releaseDir = path.join(cacheDir, '.build/release');
-      const wasmFileName = fs.existsSync(releaseDir)
-        ? fs
-            .readdirSync(releaseDir)
-            .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')))
-        : undefined;
-
-      if (!wasmFileName) {
-        fs.rmSync(cachedWasmPath, { force: true });
-        fs.rmSync(cacheMetaPath, { force: true });
-        throw new SwiftWasmBuildError({
-          message: `SwiftWasm build succeeded but no .wasm output was found in ${releaseDir}`,
-          exitCode: 1,
-          stdout,
-          stderr,
-          diagnostics: [],
-          command: commandStr,
-          projectDir: scan.rootDir,
-          cacheDir,
-        });
-      }
-
-      const builtWasmPath = path.join(releaseDir, wasmFileName);
-      if (!hasValidWasmMagic(builtWasmPath)) {
-        fs.rmSync(cachedWasmPath, { force: true });
-        fs.rmSync(cacheMetaPath, { force: true });
-        throw new SwiftWasmBuildError({
-          message: `Compiled output ${builtWasmPath} does not have a valid WebAssembly header`,
-          exitCode: 1,
-          stdout,
-          stderr,
-          diagnostics: [],
-          command: commandStr,
-          projectDir: scan.rootDir,
-          cacheDir,
-        });
-      }
-
-      // Atomically commit compiled .wasm into BOTH shared content-hashed cache and per-project cache
-      const uniqueSuffix = `${process.pid}.${Date.now()}`;
-      const tmpShared = `${sharedCachePath}.tmp.${uniqueSuffix}`;
-      fs.copyFileSync(builtWasmPath, tmpShared);
-      fs.renameSync(tmpShared, sharedCachePath);
-
-      const tmpWasm = `${cachedWasmPath}.tmp.${uniqueSuffix}`;
-      fs.copyFileSync(sharedCachePath, tmpWasm);
-      fs.renameSync(tmpWasm, cachedWasmPath);
-
-      const wasmBytesSize = fs.statSync(sharedCachePath).size;
-      const meta: CacheMeta = {
-        buildKey,
-        sourceSha256: scan.sourceSha256,
-        toolchainHash,
-        bridgeVersion: BRIDGE_GENERATOR_VERSION,
-        swiftSdk,
-        appStructName: scan.appStructName,
-        rootViewName: scan.rootViewName,
-        wasmBytesSize,
-        builtAt: new Date().toISOString(),
-      };
-      const tmpMeta = `${cacheMetaPath}.tmp.${uniqueSuffix}`;
-      fs.writeFileSync(tmpMeta, JSON.stringify(meta, null, 2));
-      fs.renameSync(tmpMeta, cacheMetaPath);
-
-      let finalWasmPath = sharedCachePath;
-      if (options.outWasmPath) {
-        const resolvedOut = path.resolve(options.outWasmPath);
-        fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-        fs.copyFileSync(sharedCachePath, resolvedOut);
-        finalWasmPath = resolvedOut;
-      }
-
-      return {
+      throw new SwiftWasmBuildError({
+        message: `SwiftWasm build failed (exit ${proc.exitCode}): ${summary}`,
+        exitCode: proc.exitCode,
+        stdout,
+        stderr,
+        diagnostics,
+        command: commandStr,
         projectDir: scan.rootDir,
-        projectHash,
         cacheDir,
-        wasmPath: finalWasmPath,
-        wasmBytesSize,
-        cacheHit: false,
-        durationMs: performance.now() - started,
-        sourceSha256: scan.sourceSha256,
-        toolchainHash,
-        buildKey,
-        contentHash,
-        sharedCachePath,
-        appStructName: scan.appStructName,
-        rootViewName: scan.rootViewName,
-        scan,
-        resourceFiles,
-        discoveredSdkTargets: discoveredTargetNames,
-        appLanguageMode,
-        resolvedExternalDependencies,
-        packageDiagnostics: resolvedExternalDependencies.diagnostics,
-      };
-    },
-    {
+      });
+    }
+
+    const releaseDir = path.join(cacheDir, '.build/release');
+    const wasmFileName = fs.existsSync(releaseDir)
+      ? fs
+          .readdirSync(releaseDir)
+          .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')))
+      : undefined;
+
+    if (!wasmFileName) {
+      fs.rmSync(cachedWasmPath, { force: true });
+      fs.rmSync(cacheMetaPath, { force: true });
+      throw new SwiftWasmBuildError({
+        message: `SwiftWasm build succeeded but no .wasm output was found in ${releaseDir}`,
+        exitCode: 1,
+        stdout,
+        stderr,
+        diagnostics: [],
+        command: commandStr,
+        projectDir: scan.rootDir,
+        cacheDir,
+      });
+    }
+
+    const builtWasmPath = path.join(releaseDir, wasmFileName);
+    if (!hasValidWasmMagic(builtWasmPath)) {
+      fs.rmSync(cachedWasmPath, { force: true });
+      fs.rmSync(cacheMetaPath, { force: true });
+      throw new SwiftWasmBuildError({
+        message: `Compiled output ${builtWasmPath} does not have a valid WebAssembly header`,
+        exitCode: 1,
+        stdout,
+        stderr,
+        diagnostics: [],
+        command: commandStr,
+        projectDir: scan.rootDir,
+        cacheDir,
+      });
+    }
+
+    // Atomically commit compiled .wasm into BOTH shared content-hashed cache and per-project cache
+    const uniqueSuffix = `${process.pid}.${Date.now()}`;
+    const tmpShared = `${sharedCachePath}.tmp.${uniqueSuffix}`;
+    fs.copyFileSync(builtWasmPath, tmpShared);
+    fs.renameSync(tmpShared, sharedCachePath);
+
+    const tmpWasm = `${cachedWasmPath}.tmp.${uniqueSuffix}`;
+    fs.copyFileSync(sharedCachePath, tmpWasm);
+    fs.renameSync(tmpWasm, cachedWasmPath);
+
+    const wasmBytesSize = fs.statSync(sharedCachePath).size;
+    const meta: CacheMeta = {
+      buildKey,
+      sourceSha256: scan.sourceSha256,
+      toolchainHash,
+      bridgeVersion: BRIDGE_GENERATOR_VERSION,
+      swiftSdk,
+      appStructName: scan.appStructName,
+      rootViewName: scan.rootViewName,
+      wasmBytesSize,
+      builtAt: new Date().toISOString(),
+    };
+    const tmpMeta = `${cacheMetaPath}.tmp.${uniqueSuffix}`;
+    fs.writeFileSync(tmpMeta, JSON.stringify(meta, null, 2));
+    fs.renameSync(tmpMeta, cacheMetaPath);
+
+    let finalWasmPath = sharedCachePath;
+    if (options.outWasmPath) {
+      const resolvedOut = path.resolve(options.outWasmPath);
+      fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+      fs.copyFileSync(sharedCachePath, resolvedOut);
+      finalWasmPath = resolvedOut;
+    }
+
+    return {
+      projectDir: scan.rootDir,
+      projectHash,
+      cacheDir,
+      wasmPath: finalWasmPath,
+      wasmBytesSize,
+      cacheHit: false,
+      durationMs: performance.now() - started,
+      sourceSha256: scan.sourceSha256,
+      toolchainHash,
+      buildKey,
+      contentHash,
+      sharedCachePath,
+      appStructName: scan.appStructName,
+      rootViewName: scan.rootViewName,
+      scan,
+      resourceFiles,
+      discoveredSdkTargets: discoveredTargetNames,
+      appLanguageMode,
+      resolvedExternalDependencies,
+      packageDiagnostics: resolvedExternalDependencies.diagnostics,
+    };
+  };
+
+  return {
+    workspaceRoot,
+    lockPath: path.join(sharedCacheDir, '.build.lock'),
+    lockOptions: {
       timeoutMs: options.lockTimeoutMs,
       staleMs: options.staleLockMs,
       buildKey: contentHash,
-    }
+    },
+    cachedHit,
+    // Double-checked locking: another process may have populated the shared cache while we waited
+    lockedHit: () =>
+      !options.forceRebuild && hasValidWasmMagic(sharedCachePath)
+        ? buildHitResult(sharedCachePath)
+        : null,
+    prepare,
+    complete,
+  };
+}
+
+interface PreparedSwiftWasmCompile {
+  args: string[];
+  commandStr: string;
+  resourceFiles: Record<string, string>;
+}
+
+interface SwiftWasmCompileOutput {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+interface SwiftWasmBuildPlan {
+  workspaceRoot: string;
+  lockPath: string;
+  lockOptions: BuildLockOptions;
+  /** Lock-free shared / per-project cache fast paths. */
+  cachedHit: () => SwiftWasmBuildResult | null;
+  /** Shared cache re-check performed after the build lock is held. */
+  lockedHit: () => SwiftWasmBuildResult | null;
+  /** Writes the ephemeral SwiftPM package and returns the compiler invocation. */
+  prepare: () => PreparedSwiftWasmCompile;
+  /** Validates compiler output and commits the `.wasm` into the caches. */
+  complete: (prepared: PreparedSwiftWasmCompile, proc: SwiftWasmCompileOutput) => SwiftWasmBuildResult;
+}
+
+/**
+ * Builds a SwiftUI project to `.wasm`. Blocks the calling thread for the whole compile
+ * (minutes on a cold cache); async callers should use {@link buildSwiftWasmProjectAsync}.
+ */
+export function buildSwiftWasmProject(
+  projectDir: string,
+  options: BuildSwiftWasmOptions = {}
+): SwiftWasmBuildResult {
+  const plan = planSwiftWasmBuild(projectDir, options);
+  const hit = plan.cachedHit();
+  if (hit) return hit;
+
+  // Cache miss: acquire cross-process build lock so parallel builds never contend
+  return withBuildLock(
+    plan.lockPath,
+    (lock) => {
+      const lockedHit = plan.lockedHit();
+      if (lockedHit) return lockedHit;
+      const prepared = plan.prepare();
+      // The heartbeat timer cannot fire while spawnSync blocks; refresh around the compile.
+      lock.refresh();
+      const proc = Bun.spawnSync(prepared.args, {
+        cwd: plan.workspaceRoot,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      lock.refresh();
+      return plan.complete(prepared, {
+        exitCode: proc.exitCode,
+        stdout: new TextDecoder().decode(proc.stdout),
+        stderr: new TextDecoder().decode(proc.stderr),
+      });
+    },
+    plan.lockOptions
+  );
+}
+
+/**
+ * Event-loop friendly variant of {@link buildSwiftWasmProject}: waits for the build lock and
+ * the `swift build` child process asynchronously, keeping the lock heartbeat alive throughout.
+ */
+export async function buildSwiftWasmProjectAsync(
+  projectDir: string,
+  options: BuildSwiftWasmOptions = {}
+): Promise<SwiftWasmBuildResult> {
+  const plan = planSwiftWasmBuild(projectDir, options);
+  const hit = plan.cachedHit();
+  if (hit) return hit;
+
+  return withBuildLockAsync(
+    plan.lockPath,
+    async () => {
+      const lockedHit = plan.lockedHit();
+      if (lockedHit) return lockedHit;
+      const prepared = plan.prepare();
+      const proc = Bun.spawn(prepared.args, {
+        cwd: plan.workspaceRoot,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return plan.complete(prepared, { exitCode, stdout, stderr });
+    },
+    plan.lockOptions
   );
 }

@@ -7,6 +7,7 @@ import {
   instantiateSwiftWasmLandmarks,
   createMockBusMediaBridge,
   lowerSwiftUIScene,
+  computeLayout,
   renderSceneWithSkia,
   encodeRgbaToPng,
   type SwiftUISceneNode,
@@ -233,6 +234,7 @@ describe('Todo 16 [C3] — PhotosUI (PhotosPicker) & AVKit (VideoPlayer) Bridges
       expect(bus.getMediaPlaybackState('video').positionMs).toBe(30_000);
 
       // Lower to SceneTree & render via CanvasKit/Skia
+      const renderViewport = { x: 0, y: 0, width: 390, height: 480 };
       const loweredPlaying = lowerSwiftUIScene(afterPlaySeekPayload, {
         width: 390,
       });
@@ -243,7 +245,7 @@ describe('Todo 16 [C3] — PhotosUI (PhotosPicker) & AVKit (VideoPlayer) Bridges
       expect(playPauseIcon?.text).toBe('||');
       expect(uiImageLowered?.imageBytes?.byteLength).toBe(testPng.byteLength);
 
-      const renderedPlaying = await renderSceneWithSkia(loweredPlaying, {
+      const renderedPlaying = await renderSceneWithSkia(computeLayout(loweredPlaying, renderViewport), {
         width: 390,
         height: 480,
         scale: 1,
@@ -289,7 +291,7 @@ describe('Todo 16 [C3] — PhotosUI (PhotosPicker) & AVKit (VideoPlayer) Bridges
         width: 390,
       });
       expect(findNodeByTestID(loweredError, 'swiftui-video-error-title')?.text).toBe('Unable to Load Video');
-      const renderedError = await renderSceneWithSkia(loweredError, {
+      const renderedError = await renderSceneWithSkia(computeLayout(loweredError, renderViewport), {
         width: 390,
         height: 480,
         scale: 1,
