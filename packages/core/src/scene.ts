@@ -384,7 +384,11 @@ export interface ScrollMetrics {
   maxScrollY: number;
 }
 
-export interface SceneNodeInput {
+/**
+ * Named node fields shared by scene input and laid-out nodes. Kept free of an index
+ * signature: `Omit` over a type with `[key: string]` collapses every named member.
+ */
+interface SceneNodeFields {
   type: string;
   testID?: string;
   text?: string;
@@ -426,6 +430,9 @@ export interface SceneNodeInput {
   caretVisible?: boolean;
   composingText?: string;
   allowFontScaling?: boolean;
+}
+
+export interface SceneNodeInput extends SceneNodeFields {
   theme?: Partial<ThemeEnvironment>;
   children?: SceneNodeInput[];
   [key: string]: unknown;
@@ -436,13 +443,14 @@ export interface ComputeLayoutOptions {
   theme?: Partial<ThemeEnvironment>;
 }
 
-export interface LayoutNode extends Omit<SceneNodeInput, 'children' | 'theme'> {
+export interface LayoutNode extends SceneNodeFields {
   modelRect: Rect;
   presentationRect: Rect;
   presentationTransform: PresentationTransform;
   scrollMetrics?: ScrollMetrics;
   theme?: ThemeEnvironment;
   children: LayoutNode[];
+  [key: string]: unknown;
 }
 
 export type SceneNode = LayoutNode;
@@ -571,13 +579,28 @@ export function measureText(
     };
   }
 
+  // Greedy word wrap: break at whitespace; split a word only when it alone exceeds the line.
   const charsPerLine = Math.max(1, Math.floor(maxWidth / avgCharWidth));
   const lines: string[] = [];
-  for (let i = 0; i < content.length; i += charsPerLine) {
-    lines.push(content.slice(i, i + charsPerLine));
+  let line = '';
+  for (const word of content.split(/\s+/).filter((w) => w.length > 0)) {
+    const candidate = line.length > 0 ? `${line} ${word}` : word;
+    if (candidate.length <= charsPerLine) {
+      line = candidate;
+      continue;
+    }
+    if (line.length > 0) lines.push(line);
+    let rest = word;
+    while (rest.length > charsPerLine) {
+      lines.push(rest.slice(0, charsPerLine));
+      rest = rest.slice(charsPerLine);
+    }
+    line = rest;
   }
+  if (line.length > 0 || lines.length === 0) lines.push(line);
+  const longest = lines.reduce((max, l) => Math.max(max, l.length), 0);
   return {
-    width: Math.min(maxWidth, Math.ceil(charsPerLine * avgCharWidth + 0.001)),
+    width: Math.min(maxWidth, Math.ceil(longest * avgCharWidth + 0.001)),
     height: lines.length * lineHeight,
     lines,
   };
@@ -917,6 +940,8 @@ export function normalizeVectorDrawOp(op: VectorDrawOp): VectorDrawOp {
  * Deterministically validates and clamps a `VectorDrawList` so no op can throw
  * or carry NaN/negative radii or inverted trim ranges (`trimStart > trimEnd`).
  */
+export function normalizeVectorDrawList(list: VectorDrawList): VectorDrawList;
+export function normalizeVectorDrawList(list: VectorDrawList | undefined): VectorDrawList | undefined;
 export function normalizeVectorDrawList(
   list: VectorDrawList | undefined
 ): VectorDrawList | undefined {
@@ -1196,10 +1221,73 @@ export function resolveGridTrackSizes(
   return sizes.map((s) => Math.round(finiteNonNeg(s, 0) * 100) / 100);
 }
 
+/**
+ * Per-pass measurement cache: input node identity -> (available w/h, stretchCrossAxis, theme) -> layout.
+ * Layout is translation-equivariant, so a cached result is reused for any origin by shifting a clone.
+ */
+type LayoutPassCache = Map<SceneNodeInput, Map<string, { x: number; y: number; result: LayoutNode }>>;
+
+function cloneLayoutShifted(node: LayoutNode, dx: number, dy: number): LayoutNode {
+  const shift = !(Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6);
+  const moveRect = (r: Rect): Rect =>
+    shift
+      ? {
+          ...r,
+          x: Math.round((r.x + dx) * 100) / 100,
+          y: Math.round((r.y + dy) * 100) / 100,
+        }
+      : { ...r };
+  return {
+    ...node,
+    modelRect: moveRect(node.modelRect),
+    presentationRect: moveRect(node.presentationRect),
+    presentationTransform: { ...node.presentationTransform },
+    ...(node.scrollMetrics ? { scrollMetrics: { ...node.scrollMetrics } } : {}),
+    glassEffect: node.glassEffect ? { ...node.glassEffect } : undefined,
+    children: node.children.map((child) => cloneLayoutShifted(child, dx, dy)),
+  };
+}
+
+function layoutCached(
+  cache: LayoutPassCache,
+  node: SceneNodeInput,
+  available: Rect,
+  options: ComputeLayoutOptions
+): LayoutNode {
+  const theme = options.theme;
+  const key = `${available.width}|${available.height}|${options.stretchCrossAxis ?? true}|${
+    theme ? `${theme.colorScheme}:${theme.dynamicTypeScale}` : ''
+  }`;
+  const perNode = cache.get(node);
+  const hit = perNode?.get(key);
+  if (hit) {
+    return cloneLayoutShifted(hit.result, available.x - hit.x, available.y - hit.y);
+  }
+  const result = layoutNode(node, available, options, cache);
+  if (!perNode) {
+    // First request for this node: most nodes are laid out exactly once, so only remember that
+    // it was seen and start caching (and paying for copies) from its second request on.
+    cache.set(node, new Map());
+    return result;
+  }
+  // Callers shift and resize the returned tree in place, so the cache keeps its own copy.
+  perNode.set(key, { x: available.x, y: available.y, result: cloneLayoutShifted(result, 0, 0) });
+  return result;
+}
+
 export function computeLayout(
   node: SceneNodeInput,
   available: Rect = { x: 0, y: 0, width: 393, height: 852 },
   options: ComputeLayoutOptions = {}
+): LayoutNode {
+  return layoutNode(node, available, options, new Map());
+}
+
+function layoutNode(
+  node: SceneNodeInput,
+  available: Rect,
+  options: ComputeLayoutOptions,
+  cache: LayoutPassCache
 ): LayoutNode {
   const stretchCrossAxis = options.stretchCrossAxis ?? true;
   const activeTheme: ThemeEnvironment | undefined =
@@ -1341,17 +1429,20 @@ export function computeLayout(
       (t) => t.kind === 'auto' || (t.kind === 'minmax' && t.max.kind === 'auto')
     );
     const autoColSizes = new Array<number>(colCount).fill(0);
+    const autoColMeasured: Array<LayoutNode | null> = placements.map(() => null);
     if (hasAutoCol) {
-      for (const p of placements) {
+      placements.forEach((p, idx) => {
         if (p.colSpan === 1) {
-          const measured = computeLayout(
+          const measured = layoutCached(
+            cache,
             p.child,
             { x: 0, y: 0, width: innerWidth, height: innerHeight },
             { stretchCrossAxis: false, theme: activeTheme }
           );
+          autoColMeasured[idx] = measured;
           autoColSizes[p.col] = Math.max(autoColSizes[p.col]!, finiteNonNeg(measured.modelRect.width));
         }
-      }
+      });
     }
     const colWidths = resolveGridTrackSizes(colTracks, innerWidth, colGap, autoColSizes);
 
@@ -1390,13 +1481,18 @@ export function computeLayout(
       return w + colGap * Math.max(0, colSpan - 1);
     };
 
-    const preMeasuredGrid = placements.map((p) => {
+    const preMeasuredGrid = placements.map((p, idx) => {
       const cellW = spannedWidth(p.col, p.colSpan);
-      const measured = computeLayout(
-        p.child,
-        { x: 0, y: 0, width: cellW, height: innerHeight },
-        { stretchCrossAxis: gridAlign === 'stretch', theme: activeTheme }
-      );
+      const autoMeasured = autoColMeasured[idx];
+      const measured =
+        autoMeasured && cellW === innerWidth && gridAlign !== 'stretch'
+          ? autoMeasured
+          : layoutCached(
+              cache,
+              p.child,
+              { x: 0, y: 0, width: cellW, height: innerHeight },
+              { stretchCrossAxis: gridAlign === 'stretch', theme: activeTheme }
+            );
       if (p.rowSpan === 1) {
         autoRowSizes[p.row] = Math.max(autoRowSizes[p.row]!, finiteNonNeg(measured.modelRect.height));
       }
@@ -1440,7 +1536,7 @@ export function computeLayout(
       return h + rowGap * Math.max(0, rowSpan - 1);
     };
 
-    placements.forEach((p) => {
+    placements.forEach((p, idx) => {
       const cellX = colOffsets[p.col] ?? innerX;
       const cellY = rowOffsets[p.row] ?? innerY;
       const cellW = spannedWidth(p.col, p.colSpan);
@@ -1450,16 +1546,24 @@ export function computeLayout(
           ? p.child.style.alignSelf
           : gridAlign;
 
-      const laid = computeLayout(
-        p.child,
-        {
-          x: cellX,
-          y: cellY,
-          width: cellW,
-          height: cellH,
-        },
-        { stretchCrossAxis: childAlign === 'stretch', theme: activeTheme }
-      );
+      let laid: LayoutNode;
+      if (cellH === innerHeight && (childAlign === 'stretch') === (gridAlign === 'stretch')) {
+        // Same constraints as the pre-measure pass: reuse it instead of laying out again.
+        laid = preMeasuredGrid[idx]!;
+        shiftLayoutSubtree(laid, cellX - laid.modelRect.x, cellY - laid.modelRect.y);
+      } else {
+        laid = layoutCached(
+          cache,
+          p.child,
+          {
+            x: cellX,
+            y: cellY,
+            width: cellW,
+            height: cellH,
+          },
+          { stretchCrossAxis: childAlign === 'stretch', theme: activeTheme }
+        );
+      }
 
       if (childAlign === 'stretch' && p.child.style?.height == null && laid.modelRect.height !== cellH) {
         laid.modelRect.height = Math.round(cellH * 100) / 100;
@@ -1487,6 +1591,7 @@ export function computeLayout(
     const totalFlex = flexChildren.reduce((sum, c) => sum + (c.style?.flex ?? 0), 0);
 
     let fixedWidth = 0;
+    const preMeasureWidth = innerWidth;
     const preMeasured = flowChildren.map((child) => {
       if ((child.style?.flex ?? 0) > 0) return null;
       if (isHugWidth && child.type === 'Text' && child.style?.width == null) {
@@ -1496,10 +1601,11 @@ export function computeLayout(
           letterSpacing: child.style?.letterSpacing ?? (fontSize === 16 ? -0.31 : undefined),
           maxLines: child.style?.maxLines ?? 1,
         };
-        const measured = computeLayout(
+        const measured = layoutNode(
           { ...child, style: textStyle },
           { x: 0, y: 0, width: 1000, height: 1000 },
-          { stretchCrossAxis: false, theme: activeTheme }
+          { stretchCrossAxis: false, theme: activeTheme },
+          cache
         );
         const exactW = Math.ceil(measured.modelRect.width);
         const exactH = Math.ceil(measured.modelRect.height);
@@ -1509,7 +1615,8 @@ export function computeLayout(
         fixedWidth += exactW;
         return measured;
       }
-      const measured = computeLayout(
+      const measured = layoutCached(
+        cache,
         child,
         {
           x: 0,
@@ -1555,13 +1662,15 @@ export function computeLayout(
       let laid: LayoutNode;
       if (flex > 0) {
         const childW = (remainingWidth * flex) / totalFlex;
-        laid = computeLayout(
+        laid = layoutCached(
+          cache,
           child,
           {
             x: cursorX,
             y: innerY,
             width: childW,
-            height: child.style?.height ?? innerHeight,
+            // A non-numeric height (e.g. '50%') is resolved by the child against this box.
+            height: typeof child.style?.height === 'number' ? child.style.height : innerHeight,
           },
           { stretchCrossAxis: (style.alignItems ?? 'stretch') === 'stretch', theme: activeTheme }
         );
@@ -1571,16 +1680,23 @@ export function computeLayout(
       } else {
         const isPctW = typeof child.style?.width === 'string' && child.style.width.trim().endsWith('%');
         const childW = isPctW ? innerWidth : preMeasured[idx]!.modelRect.width;
-        laid = computeLayout(
-          child,
-          {
-            x: cursorX,
-            y: innerY,
-            width: childW,
-            height: innerHeight,
-          },
-          { stretchCrossAxis: false, theme: activeTheme }
-        );
+        if (childW === preMeasureWidth) {
+          // Same constraints as the pre-measure pass: reuse it instead of laying out again.
+          laid = preMeasured[idx]!;
+          shiftLayoutSubtree(laid, cursorX - laid.modelRect.x, innerY - laid.modelRect.y);
+        } else {
+          laid = layoutCached(
+            cache,
+            child,
+            {
+              x: cursorX,
+              y: innerY,
+              width: childW,
+              height: innerHeight,
+            },
+            { stretchCrossAxis: false, theme: activeTheme }
+          );
+        }
       }
       laidOutFlow.push(laid);
       cursorX += laid.modelRect.width + gap + extraGap;
@@ -1617,7 +1733,8 @@ export function computeLayout(
     let fixedHeight = 0;
     const preMeasured = flowChildren.map((child) => {
       if ((child.style?.flex ?? 0) > 0) return null;
-      const measured = computeLayout(
+      const measured = layoutCached(
+        cache,
         child,
         {
           x: innerX,
@@ -1640,14 +1757,19 @@ export function computeLayout(
         flex > 0
           ? (remainingHeight * flex) / totalFlex
           : preMeasured[idx]!.modelRect.height;
-      const measuredW = flex > 0 ? (child.style?.width ?? innerWidth) : preMeasured[idx]!.modelRect.width;
+      // A non-numeric width (e.g. '50%') is resolved by the child against the box it is given.
+      const ownW = child.style?.width;
       const childW =
-        child.style?.width ??
-        (flex > 0 && childStretch ? innerWidth : childStretch ? innerWidth : measuredW);
+        typeof ownW === 'number'
+          ? ownW
+          : ownW != null || childStretch || flex > 0
+            ? innerWidth
+            : preMeasured[idx]!.modelRect.width;
 
       let laid: LayoutNode;
       if (flex > 0) {
-        laid = computeLayout(
+        laid = layoutCached(
+          cache,
           child,
           {
             x: innerX,
@@ -1724,9 +1846,15 @@ export function computeLayout(
 
   // Layout position: 'absolute' children relative to this container's border box
   const laidOutAbs: LayoutNode[] = absChildren.map((child) => {
-    const cs = child.style ?? {};
-    const absW = cs.width ?? (cs.left != null && cs.right != null ? Math.max(0, width - cs.left - cs.right) : width);
-    const absH = cs.height ?? (cs.top != null && cs.bottom != null ? Math.max(0, finalH - cs.top - cs.bottom) : finalH);
+    const cs: NodeStyle = child.style ?? {};
+    // Percentages resolve against this container; the child re-resolves its own style
+    // against the box it is handed, so a string size gets the container size as that box.
+    const ownW = resolveDimension(cs.width, width);
+    const ownH = resolveDimension(cs.height, finalH);
+    const absW = ownW ?? (cs.left != null && cs.right != null ? Math.max(0, width - cs.left - cs.right) : width);
+    const absH = ownH ?? (cs.top != null && cs.bottom != null ? Math.max(0, finalH - cs.top - cs.bottom) : finalH);
+    const availW = typeof cs.width === 'string' ? width : absW;
+    const availH = typeof cs.height === 'string' ? finalH : absH;
     const rightAnchoredHug = cs.left == null && cs.right != null && cs.width == null;
     const bottomAnchoredHug = cs.top == null && cs.bottom != null && cs.height == null;
     const absX =
@@ -1735,9 +1863,10 @@ export function computeLayout(
     const absY =
       available.y +
       (cs.top != null ? cs.top : cs.bottom != null && !bottomAnchoredHug ? finalH - absH - cs.bottom : 0);
-    const laid = computeLayout(
+    const laid = layoutCached(
+      cache,
       child,
-      { x: absX, y: absY, width: absW, height: absH },
+      { x: absX, y: absY, width: availW, height: availH },
       { stretchCrossAxis: false, theme: activeTheme }
     );
     const shiftX = rightAnchoredHug
@@ -1801,8 +1930,10 @@ export function computeLayout(
         }
       : undefined;
 
+  // The input theme is a partial override; the laid-out node carries the resolved `activeTheme`.
+  const { theme: _partialTheme, ...nodeFields } = node;
   return {
-    ...node,
+    ...nodeFields,
     style,
     ...(normalizedVectorDrawList ? { vectorDrawList: normalizedVectorDrawList } : {}),
     ...(normalizedProps ? { props: normalizedProps } : {}),
@@ -1830,8 +1961,8 @@ export function computeLayout(
  * Computes the screen-space visual bounding rect (AABB) of a node in the Presentation Layer,
  * accounting for translateX/Y, scale, scaleX/Y, rotate (radians), and anchorX/Y (default 0.5).
  */
-export function getVisualRect(node: LayoutNode): Rect {
-  const rect = node.presentationRect ?? node.modelRect;
+export function getVisualRect(node: PresentedNodeLike): Rect {
+  const rect = (node.presentationRect ?? node.modelRect)!;
   const tr = node.presentationTransform;
   const tx = finiteOr(tr?.translateX, 0);
   const ty = finiteOr(tr?.translateY, 0);
@@ -1895,6 +2026,145 @@ export function getVisualRect(node: LayoutNode): Rect {
   };
 }
 
+/**
+ * Row-major 2D affine matrix in root coordinates: `x' = a*x + b*y + c`, `y' = d*x + e*y + f`
+ * (the top two rows of `computePresentationTransformMatrix`, but anchored in root space).
+ */
+export type AffineMatrix2D = [number, number, number, number, number, number];
+
+/**
+ * The geometry fields the presentation-transform helpers read, so serialized scenes
+ * (streaming, Detox) can use them as well as `LayoutNode`s.
+ */
+export interface PresentedNodeLike {
+  presentationRect?: Rect;
+  modelRect?: Rect;
+  presentationTransform?: Partial<PresentationTransform>;
+}
+
+/** The node's own presentation transform as a root-space matrix, or `null` when it is the identity. */
+function presentationMatrix(node: PresentedNodeLike): AffineMatrix2D | null {
+  const tr = node.presentationTransform;
+  const tx = finiteOr(tr?.translateX, 0);
+  const ty = finiteOr(tr?.translateY, 0);
+  const scale = finiteOr(tr?.scale, 1);
+  const sx = scale * finiteOr(tr?.scaleX, 1);
+  const sy = scale * finiteOr(tr?.scaleY, 1);
+  const rotate = finiteOr(tr?.rotate, 0);
+  const rotated = Math.abs(rotate) >= 1e-9;
+  if (tx === 0 && ty === 0 && sx === 1 && sy === 1 && !rotated) return null;
+
+  const rect = node.presentationRect ?? node.modelRect;
+  if (!rect) return null;
+  const ax = rect.x + rect.width * finiteOr(tr?.anchorX, 0.5);
+  const ay = rect.y + rect.height * finiteOr(tr?.anchorY, 0.5);
+  const cos = rotated ? Math.cos(rotate) : 1;
+  const sin = rotated ? Math.sin(rotate) : 0;
+  // M = T(ax + tx, ay + ty) * R(rotate) * S(sx, sy) * T(-ax, -ay)
+  const a = cos * sx;
+  const b = -sin * sy;
+  const d = sin * sx;
+  const e = cos * sy;
+  return [a, b, ax + tx - a * ax - b * ay, d, e, ay + ty - d * ax - e * ay];
+}
+
+/**
+ * Composes the accumulated ancestor matrix (`null` = identity) with the node's own presentation
+ * transform. Children are laid out in root space and drawn under this matrix.
+ */
+export function composeNodeTransform(
+  node: PresentedNodeLike,
+  parentMatrix: AffineMatrix2D | null
+): AffineMatrix2D | null {
+  const own = presentationMatrix(node);
+  if (!own) return parentMatrix;
+  if (!parentMatrix) return own;
+  const [m0, m1, m2, m3, m4, m5] = parentMatrix;
+  const [n0, n1, n2, n3, n4, n5] = own;
+  return [
+    m0 * n0 + m1 * n3,
+    m0 * n1 + m1 * n4,
+    m0 * n2 + m1 * n5 + m2,
+    m3 * n0 + m4 * n3,
+    m3 * n1 + m4 * n4,
+    m3 * n2 + m4 * n5 + m5,
+  ];
+}
+
+/**
+ * Screen-space visual AABB of a node including its ancestors' presentation transforms.
+ * `parentMatrix` is the ancestors' accumulated matrix (fold `composeNodeTransform` from the root).
+ */
+export function getVisualRectWithAncestors(
+  node: PresentedNodeLike,
+  parentMatrix: AffineMatrix2D | null
+): Rect {
+  if (!parentMatrix) return getVisualRect(node);
+  const [a, b, c, d, e, f] = composeNodeTransform(node, parentMatrix)!;
+  const rect = (node.presentationRect ?? node.modelRect)!;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [px, py] of [
+    [rect.x, rect.y],
+    [rect.x + rect.width, rect.y],
+    [rect.x + rect.width, rect.y + rect.height],
+    [rect.x, rect.y + rect.height],
+  ] as const) {
+    const wx = a * px + b * py + c;
+    const wy = d * px + e * py + f;
+    if (wx < minX) minX = wx;
+    if (wx > maxX) maxX = wx;
+    if (wy < minY) minY = wy;
+    if (wy > maxY) maxY = wy;
+  }
+  return {
+    x: Math.round(minX * 100) / 100,
+    y: Math.round(minY * 100) / 100,
+    width: Math.round((maxX - minX) * 100) / 100,
+    height: Math.round((maxY - minY) * 100) / 100,
+  };
+}
+
+/**
+ * Root-space visual AABB of `target` (matched by identity under `root`) including every
+ * ancestor's presentation transform, or `null` when `target` is not in the tree.
+ */
+export function getVisualRectInScene<T extends PresentedNodeLike & { children?: T[] }>(
+  root: T | null,
+  target: T,
+  parentMatrix: AffineMatrix2D | null = null
+): Rect | null {
+  if (!root) return null;
+  if (root === target) return getVisualRectWithAncestors(root, parentMatrix);
+  const childMatrix = composeNodeTransform(root, parentMatrix);
+  for (const child of root.children ?? []) {
+    const found = getVisualRectInScene(child, target, childMatrix);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Maps a point from the node's parent space into the space its children are laid out in
+ * (undoing the node's own transform). Returns `null` for a degenerate (zero-scale) transform.
+ */
+export function mapPointIntoChildren(
+  node: PresentedNodeLike,
+  x: number,
+  y: number
+): { x: number; y: number } | null {
+  const m = presentationMatrix(node);
+  if (!m) return { x, y };
+  const [a, b, c, d, e, f] = m;
+  const det = a * e - b * d;
+  if (Math.abs(det) < 1e-12) return null;
+  const dx = x - c;
+  const dy = y - f;
+  return { x: (e * dx - b * dy) / det, y: (a * dy - d * dx) / det };
+}
+
 function pointInsidePresentedNode(node: LayoutNode, x: number, y: number): boolean {
   const tr = node.presentationTransform;
   const rotate = finiteOr(tr?.rotate, 0);
@@ -1944,16 +2214,24 @@ function unionRect(a: Rect, b: Rect): Rect {
   };
 }
 
+interface FlattenedSceneNode {
+  node: LayoutNode;
+  /** Visual AABB including ancestor transforms. */
+  vis: Rect;
+}
+
 function flattenSceneByKey(
   node: LayoutNode | null,
   path = 'root',
-  out: Map<string, LayoutNode> = new Map()
-): Map<string, LayoutNode> {
+  out: Map<string, FlattenedSceneNode> = new Map(),
+  parentMatrix: AffineMatrix2D | null = null
+): Map<string, FlattenedSceneNode> {
   if (!node) return out;
   const key = node.testID ? `id:${node.testID}` : path;
-  out.set(key, node);
+  out.set(key, { node, vis: getVisualRectWithAncestors(node, parentMatrix) });
+  const childMatrix = composeNodeTransform(node, parentMatrix);
   for (let i = 0; i < node.children.length; i++) {
-    flattenSceneByKey(node.children[i]!, `${path}.${i}`, out);
+    flattenSceneByKey(node.children[i]!, `${path}.${i}`, out, childMatrix);
   }
   return out;
 }
@@ -2018,16 +2296,15 @@ export function computeDamageRects(
   const prevMap = flattenSceneByKey(prevScene);
   const nextMap = flattenSceneByKey(nextScene);
 
-  for (const [key, nextNode] of nextMap) {
-    const prevNode = prevMap.get(key);
-    const nextVis = getVisualRect(nextNode);
+  for (const [key, { node: nextNode, vis: nextVis }] of nextMap) {
+    const prevEntry = prevMap.get(key);
 
-    if (!prevNode) {
+    if (!prevEntry) {
       damage.push({ ...nextVis, nodeKey: key, reason: 'added' });
       continue;
     }
 
-    const prevVis = getVisualRect(prevNode);
+    const { node: prevNode, vis: prevVis } = prevEntry;
     const prevRect = prevNode.presentationRect;
     const nextRect = nextNode.presentationRect;
 
@@ -2052,7 +2329,12 @@ export function computeDamageRects(
       pt.rotate !== nt.rotate ||
       pt.anchorX !== nt.anchorX ||
       pt.anchorY !== nt.anchorY ||
-      pt.opacity !== nt.opacity
+      pt.opacity !== nt.opacity ||
+      // An ancestor's transform moved this node on screen
+      prevVis.x !== nextVis.x ||
+      prevVis.y !== nextVis.y ||
+      prevVis.width !== nextVis.width ||
+      prevVis.height !== nextVis.height
     ) {
       damage.push({ ...unionRect(prevVis, nextVis), nodeKey: key, reason: 'transform' });
       continue;
@@ -2092,9 +2374,8 @@ export function computeDamageRects(
     }
   }
 
-  for (const [key, prevNode] of prevMap) {
+  for (const [key, { vis: prevVis }] of prevMap) {
     if (!nextMap.has(key)) {
-      const prevVis = getVisualRect(prevNode);
       damage.push({ ...prevVis, nodeKey: key, reason: 'removed' });
     }
   }
@@ -2122,6 +2403,11 @@ export function hitTest(
     return null;
   }
 
+  // Children are laid out in root space but presented under this node's transform:
+  // map the point through its inverse before descending.
+  const local = mapPointIntoChildren(node, x, y);
+  if (!local) return null;
+
   // Traverse in reverse paint order (highest zIndex first, then top-most child first)
   const children = node.children ?? [];
   let orderedChildren = children;
@@ -2134,7 +2420,7 @@ export function hitTest(
 
   for (let i = orderedChildren.length - 1; i >= 0; i--) {
     const child = orderedChildren[i]!;
-    const hit = hitTest(child, x, y, interactiveOnly);
+    const hit = hitTest(child, local.x, local.y, interactiveOnly);
     if (hit) return hit;
 
     // Strict overlay hit-test trapping: an active overlay/backdrop covering (x, y)
@@ -2146,7 +2432,7 @@ export function hitTest(
       child.overlayRole === 'sheet' ||
       child.overlayRole === 'alert';
     if (isTrap && (child.presentationTransform?.opacity ?? 1) > 0.01) {
-      if (pointInsidePresentedNode(child, x, y)) {
+      if (pointInsidePresentedNode(child, local.x, local.y)) {
         return null;
       }
     }
@@ -2168,7 +2454,10 @@ export function hitTest(
 /**
  * Finds a node by testID in the scene tree.
  */
-export function findByTestId(node: LayoutNode | null, testId: string): LayoutNode | null {
+export function findByTestId<N extends { testID?: unknown; children?: readonly N[] }>(
+  node: N | null,
+  testId: string
+): N | null {
   if (!node) return null;
   if (node.testID === testId) return node;
   for (const child of node.children ?? []) {
@@ -2181,9 +2470,29 @@ export function findByTestId(node: LayoutNode | null, testId: string): LayoutNod
 /**
  * Extracts a clean Accessibility Tree for automated QA and UI inspection.
  */
-export function buildAccessibilityTree(node: LayoutNode | null): AccessibilityNode | null {
+export interface AccessibilitySourceNode extends PresentedNodeLike {
+  type: string;
+  testID?: string;
+  text?: string;
+  placeholder?: string;
+  accessibilityRole?: string;
+  accessibilityLabel?: string;
+  focused?: boolean;
+  glassEffect?: GlassEffectDescriptor;
+  children?: readonly AccessibilitySourceNode[];
+}
+
+export function buildAccessibilityTree(node: AccessibilitySourceNode | null): AccessibilityNode | null {
+  return buildAccessibilityNode(node, null);
+}
+
+function buildAccessibilityNode(
+  node: AccessibilitySourceNode | null,
+  parentMatrix: AffineMatrix2D | null
+): AccessibilityNode | null {
   if (!node) return null;
-  const vis = getVisualRect(node);
+  const vis = getVisualRectWithAncestors(node, parentMatrix);
+  const childMatrix = composeNodeTransform(node, parentMatrix);
 
   return {
     type: node.type,
@@ -2200,7 +2509,7 @@ export function buildAccessibilityTree(node: LayoutNode | null): AccessibilityNo
     },
     ...(node.glassEffect ? { glassEffect: { ...node.glassEffect } } : {}),
     children: (node.children ?? [])
-      .map(buildAccessibilityTree)
+      .map((child) => buildAccessibilityNode(child, childMatrix))
       .filter((child): child is AccessibilityNode => child !== null),
   };
 }

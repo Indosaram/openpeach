@@ -48,7 +48,7 @@ export interface SplitSdkPack {
   manifest: SplitSdkManifest;
   startupModules: Record<string, Uint8Array>;
   deferredModules: Record<string, Uint8Array>;
-  deferredPack: Uint8Array;
+  deferredPack: Uint8Array<ArrayBuffer>;
 }
 
 export interface SplitSdkBudgetOptions {

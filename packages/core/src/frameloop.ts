@@ -6,10 +6,10 @@
  * 2. Drain input queue up to displayTimestampMs
  * 3. Step compositor-owned spring animations via native C++20 engine
  * 4. Compute model layout, synchronize presentation layer, and compute damage rects
- * 5. Emit deterministic frame snapshot & native FNV-1a sceneHash for QA verification
+ * 5. Emit deterministic frame snapshot & streamed FNV-1a sceneHash for QA verification
  */
 
-import { nativeHash, nativeStepSpring, type SpringState } from './ffi.ts';
+import { nativeStepSpring, type SpringState } from './ffi.ts';
 import {
   FocusManager,
   findNodeByFocusKey,
@@ -41,6 +41,7 @@ import {
 } from './scroll-physics.ts';
 import {
   DEVICE_PRESETS,
+  REFERENCE_DEVICE_METRICS,
   resolveDevicePreset,
   type DeviceOS,
   type DeviceFormFactor,
@@ -116,15 +117,15 @@ export const DEVICE_PROFILES: Record<string, DeviceProfile> = {
     name: 'iPhone SE',
     os: 'ios',
     formFactor: 'phone',
-    width: 375,
-    height: 667,
-    scale: 2,
-    physicalWidth: 750,
-    physicalHeight: 1334,
-    fps: 60,
-    statusBarHeight: 20,
-    homeIndicatorHeight: 0,
-    safeArea: { top: 20, bottom: 0, left: 0, right: 0 },
+    width: REFERENCE_DEVICE_METRICS['iphone-se-3'].width,
+    height: REFERENCE_DEVICE_METRICS['iphone-se-3'].height,
+    scale: REFERENCE_DEVICE_METRICS['iphone-se-3'].scale,
+    physicalWidth: REFERENCE_DEVICE_METRICS['iphone-se-3'].physicalWidth,
+    physicalHeight: REFERENCE_DEVICE_METRICS['iphone-se-3'].physicalHeight,
+    fps: DEVICE_PRESETS['iphone-17-pro'].fps,
+    statusBarHeight: REFERENCE_DEVICE_METRICS['iphone-se-3'].statusBarHeight,
+    homeIndicatorHeight: REFERENCE_DEVICE_METRICS['iphone-se-3'].homeIndicatorHeight,
+    safeArea: { ...REFERENCE_DEVICE_METRICS['iphone-se-3'].safeArea },
   },
 };
 
@@ -197,8 +198,22 @@ interface QueuedInputEvent {
   timestampMs: number;
 }
 
+/** Device environment handed to `renderRoot` each frame, so apps size themselves to the active profile. */
+export interface RenderEnvironment {
+  width: number;
+  height: number;
+  scale: number;
+  safeArea: SafeAreaInsets;
+}
+
+/** Render environment of a device preset (default: the default preset), for rendering outside a FrameLoop. */
+export function renderEnvironmentForDevice(device?: DevicePresetId | DevicePreset): RenderEnvironment {
+  const preset = resolveDevicePreset(device);
+  return { width: preset.width, height: preset.height, scale: preset.scale, safeArea: { ...preset.safeArea } };
+}
+
 export interface FrameLoopOptions {
-  renderRoot: () => SceneNodeInput;
+  renderRoot: (environment: RenderEnvironment) => SceneNodeInput;
   profile?: string;
   deterministic?: boolean;
 }
@@ -260,8 +275,146 @@ const ANIMATABLE_PROPS: readonly (keyof PresentationTransform)[] = [
   'opacity',
 ];
 
+const HASH_NULL = 0;
+const HASH_FALSE = 1;
+const HASH_TRUE = 2;
+const HASH_STRING = 4;
+const HASH_ARRAY = 5;
+const HASH_OBJECT = 6;
+const HASH_END = 7;
+
+const FNV1A_OFFSET_BASIS = 2166136261;
+const FNV1A_PRIME = 16777619;
+
+const hashFloat = new Float64Array(1);
+const hashFloatWords = new Uint32Array(hashFloat.buffer);
+
+/**
+ * Streaming 32-bit FNV-1a over the scene's hashed fields, folded one 32-bit word at a
+ * time (numbers as their two float64 words, strings as UTF-16 code units, structure as
+ * tags), so no per-frame JSON string or byte buffer is built.
+ */
+class SceneHasher {
+  private h = FNV1A_OFFSET_BASIS | 0;
+
+  reset(): void {
+    this.h = FNV1A_OFFSET_BASIS | 0;
+  }
+
+  digest(): string {
+    return (this.h >>> 0).toString(16).padStart(8, '0');
+  }
+
+  tag(word: number): void {
+    this.h = Math.imul(this.h ^ word, FNV1A_PRIME);
+  }
+
+  number(n: number): void {
+    if (!Number.isFinite(n)) {
+      this.tag(HASH_NULL);
+      return;
+    }
+    // `n + 0` folds -0 into 0.
+    hashFloat[0] = n + 0;
+    this.h = Math.imul(this.h ^ hashFloatWords[0]!, FNV1A_PRIME);
+    this.h = Math.imul(this.h ^ hashFloatWords[1]!, FNV1A_PRIME);
+  }
+
+  string(s: string): void {
+    let h = Math.imul(this.h ^ HASH_STRING, FNV1A_PRIME);
+    h = Math.imul(h ^ s.length, FNV1A_PRIME);
+    for (let i = 0; i < s.length; i++) {
+      h = Math.imul(h ^ s.charCodeAt(i), FNV1A_PRIME);
+    }
+    this.h = h;
+  }
+
+  /** Generic JSON-like value: object keys in insertion order, undefined/function members skipped. */
+  value(v: unknown): void {
+    switch (typeof v) {
+      case 'number':
+        this.number(v);
+        return;
+      case 'string':
+        this.string(v);
+        return;
+      case 'boolean':
+        this.tag(v ? HASH_TRUE : HASH_FALSE);
+        return;
+      case 'bigint':
+        this.string(v.toString());
+        return;
+      case 'object':
+        break;
+      default:
+        this.tag(HASH_NULL);
+        return;
+    }
+    if (v === null) {
+      this.tag(HASH_NULL);
+      return;
+    }
+    if (Array.isArray(v)) {
+      this.tag(HASH_ARRAY);
+      for (let i = 0; i < v.length; i++) this.value(v[i]);
+      this.tag(HASH_END);
+      return;
+    }
+    this.tag(HASH_OBJECT);
+    const record = v as Record<string, unknown>;
+    for (const key in record) {
+      if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+      const member = record[key];
+      if (member === undefined || typeof member === 'function' || typeof member === 'symbol') {
+        continue;
+      }
+      this.string(key);
+      this.value(member);
+    }
+    this.tag(HASH_END);
+  }
+
+  /** Hashed node fields: type, id, text, focus/caret state, presentation rect + transform, glass, vectors, children. */
+  node(node: LayoutNode | null): void {
+    if (!node) {
+      this.tag(HASH_NULL);
+      return;
+    }
+    this.tag(HASH_OBJECT);
+    this.value(node.type);
+    this.value(node.testID ?? null);
+    this.value(node.text ?? null);
+    if (node.focused) {
+      this.tag(HASH_TRUE);
+      this.value(node.selectionStart ?? 0);
+      this.value(node.selectionEnd ?? 0);
+      this.tag(node.caretVisible ? HASH_TRUE : HASH_FALSE);
+      this.value(node.composingText ?? '');
+    } else {
+      this.tag(HASH_FALSE);
+    }
+    const rect = node.presentationRect;
+    this.number(rect.x);
+    this.number(rect.y);
+    this.number(rect.width);
+    this.number(rect.height);
+    const transform = node.presentationTransform;
+    for (let i = 0; i < ANIMATABLE_PROPS.length; i++) {
+      this.number(transform[ANIMATABLE_PROPS[i]!]);
+    }
+    this.value(node.glassEffect ?? null);
+    this.value(node.vectorDrawList ?? node.props?.vectorDrawList ?? null);
+    this.tag(HASH_ARRAY);
+    const children = node.children;
+    if (children) {
+      for (let i = 0; i < children.length; i++) this.node(children[i]!);
+    }
+    this.tag(HASH_END);
+  }
+}
+
 export class FrameLoop {
-  renderRoot: () => SceneNodeInput;
+  renderRoot: (environment: RenderEnvironment) => SceneNodeInput;
   profile: DeviceProfile;
   deterministic: boolean;
   frameNumber = 0;
@@ -278,6 +431,10 @@ export class FrameLoop {
   gestureRecognizer: GestureRecognizer;
   private activeGesturePath: LayoutNode[] = [];
   private frameTickSubscribers: Set<FrameTickCallback> = new Set();
+  private _visitedTrackKeys: Set<string> = new Set();
+  private _trackPrevScene: LayoutNode | null = null;
+  private _trackPrevIndex: Map<string, LayoutNode> | null = null;
+  private _sceneHasher = new SceneHasher();
 
   get focusedTestId(): string | null {
     return this.focusManager.focusedTestID;
@@ -374,8 +531,12 @@ export class FrameLoop {
     }
 
     // 1. Drain input queue up to displayTimestampMs
-    const pending = this.inputQueue.filter((e) => e.timestampMs <= this.displayTimestampMs);
-    this.inputQueue = this.inputQueue.filter((e) => e.timestampMs > this.displayTimestampMs);
+    const pending: QueuedInputEvent[] = [];
+    const deferred: QueuedInputEvent[] = [];
+    for (const evt of this.inputQueue) {
+      (evt.timestampMs <= this.displayTimestampMs ? pending : deferred).push(evt);
+    }
+    this.inputQueue = deferred;
 
     for (const evt of pending) {
       this._dispatchInput(evt);
@@ -385,14 +546,19 @@ export class FrameLoop {
     this.gestureRecognizer.tick(this.displayTimestampMs);
 
     // 1b. Step active inertial scroll momentum & rubber-band bounce-back
-    const dtSec = safeDtMs > 0 ? safeDtMs / 1000 : 1 / this.profile.fps;
+    const dtSec = safeDtMs / 1000;
     if (safeDtMs > 0 && this.scrollStates.size > 0) {
       this._stepScrollMomentumStates(dtSec);
     }
 
     // 2. Render app tree & compute model layout
     const prevScene = this.scene;
-    const rawTree = this.renderRoot();
+    const rawTree = this.renderRoot({
+      width: this.profile.width,
+      height: this.profile.height,
+      scale: this.profile.scale,
+      safeArea: { ...(this.profile.safeArea ?? resolveDevicePreset(this.profile.id).safeArea) },
+    });
     if (this.scrollStates.size > 0) {
       this._applyActiveScrollOverrides(rawTree);
     }
@@ -404,7 +570,7 @@ export class FrameLoop {
     });
 
     // 3. Step spring + timing animations on presentation layer (compositor-owned)
-    this._applyPresentationSprings(laidOut, dtSec, safeDtMs, 'root');
+    this._stepPresentationAnimations(laidOut, prevScene, dtSec, safeDtMs);
 
     // 3b. Update caret blink and synchronize focus/selection state onto the laid-out scene
     this.focusManager.updateBlink(this.displayTimestampMs);
@@ -627,13 +793,14 @@ export class FrameLoop {
     }
   }
 
-  private _handleRecognizedLongPress(evt: LongPressGestureEvent): void {
+  private _handleRecognizedLongPress(evt: LongPressGestureEvent): boolean {
     for (const node of this.activeGesturePath) {
       if (typeof node.onLongPress === 'function') {
         node.onLongPress(evt);
-        break;
+        return true;
       }
     }
+    return false;
   }
 
   private _handleRecognizedPan(
@@ -671,20 +838,83 @@ export class FrameLoop {
     return null;
   }
 
+  private _stepPresentationAnimations(
+    root: LayoutNode,
+    prevScene: LayoutNode | null,
+    dtSec: number,
+    dtMs: number
+  ): void {
+    this._visitedTrackKeys.clear();
+    this._trackPrevScene = prevScene;
+    this._trackPrevIndex = null;
+    this._applyPresentationSprings(root, dtSec, dtMs, 'root');
+    this._trackPrevScene = null;
+    this._trackPrevIndex = null;
+
+    // Drop tracks of nodes that unmounted or stopped animating this frame.
+    for (const tracks of [this.springs, this.timings] as Map<string, unknown>[]) {
+      if (tracks.size === 0) continue;
+      for (const key of tracks.keys()) {
+        if (!this._visitedTrackKeys.has(key)) tracks.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Presentation value a newly animated node starts from: what the previous frame
+   * showed for the same node key (so adding `spring` together with a new target
+   * still animates), or the target itself on first mount.
+   */
+  private _previousPresentationValue(
+    keyBase: string,
+    prop: keyof PresentationTransform,
+    fallback: number
+  ): number {
+    if (!this._trackPrevScene) return fallback;
+    if (!this._trackPrevIndex) {
+      const index = new Map<string, LayoutNode>();
+      const visit = (node: LayoutNode, path: string): void => {
+        index.set(String(node.testID ?? path), node);
+        const children = node.children;
+        if (!children) return;
+        for (let i = 0; i < children.length; i++) visit(children[i]!, `${path}.${i}`);
+      };
+      visit(this._trackPrevScene, 'root');
+      this._trackPrevIndex = index;
+    }
+    const prev = this._trackPrevIndex.get(keyBase)?.presentationTransform?.[prop];
+    return typeof prev === 'number' && Number.isFinite(prev) ? prev : fallback;
+  }
+
   private _applyPresentationSprings(
     node: LayoutNode,
     dtSec: number,
     dtMs: number,
     path: string
   ): void {
-    const keyBase = node.testID ?? path;
+    if (node.spring || node.timing) {
+      this._stepNodeTracks(node, String(node.testID ?? path), dtSec, dtMs);
+    }
 
+    const children = node.children;
+    if (!children) return;
+    for (let i = 0; i < children.length; i++) {
+      this._applyPresentationSprings(children[i]!, dtSec, dtMs, `${path}.${i}`);
+    }
+  }
+
+  private _stepNodeTracks(node: LayoutNode, keyBase: string, dtSec: number, dtMs: number): void {
     for (const prop of ANIMATABLE_PROPS) {
       const target = node.presentationTransform[prop];
       const trackKey = `${keyBase}:${prop}`;
+      this._visitedTrackKeys.add(trackKey);
 
       if (node.spring) {
-        const prev = this.springs.get(trackKey) ?? { value: target, velocity: 0, settled: true };
+        const prev = this.springs.get(trackKey) ?? {
+          value: this._previousPresentationValue(keyBase, prop, target),
+          velocity: 0,
+          settled: true,
+        };
         const next = nativeStepSpring(
           prev,
           target,
@@ -760,48 +990,19 @@ export class FrameLoop {
         const rounded = Math.round(track.currentValue * 1000) / 1000;
         node.presentationTransform[prop] =
           prop === 'opacity' ? Math.min(1, Math.max(0, rounded)) : rounded;
-        continue;
       }
-
-      this.springs.set(trackKey, { value: target, velocity: 0, settled: true });
-      this.timings.delete(trackKey);
     }
-
-    (node.children ?? []).forEach((child, idx) => {
-      this._applyPresentationSprings(child, dtSec, dtMs, `${path}.${idx}`);
-    });
   }
 
   /**
-   * Produces a fast deterministic FNV-1a hash of the current presentation scene
-   * via the C++20 native engine so CI can verify frame-for-frame reproducibility.
+   * Produces a fast deterministic FNV-1a hash of the current presentation scene so CI
+   * can verify frame-for-frame reproducibility. Fields are streamed into the hash
+   * directly (no per-frame JSON serialization of the tree).
    */
   computeSceneHash(): string {
-    const snapshot = JSON.stringify(this._serializeForHash(this.scene));
-    return nativeHash(snapshot);
-  }
-
-  private _serializeForHash(node: LayoutNode | null): unknown {
-    if (!node) return null;
-    const vectorDrawList = node.vectorDrawList ?? node.props?.vectorDrawList;
-    return {
-      t: node.type,
-      id: node.testID ?? null,
-      txt: node.text ?? null,
-      ...(node.focused
-        ? {
-            f: true,
-            ss: node.selectionStart ?? 0,
-            se: node.selectionEnd ?? 0,
-            cv: Boolean(node.caretVisible),
-            ct: node.composingText ?? '',
-          }
-        : {}),
-      r: node.presentationRect,
-      tr: node.presentationTransform,
-      g: node.glassEffect ?? null,
-      ...(vectorDrawList ? { v: vectorDrawList } : {}),
-      c: (node.children ?? []).map((ch) => this._serializeForHash(ch)),
-    };
+    const hasher = this._sceneHasher;
+    hasher.reset();
+    hasher.node(this.scene);
+    return hasher.digest();
   }
 }

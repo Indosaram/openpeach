@@ -70,18 +70,18 @@ describe('OpenPeach wasm32-unknown-unknown Engine Binary', () => {
     expect(typeof wasm.op_wasm_rgba_diff).toBe('function');
   });
 
-  test('op_wasm_spring_step & op_wasm_spring_velocity match exact semi-implicit Euler physics', async () => {
+  test('op_wasm_spring_step & op_wasm_spring_velocity match the TS fallbackStepSpring integrator', async () => {
     const wasm = await loadWasm();
-    const { stiffness, damping, mass } = DEFAULT_SPRING;
+    const { stiffness, damping, mass, precision } = DEFAULT_SPRING;
     const dt = 1 / 60;
 
-    // Single-step exact verification
-    const expectedAccel = (-stiffness * (0 - 100) - damping * 0) / mass;
-    const expectedVel = 0 + expectedAccel * dt;
-    const expectedVal = 0 + expectedVel * dt;
-
-    expect(wasm.op_wasm_spring_step(0, 0, 100, dt, stiffness, damping, mass)).toBeCloseTo(expectedVal, 12);
-    expect(wasm.op_wasm_spring_velocity(0, 0, 100, dt, stiffness, damping, mass)).toBeCloseTo(expectedVel, 12);
+    // Single step from rest equals the TS integrator (no settle snap applies this far from target)
+    const tsFirst = fallbackStepSpring({ value: 0, velocity: 0 }, 100, dt, DEFAULT_SPRING);
+    expect(tsFirst.settled).toBe(false);
+    expect(wasm.op_wasm_spring_step(0, 0, 100, dt, stiffness, damping, mass)).toBe(tsFirst.value);
+    expect(wasm.op_wasm_spring_velocity(0, 0, 100, dt, stiffness, damping, mass)).toBe(
+      tsFirst.velocity
+    );
 
     // 120-frame trajectory matches TS fallbackStepSpring identically
     let wasmVal = 0;
@@ -91,24 +91,51 @@ describe('OpenPeach wasm32-unknown-unknown Engine Binary', () => {
     for (let i = 0; i < 120; i++) {
       const nextVal = wasm.op_wasm_spring_step(wasmVal, wasmVel, 100, dt, stiffness, damping, mass);
       const nextVel = wasm.op_wasm_spring_velocity(wasmVal, wasmVel, 100, dt, stiffness, damping, mass);
-      const settled =
-        Math.abs(nextVal - 100) <= DEFAULT_SPRING.precision &&
-        Math.abs(nextVel) <= DEFAULT_SPRING.precision;
+      const settled = Math.abs(nextVal - 100) <= precision && Math.abs(nextVel) <= precision;
       wasmVal = settled ? 100 : nextVal;
       wasmVel = settled ? 0 : nextVel;
 
       tsState = fallbackStepSpring(tsState, 100, dt, DEFAULT_SPRING);
-      expect(wasmVal).toBeCloseTo(tsState.value, 9);
-      expect(wasmVel).toBeCloseTo(tsState.velocity, 9);
+      expect(wasmVal).toBe(tsState.value);
+      expect(wasmVel).toBe(tsState.velocity);
     }
 
     expect(wasmVal).toBe(100);
     expect(wasmVel).toBe(0);
 
-    // dt clamping & safe mass fallback
-    const clampedHighDt = wasm.op_wasm_spring_step(0, 0, 100, 10.0, stiffness, damping, 0);
-    const exactMaxDt = wasm.op_wasm_spring_step(0, 0, 100, 0.05, stiffness, damping, 1.0);
-    expect(clampedHighDt).toBeCloseTo(exactMaxDt, 12);
+    // Long frames are capped (not clamped to one step) and invalid mass falls back like TS
+    const tsCapped = fallbackStepSpring({ value: 0, velocity: 0 }, 100, 10.0, {
+      ...DEFAULT_SPRING,
+      mass: 0,
+    });
+    expect(wasm.op_wasm_spring_step(0, 0, 100, 10.0, stiffness, damping, 0)).toBe(tsCapped.value);
+    expect(wasm.op_wasm_spring_velocity(0, 0, 100, 10.0, stiffness, damping, 0)).toBe(
+      tsCapped.velocity
+    );
+  });
+
+  test('op_wasm spring is bit-identical to fallbackStepSpring across frame lengths', async () => {
+    const wasm = await loadWasm();
+    const { stiffness, damping, mass, precision } = DEFAULT_SPRING;
+
+    for (const dt of [0, 1 / 240, 1 / 120, 1 / 60, 0.016667, 1 / 30, 0.1, 1, Number.NaN]) {
+      let wasmVal = -20;
+      let wasmVel = 35;
+      let tsState = { value: wasmVal, velocity: wasmVel, settled: false };
+      for (let i = 0; i < 30; i++) {
+        const nextVal = wasm.op_wasm_spring_step(wasmVal, wasmVel, 100, dt, stiffness, damping, mass);
+        const nextVel = wasm.op_wasm_spring_velocity(wasmVal, wasmVel, 100, dt, stiffness, damping, mass);
+        // Mirror the TS settle snap; dt <= 0 / NaN leaves the state untouched in both.
+        const settled =
+          dt > 0 && Math.abs(nextVal - 100) <= precision && Math.abs(nextVel) <= precision;
+        wasmVal = settled ? 100 : nextVal;
+        wasmVel = settled ? 0 : nextVel;
+
+        tsState = fallbackStepSpring(tsState, 100, dt, DEFAULT_SPRING);
+        expect(wasmVal).toBe(tsState.value);
+        expect(wasmVel).toBe(tsState.velocity);
+      }
+    }
   });
 
   test('op_wasm_fnv1a matches standard 32-bit FNV-1a vectors and reuses freed allocations', async () => {

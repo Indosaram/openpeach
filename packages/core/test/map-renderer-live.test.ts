@@ -30,7 +30,7 @@ const SEOUL_REGION = {
  * Generates a realistic 256x256 OSM/Carto-style map tile PNG via CanvasKit
  * so the local mock tile server serves genuine, visually rich map tiles.
  */
-async function makeMockOsmTilePng(z: number, x: number, y: number): Promise<Uint8Array> {
+async function makeMockOsmTilePng(z: number, x: number, y: number): Promise<Uint8Array<ArrayBuffer>> {
   const ck = await getCanvasKit();
   const surface = ck.MakeSurface(256, 256);
   if (!surface) throw new Error('Failed to create mock tile surface');
@@ -213,7 +213,7 @@ describe('Todo 15 — Live OSM/Carto MapView Tiles, Disk/IndexedDB Cache, Attrib
   let mockBaseUrl = '';
   let receivedRequests: Array<{ pathname: string; userAgent: string | null }> = [];
   let serverMode: 'ok' | 'error-503' | 'timeout' = 'ok';
-  const mockTileCache = new Map<string, Uint8Array>();
+  const mockTileCache = new Map<string, Uint8Array<ArrayBuffer>>();
 
   beforeAll(() => {
     fs.rmSync(TEST_CACHE_DIR, { recursive: true, force: true });

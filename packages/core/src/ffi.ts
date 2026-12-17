@@ -239,8 +239,17 @@ export function nativeEngineVersion(): string {
   return 'openpeach-engine/fallback-ts';
 }
 
+/** Longest fixed integration substep (seconds); mirrors kSpringMaxSubstepSec in openpeach_engine.cpp. */
+const SPRING_MAX_SUBSTEP_SEC = 1 / 120;
+/** Longest elapsed time integrated per call (seconds); mirrors kSpringMaxFrameDtSec. */
+const SPRING_MAX_FRAME_DT_SEC = 0.25;
+
 /**
  * Pure TypeScript fallback for damped harmonic oscillator spring step.
+ *
+ * `dtSec` is split into equal semi-implicit Euler substeps of at most 1/120s, so
+ * 30/60/120Hz frame loops trace the same trajectory. Elapsed time is capped at
+ * 0.25s per call; `dtSec <= 0` (or NaN) leaves the state unchanged.
  */
 export function fallbackStepSpring(
   state: SpringState,
@@ -255,14 +264,31 @@ export function fallbackStepSpring(
   const rawPrecision = config.precision ?? DEFAULT_SPRING.precision;
   const precision = Number.isFinite(rawPrecision) && rawPrecision >= 0 ? rawPrecision : 0.01;
 
-  const clampedDt = Math.min(Math.max(dtSec, 0.001), 0.05);
-  const displacement = state.value - target;
-  const springForce = -stiffness * displacement;
-  const dampingForce = -damping * state.velocity;
-  const acceleration = (springForce + dampingForce) / mass;
+  if (!(dtSec > 0)) {
+    return {
+      value: state.value,
+      velocity: state.velocity,
+      settled:
+        Math.abs(state.value - target) <= precision && Math.abs(state.velocity) <= precision,
+    };
+  }
 
-  const nextVelocity = state.velocity + acceleration * clampedDt;
-  const nextValue = state.value + nextVelocity * clampedDt;
+  const totalDt = Math.min(dtSec, SPRING_MAX_FRAME_DT_SEC);
+  // The 1e-3 slack absorbs timestamp rounding jitter (16.667ms vs 1/60s) so a frame
+  // never gains an extra substep from it, keeping replayed frames on the live trajectory.
+  const substeps = Math.max(1, Math.ceil(totalDt / SPRING_MAX_SUBSTEP_SEC - 1e-3));
+  const h = totalDt / substeps;
+
+  let nextValue = state.value;
+  let nextVelocity = state.velocity;
+  for (let i = 0; i < substeps; i++) {
+    const displacement = nextValue - target;
+    const springForce = -stiffness * displacement;
+    const dampingForce = -damping * nextVelocity;
+    const acceleration = (springForce + dampingForce) / mass;
+    nextVelocity = nextVelocity + acceleration * h;
+    nextValue = nextValue + nextVelocity * h;
+  }
 
   const settled =
     Math.abs(nextValue - target) <= precision &&
@@ -520,6 +546,19 @@ export interface CoreTextRasterizedBitmap {
   rgba: Uint8Array;
 }
 
+/**
+ * Vertical metrics (`hhea`, font units) of the iOS system font, read from the iOS 27.2 simulator
+ * runtime's `System/Library/Fonts/Core/SFUI.ttf` (`SFUIRounded.ttf` and `SFUIMono.ttf` carry the
+ * same values). They define `UIFont.ascender` / `descender` / `lineHeight` on iOS. The host's
+ * macOS `SFNS.ttf` uses different metrics (1980 / -432), so the rasterizer cannot read them from
+ * `NSFont`.
+ */
+export const IOS_SYSTEM_FONT_VERTICAL_METRICS = Object.freeze({
+  unitsPerEm: 2048,
+  ascender: 1950,
+  descender: 494,
+});
+
 const CORETEXT_OBJC_SOURCE = `
 #import <CoreText/CoreText.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -528,6 +567,10 @@ const CORETEXT_OBJC_SOURCE = `
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+
+static const double OP_IOS_SF_UNITS_PER_EM = ${IOS_SYSTEM_FONT_VERTICAL_METRICS.unitsPerEm};
+static const double OP_IOS_SF_ASCENDER = ${IOS_SYSTEM_FONT_VERTICAL_METRICS.ascender};
+static const double OP_IOS_SF_DESCENDER = ${IOS_SYSTEM_FONT_VERTICAL_METRICS.descender};
 
 static NSFontWeight opMapFontWeight(int w) {
     if (w <= 150) return NSFontWeightUltraLight;
@@ -628,8 +671,10 @@ int op_rasterize_coretext(
             }
         }
         CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
-        // When maxLines == 1, avoid spurious wrapping from tiny Skia-vs-CoreText width differences
-        double frameW = (maxLines == 1) ? (widthPt + 32.0) : (widthPt + 0.5);
+        // When maxLines == 1, avoid spurious wrapping from tiny Skia-vs-CoreText width differences.
+        // Otherwise wrap at exactly the laid-out width, as TextKit does (lineFragmentPadding 0);
+        // intrinsic widths already carry the measurer's ceil(width + 0.5) slack.
+        double frameW = (maxLines == 1) ? (widthPt + 32.0) : widthPt;
         CGPathRef path = CGPathCreateWithRect(CGRectMake(0, 0, (CGFloat)frameW, (CGFloat)(heightPt + 2000.0)), NULL);
         CTFrameRef frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), path, NULL);
 
@@ -652,15 +697,27 @@ int op_rasterize_coretext(
             double fontAscent = (double)font.ascender;
             double fontDescent = (double)(-font.descender);
             double natLineH = round(fontAscent + fontDescent);
-            double step = (lineHeight > fontSize * 1.19) ? lineHeight : natLineH;
-            double topPad = (lineHeight > fontSize * 1.19) ? fmax(0.0, (lineHeight - (fontAscent + fontDescent)) / 2.0) : 0.0;
+            // RN iOS sets minimumLineHeight = maximumLineHeight = lineHeight, measured against
+            // UIFont metrics. At or above UIFont.lineHeight the glyphs are centred
+            // (RCTApplyBaselineOffset); below it TextKit clamps the line to lineHeight and the
+            // ascent is cut, so the baseline sits at lineHeight - descent.
+            double iosAscent = fontSize * OP_IOS_SF_ASCENDER / OP_IOS_SF_UNITS_PER_EM;
+            double iosDescent = fontSize * OP_IOS_SF_DESCENDER / OP_IOS_SF_UNITS_PER_EM;
+            double iosLineH = iosAscent + iosDescent;
+            double step = (lineHeight > 0.0) ? lineHeight : natLineH;
+            double lineHeightBaseline = (lineHeight >= iosLineH)
+                ? (lineHeight + iosAscent - iosDescent) / 2.0
+                : lineHeight - iosDescent;
 
             for (CFIndex i = 0; i < drawCount; i++) {
                 CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
                 CGFloat lAsc = 0, lDesc = 0, lLead = 0;
                 double lineW = CTLineGetTypographicBounds(line, &lAsc, &lDesc, &lLead);
                 double useAsc = lAsc > fontAscent ? (double)lAsc : fontAscent;
-                double baselineFromTop = topPad + (fontSize >= 17.0 && fontSize <= 33.0 ? (useAsc - 1.0 / scale) : useAsc) + (double)i * step;
+                double firstBaseline = (lineHeight > 0.0)
+                    ? lineHeightBaseline
+                    : (fontSize >= 17.0 && fontSize <= 33.0 ? (useAsc - 1.0 / scale) : useAsc);
+                double baselineFromTop = firstBaseline + (double)i * step;
                 double cgY = topY - baselineFromTop;
                 double cgX = 0.0;
                 if (textAlign == 1) cgX = fmax(0.0, (widthPt - lineW) / 2.0);

@@ -348,28 +348,44 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(iphone.physicalWidth).toBe(1206);
     expect(iphone.physicalHeight).toBe(2622);
     expect(iphone.cutout.kind).toBe('dynamic-island');
-    expect(iphone.safeArea).toEqual({ top: 59, bottom: 34, left: 0, right: 0 });
+    expect(iphone.cornerRadius).toBe(62);
+    expect(iphone.statusBarHeight).toBe(54);
+    expect(iphone.safeArea).toEqual({ top: 62, bottom: 34, left: 0, right: 0 });
+    expect(iphone.safeAreaLandscape).toEqual({ top: 0, bottom: 20, left: 62, right: 62 });
 
     const ipad = resolveDevicePreset('ipad-pro-11');
     expect(ipad.width).toBe(834);
-    expect(ipad.height).toBe(1194);
+    expect(ipad.height).toBe(1210);
     expect(ipad.scale).toBe(2);
     expect(ipad.physicalWidth).toBe(1668);
-    expect(ipad.physicalHeight).toBe(2388);
+    expect(ipad.physicalHeight).toBe(2420);
+    expect(ipad.cornerRadius).toBe(30);
+    expect(ipad.statusBarHeight).toBe(32);
     expect(ipad.cutout.kind).toBe('none');
     expect(ipad.splitView.supported).toBe(true);
     expect(ipad.splitView.sidebarWidth + ipad.splitView.detailWidth).toBe(834);
-    expect(ipad.safeArea).toEqual({ top: 24, bottom: 20, left: 0, right: 0 });
+    expect(ipad.safeArea).toEqual({ top: 32, bottom: 20, left: 0, right: 0 });
+    expect(ipad.safeAreaLandscape).toEqual({ top: 32, bottom: 20, left: 0, right: 0 });
 
     const pixel = resolveDevicePreset('pixel-9');
-    expect(pixel.width).toBe(412);
-    expect(pixel.height).toBe(915);
+    expect(pixel.width).toBe(1080 / 2.625);
+    expect(pixel.height).toBe(2424 / 2.625);
     expect(pixel.scale).toBe(2.625);
-    expect(pixel.physicalWidth).toBe(1082);
-    expect(pixel.physicalHeight).toBe(2402);
+    expect(pixel.physicalWidth).toBe(1080);
+    expect(pixel.physicalHeight).toBe(2424);
+    expect(pixel.cornerRadius).toBe(132 / 2.625);
+    expect(pixel.cutout).toEqual({
+      kind: 'punch-hole',
+      width: 84 / 2.625,
+      height: 84 / 2.625,
+      top: 44.5 / 2.625,
+      borderRadius: 42 / 2.625,
+    });
     expect(pixel.cutout.kind).toBe('punch-hole');
     expect(pixel.homeIndicator.kind).toBe('android-gesture-bar');
-    expect(pixel.safeArea).toEqual({ top: 44, bottom: 24, left: 0, right: 0 });
+    expect(pixel.statusBarHeight).toBe(173 / 2.625);
+    expect(pixel.safeArea).toEqual({ top: 173 / 2.625, bottom: 24, left: 0, right: 0 });
+    expect(pixel.safeAreaLandscape).toEqual({ top: 24, bottom: 24, left: 173 / 2.625, right: 0 });
 
     // Default resolveDevicePreset() returns iphone-17-pro
     expect(resolveDevicePreset().id).toBe('iphone-17-pro');
@@ -415,8 +431,9 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
       expect(loop.profile.height).toBe(activePreset.height);
       expect(loop.profile.scale).toBe(activePreset.scale);
       expect(loop.profile.safeArea).toEqual(activePreset.safeArea);
-      expect(snap.scene.modelRect.width).toBe(activePreset.width);
-      expect(snap.scene.modelRect.height).toBe(activePreset.height);
+      // Scene rects are rounded to 0.01pt; Pixel 9 dp sizes (1080 / 2.625) are fractional.
+      expect(snap.scene.modelRect.width).toBeCloseTo(activePreset.width, 2);
+      expect(snap.scene.modelRect.height).toBeCloseTo(activePreset.height, 2);
 
       const rendered = await renderSceneWithSkia(snap.scene, {
         device: presetId,
@@ -458,19 +475,19 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(initial.scene.modelRect.width).toBe(402);
     expect(initial.scene.modelRect.height).toBe(874);
     expect(rt.getState().device).toBe('iphone-17-pro');
-    expect(rt.getState().safeArea).toEqual({ top: 59, bottom: 34, left: 0, right: 0 });
+    expect(rt.getState().safeArea).toEqual({ top: 62, bottom: 34, left: 0, right: 0 });
 
     const ipadRes = rt.setDevice('ipad-pro-11');
     expect(ipadRes.scene.modelRect.width).toBe(834);
-    expect(ipadRes.scene.modelRect.height).toBe(1194);
+    expect(ipadRes.scene.modelRect.height).toBe(1210);
     expect(rt.getState().device).toBe('ipad-pro-11');
-    expect(rt.getState().safeArea).toEqual({ top: 24, bottom: 20, left: 0, right: 0 });
+    expect(rt.getState().safeArea).toEqual({ top: 32, bottom: 20, left: 0, right: 0 });
 
     const pixelRes = rt.setDevice('pixel-9');
-    expect(pixelRes.scene.modelRect.width).toBe(412);
-    expect(pixelRes.scene.modelRect.height).toBe(915);
+    expect(pixelRes.scene.modelRect.width).toBeCloseTo(1080 / 2.625, 2);
+    expect(pixelRes.scene.modelRect.height).toBeCloseTo(2424 / 2.625, 2);
     expect(rt.getState().device).toBe('pixel-9');
-    expect(rt.getState().safeArea).toEqual({ top: 44, bottom: 24, left: 0, right: 0 });
+    expect(rt.getState().safeArea).toEqual({ top: 173 / 2.625, bottom: 24, left: 0, right: 0 });
   });
 
   test('CLI --device flag accepts valid presets and exits non-zero listing valid presets for unknown device', () => {
@@ -497,5 +514,26 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(okProc.exitCode).toBe(0);
     expect(okStdout).toContain('PASS OpenPeach QA Flow');
     expect(okStdout).toContain('device=pixel-9');
+  });
+});
+
+describe('Swift default device metrics', () => {
+  test('OpenPeachDefaultDevice in SwiftUI.swift matches the default device preset', () => {
+    const swift = fs.readFileSync(
+      path.join(REPO_ROOT, 'swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift'),
+      'utf8'
+    );
+    const preset = resolveDevicePreset();
+    const size = swift.match(/static let size = CGSize\(width: ([\d.]+), height: ([\d.]+)\)/);
+    const insets = swift.match(
+      /static let safeAreaInsets = EdgeInsets\(top: ([\d.]+), leading: ([\d.]+), bottom: ([\d.]+), trailing: ([\d.]+)\)/
+    );
+    expect(size?.slice(1).map(Number)).toEqual([preset.width, preset.height]);
+    expect(insets?.slice(1).map(Number)).toEqual([
+      preset.safeArea.top,
+      preset.safeArea.left,
+      preset.safeArea.bottom,
+      preset.safeArea.right,
+    ]);
   });
 });

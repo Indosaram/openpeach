@@ -50,6 +50,10 @@ export {
   resolveGridTrackSizes,
   computeLayout,
   getVisualRect,
+  getVisualRectWithAncestors,
+  getVisualRectInScene,
+  composeNodeTransform,
+  mapPointIntoChildren,
   computeDamageRects,
   hitTest,
   findByTestId,
@@ -103,6 +107,8 @@ export type {
   DamageReason,
   DamageRect,
   AccessibilityNode,
+  AffineMatrix2D,
+  PresentedNodeLike,
 } from './scene.ts';
 
 export {
@@ -129,6 +135,7 @@ export type {
   SkiaRenderOptions,
   SkiaRenderResult,
 } from './skia-renderer.ts';
+export { createSkiaTextMeasurer } from './skia-text-measurer.ts';
 
 export {
   FocusManager,
@@ -237,8 +244,9 @@ export type {
   SwiftUILowerOptions,
 } from './swiftui-engine.ts';
 
-export { FrameLoop, DEVICE_PROFILES } from './frameloop.ts';
+export { FrameLoop, DEVICE_PROFILES, renderEnvironmentForDevice } from './frameloop.ts';
 export type {
+  RenderEnvironment,
   DeviceProfile,
   InputEvent,
   FrameLoopOptions,
@@ -346,13 +354,16 @@ export {
   computeProjectSwiftWasmContentHash,
   computeSwiftWasmContentHash,
   acquireBuildLock,
+  acquireBuildLockAsync,
   withBuildLock,
+  withBuildLockAsync,
   discoverAvailableSdkTargets,
   detectAppSwiftLanguageMode,
   resolveExternalSwiftDependencies,
   generatePackageSwift,
   prepareEphemeralSwiftWasmPackage,
   buildSwiftWasmProject,
+  buildSwiftWasmProjectAsync,
   SwiftWasmBuildError,
 } from './swiftwasm-builder.ts';
 export type {

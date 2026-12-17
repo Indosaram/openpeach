@@ -11,6 +11,10 @@ import {
   type DevicePreset,
   type DevicePresetId,
 } from './device-presets.ts';
+
+const IPHONE_PRESET = resolveDevicePreset('iphone-17-pro');
+const IPAD_PRESET = resolveDevicePreset('ipad-pro-11');
+const PIXEL_PRESET = resolveDevicePreset('pixel-9');
 import {
   getStatusBarStyleForColorScheme,
   getThemeTokens,
@@ -91,11 +95,11 @@ export interface IOSStatusBarOptions {
 }
 
 /**
- * Builds an iOS 27.2 iPhone 17 Pro status bar (`width x 54pt`) for either
+ * Builds an iOS 27.2 iPhone 17 Pro status bar (`width x statusBarHeight`) for either
  * dark-content (light background) or light-content (dark background) screens.
  */
 export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeInput {
-  const width = options.width ?? 402;
+  const width = options.width ?? IPHONE_PRESET.width;
   const style = options.style ?? getStatusBarStyleForColorScheme(options.colorScheme);
   const time = options.time ?? '9:41';
 
@@ -223,7 +227,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
       style: {
         ...(useAbsolute ? { position: 'absolute', left: 0, top: 0 } : {}),
         width,
-        height: 54,
+        height: IPHONE_PRESET.statusBarHeight,
         backgroundColor: 'transparent',
       },
       children,
@@ -237,7 +241,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
     style: {
       flexDirection: 'row',
       width,
-      height: 54,
+      height: IPHONE_PRESET.statusBarHeight,
       paddingLeft: 55.67,
       paddingRight: 35,
       paddingTop: 15,
@@ -372,7 +376,7 @@ export const IOS_TAB_BAR_HEIGHT = 83;
  * Builds an iOS 27.2 bottom tab bar (`width x 83pt` including home indicator safe area).
  */
 export function buildIOSTabBar(options: IOSTabBarOptions): SceneNodeInput {
-  const width = options.width ?? 402;
+  const width = options.width ?? IPHONE_PRESET.width;
   const tokens = getThemeTokens(options.colorScheme);
   const tintColor = options.tintColor ?? tokens.systemBlue;
   const inactiveColor = options.inactiveColor ?? tokens.systemGray;
@@ -514,8 +518,8 @@ export function buildIOSBackdrop(options: IOSBackdropOptions = {}): SceneNodeInp
       position: 'absolute',
       left: 0,
       top: 0,
-      width: options.width ?? 402,
-      height: options.height ?? 874,
+      width: options.width ?? IPHONE_PRESET.width,
+      height: options.height ?? IPHONE_PRESET.height,
       backgroundColor: options.color ?? 'rgba(0, 0, 0, 0.42)',
       zIndex: options.zIndex ?? 1000,
     },
@@ -539,8 +543,8 @@ export interface IOSSheetCardOptions {
  * Builds an iOS continuous-squircle sheet presentation card with grabber handle and backdrop scrim.
  */
 export function buildIOSSheetCard(options: IOSSheetCardOptions): SceneNodeInput {
-  const width = options.width ?? 402;
-  const height = options.height ?? 874;
+  const width = options.width ?? IPHONE_PRESET.width;
+  const height = options.height ?? IPHONE_PRESET.height;
   const sheetHeight = options.sheetHeight ?? Math.round(height * 0.56);
   const zIndex = options.zIndex ?? 1050;
   const tokens = getThemeTokens(options.colorScheme);
@@ -737,8 +741,8 @@ export interface IOSAlertDialogOptions {
  * and strict hit-test trapping. Defaults to a single "OK" button if 0 buttons are passed.
  */
 export function buildIOSAlertDialog(options: IOSAlertDialogOptions): SceneNodeInput {
-  const viewportWidth = options.width ?? 402;
-  const viewportHeight = options.height ?? 874;
+  const viewportWidth = options.width ?? IPHONE_PRESET.width;
+  const viewportHeight = options.height ?? IPHONE_PRESET.height;
   const zIndex = options.zIndex ?? 1100;
   const cardWidth = 270;
   const tokens = getThemeTokens(options.colorScheme);
@@ -968,9 +972,9 @@ export function buildDynamicIsland(options: {
   width?: number;
   zIndex?: number;
 } = {}): SceneNodeInput {
-  const viewportWidth = options.width ?? 402;
-  const pillW = 122;
-  const pillH = 35;
+  const viewportWidth = options.width ?? IPHONE_PRESET.width;
+  const pillW = IPHONE_PRESET.cutout.width;
+  const pillH = IPHONE_PRESET.cutout.height;
   const left = Math.round(((viewportWidth - pillW) / 2) * 100) / 100;
   const zIndex = options.zIndex ?? 950;
 
@@ -980,7 +984,7 @@ export function buildDynamicIsland(options: {
     style: {
       position: 'absolute',
       left,
-      top: 11,
+      top: IPHONE_PRESET.cutout.top,
       width: pillW,
       height: pillH,
       borderRadius: 17.5,
@@ -1020,10 +1024,10 @@ export function buildDynamicIsland(options: {
 }
 
 /**
- * Builds an iPadOS 27.2 status bar (`width x 24pt`) for iPad Pro 11" (834x1194 @2x).
+ * Builds an iPadOS 27.2 status bar (`width x statusBarHeight`) for the iPad Pro 11" preset.
  */
 export function buildIPadOSStatusBar(options: DeviceChromeOptions = {}): SceneNodeInput {
-  const width = options.width ?? 834;
+  const width = options.width ?? IPAD_PRESET.width;
   const style = options.style ?? 'dark';
   const time = options.time ?? '9:41';
   const dateText = options.dateText ?? 'Tue Dec 16';
@@ -1038,7 +1042,7 @@ export function buildIPadOSStatusBar(options: DeviceChromeOptions = {}): SceneNo
       left: 0,
       top: 0,
       width,
-      height: 24,
+      height: IPAD_PRESET.statusBarHeight,
       backgroundColor: 'transparent',
       zIndex,
     },
@@ -1153,18 +1157,18 @@ export function buildIPadOSStatusBar(options: DeviceChromeOptions = {}): SceneNo
 }
 
 /**
- * Builds an Android 15 Material status bar (`width x 44pt`) with centered punch-hole camera cutout
- * for Android Pixel 9 (412x915 @2.625x).
+ * Builds an Android 15 Material status bar (`width x statusBarHeight`) with the centered punch-hole
+ * camera cutout of the Pixel 9 preset.
  */
 export function buildPixelStatusBar(options: DeviceChromeOptions = {}): SceneNodeInput {
-  const width = options.width ?? 412;
+  const width = options.width ?? PIXEL_PRESET.width;
   const style = options.style ?? 'dark';
   const time = options.time ?? '9:41';
   const includeCutout = options.includeCutout ?? true;
   const fg = style === 'light' ? '#F4F4F6' : '#1C1B1F';
   const mutedFg = style === 'light' ? 'rgba(244, 244, 246, 0.72)' : 'rgba(28, 27, 31, 0.65)';
   const zIndex = options.zIndex ?? 940;
-  const holeSize = 20;
+  const holeSize = PIXEL_PRESET.cutout.width;
   const holeLeft = Math.round(((width - holeSize) / 2) * 100) / 100;
 
   const children: SceneNodeInput[] = [
@@ -1259,10 +1263,10 @@ export function buildPixelStatusBar(options: DeviceChromeOptions = {}): SceneNod
       style: {
         position: 'absolute',
         left: holeLeft,
-        top: 12,
+        top: PIXEL_PRESET.cutout.top,
         width: holeSize,
         height: holeSize,
-        borderRadius: holeSize / 2,
+        borderRadius: PIXEL_PRESET.cutout.borderRadius,
         backgroundColor: '#0A0A0D',
         zIndex: zIndex + 5,
       },
@@ -1272,8 +1276,8 @@ export function buildPixelStatusBar(options: DeviceChromeOptions = {}): SceneNod
           testID: 'device-punch-hole-lens',
           style: {
             position: 'absolute',
-            left: 6,
-            top: 6,
+            left: (holeSize - 8) / 2,
+            top: (holeSize - 8) / 2,
             width: 8,
             height: 8,
             borderRadius: 4,
@@ -1306,7 +1310,7 @@ export function buildPixelStatusBar(options: DeviceChromeOptions = {}): SceneNod
       left: 0,
       top: 0,
       width,
-      height: 44,
+      height: PIXEL_PRESET.statusBarHeight,
       backgroundColor: 'transparent',
       zIndex,
     },

@@ -2,8 +2,9 @@
  * OpenPeach Browser IndexedDB Tile Cache Helper (`MapTileCache`)
  *
  * Caches PNG map tiles fetched through `/api/map-tiles/:z/:x/:y.png` (CORS-free)
- * in both an in-memory Map and browser IndexedDB so repeat pan/zoom frames load
- * instantaneously with 0 network fetches.
+ * in both a bounded in-memory LRU and browser IndexedDB so repeat pan/zoom frames
+ * load instantaneously with 0 network fetches. Concurrent requests for the same
+ * tile share one in-flight fetch.
  */
 
 export interface MapTileCacheOptions {
@@ -19,6 +20,10 @@ export interface MapTileCacheOptions {
   indexedDB?: IDBFactory | null;
   /** Optional fetch implementation override (defaults to `globalThis.fetch`). */
   fetchImpl?: typeof fetch;
+  /** Maximum tiles kept in the in-memory LRU (defaults to 512). */
+  maxMemoryEntries?: number;
+  /** Maximum total tile bytes kept in the in-memory LRU (defaults to 32 MiB). */
+  maxMemoryBytes?: number;
 }
 
 export interface MapTileFetchResult {
@@ -36,6 +41,8 @@ const DEFAULT_DB_NAME = 'openpeach-map-tiles';
 const DEFAULT_STORE_NAME = 'tiles';
 const DEFAULT_PROXY_BASE_URL = '/api/map-tiles';
 const DEFAULT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_MEMORY_ENTRIES = 512;
+const DEFAULT_MAX_MEMORY_BYTES = 32 * 1024 * 1024;
 
 export class MapTileCache {
   private readonly dbName: string;
@@ -44,7 +51,12 @@ export class MapTileCache {
   private readonly maxAgeMs: number;
   private readonly idbFactory: IDBFactory | null;
   private readonly fetchImpl: typeof fetch;
+  private readonly maxMemoryEntries: number;
+  private readonly maxMemoryBytes: number;
+  /** LRU: Map iteration order is least- to most-recently used. */
   private readonly memory = new Map<string, StoredTileRecord>();
+  private memoryBytes = 0;
+  private readonly inFlight = new Map<string, Promise<MapTileFetchResult>>();
   private dbPromise: Promise<IDBDatabase | null> | null = null;
   private dbInstance: IDBDatabase | null = null;
 
@@ -60,6 +72,38 @@ export class MapTileCache {
           ? ((globalThis as { indexedDB?: IDBFactory }).indexedDB ?? null)
           : null;
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.maxMemoryEntries = Math.max(1, options.maxMemoryEntries ?? DEFAULT_MAX_MEMORY_ENTRIES);
+    this.maxMemoryBytes = Math.max(0, options.maxMemoryBytes ?? DEFAULT_MAX_MEMORY_BYTES);
+  }
+
+  /** Number of tiles and total bytes currently held in the in-memory LRU. */
+  get memoryStats(): { entries: number; bytes: number } {
+    return { entries: this.memory.size, bytes: this.memoryBytes };
+  }
+
+  private memoryGet(key: string): StoredTileRecord | undefined {
+    const record = this.memory.get(key);
+    if (record) {
+      this.memory.delete(key);
+      this.memory.set(key, record);
+    }
+    return record;
+  }
+
+  private memorySet(record: StoredTileRecord): void {
+    const existing = this.memory.get(record.key);
+    if (existing) {
+      this.memory.delete(record.key);
+      this.memoryBytes -= existing.bytes.byteLength;
+    }
+    if (record.bytes.byteLength > this.maxMemoryBytes) return;
+    this.memory.set(record.key, record);
+    this.memoryBytes += record.bytes.byteLength;
+    for (const [key, oldest] of this.memory) {
+      if (this.memory.size <= this.maxMemoryEntries && this.memoryBytes <= this.maxMemoryBytes) break;
+      this.memory.delete(key);
+      this.memoryBytes -= oldest.bytes.byteLength;
+    }
   }
 
   static makeKey(z: number, x: number, y: number, style = 'standard'): string {
@@ -103,7 +147,7 @@ export class MapTileCache {
 
   async get(z: number, x: number, y: number, style = 'standard'): Promise<Uint8Array | null> {
     const key = MapTileCache.makeKey(z, x, y, style);
-    const mem = this.memory.get(key);
+    const mem = this.memoryGet(key);
     if (this.isFresh(mem)) {
       return mem.bytes;
     }
@@ -119,7 +163,7 @@ export class MapTileCache {
         req.onsuccess = () => {
           const record = req.result as StoredTileRecord | undefined;
           if (this.isFresh(record)) {
-            this.memory.set(key, record);
+            this.memorySet(record);
             resolve(record.bytes);
           } else {
             resolve(null);
@@ -145,7 +189,7 @@ export class MapTileCache {
       bytes: new Uint8Array(bytes),
       timestamp: Date.now(),
     };
-    this.memory.set(key, record);
+    this.memorySet(record);
 
     const db = await this.openDb();
     if (!db) return;
@@ -171,11 +215,26 @@ export class MapTileCache {
     style = 'standard'
   ): Promise<MapTileFetchResult> {
     const key = MapTileCache.makeKey(z, x, y, style);
-    const mem = this.memory.get(key);
+    const mem = this.memoryGet(key);
     if (this.isFresh(mem)) {
       return { bytes: mem.bytes, source: 'memory' };
     }
 
+    const pending = this.inFlight.get(key);
+    if (pending) return pending;
+    const request = this.loadTile(z, x, y, style).finally(() => {
+      this.inFlight.delete(key);
+    });
+    this.inFlight.set(key, request);
+    return request;
+  }
+
+  private async loadTile(
+    z: number,
+    x: number,
+    y: number,
+    style: string
+  ): Promise<MapTileFetchResult> {
     const db = await this.openDb();
     if (db) {
       const fromIdb = await this.get(z, x, y, style);
@@ -198,6 +257,7 @@ export class MapTileCache {
 
   async clear(): Promise<void> {
     this.memory.clear();
+    this.memoryBytes = 0;
     const db = await this.openDb();
     if (!db) return;
 

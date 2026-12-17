@@ -128,6 +128,9 @@ pub extern "C" fn op_wasm_dealloc(ptr: *mut u8, size: usize) {
     }
 }
 
+const SPRING_MAX_SUBSTEP_SEC: f64 = 1.0 / 120.0;
+const SPRING_MAX_FRAME_DT_SEC: f64 = 0.25;
+
 #[inline]
 fn compute_spring(
     value: f64,
@@ -138,21 +141,34 @@ fn compute_spring(
     damping: f64,
     mass: f64,
 ) -> (f64, f64) {
-    let raw_dt = if dt.is_finite() { dt } else { 1.0 / 60.0 };
-    let clamped_dt = raw_dt.clamp(0.001, 0.05);
+    if !(dt > 0.0) {
+        return (value, velocity);
+    }
     let safe_mass = if mass.is_finite() && mass > 0.0 {
         mass
     } else {
         1.0
     };
 
-    let displacement = value - target;
-    let spring_force = -stiffness * displacement;
-    let damping_force = -damping * velocity;
-    let acceleration = (spring_force + damping_force) / safe_mass;
+    // Same substepping as fallbackStepSpring (ffi.ts) and op_step_spring (C++).
+    let total_dt = dt.min(SPRING_MAX_FRAME_DT_SEC);
+    // no_std has no f64::ceil; x is bounded to (-1, 30] here, so integer ceil is exact.
+    let x = total_dt / SPRING_MAX_SUBSTEP_SEC - 1e-3;
+    let truncated = x as u32;
+    let ceiled = if (truncated as f64) < x { truncated + 1 } else { truncated };
+    let substeps = if ceiled < 1 { 1 } else { ceiled };
+    let h = total_dt / substeps as f64;
 
-    let next_velocity = velocity + acceleration * clamped_dt;
-    let next_value = value + next_velocity * clamped_dt;
+    let mut next_value = value;
+    let mut next_velocity = velocity;
+    for _ in 0..substeps {
+        let displacement = next_value - target;
+        let spring_force = -stiffness * displacement;
+        let damping_force = -damping * next_velocity;
+        let acceleration = (spring_force + damping_force) / safe_mass;
+        next_velocity = next_velocity + acceleration * h;
+        next_value = next_value + next_velocity * h;
+    }
     (next_value, next_velocity)
 }
 

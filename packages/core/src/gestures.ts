@@ -73,11 +73,21 @@ export interface GestureRecognizerConfig {
   swipeMinDistancePx?: number;
   /** Minimum speed in px/s to classify a release as Swipe (default: 250). */
   swipeMinVelocityPxPerSec?: number;
+  /**
+   * Trailing window in ms of pointer samples used to estimate velocity (default: 100).
+   * A pause longer than the window decays the release velocity to ~0, as on UIKit.
+   */
+  velocityWindowMs?: number;
 }
 
 export interface GestureRecognizerCallbacks {
   onTap?: (event: TapGestureEvent) => void;
-  onLongPress?: (event: LongPressGestureEvent) => void;
+  /**
+   * Return `false` when no long-press handler consumed the event: the hold then
+   * still ends as a Tap on release (RN Pressable fires onPress when onLongPress is unset).
+   * Without an `onLongPress` callback a recognized long press is likewise unhandled.
+   */
+  onLongPress?: (event: LongPressGestureEvent) => void | boolean;
   onLongPressCancel?: (event: LongPressGestureEvent) => void;
   onPanStart?: (event: PanGestureEvent) => void;
   onPanMove?: (event: PanGestureEvent) => void;
@@ -104,18 +114,21 @@ export class GestureRecognizer {
   readonly panSlopPx: number;
   readonly swipeMinDistancePx: number;
   readonly swipeMinVelocityPxPerSec: number;
+  readonly velocityWindowMs: number;
 
   private callbacks: GestureRecognizerCallbacks;
   private state: GestureState = 'idle';
   private active = false;
   private panning = false;
   private longPressRecognized = false;
+  private longPressHandled = false;
+  /** Recent pointer samples: every sample inside the velocity window plus one anchor before it. */
+  private samples: Array<{ x: number; y: number; timestampMs: number }> = [];
   private startX = 0;
   private startY = 0;
   private startTimestampMs = 0;
   private lastX = 0;
   private lastY = 0;
-  private lastTimestampMs = 0;
   private velocityX = 0;
   private velocityY = 0;
 
@@ -129,6 +142,39 @@ export class GestureRecognizer {
     this.panSlopPx = config.panSlopPx ?? 10;
     this.swipeMinDistancePx = config.swipeMinDistancePx ?? 40;
     this.swipeMinVelocityPxPerSec = config.swipeMinVelocityPxPerSec ?? 250;
+    this.velocityWindowMs = config.velocityWindowMs ?? 100;
+  }
+
+  /**
+   * Records a pointer sample and re-estimates velocity from the displacement across
+   * the trailing `velocityWindowMs` window, so a held-still finger reports ~0 px/s.
+   */
+  private recordSample(x: number, y: number, timestampMs: number): void {
+    const samples = this.samples;
+    samples.push({ x, y, timestampMs });
+    const windowStartMs = timestampMs - this.velocityWindowMs;
+    while (samples.length > 2 && samples[1]!.timestampMs < windowStartMs) samples.shift();
+
+    const newest = samples[samples.length - 1]!;
+    let anchor = samples[0]!;
+    if (anchor.timestampMs < windowStartMs && samples.length > 2) anchor = samples[1]!;
+    if (anchor === newest) {
+      this.velocityX = 0;
+      this.velocityY = 0;
+      return;
+    }
+    const dtMs = Math.max(1, newest.timestampMs - anchor.timestampMs);
+    this.velocityX = ((newest.x - anchor.x) / dtMs) * 1000;
+    this.velocityY = ((newest.y - anchor.y) / dtMs) * 1000;
+  }
+
+  private recognizeLongPress(x: number, y: number, durationMs: number, timestampMs: number): void {
+    this.longPressRecognized = true;
+    this.state = 'recognized';
+    const onLongPress = this.callbacks.onLongPress;
+    this.longPressHandled =
+      onLongPress !== undefined &&
+      onLongPress({ type: 'longPress', state: 'recognized', x, y, durationMs, timestampMs }) !== false;
   }
 
   setCallbacks(callbacks: GestureRecognizerCallbacks): void {
@@ -154,13 +200,14 @@ export class GestureRecognizer {
     this.active = true;
     this.panning = false;
     this.longPressRecognized = false;
+    this.longPressHandled = false;
+    this.samples = [{ x, y, timestampMs }];
     this.state = 'possible';
     this.startX = x;
     this.startY = y;
     this.startTimestampMs = timestampMs;
     this.lastX = x;
     this.lastY = y;
-    this.lastTimestampMs = timestampMs;
     this.velocityX = 0;
     this.velocityY = 0;
   }
@@ -168,23 +215,9 @@ export class GestureRecognizer {
   pointerMove(x: number, y: number, timestampMs: number): void {
     if (!this.active) return;
 
-    const dtMs = Math.max(1, timestampMs - this.lastTimestampMs);
-    const stepDx = x - this.lastX;
-    const stepDy = y - this.lastY;
-    const instVx = (stepDx / dtMs) * 1000;
-    const instVy = (stepDy / dtMs) * 1000;
-
-    if (this.panning) {
-      this.velocityX = this.velocityX * 0.3 + instVx * 0.7;
-      this.velocityY = this.velocityY * 0.3 + instVy * 0.7;
-    } else {
-      this.velocityX = instVx;
-      this.velocityY = instVy;
-    }
-
+    this.recordSample(x, y, timestampMs);
     this.lastX = x;
     this.lastY = y;
-    this.lastTimestampMs = timestampMs;
 
     const deltaX = x - this.startX;
     const deltaY = y - this.startY;
@@ -253,16 +286,7 @@ export class GestureRecognizer {
     if (durationMs >= this.longPressDurationMs) {
       const dist = Math.hypot(this.lastX - this.startX, this.lastY - this.startY);
       if (dist <= this.tapSlopPx) {
-        this.longPressRecognized = true;
-        this.state = 'recognized';
-        this.callbacks.onLongPress?.({
-          type: 'longPress',
-          state: 'recognized',
-          x: this.lastX,
-          y: this.lastY,
-          durationMs,
-          timestampMs,
-        });
+        this.recognizeLongPress(this.lastX, this.lastY, durationMs, timestampMs);
       }
     }
   }
@@ -270,13 +294,7 @@ export class GestureRecognizer {
   pointerUp(x: number, y: number, timestampMs: number): void {
     if (!this.active) return;
 
-    const dtMs = timestampMs - this.lastTimestampMs;
-    if (dtMs > 0 && (x !== this.lastX || y !== this.lastY)) {
-      const instVx = ((x - this.lastX) / dtMs) * 1000;
-      const instVy = ((y - this.lastY) / dtMs) * 1000;
-      this.velocityX = this.velocityX * 0.3 + instVx * 0.7;
-      this.velocityY = this.velocityY * 0.3 + instVy * 0.7;
-    }
+    this.recordSample(x, y, timestampMs);
 
     const deltaX = x - this.startX;
     const deltaY = y - this.startY;
@@ -284,22 +302,13 @@ export class GestureRecognizer {
     const totalDurationMs = Math.max(0, timestampMs - this.startTimestampMs);
 
     const wasPanning = this.panning;
-    let wasLongPress = this.longPressRecognized;
 
     // Also evaluate longPress if tick() was not called between pointerDown and pointerUp
-    if (!wasPanning && !wasLongPress && dist <= this.tapSlopPx && totalDurationMs >= this.longPressDurationMs) {
-      wasLongPress = true;
-      this.longPressRecognized = true;
-      this.state = 'recognized';
-      this.callbacks.onLongPress?.({
-        type: 'longPress',
-        state: 'recognized',
-        x,
-        y,
-        durationMs: totalDurationMs,
-        timestampMs,
-      });
+    if (!wasPanning && !this.longPressRecognized && dist <= this.tapSlopPx && totalDurationMs >= this.longPressDurationMs) {
+      this.recognizeLongPress(x, y, totalDurationMs, timestampMs);
     }
+    const wasLongPress = this.longPressRecognized;
+    const longPressHandled = this.longPressHandled;
 
     // Reset state before invoking terminal callbacks so re-entrant calls see clean state
     const startX = this.startX;
@@ -310,6 +319,8 @@ export class GestureRecognizer {
     this.active = false;
     this.panning = false;
     this.longPressRecognized = false;
+    this.longPressHandled = false;
+    this.samples = [];
     this.state = 'ended';
 
     if (wasPanning) {
@@ -329,12 +340,9 @@ export class GestureRecognizer {
         timestampMs,
       });
 
-      const avgSpeed = totalDurationMs > 0 ? (dist / totalDurationMs) * 1000 : 0;
-      const peakSpeed = Math.max(Math.hypot(vx, vy), avgSpeed);
-      if (
-        dist >= this.swipeMinDistancePx &&
-        (peakSpeed >= this.swipeMinVelocityPxPerSec || dist >= this.swipeMinDistancePx * 1.5)
-      ) {
+      // A swipe needs both travel and release speed (UISwipeGestureRecognizer / RN fling):
+      // a slow drag or a drag that paused before lift-off stays a plain pan.
+      if (dist >= this.swipeMinDistancePx && Math.hypot(vx, vy) >= this.swipeMinVelocityPxPerSec) {
         const direction: SwipeDirection =
           Math.abs(deltaX) >= Math.abs(deltaY)
             ? deltaX > 0
@@ -360,19 +368,21 @@ export class GestureRecognizer {
       return;
     }
 
-    if (wasLongPress) {
+    if (wasLongPress && longPressHandled) {
       return;
     }
 
     if (dist <= this.tapSlopPx) {
-      this.callbacks.onLongPressCancel?.({
-        type: 'longPress',
-        state: 'cancelled',
-        x,
-        y,
-        durationMs: totalDurationMs,
-        timestampMs,
-      });
+      if (!wasLongPress) {
+        this.callbacks.onLongPressCancel?.({
+          type: 'longPress',
+          state: 'cancelled',
+          x,
+          y,
+          durationMs: totalDurationMs,
+          timestampMs,
+        });
+      }
       this.callbacks.onTap?.({
         type: 'tap',
         x,
@@ -398,6 +408,8 @@ export class GestureRecognizer {
     this.active = false;
     this.panning = false;
     this.longPressRecognized = false;
+    this.longPressHandled = false;
+    this.samples = [];
     this.state = 'cancelled';
 
     if (wasPanning) {
@@ -432,6 +444,8 @@ export class GestureRecognizer {
     this.active = false;
     this.panning = false;
     this.longPressRecognized = false;
+    this.longPressHandled = false;
+    this.samples = [];
     this.state = 'idle';
     this.velocityX = 0;
     this.velocityY = 0;

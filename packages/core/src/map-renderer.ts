@@ -89,7 +89,7 @@ export interface MapTileResolveOptions {
 }
 
 export interface MapTileResolveResult {
-  bytes: Uint8Array;
+  bytes: Uint8Array<ArrayBuffer>;
   source: 'cache' | 'network' | 'synthesized';
   isOnlineTile: boolean;
 }
@@ -166,7 +166,7 @@ function synthesizeVectorTilePng(
   x: number,
   y: number,
   style: MapTileStyle
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   const tileSize = 256;
   const surface = ck.MakeSurface(tileSize, tileSize);
   if (!surface) {
@@ -414,6 +414,8 @@ async function resolveTileBytes(options: {
   return { bytes: synthesized, source: 'synthesized', isOnlineTile: false };
 }
 
+const inFlightTiles = new Map<string, Promise<MapTileResolveResult>>();
+
 /**
  * Resolves a single Web Mercator `(z, x, y)` PNG tile using the shared disk cache,
  * remote OSM/Carto fetch, and deterministic Skia vector fallback.
@@ -429,7 +431,12 @@ export async function resolveMapTile(
   const userAgent = options.userAgent ?? DEFAULT_MAP_USER_AGENT;
   const template = resolveTileUrlTemplate(options.tileUrlTemplate);
 
-  return resolveTileBytes({
+  // Concurrent requests for the same tile (e.g. several proxy clients) share one
+  // fetch and one disk write instead of racing each other.
+  const key = [cacheDir, template, style, offlineOnly ? 'offline' : 'online', options.z, options.x, options.y].join('|');
+  const pending = inFlightTiles.get(key);
+  if (pending) return pending;
+  const request = resolveTileBytes({
     ck,
     z: options.z,
     x: options.x,
@@ -440,7 +447,11 @@ export async function resolveMapTile(
     offlineOnly,
     fetchTimeoutMs,
     userAgent,
+  }).finally(() => {
+    inFlightTiles.delete(key);
   });
+  inFlightTiles.set(key, request);
+  return request;
 }
 
 const TILE_PROXY_CORS_HEADERS: Record<string, string> = {

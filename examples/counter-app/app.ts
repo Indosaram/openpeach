@@ -8,6 +8,8 @@
  */
 
 import { VStack, HStack, Text, Button, TextInput, ScrollView } from '../../packages/sdk/src/index.js';
+import type { QARunner } from '../../packages/core/src/qa.ts';
+import { renderEnvironmentForDevice, type RenderEnvironment } from '../../packages/core/src/frameloop.ts';
 
 export interface CounterAppState {
   count: number;
@@ -20,7 +22,7 @@ export interface CounterAppState {
 
 export interface CounterAppInstance {
   state: CounterAppState;
-  render: () => any;
+  render: (environment?: RenderEnvironment) => any;
 }
 
 export function createCounterApp(): CounterAppInstance {
@@ -39,15 +41,15 @@ export function createCounterApp(): CounterAppInstance {
     glassIntensity: 1,
   };
 
-  function render() {
+  function render(environment: RenderEnvironment = renderEnvironmentForDevice()) {
     return VStack(
       {
         testID: 'app-root',
         style: {
-          width: 393,
-          height: 852,
+          width: environment.width,
+          height: environment.height,
           backgroundColor: '#E9EEF8',
-          paddingTop: 58,
+          paddingTop: environment.safeArea.top,
           paddingHorizontal: 18,
           gap: 14,
         },
@@ -240,7 +242,7 @@ export function createCounterApp(): CounterAppInstance {
   return { state, render };
 }
 
-export function runDefaultQAFlow(qa: any) {
+export function runDefaultQAFlow(qa: QARunner) {
   qa.assertText('counter-value', 'Count: 0');
   qa.tap('btn-inc');
   qa.advanceFrames(6);

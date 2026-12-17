@@ -147,7 +147,7 @@ async function waitForCondition<T>(
   throw new Error(`Timed out waiting for condition: ${label}`);
 }
 
-async function synthesizeMockTilePng(z: number, x: number, y: number): Promise<Uint8Array> {
+async function synthesizeMockTilePng(z: number, x: number, y: number): Promise<Uint8Array<ArrayBuffer>> {
   const ck = await getCanvasKit();
   const surface = ck.MakeSurface(256, 256);
   if (!surface) {
@@ -215,7 +215,7 @@ describe('Todo 16 — C3 Bridges, Mock Control Panel, and Live Tile MapView Chro
       fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
 
       const requestedMockTiles: string[] = [];
-      const tileCache = new Map<string, Uint8Array>();
+      const tileCache = new Map<string, Uint8Array<ArrayBuffer>>();
 
       // Local mock upstream HTTP tile server (zero external network dependency)
       const mockTileServer = Bun.serve({

@@ -248,6 +248,42 @@ describe('OpenPeach Real Skia / CanvasKit Rendering Engine (M1)', () => {
     expect(differingPixels).toBeGreaterThan(5000);
   });
 
+  test('a border-only layer casts its ring shadow, not a filled-disc shadow over its empty interior', async () => {
+    const size = 120;
+    const ringWidth = 4;
+    const scene = computeLayout(
+      {
+        type: 'View',
+        style: { width: size, height: size, backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
+        children: [
+          {
+            type: 'View',
+            testID: 'ring',
+            style: {
+              width: 100,
+              height: 100,
+              borderRadius: 50,
+              cornerCurve: 'circular',
+              borderColor: '#FFFFFF',
+              borderWidth: ringWidth,
+              shadowColor: 'rgba(0, 0, 0, 0.5)',
+              shadowRadius: 6,
+              shadowOffsetX: 0,
+              shadowOffsetY: 0,
+            },
+          },
+        ],
+      },
+      { x: 0, y: 0, width: size, height: size }
+    );
+    const res = await renderSceneWithSkia(scene, { width: size, height: size, scale: 1, backgroundColor: '#FFFFFF' });
+    const at = (x: number, y: number) => res.rgba[(y * size + x) * 4]!;
+    // Centre is 46px from the ring's inner edge: far beyond the blur, so untouched
+    expect(at(size / 2, size / 2)).toBe(255);
+    // Just inside the ring the ring's shadow falls inward
+    expect(at(size / 2, 10 + ringWidth + 2)).toBeLessThan(255);
+  });
+
   test('encodeRgbaToPng and decodePngToRgba round-trip accurately', async () => {
     const w = 16;
     const h = 12;

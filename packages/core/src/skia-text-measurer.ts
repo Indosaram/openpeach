@@ -1,0 +1,228 @@
+/**
+ * @openpeach/core — Environment-agnostic Skia text measurer factory
+ *
+ * `createSkiaTextMeasurer(ck, provider)` builds a synchronous `TextMeasurer` for
+ * `setTextMeasurer` from any already-initialized CanvasKit instance and font provider.
+ * It has no Node imports, so the browser runtime can install it with the CanvasKit it
+ * loads in the page, while the CLI uses `installSkiaTextMeasurer` (skia-renderer.ts).
+ *
+ * The paragraph style (font families, SF Pro optical tracking, `opsz`/`wght` variations,
+ * lineHeight multiplier, CoreText line-height floor) mirrors `buildSkiaParagraph` /
+ * `measureTextSyncWithSkia` in skia-renderer.ts so layout width equals painted width.
+ */
+
+import type { CanvasKit, EmbindEnumEntity, Paragraph, ParagraphBuilder, TypefaceFontProvider } from 'canvaskit-wasm';
+import type { NodeStyle, TextLineMetric, TextMeasurer, TextMetrics } from './scene.ts';
+
+const MEASURE_CACHE_MAX = 2048;
+
+function resolveFontFamilies(style: NodeStyle): string[] {
+  const families: string[] = [];
+  if (typeof style.fontFamily === 'string' && style.fontFamily.trim().length > 0) {
+    for (const part of style.fontFamily.split(',')) {
+      const cleaned = part.trim().replace(/^['"]|['"]$/g, '');
+      if (cleaned) families.push(cleaned);
+    }
+  }
+  if (!families.includes('SF Pro')) {
+    families.push('SF Pro', 'SF Pro Text', 'sans-serif');
+  }
+  return families;
+}
+
+function resolveNumericFontWeight(weight: string | number | undefined): number {
+  if (weight == null) return 400;
+  const w = typeof weight === 'string' ? weight.trim().toLowerCase() : weight;
+  if (w === 'thin' || w === 100 || w === '100') return 100;
+  if (w === 'extralight' || w === 'ultralight' || w === 200 || w === '200') return 200;
+  if (w === 'light' || w === 300 || w === '300') return 300;
+  if (w === 'normal' || w === 'regular' || w === 400 || w === '400') return 400;
+  if (w === 'medium' || w === 500 || w === '500') return 500;
+  if (w === 'semibold' || w === 'demibold' || w === 600 || w === '600') return 600;
+  if (w === 'bold' || w === 700 || w === '700') return 700;
+  if (w === 'extrabold' || w === 'heavy' || w === 800 || w === '800') return 800;
+  if (w === 'black' || w === 900 || w === '900') return 900;
+  const num = Number(w);
+  return Number.isFinite(num) ? Math.min(900, Math.max(100, num)) : 400;
+}
+
+function mapFontWeight(ck: CanvasKit, numericWeight: number): EmbindEnumEntity {
+  if (numericWeight <= 150) return ck.FontWeight.Thin;
+  if (numericWeight <= 250) return ck.FontWeight.ExtraLight;
+  if (numericWeight <= 350) return ck.FontWeight.Light;
+  if (numericWeight <= 450) return ck.FontWeight.Normal;
+  if (numericWeight <= 550) return ck.FontWeight.Medium;
+  if (numericWeight <= 650) return ck.FontWeight.SemiBold;
+  if (numericWeight <= 750) return ck.FontWeight.Bold;
+  if (numericWeight <= 850) return ck.FontWeight.ExtraBold;
+  return ck.FontWeight.Black;
+}
+
+function mapTextAlign(ck: CanvasKit, align: NodeStyle['textAlign']): EmbindEnumEntity {
+  switch (align) {
+    case 'center':
+      return ck.TextAlign.Center;
+    case 'right':
+      return ck.TextAlign.Right;
+    case 'justify':
+      return ck.TextAlign.Justify;
+    case 'start':
+      return ck.TextAlign.Start;
+    case 'end':
+      return ck.TextAlign.End;
+    case 'left':
+    default:
+      return ck.TextAlign.Left;
+  }
+}
+
+/** Apple CoreText optical tracking for SF Pro (applied when no explicit letterSpacing). */
+function resolveAppleSystemTracking(fontSize: number): number | undefined {
+  if (fontSize <= 12) return undefined;
+  if (fontSize <= 13.5) return -0.08;
+  if (fontSize <= 14.5) return -0.15;
+  if (fontSize <= 15.5) return -0.23;
+  if (fontSize <= 16.5) return -0.31;
+  if (fontSize <= 17.5) return -0.43;
+  if (fontSize <= 20.5) return -0.45;
+  if (fontSize <= 23.5) return -0.26;
+  if (fontSize <= 27.5) return 0.36;
+  if (fontSize <= 33.5) return 0.38;
+  return 0.4;
+}
+
+function buildParagraph(
+  ck: CanvasKit,
+  provider: TypefaceFontProvider,
+  text: string,
+  style: NodeStyle
+): { builder: ParagraphBuilder; paragraph: Paragraph } {
+  const fontSize = style.fontSize ?? 16;
+  const heightMultiplier =
+    style.lineHeight && style.lineHeight > fontSize * 1.19 && fontSize > 0
+      ? style.lineHeight / fontSize
+      : undefined;
+  const numericWeight = resolveNumericFontWeight(style.fontWeight);
+  const families = resolveFontFamilies(style);
+  const usesSystemSF =
+    !style.fontFamily ||
+    families[0] === 'SF Pro' ||
+    families[0] === 'SF Pro Text' ||
+    families[0] === 'SF Pro Display';
+  const letterSpacing =
+    typeof style.letterSpacing === 'number' && Number.isFinite(style.letterSpacing)
+      ? style.letterSpacing
+      : usesSystemSF
+        ? resolveAppleSystemTracking(fontSize)
+        : undefined;
+
+  const paraStyle = new ck.ParagraphStyle({
+    textAlign: mapTextAlign(ck, style.textAlign),
+    maxLines: typeof style.maxLines === 'number' && style.maxLines > 0 ? style.maxLines : undefined,
+    ellipsis: typeof style.ellipsis === 'string' ? style.ellipsis : style.maxLines ? '…' : undefined,
+    textStyle: {
+      fontFamilies: families,
+      fontSize,
+      letterSpacing,
+      fontStyle: { weight: mapFontWeight(ck, numericWeight) },
+      fontVariations: [
+        { axis: 'wght', value: numericWeight },
+        { axis: 'opsz', value: fontSize },
+      ],
+      heightMultiplier,
+      halfLeading: heightMultiplier !== undefined,
+    } as Record<string, unknown>,
+  });
+
+  const builder = ck.ParagraphBuilder.MakeFromFontProvider(paraStyle, provider);
+  builder.addText(text);
+  return { builder, paragraph: builder.build() };
+}
+
+function measureWithParagraph(
+  ck: CanvasKit,
+  provider: TypefaceFontProvider,
+  content: string,
+  style: NodeStyle,
+  layoutWidth: number
+): TextMetrics {
+  const fontSize = style.fontSize ?? 16;
+  const fallbackLineHeight = style.lineHeight ?? Math.round(fontSize * 1.35);
+  let builder: ParagraphBuilder | null = null;
+  let paragraph: Paragraph | null = null;
+  try {
+    const built = buildParagraph(ck, provider, content, style);
+    builder = built.builder;
+    paragraph = built.paragraph;
+    paragraph.layout(layoutWidth);
+
+    const lineMetrics: TextLineMetric[] = [];
+    const lines: string[] = [];
+    for (const lm of paragraph.getLineMetrics()) {
+      lineMetrics.push({
+        startIndex: lm.startIndex,
+        endIndex: lm.endIndex,
+        width: lm.width,
+        height: lm.height,
+        baseline: lm.baseline,
+        left: lm.left,
+        lineNumber: lm.lineNumber,
+      });
+      const sliceEnd =
+        typeof lm.endExcludingWhitespaces === 'number' && lm.endExcludingWhitespaces >= lm.startIndex
+          ? lm.endExcludingWhitespaces
+          : lm.endIndex;
+      lines.push(content.slice(lm.startIndex, sliceEnd));
+    }
+
+    const longestLine = paragraph.getLongestLine();
+    const maxIntrinsic = paragraph.getMaxIntrinsicWidth();
+    const measuredWidth =
+      lines.length <= 1
+        ? Math.min(layoutWidth, Math.max(longestLine, maxIntrinsic))
+        : longestLine > 0
+          ? longestLine
+          : Math.min(layoutWidth, maxIntrinsic);
+    const measuredHeight = paragraph.getHeight();
+    // CoreText snaps system line height to ~1.19336x on the 1/3pt grid; Skia rounds per line.
+    const lineCount = Math.max(1, lines.length);
+    const coreTextMinHeight =
+      style.lineHeight == null && fontSize > 0 && (lineCount > 1 || fontSize >= 34)
+        ? Math.ceil(lineCount * fontSize * 1.19336 * 3) / 3
+        : 0;
+    const effectiveHeight = Math.max(measuredHeight > 0 ? measuredHeight : fallbackLineHeight, coreTextMinHeight);
+
+    return {
+      width: Math.min(layoutWidth, Math.ceil(measuredWidth + 0.5)),
+      height: Math.ceil(effectiveHeight * 100) / 100,
+      lines: lines.length > 0 ? lines : [content],
+      lineMetrics,
+    };
+  } finally {
+    paragraph?.delete();
+    builder?.delete();
+  }
+}
+
+/**
+ * Creates a synchronous Skia-backed `TextMeasurer` bound to `ck` + `provider`.
+ * Install it with `setTextMeasurer(createSkiaTextMeasurer(ck, provider))`.
+ */
+export function createSkiaTextMeasurer(ck: CanvasKit, provider: TypefaceFontProvider): TextMeasurer {
+  const cache = new Map<string, TextMetrics>();
+  return (text, style, maxWidth) => {
+    const fontSize = style.fontSize ?? 16;
+    if (!text || text.length === 0) {
+      return { width: 0, height: style.lineHeight ?? Math.round(fontSize * 1.35), lines: [''], lineMetrics: [] };
+    }
+    const content = String(text);
+    const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
+    const key = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${layoutWidth}|${content}`;
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const result = measureWithParagraph(ck, provider, content, style, layoutWidth);
+    if (cache.size >= MEASURE_CACHE_MAX) cache.clear();
+    cache.set(key, result);
+    return result;
+  };
+}

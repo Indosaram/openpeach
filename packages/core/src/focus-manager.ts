@@ -96,6 +96,51 @@ function clampIndex(value: unknown, maxLen: number): number {
   return Math.max(0, Math.min(safeMax, Math.floor(value)));
 }
 
+const graphemeSegmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
+
+/**
+ * Grapheme cluster boundaries of `text` as ascending UTF-16 indices, including 0 and
+ * `text.length`. Iterates segments rather than using `Segments#containing`, which
+ * returns wrong clusters in Bun for ZWJ sequences.
+ */
+function graphemeBoundaries(text: string): number[] {
+  const boundaries: number[] = [];
+  for (const { index } of graphemeSegmenter.segment(text)) boundaries.push(index);
+  boundaries.push(text.length);
+  return boundaries;
+}
+
+/** UTF-16 index of the grapheme boundary before `index` (0 at the start). */
+function prevGraphemeBoundary(text: string, index: number): number {
+  const boundaries = graphemeBoundaries(text);
+  for (let i = boundaries.length - 1; i >= 0; i--) {
+    if (boundaries[i]! < index) return boundaries[i]!;
+  }
+  return 0;
+}
+
+/** UTF-16 index of the grapheme boundary after `index` (`text.length` at the end). */
+function nextGraphemeBoundary(text: string, index: number): number {
+  for (const boundary of graphemeBoundaries(text)) {
+    if (boundary > index) return boundary;
+  }
+  return text.length;
+}
+
+/** Snaps `index` down to the start of the grapheme cluster that contains it. */
+function floorGraphemeBoundary(text: string, index: number): number {
+  return index <= 0 ? 0 : prevGraphemeBoundary(text, index + 1);
+}
+
+/** Snaps `index` up to the end of the grapheme cluster it falls inside. */
+function ceilGraphemeBoundary(text: string, index: number): number {
+  return index >= text.length ? text.length : nextGraphemeBoundary(text, index - 1);
+}
+
+function isSingleGrapheme(text: string): boolean {
+  return text.length > 0 && nextGraphemeBoundary(text, 0) === text.length;
+}
+
 export class FocusManager {
   focusedNodeKey: string | null = null;
   focusedTestID: string | null = null;
@@ -244,6 +289,9 @@ export class FocusManager {
 
     const currentText = typeof node.text === 'string' ? node.text : '';
     this.clampSelection(currentText.length);
+    // Selection indices stay in UTF-16 code units (RN semantics) but never split a grapheme.
+    this.selectionStart = floorGraphemeBoundary(currentText, this.selectionStart);
+    this.selectionEnd = ceilGraphemeBoundary(currentText, this.selectionEnd);
     const { key, shiftKey = false, ctrlKey = false, metaKey = false, altKey = false } = payload;
 
     const resetCaret = () => {
@@ -283,11 +331,11 @@ export class FocusManager {
     if (key === 'ArrowLeft') {
       resetCaret();
       if (shiftKey) {
-        this.selectionStart = Math.max(0, this.selectionStart - 1);
+        this.selectionStart = prevGraphemeBoundary(currentText, this.selectionStart);
       } else if (this.selectionStart !== this.selectionEnd) {
         this.selectionEnd = this.selectionStart;
       } else {
-        const next = Math.max(0, this.selectionStart - 1);
+        const next = prevGraphemeBoundary(currentText, this.selectionStart);
         this.selectionStart = next;
         this.selectionEnd = next;
       }
@@ -305,11 +353,11 @@ export class FocusManager {
     if (key === 'ArrowRight') {
       resetCaret();
       if (shiftKey) {
-        this.selectionEnd = Math.min(currentText.length, this.selectionEnd + 1);
+        this.selectionEnd = nextGraphemeBoundary(currentText, this.selectionEnd);
       } else if (this.selectionStart !== this.selectionEnd) {
         this.selectionStart = this.selectionEnd;
       } else {
-        const next = Math.min(currentText.length, this.selectionEnd + 1);
+        const next = nextGraphemeBoundary(currentText, this.selectionEnd);
         this.selectionStart = next;
         this.selectionEnd = next;
       }
@@ -362,10 +410,10 @@ export class FocusManager {
           currentText.slice(0, this.selectionStart) + currentText.slice(this.selectionEnd);
         this.selectionEnd = this.selectionStart;
       } else if (this.selectionStart > 0) {
-        nextText =
-          currentText.slice(0, this.selectionStart - 1) + currentText.slice(this.selectionStart);
-        this.selectionStart -= 1;
-        this.selectionEnd = this.selectionStart;
+        const prev = prevGraphemeBoundary(currentText, this.selectionStart);
+        nextText = currentText.slice(0, prev) + currentText.slice(this.selectionStart);
+        this.selectionStart = prev;
+        this.selectionEnd = prev;
       } else {
         return {
           handled: true,
@@ -402,7 +450,8 @@ export class FocusManager {
         this.selectionEnd = this.selectionStart;
       } else if (this.selectionStart < currentText.length) {
         nextText =
-          currentText.slice(0, this.selectionStart) + currentText.slice(this.selectionStart + 1);
+          currentText.slice(0, this.selectionStart) +
+          currentText.slice(nextGraphemeBoundary(currentText, this.selectionStart));
       } else {
         return {
           handled: true,
@@ -431,7 +480,7 @@ export class FocusManager {
     }
 
     // Printable character insertion (ignore modifier shortcuts like Cmd+C / Ctrl+A)
-    if (!ctrlKey && !metaKey && !altKey && key.length === 1) {
+    if (!ctrlKey && !metaKey && !altKey && isSingleGrapheme(key)) {
       return this.insertText(node, key, nowMs);
     }
 
@@ -472,6 +521,8 @@ export class FocusManager {
     }
 
     this.clampSelection(currentText.length);
+    this.selectionStart = floorGraphemeBoundary(currentText, this.selectionStart);
+    this.selectionEnd = ceilGraphemeBoundary(currentText, this.selectionEnd);
     const nextText =
       currentText.slice(0, this.selectionStart) + input + currentText.slice(this.selectionEnd);
     const nextCaret = this.selectionStart + input.length;

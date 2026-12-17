@@ -45,9 +45,11 @@ import { resolveCanvasKitPaths } from './package-paths.ts';
 import { resolveSfSymbolPath } from './sf-symbols.ts';
 import { rasterizeTextWithCoreText, type CoreTextSpan } from './ffi.ts';
 import {
-  getVisualRect,
+  composeNodeTransform,
+  getVisualRectWithAncestors,
   normalizeVectorDrawList,
   setTextMeasurer,
+  type AffineMatrix2D,
   type DamageRect,
   type GlassEffectDescriptor,
   type LayoutNode,
@@ -364,7 +366,8 @@ function resolveFontFamilies(style: NodeStyle): string[] {
   if (typeof style.fontFamily === 'string' && style.fontFamily.trim().length > 0) {
     for (const part of style.fontFamily.split(',')) {
       const cleaned = part.trim().replace(/^['"]|['"]$/g, '');
-      if (cleaned) families.push(cleaned);
+      // React Native iOS resolves the family name "System" to the system font (RCTFont).
+      if (cleaned && cleaned !== 'System') families.push(cleaned);
     }
   }
   if (!families.includes('SF Pro')) {
@@ -415,9 +418,10 @@ function buildSkiaParagraph(
   colorOverride?: string
 ): { builder: ParagraphBuilder; paragraph: Paragraph } {
   const fontSize = style.fontSize ?? 16;
-  // On iOS CoreText, minimumLineHeight does not crush a line below natural SF Pro metrics (~1.19x)
+  // RN iOS pins every line to exactly `lineHeight` (minimumLineHeight = maximumLineHeight),
+  // also when it is below the font's natural line height.
   const heightMultiplier =
-    style.lineHeight && style.lineHeight > fontSize * 1.19 && fontSize > 0
+    style.lineHeight && style.lineHeight > 0 && fontSize > 0
       ? style.lineHeight / fontSize
       : undefined;
   const numericWeight = resolveNumericFontWeight(style.fontWeight);
@@ -876,7 +880,8 @@ function drawShadow(
   w: number,
   h: number,
   radius: number,
-  style: NodeStyle
+  style: NodeStyle,
+  strokeOnly = false
 ): void {
   if (!style.shadowColor) return;
   const shadowRadius = style.shadowRadius ?? 12;
@@ -887,12 +892,31 @@ function drawShadow(
   let blur: MaskFilter | null = null;
   try {
     paint.setAntiAlias(true);
-    paint.setStyle(ck.PaintStyle.Fill);
     paint.setColor(toSkiaColor(ck, style.shadowColor, [0, 0, 0, 0.22]));
     const sigma = Math.max(0.5, shadowRadius * 0.5);
     blur = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, sigma, true);
     paint.setMaskFilter(blur);
-    drawRoundedOrRect(ck, canvas, offsetX, offsetY, w, h, radius, paint, style.cornerCurve);
+    if (strokeOnly && style.borderWidth) {
+      // A layer whose only painted content is its border casts the border ring's shadow
+      // (CALayer shadows follow content alpha), inward as well as outward.
+      const inset = style.borderWidth / 2;
+      paint.setStyle(ck.PaintStyle.Stroke);
+      paint.setStrokeWidth(style.borderWidth);
+      drawRoundedOrRect(
+        ck,
+        canvas,
+        offsetX + inset,
+        offsetY + inset,
+        Math.max(0, w - style.borderWidth),
+        Math.max(0, h - style.borderWidth),
+        Math.max(0, radius - inset),
+        paint,
+        style.cornerCurve
+      );
+    } else {
+      paint.setStyle(ck.PaintStyle.Fill);
+      drawRoundedOrRect(ck, canvas, offsetX, offsetY, w, h, radius, paint, style.cornerCurve);
+    }
   } finally {
     blur?.delete();
     paint.delete();
@@ -2076,6 +2100,7 @@ function drawNodeText(
           maxLines: effectiveMaxLines,
           isMonospace: families[0] === 'SF Mono',
           isRounded: families[0] === 'SF Pro Rounded',
+          spans: isPlaceholder ? undefined : collectInlineTextSpans(node, baseWeight, display),
         });
         if (ctBitmap) {
           const ctImg = ck.MakeImage(
@@ -2384,7 +2409,8 @@ function paintNode(
   options: SkiaRenderOptions,
   clipBounds: ClipBounds,
   telemetry: SkiaPaintTelemetry,
-  activeTheme?: ThemeEnvironment
+  activeTheme?: ThemeEnvironment,
+  parentMatrix: AffineMatrix2D | null = null
 ): void {
   if (!node) return;
   const r = node.presentationRect ?? node.modelRect;
@@ -2411,7 +2437,9 @@ function paintNode(
 
   const nodeTheme = node.theme ?? activeTheme;
   const style = resolveNodeStyleForTheme(node, node.style ?? {}, nodeTheme);
-  const visRect = getVisualRect(node);
+  // Visual bounds in root space, including every ancestor's presentation transform
+  const visRect = getVisualRectWithAncestors(node, parentMatrix);
+  const childMatrix = composeNodeTransform(node, parentMatrix);
   const shadowMargin = (style.shadowRadius ?? 0) * 2 + Math.abs(style.shadowOffsetY ?? 0);
   const nodeBounds: ClipBounds = {
     x: visRect.x - shadowMargin,
@@ -2429,19 +2457,15 @@ function paintNode(
     if (clipsChildren || !hasChildren) {
       return;
     }
-    // Non-clipping container outside viewport: do not paint self, only check children
-    for (const child of node.children ?? []) {
-      paintNode(ck, canvas, provider, child, options, clipBounds, telemetry, nodeTheme);
+    // Non-clipping container outside viewport: do not paint self, only its children
+  } else {
+    if (node.virtualization?.enabled) {
+      telemetry.virtualizedTotalItems += node.virtualization.totalItems;
+      telemetry.virtualizedRenderedItems += node.virtualization.renderedItems;
     }
-    return;
-  }
 
-  if (node.virtualization?.enabled) {
-    telemetry.virtualizedTotalItems += node.virtualization.totalItems;
-    telemetry.virtualizedRenderedItems += node.virtualization.renderedItems;
+    telemetry.paintedNodes += 1;
   }
-
-  telemetry.paintedNodes += 1;
 
   const radius = style.borderRadius ?? 0;
   const glass = normalizeGlassConfig(node);
@@ -2459,38 +2483,53 @@ function paintNode(
     canvas.save();
     applyPresentationTransform(canvas, r, tr);
 
-    // 1. Drop shadow behind the node
-    drawShadow(ck, canvas, r.width, r.height, radius, style);
+    if (intersectsClip) {
+      // 1. Drop shadow behind the node
+      const paintsOnlyBorder =
+        (style.borderWidth ?? 0) > 0 &&
+        Boolean(style.borderColor) &&
+        parseColorRGBA(style.backgroundColor)[3] === 0 &&
+        !style.linearGradient &&
+        !glass &&
+        !node.text &&
+        !node.imageBytes &&
+        !node.imageBase64 &&
+        !node.imagePath &&
+        !node.svgPath &&
+        !node.vectorDrawList;
+      drawShadow(ck, canvas, r.width, r.height, radius, style, paintsOnlyBorder);
 
-    // 2. Surface fill: Liquid Glass OR solid/gradient fill + border
-    if (glass) {
-      drawLiquidGlass(ck, canvas, r.width, r.height, radius, style, glass);
-    } else {
-      drawFillOrGradient(ck, canvas, r.width, r.height, radius, style);
-      drawBorder(ck, canvas, r.width, r.height, radius, style);
+      // 2. Surface fill: Liquid Glass OR solid/gradient fill + border
+      if (glass) {
+        drawLiquidGlass(ck, canvas, r.width, r.height, radius, style, glass);
+      } else {
+        drawFillOrGradient(ck, canvas, r.width, r.height, radius, style);
+        drawBorder(ck, canvas, r.width, r.height, radius, style);
+      }
+
+      // 2b. Active focus ring for focused TextInput
+      if (node.type === 'TextInput' && node.focused) {
+        drawFocusRing(ck, canvas, r.width, r.height, radius, style);
+      }
+
+      // 3. Raster image content (if any)
+      drawRasterImage(ck, canvas, r.width, r.height, radius, node, style, options.imageCache);
+
+      // 4. VectorDrawList or legacy SVG vector / SF Symbol path (if any)
+      drawSvgPath(ck, canvas, r.width, r.height, node, style, provider);
+
+      // 5. Real Skia Paragraph text (if any)
+      drawNodeText(ck, canvas, provider, r.width, r.height, node, style, options.scale ?? 3);
+
+      // 6. Optional hitbox debug overlay
+      if (options.showHitboxes && node.testID) {
+        drawHitboxOverlay(ck, canvas, provider, r.width, r.height, node.testID);
+      }
     }
 
-    // 2b. Active focus ring for focused TextInput
-    if (node.type === 'TextInput' && node.focused) {
-      drawFocusRing(ck, canvas, r.width, r.height, radius, style);
-    }
-
-    // 3. Raster image content (if any)
-    drawRasterImage(ck, canvas, r.width, r.height, radius, node, style, options.imageCache);
-
-    // 4. VectorDrawList or legacy SVG vector / SF Symbol path (if any)
-    drawSvgPath(ck, canvas, r.width, r.height, node, style, provider);
-
-    // 5. Real Skia Paragraph text (if any)
-    drawNodeText(ck, canvas, provider, r.width, r.height, node, style, options.scale ?? 3);
-
-    // 6. Optional hitbox debug overlay
-    if (options.showHitboxes && node.testID) {
-      drawHitboxOverlay(ck, canvas, provider, r.width, r.height, node.testID);
-    }
-
-    // Undo local node translation before painting children (child rects are in root coordinate space)
-    canvas.restore();
+    // Children keep root-space rects but inherit this node's transform (about its anchor):
+    // undo only the local origin shift, so the canvas maps root space through `childMatrix`.
+    canvas.translate(-r.x, -r.y);
 
     const children =
       node.type === 'Text' && typeof node.text === 'string' && node.text.length > 0
@@ -2507,34 +2546,22 @@ function paintNode(
 
       const shouldClip = style.overflow === 'hidden' || style.overflow === 'scroll';
       if (shouldClip) {
-        const selfClip: ClipBounds = {
-          x: r.x + (tr.translateX ?? 0),
-          y: r.y + (tr.translateY ?? 0),
-          width: r.width,
-          height: r.height,
-        };
-        const childClip = intersectBounds(clipBounds, selfClip);
+        // Clip in the transformed space; cull children against its root-space AABB
+        const childClip = intersectBounds(clipBounds, visRect);
         canvas.save();
-        clipRoundedOrRect(
-          ck,
-          canvas,
-          selfClip.x,
-          selfClip.y,
-          selfClip.width,
-          selfClip.height,
-          radius,
-          style.cornerCurve
-        );
+        clipRoundedOrRect(ck, canvas, r.x, r.y, r.width, r.height, radius, style.cornerCurve);
         for (const child of paintOrder) {
-          paintNode(ck, canvas, provider, child, options, childClip, telemetry, nodeTheme);
+          paintNode(ck, canvas, provider, child, options, childClip, telemetry, nodeTheme, childMatrix);
         }
         canvas.restore();
       } else {
         for (const child of paintOrder) {
-          paintNode(ck, canvas, provider, child, options, clipBounds, telemetry, nodeTheme);
+          paintNode(ck, canvas, provider, child, options, clipBounds, telemetry, nodeTheme, childMatrix);
         }
       }
     }
+
+    canvas.restore();
 
     if (usedOpacityLayer) {
       canvas.restore();
@@ -2579,15 +2606,16 @@ export async function renderSceneWithSkia(
   const { fontProvider, fontLoaded } = initFontProvider(ck);
 
   const preset = options.device !== undefined ? resolveDevicePreset(options.device) : null;
+  const defaultPreset = resolveDevicePreset();
   const logicalWidth =
     options.width ??
     preset?.width ??
-    (root.modelRect && root.modelRect.width > 0 ? root.modelRect.width : 402);
+    (root.modelRect && root.modelRect.width > 0 ? root.modelRect.width : defaultPreset.width);
   const logicalHeight =
     options.height ??
     preset?.height ??
-    (root.modelRect && root.modelRect.height > 0 ? root.modelRect.height : 874);
-  const scale = options.scale ?? preset?.scale ?? 3;
+    (root.modelRect && root.modelRect.height > 0 ? root.modelRect.height : defaultPreset.height);
+  const scale = options.scale ?? preset?.scale ?? defaultPreset.scale;
 
   const pixelWidth = Math.max(1, Math.round(logicalWidth * scale));
   const pixelHeight = Math.max(1, Math.round(logicalHeight * scale));

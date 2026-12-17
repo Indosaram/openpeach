@@ -397,6 +397,14 @@ public func openPeachBindStateProperties(of value: Any, store: OpenPeachStateSto
     }
 }
 
+/// Metrics of the default device preset (`DEVICE_PRESETS['iphone-17-pro']` in
+/// packages/core/src/device-presets.ts). The JS host passes no device metrics to Swift, so this is
+/// the single Swift copy; packages/core/test/device-presets.test.ts fails if it drifts from the preset.
+public enum OpenPeachDefaultDevice {
+    public static let size = CGSize(width: 402, height: 874)
+    public static let safeAreaInsets = EdgeInsets(top: 62, leading: 0, bottom: 34, trailing: 0)
+}
+
 public final class OpenPeachEvalContext {
     public var objects: [ObjectIdentifier: AnyObject] = [:]
     public var environmentValues: EnvironmentValues
@@ -424,9 +432,9 @@ public final class OpenPeachEvalContext {
         structuralPath: String = "root",
         navigationPathBinding: Binding<NavigationPath>? = nil,
         navigationDestinations: OpenPeachNavigationDestinationRegistry = OpenPeachNavigationDestinationRegistry(),
-        proposedSize: CGSize = CGSize(width: 402, height: 874),
+        proposedSize: CGSize = OpenPeachDefaultDevice.size,
         explicitFrameSize: CGSize? = nil,
-        safeAreaInsets: EdgeInsets = EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0),
+        safeAreaInsets: EdgeInsets = OpenPeachDefaultDevice.safeAreaInsets,
         globalOrigin: CGPoint = .zero,
         namedCoordinateSpaces: [String: CGRect] = [:],
         activeAnimation: Animation? = nil

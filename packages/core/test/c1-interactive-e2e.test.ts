@@ -124,16 +124,24 @@ class CdpClient {
     });
   }
 
+  /**
+   * Drags with explicit CDP event timestamps one `stepDelayMs` apart, so each PointerEvent's
+   * `timeStamp` is the synthetic finger's time, not the moment a loaded renderer got to it
+   * (each dispatch waits for the next frame, which can take 100+ ms under load).
+   */
   async drag(fromX: number, fromY: number, toX: number, toY: number, steps = 8, stepDelayMs = 14) {
     const sx = Math.round(fromX);
     const sy = Math.round(fromY);
     await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy });
+    const startSec = Date.now() / 1000;
+    const stepSec = stepDelayMs / 1000;
     await this.send('Input.dispatchMouseEvent', {
       type: 'mousePressed',
       x: sx,
       y: sy,
       button: 'left',
       clickCount: 1,
+      timestamp: startSec,
     });
     for (let i = 1; i <= steps; i++) {
       const t = i / steps;
@@ -145,6 +153,7 @@ class CdpClient {
         y: my,
         button: 'left',
         buttons: 1,
+        timestamp: startSec + i * stepSec,
       });
       await Bun.sleep(stepDelayMs);
     }
@@ -154,6 +163,7 @@ class CdpClient {
       y: Math.round(toY),
       button: 'left',
       clickCount: 1,
+      timestamp: startSec + (steps + 1) * stepSec,
     });
   }
 
@@ -233,7 +243,9 @@ describe('Todo 6 — Gesture Recognizers (Tap, LongPress, Pan, Swipe)', () => {
 
     const gr = new GestureRecognizer({
       onTap: (e) => taps.push(e),
-      onLongPress: (e) => longPresses.push(e),
+      onLongPress: (e) => {
+        longPresses.push(e);
+      },
       onLongPressCancel: (e) => cancels.push(e),
     });
 
@@ -254,7 +266,9 @@ describe('Todo 6 — Gesture Recognizers (Tap, LongPress, Pan, Swipe)', () => {
 
     const gr = new GestureRecognizer({
       onTap: (e) => taps.push(e),
-      onLongPress: (e) => longPresses.push(e),
+      onLongPress: (e) => {
+        longPresses.push(e);
+      },
     });
 
     gr.pointerDown(80, 90, 1000);
@@ -279,7 +293,9 @@ describe('Todo 6 — Gesture Recognizers (Tap, LongPress, Pan, Swipe)', () => {
 
     const gr = new GestureRecognizer({
       onTap: (e) => taps.push(e),
-      onLongPress: (e) => longPresses.push(e),
+      onLongPress: (e) => {
+        longPresses.push(e);
+      },
       onLongPressCancel: (e) => cancels.push(e),
       onPanMove: (e) => pans.push(e),
     });
@@ -414,6 +430,60 @@ describe('Todo 6 — Gesture Recognizers (Tap, LongPress, Pan, Swipe)', () => {
 
     expect(lastPanDx).toBeLessThanOrEqual(-150);
     expect(swipeDir).toBe('left');
+  });
+
+  it('fires Tap after a long hold when onLongPress reports the long press unhandled (RN Pressable onPress-only)', () => {
+    const taps: TapGestureEvent[] = [];
+    const longPresses: LongPressGestureEvent[] = [];
+    const gr = new GestureRecognizer({
+      onTap: (e) => taps.push(e),
+      onLongPress: (e) => {
+        longPresses.push(e);
+        return false;
+      },
+    });
+
+    gr.pointerDown(20, 20, 0);
+    gr.tick(750);
+    gr.pointerUp(20, 20, 760);
+    expect(longPresses.length).toBe(1);
+    expect(taps.length).toBe(1);
+
+    // No onLongPress callback at all: the hold is unhandled, so release is still a Tap.
+    const tapsWithoutHandler: TapGestureEvent[] = [];
+    const bare = new GestureRecognizer({ onTap: (e) => tapsWithoutHandler.push(e) });
+    bare.pointerDown(20, 20, 0);
+    bare.pointerUp(20, 20, 750);
+    expect(tapsWithoutHandler.length).toBe(1);
+  });
+
+  it('decays release velocity to ~0 after the finger pauses, so a paused fast drag is not a Swipe', () => {
+    const swipes: SwipeGestureEvent[] = [];
+    const ends: PanGestureEvent[] = [];
+    const gr = new GestureRecognizer({
+      onSwipe: (e) => swipes.push(e),
+      onPanEnd: (e) => ends.push(e),
+    });
+
+    gr.pointerDown(0, 0, 0);
+    gr.pointerMove(30, 0, 16);
+    gr.pointerMove(80, 0, 32);
+    gr.pointerUp(80, 0, 1032);
+
+    expect(ends.length).toBe(1);
+    expect(ends[0]!.velocityX).toBe(0);
+    expect(swipes.length).toBe(0);
+  });
+
+  it('does not classify a slow drag past the distance threshold as a Swipe', () => {
+    const swipes: SwipeGestureEvent[] = [];
+    const gr = new GestureRecognizer({ onSwipe: (e) => swipes.push(e) });
+
+    gr.pointerDown(0, 0, 0);
+    for (let i = 1; i <= 70; i++) gr.pointerMove(i, 0, i * 43);
+    gr.pointerUp(70, 0, 3020);
+
+    expect(swipes.length).toBe(0);
   });
 });
 

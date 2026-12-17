@@ -114,6 +114,25 @@ describe('ScrollView Inertial Physics & Rubber-Banding', () => {
     expect(steps).toBeLessThan(300);
   });
 
+  test('rubber-band drag is path-independent and dragging back retraces the band', () => {
+    const single = applyRubberBandDrag(0, -300, 0, 1000, 800);
+    let stepped = 0;
+    for (let i = 0; i < 30; i++) stepped = applyRubberBandDrag(stepped, -10, 0, 1000, 800);
+    expect(single).toBeCloseTo(applyRubberBand(-300, 800), 2);
+    expect(stepped).toBeCloseTo(single, 1);
+
+    // Dragging back 100 of the 300px finger overscroll leaves 200px of raw overscroll.
+    const back = applyRubberBandDrag(single, 100, 0, 1000, 800);
+    expect(back).toBeLessThan(0);
+    expect(back).toBeCloseTo(applyRubberBand(-200, 800), 2);
+    expect(applyRubberBandDrag(back, 200, 0, 1000, 800)).toBeCloseTo(0, 2);
+
+    const top = applyRubberBandDrag(1000, 150, 0, 1000, 800);
+    let topStepped = 1000;
+    for (let i = 0; i < 15; i++) topStepped = applyRubberBandDrag(topStepped, 10, 0, 1000, 800);
+    expect(topStepped).toBeCloseTo(top, 1);
+  });
+
   test('handles malformed inputs: extreme flick velocities, NaN/Infinity, and non-positive viewport', () => {
     const extremePos = stepScrollMomentum(
       {
@@ -232,6 +251,40 @@ describe('FlatList Viewport Virtualization & Skia Paint Culling', () => {
       itemSize: 64,
     });
     expect(negVp.visibleCount).toBe(0);
+  });
+
+  test('computeVirtualWindow reuses cached prefix sums for variable item sizes (O(log N) per query)', () => {
+    const itemCount = 100_000;
+    const rawSizes = Array.from({ length: itemCount }, (_, i) => 40 + (i % 7) * 4);
+    let reads = 0;
+    const sizes = new Proxy(rawSizes, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) reads += 1;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const query = (scrollOffset: number) =>
+      computeVirtualWindow({ itemCount, scrollOffset, viewportSize: 800, itemSize: sizes, gap: 2, overscan: 0, headerSize: 10 });
+
+    const first = query(0);
+    expect(first.startIndex).toBe(0);
+    reads = 0;
+    const deep = query(2_500_000);
+    expect(reads).toBeLessThanOrEqual(64);
+
+    // Matches a direct linear scan of item offsets.
+    let cursor = 10;
+    let expectedStart = -1;
+    let expectedEnd = -1;
+    for (let i = 0; i < itemCount; i++) {
+      const end = cursor + rawSizes[i]!;
+      if (expectedStart < 0 && end >= 2_500_000) expectedStart = i;
+      if (cursor <= 2_500_800) expectedEnd = i;
+      cursor = end + (i < itemCount - 1 ? 2 : 0);
+    }
+    expect(deep.startIndex).toBe(expectedStart);
+    expect(deep.endIndex).toBe(expectedEnd);
+    expect(deep.totalContentSize).toBe(cursor);
   });
 
   test('1,000-row FlatList virtualizes layout and paints <= 30 nodes per frame, updating window on scroll', async () => {

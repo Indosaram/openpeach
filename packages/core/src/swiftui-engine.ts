@@ -8,7 +8,7 @@
  * Zero app-specific identifiers or hardcoded screen layouts.
  */
 
-import type { SceneNodeInput, TimingAnimationConfig, TimingEasing, VectorDrawList, VectorOp } from './scene.ts';
+import type { SceneNodeInput, TimingAnimationConfig, TimingEasing, VectorDrawList, VectorDrawOp } from './scene.ts';
 import {
   buildIOSAlertDialog,
   buildIOSSheetCard,
@@ -30,6 +30,21 @@ import {
   type SemanticColorTokens,
   type ThemeEnvironment,
 } from './theme-tokens.ts';
+import { resolveDevicePreset } from './device-presets.ts';
+
+/** The SwiftUI engine renders iOS chrome for the default iPhone preset. */
+const IPHONE_PRESET = resolveDevicePreset();
+
+/**
+ * SwiftUI's default `.shadow` color: `Color(.sRGBLinear, white: 0, opacity: 0.33)`
+ * (documented default of `View.shadow(color:radius:x:y:)`).
+ */
+const SWIFTUI_DEFAULT_SHADOW_COLOR = 'rgba(0, 0, 0, 0.33)';
+
+/** Swift's default `FloatingPointRoundingRule` for `.rounded()`: `.toNearestOrAwayFromZero`. */
+function roundToNearestOrAwayFromZero(value: number): number {
+  return Math.sign(value) * Math.round(Math.abs(value));
+}
 
 export interface SwiftUISceneStyle {
   width?: number;
@@ -71,6 +86,14 @@ export interface SwiftUIScenePayload {
   app: string;
   screen?: string;
   root: SwiftUISceneNode;
+  /** Runtime-root metadata emitted by `OpenPeachRuntimeRoot.renderSceneJSON` (counters, pending `withAnimation`). */
+  runtime?: {
+    initCount?: number;
+    renderCount?: number;
+    eventCount?: number;
+    lastEventType?: string;
+    activeAnimation?: Record<string, unknown>;
+  };
 }
 
 export interface ResolvedImageAsset {
@@ -86,9 +109,9 @@ export interface ResolvedImageAsset {
 export type SwiftUIImageResolver = (imageName: string) => ResolvedImageAsset | null;
 
 export interface SwiftUILowerOptions {
-  /** Logical viewport width in points (default 402 for iPhone 17 Pro). */
+  /** Logical viewport width in points (default: the iPhone 17 Pro preset width). */
   width?: number;
-  /** Logical viewport height in points (default 874 for iPhone 17 Pro). */
+  /** Logical viewport height in points (default: the iPhone 17 Pro preset height). */
   height?: number;
   /** Optional resolver mapping SwiftUI `Image("name")` to local path, bytes, and intrinsic pt size. */
   resolveImage?: SwiftUIImageResolver;
@@ -799,7 +822,6 @@ function lowerSwiftUIImage(
   const imgW = isResizable ? (node.style?.width ?? containerWidth) : (node.style?.width ?? intrinsicW);
   const imgH = isResizable ? (node.style?.height ?? intrinsicH) : (node.style?.height ?? intrinsicH);
 
-  const offsetX = node.style?.offsetX ?? 0;
   const offsetY = node.style?.offsetY ?? 0;
   const paddingBottom = node.style?.paddingBottom ?? 0;
   const shadowRadius = node.style?.shadowRadius ?? 0;
@@ -816,82 +838,96 @@ function lowerSwiftUIImage(
     const strokeDiameter = circleDiameter + strokeWidth;
     const strokeRadius = strokeDiameter / 2;
 
-    // SwiftUI centers clipped circular image horizontally in container;
-    // when intrinsic width is odd @2x (e.g. 767pt in 402pt), subpixel centering is -1/6pt.
-    const oddHalfPxAdjust = (Math.round(imgW) % 2 !== 0 && containerWidth % 2 === 0) ? -1 / 6 : 0;
-    const circleTranslateX = (containerWidth - circleDiameter) / 2 + oddHalfPxAdjust + offsetX;
+    // SwiftUI centers the clipped circle in its container. Measured on the iOS 27.2 oracle
+    // (g1-landmarks-sim-detail.png, least-squares fit of the stroke edges) the circle centre sits
+    // at exactly containerWidth / 2, with no odd-width subpixel shift.
+    // `.offset` is applied to the returned wrapper by applySwiftUIAnimationAndTransforms and
+    // reaches these children through the inherited scene transform; each child below carries
+    // only its translation relative to its parent.
+    const circleTranslateX = (containerWidth - circleDiameter) / 2;
     // SwiftUI ScrollView/VStack default 8pt inter-item spacing when offsetY < 0
     const defaultVSpacing = offsetY < 0 ? 8 : 0;
-    const circleTranslateY = defaultVSpacing + offsetY;
+    const circleTranslateY = defaultVSpacing;
     const layoutContribution = Math.max(0, circleDiameter + paddingBottom + defaultVSpacing);
 
-    const imageNode: SceneNodeInput = {
-      type: 'Image',
-      testID: 'detail-circle-image',
-      imagePath: resolved?.imagePath,
-      imageBytes: resolved?.imageBytes,
-      imageBase64: resolved?.imageBase64,
-      contentMode: 'cover',
+    // SwiftUI applies `.shadow` (without `.compositingGroup()`) to every layer underneath it, so the
+    // clipped image disk and the stroke ring each cast their own shadow; the ring's also falls inward
+    // over the image. Measured on g1-landmarks-sim-detail.png this two-layer model reproduces the
+    // oracle's falloff with sigma equal to the modifier radius (the renderer's blur sigma is half of
+    // `shadowRadius`, hence the doubling).
+    const layerShadow: SceneNodeInput['style'] =
+      shadowRadius > 0
+        ? {
+            shadowColor: SWIFTUI_DEFAULT_SHADOW_COLOR,
+            shadowRadius: shadowRadius * 2,
+            shadowOffsetX: 0,
+            shadowOffsetY: 0,
+          }
+        : {};
+    // SwiftUI lays the Image out at its full intrinsic frame and rounds that frame to the device
+    // pixel grid (Swift's default `.rounded()`), while `.clipShape(Circle())` and the stroke overlay
+    // are vector paths at the unrounded position. Measured on g1-landmarks-sim-detail.png: the
+    // 767pt frame at -547.5px draws its bitmap at -548px, the clip and stroke stay centred.
+    // The wrapper spans the container from its leading edge, so the frame's x is relative to it.
+    const imageFrameX = (containerWidth - imgW) / 2;
+    const deviceScale = IPHONE_PRESET.scale;
+    const roundedImageFrameX = roundToNearestOrAwayFromZero(imageFrameX * deviceScale) / deviceScale;
+    const clipNode: SceneNodeInput = {
+      type: 'View',
+      testID: 'detail-circle-clip',
       style: {
         width: circleDiameter,
         height: circleDiameter,
         borderRadius: circleRadius,
         cornerCurve: 'circular',
+        overflow: 'hidden',
         translateX: circleTranslateX,
         translateY: circleTranslateY,
+        ...layerShadow,
       },
-      children:
-        strokeColor && strokeWidth > 0
-          ? [
-              {
-                type: 'View',
-                testID: 'detail-circle-stroke',
-                style: {
-                  width: strokeDiameter,
-                  height: strokeDiameter,
-                  borderRadius: strokeRadius,
-                  cornerCurve: 'circular',
-                  borderColor: strokeColor,
-                  borderWidth: strokeWidth,
-                  translateX: circleTranslateX - strokeWidth / 2,
-                  translateY: circleTranslateY - strokeWidth / 2,
-                },
-              },
-            ]
-          : [],
-    };
-
-    if (shadowRadius > 0) {
-      return {
-        type: 'View',
-        testID: 'detail-circle-image-wrapper',
-        style: {
-          width: containerWidth,
-          height: layoutContribution,
-          overflow: 'visible',
+      children: [
+        {
+          type: 'Image',
+          testID: 'detail-circle-image',
+          imagePath: resolved?.imagePath,
+          imageBytes: resolved?.imageBytes,
+          imageBase64: resolved?.imageBase64,
+          contentMode: 'cover',
+          style: {
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            width: imgW,
+            height: imgH,
+            // Frame position relative to the clip (which sits at circleTranslateX in the wrapper)
+            translateX: roundedImageFrameX - circleTranslateX,
+            translateY: (circleDiameter - imgH) / 2,
+          },
         },
-        children: [
-          {
+      ],
+    };
+    const strokeNode: SceneNodeInput | null =
+      strokeColor && strokeWidth > 0
+        ? {
             type: 'View',
-            testID: 'detail-circle-shadow-caster',
+            testID: 'detail-circle-stroke',
+            // Overlay: drawn over the clip at the same origin, not stacked below it
             style: {
+              position: 'absolute',
+              left: 0,
+              top: 0,
               width: strokeDiameter,
               height: strokeDiameter,
               borderRadius: strokeRadius,
               cornerCurve: 'circular',
-              backgroundColor: strokeColor ?? '#FFFFFF',
-              shadowColor: 'rgba(0, 0, 0, 0.36)',
-              shadowRadius: shadowRadius * 2,
-              shadowOffsetX: 0,
-              shadowOffsetY: 0,
+              borderColor: strokeColor,
+              borderWidth: strokeWidth,
               translateX: circleTranslateX - strokeWidth / 2,
               translateY: circleTranslateY - strokeWidth / 2,
+              ...layerShadow,
             },
-            children: [imageNode],
-          },
-        ],
-      };
-    }
+          }
+        : null;
 
     return {
       type: 'View',
@@ -901,7 +937,7 @@ function lowerSwiftUIImage(
         height: layoutContribution,
         overflow: 'visible',
       },
-      children: [imageNode],
+      children: strokeNode ? [clipNode, strokeNode] : [clipNode],
     };
   }
 
@@ -916,8 +952,6 @@ function lowerSwiftUIImage(
       width: imgW,
       height: imgH,
       borderRadius: node.style?.borderRadius ?? 0,
-      translateX: offsetX,
-      translateY: offsetY,
     },
   };
 }
@@ -1326,16 +1360,18 @@ function lowerSwiftUIHStack(
                 : undefined,
           color: resolveThemedColor(child.style?.color, rt.tokens.label, rt.theme.colorScheme),
           textAlign: isRightOfSpacer ? 'right' : 'left',
-          translateX,
           __dynamicTypeScaled: true,
         },
       });
     } else if (child.type === 'Button' || child.type === 'Label') {
-      loweredChildren.push(lowerSwiftUIButtonOrLabel(child, translateX, rt));
+      // Children inherit the row's translateX through the scene transform chain.
+      loweredChildren.push(lowerSwiftUIButtonOrLabel(child, 0, rt));
     } else if (child.type === 'Image') {
-      loweredChildren.push(lowerSwiftUIImage(child, containerWidth, options, rt));
+      loweredChildren.push(
+        applySwiftUIAnimationAndTransforms(lowerSwiftUIImage(child, containerWidth, options, rt), child)
+      );
     } else {
-      loweredChildren.push(lowerGenericSwiftUINode(child, containerWidth, translateX, options, rt));
+      loweredChildren.push(lowerGenericSwiftUINode(child, containerWidth, 0, options, rt));
     }
   }
 
@@ -1368,8 +1404,9 @@ function lowerSwiftUIVStack(
   const padBottom = node.style?.paddingBottom ?? 16;
   const innerWidth = Math.max(0, containerWidth - padLeft - padRight);
 
+  // Children inherit the stack's translateX through the scene transform chain.
   const children = (node.children ?? []).map((child) =>
-    lowerGenericSwiftUINode(child, innerWidth, translateX, options, rt)
+    lowerGenericSwiftUINode(child, innerWidth, 0, options, rt)
   );
 
   return {
@@ -2047,7 +2084,7 @@ function lowerSwiftUIChart(
   const legendHeight = showLegend ? 24 : 0;
 
   const hasSectorMarks = marks.some((m) => m.kind === 'sector');
-  const ops: VectorOp[] = [];
+  const ops: VectorDrawOp[] = [];
   const overlayChildren: SceneNodeInput[] = [];
   const gridColor = rt.isDark ? '#38383A' : '#E5E5EA';
   const axisLabelColor = rt.isDark ? '#AEAEB2' : '#6C6C70';
@@ -2721,7 +2758,7 @@ function lowerGenericSwiftUINode(
           longitudeDelta: lonDelta,
         },
         style: {
-          width: options.width ?? 402,
+          width: options.width ?? IPHONE_PRESET.width,
           height: mapHeight,
           backgroundColor: resolveThemedColor(
             node.style?.backgroundColor,
@@ -2862,9 +2899,10 @@ function lowerGenericSwiftUINode(
           flexDirection: 'column',
           width: containerWidth,
           backgroundColor: resolveSemanticColor(node.style?.backgroundColor, rt.theme.colorScheme),
+          translateX,
         },
         children: (node.children ?? []).map((child) =>
-          lowerGenericSwiftUINode(child, containerWidth, translateX, options, rt)
+          lowerGenericSwiftUINode(child, containerWidth, 0, options, rt)
         ),
       };
       break;
@@ -3585,8 +3623,8 @@ export function lowerSwiftUIScene(
   payload: SwiftUIScenePayload,
   options: SwiftUILowerOptions = {}
 ): SceneNodeInput {
-  const width = options.width ?? 402;
-  const height = options.height ?? 874;
+  const width = options.width ?? IPHONE_PRESET.width;
+  const height = options.height ?? IPHONE_PRESET.height;
   const rt = resolveLowerTheme(options);
 
   // Handle TabView root (supports nested NavigationStack per tab + iOS bottom tab bar)
@@ -3749,15 +3787,17 @@ export function lowerSwiftUIScene(
   }
   const loweredContent = lowerGenericSwiftUINode(content, width, 0, options, rt);
   if (isCompactCenteredRoot) {
-    // SwiftUI centers standalone root views inside the safe area (top 62pt, bottom 34pt)
+    // SwiftUI centers standalone root views inside the safe area. The status bar node above already
+    // occupies statusBarHeight, so this container covers the rest and pads to the safe-area edges.
+    const { safeArea, statusBarHeight } = IPHONE_PRESET;
     children.push({
       type: 'View',
       testID: 'swiftui-safearea-center',
       style: {
         width,
-        height: Math.max(100, height - 54),
-        paddingTop: 8,
-        paddingBottom: 34,
+        height: Math.max(100, height - statusBarHeight),
+        paddingTop: safeArea.top - statusBarHeight,
+        paddingBottom: safeArea.bottom,
         justifyContent: 'center',
         alignItems: 'center',
       },

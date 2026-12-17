@@ -332,6 +332,55 @@ describe('Todo 3: Keyboard Input, Focus Tree, Caret/Selection & TextInput Bridge
     expect(app.getValue()).toBe('abc');
   });
 
+  test('edits by grapheme cluster: emoji, ZWJ families, and combining marks never leave partial clusters', () => {
+    const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
+    const eAcute = 'e\u0301';
+    const hasLoneSurrogate = (text: string) =>
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+    const edit = (text: string) => {
+      const fm = new FocusManager();
+      const node: any = { type: 'TextInput', text, children: [] };
+      fm.focus(node, 'id:t', 0);
+      return { fm, node, key: (key: string, shiftKey = false) => fm.handleKeyDown(node, { key, shiftKey }, 0) };
+    };
+
+    const emoji = edit('hi\u{1F600}');
+    expect(emoji.key('Backspace').text).toBe('hi');
+
+    const zwj = edit(`a${family}`);
+    const afterZwj = zwj.key('Backspace');
+    expect(afterZwj.text).toBe('a');
+    expect(afterZwj.selectionStart).toBe(1);
+
+    const combining = edit(`caf${eAcute}`);
+    expect(combining.key('Backspace').text).toBe('caf');
+
+    // Caret movement steps over whole clusters; indices stay in UTF-16 units.
+    const nav = edit(`x${family}y`);
+    expect(nav.key('ArrowLeft').selectionStart).toBe(1 + family.length);
+    expect(nav.key('ArrowLeft').selectionStart).toBe(1);
+    const fwd = nav.key('Delete');
+    expect(fwd.text).toBe('xy');
+    expect(hasLoneSurrogate(fwd.text)).toBe(false);
+
+    const sel = edit(`${eAcute}\u{1F600}`);
+    sel.key('Home');
+    const extended = sel.key('ArrowRight', true);
+    expect(extended.selectionEnd).toBe(eAcute.length);
+
+    // A selection placed inside a cluster is snapped outward before editing.
+    const split = edit(`a\u{1F600}b`);
+    split.fm.setSelection(2, 2, 4);
+    const snapped = split.key('Backspace');
+    expect(snapped.text).toBe('ab');
+    expect(hasLoneSurrogate(snapped.text)).toBe(false);
+
+    // Single-grapheme key payloads outside the BMP are inserted; named keys are not.
+    const typed = edit('ab');
+    expect(typed.key('\u{1F600}').text).toBe('ab\u{1F600}');
+    expect(typed.key('Tab').handled).toBe(false);
+  });
+
   test('renders focused TextInput with visible focus ring, text, and Skia caret to PNG', async () => {
     const restore = await installSkiaTextMeasurer();
     try {

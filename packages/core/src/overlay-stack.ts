@@ -7,6 +7,7 @@
 
 import type { SceneNodeInput } from './scene.ts';
 import { buildIOSBackdrop } from './ios-chrome.ts';
+import { resolveDevicePreset } from './device-presets.ts';
 
 // ============================================================================
 // 1. Overlay Z-Order Stack & Hit-Test Trapping Composition
@@ -114,10 +115,10 @@ export function composeSceneWithOverlays(
 
   const width =
     options.width ??
-    (typeof baseScene.style?.width === 'number' ? baseScene.style.width : 402);
+    (typeof baseScene.style?.width === 'number' ? baseScene.style.width : resolveDevicePreset().width);
   const height =
     options.height ??
-    (typeof baseScene.style?.height === 'number' ? baseScene.style.height : 874);
+    (typeof baseScene.style?.height === 'number' ? baseScene.style.height : resolveDevicePreset().height);
 
   const overlayNodes: SceneNodeInput[] = entries.map((entry, idx) => {
     const zIndex = entry.zIndex ?? DEFAULT_BASE_Z_INDEX[entry.kind] + idx * 10;

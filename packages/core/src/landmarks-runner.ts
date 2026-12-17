@@ -27,6 +27,10 @@ import {
   type SwiftUISceneStyle,
 } from './swiftui-engine.ts';
 import { renderTileMapWithSkia, type MapRegion } from './map-renderer.ts';
+import { resolveDevicePreset } from './device-presets.ts';
+
+/** Landmarks is rendered and graded on the default iPhone preset. */
+const LANDMARKS_DEVICE = resolveDevicePreset();
 
 export type { SwiftUISceneStyle, SwiftUISceneNode, SwiftUIScenePayload };
 
@@ -408,8 +412,8 @@ export function buildLandmarksSceneNode(
   assetsRoot: string
 ): SceneNodeInput {
   return lowerSwiftUIScene(payload, {
-    width: 402,
-    height: 874,
+    width: LANDMARKS_DEVICE.width,
+    height: LANDMARKS_DEVICE.height,
     resolveImage: createXcassetsImageResolver(assetsRoot),
   });
 }
@@ -452,12 +456,12 @@ export async function renderLandmarksAppWithSkia(
   const sceneInput = buildLandmarksSceneNode(built.scene, assetsRoot);
   const mapViewNode = findSceneInputByTestID(sceneInput, 'detail-map-view');
   if (mapViewNode && mapViewNode.mapRegion && typeof mapViewNode.mapRegion === 'object') {
-    const mapW = typeof mapViewNode.style?.width === 'number' ? mapViewNode.style.width : 402;
+    const mapW = typeof mapViewNode.style?.width === 'number' ? mapViewNode.style.width : LANDMARKS_DEVICE.width;
     const mapH = typeof mapViewNode.style?.height === 'number' ? mapViewNode.style.height : 300;
     const tileMap = await renderTileMapWithSkia({
       width: mapW,
       height: mapH,
-      scale: 3,
+      scale: LANDMARKS_DEVICE.scale,
       region: mapViewNode.mapRegion as MapRegion,
       style: 'apple-light',
       cacheDir: path.join(projectRoot, '.cache', 'map-tiles'),
@@ -473,11 +477,16 @@ export async function renderLandmarksAppWithSkia(
   const restoreMeasurer = await installSkiaTextMeasurer();
   let renderResult: SkiaRenderResult;
   try {
-    const layout = computeLayout(sceneInput, { x: 0, y: 0, width: 402, height: 874 });
+    const layout = computeLayout(sceneInput, {
+      x: 0,
+      y: 0,
+      width: LANDMARKS_DEVICE.width,
+      height: LANDMARKS_DEVICE.height,
+    });
     renderResult = await renderSceneWithSkia(layout, {
-      width: 402,
-      height: 874,
-      scale: 3,
+      width: LANDMARKS_DEVICE.width,
+      height: LANDMARKS_DEVICE.height,
+      scale: LANDMARKS_DEVICE.scale,
       backgroundColor: bg,
     });
   } finally {

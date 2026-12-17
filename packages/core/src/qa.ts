@@ -9,6 +9,7 @@ import { FrameLoop, type FrameSnapshot } from './frameloop.ts';
 import {
   buildAccessibilityTree,
   findByTestId,
+  getVisualRectInScene,
   type AccessibilityNode,
   type LayoutNode,
 } from './scene.ts';
@@ -45,11 +46,10 @@ export class QARunner {
       if (!node) {
         throw new Error(`QARunner.tap: element with testID="${testIDOrPoint}" not found`);
       }
-      const r = node.presentationRect;
-      const tx = node.presentationTransform?.translateX ?? 0;
-      const ty = node.presentationTransform?.translateY ?? 0;
-      x = r.x + tx + r.width / 2;
-      y = r.y + ty + r.height / 2;
+      // Tap the on-screen center: the node's rect under its own and its ancestors' transforms
+      const r = getVisualRectInScene(this.loop.scene, node)!;
+      x = r.x + r.width / 2;
+      y = r.y + r.height / 2;
       targetLabel = testIDOrPoint;
     } else {
       x = testIDOrPoint.x;

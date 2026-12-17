@@ -15,6 +15,8 @@ extern "C" {
 
 /**
  * Steps a damped harmonic oscillator (Core Animation style spring).
+ * `dt` is integrated in equal semi-implicit Euler substeps of at most 1/120s and
+ * capped at 0.25s; `dt <= 0` (or NaN) leaves value/velocity unchanged.
  * Returns 1 if the spring has settled within `precision`, otherwise 0.
  */
 OPENPEACH_API int op_step_spring(

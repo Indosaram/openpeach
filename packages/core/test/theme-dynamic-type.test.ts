@@ -392,14 +392,19 @@ describe('Todo 19: Dark Mode semantic tokens, useColorScheme, and Dynamic Type s
       );
     }
 
-    const root = createOpenPeachRoot({ width: 393, height: 852 });
+    const root = createOpenPeachRoot();
+    const layoutRootTree = () => {
+      const tree = root.getSceneTree();
+      if (!tree) throw new Error('ThemeConsumer rendered no scene tree');
+      return computeLayout(tree);
+    };
     try {
       flushSync(() => {
         root.render(React.createElement(ThemeConsumer));
       });
       expect(Appearance.getColorScheme()).toBe('light');
       expect(renderedSchemes[renderedSchemes.length - 1]).toBe('light');
-      let box = findByTestId(computeLayout(root.getSceneTree()), 'rn-theme-box');
+      let box = findByTestId(layoutRootTree(), 'rn-theme-box');
       expect(box?.style?.backgroundColor).toBe('#FFFFFF');
 
       // Flip to Dark Mode + 1.3x Dynamic Type
@@ -410,9 +415,9 @@ describe('Todo 19: Dark Mode semantic tokens, useColorScheme, and Dynamic Type s
       expect(Appearance.getColorScheme()).toBe('dark');
       expect(renderedSchemes[renderedSchemes.length - 1]).toBe('dark');
       expect(renderedScales[renderedScales.length - 1]).toBe(1.3);
-      box = findByTestId(computeLayout(root.getSceneTree()), 'rn-theme-box');
+      box = findByTestId(layoutRootTree(), 'rn-theme-box');
       expect(box?.style?.backgroundColor).toBe('#000000');
-      const label = findByTestId(computeLayout(root.getSceneTree()), 'rn-theme-label');
+      const label = findByTestId(layoutRootTree(), 'rn-theme-label');
       expect(label?.style?.color).toBe('#FFFFFF');
       expect(label?.style?.fontSize).toBeCloseTo(20.8, 1);
 

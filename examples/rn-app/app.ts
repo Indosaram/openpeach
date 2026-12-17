@@ -20,6 +20,7 @@ import {
   registerNativeModule,
   type SceneNode,
 } from '../../packages/react-native/src/index.ts';
+import { renderEnvironmentForDevice, type RenderEnvironment } from '../../packages/core/src/frameloop.ts';
 
 export interface FeedItem {
   id: string;
@@ -41,7 +42,7 @@ export interface ReactNativeAppState {
 
 export interface ReactNativeAppInstance {
   state: ReactNativeAppState;
-  render: () => SceneNode;
+  render: (environment?: RenderEnvironment) => SceneNode;
 }
 
 interface DeviceBridgeModule extends Record<string, unknown> {
@@ -74,10 +75,7 @@ function ensureDeviceBridgeModule(): DeviceBridgeModule {
 
 const styles = StyleSheet.create({
   root: {
-    width: 393,
-    height: 852,
     backgroundColor: '#0F172A',
-    paddingTop: 58,
     paddingHorizontal: 18,
     gap: 12,
   },
@@ -277,7 +275,7 @@ export function createReactNativeApp(): ReactNativeAppInstance {
     state.cardScale = Math.round(scaleAnim.getValue() * 1000) / 1000;
   }
 
-  function render(): SceneNode {
+  function render(environment: RenderEnvironment = renderEnvironmentForDevice()): SceneNode {
     const info = bridge.getPlatformInfo();
     const visibleItems =
       state.selectedFilter === 'Active'
@@ -285,7 +283,13 @@ export function createReactNativeApp(): ReactNativeAppInstance {
         : state.items;
 
     return View(
-      { testID: 'rn-app-root', style: styles.root },
+      {
+        testID: 'rn-app-root',
+        style: [
+          styles.root,
+          { width: environment.width, height: environment.height, paddingTop: environment.safeArea.top },
+        ],
+      },
 
       // Navigation Header
       View(

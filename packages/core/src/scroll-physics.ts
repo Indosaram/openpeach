@@ -108,15 +108,32 @@ export function applyRubberBand(
 ): number {
   if (!Number.isFinite(overscroll) || overscroll === 0) return 0;
   const d = Number.isFinite(dimension) && dimension > 0 ? dimension : 100;
-  const c = Number.isFinite(factor) && factor > 0 ? Math.min(factor, 1) : 0.55;
-  const abs = Math.abs(overscroll);
-  const banded = (1 - 1 / ((abs * c) / d + 1)) * d;
-  return round3(Math.sign(overscroll) * banded);
+  return round3(rubberBand(overscroll, d, sanitizeRubberBandFactor(factor)));
+}
+
+function sanitizeRubberBandFactor(factor: number): number {
+  return Number.isFinite(factor) && factor > 0 ? Math.min(factor, 1) : 0.55;
+}
+
+/** Unrounded `applyRubberBand` for a sanitized dimension `d` and factor `c`. */
+function rubberBand(overscroll: number, d: number, c: number): number {
+  return Math.sign(overscroll) * (1 - 1 / ((Math.abs(overscroll) * c) / d + 1)) * d;
+}
+
+/** Inverse of `rubberBand`: the raw finger overscroll that bands to `banded` (|banded| < d). */
+function inverseRubberBand(banded: number, d: number, c: number): number {
+  const abs = Math.abs(banded);
+  return (Math.sign(banded) * (d / c) * abs) / (d - abs);
 }
 
 /**
  * Applies a raw drag delta to a scroll offset, introducing rubber-band resistance
  * whenever dragging past `minScroll` or `maxScroll`.
+ *
+ * Path-independent: the current overscroll is mapped back through the inverse band to
+ * the raw (unbanded) finger position, the delta is added in raw space, and the band is
+ * re-applied. One 300px drag and thirty 10px drags land on the same offset, and dragging
+ * back retraces the band instead of moving content 1:1.
  */
 export function applyRubberBandDrag(
   currentOffset: number,
@@ -134,37 +151,21 @@ export function applyRubberBandDrag(
 
   if (safeDelta === 0) return safeOffset;
 
-  const rawNext = safeOffset + safeDelta;
-  if (rawNext >= safeMin && rawNext <= safeMax) {
-    return round3(rawNext);
-  }
+  const c = sanitizeRubberBandFactor(factor);
+  const maxOverscroll = safeViewport * 0.85;
+  const rawOffset =
+    safeOffset < safeMin
+      ? safeMin + inverseRubberBand(Math.max(safeOffset - safeMin, -maxOverscroll), safeViewport, c)
+      : safeOffset > safeMax
+        ? safeMax + inverseRubberBand(Math.min(safeOffset - safeMax, maxOverscroll), safeViewport, c)
+        : safeOffset;
+  const rawNext = rawOffset + safeDelta;
 
-  // If already in bounds and crossing boundary, rubber-band the excess portion
   if (rawNext < safeMin) {
-    if (safeOffset >= safeMin) {
-      const excess = rawNext - safeMin;
-      return round3(safeMin + applyRubberBand(excess, safeViewport, factor));
-    }
-    // Already in negative overscroll: damp further pulling, allow direct return toward minScroll
-    if (safeDelta < 0) {
-      const currentOverscroll = safeMin - safeOffset;
-      const resistance = 1 / (1 + (currentOverscroll * factor) / safeViewport);
-      const next = safeOffset + safeDelta * factor * resistance;
-      return round3(Math.max(safeMin - safeViewport * 0.85, next));
-    }
-    return round3(rawNext);
+    return round3(safeMin + Math.max(-maxOverscroll, rubberBand(rawNext - safeMin, safeViewport, c)));
   }
-
-  // rawNext > safeMax
-  if (safeOffset <= safeMax) {
-    const excess = rawNext - safeMax;
-    return round3(safeMax + applyRubberBand(excess, safeViewport, factor));
-  }
-  if (safeDelta > 0) {
-    const currentOverscroll = safeOffset - safeMax;
-    const resistance = 1 / (1 + (currentOverscroll * factor) / safeViewport);
-    const next = safeOffset + safeDelta * factor * resistance;
-    return round3(Math.min(safeMax + safeViewport * 0.85, next));
+  if (rawNext > safeMax) {
+    return round3(safeMax + Math.min(maxOverscroll, rubberBand(rawNext - safeMax, safeViewport, c)));
   }
   return round3(rawNext);
 }
@@ -274,6 +275,33 @@ export function stepScrollMomentum(
   };
 }
 
+const DEFAULT_ITEM_SIZE = 48;
+
+/**
+ * Prefix sums of sanitized per-item extents, cached per `itemSize` array identity so
+ * repeated window queries over the same (immutable) size array are O(log N), not O(N).
+ * `prefix[i]` is the summed extent of items `[0, i)`.
+ */
+const itemSizePrefixCache = new WeakMap<ReadonlyArray<number>, Float64Array>();
+
+function getItemSizePrefix(sizes: ReadonlyArray<number>): Float64Array {
+  let prefix = itemSizePrefixCache.get(sizes);
+  if (!prefix) {
+    prefix = new Float64Array(sizes.length + 1);
+    for (let i = 0; i < sizes.length; i++) {
+      prefix[i + 1] = prefix[i]! + Math.max(1, sanitizeNumber(sizes[i] ?? DEFAULT_ITEM_SIZE, DEFAULT_ITEM_SIZE));
+    }
+    itemSizePrefixCache.set(sizes, prefix);
+  }
+  return prefix;
+}
+
+/** Summed extent of items `[0, count)`; items past the array end use the default extent. */
+function prefixExtent(prefix: Float64Array, count: number): number {
+  const known = prefix.length - 1;
+  return count <= known ? prefix[count]! : prefix[known]! + (count - known) * DEFAULT_ITEM_SIZE;
+}
+
 /**
  * Computes the visible item index range `[startIndex, endIndex]` and spacer dimensions
  * for a virtualized list viewport `[scrollOffset - overscan, scrollOffset + viewportSize + overscan]`.
@@ -296,7 +324,7 @@ export function computeVirtualWindow(input: VirtualWindowInput): VirtualWindowRe
         : typeof input.itemSize === 'number'
           ? headerSize + itemCount * Math.max(1, sanitizeNumber(input.itemSize, 48)) + Math.max(0, itemCount - 1) * gap
           : headerSize +
-            input.itemSize.reduce((acc, s) => acc + Math.max(1, sanitizeNumber(s, 48)), 0) +
+            prefixExtent(getItemSizePrefix(input.itemSize), itemCount) +
             Math.max(0, itemCount - 1) * gap;
     return {
       startIndex: 0,
@@ -355,17 +383,11 @@ export function computeVirtualWindow(input: VirtualWindowInput): VirtualWindowRe
     };
   }
 
-  // Variable item sizes: compute prefix offsets and binary-search window bounds
-  const sizes = input.itemSize;
-  const offsets = new Float64Array(itemCount + 1);
-  let cursor = headerSize;
-  for (let i = 0; i < itemCount; i++) {
-    offsets[i] = cursor;
-    const sz = Math.max(1, sanitizeNumber(sizes[i] ?? 48, 48));
-    cursor += sz + (i < itemCount - 1 ? gap : 0);
-  }
-  offsets[itemCount] = cursor;
-  const totalContentSize = cursor;
+  // Variable item sizes: cached prefix sums + binary search over item start/end offsets
+  const prefix = getItemSizePrefix(input.itemSize);
+  const itemStart = (i: number) => headerSize + prefixExtent(prefix, i) + i * gap;
+  const itemEnd = (i: number) => headerSize + prefixExtent(prefix, i + 1) + i * gap;
+  const totalContentSize = itemEnd(itemCount - 1);
   const totalItemsExtent = totalContentSize - headerSize;
 
   if (windowEndPx < headerSize || windowStartPx > totalContentSize) {
@@ -388,8 +410,7 @@ export function computeVirtualWindow(input: VirtualWindowInput): VirtualWindowRe
   let startIndex = 0;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    const itemEnd = offsets[mid]! + Math.max(1, sanitizeNumber(sizes[mid] ?? 48, 48));
-    if (itemEnd >= windowStartPx) {
+    if (itemEnd(mid) >= windowStartPx) {
       startIndex = mid;
       hi = mid - 1;
     } else {
@@ -403,7 +424,7 @@ export function computeVirtualWindow(input: VirtualWindowInput): VirtualWindowRe
   let endIndex = startIndex;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    if (offsets[mid]! <= windowEndPx) {
+    if (itemStart(mid) <= windowEndPx) {
       endIndex = mid;
       lo = mid + 1;
     } else {
@@ -411,9 +432,8 @@ export function computeVirtualWindow(input: VirtualWindowInput): VirtualWindowRe
     }
   }
 
-  const leadingSpacerSize = Math.max(0, offsets[startIndex]! - headerSize);
-  const lastEnd = offsets[endIndex]! + Math.max(1, sanitizeNumber(sizes[endIndex] ?? 48, 48));
-  const trailingSpacerSize = Math.max(0, totalContentSize - lastEnd);
+  const leadingSpacerSize = Math.max(0, itemStart(startIndex) - headerSize);
+  const trailingSpacerSize = Math.max(0, totalContentSize - itemEnd(endIndex));
 
   return {
     startIndex,
