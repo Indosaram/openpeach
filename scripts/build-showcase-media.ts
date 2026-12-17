@@ -18,6 +18,8 @@ import path from 'node:path';
 const repoRoot = path.resolve(import.meta.dir, '..');
 const assetsDir = path.join(repoRoot, 'docs/assets');
 const fontsDir = path.join(repoRoot, 'packages/core/assets/fonts');
+// Light brand mark written by scripts/build-brand-assets.ts; the beat cards use the light theme.
+const brandMarkLight = fs.readFileSync(path.join(assetsDir, 'brand/openpeach-mark-light.svg'), 'utf8').trim();
 const dashboardUrl = (process.argv[2] ?? 'http://127.0.0.1:4517/').replace(/\/?$/, '/');
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-showcase-'));
 
@@ -90,7 +92,7 @@ p{margin:0 0 16px;font-size:12.5px;line-height:1.5;color:#52525B;}
   background:#0E0E10 url(/shot/${path.basename(beat.shot)}) no-repeat center/cover;}
 </style></head><body>
 <div class="copy">
-  <div class="brand"><svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="6" fill="#C35039"/><path d="M12 6.5C9.5 6.5 7.5 8.5 7.5 11.2C7.5 14.4 10.1 16.7 12 17.8C13.9 16.7 16.5 14.4 16.5 11.2C16.5 8.5 14.5 6.5 12 6.5Z" fill="#FFFFFF"/><path d="M12 6.5V17.8" stroke="#C35039" stroke-width="1.35" stroke-linecap="round"/></svg>OpenPeach</div>
+  <div class="brand">${brandMarkLight}OpenPeach</div>
   <div class="eyebrow">${String(index + 1).padStart(2, '0')} · ${beat.eyebrow}</div>
   <h2>${beat.title}</h2>
   <p>${beat.body}</p>

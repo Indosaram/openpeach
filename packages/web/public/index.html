@@ -26,6 +26,9 @@
     :root,
     [data-theme="dark"] {
       --surface-canvas: #0E0E10;
+      --mark-lit: #FF9473;
+      --mark-blush: #E8694A;
+      --mark-cut: var(--surface-canvas);
       --surface-panel: #131313;
       --surface-elevated: #1B1B1B;
       --surface-glass: rgba(14, 14, 16, 0.92);
@@ -60,6 +63,9 @@
 
     [data-theme="light"] {
       --surface-canvas: #F5F5F7;
+      --mark-lit: #E8795A;
+      --mark-blush: #C35039;
+      --mark-cut: var(--surface-canvas);
       --surface-panel: #FAFAFC;
       --surface-elevated: #FFFFFF;
       --surface-glass: rgba(245, 245, 247, 0.90);
@@ -1143,9 +1149,11 @@
   <header class="studio-topbar">
     <div class="topbar-left">
       <div class="brand-lockup">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--accent-peach)"/>
-          <path d="M9 16.5V7.5H13.2C15.1 7.5 16.3 8.6 16.3 10.3C16.3 12 15.1 13.1 13.2 13.1H11V16.5H9Z" fill="var(--ink-on-accent)"/>
+        <svg class="brand-mark" viewBox="0 0 64 64" width="20" height="20" aria-hidden="true">
+          <path d="M32 15.5C19.5 11.5 8.5 20.5 9.5 35.5C10.5 50.5 21.5 58.5 34 57.5C47 56.5 55.5 46 54.5 33C53.5 19.5 43 12 32 15.5Z" fill="var(--mark-lit)" />
+          <path d="M32 15.5C22.5 25 22 43 30.5 57.6C31.6 57.7 32.8 57.6 34 57.5C47 56.5 55.5 46 54.5 33C53.5 19.5 43 12 32 15.5Z" fill="var(--mark-blush)" />
+          <path d="M32 15.5C22.5 25 22 43 30.5 57.6" fill="none" stroke="var(--mark-cut)" stroke-width="3" stroke-linecap="round" />
+          <path d="M33 15C35 7.5 42 3.5 51 4.5C49.5 12.5 42 17 33 15Z" fill="var(--mark-blush)" />
         </svg>
         <span class="brand-wordmark">OpenPeach</span>
         <span class="brand-version">v1.1</span>

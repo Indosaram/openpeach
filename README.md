@@ -1,39 +1,64 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg" />
-  <img alt="OpenPeach — Bun-Powered Clean-Room Mobile UI Simulator" src="docs/assets/hero-light.svg" width="100%" />
-</picture>
+<a href="https://indosaram.github.io/openpeach/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/openpeach-mark.svg" />
+    <img src="docs/assets/brand/openpeach-mark-light.svg" alt="OpenPeach" width="84" height="84" />
+  </picture>
+</a>
+
+<h1>OpenPeach</h1>
+
+<h3>Run unmodified React Native/Expo and SwiftUI apps in the browser.<br />Zero mobile OS VM.</h3>
 
 <p>
-  <strong>Run unmodified React Native/Expo and SwiftUI apps directly in the browser — with zero mobile OS VM.</strong><br />
-  <code>Bun-Only</code> · <code>MIT</code> · <code>16/16 Apps &lt;1.0% Diff</code> · <code>368 Bun + 12 Swift Tests</code> · <code>1.79 MB Pack</code>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-E8694A?style=flat-square" /></a>
+  <img alt="Runtime: Bun" src="https://img.shields.io/badge/runtime-Bun-1B1B1B?style=flat-square&logo=bun&logoColor=white" />
+  <img alt="Parity: 16/16 apps under 1.0% pixel diff" src="https://img.shields.io/badge/parity-16%2F16%20apps%20%3C1.0%25%20diff-E8694A?style=flat-square" />
+  <img alt="Renderer: CanvasKit/Skia" src="https://img.shields.io/badge/renderer-CanvasKit%2FSkia-1B1B1B?style=flat-square" />
 </p>
 
 <p>
-  <a href="https://indosaram.github.io/openpeach/">Landing Page</a> ·
-  <a href="#visual-showcase">Showcase</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#capabilities">Capabilities</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#verified-parity-benchmarks">Benchmarks</a> ·
-  <a href="#2-tier-github-actions-ci">CI &amp; Repo</a>
+  <a href="https://indosaram.github.io/openpeach/"><strong>Landing page</strong></a> &nbsp;·&nbsp;
+  <a href="#quick-start"><strong>Quick start</strong></a> &nbsp;·&nbsp;
+  <a href="#visual-showcase">Showcase</a> &nbsp;·&nbsp;
+  <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
+  <a href="#verified-parity-benchmarks">Benchmarks</a>
 </p>
 
-<img src="docs/assets/openpeach-demo.gif" alt="OpenPeach 5-Beat Live Simulator Demo — RN/Expo, Light/Dark Switching, SceneTree Inspector, SwiftUI/SwiftWasm, and Static Share" width="94%" />
+<br />
 
-<p><sub><em>5-beat live showcase: unmodified React Native/Expo, Light/Dark switching, live SceneTree Layout Inspector, SwiftUI/SwiftWasm (<code>SwiftUI-Landmarks</code>), and Zero-Backend Static Share (<code>openpeach share --serve</code>).</em></sub></p>
+<a href="https://indosaram.github.io/openpeach/">
+  <img src="docs/assets/hero/openpeach-hero-readme.gif" alt="OpenPeach product intro: the wordmark, phones running unmodified React Native/Expo and SwiftUI apps, the SceneTree layers exploding apart and snapping back, and the 16/16 apps under 1.0% pixel diff result" width="100%" />
+</a>
+
+<br />
+
+```bash
+bunx openpeach run ./your-app
+```
+
+<table>
+  <tr>
+    <td align="center" width="25%"><h3>16 / 16</h3><sub>unmodified upstream apps<br />under 1.0% RGBA diff</sub></td>
+    <td align="center" width="25%"><h3>0 lines</h3><sub>changed in the apps<br />under test</sub></td>
+    <td align="center" width="25%"><h3>1 IR</h3><sub>SceneTree shared by<br />RN/Expo and SwiftUI</sub></td>
+    <td align="center" width="25%"><h3>1.79 MB</h3><sub>Bun-only CLI<br />package</sub></td>
+  </tr>
+</table>
 
 </div>
 
----
+## Why OpenPeach
 
 Instead of booting a multi-gigabyte mobile OS emulator and streaming compressed video frames, **OpenPeach** replaces the platform at the **framework and compositor boundary**. React Native/Expo and SwiftUI (compiled to SwiftWasm) lower into a single deterministic `SceneTree` IR, rendered with **CanvasKit/Skia** in the browser and graded against real iOS Simulator baselines at **`< 1.0%` RGBA pixel diff across 16 unmodified upstream apps** (0-line git diff).
 
+> [!NOTE]
 > OpenPeach is an independent MIT-licensed clean-room implementation inspired by the public architectural concepts in the [Peach white paper](https://peachsim.com/why). It contains no proprietary code, private frameworks, or binary assets from Apple, Google, or Peach.
 
 ## Visual Showcase
+
+<p align="center"><img src="docs/assets/openpeach-demo.gif" alt="OpenPeach 5-beat live simulator demo: RN/Expo, Light/Dark switching, SceneTree Inspector, SwiftUI/SwiftWasm and Static Share" width="100%" /></p>
 
 <table>
   <thead>

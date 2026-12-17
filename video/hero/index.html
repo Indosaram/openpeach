@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="assets/vendor/gsap.min.js"></script>
+    <link rel="stylesheet" href="hero.css" />
+    <style>
+      :root {
+        --pw: 270px;
+        --pool-x: 72%;
+        --pool-y: 70%;
+      }
+      html,
+      body {
+        width: 1920px;
+        height: 1080px;
+      }
+      #wm {
+        position: absolute;
+        left: 84px;
+        top: 96px;
+        display: flex;
+      }
+      .wm {
+        position: relative;
+        font-size: 222px;
+      }
+      #slot-pipe {
+        align-items: flex-start;
+      }
+      /* Bottom-right, kept left of the toggle-safe zone (the 46px margin also absorbs the stage push). */
+      .slot {
+        right: calc(var(--toggle-safe-w) + 46px);
+        bottom: 70px;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-composition-id="main" data-start="0" data-duration="12" data-width="1920" data-height="1080">
+      <div id="panel">
+      <div id="bg" class="clip" data-start="0" data-duration="12" data-track-index="0"></div>
+      <div id="stage">
+        <div id="wm">
+          <div id="wm-open" class="wm"><span class="ltr">O</span><span class="ltr">p</span><span class="ltr">e</span><span class="ltr">n</span></div>
+          <div id="wm-peach" class="wm"><span class="ltr">P</span><span class="ltr">e</span><span class="ltr">a</span><span class="ltr">c</span><span class="ltr">h</span></div>
+        </div>
+
+        <div id="ph-ios" class="phone">
+          <div class="ph-shadow"></div>
+          <div class="ph-body"><div class="ph-3d"><div class="lyr lyr-px"><img src="assets/screen-ios-demo.png" alt="" /></div></div></div>
+        </div>
+        <div id="ph-lm" class="phone">
+          <div class="ph-shadow"></div>
+          <div class="ph-body"><div class="ph-3d"><div class="lyr lyr-px"><img src="assets/screen-landmarks.png" alt="" /></div></div></div>
+        </div>
+        <div id="ph-rn" class="phone">
+          <div class="ph-shadow"></div>
+          <div id="rn-jolt" class="ph-body">
+            <div id="rn-3d" class="ph-3d">
+              <div id="rn-px" class="lyr lyr-px">
+                <img src="assets/screen-rn-expo.png" alt="" />
+                <div id="tag-px" class="lyr-tag" style="opacity: 0">CanvasKit / Skia</div>
+              </div>
+              <div id="rn-ir" class="lyr lyr-ir">
+                <div class="box" style="left: 8%; top: 8.6%; width: 84%; height: 5.8%"></div>
+                <div class="box" style="left: 8%; top: 16%; width: 84%; height: 18%"></div>
+                <div class="box" style="left: 11%; top: 28%; width: 52%; height: 4.5%"></div>
+                <div class="box" style="left: 8%; top: 35.5%; width: 65%; height: 2.6%"></div>
+                <div class="box" style="left: 75%; top: 35%; width: 17%; height: 4.5%"></div>
+                <div class="box" style="left: 8%; top: 45.3%; width: 84%; height: 6.3%"></div>
+                <div class="box" style="left: 8%; top: 53.8%; width: 84%; height: 6.3%"></div>
+                <div class="box" style="left: 8%; top: 62.2%; width: 84%; height: 6.3%"></div>
+                <div class="box" style="left: 8%; top: 70.9%; width: 84%; height: 6.3%"></div>
+                <div class="node" style="left: 10%; top: 17.5%">rect</div>
+                <div class="node" style="left: 66%; top: 28.6%">text</div>
+                <div class="node" style="left: 10%; top: 47%">rrect</div>
+                <div class="node" style="left: 10%; top: 55.5%">clip</div>
+                <div id="tag-ir" class="lyr-tag" style="opacity: 0">SceneTree IR</div>
+              </div>
+              <div id="rn-src" class="lyr lyr-src">
+                <div class="box" style="left: 8%; top: 8.6%; width: 84%; height: 5.8%"></div>
+                <div class="box" style="left: 8%; top: 16%; width: 84%; height: 18%"></div>
+                <div class="box" style="left: 8%; top: 35.5%; width: 84%; height: 4%"></div>
+                <div class="box" style="left: 8%; top: 45.3%; width: 84%; height: 32%"></div>
+                <div class="node" style="left: 10%; top: 9.6%">&lt;View&gt;</div>
+                <div class="node" style="left: 10%; top: 17.5%">&lt;Pressable&gt;</div>
+                <div class="node" style="left: 10%; top: 36.2%">&lt;TextInput&gt;</div>
+                <div class="node" style="left: 10%; top: 46.6%">&lt;FlatList&gt;</div>
+                <div id="tag-src" class="lyr-tag" style="opacity: 0">React Native / Expo</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="slot-run" class="slot" style="opacity: 0">
+          <div class="chip">
+            <img src="assets/openpeach-mark.svg" alt="OpenPeach" />
+            <div class="cmd mono"><span class="pr">$ </span><span id="cmd-text"></span><span id="caret" class="caret"></span></div>
+          </div>
+          <div id="run-sub" class="sub mono" style="opacity: 0">React Native · Expo · SwiftUI &mdash; no simulator, no VM</div>
+        </div>
+
+        <div id="slot-pipe" class="slot" style="opacity: 0">
+          <div class="pipe-row mono"><span class="k">01</span><span class="dot" style="background: #ffffff"></span>React Native / Expo &middot; SwiftUI</div>
+          <div class="pipe-row mono"><span class="k">02</span><span class="dot" style="background: var(--peach)"></span>one deterministic SceneTree IR</div>
+          <div class="pipe-row mono"><span class="k">03</span><span class="dot" style="background: var(--ink2)"></span>CanvasKit / Skia pixels</div>
+        </div>
+
+        <div id="slot-proof" class="slot" style="opacity: 0">
+          <div class="proof">
+            <div class="stat">
+              <div class="num"><span id="apps-n">0</span><span class="of">/16</span></div>
+              <div class="ticks">
+                <span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span>
+                <span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span><span class="tick"></span>
+              </div>
+              <div class="lab mono">unmodified upstream apps</div>
+            </div>
+            <div id="stat-diff" class="stat" style="opacity: 0">
+              <div class="num peach">&lt;1.0%</div>
+              <div class="lab mono">RGBA pixel diff vs iOS Simulator</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      </div>
+    </div>
+    <script>
+      window.HERO_LAYOUT = {
+        pw: 270,
+        vp: { x: 1360, y: 360 },
+        spread: 170,
+        st: {
+          C: { x: 1360, y: 470, s: 1 },
+          R: { x: 1735, y: 520, s: 0.62 },
+          B: { x: 1010, y: 440, s: 0.5 },
+        },
+      };
+    </script>
+    <script src="hero.js"></script>
+    <script>
+      window.__timelines = window.__timelines || {};
+      window.__timelines["main"] = window.buildHero(window.HERO_LAYOUT);
+    </script>
+  </body>
+</html>

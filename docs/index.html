@@ -50,11 +50,19 @@
       --radius-xl: 20px;
       --radius-pill: 9999px;
 
+      --container-max: 1152px;
+      --container-pad: clamp(18px, 4vw, 40px);
+      --header-h: 64px;
+      --hero-pad-top: clamp(32px, 4.5vw, 54px);
+
       --motion-micro: 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
       --motion-standard: 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
 
       /* Light Editorial Default (WCAG AA >= 4.7:1 across all text) */
       --surface-canvas: #F5F5F7;
+      --mark-lit: #E8795A;
+      --mark-blush: #C35039;
+      --mark-cut: var(--surface-canvas);
       --surface-panel: #EFEFF2;
       --surface-elevated: #FFFFFF;
       --surface-glass: rgba(245, 245, 247, 0.96);
@@ -83,6 +91,9 @@
 
     [data-theme="dark"] {
       --surface-canvas: #0E0E10;
+      --mark-lit: #FF9473;
+      --mark-blush: #E8694A;
+      --mark-cut: var(--surface-canvas);
       --surface-panel: #131313;
       --surface-elevated: #1B1B1B;
       --surface-glass: rgba(14, 14, 16, 0.96);
@@ -182,9 +193,9 @@
     /* Layout Containers */
     .container-wide {
       width: 100%;
-      max-width: 1152px;
+      max-width: var(--container-max);
       margin-inline: auto;
-      padding-inline: clamp(18px, 4vw, 40px);
+      padding-inline: var(--container-pad);
     }
 
     .container-diagram {
@@ -223,7 +234,7 @@
       align-items: center;
       justify-content: space-between;
       gap: var(--space-4);
-      min-height: 64px;
+      min-height: var(--header-h);
       padding-block: 8px;
     }
 
@@ -335,7 +346,7 @@
     }
 
     .section-hero {
-      padding-top: clamp(32px, 4.5vw, 54px);
+      padding-top: var(--hero-pad-top);
       padding-bottom: clamp(44px, 5.5vw, 72px);
       border-bottom: 1px solid var(--border-subtle);
       background-color: var(--surface-canvas);
@@ -374,15 +385,144 @@
     }
 
     /* Hero */
-    .hero-grid {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1.18fr);
-      gap: clamp(28px, 4vw, 52px);
-      align-items: center;
+    /*
+     * The intro video (video/hero/) is rendered at --hero-cut-w x --hero-cut-h and draws its own
+     * rounded panel --hero-cut-inset px inside the frame with radius --hero-cut-radius
+     * (video/hero/hero.css --panel-inset / --panel-radius; the mobile cut overrides them in
+     * video/hero/mobile/index.html). This panel takes the inner panel's aspect (W-2i):(H-2i) and the
+     * video overhangs it by the inset on every side, so the inner panel lands exactly on this
+     * panel's edge at one uniform scale; the radius converts by the same ratio.
+     * The composition keeps two zones empty in every frame (video/hero/hero.css --copy-safe-*,
+     * --toggle-safe-*, fractions of the full frame); a frame x maps to the panel as
+     * (x*W - i) / (W - 2i). The copy overlays the first zone, the pause toggle is centred in the second.
+     */
+    .hero-stage {
+      --hero-cut-w: 1920;
+      --hero-cut-h: 1080;
+      --hero-cut-inset: 20;
+      --hero-cut-radius: 44;
+      --copy-safe-x: 0.46;
+      --copy-safe-y: 0.5;
+      --toggle-safe-x: 0.08;
+      --toggle-safe-y: 0.14;
+      --hero-gutter: clamp(12px, 1.8vw, 28px);
+      /* 44px: WCAG 2.5.5 target size (AAA) and Apple HIG minimum hit target. */
+      --hero-toggle-size: 44px;
+      /* Fit the whole panel on screen below the sticky header (+1px border) and hero top padding. */
+      --hero-fit-h: calc(100svh - var(--header-h) - 1px - var(--hero-pad-top) - var(--hero-gutter));
+      --hero-inner-w: calc(var(--hero-cut-w) - 2 * var(--hero-cut-inset));
+      --hero-inner-h: calc(var(--hero-cut-h) - 2 * var(--hero-cut-inset));
+      --hero-w: min(
+        calc(100vw - 2 * var(--hero-gutter)),
+        calc(var(--hero-fit-h) * var(--hero-inner-w) / var(--hero-inner-h))
+      );
+      position: relative;
+      isolation: isolate;
+      overflow: hidden;
+      container: hero / inline-size;
+      width: var(--hero-w);
+      margin-left: calc(50% - var(--hero-w) / 2);
+      border-radius: calc(var(--hero-cut-radius) * var(--hero-w) / var(--hero-inner-w));
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
     }
 
-    .hero-grid > * {
-      min-width: 0;
+    /* The video and its poster share one box; the poster shows until the first frame paints. */
+    .hero-media {
+      position: relative;
+      z-index: -1;
+      aspect-ratio: var(--hero-inner-w) / var(--hero-inner-h);
+      /* Clips the video's own inset frame, which would otherwise show above stacked copy. */
+      overflow: hidden;
+    }
+
+    .hero-poster {
+      display: contents;
+    }
+
+    .hero-media img,
+    .hero-media video {
+      position: absolute;
+      top: calc(-100% * var(--hero-cut-inset) / var(--hero-inner-h));
+      left: calc(-100% * var(--hero-cut-inset) / var(--hero-inner-w));
+      display: block;
+      width: calc(100% * var(--hero-cut-w) / var(--hero-inner-w));
+      height: calc(100% * var(--hero-cut-h) / var(--hero-inner-h));
+      /* Overrides the global img max-width cap so the poster overhangs exactly like the video. */
+      max-width: none;
+      object-fit: fill;
+    }
+
+    .hero-media > [hidden] {
+      display: none;
+    }
+
+    .hero-copy {
+      padding: var(--space-6) var(--container-pad) var(--space-8);
+    }
+
+    .hero-stage .hero-title {
+      font-size: clamp(30px, 3vw, 46px);
+    }
+
+    /* Wide panels: the copy overlays the video's copy-safe zone, aligned with .container-wide's content edge. */
+    @container hero (min-width: 960px) {
+      .hero-copy {
+        --hero-copy-left: max(var(--space-8), calc((100cqw - min(100vw, var(--container-max))) / 2 + var(--container-pad)));
+        position: absolute;
+        left: var(--hero-copy-left);
+        bottom: var(--space-8);
+        width: calc(100cqw * (var(--copy-safe-x) * var(--hero-cut-w) - var(--hero-cut-inset)) / var(--hero-inner-w) - var(--hero-copy-left));
+        padding: 0;
+      }
+      .hero-stage .hero-title {
+        font-size: clamp(30px, 3.2cqw, 46px);
+      }
+      /*
+       * The copy-safe zone is a fixed share of the frame, so the overlay keeps the essentials:
+       * headline, lead and the copyable CLI command. The eyebrow and Quick Start link return in
+       * the stacked layout; Quick Start stays in the header nav.
+       */
+      .hero-copy .hero-eyebrow,
+      .hero-copy .btn-primary {
+        display: none;
+      }
+      .hero-copy .hero-lead {
+        font-size: 17px;
+      }
+    }
+
+    .hero-motion-toggle {
+      position: absolute;
+      z-index: 1;
+      /* Centre of the toggle-safe zone in the video's bottom-right corner. */
+      /* Visible part of the zone: frame [W(1-tx) - i, W - 2i] x [H(1-ty) - i, H - 2i] in panel units. */
+      top: calc(100cqw * (var(--hero-cut-h) * (1 - var(--toggle-safe-y)) - var(--hero-cut-inset) + var(--hero-inner-h)) / 2 / var(--hero-inner-w) - var(--hero-toggle-size) / 2);
+      right: calc(100cqw * (var(--hero-cut-w) * var(--toggle-safe-x) - var(--hero-cut-inset)) / 2 / var(--hero-inner-w) - var(--hero-toggle-size) / 2);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: var(--hero-toggle-size);
+      height: var(--hero-toggle-size);
+      border-radius: 50%;
+      border: 1px solid var(--border-default);
+      background: color-mix(in srgb, var(--surface-canvas) 60%, transparent);
+      color: var(--ink-primary);
+      cursor: pointer;
+    }
+
+    .hero-motion-toggle:focus-visible {
+      outline: 2px solid var(--accent-peach);
+      outline-offset: 2px;
+    }
+
+    .hero-motion-toggle .icon-play,
+    .hero-motion-toggle[aria-pressed="true"] .icon-pause {
+      display: none;
+    }
+
+    .hero-motion-toggle[aria-pressed="true"] .icon-play {
+      display: block;
     }
 
     .hero-eyebrow {
@@ -518,83 +658,6 @@
     }
 
     /* Hero Stage Frame (Obsidian Hardware Studio Bezel) */
-    .stage-window {
-      border-radius: var(--radius-xl);
-      background: #0E0E10;
-      border: 1px solid #232326;
-      box-shadow: var(--shadow-stage);
-      overflow: hidden;
-      min-width: 0;
-    }
-
-    .stage-chrome {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 11px 16px;
-      background: #161619;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    }
-
-    .stage-dots {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
-    }
-
-    .stage-dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: #52525B;
-    }
-
-    .stage-title {
-      font-family: var(--font-mono);
-      font-size: 12.5px;
-      color: #D4D4D8;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      min-width: 0;
-    }
-
-    .stage-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      min-height: 24px;
-      padding: 2px 10px;
-      border-radius: var(--radius-pill);
-      background: rgba(52, 211, 153, 0.16);
-      color: #34D399;
-      font-size: 12.5px;
-      font-weight: 600;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
-    .stage-badge-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: currentColor;
-    }
-
-    .stage-media {
-      background: #0E0E10;
-      line-height: 0;
-    }
-
-    .stage-media img {
-      width: 100%;
-      height: auto;
-      aspect-ratio: 1024 / 576;
-      object-fit: cover;
-    }
-
     /* Editorial Hairline Stat Strip (asymmetric lead) */
     .stat-bar {
       display: grid;
@@ -1204,10 +1267,20 @@
     }
 
     /* Responsive Breakpoints */
-    @media (max-width: 980px) {
-      .hero-grid {
-        grid-template-columns: 1fr;
+    /* Matches the <source media> that swaps in the portrait cut (video/hero/mobile/index.html). */
+    @media (max-width: 720px) {
+      .hero-stage {
+        --hero-cut-w: 1080;
+        --hero-cut-h: 1350;
+        --hero-cut-inset: 16;
+        --hero-cut-radius: 36;
+        --toggle-safe-x: 0.18;
+        --toggle-safe-y: 0.12;
+        --hero-w: calc(100vw - 2 * var(--hero-gutter));
       }
+    }
+
+    @media (max-width: 980px) {
       .stat-bar {
         grid-template-columns: repeat(2, minmax(0, 1fr));
       }
@@ -1299,10 +1372,11 @@
   <header class="site-header">
     <div class="container-wide nav-inner">
       <a class="brand-link" href="#top" aria-label="OpenPeach home">
-        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--accent-peach)" />
-          <path d="M12 6.5C9.5 6.5 7.5 8.5 7.5 11.2C7.5 14.4 10.1 16.7 12 17.8C13.9 16.7 16.5 14.4 16.5 11.2C16.5 8.5 14.5 6.5 12 6.5Z" fill="var(--ink-on-accent)" />
-          <path d="M12 6.5V17.8" stroke="var(--accent-peach)" stroke-width="1.35" stroke-linecap="round" />
+        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+          <path d="M32 15.5C19.5 11.5 8.5 20.5 9.5 35.5C10.5 50.5 21.5 58.5 34 57.5C47 56.5 55.5 46 54.5 33C53.5 19.5 43 12 32 15.5Z" fill="var(--mark-lit)" />
+          <path d="M32 15.5C22.5 25 22 43 30.5 57.6C31.6 57.7 32.8 57.6 34 57.5C47 56.5 55.5 46 54.5 33C53.5 19.5 43 12 32 15.5Z" fill="var(--mark-blush)" />
+          <path d="M32 15.5C22.5 25 22 43 30.5 57.6" fill="none" stroke="var(--mark-cut)" stroke-width="3" stroke-linecap="round" />
+          <path d="M33 15C35 7.5 42 3.5 51 4.5C49.5 12.5 42 17 33 15Z" fill="var(--mark-blush)" />
         </svg>
         <span>OpenPeach</span>
       </a>
@@ -1331,7 +1405,7 @@
           </svg>
         </button>
 
-        <a class="btn-github" href="#quickstart">
+        <a class="btn-github" href="https://github.com/Indosaram/openpeach" rel="noopener">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a10.98 10.98 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.54-.01 2.79-.01 3.17 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />
           </svg>
@@ -1345,8 +1419,28 @@
     <!-- Hero -->
     <section id="top" class="section-hero">
       <div class="container-wide">
-        <div class="hero-grid">
-          <div>
+        <div class="hero-stage" data-theme="dark">
+          <div class="hero-media">
+            <picture class="hero-poster">
+              <source media="(max-width: 720px)" srcset="./assets/hero/openpeach-hero-mobile-poster.jpg" />
+              <img src="./assets/hero/openpeach-hero-poster.jpg" alt="" />
+            </picture>
+            <video
+              class="hero-video"
+              autoplay
+              muted
+              loop
+              playsinline
+              preload="metadata"
+              aria-label="OpenPeach product intro: phones running unmodified React Native/Expo and SwiftUI apps, the SceneTree layers exploding apart and snapping back, and the 16/16 apps under 1.0% pixel diff result"
+            >
+              <source media="(max-width: 720px)" src="./assets/hero/openpeach-hero-mobile.mp4" type="video/mp4" />
+              <source src="./assets/hero/openpeach-hero.webm" type="video/webm" />
+              <source src="./assets/hero/openpeach-hero.mp4" type="video/mp4" />
+            </video>
+          </div>
+
+          <div class="hero-copy">
             <div class="hero-eyebrow">
               <span class="kicker-dot" aria-hidden="true"></span>
               <span>MIT Clean-Room · Bun-Only Runtime</span>
@@ -1357,7 +1451,7 @@
             </h1>
 
             <p class="hero-lead">
-              OpenPeach replaces the platform at the framework and compositor boundary — lowering unmodified React Native/Expo and SwiftUI apps into a deterministic SceneTree IR rendered by CanvasKit/Skia.
+              Unmodified React Native/Expo and SwiftUI apps, lowered into one deterministic SceneTree and rendered by CanvasKit/Skia.
             </p>
 
             <div class="hero-actions">
@@ -1387,30 +1481,10 @@
             </div>
           </div>
 
-          <div class="stage-window">
-            <div class="stage-chrome">
-              <div class="stage-dots" aria-hidden="true">
-                <span class="stage-dot"></span>
-                <span class="stage-dot"></span>
-                <span class="stage-dot"></span>
-              </div>
-              <div class="stage-title">openpeach run ./app --device iphone-17-pro</div>
-              <div class="stage-badge tabular">
-                <span class="stage-badge-dot" aria-hidden="true"></span>
-                <span>Live FPS · Skia</span>
-              </div>
-            </div>
-            <div class="stage-media">
-              <img
-                src="./assets/openpeach-demo.gif"
-                alt="OpenPeach 5-beat live browser simulator demo: React Native/Expo, Light/Dark switching, SceneTree Layout Inspector, SwiftUI/SwiftWasm, and Zero-Backend Static Share"
-                width="1024"
-                height="576"
-                loading="eager"
-                decoding="async"
-              />
-            </div>
-          </div>
+          <button type="button" class="hero-motion-toggle" id="hero-motion-toggle" aria-pressed="false" aria-label="Pause intro video">
+            <svg class="icon-pause" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" /></svg>
+            <svg class="icon-play" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5Z" /></svg>
+          </button>
         </div>
 
         <div class="stat-bar" aria-label="Verified performance and parity metrics">
@@ -1937,10 +2011,11 @@
     <div class="container-wide footer-inner">
       <div>
         <div class="brand-link">
-          <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--accent-peach)" />
-            <path d="M12 6.5C9.5 6.5 7.5 8.5 7.5 11.2C7.5 14.4 10.1 16.7 12 17.8C13.9 16.7 16.5 14.4 16.5 11.2C16.5 8.5 14.5 6.5 12 6.5Z" fill="var(--ink-on-accent)" />
-            <path d="M12 6.5V17.8" stroke="var(--accent-peach)" stroke-width="1.35" stroke-linecap="round" />
+          <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+            <path d="M32 15.5C19.5 11.5 8.5 20.5 9.5 35.5C10.5 50.5 21.5 58.5 34 57.5C47 56.5 55.5 46 54.5 33C53.5 19.5 43 12 32 15.5Z" fill="var(--mark-lit)" />
+            <path d="M32 15.5C22.5 25 22 43 30.5 57.6C31.6 57.7 32.8 57.6 34 57.5C47 56.5 55.5 46 54.5 33C53.5 19.5 43 12 32 15.5Z" fill="var(--mark-blush)" />
+            <path d="M32 15.5C22.5 25 22 43 30.5 57.6" fill="none" stroke="var(--mark-cut)" stroke-width="3" stroke-linecap="round" />
+            <path d="M33 15C35 7.5 42 3.5 51 4.5C49.5 12.5 42 17 33 15Z" fill="var(--mark-blush)" />
           </svg>
           <span>OpenPeach</span>
         </div>
@@ -1953,12 +2028,40 @@
         <a href="#why">Why</a>
         <a href="#showcase">Showcase</a>
         <a href="#benchmarks">Benchmarks</a>
-        <a href="./ARCHITECTURE.md">Architecture</a>
+        <a href="https://github.com/Indosaram/openpeach/blob/main/docs/ARCHITECTURE.md" rel="noopener">Architecture</a>
+        <a href="https://github.com/Indosaram/openpeach" rel="noopener">GitHub</a>
       </nav>
     </div>
   </footer>
 
   <script>
+    (function () {
+      // Intro video: user pause control, and a still poster for reduced motion.
+      var video = document.querySelector(".hero-video");
+      var motionBtn = document.getElementById("hero-motion-toggle");
+      if (!video || !motionBtn) return;
+      var poster = document.querySelector(".hero-poster img");
+      var reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+      function setPaused(paused) {
+        // play() rejects when the browser blocks playback; the toggle state still reflects the request.
+        if (paused) video.pause(); else { video.hidden = false; poster.alt = ""; video.play().catch(function () {}); }
+        motionBtn.setAttribute("aria-pressed", paused ? "true" : "false");
+        motionBtn.setAttribute("aria-label", paused ? "Play intro video" : "Pause intro video");
+      }
+
+      function applyMotionPreference() {
+        // Reduced motion: stop, and hide the video so its poster (not the blank first frame) shows.
+        if (reduce.matches) { video.removeAttribute("autoplay"); setPaused(true); video.hidden = true; }
+        // Whichever of video/poster is visible carries the description, so it is announced once.
+        poster.alt = video.hidden ? video.getAttribute("aria-label") : "";
+      }
+
+      motionBtn.addEventListener("click", function () { setPaused(!video.paused); });
+      applyMotionPreference();
+      reduce.addEventListener("change", applyMotionPreference);
+    })();
+
     (function () {
       var root = document.documentElement;
       var themeBtn = document.getElementById("theme-toggle");

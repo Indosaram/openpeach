@@ -411,7 +411,9 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(iphoneM.dynamicIsland).toEqual({
       source: 'UIScreen._exclusionArea',
       rectPx: { left: 415, top: 42, width: 375, height: 110 },
-      cornerRadius: 'capsule-not-measured',
+      cornerRadiusSource: 'SBUISystemApertureLayoutMetrics.minimumContinuousCornerRadius',
+      cornerRadiusPx: 55,
+      cornerCurve: 'continuous',
     });
     const iphone = resolveDevicePreset('iphone-17-pro');
     expect(iphone.cutout).toEqual({

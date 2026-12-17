@@ -2,6 +2,7 @@
 /**
  * Renders the OpenPeach brand assets published with the landing page (`docs/`):
  *   - `docs/favicon.svg` (follows the light/dark colour scheme), `docs/favicon.ico` (16/32/48)
+ *   - `docs/assets/brand/openpeach-mark.svg` (dark) and `openpeach-mark-light.svg` (light)
  *   - `docs/apple-touch-icon.png` (180), `docs/icon-192.png`, `docs/icon-512.png`, `docs/icon-maskable-512.png`
  *   - `docs/site.webmanifest`
  *   - `docs/assets/og-image.png` (1200x630 Open Graph card)
@@ -31,20 +32,47 @@ const TOKENS = {
   surfacePanel: '#131313',
 } as const;
 
-const PEACH_PATH =
-  'M12 6.5C9.5 6.5 7.5 8.5 7.5 11.2C7.5 14.4 10.1 16.7 12 17.8C13.9 16.7 16.5 14.4 16.5 11.2C16.5 8.5 14.5 6.5 12 6.5Z';
+/**
+ * The peach mark (chosen with OpenGestalt, `.gestalt/openpeach-logo/`): an asymmetric peach whose
+ * suture (cleft) splits a lit half from a blush half, with a leaf off the stem. 64-unit grid.
+ * `MARK_PALETTE` gives the lit/blush tones per scheme; the suture is cut in the surface colour.
+ */
+const MARK = {
+  body: 'M32 15.5C19.5 11.5 8.5 20.5 9.5 35.5C10.5 50.5 21.5 58.5 34 57.5C47 56.5 55.5 46 54.5 33C53.5 19.5 43 12 32 15.5Z',
+  blush: 'M32 15.5C22.5 25 22 43 30.5 57.6C31.6 57.7 32.8 57.6 34 57.5C47 56.5 55.5 46 54.5 33C53.5 19.5 43 12 32 15.5Z',
+  suture: 'M32 15.5C22.5 25 22 43 30.5 57.6',
+  leaf: 'M33 15C35 7.5 42 3.5 51 4.5C49.5 12.5 42 17 33 15Z',
+} as const;
+/** Union of the body and leaf bounds as measured by SVGGraphicsElement.getBBox() on `MARK` (y 4.348..57.584). */
+const MARK_BOUNDS = { top: 4.348, bottom: 57.584 } as const;
+/** Suture stroke on the 64 grid; one width for every surface so the cleft reads the same at 16 px and on cards. */
+const SUTURE_WIDTH = 3;
+const MARK_PALETTE = {
+  light: { lit: '#E8795A', blush: TOKENS.light.accent },
+  dark: { lit: TOKENS.dark.accent, blush: '#E8694A' },
+} as const;
 
-function markSvg(accent: string, onAccent: string): string {
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="6" fill="${accent}"/><path d="${PEACH_PATH}" fill="${onAccent}"/><path d="M12 6.5V17.8" stroke="${accent}" stroke-width="1.35" stroke-linecap="round"/></svg>`;
+function markShapes(lit: string, blush: string, surface: string): string {
+  return `<path d="${MARK.body}" fill="${lit}"/><path d="${MARK.blush}" fill="${blush}"/><path d="${MARK.suture}" fill="none" stroke="${surface}" stroke-width="${SUTURE_WIDTH}" stroke-linecap="round"/><path d="${MARK.leaf}" fill="${blush}"/>`;
 }
 
-function fullBleedSvg(accent: string, onAccent: string, inset: number): string {
+/** The bare mark for one colour scheme, cut against that scheme's canvas. */
+function markSvg(scheme: 'light' | 'dark'): string {
+  const p = MARK_PALETTE[scheme];
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">${markShapes(p.lit, p.blush, TOKENS[scheme].canvas)}</svg>`;
+}
+
+/** App-icon tile: the dark mark on an obsidian square; `inset` keeps it inside maskable safe zones. */
+function tileSvg(inset: number, radius: number): string {
+  const p = MARK_PALETTE.dark;
   const scale = 1 - inset * 2;
-  const offset = 12 - 12 * scale;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="${accent}"/><g transform="translate(${offset} ${offset}) scale(${scale})"><path d="${PEACH_PATH}" fill="${onAccent}" transform="translate(-6 -6.15) scale(1.5)"/><path d="M12 6.5V17.8" stroke="${accent}" stroke-width="1.35" stroke-linecap="round" transform="translate(-6 -6.15) scale(1.5)"/></g></svg>`;
+  const offset = 32 - 32 * scale;
+  // Centre the mark's measured vertical extent (leaf tip to body base) on the tile, not its 64 grid.
+  const centerShift = (32 - (MARK_BOUNDS.top + MARK_BOUNDS.bottom) / 2) * scale;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="${radius}" fill="${TOKENS.dark.canvas}"/><g transform="translate(${offset} ${offset + centerShift}) scale(${scale})">${markShapes(p.lit, p.blush, TOKENS.dark.canvas)}</g></svg>`;
 }
 
-const faviconSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><style>.t{fill:${TOKENS.light.accent}}.p{fill:${TOKENS.light.onAccent}}.c{stroke:${TOKENS.light.accent}}@media (prefers-color-scheme:dark){.t{fill:${TOKENS.dark.accent}}.p{fill:${TOKENS.dark.onAccent}}.c{stroke:${TOKENS.dark.accent}}}</style><rect class="t" x="2" y="2" width="20" height="20" rx="6"/><path class="p" d="${PEACH_PATH}"/><path class="c" d="M12 6.5V17.8" stroke-width="1.35" stroke-linecap="round"/></svg>\n`;
+const faviconSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><style>.l{fill:${MARK_PALETTE.light.lit}}.b{fill:${MARK_PALETTE.light.blush}}.s{stroke:${TOKENS.light.canvas}}@media (prefers-color-scheme:dark){.l{fill:${MARK_PALETTE.dark.lit}}.b{fill:${MARK_PALETTE.dark.blush}}.s{stroke:${TOKENS.dark.canvas}}}</style><path class="l" d="${MARK.body}"/><path class="b" d="${MARK.blush}"/><path class="s" d="${MARK.suture}" fill="none" stroke-width="${SUTURE_WIDTH}" stroke-linecap="round"/><path class="b" d="${MARK.leaf}"/></svg>\n`;
 
 const fontFace = (family: string, file: string) =>
   `@font-face{font-family:"${family}";src:url(/fonts/${file}) format("truetype");font-weight:100 900;}`;
@@ -70,7 +98,7 @@ p{margin:0 0 30px;font-size:${Math.round(height * 0.037)}px;line-height:1.45;col
   background:url(/shot.png) no-repeat top center/100% auto;}
 </style></head><body>
 <div class="copy">
-  <div class="brand">${markSvg(TOKENS.dark.accent, TOKENS.dark.onAccent)}OpenPeach</div>
+  <div class="brand">${markSvg('dark')}OpenPeach</div>
   <h1>Run mobile apps in the browser. <span>Zero mobile OS&nbsp;VM.</span></h1>
   <p>Unmodified React Native/Expo and SwiftUI apps, rendered by CanvasKit/Skia.</p>
   <div class="cli"><b>$</b>bunx openpeach run ./your-app</div>
@@ -146,19 +174,24 @@ function buildIco(entries: { size: number; png: Uint8Array }[]): Uint8Array {
 try {
   fs.writeFileSync(path.join(docsDir, 'favicon.svg'), faviconSvg);
 
-  const lightMark = markSvg(TOKENS.light.accent, TOKENS.light.onAccent);
+  fs.mkdirSync(path.join(docsDir, 'assets/brand'), { recursive: true });
+  fs.writeFileSync(path.join(docsDir, 'assets/brand/openpeach-mark.svg'), markSvg('dark') + '\n');
+  fs.writeFileSync(path.join(docsDir, 'assets/brand/openpeach-mark-light.svg'), markSvg('light') + '\n');
+
+  // Bitmap tab icons sit on light and dark browser chrome alike, so they use the obsidian tile.
+  const tabIcon = tileSvg(0.06, 14);
   const icoEntries: { size: number; png: Uint8Array }[] = [];
   for (const size of [16, 32, 48]) {
-    icoEntries.push({ size, png: await renderIcon(lightMark, size) });
+    icoEntries.push({ size, png: await renderIcon(tabIcon, size) });
   }
   fs.writeFileSync(path.join(docsDir, 'favicon.ico'), buildIco(icoEntries));
 
-  const appIcon = fullBleedSvg(TOKENS.light.accent, TOKENS.light.onAccent, 0.08);
-  await renderIcon(appIcon, 180, path.join(docsDir, 'apple-touch-icon.png'));
-  await renderIcon(lightMark, 192, path.join(docsDir, 'icon-192.png'));
-  await renderIcon(lightMark, 512, path.join(docsDir, 'icon-512.png'));
+  // iOS rounds the touch icon itself, so it is full-bleed.
+  await renderIcon(tileSvg(0.1, 0), 180, path.join(docsDir, 'apple-touch-icon.png'));
+  await renderIcon(tileSvg(0.08, 14), 192, path.join(docsDir, 'icon-192.png'));
+  await renderIcon(tileSvg(0.08, 14), 512, path.join(docsDir, 'icon-512.png'));
   // Maskable icons keep content inside the central 80% safe zone.
-  await renderIcon(fullBleedSvg(TOKENS.light.accent, TOKENS.light.onAccent, 0.16), 512, path.join(docsDir, 'icon-maskable-512.png'));
+  await renderIcon(tileSvg(0.18, 0), 512, path.join(docsDir, 'icon-maskable-512.png'));
 
   const manifest = {
     name: 'OpenPeach',

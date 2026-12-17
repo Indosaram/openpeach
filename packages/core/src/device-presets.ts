@@ -17,8 +17,13 @@
  *   `_peripheryInsets.top` 50.667. The simdevicetype has no island geometry (sensor_bar_class_04.pdf
  *   is an empty 393x47 page; the framebuffer mask holds only the 62pt corners), and simctl
  *   screenshots/recordings exclude the island and the home indicator.
- * - Dynamic Island corner radius = height / 2 (capsule): NOT measured. UIKit exposes the island as a
- *   plain rect and no capture path in this toolchain renders it (Simulator.app is not installed).
+ * - Dynamic Island corner radius 18.333pt = 55px, continuous corner curve: SpringBoardUIServices
+ *   `+[SBUISystemApertureLayoutMetrics sharedInstanceForEmbeddedDisplay]`
+ *   `.minimumContinuousCornerRadius` in the same simulator (= half the 36.667pt island height; the same
+ *   object reports `minimumCompactSize`/`sensorRegionSize` 125.333x36.667 and `maximumContinuousCornerRadius`
+ *   48). The curve is not a plain capsule: a CALayer of the island's 376x110px box with cornerRadius 55
+ *   rasterised via renderInContext differs from the circular-curve layer in 580 px (top flat run 258 vs
+ *   278 px).
  * - Home indicator geometry: MaterialKit MTLumaDodgePillSettings defaults + MTLumaDodgePillView
  *   suggestedSizeForContentWidth:screen:settings: / suggestedEdgeSpacingForScreen: (what
  *   SpringBoard's home grabber uses), iOS 27.2 simulator: iPhone 17 Pro 144x5pt, 8pt from the
@@ -192,7 +197,9 @@ export interface IOSChromeMeasurement {
   dynamicIsland: {
     source: 'UIScreen._exclusionArea';
     rectPx: PixelRect;
-    cornerRadius: 'capsule-not-measured';
+    cornerRadiusSource: 'SBUISystemApertureLayoutMetrics.minimumContinuousCornerRadius';
+    cornerRadiusPx: number;
+    cornerCurve: 'continuous';
   } | null;
   homeIndicator: {
     source: 'MTLumaDodgePillSettings+MTLumaDodgePillView';
@@ -220,7 +227,9 @@ export const IOS_CHROME_MEASUREMENTS: Record<'iphone-17-pro' | 'ipad-pro-11', IO
     dynamicIsland: {
       source: 'UIScreen._exclusionArea',
       rectPx: { left: 415, top: 42, width: 375, height: 110 },
-      cornerRadius: 'capsule-not-measured',
+      cornerRadiusSource: 'SBUISystemApertureLayoutMetrics.minimumContinuousCornerRadius',
+      cornerRadiusPx: 55,
+      cornerCurve: 'continuous',
     },
     homeIndicator: {
       source: 'MTLumaDodgePillSettings+MTLumaDodgePillView',
@@ -450,7 +459,7 @@ function dynamicIslandCutout(m: IOSChromeMeasurement): DeviceCutoutSpec {
     width: rect.width / m.scale,
     height: rect.height / m.scale,
     top: rect.top / m.scale,
-    borderRadius: rect.height / m.scale / 2,
+    borderRadius: m.dynamicIsland.cornerRadiusPx / m.scale,
   };
 }
 
