@@ -20,6 +20,15 @@ import path from 'node:path';
 import type { BunPlugin } from 'bun';
 import { resolvePackageRoot } from '../../core/src/package-paths.ts';
 import {
+  classifyNativeSources,
+  parseExpoModuleConfig,
+  parsePodspecSources,
+  type ClassifiedNativeSources,
+  type ParsedExpoModuleConfig,
+  type ParsedPodspec,
+} from '../../core/src/native-package-builder.ts';
+import { OPENPEACH_PIPELINE_ENV } from '../../core/src/swiftui-project-scanner.ts';
+import {
   bundleReactNativeApp,
   type BundleReactNativeOptions,
   type BundledReactNativeApp,
@@ -2854,5 +2863,364 @@ export async function bundleResolvedReactNativeProject(
   return {
     ...bundled,
     project,
+  };
+}
+
+// ============================================================================
+// Phase 4: Autolinked Native Package Discovery & Framework Readiness
+// ============================================================================
+
+export type NativePackageAutolinkKind = 'expo-module' | 'cocoapods' | 'both' | 'declared-only';
+export type NativePackageReadiness = 'sdk-native' | 'compiled-native' | 'legacy-bridge' | 'missing';
+
+export interface AutolinkedNativePackage {
+  name: string;
+  version?: string;
+  packageDir?: string;
+  installed: boolean;
+  autolinkKind: NativePackageAutolinkKind;
+  podspecPath?: string;
+  expoModuleConfigPath?: string;
+  podspec?: ParsedPodspec;
+  expoModuleConfig?: ParsedExpoModuleConfig;
+  classifiedSources: ClassifiedNativeSources;
+  nativeSourceCount: number;
+  readiness: NativePackageReadiness;
+  frameworkReady: boolean;
+  legacyBridgeAvailable: boolean;
+  reason: string;
+}
+
+export interface DiscoverAutolinkedNativePackagesOptions {
+  /** Additional parent directories containing a `node_modules` folder (e.g. external dep overlays). */
+  extraNodeModulesDirs?: string[];
+  /** Optional environment map for `OPENPEACH_PIPELINE` override resolution (defaults to `process.env`). */
+  env?: Record<string, string | undefined>;
+}
+
+export interface AutolinkedNativePackagesReport {
+  projectRoot: string;
+  packages: AutolinkedNativePackage[];
+  frameworkReady: boolean;
+  recommendedPipeline: 'framework' | 'legacy';
+  pipelineReason: string;
+  blockingPackages: string[];
+  summary: {
+    total: number;
+    installed: number;
+    sdkNative: number;
+    compiledNative: number;
+    legacyBridge: number;
+    missing: number;
+  };
+}
+
+/** Packages whose native iOS implementation is built into OpenPeachSDK / Fabric core. */
+export const SDK_COVERED_NATIVE_PACKAGES: ReadonlySet<string> = new Set([
+  'react-native',
+  'expo-modules-core',
+  'expo-font',
+  'expo-haptics',
+]);
+
+/** Pure-JS RN/Expo ecosystem packages that do not require native iOS compilation. */
+const KNOWN_PURE_JS_ECOSYSTEM_PACKAGES: ReadonlySet<string> = new Set([
+  'expo',
+  'expo-router',
+  'expo-status-bar',
+  'expo-constants',
+  'expo-linking',
+  'expo-asset',
+  '@expo/vector-icons',
+  'react-native-paper',
+  'react-native-web',
+]);
+
+/** Known native RN/Expo packages recognized even when `node_modules` is not yet installed. */
+const KNOWN_NATIVE_PACKAGES: ReadonlySet<string> = new Set([
+  'expo-font',
+  'expo-haptics',
+  'expo-modules-core',
+  'expo-symbols',
+  'expo-media-library',
+  'expo-splash-screen',
+  'expo-system-ui',
+  'expo-localization',
+  'expo-sqlite',
+  'expo-file-system',
+  'expo-camera',
+  'expo-av',
+  'expo-image',
+  'expo-secure-store',
+  'expo-notifications',
+  'expo-location',
+  'expo-device',
+  'expo-blur',
+  'expo-linear-gradient',
+  'react-native-safe-area-context',
+  'react-native-screens',
+  'react-native-gesture-handler',
+  'react-native-reanimated',
+  'react-native-svg',
+  'react-native-view-shot',
+  'react-native-webview',
+  'react-native-maps',
+  'react-native-mmkv',
+  'react-native-nitro-modules',
+  'react-native-worklets',
+  '@react-native-async-storage/async-storage',
+  '@react-native-community/netinfo',
+  '@react-native-community/datetimepicker',
+]);
+
+function findPodspecInPackageDir(pkgDir: string): string | undefined {
+  if (!isDirectory(pkgDir)) return undefined;
+  const topEntries = fs.readdirSync(pkgDir);
+  const topPodspec = topEntries.find((f) => f.endsWith('.podspec'));
+  if (topPodspec) return path.join(pkgDir, topPodspec);
+
+  const iosDir = path.join(pkgDir, 'ios');
+  if (isDirectory(iosDir)) {
+    const iosPodspec = fs.readdirSync(iosDir).find((f) => f.endsWith('.podspec'));
+    if (iosPodspec) return path.join(iosDir, iosPodspec);
+  }
+  return undefined;
+}
+
+function listInstalledPackagesInNodeModules(nodeModulesDir: string): Map<string, string> {
+  const found = new Map<string, string>();
+  if (!isDirectory(nodeModulesDir)) return found;
+  for (const entry of fs.readdirSync(nodeModulesDir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) continue;
+    const full = path.join(nodeModulesDir, entry.name);
+    if (!isDirectory(full)) continue;
+    if (entry.name.startsWith('@')) {
+      for (const scoped of fs.readdirSync(full, { withFileTypes: true })) {
+        if (scoped.name.startsWith('.')) continue;
+        const scopedFull = path.join(full, scoped.name);
+        if (isDirectory(scopedFull)) {
+          found.set(`${entry.name}/${scoped.name}`, scopedFull);
+        }
+      }
+    } else {
+      found.set(entry.name, full);
+    }
+  }
+  return found;
+}
+
+function isLikelyDeclaredNativePackage(pkgName: string): boolean {
+  if (KNOWN_PURE_JS_ECOSYSTEM_PACKAGES.has(pkgName)) return false;
+  if (SDK_COVERED_NATIVE_PACKAGES.has(pkgName) || KNOWN_NATIVE_PACKAGES.has(pkgName)) return true;
+  if (pkgName.startsWith('react-native-') || pkgName.startsWith('@react-native-community/')) return true;
+  if (pkgName.startsWith('expo-')) return true;
+  return false;
+}
+
+/**
+ * Discovers autolinked native RN/Expo packages in `projectRoot` by parsing
+ * `.podspec` files (`parsePodspecSources`) and `expo-module.config.json`
+ * (`parseExpoModuleConfig`) from `native-package-builder.ts`, and reports
+ * capability-based `framework` vs `legacy` readiness without hard-coded app names.
+ */
+export function discoverAutolinkedNativePackages(
+  projectRoot: string,
+  options: DiscoverAutolinkedNativePackagesOptions = {},
+): AutolinkedNativePackagesReport {
+  const absRoot = path.resolve(projectRoot);
+  const declaredVersions = new Map<string, string>();
+
+  const pkgJsonPath = path.join(absRoot, 'package.json');
+  if (isFile(pkgJsonPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        peerDependencies?: Record<string, string>;
+      };
+      for (const [name, ver] of Object.entries(pkg.dependencies ?? {})) {
+        if (typeof ver === 'string') declaredVersions.set(name, ver);
+      }
+      for (const [name, ver] of Object.entries(pkg.peerDependencies ?? {})) {
+        if (typeof ver === 'string' && !declaredVersions.has(name)) declaredVersions.set(name, ver);
+      }
+    } catch {
+      // Ignore malformed package.json
+    }
+  }
+
+  // Collect installed packages from project node_modules + optional overlay dirs
+  const installedMap = new Map<string, string>();
+  const searchRoots = [absRoot, ...(options.extraNodeModulesDirs ?? []).map((d) => path.resolve(d))];
+  for (const root of searchRoots) {
+    const nmDir = path.basename(root) === 'node_modules' ? root : path.join(root, 'node_modules');
+    for (const [name, dir] of listInstalledPackagesInNodeModules(nmDir)) {
+      if (!installedMap.has(name)) {
+        installedMap.set(name, dir);
+      }
+    }
+  }
+
+  const candidateNames = new Set<string>([
+    ...declaredVersions.keys(),
+    ...installedMap.keys(),
+  ]);
+
+  const packages: AutolinkedNativePackage[] = [];
+
+  for (const pkgName of Array.from(candidateNames).sort()) {
+    if (pkgName === 'react' || pkgName === 'react-dom' || pkgName.startsWith('@types/')) continue;
+
+    const pkgDir = installedMap.get(pkgName);
+    const installed = Boolean(pkgDir);
+
+    let podspecPath: string | undefined;
+    let podspec: ParsedPodspec | undefined;
+    let expoModuleConfigPath: string | undefined;
+    let expoModuleConfig: ParsedExpoModuleConfig | undefined;
+
+    if (pkgDir) {
+      const expoCfg = path.join(pkgDir, 'expo-module.config.json');
+      if (isFile(expoCfg)) {
+        expoModuleConfigPath = expoCfg;
+        try {
+          expoModuleConfig = parseExpoModuleConfig(expoCfg, pkgDir);
+        } catch {
+          // Ignore unparseable expo-module.config.json
+        }
+      }
+
+      const foundPodspec = findPodspecInPackageDir(pkgDir);
+      if (foundPodspec) {
+        podspecPath = foundPodspec;
+        try {
+          podspec = parsePodspecSources(foundPodspec, path.dirname(foundPodspec));
+        } catch {
+          // Ignore unparseable podspec
+        }
+      }
+    }
+
+    const hasNativeManifest = Boolean(podspecPath || expoModuleConfigPath);
+    const isDeclared = declaredVersions.has(pkgName);
+
+    // Skip unrelated pure-JS packages in node_modules that have no native manifest
+    if (!hasNativeManifest && !(isDeclared && isLikelyDeclaredNativePackage(pkgName))) {
+      continue;
+    }
+
+    let version = declaredVersions.get(pkgName);
+    if (!version && pkgDir) {
+      const installedPkgJson = path.join(pkgDir, 'package.json');
+      if (isFile(installedPkgJson)) {
+        try {
+          const parsedPkg = JSON.parse(fs.readFileSync(installedPkgJson, 'utf8')) as { version?: string };
+          if (typeof parsedPkg.version === 'string') version = parsedPkg.version;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (!version && podspec?.version) version = podspec.version;
+
+    const allResolvedFiles = [
+      ...(podspec?.resolvedFiles ?? []),
+      ...(expoModuleConfig?.resolvedFiles ?? []),
+    ];
+    const classifiedSources = classifyNativeSources(allResolvedFiles);
+    const nativeSourceCount =
+      classifiedSources.c.length +
+      classifiedSources.cpp.length +
+      classifiedSources.objc.length +
+      classifiedSources.objcxx.length +
+      classifiedSources.swift.length;
+
+    const autolinkKind: NativePackageAutolinkKind =
+      podspecPath && expoModuleConfigPath
+        ? 'both'
+        : expoModuleConfigPath
+          ? 'expo-module'
+          : podspecPath
+            ? 'cocoapods'
+            : 'declared-only';
+
+    const legacyBridgeAvailable =
+      hasImplementedBridge(pkgName) || CORE_SHIMMED_PACKAGES.has(pkgName);
+
+    let readiness: NativePackageReadiness;
+    let reason: string;
+
+    if (SDK_COVERED_NATIVE_PACKAGES.has(pkgName)) {
+      readiness = 'sdk-native';
+      reason = 'Covered by OpenPeachSDK / Fabric core';
+    } else if (nativeSourceCount > 0) {
+      readiness = 'compiled-native';
+      reason = `Compilable via native-package-builder (${nativeSourceCount} native source files)`;
+    } else if (legacyBridgeAvailable) {
+      readiness = 'legacy-bridge';
+      reason = installed
+        ? 'No native iOS sources found; served by legacy JS bridge'
+        : 'Package not installed in node_modules; served by legacy JS bridge';
+    } else {
+      readiness = 'missing';
+      reason = installed
+        ? 'Native manifest present but no compilable iOS sources discovered'
+        : 'Native package declared in package.json but not installed in node_modules';
+    }
+
+    packages.push({
+      name: pkgName,
+      version,
+      packageDir: pkgDir,
+      installed,
+      autolinkKind,
+      podspecPath,
+      expoModuleConfigPath,
+      podspec,
+      expoModuleConfig,
+      classifiedSources,
+      nativeSourceCount,
+      readiness,
+      frameworkReady: readiness === 'sdk-native' || readiness === 'compiled-native',
+      legacyBridgeAvailable,
+      reason,
+    });
+  }
+
+  const blockingPackages = packages.filter((p) => !p.frameworkReady).map((p) => p.name);
+  const frameworkReady = blockingPackages.length === 0;
+
+  const env = options.env ?? process.env;
+  const rawOverride = env[OPENPEACH_PIPELINE_ENV]?.trim().toLowerCase();
+  let recommendedPipeline: 'framework' | 'legacy';
+  let pipelineReason: string;
+  if (rawOverride === 'framework') {
+    recommendedPipeline = 'framework';
+    pipelineReason = `env:${OPENPEACH_PIPELINE_ENV}=framework`;
+  } else if (rawOverride === 'legacy') {
+    recommendedPipeline = 'legacy';
+    pipelineReason = `env:${OPENPEACH_PIPELINE_ENV}=legacy`;
+  } else if (frameworkReady) {
+    recommendedPipeline = 'framework';
+    pipelineReason = 'capability:all-native-packages-ready';
+  } else {
+    recommendedPipeline = 'legacy';
+    pipelineReason = `capability:blocking-native-packages:${blockingPackages.join(',')}`;
+  }
+
+  return {
+    projectRoot: absRoot,
+    packages,
+    frameworkReady,
+    recommendedPipeline,
+    pipelineReason,
+    blockingPackages,
+    summary: {
+      total: packages.length,
+      installed: packages.filter((p) => p.installed).length,
+      sdkNative: packages.filter((p) => p.readiness === 'sdk-native').length,
+      compiledNative: packages.filter((p) => p.readiness === 'compiled-native').length,
+      legacyBridge: packages.filter((p) => p.readiness === 'legacy-bridge').length,
+      missing: packages.filter((p) => p.readiness === 'missing').length,
+    },
   };
 }

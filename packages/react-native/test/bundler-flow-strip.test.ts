@@ -242,4 +242,88 @@ export default function DirectFlow(props: Props): React.Node {
     expect(collectAllText(root2.getSceneTree())).toContain('hello-flow');
     root2.unmount();
   });
+
+  test('strips Flow maybe/arrow function return types on functions, class methods, and object methods (RN getNativeComponentAttributes.js:166)', () => {
+    const src = [
+      '// @flow',
+      'function getDifferForType(',
+      '  typeName: string,',
+      '): ?(prevProp: any, nextProp: any) => boolean {',
+      "  if (typeName === 'CGPoint') return (a, b) => a === b;",
+      '  return null;',
+      '}',
+      '',
+      'function getProcessorForType(typeName: string): ?(nextProp: any) => any {',
+      "  if (typeName === 'UIColor') return (v) => v;",
+      '  return null;',
+      '}',
+      '',
+      'class AttributeResolver {',
+      '  resolve(name: string): (input: number) => string {',
+      '    return (input) => `${name}:${input}`;',
+      '  }',
+      '}',
+      '',
+      'const helpers = {',
+      '  makeChecker(flag: boolean): ?(x: string) => boolean {',
+      '    return flag ? (x) => x.length > 0 : null;',
+      '  },',
+      '};',
+      '',
+      'export { getDifferForType, getProcessorForType, AttributeResolver, helpers };',
+    ].join('\n');
+
+    const stripped = stripFlowTypes(src);
+    expect(stripped.split('\n').length).toBe(src.split('\n').length);
+
+    const transpiler = new Bun.Transpiler({ loader: 'jsx' });
+    expect(() => transpiler.transformSync(stripped)).not.toThrow();
+
+    expect(stripped).toContain('function getDifferForType(');
+    expect(stripped).toContain('function getProcessorForType(typeName        )');
+    expect(stripped).not.toContain('prevProp: any');
+    expect(stripped).not.toContain('=> boolean {');
+    expect(stripped).not.toContain('=> any {');
+  });
+
+  test('strips Flow component(...Props), renders, and hook type syntax (RN AppContainer.js:27)', () => {
+    const src = [
+      '// @flow strict-local',
+      'import * as React from "react";',
+      '',
+      'export type Props = Readonly<{',
+      '  children?: React.Node,',
+      '  rootTag: number,',
+      '}>;',
+      '',
+      'declare component NativeRoot(...Props);',
+      'declare hook useRootTag(): number;',
+      '',
+      'const AppContainer: component(...Props) = __DEV__',
+      '  ? require("./AppContainer-dev").default',
+      '  : require("./AppContainer-prod").default;',
+      '',
+      'const WithRenders: component(id: string, ...Props) renders React.Node = AppContainer;',
+      'const GenericComp: component<T>(value: T) renders? React.Node = AppContainer;',
+      'const UseHook: hook<T>(val: T) => T = (v) => v;',
+      'function renderSlot(): renders* React.Node {',
+      '  return null;',
+      '}',
+      '',
+      'export { AppContainer, WithRenders, GenericComp, UseHook, renderSlot };',
+    ].join('\n');
+
+    const stripped = stripFlowTypes(src);
+    expect(stripped.split('\n').length).toBe(src.split('\n').length);
+
+    const transpiler = new Bun.Transpiler({ loader: 'jsx' });
+    expect(() => transpiler.transformSync(stripped)).not.toThrow();
+
+    expect(stripped).toContain('const AppContainer');
+    expect(stripped).toContain('= __DEV__');
+    expect(stripped).not.toContain('component(...Props)');
+    expect(stripped).not.toContain('renders React.Node');
+    expect(stripped).not.toContain('NativeRoot');
+    expect(stripped).not.toContain('useRootTag');
+  });
 });

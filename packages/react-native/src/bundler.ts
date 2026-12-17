@@ -1009,6 +1009,51 @@ class FlowStripper {
         if (tok.kind === 'ident' && tok.value === 'import' && this.peek().kind === 'punct' && this.peek().value === '(') {
           this.skipBalanced('(', ')');
         }
+        // Flow Component Syntax type: `component(...Props)`, `component<T>(x: T) renders React.Node`
+        if (tok.kind === 'ident' && tok.value === 'component') {
+          if (this.peek().kind === 'punct' && this.peek().value === '<') {
+            const saved = this.save();
+            if (!this.skipAngleBrackets()) this.restore(saved);
+          }
+          if (this.peek().kind === 'punct' && this.peek().value === '(') {
+            this.skipBalanced('(', ')');
+            if (this.peek().kind === 'ident' && this.peek().value === 'renders') {
+              this.next();
+              if (this.peek().kind === 'punct' && (this.peek().value === '?' || this.peek().value === '*')) {
+                this.next();
+              }
+              this.skipType(allowArrow);
+            }
+          }
+        }
+        // Flow Hook Syntax type: `hook (...args: Args) => Ret`, `hook<T>(x: T) => T`
+        if (tok.kind === 'ident' && tok.value === 'hook') {
+          if (this.peek().kind === 'punct' && this.peek().value === '<') {
+            const saved = this.save();
+            if (!this.skipAngleBrackets()) this.restore(saved);
+          }
+          if (this.peek().kind === 'punct' && this.peek().value === '(') {
+            this.skipBalanced('(', ')');
+            if (allowArrow && this.peek().kind === 'punct' && this.peek().value === '=>') {
+              this.next();
+              this.skipType(allowArrow);
+            }
+          }
+        }
+        // Flow Render Type prefix: `renders React.Node`, `renders? T`, `renders* T`
+        if (tok.kind === 'ident' && tok.value === 'renders') {
+          const nextTok = this.peek();
+          if (nextTok.kind === 'punct' && (nextTok.value === '?' || nextTok.value === '*')) {
+            this.next();
+            this.skipType(allowArrow);
+          } else if (
+            !nextTok.newlineBefore &&
+            (nextTok.kind === 'ident' ||
+              (nextTok.kind === 'punct' && (nextTok.value === '?' || nextTok.value === '(')))
+          ) {
+            this.skipType(allowArrow);
+          }
+        }
         // Qualified names & generic type arguments: `A.B<C>.D<E>`
         while (true) {
           if (this.peek().kind === 'punct' && this.peek().value === '.') {
@@ -1531,12 +1576,18 @@ class FlowStripper {
         this.next();
       }
       if (this.peek().kind === 'punct' && this.peek().value === ';') this.next();
-    } else if (kind.kind === 'ident' && kind.value === 'function') {
+    } else if (kind.kind === 'ident' && (kind.value === 'function' || kind.value === 'component' || kind.value === 'hook')) {
       this.next();
       if (this.peek().kind === 'ident') this.next();
       if (this.peek().kind === 'punct' && this.peek().value === '<') this.skipAngleBrackets();
       if (this.peek().kind === 'punct' && this.peek().value === '(') this.skipBalanced('(', ')');
-      if (this.peek().kind === 'punct' && this.peek().value === ':') {
+      if (this.peek().kind === 'ident' && this.peek().value === 'renders') {
+        this.next();
+        if (this.peek().kind === 'punct' && (this.peek().value === '?' || this.peek().value === '*')) {
+          this.next();
+        }
+        this.skipType();
+      } else if (this.peek().kind === 'punct' && this.peek().value === ':') {
         this.next();
         this.skipType();
       }
@@ -1629,7 +1680,7 @@ class FlowStripper {
     }
     if (this.peek().kind === 'punct' && this.peek().value === '(') {
       this.stripParamList();
-      this.stripReturnType(false);
+      this.stripReturnType(true);
     }
     if (this.peek().kind === 'punct' && this.peek().value === '{') {
       this.parseBracedBlock(true);
@@ -1812,7 +1863,7 @@ class FlowStripper {
         }
         if (this.peek().kind === 'punct' && this.peek().value === '(') {
           this.stripParamList();
-          this.stripReturnType(false);
+          this.stripReturnType(true);
         }
         if (this.peek().kind === 'punct' && this.peek().value === '{') {
           this.parseBracedBlock(true);
@@ -1970,7 +2021,7 @@ class FlowStripper {
     }
     if (this.peek().kind === 'punct' && this.peek().value === ':') {
       this.next();
-      if (!this.skipType(false)) {
+      if (!this.skipType(true)) {
         this.restore(saved);
         return false;
       }
@@ -2001,7 +2052,7 @@ class FlowStripper {
       if (this.skipAngleBrackets()) this.erase(start, this.pos);
     }
     this.stripParamList();
-    this.stripReturnType(false);
+    this.stripReturnType(true);
     this.parseBracedBlock(true);
     return true;
   }
@@ -2105,6 +2156,8 @@ class FlowStripper {
             next.value === 'interface' ||
             next.value === 'class' ||
             next.value === 'function' ||
+            next.value === 'component' ||
+            next.value === 'hook' ||
             next.value === 'var' ||
             next.value === 'let' ||
             next.value === 'const' ||
