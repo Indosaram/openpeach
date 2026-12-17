@@ -735,12 +735,17 @@ function applyPropsToSceneNode(
             fontSize: 15,
             color: '#1C1C1E',
           };
+    // On iOS, UITextField with secureTextEntry=true places its text layer behind
+    // kCAWindowServerDisableUpdateMask, so captures redact non-empty secure values
+    // while still drawing the field chrome and empty-state placeholder.
+    const secureRedacted = props.secureTextEntry === true && !showingPlaceholder && valueStr.length > 0;
     node.style = {
       ...baseDefaults,
       ...resolvedStyle,
       ...(showingPlaceholder && props.placeholderTextColor
         ? { color: props.placeholderTextColor }
         : {}),
+      ...(secureRedacted ? { color: 'transparent' } : {}),
       ...(showingPlaceholder
         ? ({
             __preferPlaceholder: true,

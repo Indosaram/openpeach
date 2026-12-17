@@ -143,9 +143,18 @@ export interface ExpoRouterSegment {
 
 export interface ExpoRouterScreenOptions {
   title?: string;
+  headerTitle?: string;
   headerShown?: boolean;
   presentation?: ExpoRouterPresentation;
   tabBarLabel?: string;
+  tabBarShowLabel?: boolean;
+  tabBarIcon?: (props: { focused: boolean; color: string; size: number }) => ReactNode;
+  tabBarActiveTintColor?: string;
+  tabBarInactiveTintColor?: string;
+  tabBarStyle?: Record<string, unknown>;
+  tabBarLabelStyle?: Record<string, unknown>;
+  tabBarItemStyle?: Record<string, unknown>;
+  tabBarButtonTestID?: string;
   href?: string | null;
   animation?: string;
   gestureEnabled?: boolean;
@@ -1429,19 +1438,46 @@ export function Tabs(props: TabsProps = {}): ReactElement {
     }
   }
 
+  const screenOptionsByName: Record<string, Record<string, unknown>> = {};
+  Children.forEach(props.children, (child) => {
+    if (isValidElement<{ name?: string; options?: Record<string, unknown> }>(child) && child.props?.name) {
+      screenOptionsByName[child.props.name] = { ...(props.screenOptions ?? {}), ...(child.props.options ?? {}) };
+    }
+  });
+  const routes = declaredTabs.map((t) => ({ key: t.name, name: t.name }));
+  const index = Math.max(
+    0,
+    declaredTabs.findIndex((t) => entry.routeKey === t.routeKey || entry.pathname === normalizePathname(t.href))
+  );
+  const focusedRouteName = routes[index]?.name ?? '';
+  const focusedOptions: Record<string, unknown> = screenOptionsByName[focusedRouteName] ?? {
+    ...(props.screenOptions ?? {}),
+  };
+  const headerShown = focusedOptions.headerShown !== false;
+  const headerTitle =
+    typeof focusedOptions.headerTitle === 'string'
+      ? focusedOptions.headerTitle
+      : typeof focusedOptions.title === 'string'
+        ? focusedOptions.title
+        : focusedRouteName;
+
+  const contentElement = React.createElement(
+    'View',
+    { testID: 'expo-router-tabs-content', style: { flex: 1, backgroundColor: NAVIGATION_THEME_BACKGROUND } },
+    headerShown
+      ? React.createElement(ElementsHeader, {
+          title: headerTitle,
+          insets,
+        })
+      : null,
+    React.createElement(
+      SafeAreaInsetsContext.Provider,
+      { value: headerShown ? { ...insets, top: 0 } : insets },
+      React.createElement('View', { style: { flex: 1 } }, slot?.childElement ?? null)
+    )
+  );
+
   if (props.tabBar) {
-    const screenOptionsByName: Record<string, Record<string, unknown>> = {};
-    Children.forEach(props.children, (child) => {
-      if (isValidElement<{ name?: string; options?: Record<string, unknown> }>(child) && child.props?.name) {
-        screenOptionsByName[child.props.name] = { ...(props.screenOptions ?? {}), ...(child.props.options ?? {}) };
-      }
-    });
-    const routes = declaredTabs.map((t) => ({ key: t.name, name: t.name }));
-    const index = Math.max(
-      0,
-      declaredTabs.findIndex((t) => entry.routeKey === t.routeKey || entry.pathname === normalizePathname(t.href))
-    );
-    const focusedOptions = screenOptionsByName[routes[index]?.name ?? ''] ?? {};
     const tabBarProps: BottomTabBarProps = {
       state: { index, routes },
       descriptors: Object.fromEntries(routes.map((rt) => [rt.key, { options: screenOptionsByName[rt.name] ?? {} }])),
@@ -1457,81 +1493,112 @@ export function Tabs(props: TabsProps = {}): ReactElement {
     return React.createElement(
       'View',
       { testID: 'expo-router-tabs', style: { flex: 1, flexDirection: 'column' } },
-      React.createElement(
-        'View',
-        { testID: 'expo-router-tabs-content', style: { flex: 1, backgroundColor: NAVIGATION_THEME_BACKGROUND } },
-        focusedOptions.headerShown !== false
-          ? React.createElement(ElementsHeader, {
-              title: typeof focusedOptions.title === 'string' ? focusedOptions.title : (routes[index]?.name ?? ''),
-              insets,
-            })
-          : null,
-        React.createElement(
-          SafeAreaInsetsContext.Provider,
-          { value: focusedOptions.headerShown !== false ? { ...insets, top: 0 } : insets },
-          React.createElement('View', { style: { flex: 1 } }, slot?.childElement ?? null)
-        )
-      ),
+      contentElement,
       props.tabBar(tabBarProps)
     );
   }
 
+  // Default @react-navigation/bottom-tabs v7 BottomTabBar (UIKit portrait iPhone metrics:
+  // 49pt content height + bottom safe-area inset, card background, hairline top border).
+  const TABBAR_HEIGHT_UIKIT = 49;
+  const ICON_SIZE_WIDE = 31;
+  const ICON_SIZE_TALL = 28;
+  const ICON_SIZE_ROUND = 25;
+  const paddingBottom = Math.max(insets.bottom, 0);
+  const hairline = 1 / getActiveDevicePreset().scale;
+  const tabBarStyleOverride = focusedOptions.tabBarStyle as Record<string, unknown> | undefined;
+
   return React.createElement(
     'View',
     { testID: 'expo-router-tabs', style: { flex: 1, flexDirection: 'column' } },
-    React.createElement(
-      'View',
-      { testID: 'expo-router-tabs-content', style: { flex: 1 } },
-      slot?.childElement ?? null
-    ),
+    contentElement,
     React.createElement(
       'View',
       {
         testID: 'expo-router-tab-bar',
         style: {
-          height: 58,
+          height: TABBAR_HEIGHT_UIKIT + paddingBottom,
+          paddingBottom,
+          paddingHorizontal: Math.max(insets.left, insets.right),
           flexDirection: 'row',
-          alignItems: 'center',
-          justifyContent: 'space-around',
-          backgroundColor: '#F9F9FB',
-          borderTopWidth: 1,
-          borderColor: '#E5E5EA',
-          paddingHorizontal: 8,
+          backgroundColor: NAVIGATION_THEME_CARD,
+          borderTopWidth: hairline,
+          borderColor: 'rgb(216, 216, 216)',
+          ...(tabBarStyleOverride ?? {}),
         },
       },
-      ...declaredTabs.map((tab) => {
-        const isActive =
-          entry.routeKey === tab.routeKey ||
-          entry.pathname === normalizePathname(tab.href);
+      ...declaredTabs.map((tab, tabIdx) => {
+        const isActive = tabIdx === index;
+        const opts = screenOptionsByName[tab.name] ?? { ...(props.screenOptions ?? {}) };
+        const activeTintColor =
+          typeof opts.tabBarActiveTintColor === 'string' ? opts.tabBarActiveTintColor : 'rgb(0, 122, 255)';
+        const inactiveTintColor =
+          typeof opts.tabBarInactiveTintColor === 'string' ? opts.tabBarInactiveTintColor : '#8E8E8F';
+        const color = isActive ? activeTintColor : inactiveTintColor;
+        const showLabel = opts.tabBarShowLabel !== false;
+        const iconFn = typeof opts.tabBarIcon === 'function'
+          ? (opts.tabBarIcon as (p: { focused: boolean; color: string; size: number }) => ReactNode)
+          : null;
+        const iconEl = iconFn
+          ? React.createElement(
+              'View',
+              { style: { width: ICON_SIZE_WIDE, height: ICON_SIZE_TALL } },
+              React.createElement(
+                'View',
+                {
+                  style: {
+                    position: 'absolute',
+                    alignSelf: 'center',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    height: '100%',
+                    width: '100%',
+                  },
+                },
+                iconFn({ focused: isActive, color, size: ICON_SIZE_ROUND })
+              )
+            )
+          : null;
+        const labelEl = showLabel
+          ? React.createElement(
+              'Text',
+              {
+                testID: `expo-router-tab-label-${tab.name}`,
+                style: {
+                  textAlign: 'center',
+                  fontSize: 10,
+                  fontWeight: '500',
+                  color,
+                  ...((opts.tabBarLabelStyle as Record<string, unknown> | undefined) ?? {}),
+                },
+              },
+              tab.title
+            )
+          : null;
+
         return React.createElement(
           'Pressable',
           {
             key: tab.name,
-            testID: `expo-router-tab-${tab.name}`,
+            testID:
+              typeof opts.tabBarButtonTestID === 'string'
+                ? opts.tabBarButtonTestID
+                : `expo-router-tab-${tab.name}`,
             accessibilityRole: 'tab',
             accessibilityState: { selected: isActive },
             onPress: () => r.navigate(tab.href),
             style: {
               flex: 1,
-              height: 44,
               alignItems: 'center',
-              justifyContent: 'center',
-              borderRadius: 10,
-              backgroundColor: isActive ? 'rgba(0, 122, 255, 0.12)' : 'transparent',
+              justifyContent: iconEl ? 'flex-start' : 'center',
+              flexDirection: 'column',
+              padding: 5,
+              backgroundColor: 'transparent',
+              ...((opts.tabBarItemStyle as Record<string, unknown> | undefined) ?? {}),
             },
           },
-          React.createElement(
-            'Text',
-            {
-              testID: `expo-router-tab-label-${tab.name}`,
-              style: {
-                fontSize: 13,
-                fontWeight: isActive ? '700' : '500',
-                color: isActive ? '#007AFF' : '#636366',
-              },
-            },
-            tab.title
-          )
+          iconEl,
+          labelEl
         );
       })
     )

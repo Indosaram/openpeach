@@ -758,4 +758,68 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
     expect(gearIcon?.vectorDrawList?.ops.length).toBeGreaterThan(0);
     root.unmount();
   });
+
+  test('default Tabs renders ElementsHeader, tabBarIcon, respects tabBarShowLabel=false, and uses UIKit tab bar height', () => {
+    const projectDir = createMultiScreenExpoFixture();
+    const manifest = scanExpoRouterAppDir(projectDir, path.join(projectDir, 'app'));
+    const store = createExpoRouterStore({ manifest, initialUrl: '/', syncLinking: false });
+    const root = createOpenPeachRoot();
+
+    root.render(
+      React.createElement(ExpoRouterProvider, {
+        manifest,
+        store,
+        components: {
+          _layout: () => React.createElement(Slot),
+          '(tabs)/_layout': () =>
+            React.createElement(
+              Tabs,
+              null,
+              React.createElement(Tabs.Screen, {
+                name: 'index',
+                options: {
+                  title: 'Products',
+                  tabBarShowLabel: false,
+                  tabBarIcon: ({ color, focused }: { color: string; focused: boolean }) =>
+                    React.createElement('Text', { testID: 'icon-products', style: { color } }, focused ? 'F' : 'U'),
+                },
+              }),
+              React.createElement(Tabs.Screen, {
+                name: 'settings',
+                options: {
+                  title: 'Settings',
+                  tabBarShowLabel: false,
+                  tabBarIcon: ({ color, focused }: { color: string; focused: boolean }) =>
+                    React.createElement('Text', { testID: 'icon-settings', style: { color } }, focused ? 'F' : 'U'),
+                },
+              })
+            ),
+          '(tabs)/index': () => React.createElement('View', { testID: 'products-screen' }),
+          '(tabs)/settings': () => React.createElement('View', { testID: 'settings-screen' }),
+        },
+      })
+    );
+
+    const tree = root.getSceneTree();
+    const header = findByTestID(tree, 'navigation-header');
+    expect(header).not.toBeNull();
+    expect(collectAllText(header)).toContain('Products');
+
+    const tabBar = findByTestID(tree, 'expo-router-tab-bar');
+    expect(tabBar).not.toBeNull();
+    // 49pt UIKit bar + 34pt iPhone 17 Pro bottom safe area = 83pt
+    expect(tabBar?.style.height).toBe(83);
+    expect(tabBar?.style.backgroundColor).toBe('rgb(255, 255, 255)');
+
+    // Labels hidden when tabBarShowLabel=false, icons rendered with active/inactive tints
+    expect(findByTestID(tree, 'expo-router-tab-label-index')).toBeNull();
+    expect(findByTestID(tree, 'expo-router-tab-label-settings')).toBeNull();
+    const activeIcon = findByTestID(tree, 'icon-products');
+    const inactiveIcon = findByTestID(tree, 'icon-settings');
+    expect(activeIcon?.text).toBe('F');
+    expect(activeIcon?.style.color).toBe('rgb(0, 122, 255)');
+    expect(inactiveIcon?.text).toBe('U');
+    expect(inactiveIcon?.style.color).toBe('#8E8E8F');
+    root.unmount();
+  });
 });

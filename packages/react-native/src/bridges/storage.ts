@@ -12,6 +12,8 @@
  *     persistence (`persistPath`) for deterministic cross-reload simulation.
  */
 
+import { useCallback, useEffect, useState } from 'react';
+
 export type StorageNamespace = 'asyncStorage' | 'secureStore';
 
 export type StorageBackendMode = 'auto' | 'memory' | 'localStorage' | 'indexedDB';
@@ -940,15 +942,21 @@ export class MMKV {
   readonly id: string;
   private readonly store = new Map<string, string | number | boolean | Uint8Array>();
   private readonly listeners = new Set<(key: string) => void>();
+  private readonly keyVersions = new Map<string, number>();
 
   constructor(config?: { id?: string; path?: string; encryptionKey?: string; mode?: number }) {
     this.id = config?.id ?? 'mmkv.default';
   }
 
   private notify(key: string): void {
+    this.keyVersions.set(key, (this.keyVersions.get(key) ?? 0) + 1);
     for (const listener of Array.from(this.listeners)) {
       listener(key);
     }
+  }
+
+  getKeyVersion(key: string): number {
+    return this.keyVersions.get(key) ?? 0;
   }
 
   set(key: string, value: boolean | string | number | ArrayBuffer | Uint8Array): void {
@@ -1040,82 +1048,119 @@ export function useMMKV(config?: { id?: string; path?: string; encryptionKey?: s
   return createMMKV(config);
 }
 
+function readMMKVString(mmkv: MMKV, key: string): string | undefined {
+  return mmkv.getString(key);
+}
+function writeMMKVString(mmkv: MMKV, key: string, value: string): void {
+  mmkv.set(key, value);
+}
+
+function readMMKVNumber(mmkv: MMKV, key: string): number | undefined {
+  return mmkv.getNumber(key);
+}
+function writeMMKVNumber(mmkv: MMKV, key: string, value: number): void {
+  mmkv.set(key, value);
+}
+
+function readMMKVBoolean(mmkv: MMKV, key: string): boolean | undefined {
+  return mmkv.getBoolean(key);
+}
+function writeMMKVBoolean(mmkv: MMKV, key: string, value: boolean): void {
+  mmkv.set(key, value);
+}
+
+function readMMKVObject<T>(mmkv: MMKV, key: string): T | undefined {
+  const raw = mmkv.getString(key);
+  if (raw === undefined) return undefined;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return undefined;
+  }
+}
+function writeMMKVObject<T>(mmkv: MMKV, key: string, value: T): void {
+  mmkv.set(key, JSON.stringify(value));
+}
+
+function readMMKVBuffer(mmkv: MMKV, key: string): Uint8Array | undefined {
+  return mmkv.getBuffer(key);
+}
+function writeMMKVBuffer(mmkv: MMKV, key: string, value: Uint8Array): void {
+  mmkv.set(key, value);
+}
+
+function useMMKVValue<T>(
+  key: string,
+  instance: MMKV | undefined,
+  read: (mmkv: MMKV, k: string) => T | undefined,
+  write: (mmkv: MMKV, k: string, v: T) => void,
+): [T | undefined, (value: T | ((current: T | undefined) => T | undefined) | undefined) => void] {
+  const mmkv = getDefaultMMKV(instance);
+  const renderedVersion = mmkv.getKeyVersion(key);
+  const [, setVersion] = useState(renderedVersion);
+
+  useEffect(() => {
+    const latest = mmkv.getKeyVersion(key);
+    if (latest !== renderedVersion) {
+      setVersion(latest);
+    }
+    const sub = mmkv.addOnValueChangedListener((changedKey) => {
+      if (changedKey === key) {
+        setVersion(mmkv.getKeyVersion(key));
+      }
+    });
+    return () => sub.remove();
+  }, [mmkv, key, renderedVersion]);
+
+  const current = read(mmkv, key);
+  const setValue = useCallback(
+    (next: T | ((curr: T | undefined) => T | undefined) | undefined) => {
+      const resolved =
+        typeof next === 'function'
+          ? (next as (curr: T | undefined) => T | undefined)(read(mmkv, key))
+          : next;
+      if (resolved === undefined) mmkv.delete(key);
+      else write(mmkv, key, resolved);
+    },
+    [mmkv, key, read, write],
+  );
+  return [current, setValue];
+}
+
 export function useMMKVString(
   key: string,
   instance?: MMKV,
 ): [string | undefined, (value: string | ((current: string | undefined) => string | undefined) | undefined) => void] {
-  const mmkv = getDefaultMMKV(instance);
-  const current = mmkv.getString(key);
-  const setValue = (next: string | ((curr: string | undefined) => string | undefined) | undefined) => {
-    const resolved = typeof next === 'function' ? next(mmkv.getString(key)) : next;
-    if (resolved === undefined) mmkv.delete(key);
-    else mmkv.set(key, resolved);
-  };
-  return [current, setValue];
+  return useMMKVValue(key, instance, readMMKVString, writeMMKVString);
 }
 
 export function useMMKVNumber(
   key: string,
   instance?: MMKV,
 ): [number | undefined, (value: number | ((current: number | undefined) => number | undefined) | undefined) => void] {
-  const mmkv = getDefaultMMKV(instance);
-  const current = mmkv.getNumber(key);
-  const setValue = (next: number | ((curr: number | undefined) => number | undefined) | undefined) => {
-    const resolved = typeof next === 'function' ? next(mmkv.getNumber(key)) : next;
-    if (resolved === undefined) mmkv.delete(key);
-    else mmkv.set(key, resolved);
-  };
-  return [current, setValue];
+  return useMMKVValue(key, instance, readMMKVNumber, writeMMKVNumber);
 }
 
 export function useMMKVBoolean(
   key: string,
   instance?: MMKV,
 ): [boolean | undefined, (value: boolean | ((current: boolean | undefined) => boolean | undefined) | undefined) => void] {
-  const mmkv = getDefaultMMKV(instance);
-  const current = mmkv.getBoolean(key);
-  const setValue = (next: boolean | ((curr: boolean | undefined) => boolean | undefined) | undefined) => {
-    const resolved = typeof next === 'function' ? next(mmkv.getBoolean(key)) : next;
-    if (resolved === undefined) mmkv.delete(key);
-    else mmkv.set(key, resolved);
-  };
-  return [current, setValue];
+  return useMMKVValue(key, instance, readMMKVBoolean, writeMMKVBoolean);
 }
 
 export function useMMKVObject<T = unknown>(
   key: string,
   instance?: MMKV,
 ): [T | undefined, (value: T | ((current: T | undefined) => T | undefined) | undefined) => void] {
-  const mmkv = getDefaultMMKV(instance);
-  const raw = mmkv.getString(key);
-  let current: T | undefined;
-  if (raw !== undefined) {
-    try {
-      current = JSON.parse(raw) as T;
-    } catch {
-      current = undefined;
-    }
-  }
-  const setValue = (next: T | ((curr: T | undefined) => T | undefined) | undefined) => {
-    const resolved = typeof next === 'function' ? (next as (c: T | undefined) => T | undefined)(current) : next;
-    if (resolved === undefined) mmkv.delete(key);
-    else mmkv.set(key, JSON.stringify(resolved));
-  };
-  return [current, setValue];
+  return useMMKVValue<T>(key, instance, readMMKVObject, writeMMKVObject);
 }
 
 export function useMMKVBuffer(
   key: string,
   instance?: MMKV,
 ): [Uint8Array | undefined, (value: Uint8Array | undefined) => void] {
-  const mmkv = getDefaultMMKV(instance);
-  return [
-    mmkv.getBuffer(key),
-    (next) => {
-      if (next === undefined) mmkv.delete(key);
-      else mmkv.set(key, next);
-    },
-  ];
+  const [val, setVal] = useMMKVValue(key, instance, readMMKVBuffer, writeMMKVBuffer);
+  return [val, setVal as (value: Uint8Array | undefined) => void];
 }
 
 export default AsyncStorage;

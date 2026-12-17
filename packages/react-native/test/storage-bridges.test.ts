@@ -5,11 +5,13 @@ import React from 'react';
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   bundleReactNativeApp,
+  createOpenPeachRoot,
   renderRoot,
   type SceneNode,
 } from '../src/index.ts';
 import AsyncStorageDefault, {
   AsyncStorage,
+  MMKV,
   SecureStore,
   SecureStoreInvalidKeyError,
   clear,
@@ -23,6 +25,9 @@ import AsyncStorageDefault, {
   mergeItem,
   multiGet,
   multiRemove,
+  useMMKVBoolean,
+  useMMKVNumber,
+  useMMKVString,
   multiSet,
   reloadStorageBridges,
   removeItem,
@@ -428,5 +433,44 @@ describe('Todo 12: AsyncStorage and expo-secure-store Web/Bun bridges', () => {
         g.indexedDB = prevIDB;
       }
     }
+  });
+
+  test('useMMKVString/Number/Boolean trigger React re-renders including child-before-parent useEffect updates', () => {
+    const mmkv = new MMKV({ id: 'test.mmkv.hooks' });
+    const seenSetters = new Set<unknown>();
+
+    function Child({ onMount }: { onMount: () => void }) {
+      React.useEffect(() => {
+        onMount();
+      }, [onMount]);
+      return null;
+    }
+
+    function App() {
+      const [email, setEmail] = useMMKVString('auth.email', mmkv);
+      const [count, setCount] = useMMKVNumber('auth.count', mmkv);
+      const [flag, setFlag] = useMMKVBoolean('auth.flag', mmkv);
+      seenSetters.add(setEmail);
+      const onMount = React.useCallback(() => {
+        setEmail('user@example.com');
+        setCount(42);
+        setFlag(true);
+      }, [setEmail, setCount, setFlag]);
+      return React.createElement(
+        'View',
+        { testID: 'mmkv-root' },
+        React.createElement(Child, { onMount }),
+        React.createElement('Text', { testID: 'mmkv-out' }, `${email ?? ''}|${count ?? ''}|${String(flag ?? '')}`)
+      );
+    }
+
+    const root = createOpenPeachRoot();
+    root.render(React.createElement(App));
+    const tree = root.getSceneTree();
+    const out = tree?.children.find((c) => c.testID === 'mmkv-out');
+    expect(out?.text).toBe('user@example.com|42|true');
+    // Setter identity remains stable across renders so effect deps do not churn.
+    expect(seenSetters.size).toBe(1);
+    root.unmount();
   });
 });

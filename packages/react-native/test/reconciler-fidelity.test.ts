@@ -184,4 +184,49 @@ describe('@openpeach/react-native reconciler fidelity regressions', () => {
     expect(tree!.children[N - 1]?.testID).toBe(`row-${N - 1}`);
     expect(scanned).toBeLessThan(4 * N);
   });
+
+  test('TextInput with secureTextEntry redacts non-empty value color while keeping placeholder and value intact', () => {
+    const tree = renderToSceneTree(
+      h(
+        'View',
+        { style: { flex: 1 } },
+        h('TextInput', {
+          testID: 'secure-filled',
+          value: 's3cr3t!',
+          placeholder: 'Password',
+          placeholderTextColor: '#888888',
+          secureTextEntry: true,
+          style: { color: '#191015', fontSize: 16 },
+        }),
+        h('TextInput', {
+          testID: 'secure-empty',
+          value: '',
+          placeholder: 'Password',
+          placeholderTextColor: '#888888',
+          secureTextEntry: true,
+          style: { color: '#191015', fontSize: 16 },
+        }),
+        h('TextInput', {
+          testID: 'plain-filled',
+          value: 'hello@example.com',
+          placeholder: 'Email',
+          placeholderTextColor: '#888888',
+          secureTextEntry: false,
+          style: { color: '#191015', fontSize: 16 },
+        })
+      )
+    );
+
+    const secureFilled = findScene(tree, 'secure-filled');
+    expect(secureFilled?.text).toBe('s3cr3t!');
+    expect(secureFilled?.style.color).toBe('transparent');
+
+    const secureEmpty = findScene(tree, 'secure-empty');
+    expect(secureEmpty?.placeholder).toBe('Password');
+    expect(secureEmpty?.style.color).toBe('#888888');
+
+    const plainFilled = findScene(tree, 'plain-filled');
+    expect(plainFilled?.text).toBe('hello@example.com');
+    expect(plainFilled?.style.color).toBe('#191015');
+  });
 });
