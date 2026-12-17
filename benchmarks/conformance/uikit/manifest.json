@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "uikit-conformance",
+  "framework": "uikit",
+  "device": {
+    "name": "iPhone 17 Pro",
+    "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+    "runtime": "iOS 27.2 (24B8117)",
+    "width": 1206,
+    "height": 2622,
+    "scale": 3
+  },
+  "grading": {
+    "threshold": 12,
+    "maxDiffPercent": 1,
+    "ignoreTopPx": 0,
+    "ignoreBottomPx": 0
+  },
+  "screens": [
+    {
+      "id": "01-labels-linebreak",
+      "title": "UILabel Line Break & Number of Lines",
+      "baselinePng": "captures/01-labels-linebreak.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "f5507b1af2af621e00a92d427634f682abf4b1fb5c0fe49794f02b30783ff457",
+      "interfaceStyle": "light",
+      "description": "UILabels with numberOfLines (0, 1, 2) and lineBreakMode (byWordWrapping, byTruncatingTail, byClipping)."
+    },
+    {
+      "id": "02-image-contentmodes",
+      "title": "UIImageView Content Modes",
+      "baselinePng": "captures/02-image-contentmodes.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "f84a41741e6d0e7c5fb0ccd05904492af8ef64549c42befc4e5f835856a5607b",
+      "interfaceStyle": "light",
+      "description": "UIImageViews with scaleToFill, scaleAspectFit, scaleAspectFill (clipsToBounds), and center."
+    },
+    {
+      "id": "03-scrollview-rest",
+      "title": "Nested UIScrollView at Rest",
+      "baselinePng": "captures/03-scrollview-rest.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "d4ad6e5521dac008ef64b45a06208c9194d8e8f887fa018ad1fdf8ceedad374c",
+      "interfaceStyle": "light",
+      "description": "Vertical outer UIScrollView with nested horizontal UIScrollView at initial contentOffset (0, 0)."
+    },
+    {
+      "id": "04-scrollview-scrolled",
+      "title": "Nested UIScrollView Scrolled",
+      "baselinePng": "captures/04-scrollview-scrolled.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "d77fb14decabfab64f5c00de8c8edab9b6367e0326c4a58e79093dbd8338d991",
+      "interfaceStyle": "light",
+      "description": "Same nested UIScrollView scrolled deterministically to outer y=240 and nested x=140."
+    },
+    {
+      "id": "05-corners-continuous",
+      "title": "Corner Curves & Masked Corners",
+      "baselinePng": "captures/05-corners-continuous.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "8437f69f9e34dc8aedd543872d1c7e1c20a00f5cf6670ede570eaddde8ee894d",
+      "interfaceStyle": "light",
+      "description": "CALayer cornerCurve (.circular vs .continuous), maskedCorners combinations, and bordered capsule."
+    },
+    {
+      "id": "06-shadows-clipping",
+      "title": "Drop Shadows & MasksToBounds Clipping",
+      "baselinePng": "captures/06-shadows-clipping.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "96fe27a1731fafb857a4945216eb1b2b0c0143675cf3cbad571db64aba9d334d",
+      "interfaceStyle": "light",
+      "description": "Drop shadows (shadowColor, shadowOpacity, shadowRadius, shadowOffset) and masksToBounds clipping."
+    },
+    {
+      "id": "07-light-mode",
+      "title": "System Semantic Colors (Light Mode)",
+      "baselinePng": "captures/07-light-mode.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "e0f83153f04e57781f4c6098a58437a83f551128d3d5ed3b23048316ceaea951",
+      "interfaceStyle": "light",
+      "description": "Dynamic UIKit system and semantic colors under Light UIUserInterfaceStyle."
+    },
+    {
+      "id": "08-dark-mode",
+      "title": "System Semantic Colors (Dark Mode)",
+      "baselinePng": "captures/08-dark-mode.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "144319a187242c2efcccb179616b3aa45cbb0d1ba97171d42cc4c4039c3f4156",
+      "interfaceStyle": "dark",
+      "description": "Same semantic color screen under Dark UIUserInterfaceStyle."
+    }
+  ]
+}

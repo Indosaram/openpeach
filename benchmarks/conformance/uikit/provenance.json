@@ -1,0 +1,101 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "uikit-conformance",
+  "capturedAt": "2026-12-17T11:17:35.422Z",
+  "source": {
+    "appDir": "benchmarks/conformance/uikit/UIKitConformanceApp",
+    "noPlatformConditionals": true,
+    "screenCount": 8
+  },
+  "build": {
+    "xcode": "27.2 (27B52)",
+    "projectGenerator": "xcodegen (project.yml)",
+    "scheme": "UIKitConformanceApp",
+    "bundleId": "dev.openpeach.conformance.uikit"
+  },
+  "capture": {
+    "simulator": {
+      "name": "oparch-t6-uikit-conformance",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (24B8117)",
+      "temporary": true,
+      "deletedAfterCapture": true
+    },
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "method": "XCUIScreen.main.screenshot().pngRepresentation via UIKitConformanceUITests (benchmarks/conformance/uikit/capture.sh)"
+  },
+  "captures": [
+    {
+      "id": "01-labels-linebreak",
+      "baselinePng": "captures/01-labels-linebreak.png",
+      "sha256": "f5507b1af2af621e00a92d427634f682abf4b1fb5c0fe49794f02b30783ff457",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 232739
+    },
+    {
+      "id": "02-image-contentmodes",
+      "baselinePng": "captures/02-image-contentmodes.png",
+      "sha256": "f84a41741e6d0e7c5fb0ccd05904492af8ef64549c42befc4e5f835856a5607b",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 150551
+    },
+    {
+      "id": "03-scrollview-rest",
+      "baselinePng": "captures/03-scrollview-rest.png",
+      "sha256": "d4ad6e5521dac008ef64b45a06208c9194d8e8f887fa018ad1fdf8ceedad374c",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 210184
+    },
+    {
+      "id": "04-scrollview-scrolled",
+      "baselinePng": "captures/04-scrollview-scrolled.png",
+      "sha256": "d77fb14decabfab64f5c00de8c8edab9b6367e0326c4a58e79093dbd8338d991",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 203742
+    },
+    {
+      "id": "05-corners-continuous",
+      "baselinePng": "captures/05-corners-continuous.png",
+      "sha256": "8437f69f9e34dc8aedd543872d1c7e1c20a00f5cf6670ede570eaddde8ee894d",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 149307
+    },
+    {
+      "id": "06-shadows-clipping",
+      "baselinePng": "captures/06-shadows-clipping.png",
+      "sha256": "96fe27a1731fafb857a4945216eb1b2b0c0143675cf3cbad571db64aba9d334d",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 206446
+    },
+    {
+      "id": "07-light-mode",
+      "baselinePng": "captures/07-light-mode.png",
+      "sha256": "e0f83153f04e57781f4c6098a58437a83f551128d3d5ed3b23048316ceaea951",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 156722
+    },
+    {
+      "id": "08-dark-mode",
+      "baselinePng": "captures/08-dark-mode.png",
+      "sha256": "144319a187242c2efcccb179616b3aa45cbb0d1ba97171d42cc4c4039c3f4156",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 154205
+    }
+  ]
+}
