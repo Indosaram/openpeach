@@ -4,7 +4,9 @@ import path from 'node:path';
 import { PlayoutBuffer, type PlayoutPacket } from '../../streaming/src/playout.ts';
 import {
   applySceneDiff as sharedApplySceneDiff,
+  decodeSceneDiffBinary as sharedDecodeSceneDiffBinary,
   encodeSceneDiff,
+  encodeSceneDiffBinary,
   stripSceneCallbacks,
   type EncodeDiffOptions,
   type SceneDiffPacket,
@@ -31,6 +33,9 @@ interface DashboardPlayout<T> {
 interface DashboardStreamClient {
   createPlayoutBuffer<T extends PlayoutPacket>(options?: { windowSize?: number; maxBufferMs?: number }): DashboardPlayout<T>;
   applySceneDiff(prev: SerializableSceneNode | null, packet: SceneDiffPacket): SerializableSceneNode | null;
+  isBinarySceneDiffFrame(bytes: Uint8Array): boolean;
+  decodeSceneDiffBinary(input: Uint8Array | ArrayBuffer): SceneDiffPacket;
+  decodeWebSocketMessage(data: string | ArrayBuffer | ArrayBufferView): any;
 }
 
 /** Evaluates the exact stream-client block the dashboard page runs. */
@@ -38,7 +43,9 @@ function loadDashboardStreamClient(): DashboardStreamClient {
   const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
   const match = html.match(/\/\/ <dashboard-stream-client>\n([\s\S]*?)\/\/ <\/dashboard-stream-client>/);
   if (!match) throw new Error('index.html has no <dashboard-stream-client> block');
-  return new Function(`${match[1]}\nreturn { createPlayoutBuffer, applySceneDiff };`)() as DashboardStreamClient;
+  return new Function(
+    `${match[1]}\nreturn { createPlayoutBuffer, applySceneDiff, isBinarySceneDiffFrame, decodeSceneDiffBinary, decodeWebSocketMessage };`
+  )() as DashboardStreamClient;
 }
 
 interface Packet extends PlayoutPacket {
@@ -176,5 +183,136 @@ describe('dashboard stream client mirrors packages/streaming', () => {
     const { pathScheme: _omitted, ...legacy } = diff;
     const dashNext = client.applySceneDiff(stripSceneCallbacks(prev), legacy as SceneDiffPacket);
     expect(dashNext).toEqual(stripSceneCallbacks(next));
+  });
+
+  test('decodeSceneDiffBinary and decodeWebSocketMessage match shared OPSD v1 codec and feed applySceneDiff', () => {
+    const prev = list([['a', 'Alpha 🚀'], ['b.c', 'Bravo']]);
+    const next = list([['new', 'Inserted 한글'], ['a', 'Alpha 🚀'], ['b.c', 'Bravo (edited)']]);
+    const keyframe = encodeSceneDiff(null, prev, {
+      ...diffOptions(1, 'keyed'),
+      accessibilityTree: { role: 'root', children: [{ role: 'text', label: 'Alpha 🚀' }] },
+    });
+    const diff = encodeSceneDiff(prev, next, diffOptions(2, 'keyed'));
+
+    const kfBin = encodeSceneDiffBinary(keyframe);
+    const diffBin = encodeSceneDiffBinary(diff);
+
+    expect(client.isBinarySceneDiffFrame(kfBin)).toBe(true);
+    expect(client.isBinarySceneDiffFrame(new TextEncoder().encode('{"type":"role_assigned"}'))).toBe(false);
+
+    // ArrayBuffer and Uint8Array binary frames decode identically to shared decoder
+    const kfArrayBuf = new Uint8Array(kfBin).buffer;
+    const kfDecoded = client.decodeWebSocketMessage(kfArrayBuf);
+    const diffDecoded = client.decodeWebSocketMessage(diffBin);
+    expect(kfDecoded).toEqual(sharedDecodeSceneDiffBinary(kfBin));
+    expect(kfDecoded).toEqual(keyframe);
+    expect(diffDecoded).toEqual(sharedDecodeSceneDiffBinary(diffBin));
+    expect(diffDecoded).toEqual(diff);
+
+    // Text JSON control messages still decode cleanly
+    expect(client.decodeWebSocketMessage(JSON.stringify({ type: 'role_assigned', role: 'controller' }))).toEqual({
+      type: 'role_assigned',
+      role: 'controller',
+    });
+
+    // End-to-end binary decode -> applySceneDiff reconstructs exact scene
+    const scene1 = client.applySceneDiff(null, kfDecoded);
+    const scene2 = client.applySceneDiff(scene1, diffDecoded);
+    expect(scene2).toEqual(stripSceneCallbacks(next));
+  });
+
+  test('live WebSocket OPSD v1 binary frame round-trip alongside legacy JSON client', async () => {
+    const prev = list([['a', 'Alpha'], ['b', 'Bravo']]);
+    const next = list([['a', 'Alpha'], ['b', 'Bravo Updated'], ['c', 'Charlie']]);
+    const keyframe = encodeSceneDiff(null, prev, diffOptions(1, 'positional'));
+    const diff = encodeSceneDiff(prev, next, diffOptions(2, 'positional'));
+
+    const server = Bun.serve<{ encoding: 'json' | 'binary' }>({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (url.pathname === '/ws') {
+          const encoding = url.searchParams.get('encoding') === 'binary' ? 'binary' : 'json';
+          if (srv.upgrade(req, { data: { encoding } })) return undefined;
+          return new Response('Upgrade failed', { status: 400 });
+        }
+        return new Response('ok');
+      },
+      websocket: {
+        open(ws) {
+          ws.subscribe(ws.data.encoding === 'binary' ? 'scene-binary' : 'scene-text');
+          if (ws.data.encoding === 'binary') {
+            ws.sendBinary(encodeSceneDiffBinary(keyframe));
+          } else {
+            ws.send(JSON.stringify(keyframe));
+          }
+        },
+        message() {},
+      },
+    });
+
+    try {
+      const binMessages: Array<{ isBinary: boolean; msg: any }> = [];
+      const jsonMessages: Array<{ isBinary: boolean; msg: any }> = [];
+
+      const connectClient = (
+        url: string,
+        sink: Array<{ isBinary: boolean; msg: any }>
+      ): Promise<WebSocket> =>
+        new Promise((resolve, reject) => {
+          const ws = new WebSocket(url);
+          ws.binaryType = 'arraybuffer';
+          ws.onopen = () => resolve(ws);
+          ws.onerror = () => reject(new Error(`WS failed: ${url}`));
+          ws.onmessage = (ev) => {
+            const isBinary = ev.data instanceof ArrayBuffer || ArrayBuffer.isView(ev.data);
+            sink.push({ isBinary, msg: client.decodeWebSocketMessage(ev.data) });
+          };
+        });
+
+      const binWs = await connectClient(`ws://127.0.0.1:${server.port}/ws?encoding=binary`, binMessages);
+      const jsonWs = await connectClient(`ws://127.0.0.1:${server.port}/ws`, jsonMessages);
+
+      // Wait for initial keyframes
+      const waitCount = async (arr: unknown[], target: number) => {
+        const deadline = Date.now() + 2000;
+        while (arr.length < target && Date.now() < deadline) {
+          await Bun.sleep(10);
+        }
+        expect(arr.length).toBeGreaterThanOrEqual(target);
+      };
+
+      await waitCount(binMessages, 1);
+      await waitCount(jsonMessages, 1);
+
+      // Broadcast incremental diff to both topics
+      server.publish('scene-binary', encodeSceneDiffBinary(diff));
+      server.publish('scene-text', JSON.stringify(diff));
+
+      await waitCount(binMessages, 2);
+      await waitCount(jsonMessages, 2);
+
+      // Binary client received true binary OPSD frames; legacy client received JSON text frames
+      expect(binMessages[0].isBinary).toBe(true);
+      expect(binMessages[1].isBinary).toBe(true);
+      expect(jsonMessages[0].isBinary).toBe(false);
+      expect(jsonMessages[1].isBinary).toBe(false);
+
+      // Decoded packets are 100% identical across binary and JSON transports
+      expect(binMessages[0].msg).toEqual(jsonMessages[0].msg);
+      expect(binMessages[1].msg).toEqual(jsonMessages[1].msg);
+
+      const reconstructedBin = client.applySceneDiff(
+        client.applySceneDiff(null, binMessages[0].msg),
+        binMessages[1].msg
+      );
+      expect(reconstructedBin).toEqual(stripSceneCallbacks(next));
+
+      binWs.close();
+      jsonWs.close();
+    } finally {
+      server.stop(true);
+    }
   });
 });
