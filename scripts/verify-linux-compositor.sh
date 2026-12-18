@@ -84,11 +84,11 @@ run_linux_pipeline() {
     exit 1
   fi
 
-  echo "[verify-linux-compositor] Step 1/4: Resolving Linux prebuilt Skia (SKIA_DIR)..."
+  echo "[verify-linux-compositor] Step 1/5: Resolving Linux prebuilt Skia (SKIA_DIR)..."
   SKIA_DIR="$(bun run scripts/fetch-skia.ts --print-dir)"
   echo "[verify-linux-compositor] SKIA_DIR=${SKIA_DIR}"
 
-  echo "[verify-linux-compositor] Step 2/4: Building libopenpeach_compositor.so..."
+  echo "[verify-linux-compositor] Step 2/5: Building libopenpeach_compositor.so..."
   cmake -S native/compositor -B "${BUILD_DIR_REL}" -DSKIA_DIR="${SKIA_DIR}"
   cmake --build "${BUILD_DIR_REL}" --parallel
 
@@ -99,14 +99,19 @@ run_linux_pipeline() {
   fi
   ls -lh "${so_path}"
 
-  echo "[verify-linux-compositor] Step 3/4: Running native C++ ctest..."
+  echo "[verify-linux-compositor] Step 3/5: Running native C++ ctest..."
   ctest --test-dir "${BUILD_DIR_REL}" --output-on-failure
 
-  echo "[verify-linux-compositor] Step 4/4: Running real-device-120fps-gate.test.ts on Linux..."
+  echo "[verify-linux-compositor] Step 4/5: Running real-device-120fps-gate.test.ts (auto: Vulkan -> EGL -> CPU) on Linux..."
   OPENPEACH_COMPOSITOR_LIB="${so_path}" \
     bun test packages/qa/test/real-device-120fps-gate.test.ts
 
-  echo "[verify-linux-compositor] PASS: Linux libopenpeach_compositor.so build, ctest, and 120fps gate succeeded."
+  echo "[verify-linux-compositor] Step 5/5: Running CPU stress profile gate (OPENPEACH_COMPOSITOR_BACKEND=cpu) on Linux..."
+  OPENPEACH_COMPOSITOR_BACKEND=cpu \
+  OPENPEACH_COMPOSITOR_LIB="${so_path}" \
+    bun test packages/qa/test/real-device-120fps-gate.test.ts
+
+  echo "[verify-linux-compositor] PASS: Linux libopenpeach_compositor.so build, ctest, auto/Vulkan gate, and CPU stress gate succeeded."
 }
 
 if [[ "${HOST_OS}" == "Linux" || "${IN_CONTAINER}" -eq 1 ]]; then

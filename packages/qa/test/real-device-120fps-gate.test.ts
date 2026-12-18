@@ -511,6 +511,197 @@ describe('Real-Device 120fps / Memory / Linux-Docker Benchmark Gate Harness (Wav
     maybeArchiveTelemetry();
   });
 
+  test('CPU 3x stress profile: 500-layer Liquid Glass (sigma=24) scroll & 2,000-layer viewport-culled dirty update', () => {
+    const W = 393;
+    const H = 852;
+    const SCALE = 3;
+
+    // 1. 500-layer scroll under Liquid Glass (sigma=24) at 3x (1179x2556) on CPU
+    const glassSess = new NativeCompositorSession({
+      width: W * SCALE,
+      height: H * SCALE,
+      scale: SCALE,
+      backend: 'cpu',
+      cacheBudgetBytes: OP_COMP_DEFAULT_CACHE_BUDGET_BYTES,
+    });
+    const glassFullSess = new NativeCompositorSession({
+      width: W * SCALE,
+      height: H * SCALE,
+      scale: SCALE,
+      backend: 'cpu',
+      cacheBudgetBytes: OP_COMP_DEFAULT_CACHE_BUDGET_BYTES,
+    });
+
+    try {
+      const GLASS_ID = 999999;
+      const initOps: CommitOp[] = [
+        { op: 'create', id: 1, kind: OP_KIND.ROOT },
+        { op: 'setLayer', id: 1, fields: rectFields(0, 0, W, H, [0.06, 0.07, 0.1, 1]) },
+        { op: 'create', id: 2, kind: OP_KIND.LAYER },
+        {
+          op: 'setLayer',
+          id: 2,
+          fields: [
+            { field: OP_FIELD.BOUNDS.id, value: { type: OP_VT.RECT, value: [0, 0, W, H] } },
+            { field: OP_FIELD.POSITION.id, value: { type: OP_VT.VEC2, value: [W * 0.5, H * 0.5] } },
+            { field: OP_FIELD.MASKS_TO_BOUNDS.id, value: { type: OP_VT.U32, value: 1 } },
+          ],
+        },
+        { op: 'insert', parent: 1, id: 2, index: 0 },
+      ];
+      for (let i = 0; i < 497; i++) {
+        const id = i + 10;
+        initOps.push(
+          { op: 'create', id, kind: OP_KIND.LAYER },
+          {
+            op: 'setLayer',
+            id,
+            fields: rectFields(
+              16,
+              12 + i * 76,
+              W - 32,
+              64,
+              [(((i * 37) % 100) / 100) * 0.6 + 0.15, (((i * 53) % 100) / 100) * 0.5 + 0.2, 0.72, 1],
+              [{ field: OP_FIELD.CORNER_RADIUS.id, value: { type: OP_VT.F64, value: 12 } }]
+            ),
+          },
+          { op: 'insert', parent: 2, id, index: i }
+        );
+      }
+      initOps.push(
+        { op: 'create', id: GLASS_ID, kind: OP_KIND.LAYER },
+        {
+          op: 'setLayer',
+          id: GLASS_ID,
+          fields: rectFields(16, 48, W - 32, 96, [0, 0, 0, 0], [
+            { field: OP_FIELD.CORNER_RADIUS.id, value: { type: OP_VT.F64, value: 20 } },
+          ]),
+        },
+        { op: 'insert', parent: 1, id: GLASS_ID, index: 1 }
+      );
+
+      const initBuf = encodeCommit({ sequence: 1, ops: initOps });
+      glassSess.commitAndRender(initBuf, 0.0, OP_COMP_FLAG.NONE);
+      glassFullSess.commitAndRender(initBuf, 0.0, OP_COMP_FLAG.FORCE_FULL_REPAINT);
+      glassSess.setLayerBackdropBlur(GLASS_ID, 24.0, [1.0, 1.0, 1.0, 0.22]);
+      glassFullSess.setLayerBackdropBlur(GLASS_ID, 24.0, [1.0, 1.0, 1.0, 0.22]);
+
+      const glassTimes: number[] = [];
+      for (let f = 1; f <= 30; f++) {
+        const scrollBuf = encodeCommit({
+          sequence: f + 1,
+          ops: [
+            {
+              op: 'setLayer',
+              id: 2,
+              fields: [{ field: OP_FIELD.BOUNDS.id, value: { type: OP_VT.RECT, value: [0, f * 8, W, H] } }],
+            },
+          ],
+        });
+        const t0 = performance.now();
+        glassSess.commitAndRender(scrollBuf, f / 120, OP_COMP_FLAG.NONE);
+        glassTimes.push(performance.now() - t0);
+        if (f === 30) {
+          glassFullSess.commitAndRender(scrollBuf, f / 120, OP_COMP_FLAG.FORCE_FULL_REPAINT);
+        }
+      }
+
+      // 0.0% pixel diff between dirty-rect repaint and full repaint on downsampled CPU blur
+      const pxDirty = glassSess.readPixels().slice();
+      const pxFull = glassFullSess.readPixels().slice();
+      let diffBytes = 0;
+      for (let i = 0; i < pxDirty.length; i++) {
+        if (pxDirty[i] !== pxFull[i]) diffBytes++;
+      }
+      expect(diffBytes).toBe(0);
+
+      const glassSorted = [...glassTimes].sort((a, b) => a - b);
+      const glassP95 = percentile(glassSorted, 95);
+      expect(glassP95).toBeLessThanOrEqual(12.0);
+    } finally {
+      glassSess.destroy();
+      glassFullSess.destroy();
+    }
+
+    // 2. 2,000-layer 1-layer dirty update at 3x (1179x2556) on CPU (viewport-culled O(visible))
+    const largeSess = new NativeCompositorSession({
+      width: W * SCALE,
+      height: H * SCALE,
+      scale: SCALE,
+      backend: 'cpu',
+      cacheBudgetBytes: OP_COMP_DEFAULT_CACHE_BUDGET_BYTES,
+    });
+    try {
+      const ops: CommitOp[] = [
+        { op: 'create', id: 1, kind: OP_KIND.ROOT },
+        { op: 'setLayer', id: 1, fields: rectFields(0, 0, W, H, [0.06, 0.07, 0.1, 1]) },
+        { op: 'create', id: 2, kind: OP_KIND.LAYER },
+        {
+          op: 'setLayer',
+          id: 2,
+          fields: [
+            { field: OP_FIELD.BOUNDS.id, value: { type: OP_VT.RECT, value: [0, 0, W, H] } },
+            { field: OP_FIELD.POSITION.id, value: { type: OP_VT.VEC2, value: [W * 0.5, H * 0.5] } },
+            { field: OP_FIELD.MASKS_TO_BOUNDS.id, value: { type: OP_VT.U32, value: 1 } },
+          ],
+        },
+        { op: 'insert', parent: 1, id: 2, index: 0 },
+      ];
+      for (let i = 0; i < 1998; i++) {
+        const id = i + 10;
+        ops.push(
+          { op: 'create', id, kind: OP_KIND.LAYER },
+          {
+            op: 'setLayer',
+            id,
+            fields: rectFields(
+              16,
+              12 + i * 76,
+              W - 32,
+              64,
+              [0.2, 0.45, 0.72, 1],
+              [{ field: OP_FIELD.CORNER_RADIUS.id, value: { type: OP_VT.F64, value: 12 } }]
+            ),
+          },
+          { op: 'insert', parent: 2, id, index: i }
+        );
+      }
+      largeSess.commitAndRender(encodeCommit({ sequence: 1, ops }), 0.0, OP_COMP_FLAG.NONE);
+      const afterInit = largeSess.getStats();
+
+      const dirtyTimes: number[] = [];
+      let maxDirtyRatio = 0;
+      for (let f = 1; f <= 60; f++) {
+        const dy = Math.sin((f / 120) * 6.28318) * 14;
+        const upd = encodeCommit({
+          sequence: f + 1,
+          ops: [
+            {
+              op: 'setLayer',
+              id: 12,
+              fields: [
+                { field: OP_FIELD.POSITION.id, value: { type: OP_VT.VEC2, value: [W * 0.5, 12 + 2 * 76 + 32 + dy] } },
+              ],
+            },
+          ],
+        });
+        const t0 = performance.now();
+        largeSess.commitAndRender(upd, f / 120, OP_COMP_FLAG.NONE);
+        dirtyTimes.push(performance.now() - t0);
+        maxDirtyRatio = Math.max(maxDirtyRatio, largeSess.getStats().dirtyAreaRatio);
+      }
+
+      const endStats = largeSess.getStats();
+      const sorted = [...dirtyTimes].sort((a, b) => a - b);
+      expect(percentile(sorted, 95)).toBeLessThanOrEqual(2.0);
+      expect(maxDirtyRatio).toBeLessThan(0.25);
+      expect(endStats.pictureCacheMisses - afterInit.pictureCacheMisses).toBe(0);
+      expect(endStats.cacheBytes).toBeLessThanOrEqual(OP_COMP_DEFAULT_CACHE_BUDGET_BYTES);
+    } finally {
+      largeSess.destroy();
+    }
+  });
+
   test('Failure/Edge path: tightened synthetic budget (1.0 ms) fails loudly with structured diagnostics', () => {
     const syntheticSlowMetrics: RealDevice120fpsMetrics = {
       label: 'synthetic-tight-budget-negative-check',

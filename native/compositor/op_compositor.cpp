@@ -22,6 +22,7 @@
 #include "include/core/SkPathEffect.h"
 #include "include/core/SkPicture.h"
 #include "include/core/SkPictureRecorder.h"
+#include "include/core/SkPixmap.h"
 #include "include/core/SkRRect.h"
 #include "include/core/SkRect.h"
 #include "include/core/SkSamplingOptions.h"
@@ -246,6 +247,11 @@ struct LayerNode {
   sk_sp<SkPicture> cached_picture;
   uint64_t cached_picture_version = 0;
   uint64_t cached_picture_image_gen = 0;
+
+  // Cached z-sorted child order (invalidated on child insert/remove or z_position change)
+  mutable std::vector<uint32_t> sorted_children_cache;
+  mutable bool sorted_children_dirty = true;
+  mutable bool sorted_uses_raw_children = true;
 };
 
 struct FrameLayerRecord {
@@ -1636,9 +1642,15 @@ struct op_compositor {
   openpeach::CombinedLruCache lru_cache{OP_COMP_DEFAULT_CACHE_BUDGET_BYTES};
   std::unordered_map<uint32_t, uint64_t> image_generations;
 
-  // Previous frame state for 6-invariant dirty-rect damage calculation
+  // Previous & current frame state for 6-invariant dirty-rect damage calculation
+  // (reused across frames to avoid per-frame hash-table heap allocations)
   bool has_rendered_once = false;
   std::unordered_map<uint32_t, openpeach::FrameLayerRecord> prev_frame_records;
+  std::unordered_map<uint32_t, openpeach::FrameLayerRecord> curr_frame_records;
+
+  // Reusable small offscreen raster surfaces for downsampled CPU backdrop blur
+  sk_sp<SkSurface> cpu_blur_scratch_a;
+  sk_sp<SkSurface> cpu_blur_scratch_b;
 
   op_comp_stats_t stats{};
 
@@ -1819,12 +1831,21 @@ struct op_compositor {
     stats.cache_evictions = lru_cache.evictions();
   }
 
+  void markParentChildrenDirty(uint32_t parent_id) {
+    if (parent_id == 0) return;
+    auto pit = layers.find(parent_id);
+    if (pit != layers.end()) {
+      pit->second.sorted_children_dirty = true;
+    }
+  }
+
   void detachFromParent(openpeach::LayerNode& node) {
     if (node.parent_id == 0) return;
     auto pit = layers.find(node.parent_id);
     if (pit != layers.end()) {
       auto& kids = pit->second.children;
       kids.erase(std::remove(kids.begin(), kids.end(), node.id), kids.end());
+      pit->second.sorted_children_dirty = true;
     }
     node.parent_id = 0;
   }
@@ -1948,6 +1969,7 @@ struct op_compositor {
             } else {
               kids.insert(kids.begin() + static_cast<std::ptrdiff_t>(index), layer_id);
             }
+            pit->second.sorted_children_dirty = true;
             cit->second.visual_version += 1;
           }
           break;
@@ -2038,6 +2060,7 @@ struct op_compositor {
                 }
                 if (z != node->z_position) {
                   node->z_position = z;
+                  markParentChildrenDirty(node->parent_id);
                   visual_changed = true;
                 }
                 break;
@@ -2418,17 +2441,46 @@ struct op_compositor {
     return OP_COMP_OK;
   }
 
-  std::vector<uint32_t> getSortedChildren(const openpeach::LayerNode& node) const {
-    std::vector<uint32_t> sorted = node.children;
-    std::stable_sort(sorted.begin(), sorted.end(),
-                     [this](uint32_t a, uint32_t b) {
-                       auto ia = layers.find(a);
-                       auto ib = layers.find(b);
-                       const double za = (ia != layers.end()) ? ia->second.z_position : 0.0;
-                       const double zb = (ib != layers.end()) ? ib->second.z_position : 0.0;
-                       return za < zb;
-                     });
-    return sorted;
+  const std::vector<uint32_t>& getSortedChildren(const openpeach::LayerNode& node) const {
+    if (node.children.size() <= 1) {
+      return node.children;
+    }
+    const bool has_presented = !presented_layers.empty();
+    if (!node.sorted_children_dirty && !has_presented) {
+      return node.sorted_uses_raw_children ? node.children : node.sorted_children_cache;
+    }
+    auto getZ = [this, has_presented](uint32_t id) -> double {
+      if (has_presented) {
+        auto pit = presented_layers.find(id);
+        if (pit != presented_layers.end()) return pit->second.z_position;
+      }
+      auto it = layers.find(id);
+      return (it != layers.end()) ? it->second.z_position : 0.0;
+    };
+    bool already_sorted = true;
+    double prev_z = getZ(node.children[0]);
+    for (size_t i = 1; i < node.children.size(); ++i) {
+      const double cur_z = getZ(node.children[i]);
+      if (cur_z < prev_z) {
+        already_sorted = false;
+        break;
+      }
+      prev_z = cur_z;
+    }
+    if (already_sorted) {
+      if (!has_presented) {
+        node.sorted_uses_raw_children = true;
+        node.sorted_children_dirty = false;
+        node.sorted_children_cache.clear();
+      }
+      return node.children;
+    }
+    node.sorted_children_cache = node.children;
+    std::stable_sort(node.sorted_children_cache.begin(), node.sorted_children_cache.end(),
+                     [&getZ](uint32_t a, uint32_t b) { return getZ(a) < getZ(b); });
+    node.sorted_uses_raw_children = false;
+    node.sorted_children_dirty = has_presented;
+    return node.sorted_children_cache;
   }
 
   void pollSharedValues() {
@@ -2560,16 +2612,20 @@ struct op_compositor {
   }
 
   openpeach::LayerNode* findEffectiveLayerMut(uint32_t layer_id) {
-    auto pit = presented_layers.find(layer_id);
-    if (pit != presented_layers.end()) return &pit->second;
+    if (!presented_layers.empty()) {
+      auto pit = presented_layers.find(layer_id);
+      if (pit != presented_layers.end()) return &pit->second;
+    }
     auto lit = layers.find(layer_id);
     if (lit != layers.end()) return &lit->second;
     return nullptr;
   }
 
   const openpeach::LayerNode* findEffectiveLayer(uint32_t layer_id) const {
-    auto pit = presented_layers.find(layer_id);
-    if (pit != presented_layers.end()) return &pit->second;
+    if (!presented_layers.empty()) {
+      auto pit = presented_layers.find(layer_id);
+      if (pit != presented_layers.end()) return &pit->second;
+    }
     auto lit = layers.find(layer_id);
     if (lit != layers.end()) return &lit->second;
     return nullptr;
@@ -2606,6 +2662,32 @@ struct op_compositor {
     const openpeach::LayerNode& node = *node_ptr;
     if (node.hidden || node.opacity <= 0.0) return SkIRect::MakeEmpty();
 
+    const bool is_leaf = node.children.empty();
+
+    // Fast 2D axis-aligned viewport cull for off-screen leaf layers (e.g., off-screen scroll cards)
+    if (is_leaf && node.mask_layer == 0 && openpeach::isIdentityArray(node.transform)) {
+      float pm[16];
+      parent_world.getColMajor(pm);
+      if (pm[0] > 0.0f && pm[5] > 0.0f &&
+          std::fabs(pm[1]) < 1e-6f && std::fabs(pm[4]) < 1e-6f &&
+          std::fabs(pm[3]) < 1e-6f && std::fabs(pm[7]) < 1e-6f &&
+          std::fabs(pm[15] - 1.0f) < 1e-6f) {
+        const SkRect local_visual = openpeach::computeLocalVisualBounds(node);
+        const float tx = static_cast<float>(node.pos_x - node.anchor_x * node.bounds_w);
+        const float ty = static_cast<float>(node.pos_y - node.anchor_y * node.bounds_h);
+        const float l = (local_visual.fLeft + tx) * pm[0] + pm[12];
+        const float t = (local_visual.fTop + ty) * pm[5] + pm[13];
+        const float r = (local_visual.fRight + tx) * pm[0] + pm[12];
+        const float b = (local_visual.fBottom + ty) * pm[5] + pm[13];
+        if (static_cast<int32_t>(std::floor(l)) >= parent_clip.fRight ||
+            static_cast<int32_t>(std::ceil(r)) <= parent_clip.fLeft ||
+            static_cast<int32_t>(std::floor(t)) >= parent_clip.fBottom ||
+            static_cast<int32_t>(std::ceil(b)) <= parent_clip.fTop) {
+          return SkIRect::MakeEmpty();
+        }
+      }
+    }
+
     const SkM44 layer_world = parent_world * openpeach::computeLocalLayerMatrix(node);
     const SkRect local_visual = openpeach::computeLocalVisualBounds(node);
     SkIRect effective_clip = parent_clip;
@@ -2629,6 +2711,11 @@ struct op_compositor {
     const SkRect proj_visual = openpeach::projectRectThroughM44(layer_world, local_visual);
     const SkIRect world_bounds = openpeach::roundOutAndClip(proj_visual, effective_clip);
 
+    // Off-screen leaf layer: completely clipped out of viewport; skip record creation & diffing.
+    if (is_leaf && world_bounds.isEmpty()) {
+      return SkIRect::MakeEmpty();
+    }
+
     // Child clip (masks_to_bounds)
     SkIRect child_clip = effective_clip;
     if (node.masks_to_bounds) {
@@ -2641,9 +2728,9 @@ struct op_compositor {
     }
 
     SkIRect subtree_bounds = world_bounds;
-    if (!node.children.empty()) {
+    if (!is_leaf && !child_clip.isEmpty()) {
       const SkM44 child_world = openpeach::computeChildTransformMatrix(node, layer_world);
-      const auto sorted = getSortedChildren(node);
+      const auto& sorted = getSortedChildren(node);
       for (uint32_t idx = 0; idx < static_cast<uint32_t>(sorted.size()); ++idx) {
         const SkIRect cb = collectFrameRecordsRecursive(
             sorted[idx], idx, child_world, child_clip, out_records);
@@ -2651,6 +2738,10 @@ struct op_compositor {
           subtree_bounds.join(cb);
         }
       }
+    }
+
+    if (subtree_bounds.isEmpty()) {
+      return SkIRect::MakeEmpty();
     }
 
     uint64_t img_gen = 0;
@@ -3175,23 +3266,149 @@ struct op_compositor {
     }
   }
 
+  bool ensureCpuBlurScratchSurfaces(int req_w, int req_h) {
+    if (req_w <= 0 || req_h <= 0) return false;
+    auto ensureOne = [&](sk_sp<SkSurface>& surf) -> bool {
+      if (surf && surf->width() >= req_w && surf->height() >= req_h) {
+        return true;
+      }
+      const int alloc_w = std::max(req_w, surf ? surf->width() : 0);
+      const int alloc_h = std::max(req_h, surf ? surf->height() : 0);
+      SkImageInfo info = SkImageInfo::Make(
+          alloc_w,
+          alloc_h,
+          kRGBA_8888_SkColorType,
+          kPremul_SkAlphaType,
+          SkColorSpace::MakeSRGB());
+      SkSurfaceProps props(0, kUnknown_SkPixelGeometry);
+      surf = SkSurfaces::Raster(info, &props);
+      return surf != nullptr;
+    };
+    return ensureOne(cpu_blur_scratch_a) && ensureOne(cpu_blur_scratch_b);
+  }
+
+  // Fast downsampled CPU backdrop blur for large physical sigma (>= 6 px).
+  // Reads the exact Invariant-2 src_rect (glass world_bounds + 3*sigma pad, clamped to viewport)
+  // directly from the persistent raster surface via peekPixels(), downsamples into a reusable
+  // scratch surface, applies separable SkImageFilters::Blur at reduced resolution, and upsamples
+  // bilinearly inside the active clip. Because src_rect depends only on glass bounds & viewport
+  // (never dirty_clip), dirty-rect and full-repaint outputs remain 0.0% bit-exact.
+  bool drawCpuDownsampledBackdropBlur(
+      SkCanvas* canvas,
+      const openpeach::LayerNode& node,
+      const openpeach::FrameLayerRecord& rec,
+      bool on_root_surface) {
+    if (!on_root_surface || !backend || backend->kind() != OP_COMP_BACKEND_CPU || !surface) {
+      return false;
+    }
+    if (rec.world_bounds.isEmpty() || node.backdrop_blur_sigma <= 0.0) {
+      return false;
+    }
+
+    float m[16];
+    rec.world_matrix.getColMajor(m);
+    const float max_scale = std::max(std::hypot(m[0], m[1]), std::hypot(m[4], m[5]));
+    const double sigma_dev = node.backdrop_blur_sigma * static_cast<double>(max_scale);
+    if (sigma_dev < 6.0) {
+      return false;
+    }
+
+    const int32_t pad = static_cast<int32_t>(std::ceil(3.0 * sigma_dev)) + 2;
+    const SkIRect viewport_rect = SkIRect::MakeWH(
+        static_cast<int32_t>(width), static_cast<int32_t>(height));
+    SkIRect src_rect = rec.world_bounds.makeOutset(pad, pad);
+    if (!src_rect.intersect(viewport_rect) || src_rect.isEmpty()) {
+      return false;
+    }
+
+    SkPixmap full_pm;
+    if (!surface->peekPixels(&full_pm)) return false;
+    SkPixmap sub_pm;
+    if (!full_pm.extractSubset(&sub_pm, src_rect)) return false;
+    sk_sp<SkImage> src_img = SkImages::RasterFromPixmap(sub_pm, nullptr, nullptr);
+    if (!src_img) return false;
+
+    const float ds = (sigma_dev >= 32.0) ? 0.25f : ((sigma_dev >= 12.0) ? 0.375f : 0.5f);
+    const int ds_w = std::max(1, static_cast<int>(std::ceil(static_cast<float>(src_rect.width()) * ds)));
+    const int ds_h = std::max(1, static_cast<int>(std::ceil(static_cast<float>(src_rect.height()) * ds)));
+    if (!ensureCpuBlurScratchSurfaces(ds_w, ds_h)) {
+      return false;
+    }
+
+    const float sx = static_cast<float>(ds_w) / static_cast<float>(src_rect.width());
+    const float sy = static_cast<float>(ds_h) / static_cast<float>(src_rect.height());
+    const SkIRect ds_irect = SkIRect::MakeWH(ds_w, ds_h);
+    const SkRect ds_rect = SkRect::Make(ds_irect);
+    const SkSamplingOptions linear_sampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
+
+    // Step 1: Downsample src_rect -> cpu_blur_scratch_a
+    {
+      SkCanvas* ca = cpu_blur_scratch_a->getCanvas();
+      ca->save();
+      ca->clipIRect(ds_irect);
+      SkPaint copy_paint;
+      copy_paint.setBlendMode(SkBlendMode::kSrc);
+      ca->drawImageRect(src_img, ds_rect, linear_sampling, &copy_paint);
+      ca->restore();
+    }
+
+    // Step 2: Separable Gaussian blur on tiny downsampled image -> cpu_blur_scratch_b
+    SkPixmap a_pm, a_sub;
+    if (!cpu_blur_scratch_a->peekPixels(&a_pm) || !a_pm.extractSubset(&a_sub, ds_irect)) {
+      return false;
+    }
+    sk_sp<SkImage> ds_img = SkImages::RasterFromPixmap(a_sub, nullptr, nullptr);
+    if (!ds_img) return false;
+
+    {
+      SkCanvas* cb = cpu_blur_scratch_b->getCanvas();
+      cb->save();
+      cb->clipIRect(ds_irect);
+      SkPaint blur_paint;
+      blur_paint.setBlendMode(SkBlendMode::kSrc);
+      blur_paint.setImageFilter(SkImageFilters::Blur(
+          static_cast<SkScalar>(sigma_dev * sx),
+          static_cast<SkScalar>(sigma_dev * sy),
+          SkTileMode::kClamp,
+          nullptr));
+      cb->drawImage(ds_img, 0.0f, 0.0f, linear_sampling, &blur_paint);
+      cb->restore();
+    }
+
+    // Step 3: Bilinearly upsample blurred backdrop into clipped glass region on main canvas
+    SkPixmap b_pm, b_sub;
+    if (!cpu_blur_scratch_b->peekPixels(&b_pm) || !b_pm.extractSubset(&b_sub, ds_irect)) {
+      return false;
+    }
+    sk_sp<SkImage> blurred_img = SkImages::RasterFromPixmap(b_sub, nullptr, nullptr);
+    if (!blurred_img) return false;
+
+    canvas->save();
+    canvas->resetMatrix();
+    SkPaint up_paint;
+    up_paint.setAntiAlias(true);
+    canvas->drawImageRect(blurred_img, SkRect::Make(src_rect), linear_sampling, &up_paint);
+    canvas->restore();
+    return true;
+  }
+
   void drawLayerRecursive(
       SkCanvas* canvas,
       uint32_t layer_id,
       const SkIRect& dirty_clip,
-      const std::unordered_map<uint32_t, openpeach::FrameLayerRecord>& frame_records) {
+      const std::unordered_map<uint32_t, openpeach::FrameLayerRecord>& frame_records,
+      bool on_root_surface = true) {
+    // Cull entire subtree if not visible in viewport or doesn't intersect the dirty rect
+    auto rit = frame_records.find(layer_id);
+    if (rit == frame_records.end() ||
+        !SkIRect::Intersects(rit->second.subtree_world_bounds, dirty_clip)) {
+      return;
+    }
+
     openpeach::LayerNode* node_ptr = findEffectiveLayerMut(layer_id);
     if (!node_ptr) return;
     openpeach::LayerNode& node = *node_ptr;
     if (node.hidden || node.opacity <= 0.0) return;
-
-    // Cull entire subtree if its physical world bounds don't intersect the dirty rect
-    auto rit = frame_records.find(layer_id);
-    if (rit != frame_records.end()) {
-      if (!SkIRect::Intersects(rit->second.subtree_world_bounds, dirty_clip)) {
-        return;
-      }
-    }
 
     canvas->save();
 
@@ -3227,8 +3444,8 @@ struct op_compositor {
       canvas->saveLayer(nullptr, nullptr);
     }
 
+    const bool child_on_root_surface = on_root_surface && !use_alpha_layer && !use_mask_layer;
     const bool self_intersects_dirty =
-        (rit == frame_records.end()) ||
         SkIRect::Intersects(rit->second.world_bounds, dirty_clip);
 
     // Liquid Glass / backdropFilter blur (drawn live against persistent surface)
@@ -3240,14 +3457,16 @@ struct op_compositor {
       } else {
         canvas->clipRect(rect, true);
       }
-      sk_sp<SkImageFilter> blur = SkImageFilters::Blur(
-          static_cast<SkScalar>(node.backdrop_blur_sigma),
-          static_cast<SkScalar>(node.backdrop_blur_sigma),
-          SkTileMode::kClamp,
-          nullptr);
-      SkCanvas::SaveLayerRec slr(&rect, nullptr, blur.get(), 0);
-      canvas->saveLayer(slr);
-      canvas->restore();
+      if (!drawCpuDownsampledBackdropBlur(canvas, node, rit->second, child_on_root_surface)) {
+        sk_sp<SkImageFilter> blur = SkImageFilters::Blur(
+            static_cast<SkScalar>(node.backdrop_blur_sigma),
+            static_cast<SkScalar>(node.backdrop_blur_sigma),
+            SkTileMode::kClamp,
+            nullptr);
+        SkCanvas::SaveLayerRec slr(&rect, nullptr, blur.get(), 0);
+        canvas->saveLayer(slr);
+        canvas->restore();
+      }
 
       if (node.backdrop_tint.a > 0.0) {
         SkPaint tint_paint;
@@ -3316,9 +3535,9 @@ struct op_compositor {
         canvas->translate(static_cast<SkScalar>(-node.bounds_x),
                           static_cast<SkScalar>(-node.bounds_y));
       }
-      const auto sorted_children = getSortedChildren(node);
+      const auto& sorted_children = getSortedChildren(node);
       for (uint32_t child_id : sorted_children) {
-        drawLayerRecursive(canvas, child_id, dirty_clip, frame_records);
+        drawLayerRecursive(canvas, child_id, dirty_clip, frame_records, child_on_root_surface);
       }
       canvas->restore();
 
@@ -3378,8 +3597,8 @@ struct op_compositor {
     evaluateAllPresentations(frame_time_sec);
 
     // 1. Collect current frame world bounds & metadata (Invariants 1 & 3)
-    std::unordered_map<uint32_t, openpeach::FrameLayerRecord> curr_records;
-    curr_records.reserve(layers.size());
+    curr_frame_records.clear();
+    auto& curr_records = curr_frame_records;
     if (root_layer_id != 0 && layers.find(root_layer_id) != layers.end()) {
       collectFrameRecordsRecursive(root_layer_id, 0, root_world, viewport_rect, curr_records);
     } else {
@@ -3508,7 +3727,7 @@ struct op_compositor {
       backend->flush(surface.get());
     }
 
-    prev_frame_records = std::move(curr_records);
+    prev_frame_records.swap(curr_frame_records);
     has_rendered_once = true;
 
     const auto end = openpeach::Clock::now();
@@ -4011,7 +4230,10 @@ OP_COMP_API int32_t op_comp_cancel_animation(
   it->second.corner_radius = frozen.corner_radius;
   it->second.background_color = frozen.background_color;
   it->second.border_width = frozen.border_width;
-  it->second.z_position = frozen.z_position;
+  if (it->second.z_position != frozen.z_position) {
+    it->second.z_position = frozen.z_position;
+    handle->markParentChildrenDirty(it->second.parent_id);
+  }
   it->second.shadow_opacity = frozen.shadow_opacity;
   it->second.shadow_radius = frozen.shadow_radius;
   it->second.visual_version += 1;
