@@ -109,8 +109,21 @@ const KNOWN_XCTRACE_TEMPLATES = new Set([
   'Core Animation',
 ]);
 
-function sanitizeOutput(text: string, token?: string): string {
-  let sanitized = redactSecret(text, token);
+function sanitizeOutput(text: string, secrets?: string | readonly string[]): string {
+  let sanitized = text;
+  const list =
+    typeof secrets === 'string'
+      ? secrets
+        ? [secrets]
+        : []
+      : secrets
+        ? Array.from(new Set(secrets.filter((s) => typeof s === 'string' && s.length > 0))).sort(
+            (a, b) => b.length - a.length,
+          )
+        : [];
+  for (const secret of list) {
+    sanitized = redactSecret(sanitized, secret);
+  }
   sanitized = sanitized
     .replace(/(Bearer\s+)[^\s"'`]+/gi, '$1[REDACTED]')
     .replace(/(--token(?:=|\s+))[^\s"'`]+/gi, '$1[REDACTED]')
@@ -552,6 +565,24 @@ export function parseVerifyArgs(
     );
   }
 
+  if (resolvedRemoteUrl) {
+    let parsedRemote: URL;
+    try {
+      parsedRemote = new URL(resolvedRemoteUrl);
+    } catch {
+      throw new VerifyCommandError(
+        `Invalid --remote URL "${resolvedRemoteUrl}": expected a valid http:// or https:// URL.`,
+        2,
+      );
+    }
+    if (parsedRemote.protocol !== 'http:' && parsedRemote.protocol !== 'https:') {
+      throw new VerifyCommandError(
+        `Invalid --remote URL "${resolvedRemoteUrl}": unsupported protocol "${parsedRemote.protocol}" (expected http: or https:).`,
+        2,
+      );
+    }
+  }
+
   if (resolvedRemoteUrl && !resolvedToken) {
     throw new VerifyCommandError(
       'Remote verification requires an auth token. Pass --token <secret> or set OPENPEACH_WORKER_TOKEN.',
@@ -662,12 +693,15 @@ export async function runVerifyCommand(
   const stdout = deps.stdout ?? ((line: string) => console.log(line));
   const stderr = deps.stderr ?? ((line: string) => console.error(line));
 
-  let secretForRedaction: string | undefined = env.OPENPEACH_WORKER_TOKEN;
+  const secretsForRedaction: string[] = [];
+  if (env.OPENPEACH_WORKER_TOKEN?.trim()) {
+    secretsForRedaction.push(env.OPENPEACH_WORKER_TOKEN.trim());
+  }
 
   try {
     const parsed = parseVerifyArgs(cliArgs, env, cwd);
-    if (parsed.token) {
-      secretForRedaction = parsed.token;
+    if (parsed.token && !secretsForRedaction.includes(parsed.token)) {
+      secretsForRedaction.push(parsed.token);
     }
 
     if (parsed.help) {
@@ -725,7 +759,7 @@ export async function runVerifyCommand(
         reason +=
           ' On non-macOS hosts or without local Xcode, delegate to a BYO Remote Mac worker with --remote <url> --token <secret>.';
       }
-      stderr(`Error: ${sanitizeOutput(reason, secretForRedaction)}`);
+      stderr(`Error: ${sanitizeOutput(reason, secretsForRedaction)}`);
       return 2;
     }
 
@@ -751,7 +785,7 @@ export async function runVerifyCommand(
     const onProgress = (evt: NativeVerifyProgressEvent): void => {
       if (parsed.json) return;
       const tag = evt.phase ?? evt.type;
-      stderr(`[verify:${tag}] ${sanitizeOutput(evt.message, secretForRedaction)}`);
+      stderr(`[verify:${tag}] ${sanitizeOutput(evt.message, secretsForRedaction)}`);
     };
 
     const report = await backend.verify(request, onProgress);
@@ -759,7 +793,7 @@ export async function runVerifyCommand(
     const reportPath = path.join(parsed.outDir, 'native-verify-report.json');
     const serializedReport = sanitizeOutput(
       `${JSON.stringify(report, null, 2)}\n`,
-      secretForRedaction,
+      secretsForRedaction,
     );
     fs.writeFileSync(reportPath, serializedReport, 'utf8');
 
@@ -769,18 +803,19 @@ export async function runVerifyCommand(
         fs.mkdirSync(prDir, { recursive: true });
       }
       const markdown = formatNativeVerifyMarkdown(report, {
-        redactSecrets: secretForRedaction ? [secretForRedaction] : undefined,
+        redactSecrets: secretsForRedaction.length > 0 ? secretsForRedaction : undefined,
       });
-      fs.writeFileSync(parsed.prCommentPath, `${markdown}\n`, 'utf8');
+      const sanitizedMarkdown = sanitizeOutput(`${markdown}\n`, secretsForRedaction);
+      fs.writeFileSync(parsed.prCommentPath, sanitizedMarkdown, 'utf8');
     }
 
     if (parsed.json) {
-      stdout(sanitizeOutput(JSON.stringify(report, null, 2), secretForRedaction));
+      stdout(sanitizeOutput(JSON.stringify(report, null, 2), secretsForRedaction));
     } else {
       stdout(
         sanitizeOutput(
           formatVerifySummary(report, reportPath, parsed.prCommentPath),
-          secretForRedaction,
+          secretsForRedaction,
         ),
       );
     }
@@ -788,7 +823,7 @@ export async function runVerifyCommand(
     return report.passed ? 0 : 1;
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
-    stderr(`Error: ${sanitizeOutput(rawMsg, secretForRedaction)}`);
+    stderr(`Error: ${sanitizeOutput(rawMsg, secretsForRedaction)}`);
     if (err instanceof VerifyCommandError) {
       return err.exitCode;
     }

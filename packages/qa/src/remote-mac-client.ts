@@ -16,6 +16,7 @@
  */
 
 import {
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -44,6 +45,7 @@ export const DEFAULT_HEALTH_TIMEOUT_MS = 5_000;
 export const DEFAULT_POLL_INTERVAL_MS = 500;
 const CANCEL_REQUEST_TIMEOUT_MS = 5_000;
 const MAX_ERROR_SNIPPET_CHARS = 512;
+const MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024; // 16 MB
 
 export type RemoteMacClientErrorCode =
   | 'AUTH_FAILED'
@@ -108,18 +110,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Escaping or traversal paths are left untouched so the remote worker's
  * confinement check rejects them cleanly with HTTP 400.
  */
-function toRemoteWorkspaceSubpath(projectDir: string, rawPath: string): string {
+export function toRemoteWorkspaceSubpath(projectDir: string, rawPath: string): string {
   const resolvedProjectDir = path.resolve(projectDir);
   const resolvedTarget = path.resolve(resolvedProjectDir, rawPath);
   const rel = path.relative(resolvedProjectDir, resolvedTarget).replaceAll('\\', '/');
-  if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+  if (rel !== '..' && !rel.startsWith('../') && !path.isAbsolute(rel)) {
     return rel || '.';
   }
   try {
     const realProjectDir = realpathSync(resolvedProjectDir);
     const realTarget = realpathSync(resolvedTarget);
     const realRel = path.relative(realProjectDir, realTarget).replaceAll('\\', '/');
-    if (!realRel.startsWith('..') && !path.isAbsolute(realRel)) {
+    if (realRel !== '..' && !realRel.startsWith('../') && !path.isAbsolute(realRel)) {
       return realRel || '.';
     }
   } catch {
@@ -501,6 +503,12 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
         }
 
         buffer += decoder.decode(value, { stream: true });
+        if (buffer.length > MAX_NDJSON_LINE_BYTES) {
+          throw new RemoteMacClientError(
+            'STREAM_ERROR',
+            `NDJSON stream line buffer exceeded maximum limit (${MAX_NDJSON_LINE_BYTES} bytes)`,
+          );
+        }
 
         let newlineIdx = buffer.indexOf('\n');
         while (newlineIdx !== -1) {
@@ -516,11 +524,20 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
 
       // Flush decoder and handle any final line without a trailing newline
       buffer += decoder.decode();
+      if (buffer.length > MAX_NDJSON_LINE_BYTES) {
+        throw new RemoteMacClientError(
+          'STREAM_ERROR',
+          `NDJSON stream line buffer exceeded maximum limit (${MAX_NDJSON_LINE_BYTES} bytes)`,
+        );
+      }
       if (buffer.length > 0) {
         processLine(buffer);
       }
 
       return terminalReport;
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
     } finally {
       reader.releaseLock();
     }
@@ -679,6 +696,26 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
       }
 
       const bytes = new Uint8Array(await res.arrayBuffer());
+      try {
+        const existingStat = lstatSync(targetPath);
+        if (existingStat.isSymbolicLink()) {
+          throw new RemoteMacClientError(
+            'ARTIFACT_SECURITY',
+            `Refusing to overwrite existing symlink at artifact path "${safeName}"`,
+          );
+        }
+        if (!existingStat.isFile()) {
+          throw new RemoteMacClientError(
+            'ARTIFACT_SECURITY',
+            `Refusing to overwrite existing non-regular file at artifact path "${safeName}"`,
+          );
+        }
+      } catch (statErr) {
+        if (statErr instanceof RemoteMacClientError) throw statErr;
+        if ((statErr as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+          throw statErr;
+        }
+      }
       writeFileSync(targetPath, bytes);
       localArtifacts[safeName] = targetPath;
     }
@@ -863,6 +900,35 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
         request: cleanRequest,
       };
 
+      const uploadMultipartJob = async (progressMessage: string): Promise<Response> => {
+        onProgress?.({
+          type: 'phase',
+          phase: 'upload',
+          message: progressMessage,
+          timestampMs: Date.now(),
+        });
+
+        const rawBuf = readFileSync(packed.archivePath);
+        const arrayBuf = rawBuf.buffer.slice(
+          rawBuf.byteOffset,
+          rawBuf.byteOffset + rawBuf.byteLength,
+        ) as ArrayBuffer;
+        const formData = new FormData();
+        formData.append('metadata', JSON.stringify(metadata));
+        formData.append(
+          'archive',
+          new Blob([arrayBuf], { type: 'application/gzip' }),
+          'workspace.tar.gz',
+        );
+
+        return this.fetchImpl(`${this.remoteUrl}/v1/jobs`, {
+          method: 'POST',
+          headers: this.authHeaders({ Accept: 'application/json' }),
+          body: formData,
+          signal: jobAbort.signal,
+        });
+      };
+
       let submitRes: Response;
       if (cacheHit) {
         onProgress?.({
@@ -881,33 +947,18 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
           body: JSON.stringify(metadata),
           signal: jobAbort.signal,
         });
+
+        // Handle TOCTOU race where cache was evicted between HEAD 200 and POST /v1/jobs
+        if (submitRes.status === 404) {
+          throwIfAborted();
+          submitRes = await uploadMultipartJob(
+            `Remote workspace cache evicted before job creation; uploading ${packed.compressedBytes} bytes`,
+          );
+        }
       } else {
-        onProgress?.({
-          type: 'phase',
-          phase: 'upload',
-          message: `Remote workspace cache miss; uploading ${packed.compressedBytes} bytes`,
-          timestampMs: Date.now(),
-        });
-
-        const rawBuf = readFileSync(packed.archivePath);
-        const arrayBuf = rawBuf.buffer.slice(
-          rawBuf.byteOffset,
-          rawBuf.byteOffset + rawBuf.byteLength,
-        ) as ArrayBuffer;
-        const formData = new FormData();
-        formData.append('metadata', JSON.stringify(metadata));
-        formData.append(
-          'archive',
-          new Blob([arrayBuf], { type: 'application/gzip' }),
-          'workspace.tar.gz',
+        submitRes = await uploadMultipartJob(
+          `Remote workspace cache miss; uploading ${packed.compressedBytes} bytes`,
         );
-
-        submitRes = await this.fetchImpl(`${this.remoteUrl}/v1/jobs`, {
-          method: 'POST',
-          headers: this.authHeaders({ Accept: 'application/json' }),
-          body: formData,
-          signal: jobAbort.signal,
-        });
       }
 
       if (submitRes.status === 401 || submitRes.status === 403) {

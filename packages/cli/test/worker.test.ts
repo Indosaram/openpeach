@@ -1245,3 +1245,253 @@ describe('active-job DerivedData eviction protection & resolveBackend error hand
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 9. R1 Security & Architecture Regression Tests
+// ---------------------------------------------------------------------------
+
+describe('R1 worker lifecycle, redaction, hash verification, and CLI regressions', () => {
+  test('DELETE on running job preserves pins until backend exits and emits only ONE terminal error event', async () => {
+    const cacheDir = makeTempDir('openpeach-worker-del-pin-');
+    let signalRunning!: () => void;
+    const runningPromise = new Promise<void>((resolve) => {
+      signalRunning = resolve;
+    });
+    let releaseCleanup!: () => void;
+    const cleanupPromise = new Promise<void>((resolve) => {
+      releaseCleanup = resolve;
+    });
+
+    const slowCleanupBackend: NativeVerifyBackend = {
+      platform: 'ios',
+      async isAvailable() {
+        return { ok: true };
+      },
+      async verify(req: NativeVerifyRequest, _onProgress, signal?: AbortSignal): Promise<NativeVerifyReport> {
+        signalRunning();
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        // Simulate child process taking time to terminate after SIGTERM/abort
+        await cleanupPromise;
+        return makeFakeReport(req);
+      },
+    } as NativeVerifyBackend;
+
+    const server = trackServer(
+      startWorkerServer({
+        token: TEST_TOKEN,
+        port: 0,
+        cacheDir,
+        backend: slowCleanupBackend,
+      }),
+    );
+
+    const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}` };
+    const { archiveBytes, contentHash } = await createFixtureArchive({ 'Slow.swift': 'struct S {}' });
+
+    const form = new FormData();
+    form.set('metadata', JSON.stringify({ contentHash, request: { platform: 'ios', profile: false } }));
+    form.set('archive', toBlob(archiveBytes), 'slow.tar.gz');
+
+    const createRes = await fetch(`${server.url}/v1/jobs`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+    expect(createRes.status).toBe(202);
+    const created = (await createRes.json()) as RemoteJobCreateResponse;
+
+    await runningPromise;
+
+    // Issue DELETE while backend is still cleaning up
+    const delRes = await fetch(`${server.url}/v1/jobs/${created.jobId}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    expect(delRes.status).toBe(200);
+
+    // Pins MUST remain held while the backend has not finished terminating
+    expect(server.cacheManager.isPinned(contentHash)).toBe(true);
+    expect(server.cacheManager.isPinned(DERIVED_DATA_WILDCARD_PIN)).toBe(true);
+
+    // Allow backend child process cleanup to finish
+    releaseCleanup();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Pins must now be released
+    expect(server.cacheManager.isPinned(contentHash)).toBe(false);
+    expect(server.cacheManager.isPinned(DERIVED_DATA_WILDCARD_PIN)).toBe(false);
+
+    // Stream must contain ONLY ONE terminal error event
+    const streamRes = await fetch(`${server.url}/v1/jobs/${created.jobId}/stream`, {
+      headers: authHeaders,
+    });
+    const events = await readNdjsonStream(streamRes);
+    const terminalEvents = events.filter((e) => e.type === 'error' || e.type === 'complete');
+    expect(terminalEvents).toHaveLength(1);
+    expect(terminalEvents[0]?.type).toBe('error');
+  });
+
+  test('redacts Bearer token deeply from job.report and complete NDJSON event', async () => {
+    const cacheDir = makeTempDir('openpeach-worker-redact-report-');
+    const leakyBackend: NativeVerifyBackend = {
+      platform: 'ios',
+      async isAvailable() {
+        return { ok: true };
+      },
+      async verify(req: NativeVerifyRequest): Promise<NativeVerifyReport> {
+        const base = makeFakeReport(req);
+        return {
+          ...base,
+          build: {
+            ...base.build,
+            stderrSnippet: `xcodebuild error with Bearer ${TEST_TOKEN}`,
+          },
+          logs: {
+            ...base.logs,
+            logExcerpt: [`leaked token=${TEST_TOKEN}`],
+          },
+        };
+      },
+    } as NativeVerifyBackend;
+
+    const server = trackServer(
+      startWorkerServer({
+        token: TEST_TOKEN,
+        port: 0,
+        cacheDir,
+        backend: leakyBackend,
+      }),
+    );
+
+    const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}` };
+    const { archiveBytes, contentHash } = await createFixtureArchive({ 'App.swift': 'struct A {}' });
+
+    const form = new FormData();
+    form.set('metadata', JSON.stringify({ contentHash, request: { platform: 'ios', profile: false } }));
+    form.set('archive', toBlob(archiveBytes), 'app.tar.gz');
+
+    const createRes = await fetch(`${server.url}/v1/jobs`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+    const created = (await createRes.json()) as RemoteJobCreateResponse;
+
+    const streamRes = await fetch(`${server.url}/v1/jobs/${created.jobId}/stream`, {
+      headers: authHeaders,
+    });
+    const streamText = await streamRes.text();
+    expect(streamText).not.toContain(TEST_TOKEN);
+    expect(streamText).toContain('[REDACTED]');
+
+    const statusRes = await fetch(`${server.url}/v1/jobs/${created.jobId}`, {
+      headers: authHeaders,
+    });
+    const statusText = await statusRes.text();
+    expect(statusText).not.toContain(TEST_TOKEN);
+    expect(statusText).toContain('[REDACTED]');
+  });
+
+  test('rejects multipart upload when archive contentHash does not match declared contentHash', async () => {
+    const cacheDir = makeTempDir('openpeach-worker-hash-mismatch-');
+    const server = trackServer(
+      startWorkerServer({
+        token: TEST_TOKEN,
+        port: 0,
+        cacheDir,
+        backend: createMockBackend(),
+      }),
+    );
+
+    const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}` };
+    const { archiveBytes } = await createFixtureArchive({ 'App.swift': 'struct A {}' });
+    const wrongHash = createHash('sha256').update('wrong-content').digest('hex');
+
+    const form = new FormData();
+    form.set(
+      'metadata',
+      JSON.stringify({ contentHash: wrongHash, request: { platform: 'ios', profile: false } }),
+    );
+    form.set('archive', toBlob(archiveBytes), 'mismatch.tar.gz');
+
+    const res = await fetch(`${server.url}/v1/jobs`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { code?: string };
+    expect(body.code).toBe('HASH_MISMATCH');
+  });
+
+  test('prunes expired terminal jobs from jobs Map and jobsDir on disk', async () => {
+    let fakeNow = 5_000_000;
+    const cacheDir = makeTempDir('openpeach-worker-job-prune-');
+    const server = trackServer(
+      startWorkerServer({
+        token: TEST_TOKEN,
+        port: 0,
+        cacheDir,
+        jobRetentionMs: 1_000,
+        evictIntervalMs: 0,
+        now: () => fakeNow,
+        backend: createMockBackend(),
+      }),
+    );
+
+    const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}` };
+    const { archiveBytes, contentHash } = await createFixtureArchive({ 'A.swift': 'struct A {}' });
+
+    const submitAndDrain = async (): Promise<string> => {
+      const form = new FormData();
+      form.set('metadata', JSON.stringify({ contentHash, request: { platform: 'ios', profile: false } }));
+      form.set('archive', toBlob(archiveBytes), 'a.tar.gz');
+      const res = await fetch(`${server.url}/v1/jobs`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: form,
+      });
+      const created = (await res.json()) as RemoteJobCreateResponse;
+      const streamRes = await fetch(`${server.url}/v1/jobs/${created.jobId}/stream`, {
+        headers: authHeaders,
+      });
+      await readNdjsonStream(streamRes);
+      return created.jobId;
+    };
+
+    const job1 = await submitAndDrain();
+    const job1Dir = path.join(server.cacheManager.jobsDir, job1);
+    expect(fs.existsSync(job1Dir)).toBe(true);
+
+    // Advance past jobRetentionMs and complete a second job to trigger post-job pruning
+    fakeNow += 5_000;
+    await submitAndDrain();
+
+    const getJob1 = await fetch(`${server.url}/v1/jobs/${job1}`, { headers: authHeaders });
+    expect(getJob1.status).toBe(404);
+    expect(fs.existsSync(job1Dir)).toBe(false);
+  });
+
+  test('accepts --token starting with "-" and brackets IPv6 host in server.url', () => {
+    const parsed = parseWorkerArgs(['--token', '-leading-dash-secret-token-1234'], {});
+    expect(parsed.token).toBe('-leading-dash-secret-token-1234');
+
+    const cacheDir = makeTempDir('openpeach-worker-ipv6-');
+    const server = trackServer(
+      startWorkerServer({
+        token: TEST_TOKEN,
+        host: '::1',
+        port: 0,
+        cacheDir,
+        backend: createMockBackend(),
+      }),
+    );
+    expect(server.url).toBe(`http://[::1]:${server.port}`);
+  });
+});

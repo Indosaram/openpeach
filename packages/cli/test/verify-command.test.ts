@@ -515,6 +515,83 @@ describe('runVerifyCommand', () => {
     expect(errText).not.toContain(secret);
     expect(errText).toContain('[REDACTED]');
   });
+
+  test('rejects invalid --remote URL with exitCode 2', async () => {
+    expect(() =>
+      parseVerifyArgs(['--native', '--remote', 'not-a-valid-url', '--token', 'secret-token-123456'], {}, tmpDir),
+    ).toThrow(VerifyCommandError);
+
+    expect(() =>
+      parseVerifyArgs(['--native', '--remote', 'ftp://worker.local:4789', '--token', 'secret-token-123456'], {}, tmpDir),
+    ).toThrow(VerifyCommandError);
+
+    const err: string[] = [];
+    const code = await runVerifyCommand(
+      [tmpDir, '--native', '--remote', 'ftp://worker.local:4789', '--token', 'secret-token-123456'],
+      {
+        cwd: tmpDir,
+        env: {},
+        stdout: () => {},
+        stderr: (s) => err.push(s),
+      },
+    );
+    expect(code).toBe(2);
+    expect(err.join('\n')).toContain('Invalid --remote URL');
+  });
+
+  test('retains both OPENPEACH_WORKER_TOKEN and --token for redaction including PR comment output', async () => {
+    const envSecret = 'env-worker-secret-token-aaaa1111';
+    const cliSecret = 'cli-worker-secret-token-bbbb2222';
+    const prCommentPath = path.join(tmpDir, 'pr-comment.md');
+    const out: string[] = [];
+    const err: string[] = [];
+
+    const code = await runVerifyCommand(
+      [
+        tmpDir,
+        '--native',
+        '--remote',
+        'http://127.0.0.1:4789',
+        '--token',
+        cliSecret,
+        '--pr-comment',
+        prCommentPath,
+      ],
+      {
+        cwd: tmpDir,
+        env: { OPENPEACH_WORKER_TOKEN: envSecret },
+        stdout: (s) => out.push(s),
+        stderr: (s) => err.push(s),
+        createRemoteBackend: () =>
+          makeMockBackend({
+            report: makeReport({
+              build: {
+                success: true,
+                durationMs: 500,
+                cacheHit: true,
+                appBundlePath: '/tmp/App.app',
+                bundleId: 'com.openpeach.app',
+                derivedDataPath: '/tmp/dd',
+                scheme: 'App',
+                command: 'xcodebuild',
+                stderrSnippet: `leaked env=${envSecret} cli=${cliSecret}`,
+              },
+            }),
+          }),
+      },
+    );
+
+    expect(code).toBe(0);
+    const md = fs.readFileSync(prCommentPath, 'utf8');
+    expect(md).not.toContain(envSecret);
+    expect(md).not.toContain(cliSecret);
+    const reportJson = fs.readFileSync(
+      path.join(tmpDir, '.openpeach-verify', 'native-verify-report.json'),
+      'utf8',
+    );
+    expect(reportJson).not.toContain(envSecret);
+    expect(reportJson).not.toContain(cliSecret);
+  });
 });
 
 describe('formatNativeVerifyMarkdown & pr-comment integration', () => {
