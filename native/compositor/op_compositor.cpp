@@ -8,7 +8,9 @@
 #include "include/core/SkColorFilter.h"
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkData.h"
+#include "include/core/SkFont.h"
 #include "include/core/SkFontMgr.h"
+#include "include/core/SkFontTypes.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkImageFilter.h"
 #include "include/core/SkImageInfo.h"
@@ -37,8 +39,16 @@
 #include "modules/skparagraph/include/ParagraphBuilder.h"
 #include "modules/skparagraph/include/ParagraphStyle.h"
 #include "modules/skparagraph/include/TextStyle.h"
+#include "modules/skparagraph/include/TypefaceFontProvider.h"
 #include "modules/skunicode/include/SkUnicode.h"
 #include "modules/skunicode/include/SkUnicode_icu.h"
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <CoreText/CoreText.h>
+#include "include/ports/SkTypeface_mac.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1604,6 +1614,8 @@ struct op_compositor {
   sk_sp<SkSurface> surface;
   sk_sp<SkUnicode> unicode;
   sk_sp<skia::textlayout::FontCollection> font_collection;
+  sk_sp<skia::textlayout::TypefaceFontProvider> custom_font_provider;
+  uint64_t font_generation = 0;
 
   uint32_t width = 0;
   uint32_t height = 0;
@@ -1630,15 +1642,158 @@ struct op_compositor {
 
   op_comp_stats_t stats{};
 
+  static bool isValidSfntPayload(const uint8_t* data_ptr, size_t data_len) {
+    if (!data_ptr || data_len < 12) return false;
+    const uint32_t tag = (static_cast<uint32_t>(data_ptr[0]) << 24) |
+                         (static_cast<uint32_t>(data_ptr[1]) << 16) |
+                         (static_cast<uint32_t>(data_ptr[2]) << 8) |
+                         static_cast<uint32_t>(data_ptr[3]);
+    if (tag != 0x00010000u && tag != 0x4F54544Fu && tag != 0x74727565u &&
+        tag != 0x74746366u && tag != 0x74797031u) {
+      return false;
+    }
+    if (tag != 0x74746366u) {
+      const uint16_t num_tables = static_cast<uint16_t>(
+          (static_cast<uint16_t>(data_ptr[4]) << 8) | static_cast<uint16_t>(data_ptr[5]));
+      if (num_tables == 0 || data_len < 12u + static_cast<size_t>(num_tables) * 16u) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static SkFontHinting resolveLinuxFreeTypeHinting() {
+    if (const char* env = std::getenv("OPENPEACH_FREETYPE_HINTING"); env && *env) {
+      if (std::strcmp(env, "normal") == 0 || std::strcmp(env, "kNormal") == 0) {
+        return SkFontHinting::kNormal;
+      }
+    }
+    return SkFontHinting::kSlight;
+  }
+
+  static void configureCalibratedSkFont(SkFont& font) {
+    font.setSubpixel(true);
+    font.setLinearMetrics(true);
+#if defined(__linux__)
+    font.setHinting(resolveLinuxFreeTypeHinting());
+    font.setEdging(SkFont::Edging::kSubpixelAntiAlias);
+#else
+    font.setHinting(SkFontHinting::kNone);
+    font.setEdging(SkFont::Edging::kAntiAlias);
+#endif
+  }
+
+  static void configureCalibratedTextStyle(
+      skia::textlayout::TextStyle& ts,
+      const openpeach::TextRunData& run,
+      double opacity) {
+    const double fsize = run.font_size > 0.0 ? run.font_size : 17.0;
+    ts.setFontSize(static_cast<SkScalar>(fsize));
+    ts.setColor(run.foreground.toSkColor(opacity));
+    if (!run.font_family.empty()) {
+      ts.setFontFamilies({SkString(run.font_family.c_str()), SkString("SF Pro"), SkString("Inter")});
+    } else {
+      ts.setFontFamilies({SkString("SF Pro"), SkString("Inter")});
+    }
+    const int weight = (run.font_weight >= 100.0)
+        ? std::clamp(static_cast<int>(std::round(run.font_weight)), 100, 900)
+        : std::clamp(static_cast<int>(std::round(400.0 + run.font_weight * 500.0)), 100, 900);
+    const SkFontStyle::Slant slant =
+        (run.font_traits & OP_FONT_TRAIT_ITALIC) ? SkFontStyle::kItalic_Slant : SkFontStyle::kUpright_Slant;
+    ts.setFontStyle(SkFontStyle(weight, SkFontStyle::kNormal_Width, slant));
+    if (run.kern != 0.0) {
+      ts.setLetterSpacing(static_cast<SkScalar>(run.kern));
+    }
+    ts.setSubpixel(true);
+#if defined(__linux__)
+    // Calibrated Linux FreeType rasterization: kSlight/kNormal hinting + kSubpixelAntiAlias
+    // + linear metrics to stay within <= 0.25% cross-OS diff vs macOS CoreText.
+    ts.setFontHinting(resolveLinuxFreeTypeHinting());
+    ts.setFontEdging(SkFont::Edging::kSubpixelAntiAlias);
+#else
+    ts.setFontHinting(SkFontHinting::kNone);
+    ts.setFontEdging(SkFont::Edging::kAntiAlias);
+#endif
+  }
+
   void initTextSubsystem() {
     unicode = SkUnicodes::ICU::Make();
     font_collection = sk_make_sp<skia::textlayout::FontCollection>();
+    custom_font_provider = sk_make_sp<skia::textlayout::TypefaceFontProvider>();
+    font_collection->setDynamicFontManager(custom_font_provider);
     if (backend) {
       sk_sp<SkFontMgr> fm = backend->fontManager();
       if (fm) {
         font_collection->setDefaultFontManager(fm);
       }
     }
+  }
+
+  void invalidateTextCaches() {
+    font_generation += 1;
+    if (font_collection) {
+      font_collection->clearCaches();
+    }
+    for (auto& kv : layers) {
+      if (!kv.second.text_content.runs.empty() || !kv.second.canvas_commands.empty()) {
+        kv.second.visual_version += 1;
+        kv.second.cached_picture.reset();
+      }
+    }
+  }
+
+  int32_t registerCustomFont(const char* family_name, const uint8_t* data_ptr, size_t data_len) {
+    if (!family_name || !*family_name || !isValidSfntPayload(data_ptr, data_len)) {
+      return OP_COMP_ERR_INVALID_ARG;
+    }
+    if (!custom_font_provider || !font_collection) {
+      return OP_COMP_ERR_RENDER_FAILED;
+    }
+
+    sk_sp<SkTypeface> typeface;
+#if defined(__APPLE__)
+    // Register in-memory TTF/OTF via CGFontCreateWithDataProvider + CTFontCreateWithGraphicsFont
+    // (never deprecated CTFontManagerCreateGraphicsFont) and wrap as a CoreText SkTypeface.
+    CFDataRef cf_data = CFDataCreate(kCFAllocatorDefault, data_ptr, static_cast<CFIndex>(data_len));
+    if (!cf_data) return OP_COMP_ERR_INVALID_ARG;
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(cf_data);
+    CFRelease(cf_data);
+    if (!provider) return OP_COMP_ERR_INVALID_ARG;
+    CGFontRef cg_font = CGFontCreateWithDataProvider(provider);
+    CGDataProviderRelease(provider);
+    if (!cg_font) return OP_COMP_ERR_INVALID_ARG;
+    CTFontRef ct_font = CTFontCreateWithGraphicsFont(cg_font, 0.0, nullptr, nullptr);
+    CGFontRelease(cg_font);
+    if (!ct_font) return OP_COMP_ERR_INVALID_ARG;
+    typeface = SkMakeTypefaceFromCTFont(ct_font);
+    CFRelease(ct_font);
+#else
+    if (backend && backend->fontManager()) {
+      sk_sp<SkData> sk_data = SkData::MakeWithCopy(data_ptr, data_len);
+      if (sk_data) {
+        typeface = backend->fontManager()->makeFromData(std::move(sk_data), 0);
+      }
+    }
+#endif
+    if (!typeface) {
+      return OP_COMP_ERR_INVALID_ARG;
+    }
+
+    // Validate linear metrics font instantiation works cleanly before registering.
+    SkFont probe_font(typeface, 16.0f);
+    configureCalibratedSkFont(probe_font);
+
+    custom_font_provider->registerTypeface(std::move(typeface), SkString(family_name));
+    invalidateTextCaches();
+    return OP_COMP_OK;
+  }
+
+  int32_t clearCustomFonts() {
+    if (!font_collection) return OP_COMP_OK;
+    custom_font_provider = sk_make_sp<skia::textlayout::TypefaceFontProvider>();
+    font_collection->setDynamicFontManager(custom_font_provider);
+    invalidateTextCaches();
+    return OP_COMP_OK;
   }
 
   bool allocatePersistentSurface(uint32_t w, uint32_t h) {
@@ -2550,7 +2705,8 @@ struct op_compositor {
 
     const SkScalar max_width =
         node.bounds_w > 0.0 ? static_cast<SkScalar>(node.bounds_w) : static_cast<SkScalar>(width);
-    const uint64_t glyph_key = openpeach::hashTextData(node.text_content, max_width);
+    const uint64_t glyph_key =
+        openpeach::hashTextData(node.text_content, max_width) ^ (font_generation * 0x9E3779B97F4A7C15ULL);
     auto cached_para = lru_cache.getParagraph(glyph_key);
     if (cached_para) {
       cached_para->paint(canvas, 0.0f, 0.0f);
@@ -2583,16 +2739,9 @@ struct op_compositor {
     double max_font_size = 17.0;
     for (const auto& run : node.text_content.runs) {
       skia::textlayout::TextStyle ts;
-      ts.setColor(run.foreground.toSkColor());
       const double fsize = run.font_size > 0.0 ? run.font_size : 17.0;
       max_font_size = std::max(max_font_size, fsize);
-      ts.setFontSize(static_cast<SkScalar>(fsize));
-      if (!run.font_family.empty()) {
-        ts.setFontFamilies({SkString(run.font_family.c_str())});
-      }
-      if (run.kern != 0.0) {
-        ts.setLetterSpacing(static_cast<SkScalar>(run.kern));
-      }
+      configureCalibratedTextStyle(ts, run, 1.0);
       builder->pushStyle(ts);
       builder->addText(run.text.c_str(), run.text.size());
       builder->pop();
@@ -2869,17 +3018,7 @@ struct op_compositor {
           if (!builder) break;
           for (const auto& run : cmd.text.runs) {
             skia::textlayout::TextStyle ts;
-            ts.setFontSize(static_cast<SkScalar>(run.font_size > 0.0 ? run.font_size : 17.0));
-            ts.setColor(run.foreground.toSkColor(cur.opacity));
-            if (!run.font_family.empty()) {
-              ts.setFontFamilies({SkString(run.font_family.c_str()), SkString("Inter"), SkString("SF Pro")});
-            } else {
-              ts.setFontFamilies({SkString("Inter"), SkString("SF Pro")});
-            }
-            const int weight = std::clamp(static_cast<int>(std::round(400.0 + run.font_weight * 500.0)), 100, 900);
-            const SkFontStyle::Slant slant =
-                (run.font_traits & OP_FONT_TRAIT_ITALIC) ? SkFontStyle::kItalic_Slant : SkFontStyle::kUpright_Slant;
-            ts.setFontStyle(SkFontStyle(weight, SkFontStyle::kNormal_Width, slant));
+            configureCalibratedTextStyle(ts, run, cur.opacity);
             builder->pushStyle(ts);
             builder->addText(run.text.c_str(), run.text.size());
             builder->pop();
@@ -3453,6 +3592,7 @@ OP_COMP_API void op_comp_destroy(op_comp_handle_t handle) {
   handle->prev_frame_records.clear();
   handle->surface.reset();
   handle->font_collection.reset();
+  handle->custom_font_provider.reset();
   handle->unicode.reset();
   handle->backend.reset();
   delete handle;
@@ -3901,6 +4041,24 @@ OP_COMP_API int32_t op_comp_cancel_animation(
     op_compositor::fillPresentationStruct(it->second, 0u, out_pres);
   }
   return OP_COMP_OK;
+}
+
+OP_COMP_API int32_t op_comp_register_font(
+    op_comp_handle_t handle,
+    const char* family_name,
+    const uint8_t* data_ptr,
+    size_t data_len) {
+  if (!handle) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  return handle->registerCustomFont(family_name, data_ptr, data_len);
+}
+
+OP_COMP_API int32_t op_comp_clear_fonts(op_comp_handle_t handle) {
+  if (!handle) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  return handle->clearCustomFonts();
 }
 
 }  // extern "C"

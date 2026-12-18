@@ -11,6 +11,12 @@
  * Browser-safe: lazily loads `bun:ffi` only under the Bun runtime.
  */
 
+import {
+  getAllRegisteredSkiaFonts,
+  isValidFontPayload,
+  onCustomFontRegistryChange,
+} from './font-registry.ts';
+
 export const OP_COMP_STATUS = {
   OK: 0,
   ERR_INVALID_ARG: -1,
@@ -241,6 +247,13 @@ interface NativeCompositorSymbols {
     frameTimeSec: number,
     outPresPtr: FfiPtr | null
   ) => number;
+  op_comp_register_font: (
+    handle: FfiPtr,
+    familyNamePtr: FfiPtr,
+    dataPtr: FfiPtr,
+    dataLen: number
+  ) => number;
+  op_comp_clear_fonts: (handle: FfiPtr) => number;
 }
 
 let bunFfiModule: BunFfiModule | null = null;
@@ -455,6 +468,14 @@ function ensureNativeCompositorLoaded(): NativeCompositorSymbols | null {
         args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.f64, FFIType.ptr],
         returns: FFIType.i32,
       },
+      op_comp_register_font: {
+        args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64],
+        returns: FFIType.i32,
+      },
+      op_comp_clear_fonts: {
+        args: [FFIType.ptr],
+        returns: FFIType.i32,
+      },
     });
     nativeSymbols = lib.symbols as unknown as NativeCompositorSymbols;
     loadedLibPath = libPath;
@@ -563,6 +584,8 @@ export class NativeCompositorSession {
   // Keep strong reference to attached SharedArrayBuffer view while bound
   private attachedSabView: Uint8Array | null = null;
 
+  private unsubscribeFontListener: (() => void) | null = null;
+
   constructor(options: NativeCompositorCreateOptions) {
     const syms = ensureNativeCompositorLoaded();
     if (!syms || !bunFfiModule) {
@@ -604,6 +627,23 @@ export class NativeCompositorSession {
 
     const initialStats = this.getStats();
     this._backend = initialStats.backendName;
+
+    // Sync any custom TTF/OTF fonts already registered in font-registry.ts
+    for (const { family, bytes } of getAllRegisteredSkiaFonts()) {
+      if (isValidFontPayload(bytes)) {
+        this.registerFont(family, bytes);
+      }
+    }
+    this.unsubscribeFontListener = onCustomFontRegistryChange((event) => {
+      if (this.handle === null) return;
+      if (event.type === 'register' && event.family && event.bytes) {
+        if (isValidFontPayload(event.bytes)) {
+          this.registerFont(event.family, event.bytes);
+        }
+      } else if (event.type === 'clear') {
+        this.clearFonts();
+      }
+    });
   }
 
   get width(): number {
@@ -774,6 +814,36 @@ export class NativeCompositorSession {
       this.pixelBuf = new Uint8Array(w * ht * 4);
     }
     this._scale = scale;
+  }
+
+  /**
+   * Registers an in-memory custom TTF/OTF font on the native Skia compositor.
+   * Returns `true` on success, `false` cleanly for malformed/truncated payloads.
+   */
+  registerFont(family: string, data: ArrayBuffer | Uint8Array): boolean {
+    const h = this.requireHandle();
+    if (!family || !family.trim()) return false;
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (!isValidFontPayload(bytes)) return false;
+    const familyNullTerm = new TextEncoder().encode(`${family.trim()}\0`);
+    const rc = this.syms.op_comp_register_font(
+      h,
+      this.ffi.ptr(familyNullTerm),
+      this.ffi.ptr(bytes),
+      bytes.byteLength
+    );
+    return rc === OP_COMP_STATUS.OK;
+  }
+
+  /**
+   * Clears all custom fonts registered on this native compositor session.
+   */
+  clearFonts(): void {
+    const h = this.requireHandle();
+    const rc = this.syms.op_comp_clear_fonts(h);
+    if (rc !== OP_COMP_STATUS.OK) {
+      throw new Error(`op_comp_clear_fonts failed with ${statusName(rc)}`);
+    }
   }
 
   registerImage(imageId: number, encodedBytes: Uint8Array): void {
@@ -992,6 +1062,10 @@ export class NativeCompositorSession {
   }
 
   destroy(): void {
+    if (this.unsubscribeFontListener) {
+      this.unsubscribeFontListener();
+      this.unsubscribeFontListener = null;
+    }
     if (this.handle !== null) {
       this.syms.op_comp_destroy(this.handle);
       this.handle = null;

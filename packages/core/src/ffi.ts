@@ -7,6 +7,7 @@
  */
 
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS } from './ios-system-font.ts';
+import { isValidFontPayload, onCustomFontRegistryChange } from './font-registry.ts';
 
 export interface SpringConfig {
   stiffness: number;
@@ -63,6 +64,7 @@ interface BunFfiModule {
     u8: unknown;
     ptr: unknown;
     cstring: unknown;
+    void: unknown;
   };
   ptr: (buf: ArrayBufferView) => FfiPtr;
   suffix: string;
@@ -539,6 +541,8 @@ export interface CoreTextRasterizeParams {
   maxLines?: number;
   isMonospace?: boolean;
   isRounded?: boolean;
+  /** Optional custom TTF/OTF family name registered via `registerCustomFontWithCoreText`. */
+  customFontFamily?: string;
   spans?: CoreTextSpan[];
 }
 
@@ -546,6 +550,8 @@ export interface CoreTextRasterizedBitmap {
   widthPx: number;
   heightPx: number;
   rgba: Uint8Array;
+  /** True when rasterized with an in-memory registered custom CTFontRef; false when system font was used. */
+  usedCustomFont?: boolean;
 }
 
 export { IOS_SYSTEM_FONT_VERTICAL_METRICS };
@@ -562,6 +568,166 @@ const CORETEXT_OBJC_SOURCE = `
 static const double OP_IOS_SF_UNITS_PER_EM = ${IOS_SYSTEM_FONT_VERTICAL_METRICS.unitsPerEm};
 static const double OP_IOS_SF_ASCENDER = ${IOS_SYSTEM_FONT_VERTICAL_METRICS.ascender};
 static const double OP_IOS_SF_DESCENDER = ${IOS_SYSTEM_FONT_VERTICAL_METRICS.descender};
+
+static NSMutableDictionary<NSString *, id> *opCustomCGFonts(void) {
+    static NSMutableDictionary<NSString *, id> *dict = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dict = [[NSMutableDictionary alloc] init];
+    });
+    return dict;
+}
+
+static NSString *opNormalizeFamilyKey(const char *familyName, int familyLen) {
+    if (!familyName || familyLen <= 0) return nil;
+    NSString *raw = [[NSString alloc] initWithBytes:familyName length:(NSUInteger)familyLen encoding:NSUTF8StringEncoding];
+    if (!raw) return nil;
+    NSString *trimmed = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    return trimmed.length > 0 ? trimmed : nil;
+}
+
+static int opHasValidSfntHeader(const uint8_t *bytes, int len) {
+    if (!bytes || len < 12) return 0;
+    uint32_t tag = ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) | ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+    if (tag != 0x00010000u && tag != 0x4F54544Fu && tag != 0x74727565u && tag != 0x74746366u && tag != 0x74797031u) {
+        return 0;
+    }
+    if (tag != 0x74746366u) {
+        uint16_t numTables = (uint16_t)(((uint16_t)bytes[4] << 8) | (uint16_t)bytes[5]);
+        if (numTables == 0 || len < 12 + (int)numTables * 16) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int op_register_coretext_font(
+    const char *familyName,
+    int familyLen,
+    const uint8_t *fontBytes,
+    int fontLen
+) {
+    @autoreleasepool {
+        NSString *key = opNormalizeFamilyKey(familyName, familyLen);
+        if (!key || !opHasValidSfntHeader(fontBytes, fontLen)) {
+            return -1;
+        }
+        CFDataRef cfData = CFDataCreate(kCFAllocatorDefault, fontBytes, (CFIndex)fontLen);
+        if (!cfData) return -2;
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData(cfData);
+        CFRelease(cfData);
+        if (!provider) return -3;
+        CGFontRef cgFont = CGFontCreateWithDataProvider(provider);
+        CGDataProviderRelease(provider);
+        if (!cgFont) return -4;
+
+        // Validate that CoreText can instantiate a CTFontRef from the CGFontRef.
+        CTFontRef probeFont = CTFontCreateWithGraphicsFont(cgFont, 16.0, NULL, NULL);
+        if (!probeFont) {
+            CGFontRelease(cgFont);
+            return -5;
+        }
+        CFRelease(probeFont);
+
+        NSMutableDictionary<NSString *, id> *dict = opCustomCGFonts();
+        @synchronized(dict) {
+            dict[key] = CFBridgingRelease(cgFont);
+        }
+        return 0;
+    }
+}
+
+int op_has_coretext_font(const char *familyName, int familyLen) {
+    @autoreleasepool {
+        NSString *key = opNormalizeFamilyKey(familyName, familyLen);
+        if (!key) return 0;
+        NSMutableDictionary<NSString *, id> *dict = opCustomCGFonts();
+        @synchronized(dict) {
+            return dict[key] != nil ? 1 : 0;
+        }
+    }
+}
+
+void op_clear_coretext_fonts(void) {
+    @autoreleasepool {
+        NSMutableDictionary<NSString *, id> *dict = opCustomCGFonts();
+        @synchronized(dict) {
+            [dict removeAllObjects];
+        }
+    }
+}
+
+static CTFontRef opCreateCustomCTFont(NSString *familyKey, double fontSize, int fontWeight) {
+    if (!familyKey) return NULL;
+    CGFontRef cgFont = NULL;
+    NSMutableDictionary<NSString *, id> *dict = opCustomCGFonts();
+    @synchronized(dict) {
+        id entry = dict[familyKey];
+        if (entry) {
+            cgFont = (__bridge CGFontRef)entry;
+            CGFontRetain(cgFont);
+        }
+    }
+    if (!cgFont) return NULL;
+    CTFontRef baseFont = CTFontCreateWithGraphicsFont(cgFont, (CGFloat)fontSize, NULL, NULL);
+    CGFontRelease(cgFont);
+    if (!baseFont) return NULL;
+
+    // If this is a variable font with a 'wght' axis, apply the requested numeric weight.
+    CFArrayRef axes = CTFontCopyVariationAxes(baseFont);
+    if (axes) {
+        BOOL hasWeightAxis = NO;
+        CFIndex count = CFArrayGetCount(axes);
+        for (CFIndex i = 0; i < count; i++) {
+            CFDictionaryRef axisDict = (CFDictionaryRef)CFArrayGetValueAtIndex(axes, i);
+            CFNumberRef axisId = (CFNumberRef)CFDictionaryGetValue(axisDict, kCTFontVariationAxisIdentifierKey);
+            int32_t tag = 0;
+            if (axisId && CFNumberGetValue(axisId, kCFNumberSInt32Type, &tag) && tag == 0x77676874) {
+                hasWeightAxis = YES;
+                break;
+            }
+        }
+        CFRelease(axes);
+        if (hasWeightAxis && fontWeight >= 100 && fontWeight <= 900) {
+            int32_t wghtTag = 0x77676874;
+            double wghtVal = (double)fontWeight;
+            CFNumberRef keyNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &wghtTag);
+            CFNumberRef valNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &wghtVal);
+            if (keyNum && valNum) {
+                const void *vKeys[] = { keyNum };
+                const void *vVals[] = { valNum };
+                CFDictionaryRef varDict = CFDictionaryCreate(
+                    kCFAllocatorDefault, vKeys, vVals, 1,
+                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+                );
+                if (varDict) {
+                    const void *aKeys[] = { kCTFontVariationAttribute };
+                    const void *aVals[] = { varDict };
+                    CFDictionaryRef attrDict = CFDictionaryCreate(
+                        kCFAllocatorDefault, aKeys, aVals, 1,
+                        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+                    );
+                    if (attrDict) {
+                        CTFontDescriptorRef varDesc = CTFontDescriptorCreateWithAttributes(attrDict);
+                        if (varDesc) {
+                            CTFontRef varied = CTFontCreateCopyWithAttributes(baseFont, (CGFloat)fontSize, NULL, varDesc);
+                            if (varied) {
+                                CFRelease(baseFont);
+                                baseFont = varied;
+                            }
+                            CFRelease(varDesc);
+                        }
+                        CFRelease(attrDict);
+                    }
+                    CFRelease(varDict);
+                }
+            }
+            if (keyNum) CFRelease(keyNum);
+            if (valNum) CFRelease(valNum);
+        }
+    }
+    return baseFont;
+}
 
 static NSFontWeight opMapFontWeight(int w) {
     if (w <= 150) return NSFontWeightUltraLight;
@@ -591,12 +757,16 @@ int op_rasterize_coretext(
     int maxLines,
     int isMonospace,
     int isRounded,
+    const char *customFontFamily,
+    int customFontFamilyLen,
     const int *spanTriples,
     int spanCount,
+    int *outUsedCustomFont,
     uint8_t *outRgba,
     int outBufBytes
 ) {
     @autoreleasepool {
+        if (outUsedCustomFont) *outUsedCustomFont = 0;
         int pxW = (int)ceil(widthPt * scale);
         int pxH = (int)ceil(heightPt * scale);
         if (pxW <= 0 || pxH <= 0 || outBufBytes < pxW * pxH * 4) return -1;
@@ -605,28 +775,36 @@ int op_rasterize_coretext(
         NSString *str = [[NSString alloc] initWithBytes:utf8Text length:(NSUInteger)textLen encoding:NSUTF8StringEncoding];
         if (!str) return -2;
 
-        NSFontWeight nsWeight = opMapFontWeight(fontWeight);
-        NSFont *font = nil;
-        if (isMonospace) {
-            font = [NSFont monospacedSystemFontOfSize:(CGFloat)fontSize weight:nsWeight];
-        } else {
-            font = [NSFont systemFontOfSize:(CGFloat)fontSize weight:nsWeight];
-            if (isRounded && font) {
-                NSFontDescriptor *desc = [font.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
-                if (desc) {
-                    NSFont *rounded = [NSFont fontWithDescriptor:desc size:(CGFloat)fontSize];
-                    if (rounded) font = rounded;
+        NSString *customKey = opNormalizeFamilyKey(customFontFamily, customFontFamilyLen);
+        CTFontRef customCtFont = customKey ? opCreateCustomCTFont(customKey, fontSize, fontWeight) : NULL;
+        BOOL usedCustom = (customCtFont != NULL);
+        if (outUsedCustomFont) *outUsedCustomFont = usedCustom ? 1 : 0;
+
+        NSFont *sysFont = nil;
+        if (!usedCustom) {
+            NSFontWeight nsWeight = opMapFontWeight(fontWeight);
+            if (isMonospace) {
+                sysFont = [NSFont monospacedSystemFontOfSize:(CGFloat)fontSize weight:nsWeight];
+            } else {
+                sysFont = [NSFont systemFontOfSize:(CGFloat)fontSize weight:nsWeight];
+                if (isRounded && sysFont) {
+                    NSFontDescriptor *desc = [sysFont.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
+                    if (desc) {
+                        NSFont *rounded = [NSFont fontWithDescriptor:desc size:(CGFloat)fontSize];
+                        if (rounded) sysFont = rounded;
+                    }
                 }
             }
+            if (!sysFont) return -3;
         }
-        if (!font) return -3;
 
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGFloat comps[4] = { (CGFloat)r, (CGFloat)g, (CGFloat)b, (CGFloat)a };
         CGColorRef cgColor = CGColorCreate(cs, comps);
 
+        id primaryFontObj = usedCustom ? (__bridge id)customCtFont : (id)sysFont;
         NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-            font, NSFontAttributeName,
+            primaryFontObj, (id)kCTFontAttributeName,
             (__bridge id)cgColor, (id)kCTForegroundColorAttributeName,
             nil];
         if (useCustomTracking) {
@@ -642,22 +820,30 @@ int op_rasterize_coretext(
                 int sWeight = spanTriples[si * 3 + 2];
                 if (sStart < 0 || sLen <= 0 || (NSUInteger)(sStart + sLen) > strLen) continue;
                 if (sWeight == fontWeight) continue;
-                NSFontWeight spanNsWeight = opMapFontWeight(sWeight);
-                NSFont *spanFont = nil;
-                if (isMonospace) {
-                    spanFont = [NSFont monospacedSystemFontOfSize:(CGFloat)fontSize weight:spanNsWeight];
+                if (usedCustom) {
+                    CTFontRef spanCustom = opCreateCustomCTFont(customKey, fontSize, sWeight);
+                    if (spanCustom) {
+                        [attrStr addAttribute:(id)kCTFontAttributeName value:(__bridge id)spanCustom range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
+                        CFRelease(spanCustom);
+                    }
                 } else {
-                    spanFont = [NSFont systemFontOfSize:(CGFloat)fontSize weight:spanNsWeight];
-                    if (isRounded && spanFont) {
-                        NSFontDescriptor *desc = [spanFont.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
-                        if (desc) {
-                            NSFont *rounded = [NSFont fontWithDescriptor:desc size:(CGFloat)fontSize];
-                            if (rounded) spanFont = rounded;
+                    NSFontWeight spanNsWeight = opMapFontWeight(sWeight);
+                    NSFont *spanFont = nil;
+                    if (isMonospace) {
+                        spanFont = [NSFont monospacedSystemFontOfSize:(CGFloat)fontSize weight:spanNsWeight];
+                    } else {
+                        spanFont = [NSFont systemFontOfSize:(CGFloat)fontSize weight:spanNsWeight];
+                        if (isRounded && spanFont) {
+                            NSFontDescriptor *desc = [spanFont.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
+                            if (desc) {
+                                NSFont *rounded = [NSFont fontWithDescriptor:desc size:(CGFloat)fontSize];
+                                if (rounded) spanFont = rounded;
+                            }
                         }
                     }
-                }
-                if (spanFont) {
-                    [attrStr addAttribute:NSFontAttributeName value:spanFont range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
+                    if (spanFont) {
+                        [attrStr addAttribute:(id)kCTFontAttributeName value:spanFont range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
+                    }
                 }
             }
         }
@@ -678,6 +864,10 @@ int op_rasterize_coretext(
             CGContextSetShouldAntialias(ctx, true);
             CGContextSetAllowsFontSmoothing(ctx, false);
             CGContextSetShouldSmoothFonts(ctx, false);
+            CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+            CGContextSetShouldSubpixelPositionFonts(ctx, true);
+            CGContextSetAllowsFontSubpixelQuantization(ctx, true);
+            CGContextSetShouldSubpixelQuantizeFonts(ctx, true);
             CGContextScaleCTM(ctx, (CGFloat)scale, (CGFloat)scale);
 
             CFArrayRef lines = CTFrameGetLines(frame);
@@ -685,20 +875,18 @@ int op_rasterize_coretext(
             CFIndex drawCount = (maxLines > 0 && lineCount > maxLines) ? maxLines : lineCount;
 
             double topY = (double)pxH / scale;
-            double fontAscent = (double)font.ascender;
-            double fontDescent = (double)(-font.descender);
-            double natLineH = round(fontAscent + fontDescent);
-            // RN iOS sets minimumLineHeight = maximumLineHeight = lineHeight, measured against
-            // UIFont metrics. At or above UIFont.lineHeight the glyphs are centred
-            // (RCTApplyBaselineOffset); below it TextKit clamps the line to lineHeight and the
-            // ascent is cut, so the baseline sits at lineHeight - descent.
-            double iosAscent = fontSize * OP_IOS_SF_ASCENDER / OP_IOS_SF_UNITS_PER_EM;
-            double iosDescent = fontSize * OP_IOS_SF_DESCENDER / OP_IOS_SF_UNITS_PER_EM;
-            double iosLineH = iosAscent + iosDescent;
+            double fontAscent = usedCustom ? (double)CTFontGetAscent(customCtFont) : (double)sysFont.ascender;
+            double fontDescent = usedCustom ? (double)CTFontGetDescent(customCtFont) : (double)(-sysFont.descender);
+            double fontLeading = usedCustom ? (double)CTFontGetLeading(customCtFont) : 0.0;
+            double natLineH = usedCustom ? (fontAscent + fontDescent + fontLeading) : round(fontAscent + fontDescent);
+
+            double metricAscent = usedCustom ? fontAscent : (fontSize * OP_IOS_SF_ASCENDER / OP_IOS_SF_UNITS_PER_EM);
+            double metricDescent = usedCustom ? fontDescent : (fontSize * OP_IOS_SF_DESCENDER / OP_IOS_SF_UNITS_PER_EM);
+            double metricLineH = usedCustom ? natLineH : (metricAscent + metricDescent);
             double step = (lineHeight > 0.0) ? lineHeight : natLineH;
-            double lineHeightBaseline = (lineHeight >= iosLineH)
-                ? (lineHeight + iosAscent - iosDescent) / 2.0
-                : lineHeight - iosDescent;
+            double lineHeightBaseline = (lineHeight >= metricLineH)
+                ? (lineHeight + metricAscent - metricDescent) / 2.0
+                : lineHeight - metricDescent;
 
             for (CFIndex i = 0; i < drawCount; i++) {
                 CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
@@ -707,7 +895,7 @@ int op_rasterize_coretext(
                 double useAsc = lAsc > fontAscent ? (double)lAsc : fontAscent;
                 double firstBaseline = (lineHeight > 0.0)
                     ? lineHeightBaseline
-                    : (fontSize >= 17.0 && fontSize <= 33.0 ? (useAsc - 1.0 / scale) : useAsc);
+                    : ((!usedCustom && fontSize >= 17.0 && fontSize <= 33.0) ? (useAsc - 1.0 / scale) : useAsc);
                 double baselineFromTop = firstBaseline + (double)i * step;
                 double cgY = topY - baselineFromTop;
                 double cgX = 0.0;
@@ -720,6 +908,7 @@ int op_rasterize_coretext(
             CGContextRelease(ctx);
         }
 
+        if (customCtFont) CFRelease(customCtFont);
         CFRelease(frame);
         CGPathRelease(path);
         CFRelease(framesetter);
@@ -749,17 +938,39 @@ type CoreTextFn = (
   maxLines: number,
   isMonospace: number,
   isRounded: number,
+  customFontFamily: FfiPtr,
+  customFontFamilyLen: number,
   spanTriples: FfiPtr,
   spanCount: number,
+  outUsedCustomFont: FfiPtr,
   outRgba: FfiPtr,
   outBufBytes: number
 ) => number;
 
-let coreTextFn: CoreTextFn | null = null;
-let coreTextInitAttempted = false;
+type CoreTextRegisterFontFn = (
+  familyName: FfiPtr,
+  familyLen: number,
+  fontBytes: FfiPtr,
+  fontLen: number
+) => number;
 
-function ensureCoreTextFn(): CoreTextFn | null {
-  if (coreTextInitAttempted) return coreTextFn;
+type CoreTextHasFontFn = (familyName: FfiPtr, familyLen: number) => number;
+type CoreTextClearFontsFn = () => void;
+
+interface CoreTextLibrarySymbols {
+  rasterize: CoreTextFn;
+  registerFont: CoreTextRegisterFontFn;
+  hasFont: CoreTextHasFontFn;
+  clearFonts: CoreTextClearFontsFn;
+}
+
+let coreTextSyms: CoreTextLibrarySymbols | null = null;
+let coreTextInitAttempted = false;
+const registeredCoreTextFontSignatures = new Map<string, string>();
+let coreTextRegistryListenerInstalled = false;
+
+function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
+  if (coreTextInitAttempted) return coreTextSyms;
   coreTextInitAttempted = true;
   if (
     !ensureBunModules() ||
@@ -820,6 +1031,18 @@ function ensureCoreTextFn(): CoreTextFn | null {
     }
     const { dlopen, FFIType } = bunFfiModule;
     const lib = dlopen(dylibPath, {
+      op_register_coretext_font: {
+        args: [FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.i32],
+        returns: FFIType.i32,
+      },
+      op_has_coretext_font: {
+        args: [FFIType.ptr, FFIType.i32],
+        returns: FFIType.i32,
+      },
+      op_clear_coretext_fonts: {
+        args: [],
+        returns: FFIType.void,
+      },
       op_rasterize_coretext: {
         args: [
           FFIType.ptr,
@@ -844,23 +1067,101 @@ function ensureCoreTextFn(): CoreTextFn | null {
           FFIType.i32,
           FFIType.ptr,
           FFIType.i32,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.i32,
         ],
         returns: FFIType.i32,
       },
     });
-    coreTextFn = lib.symbols.op_rasterize_coretext as unknown as CoreTextFn;
-    return coreTextFn;
+    coreTextSyms = {
+      rasterize: lib.symbols.op_rasterize_coretext as unknown as CoreTextFn,
+      registerFont: lib.symbols.op_register_coretext_font as unknown as CoreTextRegisterFontFn,
+      hasFont: lib.symbols.op_has_coretext_font as unknown as CoreTextHasFontFn,
+      clearFonts: lib.symbols.op_clear_coretext_fonts as unknown as CoreTextClearFontsFn,
+    };
+    if (!coreTextRegistryListenerInstalled) {
+      coreTextRegistryListenerInstalled = true;
+      onCustomFontRegistryChange((event) => {
+        if (event.type === 'clear') {
+          clearCoreTextCustomFonts();
+        }
+      });
+    }
+    return coreTextSyms;
   } catch {
     return null;
+  }
+}
+
+function fontPayloadSignature(bytes: Uint8Array): string {
+  const len = bytes.byteLength;
+  let h = 2166136261 >>> 0;
+  const step = Math.max(1, Math.floor(len / 64));
+  for (let i = 0; i < len; i += step) {
+    h ^= bytes[i]!;
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return `${len}:${h.toString(16)}`;
+}
+
+/**
+ * Registers in-memory custom TTF/OTF font bytes with macOS CoreText via
+ * `CGFontCreateWithDataProvider` + `CTFontCreateWithGraphicsFont`.
+ * Returns `false` gracefully (without throwing/crashing) on non-macOS or malformed payloads.
+ */
+export function registerCustomFontWithCoreText(
+  family: string,
+  data: ArrayBuffer | Uint8Array
+): boolean {
+  const syms = ensureCoreTextSyms();
+  if (!syms || !bunFfiModule || !family) return false;
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (!isValidFontPayload(bytes)) return false;
+  const normKey = family.trim().toLowerCase();
+  if (!normKey) return false;
+  const sig = fontPayloadSignature(bytes);
+  if (registeredCoreTextFontSignatures.get(normKey) === sig) {
+    return true;
+  }
+  const familyUtf8 = textEncoder.encode(normKey);
+  const rc = syms.registerFont(
+    bunFfiModule.ptr(familyUtf8),
+    familyUtf8.byteLength,
+    bunFfiModule.ptr(bytes),
+    bytes.byteLength
+  );
+  if (rc === 0) {
+    registeredCoreTextFontSignatures.set(normKey, sig);
+    return true;
+  }
+  return false;
+}
+
+/** Returns true if `family` is currently registered in macOS CoreText. */
+export function hasCoreTextCustomFont(family: string): boolean {
+  const syms = ensureCoreTextSyms();
+  if (!syms || !bunFfiModule || !family) return false;
+  const normKey = family.trim().toLowerCase();
+  if (!normKey) return false;
+  const familyUtf8 = textEncoder.encode(normKey);
+  return syms.hasFont(bunFfiModule.ptr(familyUtf8), familyUtf8.byteLength) === 1;
+}
+
+/** Clears all custom TTF/OTF fonts registered with macOS CoreText. */
+export function clearCoreTextCustomFonts(): void {
+  registeredCoreTextFontSignatures.clear();
+  if (coreTextSyms) {
+    coreTextSyms.clearFonts();
   }
 }
 
 export function rasterizeTextWithCoreText(
   params: CoreTextRasterizeParams
 ): CoreTextRasterizedBitmap | null {
-  const fn = ensureCoreTextFn();
+  const syms = ensureCoreTextSyms();
   if (
-    !fn ||
+    !syms ||
     !bunFfiModule ||
     !params.text ||
     params.widthPt <= 0 ||
@@ -889,7 +1190,16 @@ export function rasterizeTextWithCoreText(
     spanTriples[i * 3 + 1] = Math.max(0, Math.floor(sp.length));
     spanTriples[i * 3 + 2] = Math.round(sp.fontWeight);
   }
-  const rc = fn(
+  const customFamilyBytes =
+    params.customFontFamily && params.customFontFamily.trim().length > 0
+      ? textEncoder.encode(params.customFontFamily.trim())
+      : new Uint8Array(1);
+  const customFamilyLen =
+    params.customFontFamily && params.customFontFamily.trim().length > 0
+      ? customFamilyBytes.byteLength
+      : 0;
+  const outUsedCustom = new Int32Array(1);
+  const rc = syms.rasterize(
     bunFfiModule.ptr(utf8),
     utf8.byteLength,
     params.widthPt,
@@ -910,11 +1220,14 @@ export function rasterizeTextWithCoreText(
     typeof params.maxLines === 'number' && params.maxLines > 0 ? Math.floor(params.maxLines) : 0,
     params.isMonospace ? 1 : 0,
     params.isRounded ? 1 : 0,
+    bunFfiModule.ptr(customFamilyBytes),
+    customFamilyLen,
     bunFfiModule.ptr(spanTriples),
     validSpans.length,
+    bunFfiModule.ptr(outUsedCustom),
     bunFfiModule.ptr(rgba),
     rgba.byteLength
   );
   if (rc !== 0) return null;
-  return { widthPx, heightPx, rgba };
+  return { widthPx, heightPx, rgba, usedCustomFont: outUsedCustom[0] === 1 };
 }

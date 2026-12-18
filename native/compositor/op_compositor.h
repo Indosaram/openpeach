@@ -182,6 +182,25 @@ OP_COMP_API int32_t op_comp_register_image_rgba(
     size_t rgba_len);
 
 /**
+ * Registers an in-memory custom TTF/OTF font under `family_name`.
+ * - On macOS: registers via `CGFontCreateWithDataProvider` + `CTFontCreateWithGraphicsFont`
+ *   and wraps it as a CoreText `SkTypeface` via `SkMakeTypefaceFromCTFont`.
+ * - On Linux: decodes via FreeType `SkFontMgr` and shapes with calibrated FreeType
+ *   hinting (`kSlight`/`kNormal`), `kSubpixelAntiAlias`, and linear metrics.
+ * Returns `OP_COMP_ERR_INVALID_ARG` cleanly for malformed or truncated payloads.
+ */
+OP_COMP_API int32_t op_comp_register_font(
+    op_comp_handle_t handle,
+    const char* family_name,
+    const uint8_t* data_ptr,
+    size_t data_len);
+
+/**
+ * Clears all custom fonts registered on `handle` and resets cached paragraphs.
+ */
+OP_COMP_API int32_t op_comp_clear_fonts(op_comp_handle_t handle);
+
+/**
  * Configures Liquid Glass / backdropFilter blur on `layer_id` (sigma <= 0 disables).
  */
 OP_COMP_API int32_t op_comp_set_layer_backdrop_blur(

@@ -35,9 +35,17 @@ namespace openpeach {
 sk_sp<SkFontMgr> createLinuxFontManager() {
   FcConfig* fc = FcInitLoadConfigAndFonts();
   if (fc) {
-    // Honor pinned bundled font path via OPENPEACH_FONT_DIR if provided.
+    // Honor pinned custom font directory via OPENPEACH_FONT_DIR if provided.
     if (const char* fontDir = std::getenv("OPENPEACH_FONT_DIR"); fontDir && *fontDir) {
       FcConfigAppFontAddDir(fc, reinterpret_cast<const FcChar8*>(fontDir));
+    }
+    // Also register bundled OFL font directory when available so Linux headless
+    // runs have deterministic fallback typography even without system fonts.
+    if (const char* bundledDir = std::getenv("OPENPEACH_BUNDLED_FONT_DIR");
+        bundledDir && *bundledDir) {
+      FcConfigAppFontAddDir(fc, reinterpret_cast<const FcChar8*>(bundledDir));
+    } else {
+      FcConfigAppFontAddDir(fc, reinterpret_cast<const FcChar8*>("packages/core/assets/fonts"));
     }
     auto mgr = SkFontMgr_New_FontConfig(fc, SkFontScanner_Make_FreeType());
     if (mgr) {
