@@ -41,6 +41,14 @@ import {
   type LayoutNode,
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
+import {
+  resolveNavigationHeaderMetrics,
+  type NavigationHeaderPresentation,
+} from '../../core/src/ios-chrome.ts';
+import type {
+  DevicePresetId,
+  ReferenceDeviceId,
+} from '../../core/src/device-presets.ts';
 import { OPENPEACH_PIPELINE_ENV } from '../../core/src/swiftui-project-scanner.ts';
 
 // ============================================================================
@@ -477,6 +485,8 @@ export interface FabricCompositorSink {
 export interface FabricBridgeOptions {
   /** Target global object onto which Fabric globals are installed (defaults to a fresh object). */
   globalObject?: Record<string, unknown>;
+  /** Optional device preset or reference device ID for iOS 27.2 chrome/navigation bar geometry. */
+  deviceId?: DevicePresetId | ReferenceDeviceId;
   /** Viewport dimensions for auto-created root surfaces (defaults to 393 x 852). */
   viewport?: { width: number; height: number; scale?: number };
   /** Safe area insets exposed to RNCSafeAreaView and RNCSafeAreaContext. */
@@ -971,11 +981,57 @@ interface ShadowLayoutEntry {
   childEntries: ShadowLayoutEntry[];
 }
 
+function parseScreenPresentation(props: Record<string, unknown>): NavigationHeaderPresentation {
+  const raw = props.stackPresentation ?? props.presentation;
+  if (
+    raw === 'card' ||
+    raw === 'modal' ||
+    raw === 'fullScreenModal' ||
+    raw === 'transparentModal' ||
+    raw === 'containedModal' ||
+    raw === 'containedTransparentModal' ||
+    raw === 'formSheet' ||
+    raw === 'pageSheet'
+  ) {
+    return raw;
+  }
+  return 'card';
+}
+
+function computeHeaderConfigMetrics(
+  node: FabricNodeHandle,
+  viewport: { width: number; height: number },
+  remainingSafeAreaTop: number,
+  deviceId?: DevicePresetId | ReferenceDeviceId,
+  presentation: NavigationHeaderPresentation = 'card',
+) {
+  const headerShown = node.props.hidden !== true && node.props.headerShown !== false;
+  const headerTransparent =
+    node.props.translucent === true || node.props.headerTransparent === true;
+  const largeTitle = node.props.largeTitle === true;
+  const resolvedPresentation =
+    node.props.presentation !== undefined || node.props.stackPresentation !== undefined
+      ? parseScreenPresentation(node.props)
+      : presentation;
+  return resolveNavigationHeaderMetrics({
+    deviceId,
+    viewport,
+    headerKind: 'native-uikit',
+    headerShown,
+    headerTransparent,
+    largeTitle,
+    presentation: resolvedPresentation,
+    safeAreaTopOverride: remainingSafeAreaTop,
+  });
+}
+
 function buildShadowSceneInput(
   node: FabricNodeHandle,
   viewport: { width: number; height: number },
   remainingSafeArea: SafeAreaEdges,
   isTopLevelRoot: boolean,
+  deviceId?: DevicePresetId | ReferenceDeviceId,
+  screenPresentation: NavigationHeaderPresentation = 'card',
 ): { input: SceneNodeInput; entry: ShadowLayoutEntry } {
   const rawStyle = flattenStyle(node.props.style);
   const style: Record<string, unknown> = { ...rawStyle };
@@ -1027,8 +1083,26 @@ function buildShadowSceneInput(
     }
     if (style.overflow === undefined) style.overflow = 'hidden';
   } else if (node.componentView === 'RNSScreenStackHeaderConfig') {
+    const headerMetrics = computeHeaderConfigMetrics(
+      node,
+      viewport,
+      remainingSafeArea.top,
+      deviceId,
+      screenPresentation,
+    );
     if (style.width === undefined) style.width = viewport.width;
-    if (style.height === undefined) style.height = 44;
+    if (!headerMetrics.headerShown) {
+      if (style.height === undefined) style.height = 0;
+      style.display = 'none';
+    } else {
+      if (style.height === undefined) style.height = headerMetrics.totalHeightPt;
+      if (headerMetrics.headerTransparent) {
+        if (style.position === undefined) style.position = 'absolute';
+        if (style.top === undefined) style.top = 0;
+        if (style.left === undefined) style.left = 0;
+        if (style.backgroundColor === undefined) style.backgroundColor = 'transparent';
+      }
+    }
   } else if (
     node.componentView === 'SafeAreaProvider' ||
     node.componentView === 'RNGestureHandlerRootView' ||
@@ -1096,19 +1170,64 @@ function buildShadowSceneInput(
   const childInputs: SceneNodeInput[] = [];
   const childEntries: ShadowLayoutEntry[] = [];
 
+  // RNSScreen: coordinate presentation (card vs. formSheet/pageSheet) and RNSScreenStackHeaderConfig
+  // safe-area inset consumption so child SafeAreaView nodes never double-count status bar height.
+  let childPresentation: NavigationHeaderPresentation = screenPresentation;
+  let contentSafeArea: SafeAreaEdges = nextSafeArea;
+  let headerSafeArea: SafeAreaEdges = nextSafeArea;
+  if (node.componentView === 'RNSScreen') {
+    childPresentation = parseScreenPresentation(node.props);
+    const isSheetModal = childPresentation === 'formSheet' || childPresentation === 'pageSheet';
+    headerSafeArea = isSheetModal ? { ...nextSafeArea, top: 0 } : nextSafeArea;
+    contentSafeArea = headerSafeArea;
+
+    const headerChild = node.children.find(
+      (c) => c.componentView === 'RNSScreenStackHeaderConfig',
+    );
+    if (headerChild) {
+      const hm = computeHeaderConfigMetrics(
+        headerChild,
+        viewport,
+        headerSafeArea.top,
+        deviceId,
+        childPresentation,
+      );
+      contentSafeArea = { ...headerSafeArea, top: hm.contentSafeAreaTopPt };
+    }
+  }
+
   if (node.componentView === 'RCTParagraphComponentView' || node.componentView === 'Text') {
     for (const child of node.children) {
       if (isFoldableRawTextChild(child)) {
         foldedTextChildren.push(child);
       } else {
-        const built = buildShadowSceneInput(child, viewport, nextSafeArea, false);
+        const built = buildShadowSceneInput(
+          child,
+          viewport,
+          contentSafeArea,
+          false,
+          deviceId,
+          childPresentation,
+        );
         childInputs.push(built.input);
         childEntries.push(built.entry);
       }
     }
   } else {
     for (const child of node.children) {
-      const built = buildShadowSceneInput(child, viewport, nextSafeArea, false);
+      const childSafeArea =
+        node.componentView === 'RNSScreen' &&
+        child.componentView === 'RNSScreenStackHeaderConfig'
+          ? headerSafeArea
+          : contentSafeArea;
+      const built = buildShadowSceneInput(
+        child,
+        viewport,
+        childSafeArea,
+        false,
+        deviceId,
+        childPresentation,
+      );
       childInputs.push(built.input);
       childEntries.push(built.entry);
     }
@@ -1356,7 +1475,12 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     const isRoot = node.componentView === 'RCTRootComponentView';
     const isHeaderConfig = node.componentView === 'RNSScreenStackHeaderConfig';
     const defaultW = isRoot ? viewport.width : isHeaderConfig ? viewport.width : 0;
-    const defaultH = isRoot ? viewport.height : isHeaderConfig ? 44 : 0;
+    const defaultH = isRoot
+      ? viewport.height
+      : isHeaderConfig
+        ? computeHeaderConfigMetrics(node, viewport, safeAreaInsets.top, options.deviceId)
+            .totalHeightPt
+        : 0;
 
     // Prefer Yoga ShadowTree computed layout metrics; fall back to explicit style coords if unavailable
     const pageX = layoutNode ? roundCoord(layoutNode.modelRect.x) : numOr(merged.left ?? merged.x, 0) + parentOriginX;
@@ -1440,11 +1564,19 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     }
 
     const isHiddenModal = node.componentView === 'ModalHostView' && merged.visible === false;
+    const isHiddenHeader =
+      isHeaderConfig && (merged.hidden === true || merged.headerShown === false);
     const isHiddenSpinner =
       node.componentView === 'ActivityIndicator' &&
       merged.animating === false &&
       merged.hidesWhenStopped !== false;
-    if (merged.hidden === true || merged.display === 'none' || isHiddenModal || isHiddenSpinner) {
+    if (
+      merged.hidden === true ||
+      merged.display === 'none' ||
+      isHiddenModal ||
+      isHiddenHeader ||
+      isHiddenSpinner
+    ) {
       fields.push({ field: OP_FIELD.HIDDEN.id, value: { type: OP_VT.U32, value: 1 } });
     } else if (
       merged.hidden === false ||
@@ -1767,7 +1899,13 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           : null;
 
       if (singleExplicitRoot) {
-        const built = buildShadowSceneInput(singleExplicitRoot, viewport, initialSafeArea, true);
+        const built = buildShadowSceneInput(
+          singleExplicitRoot,
+          viewport,
+          initialSafeArea,
+          true,
+          options.deviceId,
+        );
         const laidOut = computeLayout(built.input, layoutViewport, { borderBox: true });
         emitShadowEntryOps(
           built.entry,
@@ -1823,7 +1961,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
 
         // Build Yoga ShadowTree rooted at the implicit root container
         const builtChildren = children.map((child) =>
-          buildShadowSceneInput(child, viewport, initialSafeArea, false),
+          buildShadowSceneInput(child, viewport, initialSafeArea, false, options.deviceId),
         );
         const rootInput: SceneNodeInput = {
           type: 'View',
