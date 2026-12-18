@@ -394,6 +394,42 @@ describe('archive: packFilteredProjectArchive & extractSafeTarGz', () => {
     expect(existsSync(path.join(destDir, 'bomb.bin'))).toBe(false);
   });
 
+  test('rejects 10 MB zero-byte gzip bomb during streaming decompression with UNCOMPRESSED_LIMIT', async () => {
+    const destDir = makeTempDir('op-archive-sec-zerobomb-');
+    // 10 MB of zero bytes compresses to ~10 KB; previously bypassed header loop via early isZeroBlock break
+    const zeroBombGz = Bun.gzipSync(new Uint8Array(10 * 1024 * 1024));
+
+    let caught: unknown;
+    try {
+      await extractSafeTarGz(zeroBombGz, destDir, { maxUncompressedBytes: 64 * 1024 });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ArchiveSecurityError);
+    expect((caught as ArchiveSecurityError).code).toBe('UNCOMPRESSED_LIMIT');
+  });
+
+  test('rejects USTAR prefix traversal (prefix="a/../../" + name="evil.txt") before writing any file', async () => {
+    const destDir = makeTempDir('op-archive-sec-prefix-trav-');
+    const malicious = craftRawTarGz([
+      { name: 'safe.txt', data: new TextEncoder().encode('should-not-be-written') },
+      { prefix: 'a/../../', name: 'evil.txt', data: new TextEncoder().encode('pwned') },
+    ]);
+
+    let caught: unknown;
+    try {
+      await extractSafeTarGz(malicious, destDir);
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ArchiveSecurityError);
+    expect((caught as ArchiveSecurityError).code).toBe('PATH_TRAVERSAL');
+    expect(existsSync(path.join(destDir, 'safe.txt'))).toBe(false);
+    expect(existsSync(path.join(destDir, '..', 'evil.txt'))).toBe(false);
+  });
+
   test('rejects truncated, corrupt-checksum, and non-gzip buffers with MALFORMED_TAR', async () => {
     const destDir = makeTempDir('op-archive-sec-malformed-');
 

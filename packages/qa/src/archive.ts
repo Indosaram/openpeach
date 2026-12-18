@@ -2,7 +2,7 @@
  * OpenPeach QA — Pure-TypeScript USTAR Archive Packer & Security-Hardened Extractor
  *
  * Zero-external-binary, cross-platform POSIX USTAR `.tar.gz` packer and validator
- * backed by `Bun.gzipSync` / `Bun.gunzipSync`.
+ * backed by `Bun.gzipSync` and `node:zlib` `gunzipSync` with `maxOutputLength`.
  *
  * Security invariants:
  * - Validates EVERY USTAR header and cumulative uncompressed byte count BEFORE
@@ -26,6 +26,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { ARCHIVE_EXCLUDE_PATTERNS } from './native-verify-types';
 
 export const TAR_BLOCK_SIZE = 512;
@@ -532,17 +533,34 @@ export async function extractSafeTarGz(
     throw new ArchiveSecurityError('MALFORMED_TAR', 'Empty gzip input');
   }
 
+  // Cap total decompressed tar stream size tightly during streaming gunzip so
+  // gzip bombs (including all-zero streams) cannot allocate unbounded memory
+  // or bypass `maxUncompressedBytes` via early zero-block EOF termination.
+  const tarOverheadAllowance = Math.min(Math.floor(maxUncompressedBytes) + 65_536, 64 * 1024 * 1024);
+  const maxTarBytes = Math.floor(maxUncompressedBytes) + tarOverheadAllowance;
+
   let tarBytes: Uint8Array;
   try {
-    const gunzipInput: Uint8Array<ArrayBuffer> =
-      tarGzBytes.buffer instanceof ArrayBuffer
-        ? (tarGzBytes as Uint8Array<ArrayBuffer>)
-        : new Uint8Array(tarGzBytes);
-    tarBytes = Bun.gunzipSync(gunzipInput);
+    const decompressed = gunzipSync(tarGzBytes, { maxOutputLength: maxTarBytes });
+    tarBytes = new Uint8Array(decompressed.buffer, decompressed.byteOffset, decompressed.byteLength);
   } catch (err) {
+    const errCode = (err as { code?: unknown } | null)?.code;
+    if (errCode === 'ERR_BUFFER_TOO_LARGE') {
+      throw new ArchiveSecurityError(
+        'UNCOMPRESSED_LIMIT',
+        `Decompressed gzip archive exceeds maximum allowed tar stream size (${maxTarBytes} bytes for limit ${maxUncompressedBytes} bytes)`,
+      );
+    }
     throw new ArchiveSecurityError(
       'MALFORMED_TAR',
       `Failed to decompress gzip archive: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (tarBytes.byteLength > maxTarBytes) {
+    throw new ArchiveSecurityError(
+      'UNCOMPRESSED_LIMIT',
+      `Decompressed tar stream (${tarBytes.byteLength} bytes) exceeds limit (${maxTarBytes} bytes)`,
     );
   }
 
