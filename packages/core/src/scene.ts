@@ -1483,10 +1483,10 @@ function computeNodeSelfHash(node: SceneNodeInput): number {
   const g = node.glassEffect;
   if (g !== undefined) {
     h = Math.imul(h ^ 0xbb, 16777619);
-    h = hashStr(h, g.material);
-    h = hashNum(h, g.blurRadius);
-    h = hashStr(h, g.tintColor);
-    h = hashNum(h, g.refraction);
+    if (g.material !== undefined) h = hashStr(h, g.material);
+    if (g.blurRadius !== undefined) h = hashNum(h, g.blurRadius);
+    if (g.tintColor !== undefined) h = hashStr(h, g.tintColor);
+    if (g.refraction !== undefined) h = hashNum(h, g.refraction);
   }
   const p = node.props;
   if (p !== undefined) {
