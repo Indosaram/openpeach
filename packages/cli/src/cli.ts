@@ -74,6 +74,13 @@ import { HmrWatcher } from './hmr-watcher.ts';
 import { normalizeBridgeRootScene } from './bridge-scene.ts';
 import { runBuildCommand } from './commands/build.ts';
 import { runShareCommand } from './commands/share.ts';
+import {
+  createProjectAdapter,
+  detectAndroidProject,
+  detectTauriProject,
+  resolveDefaultDeviceForProject,
+  type LiveProjectAdapter,
+} from './project-adapter.ts';
 
 const REPO_ROOT = resolvePackageRoot();
 const WEB_PUBLIC_DIR = resolveWebPublicDir();
@@ -131,7 +138,7 @@ const RUNTIME_ENGINE = detectRuntimeEngine();
 const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIME_ENGINE.mode})
 
 Usage:
-  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9] Auto-detect RN/Expo or SwiftUI project and launch live simulator with HMR
+  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] Auto-detect Tauri, RN/Expo, SwiftUI, or Android/Compose project and launch live simulator with HMR
   openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] Build self-contained static browser export (zero /ws server)
   openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] Serve static preview under /previews/<id>/ with CDN cache headers
   openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--dry-run] Upload static preview via pure-Bun AWS SigV4
@@ -159,10 +166,17 @@ type RunProjectContext =
       swiftScan: ScannedSwiftUIProject;
       swiftBuild: SwiftWasmBuildResult;
       hmr: boolean;
+    }
+  | {
+      kind: 'android' | 'tauri';
+      projectDir: string;
+      appName: string;
+      adapter: LiveProjectAdapter;
+      hmr: boolean;
     };
 
 const RUN_USAGE =
-  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9]';
+  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop]';
 
 const VALID_TARGETS: readonly TargetPlatform[] = [
   'demo',
@@ -568,8 +582,8 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   await installSkiaTextMeasurer();
   runReplay(filePath);
 } else if (cmd === 'run') {
-  const { dirArg, port, hmr, devicePreset } = parseRunArgs(args);
-  await runProject(dirArg, { port, hmr, devicePreset });
+  const { dirArg, port, hmr, devicePreset, deviceExplicit } = parseRunArgs(args);
+  await runProject(dirArg, { port, hmr, devicePreset, deviceExplicit });
 } else if (cmd === 'build') {
   await runBuildCommand(args);
 } else if (cmd === 'share') {
@@ -600,6 +614,7 @@ function parseRunArgs(cliArgs: string[]): {
   port: number;
   hmr: boolean;
   devicePreset: DevicePreset;
+  deviceExplicit: boolean;
 } {
   let dirArg: string | undefined;
   const valueFlags = new Set(['--port', '--device']);
@@ -634,8 +649,9 @@ function parseRunArgs(cliArgs: string[]): {
   }
 
   const hmr = !cliArgs.includes('--no-hmr');
+  const deviceExplicit = cliArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
   const devicePreset = parseDeviceArg(cliArgs);
-  return { dirArg, port: parsedPort, hmr, devicePreset };
+  return { dirArg, port: parsedPort, hmr, devicePreset, deviceExplicit };
 }
 
 function getMimeTypeForAsset(filePath: string): string {
@@ -692,7 +708,7 @@ function serveWasmResponse(req: Request, absPath: string): Response {
 
 async function runProject(
   dirArg: string,
-  options: { port: number; hmr: boolean; devicePreset: DevicePreset }
+  options: { port: number; hmr: boolean; devicePreset: DevicePreset; deviceExplicit: boolean }
 ) {
   const resolvedDir = path.resolve(dirArg);
   if (!fs.existsSync(resolvedDir)) {
@@ -713,6 +729,26 @@ async function runProject(
     process.exit(1);
   }
 
+  // 1. Tauri (checked before RN/Expo since Tauri frontends typically have package.json)
+  const tauriDetected = detectTauriProject(resolvedDir);
+  if (tauriDetected) {
+    const effectiveDevice = resolveDefaultDeviceForProject(
+      'tauri',
+      options.devicePreset,
+      options.deviceExplicit
+    );
+    const adapter = createProjectAdapter('tauri', resolvedDir);
+    await runServe(options.port, 'demo', effectiveDevice, undefined, {
+      kind: 'tauri',
+      projectDir: resolvedDir,
+      appName: tauriDetected.appName,
+      adapter,
+      hmr: options.hmr,
+    });
+    return;
+  }
+
+  // 2. React Native / Expo
   const platform = options.devicePreset.os === 'android' ? 'android' : 'ios';
   let rnErr: unknown = null;
   try {
@@ -737,6 +773,7 @@ async function runProject(
     rnErr = err;
   }
 
+  // 3. SwiftUI
   let swiftScan: ScannedSwiftUIProject | null = null;
   let swiftErr: unknown = null;
   try {
@@ -779,12 +816,33 @@ async function runProject(
     return;
   }
 
+  // 4. Android / Kotlin Compose
+  const androidDetected = detectAndroidProject(resolvedDir);
+  if (androidDetected) {
+    const effectiveDevice = resolveDefaultDeviceForProject(
+      'android',
+      options.devicePreset,
+      options.deviceExplicit
+    );
+    const adapter = createProjectAdapter('android', resolvedDir);
+    await runServe(options.port, 'demo', effectiveDevice, undefined, {
+      kind: 'android',
+      projectDir: resolvedDir,
+      appName: androidDetected.appName,
+      adapter,
+      hmr: options.hmr,
+    });
+    return;
+  }
+
   const rnDetail = rnErr instanceof Error ? rnErr.message : String(rnErr ?? 'not detected');
   const swiftDetail = swiftErr instanceof Error ? swiftErr.message : String(swiftErr ?? 'not detected');
   console.error(
-    `Error: "${resolvedDir}" is neither a recognized React Native / Expo project nor a SwiftUI project.\n` +
+    `Error: "${resolvedDir}" is neither a recognized React Native / Expo project nor a SwiftUI project, nor a Tauri or Android / Kotlin Compose project.\n` +
+      `  - Tauri check: no src-tauri/tauri.conf.json (or root tauri.conf.json + src-tauri/Cargo.toml) found\n` +
       `  - React Native / Expo check: ${rnDetail}\n` +
       `  - SwiftUI check: ${swiftDetail}\n` +
+      `  - Android / Kotlin Compose check: no Gradle build files, AndroidManifest.xml, or @Composable Kotlin sources found\n` +
       `${RUN_USAGE}`
   );
   process.exit(1);
@@ -991,6 +1049,11 @@ async function runServe(
   let loop = session.loop;
   let recorder = session.recorder;
   let hmrWatcher: HmrWatcher | null = null;
+  const activeAdapter: LiveProjectAdapter | null =
+    runContext && (runContext.kind === 'android' || runContext.kind === 'tauri')
+      ? runContext.adapter
+      : null;
+  let adapterUnsubscribe: (() => void) | null = null;
 
   const swiftImageMap = new Map<string, string>();
   const swiftJsonMap = new Map<string, string>();
@@ -1111,6 +1174,12 @@ async function runServe(
         server.publish(SCENE_TOPIC, JSON.stringify(msg));
       });
     }
+    if (activeAdapter?.onDeviceChange) {
+      const adapterPacket = await activeAdapter.onDeviceChange(activeDevice);
+      if (adapterPacket) {
+        server.publish(SCENE_TOPIC, JSON.stringify(adapterPacket));
+      }
+    }
   }
 
   async function resetSession(targetOverride?: TargetPlatform) {
@@ -1191,6 +1260,17 @@ async function runServe(
             imageAssets: runContext.swiftScan.assetImagesets.map((a) => a.name),
           });
         }
+        if (activeAdapter && (runContext?.kind === 'android' || runContext?.kind === 'tauri')) {
+          return Response.json({
+            mode: 'run',
+            projectType: runContext.kind,
+            projectDir: runContext.projectDir,
+            appName: runContext.appName,
+            device: activeDevice.id,
+            hmr: runContext.hmr,
+            ...activeAdapter.getRunConfig(),
+          });
+        }
         return Response.json({
           mode: 'serve',
           target: activeTarget,
@@ -1218,6 +1298,30 @@ async function runServe(
               recordingCommits: recorder.getStats().commitCount,
             },
           });
+        }
+        if (!rawTarget && activeAdapter?.getInitialKeyframePacket) {
+          const pkt = activeAdapter.getInitialKeyframePacket();
+          if (pkt) {
+            const roleSnap = roles.getSnapshot();
+            return Response.json({
+              target: runContext?.kind === 'android' ? 'android-project' : 'tauri-project',
+              appName:
+                runContext && (runContext.kind === 'android' || runContext.kind === 'tauri')
+                  ? runContext.appName
+                  : app.appName,
+              profile: activeDevice,
+              frameNumber: pkt.frameNumber,
+              displayTimestampMs: pkt.displayTimestampMs,
+              sceneHash: pkt.sceneHash,
+              scene: pkt.fullScene,
+              accessibilityTree: pkt.accessibilityTree,
+              streaming: {
+                controllerId: roleSnap.controllerId,
+                spectatorCount: roleSnap.spectators.length,
+                recordingCommits: recorder.getStats().commitCount,
+              },
+            });
+          }
         }
         if (!rawTarget || rawTarget === activeTarget) {
           return Response.json(buildScenePayload());
@@ -1282,7 +1386,9 @@ async function runServe(
         }
         try {
           await switchDevice(body.device ?? '');
-          const packet = hmrWatcher ? hmrWatcher.getInitialKeyframePacket() : makePacket(true);
+          const packet = hmrWatcher
+            ? hmrWatcher.getInitialKeyframePacket()
+            : activeAdapter?.getInitialKeyframePacket?.() ?? makePacket(true);
           srv.publish(SCENE_TOPIC, JSON.stringify(packet));
           return Response.json({
             device: activeDevice,
@@ -1298,6 +1404,32 @@ async function runServe(
 
       if (pathname === '/api/input' && req.method === 'POST') {
         const body = (await req.json()) as InputEvent;
+        if (activeAdapter?.handleInput) {
+          const packet = await activeAdapter.handleInput(body);
+          if (packet) {
+            srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+            const roleSnap = roles.getSnapshot();
+            return Response.json({
+              target: runContext?.kind === 'android' ? 'android-project' : 'tauri-project',
+              appName:
+                runContext && (runContext.kind === 'android' || runContext.kind === 'tauri')
+                  ? runContext.appName
+                  : app.appName,
+              profile: activeDevice,
+              frameNumber: packet.frameNumber,
+              displayTimestampMs: packet.displayTimestampMs,
+              sceneHash: packet.sceneHash,
+              scene: packet.fullScene,
+              accessibilityTree: packet.accessibilityTree,
+              streaming: {
+                controllerId: roleSnap.controllerId,
+                spectatorCount: roleSnap.spectators.length,
+                recordingCommits: recorder.getStats().commitCount,
+              },
+            });
+          }
+          return Response.json({ ok: true });
+        }
         loop.enqueueInput(body);
         loop.step();
         const packet = makePacket(false);
@@ -1661,6 +1793,13 @@ async function runServe(
         });
       }
 
+      if (activeAdapter) {
+        const adapterResponse = await activeAdapter.handleHttp(req, pathname, searchParams);
+        if (adapterResponse) {
+          return adapterResponse;
+        }
+      }
+
       return new Response('Not Found', { status: 404 });
     },
     websocket: {
@@ -1676,13 +1815,19 @@ async function runServe(
             ? 'rn-project'
             : runContext?.kind === 'swiftui'
               ? 'landmarks-wasm'
-              : activeTarget;
+              : runContext?.kind === 'android'
+                ? 'android-project'
+                : runContext?.kind === 'tauri'
+                  ? 'tauri-project'
+                  : activeTarget;
         const announcedAppName =
           runContext?.kind === 'rn'
             ? runContext.rnProject.name
             : runContext?.kind === 'swiftui'
               ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
-              : app.appName;
+              : runContext?.kind === 'android' || runContext?.kind === 'tauri'
+                ? runContext.appName
+                : app.appName;
         ws.send(
           JSON.stringify({
             type: 'target_changed',
@@ -1692,9 +1837,11 @@ async function runServe(
         );
 
         // Send full keyframe to newly joined client
+        const adapterKeyframe = activeAdapter?.getInitialKeyframePacket?.() ?? null;
         const keyframe = hmrWatcher
           ? hmrWatcher.getInitialKeyframePacket()
-          : encodeSceneDiff(null, loop.scene, {
+          : adapterKeyframe ??
+            encodeSceneDiff(null, loop.scene, {
               pathScheme: 'positional',
               seq: streamSeq,
               frameNumber: loop.frameNumber,
@@ -1706,7 +1853,8 @@ async function runServe(
               springStates: loop.springs,
             });
         ws.send(JSON.stringify(keyframe));
-        const activeHmrError = hmrWatcher?.getStats().lastError;
+        const activeHmrError =
+          hmrWatcher?.getStats().lastError ?? activeAdapter?.getLastHmrError?.() ?? null;
         if (activeHmrError) {
           ws.send(JSON.stringify(activeHmrError));
         }
@@ -1742,6 +1890,13 @@ async function runServe(
             return;
           }
           const event: InputEvent = { ...msg.event, clientId };
+          if (activeAdapter?.handleInput) {
+            const packet = await activeAdapter.handleInput(event);
+            if (packet) {
+              server.publish(SCENE_TOPIC, JSON.stringify(packet));
+            }
+            return;
+          }
           loop.enqueueInput(event);
           loop.step();
           const packet = makePacket(false);
@@ -1790,7 +1945,11 @@ async function runServe(
         }
 
         if (msg.type === 'request_keyframe') {
-          ws.send(JSON.stringify(makePacket(true)));
+          const keyframe =
+            hmrWatcher?.getInitialKeyframePacket() ??
+            activeAdapter?.getInitialKeyframePacket?.() ??
+            makePacket(true);
+          ws.send(JSON.stringify(keyframe));
           return;
         }
 
@@ -1856,6 +2015,31 @@ async function runServe(
     });
   }
 
+  if (activeAdapter && (runContext?.kind === 'android' || runContext?.kind === 'tauri')) {
+    adapterUnsubscribe = activeAdapter.onMessage((msg) => {
+      server.publish(SCENE_TOPIC, JSON.stringify(msg));
+    });
+    try {
+      await activeAdapter.start({
+        projectDir: runContext.projectDir,
+        device: activeDevice,
+        hmr: runContext.hmr,
+        openpeachPort: server.port ?? port,
+      });
+    } catch (err) {
+      if (adapterUnsubscribe) {
+        adapterUnsubscribe();
+        adapterUnsubscribe = null;
+      }
+      await activeAdapter.stop().catch(() => {});
+      server.stop(true);
+      console.error(
+        `Error: Failed to start ${runContext.kind} project adapter for "${runContext.projectDir}": ${err instanceof Error ? err.message : String(err)}`
+      );
+      process.exit(1);
+    }
+  }
+
   if (runContext?.kind === 'swiftui' && runContext.hmr) {
     const swiftRebuilds = createRebuildScheduler({
       build: () => buildSwiftWasmProjectAsync(runContext.projectDir, { workspaceRoot: REPO_ROOT }),
@@ -1918,6 +2102,13 @@ async function runServe(
     if (hmrWatcher) {
       await hmrWatcher.stop();
     }
+    if (adapterUnsubscribe) {
+      adapterUnsubscribe();
+      adapterUnsubscribe = null;
+    }
+    if (activeAdapter) {
+      await activeAdapter.stop();
+    }
     server.stop(true);
     process.exit(0);
   };
@@ -1928,7 +2119,9 @@ async function runServe(
     const appLabel =
       runContext.kind === 'rn'
         ? runContext.rnProject.name
-        : runContext.swiftBuild.appStructName || path.basename(runContext.projectDir);
+        : runContext.kind === 'swiftui'
+          ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
+          : runContext.appName;
     console.log(
       `OpenPeach Run listening on http://127.0.0.1:${server.port} (project=${runContext.kind}, app=${appLabel}, device=${activeDevice.id}, hmr=${runContext.hmr ? 'on' : 'off'}, dir=${runContext.projectDir})`
     );

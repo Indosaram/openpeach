@@ -198,7 +198,7 @@ export interface ControllerUpdateMessage {
   spectatorCount: number;
 }
 
-export type HmrErrorPhase = 'resolve' | 'bundle' | 'evaluate' | 'render';
+export type HmrErrorPhase = 'resolve' | 'bundle' | 'compile' | 'evaluate' | 'render' | 'ipc';
 
 export interface HmrUpdateMessage {
   type: 'hmr_update';
@@ -221,12 +221,32 @@ export interface HmrErrorMessage {
   timestampMs: number;
 }
 
+export interface TauriReloadMessage {
+  type: 'tauri_reload';
+  version: number;
+  scope: 'rust' | 'config' | 'frontend';
+  changedFile: string;
+  rebuildMs: number;
+  commands: string[];
+  timestampMs: number;
+}
+
+export interface TauriIpcEventMessage {
+  type: 'tauri_ipc_event';
+  event: string;
+  payload: unknown;
+  windowLabel?: string;
+  timestampMs: number;
+}
+
 export type ServerStreamMessage =
   | SceneDiffPacket
   | RoleAssignedMessage
   | ControllerUpdateMessage
   | HmrUpdateMessage
   | HmrErrorMessage
+  | TauriReloadMessage
+  | TauriIpcEventMessage
   | { type: 'input_rejected'; reason: string; controllerId: string | null }
   | { type: 'error'; message: string };
 

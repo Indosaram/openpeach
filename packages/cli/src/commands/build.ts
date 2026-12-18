@@ -45,6 +45,7 @@ import {
   scanSwiftUIProject,
   SwiftProjectNotFoundError,
 } from '../../../core/src/swiftui-project-scanner.ts';
+import { detectAndroidProject, detectTauriProject } from '../project-adapter.ts';
 import {
   createCommunityStubFallbackPlugin,
   createProjectResolverPlugin,
@@ -583,6 +584,7 @@ export function createBrowserRuntimeSplitPlugin(
                 export const sanitizePreviewId = (id) => String(id || 'default').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
                 export const createDefaultOpenPeachHostImports = () => ({});
                 export const createIndexedDBWasmByteCache = () => null;
+                export const instantiateSwiftWasmApp = async () => { throw new Error('SwiftWasm runtime excluded from RN static bundle'); };
                 export const instantiateSwiftWasmLandmarks = async () => { throw new Error('SwiftWasm runtime excluded from RN static bundle'); };
                 export const loadSwiftWasmWithCache = async () => { throw new Error('SwiftWasm runtime excluded from RN static bundle'); };
               `,
@@ -896,6 +898,14 @@ export async function buildStaticPreview(
   const webPublicDir = resolveWebPublicDir();
 
   // 1. Detect project type BEFORE creating any output directory
+  const tauriDetected = detectTauriProject(resolvedProjectDir);
+  if (tauriDetected) {
+    throw new StaticBuildError(
+      `\`openpeach build\` static export is not yet supported for Tauri projects ("${resolvedProjectDir}"). ` +
+        `Use \`openpeach run "${resolvedProjectDir}"\` for live HMR instead.`
+    );
+  }
+
   const platformOs = devicePreset.os === 'android' ? 'android' : 'ios';
   let rnProject: ResolvedReactNativeProject | null = null;
   let rnErr: unknown = null;
@@ -930,6 +940,13 @@ export async function buildStaticPreview(
   }
 
   if (!rnProject && !swiftAppName) {
+    const androidDetected = detectAndroidProject(resolvedProjectDir);
+    if (androidDetected) {
+      throw new StaticBuildError(
+        `\`openpeach build\` static export is not yet supported for Android / Kotlin Compose projects ("${resolvedProjectDir}"). ` +
+          `Use \`openpeach run "${resolvedProjectDir}"\` for live HMR instead.`
+      );
+    }
     const rnDetail = rnErr instanceof Error ? rnErr.message : String(rnErr ?? 'not detected');
     const swiftDetail = swiftErr instanceof Error ? swiftErr.message : String(swiftErr ?? 'not detected');
     throw new StaticBuildError(

@@ -21,6 +21,8 @@ export {
   type HmrErrorPhase,
   type HmrUpdateMessage,
   type HmrErrorMessage,
+  type TauriReloadMessage,
+  type TauriIpcEventMessage,
   type ServerStreamMessage,
   type ClientStreamMessage,
   type EncodeDiffOptions,
