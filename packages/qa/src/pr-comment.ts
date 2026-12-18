@@ -479,6 +479,37 @@ function formatDurationMs(ms: number): string {
   return `${Math.round(ms)} ms`;
 }
 
+function formatExecutionBackendLabel(report: NativeVerifyReport): string {
+  const provider = report.provider;
+  if (provider) {
+    if (provider.name === 'xenoci') {
+      if (provider.sponsor?.trim()) {
+        return provider.sponsor.trim();
+      }
+      if (provider.machine?.trim()) {
+        return `XenoCI (${provider.machine.trim()})`;
+      }
+      return 'XenoCI (Mac mini M4)';
+    }
+    if (provider.name === 'remote') {
+      return 'BYO Remote Mac';
+    }
+    if (provider.name === 'local') {
+      return 'Local Mac';
+    }
+  }
+
+  switch (report.executionMode) {
+    case 'xenoci':
+      return 'XenoCI (Mac mini M4)';
+    case 'remote':
+      return 'BYO Remote Mac';
+    case 'local':
+    default:
+      return 'Local Mac';
+  }
+}
+
 /**
  * Pure additive helper that renders a `NativeVerifyReport` as compact,
  * PR-comment-ready Markdown with build, launch, performance budget, visual
@@ -490,6 +521,7 @@ export function formatNativeVerifyMarkdown(
 ): string {
   const includeMarker = options.includeMarker !== false;
   const overallBadge = report.passed ? 'PASS' : 'FAIL';
+  const executionBackendLabel = formatExecutionBackendLabel(report);
   const perfMetrics = report.performance?.metrics;
   const perfBudget = report.performance?.budget;
   const violationsByMetric = new Map(
@@ -510,6 +542,7 @@ export function formatNativeVerifyMarkdown(
     `## OpenPeach Native Verification (${overallBadge})`,
     '',
     `**Status:** ${overallBadge} | **Platform:** \`${escapeMarkdownCell(report.platform)}\` (${escapeMarkdownCell(report.executionMode)}) | **Device:** \`${escapeMarkdownCell(report.device.name)}\` (\`${escapeMarkdownCell(report.device.runtime)}\`) | **Total:** ${formatDurationMs(report.totalDurationMs)}`,
+    `Execution Backend: ${escapeMarkdownCell(executionBackendLabel)}`,
     '',
     '| Metric | Value | Status |',
     '| --- | --- | :---: |',
