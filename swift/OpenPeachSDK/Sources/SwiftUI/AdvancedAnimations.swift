@@ -783,14 +783,14 @@ public struct _OpenPeachSpring: Equatable, Hashable, Sendable {
 // MARK: - Keyframe Types & Builders
 
 public enum _KeyframeSegmentKind<Value: Animatable> {
-    case linear(to: Value, duration: TimeInterval)
+    case linear(to: Value, duration: TimeInterval, timingCurve: UnitCurve?)
     case cubic(to: Value, duration: TimeInterval, startVelocity: Value?, endVelocity: Value?)
     case spring(to: Value, duration: TimeInterval, spring: Spring, startVelocity: Value?)
     case move(to: Value)
 
     internal var duration: TimeInterval {
         switch self {
-        case .linear(_, let d), .cubic(_, let d, _, _), .spring(_, let d, _, _):
+        case .linear(_, let d, _), .cubic(_, let d, _, _), .spring(_, let d, _, _):
             return max(0, d.isFinite ? d : 0)
         case .move:
             return 0
@@ -799,7 +799,7 @@ public enum _KeyframeSegmentKind<Value: Animatable> {
 
     internal var targetValue: Value {
         switch self {
-        case .linear(let v, _), .cubic(let v, _, _, _), .spring(let v, _, _, _), .move(let v):
+        case .linear(let v, _, _), .cubic(let v, _, _, _), .spring(let v, _, _, _), .move(let v):
             return v
         }
     }
@@ -813,15 +813,16 @@ public protocol _OpenPeachKeyframeTrackContent<Value> {
 public struct _OpenPeachLinearKeyframe<Value: Animatable>: KeyframeTrackContent {
     public let to: Value
     public let duration: TimeInterval
+    public let timingCurve: UnitCurve?
 
     public init(_ to: Value, duration: TimeInterval, timingCurve: UnitCurve? = nil) {
-        _ = timingCurve
         self.to = to
         self.duration = max(0, duration.isFinite ? duration : 0)
+        self.timingCurve = timingCurve
     }
 
     public var _segments: [_KeyframeSegmentKind<Value>] {
-        [.linear(to: to, duration: duration)]
+        [.linear(to: to, duration: duration, timingCurve: timingCurve)]
     }
 }
 
@@ -841,6 +842,46 @@ public struct _OpenPeachUnitCurve: Equatable, Hashable, Sendable {
         self.c1y = c1y
         self.c2x = c2x
         self.c2y = c2y
+    }
+
+    /// Evaluates the cubic Bézier timing curve at normalized progress `x` in `[0, 1]`.
+    public func value(at progress: Double) -> Double {
+        let x = min(max(progress.isFinite ? progress : 0, 0), 1)
+        if x <= 0 { return 0 }
+        if x >= 1 { return 1 }
+        if c1x == c1y && c2x == c2y { return x }
+
+        let ax = 3.0 * c1x - 3.0 * c2x + 1.0
+        let bx = 3.0 * c2x - 6.0 * c1x
+        let cx = 3.0 * c1x
+
+        let ay = 3.0 * c1y - 3.0 * c2y + 1.0
+        let by = 3.0 * c2y - 6.0 * c1y
+        let cy = 3.0 * c1y
+
+        func sampleX(_ t: Double) -> Double { ((ax * t + bx) * t + cx) * t }
+        func sampleDX(_ t: Double) -> Double { (3.0 * ax * t + 2.0 * bx) * t + cx }
+        func sampleY(_ t: Double) -> Double { ((ay * t + by) * t + cy) * t }
+
+        var t = x
+        for _ in 0..<6 {
+            let err = sampleX(t) - x
+            if abs(err) < 1e-6 { return sampleY(t) }
+            let dx = sampleDX(t)
+            if abs(dx) < 1e-6 { break }
+            t -= err / dx
+            t = min(max(t, 0), 1)
+        }
+        var lo = 0.0
+        var hi = 1.0
+        t = x
+        for _ in 0..<12 {
+            let cur = sampleX(t)
+            if abs(cur - x) < 1e-6 { break }
+            if cur < x { lo = t } else { hi = t }
+            t = 0.5 * (lo + hi)
+        }
+        return sampleY(t)
     }
 }
 
@@ -971,9 +1012,10 @@ private func _evaluateTrackSegments<Value: Animatable>(
             let u = localT / segDuration
 
             switch seg {
-            case let .linear(to, _):
+            case let .linear(to, _, timingCurve):
+                let curvedU = timingCurve?.value(at: u) ?? u
                 var out = currentStart
-                out.animatableData = currentStart.animatableData.interpolated(towards: to.animatableData, amount: u)
+                out.animatableData = currentStart.animatableData.interpolated(towards: to.animatableData, amount: curvedU)
                 return out
 
             case let .cubic(to, duration, explicitStartVel, explicitEndVel):

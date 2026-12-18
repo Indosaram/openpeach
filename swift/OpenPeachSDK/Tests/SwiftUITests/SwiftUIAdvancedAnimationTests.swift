@@ -546,4 +546,22 @@ final class SwiftUIAdvancedAnimationTests: XCTestCase {
         tHost.renderNow(flush: true)
         XCTAssertEqual(tm.sampledX.last ?? -1, 100.0, accuracy: 1e-4)
     }
+
+    func testLinearKeyframeRespectsUnitCurveTimingCurve() {
+        let easeInTimeline = KeyframeTimeline(initialValue: 0.0) {
+            KeyframeTrack {
+                LinearKeyframe(100.0, duration: 1.0, timingCurve: .easeIn)
+            }
+        }
+        let easeOutTimeline = KeyframeTimeline(initialValue: 0.0) {
+            KeyframeTrack {
+                LinearKeyframe(100.0, duration: 1.0, timingCurve: .easeOut)
+            }
+        }
+        // At t = 0.5, easeIn should be < 50 and easeOut should be > 50
+        XCTAssertLessThan(easeInTimeline.value(time: 0.5), 40.0)
+        XCTAssertGreaterThan(easeOutTimeline.value(time: 0.5), 60.0)
+        XCTAssertEqual(easeInTimeline.value(time: 0.0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(easeInTimeline.value(time: 1.0), 100.0, accuracy: 1e-6)
+    }
 }

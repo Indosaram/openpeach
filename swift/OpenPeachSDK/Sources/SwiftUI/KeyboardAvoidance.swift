@@ -25,10 +25,18 @@ extension _IgnoresSafeAreaView: _OpenPeachPrimitiveRenderable {
         let ignoresKeyboard = regions.contains(.keyboard) && edges.contains(.bottom)
         var childContext = context.child("IgnoresSafeArea")
         if ignoresKeyboard && context.keyboardInsetBottom > 0 {
-            childContext.proposedSize = CGSize(
-                width: context.proposedSize.width,
-                height: context.proposedSize.height + context.keyboardInsetBottom
-            )
+            // Only expand proposed height when this view is constrained by the keyboard-reduced
+            // safe area (root or full-height container), preventing fixed-size nested subviews
+            // from inflating by the full keyboard height.
+            let isBoundedByKeyboardSafeArea =
+                context.keyboardSafeAreaHeight <= 0
+                || context.proposedSize.height >= context.keyboardSafeAreaHeight - 1.0
+            if isBoundedByKeyboardSafeArea {
+                childContext.proposedSize = CGSize(
+                    width: context.proposedSize.width,
+                    height: context.proposedSize.height + context.keyboardInsetBottom
+                )
+            }
             childContext.keyboardInsetBottom = 0
             childContext.ignoresKeyboardSafeArea = true
         }

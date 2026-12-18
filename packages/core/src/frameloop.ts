@@ -37,6 +37,7 @@ import {
 } from './scene.ts';
 import {
   VIRTUAL_KEYBOARD_ROOT_TEST_ID,
+  VirtualKeyboardController,
   buildVirtualKeyboardOverlay,
   computeVirtualKeyboardFrame,
   computeVirtualKeyboardHeight,
@@ -263,6 +264,8 @@ export interface FrameLoopOptions {
   deterministic?: boolean;
   /** When true, automatically appends the hit-testable iOS virtual keyboard overlay when a TextInput is focused. */
   virtualKeyboardOverlay?: boolean;
+  /** Optional isolated keyboard controller (defaults to `globalVirtualKeyboardController`). */
+  keyboardController?: VirtualKeyboardController;
 }
 
 export interface FrameSnapshot {
@@ -485,6 +488,7 @@ export class FrameLoop {
   private _sceneHasher = new SceneHasher();
   private _lastLiveTickMs: number | null = null;
   virtualKeyboardOverlay: boolean;
+  private _keyboardController: VirtualKeyboardController;
   private _keyboardVisible = false;
   private _keyboardShifted = false;
   private _keyboardMode: VirtualKeyboardMode = 'letters';
@@ -569,7 +573,7 @@ export class FrameLoop {
     const shouldBeVisible = this.focusManager.focusedNodeKey !== null;
     if (shouldBeVisible && !this._keyboardVisible) {
       this._keyboardVisible = true;
-      const payload = globalVirtualKeyboardController.notifyShow(
+      const payload = this._keyboardController.notifyShow(
         this.profile.width,
         this.profile.height,
         () => this.dismissKeyboard()
@@ -579,7 +583,7 @@ export class FrameLoop {
     } else if (!shouldBeVisible && this._keyboardVisible) {
       this._keyboardVisible = false;
       this._keyboardShifted = false;
-      const payload = globalVirtualKeyboardController.notifyHide(
+      const payload = this._keyboardController.notifyHide(
         this.profile.width,
         this.profile.height
       );
@@ -593,11 +597,13 @@ export class FrameLoop {
     profile = 'iphone-17-pro',
     deterministic = true,
     virtualKeyboardOverlay = false,
+    keyboardController = globalVirtualKeyboardController,
   }: FrameLoopOptions) {
     this.renderRoot = renderRoot;
     this.profile = DEVICE_PROFILES[profile] ?? DEVICE_PROFILES['iphone-17-pro']!;
     this.deterministic = deterministic;
     this.virtualKeyboardOverlay = virtualKeyboardOverlay;
+    this._keyboardController = keyboardController;
     this.gestureRecognizer = new GestureRecognizer({
       onTap: (e: TapGestureEvent) => this._handleRecognizedTap(e),
       onLongPress: (e: LongPressGestureEvent) => this._handleRecognizedLongPress(e),

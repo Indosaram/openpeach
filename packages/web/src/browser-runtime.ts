@@ -525,6 +525,15 @@ export async function createBrowserLandmarksRuntime(options?: {
   });
   let scrollY = 0;
   let arrestedCoastingTap = false;
+  let arrestedCoastingTapTs = 0;
+  const isArrestedTapFresh = (): boolean => {
+    if (!arrestedCoastingTap) return false;
+    if (arrestedCoastingTapTs >= 1e11 && Date.now() - arrestedCoastingTapTs > 500) {
+      arrestedCoastingTap = false;
+      return false;
+    }
+    return true;
+  };
   let lastPayload: SwiftUIScenePayload = wasmHandle.render();
   let lastLayoutTree: any = null;
   const interactionLog: Array<{ action: string; detail: string; screen: string; ts: number }> = [];
@@ -761,6 +770,7 @@ export async function createBrowserLandmarksRuntime(options?: {
         const st = scrollController.arrest(y, timestampMs);
         scrollY = st.offset;
         arrestedCoastingTap = true;
+        arrestedCoastingTapTs = timestampMs ?? Date.now();
       } else {
         arrestedCoastingTap = false;
         scrollController.handleTouchStart(y, timestampMs);
@@ -828,7 +838,7 @@ export async function createBrowserLandmarksRuntime(options?: {
         }
 
         if (tid.startsWith('landmark-row-')) {
-          if (scrollController.isCoasting() || arrestedCoastingTap) {
+          if (scrollController.isCoasting() || isArrestedTapFresh()) {
             if (scrollController.isCoasting()) {
               const st = scrollController.arrest();
               scrollY = st.offset;
@@ -845,7 +855,7 @@ export async function createBrowserLandmarksRuntime(options?: {
       const tappedListArea = hits.some(
         (h) => h.testID === 'landmarks-list-card-wrapper' || h.testID === 'detail-content-vstack'
       );
-      if (tappedListArea && (scrollController.isCoasting() || arrestedCoastingTap)) {
+      if (tappedListArea && (scrollController.isCoasting() || isArrestedTapFresh())) {
         if (scrollController.isCoasting()) {
           const st = scrollController.arrest();
           scrollY = st.offset;
@@ -1667,8 +1677,18 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   let activePointerHitTestID: string | null = null;
   let pointerDownOnList = false;
   let arrestedCoastingTap = false;
+  let arrestedCoastingTapTs = 0;
   let lastActivatedRowId: string | null = null;
   let rowActivationCount = 0;
+  const isArrestedTapFresh = (): boolean => {
+    if (!arrestedCoastingTap) return false;
+    // Expire stale real-clock arrests (> 500ms) while preserving deterministic synthetic timestamps (< 1e11).
+    if (arrestedCoastingTapTs >= 1e11 && Date.now() - arrestedCoastingTapTs > 500) {
+      arrestedCoastingTap = false;
+      return false;
+    }
+    return true;
+  };
 
   const gestureRecognizer = new GestureRecognizer({
     onTap: (e) => {
@@ -2566,6 +2586,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         } else if (action.type === 'dismiss') {
           focusManager.blur(currentFocused);
           kbdShifted = false;
+          globalVirtualKeyboardController.notifyHide(width, height);
         } else if (action.type === 'shift') {
           kbdShifted = !kbdShifted;
         } else if (action.type === 'toggleMode') {
@@ -2579,7 +2600,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     // Coasting-tap arrest parity: tapping inside a coasting list arrests deceleration
     // and suppresses row activation for that gesture.
     if (hitHasId('c1-flatlist')) {
-      if (scrollController.isCoasting() || arrestedCoastingTap) {
+      if (scrollController.isCoasting() || isArrestedTapFresh()) {
         if (scrollController.isCoasting()) {
           const st = scrollController.arrest();
           scrollY = st.offset;
@@ -2597,11 +2618,24 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
       if (inputNode && isFocusableNode(inputNode)) {
         const key = findNodeKeyInTree(lastLayoutTree, inputNode) ?? undefined;
         focusManager.focus(inputNode, key, Date.now(), currentFocused);
+        globalVirtualKeyboardController.notifyShow(width, height, () => {
+          const focused = lastLayoutTree
+            ? findNodeByFocusKey(lastLayoutTree, focusManager.focusedNodeKey)
+            : null;
+          focusManager.blur(focused);
+          kbdShifted = false;
+          globalVirtualKeyboardController.notifyHide(width, height);
+          buildScene();
+        });
       }
       return buildScene();
     }
 
-    focusManager.blur(currentFocused);
+    if (focusManager.focusedNodeKey !== null) {
+      focusManager.blur(currentFocused);
+      kbdShifted = false;
+      globalVirtualKeyboardController.notifyHide(width, height);
+    }
 
     if (hitHasId('c1-open-modal-btn')) {
       modalOpen = true;
@@ -2688,6 +2722,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
           const st = scrollController.arrest(y, timestampMs);
           scrollY = st.offset;
           arrestedCoastingTap = true;
+          arrestedCoastingTapTs = timestampMs;
         } else {
           arrestedCoastingTap = false;
           scrollController.handleTouchStart(y, timestampMs);

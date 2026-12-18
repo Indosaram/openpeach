@@ -177,6 +177,7 @@ export {
   IOS_KEYBOARD_PORTRAIT_HEIGHT,
   IOS_KEYBOARD_LANDSCAPE_HEIGHT,
   VIRTUAL_KEYBOARD_ROOT_TEST_ID,
+  VirtualKeyboardController,
   computeVirtualKeyboardHeight,
   computeVirtualKeyboardFrame,
   isVirtualKeyboardNodeTestId,

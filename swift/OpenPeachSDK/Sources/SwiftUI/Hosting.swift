@@ -393,6 +393,7 @@ internal struct _OpenPeachRenderContext {
     weak var anchorCoordinateView: UIView? = nil
     weak var reconciler: _ViewReconciler? = nil
     var keyboardInsetBottom: CGFloat = 0
+    var keyboardSafeAreaHeight: CGFloat = 0
     var ignoresKeyboardSafeArea: Bool = false
 
     var structuralPath: String {
@@ -2577,24 +2578,29 @@ open class _UIHostingView<Content: View>: UIView {
         super.init(frame: UIScreen.main.bounds)
         backgroundColor = .systemBackground
         let center = NotificationCenter.default
+        let handleKeyboardChange: @Sendable (Notification) -> Void = { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?._invalidateTree()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self?._invalidateTree()
+                }
+            }
+        }
         let showObs = center.addObserver(
             forName: UIResponder.keyboardWillShowNotification,
             object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?._invalidateTree()
-            }
-        }
+            queue: nil,
+            using: handleKeyboardChange
+        )
         let hideObs = center.addObserver(
             forName: UIResponder.keyboardWillHideNotification,
             object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?._invalidateTree()
-            }
-        }
+            queue: nil,
+            using: handleKeyboardChange
+        )
         _keyboardObservers = [showObs, hideObs]
         setNeedsLayout()
     }
@@ -2770,6 +2776,7 @@ open class _UIHostingView<Content: View>: UIView {
             dirtyObservationIDs: isFull ? [] : pendingDirtyIDs
         )
         context.keyboardInsetBottom = kbHeight
+        context.keyboardSafeAreaHeight = safeSize.height
 
         _reconciler.beginPass()
         _stateStore.beginRenderPass()

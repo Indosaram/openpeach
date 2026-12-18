@@ -132,6 +132,12 @@ public final class UIKeyboardState {
         )
     }
 
+    /// Transfers first-responder ownership to a new responder without hiding/re-showing the keyboard
+    /// when switching directly between two text inputs (matching real iOS UIKit behavior).
+    internal func prepareResponderTransfer(to responder: UIResponder) {
+        activeResponder = responder
+    }
+
     /// Resets keyboard state silently without posting notifications (for test teardown).
     public func reset() {
         isVisible = false
@@ -158,6 +164,7 @@ open class UITextField: UIView {
     @discardableResult
     open override func becomeFirstResponder() -> Bool {
         if let previous = UIKeyboardState.shared.activeResponder, previous !== self {
+            UIKeyboardState.shared.prepareResponderTransfer(to: self)
             _ = previous.resignFirstResponder()
         }
         _isFirstResponder = true
@@ -193,6 +200,7 @@ open class UITextView: UIScrollView {
     open override func becomeFirstResponder() -> Bool {
         guard canBecomeFirstResponder else { return false }
         if let previous = UIKeyboardState.shared.activeResponder, previous !== self {
+            UIKeyboardState.shared.prepareResponderTransfer(to: self)
             _ = previous.resignFirstResponder()
         }
         _isFirstResponder = true

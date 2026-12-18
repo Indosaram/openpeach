@@ -1429,7 +1429,7 @@ function layoutNode(
       if (kbdAvoidance > 0) {
         const behavior = kbdCfg.behavior ?? 'padding';
         if (behavior === 'padding') {
-          padBottom = Math.max(padBottom, kbdAvoidance + border);
+          padBottom += kbdAvoidance;
         } else if (behavior === 'height') {
           height = Math.max(0, baseNodeH - kbdAvoidance);
         } else if (behavior === 'position') {

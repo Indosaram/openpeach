@@ -160,4 +160,44 @@ final class KeyboardNotificationTests: XCTestCase {
         let restoredAvoidRoot = avoidingHost.subviews.first!
         XCTAssertEqual(restoredAvoidRoot.frame.maxY, restingAvoidMaxY, accuracy: 0.5)
     }
+
+    func testTextFieldFocusTransferDoesNotEmitSpuriousHideShow() {
+        let tfA = UITextField(frame: CGRect(x: 0, y: 0, width: 200, height: 40))
+        let tfB = UITextField(frame: CGRect(x: 0, y: 50, width: 200, height: 40))
+        var events: [Notification.Name] = []
+        let names: [Notification.Name] = [
+            UIResponder.keyboardWillShowNotification,
+            UIResponder.keyboardDidShowNotification,
+            UIResponder.keyboardWillHideNotification,
+            UIResponder.keyboardDidHideNotification,
+        ]
+        let observers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                MainActor.assumeIsolated { events.append(name) }
+            }
+        }
+        defer { observers.forEach { NotificationCenter.default.removeObserver($0) } }
+
+        XCTAssertTrue(tfA.becomeFirstResponder())
+        XCTAssertEqual(events, [
+            UIResponder.keyboardWillShowNotification,
+            UIResponder.keyboardDidShowNotification,
+        ])
+
+        // Transferring focus directly to tfB keeps keyboard visible without hide/re-show
+        events.removeAll()
+        XCTAssertTrue(tfB.becomeFirstResponder())
+        XCTAssertFalse(tfA.isFirstResponder)
+        XCTAssertTrue(tfB.isFirstResponder)
+        XCTAssertTrue(UIKeyboardState.shared.isVisible)
+        XCTAssertTrue(UIKeyboardState.shared.activeResponder === tfB)
+        XCTAssertTrue(events.isEmpty)
+
+        XCTAssertTrue(tfB.resignFirstResponder())
+        XCTAssertFalse(UIKeyboardState.shared.isVisible)
+        XCTAssertEqual(events, [
+            UIResponder.keyboardWillHideNotification,
+            UIResponder.keyboardDidHideNotification,
+        ])
+    }
 }

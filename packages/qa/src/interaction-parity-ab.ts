@@ -87,6 +87,8 @@ export interface XcodeSimctlProbeConfig {
   processRunner?: ProcessRunner;
   /** Timeout in milliseconds for the live Xcode probe (default 30_000). */
   timeoutMs?: number;
+  /** When true, throw if the configured Xcode simulator probe fails instead of falling back to the contract oracle. */
+  strictXcode?: boolean;
 }
 
 export interface CoastingTapParityABOptions {
@@ -454,12 +456,17 @@ export async function runBrowserRuntimeCoastingTapProbe(
  *   - Controls outside the scroll view activate immediately without arresting scroll.
  */
 export function buildIosUiScrollViewContractOutcome(
-  flingVelocity = 1600
+  flingVelocity = 1600,
+  coastFrames = 6,
+  fallbackReason?: string
 ): CoastingTapOutcome {
   // UIScrollView.DecelerationRate.normal = 0.998 per millisecond
-  const dtMs = 6 * FRAME_MS;
+  const dtMs = coastFrames * FRAME_MS;
   const velocityBeforeTap = flingVelocity * Math.pow(0.998, dtMs);
   const offsetBeforeTap = ((flingVelocity - velocityBeforeTap) / -Math.log(0.998)) / 1000;
+
+  const baseNote =
+    'Headless UIKit UIScrollView contract oracle (UIScrollView.DecelerationRate.normal = 0.998/ms, touch-down arrests deceleration and suppresses row activation).';
 
   return evaluateOutcomeParity({
     runtime: 'ios-reference',
@@ -480,19 +487,20 @@ export function buildIosUiScrollViewContractOutcome(
       rowActivationsAfterRestTap: 1,
       siblingActivationsWhileCoasting: 1,
     },
-    notes:
-      'Headless UIKit UIScrollView contract oracle (UIScrollView.DecelerationRate.normal = 0.998/ms, touch-down arrests deceleration and suppresses row activation).',
+    notes: fallbackReason ? `${baseNote} Fallback from xcode-simctl: ${fallbackReason}` : baseNote,
   });
 }
 
 async function runReferenceIosProbe(
   flingVelocity: number,
+  coastFrames: number,
   xcodeSimctl?: XcodeSimctlProbeConfig
 ): Promise<{
   referenceMode: ReferenceIosMode;
   outcome: CoastingTapOutcome;
   simulator?: { udid: string; name: string; runtime: string };
 }> {
+  let fallbackReason: string | undefined;
   if (xcodeSimctl?.probeCommand && xcodeSimctl.probeCommand.length > 0) {
     let sim: SimDevice | null = null;
     if (xcodeSimctl.udid) {
@@ -511,7 +519,9 @@ async function runReferenceIosProbe(
       }
     }
 
-    if (sim) {
+    if (!sim) {
+      fallbackReason = 'no booted iOS simulator found';
+    } else {
       const runner = xcodeSimctl.processRunner ?? defaultProcessRunner;
       const [cmd, ...args] = xcodeSimctl.probeCommand;
       const res = await runner.run(cmd!, args, {
@@ -522,42 +532,52 @@ async function runReferenceIosProbe(
         },
       });
       if (res.exitCode === 0 && res.stdout.trim().length > 0) {
-        const parsed = JSON.parse(res.stdout.trim()) as Partial<CoastingTapOutcome>;
-        const outcome = evaluateOutcomeParity({
-          runtime: 'ios-reference',
-          label: `Xcode iOS Simulator (${sim.name})`,
-          coastingBeforeTap: Boolean(parsed.coastingBeforeTap),
-          tapWhileCoastingArrestedScroll: Boolean(parsed.tapWhileCoastingArrestedScroll),
-          tapWhileCoastingActivatedRow: Boolean(parsed.tapWhileCoastingActivatedRow),
-          offsetDriftedAfterArrest: Boolean(parsed.offsetDriftedAfterArrest),
-          tapAtRestActivatedRow: Boolean(parsed.tapAtRestActivatedRow),
-          siblingControlActivatedWithoutArrest: Boolean(
-            parsed.siblingControlActivatedWithoutArrest
-          ),
-          metrics: {
-            velocityBeforeTap: parsed.metrics?.velocityBeforeTap ?? flingVelocity,
-            offsetBeforeTap: parsed.metrics?.offsetBeforeTap ?? 0,
-            offsetAfterArrest: parsed.metrics?.offsetAfterArrest ?? 0,
-            offsetAfterPostArrestTicks: parsed.metrics?.offsetAfterPostArrestTicks ?? 0,
-            velocityAfterArrest: parsed.metrics?.velocityAfterArrest ?? 0,
-            rowActivationsDuringCoastTap: parsed.metrics?.rowActivationsDuringCoastTap ?? 0,
-            rowActivationsAfterRestTap: parsed.metrics?.rowActivationsAfterRestTap ?? 1,
-            siblingActivationsWhileCoasting: parsed.metrics?.siblingActivationsWhileCoasting ?? 1,
-          },
-          notes: `Live Xcode iOS Simulator probe executed via xcrun simctl / XCUITest on ${sim.udid}.`,
-        });
-        return {
-          referenceMode: 'xcode-simctl',
-          outcome,
-          simulator: { udid: sim.udid, name: sim.name, runtime: sim.runtime },
-        };
+        try {
+          const parsed = JSON.parse(res.stdout.trim()) as Partial<CoastingTapOutcome>;
+          const outcome = evaluateOutcomeParity({
+            runtime: 'ios-reference',
+            label: `Xcode iOS Simulator (${sim.name})`,
+            coastingBeforeTap: Boolean(parsed.coastingBeforeTap),
+            tapWhileCoastingArrestedScroll: Boolean(parsed.tapWhileCoastingArrestedScroll),
+            tapWhileCoastingActivatedRow: Boolean(parsed.tapWhileCoastingActivatedRow),
+            offsetDriftedAfterArrest: Boolean(parsed.offsetDriftedAfterArrest),
+            tapAtRestActivatedRow: Boolean(parsed.tapAtRestActivatedRow),
+            siblingControlActivatedWithoutArrest: Boolean(
+              parsed.siblingControlActivatedWithoutArrest
+            ),
+            metrics: {
+              velocityBeforeTap: parsed.metrics?.velocityBeforeTap ?? flingVelocity,
+              offsetBeforeTap: parsed.metrics?.offsetBeforeTap ?? 0,
+              offsetAfterArrest: parsed.metrics?.offsetAfterArrest ?? 0,
+              offsetAfterPostArrestTicks: parsed.metrics?.offsetAfterPostArrestTicks ?? 0,
+              velocityAfterArrest: parsed.metrics?.velocityAfterArrest ?? 0,
+              rowActivationsDuringCoastTap: parsed.metrics?.rowActivationsDuringCoastTap ?? 0,
+              rowActivationsAfterRestTap: parsed.metrics?.rowActivationsAfterRestTap ?? 1,
+              siblingActivationsWhileCoasting: parsed.metrics?.siblingActivationsWhileCoasting ?? 1,
+            },
+            notes: `Live Xcode iOS Simulator probe executed via xcrun simctl / XCUITest on ${sim.udid}.`,
+          });
+          return {
+            referenceMode: 'xcode-simctl',
+            outcome,
+            simulator: { udid: sim.udid, name: sim.name, runtime: sim.runtime },
+          };
+        } catch (err) {
+          fallbackReason = `invalid JSON from probeCommand: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      } else {
+        fallbackReason = `probeCommand exited with code ${res.exitCode}`;
       }
+    }
+
+    if (xcodeSimctl.strictXcode && fallbackReason) {
+      throw new Error(`runCoastingTapParityAB(strictXcode): ${fallbackReason}`);
     }
   }
 
   return {
     referenceMode: 'ios-uiscrollview-contract',
-    outcome: buildIosUiScrollViewContractOutcome(flingVelocity),
+    outcome: buildIosUiScrollViewContractOutcome(flingVelocity, coastFrames, fallbackReason),
   };
 }
 
@@ -576,7 +596,7 @@ export async function runCoastingTapParityAB(
   const [frameLoop, browserRuntime, iosRef] = await Promise.all([
     Promise.resolve(runFrameLoopCoastingTapProbe(flingVelocity, coastFrames, postArrestFrames)),
     runBrowserRuntimeCoastingTapProbe(coastFrames, postArrestFrames),
-    runReferenceIosProbe(flingVelocity, options.xcodeSimctl),
+    runReferenceIosProbe(flingVelocity, coastFrames, options.xcodeSimctl),
   ]);
 
   const mismatches: CoastingTapParityMismatch[] = [];

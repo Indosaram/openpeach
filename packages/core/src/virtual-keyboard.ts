@@ -538,7 +538,7 @@ export function buildVirtualKeyboardOverlay(
 // Shared VirtualKeyboardController (FrameLoop / BrowserRuntime <-> RN Keyboard)
 // ---------------------------------------------------------------------------
 
-class VirtualKeyboardController {
+export class VirtualKeyboardController {
   private _state: VirtualKeyboardState = {
     visible: false,
     height: 0,
