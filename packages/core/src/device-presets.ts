@@ -68,9 +68,14 @@
  *   panel whose screens.guide reading supplies its safe area above.
  */
 
-export type DevicePresetId = 'iphone-17-pro' | 'ipad-pro-11' | 'pixel-9';
-export type DeviceOS = 'ios' | 'ipados' | 'android';
-export type DeviceFormFactor = 'phone' | 'tablet';
+export type DevicePresetId =
+  | 'iphone-17-pro'
+  | 'ipad-pro-11'
+  | 'pixel-9'
+  | 'macos-desktop'
+  | 'windows-desktop';
+export type DeviceOS = 'ios' | 'ipados' | 'android' | 'macos' | 'windows';
+export type DeviceFormFactor = 'phone' | 'tablet' | 'desktop';
 
 export interface SafeAreaInsets {
   top: number;
@@ -118,7 +123,18 @@ export interface AndroidGestureBarSpec extends HomeIndicatorGeometry {
   onDarkContent: HomeIndicatorTint;
 }
 
-export type DeviceHomeIndicatorSpec = IOSHomeIndicatorSpec | AndroidGestureBarSpec;
+export interface NoHomeIndicatorSpec {
+  kind: 'none';
+  width: 0;
+  height: 0;
+  bottom: 0;
+  borderRadius: 0;
+}
+
+export type DeviceHomeIndicatorSpec =
+  | IOSHomeIndicatorSpec
+  | AndroidGestureBarSpec
+  | NoHomeIndicatorSpec;
 
 export interface DeviceSplitViewSpec {
   supported: boolean;
@@ -169,6 +185,8 @@ export const VALID_DEVICE_PRESET_IDS: readonly DevicePresetId[] = [
   'iphone-17-pro',
   'ipad-pro-11',
   'pixel-9',
+  'macos-desktop',
+  'windows-desktop',
 ] as const;
 
 /** Pixel 9 (tokay) display density: 420 dpi / 160. */
@@ -638,6 +656,112 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
       defaultMode: 'single',
       sidebarWidth: 0,
       detailWidth: PIXEL_9_WIDTH_DP,
+    },
+  },
+  'macos-desktop': {
+    id: 'macos-desktop',
+    name: 'macOS Desktop',
+    shortLabel: 'macOS Desktop (1280×800 @2x)',
+    os: 'macos',
+    osVersion: '15',
+    formFactor: 'desktop',
+    brand: 'Apple',
+    manufacturer: 'Apple',
+    modelName: 'MacBook Pro',
+    width: 1280,
+    height: 800,
+    scale: 2,
+    physicalWidth: 2560,
+    physicalHeight: 1600,
+    fps: 60,
+    cornerRadius: 10,
+    statusBarHeight: 28,
+    homeIndicatorHeight: 0,
+    safeArea: {
+      top: 28,
+      bottom: 0,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top: 28,
+      bottom: 0,
+      left: 0,
+      right: 0,
+    },
+    cutout: {
+      kind: 'none',
+      left: 0,
+      width: 0,
+      height: 0,
+      top: 0,
+      borderRadius: 0,
+    },
+    homeIndicator: {
+      kind: 'none',
+      width: 0,
+      height: 0,
+      bottom: 0,
+      borderRadius: 0,
+    },
+    splitView: {
+      supported: false,
+      defaultMode: 'single',
+      sidebarWidth: 0,
+      detailWidth: 1280,
+    },
+  },
+  'windows-desktop': {
+    id: 'windows-desktop',
+    name: 'Windows Desktop',
+    shortLabel: 'Windows Desktop (1280×720 @1x)',
+    os: 'windows',
+    osVersion: '11',
+    formFactor: 'desktop',
+    brand: 'Microsoft',
+    manufacturer: 'Microsoft',
+    modelName: 'Windows Desktop',
+    width: 1280,
+    height: 720,
+    scale: 1,
+    physicalWidth: 1280,
+    physicalHeight: 720,
+    fps: 60,
+    cornerRadius: 8,
+    statusBarHeight: 32,
+    homeIndicatorHeight: 0,
+    safeArea: {
+      top: 32,
+      bottom: 0,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top: 32,
+      bottom: 0,
+      left: 0,
+      right: 0,
+    },
+    cutout: {
+      kind: 'none',
+      left: 0,
+      width: 0,
+      height: 0,
+      top: 0,
+      borderRadius: 0,
+    },
+    homeIndicator: {
+      kind: 'none',
+      width: 0,
+      height: 0,
+      bottom: 0,
+      borderRadius: 0,
+    },
+    splitView: {
+      supported: false,
+      defaultMode: 'single',
+      sidebarWidth: 0,
+      detailWidth: 1280,
     },
   },
 };

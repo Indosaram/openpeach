@@ -1630,11 +1630,14 @@ const EXPO_OS_NAME: Record<DeviceOS, string> = {
   ios: 'iOS',
   ipados: 'iPadOS',
   android: 'Android',
+  macos: 'macOS',
+  windows: 'Windows',
 };
 
 const EXPO_DEVICE_TYPE: Record<DeviceFormFactor, DeviceTypeValue> = {
   phone: DeviceType.PHONE,
   tablet: DeviceType.TABLET,
+  desktop: DeviceType.DESKTOP,
 };
 
 export function expoDeviceStateFromPreset(preset: DevicePreset): ExpoDeviceState {

@@ -439,6 +439,8 @@ describe('Todo 10: 10 High-Frequency Expo SDK Bridges & Mock Control Panel UI', 
         'iphone-17-pro': { osName: 'iOS', deviceType: DeviceType.PHONE },
         'ipad-pro-11': { osName: 'iPadOS', deviceType: DeviceType.TABLET },
         'pixel-9': { osName: 'Android', deviceType: DeviceType.PHONE },
+        'macos-desktop': { osName: 'macOS', deviceType: DeviceType.DESKTOP },
+        'windows-desktop': { osName: 'Windows', deviceType: DeviceType.DESKTOP },
       } as const;
       for (const preset of listDevicePresets()) {
         configureExpoDevice(expoDeviceStateFromPreset(preset));

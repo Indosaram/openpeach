@@ -1306,10 +1306,25 @@ export function buildHomeIndicator(options: {
   zIndex?: number;
 } = {}): SceneNodeInput {
   const preset = resolveDevicePreset(options.device);
+  const spec = preset.homeIndicator;
+  if (spec.kind === 'none') {
+    return {
+      type: 'View',
+      testID: 'desktop-home-indicator-none',
+      style: {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        backgroundColor: 'transparent',
+        opacity: 0,
+      },
+    };
+  }
   const viewportWidth = options.width ?? preset.width;
   const viewportHeight = options.height ?? preset.height;
   const style = options.style ?? 'dark';
-  const spec = preset.homeIndicator;
   const left = Math.round(((viewportWidth - spec.width) / 2) * 100) / 100;
   const top = viewportHeight - spec.bottom - spec.height;
   const color = tintToRgba(style === 'light' ? spec.onDarkContent : spec.onLightContent);
@@ -1338,6 +1353,21 @@ export function buildHomeIndicator(options: {
  */
 export function buildDeviceStatusBar(options: DeviceChromeOptions = {}): SceneNodeInput {
   const preset = resolveDevicePreset(options.device);
+  if (preset.formFactor === 'desktop') {
+    return {
+      type: 'View',
+      testID: 'desktop-status-bar-none',
+      style: {
+        position: 'absolute',
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        backgroundColor: 'transparent',
+        opacity: 0,
+      },
+    };
+  }
   const width = options.width ?? preset.width;
 
   if (preset.id === 'ipad-pro-11') {
@@ -1360,6 +1390,9 @@ export function buildDeviceStatusBar(options: DeviceChromeOptions = {}): SceneNo
  */
 export function buildDeviceChromeOverlay(options: DeviceChromeOptions = {}): SceneNodeInput[] {
   const preset = resolveDevicePreset(options.device);
+  if (preset.formFactor === 'desktop') {
+    return [];
+  }
   const width = options.width ?? preset.width;
   const height = options.height ?? preset.height;
   const includeCutout = options.includeCutout ?? true;
@@ -1391,7 +1424,7 @@ export function buildDeviceChromeOverlay(options: DeviceChromeOptions = {}): Sce
     nodes.push(buildDynamicIsland({ width, zIndex: zIndex + 10 }));
   }
 
-  if (includeHomeIndicator) {
+  if (includeHomeIndicator && preset.homeIndicator.kind !== 'none') {
     nodes.push(
       buildHomeIndicator({
         device: preset,

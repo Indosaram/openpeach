@@ -28,7 +28,7 @@ import {
   screenMetricsFromDevicePreset,
   writeScreenMetrics,
 } from '../src/scene-commit-format.ts';
-import { buildDynamicIsland, buildHomeIndicator } from '../src/ios-chrome.ts';
+import { buildDeviceStatusBar, buildDynamicIsland, buildHomeIndicator } from '../src/ios-chrome.ts';
 import { createBrowserC1ShowcaseRuntime } from '../../web/src/browser-runtime.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
@@ -348,7 +348,13 @@ function buildDeviceShowcaseScene(preset: DevicePreset): SceneNodeInput {
 describe('Todo 18 — Multi-Device Presets & Chrome', () => {
   test('calibrated presets define exact dimensions, densities, cutouts, and safe areas', () => {
     const presets = listDevicePresets();
-    expect(presets.map((p) => p.id)).toEqual(['iphone-17-pro', 'ipad-pro-11', 'pixel-9']);
+    expect(presets.map((p) => p.id)).toEqual([
+      'iphone-17-pro',
+      'ipad-pro-11',
+      'pixel-9',
+      'macos-desktop',
+      'windows-desktop',
+    ]);
 
     const iphone = resolveDevicePreset('iphone-17-pro');
     expect(iphone.width).toBe(402);
@@ -718,5 +724,131 @@ describe('Task 3 — 120Hz ProMotion Presets, op_screen_metrics & FrameLoop Paci
     const live1 = loop.stepLive(1000);
     const live2 = loop.stepLive(1008.333);
     expect(live2.displayTimestampMs - live1.displayTimestampMs).toBeCloseTo(8.333, 3);
+  });
+});
+
+describe('Desktop Window Device Presets (macos-desktop, windows-desktop)', () => {
+  test('macos-desktop and windows-desktop define exact desktop dimensions, safe areas, and no mobile cutouts/home bars', () => {
+    const mac = resolveDevicePreset('macos-desktop');
+    expect(mac.os).toBe('macos');
+    expect(mac.formFactor).toBe('desktop');
+    expect(mac.width).toBe(1280);
+    expect(mac.height).toBe(800);
+    expect(mac.scale).toBe(2);
+    expect(mac.physicalWidth).toBe(2560);
+    expect(mac.physicalHeight).toBe(1600);
+    expect(mac.fps).toBe(60);
+    expect(mac.cornerRadius).toBe(10);
+    expect(mac.statusBarHeight).toBe(28);
+    expect(mac.homeIndicatorHeight).toBe(0);
+    expect(mac.safeArea).toEqual({ top: 28, bottom: 0, left: 0, right: 0 });
+    expect(mac.safeAreaLandscape).toEqual({ top: 28, bottom: 0, left: 0, right: 0 });
+    expect(mac.cutout).toEqual({
+      kind: 'none',
+      left: 0,
+      width: 0,
+      height: 0,
+      top: 0,
+      borderRadius: 0,
+    });
+    expect(mac.homeIndicator).toEqual({
+      kind: 'none',
+      width: 0,
+      height: 0,
+      bottom: 0,
+      borderRadius: 0,
+    });
+
+    const win = resolveDevicePreset('windows-desktop');
+    expect(win.os).toBe('windows');
+    expect(win.formFactor).toBe('desktop');
+    expect(win.width).toBe(1280);
+    expect(win.height).toBe(720);
+    expect(win.scale).toBe(1);
+    expect(win.physicalWidth).toBe(1280);
+    expect(win.physicalHeight).toBe(720);
+    expect(win.fps).toBe(60);
+    expect(win.cornerRadius).toBe(8);
+    expect(win.statusBarHeight).toBe(32);
+    expect(win.homeIndicatorHeight).toBe(0);
+    expect(win.safeArea).toEqual({ top: 32, bottom: 0, left: 0, right: 0 });
+    expect(win.safeAreaLandscape).toEqual({ top: 32, bottom: 0, left: 0, right: 0 });
+    expect(win.cutout).toEqual({
+      kind: 'none',
+      left: 0,
+      width: 0,
+      height: 0,
+      top: 0,
+      borderRadius: 0,
+    });
+    expect(win.homeIndicator).toEqual({
+      kind: 'none',
+      width: 0,
+      height: 0,
+      bottom: 0,
+      borderRadius: 0,
+    });
+  });
+
+  test('desktop presets return empty chrome overlay and guarded no-op status bar / home indicator nodes', () => {
+    for (const id of ['macos-desktop', 'windows-desktop'] as const) {
+      expect(buildDeviceChromeOverlay({ device: id })).toEqual([]);
+      const statusBar = buildDeviceStatusBar({ device: id });
+      expect(statusBar.testID).toBe('desktop-status-bar-none');
+      expect(statusBar.style?.width).toBe(0);
+      expect(statusBar.style?.height).toBe(0);
+
+      const homeBar = buildHomeIndicator({ device: id });
+      expect(homeBar.testID).toBe('desktop-home-indicator-none');
+      expect(homeBar.style?.width).toBe(0);
+      expect(homeBar.style?.height).toBe(0);
+    }
+  });
+
+  test('FrameLoop supports macos-desktop and windows-desktop on construction and setDeviceProfile()', () => {
+    const loop = new FrameLoop({
+      renderRoot: (env) => ({
+        type: 'View',
+        testID: 'desktop-root',
+        style: { width: env.width, height: env.height },
+      }),
+      profile: 'macos-desktop',
+    });
+
+    expect(loop.profile.id).toBe('macos-desktop');
+    expect(loop.profile.width).toBe(1280);
+    expect(loop.profile.height).toBe(800);
+    expect(loop.profile.scale).toBe(2);
+    expect(loop.profile.safeArea).toEqual({ top: 28, bottom: 0, left: 0, right: 0 });
+    expect(loop.targetFps).toBe(60);
+    expect(loop.scene?.modelRect.width).toBe(1280);
+    expect(loop.scene?.modelRect.height).toBe(800);
+
+    const winSnap = loop.setDeviceProfile('windows-desktop');
+    expect(loop.profile.id).toBe('windows-desktop');
+    expect(loop.profile.width).toBe(1280);
+    expect(loop.profile.height).toBe(720);
+    expect(loop.profile.scale).toBe(1);
+    expect(loop.profile.safeArea).toEqual({ top: 32, bottom: 0, left: 0, right: 0 });
+    expect(loop.targetFps).toBe(60);
+    expect(winSnap.scene.modelRect.width).toBe(1280);
+    expect(winSnap.scene.modelRect.height).toBe(720);
+
+    const macSnap = loop.setDeviceProfile('macos-desktop');
+    expect(loop.profile.id).toBe('macos-desktop');
+    expect(macSnap.scene.modelRect.width).toBe(1280);
+    expect(macSnap.scene.modelRect.height).toBe(800);
+  });
+
+  test('resolveDevicePreset rejects unknown desktop preset with UnknownDevicePresetError listing desktop presets', () => {
+    expect(() => resolveDevicePreset('unknown-desktop')).toThrow(UnknownDevicePresetError);
+    try {
+      resolveDevicePreset('unknown-desktop');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).toContain('unknown-desktop');
+      expect(msg).toContain('macos-desktop');
+      expect(msg).toContain('windows-desktop');
+    }
   });
 });
