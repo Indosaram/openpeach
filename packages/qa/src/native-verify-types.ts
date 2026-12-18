@@ -10,6 +10,25 @@ import type { MultiScreenOracleReport } from './simctl-oracle';
 
 export type NativePlatform = 'ios' | 'android';
 
+export type NativeBackendProvider = 'auto' | 'local' | 'remote' | 'xenoci';
+
+export type NativeExecutionMode = 'local' | 'remote' | 'xenoci';
+
+export interface NativeVerifyProviderInfo {
+  name: NativeExecutionMode;
+  sponsor?: string;
+  machine?: string;
+  creditsUrl?: string;
+}
+
+export interface XenoCiBackendOptions {
+  boxBin?: string;
+  allowNpx?: boolean;
+  deviceBuild?: boolean;
+  timeoutMs?: number;
+  env?: Record<string, string | undefined>;
+}
+
 export type NativeOsEventSpec =
   | { kind: 'openurl'; url: string }
   | { kind: 'location'; lat: number; lon: number }
@@ -117,13 +136,15 @@ export interface NativeVerifyRequest {
   osEvents?: NativeOsEventSpec[];
   outDir: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface NativeVerifyReport {
   schemaVersion: 1;
   passed: boolean;
   platform: NativePlatform;
-  executionMode: 'local' | 'remote';
+  executionMode: NativeExecutionMode;
+  provider?: NativeVerifyProviderInfo;
   device: {
     name: string;
     udid: string;
