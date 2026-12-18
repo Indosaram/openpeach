@@ -224,3 +224,20 @@ export {
   type RemoteMacVerifyBackendOptions,
   type RemoteNativeVerifyRequest,
 } from './remote-mac-client';
+
+export {
+  COASTING_TAP_SCENARIO_ID,
+  runFrameLoopCoastingTapProbe,
+  runBrowserRuntimeCoastingTapProbe,
+  buildIosUiScrollViewContractOutcome,
+  runCoastingTapParityAB,
+  type ReferenceIosMode,
+  type CoastingTapRuntimeId,
+  type CoastingTapParityField,
+  type CoastingTapMetrics,
+  type CoastingTapOutcome,
+  type CoastingTapParityMismatch,
+  type XcodeSimctlProbeConfig,
+  type CoastingTapParityABOptions,
+  type CoastingTapParityABReport,
+} from './interaction-parity-ab';

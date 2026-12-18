@@ -294,6 +294,8 @@ export interface BrowserScrollController {
   handleTouchStart(y: number, timestampMs?: number): ScrollMomentumState;
   handleTouchMove(y: number, timestampMs?: number): ScrollMomentumState;
   handleTouchEnd(timestampMs?: number): ScrollMomentumState;
+  isCoasting(): boolean;
+  arrest(y?: number, timestampMs?: number): ScrollMomentumState;
   step(dtMs?: number): ScrollMomentumState;
   setBounds(maxScroll: number, viewportSize?: number): void;
   reset(offset?: number): void;
@@ -382,10 +384,28 @@ export function createBrowserScrollController(
     handleTouchEnd(timestampMs = Date.now()): ScrollMomentumState {
       const idleMs = Math.max(0, timestampMs - lastTouchTs);
       const releaseVelocity = idleMs > 120 ? 0 : trackedVelocity;
+      const inBounds = state.offset >= state.minScroll && state.offset <= state.maxScroll;
       state = {
         ...state,
         velocity: releaseVelocity,
-        settled: false,
+        settled: releaseVelocity === 0 && inBounds,
+        dragging: false,
+      };
+      return { ...state };
+    },
+    isCoasting(): boolean {
+      return !state.settled && !state.dragging && Math.abs(state.velocity) > 0;
+    },
+    arrest(y?: number, timestampMs = Date.now()): ScrollMomentumState {
+      if (typeof y === 'number') {
+        lastTouchY = y;
+        lastTouchTs = timestampMs;
+      }
+      trackedVelocity = 0;
+      state = {
+        ...state,
+        velocity: 0,
+        settled: true,
         dragging: false,
       };
       return { ...state };
@@ -504,6 +524,7 @@ export async function createBrowserLandmarksRuntime(options?: {
     viewportSize: height,
   });
   let scrollY = 0;
+  let arrestedCoastingTap = false;
   let lastPayload: SwiftUIScenePayload = wasmHandle.render();
   let lastLayoutTree: any = null;
   const interactionLog: Array<{ action: string; detail: string; screen: string; ts: number }> = [];
@@ -736,28 +757,48 @@ export async function createBrowserLandmarksRuntime(options?: {
       return buildFrame(lastPayload);
     },
     handleTouchStart(y: number, timestampMs?: number): void {
-      scrollController.handleTouchStart(y, timestampMs);
+      if (scrollController.isCoasting()) {
+        const st = scrollController.arrest(y, timestampMs);
+        scrollY = st.offset;
+        arrestedCoastingTap = true;
+      } else {
+        arrestedCoastingTap = false;
+        scrollController.handleTouchStart(y, timestampMs);
+      }
     },
     handleTouchMove(y: number, timestampMs?: number): BrowserRenderResult {
+      arrestedCoastingTap = false;
       const st = scrollController.handleTouchMove(y, timestampMs);
       scrollY = st.offset;
       return buildFrame(lastPayload);
     },
     handleTouchEnd(timestampMs?: number): BrowserRenderResult {
+      if (arrestedCoastingTap) {
+        const st = scrollController.arrest();
+        scrollY = st.offset;
+        return buildFrame(lastPayload);
+      }
       const st = scrollController.handleTouchEnd(timestampMs);
       scrollY = st.offset;
       return buildFrame(lastPayload);
     },
     stepScroll(dtMs = 16.6667): BrowserRenderResult | null {
       const before = scrollController.getState();
-      if (before.settled || before.dragging) return null;
+      if (before.settled || before.dragging) {
+        if (!before.dragging) {
+          arrestedCoastingTap = false;
+        }
+        return null;
+      }
       const after = scrollController.step(dtMs);
       scrollY = after.offset;
       return buildFrame(lastPayload);
     },
     isScrolling(): boolean {
-      const st = scrollController.getState();
-      return !st.settled && !st.dragging;
+      return scrollController.isCoasting();
+    },
+    getScrollState(): ScrollMomentumState {
+      return scrollController.getState();
     },
     handleTap(x: number, y: number): BrowserRenderResult | null {
       if (!lastLayoutTree) return null;
@@ -773,6 +814,7 @@ export async function createBrowserLandmarksRuntime(options?: {
           tid === 'favorites-only-switch-wrapper' ||
           tid === 'row-favorites-toggle'
         ) {
+          arrestedCoastingTap = false;
           return this.toggleFavorites();
         }
 
@@ -781,15 +823,34 @@ export async function createBrowserLandmarksRuntime(options?: {
           tid === 'detail-back-button-wrapper' ||
           tid === 'detail-back-chevron'
         ) {
+          arrestedCoastingTap = false;
           return this.navigateBack();
         }
 
         if (tid.startsWith('landmark-row-')) {
+          if (scrollController.isCoasting() || arrestedCoastingTap) {
+            if (scrollController.isCoasting()) {
+              const st = scrollController.arrest();
+              scrollY = st.offset;
+            }
+            arrestedCoastingTap = false;
+            return null;
+          }
           const name = extractFirstText(hit);
           if (name && landmarkByName.has(name)) {
             return this.selectLandmark(landmarkByName.get(name)!.id);
           }
         }
+      }
+      const tappedListArea = hits.some(
+        (h) => h.testID === 'landmarks-list-card-wrapper' || h.testID === 'detail-content-vstack'
+      );
+      if (tappedListArea && (scrollController.isCoasting() || arrestedCoastingTap)) {
+        if (scrollController.isCoasting()) {
+          const st = scrollController.arrest();
+          scrollY = st.offset;
+        }
+        arrestedCoastingTap = false;
       }
       return null;
     },
@@ -1605,6 +1666,9 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   const gestureLog: string[] = [];
   let activePointerHitTestID: string | null = null;
   let pointerDownOnList = false;
+  let arrestedCoastingTap = false;
+  let lastActivatedRowId: string | null = null;
+  let rowActivationCount = 0;
 
   const gestureRecognizer = new GestureRecognizer({
     onTap: (e) => {
@@ -2384,6 +2448,8 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         modalOpen,
         alertOpen,
         backgroundTapCount,
+        lastActivatedRowId,
+        rowActivationCount,
         tapCount,
         longPressCount,
         lastSwipeDirection,
@@ -2461,16 +2527,19 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
 
     // Overlay hit handling (strictly respects trapsHitTest from hitTest())
     if (hitHasId('c1-modal-sheet-backdrop') || hitHasId('c1-modal-dismiss-btn')) {
+      arrestedCoastingTap = false;
       modalOpen = false;
       focusManager.blur(currentFocused);
       return buildScene();
     }
     if (hitHasId('c1-alert-dialog-backdrop') || hitHasId('ios-alert-btn-0') || hitHasId('ios-alert-btn-1')) {
+      arrestedCoastingTap = false;
       alertOpen = false;
       focusManager.blur(currentFocused);
       return buildScene();
     }
     if (modalOpen || alertOpen) {
+      arrestedCoastingTap = false;
       for (const n of hitAncestors) {
         if (typeof n.onPress === 'function') {
           n.onPress({ x, y, frameNumber });
@@ -2482,6 +2551,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
 
     // Virtual iOS keyboard overlay key handling (keeps TextInput focused)
     if (hitAncestors.some((n) => isVirtualKeyboardNodeTestId(n.testID))) {
+      arrestedCoastingTap = false;
       for (const n of hitAncestors) {
         const action = resolveVirtualKeyboardKeyTap(n.testID, { shifted: kbdShifted });
         if (!action) continue;
@@ -2504,6 +2574,21 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         return buildScene();
       }
       return buildScene();
+    }
+
+    // Coasting-tap arrest parity: tapping inside a coasting list arrests deceleration
+    // and suppresses row activation for that gesture.
+    if (hitHasId('c1-flatlist')) {
+      if (scrollController.isCoasting() || arrestedCoastingTap) {
+        if (scrollController.isCoasting()) {
+          const st = scrollController.arrest();
+          scrollY = st.offset;
+        }
+        arrestedCoastingTap = false;
+        return null;
+      }
+    } else {
+      arrestedCoastingTap = false;
     }
 
     if (hitHasId('c1-search-input')) {
@@ -2551,6 +2636,20 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
       return buildScene();
     }
 
+    const rowHit =
+      hitAncestors.find(
+        (n) => typeof n.testID === 'string' && n.testID.startsWith('c1-row-')
+      ) ??
+      (hitHasId('c1-flatlist')
+        ? collectHitPath(lastLayoutTree, x, y).find(
+            (n) => typeof n.testID === 'string' && n.testID.startsWith('c1-row-')
+          )
+        : undefined);
+    if (rowHit) {
+      lastActivatedRowId = rowHit.testID;
+      rowActivationCount += 1;
+    }
+
     backgroundTapCount += 1;
     return buildScene();
   }
@@ -2585,7 +2684,16 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
           ? 'c1-gesture-pad'
           : null;
       if (pointerDownOnList) {
-        scrollController.handleTouchStart(y, timestampMs);
+        if (scrollController.isCoasting()) {
+          const st = scrollController.arrest(y, timestampMs);
+          scrollY = st.offset;
+          arrestedCoastingTap = true;
+        } else {
+          arrestedCoastingTap = false;
+          scrollController.handleTouchStart(y, timestampMs);
+        }
+      } else {
+        arrestedCoastingTap = false;
       }
       if (activePointerHitTestID) {
         gestureRecognizer.pointerDown(x, y, timestampMs);
@@ -2594,6 +2702,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     },
     handlePointerMove(x: number, y: number, timestampMs = Date.now()): BrowserRenderResult | null {
       if (pointerDownOnList) {
+        arrestedCoastingTap = false;
         const st = scrollController.handleTouchMove(y, timestampMs);
         scrollY = st.offset;
         return buildScene();
@@ -2607,8 +2716,13 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     handlePointerUp(x: number, y: number, timestampMs = Date.now()): BrowserRenderResult | null {
       let changed = false;
       if (pointerDownOnList) {
-        const st = scrollController.handleTouchEnd(timestampMs);
-        scrollY = st.offset;
+        if (arrestedCoastingTap) {
+          const st = scrollController.arrest();
+          scrollY = st.offset;
+        } else {
+          const st = scrollController.handleTouchEnd(timestampMs);
+          scrollY = st.offset;
+        }
         pointerDownOnList = false;
         changed = true;
       }
@@ -2621,6 +2735,7 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     },
     handlePointerCancel(timestampMs = Date.now()): BrowserRenderResult | null {
       pointerDownOnList = false;
+      arrestedCoastingTap = false;
       if (activePointerHitTestID) {
         gestureRecognizer.pointerCancel(timestampMs);
         activePointerHitTestID = null;
@@ -2641,10 +2756,21 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
     },
     stepScroll(dtMs = 16.6667): BrowserRenderResult | null {
       const before = scrollController.getState();
-      if (before.settled || before.dragging) return null;
+      if (before.settled || before.dragging) {
+        if (!pointerDownOnList && !before.dragging) {
+          arrestedCoastingTap = false;
+        }
+        return null;
+      }
       const after = scrollController.step(dtMs);
       scrollY = after.offset;
       return buildScene();
+    },
+    isScrolling(): boolean {
+      return scrollController.isCoasting();
+    },
+    getScrollState(): ScrollMomentumState {
+      return scrollController.getState();
     },
     getInteractiveRects,
     setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
@@ -2678,6 +2804,8 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         scrollY: Math.round(scrollY),
         modalOpen,
         alertOpen,
+        lastActivatedRowId,
+        rowActivationCount,
         longPressCount,
         lastSwipeDirection,
         theme: { ...theme },
