@@ -49,6 +49,7 @@ import { handleMapTileProxyRequest } from '../../core/src/map-renderer.ts';
 import {
   buildSwiftWasmProjectAsync,
   SwiftWasmBuildError,
+  type EmbeddedSwiftMode,
   type SwiftWasmBuildResult,
 } from '../../core/src/swiftwasm-builder.ts';
 import {
@@ -138,12 +139,12 @@ const RUNTIME_ENGINE = detectRuntimeEngine();
 const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIME_ENGINE.mode})
 
 Usage:
-  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] Auto-detect Tauri, RN/Expo, SwiftUI, or Android/Compose project and launch live simulator with HMR
-  openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] Build self-contained static browser export (zero /ws server)
+  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, or Android/Compose project and launch live simulator with HMR
+  openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--embedded off|auto|force] Build self-contained static browser export (zero /ws server)
   openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] Serve static preview under /previews/<id>/ with CDN cache headers
   openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--dry-run] Upload static preview via pure-Bun AWS SigV4
   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
-  openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]             Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
+  openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force] [--embedded off|auto|force] Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
   openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
   openpeach verify [dir] --native [--platform ios] [--remote <url> --token <secret>]    Run on-demand native simulator verification (local macOS or BYO Remote Mac)
   openpeach worker --token <secret> [--port 4789] [--host 127.0.0.1]                    Start BYO Remote Mac native verification worker daemon
@@ -168,6 +169,7 @@ type RunProjectContext =
       swiftScan: ScannedSwiftUIProject;
       swiftBuild: SwiftWasmBuildResult;
       hmr: boolean;
+      embeddedMode?: EmbeddedSwiftMode;
     }
   | {
       kind: 'android' | 'tauri';
@@ -178,7 +180,7 @@ type RunProjectContext =
     };
 
 const RUN_USAGE =
-  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop]';
+  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force]';
 
 const VALID_TARGETS: readonly TargetPlatform[] = [
   'demo',
@@ -224,6 +226,39 @@ function parseFlagValue(cliArgs: string[], flagName: string): string | undefined
     }
   }
   return undefined;
+}
+
+function parseEmbeddedModeArg(cliArgs: string[]): {
+  embeddedMode: EmbeddedSwiftMode | undefined;
+  remainingArgs: string[];
+} {
+  let embeddedMode: EmbeddedSwiftMode | undefined;
+  const remainingArgs: string[] = [];
+  for (let i = 0; i < cliArgs.length; i++) {
+    const arg = cliArgs[i]!;
+    let raw: string | undefined;
+    if (arg === '--embedded') {
+      const next = cliArgs[i + 1];
+      if (!next || next.startsWith('-')) {
+        console.error('Error: Missing value for --embedded. Expected one of: off, auto, force.');
+        process.exit(1);
+      }
+      raw = next;
+      i += 1;
+    } else if (arg.startsWith('--embedded=')) {
+      raw = arg.slice('--embedded='.length);
+    } else {
+      remainingArgs.push(arg);
+      continue;
+    }
+    const normalized = raw.trim().toLowerCase();
+    if (normalized !== 'off' && normalized !== 'auto' && normalized !== 'force') {
+      console.error(`Error: Invalid --embedded "${raw}". Expected one of: off, auto, force.`);
+      process.exit(1);
+    }
+    embeddedMode = normalized;
+  }
+  return { embeddedMode, remainingArgs };
 }
 
 function parseTargetArg(cliArgs: string[]): TargetPlatform {
@@ -579,10 +614,25 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   await installSkiaTextMeasurer();
   runReplay(filePath);
 } else if (cmd === 'run') {
-  const { dirArg, port, hmr, devicePreset, deviceExplicit } = parseRunArgs(args);
-  await runProject(dirArg, { port, hmr, devicePreset, deviceExplicit });
+  const { dirArg, port, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(args);
+  await runProject(dirArg, { port, hmr, devicePreset, deviceExplicit, embeddedMode });
 } else if (cmd === 'build') {
-  await runBuildCommand(args);
+  const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
+  const prevEmbeddedEnv = process.env.OPENPEACH_EMBEDDED_MODE;
+  if (embeddedMode !== undefined) {
+    process.env.OPENPEACH_EMBEDDED_MODE = embeddedMode;
+  }
+  try {
+    await runBuildCommand(remainingArgs);
+  } finally {
+    if (embeddedMode !== undefined) {
+      if (prevEmbeddedEnv === undefined) {
+        delete process.env.OPENPEACH_EMBEDDED_MODE;
+      } else {
+        process.env.OPENPEACH_EMBEDDED_MODE = prevEmbeddedEnv;
+      }
+    }
+  }
 } else if (cmd === 'share') {
   await runShareCommand(args);
 } else if (cmd === 'verify') {
@@ -600,14 +650,15 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const watchDir = parseFlagValue(args, '--watch');
   await runServe(Number.isFinite(port) ? port : 4173, target, devicePreset, watchDir);
 } else if (cmd === 'build-swiftwasm') {
+  const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
   const projectDir =
-    parseFlagValue(args, '--project') ??
-    parseFlagValue(args, '--package') ??
+    parseFlagValue(remainingArgs, '--project') ??
+    parseFlagValue(remainingArgs, '--package') ??
     path.join(REPO_ROOT, 'external-apps/SwiftUI-Landmarks');
   const outWasm =
-    parseFlagValue(args, '--out') ?? path.join(WEB_PUBLIC_DIR, 'openpeach_landmarks.wasm');
-  const forceRebuild = args.includes('--force');
-  await runBuildSwiftWasm(projectDir, outWasm, forceRebuild);
+    parseFlagValue(remainingArgs, '--out') ?? path.join(WEB_PUBLIC_DIR, 'openpeach_landmarks.wasm');
+  const forceRebuild = remainingArgs.includes('--force');
+  await runBuildSwiftWasm(projectDir, outWasm, forceRebuild, embeddedMode);
 } else {
   console.error(`Unknown command "${cmd}".\n\n${CLI_USAGE}`);
   process.exit(1);
@@ -619,11 +670,13 @@ function parseRunArgs(cliArgs: string[]): {
   hmr: boolean;
   devicePreset: DevicePreset;
   deviceExplicit: boolean;
+  embeddedMode?: EmbeddedSwiftMode;
 } {
+  const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(cliArgs);
   let dirArg: string | undefined;
   const valueFlags = new Set(['--port', '--device']);
-  for (let i = 0; i < cliArgs.length; i++) {
-    const arg = cliArgs[i]!;
+  for (let i = 0; i < remainingArgs.length; i++) {
+    const arg = remainingArgs[i]!;
     if (valueFlags.has(arg)) {
       i += 1;
       continue;
@@ -645,17 +698,17 @@ function parseRunArgs(cliArgs: string[]): {
     process.exit(1);
   }
 
-  const rawPort = parseFlagValue(cliArgs, '--port');
+  const rawPort = parseFlagValue(remainingArgs, '--port');
   const parsedPort = rawPort !== undefined ? Number(rawPort) : 4173;
   if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
     console.error(`Error: Invalid --port "${rawPort}". Expected an integer between 0 and 65535.\n${RUN_USAGE}`);
     process.exit(1);
   }
 
-  const hmr = !cliArgs.includes('--no-hmr');
-  const deviceExplicit = cliArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
-  const devicePreset = parseDeviceArg(cliArgs);
-  return { dirArg, port: parsedPort, hmr, devicePreset, deviceExplicit };
+  const hmr = !remainingArgs.includes('--no-hmr');
+  const deviceExplicit = remainingArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
+  const devicePreset = parseDeviceArg(remainingArgs);
+  return { dirArg, port: parsedPort, hmr, devicePreset, deviceExplicit, embeddedMode };
 }
 
 function getMimeTypeForAsset(filePath: string): string {
@@ -712,7 +765,13 @@ function serveWasmResponse(req: Request, absPath: string): Response {
 
 async function runProject(
   dirArg: string,
-  options: { port: number; hmr: boolean; devicePreset: DevicePreset; deviceExplicit: boolean }
+  options: {
+    port: number;
+    hmr: boolean;
+    devicePreset: DevicePreset;
+    deviceExplicit: boolean;
+    embeddedMode?: EmbeddedSwiftMode;
+  }
 ) {
   const resolvedDir = path.resolve(dirArg);
   if (!fs.existsSync(resolvedDir)) {
@@ -797,6 +856,7 @@ async function runProject(
     try {
       swiftBuild = await buildSwiftWasmProjectAsync(resolvedDir, {
         workspaceRoot: REPO_ROOT,
+        embeddedMode: options.embeddedMode,
       });
     } catch (err) {
       if (err instanceof SwiftWasmBuildError) {
@@ -810,12 +870,21 @@ async function runProject(
       process.exit(1);
     }
 
+    if (swiftBuild.embeddedFallbackReason) {
+      console.warn(`[openpeach] SwiftWasm profile=standard (${swiftBuild.embeddedFallbackReason})`);
+    } else if (swiftBuild.resolvedProfile === 'embedded') {
+      console.log(
+        `[openpeach] SwiftWasm profile=embedded (${(swiftBuild.wasmBytesSize / 1024).toFixed(1)} KB raw)`
+      );
+    }
+
     await runServe(options.port, 'demo', options.devicePreset, undefined, {
       kind: 'swiftui',
       projectDir: resolvedDir,
       swiftScan,
       swiftBuild,
       hmr: options.hmr,
+      embeddedMode: options.embeddedMode,
     });
     return;
   }
@@ -852,20 +921,32 @@ async function runProject(
   process.exit(1);
 }
 
-async function runBuildSwiftWasm(projectDir: string, outWasmPath: string, forceRebuild = false) {
+async function runBuildSwiftWasm(
+  projectDir: string,
+  outWasmPath: string,
+  forceRebuild = false,
+  embeddedMode?: EmbeddedSwiftMode
+) {
   try {
     const result = await buildSwiftWasmProjectAsync(projectDir, {
       workspaceRoot: REPO_ROOT,
       outWasmPath,
       forceRebuild,
+      embeddedMode,
     });
     const rawBytes = fs.statSync(result.wasmPath).size;
     const gzipBytes = Bun.gzipSync(new Uint8Array(fs.readFileSync(result.wasmPath))).byteLength;
     const elapsedSec = (result.durationMs / 1000).toFixed(2);
     const cacheTag = result.cacheHit ? 'CACHE HIT' : 'BUILT';
+    const profileTag = result.resolvedProfile ?? 'standard';
+    const fmtSize = (bytes: number) =>
+      bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(2)} MB`;
     console.log(
-      `${cacheTag} ${result.wasmPath} (raw=${(rawBytes / 1048576).toFixed(2)} MB, gzip=${(gzipBytes / 1048576).toFixed(2)} MB, ${elapsedSec}s)`
+      `${cacheTag} ${result.wasmPath} (profile=${profileTag}, raw=${fmtSize(rawBytes)}, gzip=${fmtSize(gzipBytes)}, ${elapsedSec}s)`
     );
+    if (result.embeddedFallbackReason) {
+      console.warn(`[openpeach] Embedded Swift fallback: ${result.embeddedFallbackReason}`);
+    }
   } catch (err) {
     if (err instanceof SwiftWasmBuildError) {
       console.error(err.message);
@@ -2046,7 +2127,11 @@ async function runServe(
 
   if (runContext?.kind === 'swiftui' && runContext.hmr) {
     const swiftRebuilds = createRebuildScheduler({
-      build: () => buildSwiftWasmProjectAsync(runContext.projectDir, { workspaceRoot: REPO_ROOT }),
+      build: () =>
+        buildSwiftWasmProjectAsync(runContext.projectDir, {
+          workspaceRoot: REPO_ROOT,
+          embeddedMode: runContext.embeddedMode,
+        }),
       onBuilt(rebuilt, changedFile) {
         refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
         swiftReloadVersion += 1;
