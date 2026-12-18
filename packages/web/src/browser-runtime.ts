@@ -23,7 +23,6 @@ import {
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
 import { createSkiaTextMeasurer } from '../../core/src/skia-text-measurer.ts';
-import { SwiftDataHostStore } from '../../core/src/swiftdata-host.ts';
 import {
   buildCaptureFilename,
   DESKTOP_TOOLBAR_PRESETS,
@@ -93,7 +92,6 @@ import {
   type ThemeEnvironment,
 } from '../../core/src/theme-tokens.ts';
 import {
-  createDefaultOpenPeachHostImports,
   createIndexedDBWasmByteCache,
   instantiateSwiftWasmApp,
   instantiateSwiftWasmLandmarks,
@@ -101,6 +99,7 @@ import {
   sanitizePreviewId,
   WASM_CACHE_DB_NAME,
   WASM_CACHE_STORE_NAME,
+  type OpenPeachHostImports,
   type SwiftWasmBootTelemetry,
   type SwiftWasmImageInfoEntry,
   type SwiftWasmLandmarksHandle,
@@ -132,11 +131,13 @@ import {
   ExpoImagePicker,
   ExpoLocation,
   Linking,
+} from '../../react-native/src/runtime/expo-core.ts';
+import {
   mockBridgeBus,
   resetMockBridgeBus,
   type BridgePermissionKey,
   type ImagePickerAsset,
-} from '../../react-native/src/runtime/expo-core.ts';
+} from '../../react-native/src/runtime/mock-bus.ts';
 import {
   AsyncStorage,
   SecureStore,
@@ -5332,26 +5333,14 @@ export async function createBrowserReactNativeAppRuntime(
   };
 }
 
-export interface BrowserStaticSwiftWasmRuntimeOptions {
-  wasmUrl: string;
-  previewId?: string;
-  appName?: string;
-  device?: DevicePresetId | DevicePreset;
-  width?: number;
-  height?: number;
-  colorScheme?: ColorScheme;
-  dynamicTypeScale?: number;
-  files?: Record<string, string | Uint8Array>;
-  expectedEtag?: string | null;
-  cache?: WasmByteCacheStore | null;
-}
-
 /**
- * `openpeach_host` imports for static SwiftWasm exports: every host call is logged to
- * `MockBridgeBus` (with the current mock state as its result) and returns 0.
+ * `openpeach_host` imports for static SwiftWasm exports: every bridge call is logged to
+ * `MockBridgeBus` (with the current mock state as its result) and returns 0. Framework imports
+ * (`op_commit`, `op_screen_metrics`, `op_text_measure`, ...) are left to the SwiftWasm runtime,
+ * which merges these overrides over its own.
  */
 export function createStaticSwiftWasmHostImports(previewId: string) {
-  return createDefaultOpenPeachHostImports({
+  return {
     db_exec: () => {
       mockBridgeBus.recordCall({
         module: 'storage',
@@ -5402,225 +5391,24 @@ export function createStaticSwiftWasmHostImports(previewId: string) {
       });
       return 0;
     },
-  });
+  } satisfies Partial<OpenPeachHostImports>;
 }
 
-/**
- * Self-contained browser SwiftWasm runtime for `openpeach build` static exports.
- * Loads the compiled `.wasm` from a `baseUrl`-relative path, wires `SwiftDataHost`
- * (IndexedDB backend scoped by `previewId`) and `MockBridgeBus` into `openpeach_host`,
- * and renders/handles taps completely offline without `/ws`.
- */
-export async function createBrowserStaticSwiftWasmRuntime(
-  options: BrowserStaticSwiftWasmRuntimeOptions
-) {
-  await ensureBrowserSkiaTextMeasurer();
-  const bootStartMs =
-    typeof performance !== 'undefined' && typeof performance.now === 'function'
-      ? performance.now()
-      : Date.now();
-  const sanitizedPreviewId = sanitizePreviewId(options.previewId || 'default') || 'default';
-  (globalThis as any).__OPENPEACH_PREVIEW_ID__ = sanitizedPreviewId;
-
-  let activePreset = resolveDevicePreset(options.device);
-  let width = options.width ?? activePreset.width;
-  let height = options.height ?? activePreset.height;
-  let theme: ThemeEnvironment = normalizeThemeEnvironment({
-    colorScheme: options.colorScheme,
-    dynamicTypeScale: options.dynamicTypeScale,
-  });
-
-  const swiftDataHost = new SwiftDataHostStore({
-    previewId: sanitizedPreviewId,
-    backend: typeof indexedDB !== 'undefined' ? 'indexeddb' : 'memory',
-  });
-  if (typeof (swiftDataHost as any).ready === 'function') {
-    await (swiftDataHost as any).ready();
-  }
-
-  const wasmCache =
-    options.cache !== undefined
-      ? options.cache
-      : createIndexedDBWasmByteCache({ previewId: sanitizedPreviewId });
-
-  const loadedWasm = await loadSwiftWasmWithCache({
-    url: options.wasmUrl,
-    expectedEtag: options.expectedEtag,
-    cache: wasmCache,
-    revalidateEtag: false,
-  });
-
-  const hostImports = createStaticSwiftWasmHostImports(sanitizedPreviewId);
-
-  const instStartMs =
-    typeof performance !== 'undefined' && typeof performance.now === 'function'
-      ? performance.now()
-      : Date.now();
-
-  const wasmHandle = await instantiateSwiftWasmLandmarks({
-    wasmModule: loadedWasm.module,
-    wasmBytes: loadedWasm.module ? undefined : loadedWasm.bytes,
-    files: options.files ?? {},
-    hostImports,
-  });
-
-  const instDurationMs =
-    (typeof performance !== 'undefined' && typeof performance.now === 'function'
-      ? performance.now()
-      : Date.now()) - instStartMs;
-
-  let frameNumber = 0;
-  let scrollY = 0;
-  let lastPayload: SwiftUIScenePayload = wasmHandle.hasCommitChannel()
-    ? {
-        sdk: 'OpenPeachSDK',
-        app: options.appName || 'swiftui-static',
-        screen: options.appName || 'swiftui-static',
-        root: { type: 'view', children: [] },
-      }
-    : wasmHandle.render(width, height, activePreset.scale);
-  let lastLayoutTree: any = null;
-  const scrollController = createBrowserScrollController({
-    minScroll: 0,
-    maxScroll: 480,
-    viewportSize: height,
-  });
-
-  const bootTelemetry: SwiftWasmBootTelemetry = {
-    ...loadedWasm.telemetry,
-    wasmCompileMs: Number(
-      (loadedWasm.telemetry.cacheHit
-        ? instDurationMs
-        : loadedWasm.telemetry.wasmCompileMs + instDurationMs
-      ).toFixed(2)
-    ),
-    firstFrameMs: Number(
-      (
-        (typeof performance !== 'undefined' && typeof performance.now === 'function'
-          ? performance.now()
-          : Date.now()) - bootStartMs
-      ).toFixed(2)
-    ),
-  };
-
-  if (typeof window !== 'undefined') {
-    (window as any).__OPENPEACH_WASM_TELEMETRY__ = { ...bootTelemetry };
-  }
-
-  function buildFrame(payload: SwiftUIScenePayload): BrowserRenderResult {
-    lastPayload = payload;
-    frameNumber += 1;
-    let lowered: any;
-    if (wasmHandle.hasCommitChannel()) {
-      if (wasmHandle.getCommitApplier().sequence === 0) {
-        wasmHandle.runLoopTick();
-      }
-      lowered = wasmHandle.getCommitScene() ?? { type: 'View', style: { width, height }, children: [] };
-    } else {
-      lowered = { type: 'View', style: { width, height }, children: [] };
+/** Rects of every node with a `testID` in a laid-out scene, keyed by `testID`. */
+function collectInteractiveRects(tree: any): Record<string, { x: number; y: number; width: number; height: number }> {
+  const rects: Record<string, { x: number; y: number; width: number; height: number }> = {};
+  const visit = (node: any) => {
+    if (!node || typeof node !== 'object') return;
+    const r = node.presentationRect || node.modelRect;
+    if (typeof node.testID === 'string' && node.testID.length > 0 && r) {
+      rects[node.testID] = { x: r.x, y: r.y, width: r.width, height: r.height };
     }
-    const laidOut = computeLayout(lowered, { x: 0, y: 0, width, height }, { theme });
-    lastLayoutTree = laidOut;
-    const accessibilityTree = buildAccessibilityTree(laidOut);
-    const sceneHash = hashString(
-      JSON.stringify({
-        frameNumber,
-        previewId: sanitizedPreviewId,
-        screen: payload.screen,
-        scrollY,
-        colorScheme: theme.colorScheme,
-        dynamicTypeScale: theme.dynamicTypeScale,
-        a11yCount: accessibilityTree?.children?.length ?? 0,
-      })
-    );
-
-    return {
-      target: 'swiftui-static',
-      screen: payload.screen || options.appName || 'swiftui-static',
-      scene: laidOut,
-      accessibilityTree,
-      frameNumber,
-      sceneHash,
-      state: {
-        mode: 'static',
-        platform: 'swiftui',
-        previewId: sanitizedPreviewId,
-        appName: options.appName || 'swiftui-static',
-        device: activePreset.id,
-        theme,
-        scrollY,
-        swiftDataBackend: swiftDataHost.backend,
-      },
-    };
-  }
-
-  function getInteractiveRects(): Record<string, { x: number; y: number; width: number; height: number }> {
-    const rects: Record<string, { x: number; y: number; width: number; height: number }> = {};
-    const visit = (node: any) => {
-      if (!node || typeof node !== 'object') return;
-      const r = node.presentationRect || node.modelRect;
-      if (typeof node.testID === 'string' && node.testID.length > 0 && r) {
-        rects[node.testID] = { x: r.x, y: r.y, width: r.width, height: r.height };
-      }
-      if (Array.isArray(node.children)) {
-        for (const ch of node.children) visit(ch);
-      }
-    };
-    visit(lastLayoutTree);
-    return rects;
-  }
-
-  return {
-    swiftDataHost,
-    bootTelemetry,
-    getInteractiveRects,
-    getSnapshot(): BrowserRenderResult {
-      return buildFrame(wasmHandle.render(width, height, activePreset.scale));
-    },
-    tap(x: number, y: number): BrowserRenderResult {
-      let targetTestId: string | undefined;
-      if (lastLayoutTree) {
-        const hitPath = collectHitPath(lastLayoutTree, x, y);
-        for (let i = hitPath.length - 1; i >= 0; i--) {
-          if (typeof hitPath[i]?.testID === 'string' && hitPath[i].testID.length > 0) {
-            targetTestId = hitPath[i].testID;
-            break;
-          }
-        }
-      }
-      if (wasmHandle.hasGenericCAbi()) {
-        const evRes = wasmHandle.dispatchEvent({
-          type: 'tap',
-          x,
-          y,
-          testID: targetTestId ?? '',
-        });
-        if (evRes.ok) {
-          return buildFrame(evRes.scene);
-        }
-      }
-      return buildFrame(wasmHandle.render(width, height, activePreset.scale));
-    },
-    scrollBy(deltaY: number): BrowserRenderResult {
-      const next = scrollController.handleWheel(deltaY);
-      scrollY = Math.round(next.offset);
-      return buildFrame(lastPayload);
-    },
-    setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
-      activePreset = resolveDevicePreset(nextDevice);
-      width = activePreset.width;
-      height = activePreset.height;
-      scrollController.setBounds(480, height);
-      return buildFrame(wasmHandle.render(width, height, activePreset.scale));
-    },
-    setTheme(patch: { colorScheme?: ColorScheme; dynamicTypeScale?: number }): BrowserRenderResult {
-      theme = normalizeThemeEnvironment({
-        colorScheme: patch.colorScheme ?? theme.colorScheme,
-        dynamicTypeScale: patch.dynamicTypeScale ?? theme.dynamicTypeScale,
-      });
-      return buildFrame(lastPayload);
-    },
+    if (Array.isArray(node.children)) {
+      for (const ch of node.children) visit(ch);
+    }
   };
+  visit(tree);
+  return rects;
 }
 
 export function createDeferredPackLoader(
@@ -5655,6 +5443,8 @@ export interface BrowserFrameworkRuntimeOptions {
   deferredPackManifestUrl?: string;
   /** Optional expected manifest SHA-256 hash to guard against stale/mismatched deferred packs. */
   expectedDeferredPackManifestSha256?: string;
+  /** `openpeach_host` bridge imports merged over the runtime's own (e.g. `createStaticSwiftWasmHostImports`). */
+  hostImports?: Partial<OpenPeachHostImports>;
 }
 
 /**
@@ -5717,6 +5507,7 @@ export async function createBrowserFrameworkRuntime(
     resolveImageInfo: options.resolveImageInfo,
     registerFont: options.registerFont,
     deferredPackLoader,
+    hostImports: options.hostImports,
   });
 
   // Flush the initial run-loop turn so the SDK commits its first layer tree.
@@ -5730,6 +5521,7 @@ export async function createBrowserFrameworkRuntime(
         : Date.now()) / 1000);
 
   let frameNumber = 0;
+  let lastLayoutTree: any = null;
 
   function buildFrame(presentationTime?: number): BrowserRenderResult {
     frameNumber += 1;
@@ -5749,6 +5541,7 @@ export async function createBrowserFrameworkRuntime(
       children: [],
     };
     const laidOut = computeLayout(sceneInput, { x: 0, y: 0, width, height }, { theme });
+    lastLayoutTree = laidOut;
     const accessibilityTree = buildAccessibilityTree(laidOut);
     const sceneHash = hashString(
       JSON.stringify({
@@ -5818,6 +5611,7 @@ export async function createBrowserFrameworkRuntime(
       return deferredPackLoader.fetchChunk(entryName);
     },
     bootTelemetry: wasmHandle.getBootTelemetry(),
+    getInteractiveRects: () => collectInteractiveRects(lastLayoutTree),
     getSnapshot(presentationTime?: number): BrowserRenderResult {
       return buildFrame(presentationTime);
     },
@@ -5910,8 +5704,8 @@ if (typeof window !== 'undefined') {
     createBrowserC1ShowcaseRuntime,
     createBrowserC3DemoRuntime,
     createBrowserReactNativeAppRuntime,
-    createBrowserStaticSwiftWasmRuntime,
     createBrowserFrameworkRuntime,
+    createStaticSwiftWasmHostImports,
     createBrowserScrollController,
     createIndexedDBWasmByteCache,
     loadSwiftWasmWithCache,

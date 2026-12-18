@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import React from 'react';
 import { resolveDevicePreset } from '../../core/src/index.ts';
+import { OP_COMMIT } from '../../core/src/scene-commit-format.ts';
+import { instantiateSwiftWasmApp } from '../../core/src/swiftwasm-runtime.ts';
 import { Text, View } from '../../react-native/src/index.ts';
 import { mockBridgeBus, resetMockBridgeBus } from '../../react-native/src/runtime/mock-bus.ts';
 import {
@@ -63,4 +65,41 @@ describe('static SwiftWasm host imports', () => {
     expect(log[0]!.args).toEqual([{ previewId: 'preview-a' }]);
     expect(log[1]!.result).toEqual(mockBridgeBus.getState().blePeripherals);
   });
+
+  test('leave framework imports to the runtime, so op_commit still reaches the scene', async () => {
+    const handle = await instantiateSwiftWasmApp({
+      wasmBytes: emptyCommitModule(),
+      hostImports: createStaticSwiftWasmHostImports('preview-a'),
+    });
+    handle.runLoopTick();
+    expect(handle.getCommitApplier().sequence).toBe(7);
+  });
 });
+
+/** A wasm module whose `op_run_loop_tick` sends one empty OPCM commit (sequence 7) through `openpeach_host.op_commit`. */
+function emptyCommitModule(): Uint8Array {
+  const u16 = (n: number) => [n & 0xff, n >>> 8];
+  const u32 = (n: number) => [...u16(n & 0xffff), ...u16(n >>> 16)];
+  const name = (s: string) => [s.length, ...new TextEncoder().encode(s)];
+  const section = (id: number, body: number[]) => [id, body.length, ...body];
+  const commit = [
+    ...u32(OP_COMMIT.MAGIC),
+    ...u16(OP_COMMIT.VERSION_MAJOR),
+    ...u16(OP_COMMIT.VERSION_MINOR),
+    ...u32(OP_COMMIT.HEADER_SIZE),
+    ...u32(OP_COMMIT.HEADER_SIZE),
+    ...u32(0),
+    ...u32(7),
+  ];
+  const tickBody = [0x00, 0x41, 0x00, 0x41, commit.length, 0x10, 0x00, 0x1a, 0x0b];
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, [0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x00]),
+    ...section(2, [0x01, ...name('openpeach_host'), ...name('op_commit'), 0x00, 0x00]),
+    ...section(3, [0x01, 0x01]),
+    ...section(5, [0x01, 0x00, 0x01]),
+    ...section(7, [0x02, ...name('memory'), 0x02, 0x00, ...name('op_run_loop_tick'), 0x00, 0x01]),
+    ...section(10, [0x01, tickBody.length, ...tickBody]),
+    ...section(11, [0x01, 0x00, 0x41, 0x00, 0x0b, commit.length, ...commit]),
+  ]);
+}

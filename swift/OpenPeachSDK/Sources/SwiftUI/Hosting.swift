@@ -74,6 +74,13 @@ public final class _OpenPeachInteractiveView: UIView {
     }
 }
 
+/// Collects presented sheets during a render pass so the hosting view can draw them above all of
+/// its content, as UIKit presents a sheet, rather than inside the view that declared them.
+@MainActor
+internal final class _SheetPresentationSink {
+    var presenters: [(_ screenSize: CGSize) -> UIView] = []
+}
+
 @MainActor
 internal final class _NavigationMetadataSink {
     var title: String?
@@ -445,6 +452,7 @@ internal struct _OpenPeachRenderContext {
     var dirtyObservationIDs: Set<StructuralID> = []
     weak var navigationController: UINavigationController?
     weak var navigationSink: _NavigationMetadataSink?
+    weak var sheetPresentationSink: _SheetPresentationSink? = nil
     var activeAnimation: Animation? = nil
     var isInitialRender: Bool = false
     weak var transitionSink: _TransitionRenderSink? = nil
@@ -3036,38 +3044,103 @@ extension _SheetModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let base = _renderAnyView(content, context: context.child("sheetBase"))
         guard isPresented.wrappedValue else { return base }
-
-        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+        if let sink = context.sheetPresentationSink {
+            sink.presenters.append { screenSize in _renderSheetLayer(in: screenSize, context: context) }
+            return base
+        }
+        // Rendered outside a hosting view: present over the declaring view instead.
+        let (container, _) = context.reuseOrCreateView(as: UIView.self) {
             UIView(frame: CGRect(origin: .zero, size: base.size))
         }
-        if reused && (abs(container.bounds.size.width - base.size.width) > 1e-4 || abs(container.bounds.size.height - base.size.height) > 1e-4) {
-            container.frame = CGRect(origin: container.frame.origin, size: base.size)
-        }
+        _setFrameIfChanged(container, to: CGRect(origin: container.frame.origin, size: base.size))
         _setFrameIfChanged(base.view, to: CGRect(origin: .zero, size: base.size))
+        _reconcileSubviews(of: container, desired: [base.view, _renderSheetLayer(in: base.size, context: context)])
+        return _RenderedNode(view: container, size: base.size)
+    }
 
-        var sheetCtx = context.child("sheet", proposedSize: base.size)
+    /// The dimming view and the sheet, sized to `size` and resting at the sheet's smallest detent.
+    @MainActor private func _renderSheetLayer(in size: CGSize, context: _OpenPeachRenderContext) -> UIView {
         let binding = isPresented
-        sheetCtx.environment.dismiss = DismissAction {
+        let dismiss = DismissAction {
             binding.wrappedValue = false
         }
-        let sheetNode = _renderAnyView(sheetContent(), context: sheetCtx)
-        let (sheetWrapper, wrapperReused) = context.reuseOrCreateView(
+        // The sheet's content declares its detents and grabber through preferences, so render it once at
+        // full height to read them, then again at the resting height when that is shorter.
+        func renderSheet(height: CGFloat) -> (node: _RenderedNode, preferences: _PreferenceRenderSink) {
+            var sheetCtx = context.child("sheet", proposedSize: CGSize(width: size.width, height: height))
+            sheetCtx.environment.dismiss = dismiss
+            let preferences = _PreferenceRenderSink()
+            sheetCtx.preferenceSink = preferences
+            return (_renderAnyView(sheetContent(), context: sheetCtx), preferences)
+        }
+        let savedPresenterCount = context.sheetPresentationSink?.presenters.count
+        var (sheetNode, preferences) = renderSheet(height: size.height)
+        let detents = preferences.value(for: _PresentationDetentsKey.self) ?? [.large]
+        let sheetHeight = detents
+            .map { $0._resolvedHeight(in: size.height) }
+            .min() ?? size.height
+        let coversScreen = sheetHeight >= size.height - 0.5
+        if !coversScreen {
+            if let savedPresenterCount, let sink = context.sheetPresentationSink, sink.presenters.count > savedPresenterCount {
+                sink.presenters.removeSubrange(savedPresenterCount...)
+            }
+            (sheetNode, preferences) = renderSheet(height: sheetHeight)
+        }
+        let sheetFrame = CGRect(x: 0, y: size.height - sheetHeight, width: size.width, height: sheetHeight)
+
+        let (sheetWrapper, _) = context.reuseOrCreateView(
             for: context.structuralID.child("sheetWrapper"),
             as: UIView.self
         ) {
-            let v = UIView(frame: CGRect(origin: .zero, size: base.size))
+            let v = UIView(frame: sheetFrame)
             v.backgroundColor = .systemBackground
             v.layer.cornerRadius = 16
             v.clipsToBounds = true
             return v
         }
-        if wrapperReused && (abs(sheetWrapper.bounds.size.width - base.size.width) > 1e-4 || abs(sheetWrapper.bounds.size.height - base.size.height) > 1e-4) {
-            sheetWrapper.frame = CGRect(origin: sheetWrapper.frame.origin, size: base.size)
-        }
+        _setFrameIfChanged(sheetWrapper, to: sheetFrame)
         _setFrameIfChanged(sheetNode.view, to: CGRect(origin: .zero, size: sheetNode.size))
-        _reconcileSubviews(of: sheetWrapper, desired: [sheetNode.view])
-        _reconcileSubviews(of: container, desired: [base.view, sheetWrapper])
-        return _RenderedNode(view: container, size: base.size)
+
+        var sheetSubviews: [UIView] = [sheetNode.view]
+        let indicator = preferences.value(for: _PresentationDragIndicatorKey.self) ?? .automatic
+        if indicator == .visible || (indicator == .automatic && detents.count > 1) {
+            let (grabber, _) = context.reuseOrCreateView(
+                for: context.structuralID.child("sheetGrabber"),
+                as: UIView.self
+            ) {
+                let v = UIView(frame: .zero)
+                v.backgroundColor = UIColor(white: 0.24, alpha: 0.3)
+                v.layer.cornerRadius = 2.5
+                return v
+            }
+            _setFrameIfChanged(grabber, to: CGRect(x: (size.width - 36) / 2, y: 5, width: 36, height: 5))
+            sheetSubviews.append(grabber)
+        }
+        _reconcileSubviews(of: sheetWrapper, desired: sheetSubviews)
+        guard !coversScreen else { return sheetWrapper }
+
+        // Like UIKit's sheet presentation, dim what is behind and dismiss on a tap outside the sheet. The
+        // dimming is the sheet's sibling, so taps inside the sheet never reach its recognizer.
+        let (dimming, _) = context.reuseOrCreateView(
+            for: context.structuralID.child("sheetDimming"),
+            as: _OpenPeachInteractiveView.self
+        ) {
+            let v = _OpenPeachInteractiveView(frame: .zero)
+            v.backgroundColor = UIColor(white: 0, alpha: 0.2)
+            v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
+            return v
+        }
+        dimming.onTapAction = { dismiss() }
+        _setFrameIfChanged(dimming, to: CGRect(origin: .zero, size: size))
+        let (layer, _) = context.reuseOrCreateView(
+            for: context.structuralID.child("sheetLayer"),
+            as: UIView.self
+        ) {
+            UIView(frame: .zero)
+        }
+        _setFrameIfChanged(layer, to: CGRect(origin: .zero, size: size))
+        _reconcileSubviews(of: layer, desired: [dimming, sheetWrapper])
+        return layer
     }
 }
 
@@ -3325,11 +3398,20 @@ open class _UIHostingView<Content: View>: UIView {
         )
         context.keyboardInsetBottom = kbHeight
         context.keyboardSafeAreaHeight = safeSize.height
+        let sheetSink = _SheetPresentationSink()
+        context.sheetPresentationSink = sheetSink
 
         _reconciler.beginPass()
         _stateStore.beginRenderPass()
 
         let node = _renderAnyView(rootView, context: context)
+
+        // Sheets presented from inside other sheets append to the list while it is drawn.
+        // Render sheets before reconciling transitions so transitions inside sheets are tracked.
+        var sheetViews: [UIView] = []
+        while sheetViews.count < sheetSink.presenters.count {
+            sheetViews.append(sheetSink.presenters[sheetViews.count](targetSize))
+        }
 
         if let vc = _hostingController {
             sink.apply(to: vc)
@@ -3379,7 +3461,7 @@ open class _UIHostingView<Content: View>: UIView {
         let alignmentContainer = (kbHeight > 0 && !node.ignoresKeyboardSafeArea) ? safeSize : targetSize
         let origin = _rootAlignedOrigin(childSize: node.size, containerSize: alignmentContainer)
         _setFrameIfChanged(node.view, to: CGRect(origin: origin, size: node.size))
-        _reconcileSubviews(of: self, desired: [node.view], preserve: exitingViewIDs)
+        _reconcileSubviews(of: self, desired: [node.view] + sheetViews, preserve: exitingViewIDs)
         node.view.layoutIfNeeded()
         _reconcileMatchedGeometry(
             sink: matchedGeometrySink,

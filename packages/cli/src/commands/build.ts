@@ -628,42 +628,25 @@ export function createBrowserRuntimeSplitPlugin(
       }
 
       if (mode === 'swiftui') {
-        // SwiftUI static exports exclude React, react-reconciler, RN runtime, Reanimated, GestureHandler, SVG, and Expo Router bridges
+        // SwiftUI static exports exclude React, react-reconciler, RN runtime, Reanimated, GestureHandler, SVG, and Expo Router bridges.
+        // `mock-bus.ts` stays real: it has no imports, and the Mock Control Panel and SwiftWasm host imports read its full state.
+        const stubUnlessMockBus = (args: { path: string }) =>
+          /\/mock-bus(\.ts)?$/.test(args.path)
+            ? undefined
+            : { path: args.path, namespace: 'openpeach-swiftui-only-stub' };
         build.onResolve({ filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-reconciler)$/ }, (args) => ({
           path: args.path,
           namespace: 'openpeach-swiftui-only-stub',
         }));
-        build.onResolve({ filter: /packages\/react-native\/src\// }, (args) => ({
-          path: args.path,
-          namespace: 'openpeach-swiftui-only-stub',
-        }));
-        build.onResolve({ filter: /\.\.\/\.\.\/react-native\/src\// }, (args) => ({
-          path: args.path,
-          namespace: 'openpeach-swiftui-only-stub',
-        }));
+        build.onResolve({ filter: /packages\/react-native\/src\// }, stubUnlessMockBus);
+        build.onResolve({ filter: /\.\.\/\.\.\/react-native\/src\// }, stubUnlessMockBus);
 
         build.onLoad({ filter: /.*/, namespace: 'openpeach-swiftui-only-stub' }, (args) => {
-          if (args.path.includes('expo-core') || args.path.includes('mock-bus')) {
+          if (args.path.includes('expo-core')) {
             return {
               contents: `
                 const noop = () => {};
                 const asyncNoop = async () => ({});
-                export const mockBridgeBus = {
-                  setPermission: noop,
-                  getPermission: () => 'granted',
-                  setLocation: noop,
-                  getLocation: () => ({ latitude: 37.7749, longitude: -122.4194 }),
-                  setNetwork: noop,
-                  getNetwork: () => ({ isConnected: true, type: 'wifi' }),
-                  setSensor: noop,
-                  setBlePeripherals: noop,
-                  setImagePickerAsset: noop,
-                  emitDeepLink: noop,
-                  reset: noop,
-                  subscribe: () => noop,
-                  snapshot: () => ({}),
-                };
-                export const resetMockBridgeBus = noop;
                 export const ExpoImagePicker = { launchImageLibraryAsync: asyncNoop, launchCameraAsync: asyncNoop };
                 export const ExpoLocation = { getCurrentPositionAsync: asyncNoop, requestForegroundPermissionsAsync: asyncNoop };
                 export const Linking = { openURL: asyncNoop, getInitialURL: async () => null, addEventListener: () => ({ remove: noop }) };

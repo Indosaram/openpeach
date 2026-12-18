@@ -777,6 +777,53 @@ public struct _SheetModifierView<Content: View, SheetContent: View>: View {
     public var body: Never { fatalError() }
 }
 
+/// A height a sheet can rest at, set with `presentationDetents(_:)`.
+public struct PresentationDetent: Hashable, Sendable {
+    internal enum _Kind: Hashable, Sendable {
+        case large
+        case fraction(CGFloat)
+        case height(CGFloat)
+    }
+
+    internal let _kind: _Kind
+
+    /// Half the available height.
+    public static let medium = PresentationDetent(_kind: .fraction(0.5))
+    /// The full available height.
+    public static let large = PresentationDetent(_kind: .large)
+
+    public static func fraction(_ fraction: CGFloat) -> PresentationDetent {
+        PresentationDetent(_kind: .fraction(fraction))
+    }
+
+    public static func height(_ height: CGFloat) -> PresentationDetent {
+        PresentationDetent(_kind: .height(height))
+    }
+
+    /// The sheet height for this detent, at most `available`.
+    internal func _resolvedHeight(in available: CGFloat) -> CGFloat {
+        switch _kind {
+        case .large: return available
+        case .fraction(let f): return min(available, max(0, available * f))
+        case .height(let h): return min(available, max(0, h))
+        }
+    }
+}
+
+public struct _PresentationDetentsKey: PreferenceKey {
+    public static var defaultValue: Set<PresentationDetent>? { nil }
+    public static func reduce(value: inout Set<PresentationDetent>?, nextValue: () -> Set<PresentationDetent>?) {
+        value = value ?? nextValue()
+    }
+}
+
+public struct _PresentationDragIndicatorKey: PreferenceKey {
+    public static var defaultValue: Visibility? { nil }
+    public static func reduce(value: inout Visibility?, nextValue: () -> Visibility?) {
+        value = value ?? nextValue()
+    }
+}
+
 public enum NavigationBarItem {
     public enum TitleDisplayMode: Int, Equatable, Hashable, Sendable {
         case automatic = 0
@@ -1264,6 +1311,16 @@ public extension View {
     ) -> _SheetModifierView<Self, SheetContent> {
         _ = onDismiss
         return _SheetModifierView(content: self, isPresented: isPresented, sheetContent: content)
+    }
+
+    /// Sets the heights the enclosing sheet can rest at. The sheet opens at the smallest one.
+    func presentationDetents(_ detents: Set<PresentationDetent>) -> _PreferenceModifierView<Self, _PresentationDetentsKey> {
+        _PreferenceModifierView(content: self, value: detents)
+    }
+
+    /// Shows or hides the enclosing sheet's grabber. `.automatic` shows it when the sheet has more than one detent.
+    func presentationDragIndicator(_ visibility: Visibility) -> _PreferenceModifierView<Self, _PresentationDragIndicatorKey> {
+        _PreferenceModifierView(content: self, value: visibility)
     }
 
     func sheet<Item: Identifiable, SheetContent: View>(

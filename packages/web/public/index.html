@@ -3305,6 +3305,54 @@
       }
     }
 
+    // Boots an OpenPeachSDK app (`openpeach run` or a static export) with the framework runtime:
+    // binary commits in, touches out, host bridge calls logged to the Mock Control Panel.
+    function createSwiftUIAppRuntime({ wasmUrl, appName, previewId, files, cache }) {
+      const rtApi = window.OpenPeachBrowserRuntime;
+      return rtApi.createBrowserFrameworkRuntime({
+        wasmUrl,
+        appName,
+        previewId,
+        files,
+        cache,
+        hostImports: rtApi.createStaticSwiftWasmHostImports(previewId),
+        device: activeDevice,
+        colorScheme: activeTheme.colorScheme,
+        dynamicTypeScale: activeTheme.dynamicTypeScale,
+      });
+    }
+
+    // `openpeach run <swiftui-project>`: boot the project's own wasm and hand it the project's
+    // JSON resources, so `Bundle.main` lookups resolve.
+    async function bootSwiftUIProject(cfg, wasmUrl) {
+      const appName = cfg.appName || 'SwiftUI App';
+      updateTargetUI('swiftui-project', `Booting ${appName}...`, false);
+      try {
+        const files = {};
+        await Promise.all(
+          (cfg.jsonResources || []).map(async (name) => {
+            const resp = await fetch(`/assets/project/resources/${encodeURIComponent(name)}`);
+            if (resp.ok) files[name] = await resp.text();
+          })
+        );
+        const rawWasmUrl = wasmUrl || cfg.wasmUrl;
+        const rt = await createSwiftUIAppRuntime({
+          wasmUrl: `${rawWasmUrl}${rawWasmUrl.includes('?') ? '&' : '?'}v=${Date.now()}`,
+          appName,
+          previewId: appName,
+          files,
+          cache: null,
+        });
+        browserRuntime = rt;
+        browserRuntimeTarget = 'swiftui-project';
+        scrubbing = false;
+        presentBrowserResult(rt.getSnapshot());
+        updateTargetUI('swiftui-project', `Live SwiftUI Project: ${appName}`, false);
+      } catch (err) {
+        updateTargetUI('swiftui-project', err instanceof Error ? err.message : String(err), true);
+      }
+    }
+
     document.querySelectorAll('#target-switcher .target-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextTarget = btn.dataset.target;
@@ -3543,6 +3591,8 @@
           if (browserRuntimeTarget === 'landmarks-wasm') {
             browserRuntimeCache.delete('landmarks-wasm');
             switchTargetPlatform('landmarks-wasm', { wasmUrl: msg.wasmUrl });
+          } else if (browserRuntimeTarget === 'swiftui-project') {
+            bootSwiftUIProject(window.__OPENPEACH_STATE__.runConfig || {}, msg.wasmUrl);
           }
         }
       };
@@ -4506,13 +4556,10 @@
             updateTargetUI('rn-static', `Static RN: ${STATIC_CONFIG.appName || 'app'}`, false);
           } else if (STATIC_CONFIG.platform === 'swiftui') {
             updateTargetUI('swiftui-static', `Booting ${STATIC_CONFIG.appName || 'SwiftUI App'} (Static)...`, false);
-            browserRuntime = await rtApi.createBrowserStaticSwiftWasmRuntime({
+            browserRuntime = await createSwiftUIAppRuntime({
               wasmUrl: resolveStaticAssetUrl(STATIC_CONFIG.wasmUrl),
-              previewId: STATIC_CONFIG.previewId || 'default',
               appName: STATIC_CONFIG.appName || 'swiftui-app',
-              device: activeDevice,
-              colorScheme: activeTheme.colorScheme,
-              dynamicTypeScale: activeTheme.dynamicTypeScale,
+              previewId: STATIC_CONFIG.previewId || 'default',
             });
             presentBrowserResult(browserRuntime.getSnapshot());
             updateTargetUI('swiftui-static', `Static SwiftUI: ${STATIC_CONFIG.appName || 'app'}`, false);
@@ -4592,7 +4639,11 @@
             }
             if (cfg.mode === 'run' && cfg.projectType === 'swiftui') {
               connectWebSocket();
-              await switchTargetPlatform('landmarks-wasm', { wasmUrl: cfg.wasmUrl });
+              if ((cfg.jsonResources || []).includes('landmarkData.json')) {
+                await switchTargetPlatform('landmarks-wasm', { wasmUrl: cfg.wasmUrl });
+              } else {
+                await bootSwiftUIProject(cfg, cfg.wasmUrl);
+              }
               return;
             }
             if (cfg.mode === 'run' && cfg.projectType === 'rn') {
