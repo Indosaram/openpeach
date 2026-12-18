@@ -4198,6 +4198,7 @@ function planEmbeddedSwiftWasmBuild(
   const packageSwiftContent = generateEmbeddedPackageSwift({
     targetName: TARGET_NAME,
     embeddedSdkPath: embeddedSdkDir,
+    importedModules,
   });
 
   // Hash embedded SDK sources so SDK updates cleanly invalidate cached embedded .wasm
@@ -4210,7 +4211,7 @@ function planEmbeddedSwiftWasmBuild(
   const sdkFingerprint = embeddedSdkHash.digest('hex');
 
   const toolchainHash = sha256Hex(
-    `pipeline:embedded\nsdk:${EMBEDDED_SWIFT_SDK}\nembeddedSdk:${sdkFingerprint}\nbridge:${BRIDGE_GENERATOR_VERSION}\nwasmOpt:${wasmOptMode}\n`
+    `pipeline:embedded\nsdk:${EMBEDDED_SWIFT_SDK}\nembeddedSdk:${sdkFingerprint}\nbridge:${BRIDGE_GENERATOR_VERSION}\nwasmOpt:${wasmOptMode}\nopt:Osize\n`
   );
   const contentHash = computeSwiftWasmContentHash({
     sourceSha256: scan.sourceSha256,
@@ -4233,6 +4234,8 @@ function planEmbeddedSwiftWasmBuild(
     embeddedCacheDir,
     '--swift-sdk',
     EMBEDDED_SWIFT_SDK,
+    '-Xswiftc',
+    '-Osize',
     ...compilerFlags,
   ];
 

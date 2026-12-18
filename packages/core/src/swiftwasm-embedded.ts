@@ -84,10 +84,21 @@ export interface EmbeddedCompatibilityReport {
   issues: EmbeddedCompatibilityIssue[];
 }
 
-const EMBEDDED_ALLOWED_IMPORTS = new Set([
+const EMBEDDED_CORE_ALLOWED_IMPORTS = new Set([
   'Swift',
   'SwiftUI',
   'OpenPeachCommit',
+]);
+
+const EMBEDDED_OPTIONAL_SDK_PRODUCTS = new Set([
+  'Foundation',
+  'UIKit',
+  'SwiftData',
+]);
+
+const EMBEDDED_ALLOWED_IMPORTS = new Set([
+  ...EMBEDDED_CORE_ALLOWED_IMPORTS,
+  ...EMBEDDED_OPTIONAL_SDK_PRODUCTS,
 ]);
 
 interface NonEmbeddedFeaturePattern {
@@ -106,11 +117,12 @@ const NON_EMBEDDED_FEATURE_PATTERNS: readonly NonEmbeddedFeaturePattern[] = [
   { label: 'Codable reflection conformance (Codable/Decodable/Encodable)', regex: /:\s*[^{}\n]*\b(?:Codable|Decodable|Encodable)\b/ },
   { label: 'Observation macro (@Observable)', regex: /@Observable\b/ },
   { label: 'SwiftData macro (@Model)', regex: /@Model\b/ },
-  { label: 'SwiftData query/container (@Query/ModelContainer/ModelContext)', regex: /(?:@Query\b|\bModelContainer\b|\bModelContext\b)/ },
+  { label: 'SwiftData macro (@Query)', regex: /@Query\b/ },
   { label: 'UIKit controller/representable (UIViewController/UIViewRepresentable)', regex: /\b(?:UIViewController|UIViewRepresentable|UIViewControllerRepresentable|UIApplication)\b/ },
   { label: 'Combine observable pattern (ObservableObject/@Published/@StateObject/@ObservedObject/@EnvironmentObject)', regex: /(?:\bObservableObject\b|@(?:Published|StateObject|ObservedObject|EnvironmentObject)\b)/ },
   { label: 'Objective-C interop (@objc)', regex: /@objc\b/ },
   { label: 'Foundation NSObject', regex: /\bNSObject\b/ },
+  { label: 'Foundation URLSession', regex: /\bURLSession\b/ },
   { label: 'Foundation JSONDecoder/JSONEncoder', regex: /\bJSON(?:Decoder|Encoder)\b/ },
 ];
 
@@ -158,6 +170,24 @@ const EMBEDDED_PRIMITIVE_PATTERNS: readonly EmbeddedPrimitivePattern[] = [
   { name: '.tint', regex: /\.tint\s*\(/ },
   { name: '.disabled', regex: /\.disabled\s*\(/ },
   { name: '.clipped', regex: /\.clipped\s*\(/ },
+  { name: 'NavigationStack', regex: /\bNavigationStack\b/ },
+  { name: 'NavigationLink', regex: /\bNavigationLink\b/ },
+  { name: 'TabView', regex: /\bTabView\b/ },
+  { name: 'Form', regex: /\bForm\s*\{/ },
+  { name: 'Picker', regex: /\bPicker\s*\(/ },
+  { name: 'Slider', regex: /\bSlider\s*\(/ },
+  { name: 'Stepper', regex: /\bStepper\s*\(/ },
+  { name: 'ProgressView', regex: /\bProgressView\s*\(/ },
+  { name: 'LazyVStack', regex: /\bLazyVStack\b/ },
+  { name: 'LazyHStack', regex: /\bLazyHStack\b/ },
+  { name: 'LazyVGrid', regex: /\bLazyVGrid\b/ },
+  { name: 'GridItem', regex: /\bGridItem\b/ },
+  { name: 'Label', regex: /\bLabel\s*\(/ },
+  { name: '.navigationTitle', regex: /\.navigationTitle\s*\(/ },
+  { name: '.toolbar', regex: /\.toolbar\s*\{/ },
+  { name: '.tabItem', regex: /\.tabItem\s*\{/ },
+  { name: '.sheet', regex: /\.sheet\s*\(/ },
+  { name: '.alert', regex: /\.alert\s*\(/ },
 ];
 
 /**
@@ -303,13 +333,14 @@ export function analyzeEmbeddedSwiftEligibility(
 
     const stripped = stripSwiftComments(raw);
     const imports = extractSwiftImports(stripped);
-    for (const mod of imports) {
-      detectedImportsSet.add(mod);
-      if (!EMBEDDED_ALLOWED_IMPORTS.has(mod) && !unsupportedImportsSet.has(mod)) {
-        unsupportedImportsSet.add(mod);
-        const detail = `Module import "${mod}" is not supported in Phase B Embedded Swift (allowed: SwiftUI, OpenPeachCommit).`;
+    let fileHasUnsupportedFeature = false;
+
+    for (const pattern of NON_EMBEDDED_FEATURE_PATTERNS) {
+      if (pattern.regex.test(stripped)) {
+        fileHasUnsupportedFeature = true;
+        const detail = `Uses full-runtime Swift feature "${pattern.label}" in ${fileLabel}`;
         issues.push({
-          code: 'NON_EMBEDDED_IMPORT',
+          code: 'NON_EMBEDDED_LANGUAGE_FEATURE',
           detail,
           file: filePath,
         });
@@ -317,11 +348,19 @@ export function analyzeEmbeddedSwiftEligibility(
       }
     }
 
-    for (const pattern of NON_EMBEDDED_FEATURE_PATTERNS) {
-      if (pattern.regex.test(stripped)) {
-        const detail = `Uses full-runtime Swift feature "${pattern.label}" in ${fileLabel}`;
+    for (const mod of imports) {
+      detectedImportsSet.add(mod);
+      const isOptionalShim = EMBEDDED_OPTIONAL_SDK_PRODUCTS.has(mod);
+      const isAllowed =
+        EMBEDDED_CORE_ALLOWED_IMPORTS.has(mod) ||
+        (isOptionalShim && !fileHasUnsupportedFeature);
+      if (!isAllowed && !unsupportedImportsSet.has(mod)) {
+        unsupportedImportsSet.add(mod);
+        const detail = isOptionalShim
+          ? `Module import "${mod}" requires full Phase A runtime because ${fileLabel} uses unsupported full-runtime Swift features.`
+          : `Module import "${mod}" is not supported in Phase B Embedded Swift (allowed: SwiftUI, OpenPeachCommit, Foundation, UIKit, SwiftData).`;
         issues.push({
-          code: 'NON_EMBEDDED_LANGUAGE_FEATURE',
+          code: 'NON_EMBEDDED_IMPORT',
           detail,
           file: filePath,
         });
@@ -498,15 +537,7 @@ export function detectEmbeddedSwiftIncompatibilities(input: {
     });
   }
 
-  for (const mod of input.importedModules) {
-    if (!EMBEDDED_ALLOWED_IMPORTS.has(mod)) {
-      issues.push({
-        code: 'NON_EMBEDDED_IMPORT',
-        detail: `Module import "${mod}" is not supported in Phase B Embedded Swift (allowed: SwiftUI, OpenPeachCommit).`,
-      });
-    }
-  }
-
+  let hasUnsupportedFeature = false;
   for (const filePath of input.swiftFiles) {
     let raw = '';
     try {
@@ -517,12 +548,28 @@ export function detectEmbeddedSwiftIncompatibilities(input: {
     const stripped = stripSwiftComments(raw);
     for (const pattern of NON_EMBEDDED_FEATURE_PATTERNS) {
       if (pattern.regex.test(stripped)) {
+        hasUnsupportedFeature = true;
         issues.push({
           code: 'NON_EMBEDDED_LANGUAGE_FEATURE',
           detail: `Uses full-runtime Swift feature "${pattern.label}" in ${path.basename(filePath)}`,
           file: filePath,
         });
       }
+    }
+  }
+
+  for (const mod of input.importedModules) {
+    const isOptionalShim = EMBEDDED_OPTIONAL_SDK_PRODUCTS.has(mod);
+    const isAllowed =
+      EMBEDDED_CORE_ALLOWED_IMPORTS.has(mod) ||
+      (isOptionalShim && !hasUnsupportedFeature);
+    if (!isAllowed) {
+      issues.push({
+        code: 'NON_EMBEDDED_IMPORT',
+        detail: isOptionalShim
+          ? `Module import "${mod}" requires full Phase A runtime because project uses unsupported full-runtime Swift features.`
+          : `Module import "${mod}" is not supported in Phase B Embedded Swift (allowed: SwiftUI, OpenPeachCommit, Foundation, UIKit, SwiftData).`,
+      });
     }
   }
 
@@ -572,10 +619,22 @@ export function isEmbeddedSwiftSdkAvailable(
 export function generateEmbeddedPackageSwift(input: {
   targetName: string;
   embeddedSdkPath: string;
+  importedModules?: readonly string[];
 }): string {
   const exportFlags = Object.keys(OP_WASM_EXPORTS).map(
     (sym) => `                "-Xlinker", "--export-if-defined=${sym}",`
   ).join('\n');
+
+  const productNames = ['OpenPeachCommit', 'SwiftUI'];
+  if (input.importedModules) {
+    const extra = Array.from(
+      new Set(input.importedModules.filter((m) => EMBEDDED_OPTIONAL_SDK_PRODUCTS.has(m)))
+    ).sort();
+    productNames.push(...extra);
+  }
+  const productDeps = productNames
+    .map((name) => `                .product(name: "${name}", package: "OpenPeachEmbeddedSDK"),`)
+    .join('\n');
 
   return `// swift-tools-version: 6.0
 // Auto-generated by OpenPeach Phase B Embedded Swift Builder — do not edit manually.
@@ -590,16 +649,19 @@ let package = Package(
         .executableTarget(
             name: "${input.targetName}",
             dependencies: [
-                .product(name: "OpenPeachCommit", package: "OpenPeachEmbeddedSDK"),
-                .product(name: "SwiftUI", package: "OpenPeachEmbeddedSDK"),
+${productDeps}
             ],
             path: "Sources/${input.targetName}",
             cSettings: [
                 .unsafeFlags(["-ffunction-sections", "-fdata-sections"]),
             ],
+            swiftSettings: [
+                .unsafeFlags(["-Osize"]),
+            ],
             linkerSettings: [
                 .unsafeFlags([
                     "-Xlinker", "--gc-sections",
+                    "-Xlinker", "--strip-all",
                     "-Xlinker", "--allow-undefined",
 ${exportFlags}
                 ]),
