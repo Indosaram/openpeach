@@ -707,6 +707,18 @@ public struct _LayerModifierView<Content: View>: View {
     public typealias Body = Never
     public let content: Content
     public let applyToView: @MainActor (UIView, CGSize) -> Void
+    internal let transformEffect: ((CGAffineTransform) -> CGAffineTransform)?
+
+    public init(
+        content: Content,
+        transformEffect: ((CGAffineTransform) -> CGAffineTransform)? = nil,
+        applyToView: @escaping @MainActor (UIView, CGSize) -> Void
+    ) {
+        self.content = content
+        self.transformEffect = transformEffect
+        self.applyToView = applyToView
+    }
+
     public var body: Never { fatalError() }
 }
 
@@ -934,8 +946,12 @@ public extension View {
     func cornerRadius(_ radius: CGFloat, antialiased: Bool = true) -> _LayerModifierView<Self> {
         _ = antialiased
         return _LayerModifierView(content: self) { view, _ in
-            view.layer.cornerRadius = radius
-            view.clipsToBounds = true
+            if abs(view.layer.cornerRadius - radius) > 1e-6 {
+                view.layer.cornerRadius = radius
+            }
+            if !view.clipsToBounds {
+                view.clipsToBounds = true
+            }
         }
     }
 
@@ -946,7 +962,9 @@ public extension View {
     func clipped(antialiased: Bool = false) -> _LayerModifierView<Self> {
         _ = antialiased
         return _LayerModifierView(content: self) { view, _ in
-            view.clipsToBounds = true
+            if !view.clipsToBounds {
+                view.clipsToBounds = true
+            }
         }
     }
 
@@ -957,23 +975,38 @@ public extension View {
         y: CGFloat = 0
     ) -> _LayerModifierView<Self> {
         _LayerModifierView(content: self) { view, _ in
-            view.layer.shadowColor = color.uiColor.cgColor
-            view.layer.shadowOpacity = 1.0
-            view.layer.shadowRadius = radius
-            view.layer.shadowOffset = CGSize(width: x, height: y)
+            let cgColor = color.uiColor.cgColor
+            let offset = CGSize(width: x, height: y)
+            if view.layer.shadowColor != cgColor {
+                view.layer.shadowColor = cgColor
+            }
+            if abs(view.layer.shadowOpacity - 1.0) > 1e-6 {
+                view.layer.shadowOpacity = 1.0
+            }
+            if abs(view.layer.shadowRadius - radius) > 1e-6 {
+                view.layer.shadowRadius = radius
+            }
+            if view.layer.shadowOffset != offset {
+                view.layer.shadowOffset = offset
+            }
         }
     }
 
     func opacity(_ opacity: Double) -> _LayerModifierView<Self> {
         _LayerModifierView(content: self) { view, _ in
-            view.alpha = CGFloat(opacity)
+            let target = Float(opacity)
+            if abs(view.layer.opacity - target) > 1e-6 {
+                view.alpha = CGFloat(opacity)
+            }
         }
     }
 
     func offset(x: CGFloat = 0, y: CGFloat = 0) -> _LayerModifierView<Self> {
-        _LayerModifierView(content: self) { view, _ in
-            view.transform = view.transform.translatedBy(x: x, y: y)
-        }
+        _LayerModifierView(
+            content: self,
+            transformEffect: { $0.translatedBy(x: x, y: y) },
+            applyToView: { _, _ in }
+        )
     }
 
     func offset(_ offset: CGSize) -> _LayerModifierView<Self> {
@@ -982,35 +1015,49 @@ public extension View {
 
     func scaleEffect(_ s: CGFloat, anchor: UnitPoint = .center) -> _LayerModifierView<Self> {
         _ = anchor
-        return _LayerModifierView(content: self) { view, _ in
-            view.transform = view.transform.scaledBy(x: s, y: s)
-        }
+        return _LayerModifierView(
+            content: self,
+            transformEffect: { $0.scaledBy(x: s, y: s) },
+            applyToView: { _, _ in }
+        )
     }
 
     func scaleEffect(x: CGFloat = 1.0, y: CGFloat = 1.0, anchor: UnitPoint = .center) -> _LayerModifierView<Self> {
         _ = anchor
-        return _LayerModifierView(content: self) { view, _ in
-            view.transform = view.transform.scaledBy(x: x, y: y)
-        }
+        return _LayerModifierView(
+            content: self,
+            transformEffect: { $0.scaledBy(x: x, y: y) },
+            applyToView: { _, _ in }
+        )
     }
 
     func border<S: ShapeStyle>(_ content: S, width: CGFloat = 1) -> _LayerModifierView<Self> {
         let borderColor = _resolveShapeStyleColor(content, fallback: .separator)
         return _LayerModifierView(content: self) { view, _ in
-            view.layer.borderColor = borderColor.cgColor
-            view.layer.borderWidth = width
+            let cgColor = borderColor.cgColor
+            if view.layer.borderColor != cgColor {
+                view.layer.borderColor = cgColor
+            }
+            if abs(view.layer.borderWidth - width) > 1e-6 {
+                view.layer.borderWidth = width
+            }
         }
     }
 
     func zIndex(_ value: Double) -> _LayerModifierView<Self> {
         _LayerModifierView(content: self) { view, _ in
-            view.layer.zPosition = CGFloat(value)
+            let target = CGFloat(value)
+            if abs(view.layer.zPosition - target) > 1e-6 {
+                view.layer.zPosition = target
+            }
         }
     }
 
     func accessibilityIdentifier(_ identifier: String) -> _LayerModifierView<Self> {
         _LayerModifierView(content: self) { view, _ in
-            view.accessibilityIdentifier = identifier
+            if view.accessibilityIdentifier != identifier {
+                view.accessibilityIdentifier = identifier
+            }
         }
     }
 
@@ -1029,9 +1076,9 @@ public extension View {
     }
 
     func id<ID: Hashable>(_ id: ID) -> _ContextModifierView<Self> {
-        let token = String(describing: id)
+        let token = "id:\(String(reflecting: ID.self)):\(String(describing: id))"
         return _ContextModifierView(content: self) { ctx in
-            ctx.structuralPath += "#\(token)"
+            ctx.structuralID = ctx.structuralID.explicit(token)
         }
     }
 

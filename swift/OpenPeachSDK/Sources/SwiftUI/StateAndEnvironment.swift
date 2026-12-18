@@ -69,17 +69,159 @@ internal final class _ExitingTransitionRecord {
     }
 }
 
+// MARK: - Structural Identity
+
+/// Canonical structural + explicit view identity used by `_UIHostingView` reconciliation,
+/// `_OpenPeachStateStore` keying, and downstream Layout/Observation subsystems.
+public struct StructuralID: Hashable, Sendable, CustomStringConvertible {
+    public enum Segment: Hashable, Sendable, CustomStringConvertible {
+        case root
+        case type(String)
+        case index(Int)
+        case branch(Bool)
+        case tag(String)
+        case explicitID(String)
+
+        public var description: String {
+            switch self {
+            case .root: return "root"
+            case .type(let s): return s
+            case .index(let i): return "t\(i)"
+            case .branch(let b): return b ? "true" : "false"
+            case .tag(let s): return s
+            case .explicitID(let id): return "#\(id)"
+            }
+        }
+    }
+
+    public let segments: [Segment]
+    public let pathKey: String
+
+    public static let root = StructuralID(segments: [.root])
+
+    public init(segments: [Segment]) {
+        self.segments = segments
+        var result = ""
+        for (i, seg) in segments.enumerated() {
+            if i == 0 {
+                result = seg.description
+            } else if case .explicitID = seg {
+                result += seg.description
+            } else {
+                result += "/\(seg.description)"
+            }
+        }
+        self.pathKey = result
+    }
+
+    public func appending(_ segment: Segment) -> StructuralID {
+        var next = segments
+        next.append(segment)
+        return StructuralID(segments: next)
+    }
+
+    public func child(_ name: String) -> StructuralID {
+        appending(.tag(name))
+    }
+
+    public func explicit(_ id: String) -> StructuralID {
+        appending(.explicitID(id))
+    }
+
+    public var description: String { pathKey }
+}
+
 @MainActor
 internal final class _OpenPeachStateStore {
     private var boxes: [String: AnyObject] = [:]
     private var subscriptions: [String: AnyCancellable] = [:]
+    private var observedObjectIds: [String: ObjectIdentifier] = [:]
     internal var layerSnapshots: [String: _LayerAnimSnapshot] = [:]
     internal var animationValues: [String: Any] = [:]
     internal var mountedTransitions: [String: _MountedTransitionRecord] = [:]
     internal var exitingTransitions: [String: _ExitingTransitionRecord] = [:]
     internal var timelineDrivers: [String: _TimelineViewDriver] = [:]
 
+    private var isTrackingRenderPass: Bool = false
+    private var activeBoxKeys: Set<String> = []
+    private var activeSubscriptionKeys: Set<String> = []
+    private var activeLayerSnapshotKeys: Set<String> = []
+    private var activeAnimationValueKeys: Set<String> = []
+    private var activeTimelineDriverKeys: Set<String> = []
+
+    internal var stateBoxCount: Int { boxes.count }
+    internal var activeSubscriptionCount: Int { subscriptions.count }
+    internal var stateBoxKeys: Set<String> { Set(boxes.keys) }
+    internal var subscriptionKeys: Set<String> { Set(subscriptions.keys) }
+
+    internal func hasStateBox(forKey key: String) -> Bool {
+        boxes[key] != nil
+    }
+
+    internal func hasSubscription(forKey key: String) -> Bool {
+        subscriptions[key] != nil
+    }
+
+    func beginRenderPass() {
+        isTrackingRenderPass = true
+        activeBoxKeys.removeAll(keepingCapacity: true)
+        activeSubscriptionKeys.removeAll(keepingCapacity: true)
+        activeLayerSnapshotKeys.removeAll(keepingCapacity: true)
+        activeAnimationValueKeys.removeAll(keepingCapacity: true)
+        activeTimelineDriverKeys.removeAll(keepingCapacity: true)
+    }
+
+    @discardableResult
+    func endRenderPass() -> (evictedBoxes: Int, cancelledSubscriptions: Int) {
+        guard isTrackingRenderPass else { return (0, 0) }
+        isTrackingRenderPass = false
+
+        var evictedBoxes = 0
+        for key in Array(boxes.keys) where !activeBoxKeys.contains(key) {
+            boxes.removeValue(forKey: key)
+            evictedBoxes += 1
+        }
+
+        var cancelledSubscriptions = 0
+        for key in Array(subscriptions.keys) where !activeSubscriptionKeys.contains(key) {
+            subscriptions.removeValue(forKey: key)?.cancel()
+            observedObjectIds.removeValue(forKey: key)
+            cancelledSubscriptions += 1
+        }
+
+        for key in Array(layerSnapshots.keys) where !activeLayerSnapshotKeys.contains(key) {
+            layerSnapshots.removeValue(forKey: key)
+        }
+
+        for key in Array(animationValues.keys) where !activeAnimationValueKeys.contains(key) {
+            animationValues.removeValue(forKey: key)
+        }
+
+        for key in Array(timelineDrivers.keys) where !activeTimelineDriverKeys.contains(key) {
+            timelineDrivers.removeValue(forKey: key)?.invalidate()
+        }
+
+        return (evictedBoxes, cancelledSubscriptions)
+    }
+
+    func recordLayerSnapshot(_ snapshot: _LayerAnimSnapshot, forKey key: String) {
+        if isTrackingRenderPass {
+            activeLayerSnapshotKeys.insert(key)
+        }
+        layerSnapshots[key] = snapshot
+    }
+
+    func recordAnimationValue(_ value: Any, forKey key: String) {
+        if isTrackingRenderPass {
+            activeAnimationValueKeys.insert(key)
+        }
+        animationValues[key] = value
+    }
+
     func timelineDriver(forKey key: String, initialDate: Date) -> _TimelineViewDriver {
+        if isTrackingRenderPass {
+            activeTimelineDriverKeys.insert(key)
+        }
         if let existing = timelineDrivers[key] {
             return existing
         }
@@ -93,6 +235,9 @@ internal final class _OpenPeachStateStore {
         initialValue: @autoclosure () -> Value,
         onInvalidate: @escaping @MainActor () -> Void
     ) -> _StateBox<Value> {
+        if isTrackingRenderPass {
+            activeBoxKeys.insert(key)
+        }
         if let existing = boxes[key] as? _StateBox<Value> {
             existing.onInvalidate = onInvalidate
             return existing
@@ -107,6 +252,9 @@ internal final class _OpenPeachStateStore {
         factory: () -> ObjectType,
         onInvalidate: @escaping @MainActor () -> Void
     ) -> ObjectType {
+        if isTrackingRenderPass {
+            activeBoxKeys.insert(key)
+        }
         let obj: ObjectType
         if let existing = boxes[key] as? ObjectType {
             obj = existing
@@ -123,6 +271,13 @@ internal final class _OpenPeachStateStore {
         key: String,
         onInvalidate: @escaping @MainActor () -> Void
     ) {
+        if isTrackingRenderPass {
+            activeSubscriptionKeys.insert(key)
+        }
+        let oid = ObjectIdentifier(object)
+        if observedObjectIds[key] == oid, subscriptions[key] != nil {
+            return
+        }
         subscriptions[key]?.cancel()
         let cancellable = object.objectWillChange.sink { _ in
             MainActor.assumeIsolated {
@@ -130,6 +285,7 @@ internal final class _OpenPeachStateStore {
             }
         }
         subscriptions[key] = cancellable
+        observedObjectIds[key] = oid
     }
 
     func clear() {
@@ -137,6 +293,7 @@ internal final class _OpenPeachStateStore {
             sub.cancel()
         }
         subscriptions.removeAll()
+        observedObjectIds.removeAll()
         boxes.removeAll()
         layerSnapshots.removeAll()
         animationValues.removeAll()
@@ -150,6 +307,12 @@ internal final class _OpenPeachStateStore {
             driver.invalidate()
         }
         timelineDrivers.removeAll()
+        activeBoxKeys.removeAll()
+        activeSubscriptionKeys.removeAll()
+        activeLayerSnapshotKeys.removeAll()
+        activeAnimationValueKeys.removeAll()
+        activeTimelineDriverKeys.removeAll()
+        isTrackingRenderPass = false
     }
 }
 
@@ -265,7 +428,7 @@ public typealias Binding<Value> = _OpenPeachBinding<Value>
 // MARK: - @ObservedObject
 
 @propertyWrapper
-public struct ObservedObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
+public struct _OpenPeachObservedObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
     @dynamicMemberLookup
     public struct Wrapper {
         private let object: ObjectType
@@ -283,7 +446,8 @@ public struct ObservedObject<ObjectType: ObservableObject>: _OpenPeachDynamicPro
 
     public var wrappedValue: ObjectType
 
-    public init(wrappedValue: ObjectType) {
+    public init(wrappedValue: ObjectType, _op: _OpenPeachInitTag = .init()) {
+        _ = _op
         self.wrappedValue = wrappedValue
     }
 
@@ -300,6 +464,8 @@ public struct ObservedObject<ObjectType: ObservableObject>: _OpenPeachDynamicPro
         store.observe(object: wrappedValue, key: key, onInvalidate: onInvalidate)
     }
 }
+
+public typealias ObservedObject<ObjectType: ObservableObject> = _OpenPeachObservedObject<ObjectType>
 
 // MARK: - @StateObject
 
@@ -321,11 +487,12 @@ internal final class _StateObjectStorageRef<ObjectType: ObservableObject>: @unch
 
 @MainActor @preconcurrency
 @propertyWrapper
-public struct StateObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
+public struct _OpenPeachStateObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
     private let _ref: _StateObjectStorageRef<ObjectType>
 
     @MainActor @preconcurrency
-    public init(wrappedValue thunk: @autoclosure @escaping () -> ObjectType) {
+    public init(wrappedValue thunk: @autoclosure @escaping () -> ObjectType, _op: _OpenPeachInitTag = .init()) {
+        _ = _op
         self._ref = _StateObjectStorageRef(factory: thunk)
     }
 
@@ -352,6 +519,8 @@ public struct StateObject<ObjectType: ObservableObject>: _OpenPeachDynamicProper
         )
     }
 }
+
+public typealias StateObject<ObjectType: ObservableObject> = _OpenPeachStateObject<ObjectType>
 
 // MARK: - Environment
 
