@@ -6,6 +6,7 @@ import React, { Component, useRef, useState, type ReactNode } from 'react';
 import {
   SUPPORTED_FABRIC_COMPONENT_VIEWS,
   createFabricBridge,
+  isSupportedFabricComponentView,
   resolveFabricComponentView,
   resolveReactNativePipeline,
 } from '../src/fabric-bridge.ts';
@@ -136,7 +137,18 @@ describe('Phase 3b Fabric Bridge (nativeFabricUIManager + __turboModuleProxy -> 
     expect(stats.commitCount).toBe(1);
     expect(stats.sequence).toBe(1);
     expect(stats.layerCount).toBe(10);
-    for (const viewName of SUPPORTED_FABRIC_COMPONENT_VIEWS) {
+    for (const viewName of [
+      'RCTViewComponentView',
+      'RCTParagraphComponentView',
+      'RCTScrollViewComponentView',
+      'RCTImageComponentView',
+      'RCTTextInputComponentView',
+      'RCTRootComponentView',
+      'RNCSafeAreaView',
+      'RNSScreen',
+      'RNSScreenStack',
+      'RNSScreenStackHeaderConfig',
+    ] as const) {
       expect(stats.mountedViewTypes[viewName]).toBe(1);
     }
 
@@ -156,6 +168,110 @@ describe('Phase 3b Fabric Bridge (nativeFabricUIManager + __turboModuleProxy -> 
 
     const imgNode = allNodes.find((n) => n.type === 'Image');
     expect(imgNode?.imagePath).toBe('https://example.com/hero.png');
+  });
+
+  test('registers and mounts all 24 core RN + native-package Fabric component views cleanly', () => {
+    const required24Views = [
+      'View',
+      'Text',
+      'RawText',
+      'Image',
+      'ScrollView',
+      'TextInput',
+      'Switch',
+      'ActivityIndicator',
+      'ModalHostView',
+      'SafeAreaProvider',
+      'SafeAreaView',
+      'RNSScreenStack',
+      'RNSScreen',
+      'RNSScreenStackHeaderConfig',
+      'RNGestureHandlerRootView',
+      'RNSVGSvgView',
+      'RNSVGPath',
+      'RNSVGGroup',
+      'RNSVGCircle',
+      'RNSVGRect',
+      'RNSVGText',
+      'ExpoImage',
+      'ExpoLinearGradient',
+      'ExpoBlurView',
+    ] as const;
+
+    for (const viewName of required24Views) {
+      expect(SUPPORTED_FABRIC_COMPONENT_VIEWS).toContain(viewName);
+      expect(isSupportedFabricComponentView(viewName)).toBe(true);
+      expect(resolveFabricComponentView(viewName)).toBe(viewName);
+    }
+
+    // Verify canonical aliases also resolve cleanly
+    expect(resolveFabricComponentView('RCTSwitch')).toBe('Switch');
+    expect(resolveFabricComponentView('RCTActivityIndicatorView')).toBe('ActivityIndicator');
+    expect(resolveFabricComponentView('RCTModalHostView')).toBe('ModalHostView');
+    expect(resolveFabricComponentView('RNCSafeAreaProvider')).toBe('SafeAreaProvider');
+    expect(resolveFabricComponentView('ExpoImageView')).toBe('ExpoImage');
+
+    // Mount every single view in SUPPORTED_FABRIC_COMPONENT_VIEWS into SceneCommitApplier
+    const bridge = createFabricBridge({ viewport: { width: 393, height: 852, scale: 3 } });
+    const ui = bridge.nativeFabricUIManager;
+
+    const rootNode = ui.createNode(1, 'RCTRootComponentView', 1, {
+      style: { width: 393, height: 852, backgroundColor: '#ffffff' },
+    });
+
+    let tag = 2;
+    for (const viewName of SUPPORTED_FABRIC_COMPONENT_VIEWS) {
+      if (viewName === 'RCTRootComponentView') continue;
+      const props: Record<string, unknown> = {
+        style: { width: 100, height: 24 },
+      };
+      if (viewName === 'Text' || viewName === 'RawText' || viewName === 'RCTParagraphComponentView' || viewName === 'RNSVGText') {
+        props.text = `label:${viewName}`;
+      } else if (viewName === 'RNSScreenStackHeaderConfig') {
+        props.title = 'NavHeader';
+      } else if (viewName === 'Image' || viewName === 'ExpoImage' || viewName === 'RCTImageComponentView') {
+        props.source = { uri: `https://example.com/${viewName}.png` };
+        props.contentFit = 'cover';
+      } else if (viewName === 'TextInput' || viewName === 'RCTTextInputComponentView') {
+        props.placeholder = `input:${viewName}`;
+      } else if (viewName === 'Switch') {
+        props.value = true;
+      } else if (viewName === 'ActivityIndicator') {
+        props.animating = true;
+      } else if (viewName === 'ModalHostView') {
+        props.visible = true;
+      } else if (viewName === 'ExpoLinearGradient') {
+        props.colors = ['#3b82f6', '#1d4ed8'];
+      }
+      const node = ui.createNode(tag, viewName, 1, props, { tag, viewName });
+      ui.appendChild(rootNode, node);
+      tag += 2;
+    }
+
+    const childSet = ui.createChildSet(1);
+    ui.appendChildToSet(childSet, rootNode);
+    ui.completeRoot(1, childSet);
+
+    const stats = bridge.getStats();
+    expect(stats.layerCount).toBe(SUPPORTED_FABRIC_COMPONENT_VIEWS.length);
+    for (const viewName of SUPPORTED_FABRIC_COMPONENT_VIEWS) {
+      expect(stats.mountedViewTypes[viewName]).toBe(1);
+    }
+
+    const scene = bridge.toSceneInput();
+    expect(scene).not.toBeNull();
+    const allNodes = collectNodes(scene);
+    expect(allNodes.length).toBe(SUPPORTED_FABRIC_COMPONENT_VIEWS.length);
+    const texts = allNodes.filter((n) => n.type === 'Text').map((n) => n.text);
+    expect(texts).toContain('label:Text');
+    expect(texts).toContain('label:RawText');
+    expect(texts).toContain('label:RNSVGText');
+    expect(texts).toContain('NavHeader');
+
+    const images = allNodes.filter((n) => n.type === 'Image').map((n) => n.imagePath);
+    expect(images).toContain('https://example.com/Image.png');
+    expect(images).toContain('https://example.com/ExpoImage.png');
+    expect(images).toContain('https://example.com/RCTImageComponentView.png');
   });
 
   test('supports cloneNode, incremental updates, removals, event handlers, and __turboModuleProxy', () => {
