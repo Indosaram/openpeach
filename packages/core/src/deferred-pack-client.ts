@@ -114,6 +114,21 @@ export interface DeferredPackFetchMetrics {
   verifiedSha256: string;
 }
 
+export interface DeferredPackTransferSummary {
+  startupBytes: number;
+  startupGzipBytes: number | null;
+  deferredTotalBytes: number;
+  totalPackBytes: number;
+  deferredBytesFetchedOverNetwork: number;
+  deferredChunksFetched: number;
+  range206Count: number;
+  cacheHitCount: number;
+  fullFetchFallbackCount: number;
+  initialBytesAvoided: number;
+  initialSavingsRatio: number;
+  startupPlusFetchedBytes: number;
+}
+
 export interface DeferredPackLoaderOptions {
   /** Base URL prepended to relative `manifestUrl` / `packUrl` (defaults to `''`). */
   baseUrl?: string;
@@ -404,6 +419,56 @@ export class DeferredPackLoader {
   /** Returns all recorded fetch metrics for observability and test assertions. */
   getFetchHistory(): DeferredPackFetchMetrics[] {
     return [...this.fetchHistory];
+  }
+
+  /**
+   * Computes a cold-start & HTTP Range 206 transfer summary comparing startup
+   * core bytes against total pack bytes and on-demand deferred bytes fetched.
+   */
+  getTransferSummary(): DeferredPackTransferSummary {
+    const startupBytes = this.manifest?.startupByteSize ?? 0;
+    const startupGzipBytes = this.manifest?.startupGzipByteSize ?? null;
+    const deferredTotalBytes = this.manifest?.deferredByteSize ?? 0;
+    const totalPackBytes = this.manifest?.totalByteSize ?? startupBytes + deferredTotalBytes;
+
+    let deferredBytesFetchedOverNetwork = 0;
+    let range206Count = 0;
+    let cacheHitCount = 0;
+    let fullFetchFallbackCount = 0;
+    const uniqueFetched = new Set<string>();
+
+    for (const metric of this.fetchHistory) {
+      uniqueFetched.add(metric.entryName);
+      if (metric.fromCache) {
+        cacheHitCount += 1;
+      } else {
+        deferredBytesFetchedOverNetwork += metric.bytesTransferred;
+        if (metric.status === 206) {
+          range206Count += 1;
+        }
+        if (metric.rangeFallbackFullFetch) {
+          fullFetchFallbackCount += 1;
+        }
+      }
+    }
+
+    const initialBytesAvoided = Math.max(0, totalPackBytes - startupBytes);
+    const initialSavingsRatio = totalPackBytes > 0 ? initialBytesAvoided / totalPackBytes : 0;
+
+    return {
+      startupBytes,
+      startupGzipBytes,
+      deferredTotalBytes,
+      totalPackBytes,
+      deferredBytesFetchedOverNetwork,
+      deferredChunksFetched: uniqueFetched.size,
+      range206Count,
+      cacheHitCount,
+      fullFetchFallbackCount,
+      initialBytesAvoided,
+      initialSavingsRatio,
+      startupPlusFetchedBytes: startupBytes + deferredBytesFetchedOverNetwork,
+    };
   }
 
   /** Clears the in-memory verified chunk cache. */

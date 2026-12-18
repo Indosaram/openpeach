@@ -106,17 +106,24 @@ public struct Color: View, Sendable {
     public static let orange = Color(light: rgba(255, 141, 40), dark: rgba(255, 146, 48))
     public static let yellow = Color(light: rgba(255, 204, 0), dark: rgba(255, 214, 10))
     public static let green = Color(light: rgba(52, 199, 89), dark: rgba(48, 209, 88))
+    public static let mint = Color(light: rgba(0, 199, 190), dark: rgba(99, 230, 226))
     public static let teal = Color(light: rgba(0, 195, 208), dark: rgba(0, 210, 224))
+    public static let cyan = Color(light: rgba(50, 173, 230), dark: rgba(100, 210, 255))
     public static let blue = Color(light: rgba(0, 136, 255), dark: rgba(0, 145, 255))
     public static let indigo = Color(light: rgba(97, 85, 245), dark: rgba(109, 124, 255))
     public static let purple = Color(light: rgba(203, 48, 224), dark: rgba(219, 52, 242))
+    public static let pink = Color(light: rgba(255, 45, 85), dark: rgba(255, 55, 95))
+    public static let brown = Color(light: rgba(162, 132, 94), dark: rgba(172, 142, 104))
     public static let gray = Color(light: rgba(142, 142, 147), dark: rgba(142, 142, 147))
     public static let white = Color(red: 1, green: 1, blue: 1, opacity: 1)
     public static let black = Color(red: 0, green: 0, blue: 0, opacity: 1)
     public static let clear = Color(red: 0, green: 0, blue: 0, opacity: 0)
     public static let primary = Color(light: rgba(0, 0, 0, 1), dark: rgba(255, 255, 255, 1))
     public static let secondary = Color(light: rgba(60, 60, 67, 0.6), dark: rgba(235, 235, 245, 0.6))
+    public static let accentColor = blue
     public static let systemBackground = Color(light: rgba(255, 255, 255, 1), dark: rgba(0, 0, 0, 1))
+    public static let secondarySystemBackground = Color(light: rgba(242, 242, 247, 1), dark: rgba(28, 28, 30, 1))
+    public static let tertiarySystemBackground = Color(light: rgba(255, 255, 255, 1), dark: rgba(44, 44, 46, 1))
 
     public var body: Never { fatalError() }
 
@@ -170,12 +177,24 @@ public struct Font: Sendable {
     public static let caption = Font(size: 12, weight: .regular)
     public static let caption2 = Font(size: 11, weight: .regular)
 
-    public static func system(size: CGFloat, weight: Weight = .regular) -> Font {
-        Font(size: size, weight: weight)
+    public enum Design: Sendable {
+        case `default`, rounded, monospaced, serif
+    }
+
+    public static func system(size: CGFloat, weight: Weight = .regular, design: Design = .default) -> Font {
+        let fam: String
+        switch design {
+        case .default: fam = ""
+        case .rounded: fam = "SF Pro Rounded"
+        case .monospaced: fam = "SF Mono"
+        case .serif: fam = "New York"
+        }
+        return Font(size: size, weight: weight, family: fam)
     }
 
     public func bold() -> Font { Font(size: size, weight: .bold, family: family) }
     public func weight(_ weight: Weight) -> Font { Font(size: size, weight: weight, family: family) }
+    public func monospaced() -> Font { Font(size: size, weight: weight, family: "SF Mono") }
 }
 
 // MARK: - Alignment, Edge, TextAlignment
@@ -241,6 +260,21 @@ public enum TextAlignment: UInt32, Sendable {
     case trailing = 2
 }
 
+public enum Axis: Sendable {
+    case horizontal, vertical
+
+    public struct Set: OptionSet, Sendable {
+        public let rawValue: Int
+        public init(rawValue: Int) { self.rawValue = rawValue }
+        public static let horizontal = Set(rawValue: 1 << 0)
+        public static let vertical = Set(rawValue: 1 << 1)
+    }
+}
+
+public enum ContentMode: Sendable {
+    case fit, fill
+}
+
 // MARK: - Render Environment & Concrete Layout Box
 
 public struct _ProposedSize {
@@ -256,8 +290,10 @@ public struct _RenderEnv {
     public var isDark: Bool = false
     public var font: Font = .body
     public var foregroundColor: Color = .primary
+    public var tintColor: Color = .blue
     public var textAlignment: TextAlignment = .leading
     public var lineLimit: Int? = nil
+    public var isDisabled: Bool = false
     public init() {}
 }
 
@@ -267,6 +303,13 @@ public struct _TextContent {
     public var color: _RGBA
     public var alignment: UInt32
     public var numberOfLines: UInt32
+}
+
+public struct _ImageContent {
+    public var imageId: UInt32
+    public var renderingMode: UInt32
+    public var tint: _RGBA
+    public var contentsGravity: UInt32
 }
 
 public struct _LayoutBox {
@@ -280,7 +323,12 @@ public struct _LayoutBox {
     public var borderColor: _RGBA? = nil
     public var opacity: Double = 1.0
     public var masksToBounds: Bool = false
+    public var shadowColor: _RGBA? = nil
+    public var shadowOpacity: Double = 0
+    public var shadowRadius: Double = 0
+    public var shadowOffset: CGSize = .zero
     public var textContent: _TextContent? = nil
+    public var imageContent: _ImageContent? = nil
     public var children: [_LayoutBox] = []
     public var isSpacer: Bool = false
     public var isFlexibleWidth: Bool = false
@@ -414,6 +462,96 @@ public struct TupleView6<C0: View, C1: View, C2: View, C3: View, C4: View, C5: V
     }
 }
 
+public struct TupleView7<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View>: View {
+    public typealias Body = Never
+    public let c0: C0; public let c1: C1; public let c2: C2; public let c3: C3; public let c4: C4; public let c5: C5; public let c6: C6
+    public init(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6) {
+        self.c0 = c0; self.c1 = c1; self.c2 = c2; self.c3 = c3; self.c4 = c4; self.c5 = c5; self.c6 = c6
+    }
+    public var body: Never { fatalError() }
+    public func _embeddedCollectChildren(in proposal: _ProposedSize, context: _RenderEnv, into out: inout [_LayoutBox]) {
+        c0._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c1._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c2._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c3._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c4._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c5._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c6._embeddedCollectChildren(in: proposal, context: context, into: &out)
+    }
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        VStack { self }._embeddedBuild(in: proposal, context: context)
+    }
+}
+
+public struct TupleView8<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View, C7: View>: View {
+    public typealias Body = Never
+    public let c0: C0; public let c1: C1; public let c2: C2; public let c3: C3; public let c4: C4; public let c5: C5; public let c6: C6; public let c7: C7
+    public init(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6, _ c7: C7) {
+        self.c0 = c0; self.c1 = c1; self.c2 = c2; self.c3 = c3; self.c4 = c4; self.c5 = c5; self.c6 = c6; self.c7 = c7
+    }
+    public var body: Never { fatalError() }
+    public func _embeddedCollectChildren(in proposal: _ProposedSize, context: _RenderEnv, into out: inout [_LayoutBox]) {
+        c0._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c1._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c2._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c3._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c4._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c5._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c6._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c7._embeddedCollectChildren(in: proposal, context: context, into: &out)
+    }
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        VStack { self }._embeddedBuild(in: proposal, context: context)
+    }
+}
+
+public struct TupleView9<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View, C7: View, C8: View>: View {
+    public typealias Body = Never
+    public let c0: C0; public let c1: C1; public let c2: C2; public let c3: C3; public let c4: C4; public let c5: C5; public let c6: C6; public let c7: C7; public let c8: C8
+    public init(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6, _ c7: C7, _ c8: C8) {
+        self.c0 = c0; self.c1 = c1; self.c2 = c2; self.c3 = c3; self.c4 = c4; self.c5 = c5; self.c6 = c6; self.c7 = c7; self.c8 = c8
+    }
+    public var body: Never { fatalError() }
+    public func _embeddedCollectChildren(in proposal: _ProposedSize, context: _RenderEnv, into out: inout [_LayoutBox]) {
+        c0._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c1._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c2._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c3._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c4._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c5._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c6._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c7._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c8._embeddedCollectChildren(in: proposal, context: context, into: &out)
+    }
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        VStack { self }._embeddedBuild(in: proposal, context: context)
+    }
+}
+
+public struct TupleView10<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View, C7: View, C8: View, C9: View>: View {
+    public typealias Body = Never
+    public let c0: C0; public let c1: C1; public let c2: C2; public let c3: C3; public let c4: C4; public let c5: C5; public let c6: C6; public let c7: C7; public let c8: C8; public let c9: C9
+    public init(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6, _ c7: C7, _ c8: C8, _ c9: C9) {
+        self.c0 = c0; self.c1 = c1; self.c2 = c2; self.c3 = c3; self.c4 = c4; self.c5 = c5; self.c6 = c6; self.c7 = c7; self.c8 = c8; self.c9 = c9
+    }
+    public var body: Never { fatalError() }
+    public func _embeddedCollectChildren(in proposal: _ProposedSize, context: _RenderEnv, into out: inout [_LayoutBox]) {
+        c0._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c1._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c2._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c3._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c4._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c5._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c6._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c7._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c8._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        c9._embeddedCollectChildren(in: proposal, context: context, into: &out)
+    }
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        VStack { self }._embeddedBuild(in: proposal, context: context)
+    }
+}
+
 public struct _ConditionalContent<TrueContent: View, FalseContent: View>: View {
     public typealias Body = Never
     public enum Storage {
@@ -467,6 +605,18 @@ public struct ViewBuilder {
     }
     public static func buildBlock<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View>(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5) -> TupleView6<C0, C1, C2, C3, C4, C5> {
         TupleView6(c0, c1, c2, c3, c4, c5)
+    }
+    public static func buildBlock<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View>(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6) -> TupleView7<C0, C1, C2, C3, C4, C5, C6> {
+        TupleView7(c0, c1, c2, c3, c4, c5, c6)
+    }
+    public static func buildBlock<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View, C7: View>(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6, _ c7: C7) -> TupleView8<C0, C1, C2, C3, C4, C5, C6, C7> {
+        TupleView8(c0, c1, c2, c3, c4, c5, c6, c7)
+    }
+    public static func buildBlock<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View, C7: View, C8: View>(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6, _ c7: C7, _ c8: C8) -> TupleView9<C0, C1, C2, C3, C4, C5, C6, C7, C8> {
+        TupleView9(c0, c1, c2, c3, c4, c5, c6, c7, c8)
+    }
+    public static func buildBlock<C0: View, C1: View, C2: View, C3: View, C4: View, C5: View, C6: View, C7: View, C8: View, C9: View>(_ c0: C0, _ c1: C1, _ c2: C2, _ c3: C3, _ c4: C4, _ c5: C5, _ c6: C6, _ c7: C7, _ c8: C8, _ c9: C9) -> TupleView10<C0, C1, C2, C3, C4, C5, C6, C7, C8, C9> {
+        TupleView10(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9)
     }
     public static func buildOptional<C: View>(_ content: C?) -> C? { content }
     public static func buildEither<T: View, F: View>(first: T) -> _ConditionalContent<T, F> {
@@ -680,10 +830,426 @@ public struct Button<Label: View>: View {
 
     public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
         var btnEnv = context
-        btnEnv.foregroundColor = .blue
+        btnEnv.foregroundColor = context.isDisabled ? .secondary : context.tintColor
         var box = label._embeddedBuild(in: proposal, context: btnEnv)
-        box.tapAction = action
+        if !context.isDisabled {
+            box.tapAction = action
+        }
         return box
+    }
+}
+
+public struct Capsule: View {
+    public typealias Body = Never
+    private var fillColor: Color? = nil
+    public init() {}
+    public func fill(_ color: Color) -> Capsule {
+        var copy = self
+        copy.fillColor = color
+        return copy
+    }
+    public var body: Never { fatalError() }
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let w = proposal.width ?? 0
+        let h = proposal.height ?? 0
+        var box = _LayoutBox(size: CGSize(width: w, height: h))
+        box.backgroundColor = (fillColor ?? context.foregroundColor).resolved(isDark: context.isDark)
+        box.cornerRadius = min(w, h) * 0.5
+        box.cornerCurve = UInt32(OP_CORNER_CURVE_CONTINUOUS)
+        box.masksToBounds = true
+        return box
+    }
+}
+
+public struct Image: View {
+    public typealias Body = Never
+
+    public enum TemplateRenderingMode: Sendable {
+        case original
+        case template
+    }
+
+    private let name: String
+    private let isSystemSymbol: Bool
+    private var isResizable: Bool = false
+    private var contentMode: ContentMode = .fit
+    private var modeOverride: TemplateRenderingMode? = nil
+
+    public init(systemName: String) {
+        self.name = systemName
+        self.isSystemSymbol = true
+    }
+
+    public init(_ name: String) {
+        self.name = name
+        self.isSystemSymbol = false
+    }
+
+    public func resizable() -> Image {
+        var copy = self
+        copy.isResizable = true
+        return copy
+    }
+
+    public func aspectRatio(contentMode: ContentMode) -> Image {
+        var copy = self
+        copy.contentMode = contentMode
+        return copy
+    }
+
+    public func scaledToFit() -> Image {
+        aspectRatio(contentMode: .fit)
+    }
+
+    public func scaledToFill() -> Image {
+        aspectRatio(contentMode: .fill)
+    }
+
+    public func renderingMode(_ renderingMode: TemplateRenderingMode?) -> Image {
+        var copy = self
+        copy.modeOverride = renderingMode
+        return copy
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let lookupName = isSystemSymbol ? "sf:\(name)" : name
+        var info = op_image_info_t()
+        let imgId: Int32 = lookupName.utf8.withContiguousStorageIfAvailable { buf -> Int32 in
+            guard let base = buf.baseAddress else { return -1 }
+            return op_image_info(base, UInt32(buf.count), &info)
+        } ?? {
+            let bytes = Array(lookupName.utf8)
+            return bytes.withUnsafeBufferPointer { buf -> Int32 in
+                guard let base = buf.baseAddress else { return -1 }
+                return op_image_info(base, UInt32(buf.count), &info)
+            }
+        }()
+
+        let resolvedTint = context.foregroundColor.resolved(isDark: context.isDark)
+        let renderingMode: UInt32
+        if let explicit = modeOverride {
+            renderingMode = explicit == .template ? UInt32(OP_IMAGE_RENDERING_TEMPLATE) : UInt32(OP_IMAGE_RENDERING_ORIGINAL)
+        } else {
+            renderingMode = isSystemSymbol ? UInt32(OP_IMAGE_RENDERING_TEMPLATE) : UInt32(OP_IMAGE_RENDERING_ORIGINAL)
+        }
+
+        if imgId > 0 {
+            let intrinsicW = info.width > 0 ? info.width : context.font.size
+            let intrinsicH = info.height > 0 ? info.height : context.font.size
+            let targetW = isResizable ? (proposal.width ?? intrinsicW) : intrinsicW
+            let targetH = isResizable ? (proposal.height ?? intrinsicH) : intrinsicH
+            var box = _LayoutBox(size: CGSize(width: targetW, height: targetH))
+            box.kind = UInt32(OP_KIND_IMAGE)
+            box.masksToBounds = contentMode == .fill
+            box.imageContent = _ImageContent(
+                imageId: UInt32(imgId),
+                renderingMode: renderingMode,
+                tint: resolvedTint,
+                contentsGravity: contentMode == .fill
+                    ? UInt32(OP_GRAVITY_RESIZE_ASPECT_FILL)
+                    : UInt32(OP_GRAVITY_RESIZE_ASPECT)
+            )
+            return box
+        }
+
+        // Deterministic fallback for SF Symbols / unresolved images:
+        // render a clean icon badge / glyph sized to the active font or proposed frame.
+        let glyphSize = isResizable
+            ? min(proposal.width ?? context.font.size, proposal.height ?? context.font.size)
+            : max(16.0, context.font.size)
+        let fallbackGlyph = Self.fallbackSymbolGlyph(for: name)
+        let payload = _TextContent(
+            text: fallbackGlyph,
+            font: Font(size: glyphSize, weight: context.font.weight),
+            color: resolvedTint,
+            alignment: UInt32(OP_TEXT_ALIGN_CENTER),
+            numberOfLines: 1
+        )
+        let targetW = isResizable ? (proposal.width ?? glyphSize) : glyphSize
+        let targetH = isResizable ? (proposal.height ?? glyphSize) : glyphSize
+        var box = _LayoutBox(size: CGSize(width: targetW, height: targetH))
+        box.kind = UInt32(OP_KIND_TEXT)
+        box.textContent = payload
+        return box
+    }
+
+    private static func utf8Equals(_ a: String, _ b: StaticString) -> Bool {
+        let aUtf8 = a.utf8
+        if aUtf8.count != b.utf8CodeUnitCount { return false }
+        var idx = 0
+        let base = b.utf8Start
+        for byte in aUtf8 {
+            if byte != base[idx] { return false }
+            idx += 1
+        }
+        return true
+    }
+
+    private static func fallbackSymbolGlyph(for symbolName: String) -> String {
+        if utf8Equals(symbolName, "star") || utf8Equals(symbolName, "star.fill") { return "★" }
+        if utf8Equals(symbolName, "heart") || utf8Equals(symbolName, "heart.fill") { return "♥" }
+        if utf8Equals(symbolName, "checkmark") || utf8Equals(symbolName, "checkmark.circle") || utf8Equals(symbolName, "checkmark.circle.fill") { return "✓" }
+        if utf8Equals(symbolName, "xmark") || utf8Equals(symbolName, "xmark.circle") || utf8Equals(symbolName, "xmark.circle.fill") { return "✕" }
+        if utf8Equals(symbolName, "plus") || utf8Equals(symbolName, "plus.circle") || utf8Equals(symbolName, "plus.circle.fill") { return "+" }
+        if utf8Equals(symbolName, "minus") || utf8Equals(symbolName, "minus.circle") || utf8Equals(symbolName, "minus.circle.fill") { return "−" }
+        if utf8Equals(symbolName, "chevron.right") { return "›" }
+        if utf8Equals(symbolName, "chevron.left") { return "‹" }
+        if utf8Equals(symbolName, "magnifyingglass") { return "⌕" }
+        if utf8Equals(symbolName, "gear") || utf8Equals(symbolName, "gearshape") || utf8Equals(symbolName, "gearshape.fill") { return "⚙" }
+        if utf8Equals(symbolName, "bell") || utf8Equals(symbolName, "bell.fill") { return "🔔" }
+        if utf8Equals(symbolName, "person") || utf8Equals(symbolName, "person.fill") || utf8Equals(symbolName, "person.circle") || utf8Equals(symbolName, "person.circle.fill") { return "●" }
+        return "◆"
+    }
+}
+
+public struct Toggle<Label: View>: View {
+    public typealias Body = Never
+    public let isOn: Binding<Bool>
+    public let label: Label
+
+    public init(isOn: Binding<Bool>, @ViewBuilder label: () -> Label) {
+        self.isOn = isOn
+        self.label = label()
+    }
+
+    public init(_ title: String, isOn: Binding<Bool>) where Label == Text {
+        self.isOn = isOn
+        self.label = Text(title)
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let trackW: CGFloat = 51
+        let trackH: CGFloat = 31
+        let thumbSize: CGFloat = 27
+        let thumbInset: CGFloat = 2
+        let spacing: CGFloat = 12
+
+        let labelMaxW = proposal.width.map { max(0, $0 - trackW - spacing) }
+        var labelBox = label._embeddedBuild(
+            in: _ProposedSize(width: labelMaxW, height: proposal.height),
+            context: context
+        )
+
+        let totalW = proposal.width ?? (labelBox.size.width + spacing + trackW)
+        let totalH = max(labelBox.size.height, trackH)
+        labelBox.origin = CGPoint(x: 0, y: (totalH - labelBox.size.height) * 0.5)
+
+        let on = isOn.wrappedValue
+        var thumb = _LayoutBox(size: CGSize(width: thumbSize, height: thumbSize))
+        thumb.backgroundColor = Color.white.resolved(isDark: context.isDark)
+        thumb.cornerRadius = thumbSize * 0.5
+        thumb.masksToBounds = true
+        thumb.origin = CGPoint(
+            x: on ? (trackW - thumbSize - thumbInset) : thumbInset,
+            y: thumbInset
+        )
+
+        var track = _LayoutBox(size: CGSize(width: trackW, height: trackH))
+        track.origin = CGPoint(x: max(labelBox.size.width + spacing, totalW - trackW), y: (totalH - trackH) * 0.5)
+        track.backgroundColor = (on ? Color.green : Color.gray.opacity(0.35)).resolved(isDark: context.isDark)
+        track.cornerRadius = trackH * 0.5
+        track.cornerCurve = UInt32(OP_CORNER_CURVE_CONTINUOUS)
+        track.masksToBounds = true
+        track.children = [thumb]
+
+        var container = _LayoutBox(size: CGSize(width: totalW, height: totalH))
+        container.children = [labelBox, track]
+        if !context.isDisabled {
+            let binding = isOn
+            container.tapAction = {
+                binding.wrappedValue = !binding.wrappedValue
+            }
+        }
+        return container
+    }
+}
+
+public struct TextField: View {
+    public typealias Body = Never
+    public let title: String
+    public let text: Binding<String>
+
+    public init(_ title: String, text: Binding<String>) {
+        self.title = title
+        self.text = text
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let current = text.wrappedValue
+        let isPlaceholder = current.isEmpty
+        let displayText = isPlaceholder ? title : current
+        let padH: CGFloat = 12
+        let padV: CGFloat = 8
+        let fieldW = proposal.width ?? 240
+        let innerW = max(0, fieldW - padH * 2)
+
+        let payload = _TextContent(
+            text: displayText,
+            font: context.font,
+            color: (isPlaceholder ? Color.secondary : context.foregroundColor).resolved(isDark: context.isDark),
+            alignment: context.textAlignment.rawValue,
+            numberOfLines: 1
+        )
+        let measured = _EmbeddedOPCMWriter.measureText(payload, maxWidth: innerW)
+        let fieldH = max(36.0, measured.height + padV * 2)
+
+        var textBox = _LayoutBox(size: CGSize(width: innerW, height: measured.height))
+        textBox.kind = UInt32(OP_KIND_TEXT)
+        textBox.textContent = payload
+        textBox.origin = CGPoint(x: padH, y: (fieldH - measured.height) * 0.5)
+
+        var box = _LayoutBox(size: CGSize(width: fieldW, height: fieldH))
+        box.backgroundColor = Color.secondarySystemBackground.resolved(isDark: context.isDark)
+        box.cornerRadius = 8
+        box.cornerCurve = UInt32(OP_CORNER_CURVE_CONTINUOUS)
+        box.borderWidth = 1
+        box.borderColor = Color.gray.opacity(0.35).resolved(isDark: context.isDark)
+        box.masksToBounds = true
+        box.children = [textBox]
+
+        if !context.isDisabled {
+            let binding = text
+            box.tapAction = {
+                _EmbeddedRuntime.shared.focusTextInput(
+                    get: { binding.wrappedValue },
+                    set: { binding.wrappedValue = $0 }
+                )
+            }
+        }
+        return box
+    }
+}
+
+public struct ScrollView<Content: View>: View {
+    public typealias Body = Never
+    public let axes: Axis.Set
+    public let showsIndicators: Bool
+    public let content: Content
+
+    public init(
+        _ axes: Axis.Set = .vertical,
+        showsIndicators: Bool = true,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.axes = axes
+        self.showsIndicators = showsIndicators
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let isHorizontal = axes.contains(.horizontal) && !axes.contains(.vertical)
+        let childProposal = _ProposedSize(
+            width: isHorizontal ? nil : proposal.width,
+            height: isHorizontal ? proposal.height : nil
+        )
+        var child = content._embeddedBuild(in: childProposal, context: context)
+        child.origin = .zero
+        let viewportW = proposal.width ?? child.size.width
+        let viewportH = proposal.height ?? child.size.height
+        var box = _LayoutBox(size: CGSize(
+            width: min(viewportW, max(child.size.width, proposal.width ?? child.size.width)),
+            height: min(viewportH, child.size.height)
+        ))
+        box.masksToBounds = true
+        box.children = [child]
+        return box
+    }
+}
+
+public struct Group<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+    public var body: Never { fatalError() }
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        content._embeddedBuild(in: proposal, context: context)
+    }
+    public func _embeddedCollectChildren(in proposal: _ProposedSize, context: _RenderEnv, into out: inout [_LayoutBox]) {
+        content._embeddedCollectChildren(in: proposal, context: context, into: &out)
+    }
+}
+
+public struct Section<Header: View, Content: View>: View {
+    public typealias Body = Never
+    public let header: Header
+    public let content: Content
+
+    public init(@ViewBuilder content: () -> Content, @ViewBuilder header: () -> Header) {
+        self.header = header()
+        self.content = content()
+    }
+
+    public init(_ title: String, @ViewBuilder content: () -> Content) where Header == Text {
+        self.header = Text(title).font(.footnote).foregroundStyle(.secondary)
+        self.content = content()
+    }
+
+    public init(@ViewBuilder content: () -> Content) where Header == EmptyView {
+        self.header = EmptyView()
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        VStack(alignment: .leading, spacing: 8) {
+            header
+            content
+        }._embeddedBuild(in: proposal, context: context)
+    }
+}
+
+public struct List<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 10) {
+                content
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }._embeddedBuild(in: proposal, context: context)
+    }
+}
+
+public struct ForEach<Data: RandomAccessCollection, Content: View>: View {
+    public typealias Body = Never
+    public let data: Data
+    public let content: (Data.Element) -> Content
+
+    public init(_ data: Data, @ViewBuilder content: @escaping (Data.Element) -> Content) {
+        self.data = data
+        self.content = content
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedCollectChildren(in proposal: _ProposedSize, context: _RenderEnv, into out: inout [_LayoutBox]) {
+        for element in data {
+            content(element)._embeddedCollectChildren(in: proposal, context: context, into: &out)
+        }
+    }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        VStack(alignment: .leading, spacing: 8) { self }._embeddedBuild(in: proposal, context: context)
     }
 }
 
@@ -1017,21 +1583,105 @@ public struct _BorderView<Content: View>: View {
     }
 }
 
+public struct _ShadowView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let color: Color
+    public let radius: CGFloat
+    public let x: CGFloat
+    public let y: CGFloat
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var box = content._embeddedBuild(in: proposal, context: context)
+        let resolved = color.resolved(isDark: context.isDark)
+        box.shadowColor = _RGBA(resolved.r, resolved.g, resolved.b, 1.0)
+        box.shadowOpacity = resolved.a
+        box.shadowRadius = radius
+        box.shadowOffset = CGSize(width: x, height: y)
+        return box
+    }
+}
+
+public struct _OverlayView<Content: View, Overlay: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let overlay: Overlay
+    public let alignment: Alignment
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var child = content._embeddedBuild(in: proposal, context: context)
+        var overlayBox = overlay._embeddedBuild(
+            in: _ProposedSize(width: child.size.width, height: child.size.height),
+            context: context
+        )
+        let ox: CGFloat
+        switch alignment.horizontal {
+        case .leading: ox = 0
+        case .center: ox = (child.size.width - overlayBox.size.width) * 0.5
+        case .trailing: ox = child.size.width - overlayBox.size.width
+        }
+        let oy: CGFloat
+        switch alignment.vertical {
+        case .top: oy = 0
+        case .center: oy = (child.size.height - overlayBox.size.height) * 0.5
+        case .bottom: oy = child.size.height - overlayBox.size.height
+        }
+        child.origin = .zero
+        overlayBox.origin = CGPoint(x: ox, y: oy)
+        var box = _LayoutBox(size: child.size)
+        box.children = [child, overlayBox]
+        return box
+    }
+}
+
+public struct _TapGestureView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let action: () -> Void
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var box = content._embeddedBuild(in: proposal, context: context)
+        if !context.isDisabled {
+            box.tapAction = action
+        }
+        return box
+    }
+}
+
+public struct _ClippedView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var box = content._embeddedBuild(in: proposal, context: context)
+        box.masksToBounds = true
+        return box
+    }
+}
+
 public struct _EnvModifierView<Content: View>: View {
     public typealias Body = Never
     public let content: Content
     public let font: Font?
     public let foregroundColor: Color?
+    public let tintColor: Color?
     public let textAlignment: TextAlignment?
     public let lineLimit: Int?
+    public let isDisabled: Bool?
     public var body: Never { fatalError() }
 
     public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
         var next = context
         if let f = font { next.font = f }
         if let c = foregroundColor { next.foregroundColor = c }
+        if let t = tintColor { next.tintColor = t }
         if let a = textAlignment { next.textAlignment = a }
         if let l = lineLimit { next.lineLimit = l }
+        if let d = isDisabled { next.isDisabled = d }
         return content._embeddedBuild(in: proposal, context: next)
     }
 }
@@ -1081,8 +1731,16 @@ extension View {
         _BackgroundView(content: self, bg: background())
     }
 
+    public func overlay<Overlay: View>(alignment: Alignment = .center, @ViewBuilder _ overlay: () -> Overlay) -> _OverlayView<Self, Overlay> {
+        _OverlayView(content: self, overlay: overlay(), alignment: alignment)
+    }
+
     public func cornerRadius(_ radius: CGFloat) -> _CornerRadiusView<Self> {
         _CornerRadiusView(content: self, radius: radius)
+    }
+
+    public func clipped() -> _ClippedView<Self> {
+        _ClippedView(content: self)
     }
 
     public func opacity(_ opacity: Double) -> _OpacityView<Self> {
@@ -1093,24 +1751,45 @@ extension View {
         _BorderView(content: self, color: color, width: width)
     }
 
+    public func shadow(
+        color: Color = Color(white: 0, opacity: 0.33),
+        radius: CGFloat,
+        x: CGFloat = 0,
+        y: CGFloat = 0
+    ) -> _ShadowView<Self> {
+        _ShadowView(content: self, color: color, radius: radius, x: x, y: y)
+    }
+
+    public func onTapGesture(perform action: @escaping () -> Void) -> _TapGestureView<Self> {
+        _TapGestureView(content: self, action: action)
+    }
+
     public func font(_ font: Font) -> _EnvModifierView<Self> {
-        _EnvModifierView(content: self, font: font, foregroundColor: nil, textAlignment: nil, lineLimit: nil)
+        _EnvModifierView(content: self, font: font, foregroundColor: nil, tintColor: nil, textAlignment: nil, lineLimit: nil, isDisabled: nil)
     }
 
     public func foregroundColor(_ color: Color?) -> _EnvModifierView<Self> {
-        _EnvModifierView(content: self, font: nil, foregroundColor: color, textAlignment: nil, lineLimit: nil)
+        _EnvModifierView(content: self, font: nil, foregroundColor: color, tintColor: nil, textAlignment: nil, lineLimit: nil, isDisabled: nil)
     }
 
     public func foregroundStyle(_ color: Color) -> _EnvModifierView<Self> {
-        _EnvModifierView(content: self, font: nil, foregroundColor: color, textAlignment: nil, lineLimit: nil)
+        _EnvModifierView(content: self, font: nil, foregroundColor: color, tintColor: nil, textAlignment: nil, lineLimit: nil, isDisabled: nil)
+    }
+
+    public func tint(_ color: Color?) -> _EnvModifierView<Self> {
+        _EnvModifierView(content: self, font: nil, foregroundColor: nil, tintColor: color, textAlignment: nil, lineLimit: nil, isDisabled: nil)
     }
 
     public func multilineTextAlignment(_ alignment: TextAlignment) -> _EnvModifierView<Self> {
-        _EnvModifierView(content: self, font: nil, foregroundColor: nil, textAlignment: alignment, lineLimit: nil)
+        _EnvModifierView(content: self, font: nil, foregroundColor: nil, tintColor: nil, textAlignment: alignment, lineLimit: nil, isDisabled: nil)
     }
 
     public func lineLimit(_ number: Int?) -> _EnvModifierView<Self> {
-        _EnvModifierView(content: self, font: nil, foregroundColor: nil, textAlignment: nil, lineLimit: number)
+        _EnvModifierView(content: self, font: nil, foregroundColor: nil, tintColor: nil, textAlignment: nil, lineLimit: number, isDisabled: nil)
+    }
+
+    public func disabled(_ disabled: Bool) -> _EnvModifierView<Self> {
+        _EnvModifierView(content: self, font: nil, foregroundColor: nil, tintColor: nil, textAlignment: nil, lineLimit: nil, isDisabled: disabled)
     }
 }
 
@@ -1334,6 +2013,8 @@ internal struct _EmbeddedOPCMWriter {
         if node.borderColor != nil { fieldCount += 1 }
         if node.opacity != 1.0 { fieldCount += 1 }
         if node.masksToBounds { fieldCount += 1 }
+        if node.shadowColor != nil && node.shadowRadius > 0 { fieldCount += 4 }
+        if node.imageContent != nil { fieldCount += 1 }
 
         writeRecord(opcode: UInt16(OP_CODE_SET_LAYER)) { w in
             w.u32(id)
@@ -1371,6 +2052,20 @@ internal struct _EmbeddedOPCMWriter {
                 w.u16(UInt16(OP_FIELD_MASKS_TO_BOUNDS)); w.u8(UInt8(OP_VT_U32)); w.u8(0)
                 w.u32(1)
             }
+            if let sc = node.shadowColor, node.shadowRadius > 0 {
+                w.u16(UInt16(OP_FIELD_SHADOW_COLOR)); w.u8(UInt8(OP_VT_COLOR)); w.u8(0)
+                w.color(sc)
+                w.u16(UInt16(OP_FIELD_SHADOW_OPACITY)); w.u8(UInt8(OP_VT_F64)); w.u8(0)
+                w.f64(node.shadowOpacity)
+                w.u16(UInt16(OP_FIELD_SHADOW_RADIUS)); w.u8(UInt8(OP_VT_F64)); w.u8(0)
+                w.f64(node.shadowRadius)
+                w.u16(UInt16(OP_FIELD_SHADOW_OFFSET)); w.u8(UInt8(OP_VT_VEC2)); w.u8(0)
+                w.f64(node.shadowOffset.width); w.f64(node.shadowOffset.height)
+            }
+            if let img = node.imageContent {
+                w.u16(UInt16(OP_FIELD_CONTENTS_GRAVITY)); w.u8(UInt8(OP_VT_U32)); w.u8(0)
+                w.u32(img.contentsGravity)
+            }
         }
         opCount += 1
 
@@ -1379,6 +2074,15 @@ internal struct _EmbeddedOPCMWriter {
                 w.u32(id)
                 w.u32(UInt32(OP_CONTENT_TEXT))
                 w.writeTextPayload(text)
+            }
+            opCount += 1
+        } else if let img = node.imageContent {
+            writeRecord(opcode: UInt16(OP_CODE_SET_CONTENT)) { w in
+                w.u32(id)
+                w.u32(UInt32(OP_CONTENT_IMAGE))
+                w.u32(img.imageId)
+                w.u32(img.renderingMode)
+                w.color(img.tint)
             }
             opCount += 1
         }
@@ -1421,6 +2125,8 @@ internal final class _EmbeddedRuntime: @unchecked Sendable {
     private var dirty: Bool = true
     private var sequence: UInt32 = 0
     private var hitTargets: [_HitTarget] = []
+    private var focusedTextGetter: (() -> String)? = nil
+    private var focusedTextSetter: ((String) -> Void)? = nil
 
     func installRoot(_ builder: @escaping (_ProposedSize, _RenderEnv) -> _LayoutBox) {
         self.rootBuilder = builder
@@ -1429,6 +2135,32 @@ internal final class _EmbeddedRuntime: @unchecked Sendable {
 
     func markDirty() {
         self.dirty = true
+    }
+
+    func focusTextInput(get: @escaping () -> String, set: @escaping (String) -> Void) {
+        self.focusedTextGetter = get
+        self.focusedTextSetter = set
+    }
+
+    func insertText(_ text: String) {
+        guard let get = focusedTextGetter, let set = focusedTextSetter else { return }
+        set(get() + text)
+        dirty = true
+    }
+
+    func deleteBackward() {
+        guard let get = focusedTextGetter, let set = focusedTextSetter else { return }
+        var bytes = Array(get().utf8)
+        guard !bytes.isEmpty else { return }
+        // Pop UTF-8 continuation bytes (10xxxxxx) and the leading byte of the last scalar
+        while let last = bytes.last, (last & 0xC0) == 0x80 {
+            bytes.removeLast()
+        }
+        if !bytes.isEmpty {
+            bytes.removeLast()
+        }
+        set(String(decoding: bytes, as: UTF8.self))
+        dirty = true
     }
 
     func runLoopTick() -> UInt32 {
@@ -1544,11 +2276,16 @@ public func op_dispatch_key(
 
 @_cdecl("op_insert_text")
 public func op_insert_text(_ utf8: UnsafePointer<UInt8>?, _ length: UInt32) {
-    _ = utf8; _ = length
+    guard let utf8, length > 0 else { return }
+    let buf = UnsafeBufferPointer(start: utf8, count: Int(length))
+    let str = String(decoding: buf, as: UTF8.self)
+    _EmbeddedRuntime.shared.insertText(str)
 }
 
 @_cdecl("op_delete_backward")
-public func op_delete_backward() {}
+public func op_delete_backward() {
+    _EmbeddedRuntime.shared.deleteBackward()
+}
 
 @_cdecl("op_screen_did_change")
 public func op_screen_did_change() {
