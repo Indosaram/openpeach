@@ -503,4 +503,275 @@ struct IneligibleMirrorApp: App {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test(
+    '6. Wave P5-A commercial multi-screen app (NavigationStack, TabView, Form, Picker, Slider, Stepper, ProgressView, LazyVGrid, sheet, alert, UIKit, Foundation, SwiftData) compiles via embeddedMode: auto < 300 KB raw / < 100 KB gzip',
+    async () => {
+      const COMMERCIAL_EMBEDDED_APP_SWIFT = `
+import SwiftUI
+import Foundation
+import UIKit
+import SwiftData
+
+struct ProductRecord: EmbeddedPersistentModel {
+    static let modelSchemaName = "ProductRecord"
+    let persistentID: UUID
+    let title: String
+    let priceCents: Int
+}
+
+struct CommercialMultiScreenView: View {
+    @State var selectedTab: Int = 0
+    @State var planTier: Int = 1
+    @State var budget: Double = 45.0
+    @State var seatCount: Int = 3
+    @State var showSheet: Bool = false
+    @State var showAlert: Bool = false
+    @State var savedOrderCount: Int = 0
+
+    let container = ModelContainer()
+
+    init() {
+        let defaults = UserDefaults.standard
+        defaults.set("OpenPeach Pro", forKey: "workspace.name")
+        defaults.set(true, forKey: "workspace.active")
+        defaults.set(3, forKey: "workspace.seats")
+        let ctx = container.mainContext
+        let first = ProductRecord(persistentID: UUID(), title: "Starter Pack", priceCents: 1900)
+        let second = ProductRecord(persistentID: UUID(), title: "Team Pack", priceCents: 4900)
+        ctx.insert(first)
+        ctx.insert(second)
+        ctx.save()
+    }
+
+    var body: some View {
+        let brandColor = Color(uiColor: UIColor.systemIndigo)
+        let accentUIColor = UIColor(red: 0.12, green: 0.56, blue: 0.94, alpha: 1.0)
+        let screenBounds = UIScreen.main.bounds
+        let _ = UIFont.systemFont(ofSize: 16, weight: .semibold)
+        let _ = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        let _ = Date.now.timeIntervalSince1970
+        let workspaceName = UserDefaults.standard.string(forKey: "workspace.name") ?? "Workspace"
+        let products = container.mainContext.fetch(ProductRecord.self)
+
+        TabView(selection: $selectedTab) {
+            NavigationStack {
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Text(workspaceName)
+                                .font(.title2)
+                                .foregroundStyle(brandColor)
+                            Spacer()
+                            Text("\\(Int(screenBounds.width))pt")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+
+                        ProgressView("Monthly Quota", value: budget, total: 100.0)
+                            .tint(Color(uiColor: accentUIColor))
+
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.flexible(), spacing: 10),
+                                GridItem(.flexible(), spacing: 10)
+                            ],
+                            spacing: 10
+                        ) {
+                            ForEach(0..<products.count) { idx in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(products[idx].title)
+                                        .font(.headline)
+                                    Text("$\\(products[idx].priceCents / 100)")
+                                        .font(.subheadline)
+                                        .foregroundStyle(brandColor)
+                                }
+                                .padding(10)
+                                .background(Color.secondarySystemBackground)
+                                .cornerRadius(10)
+                            }
+                        }
+
+                        NavigationLink("Order Details") {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("Order Summary")
+                                    .font(.title3)
+                                Text("Stored records: \\(products.count)")
+                                Text("Saved orders: \\(savedOrderCount)")
+                            }
+                            .padding(16)
+                            .navigationTitle("Details")
+                        }
+
+                        LazyHStack(spacing: 8) {
+                            Button("Quick Sheet") {
+                                showSheet = true
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(brandColor)
+                            .foregroundColor(Color.white)
+                            .cornerRadius(8)
+
+                            Button("Confirm Alert") {
+                                showAlert = true
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color(uiColor: UIColor.systemTeal))
+                            .foregroundColor(Color.white)
+                            .cornerRadius(8)
+                        }
+                    }
+                    .padding(16)
+                }
+                .navigationTitle("Catalog")
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("New") {
+                            let rec = ProductRecord(
+                                persistentID: UUID(),
+                                title: "Add-on",
+                                priceCents: 900
+                            )
+                            container.mainContext.insert(rec)
+                            container.mainContext.save()
+                            savedOrderCount += 1
+                        }
+                    }
+                }
+            }
+            .tabItem {
+                Label("Catalog", systemImage: "star.fill")
+            }
+            .tag(0)
+
+            NavigationStack {
+                Form {
+                    Section("Subscription") {
+                        Picker("Tier", selection: $planTier) {
+                            Text("Starter").tag(0)
+                            Text("Pro").tag(1)
+                            Text("Enterprise").tag(2)
+                        }
+                        .pickerStyle(.segmented)
+
+                        Slider(value: $budget, in: 0...100, step: 5)
+                        Stepper("Seats: \\(seatCount)", value: $seatCount, in: 1...50)
+                    }
+                }
+                .navigationTitle("Settings")
+            }
+            .tabItem {
+                Label("Settings", systemImage: "gearshape.fill")
+            }
+            .tag(1)
+        }
+        .sheet(isPresented: $showSheet) {
+            VStack(spacing: 12) {
+                Text("Quick Checkout")
+                    .font(.headline)
+                Button("Close") {
+                    showSheet = false
+                }
+            }
+        }
+        .alert("Submit Order?", isPresented: $showAlert) {
+            Button("Confirm") {
+                savedOrderCount += 1
+            }
+        } message: {
+            Text("This will save \\(seatCount) seats.")
+        }
+    }
+}
+
+@main
+struct CommercialEmbeddedApp: App {
+    var body: some Scene {
+        WindowGroup {
+            CommercialMultiScreenView()
+        }
+    }
+}
+`;
+
+      // Static eligibility must approve commercial app using Embedded SwiftUI + Foundation + UIKit + SwiftData
+      const eligibility = analyzeEmbeddedSwiftEligibility([
+        { path: 'CommercialApp.swift', content: COMMERCIAL_EMBEDDED_APP_SWIFT },
+      ]);
+      expect(eligibility.eligible).toBe(true);
+      expect(eligibility.reasons).toEqual([]);
+      expect(eligibility.unsupportedImports).toEqual([]);
+      expect(eligibility.detectedImports).toEqual(['Foundation', 'SwiftData', 'SwiftUI', 'UIKit']);
+      expect(eligibility.detectedPrimitives).toContain('NavigationStack');
+      expect(eligibility.detectedPrimitives).toContain('TabView');
+      expect(eligibility.detectedPrimitives).toContain('Form');
+      expect(eligibility.detectedPrimitives).toContain('Picker');
+      expect(eligibility.detectedPrimitives).toContain('Slider');
+      expect(eligibility.detectedPrimitives).toContain('Stepper');
+      expect(eligibility.detectedPrimitives).toContain('ProgressView');
+      expect(eligibility.detectedPrimitives).toContain('LazyVGrid');
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-p5-commercial-'));
+      const appDir = path.join(tmpDir, 'CommercialEmbeddedApp');
+      fs.mkdirSync(appDir, { recursive: true });
+      fs.writeFileSync(path.join(appDir, 'App.swift'), COMMERCIAL_EMBEDDED_APP_SWIFT, 'utf8');
+
+      try {
+        const build = buildSwiftWasmProject(appDir, {
+          embeddedMode: 'auto',
+          pipeline: 'framework',
+        });
+
+        expect(build.resolvedProfile).toBe('embedded');
+        expect(build.buildProfile).toBe('embedded');
+        expect(build.embeddedFallbackReason).toBeUndefined();
+        expect(build.embeddedFallbackDiagnostic).toBeUndefined();
+        expect(fs.existsSync(build.wasmPath)).toBe(true);
+
+        const rawBytes = new Uint8Array(fs.readFileSync(build.wasmPath));
+        const gzipBytes = zlib.gzipSync(rawBytes, { level: 9 });
+
+        // Strict Wave P5-A commercial app size budget (< 300 KB raw / < 100 KB gzip vs 13.38 MB Phase A)
+        expect(rawBytes.byteLength).toBeGreaterThan(4 * 1024);
+        expect(rawBytes.byteLength).toBeLessThan(300 * 1024);
+        expect(gzipBytes.byteLength).toBeLessThan(100 * 1024);
+
+        const cAbi = validateEmbeddedWasmCAbiBoundary(rawBytes);
+        expect(cAbi.valid).toBe(true);
+        expect(cAbi.missingRequiredExports).toEqual([]);
+        expect(cAbi.disallowedImportModules).toEqual([]);
+
+        const handle = await instantiateSwiftWasmApp({ wasmBytes: rawBytes });
+        handle.runLoopTick();
+        const scene = handle.getCommitApplier().toSceneInput();
+        expect(scene).not.toBeNull();
+
+        console.log(
+          JSON.stringify(
+            {
+              metric: 'p5-commercial-embedded-app',
+              resolvedProfile: build.resolvedProfile,
+              commercialRawBytes: rawBytes.byteLength,
+              commercialGzipBytes: gzipBytes.byteLength,
+              phaseABaselineRawBytes: PHASE_A_BASELINE_RAW_BYTES,
+              phaseABaselineGzipBytes: PHASE_A_BASELINE_GZIP_BYTES,
+              rawReductionPercent: Number(
+                (((PHASE_A_BASELINE_RAW_BYTES - rawBytes.byteLength) / PHASE_A_BASELINE_RAW_BYTES) * 100).toFixed(2)
+              ),
+              gzipReductionPercent: Number(
+                (((PHASE_A_BASELINE_GZIP_BYTES - gzipBytes.byteLength) / PHASE_A_BASELINE_GZIP_BYTES) * 100).toFixed(2)
+              ),
+            },
+            null,
+            2
+          )
+        );
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    180_000
+  );
 });

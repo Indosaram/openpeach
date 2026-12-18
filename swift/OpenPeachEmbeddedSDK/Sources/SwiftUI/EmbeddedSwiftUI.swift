@@ -82,7 +82,7 @@ public struct Color: View, Sendable {
         self.dark = c
     }
 
-    internal init(light: _RGBA, dark: _RGBA) {
+    public init(light: _RGBA, dark: _RGBA) {
         self.light = light
         self.dark = dark
     }
@@ -286,6 +286,41 @@ public struct _ProposedSize {
     }
 }
 
+public enum _EmbeddedPickerStyle: Sendable {
+    case automatic
+    case segmented
+    case menu
+    case wheel
+    case inline
+}
+
+public final class _NavigationState: @unchecked Sendable {
+    public struct Entry {
+        public var title: String
+        public var build: (_ProposedSize, _RenderEnv) -> _LayoutBox
+        public init(title: String, build: @escaping (_ProposedSize, _RenderEnv) -> _LayoutBox) {
+            self.title = title
+            self.build = build
+        }
+    }
+
+    public var entries: [Entry] = []
+
+    public init() {}
+
+    public func push(title: String = "", build: @escaping (_ProposedSize, _RenderEnv) -> _LayoutBox) {
+        entries.append(Entry(title: title, build: build))
+        _EmbeddedRuntime.shared.markDirty()
+    }
+
+    public func pop() {
+        if !entries.isEmpty {
+            entries.removeLast()
+            _EmbeddedRuntime.shared.markDirty()
+        }
+    }
+}
+
 public struct _RenderEnv {
     public var isDark: Bool = false
     public var font: Font = .body
@@ -294,6 +329,11 @@ public struct _RenderEnv {
     public var textAlignment: TextAlignment = .leading
     public var lineLimit: Int? = nil
     public var isDisabled: Bool = false
+    public var pickerStyle: _EmbeddedPickerStyle = .automatic
+    public var navState: _NavigationState? = nil
+    public var activeTagSelectedHash: Int? = nil
+    public var activeTagSize: Int = 0
+    public var activeTagSetter: ((UnsafeRawPointer) -> Void)? = nil
     public init() {}
 }
 
@@ -334,6 +374,11 @@ public struct _LayoutBox {
     public var isFlexibleWidth: Bool = false
     public var isFlexibleHeight: Bool = false
     public var tapAction: (() -> Void)? = nil
+    public var navTitle: String? = nil
+    public var toolbarChildren: [_LayoutBox] = []
+    public var tabItemChildren: [_LayoutBox] = []
+    public var tagHash: Int? = nil
+    public var tagSelectAction: (() -> Void)? = nil
 
     public init(size: CGSize = .zero) {
         self.size = size
@@ -669,6 +714,9 @@ public struct Binding<Value> {
     public var wrappedValue: Value {
         get { getter() }
         nonmutating set { setter(newValue) }
+    }
+    public static func constant(_ value: Value) -> Binding<Value> {
+        Binding(get: { value }, set: { _ in })
     }
 }
 
@@ -1255,6 +1303,55 @@ public struct ForEach<Data: RandomAccessCollection, Content: View>: View {
 
 // MARK: - Containers: VStack, HStack, ZStack
 
+internal func _layoutVStack(
+    rawChildren: [_LayoutBox],
+    alignment: HorizontalAlignment,
+    spacing: CGFloat,
+    proposal: _ProposedSize
+) -> _LayoutBox {
+    if rawChildren.isEmpty { return _LayoutBox() }
+    var spacerCount = 0
+    var fixedHeight: CGFloat = 0
+    var maxWidth: CGFloat = 0
+    for child in rawChildren {
+        if child.isSpacer {
+            spacerCount += 1
+        } else {
+            fixedHeight += child.size.height
+            if child.size.width > maxWidth { maxWidth = child.size.width }
+        }
+    }
+    let totalSpacing = rawChildren.count > 1 ? spacing * Double(rawChildren.count - 1) : 0
+    let containerWidth = proposal.width != nil ? min(maxWidth, proposal.width!) : maxWidth
+    let availableForSpacers = max(0, (proposal.height ?? (fixedHeight + totalSpacing)) - fixedHeight - totalSpacing)
+    let eachSpacerHeight = spacerCount > 0 ? availableForSpacers / Double(spacerCount) : 0
+
+    var y: CGFloat = 0
+    var positioned: [_LayoutBox] = []
+    positioned.reserveCapacity(rawChildren.count)
+    for i in 0..<rawChildren.count {
+        var child = rawChildren[i]
+        if child.isSpacer {
+            child.size.height = max(child.size.height, eachSpacerHeight)
+            child.size.width = 0
+        }
+        let x: CGFloat
+        switch alignment {
+        case .leading: x = 0
+        case .center: x = (containerWidth - child.size.width) * 0.5
+        case .trailing: x = containerWidth - child.size.width
+        }
+        child.origin = CGPoint(x: x, y: y)
+        y += child.size.height
+        if i + 1 < rawChildren.count { y += spacing }
+        positioned.append(child)
+    }
+
+    var box = _LayoutBox(size: CGSize(width: containerWidth, height: y))
+    box.children = positioned
+    return box
+}
+
 public struct VStack<Content: View>: View {
     public typealias Body = Never
     public let alignment: HorizontalAlignment
@@ -1277,50 +1374,57 @@ public struct VStack<Content: View>: View {
         var rawChildren: [_LayoutBox] = []
         let childProposal = _ProposedSize(width: proposal.width, height: nil)
         content._embeddedCollectChildren(in: childProposal, context: context, into: &rawChildren)
-
-        if rawChildren.isEmpty { return _LayoutBox() }
-
-        var spacerCount = 0
-        var fixedHeight: CGFloat = 0
-        var maxWidth: CGFloat = 0
-        for child in rawChildren {
-            if child.isSpacer {
-                spacerCount += 1
-            } else {
-                fixedHeight += child.size.height
-                if child.size.width > maxWidth { maxWidth = child.size.width }
-            }
-        }
-        let totalSpacing = rawChildren.count > 1 ? spacing * Double(rawChildren.count - 1) : 0
-        let containerWidth = proposal.width != nil ? min(maxWidth, proposal.width!) : maxWidth
-        let availableForSpacers = max(0, (proposal.height ?? (fixedHeight + totalSpacing)) - fixedHeight - totalSpacing)
-        let eachSpacerHeight = spacerCount > 0 ? availableForSpacers / Double(spacerCount) : 0
-
-        var y: CGFloat = 0
-        var positioned: [_LayoutBox] = []
-        positioned.reserveCapacity(rawChildren.count)
-        for i in 0..<rawChildren.count {
-            var child = rawChildren[i]
-            if child.isSpacer {
-                child.size.height = max(child.size.height, eachSpacerHeight)
-                child.size.width = 0
-            }
-            let x: CGFloat
-            switch alignment {
-            case .leading: x = 0
-            case .center: x = (containerWidth - child.size.width) * 0.5
-            case .trailing: x = containerWidth - child.size.width
-            }
-            child.origin = CGPoint(x: x, y: y)
-            y += child.size.height
-            if i + 1 < rawChildren.count { y += spacing }
-            positioned.append(child)
-        }
-
-        var box = _LayoutBox(size: CGSize(width: containerWidth, height: y))
-        box.children = positioned
-        return box
+        return _layoutVStack(rawChildren: rawChildren, alignment: alignment, spacing: spacing, proposal: proposal)
     }
+}
+
+internal func _layoutHStack(
+    rawChildren: [_LayoutBox],
+    alignment: VerticalAlignment,
+    spacing: CGFloat,
+    proposal: _ProposedSize
+) -> _LayoutBox {
+    if rawChildren.isEmpty { return _LayoutBox() }
+    var spacerCount = 0
+    var fixedWidth: CGFloat = 0
+    var maxHeight: CGFloat = 0
+    for child in rawChildren {
+        if child.isSpacer {
+            spacerCount += 1
+        } else {
+            fixedWidth += child.size.width
+            if child.size.height > maxHeight { maxHeight = child.size.height }
+        }
+    }
+    let totalSpacing = rawChildren.count > 1 ? spacing * Double(rawChildren.count - 1) : 0
+    let containerHeight = proposal.height != nil ? min(maxHeight, proposal.height!) : maxHeight
+    let availableForSpacers = max(0, (proposal.width ?? (fixedWidth + totalSpacing)) - fixedWidth - totalSpacing)
+    let eachSpacerWidth = spacerCount > 0 ? availableForSpacers / Double(spacerCount) : 0
+
+    var x: CGFloat = 0
+    var positioned: [_LayoutBox] = []
+    positioned.reserveCapacity(rawChildren.count)
+    for i in 0..<rawChildren.count {
+        var child = rawChildren[i]
+        if child.isSpacer {
+            child.size.width = max(child.size.width, eachSpacerWidth)
+            child.size.height = 0
+        }
+        let y: CGFloat
+        switch alignment {
+        case .top: y = 0
+        case .center: y = (containerHeight - child.size.height) * 0.5
+        case .bottom: y = containerHeight - child.size.height
+        }
+        child.origin = CGPoint(x: x, y: y)
+        x += child.size.width
+        if i + 1 < rawChildren.count { x += spacing }
+        positioned.append(child)
+    }
+
+    var box = _LayoutBox(size: CGSize(width: x, height: containerHeight))
+    box.children = positioned
+    return box
 }
 
 public struct HStack<Content: View>: View {
@@ -1345,50 +1449,44 @@ public struct HStack<Content: View>: View {
         var rawChildren: [_LayoutBox] = []
         let childProposal = _ProposedSize(width: nil, height: proposal.height)
         content._embeddedCollectChildren(in: childProposal, context: context, into: &rawChildren)
-
-        if rawChildren.isEmpty { return _LayoutBox() }
-
-        var spacerCount = 0
-        var fixedWidth: CGFloat = 0
-        var maxHeight: CGFloat = 0
-        for child in rawChildren {
-            if child.isSpacer {
-                spacerCount += 1
-            } else {
-                fixedWidth += child.size.width
-                if child.size.height > maxHeight { maxHeight = child.size.height }
-            }
-        }
-        let totalSpacing = rawChildren.count > 1 ? spacing * Double(rawChildren.count - 1) : 0
-        let containerHeight = proposal.height != nil ? min(maxHeight, proposal.height!) : maxHeight
-        let availableForSpacers = max(0, (proposal.width ?? (fixedWidth + totalSpacing)) - fixedWidth - totalSpacing)
-        let eachSpacerWidth = spacerCount > 0 ? availableForSpacers / Double(spacerCount) : 0
-
-        var x: CGFloat = 0
-        var positioned: [_LayoutBox] = []
-        positioned.reserveCapacity(rawChildren.count)
-        for i in 0..<rawChildren.count {
-            var child = rawChildren[i]
-            if child.isSpacer {
-                child.size.width = max(child.size.width, eachSpacerWidth)
-                child.size.height = 0
-            }
-            let y: CGFloat
-            switch alignment {
-            case .top: y = 0
-            case .center: y = (containerHeight - child.size.height) * 0.5
-            case .bottom: y = containerHeight - child.size.height
-            }
-            child.origin = CGPoint(x: x, y: y)
-            x += child.size.width
-            if i + 1 < rawChildren.count { x += spacing }
-            positioned.append(child)
-        }
-
-        var box = _LayoutBox(size: CGSize(width: x, height: containerHeight))
-        box.children = positioned
-        return box
+        return _layoutHStack(rawChildren: rawChildren, alignment: alignment, spacing: spacing, proposal: proposal)
     }
+}
+
+internal func _layoutZStack(
+    rawChildren: [_LayoutBox],
+    alignment: Alignment
+) -> _LayoutBox {
+    if rawChildren.isEmpty { return _LayoutBox() }
+    var maxW: CGFloat = 0
+    var maxH: CGFloat = 0
+    for child in rawChildren {
+        if child.size.width > maxW { maxW = child.size.width }
+        if child.size.height > maxH { maxH = child.size.height }
+    }
+
+    var positioned: [_LayoutBox] = []
+    positioned.reserveCapacity(rawChildren.count)
+    for var child in rawChildren {
+        let x: CGFloat
+        switch alignment.horizontal {
+        case .leading: x = 0
+        case .center: x = (maxW - child.size.width) * 0.5
+        case .trailing: x = maxW - child.size.width
+        }
+        let y: CGFloat
+        switch alignment.vertical {
+        case .top: y = 0
+        case .center: y = (maxH - child.size.height) * 0.5
+        case .bottom: y = maxH - child.size.height
+        }
+        child.origin = CGPoint(x: x, y: y)
+        positioned.append(child)
+    }
+
+    var box = _LayoutBox(size: CGSize(width: maxW, height: maxH))
+    box.children = positioned
+    return box
 }
 
 public struct ZStack<Content: View>: View {
@@ -1406,37 +1504,7 @@ public struct ZStack<Content: View>: View {
     public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
         var rawChildren: [_LayoutBox] = []
         content._embeddedCollectChildren(in: proposal, context: context, into: &rawChildren)
-        if rawChildren.isEmpty { return _LayoutBox() }
-
-        var maxW: CGFloat = 0
-        var maxH: CGFloat = 0
-        for child in rawChildren {
-            if child.size.width > maxW { maxW = child.size.width }
-            if child.size.height > maxH { maxH = child.size.height }
-        }
-
-        var positioned: [_LayoutBox] = []
-        positioned.reserveCapacity(rawChildren.count)
-        for var child in rawChildren {
-            let x: CGFloat
-            switch alignment.horizontal {
-            case .leading: x = 0
-            case .center: x = (maxW - child.size.width) * 0.5
-            case .trailing: x = maxW - child.size.width
-            }
-            let y: CGFloat
-            switch alignment.vertical {
-            case .top: y = 0
-            case .center: y = (maxH - child.size.height) * 0.5
-            case .bottom: y = maxH - child.size.height
-            }
-            child.origin = CGPoint(x: x, y: y)
-            positioned.append(child)
-        }
-
-        var box = _LayoutBox(size: CGSize(width: maxW, height: maxH))
-        box.children = positioned
-        return box
+        return _layoutZStack(rawChildren: rawChildren, alignment: alignment)
     }
 }
 
@@ -1791,6 +1859,1301 @@ extension View {
     public func disabled(_ disabled: Bool) -> _EnvModifierView<Self> {
         _EnvModifierView(content: self, font: nil, foregroundColor: nil, tintColor: nil, textAlignment: nil, lineLimit: nil, isDisabled: disabled)
     }
+
+    public func navigationTitle(_ title: String) -> _NavigationTitleView<Self> {
+        _NavigationTitleView(content: self, title: title)
+    }
+
+    public func toolbar<ToolbarContent: View>(@ViewBuilder content: () -> ToolbarContent) -> _ToolbarView<Self, ToolbarContent> {
+        _ToolbarView(content: self, toolbarContent: content())
+    }
+
+    public func tabItem<LabelContent: View>(@ViewBuilder _ label: () -> LabelContent) -> _TabItemView<Self, LabelContent> {
+        _TabItemView(content: self, label: label())
+    }
+
+    public func tag<V: Hashable>(_ tag: V) -> _TagView<Self, V> {
+        _TagView(content: self, tag: tag)
+    }
+
+    public func pickerStyle(_ style: _EmbeddedPickerStyle) -> _PickerStyleView<Self> {
+        _PickerStyleView(content: self, style: style)
+    }
+
+    public func sheet<SheetContent: View>(
+        isPresented: Binding<Bool>,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: () -> SheetContent
+    ) -> _SheetView<Self, SheetContent> {
+        _SheetView(base: self, isPresented: isPresented, onDismiss: onDismiss, sheetContent: content())
+    }
+
+    public func alert<Actions: View, Message: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        @ViewBuilder actions: () -> Actions,
+        @ViewBuilder message: () -> Message
+    ) -> _AlertView<Self, Actions, Message> {
+        _AlertView(base: self, title: title, isPresented: isPresented, actions: actions(), message: message())
+    }
+
+    public func alert<Actions: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        @ViewBuilder actions: () -> Actions
+    ) -> _AlertView<Self, Actions, EmptyView> {
+        _AlertView(base: self, title: title, isPresented: isPresented, actions: actions(), message: EmptyView())
+    }
+}
+
+// MARK: - Commercial Navigation & Presentation (Zero Existentials)
+
+public struct Label<Title: View, Icon: View>: View {
+    public typealias Body = Never
+    public let title: Title
+    public let icon: Icon
+
+    public init(@ViewBuilder title: () -> Title, @ViewBuilder icon: () -> Icon) {
+        self.title = title()
+        self.icon = icon()
+    }
+
+    public init(_ titleKey: String, systemImage: String) where Title == Text, Icon == Image {
+        self.title = Text(titleKey)
+        self.icon = Image(systemName: systemImage)
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        HStack(spacing: 6) {
+            icon
+            title
+        }._embeddedBuild(in: proposal, context: context)
+    }
+}
+
+public enum ToolbarItemPlacement: Sendable {
+    case automatic
+    case navigationBarLeading
+    case navigationBarTrailing
+    case primaryAction
+    case cancellationAction
+    case principal
+    case bottomBar
+}
+
+public struct ToolbarItem<Content: View>: View {
+    public typealias Body = Never
+    public let placement: ToolbarItemPlacement
+    public let content: Content
+
+    public init(placement: ToolbarItemPlacement = .automatic, @ViewBuilder content: () -> Content) {
+        self.placement = placement
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        content._embeddedBuild(in: proposal, context: context)
+    }
+
+    public func _embeddedCollectChildren(in proposal: _ProposedSize, context: _RenderEnv, into out: inout [_LayoutBox]) {
+        content._embeddedCollectChildren(in: proposal, context: context, into: &out)
+    }
+}
+
+public struct _NavigationTitleView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let title: String
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var box = content._embeddedBuild(in: proposal, context: context)
+        box.navTitle = title
+        return box
+    }
+}
+
+public struct _ToolbarView<Content: View, ToolbarContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let toolbarContent: ToolbarContent
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var box = content._embeddedBuild(in: proposal, context: context)
+        var tbEnv = context
+        tbEnv.font = .body
+        tbEnv.foregroundColor = context.tintColor
+        var items: [_LayoutBox] = []
+        toolbarContent._embeddedCollectChildren(
+            in: _ProposedSize(width: nil, height: 32),
+            context: tbEnv,
+            into: &items
+        )
+        box.toolbarChildren.append(contentsOf: items)
+        return box
+    }
+}
+
+public struct _TabItemView<Content: View, LabelContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let label: LabelContent
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var box = content._embeddedBuild(in: proposal, context: context)
+        var tabEnv = context
+        tabEnv.font = .caption2
+        var items: [_LayoutBox] = []
+        label._embeddedCollectChildren(
+            in: _ProposedSize(width: nil, height: 36),
+            context: tabEnv,
+            into: &items
+        )
+        box.tabItemChildren = items
+        return box
+    }
+}
+
+public struct _TagView<Content: View, V: Hashable>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let tag: V
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var box = content._embeddedBuild(in: proposal, context: context)
+        box.tagHash = tag.hashValue
+        if let setter = context.activeTagSetter, context.activeTagSize == MemoryLayout<V>.size {
+            let captured = tag
+            let selectFn: () -> Void = {
+                withUnsafePointer(to: captured) { ptr in
+                    setter(UnsafeRawPointer(ptr))
+                }
+            }
+            box.tagSelectAction = selectFn
+            if box.tapAction == nil && !context.isDisabled {
+                box.tapAction = selectFn
+            }
+        }
+        return box
+    }
+}
+
+public struct _PickerStyleView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let style: _EmbeddedPickerStyle
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var next = context
+        next.pickerStyle = style
+        return content._embeddedBuild(in: proposal, context: next)
+    }
+}
+
+internal func _layoutNavigationStack(
+    activeBody: _LayoutBox,
+    isPushed: Bool,
+    navState: _NavigationState,
+    proposal: _ProposedSize,
+    context: _RenderEnv
+) -> _LayoutBox {
+    let navBarH: CGFloat = 44
+    let totalW = proposal.width ?? 393
+    let resolvedTitle = activeBody.navTitle ?? ""
+    let hasBar = isPushed || !resolvedTitle.isEmpty || !activeBody.toolbarChildren.isEmpty
+    if !hasBar { return activeBody }
+
+    var barChildren: [_LayoutBox] = []
+    if isPushed {
+        var backEnv = context
+        backEnv.font = .body
+        backEnv.foregroundColor = context.tintColor
+        var backBox = Text("‹ Back")._embeddedBuild(
+            in: _ProposedSize(width: 80, height: navBarH),
+            context: backEnv
+        )
+        backBox.origin = CGPoint(x: 12, y: (navBarH - backBox.size.height) * 0.5)
+        backBox.tapAction = { navState.pop() }
+        barChildren.append(backBox)
+    }
+
+    if !resolvedTitle.isEmpty {
+        var titleEnv = context
+        titleEnv.font = .headline
+        titleEnv.foregroundColor = .primary
+        var titleBox = Text(resolvedTitle)._embeddedBuild(
+            in: _ProposedSize(width: max(0, totalW - 160), height: navBarH),
+            context: titleEnv
+        )
+        titleBox.origin = CGPoint(
+            x: (totalW - titleBox.size.width) * 0.5,
+            y: (navBarH - titleBox.size.height) * 0.5
+        )
+        barChildren.append(titleBox)
+    }
+
+    if !activeBody.toolbarChildren.isEmpty {
+        var rightX = totalW - 12
+        for idx in stride(from: activeBody.toolbarChildren.count - 1, through: 0, by: -1) {
+            var item = activeBody.toolbarChildren[idx]
+            rightX -= item.size.width
+            item.origin = CGPoint(x: max(12, rightX), y: (navBarH - item.size.height) * 0.5)
+            barChildren.append(item)
+            rightX -= 8
+        }
+    }
+
+    var sep = _LayoutBox(size: CGSize(width: totalW, height: 0.5))
+    sep.origin = CGPoint(x: 0, y: navBarH - 0.5)
+    sep.backgroundColor = _RGBA(0.235, 0.235, 0.263, 0.25)
+    barChildren.append(sep)
+
+    var barBox = _LayoutBox(size: CGSize(width: totalW, height: navBarH))
+    barBox.origin = .zero
+    barBox.backgroundColor = Color.secondarySystemBackground.resolved(isDark: context.isDark)
+    barBox.children = barChildren
+
+    var bodyCopy = activeBody
+    bodyCopy.origin = CGPoint(x: 0, y: navBarH)
+    let totalH = proposal.height ?? (navBarH + bodyCopy.size.height)
+    var container = _LayoutBox(size: CGSize(width: totalW, height: totalH))
+    container.children = [barBox, bodyCopy]
+    return container
+}
+
+public struct NavigationStack<Root: View>: View {
+    public typealias Body = Never
+    public let root: Root
+
+    public init(@ViewBuilder root: () -> Root) {
+        self.root = root()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let navState = context.navState ?? _EmbeddedRuntime.shared.navState
+        var navEnv = context
+        navEnv.navState = navState
+
+        let bodyProposal = _ProposedSize(
+            width: proposal.width ?? 393,
+            height: proposal.height.map { max(0, $0 - 44) }
+        )
+
+        var activeBody: _LayoutBox
+        let isPushed = !navState.entries.isEmpty
+        if let top = navState.entries.last {
+            activeBody = top.build(bodyProposal, navEnv)
+            if activeBody.navTitle == nil && !top.title.isEmpty {
+                activeBody.navTitle = top.title
+            }
+        } else {
+            activeBody = root._embeddedBuild(in: bodyProposal, context: navEnv)
+        }
+        return _layoutNavigationStack(
+            activeBody: activeBody,
+            isPushed: isPushed,
+            navState: navState,
+            proposal: proposal,
+            context: navEnv
+        )
+    }
+}
+
+internal func _layoutNavigationLink(
+    labelBox: _LayoutBox,
+    proposal: _ProposedSize,
+    context: _RenderEnv,
+    onTap: (() -> Void)?
+) -> _LayoutBox {
+    let chevronW: CGFloat = 14
+    let spacing: CGFloat = 8
+    var chevEnv = context
+    chevEnv.foregroundColor = .secondary
+    chevEnv.font = .subheadline
+    var chevBox = Text("›")._embeddedBuild(
+        in: _ProposedSize(width: chevronW, height: proposal.height),
+        context: chevEnv
+    )
+
+    let totalW = proposal.width ?? (labelBox.size.width + spacing + chevBox.size.width)
+    let totalH = max(36, max(labelBox.size.height, chevBox.size.height))
+    var lBox = labelBox
+    lBox.origin = CGPoint(x: 0, y: (totalH - lBox.size.height) * 0.5)
+    chevBox.origin = CGPoint(x: max(lBox.size.width + spacing, totalW - chevBox.size.width), y: (totalH - chevBox.size.height) * 0.5)
+
+    var box = _LayoutBox(size: CGSize(width: totalW, height: totalH))
+    box.children = [lBox, chevBox]
+    if !context.isDisabled {
+        box.tapAction = onTap
+    }
+    return box
+}
+
+public struct NavigationLink<LabelContent: View, Destination: View>: View {
+    public typealias Body = Never
+    public let label: LabelContent
+    public let destination: () -> Destination
+    private let titleHint: String
+
+    public init(destination: Destination, @ViewBuilder label: () -> LabelContent) {
+        self.label = label()
+        self.destination = { destination }
+        self.titleHint = ""
+    }
+
+    public init(@ViewBuilder destination: @escaping () -> Destination, @ViewBuilder label: () -> LabelContent) {
+        self.label = label()
+        self.destination = destination
+        self.titleHint = ""
+    }
+
+    public init(_ title: String, destination: Destination) where LabelContent == Text {
+        self.label = Text(title)
+        self.destination = { destination }
+        self.titleHint = title
+    }
+
+    public init(_ title: String, @ViewBuilder destination: @escaping () -> Destination) where LabelContent == Text {
+        self.label = Text(title)
+        self.destination = destination
+        self.titleHint = title
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let labelProposal = _ProposedSize(
+            width: proposal.width.map { max(0, $0 - 22) },
+            height: proposal.height
+        )
+        let labelBox = label._embeddedBuild(in: labelProposal, context: context)
+        let nav = context.navState ?? _EmbeddedRuntime.shared.navState
+        let destBuilder = destination
+        let hint = titleHint
+        return _layoutNavigationLink(labelBox: labelBox, proposal: proposal, context: context) {
+            nav.push(title: hint) { prop, env in
+                destBuilder()._embeddedBuild(in: prop, context: env)
+            }
+        }
+    }
+}
+
+internal func _layoutTabView(
+    tabPages: [_LayoutBox],
+    selectedHash: Int?,
+    proposal: _ProposedSize,
+    context: _RenderEnv
+) -> _LayoutBox {
+    if tabPages.isEmpty { return _LayoutBox() }
+    let tabBarH: CGFloat = 49
+    let totalW = proposal.width ?? 393
+    let bodyH = proposal.height.map { max(0, $0 - tabBarH) }
+
+    var activeIndex = 0
+    if let targetHash = selectedHash {
+        for i in 0..<tabPages.count {
+            if tabPages[i].tagHash == targetHash {
+                activeIndex = i
+                break
+            }
+        }
+    } else {
+        let stored = _EmbeddedRuntime.shared.defaultTabIndex
+        activeIndex = (stored >= 0 && stored < tabPages.count) ? stored : 0
+    }
+
+    var activePage = tabPages[activeIndex]
+    activePage.origin = .zero
+
+    let resolvedBodyH = bodyH ?? activePage.size.height
+    let tabCount = tabPages.count
+    let slotW = totalW / Double(tabCount)
+
+    var barChildren: [_LayoutBox] = []
+    var sep = _LayoutBox(size: CGSize(width: totalW, height: 0.5))
+    sep.origin = .zero
+    sep.backgroundColor = _RGBA(0.235, 0.235, 0.263, 0.25)
+    barChildren.append(sep)
+
+    for i in 0..<tabCount {
+        let isSelected = (i == activeIndex)
+        let page = tabPages[i]
+        var itemBox = _LayoutBox(size: CGSize(width: slotW, height: tabBarH))
+        itemBox.origin = CGPoint(x: Double(i) * slotW, y: 0)
+
+        var labelChildren: [_LayoutBox] = []
+        if !page.tabItemChildren.isEmpty {
+            var totalInnerH: CGFloat = 0
+            for c in page.tabItemChildren { totalInnerH += c.size.height }
+            var curY = max(4, (tabBarH - totalInnerH) * 0.5)
+            for var c in page.tabItemChildren {
+                if isSelected, var tc = c.textContent {
+                    tc.color = context.tintColor.resolved(isDark: context.isDark)
+                    c.textContent = tc
+                }
+                c.origin = CGPoint(x: (slotW - c.size.width) * 0.5, y: curY)
+                curY += c.size.height + 2
+                labelChildren.append(c)
+            }
+        } else {
+            var lblEnv = context
+            lblEnv.font = .caption2
+            lblEnv.foregroundColor = isSelected ? context.tintColor : .secondary
+            var fallbackText = Text("Tab \(i + 1)")._embeddedBuild(
+                in: _ProposedSize(width: slotW, height: tabBarH),
+                context: lblEnv
+            )
+            fallbackText.origin = CGPoint(
+                x: (slotW - fallbackText.size.width) * 0.5,
+                y: (tabBarH - fallbackText.size.height) * 0.5
+            )
+            labelChildren.append(fallbackText)
+        }
+        itemBox.children = labelChildren
+
+        if let tagSelect = page.tagSelectAction {
+            itemBox.tapAction = tagSelect
+        } else {
+            let targetIdx = i
+            itemBox.tapAction = {
+                _EmbeddedRuntime.shared.defaultTabIndex = targetIdx
+                _EmbeddedRuntime.shared.markDirty()
+            }
+        }
+        barChildren.append(itemBox)
+    }
+
+    var tabBar = _LayoutBox(size: CGSize(width: totalW, height: tabBarH))
+    tabBar.origin = CGPoint(x: 0, y: resolvedBodyH)
+    tabBar.backgroundColor = Color.secondarySystemBackground.resolved(isDark: context.isDark)
+    tabBar.children = barChildren
+
+    var rootBox = _LayoutBox(size: CGSize(width: totalW, height: resolvedBodyH + tabBarH))
+    rootBox.children = [activePage, tabBar]
+    return rootBox
+}
+
+public struct TabView<SelectionValue: Hashable, Content: View>: View {
+    public typealias Body = Never
+    public let selection: Binding<SelectionValue>?
+    public let content: Content
+
+    public init(selection: Binding<SelectionValue>, @ViewBuilder content: () -> Content) {
+        self.selection = selection
+        self.content = content()
+    }
+
+    public init(@ViewBuilder content: () -> Content) where SelectionValue == Int {
+        self.selection = nil
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let bodyProposal = _ProposedSize(
+            width: proposal.width ?? 393,
+            height: proposal.height.map { max(0, $0 - 49) }
+        )
+        var collectEnv = context
+        var selectedHash: Int? = nil
+        if let sel = selection {
+            selectedHash = sel.wrappedValue.hashValue
+            collectEnv.activeTagSelectedHash = selectedHash
+            collectEnv.activeTagSize = MemoryLayout<SelectionValue>.size
+            collectEnv.activeTagSetter = { ptr in
+                sel.wrappedValue = ptr.assumingMemoryBound(to: SelectionValue.self).pointee
+            }
+        }
+        var tabPages: [_LayoutBox] = []
+        content._embeddedCollectChildren(in: bodyProposal, context: collectEnv, into: &tabPages)
+        return _layoutTabView(tabPages: tabPages, selectedHash: selectedHash, proposal: proposal, context: context)
+    }
+}
+
+internal func _layoutSheet(
+    baseBox: _LayoutBox,
+    isPresented: Binding<Bool>,
+    onDismiss: (() -> Void)?,
+    proposal: _ProposedSize,
+    context: _RenderEnv,
+    buildSheet: (_ProposedSize, _RenderEnv) -> _LayoutBox
+) -> _LayoutBox {
+    if !isPresented.wrappedValue { return baseBox }
+    let totalW = max(baseBox.size.width, proposal.width ?? 393)
+    let totalH = max(baseBox.size.height, proposal.height ?? 600)
+    var baseCopy = baseBox
+    baseCopy.origin = .zero
+
+    var scrim = _LayoutBox(size: CGSize(width: totalW, height: totalH))
+    scrim.origin = .zero
+    scrim.backgroundColor = _RGBA(0, 0, 0, 0.42)
+    scrim.tapAction = {
+        isPresented.wrappedValue = false
+        onDismiss?()
+    }
+
+    let sheetTopInset: CGFloat = min(80, totalH * 0.14)
+    let sheetH = max(160, totalH - sheetTopInset)
+    var grabber = _LayoutBox(size: CGSize(width: 36, height: 5))
+    grabber.origin = CGPoint(x: (totalW - 36) * 0.5, y: 8)
+    grabber.backgroundColor = Color.gray.opacity(0.45).resolved(isDark: context.isDark)
+    grabber.cornerRadius = 2.5
+    grabber.masksToBounds = true
+
+    var inner = buildSheet(_ProposedSize(width: max(0, totalW - 32), height: max(0, sheetH - 36)), context)
+    inner.origin = CGPoint(x: 16, y: 24)
+
+    var sheetCard = _LayoutBox(size: CGSize(width: totalW, height: sheetH))
+    sheetCard.origin = CGPoint(x: 0, y: totalH - sheetH)
+    sheetCard.backgroundColor = Color.systemBackground.resolved(isDark: context.isDark)
+    sheetCard.cornerRadius = 16
+    sheetCard.cornerCurve = UInt32(OP_CORNER_CURVE_CONTINUOUS)
+    sheetCard.masksToBounds = true
+    sheetCard.children = [grabber, inner]
+
+    var wrapper = _LayoutBox(size: CGSize(width: totalW, height: totalH))
+    wrapper.children = [baseCopy, scrim, sheetCard]
+    return wrapper
+}
+
+public struct _SheetView<Base: View, SheetContent: View>: View {
+    public typealias Body = Never
+    public let base: Base
+    public let isPresented: Binding<Bool>
+    public let onDismiss: (() -> Void)?
+    public let sheetContent: SheetContent
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let baseBox = base._embeddedBuild(in: proposal, context: context)
+        return _layoutSheet(
+            baseBox: baseBox,
+            isPresented: isPresented,
+            onDismiss: onDismiss,
+            proposal: proposal,
+            context: context
+        ) { prop, env in
+            sheetContent._embeddedBuild(in: prop, context: env)
+        }
+    }
+}
+
+internal func _layoutAlert(
+    baseBox: _LayoutBox,
+    title: String,
+    isPresented: Binding<Bool>,
+    msgChildren: [_LayoutBox],
+    actChildren: [_LayoutBox],
+    proposal: _ProposedSize,
+    context: _RenderEnv
+) -> _LayoutBox {
+    let totalW = max(baseBox.size.width, proposal.width ?? 393)
+    let totalH = max(baseBox.size.height, proposal.height ?? 600)
+    var baseCopy = baseBox
+    baseCopy.origin = .zero
+
+    var scrim = _LayoutBox(size: CGSize(width: totalW, height: totalH))
+    scrim.origin = .zero
+    scrim.backgroundColor = _RGBA(0, 0, 0, 0.42)
+    scrim.tapAction = { isPresented.wrappedValue = false }
+
+    let cardW: CGFloat = min(270, max(200, totalW - 48))
+    let contentW = cardW - 32
+
+    var titleEnv = context
+    titleEnv.font = .headline
+    titleEnv.textAlignment = .center
+    var titleBox = Text(title)._embeddedBuild(
+        in: _ProposedSize(width: contentW, height: nil),
+        context: titleEnv
+    )
+
+    var cardChildren: [_LayoutBox] = []
+    var curY: CGFloat = 18
+    titleBox.origin = CGPoint(x: (cardW - titleBox.size.width) * 0.5, y: curY)
+    cardChildren.append(titleBox)
+    curY += titleBox.size.height + 6
+
+    for var m in msgChildren {
+        m.origin = CGPoint(x: (cardW - m.size.width) * 0.5, y: curY)
+        cardChildren.append(m)
+        curY += m.size.height + 4
+    }
+    curY += 10
+
+    var sep = _LayoutBox(size: CGSize(width: cardW, height: 0.5))
+    sep.origin = CGPoint(x: 0, y: curY)
+    sep.backgroundColor = _RGBA(0.235, 0.235, 0.263, 0.25)
+    cardChildren.append(sep)
+    curY += 1
+
+    let actionRowH: CGFloat = 44
+    if actChildren.isEmpty {
+        var actEnv = context
+        actEnv.font = .body
+        actEnv.foregroundColor = context.tintColor
+        var okBox = Text("OK")._embeddedBuild(
+            in: _ProposedSize(width: cardW, height: actionRowH),
+            context: actEnv
+        )
+        okBox.origin = CGPoint(x: (cardW - okBox.size.width) * 0.5, y: curY + (actionRowH - okBox.size.height) * 0.5)
+        okBox.tapAction = { isPresented.wrappedValue = false }
+        cardChildren.append(okBox)
+        curY += actionRowH
+    } else {
+        let slotW = cardW / Double(actChildren.count)
+        for idx in 0..<actChildren.count {
+            var act = actChildren[idx]
+            let origAction = act.tapAction
+            act.tapAction = {
+                origAction?()
+                isPresented.wrappedValue = false
+            }
+            act.origin = CGPoint(
+                x: Double(idx) * slotW + (slotW - act.size.width) * 0.5,
+                y: curY + (actionRowH - act.size.height) * 0.5
+            )
+            cardChildren.append(act)
+        }
+        curY += actionRowH
+    }
+
+    var card = _LayoutBox(size: CGSize(width: cardW, height: curY))
+    card.origin = CGPoint(x: (totalW - cardW) * 0.5, y: (totalH - curY) * 0.5)
+    card.backgroundColor = Color.systemBackground.resolved(isDark: context.isDark)
+    card.cornerRadius = 14
+    card.cornerCurve = UInt32(OP_CORNER_CURVE_CONTINUOUS)
+    card.masksToBounds = true
+    card.children = cardChildren
+
+    var wrapper = _LayoutBox(size: CGSize(width: totalW, height: totalH))
+    wrapper.children = [baseCopy, scrim, card]
+    return wrapper
+}
+
+public struct _AlertView<Base: View, Actions: View, Message: View>: View {
+    public typealias Body = Never
+    public let base: Base
+    public let title: String
+    public let isPresented: Binding<Bool>
+    public let actions: Actions
+    public let message: Message
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let baseBox = base._embeddedBuild(in: proposal, context: context)
+        if !isPresented.wrappedValue { return baseBox }
+        let totalW = max(baseBox.size.width, proposal.width ?? 393)
+        let contentW = min(270, max(200, totalW - 48)) - 32
+        var msgEnv = context
+        msgEnv.font = .footnote
+        msgEnv.foregroundColor = .secondary
+        msgEnv.textAlignment = .center
+        var msgChildren: [_LayoutBox] = []
+        message._embeddedCollectChildren(in: _ProposedSize(width: contentW, height: nil), context: msgEnv, into: &msgChildren)
+        var actEnv = context
+        actEnv.font = .body
+        actEnv.foregroundColor = context.tintColor
+        var actChildren: [_LayoutBox] = []
+        actions._embeddedCollectChildren(in: _ProposedSize(width: contentW, height: 44), context: actEnv, into: &actChildren)
+        return _layoutAlert(
+            baseBox: baseBox,
+            title: title,
+            isPresented: isPresented,
+            msgChildren: msgChildren,
+            actChildren: actChildren,
+            proposal: proposal,
+            context: context
+        )
+    }
+}
+
+// MARK: - Commercial Forms & Controls (Form, Picker, Slider, Stepper, ProgressView)
+
+public struct Form<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        var box = ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 14) {
+                content
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }._embeddedBuild(in: proposal, context: context)
+        box.backgroundColor = Color.secondarySystemBackground.resolved(isDark: context.isDark)
+        return box
+    }
+}
+
+internal func _layoutPicker(
+    labelBox: _LayoutBox,
+    options: [_LayoutBox],
+    selectedHash: Int,
+    proposal: _ProposedSize,
+    context: _RenderEnv
+) -> _LayoutBox {
+    let totalW = proposal.width ?? 280
+    let count = max(1, options.count)
+
+    if context.pickerStyle == .segmented {
+        let segH: CGFloat = 32
+        let inset: CGFloat = 2
+        let slotW = max(24, (totalW - inset * 2) / Double(count))
+        var segChildren: [_LayoutBox] = []
+        for i in 0..<options.count {
+            var opt = options[i]
+            let isSelected = (opt.tagHash == selectedHash)
+            var cell = _LayoutBox(size: CGSize(width: slotW, height: segH - inset * 2))
+            cell.origin = CGPoint(x: inset + Double(i) * slotW, y: inset)
+            if isSelected {
+                cell.backgroundColor = Color.systemBackground.resolved(isDark: context.isDark)
+                cell.cornerRadius = 7
+                cell.cornerCurve = UInt32(OP_CORNER_CURVE_CONTINUOUS)
+                cell.masksToBounds = true
+            }
+            opt.origin = CGPoint(
+                x: (slotW - opt.size.width) * 0.5,
+                y: (cell.size.height - opt.size.height) * 0.5
+            )
+            cell.tapAction = opt.tagSelectAction ?? opt.tapAction
+            opt.tapAction = nil
+            cell.children = [opt]
+            segChildren.append(cell)
+        }
+        var track = _LayoutBox(size: CGSize(width: totalW, height: segH))
+        track.backgroundColor = Color.gray.opacity(0.18).resolved(isDark: context.isDark)
+        track.cornerRadius = 8
+        track.cornerCurve = UInt32(OP_CORNER_CURVE_CONTINUOUS)
+        track.masksToBounds = true
+        track.children = segChildren
+        return track
+    }
+
+    var selectedIdx = 0
+    for i in 0..<options.count {
+        if options[i].tagHash == selectedHash {
+            selectedIdx = i
+            break
+        }
+    }
+    var valueBox: _LayoutBox
+    if !options.isEmpty {
+        valueBox = options[selectedIdx]
+        if var tc = valueBox.textContent {
+            tc.color = context.tintColor.resolved(isDark: context.isDark)
+            valueBox.textContent = tc
+        }
+    } else {
+        var valEnv = context
+        valEnv.foregroundColor = context.tintColor
+        valueBox = Text("Select")._embeddedBuild(in: _ProposedSize(width: 80, height: 32), context: valEnv)
+    }
+
+    var lBox = labelBox
+    let rowH = max(36, max(lBox.size.height, valueBox.size.height))
+    lBox.origin = CGPoint(x: 0, y: (rowH - lBox.size.height) * 0.5)
+    valueBox.origin = CGPoint(x: max(lBox.size.width + 8, totalW - valueBox.size.width), y: (rowH - valueBox.size.height) * 0.5)
+
+    var row = _LayoutBox(size: CGSize(width: totalW, height: rowH))
+    row.children = [lBox, valueBox]
+    if !context.isDisabled && options.count > 1 {
+        let nextIdx = (selectedIdx + 1) % options.count
+        row.tapAction = options[nextIdx].tagSelectAction ?? options[nextIdx].tapAction
+    }
+    return row
+}
+
+public struct Picker<LabelContent: View, SelectionValue: Hashable, Content: View>: View {
+    public typealias Body = Never
+    public let selection: Binding<SelectionValue>
+    public let label: LabelContent
+    public let content: Content
+
+    public init(
+        selection: Binding<SelectionValue>,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder label: () -> LabelContent
+    ) {
+        self.selection = selection
+        self.content = content()
+        self.label = label()
+    }
+
+    public init(
+        _ title: String,
+        selection: Binding<SelectionValue>,
+        @ViewBuilder content: () -> Content
+    ) where LabelContent == Text {
+        self.selection = selection
+        self.content = content()
+        self.label = Text(title)
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let selectedHash = selection.wrappedValue.hashValue
+        var pickerEnv = context
+        pickerEnv.activeTagSelectedHash = selectedHash
+        pickerEnv.activeTagSize = MemoryLayout<SelectionValue>.size
+        let binding = selection
+        pickerEnv.activeTagSetter = { ptr in
+            binding.wrappedValue = ptr.assumingMemoryBound(to: SelectionValue.self).pointee
+        }
+        var options: [_LayoutBox] = []
+        content._embeddedCollectChildren(in: _ProposedSize(width: nil, height: 32), context: pickerEnv, into: &options)
+        let labelBox = label._embeddedBuild(in: _ProposedSize(width: (proposal.width ?? 280) * 0.5, height: 36), context: context)
+        return _layoutPicker(labelBox: labelBox, options: options, selectedHash: selectedHash, proposal: proposal, context: context)
+    }
+}
+
+public struct Slider: View {
+    public typealias Body = Never
+    public let value: Binding<Double>
+    public let bounds: ClosedRange<Double>
+    public let step: Double?
+
+    public init(
+        value: Binding<Double>,
+        in bounds: ClosedRange<Double> = 0...1,
+        step: Double? = nil
+    ) {
+        self.value = value
+        self.bounds = bounds
+        self.step = step
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let width = proposal.width ?? 240
+        let height: CGFloat = 28
+        let thumbSize: CGFloat = 24
+        let trackH: CGFloat = 4
+        let span = max(0.0001, bounds.upperBound - bounds.lowerBound)
+        let clamped = min(max(value.wrappedValue, bounds.lowerBound), bounds.upperBound)
+        let fraction = (clamped - bounds.lowerBound) / span
+        let usableW = max(1, width - thumbSize)
+        let thumbX = usableW * fraction
+
+        var trackBg = _LayoutBox(size: CGSize(width: width, height: trackH))
+        trackBg.origin = CGPoint(x: 0, y: (height - trackH) * 0.5)
+        trackBg.backgroundColor = Color.gray.opacity(0.3).resolved(isDark: context.isDark)
+        trackBg.cornerRadius = trackH * 0.5
+        trackBg.masksToBounds = true
+
+        var trackFill = _LayoutBox(size: CGSize(width: max(trackH, thumbX + thumbSize * 0.5), height: trackH))
+        trackFill.origin = CGPoint(x: 0, y: (height - trackH) * 0.5)
+        trackFill.backgroundColor = context.tintColor.resolved(isDark: context.isDark)
+        trackFill.cornerRadius = trackH * 0.5
+        trackFill.masksToBounds = true
+
+        var thumb = _LayoutBox(size: CGSize(width: thumbSize, height: thumbSize))
+        thumb.origin = CGPoint(x: thumbX, y: (height - thumbSize) * 0.5)
+        thumb.backgroundColor = Color.white.resolved(isDark: context.isDark)
+        thumb.cornerRadius = thumbSize * 0.5
+        thumb.borderWidth = 0.5
+        thumb.borderColor = _RGBA(0, 0, 0, 0.15)
+        thumb.shadowColor = _RGBA(0, 0, 0, 1)
+        thumb.shadowOpacity = 0.18
+        thumb.shadowRadius = 3
+        thumb.shadowOffset = CGSize(width: 0, height: 1)
+
+        var container = _LayoutBox(size: CGSize(width: width, height: height))
+        container.children = [trackBg, trackFill, thumb]
+        if !context.isDisabled {
+            let binding = value
+            let lower = bounds.lowerBound
+            let upper = bounds.upperBound
+            let delta = step ?? (span * 0.1)
+            container.tapAction = {
+                let next = binding.wrappedValue + delta
+                binding.wrappedValue = next > upper ? lower : next
+            }
+        }
+        return container
+    }
+}
+
+public struct Stepper<LabelContent: View>: View {
+    public typealias Body = Never
+    public let label: LabelContent
+    public let onIncrement: (() -> Void)?
+    public let onDecrement: (() -> Void)?
+
+    public init(
+        onIncrement: (() -> Void)?,
+        onDecrement: (() -> Void)?,
+        @ViewBuilder label: () -> LabelContent
+    ) {
+        self.label = label()
+        self.onIncrement = onIncrement
+        self.onDecrement = onDecrement
+    }
+
+    public init(
+        _ title: String,
+        onIncrement: (() -> Void)?,
+        onDecrement: (() -> Void)?
+    ) where LabelContent == Text {
+        self.label = Text(title)
+        self.onIncrement = onIncrement
+        self.onDecrement = onDecrement
+    }
+
+    public init(
+        _ title: String,
+        value: Binding<Int>,
+        in bounds: ClosedRange<Int> = Int.min...Int.max,
+        step: Int = 1
+    ) where LabelContent == Text {
+        self.label = Text(title)
+        self.onIncrement = {
+            let next = value.wrappedValue + step
+            if next <= bounds.upperBound { value.wrappedValue = next }
+        }
+        self.onDecrement = {
+            let next = value.wrappedValue - step
+            if next >= bounds.lowerBound { value.wrappedValue = next }
+        }
+    }
+
+    public init(
+        _ title: String,
+        value: Binding<Double>,
+        in bounds: ClosedRange<Double> = -1e12...1e12,
+        step: Double = 1.0
+    ) where LabelContent == Text {
+        self.label = Text(title)
+        self.onIncrement = {
+            let next = value.wrappedValue + step
+            if next <= bounds.upperBound { value.wrappedValue = next }
+        }
+        self.onDecrement = {
+            let next = value.wrappedValue - step
+            if next >= bounds.lowerBound { value.wrappedValue = next }
+        }
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let pillW: CGFloat = 94
+        let pillH: CGFloat = 32
+        let spacing: CGFloat = 12
+
+        let labelMaxW = proposal.width.map { max(0, $0 - pillW - spacing) }
+        var labelBox = label._embeddedBuild(
+            in: _ProposedSize(width: labelMaxW, height: proposal.height),
+            context: context
+        )
+
+        let totalW = proposal.width ?? (labelBox.size.width + spacing + pillW)
+        let totalH = max(labelBox.size.height, pillH)
+        labelBox.origin = CGPoint(x: 0, y: (totalH - labelBox.size.height) * 0.5)
+
+        let halfW = pillW * 0.5
+        var symEnv = context
+        symEnv.font = .headline
+        symEnv.textAlignment = .center
+
+        var minusTxt = Text("−")._embeddedBuild(in: _ProposedSize(width: halfW, height: pillH), context: symEnv)
+        minusTxt.origin = CGPoint(x: (halfW - minusTxt.size.width) * 0.5, y: (pillH - minusTxt.size.height) * 0.5)
+        var minusBtn = _LayoutBox(size: CGSize(width: halfW, height: pillH))
+        minusBtn.origin = .zero
+        minusBtn.children = [minusTxt]
+        if !context.isDisabled { minusBtn.tapAction = onDecrement }
+
+        var div = _LayoutBox(size: CGSize(width: 1, height: 18))
+        div.origin = CGPoint(x: halfW - 0.5, y: (pillH - 18) * 0.5)
+        div.backgroundColor = Color.gray.opacity(0.35).resolved(isDark: context.isDark)
+
+        var plusTxt = Text("+")._embeddedBuild(in: _ProposedSize(width: halfW, height: pillH), context: symEnv)
+        plusTxt.origin = CGPoint(x: (halfW - plusTxt.size.width) * 0.5, y: (pillH - plusTxt.size.height) * 0.5)
+        var plusBtn = _LayoutBox(size: CGSize(width: halfW, height: pillH))
+        plusBtn.origin = CGPoint(x: halfW, y: 0)
+        plusBtn.children = [plusTxt]
+        if !context.isDisabled { plusBtn.tapAction = onIncrement }
+
+        var pill = _LayoutBox(size: CGSize(width: pillW, height: pillH))
+        pill.origin = CGPoint(x: max(labelBox.size.width + spacing, totalW - pillW), y: (totalH - pillH) * 0.5)
+        pill.backgroundColor = Color.gray.opacity(0.18).resolved(isDark: context.isDark)
+        pill.cornerRadius = 8
+        pill.cornerCurve = UInt32(OP_CORNER_CURVE_CONTINUOUS)
+        pill.masksToBounds = true
+        pill.children = [minusBtn, div, plusBtn]
+
+        var container = _LayoutBox(size: CGSize(width: totalW, height: totalH))
+        container.children = [labelBox, pill]
+        return container
+    }
+}
+
+public struct ProgressView: View {
+    public typealias Body = Never
+    public let title: String?
+    public let value: Double?
+    public let total: Double
+
+    public init() {
+        self.title = nil
+        self.value = nil
+        self.total = 1.0
+    }
+
+    public init(_ title: String) {
+        self.title = title
+        self.value = nil
+        self.total = 1.0
+    }
+
+    public init(value: Double?, total: Double = 1.0) {
+        self.title = nil
+        self.value = value
+        self.total = total
+    }
+
+    public init(_ title: String, value: Double?, total: Double = 1.0) {
+        self.title = title
+        self.value = value
+        self.total = total
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let barW = proposal.width ?? 200
+        let barH: CGFloat = 4
+        let fraction: Double
+        if let v = value {
+            fraction = min(max(v / max(0.0001, total), 0.0), 1.0)
+        } else {
+            fraction = 0.35
+        }
+
+        var track = _LayoutBox(size: CGSize(width: barW, height: barH))
+        track.backgroundColor = Color.gray.opacity(0.25).resolved(isDark: context.isDark)
+        track.cornerRadius = barH * 0.5
+        track.masksToBounds = true
+
+        var fill = _LayoutBox(size: CGSize(width: barW * fraction, height: barH))
+        fill.origin = .zero
+        fill.backgroundColor = context.tintColor.resolved(isDark: context.isDark)
+        fill.cornerRadius = barH * 0.5
+        fill.masksToBounds = true
+        track.children = [fill]
+
+        if let title {
+            var lblEnv = context
+            lblEnv.font = .footnote
+            lblEnv.foregroundColor = .secondary
+            var titleBox = Text(title)._embeddedBuild(
+                in: _ProposedSize(width: barW, height: nil),
+                context: lblEnv
+            )
+            titleBox.origin = .zero
+            track.origin = CGPoint(x: 0, y: titleBox.size.height + 6)
+            var container = _LayoutBox(size: CGSize(width: barW, height: titleBox.size.height + 6 + barH))
+            container.children = [titleBox, track]
+            return container
+        }
+
+        return track
+    }
+}
+
+// MARK: - Commercial Lazy Stacks & Grids (LazyVStack, LazyHStack, GridItem, LazyVGrid)
+
+public struct LazyVStack<Content: View>: View {
+    public typealias Body = Never
+    public let alignment: HorizontalAlignment
+    public let spacing: CGFloat?
+    public let content: Content
+
+    public init(
+        alignment: HorizontalAlignment = .center,
+        spacing: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        VStack(alignment: alignment, spacing: spacing) { content }._embeddedBuild(in: proposal, context: context)
+    }
+}
+
+public struct LazyHStack<Content: View>: View {
+    public typealias Body = Never
+    public let alignment: VerticalAlignment
+    public let spacing: CGFloat?
+    public let content: Content
+
+    public init(
+        alignment: VerticalAlignment = .center,
+        spacing: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        HStack(alignment: alignment, spacing: spacing) { content }._embeddedBuild(in: proposal, context: context)
+    }
+}
+
+public struct GridItem: Sendable {
+    public enum Size: Sendable {
+        case fixed(CGFloat)
+        case flexible(minimum: CGFloat = 10, maximum: CGFloat = .infinity)
+        case adaptive(minimum: CGFloat, maximum: CGFloat = .infinity)
+    }
+
+    public var size: Size
+    public var spacing: CGFloat?
+    public var alignment: Alignment?
+
+    public init(_ size: Size = .flexible(), spacing: CGFloat? = nil, alignment: Alignment? = nil) {
+        self.size = size
+        self.spacing = spacing
+        self.alignment = alignment
+    }
+}
+
+public struct LazyVGrid<Content: View>: View {
+    public typealias Body = Never
+    public let columns: [GridItem]
+    public let alignment: HorizontalAlignment
+    public let spacing: CGFloat
+    public let content: Content
+
+    public init(
+        columns: [GridItem],
+        alignment: HorizontalAlignment = .center,
+        spacing: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.columns = columns
+        self.alignment = alignment
+        self.spacing = spacing ?? 8.0
+        self.content = content()
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _embeddedBuild(in proposal: _ProposedSize, context: _RenderEnv) -> _LayoutBox {
+        let totalW = proposal.width ?? 361
+        let colSpecs = columns.isEmpty ? [GridItem(.flexible())] : columns
+
+        // Resolve column widths
+        var colWidths: [CGFloat] = []
+        var colSpacings: [CGFloat] = []
+        if colSpecs.count == 1, case let .adaptive(minW, _) = colSpecs[0].size {
+            let gap = colSpecs[0].spacing ?? 8.0
+            let count = max(1, Int((totalW + gap) / max(1, minW + gap)))
+            let eachW = max(1, (totalW - gap * Double(count - 1)) / Double(count))
+            for _ in 0..<count {
+                colWidths.append(eachW)
+                colSpacings.append(gap)
+            }
+        } else {
+            var fixedTotal: CGFloat = 0
+            var flexCount = 0
+            var totalGap: CGFloat = 0
+            for idx in 0..<colSpecs.count {
+                if idx + 1 < colSpecs.count {
+                    let g = colSpecs[idx].spacing ?? 8.0
+                    totalGap += g
+                    colSpacings.append(g)
+                } else {
+                    colSpacings.append(0)
+                }
+                switch colSpecs[idx].size {
+                case .fixed(let w): fixedTotal += w
+                case .flexible, .adaptive: flexCount += 1
+                }
+            }
+            let remaining = max(0, totalW - fixedTotal - totalGap)
+            let flexW = flexCount > 0 ? (remaining / Double(flexCount)) : 0
+            for spec in colSpecs {
+                switch spec.size {
+                case .fixed(let w): colWidths.append(w)
+                case .flexible(let minW, let maxW): colWidths.append(min(maxW, max(minW, flexW)))
+                case .adaptive(let minW, let maxW): colWidths.append(min(maxW, max(minW, flexW)))
+                }
+            }
+        }
+
+        let colCount = max(1, colWidths.count)
+        let firstColW = colWidths[0]
+        var rawChildren: [_LayoutBox] = []
+        content._embeddedCollectChildren(
+            in: _ProposedSize(width: firstColW, height: nil),
+            context: context,
+            into: &rawChildren
+        )
+        if rawChildren.isEmpty { return _LayoutBox() }
+
+        var positioned: [_LayoutBox] = []
+        positioned.reserveCapacity(rawChildren.count)
+        var y: CGFloat = 0
+        var idx = 0
+        while idx < rawChildren.count {
+            var rowH: CGFloat = 0
+            let rowEnd = min(idx + colCount, rawChildren.count)
+            for c in idx..<rowEnd {
+                if rawChildren[c].size.height > rowH {
+                    rowH = rawChildren[c].size.height
+                }
+            }
+            var x: CGFloat = 0
+            for col in 0..<(rowEnd - idx) {
+                var cell = rawChildren[idx + col]
+                let cw = colWidths[col]
+                let cx = x + (cw - cell.size.width) * 0.5
+                let cy = y + (rowH - cell.size.height) * 0.5
+                cell.origin = CGPoint(x: cx, y: cy)
+                positioned.append(cell)
+                x += cw + colSpacings[col]
+            }
+            y += rowH
+            idx = rowEnd
+            if idx < rawChildren.count {
+                y += spacing
+            }
+        }
+
+        var container = _LayoutBox(size: CGSize(width: totalW, height: y))
+        container.children = positioned
+        return container
+    }
 }
 
 // MARK: - App & Scene
@@ -2120,6 +3483,9 @@ internal struct _HitTarget {
 
 internal final class _EmbeddedRuntime: @unchecked Sendable {
     static let shared = _EmbeddedRuntime()
+
+    let navState = _NavigationState()
+    var defaultTabIndex: Int = 0
 
     private var rootBuilder: ((_ProposedSize, _RenderEnv) -> _LayoutBox)? = nil
     private var dirty: Bool = true
