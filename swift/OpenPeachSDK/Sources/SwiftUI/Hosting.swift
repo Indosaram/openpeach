@@ -3073,6 +3073,7 @@ extension _SheetModifierView: _OpenPeachPrimitiveRenderable {
             sheetCtx.preferenceSink = preferences
             return (_renderAnyView(sheetContent(), context: sheetCtx), preferences)
         }
+        let savedPresenterCount = context.sheetPresentationSink?.presenters.count
         var (sheetNode, preferences) = renderSheet(height: size.height)
         let detents = preferences.value(for: _PresentationDetentsKey.self) ?? [.large]
         let sheetHeight = detents
@@ -3080,6 +3081,9 @@ extension _SheetModifierView: _OpenPeachPrimitiveRenderable {
             .min() ?? size.height
         let coversScreen = sheetHeight >= size.height - 0.5
         if !coversScreen {
+            if let savedPresenterCount, let sink = context.sheetPresentationSink, sink.presenters.count > savedPresenterCount {
+                sink.presenters.removeSubrange(savedPresenterCount...)
+            }
             (sheetNode, preferences) = renderSheet(height: sheetHeight)
         }
         let sheetFrame = CGRect(x: 0, y: size.height - sheetHeight, width: size.width, height: sheetHeight)
@@ -3402,6 +3406,13 @@ open class _UIHostingView<Content: View>: UIView {
 
         let node = _renderAnyView(rootView, context: context)
 
+        // Sheets presented from inside other sheets append to the list while it is drawn.
+        // Render sheets before reconciling transitions so transitions inside sheets are tracked.
+        var sheetViews: [UIView] = []
+        while sheetViews.count < sheetSink.presenters.count {
+            sheetViews.append(sheetSink.presenters[sheetViews.count](targetSize))
+        }
+
         if let vc = _hostingController {
             sink.apply(to: vc)
         }
@@ -3450,11 +3461,6 @@ open class _UIHostingView<Content: View>: UIView {
         let alignmentContainer = (kbHeight > 0 && !node.ignoresKeyboardSafeArea) ? safeSize : targetSize
         let origin = _rootAlignedOrigin(childSize: node.size, containerSize: alignmentContainer)
         _setFrameIfChanged(node.view, to: CGRect(origin: origin, size: node.size))
-        // Sheets presented from inside other sheets append to the list while it is drawn.
-        var sheetViews: [UIView] = []
-        while sheetViews.count < sheetSink.presenters.count {
-            sheetViews.append(sheetSink.presenters[sheetViews.count](targetSize))
-        }
         _reconcileSubviews(of: self, desired: [node.view] + sheetViews, preserve: exitingViewIDs)
         node.view.layoutIfNeeded()
         _reconcileMatchedGeometry(

@@ -3335,8 +3335,9 @@
             if (resp.ok) files[name] = await resp.text();
           })
         );
+        const rawWasmUrl = wasmUrl || cfg.wasmUrl;
         const rt = await createSwiftUIAppRuntime({
-          wasmUrl: `${wasmUrl || cfg.wasmUrl}?v=${Date.now()}`,
+          wasmUrl: `${rawWasmUrl}${rawWasmUrl.includes('?') ? '&' : '?'}v=${Date.now()}`,
           appName,
           previewId: appName,
           files,

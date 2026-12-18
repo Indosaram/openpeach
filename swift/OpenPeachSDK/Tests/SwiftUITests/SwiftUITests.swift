@@ -540,4 +540,31 @@ final class SwiftUITests: XCTestCase {
         XCTAssertEqual(sheetFrame(in: full), CGRect(x: 0, y: 0, width: 390, height: 800))
         XCTAssertTrue(findAllSubviews(ofType: UIView.self, in: full.view).allSatisfy { $0.bounds.size != CGSize(width: 36, height: 5) })
     }
+
+    func testNestedSheetInsideDetentSheetIsPresentedOnce() {
+        struct NestedSheetHost: View {
+            @State var outer = true
+            @State var inner = true
+
+            var body: some View {
+                Text("Root")
+                    .sheet(isPresented: $outer) {
+                        Text("Outer")
+                            .presentationDetents([.medium, .large])
+                            .sheet(isPresented: $inner) {
+                                Text("Inner")
+                                    .presentationDetents([.height(200)])
+                            }
+                    }
+            }
+        }
+
+        let hostVC = UIHostingController(rootView: NestedSheetHost())
+        hostVC.view.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+        hostVC.view.layoutIfNeeded()
+        CATransaction.flush()
+
+        let innerLabels = findAllSubviews(ofType: UILabel.self, in: hostVC.view).filter { $0.text == "Inner" }
+        XCTAssertEqual(innerLabels.count, 1, "nested sheet inside a detent sheet must not be duplicated by the detent probe pass")
+    }
 }
