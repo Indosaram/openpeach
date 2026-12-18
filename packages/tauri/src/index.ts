@@ -1,16 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  LiveProjectAdapter,
-  LiveProjectAdapterStartOptions,
-} from '../../cli/src/project-adapter.ts';
-import type { DevicePreset } from '../../core/src/device-presets.ts';
-import type {
-  HmrErrorMessage,
-  InputEvent,
-  SceneDiffPacket,
-  ServerStreamMessage,
-} from '../../streaming/src/protocol.ts';
+import type { LiveProjectAdapter } from '../../cli/src/project-adapter.ts';
+import { locateTauriProject, parseTauriConfig } from './project-scanner.ts';
+import { TauriProjectAdapter, type TauriProjectAdapterOptions } from './tauri-adapter.ts';
 
 export interface TauriProjectDetection {
   kind: 'tauri';
@@ -22,29 +14,31 @@ export interface TauriProjectDetection {
 
 function readTauriAppName(configPath: string, fallback: string): string {
   try {
-    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
-      productName?: unknown;
-      package?: { productName?: unknown };
-    };
-    if (typeof parsed.productName === 'string' && parsed.productName.trim()) {
-      return parsed.productName.trim();
-    }
-    if (typeof parsed.package?.productName === 'string' && parsed.package.productName.trim()) {
-      return parsed.package.productName.trim();
-    }
+    return parseTauriConfig(configPath, fallback).productName;
   } catch {
-    // Fall back to directory basename if config is malformed during detection
+    return fallback;
   }
-  return fallback;
 }
 
 /**
- * Wave 0 lightweight Tauri v1/v2 detector.
- * Replaced in Wave 2 (Task 8) by the full scanner-backed implementation.
+ * Scanner-backed Tauri v1/v2 project detector.
+ * Prefers full Tauri projects (`tauri.conf.json` + `src-tauri/Cargo.toml`) via `locateTauriProject`,
+ * and also recognizes `src-tauri/tauri.conf.json` so early/minimal Tauri directories are detected accurately.
  */
 export function detectTauriProject(projectDir: string): TauriProjectDetection | null {
   const resolvedDir = path.resolve(projectDir);
   if (!fs.existsSync(resolvedDir)) return null;
+
+  const located = locateTauriProject(resolvedDir);
+  if (located) {
+    return {
+      kind: 'tauri',
+      projectDir: located.projectDir,
+      appName: readTauriAppName(located.configPath, path.basename(resolvedDir)),
+      configPath: located.configPath,
+      reason: located.reason,
+    };
+  }
 
   const srcTauriConf = path.join(resolvedDir, 'src-tauri', 'tauri.conf.json');
   if (fs.existsSync(srcTauriConf)) {
@@ -57,74 +51,73 @@ export function detectTauriProject(projectDir: string): TauriProjectDetection | 
     };
   }
 
-  const rootTauriConf = path.join(resolvedDir, 'tauri.conf.json');
-  const srcTauriCargo = path.join(resolvedDir, 'src-tauri', 'Cargo.toml');
-  if (fs.existsSync(rootTauriConf) && fs.existsSync(srcTauriCargo)) {
-    return {
-      kind: 'tauri',
-      projectDir: resolvedDir,
-      appName: readTauriAppName(rootTauriConf, path.basename(resolvedDir)),
-      configPath: rootTauriConf,
-      reason: 'Found tauri.conf.json with src-tauri/Cargo.toml',
-    };
-  }
-
   return null;
 }
 
 /**
- * Wave 0 stub Tauri LiveProjectAdapter.
- * Replaced in Wave 2 (Task 8) by TauriProjectAdapter.
+ * Creates a live `TauriProjectAdapter` implementing `LiveProjectAdapter`.
  */
-export function createTauriProjectAdapter(projectDir: string): LiveProjectAdapter {
-  const resolvedDir = path.resolve(projectDir);
-  const detected = detectTauriProject(resolvedDir);
-  const listeners = new Set<(msg: ServerStreamMessage) => void>();
-  let activeDevice: DevicePreset | null = null;
-  let lastError: HmrErrorMessage | null = null;
-
-  return {
-    kind: 'tauri',
-    async start(opts: LiveProjectAdapterStartOptions): Promise<void> {
-      activeDevice = opts.device;
-      lastError = null;
-    },
-    async handleHttp(
-      _req: Request,
-      _pathname: string,
-      _searchParams: URLSearchParams
-    ): Promise<Response | null> {
-      return null;
-    },
-    async handleInput(_event: InputEvent): Promise<SceneDiffPacket | null> {
-      return null;
-    },
-    async onDeviceChange(device: DevicePreset): Promise<SceneDiffPacket | null> {
-      activeDevice = device;
-      return null;
-    },
-    onMessage(cb: (msg: ServerStreamMessage) => void): () => void {
-      listeners.add(cb);
-      return () => {
-        listeners.delete(cb);
-      };
-    },
-    getRunConfig(): Record<string, unknown> {
-      return {
-        appName: detected?.appName ?? path.basename(resolvedDir),
-        commands: [],
-        device: activeDevice?.id ?? 'macos-desktop',
-        stub: true,
-      };
-    },
-    getInitialKeyframePacket(): SceneDiffPacket | null {
-      return null;
-    },
-    getLastHmrError(): HmrErrorMessage | null {
-      return lastError;
-    },
-    async stop(): Promise<void> {
-      listeners.clear();
-    },
-  };
+export function createTauriProjectAdapter(
+  projectDir: string,
+  options?: TauriProjectAdapterOptions
+): LiveProjectAdapter {
+  return new TauriProjectAdapter(projectDir, options);
 }
+
+export { TauriProjectAdapter, type TauriProjectAdapterOptions } from './tauri-adapter.ts';
+export {
+  buildTauriIpcShimScript,
+  buildTauriIpcShimTag,
+  type TauriIpcShimOptions,
+} from './ipc-shim.ts';
+export {
+  assertLoopbackUrl,
+  injectHeadScript,
+  isLoopbackHost,
+  killProcessGroup,
+  resolveConfinedProjectAssetPath,
+  serveTauriAssetRequest,
+  spawnProcessGroup,
+  TauriDevSupervisor,
+  TauriSecurityError,
+  validateLoopbackHostHeader,
+  validateTauriIpcRequest,
+  type ConfinedAssetPathResult,
+  type SpawnProcessGroupOptions,
+  type TauriDevSupervisorOptions,
+  type ValidateTauriIpcRequestOptions,
+  type ValidateTauriIpcRequestResult,
+} from './dev-supervisor.ts';
+export {
+  TauriRustProxy,
+  type TauriInvokeError,
+  type TauriInvokeResult,
+  type TauriInvokeSuccess,
+  type TauriRustProxyOptions,
+  type TauriRustProxyStartResult,
+} from './rust-proxy.ts';
+export {
+  locateTauriProject,
+  parseCargoToml,
+  parseTauriConfig,
+  scanRustCommands,
+  scanTauriProject,
+  TauriProjectScanError,
+  type TauriBuildConfig,
+  type TauriCargoBinTarget,
+  type TauriCargoDependency,
+  type TauriCargoInfo,
+  type TauriCommandParam,
+  type TauriCommandParamKind,
+  type TauriCommandVisibility,
+  type TauriConfig,
+  type TauriCrateStructure,
+  type TauriCrateStructureKind,
+  type TauriHandlerRegistration,
+  type TauriMobileTargets,
+  type TauriProjectLocation,
+  type TauriProjectScanResult,
+  type TauriRustCommand,
+  type TauriSchemaVersion,
+  type TauriWindowConfig,
+} from './project-scanner.ts';
