@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   utimesSync,
@@ -13,6 +14,7 @@ import path from 'node:path';
 import {
   BUILD_STAMP_FILENAME,
   DEFAULT_LOG_MAX_LINES,
+  DEFAULT_XCODEBUILD_MAX_OUTPUT_BYTES,
   DefaultProcessRunner,
   IosNativeVerifyBackend,
   WarmSimulatorPool,
@@ -24,6 +26,7 @@ import {
   injectOsEvent,
   resolveIosScheme,
   scanCrashReports,
+  writeBuildStamp,
   type OpenPeachBuildStamp,
   type ProcessRunOptions,
   type ProcessRunResult,
@@ -286,9 +289,27 @@ describe('WarmSimulatorPool', () => {
   });
 
   test('boots shutdown simulator once and reuses warm on second acquire', async () => {
+    let booted = false;
     const { runner, calls } = makeMockRunner((cmd, args) => {
       if (cmd === 'xcrun' && args[1] === 'list') {
-        return { stdout: SAMPLE_SHUTDOWN_ONLY_JSON };
+        return {
+          stdout: JSON.stringify({
+            devices: {
+              'com.apple.CoreSimulator.SimRuntime.iOS-18-2': [
+                {
+                  udid: 'UDID-SHUTDOWN-ONLY',
+                  name: 'iPhone 16',
+                  state: booted ? 'Booted' : 'Shutdown',
+                  isAvailable: true,
+                  deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16',
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (cmd === 'xcrun' && args[1] === 'boot') {
+        booted = true;
       }
       return { exitCode: 0 };
     });
@@ -304,6 +325,92 @@ describe('WarmSimulatorPool', () => {
     expect(lease2.reusedWarm).toBe(true);
     expect(calls.filter((c) => c.args[1] === 'boot').length).toBe(1);
     await lease2.release();
+  });
+
+  test('reboots simulator when externally shut down after prior warm acquire (no stale warmBootedUdids)', async () => {
+    let booted = false;
+    const { runner, calls } = makeMockRunner((cmd, args) => {
+      if (cmd === 'xcrun' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            devices: {
+              'com.apple.CoreSimulator.SimRuntime.iOS-18-2': [
+                {
+                  udid: 'UDID-SHUTDOWN-ONLY',
+                  name: 'iPhone 16',
+                  state: booted ? 'Booted' : 'Shutdown',
+                  isAvailable: true,
+                  deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16',
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (cmd === 'xcrun' && args[1] === 'boot') {
+        booted = true;
+      }
+      return { exitCode: 0 };
+    });
+
+    const pool = new WarmSimulatorPool(runner);
+    const lease1 = await pool.acquire();
+    expect(lease1.reusedWarm).toBe(false);
+    expect(calls.filter((c) => c.args[1] === 'boot').length).toBe(1);
+    await lease1.release();
+
+    // Simulate external `xcrun simctl shutdown`
+    booted = false;
+
+    const lease2 = await pool.acquire();
+    expect(lease2.reusedWarm).toBe(false);
+    expect(lease2.device.state).toBe('Booted');
+    expect(calls.filter((c) => c.args[1] === 'boot').length).toBe(2);
+    await lease2.release();
+  });
+
+  test('contended waiter reuses simulator just booted by first caller without double-booting', async () => {
+    let booted = false;
+    const { runner, calls } = makeMockRunner(async (cmd, args) => {
+      if (cmd === 'xcrun' && args[1] === 'list') {
+        return {
+          stdout: JSON.stringify({
+            devices: {
+              'com.apple.CoreSimulator.SimRuntime.iOS-18-2': [
+                {
+                  udid: 'UDID-CONTENDED',
+                  name: 'iPhone 16',
+                  state: booted ? 'Booted' : 'Shutdown',
+                  isAvailable: true,
+                  deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16',
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (cmd === 'xcrun' && args[1] === 'boot') {
+        await new Promise((r) => setTimeout(r, 40));
+        booted = true;
+      }
+      return { exitCode: 0 };
+    });
+
+    const pool = new WarmSimulatorPool(runner);
+    const p1 = pool.acquire().then(async (lease) => {
+      expect(lease.reusedWarm).toBe(false);
+      await lease.release();
+    });
+    // Start second acquire while first is still booting so both selectDevice() see 'Shutdown'
+    await new Promise((r) => setTimeout(r, 10));
+    const p2 = pool.acquire().then(async (lease) => {
+      expect(lease.reusedWarm).toBe(true);
+      expect(lease.device.state).toBe('Booted');
+      await lease.release();
+    });
+
+    await Promise.all([p1, p2]);
+    expect(calls.filter((c) => c.args[1] === 'boot').length).toBe(1);
   });
 
   test('serializes concurrent leases on the same UDID and releases cleanly on error', async () => {
@@ -588,7 +695,7 @@ describe('IosNativeVerifyBackend', () => {
       async replayFile(opts) {
         replayerCalls.push(opts.oprecPath);
         await opts.injectOsEvent({ kind: 'openurl', url: 'myapp://replayed' });
-        const cpPath = path.join(opts.outDir, 'step1.png');
+        const cpPath = path.join(opts.outDir, 'checkpoint-001-step1.png');
         await opts.captureCheckpoint('step1', cpPath);
         return {
           oprecPath: opts.oprecPath,
@@ -662,7 +769,7 @@ describe('IosNativeVerifyBackend', () => {
     expect(report1.visual?.allPassed).toBe(true);
     expect(report1.artifacts['screenshot.png']).toBe(path.join(outA, 'screenshot.png'));
     expect(report1.artifacts['profile.trace']).toBe(path.join(outA, 'profile.trace'));
-    expect(report1.artifacts['checkpoint-step1.png']).toBeDefined();
+    expect(report1.artifacts['checkpoint-001-step1.png']).toBeDefined();
     expect(profilerCalls).toEqual(['Time Profiler:UDID-BOOTED-16PRO:4242']);
     expect(replayerCalls).toEqual(['/tmp/sample.oprec']);
     expect(progressEvents.some((e) => e.type === 'complete')).toBe(true);
@@ -674,6 +781,8 @@ describe('IosNativeVerifyBackend', () => {
     expect(buildCall!.args[destIdx + 1]).toBe('id=UDID-BOOTED-16PRO');
     expect(buildCall!.args).toContain('CODE_SIGNING_ALLOWED=NO');
     expect(buildCall!.args).toContain('ONLY_ACTIVE_ARCH=YES');
+    expect(buildCall!.opts?.maxOutputBytes).toBe(DEFAULT_XCODEBUILD_MAX_OUTPUT_BYTES);
+    expect(buildCall!.opts?.outputCapMode).toBe('tail');
 
     // Verify .openpeach-build-stamp.json was written
     const stampPath = path.join(report1.build.derivedDataPath, BUILD_STAMP_FILENAME);
@@ -812,6 +921,284 @@ describe('IosNativeVerifyBackend', () => {
       'avgFps',
     ]);
   });
+
+  test('writeBuildStamp writes atomically without leaving .tmp files behind', () => {
+    const ddDir = makeTempDir('ios-atomic-stamp-');
+    const stamp1: OpenPeachBuildStamp = {
+      sourceHash: 'hash-1',
+      scheme: 'MyApp',
+      appBundlePath: '/tmp/MyApp.app',
+      bundleId: 'com.example.MyApp',
+      executableName: 'MyApp',
+      builtAt: '2026-12-18T00:00:00.000Z',
+    };
+    writeBuildStamp(ddDir, stamp1);
+    const stamp2: OpenPeachBuildStamp = { ...stamp1, sourceHash: 'hash-2' };
+    writeBuildStamp(ddDir, stamp2);
+
+    const files = readdirSync(ddDir);
+    expect(files).toEqual([BUILD_STAMP_FILENAME]);
+    const parsed = JSON.parse(
+      readFileSync(path.join(ddDir, BUILD_STAMP_FILENAME), 'utf8'),
+    ) as OpenPeachBuildStamp;
+    expect(parsed.sourceHash).toBe('hash-2');
+  });
+
+  test('serializes concurrent builds sharing a derivedKey across different simulator UDIDs', async () => {
+    const proj = makeTempDir('ios-concurrent-proj-');
+    const cacheRoot = makeTempDir('ios-concurrent-cache-');
+    const diagDir = makeTempDir('ios-concurrent-diag-');
+    const out1 = makeTempDir('ios-concurrent-out1-');
+    const out2 = makeTempDir('ios-concurrent-out2-');
+    createFakeIosProject(proj);
+
+    const twoBootedDevicesJson = JSON.stringify({
+      devices: {
+        'com.apple.CoreSimulator.SimRuntime.iOS-18-2': [
+          {
+            udid: 'UDID-A',
+            name: 'iPhone 16 A',
+            state: 'Booted',
+            isAvailable: true,
+            deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16',
+          },
+          {
+            udid: 'UDID-B',
+            name: 'iPhone 16 B',
+            state: 'Booted',
+            isAvailable: true,
+            deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16',
+          },
+        ],
+      },
+    });
+
+    let activeBuilds = 0;
+    let maxConcurrentBuilds = 0;
+    let totalBuilds = 0;
+
+    const { runner } = makeMockRunner(async (cmd, args) => {
+      if (cmd === 'xcrun' && args[1] === 'list') {
+        return { stdout: twoBootedDevicesJson };
+      }
+      if (cmd === 'xcodebuild' && args.includes('-derivedDataPath')) {
+        activeBuilds += 1;
+        totalBuilds += 1;
+        maxConcurrentBuilds = Math.max(maxConcurrentBuilds, activeBuilds);
+        try {
+          await new Promise((r) => setTimeout(r, 50));
+          const ddPath = args[args.indexOf('-derivedDataPath') + 1]!;
+          const appDir = path.join(ddPath, 'Build', 'Products', 'Debug-iphonesimulator', 'MyApp.app');
+          mkdirSync(appDir, { recursive: true });
+          writeFileSync(path.join(appDir, 'Info.plist'), '<plist/>');
+          return { exitCode: 0, durationMs: 50 };
+        } finally {
+          activeBuilds -= 1;
+        }
+      }
+      if (cmd === 'plutil') {
+        if (args.includes('CFBundleIdentifier')) return { stdout: 'com.example.MyApp\n' };
+        if (args.includes('CFBundleExecutable')) return { stdout: 'MyApp\n' };
+      }
+      if (cmd === 'xcrun' && args[1] === 'launch') {
+        return { stdout: 'com.example.MyApp: 1234\n' };
+      }
+      return { exitCode: 0 };
+    });
+
+    const backend = new IosNativeVerifyBackend({
+      cacheRoot,
+      runner,
+      diagnosticReportsDir: diagDir,
+      platform: 'darwin',
+      stabilizeDelayMs: 0,
+    });
+
+    const [repA, repB] = await Promise.all([
+      backend.verify({
+        projectDir: proj,
+        platform: 'ios',
+        scheme: 'MyApp',
+        device: 'UDID-A',
+        profile: false,
+        outDir: out1,
+      }),
+      backend.verify({
+        projectDir: proj,
+        platform: 'ios',
+        scheme: 'MyApp',
+        device: 'UDID-B',
+        profile: false,
+        outDir: out2,
+      }),
+    ]);
+
+    expect(repA.passed).toBe(true);
+    expect(repB.passed).toBe(true);
+    expect(maxConcurrentBuilds).toBe(1);
+    expect(totalBuilds).toBe(1);
+    expect([repA.build.cacheHit, repB.build.cacheHit].sort()).toEqual([false, true]);
+  });
+
+  test('evaluates req.budgets when req.profile is true but profiler.isAvailable() is false', async () => {
+    const proj = makeTempDir('ios-budget-fallback-');
+    const cacheRoot = makeTempDir('ios-budget-cache-');
+    const diagDir = makeTempDir('ios-budget-diag-');
+    const outDir = makeTempDir('ios-budget-out-');
+    createFakeIosProject(proj);
+
+    const { runner } = makeMockRunner((cmd, args) => {
+      if (cmd === 'xcrun' && args[1] === 'list') {
+        return { stdout: SAMPLE_SIMCTL_DEVICES_JSON };
+      }
+      if (cmd === 'xcodebuild' && args.includes('-derivedDataPath')) {
+        const ddPath = args[args.indexOf('-derivedDataPath') + 1]!;
+        const appDir = path.join(ddPath, 'Build', 'Products', 'Debug-iphonesimulator', 'MyApp.app');
+        mkdirSync(appDir, { recursive: true });
+        writeFileSync(path.join(appDir, 'Info.plist'), '<plist/>');
+        return { exitCode: 0, durationMs: 2_500 };
+      }
+      if (cmd === 'plutil') {
+        if (args.includes('CFBundleIdentifier')) return { stdout: 'com.example.MyApp\n' };
+        if (args.includes('CFBundleExecutable')) return { stdout: 'MyApp\n' };
+      }
+      if (cmd === 'xcrun' && args[1] === 'launch') {
+        return { stdout: 'com.example.MyApp: 7777\n' };
+      }
+      return { exitCode: 0 };
+    });
+
+    const unavailableProfiler: NativeProfiler = {
+      async isAvailable() {
+        return false;
+      },
+      async profileSession() {
+        throw new Error('should not be called when unavailable');
+      },
+    };
+
+    const backend = new IosNativeVerifyBackend({
+      cacheRoot,
+      runner,
+      profiler: unavailableProfiler,
+      diagnosticReportsDir: diagDir,
+      platform: 'darwin',
+      stabilizeDelayMs: 0,
+    });
+
+    const report = await backend.verify({
+      projectDir: proj,
+      platform: 'ios',
+      scheme: 'MyApp',
+      profile: true,
+      budgets: { maxBuildMs: 500 },
+      outDir,
+    });
+
+    expect(report.performance).toBeDefined();
+    expect(report.performance?.budget.passed).toBe(false);
+    expect(report.performance?.budget.violations.map((v) => v.metric)).toEqual(['buildDurationMs']);
+    expect(report.passed).toBe(false);
+  });
+
+  test('sanitizes checkpoint artifactKey via path.basename(outPath) and terminates bundleId before App Launch profiling', async () => {
+    const proj = makeTempDir('ios-sanitize-proj-');
+    const cacheRoot = makeTempDir('ios-sanitize-cache-');
+    const diagDir = makeTempDir('ios-sanitize-diag-');
+    const outDir = makeTempDir('ios-sanitize-out-');
+    createFakeIosProject(proj);
+
+    const callOrder: string[] = [];
+    const { runner } = makeMockRunner((cmd, args) => {
+      if (cmd === 'xcrun' && args[1] === 'list') {
+        return { stdout: SAMPLE_SIMCTL_DEVICES_JSON };
+      }
+      if (cmd === 'xcodebuild' && args.includes('-derivedDataPath')) {
+        const ddPath = args[args.indexOf('-derivedDataPath') + 1]!;
+        const appDir = path.join(ddPath, 'Build', 'Products', 'Debug-iphonesimulator', 'MyApp.app');
+        mkdirSync(appDir, { recursive: true });
+        writeFileSync(path.join(appDir, 'Info.plist'), '<plist/>');
+        return { exitCode: 0, durationMs: 100 };
+      }
+      if (cmd === 'plutil') {
+        if (args.includes('CFBundleIdentifier')) return { stdout: 'com.example.MyApp\n' };
+        if (args.includes('CFBundleExecutable')) return { stdout: 'MyApp\n' };
+      }
+      if (cmd === 'xcrun' && args[1] === 'terminate') {
+        callOrder.push(`terminate:${args[3]}`);
+      }
+      if (cmd === 'xcrun' && args[1] === 'launch') {
+        callOrder.push('launch');
+        return { stdout: 'com.example.MyApp: 4242\n' };
+      }
+      if (cmd === 'xcrun' && args[1] === 'io' && args[3] === 'screenshot') {
+        writeFileSync(args[4]!, 'png');
+        return { exitCode: 0 };
+      }
+      return { exitCode: 0 };
+    });
+
+    const mockProfiler: NativeProfiler = {
+      async isAvailable() {
+        return true;
+      },
+      async profileSession(opts) {
+        callOrder.push(`profile:${opts.template}`);
+        return {
+          coldLaunchMs: 320,
+          peakMemoryMb: null,
+          avgFps: null,
+          hitchRatioPercent: null,
+          cpuPeakPercent: null,
+          templateUsed: opts.template,
+        };
+      },
+    };
+
+    const mockReplayer: NativeOprecReplayer = {
+      async replayFile(opts) {
+        const safePath = path.join(opts.outDir, 'checkpoint-001-etc-passwd.png');
+        await opts.captureCheckpoint('../../etc/passwd', safePath);
+        return {
+          oprecPath: opts.oprecPath,
+          totalInputs: 0,
+          executedActions: 0,
+          skippedActions: 0,
+          checkpointsCaptured: 1,
+          checkpointPaths: [safePath],
+          durationMs: 10,
+        };
+      },
+    };
+
+    const backend = new IosNativeVerifyBackend({
+      cacheRoot,
+      runner,
+      profiler: mockProfiler,
+      replayer: mockReplayer,
+      diagnosticReportsDir: diagDir,
+      platform: 'darwin',
+      stabilizeDelayMs: 0,
+    });
+
+    const report = await backend.verify({
+      projectDir: proj,
+      platform: 'ios',
+      scheme: 'MyApp',
+      oprecPath: '/tmp/evil-label.oprec',
+      profile: true,
+      xctraceTemplate: 'app launch',
+      outDir,
+    });
+
+    expect(report.passed).toBe(true);
+    expect(report.artifacts['checkpoint-001-etc-passwd.png']).toBeDefined();
+    expect(Object.keys(report.artifacts).some((k) => k.includes('..'))).toBe(false);
+    // Terminate was called before launch AND again right before App Launch profileSession
+    const profileIdx = callOrder.indexOf('profile:app launch');
+    expect(profileIdx).toBeGreaterThan(1);
+    expect(callOrder[profileIdx - 1]).toBe('terminate:com.example.MyApp');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -833,5 +1220,19 @@ describe('DefaultProcessRunner', () => {
     const res = await runner.run('sleep', ['10'], { signal: controller.signal });
     expect(res.aborted).toBe(true);
     expect(res.durationMs).toBeLessThan(3_000);
+  });
+
+  test('preserves tail output when outputCapMode is tail', async () => {
+    const runner = new DefaultProcessRunner();
+    const script =
+      'process.stderr.write("HEADER_" + "x".repeat(500) + "_TAIL_ERROR");';
+    const res = await runner.run(process.execPath, ['-e', script], {
+      maxOutputBytes: 64,
+      outputCapMode: 'tail',
+    });
+    expect(res.truncated).toBe(true);
+    expect(res.stderr).toContain('_TAIL_ERROR');
+    expect(res.stderr).not.toContain('HEADER_');
+    expect(Buffer.byteLength(res.stderr, 'utf8')).toBeLessThanOrEqual(64);
   });
 });

@@ -609,4 +609,38 @@ describe('OprecNativeReplayer', () => {
     // 1000ms / 2.0 = 500ms
     expect(await runWithSpeed(2.0)).toEqual([500]);
   });
+
+  test('does not increment checkpointsCaptured or record checkpointPaths when captureCheckpoint returns false', async () => {
+    const dir = makeTempDir('oprec-replay-cp-fail-');
+    const oprecPath = path.join(dir, 'checkpoints.oprec');
+    const outDir = path.join(dir, 'checkpoints');
+
+    const jsonl = [
+      makeHeaderLine('iphone-17-pro'),
+      JSON.stringify({ kind: 'checkpoint', seq: 1, timestampMs: 100, label: 'first-ok' }),
+      JSON.stringify({ kind: 'checkpoint', seq: 2, timestampMs: 200, label: 'second-fail' }),
+      JSON.stringify({ kind: 'checkpoint', seq: 3, timestampMs: 300, label: 'third-void' }),
+    ].join('\n');
+    writeFileSync(oprecPath, jsonl, 'utf8');
+
+    const replayer = new OprecNativeReplayer({ sleep: async () => {} });
+    const summary = await replayer.replayFile({
+      oprecPath,
+      udid: 'SIM-UDID-005',
+      bundleId: 'com.example.app',
+      deviceSize: { width: 402, height: 874 },
+      outDir,
+      injectOsEvent: async () => {},
+      captureCheckpoint: async (label) => {
+        if (label === 'first-ok') return true;
+        if (label === 'second-fail') return false;
+        // third-void returns undefined (void) -> treated as captured for backward compatibility
+      },
+    });
+
+    expect(summary.checkpointsCaptured).toBe(2);
+    expect(summary.checkpointPaths).toHaveLength(2);
+    expect(summary.checkpointPaths[0]).toContain('checkpoint-001-first-ok.png');
+    expect(summary.checkpointPaths[1]).toContain('checkpoint-002-third-void.png');
+  });
 });

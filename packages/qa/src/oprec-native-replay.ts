@@ -651,7 +651,7 @@ export class OprecNativeReplayer implements NativeOprecReplayer {
     outDir: string;
     speedMultiplier?: number;
     injectOsEvent: (ev: NativeOsEventSpec) => Promise<void>;
-    captureCheckpoint: (label: string, outPath: string) => Promise<void>;
+    captureCheckpoint: (label: string, outPath: string) => Promise<boolean | void>;
   }): Promise<NativeReplaySummary> {
     const startedAt = Date.now();
     const jsonl = readFileSync(opts.oprecPath, 'utf8');
@@ -705,12 +705,15 @@ export class OprecNativeReplayer implements NativeOprecReplayer {
           }
         }
       } else if (action.kind === 'checkpoint') {
-        checkpointsCaptured += 1;
-        const idxPrefix = String(checkpointsCaptured).padStart(3, '0');
+        const nextIdx = checkpointsCaptured + 1;
+        const idxPrefix = String(nextIdx).padStart(3, '0');
         const filename = `checkpoint-${idxPrefix}-${sanitizeCheckpointLabel(action.label)}.png`;
         const outPath = path.join(opts.outDir, filename);
-        await opts.captureCheckpoint(action.label, outPath);
-        checkpointPaths.push(outPath);
+        const captured = await opts.captureCheckpoint(action.label, outPath);
+        if (captured !== false) {
+          checkpointsCaptured += 1;
+          checkpointPaths.push(outPath);
+        }
       }
     }
 

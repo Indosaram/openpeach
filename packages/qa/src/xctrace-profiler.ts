@@ -14,7 +14,7 @@
  */
 
 import { spawn, type SpawnOptions } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import {
   evaluatePerformanceBudgets,
@@ -226,6 +226,7 @@ export function createDefaultXctraceProcessRunner(
             killedWithSigkill = true;
             sendSignalToProcessGroup(pid, 'SIGKILL', platform, killImpl);
           }, killGraceMs);
+          killTimer.unref?.();
         };
 
         const onAbort = () => {
@@ -240,6 +241,7 @@ export function createDefaultXctraceProcessRunner(
           timeoutTimer = setTimeout(() => {
             initiateTermination('timeout');
           }, timeoutMs);
+          timeoutTimer.unref?.();
         }
 
         child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -342,7 +344,8 @@ export function parseXctraceTocSchemas(tocXml: string): XctraceSchemaName[] {
 
 /**
  * Parses all complete `<row>...</row>` blocks in an Instruments XML table,
- * maintaining an `id -> XmlElementNode` table for `<tag ref="N"/>` deduplication.
+ * recursively indexing nested `<tag id="N">` elements and resolving `<tag ref="N"/>`
+ * deduplication references.
  */
 function parseInstrumentsRows(xml: string): XmlElementNode[][] {
   if (!xml || !xml.includes('<row')) {
@@ -354,16 +357,12 @@ function parseInstrumentsRows(xml: string): XmlElementNode[][] {
 
   const rowRegex = /<row\b[^>]*>([\s\S]*?)<\/row>/gi;
   // Matches either self-closing `<tag attrs/>` or paired `<tag attrs>inner</tag>`
-  const elemRegex = /<([a-zA-Z_][\w:-]*)(\s[^<>]*?)?(?:\/>|>([\s\S]*?)<\/\1>)/g;
+  const elemPattern = '<([a-zA-Z_][\\w:-]*)(\\s[^<>]*?)?(?:\\/>|>([\\s\\S]*?)<\\/\\1>)';
 
-  let rowMatch: RegExpExecArray | null;
-  while ((rowMatch = rowRegex.exec(xml)) !== null) {
-    const rowBody = rowMatch[1];
-    const rowElements: XmlElementNode[] = [];
-
-    elemRegex.lastIndex = 0;
+  const scanFragment = (fragment: string, out: XmlElementNode[]): void => {
+    const elemRegex = new RegExp(elemPattern, 'g');
     let elemMatch: RegExpExecArray | null;
-    while ((elemMatch = elemRegex.exec(rowBody)) !== null) {
+    while ((elemMatch = elemRegex.exec(fragment)) !== null) {
       const tag = elemMatch[1].toLowerCase();
       const rawAttrs = elemMatch[2] ?? '';
       const rawInner = elemMatch[3] ?? '';
@@ -374,7 +373,7 @@ function parseInstrumentsRows(xml: string): XmlElementNode[][] {
       if (attrs.ref !== undefined) {
         const referenced = idTable.get(attrs.ref);
         if (referenced) {
-          rowElements.push({
+          out.push({
             tag: tag === 'ref' ? referenced.tag : tag,
             attrs: { ...referenced.attrs, ...attrs },
             text: text || referenced.text,
@@ -386,7 +385,7 @@ function parseInstrumentsRows(xml: string): XmlElementNode[][] {
       if (tag === 'ref' && attrs.id !== undefined) {
         const referenced = idTable.get(attrs.id);
         if (referenced) {
-          rowElements.push({ ...referenced });
+          out.push({ ...referenced });
         }
         continue;
       }
@@ -395,8 +394,19 @@ function parseInstrumentsRows(xml: string): XmlElementNode[][] {
       if (attrs.id !== undefined) {
         idTable.set(attrs.id, node);
       }
-      rowElements.push(node);
+      out.push(node);
+
+      if (rawInner && rawInner.includes('<')) {
+        scanFragment(rawInner, out);
+      }
     }
+  };
+
+  let rowMatch: RegExpExecArray | null;
+  while ((rowMatch = rowRegex.exec(xml)) !== null) {
+    const rowBody = rowMatch[1];
+    const rowElements: XmlElementNode[] = [];
+    scanFragment(rowBody, rowElements);
 
     if (rowElements.length > 0) {
       rows.push(rowElements);
@@ -1096,7 +1106,7 @@ export class XctraceProfiler implements NativeProfiler {
       return gracefulFallback(false);
     }
 
-    const isAppLaunch = templateUsed === 'App Launch';
+    const isAppLaunch = templateUsed.toLowerCase() === 'app launch';
     let recordArgs: string[];
 
     if (isAppLaunch) {
@@ -1138,12 +1148,17 @@ export class XctraceProfiler implements NativeProfiler {
       ];
     }
 
-    // Best-effort ensure parent directory exists for real macOS runs
+    // Best-effort ensure parent directory exists and clear any stale .trace bundle on real runs
     if (this.enforceDarwinPlatform) {
       try {
         mkdirSync(path.dirname(opts.outTracePath), { recursive: true });
       } catch {
         // Ignore directory creation errors (e.g. mock paths)
+      }
+      try {
+        rmSync(opts.outTracePath, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors (e.g. mock paths)
       }
     }
 
