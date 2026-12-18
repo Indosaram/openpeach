@@ -22,7 +22,9 @@ import {
   constantTimeTokenEquals,
   DEFAULT_WORKER_HOST,
   DEFAULT_WORKER_PORT,
+  DERIVED_DATA_WILDCARD_PIN,
   parseWorkerArgs,
+  resolveJobDerivedDataKey,
   startWorkerServer,
   verifyBearerAuthHeader,
   WorkerCommandError,
@@ -940,5 +942,306 @@ describe('artifact download path traversal defense', () => {
       { headers: { Authorization: authHeader } },
     );
     expect(r5.status).toBe(404);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Regression: Active-Job DerivedData Pinning & resolveBackend Failure Guard
+// ---------------------------------------------------------------------------
+
+describe('active-job DerivedData eviction protection & resolveBackend error handling', () => {
+  test('pins resolved logical DerivedData key during in-flight job and allows eviction after completion', async () => {
+    let fakeNow = 2_000_000;
+    const cacheDir = makeTempDir('openpeach-worker-derived-pin-');
+
+    let signalRunning!: () => void;
+    const runningPromise = new Promise<void>((resolve) => {
+      signalRunning = resolve;
+    });
+    let releaseJob!: () => void;
+    const releasePromise = new Promise<void>((resolve) => {
+      releaseJob = resolve;
+    });
+
+    let jobDerivedDir = '';
+    const controlledBackend: NativeVerifyBackend = {
+      platform: 'ios',
+      async isAvailable() {
+        return { ok: true };
+      },
+      async verify(req: NativeVerifyRequest): Promise<NativeVerifyReport> {
+        signalRunning();
+        await releasePromise;
+        const report = makeFakeReport(req);
+        return {
+          ...report,
+          build: { ...report.build, derivedDataPath: jobDerivedDir },
+        };
+      },
+    } as NativeVerifyBackend;
+
+    const server = trackServer(
+      startWorkerServer({
+        token: TEST_TOKEN,
+        port: 0,
+        cacheDir,
+        maxCacheBytes: 1_500,
+        cacheTtlMs: 10_000,
+        evictIntervalMs: 0,
+        now: () => fakeNow,
+        backend: controlledBackend,
+      }),
+    );
+
+    const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}` };
+    const { archiveBytes, contentHash } = await createFixtureArchive({
+      'DemoApp.xcodeproj/project.pbxproj': '// !$*UTF8*$!',
+      'Package.resolved': '{"pins":[]}',
+      'Sources/App.swift': 'struct DemoApp {}',
+    });
+
+    // Pre-compute the exact logical DerivedData key that the worker will resolve
+    const probeDir = makeTempDir('openpeach-worker-derived-probe-');
+    fs.mkdirSync(path.join(probeDir, 'DemoApp.xcodeproj'), { recursive: true });
+    fs.writeFileSync(path.join(probeDir, 'DemoApp.xcodeproj/project.pbxproj'), '// !$*UTF8*$!');
+    fs.writeFileSync(path.join(probeDir, 'Package.resolved'), '{"pins":[]}');
+    const expectedDerivedKey = resolveJobDerivedDataKey(probeDir, {
+      platform: 'ios',
+      scheme: 'DemoApp',
+    })!;
+    expect(expectedDerivedKey).toMatch(/^[a-f0-9]{64}$/);
+
+    // Seed an expired + oversized DerivedData entry for this job AND an unrelated stale one
+    jobDerivedDir = path.join(server.cacheManager.derivedDataDir, expectedDerivedKey);
+    fs.mkdirSync(jobDerivedDir, { recursive: true });
+    fs.writeFileSync(path.join(jobDerivedDir, 'build.o'), Buffer.alloc(1_000, 0x41));
+    server.cacheManager.touch(expectedDerivedKey, fakeNow - 30_000);
+
+    const unrelatedDerivedDir = path.join(server.cacheManager.derivedDataDir, 'unrelated-stale-dd');
+    fs.mkdirSync(unrelatedDerivedDir, { recursive: true });
+    fs.writeFileSync(path.join(unrelatedDerivedDir, 'old.o'), Buffer.alloc(1_000, 0x42));
+    server.cacheManager.touch('unrelated-stale-dd', fakeNow - 30_000);
+
+    // Submit the job
+    const form = new FormData();
+    form.set(
+      'metadata',
+      JSON.stringify({
+        contentHash,
+        request: { platform: 'ios', scheme: 'DemoApp', profile: false },
+      }),
+    );
+    form.set('archive', toBlob(archiveBytes), 'demo.tar.gz');
+
+    const createRes = await fetch(`${server.url}/v1/jobs`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+    expect(createRes.status).toBe(202);
+    const created = (await createRes.json()) as RemoteJobCreateResponse;
+
+    await runningPromise;
+
+    // While in-flight, advance clock past TTL and force eviction (simulating evictTimer / LRU pressure)
+    fakeNow += 60_000;
+    expect(server.cacheManager.isPinned(contentHash)).toBe(true);
+    expect(server.cacheManager.isPinned(expectedDerivedKey)).toBe(true);
+
+    const duringEvict = server.cacheManager.evict();
+    expect(duringEvict.skippedPinned).toContain(expectedDerivedKey);
+    expect(fs.existsSync(jobDerivedDir)).toBe(true);
+    // Unrelated stale DerivedData is still evicted normally
+    expect(duringEvict.evicted).toContain('unrelated-stale-dd');
+    expect(fs.existsSync(unrelatedDerivedDir)).toBe(false);
+
+    // Finish the job and drain the NDJSON stream
+    releaseJob();
+    const streamRes = await fetch(`${server.url}/v1/jobs/${created.jobId}/stream`, {
+      headers: authHeaders,
+    });
+    const events = await readNdjsonStream(streamRes);
+    expect(events[events.length - 1]?.type).toBe('complete');
+
+    // After completion, pins must be released; once TTL elapses, eviction removes DerivedData
+    expect(server.cacheManager.isPinned(contentHash)).toBe(false);
+    expect(server.cacheManager.isPinned(expectedDerivedKey)).toBe(false);
+    expect(server.cacheManager.getStats().pinnedCount).toBe(0);
+    expect(fs.existsSync(jobDerivedDir)).toBe(true);
+
+    fakeNow += 60_000;
+    const afterEvict = server.cacheManager.evict();
+    expect(afterEvict.evicted).toContain(expectedDerivedKey);
+    expect(fs.existsSync(jobDerivedDir)).toBe(false);
+  });
+
+  test('protects derived-data via wildcard pin when scheme is omitted and unpins on completion', async () => {
+    let fakeNow = 3_000_000;
+    const cacheDir = makeTempDir('openpeach-worker-derived-wildcard-');
+
+    let signalRunning!: () => void;
+    const runningPromise = new Promise<void>((resolve) => {
+      signalRunning = resolve;
+    });
+    let releaseJob!: () => void;
+    const releasePromise = new Promise<void>((resolve) => {
+      releaseJob = resolve;
+    });
+
+    const controlledBackend: NativeVerifyBackend = {
+      platform: 'ios',
+      async isAvailable() {
+        return { ok: true };
+      },
+      async verify(req: NativeVerifyRequest): Promise<NativeVerifyReport> {
+        signalRunning();
+        await releasePromise;
+        return makeFakeReport(req);
+      },
+    } as NativeVerifyBackend;
+
+    const server = trackServer(
+      startWorkerServer({
+        token: TEST_TOKEN,
+        port: 0,
+        cacheDir,
+        maxCacheBytes: 500,
+        cacheTtlMs: 10_000,
+        evictIntervalMs: 0,
+        now: () => fakeNow,
+        backend: controlledBackend,
+      }),
+    );
+
+    const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}` };
+    const { archiveBytes, contentHash } = await createFixtureArchive({
+      'App.swift': 'struct AutoSchemeApp {}',
+    });
+
+    const autoDerivedDir = path.join(server.cacheManager.derivedDataDir, 'auto-scheme-derived');
+    fs.mkdirSync(autoDerivedDir, { recursive: true });
+    fs.writeFileSync(path.join(autoDerivedDir, 'obj.o'), Buffer.alloc(1_000, 0x43));
+    server.cacheManager.touch('auto-scheme-derived', fakeNow - 30_000);
+
+    // Submit job WITHOUT scheme so worker uses wildcard DerivedData protection
+    const form = new FormData();
+    form.set(
+      'metadata',
+      JSON.stringify({
+        contentHash,
+        request: { platform: 'ios', profile: false },
+      }),
+    );
+    form.set('archive', toBlob(archiveBytes), 'auto.tar.gz');
+
+    const createRes = await fetch(`${server.url}/v1/jobs`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+    expect(createRes.status).toBe(202);
+    const created = (await createRes.json()) as RemoteJobCreateResponse;
+
+    await runningPromise;
+
+    fakeNow += 60_000;
+    expect(server.cacheManager.isPinned(DERIVED_DATA_WILDCARD_PIN)).toBe(true);
+    const duringEvict = server.cacheManager.evict();
+    expect(duringEvict.skippedPinned).toContain('auto-scheme-derived');
+    expect(fs.existsSync(autoDerivedDir)).toBe(true);
+
+    releaseJob();
+    const streamRes = await fetch(`${server.url}/v1/jobs/${created.jobId}/stream`, {
+      headers: authHeaders,
+    });
+    const events = await readNdjsonStream(streamRes);
+    expect(events[events.length - 1]?.type).toBe('complete');
+
+    expect(server.cacheManager.isPinned(DERIVED_DATA_WILDCARD_PIN)).toBe(false);
+    expect(server.cacheManager.getStats().pinnedCount).toBe(0);
+
+    // Run eviction (or verify automatic post-job eviction already removed it)
+    fakeNow += 60_000;
+    server.cacheManager.evict();
+    expect(fs.existsSync(autoDerivedDir)).toBe(false);
+  });
+
+  test('resolveBackend() throwing transitions job to failed, emits terminal error NDJSON, clears timeout, and unpins caches', async () => {
+    const cacheDir = makeTempDir('openpeach-worker-resolve-err-');
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const server = trackServer(
+        startWorkerServer({
+          token: TEST_TOKEN,
+          port: 0,
+          cacheDir,
+          jobTimeoutMs: 5_000,
+          backend: () => {
+            throw new Error(`resolveBackend failed with secret ${TEST_TOKEN}`);
+          },
+        }),
+      );
+
+      const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}` };
+      const { archiveBytes, contentHash } = await createFixtureArchive({
+        'App.swift': 'struct BrokenBackend {}',
+      });
+
+      const form = new FormData();
+      form.set(
+        'metadata',
+        JSON.stringify({
+          contentHash,
+          request: { platform: 'ios', profile: false },
+        }),
+      );
+      form.set('archive', toBlob(archiveBytes), 'broken.tar.gz');
+
+      const createRes = await fetch(`${server.url}/v1/jobs`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: form,
+      });
+      expect(createRes.status).toBe(202);
+      const created = (await createRes.json()) as RemoteJobCreateResponse;
+
+      // Stream must receive a terminal error NDJSON frame with redacted token
+      const streamRes = await fetch(`${server.url}/v1/jobs/${created.jobId}/stream`, {
+        headers: authHeaders,
+      });
+      expect(streamRes.status).toBe(200);
+      const events = await readNdjsonStream(streamRes);
+      const terminal = events[events.length - 1];
+      expect(terminal?.type).toBe('error');
+      expect(terminal?.message).toContain('resolveBackend failed');
+      expect(terminal?.message).toContain('[REDACTED]');
+      expect(terminal?.message).not.toContain(TEST_TOKEN);
+
+      // GET /v1/jobs/:id must reflect failed status with redacted error
+      const statusRes = await fetch(`${server.url}/v1/jobs/${created.jobId}`, {
+        headers: authHeaders,
+      });
+      expect(statusRes.status).toBe(200);
+      const statusJson = (await statusRes.json()) as RemoteJobStatusResponse;
+      expect(statusJson.status).toBe('failed');
+      expect(statusJson.error).toContain('resolveBackend failed');
+      expect(statusJson.error).not.toContain(TEST_TOKEN);
+
+      // All pins (workspace hash + DerivedData pin) must be cleanly released
+      expect(server.cacheManager.isPinned(contentHash)).toBe(false);
+      expect(server.cacheManager.isPinned(DERIVED_DATA_WILDCARD_PIN)).toBe(false);
+      expect(server.cacheManager.getStats().pinnedCount).toBe(0);
+
+      // Yield microtasks/macrotasks briefly to ensure no unhandled rejection escaped pumpQueue()
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

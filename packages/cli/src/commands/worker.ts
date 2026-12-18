@@ -54,6 +54,7 @@ export const DEFAULT_MAX_UPLOAD_MB = 100;
 export const DEFAULT_JOB_TIMEOUT_MS = 600_000;
 export const DEFAULT_WORKER_CONCURRENCY = 1;
 export const WORKSPACE_READY_MARKER = '.ready';
+export const DERIVED_DATA_WILDCARD_PIN = '*:derived-data' as const;
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const JOB_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -375,9 +376,18 @@ export class WorkspaceCacheManager {
     return results;
   }
 
+  private isEntryPinned(entry: ScannedCacheEntry): boolean {
+    if (this.isPinned(entry.key)) return true;
+    if (entry.kind === 'derived-data' && this.isPinned(DERIVED_DATA_WILDCARD_PIN)) {
+      return true;
+    }
+    return false;
+  }
+
   /**
    * Runs TTL eviction followed by oldest-first LRU eviction until total disk usage
-   * is within `maxCacheBytes`. Never evicts any pinned key.
+   * is within `maxCacheBytes`. Never evicts any pinned key (or any `derived-data/`
+   * entry while `DERIVED_DATA_WILDCARD_PIN` is active).
    */
   evict(): CacheEvictionResult {
     const currentNow = this.now();
@@ -392,7 +402,7 @@ export class WorkspaceCacheManager {
     for (const entry of entries) {
       const ageMs = currentNow - entry.lastAccessedMs;
       if (this.ttlMs >= 0 && ageMs > this.ttlMs) {
-        if (this.isPinned(entry.key)) {
+        if (this.isEntryPinned(entry)) {
           skippedPinned.push(entry.key);
           surviving.push(entry);
         } else {
@@ -410,7 +420,7 @@ export class WorkspaceCacheManager {
     let totalBytes = surviving.reduce((sum, e) => sum + e.sizeBytes, 0);
     if (totalBytes > this.maxCacheBytes) {
       const candidates = surviving
-        .filter((e) => !this.isPinned(e.key))
+        .filter((e) => !this.isEntryPinned(e))
         .sort((a, b) => {
           if (a.lastAccessedMs !== b.lastAccessedMs) {
             return a.lastAccessedMs - b.lastAccessedMs;
@@ -430,7 +440,7 @@ export class WorkspaceCacheManager {
       // Record any pinned entries that remain when still over budget
       if (totalBytes > this.maxCacheBytes) {
         for (const entry of surviving) {
-          if (this.isPinned(entry.key) && !skippedPinned.includes(entry.key)) {
+          if (this.isEntryPinned(entry) && !skippedPinned.includes(entry.key)) {
             skippedPinned.push(entry.key);
           }
         }
@@ -560,7 +570,7 @@ function getArtifactMimeType(fileName: string): string {
 
 export type WorkerBackendFactory =
   | NativeVerifyBackend
-  | (() => NativeVerifyBackend);
+  | (() => NativeVerifyBackend | Promise<NativeVerifyBackend>);
 
 export interface WorkerServerOptions {
   token: string;
@@ -740,6 +750,140 @@ function normalizeJobCreateBody(raw: unknown): {
   return { contentHash: rawHash, request };
 }
 
+const LOCKFILE_CANDIDATES = [
+  'Package.resolved',
+  'Podfile.lock',
+  'bun.lock',
+  'package-lock.json',
+  'yarn.lock',
+  'pnpm-lock.yaml',
+  'Cartfile.resolved',
+] as const;
+
+interface DetectedXcodeTarget {
+  kind: 'workspace' | 'project';
+  path: string;
+  buildRootDir: string;
+  projectFileName: string;
+}
+
+function findXcodeTargetInDir(dir: string): DetectedXcodeTarget | null {
+  if (!fs.existsSync(dir)) return null;
+  let entries: string[];
+  try {
+    entries = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .map((e) => e.name)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  } catch {
+    return null;
+  }
+
+  const workspaces = entries.filter(
+    (name) => name.endsWith('.xcworkspace') && !name.startsWith('.'),
+  );
+  if (workspaces.length > 0) {
+    const chosen = workspaces[0]!;
+    return {
+      kind: 'workspace',
+      path: path.join(dir, chosen),
+      buildRootDir: dir,
+      projectFileName: chosen,
+    };
+  }
+
+  const projects = entries.filter(
+    (name) => name.endsWith('.xcodeproj') && !name.startsWith('.'),
+  );
+  if (projects.length > 0) {
+    const nonPods = projects.filter((name) => name.toLowerCase() !== 'pods.xcodeproj');
+    const chosen = (nonPods[0] ?? projects[0])!;
+    return {
+      kind: 'project',
+      path: path.join(dir, chosen),
+      buildRootDir: dir,
+      projectFileName: chosen,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Resolves the logical DerivedData cache key for an iOS job when both an Xcode
+ * target (`.xcworkspace` / `.xcodeproj`) and an explicit scheme are available.
+ * Uses the exact same SHA-256 identity formula as `IosNativeVerifyBackend`
+ * without eagerly importing `native-ios-backend.ts` (keeping the worker daemon
+ * free of optional heavy transitive deps at startup).
+ * Returns `null` when the scheme will be auto-detected at build time or no Xcode
+ * target exists in the workspace, allowing the worker to fall back to
+ * `DERIVED_DATA_WILDCARD_PIN`.
+ */
+export function resolveJobDerivedDataKey(
+  workspaceDir: string,
+  request: Pick<NativeVerifyRequest, 'platform' | 'scheme'>,
+): string | null {
+  if (request.platform !== 'ios') return null;
+  const scheme = request.scheme?.trim();
+  if (!scheme) return null;
+
+  const absDir = path.resolve(workspaceDir);
+  const target =
+    findXcodeTargetInDir(absDir) ?? findXcodeTargetInDir(path.join(absDir, 'ios'));
+  if (!target) return null;
+
+  const hash = createHash('sha256');
+  let foundAny = false;
+  const candidatePaths: Array<{ label: string; absPath: string }> = [];
+
+  for (const name of LOCKFILE_CANDIDATES) {
+    candidatePaths.push({ label: name, absPath: path.join(absDir, name) });
+  }
+  if (path.resolve(target.buildRootDir) !== absDir) {
+    for (const name of LOCKFILE_CANDIDATES) {
+      candidatePaths.push({
+        label: `ios/${name}`,
+        absPath: path.join(target.buildRootDir, name),
+      });
+    }
+  }
+  const spmResolved =
+    target.kind === 'workspace'
+      ? path.join(target.path, 'xcshareddata', 'swiftpm', 'Package.resolved')
+      : path.join(
+          target.path,
+          'project.xcworkspace',
+          'xcshareddata',
+          'swiftpm',
+          'Package.resolved',
+        );
+  candidatePaths.push({ label: 'swiftpm/Package.resolved', absPath: spmResolved });
+
+  for (const item of candidatePaths) {
+    if (!fs.existsSync(item.absPath)) continue;
+    try {
+      const stat = fs.lstatSync(item.absPath);
+      if (!stat.isFile()) continue;
+      hash.update(item.label);
+      hash.update('\0');
+      hash.update(fs.readFileSync(item.absPath));
+      hash.update('\0');
+      foundAny = true;
+    } catch {
+      // Ignore unreadable candidate lockfile
+    }
+  }
+
+  if (!foundAny) {
+    hash.update('no-lockfile');
+  }
+
+  const lockfileHash = hash.digest('hex');
+  return createHash('sha256')
+    .update(`${target.projectFileName}:${scheme}:iphonesimulator:${lockfileHash}`)
+    .digest('hex');
+}
+
 export function startWorkerServer(options: WorkerServerOptions): RunningWorkerServer {
   const token = assertValidWorkerToken(options.token);
   const host = options.host ?? DEFAULT_WORKER_HOST;
@@ -883,11 +1027,15 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
         message: job.error,
         timestampMs: Date.now(),
       });
+      unpinJob(job);
       return;
     }
 
     job.status = 'running';
     cacheManager.touch(job.contentHash);
+    if (job.pinnedDerivedKey && job.pinnedDerivedKey !== DERIVED_DATA_WILDCARD_PIN) {
+      cacheManager.touch(job.pinnedDerivedKey);
+    }
     fs.mkdirSync(job.artifactsDir, { recursive: true });
 
     const effectiveTimeoutMs = Math.min(
@@ -904,8 +1052,6 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
     }, effectiveTimeoutMs);
     timeoutHandle.unref?.();
 
-    const backend = await resolveBackend();
-
     const verifyReq: NativeVerifyRequest = {
       ...job.request,
       projectDir: job.workspaceDir,
@@ -913,23 +1059,32 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       timeoutMs: effectiveTimeoutMs,
     };
 
-    const abortPromise = new Promise<never>((_, reject) => {
-      if (job.abortController.signal.aborted) {
-        reject(new Error(timedOut ? `Job timed out after ${effectiveTimeoutMs}ms` : 'Job cancelled'));
-        return;
-      }
-      job.abortController.signal.addEventListener(
-        'abort',
-        () => {
-          reject(
-            new Error(timedOut ? `Job timed out after ${effectiveTimeoutMs}ms` : 'Job cancelled'),
-          );
-        },
-        { once: true },
-      );
-    });
-
     try {
+      const backend = await resolveBackend();
+
+      if (job.abortController.signal.aborted) {
+        throw new Error(timedOut ? `Job timed out after ${effectiveTimeoutMs}ms` : 'Job cancelled');
+      }
+
+      const abortPromise = new Promise<never>((_, reject) => {
+        if (job.abortController.signal.aborted) {
+          reject(new Error(timedOut ? `Job timed out after ${effectiveTimeoutMs}ms` : 'Job cancelled'));
+          return;
+        }
+        job.abortController.signal.addEventListener(
+          'abort',
+          () => {
+            reject(
+              new Error(timedOut ? `Job timed out after ${effectiveTimeoutMs}ms` : 'Job cancelled'),
+            );
+          },
+          { once: true },
+        );
+      });
+      abortPromise.catch(() => {
+        // Prevent unhandled rejection if abort fires after Promise.race settles
+      });
+
       const verifyFn = backend.verify.bind(backend) as (
         req: NativeVerifyRequest,
         onProgress?: (evt: NativeVerifyProgressEvent) => void,
@@ -1001,6 +1156,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       });
     } finally {
       clearTimeout(timeoutHandle);
+      unpinJob(job);
     }
   };
 
@@ -1364,6 +1520,13 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
     const artifactsDir = path.join(cacheManager.jobsDir, jobId, 'artifacts');
     fs.mkdirSync(artifactsDir, { recursive: true });
 
+    const pinnedDerivedKey =
+      resolveJobDerivedDataKey(workspaceDir, requestSpec) ?? DERIVED_DATA_WILDCARD_PIN;
+    cacheManager.pin(pinnedDerivedKey);
+    if (pinnedDerivedKey !== DERIVED_DATA_WILDCARD_PIN) {
+      cacheManager.touch(pinnedDerivedKey);
+    }
+
     const job: WorkerJobRecord = {
       jobId,
       contentHash,
@@ -1376,6 +1539,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       subscribers: new Set(),
       abortController: new AbortController(),
       artifacts: [],
+      pinnedDerivedKey,
       unpinned: false,
     };
 
