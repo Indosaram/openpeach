@@ -176,6 +176,8 @@ export {
   DEVICE_PRESETS,
   DEFAULT_DEVICE_PRESET_ID,
   VALID_DEVICE_PRESET_IDS,
+  IOS_NAVIGATION_BAR_MEASUREMENTS,
+  REFERENCE_DEVICE_METRICS,
   UnknownDevicePresetError,
   isDevicePresetId,
   resolveDevicePreset,
@@ -190,6 +192,9 @@ export type {
   DeviceHomeIndicatorSpec,
   DeviceSplitViewSpec,
   DevicePreset,
+  IOSNavigationBarMeasurement,
+  ReferenceDeviceId,
+  ReferenceDeviceMetrics,
 } from './device-presets.ts';
 
 export {
@@ -203,6 +208,11 @@ export {
   buildDeviceStatusBar,
   buildDeviceChromeOverlay,
   IOS_TAB_BAR_HEIGHT,
+  ELEMENTS_HEADER_BAR_HEIGHT_PT,
+  ELEMENTS_HEADER_LANDSCAPE_BAR_HEIGHT_PT,
+  ELEMENTS_HEADER_PAD_BAR_HEIGHT_PT,
+  ELEMENTS_HEADER_MODAL_BAR_HEIGHT_PT,
+  resolveNavigationHeaderMetrics,
   buildIOSTabBar,
   buildIOSBackdrop,
   buildIOSSheetCard,
@@ -211,6 +221,10 @@ export {
 export type {
   IOSStatusBarOptions,
   DeviceChromeOptions,
+  NavigationHeaderKind,
+  NavigationHeaderPresentation,
+  NavigationHeaderMetricsOptions,
+  NavigationHeaderMetrics,
   IOSTabBarItem,
   IOSTabBarOptions,
   IOSBackdropOptions,

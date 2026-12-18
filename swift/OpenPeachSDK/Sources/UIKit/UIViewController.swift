@@ -1,6 +1,18 @@
 import CoreGraphics
 import Foundation
 
+/// Presentation styles mirroring UIKit `UIModalPresentationStyle`.
+public enum UIModalPresentationStyle: Int, Equatable, Hashable, Sendable {
+    case fullScreen = 0
+    case pageSheet = 1
+    case formSheet = 2
+    case currentContext = 3
+    case custom = 4
+    case overFullScreen = 5
+    case overCurrentContext = 6
+    case automatic = -2
+}
+
 /// Clean-room UIViewController with lazy view loading, lifecycle callbacks, and child containment.
 @MainActor
 open class UIViewController: UIResponder, UITraitEnvironment {
@@ -11,6 +23,7 @@ open class UIViewController: UIResponder, UITraitEnvironment {
     public private(set) var children: [UIViewController] = []
 
     open var title: String?
+    open var modalPresentationStyle: UIModalPresentationStyle = .automatic
 
     open var additionalSafeAreaInsets: UIEdgeInsets = .zero {
         didSet {

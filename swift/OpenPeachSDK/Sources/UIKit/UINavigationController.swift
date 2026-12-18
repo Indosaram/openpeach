@@ -92,6 +92,15 @@ open class UINavigationController: UIViewController {
         }
     }
 
+    /// When true, the navigation bar overlays the top of the content container without pushing content down
+    /// (mirroring `headerTransparent: true` / transparent `UINavigationBarAppearance`).
+    open var isNavigationBarTransparent: Bool = false {
+        didSet {
+            guard isNavigationBarTransparent != oldValue else { return }
+            viewIfLoaded?.setNeedsLayout()
+        }
+    }
+
     open var viewControllers: [UIViewController] {
         get { _viewControllers }
         set { setViewControllers(newValue, animated: false) }
@@ -299,7 +308,9 @@ open class UINavigationController: UIViewController {
     private func _layoutNavigationHierarchy() {
         guard let rootView = viewIfLoaded else { return }
         let bounds = rootView.bounds
-        let topSafe = rootView.safeAreaInsets.top
+        let isSheet = modalPresentationStyle == .pageSheet || modalPresentationStyle == .formSheet
+        let topSafe: CGFloat = isSheet ? 0 : rootView.safeAreaInsets.top
+        navigationBar.isModalSheet = isSheet
 
         let barHeight: CGFloat
         if isNavigationBarHidden {
@@ -312,7 +323,9 @@ open class UINavigationController: UIViewController {
             navigationBar.layoutIfNeeded()
         }
 
-        let contentY = topSafe + barHeight
+        // Opaque navigation bar consumes top safe area; hidden or transparent bar lets content start at y = 0
+        // so UIView.safeAreaInsets propagates topSafe once without double-counting.
+        let contentY: CGFloat = (isNavigationBarHidden || isNavigationBarTransparent) ? 0 : (topSafe + barHeight)
         let contentH = max(0, bounds.height - contentY)
         _contentContainerView.frame = CGRect(x: 0, y: contentY, width: bounds.width, height: contentH)
 
