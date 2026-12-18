@@ -97,6 +97,16 @@ import {
   type SwiftWasmLandmarksHandle,
   type WasmByteCacheStore,
 } from '../../core/src/swiftwasm-runtime.ts';
+import {
+  DeferredPackLoader,
+  DeferredPackVersionMismatchError,
+  DeferredPackIntegrityError,
+  DeferredPackRangeError,
+  computeBrowserSha256Hex,
+  type DeferredPackFetchMetrics,
+  type DeferredPackLoaderOptions,
+  type DeferredPackManifest,
+} from '../../core/src/deferred-pack-client.ts';
 import { SceneCommitApplier, type ResolvedImage } from '../../core/src/scene-commit.ts';
 import { OP_TOUCH_PHASE, type ScreenOrientation } from '../../core/src/scene-commit-format.ts';
 import * as ReactNativeRuntime from '../../react-native/src/index.ts';
@@ -5096,6 +5106,12 @@ export async function createBrowserStaticSwiftWasmRuntime(
   };
 }
 
+export function createDeferredPackLoader(
+  options?: DeferredPackLoaderOptions
+): DeferredPackLoader {
+  return new DeferredPackLoader(options);
+}
+
 export interface BrowserFrameworkRuntimeOptions {
   wasmUrl?: string;
   wasmBytes?: ArrayBuffer | Uint8Array;
@@ -5116,6 +5132,12 @@ export interface BrowserFrameworkRuntimeOptions {
   resolveImage?: (imageId: number) => ResolvedImage | null | undefined;
   resolveImageInfo?: (name: string) => SwiftWasmImageInfoEntry | null | undefined;
   registerFont?: (bytes: Uint8Array) => string | null | undefined;
+  /** Optional Phase B HTTP Range deferred pack loader instance. */
+  deferredPackLoader?: DeferredPackLoader;
+  /** Optional manifest URL to instantiate a `DeferredPackLoader` on demand (e.g. `/sdk/manifest.json`). */
+  deferredPackManifestUrl?: string;
+  /** Optional expected manifest SHA-256 hash to guard against stale/mismatched deferred packs. */
+  expectedDeferredPackManifestSha256?: string;
 }
 
 /**
@@ -5149,6 +5171,19 @@ export async function createBrowserFrameworkRuntime(
       resolveImage: options.resolveImage,
     });
 
+  const deferredPackLoader =
+    options.deferredPackLoader ??
+    (options.deferredPackManifestUrl
+      ? new DeferredPackLoader({
+          manifestUrl: options.deferredPackManifestUrl,
+          expectedManifestSha256: options.expectedDeferredPackManifestSha256,
+        })
+      : undefined);
+
+  if (deferredPackLoader && typeof window !== 'undefined') {
+    (window as any).__OPENPEACH_DEFERRED_PACK_LOADER__ = deferredPackLoader;
+  }
+
   const wasmHandle = await instantiateSwiftWasmApp({
     wasmModule: options.wasmModule,
     wasmBytes: options.wasmBytes,
@@ -5164,6 +5199,7 @@ export async function createBrowserFrameworkRuntime(
     clockNow: options.clockNow,
     resolveImageInfo: options.resolveImageInfo,
     registerFont: options.registerFont,
+    deferredPackLoader,
   });
 
   // Flush the initial run-loop turn so the SDK commits its first layer tree.
@@ -5255,6 +5291,15 @@ export async function createBrowserFrameworkRuntime(
   return {
     commitApplier,
     wasmHandle,
+    deferredPackLoader,
+    async loadDeferredChunk(entryName: string): Promise<Uint8Array> {
+      if (!deferredPackLoader) {
+        throw new Error(
+          `No DeferredPackLoader configured for runtime; cannot load deferred chunk "${entryName}".`
+        );
+      }
+      return deferredPackLoader.fetchChunk(entryName);
+    },
     bootTelemetry: wasmHandle.getBootTelemetry(),
     getSnapshot(presentationTime?: number): BrowserRenderResult {
       return buildFrame(presentationTime);
@@ -5353,6 +5398,12 @@ if (typeof window !== 'undefined') {
     createBrowserScrollController,
     createIndexedDBWasmByteCache,
     loadSwiftWasmWithCache,
+    DeferredPackLoader,
+    createDeferredPackLoader,
+    DeferredPackVersionMismatchError,
+    DeferredPackIntegrityError,
+    DeferredPackRangeError,
+    computeBrowserSha256Hex,
     WASM_CACHE_DB_NAME,
     WASM_CACHE_STORE_NAME,
     MockPanelController,

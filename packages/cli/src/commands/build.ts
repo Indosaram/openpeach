@@ -583,6 +583,7 @@ export function createBrowserRuntimeSplitPlugin(
                 export const sanitizePreviewId = (id) => String(id || 'default').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
                 export const createDefaultOpenPeachHostImports = () => ({});
                 export const createIndexedDBWasmByteCache = () => null;
+                export const instantiateSwiftWasmApp = async () => { throw new Error('SwiftWasm runtime excluded from RN static bundle'); };
                 export const instantiateSwiftWasmLandmarks = async () => { throw new Error('SwiftWasm runtime excluded from RN static bundle'); };
                 export const loadSwiftWasmWithCache = async () => { throw new Error('SwiftWasm runtime excluded from RN static bundle'); };
               `,

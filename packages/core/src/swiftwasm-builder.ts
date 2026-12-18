@@ -46,20 +46,39 @@ import {
   type WasmOptMode,
 } from './swiftwasm-shrink.ts';
 import { generateAssetSymbolsSwift } from './xcassets-codegen.ts';
+import {
+  detectEmbeddedSwiftIncompatibilities,
+  EMBEDDED_SWIFT_SDK,
+  generateEmbeddedPackageSwift,
+  isEmbeddedSwiftSdkAvailable,
+  normalizeSwiftWasmProfile,
+  validateEmbeddedWasmCAbiBoundary,
+  type EmbeddedCompatibilityReport,
+  type EmbeddedFallbackDiagnostic,
+  type SwiftWasmBuildProfile,
+} from './swiftwasm-embedded.ts';
 
 export {
   buildSdkLinkManifest,
   canUseDirectSdkLink,
+  detectEmbeddedSwiftIncompatibilities,
   detectMacroPluginUsage,
+  EMBEDDED_SWIFT_SDK,
   extractSwiftImports,
+  isEmbeddedSwiftSdkAvailable,
+  normalizeSwiftWasmProfile,
   OPENPEACH_SDK_DEPENDENCY_GRAPH,
   readSdkLinkManifest,
   resolveRequiredOpenPeachSdkProducts,
   resolveWasmLdBinary,
   resolveWasmOptBinary,
   SDK_LINK_MANIFEST_FILENAME,
+  validateEmbeddedWasmCAbiBoundary,
   WASM_OPT_OZ_FLAGS,
+  type EmbeddedCompatibilityReport,
+  type EmbeddedFallbackDiagnostic,
   type SdkLinkManifest,
+  type SwiftWasmBuildProfile,
   type WasmOptMode,
 };
 
@@ -294,6 +313,8 @@ export interface BuildSwiftWasmOptions {
   forceRebuild?: boolean;
   /** Override Swift SDK identifier (defaults to `swift-6.4.3-RELEASE_wasm`). */
   swiftSdk?: string;
+  /** Optional Phase B opt-in build profile (`'full'` default, or `'embedded'` for `swift-6.4.3-RELEASE_wasm-embedded`). */
+  profile?: SwiftWasmBuildProfile;
   /** Override detected Swift language mode for the app target (`'v5'` or `'v6'`). */
   swiftLanguageMode?: SwiftLanguageMode;
   /** Optional explicit pipeline override (`'framework'` or `'legacy'`); defaults to scanner capability + `OPENPEACH_PIPELINE`. */
@@ -513,6 +534,12 @@ export interface SwiftWasmBuildResult {
   linkMode?: 'direct-manifest' | 'swiftpm' | 'cache';
   /** Whether post-link `wasm-opt -Oz` ran on this build output. */
   wasmOptApplied?: boolean;
+  /** Effective SwiftWasm build profile that produced the `.wasm` (`'full'` or `'embedded'`). */
+  buildProfile?: SwiftWasmBuildProfile;
+  /** Requested SwiftWasm build profile (`'full'` or `'embedded'`). */
+  requestedProfile?: SwiftWasmBuildProfile;
+  /** Structured diagnostic populated when `profile: 'embedded'` fell back cleanly to Phase A `'full'`. */
+  embeddedFallbackDiagnostic?: EmbeddedFallbackDiagnostic;
   scan: ScannedSwiftUIProject;
   /** Map of JSON resource filename -> absolute path in cache resources dir. */
   resourceFiles: Record<string, string>;
@@ -4044,6 +4071,516 @@ interface SwiftWasmBuildPlan {
 }
 
 /**
+ * Prepares and validates an opt-in Phase B Embedded Swift (`swift-6.4.3-RELEASE_wasm-embedded`)
+ * build plan, or returns a structured `EmbeddedFallbackDiagnostic` if the project uses
+ * full-runtime Swift features or the Embedded SDK is unavailable.
+ */
+interface EmbeddedBuildPlan {
+  workspaceRoot: string;
+  sharedCacheDir: string;
+  sharedCachePath: string;
+  embeddedCacheDir: string;
+  cachedWasmPath: string;
+  projectHash: string;
+  contentHash: string;
+  toolchainHash: string;
+  buildKey: string;
+  wasmOptMode: WasmOptMode;
+  lockPath: string;
+  lockOptions: BuildLockOptions;
+  scan: ScannedSwiftUIProject;
+  packageSwiftContent: string;
+  swiftBuildArgs: string[];
+  commandStr: string;
+  outWasmPath?: string;
+  forceRebuild?: boolean;
+  started: number;
+}
+
+type EmbeddedPlanAttempt =
+  | { kind: 'plan'; plan: EmbeddedBuildPlan }
+  | { kind: 'fallback'; diagnostic: EmbeddedFallbackDiagnostic };
+
+function planEmbeddedSwiftWasmBuild(
+  projectDir: string,
+  options: BuildSwiftWasmOptions
+): EmbeddedPlanAttempt {
+  const started = performance.now();
+  const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
+  const embeddedSdkDir = path.join(workspaceRoot, 'swift/OpenPeachEmbeddedSDK');
+  const swiftExec = resolveSwiftExecutable();
+
+  if (!fs.existsSync(path.join(embeddedSdkDir, 'Package.swift'))) {
+    return {
+      kind: 'fallback',
+      diagnostic: {
+        code: 'EMBEDDED_SDK_UNAVAILABLE',
+        reason: `OpenPeachEmbeddedSDK package not found at ${embeddedSdkDir}; falling back to Phase A (${DEFAULT_SWIFT_SDK}).`,
+        details: [`Missing ${path.join(embeddedSdkDir, 'Package.swift')}`],
+        fallbackSdk: DEFAULT_SWIFT_SDK,
+      },
+    };
+  }
+
+  if (!isEmbeddedSwiftSdkAvailable(swiftExec)) {
+    return {
+      kind: 'fallback',
+      diagnostic: {
+        code: 'EMBEDDED_SDK_UNAVAILABLE',
+        reason: `Swift SDK "${EMBEDDED_SWIFT_SDK}" is not installed; falling back to Phase A (${DEFAULT_SWIFT_SDK}).`,
+        details: [`Run "swift sdk list" with ${swiftExec} to install ${EMBEDDED_SWIFT_SDK}.`],
+        fallbackSdk: DEFAULT_SWIFT_SDK,
+      },
+    };
+  }
+
+  const scan = scanSwiftUIProject(projectDir);
+  const importedModulesSet = new Set<string>();
+  for (const filePath of scan.swiftSources) {
+    try {
+      const content = fs.readFileSync(filePath, 'utf8');
+      for (const mod of extractSwiftImports(content)) {
+        importedModulesSet.add(mod);
+      }
+    } catch {
+      // ignore unreadable file
+    }
+  }
+  const importedModules = [...importedModulesSet];
+  const localPackageTargets = discoverLocalSwiftPackageTargets(scan.rootDir, new Set([TARGET_NAME]));
+  const discoveredTargets = discoverAvailableSdkTargets(workspaceRoot);
+  const resolvedExternal = resolveExternalSwiftDependencies(scan, discoveredTargets);
+
+  const compat = detectEmbeddedSwiftIncompatibilities({
+    swiftFiles: scan.swiftSources,
+    importedModules,
+    hasExternalDependencies: resolvedExternal.emittedDependencies.length > 0,
+    hasLocalPackageTargets: localPackageTargets.length > 0,
+  });
+
+  if (!compat.compatible) {
+    const primaryCode = compat.issues[0]!.code;
+    return {
+      kind: 'fallback',
+      diagnostic: {
+        code: primaryCode,
+        reason: `Project uses features unsupported by Embedded Swift (${EMBEDDED_SWIFT_SDK}); falling back cleanly to Phase A (${DEFAULT_SWIFT_SDK}).`,
+        details: compat.issues.map((i) => i.detail),
+        fallbackSdk: DEFAULT_SWIFT_SDK,
+      },
+    };
+  }
+
+  const cacheRoot = path.resolve(
+    options.cacheRoot ?? path.join(workspaceRoot, '.build/swiftwasm-cache')
+  );
+  const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, options.sharedCacheDir);
+  const projectHash = sha256Hex(scan.rootDir).slice(0, 12);
+  const embeddedCacheDir = path.join(cacheRoot, `${projectHash}-embedded`);
+  const cachedWasmPath = path.join(embeddedCacheDir, 'app.wasm');
+  const wasmOptMode = normalizeWasmOptMode(options.wasmOpt, options.env);
+  const compilerFlags = [...(options.compilerFlags ?? [])];
+
+  const packageSwiftContent = generateEmbeddedPackageSwift({
+    targetName: TARGET_NAME,
+    embeddedSdkPath: embeddedSdkDir,
+  });
+
+  // Hash embedded SDK sources so SDK updates cleanly invalidate cached embedded .wasm
+  const embeddedSdkFiles = collectSwiftFilesSorted(path.join(embeddedSdkDir, 'Sources'));
+  const embeddedSdkHash = createHash('sha256');
+  for (const f of embeddedSdkFiles) {
+    embeddedSdkHash.update(path.relative(embeddedSdkDir, f));
+    embeddedSdkHash.update(fs.readFileSync(f));
+  }
+  const sdkFingerprint = embeddedSdkHash.digest('hex');
+
+  const toolchainHash = sha256Hex(
+    `pipeline:embedded\nsdk:${EMBEDDED_SWIFT_SDK}\nembeddedSdk:${sdkFingerprint}\nbridge:${BRIDGE_GENERATOR_VERSION}\nwasmOpt:${wasmOptMode}\n`
+  );
+  const contentHash = computeSwiftWasmContentHash({
+    sourceSha256: scan.sourceSha256,
+    packageSwift: packageSwiftContent,
+    swiftSdk: EMBEDDED_SWIFT_SDK,
+    compilerFlags,
+    toolchainHash,
+  });
+  const sharedCachePath = path.join(sharedCacheDir, `${contentHash}.wasm`);
+  const buildKey = sha256Hex(
+    `${scan.sourceSha256}|${toolchainHash}|${EMBEDDED_SWIFT_SDK}|${sdkFingerprint}|${wasmOptMode}`
+  );
+
+  const swiftBuildArgs = [
+    swiftExec,
+    'build',
+    '-c',
+    'release',
+    '--package-path',
+    embeddedCacheDir,
+    '--swift-sdk',
+    EMBEDDED_SWIFT_SDK,
+    ...compilerFlags,
+  ];
+
+  return {
+    kind: 'plan',
+    plan: {
+      workspaceRoot,
+      sharedCacheDir,
+      sharedCachePath,
+      embeddedCacheDir,
+      cachedWasmPath,
+      projectHash,
+      contentHash,
+      toolchainHash,
+      buildKey,
+      wasmOptMode,
+      lockPath: path.join(sharedCacheDir, '.build.lock'),
+      lockOptions: {
+        timeoutMs: options.lockTimeoutMs,
+        staleMs: options.staleLockMs,
+        buildKey: contentHash,
+      },
+      scan,
+      packageSwiftContent,
+      swiftBuildArgs,
+      commandStr: swiftBuildArgs.join(' '),
+      outWasmPath: options.outWasmPath,
+      forceRebuild: options.forceRebuild,
+      started,
+    },
+  };
+}
+
+function stageEmbeddedSwiftPackage(plan: EmbeddedBuildPlan): Record<string, string> {
+  const targetSourcesDir = path.join(plan.embeddedCacheDir, 'Sources', TARGET_NAME);
+  fs.mkdirSync(targetSourcesDir, { recursive: true });
+  writeFileIfChanged(
+    path.join(plan.embeddedCacheDir, 'Package.swift'),
+    plan.packageSwiftContent
+  );
+
+  const stagedEntries = computeStagedSwiftRelativePaths(plan.scan.rootDir, plan.scan.swiftSources);
+  const expectedFiles = new Set<string>();
+  for (const entry of stagedEntries) {
+    const destPath = path.join(targetSourcesDir, entry.stagedRelPosix);
+    expectedFiles.add(destPath);
+    const content = fs.readFileSync(entry.absSrc, 'utf8');
+    writeFileIfChanged(destPath, content);
+  }
+  for (const existing of collectFilesRecursive(targetSourcesDir)) {
+    if (!expectedFiles.has(existing)) {
+      fs.rmSync(existing, { force: true });
+    }
+  }
+  return syncJsonResources(plan.embeddedCacheDir, plan.scan);
+}
+
+function finalizeEmbeddedBuildResult(
+  plan: EmbeddedBuildPlan,
+  wasmPath: string,
+  cacheHit: boolean,
+  wasmOptApplied: boolean,
+  resourceFiles: Record<string, string>
+): SwiftWasmBuildResult {
+  let finalWasmPath = wasmPath;
+  if (plan.outWasmPath) {
+    const resolvedOut = path.resolve(plan.outWasmPath);
+    fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+    fs.copyFileSync(wasmPath, resolvedOut);
+    finalWasmPath = resolvedOut;
+  }
+  const wasmBytesSize = fs.statSync(finalWasmPath).size;
+  return {
+    projectDir: plan.scan.rootDir,
+    projectHash: plan.projectHash,
+    cacheDir: plan.embeddedCacheDir,
+    wasmPath: finalWasmPath,
+    wasmBytesSize,
+    cacheHit,
+    durationMs: performance.now() - plan.started,
+    sourceSha256: plan.scan.sourceSha256,
+    toolchainHash: plan.toolchainHash,
+    buildKey: plan.buildKey,
+    contentHash: plan.contentHash,
+    sharedCachePath: plan.sharedCachePath,
+    appStructName: plan.scan.appStructName,
+    rootViewName: plan.scan.rootViewName,
+    pipeline: 'framework',
+    linkedSdkProducts: ['OpenPeachCommit', 'SwiftUI'],
+    linkMode: cacheHit ? 'cache' : 'swiftpm',
+    wasmOptApplied,
+    buildProfile: 'embedded',
+    requestedProfile: 'embedded',
+    scan: plan.scan,
+    resourceFiles,
+    discoveredSdkTargets: ['OpenPeachCommit', 'SwiftUI'],
+    appLanguageMode: 'v6',
+    resolvedExternalDependencies: {
+      emittedDependencies: [],
+      skippedDependencies: [],
+      shimmedDependencies: [],
+      diagnostics: [],
+    },
+    packageDiagnostics: [],
+  };
+}
+
+function locateEmbeddedBuiltWasm(embeddedCacheDir: string): string | null {
+  const releaseDir = path.join(embeddedCacheDir, '.build/release');
+  if (!fs.existsSync(releaseDir)) return null;
+  const wasmFile = fs
+    .readdirSync(releaseDir)
+    .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')));
+  return wasmFile ? path.join(releaseDir, wasmFile) : null;
+}
+
+function buildEmbeddedSwiftWasmSync(
+  plan: EmbeddedBuildPlan
+): { ok: true; result: SwiftWasmBuildResult } | { ok: false; diagnostic: EmbeddedFallbackDiagnostic } {
+  fs.mkdirSync(plan.sharedCacheDir, { recursive: true });
+  if (!plan.forceRebuild && hasValidWasmMagic(plan.sharedCachePath)) {
+    const resourceFiles = syncJsonResources(plan.embeddedCacheDir, plan.scan);
+    return {
+      ok: true,
+      result: finalizeEmbeddedBuildResult(
+        plan,
+        plan.sharedCachePath,
+        true,
+        plan.wasmOptMode !== 'off',
+        resourceFiles
+      ),
+    };
+  }
+
+  return withBuildLock(
+    plan.lockPath,
+    (lock) => {
+      if (!plan.forceRebuild && hasValidWasmMagic(plan.sharedCachePath)) {
+        const resourceFiles = syncJsonResources(plan.embeddedCacheDir, plan.scan);
+        return {
+          ok: true as const,
+          result: finalizeEmbeddedBuildResult(
+            plan,
+            plan.sharedCachePath,
+            true,
+            plan.wasmOptMode !== 'off',
+            resourceFiles
+          ),
+        };
+      }
+      const resourceFiles = stageEmbeddedSwiftPackage(plan);
+      lock.refresh();
+      const proc = Bun.spawnSync(plan.swiftBuildArgs, {
+        cwd: plan.workspaceRoot,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      lock.refresh();
+      const stdout = new TextDecoder().decode(proc.stdout);
+      const stderr = new TextDecoder().decode(proc.stderr);
+      if (proc.exitCode !== 0) {
+        const combined = [stderr, stdout].filter(Boolean).join('\n');
+        const firstLine = combined.trim().split('\n')[0] || `exit ${proc.exitCode}`;
+        return {
+          ok: false as const,
+          diagnostic: {
+            code: 'EMBEDDED_COMPILE_FAILED',
+            reason: `Embedded Swift (${EMBEDDED_SWIFT_SDK}) compilation failed; falling back cleanly to Phase A (${DEFAULT_SWIFT_SDK}).`,
+            details: [firstLine],
+            fallbackSdk: DEFAULT_SWIFT_SDK,
+          },
+        };
+      }
+
+      const builtWasm = locateEmbeddedBuiltWasm(plan.embeddedCacheDir);
+      if (!builtWasm || !hasValidWasmMagic(builtWasm)) {
+        return {
+          ok: false as const,
+          diagnostic: {
+            code: 'EMBEDDED_COMPILE_FAILED',
+            reason: `Embedded Swift build produced no valid .wasm output; falling back to Phase A (${DEFAULT_SWIFT_SDK}).`,
+            details: [`Missing valid .wasm under ${path.join(plan.embeddedCacheDir, '.build/release')}`],
+            fallbackSdk: DEFAULT_SWIFT_SDK,
+          },
+        };
+      }
+
+      let wasmOptApplied = false;
+      if (plan.wasmOptMode !== 'off') {
+        const optRes = runWasmOptSync(builtWasm, builtWasm, plan.workspaceRoot);
+        wasmOptApplied = optRes.applied;
+        lock.refresh();
+      }
+
+      const cAbiCheck = validateEmbeddedWasmCAbiBoundary(new Uint8Array(fs.readFileSync(builtWasm)));
+      if (!cAbiCheck.valid) {
+        return {
+          ok: false as const,
+          diagnostic: {
+            code: 'EMBEDDED_COMPILE_FAILED',
+            reason: `Embedded Swift .wasm failed strict C-ABI boundary check; falling back to Phase A (${DEFAULT_SWIFT_SDK}).`,
+            details: [
+              ...(cAbiCheck.missingRequiredExports.length > 0
+                ? [`Missing C-ABI exports: ${cAbiCheck.missingRequiredExports.join(', ')}`]
+                : []),
+              ...(cAbiCheck.disallowedImportModules.length > 0
+                ? [`Disallowed import modules: ${cAbiCheck.disallowedImportModules.join(', ')}`]
+                : []),
+            ],
+            fallbackSdk: DEFAULT_SWIFT_SDK,
+          },
+        };
+      }
+
+      const uniqueSuffix = `${process.pid}.${Date.now()}`;
+      const tmpShared = `${plan.sharedCachePath}.tmp.${uniqueSuffix}`;
+      copyFileFastSync(builtWasm, tmpShared);
+      fs.renameSync(tmpShared, plan.sharedCachePath);
+      const tmpWasm = `${plan.cachedWasmPath}.tmp.${uniqueSuffix}`;
+      copyFileFastSync(plan.sharedCachePath, tmpWasm);
+      fs.renameSync(tmpWasm, plan.cachedWasmPath);
+
+      return {
+        ok: true as const,
+        result: finalizeEmbeddedBuildResult(
+          plan,
+          plan.sharedCachePath,
+          false,
+          wasmOptApplied,
+          resourceFiles
+        ),
+      };
+    },
+    plan.lockOptions
+  );
+}
+
+async function buildEmbeddedSwiftWasmAsync(
+  plan: EmbeddedBuildPlan
+): Promise<
+  { ok: true; result: SwiftWasmBuildResult } | { ok: false; diagnostic: EmbeddedFallbackDiagnostic }
+> {
+  fs.mkdirSync(plan.sharedCacheDir, { recursive: true });
+  if (!plan.forceRebuild && hasValidWasmMagic(plan.sharedCachePath)) {
+    const resourceFiles = syncJsonResources(plan.embeddedCacheDir, plan.scan);
+    return {
+      ok: true,
+      result: finalizeEmbeddedBuildResult(
+        plan,
+        plan.sharedCachePath,
+        true,
+        plan.wasmOptMode !== 'off',
+        resourceFiles
+      ),
+    };
+  }
+
+  return withBuildLockAsync(
+    plan.lockPath,
+    async () => {
+      if (!plan.forceRebuild && hasValidWasmMagic(plan.sharedCachePath)) {
+        const resourceFiles = syncJsonResources(plan.embeddedCacheDir, plan.scan);
+        return {
+          ok: true as const,
+          result: finalizeEmbeddedBuildResult(
+            plan,
+            plan.sharedCachePath,
+            true,
+            plan.wasmOptMode !== 'off',
+            resourceFiles
+          ),
+        };
+      }
+      const resourceFiles = stageEmbeddedSwiftPackage(plan);
+      const proc = Bun.spawn(plan.swiftBuildArgs, {
+        cwd: plan.workspaceRoot,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+
+      if (exitCode !== 0) {
+        const combined = [stderr, stdout].filter(Boolean).join('\n');
+        const firstLine = combined.trim().split('\n')[0] || `exit ${exitCode}`;
+        return {
+          ok: false as const,
+          diagnostic: {
+            code: 'EMBEDDED_COMPILE_FAILED',
+            reason: `Embedded Swift (${EMBEDDED_SWIFT_SDK}) compilation failed; falling back cleanly to Phase A (${DEFAULT_SWIFT_SDK}).`,
+            details: [firstLine],
+            fallbackSdk: DEFAULT_SWIFT_SDK,
+          },
+        };
+      }
+
+      const builtWasm = locateEmbeddedBuiltWasm(plan.embeddedCacheDir);
+      if (!builtWasm || !hasValidWasmMagic(builtWasm)) {
+        return {
+          ok: false as const,
+          diagnostic: {
+            code: 'EMBEDDED_COMPILE_FAILED',
+            reason: `Embedded Swift build produced no valid .wasm output; falling back to Phase A (${DEFAULT_SWIFT_SDK}).`,
+            details: [`Missing valid .wasm under ${path.join(plan.embeddedCacheDir, '.build/release')}`],
+            fallbackSdk: DEFAULT_SWIFT_SDK,
+          },
+        };
+      }
+
+      let wasmOptApplied = false;
+      if (plan.wasmOptMode !== 'off') {
+        const optRes = await runWasmOptAsync(builtWasm, builtWasm, plan.workspaceRoot);
+        wasmOptApplied = optRes.applied;
+      }
+
+      const cAbiCheck = validateEmbeddedWasmCAbiBoundary(new Uint8Array(fs.readFileSync(builtWasm)));
+      if (!cAbiCheck.valid) {
+        return {
+          ok: false as const,
+          diagnostic: {
+            code: 'EMBEDDED_COMPILE_FAILED',
+            reason: `Embedded Swift .wasm failed strict C-ABI boundary check; falling back to Phase A (${DEFAULT_SWIFT_SDK}).`,
+            details: [
+              ...(cAbiCheck.missingRequiredExports.length > 0
+                ? [`Missing C-ABI exports: ${cAbiCheck.missingRequiredExports.join(', ')}`]
+                : []),
+              ...(cAbiCheck.disallowedImportModules.length > 0
+                ? [`Disallowed import modules: ${cAbiCheck.disallowedImportModules.join(', ')}`]
+                : []),
+            ],
+            fallbackSdk: DEFAULT_SWIFT_SDK,
+          },
+        };
+      }
+
+      const uniqueSuffix = `${process.pid}.${Date.now()}`;
+      const tmpShared = `${plan.sharedCachePath}.tmp.${uniqueSuffix}`;
+      copyFileFastSync(builtWasm, tmpShared);
+      fs.renameSync(tmpShared, plan.sharedCachePath);
+      const tmpWasm = `${plan.cachedWasmPath}.tmp.${uniqueSuffix}`;
+      copyFileFastSync(plan.sharedCachePath, tmpWasm);
+      fs.renameSync(tmpWasm, plan.cachedWasmPath);
+
+      return {
+        ok: true as const,
+        result: finalizeEmbeddedBuildResult(
+          plan,
+          plan.sharedCachePath,
+          false,
+          wasmOptApplied,
+          resourceFiles
+        ),
+      };
+    },
+    plan.lockOptions
+  );
+}
+
+/**
  * Builds a SwiftUI or UIKit project to `.wasm`. Blocks the calling thread for the whole compile
  * (minutes on a cold cache); async callers should use {@link buildSwiftWasmProjectAsync}.
  */
@@ -4051,9 +4588,45 @@ export function buildSwiftWasmProject(
   projectDir: string,
   options: BuildSwiftWasmOptions = {}
 ): SwiftWasmBuildResult {
-  const plan = planSwiftWasmBuild(projectDir, options);
+  const requestedProfile = normalizeSwiftWasmProfile(
+    options.profile,
+    options.swiftSdk,
+    options.env
+  );
+  let fallbackDiagnostic: EmbeddedFallbackDiagnostic | undefined;
+
+  if (requestedProfile === 'embedded') {
+    const attempt = planEmbeddedSwiftWasmBuild(projectDir, options);
+    if (attempt.kind === 'plan') {
+      const embeddedOut = buildEmbeddedSwiftWasmSync(attempt.plan);
+      if (embeddedOut.ok) {
+        return embeddedOut.result;
+      }
+      fallbackDiagnostic = embeddedOut.diagnostic;
+    } else {
+      fallbackDiagnostic = attempt.diagnostic;
+    }
+  }
+
+  const effectiveOptions: BuildSwiftWasmOptions = fallbackDiagnostic
+    ? {
+        ...options,
+        profile: 'full',
+        swiftSdk:
+          options.swiftSdk === EMBEDDED_SWIFT_SDK ? DEFAULT_SWIFT_SDK : options.swiftSdk,
+      }
+    : options;
+
+  const plan = planSwiftWasmBuild(projectDir, effectiveOptions);
+  const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
+    ...res,
+    buildProfile: 'full',
+    requestedProfile,
+    ...(fallbackDiagnostic ? { embeddedFallbackDiagnostic: fallbackDiagnostic } : {}),
+  });
+
   const hit = plan.cachedHit();
-  if (hit) return hit;
+  if (hit) return attachProfile(hit);
 
   // Ensure prebuilt OpenPeachSDK cache before acquiring the app build lock (separate lock file)
   const sdkPrebuilt = plan.sdkPrebuiltOptions
@@ -4061,7 +4634,7 @@ export function buildSwiftWasmProject(
     : undefined;
 
   // Cache miss: acquire cross-process build lock so parallel builds never contend
-  return withBuildLock(
+  return attachProfile(withBuildLock(
     plan.lockPath,
     (lock) => {
       const lockedHit = plan.lockedHit();
@@ -4135,7 +4708,7 @@ export function buildSwiftWasmProject(
       );
     },
     plan.lockOptions
-  );
+  ));
 }
 
 /**
@@ -4146,15 +4719,51 @@ export async function buildSwiftWasmProjectAsync(
   projectDir: string,
   options: BuildSwiftWasmOptions = {}
 ): Promise<SwiftWasmBuildResult> {
-  const plan = planSwiftWasmBuild(projectDir, options);
+  const requestedProfile = normalizeSwiftWasmProfile(
+    options.profile,
+    options.swiftSdk,
+    options.env
+  );
+  let fallbackDiagnostic: EmbeddedFallbackDiagnostic | undefined;
+
+  if (requestedProfile === 'embedded') {
+    const attempt = planEmbeddedSwiftWasmBuild(projectDir, options);
+    if (attempt.kind === 'plan') {
+      const embeddedOut = await buildEmbeddedSwiftWasmAsync(attempt.plan);
+      if (embeddedOut.ok) {
+        return embeddedOut.result;
+      }
+      fallbackDiagnostic = embeddedOut.diagnostic;
+    } else {
+      fallbackDiagnostic = attempt.diagnostic;
+    }
+  }
+
+  const effectiveOptions: BuildSwiftWasmOptions = fallbackDiagnostic
+    ? {
+        ...options,
+        profile: 'full',
+        swiftSdk:
+          options.swiftSdk === EMBEDDED_SWIFT_SDK ? DEFAULT_SWIFT_SDK : options.swiftSdk,
+      }
+    : options;
+
+  const plan = planSwiftWasmBuild(projectDir, effectiveOptions);
+  const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
+    ...res,
+    buildProfile: 'full',
+    requestedProfile,
+    ...(fallbackDiagnostic ? { embeddedFallbackDiagnostic: fallbackDiagnostic } : {}),
+  });
+
   const hit = plan.cachedHit();
-  if (hit) return hit;
+  if (hit) return attachProfile(hit);
 
   const sdkPrebuilt = plan.sdkPrebuiltOptions
     ? await buildOpenPeachSdkPrebuiltAsyncWithInfo(plan.sdkPrebuiltOptions, plan.sdkInfo ?? undefined)
     : undefined;
 
-  return withBuildLockAsync(
+  return attachProfile(await withBuildLockAsync(
     plan.lockPath,
     async () => {
       const lockedHit = plan.lockedHit();
@@ -4225,5 +4834,5 @@ export async function buildSwiftWasmProjectAsync(
       );
     },
     plan.lockOptions
-  );
+  ));
 }

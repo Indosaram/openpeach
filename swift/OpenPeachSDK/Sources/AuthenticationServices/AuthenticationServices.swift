@@ -427,7 +427,7 @@ public struct SignInWithAppleButton {
 }
 
 extension SignInWithAppleButton: View {
-    @MainActor public var body: some View {
+    public var body: some View {
         Button(label.rawValue) {
             triggerSignIn()
         }

@@ -514,4 +514,60 @@ export type {
   CrossPlatformFontCalibration,
 } from './font-registry.ts';
 
+export {
+  EMBEDDED_SWIFT_SDK,
+  FULL_SWIFT_SDK,
+  normalizeSwiftWasmProfile,
+  detectEmbeddedSwiftIncompatibilities,
+  isEmbeddedSwiftSdkAvailable,
+  generateEmbeddedPackageSwift,
+  validateEmbeddedWasmCAbiBoundary,
+} from './swiftwasm-embedded.ts';
+export type {
+  SwiftWasmBuildProfile,
+  EmbeddedFallbackCode,
+  EmbeddedFallbackDiagnostic,
+  EmbeddedCompatibilityIssue,
+  EmbeddedCompatibilityReport,
+  EmbeddedCAbiValidationResult,
+} from './swiftwasm-embedded.ts';
+
+export {
+  DeferredPackLoader,
+  DeferredPackVersionMismatchError,
+  DeferredPackIntegrityError,
+  DeferredPackRangeError,
+  computeBrowserSha256Hex,
+} from './deferred-pack-client.ts';
+export type {
+  DeferredPackTier,
+  DeferredPackEntryKind,
+  DeferredPackEntry,
+  DeferredPackManifest,
+  DeferredPackFetchMetrics,
+  DeferredPackLoaderOptions,
+} from './deferred-pack-client.ts';
+
+export {
+  PHASE_B_MAX_INITIAL_GZIP_BYTES,
+  computeSplitManifestSha256,
+  buildICULocaleDataBinary,
+  buildSplitSdkPack,
+  buildEmbeddedRuntimePack,
+  evaluateSplitSdkBudget,
+  parseByteRangeHeader,
+  createDeferredPackResponse,
+  verifyDeferredPackChunk,
+} from './split-sdk-pack.ts';
+export type {
+  SdkTier,
+  SdkModuleEntry,
+  SplitSdkManifest,
+  SplitSdkPack,
+  SplitSdkBudgetOptions,
+  SplitSdkBudgetSummary,
+  BuildEmbeddedRuntimePackOptions,
+  EmbeddedRuntimePack,
+} from './split-sdk-pack.ts';
+
 
