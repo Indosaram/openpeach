@@ -35,6 +35,25 @@ export interface DeviceToolbarPreset {
   cornerRadius: number;
 }
 
+export type DesktopToolbarPresetId = 'macos-desktop' | 'windows-desktop';
+
+export interface DesktopToolbarPreset {
+  id: DesktopToolbarPresetId;
+  runtimePresetId: DesktopToolbarPresetId;
+  formFactor: 'desktop';
+  name: string;
+  shortLabel: string;
+  width: number;
+  height: number;
+  scale: number;
+  safeArea: SafeAreaInsets;
+  safeAreaLandscape: SafeAreaInsets;
+  hasDynamicIsland: false;
+  hasHomeIndicator: false;
+  cornerRadius: number;
+  titleBarHeight: number;
+}
+
 export interface OrientedDevicePreset extends DeviceToolbarPreset {
   orientation: DeviceOrientation;
 }
@@ -86,6 +105,48 @@ export const DEVICE_TOOLBAR_PRESETS: readonly DeviceToolbarPreset[] = [
     DEVICE_PRESETS['pixel-9'].cutout.kind === 'dynamic-island'
   ),
 ];
+
+function desktopToolbarPreset(id: DesktopToolbarPresetId): DesktopToolbarPreset {
+  const preset = DEVICE_PRESETS[id];
+  return {
+    id,
+    runtimePresetId: id,
+    formFactor: 'desktop',
+    name: preset.name,
+    shortLabel: `${preset.name} (${Math.round(preset.width)}×${Math.round(preset.height)} @${preset.scale}x)`,
+    width: preset.width,
+    height: preset.height,
+    scale: preset.scale,
+    safeArea: { ...preset.safeArea },
+    safeAreaLandscape: { ...preset.safeAreaLandscape },
+    hasDynamicIsland: false,
+    hasHomeIndicator: false,
+    cornerRadius: preset.cornerRadius,
+    titleBarHeight: preset.statusBarHeight,
+  };
+}
+
+/**
+ * Desktop window presets appended dynamically to `#device-selector` for Tauri
+ * and other desktop-capable targets. Kept separate from `DEVICE_TOOLBAR_PRESETS`
+ * so the 4-entry mobile toolbar contract stays unchanged.
+ */
+export const DESKTOP_TOOLBAR_PRESETS: readonly DesktopToolbarPreset[] = [
+  desktopToolbarPreset('macos-desktop'),
+  desktopToolbarPreset('windows-desktop'),
+];
+
+export function isDesktopDevicePreset(id?: string | null): boolean {
+  if (!id) return false;
+  const normalized = id.trim().toLowerCase();
+  return DESKTOP_TOOLBAR_PRESETS.some((p) => p.id === normalized);
+}
+
+export function resolveDesktopToolbarPreset(id?: string | null): DesktopToolbarPreset | null {
+  if (!id) return null;
+  const normalized = id.trim().toLowerCase();
+  return DESKTOP_TOOLBAR_PRESETS.find((p) => p.id === normalized) ?? null;
+}
 
 export function resolveToolbarPreset(id?: string | null): DeviceToolbarPreset {
   if (!id) return DEVICE_TOOLBAR_PRESETS[0]!;

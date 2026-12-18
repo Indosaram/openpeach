@@ -481,6 +481,18 @@
     .bezel[data-device="iphone-se"] { border-radius: 36px; }
     .bezel[data-device="ipad-air"] { border-radius: 28px; }
     .bezel[data-device="pixel-9"] { border-radius: 40px; }
+    .bezel[data-device="macos-desktop"] {
+      padding: 0;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: #1B1C20;
+    }
+    .bezel[data-device="windows-desktop"] {
+      padding: 0;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: #1C1D22;
+    }
 
     .island {
       position: absolute;
@@ -496,11 +508,90 @@
       pointer-events: none;
     }
     .bezel[data-device="iphone-se"] .island,
-    .bezel[data-device="ipad-air"] .island { display: none; }
+    .bezel[data-device="ipad-air"] .island,
+    .bezel[data-device="macos-desktop"] .island,
+    .bezel[data-device="windows-desktop"] .island { display: none; }
     .bezel[data-device="pixel-9"] .island {
       width: 14px;
       height: 14px;
       top: 24px;
+    }
+
+    /* Desktop Window Chrome Titlebar (macOS traffic lights / Windows caption controls) */
+    .desktop-window-chrome {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      user-select: none;
+      background: linear-gradient(180deg, #2A2C32 0%, #22242A 100%);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      color: var(--ink-secondary);
+      font-family: var(--font-ui);
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .bezel[data-device="macos-desktop"] .desktop-window-chrome {
+      display: flex;
+      height: 28px;
+      padding: 0 12px;
+      border-radius: 11px 11px 0 0;
+    }
+    .bezel[data-device="windows-desktop"] .desktop-window-chrome {
+      display: flex;
+      height: 32px;
+      padding: 0 0 0 12px;
+      border-radius: 7px 7px 0 0;
+    }
+    .desktop-traffic-lights {
+      display: none;
+      align-items: center;
+      gap: 7px;
+      flex-shrink: 0;
+    }
+    .bezel[data-device="macos-desktop"] .desktop-traffic-lights {
+      display: flex;
+    }
+    .desktop-tl-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      display: inline-block;
+      border: 0.5px solid rgba(0, 0, 0, 0.25);
+    }
+    .desktop-tl-close { background: #FF5F57; }
+    .desktop-tl-min { background: #FEBC2E; }
+    .desktop-tl-max { background: #28C840; }
+    .desktop-window-title {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: center;
+      padding: 0 8px;
+      color: var(--ink-primary);
+      font-size: 12px;
+    }
+    .bezel[data-device="windows-desktop"] .desktop-window-title {
+      text-align: left;
+      padding-left: 0;
+    }
+    .desktop-win-controls {
+      display: none;
+      align-items: stretch;
+      height: 100%;
+      flex-shrink: 0;
+    }
+    .bezel[data-device="windows-desktop"] .desktop-win-controls {
+      display: flex;
+    }
+    .desktop-win-btn {
+      width: 38px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      color: var(--ink-secondary);
+      border-left: 1px solid rgba(255, 255, 255, 0.04);
     }
 
     .bezel-stage-wrap {
@@ -513,6 +604,8 @@
     .bezel[data-device="iphone-se"] .bezel-stage-wrap { border-radius: 26px; }
     .bezel[data-device="ipad-air"] .bezel-stage-wrap { border-radius: 18px; }
     .bezel[data-device="pixel-9"] .bezel-stage-wrap { border-radius: 30px; }
+    .bezel[data-device="macos-desktop"] .bezel-stage-wrap { border-radius: 0 0 11px 11px; }
+    .bezel[data-device="windows-desktop"] .bezel-stage-wrap { border-radius: 0 0 7px 7px; }
 
     #sim-canvas {
       display: block;
@@ -521,6 +614,17 @@
       cursor: pointer;
       touch-action: none;
       background: #0B0B0D;
+    }
+    #sim-canvas[hidden],
+    #tauri-webview-stage[hidden] {
+      display: none !important;
+    }
+    #tauri-webview-stage {
+      display: block;
+      width: 1280px;
+      height: 800px;
+      border: 0;
+      background: #FFFFFF;
     }
 
     .ime-bridge-input {
@@ -866,6 +970,70 @@
       padding: 6px 8px;
       overflow-x: auto;
       white-space: nowrap;
+    }
+    .tauri-inspector-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 8px;
+    }
+    .tauri-inspector-section[hidden] {
+      display: none !important;
+    }
+    .tauri-inspector-subtitle {
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-tertiary);
+    }
+    .tauri-commands-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .tauri-command-chip {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 2px 6px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-default);
+      color: var(--accent-peach);
+    }
+    .tauri-ipc-log {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-secondary);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 6px 8px;
+      max-height: 140px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .tauri-ipc-entry {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+      padding-bottom: 3px;
+    }
+    .tauri-ipc-entry:last-child {
+      border-bottom: 0;
+      padding-bottom: 0;
+    }
+    .tauri-ipc-entry strong {
+      color: var(--ink-primary);
+      font-weight: 500;
+    }
+    .tauri-empty {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-tertiary);
     }
 
     /* Inputs & Range Sliders */
@@ -1237,6 +1405,19 @@
 
       <div class="bezel" id="device-bezel" data-device="iphone-17-pro">
         <div class="island"></div>
+        <div id="desktop-window-chrome" class="desktop-window-chrome" aria-hidden="true">
+          <div class="desktop-traffic-lights" aria-hidden="true">
+            <span class="desktop-tl-dot desktop-tl-close"></span>
+            <span class="desktop-tl-dot desktop-tl-min"></span>
+            <span class="desktop-tl-dot desktop-tl-max"></span>
+          </div>
+          <span id="desktop-window-title" class="desktop-window-title">OpenPeach</span>
+          <div class="desktop-win-controls" aria-hidden="true">
+            <span class="desktop-win-btn desktop-win-min">&#x2500;</span>
+            <span class="desktop-win-btn desktop-win-max">&#x25A1;</span>
+            <span class="desktop-win-btn desktop-win-close">&#x2715;</span>
+          </div>
+        </div>
         <div id="hmr-error-banner" class="hmr-error-banner" role="alert" aria-live="assertive">
           <div class="hmr-error-title">
             <span id="hmr-error-heading">HMR Error</span>
@@ -1253,6 +1434,7 @@
         </div>
         <div class="bezel-stage-wrap">
           <canvas id="sim-canvas" width="402" height="874"></canvas>
+          <iframe id="tauri-webview-stage" title="Tauri WebView Stage" hidden sandbox="allow-scripts allow-same-origin allow-forms allow-modals"></iframe>
           <div id="safe-area-overlay" class="safe-area-overlay" aria-hidden="true"></div>
           <div id="inspector-overlay" class="inspector-overlay" aria-hidden="true">
             <div id="inspector-highlight-box" class="inspector-highlight-box">
@@ -1294,6 +1476,12 @@
           <div class="inspector-kv"><span>Padding</span><strong id="insp-padding">—</strong></div>
         </div>
         <div class="inspector-path" id="inspector-ancestor-path">Path: —</div>
+        <div id="tauri-inspector-section" class="tauri-inspector-section" hidden>
+          <div class="tauri-inspector-subtitle">Rust Commands</div>
+          <div id="tauri-commands-list" class="tauri-commands-list"><span class="tauri-empty">None discovered</span></div>
+          <div class="tauri-inspector-subtitle">IPC Event Log</div>
+          <div id="tauri-ipc-log" class="tauri-ipc-log" aria-live="polite"><div class="tauri-empty">Waiting for IPC events…</div></div>
+        </div>
       </section>
 
       <div class="card">
@@ -1567,8 +1755,55 @@
     let LOGICAL_W = activePreset.width;
     let LOGICAL_H = activePreset.height;
     const canvas = document.getElementById('sim-canvas');
+    const tauriWebviewEl = document.getElementById('tauri-webview-stage');
     const bezelEl = document.getElementById('device-bezel');
+    const desktopChromeEl = document.getElementById('desktop-window-chrome');
+    const desktopTitleEl = document.getElementById('desktop-window-title');
+    const tauriInspectorSectionEl = document.getElementById('tauri-inspector-section');
+    const tauriCommandsListEl = document.getElementById('tauri-commands-list');
+    const tauriIpcLogEl = document.getElementById('tauri-ipc-log');
     const deviceSelectEl = document.getElementById('device-selector');
+
+    let activeRenderMode = 'scene';
+    let activeFramework = null;
+    let activeTauriProxyUrl = null;
+    let tauriReloadSeq = 0;
+    const tauriIpcEvents = [];
+
+    function isDesktopPresetId(id) {
+      const rtApi = window.OpenPeachBrowserRuntime;
+      if (rtApi && typeof rtApi.isDesktopDevicePreset === 'function') {
+        return rtApi.isDesktopDevicePreset(id);
+      }
+      return id === 'macos-desktop' || id === 'windows-desktop';
+    }
+
+    function syncDesktopChromeState(deviceId) {
+      const isDesktop = isDesktopPresetId(deviceId);
+      if (desktopChromeEl) {
+        desktopChromeEl.setAttribute('aria-hidden', String(!isDesktop));
+      }
+      const rotateBtn = document.getElementById('btn-rotate-device');
+      if (rotateBtn) {
+        rotateBtn.disabled = isDesktop;
+        if (isDesktop) {
+          rotateBtn.classList.remove('active');
+          rotateBtn.setAttribute('aria-pressed', 'false');
+        }
+      }
+    }
+
+    function appendDesktopPresetsToSelector() {
+      if (!deviceSelectEl) return;
+      const rtApi = window.OpenPeachBrowserRuntime;
+      const desktopPresets = (rtApi && rtApi.DESKTOP_TOOLBAR_PRESETS) || [];
+      for (const p of desktopPresets) {
+        const exists = Array.from(deviceSelectEl.options).some((o) => o.value === p.id);
+        if (!exists) {
+          deviceSelectEl.add(new Option(deviceLabel(p.name, p.width, p.height, p.scale), p.id));
+        }
+      }
+    }
 
     // Device naming: the toolbar menu and the status pill both label devices through these helpers;
     // toolbar entries carry the core preset's name, so both read one preset source.
@@ -1622,7 +1857,11 @@
       const bezelStyle = getComputedStyle(bezelEl);
       const px = (v) => parseFloat(v) || 0;
       const bezelChromeX = px(bezelStyle.paddingLeft) + px(bezelStyle.paddingRight) + px(bezelStyle.borderLeftWidth) + px(bezelStyle.borderRightWidth);
-      const bezelChromeY = px(bezelStyle.paddingTop) + px(bezelStyle.paddingBottom) + px(bezelStyle.borderTopWidth) + px(bezelStyle.borderBottomWidth);
+      const desktopChromeH =
+        desktopChromeEl && getComputedStyle(desktopChromeEl).display !== 'none'
+          ? desktopChromeEl.offsetHeight
+          : 0;
+      const bezelChromeY = px(bezelStyle.paddingTop) + px(bezelStyle.paddingBottom) + px(bezelStyle.borderTopWidth) + px(bezelStyle.borderBottomWidth) + desktopChromeH;
       const availW = stageEl.clientWidth - px(stageStyle.paddingLeft) - px(stageStyle.paddingRight) - bezelChromeX;
       let scale = availW / LOGICAL_W;
       if (!stackedLayoutQuery.matches) {
@@ -1635,9 +1874,16 @@
         const availH = stageEl.clientHeight - px(stageStyle.paddingTop) - px(stageStyle.paddingBottom) - siblingsH - bezelChromeY;
         scale = Math.min(scale, availH / LOGICAL_H);
       }
-      scale = Math.max(0.3, Math.min(1, scale));
-      canvas.style.width = `${Math.round(LOGICAL_W * scale)}px`;
-      canvas.style.height = `${Math.round(LOGICAL_H * scale)}px`;
+      const minScale = isDesktopPresetId(activeDevice) ? 0.25 : 0.3;
+      scale = Math.max(minScale, Math.min(1, scale));
+      const scaledW = `${Math.round(LOGICAL_W * scale)}px`;
+      const scaledH = `${Math.round(LOGICAL_H * scale)}px`;
+      canvas.style.width = scaledW;
+      canvas.style.height = scaledH;
+      if (tauriWebviewEl) {
+        tauriWebviewEl.style.width = scaledW;
+        tauriWebviewEl.style.height = scaledH;
+      }
     }
     if (stageEl && typeof ResizeObserver === 'function') {
       const stageResizeObserver = new ResizeObserver(() => fitDeviceToStage());
@@ -1863,10 +2109,117 @@
       'landmarks-wasm': 'Landmarks (SwiftWasm)',
       'stickersmash-rn': 'StickerSmash (RN)',
       'rn-project': 'RN Project (HMR)',
+      'android-project': 'Android Compose',
+      'tauri-project': 'Tauri WebView',
       swift: 'Swift 6',
       rn: 'React Native',
       kotlin: 'Kotlin Compose',
     };
+
+    function setStageRenderMode(mode) {
+      activeRenderMode = mode === 'webview' ? 'webview' : 'scene';
+      const isWebview = activeRenderMode === 'webview';
+      if (canvas) canvas.hidden = isWebview;
+      if (tauriWebviewEl) tauriWebviewEl.hidden = !isWebview;
+      if (tauriInspectorSectionEl) tauriInspectorSectionEl.hidden = !isWebview;
+      window.__OPENPEACH_STATE__.renderMode = activeRenderMode;
+      fitDeviceToStage();
+    }
+
+    function renderTauriCommands(commands) {
+      const list = Array.isArray(commands) ? commands.filter((c) => typeof c === 'string' && c.trim()) : [];
+      window.__OPENPEACH_STATE__.tauri = {
+        ...(window.__OPENPEACH_STATE__.tauri || {}),
+        commands: list,
+      };
+      if (!tauriCommandsListEl) return;
+      tauriCommandsListEl.innerHTML = '';
+      if (list.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'tauri-empty';
+        empty.textContent = 'None discovered';
+        tauriCommandsListEl.appendChild(empty);
+        return;
+      }
+      for (const cmd of list) {
+        const chip = document.createElement('span');
+        chip.className = 'tauri-command-chip';
+        chip.textContent = cmd;
+        tauriCommandsListEl.appendChild(chip);
+      }
+    }
+
+    function appendTauriIpcEvent(evt) {
+      if (!evt || typeof evt.event !== 'string') return;
+      const entry = {
+        event: evt.event,
+        payload: evt.payload === undefined ? null : evt.payload,
+        windowLabel: evt.windowLabel || 'main',
+        timestampMs: typeof evt.timestampMs === 'number' ? evt.timestampMs : Date.now(),
+      };
+      tauriIpcEvents.push(entry);
+      if (tauriIpcEvents.length > 50) {
+        tauriIpcEvents.shift();
+      }
+      window.__OPENPEACH_STATE__.tauri = {
+        ...(window.__OPENPEACH_STATE__.tauri || {}),
+        ipcEvents: tauriIpcEvents.slice(),
+      };
+      if (!tauriIpcLogEl) return;
+      tauriIpcLogEl.innerHTML = '';
+      for (let i = tauriIpcEvents.length - 1; i >= 0; i--) {
+        const item = tauriIpcEvents[i];
+        const row = document.createElement('div');
+        row.className = 'tauri-ipc-entry';
+        const head = document.createElement('strong');
+        head.textContent = `${item.event} [${item.windowLabel}]`;
+        const detail = document.createElement('span');
+        let serialized = '';
+        try {
+          serialized = JSON.stringify(item.payload);
+        } catch {
+          serialized = String(item.payload);
+        }
+        detail.textContent = serialized.length > 120 ? `${serialized.slice(0, 117)}...` : serialized;
+        row.appendChild(head);
+        row.appendChild(detail);
+        tauriIpcLogEl.appendChild(row);
+      }
+    }
+
+    function reloadTauriWebview(scope) {
+      if (!tauriWebviewEl || !activeTauriProxyUrl) return;
+      tauriReloadSeq += 1;
+      let nextUrl = activeTauriProxyUrl;
+      try {
+        const parsed = new URL(activeTauriProxyUrl);
+        parsed.searchParams.set('_op_reload', String(tauriReloadSeq));
+        nextUrl = parsed.toString();
+      } catch {
+        const sep = activeTauriProxyUrl.includes('?') ? '&' : '?';
+        nextUrl = `${activeTauriProxyUrl}${sep}_op_reload=${tauriReloadSeq}`;
+      }
+      tauriWebviewEl.src = nextUrl;
+      window.__OPENPEACH_STATE__.tauri = {
+        ...(window.__OPENPEACH_STATE__.tauri || {}),
+        reloadCount: tauriReloadSeq,
+        lastReloadScope: scope || 'rust',
+        proxyUrl: activeTauriProxyUrl,
+      };
+    }
+
+    window.addEventListener('message', (ev) => {
+      if (!ev || !ev.data || ev.data.type !== 'tauri_ipc_event') return;
+      if (activeTauriProxyUrl) {
+        try {
+          const expectedOrigin = new URL(activeTauriProxyUrl).origin;
+          if (ev.origin && ev.origin !== expectedOrigin) return;
+        } catch {
+          // Ignore malformed proxy URL
+        }
+      }
+      appendTauriIpcEvent(ev.data);
+    });
 
     let browserRuntime = null;
     let browserRuntimeTarget = null;
@@ -2202,11 +2555,37 @@
           showHmrHud(`HMR Error (${msg.phase || 'bundle'})`, true);
           window.__OPENPEACH_STATE__.hmr = {
             status: 'error',
+            phase: msg.phase || 'bundle',
             version: msg.version || 0,
             rebuildMs: msg.rebuildMs ?? 0,
             changedFile: msg.changedFile || null,
             error: msg.error || 'Unknown HMR error',
           };
+        } else if (msg.type === 'tauri_reload') {
+          clearHmrErrorBanner();
+          const latencyMs = Math.round(msg.rebuildMs || 0);
+          const scope = msg.scope || 'rust';
+          showHmrHud(`Tauri ${scope} v${msg.version || 0} · ${latencyMs}ms`, false);
+          if (Array.isArray(msg.commands)) {
+            renderTauriCommands(msg.commands);
+          }
+          window.__OPENPEACH_STATE__.hmr = {
+            status: 'ok',
+            version: msg.version || 0,
+            rebuildMs: msg.rebuildMs ?? 0,
+            changedFile: msg.changedFile || null,
+            scope,
+            error: null,
+          };
+          if (scope === 'rust' || scope === 'config') {
+            reloadTauriWebview(scope);
+          }
+        } else if (msg.type === 'tauri_ipc_event') {
+          appendTauriIpcEvent(msg);
+          const banner = document.getElementById('hmr-error-banner');
+          if (!banner || !banner.classList.contains('visible')) {
+            showHmrHud(`Tauri IPC · ${msg.event || 'event'}`, false);
+          }
         } else if (msg.type === 'swiftwasm_reload') {
           clearHmrErrorBanner();
           showHmrHud(`SwiftWasm v${msg.version || 0} rebuilt`, false);
@@ -2597,6 +2976,10 @@
       LOGICAL_H = preset.height;
 
       if (bezelEl) bezelEl.setAttribute('data-device', preset.id);
+      syncDesktopChromeState(preset.id);
+      if (isDesktopPresetId(preset.id)) {
+        appendDesktopPresetsToSelector();
+      }
       fitDeviceToStage();
       const presetLabel = deviceLabel(preset.name, preset.width, preset.height, preset.scale);
       const toolbarEntry = toolbarEntryForCorePreset(preset);
@@ -2661,6 +3044,10 @@
     if (deviceSelectEl) {
       deviceSelectEl.addEventListener('change', (e) => {
         const nextDevice = e.target.value;
+        if (isDesktopPresetId(nextDevice)) {
+          switchDevicePreset(nextDevice);
+          return;
+        }
         const isToolbarEntry = window.OpenPeachBrowserRuntime.DEVICE_TOOLBAR_PRESETS.some((p) => p.id === nextDevice);
         if (isToolbarEntry) {
           applyToolbarDevicePreset(nextDevice, activeOrientation);
@@ -2775,6 +3162,7 @@
         bezelEl.setAttribute('data-device', oriented.runtimePresetId);
         bezelEl.setAttribute('data-orientation', oriented.orientation);
       }
+      syncDesktopChromeState(oriented.runtimePresetId);
       fitDeviceToStage();
       syncDeviceSelect(oriented.id, orientedLabel);
       setDevicePill(orientedLabel);
@@ -3184,6 +3572,51 @@
           if (cfgResp.ok) {
             const cfg = await cfgResp.json();
             window.__OPENPEACH_STATE__.runConfig = cfg;
+            if (cfg.mode === 'run' && (cfg.projectType === 'tauri' || cfg.renderMode === 'webview')) {
+              activeFramework = 'tauri';
+              window.__OPENPEACH_STATE__.framework = 'tauri';
+              appendDesktopPresetsToSelector();
+              const targetDevice = requestedInitialDevice || cfg.device || 'macos-desktop';
+              await switchDevicePreset(targetDevice);
+              if (desktopTitleEl) {
+                desktopTitleEl.textContent = cfg.windowTitle || cfg.appName || 'Tauri App';
+              }
+              activeTauriProxyUrl = cfg.tauriProxyUrl || cfg.webviewUrl || null;
+              setStageRenderMode('webview');
+              if (tauriWebviewEl && activeTauriProxyUrl) {
+                tauriWebviewEl.src = activeTauriProxyUrl;
+              }
+              renderTauriCommands(cfg.commands || []);
+              window.__OPENPEACH_STATE__.tauri = {
+                ...(window.__OPENPEACH_STATE__.tauri || {}),
+                proxyUrl: activeTauriProxyUrl,
+                windowTitle: cfg.windowTitle || cfg.appName || 'Tauri App',
+                tauriVersion: cfg.tauriVersion || 'v2',
+                reloadCount: tauriReloadSeq,
+                ipcEvents: tauriIpcEvents.slice(),
+              };
+              const gpuPill = document.getElementById('pill-gpu');
+              if (gpuPill) {
+                gpuPill.textContent = `WebView: Tauri ${cfg.tauriVersion || 'v2'}`;
+              }
+              updateTargetUI('tauri-project', `Tauri WebView: ${cfg.appName || 'app'}`, false);
+              showHmrHud('Tauri WebView · HMR Ready', false);
+              connectWebSocket();
+              return;
+            }
+            if (cfg.mode === 'run' && (cfg.projectType === 'android' || cfg.framework === 'android')) {
+              activeFramework = 'android';
+              window.__OPENPEACH_STATE__.framework = 'android';
+              setStageRenderMode('scene');
+              const targetDevice = requestedInitialDevice || cfg.device || 'pixel-9';
+              if (targetDevice !== activeDevice) {
+                await switchDevicePreset(targetDevice);
+              }
+              updateTargetUI('android-project', `Android Compose: ${cfg.appName || 'app'}`, false);
+              showHmrHud('Android Compose · HMR Ready', false);
+              connectWebSocket();
+              return;
+            }
             if (!requestedInitialDevice && cfg.device && cfg.device !== activeDevice) {
               await switchDevicePreset(cfg.device);
             }

@@ -26,11 +26,14 @@ import { createSkiaTextMeasurer } from '../../core/src/skia-text-measurer.ts';
 import { SwiftDataHostStore } from '../../core/src/swiftdata-host.ts';
 import {
   buildCaptureFilename,
+  DESKTOP_TOOLBAR_PRESETS,
   DEVICE_TOOLBAR_PRESETS,
   FrameTimeTracker,
   generateQrSvg,
   getOrientedPreset,
   hitTestSceneTree,
+  isDesktopDevicePreset,
+  resolveDesktopToolbarPreset,
   resolveToolbarPreset,
 } from './inspector-controller.ts';
 import { FocusManager, findNodeByFocusKey, findNodeKeyInTree, isFocusableNode } from '../../core/src/focus-manager.ts';
@@ -5376,6 +5379,9 @@ if (typeof window !== 'undefined') {
     LIGHT_THEME_TOKENS,
     DARK_THEME_TOKENS,
     DEVICE_TOOLBAR_PRESETS,
+    DESKTOP_TOOLBAR_PRESETS,
+    isDesktopDevicePreset,
+    resolveDesktopToolbarPreset,
     resolveToolbarPreset,
     getOrientedPreset,
     hitTestSceneTree,
