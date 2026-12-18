@@ -493,7 +493,9 @@ describe('Wave 2 Task 6 — Project Switcher & Multi-Project Activation', () => 
 describe('Wave 2 Task 6 — NDJSON Streaming, Screenshot Preview & Error Rendering', () => {
   test('streams upload -> build -> launch -> grade -> complete across chunk boundaries and loads screenshot artifact', async () => {
     const finalReport: NativeVerifyReport = {
+      schemaVersion: 1,
       passed: true,
+      platform: 'ios',
       executionMode: 'xenoci',
       provider: {
         name: 'xenoci',
@@ -512,7 +514,10 @@ describe('Wave 2 Task 6 — NDJSON Streaming, Screenshot Preview & Error Renderi
         scheme: 'Landmarks',
         command: 'xcodebuild -scheme Landmarks',
       },
+      launch: { launched: true, pid: 9012, coldLaunchMs: 1120 },
+      logs: { crashCount: 0, errorCount: 0, crashes: [], logExcerpt: [] },
       artifacts: { 'screenshot.png': '/tmp/job-77/screenshot.png' },
+      timestamp: '2026-12-18T14:40:00.000Z',
     };
 
     const events: NativeVerifyProgressEvent[] = [
@@ -624,8 +629,11 @@ describe('Wave 2 Task 6 — NDJSON Streaming, Screenshot Preview & Error Renderi
 
   test('renders compiler error excerpts cleanly and marks active phase as error', async () => {
     const failedReport: NativeVerifyReport = {
+      schemaVersion: 1,
       passed: false,
+      platform: 'ios',
       executionMode: 'local',
+      device: { name: 'iPhone 16 Pro', udid: 'SIM-UDID-ERR', runtime: 'iOS 18.2' },
       totalDurationMs: 6400,
       build: {
         success: false,
@@ -638,6 +646,10 @@ describe('Wave 2 Task 6 — NDJSON Streaming, Screenshot Preview & Error Renderi
         command: 'xcodebuild -scheme Landmarks',
         stderrSnippet: 'ContentView.swift:14:9: error: cannot find type "MissingView" in scope',
       },
+      launch: { launched: false, pid: null, coldLaunchMs: null },
+      logs: { crashCount: 0, errorCount: 1, crashes: [], logExcerpt: [] },
+      artifacts: {},
+      timestamp: '2026-12-18T14:41:00.000Z',
     };
     const events: NativeVerifyProgressEvent[] = [
       { type: 'phase', phase: 'upload', message: 'Prepared local workspace', timestampMs: 1 },
