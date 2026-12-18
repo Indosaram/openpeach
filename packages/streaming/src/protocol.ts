@@ -251,6 +251,7 @@ export type ServerStreamMessage =
   | { type: 'error'; message: string };
 
 export type ClientStreamMessage =
+  | { type: 'hello'; encoding?: 'json' | 'binary'; binary?: boolean }
   | { type: 'input'; event: InputEvent }
   | { type: 'claim_control'; force?: boolean }
   | { type: 'release_control' }
@@ -1164,6 +1165,9 @@ function isExactInt32(v: number): boolean {
   return (v | 0) === v && (v !== 0 || 1 / v > 0);
 }
 
+const SCRATCH_INITIAL_CAPACITY = 64 * 1024; // 64 KiB
+const SCRATCH_MAX_CAPACITY = 4 * 1024 * 1024; // 4 MiB cap
+
 class BinaryWriter {
   buf: Uint8Array;
   view: DataView;
@@ -1172,6 +1176,14 @@ class BinaryWriter {
   constructor(initialCapacity = 1024) {
     this.buf = new Uint8Array(initialCapacity);
     this.view = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
+  }
+
+  reset(maxCap = SCRATCH_MAX_CAPACITY, initialCap = SCRATCH_INITIAL_CAPACITY): void {
+    this.pos = 0;
+    if (this.buf.length > maxCap) {
+      this.buf = new Uint8Array(initialCap);
+      this.view = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
+    }
   }
 
   ensure(extra: number): void {
@@ -1408,11 +1420,14 @@ function writeGenericValue(
     }
   } else if (typeof val === 'object') {
     const obj = val as Record<string, unknown>;
-    const keys = Object.keys(obj);
     w.writeUint8(VAL_OBJECT);
-    w.writeVarUint(keys.length);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
+    let keyCount = 0;
+    for (const k in obj) {
+      if (Object.hasOwn(obj, k)) keyCount++;
+    }
+    w.writeVarUint(keyCount);
+    for (const k in obj) {
+      if (!Object.hasOwn(obj, k)) continue;
       w.writeVarUint(intern(k));
       writeGenericValue(w, obj[k], intern);
     }
@@ -1504,10 +1519,13 @@ function writeNodeBody(
 
   if (flags & NODE_FLAG_STYLE) {
     const style = node.style!;
-    const keys = Object.keys(style);
-    w.writeVarUint(keys.length);
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i];
+    let keyCount = 0;
+    for (const k in style) {
+      if (Object.hasOwn(style, k)) keyCount++;
+    }
+    w.writeVarUint(keyCount);
+    for (const k in style) {
+      if (!Object.hasOwn(style, k)) continue;
       w.writeVarUint(intern(k));
       writeGenericValue(w, style[k], intern);
     }
@@ -1701,116 +1719,148 @@ function readSceneNodeRecursive(r: BinaryReader, strings: string[]): Serializabl
   return { ...body, children };
 }
 
+// Reusable module-level scratch buffers for zero-GC-churn binary encoding.
+// Reset on exit and capped at SCRATCH_MAX_CAPACITY so occasional huge keyframes
+// do not permanently retain large backing ArrayBuffers.
+const scratchBodyWriter = new BinaryWriter(SCRATCH_INITIAL_CAPACITY);
+const scratchOutWriter = new BinaryWriter(SCRATCH_INITIAL_CAPACITY);
+const scratchStrings: string[] = [];
+const scratchStrMap = new Map<string, number>();
+
+function internScratchString(s: string): number {
+  const existing = scratchStrMap.get(s);
+  if (existing !== undefined) return existing;
+  const idx = scratchStrings.length;
+  scratchStrings.push(s);
+  scratchStrMap.set(s, idx);
+  return idx;
+}
+
+/**
+ * Returns true if `bytes` begins with the 4-byte OPSD binary frame magic header.
+ */
+export function isBinarySceneDiffFrame(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 6 &&
+    bytes[0] === OPSD_MAGIC_0 &&
+    bytes[1] === OPSD_MAGIC_1 &&
+    bytes[2] === OPSD_MAGIC_2 &&
+    bytes[3] === OPSD_MAGIC_3
+  );
+}
+
 /**
  * Encodes a SceneDiffPacket into a compact binary wire frame (OPSD v1) with
  * string-table deduplication and typed numeric fields.
+ * Uses pooled scratch buffers internally and returns an independent trimmed copy.
  */
 export function encodeSceneDiffBinary(packet: SceneDiffPacket): Uint8Array {
-  const strings: string[] = [];
-  const strMap = new Map<string, number>();
-  const intern = (s: string): number => {
-    const existing = strMap.get(s);
-    if (existing !== undefined) return existing;
-    const idx = strings.length;
-    strings.push(s);
-    strMap.set(s, idx);
-    return idx;
-  };
+  const strings = scratchStrings;
+  const body = scratchBodyWriter;
+  const out = scratchOutWriter;
+  strings.length = 0;
+  scratchStrMap.clear();
+  body.pos = 0;
+  out.pos = 0;
 
-  const body = new BinaryWriter(Math.max(256, packet.patches.length * 48 + 128));
+  try {
+    let pktFlags = 0;
+    if (packet.isKeyframe) pktFlags |= PKT_FLAG_KEYFRAME;
+    if (packet.inMotion) pktFlags |= PKT_FLAG_IN_MOTION;
+    if (packet.pathScheme === 'keyed') pktFlags |= 1 << PKT_FLAG_SCHEME_SHIFT;
+    else if (packet.pathScheme === 'positional') pktFlags |= 2 << PKT_FLAG_SCHEME_SHIFT;
+    if (packet.fullScene !== undefined) pktFlags |= PKT_FLAG_HAS_FULL_SCENE;
+    if (packet.accessibilityTree !== undefined) pktFlags |= PKT_FLAG_HAS_A11Y;
 
-  let pktFlags = 0;
-  if (packet.isKeyframe) pktFlags |= PKT_FLAG_KEYFRAME;
-  if (packet.inMotion) pktFlags |= PKT_FLAG_IN_MOTION;
-  if (packet.pathScheme === 'keyed') pktFlags |= 1 << PKT_FLAG_SCHEME_SHIFT;
-  else if (packet.pathScheme === 'positional') pktFlags |= 2 << PKT_FLAG_SCHEME_SHIFT;
-  if (packet.fullScene !== undefined) pktFlags |= PKT_FLAG_HAS_FULL_SCENE;
-  if (packet.accessibilityTree !== undefined) pktFlags |= PKT_FLAG_HAS_A11Y;
+    body.writeUint8(pktFlags);
+    body.writeVarUint(packet.seq);
+    body.writeVarUint(packet.frameNumber);
+    body.writeFloat64(packet.displayTimestampMs);
+    body.writeFloat64(packet.sentAtMs);
+    body.writeVarUint(internScratchString(packet.sceneHash));
 
-  body.writeUint8(pktFlags);
-  body.writeVarUint(packet.seq);
-  body.writeVarUint(packet.frameNumber);
-  body.writeFloat64(packet.displayTimestampMs);
-  body.writeFloat64(packet.sentAtMs);
-  body.writeVarUint(intern(packet.sceneHash));
-
-  // Damage rects
-  const damageRects = packet.damageRects;
-  body.writeVarUint(damageRects.length);
-  for (let i = 0; i < damageRects.length; i++) {
-    writeRect(body, damageRects[i]);
-  }
-
-  // Spring descriptors
-  const springs = packet.springs;
-  body.writeVarUint(springs.length);
-  for (let i = 0; i < springs.length; i++) {
-    const s = springs[i];
-    body.writeVarUint(intern(s.nodeKey));
-    const propIdx =
-      s.property === 'translateX'
-        ? 0
-        : s.property === 'translateY'
-          ? 1
-          : s.property === 'scale'
-            ? 2
-            : 3;
-    body.writeUint8(propIdx);
-    body.writeFloat64(s.from);
-    body.writeFloat64(s.to);
-    body.writeFloat64(s.velocity);
-    body.writeFloat64(s.stiffness);
-    body.writeFloat64(s.damping);
-    body.writeFloat64(s.mass);
-    body.writeFloat64(s.precision);
-  }
-
-  // Node patches
-  const patches = packet.patches;
-  body.writeVarUint(patches.length);
-  for (let i = 0; i < patches.length; i++) {
-    const p = patches[i];
-    if (p.op === 'remove') {
-      body.writeUint8(0);
-      body.writeVarUint(intern(p.path));
-    } else if (!p.node) {
-      body.writeUint8(1);
-      body.writeVarUint(intern(p.path));
-    } else {
-      body.writeUint8(2);
-      body.writeVarUint(intern(p.path));
-      writeNodeBody(body, p.node, intern, true);
+    // Damage rects
+    const damageRects = packet.damageRects;
+    body.writeVarUint(damageRects.length);
+    for (let i = 0; i < damageRects.length; i++) {
+      writeRect(body, damageRects[i]);
     }
-  }
 
-  // Optional fullScene
-  if (pktFlags & PKT_FLAG_HAS_FULL_SCENE) {
-    if (packet.fullScene === null) {
-      body.writeUint8(0);
-    } else {
-      body.writeUint8(1);
-      writeSceneNodeRecursive(body, packet.fullScene!, intern);
+    // Spring descriptors
+    const springs = packet.springs;
+    body.writeVarUint(springs.length);
+    for (let i = 0; i < springs.length; i++) {
+      const s = springs[i];
+      body.writeVarUint(internScratchString(s.nodeKey));
+      const propIdx =
+        s.property === 'translateX'
+          ? 0
+          : s.property === 'translateY'
+            ? 1
+            : s.property === 'scale'
+              ? 2
+              : 3;
+      body.writeUint8(propIdx);
+      body.writeFloat64(s.from);
+      body.writeFloat64(s.to);
+      body.writeFloat64(s.velocity);
+      body.writeFloat64(s.stiffness);
+      body.writeFloat64(s.damping);
+      body.writeFloat64(s.mass);
+      body.writeFloat64(s.precision);
     }
-  }
 
-  // Optional accessibilityTree
-  if (pktFlags & PKT_FLAG_HAS_A11Y) {
-    writeGenericValue(body, packet.accessibilityTree, intern);
-  }
+    // Node patches
+    const patches = packet.patches;
+    body.writeVarUint(patches.length);
+    for (let i = 0; i < patches.length; i++) {
+      const p = patches[i];
+      if (p.op === 'remove') {
+        body.writeUint8(0);
+        body.writeVarUint(internScratchString(p.path));
+      } else if (!p.node) {
+        body.writeUint8(1);
+        body.writeVarUint(internScratchString(p.path));
+      } else {
+        body.writeUint8(2);
+        body.writeVarUint(internScratchString(p.path));
+        writeNodeBody(body, p.node, internScratchString, true);
+      }
+    }
 
-  // Assemble header + string table + body into final Uint8Array
-  const out = new BinaryWriter(body.pos + strings.length * 16 + 32);
-  out.writeUint8(OPSD_MAGIC_0);
-  out.writeUint8(OPSD_MAGIC_1);
-  out.writeUint8(OPSD_MAGIC_2);
-  out.writeUint8(OPSD_MAGIC_3);
-  out.writeUint8(OPSD_VERSION);
-  out.writeVarUint(strings.length);
-  for (let i = 0; i < strings.length; i++) {
-    out.writeUtf8String(strings[i]);
+    // Optional fullScene
+    if (pktFlags & PKT_FLAG_HAS_FULL_SCENE) {
+      if (packet.fullScene === null) {
+        body.writeUint8(0);
+      } else {
+        body.writeUint8(1);
+        writeSceneNodeRecursive(body, packet.fullScene!, internScratchString);
+      }
+    }
+
+    // Optional accessibilityTree
+    if (pktFlags & PKT_FLAG_HAS_A11Y) {
+      writeGenericValue(body, packet.accessibilityTree, internScratchString);
+    }
+
+    // Assemble header + string table + body into final independent Uint8Array copy
+    out.writeUint8(OPSD_MAGIC_0);
+    out.writeUint8(OPSD_MAGIC_1);
+    out.writeUint8(OPSD_MAGIC_2);
+    out.writeUint8(OPSD_MAGIC_3);
+    out.writeUint8(OPSD_VERSION);
+    out.writeVarUint(strings.length);
+    for (let i = 0; i < strings.length; i++) {
+      out.writeUtf8String(strings[i]);
+    }
+    out.writeRawBytes(body.buf, body.pos);
+    return out.buf.slice(0, out.pos);
+  } finally {
+    strings.length = 0;
+    scratchStrMap.clear();
+    body.reset(SCRATCH_MAX_CAPACITY, SCRATCH_INITIAL_CAPACITY);
+    out.reset(SCRATCH_MAX_CAPACITY, SCRATCH_INITIAL_CAPACITY);
   }
-  out.writeRawBytes(body.buf, body.pos);
-  return out.buf.subarray(0, out.pos);
 }
 
 /**

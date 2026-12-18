@@ -38,6 +38,7 @@ import {
   SceneRecorder,
   SessionRoleManager,
   encodeSceneDiff,
+  encodeSceneDiffBinary,
   type ClientStreamMessage,
   type InputEvent,
   type SceneDiffPacket,
@@ -88,6 +89,8 @@ const WEB_PUBLIC_DIR = resolveWebPublicDir();
 const BRAND_ASSET_DIR = path.join(REPO_ROOT, 'docs');
 const BRAND_ASSET_ROUTE = /^\/(favicon\.ico|favicon\.svg|apple-touch-icon\.png|site\.webmanifest|icon-[a-z0-9-]+\.png)$/;
 const SCENE_TOPIC = 'scene';
+const SCENE_TEXT_TOPIC = 'scene-text';
+const SCENE_BINARY_TOPIC = 'scene-binary';
 const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
 const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
 
@@ -189,8 +192,19 @@ const VALID_TARGETS: readonly TargetPlatform[] = [
   'rn-external',
 ];
 
+type WsSceneEncoding = 'json' | 'binary';
+
 interface WsClientData {
   clientId: string;
+  encoding: WsSceneEncoding;
+}
+
+function parseWsSceneEncoding(searchParams: URLSearchParams): WsSceneEncoding {
+  const enc = searchParams.get('encoding')?.toLowerCase();
+  if (enc === 'binary' || enc === 'opsd' || searchParams.get('binary') === '1') {
+    return 'binary';
+  }
+  return 'json';
 }
 
 interface TargetAppAdapter {
@@ -1109,6 +1123,36 @@ async function runServe(
   const roles = new SessionRoleManager();
   const sockets = new Map<string, ServerWebSocket<WsClientData>>();
 
+  function sendSceneDiffToSocket(
+    ws: ServerWebSocket<WsClientData>,
+    packet: SceneDiffPacket
+  ): void {
+    if (ws.data.encoding === 'binary') {
+      ws.sendBinary(encodeSceneDiffBinary(packet));
+    } else {
+      ws.send(JSON.stringify(packet));
+    }
+  }
+
+  function broadcastSceneDiff(
+    srv: { publish: (topic: string, data: string | Uint8Array) => number },
+    packet: SceneDiffPacket
+  ): void {
+    let hasJson = false;
+    let hasBinary = false;
+    for (const sock of sockets.values()) {
+      if (sock.data.encoding === 'binary') hasBinary = true;
+      else hasJson = true;
+      if (hasJson && hasBinary) break;
+    }
+    if (hasBinary) {
+      srv.publish(SCENE_BINARY_TOPIC, encodeSceneDiffBinary(packet));
+    }
+    if (hasJson) {
+      srv.publish(SCENE_TEXT_TOPIC, JSON.stringify(packet));
+    }
+  }
+
   function buildScenePayload(targetSession?: {
     target: TargetPlatform;
     appName: string;
@@ -1181,7 +1225,7 @@ async function runServe(
     if (activeAdapter?.onDeviceChange) {
       const adapterPacket = await activeAdapter.onDeviceChange(activeDevice);
       if (adapterPacket) {
-        server.publish(SCENE_TOPIC, JSON.stringify(adapterPacket));
+        broadcastSceneDiff(server, adapterPacket);
       }
     }
   }
@@ -1222,7 +1266,8 @@ async function runServe(
 
       if (pathname === '/ws') {
         const clientId = `client-${nextClientNum++}`;
-        const upgraded = srv.upgrade(req, { data: { clientId } });
+        const encoding = parseWsSceneEncoding(searchParams);
+        const upgraded = srv.upgrade(req, { data: { clientId, encoding } });
         if (upgraded) return undefined;
         return new Response('WebSocket upgrade failed', { status: 400 });
       }
@@ -1371,7 +1416,7 @@ async function runServe(
             })
           );
           const packet = makePacket(true);
-          srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+          broadcastSceneDiff(srv, packet);
           return Response.json(buildScenePayload());
         } catch (err) {
           return Response.json(
@@ -1393,7 +1438,7 @@ async function runServe(
           const packet = hmrWatcher
             ? hmrWatcher.getInitialKeyframePacket()
             : activeAdapter?.getInitialKeyframePacket?.() ?? makePacket(true);
-          srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+          broadcastSceneDiff(srv, packet);
           return Response.json({
             device: activeDevice,
             ...buildScenePayload(),
@@ -1411,7 +1456,7 @@ async function runServe(
         if (activeAdapter?.handleInput) {
           const packet = await activeAdapter.handleInput(body);
           if (packet) {
-            srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+            broadcastSceneDiff(srv, packet);
             const roleSnap = roles.getSnapshot();
             return Response.json({
               target: runContext?.kind === 'android' ? 'android-project' : 'tauri-project',
@@ -1437,7 +1482,7 @@ async function runServe(
         loop.enqueueInput(body);
         loop.step();
         const packet = makePacket(false);
-        srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+        broadcastSceneDiff(srv, packet);
         return Response.json(buildScenePayload());
       }
 
@@ -1450,7 +1495,7 @@ async function runServe(
           JSON.stringify({ type: 'target_changed', target: activeTarget, appName: app.appName })
         );
         const packet = makePacket(true);
-        srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+        broadcastSceneDiff(srv, packet);
         return Response.json({
           passed: true,
           trace,
@@ -1461,7 +1506,7 @@ async function runServe(
       if (pathname === '/api/reset' && req.method === 'POST') {
         await resetSession();
         const packet = makePacket(true);
-        srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+        broadcastSceneDiff(srv, packet);
         return Response.json(buildScenePayload());
       }
 
@@ -1493,7 +1538,7 @@ async function runServe(
         const body = (await req.json()) as { frameNumber?: number; timestampMs?: number };
         await goLiveAtTarget(body);
         const packet = makePacket(true);
-        srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+        broadcastSceneDiff(srv, packet);
         return Response.json(buildScenePayload());
       }
 
@@ -1808,9 +1853,10 @@ async function runServe(
     },
     websocket: {
       open(ws) {
-        const { clientId } = ws.data;
+        const { clientId, encoding } = ws.data;
         sockets.set(clientId, ws);
         ws.subscribe(SCENE_TOPIC);
+        ws.subscribe(encoding === 'binary' ? SCENE_BINARY_TOPIC : SCENE_TEXT_TOPIC);
 
         const roleMsg = roles.connect(clientId);
         ws.send(JSON.stringify(roleMsg));
@@ -1856,7 +1902,7 @@ async function runServe(
               accessibilityTree: buildAccessibilityTree(loop.scene),
               springStates: loop.springs,
             });
-        ws.send(JSON.stringify(keyframe));
+        sendSceneDiffToSocket(ws, keyframe);
         const activeHmrError =
           hmrWatcher?.getStats().lastError ?? activeAdapter?.getLastHmrError?.() ?? null;
         if (activeHmrError) {
@@ -1882,6 +1928,18 @@ async function runServe(
           return;
         }
 
+        if (msg.type === 'hello') {
+          const wantsBinary = msg.encoding === 'binary' || msg.binary === true;
+          const nextEncoding: WsSceneEncoding = wantsBinary ? 'binary' : 'json';
+          if (ws.data.encoding !== nextEncoding) {
+            ws.unsubscribe(ws.data.encoding === 'binary' ? SCENE_BINARY_TOPIC : SCENE_TEXT_TOPIC);
+            ws.data.encoding = nextEncoding;
+            ws.subscribe(nextEncoding === 'binary' ? SCENE_BINARY_TOPIC : SCENE_TEXT_TOPIC);
+          }
+          ws.send(JSON.stringify({ type: 'hello_ack', encoding: ws.data.encoding }));
+          return;
+        }
+
         if (msg.type === 'input') {
           if (!roles.canSendInput(clientId)) {
             ws.send(
@@ -1897,14 +1955,14 @@ async function runServe(
           if (activeAdapter?.handleInput) {
             const packet = await activeAdapter.handleInput(event);
             if (packet) {
-              server.publish(SCENE_TOPIC, JSON.stringify(packet));
+              broadcastSceneDiff(server, packet);
             }
             return;
           }
           loop.enqueueInput(event);
           loop.step();
           const packet = makePacket(false);
-          server.publish(SCENE_TOPIC, JSON.stringify(packet));
+          broadcastSceneDiff(server, packet);
           return;
         }
 
@@ -1953,7 +2011,7 @@ async function runServe(
             hmrWatcher?.getInitialKeyframePacket() ??
             activeAdapter?.getInitialKeyframePacket?.() ??
             makePacket(true);
-          ws.send(JSON.stringify(keyframe));
+          sendSceneDiffToSocket(ws, keyframe);
           return;
         }
 
@@ -1965,25 +2023,27 @@ async function runServe(
             SCENE_TOPIC,
             JSON.stringify({ type: 'target_changed', target: activeTarget, appName: app.appName })
           );
-          server.publish(SCENE_TOPIC, JSON.stringify(makePacket(true)));
+          broadcastSceneDiff(server, makePacket(true));
           return;
         }
 
         if (msg.type === 'reset') {
           await resetSession();
-          server.publish(SCENE_TOPIC, JSON.stringify(makePacket(true)));
+          broadcastSceneDiff(server, makePacket(true));
           return;
         }
 
         if (msg.type === 'go_live') {
           await goLiveAtTarget({ frameNumber: msg.frameNumber, timestampMs: msg.timestampMs });
-          server.publish(SCENE_TOPIC, JSON.stringify(makePacket(true)));
+          broadcastSceneDiff(server, makePacket(true));
         }
       },
       close(ws) {
         const { clientId } = ws.data;
         sockets.delete(clientId);
         ws.unsubscribe(SCENE_TOPIC);
+        ws.unsubscribe(SCENE_TEXT_TOPIC);
+        ws.unsubscribe(SCENE_BINARY_TOPIC);
         const res = roles.disconnect(clientId);
 
         if (res.promotedClientId) {
@@ -2021,7 +2081,11 @@ async function runServe(
 
   if (activeAdapter && (runContext?.kind === 'android' || runContext?.kind === 'tauri')) {
     adapterUnsubscribe = activeAdapter.onMessage((msg) => {
-      server.publish(SCENE_TOPIC, JSON.stringify(msg));
+      if (msg.type === 'scene_diff') {
+        broadcastSceneDiff(server, msg);
+      } else {
+        server.publish(SCENE_TOPIC, JSON.stringify(msg));
+      }
     });
     try {
       await activeAdapter.start({

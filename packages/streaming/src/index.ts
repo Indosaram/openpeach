@@ -5,6 +5,7 @@ export {
   encodeSceneDiffBinary,
   decodeSceneDiffBinary,
   encodeSceneDiffToBinary,
+  isBinarySceneDiffFrame,
   SessionRoleManager,
   type ClientRole,
   type InputEvent,
