@@ -1,10 +1,11 @@
 /**
- * @openpeach/react-native — Phase 3b Fabric UIManager & TurboModule Bridge
+ * @openpeach/react-native — Fabric UIManager, Yoga ShadowTree & TurboModule Bridge
  *
- * Wires `createWasmJsiHostImports` (`packages/core/src/native-package-builder.ts`)
- * and `SceneCommitApplier` (`packages/core/src/scene-commit.ts`) so React Native's
- * Fabric globals (`nativeFabricUIManager`, `__turboModuleProxy`, `RN$Bridgeless`)
- * mount Fabric component views directly into the binary commit scene store.
+ * Wires `createWasmJsiHostImports` (`packages/core/src/native-package-builder.ts`),
+ * Yoga `ShadowTree` layout (`computeLayout` + `SafeAreaView` inset propagation),
+ * `FabricEventEmitter` synthetic event dispatch, and `SceneCommitApplier` /
+ * `native/compositor/` OPCM emission so upstream `ReactFabric` (or its vendored
+ * `react-reconciler` fallback) speaks the exact `nativeFabricUIManager` ABI.
  *
  * Supports `OPENPEACH_PIPELINE=framework` routing without affecting legacy RN paths.
  */
@@ -35,7 +36,11 @@ import {
   type LayerFieldValue,
   type Rgba,
 } from '../../core/src/scene-commit-format.ts';
-import type { SceneNodeInput } from '../../core/src/scene.ts';
+import {
+  computeLayout,
+  type LayoutNode,
+  type SceneNodeInput,
+} from '../../core/src/scene.ts';
 import { OPENPEACH_PIPELINE_ENV } from '../../core/src/swiftui-project-scanner.ts';
 
 // ============================================================================
@@ -136,6 +141,8 @@ const FABRIC_VIEW_ALIAS_MAP: Readonly<Record<string, FabricComponentViewName>> =
 
   RNCSafeAreaView: 'RNCSafeAreaView',
   RNCSafeAreaProvider: 'RNCSafeAreaView',
+  SafeAreaView: 'RNCSafeAreaView',
+  SafeAreaProvider: 'RNCSafeAreaView',
 
   RNSScreen: 'RNSScreen',
   RNSScreenStack: 'RNSScreenStack',
@@ -148,7 +155,7 @@ export function resolveFabricComponentView(viewName: string): FabricComponentVie
 }
 
 // ============================================================================
-// Fabric ShadowNode, Event Handler & TurboModule Types
+// Fabric ShadowNode, Layout Metrics, Event Emitter & TurboModule Types
 // ============================================================================
 
 export interface FabricNodeHandle {
@@ -166,12 +173,68 @@ export interface FabricChildSet {
   readonly children: FabricNodeHandle[];
 }
 
+export interface FabricLayoutMetrics {
+  /** Frame X relative to parent shadow node (points). */
+  readonly x: number;
+  /** Frame Y relative to parent shadow node (points). */
+  readonly y: number;
+  /** Computed Yoga layout width (points). */
+  readonly width: number;
+  /** Computed Yoga layout height (points). */
+  readonly height: number;
+  /** Absolute window/root X coordinate (points). */
+  readonly pageX: number;
+  /** Absolute window/root Y coordinate (points). */
+  readonly pageY: number;
+}
+
+export interface FabricCommandRecord {
+  readonly reactTag: number;
+  readonly viewName: string;
+  readonly commandName: string;
+  readonly args: unknown[];
+}
+
+export interface FabricJSResponderState {
+  readonly reactTag: number;
+  readonly blockNativeResponder: boolean;
+}
+
 export type FabricEventHandler = (
   eventTarget: unknown,
   type: string,
   payload?: unknown,
 ) => void;
 
+export type FabricMeasureCallback = (
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  pageX: number,
+  pageY: number,
+) => void;
+
+export type FabricMeasureInWindowCallback = (
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+) => void;
+
+export type FabricMeasureLayoutOnSuccess = (
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+) => void;
+
+export type FabricMeasureLayoutOnFail = () => void;
+
+/**
+ * Complete `nativeFabricUIManager` host method table matching upstream
+ * `react-native/Libraries/Renderer/implementations/ReactFabric-prod.js`.
+ */
 export interface NativeFabricUIManager {
   createNode: (
     reactTag: number,
@@ -195,6 +258,65 @@ export interface NativeFabricUIManager {
   appendChildToSet: (childSet: FabricChildSet, childNode: FabricNodeHandle) => void;
   completeRoot: (rootTag: number, newChildSet: FabricChildSet | FabricNodeHandle[]) => void;
   registerEventHandler: (handler: FabricEventHandler) => void;
+  dispatchCommand: (
+    nodeOrTag: FabricNodeHandle | number | null | undefined,
+    commandName: string,
+    args?: unknown[],
+  ) => void;
+  measure: (
+    nodeOrTag: FabricNodeHandle | number | null | undefined,
+    callback: FabricMeasureCallback,
+  ) => void;
+  measureInWindow: (
+    nodeOrTag: FabricNodeHandle | number | null | undefined,
+    callback: FabricMeasureInWindowCallback,
+  ) => void;
+  measureLayout: (
+    nodeOrTag: FabricNodeHandle | number | null | undefined,
+    relativeToNodeOrTag: FabricNodeHandle | number | null | undefined,
+    onFail?: FabricMeasureLayoutOnFail | null,
+    onSuccess?: FabricMeasureLayoutOnSuccess | null,
+  ) => void;
+  setJSResponder: (
+    nodeOrTag: FabricNodeHandle | number | null | undefined,
+    blockNativeResponder?: boolean,
+  ) => void;
+  setIsJSResponder: (
+    nodeOrTag: FabricNodeHandle | number | null | undefined,
+    isJSResponder: boolean,
+    blockNativeResponder?: boolean,
+  ) => void;
+  clearJSResponder: () => void;
+  findShadowNodeByTag_DEPRECATED: (reactTag: number) => FabricNodeHandle | null;
+  sendAccessibilityEvent: (
+    nodeOrTag: FabricNodeHandle | number | null | undefined,
+    eventType: string,
+  ) => void;
+  unstable_DiscreteEventPriority: number;
+  unstable_getCurrentEventPriority: () => number;
+}
+
+/**
+ * Event emitter bridging native / compositor events back into `ReactFabric`'s
+ * registered `nativeFabricUIManager.registerEventHandler` callback.
+ */
+export interface FabricEventEmitter {
+  /** Dispatch a synthetic event directly to a Fabric event target. */
+  dispatchEvent: (eventTarget: unknown, type: string, payload?: unknown) => boolean;
+  /** Resolve a mounted `reactTag` to its `eventTarget` and dispatch a synthetic event. */
+  receiveEvent: (reactTag: number, topLevelType: string, payload?: unknown) => boolean;
+  /** Returns true when a ReactFabric event handler is currently registered. */
+  hasHandler: () => boolean;
+}
+
+/** Structural interface for `NativeCompositorSession` (`packages/core/src/compositor-ffi.ts`). */
+export interface FabricCompositorSink {
+  commitAndRender: (
+    commitBuf: Uint8Array,
+    frameTimeSec?: number,
+    flags?: number,
+    throwOnError?: boolean,
+  ) => number;
 }
 
 export interface FabricBridgeOptions {
@@ -208,6 +330,12 @@ export interface FabricBridgeOptions {
   turboModules?: Record<string, Record<string, unknown>>;
   /** Optional custom image resolver fallback. */
   resolveImage?: (imageId: number) => ResolvedImage | null | undefined;
+  /** Optional native C++ Skia compositor (`native/compositor/`) to receive OPCM commits directly. */
+  compositor?: FabricCompositorSink;
+  /** Optional callback invoked with every emitted binary OPCM commit buffer. */
+  onCommit?: (commitBytes: Uint8Array, sequence: number) => void;
+  /** Optional command listener invoked on `nativeFabricUIManager.dispatchCommand`. */
+  onCommand?: (record: FabricCommandRecord) => void;
 }
 
 export interface FabricBridgeStats {
@@ -215,7 +343,10 @@ export interface FabricBridgeStats {
   sequence: number;
   layerCount: number;
   mountedTags: number;
+  trackedTagCount: number;
   mountedViewTypes: Record<string, number>;
+  jsResponderTag: number | null;
+  dispatchedCommandCount: number;
   handleStats: ReturnType<WasmJsiHostBridge['getHandleStats']>;
 }
 
@@ -243,6 +374,7 @@ export interface FabricBridge {
   readonly jsiBridge: WasmJsiHostBridge;
   readonly globalObject: Record<string, unknown>;
   readonly nativeFabricUIManager: NativeFabricUIManager;
+  readonly eventEmitter: FabricEventEmitter;
   readonly turboModuleProxy: (name: string) => Record<string, unknown> | null;
   registerTurboModule: (name: string, mod: Record<string, unknown>) => void;
   bindWasmInstance: (instance: WebAssembly.Instance) => void;
@@ -251,16 +383,21 @@ export interface FabricBridge {
     options?: { callInit?: boolean; extraImports?: WebAssembly.Imports },
   ) => Promise<LoadedFabricWasmModule>;
   dispatchEvent: (eventTarget: unknown, type: string, payload?: unknown) => boolean;
+  dispatchEventByTag: (reactTag: number, type: string, payload?: unknown) => boolean;
   toSceneInput: (options?: SceneInputOptions) => SceneNodeInput | null;
   getLastCommitBytes: () => Uint8Array | null;
   getLayerIdForTag: (reactTag: number) => number | undefined;
+  getLayoutMetricsForTag: (reactTag: number) => FabricLayoutMetrics | null;
+  getJSResponder: () => FabricJSResponderState | null;
+  getDispatchedCommands: () => readonly FabricCommandRecord[];
+  getTrackedTagCount: () => number;
   commitAnimationOps: (ops: CommitOp[]) => Uint8Array;
   getStats: () => FabricBridgeStats;
   reset: () => void;
 }
 
 // ============================================================================
-// Prop -> Binary Commit Field Helpers
+// Prop -> Yoga ShadowTree & Binary Commit Field Helpers
 // ============================================================================
 
 const NAMED_COLORS: Readonly<Record<string, Rgba>> = {
@@ -335,7 +472,7 @@ function flattenStyle(rawStyle: unknown): Record<string, unknown> {
     return merged;
   }
   if (typeof rawStyle === 'object') {
-    return rawStyle as Record<string, unknown>;
+    return { ...(rawStyle as Record<string, unknown>) };
   }
   return {};
 }
@@ -404,7 +541,11 @@ function extractImageSourceUri(props: Record<string, unknown>): string | null {
   if (typeof source === 'string' && source.length > 0) return source;
   if (Array.isArray(source)) {
     for (const entry of source) {
-      if (entry && typeof entry === 'object' && typeof (entry as { uri?: unknown }).uri === 'string') {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        typeof (entry as { uri?: unknown }).uri === 'string'
+      ) {
         return (entry as { uri: string }).uri;
       }
     }
@@ -416,11 +557,35 @@ function extractImageSourceUri(props: Record<string, unknown>): string | null {
   return null;
 }
 
-function extractTextValue(props: Record<string, unknown>, componentView: FabricComponentViewName): string | null {
+function collectNestedText(node: FabricNodeHandle): string {
+  if (typeof node.props.text === 'string') return node.props.text;
+  if (typeof node.props.children === 'string') return node.props.children;
+  if (typeof node.props.children === 'number') return String(node.props.children);
+  let out = '';
+  for (const child of node.children) {
+    if (
+      child.viewName === 'RCTRawText' ||
+      child.viewName === 'RCTVirtualText' ||
+      child.componentView === 'RCTParagraphComponentView'
+    ) {
+      out += collectNestedText(child);
+    }
+  }
+  return out;
+}
+
+function extractTextValue(
+  node: FabricNodeHandle,
+  props: Record<string, unknown>,
+  componentView: FabricComponentViewName,
+): string | null {
   if (typeof props.text === 'string') return props.text;
   if (componentView === 'RCTTextInputComponentView') {
-    if (typeof props.value === 'string') return props.value;
-    if (typeof props.defaultValue === 'string') return props.defaultValue;
+    if (typeof props.value === 'string' && props.value.length > 0) return props.value;
+    if (typeof props.value === 'number' && props.value !== 0) return String(props.value);
+    if (typeof props.defaultValue === 'string' && props.defaultValue.length > 0) {
+      return props.defaultValue;
+    }
     if (typeof props.placeholder === 'string') return props.placeholder;
     return '';
   }
@@ -428,7 +593,19 @@ function extractTextValue(props: Record<string, unknown>, componentView: FabricC
     return props.title;
   }
   if (typeof props.children === 'string') return props.children;
+  if (typeof props.children === 'number') return String(props.children);
+  if (componentView === 'RCTParagraphComponentView' && node.children.length > 0) {
+    return collectNestedText(node);
+  }
   return null;
+}
+
+function isFoldableRawTextChild(child: FabricNodeHandle): boolean {
+  return (
+    child.viewName === 'RCTRawText' ||
+    child.viewName === 'RCTVirtualText' ||
+    child.componentView === 'RCTParagraphComponentView'
+  );
 }
 
 function layerKindForView(componentView: FabricComponentViewName): number {
@@ -444,6 +621,207 @@ function layerKindForView(componentView: FabricComponentViewName): number {
     default:
       return OP_KIND.LAYER;
   }
+}
+
+function sceneNodeTypeForView(componentView: FabricComponentViewName): string {
+  switch (componentView) {
+    case 'RCTParagraphComponentView':
+    case 'RNSScreenStackHeaderConfig':
+      return 'Text';
+    case 'RCTTextInputComponentView':
+      return 'TextInput';
+    case 'RCTImageComponentView':
+      return 'Image';
+    case 'RCTScrollViewComponentView':
+      return 'ScrollView';
+    default:
+      return 'View';
+  }
+}
+
+function resolveTagFromNodeOrTag(
+  nodeOrTag: FabricNodeHandle | number | null | undefined,
+): number | null {
+  if (typeof nodeOrTag === 'number' && Number.isFinite(nodeOrTag)) return nodeOrTag;
+  if (nodeOrTag && typeof nodeOrTag === 'object' && typeof nodeOrTag.reactTag === 'number') {
+    return nodeOrTag.reactTag;
+  }
+  return null;
+}
+
+function roundCoord(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+// ============================================================================
+// Yoga ShadowTree -> SceneNodeInput Builder (with SafeAreaView Inset Propagation)
+// ============================================================================
+
+interface SafeAreaEdges {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+interface ShadowLayoutEntry {
+  node: FabricNodeHandle;
+  foldedTextChildren: FabricNodeHandle[];
+  childEntries: ShadowLayoutEntry[];
+}
+
+function buildShadowSceneInput(
+  node: FabricNodeHandle,
+  viewport: { width: number; height: number },
+  remainingSafeArea: SafeAreaEdges,
+  isTopLevelRoot: boolean,
+): { input: SceneNodeInput; entry: ShadowLayoutEntry } {
+  const rawStyle = flattenStyle(node.props.style);
+  const style: Record<string, unknown> = { ...rawStyle };
+
+  // Expand React Native Yoga shorthand margins/paddings into explicit edges for `computeLayout`
+  if (typeof style.margin === 'number') {
+    if (style.marginTop === undefined) style.marginTop = style.margin;
+    if (style.marginBottom === undefined) style.marginBottom = style.margin;
+    if (style.marginLeft === undefined) style.marginLeft = style.margin;
+    if (style.marginRight === undefined) style.marginRight = style.margin;
+  }
+  if (typeof style.marginVertical === 'number') {
+    if (style.marginTop === undefined) style.marginTop = style.marginVertical;
+    if (style.marginBottom === undefined) style.marginBottom = style.marginVertical;
+  }
+  if (typeof style.marginHorizontal === 'number') {
+    if (style.marginLeft === undefined) style.marginLeft = style.marginHorizontal;
+    if (style.marginRight === undefined) style.marginRight = style.marginHorizontal;
+  }
+  if (typeof style.padding === 'number') {
+    if (style.paddingTop === undefined) style.paddingTop = style.padding;
+    if (style.paddingBottom === undefined) style.paddingBottom = style.padding;
+    if (style.paddingLeft === undefined) style.paddingLeft = style.padding;
+    if (style.paddingRight === undefined) style.paddingRight = style.padding;
+  }
+  if (typeof style.paddingVertical === 'number') {
+    if (style.paddingTop === undefined) style.paddingTop = style.paddingVertical;
+    if (style.paddingBottom === undefined) style.paddingBottom = style.paddingVertical;
+  }
+  if (typeof style.paddingHorizontal === 'number') {
+    if (style.paddingLeft === undefined) style.paddingLeft = style.paddingHorizontal;
+    if (style.paddingRight === undefined) style.paddingRight = style.paddingHorizontal;
+  }
+
+  // Propagate top-level backgroundColor prop (e.g. `<ScrollView backgroundColor="#1b262c">`)
+  if (typeof node.props.backgroundColor === 'string' && style.backgroundColor === undefined) {
+    style.backgroundColor = node.props.backgroundColor;
+  }
+
+  // Root & ScrollView & Header defaults matching React Native Yoga behavior
+  if (isTopLevelRoot || node.componentView === 'RCTRootComponentView') {
+    if (style.width === undefined) style.width = viewport.width;
+    if (style.height === undefined) style.height = viewport.height;
+    if (style.flexDirection === undefined) style.flexDirection = 'column';
+  } else if (node.componentView === 'RCTScrollViewComponentView') {
+    if (style.flex === undefined && style.height === undefined) style.flex = 1;
+    if (style.flexDirection === undefined) {
+      style.flexDirection = node.props.horizontal ? 'row' : 'column';
+    }
+    if (style.overflow === undefined) style.overflow = 'hidden';
+  } else if (node.componentView === 'RNSScreenStackHeaderConfig') {
+    if (style.width === undefined) style.width = viewport.width;
+    if (style.height === undefined) style.height = 44;
+  }
+
+  // SafeAreaView inset propagation (mirrors iOS RNCSafeAreaView Yoga padding)
+  let nextSafeArea: SafeAreaEdges = remainingSafeArea;
+  if (node.componentView === 'RNCSafeAreaView') {
+    const propInsets = node.props.safeAreaInsets as Partial<SafeAreaEdges> | undefined;
+    const effectiveInsets: SafeAreaEdges = {
+      top: numOr(propInsets?.top, remainingSafeArea.top),
+      right: numOr(propInsets?.right, remainingSafeArea.right),
+      bottom: numOr(propInsets?.bottom, remainingSafeArea.bottom),
+      left: numOr(propInsets?.left, remainingSafeArea.left),
+    };
+    // If caller already positioned the RNCSafeAreaView explicitly at `top >= effectiveInsets.top`,
+    // do not double-pad it.
+    const alreadyOffsetTop =
+      typeof style.top === 'number' && Number.isFinite(style.top) && style.top > 0;
+    const edges = Array.isArray(node.props.edges)
+      ? new Set(node.props.edges as string[])
+      : null;
+    const applyTop = !alreadyOffsetTop && (!edges || edges.has('top'));
+    const applyBottom = !alreadyOffsetTop && (!edges || edges.has('bottom'));
+    const applyLeft = !edges || edges.has('left');
+    const applyRight = !edges || edges.has('right');
+
+    const basePad = numOr(style.padding, 0);
+    const basePadV = numOr(style.paddingVertical, basePad);
+    const basePadH = numOr(style.paddingHorizontal, basePad);
+
+    if (applyTop && effectiveInsets.top > 0) {
+      style.paddingTop = numOr(style.paddingTop, basePadV) + effectiveInsets.top;
+    }
+    if (applyBottom && effectiveInsets.bottom > 0) {
+      style.paddingBottom = numOr(style.paddingBottom, basePadV) + effectiveInsets.bottom;
+    }
+    if (applyLeft && effectiveInsets.left > 0) {
+      style.paddingLeft = numOr(style.paddingLeft, basePadH) + effectiveInsets.left;
+    }
+    if (applyRight && effectiveInsets.right > 0) {
+      style.paddingRight = numOr(style.paddingRight, basePadH) + effectiveInsets.right;
+    }
+
+    nextSafeArea = {
+      top: applyTop ? 0 : remainingSafeArea.top,
+      right: applyRight ? 0 : remainingSafeArea.right,
+      bottom: applyBottom ? 0 : remainingSafeArea.bottom,
+      left: applyLeft ? 0 : remainingSafeArea.left,
+    };
+  }
+
+  // Fold RCTRawText / nested text fragments into parent RCTParagraphComponentView
+  const foldedTextChildren: FabricNodeHandle[] = [];
+  const childInputs: SceneNodeInput[] = [];
+  const childEntries: ShadowLayoutEntry[] = [];
+
+  if (node.componentView === 'RCTParagraphComponentView') {
+    for (const child of node.children) {
+      if (isFoldableRawTextChild(child)) {
+        foldedTextChildren.push(child);
+      } else {
+        const built = buildShadowSceneInput(child, viewport, nextSafeArea, false);
+        childInputs.push(built.input);
+        childEntries.push(built.entry);
+      }
+    }
+  } else {
+    for (const child of node.children) {
+      const built = buildShadowSceneInput(child, viewport, nextSafeArea, false);
+      childInputs.push(built.input);
+      childEntries.push(built.entry);
+    }
+  }
+
+  const mergedProps: Record<string, unknown> = { ...node.props, ...style };
+  const textValue = extractTextValue(node, mergedProps, node.componentView);
+  const imageUri =
+    node.componentView === 'RCTImageComponentView' ? extractImageSourceUri(mergedProps) : null;
+
+  const input: SceneNodeInput = {
+    type: sceneNodeTypeForView(node.componentView),
+    testID: typeof node.props.testID === 'string' ? node.props.testID : undefined,
+    style: style as SceneNodeInput['style'],
+    text: textValue ?? undefined,
+    placeholder:
+      node.componentView === 'RCTTextInputComponentView' && typeof node.props.placeholder === 'string'
+        ? node.props.placeholder
+        : undefined,
+    imagePath: imageUri ?? undefined,
+    children: childInputs.length > 0 ? childInputs : undefined,
+  };
+
+  return {
+    input,
+    entry: { node, foldedTextChildren, childEntries },
+  };
 }
 
 // ============================================================================
@@ -484,25 +862,63 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
   const globalObject: Record<string, unknown> = options.globalObject ?? {};
   const jsiBridge = createWasmJsiHostImports({ globalObject });
 
-  // Tracked Fabric layers currently mounted in `SceneCommitApplier`
+  // Tracked Fabric layers & shadow nodes currently mounted in `SceneCommitApplier`
   let sequence = 0;
   let commitCount = 0;
   let lastCommitBytes: Uint8Array | null = null;
   let eventHandler: FabricEventHandler | null = null;
 
-  // Map reactTag -> layerId (uint32 >= 1) and view metadata
+  // Map reactTag <-> layerId (uint32 >= 1), shadow nodes, and Yoga layout metrics
   let nextLayerId = 1;
   const tagToLayerId = new Map<number, number>();
+  const layerIdToTag = new Map<number, number>();
   const mountedLayerIds = new Set<number>();
   const mountedViewTypeByLayerId = new Map<number, FabricComponentViewName>();
   const rootLayerIdByRootTag = new Map<number, number>();
+  const mountedShadowNodesByTag = new Map<number, FabricNodeHandle>();
+  const layoutMetricsByTag = new Map<number, FabricLayoutMetrics>();
+  const mountedTagsByRoot = new Map<number, Set<number>>();
+  const mountedLayerIdsByRoot = new Map<number, Set<number>>();
+
+  // JS Responder & dispatched command tracking
+  let jsResponder: FabricJSResponderState | null = null;
+  const dispatchedCommands: FabricCommandRecord[] = [];
 
   const ensureLayerIdForTag = (tag: number): number => {
     const existing = tagToLayerId.get(tag);
     if (existing !== undefined) return existing;
     const id = nextLayerId++;
     tagToLayerId.set(tag, id);
+    layerIdToTag.set(id, tag);
     return id;
+  };
+
+  const purgeTag = (tag: number): void => {
+    const layerId = tagToLayerId.get(tag);
+    if (layerId !== undefined) {
+      tagToLayerId.delete(tag);
+      layerIdToTag.delete(layerId);
+      mountedLayerIds.delete(layerId);
+      mountedViewTypeByLayerId.delete(layerId);
+    }
+    mountedShadowNodesByTag.delete(tag);
+    layoutMetricsByTag.delete(tag);
+    if (jsResponder && jsResponder.reactTag === tag) {
+      jsResponder = null;
+    }
+  };
+
+  const emitCommitBytes = (ops: CommitOp[]): Uint8Array => {
+    sequence += 1;
+    const bytes = encodeCommit({ sequence, ops });
+    lastCommitBytes = bytes;
+    applier.applyBytes(bytes);
+    if (options.compositor) {
+      options.compositor.commitAndRender(bytes, 0, 0, true);
+    }
+    options.onCommit?.(bytes, sequence);
+    commitCount += 1;
+    return bytes;
   };
 
   // TurboModule registry with built-in iOS / RN / Expo core modules
@@ -591,20 +1007,28 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     return turboModules.get(name) ?? null;
   };
 
-  // Build binary CommitOps for a single FabricNodeHandle
-  const emitNodeOps = (
-    node: FabricNodeHandle,
+  // Register shadow nodes + Yoga layout metrics and emit binary CommitOps
+  const emitShadowEntryOps = (
+    entry: ShadowLayoutEntry,
+    layoutNode: LayoutNode | null,
     parentLayerId: number | null,
+    parentOriginX: number,
+    parentOriginY: number,
     childIndex: number,
-    nextMounted: Set<number>,
+    nextMountedLayers: Set<number>,
+    nextCommittedTags: Set<number>,
     ops: CommitOp[],
   ): void => {
+    const { node } = entry;
     const layerId = ensureLayerIdForTag(node.reactTag);
-    nextMounted.add(layerId);
+    nextMountedLayers.add(layerId);
+    nextCommittedTags.add(node.reactTag);
     mountedViewTypeByLayerId.set(layerId, node.componentView);
+    mountedShadowNodesByTag.set(node.reactTag, node);
 
     const kind = layerKindForView(node.componentView);
-    if (!mountedLayerIds.has(layerId)) {
+    const isExistingLayer = mountedLayerIds.has(layerId);
+    if (!isExistingLayer) {
       ops.push({ op: 'create', id: layerId, kind });
       mountedLayerIds.add(layerId);
     }
@@ -621,10 +1045,23 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     const defaultW = isRoot ? viewport.width : isHeaderConfig ? viewport.width : 0;
     const defaultH = isRoot ? viewport.height : isHeaderConfig ? 44 : 0;
 
-    const x = numOr(merged.left ?? merged.x, 0);
-    const y = numOr(merged.top ?? merged.y, 0);
-    const w = numOr(merged.width, defaultW);
-    const h = numOr(merged.height, defaultH);
+    // Prefer Yoga ShadowTree computed layout metrics; fall back to explicit style coords if unavailable
+    const pageX = layoutNode ? roundCoord(layoutNode.modelRect.x) : numOr(merged.left ?? merged.x, 0) + parentOriginX;
+    const pageY = layoutNode ? roundCoord(layoutNode.modelRect.y) : numOr(merged.top ?? merged.y, 0) + parentOriginY;
+    const x = layoutNode ? roundCoord(layoutNode.modelRect.x - parentOriginX) : numOr(merged.left ?? merged.x, 0);
+    const y = layoutNode ? roundCoord(layoutNode.modelRect.y - parentOriginY) : numOr(merged.top ?? merged.y, 0);
+    const w = layoutNode ? Math.max(0, roundCoord(layoutNode.modelRect.width)) : numOr(merged.width, defaultW);
+    const h = layoutNode ? Math.max(0, roundCoord(layoutNode.modelRect.height)) : numOr(merged.height, defaultH);
+
+    const metrics: FabricLayoutMetrics = { x, y, width: w, height: h, pageX, pageY };
+    layoutMetricsByTag.set(node.reactTag, metrics);
+
+    // Track folded raw-text child tags so findShadowNodeByTag_DEPRECATED & cleanup stay consistent
+    for (const folded of entry.foldedTextChildren) {
+      nextCommittedTags.add(folded.reactTag);
+      mountedShadowNodesByTag.set(folded.reactTag, folded);
+      layoutMetricsByTag.set(folded.reactTag, metrics);
+    }
 
     // ScrollView contentOffset maps to CALayer bounds origin
     let boundsX = 0;
@@ -650,6 +1087,11 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         field: OP_FIELD.OPACITY.id,
         value: { type: OP_VT.F64, value: merged.opacity },
       });
+    } else if (isExistingLayer) {
+      fields.push({
+        field: OP_FIELD.OPACITY.id,
+        value: { type: OP_VT.F64, value: 1 },
+      });
     }
 
     if (typeof merged.zIndex === 'number' && Number.isFinite(merged.zIndex)) {
@@ -657,11 +1099,16 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         field: OP_FIELD.Z_POSITION.id,
         value: { type: OP_VT.F64, value: merged.zIndex },
       });
+    } else if (isExistingLayer) {
+      fields.push({
+        field: OP_FIELD.Z_POSITION.id,
+        value: { type: OP_VT.F64, value: 0 },
+      });
     }
 
     if (merged.hidden === true || merged.display === 'none') {
       fields.push({ field: OP_FIELD.HIDDEN.id, value: { type: OP_VT.U32, value: 1 } });
-    } else if (merged.hidden === false || merged.display === 'flex') {
+    } else if (merged.hidden === false || merged.display === 'flex' || isExistingLayer) {
       fields.push({ field: OP_FIELD.HIDDEN.id, value: { type: OP_VT.U32, value: 0 } });
     }
 
@@ -670,6 +1117,11 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       fields.push({
         field: OP_FIELD.BACKGROUND_COLOR.id,
         value: { type: OP_VT.COLOR, value: bgColor },
+      });
+    } else if (isExistingLayer) {
+      fields.push({
+        field: OP_FIELD.BACKGROUND_COLOR.id,
+        value: { type: OP_VT.COLOR, value: [0, 0, 0, 0] },
       });
     }
 
@@ -682,12 +1134,22 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         field: OP_FIELD.CORNER_CURVE.id,
         value: { type: OP_VT.U32, value: OP_CORNER_CURVE.CONTINUOUS },
       });
+    } else if (isExistingLayer) {
+      fields.push({
+        field: OP_FIELD.CORNER_RADIUS.id,
+        value: { type: OP_VT.F64, value: 0 },
+      });
     }
 
     if (typeof merged.borderWidth === 'number' && Number.isFinite(merged.borderWidth)) {
       fields.push({
         field: OP_FIELD.BORDER_WIDTH.id,
         value: { type: OP_VT.F64, value: merged.borderWidth },
+      });
+    } else if (isExistingLayer) {
+      fields.push({
+        field: OP_FIELD.BORDER_WIDTH.id,
+        value: { type: OP_VT.F64, value: 0 },
       });
     }
 
@@ -696,6 +1158,11 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       fields.push({
         field: OP_FIELD.BORDER_COLOR.id,
         value: { type: OP_VT.COLOR, value: borderColor },
+      });
+    } else if (isExistingLayer) {
+      fields.push({
+        field: OP_FIELD.BORDER_COLOR.id,
+        value: { type: OP_VT.COLOR, value: [0, 0, 0, 1] },
       });
     }
 
@@ -707,6 +1174,11 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       fields.push({
         field: OP_FIELD.MASKS_TO_BOUNDS.id,
         value: { type: OP_VT.U32, value: 1 },
+      });
+    } else if (isExistingLayer) {
+      fields.push({
+        field: OP_FIELD.MASKS_TO_BOUNDS.id,
+        value: { type: OP_VT.U32, value: 0 },
       });
     }
 
@@ -725,9 +1197,18 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       node.componentView === 'RCTTextInputComponentView' ||
       (node.componentView === 'RNSScreenStackHeaderConfig' && typeof merged.title === 'string')
     ) {
-      const textStr = extractTextValue(merged, node.componentView) ?? '';
+      const textStr = extractTextValue(node, merged, node.componentView) ?? '';
+      const isShowingPlaceholder =
+        node.componentView === 'RCTTextInputComponentView' &&
+        !merged.value &&
+        !merged.defaultValue &&
+        typeof merged.placeholder === 'string';
       const textColor =
-        parseRgbaColor(merged.color ?? merged.titleColor) ?? ([0, 0, 0, 1] as Rgba);
+        parseRgbaColor(
+          isShowingPlaceholder
+            ? merged.placeholderTextColor ?? merged.color
+            : merged.color ?? merged.titleColor,
+        ) ?? ([0, 0, 0, 1] as Rgba);
       const fontSize = numOr(merged.fontSize ?? merged.titleFontSize, 17);
       const fontFamily =
         typeof merged.fontFamily === 'string'
@@ -787,9 +1268,49 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       }
     }
 
-    for (let i = 0; i < node.children.length; i++) {
-      emitNodeOps(node.children[i]!, layerId, i, nextMounted, ops);
+    const childLayouts = layoutNode?.children ?? [];
+    for (let i = 0; i < entry.childEntries.length; i++) {
+      emitShadowEntryOps(
+        entry.childEntries[i]!,
+        childLayouts[i] ?? null,
+        layerId,
+        pageX,
+        pageY,
+        i,
+        nextMountedLayers,
+        nextCommittedTags,
+        ops,
+      );
     }
+  };
+
+  const mergeClonedProps = (
+    oldProps: Record<string, unknown>,
+    newProps?: Record<string, unknown> | null,
+  ): Record<string, unknown> => {
+    const merged: Record<string, unknown> = { ...oldProps };
+    if (!newProps) return merged;
+    for (const [key, value] of Object.entries(newProps)) {
+      if (value === undefined) {
+        delete merged[key];
+      } else if (
+        key === 'style' &&
+        value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value)
+      ) {
+        const nextStyle: Record<string, unknown> = {};
+        for (const [sk, sv] of Object.entries(value as Record<string, unknown>)) {
+          if (sv !== undefined) {
+            nextStyle[sk] = sv;
+          }
+        }
+        merged.style = nextStyle;
+      } else {
+        merged[key] = value;
+      }
+    }
+    return merged;
   };
 
   const nativeFabricUIManager: NativeFabricUIManager = {
@@ -824,7 +1345,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     cloneNodeWithNewProps(node, newProps) {
       return {
         ...node,
-        props: { ...node.props, ...(newProps ?? {}) },
+        props: mergeClonedProps(node.props, newProps),
         children: [...node.children],
       };
     },
@@ -832,7 +1353,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     cloneNodeWithNewChildrenAndProps(node, newProps) {
       return {
         ...node,
-        props: { ...node.props, ...(newProps ?? {}) },
+        props: mergeClonedProps(node.props, newProps),
         children: [],
       };
     },
@@ -852,7 +1373,38 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     completeRoot(rootTag, newChildSet) {
       const children = Array.isArray(newChildSet) ? newChildSet : newChildSet.children;
       const ops: CommitOp[] = [];
-      const nextMounted = new Set<number>();
+      const prevRootLayers = mountedLayerIdsByRoot.get(rootTag) ?? new Set<number>();
+      const prevRootTags = mountedTagsByRoot.get(rootTag) ?? new Set<number>();
+      const nextRootLayers = new Set<number>();
+      const nextRootTags = new Set<number>();
+
+      // Empty child set = full root teardown (zero leaked Fabric node IDs)
+      if (children.length === 0) {
+        for (const oldLayerId of Array.from(prevRootLayers)) {
+          if (mountedLayerIds.has(oldLayerId)) {
+            ops.push({ op: 'destroy', id: oldLayerId });
+          }
+          const oldTag = layerIdToTag.get(oldLayerId);
+          if (oldTag !== undefined) {
+            purgeTag(oldTag);
+          } else {
+            mountedLayerIds.delete(oldLayerId);
+            mountedViewTypeByLayerId.delete(oldLayerId);
+          }
+        }
+        for (const oldTag of Array.from(prevRootTags)) {
+          purgeTag(oldTag);
+        }
+        rootLayerIdByRootTag.delete(rootTag);
+        mountedLayerIdsByRoot.delete(rootTag);
+        mountedTagsByRoot.delete(rootTag);
+
+        emitCommitBytes(ops);
+        return;
+      }
+
+      const layoutViewport = { x: 0, y: 0, width: viewport.width, height: viewport.height };
+      const initialSafeArea: SafeAreaEdges = { ...safeAreaInsets };
 
       // If the single top-level child is already an explicit RCTRootComponentView, use it as root.
       // Otherwise ensure an implicit OP_KIND.ROOT layer for `rootTag`.
@@ -862,7 +1414,19 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           : null;
 
       if (singleExplicitRoot) {
-        emitNodeOps(singleExplicitRoot, null, 0, nextMounted, ops);
+        const built = buildShadowSceneInput(singleExplicitRoot, viewport, initialSafeArea, true);
+        const laidOut = computeLayout(built.input, layoutViewport, { borderBox: true });
+        emitShadowEntryOps(
+          built.entry,
+          laidOut,
+          null,
+          0,
+          0,
+          0,
+          nextRootLayers,
+          nextRootTags,
+          ops,
+        );
         rootLayerIdByRootTag.set(rootTag, ensureLayerIdForTag(singleExplicitRoot.reactTag));
       } else {
         let rootLayerId = rootLayerIdByRootTag.get(rootTag);
@@ -870,8 +1434,18 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           rootLayerId = ensureLayerIdForTag(rootTag);
           rootLayerIdByRootTag.set(rootTag, rootLayerId);
         }
-        nextMounted.add(rootLayerId);
+        nextRootLayers.add(rootLayerId);
+        nextRootTags.add(rootTag);
         mountedViewTypeByLayerId.set(rootLayerId, 'RCTRootComponentView');
+        layoutMetricsByTag.set(rootTag, {
+          x: 0,
+          y: 0,
+          width: viewport.width,
+          height: viewport.height,
+          pageX: 0,
+          pageY: 0,
+        });
+
         if (!mountedLayerIds.has(rootLayerId)) {
           ops.push({ op: 'create', id: rootLayerId, kind: OP_KIND.ROOT });
           ops.push({
@@ -894,35 +1468,222 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           mountedLayerIds.add(rootLayerId);
         }
 
-        for (let i = 0; i < children.length; i++) {
-          emitNodeOps(children[i]!, rootLayerId, i, nextMounted, ops);
+        // Build Yoga ShadowTree rooted at the implicit root container
+        const builtChildren = children.map((child) =>
+          buildShadowSceneInput(child, viewport, initialSafeArea, false),
+        );
+        const rootInput: SceneNodeInput = {
+          type: 'View',
+          style: {
+            width: viewport.width,
+            height: viewport.height,
+            flexDirection: 'column',
+          },
+          children: builtChildren.map((b) => b.input),
+        };
+        const laidOutRoot = computeLayout(rootInput, layoutViewport, { borderBox: true });
+
+        for (let i = 0; i < builtChildren.length; i++) {
+          emitShadowEntryOps(
+            builtChildren[i]!.entry,
+            laidOutRoot.children[i] ?? null,
+            rootLayerId,
+            0,
+            0,
+            i,
+            nextRootLayers,
+            nextRootTags,
+            ops,
+          );
         }
       }
 
-      // Destroy layers removed from the committed tree
-      for (const existingLayerId of Array.from(mountedLayerIds)) {
-        if (!nextMounted.has(existingLayerId)) {
-          ops.push({ op: 'destroy', id: existingLayerId });
-          mountedLayerIds.delete(existingLayerId);
-          mountedViewTypeByLayerId.delete(existingLayerId);
+      // Destroy layers removed from this root's committed tree & purge orphaned tags
+      for (const existingLayerId of Array.from(prevRootLayers)) {
+        if (!nextRootLayers.has(existingLayerId)) {
+          if (mountedLayerIds.has(existingLayerId)) {
+            ops.push({ op: 'destroy', id: existingLayerId });
+          }
+          const oldTag = layerIdToTag.get(existingLayerId);
+          if (oldTag !== undefined && !nextRootTags.has(oldTag)) {
+            purgeTag(oldTag);
+          } else {
+            mountedLayerIds.delete(existingLayerId);
+            mountedViewTypeByLayerId.delete(existingLayerId);
+          }
+        }
+      }
+      for (const existingTag of Array.from(prevRootTags)) {
+        if (!nextRootTags.has(existingTag)) {
+          purgeTag(existingTag);
         }
       }
 
-      sequence += 1;
-      const bytes = encodeCommit({ sequence, ops });
-      lastCommitBytes = bytes;
-      applier.applyBytes(bytes);
-      commitCount += 1;
+      mountedLayerIdsByRoot.set(rootTag, nextRootLayers);
+      mountedTagsByRoot.set(rootTag, nextRootTags);
+
+      emitCommitBytes(ops);
     },
 
     registerEventHandler(handler) {
       eventHandler = handler;
+    },
+
+    dispatchCommand(nodeOrTag, commandName, args) {
+      const reactTag = resolveTagFromNodeOrTag(nodeOrTag);
+      if (reactTag === null) return;
+      const shadowNode = mountedShadowNodesByTag.get(reactTag);
+      if (!shadowNode) return;
+
+      const record: FabricCommandRecord = {
+        reactTag,
+        viewName: shadowNode.viewName,
+        commandName,
+        args: Array.isArray(args) ? [...args] : [],
+      };
+      dispatchedCommands.push(record);
+
+      // Handle built-in ScrollView scrollTo command directly on committed bounds
+      if (
+        shadowNode.componentView === 'RCTScrollViewComponentView' &&
+        commandName === 'scrollTo' &&
+        record.args.length >= 2
+      ) {
+        const layerId = tagToLayerId.get(reactTag);
+        const metrics = layoutMetricsByTag.get(reactTag);
+        if (layerId !== undefined && metrics) {
+          const sx = numOr(record.args[0], 0);
+          const sy = numOr(record.args[1], 0);
+          emitCommitBytes([
+            {
+              op: 'setLayer',
+              id: layerId,
+              fields: [
+                {
+                  field: OP_FIELD.BOUNDS.id,
+                  value: { type: OP_VT.RECT, value: [sx, sy, metrics.width, metrics.height] },
+                },
+              ],
+            },
+          ]);
+        }
+      }
+
+      options.onCommand?.(record);
+    },
+
+    measure(nodeOrTag, callback) {
+      if (typeof callback !== 'function') return;
+      const reactTag = resolveTagFromNodeOrTag(nodeOrTag);
+      if (reactTag === null) return;
+      const metrics = layoutMetricsByTag.get(reactTag);
+      if (!metrics) return;
+      callback(
+        metrics.x,
+        metrics.y,
+        metrics.width,
+        metrics.height,
+        metrics.pageX,
+        metrics.pageY,
+      );
+    },
+
+    measureInWindow(nodeOrTag, callback) {
+      if (typeof callback !== 'function') return;
+      const reactTag = resolveTagFromNodeOrTag(nodeOrTag);
+      if (reactTag === null) return;
+      const metrics = layoutMetricsByTag.get(reactTag);
+      if (!metrics) return;
+      callback(metrics.pageX, metrics.pageY, metrics.width, metrics.height);
+    },
+
+    measureLayout(nodeOrTag, relativeToNodeOrTag, onFail, onSuccess) {
+      const reactTag = resolveTagFromNodeOrTag(nodeOrTag);
+      const relativeTag = resolveTagFromNodeOrTag(relativeToNodeOrTag);
+      if (reactTag === null || relativeTag === null) {
+        onFail?.();
+        return;
+      }
+      const nodeMetrics = layoutMetricsByTag.get(reactTag);
+      const relativeMetrics = layoutMetricsByTag.get(relativeTag);
+      if (!nodeMetrics || !relativeMetrics) {
+        onFail?.();
+        return;
+      }
+      const left = roundCoord(nodeMetrics.pageX - relativeMetrics.pageX);
+      const top = roundCoord(nodeMetrics.pageY - relativeMetrics.pageY);
+      onSuccess?.(left, top, nodeMetrics.width, nodeMetrics.height);
+    },
+
+    setJSResponder(nodeOrTag, blockNativeResponder = false) {
+      const reactTag = resolveTagFromNodeOrTag(nodeOrTag);
+      if (reactTag === null || !mountedShadowNodesByTag.has(reactTag)) {
+        jsResponder = null;
+        return;
+      }
+      jsResponder = { reactTag, blockNativeResponder: Boolean(blockNativeResponder) };
+    },
+
+    setIsJSResponder(nodeOrTag, isJSResponder, blockNativeResponder = false) {
+      if (!isJSResponder) {
+        const reactTag = resolveTagFromNodeOrTag(nodeOrTag);
+        if (reactTag === null || jsResponder?.reactTag === reactTag) {
+          jsResponder = null;
+        }
+        return;
+      }
+      nativeFabricUIManager.setJSResponder(nodeOrTag, blockNativeResponder);
+    },
+
+    clearJSResponder() {
+      jsResponder = null;
+    },
+
+    findShadowNodeByTag_DEPRECATED(reactTag) {
+      return mountedShadowNodesByTag.get(reactTag) ?? null;
+    },
+
+    sendAccessibilityEvent(nodeOrTag, eventType) {
+      const reactTag = resolveTagFromNodeOrTag(nodeOrTag);
+      if (reactTag === null) return;
+      const shadowNode = mountedShadowNodesByTag.get(reactTag);
+      if (!shadowNode) return;
+      dispatchedCommands.push({
+        reactTag,
+        viewName: shadowNode.viewName,
+        commandName: `accessibility:${eventType}`,
+        args: [eventType],
+      });
+    },
+
+    unstable_DiscreteEventPriority: 1,
+    unstable_getCurrentEventPriority() {
+      return 1;
+    },
+  };
+
+  const eventEmitter: FabricEventEmitter = {
+    dispatchEvent(eventTarget, type, payload) {
+      if (!eventHandler) return false;
+      eventHandler(eventTarget, type, payload);
+      return true;
+    },
+    receiveEvent(reactTag, topLevelType, payload) {
+      if (!eventHandler) return false;
+      const shadowNode = mountedShadowNodesByTag.get(reactTag);
+      if (!shadowNode) return false;
+      eventHandler(shadowNode.eventTarget ?? shadowNode, topLevelType, payload);
+      return true;
+    },
+    hasHandler() {
+      return eventHandler !== null;
     },
   };
 
   // Install Fabric & Bridgeless globals onto the JSI host globalObject
   globalObject.nativeFabricUIManager = nativeFabricUIManager;
   globalObject.__turboModuleProxy = turboModuleProxy;
+  globalObject.FabricEventEmitter = eventEmitter;
   globalObject.RN$Bridgeless = true;
 
   return {
@@ -930,6 +1691,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     jsiBridge,
     globalObject,
     nativeFabricUIManager,
+    eventEmitter,
     turboModuleProxy,
     registerTurboModule(name, mod) {
       turboModules.set(name, mod);
@@ -945,7 +1707,9 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       };
       const instantiated = await WebAssembly.instantiate(bytes, importObject);
       const instance =
-        'instance' in instantiated ? instantiated.instance : (instantiated as unknown as WebAssembly.Instance);
+        'instance' in instantiated
+          ? instantiated.instance
+          : (instantiated as unknown as WebAssembly.Instance);
       jsiBridge.bindInstance(instance);
       const exports = instance.exports as FabricWasmExports;
       if (typeof exports._initialize === 'function') {
@@ -973,11 +1737,17 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
               ? exports.openpeach_scene_commit_len()
               : returnedLen;
           if (ptr <= 0 || len <= 0) {
-            throw new Error(`openpeach_scene_commit produced empty buffer (ptr=${ptr}, len=${len})`);
+            throw new Error(
+              `openpeach_scene_commit produced empty buffer (ptr=${ptr}, len=${len})`,
+            );
           }
           const commitCopy = new Uint8Array(exports.memory.buffer, ptr, len).slice();
           lastCommitBytes = commitCopy;
           applier.applyBytes(commitCopy);
+          if (options.compositor) {
+            options.compositor.commitAndRender(commitCopy, 0, 0, true);
+          }
+          options.onCommit?.(commitCopy, applier.sequence);
           sequence = Math.max(sequence, applier.sequence);
           commitCount += 1;
           return commitCopy;
@@ -985,9 +1755,10 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       };
     },
     dispatchEvent(eventTarget, type, payload) {
-      if (!eventHandler) return false;
-      eventHandler(eventTarget, type, payload);
-      return true;
+      return eventEmitter.dispatchEvent(eventTarget, type, payload);
+    },
+    dispatchEventByTag(reactTag, type, payload) {
+      return eventEmitter.receiveEvent(reactTag, type, payload);
     },
     toSceneInput(sceneOptions) {
       return applier.toSceneInput(sceneOptions);
@@ -998,13 +1769,20 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     getLayerIdForTag(reactTag) {
       return tagToLayerId.get(reactTag);
     },
+    getLayoutMetricsForTag(reactTag) {
+      return layoutMetricsByTag.get(reactTag) ?? null;
+    },
+    getJSResponder() {
+      return jsResponder;
+    },
+    getDispatchedCommands() {
+      return dispatchedCommands;
+    },
+    getTrackedTagCount() {
+      return tagToLayerId.size;
+    },
     commitAnimationOps(ops) {
-      sequence += 1;
-      const bytes = encodeCommit({ sequence, ops });
-      lastCommitBytes = bytes;
-      applier.applyBytes(bytes);
-      commitCount += 1;
-      return bytes;
+      return emitCommitBytes(ops);
     },
     getStats() {
       const mountedViewTypes: Record<string, number> = {};
@@ -1016,7 +1794,10 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         sequence: applier.sequence,
         layerCount: applier.layerCount,
         mountedTags: mountedLayerIds.size,
+        trackedTagCount: tagToLayerId.size,
         mountedViewTypes,
+        jsResponderTag: jsResponder?.reactTag ?? null,
+        dispatchedCommandCount: dispatchedCommands.length,
         handleStats: jsiBridge.getHandleStats(),
       };
     },
@@ -1026,15 +1807,19 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         destroyOps.push({ op: 'destroy', id });
       }
       if (destroyOps.length > 0) {
-        sequence += 1;
-        const bytes = encodeCommit({ sequence, ops: destroyOps });
-        lastCommitBytes = bytes;
-        applier.applyBytes(bytes);
+        emitCommitBytes(destroyOps);
       }
       mountedLayerIds.clear();
       mountedViewTypeByLayerId.clear();
       rootLayerIdByRootTag.clear();
       tagToLayerId.clear();
+      layerIdToTag.clear();
+      mountedShadowNodesByTag.clear();
+      layoutMetricsByTag.clear();
+      mountedTagsByRoot.clear();
+      mountedLayerIdsByRoot.clear();
+      jsResponder = null;
+      dispatchedCommands.length = 0;
       eventHandler = null;
     },
   };

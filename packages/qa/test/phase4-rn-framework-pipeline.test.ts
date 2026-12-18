@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -89,6 +89,18 @@ describe('Phase 4 — RN Framework Pipeline End-to-End (autolinking -> FabricBri
       const outPng = path.join(EVIDENCE_DIR, 'calculator-framework.png');
       fs.rmSync(outPng, { force: true });
 
+      const reconcilerSuffix = path.join('packages', 'react-native', 'src', 'reconciler.ts');
+      const reconcilerKeyBefore = Object.keys(require.cache).find((k) =>
+        k.endsWith(reconcilerSuffix),
+      );
+      const reconcilerSpy =
+        reconcilerKeyBefore && require.cache[reconcilerKeyBefore]?.exports
+          ? spyOn(
+              require.cache[reconcilerKeyBefore]!.exports as { renderRoot: (...a: unknown[]) => unknown },
+              'renderRoot',
+            )
+          : null;
+
       const result = await runReactNativeApp({
         projectDir: CALCULATOR_DIR,
         pipeline: 'framework',
@@ -107,12 +119,28 @@ describe('Phase 4 — RN Framework Pipeline End-to-End (autolinking -> FabricBri
         const fw = result.framework!;
         expect(fw.pipeline).toBe('framework');
         expect(fw.reason).toBe('explicit:framework');
+        expect(['upstream', 'vendored-fabric-host']).toContain(fw.rendererMode);
         expect(fw.wasmInitResult).toBe(1);
         expect(fw.wasmBytesSize).toBeGreaterThan(30_000);
         expect(fs.existsSync(fw.wasmPath)).toBe(true);
         expect(fw.autolinking.projectDir).toBe(CALCULATOR_DIR);
         expect(fw.layerCount).toBeGreaterThan(5);
         expect(fw.mountedTags).toBeGreaterThan(5);
+
+        // Verify legacy reconciler.ts was NEVER statically imported, dynamically loaded, or invoked on the framework path
+        const rnRunnerSource = fs.readFileSync(
+          path.join(REPO_ROOT, 'packages/react-native/src/rn-runner.ts'),
+          'utf8',
+        );
+        expect(rnRunnerSource).not.toMatch(/^\s*import\s+(?!type\b).*reconciler\.ts/m);
+        if (!reconcilerKeyBefore) {
+          const loadedAfter = Object.keys(require.cache).filter((k) =>
+            k.endsWith(reconcilerSuffix),
+          );
+          expect(loadedAfter).toEqual([]);
+        } else if (reconcilerSpy) {
+          expect(reconcilerSpy).toHaveBeenCalledTimes(0);
+        }
 
         // Verify valid binary OPCM SceneCommit buffer
         expect(fw.commitBytes.byteLength).toBeGreaterThan(OP_COMMIT.HEADER_SIZE);
@@ -128,6 +156,47 @@ describe('Phase 4 — RN Framework Pipeline End-to-End (autolinking -> FabricBri
         expect(decoded.ops.some((op) => op.op === 'create')).toBe(true);
         expect(decoded.ops.some((op) => op.op === 'setLayer')).toBe(true);
         expect(decoded.ops.some((op) => op.op === 'setContent')).toBe(true);
+
+        // Verify interactive ReactFabric event round-trip via FabricEventEmitter:
+        // type "1000" into TextInput -> press DOLLAR -> assert "14.00" committed via OPCM
+        let inputTag: number | null = null;
+        let dollarButtonTag: number | null = null;
+        for (let tag = 2; tag < 400; tag += 2) {
+          const shadow = fw.bridge.nativeFabricUIManager.findShadowNodeByTag_DEPRECATED(tag);
+          if (!shadow) continue;
+          if (shadow.componentView === 'RCTTextInputComponentView') {
+            inputTag = tag;
+          }
+          if (
+            typeof shadow.props.onPress === 'function' &&
+            shadow.children.some(
+              (c) =>
+                c.componentView === 'RCTParagraphComponentView' &&
+                c.children.some((raw) => raw.props.text === 'DOLLAR'),
+            )
+          ) {
+            dollarButtonTag = tag;
+          }
+        }
+        expect(inputTag).not.toBeNull();
+        expect(dollarButtonTag).not.toBeNull();
+
+        expect(fw.bridge.eventEmitter.receiveEvent(inputTag!, 'topChangeText', '1000')).toBe(true);
+        expect(fw.bridge.eventEmitter.receiveEvent(dollarButtonTag!, 'topPress', {})).toBe(true);
+
+        const updatedScene = fw.bridge.toSceneInput();
+        const collectTexts = (node: { type?: string; text?: string; children?: unknown[] } | null): string[] => {
+          if (!node) return [];
+          const out: string[] = [];
+          if (typeof node.text === 'string') out.push(node.text);
+          if (Array.isArray(node.children)) {
+            for (const c of node.children) {
+              out.push(...collectTexts(c as { type?: string; text?: string; children?: unknown[] }));
+            }
+          }
+          return out;
+        };
+        expect(collectTexts(updatedScene)).toContain('14.00');
 
         // Verify real rendered PNG: exact 1206x2622 dimensions and non-blank content
         expect(result.render.width).toBe(1206);
@@ -151,7 +220,10 @@ describe('Phase 4 — RN Framework Pipeline End-to-End (autolinking -> FabricBri
         }
         expect(distinctColors.size).toBeGreaterThanOrEqual(4);
       } finally {
+        reconcilerSpy?.mockRestore();
         result.root.unmount();
+        expect(result.framework?.bridge.getTrackedTagCount()).toBe(0);
+        expect(result.framework?.bridge.getStats().layerCount).toBe(0);
       }
     },
     120_000,
