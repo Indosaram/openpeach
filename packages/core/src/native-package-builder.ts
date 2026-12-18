@@ -2058,7 +2058,7 @@ int32_t openpeach_scene_commit(
   g_commit_buf.reserve(512);
   push_u32(g_commit_buf, 0x4d43504fu); // OP_COMMIT.MAGIC
   push_u16(g_commit_buf, 1u);          // VERSION_MAJOR
-  push_u16(g_commit_buf, 0u);          // VERSION_MINOR
+  push_u16(g_commit_buf, 1u);          // VERSION_MINOR
   push_u32(g_commit_buf, 24u);         // HEADER_SIZE
   push_u32(g_commit_buf, 0u);          // BYTE_LENGTH (patched below)
   push_u32(g_commit_buf, 8u);          // OP_COUNT

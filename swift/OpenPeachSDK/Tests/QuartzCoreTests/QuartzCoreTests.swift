@@ -142,7 +142,7 @@ final class QuartzCoreTests: XCTestCase {
 
     func testCommitFormatVersion() {
         XCTAssertEqual(_OpenPeachQuartzCore.commitFormatVersion.0, 1)
-        XCTAssertEqual(_OpenPeachQuartzCore.commitFormatVersion.1, 0)
+        XCTAssertEqual(_OpenPeachQuartzCore.commitFormatVersion.1, 1)
     }
 
     func testCATransform3DOperations() {

@@ -1259,9 +1259,8 @@ public extension View {
         return self
     }
 
-    func layoutPriority(_ value: Double) -> Self {
-        _ = value
-        return self
+    func layoutPriority(_ value: Double) -> _LayoutPriorityView<Self> {
+        _LayoutPriorityView(content: self, priority: value)
     }
 
     func listRowInsets(_ insets: EdgeInsets?) -> Self {

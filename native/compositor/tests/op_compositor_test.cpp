@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -377,11 +378,118 @@ void testEdgeCasesAndCpuDeterminism() {
         "null handle tick returns INVALID_ARG");
 }
 
+void testCanvasOpcmRenderingAndEdgeCases() {
+  int32_t st = 0;
+  op_comp_handle_t comp = op_comp_create(128, 128, 1.0f, OP_COMP_BACKEND_CPU, &st);
+  CHECK(st == OP_COMP_OK && comp != nullptr, "Canvas test CPU compositor create");
+  if (!comp) return;
+
+  auto appendRectPath = [](CommitBuilder& cb, double x, double y, double w, double h) {
+    cb.appendU32(5);  // move, line, line, line, close
+    cb.appendU32(OP_PATH_MOVE);
+    cb.appendF64(x);
+    cb.appendF64(y);
+    cb.appendU32(OP_PATH_LINE);
+    cb.appendF64(x + w);
+    cb.appendF64(y);
+    cb.appendU32(OP_PATH_LINE);
+    cb.appendF64(x + w);
+    cb.appendF64(y + h);
+    cb.appendU32(OP_PATH_LINE);
+    cb.appendF64(x);
+    cb.appendF64(y + h);
+    cb.appendU32(OP_PATH_CLOSE);
+  };
+
+  // Happy path: root + canvas layer with fillPath, saveLayer + clipPath + transform + fillPath, restore.
+  CommitBuilder cb(1);
+  cb.addCreate(1, OP_KIND_ROOT);
+  cb.addSetRectLayer(1, 0, 0, 128, 128, 0.0, 0.0, 0.0, 1.0, 0.0);
+  cb.addCreate(2, OP_KIND_LAYER);
+  cb.addSetRectLayer(2, 0, 0, 128, 128, 0.0, 0.0, 0.0, 0.0, 0.0);
+  cb.addInsert(1, 2, 0);
+
+  cb.beginRecord(OP_CODE_SET_CONTENT);
+  cb.appendU32(2);
+  cb.appendU32(OP_CONTENT_CANVAS);
+  cb.appendU32(6);  // 6 vector commands
+  // 1: fill red rect (10,10,40,40)
+  cb.appendU32(OP_VCMD_FILL_PATH);
+  cb.appendF64(1.0); cb.appendF64(0.0); cb.appendF64(0.0); cb.appendF64(1.0);
+  cb.appendU32(OP_FILL_RULE_NONZERO);
+  appendRectPath(cb, 10, 10, 40, 40);
+  // 2: saveLayer(opacity=1.0, blend=0)
+  cb.appendU32(OP_VCMD_SAVE_LAYER);
+  cb.appendF64(1.0);
+  cb.appendU32(0);
+  // 3: clipPath to (60, 60, 40, 40)
+  cb.appendU32(OP_VCMD_CLIP_PATH);
+  cb.appendU32(OP_FILL_RULE_NONZERO);
+  cb.appendU32(0);
+  appendRectPath(cb, 60, 60, 40, 40);
+  // 4: translate (50, 50)
+  cb.appendU32(OP_VCMD_TRANSFORM);
+  cb.appendF64(1.0); cb.appendF64(0.0); cb.appendF64(0.0); cb.appendF64(1.0);
+  cb.appendF64(50.0); cb.appendF64(50.0);
+  // 5: fill green rect (0,0,80,80) -> clipped to (60..100, 60..100)
+  cb.appendU32(OP_VCMD_FILL_PATH);
+  cb.appendF64(0.0); cb.appendF64(1.0); cb.appendF64(0.0); cb.appendF64(1.0);
+  cb.appendU32(OP_FILL_RULE_NONZERO);
+  appendRectPath(cb, 0, 0, 80, 80);
+  // 6: restore
+  cb.appendU32(OP_VCMD_RESTORE);
+  cb.endRecord();
+
+  auto buf = cb.finish();
+  CHECK(op_comp_commit_and_render(comp, buf.data(), buf.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK,
+        "Canvas OPCM commit_and_render must succeed");
+
+  std::vector<uint8_t> px(128u * 128u * 4u, 0);
+  CHECK(op_comp_read_pixels(comp, px.data(), px.size()) == OP_COMP_OK, "Canvas read_pixels");
+
+  auto pixelAt = [&](int x, int y) {
+    size_t idx = (static_cast<size_t>(y) * 128u + static_cast<size_t>(x)) * 4u;
+    return std::tuple<uint8_t, uint8_t, uint8_t, uint8_t>(px[idx], px[idx + 1], px[idx + 2], px[idx + 3]);
+  };
+  auto [r1, g1, b1, a1] = pixelAt(25, 25);
+  CHECK(r1 > 240 && g1 < 10 && b1 < 10 && a1 > 240, "Pixel (25,25) inside red rect should be red");
+  auto [r2, g2, b2, a2] = pixelAt(80, 80);
+  CHECK(r2 < 10 && g2 > 240 && b2 < 10 && a2 > 240, "Pixel (80,80) inside clipped green rect should be green");
+  auto [r3, g3, b3, a3] = pixelAt(55, 55);
+  CHECK(r3 < 10 && g3 < 10 && b3 < 10, "Pixel (55,55) outside clip should remain black");
+
+  // Edge case: zero-size layer + empty path + nested saveLayer
+  CommitBuilder edgeCb(2);
+  edgeCb.addCreate(3, OP_KIND_LAYER);
+  edgeCb.addSetRectLayer(3, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  edgeCb.addInsert(1, 3, 1);
+  edgeCb.beginRecord(OP_CODE_SET_CONTENT);
+  edgeCb.appendU32(3);
+  edgeCb.appendU32(OP_CONTENT_CANVAS);
+  edgeCb.appendU32(3);
+  edgeCb.appendU32(OP_VCMD_SAVE_LAYER);
+  edgeCb.appendF64(0.5);
+  edgeCb.appendU32(0);
+  edgeCb.appendU32(OP_VCMD_FILL_PATH);
+  edgeCb.appendF64(0.0); edgeCb.appendF64(0.0); edgeCb.appendF64(1.0); edgeCb.appendF64(1.0);
+  edgeCb.appendU32(OP_FILL_RULE_NONZERO);
+  edgeCb.appendU32(0);  // empty path
+  edgeCb.appendU32(OP_VCMD_RESTORE);
+  edgeCb.endRecord();
+
+  auto edgeBuf = edgeCb.finish();
+  CHECK(op_comp_commit_and_render(comp, edgeBuf.data(), edgeBuf.size(), 0.016, OP_COMP_FLAG_NONE) == OP_COMP_OK,
+        "Edge case empty path + zero-size canvas must render cleanly");
+
+  op_comp_destroy(comp);
+}
+
 }  // namespace
 
 int main() {
   testPersistentSurface120Frames();
   testEdgeCasesAndCpuDeterminism();
+  testCanvasOpcmRenderingAndEdgeCases();
   if (g_failures != 0) {
     std::cerr << "op_compositor_tests FAILED with " << g_failures << " failure(s)\n";
     return 1;

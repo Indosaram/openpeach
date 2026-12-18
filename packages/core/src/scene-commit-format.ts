@@ -10,7 +10,7 @@ import type { DevicePreset } from './device-presets';
 export const OP_COMMIT = {
   MAGIC: 0x4d43504f,
   VERSION_MAJOR: 1,
-  VERSION_MINOR: 0,
+  VERSION_MINOR: 1,
   LITTLE_ENDIAN: 1,
   ALIGNMENT: 4,
   HEADER_SIZE: 24,
@@ -107,7 +107,21 @@ export const OP_GRAVITY = {
   RESIZE_ASPECT: 10,
   RESIZE_ASPECT_FILL: 11,
 } as const;
-export const OP_CONTENT = { NONE: 0, TEXT: 1, IMAGE: 2, PATH: 3, VECTOR: 4 } as const;
+export const OP_CONTENT = { NONE: 0, TEXT: 1, IMAGE: 2, PATH: 3, VECTOR: 4, CANVAS: 5 } as const;
+export const OP_VCMD = {
+  SAVE: 1,
+  RESTORE: 2,
+  TRANSFORM: 3,
+  CLIP_PATH: 4,
+  SET_OPACITY: 5,
+  SET_BLEND_MODE: 6,
+  FILL_PATH: 7,
+  STROKE_PATH: 8,
+  DRAW_TEXT: 9,
+  DRAW_IMAGE: 10,
+  SAVE_LAYER: 11,
+} as const;
+export const OP_CLIP_FLAG = { INVERSE: 1 } as const;
 export const OP_IMAGE_RENDERING = { ORIGINAL: 0, TEMPLATE: 1 } as const;
 export const OP_PATH = { MOVE: 0, LINE: 1, QUAD: 2, CUBIC: 3, CLOSE: 4 } as const;
 export const OP_FILL_RULE = { NONZERO: 0, EVEN_ODD: 1 } as const;
@@ -301,12 +315,38 @@ export interface CommitText {
   runs: CommitTextRun[];
 }
 
+export type AffineMatrix6 = [number, number, number, number, number, number];
+
+export type CommitVectorCommand =
+  | { op: typeof OP_VCMD.SAVE }
+  | { op: typeof OP_VCMD.RESTORE }
+  | { op: typeof OP_VCMD.TRANSFORM; matrix: AffineMatrix6 }
+  | { op: typeof OP_VCMD.CLIP_PATH; fillRule: number; clipFlags: number; path: PathElement[] }
+  | { op: typeof OP_VCMD.SET_OPACITY; opacity: number }
+  | { op: typeof OP_VCMD.SET_BLEND_MODE; blendMode: number }
+  | { op: typeof OP_VCMD.FILL_PATH; fill: Rgba; fillRule: number; path: PathElement[] }
+  | {
+      op: typeof OP_VCMD.STROKE_PATH;
+      stroke: Rgba;
+      lineWidth: number;
+      lineCap: number;
+      lineJoin: number;
+      miterLimit: number;
+      dashPhase: number;
+      dashes: number[];
+      path: PathElement[];
+    }
+  | { op: typeof OP_VCMD.DRAW_TEXT; rect: Rect4; text: CommitText }
+  | { op: typeof OP_VCMD.DRAW_IMAGE; imageId: number; renderingMode: number; tint: Rgba; rect: Rect4 }
+  | { op: typeof OP_VCMD.SAVE_LAYER; opacity: number; blendMode: number };
+
 export type CommitContent =
   | { kind: typeof OP_CONTENT.NONE }
   | { kind: typeof OP_CONTENT.TEXT; text: CommitText }
   | { kind: typeof OP_CONTENT.IMAGE; imageId: number; renderingMode: number; tint: Rgba }
   | { kind: typeof OP_CONTENT.PATH; shape: CommitShape }
-  | { kind: typeof OP_CONTENT.VECTOR; shapes: CommitShape[] };
+  | { kind: typeof OP_CONTENT.VECTOR; shapes: CommitShape[] }
+  | { kind: typeof OP_CONTENT.CANVAS; commands: CommitVectorCommand[] };
 
 export type Quad = [number, number, number, number];
 
@@ -520,6 +560,59 @@ function writeText(w: ByteWriter, text: CommitText): void {
   }
 }
 
+function writeVectorCommand(w: ByteWriter, cmd: CommitVectorCommand): void {
+  w.u32(cmd.op);
+  switch (cmd.op) {
+    case OP_VCMD.SAVE:
+    case OP_VCMD.RESTORE:
+      break;
+    case OP_VCMD.TRANSFORM:
+      for (let i = 0; i < 6; i++) w.f64(cmd.matrix[i]!);
+      break;
+    case OP_VCMD.CLIP_PATH:
+      w.u32(cmd.fillRule);
+      w.u32(cmd.clipFlags);
+      writePath(w, cmd.path);
+      break;
+    case OP_VCMD.SET_OPACITY:
+      w.f64(cmd.opacity);
+      break;
+    case OP_VCMD.SET_BLEND_MODE:
+      w.u32(cmd.blendMode);
+      break;
+    case OP_VCMD.FILL_PATH:
+      writeQuad(w, cmd.fill);
+      w.u32(cmd.fillRule);
+      writePath(w, cmd.path);
+      break;
+    case OP_VCMD.STROKE_PATH:
+      writeQuad(w, cmd.stroke);
+      w.f64(cmd.lineWidth);
+      w.u32(cmd.lineCap);
+      w.u32(cmd.lineJoin);
+      w.f64(cmd.miterLimit);
+      w.f64(cmd.dashPhase);
+      w.u32(cmd.dashes.length);
+      for (const d of cmd.dashes) w.f64(d);
+      writePath(w, cmd.path);
+      break;
+    case OP_VCMD.DRAW_TEXT:
+      writeQuad(w, cmd.rect);
+      writeText(w, cmd.text);
+      break;
+    case OP_VCMD.DRAW_IMAGE:
+      w.u32(cmd.imageId);
+      w.u32(cmd.renderingMode);
+      writeQuad(w, cmd.tint);
+      writeQuad(w, cmd.rect);
+      break;
+    case OP_VCMD.SAVE_LAYER:
+      w.f64(cmd.opacity);
+      w.u32(cmd.blendMode);
+      break;
+  }
+}
+
 function writeOpPayload(w: ByteWriter, op: CommitOp): number {
   switch (op.op) {
     case 'create':
@@ -572,6 +665,10 @@ function writeOpPayload(w: ByteWriter, op: CommitOp): number {
         case OP_CONTENT.VECTOR:
           w.u32(content.shapes.length);
           for (const shape of content.shapes) writeShape(w, shape);
+          break;
+        case OP_CONTENT.CANVAS:
+          w.u32(content.commands.length);
+          for (const cmd of content.commands) writeVectorCommand(w, cmd);
           break;
       }
       return OP_CODE.SET_CONTENT;
@@ -814,6 +911,64 @@ function readText(r: ByteReader): CommitText {
   return { alignment, lineBreakMode, numberOfLines, lineSpacing, minimumLineHeight, maximumLineHeight, lineHeightMultiple, runs };
 }
 
+function readVectorCommand(r: ByteReader): CommitVectorCommand {
+  const op = r.u32();
+  switch (op) {
+    case OP_VCMD.SAVE:
+      return { op };
+    case OP_VCMD.RESTORE:
+      return { op };
+    case OP_VCMD.TRANSFORM:
+      return { op, matrix: [r.f64(), r.f64(), r.f64(), r.f64(), r.f64(), r.f64()] };
+    case OP_VCMD.CLIP_PATH: {
+      const fillRule = r.u32();
+      const clipFlags = r.u32();
+      const path = readPath(r);
+      return { op, fillRule, clipFlags, path };
+    }
+    case OP_VCMD.SET_OPACITY:
+      return { op, opacity: r.f64() };
+    case OP_VCMD.SET_BLEND_MODE:
+      return { op, blendMode: r.u32() };
+    case OP_VCMD.FILL_PATH: {
+      const fill = readQuad(r);
+      const fillRule = r.u32();
+      const path = readPath(r);
+      return { op, fill, fillRule, path };
+    }
+    case OP_VCMD.STROKE_PATH: {
+      const stroke = readQuad(r);
+      const lineWidth = r.f64();
+      const lineCap = r.u32();
+      const lineJoin = r.u32();
+      const miterLimit = r.f64();
+      const dashPhase = r.f64();
+      const dashes = readComponents(r, r.u32());
+      const path = readPath(r);
+      return { op, stroke, lineWidth, lineCap, lineJoin, miterLimit, dashPhase, dashes, path };
+    }
+    case OP_VCMD.DRAW_TEXT: {
+      const rect = readQuad(r);
+      const text = readText(r);
+      return { op, rect, text };
+    }
+    case OP_VCMD.DRAW_IMAGE: {
+      const imageId = r.u32();
+      const renderingMode = r.u32();
+      const tint = readQuad(r);
+      const rect = readQuad(r);
+      return { op, imageId, renderingMode, tint, rect };
+    }
+    case OP_VCMD.SAVE_LAYER: {
+      const opacity = r.f64();
+      const blendMode = r.u32();
+      return { op, opacity, blendMode };
+    }
+    default:
+      throw new CommitFormatError(`unknown vector command op ${op}`, r.offset);
+  }
+}
+
 function readContent(r: ByteReader): CommitContent {
   const kind = r.u32();
   switch (kind) {
@@ -829,6 +984,11 @@ function readContent(r: ByteReader): CommitContent {
       const shapes: CommitShape[] = [];
       for (let count = r.u32(); count > 0; count--) shapes.push(readShape(r));
       return { kind, shapes };
+    }
+    case OP_CONTENT.CANVAS: {
+      const commands: CommitVectorCommand[] = [];
+      for (let count = r.u32(); count > 0; count--) commands.push(readVectorCommand(r));
+      return { kind, commands };
     }
     default:
       throw new CommitFormatError(`unknown content kind ${kind}`, r.offset);

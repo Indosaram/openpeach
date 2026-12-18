@@ -359,6 +359,7 @@ internal struct _OpenPeachRenderContext {
     var environment: EnvironmentValues
     var structuralID: StructuralID
     var proposedSize: CGSize
+    var proposedViewSize: ProposedViewSize? = nil
     var font: Font
     var foregroundColor: UIColor
     var tintColor: UIColor
@@ -382,6 +383,7 @@ internal struct _OpenPeachRenderContext {
         copy.structuralID = structuralID.appending(segment)
         if let proposedSize {
             copy.proposedSize = proposedSize
+            copy.proposedViewSize = nil
         }
         return copy
     }
@@ -411,6 +413,9 @@ internal struct _RenderedNode {
     var expandsWidth: Bool = false
     var expandsHeight: Bool = false
     var accumulatedTransform: CGAffineTransform? = nil
+    var layoutPriority: Double = 0
+    var layoutValues: [ObjectIdentifier: Any] = [:]
+    var viewSpacing: ViewSpacing = ViewSpacing()
 }
 
 // MARK: - Dynamic Property Binding
@@ -741,10 +746,24 @@ extension Color: _OpenPeachPrimitiveRenderable {
         if !reused || v.backgroundColor != uiColor {
             v.backgroundColor = uiColor
         }
-        let size = CGSize(
-            width: context.proposedSize.width > 0 ? context.proposedSize.width : 10,
-            height: context.proposedSize.height > 0 ? context.proposedSize.height : 10
-        )
+        let width: CGFloat
+        let height: CGFloat
+        if let pvs = context.proposedViewSize {
+            if let pw = pvs.width {
+                width = pw.isFinite ? max(0, pw) : (context.proposedSize.width > 0 ? context.proposedSize.width : 10000)
+            } else {
+                width = 10
+            }
+            if let ph = pvs.height {
+                height = ph.isFinite ? max(0, ph) : (context.proposedSize.height > 0 ? context.proposedSize.height : 10000)
+            } else {
+                height = 10
+            }
+        } else {
+            width = context.proposedSize.width > 0 ? context.proposedSize.width : 10
+            height = context.proposedSize.height > 0 ? context.proposedSize.height : 10
+        }
+        let size = CGSize(width: width, height: height)
         if !reused {
             v.frame = CGRect(origin: .zero, size: size)
         } else if abs(v.bounds.size.width - size.width) > 1e-4 || abs(v.bounds.size.height - size.height) > 1e-4 {
@@ -1016,6 +1035,206 @@ extension ZStack: _OpenPeachPrimitiveRenderable {
             container.frame = CGRect(origin: container.frame.origin, size: size)
         }
         return _RenderedNode(view: container, size: size)
+    }
+}
+
+// MARK: - 2-Pass SwiftUI Layout Protocol Engine
+
+internal protocol _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(
+        context: _OpenPeachRenderContext,
+        into out: inout [_LayoutSubviewProxy]
+    )
+}
+
+@MainActor
+private func _makeProposalContext(
+    base: _OpenPeachRenderContext,
+    proposal: ProposedViewSize
+) -> _OpenPeachRenderContext {
+    var ctx = base
+    ctx.proposedViewSize = proposal
+    let w: CGFloat
+    if let pw = proposal.width {
+        w = pw.isFinite ? max(0, pw) : (base.proposedSize.width > 0 ? base.proposedSize.width : 10000)
+    } else {
+        w = 0
+    }
+    let h: CGFloat
+    if let ph = proposal.height {
+        h = ph.isFinite ? max(0, ph) : (base.proposedSize.height > 0 ? base.proposedSize.height : 10000)
+    } else {
+        h = 0
+    }
+    ctx.proposedSize = CGSize(width: w, height: h)
+    return ctx
+}
+
+@MainActor
+private func _collectLayoutChildrenOf<V: View>(
+    _ view: V,
+    context: _OpenPeachRenderContext,
+    into out: inout [_LayoutSubviewProxy]
+) {
+    if view is EmptyView {
+        return
+    }
+    if let provider = view as? _OpenPeachLayoutChildProvidable {
+        provider._collectLayoutChildren(context: context, into: &out)
+        return
+    }
+    let idx = out.count
+    let childBase = context
+    let initialCtx = _makeProposalContext(base: childBase, proposal: .unspecified)
+    let initialNode = _renderAnyView(view, context: initialCtx)
+    let proxy = _LayoutSubviewProxy(index: idx, initialNode: initialNode) { proposal in
+        let propCtx = _makeProposalContext(base: childBase, proposal: proposal)
+        return _renderAnyView(view, context: propCtx)
+    }
+    out.append(proxy)
+}
+
+@MainActor
+private func _collectExistentialLayoutChildren(
+    _ v: any View,
+    context: _OpenPeachRenderContext,
+    into out: inout [_LayoutSubviewProxy]
+) {
+    func open<T: View>(_ concrete: T) {
+        _collectLayoutChildrenOf(concrete, context: context, into: &out)
+    }
+    open(v)
+}
+
+extension Group: _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        _collectLayoutChildrenOf(content, context: context.child("Group"), into: &out)
+    }
+}
+
+extension _ConditionalContent: _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        switch storage {
+        case .trueContent(let t):
+            _collectLayoutChildrenOf(t, context: context.child(.branch(true)), into: &out)
+        case .falseContent(let f):
+            _collectLayoutChildrenOf(f, context: context.child(.branch(false)), into: &out)
+        }
+    }
+}
+
+extension _ViewArray: _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        for (idx, v) in views.enumerated() {
+            _collectLayoutChildrenOf(v, context: context.child("arr_\(idx)"), into: &out)
+        }
+    }
+}
+
+extension TupleView: _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        let mirror = Mirror(reflecting: value)
+        for (idx, child) in mirror.children.enumerated() {
+            if let v = child.value as? any View {
+                _collectExistentialLayoutChildren(v, context: context.child(.index(idx)), into: &out)
+            }
+        }
+    }
+}
+
+extension ForEach: _OpenPeachLayoutChildProvidable where Content: View {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        var seenKeys: [String: Int] = [:]
+        for element in data {
+            let rawKey = String(describing: element[keyPath: idKeyPath])
+            let occurrence = seenKeys[rawKey, default: 0]
+            seenKeys[rawKey] = occurrence + 1
+            let explicitToken = occurrence == 0 ? "fe:\(rawKey)" : "fe:\(rawKey)#dup\(occurrence)"
+            let childCtx = context.child(.explicitID(explicitToken))
+            _collectLayoutChildrenOf(content(element), context: childCtx, into: &out)
+        }
+    }
+}
+
+extension _LayoutPriorityView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var node = _renderAnyView(content, context: context.child("layoutPriority"))
+        node.layoutPriority = priority
+        return node
+    }
+}
+
+extension _LayoutValueView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var node = _renderAnyView(content, context: context.child("layoutValue"))
+        node.layoutValues[ObjectIdentifier(Key.self)] = value
+        return node
+    }
+}
+
+@MainActor
+internal final class _LayoutHostContainerView: UIView {
+    var layoutCache: Any? = nil
+    var hasLayoutCache: Bool = false
+}
+
+extension _LayoutContainerView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let (container, reused) = context.reuseOrCreateView(as: _LayoutHostContainerView.self) {
+            let v = _LayoutHostContainerView()
+            v.backgroundColor = .clear
+            return v
+        }
+
+        var proxies: [_LayoutSubviewProxy] = []
+        _collectLayoutChildrenOf(content, context: context.child("Layout"), into: &proxies)
+        let subviews = LayoutSubviews(proxies.map { LayoutSubview(proxy: $0) })
+
+        let proposal: ProposedViewSize
+        if let explicitProposal = context.proposedViewSize {
+            proposal = explicitProposal
+        } else if context.proposedSize.width > 0 || context.proposedSize.height > 0 {
+            proposal = ProposedViewSize(context.proposedSize)
+        } else {
+            proposal = .unspecified
+        }
+
+        // 2-pass Layout protocol: makeCache / updateCache -> sizeThatFits -> placeSubviews
+        var cache: L.Cache
+        if reused, container.hasLayoutCache, let existing = container.layoutCache as? L.Cache {
+            cache = existing
+            layout.updateCache(&cache, subviews: subviews)
+        } else {
+            cache = layout.makeCache(subviews: subviews)
+        }
+
+        let rawSize = layout.sizeThatFits(proposal: proposal, subviews: subviews, cache: &cache)
+        let safeW = rawSize.width.isFinite ? max(0, rawSize.width) : 0
+        let safeH = rawSize.height.isFinite ? max(0, rawSize.height) : 0
+        let finalSize = CGSize(width: safeW, height: safeH)
+
+        let bounds = CGRect(origin: .zero, size: finalSize)
+        layout.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
+
+        container.layoutCache = cache
+        container.hasLayoutCache = true
+
+        // Ensure any unplaced child still has a valid finite frame at bounds.origin
+        for proxy in proxies where !proxy.wasPlaced {
+            proxy.place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
+        }
+
+        _reconcileSubviews(of: container, desired: proxies.map(\.liveView))
+
+        if !reused {
+            container.frame = CGRect(origin: .zero, size: finalSize)
+        } else if abs(container.bounds.size.width - finalSize.width) > 1e-4
+            || abs(container.bounds.size.height - finalSize.height) > 1e-4
+        {
+            container.frame = CGRect(origin: container.frame.origin, size: finalSize)
+        }
+
+        return _RenderedNode(view: container, size: finalSize)
     }
 }
 
@@ -1626,7 +1845,11 @@ extension _FrameModifierView: _OpenPeachPrimitiveRenderable {
         _setFrameIfChanged(child.view, to: CGRect(origin: origin, size: childSize))
         child.view.layoutIfNeeded()
         _reconcileSubviews(of: container, desired: [child.view])
-        return _RenderedNode(view: container, size: finalSize)
+        var node = _RenderedNode(view: container, size: finalSize)
+        node.layoutPriority = child.layoutPriority
+        node.layoutValues = child.layoutValues
+        node.viewSpacing = child.viewSpacing
+        return node
     }
 }
 
@@ -1651,7 +1874,11 @@ extension _PaddingModifierView: _OpenPeachPrimitiveRenderable {
         }
         _setFrameIfChanged(child.view, to: CGRect(origin: CGPoint(x: insets.leading, y: insets.top), size: child.size))
         _reconcileSubviews(of: container, desired: [child.view])
-        return _RenderedNode(view: container, size: finalSize)
+        var node = _RenderedNode(view: container, size: finalSize)
+        node.layoutPriority = child.layoutPriority
+        node.layoutValues = child.layoutValues
+        node.viewSpacing = child.viewSpacing
+        return node
     }
 }
 
@@ -1676,7 +1903,11 @@ extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
         bg.view.layoutIfNeeded()
         _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
         _reconcileSubviews(of: container, desired: [bg.view, child.view])
-        return _RenderedNode(view: container, size: child.size)
+        var node = _RenderedNode(view: container, size: child.size)
+        node.layoutPriority = child.layoutPriority
+        node.layoutValues = child.layoutValues
+        node.viewSpacing = child.viewSpacing
+        return node
     }
 }
 
@@ -1701,7 +1932,11 @@ extension _OverlayModifierView: _OpenPeachPrimitiveRenderable {
         _setFrameIfChanged(ov.view, to: CGRect(origin: ovOrigin, size: ovSize))
         ov.view.layoutIfNeeded()
         _reconcileSubviews(of: container, desired: [child.view, ov.view])
-        return _RenderedNode(view: container, size: child.size)
+        var node = _RenderedNode(view: container, size: child.size)
+        node.layoutPriority = child.layoutPriority
+        node.layoutValues = child.layoutValues
+        node.viewSpacing = child.viewSpacing
+        return node
     }
 }
 
@@ -2065,6 +2300,56 @@ extension _OpenPeachTimelineView: _OpenPeachPrimitiveRenderable {
         driver.configure(schedule: schedule, onInvalidate: context.onInvalidate)
         let tlContext = TimelineViewDefaultContext(date: driver.currentDate, cadence: driver.currentCadence)
         return _renderAnyView(content(tlContext), context: context.child("timeline"))
+    }
+}
+
+extension _OpenPeachCanvas: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let fallbackW = (context.proposedSize.width.isFinite && context.proposedSize.width > 0)
+            ? context.proposedSize.width
+            : UIScreen.main.bounds.width
+        let fallbackH = (context.proposedSize.height.isFinite && context.proposedSize.height > 0)
+            ? context.proposedSize.height
+            : UIScreen.main.bounds.height
+
+        let resolvedW: CGFloat
+        let resolvedH: CGFloat
+        if let prop = context.proposedViewSize {
+            if let w = prop.width {
+                resolvedW = w.isFinite ? max(0, w) : max(0, fallbackW)
+            } else {
+                resolvedW = 10
+            }
+            if let h = prop.height {
+                resolvedH = h.isFinite ? max(0, h) : max(0, fallbackH)
+            } else {
+                resolvedH = 10
+            }
+        } else {
+            resolvedW = context.proposedSize.width.isFinite ? max(0, context.proposedSize.width) : fallbackW
+            resolvedH = context.proposedSize.height.isFinite ? max(0, context.proposedSize.height) : fallbackH
+        }
+        let size = CGSize(
+            width: resolvedW.isFinite ? max(0, resolvedW) : 0,
+            height: resolvedH.isFinite ? max(0, resolvedH) : 0
+        )
+
+        let (view, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .clear
+            v.clipsToBounds = true
+            return v
+        }
+        if reused && (abs(view.bounds.size.width - size.width) > 1e-4 || abs(view.bounds.size.height - size.height) > 1e-4) {
+            view.frame = CGRect(origin: view.frame.origin, size: size)
+        }
+        view.isOpaque = opaque
+
+        let buffer = GraphicsContext._GraphicsContextBuffer()
+        var ctx = GraphicsContext(clipBoundingRect: CGRect(origin: .zero, size: size), buffer: buffer)
+        renderer(&ctx, size)
+        view.layer.openPeachContent = buffer.commands.isEmpty ? .none : .canvas(buffer.commands)
+        return _RenderedNode(view: view, size: size, expandsWidth: true, expandsHeight: true)
     }
 }
 

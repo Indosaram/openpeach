@@ -35,16 +35,41 @@ public protocol LayoutValueKey {
 }
 
 public struct ViewSpacing: Equatable, Hashable, Sendable {
-    public static let zero = ViewSpacing()
-    public init() {}
+    internal var top: CGFloat
+    internal var leading: CGFloat
+    internal var bottom: CGFloat
+    internal var trailing: CGFloat
+
+    public static let zero = ViewSpacing(top: 0, leading: 0, bottom: 0, trailing: 0)
+
+    public init() {
+        self.top = 8
+        self.leading = 8
+        self.bottom = 8
+        self.trailing = 8
+    }
+
+    internal init(top: CGFloat, leading: CGFloat, bottom: CGFloat, trailing: CGFloat) {
+        self.top = top
+        self.leading = leading
+        self.bottom = bottom
+        self.trailing = trailing
+    }
 
     public mutating func formUnion(_ other: ViewSpacing, edges: Edge.Set = .all) {
-        _ = (other, edges)
+        if edges.contains(.top) { top = max(top, other.top) }
+        if edges.contains(.leading) { leading = max(leading, other.leading) }
+        if edges.contains(.bottom) { bottom = max(bottom, other.bottom) }
+        if edges.contains(.trailing) { trailing = max(trailing, other.trailing) }
     }
 
     public func distance(to next: ViewSpacing, along axis: Axis) -> CGFloat {
-        _ = (next, axis)
-        return 8
+        switch axis {
+        case .horizontal:
+            return max(trailing, next.leading)
+        case .vertical:
+            return max(bottom, next.top)
+        }
     }
 }
 
@@ -74,10 +99,78 @@ public struct ViewDimensions: Equatable, Sendable {
     }
 }
 
-public struct LayoutSubview: Equatable, Sendable {
+@MainActor
+internal final class _LayoutSubviewProxy {
+    let index: Int
+    var priority: Double
+    var spacing: ViewSpacing
+    var layoutValues: [ObjectIdentifier: Any]
+    private let renderForProposal: @MainActor (ProposedViewSize) -> _RenderedNode
+    private var lastNode: _RenderedNode?
+    private var lastProposal: ProposedViewSize?
+    internal private(set) var wasPlaced: Bool = false
+    internal private(set) var placedFrame: CGRect = .zero
+
+    init(
+        index: Int,
+        initialNode: _RenderedNode,
+        renderForProposal: @escaping @MainActor (ProposedViewSize) -> _RenderedNode
+    ) {
+        self.index = index
+        self.priority = initialNode.layoutPriority
+        self.spacing = initialNode.viewSpacing
+        self.layoutValues = initialNode.layoutValues
+        self.lastNode = initialNode
+        self.renderForProposal = renderForProposal
+    }
+
+    var liveView: UIView {
+        if let node = lastNode {
+            return node.view
+        }
+        let node = renderForProposal(.unspecified)
+        lastNode = node
+        return node.view
+    }
+
+    private static func sanitizeSize(_ size: CGSize) -> CGSize {
+        let w = size.width.isFinite ? max(0, size.width) : 0
+        let h = size.height.isFinite ? max(0, size.height) : 0
+        return CGSize(width: w, height: h)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize {
+        let node = renderForProposal(proposal)
+        lastNode = node
+        lastProposal = proposal
+        priority = node.layoutPriority
+        spacing = node.viewSpacing
+        layoutValues = node.layoutValues
+        return Self.sanitizeSize(node.size)
+    }
+
+    func place(at position: CGPoint, anchor: UnitPoint, proposal: ProposedViewSize) {
+        let size = sizeThatFits(proposal)
+        let px = position.x.isFinite ? position.x : 0
+        let py = position.y.isFinite ? position.y : 0
+        let ax = anchor.x.isFinite ? anchor.x : 0
+        let ay = anchor.y.isFinite ? anchor.y : 0
+        let origin = CGPoint(x: px - size.width * ax, y: py - size.height * ay)
+        let frame = CGRect(origin: origin, size: size)
+        placedFrame = frame
+        wasPlaced = true
+        if let node = lastNode {
+            _setFrameIfChanged(node.view, to: frame)
+        }
+    }
+}
+
+public struct LayoutSubview: Equatable, @unchecked Sendable {
     public let priority: Double
     public let spacing: ViewSpacing
     private let intrinsicSize: CGSize
+    internal let _proxy: _LayoutSubviewProxy?
+    internal let _index: Int
 
     public init(
         intrinsicSize: CGSize = CGSize(width: 44, height: 44),
@@ -87,12 +180,40 @@ public struct LayoutSubview: Equatable, Sendable {
         self.intrinsicSize = intrinsicSize
         self.priority = priority
         self.spacing = spacing
+        self._proxy = nil
+        self._index = -1
+    }
+
+    @MainActor
+    internal init(proxy: _LayoutSubviewProxy) {
+        self.intrinsicSize = .zero
+        self.priority = proxy.priority
+        self.spacing = proxy.spacing
+        self._proxy = proxy
+        self._index = proxy.index
+    }
+
+    public static func == (lhs: LayoutSubview, rhs: LayoutSubview) -> Bool {
+        if let lp = lhs._proxy, let rp = rhs._proxy {
+            return lp === rp
+        }
+        return lhs._proxy == nil && rhs._proxy == nil
+            && lhs.intrinsicSize == rhs.intrinsicSize
+            && lhs.priority == rhs.priority
+            && lhs.spacing == rhs.spacing
     }
 
     public func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize {
-        CGSize(
-            width: proposal.width ?? intrinsicSize.width,
-            height: proposal.height ?? intrinsicSize.height
+        if let proxy = _proxy {
+            return MainActor.assumeIsolated {
+                proxy.sizeThatFits(proposal)
+            }
+        }
+        let rawW = proposal.width ?? intrinsicSize.width
+        let rawH = proposal.height ?? intrinsicSize.height
+        return CGSize(
+            width: rawW.isFinite ? max(0, rawW) : intrinsicSize.width,
+            height: rawH.isFinite ? max(0, rawH) : intrinsicSize.height
         )
     }
 
@@ -106,11 +227,56 @@ public struct LayoutSubview: Equatable, Sendable {
         anchor: UnitPoint = .topLeading,
         proposal: ProposedViewSize
     ) {
-        _ = (position, anchor, proposal)
+        if let proxy = _proxy {
+            MainActor.assumeIsolated {
+                proxy.place(at: position, anchor: anchor, proposal: proposal)
+            }
+        }
+    }
+
+    private struct _UncheckedLayoutValueBox<Value>: @unchecked Sendable {
+        let value: Value
     }
 
     public subscript<K: LayoutValueKey>(key: K.Type) -> K.Value {
-        K.defaultValue
+        if let proxy = _proxy {
+            return MainActor.assumeIsolated {
+                _UncheckedLayoutValueBox(
+                    value: (proxy.layoutValues[ObjectIdentifier(K.self)] as? K.Value) ?? K.defaultValue
+                )
+            }.value
+        }
+        return K.defaultValue
+    }
+}
+
+public struct _LayoutPriorityView<Content: View>: View {
+    public let content: Content
+    public let priority: Double
+
+    public init(content: Content, priority: Double) {
+        self.content = content
+        self.priority = priority
+    }
+
+    public var body: some View { content }
+}
+
+public struct _LayoutValueView<Content: View, Key: LayoutValueKey>: View {
+    public let content: Content
+    public let value: Key.Value
+
+    public init(content: Content, value: Key.Value) {
+        self.content = content
+        self.value = value
+    }
+
+    public var body: some View { content }
+}
+
+public extension View {
+    func layoutValue<K: LayoutValueKey>(key: K.Type, value: K.Value) -> _LayoutValueView<Self, K> {
+        _LayoutValueView(content: self, value: value)
     }
 }
 

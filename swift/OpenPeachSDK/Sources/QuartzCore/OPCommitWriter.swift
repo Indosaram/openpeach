@@ -140,12 +140,64 @@ public struct OPCommitText: Equatable, Sendable {
     }
 }
 
+public enum OPCommitVectorCommand: Equatable {
+    case save
+    case restore
+    case transform(a: Double, b: Double, c: Double, d: Double, tx: Double, ty: Double)
+    case clipPath(path: CGPath, fillRule: CGPathFillRule, inverse: Bool)
+    case setOpacity(Double)
+    case setBlendMode(UInt32)
+    case fillPath(path: CGPath, color: (Double, Double, Double, Double), fillRule: CGPathFillRule)
+    case strokePath(
+        path: CGPath,
+        color: (Double, Double, Double, Double),
+        lineWidth: Double,
+        lineCap: CGLineCap,
+        lineJoin: CGLineJoin,
+        miterLimit: Double,
+        dashPhase: Double,
+        dashes: [Double]
+    )
+    case drawText(rect: CGRect, text: OPCommitText)
+    case drawImage(imageId: UInt32, renderingMode: UInt32, tint: (Double, Double, Double, Double), rect: CGRect)
+    case saveLayer(opacity: Double, blendMode: UInt32)
+
+    public static func == (lhs: OPCommitVectorCommand, rhs: OPCommitVectorCommand) -> Bool {
+        switch (lhs, rhs) {
+        case (.save, .save), (.restore, .restore):
+            return true
+        case let (.transform(a1, b1, c1, d1, tx1, ty1), .transform(a2, b2, c2, d2, tx2, ty2)):
+            return a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 && tx1 == tx2 && ty1 == ty2
+        case let (.clipPath(p1, r1, i1), .clipPath(p2, r2, i2)):
+            return p1 == p2 && r1 == r2 && i1 == i2
+        case let (.setOpacity(a), .setOpacity(b)):
+            return a == b
+        case let (.setBlendMode(a), .setBlendMode(b)):
+            return a == b
+        case let (.fillPath(p1, c1, r1), .fillPath(p2, c2, r2)):
+            return p1 == p2 && r1 == r2 && c1.0 == c2.0 && c1.1 == c2.1 && c1.2 == c2.2 && c1.3 == c2.3
+        case let (.strokePath(p1, c1, lw1, lc1, lj1, ml1, dp1, ds1), .strokePath(p2, c2, lw2, lc2, lj2, ml2, dp2, ds2)):
+            return p1 == p2 && lw1 == lw2 && lc1 == lc2 && lj1 == lj2 && ml1 == ml2 && dp1 == dp2 && ds1 == ds2
+                && c1.0 == c2.0 && c1.1 == c2.1 && c1.2 == c2.2 && c1.3 == c2.3
+        case let (.drawText(r1, t1), .drawText(r2, t2)):
+            return r1 == r2 && t1 == t2
+        case let (.drawImage(id1, m1, t1, r1), .drawImage(id2, m2, t2, r2)):
+            return id1 == id2 && m1 == m2 && r1 == r2 && t1.0 == t2.0 && t1.1 == t2.1 && t1.2 == t2.2 && t1.3 == t2.3
+        case let (.saveLayer(o1, b1), .saveLayer(o2, b2)):
+            return o1 == o2 && b1 == b2
+        default:
+            return false
+        }
+    }
+}
+
 public enum OPCommitContent: Equatable {
     case none
     case text(OPCommitText)
     case image(imageId: UInt32, renderingMode: UInt32, tint: (Double, Double, Double, Double))
     case path(OPShape)
     case vector([OPShape])
+    case canvas([OPCommitVectorCommand])
 
     public static func == (lhs: OPCommitContent, rhs: OPCommitContent) -> Bool {
         switch (lhs, rhs) {
@@ -158,6 +210,8 @@ public enum OPCommitContent: Equatable {
         case let (.path(a), .path(b)):
             return a == b
         case let (.vector(a), .vector(b)):
+            return a == b
+        case let (.canvas(a), .canvas(b)):
             return a == b
         default:
             return false
@@ -465,6 +519,61 @@ public enum OPCommitEncoder {
             }
         }
 
+        mutating func vectorCommand(_ cmd: OPCommitVectorCommand) {
+            switch cmd {
+            case .save:
+                u32(UInt32(OP_VCMD_SAVE))
+            case .restore:
+                u32(UInt32(OP_VCMD_RESTORE))
+            case let .transform(a, b, c, d, tx, ty):
+                u32(UInt32(OP_VCMD_TRANSFORM))
+                f64(a); f64(b); f64(c); f64(d); f64(tx); f64(ty)
+            case let .clipPath(clipPath, fillRule, inverse):
+                u32(UInt32(OP_VCMD_CLIP_PATH))
+                u32(UInt32(fillRule.rawValue))
+                u32(inverse ? UInt32(OP_CLIP_FLAG_INVERSE) : 0)
+                path(clipPath)
+            case let .setOpacity(opacity):
+                u32(UInt32(OP_VCMD_SET_OPACITY))
+                f64(opacity)
+            case let .setBlendMode(blendMode):
+                u32(UInt32(OP_VCMD_SET_BLEND_MODE))
+                u32(blendMode)
+            case let .fillPath(fillPath, color, fillRule):
+                u32(UInt32(OP_VCMD_FILL_PATH))
+                quad(color)
+                u32(UInt32(fillRule.rawValue))
+                path(fillPath)
+            case let .strokePath(strokePath, color, lineWidth, lineCap, lineJoin, miterLimit, dashPhase, dashes):
+                u32(UInt32(OP_VCMD_STROKE_PATH))
+                quad(color)
+                f64(lineWidth)
+                u32(UInt32(lineCap.rawValue))
+                u32(UInt32(lineJoin.rawValue))
+                f64(miterLimit)
+                f64(dashPhase)
+                u32(UInt32(dashes.count))
+                for d in dashes {
+                    f64(d)
+                }
+                path(strokePath)
+            case let .drawText(rect, commitText):
+                u32(UInt32(OP_VCMD_DRAW_TEXT))
+                quad((Double(rect.origin.x), Double(rect.origin.y), Double(rect.size.width), Double(rect.size.height)))
+                text(commitText)
+            case let .drawImage(imageId, renderingMode, tint, rect):
+                u32(UInt32(OP_VCMD_DRAW_IMAGE))
+                u32(imageId)
+                u32(renderingMode)
+                quad(tint)
+                quad((Double(rect.origin.x), Double(rect.origin.y), Double(rect.size.width), Double(rect.size.height)))
+            case let .saveLayer(opacity, blendMode):
+                u32(UInt32(OP_VCMD_SAVE_LAYER))
+                f64(opacity)
+                u32(blendMode)
+            }
+        }
+
         mutating func opPayload(_ op: OPCommitOp) -> UInt16 {
             switch op {
             case let .create(id, kind):
@@ -518,6 +627,12 @@ public enum OPCommitEncoder {
                     u32(UInt32(shapes.count))
                     for item in shapes {
                         shape(item)
+                    }
+                case let .canvas(commands):
+                    u32(UInt32(OP_CONTENT_CANVAS))
+                    u32(UInt32(commands.count))
+                    for cmd in commands {
+                        vectorCommand(cmd)
                     }
                 }
                 return UInt16(OP_CODE_SET_CONTENT)

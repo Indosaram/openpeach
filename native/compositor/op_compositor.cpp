@@ -143,6 +143,30 @@ struct ImageContentData {
   Rgba tint{0.0, 0.0, 0.0, 0.0};
 };
 
+struct CanvasCommand {
+  uint32_t op = 0;
+  std::array<double, 6> matrix = {1.0, 0.0, 0.0, 1.0, 0.0, 0.0};
+  uint32_t fill_rule = OP_FILL_RULE_NONZERO;
+  uint32_t clip_flags = 0;
+  double opacity = 1.0;
+  uint32_t blend_mode = 0;
+  Rgba color{0.0, 0.0, 0.0, 0.0};
+  double line_width = 1.0;
+  uint32_t line_cap = OP_LINE_CAP_BUTT;
+  uint32_t line_join = OP_LINE_JOIN_MITER;
+  double miter_limit = 10.0;
+  double dash_phase = 0.0;
+  std::vector<double> dashes;
+  SkPath path;
+  double rect_x = 0.0;
+  double rect_y = 0.0;
+  double rect_w = 0.0;
+  double rect_h = 0.0;
+  TextData text;
+  uint32_t image_id = 0;
+  uint32_t rendering_mode = OP_IMAGE_RENDERING_ORIGINAL;
+};
+
 struct LayerNode {
   uint32_t id = 0;
   uint32_t kind = OP_KIND_LAYER;
@@ -204,6 +228,7 @@ struct LayerNode {
   TextData text_content;
   ImageContentData image_content;
   std::vector<ShapeData> shapes;
+  std::vector<CanvasCommand> canvas_commands;
 
   // Versioning for dirty-rect & local-space SkPicture caching (Invariant 6)
   uint64_t local_content_version = 1;
@@ -648,6 +673,69 @@ class BinaryReader {
       out.runs.push_back(std::move(run));
     }
     return true;
+  }
+
+  bool readCanvasCommand(CanvasCommand& out) {
+    if (!readU32(out.op)) return false;
+    switch (out.op) {
+      case OP_VCMD_SAVE:
+      case OP_VCMD_RESTORE:
+        return true;
+      case OP_VCMD_TRANSFORM:
+        for (int i = 0; i < 6; ++i) {
+          if (!readF64(out.matrix[i])) return false;
+        }
+        return true;
+      case OP_VCMD_CLIP_PATH:
+        if (!readU32(out.fill_rule) || !readU32(out.clip_flags) || !readPath(out.path)) {
+          return false;
+        }
+        out.path.setFillType(out.fill_rule == OP_FILL_RULE_EVEN_ODD
+                                 ? SkPathFillType::kEvenOdd
+                                 : SkPathFillType::kWinding);
+        return true;
+      case OP_VCMD_SET_OPACITY:
+        return readF64(out.opacity);
+      case OP_VCMD_SET_BLEND_MODE:
+        return readU32(out.blend_mode);
+      case OP_VCMD_FILL_PATH:
+        if (!readColor(out.color) || !readU32(out.fill_rule) || !readPath(out.path)) {
+          return false;
+        }
+        out.path.setFillType(out.fill_rule == OP_FILL_RULE_EVEN_ODD
+                                 ? SkPathFillType::kEvenOdd
+                                 : SkPathFillType::kWinding);
+        return true;
+      case OP_VCMD_STROKE_PATH: {
+        uint32_t dash_count = 0;
+        if (!readColor(out.color) || !readF64(out.line_width) ||
+            !readU32(out.line_cap) || !readU32(out.line_join) ||
+            !readF64(out.miter_limit) || !readF64(out.dash_phase) ||
+            !readU32(dash_count)) {
+          return false;
+        }
+        out.dashes.resize(dash_count);
+        for (uint32_t i = 0; i < dash_count; ++i) {
+          if (!readF64(out.dashes[i])) return false;
+        }
+        return readPath(out.path);
+      }
+      case OP_VCMD_DRAW_TEXT:
+        if (!readF64(out.rect_x) || !readF64(out.rect_y) ||
+            !readF64(out.rect_w) || !readF64(out.rect_h)) {
+          return false;
+        }
+        return readText(out.text);
+      case OP_VCMD_DRAW_IMAGE:
+        return readU32(out.image_id) && readU32(out.rendering_mode) &&
+               readColor(out.color) &&
+               readF64(out.rect_x) && readF64(out.rect_y) &&
+               readF64(out.rect_w) && readF64(out.rect_h);
+      case OP_VCMD_SAVE_LAYER:
+        return readF64(out.opacity) && readU32(out.blend_mode);
+      default:
+        return false;
+    }
   }
 
  private:
@@ -2080,6 +2168,7 @@ struct op_compositor {
           openpeach::LayerNode& node = it->second;
           node.content_kind = content_kind;
           node.shapes.clear();
+          node.canvas_commands.clear();
           if (content_kind == OP_CONTENT_TEXT) {
             if (!rec.readText(node.text_content)) return OP_COMP_ERR_INVALID_COMMIT;
           } else if (content_kind == OP_CONTENT_IMAGE) {
@@ -2104,6 +2193,15 @@ struct op_compositor {
               openpeach::ShapeData shape;
               if (!rec.readShape(shape)) return OP_COMP_ERR_INVALID_COMMIT;
               node.shapes.push_back(std::move(shape));
+            }
+          } else if (content_kind == OP_CONTENT_CANVAS) {
+            uint32_t count = 0;
+            if (!rec.readU32(count)) return OP_COMP_ERR_INVALID_COMMIT;
+            node.canvas_commands.reserve(count);
+            for (uint32_t c = 0; c < count; ++c) {
+              openpeach::CanvasCommand cmd;
+              if (!rec.readCanvasCommand(cmd)) return OP_COMP_ERR_INVALID_COMMIT;
+              node.canvas_commands.push_back(std::move(cmd));
             }
           }
           node.local_content_version += 1;
@@ -2603,6 +2701,232 @@ struct op_compositor {
     }
   }
 
+  static SkBlendMode skBlendModeFromOp(uint32_t mode) {
+    switch (mode) {
+      case 0: return SkBlendMode::kSrcOver;
+      case 1: return SkBlendMode::kMultiply;
+      case 2: return SkBlendMode::kScreen;
+      case 3: return SkBlendMode::kOverlay;
+      case 4: return SkBlendMode::kDarken;
+      case 5: return SkBlendMode::kLighten;
+      case 6: return SkBlendMode::kColorDodge;
+      case 7: return SkBlendMode::kColorBurn;
+      case 8: return SkBlendMode::kSoftLight;
+      case 9: return SkBlendMode::kHardLight;
+      case 10: return SkBlendMode::kDifference;
+      case 11: return SkBlendMode::kExclusion;
+      case 12: return SkBlendMode::kHue;
+      case 13: return SkBlendMode::kSaturation;
+      case 14: return SkBlendMode::kColor;
+      case 15: return SkBlendMode::kLuminosity;
+      case 16: return SkBlendMode::kClear;
+      case 17: return SkBlendMode::kSrc;
+      case 18: return SkBlendMode::kSrcIn;
+      case 19: return SkBlendMode::kSrcOut;
+      case 20: return SkBlendMode::kSrcATop;
+      case 21: return SkBlendMode::kDstOver;
+      case 22: return SkBlendMode::kDstIn;
+      case 23: return SkBlendMode::kDstOut;
+      case 24: return SkBlendMode::kDstATop;
+      case 25: return SkBlendMode::kXor;
+      case 26: return SkBlendMode::kDarken;
+      case 27: return SkBlendMode::kPlus;
+      default: return SkBlendMode::kSrcOver;
+    }
+  }
+
+  void drawCanvasContent(SkCanvas* canvas, const openpeach::LayerNode& node) {
+    if (node.canvas_commands.empty()) return;
+    if (node.bounds_w <= 0.0 || node.bounds_h <= 0.0) return;
+
+    struct DrawState {
+      double opacity = 1.0;
+      SkBlendMode blend_mode = SkBlendMode::kSrcOver;
+    };
+    const int base_save_count = canvas->getSaveCount();
+    std::vector<DrawState> state_stack;
+    DrawState cur;
+
+    for (const auto& cmd : node.canvas_commands) {
+      switch (cmd.op) {
+        case OP_VCMD_SAVE:
+          state_stack.push_back(cur);
+          canvas->save();
+          break;
+        case OP_VCMD_SAVE_LAYER: {
+          state_stack.push_back(cur);
+          SkPaint lp;
+          const double layer_alpha = std::isfinite(cmd.opacity) ? std::clamp(cmd.opacity, 0.0, 1.0) : 1.0;
+          lp.setAlphaf(static_cast<float>(layer_alpha));
+          lp.setBlendMode(skBlendModeFromOp(cmd.blend_mode));
+          canvas->saveLayer(nullptr, &lp);
+          cur.opacity = 1.0;
+          cur.blend_mode = SkBlendMode::kSrcOver;
+          break;
+        }
+        case OP_VCMD_RESTORE:
+          if (!state_stack.empty() && canvas->getSaveCount() > base_save_count) {
+            cur = state_stack.back();
+            state_stack.pop_back();
+            canvas->restore();
+          }
+          break;
+        case OP_VCMD_TRANSFORM: {
+          bool all_finite = true;
+          for (double v : cmd.matrix) {
+            if (!std::isfinite(v)) {
+              all_finite = false;
+              break;
+            }
+          }
+          if (all_finite) {
+            SkMatrix m = SkMatrix::MakeAll(
+                static_cast<SkScalar>(cmd.matrix[0]),
+                static_cast<SkScalar>(cmd.matrix[2]),
+                static_cast<SkScalar>(cmd.matrix[4]),
+                static_cast<SkScalar>(cmd.matrix[1]),
+                static_cast<SkScalar>(cmd.matrix[3]),
+                static_cast<SkScalar>(cmd.matrix[5]),
+                0.0f, 0.0f, 1.0f);
+            canvas->concat(m);
+          }
+          break;
+        }
+        case OP_VCMD_CLIP_PATH: {
+          const SkClipOp clip_op = (cmd.clip_flags & OP_CLIP_FLAG_INVERSE)
+                                       ? SkClipOp::kDifference
+                                       : SkClipOp::kIntersect;
+          canvas->clipPath(cmd.path, clip_op, true);
+          break;
+        }
+        case OP_VCMD_SET_OPACITY:
+          cur.opacity = std::isfinite(cmd.opacity) ? std::clamp(cmd.opacity, 0.0, 1.0) : 1.0;
+          break;
+        case OP_VCMD_SET_BLEND_MODE:
+          cur.blend_mode = skBlendModeFromOp(cmd.blend_mode);
+          break;
+        case OP_VCMD_FILL_PATH: {
+          if (cmd.path.isEmpty() || cur.opacity <= 0.0 || cmd.color.a <= 0.0) break;
+          SkPaint fill_paint;
+          fill_paint.setAntiAlias(true);
+          fill_paint.setStyle(SkPaint::kFill_Style);
+          fill_paint.setColor(cmd.color.toSkColor(cur.opacity));
+          fill_paint.setBlendMode(cur.blend_mode);
+          canvas->drawPath(cmd.path, fill_paint);
+          break;
+        }
+        case OP_VCMD_STROKE_PATH: {
+          if (cmd.path.isEmpty() || cur.opacity <= 0.0 || cmd.color.a <= 0.0 ||
+              !std::isfinite(cmd.line_width) || cmd.line_width <= 0.0) {
+            break;
+          }
+          SkPaint stroke_paint;
+          stroke_paint.setAntiAlias(true);
+          stroke_paint.setStyle(SkPaint::kStroke_Style);
+          stroke_paint.setStrokeWidth(static_cast<SkScalar>(cmd.line_width));
+          stroke_paint.setColor(cmd.color.toSkColor(cur.opacity));
+          stroke_paint.setBlendMode(cur.blend_mode);
+          stroke_paint.setStrokeMiter(static_cast<SkScalar>(
+              std::isfinite(cmd.miter_limit) && cmd.miter_limit > 0.0 ? cmd.miter_limit : 10.0));
+          switch (cmd.line_cap) {
+            case OP_LINE_CAP_ROUND: stroke_paint.setStrokeCap(SkPaint::kRound_Cap); break;
+            case OP_LINE_CAP_SQUARE: stroke_paint.setStrokeCap(SkPaint::kSquare_Cap); break;
+            default: stroke_paint.setStrokeCap(SkPaint::kButt_Cap); break;
+          }
+          switch (cmd.line_join) {
+            case OP_LINE_JOIN_ROUND: stroke_paint.setStrokeJoin(SkPaint::kRound_Join); break;
+            case OP_LINE_JOIN_BEVEL: stroke_paint.setStrokeJoin(SkPaint::kBevel_Join); break;
+            default: stroke_paint.setStrokeJoin(SkPaint::kMiter_Join); break;
+          }
+          if (!cmd.dashes.empty()) {
+            std::vector<SkScalar> intervals;
+            intervals.reserve(cmd.dashes.size());
+            for (double d : cmd.dashes) {
+              intervals.push_back(static_cast<SkScalar>(std::max(0.0, std::isfinite(d) ? d : 0.0)));
+            }
+            if (intervals.size() % 2 == 1) intervals.push_back(intervals.back());
+            auto dash = SkDashPathEffect::Make(intervals, static_cast<SkScalar>(
+                std::isfinite(cmd.dash_phase) ? cmd.dash_phase : 0.0));
+            if (dash) stroke_paint.setPathEffect(std::move(dash));
+          }
+          canvas->drawPath(cmd.path, stroke_paint);
+          break;
+        }
+        case OP_VCMD_DRAW_TEXT: {
+          if (!font_collection || !unicode || cmd.text.runs.empty() || cur.opacity <= 0.0) break;
+          if (!std::isfinite(cmd.rect_x) || !std::isfinite(cmd.rect_y)) break;
+          skia::textlayout::ParagraphStyle para_style;
+          switch (cmd.text.alignment) {
+            case OP_TEXT_ALIGN_CENTER: para_style.setTextAlign(skia::textlayout::TextAlign::kCenter); break;
+            case OP_TEXT_ALIGN_RIGHT: para_style.setTextAlign(skia::textlayout::TextAlign::kRight); break;
+            case OP_TEXT_ALIGN_JUSTIFIED: para_style.setTextAlign(skia::textlayout::TextAlign::kJustify); break;
+            default: para_style.setTextAlign(skia::textlayout::TextAlign::kLeft); break;
+          }
+          if (cmd.text.number_of_lines > 0) {
+            para_style.setMaxLines(cmd.text.number_of_lines);
+          }
+          auto builder = skia::textlayout::ParagraphBuilder::make(para_style, font_collection, unicode);
+          if (!builder) break;
+          for (const auto& run : cmd.text.runs) {
+            skia::textlayout::TextStyle ts;
+            ts.setFontSize(static_cast<SkScalar>(run.font_size > 0.0 ? run.font_size : 17.0));
+            ts.setColor(run.foreground.toSkColor(cur.opacity));
+            if (!run.font_family.empty()) {
+              ts.setFontFamilies({SkString(run.font_family.c_str()), SkString("Inter"), SkString("SF Pro")});
+            } else {
+              ts.setFontFamilies({SkString("Inter"), SkString("SF Pro")});
+            }
+            const int weight = std::clamp(static_cast<int>(std::round(400.0 + run.font_weight * 500.0)), 100, 900);
+            const SkFontStyle::Slant slant =
+                (run.font_traits & OP_FONT_TRAIT_ITALIC) ? SkFontStyle::kItalic_Slant : SkFontStyle::kUpright_Slant;
+            ts.setFontStyle(SkFontStyle(weight, SkFontStyle::kNormal_Width, slant));
+            builder->pushStyle(ts);
+            builder->addText(run.text.c_str(), run.text.size());
+            builder->pop();
+          }
+          auto para = builder->Build();
+          if (!para) break;
+          const SkScalar layout_w = (std::isfinite(cmd.rect_w) && cmd.rect_w > 0.0)
+                                        ? static_cast<SkScalar>(cmd.rect_w)
+                                        : static_cast<SkScalar>(std::max(1.0, node.bounds_w));
+          para->layout(layout_w);
+          para->paint(canvas, static_cast<SkScalar>(cmd.rect_x), static_cast<SkScalar>(cmd.rect_y));
+          break;
+        }
+        case OP_VCMD_DRAW_IMAGE: {
+          if (cur.opacity <= 0.0) break;
+          if (!std::isfinite(cmd.rect_x) || !std::isfinite(cmd.rect_y) ||
+              !std::isfinite(cmd.rect_w) || !std::isfinite(cmd.rect_h) ||
+              cmd.rect_w <= 0.0 || cmd.rect_h <= 0.0) {
+            break;
+          }
+          sk_sp<SkImage> img = lru_cache.getImage(cmd.image_id);
+          if (!img) break;
+          const SkRect dst = SkRect::MakeXYWH(
+              static_cast<SkScalar>(cmd.rect_x),
+              static_cast<SkScalar>(cmd.rect_y),
+              static_cast<SkScalar>(cmd.rect_w),
+              static_cast<SkScalar>(cmd.rect_h));
+          SkPaint img_paint;
+          img_paint.setAntiAlias(true);
+          img_paint.setAlphaf(static_cast<float>(cur.opacity));
+          img_paint.setBlendMode(cur.blend_mode);
+          if (cmd.rendering_mode == OP_IMAGE_RENDERING_TEMPLATE) {
+            img_paint.setColorFilter(
+                SkColorFilters::Blend(cmd.color.toSkColor(), SkBlendMode::kSrcIn));
+          }
+          const SkSamplingOptions sampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
+          canvas->drawImageRect(img, dst, sampling, &img_paint);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    canvas->restoreToCount(base_save_count);
+  }
+
   // Draws the local-space content of a layer (shadow, background/gradient, content, and
   // optionally border if leaf). Independent of position/transform/opacity (Invariant 6).
   void drawLayerLocalBody(SkCanvas* canvas, const openpeach::LayerNode& node, bool include_border) {
@@ -2690,6 +3014,8 @@ struct op_compositor {
         drawImageContent(canvas, node, rect);
       } else if (node.content_kind == OP_CONTENT_PATH || node.content_kind == OP_CONTENT_VECTOR) {
         drawShapesContent(canvas, node);
+      } else if (node.content_kind == OP_CONTENT_CANVAS) {
+        drawCanvasContent(canvas, node);
       }
       canvas->restore();
     }
