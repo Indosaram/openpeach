@@ -115,7 +115,7 @@ bunx openpeach share ./dist-openpeach --s3 s3://<bucket>/<prefix> [--endpoint <u
 bunx openpeach serve [--port 4173] [--target landmarks] [--device iphone-17-pro|ipad-pro-11|pixel-9]
 
 # Compile a SwiftUI project directly into a stripped browser-ready .wasm binary
-bunx openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]
+bunx openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--embedded off|auto|force] [--force]
 
 # Deterministic headless QA replay & accessibility tree inspection
 bunx openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]
@@ -176,10 +176,10 @@ bun run pack:check          # Verify single-package bunx tarball & smoke tests
       </td>
       <td valign="top">
         <strong>Phase A/B SwiftWasm Shrink &amp; 169× Cache</strong><br />
-        Import-graph pruning + <code>wasm-opt -Oz</code> + direct SDK linking (<code>13.38 MB</code> raw / <code>5.01 MB</code> gzip, <code>~501 ms</code> warm 1-line edit), opt-in Embedded Swift, and HTTP Range <code>206</code> deferred pack splitting.
+        Phase A pruning + <code>wasm-opt -Oz</code> (<code>13.38 MB</code> raw / <code>5.01 MB</code> gzip, <code>~501 ms</code> warm edit), Phase B <code>--embedded=auto</code> (<code>117.6–233.8 KB</code> raw / <code>46.1–85.7 KB</code> gzip, <strong>−98.3% to −99.1%</strong>), and HTTP Range <code>206</code> split packs (<strong>89.88%</strong> avoided on cold start).
         <br /><br />
-        <strong>Framework-Split Static Runtimes</strong><br />
-        <code>openpeach build</code> emits lean per-framework bundles: <strong>−66.3%</strong> for SwiftUI and <strong>−11.5%</strong> for RN/Expo vs. the unified runtime.
+        <strong>120fps Compositor &amp; Binary Scene Streaming</strong><br />
+        OPSD v1 binary WebSockets (<strong>−88.4%</strong> wire, <code>0.419 ms</code> diff), <code>0.119 ms</code> incremental layout, <code>0.025 ms</code> Rust Wasm 10k-spring batch, Metal <code>0.004 ms</code> / CPU <code>3.175 ms</code> 3x Liquid Glass, and framework-split static bundles (<strong>−66.3%</strong> SwiftUI / <strong>−11.5%</strong> RN).
         <br /><br />
         <strong>2.85 MB Single-Package CLI</strong><br />
         Zero-server static exports, CPU-only WebSocket scene streaming (1 controller + N spectators), <code>.oprec</code> Go-Live Resume, and Detox-compatible driver.
@@ -228,7 +228,9 @@ OpenPeach is verified across **689/689 Bun tests**, **137/137 Swift 6 tests (`Op
 | **Unmodified Upstream Parity** | **16 / 16 C4 apps + 8 / 8 UIKit-8 apps PASS** (`< 1.0%` RGBA diff, 0-line git diff) |
 | **Held-Out & Behavioral Parity** | **12 / 12 held-out apps** · **8 / 8 behavioral scenarios** (coasting-scroll tap, nested gestures, keyboard avoidance, AX4 Dynamic Type) |
 | **Test Suites** | **689 / 689** Bun tests passing · **137 / 137** Swift 6 (`OpenPeachSDK`) tests passing · **4 / 4** 120fps gate |
-| **SwiftWasm Phase A Shrink & Warm Edit** | **13.38 MB** raw / **5.01 MB** gzip · **~501 ms** warm 1-line edit · **169×** warm static cache |
+| **SwiftWasm Phase A / B Shrink** | Phase A: **13.38 MB** raw / **5.01 MB** gzip (`~501 ms` warm edit, **169×** cache) · Phase B `--embedded=auto`: **117.6–233.8 KB** raw / **46.1–85.7 KB** gzip (**−98.3% to −99.1%**) · Range `206` **89.88%** cold-start avoided |
+| **120fps Compositor & Layout Engine** | Metal GPU: **0.039 ms** 500-layer / **0.004 ms** Liquid Glass `σ=24` · CPU 3x fallback: **3.175 ms** Liquid Glass / **0.114 ms** 2k-layer dirty · `computeLayout`: **0.119 ms** p50 (12.5×) · `computeDamageRects`: **0.003 ms** (195×) |
+| **Binary Streaming & Rust Wasm Kernels** | OPSD v1 binary WS (`/ws?encoding=binary`): **0.419 ms** p50 / **21.9 KB** (**−88.4%** wire vs JSON) · `openpeach_engine.wasm` (`2.69 KB`): **0.025 ms** 10k-spring batch (134×) · **0.37–0.45 ms** 3x RGBA diff (11–13.8×) |
 | **Static Runtime Split Savings** | **−66.3%** SwiftUI static runtime · **−11.5%** RN/Expo static runtime |
 | **Built-in Vector Iconography** | **73** SF Symbols vector paths (`packages/core/src/sf-symbols.ts`) + CoreText custom TTF registration |
 | **Single-Package Distribution** | **2.85 MB** `bun pm pack` tarball (zero `node`/`npm`/`npx`, zero proprietary fonts) |
