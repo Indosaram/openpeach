@@ -158,21 +158,47 @@ std::unique_ptr<CompositorBackend> createVulkanBackend() {
   std::vector<VkPhysicalDevice> physDevices(physCount);
   vkEnumeratePhysicalDevices(instance, &physCount, physDevices.data());
 
+  auto deviceTypeScore = [](VkPhysicalDeviceType type) -> int {
+    switch (type) {
+      case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+        return 4;
+      case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+        return 3;
+      case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+        return 2;
+      case VK_PHYSICAL_DEVICE_TYPE_OTHER:
+        return 1;
+      case VK_PHYSICAL_DEVICE_TYPE_CPU:
+      default:
+        return 0;
+    }
+  };
+
   VkPhysicalDevice chosenPhys = VK_NULL_HANDLE;
   uint32_t chosenQueueFamily = UINT32_MAX;
+  int bestScore = -1;
   for (VkPhysicalDevice pd : physDevices) {
     uint32_t qfCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCount, nullptr);
     std::vector<VkQueueFamilyProperties> qfProps(qfCount);
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCount, qfProps.data());
+    uint32_t graphicsQueueFamily = UINT32_MAX;
     for (uint32_t i = 0; i < qfCount; ++i) {
       if ((qfProps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0) {
-        chosenPhys = pd;
-        chosenQueueFamily = i;
+        graphicsQueueFamily = i;
         break;
       }
     }
-    if (chosenPhys != VK_NULL_HANDLE) break;
+    if (graphicsQueueFamily == UINT32_MAX) continue;
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(pd, &props);
+    const int score = deviceTypeScore(props.deviceType);
+    if (score > bestScore) {
+      bestScore = score;
+      chosenPhys = pd;
+      chosenQueueFamily = graphicsQueueFamily;
+    }
   }
 
   if (chosenPhys == VK_NULL_HANDLE) {
