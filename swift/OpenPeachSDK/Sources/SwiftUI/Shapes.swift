@@ -456,3 +456,35 @@ internal final class _OpenPeachShapeView: UIView {
         }
     }
 }
+
+// MARK: - Shape Static Factories (iOS 17+)
+
+public extension Shape where Self == Rectangle {
+    static var rect: Rectangle { Rectangle() }
+}
+
+public extension Shape where Self == RoundedRectangle {
+    static func rect(cornerRadius: CGFloat, style: RoundedCornerStyle = .continuous) -> RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius, style: style)
+    }
+
+    static func rect(cornerSize: CGSize, style: RoundedCornerStyle = .continuous) -> RoundedRectangle {
+        RoundedRectangle(cornerSize: cornerSize, style: style)
+    }
+}
+
+public extension Shape where Self == Circle {
+    static var circle: Circle { Circle() }
+}
+
+public extension Shape where Self == Capsule {
+    static var capsule: Capsule { Capsule() }
+
+    static func capsule(style: RoundedCornerStyle) -> Capsule {
+        Capsule(style: style)
+    }
+}
+
+public extension Shape where Self == Ellipse {
+    static var ellipse: Ellipse { Ellipse() }
+}

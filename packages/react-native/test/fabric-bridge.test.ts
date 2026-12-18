@@ -38,10 +38,10 @@ function collectNodes(node: SceneNodeInput | null, out: SceneNodeInput[] = []): 
 }
 
 describe('Phase 3b Fabric Bridge (nativeFabricUIManager + __turboModuleProxy -> SceneCommitApplier)', () => {
-  test('resolveReactNativePipeline honors OPENPEACH_PIPELINE=framework|legacy without breaking legacy default', () => {
+  test('resolveReactNativePipeline defaults to framework and honors OPENPEACH_PIPELINE=framework|legacy overrides', () => {
     expect(resolveReactNativePipeline({ env: {} })).toEqual({
-      pipeline: 'legacy',
-      reason: 'capability:rn-legacy',
+      pipeline: 'framework',
+      reason: 'default:framework',
     });
     expect(resolveReactNativePipeline({ env: { OPENPEACH_PIPELINE: 'framework' } })).toEqual({
       pipeline: 'framework',

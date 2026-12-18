@@ -184,6 +184,7 @@ export interface ResolvedImage {
   imagePath?: string;
   imageBytes?: Uint8Array;
   imageBase64?: string;
+  svgPath?: string;
 }
 
 export interface SceneCommitApplierOptions {
@@ -757,8 +758,16 @@ export class SceneCommitApplier {
         applyText(node, style, content.text);
         return;
       case OP_CONTENT.IMAGE: {
-        node.type = 'Image';
         const source = this.resolveImage?.(content.imageId);
+        if (source?.svgPath !== undefined) {
+          node.type = 'View';
+          node.svgPath = source.svgPath;
+          if (content.renderingMode === OP_IMAGE_RENDERING.TEMPLATE) {
+            style.color = cssColor(content.tint);
+          }
+          return;
+        }
+        node.type = 'Image';
         if (source?.imagePath !== undefined) node.imagePath = source.imagePath;
         if (source?.imageBytes !== undefined) node.imageBytes = source.imageBytes;
         if (source?.imageBase64 !== undefined) node.imageBase64 = source.imageBase64;

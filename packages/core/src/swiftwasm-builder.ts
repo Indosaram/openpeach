@@ -3082,6 +3082,16 @@ function sanitizeSwiftSourceForWasm(
       .replace(/,\s*\.atomic\s*\]/g, ']')
       .replace(/\[\s*\.atomic\s*\]/g, '[]');
   }
+  // Route `import Foundation` through `OpenPeachFoundation` (which `@_exported import Foundation`)
+  // so WASI-safe DateFormatter / URLSession / localization shims apply cleanly when ICU data is stubbed.
+  if (pipeline !== 'legacy') {
+    if (/^\s*import\s+Foundation\b/m.test(transformed)) {
+      transformed = transformed.replace(/^(\s*)import\s+Foundation\b/gm, '$1import OpenPeachFoundation');
+    }
+    if (transformed.includes('.formatted(date:')) {
+      transformed = transformed.replace(/\.formatted\(\s*date:/g, '._openPeachFormatted(date:');
+    }
+  }
   return transformed;
 }
 
@@ -3253,7 +3263,13 @@ function frameworkNeedsSynthesizedEntry(scan: ScannedSwiftUIProject): boolean {
 }
 
 function generateFrameworkWasmBridgeSwift(scan: ScannedSwiftUIProject): string | null {
-  if (!frameworkNeedsSynthesizedEntry(scan)) return null;
+  const needsEntry = frameworkNeedsSynthesizedEntry(scan);
+  if (!needsEntry) {
+    return `import Foundation
+@_exported import Observation
+import OpenPeachObservation
+`;
+  }
   return `import Foundation
 @_exported import Observation
 import OpenPeachObservation

@@ -8,6 +8,8 @@
  */
 
 import type { SwiftUIScenePayload } from './swiftui-engine.ts';
+import { resolveSFSymbolPath } from './ios-chrome.ts';
+import { resolveSfSymbolPath } from './sf-symbols.ts';
 import {
   resolveDevicePreset,
   type DevicePreset,
@@ -1864,24 +1866,40 @@ export async function instantiateSwiftWasmApp(
       let cached = imageIdsByName.get(name);
       if (!cached) {
         const resolved = options.resolveImageInfo?.(name);
-        if (!resolved) return OP_STATUS.NOT_FOUND;
-        const id =
-          typeof resolved.id === 'number' && Number.isInteger(resolved.id) && resolved.id > 0
-            ? resolved.id
-            : nextImageId++;
-        if (id >= nextImageId) nextImageId = id + 1;
-        cached = {
-          id,
-          width: resolved.width,
-          height: resolved.height,
-          scale: resolved.scale ?? 1,
-        };
-        imageIdsByName.set(name, cached);
-        resolvedImagesById.set(id, {
-          ...(resolved.imagePath !== undefined ? { imagePath: resolved.imagePath } : {}),
-          ...(resolved.imageBytes !== undefined ? { imageBytes: resolved.imageBytes } : {}),
-          ...(resolved.imageBase64 !== undefined ? { imageBase64: resolved.imageBase64 } : {}),
-        });
+        if (resolved) {
+          const id =
+            typeof resolved.id === 'number' && Number.isInteger(resolved.id) && resolved.id > 0
+              ? resolved.id
+              : nextImageId++;
+          if (id >= nextImageId) nextImageId = id + 1;
+          cached = {
+            id,
+            width: resolved.width,
+            height: resolved.height,
+            scale: resolved.scale ?? 1,
+          };
+          imageIdsByName.set(name, cached);
+          resolvedImagesById.set(id, {
+            ...(resolved.imagePath !== undefined ? { imagePath: resolved.imagePath } : {}),
+            ...(resolved.imageBytes !== undefined ? { imageBytes: resolved.imageBytes } : {}),
+            ...(resolved.imageBase64 !== undefined ? { imageBase64: resolved.imageBase64 } : {}),
+          });
+        } else if (name.startsWith('sf:')) {
+          const sym = name.slice(3);
+          const svgPath =
+            resolveSFSymbolPath(sym) ??
+            (sym === 'chevron.up.chevron.down'
+              ? 'M6 3L10 7.5H2L6 3ZM6 15L2 10.5H10L6 15Z'
+              : undefined) ??
+            resolveSfSymbolPath(sym)?.path;
+          if (!svgPath) return OP_STATUS.NOT_FOUND;
+          const id = nextImageId++;
+          cached = { id, width: 18, height: 18, scale: 1 };
+          imageIdsByName.set(name, cached);
+          resolvedImagesById.set(id, { svgPath });
+        } else {
+          return OP_STATUS.NOT_FOUND;
+        }
       }
       const dv = getView();
       dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_WIDTH, cached.width, true);
@@ -2024,7 +2042,16 @@ export async function instantiateSwiftWasmApp(
 
   // Initialize Swift WASI runtime if _start is exported
   if (typeof exp._start === 'function') {
-    exp._start();
+    try {
+      exp._start();
+    } catch (err) {
+      const stderrText = stderrChunks.join('').trim();
+      if (stderrText) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(`${message}\n[WASI stderr]: ${stderrText}`);
+      }
+      throw err;
+    }
   }
 
   const hasGenericAbi =

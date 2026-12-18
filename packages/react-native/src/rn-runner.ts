@@ -127,7 +127,7 @@ export interface RunReactNativeAppOptions {
   maxDiffPercent?: number;
   /** Optional external overlay directories for pure-JS `node_modules` resolution without dirtying `external-apps/`. */
   extraNodeModulesDirs?: string[];
-  /** Optional explicit pipeline override (`'legacy'` or `'framework'`). Defaults to `OPENPEACH_PIPELINE` env or `'legacy'`. */
+  /** Optional explicit pipeline override (`'legacy'` or `'framework'`). Defaults to `OPENPEACH_PIPELINE` env or `'framework'`. */
   pipeline?: ReactNativePipeline;
   /** Optional build cache directory for the Phase 3b Fabric wasm reactor when `pipeline === 'framework'`. */
   frameworkBuildDir?: string;
@@ -792,16 +792,19 @@ export async function renderReactNativeScene(
   const restoreMeasurer = await installSkiaTextMeasurer();
   let screenLayout: LayoutNode;
   try {
+    const relayoutFn = (sceneTree as { __relayoutWithActiveMeasurer?: () => SceneNode | null })
+      .__relayoutWithActiveMeasurer;
+    const effectiveSceneTree = (typeof relayoutFn === 'function' ? relayoutFn() : null) ?? sceneTree;
     const viewport: Rect = { x: 0, y: 0, width: width, height: height };
     const layoutApp = () =>
       applyReactNativeFlexLayout(
-        computeLayout(sceneTree as unknown as SceneNodeInput, viewport, { borderBox: true }),
+        computeLayout(effectiveSceneTree as unknown as SceneNodeInput, viewport, { borderBox: true }),
         viewport
       );
     let laidOutApp = layoutApp();
     // As in RN, a SafeAreaView's insets follow from its frame, which follows from its insets: lay out
     // again until they agree (a view's frame settles within a few passes).
-    for (let pass = 0; pass < MAX_SAFE_AREA_LAYOUT_PASSES && resolveSafeAreaViewInsets(sceneTree, laidOutApp, viewport); pass++) {
+    for (let pass = 0; pass < MAX_SAFE_AREA_LAYOUT_PASSES && resolveSafeAreaViewInsets(effectiveSceneTree, laidOutApp, viewport); pass++) {
       laidOutApp = layoutApp();
     }
 

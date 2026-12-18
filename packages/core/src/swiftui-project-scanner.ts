@@ -69,7 +69,7 @@ export function resolveOpenPeachPipeline(
     return { pipeline: 'framework', reason: `capability:${capabilities.entryKind !== 'unknown' ? capabilities.entryKind : 'uikit'}` };
   }
 
-  return { pipeline: 'legacy', reason: 'capability:swiftui-legacy' };
+  return { pipeline: 'framework', reason: 'default:framework' };
 }
 
 export interface ScannedAssetVariant {

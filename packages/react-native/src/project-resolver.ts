@@ -2901,18 +2901,22 @@ export function createProjectResolverPlugin(
         }
       });
 
+      // Canonical realpath for the project root so tsconfig aliases and relative imports
+      // resolve to the same physical module path even under symlinked directories (e.g. git worktrees or /var -> /private/var).
+      const resolvedProjectRoot = fs.realpathSync(path.resolve(resolved.projectDir));
+
       // 6. tsconfig.json path aliases (covers both assets like `@/assets/*` and source modules like `@/*`)
       // Exclude `#`-prefixed package.json subpath imports so Bun resolves `package.json#imports` natively.
       if (Object.keys(resolved.tsconfigPaths).length > 0) {
         build.onResolve({ filter: /^[^./#]/ }, (args) => {
-          const targets = resolveTsconfigAlias(args.path, resolved.projectDir, resolved.tsconfigPaths);
+          const targets = resolveTsconfigAlias(args.path, resolvedProjectRoot, resolved.tsconfigPaths);
           for (const target of targets) {
             if (STATIC_ASSET_EXT_REGEX.test(target) && isFile(target)) {
-              return { path: target, namespace: 'openpeach-project-static-asset' };
+              return { path: fs.realpathSync(target), namespace: 'openpeach-project-static-asset' };
             }
             const codeTarget = resolveWithExtensions(target, platform);
             if (codeTarget) {
-              return { path: codeTarget };
+              return { path: fs.realpathSync(codeTarget) };
             }
           }
           return undefined;
@@ -2970,8 +2974,6 @@ export function createProjectResolverPlugin(
       // 7b. Relative source imports inside the resolved project directory
       // (ensures deterministic `.ts`/`.tsx`/`.js`/platform extension resolution
       // even when Bun.build runs inside a parent ESM workspace package).
-      // Real paths: Bun reports resolveDir with symlinks resolved (e.g. macOS /var -> /private/var).
-      const resolvedProjectRoot = fs.realpathSync(path.resolve(resolved.projectDir));
       // Metro applies platform extensions to every module it resolves, so the overlay node_modules
       // (installed outside the project) get them too, e.g. @react-navigation's useDocumentTitle.native.js.
       const platformResolvedRoots = [

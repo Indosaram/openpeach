@@ -29,7 +29,7 @@ function resolvePipeline(): string {
     }
   }
   const envValue = process.env.OPENPEACH_PIPELINE?.trim();
-  return envValue && envValue.length > 0 ? envValue : 'legacy';
+  return envValue && envValue.length > 0 ? envValue : 'framework';
 }
 
 const PIPELINE = resolvePipeline();

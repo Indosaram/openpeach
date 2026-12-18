@@ -57,6 +57,14 @@ public struct Text: View {
         self.content = "\(date)"
     }
 
+    public init<F: FormatStyle>(_ input: F.FormatInput, format: F) where F.FormatOutput == String {
+        var formatted = format.format(input)
+        if String(describing: F.self).contains("Percent") && !formatted.hasSuffix("%") {
+            formatted += "%"
+        }
+        self.content = formatted
+    }
+
     public enum DateStyle: Equatable, Hashable, Sendable {
         case time
         case date
@@ -103,6 +111,15 @@ public struct Text: View {
     public func tracking(_ tracking: CGFloat) -> Text {
         _ = tracking
         return self
+    }
+
+    public static func + (lhs: Text, rhs: Text) -> Text {
+        var combined = Text(lhs.content + rhs.content)
+        combined.fontOverride = lhs.fontOverride ?? rhs.fontOverride
+        combined.foregroundColorOverride = lhs.foregroundColorOverride ?? rhs.foregroundColorOverride
+        combined.isBold = lhs.isBold || rhs.isBold
+        combined.isItalic = lhs.isItalic || rhs.isItalic
+        return combined
     }
 }
 
@@ -641,6 +658,7 @@ public protocol ToolbarContent {
 public struct ToolbarItem: ToolbarContent {
     public let placement: ToolbarItemPlacement
     internal let titleText: String?
+    internal let systemImage: String?
     internal let action: (() -> Void)?
     internal let contentView: AnyView
 
@@ -655,12 +673,23 @@ public struct ToolbarItem: ToolbarContent {
         self.contentView = AnyView(built)
         if let btn = built as? _ToolbarButtonExtractable {
             self.titleText = btn._toolbarTitle
+            self.systemImage = btn._toolbarSystemImage
             self.action = btn._toolbarAction
+        } else if let lbl = built as? _LabelExtractable {
+            self.titleText = lbl._labelTitle
+            self.systemImage = lbl._labelSystemImage
+            self.action = nil
+        } else if let img = built as? Image, case .system(let sysName) = img.source {
+            self.titleText = nil
+            self.systemImage = sysName
+            self.action = nil
         } else if let txt = built as? Text {
             self.titleText = txt.content
+            self.systemImage = nil
             self.action = nil
         } else {
             self.titleText = nil
+            self.systemImage = nil
             self.action = nil
         }
     }
@@ -695,7 +724,18 @@ public struct ToolbarTitleMenu<Content: View>: ToolbarContent {
 @MainActor
 internal protocol _ToolbarButtonExtractable {
     var _toolbarTitle: String? { get }
+    var _toolbarSystemImage: String? { get }
     var _toolbarAction: (() -> Void)? { get }
+}
+
+extension _ToolbarButtonExtractable {
+    internal var _toolbarSystemImage: String? { nil }
+}
+
+@MainActor
+internal protocol _LabelExtractable {
+    var _labelTitle: String? { get }
+    var _labelSystemImage: String? { get }
 }
 
 @MainActor @preconcurrency
@@ -753,7 +793,15 @@ public struct Button<Label: View>: View, _ToolbarButtonExtractable {
     public var body: Never { fatalError("Button is a primitive view") }
 
     internal var _toolbarTitle: String? {
-        (label as? Text)?.content
+        if let t = label as? Text { return t.content }
+        if let l = label as? _LabelExtractable { return l._labelTitle }
+        return nil
+    }
+
+    internal var _toolbarSystemImage: String? {
+        if let l = label as? _LabelExtractable { return l._labelSystemImage }
+        if let img = label as? Image, case .system(let name) = img.source { return name }
+        return nil
     }
 
     internal var _toolbarAction: (() -> Void)? {
@@ -786,6 +834,60 @@ extension Button where Label == Text {
         self.role = role
         self.action = action
         self.label = Text(titleKey.key)
+    }
+}
+
+extension Button where Label == SwiftUI.Label<Text, Image> {
+    public init(_ title: String, systemImage: String, action: @escaping () -> Void) {
+        self.role = nil
+        self.action = action
+        self.label = SwiftUI.Label(title, systemImage: systemImage)
+    }
+
+    public init(_ title: String, systemImage: String, role: ButtonRole?, action: @escaping () -> Void) {
+        self.role = role
+        self.action = action
+        self.label = SwiftUI.Label(title, systemImage: systemImage)
+    }
+
+    @_disfavoredOverload
+    public init(_ titleKey: LocalizedStringKey, systemImage: String, action: @escaping () -> Void) {
+        self.role = nil
+        self.action = action
+        self.label = SwiftUI.Label(titleKey, systemImage: systemImage)
+    }
+
+    @_disfavoredOverload
+    public init(_ titleKey: LocalizedStringKey, systemImage: String, role: ButtonRole?, action: @escaping () -> Void) {
+        self.role = role
+        self.action = action
+        self.label = SwiftUI.Label(titleKey, systemImage: systemImage)
+    }
+
+    public init(_ title: String, image: String, action: @escaping () -> Void) {
+        self.role = nil
+        self.action = action
+        self.label = SwiftUI.Label(title, image: image)
+    }
+
+    public init(_ title: String, image: String, role: ButtonRole?, action: @escaping () -> Void) {
+        self.role = role
+        self.action = action
+        self.label = SwiftUI.Label(title, image: image)
+    }
+
+    @_disfavoredOverload
+    public init(_ titleKey: LocalizedStringKey, image: String, action: @escaping () -> Void) {
+        self.role = nil
+        self.action = action
+        self.label = SwiftUI.Label(titleKey, image: image)
+    }
+
+    @_disfavoredOverload
+    public init(_ titleKey: LocalizedStringKey, image: String, role: ButtonRole?, action: @escaping () -> Void) {
+        self.role = role
+        self.action = action
+        self.label = SwiftUI.Label(titleKey, image: image)
     }
 }
 
@@ -830,7 +932,79 @@ public struct TextField: View {
         self.text = text
     }
 
+    public init<F: ParseableFormatStyle>(
+        _ title: String,
+        value: Binding<F.FormatInput>,
+        format: F,
+        prompt: Text? = nil
+    ) where F.FormatOutput == String {
+        self.placeholder = prompt?.content ?? title
+        self.text = Binding<String>(
+            get: { format.format(value.wrappedValue) },
+            set: { newValue in
+                if let parsed = try? format.parseStrategy.parse(newValue) {
+                    value.wrappedValue = parsed
+                }
+            }
+        )
+    }
+
+    public init<F: ParseableFormatStyle>(
+        _ titleKey: LocalizedStringKey,
+        value: Binding<F.FormatInput>,
+        format: F,
+        prompt: Text? = nil
+    ) where F.FormatOutput == String {
+        self.placeholder = prompt?.content ?? titleKey.key
+        self.text = Binding<String>(
+            get: { format.format(value.wrappedValue) },
+            set: { newValue in
+                if let parsed = try? format.parseStrategy.parse(newValue) {
+                    value.wrappedValue = parsed
+                }
+            }
+        )
+    }
+
+    public init<F: FormatStyle>(
+        _ title: String,
+        value: Binding<F.FormatInput>,
+        format: F,
+        prompt: Text? = nil
+    ) where F.FormatOutput == String {
+        self.placeholder = prompt?.content ?? title
+        self.text = Binding<String>(
+            get: { format.format(value.wrappedValue) },
+            set: { _ in }
+        )
+    }
+
+    public init<F: FormatStyle>(
+        _ titleKey: LocalizedStringKey,
+        value: Binding<F.FormatInput>,
+        format: F,
+        prompt: Text? = nil
+    ) where F.FormatOutput == String {
+        self.placeholder = prompt?.content ?? titleKey.key
+        self.text = Binding<String>(
+            get: { format.format(value.wrappedValue) },
+            set: { _ in }
+        )
+    }
+
     public var body: Never { fatalError("TextField is a primitive view") }
+}
+
+public struct TextEditor: View {
+    public let text: Binding<String>
+
+    public init(text: Binding<String>) {
+        self.text = text
+    }
+
+    public var body: some View {
+        TextField("", text: text)
+    }
 }
 
 public struct SecureField: View {
@@ -851,13 +1025,24 @@ public struct SecureField: View {
     public var body: Never { fatalError("SecureField is a primitive view") }
 }
 
-public struct Label<Title: View, Icon: View>: View {
+public struct Label<Title: View, Icon: View>: View, _LabelExtractable {
     public let title: Title
     public let icon: Icon
 
     public init(@ViewBuilder title: () -> Title, @ViewBuilder icon: () -> Icon) {
         self.title = title()
         self.icon = icon()
+    }
+
+    internal var _labelTitle: String? {
+        (title as? Text)?.content
+    }
+
+    internal var _labelSystemImage: String? {
+        if let img = icon as? Image, case .system(let name) = img.source {
+            return name
+        }
+        return nil
     }
 
     public var body: some View {

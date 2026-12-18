@@ -35,6 +35,7 @@ import {
   type FabricNodeHandle,
   type NativeFabricUIManager,
 } from './fabric-bridge.ts';
+import { setAnimationFrameBatcher } from './animated.ts';
 import {
   DEFAULT_SAFE_AREA_INSETS,
   SafeAreaInsetsContext,
@@ -307,7 +308,7 @@ function extractImageSourceFromProps(props: Record<string, unknown>): {
     (typeof props.contentMode === 'string' && props.contentMode) ||
     (typeof props.contentFit === 'string' && props.contentFit) ||
     (typeof props.resizeMode === 'string' && props.resizeMode) ||
-    undefined;
+    'cover';
   return { imageBase64, imagePath, contentMode };
 }
 
@@ -315,12 +316,42 @@ function enrichSceneNodeWithFabricNode(
   sceneNode: SceneNode,
   fabricNode: FabricNodeHandle,
 ): void {
-  const props = fabricNode.props ?? {};
+  const props: Record<string, unknown> = fabricNode.props ?? {};
+  const rawProps: Record<string, unknown> =
+    ((fabricNode.eventTarget &&
+      typeof fabricNode.eventTarget === 'object' &&
+      (fabricNode.eventTarget as Partial<FabricEventTargetRecord>).props) as
+      | Record<string, unknown>
+      | undefined) || props;
   if (typeof props.testID === 'string' && !sceneNode.testID) {
     sceneNode.testID = props.testID;
+  } else if (typeof rawProps.testID === 'string' && !sceneNode.testID) {
+    sceneNode.testID = rawProps.testID;
+  }
+  if (typeof rawProps.accessibilityLabel === 'string' && !sceneNode.accessibilityLabel) {
+    sceneNode.accessibilityLabel = rawProps.accessibilityLabel;
+  }
+  if (typeof rawProps.accessibilityRole === 'string' && !sceneNode.accessibilityRole) {
+    sceneNode.accessibilityRole = rawProps.accessibilityRole;
+  }
+  if (typeof rawProps.onPress === 'function' && !sceneNode.onPress) {
+    sceneNode.onPress = rawProps.onPress as () => void;
+  }
+  if (typeof rawProps.onChangeText === 'function' && !sceneNode.onChangeText) {
+    sceneNode.onChangeText = rawProps.onChangeText as (text: string) => void;
+  }
+  if (typeof rawProps.onValueChange === 'function' && !(sceneNode as { onValueChange?: unknown }).onValueChange) {
+    (sceneNode as { onValueChange?: unknown }).onValueChange = rawProps.onValueChange;
+  }
+  if (typeof rawProps.disabled === 'boolean' && sceneNode.disabled === undefined) {
+    sceneNode.disabled = rawProps.disabled;
   }
   if (props.vectorDrawList && typeof props.vectorDrawList === 'object') {
     (sceneNode as { vectorDrawList?: unknown }).vectorDrawList = props.vectorDrawList;
+    sceneNode.props = {
+      ...(sceneNode.props ?? {}),
+      vectorDrawList: props.vectorDrawList as NonNullable<SceneNode['props']>['vectorDrawList'],
+    };
   }
   const isImageView =
     fabricNode.viewName === 'RCTImageView' ||
@@ -359,14 +390,40 @@ function enrichSceneNodeWithFabricNode(
       'lineHeight',
       'letterSpacing',
       'textDecorationLine',
-      'shadowColor',
-      'shadowOpacity',
-      'shadowRadius',
-      'shadowOffset',
+      ...(sceneNode.type === 'Text' || sceneNode.type === 'TextInput'
+        ? [
+            'padding',
+            'paddingTop',
+            'paddingBottom',
+            'paddingLeft',
+            'paddingRight',
+            'paddingHorizontal',
+            'paddingVertical',
+          ]
+        : []),
     ]) {
       if (flatStyle[key] !== undefined && s[key] === undefined) {
         s[key] = flatStyle[key];
       }
+    }
+    // Resolve CALayer shadow semantics: shadowOpacity defaults to 0, so a lone shadowColor
+    // or shadowOpacity <= 0 casts no shadow.
+    const rawShadowOpacity =
+      typeof flatStyle.shadowOpacity === 'number' ? flatStyle.shadowOpacity : 0;
+    if (typeof flatStyle.shadowColor === 'string' && rawShadowOpacity > 0) {
+      const clampedOpacity = Math.min(1, rawShadowOpacity);
+      const offset = flatStyle.shadowOffset as { width?: number; height?: number } | undefined;
+      s.shadowColor =
+        clampedOpacity < 1
+          ? flatStyle.shadowColor.startsWith('rgba(')
+            ? flatStyle.shadowColor
+            : flatStyle.shadowColor === '#000' || flatStyle.shadowColor === '#000000'
+              ? `rgba(0, 0, 0, ${clampedOpacity})`
+              : flatStyle.shadowColor
+          : flatStyle.shadowColor;
+      s.shadowOffsetX = offset?.width ?? 0;
+      s.shadowOffsetY = offset?.height ?? -3;
+      s.shadowRadius = typeof flatStyle.shadowRadius === 'number' ? flatStyle.shadowRadius : 3;
     }
   }
 
@@ -378,9 +435,33 @@ function enrichSceneNodeWithFabricNode(
   for (let i = 0; i < count; i++) {
     enrichSceneNodeWithFabricNode(sceneChildren[i]!, fabricChildren[i]!);
   }
+  if (!sceneNode.accessibilityLabel) {
+    if (sceneNode.type === 'Text' && typeof sceneNode.text === 'string' && sceneNode.text.length > 0) {
+      sceneNode.accessibilityLabel = sceneNode.text;
+    } else if (typeof sceneNode.onPress === 'function' || rawProps.accessible === true) {
+      const labels: string[] = [];
+      const collect = (n: SceneNode) => {
+        for (const c of n.children ?? []) {
+          if (c.type === 'Text') {
+            if (c.accessibilityLabel) labels.push(c.accessibilityLabel);
+          } else {
+            collect(c);
+          }
+        }
+      };
+      collect(sceneNode);
+      if (labels.length > 0) {
+        sceneNode.accessibilityLabel = labels.join(' ');
+      }
+    }
+  }
 }
 
 function getEnrichedFabricScene(container: FabricContainer): SceneNode | null {
+  if ((container as { needsNativePropsCommit?: boolean }).needsNativePropsCommit && container.lastCommittedNodes) {
+    (container as { needsNativePropsCommit?: boolean }).needsNativePropsCommit = false;
+    container.ui.completeRoot(container.rootTag, container.lastCommittedNodes);
+  }
   const scene = (container.bridge.toSceneInput() as unknown as SceneNode) ?? null;
   if (!scene || !container.lastCommittedNodes) return scene;
   const sceneChildren = scene.children ?? [];
@@ -391,6 +472,15 @@ function getEnrichedFabricScene(container: FabricContainer): SceneNode | null {
   for (let i = 0; i < count; i++) {
     enrichSceneNodeWithFabricNode(sceneChildren[i]!, fabricChildren[i]!);
   }
+  Object.defineProperty(scene, '__relayoutWithActiveMeasurer', {
+    configurable: true,
+    enumerable: false,
+    value: () => {
+      if (!container.lastCommittedNodes) return scene;
+      container.ui.completeRoot(container.rootTag, container.lastCommittedNodes);
+      return getEnrichedFabricScene(container);
+    },
+  });
   return scene;
 }
 
@@ -447,8 +537,25 @@ export class ReactFabricHostComponent {
     this.ui.dispatchCommand(this.nodeHandle, 'blur', []);
   }
 
-  setNativeProps(_nativeProps: Record<string, unknown>): void {
-    // Fabric relies on React state commits; kept for ref compatibility.
+  setNativeProps(nativeProps: Record<string, unknown>): void {
+    if (!nativeProps || typeof nativeProps !== 'object') return;
+    const normalized = normalizeHostProps(this.nodeHandle.viewName, nativeProps);
+    const targetProps = this.nodeHandle.props as Record<string, unknown>;
+    for (const [k, v] of Object.entries(normalized)) {
+      if (k === 'style' && v && typeof v === 'object') {
+        const prevStyle =
+          targetProps.style && typeof targetProps.style === 'object'
+            ? (targetProps.style as Record<string, unknown>)
+            : {};
+        targetProps.style = { ...prevStyle, ...(v as Record<string, unknown>) };
+      } else {
+        targetProps[k] = v;
+      }
+    }
+    const evTarget = this.nodeHandle.eventTarget as Partial<FabricEventTargetRecord> | undefined;
+    if (evTarget?.container) {
+      (evTarget.container as { needsNativePropsCommit?: boolean }).needsNativePropsCommit = true;
+    }
   }
 }
 
@@ -522,7 +629,19 @@ function normalizeHostProps(
       continue;
     }
     if (key === 'style') {
-      const flattened = StyleSheet.flatten(value as Parameters<typeof StyleSheet.flatten>[0]);
+      const resolvedValue =
+        typeof value === 'function'
+          ? (() => {
+              try {
+                return (value as (state: { pressed: boolean }) => unknown)({ pressed: false });
+              } catch {
+                return undefined;
+              }
+            })()
+          : value;
+      const flattened = StyleSheet.flatten(
+        resolvedValue as Parameters<typeof StyleSheet.flatten>[0],
+      );
       const s = (flattened ? { ...flattened } : {}) as Record<string, unknown>;
       if (s.position === 'absolute') {
         if (s.left === 0 && s.right === 0 && s.width === undefined) {
@@ -533,6 +652,11 @@ function normalizeHostProps(
         }
       }
       out.style = s;
+      continue;
+    }
+    if (key === 'contentContainerStyle') {
+      const flattened = StyleSheet.flatten(value as Parameters<typeof StyleSheet.flatten>[0]);
+      out.contentContainerStyle = flattened ? { ...flattened } : undefined;
       continue;
     }
     out[key] = value;
@@ -1100,6 +1224,7 @@ export function createFabricRoot(options: CreateFabricRootOptions = {}): FabricR
         () => {},
         null,
       );
+      setAnimationFrameBatcher((run) => flushFabricSync(run));
     }
     return fiberRoot;
   };

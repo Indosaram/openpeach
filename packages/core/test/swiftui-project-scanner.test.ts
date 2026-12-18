@@ -354,7 +354,7 @@ struct DemoApp: App {
     const defaultSwiftUI = scanSwiftUIProject(swiftUiDir, { env: {} });
     expect(defaultSwiftUI.appFramework).toBe('swiftui');
     expect(defaultSwiftUI.entryKind).toBe('swiftui-app');
-    expect(defaultSwiftUI.pipeline).toBe('legacy');
+    expect(defaultSwiftUI.pipeline).toBe('framework');
 
     const forcedFramework = scanSwiftUIProject(swiftUiDir, {
       env: { [OPENPEACH_PIPELINE_ENV]: 'framework' },
@@ -384,6 +384,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate {}
     expect(
       resolveOpenPeachPipeline({ appFramework: 'swiftui', entryKind: 'swiftui-app' }, {})
         .pipeline
-    ).toBe('legacy');
+    ).toBe('framework');
   });
 });

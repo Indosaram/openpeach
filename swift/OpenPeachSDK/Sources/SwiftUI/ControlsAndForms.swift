@@ -129,10 +129,37 @@ public extension PickerStyle where Self == WheelPickerStyle { static var wheel: 
 public extension PickerStyle where Self == NavigationLinkPickerStyle { static var navigationLink: NavigationLinkPickerStyle { .init() } }
 public extension PickerStyle where Self == PalettePickerStyle { static var palette: PalettePickerStyle { .init() } }
 
+internal enum _PickerStyleKind: Equatable, Sendable {
+    case automatic
+    case segmented
+    case menu
+    case inline
+    case wheel
+    case navigationLink
+    case palette
+}
+
 public extension View {
-    func pickerStyle<S: PickerStyle>(_ style: S) -> Self {
-        _ = style
-        return self
+    func pickerStyle<S: PickerStyle>(_ style: S) -> _ContextModifierView<Self> {
+        let kind: _PickerStyleKind
+        if style is SegmentedPickerStyle {
+            kind = .segmented
+        } else if style is MenuPickerStyle {
+            kind = .menu
+        } else if style is InlinePickerStyle {
+            kind = .inline
+        } else if style is WheelPickerStyle {
+            kind = .wheel
+        } else if style is NavigationLinkPickerStyle {
+            kind = .navigationLink
+        } else if style is PalettePickerStyle {
+            kind = .palette
+        } else {
+            kind = .automatic
+        }
+        return _ContextModifierView(content: self) { ctx in
+            ctx.pickerStyleKind = kind
+        }
     }
 }
 
@@ -934,5 +961,146 @@ public extension View {
     ) -> Self {
         _ = (titleKey, isPresented, actions(), message())
         return self
+    }
+}
+
+public struct EditButton: View, _ToolbarButtonExtractable {
+    public init() {}
+
+    internal var _toolbarTitle: String? { "Edit" }
+    internal var _toolbarAction: (() -> Void)? { nil }
+
+    public var body: some View {
+        Button("Edit") {}
+    }
+}
+
+public struct Stepper<Label: View>: View {
+    public let label: Label
+    internal let onIncrement: (() -> Void)?
+    internal let onDecrement: (() -> Void)?
+
+    public init(
+        onIncrement: (() -> Void)?,
+        onDecrement: (() -> Void)?,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in },
+        @ViewBuilder label: () -> Label
+    ) {
+        _ = onEditingChanged
+        self.label = label()
+        self.onIncrement = onIncrement
+        self.onDecrement = onDecrement
+    }
+
+    public init<V: Strideable>(
+        value: Binding<V>,
+        step: V.Stride = 1,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in },
+        @ViewBuilder label: () -> Label
+    ) {
+        _ = onEditingChanged
+        self.label = label()
+        self.onIncrement = { value.wrappedValue = value.wrappedValue.advanced(by: step) }
+        self.onDecrement = { value.wrappedValue = value.wrappedValue.advanced(by: -step) }
+    }
+
+    public init<V: Strideable>(
+        value: Binding<V>,
+        in bounds: ClosedRange<V>,
+        step: V.Stride = 1,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in },
+        @ViewBuilder label: () -> Label
+    ) {
+        _ = onEditingChanged
+        self.label = label()
+        self.onIncrement = {
+            let next = value.wrappedValue.advanced(by: step)
+            if next <= bounds.upperBound { value.wrappedValue = next }
+        }
+        self.onDecrement = {
+            let prev = value.wrappedValue.advanced(by: -step)
+            if prev >= bounds.lowerBound { value.wrappedValue = prev }
+        }
+    }
+
+    public var body: some View {
+        HStack {
+            label
+            Spacer()
+            HStack(spacing: 1) {
+                Button("-") { onDecrement?() }
+                Button("+") { onIncrement?() }
+            }
+        }
+    }
+}
+
+public extension Stepper where Label == Text {
+    init(
+        _ title: String,
+        onIncrement: (() -> Void)?,
+        onDecrement: (() -> Void)?,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.init(onIncrement: onIncrement, onDecrement: onDecrement, onEditingChanged: onEditingChanged) {
+            Text(title)
+        }
+    }
+
+    init(
+        _ titleKey: LocalizedStringKey,
+        onIncrement: (() -> Void)?,
+        onDecrement: (() -> Void)?,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.init(onIncrement: onIncrement, onDecrement: onDecrement, onEditingChanged: onEditingChanged) {
+            Text(titleKey)
+        }
+    }
+
+    init<V: Strideable>(
+        _ title: String,
+        value: Binding<V>,
+        step: V.Stride = 1,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.init(value: value, step: step, onEditingChanged: onEditingChanged) {
+            Text(title)
+        }
+    }
+
+    init<V: Strideable>(
+        _ titleKey: LocalizedStringKey,
+        value: Binding<V>,
+        step: V.Stride = 1,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.init(value: value, step: step, onEditingChanged: onEditingChanged) {
+            Text(titleKey)
+        }
+    }
+
+    init<V: Strideable>(
+        _ title: String,
+        value: Binding<V>,
+        in bounds: ClosedRange<V>,
+        step: V.Stride = 1,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.init(value: value, in: bounds, step: step, onEditingChanged: onEditingChanged) {
+            Text(title)
+        }
+    }
+
+    init<V: Strideable>(
+        _ titleKey: LocalizedStringKey,
+        value: Binding<V>,
+        in bounds: ClosedRange<V>,
+        step: V.Stride = 1,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.init(value: value, in: bounds, step: step, onEditingChanged: onEditingChanged) {
+            Text(titleKey)
+        }
     }
 }
