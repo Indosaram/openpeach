@@ -3105,6 +3105,11 @@ open class _UIHostingView<Content: View>: UIView {
         backgroundColor = .systemBackground
         let center = NotificationCenter.default
         let handleKeyboardChange: @Sendable (Notification) -> Void = { [weak self] _ in
+            #if os(WASI)
+            MainActor.assumeIsolated {
+                self?._invalidateTree()
+            }
+            #else
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
                     self?._invalidateTree()
@@ -3114,6 +3119,7 @@ open class _UIHostingView<Content: View>: UIView {
                     self?._invalidateTree()
                 }
             }
+            #endif
         }
         let showObs = center.addObserver(
             forName: UIResponder.keyboardWillShowNotification,
