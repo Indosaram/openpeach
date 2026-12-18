@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import {
   DEFAULT_XCTRACE_TEMPLATE,
@@ -303,6 +306,35 @@ describe('parseXctraceXmlTables — per-template and combined fixtures', () => {
       templateUsed: 'Time Profiler',
     });
   });
+
+  test('recursively indexes nested <id> elements and resolves nested <ref> metric deduplication', () => {
+    const nestedTimeProfileXml = `<?xml version="1.0"?>
+<trace-query-result>
+  <node>
+    <row>
+      <thread id="2" fmt="Main Thread">
+        <process id="3" fmt="MyApp">
+          <weight id="4" fmt="2.50 ms">2500000</weight>
+          <duration id="5" fmt="10.00 ms">10000000</duration>
+        </process>
+      </thread>
+    </row>
+    <row>
+      <thread ref="2"/>
+      <weight id="6" fmt="6.00 ms">6000000</weight>
+      <duration ref="5"/>
+    </row>
+    <row>
+      <weight ref="4"/>
+      <duration ref="5"/>
+    </row>
+  </node>
+</trace-query-result>`;
+
+    const metrics = parseXctraceXmlTables({ 'time-profile': nestedTimeProfileXml });
+    // Row 1: 2.5 / 10 = 25%, Row 2: 6.0 / 10 = 60% (using <duration ref="5"/> nested inside <thread><process>), Row 3: 2.5 / 10 = 25%
+    expect(metrics.cpuPeakPercent).toBe(60);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -598,6 +630,48 @@ describe('XctraceProfiler orchestration', () => {
     expect(m2.coldLaunchMs).toBe(700);
     expect(m2.cpuPeakPercent).toBeNull();
     expect(m2.tracePath).toBe('/tmp/corrupt.trace');
+  });
+
+  test('removes pre-existing .trace bundle before xctrace record and matches App Launch case-insensitively', async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'xctrace-cleanup-'));
+    const tracePath = path.join(tmpDir, 'profile.trace');
+    try {
+      mkdirSync(tracePath, { recursive: true });
+      writeFileSync(path.join(tracePath, 'stale-run.xml'), '<stale/>', 'utf8');
+      expect(existsSync(tracePath)).toBe(true);
+
+      let existedWhenRecordRan = true;
+      const { runner, calls } = makeMockRunner((_cmd, args) => {
+        if (args[1] === 'record') {
+          existedWhenRecordRan = existsSync(tracePath);
+          return ok();
+        }
+        if (args[1] === 'export' && args.includes('--toc')) {
+          return ok('<trace-toc><run number="1"><data><table schema="app-launch"/></data></run></trace-toc>');
+        }
+        if (args.some((a) => a.includes('app-launch'))) {
+          return ok(APP_LAUNCH_XML);
+        }
+        return ok('');
+      });
+
+      const profiler = new XctraceProfiler({ runner, platform: 'darwin' });
+      const metrics = await profiler.profileSession({
+        udid: 'SIM-UDID-CLEANUP',
+        pid: null,
+        bundleId: 'com.example.App',
+        template: 'app launch',
+        durationSec: 5,
+        outTracePath: tracePath,
+      });
+
+      expect(existedWhenRecordRan).toBe(false);
+      expect(calls[0]?.args).toContain('--launch');
+      expect(calls[0]?.args).toContain('App Launch');
+      expect(metrics.coldLaunchMs).toBe(1350);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

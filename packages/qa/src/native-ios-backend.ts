@@ -23,6 +23,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -60,6 +61,7 @@ import {
 export const DEFAULT_LOG_MAX_LINES = 200;
 export const DEFAULT_LOG_MAX_BYTES = 64 * 1024; // 64 KB
 export const DEFAULT_LOG_TIMEOUT_MS = 10_000;
+export const DEFAULT_XCODEBUILD_MAX_OUTPUT_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const BUILD_STAMP_FILENAME = '.openpeach-build-stamp.json';
 const SIGKILL_FALLBACK_DELAY_MS = 5_000;
 
@@ -73,6 +75,8 @@ export interface ProcessRunOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   maxOutputBytes?: number;
+  /** Whether `maxOutputBytes` preserves the head (default) or tail of stdout/stderr. */
+  outputCapMode?: 'head' | 'tail';
 }
 
 export interface ProcessRunResult {
@@ -142,6 +146,7 @@ export class DefaultProcessRunner implements ProcessRunner {
       opts.maxOutputBytes !== undefined && opts.maxOutputBytes > 0
         ? opts.maxOutputBytes
         : Number.POSITIVE_INFINITY;
+    const capMode: 'head' | 'tail' = opts.outputCapMode ?? 'head';
 
     const mergedEnv: NodeJS.ProcessEnv | undefined = opts.env
       ? { ...process.env, ...opts.env }
@@ -232,36 +237,62 @@ export class DefaultProcessRunner implements ProcessRunner {
         timeoutTimer.unref?.();
       }
 
-      child.stdout?.on('data', (chunk: Buffer) => {
-        if (stdoutBytes < maxBytes) {
-          const remaining = maxBytes - stdoutBytes;
-          if (chunk.byteLength <= remaining) {
-            stdoutChunks.push(chunk);
-            stdoutBytes += chunk.byteLength;
-          } else {
-            stdoutChunks.push(chunk.subarray(0, remaining));
-            stdoutBytes += remaining;
-            truncated = true;
-          }
-        } else {
-          truncated = true;
+      const appendOutputChunk = (
+        chunks: Buffer[],
+        currentBytes: number,
+        chunk: Buffer,
+      ): number => {
+        if (maxBytes === Number.POSITIVE_INFINITY) {
+          chunks.push(chunk);
+          return currentBytes + chunk.byteLength;
         }
+        if (capMode === 'tail') {
+          if (chunk.byteLength >= maxBytes) {
+            chunks.length = 0;
+            chunks.push(chunk.subarray(chunk.byteLength - maxBytes));
+            truncated = true;
+            return maxBytes;
+          }
+          chunks.push(chunk);
+          let total = currentBytes + chunk.byteLength;
+          if (total > maxBytes) {
+            truncated = true;
+            let excess = total - maxBytes;
+            while (excess > 0 && chunks.length > 0) {
+              const first = chunks[0]!;
+              if (first.byteLength <= excess) {
+                chunks.shift();
+                excess -= first.byteLength;
+                total -= first.byteLength;
+              } else {
+                chunks[0] = first.subarray(excess);
+                total -= excess;
+                excess = 0;
+              }
+            }
+          }
+          return total;
+        }
+        if (currentBytes < maxBytes) {
+          const remaining = maxBytes - currentBytes;
+          if (chunk.byteLength <= remaining) {
+            chunks.push(chunk);
+            return currentBytes + chunk.byteLength;
+          }
+          chunks.push(chunk.subarray(0, remaining));
+          truncated = true;
+          return currentBytes + remaining;
+        }
+        truncated = true;
+        return currentBytes;
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdoutBytes = appendOutputChunk(stdoutChunks, stdoutBytes, chunk);
       });
 
       child.stderr?.on('data', (chunk: Buffer) => {
-        if (stderrBytes < maxBytes) {
-          const remaining = maxBytes - stderrBytes;
-          if (chunk.byteLength <= remaining) {
-            stderrChunks.push(chunk);
-            stderrBytes += chunk.byteLength;
-          } else {
-            stderrChunks.push(chunk.subarray(0, remaining));
-            stderrBytes += remaining;
-            truncated = true;
-          }
-        } else {
-          truncated = true;
-        }
+        stderrBytes = appendOutputChunk(stderrChunks, stderrBytes, chunk);
       });
 
       child.on('error', (err) => {
@@ -631,10 +662,78 @@ function readBuildStamp(derivedDataPath: string): OpenPeachBuildStamp | null {
   return null;
 }
 
-function writeBuildStamp(derivedDataPath: string, stamp: OpenPeachBuildStamp): void {
+export function writeBuildStamp(derivedDataPath: string, stamp: OpenPeachBuildStamp): void {
   mkdirSync(derivedDataPath, { recursive: true });
   const stampPath = path.join(derivedDataPath, BUILD_STAMP_FILENAME);
-  writeFileSync(stampPath, `${JSON.stringify(stamp, null, 2)}\n`, 'utf8');
+  const tmpPath = `${stampPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(stamp, null, 2)}\n`, 'utf8');
+    renameSync(tmpPath, stampPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+interface AsyncLockState {
+  locked: boolean;
+  waiters: Array<() => void>;
+}
+
+const derivedKeyBuildLocks = new Map<string, AsyncLockState>();
+
+function acquireDerivedKeyLock(lockKey: string, signal?: AbortSignal): Promise<void> {
+  let state = derivedKeyBuildLocks.get(lockKey);
+  if (!state) {
+    state = { locked: false, waiters: [] };
+    derivedKeyBuildLocks.set(lockKey, state);
+  }
+
+  if (!state.locked) {
+    if (signal?.aborted) {
+      return Promise.reject(new Error(`Aborted while acquiring build lock (${lockKey})`));
+    }
+    state.locked = true;
+    return Promise.resolve();
+  }
+
+  if (signal?.aborted) {
+    return Promise.reject(new Error(`Aborted while waiting for build lock (${lockKey})`));
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    const onGrant = (): void => {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve();
+    };
+
+    const onAbort = (): void => {
+      const idx = state!.waiters.indexOf(onGrant);
+      if (idx !== -1) {
+        state!.waiters.splice(idx, 1);
+      }
+      reject(new Error(`Aborted while waiting for build lock (${lockKey})`));
+    };
+
+    state!.waiters.push(onGrant);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+function releaseDerivedKeyLock(lockKey: string): void {
+  const state = derivedKeyBuildLocks.get(lockKey);
+  if (!state) return;
+  const next = state.waiters.shift();
+  if (next) {
+    next();
+  } else {
+    state.locked = false;
+    derivedKeyBuildLocks.delete(lockKey);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -807,10 +906,15 @@ export class WarmSimulatorPool {
     if (!selected) {
       throw new Error('WarmSimulatorPool: failed to select an iOS simulator');
     }
+    for (const candidate of availableDevices) {
+      if (candidate.state !== 'Booted') {
+        this.warmBootedUdids.delete(candidate.udid);
+      }
+    }
     return selected;
   }
 
-  private acquireUdidLock(udid: string, signal?: AbortSignal): Promise<void> {
+  private acquireUdidLock(udid: string, signal?: AbortSignal): Promise<boolean> {
     let state = this.locks.get(udid);
     if (!state) {
       state = { locked: false, waiters: [] };
@@ -819,19 +923,19 @@ export class WarmSimulatorPool {
 
     if (!state.locked) {
       state.locked = true;
-      return Promise.resolve();
+      return Promise.resolve(false);
     }
 
     if (signal?.aborted) {
       return Promise.reject(new Error(`Aborted while waiting for simulator lease (${udid})`));
     }
 
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<boolean>((resolve, reject) => {
       const onGrant = (): void => {
         if (signal) {
           signal.removeEventListener('abort', onAbort);
         }
-        resolve();
+        resolve(true);
       };
 
       const onAbort = (): void => {
@@ -870,10 +974,14 @@ export class WarmSimulatorPool {
     opts: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<SimulatorLease> {
     const selected = await this.selectDevice(preferredNameOrUdid, opts);
-    await this.acquireUdidLock(selected.udid, opts.signal);
+    const waitedOnLock = await this.acquireUdidLock(selected.udid, opts.signal);
 
     let device = selected;
-    let reusedWarm = device.state === 'Booted' || this.warmBootedUdids.has(device.udid);
+    const reusedWarm =
+      device.state === 'Booted' || (waitedOnLock && this.warmBootedUdids.has(device.udid));
+    if (reusedWarm && device.state !== 'Booted') {
+      device = { ...device, state: 'Booted' };
+    }
 
     try {
       if (!reusedWarm) {
@@ -1461,75 +1569,66 @@ export class IosNativeVerifyBackend implements NativeVerifyBackend {
         let buildResult: NativeBuildResult;
         let executableName: string | null = null;
 
-        const buildStartMs = Date.now();
-        const existingStamp = readBuildStamp(derivedDataPath);
-        if (
-          existingStamp &&
-          existingStamp.sourceHash === sourceHash &&
-          existingStamp.scheme === scheme &&
-          existsSync(existingStamp.appBundlePath)
-        ) {
-          executableName = existingStamp.executableName;
-          buildResult = {
-            success: true,
-            durationMs: Math.max(0, Date.now() - buildStartMs),
-            cacheHit: true,
-            appBundlePath: existingStamp.appBundlePath,
-            bundleId: existingStamp.bundleId,
-            derivedDataPath,
-            scheme,
-            command: `xcodebuild (cache hit: ${derivedKey.slice(0, 12)})`,
-          };
-          emit({
-            type: 'log',
-            phase: 'build',
-            message: `Build stamp cache hit for scheme "${scheme}" — skipping xcodebuild`,
-          });
-        } else {
-          const xcodebuildArgs = [
-            target.xcodebuildFlag,
-            target.path,
-            '-scheme',
-            scheme,
-            '-sdk',
-            'iphonesimulator',
-            '-destination',
-            `id=${device.udid}`,
-            '-configuration',
-            'Debug',
-            '-derivedDataPath',
-            derivedDataPath,
-            'CODE_SIGNING_ALLOWED=NO',
-            'ONLY_ACTIVE_ARCH=YES',
-          ];
-          const commandStr = `xcodebuild ${xcodebuildArgs.join(' ')}`;
-          emit({
-            type: 'log',
-            phase: 'build',
-            message: `Building scheme "${scheme}" for simulator ${device.name} (${device.udid})...`,
-          });
-
-          const buildProc = await this.runner.run('xcodebuild', xcodebuildArgs, {
-            cwd: target.buildRootDir,
-            timeoutMs: req.timeoutMs,
-            signal,
-          });
-
-          if (buildProc.exitCode !== 0) {
+        const buildLockKey = path.resolve(derivedDataPath);
+        await acquireDerivedKeyLock(buildLockKey, signal);
+        try {
+          const buildStartMs = Date.now();
+          const existingStamp = readBuildStamp(derivedDataPath);
+          if (
+            existingStamp &&
+            existingStamp.sourceHash === sourceHash &&
+            existingStamp.scheme === scheme &&
+            existsSync(existingStamp.appBundlePath)
+          ) {
+            executableName = existingStamp.executableName;
             buildResult = {
-              success: false,
-              durationMs: buildProc.durationMs,
-              cacheHit: false,
-              appBundlePath: null,
-              bundleId: null,
+              success: true,
+              durationMs: Math.max(0, Date.now() - buildStartMs),
+              cacheHit: true,
+              appBundlePath: existingStamp.appBundlePath,
+              bundleId: existingStamp.bundleId,
               derivedDataPath,
               scheme,
-              command: commandStr,
-              stderrSnippet: makeStderrSnippet(buildProc.stderr, buildProc.stdout),
+              command: `xcodebuild (cache hit: ${derivedKey.slice(0, 12)})`,
             };
+            emit({
+              type: 'log',
+              phase: 'build',
+              message: `Build stamp cache hit for scheme "${scheme}" — skipping xcodebuild`,
+            });
           } else {
-            const appBundlePath = locateBuiltAppBundle(derivedDataPath, scheme);
-            if (!appBundlePath) {
+            const xcodebuildArgs = [
+              target.xcodebuildFlag,
+              target.path,
+              '-scheme',
+              scheme,
+              '-sdk',
+              'iphonesimulator',
+              '-destination',
+              `id=${device.udid}`,
+              '-configuration',
+              'Debug',
+              '-derivedDataPath',
+              derivedDataPath,
+              'CODE_SIGNING_ALLOWED=NO',
+              'ONLY_ACTIVE_ARCH=YES',
+            ];
+            const commandStr = `xcodebuild ${xcodebuildArgs.join(' ')}`;
+            emit({
+              type: 'log',
+              phase: 'build',
+              message: `Building scheme "${scheme}" for simulator ${device.name} (${device.udid})...`,
+            });
+
+            const buildProc = await this.runner.run('xcodebuild', xcodebuildArgs, {
+              cwd: target.buildRootDir,
+              timeoutMs: req.timeoutMs,
+              signal,
+              maxOutputBytes: DEFAULT_XCODEBUILD_MAX_OUTPUT_BYTES,
+              outputCapMode: 'tail',
+            });
+
+            if (buildProc.exitCode !== 0) {
               buildResult = {
                 success: false,
                 durationMs: buildProc.durationMs,
@@ -1539,58 +1638,75 @@ export class IosNativeVerifyBackend implements NativeVerifyBackend {
                 derivedDataPath,
                 scheme,
                 command: commandStr,
-                stderrSnippet: `xcodebuild succeeded but no .app bundle was found under ${path.join(derivedDataPath, 'Build', 'Products')}`,
+                stderrSnippet: makeStderrSnippet(buildProc.stderr, buildProc.stdout),
               };
             } else {
-              const infoPlistPath = path.join(appBundlePath, 'Info.plist');
-              const bundleId = await extractPlistString(
-                infoPlistPath,
-                'CFBundleIdentifier',
-                this.runner,
-                signal,
-              );
-              const plistExec = await extractPlistString(
-                infoPlistPath,
-                'CFBundleExecutable',
-                this.runner,
-                signal,
-              );
-              executableName = plistExec ?? path.basename(appBundlePath, '.app');
-
-              if (!bundleId) {
+              const appBundlePath = locateBuiltAppBundle(derivedDataPath, scheme);
+              if (!appBundlePath) {
                 buildResult = {
                   success: false,
                   durationMs: buildProc.durationMs,
                   cacheHit: false,
-                  appBundlePath,
+                  appBundlePath: null,
                   bundleId: null,
                   derivedDataPath,
                   scheme,
                   command: commandStr,
-                  stderrSnippet: `Failed to extract CFBundleIdentifier from ${infoPlistPath}`,
+                  stderrSnippet: `xcodebuild succeeded but no .app bundle was found under ${path.join(derivedDataPath, 'Build', 'Products')}`,
                 };
               } else {
-                writeBuildStamp(derivedDataPath, {
-                  sourceHash,
-                  scheme,
-                  appBundlePath,
-                  bundleId,
-                  executableName,
-                  builtAt: new Date().toISOString(),
-                });
-                buildResult = {
-                  success: true,
-                  durationMs: buildProc.durationMs,
-                  cacheHit: false,
-                  appBundlePath,
-                  bundleId,
-                  derivedDataPath,
-                  scheme,
-                  command: commandStr,
-                };
+                const infoPlistPath = path.join(appBundlePath, 'Info.plist');
+                const bundleId = await extractPlistString(
+                  infoPlistPath,
+                  'CFBundleIdentifier',
+                  this.runner,
+                  signal,
+                );
+                const plistExec = await extractPlistString(
+                  infoPlistPath,
+                  'CFBundleExecutable',
+                  this.runner,
+                  signal,
+                );
+                executableName = plistExec ?? path.basename(appBundlePath, '.app');
+
+                if (!bundleId) {
+                  buildResult = {
+                    success: false,
+                    durationMs: buildProc.durationMs,
+                    cacheHit: false,
+                    appBundlePath,
+                    bundleId: null,
+                    derivedDataPath,
+                    scheme,
+                    command: commandStr,
+                    stderrSnippet: `Failed to extract CFBundleIdentifier from ${infoPlistPath}`,
+                  };
+                } else {
+                  writeBuildStamp(derivedDataPath, {
+                    sourceHash,
+                    scheme,
+                    appBundlePath,
+                    bundleId,
+                    executableName,
+                    builtAt: new Date().toISOString(),
+                  });
+                  buildResult = {
+                    success: true,
+                    durationMs: buildProc.durationMs,
+                    cacheHit: false,
+                    appBundlePath,
+                    bundleId,
+                    derivedDataPath,
+                    scheme,
+                    command: commandStr,
+                  };
+                }
               }
             }
           }
+        } finally {
+          releaseDerivedKeyLock(buildLockKey);
         }
 
         if (!buildResult.success || !buildResult.appBundlePath || !buildResult.bundleId) {
@@ -1731,7 +1847,7 @@ export class IosNativeVerifyBackend implements NativeVerifyBackend {
             captureCheckpoint: async (label, outPath) => {
               const ok = await this.captureScreenshot(device.udid, outPath, signal);
               if (ok) {
-                const artifactKey = `checkpoint-${label}.png`;
+                const artifactKey = path.basename(outPath);
                 artifacts[artifactKey] = outPath;
                 capturedForGrading.push({ screenName: label, actualPngPath: outPath });
                 emit({
@@ -1741,6 +1857,7 @@ export class IosNativeVerifyBackend implements NativeVerifyBackend {
                   artifactName: artifactKey,
                 });
               }
+              return ok as unknown as void;
             },
           });
         }
@@ -1750,17 +1867,26 @@ export class IosNativeVerifyBackend implements NativeVerifyBackend {
         if (launched && req.profile && this.profiler) {
           const profilerAvailable = await this.profiler.isAvailable();
           if (profilerAvailable) {
+            const template = req.xctraceTemplate ?? 'Time Profiler';
             emit({
               type: 'phase',
               phase: 'profile',
-              message: `Profiling with Instruments (${req.xctraceTemplate ?? 'Time Profiler'})...`,
+              message: `Profiling with Instruments (${template})...`,
             });
+            if (template.toLowerCase() === 'app launch') {
+              await this.runner
+                .run('xcrun', ['simctl', 'terminate', device.udid, bundleId], {
+                  timeoutMs: 10_000,
+                  signal,
+                })
+                .catch(() => {});
+            }
             const outTracePath = path.join(req.outDir, 'profile.trace');
             const metrics = await this.profiler.profileSession({
               udid: device.udid,
               pid,
               bundleId,
-              template: req.xctraceTemplate ?? 'Time Profiler',
+              template,
               durationSec: req.profileDurationSec ?? 10,
               outTracePath,
               coldLaunchMs,
@@ -1779,7 +1905,8 @@ export class IosNativeVerifyBackend implements NativeVerifyBackend {
             const budget = evaluatePerformanceBudgets(metrics, budgets, buildResult.durationMs);
             performance = { metrics, budget };
           }
-        } else if (launched && req.budgets) {
+        }
+        if (launched && !performance && req.budgets) {
           const metrics: PerformanceMetrics = {
             coldLaunchMs,
             peakMemoryMb: null,
