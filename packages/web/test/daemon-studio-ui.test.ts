@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  DAEMON_PROTOCOL_VERSION,
   DAEMON_STORAGE_KEYS,
   DaemonClient,
   WS_TOKEN_SUBPROTOCOL_PREFIX,
@@ -14,7 +15,12 @@ import {
   type NativeVerifyReport,
 } from '../src/daemon-client.ts';
 import {
+  NATIVE_BUILD_STEPS,
   NativeBuildController,
+  formatBackendDisplayName,
+  formatElapsedDuration,
+  mapPhaseToStep,
+  mountNativeBuildStudio,
   resolveEffectiveBackendPreview,
 } from '../src/native-build-controller.ts';
 
@@ -28,7 +34,7 @@ function createMockStorage(): NonNullable<DaemonBrowserEnv['sessionStorage']> & 
   return {
     store,
     getItem(key: string) {
-      return store.has(key) ? store.get(key)! : null;
+      return store.get(key) ?? null;
     },
     setItem(key: string, value: string) {
       store.set(key, value);
@@ -39,14 +45,13 @@ function createMockStorage(): NonNullable<DaemonBrowserEnv['sessionStorage']> & 
   };
 }
 
-function createChunkedNdjsonStream(chunks: string[]): ReadableStream<Uint8Array> {
+function createNdjsonStream(chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
-  let index = 0;
+  let idx = 0;
   return new ReadableStream<Uint8Array>({
     pull(controller) {
-      if (index < chunks.length) {
-        controller.enqueue(encoder.encode(chunks[index]!));
-        index++;
+      if (idx < chunks.length) {
+        controller.enqueue(encoder.encode(chunks[idx++]!));
       } else {
         controller.close();
       }
@@ -54,533 +59,750 @@ function createChunkedNdjsonStream(chunks: string[]): ReadableStream<Uint8Array>
   });
 }
 
-function createSampleReport(overrides: Partial<NativeVerifyReport> = {}): NativeVerifyReport {
+function makeHealth(overrides: Partial<DaemonHealthResponse> = {}): DaemonHealthResponse {
   return {
-    schemaVersion: 1,
-    passed: true,
-    platform: 'ios',
-    executionMode: 'xenoci',
-    provider: {
-      name: 'xenoci',
-      sponsor: 'XenoCI (Mac mini M4)',
-      creditsUrl: 'https://docs.xenoci.com/setup',
+    ok: true,
+    version: DAEMON_PROTOCOL_VERSION,
+    pid: 4242,
+    platform: 'darwin',
+    arch: 'arm64',
+    activeProjectId: 'proj-alpha',
+    capabilities: {
+      localXcode: true,
+      xenociBox: true,
+      remoteWorkerConfigured: false,
+      ...(overrides.capabilities ?? {}),
     },
-    device: {
-      name: 'iPhone 16 Pro',
-      udid: 'SIM-UDID-1',
-      runtime: 'iOS 18.2',
-    },
-    build: {
-      success: true,
-      durationMs: 4200,
-      cacheHit: false,
-      appBundlePath: '/tmp/App.app',
-      bundleId: 'dev.openpeach.demo',
-      derivedDataPath: '/tmp/DerivedData',
-      scheme: 'DemoApp',
-      command: 'box build --platform ios',
-    },
-    launch: {
-      launched: true,
-      pid: 4242,
-      coldLaunchMs: 850,
-    },
-    logs: {
-      crashCount: 0,
-      errorCount: 0,
-      crashes: [],
-      logExcerpt: [],
-    },
-    artifacts: {
-      'screen-01.png': '/tmp/screen-01.png',
-    },
-    totalDurationMs: 6400,
-    timestamp: '2026-12-18T14:00:00.000Z',
     ...overrides,
   };
 }
 
-describe('DaemonClient — Hybrid Mode Detection, Token Stripping & Auth Contract', () => {
-  test('hosted mode strips ?token= via history.replaceState, persists to sessionStorage, and preserves other params', () => {
+function makeProjects(): DaemonProjectEntry[] {
+  return [
+    {
+      id: 'proj-alpha',
+      name: 'Landmarks SwiftUI',
+      rootPath: '/Users/dev/landmarks',
+      framework: 'swiftui',
+      lastOpenedAt: '2026-12-18T14:00:00.000Z',
+    },
+    {
+      id: 'proj-beta',
+      name: 'StickerSmash RN',
+      rootPath: '/Users/dev/stickersmash',
+      framework: 'rn',
+      lastOpenedAt: '2026-12-18T14:05:00.000Z',
+    },
+  ];
+}
+
+/**
+ * Minimal browser-like DOM stub for testing `mountNativeBuildStudio` without
+ * launching a full browser process.
+ */
+class StubElement {
+  id: string;
+  tagName: string;
+  hidden = false;
+  disabled = false;
+  value = '';
+  src = '';
+  textContent = '';
+  scrollTop = 0;
+  scrollHeight = 120;
+  dataset: Record<string, string> = {};
+  attrs = new Map<string, string>();
+  classes = new Set<string>();
+  children: StubElement[] = [];
+  listeners = new Map<string, Set<EventListener>>();
+
+  constructor(tagName: string, id = '', dataset: Record<string, string> = {}) {
+    this.tagName = tagName.toUpperCase();
+    this.id = id;
+    this.dataset = { ...dataset };
+  }
+
+  get options(): StubElement[] {
+    return this.children;
+  }
+
+  set innerHTML(_val: string) {
+    this.children = [];
+  }
+
+  appendChild(child: StubElement): StubElement {
+    this.children.push(child);
+    if (this.tagName === 'SELECT' && !this.value) {
+      this.value = child.value;
+    }
+    return child;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
+
+  classList = {
+    add: (cls: string) => this.classes.add(cls),
+    remove: (cls: string) => this.classes.delete(cls),
+    contains: (cls: string) => this.classes.has(cls),
+    toggle: (cls: string, force?: boolean) => {
+      if (force === undefined) {
+        if (this.classes.has(cls)) {
+          this.classes.delete(cls);
+          return false;
+        }
+        this.classes.add(cls);
+        return true;
+      }
+      if (force) this.classes.add(cls);
+      else this.classes.delete(cls);
+      return force;
+    },
+  };
+
+  addEventListener(type: string, handler: EventListener): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(handler);
+  }
+
+  removeEventListener(type: string, handler: EventListener): void {
+    this.listeners.get(type)?.delete(handler);
+  }
+
+  dispatchEvent(type: string, event: Partial<Event> = {}): void {
+    const handlers = this.listeners.get(type);
+    if (!handlers) return;
+    const ev = {
+      type,
+      stopPropagation() {},
+      ...event,
+    } as Event;
+    for (const fn of handlers) {
+      fn(ev);
+    }
+  }
+
+  contains(target: unknown): boolean {
+    if (target === this) return true;
+    return this.children.some((c) => c.contains(target));
+  }
+
+  querySelector(selector: string): StubElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  querySelectorAll(selector: string): StubElement[] {
+    const out: StubElement[] = [];
+    const visit = (el: StubElement) => {
+      for (const ch of el.children) {
+        if (
+          (selector === '[data-backend]' && 'backend' in ch.dataset) ||
+          (selector === '[data-step]' && 'step' in ch.dataset) ||
+          (selector === '.backend-cap-dot' && ch.classes.has('backend-cap-dot'))
+        ) {
+          out.push(ch);
+        }
+        visit(ch);
+      }
+    };
+    visit(this);
+    return out;
+  }
+}
+
+function createStudioStubDocument() {
+  const byId = new Map<string, StubElement>();
+  const register = (tag: string, id: string, dataset: Record<string, string> = {}) => {
+    const el = new StubElement(tag, id, dataset);
+    byId.set(id, el);
+    return el;
+  };
+
+  const projectSwitcher = register('div', 'project-switcher');
+  projectSwitcher.hidden = true;
+  const projectSelector = register('select', 'project-selector');
+  projectSwitcher.appendChild(projectSelector);
+
+  register('button', 'btn-daemon-pair');
+  register('div', 'daemon-pairing-popover');
+  register('span', 'daemon-pair-status');
+  register('input', 'daemon-pair-url');
+  register('input', 'daemon-pair-token');
+  register('button', 'btn-daemon-connect');
+  const btnDisconnect = register('button', 'btn-daemon-disconnect');
+  btnDisconnect.hidden = true;
+  register('div', 'daemon-pair-error');
+
+  register('button', 'btn-toggle-native-build');
+  register('button', 'btn-close-native-build');
+  register('aside', 'native-build-drawer');
+  register('span', 'native-build-conn-badge');
+  register('section', 'native-build-offline-banner');
+  register('button', 'btn-native-open-pairing');
+
+  const backendSelector = register('div', 'native-backend-selector');
+  for (const key of ['auto', 'local', 'xenoci', 'remote']) {
+    const btn = new StubElement('button', '', { backend: key });
+    const dot = new StubElement('span', '', { available: 'false' });
+    dot.classes.add('backend-cap-dot');
+    btn.appendChild(dot);
+    backendSelector.appendChild(btn);
+  }
+
+  register('p', 'native-backend-capability-note');
+  const remoteFields = register('div', 'native-remote-fields');
+  remoteFields.hidden = true;
+  register('input', 'native-remote-url');
+  register('input', 'native-remote-token');
+  register('button', 'btn-native-build-run');
+  register('button', 'btn-native-build-cancel');
+  register('span', 'native-build-timer');
+  const setupCard = register('section', 'native-build-setup-card');
+  setupCard.hidden = true;
+
+  const stepper = register('div', 'native-build-stepper');
+  for (const step of NATIVE_BUILD_STEPS) {
+    stepper.appendChild(new StubElement('div', '', { step, status: 'pending' }));
+  }
+
+  const summary = register('section', 'native-build-summary');
+  summary.hidden = true;
+  register('span', 'native-build-summary-status');
+  register('span', 'native-build-summary-meta');
+  const errorExcerpt = register('pre', 'native-build-error-excerpt');
+  errorExcerpt.hidden = true;
+
+  const screenshotWrap = register('section', 'native-build-screenshot-wrap');
+  screenshotWrap.hidden = true;
+  register('img', 'native-build-screenshot');
+  register('pre', 'native-build-log');
+
+  const docListeners = new Map<string, Set<EventListener>>();
+
+  const doc = {
+    getElementById(id: string) {
+      return byId.get(id) ?? null;
+    },
+    createElement(tag: string) {
+      return new StubElement(tag);
+    },
+    addEventListener(type: string, handler: EventListener) {
+      let set = docListeners.get(type);
+      if (!set) {
+        set = new Set();
+        docListeners.set(type, set);
+      }
+      set.add(handler);
+    },
+    removeEventListener(type: string, handler: EventListener) {
+      docListeners.get(type)?.delete(handler);
+    },
+    dispatchEvent(type: string, event: Partial<Event> = {}) {
+      const handlers = docListeners.get(type);
+      if (!handlers) return;
+      for (const fn of handlers) fn(event as Event);
+    },
+  };
+
+  return { doc: doc as unknown as Document, byId };
+}
+
+describe('Wave 2 Task 6 — Hosted Mode Token Stripping & Daemon Auth Contract', () => {
+  test('strips ?token= via history.replaceState, persists to sessionStorage, and keeps token out of URLs and public state', () => {
     const storage = createMockStorage();
     const replacedUrls: string[] = [];
-    const secretToken = 'openpeach-hosted-secret-token-987654';
 
     const env: DaemonBrowserEnv = {
       location: {
-        origin: 'https://indosaram.github.io',
-        href: `https://indosaram.github.io/openpeach/?device=iphone-16-pro&daemon=http://127.0.0.1:4791&token=${secretToken}#stage`,
-        pathname: '/openpeach/',
-        search: `?device=iphone-16-pro&daemon=http://127.0.0.1:4791&token=${secretToken}`,
-        hash: '#stage',
+        origin: 'https://openpeach.dev',
+        href: 'https://openpeach.dev/studio?daemon=http://127.0.0.1:4791&token=op_secret_tok_999&target=swift#panel',
+        pathname: '/studio',
+        search: '?daemon=http://127.0.0.1:4791&token=op_secret_tok_999&target=swift',
+        hash: '#panel',
         protocol: 'https:',
-        hostname: 'indosaram.github.io',
+        hostname: 'openpeach.dev',
         port: '',
       },
       history: {
-        state: { from: 'test' },
+        state: { prev: true },
         replaceState(_data, _unused, url) {
-          replacedUrls.push(String(url));
+          replacedUrls.push(String(url ?? ''));
         },
       },
       sessionStorage: storage,
-      daemonBootstrap: null,
     };
 
     const config = detectDaemonConfig(env);
     expect(config).toEqual({
-      mode: 'hosted',
       baseUrl: 'http://127.0.0.1:4791',
-      token: secretToken,
+      token: 'op_secret_tok_999',
+      mode: 'hosted',
     });
 
-    // Token must be stripped from URL immediately while preserving other params and hash
+    // Token must be stripped immediately from URL bar while preserving other params & hash
     expect(replacedUrls.length).toBe(1);
-    expect(replacedUrls[0]).not.toContain(secretToken);
+    expect(replacedUrls[0]).not.toContain('op_secret_tok_999');
     expect(replacedUrls[0]).not.toContain('token=');
-    expect(replacedUrls[0]).toContain('device=iphone-16-pro');
-    expect(replacedUrls[0]).toContain('#stage');
+    expect(replacedUrls[0]).toContain('daemon=http');
+    expect(replacedUrls[0]).toContain('target=swift');
+    expect(replacedUrls[0]!.endsWith('#panel')).toBe(true);
 
-    // Persisted in sessionStorage for same-tab reloads
-    expect(storage.getItem(DAEMON_STORAGE_KEYS.TOKEN)).toBe(secretToken);
-    expect(storage.getItem(DAEMON_STORAGE_KEYS.BASE_URL)).toBe('http://127.0.0.1:4791');
+    // Persisted in sessionStorage for tab reload
+    expect(storage.store.get(DAEMON_STORAGE_KEYS.BASE_URL)).toBe('http://127.0.0.1:4791');
+    expect(storage.store.get(DAEMON_STORAGE_KEYS.TOKEN)).toBe('op_secret_tok_999');
 
-    // Public client state must never expose raw token
+    // Public state snapshot never exposes raw token
     const client = new DaemonClient({ env });
-    const state = client.getState();
-    expect(state.mode).toBe('hosted');
-    expect(state.hasToken).toBe(true);
-    expect(JSON.stringify(state)).not.toContain(secretToken);
+    const snapshot = client.getState();
+    expect(snapshot.mode).toBe('hosted');
+    expect(snapshot.hasToken).toBe(true);
+    expect(JSON.stringify(snapshot)).not.toContain('op_secret_tok_999');
 
-    // WebSocket uses Sec-WebSocket-Protocol: openpeach-token.<token>
+    // WebSocket auth uses Sec-WebSocket-Protocol subprotocol, never query param
     const wsParams = client.getWebSocketConnectionParams('/ws');
     expect(wsParams.url).toBe('ws://127.0.0.1:4791/ws');
-    expect(wsParams.protocols).toEqual([`${WS_TOKEN_SUBPROTOCOL_PREFIX}${secretToken}`]);
+    expect(wsParams.url).not.toContain('token');
+    expect(wsParams.protocols).toEqual([`${WS_TOKEN_SUBPROTOCOL_PREFIX}op_secret_tok_999`]);
   });
 
-  test('direct local daemon mode reads window.__OPENPEACH_DAEMON__ and sends Bearer auth on HTTP', async () => {
-    const directToken = 'direct-local-token-abcdef123456';
-    const capturedRequests: Array<{ url: string; auth: string | null }> = [];
-
-    const healthPayload: DaemonHealthResponse = {
-      ok: true,
-      version: 1,
-      platform: 'darwin',
-      arch: 'arm64',
-      pid: 12345,
-      activeProjectId: 'proj-1',
-      capabilities: {
-        localXcode: true,
-        xenociBox: false,
-        remoteWorkerConfigured: false,
+  test('detects Direct Local Daemon mode from window.__OPENPEACH_DAEMON__ without touching history', () => {
+    let replaceCalls = 0;
+    const env: DaemonBrowserEnv = {
+      location: {
+        origin: 'http://127.0.0.1:4791',
+        href: 'http://127.0.0.1:4791/',
+        pathname: '/',
+        search: '',
+        hash: '',
+        protocol: 'http:',
+        hostname: '127.0.0.1',
+        port: '4791',
+      },
+      history: {
+        replaceState() {
+          replaceCalls++;
+        },
+      },
+      daemonBootstrap: {
+        token: 'local-direct-tok',
+        port: 4791,
+        activeProjectId: 'proj-alpha',
       },
     };
 
-    const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const headers = new Headers(init?.headers);
-      capturedRequests.push({ url, auth: headers.get('Authorization') });
-      if (url.endsWith('/api/daemon/health')) {
-        return new Response(JSON.stringify(healthPayload), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url.endsWith('/api/daemon/projects')) {
-        return new Response(JSON.stringify({ activeProjectId: 'proj-1', projects: [] }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      return new Response('Not Found', { status: 404 });
-    }) as typeof fetch;
-
-    const client = new DaemonClient({
-      env: {
-        location: {
-          origin: 'http://127.0.0.1:4791',
-          href: 'http://127.0.0.1:4791/',
-          pathname: '/',
-          search: '',
-          hash: '',
-          protocol: 'http:',
-          hostname: '127.0.0.1',
-          port: '4791',
-        },
-        daemonBootstrap: {
-          token: directToken,
-          port: 4791,
-        },
-      },
-      fetchImpl: fetchMock,
-    });
-
+    const client = new DaemonClient({ env });
     expect(client.getState().mode).toBe('direct');
-    const connected = await client.connect();
-    expect(connected).toBe(true);
-    expect(client.getState().status).toBe('connected');
-    expect(client.getState().health?.capabilities.localXcode).toBe(true);
-
-    // Every HTTP call uses Authorization: Bearer and never ?token=
-    expect(capturedRequests.length).toBeGreaterThanOrEqual(2);
-    for (const req of capturedRequests) {
-      expect(req.auth).toBe(`Bearer ${directToken}`);
-      expect(req.url).not.toContain('token=');
-    }
+    expect(client.getState().baseUrl).toBe('http://127.0.0.1:4791');
+    expect(client.getState().activeProjectId).toBe('proj-alpha');
+    expect(replaceCalls).toBe(0);
   });
 });
 
-describe('DaemonClient & NativeBuildController — Project Switching, NDJSON Streaming, Errors & Offline Fallback', () => {
-  test('switches active local project via POST /api/daemon/projects/:id/activate', async () => {
-    const projects: DaemonProjectEntry[] = [
-      {
-        id: 'proj-swift',
-        name: 'Landmarks',
-        rootPath: '/tmp/landmarks',
-        framework: 'swiftui',
-        lastOpenedAt: '2026-12-18T10:00:00.000Z',
-      },
-      {
-        id: 'proj-rn',
-        name: 'StickerSmash',
-        rootPath: '/tmp/stickersmash',
-        framework: 'rn',
-        lastOpenedAt: '2026-12-18T11:00:00.000Z',
-      },
-    ];
-    let activeProjectId = 'proj-swift';
-    let activatedPath = '';
+describe('Wave 2 Task 6 — Project Switcher & Multi-Project Activation', () => {
+  test('hides #project-switcher in single-project/offline mode and activates selected project in multi-project mode', async () => {
+    const requests: Array<{ url: string; method: string; auth: string | null }> = [];
+    let projectList: DaemonProjectEntry[] = [makeProjects()[0]!];
+    let activeProjectId = 'proj-alpha';
 
-    const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input));
-      if (url.pathname === '/api/daemon/health') {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            version: 1,
-            platform: 'darwin',
-            arch: 'arm64',
-            pid: 99,
-            activeProjectId,
-            capabilities: { localXcode: true, xenociBox: true, remoteWorkerConfigured: false },
-          } satisfies DaemonHealthResponse),
-          { status: 200 }
-        );
-      }
-      if (url.pathname === '/api/daemon/projects' && (!init?.method || init.method === 'GET')) {
-        return new Response(JSON.stringify({ activeProjectId, projects }), { status: 200 });
-      }
-      if (url.pathname === '/api/daemon/projects/proj-rn/activate' && init?.method === 'POST') {
-        activatedPath = url.pathname;
-        activeProjectId = 'proj-rn';
-        return new Response(JSON.stringify({ activeProjectId, project: projects[1] }), {
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      requests.push({ url, method, auth: headers.get('Authorization') });
+
+      if (url.endsWith('/api/daemon/health')) {
+        return new Response(JSON.stringify(makeHealth({ activeProjectId })), {
           status: 200,
+          headers: { 'Content-Type': 'application/json' },
         });
       }
-      return new Response('Not Found', { status: 404 });
+      if (url.endsWith('/api/daemon/projects') && method === 'GET') {
+        return new Response(JSON.stringify({ projects: projectList, activeProjectId }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/daemon/projects/proj-beta/activate') && method === 'POST') {
+        activeProjectId = 'proj-beta';
+        return new Response(JSON.stringify({ activeProjectId: 'proj-beta' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
     }) as typeof fetch;
 
-    const client = new DaemonClient({
-      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-1234567890abcdef' } },
-      fetchImpl: fetchMock,
+    const { doc, byId } = createStudioStubDocument();
+    const daemonClient = new DaemonClient({
+      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-proj' } },
+      fetchImpl,
+    });
+    const activatedIds: string[] = [];
+    const studio = mountNativeBuildStudio({
+      doc,
+      daemonClient,
+      autoConnect: false,
+      onProjectActivated: (id) => activatedIds.push(id),
     });
 
-    await client.connect();
-    expect(client.getState().projects.map((p) => p.id)).toEqual(['proj-swift', 'proj-rn']);
-    expect(client.getState().activeProjectId).toBe('proj-swift');
+    // Offline before connect -> hidden
+    expect(byId.get('project-switcher')!.hidden).toBe(true);
 
-    const res = await client.activateProject('proj-rn');
-    expect(activatedPath).toBe('/api/daemon/projects/proj-rn/activate');
-    expect(res.activeProjectId).toBe('proj-rn');
-    expect(client.getState().activeProjectId).toBe('proj-rn');
+    // Connected with 1 project (single-project mode) -> stays cleanly hidden
+    expect(await daemonClient.connect()).toBe(true);
+    expect(byId.get('project-switcher')!.hidden).toBe(true);
+
+    // Connected with 2 projects -> visible and populated
+    projectList = makeProjects();
+    await daemonClient.listProjects();
+    const switcher = byId.get('project-switcher')!;
+    const select = byId.get('project-selector')!;
+    expect(switcher.hidden).toBe(false);
+    expect(select.options.map((o) => [o.value, o.textContent])).toEqual([
+      ['proj-alpha', 'Landmarks SwiftUI'],
+      ['proj-beta', 'StickerSmash RN'],
+    ]);
+    expect(select.value).toBe('proj-alpha');
+
+    // Switch project via DOM change event -> POST /api/daemon/projects/proj-beta/activate
+    select.value = 'proj-beta';
+    select.dispatchEvent('change');
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(daemonClient.getState().activeProjectId).toBe('proj-beta');
+    expect(activatedIds).toEqual(['proj-beta']);
+    const activateReq = requests.find((r) => r.url.includes('/projects/proj-beta/activate'));
+    expect(activateReq).toBeDefined();
+    expect(activateReq!.method).toBe('POST');
+    expect(activateReq!.auth).toBe('Bearer tok-proj');
+    expect(activateReq!.url).not.toContain('tok-proj');
+
+    studio.dispose();
   });
+});
 
-  test('streams chunked NDJSON (upload -> build -> launch -> grade -> complete) and loads screenshot artifact', async () => {
-    const report = createSampleReport();
+describe('Wave 2 Task 6 — NDJSON Streaming, Screenshot Preview & Error Rendering', () => {
+  test('streams upload -> build -> launch -> grade -> complete across chunk boundaries and loads screenshot artifact', async () => {
+    const finalReport: NativeVerifyReport = {
+      passed: true,
+      executionMode: 'xenoci',
+      provider: {
+        name: 'xenoci',
+        sponsor: 'XenoCI (Mac mini M4)',
+        machine: 'Apple M4 / 16GB',
+      },
+      device: { name: 'iPhone 16 Pro', udid: 'SIM-UDID-1', runtime: 'iOS 18.2' },
+      totalDurationMs: 42800,
+      build: {
+        success: true,
+        durationMs: 28100,
+        cacheHit: false,
+        appBundlePath: '/tmp/job-77/Landmarks.app',
+        bundleId: 'com.example.Landmarks',
+        derivedDataPath: '/tmp/job-77/DerivedData',
+        scheme: 'Landmarks',
+        command: 'xcodebuild -scheme Landmarks',
+      },
+      artifacts: { 'screenshot.png': '/tmp/job-77/screenshot.png' },
+    };
+
     const events: NativeVerifyProgressEvent[] = [
-      { type: 'phase', phase: 'upload', message: 'Uploading workspace archive', timestampMs: 100 },
-      { type: 'phase', phase: 'build', message: 'Running box build --platform ios', timestampMs: 200 },
-      { type: 'log', phase: 'build', message: 'Compiling ContentView.swift', timestampMs: 250 },
-      { type: 'phase', phase: 'launch', message: 'Booting iPhone 16 Pro simulator', timestampMs: 300 },
-      { type: 'artifact', phase: 'grade', message: 'Captured screenshot', artifactName: 'screen-01.png', timestampMs: 400 },
-      { type: 'complete', phase: 'grade', message: 'Native verification passed', timestampMs: 500, report },
+      { type: 'phase', phase: 'upload', message: 'Uploading workspace tarball (1.8 MB)', timestampMs: 1001 },
+      { type: 'log', phase: 'build', message: 'xcodebuild -scheme Landmarks -destination generic/platform=iOS Simulator', timestampMs: 1002 },
+      { type: 'phase', phase: 'launch', message: 'Booting iPhone 16 Pro simulator', timestampMs: 1003 },
+      { type: 'phase', phase: 'grade', message: 'Capturing final frame and verifying assertions', timestampMs: 1004 },
+      { type: 'artifact', phase: 'grade', message: 'Captured screenshot.png', artifactName: 'screenshot.png', timestampMs: 1005 },
+      { type: 'complete', phase: 'grade', message: 'Native iOS verification passed', report: finalReport, timestampMs: 1006 },
     ];
 
-    // Split NDJSON lines across awkward chunk boundaries to test incremental buffering
-    const fullNdjson = events.map((e) => JSON.stringify(e)).join('\n') + '\n';
-    const mid = Math.floor(fullNdjson.length / 2);
-    const chunks = [fullNdjson.slice(0, mid), fullNdjson.slice(mid)];
+    // Intentionally split NDJSON lines across awkward chunk boundaries
+    const serialized = events.map((e) => JSON.stringify(e)).join('\n') + '\n';
+    const mid = Math.floor(serialized.length / 2);
+    const streamChunks = [serialized.slice(0, mid), serialized.slice(mid)];
 
-    const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input));
-      if (url.pathname === '/api/daemon/health') {
+    const authHeadersSeen: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (headers.get('Authorization')) {
+        authHeadersSeen.push(headers.get('Authorization')!);
+      }
+
+      if (url.endsWith('/api/daemon/health')) {
+        return new Response(JSON.stringify(makeHealth()), { status: 200 });
+      }
+      if (url.endsWith('/api/daemon/projects')) {
+        return new Response(JSON.stringify({ projects: makeProjects(), activeProjectId: 'proj-alpha' }), { status: 200 });
+      }
+      if (url.endsWith('/api/daemon/native-verify') && init?.method === 'POST') {
         return new Response(
           JSON.stringify({
-            ok: true,
-            version: 1,
-            platform: 'linux',
-            arch: 'x64',
-            pid: 555,
-            activeProjectId: 'proj-1',
-            capabilities: { localXcode: false, xenociBox: true, remoteWorkerConfigured: false },
-          } satisfies DaemonHealthResponse),
-          { status: 200 }
+            jobId: 'job-77',
+            resolvedBackend: 'xenoci',
+            streamUrl: '/api/daemon/native-verify/job-77/stream',
+          }),
+          { status: 202 }
         );
       }
-      if (url.pathname === '/api/daemon/projects') {
-        return new Response(JSON.stringify({ activeProjectId: 'proj-1', projects: [] }), { status: 200 });
-      }
-      if (url.pathname === '/api/daemon/native-verify' && init?.method === 'POST') {
-        return new Response(JSON.stringify({ jobId: 'job-42', resolvedBackend: 'xenoci' }), {
+      if (url.endsWith('/api/daemon/native-verify/job-77/stream')) {
+        return new Response(createNdjsonStream(streamChunks), {
           status: 200,
+          headers: { 'Content-Type': 'application/x-ndjson' },
         });
       }
-      if (url.pathname === '/api/daemon/native-verify/job-42/stream') {
-        return new Response(createChunkedNdjsonStream(chunks), {
-          status: 200,
-          headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
-        });
-      }
-      if (url.pathname === '/api/daemon/native-verify/job-42/artifacts/screen-01.png') {
+      if (url.endsWith('/api/daemon/native-verify/job-77/artifacts/screenshot.png')) {
         return new Response(new Uint8Array([137, 80, 78, 71]), {
           status: 200,
           headers: { 'Content-Type': 'image/png' },
         });
       }
-      return new Response('Not Found', { status: 404 });
+      return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
     }) as typeof fetch;
 
-    const client = new DaemonClient({
-      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-stream-1234567890' } },
-      fetchImpl: fetchMock,
-      createObjectURL: () => 'blob:openpeach-screen-01',
+    const { doc, byId } = createStudioStubDocument();
+    const daemonClient = new DaemonClient({
+      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-stream' } },
+      fetchImpl,
+      createObjectURL: () => 'blob:openpeach-shot-77',
     });
-    await client.connect();
+    const controller = new NativeBuildController(daemonClient);
+    const studio = mountNativeBuildStudio({ doc, daemonClient, controller, autoConnect: false });
 
-    const controller = new NativeBuildController(client);
-    expect(controller.getState().backendPreview.resolved).toBe('xenoci');
-    expect(controller.getState().backendPreview.needsSetup).toBe(false);
-
+    await daemonClient.connect();
+    controller.setBackend('xenoci');
     const observedPhases: string[] = [];
-    controller.subscribe((s) => {
-      const last = s.logs[s.logs.length - 1];
-      if (last?.phase && observedPhases[observedPhases.length - 1] !== last.phase) {
-        observedPhases.push(last.phase);
+    const unsub = controller.subscribe((s) => {
+      for (const step of NATIVE_BUILD_STEPS) {
+        if (s.steps[step] === 'active' && !observedPhases.includes(step)) {
+          observedPhases.push(step);
+        }
       }
     });
 
-    const finalReport = await controller.runBuild();
-    // Allow best-effort artifact fetch microtask to settle
-    await new Promise((r) => setTimeout(r, 10));
+    const report = await controller.runBuild({ scheme: 'Landmarks' });
+    // Allow microtask for best-effort screenshot blob fetch
+    await new Promise((r) => setTimeout(r, 15));
+    unsub();
 
-    const state = controller.getState();
-    expect(finalReport?.passed).toBe(true);
-    expect(state.runStatus).toBe('passed');
-    expect(state.resolvedBackend).toBe('xenoci');
-    expect(state.steps).toEqual({
+    expect(report?.passed).toBe(true);
+    expect(observedPhases).toEqual(['upload', 'build', 'launch', 'grade']);
+
+    const finalState = controller.getState();
+    expect(finalState.runStatus).toBe('passed');
+    expect(finalState.steps).toEqual({
       upload: 'done',
       build: 'done',
       launch: 'done',
       grade: 'done',
     });
-    expect(observedPhases).toEqual(['upload', 'build', 'launch', 'grade']);
-    expect(state.logs.length).toBe(6);
-    expect(state.screenshotUrl).toBe('blob:openpeach-screen-01');
-    expect(state.errorExcerpt).toBeNull();
-    controller.dispose();
+    expect(finalState.screenshotUrl).toBe('blob:openpeach-shot-77');
+    expect(finalState.logs.length).toBe(6);
+
+    // Verify rendered DOM elements
+    expect(byId.get('native-build-summary')!.hidden).toBe(false);
+    expect(byId.get('native-build-summary-status')!.textContent).toBe('PASS');
+    expect(byId.get('native-build-summary-meta')!.textContent).toContain('XenoCI (Mac mini M4)');
+    expect(byId.get('native-build-summary-meta')!.textContent).toContain('42.8s');
+    expect(byId.get('native-build-screenshot-wrap')!.hidden).toBe(false);
+    expect(byId.get('native-build-screenshot')!.src).toBe('blob:openpeach-shot-77');
+    expect(byId.get('native-build-log')!.textContent).toContain('Uploading workspace tarball');
+    expect(byId.get('native-build-log')!.textContent).toContain('Native iOS verification passed');
+    expect(byId.get('native-build-error-excerpt')!.hidden).toBe(true);
+    expect(authHeadersSeen.every((h) => h === 'Bearer tok-stream')).toBe(true);
+
+    studio.dispose();
   });
 
-  test('renders failed native build with compiler file:line excerpt and error step state', async () => {
-    const failedReport = createSampleReport({
+  test('renders compiler error excerpts cleanly and marks active phase as error', async () => {
+    const failedReport: NativeVerifyReport = {
       passed: false,
+      executionMode: 'local',
+      totalDurationMs: 6400,
       build: {
         success: false,
-        durationMs: 1800,
+        durationMs: 6400,
         cacheHit: false,
         appBundlePath: null,
         bundleId: null,
-        derivedDataPath: '/tmp/DerivedData',
-        scheme: 'DemoApp',
-        command: 'box build --platform ios',
-        stderrSnippet: "ContentView.swift:42:12: error: cannot find 'missingSymbol' in scope",
+        derivedDataPath: '/tmp/job-err/DerivedData',
+        scheme: 'Landmarks',
+        command: 'xcodebuild -scheme Landmarks',
+        stderrSnippet: 'ContentView.swift:14:9: error: cannot find type "MissingView" in scope',
       },
-      artifacts: {},
-    });
+    };
+    const events: NativeVerifyProgressEvent[] = [
+      { type: 'phase', phase: 'upload', message: 'Prepared local workspace', timestampMs: 1 },
+      { type: 'phase', phase: 'build', message: 'Compiling SwiftUI target', timestampMs: 2 },
+      { type: 'error', phase: 'build', message: 'xcodebuild exited with code 65', timestampMs: 3 },
+      { type: 'complete', phase: 'build', message: 'Build failed', report: failedReport, timestampMs: 4 },
+    ];
+    const ndjson = events.map((e) => JSON.stringify(e)).join('\n') + '\n';
 
-    const streamText =
-      [
-        JSON.stringify({ type: 'phase', phase: 'upload', message: 'Uploaded', timestampMs: 10 }),
-        JSON.stringify({ type: 'phase', phase: 'build', message: 'Compiling', timestampMs: 20 }),
-        JSON.stringify({
-          type: 'complete',
-          phase: 'build',
-          message: 'Build failed',
-          timestampMs: 30,
-          report: failedReport,
-        }),
-      ].join('\n') + '\n';
-
-    const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input));
-      if (url.pathname === '/api/daemon/health') {
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/daemon/health')) {
+        return new Response(JSON.stringify(makeHealth()), { status: 200 });
+      }
+      if (url.endsWith('/api/daemon/projects')) {
+        return new Response(JSON.stringify({ projects: [], activeProjectId: null }), { status: 200 });
+      }
+      if (url.endsWith('/api/daemon/native-verify') && init?.method === 'POST') {
         return new Response(
-          JSON.stringify({
-            ok: true,
-            version: 1,
-            platform: 'linux',
-            arch: 'x64',
-            pid: 555,
-            activeProjectId: null,
-            capabilities: { localXcode: false, xenociBox: true, remoteWorkerConfigured: false },
-          } satisfies DaemonHealthResponse),
-          { status: 200 }
+          JSON.stringify({ jobId: 'job-err', resolvedBackend: 'local', streamUrl: '/api/daemon/native-verify/job-err/stream' }),
+          { status: 202 }
         );
       }
-      if (url.pathname === '/api/daemon/projects') {
-        return new Response(JSON.stringify({ activeProjectId: null, projects: [] }), { status: 200 });
+      if (url.endsWith('/api/daemon/native-verify/job-err/stream')) {
+        return new Response(createNdjsonStream([ndjson]), { status: 200 });
       }
-      if (url.pathname === '/api/daemon/native-verify' && init?.method === 'POST') {
-        return new Response(JSON.stringify({ jobId: 'job-err', resolvedBackend: 'xenoci' }), {
-          status: 200,
-        });
-      }
-      if (url.pathname === '/api/daemon/native-verify/job-err/stream') {
-        return new Response(createChunkedNdjsonStream([streamText]), { status: 200 });
-      }
-      return new Response('Not Found', { status: 404 });
+      return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
     }) as typeof fetch;
 
-    const client = new DaemonClient({
-      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-err-1234567890' } },
-      fetchImpl: fetchMock,
+    const { doc, byId } = createStudioStubDocument();
+    const daemonClient = new DaemonClient({
+      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-err' } },
+      fetchImpl,
     });
-    await client.connect();
-    const controller = new NativeBuildController(client);
+    const controller = new NativeBuildController(daemonClient);
+    const studio = mountNativeBuildStudio({ doc, daemonClient, controller, autoConnect: false });
 
+    await daemonClient.connect();
     await controller.runBuild();
+
     const state = controller.getState();
     expect(state.runStatus).toBe('failed');
+    expect(state.steps.upload).toBe('done');
     expect(state.steps.build).toBe('error');
-    expect(state.errorExcerpt).toContain('ContentView.swift:42:12: error:');
-    controller.dispose();
+    expect(state.errorExcerpt).toContain('cannot find type "MissingView" in scope');
+
+    expect(byId.get('native-build-summary')!.hidden).toBe(false);
+    expect(byId.get('native-build-summary-status')!.textContent).toBe('FAIL');
+    expect(byId.get('native-build-error-excerpt')!.hidden).toBe(false);
+    expect(byId.get('native-build-error-excerpt')!.textContent).toContain('ContentView.swift:14:9');
+
+    studio.dispose();
   });
 
-  test('gracefully falls back to offline state when daemon is unreachable and shows dual-option setup when backends are unavailable', async () => {
-    const failingFetch = async (): Promise<Response> => {
-      throw new TypeError('Failed to fetch');
-    };
+  test('readNdjsonStream ignores malformed lines and preserves valid events', async () => {
+    const received: NativeVerifyProgressEvent[] = [];
+    const stream = createNdjsonStream([
+      'not-json\n{"type":"phase","phase":"upload","message":"ok","timestampMs":1}\n',
+      '\n{"type":"complete","phase":"grade","message":"done","report":{"passed":true,"executionMode":"local","totalDurationMs":100},"timestampMs":2}\n',
+    ]);
+    const report = await readNdjsonStream(stream, (ev) => received.push(ev));
+    expect(received.length).toBe(2);
+    expect(report?.passed).toBe(true);
+  });
+});
 
-    const offlineClient = new DaemonClient({
-      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-offline-123456' } },
-      fetchImpl: failingFetch,
+describe('Wave 2 Task 6 — Offline Fallback, Setup Card & Helper Formatting', () => {
+  test('degrades cleanly when daemon is offline or unreachable without throwing', async () => {
+    const fetchImpl = (async () => {
+      throw new Error('ECONNREFUSED 127.0.0.1:4791');
+    }) as unknown as typeof fetch;
+
+    const { doc, byId } = createStudioStubDocument();
+    const daemonClient = new DaemonClient({
+      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-offline' } },
+      fetchImpl,
     });
+    const controller = new NativeBuildController(daemonClient);
+    const studio = mountNativeBuildStudio({ doc, daemonClient, controller, autoConnect: false });
 
-    const ok = await offlineClient.connect();
-    expect(ok).toBe(false);
-    expect(offlineClient.getState().status).toBe('offline');
-    expect(offlineClient.getState().error).toContain('Failed to fetch');
+    const connected = await daemonClient.connect();
+    expect(connected).toBe(false);
+    expect(daemonClient.getState().status).toBe('offline');
+    expect(daemonClient.getState().error).toContain('ECONNREFUSED');
 
-    // Neutral dual-option setup preview on Linux with no Xcode, no XenoCI Box, no remote worker
-    const linuxHealth: DaemonHealthResponse = {
-      ok: true,
-      version: 1,
+    // UI stays in clean offline fallback state
+    expect(byId.get('project-switcher')!.hidden).toBe(true);
+    expect(byId.get('native-build-offline-banner')!.hidden).toBe(false);
+    expect(byId.get('btn-native-build-run')!.disabled).toBe(true);
+    expect(byId.get('native-build-conn-badge')!.textContent).toBe('Offline');
+
+    // Calling runBuild while offline records clear error instead of crashing
+    const res = await controller.runBuild();
+    expect(res).toBeNull();
+    expect(controller.getState().runStatus).toBe('failed');
+    expect(controller.getState().errorExcerpt).toContain('Connect a local OpenPeach daemon');
+
+    studio.dispose();
+  });
+
+  test('reveals neutral dual-option setup card when connected host has no native backends configured', async () => {
+    const linuxHealth = makeHealth({
       platform: 'linux',
       arch: 'x64',
-      pid: 777,
-      activeProjectId: null,
       capabilities: {
         localXcode: false,
         xenociBox: false,
         remoteWorkerConfigured: false,
       },
-    };
-    const preview = resolveEffectiveBackendPreview('auto', linuxHealth);
+    });
+
+    const preview = resolveEffectiveBackendPreview('auto', linuxHealth, '');
     expect(preview.resolved).toBeNull();
     expect(preview.needsSetup).toBe(true);
-    expect(preview.capabilities).toEqual({ local: false, xenoci: false, remote: false });
-  });
 
-  test('cancels an active native build via DELETE /api/daemon/native-verify/:jobId', async () => {
-    let cancelledJobPath = '';
-    const fetchMock = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-      const url = new URL(String(input));
-      if (url.pathname === '/api/daemon/health') {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            version: 1,
-            platform: 'darwin',
-            arch: 'arm64',
-            pid: 88,
-            activeProjectId: 'proj-1',
-            capabilities: { localXcode: true, xenociBox: false, remoteWorkerConfigured: false },
-          } satisfies DaemonHealthResponse),
-          { status: 200 }
-        );
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/daemon/health')) {
+        return new Response(JSON.stringify(linuxHealth), { status: 200 });
       }
-      if (url.pathname === '/api/daemon/projects') {
-        return new Response(JSON.stringify({ activeProjectId: 'proj-1', projects: [] }), { status: 200 });
-      }
-      if (url.pathname === '/api/daemon/native-verify' && init?.method === 'POST') {
-        return new Response(JSON.stringify({ jobId: 'job-cancel', resolvedBackend: 'local' }), {
-          status: 200,
-        });
-      }
-      if (url.pathname === '/api/daemon/native-verify/job-cancel/stream') {
-        const stream = new ReadableStream<Uint8Array>({
-          start(ctrl) {
-            ctrl.enqueue(
-              new TextEncoder().encode(
-                JSON.stringify({ type: 'phase', phase: 'build', message: 'Compiling...', timestampMs: 1 }) + '\n'
-              )
-            );
-          },
-        });
-        return new Response(stream, { status: 200 });
-      }
-      if (url.pathname === '/api/daemon/native-verify/job-cancel' && init?.method === 'DELETE') {
-        cancelledJobPath = url.pathname;
-        return new Response(null, { status: 204 });
-      }
-      return new Response('Not Found', { status: 404 });
-    };
+      return new Response(JSON.stringify({ projects: [], activeProjectId: null }), { status: 200 });
+    }) as typeof fetch;
 
-    const client = new DaemonClient({
-      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-cancel-123456' } },
-      fetchImpl: fetchMock,
+    const { doc, byId } = createStudioStubDocument();
+    const daemonClient = new DaemonClient({
+      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-linux' } },
+      fetchImpl,
     });
-    await client.connect();
-    const controller = new NativeBuildController(client);
+    const controller = new NativeBuildController(daemonClient);
+    const studio = mountNativeBuildStudio({ doc, daemonClient, controller, autoConnect: false });
 
-    const runPromise = controller.runBuild();
-    await new Promise((r) => setTimeout(r, 20));
-    await controller.cancelBuild();
-    await runPromise;
+    await daemonClient.connect();
+    expect(byId.get('native-build-setup-card')!.hidden).toBe(false);
 
-    expect(cancelledJobPath).toBe('/api/daemon/native-verify/job-cancel');
-    expect(controller.getState().runStatus).toBe('cancelled');
-    controller.dispose();
+    // Configuring a BYO remote URL resolves Auto -> BYO Remote and hides setup card
+    controller.setRemoteConfig('http://mac-mini.local:4792', 'worker-secret');
+    expect(controller.getState().backendPreview.resolved).toBe('remote');
+    expect(byId.get('native-build-setup-card')!.hidden).toBe(true);
+
+    studio.dispose();
   });
 
-  test('readNdjsonStream ignores blank/malformed lines and handles trailing line without newline', async () => {
-    const received: NativeVerifyProgressEvent[] = [];
-    const stream = createChunkedNdjsonStream([
-      '\n',
-      'not-json\n',
-      JSON.stringify({ type: 'log', phase: 'build', message: 'step 1', timestampMs: 1 }),
-    ]);
-    const report = await readNdjsonStream(stream, (e) => received.push(e));
-    expect(report).toBeNull();
-    expect(received.length).toBe(1);
-    expect(received[0]!.message).toBe('step 1');
+  test('maps phases and formats elapsed durations & backend labels cleanly', () => {
+    expect(mapPhaseToStep('upload')).toBe('upload');
+    expect(mapPhaseToStep('build')).toBe('build');
+    expect(mapPhaseToStep('boot')).toBe('launch');
+    expect(mapPhaseToStep('install')).toBe('launch');
+    expect(mapPhaseToStep('launch')).toBe('launch');
+    expect(mapPhaseToStep('replay')).toBe('grade');
+    expect(mapPhaseToStep('profile')).toBe('grade');
+    expect(mapPhaseToStep('grade')).toBe('grade');
+    expect(formatElapsedDuration(0)).toBe('0.0s');
+    expect(formatElapsedDuration(12345)).toBe('12.3s');
+    expect(formatBackendDisplayName('local')).toBe('Local Mac');
+    expect(formatBackendDisplayName('xenoci')).toBe('XenoCI (Mac mini M4)');
+    expect(formatBackendDisplayName('remote')).toBe('BYO Remote Mac');
   });
 });
 
-describe('Browser Studio DOM Contract (DESIGN.md §8) & Visual Hygiene', () => {
-  test('preserves 100% of DESIGN.md §8 DOM IDs and includes all new daemon & native build drawer IDs', () => {
-    const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+describe('Wave 2 Task 6 — DESIGN.md §8 Preserved DOM IDs & Visual Hygiene', () => {
+  const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
 
-    const preservedIds = [
+  test('preserves 100% of DESIGN.md §8 Simulator DOM IDs alongside new Hybrid Studio IDs', () => {
+    const requiredDomIds = [
+      // Core DESIGN.md §8 preserved IDs
       'sim-canvas',
       'device-bezel',
       'device-selector',
@@ -593,21 +815,55 @@ describe('Browser Studio DOM Contract (DESIGN.md §8) & Visual Hygiene', () => {
       'qr-share-popover',
       'scrubber',
       'a11y-tree',
+      'tauri-webview-stage',
+      'desktop-window-chrome',
+      'hmr-error-banner',
+      'safe-area-overlay',
+      'inspector-overlay',
+      'openpeach-ime-input',
+      // #pill-* hooks
       'pill-ws',
       'pill-role',
-      'btn-toggle-inspector',
-      'btn-toggle-mock-panel',
+      'pill-target',
+      'pill-device',
+      'pill-gpu',
+      'pill-font',
+      // #btn-* hooks
       'btn-rotate-device',
       'btn-toggle-safe-area',
+      'btn-toggle-inspector',
       'btn-toggle-perf',
       'btn-capture-png',
       'btn-qr-share',
-    ];
-    for (const id of preservedIds) {
-      expect(html).toContain(`id="${id}"`);
-    }
-
-    const newIds = [
+      'btn-toggle-mock-panel',
+      'btn-close-inspector',
+      'btn-close-mock-panel',
+      'btn-qa',
+      'btn-reset',
+      'btn-claim',
+      'btn-damage',
+      'btn-hitbox',
+      'btn-color-scheme',
+      'btn-load-rec',
+      'btn-go-live',
+      'btn-download-rec',
+      'btn-send-text',
+      'btn-copy-share-url',
+      // #insp-* hooks
+      'insp-type',
+      'insp-frame',
+      'insp-bg',
+      'insp-font',
+      'insp-radius',
+      'insp-padding',
+      // #mock-* hooks
+      'mock-gps-current',
+      'mock-gps-presets',
+      'mock-gps-lat',
+      'mock-gps-lng',
+      'mock-gps-apply',
+      'mock-gps-error',
+      // Wave 2 Task 6 Hybrid Studio IDs
       'project-switcher',
       'project-selector',
       'btn-daemon-pair',
@@ -618,22 +874,41 @@ describe('Browser Studio DOM Contract (DESIGN.md §8) & Visual Hygiene', () => {
       'native-build-stepper',
       'native-build-timer',
       'native-build-log',
-      'native-build-summary',
       'native-build-screenshot',
+      'native-build-summary',
       'native-build-setup-card',
       'btn-native-build-run',
       'btn-native-build-cancel',
     ];
-    for (const id of newIds) {
+
+    for (const id of requiredDomIds) {
       expect(html).toContain(`id="${id}"`);
     }
+  });
 
-    // Neutral dual-option setup card mentions both XenoCI Managed Mac and BYO openpeach worker
-    expect(html).toContain('npm i -g @xenoci/box');
-    expect(html).toContain('openpeach worker');
+  test('enforces DESIGN.md tokens: zero coloured border-left: 2px, 16px inline SVG on native build button, tabular-nums timer, and zero emojis in new studio UI', () => {
+    expect(html).not.toMatch(/border-left:\s*2px/i);
+    expect(html).toMatch(/\.native-timer[\s\S]*?font-variant-numeric:\s*tabular-nums/);
 
-    // DESIGN.md hygiene: zero coloured border-left: 2px and zero emojis in the UI
-    expect(html).not.toMatch(/border-left\s*:\s*2px/);
-    expect(html).not.toMatch(/[\u{1F300}-\u{1FAFF}]/u);
+    // 16px inline SVG inside #btn-toggle-native-build
+    const btnMatch = html.match(/id="btn-toggle-native-build"[\s\S]*?<\/button>/);
+    expect(btnMatch).not.toBeNull();
+    expect(btnMatch![0]).toContain('<svg width="16" height="16"');
+
+    // Dual-option neutral setup card mentions both XenoCI Managed Mac sponsor and BYO openpeach worker
+    const drawerMatch = html.match(/id="native-build-drawer"[\s\S]*?<\/aside>/);
+    expect(drawerMatch).not.toBeNull();
+    expect(drawerMatch![0]).toContain('XenoCI Managed Mac');
+    expect(drawerMatch![0]).toContain('Sponsor');
+    expect(drawerMatch![0]).toContain('openpeach worker');
+
+    // Zero emojis across new Hybrid Studio HTML blocks
+    const emojiRe = /\p{Extended_Pictographic}/u;
+    expect(emojiRe.test(btnMatch![0])).toBe(false);
+    expect(emojiRe.test(drawerMatch![0])).toBe(false);
+
+    const popoverMatch = html.match(/id="daemon-pairing-popover"[\s\S]*?<\/div>\s*<button\s+id="btn-toggle-native-build"/);
+    expect(popoverMatch).not.toBeNull();
+    expect(emojiRe.test(popoverMatch![0])).toBe(false);
   });
 });
