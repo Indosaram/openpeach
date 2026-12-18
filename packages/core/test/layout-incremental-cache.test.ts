@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   computeDamageRects,
   computeLayout,
@@ -473,5 +475,125 @@ describe('computeDamageRects with reference-shared subtrees & structural equalit
     expect(damage.some((d) => d.nodeKey === 'id:vec-a' && d.reason === 'moved')).toBe(true);
     expect(damage.some((d) => d.nodeKey === 'id:vec-b' && d.reason === 'moved')).toBe(true);
     expect(damage.some((d) => d.reason === 'added' || d.reason === 'removed')).toBe(false);
+  });
+
+  test('in-place child slot replacement invalidates cached parent without stale layout', () => {
+    const childA: SceneNodeInput = {
+      type: 'View',
+      testID: 'slot-a',
+      style: { width: 100, height: 30, backgroundColor: '#111111' },
+    };
+    const childB: SceneNodeInput = {
+      type: 'View',
+      testID: 'slot-b',
+      style: { width: 100, height: 80, backgroundColor: '#222222' },
+    };
+    const root: SceneNodeInput = {
+      type: 'View',
+      testID: 'root',
+      style: { width: 200 },
+      children: [childA],
+    };
+
+    const l1 = computeLayout(root, { x: 0, y: 0, width: 200, height: 200 });
+    expect(l1.modelRect.height).toBe(30);
+    expect(l1.children[0]!.testID).toBe('slot-a');
+
+    // Replace children[0] in place without changing the children array reference or length
+    root.children![0] = childB;
+    const l2 = computeLayout(root, { x: 0, y: 0, width: 200, height: 200 });
+    expect(l2.modelRect.height).toBe(80);
+    expect(l2.children[0]!.testID).toBe('slot-b');
+  });
+});
+
+describe('Wasm Batch Spring & Unrolled u64 RGBA Diff Kernels', () => {
+  const wasmPath = resolve(import.meta.dir, '../../web/public/openpeach_engine.wasm');
+
+  test('op_wasm_spring_batch matches scalar op_wasm_spring_step/velocity bit-for-bit', async () => {
+    const bytes = readFileSync(wasmPath);
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports as {
+      memory: WebAssembly.Memory;
+      op_wasm_alloc(size: number): number;
+      op_wasm_dealloc(ptr: number, size: number): void;
+      op_wasm_spring_step(v: number, vel: number, t: number, dt: number, k: number, d: number, m: number): number;
+      op_wasm_spring_velocity(v: number, vel: number, t: number, dt: number, k: number, d: number, m: number): number;
+      op_wasm_spring_batch(ptr: number, count: number, dt: number): void;
+    };
+
+    expect(typeof wasm.op_wasm_spring_batch).toBe('function');
+
+    // Edge cases: null ptr, zero count, dt <= 0 must be safe no-ops
+    wasm.op_wasm_spring_batch(0, 10, 1 / 60);
+
+    const cases = [
+      [0, 0, 100, 180, 12, 1],
+      [-25.5, 42.25, 100, 300, 20, 1.5],
+      [99.9, -0.5, 100, 180, 12, 0], // invalid mass -> fallback 1.0
+      [10, 0, -50, 220, 18, Number.NaN], // NaN mass -> fallback 1.0
+    ];
+
+    const byteLen = cases.length * 6 * 8;
+    const ptr = wasm.op_wasm_alloc(byteLen);
+    expect(ptr).toBeGreaterThan(0);
+
+    try {
+      for (const dt of [0, 1 / 120, 1 / 60, 0.1, 10.0]) {
+        const view = new Float64Array(wasm.memory.buffer, ptr, cases.length * 6);
+        for (let i = 0; i < cases.length; i++) {
+          for (let j = 0; j < 6; j++) {
+            view[i * 6 + j] = cases[i]![j]!;
+          }
+        }
+        wasm.op_wasm_spring_batch(ptr, cases.length, dt);
+        for (let i = 0; i < cases.length; i++) {
+          const [v, vel, t, k, d, m] = cases[i]!;
+          const expV = wasm.op_wasm_spring_step(v!, vel!, t!, dt, k!, d!, m!);
+          const expVel = wasm.op_wasm_spring_velocity(v!, vel!, t!, dt, k!, d!, m!);
+          expect(view[i * 6 + 0]).toBe(expV);
+          expect(view[i * 6 + 1]).toBe(expVel);
+        }
+      }
+    } finally {
+      wasm.op_wasm_dealloc(ptr, byteLen);
+    }
+  });
+
+  test('op_wasm_rgba_diff handles 32-byte unrolled chunks, 8-byte tail, and odd trailing pixels accurately', async () => {
+    const bytes = readFileSync(wasmPath);
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const wasm = instance.exports as {
+      memory: WebAssembly.Memory;
+      op_wasm_alloc(size: number): number;
+      op_wasm_dealloc(ptr: number, size: number): void;
+      op_wasm_rgba_diff(aPtr: number, bPtr: number, pixelCount: number, threshold: number): number;
+    };
+
+    for (const pixelCount of [1, 2, 3, 7, 8, 9, 15, 16, 17, 33]) {
+      const byteLen = pixelCount * 4;
+      const aPtr = wasm.op_wasm_alloc(byteLen);
+      const bPtr = wasm.op_wasm_alloc(byteLen);
+      try {
+        const a = new Uint8Array(wasm.memory.buffer, aPtr, byteLen);
+        const b = new Uint8Array(wasm.memory.buffer, bPtr, byteLen);
+        a.fill(100);
+        b.fill(100);
+
+        // Identical buffers -> 0
+        expect(wasm.op_wasm_rgba_diff(aPtr, bPtr, pixelCount, 0)).toBe(0);
+
+        // Mutate first and last pixel (exercises both chunk32 head and odd/u64 tail)
+        b[0] = 110; // diff 10 in R
+        b[(pixelCount - 1) * 4 + 3] = 120; // diff 20 in A
+        const expectedT5 = pixelCount === 1 ? 1 : 2;
+        expect(wasm.op_wasm_rgba_diff(aPtr, bPtr, pixelCount, 5)).toBe(expectedT5);
+        expect(wasm.op_wasm_rgba_diff(aPtr, bPtr, pixelCount, 15)).toBe(1);
+        expect(wasm.op_wasm_rgba_diff(aPtr, bPtr, pixelCount, 20)).toBe(0);
+      } finally {
+        wasm.op_wasm_dealloc(aPtr, byteLen);
+        wasm.op_wasm_dealloc(bPtr, byteLen);
+      }
+    }
   });
 });
