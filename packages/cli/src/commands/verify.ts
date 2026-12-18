@@ -15,6 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  NativeBackendProvider,
   NativeOsEventSpec,
   NativePlatform,
   NativeVerifyBackend,
@@ -22,20 +23,37 @@ import type {
   NativeVerifyReport,
   NativeVerifyRequest,
   PerformanceBudgets,
+  XenoCiBackendOptions,
 } from '../../../qa/src/native-verify-types.ts';
+import {
+  NativeRouterUnavailableError,
+  resolveNativeVerifyBackend,
+  type ResolveNativeBackendOptions,
+} from '../../../qa/src/native-router.ts';
 import { formatNativeVerifyMarkdown, redactSecret } from '../../../qa/src/pr-comment.ts';
 import { RemoteMacClientError } from '../../../qa/src/remote-mac-client.ts';
 
 const DEFAULT_XCTRACE_TEMPLATE = 'Time Profiler';
+
+const VALID_NATIVE_BACKENDS: readonly NativeBackendProvider[] = [
+  'auto',
+  'local',
+  'remote',
+  'xenoci',
+];
 
 export const VERIFY_USAGE = `Usage:
   openpeach verify [project-dir] --native [options]
 
 Options:
   --native                         Required: run verification on a real native simulator
+  --backend <auto|local|remote|xenoci>
+                                   Native execution backend (default: auto, or OPENPEACH_NATIVE_BACKEND)
   --platform <ios>                 Target native platform (default: ios)
   --device <name|udid>             Target simulator name or UDID
   --scheme <name>                  Xcode scheme name (auto-detected if omitted)
+  --device-build                   Build for physical iOS device via XenoCI (default: simulator build)
+  --allow-npx                      Allow \`npx -y @xenoci/box\` fallback when \`box\` is not installed (default: false)
   --remote <url>                   BYO Remote Mac worker URL (or OPENPEACH_REMOTE_URL)
   --token <secret>                 Remote worker Bearer token (or OPENPEACH_WORKER_TOKEN)
   --profile [template]             Enable xctrace profiling (default template: "${DEFAULT_XCTRACE_TEMPLATE}")
@@ -69,6 +87,9 @@ export class VerifyCommandError extends Error {
 export interface ParsedVerifyArgs {
   help: boolean;
   native: boolean;
+  backend: NativeBackendProvider;
+  deviceBuild: boolean;
+  allowNpx: boolean;
   projectDir: string;
   platform: NativePlatform;
   device?: string;
@@ -97,6 +118,9 @@ export interface VerifyCommandDeps {
   stderr?: (line: string) => void;
   createLocalBackend?: (opts: { platform: NativePlatform }) => NativeVerifyBackend;
   createRemoteBackend?: (opts: { remoteUrl: string; token: string }) => NativeVerifyBackend;
+  createXenoCiBackend?: (opts: XenoCiBackendOptions) => NativeVerifyBackend;
+  backends?: ResolveNativeBackendOptions['backends'];
+  resolveBackend?: typeof resolveNativeVerifyBackend;
 }
 
 const KNOWN_XCTRACE_TEMPLATES = new Set([
@@ -127,7 +151,9 @@ function sanitizeOutput(text: string, secrets?: string | readonly string[]): str
   sanitized = sanitized
     .replace(/(Bearer\s+)[^\s"'`]+/gi, '$1[REDACTED]')
     .replace(/(--token(?:=|\s+))[^\s"'`]+/gi, '$1[REDACTED]')
-    .replace(/(OPENPEACH_WORKER_TOKEN=)[^\s"'`]+/g, '$1[REDACTED]');
+    .replace(/(OPENPEACH_WORKER_TOKEN=)[^\s"'`]+/g, '$1[REDACTED]')
+    .replace(/(XENOCI_TOKEN=)[^\s"'`]+/g, '$1[REDACTED]')
+    .replace(/(XENOCI_API_KEY=)[^\s"'`]+/g, '$1[REDACTED]');
   return sanitized;
 }
 
@@ -299,6 +325,17 @@ export function parseOsEventSpec(raw: string): NativeOsEventSpec {
   );
 }
 
+function parseBackendProvider(raw: string, sourceLabel: string): NativeBackendProvider {
+  const normalized = raw.trim().toLowerCase();
+  if ((VALID_NATIVE_BACKENDS as readonly string[]).includes(normalized)) {
+    return normalized as NativeBackendProvider;
+  }
+  throw new VerifyCommandError(
+    `Invalid ${sourceLabel} "${raw}". Expected one of: ${VALID_NATIVE_BACKENDS.join(', ')}.\n\n${VERIFY_USAGE}`,
+    2,
+  );
+}
+
 /**
  * Parses `openpeach verify` CLI arguments.
  */
@@ -309,6 +346,9 @@ export function parseVerifyArgs(
 ): ParsedVerifyArgs {
   let help = false;
   let native = false;
+  let backendArg: NativeBackendProvider | undefined;
+  let deviceBuild = false;
+  let allowNpx = false;
   let positionalProjectDir: string | undefined;
   let platform: NativePlatform = 'ios';
   let device: string | undefined;
@@ -330,6 +370,7 @@ export function parseVerifyArgs(
   let timeoutMs: number | undefined;
 
   const valueFlags = new Set([
+    '--backend',
     '--platform',
     '--device',
     '--scheme',
@@ -361,6 +402,9 @@ export function parseVerifyArgs(
 
   const applyValueFlag = (flag: string, value: string): void => {
     switch (flag) {
+      case '--backend':
+        backendArg = parseBackendProvider(value, '--backend');
+        break;
       case '--platform': {
         const lower = value.trim().toLowerCase();
         if (lower === 'ios') {
@@ -460,6 +504,14 @@ export function parseVerifyArgs(
       native = true;
       continue;
     }
+    if (arg === '--device-build') {
+      deviceBuild = true;
+      continue;
+    }
+    if (arg === '--allow-npx') {
+      allowNpx = true;
+      continue;
+    }
     if (arg === '--json') {
       json = true;
       continue;
@@ -532,11 +584,19 @@ export function parseVerifyArgs(
 
   const resolvedRemoteUrl = remoteUrl || env.OPENPEACH_REMOTE_URL?.trim() || undefined;
   const resolvedToken = token || env.OPENPEACH_WORKER_TOKEN?.trim() || undefined;
+  const backend: NativeBackendProvider =
+    backendArg ??
+    (env.OPENPEACH_NATIVE_BACKEND?.trim()
+      ? parseBackendProvider(env.OPENPEACH_NATIVE_BACKEND, 'OPENPEACH_NATIVE_BACKEND')
+      : 'auto');
 
   if (help) {
     return {
       help: true,
       native,
+      backend,
+      deviceBuild,
+      allowNpx,
       projectDir,
       platform,
       device,
@@ -583,7 +643,7 @@ export function parseVerifyArgs(
     }
   }
 
-  if (resolvedRemoteUrl && !resolvedToken) {
+  if ((resolvedRemoteUrl || backend === 'remote') && !resolvedToken) {
     throw new VerifyCommandError(
       'Remote verification requires an auth token. Pass --token <secret> or set OPENPEACH_WORKER_TOKEN.',
       2,
@@ -593,6 +653,9 @@ export function parseVerifyArgs(
   return {
     help: false,
     native,
+    backend,
+    deviceBuild,
+    allowNpx,
     projectDir,
     platform,
     device,
@@ -694,8 +757,11 @@ export async function runVerifyCommand(
   const stderr = deps.stderr ?? ((line: string) => console.error(line));
 
   const secretsForRedaction: string[] = [];
-  if (env.OPENPEACH_WORKER_TOKEN?.trim()) {
-    secretsForRedaction.push(env.OPENPEACH_WORKER_TOKEN.trim());
+  for (const key of ['OPENPEACH_WORKER_TOKEN', 'XENOCI_TOKEN', 'XENOCI_API_KEY'] as const) {
+    const val = env[key]?.trim();
+    if (val && !secretsForRedaction.includes(val)) {
+      secretsForRedaction.push(val);
+    }
   }
 
   try {
@@ -709,58 +775,106 @@ export async function runVerifyCommand(
       return 0;
     }
 
-    const isRemote = Boolean(parsed.remoteUrl);
     const hostPlatform = deps.platform ?? process.platform;
+    const xenociEnv: Record<string, string | undefined> =
+      deps.env !== undefined && !('PATH' in deps.env)
+        ? { ...deps.env, PATH: '' }
+        : env;
+    const xenociOptions: XenoCiBackendOptions = {
+      allowNpx: parsed.allowNpx,
+      deviceBuild: parsed.deviceBuild,
+      timeoutMs: parsed.timeoutMs,
+      env: xenociEnv,
+    };
 
-    if (!isRemote && !deps.createLocalBackend && hostPlatform !== 'darwin') {
-      stderr(
-        `Error: Local iOS native verification requires macOS with Xcode. Use --remote <url> --token <secret> to delegate to a BYO Remote Mac worker.`,
-      );
-      return 2;
-    }
-
-    let backend: NativeVerifyBackend;
-    if (isRemote) {
-      if (deps.createRemoteBackend) {
-        backend = deps.createRemoteBackend({
-          remoteUrl: parsed.remoteUrl!,
-          token: parsed.token!,
-        });
-      } else {
-        const { RemoteMacVerifyBackend } = await import('../../../qa/src/remote-mac-client.ts');
-        backend = new RemoteMacVerifyBackend({
-          remoteUrl: parsed.remoteUrl!,
-          token: parsed.token!,
-        });
-      }
+    const injectedBackends: NonNullable<ResolveNativeBackendOptions['backends']> = {};
+    if (deps.backends?.local) {
+      injectedBackends.local = deps.backends.local;
     } else if (deps.createLocalBackend) {
-      backend = deps.createLocalBackend({ platform: parsed.platform });
-    } else {
-      const [
-        { IosNativeVerifyBackend },
-        { XctraceProfiler },
-        { OprecNativeReplayer },
-      ] = await Promise.all([
-        import('../../../qa/src/native-ios-backend.ts'),
-        import('../../../qa/src/xctrace-profiler.ts'),
-        import('../../../qa/src/oprec-native-replay.ts'),
-      ]);
-      backend = new IosNativeVerifyBackend({
-        platform: hostPlatform,
-        profiler: new XctraceProfiler(),
-        replayer: new OprecNativeReplayer(),
+      let cachedLocal: NativeVerifyBackend | undefined;
+      Object.defineProperty(injectedBackends, 'local', {
+        enumerable: true,
+        get() {
+          cachedLocal ??= deps.createLocalBackend!({ platform: parsed.platform });
+          return cachedLocal;
+        },
       });
     }
 
-    const availability = await backend.isAvailable();
-    if (!availability.ok) {
-      let reason = availability.reason ?? 'Native verification backend is unavailable.';
-      if (!isRemote && !reason.includes('--remote')) {
-        reason +=
-          ' On non-macOS hosts or without local Xcode, delegate to a BYO Remote Mac worker with --remote <url> --token <secret>.';
+    if (deps.backends?.remote) {
+      injectedBackends.remote = deps.backends.remote;
+    } else if (deps.createRemoteBackend && parsed.remoteUrl && parsed.token) {
+      let cachedRemote: NativeVerifyBackend | undefined;
+      Object.defineProperty(injectedBackends, 'remote', {
+        enumerable: true,
+        get() {
+          cachedRemote ??= deps.createRemoteBackend!({
+            remoteUrl: parsed.remoteUrl!,
+            token: parsed.token!,
+          });
+          return cachedRemote;
+        },
+      });
+    }
+
+    if (deps.backends?.xenoci) {
+      injectedBackends.xenoci = deps.backends.xenoci;
+    } else if (deps.createXenoCiBackend) {
+      let cachedXenoCi: NativeVerifyBackend | undefined;
+      Object.defineProperty(injectedBackends, 'xenoci', {
+        enumerable: true,
+        get() {
+          cachedXenoCi ??= deps.createXenoCiBackend!(xenociOptions);
+          return cachedXenoCi;
+        },
+      });
+    }
+
+    let localOptions: ResolveNativeBackendOptions['localOptions'];
+    const mayUseDefaultLocal =
+      !deps.backends?.local &&
+      !deps.createLocalBackend &&
+      hostPlatform === 'darwin' &&
+      (parsed.backend === 'local' || (parsed.backend === 'auto' && !parsed.remoteUrl));
+    if (mayUseDefaultLocal) {
+      const [{ XctraceProfiler }, { OprecNativeReplayer }] = await Promise.all([
+        import('../../../qa/src/xctrace-profiler.ts'),
+        import('../../../qa/src/oprec-native-replay.ts'),
+      ]);
+      localOptions = {
+        platform: hostPlatform,
+        profiler: new XctraceProfiler(),
+        replayer: new OprecNativeReplayer(),
+      };
+    }
+
+    const resolver = deps.resolveBackend ?? resolveNativeVerifyBackend;
+    const resolved = await resolver({
+      backend: parsed.backend,
+      platform: parsed.platform,
+      hostPlatform,
+      remoteUrl: parsed.remoteUrl,
+      remoteToken: parsed.token,
+      localOptions,
+      xenociOptions,
+      backends: injectedBackends,
+    });
+
+    const backend = resolved.backend;
+
+    // `resolveNativeVerifyBackend` checks `isAvailable()` for `local` and `xenoci`,
+    // while `remote` defers reachability checks until verification/health check.
+    if (resolved.mode === 'remote') {
+      const availability = await backend.isAvailable();
+      if (!availability.ok) {
+        let reason = availability.reason ?? 'Remote native verification backend is unavailable.';
+        if (!reason.includes('--backend xenoci') && !reason.includes('--remote')) {
+          reason +=
+            ' Use --backend xenoci (managed Mac sponsor) or --remote <url> --token <secret> (BYO Mac worker).';
+        }
+        stderr(`Error: ${sanitizeOutput(reason, secretsForRedaction)}`);
+        return 2;
       }
-      stderr(`Error: ${sanitizeOutput(reason, secretsForRedaction)}`);
-      return 2;
     }
 
     fs.mkdirSync(parsed.outDir, { recursive: true });
@@ -826,6 +940,9 @@ export async function runVerifyCommand(
     stderr(`Error: ${sanitizeOutput(rawMsg, secretsForRedaction)}`);
     if (err instanceof VerifyCommandError) {
       return err.exitCode;
+    }
+    if (err instanceof NativeRouterUnavailableError) {
+      return 2;
     }
     if (isRemoteAuthError(err)) {
       return 2;
