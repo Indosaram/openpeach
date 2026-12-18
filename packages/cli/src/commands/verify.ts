@@ -24,6 +24,7 @@ import type {
   PerformanceBudgets,
 } from '../../../qa/src/native-verify-types.ts';
 import { formatNativeVerifyMarkdown, redactSecret } from '../../../qa/src/pr-comment.ts';
+import { RemoteMacClientError } from '../../../qa/src/remote-mac-client.ts';
 
 const DEFAULT_XCTRACE_TEMPLATE = 'Time Profiler';
 
@@ -115,6 +116,23 @@ function sanitizeOutput(text: string, token?: string): string {
     .replace(/(--token(?:=|\s+))[^\s"'`]+/gi, '$1[REDACTED]')
     .replace(/(OPENPEACH_WORKER_TOKEN=)[^\s"'`]+/g, '$1[REDACTED]');
   return sanitized;
+}
+
+function isRemoteAuthError(err: unknown): boolean {
+  if (err instanceof RemoteMacClientError) {
+    return (
+      err.code === 'AUTH_FAILED' ||
+      err.statusCode === 401 ||
+      err.statusCode === 403
+    );
+  }
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as { code?: unknown; statusCode?: unknown; status?: unknown };
+    if (rec.code === 'AUTH_FAILED') return true;
+    if (rec.statusCode === 401 || rec.statusCode === 403) return true;
+    if (rec.status === 401 || rec.status === 403) return true;
+  }
+  return false;
 }
 
 function parsePositiveNumber(flagName: string, raw: string): number {
@@ -739,7 +757,11 @@ export async function runVerifyCommand(
     const report = await backend.verify(request, onProgress);
 
     const reportPath = path.join(parsed.outDir, 'native-verify-report.json');
-    fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    const serializedReport = sanitizeOutput(
+      `${JSON.stringify(report, null, 2)}\n`,
+      secretForRedaction,
+    );
+    fs.writeFileSync(reportPath, serializedReport, 'utf8');
 
     if (parsed.prCommentPath) {
       const prDir = path.dirname(parsed.prCommentPath);
@@ -767,6 +789,12 @@ export async function runVerifyCommand(
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     stderr(`Error: ${sanitizeOutput(rawMsg, secretForRedaction)}`);
-    return err instanceof VerifyCommandError ? err.exitCode : 1;
+    if (err instanceof VerifyCommandError) {
+      return err.exitCode;
+    }
+    if (isRemoteAuthError(err)) {
+      return 2;
+    }
+    return 1;
   }
 }
