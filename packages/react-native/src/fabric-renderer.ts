@@ -1,0 +1,1271 @@
+/**
+ * @openpeach/react-native — Upstream ReactFabric Resolution & Persistent-Mode Fabric Renderer
+ *
+ * Resolves the app's upstream `react-native/Libraries/Renderer/implementations/ReactFabric-prod.js`
+ * (or dev equivalent when configured) when present and compatible with the active React runtime,
+ * falling back cleanly to a pinned vendored persistent-mode `react-reconciler` host config that
+ * speaks the exact `nativeFabricUIManager` ABI (`createNode`, `cloneNode*`, `appendChild`,
+ * `createChildSet`, `appendChildToSet`, `completeRoot`, `registerEventHandler`, `dispatchCommand`,
+ * `measure`, `measureInWindow`, `measureLayout`, `setJSResponder`, `clearJSResponder`,
+ * `findShadowNodeByTag_DEPRECATED`).
+ *
+ * Zero imports or calls into legacy `packages/react-native/src/reconciler.ts`.
+ */
+
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { createElement, isValidElement, type ReactNode } from 'react';
+import ReactReconciler from 'react-reconciler';
+import {
+  ConcurrentRoot,
+  DefaultEventPriority,
+  DiscreteEventPriority,
+  NoEventPriority,
+} from 'react-reconciler/constants';
+import type { SafeAreaInsets } from '../../core/src/device-presets.ts';
+import {
+  createFabricBridge,
+  type FabricBridge,
+  type FabricChildSet,
+  type FabricMeasureCallback,
+  type FabricMeasureInWindowCallback,
+  type FabricMeasureLayoutOnFail,
+  type FabricMeasureLayoutOnSuccess,
+  type FabricNodeHandle,
+  type NativeFabricUIManager,
+} from './fabric-bridge.ts';
+import {
+  DEFAULT_SAFE_AREA_INSETS,
+  SafeAreaInsetsContext,
+  setWindowDimensions,
+  StyleSheet,
+  type SceneNode,
+  type WindowMetrics,
+} from './index.ts';
+
+// ============================================================================
+// Upstream ReactFabric Resolution
+// ============================================================================
+
+export type ReactFabricRendererMode = 'upstream' | 'vendored-fabric-host';
+
+export interface ResolveUpstreamReactFabricOptions {
+  /** Application project root directory to search for `node_modules/react-native`. */
+  projectDir?: string;
+  /** Additional `node_modules` directories to search. */
+  extraNodeModulesDirs?: string[];
+  /** When true, prefer `ReactFabric-dev.js` over `ReactFabric-prod.js`. */
+  dev?: boolean;
+  /** Maximum parent directory levels to walk up from `projectDir` (default: 4). */
+  maxParentLevels?: number;
+}
+
+const REACT_FABRIC_PROD_REL = path.join(
+  'react-native',
+  'Libraries',
+  'Renderer',
+  'implementations',
+  'ReactFabric-prod.js',
+);
+const REACT_FABRIC_DEV_REL = path.join(
+  'react-native',
+  'Libraries',
+  'Renderer',
+  'implementations',
+  'ReactFabric-dev.js',
+);
+
+/**
+ * Locates the app's upstream `react-native/Libraries/Renderer/implementations/ReactFabric-prod.js`
+ * (or `ReactFabric-dev.js` when `dev: true`) if installed in the project's `node_modules`.
+ */
+export function resolveUpstreamReactFabricPath(
+  options: ResolveUpstreamReactFabricOptions = {},
+): string | null {
+  const relCandidates = options.dev
+    ? [REACT_FABRIC_DEV_REL, REACT_FABRIC_PROD_REL]
+    : [REACT_FABRIC_PROD_REL, REACT_FABRIC_DEV_REL];
+
+  const nodeModulesDirs: string[] = [];
+  if (options.projectDir) {
+    let dir = path.resolve(options.projectDir);
+    const maxLevels = options.maxParentLevels ?? 4;
+    for (let i = 0; i <= maxLevels; i++) {
+      nodeModulesDirs.push(path.join(dir, 'node_modules'));
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  if (options.extraNodeModulesDirs) {
+    for (const extra of options.extraNodeModulesDirs) {
+      nodeModulesDirs.push(path.resolve(extra));
+    }
+  }
+
+  for (const nmDir of nodeModulesDirs) {
+    for (const rel of relCandidates) {
+      const candidate = path.join(nmDir, rel);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+export interface UpstreamReactFabricModule {
+  render: (
+    element: ReactNode,
+    containerTag: number,
+    callback?: (() => void) | null,
+    concurrentRoot?: boolean,
+  ) => unknown;
+  unmountComponentAtNode: (containerTag: number) => void;
+  stopSurface?: (containerTag: number) => void;
+  dispatchCommand?: (handle: unknown, command: string, args: unknown[]) => void;
+}
+
+export interface LoadedReactFabricRenderer {
+  readonly mode: ReactFabricRendererMode;
+  readonly resolvedUpstreamPath: string | null;
+  readonly upstreamFallbackReason: string | null;
+  readonly upstreamModule: UpstreamReactFabricModule | null;
+}
+
+export interface LoadReactFabricOptions extends ResolveUpstreamReactFabricOptions {
+  /** Attempt to load upstream `ReactFabric-prod.js` when found on disk (default: true). */
+  preferUpstream?: boolean;
+}
+
+/**
+ * Scopes `bridge`'s Fabric globals (`nativeFabricUIManager`, `__turboModuleProxy`,
+ * `FabricEventEmitter`, `RN$Bridgeless`) onto `globalThis` for the duration of `fn`
+ * and cleanly restores previous values afterward.
+ */
+function withFabricBridgeGlobals<R>(bridge: FabricBridge, fn: () => R): R {
+  const g = globalThis as Record<string, unknown>;
+  const prevManager = g.nativeFabricUIManager;
+  const prevTurbo = g.__turboModuleProxy;
+  const prevEmitter = g.FabricEventEmitter;
+  const prevBridgeless = g.RN$Bridgeless;
+
+  g.nativeFabricUIManager = bridge.nativeFabricUIManager;
+  g.__turboModuleProxy = bridge.turboModuleProxy;
+  g.FabricEventEmitter = bridge.eventEmitter;
+  g.RN$Bridgeless = true;
+
+  try {
+    return fn();
+  } finally {
+    if (prevManager === undefined) {
+      delete g.nativeFabricUIManager;
+    } else {
+      g.nativeFabricUIManager = prevManager;
+    }
+    if (prevTurbo === undefined) {
+      delete g.__turboModuleProxy;
+    } else {
+      g.__turboModuleProxy = prevTurbo;
+    }
+    if (prevEmitter === undefined) {
+      delete g.FabricEventEmitter;
+    } else {
+      g.FabricEventEmitter = prevEmitter;
+    }
+    if (prevBridgeless === undefined) {
+      delete g.RN$Bridgeless;
+    } else {
+      g.RN$Bridgeless = prevBridgeless;
+    }
+  }
+}
+
+/**
+ * Resolves and loads upstream `ReactFabric-prod.js` when present and compatible
+ * with the active React host runtime, falling back cleanly to the pinned vendored
+ * persistent-mode `react-reconciler` Fabric host config speaking `nativeFabricUIManager`.
+ */
+export function loadReactFabricRenderer(
+  bridge: FabricBridge,
+  options: LoadReactFabricOptions = {},
+): LoadedReactFabricRenderer {
+  const resolvedUpstreamPath = resolveUpstreamReactFabricPath(options);
+  if (!resolvedUpstreamPath || options.preferUpstream === false) {
+    return {
+      mode: 'vendored-fabric-host',
+      resolvedUpstreamPath,
+      upstreamFallbackReason: resolvedUpstreamPath ? 'preferUpstream=false' : 'not-found',
+      upstreamModule: null,
+    };
+  }
+
+  try {
+    const loaded = withFabricBridgeGlobals(bridge, () => {
+      const req = createRequire(resolvedUpstreamPath);
+      return req(resolvedUpstreamPath) as Partial<UpstreamReactFabricModule> | null;
+    });
+    if (
+      loaded &&
+      typeof loaded.render === 'function' &&
+      (typeof loaded.unmountComponentAtNode === 'function' ||
+        typeof loaded.stopSurface === 'function')
+    ) {
+      return {
+        mode: 'upstream',
+        resolvedUpstreamPath,
+        upstreamFallbackReason: null,
+        upstreamModule: loaded as UpstreamReactFabricModule,
+      };
+    }
+    return {
+      mode: 'vendored-fabric-host',
+      resolvedUpstreamPath,
+      upstreamFallbackReason: 'upstream-exports-incomplete',
+      upstreamModule: null,
+    };
+  } catch (err) {
+    return {
+      mode: 'vendored-fabric-host',
+      resolvedUpstreamPath,
+      upstreamFallbackReason: err instanceof Error ? err.message : String(err),
+      upstreamModule: null,
+    };
+  }
+}
+
+// ============================================================================
+// Persistent-Mode ReactFabric Host Config (`nativeFabricUIManager` ABI)
+// ============================================================================
+
+export interface FabricErrorRecord {
+  kind: 'uncaught' | 'caught' | 'recoverable';
+  error: unknown;
+  componentStack?: string | null;
+}
+
+interface FabricEventTargetRecord {
+  readonly reactTag: number;
+  viewName: string;
+  props: Record<string, unknown>;
+  container: FabricContainer;
+}
+
+interface FabricHostInstance {
+  readonly reactTag: number;
+  readonly viewName: string;
+  readonly node: FabricNodeHandle;
+  readonly eventTarget: FabricEventTargetRecord;
+  readonly publicInstance: ReactFabricHostComponent;
+}
+
+interface FabricTextInstance {
+  readonly reactTag: number;
+  readonly node: FabricNodeHandle;
+  readonly eventTarget: FabricEventTargetRecord;
+}
+
+type FabricChild = FabricHostInstance | FabricTextInstance;
+
+interface FabricContainer {
+  readonly rootTag: number;
+  readonly bridge: FabricBridge;
+  readonly ui: NativeFabricUIManager;
+  unmounted: boolean;
+  commitVersion: number;
+  errors: FabricErrorRecord[];
+  safeArea: SafeAreaInsets;
+  lastCommittedNodes?: FabricNodeHandle[];
+  onCommit?: (scene: SceneNode | null, container: FabricContainer) => void;
+  commitListeners: Set<(scene: SceneNode | null) => void>;
+}
+
+function extractImageSourceFromProps(props: Record<string, unknown>): {
+  imageBase64?: string;
+  imagePath?: string;
+  contentMode?: string;
+} {
+  let imageBase64 = typeof props.imageBase64 === 'string' ? props.imageBase64 : undefined;
+  let imagePath = typeof props.imagePath === 'string' ? props.imagePath : undefined;
+  const source = props.source;
+  let uri: string | undefined;
+  if (typeof source === 'string') {
+    uri = source;
+  } else if (source && typeof source === 'object' && typeof (source as { uri?: unknown }).uri === 'string') {
+    uri = (source as { uri: string }).uri;
+  }
+  if (uri && !imageBase64 && !imagePath) {
+    const dataMatch = uri.match(/^data:[^;]+;base64,(.+)$/i);
+    if (dataMatch) {
+      imageBase64 = dataMatch[1];
+    } else {
+      imagePath = uri;
+    }
+  }
+  const contentMode =
+    (typeof props.contentMode === 'string' && props.contentMode) ||
+    (typeof props.contentFit === 'string' && props.contentFit) ||
+    (typeof props.resizeMode === 'string' && props.resizeMode) ||
+    undefined;
+  return { imageBase64, imagePath, contentMode };
+}
+
+function enrichSceneNodeWithFabricNode(
+  sceneNode: SceneNode,
+  fabricNode: FabricNodeHandle,
+): void {
+  const props = fabricNode.props ?? {};
+  if (typeof props.testID === 'string' && !sceneNode.testID) {
+    sceneNode.testID = props.testID;
+  }
+  if (props.vectorDrawList && typeof props.vectorDrawList === 'object') {
+    (sceneNode as { vectorDrawList?: unknown }).vectorDrawList = props.vectorDrawList;
+  }
+  const isImageView =
+    fabricNode.viewName === 'RCTImageView' ||
+    fabricNode.viewName === 'ExpoImage' ||
+    fabricNode.viewName === 'Image';
+  if (isImageView || props.imageBase64 || props.imagePath || props.source) {
+    const img = extractImageSourceFromProps(props);
+    if (isImageView || img.imageBase64 || img.imagePath) {
+      sceneNode.type = 'Image';
+      if (img.imageBase64) sceneNode.imageBase64 = img.imageBase64;
+      if (img.imagePath) sceneNode.imagePath = img.imagePath;
+      if (img.contentMode) {
+        (sceneNode as { contentMode?: string }).contentMode = img.contentMode;
+      }
+    }
+  }
+  const flatStyle =
+    props.style && typeof props.style === 'object' && !Array.isArray(props.style)
+      ? (props.style as Record<string, unknown>)
+      : undefined;
+  if (flatStyle && sceneNode.style) {
+    const s = sceneNode.style as Record<string, unknown>;
+    for (const key of [
+      'borderWidth',
+      'borderColor',
+      'borderTopWidth',
+      'borderBottomWidth',
+      'borderLeftWidth',
+      'borderRightWidth',
+      'borderTopColor',
+      'borderBottomColor',
+      'overflow',
+      'fontFamily',
+      'fontWeight',
+      'fontStyle',
+      'lineHeight',
+      'letterSpacing',
+      'textDecorationLine',
+      'shadowColor',
+      'shadowOpacity',
+      'shadowRadius',
+      'shadowOffset',
+    ]) {
+      if (flatStyle[key] !== undefined && s[key] === undefined) {
+        s[key] = flatStyle[key];
+      }
+    }
+  }
+
+  const sceneChildren = sceneNode.children ?? [];
+  const fabricChildren = fabricNode.children.filter(
+    (c) => c.viewName !== 'RCTRawText' && c.viewName !== 'RawText',
+  );
+  const count = Math.min(sceneChildren.length, fabricChildren.length);
+  for (let i = 0; i < count; i++) {
+    enrichSceneNodeWithFabricNode(sceneChildren[i]!, fabricChildren[i]!);
+  }
+}
+
+function getEnrichedFabricScene(container: FabricContainer): SceneNode | null {
+  const scene = (container.bridge.toSceneInput() as unknown as SceneNode) ?? null;
+  if (!scene || !container.lastCommittedNodes) return scene;
+  const sceneChildren = scene.children ?? [];
+  const fabricChildren = container.lastCommittedNodes.filter(
+    (c) => c.viewName !== 'RCTRawText' && c.viewName !== 'RawText',
+  );
+  const count = Math.min(sceneChildren.length, fabricChildren.length);
+  for (let i = 0; i < count; i++) {
+    enrichSceneNodeWithFabricNode(sceneChildren[i]!, fabricChildren[i]!);
+  }
+  return scene;
+}
+
+/**
+ * Host ref handle matching upstream `ReactFabricHostComponent` (`_nativeTag`,
+ * `measure`, `measureInWindow`, `measureLayout`, `focus`, `blur`, `setNativeProps`).
+ */
+export class ReactFabricHostComponent {
+  readonly _nativeTag: number;
+  private readonly ui: NativeFabricUIManager;
+  private nodeHandle: FabricNodeHandle;
+
+  constructor(tag: number, ui: NativeFabricUIManager, node: FabricNodeHandle) {
+    this._nativeTag = tag;
+    this.ui = ui;
+    this.nodeHandle = node;
+  }
+
+  /** @internal */
+  _updateNode(node: FabricNodeHandle): void {
+    this.nodeHandle = node;
+  }
+
+  /** @internal */
+  get _shadowNode(): FabricNodeHandle {
+    return this.nodeHandle;
+  }
+
+  measure(callback: FabricMeasureCallback): void {
+    this.ui.measure(this.nodeHandle, callback);
+  }
+
+  measureInWindow(callback: FabricMeasureInWindowCallback): void {
+    this.ui.measureInWindow(this.nodeHandle, callback);
+  }
+
+  measureLayout(
+    relativeToNativeNode: ReactFabricHostComponent | FabricNodeHandle | number,
+    onSuccess: FabricMeasureLayoutOnSuccess,
+    onFail?: FabricMeasureLayoutOnFail,
+  ): void {
+    const rel =
+      relativeToNativeNode instanceof ReactFabricHostComponent
+        ? relativeToNativeNode._shadowNode
+        : relativeToNativeNode;
+    this.ui.measureLayout(this.nodeHandle, rel, onFail, onSuccess);
+  }
+
+  focus(): void {
+    this.ui.dispatchCommand(this.nodeHandle, 'focus', []);
+  }
+
+  blur(): void {
+    this.ui.dispatchCommand(this.nodeHandle, 'blur', []);
+  }
+
+  setNativeProps(_nativeProps: Record<string, unknown>): void {
+    // Fabric relies on React state commits; kept for ref compatibility.
+  }
+}
+
+// Map top-level Fabric event names to React Native prop callback names
+const FABRIC_EVENT_TO_PROP: Readonly<Record<string, string>> = {
+  topPress: 'onPress',
+  onPress: 'onPress',
+  topLongPress: 'onLongPress',
+  onLongPress: 'onLongPress',
+  topPressIn: 'onPressIn',
+  onPressIn: 'onPressIn',
+  topPressOut: 'onPressOut',
+  onPressOut: 'onPressOut',
+  topChangeText: 'onChangeText',
+  onChangeText: 'onChangeText',
+  topChange: 'onChange',
+  onChange: 'onChange',
+  topSubmitEditing: 'onSubmitEditing',
+  onSubmitEditing: 'onSubmitEditing',
+  topFocus: 'onFocus',
+  onFocus: 'onFocus',
+  topBlur: 'onBlur',
+  onBlur: 'onBlur',
+  topScroll: 'onScroll',
+  onScroll: 'onScroll',
+  topLayout: 'onLayout',
+  onLayout: 'onLayout',
+  topTouchStart: 'onTouchStart',
+  onTouchStart: 'onTouchStart',
+  topTouchMove: 'onTouchMove',
+  onTouchMove: 'onTouchMove',
+  topTouchEnd: 'onTouchEnd',
+  onTouchEnd: 'onTouchEnd',
+  topTouchCancel: 'onTouchCancel',
+  onTouchCancel: 'onTouchCancel',
+  topValueChange: 'onValueChange',
+  onValueChange: 'onValueChange',
+};
+
+function normalizeHostViewName(type: string): string {
+  switch (type) {
+    case 'View':
+    case 'TouchableOpacity':
+    case 'TouchableHighlight':
+    case 'Pressable':
+      return 'RCTView';
+    case 'Text':
+      return 'RCTText';
+    case 'ScrollView':
+      return 'RCTScrollView';
+    case 'Image':
+      return 'RCTImageView';
+    case 'TextInput':
+      return 'RCTSinglelineTextInputView';
+    case 'SafeAreaView':
+      return 'RNCSafeAreaView';
+    default:
+      return type;
+  }
+}
+
+function normalizeHostProps(
+  type: string,
+  rawProps: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  if (!rawProps) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rawProps)) {
+    if (key === 'children') {
+      // Preserve primitive string/number children only if needed; React text instances handle them too
+      continue;
+    }
+    if (key === 'style') {
+      const flattened = StyleSheet.flatten(value as Parameters<typeof StyleSheet.flatten>[0]);
+      const s = (flattened ? { ...flattened } : {}) as Record<string, unknown>;
+      if (s.position === 'absolute') {
+        if (s.left === 0 && s.right === 0 && s.width === undefined) {
+          s.width = '100%';
+        }
+        if (s.top === 0 && s.bottom === 0 && s.height === undefined) {
+          s.height = '100%';
+        }
+      }
+      out.style = s;
+      continue;
+    }
+    out[key] = value;
+  }
+
+  // Apply TouchableOpacity disabled/active opacity semantics
+  if (type === 'TouchableOpacity' && out.disabled) {
+    const s = (out.style && typeof out.style === 'object'
+      ? { ...(out.style as Record<string, unknown>) }
+      : {}) as Record<string, unknown>;
+    if (s.opacity === undefined) s.opacity = 0.4;
+    out.style = s;
+  }
+
+  return out;
+}
+
+// Even tags (2, 4, 6, ...) match React Native Fabric's JS tag allocator
+let nextFabricReactTag = 2;
+function allocateFabricReactTag(): number {
+  const tag = nextFabricReactTag;
+  nextFabricReactTag += 2;
+  return tag;
+}
+
+// Root tags use odd numbers (1, 11, 21, ...) matching React Native Fabric's surface tags
+let nextFabricRootTag = 1;
+function allocateFabricRootTag(): number {
+  const tag = nextFabricRootTag;
+  nextFabricRootTag += 10;
+  return tag;
+}
+
+const ROOT_HOST_CONTEXT = Object.freeze({ isInAParentText: false });
+const TEXT_HOST_CONTEXT = Object.freeze({ isInAParentText: true });
+
+let currentUpdatePriority: number = NoEventPriority;
+let forceSyncPriority = false;
+
+const fabricHostConfig: Record<string, unknown> = {
+  supportsMutation: false,
+  supportsPersistence: true,
+  supportsHydration: false,
+  isPrimaryRenderer: true,
+  noTimeout: -1,
+
+  getRootHostContext() {
+    return ROOT_HOST_CONTEXT;
+  },
+
+  getChildHostContext(
+    parentHostContext: { isInAParentText: boolean },
+    type: string,
+  ) {
+    const isText =
+      type === 'Text' ||
+      type === 'RCTText' ||
+      type === 'RCTVirtualText' ||
+      type === 'RCTParagraphComponentView';
+    if (parentHostContext.isInAParentText === isText) {
+      return parentHostContext;
+    }
+    return isText ? TEXT_HOST_CONTEXT : ROOT_HOST_CONTEXT;
+  },
+
+  shouldSetTextContent() {
+    return false;
+  },
+
+  createInstance(
+    type: string,
+    props: Record<string, unknown>,
+    rootContainer: FabricContainer,
+  ): FabricHostInstance {
+    const reactTag = allocateFabricReactTag();
+    const viewName = normalizeHostViewName(type);
+    const normalizedProps = normalizeHostProps(type, props);
+    const eventTarget: FabricEventTargetRecord = {
+      reactTag,
+      viewName,
+      props: { ...props },
+      container: rootContainer,
+    };
+    const node = rootContainer.ui.createNode(
+      reactTag,
+      viewName,
+      rootContainer.rootTag,
+      normalizedProps,
+      eventTarget,
+    );
+    const publicInstance = new ReactFabricHostComponent(reactTag, rootContainer.ui, node);
+    return { reactTag, viewName, node, eventTarget, publicInstance };
+  },
+
+  createTextInstance(
+    text: string,
+    rootContainer: FabricContainer,
+  ): FabricTextInstance {
+    const reactTag = allocateFabricReactTag();
+    const eventTarget: FabricEventTargetRecord = {
+      reactTag,
+      viewName: 'RCTRawText',
+      props: { text },
+      container: rootContainer,
+    };
+    const node = rootContainer.ui.createNode(
+      reactTag,
+      'RCTRawText',
+      rootContainer.rootTag,
+      { text },
+      eventTarget,
+    );
+    return { reactTag, node, eventTarget };
+  },
+
+  appendInitialChild(parentInstance: FabricHostInstance, child: FabricChild): void {
+    parentInstance.eventTarget.container.ui.appendChild(parentInstance.node, child.node);
+  },
+
+  finalizeInitialChildren(): boolean {
+    return false;
+  },
+
+  prepareForCommit(): null {
+    return null;
+  },
+
+  resetAfterCommit(container: FabricContainer): void {
+    container.commitVersion += 1;
+    const scene = getEnrichedFabricScene(container);
+    if (container.onCommit) {
+      container.onCommit(scene, container);
+    }
+    if (container.commitListeners.size > 0) {
+      for (const listener of Array.from(container.commitListeners)) {
+        listener(scene);
+      }
+    }
+  },
+
+  // Persistent-mode cloning & child-set operations (exact `nativeFabricUIManager` ABI)
+  cloneInstance(
+    instance: FabricHostInstance,
+    type: string,
+    oldProps: Record<string, unknown>,
+    newProps: Record<string, unknown>,
+    keepChildren: boolean,
+  ): FabricHostInstance {
+    const ui = instance.eventTarget.container.ui;
+    const normalizedOldProps = normalizeHostProps(type, oldProps);
+    const normalizedNewProps = normalizeHostProps(type, newProps);
+    const propsChanged = oldProps !== newProps;
+
+    let nextProps: Record<string, unknown> = normalizedNewProps;
+    if (propsChanged) {
+      nextProps = { ...normalizedNewProps };
+      for (const key of Object.keys(normalizedOldProps)) {
+        if (!(key in normalizedNewProps)) {
+          nextProps[key] = undefined;
+        }
+      }
+      const oldStyle = normalizedOldProps.style;
+      const newStyle = normalizedNewProps.style;
+      if (
+        oldStyle &&
+        typeof oldStyle === 'object' &&
+        !Array.isArray(oldStyle) &&
+        newStyle &&
+        typeof newStyle === 'object' &&
+        !Array.isArray(newStyle)
+      ) {
+        const mergedStyle: Record<string, unknown> = { ...(newStyle as Record<string, unknown>) };
+        for (const styleKey of Object.keys(oldStyle as Record<string, unknown>)) {
+          if (!(styleKey in mergedStyle)) {
+            mergedStyle[styleKey] = undefined;
+          }
+        }
+        nextProps.style = mergedStyle;
+      }
+    }
+
+    let clonedNode: FabricNodeHandle;
+    if (keepChildren) {
+      clonedNode = propsChanged
+        ? ui.cloneNodeWithNewProps(instance.node, nextProps)
+        : ui.cloneNode(instance.node);
+    } else {
+      clonedNode = propsChanged
+        ? ui.cloneNodeWithNewChildrenAndProps(instance.node, nextProps)
+        : ui.cloneNodeWithNewChildren(instance.node);
+    }
+
+    instance.eventTarget.props = { ...newProps };
+    instance.publicInstance._updateNode(clonedNode);
+
+    return {
+      reactTag: instance.reactTag,
+      viewName: instance.viewName,
+      node: clonedNode,
+      eventTarget: instance.eventTarget,
+      publicInstance: instance.publicInstance,
+    };
+  },
+
+  cloneHiddenInstance(
+    instance: FabricHostInstance,
+    type: string,
+    props: Record<string, unknown>,
+  ): FabricHostInstance {
+    const ui = instance.eventTarget.container.ui;
+    const normalized = normalizeHostProps(type, props);
+    const hiddenStyle = {
+      ...((normalized.style as Record<string, unknown>) ?? {}),
+      display: 'none',
+    };
+    const clonedNode = ui.cloneNodeWithNewProps(instance.node, {
+      ...normalized,
+      style: hiddenStyle,
+    });
+    instance.publicInstance._updateNode(clonedNode);
+    return {
+      reactTag: instance.reactTag,
+      viewName: instance.viewName,
+      node: clonedNode,
+      eventTarget: instance.eventTarget,
+      publicInstance: instance.publicInstance,
+    };
+  },
+
+  cloneHiddenTextInstance(instance: FabricTextInstance): FabricTextInstance {
+    const ui = instance.eventTarget.container.ui;
+    const clonedNode = ui.cloneNodeWithNewProps(instance.node, { text: '' });
+    return {
+      reactTag: instance.reactTag,
+      node: clonedNode,
+      eventTarget: instance.eventTarget,
+    };
+  },
+
+  createContainerChildSet(): { children: FabricChild[] } {
+    return { children: [] };
+  },
+
+  appendChildToContainerChildSet(
+    childSet: { children: FabricChild[] },
+    child: FabricChild,
+  ): void {
+    childSet.children.push(child);
+  },
+
+  finalizeContainerChildren(): void {
+    // No-op: `replaceContainerChildren` builds the native child set and calls `completeRoot`.
+  },
+
+  replaceContainerChildren(
+    container: FabricContainer,
+    newChildren: { children: FabricChild[] },
+  ): void {
+    container.lastCommittedNodes = newChildren.children.map((c) => c.node);
+    const nativeChildSet: FabricChildSet = container.ui.createChildSet(container.rootTag);
+    for (const child of newChildren.children) {
+      container.ui.appendChildToSet(nativeChildSet, child.node);
+    }
+    container.ui.completeRoot(container.rootTag, nativeChildSet);
+  },
+
+  getPublicInstance(instance: FabricHostInstance): ReactFabricHostComponent {
+    return instance.publicInstance;
+  },
+
+  scheduleTimeout: setTimeout,
+  cancelTimeout: clearTimeout,
+
+  // React 19 (`react-reconciler@0.34`) priority & transition hooks
+  resolveUpdatePriority(): number {
+    if (forceSyncPriority) return DiscreteEventPriority;
+    if (currentUpdatePriority !== NoEventPriority) return currentUpdatePriority;
+    return DefaultEventPriority;
+  },
+  getCurrentUpdatePriority(): number {
+    return currentUpdatePriority;
+  },
+  setCurrentUpdatePriority(newPriority: number): void {
+    currentUpdatePriority = newPriority;
+  },
+  maySuspendCommit(): boolean {
+    return false;
+  },
+  preloadInstance(): boolean {
+    return true;
+  },
+  startSuspendingCommit(): void {},
+  suspendInstance(): void {},
+  waitForCommitToBeReady(): null {
+    return null;
+  },
+  NotPendingTransition: null,
+  HostTransitionContext: {
+    $$typeof: Symbol.for('react.context'),
+    _currentValue: null,
+    _currentValue2: null,
+    _threadCount: 0,
+    Provider: null,
+    Consumer: null,
+  },
+  resetFormInstance(): void {},
+  requestPostPaintCallback(callback: (time: number) => void): void {
+    queueMicrotask(() => callback(performance.now()));
+  },
+  shouldAttemptEagerTransition(): boolean {
+    return false;
+  },
+  trackSchedulerEvent(): void {},
+  resolveEventType(): null {
+    return null;
+  },
+  resolveEventTimeStamp(): number {
+    return -1.1;
+  },
+  getInstanceFromNode(): null {
+    return null;
+  },
+  beforeActiveInstanceBlur(): void {},
+  afterActiveInstanceBlur(): void {},
+  prepareScopeUpdate(): void {},
+  getInstanceFromScope(): null {
+    return null;
+  },
+  detachDeletedInstance(): void {},
+};
+
+const fabricReconciler = ReactReconciler(fabricHostConfig as never);
+
+function flushFabricSync<R>(fn?: () => R): R {
+  const prevPriority = currentUpdatePriority;
+  const prevForceSync = forceSyncPriority;
+  currentUpdatePriority = DiscreteEventPriority;
+  forceSyncPriority = true;
+  try {
+    const result = fn
+      ? fabricReconciler.flushSyncFromReconciler(fn)
+      : (fabricReconciler.flushSyncFromReconciler() as unknown as R);
+    fabricReconciler.flushSyncWork();
+    let guard = 0;
+    while (guard < 50) {
+      const didFlush = fabricReconciler.flushSyncFromReconciler(() =>
+        fabricReconciler.flushPassiveEffects(),
+      );
+      fabricReconciler.flushSyncWork();
+      if (!didFlush) break;
+      guard += 1;
+    }
+    return result;
+  } finally {
+    forceSyncPriority = prevForceSync;
+    currentUpdatePriority = prevPriority;
+  }
+}
+
+/**
+ * Registers the `ReactFabric` synthetic event handler onto `bridge.nativeFabricUIManager`
+ * so `FabricEventEmitter` dispatches invoke live React prop callbacks inside `flushSync`.
+ */
+function wireFabricEventHandler(bridge: FabricBridge): void {
+  bridge.nativeFabricUIManager.registerEventHandler((eventTarget, type, payload) => {
+    if (!eventTarget || typeof eventTarget !== 'object') return;
+    const record = eventTarget as Partial<FabricEventTargetRecord>;
+    if (!record.props || typeof record.props !== 'object') return;
+    if (record.props.disabled === true) return;
+
+    const propName = FABRIC_EVENT_TO_PROP[type] ?? type;
+    const handler = record.props[propName];
+    if (typeof handler !== 'function') return;
+
+    flushFabricSync(() => {
+      if (propName === 'onChangeText') {
+        const textVal =
+          typeof payload === 'string'
+            ? payload
+            : payload &&
+                typeof payload === 'object' &&
+                typeof (payload as { text?: unknown }).text === 'string'
+              ? (payload as { text: string }).text
+              : payload &&
+                  typeof payload === 'object' &&
+                  typeof (payload as { nativeEvent?: { text?: unknown } }).nativeEvent?.text ===
+                    'string'
+                ? (payload as { nativeEvent: { text: string } }).nativeEvent.text
+                : '';
+        (handler as (text: string) => void)(textVal);
+      } else {
+        (handler as (arg?: unknown) => void)(payload);
+      }
+    });
+  });
+}
+
+// ============================================================================
+// Public FabricRoot & renderFabricRoot API
+// ============================================================================
+
+export interface CreateFabricRootOptions extends LoadReactFabricOptions {
+  /** Existing FabricBridge instance (creates a new one if omitted). */
+  bridge?: FabricBridge;
+  /** Explicit root surface tag (auto-allocated odd tag if omitted). */
+  rootTag?: number;
+  /** Safe-area insets provided via `SafeAreaInsetsContext` and `FabricBridge`. */
+  safeArea?: SafeAreaInsets;
+  /** Active device window metrics reported to `Dimensions` / `useWindowDimensions`. */
+  window?: WindowMetrics;
+  /** Enable React StrictMode (default: false). */
+  strictMode?: boolean;
+  /** Identifier prefix for React `useId()` (default: 'op-fabric'). */
+  identifierPrefix?: string;
+  /** Called synchronously after every ReactFabric commit while mounted. */
+  onCommit?: (scene: SceneNode | null) => void;
+  /** Custom uncaught error handler. */
+  onUncaughtError?: (error: unknown, errorInfo: { componentStack?: string | null }) => void;
+  /** Custom ErrorBoundary caught error handler. */
+  onCaughtError?: (
+    error: unknown,
+    errorInfo: { componentStack?: string | null; errorBoundary?: unknown },
+  ) => void;
+  /** Custom recoverable error handler. */
+  onRecoverableError?: (error: unknown, errorInfo: { componentStack?: string | null }) => void;
+}
+
+export interface FabricRoot {
+  readonly bridge: FabricBridge;
+  readonly rootTag: number;
+  readonly rendererMode: ReactFabricRendererMode;
+  readonly resolvedUpstreamPath: string | null;
+  readonly upstreamFallbackReason: string | null;
+  render(element: ReactNode): SceneNode | null;
+  unmount(): void;
+  getSceneTree(): SceneNode | null;
+  getChildren(): SceneNode[];
+  isUnmounted(): boolean;
+  getErrors(): readonly FabricErrorRecord[];
+  flushSync<R>(fn: () => R): R;
+  waitForScene(
+    predicate: (scene: SceneNode) => boolean,
+    options: { timeoutMs: number },
+  ): Promise<SceneNode>;
+  dispatchEvent(reactTag: number, type: string, payload?: unknown): boolean;
+}
+
+function validateFabricElement(element: unknown): void {
+  if (
+    element === null ||
+    element === undefined ||
+    typeof element === 'boolean' ||
+    typeof element === 'string' ||
+    typeof element === 'number' ||
+    typeof element === 'bigint' ||
+    isValidElement(element)
+  ) {
+    return;
+  }
+  if (Array.isArray(element)) {
+    for (const item of element) validateFabricElement(item);
+    return;
+  }
+  throw new TypeError(
+    `renderFabricRoot: invalid root element (${typeof element}). Expected a React element or node.`,
+  );
+}
+
+/**
+ * Creates a lifecycle-managed `ReactFabric` root wired directly to `FabricBridge`
+ * (`nativeFabricUIManager` -> Yoga `ShadowTree` -> `OPCM` -> `SceneCommitApplier` /
+ * `native/compositor/` + `FabricEventEmitter`).
+ */
+export function createFabricRoot(options: CreateFabricRootOptions = {}): FabricRoot {
+  if (options.window) {
+    setWindowDimensions(options.window);
+  }
+  const safeArea = options.safeArea ?? DEFAULT_SAFE_AREA_INSETS;
+  const bridge =
+    options.bridge ??
+    createFabricBridge({
+      viewport: options.window
+        ? {
+            width: options.window.width,
+            height: options.window.height,
+            scale: options.window.scale,
+          }
+        : undefined,
+      safeAreaInsets: safeArea,
+    });
+
+  const loadedRenderer = loadReactFabricRenderer(bridge, options);
+  let activeRendererMode: ReactFabricRendererMode = loadedRenderer.mode;
+  let activeFallbackReason: string | null = loadedRenderer.upstreamFallbackReason;
+  let activeUpstreamModule: UpstreamReactFabricModule | null = loadedRenderer.upstreamModule;
+
+  // Only wire the vendored event handler eagerly when using the vendored host;
+  // when upstream is active, avoid overwriting any handler registered by upstream.
+  if (activeRendererMode !== 'upstream') {
+    wireFabricEventHandler(bridge);
+  }
+
+  const rootTag = options.rootTag ?? allocateFabricRootTag();
+  const container: FabricContainer = {
+    rootTag,
+    bridge,
+    ui: bridge.nativeFabricUIManager,
+    unmounted: false,
+    commitVersion: 0,
+    errors: [],
+    safeArea,
+    onCommit: options.onCommit ? (scene) => options.onCommit!(scene) : undefined,
+    commitListeners: new Set(),
+  };
+
+  const onUncaughtError = (
+    error: unknown,
+    errorInfo: { componentStack?: string | null },
+  ) => {
+    container.errors.push({
+      kind: 'uncaught',
+      error,
+      componentStack: errorInfo?.componentStack,
+    });
+    options.onUncaughtError?.(error, errorInfo);
+  };
+
+  const onCaughtError = (
+    error: unknown,
+    errorInfo: { componentStack?: string | null; errorBoundary?: unknown },
+  ) => {
+    container.errors.push({
+      kind: 'caught',
+      error,
+      componentStack: errorInfo?.componentStack,
+    });
+    options.onCaughtError?.(error, errorInfo);
+  };
+
+  const onRecoverableError = (
+    error: unknown,
+    errorInfo: { componentStack?: string | null },
+  ) => {
+    container.errors.push({
+      kind: 'recoverable',
+      error,
+      componentStack: errorInfo?.componentStack,
+    });
+    options.onRecoverableError?.(error, errorInfo);
+  };
+
+  let fiberRoot: ReturnType<typeof fabricReconciler.createContainer> | null = null;
+  const ensureVendoredFiberRoot = () => {
+    if (!fiberRoot) {
+      fiberRoot = fabricReconciler.createContainer(
+        container,
+        ConcurrentRoot,
+        null,
+        Boolean(options.strictMode),
+        null,
+        options.identifierPrefix ?? 'op-fabric',
+        onUncaughtError,
+        onCaughtError,
+        onRecoverableError,
+        () => {},
+        null,
+      );
+    }
+    return fiberRoot;
+  };
+
+  const getSceneTree = (): SceneNode | null => {
+    if (container.unmounted) return null;
+    return getEnrichedFabricScene(container);
+  };
+
+  const notifyCommitListeners = (scene: SceneNode | null): void => {
+    container.commitVersion += 1;
+    if (container.onCommit) {
+      container.onCommit(scene, container);
+    }
+    if (container.commitListeners.size > 0) {
+      for (const listener of Array.from(container.commitListeners)) {
+        listener(scene);
+      }
+    }
+  };
+
+  return {
+    bridge,
+    rootTag,
+    get rendererMode(): ReactFabricRendererMode {
+      return activeRendererMode;
+    },
+    resolvedUpstreamPath: loadedRenderer.resolvedUpstreamPath,
+    get upstreamFallbackReason(): string | null {
+      return activeFallbackReason;
+    },
+
+    render(element: ReactNode): SceneNode | null {
+      if (container.unmounted) {
+        throw new Error('Cannot render into an unmounted FabricRoot');
+      }
+      validateFabricElement(element);
+      const wrapped = createElement(
+        SafeAreaInsetsContext.Provider,
+        { value: container.safeArea },
+        element,
+      );
+
+      if (activeRendererMode === 'upstream' && activeUpstreamModule) {
+        try {
+          withFabricBridgeGlobals(bridge, () => {
+            activeUpstreamModule!.render(wrapped, rootTag, null, true);
+          });
+          if (!bridge.eventEmitter.hasHandler()) {
+            wireFabricEventHandler(bridge);
+          }
+          const scene = getSceneTree();
+          notifyCommitListeners(scene);
+          return scene;
+        } catch (err) {
+          // Upstream renderer threw at runtime (e.g. missing RN native bindings in synthetic host):
+          // cleanly fall back to vendored-fabric-host and update rendererMode accurately.
+          activeRendererMode = 'vendored-fabric-host';
+          activeFallbackReason = err instanceof Error ? err.message : String(err);
+          activeUpstreamModule = null;
+          if (bridge.getLayerIdForTag(rootTag) !== undefined || bridge.getStats().mountedTags > 0) {
+            bridge.nativeFabricUIManager.completeRoot(rootTag, []);
+          }
+          wireFabricEventHandler(bridge);
+        }
+      }
+
+      const vendoredRoot = ensureVendoredFiberRoot();
+      flushFabricSync(() => {
+        fabricReconciler.updateContainerSync(wrapped, vendoredRoot, null, null);
+      });
+      return getSceneTree();
+    },
+
+    unmount(): void {
+      if (container.unmounted) return;
+      if (activeRendererMode === 'upstream' && activeUpstreamModule) {
+        try {
+          withFabricBridgeGlobals(bridge, () => {
+            if (typeof activeUpstreamModule!.unmountComponentAtNode === 'function') {
+              activeUpstreamModule!.unmountComponentAtNode(rootTag);
+            } else if (typeof activeUpstreamModule!.stopSurface === 'function') {
+              activeUpstreamModule!.stopSurface(rootTag);
+            }
+          });
+        } catch {
+          // Best-effort upstream unmount; completeRoot(rootTag, []) below guarantees cleanup.
+        }
+      } else if (fiberRoot !== null) {
+        const vendoredRoot = fiberRoot;
+        flushFabricSync(() => {
+          fabricReconciler.updateContainerSync(null, vendoredRoot, null, null);
+        });
+      }
+      // Ensure completeRoot(rootTag, []) tears down any remaining shadow nodes for this root
+      if (bridge.getLayerIdForTag(rootTag) !== undefined || bridge.getStats().mountedTags > 0) {
+        bridge.nativeFabricUIManager.completeRoot(rootTag, []);
+      }
+      container.unmounted = true;
+      container.commitListeners.clear();
+    },
+
+    getSceneTree,
+
+    getChildren(): SceneNode[] {
+      const root = getSceneTree();
+      if (!root) return [];
+      return Array.isArray(root.children) ? [...root.children] : [root];
+    },
+
+    isUnmounted(): boolean {
+      return container.unmounted;
+    },
+
+    getErrors(): readonly FabricErrorRecord[] {
+      return container.errors;
+    },
+
+    flushSync<R>(fn: () => R): R {
+      return flushFabricSync(fn);
+    },
+
+    waitForScene(
+      predicate: (scene: SceneNode) => boolean,
+      waitOptions: { timeoutMs: number },
+    ): Promise<SceneNode> {
+      const current = getSceneTree();
+      if (current && predicate(current)) {
+        return Promise.resolve(current);
+      }
+      return new Promise<SceneNode>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          container.commitListeners.delete(listener);
+          reject(
+            new Error(
+              `FabricRoot.waitForScene timed out after ${waitOptions.timeoutMs}ms`,
+            ),
+          );
+        }, waitOptions.timeoutMs);
+
+        const listener = (scene: SceneNode | null) => {
+          if (scene && predicate(scene)) {
+            clearTimeout(timer);
+            container.commitListeners.delete(listener);
+            resolve(scene);
+          }
+        };
+        container.commitListeners.add(listener);
+      });
+    },
+
+    dispatchEvent(reactTag: number, type: string, payload?: unknown): boolean {
+      return bridge.dispatchEventByTag(reactTag, type, payload);
+    },
+  };
+}
+
+/**
+ * Convenience helper: creates a `FabricRoot` and synchronously renders `element` through
+ * `ReactFabric` -> `nativeFabricUIManager` -> Yoga `ShadowTree` -> `OPCM`.
+ */
+export function renderFabricRoot(
+  element: ReactNode,
+  options: CreateFabricRootOptions = {},
+): FabricRoot {
+  const root = createFabricRoot(options);
+  root.render(element);
+  return root;
+}

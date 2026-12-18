@@ -1824,9 +1824,20 @@ function layoutNode(
     const flexChildren = flowChildren.filter((c) => (c.style?.flex ?? 0) > 0);
     const totalFlex = flexChildren.reduce((sum, c) => sum + (c.style?.flex ?? 0), 0);
 
+    const flexBasisY = (cs: NodeStyle | undefined): number => {
+      if (!options.borderBox || !cs) return 0;
+      const b = 2 * (cs.borderWidth ?? 0);
+      const pt = cs.paddingTop ?? cs.paddingVertical ?? cs.padding ?? 0;
+      const pb = cs.paddingBottom ?? cs.paddingVertical ?? cs.padding ?? 0;
+      return b + pt + pb;
+    };
+
     let fixedHeight = 0;
     const preMeasured = flowChildren.map((child) => {
-      if ((child.style?.flex ?? 0) > 0) return null;
+      if ((child.style?.flex ?? 0) > 0) {
+        fixedHeight += flexBasisY(child.style);
+        return null;
+      }
       const measured = layoutCached(
         cache,
         child,
@@ -1849,7 +1860,7 @@ function layoutNode(
       const flex = child.style?.flex ?? 0;
       const childH =
         flex > 0
-          ? (remainingHeight * flex) / totalFlex
+          ? flexBasisY(child.style) + (remainingHeight * flex) / totalFlex
           : preMeasured[idx]!.modelRect.height;
       // A non-numeric width (e.g. '50%') is resolved by the child against the box it is given.
       const ownW = child.style?.width;

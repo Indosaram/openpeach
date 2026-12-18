@@ -34,9 +34,9 @@ import {
   type BundledReactNativeApp,
 } from './bundler.ts';
 import {
-  hasImplementedBridge,
-  listImplementedBridgePackages,
-} from './bridges/registry.ts';
+  hasTurboExpoModuleBinding,
+  listTurboExpoModulePackages,
+} from './turbomodule-resolver.ts';
 import { referencedSfSymbolNames, sfSymbolGlyph, sfSymbolGlyphs } from './bridges/generated/sf-symbols.ts';
 import {
   expoVectorIconsRange,
@@ -117,13 +117,13 @@ const REAL_JS_UI_PACKAGES = new Set([
   '@react-navigation/bottom-tabs',
 ]);
 
-/** Core modules handled by OpenPeach's runtime, unified bridge registry, or Expo adapter shims. */
+/** Core modules handled by OpenPeach's runtime, TurboModule/ExpoModulesCore host bindings, or Expo adapters. */
 const CORE_SHIMMED_PACKAGES = new Set([
   'react',
   'react-dom',
   'react-native',
   '@openpeach/react-native',
-  ...listImplementedBridgePackages(),
+  ...listTurboExpoModulePackages(),
   'expo',
   'expo-router',
   'expo-status-bar',
@@ -685,7 +685,7 @@ function discoverLocalNodeModules(
   }
 
   for (const name of candidateNames) {
-    if (CORE_SHIMMED_PACKAGES.has(name) || hasImplementedBridge(name)) continue;
+    if (CORE_SHIMMED_PACKAGES.has(name) || hasTurboExpoModuleBinding(name)) continue;
     const resolved = resolveLocalNodeModule(projectDir, name, platform);
     if (resolved) {
       result[name] = resolved;
@@ -1664,6 +1664,14 @@ function createIconComponent(family) {
     });
   }
   VectorIcon.displayName = family;
+  VectorIcon.font = { [family]: family };
+  VectorIcon.loadFont = async () => {
+    const expoFont = globalThis.expo && globalThis.expo.modules && globalThis.expo.modules.ExpoFontLoader;
+    if (expoFont && typeof expoFont.loadAsync === 'function') {
+      return expoFont.loadAsync(family, family);
+    }
+    return undefined;
+  };
   return VectorIcon;
 }
 
@@ -1800,7 +1808,7 @@ export function createProjectResolverPlugin(
             /^(react-native-safe-area-context|expo|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|stack|elements|core)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar)$/,
         },
         (args) => {
-          if (hasImplementedBridge(args.path) || usesRealPackage(args.path)) {
+          if (hasTurboExpoModuleBinding(args.path) || usesRealPackage(args.path)) {
             return undefined;
           }
           return {
@@ -2992,8 +3000,8 @@ export function createProjectResolverPlugin(
         if (
           !parsed ||
           CORE_SHIMMED_PACKAGES.has(parsed.pkgName) ||
-          hasImplementedBridge(args.path) ||
-          hasImplementedBridge(parsed.pkgName)
+          hasTurboExpoModuleBinding(args.path) ||
+          hasTurboExpoModuleBinding(parsed.pkgName)
         ) {
           return undefined;
         }
@@ -3335,7 +3343,7 @@ export function discoverAutolinkedNativePackages(
             : 'declared-only';
 
     const legacyBridgeAvailable =
-      hasImplementedBridge(pkgName) || CORE_SHIMMED_PACKAGES.has(pkgName);
+      hasTurboExpoModuleBinding(pkgName) || CORE_SHIMMED_PACKAGES.has(pkgName);
 
     let readiness: NativePackageReadiness;
     let reason: string;

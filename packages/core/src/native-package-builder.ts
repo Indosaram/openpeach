@@ -65,6 +65,21 @@ export interface NativeWasmToolchain {
   target: string;
 }
 
+export type NativePackageDiagnosticCode =
+  | 'OPENPEACH_NATIVE_UNSUPPORTED_XCFRAMEWORK'
+  | 'OPENPEACH_NATIVE_UNSUPPORTED_BINARY_FRAMEWORK'
+  | 'OPENPEACH_NATIVE_COMPILE_SKIPPED'
+  | 'OPENPEACH_NATIVE_COMPILE_FAILED';
+
+export interface NativePackageDiagnostic {
+  readonly code: NativePackageDiagnosticCode;
+  readonly level: 'warn' | 'error';
+  readonly packageName: string;
+  readonly packageDir: string;
+  readonly artifactPath?: string;
+  readonly message: string;
+}
+
 export interface ParsedPodspec {
   name: string;
   version?: string;
@@ -74,6 +89,8 @@ export interface ParsedPodspec {
   headerSearchPaths: string[];
   preprocessorDefinitions: string[];
   subspecs: string[];
+  vendoredFrameworks?: string[];
+  vendoredLibraries?: string[];
   /** Resolved relative paths from `packageRoot` when disk discovery ran. */
   resolvedFiles: string[];
   classified: ClassifiedNativeSources;
@@ -109,6 +126,10 @@ export interface DiscoveredNativePackageSources {
   preprocessorDefinitions: string[];
   classified: ClassifiedNativeSources;
   allSourceFiles: string[];
+  /** Unsupported binary frameworks/libraries detected (e.g. `.xcframework`, vendored `.framework`/`.a`). */
+  unsupportedBinaries: string[];
+  /** Structured diagnostics discovered while scanning the package. */
+  diagnostics: NativePackageDiagnostic[];
 }
 
 export interface NativePackageContentHashInput {
@@ -507,6 +528,8 @@ export function parsePodspecSources(
   const sourcePatterns = extractRubyStringOrArrayValues(cleaned, 'source_files');
   const excludePatterns = extractRubyStringOrArrayValues(cleaned, 'exclude_files');
   const publicHeaderPatterns = extractRubyStringOrArrayValues(cleaned, 'public_header_files');
+  const vendoredFrameworks = extractRubyStringOrArrayValues(cleaned, 'vendored_frameworks');
+  const vendoredLibraries = extractRubyStringOrArrayValues(cleaned, 'vendored_libraries');
 
   const subspecs: string[] = [];
   const subspecRe = /\.subspec\s+["']([^"']+)["']/g;
@@ -553,6 +576,8 @@ export function parsePodspecSources(
     headerSearchPaths: Array.from(new Set(headerSearchPaths)),
     preprocessorDefinitions: Array.from(new Set(preprocessorDefinitions)),
     subspecs: Array.from(new Set(subspecs)),
+    vendoredFrameworks: Array.from(new Set(vendoredFrameworks)),
+    vendoredLibraries: Array.from(new Set(vendoredLibraries)),
     resolvedFiles,
     classified: classifyNativeSources(resolvedFiles),
   };
@@ -627,7 +652,12 @@ export function parseExpoModuleConfig(
 export function parseSwiftPackageSources(
   packageSwiftPathOrContent: string,
   packageRoot?: string,
-): { targets: string[]; resolvedFiles: string[]; classified: ClassifiedNativeSources } {
+): {
+  targets: string[];
+  binaryTargets: string[];
+  resolvedFiles: string[];
+  classified: ClassifiedNativeSources;
+} {
   let content = packageSwiftPathOrContent;
   let resolvedRoot = packageRoot;
 
@@ -656,6 +686,20 @@ export function parseSwiftPackageSources(
     }
   }
 
+  const binaryTargets: string[] = [];
+  const binaryRe = /\.binaryTarget\s*\(([\s\S]*?)\)/g;
+  let bm: RegExpExecArray | null;
+  while ((bm = binaryRe.exec(content)) !== null) {
+    const block = bm[1];
+    const pathMatch = block.match(/path\s*:\s*"([^"]+)"/);
+    const urlMatch = block.match(/url\s*:\s*"([^"]+)"/);
+    const nameMatch = block.match(/name\s*:\s*"([^"]+)"/);
+    const artifact = pathMatch?.[1] ?? urlMatch?.[1] ?? nameMatch?.[1];
+    if (artifact) {
+      binaryTargets.push(artifact);
+    }
+  }
+
   let resolvedFiles: string[] = [];
   if (resolvedRoot && fs.existsSync(resolvedRoot)) {
     const allFiles = walkFilesRelative(resolvedRoot);
@@ -668,9 +712,38 @@ export function parseSwiftPackageSources(
 
   return {
     targets,
+    binaryTargets: Array.from(new Set(binaryTargets)),
     resolvedFiles,
     classified: classifyNativeSources(resolvedFiles),
   };
+}
+
+function scanUnsupportedBinaryArtifacts(packageDir: string, maxDepth = 4): string[] {
+  const found: string[] = [];
+  const walk = (dir: string, relBase: string, depth: number) => {
+    if (depth > maxDepth) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === '.build') continue;
+      const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      const lower = ent.name.toLowerCase();
+      if (lower.endsWith('.xcframework') || lower.endsWith('.framework')) {
+        found.push(rel);
+        continue;
+      }
+      if (ent.isDirectory()) {
+        walk(full, rel, depth + 1);
+      }
+    }
+  };
+  walk(packageDir, '', 0);
+  return Array.from(new Set(found)).sort();
 }
 
 export function discoverNativePackageSources(packageDir: string): DiscoveredNativePackageSources {
@@ -678,6 +751,8 @@ export function discoverNativePackageSources(packageDir: string): DiscoveredNati
   const allFiles: string[] = [];
   const headerSearchPaths: string[] = [];
   const preprocessorDefinitions: string[] = [];
+  const unsupportedBinaries: string[] = [];
+  const diagnostics: NativePackageDiagnostic[] = [];
   let packageName = path.basename(absDir);
 
   let podspecPath: string | undefined;
@@ -696,6 +771,12 @@ export function discoverNativePackageSources(packageDir: string): DiscoveredNati
       allFiles.push(...podspec.resolvedFiles);
       headerSearchPaths.push(...podspec.headerSearchPaths);
       preprocessorDefinitions.push(...podspec.preprocessorDefinitions);
+      for (const fw of podspec.vendoredFrameworks ?? []) {
+        unsupportedBinaries.push(fw);
+      }
+      for (const lib of podspec.vendoredLibraries ?? []) {
+        unsupportedBinaries.push(lib);
+      }
     }
 
     const expoConfig = path.join(absDir, 'expo-module.config.json');
@@ -713,7 +794,31 @@ export function discoverNativePackageSources(packageDir: string): DiscoveredNati
       packageSwiftPath = pkgSwift;
       const spm = parseSwiftPackageSources(pkgSwift, absDir);
       allFiles.push(...spm.resolvedFiles);
+      for (const bin of spm.binaryTargets) {
+        unsupportedBinaries.push(bin);
+      }
     }
+
+    for (const onDiskBin of scanUnsupportedBinaryArtifacts(absDir)) {
+      unsupportedBinaries.push(onDiskBin);
+    }
+  }
+
+  const dedupedBinaries = Array.from(new Set(unsupportedBinaries)).sort();
+  for (const artifact of dedupedBinaries) {
+    const isXcframework = artifact.toLowerCase().includes('.xcframework');
+    diagnostics.push({
+      code: isXcframework
+        ? 'OPENPEACH_NATIVE_UNSUPPORTED_XCFRAMEWORK'
+        : 'OPENPEACH_NATIVE_UNSUPPORTED_BINARY_FRAMEWORK',
+      level: 'warn',
+      packageName,
+      packageDir: absDir,
+      artifactPath: artifact,
+      message: isXcframework
+        ? `Package "${packageName}" references precompiled binary XCFramework "${artifact}" which cannot be cross-compiled to wasm32; skipping binary framework without affecting valid packages.`
+        : `Package "${packageName}" references precompiled native binary "${artifact}" which cannot be cross-compiled to wasm32; skipping binary artifact.`,
+    });
   }
 
   const classified = classifyNativeSources(allFiles);
@@ -737,6 +842,8 @@ export function discoverNativePackageSources(packageDir: string): DiscoveredNati
     preprocessorDefinitions: Array.from(new Set(preprocessorDefinitions)),
     classified,
     allSourceFiles,
+    unsupportedBinaries: dedupedBinaries,
+    diagnostics,
   };
 }
 
@@ -1084,15 +1191,16 @@ export function buildNativePackage(
     }
   }
 
-  fs.mkdirSync(cacheDir, { recursive: true });
-  const objectFiles: string[] = [];
+  fs.mkdirSync(cacheRoot, { recursive: true });
+  const stagingDir = fs.mkdtempSync(path.join(cacheRoot, `.tmp-${contentHash}-`));
+  const stagedObjectFiles: string[] = [];
   const includeFlags = includeDirs.map((d) => `-I${d}`);
   const defineFlags = defines.map((d) => `-D${d}`);
 
   const compileUnit = (relPath: string, lang: Exclude<NativeSourceLanguage, 'header'>) => {
     const absSrc = path.join(absPkgDir, relPath);
     const outName = `${relPath.replace(/[\\/]/g, '__')}.o`;
-    const outObj = path.join(cacheDir, outName);
+    const outObj = path.join(stagingDir, outName);
 
     if (lang === 'c') {
       runCompiler(
@@ -1111,7 +1219,7 @@ export function buildNativePackage(
         ],
         absPkgDir,
       );
-      objectFiles.push(outObj);
+      stagedObjectFiles.push(outObj);
       return;
     }
 
@@ -1132,7 +1240,7 @@ export function buildNativePackage(
         ],
         absPkgDir,
       );
-      objectFiles.push(outObj);
+      stagedObjectFiles.push(outObj);
       return;
     }
 
@@ -1156,7 +1264,7 @@ export function buildNativePackage(
         ],
         absPkgDir,
       );
-      objectFiles.push(outObj);
+      stagedObjectFiles.push(outObj);
       return;
     }
 
@@ -1179,59 +1287,87 @@ export function buildNativePackage(
         ],
         absPkgDir,
       );
-      objectFiles.push(outObj);
+      stagedObjectFiles.push(outObj);
       return;
     }
 
     // Swift source compiled via SwiftWasm
     const swiftc = path.join(path.dirname(toolchain.swift), 'swiftc');
-    runCompiler(
-      fs.existsSync(swiftc) ? swiftc : 'swiftc',
-      [
-        '-target',
-        toolchain.target,
-        '-sdk',
-        toolchain.sysroot,
-        '-Osize',
-        '-parse-as-library',
-        '-c',
-        absSrc,
-        '-o',
-        outObj,
-      ],
-      absPkgDir,
+    const swiftResourceDir = path.join(
+      path.dirname(toolchain.sysroot),
+      'swift.xctoolchain/usr/lib/swift_static',
     );
-    objectFiles.push(outObj);
+    const swiftArgs = [
+      '-target',
+      toolchain.target,
+      '-sdk',
+      toolchain.sysroot,
+      ...(fs.existsSync(swiftResourceDir) ? ['-resource-dir', swiftResourceDir] : []),
+      '-Osize',
+      '-parse-as-library',
+      '-c',
+      absSrc,
+      '-o',
+      outObj,
+    ];
+    runCompiler(fs.existsSync(swiftc) ? swiftc : 'swiftc', swiftArgs, absPkgDir);
+    stagedObjectFiles.push(outObj);
   };
 
-  for (const rel of classified.c) compileUnit(rel, 'c');
-  for (const rel of classified.cpp) compileUnit(rel, 'cpp');
-  for (const rel of classified.objc) compileUnit(rel, 'objc');
-  for (const rel of classified.objcxx) compileUnit(rel, 'objcxx');
-  for (const rel of classified.swift) compileUnit(rel, 'swift');
-
+  let objectFiles: string[];
   let archivePath: string | null = null;
-  if (archiveEnabled && objectFiles.length > 0) {
-    runCompiler(toolchain.llvmAr, ['rcs', expectedArchivePath, ...objectFiles], cacheDir);
-    archivePath = expectedArchivePath;
-  }
+  try {
+    for (const rel of classified.c) compileUnit(rel, 'c');
+    for (const rel of classified.cpp) compileUnit(rel, 'cpp');
+    for (const rel of classified.objc) compileUnit(rel, 'objc');
+    for (const rel of classified.objcxx) compileUnit(rel, 'objcxx');
+    for (const rel of classified.swift) compileUnit(rel, 'swift');
 
-  fs.writeFileSync(
-    manifestPath,
-    JSON.stringify(
-      {
-        schema: BUILDER_SCHEMA_VERSION,
-        packageName: discovered.packageName,
-        rnVersion,
-        contentHash,
-        objectFiles,
-        archivePath,
-      },
-      null,
-      2,
-    ),
-    'utf8',
-  );
+    if (archiveEnabled && stagedObjectFiles.length > 0) {
+      const stagedArchivePath = path.join(stagingDir, path.basename(expectedArchivePath));
+      runCompiler(toolchain.llvmAr, ['rcs', stagedArchivePath, ...stagedObjectFiles], stagingDir);
+      archivePath = expectedArchivePath;
+    }
+
+    objectFiles = stagedObjectFiles.map((f) => path.join(cacheDir, path.basename(f)));
+    fs.writeFileSync(
+      path.join(stagingDir, 'manifest.json'),
+      JSON.stringify(
+        {
+          schema: BUILDER_SCHEMA_VERSION,
+          packageName: discovered.packageName,
+          rnVersion,
+          contentHash,
+          objectFiles,
+          archivePath,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const backupDir = `${cacheDir}.bak-${process.pid}-${Date.now()}`;
+    const hadExisting = fs.existsSync(cacheDir);
+    if (hadExisting) {
+      fs.renameSync(cacheDir, backupDir);
+    }
+    try {
+      fs.renameSync(stagingDir, cacheDir);
+      if (hadExisting) {
+        fs.rmSync(backupDir, { recursive: true, force: true });
+      }
+    } catch (renameErr) {
+      if (hadExisting && !fs.existsSync(cacheDir) && fs.existsSync(backupDir)) {
+        fs.renameSync(backupDir, cacheDir);
+      }
+      throw renameErr;
+    }
+  } catch (err) {
+    // Clean up temporary staging directory; any pre-existing valid cacheDir remains untouched.
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    throw err;
+  }
 
   const totalObjectBytes = objectFiles.reduce((sum, f) => sum + fs.statSync(f).size, 0);
 
@@ -2237,6 +2373,402 @@ export function buildPhase3bFabricWasmModule(
     objcxxViewObject,
     sceneCommitGlueObject,
     linkResult,
+  };
+}
+
+/* ============================================================================
+ * Wave 5 (Task 15) — Autolinked Native Package Compilation & Reactor Linking
+ * ============================================================================ */
+
+export interface AutolinkedNativePackageInput {
+  readonly name: string;
+  readonly packageDir: string;
+  readonly discovered?: DiscoveredNativePackageSources;
+  readonly explicitSources?: readonly string[];
+  readonly extraIncludeDirs?: readonly string[];
+  readonly extraDefines?: readonly string[];
+  readonly exportedFunctions?: readonly string[];
+}
+
+export interface CompiledAutolinkedPackage {
+  readonly packageName: string;
+  readonly packageDir: string;
+  readonly contentHash: string;
+  readonly cacheDir: string;
+  readonly cacheHit: boolean;
+  readonly objectFiles: string[];
+  readonly archivePath: string | null;
+  readonly totalObjectBytes: number;
+  readonly sourceCount: number;
+  readonly languages: Exclude<NativeSourceLanguage, 'header'>[];
+}
+
+export interface SkippedAutolinkedPackage {
+  readonly packageName: string;
+  readonly packageDir: string;
+  readonly reason: string;
+  readonly unsupportedBinaries: string[];
+  readonly diagnostics: NativePackageDiagnostic[];
+}
+
+export interface BuildAutolinkedReactorOptions {
+  readonly packages: readonly AutolinkedNativePackageInput[];
+  readonly workspaceRoot?: string;
+  readonly sharedCacheDir?: string;
+  readonly outputWasmPath?: string;
+  readonly rnVersion?: string;
+  readonly toolchain?: Partial<NativeWasmToolchain>;
+  /** Include ObjCRuntime (`objc_runtime.o`) and JSIHost (`wasm_jsi_runtime.o`). Defaults to true. */
+  readonly includeRuntimeHost?: boolean;
+  /** Also link upstream ReactCommon Yoga archive (`libyoga.a`) when present. Defaults to false. */
+  readonly includeUpstreamYoga?: boolean;
+  /** Extra wasm exported function symbol names across linked autolinked packages. */
+  readonly exportedFunctions?: readonly string[];
+  /** Continue compiling valid packages if an individual package fails or has unsupported binaries. Defaults to true. */
+  readonly continueOnError?: boolean;
+  readonly forceRebuild?: boolean;
+}
+
+export interface BuildAutolinkedReactorResult {
+  readonly wasmPath: string | null;
+  readonly wasmBytes: Uint8Array | null;
+  readonly reactorContentHash: string;
+  readonly reactorCacheHit: boolean;
+  readonly compiledPackages: CompiledAutolinkedPackage[];
+  readonly skippedPackages: SkippedAutolinkedPackage[];
+  readonly diagnostics: NativePackageDiagnostic[];
+  readonly linkResult: LinkNativeWasmModuleResult | null;
+  readonly durationMs: number;
+}
+
+/**
+ * Compiles discovered autolinked native packages (C, C++, ObjC, ObjC++, Swift)
+ * into content-hashed wasm32 `.o`/`.a` artifacts and links all valid packages
+ * into a runnable wasm32 reactor module.
+ *
+ * Packages referencing unsupported native-only binary frameworks (e.g.
+ * proprietary `.xcframework` bundles) emit structured diagnostics and are
+ * cleanly skipped without corrupting the build cache or blocking valid packages.
+ */
+export function buildAutolinkedNativeReactor(
+  options: BuildAutolinkedReactorOptions,
+): BuildAutolinkedReactorResult {
+  const startedAt = Date.now();
+  const workspaceRoot = options.workspaceRoot
+    ? path.resolve(options.workspaceRoot)
+    : DEFAULT_WORKSPACE_ROOT;
+  const cacheRoot = resolveNativePackagesCacheDir({
+    workspaceRoot,
+    sharedCacheDir: options.sharedCacheDir,
+  });
+  fs.mkdirSync(cacheRoot, { recursive: true });
+
+  const continueOnError = options.continueOnError !== false;
+  const compiledPackages: CompiledAutolinkedPackage[] = [];
+  const skippedPackages: SkippedAutolinkedPackage[] = [];
+  const diagnostics: NativePackageDiagnostic[] = [];
+  const allExportedFunctions = new Set<string>(options.exportedFunctions ?? []);
+  const linkInputs: string[] = [];
+
+  for (const pkg of options.packages) {
+    const absPkgDir = path.resolve(pkg.packageDir);
+    const discovered = pkg.discovered ?? discoverNativePackageSources(absPkgDir);
+
+    // Surface any discovery diagnostics (e.g. unsupported .xcframework / vendored binary framework)
+    if (discovered.diagnostics.length > 0) {
+      diagnostics.push(...discovered.diagnostics);
+    }
+
+    const effectiveSources = pkg.explicitSources
+      ? Array.from(pkg.explicitSources)
+      : discovered.allSourceFiles;
+
+    // If a package depends on unsupported precompiled binary frameworks (.xcframework / .framework)
+    // and either has no compilable sources or relies on those binary frameworks, skip cleanly
+    // without touching the build cache.
+    if (discovered.unsupportedBinaries.length > 0) {
+      const reason = `Unsupported precompiled native binary artifact(s): ${discovered.unsupportedBinaries.join(', ')}`;
+      skippedPackages.push({
+        packageName: pkg.name,
+        packageDir: absPkgDir,
+        reason,
+        unsupportedBinaries: discovered.unsupportedBinaries,
+        diagnostics: [...discovered.diagnostics],
+      });
+      continue;
+    }
+
+    if (effectiveSources.length === 0) {
+      const diag: NativePackageDiagnostic = {
+        code: 'OPENPEACH_NATIVE_COMPILE_SKIPPED',
+        level: 'warn',
+        packageName: pkg.name,
+        packageDir: absPkgDir,
+        message: `Package "${pkg.name}" has no compilable C/C++/ObjC/ObjC++/Swift sources; skipping wasm32 compilation.`,
+      };
+      diagnostics.push(diag);
+      skippedPackages.push({
+        packageName: pkg.name,
+        packageDir: absPkgDir,
+        reason: 'No compilable native source files',
+        unsupportedBinaries: [],
+        diagnostics: [diag],
+      });
+      continue;
+    }
+
+    try {
+      const built = buildNativePackage(absPkgDir, {
+        workspaceRoot,
+        sharedCacheDir: cacheRoot,
+        rnVersion: options.rnVersion,
+        toolchain: options.toolchain,
+        explicitSources: pkg.explicitSources,
+        extraIncludeDirs: pkg.extraIncludeDirs,
+        extraDefines: pkg.extraDefines,
+        archive: true,
+        forceRebuild: options.forceRebuild,
+      });
+
+      const languages: Exclude<NativeSourceLanguage, 'header'>[] = [];
+      if (built.discovered.classified.c.length > 0) languages.push('c');
+      if (built.discovered.classified.cpp.length > 0) languages.push('cpp');
+      if (built.discovered.classified.objc.length > 0) languages.push('objc');
+      if (built.discovered.classified.objcxx.length > 0) languages.push('objcxx');
+      if (built.discovered.classified.swift.length > 0) languages.push('swift');
+
+      compiledPackages.push({
+        packageName: pkg.name,
+        packageDir: absPkgDir,
+        contentHash: built.contentHash,
+        cacheDir: built.cacheDir,
+        cacheHit: built.cacheHit,
+        objectFiles: built.objectFiles,
+        archivePath: built.archivePath,
+        totalObjectBytes: built.totalObjectBytes,
+        sourceCount: effectiveSources.length,
+        languages,
+      });
+
+      for (const fn of pkg.exportedFunctions ?? []) {
+        allExportedFunctions.add(fn);
+      }
+
+      // Pass individual .o files when explicit exported functions exist so --gc-sections retains
+      // exported symbols cleanly even inside static archives, and also keep archivePath recorded.
+      if (pkg.exportedFunctions && pkg.exportedFunctions.length > 0) {
+        linkInputs.push(...built.objectFiles);
+      } else if (built.archivePath) {
+        linkInputs.push(built.archivePath);
+      } else {
+        linkInputs.push(...built.objectFiles);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const diag: NativePackageDiagnostic = {
+        code: 'OPENPEACH_NATIVE_COMPILE_FAILED',
+        level: 'error',
+        packageName: pkg.name,
+        packageDir: absPkgDir,
+        message: `Failed to compile native package "${pkg.name}" to wasm32: ${message}`,
+      };
+      diagnostics.push(diag);
+      skippedPackages.push({
+        packageName: pkg.name,
+        packageDir: absPkgDir,
+        reason: message,
+        unsupportedBinaries: [],
+        diagnostics: [diag],
+      });
+      if (!continueOnError) {
+        throw err;
+      }
+    }
+  }
+
+  const includeRuntimeHost = options.includeRuntimeHost !== false;
+  if (includeRuntimeHost) {
+    for (const sym of [
+      'op_jsi_init',
+      'op_jsi_alloc',
+      'op_jsi_free',
+      'op_jsi_invoke_host_function',
+      'op_jsi_host_object_get',
+      'op_jsi_host_object_set',
+      'op_jsi_release_host_object',
+      'op_jsi_release_host_function',
+      'op_jsi_fabric_node_count',
+      'op_jsi_fabric_root_commits',
+    ]) {
+      allExportedFunctions.add(sym);
+    }
+  }
+
+  let yogaHash = '';
+  if (options.includeUpstreamYoga) {
+    const yogaPkg = compileUpstreamYogaToWasm({
+      workspaceRoot,
+      sharedCacheDir: cacheRoot,
+      toolchain: options.toolchain,
+      forceRebuild: options.forceRebuild,
+    });
+    yogaHash = yogaPkg.contentHash;
+    if (yogaPkg.archivePath) {
+      linkInputs.push(yogaPkg.archivePath);
+    } else {
+      linkInputs.push(...yogaPkg.objectFiles);
+    }
+  }
+
+  const reactorHash = createHash('sha256')
+    .update(`schema:${BUILDER_SCHEMA_VERSION}:reactor\n`)
+    .update(`runtimeHost:${includeRuntimeHost}\n`)
+    .update(`yoga:${yogaHash}\n`)
+    .update(`exports:${JSON.stringify(Array.from(allExportedFunctions).sort())}\n`)
+    .update(
+      `pkgs:${JSON.stringify(
+        compiledPackages.map((p) => ({ name: p.packageName, hash: p.contentHash })),
+      )}\n`,
+    )
+    .digest('hex');
+
+  if (linkInputs.length === 0 && !includeRuntimeHost) {
+    return {
+      wasmPath: null,
+      wasmBytes: null,
+      reactorContentHash: reactorHash,
+      reactorCacheHit: false,
+      compiledPackages,
+      skippedPackages,
+      diagnostics,
+      linkResult: null,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
+  const reactorCacheDir = path.join(cacheRoot, `reactor-${reactorHash}`);
+  const cachedWasmPath = path.join(reactorCacheDir, 'app-autolinked-reactor.wasm');
+  const reactorManifestPath = path.join(reactorCacheDir, 'reactor-manifest.json');
+  const outputWasmPath = options.outputWasmPath
+    ? path.resolve(options.outputWasmPath)
+    : cachedWasmPath;
+
+  if (
+    !options.forceRebuild &&
+    fs.existsSync(cachedWasmPath) &&
+    fs.existsSync(reactorManifestPath)
+  ) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(reactorManifestPath, 'utf8')) as {
+        reactorContentHash?: string;
+      };
+      if (manifest.reactorContentHash === reactorHash) {
+        const wasmBytes = new Uint8Array(fs.readFileSync(cachedWasmPath));
+        if (WebAssembly.validate(wasmBytes)) {
+          if (outputWasmPath !== cachedWasmPath) {
+            fs.mkdirSync(path.dirname(outputWasmPath), { recursive: true });
+            fs.copyFileSync(cachedWasmPath, outputWasmPath);
+          }
+          return {
+            wasmPath: outputWasmPath,
+            wasmBytes,
+            reactorContentHash: reactorHash,
+            reactorCacheHit: true,
+            compiledPackages,
+            skippedPackages,
+            diagnostics,
+            linkResult: {
+              wasmPath: outputWasmPath,
+              bytesSize: wasmBytes.byteLength,
+              linkedInputs: linkInputs,
+              command: 'cache-hit',
+              durationMs: 0,
+            },
+            durationMs: Date.now() - startedAt,
+          };
+        }
+      }
+    } catch {
+      // Corrupt reactor manifest; rebuild cleanly below.
+    }
+  }
+
+  fs.mkdirSync(cacheRoot, { recursive: true });
+  const reactorStagingDir = fs.mkdtempSync(path.join(cacheRoot, `.tmp-reactor-${reactorHash}-`));
+  const stagedWasmPath = path.join(reactorStagingDir, 'app-autolinked-reactor.wasm');
+  let linkResult: LinkNativeWasmModuleResult;
+  let wasmBytes: Uint8Array;
+  try {
+    linkResult = linkNativeWasmModule({
+      workspaceRoot,
+      sharedCacheDir: cacheRoot,
+      toolchain: options.toolchain,
+      includeObjCRuntime: includeRuntimeHost,
+      includeJSIHost: includeRuntimeHost,
+      objectFiles: linkInputs,
+      exportedFunctions: Array.from(allExportedFunctions).sort(),
+      outputPath: stagedWasmPath,
+      forceRebuild: options.forceRebuild,
+    });
+    wasmBytes = new Uint8Array(fs.readFileSync(stagedWasmPath));
+    fs.writeFileSync(
+      path.join(reactorStagingDir, 'reactor-manifest.json'),
+      JSON.stringify(
+        {
+          schema: BUILDER_SCHEMA_VERSION,
+          reactorContentHash: reactorHash,
+          wasmPath: cachedWasmPath,
+          bytesSize: wasmBytes.byteLength,
+          compiledPackages: compiledPackages.map((p) => ({
+            packageName: p.packageName,
+            contentHash: p.contentHash,
+            archivePath: p.archivePath,
+          })),
+          exportedFunctions: Array.from(allExportedFunctions).sort(),
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+
+    const backupDir = `${reactorCacheDir}.bak-${process.pid}-${Date.now()}`;
+    const hadExisting = fs.existsSync(reactorCacheDir);
+    if (hadExisting) {
+      fs.renameSync(reactorCacheDir, backupDir);
+    }
+    try {
+      fs.renameSync(reactorStagingDir, reactorCacheDir);
+      if (hadExisting) {
+        fs.rmSync(backupDir, { recursive: true, force: true });
+      }
+    } catch (renameErr) {
+      if (hadExisting && !fs.existsSync(reactorCacheDir) && fs.existsSync(backupDir)) {
+        fs.renameSync(backupDir, reactorCacheDir);
+      }
+      throw renameErr;
+    }
+    linkResult = { ...linkResult, wasmPath: cachedWasmPath };
+  } catch (err) {
+    fs.rmSync(reactorStagingDir, { recursive: true, force: true });
+    throw err;
+  }
+
+  if (outputWasmPath !== cachedWasmPath) {
+    fs.mkdirSync(path.dirname(outputWasmPath), { recursive: true });
+    fs.copyFileSync(cachedWasmPath, outputWasmPath);
+  }
+
+  return {
+    wasmPath: outputWasmPath,
+    wasmBytes,
+    reactorContentHash: reactorHash,
+    reactorCacheHit: false,
+    compiledPackages,
+    skippedPackages,
+    diagnostics,
+    linkResult,
+    durationMs: Date.now() - startedAt,
   };
 }
 
