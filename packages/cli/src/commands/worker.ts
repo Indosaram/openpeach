@@ -590,6 +590,7 @@ export interface WorkerServerOptions {
   backend?: WorkerBackendFactory;
   now?: () => number;
   evictIntervalMs?: number;
+  jobRetentionMs?: number;
 }
 
 export interface RunningWorkerServer {
@@ -617,6 +618,25 @@ interface WorkerJobRecord {
   artifacts: string[];
   pinnedDerivedKey?: string;
   unpinned: boolean;
+  completedAtMs?: number;
+  terminalEventEmitted: boolean;
+}
+
+function redactDeep<T>(value: T, redactFn: (s: string) => string): T {
+  if (typeof value === 'string') {
+    return redactFn(value) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactDeep(item, redactFn)) as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactDeep(v, redactFn);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 // ---------------------------------------------------------------------------
@@ -907,6 +927,8 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
   const maxUncompressedBytes = options.maxUncompressedBytes ?? maxUploadBytes * 5;
   const jobTimeoutMs = options.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
   const maxConcurrency = Math.max(1, Math.trunc(options.concurrency ?? DEFAULT_WORKER_CONCURRENCY));
+  const nowFn = options.now ?? (() => Date.now());
+  const jobRetentionMs = options.jobRetentionMs ?? Math.min(ttlMs, 30 * 60_000);
 
   const cacheManager = new WorkspaceCacheManager({
     cacheDir,
@@ -962,6 +984,11 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
   const safeRedact = (msg: string): string => redactSecret(msg, token);
 
   const emitJobEvent = (job: WorkerJobRecord, evt: NativeVerifyProgressEvent): void => {
+    const isTerminalEvent = evt.type === 'complete' || evt.type === 'error';
+    if (isTerminalEvent) {
+      if (job.terminalEventEmitted) return;
+      job.terminalEventEmitted = true;
+    }
     const sanitized: NativeVerifyProgressEvent = {
       ...evt,
       message: safeRedact(evt.message),
@@ -988,6 +1015,26 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
   const isTerminalStatus = (status: RemoteJobStatus): boolean =>
     status === 'completed' || status === 'failed' || status === 'cancelled';
 
+  const pruneExpiredJobs = (): void => {
+    const currentNow = nowFn();
+    for (const [jobId, job] of jobs.entries()) {
+      if (
+        isTerminalStatus(job.status) &&
+        job.completedAtMs !== undefined &&
+        job.subscribers.size === 0 &&
+        jobRetentionMs >= 0 &&
+        currentNow - job.completedAtMs > jobRetentionMs
+      ) {
+        jobs.delete(jobId);
+        try {
+          fs.rmSync(path.join(cacheManager.jobsDir, jobId), { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup of expired job directory
+        }
+      }
+    }
+  };
+
   const toJobStatusResponse = (job: WorkerJobRecord): RemoteJobStatusResponse => ({
     jobId: job.jobId,
     status: job.status,
@@ -1007,9 +1054,9 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       activeJobs++;
       void executeJob(nextJob).finally(() => {
         activeJobs = Math.max(0, activeJobs - 1);
-        unpinJob(nextJob);
         try {
           cacheManager.evict();
+          pruneExpiredJobs();
         } catch {
           // Best-effort background eviction
         }
@@ -1022,6 +1069,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
     if (job.abortController.signal.aborted || job.status === 'cancelled') {
       job.status = 'cancelled';
       job.error = job.error ?? 'Job cancelled';
+      job.completedAtMs = job.completedAtMs ?? nowFn();
       emitJobEvent(job, {
         type: 'error',
         message: job.error,
@@ -1059,6 +1107,9 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       timeoutMs: effectiveTimeoutMs,
     };
 
+    let verifyPromise: Promise<NativeVerifyReport> | null = null;
+    let verifySettled = false;
+
     try {
       const backend = await resolveBackend();
 
@@ -1091,19 +1142,26 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
         signal?: AbortSignal,
       ) => Promise<NativeVerifyReport>;
 
-      const rawReport = await Promise.race([
-        verifyFn(
-          verifyReq,
-          (evt) => {
-            if (isTerminalStatus(job.status)) return;
-            // Hold terminal complete/error events until we sanitize artifacts & finalize job state
-            if (evt.type === 'complete' || evt.type === 'error') return;
-            emitJobEvent(job, evt);
-          },
-          job.abortController.signal,
-        ),
-        abortPromise,
-      ]);
+      verifyPromise = verifyFn(
+        verifyReq,
+        (evt) => {
+          if (isTerminalStatus(job.status)) return;
+          // Hold terminal complete/error events until we sanitize artifacts & finalize job state
+          if (evt.type === 'complete' || evt.type === 'error') return;
+          emitJobEvent(job, evt);
+        },
+        job.abortController.signal,
+      );
+      verifyPromise.then(
+        () => {
+          verifySettled = true;
+        },
+        () => {
+          verifySettled = true;
+        },
+      );
+
+      const rawReport = await Promise.race([verifyPromise, abortPromise]);
 
       if (job.abortController.signal.aborted) {
         throw new Error(timedOut ? `Job timed out after ${effectiveTimeoutMs}ms` : 'Job cancelled');
@@ -1120,17 +1178,19 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
         rawReport,
         job.artifactsDir,
       );
-      job.report = sanitizedReport;
+      const redactedReport = redactDeep(sanitizedReport, safeRedact);
+      job.report = redactedReport;
       job.artifacts = artifactNames;
       job.status = 'completed';
+      job.completedAtMs = nowFn();
 
       emitJobEvent(job, {
         type: 'complete',
-        message: sanitizedReport.passed
+        message: redactedReport.passed
           ? 'Native verification passed'
           : 'Native verification completed with failures',
         timestampMs: Date.now(),
-        report: sanitizedReport,
+        report: redactedReport,
       });
     } catch (err) {
       const rawMessage = err instanceof Error ? err.message : String(err);
@@ -1149,6 +1209,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
         job.status = 'failed';
         job.error = message;
       }
+      job.completedAtMs = job.completedAtMs ?? nowFn();
       emitJobEvent(job, {
         type: 'error',
         message: job.error,
@@ -1156,7 +1217,20 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       });
     } finally {
       clearTimeout(timeoutHandle);
-      unpinJob(job);
+      if (verifyPromise && !verifySettled) {
+        const releaseAfterTermination = (): void => {
+          unpinJob(job);
+          try {
+            cacheManager.evict();
+            pruneExpiredJobs();
+          } catch {
+            // Best-effort post-termination cleanup
+          }
+        };
+        void verifyPromise.then(releaseAfterTermination, releaseAfterTermination);
+      } else {
+        unpinJob(job);
+      }
     }
   };
 
@@ -1166,7 +1240,15 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
   ): Response => {
     const encoder = new TextEncoder();
     let listener: ((evt: NativeVerifyProgressEvent) => void) | null = null;
+    let onClientAbort: (() => void) | null = null;
     let closed = false;
+
+    const cleanupClientAbort = (): void => {
+      if (cancelOnDisconnectSignal && onClientAbort) {
+        cancelOnDisconnectSignal.removeEventListener('abort', onClientAbort);
+        onClientAbort = null;
+      }
+    };
 
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -1176,10 +1258,12 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
             controller.enqueue(encoder.encode(`${JSON.stringify(evt)}\n`));
           } catch {
             closed = true;
+            cleanupClientAbort();
             return;
           }
           if (evt.type === 'complete' || evt.type === 'error') {
             closed = true;
+            cleanupClientAbort();
             if (listener) {
               job.subscribers.delete(listener);
               listener = null;
@@ -1222,10 +1306,12 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
         job.subscribers.add(listener);
 
         if (cancelOnDisconnectSignal) {
-          const onClientAbort = (): void => {
+          onClientAbort = (): void => {
+            cleanupClientAbort();
             if (!isTerminalStatus(job.status)) {
               job.status = 'cancelled';
               job.error = 'Client disconnected';
+              job.completedAtMs = job.completedAtMs ?? nowFn();
               job.abortController.abort(new Error('Client disconnected'));
             }
             if (listener) {
@@ -1251,6 +1337,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       },
       cancel() {
         closed = true;
+        cleanupClientAbort();
         if (listener) {
           job.subscribers.delete(listener);
           listener = null;
@@ -1258,6 +1345,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
         if (cancelOnDisconnectSignal && !isTerminalStatus(job.status)) {
           job.status = 'cancelled';
           job.error = 'Client disconnected';
+          job.completedAtMs = job.completedAtMs ?? nowFn();
           job.abortController.abort(new Error('Client disconnected'));
         }
       },
@@ -1431,9 +1519,25 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
         );
         fs.mkdirSync(stageDir, { recursive: true });
         try {
-          await extractSafeTarGz(archiveBytes, stageDir, {
+          const extractResult = await extractSafeTarGz(archiveBytes, stageDir, {
             maxUncompressedBytes,
           });
+
+          if (contentHash && extractResult.contentHash !== contentHash) {
+            fs.rmSync(stageDir, { recursive: true, force: true });
+            cacheManager.unpin(contentHash);
+            return {
+              ok: false,
+              response: jsonResponse(
+                {
+                  error:
+                    'Bad Request: uploaded archive contentHash does not match declared contentHash',
+                  code: 'HASH_MISMATCH',
+                },
+                400,
+              ),
+            };
+          }
 
           const targetWorkspaceDir = cacheManager.getWorkspacePath(contentHash);
           if (cacheManager.hasWorkspace(contentHash)) {
@@ -1541,6 +1645,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       artifacts: [],
       pinnedDerivedKey,
       unpinned: false,
+      terminalEventEmitted: false,
     };
 
     jobs.set(jobId, job);
@@ -1628,6 +1733,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       ? setInterval(() => {
           try {
             cacheManager.evict();
+            pruneExpiredJobs();
           } catch {
             // Best-effort periodic cleanup
           }
@@ -1771,15 +1877,21 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
 
         if (method === 'DELETE') {
           if (!isTerminalStatus(job.status)) {
+            const prevStatus = job.status;
             job.status = 'cancelled';
             job.error = 'Job cancelled by client';
+            job.completedAtMs = job.completedAtMs ?? nowFn();
             job.abortController.abort(new Error('Job cancelled by client'));
             emitJobEvent(job, {
               type: 'error',
               message: job.error,
               timestampMs: Date.now(),
             });
-            unpinJob(job);
+            // Only unpin queued jobs immediately; for running jobs, let executeJob()'s
+            // finally block release pins after backend / child processes terminate.
+            if (prevStatus === 'queued') {
+              unpinJob(job);
+            }
           }
           return jsonResponse(toJobStatusResponse(job), 200);
         }
@@ -1791,7 +1903,11 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
 
   const actualPort = server.port ?? port;
   const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
-  const url = `http://${displayHost}:${actualPort}`;
+  const urlHost =
+    displayHost.includes(':') && !displayHost.startsWith('[')
+      ? `[${displayHost}]`
+      : displayHost;
+  const url = `http://${urlHost}:${actualPort}`;
 
   const stop = (): void => {
     if (stopped) return;
@@ -1803,6 +1919,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       if (!isTerminalStatus(job.status)) {
         job.status = 'cancelled';
         job.error = 'Worker shutting down';
+        job.completedAtMs = job.completedAtMs ?? nowFn();
         job.abortController.abort(new Error('Worker shutting down'));
         unpinJob(job);
       }
@@ -1876,10 +1993,14 @@ export function parseWorkerArgs(
 
     if (WORKER_VALUE_FLAGS.has(arg)) {
       const next = cliArgs[i + 1];
-      if (next === undefined || next.startsWith('-')) {
+      const missing =
+        arg === '--token'
+          ? next === undefined || next === '--help' || next === '-h'
+          : next === undefined || next.startsWith('-');
+      if (missing) {
         throw new WorkerCommandError(`Missing value for ${arg}.\n${WORKER_USAGE}`);
       }
-      flagValues.set(arg, next);
+      flagValues.set(arg, next!);
       i++;
       continue;
     }

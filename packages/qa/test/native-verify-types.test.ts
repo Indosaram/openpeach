@@ -11,17 +11,19 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  ARCHIVE_EXCLUDE_PATTERNS,
   ArchiveSecurityError,
-  DEFAULT_PERFORMANCE_BUDGETS,
-  REMOTE_STREAM_CONTENT_TYPE,
   TAR_BLOCK_SIZE,
-  evaluatePerformanceBudgets,
   extractSafeTarGz,
   packFilteredProjectArchive,
+} from '../src/archive';
+import {
+  ARCHIVE_EXCLUDE_PATTERNS,
+  DEFAULT_PERFORMANCE_BUDGETS,
+  REMOTE_STREAM_CONTENT_TYPE,
+  evaluatePerformanceBudgets,
   type PerformanceBudgets,
   type PerformanceMetrics,
-} from '../src/index';
+} from '../src/native-verify-types';
 
 const tempDirs: string[] = [];
 
@@ -260,6 +262,7 @@ describe('archive: packFilteredProjectArchive & extractSafeTarGz', () => {
     const extracted = await extractSafeTarGz(tarGzBytes, extractDir);
     expect(extracted.fileCount).toBe(2);
     expect(extracted.uncompressedBytes).toBe(res1.uncompressedBytes);
+    expect(extracted.contentHash).toBe(res1.contentHash);
 
     expect(readFileSync(path.join(extractDir, 'src', 'App.swift'), 'utf8')).toBe(
       'import SwiftUI\nstruct App {}\n',
@@ -459,5 +462,55 @@ describe('archive: packFilteredProjectArchive & extractSafeTarGz', () => {
       name: 'ArchiveSecurityError',
       code: 'MALFORMED_TAR',
     });
+  });
+
+  test('rejects pre-existing leaf symlink overwrite and directory conflict without modifying target', async () => {
+    const destDir = makeTempDir('op-archive-sec-leaf-sym-');
+    const outsideDir = makeTempDir('op-archive-sec-outside-');
+    const targetFile = path.join(outsideDir, 'victim.txt');
+    writeFileSync(targetFile, 'ORIGINAL_SECRET', 'utf8');
+
+    // Pre-existing symlink at leaf target path inside destDir
+    symlinkSync(targetFile, path.join(destDir, 'overwrite.txt'));
+
+    const archive = craftRawTarGz([
+      { name: 'overwrite.txt', data: new TextEncoder().encode('PWNED') },
+    ]);
+
+    await expect(extractSafeTarGz(archive, destDir)).rejects.toMatchObject({
+      name: 'ArchiveSecurityError',
+      code: 'SYMLINK_FORBIDDEN',
+    });
+    expect(readFileSync(targetFile, 'utf8')).toBe('ORIGINAL_SECRET');
+
+    // Pre-existing directory conflicting with a regular file entry
+    const destDir2 = makeTempDir('op-archive-sec-dir-conflict-');
+    mkdirSync(path.join(destDir2, 'conflict'), { recursive: true });
+    const dirConflictArchive = craftRawTarGz([
+      { name: 'conflict', data: new TextEncoder().encode('file-over-dir') },
+    ]);
+    await expect(extractSafeTarGz(dirConflictArchive, destDir2)).rejects.toBeInstanceOf(
+      ArchiveSecurityError,
+    );
+  });
+
+  test('enforces maxEntries cap in Phase 1 before writing any file to disk', async () => {
+    const destDir = makeTempDir('op-archive-sec-maxentries-');
+    const archive = craftRawTarGz([
+      { name: 'f1.txt', data: new TextEncoder().encode('1') },
+      { name: 'f2.txt', data: new TextEncoder().encode('2') },
+      { name: 'f3.txt', data: new TextEncoder().encode('3') },
+    ]);
+
+    let caught: unknown;
+    try {
+      await extractSafeTarGz(archive, destDir, { maxEntries: 2 });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ArchiveSecurityError);
+    expect((caught as ArchiveSecurityError).code).toBe('UNCOMPRESSED_LIMIT');
+    expect(existsSync(path.join(destDir, 'f1.txt'))).toBe(false);
   });
 });

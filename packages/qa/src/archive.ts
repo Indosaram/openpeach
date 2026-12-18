@@ -31,6 +31,7 @@ import { ARCHIVE_EXCLUDE_PATTERNS } from './native-verify-types';
 
 export const TAR_BLOCK_SIZE = 512;
 export const DEFAULT_MAX_UNCOMPRESSED_BYTES = 500 * 1024 * 1024; // 500 MB
+export const DEFAULT_MAX_ENTRIES = 20_000;
 const USTAR_NAME_MAX_BYTES = 100;
 const USTAR_PREFIX_MAX_BYTES = 155;
 const USTAR_MAX_FILE_SIZE = 0o77777777777; // ~8 GiB USTAR octal limit
@@ -69,11 +70,13 @@ export interface PackArchiveResult {
 
 export interface ExtractArchiveOptions {
   maxUncompressedBytes?: number;
+  maxEntries?: number;
 }
 
 export interface ExtractArchiveResult {
   fileCount: number;
   uncompressedBytes: number;
+  contentHash: string;
 }
 
 interface CompiledExcludePattern {
@@ -528,6 +531,10 @@ export async function extractSafeTarGz(
   if (!Number.isFinite(maxUncompressedBytes) || maxUncompressedBytes <= 0) {
     throw new Error(`Invalid maxUncompressedBytes: ${maxUncompressedBytes}`);
   }
+  const maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES;
+  if (!Number.isFinite(maxEntries) || maxEntries <= 0) {
+    throw new Error(`Invalid maxEntries: ${maxEntries}`);
+  }
 
   if (tarGzBytes.byteLength === 0) {
     throw new ArchiveSecurityError('MALFORMED_TAR', 'Empty gzip input');
@@ -666,6 +673,12 @@ export async function extractSafeTarGz(
         mode,
         data,
       });
+      if (validatedEntries.length > maxEntries) {
+        throw new ArchiveSecurityError(
+          'UNCOMPRESSED_LIMIT',
+          `Archive entry count (${validatedEntries.length}) exceeds limit (${maxEntries})`,
+        );
+      }
       if (!isDir) {
         fileCount++;
       }
@@ -673,6 +686,8 @@ export async function extractSafeTarGz(
 
     offset = nextOffset;
   }
+
+  const contentHash = createHash('sha256').update(tarBytes).digest('hex');
 
   // Phase 2: Materialize validated entries into canonicalized destDir.
   mkdirSync(resolvedDest, { recursive: true });
@@ -690,6 +705,25 @@ export async function extractSafeTarGz(
     }
 
     if (entry.isDir) {
+      try {
+        const existingDirStat = lstatSync(targetPath);
+        if (existingDirStat.isSymbolicLink()) {
+          throw new ArchiveSecurityError(
+            'SYMLINK_FORBIDDEN',
+            `Refusing to extract directory over existing symlink: "${entry.relPosix}"`,
+          );
+        }
+        if (!existingDirStat.isDirectory()) {
+          throw new ArchiveSecurityError(
+            'PATH_TRAVERSAL',
+            `Refusing to extract directory over existing non-directory: "${entry.relPosix}"`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof ArchiveSecurityError) throw err;
+        if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err;
+      }
+
       mkdirSync(targetPath, { recursive: true });
       const realEntryDir = realpathSync(targetPath);
       if (realEntryDir !== realDest && !realEntryDir.startsWith(realDest + path.sep)) {
@@ -711,6 +745,25 @@ export async function extractSafeTarGz(
       );
     }
 
+    try {
+      const existingStat = lstatSync(targetPath);
+      if (existingStat.isSymbolicLink()) {
+        throw new ArchiveSecurityError(
+          'SYMLINK_FORBIDDEN',
+          `Refusing to overwrite existing symlink at "${entry.relPosix}"`,
+        );
+      }
+      if (!existingStat.isFile()) {
+        throw new ArchiveSecurityError(
+          'PATH_TRAVERSAL',
+          `Refusing to overwrite existing non-regular file at "${entry.relPosix}"`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof ArchiveSecurityError) throw err;
+      if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err;
+    }
+
     writeFileSync(targetPath, entry.data);
     chmodSync(targetPath, (entry.mode & 0o111) !== 0 ? 0o755 : 0o644);
   }
@@ -718,5 +771,6 @@ export async function extractSafeTarGz(
   return {
     fileCount,
     uncompressedBytes: cumulativeUncompressedBytes,
+    contentHash,
   };
 }

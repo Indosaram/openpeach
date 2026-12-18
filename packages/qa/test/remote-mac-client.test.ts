@@ -6,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -20,6 +21,7 @@ import {
 import {
   RemoteMacClientError,
   RemoteMacVerifyBackend,
+  toRemoteWorkspaceSubpath,
   validateSafeArtifactFilename,
 } from '../src/remote-mac-client';
 
@@ -955,6 +957,122 @@ describe('RemoteMacVerifyBackend', () => {
       } finally {
         server.stop(true);
       }
+    });
+  });
+
+  describe('R1 security & resilience regressions', () => {
+    test('toRemoteWorkspaceSubpath handles ..foo inside workspace without misclassifying as traversal', () => {
+      const dotdotDir = path.join(projectDir, '..foo');
+      mkdirSync(dotdotDir, { recursive: true });
+      const fileInDotDot = path.join(dotdotDir, 'session.oprec');
+      writeFileSync(fileInDotDot, '{}', 'utf8');
+
+      expect(toRemoteWorkspaceSubpath(projectDir, fileInDotDot)).toBe('..foo/session.oprec');
+      expect(toRemoteWorkspaceSubpath(projectDir, '..foo')).toBe('..foo');
+      expect(toRemoteWorkspaceSubpath(projectDir, '../outside.oprec')).toBe('../outside.oprec');
+    });
+
+    test('downloadArtifacts refuses to overwrite pre-existing leaf symlink in outDir', async () => {
+      const outsideTarget = path.join(tmpRoot, 'outside-victim.png');
+      writeFileSync(outsideTarget, 'ORIGINAL_CONTENT', 'utf8');
+      mkdirSync(outDir, { recursive: true });
+      symlinkSync(outsideTarget, path.join(outDir, 'screenshot.png'));
+
+      const report = makeSampleReport({
+        artifacts: { 'screenshot.png': '/srv/screenshot.png' },
+      });
+
+      const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? 'GET';
+        if (method === 'HEAD') return new Response(null, { status: 200 });
+        if (method === 'POST') {
+          return new Response(
+            JSON.stringify({ jobId: 'job-sym-art-1', status: 'running', cacheHit: true }),
+            { status: 202 },
+          );
+        }
+        if (method === 'GET' && url.pathname === '/v1/jobs/job-sym-art-1/stream') {
+          const line = JSON.stringify({
+            type: 'complete',
+            message: 'Done',
+            timestampMs: Date.now(),
+            report,
+          } satisfies NativeVerifyProgressEvent);
+          return new Response(makeChunkedStream([`${line}\n`]), { status: 200 });
+        }
+        if (method === 'GET' && url.pathname === '/v1/jobs/job-sym-art-1/artifacts/screenshot.png') {
+          return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+        }
+        throw new Error(`Unexpected request: ${method} ${url.pathname}`);
+      }) as typeof fetch;
+
+      const client = new RemoteMacVerifyBackend({
+        remoteUrl: 'http://127.0.0.1:4789',
+        token: TEST_TOKEN,
+        fetchImpl: mockFetch,
+        registerSigint: false,
+      });
+
+      let caught: unknown;
+      try {
+        await client.verify({ projectDir, platform: 'ios', profile: false, outDir });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(RemoteMacClientError);
+      expect((caught as RemoteMacClientError).code).toBe('ARTIFACT_SECURITY');
+      expect(readFileSync(outsideTarget, 'utf8')).toBe('ORIGINAL_CONTENT');
+    });
+
+    test('falls back once to multipart upload on TOCTOU cache eviction (HEAD 200 -> POST /v1/jobs 404)', async () => {
+      const postModes: string[] = [];
+      const report = makeSampleReport({ artifacts: {} });
+
+      const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? 'GET';
+
+        if (method === 'HEAD' && url.pathname.startsWith('/v1/cache/')) {
+          return new Response(null, { status: 200 });
+        }
+        if (method === 'POST' && url.pathname === '/v1/jobs') {
+          if (init?.body instanceof FormData) {
+            postModes.push('multipart');
+            return new Response(
+              JSON.stringify({ jobId: 'job-toctou-1', status: 'running', cacheHit: false }),
+              { status: 202 },
+            );
+          }
+          postModes.push('json');
+          return new Response(
+            JSON.stringify({ error: 'Workspace cache miss', code: 'CACHE_MISS' }),
+            { status: 404 },
+          );
+        }
+        if (method === 'GET' && url.pathname === '/v1/jobs/job-toctou-1/stream') {
+          const line = JSON.stringify({
+            type: 'complete',
+            message: 'Done',
+            timestampMs: Date.now(),
+            report,
+          } satisfies NativeVerifyProgressEvent);
+          return new Response(makeChunkedStream([`${line}\n`]), { status: 200 });
+        }
+        throw new Error(`Unexpected request: ${method} ${url.pathname}`);
+      }) as typeof fetch;
+
+      const client = new RemoteMacVerifyBackend({
+        remoteUrl: 'http://127.0.0.1:4789',
+        token: TEST_TOKEN,
+        fetchImpl: mockFetch,
+        registerSigint: false,
+      });
+
+      const res = await client.verify({ projectDir, platform: 'ios', profile: false, outDir });
+      expect(res.passed).toBe(true);
+      expect(postModes).toEqual(['json', 'multipart']);
     });
   });
 });
