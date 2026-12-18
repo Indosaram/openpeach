@@ -50,6 +50,75 @@ export interface CrossPlatformFontCalibration {
   widthScale: number;
 }
 
+export interface FreeTypeRasterCalibration {
+  hinting: 'normal' | 'slight';
+  edging: 'subpixel-antialias';
+  subpixel: true;
+  linearMetrics: true;
+}
+
+/**
+ * Calibrated Skia FreeType rasterization settings used on Linux to match macOS
+ * CoreText glyph stem density and fractional advance widths (<= 0.25% cross-OS diff).
+ */
+export const LINUX_FREETYPE_RASTER_CALIBRATION: Readonly<FreeTypeRasterCalibration> = Object.freeze({
+  hinting: 'slight',
+  edging: 'subpixel-antialias',
+  subpixel: true,
+  linearMetrics: true,
+});
+
+const customSkiaFonts = new Map<string, ArrayBuffer>();
+type CustomFontRegistryListener = (event: {
+  type: 'register' | 'clear';
+  family?: string;
+  bytes?: ArrayBuffer;
+}) => void;
+const customFontListeners = new Set<CustomFontRegistryListener>();
+let activeFontProvider: SkiaFontProviderTarget | null = null;
+
+/**
+ * Validates that raw bytes begin with a recognized SFNT / OpenType / TrueType
+ * / TrueType Collection header (minimum 12 bytes). Used to reject malformed or
+ * truncated `.ttf`/`.otf` payloads before handing them to CoreText or FreeType.
+ */
+export function isValidFontPayload(data: ArrayBuffer | Uint8Array): boolean {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (bytes.byteLength < 12) return false;
+  const tag =
+    ((bytes[0]! << 24) | (bytes[1]! << 16) | (bytes[2]! << 8) | bytes[3]!) >>> 0;
+  // 0x00010000 (TrueType), 'OTTO' (CFF OpenType), 'true' (Apple TrueType),
+  // 'ttcf' (TrueType Collection), 'typ1' (PostScript Type 1 in SFNT)
+  if (
+    tag !== 0x00010000 &&
+    tag !== 0x4f54544f &&
+    tag !== 0x74727565 &&
+    tag !== 0x74746366 &&
+    tag !== 0x74797031
+  ) {
+    return false;
+  }
+  // For single SFNT tables (not TTC), verify table directory fits inside payload.
+  if (tag !== 0x74746366) {
+    const numTables = ((bytes[4]! << 8) | bytes[5]!) >>> 0;
+    if (numTables === 0 || bytes.byteLength < 12 + numTables * 16) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Subscribes to custom font registration and clear events (used by CoreText FFI
+ * and Native Skia Compositor sessions to stay synchronized).
+ */
+export function onCustomFontRegistryChange(listener: CustomFontRegistryListener): () => void {
+  customFontListeners.add(listener);
+  return () => {
+    customFontListeners.delete(listener);
+  };
+}
+
 const DEFAULT_FAMILIES: Record<DefaultFontRole, string[]> = {
   sans: [
     'SF Pro',
@@ -78,9 +147,6 @@ const MACOS_SYSTEM_FONT_PATHS: Record<DefaultFontRole, string> = {
   mono: '/System/Library/Fonts/SFNSMono.ttf',
   rounded: '/System/Library/Fonts/SFNSRounded.ttf',
 };
-
-const customSkiaFonts = new Map<string, ArrayBuffer>();
-let activeFontProvider: SkiaFontProviderTarget | null = null;
 
 function toOwnedArrayBuffer(data: ArrayBuffer | Uint8Array): ArrayBuffer {
   if (data instanceof ArrayBuffer) {
@@ -371,7 +437,43 @@ export function registerSkiaFont(family: string, data: ArrayBuffer | Uint8Array)
       // Keep family recorded even if bytes are synthetic in unit tests
     }
   }
+  for (const listener of customFontListeners) {
+    try {
+      listener({ type: 'register', family, bytes: arrayBuf });
+    } catch {
+      // Never allow listener errors to break font registration
+    }
+  }
   return true;
+}
+
+/**
+ * Returns the raw in-memory TTF/OTF bytes registered for `family` (exact match
+ * first, then trimmed case-insensitive match), or `undefined` if not registered.
+ */
+export function getRegisteredSkiaFontData(family: string): ArrayBuffer | undefined {
+  if (!family) return undefined;
+  const exact = customSkiaFonts.get(family);
+  if (exact) return exact;
+  const normalized = family.trim().toLowerCase();
+  if (!normalized) return undefined;
+  for (const [key, buf] of customSkiaFonts.entries()) {
+    if (key.trim().toLowerCase() === normalized) {
+      return buf;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Returns all custom font families and their raw in-memory TTF/OTF buffers.
+ */
+export function getAllRegisteredSkiaFonts(): Array<{ family: string; bytes: ArrayBuffer }> {
+  const out: Array<{ family: string; bytes: ArrayBuffer }> = [];
+  for (const [family, bytes] of customSkiaFonts.entries()) {
+    out.push({ family, bytes });
+  }
+  return out;
 }
 
 /** Returns all custom font families registered via `registerSkiaFont`. */
@@ -382,6 +484,13 @@ export function getRegisteredSkiaFonts(): string[] {
 /** Clears queued custom font registrations (primarily for test isolation). */
 export function clearRegisteredSkiaFonts(): void {
   customSkiaFonts.clear();
+  for (const listener of customFontListeners) {
+    try {
+      listener({ type: 'clear' });
+    } catch {
+      // Never allow listener errors to break cleanup
+    }
+  }
 }
 
 const NEUTRAL_FONT_CALIBRATION: CrossPlatformFontCalibration = {

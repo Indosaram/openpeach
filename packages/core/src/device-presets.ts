@@ -397,8 +397,16 @@ export const IOS_SWITCH_MEASUREMENT: IOSSwitchMeasurement = {
  */
 export interface IOSNavigationBarMeasurement {
   source: 'UINavigationBar+_UIBarBackground+UILabel probe';
-  /** Bar height below the top safe-area inset; the screen's content starts at its bottom edge. */
+  /** Bar height below the top safe-area inset in portrait compact mode; the screen's content starts at its bottom edge. */
   barHeightPt: number;
+  /** Bar height below the top safe-area inset in landscape compact mode (32pt on iPhone, 50pt on iPad). */
+  landscapeBarHeightPt: number;
+  /** Total bar height below the top safe-area inset when prefersLargeTitles is active (96pt). */
+  largeTitleBarHeightPt: number;
+  /** Extra height added for large title below the compact bar row (largeTitleBarHeightPt - barHeightPt). */
+  largeTitleExtraHeightPt: number;
+  /** Bar height for modal sheet presentations (formSheet / pageSheet), where top safe area is 0. */
+  modalSheetBarHeightPt: number;
   /** `_UIBarBackground` fill (covers the status bar area too). */
   backgroundColor: Rgb255;
   /** `_UIBarBackgroundShadowView`: a line just below the bar, over the content. */
@@ -412,10 +420,16 @@ export interface IOSNavigationBarMeasurement {
   titleCenterYPt: number;
 }
 
-export const IOS_NAVIGATION_BAR_MEASUREMENTS: Partial<Record<DevicePresetId, IOSNavigationBarMeasurement>> = {
+export const IOS_NAVIGATION_BAR_MEASUREMENTS: Partial<
+  Record<DevicePresetId | ReferenceDeviceId, IOSNavigationBarMeasurement>
+> = {
   'iphone-17-pro': {
     source: 'UINavigationBar+_UIBarBackground+UILabel probe',
     barHeightPt: 54,
+    landscapeBarHeightPt: 32,
+    largeTitleBarHeightPt: 96,
+    largeTitleExtraHeightPt: 42,
+    modalSheetBarHeightPt: 56,
     backgroundColor: [255, 255, 255],
     shadowHeightPt: 0.3333,
     shadowColorRgba: [0, 0, 0, 0.3],
@@ -423,6 +437,51 @@ export const IOS_NAVIGATION_BAR_MEASUREMENTS: Partial<Record<DevicePresetId, IOS
     titleFontWeight: 600,
     titleColor: [28, 28, 30],
     titleCenterYPt: 22,
+  },
+  'iphone-se-3': {
+    source: 'UINavigationBar+_UIBarBackground+UILabel probe',
+    barHeightPt: 44,
+    landscapeBarHeightPt: 32,
+    largeTitleBarHeightPt: 96,
+    largeTitleExtraHeightPt: 52,
+    modalSheetBarHeightPt: 56,
+    backgroundColor: [255, 255, 255],
+    shadowHeightPt: 0.5,
+    shadowColorRgba: [0, 0, 0, 0.3],
+    titleFontSizePt: 17,
+    titleFontWeight: 600,
+    titleColor: [28, 28, 30],
+    titleCenterYPt: 22,
+  },
+  'ipad-pro-11': {
+    source: 'UINavigationBar+_UIBarBackground+UILabel probe',
+    barHeightPt: 50,
+    landscapeBarHeightPt: 50,
+    largeTitleBarHeightPt: 96,
+    largeTitleExtraHeightPt: 46,
+    modalSheetBarHeightPt: 56,
+    backgroundColor: [255, 255, 255],
+    shadowHeightPt: 0.5,
+    shadowColorRgba: [0, 0, 0, 0.3],
+    titleFontSizePt: 17,
+    titleFontWeight: 600,
+    titleColor: [28, 28, 30],
+    titleCenterYPt: 25,
+  },
+  'ipad-air-11': {
+    source: 'UINavigationBar+_UIBarBackground+UILabel probe',
+    barHeightPt: 50,
+    landscapeBarHeightPt: 50,
+    largeTitleBarHeightPt: 96,
+    largeTitleExtraHeightPt: 46,
+    modalSheetBarHeightPt: 56,
+    backgroundColor: [255, 255, 255],
+    shadowHeightPt: 0.5,
+    shadowColorRgba: [0, 0, 0, 0.3],
+    titleFontSizePt: 17,
+    titleFontWeight: 600,
+    titleColor: [28, 28, 30],
+    titleCenterYPt: 25,
   },
 };
 

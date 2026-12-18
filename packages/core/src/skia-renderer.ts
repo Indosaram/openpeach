@@ -36,6 +36,7 @@ import CanvasKitInit, {
 import {
   attachSkiaFontProvider,
   clearRegisteredSkiaFonts,
+  getRegisteredSkiaFontData,
   getRegisteredSkiaFonts,
   loadDefaultFonts,
   registerSkiaFont,
@@ -44,7 +45,11 @@ import {
 } from './font-registry.ts';
 import { resolveCanvasKitPaths } from './package-paths.ts';
 import { resolveSfSymbolPath } from './sf-symbols.ts';
-import { rasterizeTextWithCoreText, type CoreTextSpan } from './ffi.ts';
+import {
+  rasterizeTextWithCoreText,
+  registerCustomFontWithCoreText,
+  type CoreTextSpan,
+} from './ffi.ts';
 import { iosSystemTextBoxHeight } from './ios-system-font.ts';
 import {
   composeNodeTransform,
@@ -2220,8 +2225,36 @@ function drawNodeText(
         families[0] === 'SF Pro Rounded' ||
         families[0] === 'SF Mono';
       const disableSystemFonts = isTruthyEnvFlag(process.env.OPENPEACH_DISABLE_SYSTEM_FONTS);
+      const disableCoreText = isTruthyEnvFlag(process.env.OPENPEACH_DISABLE_CORETEXT);
+      let matchedCustomFamily: string | undefined;
+      if (!isSystemSF && !disableCoreText) {
+        for (const fam of families) {
+          if (
+            fam === 'SF Pro' ||
+            fam === 'SF Pro Text' ||
+            fam === 'SF Pro Display' ||
+            fam === 'SF Pro Rounded' ||
+            fam === 'SF Mono' ||
+            fam === 'sans-serif'
+          ) {
+            break;
+          }
+          const customBytes = getRegisteredSkiaFontData(fam);
+          if (customBytes && registerCustomFontWithCoreText(fam, customBytes)) {
+            matchedCustomFamily = fam;
+            break;
+          }
+        }
+      }
+      const useCoreTextForSystem = isSystemSF && !disableSystemFonts;
+      const useCoreTextForCustom = Boolean(matchedCustomFamily);
       let drewWithCoreText = false;
-      if (isSystemSF && !disableSystemFonts && !isFocusedInput && node.type !== 'TextInput') {
+      if (
+        !disableCoreText &&
+        (useCoreTextForSystem || useCoreTextForCustom) &&
+        !isFocusedInput &&
+        node.type !== 'TextInput'
+      ) {
         const rgbaCol = toSkiaColor(
           ck,
           isPlaceholder ? placeholderColor : style.color ?? '#1C1C1E',
@@ -2237,7 +2270,9 @@ function drawNodeText(
               ? 1
               : undefined;
         const baseWeight = resolveNumericFontWeight(style.fontWeight);
-        const defaultOpticalTracking = resolveAppleSystemTracking(fontSize);
+        const defaultOpticalTracking = useCoreTextForCustom
+          ? undefined
+          : resolveAppleSystemTracking(fontSize);
         const explicitTracking =
           typeof style.letterSpacing === 'number' && Number.isFinite(style.letterSpacing)
             ? defaultOpticalTracking !== undefined &&
@@ -2290,7 +2325,7 @@ function drawNodeText(
         const ctLineHeight =
           typeof style.lineHeight === 'number'
             ? style.lineHeight
-            : isVerticallyCentered
+            : !useCoreTextForCustom && isVerticallyCentered
               ? fontSize * 1.19
               : undefined;
         const ctBitmap = rasterizeTextWithCoreText({
@@ -2313,8 +2348,9 @@ function drawNodeText(
           lineHeight: ctLineHeight,
           letterSpacing: explicitTracking,
           maxLines: isSingleLineClip ? 1 : effectiveMaxLines,
-          isMonospace: families[0] === 'SF Mono',
-          isRounded: families[0] === 'SF Pro Rounded',
+          isMonospace: !useCoreTextForCustom && families[0] === 'SF Mono',
+          isRounded: !useCoreTextForCustom && families[0] === 'SF Pro Rounded',
+          customFontFamily: matchedCustomFamily,
           spans: isPlaceholder ? undefined : collectInlineTextSpans(node, baseWeight, display),
         });
         if (ctBitmap) {
@@ -2337,15 +2373,16 @@ function drawNodeText(
               const dstH = ctBitmap.heightPx / renderScale;
               let ctYOffset = yOffset;
               if (isVerticallyCentered) {
-                const sfLineH =
-                  typeof style.lineHeight === 'number' && style.lineHeight > 0
-                    ? style.lineHeight
-                    : fontSize * (fontSize >= 20 ? 1.18 : 1.19);
                 const visibleLines =
                   effectiveMaxLines && effectiveMaxLines > 0
                     ? Math.min(Math.max(1, skiaLines || 1), effectiveMaxLines)
                     : Math.max(1, skiaLines || 1);
-                const ctParaH = visibleLines * sfLineH;
+                const ctParaH =
+                  typeof style.lineHeight === 'number' && style.lineHeight > 0
+                    ? visibleLines * style.lineHeight
+                    : useCoreTextForCustom
+                      ? paraH
+                      : visibleLines * fontSize * (fontSize >= 20 ? 1.18 : 1.19);
                 ctYOffset =
                   padTop +
                   Math.floor(Math.max(0, (innerH - ctParaH) / 2) * renderScale) / renderScale;

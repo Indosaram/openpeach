@@ -737,4 +737,76 @@ final class UIKitTests: XCTestCase {
         back.isHidden = true
         XCTAssertTrue(root.hitTest(CGPoint(x: 50, y: 50)) === root)
     }
+
+    // MARK: - 9. iOS 27.2 UINavigationBar Metrics & Safe-Area Non-Double-Counting (GAP-6 / Task 17)
+
+    func testIOS27NavigationBarMetricsAndSafeAreaNonDoubleCounting() {
+        // Default UIScreen.main is iPhone 17 Pro (402x874 @3x, safeArea.top = 62)
+        XCTAssertEqual(UINavigationBar.standardHeight, 54)
+        XCTAssertEqual(UINavigationBar.classicCompactHeight, 44)
+        XCTAssertEqual(UINavigationBar.padStandardHeight, 50)
+        XCTAssertEqual(UINavigationBar.landscapeCompactHeight, 32)
+        XCTAssertEqual(UINavigationBar.modalSheetHeight, 56)
+        XCTAssertEqual(UINavigationBar.largeTitleTotalHeight, 96)
+
+        // Portrait compact on iPhone 17 Pro window: 62pt safeArea.top + 54pt bar = 116pt
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        let rootVC = UIViewController()
+        rootVC.title = "Otel"
+        let nav = UINavigationController(rootViewController: rootVC)
+        window.rootViewController = nav
+        window.makeKeyAndVisible()
+        nav.view.layoutIfNeeded()
+
+        XCTAssertEqual(nav.navigationBar.frame.origin.y, 62)
+        XCTAssertEqual(nav.navigationBar.frame.height, 54)
+        XCTAssertEqual(nav.navigationBar.frame.maxY, 116)
+        // Content starts at y = 116 and does NOT double-count top safe area
+        XCTAssertEqual(rootVC.view.superview?.frame.origin.y, 116)
+        XCTAssertEqual(rootVC.view.safeAreaInsets.top, 0)
+
+        // Large title: 62pt safeArea.top + 96pt bar = 158pt
+        nav.navigationBar.prefersLargeTitles = true
+        nav.view.setNeedsLayout()
+        nav.view.layoutIfNeeded()
+        XCTAssertEqual(nav.navigationBar.frame.height, 96)
+        XCTAssertEqual(nav.navigationBar.frame.maxY, 158)
+        XCTAssertEqual(rootVC.view.superview?.frame.origin.y, 158)
+        XCTAssertEqual(rootVC.view.safeAreaInsets.top, 0)
+
+        // Hidden nav bar: content starts at y = 0 and receives safeArea.top (62pt) once
+        nav.navigationBar.prefersLargeTitles = false
+        nav.isNavigationBarHidden = true
+        nav.view.layoutIfNeeded()
+        XCTAssertEqual(nav.navigationBar.frame.height, 0)
+        XCTAssertEqual(rootVC.view.superview?.frame.origin.y, 0)
+        XCTAssertEqual(rootVC.view.safeAreaInsets.top, 62)
+
+        // Transparent nav bar: bar overlays y = 62..116, content starts at y = 0 with safeArea.top = 62 once
+        nav.isNavigationBarHidden = false
+        nav.isNavigationBarTransparent = true
+        nav.view.layoutIfNeeded()
+        XCTAssertEqual(nav.navigationBar.frame.height, 54)
+        XCTAssertEqual(rootVC.view.superview?.frame.origin.y, 0)
+        XCTAssertEqual(rootVC.view.safeAreaInsets.top, 62)
+
+        // Modal formSheet / pageSheet: bar sits at y = 0 with height = 56pt, no status bar double-counting
+        nav.isNavigationBarTransparent = false
+        nav.modalPresentationStyle = .pageSheet
+        nav.view.setNeedsLayout()
+        nav.view.layoutIfNeeded()
+        XCTAssertEqual(nav.navigationBar.frame.origin.y, 0)
+        XCTAssertEqual(nav.navigationBar.frame.height, 56)
+        XCTAssertEqual(rootVC.view.superview?.frame.origin.y, 56)
+        XCTAssertEqual(rootVC.view.safeAreaInsets.top, 6) // 62 - 56 inside same window, or 0 in sheet window
+
+        // Standalone formSheet container (zero parent safeArea.top, like real iOS sheet presentation)
+        let sheetNav = UINavigationController(rootViewController: UIViewController())
+        sheetNav.modalPresentationStyle = .formSheet
+        sheetNav.view.frame = CGRect(x: 0, y: 0, width: 402, height: 760)
+        sheetNav.view.layoutIfNeeded()
+        XCTAssertEqual(sheetNav.navigationBar.frame.origin.y, 0)
+        XCTAssertEqual(sheetNav.navigationBar.frame.height, 56)
+        XCTAssertEqual(sheetNav.topViewController?.view.safeAreaInsets.top, 0)
+    }
 }

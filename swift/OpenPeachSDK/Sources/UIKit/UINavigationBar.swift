@@ -260,11 +260,71 @@ public extension UINavigationBarDelegate {
 /// Supports inline and large title bars, back button navigation, and left/right bar button items.
 @MainActor
 open class UINavigationBar: UIView {
-    public static let standardHeight: CGFloat = 44
-    public static let largeTitleExtraHeight: CGFloat = 52
+    /// iOS 27.2 compact `UINavigationBar` height on modern iPhones (e.g. iPhone 17 Pro: 54pt + 62pt safeArea.top = 116pt).
+    /// Explicitly distinct from JS `@react-navigation/elements` `ElementsHeader` (44pt).
+    public static let standardHeight: CGFloat = 54
+    /// Classic non-Dynamic-Island iPhone (e.g. iPhone SE) compact `UINavigationBar` height.
+    public static let classicCompactHeight: CGFloat = 44
+    /// iPadOS compact `UINavigationBar` height (portrait and landscape).
+    public static let padStandardHeight: CGFloat = 50
+    /// iPhone landscape compact vertical size class `UINavigationBar` height.
+    public static let landscapeCompactHeight: CGFloat = 32
+    /// Modal sheet (`pageSheet` / `formSheet`) `UINavigationBar` height (top safe area = 0).
+    public static let modalSheetHeight: CGFloat = 56
+    /// Large-title expansion height above `standardHeight` (`54 + 42 = 96pt`).
+    public static let largeTitleExtraHeight: CGFloat = 42
+    /// Total iOS 27.2 large-title `UINavigationBar` height below top safe area (`96pt`).
     public static let largeTitleTotalHeight: CGFloat = standardHeight + largeTitleExtraHeight
 
+    /// Returns the measured iOS 27.2 compact bar height for the given screen and presentation.
+    public static func compactHeight(
+        for screen: UIScreen = .main,
+        isModalSheet: Bool = false
+    ) -> CGFloat {
+        if isModalSheet {
+            return modalSheetHeight
+        }
+        if screen.traitCollection.userInterfaceIdiom == .pad {
+            return padStandardHeight
+        }
+        if screen.orientation.isLandscape || screen.traitCollection.verticalSizeClass == .compact {
+            return landscapeCompactHeight
+        }
+        if screen.safeAreaInsets.top <= 20 {
+            return classicCompactHeight
+        }
+        return standardHeight
+    }
+
+    /// Returns the measured iOS 27.2 bar height accounting for large titles, orientation, idiom, and modal sheets.
+    public static func barHeight(
+        for screen: UIScreen = .main,
+        isDisplayingLargeTitle: Bool,
+        isModalSheet: Bool = false
+    ) -> CGFloat {
+        if isModalSheet {
+            return modalSheetHeight
+        }
+        if isDisplayingLargeTitle {
+            if screen.traitCollection.userInterfaceIdiom == .phone &&
+                (screen.orientation.isLandscape || screen.traitCollection.verticalSizeClass == .compact) {
+                return landscapeCompactHeight
+            }
+            return largeTitleTotalHeight
+        }
+        return compactHeight(for: screen, isModalSheet: false)
+    }
+
     open weak var delegate: (any UINavigationBarDelegate)?
+
+    /// Set by `UINavigationController` when presented as `.pageSheet` or `.formSheet`.
+    open var isModalSheet: Bool = false {
+        didSet {
+            guard isModalSheet != oldValue else { return }
+            invalidateIntrinsicContentSize()
+            setNeedsLayout()
+        }
+    }
 
     open var prefersLargeTitles: Bool = false {
         didSet {
@@ -428,12 +488,20 @@ open class UINavigationBar: UIView {
     }
 
     open override var intrinsicContentSize: CGSize {
-        let h = isDisplayingLargeTitle ? Self.largeTitleTotalHeight : Self.standardHeight
+        let h = Self.barHeight(
+            for: .main,
+            isDisplayingLargeTitle: isDisplayingLargeTitle,
+            isModalSheet: isModalSheet
+        )
         return CGSize(width: UIView.noIntrinsicMetric, height: h)
     }
 
     open override func sizeThatFits(_ size: CGSize) -> CGSize {
-        let h = isDisplayingLargeTitle ? Self.largeTitleTotalHeight : Self.standardHeight
+        let h = Self.barHeight(
+            for: .main,
+            isDisplayingLargeTitle: isDisplayingLargeTitle,
+            isModalSheet: isModalSheet
+        )
         return CGSize(width: size.width, height: h)
     }
 
@@ -578,7 +646,7 @@ open class UINavigationBar: UIView {
         super.layoutSubviews()
         let w = bounds.width
         let h = bounds.height
-        let barRowH = min(Self.standardHeight, h)
+        let barRowH = min(Self.compactHeight(for: .main, isModalSheet: isModalSheet), h)
         let horizontalInset: CGFloat = 12
 
         // Back button
@@ -643,7 +711,8 @@ open class UINavigationBar: UIView {
             )
         }
 
-        // Hairline separator
-        separatorView.frame = CGRect(x: 0, y: max(0, h - 0.5), width: w, height: 0.5)
+        // Hairline separator (1px = 1 / scale: 0.3333pt @3x, 0.5pt @2x)
+        let hairline = 1.0 / max(1.0, UIScreen.main.scale)
+        separatorView.frame = CGRect(x: 0, y: max(0, h - hairline), width: w, height: hairline)
     }
 }

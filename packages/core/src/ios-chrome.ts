@@ -7,10 +7,17 @@
 
 import type { SceneNodeInput } from './scene.ts';
 import {
+  DEVICE_PRESETS,
+  IOS_NAVIGATION_BAR_MEASUREMENTS,
+  REFERENCE_DEVICE_METRICS,
+  UnknownDevicePresetError,
+  isDevicePresetId,
   resolveDevicePreset,
   type DevicePreset,
   type DevicePresetId,
   type HomeIndicatorTint,
+  type IOSNavigationBarMeasurement,
+  type ReferenceDeviceId,
 } from './device-presets.ts';
 
 const IPHONE_PRESET = resolveDevicePreset('iphone-17-pro');
@@ -1437,4 +1444,243 @@ export function buildDeviceChromeOverlay(options: DeviceChromeOptions = {}): Sce
   }
 
   return nodes;
+}
+
+// ============================================================================
+// iOS 27.2 Native UINavigationBar vs. JS @react-navigation/elements Header Metrics
+// ============================================================================
+
+/**
+ * JS `@react-navigation/elements` `getDefaultHeaderHeight` bar heights on iOS.
+ * Explicitly distinct from iOS 27.2 native `UINavigationBar` / `RNSScreenStackHeaderConfig`
+ * (`54pt` compact on `iphone-17-pro` + `62pt` safeArea.top = `116pt`).
+ */
+export const ELEMENTS_HEADER_BAR_HEIGHT_PT = 44;
+export const ELEMENTS_HEADER_LANDSCAPE_BAR_HEIGHT_PT = 32;
+export const ELEMENTS_HEADER_PAD_BAR_HEIGHT_PT = 50;
+export const ELEMENTS_HEADER_MODAL_BAR_HEIGHT_PT = 56;
+
+export type NavigationHeaderKind = 'native-uikit' | 'elements-js';
+export type NavigationHeaderPresentation =
+  | 'card'
+  | 'modal'
+  | 'fullScreenModal'
+  | 'transparentModal'
+  | 'containedModal'
+  | 'containedTransparentModal'
+  | 'formSheet'
+  | 'pageSheet';
+
+export interface NavigationHeaderMetricsOptions {
+  /** Device preset or reference device ID (defaults to 'iphone-17-pro', or inferred from viewport). */
+  deviceId?: DevicePresetId | ReferenceDeviceId;
+  /** Viewport dimensions used to infer device preset and/or orientation when omitted. */
+  viewport?: { width: number; height: number };
+  /** Explicit orientation override; if omitted, inferred from viewport.width > viewport.height. */
+  orientation?: 'portrait' | 'landscape';
+  /** Native UINavigationBar / RNSScreenStackHeaderConfig vs JS @react-navigation/elements Header. */
+  headerKind?: NavigationHeaderKind;
+  /** Whether the header is visible (default: true). When false, barHeightPt and totalHeightPt are 0. */
+  headerShown?: boolean;
+  /** Whether the header is transparent overlay over content (default: false). */
+  headerTransparent?: boolean;
+  /** Whether UINavigationBar large title is active (native-uikit only; default: false). */
+  largeTitle?: boolean;
+  /** Screen presentation style (default: 'card'). Modal sheets ('formSheet' | 'pageSheet') omit status-bar safeArea.top. */
+  presentation?: NavigationHeaderPresentation;
+  /** Optional explicit safe-area top inset override (e.g., remainingSafeArea.top in a Fabric shadow tree). */
+  safeAreaTopOverride?: number;
+}
+
+export interface NavigationHeaderMetrics {
+  deviceId: DevicePresetId | ReferenceDeviceId;
+  orientation: 'portrait' | 'landscape';
+  headerKind: NavigationHeaderKind;
+  headerShown: boolean;
+  headerTransparent: boolean;
+  largeTitle: boolean;
+  presentation: NavigationHeaderPresentation;
+  /** Device safe-area top inset for the resolved preset & orientation. */
+  deviceSafeAreaTopPt: number;
+  /** Safe-area top inset consumed by the header itself (0 for modal sheets or when headerShown is false). */
+  headerSafeAreaTopPt: number;
+  /** Bar height below headerSafeAreaTopPt (0 when headerShown is false). */
+  barHeightPt: number;
+  /** Total rendered header height (headerSafeAreaTopPt + barHeightPt; 0 when headerShown is false). */
+  totalHeightPt: number;
+  /** Vertical offset where screen content begins (0 when hidden or transparent; totalHeightPt when opaque). */
+  contentTopOffsetPt: number;
+  /** Remaining safe-area top inset propagated to child content without double-counting status bar height. */
+  contentSafeAreaTopPt: number;
+  /** Hairline shadow height below the bar (1 / scale). */
+  shadowHeightPt: number;
+  /** Title center Y relative to the bar's top edge (below headerSafeAreaTopPt). */
+  titleCenterYPt: number;
+}
+
+function isReferenceDeviceId(id: string): id is ReferenceDeviceId {
+  return id === 'iphone-se-3' || id === 'ipad-air-11';
+}
+
+function inferIOSDeviceIdFromViewport(viewport?: { width: number; height: number }): DevicePresetId | ReferenceDeviceId {
+  if (!viewport || !Number.isFinite(viewport.width) || !Number.isFinite(viewport.height)) {
+    return 'iphone-17-pro';
+  }
+  const shortEdge = Math.min(viewport.width, viewport.height);
+  const longEdge = Math.max(viewport.width, viewport.height);
+  if (shortEdge >= 700) {
+    return 'ipad-pro-11';
+  }
+  if (shortEdge <= 375 && longEdge <= 667) {
+    return 'iphone-se-3';
+  }
+  return 'iphone-17-pro';
+}
+
+function isPadDeviceId(id: DevicePresetId | ReferenceDeviceId): boolean {
+  return id === 'ipad-pro-11' || id === 'ipad-air-11';
+}
+
+/**
+ * Resolves iOS 27.2 navigation header geometry, keeping native `UINavigationBar` /
+ * `RNSScreenStackHeaderConfig` (`54pt` compact + `62pt` = `116pt` on iPhone 17 Pro)
+ * explicitly distinct from JS `@react-navigation/elements` `ElementsHeader` (`44pt` + `62pt` = `106pt`).
+ */
+export function resolveNavigationHeaderMetrics(
+  options: NavigationHeaderMetricsOptions = {},
+): NavigationHeaderMetrics {
+  const deviceId: DevicePresetId | ReferenceDeviceId =
+    options.deviceId !== undefined
+      ? options.deviceId
+      : inferIOSDeviceIdFromViewport(options.viewport);
+
+  let safeAreaPortraitTop: number;
+  let safeAreaLandscapeTop: number;
+  let scale: number;
+
+  if (isDevicePresetId(deviceId)) {
+    const preset = DEVICE_PRESETS[deviceId];
+    safeAreaPortraitTop = preset.safeArea.top;
+    safeAreaLandscapeTop = preset.safeAreaLandscape.top;
+    scale = preset.scale;
+  } else if (isReferenceDeviceId(deviceId)) {
+    const ref = REFERENCE_DEVICE_METRICS[deviceId];
+    safeAreaPortraitTop = ref.safeArea.top;
+    safeAreaLandscapeTop = ref.safeAreaLandscape.top;
+    scale = ref.scale;
+  } else {
+    throw new UnknownDevicePresetError(String(deviceId));
+  }
+
+  const orientation: 'portrait' | 'landscape' =
+    options.orientation ??
+    (options.viewport && options.viewport.width > options.viewport.height ? 'landscape' : 'portrait');
+  const headerKind: NavigationHeaderKind = options.headerKind ?? 'native-uikit';
+  const headerShown = options.headerShown !== false;
+  const headerTransparent = options.headerTransparent === true;
+  const largeTitle = headerKind === 'native-uikit' && options.largeTitle === true;
+  const presentation: NavigationHeaderPresentation = options.presentation ?? 'card';
+  const isSheetModal = presentation === 'formSheet' || presentation === 'pageSheet';
+  const isPad = isPadDeviceId(deviceId);
+
+  const rawSafeTop =
+    options.safeAreaTopOverride !== undefined && Number.isFinite(options.safeAreaTopOverride)
+      ? Math.max(0, options.safeAreaTopOverride)
+      : orientation === 'landscape'
+        ? safeAreaLandscapeTop
+        : safeAreaPortraitTop;
+  const deviceSafeAreaTopPt = rawSafeTop;
+
+  const measurement: IOSNavigationBarMeasurement =
+    IOS_NAVIGATION_BAR_MEASUREMENTS[deviceId] ??
+    IOS_NAVIGATION_BAR_MEASUREMENTS['iphone-17-pro']!;
+
+  const shadowHeightPt = Number((1 / Math.max(1, scale)).toFixed(4));
+
+  if (!headerShown) {
+    return {
+      deviceId,
+      orientation,
+      headerKind,
+      headerShown: false,
+      headerTransparent,
+      largeTitle,
+      presentation,
+      deviceSafeAreaTopPt,
+      headerSafeAreaTopPt: 0,
+      barHeightPt: 0,
+      totalHeightPt: 0,
+      contentTopOffsetPt: 0,
+      contentSafeAreaTopPt: isSheetModal ? 0 : deviceSafeAreaTopPt,
+      shadowHeightPt: 0,
+      titleCenterYPt: 0,
+    };
+  }
+
+  const headerSafeAreaTopPt = isSheetModal ? 0 : deviceSafeAreaTopPt;
+
+  let barHeightPt: number;
+  if (isSheetModal) {
+    barHeightPt =
+      headerKind === 'elements-js'
+        ? ELEMENTS_HEADER_MODAL_BAR_HEIGHT_PT
+        : measurement.modalSheetBarHeightPt;
+  } else if (headerKind === 'elements-js') {
+    if (isPad) {
+      barHeightPt = ELEMENTS_HEADER_PAD_BAR_HEIGHT_PT;
+    } else if (orientation === 'landscape') {
+      barHeightPt = ELEMENTS_HEADER_LANDSCAPE_BAR_HEIGHT_PT;
+    } else {
+      barHeightPt = ELEMENTS_HEADER_BAR_HEIGHT_PT;
+    }
+  } else {
+    // Native iOS 27.2 UINavigationBar / RNSScreenStackHeaderConfig
+    if (orientation === 'landscape') {
+      barHeightPt =
+        isPad && largeTitle
+          ? measurement.largeTitleBarHeightPt
+          : measurement.landscapeBarHeightPt;
+    } else if (largeTitle) {
+      barHeightPt = measurement.largeTitleBarHeightPt;
+    } else {
+      barHeightPt = measurement.barHeightPt;
+    }
+  }
+
+  const totalHeightPt = headerSafeAreaTopPt + barHeightPt;
+  const contentTopOffsetPt = headerTransparent ? 0 : totalHeightPt;
+  // Never double-count deviceSafeAreaTopPt:
+  // - Opaque header consumes safeArea.top -> contentSafeAreaTopPt = 0
+  // - Modal sheet sits below status bar -> contentSafeAreaTopPt = 0
+  // - Transparent header overlays y=0..totalHeightPt without pushing content -> content receives deviceSafeAreaTopPt once
+  const contentSafeAreaTopPt = isSheetModal
+    ? 0
+    : headerTransparent
+      ? deviceSafeAreaTopPt
+      : 0;
+
+  const titleCenterYPt =
+    headerKind === 'elements-js'
+      ? barHeightPt / 2
+      : orientation === 'landscape' && !isPad
+        ? barHeightPt / 2
+        : measurement.titleCenterYPt;
+
+  return {
+    deviceId,
+    orientation,
+    headerKind,
+    headerShown: true,
+    headerTransparent,
+    largeTitle,
+    presentation,
+    deviceSafeAreaTopPt,
+    headerSafeAreaTopPt,
+    barHeightPt,
+    totalHeightPt,
+    contentTopOffsetPt,
+    contentSafeAreaTopPt,
+    shadowHeightPt,
+    titleCenterYPt,
+  };
 }

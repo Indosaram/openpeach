@@ -24,3 +24,44 @@ export function iosSystemTextBoxHeight(lineCount: number, fontSize: number, pixe
   const { ascender, descender, unitsPerEm } = IOS_SYSTEM_FONT_VERTICAL_METRICS;
   return Math.ceil((lineCount * fontSize * (ascender + descender) * pixelScale) / unitsPerEm) / pixelScale;
 }
+
+/**
+ * Computes iOS `UIFont` / `RCTApplyBaselineOffset` vertical line step and first-line baseline
+ * offset from a custom font's CoreText/TrueType ascent, descent, and leading (all positive in pt).
+ *
+ * Unlike system SF Pro (where macOS `SFNS.ttf` differs from iOS `SFUI.ttf`), custom TTF/OTF
+ * fonts carry identical `hhea`/`OS/2` metrics on macOS and iOS Simulator, so their own
+ * CoreText metrics are authoritative.
+ */
+export function computeCustomFontLineMetrics(
+  ascentPt: number,
+  descentPt: number,
+  leadingPt: number,
+  explicitLineHeightPt?: number
+): { naturalLineHeight: number; lineStep: number; firstBaseline: number } {
+  const asc = Math.max(0, Number.isFinite(ascentPt) ? ascentPt : 0);
+  const desc = Math.max(0, Number.isFinite(descentPt) ? descentPt : 0);
+  const lead = Math.max(0, Number.isFinite(leadingPt) ? leadingPt : 0);
+  const naturalLineHeight = asc + desc + lead;
+  if (
+    typeof explicitLineHeightPt === 'number' &&
+    Number.isFinite(explicitLineHeightPt) &&
+    explicitLineHeightPt > 0
+  ) {
+    const firstBaseline =
+      explicitLineHeightPt >= naturalLineHeight
+        ? (explicitLineHeightPt + asc - desc) / 2
+        : explicitLineHeightPt - desc;
+    return {
+      naturalLineHeight,
+      lineStep: explicitLineHeightPt,
+      firstBaseline,
+    };
+  }
+  return {
+    naturalLineHeight,
+    lineStep: naturalLineHeight,
+    firstBaseline: asc,
+  };
+}
+
