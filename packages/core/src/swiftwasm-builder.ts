@@ -23,6 +23,7 @@ import {
   type SwiftPipeline,
 } from './swiftui-project-scanner.ts';
 import { OP_WASM_EXPORTS } from './scene-commit-format.ts';
+import { generateAssetSymbolsSwift } from './xcassets-codegen.ts';
 
 const DEFAULT_WORKSPACE_ROOT = path.resolve(import.meta.dir, '../../..');
 const DEFAULT_SWIFT_SDK = 'swift-6.4.3-RELEASE_wasm';
@@ -2857,10 +2858,20 @@ function collectFilesRecursive(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-function sanitizeSwiftSourceForWasm(raw: string, pipeline: SwiftPipeline): string {
+function sanitizeSwiftSourceForWasm(
+  raw: string,
+  pipeline: SwiftPipeline,
+  isPrimaryEntryFile = true
+): string {
   let transformed = raw;
   if (pipeline === 'legacy') {
     transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
+  } else if (!isPrimaryEntryFile) {
+    // Isolate multi-target secondary @main / @UIApplicationMain attributes in ephemeral copies.
+    transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
+    if (transformed.includes('@UIApplicationMain')) {
+      transformed = transformed.replace(/@UIApplicationMain\b/g, '/* @UIApplicationMain */');
+    }
   } else if (raw.includes('@UIApplicationMain')) {
     transformed = raw.replace(/@UIApplicationMain\b/g, '@main');
   }
@@ -2997,14 +3008,31 @@ function syncAppSources(
 
   const expectedFiles = new Set<string>();
   const stagedEntries = computeStagedSwiftRelativePaths(scan.rootDir, appSwiftSources);
+  const primaryEntryResolved = scan.entryFile ? path.resolve(scan.entryFile) : null;
 
   for (const entry of stagedEntries) {
     const destPath = path.join(appSourcesRoot, entry.stagedRelPosix);
     expectedFiles.add(destPath);
 
     const raw = fs.readFileSync(entry.absSrc, 'utf8');
-    const transformed = sanitizeSwiftSourceForWasm(raw, pipeline);
+    const isPrimaryEntryFile =
+      primaryEntryResolved === null || path.resolve(entry.absSrc) === primaryEntryResolved;
+    const transformed = sanitizeSwiftSourceForWasm(raw, pipeline, isPrimaryEntryFile);
     writeFileIfChanged(destPath, transformed);
+  }
+
+  // Emit Xcode 15/16-compatible GeneratedAssetSymbols.swift from scanned .xcassets catalogs
+  const generatedAssetsSwift = generateAssetSymbolsSwift(
+    {
+      assetColorsets: scan.assetColorsets ?? [],
+      assetImagesets: scan.assetImagesets ?? [],
+    },
+    { pipeline }
+  );
+  if (generatedAssetsSwift !== null) {
+    const generatedAssetsPath = path.join(appSourcesRoot, 'GeneratedAssetSymbols.swift');
+    expectedFiles.add(generatedAssetsPath);
+    writeFileIfChanged(generatedAssetsPath, generatedAssetsSwift);
   }
 
   // Remove any stale Swift files that no longer exist in the scanned project

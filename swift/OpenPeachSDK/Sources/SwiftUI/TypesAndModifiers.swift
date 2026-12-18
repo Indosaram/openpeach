@@ -82,13 +82,14 @@ public struct Color: ShapeStyle, Equatable, Hashable, Sendable {
     }
 
     public init(_ name: String, bundle: Bundle? = nil) {
-        _ = (name, bundle)
-        self.uiColor = .label
+        _ = bundle
+        self.uiColor = UIColor._openPeachResolveNamedColor(name) ?? .label
     }
 
     public init(_ resource: ColorResource) {
-        _ = resource
-        self.uiColor = .label
+        self.uiColor = resource._openPeachColor
+            ?? UIColor._openPeachResolveNamedColor(resource.name)
+            ?? .label
     }
 
     public init(cgColor: CGColor) {
@@ -458,10 +459,20 @@ public struct ImageResource: Equatable, Hashable, Sendable {
 @dynamicMemberLookup
 public struct ColorResource: Equatable, Hashable, Sendable {
     public let name: String
+    public let _openPeachColor: UIColor?
 
-    public init(name: String, bundle: Bundle = .main) {
+    public init(name: String, bundle: Bundle = .main, _openPeachColor: UIColor? = nil) {
         _ = bundle
         self.name = name
+        self._openPeachColor = _openPeachColor
+    }
+
+    public static func == (lhs: ColorResource, rhs: ColorResource) -> Bool {
+        lhs.name == rhs.name
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
     }
 
     public static subscript(dynamicMember name: String) -> ColorResource {

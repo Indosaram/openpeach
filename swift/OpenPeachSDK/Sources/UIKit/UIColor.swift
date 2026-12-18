@@ -50,6 +50,38 @@ open class UIColor: Equatable, Hashable, @unchecked Sendable, _CTTextColor {
         self.storage = .dynamic(dynamicProvider)
     }
 
+    // MARK: - Asset Catalog Named Colors
+
+    private nonisolated(unsafe) static var _openPeachNamedColors: [String: UIColor] = [:]
+
+    public static func _openPeachRegisterNamedColor(_ name: String, color: UIColor) {
+        _openPeachNamedColors[name] = color
+    }
+
+    public static func _openPeachResolveNamedColor(_ name: String) -> UIColor? {
+        _openPeachNamedColors[name]
+    }
+
+    public convenience init?(named name: String) {
+        self.init(named: name, in: nil, compatibleWith: nil)
+    }
+
+    public convenience init?(
+        named name: String,
+        in bundle: Bundle?,
+        compatibleWith traitCollection: UITraitCollection?
+    ) {
+        _ = bundle
+        guard let registered = Self._openPeachNamedColors[name] else { return nil }
+        if let traitCollection {
+            self.init(cgColor: registered.resolvedColor(with: traitCollection).cgColor)
+        } else {
+            self.init(dynamicProvider: { traits in
+                registered.resolvedColor(with: traits)
+            })
+        }
+    }
+
     private static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
         UIColor { traits in
             traits.userInterfaceStyle == .dark ? dark : light

@@ -367,6 +367,34 @@ export type {
 } from './swiftui-project-scanner.ts';
 
 export {
+  sanitizeSwiftAssetIdentifier,
+  sanitizeSwiftNamespaceIdentifier,
+  readCatalogProvidesNamespace,
+  parseColorset,
+  generateAssetSymbolsSwift,
+} from './xcassets-codegen.ts';
+export type {
+  AssetColorSpace,
+  AssetColorAppearance,
+  ScannedAssetColorComponents,
+  ScannedAssetColorVariant,
+  ScannedAssetColorset,
+  AssetSymbolImageInput,
+  AssetSymbolCodegenInput,
+  AssetSymbolCodegenOptions,
+} from './xcassets-codegen.ts';
+
+export {
+  parsePbxprojTargets,
+  classifyNonAppMainEntryFile,
+} from './xcode-targets.ts';
+export type {
+  XcodeTargetKind,
+  ParsedXcodeTarget,
+  ParsedXcodeTargetsResult,
+} from './xcode-targets.ts';
+
+export {
   SHARED_SWIFTWASM_CACHE_ENV,
   DEFAULT_SWIFTWASM_COMPILER_FLAGS,
   CORE_SDK_TARGETS,
