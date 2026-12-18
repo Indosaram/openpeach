@@ -92,6 +92,7 @@ export type {
   VectorGroupOp,
   VectorDrawOp,
   VectorDrawList,
+  KeyboardAvoidingConfig,
   SceneNodeProps,
   GridAlignItems,
   GridTrackSpec,
@@ -171,6 +172,28 @@ export type {
   KeyInputPayload,
   KeyHandleResult,
 } from './focus-manager.ts';
+
+export {
+  IOS_KEYBOARD_PORTRAIT_HEIGHT,
+  IOS_KEYBOARD_LANDSCAPE_HEIGHT,
+  VIRTUAL_KEYBOARD_ROOT_TEST_ID,
+  computeVirtualKeyboardHeight,
+  computeVirtualKeyboardFrame,
+  isVirtualKeyboardNodeTestId,
+  resolveVirtualKeyboardKeyTap,
+  buildVirtualKeyboardOverlay,
+  globalVirtualKeyboardController,
+} from './virtual-keyboard.ts';
+export type {
+  VirtualKeyboardMode,
+  VirtualKeyboardState,
+  VirtualKeyboardOverlayOptions,
+  VirtualKeyboardKeyAction,
+  KeyboardEventName,
+  KeyboardCoordinates,
+  KeyboardEventPayload,
+  KeyboardControllerListener,
+} from './virtual-keyboard.ts';
 
 export {
   DEVICE_PRESETS,

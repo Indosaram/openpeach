@@ -392,6 +392,8 @@ internal struct _OpenPeachRenderContext {
     weak var matchedGeometrySink: _MatchedGeometryRenderSink? = nil
     weak var anchorCoordinateView: UIView? = nil
     weak var reconciler: _ViewReconciler? = nil
+    var keyboardInsetBottom: CGFloat = 0
+    var ignoresKeyboardSafeArea: Bool = false
 
     var structuralPath: String {
         get { structuralID.pathKey }
@@ -436,6 +438,7 @@ internal struct _RenderedNode {
     var layoutPriority: Double = 0
     var layoutValues: [ObjectIdentifier: Any] = [:]
     var viewSpacing: ViewSpacing = ViewSpacing()
+    var ignoresKeyboardSafeArea: Bool = false
 }
 
 // MARK: - Dynamic Property Binding
@@ -2562,8 +2565,10 @@ open class _UIHostingView<Content: View>: UIView {
     private var _needsFullRender: Bool = true
     private var _dirtyObservationIDs: Set<StructuralID> = []
     private var _renderedRootView: UIView?
+    private var _renderedRootIgnoresKeyboard: Bool = false
     private var _pendingAnimation: Animation?
     private var _hasPendingAnimation: Bool = false
+    nonisolated(unsafe) private var _keyboardObservers: [NSObjectProtocol] = []
     public private(set) var renderCount: Int = 0
     public private(set) var lastReconciliationMetrics = _ReconciliationMetrics()
 
@@ -2571,7 +2576,34 @@ open class _UIHostingView<Content: View>: UIView {
         self.rootView = rootView
         super.init(frame: UIScreen.main.bounds)
         backgroundColor = .systemBackground
+        let center = NotificationCenter.default
+        let showObs = center.addObserver(
+            forName: UIResponder.keyboardWillShowNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?._invalidateTree()
+            }
+        }
+        let hideObs = center.addObserver(
+            forName: UIResponder.keyboardWillHideNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?._invalidateTree()
+            }
+        }
+        _keyboardObservers = [showObs, hideObs]
         setNeedsLayout()
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for observer in _keyboardObservers {
+            center.removeObserver(observer)
+        }
     }
 
     internal func _invalidateTree() {
@@ -2599,7 +2631,11 @@ open class _UIHostingView<Content: View>: UIView {
         if _needsRender || _renderedRootView == nil {
             _renderTree()
         } else if let rendered = _renderedRootView {
-            let origin = _alignedOrigin(childSize: rendered.frame.size, containerSize: bounds.size, alignment: .center)
+            let kbHeight: CGFloat = UIKeyboardState.shared.isVisible ? UIKeyboardState.shared.keyboardHeight : 0
+            let containerSize = (kbHeight > 0 && !_renderedRootIgnoresKeyboard)
+                ? CGSize(width: bounds.size.width, height: max(0, bounds.size.height - kbHeight))
+                : bounds.size
+            let origin = _alignedOrigin(childSize: rendered.frame.size, containerSize: containerSize, alignment: .center)
             _setFrameIfChanged(rendered, to: CGRect(origin: origin, size: rendered.frame.size))
             rendered.layoutIfNeeded()
         }
@@ -2714,13 +2750,15 @@ open class _UIHostingView<Content: View>: UIView {
         }
 
         let targetSize = bounds.size == .zero ? UIScreen.main.bounds.size : bounds.size
+        let kbHeight: CGFloat = UIKeyboardState.shared.isVisible ? UIKeyboardState.shared.keyboardHeight : 0
+        let safeSize = CGSize(width: targetSize.width, height: max(0, targetSize.height - kbHeight))
         let sink = _NavigationMetadataSink()
         let transitionSink = _TransitionRenderSink()
         let preferenceSink = _PreferenceRenderSink()
         let matchedGeometrySink = _MatchedGeometryRenderSink()
         let previousMounted = _stateStore.mountedTransitions
-        let context = _makeRenderContext(
-            proposedSize: targetSize,
+        var context = _makeRenderContext(
+            proposedSize: safeSize,
             sink: sink,
             activeAnimation: renderAnim,
             isInitialRender: renderCount == 0,
@@ -2731,6 +2769,7 @@ open class _UIHostingView<Content: View>: UIView {
             isFullRender: isFull,
             dirtyObservationIDs: isFull ? [] : pendingDirtyIDs
         )
+        context.keyboardInsetBottom = kbHeight
 
         _reconciler.beginPass()
         _stateStore.beginRenderPass()
@@ -2782,7 +2821,8 @@ open class _UIHostingView<Content: View>: UIView {
             _collectViewSubtreeIDs(rec.view, into: &exitingViewIDs)
         }
 
-        let origin = _alignedOrigin(childSize: node.size, containerSize: targetSize, alignment: .center)
+        let alignmentContainer = (kbHeight > 0 && !node.ignoresKeyboardSafeArea) ? safeSize : targetSize
+        let origin = _alignedOrigin(childSize: node.size, containerSize: alignmentContainer, alignment: .center)
         _setFrameIfChanged(node.view, to: CGRect(origin: origin, size: node.size))
         _reconcileSubviews(of: self, desired: [node.view], preserve: exitingViewIDs)
         node.view.layoutIfNeeded()
@@ -2793,6 +2833,7 @@ open class _UIHostingView<Content: View>: UIView {
             renderAnimation: renderAnim
         )
         _renderedRootView = node.view
+        _renderedRootIgnoresKeyboard = node.ignoresKeyboardSafeArea
 
         // Deterministic eviction of unmounted state boxes, Combine subscriptions, and UIViews/CALayers.
         let stateEviction = _stateStore.endRenderPass()

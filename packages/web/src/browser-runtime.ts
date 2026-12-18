@@ -37,6 +37,15 @@ import {
   resolveToolbarPreset,
 } from './inspector-controller.ts';
 import { FocusManager, findNodeByFocusKey, findNodeKeyInTree, isFocusableNode } from '../../core/src/focus-manager.ts';
+import {
+  buildVirtualKeyboardOverlay,
+  computeVirtualKeyboardFrame,
+  computeVirtualKeyboardHeight,
+  globalVirtualKeyboardController,
+  isVirtualKeyboardNodeTestId,
+  resolveVirtualKeyboardKeyTap,
+  type VirtualKeyboardMode,
+} from '../../core/src/virtual-keyboard.ts';
 import { GestureRecognizer } from '../../core/src/gestures.ts';
 import {
   applyRubberBandDrag,
@@ -1570,6 +1579,8 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
   const rowGap = 8;
 
   const focusManager = new FocusManager();
+  let kbdShifted = false;
+  let kbdMode: VirtualKeyboardMode = 'letters';
   const nav = new NavigationStackController(C1_NAV_ROUTES[0]!);
   const tabCtrl = new TabViewController(C1_TABS, 'explore');
   const scrollController = createBrowserScrollController({
@@ -2270,6 +2281,21 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
             }) as unknown as SceneNodeInput[]),
           ];
 
+    const keyboardVisible = focusManager.focusedNodeKey !== null && !modalOpen && !alertOpen;
+    const keyboardHeight = keyboardVisible ? computeVirtualKeyboardHeight(width, height) : 0;
+    const keyboardFrame = computeVirtualKeyboardFrame(width, height, keyboardVisible);
+    const virtualKeyboardNodes: SceneNodeInput[] = keyboardVisible
+      ? [
+          buildVirtualKeyboardOverlay({
+            width,
+            height,
+            colorScheme: theme.colorScheme,
+            shifted: kbdShifted,
+            mode: kbdMode,
+          }),
+        ]
+      : [];
+
     const root: SceneNodeInput = {
       type: 'View',
       testID: 'c1-showcase-root',
@@ -2285,6 +2311,13 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         navBar,
         {
           type: 'View',
+          props: {
+            keyboardAvoiding: {
+              behavior: 'padding',
+              enabled: true,
+              keyboardVerticalOffset: 0,
+            },
+          },
           style: {
             width,
             height: Math.max(200, height - statusBarHeight - navBarHeight - IOS_TAB_BAR_HEIGHT),
@@ -2293,11 +2326,20 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
           children: [bodyNode],
         },
         tabBar as unknown as SceneNodeInput,
+        ...virtualKeyboardNodes,
         ...overlays,
       ],
     };
 
-    const laidOut = computeLayout(root, { x: 0, y: 0, width, height }, { theme });
+    const laidOut = computeLayout(
+      root,
+      { x: 0, y: 0, width, height },
+      {
+        theme,
+        keyboardFrame: keyboardVisible ? keyboardFrame : undefined,
+        keyboardHeight,
+      }
+    );
     focusManager.syncNodeFocusProps(laidOut);
     lastLayoutTree = laidOut;
     const accessibilityTree = buildAccessibilityTree(laidOut);
@@ -2306,6 +2348,9 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         activeTabId,
         navDepth: nav.depth,
         searchText,
+        keyboardVisible,
+        kbdShifted,
+        kbdMode,
         scrollY: Math.round(scrollY),
         modalOpen,
         alertOpen,
@@ -2330,6 +2375,9 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
         navPath: nav.path,
         searchText,
         inputFocused: focusManager.focusedTestID === 'c1-search-input',
+        keyboardVisible,
+        keyboardHeight,
+        keyboardFrame,
         scrollY: Math.round(scrollY),
         virtualRenderedCount,
         virtualTotalCount,
@@ -2428,6 +2476,32 @@ export async function createBrowserC1ShowcaseRuntime(options?: {
           n.onPress({ x, y, frameNumber });
           return buildScene();
         }
+      }
+      return buildScene();
+    }
+
+    // Virtual iOS keyboard overlay key handling (keeps TextInput focused)
+    if (hitAncestors.some((n) => isVirtualKeyboardNodeTestId(n.testID))) {
+      for (const n of hitAncestors) {
+        const action = resolveVirtualKeyboardKeyTap(n.testID, { shifted: kbdShifted });
+        if (!action) continue;
+        const now = Date.now();
+        if (action.type === 'insertText') {
+          focusManager.handleKeyDown(currentFocused, { key: action.text }, now);
+          if (kbdShifted) kbdShifted = false;
+        } else if (action.type === 'backspace') {
+          focusManager.handleKeyDown(currentFocused, { key: 'Backspace' }, now);
+        } else if (action.type === 'return') {
+          focusManager.handleKeyDown(currentFocused, { key: 'Enter' }, now);
+        } else if (action.type === 'dismiss') {
+          focusManager.blur(currentFocused);
+          kbdShifted = false;
+        } else if (action.type === 'shift') {
+          kbdShifted = !kbdShifted;
+        } else if (action.type === 'toggleMode') {
+          kbdMode = kbdMode === 'letters' ? 'numbers' : 'letters';
+        }
+        return buildScene();
       }
       return buildScene();
     }
@@ -4590,6 +4664,9 @@ export async function createBrowserReactNativeAppRuntime(
   let scrollY = 0;
   let lastLayoutTree: any = null;
   let lastResult: BrowserRenderResult | null = null;
+  const focusManager = new FocusManager();
+  let kbdShifted = false;
+  let kbdMode: VirtualKeyboardMode = 'letters';
   const listeners = new Set<(res: BrowserRenderResult) => void>();
   if (typeof options.onFrame === 'function') {
     listeners.add(options.onFrame);
@@ -4631,6 +4708,21 @@ export async function createBrowserReactNativeAppRuntime(
       style: getStatusBarStyleForColorScheme(theme.colorScheme),
     });
 
+    const keyboardVisible = focusManager.focusedNodeKey !== null;
+    const keyboardFrame = computeVirtualKeyboardFrame(width, height, keyboardVisible);
+    const keyboardHeight = keyboardVisible ? keyboardFrame.height : 0;
+    const virtualKeyboardNodes: SceneNodeInput[] = keyboardVisible
+      ? [
+          buildVirtualKeyboardOverlay({
+            width,
+            height,
+            colorScheme: theme.colorScheme,
+            shifted: kbdShifted,
+            mode: kbdMode,
+          }),
+        ]
+      : [];
+
     const viewportRoot: SceneNodeInput = {
       type: 'view',
       testID: 'static-rn-viewport',
@@ -4654,11 +4746,21 @@ export async function createBrowserReactNativeAppRuntime(
           },
           children: [contentNode],
         },
+        ...virtualKeyboardNodes,
         ...deviceChrome,
       ],
     };
 
-    const laidOut = computeLayout(viewportRoot, { x: 0, y: 0, width, height }, { theme });
+    const laidOut = computeLayout(
+      viewportRoot,
+      { x: 0, y: 0, width, height },
+      {
+        theme,
+        keyboardFrame: keyboardVisible ? keyboardFrame : undefined,
+        keyboardHeight,
+      }
+    );
+    focusManager.syncNodeFocusProps(laidOut);
     lastLayoutTree = laidOut;
     const accessibilityTree = buildAccessibilityTree(laidOut);
     const sceneHash = hashString(
@@ -4668,6 +4770,7 @@ export async function createBrowserReactNativeAppRuntime(
         width,
         height,
         scrollY,
+        keyboardVisible,
         colorScheme: theme.colorScheme,
         dynamicTypeScale: theme.dynamicTypeScale,
         a11y: accessibilityTree,
@@ -4689,6 +4792,9 @@ export async function createBrowserReactNativeAppRuntime(
         device: activePreset.id,
         theme,
         scrollY,
+        keyboardVisible,
+        keyboardHeight,
+        keyboardFrame,
         errors: root ? root.getErrors().length : 0,
       },
     };
@@ -4757,6 +4863,63 @@ export async function createBrowserReactNativeAppRuntime(
     tap(x: number, y: number): BrowserRenderResult {
       if (lastLayoutTree) {
         const hitPath = collectHitPath(lastLayoutTree, x, y);
+        const currentFocused = findNodeByFocusKey(lastLayoutTree, focusManager.focusedNodeKey);
+
+        // Handle virtual iOS keyboard key taps without blurring focused TextInput
+        if (hitPath.some((n) => isVirtualKeyboardNodeTestId(n?.testID))) {
+          for (let i = hitPath.length - 1; i >= 0; i--) {
+            const action = resolveVirtualKeyboardKeyTap(hitPath[i]?.testID, {
+              shifted: kbdShifted,
+            });
+            if (!action) continue;
+            const now = Date.now();
+            if (action.type === 'insertText') {
+              focusManager.handleKeyDown(currentFocused, { key: action.text }, now);
+              if (kbdShifted) kbdShifted = false;
+            } else if (action.type === 'backspace') {
+              focusManager.handleKeyDown(currentFocused, { key: 'Backspace' }, now);
+            } else if (action.type === 'return') {
+              focusManager.handleKeyDown(currentFocused, { key: 'Enter' }, now);
+            } else if (action.type === 'dismiss') {
+              focusManager.blur(currentFocused);
+              kbdShifted = false;
+              globalVirtualKeyboardController.notifyHide(width, height);
+            } else if (action.type === 'shift') {
+              kbdShifted = !kbdShifted;
+            } else if (action.type === 'toggleMode') {
+              kbdMode = kbdMode === 'letters' ? 'numbers' : 'letters';
+            }
+            return emitCurrentFrame();
+          }
+          return emitCurrentFrame();
+        }
+
+        // Check if a focusable TextInput was tapped
+        let focusedTarget: any = null;
+        for (let i = hitPath.length - 1; i >= 0; i--) {
+          if (isFocusableNode(hitPath[i])) {
+            focusedTarget = hitPath[i];
+            break;
+          }
+        }
+        if (focusedTarget) {
+          const key = findNodeKeyInTree(lastLayoutTree, focusedTarget) ?? undefined;
+          focusManager.focus(focusedTarget, key, Date.now(), currentFocused);
+          globalVirtualKeyboardController.notifyShow(width, height, () => {
+            const focused = lastLayoutTree
+              ? findNodeByFocusKey(lastLayoutTree, focusManager.focusedNodeKey)
+              : null;
+            focusManager.blur(focused);
+            kbdShifted = false;
+            globalVirtualKeyboardController.notifyHide(width, height);
+            emitCurrentFrame();
+          });
+        } else if (focusManager.focusedNodeKey !== null) {
+          focusManager.blur(currentFocused);
+          kbdShifted = false;
+          globalVirtualKeyboardController.notifyHide(width, height);
+        }
+
         for (let i = hitPath.length - 1; i >= 0; i--) {
           if (invokeNodePressHandler(hitPath[i], x, y)) {
             break;

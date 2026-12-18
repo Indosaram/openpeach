@@ -17,7 +17,14 @@ import {
   buildIOSSheetCard,
   type IOSAlertButtonSpec,
 } from '../../core/src/ios-chrome.ts';
+import {
+  globalVirtualKeyboardController,
+  type KeyboardCoordinates,
+  type KeyboardEventName,
+  type KeyboardEventPayload,
+} from '../../core/src/virtual-keyboard.ts';
 import type {
+  KeyboardAvoidingConfig,
   SceneNodeInput,
   SceneNodeProps,
   VectorDrawList,
@@ -744,16 +751,35 @@ export function KeyboardAvoidingView(
   ...children: SceneChild[]
 ): SceneNode {
   const {
-    behavior: _behavior,
+    behavior = 'padding',
     contentContainerStyle,
-    enabled: _enabled,
-    keyboardVerticalOffset: _keyboardVerticalOffset,
+    enabled = true,
+    keyboardVerticalOffset = 0,
     ...rest
   } = props;
+  const keyboardAvoiding: KeyboardAvoidingConfig = {
+    behavior,
+    enabled,
+    keyboardVerticalOffset,
+  };
   const viewProps: ViewProps = contentContainerStyle
     ? { ...rest, style: [rest.style, contentContainerStyle] }
     : rest;
-  return View(viewProps, ...children);
+  if (isInsideReactRender()) {
+    return React.createElement(
+      'View',
+      {
+        ...(viewProps as Record<string, unknown>),
+        keyboardAvoiding,
+      }
+    ) as unknown as SceneNode;
+  }
+  const node = View(viewProps, ...children);
+  node.props = {
+    ...(node.props ?? {}),
+    keyboardAvoiding,
+  };
+  return node;
 }
 
 export type StatusBarStyle = 'default' | 'light-content' | 'dark-content';
@@ -1218,14 +1244,26 @@ function listenerRegistry<E extends string>() {
 }
 
 const keyboardListeners = listenerRegistry<string>();
-/** No software keyboard is shown in a render: it never becomes visible and reports no metrics. */
+globalVirtualKeyboardController.subscribe((event: KeyboardEventName, payload: KeyboardEventPayload) => {
+  keyboardListeners.emit(event, payload);
+});
+
+/** Software keyboard controller wired to FrameLoop / BrowserRuntime focus transitions. */
 export const Keyboard = {
-  addListener: (event: string, listener: (e: unknown) => void) => keyboardListeners.add(event, listener),
-  removeListener: (event: string, listener: (e: unknown) => void) => keyboardListeners.remove(event, listener),
-  removeAllListeners: (event?: string) => keyboardListeners.clear(event),
-  dismiss(): void {},
-  isVisible: () => false,
-  metrics: () => undefined,
+  addListener: (
+    event: KeyboardEventName | string,
+    listener: (e: KeyboardEventPayload) => void
+  ) => keyboardListeners.add(event, listener as (e: unknown) => void),
+  removeListener: (
+    event: KeyboardEventName | string,
+    listener: (e: KeyboardEventPayload) => void
+  ) => keyboardListeners.remove(event, listener as (e: unknown) => void),
+  removeAllListeners: (event?: KeyboardEventName | string) => keyboardListeners.clear(event),
+  dismiss(): void {
+    globalVirtualKeyboardController.dismiss();
+  },
+  isVisible: (): boolean => globalVirtualKeyboardController.isVisible(),
+  metrics: (): KeyboardCoordinates | undefined => globalVirtualKeyboardController.getMetrics(),
   scheduleLayoutAnimation(_event: unknown): void {},
 };
 

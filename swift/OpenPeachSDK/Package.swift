@@ -140,7 +140,7 @@ let package = Package(
         .testTarget(name: "CoreGraphicsTests", dependencies: sdkTargets),
         .testTarget(name: "QuartzCoreTests", dependencies: sdkTargets),
         .testTarget(name: "CoreTextTests", dependencies: sdkTargets),
-        .testTarget(name: "UIKitTests", dependencies: sdkTargets),
+        .testTarget(name: "UIKitTests", dependencies: sdkTargets + ["SwiftUI"]),
         .testTarget(name: "SwiftUITests", dependencies: allSDKTargets),
         .testTarget(
             name: "AppleShimTests",
