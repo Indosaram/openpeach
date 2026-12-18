@@ -43,7 +43,7 @@ bunx openpeach run ./your-app
     <td align="center" width="25%"><h3>16 / 16</h3><sub>unmodified upstream apps<br />under 1.0% RGBA diff</sub></td>
     <td align="center" width="25%"><h3>0 lines</h3><sub>changed in the apps<br />under test</sub></td>
     <td align="center" width="25%"><h3>1 IR</h3><sub>SceneTree shared by<br />RN/Expo and SwiftUI</sub></td>
-    <td align="center" width="25%"><h3>1.79 MB</h3><sub>Bun-only CLI<br />package</sub></td>
+    <td align="center" width="25%"><h3>2.85 MB</h3><sub>Bun-only CLI<br />package</sub></td>
   </tr>
 </table>
 
@@ -51,7 +51,7 @@ bunx openpeach run ./your-app
 
 ## Why OpenPeach
 
-Instead of booting a multi-gigabyte mobile OS emulator and streaming compressed video frames, **OpenPeach** replaces the platform at the **framework and compositor boundary**. React Native/Expo and SwiftUI (compiled to SwiftWasm) lower into a single deterministic `SceneTree` IR, rendered with **CanvasKit/Skia** in the browser and graded against real iOS Simulator baselines at **`< 1.0%` RGBA pixel diff across 16 unmodified upstream apps** (0-line git diff).
+Instead of booting a multi-gigabyte mobile OS emulator and streaming compressed video frames, **OpenPeach** replaces the platform at the **framework and compositor boundary**. React Native/Expo (via real upstream **ReactFabric** + universal `wasm32` native autolinking) and SwiftUI (compiled to SwiftWasm against a single clean-room **OpenPeachSDK**) lower into a single deterministic `SceneTree` IR. Frames are rendered by a **Native Skia C++ Compositor** (`bun:ffi`) with pixel-identical **CanvasKit/Skia WebGL** parity in the browser, graded against real iOS Simulator baselines at **`< 1.0%` RGBA pixel diff across 16 unmodified upstream apps + 8 UIKit apps** (0-line git diff).
 
 > [!NOTE]
 > OpenPeach is an independent MIT-licensed clean-room implementation inspired by the public architectural concepts in the [Peach white paper](https://peachsim.com/why). It contains no proprietary code, private frameworks, or binary assets from Apple, Google, or Peach.
@@ -91,7 +91,7 @@ Instead of booting a multi-gigabyte mobile OS emulator and streaming compressed 
 
 ## Quick Start
 
-OpenPeach ships as a single **[Bun](https://bun.sh)-only** package (`1.79 MB` packed tarball, zero `node`/`npm`/`npx` dependencies).
+OpenPeach ships as a single **[Bun](https://bun.sh)-only** package (`2.85 MB` packed tarball, zero `node`/`npm`/`npx` dependencies).
 
 ```bash
 # 1. Run any unmodified React Native/Expo or SwiftUI project with live WebSocket HMR
@@ -130,12 +130,14 @@ bunx openpeach replay /tmp/session.oprec
 
 ```bash
 bun install                 # Install workspace dependencies
-bun run build:native        # Build C++20 bun:ffi compositor kernels (libopenpeach_engine.dylib)
+bun run build:compositor    # Build Native Skia C++20 compositor (libopenpeach_compositor.{dylib,so})
+bun run build:native        # Build C++20 engine kernels + Native Skia compositor
 bun run build:wasm          # Build Rust wasm32 engine (openpeach_engine.wasm)
-bun test                    # Run 368 Bun unit, integration, and E2E tests
-bun run test:swift          # Run 12 Swift 6 framework tests (OpenPeachKit + OpenPeachUI)
+bun test                    # Run 689 Bun unit, integration, and E2E tests
+bun run test:swift          # Run 137 Swift 6 framework tests (OpenPeachSDK)
 bun run test:kotlin         # Compile & run clean-room Kotlin/Compose prototype
 bun run bench:ci            # Execute external app pixel-parity benchmark suite
+bun run pack:check          # Verify single-package bunx tarball & smoke tests
 ```
 
 </details>
@@ -153,14 +155,14 @@ bun run bench:ci            # Execute external app pixel-parity benchmark suite
   <tbody>
     <tr>
       <td valign="top">
-        <strong>16/16 Unmodified App Parity</strong><br />
-        <code>&lt; 1.0%</code> RGBA pixel diff against iOS Simulator baselines (10 core + 6 complex apps, 0-line git diff).
+        <strong>16/16 + 8/8 Unmodified App Parity</strong><br />
+        <code>&lt; 1.0%</code> RGBA pixel diff against iOS Simulator baselines (16 C4 apps + 8 UIKit apps, 12 held-out apps, 8 behavioral parity scenarios, 0-line git diff).
         <br /><br />
-        <strong>Unified RN/Expo &amp; SwiftUI</strong><br />
-        Custom <code>react-reconciler</code> + declarative Expo/OS bridge registry, plus SwiftWasm clean-room <code>SwiftUI</code>, <code>UIKit</code>, <code>CoreMotion</code>, and <code>CoreBluetooth</code>.
+        <strong>Real ReactFabric &amp; OpenPeachSDK</strong><br />
+        Upstream <code>ReactFabric</code> + <code>FabricBridge</code> + universal <code>wasm32</code> native autolinking, plus single clean-room <code>OpenPeachSDK</code> (<code>SwiftUI</code>, <code>UIKit</code>, <code>QuartzCore</code>, <code>CoreText</code>, <code>Observation</code>, <code>CoreMotion</code>, <code>CoreBluetooth</code>).
         <br /><br />
-        <strong>73 Built-in SF Symbols</strong><br />
-        Vector path library (<code>sf-symbols.ts</code>) + cross-platform font metric calibration (Inter / JetBrains Mono fallback on Linux/CI).
+        <strong>120fps Compositor &amp; Typography</strong><br />
+        Native Skia C++ compositor (<code>bun:ffi</code>) + CanvasKit WebGL parity, <code>CADisplayLink</code> / Reanimated UI-thread worklets, CoreText custom TTF registration, and 73 SF Symbols.
       </td>
       <td valign="top">
         <strong>SceneTree Layout Inspector</strong><br />
@@ -173,13 +175,13 @@ bun run bench:ci            # Execute external app pixel-parity benchmark suite
         Multi-device presets (<code>iphone-17-pro</code>, <code>ipad-pro-11</code>, <code>pixel-9</code>), portrait/landscape rotation, Safe Area guides, 1-click PNG capture, and offline pure-SVG QR share.
       </td>
       <td valign="top">
-        <strong>169× Warm SwiftWasm Cache</strong><br />
-        Content-hashed shared SwiftWasm cache with cross-process build lock delivering sub-50ms warm hits.
+        <strong>Phase A/B SwiftWasm Shrink &amp; 169× Cache</strong><br />
+        Import-graph pruning + <code>wasm-opt -Oz</code> + direct SDK linking (<code>13.38 MB</code> raw / <code>5.01 MB</code> gzip, <code>~501 ms</code> warm 1-line edit), opt-in Embedded Swift, and HTTP Range <code>206</code> deferred pack splitting.
         <br /><br />
         <strong>Framework-Split Static Runtimes</strong><br />
         <code>openpeach build</code> emits lean per-framework bundles: <strong>−66.3%</strong> for SwiftUI and <strong>−11.5%</strong> for RN/Expo vs. the unified runtime.
         <br /><br />
-        <strong>1.79 MB Single-Package CLI</strong><br />
+        <strong>2.85 MB Single-Package CLI</strong><br />
         Zero-server static exports, CPU-only WebSocket scene streaming (1 controller + N spectators), <code>.oprec</code> Go-Live Resume, and Detox-compatible driver.
       </td>
     </tr>
@@ -192,21 +194,21 @@ bun run bench:ci            # Execute external app pixel-parity benchmark suite
 flowchart LR
   subgraph Apps["Unmodified Mobile Apps (0-Line Git Diff)"]
     RN["React Native / Expo\n(.tsx / .js)"]
-    SW["SwiftUI\n(.swift)"]
+    SW["SwiftUI & UIKit\n(.swift)"]
   end
 
   subgraph Toolchains["Framework-Boundary Compilers & Bridges"]
-    BB["Bun Bundler & Custom React Reconciler\n+ Unified Expo / OS Bridge Registry"]
-    SWW["SwiftWasm Compiler (-Osize --strip-all)\n+ 169x Shared Cache & Clean-Room Frameworks"]
+    BB["Bun Bundler & Real ReactFabric\n+ FabricBridge & wasm32 Autolinking"]
+    SWW["SwiftWasm Phase A/B (-Oz --gc-sections)\n+ OpenPeachSDK / OpenPeachEmbeddedSDK"]
   end
 
-  IR["Unified Deterministic SceneTree IR\n(Flexbox · 73 SF Symbols · Theme Tokens · Hit-Testing)"]
-  SKIA["CanvasKit / Skia Compositor\n(OffscreenCanvas Worker + C++20 bun:ffi / Rust Wasm)"]
+  IR["Unified Deterministic SceneTree IR\n(Flexbox · QuartzCore 120fps · CoreText · 73 SF Symbols · Hit-Testing)"]
+  SKIA["Native Skia C++20 Compositor (bun:ffi)\n& Browser CanvasKit / Skia WebGL Worker"]
 
   subgraph Delivery["Interactive Runtime, Sharing & Verification"]
     LIVE["Live Browser Simulator\n(WebSocket HMR · Inspector · Mock Panel · .oprec)"]
-    STATIC["Static Share Preview\n(Split Runtimes -66.3% / -11.5% · --serve · S3/R2)"]
-    CI["2-Tier Parity CI\n(ubuntu-latest + macos-15 · 16/16 Apps <1.0% Diff)"]
+    STATIC["Static Share Preview\n(Split Runtimes -66.3% / -11.5% · Range 206 · S3/R2)"]
+    CI["2-Tier Parity CI\n(ubuntu-latest + macos-15 · 16+8 Apps <1.0% Diff)"]
   end
 
   RN --> BB --> IR
@@ -219,16 +221,17 @@ flowchart LR
 
 ## Verified Parity Benchmarks
 
-OpenPeach is verified across **368/368 Bun tests**, **12/12 Swift 6 tests**, and **16/16 unmodified upstream apps** (`< 1.0%` RGBA pixel diff, per-channel threshold `12`, `3,162,132` pixels per frame against real iOS Simulator baselines, 0-line git diff in `external-apps/`).
+OpenPeach is verified across **689/689 Bun tests**, **137/137 Swift 6 tests (`OpenPeachSDK`)**, **4/4 120fps compositor gates**, **16/16 C4 + 8/8 UIKit-8 unmodified upstream apps** (`< 1.0%` RGBA pixel diff, per-channel threshold `12`, `3,162,132` pixels per frame against real iOS Simulator baselines, 0-line git diff in `external-apps/`), **12/12 held-out apps**, and **8/8 behavioral parity scenarios**.
 
 | Metric | Verified Result |
 | :--- | :--- |
-| **Unmodified Upstream Parity** | **16 / 16 apps PASS** (`< 1.0%` RGBA diff; 10 core + 6 complex apps, 0-line git diff) |
-| **Test Suites** | **368 / 368** Bun tests passing · **12 / 12** Swift 6 tests passing |
+| **Unmodified Upstream Parity** | **16 / 16 C4 apps + 8 / 8 UIKit-8 apps PASS** (`< 1.0%` RGBA diff, 0-line git diff) |
+| **Held-Out & Behavioral Parity** | **12 / 12 held-out apps** · **8 / 8 behavioral scenarios** (coasting-scroll tap, nested gestures, keyboard avoidance, AX4 Dynamic Type) |
+| **Test Suites** | **689 / 689** Bun tests passing · **137 / 137** Swift 6 (`OpenPeachSDK`) tests passing · **4 / 4** 120fps gate |
+| **SwiftWasm Phase A Shrink & Warm Edit** | **13.38 MB** raw / **5.01 MB** gzip · **~501 ms** warm 1-line edit · **169×** warm static cache |
 | **Static Runtime Split Savings** | **−66.3%** SwiftUI static runtime · **−11.5%** RN/Expo static runtime |
-| **Warm SwiftWasm Cache Speedup** | **169× faster** warm static exports (sub-50ms cache hit with cross-process lock) |
-| **Built-in Vector Iconography** | **73** SF Symbols vector paths (`packages/core/src/sf-symbols.ts`) |
-| **Single-Package Distribution** | **1.79 MB** `bun pm pack` tarball (zero `node`/`npm`/`npx`, zero proprietary fonts) |
+| **Built-in Vector Iconography** | **73** SF Symbols vector paths (`packages/core/src/sf-symbols.ts`) + CoreText custom TTF registration |
+| **Single-Package Distribution** | **2.85 MB** `bun pm pack` tarball (zero `node`/`npm`/`npx`, zero proprietary fonts) |
 
 <details>
 <summary><strong>Core 10-App iOS Simulator Pixel-Diff Breakdown (Avg 0.5811% · Max 0.9114%)</strong></summary>
@@ -254,8 +257,8 @@ Complex 6-app matrix (`expo-tab-router`, `rn-query-boilerplate`, `expo-stepcount
 
 ## 2-Tier GitHub Actions CI
 
-- **Tier 1 (`ubuntu-latest` — every PR & push to `main`)**: Bun-only (`oven-sh/setup-bun@v2`) unit & integration suites across `core`, `react-native`, `web`, `cli`, and `qa`; builds & smoke-tests the `1.79 MB` `bunx openpeach` tarball; verifies `openpeach build` static export; posts a fork-safe sticky PR summary via `packages/qa/src/pr-comment.ts` (falling back to `$GITHUB_STEP_SUMMARY` with zero paid secrets).
-- **Tier 2 (`macos-15` — nightly `schedule`, `workflow_dispatch`, `run-macos-parity` PR label, or `main` push)**: Runs `bun run test:swift` and the full 16-app unmodified external parity matrix (`packages/qa/test/c4-sixteen-app-benchmark.test.ts`), uploads visual diff artifacts on failure, and posts sticky PR diff comments.
+- **Tier 1 (`ubuntu-latest` — every PR & push to `main`)**: Bun-only (`oven-sh/setup-bun@v2`) unit & integration suites across `core`, `react-native`, `web`, `cli`, and `qa`; builds & smoke-tests the `2.85 MB` `bunx openpeach` tarball; verifies `openpeach build` static export; posts a fork-safe sticky PR summary via `packages/qa/src/pr-comment.ts` (falling back to `$GITHUB_STEP_SUMMARY` with zero paid secrets).
+- **Tier 2 (`macos-15` — nightly `schedule`, `workflow_dispatch`, `run-macos-parity` PR label, or `main` push)**: Runs `bun run test:swift` (`137` Swift 6 tests on `OpenPeachSDK`) and the full 16-app unmodified external parity matrix (`packages/qa/test/c4-sixteen-app-benchmark.test.ts`), uploads visual diff artifacts on failure, and posts sticky PR diff comments.
 
 <details>
 <summary><strong>Repository Layout</strong></summary>
@@ -264,14 +267,14 @@ Complex 6-app matrix (`expo-tab-router`, `rn-query-boilerplate`, `expo-stepcount
 
 | Path | Stack | Responsibility |
 | :--- | :--- | :--- |
-| `packages/core` | Bun + TypeScript + `bun:ffi` | `SceneTree` IR, Flexbox layout, CanvasKit/Skia renderer, 73 SF Symbols, SwiftUI/SwiftWasm builder & shared cache, device presets, theme tokens, `MapView` |
-| `packages/react-native` | Bun + TypeScript | Custom React reconciler, RN primitives, project resolver & bundler, unified Expo/OS & storage bridges |
+| `packages/core` | Bun + TypeScript + `bun:ffi` | `SceneTree` IR, Flexbox layout, Native Skia C++ compositor FFI (`compositor-ffi.ts`), CanvasKit/Skia renderer, 73 SF Symbols, SwiftWasm Phase A/B builder & shared cache, device presets, theme tokens, `MapView` |
+| `packages/react-native` | Bun + TypeScript | Real upstream `ReactFabric` renderer + `FabricBridge`, RN primitives, universal `wasm32` native package autolinking, Reanimated UI-thread worklets, project resolver & bundler |
 | `packages/cli` | `Bun.serve` (HTTP + WS) | `openpeach` CLI (`run`, `build`, `share`, `serve`, `build-swiftwasm`, `test`, `record`, `replay`, `inspect`) and live HMR watcher |
-| `packages/web` | Browser CanvasKit/Skia + Workers | Simulator host UI, `compositor-worker.js`, SceneTree Inspector, FPS/p95 HUD, Collaboration Toolbar, Mock Control Panel, `.oprec` Go-Live Resume |
+| `packages/web` | Browser CanvasKit/Skia + Workers | Simulator host UI, `compositor-worker.js` (WebGL CanvasKit parity), SceneTree Inspector, FPS/p95 HUD, Collaboration Toolbar, Mock Control Panel, `.oprec` Go-Live Resume |
 | `packages/streaming` | Bun + TypeScript | CPU-only scene diff wire protocol, controller/spectator roles, adaptive `PlayoutBuffer`, `.oprec` recorder |
-| `packages/qa` & `packages/detox` | Bun + TypeScript | `QARunner`, `< 1.0%` RGBA pixel-diff grader, network replay tape, byte-budget guard, sticky PR bot, CI workflow validator, Detox driver |
-| `native/engine` & `native/wasm-engine` | C++20 (CMake) & Rust (`wasm32`) | Spring physics, FNV-1a scene hashing, and RGBA diff/heatmap kernels |
-| `swift/` | Swift 6 / SwiftWasm | Clean-room `OpenPeachKit`, `OpenPeachUI`, `OpenPeachSwiftUI` (incl. `CoreMotion`, `CoreBluetooth`, `PhotosUI`, `AVKit`, `Charts`), `OpenPeachSwiftWasm` |
+| `packages/qa` & `packages/detox` | Bun + TypeScript | `QARunner`, `< 1.0%` RGBA pixel-diff grader, UIKit-8 / held-out / behavioral parity suites, 120fps gate, network replay tape, byte-budget guard, sticky PR bot, Detox driver |
+| `native/compositor`, `native/engine` & `native/wasm-engine` | C++20 (CMake + Skia) & Rust (`wasm32`) | Native Skia C++ compositor (`libopenpeach_compositor.{dylib,so}`, 6 dirty-rect invariants, `<= 128 MB` LRU cache), spring/hash/diff kernels (`libopenpeach_engine`), and Rust `wasm32` engine |
+| `swift/` | Swift 6 / SwiftWasm | Single clean-room `OpenPeachSDK` (`SwiftUI`, `UIKit`, `QuartzCore`, `CoreText`, `Foundation`, `Observation`, `CoreMotion`, `CoreBluetooth`, `PhotosUI`, `AVKit`, `Charts`, etc.), opt-in `OpenPeachEmbeddedSDK` (Phase B), `OpenPeachExpoModulesCore`, and Wasm entrypoints |
 | `kotlin/OpenPeachCompose` | Kotlin | Clean-room Jetpack Compose-style DSL emitting shared Scene IR JSON |
 | `docs/ARCHITECTURE.md` | Markdown | Deep-dive on system layers and clean-room boundaries |
 

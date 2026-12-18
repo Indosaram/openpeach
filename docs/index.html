@@ -6,7 +6,7 @@
   <title>OpenPeach — Run mobile apps in the browser. Zero mobile OS VM.</title>
   <meta name="description" content="OpenPeach is an independent MIT-licensed, Bun-powered mobile UI simulator. Run unmodified React Native/Expo and SwiftUI apps in the browser with deterministic CanvasKit/Skia rendering and under 1.0% pixel diff across 16 upstream apps." />
   <meta property="og:title" content="OpenPeach — Run mobile apps in the browser. Zero mobile OS VM." />
-  <meta property="og:description" content="Framework-boundary mobile UI simulation for unmodified React Native/Expo and SwiftUI apps. 16/16 apps under 1.0% RGBA diff, 169x warm SwiftWasm cache, 1.79 MB Bun CLI." />
+  <meta property="og:description" content="Framework-boundary mobile UI simulation for unmodified React Native/Expo and SwiftUI apps. 16/16 apps under 1.0% RGBA diff, 169x warm SwiftWasm cache, 2.85 MB Bun CLI." />
   <link rel="canonical" href="https://indosaram.github.io/openpeach/" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="OpenPeach" />
@@ -19,7 +19,7 @@
   <meta property="og:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="OpenPeach — Run mobile apps in the browser. Zero mobile OS VM." />
-  <meta name="twitter:description" content="Framework-boundary mobile UI simulation for unmodified React Native/Expo and SwiftUI apps. 16/16 apps under 1.0% RGBA diff, 169x warm SwiftWasm cache, 1.79 MB Bun CLI." />
+  <meta name="twitter:description" content="Framework-boundary mobile UI simulation for unmodified React Native/Expo and SwiftUI apps. 16/16 apps under 1.0% RGBA diff, 169x warm SwiftWasm cache, 2.85 MB Bun CLI." />
   <meta name="twitter:image" content="https://indosaram.github.io/openpeach/assets/og-image.png" />
   <meta name="twitter:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
   <meta name="theme-color" content="#F5F5F7" />
@@ -1497,11 +1497,11 @@
             <div class="stat-label">Warm SwiftWasm Cache</div>
           </div>
           <div class="stat-item">
-            <div class="stat-value tabular">1.79 MB</div>
+            <div class="stat-value tabular">2.85 MB</div>
             <div class="stat-label">Bun-Only CLI Package</div>
           </div>
           <div class="stat-item">
-            <div class="stat-value tabular">368 + 12</div>
+            <div class="stat-value tabular">689 + 137</div>
             <div class="stat-label">Bun &amp; Swift 6 Tests</div>
           </div>
         </div>
@@ -1521,7 +1521,7 @@
             Booting a multi-gigabyte mobile OS emulator and streaming H.264 video frames to a browser is slow to start, expensive to host in CI, and impossible to share as a static build artifact.
           </p>
           <p class="editorial-p">
-            OpenPeach intercepts the stack one layer higher — at the <strong>framework and compositor boundary</strong>. Unmodified React Native/Expo projects run through a custom React reconciler and declarative Expo/OS bridge registry, while unmodified SwiftUI apps compile via stripped SwiftWasm (-Osize --strip-all) backed by a content-hashed shared cache delivering <strong>169&times; faster</strong> warm builds.
+            OpenPeach intercepts the stack one layer higher — at the <strong>framework and compositor boundary</strong>. Unmodified React Native/Expo projects run through the real upstream ReactFabric renderer and universal wasm32 native autolinking, while unmodified SwiftUI apps compile via stripped SwiftWasm (-Osize --strip-all) backed by a content-hashed shared cache delivering <strong>169&times; faster</strong> warm builds.
           </p>
           <p class="editorial-p">
             Both toolchains emit the same deterministic <code class="inline-code">SceneTree</code> IR — complete with Flexbox geometry, <strong>73 built-in SF Symbols</strong>, and theme tokens — rendered directly by <strong>CanvasKit/Skia</strong> in an OffscreenCanvas worker. The result is pixel-accurate verification (<strong>0-line git diff</strong> across 16 upstream apps) and zero-server static HTML/Wasm previews with <strong>&minus;66.3%</strong> SwiftUI and <strong>&minus;11.5%</strong> RN/Expo split-runtime savings.
@@ -1685,7 +1685,7 @@
               <div>
                 <h3 class="caption-lead-title">Unmodified React Native &amp; Expo with Live Tooling</h3>
                 <p class="caption-lead-desc">
-                  Runs directly through a custom React reconciler and unified Expo/OS bridge registry inside an interactive iPhone 17 Pro, iPad Pro 11, or Pixel 9 bezel — with live SceneTree inspection and instant hardware mock controls.
+                  Runs directly through the real upstream ReactFabric renderer and universal wasm32 native autolinking inside an interactive iPhone 17 Pro, iPad Pro 11, or Pixel 9 bezel — with live SceneTree inspection and instant hardware mock controls.
                 </p>
               </div>
               <ul class="caption-specs">
@@ -1717,7 +1717,7 @@
               <div>
                 <h3 class="caption-lead-title">Native SwiftUI Compiled to Stripped SwiftWasm</h3>
                 <p class="caption-lead-desc">
-                  Unmodified SwiftUI projects such as SwiftUI-Landmarks compile to lean <code class="inline-code">-Osize --strip-all</code> WebAssembly modules backed by clean-room Swift 6 frameworks (OpenPeachKit, OpenPeachUI, CoreMotion, CoreBluetooth, PhotosUI, AVKit, Charts).
+                  Unmodified SwiftUI projects such as SwiftUI-Landmarks compile to lean <code class="inline-code">-Oz --gc-sections</code> WebAssembly modules backed by the clean-room Swift 6 <code class="inline-code">OpenPeachSDK</code> (SwiftUI, UIKit, QuartzCore, CoreText, CoreMotion, CoreBluetooth, PhotosUI, AVKit, Charts).
                 </p>
               </div>
               <ul class="caption-specs">
@@ -1779,7 +1779,7 @@
             </div>
             <h2 class="section-h2">16 unmodified upstream apps. Under 1.0% pixel diff.</h2>
             <p class="section-sub">
-              Graded against real iOS Simulator baselines (3,162,132 px/frame, per-channel threshold 12) with 0-line git diff, 368/368 Bun tests, and 12/12 Swift 6 tests.
+              Graded against real iOS Simulator baselines (3,162,132 px/frame, per-channel threshold 12) with 0-line git diff, 689/689 Bun tests, and 137/137 Swift 6 tests.
             </p>
           </div>
 
@@ -1936,7 +1936,7 @@
               <span>Quick Start</span>
             </div>
             <h2 class="section-h2">Run, build, and share in three Bun commands.</h2>
-            <p class="section-sub">Single 1.79 MB Bun package. Zero Node, npm, npx, or mobile OS emulators required.</p>
+            <p class="section-sub">Single 2.85 MB Bun package. Zero Node, npm, npx, or mobile OS emulators required.</p>
           </div>
         </div>
 

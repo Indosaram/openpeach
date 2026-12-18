@@ -1,6 +1,6 @@
 # Contributing to OpenPeach
 
-Contributions are welcome across the JS/TS core, WebGPU/Canvas compositor, Swift clean-room UIKit/SwiftUI modules, and QA tooling.
+Contributions are welcome across the Bun/TypeScript core, Native Skia C++20 & CanvasKit/WebGL compositor, clean-room Swift 6 `OpenPeachSDK`, `ReactFabric` + `wasm32` autolinking, and QA tooling.
 
 ## Clean-Room Policy
 
@@ -9,7 +9,10 @@ All framework implementations in OpenPeach must be written **clean-room** using 
 ## Running Tests
 
 ```bash
-npm test
-npm run qa
-npm run test:swift
+bun run build:native
+bun test
+bun run test:swift
+bun run bench:ci
+bun run pack:check
 ```
+
