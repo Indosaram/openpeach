@@ -14,7 +14,7 @@ import {
   validateLoopbackHostHeader,
   validateTauriIpcRequest,
 } from '../src/dev-supervisor.ts';
-import { TauriRustProxy } from '../src/rust-proxy.ts';
+import { resolveDefaultTauriCacheRoot, TauriRustProxy } from '../src/rust-proxy.ts';
 
 const tempDirs: string[] = [];
 
@@ -699,4 +699,27 @@ fn main() {
     },
     120_000
   );
+
+  test('anchors default cache root outside user projectDir and rejects in-project cacheBaseDir', () => {
+    const projectDir = makeTempDir('op-tauri-guardrail-');
+    const defaultRoot = resolveDefaultTauriCacheRoot();
+    expect(defaultRoot.endsWith(path.join('.omo', 'build-cache', 'tauri'))).toBe(true);
+    expect(defaultRoot.startsWith(projectDir + path.sep)).toBe(false);
+
+    expect(
+      () =>
+        new TauriRustProxy({
+          projectDir,
+          cacheBaseDir: path.join(projectDir, '.omo', 'build-cache', 'tauri'),
+        })
+    ).toThrow(/Refusing to write Tauri build cache inside user project directory/);
+
+    expect(
+      () =>
+        new TauriRustProxy({
+          projectDir,
+          cacheBaseDir: projectDir,
+        })
+    ).toThrow(/Refusing to write Tauri build cache inside user project directory/);
+  });
 });

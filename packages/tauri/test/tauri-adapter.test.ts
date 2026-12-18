@@ -89,11 +89,13 @@ describe('Tauri v2 Browser IPC Shim (ipc-shim.ts)', () => {
     const messageListeners: Array<(ev: { data: unknown }) => void> = [];
     const customEvents: Array<{ type: string; detail: unknown }> = [];
     const parentMessages: unknown[] = [];
+    const parentTargetOrigins: Array<string | undefined> = [];
 
     const mockWindow: Record<string, unknown> = {
       parent: {
-        postMessage(msg: unknown) {
+        postMessage(msg: unknown, targetOrigin?: string) {
           parentMessages.push(msg);
+          parentTargetOrigins.push(targetOrigin);
         },
       },
       addEventListener(type: string, cb: (ev: { data: unknown }) => void) {
@@ -154,6 +156,7 @@ describe('Tauri v2 Browser IPC Shim (ipc-shim.ts)', () => {
         __TAURI_IPC__: (msg: Record<string, unknown>) => void;
       },
       parentMessages,
+      parentTargetOrigins,
       customEvents,
       dispatchWindowMessage(data: unknown) {
         for (const fn of messageListeners) {
@@ -197,7 +200,7 @@ describe('Tauri v2 Browser IPC Shim (ipc-shim.ts)', () => {
 
   test('handles plugin:event|listen, emit, unlisten, and __TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener', async () => {
     const fetchCalls: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
-    const { window: win, parentMessages, dispatchWindowMessage, customEvents } = evalShimInSandbox({
+    const { window: win, parentMessages, parentTargetOrigins, dispatchWindowMessage, customEvents } = evalShimInSandbox({
       openpeachPort: 4173,
       ipcToken: 'tok-events-xyz',
       fetchImpl: async (url, init) => {
@@ -235,6 +238,8 @@ describe('Tauri v2 Browser IPC Shim (ipc-shim.ts)', () => {
     expect(parentMessages.some((m) => (m as { type?: string }).type === 'tauri_ipc_event')).toBe(
       true
     );
+    expect(parentTargetOrigins.length).toBeGreaterThan(0);
+    expect(parentTargetOrigins.every((origin) => origin === 'http://127.0.0.1:4173')).toBe(true);
     expect(fetchCalls).toHaveLength(1);
     expect(fetchCalls[0]!.headers['X-OpenPeach-Tauri-Token']).toBe('tok-events-xyz');
 

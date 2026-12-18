@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRebuildScheduler, type RebuildScheduler } from '../../cli/src/rebuild-scheduler.ts';
+import { resolvePackageRoot } from '../../core/src/package-paths.ts';
 import type { HmrErrorMessage, TauriReloadMessage } from '../../streaming/src/protocol.ts';
 import { killProcessGroup, spawnProcessGroup } from './dev-supervisor.ts';
 import {
@@ -64,8 +65,42 @@ function computeProjectHash(projectDir: string): string {
   return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
 }
 
-function defaultCacheBaseDir(): string {
-  return path.resolve(process.cwd(), '.omo', 'build-cache', 'tauri');
+/**
+ * Returns the default Tauri build cache root under `<packageRoot>/.omo/build-cache/tauri`,
+ * anchored to the OpenPeach installation rather than `process.cwd()`.
+ */
+export function resolveDefaultTauriCacheRoot(): string {
+  return path.join(resolvePackageRoot(), '.omo', 'build-cache', 'tauri');
+}
+
+function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Ensures a cache directory is strictly outside the user's project directory.
+ */
+function assertOutsideProjectDir(targetDir: string, projectDir: string): void {
+  const resolvedTarget = path.resolve(targetDir);
+  const resolvedProject = path.resolve(projectDir);
+  const canonicalTarget = canonicalizePath(resolvedTarget);
+  const canonicalProject = canonicalizePath(resolvedProject);
+
+  if (
+    resolvedTarget === resolvedProject ||
+    resolvedTarget.startsWith(resolvedProject + path.sep) ||
+    canonicalTarget === canonicalProject ||
+    canonicalTarget.startsWith(canonicalProject + path.sep)
+  ) {
+    throw new Error(
+      `Refusing to write Tauri build cache inside user project directory: ${resolvedTarget}`
+    );
+  }
 }
 
 function escapeRustString(value: string): string {
@@ -1175,7 +1210,8 @@ export class TauriRustProxy {
 
   constructor(options: TauriRustProxyOptions) {
     this.projectDir = path.resolve(options.projectDir);
-    this.cacheBaseDir = path.resolve(options.cacheBaseDir ?? defaultCacheBaseDir());
+    this.cacheBaseDir = path.resolve(options.cacheBaseDir ?? resolveDefaultTauriCacheRoot());
+    assertOutsideProjectDir(this.cacheBaseDir, this.projectDir);
     const hash = computeProjectHash(this.projectDir);
     this.scratchDir = path.join(this.cacheBaseDir, hash, 'bridge-runner');
     this.sharedTargetDir = path.join(this.cacheBaseDir, 'shared-target');

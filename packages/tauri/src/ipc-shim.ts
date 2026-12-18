@@ -170,10 +170,27 @@ export function buildTauriIpcShimScript(options: TauriIpcShimOptions): string {
     }
   }
 
+  function resolveParentTargetOrigin() {
+    try {
+      if (typeof document !== 'undefined' && document.referrer) {
+        var refOrigin = new URL(document.referrer).origin;
+        if (
+          refOrigin === OPENPEACH_BASE ||
+          refOrigin === 'http://localhost:' + CFG.openpeachPort
+        ) {
+          return refOrigin;
+        }
+      }
+    } catch (_e) {
+      // Fall back to OPENPEACH_BASE
+    }
+    return OPENPEACH_BASE;
+  }
+
   function postToParent(msg) {
     try {
       if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
-        window.parent.postMessage(msg, '*');
+        window.parent.postMessage(msg, resolveParentTargetOrigin());
       }
     } catch (_e) {
       // Ignore cross-origin postMessage restrictions
