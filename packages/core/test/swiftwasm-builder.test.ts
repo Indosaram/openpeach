@@ -352,18 +352,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
       '@UIApplicationMain'
     );
 
-    // Content hash differs between legacy and framework pipelines via OPENPEACH_PIPELINE override
+    // Content hash resolves deterministically on the unified framework pipeline
     const fwHash = computeProjectSwiftWasmContentHash(uikitDir, {
       workspaceRoot: WORKTREE_ROOT,
-      env: { OPENPEACH_PIPELINE: 'framework' },
-    });
-    const legacyHash = computeProjectSwiftWasmContentHash(uikitDir, {
-      workspaceRoot: WORKTREE_ROOT,
-      env: { OPENPEACH_PIPELINE: 'legacy' },
     });
     expect(fwHash.pipeline).toBe('framework');
-    expect(legacyHash.pipeline).toBe('legacy');
-    expect(fwHash.contentHash).not.toBe(legacyHash.contentHash);
+    expect(fwHash.contentHash.length).toBeGreaterThan(0);
     expect(instantiateSwiftWasmApp).toBe(instantiateSwiftWasmLandmarks);
   });
 

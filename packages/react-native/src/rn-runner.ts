@@ -126,7 +126,7 @@ export interface RunReactNativeAppOptions {
   maxDiffPercent?: number;
   /** Optional external overlay directories for pure-JS `node_modules` resolution without dirtying `external-apps/`. */
   extraNodeModulesDirs?: string[];
-  /** Optional explicit pipeline override (`'legacy'` or `'framework'`). Defaults to `OPENPEACH_PIPELINE` env or `'framework'`. */
+  /** Optional explicit pipeline override (`'framework'`). Defaults to `'framework'`. */
   pipeline?: ReactNativePipeline;
   /** Optional build cache directory for the Phase 3b Fabric wasm reactor when `pipeline === 'framework'`. */
   frameworkBuildDir?: string;

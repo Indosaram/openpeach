@@ -73,12 +73,10 @@ describe('Phase 4 — RN Framework Pipeline End-to-End (autolinking -> FabricBri
     }
   });
 
-  test('OPENPEACH_PIPELINE=framework routes to framework pipeline cleanly', () => {
-    const resolved = resolveReactNativePipeline({
-      env: { OPENPEACH_PIPELINE: 'framework' },
-    });
+  test('resolveReactNativePipeline routes to framework pipeline cleanly', () => {
+    const resolved = resolveReactNativePipeline({});
     expect(resolved.pipeline).toBe('framework');
-    expect(resolved.reason).toBe('env:OPENPEACH_PIPELINE=framework');
+    expect(resolved.reason).toBe('default:framework');
   });
 
   test(

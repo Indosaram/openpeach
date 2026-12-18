@@ -356,6 +356,32 @@ function enrichSceneNodeWithFabricNode(
         sceneNode.text = valueStr;
       }
     }
+    // On iOS RCTSinglelineTextInputView, non-string `value` (e.g. numeric 0) or empty value
+    // renders `placeholder` in `placeholderTextColor` while preserving `sceneNode.text`.
+    if (sceneNode.style) {
+      const s = sceneNode.style as Record<string, unknown>;
+      const hasNonStringValue =
+        rawProps.value !== undefined &&
+        rawProps.value !== null &&
+        typeof rawProps.value !== 'string';
+      const isEmptyValue =
+        (rawProps.value === undefined || rawProps.value === null || rawProps.value === '') &&
+        (rawProps.defaultValue === undefined ||
+          rawProps.defaultValue === null ||
+          rawProps.defaultValue === '');
+      if (
+        typeof sceneNode.placeholder === 'string' &&
+        sceneNode.placeholder.length > 0 &&
+        (hasNonStringValue || isEmptyValue)
+      ) {
+        s.__preferPlaceholder = true;
+        if (typeof rawProps.placeholderTextColor === 'string') {
+          s.__placeholderColor = rawProps.placeholderTextColor;
+        }
+      } else {
+        delete s.__preferPlaceholder;
+      }
+    }
   }
   if (typeof rawProps.onValueChange === 'function' && !(sceneNode as { onValueChange?: unknown }).onValueChange) {
     (sceneNode as { onValueChange?: unknown }).onValueChange = rawProps.onValueChange;

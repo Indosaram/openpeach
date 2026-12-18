@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  OPENPEACH_PIPELINE_ENV,
   resolveOpenPeachPipeline,
   scanSwiftUIProject,
   SwiftProjectNotFoundError,
@@ -336,7 +335,7 @@ class CustomAppDelegate: UIResponder, UIApplicationDelegate {}
     expect(mainCallScan.pipeline).toBe('framework');
   });
 
-  test('selects pipeline by capability and honors OPENPEACH_PIPELINE=legacy|framework override', () => {
+  test('selects unified framework pipeline by capability for SwiftUI and UIKit projects', () => {
     const swiftUiDir = makeTempDir('openpeach-pipeline-swiftui-');
     fs.writeFileSync(
       path.join(swiftUiDir, 'DemoApp.swift'),
@@ -355,12 +354,7 @@ struct DemoApp: App {
     expect(defaultSwiftUI.appFramework).toBe('swiftui');
     expect(defaultSwiftUI.entryKind).toBe('swiftui-app');
     expect(defaultSwiftUI.pipeline).toBe('framework');
-
-    const forcedFramework = scanSwiftUIProject(swiftUiDir, {
-      env: { [OPENPEACH_PIPELINE_ENV]: 'framework' },
-    });
-    expect(forcedFramework.pipeline).toBe('framework');
-    expect(forcedFramework.pipelineReason).toBe('env:OPENPEACH_PIPELINE=framework');
+    expect(defaultSwiftUI.pipelineReason).toBe('default:framework');
 
     const uikitDir = makeTempDir('openpeach-pipeline-uikit-');
     fs.writeFileSync(
@@ -371,11 +365,9 @@ struct DemoApp: App {
 class AppDelegate: UIResponder, UIApplicationDelegate {}
 `
     );
-    const forcedLegacy = scanSwiftUIProject(uikitDir, {
-      env: { [OPENPEACH_PIPELINE_ENV]: 'legacy' },
-    });
-    expect(forcedLegacy.pipeline).toBe('legacy');
-    expect(forcedLegacy.pipelineReason).toBe('env:OPENPEACH_PIPELINE=legacy');
+    const defaultUIKit = scanSwiftUIProject(uikitDir, { env: {} });
+    expect(defaultUIKit.pipeline).toBe('framework');
+    expect(defaultUIKit.pipelineReason).toBe('capability:uikit-app-delegate');
 
     expect(
       resolveOpenPeachPipeline({ appFramework: 'uikit', entryKind: 'uikit-app-delegate' }, {})

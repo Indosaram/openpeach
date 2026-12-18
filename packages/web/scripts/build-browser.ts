@@ -55,12 +55,12 @@ const result = await Bun.build({
             };
           }
           return {
-            contents: `export const OPENPEACH_PIPELINE_ENV = 'OPENPEACH_PIPELINE';`,
+            contents: `export {};`,
             loader: 'js',
           };
         });
         build.onResolve(
-          { filter: /^\.\/(rn-runner|bundler|native-module-compiler|stickersmash-runner|project-resolver|turbomodule-resolver)\.ts$/ },
+          { filter: /^\.\/(rn-runner|bundler|native-module-compiler|project-resolver|turbomodule-resolver)\.ts$/ },
           (args) => {
             if (args.importer === rnIndexPath) {
               return { path: args.path, namespace: 'browser-host-only-stub' };

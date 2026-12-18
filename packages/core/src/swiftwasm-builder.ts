@@ -317,9 +317,9 @@ export interface BuildSwiftWasmOptions {
   profile?: SwiftWasmBuildProfile;
   /** Override detected Swift language mode for the app target (`'v5'` or `'v6'`). */
   swiftLanguageMode?: SwiftLanguageMode;
-  /** Optional explicit pipeline override (`'framework'` or `'legacy'`); defaults to scanner capability + `OPENPEACH_PIPELINE`. */
+  /** Optional explicit pipeline override (`'framework'`). */
   pipeline?: SwiftPipeline;
-  /** Optional environment map passed to scanner for `OPENPEACH_PIPELINE` resolution. */
+  /** Optional environment map passed to scanner. */
   env?: Record<string, string | undefined>;
   /** Optional extra compiler flags included in both `swift build` and the content hash. */
   compilerFlags?: string[];
@@ -997,10 +997,9 @@ function collectSwiftFilesSorted(dir: string): string[] {
 
 /**
  * Dynamically discovers core OpenPeach SDK targets and any optional Wave 3
- * Apple-framework targets present under `swift/OpenPeachSwiftUI/<Name>/`.
+ * Apple-framework targets present under `swift/OpenPeachSDK/Sources/<Name>/`.
  */
 export function discoverAvailableSdkTargets(workspaceRoot: string): DiscoveredSdkTarget[] {
-  const sdkBase = path.join(workspaceRoot, 'swift/OpenPeachSwiftUI');
   const openPeachSdkSources = path.join(workspaceRoot, 'swift/OpenPeachSDK/Sources');
   const discovered: DiscoveredSdkTarget[] = [];
 
@@ -1010,21 +1009,12 @@ export function discoverAvailableSdkTargets(workspaceRoot: string): DiscoveredSd
   ];
 
   for (const { spec, isOptional } of allSpecs) {
-    const legacyDir = path.join(sdkBase, spec.name);
-    let sourceDir = legacyDir;
-    let swiftFiles = collectSwiftFilesSorted(legacyDir);
-    if (swiftFiles.length === 0) {
-      const unifiedDir = path.join(openPeachSdkSources, spec.name);
-      const unifiedFiles = collectSwiftFilesSorted(unifiedDir);
-      if (unifiedFiles.length > 0) {
-        sourceDir = unifiedDir;
-        swiftFiles = unifiedFiles;
-      }
-    }
+    const unifiedDir = path.join(openPeachSdkSources, spec.name);
+    const swiftFiles = collectSwiftFilesSorted(unifiedDir);
     if (swiftFiles.length > 0) {
       discovered.push({
         ...spec,
-        sourceDir,
+        sourceDir: unifiedDir,
         swiftFiles,
         isOptional,
       });
@@ -3060,13 +3050,11 @@ function collectFilesRecursive(dir: string, out: string[] = []): string[] {
 
 function sanitizeSwiftSourceForWasm(
   raw: string,
-  pipeline: SwiftPipeline,
+  _pipeline: SwiftPipeline = 'framework',
   isPrimaryEntryFile = true
 ): string {
   let transformed = raw;
-  if (pipeline === 'legacy') {
-    transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
-  } else if (!isPrimaryEntryFile) {
+  if (!isPrimaryEntryFile) {
     // Isolate multi-target secondary @main / @UIApplicationMain attributes in ephemeral copies.
     transformed = raw.includes('@main') ? stripMainAttribute(raw) : raw;
     if (transformed.includes('@UIApplicationMain')) {
@@ -3084,13 +3072,11 @@ function sanitizeSwiftSourceForWasm(
   }
   // Route `import Foundation` through `OpenPeachFoundation` (which `@_exported import Foundation`)
   // so WASI-safe DateFormatter / URLSession / localization shims apply cleanly when ICU data is stubbed.
-  if (pipeline !== 'legacy') {
-    if (/^\s*import\s+Foundation\b/m.test(transformed)) {
-      transformed = transformed.replace(/^(\s*)import\s+Foundation\b/gm, '$1import OpenPeachFoundation');
-    }
-    if (transformed.includes('.formatted(date:')) {
-      transformed = transformed.replace(/\.formatted\(\s*date:/g, '._openPeachFormatted(date:');
-    }
+  if (/^\s*import\s+Foundation\b/m.test(transformed)) {
+    transformed = transformed.replace(/^(\s*)import\s+Foundation\b/gm, '$1import OpenPeachFoundation');
+  }
+  if (transformed.includes('.formatted(date:')) {
+    transformed = transformed.replace(/\.formatted\(\s*date:/g, '._openPeachFormatted(date:');
   }
   return transformed;
 }
@@ -3154,7 +3140,7 @@ function syncLocalPackageTargets(
   cacheDir: string,
   localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[],
   activeNonLocalTargetNames: ReadonlySet<string>,
-  pipeline: SwiftPipeline = 'legacy'
+  pipeline: SwiftPipeline = 'framework'
 ): void {
   const sourcesRoot = path.join(cacheDir, 'Sources');
   fs.mkdirSync(sourcesRoot, { recursive: true });
@@ -3198,7 +3184,7 @@ function syncLocalPackageTargets(
 function syncAppSources(
   cacheDir: string,
   scan: ScannedSwiftUIProject,
-  pipeline: SwiftPipeline = 'legacy',
+  pipeline: SwiftPipeline = 'framework',
   excluded?: { ownedFiles: ReadonlySet<string>; localPackageDirs: readonly string[] }
 ): void {
   const appSourcesRoot = path.join(cacheDir, 'Sources', TARGET_NAME, 'AppSources');
@@ -3444,20 +3430,13 @@ export function prepareEphemeralSwiftWasmPackage(
   writeFileIfChanged(packageSwiftPath, packageSwiftContent);
 
   const bridgePath = path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift');
-  if (pipeline === 'framework') {
-    syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'framework');
-    syncAppSources(cacheDir, scan, 'framework', localOwnedSwiftFiles);
-    const fwBridge = generateFrameworkWasmBridgeSwift(scan);
-    if (fwBridge !== null) {
-      writeFileIfChanged(bridgePath, fwBridge);
-    } else {
-      fs.rmSync(bridgePath, { force: true });
-    }
+  syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'framework');
+  syncAppSources(cacheDir, scan, 'framework', localOwnedSwiftFiles);
+  const fwBridge = generateFrameworkWasmBridgeSwift(scan);
+  if (fwBridge !== null) {
+    writeFileIfChanged(bridgePath, fwBridge);
   } else {
-    syncSdkTargetSymlinks(cacheDir, discoveredTargets);
-    syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'legacy');
-    syncAppSources(cacheDir, scan, 'legacy', localOwnedSwiftFiles);
-    writeFileIfChanged(bridgePath, generateWasmBridgeSwift(scan));
+    fs.rmSync(bridgePath, { force: true });
   }
   const resourceFiles = syncJsonResources(cacheDir, scan);
 
@@ -3761,25 +3740,17 @@ function planSwiftWasmBuild(
     fs.rmSync(cachedWasmPath, { force: true });
     fs.rmSync(cacheMetaPath, { force: true });
 
-    // 1. Generate ephemeral SwiftPM manifest & link SDK targets (framework OpenPeachSDK or legacy OpenPeachSwiftUI)
+    // 1. Generate ephemeral SwiftPM manifest & link unified OpenPeachSDK targets
     writeFileIfChanged(path.join(cacheDir, 'Package.swift'), packageSwiftContent);
     const bridgePath = path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift');
 
-    if (pipeline === 'framework') {
-      syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'framework');
-      syncAppSources(cacheDir, scan, 'framework', localOwnedSwiftFiles);
-      const fwBridge = generateFrameworkWasmBridgeSwift(scan);
-      if (fwBridge !== null) {
-        writeFileIfChanged(bridgePath, fwBridge);
-      } else {
-        fs.rmSync(bridgePath, { force: true });
-      }
+    syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'framework');
+    syncAppSources(cacheDir, scan, 'framework', localOwnedSwiftFiles);
+    const fwBridge = generateFrameworkWasmBridgeSwift(scan);
+    if (fwBridge !== null) {
+      writeFileIfChanged(bridgePath, fwBridge);
     } else {
-      syncSdkTargetSymlinks(cacheDir, discoveredTargets);
-      syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'legacy');
-      // 2. Sync scanned Swift sources (with @main stripped in ephemeral copies) + WasmBridge.swift
-      syncAppSources(cacheDir, scan, 'legacy', localOwnedSwiftFiles);
-      writeFileIfChanged(bridgePath, generateWasmBridgeSwift(scan));
+      fs.rmSync(bridgePath, { force: true });
     }
 
     const targetSourcesDir = path.join(cacheDir, 'Sources', TARGET_NAME);

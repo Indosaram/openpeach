@@ -105,7 +105,7 @@ describe('G1 — Multi-Screen Unmodified SwiftUI-Landmarks (list, favorites, det
 
       // 1. Render `list` screen from unmodified SwiftUI-Landmarks
       const listOut = await renderScreen(null, OPENPEACH_LIST_PNG);
-      expect(listOut.scene.sdk).toBe('OpenPeachSwiftUI');
+      expect(listOut.scene.sdk).toBe('OpenPeachSDK');
       expect(listOut.scene.app).toBe('LandmarksApp');
       expect(listOut.scene.screen).toBe('list');
       const listNode = findNode(listOut.scene.root, 'List');

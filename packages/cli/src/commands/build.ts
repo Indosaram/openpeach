@@ -580,7 +580,7 @@ export function createBrowserRuntimeSplitPlugin(
           };
         }
         return {
-          contents: `export const OPENPEACH_PIPELINE_ENV = 'OPENPEACH_PIPELINE';`,
+          contents: `export {};`,
           loader: 'js',
         };
       });

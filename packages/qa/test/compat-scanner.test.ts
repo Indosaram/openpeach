@@ -84,19 +84,12 @@ end\n`,
     // Verify discoverAutolinkedNativePackages directly
     const discovery = discoverAutolinkedNativePackages(appDir, { env: {} });
     expect(discovery.frameworkReady).toBe(false);
-    expect(discovery.recommendedPipeline).toBe('legacy');
+    expect(discovery.recommendedPipeline).toBe('framework');
     expect(discovery.blockingPackages).toEqual(['react-native-uninstalled-camera']);
     expect(discovery.packages.find((p) => p.name === 'expo-font')?.readiness).toBe('sdk-native');
     expect(discovery.packages.find((p) => p.name === 'expo-haptics')?.readiness).toBe('sdk-native');
     expect(discovery.packages.find((p) => p.name === 'react-native-safe-area-context')?.readiness).toBe('compiled-native');
     expect(discovery.packages.find((p) => p.name === 'react-native-screens')?.readiness).toBe('compiled-native');
-
-    // Verify OPENPEACH_PIPELINE=framework override
-    const forced = discoverAutolinkedNativePackages(appDir, {
-      env: { OPENPEACH_PIPELINE: 'framework' },
-    });
-    expect(forced.recommendedPipeline).toBe('framework');
-    expect(forced.pipelineReason).toBe('env:OPENPEACH_PIPELINE=framework');
 
     // Verify scanAppCompatibility structured JSON report
     const report = scanAppCompatibility(appDir, { generatedAt: '2026-12-17T00:00:00.000Z' });

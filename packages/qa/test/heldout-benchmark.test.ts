@@ -28,8 +28,7 @@ function resolvePipeline(): string {
       return argv[i + 1]!.trim();
     }
   }
-  const envValue = process.env.OPENPEACH_PIPELINE?.trim();
-  return envValue && envValue.length > 0 ? envValue : 'framework';
+  return 'framework';
 }
 
 const PIPELINE = resolvePipeline();
@@ -59,7 +58,6 @@ async function renderInChildProcess(appId: string, outPng: string, resultJson: s
   // fonts, as in the C4 benchmark.
   const env: Record<string, string | undefined> = {
     ...process.env,
-    OPENPEACH_PIPELINE: PIPELINE,
     ...(process.platform === 'darwin' ? { OPENPEACH_USE_SYSTEM_FONTS: '1' } : {}),
   };
   const proc = Bun.spawn([process.execPath, RENDER_SCRIPT, appId, outPng, resultJson], {

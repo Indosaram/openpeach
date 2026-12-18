@@ -27,7 +27,6 @@ import {
   type ParsedExpoModuleConfig,
   type ParsedPodspec,
 } from '../../core/src/native-package-builder.ts';
-import { OPENPEACH_PIPELINE_ENV } from '../../core/src/swiftui-project-scanner.ts';
 import {
   bundleReactNativeApp,
   type BundleReactNativeOptions,
@@ -3095,7 +3094,7 @@ export interface AutolinkedNativePackage {
 export interface DiscoverAutolinkedNativePackagesOptions {
   /** Additional parent directories containing a `node_modules` folder (e.g. external dep overlays). */
   extraNodeModulesDirs?: string[];
-  /** Optional environment map for `OPENPEACH_PIPELINE` override resolution (defaults to `process.env`). */
+  /** Optional environment map (defaults to `process.env`). */
   env?: Record<string, string | undefined>;
 }
 
@@ -3103,7 +3102,7 @@ export interface AutolinkedNativePackagesReport {
   projectRoot: string;
   packages: AutolinkedNativePackage[];
   frameworkReady: boolean;
-  recommendedPipeline: 'framework' | 'legacy';
+  recommendedPipeline: 'framework';
   pipelineReason: string;
   blockingPackages: string[];
   summary: {
@@ -3390,23 +3389,10 @@ export function discoverAutolinkedNativePackages(
   const blockingPackages = packages.filter((p) => !p.frameworkReady).map((p) => p.name);
   const frameworkReady = blockingPackages.length === 0;
 
-  const env = options.env ?? process.env;
-  const rawOverride = env[OPENPEACH_PIPELINE_ENV]?.trim().toLowerCase();
-  let recommendedPipeline: 'framework' | 'legacy';
-  let pipelineReason: string;
-  if (rawOverride === 'framework') {
-    recommendedPipeline = 'framework';
-    pipelineReason = `env:${OPENPEACH_PIPELINE_ENV}=framework`;
-  } else if (rawOverride === 'legacy') {
-    recommendedPipeline = 'legacy';
-    pipelineReason = `env:${OPENPEACH_PIPELINE_ENV}=legacy`;
-  } else if (frameworkReady) {
-    recommendedPipeline = 'framework';
-    pipelineReason = 'capability:all-native-packages-ready';
-  } else {
-    recommendedPipeline = 'legacy';
-    pipelineReason = `capability:blocking-native-packages:${blockingPackages.join(',')}`;
-  }
+  const recommendedPipeline: 'framework' = 'framework';
+  const pipelineReason = frameworkReady
+    ? 'capability:all-native-packages-ready'
+    : `capability:blocking-native-packages:${blockingPackages.join(',')}`;
 
   return {
     projectRoot: absRoot,

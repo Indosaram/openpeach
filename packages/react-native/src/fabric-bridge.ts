@@ -7,7 +7,7 @@
  * `native/compositor/` OPCM emission so upstream `ReactFabric` (or its vendored
  * `react-reconciler` fallback) speaks the exact `nativeFabricUIManager` ABI.
  *
- * Supports `OPENPEACH_PIPELINE=framework` routing without affecting legacy RN paths.
+ * Routes React Native apps through the unified Fabric framework pipeline.
  */
 
 import {
@@ -49,17 +49,16 @@ import type {
   DevicePresetId,
   ReferenceDeviceId,
 } from '../../core/src/device-presets.ts';
-import { OPENPEACH_PIPELINE_ENV } from '../../core/src/swiftui-project-scanner.ts';
 import { applyReactNativeFlexLayout } from './rn-flex-layout.ts';
 
 // ============================================================================
-// Pipeline Routing (`OPENPEACH_PIPELINE=framework|legacy`)
+// Pipeline Routing (Unified Fabric Framework Pipeline)
 // ============================================================================
 
-export type ReactNativePipeline = 'legacy' | 'framework';
+export type ReactNativePipeline = 'framework';
 
 export interface ResolveReactNativePipelineOptions {
-  /** Optional explicit override (`'framework'` or `'legacy'`). */
+  /** Optional explicit pipeline (`'framework'`). */
   explicitPipeline?: ReactNativePipeline;
   /** Optional environment map (defaults to `process.env`). */
   env?: Record<string, string | undefined>;
@@ -68,30 +67,17 @@ export interface ResolveReactNativePipelineOptions {
 }
 
 /**
- * Resolves whether React Native uses the clean-room Fabric framework pipeline
- * or the legacy TS reconciler. Honors `OPENPEACH_PIPELINE=framework|legacy`
- * and never branches on app names.
+ * Resolves the clean-room Fabric framework pipeline for React Native apps.
+ * Never branches on app names.
  */
 export function resolveReactNativePipeline(
   options: ResolveReactNativePipelineOptions = {},
 ): { pipeline: ReactNativePipeline; reason: string } {
-  if (options.explicitPipeline === 'framework' || options.explicitPipeline === 'legacy') {
+  if (options.explicitPipeline === 'framework') {
     return {
-      pipeline: options.explicitPipeline,
-      reason: `explicit:${options.explicitPipeline}`,
+      pipeline: 'framework',
+      reason: 'explicit:framework',
     };
-  }
-
-  const env = options.env ?? process.env;
-  const rawOverride = env[OPENPEACH_PIPELINE_ENV];
-  if (typeof rawOverride === 'string') {
-    const normalized = rawOverride.trim().toLowerCase();
-    if (normalized === 'framework') {
-      return { pipeline: 'framework', reason: `env:${OPENPEACH_PIPELINE_ENV}=framework` };
-    }
-    if (normalized === 'legacy') {
-      return { pipeline: 'legacy', reason: `env:${OPENPEACH_PIPELINE_ENV}=legacy` };
-    }
   }
 
   if (options.hasFabricRuntime) {

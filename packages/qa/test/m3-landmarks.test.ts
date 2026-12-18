@@ -62,7 +62,7 @@ describe('M3 — Unmodified SwiftUI-Landmarks on OpenPeach Clean-Room SDK', () =
       });
 
       // 1. Validate real SwiftUI SceneTree JSON emitted by compiled unmodified LandmarksApp
-      expect(scene.sdk).toBe('OpenPeachSwiftUI');
+      expect(scene.sdk).toBe('OpenPeachSDK');
       expect(scene.app).toBe('LandmarksApp');
 
       const navSplit = findNode(scene.root, 'NavigationSplitView');

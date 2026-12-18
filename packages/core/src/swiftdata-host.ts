@@ -2,7 +2,7 @@
  * OpenPeach SwiftData Host Persistence Engine (Universal: Bun SQLite + Browser IndexedDB)
  *
  * Implements the `openpeach_host.db_exec` and `openpeach_host.db_query` WASI/host
- * bridge for `swift/OpenPeachSwiftUI/SwiftData/`:
+ * bridge for `swift/OpenPeachSDK/Sources/SwiftData/`:
  *   - Under Bun (headless/CLI): backed by `bun:sqlite`, scoped strictly per `previewId`
  *     at `<storageDir>/openpeach-swiftdata-<previewId>.sqlite` (or `:memory:`).
  *   - Under Browser (or injected mock `IDBFactory`): backed by `IndexedDB` database
