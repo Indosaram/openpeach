@@ -7,7 +7,7 @@
  * in the browser or in Bun.
  */
 
-import type { SwiftUIScenePayload } from './swiftui-engine.ts';
+import type { SwiftUIScenePayload } from './swiftui-project-runtime.ts';
 import { resolveSFSymbolPath } from './ios-chrome.ts';
 import { resolveSfSymbolPath } from './sf-symbols.ts';
 import {
@@ -2113,8 +2113,37 @@ export async function instantiateSwiftWasmApp(
         const h = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : preset.height;
         const s = typeof scale === 'number' && Number.isFinite(scale) && scale > 0 ? scale : preset.scale;
         (exp.op_app_render as (w: number, h: number, s: number) => number)(w, h, s);
-      } else {
+      } else if (typeof exp.op_landmarks_render === 'function') {
         (exp.op_landmarks_render as () => number)();
+      } else if (typeof exp.op_run_loop_tick === 'function' || commitApplier.sequence > 0) {
+        if (commitApplier.sequence === 0 && typeof exp.op_run_loop_tick === 'function') {
+          (exp.op_run_loop_tick as () => number)();
+        }
+        const commitScene = commitApplier.toSceneInput();
+        const toSwiftUINode = (node: any): any => {
+          if (!node || typeof node !== 'object') return { type: 'view', children: [] };
+          return {
+            type: typeof node.type === 'string' ? node.type : 'view',
+            ...(typeof node.text === 'string' ? { text: node.text } : {}),
+            ...(typeof node.testID === 'string' ? { id: node.testID } : {}),
+            children: Array.isArray(node.children) ? node.children.map(toSwiftUINode) : [],
+          };
+        };
+        if (bootTelemetry && !hasRecordedFirstRender) {
+          hasRecordedFirstRender = true;
+          bootTelemetry = {
+            ...bootTelemetry,
+            firstFrameMs: Number((nowMs() - bootStartMs).toFixed(2)),
+          };
+        }
+        return {
+          sdk: 'OpenPeachSDK',
+          app: 'OpenPeachApp',
+          screen: 'root',
+          root: toSwiftUINode(commitScene),
+        };
+      } else {
+        throw new TypeError('WebAssembly module does not export op_app_render, op_landmarks_render, or op_run_loop_tick');
       }
       const payload = readBufferPayload(typeof exp.op_app_get_buf_ptr === 'function');
       if (bootTelemetry && !hasRecordedFirstRender) {
@@ -2313,21 +2342,32 @@ export async function instantiateSwiftWasmApp(
       return memory ? memory.buffer.byteLength : 0;
     },
     toggleFavorites() {
+      if (typeof exp.op_landmarks_toggle_favorites !== 'function') {
+        return { sdk: 'OpenPeachSDK', app: 'OpenPeachApp', screen: 'list', root: { type: 'view', children: [] } };
+      }
       (exp.op_landmarks_toggle_favorites as () => number)();
       return readBufferPayload(false);
     },
     selectLandmark(id: number) {
+      if (typeof exp.op_landmarks_select_landmark !== 'function') {
+        return { sdk: 'OpenPeachSDK', app: 'OpenPeachApp', screen: `detail:${id}`, root: { type: 'view', children: [] } };
+      }
       (exp.op_landmarks_select_landmark as (id: number) => number)(id);
       return readBufferPayload(false);
     },
     navigateBack() {
+      if (typeof exp.op_landmarks_navigate_back !== 'function') {
+        return { sdk: 'OpenPeachSDK', app: 'OpenPeachApp', screen: 'list', root: { type: 'view', children: [] } };
+      }
       (exp.op_landmarks_navigate_back as () => number)();
       return readBufferPayload(false);
     },
     isFavoritesOnly() {
+      if (typeof exp.op_landmarks_is_favorites_only !== 'function') return false;
       return (exp.op_landmarks_is_favorites_only as () => number)() === 1;
     },
     currentScreenId() {
+      if (typeof exp.op_landmarks_current_screen_id !== 'function') return 'list';
       const code = (exp.op_landmarks_current_screen_id as () => number)();
       if (code === 0) return 'list';
       return `detail:${code}`;

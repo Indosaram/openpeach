@@ -5,8 +5,8 @@ import React from 'react';
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   bundleReactNativeApp,
-  createOpenPeachRoot,
-  renderRoot,
+  createFabricRoot as createOpenPeachRoot,
+  renderFabricRoot as renderRoot,
   type SceneNode,
 } from '../src/index.ts';
 import AsyncStorageDefault, {
@@ -34,7 +34,7 @@ import AsyncStorageDefault, {
   resetStorageBridges,
   setItem,
   setItemAsync,
-} from '../src/bridges/storage.ts';
+} from '../src/runtime/storage.ts';
 
 function findNode(
   node: SceneNode | null | undefined,
@@ -467,7 +467,7 @@ describe('Todo 12: AsyncStorage and expo-secure-store Web/Bun bridges', () => {
     const root = createOpenPeachRoot();
     root.render(React.createElement(App));
     const tree = root.getSceneTree();
-    const out = tree?.children.find((c) => c.testID === 'mmkv-out');
+    const out = findNode(tree, (c) => c.testID === 'mmkv-out');
     expect(out?.text).toBe('user@example.com|42|true');
     // Setter identity remains stable across renders so effect deps do not churn.
     expect(seenSetters.size).toBe(1);

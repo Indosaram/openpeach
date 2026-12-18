@@ -14,7 +14,7 @@ import {
   OP_COMP_SV_VERSION,
   type NativeCompositorSession,
 } from '../../core/src/compositor-ffi.ts';
-import type { SharedValue } from './bridges/reanimated.ts';
+import type { SharedValue } from './runtime/reanimated.ts';
 
 const HEADER_I32_SEQLOCK = 4;
 const HEADER_I32_WRITE_COUNT = 5;

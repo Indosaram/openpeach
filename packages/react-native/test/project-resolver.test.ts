@@ -6,12 +6,12 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import {
   ProjectResolutionError,
   bundleResolvedReactNativeProject,
-  renderRoot,
+  renderFabricRoot as renderRoot,
   resolveReactNativeProject,
   serveProjectAsset,
   type SceneNode,
 } from '../src/index.ts';
-import { sfSymbolGlyph } from '../src/bridges/generated/sf-symbols.ts';
+import { sfSymbolGlyph } from '../src/runtime/generated/sf-symbols.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EXTERNAL_APPS_ROOT = path.join(REPO_ROOT, 'external-apps');

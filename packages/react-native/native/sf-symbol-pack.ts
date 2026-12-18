@@ -1,5 +1,5 @@
 // Packs sf-symbol-extract.swift output into the lazily loaded glyph data under
-// src/bridges/generated/sf-symbols/ (read by src/bridges/generated/sf-symbols.ts).
+// src/runtime/generated/sf-symbols/ (read by src/runtime/generated/sf-symbols.ts).
 //
 //   bun packages/react-native/native/sf-symbol-pack.ts <set> <extract.json> <aliases.json>
 //
@@ -21,7 +21,7 @@ const [set, extractPath, aliasesPath] = process.argv.slice(2);
 if (!set || !extractPath || !aliasesPath) {
   throw new Error('usage: sf-symbol-pack.ts <set> <extract.json> <aliases.json>');
 }
-const root = join(import.meta.dir, '../src/bridges/generated/sf-symbols');
+const root = join(import.meta.dir, '../src/runtime/generated/sf-symbols');
 const extract = JSON.parse(readFileSync(extractPath, 'utf8')) as Extract;
 const aliases = JSON.parse(readFileSync(aliasesPath, 'utf8')) as Record<string, string>;
 

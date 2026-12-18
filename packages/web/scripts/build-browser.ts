@@ -29,8 +29,38 @@ const result = await Bun.build({
         build.onResolve({ filter: /^node:fs$/ }, () => ({
           path: fsShim,
         }));
+        build.onResolve({ filter: /^node:module$/ }, () => ({
+          path: 'node-module-stub',
+          namespace: 'browser-node-stub',
+        }));
+        build.onResolve({ filter: /native-package-builder(\.ts)?$/ }, () => ({
+          path: 'native-package-builder-stub',
+          namespace: 'browser-node-stub',
+        }));
+        build.onResolve({ filter: /swiftui-project-scanner(\.ts)?$/ }, () => ({
+          path: 'swiftui-project-scanner-stub',
+          namespace: 'browser-node-stub',
+        }));
+        build.onLoad({ filter: /.*/, namespace: 'browser-node-stub' }, (args) => {
+          if (args.path === 'node-module-stub') {
+            return {
+              contents: `export const createRequire = () => { throw new Error('createRequire unavailable in browser'); };`,
+              loader: 'js',
+            };
+          }
+          if (args.path === 'native-package-builder-stub') {
+            return {
+              contents: `export const createWasmJsiHostImports = () => ({ imports: {}, bindInstance: () => {}, getHandleStats: () => ({ objects: 0, strings: 0, hostFunctions: 0 }) });`,
+              loader: 'js',
+            };
+          }
+          return {
+            contents: `export const OPENPEACH_PIPELINE_ENV = 'OPENPEACH_PIPELINE';`,
+            loader: 'js',
+          };
+        });
         build.onResolve(
-          { filter: /^\.\/(rn-runner|bundler|native-module-compiler|stickersmash-runner|project-resolver|bridges\/registry)\.ts$/ },
+          { filter: /^\.\/(rn-runner|bundler|native-module-compiler|stickersmash-runner|project-resolver|turbomodule-resolver)\.ts$/ },
           (args) => {
             if (args.importer === rnIndexPath) {
               return { path: args.path, namespace: 'browser-host-only-stub' };

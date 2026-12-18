@@ -2,10 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import {
   computeLayout,
   getCanvasKit,
-  lowerSwiftUIScene,
   makeContinuousRoundedRectPath,
   renderSceneWithSkia,
-  type SwiftUIScenePayload,
+  type SceneNodeInput,
 } from '../src/index.ts';
 import { layoutReactNativeScene } from '../../react-native/src/rn-layout.ts';
 
@@ -74,39 +73,25 @@ describe('P1 — Universal SwiftUI / RN Layout & Continuous Squircle Engine', ()
     expect(rendered.png.byteLength).toBeGreaterThan(200);
   });
 
-  test('lowerSwiftUIScene generically lowers arbitrary non-Landmarks SwiftUI trees', () => {
-    const payload: SwiftUIScenePayload = {
-      sdk: 'OpenPeachSwiftUI',
-      app: 'GenericNotesApp',
-      root: {
-        type: 'NavigationStack',
-        navigationTitle: 'My Notes',
-        children: [
-          {
-            type: 'List',
-            children: [
-              { type: 'Toggle', text: 'Pinned only', isOn: true },
-              {
-                type: 'NavigationLink',
-                meta: { itemId: 'note-42' },
-                children: [
-                  {
-                    type: 'HStack',
-                    children: [
-                      { type: 'Text', text: 'Architecture RFC' },
-                      { type: 'Spacer' },
-                      { type: 'Image', systemImage: 'star.fill', style: { color: '#FFCC00' } },
-                    ],
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
+  test('computeLayout generically lays out arbitrary non-Landmarks SceneNodeInput trees with continuous corners', () => {
+    const scene: SceneNodeInput = {
+      type: 'View',
+      testID: 'generic-notes-root',
+      style: { width: 402, height: 874, backgroundColor: '#F2F2F7', flexDirection: 'column', padding: 16 },
+      children: [
+        { type: 'Text', text: 'My Notes', style: { fontSize: 34, fontWeight: '700', color: '#000000' } },
+        {
+          type: 'View',
+          testID: 'notes-card',
+          style: { backgroundColor: '#FFFFFF', borderRadius: 12, cornerCurve: 'continuous', padding: 12, gap: 8 },
+          children: [
+            { type: 'Text', text: 'Pinned only', style: { fontSize: 17, color: '#000000' } },
+            { type: 'Text', text: 'Architecture RFC', style: { fontSize: 17, color: '#000000' } },
+          ],
+        },
+      ],
     };
 
-    const scene = lowerSwiftUIScene(payload, { width: 402, height: 874 });
     const laid = computeLayout(scene, { x: 0, y: 0, width: 402, height: 874 });
     expect(laid.modelRect.width).toBe(402);
     expect(laid.modelRect.height).toBe(874);

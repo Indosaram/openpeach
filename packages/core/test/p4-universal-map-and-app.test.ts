@@ -8,7 +8,7 @@ import {
   renderTileMapWithSkia,
 } from '../src/map-renderer.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
-import { flushSync, renderRoot } from '../../react-native/src/reconciler.ts';
+import { flushFabricSync as flushSync, renderFabricRoot as renderRoot } from '../../react-native/src/fabric-renderer.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EVIDENCE_DIR = path.join(
@@ -162,7 +162,7 @@ describe('P4: Universal Tile-Based MapView & New Unmodified External App General
       // Verify 3x3 flexWrap button grid geometry (3 columns x 3 rows)
       const buttons: any[] = [];
       const walk = (n: any) => {
-        if (n.type === 'Button') buttons.push(n);
+        if (n.type === 'Button' || typeof n.onPress === 'function') buttons.push(n);
         for (const c of n.children ?? []) walk(c);
       };
       walk(result.layoutTree);
@@ -203,7 +203,7 @@ describe('P4: Universal Tile-Based MapView & New Unmodified External App General
         const tree2 = root.getSceneTree();
         const dollarBtn = findNode(
           tree2,
-          (x) => x.type === 'Button' && x.children?.[0]?.text === 'DOLLAR'
+          (x) => typeof x.onPress === 'function' && x.children?.[0]?.text === 'DOLLAR'
         );
         expect(dollarBtn).not.toBeNull();
         flushSync(() => {

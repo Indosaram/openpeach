@@ -28,9 +28,9 @@ import {
   configureExpoDevice,
   createAudioPlayer,
   expoDeviceStateFromPreset,
-  flushSync,
+  flushFabricSync as flushSync,
   mockBridgeBus,
-  renderRoot,
+  renderFabricRoot as renderRoot,
   resetExtendedBridges,
   resetMockBridgeBus,
   setExtendedBridgePreviewId,
@@ -90,7 +90,7 @@ describe('Todo 10: 10 High-Frequency Expo SDK Bridges & Mock Control Panel UI', 
   });
 
   test('expo-extended.ts contains zero Node-only imports (100% browser-safe)', () => {
-    const srcPath = path.resolve(import.meta.dir, '../src/bridges/expo-extended.ts');
+    const srcPath = path.resolve(import.meta.dir, '../src/runtime/expo-extended.ts');
     const source = fs.readFileSync(srcPath, 'utf8');
     expect(source).not.toMatch(/from\s+['"]node:/);
     expect(source).not.toMatch(/require\(['"]node:/);
@@ -567,7 +567,7 @@ export async function runAllTenBridges() {
       );
 
       const bundled = await bundleReactNativeApp({ entryPath, outDir });
-      expect(bundled.code).toContain('bridges/expo-extended.ts');
+      expect(bundled.code).toContain('runtime/expo-extended.ts');
       expect(bundled.diagnostics).toEqual([]);
 
       const mod = await bundled.loadModule<{

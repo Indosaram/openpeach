@@ -97,7 +97,7 @@ describe('Todo 13 [C5] — Single-Package bunx openpeach CLI Bundle & Pack Smoke
     ]) {
       expect(entries).toContain(`package/docs/${asset}`);
     }
-    expect(entries.some((e) => e.startsWith('package/swift/OpenPeachSwiftUI/'))).toBe(true);
+    expect(entries.some((e) => e.startsWith('package/swift/OpenPeachSDK/'))).toBe(true);
 
     // Forbidden blobs & proprietary/internal files
     expect(entries.some((e) => e.includes('openpeach_landmarks.wasm'))).toBe(false);

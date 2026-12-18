@@ -27,9 +27,9 @@ import React, {
   type ReactElement,
   type ReactNode,
 } from 'react';
-import { mockBridgeBus } from './mock-bus.ts';
+import { mockBridgeBus } from '../runtime/mock-bus.ts';
 import { getActiveDevicePreset } from './expo-extended.ts';
-import { getTabBarSfSymbolGlyph } from './sf-symbol-glyphs.ts';
+import { getTabBarSfSymbolGlyph } from '../runtime/sf-symbol-glyphs.ts';
 import { SafeAreaInsetsContext } from '../index.ts';
 import {
   IOS_FLOATING_TAB_BAR_MEASUREMENTS,

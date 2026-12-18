@@ -9,7 +9,7 @@ import {
   readVectorIconFont,
   sourceStringLiterals,
   vectorIconFamilySources,
-} from '../src/bridges/vector-icon-glyphs.ts';
+} from '../src/runtime/vector-icon-glyphs.ts';
 
 const FIXTURE = join(import.meta.dir, 'fixtures/react-native-vector-icons');
 

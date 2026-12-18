@@ -9,11 +9,11 @@ import {
   type MockNetworkState,
   type MockNotificationPayload,
   type SensorReading,
-} from '../src/bridges/mock-bus.ts';
+} from '../src/runtime/mock-bus.ts';
 import {
   MockBridgeBus as ExpoCoreMockBridgeBus,
   mockBridgeBus as expoCoreMockBridgeBus,
-} from '../src/bridges/expo-core.ts';
+} from '../src/runtime/expo-core.ts';
 import {
   AsyncStorage,
   DEFAULT_PREVIEW_ID,
@@ -24,7 +24,7 @@ import {
   resetStorageBridges,
   resolvePreviewId,
   sanitizePreviewId,
-} from '../src/bridges/storage.ts';
+} from '../src/runtime/storage.ts';
 import { createMockPanelController } from '../../web/src/mock-panel-controller.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
@@ -490,8 +490,8 @@ describe('Todo 3: Browser-Safe MockBridgeBus Extraction & previewId Storage Isol
 
     test('browser bundling of mock-bus.ts, storage.ts, and mock-panel-controller.ts succeeds with zero Node/Bun imports', async () => {
       const entrypoints = [
-        path.join(REPO_ROOT, 'packages/react-native/src/bridges/mock-bus.ts'),
-        path.join(REPO_ROOT, 'packages/react-native/src/bridges/storage.ts'),
+        path.join(REPO_ROOT, 'packages/react-native/src/runtime/mock-bus.ts'),
+        path.join(REPO_ROOT, 'packages/react-native/src/runtime/storage.ts'),
         path.join(REPO_ROOT, 'packages/web/src/mock-panel-controller.ts'),
       ];
 

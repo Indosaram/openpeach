@@ -35,7 +35,8 @@ import {
   type FabricNodeHandle,
   type NativeFabricUIManager,
 } from './fabric-bridge.ts';
-import { setAnimationFrameBatcher } from './animated.ts';
+import { setAnimationFrameBatcher } from './runtime/animated-driver.ts';
+import { isReanimatedStyleHandle } from './runtime/reanimated.ts';
 import {
   DEFAULT_SAFE_AREA_INSETS,
   SafeAreaInsetsContext,
@@ -340,11 +341,30 @@ function enrichSceneNodeWithFabricNode(
   if (typeof rawProps.onChangeText === 'function' && !sceneNode.onChangeText) {
     sceneNode.onChangeText = rawProps.onChangeText as (text: string) => void;
   }
+  if (
+    fabricNode.viewName === 'RCTSinglelineTextInputView' ||
+    fabricNode.viewName === 'RCTMultilineTextInputView' ||
+    fabricNode.viewName === 'TextInput'
+  ) {
+    sceneNode.type = 'TextInput';
+    if (typeof rawProps.placeholder === 'string' && sceneNode.placeholder === undefined) {
+      sceneNode.placeholder = rawProps.placeholder;
+    }
+    if (rawProps.value !== undefined && rawProps.value !== null) {
+      const valueStr = String(rawProps.value);
+      if (valueStr !== '' || sceneNode.text === undefined) {
+        sceneNode.text = valueStr;
+      }
+    }
+  }
   if (typeof rawProps.onValueChange === 'function' && !(sceneNode as { onValueChange?: unknown }).onValueChange) {
     (sceneNode as { onValueChange?: unknown }).onValueChange = rawProps.onValueChange;
   }
   if (typeof rawProps.disabled === 'boolean' && sceneNode.disabled === undefined) {
     sceneNode.disabled = rawProps.disabled;
+  }
+  if (rawProps.gesture && !(sceneNode as { gesture?: unknown }).gesture) {
+    (sceneNode as { gesture?: unknown }).gesture = rawProps.gesture;
   }
   if (props.vectorDrawList && typeof props.vectorDrawList === 'object') {
     (sceneNode as { vectorDrawList?: unknown }).vectorDrawList = props.vectorDrawList;
@@ -357,12 +377,21 @@ function enrichSceneNodeWithFabricNode(
     fabricNode.viewName === 'RCTImageView' ||
     fabricNode.viewName === 'ExpoImage' ||
     fabricNode.viewName === 'Image';
-  if (isImageView || props.imageBase64 || props.imagePath || props.source) {
+  const rawImageBytes =
+    props.imageBytes instanceof Uint8Array
+      ? props.imageBytes
+      : rawProps.imageBytes instanceof Uint8Array
+        ? rawProps.imageBytes
+        : undefined;
+  if (isImageView || props.imageBase64 || props.imagePath || props.source || rawImageBytes) {
     const img = extractImageSourceFromProps(props);
-    if (isImageView || img.imageBase64 || img.imagePath) {
+    if (isImageView || img.imageBase64 || img.imagePath || rawImageBytes) {
       sceneNode.type = 'Image';
       if (img.imageBase64) sceneNode.imageBase64 = img.imageBase64;
       if (img.imagePath) sceneNode.imagePath = img.imagePath;
+      if (rawImageBytes) {
+        (sceneNode as { imageBytes?: Uint8Array }).imageBytes = rawImageBytes;
+      }
       if (img.contentMode) {
         (sceneNode as { contentMode?: string }).contentMode = img.contentMode;
       }
@@ -375,6 +404,7 @@ function enrichSceneNodeWithFabricNode(
   if (flatStyle && sceneNode.style) {
     const s = sceneNode.style as Record<string, unknown>;
     for (const key of [
+      'flexDirection',
       'borderWidth',
       'borderColor',
       'borderTopWidth',
@@ -424,6 +454,56 @@ function enrichSceneNodeWithFabricNode(
       s.shadowOffsetX = offset?.width ?? 0;
       s.shadowOffsetY = offset?.height ?? -3;
       s.shadowRadius = typeof flatStyle.shadowRadius === 'number' ? flatStyle.shadowRadius : 3;
+    }
+  }
+  if (rawProps.style && sceneNode.style) {
+    const s = sceneNode.style as Record<string, unknown>;
+    const collectStyleItems = (val: unknown, out: unknown[]): void => {
+      if (!val) return;
+      if (Array.isArray(val)) {
+        for (const v of val) collectStyleItems(v, out);
+      } else {
+        out.push(val);
+      }
+    };
+    const styleItems: unknown[] = [];
+    collectStyleItems(rawProps.style, styleItems);
+    for (const item of styleItems) {
+      if (isReanimatedStyleHandle(item)) {
+        const evaluated = item.evaluate() as Record<string, unknown>;
+        if (typeof evaluated.opacity === 'number') s.opacity = evaluated.opacity;
+        if (typeof evaluated.translateX === 'number') s.translateX = evaluated.translateX;
+        if (typeof evaluated.translateY === 'number') s.translateY = evaluated.translateY;
+        if (typeof evaluated.scale === 'number') {
+          s.scale = evaluated.scale;
+          s.scaleX = evaluated.scale;
+          s.scaleY = evaluated.scale;
+        }
+        if (typeof evaluated.rotate === 'number') s.rotate = evaluated.rotate;
+        if (Array.isArray(evaluated.transform)) {
+          for (const t of evaluated.transform as Array<Record<string, unknown>>) {
+            if (!t || typeof t !== 'object') continue;
+            if (typeof t.translateX === 'number') s.translateX = t.translateX;
+            if (typeof t.translateY === 'number') s.translateY = t.translateY;
+            if (typeof t.scale === 'number') {
+              s.scale = t.scale;
+              s.scaleX = t.scale;
+              s.scaleY = t.scale;
+            }
+            if (typeof t.scaleX === 'number') s.scaleX = t.scaleX;
+            if (typeof t.scaleY === 'number') s.scaleY = t.scaleY;
+            if (typeof t.rotate === 'string') {
+              const m = t.rotate.match(/^(-?[\d.]+)(deg|rad)?$/i);
+              if (m) {
+                const v = Number(m[1]);
+                s.rotate = m[2]?.toLowerCase() === 'rad' ? v : (v * Math.PI) / 180;
+              }
+            } else if (typeof t.rotate === 'number') {
+              s.rotate = t.rotate;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -633,7 +713,9 @@ function normalizeHostProps(
         typeof value === 'function'
           ? (() => {
               try {
-                return (value as (state: { pressed: boolean }) => unknown)({ pressed: false });
+                return (value as (state: { pressed: boolean }) => unknown)({
+                  pressed: Boolean(rawProps.pressed),
+                });
               } catch {
                 return undefined;
               }
@@ -663,11 +745,27 @@ function normalizeHostProps(
   }
 
   // Apply TouchableOpacity disabled/active opacity semantics
-  if (type === 'TouchableOpacity' && out.disabled) {
+  if (type === 'TouchableOpacity' && (out.disabled || out.pressed === true)) {
     const s = (out.style && typeof out.style === 'object'
       ? { ...(out.style as Record<string, unknown>) }
       : {}) as Record<string, unknown>;
-    if (s.opacity === undefined) s.opacity = 0.4;
+    if (out.pressed === true && s.opacity === undefined) {
+      s.opacity = typeof out.activeOpacity === 'number' ? out.activeOpacity : 0.2;
+    } else if (out.disabled && s.opacity === undefined) {
+      s.opacity = 0.4;
+    }
+    out.style = s;
+  }
+  if (type === 'ScrollView') {
+    const s = (out.style && typeof out.style === 'object'
+      ? { ...(out.style as Record<string, unknown>) }
+      : {}) as Record<string, unknown>;
+    if (out.horizontal === true && s.flexDirection === undefined) {
+      s.flexDirection = 'row';
+    }
+    if (typeof out.backgroundColor === 'string' && s.backgroundColor === undefined) {
+      s.backgroundColor = out.backgroundColor;
+    }
     out.style = s;
   }
 
@@ -871,6 +969,13 @@ const fabricHostConfig: Record<string, unknown> = {
     const hiddenStyle = {
       ...((normalized.style as Record<string, unknown>) ?? {}),
       display: 'none',
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      width: 0,
+      height: 0,
+      overflow: 'hidden',
+      opacity: 0,
     };
     const clonedNode = ui.cloneNodeWithNewProps(instance.node, {
       ...normalized,
@@ -950,6 +1055,7 @@ const fabricHostConfig: Record<string, unknown> = {
   },
   startSuspendingCommit(): void {},
   suspendInstance(): void {},
+  suspendOnActiveViewTransition(): void {},
   waitForCommitToBeReady(): null {
     return null;
   },
@@ -990,7 +1096,7 @@ const fabricHostConfig: Record<string, unknown> = {
 
 const fabricReconciler = ReactReconciler(fabricHostConfig as never);
 
-function flushFabricSync<R>(fn?: () => R): R {
+export function flushFabricSync<R>(fn?: () => R): R {
   const prevPriority = currentUpdatePriority;
   const prevForceSync = forceSyncPriority;
   currentUpdatePriority = DiscreteEventPriority;
@@ -1393,4 +1499,20 @@ export function renderFabricRoot(
   const root = createFabricRoot(options);
   root.render(element);
   return root;
+}
+
+/**
+ * Renders `element` into a temporary `FabricRoot`, returns the committed `SceneNode`,
+ * and unmounts cleanly. Drop-in replacement for legacy `renderToSceneTree`.
+ */
+export function renderToFabricSceneTree(
+  element: ReactNode,
+  options: CreateFabricRootOptions = {},
+): SceneNode | null {
+  const root = renderFabricRoot(element, options);
+  try {
+    return root.getSceneTree();
+  } finally {
+    root.unmount();
+  }
 }

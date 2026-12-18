@@ -5,7 +5,7 @@ import {
   loadSwiftUIProject,
   renderSwiftUISceneWithSkia,
 } from '../../core/src/swiftui-project-runtime.ts';
-import type { SwiftUISceneNode } from '../../core/src/swiftui-engine.ts';
+import type { SwiftUISceneNode } from '../../core/src/swiftui-project-runtime.ts';
 import { gradeAgainstSimulator } from '../src/simctl-oracle.ts';
 
 const PROJECT_ROOT = path.resolve(import.meta.dir, '../../..');
@@ -56,7 +56,7 @@ describe('M3 — Unmodified SwiftUI-Landmarks on OpenPeach Clean-Room SDK', () =
       const scene = runtime.handle.render();
       fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
       await Bun.write(SCENE_OUT_PATH, JSON.stringify(scene));
-      const output = await renderSwiftUISceneWithSkia(runtime, scene, {
+      const output = await renderSwiftUISceneWithSkia(runtime, null, {
         pngOutPath: OPENPEACH_LIST_PNG,
         mapTileCacheDir: path.join(PROJECT_ROOT, '.cache', 'map-tiles'),
       });

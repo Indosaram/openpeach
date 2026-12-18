@@ -18,7 +18,6 @@ import {
   instantiateSwiftWasmLandmarks,
   renderSceneWithSkia,
 } from '../../core/src/index.ts';
-import { lowerSwiftUIScene } from '../../core/src/swiftui-engine.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
 import { createManualFrameDriver, setAnimationFrameDriver } from '../../react-native/src/index.ts';
 import { installDepsWithoutDirtyTree, overlayMatchesSource } from '../../../benchmarks/setup-external-apps.ts';
@@ -109,21 +108,12 @@ async function renderSwiftUI(manifest: HeldoutManifest, absAppDir: string, outPn
         };
       },
     });
-    let scene;
-    if (built.pipeline === 'framework' || handle.hasCommitChannel()) {
-      if (handle.getCommitApplier().sequence === 0) {
-        handle.runLoopTick();
-      }
-      scene = handle.getCommitScene();
-      if (!scene) {
-        throw new Error(`SwiftUI framework app committed empty scene tree (${absAppDir})`);
-      }
-    } else {
-      scene = lowerSwiftUIScene(handle.render(), {
-        width: logicalWidth,
-        height: logicalHeight,
-        resolveImage,
-      });
+    if (handle.getCommitApplier().sequence === 0) {
+      handle.runLoopTick();
+    }
+    const scene = handle.getCommitScene();
+    if (!scene) {
+      throw new Error(`SwiftUI framework app committed empty scene tree (${absAppDir})`);
     }
     const layout = computeLayout(scene, { x: 0, y: 0, width: logicalWidth, height: logicalHeight });
     const rendered = await renderSceneWithSkia(layout, {

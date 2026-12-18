@@ -55,15 +55,14 @@ import {
   type DevicePresetId,
   type SafeAreaInsets,
 } from '../../core/src/device-presets.ts';
-import { applyDeviceToExpoBridges } from './bridges/expo-extended.ts';
+import { applyDeviceToExpoBridges } from './runtime/expo-extended.ts';
 import {
   NativeModules,
   registerNativeModule,
   requestedStatusBarContentStyle,
   type SceneNode,
 } from './index.ts';
-import type { ExpoRouterManifest } from './bridges/expo-router.ts';
-import type { OpenPeachRoot } from './reconciler.ts';
+import type { ExpoRouterManifest } from './runtime/expo-router.ts';
 import {
   buildPhase3bFabricWasmModule,
 } from '../../core/src/native-package-builder.ts';
@@ -152,7 +151,7 @@ export interface FrameworkPipelineInfo {
 export interface RunReactNativeAppResult {
   bundle: BundledReactNativeApp;
   nativeModule: LoadedNativeModule<OpenPeachDeviceNativeModule>;
-  root: OpenPeachRoot | FabricRoot;
+  root: FabricRoot;
   sceneTree: SceneNode;
   layoutTree: LayoutNode;
   render: SkiaRenderResult;
@@ -889,6 +888,7 @@ async function runReactNativeAppViaFramework(
     width: number;
     height: number;
     scale: number;
+    deviceScale: number;
     safeArea: SafeAreaInsets;
     backgroundColor?: string;
     includeStatusBar?: boolean;
@@ -941,7 +941,7 @@ async function runReactNativeAppViaFramework(
       projectDir: options.projectDir,
       extraNodeModulesDirs: options.extraNodeModulesDirs,
       safeArea: options.safeArea,
-      window: { width, height, scale },
+      window: { width, height, scale: options.deviceScale },
     });
 
     sceneTree = root.getSceneTree();
@@ -1282,84 +1282,27 @@ export async function runReactNativeApp(
     explicitPipeline: options.pipeline,
   });
 
-  let root: OpenPeachRoot | FabricRoot;
-  let sceneTree: SceneNode;
-  let screenLayout: LayoutNode;
-  let render: SkiaRenderResult;
-  let frameworkInfo: FrameworkPipelineInfo | undefined;
-
-  if (resolvedPipeline.pipeline === 'framework') {
-    const fwResult = await runReactNativeAppViaFramework(AppExport, {
-      entryPath,
-      projectDir: resolvedProject?.projectDir ?? path.dirname(entryPath),
-      extraNodeModulesDirs: options.extraNodeModulesDirs,
-      frameworkBuildDir: options.frameworkBuildDir,
-      pipelineReason: resolvedPipeline.reason,
-      width: logicalWidth,
-      height: logicalHeight,
-      scale,
-      safeArea: options.safeArea ?? device.safeArea,
-      backgroundColor,
-      includeStatusBar: options.includeStatusBar,
-      restoreHostTimers,
-      hasVisibleContent,
-    });
-    root = fwResult.root;
-    sceneTree = fwResult.sceneTree;
-    screenLayout = fwResult.layoutTree;
-    render = fwResult.render;
-    frameworkInfo = fwResult.framework;
-  } else {
-    const { renderRoot } = await import('./reconciler.ts');
-    const legacyRoot = renderRoot(React.createElement(AppExport), {
-      safeArea: options.safeArea ?? device.safeArea,
-      window: { width: logicalWidth, height: logicalHeight, scale: device.scale },
-    });
-
-    let legacySceneTree = legacyRoot.getSceneTree();
-    restoreHostTimers();
-    let waitedForContent = false;
-    for (
-      let attempt = 0;
-      attempt < 25 && (!legacySceneTree || typeof legacySceneTree !== 'object' || typeof legacySceneTree.type !== 'string' || !hasVisibleContent(legacySceneTree));
-      attempt++
-    ) {
-      waitedForContent = true;
-      restoreHostTimers();
-      await Bun.sleep(10);
-      restoreHostTimers();
-      legacySceneTree = legacyRoot.getSceneTree();
-    }
-    if (waitedForContent) {
-      // Allow one extra microtask/effect flush once async providers (e.g. NavigationContainer linking, i18n) mount their initial screen.
-      restoreHostTimers();
-      await Bun.sleep(15);
-      restoreHostTimers();
-      legacySceneTree = legacyRoot.getSceneTree();
-    }
-    if (!legacySceneTree || typeof legacySceneTree !== 'object' || typeof legacySceneTree.type !== 'string') {
-      const errors = legacyRoot
-        .getErrors()
-        .map((e) => (e.error instanceof Error ? e.error.message : String(e.error)))
-        .join('; ');
-      legacyRoot.unmount();
-      throw new Error(
-        `runReactNativeApp: App() from "${entryPath}" did not return a valid SceneNode${errors ? ` (React errors: ${errors})` : ''}`
-      );
-    }
-
-    const legacyResult = await renderReactNativeScene(legacySceneTree, {
-      width: logicalWidth,
-      height: logicalHeight,
-      scale,
-      backgroundColor,
-      includeStatusBar: options.includeStatusBar,
-    });
-    root = legacyRoot;
-    sceneTree = legacySceneTree;
-    screenLayout = legacyResult.layoutTree;
-    render = legacyResult.render;
-  }
+  const fwResult = await runReactNativeAppViaFramework(AppExport, {
+    entryPath,
+    projectDir: resolvedProject?.projectDir ?? path.dirname(entryPath),
+    extraNodeModulesDirs: options.extraNodeModulesDirs,
+    frameworkBuildDir: options.frameworkBuildDir,
+    pipelineReason: resolvedPipeline.reason,
+    width: logicalWidth,
+    height: logicalHeight,
+    scale,
+    deviceScale: device.scale,
+    safeArea: options.safeArea ?? device.safeArea,
+    backgroundColor,
+    includeStatusBar: options.includeStatusBar,
+    restoreHostTimers,
+    hasVisibleContent,
+  });
+  const root: FabricRoot = fwResult.root;
+  const sceneTree: SceneNode = fwResult.sceneTree;
+  const screenLayout: LayoutNode = fwResult.layoutTree;
+  const render: SkiaRenderResult = fwResult.render;
+  const frameworkInfo: FrameworkPipelineInfo | undefined = fwResult.framework;
 
   if (options.outputPngPath) {
     const outPath = path.resolve(options.outputPngPath);

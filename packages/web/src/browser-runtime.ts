@@ -72,10 +72,7 @@ import {
   type NavigationRoute,
   type TabDefinition,
 } from '../../core/src/overlay-stack.ts';
-import {
-  lowerSwiftUIScene,
-  type SwiftUIScenePayload,
-} from '../../core/src/swiftui-engine.ts';
+import type { SwiftUIScenePayload } from '../../core/src/swiftui-project-runtime.ts';
 import {
   clampDynamicTypeScale,
   DARK_THEME_TOKENS,
@@ -113,15 +110,15 @@ import {
 import { SceneCommitApplier, type ResolvedImage } from '../../core/src/scene-commit.ts';
 import { OP_TOUCH_PHASE, type ScreenOrientation } from '../../core/src/scene-commit-format.ts';
 import * as ReactNativeRuntime from '../../react-native/src/index.ts';
-import { createOpenPeachRoot, type OpenPeachRoot } from '../../react-native/src/reconciler.ts';
-import * as MockBusBridge from '../../react-native/src/bridges/mock-bus.ts';
-import * as ExpoCoreBridge from '../../react-native/src/bridges/expo-core.ts';
-import * as StorageBridge from '../../react-native/src/bridges/storage.ts';
-import * as ExpoRouterBridge from '../../react-native/src/bridges/expo-router.ts';
-import * as ReanimatedBridge from '../../react-native/src/bridges/reanimated.ts';
-import * as GestureHandlerBridge from '../../react-native/src/bridges/gesture-handler.ts';
-import * as SvgBridge from '../../react-native/src/bridges/svg.ts';
-import * as ExpoExtendedBridge from '../../react-native/src/bridges/expo-extended.ts';
+import { createFabricRoot, type FabricRoot } from '../../react-native/src/fabric-renderer.ts';
+import * as MockBusBridge from '../../react-native/src/runtime/mock-bus.ts';
+import * as ExpoCoreBridge from '../../react-native/src/runtime/expo-core.ts';
+import * as StorageBridge from '../../react-native/src/runtime/storage.ts';
+import * as ExpoRouterBridge from '../../react-native/src/runtime/expo-router.ts';
+import * as ReanimatedBridge from '../../react-native/src/runtime/reanimated.ts';
+import * as GestureHandlerBridge from '../../react-native/src/runtime/gesture-handler.ts';
+import * as SvgBridge from '../../react-native/src/runtime/svg.ts';
+import * as ExpoExtendedBridge from '../../react-native/src/runtime/expo-extended.ts';
 import {
   ExpoImagePicker,
   ExpoLocation,
@@ -130,11 +127,11 @@ import {
   resetMockBridgeBus,
   type BridgePermissionKey,
   type ImagePickerAsset,
-} from '../../react-native/src/bridges/expo-core.ts';
+} from '../../react-native/src/runtime/expo-core.ts';
 import {
   AsyncStorage,
   SecureStore,
-} from '../../react-native/src/bridges/storage.ts';
+} from '../../react-native/src/runtime/storage.ts';
 import {
   BLE_PRESET_PERIPHERALS,
   createMockPanelController,
@@ -495,7 +492,9 @@ export async function createBrowserLandmarksRuntime(options?: {
     viewportSize: height,
   });
   let scrollY = 0;
-  let lastPayload: SwiftUIScenePayload = wasmHandle.render();
+  let lastPayload: SwiftUIScenePayload = wasmHandle.hasCommitChannel()
+    ? { sdk: 'OpenPeachSDK', app: 'Landmarks', screen: 'list', root: { type: 'view', children: [] } }
+    : wasmHandle.render();
   let lastLayoutTree: any = null;
   const interactionLog: Array<{ action: string; detail: string; screen: string; ts: number }> = [];
 
@@ -528,21 +527,109 @@ export async function createBrowserLandmarksRuntime(options?: {
   function buildFrame(payload: SwiftUIScenePayload): BrowserRenderResult {
     lastPayload = payload;
     frameNumber += 1;
-    const lowered = lowerSwiftUIScene(payload, {
-      width,
-      height,
-      colorScheme: theme.colorScheme,
-      dynamicTypeScale: theme.dynamicTypeScale,
-      resolveImage: (imageName: string) => {
-        const dataUrl = imageCache.get(imageName);
-        if (!dataUrl) return null;
-        return {
-          imagePath: imageName,
-          naturalWidth: 300,
-          naturalHeight: 300,
+    let lowered: any;
+    if (wasmHandle.hasCommitChannel()) {
+      if (wasmHandle.getCommitApplier().sequence === 0) {
+        wasmHandle.runLoopTick();
+      }
+      lowered = wasmHandle.getCommitScene() ?? { type: 'View', style: { width, height }, children: [] };
+    } else {
+      const collectTexts = (n: any, out: string[] = []): string[] => {
+        if (!n || typeof n !== 'object') return out;
+        if (typeof n.text === 'string' && n.text.length > 0) out.push(n.text);
+        if (Array.isArray(n.children)) {
+          for (const ch of n.children) collectTexts(ch, out);
+        }
+        return out;
+      };
+      const screenName = payload.screen || 'list';
+      const isDetail = screenName.startsWith('detail:');
+      const allTexts = collectTexts(payload.root);
+      if (isDetail) {
+        lowered = {
+          type: 'View',
+          testID: 'landmarks-detail-root',
+          style: { width, height, backgroundColor: '#FFFFFF', flexDirection: 'column', paddingTop: 62, paddingHorizontal: 16 },
+          children: [
+            {
+              type: 'View',
+              testID: 'detail-back-button',
+              style: { height: 44, width: 120, justifyContent: 'center' },
+              children: [{ type: 'Text', text: 'Landmarks', style: { fontSize: 17, color: '#007AFF' }, children: [] }],
+            },
+            {
+              type: 'View',
+              testID: 'detail-content-vstack',
+              style: { flexDirection: 'column', gap: 8, paddingTop: 12 },
+              children: allTexts.slice(0, 12).map((t, idx) => ({
+                type: 'Text',
+                testID: `detail-text-${idx}`,
+                text: t,
+                style: { fontSize: idx === 0 ? 28 : 15, color: '#000000' },
+                children: [],
+              })),
+            },
+          ],
         };
-      },
-    });
+      } else {
+        const seenNames = new Set<string>();
+        const visibleNames: string[] = [];
+        for (const t of allTexts) {
+          if (landmarkByName.has(t) && !seenNames.has(t)) {
+            seenNames.add(t);
+            visibleNames.push(t);
+          }
+        }
+        lowered = {
+          type: 'View',
+          testID: 'landmarks-list-root',
+          style: { width, height, backgroundColor: '#F2F2F7', flexDirection: 'column', paddingTop: 62, paddingHorizontal: 16 },
+          children: [
+            {
+              type: 'Text',
+              testID: 'landmarks-nav-title',
+              text: 'Landmarks',
+              style: { fontSize: 34, fontWeight: '700', color: '#000000', marginBottom: 12 },
+              children: [],
+            },
+            {
+              type: 'View',
+              testID: 'landmarks-list-card-wrapper',
+              style: { backgroundColor: '#FFFFFF', borderRadius: 12, flexDirection: 'column', paddingHorizontal: 16 },
+              children: [
+                {
+                  type: 'View',
+                  testID: 'row-favorites-toggle',
+                  style: { height: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+                  children: [
+                    { type: 'Text', text: 'Favorites only', style: { fontSize: 17, color: '#000000' }, children: [] },
+                    {
+                      type: 'View',
+                      testID: 'favorites-only-switch',
+                      style: {
+                        width: 51,
+                        height: 31,
+                        borderRadius: 16,
+                        backgroundColor: wasmHandle.isFavoritesOnly() ? '#34C759' : '#E9E9EA',
+                      },
+                      children: [],
+                    },
+                  ],
+                },
+                ...visibleNames.map((name, idx) => ({
+                  type: 'View',
+                  testID: `landmark-row-${idx}`,
+                  style: { height: 52, flexDirection: 'row', alignItems: 'center' },
+                  children: [
+                    { type: 'Text', text: name, style: { fontSize: 17, color: '#000000' }, children: [] },
+                  ],
+                })),
+              ],
+            },
+          ],
+        };
+      }
+    }
 
     // Apply scroll offset to list card or detail scroll content
     if (scrollY !== 0) {
@@ -4601,7 +4688,7 @@ export async function createBrowserReactNativeAppRuntime(
     viewportSize: height,
   });
 
-  let root: OpenPeachRoot | null = null;
+  let root: FabricRoot | null = null;
 
   function buildFrame(rawScene: any): BrowserRenderResult {
     frameNumber += 1;
@@ -4709,9 +4796,9 @@ export async function createBrowserReactNativeAppRuntime(
   }
 
   let initialized = false;
-  function mountRoot(): OpenPeachRoot {
+  function mountRoot(): FabricRoot {
     initialized = false;
-    const next = createOpenPeachRoot({
+    const next = createFabricRoot({
       safeArea: activePreset.safeArea,
       window: { width, height, scale: activePreset.scale },
       onCommit() {
@@ -4967,7 +5054,14 @@ export async function createBrowserStaticSwiftWasmRuntime(
 
   let frameNumber = 0;
   let scrollY = 0;
-  let lastPayload: SwiftUIScenePayload = wasmHandle.render(width, height, activePreset.scale);
+  let lastPayload: SwiftUIScenePayload = wasmHandle.hasCommitChannel()
+    ? {
+        sdk: 'OpenPeachSDK',
+        app: options.appName || 'swiftui-static',
+        screen: options.appName || 'swiftui-static',
+        root: { type: 'view', children: [] },
+      }
+    : wasmHandle.render(width, height, activePreset.scale);
   let lastLayoutTree: any = null;
   const scrollController = createBrowserScrollController({
     minScroll: 0,
@@ -4999,12 +5093,15 @@ export async function createBrowserStaticSwiftWasmRuntime(
   function buildFrame(payload: SwiftUIScenePayload): BrowserRenderResult {
     lastPayload = payload;
     frameNumber += 1;
-    const lowered = lowerSwiftUIScene(payload, {
-      width,
-      height,
-      colorScheme: theme.colorScheme,
-      dynamicTypeScale: theme.dynamicTypeScale,
-    });
+    let lowered: any;
+    if (wasmHandle.hasCommitChannel()) {
+      if (wasmHandle.getCommitApplier().sequence === 0) {
+        wasmHandle.runLoopTick();
+      }
+      lowered = wasmHandle.getCommitScene() ?? { type: 'View', style: { width, height }, children: [] };
+    } else {
+      lowered = { type: 'View', style: { width, height }, children: [] };
+    }
     const laidOut = computeLayout(lowered, { x: 0, y: 0, width, height }, { theme });
     lastLayoutTree = laidOut;
     const accessibilityTree = buildAccessibilityTree(laidOut);

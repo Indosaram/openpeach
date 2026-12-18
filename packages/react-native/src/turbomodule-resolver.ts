@@ -34,21 +34,21 @@ export interface TurboExpoModuleBinding {
   readonly matchSubpaths?: boolean;
 }
 
-function resolveHostRuntimePath(relativeFromBridges: string): string {
-  const localCandidate = path.resolve(import.meta.dir, './bridges', relativeFromBridges);
+function resolveHostRuntimePath(relativeFromRuntime: string): string {
+  const localCandidate = path.resolve(import.meta.dir, './runtime', relativeFromRuntime);
   if (fs.existsSync(localCandidate)) {
     return localCandidate;
   }
   const pkgRoot = resolvePackageRoot();
   const repoCandidate = path.join(
     pkgRoot,
-    'packages/react-native/src/bridges',
-    relativeFromBridges,
+    'packages/react-native/src/runtime',
+    relativeFromRuntime,
   );
   if (fs.existsSync(repoCandidate)) {
     return repoCandidate;
   }
-  return path.join(pkgRoot, 'dist/bridges', relativeFromBridges);
+  return path.join(pkgRoot, 'dist/runtime', relativeFromRuntime);
 }
 
 const HOST_RN_RUNTIME_PATH = (() => {

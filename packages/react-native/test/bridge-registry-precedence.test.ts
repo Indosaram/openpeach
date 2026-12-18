@@ -8,23 +8,20 @@ import {
   getRegisteredSkiaFonts,
 } from '../../core/src/skia-renderer.ts';
 import {
-  BRIDGE_REGISTRY,
   DEFAULT_SAFE_AREA_INSETS,
-  EXPO_CORE_BRIDGE_PATH,
-  STORAGE_BRIDGE_PATH,
   bundleReactNativeApp,
   bundleResolvedReactNativeProject,
-  getImplementedBridgeEntry,
-  hasImplementedBridge,
-  isRegisteredBridgePackage,
   mockBridgeBus,
-  registerBridgeEntry,
-  resetBridgeRegistry,
   resetCommunityStubDiagnostics,
   resetMockBridgeBus,
   type BridgeCallLogEntry,
 } from '../src/index.ts';
-import { renderToSceneTree } from '../src/reconciler.ts';
+import { renderToFabricSceneTree as renderToSceneTree } from '../src/fabric-renderer.ts';
+import {
+  DEFAULT_TURBO_EXPO_BINDINGS,
+  resolveTurboExpoModuleBinding as getTurboExpoBinding,
+  hasTurboExpoModuleBinding as hasTurboExpoBinding,
+} from '../src/turbomodule-resolver.ts';
 
 const createdTempDirs: string[] = [];
 
@@ -42,21 +39,19 @@ afterAll(() => {
 
 describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
   beforeEach(() => {
-    resetBridgeRegistry();
     resetMockBridgeBus();
     resetCommunityStubDiagnostics();
     clearRegisteredSkiaFonts();
   });
 
   afterEach(() => {
-    resetBridgeRegistry();
     resetMockBridgeBus();
     resetCommunityStubDiagnostics();
     clearRegisteredSkiaFonts();
   });
 
-  describe('Unified declarative bridge registry (bridges/registry.ts)', () => {
-    test('maps all Wave 1 canonical packages to authoritative bridge entrypoints', () => {
+  describe('Unified TurboModule & ExpoModulesCore host resolver (turbomodule-resolver.ts)', () => {
+    test('maps all Wave 1 canonical packages to authoritative runtime host entrypoints', () => {
       const wave1Expo = [
         'expo-image',
         'expo-font',
@@ -64,11 +59,11 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
         'expo-location',
       ];
       for (const pkg of wave1Expo) {
-        expect(hasImplementedBridge(pkg)).toBe(true);
-        const entry = getImplementedBridgeEntry(pkg);
+        expect(hasTurboExpoBinding(pkg)).toBe(true);
+        const entry = getTurboExpoBinding(pkg);
         expect(entry).toBeDefined();
-        expect(entry?.entrypoint).toBe(EXPO_CORE_BRIDGE_PATH);
-        expect(fs.existsSync(entry!.entrypoint)).toBe(true);
+        expect(entry?.hostModulePath.endsWith('runtime/expo-core.ts')).toBe(true);
+        expect(fs.existsSync(entry!.hostModulePath)).toBe(true);
       }
 
       const wave1Storage = [
@@ -76,23 +71,20 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
         'expo-secure-store',
       ];
       for (const pkg of wave1Storage) {
-        expect(hasImplementedBridge(pkg)).toBe(true);
-        const entry = getImplementedBridgeEntry(pkg);
+        expect(hasTurboExpoBinding(pkg)).toBe(true);
+        const entry = getTurboExpoBinding(pkg);
         expect(entry).toBeDefined();
-        expect(entry?.entrypoint).toBe(STORAGE_BRIDGE_PATH);
-        expect(fs.existsSync(entry!.entrypoint)).toBe(true);
+        expect(entry?.hostModulePath.endsWith('runtime/storage.ts')).toBe(true);
+        expect(fs.existsSync(entry!.hostModulePath)).toBe(true);
       }
     });
 
-    test('declares extensible Wave 2 slots for core RN libraries and implemented Wave 2 Expo SDKs', () => {
+    test('declares TurboModule & ExpoModulesCore bindings for core RN libraries and Wave 2 Expo SDKs', () => {
       const wave2ImplementedCore = [
         'expo-router',
         'react-native-reanimated',
         'react-native-gesture-handler',
         'react-native-svg',
-      ];
-      const wave2Planned = [
-        'expo-linking',
       ];
       const wave2ImplementedExpoSdks = [
         'expo-camera',
@@ -109,62 +101,25 @@ describe('Todo 4: RN Bridge Precedence Fix & Unified Module Registry', () => {
       ];
 
       for (const pkg of wave2ImplementedCore) {
-        expect(isRegisteredBridgePackage(pkg)).toBe(true);
-        expect(hasImplementedBridge(pkg)).toBe(true);
-        const entry = BRIDGE_REGISTRY.get(pkg);
-        expect(entry?.wave).toBe(2);
-        expect(entry?.status).toBe('implemented');
-        expect(entry?.entrypoint).toBeTruthy();
-        expect(fs.existsSync(entry!.entrypoint!)).toBe(true);
-      }
-
-      for (const pkg of wave2Planned) {
-        expect(isRegisteredBridgePackage(pkg)).toBe(true);
-        expect(hasImplementedBridge(pkg)).toBe(false);
-        const entry = BRIDGE_REGISTRY.get(pkg);
-        expect(entry?.wave).toBe(2);
-        expect(entry?.status).toBe('planned');
-        expect(entry?.entrypoint).toBeNull();
+        expect(hasTurboExpoBinding(pkg)).toBe(true);
+        const entry = getTurboExpoBinding(pkg);
+        expect(entry?.hostModulePath).toBeTruthy();
+        expect(fs.existsSync(entry!.hostModulePath)).toBe(true);
       }
 
       for (const pkg of wave2ImplementedExpoSdks) {
-        expect(isRegisteredBridgePackage(pkg)).toBe(true);
-        expect(hasImplementedBridge(pkg)).toBe(true);
-        const entry = getImplementedBridgeEntry(pkg);
-        expect(entry?.wave).toBe(2);
-        expect(entry?.status).toBe('implemented');
-        expect(entry?.entrypoint.endsWith('bridges/expo-extended.ts')).toBe(true);
-        expect(fs.existsSync(entry!.entrypoint)).toBe(true);
+        expect(hasTurboExpoBinding(pkg)).toBe(true);
+        const entry = getTurboExpoBinding(pkg);
+        expect(entry?.hostModulePath.endsWith('runtime/expo-extended.ts')).toBe(true);
+        expect(fs.existsSync(entry!.hostModulePath)).toBe(true);
       }
-    });
 
-    test('adversarial (malformed_input): rejects invalid bridge registrations', () => {
-      expect(() =>
-        registerBridgeEntry({
-          packageName: '',
-          status: 'planned',
-          wave: 2,
-          category: 'expo-sdk',
-          entrypoint: null,
-          description: 'invalid empty name',
-        })
-      ).toThrow(/packageName/i);
-
-      expect(() =>
-        registerBridgeEntry({
-          packageName: 'expo-broken-bridge',
-          status: 'implemented',
-          wave: 2,
-          category: 'expo-sdk',
-          entrypoint: null,
-          description: 'missing entrypoint',
-        })
-      ).toThrow(/entrypoint/i);
+      expect(DEFAULT_TURBO_EXPO_BINDINGS.length).toBeGreaterThanOrEqual(wave2ImplementedCore.length + wave2ImplementedExpoSdks.length);
     });
   });
 
   describe('Happy path: real bridges take precedence over inline stubs & local node_modules', () => {
-    test('bundleResolvedReactNativeProject resolves expo-image, expo-font, expo-image-picker to real bridges/expo-core.ts and triggers MockBridgeBus', async () => {
+    test('bundleResolvedReactNativeProject resolves expo-image, expo-font, expo-image-picker to real runtime/expo-core.ts and triggers MockBridgeBus', async () => {
       const projectDir = makeTempDir('openpeach-t4-happy-project-');
       const outDir = makeTempDir('openpeach-t4-happy-out-');
 
@@ -237,8 +192,8 @@ export async function runPrecedenceCheck() {
       try {
         const bundled = await bundleResolvedReactNativeProject(projectDir, { outDir });
 
-        // Must reference the real externalized bridges/expo-core.ts, never an inline stub.
-        expect(bundled.code).toContain('bridges/expo-core.ts');
+        // Must reference the real externalized runtime/expo-core.ts, never an inline stub.
+        expect(bundled.code).toContain('runtime/expo-core.ts');
         expect(bundled.code).not.toContain('poisoned');
         expect(bundled.diagnostics).toEqual([]);
 

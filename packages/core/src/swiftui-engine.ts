@@ -46,67 +46,20 @@ function roundToNearestOrAwayFromZero(value: number): number {
   return Math.sign(value) * Math.round(Math.abs(value));
 }
 
-export interface SwiftUISceneStyle {
-  width?: number;
-  height?: number;
-  backgroundColor?: string;
-  color?: string;
-  fontSize?: number;
-  fontWeight?: string;
-  paddingTop?: number;
-  paddingBottom?: number;
-  paddingLeft?: number;
-  paddingRight?: number;
-  offsetX?: number;
-  offsetY?: number;
-  borderRadius?: number;
-  borderColor?: string;
-  borderWidth?: number;
-  shadowRadius?: number;
-  alignment?: string;
-  opacity?: number;
-  scale?: number;
-  rotate?: number;
-}
-
-export interface SwiftUISceneNode {
-  type: string;
-  text?: string;
-  imageName?: string;
-  systemImage?: string;
-  isOn?: boolean;
-  navigationTitle?: string;
-  style?: SwiftUISceneStyle;
-  children?: SwiftUISceneNode[];
-  meta?: Record<string, unknown>;
-}
-
-export interface SwiftUIScenePayload {
-  sdk: string;
-  app: string;
-  screen?: string;
-  root: SwiftUISceneNode;
-  /** Runtime-root metadata emitted by `OpenPeachRuntimeRoot.renderSceneJSON` (counters, pending `withAnimation`). */
-  runtime?: {
-    initCount?: number;
-    renderCount?: number;
-    eventCount?: number;
-    lastEventType?: string;
-    activeAnimation?: Record<string, unknown>;
-  };
-}
-
-export interface ResolvedImageAsset {
-  imagePath?: string;
-  imageBytes?: Uint8Array;
-  imageBase64?: string;
-  /** Logical point width if known (pixelWidth / scale). */
-  intrinsicWidth?: number;
-  /** Logical point height if known (pixelHeight / scale). */
-  intrinsicHeight?: number;
-}
-
-export type SwiftUIImageResolver = (imageName: string) => ResolvedImageAsset | null;
+import type {
+  ResolvedImageAsset,
+  SwiftUIImageResolver,
+  SwiftUISceneStyle,
+  SwiftUISceneNode,
+  SwiftUIScenePayload,
+} from './swiftui-project-runtime.ts';
+export type {
+  ResolvedImageAsset,
+  SwiftUIImageResolver,
+  SwiftUISceneStyle,
+  SwiftUISceneNode,
+  SwiftUIScenePayload,
+};
 
 export interface SwiftUILowerOptions {
   /** Logical viewport width in points (default: the iPhone 17 Pro preset width). */

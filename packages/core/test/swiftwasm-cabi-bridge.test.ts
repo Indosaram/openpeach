@@ -20,7 +20,7 @@ import {
   instantiateSwiftWasmLandmarks,
   sanitizePreviewId,
 } from '../src/swiftwasm-runtime.ts';
-import type { SwiftUISceneNode } from '../src/swiftui-engine.ts';
+import type { SwiftUISceneNode } from '../src/swiftui-project-runtime.ts';
 import { SWIFTWASM_COLD_COMPILE_TIMEOUT_MS } from './swiftwasm-compile-timeout.ts';
 
 const WORKTREE_ROOT = path.resolve(import.meta.dir, '../../..');
@@ -92,17 +92,19 @@ function buildOpenPeachHostImportTestWasm(): Uint8Array {
   // Memory section: 1 memory, min 1 page
   const memSection = section(5, [1, 0x00, 1]);
 
-  // Export section: export "memory" (mem 0) and "call_db_query" (func 6)
+  // Export section: export "memory" (mem 0) and "call_db_query" (local func after imports)
+  const localFuncIndex = OPENPEACH_HOST_DEFAULT_FUNCTIONS.length;
+  const dbQueryImportIndex = OPENPEACH_HOST_DEFAULT_FUNCTIONS.indexOf('db_query');
   const exportSection = section(7, [
     2,
     ...encStr('memory'), 0x02, 0,
-    ...encStr('call_db_query'), 0x00, 6,
+    ...encStr('call_db_query'), 0x00, ...uleb128(localFuncIndex),
   ]);
 
-  // Code section: func 6 calls import 1 (db_query) and returns its i32 result
+  // Code section: local func calls db_query import and returns its i32 result
   const codeBody = [
     0, // 0 locals
-    0x10, 1, // call 1 (db_query)
+    0x10, ...uleb128(dbQueryImportIndex), // call db_query
     0x0b, // end
   ];
   const codeSection = section(10, [1, codeBody.length, ...codeBody]);
@@ -163,7 +165,7 @@ struct StatefulBridgeApp: App {
 `
       );
 
-      const built = buildSwiftWasmProject(appDir, { cacheRoot });
+      const built = buildSwiftWasmProject(appDir, { cacheRoot, pipeline: 'legacy' });
       expect(fs.existsSync(built.wasmPath)).toBe(true);
       expect(built.appStructName).toBe('StatefulBridgeApp');
       expect(built.appLanguageMode).toBe('v6');
@@ -437,17 +439,13 @@ struct StatefulBridgeApp: App {
       );
 
       // Add minimal Swift stubs for all optional Apple-framework targets
-      const optionalStubs: Record<string, string> = {
-        SwiftData: 'import SwiftUI\npublic struct OpenPeachSwiftDataProbe: Sendable { public init() {} }\n',
-        Charts: 'import SwiftUI\npublic struct OpenPeachChartsProbe: Sendable { public init() {} }\n',
-        PhotosUI: 'import SwiftUI\npublic struct OpenPeachPhotosUIProbe: Sendable { public init() {} }\n',
-        AVKit: 'import SwiftUI\npublic struct OpenPeachAVKitProbe: Sendable { public init() {} }\n',
-        CoreMotion: 'public struct OpenPeachCoreMotionProbe: Sendable { public init() {} }\n',
-        CoreBluetooth: 'public struct OpenPeachCoreBluetoothProbe: Sendable { public init() {} }\n',
-        UniformTypeIdentifiers: 'public struct OpenPeachUTTypeProbe: Sendable { public init() {} }\n',
-        OSLog: 'public struct OpenPeachOSLogProbe: Sendable { public init() {} }\n',
-        Combine: 'public struct OpenPeachCombineProbe: Sendable { public init() {} }\n',
-      };
+      const optionalStubs: Record<string, string> = {};
+      for (const opt of OPTIONAL_APPLE_FRAMEWORK_TARGETS) {
+        optionalStubs[opt.name] =
+          opt.name === 'SwiftData' || opt.name === 'Charts' || opt.name === 'PhotosUI' || opt.name === 'AVKit'
+            ? `import SwiftUI\npublic struct OpenPeach${opt.name}Probe: Sendable { public init() {} }\n`
+            : `public struct OpenPeach${opt.name}Probe: Sendable { public init() {} }\n`;
+      }
 
       for (const [name, code] of Object.entries(optionalStubs)) {
         const modDir = path.join(fakeSdkRoot, name);
@@ -521,6 +519,7 @@ struct AutoDiscoverApp: App {
       const built = buildSwiftWasmProject(consumerAppDir, {
         workspaceRoot: fakeWorkspace,
         cacheRoot: consumerCacheRoot,
+        pipeline: 'legacy',
       });
       expect(fs.existsSync(built.wasmPath)).toBe(true);
       expect(built.discoveredSdkTargets).toContain('SwiftData');

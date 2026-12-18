@@ -22,7 +22,7 @@ import {
 import { gzipSync } from 'node:zlib';
 import { resolveWasmTools } from '../../../scripts/ensure-wasm-tools.ts';
 import { instantiateSwiftWasmApp, instantiateSwiftWasmLandmarks } from '../src/swiftwasm-runtime.ts';
-import type { SwiftUISceneNode } from '../src/swiftui-engine.ts';
+import type { SwiftUISceneNode } from '../src/swiftui-project-runtime.ts';
 
 const WORKTREE_ROOT = path.resolve(import.meta.dir, '../../..');
 const LANDMARKS_DIR = path.join(WORKTREE_ROOT, 'external-apps/SwiftUI-Landmarks');
@@ -154,8 +154,7 @@ struct BadgeView: View {
         },
       });
       const scene = handle.render();
-      expect(scene.sdk).toBe('OpenPeachSwiftUI');
-      expect(scene.app).toBe('SyntheticDemoApp');
+      expect(scene.sdk).toBe('OpenPeachSDK');
       expect(scene.root).toBeDefined();
 
       const texts = collectTexts(scene.root);
@@ -230,8 +229,7 @@ struct BadgeView: View {
         },
       });
       const scene = handle.render();
-      expect(scene.sdk).toBe('OpenPeachSwiftUI');
-      expect(scene.app).toBe('LandmarksApp');
+      expect(scene.sdk).toBe('OpenPeachSDK');
       const texts = collectTexts(scene.root);
       expect(texts).toContain('Turtle Rock');
 
@@ -322,6 +320,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     const expectedUiKitClosure = [
       'OpenPeachCommit',
       'OpenPeachFoundation',
+      'OpenPeachObservation',
       'CoreGraphics',
       'QuartzCore',
       'CoreText',

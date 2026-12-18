@@ -31,9 +31,9 @@ import {
   type LocationCallback,
   type LocationObject,
   type PermissionResponse,
-} from './mock-bus.ts';
+} from '../runtime/mock-bus.ts';
 
-export * from './mock-bus.ts';
+export * from '../runtime/mock-bus.ts';
 
 function isInsideReactRender(): boolean {
   const internals = (

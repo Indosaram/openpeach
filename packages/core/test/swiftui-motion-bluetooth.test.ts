@@ -7,7 +7,7 @@ import {
   createMockBusSensorBridge,
   instantiateSwiftWasmLandmarks,
 } from '../src/swiftwasm-runtime.ts';
-import { MockBridgeBus } from '../../react-native/src/bridges/mock-bus.ts';
+import { MockBridgeBus } from '../../react-native/src/runtime/mock-bus.ts';
 import {
   BLE_PRESET_PERIPHERALS,
   createMockPanelController,
@@ -310,7 +310,7 @@ describe('Todo 17 [C3] — CoreMotion & CoreBluetooth Mock Bridges + Mock Panel 
         );
 
         // 1. Compile SwiftUI app importing CoreMotion + CoreBluetooth (auto-discovered, zero edits to swiftwasm-builder.ts)
-        const built = buildSwiftWasmProject(tmpAppDir, { workspaceRoot: WORKSPACE_ROOT });
+        const built = buildSwiftWasmProject(tmpAppDir, { workspaceRoot: WORKSPACE_ROOT, pipeline: 'legacy' });
         expect(fs.existsSync(built.wasmPath)).toBe(true);
         expect(built.discoveredSdkTargets).toContain('CoreMotion');
         expect(built.discoveredSdkTargets).toContain('CoreBluetooth');

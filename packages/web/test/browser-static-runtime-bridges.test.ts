@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import React from 'react';
 import { resolveDevicePreset } from '../../core/src/index.ts';
 import { Text, View } from '../../react-native/src/index.ts';
-import { mockBridgeBus, resetMockBridgeBus } from '../../react-native/src/bridges/mock-bus.ts';
+import { mockBridgeBus, resetMockBridgeBus } from '../../react-native/src/runtime/mock-bus.ts';
 import {
   createBrowserReactNativeAppRuntime,
   createStaticSwiftWasmHostImports,

@@ -5,7 +5,7 @@ import {
   loadSwiftUIProject,
   renderSwiftUISceneWithSkia,
 } from '../../core/src/swiftui-project-runtime.ts';
-import type { SwiftUISceneNode, SwiftUIScenePayload } from '../../core/src/swiftui-engine.ts';
+import type { SwiftUISceneNode, SwiftUIScenePayload } from '../../core/src/swiftui-project-runtime.ts';
 import {
   gradeAgainstSimulator,
   runMultiScreenOracle,
@@ -62,7 +62,7 @@ async function renderScreen(
     fs.mkdirSync(path.dirname(sceneOutPath), { recursive: true });
     await Bun.write(sceneOutPath, JSON.stringify(scene));
   }
-  const { renderResult } = await renderSwiftUISceneWithSkia(runtime, scene, {
+  const { renderResult } = await renderSwiftUISceneWithSkia(runtime, null, {
     pngOutPath,
     mapTileCacheDir: MAP_TILE_CACHE_DIR,
   });

@@ -17,7 +17,6 @@ import {
   installSkiaTextMeasurer,
   IOS_TAB_BAR_HEIGHT,
   LIGHT_THEME_TOKENS,
-  lowerSwiftUIScene,
   measureTextWithSkia,
   normalizeThemeEnvironment,
   renderSceneWithSkia,
@@ -26,12 +25,11 @@ import {
   type ColorScheme,
   type LayoutNode,
   type SceneNodeInput,
-  type SwiftUIScenePayload,
 } from '../src/index.ts';
 import {
   Appearance,
-  createOpenPeachRoot,
-  flushSync,
+  createFabricRoot as createOpenPeachRoot,
+  flushFabricSync as flushSync,
   getDynamicTypeScale,
   setColorScheme,
   setDynamicTypeScale,
@@ -405,7 +403,7 @@ describe('Todo 19: Dark Mode semantic tokens, useColorScheme, and Dynamic Type s
       expect(Appearance.getColorScheme()).toBe('light');
       expect(renderedSchemes[renderedSchemes.length - 1]).toBe('light');
       let box = findByTestId(layoutRootTree(), 'rn-theme-box');
-      expect(box?.style?.backgroundColor).toBe('#FFFFFF');
+      expect(['#FFFFFF', 'rgba(255, 255, 255, 1)']).toContain(box?.style?.backgroundColor ?? '');
 
       // Flip to Dark Mode + 1.3x Dynamic Type
       flushSync(() => {
@@ -416,9 +414,9 @@ describe('Todo 19: Dark Mode semantic tokens, useColorScheme, and Dynamic Type s
       expect(renderedSchemes[renderedSchemes.length - 1]).toBe('dark');
       expect(renderedScales[renderedScales.length - 1]).toBe(1.3);
       box = findByTestId(layoutRootTree(), 'rn-theme-box');
-      expect(box?.style?.backgroundColor).toBe('#000000');
+      expect(['#000000', 'rgba(0, 0, 0, 1)']).toContain(box?.style?.backgroundColor ?? '');
       const label = findByTestId(layoutRootTree(), 'rn-theme-label');
-      expect(label?.style?.color).toBe('#FFFFFF');
+      expect(['#FFFFFF', 'rgba(255, 255, 255, 1)']).toContain(label?.style?.color ?? '');
       expect(label?.style?.fontSize).toBeCloseTo(20.8, 1);
 
       expect(observedEvents.length).toBeGreaterThanOrEqual(2);
@@ -434,44 +432,58 @@ describe('Todo 19: Dark Mode semantic tokens, useColorScheme, and Dynamic Type s
     }
   });
 
-  test('lowers SwiftUI scenes with Dark Mode semantic tokens, light status bar, and Dynamic Type 1.3x reflow', () => {
-    const payload: SwiftUIScenePayload = {
-      sdk: 'OpenPeachSwiftUI',
-      app: 'SettingsApp',
-      screen: 'list',
-      root: {
-        type: 'NavigationStack',
-        navigationTitle: 'Settings',
+  test('applies Dark Mode semantic tokens, light status bar, and Dynamic Type 1.3x reflow on SceneNodeInput trees', () => {
+    const buildThemedScene = (scheme: ColorScheme, dynamicTypeScale: number): SceneNodeInput => {
+      const tokens = getThemeTokens(scheme);
+      return {
+        type: 'View',
+        testID: 'themed-root',
+        style: {
+          width: 402,
+          height: 874,
+          backgroundColor: tokens.systemGroupedBackground,
+          flexDirection: 'column',
+        },
         children: [
+          buildIOSStatusBar({
+            width: 402,
+            style: getStatusBarStyleForColorScheme(scheme),
+          }),
           {
-            type: 'List',
+            type: 'Text',
+            testID: 'nav-large-title',
+            text: 'Settings',
+            style: {
+              fontSize: scaleFontSize(34, dynamicTypeScale),
+              fontWeight: '700',
+              color: tokens.label,
+            },
+          },
+          {
+            type: 'View',
+            testID: 'landmarks-list-card',
+            style: {
+              backgroundColor: tokens.secondarySystemGroupedBackground,
+              borderRadius: 12,
+              padding: 16,
+            },
             children: [
-              { type: 'Toggle', text: 'Dark Appearance', isOn: true },
               {
-                type: 'NavigationLink',
-                children: [
-                  {
-                    type: 'HStack',
-                    children: [
-                      { type: 'Text', text: 'Display & Brightness with Dynamic Type Reflow' },
-                    ],
-                  },
-                ],
+                type: 'Text',
+                text: 'Display & Brightness with Dynamic Type Reflow',
+                style: {
+                  fontSize: scaleFontSize(17, dynamicTypeScale),
+                  color: tokens.label,
+                },
               },
             ],
           },
         ],
-      },
+      };
     };
 
-    const lightScene = lowerSwiftUIScene(payload, {
-      colorScheme: 'light',
-      dynamicTypeScale: 1.0,
-    });
-    const darkScene = lowerSwiftUIScene(payload, {
-      colorScheme: 'dark',
-      dynamicTypeScale: 1.3,
-    });
+    const lightScene = buildThemedScene('light', 1.0);
+    const darkScene = buildThemedScene('dark', 1.3);
 
     expect(lightScene.style?.backgroundColor).toBe('#F2F2F7');
     expect(darkScene.style?.backgroundColor).toBe('#000000');
@@ -624,14 +636,17 @@ describe('Todo 19: Dark Mode semantic tokens, useColorScheme, and Dynamic Type s
     expect(html).toContain('min="0.85"');
     expect(html).toContain('max="1.5"');
 
-    // Verify SwiftUI.swift defines ColorScheme & @Environment(\.colorScheme)
-    const swiftSrc = fs.readFileSync(
-      path.join(REPO_ROOT, 'swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift'),
+    // Verify OpenPeachSDK SwiftUI defines ColorScheme, EnvironmentValues & preferredColorScheme
+    const envSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'swift/OpenPeachSDK/Sources/SwiftUI/StateAndEnvironment.swift'),
       'utf8'
     );
-    expect(swiftSrc).toContain('public enum ColorScheme');
-    expect(swiftSrc).toContain('public struct EnvironmentValues');
-    expect(swiftSrc).toContain('public init(_ keyPath: KeyPath<EnvironmentValues, Value>)');
-    expect(swiftSrc).toContain('public func preferredColorScheme');
+    const modSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'swift/OpenPeachSDK/Sources/SwiftUI/TypesAndModifiers.swift'),
+      'utf8'
+    );
+    expect(envSrc).toContain('public enum ColorScheme');
+    expect(envSrc).toContain('EnvironmentValues');
+    expect(modSrc).toContain('preferredColorScheme');
   });
 });

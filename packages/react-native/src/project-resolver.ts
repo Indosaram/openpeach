@@ -37,7 +37,7 @@ import {
   hasTurboExpoModuleBinding,
   listTurboExpoModulePackages,
 } from './turbomodule-resolver.ts';
-import { referencedSfSymbolNames, sfSymbolGlyph, sfSymbolGlyphs } from './bridges/generated/sf-symbols.ts';
+import { referencedSfSymbolNames, sfSymbolGlyph, sfSymbolGlyphs } from './runtime/generated/sf-symbols.ts';
 import {
   expoVectorIconsRange,
   generatedVectorIconFont,
@@ -46,7 +46,7 @@ import {
   sourceStringLiterals,
   vectorIconFamilySources,
   type VectorIconFont,
-} from './bridges/vector-icon-glyphs.ts';
+} from './runtime/vector-icon-glyphs.ts';
 import { IOS_SWIFTUI_BUTTON_MEASUREMENT } from '../../core/src/device-presets.ts';
 import type {
   ExpoRouterLayoutEntry,
@@ -55,7 +55,7 @@ import type {
   ExpoRouterRouteEntry,
   ExpoRouterScreenOptions,
   ExpoRouterSegment,
-} from './bridges/expo-router.ts';
+} from './runtime/expo-router.ts';
 
 export type {
   ExpoRouterLayoutEntry,
@@ -64,7 +64,7 @@ export type {
   ExpoRouterRouteEntry,
   ExpoRouterScreenOptions,
   ExpoRouterSegment,
-} from './bridges/expo-router.ts';
+} from './runtime/expo-router.ts';
 
 // ============================================================================
 // Constants & Types

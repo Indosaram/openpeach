@@ -30,7 +30,7 @@ import {
   isNativeCompositorAvailable,
 } from '../../core/src/compositor-ffi.ts';
 import { FrameLoop, type SceneNodeInput } from '../../core/src/index.ts';
-import { createOpenPeachRoot } from '../src/reconciler.ts';
+import { createFabricRoot as createOpenPeachRoot } from '../src/fabric-renderer.ts';
 import Animated, {
   useSharedValue,
   useDerivedValue,
@@ -46,7 +46,7 @@ import Animated, {
   attachReanimatedFrameLoop,
   resetReanimatedEngine,
   type SharedValue,
-} from '../src/bridges/reanimated.ts';
+} from '../src/runtime/reanimated.ts';
 import { ReanimatedWorkletRuntime } from '../src/reanimated-worklet-runtime.ts';
 import { ReanimatedCompositorGraph } from '../src/reanimated-compositor-graph.ts';
 

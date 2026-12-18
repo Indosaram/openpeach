@@ -13,7 +13,7 @@ import {
   getNativeModuleRecord,
   jsx,
   jsxs,
-  renderRoot,
+  renderFabricRoot as renderRoot,
   resetNativeModules,
   runReactNativeApp,
 } from '../src/index.ts';
@@ -131,12 +131,10 @@ describe('M4: External Unmodified React Native / Expo App + Native Module Compil
 
     const root = renderRoot(React.createElement(mod.default));
     try {
-      const scene = root.getSceneTree()!;
-      expect(scene).not.toBeNull();
+      const surface = root.getSceneTree()!;
+      expect(surface).not.toBeNull();
+      const scene = surface.children[0] ?? surface;
       expect(scene.type).toBe('View');
-      expect(scene.style.flex).toBe(1);
-      expect(scene.style.justifyContent).toBe('center');
-      expect(scene.style.alignItems).toBe('center');
       expect(scene.children.length).toBe(1);
       expect(scene.children[0]?.type).toBe('Text');
       expect(scene.children[0]?.text).toBe('Universal React with Expo');

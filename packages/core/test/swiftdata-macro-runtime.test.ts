@@ -250,6 +250,7 @@ async function ensureCompiledBookAppWasm(): Promise<Uint8Array> {
 
   const buildResult = await buildSwiftWasmProject(fixtureDir, {
     workspaceRoot: WORKSPACE_ROOT,
+    pipeline: 'legacy',
   });
   expect(fs.existsSync(buildResult.wasmPath)).toBe(true);
   expect(buildResult.wasmBytesSize).toBeGreaterThan(0);

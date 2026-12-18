@@ -34,9 +34,9 @@ import {
   resolveReactNativeProject,
   type ResolvedReactNativeProject,
 } from '../../react-native/src/project-resolver.ts';
-import { createOpenPeachRoot, type OpenPeachRoot } from '../../react-native/src/reconciler.ts';
+import { createFabricRoot, type FabricRoot } from '../../react-native/src/fabric-renderer.ts';
 import { applyReactNativeFlexLayout } from '../../react-native/src/rn-runner.ts';
-import { applyDeviceToExpoBridges } from '../../react-native/src/bridges/expo-extended.ts';
+import { applyDeviceToExpoBridges } from '../../react-native/src/runtime/expo-extended.ts';
 import {
   encodeSceneDiff,
   stripSceneCallbacks,
@@ -210,7 +210,7 @@ export class HmrWatcher {
   private running = false;
 
   private project: ResolvedReactNativeProject | null = null;
-  private root: OpenPeachRoot | null = null;
+  private root: FabricRoot | null = null;
   private activeAppComponent: React.ComponentType<any> | null = null;
   private activeIsClassComponent = false;
   private needsFreshRoot = false;
@@ -466,8 +466,8 @@ export class HmrWatcher {
     }
   }
 
-  private createManagedRoot(): OpenPeachRoot {
-    return createOpenPeachRoot({
+  private createManagedRoot(): FabricRoot {
+    return createFabricRoot({
       safeArea: this.safeArea,
       window: { width: this.width, height: this.height, scale: this.device.scale },
       onUncaughtError: (error) => {

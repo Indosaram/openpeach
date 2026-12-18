@@ -25,7 +25,7 @@ import {
   type MockNotificationPayload,
   type NetworkConnectionType,
   type PermissionResponse,
-} from './mock-bus.ts';
+} from '../runtime/mock-bus.ts';
 import {
   resolveDevicePreset,
   type DeviceFormFactor,

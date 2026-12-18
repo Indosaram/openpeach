@@ -10,12 +10,11 @@ import {
   instantiateSwiftWasmLandmarks,
   renderSceneWithSkia,
 } from '../../core/src/index.ts';
-import { lowerSwiftUIScene } from '../../core/src/swiftui-engine.ts';
 import {
   renderReactNativeScene,
   runReactNativeApp,
 } from '../../react-native/src/rn-runner.ts';
-import { resetStorageBridges } from '../../react-native/src/bridges/storage.ts';
+import { resetStorageBridges } from '../../react-native/src/runtime/storage.ts';
 import {
   createManualFrameDriver,
   getAnimationFrameDriver,
@@ -633,22 +632,12 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Com
               };
             },
           });
-          let scene;
-          if (built.pipeline === 'framework' || handle.hasCommitChannel()) {
-            if (handle.getCommitApplier().sequence === 0) {
-              handle.runLoopTick();
-            }
-            scene = handle.getCommitScene();
-            if (!scene) {
-              throw new Error(`SwiftUI framework app ${app.id} committed empty scene tree`);
-            }
-          } else {
-            const payload = handle.render();
-            scene = lowerSwiftUIScene(payload, {
-              width: logicalWidth,
-              height: logicalHeight,
-              resolveImage,
-            });
+          if (handle.getCommitApplier().sequence === 0) {
+            handle.runLoopTick();
+          }
+          const scene = handle.getCommitScene();
+          if (!scene) {
+            throw new Error(`SwiftUI framework app ${app.id} committed empty scene tree`);
           }
           const layout = computeLayout(scene, {
             x: 0,
