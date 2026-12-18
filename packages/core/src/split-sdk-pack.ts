@@ -26,6 +26,7 @@ import {
   type DeferredPackFetchMetrics,
   type DeferredPackLoaderOptions,
   type DeferredPackManifest,
+  type DeferredPackTransferSummary,
 } from './deferred-pack-client.ts';
 
 export {
@@ -37,6 +38,7 @@ export {
   type DeferredPackFetchMetrics,
   type DeferredPackLoaderOptions,
   type DeferredPackManifest,
+  type DeferredPackTransferSummary,
 };
 
 /** Phase B initial browser payload budget: strictly < 4.0 MB gzipped. */
@@ -851,5 +853,138 @@ export function verifyDeferredPackChunk(
     verified: true,
     sha256: actualSha256,
     byteLength: chunkBytes.byteLength,
+  };
+}
+
+export interface SplitPackColdStartBenchmarkOptions {
+  /** Deferred chunk names to fetch over HTTP Range 206 during measurement (defaults to first deferred chunk if available). */
+  deferredChunksToFetch?: string[];
+  /** Optional Phase A baseline raw `.wasm` byte size for reduction comparison. */
+  phaseABaselineRawBytes?: number;
+  /** Optional Phase A baseline gzip `.wasm` byte size for reduction comparison. */
+  phaseABaselineGzipBytes?: number;
+}
+
+export interface SplitPackColdStartBenchmark {
+  startupRawBytes: number;
+  startupGzipBytes: number;
+  deferredTotalBytes: number;
+  deferredChunkCount: number;
+  totalPackRawBytes: number;
+  startupBytesSavedVsTotal: number;
+  startupSavingsPercent: number;
+  range206Fetches: DeferredPackFetchMetrics[];
+  totalRange206BytesFetched: number;
+  range206DeferredBytesAvoided: number;
+  allFetchesReturned206: boolean;
+  transferSummary: DeferredPackTransferSummary;
+  phaseAComparison?: {
+    phaseABaselineRawBytes: number;
+    phaseABaselineGzipBytes?: number;
+    rawBytesSaved: number;
+    rawReductionPercent: number;
+    gzipBytesSaved?: number;
+    gzipReductionPercent?: number;
+  };
+}
+
+/**
+ * Benchmarks initial startup core bytes vs deferred HTTP Range `206 Partial Content`
+ * pack transfer for any `SplitSdkPack` or `EmbeddedRuntimePack`.
+ *
+ * Exercises `DeferredPackLoader` against `createDeferredPackResponse` end-to-end
+ * (RFC 9110 `Range: bytes=<start>-<end>`, `206 Partial Content`, `Content-Range`,
+ * and Web Crypto SHA-256 verification) without requiring external network sockets.
+ */
+export async function measureSplitPackStartupSavings(
+  pack: SplitSdkPack | EmbeddedRuntimePack,
+  options?: SplitPackColdStartBenchmarkOptions
+): Promise<SplitPackColdStartBenchmark> {
+  const startupRawBytes = pack.manifest.startupByteSize;
+  const startupGzipBytes =
+    pack.manifest.startupGzipByteSize ??
+    Object.values(pack.startupModules).reduce(
+      (sum, buf) => sum + zlib.gzipSync(buf, { level: 9 }).byteLength,
+      0
+    );
+  const deferredTotalBytes = pack.manifest.deferredByteSize;
+  const totalPackRawBytes = pack.manifest.totalByteSize;
+  const startupBytesSavedVsTotal = Math.max(0, totalPackRawBytes - startupRawBytes);
+  const startupSavingsPercent =
+    totalPackRawBytes > 0 ? (startupBytesSavedVsTotal / totalPackRawBytes) * 100 : 0;
+
+  const chunksToFetch =
+    options?.deferredChunksToFetch ??
+    (pack.manifest.deferred.length > 0 ? [pack.manifest.deferred[0]!.name] : []);
+
+  const inProcessFetch: typeof fetch = (async (
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.endsWith('/sdk/manifest.json')) {
+      return new Response(JSON.stringify(pack.manifest), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-OpenPeach-Manifest-Sha256': pack.manifest.manifestSha256,
+        },
+      });
+    }
+    const headers = new Headers(init?.headers);
+    return createDeferredPackResponse(pack, headers.get('range'));
+  }) as typeof fetch;
+
+  const loader = new DeferredPackLoader({
+    baseUrl: 'http://openpeach.local',
+    expectedManifestSha256: pack.manifest.manifestSha256,
+    fetchImpl: inProcessFetch,
+  });
+
+  await loader.loadManifest();
+  for (const chunkName of chunksToFetch) {
+    await loader.fetchChunk(chunkName);
+  }
+
+  const range206Fetches = loader.getFetchHistory().filter((m) => !m.fromCache);
+  const totalRange206BytesFetched = range206Fetches.reduce(
+    (sum, m) => sum + m.bytesTransferred,
+    0
+  );
+  const allFetchesReturned206 = range206Fetches.every((m) => m.status === 206);
+  const transferSummary = loader.getTransferSummary();
+
+  let phaseAComparison: SplitPackColdStartBenchmark['phaseAComparison'];
+  if (options?.phaseABaselineRawBytes && options.phaseABaselineRawBytes > 0) {
+    const rawBytesSaved = options.phaseABaselineRawBytes - startupRawBytes;
+    const rawReductionPercent = (rawBytesSaved / options.phaseABaselineRawBytes) * 100;
+    phaseAComparison = {
+      phaseABaselineRawBytes: options.phaseABaselineRawBytes,
+      rawBytesSaved,
+      rawReductionPercent,
+    };
+    if (options.phaseABaselineGzipBytes && options.phaseABaselineGzipBytes > 0) {
+      const gzipBytesSaved = options.phaseABaselineGzipBytes - startupGzipBytes;
+      phaseAComparison.phaseABaselineGzipBytes = options.phaseABaselineGzipBytes;
+      phaseAComparison.gzipBytesSaved = gzipBytesSaved;
+      phaseAComparison.gzipReductionPercent =
+        (gzipBytesSaved / options.phaseABaselineGzipBytes) * 100;
+    }
+  }
+
+  return {
+    startupRawBytes,
+    startupGzipBytes,
+    deferredTotalBytes,
+    deferredChunkCount: pack.manifest.deferred.length,
+    totalPackRawBytes,
+    startupBytesSavedVsTotal,
+    startupSavingsPercent,
+    range206Fetches,
+    totalRange206BytesFetched,
+    range206DeferredBytesAvoided: Math.max(0, deferredTotalBytes - totalRange206BytesFetched),
+    allFetchesReturned206,
+    transferSummary,
+    phaseAComparison,
   };
 }
