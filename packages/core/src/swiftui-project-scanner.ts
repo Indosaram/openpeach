@@ -10,6 +10,15 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  parseColorset,
+  readCatalogProvidesNamespace,
+  type ScannedAssetColorset,
+} from './xcassets-codegen.ts';
+import {
+  classifyNonAppMainEntryFile,
+  parsePbxprojTargets,
+} from './xcode-targets.ts';
 
 export type SwiftProjectType = 'xcodeproj' | 'swiftpm' | 'swift-directory';
 export type SwiftAppFramework = 'swiftui' | 'uikit' | 'mixed' | 'unknown';
@@ -71,8 +80,12 @@ export interface ScannedAssetVariant {
 }
 
 export interface ScannedAssetImageset {
-  /** Logical image name used in SwiftUI `Image("<name>")`. */
+  /** Logical image name used in SwiftUI `Image("<name>")` (slash-prefixed when namespaced). */
   name: string;
+  /** Leaf `.imageset` directory name without extension. */
+  baseName?: string;
+  /** Ancestor folder segments with `provides-namespace: true`. */
+  namespacePath?: string[];
   /** Absolute path to the `.imageset` directory. */
   imagesetDir: string;
   /** Absolute path to the preferred resolved image file (`@3x` -> `@2x` -> `@1x`). */
@@ -184,8 +197,15 @@ export interface ScannedSwiftUIProject {
   /** Human-readable reason for the selected pipeline (capability rule or env override). */
   pipelineReason: string;
   swiftSources: string[];
+  /** Primary iOS app target name resolved from `project.pbxproj`, when present. */
+  primaryTargetName: string | null;
+  /** Non-primary Xcode targets isolated from compilation (e.g. WidgetBundle, AppIntent, WatchApp, Tests). */
+  excludedTargetNames: string[];
+  /** Swift source files excluded because they belong to non-primary targets or secondary `@main` extensions. */
+  excludedTargetSources: string[];
   assetCatalogs: string[];
   assetImagesets: ScannedAssetImageset[];
+  assetColorsets: ScannedAssetColorset[];
   jsonResources: ScannedJsonResource[];
   /** External SwiftPM dependencies parsed read-only from `Package.swift`, `Package.resolved`, and `.xcodeproj/project.pbxproj`. */
   swiftPackageDependencies: ScannedSwiftPackageDependency[];
@@ -628,8 +648,13 @@ function scaleScore(scale: string | null): number {
   return 0;
 }
 
-function resolveImageset(imagesetDir: string, rootDir: string): ScannedAssetImageset | null {
-  const name = path.basename(imagesetDir, '.imageset');
+function resolveImageset(
+  imagesetDir: string,
+  rootDir: string,
+  namespacePath: readonly string[] = []
+): ScannedAssetImageset | null {
+  const baseName = path.basename(imagesetDir, '.imageset');
+  const name = namespacePath.length > 0 ? `${namespacePath.join('/')}/${baseName}` : baseName;
   const contentsPath = path.join(imagesetDir, 'Contents.json');
   const variants: ScannedAssetVariant[] = [];
 
@@ -681,6 +706,8 @@ function resolveImageset(imagesetDir: string, rootDir: string): ScannedAssetImag
   const best = ranked[0]!;
   return {
     name,
+    baseName,
+    namespacePath: [...namespacePath],
     imagesetDir,
     resolvedPath: best.path,
     relativePath: toPosixRelative(rootDir, best.path),
@@ -692,7 +719,9 @@ function resolveImageset(imagesetDir: string, rootDir: string): ScannedAssetImag
 function scanAssetCatalog(
   catalogDir: string,
   rootDir: string,
-  outImagesets: ScannedAssetImageset[]
+  outImagesets: ScannedAssetImageset[],
+  outColorsets: ScannedAssetColorset[],
+  namespacePath: readonly string[] = []
 ): void {
   const entries = fs.readdirSync(catalogDir, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name)
@@ -701,15 +730,20 @@ function scanAssetCatalog(
     if (!entry.isDirectory()) continue;
     const fullPath = path.join(catalogDir, entry.name);
     if (entry.name.endsWith('.imageset')) {
-      const resolved = resolveImageset(fullPath, rootDir);
+      const resolved = resolveImageset(fullPath, rootDir, namespacePath);
       if (resolved) outImagesets.push(resolved);
+    } else if (entry.name.endsWith('.colorset')) {
+      const resolved = parseColorset(fullPath, rootDir, namespacePath);
+      if (resolved) outColorsets.push(resolved);
     } else if (
-      !entry.name.endsWith('.colorset') &&
       !entry.name.endsWith('.appiconset') &&
       !entry.name.endsWith('.symbolset') &&
       !entry.name.endsWith('.dataset')
     ) {
-      scanAssetCatalog(fullPath, rootDir, outImagesets);
+      const nextNs = readCatalogProvidesNamespace(fullPath)
+        ? [...namespacePath, entry.name]
+        : namespacePath;
+      scanAssetCatalog(fullPath, rootDir, outImagesets, outColorsets, nextNs);
     }
   }
 }
@@ -1531,6 +1565,7 @@ function computeSourceSha256(
   swiftSources: string[],
   jsonResources: ScannedJsonResource[],
   assetImagesets: ScannedAssetImageset[],
+  assetColorsets: ScannedAssetColorset[],
   packageResolvedPath: string | null
 ): string {
   const hash = createHash('sha256');
@@ -1575,6 +1610,15 @@ function computeSourceSha256(
     hash.update('\n');
   }
 
+  for (const color of assetColorsets) {
+    hash.update(`colorset:${color.name}:${color.relativePath}\n`);
+    const contentsPath = path.join(color.colorsetDir, 'Contents.json');
+    if (fs.existsSync(contentsPath) && fs.statSync(contentsPath).isFile()) {
+      hash.update(fs.readFileSync(contentsPath));
+    }
+    hash.update('\n');
+  }
+
   return hash.digest('hex');
 }
 
@@ -1596,9 +1640,34 @@ export function scanSwiftUIProject(
 
   const { projectType, projectFile } = detectProjectType(rootDir);
 
+  let primaryTargetName: string | null = null;
+  let excludedTargetNames: string[] = [];
+  let pbxExcludedSourcePaths = new Set<string>();
+
+  if (projectType === 'xcodeproj' && projectFile) {
+    const pbxprojPath = path.join(projectFile, 'project.pbxproj');
+    if (fs.existsSync(pbxprojPath) && fs.statSync(pbxprojPath).isFile()) {
+      try {
+        const pbxContent = fs.readFileSync(pbxprojPath, 'utf8');
+        const parsedTargets = parsePbxprojTargets(pbxContent, rootDir);
+        if (parsedTargets.primaryAppTarget) {
+          primaryTargetName = parsedTargets.primaryAppTarget.name;
+          excludedTargetNames = parsedTargets.excludedTargets
+            .map((t) => t.name)
+            .sort((a, b) => a.localeCompare(b));
+          pbxExcludedSourcePaths = parsedTargets.excludedSourcePaths;
+        }
+      } catch {
+        // Malformed pbxproj diagnostics are already reported by scanSwiftPackageDependencies
+      }
+    }
+  }
+
   const swiftSources: string[] = [];
+  const excludedTargetSources: string[] = [];
   const assetCatalogs: string[] = [];
   const assetImagesets: ScannedAssetImageset[] = [];
+  const assetColorsets: ScannedAssetColorset[] = [];
   const jsonResources: ScannedJsonResource[] = [];
 
   function walk(currentDir: string): void {
@@ -1614,7 +1683,7 @@ export function scanSwiftUIProject(
 
         if (entry.name.endsWith('.xcassets')) {
           assetCatalogs.push(fullPath);
-          scanAssetCatalog(fullPath, rootDir, assetImagesets);
+          scanAssetCatalog(fullPath, rootDir, assetImagesets, assetColorsets);
           continue;
         }
 
@@ -1627,8 +1696,18 @@ export function scanSwiftUIProject(
       if (entry.name.endsWith('.swift')) {
         if (PACKAGE_MANIFEST_RE.test(entry.name)) continue;
         if (TEST_FILE_RE.test(entry.name)) continue;
+        const resolvedFull = path.resolve(fullPath);
+        if (pbxExcludedSourcePaths.has(resolvedFull)) {
+          excludedTargetSources.push(fullPath);
+          continue;
+        }
         const content = fs.readFileSync(fullPath, 'utf8');
         if (isPreviewOnlySwiftFile(content)) continue;
+        const stripped = stripSwiftComments(content);
+        if (classifyNonAppMainEntryFile(stripped).isNonAppMain) {
+          excludedTargetSources.push(fullPath);
+          continue;
+        }
         swiftSources.push(fullPath);
       } else if (entry.name.endsWith('.json') && entry.name !== 'Contents.json') {
         jsonResources.push({
@@ -1647,8 +1726,12 @@ export function scanSwiftUIProject(
   }
 
   swiftSources.sort((a, b) => toPosixRelative(rootDir, a).localeCompare(toPosixRelative(rootDir, b)));
+  excludedTargetSources.sort((a, b) =>
+    toPosixRelative(rootDir, a).localeCompare(toPosixRelative(rootDir, b))
+  );
   assetCatalogs.sort((a, b) => toPosixRelative(rootDir, a).localeCompare(toPosixRelative(rootDir, b)));
   assetImagesets.sort((a, b) => a.name.localeCompare(b.name));
+  assetColorsets.sort((a, b) => a.name.localeCompare(b.name));
   jsonResources.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 
   const {
@@ -1679,6 +1762,7 @@ export function scanSwiftUIProject(
     swiftSources,
     jsonResources,
     assetImagesets,
+    assetColorsets,
     packageResolvedPath
   );
 
@@ -1695,8 +1779,12 @@ export function scanSwiftUIProject(
     pipeline,
     pipelineReason,
     swiftSources,
+    primaryTargetName,
+    excludedTargetNames,
+    excludedTargetSources,
     assetCatalogs,
     assetImagesets,
+    assetColorsets,
     jsonResources,
     swiftPackageDependencies,
     resolvedPins,

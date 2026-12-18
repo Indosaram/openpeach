@@ -1,0 +1,413 @@
+/**
+ * Browser-Safe HTTP Range Deferred Pack Loader (Phase B — GAP-4).
+ *
+ * Loads deferred runtime assets, system fonts, ICU/CLDR locale tables, and
+ * Unicode tables on demand via RFC 9110 `Range: bytes=<start>-<end>` requests
+ * against `/sdk/deferred-pack.bin`, while verifying both manifest-level SHA-256
+ * version hashes and per-chunk SHA-256 integrity hashes via Web Crypto.
+ *
+ * Intentionally zero `node:*` imports so it bundles cleanly into
+ * `packages/web/public/openpeach-browser-runtime-swiftui.js`.
+ */
+
+export type DeferredPackTier = 'startup' | 'deferred';
+
+export type DeferredPackEntryKind = 'wasm' | 'sdk' | 'font' | 'icu' | 'unicode' | 'asset';
+
+export interface DeferredPackEntry {
+  name: string;
+  tier: DeferredPackTier;
+  kind?: DeferredPackEntryKind;
+  contentType: string;
+  offset: number;
+  length: number;
+  byteSize: number;
+  sha256: string;
+}
+
+export interface DeferredPackManifest {
+  version: string;
+  generatedAt: string;
+  packEndpoint: string;
+  manifestSha256?: string;
+  packSha256?: string;
+  startupByteSize: number;
+  startupGzipByteSize?: number;
+  deferredByteSize: number;
+  totalByteSize: number;
+  startup: DeferredPackEntry[];
+  deferred: DeferredPackEntry[];
+}
+
+export class DeferredPackVersionMismatchError extends Error {
+  readonly code = 'DEFERRED_PACK_MANIFEST_MISMATCH' as const;
+  readonly expectedSha256: string;
+  readonly actualSha256: string;
+  readonly source: 'manifest' | 'range-header';
+
+  constructor(options: {
+    expectedSha256: string;
+    actualSha256: string;
+    source: 'manifest' | 'range-header';
+    detail?: string;
+  }) {
+    super(
+      options.detail ??
+        `Deferred pack manifest version mismatch (${options.source}): expected sha256=${options.expectedSha256}, received sha256=${options.actualSha256}`
+    );
+    this.name = 'DeferredPackVersionMismatchError';
+    this.expectedSha256 = options.expectedSha256;
+    this.actualSha256 = options.actualSha256;
+    this.source = options.source;
+  }
+}
+
+export class DeferredPackIntegrityError extends Error {
+  readonly code = 'DEFERRED_PACK_CHUNK_CORRUPT' as const;
+  readonly entryName: string;
+  readonly expectedSha256: string;
+  readonly actualSha256: string;
+
+  constructor(options: {
+    entryName: string;
+    expectedSha256: string;
+    actualSha256: string;
+    detail?: string;
+  }) {
+    super(
+      options.detail ??
+        `Deferred pack chunk integrity check failed for "${options.entryName}": expected sha256=${options.expectedSha256}, actual sha256=${options.actualSha256}`
+    );
+    this.name = 'DeferredPackIntegrityError';
+    this.entryName = options.entryName;
+    this.expectedSha256 = options.expectedSha256;
+    this.actualSha256 = options.actualSha256;
+  }
+}
+
+export class DeferredPackRangeError extends Error {
+  readonly code = 'DEFERRED_PACK_RANGE_ERROR' as const;
+  readonly entryName: string;
+  readonly status: number;
+
+  constructor(entryName: string, status: number, detail?: string) {
+    super(
+      detail ??
+        `Deferred pack HTTP Range request failed for "${entryName}" (HTTP ${status})`
+    );
+    this.name = 'DeferredPackRangeError';
+    this.entryName = entryName;
+    this.status = status;
+  }
+}
+
+export interface DeferredPackFetchMetrics {
+  entryName: string;
+  status: number;
+  rangeHeader: string;
+  contentRange: string | null;
+  bytesTransferred: number;
+  entryByteLength: number;
+  fromCache: boolean;
+  rangeFallbackFullFetch: boolean;
+  durationMs: number;
+  verifiedSha256: string;
+}
+
+export interface DeferredPackLoaderOptions {
+  /** Base URL prepended to relative `manifestUrl` / `packUrl` (defaults to `''`). */
+  baseUrl?: string;
+  /** Manifest endpoint URL (defaults to `/sdk/manifest.json`). */
+  manifestUrl?: string;
+  /** Optional explicit deferred pack URL overriding `manifest.packEndpoint`. */
+  packUrl?: string;
+  /** Optional expected manifest SHA-256 hash; mismatches throw `DeferredPackVersionMismatchError`. */
+  expectedManifestSha256?: string;
+  /** Optional preloaded manifest object (skips network fetch on `loadManifest`). */
+  manifest?: DeferredPackManifest;
+  /** Optional custom `fetch` implementation for tests or workers. */
+  fetchImpl?: typeof fetch;
+}
+
+function nowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+/**
+ * Computes lowercase hex SHA-256 using Web Crypto (`crypto.subtle.digest`).
+ */
+export async function computeBrowserSha256Hex(bytes: Uint8Array): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new Error('Web Crypto crypto.subtle is unavailable for deferred pack SHA-256 verification.');
+  }
+  const view = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? (bytes.buffer as ArrayBuffer)
+    : bytes.slice().buffer;
+  const digest = await subtle.digest('SHA-256', view);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+function resolvePackUrl(baseUrl: string, endpoint: string): string {
+  if (/^https?:\/\//i.test(endpoint)) {
+    return endpoint;
+  }
+  if (!baseUrl) {
+    return endpoint;
+  }
+  const normalizedBase = baseUrl.replace(/\/+$/, '');
+  const normalizedPath = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  return `${normalizedBase}${normalizedPath}`;
+}
+
+export class DeferredPackLoader {
+  private readonly baseUrl: string;
+  private readonly manifestUrl: string;
+  private readonly packUrlOverride?: string;
+  private readonly expectedManifestSha256?: string;
+  private readonly fetchFn: typeof fetch;
+  private manifest: DeferredPackManifest | null;
+  private readonly chunkCache = new Map<string, Uint8Array>();
+  private readonly inFlight = new Map<string, Promise<Uint8Array>>();
+  private readonly fetchHistory: DeferredPackFetchMetrics[] = [];
+
+  constructor(options: DeferredPackLoaderOptions = {}) {
+    this.baseUrl = options.baseUrl ?? '';
+    this.manifestUrl = options.manifestUrl ?? '/sdk/manifest.json';
+    this.packUrlOverride = options.packUrl;
+    this.expectedManifestSha256 = options.expectedManifestSha256;
+    this.fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.manifest = options.manifest ?? null;
+  }
+
+  /**
+   * Loads and validates the split SDK / deferred runtime pack manifest.
+   * Throws `DeferredPackVersionMismatchError` when `expectedManifestSha256`
+   * does not match the manifest's `manifestSha256`.
+   */
+  async loadManifest(options?: {
+    expectedManifestSha256?: string;
+    forceRefresh?: boolean;
+  }): Promise<DeferredPackManifest> {
+    const expectedHash = options?.expectedManifestSha256 ?? this.expectedManifestSha256;
+
+    if (!this.manifest || options?.forceRefresh) {
+      const url = resolvePackUrl(this.baseUrl, this.manifestUrl);
+      const res = await this.fetchFn(url, { method: 'GET' });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch deferred pack manifest from ${url}: HTTP ${res.status}`);
+      }
+      const parsed = (await res.json()) as DeferredPackManifest;
+      if (!parsed || !Array.isArray(parsed.deferred)) {
+        throw new Error(`Invalid deferred pack manifest payload from ${url}`);
+      }
+      this.manifest = parsed;
+    }
+
+    if (expectedHash) {
+      const actualHash = this.manifest.manifestSha256 ?? '';
+      if (!actualHash || actualHash.toLowerCase() !== expectedHash.toLowerCase()) {
+        throw new DeferredPackVersionMismatchError({
+          expectedSha256: expectedHash,
+          actualSha256: actualHash || '<missing>',
+          source: 'manifest',
+        });
+      }
+    }
+
+    return this.manifest;
+  }
+
+  /** Returns the currently loaded manifest, or `null` if not yet fetched. */
+  getManifest(): DeferredPackManifest | null {
+    return this.manifest;
+  }
+
+  /** Lists all deferred entry names available in the loaded manifest. */
+  listDeferredEntries(): DeferredPackEntry[] {
+    return this.manifest ? [...this.manifest.deferred] : [];
+  }
+
+  /**
+   * Fetches a single deferred chunk (font, ICU locale table, Unicode table,
+   * app asset, or deferred SDK module) using HTTP `Range: bytes=<start>-<end>`,
+   * verifying both manifest version hash and chunk SHA-256 before caching.
+   */
+  async fetchChunk(
+    entryName: string,
+    options?: { expectedManifestSha256?: string }
+  ): Promise<Uint8Array> {
+    const cached = this.chunkCache.get(entryName);
+    if (cached) {
+      const entry = this.manifest?.deferred.find((e) => e.name === entryName);
+      this.fetchHistory.push({
+        entryName,
+        status: 304,
+        rangeHeader: entry ? `bytes=${entry.offset}-${entry.offset + entry.length - 1}` : '',
+        contentRange: null,
+        bytesTransferred: 0,
+        entryByteLength: cached.byteLength,
+        fromCache: true,
+        rangeFallbackFullFetch: false,
+        durationMs: 0,
+        verifiedSha256: entry?.sha256 ?? '',
+      });
+      return cached;
+    }
+
+    const existingPromise = this.inFlight.get(entryName);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const task = this.fetchChunkUncached(entryName, options).finally(() => {
+      this.inFlight.delete(entryName);
+    });
+    this.inFlight.set(entryName, task);
+    return task;
+  }
+
+  private async fetchChunkUncached(
+    entryName: string,
+    options?: { expectedManifestSha256?: string }
+  ): Promise<Uint8Array> {
+    const started = nowMs();
+    const manifest = await this.loadManifest({
+      expectedManifestSha256: options?.expectedManifestSha256,
+    });
+
+    const entry = manifest.deferred.find((item) => item.name === entryName);
+    if (!entry) {
+      throw new Error(
+        `Deferred pack entry "${entryName}" not found in manifest (available: ${manifest.deferred.map((e) => e.name).join(', ')})`
+      );
+    }
+
+    const rangeStart = entry.offset;
+    const rangeEnd = entry.offset + entry.length - 1;
+    const rangeHeader = `bytes=${rangeStart}-${rangeEnd}`;
+    const packUrl = resolvePackUrl(
+      this.baseUrl,
+      this.packUrlOverride ?? manifest.packEndpoint
+    );
+
+    const res = await this.fetchFn(packUrl, {
+      method: 'GET',
+      headers: {
+        Range: rangeHeader,
+      },
+    });
+
+    // Verify manifest hash header if server sends it (catches mid-session manifest drift)
+    const expectedHash =
+      options?.expectedManifestSha256 ??
+      this.expectedManifestSha256 ??
+      manifest.manifestSha256;
+    const headerManifestHash = res.headers.get('x-openpeach-manifest-sha256');
+    if (expectedHash && headerManifestHash) {
+      if (headerManifestHash.toLowerCase() !== expectedHash.toLowerCase()) {
+        throw new DeferredPackVersionMismatchError({
+          expectedSha256: expectedHash,
+          actualSha256: headerManifestHash,
+          source: 'range-header',
+        });
+      }
+    }
+
+    if (res.status === 416 || (!res.ok && res.status !== 206)) {
+      throw new DeferredPackRangeError(entryName, res.status);
+    }
+
+    const rawBytes = new Uint8Array(await res.arrayBuffer());
+    let chunkBytes: Uint8Array;
+    let rangeFallbackFullFetch = false;
+
+    if (res.status === 206) {
+      if (rawBytes.byteLength !== entry.length) {
+        throw new DeferredPackIntegrityError({
+          entryName,
+          expectedSha256: entry.sha256,
+          actualSha256: '<length-mismatch>',
+          detail: `Deferred pack HTTP 206 slice length mismatch for "${entryName}": expected ${entry.length} bytes, received ${rawBytes.byteLength} bytes`,
+        });
+      }
+      chunkBytes = rawBytes;
+    } else if (res.status === 200) {
+      // Server/proxy ignored Range header and sent full pack: slice exact byte window safely.
+      rangeFallbackFullFetch = true;
+      if (rawBytes.byteLength < entry.offset + entry.length) {
+        throw new DeferredPackIntegrityError({
+          entryName,
+          expectedSha256: entry.sha256,
+          actualSha256: '<truncated-200>',
+          detail: `Deferred pack HTTP 200 fallback body too short for "${entryName}": need ${entry.offset + entry.length} bytes, received ${rawBytes.byteLength} bytes`,
+        });
+      }
+      chunkBytes = rawBytes.slice(entry.offset, entry.offset + entry.length);
+    } else {
+      throw new DeferredPackRangeError(entryName, res.status);
+    }
+
+    const actualSha256 = await computeBrowserSha256Hex(chunkBytes);
+    if (actualSha256.toLowerCase() !== entry.sha256.toLowerCase()) {
+      throw new DeferredPackIntegrityError({
+        entryName,
+        expectedSha256: entry.sha256,
+        actualSha256,
+      });
+    }
+
+    this.chunkCache.set(entryName, chunkBytes);
+    this.fetchHistory.push({
+      entryName,
+      status: res.status,
+      rangeHeader,
+      contentRange: res.headers.get('content-range'),
+      bytesTransferred: rawBytes.byteLength,
+      entryByteLength: chunkBytes.byteLength,
+      fromCache: false,
+      rangeFallbackFullFetch,
+      durationMs: Math.max(0, nowMs() - started),
+      verifiedSha256: actualSha256,
+    });
+
+    return chunkBytes;
+  }
+
+  /** Fetches a deferred JSON chunk (e.g. `ICULocaleData`, `MapKit`) and parses it. */
+  async fetchJson<T = unknown>(
+    entryName: string,
+    options?: { expectedManifestSha256?: string }
+  ): Promise<T> {
+    const bytes = await this.fetchChunk(entryName, options);
+    return JSON.parse(new TextDecoder().decode(bytes)) as T;
+  }
+
+  /** Fetches a deferred font binary chunk by name (e.g. `font:Inter-Variable.ttf`). */
+  async fetchFont(
+    entryName: string,
+    options?: { expectedManifestSha256?: string }
+  ): Promise<Uint8Array> {
+    return this.fetchChunk(entryName, options);
+  }
+
+  /** Returns all recorded fetch metrics for observability and test assertions. */
+  getFetchHistory(): DeferredPackFetchMetrics[] {
+    return [...this.fetchHistory];
+  }
+
+  /** Clears the in-memory verified chunk cache. */
+  clearCache(): void {
+    this.chunkCache.clear();
+  }
+}

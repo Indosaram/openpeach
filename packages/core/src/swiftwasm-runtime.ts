@@ -32,6 +32,35 @@ import {
   type ScreenOrientation,
 } from './scene-commit-format.ts';
 import { createTextMeasureImport } from './swift-host-text.ts';
+import {
+  DeferredPackLoader,
+  DeferredPackVersionMismatchError,
+  DeferredPackIntegrityError,
+  DeferredPackRangeError,
+  computeBrowserSha256Hex,
+  type DeferredPackEntry,
+  type DeferredPackEntryKind,
+  type DeferredPackFetchMetrics,
+  type DeferredPackLoaderOptions,
+  type DeferredPackManifest,
+  type DeferredPackTier,
+} from './deferred-pack-client.ts';
+
+export {
+  DeferredPackLoader,
+  DeferredPackVersionMismatchError,
+  DeferredPackIntegrityError,
+  DeferredPackRangeError,
+  computeBrowserSha256Hex,
+};
+export type {
+  DeferredPackEntry,
+  DeferredPackEntryKind,
+  DeferredPackFetchMetrics,
+  DeferredPackLoaderOptions,
+  DeferredPackManifest,
+  DeferredPackTier,
+};
 
 export const WASM_CACHE_DB_NAME = 'openpeach-wasm-cache';
 export const WASM_CACHE_STORE_NAME = 'wasm-modules';
@@ -1213,6 +1242,8 @@ export interface InstantiateSwiftWasmOptions {
   resolveImageInfo?: (name: string) => SwiftWasmImageInfoEntry | null | undefined;
   /** Registers font bytes for `op_font_register` and returns the registered family name. */
   registerFont?: (bytes: Uint8Array) => string | null | undefined;
+  /** Optional Phase B HTTP Range deferred pack loader for on-demand fonts, ICU/Unicode tables, and assets. */
+  deferredPackLoader?: DeferredPackLoader;
   /** When true (default), invokes `op_app_init()` automatically after WASI `_start` if exported. */
   autoInit?: boolean;
 }
