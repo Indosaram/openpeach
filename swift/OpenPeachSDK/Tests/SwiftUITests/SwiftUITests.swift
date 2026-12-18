@@ -479,4 +479,65 @@ final class SwiftUITests: XCTestCase {
         XCTAssertEqual(summary.magic, UInt32(OP_COMMIT_MAGIC))
         XCTAssertTrue(summary.hasTextContent)
     }
+
+    // MARK: Sheet Presentation Detents
+
+    func testSheetRestsAtSmallestDetentWithGrabberAndTapToDismiss() {
+        struct SheetHost: View {
+            @State var showing = true
+            let detents: Set<PresentationDetent>?
+
+            var body: some View {
+                NavigationStack {
+                    Text(showing ? "Presented" : "Dismissed")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .navigationTitle("Home")
+                        .sheet(isPresented: $showing) {
+                            if let detents {
+                                Text("Sheet").presentationDetents(detents)
+                            } else {
+                                Text("Sheet")
+                            }
+                        }
+                }
+            }
+        }
+
+        func host(_ detents: Set<PresentationDetent>?) -> UIHostingController<SheetHost> {
+            let hostVC = UIHostingController(rootView: SheetHost(detents: detents))
+            hostVC.view.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+            hostVC.view.layoutIfNeeded()
+            CATransaction.flush()
+            return hostVC
+        }
+
+        func sheetFrame(in hostVC: UIHostingController<SheetHost>) -> CGRect? {
+            let label = findAllSubviews(ofType: UILabel.self, in: hostVC.view).first { $0.text == "Sheet" }
+            var view = label?.superview
+            while let current = view, current.layer.cornerRadius != 16 { view = current.superview }
+            return view?.frame
+        }
+
+        let medium = host([.medium, .large])
+        XCTAssertEqual(sheetFrame(in: medium), CGRect(x: 0, y: 400, width: 390, height: 400))
+        let grabbers = findAllSubviews(ofType: UIView.self, in: medium.view).filter { $0.bounds.size == CGSize(width: 36, height: 5) }
+        XCTAssertEqual(grabbers.count, 1)
+
+        let dimming = findAllSubviews(ofType: _OpenPeachInteractiveView.self, in: medium.view)
+            .filter { $0.bounds.size == CGSize(width: 390, height: 800) }
+        guard dimming.count == 1 else { return XCTFail("expected one dimming view, found \(dimming.count)") }
+        XCTAssertTrue(medium.view.subviews.last === dimming[0].superview, "the sheet is drawn above the navigation stack")
+        dimming[0].triggerTap()
+        medium.view.layoutIfNeeded()
+        CATransaction.flush()
+        let texts = findAllSubviews(ofType: UILabel.self, in: medium.view).compactMap(\.text)
+        XCTAssertTrue(texts.contains("Dismissed"))
+        XCTAssertFalse(texts.contains("Sheet"))
+
+        XCTAssertEqual(sheetFrame(in: host([.height(250)])), CGRect(x: 0, y: 550, width: 390, height: 250))
+
+        let full = host(nil)
+        XCTAssertEqual(sheetFrame(in: full), CGRect(x: 0, y: 0, width: 390, height: 800))
+        XCTAssertTrue(findAllSubviews(ofType: UIView.self, in: full.view).allSatisfy { $0.bounds.size != CGSize(width: 36, height: 5) })
+    }
 }
