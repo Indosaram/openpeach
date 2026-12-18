@@ -202,6 +202,63 @@ pub extern "C" fn op_wasm_spring_velocity(
     compute_spring(value, velocity, target, dt, stiffness, damping, mass).1
 }
 
+/// Advances `count` packed springs in place in a single JS↔Wasm call.
+/// Each spring occupies 6 contiguous `f64` slots:
+/// `[value, velocity, target, stiffness, damping, mass]`.
+/// Updates `value` (slot 0) and `velocity` (slot 1) in place, bit-identical to
+/// `op_wasm_spring_step` / `op_wasm_spring_velocity`.
+#[no_mangle]
+pub extern "C" fn op_wasm_spring_batch(states_ptr: *mut f64, count: usize, dt: f64) {
+    if states_ptr.is_null() || count == 0 || !(dt > 0.0) {
+        return;
+    }
+    let total_f64s = match count.checked_mul(6) {
+        Some(n) => n,
+        None => return,
+    };
+
+    // Hoist substep calculation once per batch (bit-identical to compute_spring).
+    let total_dt = dt.min(SPRING_MAX_FRAME_DT_SEC);
+    let x = total_dt / SPRING_MAX_SUBSTEP_SEC - 1e-3;
+    let truncated = x as u32;
+    let ceiled = if (truncated as f64) < x { truncated + 1 } else { truncated };
+    let substeps = if ceiled < 1 { 1 } else { ceiled };
+    let h = total_dt / substeps as f64;
+
+    unsafe {
+        let mut i = 0;
+        while i < total_f64s {
+            let p = states_ptr.add(i);
+            let mut next_value = *p;
+            let mut next_velocity = *p.add(1);
+            let target = *p.add(2);
+            let stiffness = *p.add(3);
+            let damping = *p.add(4);
+            let mass = *p.add(5);
+            let safe_mass = if mass.is_finite() && mass > 0.0 {
+                mass
+            } else {
+                1.0
+            };
+
+            let mut s = 0;
+            while s < substeps {
+                let displacement = next_value - target;
+                let spring_force = -stiffness * displacement;
+                let damping_force = -damping * next_velocity;
+                let acceleration = (spring_force + damping_force) / safe_mass;
+                next_velocity = next_velocity + acceleration * h;
+                next_value = next_value + next_velocity * h;
+                s += 1;
+            }
+
+            *p = next_value;
+            *p.add(1) = next_velocity;
+            i += 6;
+        }
+    }
+}
+
 /// Computes a deterministic 32-bit FNV-1a hash over `len` bytes at `ptr`.
 #[no_mangle]
 pub extern "C" fn op_wasm_fnv1a(ptr: *const u8, len: usize) -> u32 {
@@ -220,8 +277,34 @@ pub extern "C" fn op_wasm_fnv1a(ptr: *const u8, len: usize) -> u32 {
     hash
 }
 
+#[inline(always)]
+fn pixel_exceeds_threshold(pa: u32, pb: u32, threshold: u8) -> bool {
+    let dr = (pa as u8).abs_diff(pb as u8);
+    let dg = ((pa >> 8) as u8).abs_diff((pb >> 8) as u8);
+    let db = ((pa >> 16) as u8).abs_diff((pb >> 16) as u8);
+    let da = ((pa >> 24) as u8).abs_diff((pb >> 24) as u8);
+    dr.max(dg).max(db).max(da) > threshold
+}
+
+#[inline(never)]
+fn diff_u64_pair(va: u64, vb: u64, threshold: u8) -> u32 {
+    let mut c: u32 = 0;
+    let pa0 = va as u32;
+    let pb0 = vb as u32;
+    if pa0 != pb0 && pixel_exceeds_threshold(pa0, pb0, threshold) {
+        c += 1;
+    }
+    let pa1 = (va >> 32) as u32;
+    let pb1 = (vb >> 32) as u32;
+    if pa1 != pb1 && pixel_exceeds_threshold(pa1, pb1, threshold) {
+        c += 1;
+    }
+    c
+}
+
 /// Compares two tightly-packed RGBA8 buffers (`pixel_count * 4` bytes).
 /// Counts pixels where max(|dR|, |dG|, |dB|, |dA|) > threshold.
+/// Uses a fast 4x `u64` (8-pixel / 32-byte) equality skip before per-channel diffing.
 #[no_mangle]
 pub extern "C" fn op_wasm_rgba_diff(
     a_ptr: *const u8,
@@ -229,7 +312,7 @@ pub extern "C" fn op_wasm_rgba_diff(
     pixel_count: usize,
     threshold: u8,
 ) -> u32 {
-    if a_ptr.is_null() || b_ptr.is_null() || pixel_count == 0 {
+    if a_ptr.is_null() || b_ptr.is_null() || pixel_count == 0 || a_ptr == b_ptr {
         return 0;
     }
 
@@ -238,22 +321,55 @@ pub extern "C" fn op_wasm_rgba_diff(
         None => return 0,
     };
 
-    let a = unsafe { slice::from_raw_parts(a_ptr, byte_len) };
-    let b = unsafe { slice::from_raw_parts(b_ptr, byte_len) };
-
     let mut diff_count: u32 = 0;
-    let mut i = 0;
-    while i < byte_len {
-        let dr = a[i].abs_diff(b[i]);
-        let dg = a[i + 1].abs_diff(b[i + 1]);
-        let db = a[i + 2].abs_diff(b[i + 2]);
-        let da = a[i + 3].abs_diff(b[i + 3]);
+    let mut off: usize = 0;
+    let chunk32_end = byte_len & !31;
+    let chunk8_end = byte_len & !7;
 
-        let max_diff = dr.max(dg).max(db).max(da);
-        if max_diff > threshold {
-            diff_count = diff_count.wrapping_add(1);
+    unsafe {
+        // Fast path: 8 pixels (32 bytes = 4x u64) per iteration with single branch on equal chunks.
+        while off < chunk32_end {
+            let a0 = ptr::read_unaligned(a_ptr.add(off) as *const u64);
+            let b0 = ptr::read_unaligned(b_ptr.add(off) as *const u64);
+            let a1 = ptr::read_unaligned(a_ptr.add(off + 8) as *const u64);
+            let b1 = ptr::read_unaligned(b_ptr.add(off + 8) as *const u64);
+            let a2 = ptr::read_unaligned(a_ptr.add(off + 16) as *const u64);
+            let b2 = ptr::read_unaligned(b_ptr.add(off + 16) as *const u64);
+            let a3 = ptr::read_unaligned(a_ptr.add(off + 24) as *const u64);
+            let b3 = ptr::read_unaligned(b_ptr.add(off + 24) as *const u64);
+            if ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) != 0 {
+                if a0 != b0 {
+                    diff_count = diff_count.wrapping_add(diff_u64_pair(a0, b0, threshold));
+                }
+                if a1 != b1 {
+                    diff_count = diff_count.wrapping_add(diff_u64_pair(a1, b1, threshold));
+                }
+                if a2 != b2 {
+                    diff_count = diff_count.wrapping_add(diff_u64_pair(a2, b2, threshold));
+                }
+                if a3 != b3 {
+                    diff_count = diff_count.wrapping_add(diff_u64_pair(a3, b3, threshold));
+                }
+            }
+            off += 32;
         }
-        i += 4;
+
+        while off < chunk8_end {
+            let va = ptr::read_unaligned(a_ptr.add(off) as *const u64);
+            let vb = ptr::read_unaligned(b_ptr.add(off) as *const u64);
+            if va != vb {
+                diff_count = diff_count.wrapping_add(diff_u64_pair(va, vb, threshold));
+            }
+            off += 8;
+        }
+
+        if off < byte_len {
+            let pa = ptr::read_unaligned(a_ptr.add(off) as *const u32);
+            let pb = ptr::read_unaligned(b_ptr.add(off) as *const u32);
+            if pa != pb && pixel_exceeds_threshold(pa, pb, threshold) {
+                diff_count = diff_count.wrapping_add(1);
+            }
+        }
     }
 
     diff_count
