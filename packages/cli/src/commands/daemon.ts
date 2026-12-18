@@ -458,7 +458,16 @@ function extractRawPathname(rawUrl: string): string {
 }
 
 function isSafeSingleFilename(rawSegment: string): { ok: true; decoded: string } | { ok: false } {
-  if (!rawSegment || rawSegment.includes('..') || rawSegment.includes('/') || rawSegment.includes('\\')) {
+  const lowerRaw = rawSegment.toLowerCase();
+  if (
+    !rawSegment ||
+    rawSegment.includes('..') ||
+    rawSegment.includes('/') ||
+    rawSegment.includes('\\') ||
+    lowerRaw.includes('%2e%2e') ||
+    lowerRaw.includes('%2f') ||
+    lowerRaw.includes('%5c')
+  ) {
     return { ok: false };
   }
   let decoded: string;
@@ -809,14 +818,15 @@ export async function startDaemonServer(
         if (!wsAuth.ok) {
           return errorResponse(wsAuth.status, wsAuth.error, originEval.headers);
         }
-        const upgradeHeaders: Record<string, string> = {};
-        if (wsAuth.matchedSubprotocol) {
-          upgradeHeaders['Sec-WebSocket-Protocol'] = wsAuth.matchedSubprotocol;
-        }
-        const upgraded = srv.upgrade(req, {
-          headers: upgradeHeaders,
-          data: { connectedAt: Date.now() },
-        });
+        const upgradeHeaders = wsAuth.matchedSubprotocol
+          ? { 'Sec-WebSocket-Protocol': wsAuth.matchedSubprotocol }
+          : undefined;
+        const upgraded = srv.upgrade(
+          req,
+          upgradeHeaders
+            ? { headers: upgradeHeaders, data: { connectedAt: Date.now() } }
+            : { data: { connectedAt: Date.now() } },
+        );
         if (upgraded) {
           return undefined as unknown as Response;
         }

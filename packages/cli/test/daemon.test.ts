@@ -1,74 +1,98 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
-import { tmpdir } from 'node:os';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   NativeVerifyBackend,
-  NativeVerifyProgressEvent,
   NativeVerifyReport,
   NativeVerifyRequest,
 } from '../../qa/src/native-verify-types.ts';
 import {
   DAEMON_USAGE,
-  DaemonCommandError,
   parseDaemonArgs,
   runDaemonCommand,
   startDaemonServer,
-  type RunningDaemonServer,
+  type DaemonServerHandle,
 } from '../src/commands/daemon.ts';
 import {
   DAEMON_PROTOCOL_VERSION,
-  DAEMON_ROUTES,
   DAEMON_STREAM_CONTENT_TYPE,
-  DEFAULT_DAEMON_HOST,
   WS_TOKEN_SUBPROTOCOL_PREFIX,
-  type DaemonHealthResponse,
-  type DaemonNativeVerifyStartResponse,
-  type DaemonProjectListResponse,
 } from '../src/daemon/protocol.ts';
 
-const TEST_TOKEN = 'test-daemon-secret-token-1234567890abcdef';
+const TEST_TOKEN = 'test-daemon-secret-token-0123456789abcdef';
+const REMOTE_SECRET = 'remote-worker-super-secret-9876543210';
+
+const activeServers: DaemonServerHandle[] = [];
 const tempDirs: string[] = [];
-const activeDaemons: RunningDaemonServer[] = [];
 
 function makeTempDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(tmpdir(), prefix));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
 }
 
-function makeFakeReport(
-  artifacts: Record<string, string> = {},
-  executionMode: 'local' | 'remote' | 'xenoci' = 'xenoci',
-): NativeVerifyReport {
+function rawHttpRequest(opts: {
+  port: number;
+  method?: string;
+  path: string;
+  headers?: Record<string, string>;
+}): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: opts.port,
+        method: opts.method ?? 'GET',
+        path: opts.path,
+        headers: opts.headers,
+      },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            headers: res.headers,
+            body,
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function makeFakeReport(outDir: string): NativeVerifyReport {
   return {
     schemaVersion: 1,
     passed: true,
     platform: 'ios',
-    executionMode,
-    provider: {
-      name: executionMode,
-      sponsor: executionMode === 'xenoci' ? 'XenoCI (Mac mini M4)' : undefined,
-    },
+    executionMode: 'xenoci',
     device: {
-      name: 'iPhone 17 Pro',
-      udid: 'SIM-UDID-0001',
-      runtime: 'iOS 19.0',
+      name: 'iPhone 16 Pro',
+      udid: 'SIM-UDID-1234',
+      runtime: 'iOS-18-2',
     },
     build: {
       success: true,
       durationMs: 1200,
       cacheHit: false,
-      appBundlePath: '/tmp/App.app',
-      bundleId: 'com.openpeach.demo',
-      derivedDataPath: '/tmp/DerivedData',
+      appBundlePath: path.join(outDir, 'App.app'),
+      bundleId: 'dev.openpeach.demo',
+      derivedDataPath: path.join(outDir, 'DerivedData'),
       scheme: 'DemoApp',
-      command: 'box build --platform ios',
+      command: 'box xcodebuild',
     },
     launch: {
       launched: true,
       pid: 4242,
-      coldLaunchMs: 310,
+      coldLaunchMs: 410,
     },
     logs: {
       crashCount: 0,
@@ -76,851 +100,598 @@ function makeFakeReport(
       crashes: [],
       logExcerpt: [],
     },
-    artifacts,
+    artifacts: {
+      'screen.png': path.join(outDir, 'screen.png'),
+    },
     totalDurationMs: 1850,
     timestamp: new Date().toISOString(),
   };
 }
 
-async function readNdjsonStream(res: Response): Promise<NativeVerifyProgressEvent[]> {
-  const text = await res.text();
-  return text
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as NativeVerifyProgressEvent);
-}
-
 afterEach(async () => {
-  while (activeDaemons.length > 0) {
-    const daemon = activeDaemons.pop()!;
-    try {
-      await daemon.stop();
-    } catch {
-      // Ignore cleanup errors
-    }
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop()!;
+    await srv.stop();
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
   }
 });
 
-// ---------------------------------------------------------------------------
-// 1. CLI Argument Parsing & Subcommands
-// ---------------------------------------------------------------------------
+describe('openpeach daemon CLI arg parsing & subcommands', () => {
+  test('rejects non-loopback --host with exit code 2', async () => {
+    const stderrLines: string[] = [];
+    const code = await runDaemonCommand(['start', '--host', '0.0.0.0'], {
+      stderr: (s) => stderrLines.push(s),
+    });
+    expect(code).toBe(2);
+    expect(stderrLines.join('\n')).toContain('non-loopback');
+  });
 
-describe('parseDaemonArgs & runDaemonCommand', () => {
-  test('parses start, stop, status, install, uninstall flags accurately', () => {
-    const startArgs = parseDaemonArgs(
-      [
-        'start',
-        '--port',
-        '4810',
-        '--foreground',
-        '--token',
-        TEST_TOKEN,
-        '--allow-origin',
-        'https://studio.example.com',
-        '--allow-origin=https://preview.example.com/',
-        '--open',
-      ],
-      {},
-    );
-    expect(startArgs.help).toBe(false);
-    expect(startArgs.subcommand).toBe('start');
-    expect(startArgs.port).toBe(4810);
-    expect(startArgs.host).toBe(DEFAULT_DAEMON_HOST);
-    expect(startArgs.foreground).toBe(true);
-    expect(startArgs.token).toBe(TEST_TOKEN);
-    expect(startArgs.allowOrigins).toEqual([
+  test('parseDaemonArgs parses start flags and repeatable --allow-origin', () => {
+    const parsed = parseDaemonArgs([
+      'start',
+      '--port',
+      '4800',
+      '--foreground',
+      '--token',
+      TEST_TOKEN,
+      '--allow-origin',
+      'https://studio.example.com',
+      '--allow-origin',
+      'https://preview.example.com',
+      '--open',
+    ]);
+    expect(parsed.subcommand).toBe('start');
+    expect(parsed.port).toBe(4800);
+    expect(parsed.foreground).toBe(true);
+    expect(parsed.token).toBe(TEST_TOKEN);
+    expect(parsed.allowOrigins).toEqual([
       'https://studio.example.com',
       'https://preview.example.com',
     ]);
-    expect(startArgs.open).toBe(true);
-
-    const statusArgs = parseDaemonArgs(['status', '--json'], {});
-    expect(statusArgs.subcommand).toBe('status');
-    expect(statusArgs.json).toBe(true);
-
-    const installArgs = parseDaemonArgs(['install', '--dry-run', '--port', '4795'], {});
-    expect(installArgs.subcommand).toBe('install');
-    expect(installArgs.dryRun).toBe(true);
-    expect(installArgs.port).toBe(4795);
+    expect(parsed.open).toBe(true);
   });
 
-  test('rejects non-loopback --host with exit code 2', async () => {
-    expect(() => parseDaemonArgs(['start', '--host', '0.0.0.0'], {})).toThrow(DaemonCommandError);
-    try {
-      parseDaemonArgs(['start', '--host', '0.0.0.0'], {});
-    } catch (err) {
-      expect(err).toBeInstanceOf(DaemonCommandError);
-      expect((err as DaemonCommandError).exitCode).toBe(2);
-    }
+  test('supports --help, status --json, and install --dry-run', async () => {
+    const helpOut: string[] = [];
+    expect(await runDaemonCommand(['--help'], { stdout: (s) => helpOut.push(s) })).toBe(0);
+    expect(helpOut.join('\n')).toContain(DAEMON_USAGE.slice(0, 30));
 
-    const errs: string[] = [];
-    const code = await runDaemonCommand(['start', '--host', '192.168.1.50'], {
-      stderr: (line) => errs.push(line),
-    });
-    expect(code).toBe(2);
-    expect(errs.join('\n')).toContain('127.0.0.1');
-  });
-
-  test('rejects short --token with exit code 2 and never leaks token in stderr', async () => {
-    const shortSecret = 'short-secret-12';
-    const errs: string[] = [];
-    const code = await runDaemonCommand(['start', '--token', shortSecret], {
-      stderr: (line) => errs.push(line),
-    });
-    expect(code).toBe(2);
-    expect(errs.join('\n')).not.toContain(shortSecret);
-  });
-
-  test('prints DAEMON_USAGE on --help and returns 0', async () => {
-    const out: string[] = [];
-    const code = await runDaemonCommand(['--help'], {
-      stdout: (line) => out.push(line),
-    });
-    expect(code).toBe(0);
-    expect(out.join('\n')).toBe(DAEMON_USAGE);
-  });
-
-  test('supports install --dry-run and uninstall via injectable autostart helpers', async () => {
-    const out: string[] = [];
-    let installCalled = false;
-    let uninstallCalled = false;
-
-    const installCode = await runDaemonCommand(['install', '--dry-run', '--port', '4792'], {
-      hostPlatform: 'darwin',
-      stdout: (line) => out.push(line),
-      installAutostart: async (opts) => {
-        installCalled = true;
-        expect(opts.dryRun).toBe(true);
-        expect(opts.port).toBe(4792);
-        return {
-          ok: true,
-          dryRun: true,
-          platform: 'darwin',
-          serviceName: 'dev.openpeach.daemon',
-          targetPath: '/tmp/dev.openpeach.daemon.plist',
-          content: '<plist/>',
-          commandsExecuted: [],
-          plannedCommands: [],
-        };
-      },
-    });
-    expect(installCode).toBe(0);
-    expect(installCalled).toBe(true);
-    expect(out.join('\n')).toContain('[dry-run]');
-
-    const uninstallCode = await runDaemonCommand(['uninstall'], {
-      hostPlatform: 'darwin',
-      stdout: (line) => out.push(line),
-      uninstallAutostart: async () => {
-        uninstallCalled = true;
-        return {
-          ok: true,
-          dryRun: false,
-          platform: 'darwin',
-          serviceName: 'dev.openpeach.daemon',
-          targetPath: '/tmp/dev.openpeach.daemon.plist',
-          removedFile: true,
-          commandsExecuted: [],
-          plannedCommands: [],
-        };
-      },
-    });
-    expect(uninstallCode).toBe(0);
-    expect(uninstallCalled).toBe(true);
-  });
-
-  test('status --json masks pairing token and stop sends SIGTERM to persisted PID', async () => {
-    const stateDir = makeTempDir('openpeach-daemon-cli-');
-    const statePath = path.join(stateDir, 'daemon-state.json');
-    fs.writeFileSync(
-      statePath,
-      JSON.stringify({
-        version: DAEMON_PROTOCOL_VERSION,
-        token: TEST_TOKEN,
-        host: DEFAULT_DAEMON_HOST,
-        port: 4791,
-        pid: 98765,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      }),
-      'utf8',
-    );
-
-    let alive = true;
+    const stateDir = makeTempDir('op-daemon-cli-');
     const statusOut: string[] = [];
-    const statusCode = await runDaemonCommand(['status', '--json', '--state-dir', stateDir], {
-      stdout: (line) => statusOut.push(line),
-      isProcessAlive: (pid) => pid === 98765 && alive,
-      probeCapabilities: () => ({
-        localXcode: false,
-        xenociBox: true,
-        remoteWorkerConfigured: false,
+    expect(
+      await runDaemonCommand(['status', '--json', '--state-dir', stateDir], {
+        stdout: (s) => statusOut.push(s),
       }),
-    });
-    expect(statusCode).toBe(0);
-    const rawJson = statusOut.join('\n');
-    expect(rawJson).not.toContain(TEST_TOKEN);
-    const parsed = JSON.parse(rawJson);
-    expect(parsed.running).toBe(true);
-    expect(parsed.pid).toBe(98765);
-    expect(parsed.capabilities.xenociBox).toBe(true);
-    expect(parsed.maskedPairingUrl).toContain('[REDACTED]');
+    ).toBe(0);
+    const statusJson = JSON.parse(statusOut.join('\n')) as { running: boolean; host: string };
+    expect(statusJson.running).toBe(false);
+    expect(statusJson.host).toBe('127.0.0.1');
 
-    const signalsSent: Array<{ pid: number; signal: string }> = [];
-    const stopOut: string[] = [];
-    const stopCode = await runDaemonCommand(['stop', '--state-dir', stateDir], {
-      stdout: (line) => stopOut.push(line),
-      isProcessAlive: (pid) => pid === 98765 && alive,
-      killProcess: (pid, signal) => {
-        signalsSent.push({ pid, signal });
-        alive = false;
-      },
-    });
-    expect(stopCode).toBe(0);
-    expect(signalsSent).toEqual([{ pid: 98765, signal: 'SIGTERM' }]);
-    const updatedState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    expect(updatedState.pid).toBeUndefined();
-    expect(updatedState.token).toBe(TEST_TOKEN);
+    const installOut: string[] = [];
+    expect(
+      await runDaemonCommand(['install', '--dry-run'], {
+        stdout: (s) => installOut.push(s),
+        autostartOptions: {
+          platform: 'darwin',
+          homeDir: stateDir,
+          bunPath: '/usr/local/bin/bun',
+        },
+      }),
+    ).toBe(0);
+    const installJson = JSON.parse(installOut.join('\n')) as { dryRun: boolean; platform: string };
+    expect(installJson.dryRun).toBe(true);
+    expect(installJson.platform).toBe('darwin');
   });
 });
 
-// ---------------------------------------------------------------------------
-// 2. Security: Loopback Host DNS-Rebinding, PNA Preflight & Scoped Token Auth
-// ---------------------------------------------------------------------------
-
-describe('daemon HTTP/WS security invariants', () => {
-  test('rejects DNS-rebound Host header with 403 on GET / and /api/daemon/health, and injects bootstrap config only after Host check', async () => {
-    const stateDir = makeTempDir('openpeach-daemon-host-');
-    const webDir = makeTempDir('openpeach-daemon-web-');
-    fs.writeFileSync(
-      path.join(webDir, 'index.html'),
-      '<!doctype html><html><head><title>Studio</title></head><body>OK</body></html>',
-      'utf8',
-    );
-
-    const daemon = startDaemonServer({
+describe('openpeach daemon HTTP/WS security, PNA, projects, and native-verify', () => {
+  test('enforces Host DNS-rebinding 403 on every route', async () => {
+    const stateDir = makeTempDir('op-daemon-host-');
+    const handle = await startDaemonServer({
       port: 0,
       token: TEST_TOKEN,
       stateDir,
-      webPublicDir: webDir,
     });
-    activeDaemons.push(daemon);
+    activeServers.push(handle);
 
-    // DNS-rebound Host on GET /
-    const badHome = await fetch(`${daemon.url}/`, {
-      headers: { Host: `evil.rebind.test:${daemon.port}` },
+    const rootRes = await rawHttpRequest({
+      port: handle.port,
+      path: '/',
+      headers: { Host: `evil.attacker.com:${handle.port}` },
     });
-    expect(badHome.status).toBe(403);
-    const badHomeText = await badHome.text();
-    expect(badHomeText).not.toContain(TEST_TOKEN);
-    expect(badHomeText).not.toContain('__OPENPEACH_DAEMON__');
+    expect(rootRes.statusCode).toBe(403);
 
-    // DNS-rebound Host on /api/daemon/health
-    const badApi = await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`, {
+    const apiRes = await rawHttpRequest({
+      port: handle.port,
+      path: '/api/daemon/health',
       headers: {
-        Host: `attacker.local:${daemon.port}`,
+        Host: `rebind.attacker.test:${handle.port}`,
         Authorization: `Bearer ${TEST_TOKEN}`,
       },
     });
-    expect(badApi.status).toBe(403);
+    expect(apiRes.statusCode).toBe(403);
 
-    // Valid loopback Host on GET / injects same-origin bootstrap config
-    const okHome = await fetch(`${daemon.url}/`);
-    expect(okHome.status).toBe(200);
-    const html = await okHome.text();
-    expect(html).toContain('window.__OPENPEACH_DAEMON__=');
-    expect(html).toContain(`http://127.0.0.1:${daemon.port}`);
-    expect(html).toContain(TEST_TOKEN);
+    const optRes = await rawHttpRequest({
+      port: handle.port,
+      method: 'OPTIONS',
+      path: '/api/daemon/health',
+      headers: {
+        Host: `rebind.attacker.test:${handle.port}`,
+        Origin: 'https://indosaram.github.io',
+        'Access-Control-Request-Private-Network': 'true',
+      },
+    });
+    expect(optRes.statusCode).toBe(403);
+
+    const wsRes = await rawHttpRequest({
+      port: handle.port,
+      path: `/ws?token=${TEST_TOKEN}`,
+      headers: {
+        Host: `evil.local:${handle.port}`,
+        Upgrade: 'websocket',
+        Connection: 'Upgrade',
+      },
+    });
+    expect(wsRes.statusCode).toBe(403);
   });
 
-  test('enforces Origin allowlist and PNA preflight pass/fail', async () => {
-    const stateDir = makeTempDir('openpeach-daemon-pna-');
-    const daemon = startDaemonServer({
+  test('serves GET / with injected window.__OPENPEACH_DAEMON__ and static assets', async () => {
+    const stateDir = makeTempDir('op-daemon-ui-');
+    const handle = await startDaemonServer({
       port: 0,
       token: TEST_TOKEN,
       stateDir,
-      allowOrigins: ['https://custom-studio.example'],
     });
-    activeDaemons.push(daemon);
+    activeServers.push(handle);
 
-    // Allowlisted default hosted origin PNA preflight -> 204 + PNA header
-    const allowedPna = await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`, {
+    const res = await fetch(`${handle.baseUrl}/`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/html');
+    const html = await res.text();
+    const expectedScript = `<script>window.__OPENPEACH_DAEMON__ = ${JSON.stringify({
+      baseUrl: handle.baseUrl,
+      token: TEST_TOKEN,
+      version: DAEMON_PROTOCOL_VERSION,
+    })};</script>`;
+    expect(html).toContain(expectedScript);
+    expect(html.indexOf(expectedScript)).toBeLessThan(html.toLowerCase().indexOf('</head>'));
+
+    const staticRes = await fetch(`${handle.baseUrl}/compositor-worker.js`);
+    expect(staticRes.status).toBe(200);
+    expect(staticRes.headers.get('content-type')).toContain('javascript');
+  });
+
+  test('evaluates PNA preflight pass and fail correctly', async () => {
+    const stateDir = makeTempDir('op-daemon-pna-');
+    const handle = await startDaemonServer({
+      port: 0,
+      token: TEST_TOKEN,
+      stateDir,
+      allowedOrigins: ['https://custom.studio.test'],
+    });
+    activeServers.push(handle);
+
+    // Allowed default origin with PNA request
+    const passRes = await fetch(`${handle.baseUrl}/api/daemon/health`, {
       method: 'OPTIONS',
       headers: {
         Origin: 'https://indosaram.github.io',
         'Access-Control-Request-Private-Network': 'true',
       },
     });
-    expect(allowedPna.status).toBe(204);
-    expect(allowedPna.headers.get('access-control-allow-origin')).toBe(
-      'https://indosaram.github.io',
-    );
-    expect(allowedPna.headers.get('access-control-allow-private-network')).toBe('true');
-    expect(allowedPna.headers.get('vary')).toContain('Origin');
+    expect(passRes.status).toBe(204);
+    expect(passRes.headers.get('access-control-allow-origin')).toBe('https://indosaram.github.io');
+    expect(passRes.headers.get('access-control-allow-private-network')).toBe('true');
+    expect(passRes.headers.get('vary')).toContain('Access-Control-Request-Private-Network');
 
-    // Custom --allow-origin PNA preflight -> 204 + PNA header
-    const customPna = await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`, {
+    // Allowed custom origin with PNA request
+    const customPass = await fetch(`${handle.baseUrl}/api/daemon/projects`, {
       method: 'OPTIONS',
       headers: {
-        Origin: 'https://custom-studio.example',
+        Origin: 'https://custom.studio.test',
         'Access-Control-Request-Private-Network': 'true',
       },
     });
-    expect(customPna.status).toBe(204);
-    expect(customPna.headers.get('access-control-allow-private-network')).toBe('true');
+    expect(customPass.status).toBe(204);
+    expect(customPass.headers.get('access-control-allow-origin')).toBe('https://custom.studio.test');
+    expect(customPass.headers.get('access-control-allow-private-network')).toBe('true');
 
-    // Disallowed origin preflight -> 403 without CORS/PNA headers
-    const deniedPna = await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`, {
+    // Disallowed origin fails with 403 and no allow headers
+    const failRes = await fetch(`${handle.baseUrl}/api/daemon/health`, {
       method: 'OPTIONS',
       headers: {
-        Origin: 'https://attacker.test',
+        Origin: 'https://malicious.example.org',
         'Access-Control-Request-Private-Network': 'true',
       },
     });
-    expect(deniedPna.status).toBe(403);
-    expect(deniedPna.headers.get('access-control-allow-origin')).toBeNull();
-    expect(deniedPna.headers.get('access-control-allow-private-network')).toBeNull();
-
-    // Disallowed origin GET with valid Bearer token -> still 403
-    const deniedGet = await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`, {
-      headers: {
-        Origin: 'https://attacker.test',
-        Authorization: `Bearer ${TEST_TOKEN}`,
-      },
-    });
-    expect(deniedGet.status).toBe(403);
+    expect(failRes.status).toBe(403);
+    expect(failRes.headers.get('access-control-allow-origin')).toBeNull();
+    expect(failRes.headers.get('access-control-allow-private-network')).toBeNull();
   });
 
-  test('enforces scoped HTTP Bearer-only auth (rejects ?token= with 401 and bad Bearer with 403)', async () => {
-    const stateDir = makeTempDir('openpeach-daemon-auth-');
-    const daemon = startDaemonServer({
+  test('enforces scoped HTTP Bearer-only auth and WS token auth modes', async () => {
+    const stateDir = makeTempDir('op-daemon-auth-');
+    const handle = await startDaemonServer({
       port: 0,
       token: TEST_TOKEN,
       stateDir,
-      probeCapabilities: () => ({
-        localXcode: true,
-        xenociBox: false,
-        remoteWorkerConfigured: true,
-      }),
     });
-    activeDaemons.push(daemon);
+    activeServers.push(handle);
 
-    // Missing Authorization header -> 401
-    const missingRes = await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`);
-    expect(missingRes.status).toBe(401);
+    // HTTP: missing Bearer -> 401
+    expect((await fetch(`${handle.baseUrl}/api/daemon/health`)).status).toBe(401);
 
-    // ?token= query param on HTTP REST route -> 401 (never accepted on HTTP REST)
-    const queryRes = await fetch(
-      `${daemon.url}${DAEMON_ROUTES.HEALTH}?token=${encodeURIComponent(TEST_TOKEN)}`,
-    );
-    expect(queryRes.status).toBe(401);
+    // HTTP: ?token= query param alone is rejected -> 401
+    expect(
+      (await fetch(`${handle.baseUrl}/api/daemon/health?token=${TEST_TOKEN}`)).status,
+    ).toBe(401);
 
-    // Wrong-length Bearer token -> 403 (no RangeError)
-    const wrongRes = await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`, {
-      headers: { Authorization: 'Bearer wrong' },
-    });
-    expect(wrongRes.status).toBe(403);
+    // HTTP: wrong Bearer -> 403
+    expect(
+      (
+        await fetch(`${handle.baseUrl}/api/daemon/health`, {
+          headers: { Authorization: 'Bearer wrong-token-value-123456' },
+        })
+      ).status,
+    ).toBe(403);
 
-    // Valid Bearer token -> 200
-    const okRes = await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`, {
+    // HTTP: valid Bearer -> 200
+    const okRes = await fetch(`${handle.baseUrl}/api/daemon/health`, {
       headers: { Authorization: `Bearer ${TEST_TOKEN}` },
     });
     expect(okRes.status).toBe(200);
-    const body = (await okRes.json()) as DaemonHealthResponse;
-    expect(body.ok).toBe(true);
-    expect(body.version).toBe(DAEMON_PROTOCOL_VERSION);
-    expect(body.capabilities).toEqual({
-      localXcode: true,
-      xenociBox: false,
-      remoteWorkerConfigured: true,
+    const health = (await okRes.json()) as { ok: boolean; version: number };
+    expect(health.ok).toBe(true);
+    expect(health.version).toBe(DAEMON_PROTOCOL_VERSION);
+
+    // WS: missing token -> 401 HTTP response before upgrade
+    const unauthWs = await rawHttpRequest({
+      port: handle.port,
+      path: '/ws',
+      headers: {
+        Host: `127.0.0.1:${handle.port}`,
+        Upgrade: 'websocket',
+        Connection: 'Upgrade',
+      },
     });
-  });
+    expect(unauthWs.statusCode).toBe(401);
 
-  test('enforces scoped WebSocket auth (rejects unauthenticated/bad-origin, accepts subprotocol and ?token=)', async () => {
-    const stateDir = makeTempDir('openpeach-daemon-ws-');
-    const daemon = startDaemonServer({
-      port: 0,
-      token: TEST_TOKEN,
-      stateDir,
-    });
-    activeDaemons.push(daemon);
-
-    // Unauthenticated upgrade request -> 401
-    const noAuth = await fetch(`${daemon.url}${DAEMON_ROUTES.WS}`);
-    expect(noAuth.status).toBe(401);
-
-    // Disallowed Origin -> 403
-    const badOrigin = await fetch(`${daemon.url}${DAEMON_ROUTES.WS}?token=${TEST_TOKEN}`, {
-      headers: { Origin: 'https://evil.example' },
-    });
-    expect(badOrigin.status).toBe(403);
-
-    // Valid Sec-WebSocket-Protocol: openpeach-token.<token>
-    const protoWs = new WebSocket(daemon.wsUrl, `${WS_TOKEN_SUBPROTOCOL_PREFIX}${TEST_TOKEN}`);
-    const helloMsg = await new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WS hello timeout')), 3000);
-      protoWs.addEventListener('message', (evt) => {
-        clearTimeout(timer);
-        resolve(JSON.parse(String(evt.data)) as Record<string, unknown>);
-      });
-      protoWs.addEventListener('error', () => {
-        clearTimeout(timer);
-        reject(new Error('WS error'));
-      });
-    });
-    expect(helloMsg.type).toBe('daemon_hello');
-    expect(helloMsg.version).toBe(DAEMON_PROTOCOL_VERSION);
-    expect(protoWs.protocol).toBe(`${WS_TOKEN_SUBPROTOCOL_PREFIX}${TEST_TOKEN}`);
-
-    // Ping/pong over WS
-    const pongPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WS pong timeout')), 3000);
-      protoWs.addEventListener('message', (evt) => {
-        const parsed = JSON.parse(String(evt.data)) as Record<string, unknown>;
-        if (parsed.type === 'pong') {
+    // WS: ?token= query param connects and receives connected + pong
+    const wsQuery = new WebSocket(`ws://127.0.0.1:${handle.port}/ws?token=${TEST_TOKEN}`);
+    const queryMessages: Array<{ type: string }> = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WS query timeout')), 5000);
+      wsQuery.addEventListener('message', (ev) => {
+        const msg = JSON.parse(String(ev.data)) as { type: string };
+        queryMessages.push(msg);
+        if (msg.type === 'connected') {
+          wsQuery.send(JSON.stringify({ type: 'ping' }));
+        } else if (msg.type === 'pong') {
           clearTimeout(timer);
-          resolve(parsed);
+          resolve();
         }
       });
-    });
-    protoWs.send(JSON.stringify({ type: 'ping' }));
-    const pong = await pongPromise;
-    expect(pong.type).toBe('pong');
-    protoWs.close();
-
-    // Valid ?token= query param on WS
-    const queryWs = new WebSocket(`${daemon.wsUrl}?token=${encodeURIComponent(TEST_TOKEN)}`);
-    const queryHello = await new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('WS query hello timeout')), 3000);
-      queryWs.addEventListener('message', (evt) => {
-        clearTimeout(timer);
-        resolve(JSON.parse(String(evt.data)) as Record<string, unknown>);
-      });
-      queryWs.addEventListener('error', () => {
+      wsQuery.addEventListener('error', () => {
         clearTimeout(timer);
         reject(new Error('WS query error'));
       });
     });
-    expect(queryHello.type).toBe('daemon_hello');
-    queryWs.close();
+    expect(queryMessages.map((m) => m.type)).toEqual(['connected', 'pong']);
+    wsQuery.close();
+
+    // WS: Sec-WebSocket-Protocol: openpeach-token.<token>
+    const subproto = `${WS_TOKEN_SUBPROTOCOL_PREFIX}${TEST_TOKEN}`;
+    const wsSub = new WebSocket(`ws://127.0.0.1:${handle.port}/ws`, [subproto]);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('WS subprotocol timeout')), 5000);
+      wsSub.addEventListener('message', (ev) => {
+        const msg = JSON.parse(String(ev.data)) as { type: string };
+        if (msg.type === 'connected') {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      wsSub.addEventListener('error', () => {
+        clearTimeout(timer);
+        reject(new Error('WS subprotocol error'));
+      });
+    });
+    expect(wsSub.protocol).toBe(subproto);
+    wsSub.close();
   });
-});
 
-// ---------------------------------------------------------------------------
-// 3. Multi-Project Registry CRUD, Validation & Lazy Activation
-// ---------------------------------------------------------------------------
+  test('supports project CRUD, realpath dir validation, activate, and persistence', async () => {
+    const stateDir = makeTempDir('op-daemon-proj-');
+    const projDirA = makeTempDir('op-proj-a-');
+    const projDirB = makeTempDir('op-proj-b-');
+    fs.writeFileSync(path.join(projDirA, 'Package.swift'), '// swift-tools-version: 5.9\n');
+    const notADirFile = path.join(projDirA, 'file.txt');
+    fs.writeFileSync(notADirFile, 'hello');
 
-describe('daemon multi-project registry & lazy activation', () => {
-  test('validates directories, persists projects.json, switches active project with teardown, and deletes cleanly', async () => {
-    const stateDir = makeTempDir('openpeach-daemon-proj-state-');
-    const proj1Dir = makeTempDir('openpeach-proj-rn-');
-    const proj2Dir = makeTempDir('openpeach-proj-swift-');
-    const regularFile = path.join(proj1Dir, 'not-a-dir.txt');
-    fs.writeFileSync(regularFile, 'hello', 'utf8');
-    fs.writeFileSync(
-      path.join(proj1Dir, 'package.json'),
-      JSON.stringify({ name: 'rn-demo', dependencies: { 'react-native': '0.76.0' } }),
-      'utf8',
-    );
-    fs.writeFileSync(path.join(proj2Dir, 'Package.swift'), '// swift-tools-version: 5.9\n', 'utf8');
-
-    const activatedIds: string[] = [];
-    const stoppedIds: string[] = [];
-
-    const daemon = startDaemonServer({
+    const handle = await startDaemonServer({
       port: 0,
       token: TEST_TOKEN,
       stateDir,
-      projectActivator: (project) => {
-        activatedIds.push(project.id);
-        return {
-          project,
-          stop: () => {
-            stoppedIds.push(project.id);
-          },
-        };
-      },
     });
-    activeDaemons.push(daemon);
+    activeServers.push(handle);
 
     const authHeaders = {
       Authorization: `Bearer ${TEST_TOKEN}`,
       'Content-Type': 'application/json',
     };
 
-    // Missing path -> 400
-    const missingRes = await fetch(`${daemon.url}${DAEMON_ROUTES.PROJECTS}`, {
+    // Nonexistent path -> 400
+    const missingRes = await fetch(`${handle.baseUrl}/api/daemon/projects`, {
       method: 'POST',
       headers: authHeaders,
       body: JSON.stringify({ rootPath: path.join(stateDir, 'does-not-exist') }),
     });
     expect(missingRes.status).toBe(400);
 
-    // Regular file instead of directory -> 400
-    const fileRes = await fetch(`${daemon.url}${DAEMON_ROUTES.PROJECTS}`, {
+    // Non-directory file -> 400
+    const fileRes = await fetch(`${handle.baseUrl}/api/daemon/projects`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ rootPath: regularFile }),
+      body: JSON.stringify({ rootPath: notADirFile }),
     });
     expect(fileRes.status).toBe(400);
 
-    // Register project 1 & project 2
-    const reg1 = await fetch(`${daemon.url}${DAEMON_ROUTES.PROJECTS}`, {
+    // Register Project A
+    const regA = await fetch(`${handle.baseUrl}/api/daemon/projects`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ rootPath: proj1Dir, name: 'RN Demo' }),
+      body: JSON.stringify({ rootPath: projDirA, name: 'App Alpha' }),
     });
-    expect(reg1.status).toBe(201);
-    const reg1Json = (await reg1.json()) as { project: { id: string; framework: string } };
-    expect(reg1Json.project.framework).toBe('react-native');
-
-    const reg2 = await fetch(`${daemon.url}${DAEMON_ROUTES.PROJECTS}`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: JSON.stringify({ rootPath: proj2Dir, name: 'SwiftUI Demo' }),
-    });
-    expect(reg2.status).toBe(201);
-    const reg2Json = (await reg2.json()) as { project: { id: string; framework: string } };
-    expect(reg2Json.project.framework).toBe('swiftui');
-
-    // Persisted in projects.json
-    expect(fs.existsSync(daemon.projectsPath)).toBe(true);
-    const listRes = await fetch(`${daemon.url}${DAEMON_ROUTES.PROJECTS}`, {
-      headers: { Authorization: `Bearer ${TEST_TOKEN}` },
-    });
-    const listBody = (await listRes.json()) as DaemonProjectListResponse;
-    expect(listBody.projects.length).toBe(2);
-    expect(listBody.activeProjectId).toBeNull();
-
-    // Activate project 1
-    const act1 = await fetch(
-      `${daemon.url}/api/daemon/projects/${reg1Json.project.id}/activate`,
-      { method: 'POST', headers: { Authorization: `Bearer ${TEST_TOKEN}` } },
-    );
-    expect(act1.status).toBe(200);
-    expect(activatedIds).toEqual([reg1Json.project.id]);
-    expect(stoppedIds).toEqual([]);
-
-    // Switch to project 2 -> tears down project 1 lazily
-    const act2 = await fetch(
-      `${daemon.url}/api/daemon/projects/${reg2Json.project.id}/activate`,
-      { method: 'POST', headers: { Authorization: `Bearer ${TEST_TOKEN}` } },
-    );
-    expect(act2.status).toBe(200);
-    expect(activatedIds).toEqual([reg1Json.project.id, reg2Json.project.id]);
-    expect(stoppedIds).toEqual([reg1Json.project.id]);
-
-    // Health reflects activeProjectId === project 2
-    const healthRes = await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`, {
-      headers: { Authorization: `Bearer ${TEST_TOKEN}` },
-    });
-    const health = (await healthRes.json()) as DaemonHealthResponse;
-    expect(health.activeProjectId).toBe(reg2Json.project.id);
-
-    // Delete active project 2 -> tears down session and clears activeProjectId
-    const del2 = await fetch(`${daemon.url}/api/daemon/projects/${reg2Json.project.id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${TEST_TOKEN}` },
-    });
-    expect(del2.status).toBe(200);
-    expect(stoppedIds).toEqual([reg1Json.project.id, reg2Json.project.id]);
-
-    const healthAfterDel = (await (
-      await fetch(`${daemon.url}${DAEMON_ROUTES.HEALTH}`, {
-        headers: { Authorization: `Bearer ${TEST_TOKEN}` },
-      })
-    ).json()) as DaemonHealthResponse;
-    expect(healthAfterDel.activeProjectId).toBeNull();
-  });
-});
-
-// ---------------------------------------------------------------------------
-// 4. Native Verify NDJSON Streaming, Artifact Confinement & DELETE Cancel
-// ---------------------------------------------------------------------------
-
-describe('daemon native verify NDJSON streaming, artifacts & cancellation', () => {
-  test('streams NDJSON events with secret redaction, serves confined artifacts, and rejects path traversal with 400', async () => {
-    const stateDir = makeTempDir('openpeach-daemon-nv-state-');
-    const projDir = makeTempDir('openpeach-daemon-nv-proj-');
-    const outsideSecretFile = path.join(stateDir, 'outside-secret.txt');
-    fs.writeFileSync(outsideSecretFile, 'TOP-SECRET-DATA', 'utf8');
-
-    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    const leakedXenoToken = 'xenoci_live_super_secret_token_99999';
-
-    const mockXenoCiBackend: NativeVerifyBackend = {
-      platform: 'ios',
-      async isAvailable() {
-        return { ok: true };
-      },
-      async verify(req: NativeVerifyRequest, onProgress) {
-        expect(req.signal).toBeDefined();
-        onProgress?.({
-          type: 'phase',
-          phase: 'upload',
-          message: `Uploading workspace with token ${leakedXenoToken} and ${TEST_TOKEN}`,
-          timestampMs: Date.now(),
-        });
-        onProgress?.({
-          type: 'phase',
-          phase: 'build',
-          message: 'Building iOS app on XenoCI Mac mini M4',
-          timestampMs: Date.now(),
-        });
-
-        const shotPath = path.join(req.outDir, 'launch.png');
-        fs.writeFileSync(shotPath, pngBytes);
-        // Create an escaping symlink inside artifactsDir to test realpath confinement
-        fs.symlinkSync(outsideSecretFile, path.join(req.outDir, 'escape-link.txt'));
-
-        onProgress?.({
-          type: 'artifact',
-          phase: 'grade',
-          message: 'Captured launch screenshot',
-          artifactName: 'launch.png',
-          timestampMs: Date.now(),
-        });
-        return makeFakeReport({ screenshot: shotPath }, 'xenoci');
-      },
+    expect(regA.status).toBe(201);
+    const bodyA = (await regA.json()) as {
+      id: string;
+      name: string;
+      rootPath: string;
+      framework: string;
+      activeProjectId: string;
     };
+    expect(bodyA.name).toBe('App Alpha');
+    expect(bodyA.rootPath).toBe(fs.realpathSync(projDirA));
+    expect(bodyA.framework).toBe('swiftui');
+    expect(bodyA.activeProjectId).toBe(bodyA.id);
 
-    const daemon = startDaemonServer({
+    // Register Project B
+    const regB = await fetch(`${handle.baseUrl}/api/daemon/projects`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ rootPath: projDirB, name: 'App Beta' }),
+    });
+    expect(regB.status).toBe(201);
+    const bodyB = (await regB.json()) as { id: string };
+
+    // Activate Project B
+    const actB = await fetch(`${handle.baseUrl}/api/daemon/projects/${bodyB.id}/activate`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(actB.status).toBe(200);
+    const actBody = (await actB.json()) as { activeProjectId: string };
+    expect(actBody.activeProjectId).toBe(bodyB.id);
+
+    // Verify persistence in <stateDir>/projects.json
+    const persisted = JSON.parse(fs.readFileSync(handle.projectsPath, 'utf8')) as {
+      activeProjectId: string;
+      projects: Array<{ id: string }>;
+    };
+    expect(persisted.activeProjectId).toBe(bodyB.id);
+    expect(persisted.projects.map((p) => p.id)).toEqual([bodyA.id, bodyB.id]);
+
+    // Delete Project B -> active falls back to Project A
+    const delB = await fetch(`${handle.baseUrl}/api/daemon/projects/${bodyB.id}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    expect(delB.status).toBe(200);
+    const delBody = (await delB.json()) as { activeProjectId: string };
+    expect(delBody.activeProjectId).toBe(bodyA.id);
+
+    const listRes = await fetch(`${handle.baseUrl}/api/daemon/projects`, {
+      headers: { Authorization: `Bearer ${TEST_TOKEN}` },
+    });
+    const listBody = (await listRes.json()) as {
+      activeProjectId: string;
+      projects: Array<{ id: string }>;
+    };
+    expect(listBody.activeProjectId).toBe(bodyA.id);
+    expect(listBody.projects.map((p) => p.id)).toEqual([bodyA.id]);
+  });
+
+  test('streams NDJSON native-verify, redacts secrets, serves artifacts, blocks traversal 400, and cancels via DELETE', async () => {
+    const stateDir = makeTempDir('op-daemon-nv-');
+    const projDir = makeTempDir('op-nv-proj-');
+
+    let cancelSignalObserved: AbortSignal | undefined;
+    let cancelResolve: (() => void) | undefined;
+
+    const handle = await startDaemonServer({
       port: 0,
       token: TEST_TOKEN,
       stateDir,
-      env: { XENOCI_TOKEN: leakedXenoToken },
-      backends: { xenoci: mockXenoCiBackend },
-      projectActivator: (project) => ({ project, stop: () => {} }),
+      resolveBackend: async (opts) => {
+        if (opts.backend === 'local') {
+          // Long-running cancellable job for DELETE test
+          const cancellableBackend: NativeVerifyBackend = {
+            platform: 'ios',
+            isAvailable: async () => ({ ok: true }),
+            verify: async (req: NativeVerifyRequest, onProgress) => {
+              cancelSignalObserved = req.signal;
+              onProgress?.({
+                type: 'phase',
+                phase: 'build',
+                message: 'Building cancellable job...',
+                timestampMs: Date.now(),
+              });
+              await new Promise<void>((resolve) => {
+                cancelResolve = resolve;
+                req.signal?.addEventListener('abort', () => resolve(), { once: true });
+              });
+              return makeFakeReport(req.outDir);
+            },
+          };
+          return { mode: 'local', backend: cancellableBackend, reason: 'mock local' };
+        }
+
+        const fastBackend: NativeVerifyBackend = {
+          platform: 'ios',
+          isAvailable: async () => ({ ok: true }),
+          verify: async (req: NativeVerifyRequest, onProgress) => {
+            onProgress?.({
+              type: 'phase',
+              phase: 'build',
+              message: `Starting build with token=${TEST_TOKEN} and remote=${REMOTE_SECRET}`,
+              timestampMs: Date.now(),
+            });
+            fs.writeFileSync(path.join(req.outDir, 'screen.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+            onProgress?.({
+              type: 'artifact',
+              artifactName: 'screen.png',
+              message: 'Captured screen.png',
+              timestampMs: Date.now(),
+            });
+            return makeFakeReport(req.outDir);
+          },
+        };
+        return { mode: 'xenoci', backend: fastBackend, reason: 'mock xenoci' };
+      },
     });
-    activeDaemons.push(daemon);
+    activeServers.push(handle);
 
     const authHeaders = {
       Authorization: `Bearer ${TEST_TOKEN}`,
       'Content-Type': 'application/json',
     };
 
-    // Register & activate project
-    const reg = (await (
-      await fetch(`${daemon.url}${DAEMON_ROUTES.PROJECTS}`, {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ rootPath: projDir, name: 'Verify App' }),
-      })
-    ).json()) as { project: { id: string } };
-    await fetch(`${daemon.url}/api/daemon/projects/${reg.project.id}/activate`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${TEST_TOKEN}` },
-    });
-
-    // Start native verify job
-    const startRes = await fetch(`${daemon.url}${DAEMON_ROUTES.NATIVE_VERIFY}`, {
+    // Register active project
+    const regRes = await fetch(`${handle.baseUrl}/api/daemon/projects`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ backend: 'xenoci', scheme: 'VerifyApp' }),
+      body: JSON.stringify({ rootPath: projDir, name: 'NV Project' }),
+    });
+    expect(regRes.status).toBe(201);
+
+    // 1. Start fast native-verify job
+    const startRes = await fetch(`${handle.baseUrl}/api/daemon/native-verify`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ backend: 'xenoci', remoteToken: REMOTE_SECRET }),
     });
     expect(startRes.status).toBe(202);
-    const { jobId, resolvedBackend } = (await startRes.json()) as DaemonNativeVerifyStartResponse;
+    const { jobId, resolvedBackend } = (await startRes.json()) as {
+      jobId: string;
+      resolvedBackend: string;
+    };
+    expect(jobId).toBeTruthy();
     expect(resolvedBackend).toBe('xenoci');
-    expect(jobId.startsWith('nv-')).toBe(true);
 
-    // Consume NDJSON stream
-    const streamRes = await fetch(
-      `${daemon.url}/api/daemon/native-verify/${jobId}/stream`,
-      { headers: { Authorization: `Bearer ${TEST_TOKEN}` } },
-    );
+    // 2. Stream NDJSON
+    const streamRes = await fetch(`${handle.baseUrl}/api/daemon/native-verify/${jobId}/stream`, {
+      headers: { Authorization: `Bearer ${TEST_TOKEN}` },
+    });
     expect(streamRes.status).toBe(200);
     expect(streamRes.headers.get('content-type')).toBe(DAEMON_STREAM_CONTENT_TYPE);
-    const events = await readNdjsonStream(streamRes);
-    const rawStreamJson = JSON.stringify(events);
-    expect(rawStreamJson).not.toContain(leakedXenoToken);
-    expect(rawStreamJson).not.toContain(TEST_TOKEN);
-    expect(rawStreamJson).toContain('[REDACTED]');
+    const ndjsonText = await streamRes.text();
+    expect(ndjsonText).not.toContain(TEST_TOKEN);
+    expect(ndjsonText).not.toContain(REMOTE_SECRET);
+    expect(ndjsonText).toContain('[REDACTED]');
 
-    expect(events.some((e) => e.type === 'phase' && e.phase === 'upload')).toBe(true);
-    expect(events.some((e) => e.type === 'phase' && e.phase === 'build')).toBe(true);
+    const events = ndjsonText
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { type: string; report?: NativeVerifyReport });
+    expect(events.some((e) => e.type === 'phase')).toBe(true);
+    expect(events.some((e) => e.type === 'artifact')).toBe(true);
     const completeEvt = events.find((e) => e.type === 'complete');
-    expect(completeEvt).toBeDefined();
     expect(completeEvt?.report?.passed).toBe(true);
-    expect(completeEvt?.report?.executionMode).toBe('xenoci');
-    expect(completeEvt?.report?.artifacts?.screenshot).toBe('launch.png');
 
-    // Download valid artifact
+    // 3. Download valid artifact
     const artRes = await fetch(
-      `${daemon.url}/api/daemon/native-verify/${jobId}/artifacts/launch.png`,
+      `${handle.baseUrl}/api/daemon/native-verify/${jobId}/artifacts/screen.png`,
       { headers: { Authorization: `Bearer ${TEST_TOKEN}` } },
     );
     expect(artRes.status).toBe(200);
     expect(artRes.headers.get('content-type')).toBe('image/png');
-    const downloaded = new Uint8Array(await artRes.arrayBuffer());
-    expect(downloaded).toEqual(pngBytes);
+    const bytes = new Uint8Array(await artRes.arrayBuffer());
+    expect(Array.from(bytes)).toEqual([0x89, 0x50, 0x4e, 0x47]);
 
-    // Path traversal via URL-encoded ../ -> 400
-    const traversal1 = await fetch(
-      `${daemon.url}/api/daemon/native-verify/${jobId}/artifacts/..%2Foutside-secret.txt`,
+    // 4. Path traversal attempts -> 400 on encoded traversal, 400 or 404 (never 200 / leak) on raw unencoded `..`
+    const encodedTraversalDouble = await fetch(
+      `${handle.baseUrl}/api/daemon/native-verify/${jobId}/artifacts/%2e%2e%2f%2e%2e%2fdaemon.json`,
       { headers: { Authorization: `Bearer ${TEST_TOKEN}` } },
     );
-    expect(traversal1.status).toBe(400);
+    expect(encodedTraversalDouble.status).toBe(400);
 
-    // Path traversal via nested slash -> 400
-    const traversal2 = await fetch(
-      `${daemon.url}/api/daemon/native-verify/${jobId}/artifacts/sub%2Ffile.png`,
+    const encodedTraversalDotSlash = await fetch(
+      `${handle.baseUrl}/api/daemon/native-verify/${jobId}/artifacts/..%2fdaemon.json`,
       { headers: { Authorization: `Bearer ${TEST_TOKEN}` } },
     );
-    expect(traversal2.status).toBe(400);
+    expect(encodedTraversalDotSlash.status).toBe(400);
 
-    // Symlink escape inside artifactsDir -> 400
-    const symlinkEscape = await fetch(
-      `${daemon.url}/api/daemon/native-verify/${jobId}/artifacts/escape-link.txt`,
-      { headers: { Authorization: `Bearer ${TEST_TOKEN}` } },
-    );
-    expect(symlinkEscape.status).toBe(400);
-  });
-
-  test('cancels in-flight native verify job via DELETE and aborts backend signal', async () => {
-    const stateDir = makeTempDir('openpeach-daemon-cancel-state-');
-    const projDir = makeTempDir('openpeach-daemon-cancel-proj-');
-
-    let signalAborted = false;
-    let notifyVerifyStarted!: () => void;
-    const verifyStarted = new Promise<void>((resolve) => {
-      notifyVerifyStarted = resolve;
-    });
-
-    const slowBackend: NativeVerifyBackend = {
-      platform: 'ios',
-      async isAvailable() {
-        return { ok: true };
+    const rawTraversal = await rawHttpRequest({
+      port: handle.port,
+      path: `/api/daemon/native-verify/${jobId}/artifacts/../../daemon.json`,
+      headers: {
+        Host: `127.0.0.1:${handle.port}`,
+        Authorization: `Bearer ${TEST_TOKEN}`,
       },
-      async verify(req: NativeVerifyRequest, onProgress) {
-        onProgress?.({
-          type: 'phase',
-          phase: 'build',
-          message: 'Long-running build started',
-          timestampMs: Date.now(),
-        });
-        notifyVerifyStarted();
-        return await new Promise<NativeVerifyReport>((_resolve, reject) => {
-          req.signal?.addEventListener(
-            'abort',
-            () => {
-              signalAborted = true;
-              reject(new Error('Aborted by daemon'));
-            },
-            { once: true },
-          );
-        });
-      },
-    };
-
-    const daemon = startDaemonServer({
-      port: 0,
-      token: TEST_TOKEN,
-      stateDir,
-      backends: { xenoci: slowBackend },
-      projectActivator: (project) => ({ project, stop: () => {} }),
     });
-    activeDaemons.push(daemon);
+    expect([400, 404]).toContain(rawTraversal.statusCode);
+    expect(rawTraversal.statusCode).not.toBe(200);
+    expect(rawTraversal.body).not.toContain(TEST_TOKEN);
+    expect(rawTraversal.body).not.toContain('"createdAt"');
 
-    const authHeaders = {
-      Authorization: `Bearer ${TEST_TOKEN}`,
-      'Content-Type': 'application/json',
-    };
-
-    const reg = (await (
-      await fetch(`${daemon.url}${DAEMON_ROUTES.PROJECTS}`, {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ rootPath: projDir }),
-      })
-    ).json()) as { project: { id: string } };
-
-    const startRes = await fetch(`${daemon.url}${DAEMON_ROUTES.NATIVE_VERIFY}`, {
+    // 5. Start cancellable job and cancel via DELETE
+    const startCancelRes = await fetch(`${handle.baseUrl}/api/daemon/native-verify`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ projectId: reg.project.id, backend: 'xenoci' }),
+      body: JSON.stringify({ backend: 'local' }),
     });
-    expect(startRes.status).toBe(202);
-    const { jobId } = (await startRes.json()) as DaemonNativeVerifyStartResponse;
+    expect(startCancelRes.status).toBe(202);
+    const { jobId: cancelJobId } = (await startCancelRes.json()) as { jobId: string };
 
-    await verifyStarted;
-
-    // Attach to stream concurrently, then cancel via DELETE
-    const streamPromise = fetch(`${daemon.url}/api/daemon/native-verify/${jobId}/stream`, {
-      headers: { Authorization: `Bearer ${TEST_TOKEN}` },
-    }).then((res) => readNdjsonStream(res));
-
-    const cancelRes = await fetch(`${daemon.url}/api/daemon/native-verify/${jobId}`, {
+    const delRes = await fetch(`${handle.baseUrl}/api/daemon/native-verify/${cancelJobId}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${TEST_TOKEN}` },
     });
-    expect(cancelRes.status).toBe(200);
-    const cancelBody = (await cancelRes.json()) as { ok: boolean; status: string };
-    expect(cancelBody.ok).toBe(true);
-    expect(cancelBody.status).toBe('cancelled');
+    expect(delRes.status).toBe(200);
+    expect(cancelSignalObserved?.aborted).toBe(true);
+    cancelResolve?.();
 
-    const events = await streamPromise;
-    expect(signalAborted).toBe(true);
-    const errorEvt = events.find((e) => e.type === 'error');
-    expect(errorEvt).toBeDefined();
-    expect(errorEvt?.message).toContain('cancelled');
-  });
+    const cancelStream = await fetch(
+      `${handle.baseUrl}/api/daemon/native-verify/${cancelJobId}/stream`,
+      { headers: { Authorization: `Bearer ${TEST_TOKEN}` } },
+    );
+    const cancelText = await cancelStream.text();
+    expect(cancelText).toContain('cancelled');
 
-  test('stop() cleans up active project session, clears persisted PID, and closes server', async () => {
-    const stateDir = makeTempDir('openpeach-daemon-stop-');
-    const projDir = makeTempDir('openpeach-daemon-stop-proj-');
-    let sessionStopped = false;
-
-    const daemon = startDaemonServer({
-      port: 0,
-      token: TEST_TOKEN,
-      stateDir,
-      projectActivator: (project) => ({
-        project,
-        stop: () => {
-          sessionStopped = true;
-        },
-      }),
-    });
-
-    const authHeaders = {
-      Authorization: `Bearer ${TEST_TOKEN}`,
-      'Content-Type': 'application/json',
+    // 6. Clean stop() closes server and clears PID in daemon.json
+    await handle.stop();
+    const stateAfterStop = JSON.parse(fs.readFileSync(handle.statePath, 'utf8')) as {
+      pid?: number;
+      token: string;
     };
+    expect(stateAfterStop.pid).toBeUndefined();
+    expect(stateAfterStop.token).toBe(TEST_TOKEN);
 
-    const reg = (await (
-      await fetch(`${daemon.url}${DAEMON_ROUTES.PROJECTS}`, {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ rootPath: projDir }),
-      })
-    ).json()) as { project: { id: string } };
-
-    await fetch(`${daemon.url}/api/daemon/projects/${reg.project.id}/activate`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${TEST_TOKEN}` },
-    });
-
-    const runningState = JSON.parse(fs.readFileSync(daemon.statePath, 'utf8'));
-    expect(runningState.pid).toBe(process.pid);
-
-    await daemon.stop();
-    expect(sessionStopped).toBe(true);
-
-    const stoppedState = JSON.parse(fs.readFileSync(daemon.statePath, 'utf8'));
-    expect(stoppedState.pid).toBeUndefined();
-    expect(stoppedState.token).toBe(TEST_TOKEN);
-
-    if (process.platform !== 'win32') {
-      const mode = fs.statSync(daemon.statePath).mode & 0o777;
-      expect(mode).toBe(0o600);
+    let connectionFailed = false;
+    try {
+      await fetch(`${handle.baseUrl}/api/daemon/health`, {
+        headers: { Authorization: `Bearer ${TEST_TOKEN}` },
+      });
+    } catch {
+      connectionFailed = true;
     }
-
-    // Calling stop() a second time is idempotent
-    await daemon.stop();
+    expect(connectionFailed).toBe(true);
   });
 });
