@@ -30,10 +30,25 @@ import {
   type DamageRect,
   type LayoutNode,
   type PresentationTransform,
+  type Rect,
   type SceneNodeInput,
   type TimingAnimationConfig,
   type TimingEasing,
 } from './scene.ts';
+import {
+  VIRTUAL_KEYBOARD_ROOT_TEST_ID,
+  buildVirtualKeyboardOverlay,
+  computeVirtualKeyboardFrame,
+  computeVirtualKeyboardHeight,
+  globalVirtualKeyboardController,
+  isVirtualKeyboardNodeTestId,
+  resolveVirtualKeyboardKeyTap,
+  type KeyboardControllerListener,
+  type KeyboardEventName,
+  type KeyboardEventPayload,
+  type VirtualKeyboardMode,
+  type VirtualKeyboardState,
+} from './virtual-keyboard.ts';
 import {
   stepScrollMomentum,
   type ScrollMomentumState,
@@ -246,6 +261,8 @@ export interface FrameLoopOptions {
   renderRoot: (environment: RenderEnvironment) => SceneNodeInput;
   profile?: string;
   deterministic?: boolean;
+  /** When true, automatically appends the hit-testable iOS virtual keyboard overlay when a TextInput is focused. */
+  virtualKeyboardOverlay?: boolean;
 }
 
 export interface FrameSnapshot {
@@ -467,6 +484,11 @@ export class FrameLoop {
   private _trackPrevIndex: Map<string, LayoutNode> | null = null;
   private _sceneHasher = new SceneHasher();
   private _lastLiveTickMs: number | null = null;
+  virtualKeyboardOverlay: boolean;
+  private _keyboardVisible = false;
+  private _keyboardShifted = false;
+  private _keyboardMode: VirtualKeyboardMode = 'letters';
+  private _keyboardListeners: Set<KeyboardControllerListener> = new Set();
 
   /** Active target refresh rate (Hz / fps) from the active device preset. */
   get targetFps(): number {
@@ -490,12 +512,92 @@ export class FrameLoop {
   set focusedTestId(value: string | null) {
     this.focusManager.focusedTestID = value;
     this.focusManager.focusedNodeKey = value ? `id:${value}` : null;
+    this._syncKeyboardState();
   }
 
-  constructor({ renderRoot, profile = 'iphone-17-pro', deterministic = true }: FrameLoopOptions) {
+  get keyboardVisible(): boolean {
+    return this._keyboardVisible;
+  }
+
+  get keyboardHeight(): number {
+    return this._keyboardVisible
+      ? computeVirtualKeyboardHeight(this.profile.width, this.profile.height)
+      : 0;
+  }
+
+  get keyboardFrame(): Rect {
+    return computeVirtualKeyboardFrame(
+      this.profile.width,
+      this.profile.height,
+      this._keyboardVisible
+    );
+  }
+
+  getKeyboardState(): VirtualKeyboardState {
+    return {
+      visible: this._keyboardVisible,
+      height: this.keyboardHeight,
+      frame: this.keyboardFrame,
+      shifted: this._keyboardShifted,
+      mode: this._keyboardMode,
+    };
+  }
+
+  subscribeKeyboard(listener: KeyboardControllerListener): () => void {
+    this._keyboardListeners.add(listener);
+    return () => {
+      this._keyboardListeners.delete(listener);
+    };
+  }
+
+  dismissKeyboard(): void {
+    const currentFocusedNode = this.scene
+      ? findNodeByFocusKey(this.scene, this.focusManager.focusedNodeKey)
+      : null;
+    this.focusManager.blur(currentFocusedNode);
+    this._syncKeyboardState();
+  }
+
+  private _emitKeyboardEvent(event: KeyboardEventName, payload: KeyboardEventPayload): void {
+    const state = this.getKeyboardState();
+    for (const listener of Array.from(this._keyboardListeners)) {
+      listener(event, payload, state);
+    }
+  }
+
+  private _syncKeyboardState(): void {
+    const shouldBeVisible = this.focusManager.focusedNodeKey !== null;
+    if (shouldBeVisible && !this._keyboardVisible) {
+      this._keyboardVisible = true;
+      const payload = globalVirtualKeyboardController.notifyShow(
+        this.profile.width,
+        this.profile.height,
+        () => this.dismissKeyboard()
+      );
+      this._emitKeyboardEvent('keyboardWillShow', payload);
+      this._emitKeyboardEvent('keyboardDidShow', payload);
+    } else if (!shouldBeVisible && this._keyboardVisible) {
+      this._keyboardVisible = false;
+      this._keyboardShifted = false;
+      const payload = globalVirtualKeyboardController.notifyHide(
+        this.profile.width,
+        this.profile.height
+      );
+      this._emitKeyboardEvent('keyboardWillHide', payload);
+      this._emitKeyboardEvent('keyboardDidHide', payload);
+    }
+  }
+
+  constructor({
+    renderRoot,
+    profile = 'iphone-17-pro',
+    deterministic = true,
+    virtualKeyboardOverlay = false,
+  }: FrameLoopOptions) {
     this.renderRoot = renderRoot;
     this.profile = DEVICE_PROFILES[profile] ?? DEVICE_PROFILES['iphone-17-pro']!;
     this.deterministic = deterministic;
+    this.virtualKeyboardOverlay = virtualKeyboardOverlay;
     this.gestureRecognizer = new GestureRecognizer({
       onTap: (e: TapGestureEvent) => this._handleRecognizedTap(e),
       onLongPress: (e: LongPressGestureEvent) => this._handleRecognizedLongPress(e),
@@ -607,6 +709,9 @@ export class FrameLoop {
     // 1a. Advance timer-based gesture recognizers (e.g. LongPress >= 500ms)
     this.gestureRecognizer.tick(this.displayTimestampMs);
 
+    // 1a-kbd. Synchronize virtual keyboard state with any focus/blur transitions
+    this._syncKeyboardState();
+
     // 1b. Step active inertial scroll momentum & rubber-band bounce-back
     const dtSec = safeDtMs / 1000;
     if (safeDtMs > 0 && this.scrollStates.size > 0) {
@@ -624,12 +729,38 @@ export class FrameLoop {
     if (this.scrollStates.size > 0) {
       this._applyActiveScrollOverrides(rawTree);
     }
-    const laidOut = computeLayout(rawTree, {
-      x: 0,
-      y: 0,
-      width: this.profile.width,
-      height: this.profile.height,
-    });
+    const activeKbFrame = this._keyboardVisible ? this.keyboardFrame : undefined;
+    if (this.virtualKeyboardOverlay && this._keyboardVisible) {
+      const existingChildren = rawTree.children ?? [];
+      const alreadyHasKeyboard = existingChildren.some(
+        (c) => c.testID === VIRTUAL_KEYBOARD_ROOT_TEST_ID
+      );
+      if (!alreadyHasKeyboard) {
+        rawTree.children = [
+          ...existingChildren,
+          buildVirtualKeyboardOverlay({
+            width: this.profile.width,
+            height: this.profile.height,
+            colorScheme: rawTree.theme?.colorScheme,
+            shifted: this._keyboardShifted,
+            mode: this._keyboardMode,
+          }),
+        ];
+      }
+    }
+    const laidOut = computeLayout(
+      rawTree,
+      {
+        x: 0,
+        y: 0,
+        width: this.profile.width,
+        height: this.profile.height,
+      },
+      {
+        keyboardFrame: activeKbFrame,
+        keyboardHeight: this.keyboardHeight,
+      }
+    );
 
     // 3. Step spring + timing animations on presentation layer (compositor-owned)
     this._stepPresentationAnimations(laidOut, prevScene, dtSec, safeDtMs);
@@ -665,6 +796,9 @@ export class FrameLoop {
     if (evt.type === 'tap' && evt.x != null && evt.y != null) {
       const target = hitTest(this.scene, evt.x, evt.y, true);
       const path = target ? this._findNodePath(this.scene, target) : [];
+      if (this._handleVirtualKeyboardTap(path, currentFocusedNode)) {
+        return;
+      }
       if (this._arrestCoastingScrollAncestors(path)) {
         // Real iOS UIScrollView behavior: tapping while coasting arrests deceleration
         // at the current offset and swallows row/control activation.
@@ -676,6 +810,7 @@ export class FrameLoop {
       } else {
         this.focusManager.blur(currentFocusedNode);
       }
+      this._syncKeyboardState();
       if (target && typeof target.onPress === 'function') {
         target.onPress({ x: evt.x, y: evt.y, frameNumber: this.frameNumber });
       }
@@ -879,6 +1014,53 @@ export class FrameLoop {
     return path; // deepest-first (target at index 0)
   }
 
+  private _handleVirtualKeyboardTap(
+    path: LayoutNode[],
+    currentFocusedNode: LayoutNode | null
+  ): boolean {
+    if (!path.some((n) => isVirtualKeyboardNodeTestId(n.testID))) {
+      return false;
+    }
+    for (const node of path) {
+      const action = resolveVirtualKeyboardKeyTap(node.testID, {
+        shifted: this._keyboardShifted,
+      });
+      if (!action) continue;
+      if (action.type === 'insertText') {
+        this.focusManager.handleKeyDown(
+          currentFocusedNode,
+          { key: action.text },
+          this.displayTimestampMs
+        );
+        if (this._keyboardShifted) {
+          this._keyboardShifted = false;
+        }
+      } else if (action.type === 'backspace') {
+        this.focusManager.handleKeyDown(
+          currentFocusedNode,
+          { key: 'Backspace' },
+          this.displayTimestampMs
+        );
+      } else if (action.type === 'return') {
+        this.focusManager.handleKeyDown(
+          currentFocusedNode,
+          { key: 'Enter' },
+          this.displayTimestampMs
+        );
+      } else if (action.type === 'dismiss') {
+        this.dismissKeyboard();
+      } else if (action.type === 'shift') {
+        this._keyboardShifted = !this._keyboardShifted;
+      } else if (action.type === 'toggleMode') {
+        this._keyboardMode = this._keyboardMode === 'letters' ? 'numbers' : 'letters';
+      }
+      this._syncKeyboardState();
+      return true;
+    }
+    // Tapped inside keyboard backdrop without hitting a specific key: keep focus intact.
+    return true;
+  }
+
   private _handleRecognizedTap(evt: TapGestureEvent): void {
     if (!this.scene || this._gestureArrestedScroll) return;
     const currentFocusedNode = findNodeByFocusKey(
@@ -886,12 +1068,21 @@ export class FrameLoop {
       this.focusManager.focusedNodeKey
     );
     const deepest = this.activeGesturePath[0] ?? hitTest(this.scene, evt.x, evt.y, true);
+    const path = this.activeGesturePath.length > 0
+      ? this.activeGesturePath
+      : deepest
+        ? this._findNodePath(this.scene, deepest)
+        : [];
+    if (this._handleVirtualKeyboardTap(path, currentFocusedNode)) {
+      return;
+    }
     if (deepest && isFocusableNode(deepest)) {
       const nodeKey = findNodeKeyInTree(this.scene, deepest) ?? undefined;
       this.focusManager.focus(deepest, nodeKey, this.displayTimestampMs, currentFocusedNode);
     } else {
       this.focusManager.blur(currentFocusedNode);
     }
+    this._syncKeyboardState();
     for (const node of this.activeGesturePath) {
       if (typeof node.onPress === 'function') {
         node.onPress({ x: evt.x, y: evt.y, frameNumber: this.frameNumber });

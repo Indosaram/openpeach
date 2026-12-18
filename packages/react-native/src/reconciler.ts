@@ -685,6 +685,12 @@ function applyPropsToSceneNode(
       flexDirection: 'column',
       ...resolvedStyle,
     };
+    if (props.keyboardAvoiding) {
+      node.props = {
+        ...(node.props ?? {}),
+        keyboardAvoiding: props.keyboardAvoiding,
+      };
+    }
   } else if (sceneType === 'Text') {
     // No default lineHeight: natural CoreText line metrics apply unless the style sets one,
     // in which case RN iOS lays each line out at exactly `lineHeight`.

@@ -1138,10 +1138,11 @@ public extension View {
         return self
     }
 
-    func ignoresSafeArea() -> Self { self }
-    func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> Self {
-        _ = (regions, edges)
-        return self
+    func ignoresSafeArea() -> _IgnoresSafeAreaView<Self> {
+        _IgnoresSafeAreaView(content: self, regions: .all, edges: .all)
+    }
+    func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> _IgnoresSafeAreaView<Self> {
+        _IgnoresSafeAreaView(content: self, regions: regions, edges: edges)
     }
     func aspectRatio(_ aspectRatio: CGFloat? = nil, contentMode: ContentMode) -> Self {
         _ = (aspectRatio, contentMode)

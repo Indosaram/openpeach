@@ -272,11 +272,18 @@ export interface VectorDrawList {
   ops: VectorDrawOp[];
 }
 
+export interface KeyboardAvoidingConfig {
+  behavior?: 'height' | 'position' | 'padding';
+  enabled?: boolean;
+  keyboardVerticalOffset?: number;
+}
+
 export interface SceneNodeProps {
   vectorDrawList?: VectorDrawList;
   svgPath?: string;
   sfSymbol?: string;
   systemImage?: string;
+  keyboardAvoiding?: KeyboardAvoidingConfig;
   [key: string]: unknown;
 }
 
@@ -506,6 +513,10 @@ export interface ComputeLayoutOptions {
    * does. Off for SwiftUI, whose strokes draw over the content without moving it.
    */
   borderBox?: boolean;
+  /** Active virtual keyboard frame in viewport coordinates, used by KeyboardAvoidingView nodes. */
+  keyboardFrame?: Rect;
+  /** Active virtual keyboard height in points (fallback if keyboardFrame is omitted). */
+  keyboardHeight?: number;
 }
 
 export interface LayoutNode extends SceneNodeFields {
@@ -1382,7 +1393,7 @@ function layoutNode(
   const style = applyThemeToStyle(node, node.style ?? {}, activeTheme);
   const border = options.borderBox ? style.borderWidth ?? 0 : 0;
   const padTop = (style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0) + border;
-  const padBottom = (style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0) + border;
+  let padBottom = (style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0) + border;
   const padLeft = (style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0) + border;
   const padRight = (style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0) + border;
 
@@ -1390,6 +1401,43 @@ function layoutNode(
   const resolvedH = resolveDimension(style.height, available.height);
   let width = resolvedW ?? available.width;
   let height: number | null = resolvedH ?? null;
+
+  // Automatic KeyboardAvoidingView layout avoidance (padding / height / position)
+  let keyboardPositionShiftY = 0;
+  const kbdCfg = node.props?.keyboardAvoiding;
+  if (kbdCfg && kbdCfg.enabled !== false) {
+    const kbFrame: Rect | null =
+      options.keyboardFrame && options.keyboardFrame.height > 0
+        ? options.keyboardFrame
+        : options.keyboardHeight && options.keyboardHeight > 0
+          ? {
+              x: 0,
+              y: Math.max(0, available.y + available.height - options.keyboardHeight),
+              width: available.width,
+              height: options.keyboardHeight,
+            }
+          : null;
+    if (kbFrame) {
+      const kbdOffset =
+        typeof kbdCfg.keyboardVerticalOffset === 'number' &&
+        Number.isFinite(kbdCfg.keyboardVerticalOffset)
+          ? kbdCfg.keyboardVerticalOffset
+          : 0;
+      const baseNodeH = resolvedH ?? available.height;
+      const nodeBottomY = available.y + baseNodeH;
+      const kbdAvoidance = Math.max(0, nodeBottomY - (kbFrame.y - kbdOffset));
+      if (kbdAvoidance > 0) {
+        const behavior = kbdCfg.behavior ?? 'padding';
+        if (behavior === 'padding') {
+          padBottom = Math.max(padBottom, kbdAvoidance + border);
+        } else if (behavior === 'height') {
+          height = Math.max(0, baseNodeH - kbdAvoidance);
+        } else if (behavior === 'position') {
+          keyboardPositionShiftY = -kbdAvoidance;
+        }
+      }
+    }
+  }
 
   if (node.type === 'Text' || node.type === 'TextInput') {
     const innerMax = Math.max(0, width - padLeft - padRight);
@@ -1520,7 +1568,7 @@ function layoutNode(
             cache,
             p.child,
             { x: 0, y: 0, width: innerWidth, height: innerHeight },
-            { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox }
+            { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
           );
           autoColMeasured[idx] = measured;
           autoColSizes[p.col] = Math.max(autoColSizes[p.col]!, finiteNonNeg(measured.modelRect.width));
@@ -1574,7 +1622,7 @@ function layoutNode(
               cache,
               p.child,
               { x: 0, y: 0, width: cellW, height: innerHeight },
-              { stretchCrossAxis: gridAlign === 'stretch', theme: activeTheme, borderBox: options.borderBox }
+              { stretchCrossAxis: gridAlign === 'stretch', theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
             );
       if (p.rowSpan === 1) {
         autoRowSizes[p.row] = Math.max(autoRowSizes[p.row]!, finiteNonNeg(measured.modelRect.height));
@@ -1644,7 +1692,7 @@ function layoutNode(
             width: cellW,
             height: cellH,
           },
-          { stretchCrossAxis: childAlign === 'stretch', theme: activeTheme, borderBox: options.borderBox }
+          { stretchCrossAxis: childAlign === 'stretch', theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
         );
       }
 
@@ -1692,7 +1740,7 @@ function layoutNode(
         const measured = layoutNode(
           { ...child, style: textStyle },
           { x: 0, y: 0, width: 1000, height: 1000 },
-          { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox },
+          { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight },
           cache
         );
         const exactW = measured.modelRect.width;
@@ -1712,7 +1760,7 @@ function layoutNode(
           width: innerWidth,
           height: innerHeight,
         },
-        { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox }
+        { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
       );
       fixedWidth += measured.modelRect.width;
       return measured;
@@ -1760,7 +1808,7 @@ function layoutNode(
             // A non-numeric height (e.g. '50%') is resolved by the child against this box.
             height: typeof child.style?.height === 'number' ? child.style.height : innerHeight,
           },
-          { stretchCrossAxis: (style.alignItems ?? 'stretch') === 'stretch', theme: activeTheme, borderBox: options.borderBox }
+          { stretchCrossAxis: (style.alignItems ?? 'stretch') === 'stretch', theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
         );
       } else if (isHugWidth && child.type === 'Text' && child.style?.width == null) {
         laid = preMeasured[idx]!;
@@ -1782,7 +1830,7 @@ function layoutNode(
               width: childW,
               height: innerHeight,
             },
-            { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox }
+            { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
           );
         }
       }
@@ -1847,7 +1895,7 @@ function layoutNode(
           width: innerWidth,
           height: innerHeight,
         },
-        { stretchCrossAxis: childStretch, theme: activeTheme, borderBox: options.borderBox }
+        { stretchCrossAxis: childStretch, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
       );
       fixedHeight += measured.modelRect.height;
       return measured;
@@ -1882,7 +1930,7 @@ function layoutNode(
             width: childW,
             height: childH,
           },
-          { stretchCrossAxis: childStretch, theme: activeTheme, borderBox: options.borderBox }
+          { stretchCrossAxis: childStretch, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
         );
         // Ensure proportional flex height is honored when child has no explicit height
         if (child.style?.height == null && Math.abs(laid.modelRect.height - childH) > 0.5) {
@@ -1994,7 +2042,7 @@ function layoutNode(
       cache,
       child,
       { x: absX, y: absY, width: availW, height: availH },
-      { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox }
+      { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
     );
     const shiftX = rightAnchoredHug
       ? available.x + width - laid.modelRect.width - cs.right! - laid.modelRect.x
@@ -2014,6 +2062,12 @@ function layoutNode(
   const laidOutChildren: LayoutNode[] = allChildren.map((c) =>
     c.style?.position === 'absolute' ? laidOutAbs[absIdx++]! : laidOutFlow[flowIdx++]!
   );
+
+  if (keyboardPositionShiftY !== 0) {
+    for (const child of laidOutChildren) {
+      shiftLayoutSubtree(child, 0, keyboardPositionShiftY);
+    }
+  }
 
   const modelRect: Rect = {
     x: Math.round(available.x * 100) / 100,
