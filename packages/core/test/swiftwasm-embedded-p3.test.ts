@@ -17,7 +17,11 @@ import {
   buildSplitSdkPack,
   measureSplitPackStartupSavings,
 } from '../src/split-sdk-pack.ts';
-import { buildSwiftWasmProject } from '../src/swiftwasm-builder.ts';
+import {
+  buildSwiftWasmProject,
+  buildSwiftWasmProjectAsync,
+  SwiftWasmBuildError,
+} from '../src/swiftwasm-builder.ts';
 import { instantiateSwiftWasmApp } from '../src/swiftwasm-runtime.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
@@ -360,5 +364,143 @@ describe('Priority 3 — Embedded Swift Eligibility, Expanded SDK Size Budget & 
     expect(bench.transferSummary.startupPlusFetchedBytes).toBeLessThan(
       pack.manifest.totalByteSize
     );
+  });
+
+  test(
+    '4. buildSwiftWasmProject(Async) with embeddedMode: auto selects Embedded Swift (<300 KB raw / <100 KB gzip) for eligible pure-SwiftUI app and falls back to Phase A for Mirror/SwiftData/UIKit',
+    async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-p4-embedded-auto-'));
+      const eligibleDir = path.join(tmpDir, 'EligibleAutoApp');
+      const ineligibleDir = path.join(tmpDir, 'IneligibleMirrorApp');
+      fs.mkdirSync(eligibleDir, { recursive: true });
+      fs.mkdirSync(ineligibleDir, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(eligibleDir, 'App.swift'),
+        EXPANDED_EMBEDDED_FORM_APP_SWIFT,
+        'utf8'
+      );
+
+      // Valid Phase A SwiftUI app that uses UIKit + Mirror (ineligible for Embedded Swift)
+      fs.writeFileSync(
+        path.join(ineligibleDir, 'App.swift'),
+        `import SwiftUI
+import UIKit
+
+struct MirrorDiagnosticView: View {
+    let label: String = "Phase A Fallback"
+    var body: some View {
+        let count = Mirror(reflecting: self).children.count
+        VStack {
+            Text("\\(label) (\\(count))")
+        }
+    }
+}
+
+@main
+struct IneligibleMirrorApp: App {
+    var body: some Scene {
+        WindowGroup {
+            MirrorDiagnosticView()
+        }
+    }
+}
+`,
+        'utf8'
+      );
+
+      try {
+        // 1. Eligible pure-SwiftUI app with embeddedMode: 'auto' -> resolves to Embedded Swift
+        const autoEligible = buildSwiftWasmProject(eligibleDir, {
+          embeddedMode: 'auto',
+          pipeline: 'framework',
+        });
+        expect(autoEligible.resolvedProfile).toBe('embedded');
+        expect(autoEligible.buildProfile).toBe('embedded');
+        expect(autoEligible.embeddedFallbackReason).toBeUndefined();
+        expect(autoEligible.embeddedFallbackDiagnostic).toBeUndefined();
+
+        const rawBytes = new Uint8Array(fs.readFileSync(autoEligible.wasmPath));
+        const gzipBytes = zlib.gzipSync(rawBytes, { level: 9 });
+        expect(rawBytes.byteLength).toBeGreaterThan(4 * 1024);
+        expect(rawBytes.byteLength).toBeLessThan(300 * 1024); // < 300 KB raw
+        expect(gzipBytes.byteLength).toBeLessThan(100 * 1024); // < 100 KB gzip
+
+        // Also verify env OPENPEACH_EMBEDDED_MODE=auto works via async builder
+        const autoEnvAsync = await buildSwiftWasmProjectAsync(eligibleDir, {
+          pipeline: 'framework',
+          env: { OPENPEACH_EMBEDDED_MODE: 'auto' },
+        });
+        expect(autoEnvAsync.resolvedProfile).toBe('embedded');
+        expect(autoEnvAsync.buildProfile).toBe('embedded');
+        expect(autoEnvAsync.embeddedFallbackReason).toBeUndefined();
+
+        // 2. Ineligible app (UIKit + Mirror) with embeddedMode: 'auto' -> falls back cleanly to Phase A
+        const autoFallback = await buildSwiftWasmProjectAsync(ineligibleDir, {
+          embeddedMode: 'auto',
+          pipeline: 'framework',
+        });
+        expect(autoFallback.resolvedProfile).toBe('standard');
+        expect(autoFallback.buildProfile).toBe('full');
+        expect(autoFallback.embeddedFallbackReason).toBeDefined();
+        expect(autoFallback.embeddedFallbackReason).toContain('falling back');
+        expect(autoFallback.embeddedFallbackDiagnostic).toBeDefined();
+        expect(fs.existsSync(autoFallback.wasmPath)).toBe(true);
+
+        console.log(
+          JSON.stringify(
+            {
+              metric: 'p4-embedded-auto-wiring',
+              eligibleResolvedProfile: autoEligible.resolvedProfile,
+              eligibleRawBytes: rawBytes.byteLength,
+              eligibleGzipBytes: gzipBytes.byteLength,
+              fallbackResolvedProfile: autoFallback.resolvedProfile,
+              fallbackRawBytes: autoFallback.wasmBytesSize,
+              fallbackReason: autoFallback.embeddedFallbackReason,
+            },
+            null,
+            2
+          )
+        );
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    180_000
+  );
+
+  test('5. buildSwiftWasmProject(Async) with embeddedMode: force fails loudly with clear diagnostic on ineligible app', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-p4-embedded-force-'));
+    const ineligibleDir = path.join(tmpDir, 'IneligibleSwiftDataApp');
+    fs.mkdirSync(ineligibleDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(ineligibleDir, 'App.swift'),
+      INELIGIBLE_SWIFTDATA_SWIFT,
+      'utf8'
+    );
+
+    try {
+      let syncErr: unknown;
+      try {
+        buildSwiftWasmProject(ineligibleDir, { embeddedMode: 'force' });
+      } catch (err) {
+        syncErr = err;
+      }
+      expect(syncErr).toBeInstanceOf(SwiftWasmBuildError);
+      expect((syncErr as SwiftWasmBuildError).message).toContain('Embedded Swift forced build failed');
+      expect((syncErr as SwiftWasmBuildError).message).toContain('SwiftData');
+
+      let asyncErr: unknown;
+      try {
+        await buildSwiftWasmProjectAsync(ineligibleDir, { embeddedMode: 'force' });
+      } catch (err) {
+        asyncErr = err;
+      }
+      expect(asyncErr).toBeInstanceOf(SwiftWasmBuildError);
+      expect((asyncErr as SwiftWasmBuildError).message).toContain('Embedded Swift forced build failed');
+      expect((asyncErr as SwiftWasmBuildError).message).toContain('SwiftData');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
