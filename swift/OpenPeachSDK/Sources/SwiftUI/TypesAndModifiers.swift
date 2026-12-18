@@ -389,7 +389,12 @@ public struct Alignment: Equatable, Hashable, Sendable {
     public static let bottomTrailing = Alignment(horizontal: .trailing, vertical: .bottom)
 }
 
-public struct Edge: Equatable, Hashable, Sendable {
+public enum Edge: Int8, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case top
+    case leading
+    case bottom
+    case trailing
+
     public struct Set: OptionSet, Equatable, Hashable, Sendable {
         public let rawValue: Int
         public init(rawValue: Int) { self.rawValue = rawValue }

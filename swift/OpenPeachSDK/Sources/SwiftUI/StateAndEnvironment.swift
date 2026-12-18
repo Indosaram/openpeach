@@ -1,5 +1,7 @@
 import Combine
+import CoreGraphics
 import Foundation
+import QuartzCore
 import UIKit
 
 // MARK: - ObservableObject & @Published (re-exported from Combine)
@@ -22,9 +24,69 @@ internal protocol _OpenPeachDynamicProperty {
 }
 
 @MainActor
+internal struct _LayerAnimSnapshot {
+    var opacity: Float
+    var transform: CATransform3D
+    var cornerRadius: CGFloat
+    var borderWidth: CGFloat
+    var zPosition: CGFloat
+    var position: CGPoint
+    var bounds: CGRect
+    weak var lastLayer: CALayer?
+    var activeKeys: Set<String> = []
+}
+
+@MainActor
+internal final class _MountedTransitionRecord {
+    let path: String
+    var transition: AnyTransition
+    var view: UIView
+    var size: CGSize
+    var containerSize: CGSize
+    var activeKeys: [String] = []
+
+    init(path: String, transition: AnyTransition, view: UIView, size: CGSize, containerSize: CGSize) {
+        self.path = path
+        self.transition = transition
+        self.view = view
+        self.size = size
+        self.containerSize = containerSize
+    }
+}
+
+@MainActor
+internal final class _ExitingTransitionRecord {
+    let path: String
+    let view: UIView
+    let endTime: CFTimeInterval
+    let activeKeys: [String]
+
+    init(path: String, view: UIView, endTime: CFTimeInterval, activeKeys: [String]) {
+        self.path = path
+        self.view = view
+        self.endTime = endTime
+        self.activeKeys = activeKeys
+    }
+}
+
+@MainActor
 internal final class _OpenPeachStateStore {
     private var boxes: [String: AnyObject] = [:]
     private var subscriptions: [String: AnyCancellable] = [:]
+    internal var layerSnapshots: [String: _LayerAnimSnapshot] = [:]
+    internal var animationValues: [String: Any] = [:]
+    internal var mountedTransitions: [String: _MountedTransitionRecord] = [:]
+    internal var exitingTransitions: [String: _ExitingTransitionRecord] = [:]
+    internal var timelineDrivers: [String: _TimelineViewDriver] = [:]
+
+    func timelineDriver(forKey key: String, initialDate: Date) -> _TimelineViewDriver {
+        if let existing = timelineDrivers[key] {
+            return existing
+        }
+        let created = _TimelineViewDriver(initialDate: initialDate)
+        timelineDrivers[key] = created
+        return created
+    }
 
     func stateBox<Value>(
         forKey key: String,
@@ -76,6 +138,18 @@ internal final class _OpenPeachStateStore {
         }
         subscriptions.removeAll()
         boxes.removeAll()
+        layerSnapshots.removeAll()
+        animationValues.removeAll()
+        mountedTransitions.removeAll()
+        for (_, exiting) in exitingTransitions {
+            exiting.view.layer.removeAllAnimations()
+            exiting.view.removeFromSuperview()
+        }
+        exitingTransitions.removeAll()
+        for (_, driver) in timelineDrivers {
+            driver.invalidate()
+        }
+        timelineDrivers.removeAll()
     }
 }
 

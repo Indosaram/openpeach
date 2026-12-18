@@ -721,6 +721,10 @@ double animActiveDuration(const LayerAnimation& a) {
 
 AnimEvalState evaluateAnimState(const LayerAnimation& a, double time) {
   AnimEvalState st;
+  if (!std::isfinite(time) || !std::isfinite(a.begin_time) || !std::isfinite(a.speed)) {
+    st.status = AnimEvalStatus::Inactive;
+    return st;
+  }
   const double local = (time - a.begin_time) * a.speed + a.time_offset;
   const double active = animActiveDuration(a);
   const bool fills_backwards =
@@ -734,7 +738,7 @@ AnimEvalState evaluateAnimState(const LayerAnimation& a, double time) {
       return st;
     }
     t = 0.0;
-  } else if (local >= active) {
+  } else if (std::isfinite(active) && local >= active) {
     if ((a.flags & OP_ANIM_FLAG_REMOVED_ON_COMPLETION) || !fills_forwards) {
       st.status = AnimEvalStatus::Finished;
       return st;
@@ -744,7 +748,7 @@ AnimEvalState evaluateAnimState(const LayerAnimation& a, double time) {
     t = local;
   }
   st.status = AnimEvalStatus::Active;
-  if (!(a.duration > 0.0)) {
+  if (!(a.duration > 0.0) || !std::isfinite(a.duration)) {
     st.fraction = 1.0;
     st.iteration_time = 0.0;
     st.iteration = 0;
@@ -753,7 +757,7 @@ AnimEvalState evaluateAnimState(const LayerAnimation& a, double time) {
   const double iter_dur = animIterationDuration(a);
   int64_t iter = static_cast<int64_t>(std::floor(t / iter_dur));
   double within = t - static_cast<double>(iter) * iter_dur;
-  if (t >= active && t > 0.0 && within == 0.0) {
+  if (std::isfinite(active) && t >= active && t > 0.0 && within == 0.0) {
     iter -= 1;
     within = iter_dur;
   }
@@ -761,8 +765,8 @@ AnimEvalState evaluateAnimState(const LayerAnimation& a, double time) {
     within = iter_dur - within;
   }
   st.fraction = std::clamp(within / a.duration, 0.0, 1.0);
-  st.iteration_time = within;
-  st.iteration = iter;
+  st.iteration_time = std::max(0.0, within);
+  st.iteration = std::max<int64_t>(0, iter);
   return st;
 }
 
@@ -802,18 +806,23 @@ double cubicBezierEase(double x, const std::array<double, 4>& q) {
 }
 
 double springProgress(double t, double mass, double stiffness, double damping, double initial_velocity) {
-  const double safe_mass = std::max(1e-4, mass);
-  const double safe_stiff = std::max(1e-3, stiffness);
-  const double safe_damp = std::max(1e-3, damping);
+  if (!std::isfinite(t) || t <= 0.0) return 0.0;
+  const double safe_mass = std::max(1e-4, std::isfinite(mass) ? mass : 1.0);
+  const double safe_stiff = std::max(1e-3, std::isfinite(stiffness) ? stiffness : 100.0);
+  const double safe_damp = std::max(1e-3, std::isfinite(damping) ? damping : 10.0);
+  const double safe_vel = std::isfinite(initial_velocity) ? initial_velocity : 0.0;
   const double w0 = std::sqrt(safe_stiff / safe_mass);
   const double zeta = safe_damp / (2.0 * std::sqrt(safe_stiff * safe_mass));
+  double res = 1.0;
   if (zeta < 1.0) {
     const double wd = w0 * std::sqrt(1.0 - zeta * zeta);
-    const double b = (zeta * w0 - initial_velocity) / wd;
-    return 1.0 - std::exp(-t * zeta * w0) * (std::cos(wd * t) + b * std::sin(wd * t));
+    const double b = (zeta * w0 - safe_vel) / wd;
+    res = 1.0 - std::exp(-t * zeta * w0) * (std::cos(wd * t) + b * std::sin(wd * t));
+  } else {
+    const double b = w0 - safe_vel;
+    res = 1.0 - (1.0 + b * t) * std::exp(-t * w0);
   }
-  const double b = w0 - initial_velocity;
-  return 1.0 - (1.0 + b * t) * std::exp(-t * w0);
+  return std::isfinite(res) ? res : 1.0;
 }
 
 std::array<double, 16> concat3D(const std::array<double, 16>& a, const std::array<double, 16>& b) {
@@ -965,6 +974,20 @@ void applyScalarField(LayerNode& node, uint32_t field_id, uint32_t component, do
   }
 }
 
+void hashAnimDouble(uint64_t& h, double v) {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  h ^= bits + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+}
+
+void mixAnimVisualVersion(LayerNode& node, uint32_t field_id, const std::vector<double>& vals) {
+  uint64_t h = node.visual_version ^ (static_cast<uint64_t>(field_id) * 0x517cc1b727220a95ULL);
+  for (double v : vals) hashAnimDouble(h, v);
+  if (h == node.visual_version) h += 1;
+  node.visual_version = h;
+  node.local_content_version = h;
+}
+
 std::vector<double> evaluateAnimVector(
     const LayerAnimation& a,
     const AnimEvalState& st,
@@ -972,38 +995,115 @@ std::vector<double> evaluateAnimVector(
   auto lerpVec = [](const std::vector<double>& u, const std::vector<double>& v, double p) {
     const size_t n = std::min(u.size(), v.size());
     std::vector<double> out(n, 0.0);
-    for (size_t i = 0; i < n; ++i) out[i] = u[i] + (v[i] - u[i]) * p;
+    const double safe_p = std::isfinite(p) ? p : 1.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double a_i = std::isfinite(u[i]) ? u[i] : 0.0;
+      const double b_i = std::isfinite(v[i]) ? v[i] : a_i;
+      const double val = a_i + (b_i - a_i) * safe_p;
+      out[i] = std::isfinite(val) ? val : b_i;
+    }
     return out;
+  };
+  auto applyCumulative = [&](std::vector<double>& out, const std::vector<double>& start_v, const std::vector<double>& end_v) {
+    if ((a.flags & OP_ANIM_FLAG_CUMULATIVE) && st.iteration > 0) {
+      const size_t n = std::min(out.size(), std::min(start_v.size(), end_v.size()));
+      for (size_t i = 0; i < n; ++i) {
+        const double delta = (end_v[i] - start_v[i]) * static_cast<double>(st.iteration);
+        if (std::isfinite(delta)) out[i] += delta;
+      }
+    }
   };
 
   if (a.kind == OP_ANIM_KEYFRAME && !a.kf_values.empty()) {
     const size_t count = a.kf_values.size();
     if (count == 1) return a.kf_values[0].comps;
-    std::vector<double> times(count, 0.0);
-    if (a.kf_times.size() == count) {
+    const double progress = cubicBezierEase(st.fraction, a.timing);
+    const bool discrete = (a.calculation_mode == OP_CALCULATION_DISCRETE);
+    std::vector<double> times;
+    if (a.calculation_mode == OP_CALCULATION_PACED || a.calculation_mode == OP_CALCULATION_CUBIC_PACED) {
+      std::vector<double> lengths(count, 0.0);
+      for (size_t i = 1; i < count; ++i) {
+        const auto& u = a.kf_values[i - 1].comps;
+        const auto& v = a.kf_values[i].comps;
+        const size_t d = std::min(u.size(), v.size());
+        double sq = 0.0;
+        for (size_t k = 0; k < d; ++k) {
+          const double diff = v[k] - u[k];
+          sq += diff * diff;
+        }
+        lengths[i] = lengths[i - 1] + std::sqrt(sq);
+      }
+      if (lengths.back() > 0.0) {
+        times.resize(count, 0.0);
+        for (size_t i = 0; i < count; ++i) times[i] = lengths[i] / lengths.back();
+      }
+    } else if (a.kf_times.size() == count) {
       times = a.kf_times;
-    } else {
+    }
+
+    if (discrete) {
+      if (times.size() != count) {
+        times.resize(count, 0.0);
+        for (size_t i = 0; i < count; ++i) {
+          times[i] = static_cast<double>(i) / static_cast<double>(count);
+        }
+      }
+      size_t index = 0;
+      for (size_t i = 0; i < count; ++i) {
+        if (progress >= times[i]) index = i;
+      }
+      std::vector<double> out = a.kf_values[index].comps;
+      applyCumulative(out, a.kf_values.front().comps, a.kf_values.back().comps);
+      return out;
+    }
+
+    if (times.size() != count) {
+      times.resize(count, 0.0);
       for (size_t i = 0; i < count; ++i) {
         times[i] = static_cast<double>(i) / static_cast<double>(count - 1);
       }
     }
-    const double f = st.fraction;
-    if (f <= times.front()) return a.kf_values.front().comps;
-    if (f >= times.back()) return a.kf_values.back().comps;
-    for (size_t i = 0; i + 1 < count; ++i) {
-      if (f >= times[i] && f <= times[i + 1]) {
-        const double span = times[i + 1] - times[i];
-        double local_p = (span > 0.0) ? ((f - times[i]) / span) : 1.0;
-        if (a.calculation_mode == OP_CALCULATION_DISCRETE) {
-          return a.kf_values[i].comps;
-        }
-        if (i < a.kf_timings.size()) {
-          local_p = cubicBezierEase(local_p, a.kf_timings[i]);
-        }
-        return lerpVec(a.kf_values[i].comps, a.kf_values[i + 1].comps, local_p);
-      }
+
+    size_t segment = 0;
+    while (segment + 2 < count && progress > times[segment + 1]) {
+      segment += 1;
     }
-    return a.kf_values.back().comps;
+    const double t0 = times[segment];
+    const double t1 = times[segment + 1];
+    double local_p = (t1 > t0) ? ((progress - t0) / (t1 - t0)) : 1.0;
+    local_p = std::clamp(local_p, 0.0, 1.0);
+    if (segment < a.kf_timings.size()) {
+      local_p = cubicBezierEase(local_p, a.kf_timings[segment]);
+    }
+
+    std::vector<double> out;
+    if (a.calculation_mode == OP_CALCULATION_CUBIC || a.calculation_mode == OP_CALCULATION_CUBIC_PACED) {
+      const auto& p0 = a.kf_values[segment > 0 ? segment - 1 : 0].comps;
+      const auto& p1 = a.kf_values[segment].comps;
+      const auto& p2 = a.kf_values[segment + 1].comps;
+      const auto& p3 = a.kf_values[std::min(count - 1, segment + 2)].comps;
+      const size_t n = std::min(p1.size(), p2.size());
+      out.resize(n, 0.0);
+      const double t = local_p;
+      const double t2 = t * t;
+      const double t3 = t2 * t;
+      const double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+      const double h10 = t3 - 2.0 * t2 + t;
+      const double h01 = -2.0 * t3 + 3.0 * t2;
+      const double h11 = t3 - t2;
+      for (size_t i = 0; i < n; ++i) {
+        const double v0 = i < p0.size() ? p0[i] : p1[i];
+        const double v3 = i < p3.size() ? p3[i] : p2[i];
+        const double m1 = 0.5 * (p2[i] - v0);
+        const double m2 = 0.5 * (v3 - p1[i]);
+        const double val = h00 * p1[i] + h10 * m1 + h01 * p2[i] + h11 * m2;
+        out[i] = std::isfinite(val) ? val : p2[i];
+      }
+    } else {
+      out = lerpVec(a.kf_values[segment].comps, a.kf_values[segment + 1].comps, local_p);
+    }
+    applyCumulative(out, a.kf_values.front().comps, a.kf_values.back().comps);
+    return out;
   }
 
   std::vector<double> from = model_val;
@@ -1034,7 +1134,9 @@ std::vector<double> evaluateAnimVector(
   } else {
     p = cubicBezierEase(st.fraction, a.timing);
   }
-  return lerpVec(from, to, p);
+  auto out = lerpVec(from, to, p);
+  applyCumulative(out, from, to);
+  return out;
 }
 
 void applyAnimationToLayer(LayerNode& node, const LayerNode& model, const LayerAnimation& a, const AnimEvalState& st) {
@@ -1042,38 +1144,72 @@ void applyAnimationToLayer(LayerNode& node, const LayerNode& model, const LayerA
   if (a.component != OP_COMPONENT_ALL) {
     const double base_val = extractScalarField(model, a.field, a.component);
     const auto evaluated = evaluateAnimVector(a, st, {base_val});
-    if (!evaluated.empty()) {
+    if (!evaluated.empty() && std::isfinite(evaluated[0])) {
       applyScalarField(node, a.field, a.component, evaluated[0], additive);
+      if (a.field == OP_FIELD_BOUNDS || a.field == OP_FIELD_CORNER_RADIUS ||
+          a.field == OP_FIELD_BORDER_WIDTH || a.field == OP_FIELD_SHADOW_OPACITY ||
+          a.field == OP_FIELD_SHADOW_RADIUS) {
+        mixAnimVisualVersion(node, a.field, evaluated);
+      }
     }
     return;
   }
   switch (a.field) {
     case OP_FIELD_OPACITY:
+    case OP_FIELD_Z_POSITION: {
+      const double base_val = extractScalarField(model, a.field, OP_COMPONENT_ALL);
+      const auto ev = evaluateAnimVector(a, st, {base_val});
+      if (!ev.empty() && std::isfinite(ev[0])) {
+        applyScalarField(node, a.field, OP_COMPONENT_ALL, ev[0], additive);
+      }
+      break;
+    }
     case OP_FIELD_CORNER_RADIUS:
     case OP_FIELD_BORDER_WIDTH:
-    case OP_FIELD_Z_POSITION:
     case OP_FIELD_SHADOW_OPACITY:
     case OP_FIELD_SHADOW_RADIUS: {
       const double base_val = extractScalarField(model, a.field, OP_COMPONENT_ALL);
       const auto ev = evaluateAnimVector(a, st, {base_val});
-      if (!ev.empty()) applyScalarField(node, a.field, OP_COMPONENT_ALL, ev[0], additive);
+      if (!ev.empty() && std::isfinite(ev[0])) {
+        applyScalarField(node, a.field, OP_COMPONENT_ALL, ev[0], additive);
+        mixAnimVisualVersion(node, a.field, ev);
+      }
       break;
     }
     case OP_FIELD_POSITION: {
       const auto ev = evaluateAnimVector(a, st, {model.pos_x, model.pos_y});
-      if (ev.size() >= 2) {
+      if (ev.size() >= 2 && std::isfinite(ev[0]) && std::isfinite(ev[1])) {
         node.pos_x = additive ? (node.pos_x + ev[0]) : ev[0];
         node.pos_y = additive ? (node.pos_y + ev[1]) : ev[1];
       }
       break;
     }
+    case OP_FIELD_ANCHOR_POINT: {
+      const auto ev = evaluateAnimVector(a, st, {model.anchor_x, model.anchor_y});
+      if (ev.size() >= 2 && std::isfinite(ev[0]) && std::isfinite(ev[1])) {
+        node.anchor_x = additive ? (node.anchor_x + ev[0]) : ev[0];
+        node.anchor_y = additive ? (node.anchor_y + ev[1]) : ev[1];
+      }
+      break;
+    }
+    case OP_FIELD_SHADOW_OFFSET: {
+      const auto ev = evaluateAnimVector(a, st, {model.shadow_offset_x, model.shadow_offset_y});
+      if (ev.size() >= 2 && std::isfinite(ev[0]) && std::isfinite(ev[1])) {
+        node.shadow_offset_x = additive ? (node.shadow_offset_x + ev[0]) : ev[0];
+        node.shadow_offset_y = additive ? (node.shadow_offset_y + ev[1]) : ev[1];
+        mixAnimVisualVersion(node, a.field, ev);
+      }
+      break;
+    }
     case OP_FIELD_BOUNDS: {
       const auto ev = evaluateAnimVector(a, st, {model.bounds_x, model.bounds_y, model.bounds_w, model.bounds_h});
-      if (ev.size() >= 4) {
+      if (ev.size() >= 4 && std::isfinite(ev[0]) && std::isfinite(ev[1]) &&
+          std::isfinite(ev[2]) && std::isfinite(ev[3])) {
         node.bounds_x = additive ? (node.bounds_x + ev[0]) : ev[0];
         node.bounds_y = additive ? (node.bounds_y + ev[1]) : ev[1];
         node.bounds_w = std::max(0.0, additive ? (node.bounds_w + ev[2]) : ev[2]);
         node.bounds_h = std::max(0.0, additive ? (node.bounds_h + ev[3]) : ev[3]);
+        mixAnimVisualVersion(node, a.field, ev);
       }
       break;
     }
@@ -1084,6 +1220,29 @@ void applyAnimationToLayer(LayerNode& node, const LayerNode& model, const LayerA
         node.background_color.g = std::clamp(additive ? (node.background_color.g + ev[1]) : ev[1], 0.0, 1.0);
         node.background_color.b = std::clamp(additive ? (node.background_color.b + ev[2]) : ev[2], 0.0, 1.0);
         node.background_color.a = std::clamp(additive ? (node.background_color.a + ev[3]) : ev[3], 0.0, 1.0);
+        mixAnimVisualVersion(node, a.field, ev);
+      }
+      break;
+    }
+    case OP_FIELD_BORDER_COLOR: {
+      const auto ev = evaluateAnimVector(a, st, {model.border_color.r, model.border_color.g, model.border_color.b, model.border_color.a});
+      if (ev.size() >= 4) {
+        node.border_color.r = std::clamp(additive ? (node.border_color.r + ev[0]) : ev[0], 0.0, 1.0);
+        node.border_color.g = std::clamp(additive ? (node.border_color.g + ev[1]) : ev[1], 0.0, 1.0);
+        node.border_color.b = std::clamp(additive ? (node.border_color.b + ev[2]) : ev[2], 0.0, 1.0);
+        node.border_color.a = std::clamp(additive ? (node.border_color.a + ev[3]) : ev[3], 0.0, 1.0);
+        mixAnimVisualVersion(node, a.field, ev);
+      }
+      break;
+    }
+    case OP_FIELD_SHADOW_COLOR: {
+      const auto ev = evaluateAnimVector(a, st, {model.shadow_color.r, model.shadow_color.g, model.shadow_color.b, model.shadow_color.a});
+      if (ev.size() >= 4) {
+        node.shadow_color.r = std::clamp(additive ? (node.shadow_color.r + ev[0]) : ev[0], 0.0, 1.0);
+        node.shadow_color.g = std::clamp(additive ? (node.shadow_color.g + ev[1]) : ev[1], 0.0, 1.0);
+        node.shadow_color.b = std::clamp(additive ? (node.shadow_color.b + ev[2]) : ev[2], 0.0, 1.0);
+        node.shadow_color.a = std::clamp(additive ? (node.shadow_color.a + ev[3]) : ev[3], 0.0, 1.0);
+        mixAnimVisualVersion(node, a.field, ev);
       }
       break;
     }
@@ -1092,8 +1251,36 @@ void applyAnimationToLayer(LayerNode& node, const LayerNode& model, const LayerA
       const auto ev = evaluateAnimVector(a, st, mvec);
       if (ev.size() >= 16) {
         std::array<double, 16> mat{};
-        for (size_t i = 0; i < 16; ++i) mat[i] = ev[i];
-        node.transform = additive ? concat3D(mat, node.transform) : mat;
+        bool all_finite = true;
+        for (size_t i = 0; i < 16; ++i) {
+          if (!std::isfinite(ev[i])) {
+            all_finite = false;
+            break;
+          }
+          mat[i] = ev[i];
+        }
+        if (all_finite) {
+          node.transform = additive ? concat3D(mat, node.transform) : mat;
+        }
+      }
+      break;
+    }
+    case OP_FIELD_SUBLAYER_TRANSFORM: {
+      std::vector<double> mvec(model.sublayer_transform.begin(), model.sublayer_transform.end());
+      const auto ev = evaluateAnimVector(a, st, mvec);
+      if (ev.size() >= 16) {
+        std::array<double, 16> mat{};
+        bool all_finite = true;
+        for (size_t i = 0; i < 16; ++i) {
+          if (!std::isfinite(ev[i])) {
+            all_finite = false;
+            break;
+          }
+          mat[i] = ev[i];
+        }
+        if (all_finite) {
+          node.sublayer_transform = additive ? concat3D(mat, node.sublayer_transform) : mat;
+        }
       }
       break;
     }
