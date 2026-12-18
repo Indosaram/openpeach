@@ -133,6 +133,7 @@ public struct _ReconciliationMetrics: Equatable, Sendable {
     public var evictedNodeCount: Int = 0
     public var evictedStateBoxCount: Int = 0
     public var cancelledSubscriptionCount: Int = 0
+    public var cancelledObservationCount: Int = 0
 
     public var layerReuseRatio: Double {
         let total = reusedLayerCount + recreatedLayerCount
@@ -254,6 +255,19 @@ internal final class _ViewReconciler {
         return (view, coordinator, false)
     }
 
+    func markSubtreeActive(under rootID: StructuralID) {
+        for id in mountedNodes.keys where rootID.isPrefix(of: id) {
+            if visitedIDs.insert(id).inserted {
+                currentMetrics.totalNodeCount += 1
+                currentMetrics.reusedViewCount += 1
+                currentMetrics.reusedLayerCount += 1
+            }
+        }
+        for id in mountedRepresentables.keys where rootID.isPrefix(of: id) {
+            visitedIDs.insert(id)
+        }
+    }
+
     @discardableResult
     func endPass(preservingViews: Set<ObjectIdentifier> = []) -> _ReconciliationMetrics {
         let staleNodeIDs = mountedNodes.keys.filter { !visitedIDs.contains($0) }
@@ -365,6 +379,9 @@ internal struct _OpenPeachRenderContext {
     var multilineTextAlignment: NSTextAlignment
     var lineLimit: Int?
     let onInvalidate: @MainActor () -> Void
+    var onSubtreeInvalidate: (@MainActor (StructuralID) -> Void)? = nil
+    var isFullRender: Bool = true
+    var dirtyObservationIDs: Set<StructuralID> = []
     weak var navigationController: UINavigationController?
     weak var navigationSink: _NavigationMetadataSink?
     var activeAnimation: Animation? = nil
@@ -488,9 +505,62 @@ internal func _renderAnyView<V: View>(_ view: V, context: _OpenPeachRenderContex
         let (empty, _) = context.reuseOrCreateView(as: UIView.self) { UIView(frame: .zero) }
         return _RenderedNode(view: empty, size: .zero)
     }
+
+    let nodeID = context.structuralID
+    let canTrackSubtree = (context.reconciler != nil)
+    if canTrackSubtree,
+       !context.isFullRender,
+       !context.dirtyObservationIDs.contains(where: { dirtyID in
+           nodeID.isPrefix(of: dirtyID) || dirtyID.isPrefix(of: nodeID)
+       }),
+       let cached = context.stateStore.cachedSubtree(for: nodeID),
+       cached.viewType == ObjectIdentifier(V.self),
+       abs(cached.proposedSize.width - context.proposedSize.width) < 1e-4,
+       abs(cached.proposedSize.height - context.proposedSize.height) < 1e-4
+    {
+        context.reconciler?.markSubtreeActive(under: nodeID)
+        context.stateStore.markSubtreeActive(footprint: cached.footprint, rootID: nodeID)
+        return cached.node
+    }
+
+    if canTrackSubtree {
+        context.stateStore.beginSubtreeScope()
+    }
     _bindDynamicProperties(of: view, context: context)
     let typeName = String(describing: V.self)
-    return _renderAnyView(view.body, context: context.child(.type(typeName)))
+    let bodyValue: V.Body
+    if canTrackSubtree {
+        let onSubtreeInvalidate = context.onSubtreeInvalidate
+        let onInvalidate = context.onInvalidate
+        let token = context.stateStore.replaceObservationToken(for: nodeID) {
+            MainActor.assumeIsolated {
+                if let onSubtreeInvalidate {
+                    onSubtreeInvalidate(nodeID)
+                } else {
+                    onInvalidate()
+                }
+            }
+        }
+        bodyValue = withCancellableObservationTracking(token: token) {
+            view.body
+        }
+    } else {
+        bodyValue = view.body
+    }
+    let rendered = _renderAnyView(bodyValue, context: context.child(.type(typeName)))
+    if canTrackSubtree {
+        let footprint = context.stateStore.endSubtreeScope()
+        context.stateStore.cacheSubtree(
+            _CachedSubtreeEntry(
+                viewType: ObjectIdentifier(V.self),
+                proposedSize: context.proposedSize,
+                node: rendered,
+                footprint: footprint
+            ),
+            for: nodeID
+        )
+    }
+    return rendered
 }
 
 @MainActor
@@ -1308,10 +1378,12 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
 
         let nav = context.navigationController
         let destBuilder = destination
+        let capturedEnvironment = context.environment
         interactive.onTapAction = {
             MainActor.assumeIsolated {
                 guard let nav else { return }
                 let hostVC = UIHostingController(rootView: destBuilder())
+                hostVC.hostingView._inheritedEnvironment = capturedEnvironment
                 nav.pushViewController(hostVC, animated: true)
             }
         }
@@ -2194,7 +2266,10 @@ open class _UIHostingView<Content: View>: UIView {
     internal let _stateStore = _OpenPeachStateStore()
     internal let _reconciler = _ViewReconciler()
     internal weak var _hostingController: UIViewController?
+    internal var _inheritedEnvironment: EnvironmentValues? = nil
     private var _needsRender: Bool = true
+    private var _needsFullRender: Bool = true
+    private var _dirtyObservationIDs: Set<StructuralID> = []
     private var _renderedRootView: UIView?
     private var _pendingAnimation: Animation?
     private var _hasPendingAnimation: Bool = false
@@ -2213,6 +2288,17 @@ open class _UIHostingView<Content: View>: UIView {
             _pendingAnimation = _OpenPeachAnimationTransactionStack.shared.currentAnimation
             _hasPendingAnimation = true
         }
+        _needsFullRender = true
+        _needsRender = true
+        setNeedsLayout()
+    }
+
+    internal func _invalidateSubtree(_ id: StructuralID) {
+        if _OpenPeachAnimationTransactionStack.shared.isActive {
+            _pendingAnimation = _OpenPeachAnimationTransactionStack.shared.currentAnimation
+            _hasPendingAnimation = true
+        }
+        _dirtyObservationIDs.insert(id)
         _needsRender = true
         setNeedsLayout()
     }
@@ -2235,7 +2321,9 @@ open class _UIHostingView<Content: View>: UIView {
             activeAnimation: nil,
             isInitialRender: renderCount == 0,
             transitionSink: nil,
-            reconciler: nil
+            reconciler: nil,
+            isFullRender: true,
+            dirtyObservationIDs: []
         )
         let node = _renderAnyView(rootView, context: context)
         return node.size
@@ -2255,10 +2343,14 @@ open class _UIHostingView<Content: View>: UIView {
         activeAnimation: Animation?,
         isInitialRender: Bool,
         transitionSink: _TransitionRenderSink?,
-        reconciler: _ViewReconciler?
+        reconciler: _ViewReconciler?,
+        isFullRender: Bool,
+        dirtyObservationIDs: Set<StructuralID>
     ) -> _OpenPeachRenderContext {
-        var env = EnvironmentValues()
-        env.colorScheme = traitCollection.userInterfaceStyle == .dark ? .dark : .light
+        var env = _inheritedEnvironment ?? EnvironmentValues()
+        if _inheritedEnvironment == nil {
+            env.colorScheme = traitCollection.userInterfaceStyle == .dark ? .dark : .light
+        }
         return _OpenPeachRenderContext(
             stateStore: _stateStore,
             environment: env,
@@ -2272,6 +2364,11 @@ open class _UIHostingView<Content: View>: UIView {
             onInvalidate: { [weak self] in
                 self?._invalidateTree()
             },
+            onSubtreeInvalidate: { [weak self] id in
+                self?._invalidateSubtree(id)
+            },
+            isFullRender: isFullRender,
+            dirtyObservationIDs: dirtyObservationIDs,
             navigationController: _hostingController?.navigationController,
             navigationSink: sink,
             activeAnimation: activeAnimation,
@@ -2283,6 +2380,11 @@ open class _UIHostingView<Content: View>: UIView {
 
     private func _renderTree() {
         _needsRender = false
+        let pendingDirtyIDs = _dirtyObservationIDs
+        let isFull = _needsFullRender || pendingDirtyIDs.isEmpty || renderCount == 0
+        _needsFullRender = false
+        _dirtyObservationIDs.removeAll(keepingCapacity: true)
+
         let renderAnim: Animation?
         if _hasPendingAnimation {
             renderAnim = _pendingAnimation
@@ -2326,7 +2428,9 @@ open class _UIHostingView<Content: View>: UIView {
             activeAnimation: renderAnim,
             isInitialRender: renderCount == 0,
             transitionSink: transitionSink,
-            reconciler: _reconciler
+            reconciler: _reconciler,
+            isFullRender: isFull,
+            dirtyObservationIDs: isFull ? [] : pendingDirtyIDs
         )
 
         _reconciler.beginPass()
@@ -2390,6 +2494,7 @@ open class _UIHostingView<Content: View>: UIView {
         var metrics = _reconciler.endPass(preservingViews: exitingViewIDs)
         metrics.evictedStateBoxCount = stateEviction.evictedBoxes
         metrics.cancelledSubscriptionCount = stateEviction.cancelledSubscriptions
+        metrics.cancelledObservationCount = stateEviction.cancelledObservations
         lastReconciliationMetrics = metrics
 
         renderCount += 1
