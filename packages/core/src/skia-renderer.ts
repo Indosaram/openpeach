@@ -1849,6 +1849,30 @@ function drawVectorOp(
     return;
   }
 
+  if (op.type === 'image') {
+    if (op.width <= 0 || op.height <= 0 || opOpacity <= 0.001) return;
+    const tint = op.tint ?? (op.renderingMode === 1 ? '#1C1C1E' : undefined);
+    if (tint) {
+      const [r, g, b, a] = parseColorRGBA(tint, [0.11, 0.11, 0.118, 1]);
+      const finalA = a * opOpacity;
+      if (finalA > 0.001) {
+        const paint = new ck.Paint();
+        try {
+          paint.setStyle(ck.PaintStyle.Fill);
+          paint.setAntiAlias(true);
+          paint.setColor(ck.Color4f(r, g, b, finalA));
+          canvas.save();
+          applyVectorTransformToCanvas(canvas, op.transform, coordBounds);
+          canvas.drawRect(ck.XYWHRect(op.x, op.y, op.width, op.height), paint);
+          canvas.restore();
+        } finally {
+          paint.delete();
+        }
+      }
+    }
+    return;
+  }
+
   const skPath = buildSkPathForVectorOp(ck, op);
   if (!skPath) return;
 

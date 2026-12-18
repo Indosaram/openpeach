@@ -25,6 +25,24 @@ let webgpuAvailable = false;
 let assetBaseUrl = null;
 let assetOverrides = null;
 
+// OPCM wire-format version lockstep (mirrors op_commit.h / scene-commit-format.ts / native/compositor)
+const OP_COMMIT_VERSION_MAJOR = 1;
+const OP_COMMIT_VERSION_MINOR = 1;
+const OP_CONTENT_CANVAS = 5;
+const OP_VCMD = {
+  SAVE: 1,
+  RESTORE: 2,
+  TRANSFORM: 3,
+  CLIP_PATH: 4,
+  SET_OPACITY: 5,
+  SET_BLEND_MODE: 6,
+  FILL_PATH: 7,
+  STROKE_PATH: 8,
+  DRAW_TEXT: 9,
+  DRAW_IMAGE: 10,
+  SAVE_LAYER: 11,
+};
+
 function normalizeBaseUrl(rawBaseUrl) {
   if (typeof rawBaseUrl === 'string' && rawBaseUrl.trim().length > 0) {
     const trimmed = rawBaseUrl.trim();
@@ -1784,6 +1802,41 @@ function buildWorkerSkPathForOp(ck, op) {
   }
 }
 
+function resolveWorkerBlendMode(ck, mode) {
+  if (!ck || !ck.BlendMode || mode == null || mode === 0) return null;
+  const bm = ck.BlendMode;
+  switch (mode) {
+    case 1: return bm.Multiply;
+    case 2: return bm.Screen;
+    case 3: return bm.Overlay;
+    case 4: return bm.Darken;
+    case 5: return bm.Lighten;
+    case 6: return bm.ColorDodge;
+    case 7: return bm.ColorBurn;
+    case 8: return bm.SoftLight;
+    case 9: return bm.HardLight;
+    case 10: return bm.Difference;
+    case 11: return bm.Exclusion;
+    case 12: return bm.Hue;
+    case 13: return bm.Saturation;
+    case 14: return bm.Color;
+    case 15: return bm.Luminosity;
+    case 16: return bm.Clear;
+    case 17: return bm.Src;
+    case 18: return bm.SrcIn;
+    case 19: return bm.SrcOut;
+    case 20: return bm.SrcATop;
+    case 21: return bm.DstOver;
+    case 22: return bm.DstIn;
+    case 23: return bm.DstOut;
+    case 24: return bm.DstATop;
+    case 25: return bm.Xor;
+    case 26: return bm.Darken;
+    case 27: return bm.Plus;
+    default: return bm.SrcOver;
+  }
+}
+
 function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPaint) {
   if (!op || typeof op !== 'object') return;
   const opOpacity = op.opacity != null ? clampUnit(op.opacity, 1) : 1;
@@ -1793,11 +1846,13 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
     const mergedPaint =
       inheritedPaint || op.paint ? { ...(inheritedPaint || {}), ...(op.paint || {}) } : undefined;
     let layerPaint = null;
-    const useLayer = opOpacity < 0.999;
+    const skBlend = resolveWorkerBlendMode(ck, op.blendMode);
+    const useLayer = opOpacity < 0.999 || skBlend != null;
     try {
       if (useLayer) {
         layerPaint = new ck.Paint();
         layerPaint.setAlphaf(opOpacity);
+        if (skBlend != null) layerPaint.setBlendMode(skBlend);
         skCanvas.saveLayer(layerPaint);
       }
       skCanvas.save();
@@ -1819,7 +1874,8 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
   if (op.type === 'clipPath') {
     let combinedClip = null;
     let layerPaint = null;
-    const useLayer = opOpacity < 0.999;
+    const skBlend = resolveWorkerBlendMode(ck, op.blendMode);
+    const useLayer = opOpacity < 0.999 || skBlend != null;
     try {
       const pb = new ck.PathBuilder();
       let hasAnyClip = false;
@@ -1850,11 +1906,13 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
       if (useLayer) {
         layerPaint = new ck.Paint();
         layerPaint.setAlphaf(opOpacity);
+        if (skBlend != null) layerPaint.setBlendMode(skBlend);
         skCanvas.saveLayer(layerPaint);
       }
       skCanvas.save();
       applyVectorTransformToCanvas(skCanvas, op.transform, coordBounds);
-      skCanvas.clipPath(combinedClip, ck.ClipOp.Intersect, true);
+      const clipOp = op.inverse && ck.ClipOp.Difference ? ck.ClipOp.Difference : ck.ClipOp.Intersect;
+      skCanvas.clipPath(combinedClip, clipOp, true);
       const children = Array.isArray(op.children) ? op.children : [];
       for (const child of children) {
         drawWorkerVectorOp(skCanvas, ck, child, coordBounds, provider, inheritedPaint);
@@ -1866,6 +1924,37 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
     } finally {
       if (layerPaint) layerPaint.delete();
       if (combinedClip) combinedClip.delete();
+    }
+    return;
+  }
+
+  if (op.type === 'image') {
+    const w = finiteNumber(op.width, 0);
+    const h = finiteNumber(op.height, 0);
+    if (w <= 0 || h <= 0) return;
+    const x = finiteNumber(op.x, 0);
+    const y = finiteNumber(op.y, 0);
+    let paint = null;
+    try {
+      paint = new ck.Paint();
+      paint.setAntiAlias(true);
+      paint.setAlphaf(opOpacity);
+      const skBlend = resolveWorkerBlendMode(ck, op.blendMode);
+      if (skBlend != null) paint.setBlendMode(skBlend);
+      const imgEntry =
+        typeof imageCache !== 'undefined' && imageCache && op.imageId != null
+          ? imageCache.get(String(op.imageId))
+          : null;
+      skCanvas.save();
+      applyVectorTransformToCanvas(skCanvas, op.transform, { x, y, width: w, height: h });
+      if (imgEntry && imgEntry.skImage) {
+        const srcRect = ck.XYWHRect(0, 0, imgEntry.skImage.width(), imgEntry.skImage.height());
+        const dstRect = ck.XYWHRect(x, y, w, h);
+        skCanvas.drawImageRect(imgEntry.skImage, srcRect, dstRect, paint, false);
+      }
+      skCanvas.restore();
+    } finally {
+      if (paint) paint.delete();
     }
     return;
   }

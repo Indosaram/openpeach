@@ -1,5 +1,7 @@
 import CoreGraphics
+import CoreText
 import Foundation
+import OpenPeachCommit
 import OpenPeachFoundation
 import QuartzCore
 import UIKit
@@ -522,36 +524,115 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
         public let size: CGSize
         public var shading: Shading?
         public var baseline: CGFloat
+        public let openPeachImageId: UInt32
+        internal let renderingMode: UInt32
 
-        public init(size: CGSize = .zero, shading: Shading? = nil, baseline: CGFloat = 0) {
+        public init(
+            size: CGSize = .zero,
+            shading: Shading? = nil,
+            baseline: CGFloat = 0,
+            openPeachImageId: UInt32 = 0,
+            renderingMode: UInt32 = UInt32(OP_IMAGE_RENDERING_ORIGINAL)
+        ) {
             self.size = size
             self.shading = shading
             self.baseline = baseline
+            self.openPeachImageId = openPeachImageId
+            self.renderingMode = renderingMode
         }
     }
 
     public struct ResolvedText: Sendable {
         public let text: String
         public var shading: Shading
+        internal let fontFamily: String
+        internal let fontSize: Double
+        internal let fontWeight: Double
+        internal let fontTraits: UInt32
 
-        public init(text: String, shading: Shading = .foreground) {
+        public init(
+            text: String,
+            shading: Shading = .foreground,
+            fontFamily: String = "",
+            fontSize: Double = 17.0,
+            fontWeight: Double = 0.0,
+            fontTraits: UInt32 = 0
+        ) {
             self.text = text
             self.shading = shading
+            self.fontFamily = fontFamily
+            self.fontSize = fontSize
+            self.fontWeight = fontWeight
+            self.fontTraits = fontTraits
+        }
+
+        internal func makeCommitText() -> OPCommitText {
+            let comps = shading.resolvedColor.cgColor.extendedSRGBComponents
+            let rgba = (
+                comps.count > 0 ? comps[0] : 0.0,
+                comps.count > 1 ? comps[1] : 0.0,
+                comps.count > 2 ? comps[2] : 0.0,
+                comps.count > 3 ? comps[3] : 1.0
+            )
+            let run = OPCommitTextRun(
+                text: text,
+                fontFamily: fontFamily,
+                fontSize: fontSize,
+                fontWeight: fontWeight,
+                fontTraits: fontTraits,
+                color: rgba
+            )
+            return OPCommitText(runs: [run])
+        }
+
+        private func makeAttributedString() -> NSAttributedString {
+            var attrs: [NSAttributedString.Key: Any] = [:]
+            attrs[NSAttributedString.Key("NSFont")] = UIFont.systemFont(
+                ofSize: CGFloat(fontSize),
+                weight: UIFont.Weight(rawValue: CGFloat(fontWeight))
+            )
+            return NSAttributedString(string: text, attributes: attrs)
         }
 
         public func measure(in size: CGSize) -> CGSize {
-            let estimatedWidth = min(size.width, CGFloat(text.count) * 8)
-            return CGSize(width: max(0, estimatedWidth), height: min(size.height, 20))
+            guard !text.isEmpty else { return .zero }
+            let maxW = size.width.isFinite && size.width > 0 ? size.width : CGFloat.greatestFiniteMagnitude
+            let maxH = size.height.isFinite && size.height > 0 ? size.height : CGFloat.greatestFiniteMagnitude
+            let framesetter = CTFramesetterCreateWithAttributedString(makeAttributedString())
+            let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                framesetter,
+                CFRange(location: 0, length: 0),
+                nil,
+                CGSize(width: maxW, height: maxH),
+                nil
+            )
+            if suggested.width > 0 && suggested.height > 0 {
+                return CGSize(
+                    width: min(maxW, suggested.width),
+                    height: min(maxH, suggested.height)
+                )
+            }
+            let estW = CGFloat(text.count) * CGFloat(fontSize) * 0.56
+            let estH = CGFloat(fontSize) * 1.25
+            return CGSize(width: max(0, min(maxW, estW)), height: max(0, min(maxH, estH)))
         }
 
         public func firstBaseline(in size: CGSize) -> CGFloat {
             _ = size
-            return 14
+            guard !text.isEmpty else { return 0 }
+            let line = CTLineCreateWithAttributedString(makeAttributedString())
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+            if width > 0 && ascent > 0 {
+                return ascent
+            }
+            return CGFloat(fontSize) * 0.8
         }
 
         public func lastBaseline(in size: CGSize) -> CGFloat {
-            _ = size
-            return 14
+            firstBaseline(in: size)
         }
     }
 
@@ -563,25 +644,105 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
         }
     }
 
+    internal struct _ClipEntry: @unchecked Sendable {
+        let path: CGPath
+        let fillRule: CGPathFillRule
+        let inverse: Bool
+    }
+
+    public final class _GraphicsContextBuffer: @unchecked Sendable {
+        public private(set) var commands: [OPCommitVectorCommand] = []
+        public private(set) var drawCount: Int = 0
+
+        public init() {}
+
+        internal func append(_ command: OPCommitVectorCommand, countsAsDraw: Bool = false) {
+            commands.append(command)
+            if countsAsDraw {
+                drawCount += 1
+            }
+        }
+    }
+
+    internal let _buffer: _GraphicsContextBuffer
+    internal var _clipStack: [_ClipEntry] = []
     public var opacity: Double = 1.0
     public var blendMode: BlendMode = .normal
     public var transform: CGAffineTransform = .identity
     public var clipBoundingRect: CGRect
-    public private(set) var drawCommandCount: Int = 0
+
+    public var drawCommandCount: Int {
+        _buffer.drawCount
+    }
+
+    public var recordedCommands: [OPCommitVectorCommand] {
+        _buffer.commands
+    }
 
     public init(clipBoundingRect: CGRect = .zero) {
         self.clipBoundingRect = clipBoundingRect
+        self._buffer = _GraphicsContextBuffer()
+    }
+
+    internal init(clipBoundingRect: CGRect, buffer: _GraphicsContextBuffer) {
+        self.clipBoundingRect = clipBoundingRect
+        self._buffer = buffer
+    }
+
+    private static func rgbaTuple(_ color: UIColor) -> (Double, Double, Double, Double) {
+        let c = color.cgColor.extendedSRGBComponents
+        return (
+            c.count > 0 ? c[0] : 0.0,
+            c.count > 1 ? c[1] : 0.0,
+            c.count > 2 ? c[2] : 0.0,
+            c.count > 3 ? c[3] : 1.0
+        )
+    }
+
+    private static func transformedPath(_ cgPath: CGPath, by transform: CGAffineTransform) -> CGPath {
+        if transform == .identity { return cgPath }
+        let mutable = CGMutablePath()
+        mutable.addPath(cgPath, transform: transform)
+        return mutable.copy() ?? mutable
+    }
+
+    private func emitScopedDraw(_ draw: () -> Void) {
+        _buffer.append(.save)
+        for clip in _clipStack {
+            _buffer.append(.clipPath(path: clip.path, fillRule: clip.fillRule, inverse: clip.inverse))
+        }
+        if transform != .identity {
+            _buffer.append(.transform(
+                a: Double(transform.a),
+                b: Double(transform.b),
+                c: Double(transform.c),
+                d: Double(transform.d),
+                tx: Double(transform.tx),
+                ty: Double(transform.ty)
+            ))
+        }
+        if abs(opacity - 1.0) > 1e-9 {
+            _buffer.append(.setOpacity(max(0.0, min(1.0, opacity.isFinite ? opacity : 1.0))))
+        }
+        if blendMode != .normal {
+            _buffer.append(.setBlendMode(UInt32(blendMode.rawValue)))
+        }
+        draw()
+        _buffer.append(.restore)
     }
 
     public mutating func translateBy(x: CGFloat, y: CGFloat) {
+        guard x.isFinite && y.isFinite else { return }
         transform = transform.translatedBy(x: x, y: y)
     }
 
     public mutating func scaleBy(x: CGFloat, y: CGFloat) {
+        guard x.isFinite && y.isFinite else { return }
         transform = transform.scaledBy(x: x, y: y)
     }
 
     public mutating func rotate(by angle: Angle) {
+        guard angle.radians.isFinite else { return }
         transform = transform.rotated(by: CGFloat(angle.radians))
     }
 
@@ -590,9 +751,18 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
     }
 
     public mutating func clip(to path: Path, style: FillStyle = FillStyle(), options: ClipOptions = ClipOptions()) {
-        _ = style
-        if !options.contains(.inverse) {
-            clipBoundingRect = clipBoundingRect.intersection(path.boundingRect)
+        let cgPath = path.cgPath
+        let worldClip = Self.transformedPath(cgPath, by: transform)
+        let rule: CGPathFillRule = style.isEOFilled ? .evenOdd : .winding
+        let inverse = options.contains(.inverse)
+        _clipStack.append(_ClipEntry(path: worldClip, fillRule: rule, inverse: inverse))
+        if !inverse {
+            let clipBounds = worldClip.boundingBox
+            if clipBounds.isEmpty {
+                clipBoundingRect = .zero
+            } else if !clipBoundingRect.isEmpty {
+                clipBoundingRect = clipBoundingRect.intersection(clipBounds)
+            }
         }
     }
 
@@ -601,11 +771,19 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
         options: ClipOptions = ClipOptions(),
         content: (inout GraphicsContext) throws -> Void
     ) rethrows {
-        var child = self
-        child.opacity *= opacity
+        let safeOpacity = opacity.isFinite ? max(0.0, min(1.0, opacity)) : 1.0
         _ = options
-        try content(&child)
-        drawCommandCount += child.drawCommandCount
+        _buffer.append(.saveLayer(opacity: safeOpacity, blendMode: UInt32(blendMode.rawValue)))
+        var child = self
+        child.opacity = 1.0
+        child.blendMode = .normal
+        do {
+            try content(&child)
+        } catch {
+            _buffer.append(.restore)
+            throw error
+        }
+        _buffer.append(.restore)
     }
 
     public mutating func addFilter(_ filter: Filter, options: FilterOptions = FilterOptions()) {
@@ -613,34 +791,101 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
     }
 
     public mutating func drawLayer(content: (inout GraphicsContext) throws -> Void) rethrows {
+        _buffer.append(.saveLayer(opacity: 1.0, blendMode: UInt32(blendMode.rawValue)))
         var child = self
-        try content(&child)
-        drawCommandCount += child.drawCommandCount
+        do {
+            try content(&child)
+        } catch {
+            _buffer.append(.restore)
+            throw error
+        }
+        _buffer.append(.restore)
     }
 
     public func fill(_ path: Path, with shading: Shading, style: FillStyle = FillStyle()) {
-        _ = (path, shading, style)
-    }
-
-    public func stroke(_ path: Path, with shading: Shading, style: StrokeStyle) {
-        _ = (path, shading, style)
-    }
-
-    public func stroke(_ path: Path, with shading: Shading, lineWidth: CGFloat = 1) {
-        _ = (path, shading, lineWidth)
-    }
-
-    public func resolve(_ image: Image) -> ResolvedImage {
-        switch image.source {
-        case .uiImage(let img):
-            return ResolvedImage(size: img.size)
-        case .named, .system:
-            return ResolvedImage(size: CGSize(width: 24, height: 24))
+        let cgPath = path.cgPath
+        guard !cgPath.isEmpty else { return }
+        let color = Self.rgbaTuple(shading.resolvedColor)
+        let rule: CGPathFillRule = style.isEOFilled ? .evenOdd : .winding
+        emitScopedDraw {
+            _buffer.append(.fillPath(path: cgPath, color: color, fillRule: rule), countsAsDraw: true)
         }
     }
 
+    public func stroke(_ path: Path, with shading: Shading, style: StrokeStyle) {
+        let cgPath = path.cgPath
+        guard !cgPath.isEmpty, style.lineWidth.isFinite, style.lineWidth > 0 else { return }
+        let color = Self.rgbaTuple(shading.resolvedColor)
+        let dashes = style.dash.map { Double($0) }
+        emitScopedDraw {
+            _buffer.append(
+                .strokePath(
+                    path: cgPath,
+                    color: color,
+                    lineWidth: Double(style.lineWidth),
+                    lineCap: style.lineCap,
+                    lineJoin: style.lineJoin,
+                    miterLimit: Double(style.miterLimit),
+                    dashPhase: Double(style.dashPhase),
+                    dashes: dashes
+                ),
+                countsAsDraw: true
+            )
+        }
+    }
+
+    public func stroke(_ path: Path, with shading: Shading, lineWidth: CGFloat = 1) {
+        stroke(path, with: shading, style: StrokeStyle(lineWidth: lineWidth))
+    }
+
+    public func resolve(_ image: Image) -> ResolvedImage {
+        let uiImg: UIImage?
+        switch image.source {
+        case .uiImage(let img):
+            uiImg = img
+        case .named(let name):
+            uiImg = UIImage(named: name)
+        case .system(let name):
+            uiImg = UIImage(systemName: name)
+        }
+        let resolvedSize: CGSize
+        if let s = uiImg?.size, s.width > 0 && s.height > 0 {
+            resolvedSize = s
+        } else {
+            resolvedSize = CGSize(width: 24, height: 24)
+        }
+        let mode: UInt32
+        if let m = image.renderingMode, m == .alwaysTemplate {
+            mode = UInt32(OP_IMAGE_RENDERING_TEMPLATE)
+        } else if let m = uiImg?.renderingMode, m == .alwaysTemplate {
+            mode = UInt32(OP_IMAGE_RENDERING_TEMPLATE)
+        } else {
+            mode = UInt32(OP_IMAGE_RENDERING_ORIGINAL)
+        }
+        return ResolvedImage(
+            size: resolvedSize,
+            shading: nil,
+            baseline: resolvedSize.height,
+            openPeachImageId: uiImg?.openPeachImageId ?? 0,
+            renderingMode: mode
+        )
+    }
+
     public func resolve(_ text: Text) -> ResolvedText {
-        ResolvedText(text: text.content)
+        var font = text.fontOverride ?? .body
+        if text.isBold { font = font.bold() }
+        if text.isItalic { font = font.italic() }
+        let color = text.foregroundColorOverride ?? .label
+        var traits: UInt32 = 0
+        if text.isItalic { traits |= UInt32(OP_FONT_TRAIT_ITALIC) }
+        return ResolvedText(
+            text: text.content,
+            shading: .color(Color(uiColor: color)),
+            fontFamily: font.uiFont.familyName,
+            fontSize: Double(font.size),
+            fontWeight: Double(font.weight.uiWeight.rawValue),
+            fontTraits: traits
+        )
     }
 
     public func resolveSymbol<ID: Hashable>(id: ID) -> ResolvedSymbol? {
@@ -649,35 +894,62 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
     }
 
     public func draw(_ image: Image, in rect: CGRect, style: FillStyle = FillStyle()) {
-        _ = (image, rect, style)
+        draw(resolve(image), in: rect, style: style)
     }
 
     public func draw(_ image: Image, at point: CGPoint, anchor: UnitPoint = .center) {
-        _ = (image, point, anchor)
+        draw(resolve(image), at: point, anchor: anchor)
     }
 
     public func draw(_ image: ResolvedImage, in rect: CGRect, style: FillStyle = FillStyle()) {
-        _ = (image, rect, style)
+        _ = style
+        guard rect.width.isFinite && rect.height.isFinite && rect.width > 0 && rect.height > 0 else { return }
+        let tintColor = image.shading?.resolvedColor ?? .clear
+        let mode = image.shading != nil ? UInt32(OP_IMAGE_RENDERING_TEMPLATE) : image.renderingMode
+        emitScopedDraw {
+            _buffer.append(
+                .drawImage(
+                    imageId: image.openPeachImageId,
+                    renderingMode: mode,
+                    tint: Self.rgbaTuple(tintColor),
+                    rect: rect
+                ),
+                countsAsDraw: true
+            )
+        }
     }
 
     public func draw(_ image: ResolvedImage, at point: CGPoint, anchor: UnitPoint = .center) {
-        _ = (image, point, anchor)
+        let origin = CGPoint(
+            x: point.x - image.size.width * anchor.x,
+            y: point.y - image.size.height * anchor.y
+        )
+        draw(image, in: CGRect(origin: origin, size: image.size))
     }
 
     public func draw(_ text: Text, in rect: CGRect) {
-        _ = (text, rect)
+        draw(resolve(text), in: rect)
     }
 
     public func draw(_ text: Text, at point: CGPoint, anchor: UnitPoint = .center) {
-        _ = (text, point, anchor)
+        draw(resolve(text), at: point, anchor: anchor)
     }
 
     public func draw(_ text: ResolvedText, in rect: CGRect) {
-        _ = (text, rect)
+        guard !text.text.isEmpty, rect.origin.x.isFinite, rect.origin.y.isFinite else { return }
+        let commitText = text.makeCommitText()
+        emitScopedDraw {
+            _buffer.append(.drawText(rect: rect, text: commitText), countsAsDraw: true)
+        }
     }
 
     public func draw(_ text: ResolvedText, at point: CGPoint, anchor: UnitPoint = .center) {
-        _ = (text, point, anchor)
+        let measured = text.measure(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
+        let origin = CGPoint(
+            x: point.x - measured.width * anchor.x,
+            y: point.y - measured.height * anchor.y
+        )
+        draw(text, in: CGRect(origin: origin, size: measured))
     }
 
     public func draw(_ symbol: ResolvedSymbol, in rect: CGRect) {
@@ -692,6 +964,44 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
         let bounds = clipBoundingRect.isEmpty ? CGRect(x: 0, y: 0, width: 1, height: 1) : clipBoundingRect
         let ctx = CGContext(openPeachRecordingWithBounds: bounds)
         try content(ctx)
+        for shape in ctx.recordedShapes {
+            if let fill = shape.fillColor {
+                let c = fill.extendedSRGBComponents
+                let rgba = (
+                    c.count > 0 ? c[0] : 0.0,
+                    c.count > 1 ? c[1] : 0.0,
+                    c.count > 2 ? c[2] : 0.0,
+                    c.count > 3 ? c[3] : 1.0
+                )
+                emitScopedDraw {
+                    _buffer.append(.fillPath(path: shape.path, color: rgba, fillRule: shape.fillRule), countsAsDraw: true)
+                }
+            }
+            if let stroke = shape.strokeColor, shape.lineWidth > 0 {
+                let c = stroke.extendedSRGBComponents
+                let rgba = (
+                    c.count > 0 ? c[0] : 0.0,
+                    c.count > 1 ? c[1] : 0.0,
+                    c.count > 2 ? c[2] : 0.0,
+                    c.count > 3 ? c[3] : 1.0
+                )
+                emitScopedDraw {
+                    _buffer.append(
+                        .strokePath(
+                            path: shape.path,
+                            color: rgba,
+                            lineWidth: Double(shape.lineWidth),
+                            lineCap: shape.lineCap,
+                            lineJoin: shape.lineJoin,
+                            miterLimit: Double(shape.miterLimit),
+                            dashPhase: Double(shape.lineDashPhase),
+                            dashes: shape.lineDashPattern.map { Double($0) }
+                        ),
+                        countsAsDraw: true
+                    )
+                }
+            }
+        }
     }
 }
 

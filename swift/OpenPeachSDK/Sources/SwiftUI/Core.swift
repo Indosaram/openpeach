@@ -223,8 +223,10 @@ extension ForEach: View where Content: View {
 extension ForEach where Data.Element: Identifiable, ID == Data.Element.ID, Content: View {
     public init(
         _ data: Data,
+        _op: _OpenPeachInitTag = .init(),
         @ViewBuilder content: @escaping (Data.Element) -> Content
     ) {
+        _ = _op
         self.init(data, id: \.id, content: content)
     }
 }

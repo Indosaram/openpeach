@@ -19,6 +19,7 @@ import {
   OP_ANIM,
   OP_ANIM_FLAG,
   OP_CALCULATION,
+  OP_CLIP_FLAG,
   OP_CODE,
   OP_COMMIT,
   OP_COMPONENT,
@@ -36,6 +37,7 @@ import {
   OP_PATH,
   OP_STATUS,
   OP_TEXT_ALIGN,
+  OP_VCMD,
   OP_VT,
   OP_VT_SIZE,
   type Commit,
@@ -45,6 +47,7 @@ import {
   type CommitShape,
   type CommitText,
   type CommitValue,
+  type CommitVectorCommand,
   type OpValueType,
   type PathElement,
   type Quad,
@@ -769,6 +772,9 @@ export class SceneCommitApplier {
       case OP_CONTENT.VECTOR:
         node.vectorDrawList = { ops: content.shapes.map((shape) => shapeOp(shape, v)) };
         return;
+      case OP_CONTENT.CANVAS:
+        node.vectorDrawList = { ops: canvasCommandsToVectorOps(content.commands, v) };
+        return;
     }
   }
 }
@@ -1148,6 +1154,216 @@ function shapeOp(shape: CommitShape, v: Float64Array): VectorDrawOp {
     if (shape.strokeEnd !== 1) op.trimEnd = shape.strokeEnd;
   }
   return op;
+}
+
+function multiplyAffine6(
+  m1: readonly [number, number, number, number, number, number],
+  m2: readonly [number, number, number, number, number, number]
+): [number, number, number, number, number, number] {
+  // Post-multiply: m1 * m2 in standard 2D affine [a, b, c, d, tx, ty]
+  return [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+}
+
+function isIdentityAffine6(m: readonly [number, number, number, number, number, number]): boolean {
+  return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
+}
+
+/** Converts an OP_CONTENT_CANVAS command stream into nested VectorDrawOps for the web/worker renderer. */
+function canvasCommandsToVectorOps(commands: CommitVectorCommand[], v: Float64Array): VectorDrawOp[] {
+  const ox = v[S_BOUNDS]!;
+  const oy = v[S_BOUNDS + 1]!;
+  interface Frame {
+    ops: VectorDrawOp[];
+    opacity: number;
+    blendMode: number;
+    matrix: [number, number, number, number, number, number];
+    layerOpacity?: number;
+    layerBlendMode?: number;
+    clipStack: Array<{ d: string; fillRule: 'nonzero' | 'evenodd'; inverse: boolean }>;
+  }
+  const root: Frame = {
+    ops: [],
+    opacity: 1,
+    blendMode: 0,
+    matrix: [1, 0, 0, 1, 0, 0],
+    clipStack: [],
+  };
+  const stack: Frame[] = [root];
+
+  const wrapWithState = (frame: Frame, leaf: VectorDrawOp): VectorDrawOp => {
+    let wrapped: VectorDrawOp = leaf;
+    for (let i = frame.clipStack.length - 1; i >= 0; i--) {
+      const c = frame.clipStack[i]!;
+      wrapped = {
+        type: 'clipPath',
+        clipOps: [{ type: 'path', d: c.d, fillRule: c.fillRule }],
+        clipRule: c.fillRule,
+        ...(c.inverse ? { inverse: true } : {}),
+        children: [wrapped],
+      };
+    }
+    if (!isIdentityAffine6(frame.matrix)) {
+      wrapped = {
+        type: 'group',
+        transform: { matrix: [...frame.matrix] as [number, number, number, number, number, number] },
+        children: [wrapped],
+      };
+    }
+    return wrapped;
+  };
+
+  for (const cmd of commands) {
+    const cur = stack[stack.length - 1]!;
+    switch (cmd.op) {
+      case OP_VCMD.SAVE:
+        stack.push({
+          ops: [],
+          opacity: cur.opacity,
+          blendMode: cur.blendMode,
+          matrix: [...cur.matrix] as [number, number, number, number, number, number],
+          clipStack: [...cur.clipStack],
+        });
+        break;
+      case OP_VCMD.SAVE_LAYER:
+        stack.push({
+          ops: [],
+          opacity: 1,
+          blendMode: 0,
+          matrix: [...cur.matrix] as [number, number, number, number, number, number],
+          layerOpacity: cmd.opacity,
+          layerBlendMode: cmd.blendMode,
+          clipStack: [...cur.clipStack],
+        });
+        break;
+      case OP_VCMD.RESTORE: {
+        if (stack.length <= 1) break;
+        const popped = stack.pop()!;
+        const parent = stack[stack.length - 1]!;
+        if (popped.ops.length === 0) break;
+        if (popped.layerOpacity !== undefined || (popped.layerBlendMode !== undefined && popped.layerBlendMode !== 0)) {
+          parent.ops.push({
+            type: 'group',
+            ...(popped.layerOpacity !== undefined ? { opacity: popped.layerOpacity } : {}),
+            ...(popped.layerBlendMode !== undefined ? { blendMode: popped.layerBlendMode } : {}),
+            children: popped.ops,
+          });
+        } else {
+          parent.ops.push(...popped.ops);
+        }
+        break;
+      }
+      case OP_VCMD.TRANSFORM:
+        cur.matrix = multiplyAffine6(cur.matrix, cmd.matrix);
+        break;
+      case OP_VCMD.CLIP_PATH: {
+        const d = svgPathData(cmd.path, ox, oy);
+        if (d.length > 0) {
+          cur.clipStack.push({
+            d,
+            fillRule: cmd.fillRule === OP_FILL_RULE.EVEN_ODD ? 'evenodd' : 'nonzero',
+            inverse: (cmd.clipFlags & OP_CLIP_FLAG.INVERSE) !== 0,
+          });
+        }
+        break;
+      }
+      case OP_VCMD.SET_OPACITY:
+        cur.opacity = cmd.opacity;
+        break;
+      case OP_VCMD.SET_BLEND_MODE:
+        cur.blendMode = cmd.blendMode;
+        break;
+      case OP_VCMD.FILL_PATH: {
+        const d = svgPathData(cmd.path, ox, oy);
+        if (d.length === 0 || cur.opacity <= 0 || cmd.fill[3] <= 0) break;
+        const op: VectorPathOp = {
+          type: 'path',
+          d,
+          fillRule: cmd.fillRule === OP_FILL_RULE.EVEN_ODD ? 'evenodd' : 'nonzero',
+          opacity: cur.opacity,
+          paint: { fill: cssColor(cmd.fill) },
+        };
+        const wrapped =
+          cur.blendMode !== 0 ? ({ type: 'group', blendMode: cur.blendMode, children: [op] } as VectorDrawOp) : op;
+        cur.ops.push(wrapWithState(cur, wrapped));
+        break;
+      }
+      case OP_VCMD.STROKE_PATH: {
+        const d = svgPathData(cmd.path, ox, oy);
+        if (d.length === 0 || cur.opacity <= 0 || cmd.stroke[3] <= 0 || cmd.lineWidth <= 0) break;
+        const op: VectorPathOp = {
+          type: 'path',
+          d,
+          opacity: cur.opacity,
+          paint: {
+            fill: 'none',
+            stroke: cssColor(cmd.stroke),
+            strokeWidth: cmd.lineWidth,
+            strokeLineCap: LINE_CAP[cmd.lineCap] ?? 'butt',
+            strokeLineJoin: LINE_JOIN[cmd.lineJoin] ?? 'miter',
+            strokeMiterLimit: cmd.miterLimit,
+            ...(cmd.dashes.length > 0 ? { strokeDashArray: [...cmd.dashes], strokeDashOffset: cmd.dashPhase } : {}),
+          },
+        };
+        const wrapped =
+          cur.blendMode !== 0 ? ({ type: 'group', blendMode: cur.blendMode, children: [op] } as VectorDrawOp) : op;
+        cur.ops.push(wrapWithState(cur, wrapped));
+        break;
+      }
+      case OP_VCMD.DRAW_TEXT: {
+        const firstRun = cmd.text.runs[0];
+        if (!firstRun || cur.opacity <= 0) break;
+        const fullText = cmd.text.runs.map((r) => r.text).join('');
+        const op: VectorDrawOp = {
+          type: 'text',
+          x: cmd.rect[0] - ox,
+          y: cmd.rect[1] - oy + (firstRun.fontSize || 17),
+          text: fullText,
+          fontSize: firstRun.fontSize || 17,
+          ...(firstRun.fontFamily ? { fontFamily: firstRun.fontFamily } : {}),
+          textAnchor:
+            cmd.text.alignment === OP_TEXT_ALIGN.CENTER
+              ? 'middle'
+              : cmd.text.alignment === OP_TEXT_ALIGN.RIGHT
+                ? 'end'
+                : 'start',
+          opacity: cur.opacity,
+          paint: { fill: cssColor(firstRun.color) },
+        };
+        cur.ops.push(wrapWithState(cur, op));
+        break;
+      }
+      case OP_VCMD.DRAW_IMAGE: {
+        if (cur.opacity <= 0 || cmd.rect[2] <= 0 || cmd.rect[3] <= 0) break;
+        const op: VectorDrawOp = {
+          type: 'image',
+          imageId: cmd.imageId,
+          x: cmd.rect[0] - ox,
+          y: cmd.rect[1] - oy,
+          width: cmd.rect[2],
+          height: cmd.rect[3],
+          renderingMode: cmd.renderingMode,
+          ...(cmd.renderingMode === OP_IMAGE_RENDERING.TEMPLATE ? { tint: cssColor(cmd.tint) } : {}),
+          ...(cur.blendMode !== 0 ? { blendMode: cur.blendMode } : {}),
+          opacity: cur.opacity,
+        };
+        cur.ops.push(wrapWithState(cur, op));
+        break;
+      }
+    }
+  }
+
+  while (stack.length > 1) {
+    const popped = stack.pop()!;
+    stack[stack.length - 1]!.ops.push(...popped.ops);
+  }
+  return root.ops;
 }
 
 /**

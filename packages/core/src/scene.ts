@@ -225,6 +225,8 @@ export interface VectorClipPathOp {
   clipOps: VectorDrawOp[];
   children: VectorDrawOp[];
   clipRule?: VectorFillRule;
+  inverse?: boolean;
+  blendMode?: number;
   transform?: VectorTransform;
   opacity?: number;
 }
@@ -233,8 +235,23 @@ export interface VectorGroupOp {
   type: 'group';
   transform?: VectorTransform;
   opacity?: number;
+  blendMode?: number;
   paint?: PaintStyle;
   children: VectorDrawOp[];
+}
+
+export interface VectorImageOp {
+  type: 'image';
+  imageId: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  renderingMode?: number;
+  tint?: string;
+  blendMode?: number;
+  transform?: VectorTransform;
+  opacity?: number;
 }
 
 export type VectorDrawOp =
@@ -247,7 +264,8 @@ export type VectorDrawOp =
   | VectorPolygonOp
   | VectorTextOp
   | VectorClipPathOp
-  | VectorGroupOp;
+  | VectorGroupOp
+  | VectorImageOp;
 
 export interface VectorDrawList {
   viewBox?: VectorViewBox;
@@ -971,6 +989,8 @@ export function normalizeVectorDrawOp(op: VectorDrawOp): VectorDrawOp {
         clipOps: Array.isArray(op.clipOps) ? op.clipOps.map(normalizeVectorDrawOp) : [],
         children: Array.isArray(op.children) ? op.children.map(normalizeVectorDrawOp) : [],
         ...(op.clipRule != null ? { clipRule: normalizeFillRule(op.clipRule) } : {}),
+        ...(op.inverse ? { inverse: true } : {}),
+        ...(op.blendMode != null ? { blendMode: op.blendMode } : {}),
         ...(transform ? { transform } : {}),
         ...(opacity != null ? { opacity } : {}),
       };
@@ -978,7 +998,22 @@ export function normalizeVectorDrawOp(op: VectorDrawOp): VectorDrawOp {
       return {
         type: 'group',
         ...common,
+        ...(op.blendMode != null ? { blendMode: op.blendMode } : {}),
         children: Array.isArray(op.children) ? op.children.map(normalizeVectorDrawOp) : [],
+      };
+    case 'image':
+      return {
+        type: 'image',
+        imageId: finiteNonNeg(op.imageId, 0),
+        x: finiteOr(op.x, 0),
+        y: finiteOr(op.y, 0),
+        width: finiteNonNeg(op.width, 0),
+        height: finiteNonNeg(op.height, 0),
+        ...(op.renderingMode != null ? { renderingMode: op.renderingMode } : {}),
+        ...(typeof op.tint === 'string' ? { tint: op.tint } : {}),
+        ...(op.blendMode != null ? { blendMode: op.blendMode } : {}),
+        ...(transform ? { transform } : {}),
+        ...(opacity != null ? { opacity } : {}),
       };
   }
 }

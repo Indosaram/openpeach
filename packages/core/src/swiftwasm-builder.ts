@@ -32,6 +32,7 @@ const TARGET_NAME = 'OpenPeachWasmApp';
 export const OPENPEACH_SDK_PRODUCTS = [
   'OpenPeachCommit',
   'OpenPeachFoundation',
+  'OpenPeachObservation',
   'CoreGraphics',
   'QuartzCore',
   'CoreText',
@@ -3026,6 +3027,8 @@ function frameworkNeedsSynthesizedEntry(scan: ScannedSwiftUIProject): boolean {
 function generateFrameworkWasmBridgeSwift(scan: ScannedSwiftUIProject): string | null {
   if (!frameworkNeedsSynthesizedEntry(scan)) return null;
   return `import Foundation
+@_exported import Observation
+import OpenPeachObservation
 import UIKit
 
 @main

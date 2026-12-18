@@ -121,6 +121,245 @@ internal final class _NavigationMetadataSink {
     }
 }
 
+// MARK: - Structural Reconciliation Engine
+
+/// Per-render reconciliation telemetry exposed by `_UIHostingView`.
+public struct _ReconciliationMetrics: Equatable, Sendable {
+    public var totalNodeCount: Int = 0
+    public var reusedViewCount: Int = 0
+    public var recreatedViewCount: Int = 0
+    public var reusedLayerCount: Int = 0
+    public var recreatedLayerCount: Int = 0
+    public var evictedNodeCount: Int = 0
+    public var evictedStateBoxCount: Int = 0
+    public var cancelledSubscriptionCount: Int = 0
+    public var cancelledObservationCount: Int = 0
+
+    public var layerReuseRatio: Double {
+        let total = reusedLayerCount + recreatedLayerCount
+        guard total > 0 else { return 1.0 }
+        return Double(reusedLayerCount) / Double(total)
+    }
+}
+
+@MainActor
+internal final class _MountedViewNode {
+    let id: StructuralID
+    let view: UIView
+
+    init(id: StructuralID, view: UIView) {
+        self.id = id
+        self.view = view
+    }
+}
+
+@MainActor
+internal final class _MountedRepresentableRecord {
+    let id: StructuralID
+    let typeID: ObjectIdentifier
+    let coordinator: Any
+    let view: UIView
+
+    init(id: StructuralID, typeID: ObjectIdentifier, coordinator: Any, view: UIView) {
+        self.id = id
+        self.typeID = typeID
+        self.coordinator = coordinator
+        self.view = view
+    }
+}
+
+@MainActor
+internal final class _ViewReconciler {
+    private var mountedNodes: [StructuralID: _MountedViewNode] = [:]
+    private var mountedRepresentables: [StructuralID: _MountedRepresentableRecord] = [:]
+    private var visitedIDs: Set<StructuralID> = []
+    private var currentMetrics = _ReconciliationMetrics()
+
+    internal var mountedNodeCount: Int { mountedNodes.count }
+    internal var mountedIDs: Set<StructuralID> { Set(mountedNodes.keys) }
+
+    internal func mountedView(for id: StructuralID) -> UIView? {
+        mountedNodes[id]?.view
+    }
+
+    func beginPass() {
+        visitedIDs.removeAll(keepingCapacity: true)
+        currentMetrics = _ReconciliationMetrics()
+    }
+
+    func reuseOrCreateView<V: UIView>(
+        for id: StructuralID,
+        as type: V.Type,
+        create: () -> V
+    ) -> (view: V, reused: Bool) {
+        visitedIDs.insert(id)
+        if let existing = mountedNodes[id],
+           Swift.type(of: existing.view) == V.self,
+           let typed = existing.view as? V
+        {
+            currentMetrics.totalNodeCount += 1
+            currentMetrics.reusedViewCount += 1
+            currentMetrics.reusedLayerCount += 1
+            return (typed, true)
+        }
+        if let stale = mountedNodes.removeValue(forKey: id) {
+            stale.view.layer.removeAllAnimations()
+            stale.view.removeFromSuperview()
+            stale.view.layer.openPeachDestroy()
+            currentMetrics.evictedNodeCount += 1
+        }
+        let created = create()
+        mountedNodes[id] = _MountedViewNode(id: id, view: created)
+        currentMetrics.totalNodeCount += 1
+        currentMetrics.recreatedViewCount += 1
+        currentMetrics.recreatedLayerCount += 1
+        return (created, false)
+    }
+
+    func reuseOrCreateRepresentable<R: UIViewRepresentable>(
+        for id: StructuralID,
+        representable: R,
+        environment: EnvironmentValues
+    ) -> (view: R.UIViewType, coordinator: R.Coordinator, reused: Bool) {
+        visitedIDs.insert(id)
+        let typeID = ObjectIdentifier(R.self)
+        if let existing = mountedRepresentables[id],
+           existing.typeID == typeID,
+           let typedView = existing.view as? R.UIViewType,
+           let typedCoord = existing.coordinator as? R.Coordinator
+        {
+            currentMetrics.totalNodeCount += 1
+            currentMetrics.reusedViewCount += 1
+            currentMetrics.reusedLayerCount += 1
+            return (typedView, typedCoord, true)
+        }
+        if let stale = mountedRepresentables.removeValue(forKey: id) {
+            stale.view.layer.removeAllAnimations()
+            stale.view.removeFromSuperview()
+            stale.view.layer.openPeachDestroy()
+            currentMetrics.evictedNodeCount += 1
+        }
+        let coordinator = representable.makeCoordinator()
+        let repCtx = UIViewRepresentableContext<R>(coordinator: coordinator, environment: environment)
+        let view = representable.makeUIView(context: repCtx)
+        mountedRepresentables[id] = _MountedRepresentableRecord(
+            id: id,
+            typeID: typeID,
+            coordinator: coordinator,
+            view: view
+        )
+        mountedNodes[id] = _MountedViewNode(id: id, view: view)
+        currentMetrics.totalNodeCount += 1
+        currentMetrics.recreatedViewCount += 1
+        currentMetrics.recreatedLayerCount += 1
+        return (view, coordinator, false)
+    }
+
+    func markSubtreeActive(under rootID: StructuralID) {
+        for id in mountedNodes.keys where rootID.isPrefix(of: id) {
+            if visitedIDs.insert(id).inserted {
+                currentMetrics.totalNodeCount += 1
+                currentMetrics.reusedViewCount += 1
+                currentMetrics.reusedLayerCount += 1
+            }
+        }
+        for id in mountedRepresentables.keys where rootID.isPrefix(of: id) {
+            visitedIDs.insert(id)
+        }
+    }
+
+    @discardableResult
+    func endPass(preservingViews: Set<ObjectIdentifier> = []) -> _ReconciliationMetrics {
+        let staleNodeIDs = mountedNodes.keys.filter { !visitedIDs.contains($0) }
+        for id in staleNodeIDs {
+            if let stale = mountedNodes.removeValue(forKey: id) {
+                if !preservingViews.contains(ObjectIdentifier(stale.view)) {
+                    stale.view.layer.removeAllAnimations()
+                    stale.view.removeFromSuperview()
+                    stale.view.layer.openPeachDestroy()
+                }
+                currentMetrics.evictedNodeCount += 1
+            }
+        }
+
+        let staleRepIDs = mountedRepresentables.keys.filter { !visitedIDs.contains($0) }
+        for id in staleRepIDs {
+            mountedRepresentables.removeValue(forKey: id)
+        }
+
+        return currentMetrics
+    }
+
+    func clear() {
+        for (_, node) in mountedNodes {
+            node.view.layer.removeAllAnimations()
+            node.view.removeFromSuperview()
+            node.view.layer.openPeachDestroy()
+        }
+        mountedNodes.removeAll()
+        mountedRepresentables.removeAll()
+        visitedIDs.removeAll()
+        currentMetrics = _ReconciliationMetrics()
+    }
+}
+
+@MainActor
+internal func _collectViewSubtreeIDs(_ view: UIView, into set: inout Set<ObjectIdentifier>) {
+    set.insert(ObjectIdentifier(view))
+    for sub in view.subviews {
+        _collectViewSubtreeIDs(sub, into: &set)
+    }
+}
+
+@MainActor
+internal func _destroyViewSubtree(_ view: UIView) {
+    for sub in view.subviews {
+        _destroyViewSubtree(sub)
+    }
+    view.layer.removeAllAnimations()
+    view.removeFromSuperview()
+    view.layer.openPeachDestroy()
+}
+
+@MainActor
+internal func _setFrameIfChanged(_ view: UIView, to newFrame: CGRect) {
+    let cur = view.frame
+    if abs(cur.origin.x - newFrame.origin.x) > 1e-4
+        || abs(cur.origin.y - newFrame.origin.y) > 1e-4
+        || abs(cur.size.width - newFrame.size.width) > 1e-4
+        || abs(cur.size.height - newFrame.size.height) > 1e-4
+    {
+        view.frame = newFrame
+    }
+}
+
+@MainActor
+internal func _reconcileSubviews(
+    of container: UIView,
+    desired: [UIView],
+    preserve: Set<ObjectIdentifier> = []
+) {
+    let desiredSet = Set(desired.map { ObjectIdentifier($0) })
+    for existing in container.subviews {
+        let oid = ObjectIdentifier(existing)
+        if !desiredSet.contains(oid) && !preserve.contains(oid) {
+            existing.removeFromSuperview()
+        }
+    }
+
+    let currentManaged = container.subviews.filter { !preserve.contains(ObjectIdentifier($0)) }
+    if currentManaged.count == desired.count && zip(currentManaged, desired).allSatisfy({ $0 === $1 }) {
+        return
+    }
+
+    for (targetIndex, child) in desired.enumerated() {
+        if targetIndex < container.subviews.count && container.subviews[targetIndex] === child {
+            continue
+        }
+        container.insertSubview(child, at: targetIndex)
+    }
+}
+
 // MARK: - Render Context & Rendered Node
 
 @MainActor
@@ -132,27 +371,53 @@ internal final class _TransitionRenderSink {
 internal struct _OpenPeachRenderContext {
     let stateStore: _OpenPeachStateStore
     var environment: EnvironmentValues
-    var structuralPath: String
+    var structuralID: StructuralID
     var proposedSize: CGSize
+    var proposedViewSize: ProposedViewSize? = nil
     var font: Font
     var foregroundColor: UIColor
     var tintColor: UIColor
     var multilineTextAlignment: NSTextAlignment
     var lineLimit: Int?
     let onInvalidate: @MainActor () -> Void
+    var onSubtreeInvalidate: (@MainActor (StructuralID) -> Void)? = nil
+    var isFullRender: Bool = true
+    var dirtyObservationIDs: Set<StructuralID> = []
     weak var navigationController: UINavigationController?
     weak var navigationSink: _NavigationMetadataSink?
     var activeAnimation: Animation? = nil
     var isInitialRender: Bool = false
     weak var transitionSink: _TransitionRenderSink? = nil
+    weak var reconciler: _ViewReconciler? = nil
 
-    func child(_ segment: String, proposedSize: CGSize? = nil) -> _OpenPeachRenderContext {
+    var structuralPath: String {
+        get { structuralID.pathKey }
+        set { structuralID = structuralID.explicit(newValue) }
+    }
+
+    func child(_ segment: StructuralID.Segment, proposedSize: CGSize? = nil) -> _OpenPeachRenderContext {
         var copy = self
-        copy.structuralPath = "\(structuralPath)/\(segment)"
+        copy.structuralID = structuralID.appending(segment)
         if let proposedSize {
             copy.proposedSize = proposedSize
+            copy.proposedViewSize = nil
         }
         return copy
+    }
+
+    func child(_ segment: String, proposedSize: CGSize? = nil) -> _OpenPeachRenderContext {
+        child(.tag(segment), proposedSize: proposedSize)
+    }
+
+    func reuseOrCreateView<V: UIView>(
+        for id: StructuralID? = nil,
+        as type: V.Type,
+        create: () -> V
+    ) -> (view: V, reused: Bool) {
+        if let reconciler {
+            return reconciler.reuseOrCreateView(for: id ?? structuralID, as: type, create: create)
+        }
+        return (create(), false)
     }
 }
 
@@ -164,6 +429,10 @@ internal struct _RenderedNode {
     var spacerMinLength: CGFloat = 0
     var expandsWidth: Bool = false
     var expandsHeight: Bool = false
+    var accumulatedTransform: CGAffineTransform? = nil
+    var layoutPriority: Double = 0
+    var layoutValues: [ObjectIdentifier: Any] = [:]
+    var viewSpacing: ViewSpacing = ViewSpacing()
 }
 
 // MARK: - Dynamic Property Binding
@@ -171,12 +440,13 @@ internal struct _RenderedNode {
 @MainActor
 internal func _bindDynamicProperties(of value: Any, context: _OpenPeachRenderContext) {
     let mirror = Mirror(reflecting: value)
+    let basePath = context.structuralID.pathKey
     for (idx, child) in mirror.children.enumerated() {
         if let prop = child.value as? _OpenPeachDynamicProperty {
             let label = child.label ?? "p\(idx)"
             prop._bind(
                 store: context.stateStore,
-                key: "\(context.structuralPath).\(label)",
+                key: "\(basePath).\(label)",
                 environment: context.environment,
                 onInvalidate: context.onInvalidate
             )
@@ -237,12 +507,65 @@ internal func _renderAnyView<V: View>(_ view: V, context: _OpenPeachRenderContex
         )
     }
     if V.Body.self == Never.self {
-        let empty = UIView(frame: .zero)
+        let (empty, _) = context.reuseOrCreateView(as: UIView.self) { UIView(frame: .zero) }
         return _RenderedNode(view: empty, size: .zero)
+    }
+
+    let nodeID = context.structuralID
+    let canTrackSubtree = (context.reconciler != nil)
+    if canTrackSubtree,
+       !context.isFullRender,
+       !context.dirtyObservationIDs.contains(where: { dirtyID in
+           nodeID.isPrefix(of: dirtyID) || dirtyID.isPrefix(of: nodeID)
+       }),
+       let cached = context.stateStore.cachedSubtree(for: nodeID),
+       cached.viewType == ObjectIdentifier(V.self),
+       abs(cached.proposedSize.width - context.proposedSize.width) < 1e-4,
+       abs(cached.proposedSize.height - context.proposedSize.height) < 1e-4
+    {
+        context.reconciler?.markSubtreeActive(under: nodeID)
+        context.stateStore.markSubtreeActive(footprint: cached.footprint, rootID: nodeID)
+        return cached.node
+    }
+
+    if canTrackSubtree {
+        context.stateStore.beginSubtreeScope()
     }
     _bindDynamicProperties(of: view, context: context)
     let typeName = String(describing: V.self)
-    return _renderAnyView(view.body, context: context.child(typeName))
+    let bodyValue: V.Body
+    if canTrackSubtree {
+        let onSubtreeInvalidate = context.onSubtreeInvalidate
+        let onInvalidate = context.onInvalidate
+        let token = context.stateStore.replaceObservationToken(for: nodeID) {
+            MainActor.assumeIsolated {
+                if let onSubtreeInvalidate {
+                    onSubtreeInvalidate(nodeID)
+                } else {
+                    onInvalidate()
+                }
+            }
+        }
+        bodyValue = withCancellableObservationTracking(token: token) {
+            view.body
+        }
+    } else {
+        bodyValue = view.body
+    }
+    let rendered = _renderAnyView(bodyValue, context: context.child(.type(typeName)))
+    if canTrackSubtree {
+        let footprint = context.stateStore.endSubtreeScope()
+        context.stateStore.cacheSubtree(
+            _CachedSubtreeEntry(
+                viewType: ObjectIdentifier(V.self),
+                proposedSize: context.proposedSize,
+                node: rendered,
+                footprint: footprint
+            ),
+            for: nodeID
+        )
+    }
+    return rendered
 }
 
 @MainActor
@@ -250,14 +573,27 @@ private func _renderRepresentable<R: UIViewRepresentable>(
     _ rep: R,
     context: _OpenPeachRenderContext
 ) -> _RenderedNode {
-    let coordinator = rep.makeCoordinator()
+    let view: R.UIViewType
+    let coordinator: R.Coordinator
+    if let reconciler = context.reconciler {
+        let res = reconciler.reuseOrCreateRepresentable(
+            for: context.structuralID,
+            representable: rep,
+            environment: context.environment
+        )
+        view = res.view
+        coordinator = res.coordinator
+    } else {
+        coordinator = rep.makeCoordinator()
+        let repCtx = UIViewRepresentableContext<R>(coordinator: coordinator, environment: context.environment)
+        view = rep.makeUIView(context: repCtx)
+    }
     let repCtx = UIViewRepresentableContext<R>(coordinator: coordinator, environment: context.environment)
-    let view = rep.makeUIView(context: repCtx)
     let size = CGSize(
         width: context.proposedSize.width > 0 ? context.proposedSize.width : 200,
         height: context.proposedSize.height > 0 ? context.proposedSize.height : 120
     )
-    view.frame = CGRect(origin: .zero, size: size)
+    _setFrameIfChanged(view, to: CGRect(origin: .zero, size: size))
     rep.updateUIView(view, context: repCtx)
     return _RenderedNode(view: view, size: size)
 }
@@ -277,8 +613,8 @@ private func _flattenNodes<V: View>(_ view: V, context: _OpenPeachRenderContext)
 
 extension EmptyView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        _ = context
-        return _RenderedNode(view: UIView(frame: .zero), size: .zero)
+        let (empty, _) = context.reuseOrCreateView(as: UIView.self) { UIView(frame: .zero) }
+        return _RenderedNode(view: empty, size: .zero)
     }
 }
 
@@ -296,22 +632,22 @@ extension Group: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _renderChildren(context: context)
         if children.count == 1 { return children[0] }
-        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize)
+        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize, context: context)
     }
 }
 
 extension _ConditionalContent: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable {
     @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode] {
         switch storage {
-        case .trueContent(let t): return _flattenNodes(t, context: context.child("true"))
-        case .falseContent(let f): return _flattenNodes(f, context: context.child("false"))
+        case .trueContent(let t): return _flattenNodes(t, context: context.child(.branch(true)))
+        case .falseContent(let f): return _flattenNodes(f, context: context.child(.branch(false)))
         }
     }
 
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         switch storage {
-        case .trueContent(let t): return _renderAnyView(t, context: context.child("true"))
-        case .falseContent(let f): return _renderAnyView(f, context: context.child("false"))
+        case .trueContent(let t): return _renderAnyView(t, context: context.child(.branch(true)))
+        case .falseContent(let f): return _renderAnyView(f, context: context.child(.branch(false)))
         }
     }
 }
@@ -325,7 +661,7 @@ extension _ViewArray: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRendera
 
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _renderChildren(context: context)
-        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize)
+        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize, context: context)
     }
 }
 
@@ -335,7 +671,7 @@ extension TupleView: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderab
         var result: [_RenderedNode] = []
         for (idx, child) in mirror.children.enumerated() {
             if let v = child.value as? any View {
-                result.append(contentsOf: _flattenExistentialView(v, context: context.child("t\(idx)")))
+                result.append(contentsOf: _flattenExistentialView(v, context: context.child(.index(idx))))
             }
         }
         return result
@@ -343,7 +679,7 @@ extension TupleView: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderab
 
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _renderChildren(context: context)
-        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize)
+        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize, context: context)
     }
 }
 
@@ -355,9 +691,13 @@ private func _flattenExistentialView<V: View>(_ v: V, context: _OpenPeachRenderC
 extension ForEach: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable where Content: View {
     @MainActor func _renderChildren(context: _OpenPeachRenderContext) -> [_RenderedNode] {
         var nodes: [_RenderedNode] = []
-        for (idx, element) in data.enumerated() {
-            let key = String(describing: element[keyPath: idKeyPath])
-            let childCtx = context.child("fe_\(idx)_\(key)")
+        var seenKeys: [String: Int] = [:]
+        for element in data {
+            let rawKey = String(describing: element[keyPath: idKeyPath])
+            let occurrence = seenKeys[rawKey, default: 0]
+            seenKeys[rawKey] = occurrence + 1
+            let explicitToken = occurrence == 0 ? "fe:\(rawKey)" : "fe:\(rawKey)#dup\(occurrence)"
+            let childCtx = context.child(.explicitID(explicitToken))
             nodes.append(contentsOf: _flattenNodes(content(element), context: childCtx))
         }
         return nodes
@@ -365,7 +705,7 @@ extension ForEach: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable
 
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _renderChildren(context: context)
-        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize)
+        return _layoutVStack(children: children, alignment: .center, spacing: 0, proposed: context.proposedSize, context: context)
     }
 }
 
@@ -373,15 +713,30 @@ extension ForEach: _OpenPeachMultiChildRenderable, _OpenPeachPrimitiveRenderable
 
 extension Text: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let label = UILabel()
+        let (label, reused) = context.reuseOrCreateView(as: UILabel.self) { UILabel() }
         var resolvedFont = fontOverride ?? context.font
         if isBold { resolvedFont = resolvedFont.bold() }
         if isItalic { resolvedFont = resolvedFont.italic() }
-        label.font = resolvedFont.uiFont
-        label.textColor = foregroundColorOverride ?? context.foregroundColor
-        label.textAlignment = context.multilineTextAlignment
-        label.numberOfLines = context.lineLimit ?? 0
-        label.text = content
+        let targetUIFont = resolvedFont.uiFont
+        let targetColor = foregroundColorOverride ?? context.foregroundColor
+        let targetAlignment = context.multilineTextAlignment
+        let targetLines = context.lineLimit ?? 0
+
+        if !reused || label.font != targetUIFont {
+            label.font = targetUIFont
+        }
+        if !reused || label.textColor != targetColor {
+            label.textColor = targetColor
+        }
+        if !reused || label.textAlignment != targetAlignment {
+            label.textAlignment = targetAlignment
+        }
+        if !reused || label.numberOfLines != targetLines {
+            label.numberOfLines = targetLines
+        }
+        if !reused || label.text != content {
+            label.text = content
+        }
 
         let fitLimit = CGSize(
             width: context.proposedSize.width > 0 ? context.proposedSize.width : 10000,
@@ -391,7 +746,11 @@ extension Text: _OpenPeachPrimitiveRenderable {
         let w = measured.width > 0 ? min(fitLimit.width, measured.width) : CGFloat(content.count) * (resolvedFont.size * 0.55)
         let h = measured.height > 0 ? measured.height : resolvedFont.size * 1.25
         let size = CGSize(width: w, height: h)
-        label.frame = CGRect(origin: .zero, size: size)
+        if !reused {
+            label.frame = CGRect(origin: .zero, size: size)
+        } else if abs(label.bounds.size.width - size.width) > 1e-4 || abs(label.bounds.size.height - size.height) > 1e-4 {
+            label.frame = CGRect(origin: label.frame.origin, size: size)
+        }
         return _RenderedNode(view: label, size: size)
     }
 }
@@ -407,16 +766,27 @@ extension Image: _OpenPeachPrimitiveRenderable {
         case .uiImage(let img):
             uiImg = img
         }
-        let iv = UIImageView(frame: .zero)
+        let (iv, reused) = context.reuseOrCreateView(as: UIImageView.self) { UIImageView(frame: .zero) }
+        let resolvedImg: UIImage?
         if let uiImg {
             if let mode = renderingMode {
-                iv.image = uiImg.withRenderingMode(mode)
+                resolvedImg = uiImg.withRenderingMode(mode)
             } else {
-                iv.image = uiImg
+                resolvedImg = uiImg
             }
+        } else {
+            resolvedImg = nil
         }
-        iv.tintColor = context.foregroundColor
-        iv.contentMode = isResizable ? .scaleAspectFit : .center
+        if !reused || iv.image !== resolvedImg {
+            iv.image = resolvedImg
+        }
+        if !reused || iv.tintColor != context.foregroundColor {
+            iv.tintColor = context.foregroundColor
+        }
+        let targetMode: UIView.ContentMode = isResizable ? .scaleAspectFit : .center
+        if !reused || iv.contentMode != targetMode {
+            iv.contentMode = targetMode
+        }
 
         let defaultSize: CGSize
         if isResizable && context.proposedSize.width > 0 && context.proposedSize.height > 0 {
@@ -426,7 +796,11 @@ extension Image: _OpenPeachPrimitiveRenderable {
         } else {
             defaultSize = CGSize(width: 24, height: 24)
         }
-        iv.frame = CGRect(origin: .zero, size: defaultSize)
+        if !reused {
+            iv.frame = CGRect(origin: .zero, size: defaultSize)
+        } else if abs(iv.bounds.size.width - defaultSize.width) > 1e-4 || abs(iv.bounds.size.height - defaultSize.height) > 1e-4 {
+            iv.frame = CGRect(origin: iv.frame.origin, size: defaultSize)
+        }
         return _RenderedNode(
             view: iv,
             size: defaultSize,
@@ -438,24 +812,47 @@ extension Image: _OpenPeachPrimitiveRenderable {
 
 extension Color: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let v = UIView()
-        v.backgroundColor = uiColor
-        let size = CGSize(
-            width: context.proposedSize.width > 0 ? context.proposedSize.width : 10,
-            height: context.proposedSize.height > 0 ? context.proposedSize.height : 10
-        )
-        v.frame = CGRect(origin: .zero, size: size)
+        let (v, reused) = context.reuseOrCreateView(as: UIView.self) { UIView() }
+        if !reused || v.backgroundColor != uiColor {
+            v.backgroundColor = uiColor
+        }
+        let width: CGFloat
+        let height: CGFloat
+        if let pvs = context.proposedViewSize {
+            if let pw = pvs.width {
+                width = pw.isFinite ? max(0, pw) : (context.proposedSize.width > 0 ? context.proposedSize.width : 10000)
+            } else {
+                width = 10
+            }
+            if let ph = pvs.height {
+                height = ph.isFinite ? max(0, ph) : (context.proposedSize.height > 0 ? context.proposedSize.height : 10000)
+            } else {
+                height = 10
+            }
+        } else {
+            width = context.proposedSize.width > 0 ? context.proposedSize.width : 10
+            height = context.proposedSize.height > 0 ? context.proposedSize.height : 10
+        }
+        let size = CGSize(width: width, height: height)
+        if !reused {
+            v.frame = CGRect(origin: .zero, size: size)
+        } else if abs(v.bounds.size.width - size.width) > 1e-4 || abs(v.bounds.size.height - size.height) > 1e-4 {
+            v.frame = CGRect(origin: v.frame.origin, size: size)
+        }
         return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
     }
 }
 
 extension Spacer: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        _ = context
         let minLen = minLength ?? 0
-        let v = UIView(frame: .zero)
-        v.isUserInteractionEnabled = false
-        v.backgroundColor = .clear
+        let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let spacerView = UIView(frame: .zero)
+            spacerView.isUserInteractionEnabled = false
+            spacerView.backgroundColor = .clear
+            return spacerView
+        }
+        _ = reused
         return _RenderedNode(
             view: v,
             size: CGSize(width: minLen, height: minLen),
@@ -470,8 +867,14 @@ extension Spacer: _OpenPeachPrimitiveRenderable {
 extension Divider: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let w = context.proposedSize.width > 0 ? context.proposedSize.width : 100
-        let v = UIView(frame: CGRect(x: 0, y: 0, width: w, height: 1))
-        v.backgroundColor = .separator
+        let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let div = UIView(frame: CGRect(x: 0, y: 0, width: w, height: 1))
+            div.backgroundColor = .separator
+            return div
+        }
+        if reused && (abs(v.bounds.size.width - w) > 1e-4 || abs(v.bounds.size.height - 1) > 1e-4) {
+            v.frame = CGRect(origin: v.frame.origin, size: CGSize(width: w, height: 1))
+        }
         return _RenderedNode(view: v, size: CGSize(width: w, height: 1), expandsWidth: true)
     }
 }
@@ -491,7 +894,12 @@ internal func _renderShape<S: Shape>(
         width: context.proposedSize.width > 0 ? context.proposedSize.width : 40,
         height: context.proposedSize.height > 0 ? context.proposedSize.height : 40
     )
-    let shapeView = _OpenPeachShapeView(frame: CGRect(origin: .zero, size: size))
+    let (shapeView, reused) = context.reuseOrCreateView(as: _OpenPeachShapeView.self) {
+        _OpenPeachShapeView(frame: CGRect(origin: .zero, size: size))
+    }
+    if reused && (abs(shapeView.bounds.size.width - size.width) > 1e-4 || abs(shapeView.bounds.size.height - size.height) > 1e-4) {
+        shapeView.frame = CGRect(origin: shapeView.frame.origin, size: size)
+    }
     shapeView.configure(
         pathProvider: { rect in shape.path(in: rect).cgPath },
         fillColor: fillColor,
@@ -522,11 +930,21 @@ private func _layoutVStack(
     children: [_RenderedNode],
     alignment: HorizontalAlignment,
     spacing: CGFloat,
-    proposed: CGSize
+    proposed: CGSize,
+    context: _OpenPeachRenderContext
 ) -> _RenderedNode {
-    let container = UIView()
-    container.backgroundColor = .clear
+    let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+        let v = UIView()
+        v.backgroundColor = .clear
+        return v
+    }
     guard !children.isEmpty else {
+        _reconcileSubviews(of: container, desired: [])
+        if !reused {
+            container.frame = .zero
+        } else if container.bounds.size != .zero {
+            container.frame = CGRect(origin: container.frame.origin, size: .zero)
+        }
         return _RenderedNode(view: container, size: .zero)
     }
 
@@ -551,16 +969,21 @@ private func _layoutVStack(
         case .center: x = (containerW - childW) / 2
         case .trailing: x = containerW - childW
         }
-        child.view.frame = CGRect(x: x, y: cursorY, width: childW, height: childH)
-        container.addSubview(child.view)
+        _setFrameIfChanged(child.view, to: CGRect(x: x, y: cursorY, width: childW, height: childH))
         cursorY += childH
         if idx < children.count - 1 {
             cursorY += spacing
         }
     }
 
+    _reconcileSubviews(of: container, desired: children.map(\.view))
+
     let size = CGSize(width: containerW, height: cursorY)
-    container.frame = CGRect(origin: .zero, size: size)
+    if !reused {
+        container.frame = CGRect(origin: .zero, size: size)
+    } else if abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4 {
+        container.frame = CGRect(origin: container.frame.origin, size: size)
+    }
     return _RenderedNode(view: container, size: size, expandsHeight: spacerCount > 0)
 }
 
@@ -569,11 +992,21 @@ private func _layoutHStack(
     children: [_RenderedNode],
     alignment: VerticalAlignment,
     spacing: CGFloat,
-    proposed: CGSize
+    proposed: CGSize,
+    context: _OpenPeachRenderContext
 ) -> _RenderedNode {
-    let container = UIView()
-    container.backgroundColor = .clear
+    let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+        let v = UIView()
+        v.backgroundColor = .clear
+        return v
+    }
     guard !children.isEmpty else {
+        _reconcileSubviews(of: container, desired: [])
+        if !reused {
+            container.frame = .zero
+        } else if container.bounds.size != .zero {
+            container.frame = CGRect(origin: container.frame.origin, size: .zero)
+        }
         return _RenderedNode(view: container, size: .zero)
     }
 
@@ -598,53 +1031,64 @@ private func _layoutHStack(
         case .center, .firstTextBaseline, .lastTextBaseline: y = (containerH - childH) / 2
         case .bottom: y = containerH - childH
         }
-        child.view.frame = CGRect(x: cursorX, y: y, width: childW, height: childH)
-        container.addSubview(child.view)
+        _setFrameIfChanged(child.view, to: CGRect(x: cursorX, y: y, width: childW, height: childH))
         cursorX += childW
         if idx < children.count - 1 {
             cursorX += spacing
         }
     }
 
+    _reconcileSubviews(of: container, desired: children.map(\.view))
+
     let size = CGSize(width: cursorX, height: containerH)
-    container.frame = CGRect(origin: .zero, size: size)
+    if !reused {
+        container.frame = CGRect(origin: .zero, size: size)
+    } else if abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4 {
+        container.frame = CGRect(origin: container.frame.origin, size: size)
+    }
     return _RenderedNode(view: container, size: size, expandsWidth: spacerCount > 0)
 }
 
 extension VStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _flattenNodes(content, context: context.child("VStack"))
-        return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize)
+        return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
     }
 }
 
 extension LazyVStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _flattenNodes(content, context: context.child("LazyVStack"))
-        return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize)
+        return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
     }
 }
 
 extension HStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _flattenNodes(content, context: context.child("HStack"))
-        return _layoutHStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize)
+        return _layoutHStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
     }
 }
 
 extension LazyHStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _flattenNodes(content, context: context.child("LazyHStack"))
-        return _layoutHStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize)
+        return _layoutHStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
     }
 }
 
 extension ZStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _flattenNodes(content, context: context.child("ZStack"))
-        let container = UIView()
-        container.backgroundColor = .clear
-        guard !children.isEmpty else { return _RenderedNode(view: container, size: .zero) }
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView()
+            v.backgroundColor = .clear
+            return v
+        }
+        guard !children.isEmpty else {
+            _reconcileSubviews(of: container, desired: [])
+            return _RenderedNode(view: container, size: .zero)
+        }
 
         let maxW = children.reduce(CGFloat(0)) { max($0, $1.size.width) }
         let maxH = children.reduce(CGFloat(0)) { max($0, $1.size.height) }
@@ -652,11 +1096,215 @@ extension ZStack: _OpenPeachPrimitiveRenderable {
 
         for child in children {
             let origin = _alignedOrigin(childSize: child.size, containerSize: size, alignment: alignment)
-            child.view.frame = CGRect(origin: origin, size: child.size)
-            container.addSubview(child.view)
+            _setFrameIfChanged(child.view, to: CGRect(origin: origin, size: child.size))
         }
-        container.frame = CGRect(origin: .zero, size: size)
+        _reconcileSubviews(of: container, desired: children.map(\.view))
+        if !reused {
+            container.frame = CGRect(origin: .zero, size: size)
+        } else if abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4 {
+            container.frame = CGRect(origin: container.frame.origin, size: size)
+        }
         return _RenderedNode(view: container, size: size)
+    }
+}
+
+// MARK: - 2-Pass SwiftUI Layout Protocol Engine
+
+internal protocol _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(
+        context: _OpenPeachRenderContext,
+        into out: inout [_LayoutSubviewProxy]
+    )
+}
+
+@MainActor
+private func _makeProposalContext(
+    base: _OpenPeachRenderContext,
+    proposal: ProposedViewSize
+) -> _OpenPeachRenderContext {
+    var ctx = base
+    ctx.proposedViewSize = proposal
+    let w: CGFloat
+    if let pw = proposal.width {
+        w = pw.isFinite ? max(0, pw) : (base.proposedSize.width > 0 ? base.proposedSize.width : 10000)
+    } else {
+        w = 0
+    }
+    let h: CGFloat
+    if let ph = proposal.height {
+        h = ph.isFinite ? max(0, ph) : (base.proposedSize.height > 0 ? base.proposedSize.height : 10000)
+    } else {
+        h = 0
+    }
+    ctx.proposedSize = CGSize(width: w, height: h)
+    return ctx
+}
+
+@MainActor
+private func _collectLayoutChildrenOf<V: View>(
+    _ view: V,
+    context: _OpenPeachRenderContext,
+    into out: inout [_LayoutSubviewProxy]
+) {
+    if view is EmptyView {
+        return
+    }
+    if let provider = view as? _OpenPeachLayoutChildProvidable {
+        provider._collectLayoutChildren(context: context, into: &out)
+        return
+    }
+    let idx = out.count
+    let childBase = context
+    let initialCtx = _makeProposalContext(base: childBase, proposal: .unspecified)
+    let initialNode = _renderAnyView(view, context: initialCtx)
+    let proxy = _LayoutSubviewProxy(index: idx, initialNode: initialNode) { proposal in
+        let propCtx = _makeProposalContext(base: childBase, proposal: proposal)
+        return _renderAnyView(view, context: propCtx)
+    }
+    out.append(proxy)
+}
+
+@MainActor
+private func _collectExistentialLayoutChildren(
+    _ v: any View,
+    context: _OpenPeachRenderContext,
+    into out: inout [_LayoutSubviewProxy]
+) {
+    func open<T: View>(_ concrete: T) {
+        _collectLayoutChildrenOf(concrete, context: context, into: &out)
+    }
+    open(v)
+}
+
+extension Group: _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        _collectLayoutChildrenOf(content, context: context.child("Group"), into: &out)
+    }
+}
+
+extension _ConditionalContent: _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        switch storage {
+        case .trueContent(let t):
+            _collectLayoutChildrenOf(t, context: context.child(.branch(true)), into: &out)
+        case .falseContent(let f):
+            _collectLayoutChildrenOf(f, context: context.child(.branch(false)), into: &out)
+        }
+    }
+}
+
+extension _ViewArray: _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        for (idx, v) in views.enumerated() {
+            _collectLayoutChildrenOf(v, context: context.child("arr_\(idx)"), into: &out)
+        }
+    }
+}
+
+extension TupleView: _OpenPeachLayoutChildProvidable {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        let mirror = Mirror(reflecting: value)
+        for (idx, child) in mirror.children.enumerated() {
+            if let v = child.value as? any View {
+                _collectExistentialLayoutChildren(v, context: context.child(.index(idx)), into: &out)
+            }
+        }
+    }
+}
+
+extension ForEach: _OpenPeachLayoutChildProvidable where Content: View {
+    @MainActor func _collectLayoutChildren(context: _OpenPeachRenderContext, into out: inout [_LayoutSubviewProxy]) {
+        var seenKeys: [String: Int] = [:]
+        for element in data {
+            let rawKey = String(describing: element[keyPath: idKeyPath])
+            let occurrence = seenKeys[rawKey, default: 0]
+            seenKeys[rawKey] = occurrence + 1
+            let explicitToken = occurrence == 0 ? "fe:\(rawKey)" : "fe:\(rawKey)#dup\(occurrence)"
+            let childCtx = context.child(.explicitID(explicitToken))
+            _collectLayoutChildrenOf(content(element), context: childCtx, into: &out)
+        }
+    }
+}
+
+extension _LayoutPriorityView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var node = _renderAnyView(content, context: context.child("layoutPriority"))
+        node.layoutPriority = priority
+        return node
+    }
+}
+
+extension _LayoutValueView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var node = _renderAnyView(content, context: context.child("layoutValue"))
+        node.layoutValues[ObjectIdentifier(Key.self)] = value
+        return node
+    }
+}
+
+@MainActor
+internal final class _LayoutHostContainerView: UIView {
+    var layoutCache: Any? = nil
+    var hasLayoutCache: Bool = false
+}
+
+extension _LayoutContainerView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let (container, reused) = context.reuseOrCreateView(as: _LayoutHostContainerView.self) {
+            let v = _LayoutHostContainerView()
+            v.backgroundColor = .clear
+            return v
+        }
+
+        var proxies: [_LayoutSubviewProxy] = []
+        _collectLayoutChildrenOf(content, context: context.child("Layout"), into: &proxies)
+        let subviews = LayoutSubviews(proxies.map { LayoutSubview(proxy: $0) })
+
+        let proposal: ProposedViewSize
+        if let explicitProposal = context.proposedViewSize {
+            proposal = explicitProposal
+        } else if context.proposedSize.width > 0 || context.proposedSize.height > 0 {
+            proposal = ProposedViewSize(context.proposedSize)
+        } else {
+            proposal = .unspecified
+        }
+
+        // 2-pass Layout protocol: makeCache / updateCache -> sizeThatFits -> placeSubviews
+        var cache: L.Cache
+        if reused, container.hasLayoutCache, let existing = container.layoutCache as? L.Cache {
+            cache = existing
+            layout.updateCache(&cache, subviews: subviews)
+        } else {
+            cache = layout.makeCache(subviews: subviews)
+        }
+
+        let rawSize = layout.sizeThatFits(proposal: proposal, subviews: subviews, cache: &cache)
+        let safeW = rawSize.width.isFinite ? max(0, rawSize.width) : 0
+        let safeH = rawSize.height.isFinite ? max(0, rawSize.height) : 0
+        let finalSize = CGSize(width: safeW, height: safeH)
+
+        let bounds = CGRect(origin: .zero, size: finalSize)
+        layout.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &cache)
+
+        container.layoutCache = cache
+        container.hasLayoutCache = true
+
+        // Ensure any unplaced child still has a valid finite frame at bounds.origin
+        for proxy in proxies where !proxy.wasPlaced {
+            proxy.place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
+        }
+
+        _reconcileSubviews(of: container, desired: proxies.map(\.liveView))
+
+        if !reused {
+            container.frame = CGRect(origin: .zero, size: finalSize)
+        } else if abs(container.bounds.size.width - finalSize.width) > 1e-4
+            || abs(container.bounds.size.height - finalSize.height) > 1e-4
+        {
+            container.frame = CGRect(origin: container.frame.origin, size: finalSize)
+        }
+
+        return _RenderedNode(view: container, size: finalSize)
     }
 }
 
@@ -668,18 +1316,31 @@ extension ScrollView: _OpenPeachPrimitiveRenderable {
             width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
             height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
         )
-        let scrollView = UIScrollView(frame: CGRect(origin: .zero, size: viewport))
-        scrollView.showsVerticalScrollIndicator = showsIndicators && axes.contains(.vertical)
-        scrollView.showsHorizontalScrollIndicator = showsIndicators && axes.contains(.horizontal)
+        let (scrollView, reused) = context.reuseOrCreateView(as: UIScrollView.self) {
+            UIScrollView(frame: CGRect(origin: .zero, size: viewport))
+        }
+        if reused && (abs(scrollView.bounds.size.width - viewport.width) > 1e-4 || abs(scrollView.bounds.size.height - viewport.height) > 1e-4) {
+            scrollView.frame = CGRect(origin: scrollView.frame.origin, size: viewport)
+        }
+        let showV = showsIndicators && axes.contains(.vertical)
+        let showH = showsIndicators && axes.contains(.horizontal)
+        if !reused || scrollView.showsVerticalScrollIndicator != showV {
+            scrollView.showsVerticalScrollIndicator = showV
+        }
+        if !reused || scrollView.showsHorizontalScrollIndicator != showH {
+            scrollView.showsHorizontalScrollIndicator = showH
+        }
 
         let childProposal = CGSize(
             width: axes.contains(.horizontal) ? 10000 : viewport.width,
             height: axes.contains(.vertical) ? 10000 : viewport.height
         )
         let childNode = _renderAnyView(content, context: context.child("ScrollView", proposedSize: childProposal))
-        childNode.view.frame = CGRect(origin: .zero, size: childNode.size)
-        scrollView.addSubview(childNode.view)
-        scrollView.contentSize = childNode.size
+        _setFrameIfChanged(childNode.view, to: CGRect(origin: .zero, size: childNode.size))
+        _reconcileSubviews(of: scrollView, desired: [childNode.view])
+        if !reused || scrollView.contentSize != childNode.size {
+            scrollView.contentSize = childNode.size
+        }
         return _RenderedNode(view: scrollView, size: viewport, expandsWidth: true, expandsHeight: true)
     }
 }
@@ -775,7 +1436,7 @@ extension Section: _SectionExtractable, _OpenPeachPrimitiveRenderable where Pare
         if !(footer is EmptyView) {
             nodes.append(_renderAnyView(footer, context: context.child("footer")))
         }
-        return _layoutVStack(children: nodes, alignment: .leading, spacing: 6, proposed: context.proposedSize)
+        return _layoutVStack(children: nodes, alignment: .leading, spacing: 6, proposed: context.proposedSize, context: context)
     }
 }
 
@@ -817,8 +1478,14 @@ extension List: _OpenPeachPrimitiveRenderable {
             }
         }
 
-        let table = _HostedTableView(frame: CGRect(origin: .zero, size: viewport), style: .insetGrouped)
-        table.register(UITableViewCell.self, forCellReuseIdentifier: "SwiftUIRow")
+        let (table, reused) = context.reuseOrCreateView(as: _HostedTableView.self) {
+            let tv = _HostedTableView(frame: CGRect(origin: .zero, size: viewport), style: .insetGrouped)
+            tv.register(UITableViewCell.self, forCellReuseIdentifier: "SwiftUIRow")
+            return tv
+        }
+        if reused && (abs(table.bounds.size.width - viewport.width) > 1e-4 || abs(table.bounds.size.height - viewport.height) > 1e-4) {
+            table.frame = CGRect(origin: table.frame.origin, size: viewport)
+        }
         let ds = _SwiftUIListDataSource(sections: sections)
         table.retainedDataSource = ds
         table.dataSource = ds
@@ -844,7 +1511,7 @@ private final class _HostedNavContainerView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        navController.view.frame = bounds
+        _setFrameIfChanged(navController.view, to: bounds)
         navController.view.layoutIfNeeded()
     }
 }
@@ -872,7 +1539,7 @@ private func _renderNavigationContainer<Root: View>(
         height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
     )
     let navBox = context.stateStore.stateBox(
-        forKey: "\(context.structuralPath)/\(pathKey).navController",
+        forKey: "\(context.structuralID.pathKey)/\(pathKey).navController",
         initialValue: UINavigationController(),
         onInvalidate: context.onInvalidate
     )
@@ -894,14 +1561,16 @@ private func _renderNavigationContainer<Root: View>(
     let renderedRoot = _renderAnyView(rootView, context: innerCtx)
     sink.apply(to: rootVC)
 
-    // Mount rendered root view into rootVC.view
-    for sub in rootVC.view.subviews {
-        sub.removeFromSuperview()
-    }
-    renderedRoot.view.frame = CGRect(origin: .zero, size: renderedRoot.size)
-    rootVC.view.addSubview(renderedRoot.view)
+    // Reconcile rendered root view into rootVC.view in place
+    _setFrameIfChanged(renderedRoot.view, to: CGRect(origin: .zero, size: renderedRoot.size))
+    _reconcileSubviews(of: rootVC.view, desired: [renderedRoot.view])
 
-    let container = _HostedNavContainerView(navController: nav, frame: CGRect(origin: .zero, size: viewport))
+    let (container, reused) = context.reuseOrCreateView(as: _HostedNavContainerView.self) {
+        _HostedNavContainerView(navController: nav, frame: CGRect(origin: .zero, size: viewport))
+    }
+    if reused && (abs(container.bounds.size.width - viewport.width) > 1e-4 || abs(container.bounds.size.height - viewport.height) > 1e-4) {
+        container.frame = CGRect(origin: container.frame.origin, size: viewport)
+    }
     return _RenderedNode(view: container, size: viewport, expandsWidth: true, expandsHeight: true)
 }
 
@@ -911,23 +1580,32 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
         labelCtx.foregroundColor = context.tintColor
         let labelNode = _renderAnyView(label, context: labelCtx)
 
-        let interactive = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: labelNode.size))
-        interactive.backgroundColor = .clear
-        labelNode.view.frame = CGRect(origin: .zero, size: labelNode.size)
-        interactive.addSubview(labelNode.view)
+        let (interactive, reused) = context.reuseOrCreateView(as: _OpenPeachInteractiveView.self) {
+            let v = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: labelNode.size))
+            v.backgroundColor = .clear
+            let tap = UITapGestureRecognizer { [weak v] _ in
+                v?.triggerTap()
+            }
+            v.addGestureRecognizer(tap)
+            return v
+        }
+        if reused && (abs(interactive.bounds.size.width - labelNode.size.width) > 1e-4 || abs(interactive.bounds.size.height - labelNode.size.height) > 1e-4) {
+            interactive.frame = CGRect(origin: interactive.frame.origin, size: labelNode.size)
+        }
+        _setFrameIfChanged(labelNode.view, to: CGRect(origin: .zero, size: labelNode.size))
+        _reconcileSubviews(of: interactive, desired: [labelNode.view])
 
         let nav = context.navigationController
         let destBuilder = destination
-        let pushAction: () -> Void = {
+        let capturedEnvironment = context.environment
+        interactive.onTapAction = {
             MainActor.assumeIsolated {
                 guard let nav else { return }
                 let hostVC = UIHostingController(rootView: destBuilder())
+                hostVC.hostingView._inheritedEnvironment = capturedEnvironment
                 nav.pushViewController(hostVC, animated: true)
             }
         }
-        interactive.onTapAction = pushAction
-        let tap = UITapGestureRecognizer { _ in pushAction() }
-        interactive.addGestureRecognizer(tap)
 
         return _RenderedNode(view: interactive, size: labelNode.size)
     }
@@ -945,30 +1623,40 @@ extension Button: _OpenPeachPrimitiveRenderable {
         let hitH = max(36, labelNode.size.height + 12)
         let size = CGSize(width: hitW, height: hitH)
 
-        let btnView = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: size))
-        btnView.backgroundColor = .clear
-        btnView.isUserInteractionEnabled = context.environment.isEnabled
-        btnView.alpha = context.environment.isEnabled ? 1.0 : 0.4
+        let (btnView, reused) = context.reuseOrCreateView(as: _OpenPeachInteractiveView.self) {
+            let v = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .clear
+            let tap = UITapGestureRecognizer { [weak v] _ in
+                v?.triggerTap()
+            }
+            v.addGestureRecognizer(tap)
+            return v
+        }
+        if reused && (abs(btnView.bounds.size.width - size.width) > 1e-4 || abs(btnView.bounds.size.height - size.height) > 1e-4) {
+            btnView.frame = CGRect(origin: btnView.frame.origin, size: size)
+        }
+        let isEnabled = context.environment.isEnabled
+        if !reused || btnView.isUserInteractionEnabled != isEnabled {
+            btnView.isUserInteractionEnabled = isEnabled
+        }
+        let targetAlpha: CGFloat = isEnabled ? 1.0 : 0.4
+        if !reused || abs(btnView.alpha - targetAlpha) > 1e-5 {
+            btnView.alpha = targetAlpha
+        }
 
-        labelNode.view.frame = CGRect(
+        _setFrameIfChanged(labelNode.view, to: CGRect(
             x: (hitW - labelNode.size.width) / 2,
             y: (hitH - labelNode.size.height) / 2,
             width: labelNode.size.width,
             height: labelNode.size.height
-        )
-        btnView.addSubview(labelNode.view)
+        ))
+        _reconcileSubviews(of: btnView, desired: [labelNode.view])
 
         let handler = action
-        let isEnabled = context.environment.isEnabled
         btnView.onTapAction = {
             guard isEnabled else { return }
             handler()
         }
-        let tap = UITapGestureRecognizer { _ in
-            guard isEnabled else { return }
-            handler()
-        }
-        btnView.addGestureRecognizer(tap)
         return _RenderedNode(view: btnView, size: size)
     }
 }
@@ -976,10 +1664,21 @@ extension Button: _OpenPeachPrimitiveRenderable {
 extension Toggle: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let labelNode = _renderAnyView(label, context: context.child("ToggleLabel"))
-        let uiSwitch = UISwitch(frame: CGRect(origin: .zero, size: UISwitch.defaultSize))
-        uiSwitch.setOn(isOn.wrappedValue, animated: false)
-        uiSwitch.onTintColor = context.tintColor
-        uiSwitch.isEnabled = context.environment.isEnabled
+        let (uiSwitch, switchReused) = context.reuseOrCreateView(
+            for: context.structuralID.child("ToggleSwitch"),
+            as: UISwitch.self
+        ) {
+            UISwitch(frame: CGRect(origin: .zero, size: UISwitch.defaultSize))
+        }
+        if !switchReused || uiSwitch.isOn != isOn.wrappedValue {
+            uiSwitch.setOn(isOn.wrappedValue, animated: false)
+        }
+        if !switchReused || uiSwitch.onTintColor != context.tintColor {
+            uiSwitch.onTintColor = context.tintColor
+        }
+        if !switchReused || uiSwitch.isEnabled != context.environment.isEnabled {
+            uiSwitch.isEnabled = context.environment.isEnabled
+        }
         let binding = isOn
         uiSwitch.onValueChanged = { sw in
             binding.wrappedValue = sw.isOn
@@ -988,24 +1687,30 @@ extension Toggle: _OpenPeachPrimitiveRenderable {
         let spacing: CGFloat = 12
         let w = max(labelNode.size.width + spacing + UISwitch.defaultSize.width, min(context.proposedSize.width, 320))
         let h = max(labelNode.size.height, UISwitch.defaultSize.height)
-        let container = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
-        container.backgroundColor = .clear
+        let size = CGSize(width: w, height: h)
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .clear
+            return v
+        }
+        if reused && (abs(container.bounds.size.width - w) > 1e-4 || abs(container.bounds.size.height - h) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: size)
+        }
 
-        labelNode.view.frame = CGRect(
+        _setFrameIfChanged(labelNode.view, to: CGRect(
             x: 0,
             y: (h - labelNode.size.height) / 2,
             width: labelNode.size.width,
             height: labelNode.size.height
-        )
-        uiSwitch.frame = CGRect(
+        ))
+        _setFrameIfChanged(uiSwitch, to: CGRect(
             x: w - UISwitch.defaultSize.width,
             y: (h - UISwitch.defaultSize.height) / 2,
             width: UISwitch.defaultSize.width,
             height: UISwitch.defaultSize.height
-        )
-        container.addSubview(labelNode.view)
-        container.addSubview(uiSwitch)
-        return _RenderedNode(view: container, size: CGSize(width: w, height: h))
+        ))
+        _reconcileSubviews(of: container, desired: [labelNode.view, uiSwitch])
+        return _RenderedNode(view: container, size: size)
     }
 }
 
@@ -1013,19 +1718,40 @@ extension TextField: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let w = context.proposedSize.width > 0 ? min(context.proposedSize.width, 320) : 220
         let h: CGFloat = 36
-        let box = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
-        box.backgroundColor = .secondarySystemBackground
-        box.layer.cornerRadius = 8
-        box.layer.borderWidth = 0.5
-        box.layer.borderColor = UIColor.separator.cgColor
+        let size = CGSize(width: w, height: h)
+        let (box, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .secondarySystemBackground
+            v.layer.cornerRadius = 8
+            v.layer.borderWidth = 0.5
+            v.layer.borderColor = UIColor.separator.cgColor
+            return v
+        }
+        if reused && (abs(box.bounds.size.width - w) > 1e-4 || abs(box.bounds.size.height - h) > 1e-4) {
+            box.frame = CGRect(origin: box.frame.origin, size: size)
+        }
 
-        let label = UILabel(frame: CGRect(x: 10, y: 0, width: max(0, w - 20), height: h))
+        let (label, labelReused) = context.reuseOrCreateView(
+            for: context.structuralID.child("TextFieldLabel"),
+            as: UILabel.self
+        ) {
+            UILabel(frame: CGRect(x: 10, y: 0, width: max(0, w - 20), height: h))
+        }
+        _setFrameIfChanged(label, to: CGRect(x: 10, y: 0, width: max(0, w - 20), height: h))
         let current = text.wrappedValue
-        label.text = current.isEmpty ? placeholder : current
-        label.textColor = current.isEmpty ? .placeholderText : context.foregroundColor
-        label.font = context.font.uiFont
-        box.addSubview(label)
-        return _RenderedNode(view: box, size: CGSize(width: w, height: h))
+        let targetText = current.isEmpty ? placeholder : current
+        let targetColor: UIColor = current.isEmpty ? .placeholderText : context.foregroundColor
+        if !labelReused || label.text != targetText {
+            label.text = targetText
+        }
+        if !labelReused || label.textColor != targetColor {
+            label.textColor = targetColor
+        }
+        if !labelReused || label.font != context.font.uiFont {
+            label.font = context.font.uiFont
+        }
+        _reconcileSubviews(of: box, desired: [label])
+        return _RenderedNode(view: box, size: size)
     }
 }
 
@@ -1033,19 +1759,40 @@ extension SecureField: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let w = context.proposedSize.width > 0 ? min(context.proposedSize.width, 320) : 220
         let h: CGFloat = 36
-        let box = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
-        box.backgroundColor = .secondarySystemBackground
-        box.layer.cornerRadius = 8
-        box.layer.borderWidth = 0.5
-        box.layer.borderColor = UIColor.separator.cgColor
+        let size = CGSize(width: w, height: h)
+        let (box, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .secondarySystemBackground
+            v.layer.cornerRadius = 8
+            v.layer.borderWidth = 0.5
+            v.layer.borderColor = UIColor.separator.cgColor
+            return v
+        }
+        if reused && (abs(box.bounds.size.width - w) > 1e-4 || abs(box.bounds.size.height - h) > 1e-4) {
+            box.frame = CGRect(origin: box.frame.origin, size: size)
+        }
 
-        let label = UILabel(frame: CGRect(x: 10, y: 0, width: max(0, w - 20), height: h))
+        let (label, labelReused) = context.reuseOrCreateView(
+            for: context.structuralID.child("SecureFieldLabel"),
+            as: UILabel.self
+        ) {
+            UILabel(frame: CGRect(x: 10, y: 0, width: max(0, w - 20), height: h))
+        }
+        _setFrameIfChanged(label, to: CGRect(x: 10, y: 0, width: max(0, w - 20), height: h))
         let current = text.wrappedValue
-        label.text = current.isEmpty ? placeholder : String(repeating: "•", count: current.count)
-        label.textColor = current.isEmpty ? .placeholderText : context.foregroundColor
-        label.font = context.font.uiFont
-        box.addSubview(label)
-        return _RenderedNode(view: box, size: CGSize(width: w, height: h))
+        let targetText = current.isEmpty ? placeholder : String(repeating: "•", count: current.count)
+        let targetColor: UIColor = current.isEmpty ? .placeholderText : context.foregroundColor
+        if !labelReused || label.text != targetText {
+            label.text = targetText
+        }
+        if !labelReused || label.textColor != targetColor {
+            label.textColor = targetColor
+        }
+        if !labelReused || label.font != context.font.uiFont {
+            label.font = context.font.uiFont
+        }
+        _reconcileSubviews(of: box, desired: [label])
+        return _RenderedNode(view: box, size: size)
     }
 }
 
@@ -1053,15 +1800,33 @@ extension ProgressView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let w = context.proposedSize.width > 0 ? min(context.proposedSize.width, 240) : 160
         let h: CGFloat = 6
-        let track = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
-        track.backgroundColor = .systemFill
-        track.layer.cornerRadius = h / 2
-        track.clipsToBounds = true
+        let size = CGSize(width: w, height: h)
+        let (track, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .systemFill
+            v.layer.cornerRadius = h / 2
+            v.clipsToBounds = true
+            return v
+        }
+        if reused && (abs(track.bounds.size.width - w) > 1e-4 || abs(track.bounds.size.height - h) > 1e-4) {
+            track.frame = CGRect(origin: track.frame.origin, size: size)
+        }
         let ratio = value.map { max(0, min(1, $0 / max(0.0001, total))) } ?? 0.5
-        let fill = UIView(frame: CGRect(x: 0, y: 0, width: w * CGFloat(ratio), height: h))
-        fill.backgroundColor = context.tintColor
-        track.addSubview(fill)
-        return _RenderedNode(view: track, size: CGSize(width: w, height: h))
+        let fillRect = CGRect(x: 0, y: 0, width: w * CGFloat(ratio), height: h)
+        let (fill, fillReused) = context.reuseOrCreateView(
+            for: context.structuralID.child("ProgressFill"),
+            as: UIView.self
+        ) {
+            let v = UIView(frame: fillRect)
+            v.backgroundColor = context.tintColor
+            return v
+        }
+        _setFrameIfChanged(fill, to: fillRect)
+        if !fillReused || fill.backgroundColor != context.tintColor {
+            fill.backgroundColor = context.tintColor
+        }
+        _reconcileSubviews(of: track, desired: [fill])
+        return _RenderedNode(view: track, size: size)
     }
 }
 
@@ -1073,10 +1838,16 @@ extension GeometryReader: _OpenPeachPrimitiveRenderable {
         )
         let proxy = GeometryProxy(size: size)
         let child = _renderAnyView(content(proxy), context: context.child("GeometryReader", proposedSize: size))
-        let container = UIView(frame: CGRect(origin: .zero, size: size))
-        container.backgroundColor = .clear
-        child.view.frame = CGRect(origin: .zero, size: child.size)
-        container.addSubview(child.view)
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .clear
+            return v
+        }
+        if reused && (abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: size)
+        }
+        _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
+        _reconcileSubviews(of: container, desired: [child.view])
         return _RenderedNode(view: container, size: size, expandsWidth: true, expandsHeight: true)
     }
 }
@@ -1130,17 +1901,27 @@ extension _FrameModifierView: _OpenPeachPrimitiveRenderable {
         }
 
         let finalSize = CGSize(width: finalW, height: finalH)
-        let container = UIView(frame: CGRect(origin: .zero, size: finalSize))
-        container.backgroundColor = .clear
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: finalSize))
+            v.backgroundColor = .clear
+            return v
+        }
+        if reused && (abs(container.bounds.size.width - finalSize.width) > 1e-4 || abs(container.bounds.size.height - finalSize.height) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: finalSize)
+        }
         let childSize = CGSize(
             width: child.expandsWidth ? finalW : child.size.width,
             height: child.expandsHeight ? finalH : child.size.height
         )
         let origin = _alignedOrigin(childSize: childSize, containerSize: finalSize, alignment: alignment)
-        child.view.frame = CGRect(origin: origin, size: childSize)
+        _setFrameIfChanged(child.view, to: CGRect(origin: origin, size: childSize))
         child.view.layoutIfNeeded()
-        container.addSubview(child.view)
-        return _RenderedNode(view: container, size: finalSize)
+        _reconcileSubviews(of: container, desired: [child.view])
+        var node = _RenderedNode(view: container, size: finalSize)
+        node.layoutPriority = child.layoutPriority
+        node.layoutValues = child.layoutValues
+        node.viewSpacing = child.viewSpacing
+        return node
     }
 }
 
@@ -1155,11 +1936,21 @@ extension _PaddingModifierView: _OpenPeachPrimitiveRenderable {
             width: child.size.width + insets.leading + insets.trailing,
             height: child.size.height + insets.top + insets.bottom
         )
-        let container = UIView(frame: CGRect(origin: .zero, size: finalSize))
-        container.backgroundColor = .clear
-        child.view.frame = CGRect(origin: CGPoint(x: insets.leading, y: insets.top), size: child.size)
-        container.addSubview(child.view)
-        return _RenderedNode(view: container, size: finalSize)
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: finalSize))
+            v.backgroundColor = .clear
+            return v
+        }
+        if reused && (abs(container.bounds.size.width - finalSize.width) > 1e-4 || abs(container.bounds.size.height - finalSize.height) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: finalSize)
+        }
+        _setFrameIfChanged(child.view, to: CGRect(origin: CGPoint(x: insets.leading, y: insets.top), size: child.size))
+        _reconcileSubviews(of: container, desired: [child.view])
+        var node = _RenderedNode(view: container, size: finalSize)
+        node.layoutPriority = child.layoutPriority
+        node.layoutValues = child.layoutValues
+        node.viewSpacing = child.viewSpacing
+        return node
     }
 }
 
@@ -1167,19 +1958,28 @@ extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let child = _renderAnyView(content, context: context.child("bgContent"))
         let bg = _renderAnyView(_background, context: context.child("bg", proposedSize: child.size))
-        let container = UIView(frame: CGRect(origin: .zero, size: child.size))
-        container.backgroundColor = .clear
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: child.size))
+            v.backgroundColor = .clear
+            return v
+        }
+        if reused && (abs(container.bounds.size.width - child.size.width) > 1e-4 || abs(container.bounds.size.height - child.size.height) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: child.size)
+        }
         let bgSize = CGSize(
             width: bg.expandsWidth ? child.size.width : bg.size.width,
             height: bg.expandsHeight ? child.size.height : bg.size.height
         )
         let bgOrigin = _alignedOrigin(childSize: bgSize, containerSize: child.size, alignment: alignment)
-        bg.view.frame = CGRect(origin: bgOrigin, size: bgSize)
+        _setFrameIfChanged(bg.view, to: CGRect(origin: bgOrigin, size: bgSize))
         bg.view.layoutIfNeeded()
-        child.view.frame = CGRect(origin: .zero, size: child.size)
-        container.addSubview(bg.view)
-        container.addSubview(child.view)
-        return _RenderedNode(view: container, size: child.size)
+        _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
+        _reconcileSubviews(of: container, desired: [bg.view, child.view])
+        var node = _RenderedNode(view: container, size: child.size)
+        node.layoutPriority = child.layoutPriority
+        node.layoutValues = child.layoutValues
+        node.viewSpacing = child.viewSpacing
+        return node
     }
 }
 
@@ -1187,19 +1987,28 @@ extension _OverlayModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let child = _renderAnyView(content, context: context.child("ovContent"))
         let ov = _renderAnyView(overlay, context: context.child("ov", proposedSize: child.size))
-        let container = UIView(frame: CGRect(origin: .zero, size: child.size))
-        container.backgroundColor = .clear
-        child.view.frame = CGRect(origin: .zero, size: child.size)
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: child.size))
+            v.backgroundColor = .clear
+            return v
+        }
+        if reused && (abs(container.bounds.size.width - child.size.width) > 1e-4 || abs(container.bounds.size.height - child.size.height) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: child.size)
+        }
+        _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
         let ovSize = CGSize(
             width: ov.expandsWidth ? child.size.width : ov.size.width,
             height: ov.expandsHeight ? child.size.height : ov.size.height
         )
         let ovOrigin = _alignedOrigin(childSize: ovSize, containerSize: child.size, alignment: alignment)
-        ov.view.frame = CGRect(origin: ovOrigin, size: ovSize)
+        _setFrameIfChanged(ov.view, to: CGRect(origin: ovOrigin, size: ovSize))
         ov.view.layoutIfNeeded()
-        container.addSubview(child.view)
-        container.addSubview(ov.view)
-        return _RenderedNode(view: container, size: child.size)
+        _reconcileSubviews(of: container, desired: [child.view, ov.view])
+        var node = _RenderedNode(view: container, size: child.size)
+        node.layoutPriority = child.layoutPriority
+        node.layoutValues = child.layoutValues
+        node.viewSpacing = child.viewSpacing
+        return node
     }
 }
 
@@ -1359,22 +2168,35 @@ private func _attachTransitionAnimations(
 
 extension _LayerModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let child = _renderAnyView(content, context: context.child("layerMod"))
+        var child = _renderAnyView(content, context: context.child("layerMod"))
+        let layer = child.view.layer
+        let path = context.structuralID.pathKey
+        let prev = context.stateStore.layerSnapshots[path]
+
+        // Sample presentation/previous state BEFORE mutating the reused layer's model properties.
+        let sampledPres = (prev != nil && context.activeAnimation != nil) ? prev?.lastLayer?.presentation() : nil
+        let fromOpacity = sampledPres?.opacity ?? prev?.opacity ?? layer.opacity
+        let fromTransform = (sampledPres != nil && _isTransformFinite(sampledPres!.transform))
+            ? sampledPres!.transform
+            : (prev?.transform ?? layer.transform)
+        let fromCornerRadius = sampledPres?.cornerRadius ?? prev?.cornerRadius ?? layer.cornerRadius
+        let fromBorderWidth = sampledPres?.borderWidth ?? prev?.borderWidth ?? layer.borderWidth
+        let fromZPosition = sampledPres?.zPosition ?? prev?.zPosition ?? layer.zPosition
+
+        if let transformEffect {
+            let base = child.accumulatedTransform ?? .identity
+            let nextAffine = transformEffect(base)
+            child.accumulatedTransform = nextAffine
+            let next3D = CATransform3DMakeAffineTransform(nextAffine)
+            if _transformsDiffer(layer.transform, next3D) {
+                layer.transform = next3D
+            }
+        }
         applyToView(child.view, child.size)
 
-        let path = context.structuralPath
-        let layer = child.view.layer
         var activeKeys: Set<String> = []
 
-        if let prev = context.stateStore.layerSnapshots[path],
-           let anim = context.activeAnimation {
-            let pres = prev.lastLayer?.presentation()
-            let fromOpacity = pres?.opacity ?? prev.opacity
-            let fromTransform = (pres != nil && _isTransformFinite(pres!.transform)) ? pres!.transform : prev.transform
-            let fromCornerRadius = pres?.cornerRadius ?? prev.cornerRadius
-            let fromBorderWidth = pres?.borderWidth ?? prev.borderWidth
-            let fromZPosition = pres?.zPosition ?? prev.zPosition
-
+        if let prev, let anim = context.activeAnimation {
             if abs(fromOpacity - layer.opacity) > 1e-5 {
                 let key = "swiftui.opacity"
                 if prev.activeKeys.contains(key) {
@@ -1446,16 +2268,19 @@ extension _LayerModifierView: _OpenPeachPrimitiveRenderable {
             }
         }
 
-        context.stateStore.layerSnapshots[path] = _LayerAnimSnapshot(
-            opacity: layer.opacity,
-            transform: layer.transform,
-            cornerRadius: layer.cornerRadius,
-            borderWidth: layer.borderWidth,
-            zPosition: layer.zPosition,
-            position: layer.position,
-            bounds: layer.bounds,
-            lastLayer: layer,
-            activeKeys: activeKeys
+        context.stateStore.recordLayerSnapshot(
+            _LayerAnimSnapshot(
+                opacity: layer.opacity,
+                transform: layer.transform,
+                cornerRadius: layer.cornerRadius,
+                borderWidth: layer.borderWidth,
+                zPosition: layer.zPosition,
+                position: layer.position,
+                bounds: layer.bounds,
+                lastLayer: layer,
+                activeKeys: activeKeys
+            ),
+            forKey: path
         )
         return child
     }
@@ -1463,14 +2288,14 @@ extension _LayerModifierView: _OpenPeachPrimitiveRenderable {
 
 extension _AnimationModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let key = "\(context.structuralPath)#animValue"
+        let key = "\(context.structuralID.pathKey)#animValue"
         var next = context.child("animValue")
         if let prev = context.stateStore.animationValues[key] as? Value {
             if prev != value {
                 next.activeAnimation = animation
             }
         }
-        context.stateStore.animationValues[key] = value
+        context.stateStore.recordAnimationValue(value, forKey: key)
         return _renderAnyView(content, context: next)
     }
 }
@@ -1550,30 +2375,102 @@ extension _OpenPeachTimelineView: _OpenPeachPrimitiveRenderable {
     }
 }
 
+extension _OpenPeachCanvas: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let fallbackW = (context.proposedSize.width.isFinite && context.proposedSize.width > 0)
+            ? context.proposedSize.width
+            : UIScreen.main.bounds.width
+        let fallbackH = (context.proposedSize.height.isFinite && context.proposedSize.height > 0)
+            ? context.proposedSize.height
+            : UIScreen.main.bounds.height
+
+        let resolvedW: CGFloat
+        let resolvedH: CGFloat
+        if let prop = context.proposedViewSize {
+            if let w = prop.width {
+                resolvedW = w.isFinite ? max(0, w) : max(0, fallbackW)
+            } else {
+                resolvedW = 10
+            }
+            if let h = prop.height {
+                resolvedH = h.isFinite ? max(0, h) : max(0, fallbackH)
+            } else {
+                resolvedH = 10
+            }
+        } else {
+            resolvedW = context.proposedSize.width.isFinite ? max(0, context.proposedSize.width) : fallbackW
+            resolvedH = context.proposedSize.height.isFinite ? max(0, context.proposedSize.height) : fallbackH
+        }
+        let size = CGSize(
+            width: resolvedW.isFinite ? max(0, resolvedW) : 0,
+            height: resolvedH.isFinite ? max(0, resolvedH) : 0
+        )
+
+        let (view, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .clear
+            v.clipsToBounds = true
+            return v
+        }
+        if reused && (abs(view.bounds.size.width - size.width) > 1e-4 || abs(view.bounds.size.height - size.height) > 1e-4) {
+            view.frame = CGRect(origin: view.frame.origin, size: size)
+        }
+        view.isOpaque = opaque
+
+        let buffer = GraphicsContext._GraphicsContextBuffer()
+        var ctx = GraphicsContext(clipBoundingRect: CGRect(origin: .zero, size: size), buffer: buffer)
+        renderer(&ctx, size)
+        view.layer.openPeachContent = buffer.commands.isEmpty ? .none : .canvas(buffer.commands)
+        return _RenderedNode(view: view, size: size, expandsWidth: true, expandsHeight: true)
+    }
+}
+
 extension _ClipShapeModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let child = _renderAnyView(content, context: context)
-        let maskLayer = CAShapeLayer()
         let rect = CGRect(origin: .zero, size: child.size)
-        maskLayer.frame = rect
+        let maskLayer: CAShapeLayer
+        if let existing = child.view.layer.mask as? CAShapeLayer {
+            maskLayer = existing
+        } else {
+            maskLayer = CAShapeLayer()
+            child.view.layer.mask = maskLayer
+        }
+        if maskLayer.frame != rect {
+            maskLayer.frame = rect
+        }
         maskLayer.path = shape.path(in: rect).cgPath
-        child.view.layer.mask = maskLayer
-        child.view.clipsToBounds = true
+        if !child.view.clipsToBounds {
+            child.view.clipsToBounds = true
+        }
         return child
     }
 }
 
 extension _TapGestureModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let child = _renderAnyView(content, context: context)
-        let wrapper = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: child.size))
-        wrapper.backgroundColor = .clear
-        child.view.frame = CGRect(origin: .zero, size: child.size)
-        wrapper.addSubview(child.view)
+        let child = _renderAnyView(content, context: context.child("tapGesture"))
+        let requiredTaps = max(1, count)
+        let (wrapper, reused) = context.reuseOrCreateView(as: _OpenPeachInteractiveView.self) {
+            let v = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: child.size))
+            v.backgroundColor = .clear
+            let tap = UITapGestureRecognizer { [weak v] _ in
+                v?.triggerTap()
+            }
+            tap.numberOfTapsRequired = requiredTaps
+            v.addGestureRecognizer(tap)
+            return v
+        }
+        if reused && (abs(wrapper.bounds.size.width - child.size.width) > 1e-4 || abs(wrapper.bounds.size.height - child.size.height) > 1e-4) {
+            wrapper.frame = CGRect(origin: wrapper.frame.origin, size: child.size)
+        }
+        if let tap = wrapper.gestureRecognizers?.first(where: { $0 is UITapGestureRecognizer }) as? UITapGestureRecognizer,
+           tap.numberOfTapsRequired != requiredTaps {
+            tap.numberOfTapsRequired = requiredTaps
+        }
+        _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
+        _reconcileSubviews(of: wrapper, desired: [child.view])
         wrapper.onTapAction = action
-        let tap = UITapGestureRecognizer { _ in action() }
-        tap.numberOfTapsRequired = max(1, count)
-        wrapper.addGestureRecognizer(tap)
         return _RenderedNode(view: wrapper, size: child.size)
     }
 }
@@ -1604,9 +2501,13 @@ extension _SheetModifierView: _OpenPeachPrimitiveRenderable {
         let base = _renderAnyView(content, context: context.child("sheetBase"))
         guard isPresented.wrappedValue else { return base }
 
-        let container = UIView(frame: CGRect(origin: .zero, size: base.size))
-        base.view.frame = CGRect(origin: .zero, size: base.size)
-        container.addSubview(base.view)
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            UIView(frame: CGRect(origin: .zero, size: base.size))
+        }
+        if reused && (abs(container.bounds.size.width - base.size.width) > 1e-4 || abs(container.bounds.size.height - base.size.height) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: base.size)
+        }
+        _setFrameIfChanged(base.view, to: CGRect(origin: .zero, size: base.size))
 
         var sheetCtx = context.child("sheet", proposedSize: base.size)
         let binding = isPresented
@@ -1614,13 +2515,22 @@ extension _SheetModifierView: _OpenPeachPrimitiveRenderable {
             binding.wrappedValue = false
         }
         let sheetNode = _renderAnyView(sheetContent(), context: sheetCtx)
-        let sheetWrapper = UIView(frame: CGRect(origin: .zero, size: base.size))
-        sheetWrapper.backgroundColor = .systemBackground
-        sheetWrapper.layer.cornerRadius = 16
-        sheetWrapper.clipsToBounds = true
-        sheetNode.view.frame = CGRect(origin: .zero, size: sheetNode.size)
-        sheetWrapper.addSubview(sheetNode.view)
-        container.addSubview(sheetWrapper)
+        let (sheetWrapper, wrapperReused) = context.reuseOrCreateView(
+            for: context.structuralID.child("sheetWrapper"),
+            as: UIView.self
+        ) {
+            let v = UIView(frame: CGRect(origin: .zero, size: base.size))
+            v.backgroundColor = .systemBackground
+            v.layer.cornerRadius = 16
+            v.clipsToBounds = true
+            return v
+        }
+        if wrapperReused && (abs(sheetWrapper.bounds.size.width - base.size.width) > 1e-4 || abs(sheetWrapper.bounds.size.height - base.size.height) > 1e-4) {
+            sheetWrapper.frame = CGRect(origin: sheetWrapper.frame.origin, size: base.size)
+        }
+        _setFrameIfChanged(sheetNode.view, to: CGRect(origin: .zero, size: sheetNode.size))
+        _reconcileSubviews(of: sheetWrapper, desired: [sheetNode.view])
+        _reconcileSubviews(of: container, desired: [base.view, sheetWrapper])
         return _RenderedNode(view: container, size: base.size)
     }
 }
@@ -1628,7 +2538,8 @@ extension _SheetModifierView: _OpenPeachPrimitiveRenderable {
 // MARK: - _UIHostingView<Content: View>
 
 /// Clean-room `_UIHostingView` that renders a SwiftUI view hierarchy directly into UIKit views
-/// and `CALayer`s (committed via `CATransaction.flush()`, with zero JSON serialization).
+/// and `CALayer`s (committed via `CATransaction.flush()`, with zero JSON serialization),
+/// reconciling subtrees in place by structural + explicit identity (`StructuralID`).
 @MainActor
 open class _UIHostingView<Content: View>: UIView {
     public var rootView: Content {
@@ -1638,12 +2549,17 @@ open class _UIHostingView<Content: View>: UIView {
     }
 
     internal let _stateStore = _OpenPeachStateStore()
+    internal let _reconciler = _ViewReconciler()
     internal weak var _hostingController: UIViewController?
+    internal var _inheritedEnvironment: EnvironmentValues? = nil
     private var _needsRender: Bool = true
+    private var _needsFullRender: Bool = true
+    private var _dirtyObservationIDs: Set<StructuralID> = []
     private var _renderedRootView: UIView?
     private var _pendingAnimation: Animation?
     private var _hasPendingAnimation: Bool = false
     public private(set) var renderCount: Int = 0
+    public private(set) var lastReconciliationMetrics = _ReconciliationMetrics()
 
     public init(rootView: Content) {
         self.rootView = rootView
@@ -1657,6 +2573,17 @@ open class _UIHostingView<Content: View>: UIView {
             _pendingAnimation = _OpenPeachAnimationTransactionStack.shared.currentAnimation
             _hasPendingAnimation = true
         }
+        _needsFullRender = true
+        _needsRender = true
+        setNeedsLayout()
+    }
+
+    internal func _invalidateSubtree(_ id: StructuralID) {
+        if _OpenPeachAnimationTransactionStack.shared.isActive {
+            _pendingAnimation = _OpenPeachAnimationTransactionStack.shared.currentAnimation
+            _hasPendingAnimation = true
+        }
+        _dirtyObservationIDs.insert(id)
         _needsRender = true
         setNeedsLayout()
     }
@@ -1667,7 +2594,7 @@ open class _UIHostingView<Content: View>: UIView {
             _renderTree()
         } else if let rendered = _renderedRootView {
             let origin = _alignedOrigin(childSize: rendered.frame.size, containerSize: bounds.size, alignment: .center)
-            rendered.frame = CGRect(origin: origin, size: rendered.frame.size)
+            _setFrameIfChanged(rendered, to: CGRect(origin: origin, size: rendered.frame.size))
             rendered.layoutIfNeeded()
         }
     }
@@ -1678,7 +2605,10 @@ open class _UIHostingView<Content: View>: UIView {
             sink: nil,
             activeAnimation: nil,
             isInitialRender: renderCount == 0,
-            transitionSink: nil
+            transitionSink: nil,
+            reconciler: nil,
+            isFullRender: true,
+            dirtyObservationIDs: []
         )
         let node = _renderAnyView(rootView, context: context)
         return node.size
@@ -1697,14 +2627,19 @@ open class _UIHostingView<Content: View>: UIView {
         sink: _NavigationMetadataSink?,
         activeAnimation: Animation?,
         isInitialRender: Bool,
-        transitionSink: _TransitionRenderSink?
+        transitionSink: _TransitionRenderSink?,
+        reconciler: _ViewReconciler?,
+        isFullRender: Bool,
+        dirtyObservationIDs: Set<StructuralID>
     ) -> _OpenPeachRenderContext {
-        var env = EnvironmentValues()
-        env.colorScheme = traitCollection.userInterfaceStyle == .dark ? .dark : .light
+        var env = _inheritedEnvironment ?? EnvironmentValues()
+        if _inheritedEnvironment == nil {
+            env.colorScheme = traitCollection.userInterfaceStyle == .dark ? .dark : .light
+        }
         return _OpenPeachRenderContext(
             stateStore: _stateStore,
             environment: env,
-            structuralPath: "root",
+            structuralID: .root,
             proposedSize: proposedSize,
             font: .body,
             foregroundColor: .label,
@@ -1714,16 +2649,27 @@ open class _UIHostingView<Content: View>: UIView {
             onInvalidate: { [weak self] in
                 self?._invalidateTree()
             },
+            onSubtreeInvalidate: { [weak self] id in
+                self?._invalidateSubtree(id)
+            },
+            isFullRender: isFullRender,
+            dirtyObservationIDs: dirtyObservationIDs,
             navigationController: _hostingController?.navigationController,
             navigationSink: sink,
             activeAnimation: activeAnimation,
             isInitialRender: isInitialRender,
-            transitionSink: transitionSink
+            transitionSink: transitionSink,
+            reconciler: reconciler
         )
     }
 
     private func _renderTree() {
         _needsRender = false
+        let pendingDirtyIDs = _dirtyObservationIDs
+        let isFull = _needsFullRender || pendingDirtyIDs.isEmpty || renderCount == 0
+        _needsFullRender = false
+        _dirtyObservationIDs.removeAll(keepingCapacity: true)
+
         let renderAnim: Animation?
         if _hasPendingAnimation {
             renderAnim = _pendingAnimation
@@ -1753,8 +2699,7 @@ open class _UIHostingView<Content: View>: UIView {
         }
         for path in finishedPaths {
             if let rec = _stateStore.exitingTransitions.removeValue(forKey: path) {
-                rec.view.layer.removeAllAnimations()
-                rec.view.removeFromSuperview()
+                _destroyViewSubtree(rec.view)
             }
         }
 
@@ -1767,21 +2712,20 @@ open class _UIHostingView<Content: View>: UIView {
             sink: sink,
             activeAnimation: renderAnim,
             isInitialRender: renderCount == 0,
-            transitionSink: transitionSink
+            transitionSink: transitionSink,
+            reconciler: _reconciler,
+            isFullRender: isFull,
+            dirtyObservationIDs: isFull ? [] : pendingDirtyIDs
         )
 
-        _renderedRootView?.removeFromSuperview()
+        _reconciler.beginPass()
+        _stateStore.beginRenderPass()
+
         let node = _renderAnyView(rootView, context: context)
 
         if let vc = _hostingController {
             sink.apply(to: vc)
         }
-
-        let origin = _alignedOrigin(childSize: node.size, containerSize: targetSize, alignment: .center)
-        node.view.frame = CGRect(origin: origin, size: node.size)
-        addSubview(node.view)
-        node.view.layoutIfNeeded()
-        _renderedRootView = node.view
 
         // Reconcile removed transitions: cancel any in-flight insertion animations cleanly,
         // and if an animation is active, attach removal animations and track exiting view.
@@ -1810,15 +2754,33 @@ open class _UIHostingView<Content: View>: UIView {
                         activeKeys: remKeys
                     )
                 } else {
-                    prevRec.view.layer.removeAllAnimations()
-                    prevRec.view.removeFromSuperview()
+                    _destroyViewSubtree(prevRec.view)
                 }
             } else {
-                prevRec.view.layer.removeAllAnimations()
-                prevRec.view.removeFromSuperview()
+                _destroyViewSubtree(prevRec.view)
             }
         }
         _stateStore.mountedTransitions = transitionSink.mounted
+
+        // Preserve any active exiting transition view subtrees during reconciliation & eviction.
+        var exitingViewIDs: Set<ObjectIdentifier> = []
+        for (_, rec) in _stateStore.exitingTransitions {
+            _collectViewSubtreeIDs(rec.view, into: &exitingViewIDs)
+        }
+
+        let origin = _alignedOrigin(childSize: node.size, containerSize: targetSize, alignment: .center)
+        _setFrameIfChanged(node.view, to: CGRect(origin: origin, size: node.size))
+        _reconcileSubviews(of: self, desired: [node.view], preserve: exitingViewIDs)
+        node.view.layoutIfNeeded()
+        _renderedRootView = node.view
+
+        // Deterministic eviction of unmounted state boxes, Combine subscriptions, and UIViews/CALayers.
+        let stateEviction = _stateStore.endRenderPass()
+        var metrics = _reconciler.endPass(preservingViews: exitingViewIDs)
+        metrics.evictedStateBoxCount = stateEviction.evictedBoxes
+        metrics.cancelledSubscriptionCount = stateEviction.cancelledSubscriptions
+        metrics.cancelledObservationCount = stateEviction.cancelledObservations
+        lastReconciliationMetrics = metrics
 
         renderCount += 1
     }

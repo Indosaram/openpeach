@@ -64,6 +64,22 @@
  *                                      (OP_IMAGE_RENDERING_*), COLOR tint
  *                               PATH   shape
  *                               VECTOR u32 shape_count, shape_count x shape (recorded draw(_:))
+ *                               CANVAS u32 cmd_count, cmd_count x vcmd (SwiftUI Canvas / GraphicsContext,
+ *                                      added in version 1.1). Each vcmd starts with u32 op (OP_VCMD_*):
+ *                                        SAVE          (no payload)
+ *                                        RESTORE       (no payload)
+ *                                        TRANSFORM     6 x f64 (a, b, c, d, tx, ty)
+ *                                        CLIP_PATH     u32 fill_rule, u32 clip_flags (OP_CLIP_FLAG_*), path
+ *                                        SET_OPACITY   f64 opacity
+ *                                        SET_BLEND_MODE u32 blend_mode (GraphicsContext.BlendMode rawValue)
+ *                                        FILL_PATH     COLOR fill, u32 fill_rule, path
+ *                                        STROKE_PATH   COLOR stroke, f64 line_width, u32 line_cap,
+ *                                                      u32 line_join, f64 miter_limit, f64 dash_phase,
+ *                                                      u32 dash_count, dash_count x f64, path
+ *                                        DRAW_TEXT     RECT rect (x, y, w, h), text
+ *                                        DRAW_IMAGE    u32 image_id, u32 rendering_mode, COLOR tint,
+ *                                                      RECT rect (x, y, w, h)
+ *                                        SAVE_LAYER    f64 opacity, u32 blend_mode
  *   OP_CODE_ADD_ANIMATION     u32 layer_id, string key, u16 field_id, u8 component (OP_COMPONENT_*),
  *                             u8 kind (OP_ANIM_*), u32 flags (OP_ANIM_FLAG_*), u32 fill_mode,
  *                             u32 calculation_mode, f64 begin_time (absolute op_clock_now seconds;
@@ -93,7 +109,7 @@ extern "C" {
 /* Buffer header */
 #define OP_COMMIT_MAGIC 0x4D43504Fu
 #define OP_COMMIT_VERSION_MAJOR 1
-#define OP_COMMIT_VERSION_MINOR 0
+#define OP_COMMIT_VERSION_MINOR 1
 #define OP_COMMIT_LITTLE_ENDIAN 1
 #define OP_COMMIT_ALIGNMENT 4
 #define OP_COMMIT_HEADER_SIZE 24
@@ -224,6 +240,23 @@ extern "C" {
 #define OP_CONTENT_IMAGE 2
 #define OP_CONTENT_PATH 3
 #define OP_CONTENT_VECTOR 4
+#define OP_CONTENT_CANVAS 5
+
+/* Canvas vector command opcodes (OP_CONTENT_CANVAS, version 1.1) */
+#define OP_VCMD_SAVE 1
+#define OP_VCMD_RESTORE 2
+#define OP_VCMD_TRANSFORM 3
+#define OP_VCMD_CLIP_PATH 4
+#define OP_VCMD_SET_OPACITY 5
+#define OP_VCMD_SET_BLEND_MODE 6
+#define OP_VCMD_FILL_PATH 7
+#define OP_VCMD_STROKE_PATH 8
+#define OP_VCMD_DRAW_TEXT 9
+#define OP_VCMD_DRAW_IMAGE 10
+#define OP_VCMD_SAVE_LAYER 11
+
+/* Clip flags for OP_VCMD_CLIP_PATH */
+#define OP_CLIP_FLAG_INVERSE 1
 
 /* Image rendering mode (UIImage.RenderingMode subset) */
 #define OP_IMAGE_RENDERING_ORIGINAL 0

@@ -62,6 +62,8 @@ function mirrorDefines(): Map<string, number | string> {
     OP_CORNER_: format.OP_CORNER,
     OP_GRAVITY_: format.OP_GRAVITY,
     OP_CONTENT_: format.OP_CONTENT,
+    OP_VCMD_: format.OP_VCMD,
+    OP_CLIP_FLAG_: format.OP_CLIP_FLAG,
     OP_IMAGE_RENDERING_: format.OP_IMAGE_RENDERING,
     OP_PATH_: format.OP_PATH,
     OP_FILL_RULE_: format.OP_FILL_RULE,

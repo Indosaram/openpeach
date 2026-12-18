@@ -1,6 +1,7 @@
 import Combine
 import CoreGraphics
 import Foundation
+@_exported import OpenPeachObservation
 import QuartzCore
 import UIKit
 
@@ -69,17 +70,293 @@ internal final class _ExitingTransitionRecord {
     }
 }
 
+// MARK: - Structural Identity
+
+/// Canonical structural + explicit view identity used by `_UIHostingView` reconciliation,
+/// `_OpenPeachStateStore` keying, and downstream Layout/Observation subsystems.
+public struct StructuralID: Hashable, Sendable, CustomStringConvertible {
+    public enum Segment: Hashable, Sendable, CustomStringConvertible {
+        case root
+        case type(String)
+        case index(Int)
+        case branch(Bool)
+        case tag(String)
+        case explicitID(String)
+
+        public var description: String {
+            switch self {
+            case .root: return "root"
+            case .type(let s): return s
+            case .index(let i): return "t\(i)"
+            case .branch(let b): return b ? "true" : "false"
+            case .tag(let s): return s
+            case .explicitID(let id): return "#\(id)"
+            }
+        }
+    }
+
+    public let segments: [Segment]
+    public let pathKey: String
+
+    public static let root = StructuralID(segments: [.root])
+
+    public init(segments: [Segment]) {
+        self.segments = segments
+        var result = ""
+        for (i, seg) in segments.enumerated() {
+            if i == 0 {
+                result = seg.description
+            } else if case .explicitID = seg {
+                result += seg.description
+            } else {
+                result += "/\(seg.description)"
+            }
+        }
+        self.pathKey = result
+    }
+
+    public func appending(_ segment: Segment) -> StructuralID {
+        var next = segments
+        next.append(segment)
+        return StructuralID(segments: next)
+    }
+
+    public func child(_ name: String) -> StructuralID {
+        appending(.tag(name))
+    }
+
+    public func explicit(_ id: String) -> StructuralID {
+        appending(.explicitID(id))
+    }
+
+    /// Returns `true` when `self` is an ancestor of (or identical to) `other` in structural path space.
+    public func isPrefix(of other: StructuralID) -> Bool {
+        guard segments.count <= other.segments.count else { return false }
+        for idx in 0..<segments.count {
+            if segments[idx] != other.segments[idx] { return false }
+        }
+        return true
+    }
+
+    public var description: String { pathKey }
+}
+
+internal struct _SubtreeFootprint {
+    var boxKeys: Set<String> = []
+    var subscriptionKeys: Set<String> = []
+    var layerSnapshotKeys: Set<String> = []
+    var animationValueKeys: Set<String> = []
+    var timelineDriverKeys: Set<String> = []
+    var observationIDs: Set<StructuralID> = []
+    var cachedSubtreeIDs: Set<StructuralID> = []
+
+    mutating func merge(_ other: _SubtreeFootprint) {
+        boxKeys.formUnion(other.boxKeys)
+        subscriptionKeys.formUnion(other.subscriptionKeys)
+        layerSnapshotKeys.formUnion(other.layerSnapshotKeys)
+        animationValueKeys.formUnion(other.animationValueKeys)
+        timelineDriverKeys.formUnion(other.timelineDriverKeys)
+        observationIDs.formUnion(other.observationIDs)
+        cachedSubtreeIDs.formUnion(other.cachedSubtreeIDs)
+    }
+}
+
+@MainActor
+internal struct _CachedSubtreeEntry {
+    let viewType: ObjectIdentifier
+    let proposedSize: CGSize
+    let node: _RenderedNode
+    let footprint: _SubtreeFootprint
+}
+
 @MainActor
 internal final class _OpenPeachStateStore {
     private var boxes: [String: AnyObject] = [:]
     private var subscriptions: [String: AnyCancellable] = [:]
+    private var observedObjectIds: [String: ObjectIdentifier] = [:]
+    private var observationTokens: [StructuralID: OpenPeachObservationToken] = [:]
+    private var cachedSubtrees: [StructuralID: _CachedSubtreeEntry] = [:]
     internal var layerSnapshots: [String: _LayerAnimSnapshot] = [:]
     internal var animationValues: [String: Any] = [:]
     internal var mountedTransitions: [String: _MountedTransitionRecord] = [:]
     internal var exitingTransitions: [String: _ExitingTransitionRecord] = [:]
     internal var timelineDrivers: [String: _TimelineViewDriver] = [:]
 
+    private var isTrackingRenderPass: Bool = false
+    private var activeBoxKeys: Set<String> = []
+    private var activeSubscriptionKeys: Set<String> = []
+    private var activeLayerSnapshotKeys: Set<String> = []
+    private var activeAnimationValueKeys: Set<String> = []
+    private var activeTimelineDriverKeys: Set<String> = []
+    private var activeObservationIDs: Set<StructuralID> = []
+    private var activeCachedSubtreeIDs: Set<StructuralID> = []
+    private var footprintStack: [_SubtreeFootprint] = []
+
+    internal var stateBoxCount: Int { boxes.count }
+    internal var activeSubscriptionCount: Int { subscriptions.count }
+    internal var activeObservationCount: Int { observationTokens.count }
+    internal var cachedSubtreeCount: Int { cachedSubtrees.count }
+    internal var stateBoxKeys: Set<String> { Set(boxes.keys) }
+    internal var subscriptionKeys: Set<String> { Set(subscriptions.keys) }
+
+    internal func hasStateBox(forKey key: String) -> Bool {
+        boxes[key] != nil
+    }
+
+    internal func hasSubscription(forKey key: String) -> Bool {
+        subscriptions[key] != nil
+    }
+
+    internal func hasObservationToken(for id: StructuralID) -> Bool {
+        observationTokens[id] != nil
+    }
+
+    func beginSubtreeScope() {
+        footprintStack.append(_SubtreeFootprint())
+    }
+
+    func endSubtreeScope() -> _SubtreeFootprint {
+        guard let finished = footprintStack.popLast() else {
+            return _SubtreeFootprint()
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].merge(finished)
+        }
+        return finished
+    }
+
+    func markSubtreeActive(footprint: _SubtreeFootprint, rootID: StructuralID) {
+        if isTrackingRenderPass {
+            activeBoxKeys.formUnion(footprint.boxKeys)
+            activeSubscriptionKeys.formUnion(footprint.subscriptionKeys)
+            activeLayerSnapshotKeys.formUnion(footprint.layerSnapshotKeys)
+            activeAnimationValueKeys.formUnion(footprint.animationValueKeys)
+            activeTimelineDriverKeys.formUnion(footprint.timelineDriverKeys)
+            activeObservationIDs.formUnion(footprint.observationIDs)
+            activeObservationIDs.insert(rootID)
+            activeCachedSubtreeIDs.formUnion(footprint.cachedSubtreeIDs)
+            activeCachedSubtreeIDs.insert(rootID)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].merge(footprint)
+            footprintStack[footprintStack.count - 1].observationIDs.insert(rootID)
+            footprintStack[footprintStack.count - 1].cachedSubtreeIDs.insert(rootID)
+        }
+    }
+
+    func replaceObservationToken(
+        for id: StructuralID,
+        onTrigger: @escaping @Sendable () -> Void
+    ) -> OpenPeachObservationToken {
+        observationTokens[id]?.cancel()
+        let token = OpenPeachObservationToken(onTrigger: onTrigger)
+        observationTokens[id] = token
+        if isTrackingRenderPass {
+            activeObservationIDs.insert(id)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].observationIDs.insert(id)
+        }
+        return token
+    }
+
+    func cacheSubtree(_ entry: _CachedSubtreeEntry, for id: StructuralID) {
+        cachedSubtrees[id] = entry
+        if isTrackingRenderPass {
+            activeCachedSubtreeIDs.insert(id)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].cachedSubtreeIDs.insert(id)
+        }
+    }
+
+    func cachedSubtree(for id: StructuralID) -> _CachedSubtreeEntry? {
+        cachedSubtrees[id]
+    }
+
+    func beginRenderPass() {
+        isTrackingRenderPass = true
+        activeBoxKeys.removeAll(keepingCapacity: true)
+        activeSubscriptionKeys.removeAll(keepingCapacity: true)
+        activeLayerSnapshotKeys.removeAll(keepingCapacity: true)
+        activeAnimationValueKeys.removeAll(keepingCapacity: true)
+        activeTimelineDriverKeys.removeAll(keepingCapacity: true)
+        activeObservationIDs.removeAll(keepingCapacity: true)
+        activeCachedSubtreeIDs.removeAll(keepingCapacity: true)
+        footprintStack.removeAll(keepingCapacity: true)
+    }
+
+    @discardableResult
+    func endRenderPass() -> (evictedBoxes: Int, cancelledSubscriptions: Int, cancelledObservations: Int) {
+        guard isTrackingRenderPass else { return (0, 0, 0) }
+        isTrackingRenderPass = false
+
+        var evictedBoxes = 0
+        for key in Array(boxes.keys) where !activeBoxKeys.contains(key) {
+            boxes.removeValue(forKey: key)
+            evictedBoxes += 1
+        }
+
+        var cancelledSubscriptions = 0
+        for key in Array(subscriptions.keys) where !activeSubscriptionKeys.contains(key) {
+            subscriptions.removeValue(forKey: key)?.cancel()
+            observedObjectIds.removeValue(forKey: key)
+            cancelledSubscriptions += 1
+        }
+
+        var cancelledObservations = 0
+        for id in Array(observationTokens.keys) where !activeObservationIDs.contains(id) {
+            observationTokens.removeValue(forKey: id)?.cancel()
+            cancelledObservations += 1
+        }
+
+        for id in Array(cachedSubtrees.keys) where !activeCachedSubtreeIDs.contains(id) {
+            cachedSubtrees.removeValue(forKey: id)
+        }
+
+        for key in Array(layerSnapshots.keys) where !activeLayerSnapshotKeys.contains(key) {
+            layerSnapshots.removeValue(forKey: key)
+        }
+
+        for key in Array(animationValues.keys) where !activeAnimationValueKeys.contains(key) {
+            animationValues.removeValue(forKey: key)
+        }
+
+        for key in Array(timelineDrivers.keys) where !activeTimelineDriverKeys.contains(key) {
+            timelineDrivers.removeValue(forKey: key)?.invalidate()
+        }
+
+        footprintStack.removeAll(keepingCapacity: true)
+        return (evictedBoxes, cancelledSubscriptions, cancelledObservations)
+    }
+
+    func recordLayerSnapshot(_ snapshot: _LayerAnimSnapshot, forKey key: String) {
+        if isTrackingRenderPass {
+            activeLayerSnapshotKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].layerSnapshotKeys.insert(key)
+        }
+        layerSnapshots[key] = snapshot
+    }
+
+    func recordAnimationValue(_ value: Any, forKey key: String) {
+        if isTrackingRenderPass {
+            activeAnimationValueKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].animationValueKeys.insert(key)
+        }
+        animationValues[key] = value
+    }
+
     func timelineDriver(forKey key: String, initialDate: Date) -> _TimelineViewDriver {
+        if isTrackingRenderPass {
+            activeTimelineDriverKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].timelineDriverKeys.insert(key)
+        }
         if let existing = timelineDrivers[key] {
             return existing
         }
@@ -93,6 +370,12 @@ internal final class _OpenPeachStateStore {
         initialValue: @autoclosure () -> Value,
         onInvalidate: @escaping @MainActor () -> Void
     ) -> _StateBox<Value> {
+        if isTrackingRenderPass {
+            activeBoxKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].boxKeys.insert(key)
+        }
         if let existing = boxes[key] as? _StateBox<Value> {
             existing.onInvalidate = onInvalidate
             return existing
@@ -107,6 +390,12 @@ internal final class _OpenPeachStateStore {
         factory: () -> ObjectType,
         onInvalidate: @escaping @MainActor () -> Void
     ) -> ObjectType {
+        if isTrackingRenderPass {
+            activeBoxKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].boxKeys.insert(key)
+        }
         let obj: ObjectType
         if let existing = boxes[key] as? ObjectType {
             obj = existing
@@ -123,6 +412,16 @@ internal final class _OpenPeachStateStore {
         key: String,
         onInvalidate: @escaping @MainActor () -> Void
     ) {
+        if isTrackingRenderPass {
+            activeSubscriptionKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].subscriptionKeys.insert(key)
+        }
+        let oid = ObjectIdentifier(object)
+        if observedObjectIds[key] == oid, subscriptions[key] != nil {
+            return
+        }
         subscriptions[key]?.cancel()
         let cancellable = object.objectWillChange.sink { _ in
             MainActor.assumeIsolated {
@@ -130,6 +429,7 @@ internal final class _OpenPeachStateStore {
             }
         }
         subscriptions[key] = cancellable
+        observedObjectIds[key] = oid
     }
 
     func clear() {
@@ -137,6 +437,12 @@ internal final class _OpenPeachStateStore {
             sub.cancel()
         }
         subscriptions.removeAll()
+        observedObjectIds.removeAll()
+        for (_, token) in observationTokens {
+            token.cancel()
+        }
+        observationTokens.removeAll()
+        cachedSubtrees.removeAll()
         boxes.removeAll()
         layerSnapshots.removeAll()
         animationValues.removeAll()
@@ -150,6 +456,15 @@ internal final class _OpenPeachStateStore {
             driver.invalidate()
         }
         timelineDrivers.removeAll()
+        activeBoxKeys.removeAll()
+        activeSubscriptionKeys.removeAll()
+        activeLayerSnapshotKeys.removeAll()
+        activeAnimationValueKeys.removeAll()
+        activeTimelineDriverKeys.removeAll()
+        activeObservationIDs.removeAll()
+        activeCachedSubtreeIDs.removeAll()
+        footprintStack.removeAll()
+        isTrackingRenderPass = false
     }
 }
 
@@ -265,7 +580,7 @@ public typealias Binding<Value> = _OpenPeachBinding<Value>
 // MARK: - @ObservedObject
 
 @propertyWrapper
-public struct ObservedObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
+public struct _OpenPeachObservedObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
     @dynamicMemberLookup
     public struct Wrapper {
         private let object: ObjectType
@@ -283,7 +598,8 @@ public struct ObservedObject<ObjectType: ObservableObject>: _OpenPeachDynamicPro
 
     public var wrappedValue: ObjectType
 
-    public init(wrappedValue: ObjectType) {
+    public init(wrappedValue: ObjectType, _op: _OpenPeachInitTag = .init()) {
+        _ = _op
         self.wrappedValue = wrappedValue
     }
 
@@ -300,6 +616,8 @@ public struct ObservedObject<ObjectType: ObservableObject>: _OpenPeachDynamicPro
         store.observe(object: wrappedValue, key: key, onInvalidate: onInvalidate)
     }
 }
+
+public typealias ObservedObject<ObjectType: ObservableObject> = _OpenPeachObservedObject<ObjectType>
 
 // MARK: - @StateObject
 
@@ -321,11 +639,12 @@ internal final class _StateObjectStorageRef<ObjectType: ObservableObject>: @unch
 
 @MainActor @preconcurrency
 @propertyWrapper
-public struct StateObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
+public struct _OpenPeachStateObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
     private let _ref: _StateObjectStorageRef<ObjectType>
 
     @MainActor @preconcurrency
-    public init(wrappedValue thunk: @autoclosure @escaping () -> ObjectType) {
+    public init(wrappedValue thunk: @autoclosure @escaping () -> ObjectType, _op: _OpenPeachInitTag = .init()) {
+        _ = _op
         self._ref = _StateObjectStorageRef(factory: thunk)
     }
 
@@ -352,6 +671,8 @@ public struct StateObject<ObjectType: ObservableObject>: _OpenPeachDynamicProper
         )
     }
 }
+
+public typealias StateObject<ObjectType: ObservableObject> = _OpenPeachStateObject<ObjectType>
 
 // MARK: - Environment
 
@@ -422,12 +743,21 @@ public typealias EnvironmentValues = _OpenPeachEnvironmentValues
 
 public struct _OpenPeachEnvironmentValues {
     private var storage: [ObjectIdentifier: Any] = [:]
+    private var objects: [ObjectIdentifier: AnyObject] = [:]
 
     public init() {}
 
     public subscript<K: EnvironmentKey>(key: K.Type) -> K.Value {
         get { (storage[ObjectIdentifier(key)] as? K.Value) ?? K.defaultValue }
         set { storage[ObjectIdentifier(key)] = newValue }
+    }
+
+    internal mutating func setEnvironmentObject<T: ObservableObject>(_ object: T) {
+        objects[ObjectIdentifier(T.self)] = object
+    }
+
+    internal func environmentObject<T: ObservableObject>(ofType type: T.Type = T.self) -> T? {
+        objects[ObjectIdentifier(type)] as? T
     }
 
     public var colorScheme: ColorScheme {
@@ -859,8 +1189,62 @@ public struct SceneStorage<Value>: _OpenPeachDynamicProperty {
     }
 }
 
+public struct _EnvironmentObjectMissingError: Error, LocalizedError, Equatable, Sendable {
+    public let typeName: String
+    public let propertyKey: String?
+    public let message: String
+
+    public var errorDescription: String? { message }
+}
+
+/// Diagnostic sink for missing `@EnvironmentObject` bindings so tests and runtime diagnostics
+/// can observe structured errors without silent null corruption.
+public final class _EnvironmentObjectDiagnostics: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _records: [_EnvironmentObjectMissingError] = []
+
+    public static let shared = _EnvironmentObjectDiagnostics()
+
+    public var records: [_EnvironmentObjectMissingError] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _records
+    }
+
+    public var lastError: _EnvironmentObjectMissingError? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _records.last
+    }
+
+    public func reset() {
+        lock.lock()
+        _records.removeAll()
+        lock.unlock()
+    }
+
+    @discardableResult
+    internal func recordMissing(typeName: String, propertyKey: String?, message: String) -> _EnvironmentObjectMissingError {
+        let err = _EnvironmentObjectMissingError(typeName: typeName, propertyKey: propertyKey, message: message)
+        lock.lock()
+        _records.append(err)
+        lock.unlock()
+        return err
+    }
+}
+
+internal final class _EnvironmentObjectBox<ObjectType: ObservableObject>: @unchecked Sendable {
+    var object: ObjectType?
+    var propertyKey: String?
+    var missingDiagnostic: String?
+
+    init(_ object: ObjectType? = nil) {
+        self.object = object
+    }
+}
+
 @propertyWrapper
-public struct EnvironmentObject<ObjectType: ObservableObject> {
+public struct _OpenPeachEnvironmentObject<ObjectType: ObservableObject>: _OpenPeachDynamicProperty {
     @dynamicMemberLookup
     public struct Wrapper {
         private let object: ObjectType
@@ -876,19 +1260,41 @@ public struct EnvironmentObject<ObjectType: ObservableObject> {
         }
     }
 
-    private var _storage: ObjectType?
+    internal let _storage: _EnvironmentObjectBox<ObjectType>
 
     public init() {
-        self._storage = nil
+        self._storage = _EnvironmentObjectBox(nil)
     }
 
     public init(wrappedValue: ObjectType) {
-        self._storage = wrappedValue
+        self._storage = _EnvironmentObjectBox(wrappedValue)
+    }
+
+    /// Resolves the bound environment object or throws a structured diagnostic error when missing.
+    public func _resolveOrThrow() throws -> ObjectType {
+        if let obj = _storage.object {
+            return obj
+        }
+        let message = _storage.missingDiagnostic
+            ?? "No ObservableObject of type \(ObjectType.self) found in EnvironmentValues. A View.environmentObject(_:) for \(ObjectType.self) may be missing as an ancestor of this view."
+        let err = _EnvironmentObjectDiagnostics.shared.recordMissing(
+            typeName: String(describing: ObjectType.self),
+            propertyKey: _storage.propertyKey,
+            message: message
+        )
+        throw err
     }
 
     public var wrappedValue: ObjectType {
-        guard let obj = _storage else {
-            fatalError("No ObservableObject of type \(ObjectType.self) found in EnvironmentObject.")
+        guard let obj = _storage.object else {
+            let message = _storage.missingDiagnostic
+                ?? "No ObservableObject of type \(ObjectType.self) found in EnvironmentValues. A View.environmentObject(_:) for \(ObjectType.self) may be missing as an ancestor of this view."
+            _EnvironmentObjectDiagnostics.shared.recordMissing(
+                typeName: String(describing: ObjectType.self),
+                propertyKey: _storage.propertyKey,
+                message: message
+            )
+            fatalError(message)
         }
         return obj
     }
@@ -896,7 +1302,35 @@ public struct EnvironmentObject<ObjectType: ObservableObject> {
     public var projectedValue: Wrapper {
         Wrapper(wrappedValue)
     }
+
+    @MainActor
+    internal func _bind(
+        store: _OpenPeachStateStore,
+        key: String,
+        environment: EnvironmentValues,
+        onInvalidate: @escaping @MainActor () -> Void
+    ) {
+        _storage.propertyKey = key
+        if let resolved: ObjectType = environment.environmentObject(ofType: ObjectType.self) {
+            _storage.object = resolved
+            _storage.missingDiagnostic = nil
+            store.observe(object: resolved, key: "EnvironmentObject:\(key)", onInvalidate: onInvalidate)
+        } else if let existing = _storage.object {
+            _storage.missingDiagnostic = nil
+            store.observe(object: existing, key: "EnvironmentObject:\(key)", onInvalidate: onInvalidate)
+        } else {
+            let message = "No ObservableObject of type \(ObjectType.self) found in EnvironmentValues for '\(key)'. A View.environmentObject(_:) for \(ObjectType.self) may be missing as an ancestor of this view."
+            _storage.missingDiagnostic = message
+            _EnvironmentObjectDiagnostics.shared.recordMissing(
+                typeName: String(describing: ObjectType.self),
+                propertyKey: key,
+                message: message
+            )
+        }
+    }
 }
+
+public typealias EnvironmentObject<ObjectType: ObservableObject> = _OpenPeachEnvironmentObject<ObjectType>
 
 @propertyWrapper
 public struct FocusState<Value: Hashable>: _OpenPeachDynamicProperty {
@@ -955,9 +1389,10 @@ public struct ScaledMetric<Value: BinaryFloatingPoint>: Sendable where Value: Se
 }
 
 public extension View {
-    func environmentObject<T: ObservableObject>(_ object: T) -> Self {
-        _ = object
-        return self
+    func environmentObject<T: ObservableObject>(_ object: T) -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.environment.setEnvironmentObject(object)
+        }
     }
 
     func focused(_ condition: FocusState<Bool>.Binding) -> Self {
