@@ -39,6 +39,7 @@ import { applyReactNativeFlexLayout } from '../../react-native/src/rn-runner.ts'
 import { applyDeviceToExpoBridges } from '../../react-native/src/runtime/expo-extended.ts';
 import {
   encodeSceneDiff,
+  encodeSceneDiffBinary,
   stripSceneCallbacks,
   type HmrErrorMessage,
   type HmrErrorPhase,
@@ -756,16 +757,21 @@ export async function startHmrServer(options: HmrServerOptions): Promise<HmrServ
   await watcher.start();
 
   let nextClientId = 1;
-  const sockets = new Set<ServerWebSocket<{ clientId: string }>>();
+  const sockets = new Set<ServerWebSocket<{ clientId: string; encoding: 'json' | 'binary' }>>();
 
-  const server = Bun.serve<{ clientId: string }>({
+  const server = Bun.serve<{ clientId: string; encoding: 'json' | 'binary' }>({
     hostname,
     port,
     fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === '/ws') {
         const clientId = `hmr-client-${nextClientId++}`;
-        if (srv.upgrade(req, { data: { clientId } })) {
+        const enc = url.searchParams.get('encoding')?.toLowerCase();
+        const encoding: 'json' | 'binary' =
+          enc === 'binary' || enc === 'opsd' || url.searchParams.get('binary') === '1'
+            ? 'binary'
+            : 'json';
+        if (srv.upgrade(req, { data: { clientId, encoding } })) {
           return undefined;
         }
         return new Response('WebSocket upgrade failed', { status: 400 });
@@ -779,7 +785,12 @@ export async function startHmrServer(options: HmrServerOptions): Promise<HmrServ
       open(ws) {
         sockets.add(ws);
         ws.subscribe(HMR_TOPIC);
-        ws.send(JSON.stringify(watcher.getInitialKeyframePacket()));
+        const keyframe = watcher.getInitialKeyframePacket();
+        if (ws.data.encoding === 'binary') {
+          ws.sendBinary(encodeSceneDiffBinary(keyframe));
+        } else {
+          ws.send(JSON.stringify(keyframe));
+        }
         const lastError = watcher.getStats().lastError;
         if (lastError) {
           ws.send(JSON.stringify(lastError));

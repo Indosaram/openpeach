@@ -47,25 +47,35 @@ import {
 } from './swiftwasm-shrink.ts';
 import { generateAssetSymbolsSwift } from './xcassets-codegen.ts';
 import {
+  analyzeEmbeddedSwiftEligibility,
+  canUseEmbeddedSwift,
   detectEmbeddedSwiftIncompatibilities,
   EMBEDDED_SWIFT_SDK,
   generateEmbeddedPackageSwift,
   isEmbeddedSwiftSdkAvailable,
+  normalizeEmbeddedMode,
   normalizeSwiftWasmProfile,
+  selectSwiftWasmProfile,
   validateEmbeddedWasmCAbiBoundary,
   type EmbeddedCompatibilityReport,
+  type EmbeddedFallbackCode,
   type EmbeddedFallbackDiagnostic,
+  type EmbeddedProfileSelectionResult,
+  type EmbeddedSwiftMode,
   type SwiftWasmBuildProfile,
 } from './swiftwasm-embedded.ts';
 
 export {
+  analyzeEmbeddedSwiftEligibility,
   buildSdkLinkManifest,
   canUseDirectSdkLink,
+  canUseEmbeddedSwift,
   detectEmbeddedSwiftIncompatibilities,
   detectMacroPluginUsage,
   EMBEDDED_SWIFT_SDK,
   extractSwiftImports,
   isEmbeddedSwiftSdkAvailable,
+  normalizeEmbeddedMode,
   normalizeSwiftWasmProfile,
   OPENPEACH_SDK_DEPENDENCY_GRAPH,
   readSdkLinkManifest,
@@ -73,10 +83,14 @@ export {
   resolveWasmLdBinary,
   resolveWasmOptBinary,
   SDK_LINK_MANIFEST_FILENAME,
+  selectSwiftWasmProfile,
   validateEmbeddedWasmCAbiBoundary,
   WASM_OPT_OZ_FLAGS,
   type EmbeddedCompatibilityReport,
+  type EmbeddedFallbackCode,
   type EmbeddedFallbackDiagnostic,
+  type EmbeddedProfileSelectionResult,
+  type EmbeddedSwiftMode,
   type SdkLinkManifest,
   type SwiftWasmBuildProfile,
   type WasmOptMode,
@@ -315,6 +329,12 @@ export interface BuildSwiftWasmOptions {
   swiftSdk?: string;
   /** Optional Phase B opt-in build profile (`'full'` default, or `'embedded'` for `swift-6.4.3-RELEASE_wasm-embedded`). */
   profile?: SwiftWasmBuildProfile;
+  /**
+   * Phase B Embedded Swift selection mode (`'off' | 'auto' | 'force'`).
+   * Honors `OPENPEACH_EMBEDDED_MODE` when omitted; defaults to `'off'` to preserve
+   * Phase A `OpenPeachSDK` compatibility for existing callers/tests.
+   */
+  embeddedMode?: EmbeddedSwiftMode;
   /** Override detected Swift language mode for the app target (`'v5'` or `'v6'`). */
   swiftLanguageMode?: SwiftLanguageMode;
   /** Optional explicit pipeline override (`'framework'`). */
@@ -506,6 +526,9 @@ export interface PreparedEphemeralSwiftWasmPackage {
   scan: ScannedSwiftUIProject;
 }
 
+export type SwiftWasmBuildOptions = BuildSwiftWasmOptions;
+export type SwiftWasmResolvedProfile = 'standard' | 'embedded';
+
 export interface SwiftWasmBuildResult {
   projectDir: string;
   projectHash: string;
@@ -536,9 +559,13 @@ export interface SwiftWasmBuildResult {
   wasmOptApplied?: boolean;
   /** Effective SwiftWasm build profile that produced the `.wasm` (`'full'` or `'embedded'`). */
   buildProfile?: SwiftWasmBuildProfile;
+  /** Resolved high-level profile (`'standard'` for Phase A OpenPeachSDK, `'embedded'` for Phase B Embedded Swift). */
+  resolvedProfile?: SwiftWasmResolvedProfile;
   /** Requested SwiftWasm build profile (`'full'` or `'embedded'`). */
   requestedProfile?: SwiftWasmBuildProfile;
-  /** Structured diagnostic populated when `profile: 'embedded'` fell back cleanly to Phase A `'full'`. */
+  /** Human-readable reason populated when Embedded Swift (`embeddedMode: 'auto'` or `profile: 'embedded'`) fell back cleanly to Phase A `'standard'`. */
+  embeddedFallbackReason?: string;
+  /** Structured diagnostic populated when `profile: 'embedded'` or `embeddedMode: 'auto'` fell back cleanly to Phase A `'full'`. */
   embeddedFallbackDiagnostic?: EmbeddedFallbackDiagnostic;
   scan: ScannedSwiftUIProject;
   /** Map of JSON resource filename -> absolute path in cache resources dir. */
@@ -4298,6 +4325,7 @@ function finalizeEmbeddedBuildResult(
     linkMode: cacheHit ? 'cache' : 'swiftpm',
     wasmOptApplied,
     buildProfile: 'embedded',
+    resolvedProfile: 'embedded',
     requestedProfile: 'embedded',
     scan: plan.scan,
     resourceFiles,
@@ -4567,6 +4595,52 @@ async function buildEmbeddedSwiftWasmAsync(
   );
 }
 
+function diagnosticFromProfileSelection(
+  selection: EmbeddedProfileSelectionResult
+): EmbeddedFallbackDiagnostic | undefined {
+  if (!selection.fallbackReason) return undefined;
+  const issues = selection.eligibility?.issues ?? [];
+  const primaryCode: EmbeddedFallbackCode =
+    issues[0]?.code ??
+    (selection.fallbackReason.includes('not available')
+      ? 'EMBEDDED_SDK_UNAVAILABLE'
+      : 'NON_EMBEDDED_LANGUAGE_FEATURE');
+  const details =
+    issues.length > 0
+      ? issues.map((i) => i.detail)
+      : selection.eligibility?.reasons && selection.eligibility.reasons.length > 0
+        ? selection.eligibility.reasons
+        : [selection.fallbackReason];
+  return {
+    code: primaryCode,
+    reason: selection.fallbackReason,
+    details,
+    fallbackSdk: DEFAULT_SWIFT_SDK,
+  };
+}
+
+function throwForcedEmbeddedError(
+  projectDir: string,
+  diagnostic: EmbeddedFallbackDiagnostic,
+  command = `swift build --swift-sdk ${EMBEDDED_SWIFT_SDK}`,
+  cacheDir = ''
+): never {
+  const detailsText =
+    diagnostic.details.length > 0 ? `\n  - ${diagnostic.details.join('\n  - ')}` : '';
+  const message =
+    `Embedded Swift forced build failed (${diagnostic.code}): ${diagnostic.reason}${detailsText}`;
+  throw new SwiftWasmBuildError({
+    message,
+    exitCode: 1,
+    stdout: '',
+    stderr: diagnostic.details.join('\n'),
+    diagnostics: [],
+    command,
+    projectDir: path.resolve(projectDir),
+    cacheDir,
+  });
+}
+
 /**
  * Builds a SwiftUI or UIKit project to `.wasm`. Blocks the calling thread for the whole compile
  * (minutes on a cold cache); async callers should use {@link buildSwiftWasmProjectAsync}.
@@ -4575,22 +4649,41 @@ export function buildSwiftWasmProject(
   projectDir: string,
   options: BuildSwiftWasmOptions = {}
 ): SwiftWasmBuildResult {
-  const requestedProfile = normalizeSwiftWasmProfile(
-    options.profile,
-    options.swiftSdk,
-    options.env
-  );
-  let fallbackDiagnostic: EmbeddedFallbackDiagnostic | undefined;
+  const swiftExec = resolveSwiftExecutable();
+  const selection = selectSwiftWasmProfile({
+    embeddedMode: options.embeddedMode,
+    profile: options.profile,
+    swiftSdk: options.swiftSdk,
+    projectDir,
+    swiftExec,
+    checkSdkAvailability: true,
+    env: options.env,
+  });
+  const requestedProfile: SwiftWasmBuildProfile =
+    selection.mode === 'auto' ? 'embedded' : selection.profile;
+  let fallbackDiagnostic: EmbeddedFallbackDiagnostic | undefined =
+    diagnosticFromProfileSelection(selection);
 
-  if (requestedProfile === 'embedded') {
+  if (selection.profile === 'embedded') {
     const attempt = planEmbeddedSwiftWasmBuild(projectDir, options);
     if (attempt.kind === 'plan') {
       const embeddedOut = buildEmbeddedSwiftWasmSync(attempt.plan);
       if (embeddedOut.ok) {
         return embeddedOut.result;
       }
+      if (selection.mode === 'force') {
+        throwForcedEmbeddedError(
+          projectDir,
+          embeddedOut.diagnostic,
+          attempt.plan.commandStr,
+          attempt.plan.embeddedCacheDir
+        );
+      }
       fallbackDiagnostic = embeddedOut.diagnostic;
     } else {
+      if (selection.mode === 'force') {
+        throwForcedEmbeddedError(projectDir, attempt.diagnostic);
+      }
       fallbackDiagnostic = attempt.diagnostic;
     }
   }
@@ -4599,6 +4692,7 @@ export function buildSwiftWasmProject(
     ? {
         ...options,
         profile: 'full',
+        embeddedMode: 'off',
         swiftSdk:
           options.swiftSdk === EMBEDDED_SWIFT_SDK ? DEFAULT_SWIFT_SDK : options.swiftSdk,
       }
@@ -4608,8 +4702,14 @@ export function buildSwiftWasmProject(
   const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
     ...res,
     buildProfile: 'full',
+    resolvedProfile: 'standard',
     requestedProfile,
-    ...(fallbackDiagnostic ? { embeddedFallbackDiagnostic: fallbackDiagnostic } : {}),
+    ...(fallbackDiagnostic
+      ? {
+          embeddedFallbackReason: fallbackDiagnostic.reason,
+          embeddedFallbackDiagnostic: fallbackDiagnostic,
+        }
+      : {}),
   });
 
   const hit = plan.cachedHit();
@@ -4706,22 +4806,41 @@ export async function buildSwiftWasmProjectAsync(
   projectDir: string,
   options: BuildSwiftWasmOptions = {}
 ): Promise<SwiftWasmBuildResult> {
-  const requestedProfile = normalizeSwiftWasmProfile(
-    options.profile,
-    options.swiftSdk,
-    options.env
-  );
-  let fallbackDiagnostic: EmbeddedFallbackDiagnostic | undefined;
+  const swiftExec = resolveSwiftExecutable();
+  const selection = selectSwiftWasmProfile({
+    embeddedMode: options.embeddedMode,
+    profile: options.profile,
+    swiftSdk: options.swiftSdk,
+    projectDir,
+    swiftExec,
+    checkSdkAvailability: true,
+    env: options.env,
+  });
+  const requestedProfile: SwiftWasmBuildProfile =
+    selection.mode === 'auto' ? 'embedded' : selection.profile;
+  let fallbackDiagnostic: EmbeddedFallbackDiagnostic | undefined =
+    diagnosticFromProfileSelection(selection);
 
-  if (requestedProfile === 'embedded') {
+  if (selection.profile === 'embedded') {
     const attempt = planEmbeddedSwiftWasmBuild(projectDir, options);
     if (attempt.kind === 'plan') {
       const embeddedOut = await buildEmbeddedSwiftWasmAsync(attempt.plan);
       if (embeddedOut.ok) {
         return embeddedOut.result;
       }
+      if (selection.mode === 'force') {
+        throwForcedEmbeddedError(
+          projectDir,
+          embeddedOut.diagnostic,
+          attempt.plan.commandStr,
+          attempt.plan.embeddedCacheDir
+        );
+      }
       fallbackDiagnostic = embeddedOut.diagnostic;
     } else {
+      if (selection.mode === 'force') {
+        throwForcedEmbeddedError(projectDir, attempt.diagnostic);
+      }
       fallbackDiagnostic = attempt.diagnostic;
     }
   }
@@ -4730,6 +4849,7 @@ export async function buildSwiftWasmProjectAsync(
     ? {
         ...options,
         profile: 'full',
+        embeddedMode: 'off',
         swiftSdk:
           options.swiftSdk === EMBEDDED_SWIFT_SDK ? DEFAULT_SWIFT_SDK : options.swiftSdk,
       }
@@ -4739,8 +4859,14 @@ export async function buildSwiftWasmProjectAsync(
   const attachProfile = (res: SwiftWasmBuildResult): SwiftWasmBuildResult => ({
     ...res,
     buildProfile: 'full',
+    resolvedProfile: 'standard',
     requestedProfile,
-    ...(fallbackDiagnostic ? { embeddedFallbackDiagnostic: fallbackDiagnostic } : {}),
+    ...(fallbackDiagnostic
+      ? {
+          embeddedFallbackReason: fallbackDiagnostic.reason,
+          embeddedFallbackDiagnostic: fallbackDiagnostic,
+        }
+      : {}),
   });
 
   const hit = plan.cachedHit();

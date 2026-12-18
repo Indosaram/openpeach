@@ -2725,6 +2725,311 @@
       }
       return rebuild('0');
     }
+
+    // OPSD v1 binary SceneDiffPacket decoder (mirrors packages/streaming/src/protocol.ts).
+    const OPSD_TEXT_DECODER = new TextDecoder();
+    const OPSD_ANIM_PROPS = ['translateX', 'translateY', 'scale', 'opacity'];
+
+    function isBinarySceneDiffFrame(bytes) {
+      return (
+        bytes instanceof Uint8Array &&
+        bytes.length >= 6 &&
+        bytes[0] === 0x4f &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x53 &&
+        bytes[3] === 0x44
+      );
+    }
+
+    function decodeSceneDiffBinary(input) {
+      const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+      if (bytes.length < 6) {
+        throw new Error('Invalid binary SceneDiffPacket: buffer too short');
+      }
+      if (bytes[0] !== 0x4f || bytes[1] !== 0x50 || bytes[2] !== 0x53 || bytes[3] !== 0x44) {
+        throw new Error('Invalid binary SceneDiffPacket: bad magic header');
+      }
+      if (bytes[4] !== 1) {
+        throw new Error(`Unsupported binary SceneDiffPacket version: ${bytes[4]}`);
+      }
+
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      let pos = 5;
+
+      function checkBounds(extra) {
+        if (pos + extra > bytes.length) {
+          throw new Error('Unexpected end of binary SceneDiffPacket');
+        }
+      }
+      function readUint8() {
+        checkBounds(1);
+        return bytes[pos++];
+      }
+      function readUint16() {
+        checkBounds(2);
+        const v = view.getUint16(pos, true);
+        pos += 2;
+        return v;
+      }
+      function readVarUint() {
+        let result = 0;
+        let shift = 0;
+        while (true) {
+          checkBounds(1);
+          const b = bytes[pos++];
+          result |= (b & 0x7f) << shift;
+          if ((b & 0x80) === 0) return result >>> 0;
+          shift += 7;
+          if (shift > 35) throw new Error('Malformed varint in binary SceneDiffPacket');
+        }
+      }
+      function readVarSint() {
+        const zz = readVarUint();
+        return (zz >>> 1) ^ -(zz & 1);
+      }
+      function readFloat64() {
+        checkBounds(8);
+        const v = view.getFloat64(pos, true);
+        pos += 8;
+        return v;
+      }
+      function readUtf8String() {
+        const byteLen = readVarUint();
+        if (byteLen === 0) return '';
+        checkBounds(byteLen);
+        const start = pos;
+        const end = start + byteLen;
+        pos = end;
+        if (byteLen <= 48) {
+          let ascii = true;
+          for (let i = start; i < end; i++) {
+            if (bytes[i] >= 0x80) {
+              ascii = false;
+              break;
+            }
+          }
+          if (ascii) {
+            let out = '';
+            for (let i = start; i < end; i++) out += String.fromCharCode(bytes[i]);
+            return out;
+          }
+        }
+        return OPSD_TEXT_DECODER.decode(bytes.subarray(start, end));
+      }
+      function readRect() {
+        const tag = readUint8();
+        if (tag === 0) {
+          return { x: readVarSint(), y: readVarSint(), width: readVarSint(), height: readVarSint() };
+        }
+        return { x: readFloat64(), y: readFloat64(), width: readFloat64(), height: readFloat64() };
+      }
+      function readGenericValue(strings) {
+        const tag = readUint8();
+        switch (tag) {
+          case 0: return null;
+          case 1: return false;
+          case 2: return true;
+          case 3: return undefined;
+          case 4: return readVarSint();
+          case 5: return readFloat64();
+          case 6: return strings[readVarUint()];
+          case 7: {
+            const len = readVarUint();
+            const arr = new Array(len);
+            for (let i = 0; i < len; i++) arr[i] = readGenericValue(strings);
+            return arr;
+          }
+          case 8: {
+            const len = readVarUint();
+            const obj = {};
+            for (let i = 0; i < len; i++) {
+              const k = strings[readVarUint()];
+              obj[k] = readGenericValue(strings);
+            }
+            return obj;
+          }
+          default:
+            throw new Error(`Unknown binary value tag: ${tag}`);
+        }
+      }
+      function readNodeBody(strings, isFlat) {
+        const type = strings[readVarUint()];
+        const flags = readUint16();
+        const node = { type };
+        if (flags & (1 << 0)) node.testID = strings[readVarUint()];
+        if (flags & (1 << 1)) node.text = strings[readVarUint()];
+        if (flags & (1 << 2)) node.placeholder = strings[readVarUint()];
+        if (flags & (1 << 3)) node.accessibilityLabel = strings[readVarUint()];
+        if (flags & (1 << 4)) node.accessibilityRole = strings[readVarUint()];
+        if (flags & (1 << 5)) node.scrollOffset = readFloat64();
+        if (flags & (1 << 6)) {
+          const keyCount = readVarUint();
+          const style = {};
+          for (let i = 0; i < keyCount; i++) {
+            const k = strings[readVarUint()];
+            style[k] = readGenericValue(strings);
+          }
+          node.style = style;
+        }
+        if (flags & (1 << 7)) {
+          const tag = readUint8();
+          if (tag === 0) node.spring = false;
+          else if (tag === 1) node.spring = true;
+          else {
+            const sm = readUint8();
+            const sp = {};
+            if (sm & 1) sp.stiffness = readFloat64();
+            if (sm & 2) sp.damping = readFloat64();
+            if (sm & 4) sp.mass = readFloat64();
+            if (sm & 8) sp.precision = readFloat64();
+            node.spring = sp;
+          }
+        }
+        if (flags & (1 << 8)) {
+          const tag = readUint8();
+          if (tag === 0) node.glass = false;
+          else if (tag === 1) node.glass = true;
+          else {
+            const gm = readUint8();
+            const gl = {};
+            if (gm & 1) gl.blurRadius = readFloat64();
+            if (gm & 2) gl.tintColor = strings[readVarUint()];
+            if (gm & 4) gl.borderHighlight = strings[readVarUint()];
+            if (gm & 8) gl.saturation = readFloat64();
+            if (gm & 16) gl.specularOpacity = readFloat64();
+            node.glass = gl;
+          }
+        }
+        if (flags & (1 << 9)) node.modelRect = readRect();
+        if (flags & (1 << 10)) {
+          if (flags & (1 << 14)) {
+            const mr = node.modelRect;
+            node.presentationRect = { x: mr.x, y: mr.y, width: mr.width, height: mr.height };
+          } else {
+            node.presentationRect = readRect();
+          }
+        }
+        if (flags & (1 << 12)) {
+          node.presentationTransform = { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
+        } else if (flags & (1 << 11)) {
+          node.presentationTransform = {
+            translateX: readFloat64(),
+            translateY: readFloat64(),
+            scale: readFloat64(),
+            opacity: readFloat64(),
+          };
+        }
+        if (isFlat) {
+          node.childCount = readVarUint();
+          if (flags & (1 << 13)) {
+            const ckLen = readVarUint();
+            const ck = new Array(ckLen);
+            for (let i = 0; i < ckLen; i++) ck[i] = strings[readVarUint()];
+            node.childKeys = ck;
+          }
+        }
+        return node;
+      }
+      function readSceneNodeRecursive(strings) {
+        const body = readNodeBody(strings, false);
+        const childCount = readVarUint();
+        const children = new Array(childCount);
+        for (let i = 0; i < childCount; i++) {
+          children[i] = readSceneNodeRecursive(strings);
+        }
+        body.children = children;
+        return body;
+      }
+
+      const strCount = readVarUint();
+      const strings = new Array(strCount);
+      for (let i = 0; i < strCount; i++) strings[i] = readUtf8String();
+
+      const pktFlags = readUint8();
+      const isKeyframe = (pktFlags & (1 << 0)) !== 0;
+      const inMotion = (pktFlags & (1 << 1)) !== 0;
+      const schemeCode = (pktFlags & (0b11 << 2)) >>> 2;
+      const pathScheme = schemeCode === 1 ? 'keyed' : schemeCode === 2 ? 'positional' : undefined;
+
+      const seq = readVarUint();
+      const frameNumber = readVarUint();
+      const displayTimestampMs = readFloat64();
+      const sentAtMs = readFloat64();
+      const sceneHash = strings[readVarUint()];
+
+      const damageCount = readVarUint();
+      const damageRects = new Array(damageCount);
+      for (let i = 0; i < damageCount; i++) damageRects[i] = readRect();
+
+      const springCount = readVarUint();
+      const springs = new Array(springCount);
+      for (let i = 0; i < springCount; i++) {
+        const nodeKey = strings[readVarUint()];
+        const propIdx = readUint8();
+        springs[i] = {
+          nodeKey,
+          property: OPSD_ANIM_PROPS[propIdx] ?? 'translateX',
+          from: readFloat64(),
+          to: readFloat64(),
+          velocity: readFloat64(),
+          stiffness: readFloat64(),
+          damping: readFloat64(),
+          mass: readFloat64(),
+          precision: readFloat64(),
+        };
+      }
+
+      const patchCount = readVarUint();
+      const patches = new Array(patchCount);
+      for (let i = 0; i < patchCount; i++) {
+        const opTag = readUint8();
+        const path = strings[readVarUint()];
+        if (opTag === 0) patches[i] = { op: 'remove', path };
+        else if (opTag === 1) patches[i] = { op: 'upsert', path };
+        else patches[i] = { op: 'upsert', path, node: readNodeBody(strings, true) };
+      }
+
+      const packet = {
+        type: 'scene_diff',
+        seq,
+        frameNumber,
+        displayTimestampMs,
+        sentAtMs,
+        sceneHash,
+        isKeyframe,
+        inMotion,
+        ...(pathScheme !== undefined ? { pathScheme } : {}),
+        patches,
+        springs,
+        damageRects,
+      };
+      if (pktFlags & (1 << 4)) {
+        const hasNode = readUint8();
+        packet.fullScene = hasNode === 0 ? null : readSceneNodeRecursive(strings);
+      }
+      if (pktFlags & (1 << 5)) {
+        packet.accessibilityTree = readGenericValue(strings);
+      }
+      return packet;
+    }
+
+    function decodeWebSocketMessage(data) {
+      if (typeof data === 'string') {
+        return JSON.parse(data);
+      }
+      if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+        const bytes = data instanceof Uint8Array
+          ? data
+          : ArrayBuffer.isView(data)
+            ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+            : new Uint8Array(data);
+        if (isBinarySceneDiffFrame(bytes)) {
+          return decodeSceneDiffBinary(bytes);
+        }
+        return JSON.parse(OPSD_TEXT_DECODER.decode(bytes));
+      }
+      return null;
+    }
     // </dashboard-stream-client>
 
     const playout = createPlayoutBuffer();
@@ -3137,11 +3442,12 @@
       const daemonClient = nativeBuildStudio && nativeBuildStudio.daemonClient;
       const daemonState = daemonClient ? daemonClient.getState() : null;
       if (daemonClient && daemonState && daemonState.hasToken && daemonState.baseUrl) {
-        ws = daemonClient.createWebSocket('/ws');
+        ws = daemonClient.createWebSocket('/ws?encoding=binary');
       } else {
         const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-        ws = new WebSocket(`${proto}${location.host}/ws`);
+        ws = new WebSocket(`${proto}${location.host}/ws?encoding=binary`);
       }
+      ws.binaryType = 'arraybuffer';
       const wsPill = document.getElementById('pill-ws');
 
       ws.onopen = () => {
@@ -3156,7 +3462,8 @@
       };
 
       ws.onmessage = (ev) => {
-        const msg = JSON.parse(ev.data);
+        const msg = decodeWebSocketMessage(ev.data);
+        if (!msg) return;
         if (msg.type === 'role_assigned') {
           updateRoleUI(msg.role, msg.spectatorCount);
         } else if (msg.type === 'target_changed') {

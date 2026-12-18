@@ -38,6 +38,7 @@ import {
   SceneRecorder,
   SessionRoleManager,
   encodeSceneDiff,
+  encodeSceneDiffBinary,
   type ClientStreamMessage,
   type InputEvent,
   type SceneDiffPacket,
@@ -49,6 +50,7 @@ import { handleMapTileProxyRequest } from '../../core/src/map-renderer.ts';
 import {
   buildSwiftWasmProjectAsync,
   SwiftWasmBuildError,
+  type EmbeddedSwiftMode,
   type SwiftWasmBuildResult,
 } from '../../core/src/swiftwasm-builder.ts';
 import {
@@ -88,6 +90,8 @@ const WEB_PUBLIC_DIR = resolveWebPublicDir();
 const BRAND_ASSET_DIR = path.join(REPO_ROOT, 'docs');
 const BRAND_ASSET_ROUTE = /^\/(favicon\.ico|favicon\.svg|apple-touch-icon\.png|site\.webmanifest|icon-[a-z0-9-]+\.png)$/;
 const SCENE_TOPIC = 'scene';
+const SCENE_TEXT_TOPIC = 'scene-text';
+const SCENE_BINARY_TOPIC = 'scene-binary';
 const KOTLIN_SOURCE_PATH = path.join(REPO_ROOT, 'kotlin/OpenPeachCompose/src/OpenPeachCompose.kt');
 const KOTLIN_LIVE_JAR = '/tmp/openpeach-compose-live.jar';
 
@@ -138,12 +142,12 @@ const RUNTIME_ENGINE = detectRuntimeEngine();
 const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIME_ENGINE.mode})
 
 Usage:
-  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] Auto-detect Tauri, RN/Expo, SwiftUI, or Android/Compose project and launch live simulator with HMR
-  openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] Build self-contained static browser export (zero /ws server)
+  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, or Android/Compose project and launch live simulator with HMR
+  openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--embedded off|auto|force] Build self-contained static browser export (zero /ws server)
   openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] Serve static preview under /previews/<id>/ with CDN cache headers
   openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--dry-run] Upload static preview via pure-Bun AWS SigV4
   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
-  openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]             Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
+  openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force] [--embedded off|auto|force] Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
   openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
   openpeach verify [dir] --native [--platform ios] [--remote <url> --token <secret>]    Run on-demand native simulator verification (local macOS or BYO Remote Mac)
   openpeach worker --token <secret> [--port 4789] [--host 127.0.0.1]                    Start BYO Remote Mac native verification worker daemon
@@ -168,6 +172,7 @@ type RunProjectContext =
       swiftScan: ScannedSwiftUIProject;
       swiftBuild: SwiftWasmBuildResult;
       hmr: boolean;
+      embeddedMode?: EmbeddedSwiftMode;
     }
   | {
       kind: 'android' | 'tauri';
@@ -178,7 +183,7 @@ type RunProjectContext =
     };
 
 const RUN_USAGE =
-  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop]';
+  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force]';
 
 const VALID_TARGETS: readonly TargetPlatform[] = [
   'demo',
@@ -189,8 +194,19 @@ const VALID_TARGETS: readonly TargetPlatform[] = [
   'rn-external',
 ];
 
+type WsSceneEncoding = 'json' | 'binary';
+
 interface WsClientData {
   clientId: string;
+  encoding: WsSceneEncoding;
+}
+
+function parseWsSceneEncoding(searchParams: URLSearchParams): WsSceneEncoding {
+  const enc = searchParams.get('encoding')?.toLowerCase();
+  if (enc === 'binary' || enc === 'opsd' || searchParams.get('binary') === '1') {
+    return 'binary';
+  }
+  return 'json';
 }
 
 interface TargetAppAdapter {
@@ -224,6 +240,39 @@ function parseFlagValue(cliArgs: string[], flagName: string): string | undefined
     }
   }
   return undefined;
+}
+
+function parseEmbeddedModeArg(cliArgs: string[]): {
+  embeddedMode: EmbeddedSwiftMode | undefined;
+  remainingArgs: string[];
+} {
+  let embeddedMode: EmbeddedSwiftMode | undefined;
+  const remainingArgs: string[] = [];
+  for (let i = 0; i < cliArgs.length; i++) {
+    const arg = cliArgs[i]!;
+    let raw: string | undefined;
+    if (arg === '--embedded') {
+      const next = cliArgs[i + 1];
+      if (!next || next.startsWith('-')) {
+        console.error('Error: Missing value for --embedded. Expected one of: off, auto, force.');
+        process.exit(1);
+      }
+      raw = next;
+      i += 1;
+    } else if (arg.startsWith('--embedded=')) {
+      raw = arg.slice('--embedded='.length);
+    } else {
+      remainingArgs.push(arg);
+      continue;
+    }
+    const normalized = raw.trim().toLowerCase();
+    if (normalized !== 'off' && normalized !== 'auto' && normalized !== 'force') {
+      console.error(`Error: Invalid --embedded "${raw}". Expected one of: off, auto, force.`);
+      process.exit(1);
+    }
+    embeddedMode = normalized;
+  }
+  return { embeddedMode, remainingArgs };
 }
 
 function parseTargetArg(cliArgs: string[]): TargetPlatform {
@@ -579,10 +628,25 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   await installSkiaTextMeasurer();
   runReplay(filePath);
 } else if (cmd === 'run') {
-  const { dirArg, port, hmr, devicePreset, deviceExplicit } = parseRunArgs(args);
-  await runProject(dirArg, { port, hmr, devicePreset, deviceExplicit });
+  const { dirArg, port, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(args);
+  await runProject(dirArg, { port, hmr, devicePreset, deviceExplicit, embeddedMode });
 } else if (cmd === 'build') {
-  await runBuildCommand(args);
+  const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
+  const prevEmbeddedEnv = process.env.OPENPEACH_EMBEDDED_MODE;
+  if (embeddedMode !== undefined) {
+    process.env.OPENPEACH_EMBEDDED_MODE = embeddedMode;
+  }
+  try {
+    await runBuildCommand(remainingArgs);
+  } finally {
+    if (embeddedMode !== undefined) {
+      if (prevEmbeddedEnv === undefined) {
+        delete process.env.OPENPEACH_EMBEDDED_MODE;
+      } else {
+        process.env.OPENPEACH_EMBEDDED_MODE = prevEmbeddedEnv;
+      }
+    }
+  }
 } else if (cmd === 'share') {
   await runShareCommand(args);
 } else if (cmd === 'verify') {
@@ -600,14 +664,15 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const watchDir = parseFlagValue(args, '--watch');
   await runServe(Number.isFinite(port) ? port : 4173, target, devicePreset, watchDir);
 } else if (cmd === 'build-swiftwasm') {
+  const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
   const projectDir =
-    parseFlagValue(args, '--project') ??
-    parseFlagValue(args, '--package') ??
+    parseFlagValue(remainingArgs, '--project') ??
+    parseFlagValue(remainingArgs, '--package') ??
     path.join(REPO_ROOT, 'external-apps/SwiftUI-Landmarks');
   const outWasm =
-    parseFlagValue(args, '--out') ?? path.join(WEB_PUBLIC_DIR, 'openpeach_landmarks.wasm');
-  const forceRebuild = args.includes('--force');
-  await runBuildSwiftWasm(projectDir, outWasm, forceRebuild);
+    parseFlagValue(remainingArgs, '--out') ?? path.join(WEB_PUBLIC_DIR, 'openpeach_landmarks.wasm');
+  const forceRebuild = remainingArgs.includes('--force');
+  await runBuildSwiftWasm(projectDir, outWasm, forceRebuild, embeddedMode);
 } else {
   console.error(`Unknown command "${cmd}".\n\n${CLI_USAGE}`);
   process.exit(1);
@@ -619,11 +684,13 @@ function parseRunArgs(cliArgs: string[]): {
   hmr: boolean;
   devicePreset: DevicePreset;
   deviceExplicit: boolean;
+  embeddedMode?: EmbeddedSwiftMode;
 } {
+  const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(cliArgs);
   let dirArg: string | undefined;
   const valueFlags = new Set(['--port', '--device']);
-  for (let i = 0; i < cliArgs.length; i++) {
-    const arg = cliArgs[i]!;
+  for (let i = 0; i < remainingArgs.length; i++) {
+    const arg = remainingArgs[i]!;
     if (valueFlags.has(arg)) {
       i += 1;
       continue;
@@ -645,17 +712,17 @@ function parseRunArgs(cliArgs: string[]): {
     process.exit(1);
   }
 
-  const rawPort = parseFlagValue(cliArgs, '--port');
+  const rawPort = parseFlagValue(remainingArgs, '--port');
   const parsedPort = rawPort !== undefined ? Number(rawPort) : 4173;
   if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
     console.error(`Error: Invalid --port "${rawPort}". Expected an integer between 0 and 65535.\n${RUN_USAGE}`);
     process.exit(1);
   }
 
-  const hmr = !cliArgs.includes('--no-hmr');
-  const deviceExplicit = cliArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
-  const devicePreset = parseDeviceArg(cliArgs);
-  return { dirArg, port: parsedPort, hmr, devicePreset, deviceExplicit };
+  const hmr = !remainingArgs.includes('--no-hmr');
+  const deviceExplicit = remainingArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
+  const devicePreset = parseDeviceArg(remainingArgs);
+  return { dirArg, port: parsedPort, hmr, devicePreset, deviceExplicit, embeddedMode };
 }
 
 function getMimeTypeForAsset(filePath: string): string {
@@ -712,7 +779,13 @@ function serveWasmResponse(req: Request, absPath: string): Response {
 
 async function runProject(
   dirArg: string,
-  options: { port: number; hmr: boolean; devicePreset: DevicePreset; deviceExplicit: boolean }
+  options: {
+    port: number;
+    hmr: boolean;
+    devicePreset: DevicePreset;
+    deviceExplicit: boolean;
+    embeddedMode?: EmbeddedSwiftMode;
+  }
 ) {
   const resolvedDir = path.resolve(dirArg);
   if (!fs.existsSync(resolvedDir)) {
@@ -797,6 +870,7 @@ async function runProject(
     try {
       swiftBuild = await buildSwiftWasmProjectAsync(resolvedDir, {
         workspaceRoot: REPO_ROOT,
+        embeddedMode: options.embeddedMode,
       });
     } catch (err) {
       if (err instanceof SwiftWasmBuildError) {
@@ -810,12 +884,21 @@ async function runProject(
       process.exit(1);
     }
 
+    if (swiftBuild.embeddedFallbackReason) {
+      console.warn(`[openpeach] SwiftWasm profile=standard (${swiftBuild.embeddedFallbackReason})`);
+    } else if (swiftBuild.resolvedProfile === 'embedded') {
+      console.log(
+        `[openpeach] SwiftWasm profile=embedded (${(swiftBuild.wasmBytesSize / 1024).toFixed(1)} KB raw)`
+      );
+    }
+
     await runServe(options.port, 'demo', options.devicePreset, undefined, {
       kind: 'swiftui',
       projectDir: resolvedDir,
       swiftScan,
       swiftBuild,
       hmr: options.hmr,
+      embeddedMode: options.embeddedMode,
     });
     return;
   }
@@ -852,20 +935,32 @@ async function runProject(
   process.exit(1);
 }
 
-async function runBuildSwiftWasm(projectDir: string, outWasmPath: string, forceRebuild = false) {
+async function runBuildSwiftWasm(
+  projectDir: string,
+  outWasmPath: string,
+  forceRebuild = false,
+  embeddedMode?: EmbeddedSwiftMode
+) {
   try {
     const result = await buildSwiftWasmProjectAsync(projectDir, {
       workspaceRoot: REPO_ROOT,
       outWasmPath,
       forceRebuild,
+      embeddedMode,
     });
     const rawBytes = fs.statSync(result.wasmPath).size;
     const gzipBytes = Bun.gzipSync(new Uint8Array(fs.readFileSync(result.wasmPath))).byteLength;
     const elapsedSec = (result.durationMs / 1000).toFixed(2);
     const cacheTag = result.cacheHit ? 'CACHE HIT' : 'BUILT';
+    const profileTag = result.resolvedProfile ?? 'standard';
+    const fmtSize = (bytes: number) =>
+      bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(2)} MB`;
     console.log(
-      `${cacheTag} ${result.wasmPath} (raw=${(rawBytes / 1048576).toFixed(2)} MB, gzip=${(gzipBytes / 1048576).toFixed(2)} MB, ${elapsedSec}s)`
+      `${cacheTag} ${result.wasmPath} (profile=${profileTag}, raw=${fmtSize(rawBytes)}, gzip=${fmtSize(gzipBytes)}, ${elapsedSec}s)`
     );
+    if (result.embeddedFallbackReason) {
+      console.warn(`[openpeach] Embedded Swift fallback: ${result.embeddedFallbackReason}`);
+    }
   } catch (err) {
     if (err instanceof SwiftWasmBuildError) {
       console.error(err.message);
@@ -1109,6 +1204,36 @@ async function runServe(
   const roles = new SessionRoleManager();
   const sockets = new Map<string, ServerWebSocket<WsClientData>>();
 
+  function sendSceneDiffToSocket(
+    ws: ServerWebSocket<WsClientData>,
+    packet: SceneDiffPacket
+  ): void {
+    if (ws.data.encoding === 'binary') {
+      ws.sendBinary(encodeSceneDiffBinary(packet));
+    } else {
+      ws.send(JSON.stringify(packet));
+    }
+  }
+
+  function broadcastSceneDiff(
+    srv: { publish: (topic: string, data: string | Uint8Array) => number },
+    packet: SceneDiffPacket
+  ): void {
+    let hasJson = false;
+    let hasBinary = false;
+    for (const sock of sockets.values()) {
+      if (sock.data.encoding === 'binary') hasBinary = true;
+      else hasJson = true;
+      if (hasJson && hasBinary) break;
+    }
+    if (hasBinary) {
+      srv.publish(SCENE_BINARY_TOPIC, encodeSceneDiffBinary(packet));
+    }
+    if (hasJson) {
+      srv.publish(SCENE_TEXT_TOPIC, JSON.stringify(packet));
+    }
+  }
+
   function buildScenePayload(targetSession?: {
     target: TargetPlatform;
     appName: string;
@@ -1181,7 +1306,7 @@ async function runServe(
     if (activeAdapter?.onDeviceChange) {
       const adapterPacket = await activeAdapter.onDeviceChange(activeDevice);
       if (adapterPacket) {
-        server.publish(SCENE_TOPIC, JSON.stringify(adapterPacket));
+        broadcastSceneDiff(server, adapterPacket);
       }
     }
   }
@@ -1222,7 +1347,8 @@ async function runServe(
 
       if (pathname === '/ws') {
         const clientId = `client-${nextClientNum++}`;
-        const upgraded = srv.upgrade(req, { data: { clientId } });
+        const encoding = parseWsSceneEncoding(searchParams);
+        const upgraded = srv.upgrade(req, { data: { clientId, encoding } });
         if (upgraded) return undefined;
         return new Response('WebSocket upgrade failed', { status: 400 });
       }
@@ -1371,7 +1497,7 @@ async function runServe(
             })
           );
           const packet = makePacket(true);
-          srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+          broadcastSceneDiff(srv, packet);
           return Response.json(buildScenePayload());
         } catch (err) {
           return Response.json(
@@ -1393,7 +1519,7 @@ async function runServe(
           const packet = hmrWatcher
             ? hmrWatcher.getInitialKeyframePacket()
             : activeAdapter?.getInitialKeyframePacket?.() ?? makePacket(true);
-          srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+          broadcastSceneDiff(srv, packet);
           return Response.json({
             device: activeDevice,
             ...buildScenePayload(),
@@ -1411,7 +1537,7 @@ async function runServe(
         if (activeAdapter?.handleInput) {
           const packet = await activeAdapter.handleInput(body);
           if (packet) {
-            srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+            broadcastSceneDiff(srv, packet);
             const roleSnap = roles.getSnapshot();
             return Response.json({
               target: runContext?.kind === 'android' ? 'android-project' : 'tauri-project',
@@ -1437,7 +1563,7 @@ async function runServe(
         loop.enqueueInput(body);
         loop.step();
         const packet = makePacket(false);
-        srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+        broadcastSceneDiff(srv, packet);
         return Response.json(buildScenePayload());
       }
 
@@ -1450,7 +1576,7 @@ async function runServe(
           JSON.stringify({ type: 'target_changed', target: activeTarget, appName: app.appName })
         );
         const packet = makePacket(true);
-        srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+        broadcastSceneDiff(srv, packet);
         return Response.json({
           passed: true,
           trace,
@@ -1461,7 +1587,7 @@ async function runServe(
       if (pathname === '/api/reset' && req.method === 'POST') {
         await resetSession();
         const packet = makePacket(true);
-        srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+        broadcastSceneDiff(srv, packet);
         return Response.json(buildScenePayload());
       }
 
@@ -1493,7 +1619,7 @@ async function runServe(
         const body = (await req.json()) as { frameNumber?: number; timestampMs?: number };
         await goLiveAtTarget(body);
         const packet = makePacket(true);
-        srv.publish(SCENE_TOPIC, JSON.stringify(packet));
+        broadcastSceneDiff(srv, packet);
         return Response.json(buildScenePayload());
       }
 
@@ -1808,9 +1934,10 @@ async function runServe(
     },
     websocket: {
       open(ws) {
-        const { clientId } = ws.data;
+        const { clientId, encoding } = ws.data;
         sockets.set(clientId, ws);
         ws.subscribe(SCENE_TOPIC);
+        ws.subscribe(encoding === 'binary' ? SCENE_BINARY_TOPIC : SCENE_TEXT_TOPIC);
 
         const roleMsg = roles.connect(clientId);
         ws.send(JSON.stringify(roleMsg));
@@ -1856,7 +1983,7 @@ async function runServe(
               accessibilityTree: buildAccessibilityTree(loop.scene),
               springStates: loop.springs,
             });
-        ws.send(JSON.stringify(keyframe));
+        sendSceneDiffToSocket(ws, keyframe);
         const activeHmrError =
           hmrWatcher?.getStats().lastError ?? activeAdapter?.getLastHmrError?.() ?? null;
         if (activeHmrError) {
@@ -1882,6 +2009,18 @@ async function runServe(
           return;
         }
 
+        if (msg.type === 'hello') {
+          const wantsBinary = msg.encoding === 'binary' || msg.binary === true;
+          const nextEncoding: WsSceneEncoding = wantsBinary ? 'binary' : 'json';
+          if (ws.data.encoding !== nextEncoding) {
+            ws.unsubscribe(ws.data.encoding === 'binary' ? SCENE_BINARY_TOPIC : SCENE_TEXT_TOPIC);
+            ws.data.encoding = nextEncoding;
+            ws.subscribe(nextEncoding === 'binary' ? SCENE_BINARY_TOPIC : SCENE_TEXT_TOPIC);
+          }
+          ws.send(JSON.stringify({ type: 'hello_ack', encoding: ws.data.encoding }));
+          return;
+        }
+
         if (msg.type === 'input') {
           if (!roles.canSendInput(clientId)) {
             ws.send(
@@ -1897,14 +2036,14 @@ async function runServe(
           if (activeAdapter?.handleInput) {
             const packet = await activeAdapter.handleInput(event);
             if (packet) {
-              server.publish(SCENE_TOPIC, JSON.stringify(packet));
+              broadcastSceneDiff(server, packet);
             }
             return;
           }
           loop.enqueueInput(event);
           loop.step();
           const packet = makePacket(false);
-          server.publish(SCENE_TOPIC, JSON.stringify(packet));
+          broadcastSceneDiff(server, packet);
           return;
         }
 
@@ -1953,7 +2092,7 @@ async function runServe(
             hmrWatcher?.getInitialKeyframePacket() ??
             activeAdapter?.getInitialKeyframePacket?.() ??
             makePacket(true);
-          ws.send(JSON.stringify(keyframe));
+          sendSceneDiffToSocket(ws, keyframe);
           return;
         }
 
@@ -1965,25 +2104,27 @@ async function runServe(
             SCENE_TOPIC,
             JSON.stringify({ type: 'target_changed', target: activeTarget, appName: app.appName })
           );
-          server.publish(SCENE_TOPIC, JSON.stringify(makePacket(true)));
+          broadcastSceneDiff(server, makePacket(true));
           return;
         }
 
         if (msg.type === 'reset') {
           await resetSession();
-          server.publish(SCENE_TOPIC, JSON.stringify(makePacket(true)));
+          broadcastSceneDiff(server, makePacket(true));
           return;
         }
 
         if (msg.type === 'go_live') {
           await goLiveAtTarget({ frameNumber: msg.frameNumber, timestampMs: msg.timestampMs });
-          server.publish(SCENE_TOPIC, JSON.stringify(makePacket(true)));
+          broadcastSceneDiff(server, makePacket(true));
         }
       },
       close(ws) {
         const { clientId } = ws.data;
         sockets.delete(clientId);
         ws.unsubscribe(SCENE_TOPIC);
+        ws.unsubscribe(SCENE_TEXT_TOPIC);
+        ws.unsubscribe(SCENE_BINARY_TOPIC);
         const res = roles.disconnect(clientId);
 
         if (res.promotedClientId) {
@@ -2021,7 +2162,11 @@ async function runServe(
 
   if (activeAdapter && (runContext?.kind === 'android' || runContext?.kind === 'tauri')) {
     adapterUnsubscribe = activeAdapter.onMessage((msg) => {
-      server.publish(SCENE_TOPIC, JSON.stringify(msg));
+      if (msg.type === 'scene_diff') {
+        broadcastSceneDiff(server, msg);
+      } else {
+        server.publish(SCENE_TOPIC, JSON.stringify(msg));
+      }
     });
     try {
       await activeAdapter.start({
@@ -2046,7 +2191,11 @@ async function runServe(
 
   if (runContext?.kind === 'swiftui' && runContext.hmr) {
     const swiftRebuilds = createRebuildScheduler({
-      build: () => buildSwiftWasmProjectAsync(runContext.projectDir, { workspaceRoot: REPO_ROOT }),
+      build: () =>
+        buildSwiftWasmProjectAsync(runContext.projectDir, {
+          workspaceRoot: REPO_ROOT,
+          embeddedMode: runContext.embeddedMode,
+        }),
       onBuilt(rebuilt, changedFile) {
         refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
         swiftReloadVersion += 1;

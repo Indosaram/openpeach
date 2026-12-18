@@ -5,6 +5,7 @@ import {
   encodeSceneDiff,
   encodeSceneDiffBinary,
   encodeSceneDiffToBinary,
+  isBinarySceneDiffFrame,
   stripSceneCallbacks,
   type Rect,
   type SceneDiffPacket,
@@ -408,5 +409,40 @@ describe('Compact binary wire codec (OPSD v1)', () => {
     expect(() => decodeSceneDiffBinary(valid.subarray(0, valid.length - 5))).toThrow(
       /Unexpected end/
     );
+  });
+
+  test('pooled encodeSceneDiffBinary returns independent Uint8Array slices across consecutive calls', () => {
+    const pktA = encodeSceneDiff(null, makeListRow(0, 0, 'Alpha Frame'), {
+      seq: 1,
+      frameNumber: 1,
+      displayTimestampMs: 0,
+      sentAtMs: 1000,
+      sceneHash: 'hash-A',
+    });
+    const pktB = encodeSceneDiff(null, makeListRow(1, 24, 'Beta Frame Updated'), {
+      seq: 2,
+      frameNumber: 2,
+      displayTimestampMs: 16,
+      sentAtMs: 1016,
+      sceneHash: 'hash-B',
+    });
+
+    const bytesA = encodeSceneDiffBinary(pktA);
+    const snapshotA = new Uint8Array(bytesA);
+    const bytesB = encodeSceneDiffBinary(pktB);
+
+    // Consecutive calls must not share the same backing ArrayBuffer or corrupt earlier frames
+    expect(bytesA.buffer).not.toBe(bytesB.buffer);
+    expect(bytesA).toEqual(snapshotA);
+    expect(isBinarySceneDiffFrame(bytesA)).toBe(true);
+    expect(isBinarySceneDiffFrame(bytesB)).toBe(true);
+    expect(isBinarySceneDiffFrame(new TextEncoder().encode(JSON.stringify(pktA)))).toBe(false);
+    expect(decodeSceneDiffBinary(bytesA)).toEqual(pktA);
+    expect(decodeSceneDiffBinary(bytesB)).toEqual(pktB);
+
+    // Mutating bytesA must not affect subsequent encodings
+    bytesA.fill(0xff);
+    const bytesA2 = encodeSceneDiffBinary(pktA);
+    expect(decodeSceneDiffBinary(bytesA2)).toEqual(pktA);
   });
 });

@@ -640,6 +640,24 @@ export function measureText(
       : style;
 
   const fontSize = effectiveStyle.fontSize ?? 16;
+
+  // Fast path: when using the default heuristic (no custom Skia measurer) and text fits on
+  // a single line, compute directly without allocating a 12-part cache key string or Map entry.
+  if (!activeTextMeasurer) {
+    const hasText = Boolean(text && text.length > 0);
+    const content = hasText ? String(text) : 'I';
+    const avgCharWidth = fontSize * 0.56;
+    const rawWidth = content.length * avgCharWidth;
+    if (!Number.isFinite(maxWidth) || maxWidth <= 0 || rawWidth <= maxWidth) {
+      const lineHeight = effectiveStyle.lineHeight ?? Math.round(fontSize * 1.35);
+      return {
+        width: hasText ? Math.ceil(rawWidth + 0.001) : 0,
+        height: lineHeight,
+        lines: [text ?? ''],
+      };
+    }
+  }
+
   const maxWKey = Number.isFinite(maxWidth) ? maxWidth : 'Inf';
   const cacheKey = `${textMeasurerVersion}|${fontSize}|${effectiveStyle.lineHeight ?? ''}|${
     effectiveStyle.fontWeight ?? ''
@@ -1353,61 +1371,137 @@ export function resolveGridTrackSizes(
  * `WeakMap<SceneNodeInput, CrossFrameNodeCache>` keyed by
  * `(textMeasurerVersion, available.width, available.height, stretchCrossAxis, borderBox, theme, keyboard)`.
  *
- * Each cached node records a lightweight structural snapshot (`NodeSnapshot`) covering its own
- * properties, style values, theme/glass/props scalars, and child references so in-place mutations
- * to a `SceneNodeInput` or any descendant NEVER return stale layouts.
+ * Each cached node stores a single flat entry with an inline FNV-1a structural hash over its own
+ * properties, style/props/glass/theme scalars, and child cache references — zero intermediate
+ * `NodeSnapshot` or shallow style/props clone allocations on cold/fresh trees — while guaranteeing
+ * in-place mutations to a `SceneNodeInput` or any descendant NEVER return stale layouts.
  *
  * Because `layoutNode` never mutates returned `LayoutNode` trees in place, static subtrees at
  * identical `(x, y)` return the exact cached `LayoutNode` reference (O(1), zero allocations),
  * enabling `prev === next` short-circuiting in `computeDamageRects`.
  */
-interface NodeSnapshot {
-  nodeRef: SceneNodeInput;
-  type: string;
-  testID: string | undefined;
-  text: string | undefined;
-  placeholder: string | undefined;
-  scrollOffset: number | undefined;
-  allowFontScaling: boolean | undefined;
-  svgPath: string | undefined;
-  sfSymbol: string | undefined;
-  systemImage: string | undefined;
-  styleRef: NodeStyle | undefined;
-  styleSnap: NodeStyle | undefined;
-  themeRef: Partial<ThemeEnvironment> | undefined;
-  themeColorScheme: string | undefined;
-  themeDynamicTypeScale: number | undefined;
-  glassRef: GlassEffectDescriptor | undefined;
-  glassSnap: GlassEffectDescriptor | undefined;
-  propsRef: SceneNodeProps | undefined;
-  propsSnap: SceneNodeProps | undefined;
-  virtualizationRef: VirtualizationMetadata | undefined;
-  virtualizationTotalContentSize: number | undefined;
-  vectorDrawListRef: VectorDrawList | undefined;
-  vectorDrawListOpsLen: number;
-  childrenRef: SceneNodeInput[] | undefined;
-  childSnapshots: NodeSnapshot[] | null;
-  flags: number; // bit 0: hasDynamicPresentation, bit 1: hasKeyboardAvoiding
-  lastValidatedPassId: number;
-}
-
 const SNAP_FLAG_DYNAMIC_PRESENTATION = 1;
 const SNAP_FLAG_KEYBOARD_AVOIDING = 2;
 
-function shallowRecordEqual(
-  a: Record<string, unknown> | undefined,
-  b: Record<string, unknown> | undefined
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  let countA = 0;
-  for (const k in a) {
-    countA++;
-    if (!Object.is(a[k], b[k])) return false;
+const OPT_MASK_STRETCH = 1;
+const OPT_MASK_BORDER_BOX = 2;
+const OPT_MASK_HAS_THEME = 4;
+const OPT_MASK_HAS_KB_FRAME = 8;
+const OPT_MASK_HAS_KB_H = 16;
+
+const _hashF64 = new Float64Array(1);
+const _hashU32 = new Uint32Array(_hashF64.buffer);
+
+function hashNum(h: number, n: number): number {
+  if (n === (n | 0)) {
+    return Math.imul(h ^ (n | 0), 16777619);
   }
-  let countB = 0;
-  for (const k in b) countB++;
-  return countA === countB;
+  if (n !== n) {
+    return Math.imul(h ^ 0x7fc00001, 16777619);
+  }
+  _hashF64[0] = n;
+  h = Math.imul(h ^ _hashU32[0]!, 16777619);
+  return Math.imul(h ^ _hashU32[1]!, 16777619);
+}
+
+function hashStr(h: number, s: string): number {
+  const len = s.length;
+  h = Math.imul(h ^ len, 16777619);
+  for (let i = 0; i < len; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  }
+  return h;
+}
+
+function hashRecord(h: number, rec: Record<string, unknown>): number {
+  let count = 0;
+  for (const k in rec) {
+    count++;
+    h = hashStr(h, k);
+    const v = rec[k];
+    if (typeof v === 'number') {
+      h = hashNum(h, v);
+    } else if (typeof v === 'string') {
+      h = hashStr(h, v);
+    } else if (v === undefined) {
+      h = Math.imul(h ^ 0x101, 16777619);
+    } else if (v === null) {
+      h = Math.imul(h ^ 0x202, 16777619);
+    } else if (typeof v === 'boolean') {
+      h = Math.imul(h ^ (v ? 0x303 : 0x404), 16777619);
+    } else if (Array.isArray(v)) {
+      const len = v.length;
+      h = Math.imul(h ^ (len + 0x505), 16777619);
+      for (let i = 0; i < len; i++) {
+        const item = v[i];
+        if (typeof item === 'number') h = hashNum(h, item);
+        else if (typeof item === 'string') h = hashStr(h, item);
+        else h = Math.imul(h ^ 0x606, 16777619);
+      }
+    } else if (typeof v === 'object') {
+      const sub = v as Record<string, unknown>;
+      for (const sk in sub) {
+        h = hashStr(h, sk);
+        const sv = sub[sk];
+        if (typeof sv === 'number') h = hashNum(h, sv);
+        else if (typeof sv === 'string') h = hashStr(h, sv);
+        else if (typeof sv === 'boolean') h = Math.imul(h ^ (sv ? 0x707 : 0x808), 16777619);
+        else if (Array.isArray(sv)) {
+          const slen = sv.length;
+          h = Math.imul(h ^ slen, 16777619);
+          for (let i = 0; i < slen; i++) {
+            const si = sv[i];
+            if (typeof si === 'number') h = hashNum(h, si);
+            else if (typeof si === 'string') h = hashStr(h, si);
+          }
+        }
+      }
+    }
+  }
+  return Math.imul(h ^ count, 16777619);
+}
+
+function computeNodeSelfHash(node: SceneNodeInput): number {
+  let h = 2166136261 | 0;
+  if (node.placeholder !== undefined) h = hashStr(h ^ 0x33, node.placeholder);
+  if (node.scrollOffset !== undefined) h = hashNum(h ^ 0x44, node.scrollOffset);
+  if (node.allowFontScaling !== undefined) h = Math.imul(h ^ (node.allowFontScaling ? 0x55 : 0x56), 16777619);
+  if (node.svgPath !== undefined) h = hashStr(h ^ 0x66, node.svgPath);
+  if (node.sfSymbol !== undefined) h = hashStr(h ^ 0x77, node.sfSymbol);
+  if (node.systemImage !== undefined) h = hashStr(h ^ 0x88, node.systemImage);
+
+  const s = node.style;
+  if (s !== undefined) {
+    h = hashRecord(h ^ 0x99, s as Record<string, unknown>);
+  }
+  const t = node.theme;
+  if (t !== undefined) {
+    h = Math.imul(h ^ 0xaa, 16777619);
+    if (t.colorScheme !== undefined) h = hashStr(h, t.colorScheme);
+    if (t.dynamicTypeScale !== undefined) h = hashNum(h, t.dynamicTypeScale);
+  }
+  const g = node.glassEffect;
+  if (g !== undefined) {
+    h = Math.imul(h ^ 0xbb, 16777619);
+    h = hashStr(h, g.material);
+    h = hashNum(h, g.blurRadius);
+    h = hashStr(h, g.tintColor);
+    h = hashNum(h, g.refraction);
+  }
+  const p = node.props;
+  if (p !== undefined) {
+    h = hashRecord(h ^ 0xcc, p as Record<string, unknown>);
+  }
+  const virt = node.virtualization;
+  if (virt !== undefined) {
+    h = Math.imul(h ^ 0xdd, 16777619);
+    if (virt.totalContentSize !== undefined) h = hashNum(h, virt.totalContentSize);
+  }
+  const vdl = node.vectorDrawList ?? p?.vectorDrawList;
+  if (vdl !== undefined) {
+    h = Math.imul(h ^ (Array.isArray(vdl.ops) ? vdl.ops.length + 0xee : 0xed), 16777619);
+  }
+  return h;
 }
 
 interface CrossFrameLayoutEntry {
@@ -1417,15 +1511,41 @@ interface CrossFrameLayoutEntry {
 }
 
 interface CrossFrameNodeCache {
-  snapshot: NodeSnapshot;
-  // Inline fast slot for the common single-constraint case (avoids allocating a Map per node).
-  key0: string;
+  type: string;
+  testID: string | undefined;
+  text: string | undefined;
+  styleRef: NodeStyle | undefined;
+  propsRef: SceneNodeProps | undefined;
+  vdlRef: VectorDrawList | undefined;
+  childrenRef: SceneNodeInput[] | undefined;
+  childEntries: CrossFrameNodeCache[] | null;
+  selfHash: number;
+  flags: number; // bit 0: hasDynamicPresentation, bit 1: hasKeyboardAvoiding
+  lastValidatedPassId: number;
+  // Inline fast slot 0 (zero string allocation for single-constraint nodes).
+  mv0: number;
+  aw0: number;
+  ah0: number;
+  optMask0: number;
+  themeCs0: string | undefined;
+  themeDt0: number | undefined;
+  kbH0: number;
+  kbFrame0: Rect | undefined;
   x0: number;
   y0: number;
-  result0: LayoutNode;
+  result0: LayoutNode | null;
+  // Inline fast slot 1 (handles 2-pass row/grid pre-measure + final placement with zero Map/string alloc).
+  mv1: number;
+  aw1: number;
+  ah1: number;
+  optMask1: number;
+  x1: number;
+  y1: number;
+  result1: LayoutNode | null;
   extra: Map<string, CrossFrameLayoutEntry> | null;
 }
 
+const EMPTY_SCENE_CHILDREN: SceneNodeInput[] = [];
 const CROSS_FRAME_EXTRA_ENTRY_LIMIT = 7;
 const crossFrameLayoutCache = new WeakMap<SceneNodeInput, CrossFrameNodeCache>();
 let layoutPassCounter = 0;
@@ -1436,10 +1556,7 @@ function isNodeCacheable(node: SceneNodeInput): boolean {
   return true;
 }
 
-function buildNodeSnapshot(node: SceneNodeInput, passId: number): NodeSnapshot {
-  const children = node.children;
-  const childCount = children ? children.length : 0;
-  let childSnapshots: NodeSnapshot[] | null = null;
+function computeOwnFlags(node: SceneNodeInput): number {
   let flags = 0;
   if (
     node.spring ||
@@ -1453,126 +1570,136 @@ function buildNodeSnapshot(node: SceneNodeInput, passId: number): NodeSnapshot {
   if (node.props?.keyboardAvoiding && node.props.keyboardAvoiding.enabled !== false) {
     flags |= SNAP_FLAG_KEYBOARD_AVOIDING;
   }
+  return flags;
+}
+
+function createTrackingEntry(node: SceneNodeInput, passId: number, registerIfMissing = false): CrossFrameNodeCache {
+  const children = node.children;
+  const childCount = children ? children.length : 0;
+  let childEntries: CrossFrameNodeCache[] | null = null;
+  let flags = computeOwnFlags(node);
 
   if (childCount > 0) {
-    childSnapshots = new Array<NodeSnapshot>(childCount);
+    childEntries = new Array<CrossFrameNodeCache>(childCount);
     for (let i = 0; i < childCount; i++) {
       const child = children![i]!;
-      const cachedChild = crossFrameLayoutCache.get(child);
-      const childSnap =
-        cachedChild && cachedChild.snapshot.lastValidatedPassId === passId
-          ? cachedChild.snapshot
-          : buildNodeSnapshot(child, passId);
-      childSnapshots[i] = childSnap;
-      flags |= childSnap.flags;
+      let childEntry = crossFrameLayoutCache.get(child);
+      if (!childEntry || childEntry.lastValidatedPassId !== passId) {
+        childEntry = createTrackingEntry(child, passId, true);
+      }
+      childEntries[i] = childEntry;
+      flags |= childEntry.flags;
     }
   }
 
-  const s = node.style;
-  const t = node.theme;
-  const g = node.glassEffect;
   const p = node.props;
-  const vdl = node.vectorDrawList ?? p?.vectorDrawList;
-  return {
-    nodeRef: node,
+  const entry: CrossFrameNodeCache = {
     type: node.type,
     testID: node.testID,
     text: node.text,
-    placeholder: node.placeholder,
-    scrollOffset: node.scrollOffset,
-    allowFontScaling: node.allowFontScaling,
-    svgPath: node.svgPath,
-    sfSymbol: node.sfSymbol,
-    systemImage: node.systemImage,
-    styleRef: s,
-    styleSnap: s ? { ...s } : undefined,
-    themeRef: t,
-    themeColorScheme: t?.colorScheme,
-    themeDynamicTypeScale: t?.dynamicTypeScale,
-    glassRef: g,
-    glassSnap: g ? { ...g } : undefined,
+    styleRef: node.style,
     propsRef: p,
-    propsSnap: p ? { ...p } : undefined,
-    virtualizationRef: node.virtualization,
-    virtualizationTotalContentSize: node.virtualization?.totalContentSize,
-    vectorDrawListRef: vdl,
-    vectorDrawListOpsLen: Array.isArray(vdl?.ops) ? vdl.ops.length : -1,
+    vdlRef: node.vectorDrawList ?? p?.vectorDrawList,
     childrenRef: children,
-    childSnapshots,
+    childEntries,
+    selfHash: computeNodeSelfHash(node),
     flags,
     lastValidatedPassId: passId,
+    mv0: -1,
+    aw0: 0,
+    ah0: 0,
+    optMask0: 0,
+    themeCs0: undefined,
+    themeDt0: undefined,
+    kbH0: 0,
+    kbFrame0: undefined,
+    x0: 0,
+    y0: 0,
+    result0: null,
+    mv1: -1,
+    aw1: 0,
+    ah1: 0,
+    optMask1: 0,
+    x1: 0,
+    y1: 0,
+    result1: null,
+    extra: null,
   };
+  if (registerIfMissing) {
+    crossFrameLayoutCache.set(node, entry);
+  }
+  return entry;
 }
 
-function isSnapshotValid(node: SceneNodeInput, snap: NodeSnapshot, passId: number): boolean {
-  if (snap.nodeRef !== node) return false;
-  if (snap.lastValidatedPassId === passId) return true;
+function populateEntryMetadata(entry: CrossFrameNodeCache, node: SceneNodeInput, passId: number): void {
+  const children = node.children;
+  const childCount = children ? children.length : 0;
+  let childEntries: CrossFrameNodeCache[] | null = null;
+  let flags = computeOwnFlags(node);
 
-  if (
-    node.type !== snap.type ||
-    node.testID !== snap.testID ||
-    node.text !== snap.text ||
-    node.placeholder !== snap.placeholder ||
-    node.scrollOffset !== snap.scrollOffset ||
-    node.allowFontScaling !== snap.allowFontScaling ||
-    node.svgPath !== snap.svgPath ||
-    node.sfSymbol !== snap.sfSymbol ||
-    node.systemImage !== snap.systemImage ||
-    node.style !== snap.styleRef ||
-    node.theme !== snap.themeRef ||
-    node.glassEffect !== snap.glassRef ||
-    node.props !== snap.propsRef ||
-    node.virtualization !== snap.virtualizationRef ||
-    node.children !== snap.childrenRef
-  ) {
-    return false;
-  }
-
-  if (node.style && !shallowRecordEqual(node.style as Record<string, unknown>, snap.styleSnap as Record<string, unknown>)) {
-    return false;
-  }
-
-  const t = node.theme;
-  if (t && (t.colorScheme !== snap.themeColorScheme || t.dynamicTypeScale !== snap.themeDynamicTypeScale)) {
-    return false;
-  }
-
-  const g = node.glassEffect;
-  if (g && !glassEffectsEqual(g, snap.glassSnap)) {
-    return false;
+  if (childCount > 0) {
+    childEntries = new Array<CrossFrameNodeCache>(childCount);
+    for (let i = 0; i < childCount; i++) {
+      const child = children![i]!;
+      let childEntry = crossFrameLayoutCache.get(child);
+      if (!childEntry || childEntry.lastValidatedPassId !== passId) {
+        childEntry = createTrackingEntry(child, passId, true);
+      }
+      childEntries[i] = childEntry;
+      flags |= childEntry.flags;
+    }
   }
 
   const p = node.props;
-  if (p && !shallowRecordEqual(p as Record<string, unknown>, snap.propsSnap as Record<string, unknown>)) {
-    return false;
-  }
+  entry.type = node.type;
+  entry.testID = node.testID;
+  entry.text = node.text;
+  entry.styleRef = node.style;
+  entry.propsRef = p;
+  entry.vdlRef = node.vectorDrawList ?? p?.vectorDrawList;
+  entry.childrenRef = children;
+  entry.childEntries = childEntries;
+  entry.selfHash = computeNodeSelfHash(node);
+  entry.flags = flags;
+  entry.lastValidatedPassId = passId;
+}
 
-  if (node.virtualization && node.virtualization.totalContentSize !== snap.virtualizationTotalContentSize) {
-    return false;
-  }
+function isEntryValid(node: SceneNodeInput, entry: CrossFrameNodeCache, passId: number): boolean {
+  if (entry.lastValidatedPassId === passId) return true;
 
-  const vdl = node.vectorDrawList ?? p?.vectorDrawList;
   if (
-    vdl !== snap.vectorDrawListRef ||
-    (Array.isArray(vdl?.ops) ? vdl.ops.length : -1) !== snap.vectorDrawListOpsLen
+    node.type !== entry.type ||
+    node.testID !== entry.testID ||
+    node.text !== entry.text ||
+    node.style !== entry.styleRef ||
+    node.props !== entry.propsRef ||
+    (node.vectorDrawList ?? node.props?.vectorDrawList) !== entry.vdlRef ||
+    node.children !== entry.childrenRef
   ) {
+    return false;
+  }
+
+  if (computeNodeSelfHash(node) !== entry.selfHash) {
     return false;
   }
 
   const children = node.children;
-  const childSnaps = snap.childSnapshots;
+  const childEntries = entry.childEntries;
   const childCount = children ? children.length : 0;
-  const snapCount = childSnaps ? childSnaps.length : 0;
+  const snapCount = childEntries ? childEntries.length : 0;
   if (childCount !== snapCount) return false;
-  if (childCount > 0) {
-    for (let i = 0; i < childCount; i++) {
-      if (!isSnapshotValid(children![i]!, childSnaps![i]!, passId)) {
-        return false;
-      }
+  for (let i = 0; i < childCount; i++) {
+    const child = children![i]!;
+    const expectedEntry = childEntries![i]!;
+    if (crossFrameLayoutCache.get(child) !== expectedEntry) {
+      return false;
+    }
+    if (!isEntryValid(child, expectedEntry, passId)) {
+      return false;
     }
   }
 
-  snap.lastValidatedPassId = passId;
+  entry.lastValidatedPassId = passId;
   return true;
 }
 
@@ -1612,6 +1739,59 @@ function buildLayoutCacheKey(available: Rect, options: ComputeLayoutOptions): st
   }|${options.borderBox ? 1 : 0}|${themeKey}|${kbKey}`;
 }
 
+function computeOptMask(
+  options: ComputeLayoutOptions,
+  kbFrame: Rect | null,
+  kbH: number
+): number {
+  let mask = options.stretchCrossAxis === false ? 0 : OPT_MASK_STRETCH;
+  if (options.borderBox) mask |= OPT_MASK_BORDER_BOX;
+  if (options.theme) mask |= OPT_MASK_HAS_THEME;
+  if (kbFrame) mask |= OPT_MASK_HAS_KB_FRAME;
+  else if (kbH > 0) mask |= OPT_MASK_HAS_KB_H;
+  return mask;
+}
+
+function slot0Matches(
+  entry: CrossFrameNodeCache,
+  available: Rect,
+  options: ComputeLayoutOptions,
+  optMask: number,
+  kbFrame: Rect | null,
+  kbH: number
+): boolean {
+  if (
+    entry.result0 === null ||
+    entry.mv0 !== textMeasurerVersion ||
+    entry.aw0 !== available.width ||
+    entry.ah0 !== available.height ||
+    entry.optMask0 !== optMask
+  ) {
+    return false;
+  }
+  if ((optMask & OPT_MASK_HAS_THEME) !== 0) {
+    const t = options.theme!;
+    if (entry.themeCs0 !== t.colorScheme || entry.themeDt0 !== t.dynamicTypeScale) {
+      return false;
+    }
+  }
+  if ((optMask & OPT_MASK_HAS_KB_FRAME) !== 0) {
+    const ef = entry.kbFrame0;
+    if (
+      !ef ||
+      ef.x !== kbFrame!.x ||
+      ef.y !== kbFrame!.y ||
+      ef.width !== kbFrame!.width ||
+      ef.height !== kbFrame!.height
+    ) {
+      return false;
+    }
+  } else if ((optMask & OPT_MASK_HAS_KB_H) !== 0) {
+    if (entry.kbH0 !== kbH) return false;
+  }
+  return true;
+}
+
 function layoutCached(
   passId: number,
   node: SceneNodeInput,
@@ -1622,26 +1802,40 @@ function layoutCached(
     return layoutNode(node, available, options, passId);
   }
 
-  const key = buildLayoutCacheKey(available, options);
-  const hasActiveKeyboard = Boolean(
-    (options.keyboardFrame && options.keyboardFrame.height > 0) ||
-      (options.keyboardHeight && options.keyboardHeight > 0)
-  );
+  const kbFrame =
+    options.keyboardFrame && options.keyboardFrame.height > 0 ? options.keyboardFrame : null;
+  const kbH = !kbFrame && options.keyboardHeight && options.keyboardHeight > 0 ? options.keyboardHeight : 0;
+  const optMask = computeOptMask(options, kbFrame, kbH);
+  const hasActiveKeyboard = kbFrame !== null || kbH > 0;
+
   const existing = crossFrameLayoutCache.get(node);
   if (existing) {
-    if (isSnapshotValid(node, existing.snapshot, passId)) {
+    if (isEntryValid(node, existing, passId)) {
       let hitX = 0;
       let hitY = 0;
       let hitResult: LayoutNode | null = null;
       let hitSlot: CrossFrameLayoutEntry | null = null;
-      let isSlot0 = false;
+      let hitSlotIndex = -1;
 
-      if (existing.key0 === key) {
+      if (slot0Matches(existing, available, options, optMask, kbFrame, kbH)) {
         hitX = existing.x0;
         hitY = existing.y0;
         hitResult = existing.result0;
-        isSlot0 = true;
+        hitSlotIndex = 0;
+      } else if (
+        existing.result1 !== null &&
+        (optMask & (OPT_MASK_HAS_THEME | OPT_MASK_HAS_KB_FRAME | OPT_MASK_HAS_KB_H)) === 0 &&
+        existing.mv1 === textMeasurerVersion &&
+        existing.aw1 === available.width &&
+        existing.ah1 === available.height &&
+        existing.optMask1 === optMask
+      ) {
+        hitX = existing.x1;
+        hitY = existing.y1;
+        hitResult = existing.result1;
+        hitSlotIndex = 1;
       } else if (existing.extra) {
+        const key = buildLayoutCacheKey(available, options);
         const entry = existing.extra.get(key);
         if (entry) {
           hitX = entry.x;
@@ -1654,7 +1848,7 @@ function layoutCached(
       if (
         hitResult &&
         !(
-          (existing.snapshot.flags & SNAP_FLAG_KEYBOARD_AVOIDING) !== 0 &&
+          (existing.flags & SNAP_FLAG_KEYBOARD_AVOIDING) !== 0 &&
           hasActiveKeyboard &&
           Math.abs(available.y - hitY) >= 1e-6
         )
@@ -1662,17 +1856,21 @@ function layoutCached(
         const dx = available.x - hitX;
         const dy = available.y - hitY;
         const zeroShift = Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6;
-        if ((existing.snapshot.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) === 0) {
+        if ((existing.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) === 0) {
           if (zeroShift) {
             return hitResult;
           }
           const shifted = cloneLayoutShifted(hitResult, dx, dy);
           // Re-anchor cached entry at the latest origin so subsequent frames at this origin
           // become 0-shift reference hits.
-          if (isSlot0) {
+          if (hitSlotIndex === 0) {
             existing.x0 = available.x;
             existing.y0 = available.y;
             existing.result0 = shifted;
+          } else if (hitSlotIndex === 1) {
+            existing.x1 = available.x;
+            existing.y1 = available.y;
+            existing.result1 = shifted;
           } else if (hitSlot) {
             hitSlot.x = available.x;
             hitSlot.y = available.y;
@@ -1684,36 +1882,73 @@ function layoutCached(
       }
     } else {
       // Invalidated by in-place mutation: drop stale entries.
-      existing.key0 = '';
+      existing.result0 = null;
+      existing.result1 = null;
       existing.extra?.clear();
     }
   }
 
   const result = layoutNode(node, available, options, passId);
-  const snapshot = buildNodeSnapshot(node, passId);
-  const cachedResult =
-    (snapshot.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) !== 0
-      ? cloneLayoutShifted(result, 0, 0)
-      : result;
 
   const nodeCache = crossFrameLayoutCache.get(node);
   if (!nodeCache) {
-    crossFrameLayoutCache.set(node, {
-      snapshot,
-      key0: key,
-      x0: available.x,
-      y0: available.y,
-      result0: cachedResult,
-      extra: null,
-    });
+    const entry = createTrackingEntry(node, passId);
+    const cachedResult =
+      (entry.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) !== 0
+        ? cloneLayoutShifted(result, 0, 0)
+        : result;
+    entry.mv0 = textMeasurerVersion;
+    entry.aw0 = available.width;
+    entry.ah0 = available.height;
+    entry.optMask0 = optMask;
+    entry.themeCs0 = options.theme?.colorScheme;
+    entry.themeDt0 = options.theme?.dynamicTypeScale;
+    entry.kbH0 = kbH;
+    entry.kbFrame0 = kbFrame ? { ...kbFrame } : undefined;
+    entry.x0 = available.x;
+    entry.y0 = available.y;
+    entry.result0 = cachedResult;
+    crossFrameLayoutCache.set(node, entry);
   } else {
-    nodeCache.snapshot = snapshot;
-    if (nodeCache.key0 === '' || nodeCache.key0 === key) {
-      nodeCache.key0 = key;
+    if (nodeCache.lastValidatedPassId !== passId) {
+      populateEntryMetadata(nodeCache, node, passId);
+    }
+    const cachedResult =
+      (nodeCache.flags & SNAP_FLAG_DYNAMIC_PRESENTATION) !== 0
+        ? cloneLayoutShifted(result, 0, 0)
+        : result;
+    if (
+      nodeCache.result0 === null ||
+      slot0Matches(nodeCache, available, options, optMask, kbFrame, kbH)
+    ) {
+      nodeCache.mv0 = textMeasurerVersion;
+      nodeCache.aw0 = available.width;
+      nodeCache.ah0 = available.height;
+      nodeCache.optMask0 = optMask;
+      nodeCache.themeCs0 = options.theme?.colorScheme;
+      nodeCache.themeDt0 = options.theme?.dynamicTypeScale;
+      nodeCache.kbH0 = kbH;
+      nodeCache.kbFrame0 = kbFrame ? { ...kbFrame } : undefined;
       nodeCache.x0 = available.x;
       nodeCache.y0 = available.y;
       nodeCache.result0 = cachedResult;
+    } else if (
+      (optMask & (OPT_MASK_HAS_THEME | OPT_MASK_HAS_KB_FRAME | OPT_MASK_HAS_KB_H)) === 0 &&
+      (nodeCache.result1 === null ||
+        (nodeCache.mv1 === textMeasurerVersion &&
+          nodeCache.aw1 === available.width &&
+          nodeCache.ah1 === available.height &&
+          nodeCache.optMask1 === optMask))
+    ) {
+      nodeCache.mv1 = textMeasurerVersion;
+      nodeCache.aw1 = available.width;
+      nodeCache.ah1 = available.height;
+      nodeCache.optMask1 = optMask;
+      nodeCache.x1 = available.x;
+      nodeCache.y1 = available.y;
+      nodeCache.result1 = cachedResult;
     } else {
+      const key = buildLayoutCacheKey(available, options);
       if (!nodeCache.extra) {
         nodeCache.extra = new Map();
       } else if (nodeCache.extra.size >= CROSS_FRAME_EXTRA_ENTRY_LIMIT && !nodeCache.extra.has(key)) {
@@ -1831,9 +2066,20 @@ function layoutNode(
 
   const direction = style.flexDirection ?? 'column';
   const gap = style.gap ?? 0;
-  const allChildren = node.children ?? [];
-  const flowChildren = allChildren.filter((c) => c.style?.position !== 'absolute');
-  const absChildren = allChildren.filter((c) => c.style?.position === 'absolute');
+  const allChildren = node.children && node.children.length > 0 ? node.children : EMPTY_SCENE_CHILDREN;
+  let hasAbsChildren = false;
+  for (let i = 0; i < allChildren.length; i++) {
+    if (allChildren[i]!.style?.position === 'absolute') {
+      hasAbsChildren = true;
+      break;
+    }
+  }
+  const flowChildren = hasAbsChildren
+    ? allChildren.filter((c) => c.style?.position !== 'absolute')
+    : allChildren;
+  const absChildren = hasAbsChildren
+    ? allChildren.filter((c) => c.style?.position === 'absolute')
+    : EMPTY_SCENE_CHILDREN;
 
   const innerX = available.x + padLeft;
   const innerY = available.y + padTop;
@@ -1849,7 +2095,34 @@ function layoutNode(
     style.gridTemplateColumns != null ||
     style.gridTemplateRows != null;
 
-  if (isGrid) {
+  if (flowChildren.length === 0 && !isGrid) {
+    if (direction === 'row') {
+      const isHugWidth = style.width == null && (style.flex ?? 0) === 0 && !stretchCrossAxis;
+      if (isHugWidth) {
+        innerWidth = 0;
+        width = padLeft + padRight;
+      }
+      if (height == null) {
+        height = padTop + padBottom;
+      }
+    } else {
+      if (
+        options.borderBox &&
+        !stretchCrossAxis &&
+        style.width == null &&
+        (style.flex ?? 0) === 0 &&
+        node.type === 'View' &&
+        !node.svgPath &&
+        !node.vectorDrawList
+      ) {
+        innerWidth = 0;
+        width = padLeft + padRight;
+      }
+      if (height == null) {
+        height = padTop + padBottom;
+      }
+    }
+  } else if (isGrid) {
     const colGap = finiteNonNeg(style.gridColumnGap ?? style.gap, 0);
     const rowGap = finiteNonNeg(style.gridRowGap ?? style.gap, 0);
     const colTracks = parseGridTrackTemplate(style.gridTemplateColumns, innerWidth, colGap);
@@ -2396,48 +2669,53 @@ function layoutNode(
   const finalH = height ?? 0;
 
   // Layout position: 'absolute' children relative to this container's border box
-  const laidOutAbs: LayoutNode[] = absChildren.map((child) => {
-    const cs: NodeStyle = child.style ?? {};
-    // Percentages resolve against this container; the child re-resolves its own style
-    // against the box it is handed, so a string size gets the container size as that box.
-    const ownW = resolveDimension(cs.width, width);
-    const ownH = resolveDimension(cs.height, finalH);
-    const absW = ownW ?? (cs.left != null && cs.right != null ? Math.max(0, width - cs.left - cs.right) : width);
-    const absH = ownH ?? (cs.top != null && cs.bottom != null ? Math.max(0, finalH - cs.top - cs.bottom) : finalH);
-    const availW = typeof cs.width === 'string' ? width : absW;
-    const availH = typeof cs.height === 'string' ? finalH : absH;
-    const rightAnchoredHug = cs.left == null && cs.right != null && cs.width == null;
-    const bottomAnchoredHug = cs.top == null && cs.bottom != null && cs.height == null;
-    const absX =
-      available.x +
-      (cs.left != null ? cs.left : cs.right != null && !rightAnchoredHug ? width - absW - cs.right : 0);
-    const absY =
-      available.y +
-      (cs.top != null ? cs.top : cs.bottom != null && !bottomAnchoredHug ? finalH - absH - cs.bottom : 0);
-    let laid = layoutCached(
-      passId,
-      child,
-      { x: absX, y: absY, width: availW, height: availH },
-      { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
-    );
-    const shiftX = rightAnchoredHug
-      ? available.x + width - laid.modelRect.width - cs.right! - laid.modelRect.x
-      : 0;
-    const shiftY = bottomAnchoredHug
-      ? available.y + finalH - laid.modelRect.height - cs.bottom! - laid.modelRect.y
-      : 0;
-    if (shiftX !== 0 || shiftY !== 0) {
-      laid = shiftLayoutNode(laid, shiftX, shiftY);
-    }
-    return laid;
-  });
+  let laidOutChildren: LayoutNode[];
+  if (!hasAbsChildren) {
+    laidOutChildren = laidOutFlow;
+  } else {
+    const laidOutAbs: LayoutNode[] = absChildren.map((child) => {
+      const cs: NodeStyle = child.style ?? {};
+      // Percentages resolve against this container; the child re-resolves its own style
+      // against the box it is handed, so a string size gets the container size as that box.
+      const ownW = resolveDimension(cs.width, width);
+      const ownH = resolveDimension(cs.height, finalH);
+      const absW = ownW ?? (cs.left != null && cs.right != null ? Math.max(0, width - cs.left - cs.right) : width);
+      const absH = ownH ?? (cs.top != null && cs.bottom != null ? Math.max(0, finalH - cs.top - cs.bottom) : finalH);
+      const availW = typeof cs.width === 'string' ? width : absW;
+      const availH = typeof cs.height === 'string' ? finalH : absH;
+      const rightAnchoredHug = cs.left == null && cs.right != null && cs.width == null;
+      const bottomAnchoredHug = cs.top == null && cs.bottom != null && cs.height == null;
+      const absX =
+        available.x +
+        (cs.left != null ? cs.left : cs.right != null && !rightAnchoredHug ? width - absW - cs.right : 0);
+      const absY =
+        available.y +
+        (cs.top != null ? cs.top : cs.bottom != null && !bottomAnchoredHug ? finalH - absH - cs.bottom : 0);
+      let laid = layoutCached(
+        passId,
+        child,
+        { x: absX, y: absY, width: availW, height: availH },
+        { stretchCrossAxis: false, theme: activeTheme, borderBox: options.borderBox, keyboardFrame: options.keyboardFrame, keyboardHeight: options.keyboardHeight }
+      );
+      const shiftX = rightAnchoredHug
+        ? available.x + width - laid.modelRect.width - cs.right! - laid.modelRect.x
+        : 0;
+      const shiftY = bottomAnchoredHug
+        ? available.y + finalH - laid.modelRect.height - cs.bottom! - laid.modelRect.y
+        : 0;
+      if (shiftX !== 0 || shiftY !== 0) {
+        laid = shiftLayoutNode(laid, shiftX, shiftY);
+      }
+      return laid;
+    });
 
-  // Preserve original child z-order
-  let flowIdx = 0;
-  let absIdx = 0;
-  const laidOutChildren: LayoutNode[] = allChildren.map((c) =>
-    c.style?.position === 'absolute' ? laidOutAbs[absIdx++]! : laidOutFlow[flowIdx++]!
-  );
+    // Preserve original child z-order
+    let flowIdx = 0;
+    let absIdx = 0;
+    laidOutChildren = allChildren.map((c) =>
+      c.style?.position === 'absolute' ? laidOutAbs[absIdx++]! : laidOutFlow[flowIdx++]!
+    );
+  }
 
   if (keyboardPositionShiftY !== 0) {
     for (let i = 0; i < laidOutChildren.length; i++) {
@@ -2488,6 +2766,41 @@ function layoutNode(
       : undefined;
 
   // The input theme is a partial override; the laid-out node carries the resolved `activeTheme`.
+  const presentationTransform: PresentationTransform = {
+    translateX: finiteOr(style.translateX, 0),
+    translateY: finiteOr(style.translateY, 0),
+    scale: finiteOr(style.scale, 1),
+    scaleX: finiteOr(style.scaleX, 1),
+    scaleY: finiteOr(style.scaleY, 1),
+    rotate: finiteOr(style.rotate, 0),
+    anchorX: finiteOr(style.anchorX, 0.5),
+    anchorY: finiteOr(style.anchorY, 0.5),
+    opacity: clamp01(style.opacity, 1),
+  };
+  const presentationRect: Rect = {
+    x: modelRect.x,
+    y: modelRect.y,
+    width: modelRect.width,
+    height: modelRect.height,
+  };
+  const glassEffect = node.glassEffect ? { ...node.glassEffect } : undefined;
+
+  if (node.theme === undefined && !activeTheme) {
+    const out = {
+      ...node,
+      style,
+      glassEffect,
+      modelRect,
+      presentationRect,
+      presentationTransform,
+      children: laidOutChildren,
+    } as LayoutNode;
+    if (normalizedVectorDrawList) out.vectorDrawList = normalizedVectorDrawList;
+    if (normalizedProps) out.props = normalizedProps;
+    if (scrollMetrics) out.scrollMetrics = scrollMetrics;
+    return out;
+  }
+
   const { theme: _partialTheme, ...nodeFields } = node;
   return {
     ...nodeFields,
@@ -2495,20 +2808,10 @@ function layoutNode(
     ...(normalizedVectorDrawList ? { vectorDrawList: normalizedVectorDrawList } : {}),
     ...(normalizedProps ? { props: normalizedProps } : {}),
     ...(activeTheme ? { theme: activeTheme, borderBox: options.borderBox } : {}),
-    glassEffect: node.glassEffect ? { ...node.glassEffect } : undefined,
+    glassEffect,
     modelRect,
-    presentationRect: { ...modelRect },
-    presentationTransform: {
-      translateX: finiteOr(style.translateX, 0),
-      translateY: finiteOr(style.translateY, 0),
-      scale: finiteOr(style.scale, 1),
-      scaleX: finiteOr(style.scaleX, 1),
-      scaleY: finiteOr(style.scaleY, 1),
-      rotate: finiteOr(style.rotate, 0),
-      anchorX: finiteOr(style.anchorX, 0.5),
-      anchorY: finiteOr(style.anchorY, 0.5),
-      opacity: clamp01(style.opacity, 1),
-    },
+    presentationRect,
+    presentationTransform,
     ...(scrollMetrics ? { scrollMetrics } : {}),
     children: laidOutChildren,
   };
