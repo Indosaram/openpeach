@@ -153,7 +153,7 @@
 
     .topbar-left { flex: 1 1 auto; }
     .topbar-center { flex: 0 0 auto; }
-    .topbar-right { flex: 0 0 auto; }
+    .topbar-right { flex: 0 0 auto; position: relative; }
 
     .brand-lockup {
       display: inline-flex;
@@ -1280,6 +1280,485 @@
       display: none;
     }
 
+    /* Project Switcher (Daemon Multi-Project Mode, hidden when single-project/static) */
+    .project-switcher {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 8px;
+      background: var(--surface-panel);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      flex-shrink: 0;
+    }
+    .project-switcher[hidden] { display: none; }
+    .project-switcher svg {
+      color: var(--ink-secondary);
+      flex-shrink: 0;
+    }
+    .project-switcher select {
+      appearance: none;
+      background: transparent;
+      color: var(--ink-primary);
+      border: none;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      height: 26px;
+      max-width: 170px;
+      padding: 0 18px 0 2px;
+      cursor: pointer;
+      background-image: linear-gradient(45deg, transparent 50%, var(--ink-secondary) 50%), linear-gradient(135deg, var(--ink-secondary) 50%, transparent 50%);
+      background-position: calc(100% - 10px) 11px, calc(100% - 6px) 11px;
+      background-size: 4px 4px, 4px 4px;
+      background-repeat: no-repeat;
+    }
+    .project-switcher select option {
+      background: var(--surface-elevated);
+      color: var(--ink-primary);
+    }
+
+    /* Daemon Pairing Popover */
+    .daemon-pair-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      border-radius: 8px;
+      border: 1px solid var(--border-default);
+      background: var(--surface-elevated);
+      color: var(--ink-secondary);
+      cursor: pointer;
+      transition: background var(--motion-micro), color var(--motion-micro), border-color var(--motion-micro);
+    }
+    .daemon-pair-btn:hover {
+      background: var(--wash-hover);
+      color: var(--ink-primary);
+      border-color: var(--border-strong);
+    }
+    .daemon-pair-btn.daemon-connected {
+      color: var(--status-ok);
+    }
+    .daemon-pair-btn[aria-expanded="true"] {
+      background: var(--wash-active);
+      color: var(--ink-primary);
+    }
+
+    .daemon-pairing-popover {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: 300px;
+      padding: 14px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.48);
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      z-index: 65;
+    }
+    .daemon-pairing-popover.visible { display: flex; }
+    .daemon-popover-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .daemon-popover-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+    .daemon-status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: var(--radius-pill);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-default);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-secondary);
+    }
+    .daemon-status-badge::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ink-tertiary);
+    }
+    .daemon-status-badge[data-status="connected"] { color: var(--ink-primary); }
+    .daemon-status-badge[data-status="connected"]::before { background: var(--status-ok); }
+    .daemon-status-badge[data-status="connecting"]::before { background: var(--status-warn); }
+    .daemon-status-badge[data-status="unauthorized"] { color: var(--status-error); }
+    .daemon-status-badge[data-status="unauthorized"]::before { background: var(--status-error); }
+
+    .daemon-cmd-hint {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-secondary);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 7px 9px;
+      user-select: all;
+    }
+    .daemon-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .daemon-field label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-tertiary);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    .daemon-field input {
+      width: 100%;
+      height: 32px;
+      padding: 0 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: var(--surface-panel);
+      color: var(--ink-primary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .daemon-popover-actions {
+      display: flex;
+      gap: 8px;
+    }
+    .daemon-popover-actions button {
+      flex: 1 1 auto;
+      height: 32px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .daemon-btn-primary {
+      background: var(--accent-peach);
+      color: var(--ink-on-accent);
+      border: none;
+    }
+    .daemon-btn-primary:hover:not(:disabled) { background: var(--accent-peach-hover); }
+    .daemon-btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+    .daemon-btn-ghost {
+      background: var(--surface-panel);
+      color: var(--ink-secondary);
+      border: 1px solid var(--border-default);
+    }
+    .daemon-btn-ghost:hover:not(:disabled) {
+      background: var(--wash-hover);
+      color: var(--ink-primary);
+      border-color: var(--border-strong);
+    }
+    .daemon-btn-ghost:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* Native iOS Build Drawer */
+    .native-build-drawer {
+      display: none;
+      width: 360px;
+      flex-shrink: 0;
+      min-block-size: 0;
+      overflow-y: auto;
+      background: var(--surface-panel);
+      border-left: 1px solid var(--border-default);
+      padding: 16px;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .native-build-drawer.open { display: flex; }
+
+    .native-offline-banner {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .native-offline-banner[hidden] { display: none; }
+    .native-offline-banner p {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--ink-secondary);
+    }
+
+    .native-backend-segmented {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 2px;
+      padding: 3px;
+      background: var(--surface-panel);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+    }
+    .native-backend-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 6px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background var(--motion-micro), color var(--motion-micro);
+    }
+    .native-backend-btn:hover {
+      background: var(--wash-hover);
+      color: var(--ink-primary);
+    }
+    .native-backend-btn.active {
+      background: var(--surface-elevated);
+      color: var(--ink-primary);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    }
+    .backend-cap-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ink-tertiary);
+      flex-shrink: 0;
+    }
+    .backend-cap-dot[data-available="true"] {
+      background: var(--status-ok);
+    }
+    .native-capability-note {
+      margin: 0;
+      font-size: 11.5px;
+      line-height: 1.4;
+      color: var(--ink-secondary);
+    }
+    .native-remote-fields {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .native-remote-fields[hidden] { display: none; }
+
+    .native-action-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .native-action-row .daemon-btn-primary {
+      flex: 1 1 auto;
+      height: 36px;
+      border-radius: 8px;
+      font-size: 12.5px;
+    }
+    .native-action-row .daemon-btn-ghost {
+      height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .native-timer {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-secondary);
+      min-width: 46px;
+      text-align: right;
+    }
+
+    /* Phase Stepper */
+    .native-stepper {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .native-step {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 28px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-tertiary);
+    }
+    .native-step::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ink-tertiary);
+    }
+    .native-step[data-status="active"] {
+      background: var(--wash-active);
+      border-color: var(--border-strong);
+      color: var(--ink-primary);
+      font-weight: 600;
+    }
+    .native-step[data-status="active"]::before { background: var(--accent-peach); }
+    .native-step[data-status="done"] {
+      color: var(--ink-primary);
+      border-color: var(--border-default);
+    }
+    .native-step[data-status="done"]::before { background: var(--status-ok); }
+    .native-step[data-status="error"] {
+      color: var(--status-error);
+      border-color: var(--border-strong);
+    }
+    .native-step[data-status="error"]::before { background: var(--status-error); }
+
+    /* Dual-Option Setup Card (XenoCI Sponsor + BYO Worker) */
+    .native-setup-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .native-setup-card[hidden] { display: none; }
+    .native-setup-option {
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .native-setup-option-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+    .native-sponsor-pill {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      padding: 2px 7px;
+      border-radius: var(--radius-pill);
+      background: var(--accent-peach-soft);
+      color: var(--accent-peach);
+    }
+    .native-setup-option p {
+      margin: 0;
+      font-size: 11.5px;
+      line-height: 1.4;
+      color: var(--ink-secondary);
+    }
+    .native-setup-link {
+      font-size: 11.5px;
+      color: var(--accent-peach);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .native-setup-link:hover { text-decoration: underline; }
+
+    /* Summary Card & Screenshot Preview */
+    .native-summary-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .native-summary-card[hidden] { display: none; }
+    .native-summary-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 22px;
+      padding: 0 9px;
+      border-radius: var(--radius-pill);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-default);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+    }
+    .native-summary-pill[data-status="passed"] { color: var(--status-ok); }
+    .native-summary-pill[data-status="failed"] { color: var(--status-error); }
+    .native-summary-pill[data-status="cancelled"] { color: var(--status-warn); }
+    .native-error-excerpt {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-default);
+      color: var(--status-error);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .native-error-excerpt[hidden] { display: none; }
+
+    .native-screenshot-wrap {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .native-screenshot-wrap[hidden] { display: none; }
+    .native-screenshot-wrap img {
+      width: 100%;
+      max-height: 260px;
+      object-fit: contain;
+      border-radius: var(--radius-sm);
+      background: var(--surface-panel);
+    }
+
+    .native-log-pre {
+      margin: 0;
+      min-height: 110px;
+      max-height: 220px;
+      overflow-y: auto;
+      padding: 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-panel);
+      border: 1px solid var(--border-subtle);
+      color: var(--ink-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
     /* Below 1680px the collaboration tools go icon-only so every target tab stays visible. */
     @media (max-width: 1679px) {
       .collab-toolbar .toolbar-btn > span { display: none; }
@@ -1303,13 +1782,13 @@
       /* Touch-sized controls and a 12px text floor on the stacked phone/tablet layout. */
       .target-btn, .toolbar-btn, .mock-toggle-btn, .device-selector-wrap select { height: 36px; }
       .collab-toolbar .toolbar-btn { width: 36px; }
-      .sidebar button, .mock-drawer button { min-height: 36px; }
+      .sidebar button, .mock-drawer button, .native-build-drawer button { min-height: 36px; }
       .device-selector-wrap select { background-position: calc(100% - 10px) 16px, calc(100% - 6px) 16px; }
       .pill, .target-status, .hmr-hud, .hmr-error-body, .badge, .section-title, .inspector-kv span, .inspector-kv strong,
       .inspector-path, .scrubber-meta, details.workbench-details summary, .metric span, .metric strong, .mock-log-pre,
       .mock-meta, .mock-chips button, .mock-error, .perm-badge, .mock-upload-row, .mock-upload-row input[type="file"] { font-size: 12px; }
       .workbench { flex-direction: column; overflow: visible; }
-      .sidebar, .mock-drawer { width: 100%; border-left: none; border-top: 1px solid var(--border-subtle); }
+      .sidebar, .mock-drawer, .native-build-drawer { width: 100%; border-left: none; border-top: 1px solid var(--border-subtle); }
     }
   </style>
 </head>
@@ -1325,6 +1804,10 @@
         </svg>
         <span class="brand-wordmark">OpenPeach</span>
         <span class="brand-version">v1.1</span>
+      </div>
+      <div id="project-switcher" class="project-switcher" hidden>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        <select id="project-selector" aria-label="Active Local Project"></select>
       </div>
       <nav class="target-switcher" id="target-switcher" role="tablist" aria-label="Multi-Platform Target Switcher">
         <button type="button" class="target-btn active" data-target="demo" role="tab" aria-selected="true">iOS Demo</button>
@@ -1379,6 +1862,49 @@
 
     <div class="topbar-right">
       <span id="pill-ws" class="pill">WS: Connecting</span>
+      <button
+        id="btn-daemon-pair"
+        type="button"
+        class="daemon-pair-btn"
+        aria-expanded="false"
+        aria-controls="daemon-pairing-popover"
+        aria-label="Connect Local Daemon"
+        title="Connect Local Daemon"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+      </button>
+      <div id="daemon-pairing-popover" class="daemon-pairing-popover" role="dialog" aria-label="Connect Local Daemon" aria-hidden="true">
+        <div class="daemon-popover-header">
+          <span class="daemon-popover-title">Local Daemon</span>
+          <span id="daemon-pair-status" class="daemon-status-badge" data-status="offline">Offline</span>
+        </div>
+        <div class="daemon-cmd-hint">$ bunx openpeach daemon start</div>
+        <div class="daemon-field">
+          <label for="daemon-pair-url">Daemon URL</label>
+          <input id="daemon-pair-url" type="text" value="http://127.0.0.1:4791" placeholder="http://127.0.0.1:4791" autocomplete="off" />
+        </div>
+        <div class="daemon-field">
+          <label for="daemon-pair-token">Pairing Token</label>
+          <input id="daemon-pair-token" type="password" placeholder="Paste daemon pairing token" autocomplete="off" />
+        </div>
+        <div id="daemon-pair-error" class="mock-error" role="alert"></div>
+        <div class="daemon-popover-actions">
+          <button id="btn-daemon-connect" type="button" class="daemon-btn-primary">Connect</button>
+          <button id="btn-daemon-disconnect" type="button" class="daemon-btn-ghost" hidden>Disconnect</button>
+        </div>
+      </div>
+      <button
+        id="btn-toggle-native-build"
+        type="button"
+        class="mock-toggle-btn"
+        aria-expanded="false"
+        aria-controls="native-build-drawer"
+        aria-label="Native iOS Build"
+        title="Open Native iOS Build Drawer"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M9 11l2 2 4-4"/></svg>
+        <span>Native iOS</span>
+      </button>
       <button
         id="btn-toggle-mock-panel"
         type="button"
@@ -1721,6 +2247,118 @@
           <button id="mock-call-log-clear" type="button">Clear</button>
         </div>
         <pre id="mock-call-log" class="mock-log-pre">Waiting for native bridge calls...</pre>
+      </section>
+    </aside>
+
+    <aside
+      id="native-build-drawer"
+      class="native-build-drawer"
+      aria-label="Native iOS Build and Verification"
+      aria-hidden="true"
+    >
+      <div class="mock-drawer-header">
+        <h2>
+          Native iOS
+          <span id="native-build-conn-badge" class="daemon-status-badge" data-status="offline">Offline</span>
+        </h2>
+        <button id="btn-close-native-build" type="button" class="icon-close-btn" aria-label="Close Native iOS Build Drawer">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <section id="native-build-offline-banner" class="native-offline-banner" aria-label="Daemon Connection Required">
+        <div class="section-title" style="margin: 0;">Connect Local Daemon</div>
+        <p>Start the local OpenPeach bridge daemon to run real iOS builds via Local Mac, XenoCI, or BYO Remote Mac.</p>
+        <div class="daemon-cmd-hint">$ bunx openpeach daemon start</div>
+        <button id="btn-native-open-pairing" type="button" class="daemon-btn-ghost" style="height: 32px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer;">Open Pairing Settings</button>
+      </section>
+
+      <section class="mock-section" aria-label="Native Build Backend Selector">
+        <div class="section-title" style="margin: 0;">Execution Backend</div>
+        <div id="native-backend-selector" class="native-backend-segmented" role="radiogroup" aria-label="Native iOS Build Backend">
+          <button type="button" class="native-backend-btn active" role="radio" aria-checked="true" data-backend="auto">
+            <span class="backend-cap-dot" data-available="false"></span>
+            <span>Auto</span>
+          </button>
+          <button type="button" class="native-backend-btn" role="radio" aria-checked="false" data-backend="local">
+            <span class="backend-cap-dot" data-available="false"></span>
+            <span>Local Mac</span>
+          </button>
+          <button type="button" class="native-backend-btn" role="radio" aria-checked="false" data-backend="xenoci">
+            <span class="backend-cap-dot" data-available="false"></span>
+            <span>XenoCI</span>
+          </button>
+          <button type="button" class="native-backend-btn" role="radio" aria-checked="false" data-backend="remote">
+            <span class="backend-cap-dot" data-available="false"></span>
+            <span>BYO Remote</span>
+          </button>
+        </div>
+        <p id="native-backend-capability-note" class="native-capability-note">Connect a local OpenPeach daemon to detect Xcode, XenoCI Box, or BYO remote workers.</p>
+
+        <div id="native-remote-fields" class="native-remote-fields" hidden>
+          <div class="daemon-field">
+            <label for="native-remote-url">Worker URL</label>
+            <input id="native-remote-url" type="text" placeholder="http://mac-mini.local:4792" autocomplete="off" />
+          </div>
+          <div class="daemon-field">
+            <label for="native-remote-token">Worker Token</label>
+            <input id="native-remote-token" type="password" placeholder="OPENPEACH_WORKER_TOKEN" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="native-action-row">
+          <button id="btn-native-build-run" type="button" class="daemon-btn-primary" disabled>Run Native iOS Build</button>
+          <button id="btn-native-build-cancel" type="button" class="daemon-btn-ghost" disabled>Cancel</button>
+          <span id="native-build-timer" class="native-timer">0.0s</span>
+        </div>
+      </section>
+
+      <section id="native-build-setup-card" class="native-setup-card" aria-label="Native iOS Backend Setup Options" hidden>
+        <div class="section-title" style="margin: 0;">Choose a Native iOS Build Backend</div>
+        <div class="native-setup-option">
+          <div class="native-setup-option-head">
+            <span>Option 1: XenoCI Managed Mac</span>
+            <span class="native-sponsor-pill">Sponsor</span>
+          </div>
+          <p>On-demand Apple Silicon builds without owning a Mac. First GitHub sign-in includes $10 free credit.</p>
+          <div class="daemon-cmd-hint">$ npm i -g @xenoci/box &amp;&amp; box login</div>
+          <a class="native-setup-link" href="https://docs.xenoci.com/setup" target="_blank" rel="noopener noreferrer">XenoCI Setup Guide</a>
+        </div>
+        <div class="native-setup-option">
+          <div class="native-setup-option-head">
+            <span>Option 2: BYO Remote Mac</span>
+          </div>
+          <p>Use your own macOS machine on your LAN or Tailscale with zero third-party accounts.</p>
+          <div class="daemon-cmd-hint">$ openpeach worker --token &lt;secret&gt;</div>
+        </div>
+      </section>
+
+      <section class="mock-section" aria-label="Native Build Progress">
+        <div class="section-title" style="margin: 0;">Pipeline Phase</div>
+        <div id="native-build-stepper" class="native-stepper">
+          <div class="native-step" data-step="upload" data-status="pending">upload</div>
+          <div class="native-step" data-step="build" data-status="pending">build</div>
+          <div class="native-step" data-step="launch" data-status="pending">launch</div>
+          <div class="native-step" data-step="grade" data-status="pending">grade</div>
+        </div>
+      </section>
+
+      <section id="native-build-summary" class="native-summary-card" aria-label="Native Build Summary" hidden>
+        <div class="mock-row-header">
+          <span id="native-build-summary-status" class="native-summary-pill" data-status="idle">IDLE</span>
+          <span id="native-build-summary-meta" class="mock-meta"></span>
+        </div>
+        <pre id="native-build-error-excerpt" class="native-error-excerpt" role="alert" hidden></pre>
+      </section>
+
+      <section id="native-build-screenshot-wrap" class="native-screenshot-wrap" aria-label="Native iOS Screenshot Preview" hidden>
+        <div class="section-title" style="margin: 0;">Simulator Screenshot</div>
+        <img id="native-build-screenshot" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" alt="Native iOS build screenshot" />
+      </section>
+
+      <section class="mock-section" aria-label="Native Build NDJSON Log">
+        <div class="section-title" style="margin: 0;">Live Build Log</div>
+        <pre id="native-build-log" class="native-log-pre" aria-live="polite">Ready. Select a backend and run native iOS verification.</pre>
       </section>
     </aside>
   </div>
@@ -2496,8 +3134,14 @@
         }
         return;
       }
-      const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-      ws = new WebSocket(`${proto}${location.host}/ws`);
+      const daemonClient = nativeBuildStudio && nativeBuildStudio.daemonClient;
+      const daemonState = daemonClient ? daemonClient.getState() : null;
+      if (daemonClient && daemonState && daemonState.hasToken && daemonState.baseUrl) {
+        ws = daemonClient.createWebSocket('/ws');
+      } else {
+        const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+        ws = new WebSocket(`${proto}${location.host}/ws`);
+      }
       const wsPill = document.getElementById('pill-ws');
 
       ws.onopen = () => {
@@ -3499,6 +4143,25 @@
       typeof window.OpenPeachBrowserRuntime.mountMockControlPanel === 'function'
     ) {
       window.OpenPeachBrowserRuntime.mountMockControlPanel();
+    }
+
+    let nativeBuildStudio = null;
+    if (
+      window.OpenPeachBrowserRuntime &&
+      typeof window.OpenPeachBrowserRuntime.mountNativeBuildStudio === 'function'
+    ) {
+      nativeBuildStudio = window.OpenPeachBrowserRuntime.mountNativeBuildStudio({
+        autoConnect: !IS_STATIC_MODE,
+        onDaemonConnected: (daemonState) => {
+          window.__OPENPEACH_STATE__.daemon = daemonState;
+          if (!IS_STATIC_MODE && (!ws || ws.readyState === WebSocket.CLOSED)) {
+            connectWebSocket();
+          }
+        },
+        onProjectActivated: (projectId) => {
+          window.__OPENPEACH_STATE__.activeProjectId = projectId;
+        },
+      });
     }
 
     const initialParams = new URLSearchParams(location.search);
