@@ -147,6 +147,10 @@ internal struct _SubtreeFootprint {
     var layerSnapshotKeys: Set<String> = []
     var animationValueKeys: Set<String> = []
     var timelineDriverKeys: Set<String> = []
+    var preferenceLastValueKeys: Set<String> = []
+    var matchedGeometryKeys: Set<_MatchedGeometryKey> = []
+    var phaseDriverKeys: Set<String> = []
+    var keyframeDriverKeys: Set<String> = []
     var observationIDs: Set<StructuralID> = []
     var cachedSubtreeIDs: Set<StructuralID> = []
 
@@ -156,6 +160,10 @@ internal struct _SubtreeFootprint {
         layerSnapshotKeys.formUnion(other.layerSnapshotKeys)
         animationValueKeys.formUnion(other.animationValueKeys)
         timelineDriverKeys.formUnion(other.timelineDriverKeys)
+        preferenceLastValueKeys.formUnion(other.preferenceLastValueKeys)
+        matchedGeometryKeys.formUnion(other.matchedGeometryKeys)
+        phaseDriverKeys.formUnion(other.phaseDriverKeys)
+        keyframeDriverKeys.formUnion(other.keyframeDriverKeys)
         observationIDs.formUnion(other.observationIDs)
         cachedSubtreeIDs.formUnion(other.cachedSubtreeIDs)
     }
@@ -181,6 +189,10 @@ internal final class _OpenPeachStateStore {
     internal var mountedTransitions: [String: _MountedTransitionRecord] = [:]
     internal var exitingTransitions: [String: _ExitingTransitionRecord] = [:]
     internal var timelineDrivers: [String: _TimelineViewDriver] = [:]
+    internal var preferenceLastValues: [String: Any] = [:]
+    internal var matchedGeometryFrames: [_MatchedGeometryKey: CGRect] = [:]
+    internal var phaseAnimatorDrivers: [String: _PhaseAnimatorDriver] = [:]
+    internal var keyframeAnimatorDrivers: [String: _KeyframeAnimatorDriver] = [:]
 
     private var isTrackingRenderPass: Bool = false
     private var activeBoxKeys: Set<String> = []
@@ -188,6 +200,10 @@ internal final class _OpenPeachStateStore {
     private var activeLayerSnapshotKeys: Set<String> = []
     private var activeAnimationValueKeys: Set<String> = []
     private var activeTimelineDriverKeys: Set<String> = []
+    private var activePreferenceLastValueKeys: Set<String> = []
+    private var activeMatchedGeometryKeys: Set<_MatchedGeometryKey> = []
+    private var activePhaseDriverKeys: Set<String> = []
+    private var activeKeyframeDriverKeys: Set<String> = []
     private var activeObservationIDs: Set<StructuralID> = []
     private var activeCachedSubtreeIDs: Set<StructuralID> = []
     private var footprintStack: [_SubtreeFootprint] = []
@@ -232,6 +248,10 @@ internal final class _OpenPeachStateStore {
             activeLayerSnapshotKeys.formUnion(footprint.layerSnapshotKeys)
             activeAnimationValueKeys.formUnion(footprint.animationValueKeys)
             activeTimelineDriverKeys.formUnion(footprint.timelineDriverKeys)
+            activePreferenceLastValueKeys.formUnion(footprint.preferenceLastValueKeys)
+            activeMatchedGeometryKeys.formUnion(footprint.matchedGeometryKeys)
+            activePhaseDriverKeys.formUnion(footprint.phaseDriverKeys)
+            activeKeyframeDriverKeys.formUnion(footprint.keyframeDriverKeys)
             activeObservationIDs.formUnion(footprint.observationIDs)
             activeObservationIDs.insert(rootID)
             activeCachedSubtreeIDs.formUnion(footprint.cachedSubtreeIDs)
@@ -281,6 +301,10 @@ internal final class _OpenPeachStateStore {
         activeLayerSnapshotKeys.removeAll(keepingCapacity: true)
         activeAnimationValueKeys.removeAll(keepingCapacity: true)
         activeTimelineDriverKeys.removeAll(keepingCapacity: true)
+        activePreferenceLastValueKeys.removeAll(keepingCapacity: true)
+        activeMatchedGeometryKeys.removeAll(keepingCapacity: true)
+        activePhaseDriverKeys.removeAll(keepingCapacity: true)
+        activeKeyframeDriverKeys.removeAll(keepingCapacity: true)
         activeObservationIDs.removeAll(keepingCapacity: true)
         activeCachedSubtreeIDs.removeAll(keepingCapacity: true)
         footprintStack.removeAll(keepingCapacity: true)
@@ -326,6 +350,22 @@ internal final class _OpenPeachStateStore {
             timelineDrivers.removeValue(forKey: key)?.invalidate()
         }
 
+        for key in Array(preferenceLastValues.keys) where !activePreferenceLastValueKeys.contains(key) {
+            preferenceLastValues.removeValue(forKey: key)
+        }
+
+        for key in Array(matchedGeometryFrames.keys) where !activeMatchedGeometryKeys.contains(key) {
+            matchedGeometryFrames.removeValue(forKey: key)
+        }
+
+        for key in Array(phaseAnimatorDrivers.keys) where !activePhaseDriverKeys.contains(key) {
+            phaseAnimatorDrivers.removeValue(forKey: key)?.invalidate()
+        }
+
+        for key in Array(keyframeAnimatorDrivers.keys) where !activeKeyframeDriverKeys.contains(key) {
+            keyframeAnimatorDrivers.removeValue(forKey: key)?.invalidate()
+        }
+
         footprintStack.removeAll(keepingCapacity: true)
         return (evictedBoxes, cancelledSubscriptions, cancelledObservations)
     }
@@ -362,6 +402,56 @@ internal final class _OpenPeachStateStore {
         }
         let created = _TimelineViewDriver(initialDate: initialDate)
         timelineDrivers[key] = created
+        return created
+    }
+
+    func recordPreferenceLastValue(_ value: Any, forKey key: String) {
+        if isTrackingRenderPass {
+            activePreferenceLastValueKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].preferenceLastValueKeys.insert(key)
+        }
+        preferenceLastValues[key] = value
+    }
+
+    func recordMatchedGeometryFrame(_ frame: CGRect, forKey key: _MatchedGeometryKey) {
+        if isTrackingRenderPass {
+            activeMatchedGeometryKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].matchedGeometryKeys.insert(key)
+        }
+        matchedGeometryFrames[key] = frame
+    }
+
+    func phaseAnimatorDriver(forKey key: String) -> _PhaseAnimatorDriver {
+        if isTrackingRenderPass {
+            activePhaseDriverKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].phaseDriverKeys.insert(key)
+        }
+        if let existing = phaseAnimatorDrivers[key] {
+            return existing
+        }
+        let created = _PhaseAnimatorDriver()
+        phaseAnimatorDrivers[key] = created
+        return created
+    }
+
+    func keyframeAnimatorDriver(forKey key: String) -> _KeyframeAnimatorDriver {
+        if isTrackingRenderPass {
+            activeKeyframeDriverKeys.insert(key)
+        }
+        if !footprintStack.isEmpty {
+            footprintStack[footprintStack.count - 1].keyframeDriverKeys.insert(key)
+        }
+        if let existing = keyframeAnimatorDrivers[key] {
+            return existing
+        }
+        let created = _KeyframeAnimatorDriver()
+        keyframeAnimatorDrivers[key] = created
         return created
     }
 
@@ -456,11 +546,25 @@ internal final class _OpenPeachStateStore {
             driver.invalidate()
         }
         timelineDrivers.removeAll()
+        preferenceLastValues.removeAll()
+        matchedGeometryFrames.removeAll()
+        for (_, driver) in phaseAnimatorDrivers {
+            driver.invalidate()
+        }
+        phaseAnimatorDrivers.removeAll()
+        for (_, driver) in keyframeAnimatorDrivers {
+            driver.invalidate()
+        }
+        keyframeAnimatorDrivers.removeAll()
         activeBoxKeys.removeAll()
         activeSubscriptionKeys.removeAll()
         activeLayerSnapshotKeys.removeAll()
         activeAnimationValueKeys.removeAll()
         activeTimelineDriverKeys.removeAll()
+        activePreferenceLastValueKeys.removeAll()
+        activeMatchedGeometryKeys.removeAll()
+        activePhaseDriverKeys.removeAll()
+        activeKeyframeDriverKeys.removeAll()
         activeObservationIDs.removeAll()
         activeCachedSubtreeIDs.removeAll()
         footprintStack.removeAll()

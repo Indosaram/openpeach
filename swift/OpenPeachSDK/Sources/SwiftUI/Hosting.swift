@@ -388,6 +388,9 @@ internal struct _OpenPeachRenderContext {
     var activeAnimation: Animation? = nil
     var isInitialRender: Bool = false
     weak var transitionSink: _TransitionRenderSink? = nil
+    weak var preferenceSink: _PreferenceRenderSink? = nil
+    weak var matchedGeometrySink: _MatchedGeometryRenderSink? = nil
+    weak var anchorCoordinateView: UIView? = nil
     weak var reconciler: _ViewReconciler? = nil
 
     var structuralPath: String {
@@ -1836,8 +1839,6 @@ extension GeometryReader: _OpenPeachPrimitiveRenderable {
             width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
             height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
         )
-        let proxy = GeometryProxy(size: size)
-        let child = _renderAnyView(content(proxy), context: context.child("GeometryReader", proposedSize: size))
         let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
             let v = UIView(frame: CGRect(origin: .zero, size: size))
             v.backgroundColor = .clear
@@ -1845,6 +1846,11 @@ extension GeometryReader: _OpenPeachPrimitiveRenderable {
         }
         if reused && (abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4) {
             container.frame = CGRect(origin: container.frame.origin, size: size)
+        }
+        let proxy = GeometryProxy(size: size)
+        let coordView = context.anchorCoordinateView ?? container
+        let child = _OpenPeachGeometryProxyContext.withCoordinateView(coordView) {
+            _renderAnyView(content(proxy), context: context.child("GeometryReader", proposedSize: size))
         }
         _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
         _reconcileSubviews(of: container, desired: [child.view])
@@ -2628,6 +2634,8 @@ open class _UIHostingView<Content: View>: UIView {
         activeAnimation: Animation?,
         isInitialRender: Bool,
         transitionSink: _TransitionRenderSink?,
+        preferenceSink: _PreferenceRenderSink? = nil,
+        matchedGeometrySink: _MatchedGeometryRenderSink? = nil,
         reconciler: _ViewReconciler?,
         isFullRender: Bool,
         dirtyObservationIDs: Set<StructuralID>
@@ -2659,6 +2667,8 @@ open class _UIHostingView<Content: View>: UIView {
             activeAnimation: activeAnimation,
             isInitialRender: isInitialRender,
             transitionSink: transitionSink,
+            preferenceSink: preferenceSink,
+            matchedGeometrySink: matchedGeometrySink,
             reconciler: reconciler
         )
     }
@@ -2706,6 +2716,8 @@ open class _UIHostingView<Content: View>: UIView {
         let targetSize = bounds.size == .zero ? UIScreen.main.bounds.size : bounds.size
         let sink = _NavigationMetadataSink()
         let transitionSink = _TransitionRenderSink()
+        let preferenceSink = _PreferenceRenderSink()
+        let matchedGeometrySink = _MatchedGeometryRenderSink()
         let previousMounted = _stateStore.mountedTransitions
         let context = _makeRenderContext(
             proposedSize: targetSize,
@@ -2713,6 +2725,8 @@ open class _UIHostingView<Content: View>: UIView {
             activeAnimation: renderAnim,
             isInitialRender: renderCount == 0,
             transitionSink: transitionSink,
+            preferenceSink: preferenceSink,
+            matchedGeometrySink: matchedGeometrySink,
             reconciler: _reconciler,
             isFullRender: isFull,
             dirtyObservationIDs: isFull ? [] : pendingDirtyIDs
@@ -2772,6 +2786,12 @@ open class _UIHostingView<Content: View>: UIView {
         _setFrameIfChanged(node.view, to: CGRect(origin: origin, size: node.size))
         _reconcileSubviews(of: self, desired: [node.view], preserve: exitingViewIDs)
         node.view.layoutIfNeeded()
+        _reconcileMatchedGeometry(
+            sink: matchedGeometrySink,
+            store: _stateStore,
+            rootView: self,
+            renderAnimation: renderAnim
+        )
         _renderedRootView = node.view
 
         // Deterministic eviction of unmounted state boxes, Combine subscriptions, and UIViews/CALayers.
