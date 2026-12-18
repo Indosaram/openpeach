@@ -279,13 +279,17 @@ const ANIM_PROPS: Array<keyof PresentationTransform> = [
  */
 export function stripSceneCallbacks(node: any): SerializableSceneNode | null {
   if (!node || typeof node !== 'object') return null;
+  const rawChildren = Array.isArray(node.children) ? node.children : null;
+  const children: SerializableSceneNode[] = [];
+  if (rawChildren) {
+    for (let i = 0; i < rawChildren.length; i++) {
+      const stripped = stripSceneCallbacks(rawChildren[i]);
+      if (stripped !== null) children.push(stripped);
+    }
+  }
   const out: SerializableSceneNode = {
     type: String(node.type ?? 'View'),
-    children: Array.isArray(node.children)
-      ? node.children
-          .map((child: any) => stripSceneCallbacks(child))
-          .filter((c: SerializableSceneNode | null): c is SerializableSceneNode => c !== null)
-      : [],
+    children,
   };
 
   if (node.testID !== undefined) out.testID = node.testID;
@@ -301,10 +305,22 @@ export function stripSceneCallbacks(node: any): SerializableSceneNode | null {
   if (node.glass !== undefined) {
     out.glass = typeof node.glass === 'object' ? { ...node.glass } : Boolean(node.glass);
   }
-  if (node.modelRect) out.modelRect = { ...node.modelRect };
-  if (node.presentationRect) out.presentationRect = { ...node.presentationRect };
+  if (node.modelRect) {
+    const r = node.modelRect;
+    out.modelRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  if (node.presentationRect) {
+    const r = node.presentationRect;
+    out.presentationRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
   if (node.presentationTransform) {
-    out.presentationTransform = { ...node.presentationTransform };
+    const t = node.presentationTransform;
+    out.presentationTransform = {
+      translateX: t.translateX,
+      translateY: t.translateY,
+      scale: t.scale,
+      opacity: t.opacity,
+    };
   }
 
   return out;
@@ -312,17 +328,139 @@ export function stripSceneCallbacks(node: any): SerializableSceneNode | null {
 
 type FlatNode = Omit<SerializableSceneNode, 'children'> & { childCount: number; childKeys?: string[] };
 
-function childSegments(children: SerializableSceneNode[], scheme: ScenePathScheme): string[] {
-  if (scheme === 'positional') return children.map((_, i) => String(i));
-  const counts = new Map<string, number>();
-  for (const child of children) {
-    if (child.testID !== undefined) counts.set(child.testID, (counts.get(child.testID) ?? 0) + 1);
+interface CachedSceneSnapshot {
+  scene: SerializableSceneNode;
+  flat: Map<string, FlatNode>;
+  positions: Map<string, string>;
+  visualRects: Map<string, Rect | null>;
+}
+
+const strippedNodeCache = new WeakMap<object, SerializableSceneNode>();
+const keyedFlatNodeCache = new WeakMap<SerializableSceneNode, FlatNode>();
+const positionalFlatNodeCache = new WeakMap<SerializableSceneNode, FlatNode>();
+const selfVisualRectCache = new WeakMap<SerializableSceneNode, Rect | null>();
+const keyedSnapshotCache = new WeakMap<object, CachedSceneSnapshot>();
+const positionalSnapshotCache = new WeakMap<object, CachedSceneSnapshot>();
+
+function stripSceneCallbacksCached(node: any): SerializableSceneNode | null {
+  if (!node || typeof node !== 'object') return null;
+  const cached = strippedNodeCache.get(node);
+  if (cached !== undefined) return cached;
+
+  const rawChildren = Array.isArray(node.children) ? node.children : null;
+  const children: SerializableSceneNode[] = [];
+  if (rawChildren) {
+    for (let i = 0; i < rawChildren.length; i++) {
+      const stripped = stripSceneCallbacksCached(rawChildren[i]);
+      if (stripped !== null) children.push(stripped);
+    }
   }
-  return children.map((child, i) =>
-    child.testID !== undefined && counts.get(child.testID) === 1
-      ? `~${encodeURIComponent(child.testID).replace(/\./g, '%2E')}`
-      : String(i)
-  );
+
+  const out: SerializableSceneNode = {
+    type: String(node.type ?? 'View'),
+    children,
+  };
+
+  if (node.testID !== undefined) out.testID = node.testID;
+  if (node.text !== undefined) out.text = node.text;
+  if (node.placeholder !== undefined) out.placeholder = node.placeholder;
+  if (node.accessibilityLabel !== undefined) out.accessibilityLabel = node.accessibilityLabel;
+  if (node.accessibilityRole !== undefined) out.accessibilityRole = node.accessibilityRole;
+  if (node.scrollOffset !== undefined) out.scrollOffset = node.scrollOffset;
+  if (node.style !== undefined) out.style = { ...node.style };
+  if (node.spring !== undefined) {
+    out.spring = typeof node.spring === 'object' ? { ...node.spring } : Boolean(node.spring);
+  }
+  if (node.glass !== undefined) {
+    out.glass = typeof node.glass === 'object' ? { ...node.glass } : Boolean(node.glass);
+  }
+  if (node.modelRect) {
+    const r = node.modelRect;
+    out.modelRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  if (node.presentationRect) {
+    const r = node.presentationRect;
+    out.presentationRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  if (node.presentationTransform) {
+    const t = node.presentationTransform;
+    out.presentationTransform = {
+      translateX: t.translateX,
+      translateY: t.translateY,
+      scale: t.scale,
+      opacity: t.opacity,
+    };
+  }
+
+  strippedNodeCache.set(node, out);
+  strippedNodeCache.set(out, out);
+  return out;
+}
+
+function encodeTestIdSegment(testID: string): string {
+  for (let i = 0; i < testID.length; i++) {
+    const c = testID.charCodeAt(i);
+    const safe =
+      (c >= 48 && c <= 57) || // 0-9
+      (c >= 65 && c <= 90) || // A-Z
+      (c >= 97 && c <= 122) || // a-z
+      c === 45 || // -
+      c === 95; // _
+    if (!safe) {
+      return `~${encodeURIComponent(testID).replace(/\./g, '%2E')}`;
+    }
+  }
+  return `~${testID}`;
+}
+
+function childSegments(children: SerializableSceneNode[], scheme: ScenePathScheme): string[] {
+  const len = children.length;
+  if (len === 0) return [];
+  if (scheme === 'positional') {
+    const out = new Array<string>(len);
+    for (let i = 0; i < len; i++) out[i] = String(i);
+    return out;
+  }
+  const counts = new Map<string, number>();
+  for (let i = 0; i < len; i++) {
+    const tid = children[i].testID;
+    if (tid !== undefined) counts.set(tid, (counts.get(tid) ?? 0) + 1);
+  }
+  const out = new Array<string>(len);
+  for (let i = 0; i < len; i++) {
+    const tid = children[i].testID;
+    out[i] = tid !== undefined && counts.get(tid) === 1 ? encodeTestIdSegment(tid) : String(i);
+  }
+  return out;
+}
+
+function toFlatNode(node: SerializableSceneNode, scheme: ScenePathScheme): FlatNode {
+  const cache = scheme === 'keyed' ? keyedFlatNodeCache : positionalFlatNodeCache;
+  const cached = cache.get(node);
+  if (cached !== undefined) return cached;
+
+  const flat: FlatNode = {
+    type: node.type,
+    childCount: node.children.length,
+  };
+  if (scheme === 'keyed') {
+    flat.childKeys = childSegments(node.children, 'keyed');
+  }
+  if (node.testID !== undefined) flat.testID = node.testID;
+  if (node.text !== undefined) flat.text = node.text;
+  if (node.placeholder !== undefined) flat.placeholder = node.placeholder;
+  if (node.accessibilityLabel !== undefined) flat.accessibilityLabel = node.accessibilityLabel;
+  if (node.accessibilityRole !== undefined) flat.accessibilityRole = node.accessibilityRole;
+  if (node.scrollOffset !== undefined) flat.scrollOffset = node.scrollOffset;
+  if (node.style !== undefined) flat.style = node.style;
+  if (node.spring !== undefined) flat.spring = node.spring;
+  if (node.glass !== undefined) flat.glass = node.glass;
+  if (node.modelRect !== undefined) flat.modelRect = node.modelRect;
+  if (node.presentationRect !== undefined) flat.presentationRect = node.presentationRect;
+  if (node.presentationTransform !== undefined) flat.presentationTransform = node.presentationTransform;
+
+  cache.set(node, flat);
+  return flat;
 }
 
 /**
@@ -343,24 +481,33 @@ function flattenScene(
 ): Map<string, FlatNode> {
   if (!node) return out;
   positions?.set(path, positionalPath);
-  visualRects?.set(
-    path,
-    node.presentationRect || node.modelRect ? getVisualRectWithAncestors(node, parentMatrix) : null
-  );
+  if (visualRects) {
+    if (node.presentationRect || node.modelRect) {
+      if (parentMatrix === null) {
+        let vr = selfVisualRectCache.get(node);
+        if (vr === undefined) {
+          vr = getVisualRectWithAncestors(node, null);
+          selfVisualRectCache.set(node, vr);
+        }
+        visualRects.set(path, vr);
+      } else {
+        visualRects.set(path, getVisualRectWithAncestors(node, parentMatrix));
+      }
+    } else {
+      visualRects.set(path, null);
+    }
+  }
   const childMatrix = visualRects ? composeNodeTransform(node, parentMatrix) : null;
-  const { children, ...rest } = node;
-  const segments = childSegments(children, scheme);
-  out.set(
-    path,
-    scheme === 'keyed'
-      ? { ...rest, childCount: children.length, childKeys: segments }
-      : { ...rest, childCount: children.length }
-  );
+  const flat = toFlatNode(node, scheme);
+  out.set(path, flat);
+  const children = node.children;
+  const childKeys = flat.childKeys;
   for (let i = 0; i < children.length; i++) {
+    const seg = childKeys ? childKeys[i] : String(i);
     flattenScene(
       children[i],
       scheme,
-      `${path}.${segments[i]}`,
+      `${path}.${seg}`,
       out,
       positions,
       `${positionalPath}.${i}`,
@@ -371,13 +518,35 @@ function flattenScene(
   return out;
 }
 
-/** Structural equality for JSON-shaped values (scene nodes carry no functions after stripping). */
-function jsonEqual(a: unknown, b: unknown): boolean {
+function getOrBuildSnapshot(raw: any, scheme: ScenePathScheme): CachedSceneSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const snapshotCache = scheme === 'keyed' ? keyedSnapshotCache : positionalSnapshotCache;
+  const cached = snapshotCache.get(raw);
+  if (cached !== undefined) return cached;
+
+  const scene = stripSceneCallbacksCached(raw);
+  if (!scene) return null;
+
+  const flat = new Map<string, FlatNode>();
+  const positions = new Map<string, string>();
+  const visualRects = new Map<string, Rect | null>();
+  flattenScene(scene, scheme, '0', flat, positions, '0', visualRects, null);
+
+  const snapshot: CachedSceneSnapshot = { scene, flat, positions, visualRects };
+  snapshotCache.set(raw, snapshot);
+  snapshotCache.set(scene, snapshot);
+  return snapshot;
+}
+
+/** Fast recursive structural equality with reference-identity short-circuiting and zero string allocation. */
+function fastEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) if (!jsonEqual(a[i], b[i])) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!fastEqual(a[i], b[i])) return false;
+    }
     return true;
   }
   if (Array.isArray(b)) return false;
@@ -385,34 +554,66 @@ function jsonEqual(a: unknown, b: unknown): boolean {
   const bo = b as Record<string, unknown>;
   let aCount = 0;
   for (const key in ao) {
-    if (ao[key] === undefined) continue;
+    const av = ao[key];
+    if (av === undefined) continue;
     aCount += 1;
-    if (!jsonEqual(ao[key], bo[key])) return false;
+    if (!fastEqual(av, bo[key])) return false;
   }
   let bCount = 0;
-  for (const key in bo) if (bo[key] !== undefined) bCount += 1;
+  for (const key in bo) {
+    if (bo[key] !== undefined) bCount += 1;
+  }
   return aCount === bCount;
 }
 
-function rectArea(r: Rect): number {
-  return r.width * r.height;
+function rectEqual(a: Rect | null | undefined, b: Rect | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
-function unionRect(a: Rect, b: Rect): Rect {
-  const x = Math.min(a.x, b.x);
-  const y = Math.min(a.y, b.y);
-  return {
-    x,
-    y,
-    width: Math.max(a.x + a.width, b.x + b.width) - x,
-    height: Math.max(a.y + a.height, b.y + b.height) - y,
-  };
+function transformEqual(
+  a: PresentationTransform | undefined,
+  b: PresentationTransform | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.translateX === b.translateX &&
+    a.translateY === b.translateY &&
+    a.scale === b.scale &&
+    a.opacity === b.opacity
+  );
 }
 
-function intersectionArea(a: Rect, b: Rect): number {
-  const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
-  const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
-  return w > 0 && h > 0 ? w * h : 0;
+function stringArrayEqual(a: string[] | undefined, b: string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function flatNodeEqual(a: FlatNode, b: FlatNode): boolean {
+  if (a === b) return true;
+  return (
+    a.type === b.type &&
+    a.childCount === b.childCount &&
+    a.testID === b.testID &&
+    a.text === b.text &&
+    a.placeholder === b.placeholder &&
+    a.accessibilityLabel === b.accessibilityLabel &&
+    a.accessibilityRole === b.accessibilityRole &&
+    a.scrollOffset === b.scrollOffset &&
+    rectEqual(a.modelRect, b.modelRect) &&
+    rectEqual(a.presentationRect, b.presentationRect) &&
+    transformEqual(a.presentationTransform, b.presentationTransform) &&
+    stringArrayEqual(a.childKeys, b.childKeys) &&
+    fastEqual(a.spring, b.spring) &&
+    fastEqual(a.glass, b.glass) &&
+    fastEqual(a.style, b.style)
+  );
 }
 
 /**
@@ -421,27 +622,66 @@ function intersectionArea(a: Rect, b: Rect): number {
  * two rects painted separately (so L-shaped neighbours are kept apart).
  */
 function mergeDamageRects(rects: Rect[]): Rect[] {
+  const len = rects.length;
+  if (len === 0) return [];
   const out: Rect[] = [];
-  for (const r of rects) {
+  for (let rIdx = 0; rIdx < len; rIdx++) {
+    const r = rects[rIdx];
     if (r.width <= 0 || r.height <= 0) continue;
-    let current = r;
+    let cx1 = r.x;
+    let cy1 = r.y;
+    let cx2 = cx1 + r.width;
+    let cy2 = cy1 + r.height;
+    let cArea = r.width * r.height;
+    let contained = false;
     let merged = true;
     while (merged) {
       merged = false;
       for (let i = 0; i < out.length; i++) {
         const other = out[i];
-        const overlap = intersectionArea(current, other);
-        if (overlap <= 0) continue;
-        const union = unionRect(current, other);
-        if (rectArea(union) <= rectArea(current) + rectArea(other)) {
-          out.splice(i, 1);
-          current = union;
+        const ox1 = other.x;
+        const oy1 = other.y;
+        const ox2 = ox1 + other.width;
+        const oy2 = oy1 + other.height;
+        // Fast non-overlap reject
+        if (cx2 <= ox1 || ox2 <= cx1 || cy2 <= oy1 || oy2 <= cy1) continue;
+        // Current fully contained in other -> discard current
+        if (cx1 >= ox1 && cy1 >= oy1 && cx2 <= ox2 && cy2 <= oy2) {
+          contained = true;
+          merged = false;
+          break;
+        }
+        // Other fully contained in current -> drop other without expanding current
+        if (ox1 >= cx1 && oy1 >= cy1 && ox2 <= cx2 && oy2 <= cy2) {
+          const last = out.length - 1;
+          if (i !== last) out[i] = out[last];
+          out.pop();
+          i--;
+          continue;
+        }
+        const ux1 = cx1 < ox1 ? cx1 : ox1;
+        const uy1 = cy1 < oy1 ? cy1 : oy1;
+        const ux2 = cx2 > ox2 ? cx2 : ox2;
+        const uy2 = cy2 > oy2 ? cy2 : oy2;
+        const uArea = (ux2 - ux1) * (uy2 - uy1);
+        const oArea = other.width * other.height;
+        if (uArea <= cArea + oArea) {
+          const last = out.length - 1;
+          if (i !== last) out[i] = out[last];
+          out.pop();
+          cx1 = ux1;
+          cy1 = uy1;
+          cx2 = ux2;
+          cy2 = uy2;
+          cArea = uArea;
           merged = true;
           break;
         }
       }
     }
-    out.push(current);
+    if (!contained) {
+      out.push({ x: cx1, y: cy1, width: cx2 - cx1, height: cy2 - cy1 });
+    }
   }
   return out;
 }
@@ -468,88 +708,115 @@ export function encodeSceneDiff(
   nextRaw: any,
   options: EncodeDiffOptions
 ): SceneDiffPacket {
-  const prevScene = stripSceneCallbacks(prevRaw);
-  const nextScene = stripSceneCallbacks(nextRaw);
-  const isKeyframe = Boolean(options.forceKeyframe || !prevScene);
   const pathScheme = options.pathScheme ?? 'keyed';
 
-  const prevVisualRects = new Map<string, Rect | null>();
-  const prevFlat = flattenScene(prevScene, pathScheme, '0', new Map(), undefined, '0', prevVisualRects);
-  const nextPositions = new Map<string, string>();
-  const nextVisualRects = new Map<string, Rect | null>();
-  const nextFlat = flattenScene(nextScene, pathScheme, '0', new Map(), nextPositions, '0', nextVisualRects);
+  // Fast O(1) short-circuit when prevRaw and nextRaw are the exact same object reference
+  if (prevRaw === nextRaw && prevRaw != null && typeof prevRaw === 'object' && !options.forceKeyframe) {
+    return {
+      type: 'scene_diff',
+      seq: options.seq,
+      frameNumber: options.frameNumber,
+      displayTimestampMs: options.displayTimestampMs,
+      sentAtMs: options.sentAtMs ?? Date.now(),
+      sceneHash: options.sceneHash,
+      isKeyframe: false,
+      inMotion: false,
+      pathScheme,
+      patches: [],
+      springs: [],
+      damageRects: [],
+      ...(options.accessibilityTree !== undefined
+        ? { accessibilityTree: options.accessibilityTree }
+        : {}),
+    };
+  }
+
+  const prevSnap = getOrBuildSnapshot(prevRaw, pathScheme);
+  const nextSnap = getOrBuildSnapshot(nextRaw, pathScheme);
+  const isKeyframe = Boolean(options.forceKeyframe || !prevSnap);
 
   const patches: SceneNodePatch[] = [];
   const springs: SpringDescriptor[] = [];
   const rawDamage: Rect[] = [];
   let inMotion = false;
 
-  for (const [path, nextNode] of nextFlat.entries()) {
-    const prevNode = prevFlat.get(path);
-    const changed = !prevNode || !jsonEqual(prevNode, nextNode);
-    const nextRect = nextVisualRects.get(path) ?? null;
-    const prevRect = prevNode ? (prevVisualRects.get(path) ?? null) : null;
-    // An unchanged node still moves on screen when an ancestor's transform changes
-    const movedByAncestor = !changed && !jsonEqual(prevRect, nextRect);
+  const prevFlat = prevSnap?.flat;
+  const prevVisualRects = prevSnap?.visualRects;
+  const nextFlat = nextSnap?.flat;
+  const nextPositions = nextSnap?.positions;
+  const nextVisualRects = nextSnap?.visualRects;
 
-    if (changed && !isKeyframe) {
-      patches.push({ op: 'upsert', path, node: nextNode });
-    }
-    if (changed || movedByAncestor) {
-      if (nextRect) rawDamage.push(nextRect);
-      if (prevRect) rawDamage.push(prevRect);
-    }
-    if (changed && prevNode && prevNode.scrollOffset !== nextNode.scrollOffset) {
-      inMotion = true;
-    }
+  if (nextFlat && nextPositions && nextVisualRects) {
+    for (const [path, nextNode] of nextFlat.entries()) {
+      const prevNode = prevFlat ? prevFlat.get(path) : undefined;
+      const changed = !prevNode || !flatNodeEqual(prevNode, nextNode);
+      const nextRect = nextVisualRects.get(path) ?? null;
+      const prevRect = prevNode && prevVisualRects ? (prevVisualRects.get(path) ?? null) : null;
+      // An unchanged node still moves on screen when an ancestor's transform changes
+      const movedByAncestor = !changed && !rectEqual(prevRect, nextRect);
 
-    // Extract native spring animation descriptors for spring-driven nodes
-    if (nextNode.spring) {
-      const cfg =
-        typeof nextNode.spring === 'object'
-          ? { ...DEFAULT_SPRING_VALUES, ...nextNode.spring }
-          : DEFAULT_SPRING_VALUES;
-      const keyBase = nextNode.testID ?? nextPositions.get(path) ?? path;
+      if (changed && !isKeyframe) {
+        patches.push({ op: 'upsert', path, node: nextNode });
+      }
+      if (changed || movedByAncestor) {
+        if (nextRect) rawDamage.push(nextRect);
+        if (prevRect && !rectEqual(prevRect, nextRect)) rawDamage.push(prevRect);
+      }
+      if (changed && prevNode && prevNode.scrollOffset !== nextNode.scrollOffset) {
+        inMotion = true;
+      }
 
-      for (const prop of ANIM_PROPS) {
-        const prevVal = prevNode?.presentationTransform?.[prop];
-        const nextVal = nextNode.presentationTransform?.[prop];
-        const targetStyleVal =
-          (nextNode.style?.[prop] as number | undefined) ??
-          (prop === 'scale' || prop === 'opacity' ? 1 : 0);
+      // Extract native spring animation descriptors for spring-driven nodes
+      if (nextNode.spring) {
+        const cfg =
+          typeof nextNode.spring === 'object'
+            ? { ...DEFAULT_SPRING_VALUES, ...nextNode.spring }
+            : DEFAULT_SPRING_VALUES;
+        const keyBase = nextNode.testID ?? nextPositions.get(path) ?? path;
 
-        const springState = options.springStates?.get(`${keyBase}:${prop}`);
-        const velocity = springState?.velocity ?? 0;
-        const moving =
-          (prevVal !== undefined && nextVal !== undefined && Math.abs(nextVal - prevVal) > 0.0005) ||
-          (nextVal !== undefined && Math.abs(nextVal - targetStyleVal) > cfg.precision) ||
-          Math.abs(velocity) > cfg.precision;
+        for (let pIdx = 0; pIdx < ANIM_PROPS.length; pIdx++) {
+          const prop = ANIM_PROPS[pIdx];
+          const prevVal = prevNode?.presentationTransform?.[prop];
+          const nextVal = nextNode.presentationTransform?.[prop];
+          const targetStyleVal =
+            (nextNode.style?.[prop] as number | undefined) ??
+            (prop === 'scale' || prop === 'opacity' ? 1 : 0);
 
-        if (moving) {
-          inMotion = true;
-          springs.push({
-            nodeKey: keyBase,
-            property: prop,
-            from: prevVal ?? nextVal ?? targetStyleVal,
-            to: targetStyleVal,
-            velocity: Math.round(velocity * 1000) / 1000,
-            stiffness: cfg.stiffness,
-            damping: cfg.damping,
-            mass: cfg.mass,
-            precision: cfg.precision,
-          });
+          const springState = options.springStates?.get(`${keyBase}:${prop}`);
+          const velocity = springState?.velocity ?? 0;
+          const moving =
+            (prevVal !== undefined && nextVal !== undefined && Math.abs(nextVal - prevVal) > 0.0005) ||
+            (nextVal !== undefined && Math.abs(nextVal - targetStyleVal) > cfg.precision) ||
+            Math.abs(velocity) > cfg.precision;
+
+          if (moving) {
+            inMotion = true;
+            springs.push({
+              nodeKey: keyBase,
+              property: prop,
+              from: prevVal ?? nextVal ?? targetStyleVal,
+              to: targetStyleVal,
+              velocity: Math.round(velocity * 1000) / 1000,
+              stiffness: cfg.stiffness,
+              damping: cfg.damping,
+              mass: cfg.mass,
+              precision: cfg.precision,
+            });
+          }
         }
       }
     }
   }
 
-  for (const path of prevFlat.keys()) {
-    if (!nextFlat.has(path)) {
-      if (!isKeyframe) {
-        patches.push({ op: 'remove', path });
+  if (prevFlat && prevVisualRects) {
+    for (const path of prevFlat.keys()) {
+      if (!nextFlat || !nextFlat.has(path)) {
+        if (!isKeyframe) {
+          patches.push({ op: 'remove', path });
+        }
+        const prevRect = prevVisualRects.get(path);
+        if (prevRect) rawDamage.push(prevRect);
       }
-      const prevRect = prevVisualRects.get(path);
-      if (prevRect) rawDamage.push(prevRect);
     }
   }
 
@@ -566,52 +833,1104 @@ export function encodeSceneDiff(
     patches,
     springs,
     damageRects: mergeDamageRects(rawDamage),
-    ...(isKeyframe ? { fullScene: nextScene } : {}),
+    ...(isKeyframe ? { fullScene: nextSnap ? nextSnap.scene : null } : {}),
     ...(options.accessibilityTree !== undefined
       ? { accessibilityTree: options.accessibilityTree }
       : {}),
   };
 }
 
+function cloneJsonValue<T>(val: T): T {
+  if (val === null || typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    const out = new Array(val.length);
+    for (let i = 0; i < val.length; i++) out[i] = cloneJsonValue(val[i]);
+    return out as unknown as T;
+  }
+  const src = val as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key in src) {
+    out[key] = cloneJsonValue(src[key]);
+  }
+  return out as T;
+}
+
+function cloneSceneNode(node: SerializableSceneNode): SerializableSceneNode {
+  const srcChildren = node.children;
+  const children = new Array<SerializableSceneNode>(srcChildren.length);
+  for (let i = 0; i < srcChildren.length; i++) {
+    children[i] = cloneSceneNode(srcChildren[i]);
+  }
+  const out: SerializableSceneNode = { type: node.type, children };
+  if (node.testID !== undefined) out.testID = node.testID;
+  if (node.text !== undefined) out.text = node.text;
+  if (node.placeholder !== undefined) out.placeholder = node.placeholder;
+  if (node.accessibilityLabel !== undefined) out.accessibilityLabel = node.accessibilityLabel;
+  if (node.accessibilityRole !== undefined) out.accessibilityRole = node.accessibilityRole;
+  if (node.scrollOffset !== undefined) out.scrollOffset = node.scrollOffset;
+  if (node.style !== undefined) out.style = cloneJsonValue(node.style);
+  if (node.spring !== undefined) {
+    out.spring = typeof node.spring === 'object' ? { ...node.spring } : node.spring;
+  }
+  if (node.glass !== undefined) {
+    out.glass = typeof node.glass === 'object' ? { ...node.glass } : node.glass;
+  }
+  if (node.modelRect !== undefined) {
+    const r = node.modelRect;
+    out.modelRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  if (node.presentationRect !== undefined) {
+    const r = node.presentationRect;
+    out.presentationRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  if (node.presentationTransform !== undefined) {
+    const t = node.presentationTransform;
+    out.presentationTransform = {
+      translateX: t.translateX,
+      translateY: t.translateY,
+      scale: t.scale,
+      opacity: t.opacity,
+    };
+  }
+  return out;
+}
+
+function flatNodeToSceneNode(
+  flat: FlatNode,
+  children: SerializableSceneNode[]
+): SerializableSceneNode {
+  const out: SerializableSceneNode = { type: flat.type, children };
+  if (flat.testID !== undefined) out.testID = flat.testID;
+  if (flat.text !== undefined) out.text = flat.text;
+  if (flat.placeholder !== undefined) out.placeholder = flat.placeholder;
+  if (flat.accessibilityLabel !== undefined) out.accessibilityLabel = flat.accessibilityLabel;
+  if (flat.accessibilityRole !== undefined) out.accessibilityRole = flat.accessibilityRole;
+  if (flat.scrollOffset !== undefined) out.scrollOffset = flat.scrollOffset;
+  if (flat.style !== undefined) out.style = cloneJsonValue(flat.style);
+  if (flat.spring !== undefined) {
+    out.spring = typeof flat.spring === 'object' ? { ...flat.spring } : flat.spring;
+  }
+  if (flat.glass !== undefined) {
+    out.glass = typeof flat.glass === 'object' ? { ...flat.glass } : flat.glass;
+  }
+  if (flat.modelRect !== undefined) {
+    const r = flat.modelRect;
+    out.modelRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  if (flat.presentationRect !== undefined) {
+    const r = flat.presentationRect;
+    out.presentationRect = { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+  if (flat.presentationTransform !== undefined) {
+    const t = flat.presentationTransform;
+    out.presentationTransform = {
+      translateX: t.translateX,
+      translateY: t.translateY,
+      scale: t.scale,
+      opacity: t.opacity,
+    };
+  }
+  return out;
+}
+
+interface PatchTrieNode {
+  op?: 'upsert' | 'remove';
+  node?: FlatNode;
+  children?: Map<string, PatchTrieNode>;
+}
+
+function applyPatchTrie(
+  prevNode: SerializableSceneNode | null,
+  trie: PatchTrieNode | undefined,
+  scheme: ScenePathScheme,
+  isRoot: boolean
+): SerializableSceneNode | null {
+  if (!trie) {
+    if (!prevNode) return null;
+    return isRoot ? { ...prevNode } : prevNode;
+  }
+  if (trie.op === 'remove') {
+    return null;
+  }
+  if (trie.op === 'upsert' && trie.node) {
+    const flat = trie.node;
+    const childCount = flat.childCount;
+    const childKeys = flat.childKeys;
+    const newChildren: SerializableSceneNode[] = [];
+    if (childCount > 0) {
+      let prevChildMap: Map<string, SerializableSceneNode> | null = null;
+      const prevChildren = prevNode ? prevNode.children : null;
+      if (prevChildren && prevChildren.length > 0 && scheme === 'keyed') {
+        const prevSegs = childSegments(prevChildren, 'keyed');
+        prevChildMap = new Map<string, SerializableSceneNode>();
+        for (let i = 0; i < prevSegs.length; i++) {
+          prevChildMap.set(prevSegs[i], prevChildren[i]);
+        }
+      }
+      const trieChildren = trie.children;
+      for (let i = 0; i < childCount; i++) {
+        const seg = childKeys ? childKeys[i] : String(i);
+        let prevChild: SerializableSceneNode | null = null;
+        if (prevChildMap) {
+          prevChild = prevChildMap.get(seg) ?? null;
+        } else if (prevChildren) {
+          const idx = childKeys ? Number(seg) : i;
+          if (Number.isInteger(idx) && idx >= 0 && idx < prevChildren.length && (!childKeys || String(idx) === seg)) {
+            prevChild = prevChildren[idx];
+          }
+        }
+        const nextChild = applyPatchTrie(prevChild, trieChildren?.get(seg), scheme, false);
+        if (nextChild) newChildren.push(nextChild);
+      }
+    }
+    return flatNodeToSceneNode(flat, newChildren);
+  }
+
+  // Only descendants are patched; copy-on-write along the patched path
+  if (!prevNode) return null;
+  const trieChildren = trie.children;
+  if (!trieChildren || trieChildren.size === 0) {
+    return isRoot ? { ...prevNode } : prevNode;
+  }
+
+  const prevChildren = prevNode.children;
+  const len = prevChildren.length;
+  if (len === 0) {
+    return isRoot ? { ...prevNode } : prevNode;
+  }
+
+  if (scheme === 'positional') {
+    let newChildren: SerializableSceneNode[] | null = null;
+    let hasNull = false;
+    for (const [seg, childTrie] of trieChildren.entries()) {
+      const idx = Number(seg);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= len || String(idx) !== seg) continue;
+      const prevChild = prevChildren[idx];
+      const nextChild = applyPatchTrie(prevChild, childTrie, scheme, false);
+      if (nextChild !== prevChild) {
+        if (!newChildren) newChildren = prevChildren.slice();
+        if (nextChild === null) {
+          hasNull = true;
+          newChildren[idx] = null as unknown as SerializableSceneNode;
+        } else {
+          newChildren[idx] = nextChild;
+        }
+      }
+    }
+    if (!newChildren) return isRoot ? { ...prevNode } : prevNode;
+    if (hasNull) {
+      const compacted: SerializableSceneNode[] = [];
+      for (let i = 0; i < newChildren.length; i++) {
+        if (newChildren[i] !== null) compacted.push(newChildren[i]);
+      }
+      newChildren = compacted;
+    }
+    return { ...prevNode, children: newChildren };
+  }
+
+  // Keyed scheme: resolve segments once and share all untouched children
+  const prevSegs = childSegments(prevChildren, 'keyed');
+  let newChildren: SerializableSceneNode[] | null = null;
+  let hasNull = false;
+  for (let i = 0; i < len; i++) {
+    const childTrie = trieChildren.get(prevSegs[i]);
+    if (!childTrie) continue;
+    const prevChild = prevChildren[i];
+    const nextChild = applyPatchTrie(prevChild, childTrie, scheme, false);
+    if (nextChild !== prevChild) {
+      if (!newChildren) newChildren = prevChildren.slice();
+      if (nextChild === null) {
+        hasNull = true;
+        newChildren[i] = null as unknown as SerializableSceneNode;
+      } else {
+        newChildren[i] = nextChild;
+      }
+    }
+  }
+  if (!newChildren) return isRoot ? { ...prevNode } : prevNode;
+  if (hasNull) {
+    const compacted: SerializableSceneNode[] = [];
+    for (let i = 0; i < newChildren.length; i++) {
+      if (newChildren[i] !== null) compacted.push(newChildren[i]);
+    }
+    newChildren = compacted;
+  }
+  return { ...prevNode, children: newChildren };
+}
+
 /**
  * Reconstructs a full SerializableSceneNode tree by applying a SceneDiffPacket
- * onto the previous scene snapshot.
+ * onto the previous scene snapshot. Uses copy-on-write structural sharing along
+ * patched paths while always returning a fresh root object.
  */
 export function applySceneDiff(
   prevScene: SerializableSceneNode | null,
   packet: SceneDiffPacket
 ): SerializableSceneNode | null {
   if (packet.isKeyframe) {
-    return packet.fullScene ? structuredClone(packet.fullScene) : null;
+    return packet.fullScene ? cloneSceneNode(packet.fullScene) : null;
+  }
+
+  const patches = packet.patches;
+  if (patches.length === 0) {
+    return prevScene ? { ...prevScene } : null;
   }
 
   const scheme: ScenePathScheme = packet.pathScheme ?? 'positional';
-  const flat = flattenScene(prevScene, scheme);
+  const rootTrie: PatchTrieNode = {};
 
-  for (const patch of packet.patches) {
+  for (let i = 0; i < patches.length; i++) {
+    const patch = patches[i];
+    const path = patch.path;
+    if (path !== '0' && !path.startsWith('0.')) continue;
+
+    let cursor = rootTrie;
+    if (path.length > 1) {
+      let start = 2; // skip "0."
+      while (start <= path.length) {
+        const dot = path.indexOf('.', start);
+        const seg = dot === -1 ? path.slice(start) : path.slice(start, dot);
+        if (!cursor.children) cursor.children = new Map<string, PatchTrieNode>();
+        let next = cursor.children.get(seg);
+        if (!next) {
+          next = {};
+          cursor.children.set(seg, next);
+        }
+        cursor = next;
+        if (dot === -1) break;
+        start = dot + 1;
+      }
+    }
+
     if (patch.op === 'remove') {
-      flat.delete(patch.path);
+      cursor.op = 'remove';
+      cursor.node = undefined;
     } else if (patch.op === 'upsert' && patch.node) {
-      flat.set(patch.path, structuredClone(patch.node));
+      cursor.op = 'upsert';
+      cursor.node = patch.node;
     }
   }
 
-  function rebuild(path: string): SerializableSceneNode | null {
-    const entry = flat.get(path);
-    if (!entry) return null;
-    const { childCount, childKeys, ...rest } = entry;
-    const children: SerializableSceneNode[] = [];
-    for (let i = 0; i < childCount; i++) {
-      const child = rebuild(`${path}.${childKeys ? childKeys[i] : i}`);
-      if (child) children.push(child);
+  return applyPatchTrie(prevScene, rootTrie, scheme, true);
+}
+
+// ---------------------------------------------------------------------------
+// Compact Binary Wire Codec (OPSD v1)
+// ---------------------------------------------------------------------------
+
+const OPSD_MAGIC_0 = 0x4f; // 'O'
+const OPSD_MAGIC_1 = 0x50; // 'P'
+const OPSD_MAGIC_2 = 0x53; // 'S'
+const OPSD_MAGIC_3 = 0x44; // 'D'
+const OPSD_VERSION = 1;
+
+const PKT_FLAG_KEYFRAME = 1 << 0;
+const PKT_FLAG_IN_MOTION = 1 << 1;
+const PKT_FLAG_SCHEME_SHIFT = 2; // 0 = undefined, 1 = keyed, 2 = positional
+const PKT_FLAG_SCHEME_MASK = 0b11 << PKT_FLAG_SCHEME_SHIFT;
+const PKT_FLAG_HAS_FULL_SCENE = 1 << 4;
+const PKT_FLAG_HAS_A11Y = 1 << 5;
+
+const NODE_FLAG_TEST_ID = 1 << 0;
+const NODE_FLAG_TEXT = 1 << 1;
+const NODE_FLAG_PLACEHOLDER = 1 << 2;
+const NODE_FLAG_A11Y_LABEL = 1 << 3;
+const NODE_FLAG_A11Y_ROLE = 1 << 4;
+const NODE_FLAG_SCROLL_OFFSET = 1 << 5;
+const NODE_FLAG_STYLE = 1 << 6;
+const NODE_FLAG_SPRING = 1 << 7;
+const NODE_FLAG_GLASS = 1 << 8;
+const NODE_FLAG_MODEL_RECT = 1 << 9;
+const NODE_FLAG_PRES_RECT = 1 << 10;
+const NODE_FLAG_PRES_TRANSFORM = 1 << 11;
+const NODE_FLAG_PRES_TRANSFORM_IDENTITY = 1 << 12;
+const NODE_FLAG_HAS_CHILD_KEYS = 1 << 13;
+const NODE_FLAG_RECTS_EQUAL = 1 << 14;
+
+const VAL_NULL = 0;
+const VAL_FALSE = 1;
+const VAL_TRUE = 2;
+const VAL_UNDEFINED = 3;
+const VAL_INT32 = 4;
+const VAL_FLOAT64 = 5;
+const VAL_STRING = 6;
+const VAL_ARRAY = 7;
+const VAL_OBJECT = 8;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function isExactInt32(v: number): boolean {
+  return (v | 0) === v && (v !== 0 || 1 / v > 0);
+}
+
+class BinaryWriter {
+  buf: Uint8Array;
+  view: DataView;
+  pos = 0;
+
+  constructor(initialCapacity = 1024) {
+    this.buf = new Uint8Array(initialCapacity);
+    this.view = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
+  }
+
+  ensure(extra: number): void {
+    const needed = this.pos + extra;
+    if (needed <= this.buf.length) return;
+    let nextCap = this.buf.length * 2;
+    while (nextCap < needed) nextCap *= 2;
+    const nextBuf = new Uint8Array(nextCap);
+    nextBuf.set(this.buf.subarray(0, this.pos));
+    this.buf = nextBuf;
+    this.view = new DataView(nextBuf.buffer, nextBuf.byteOffset, nextBuf.byteLength);
+  }
+
+  writeUint8(v: number): void {
+    this.ensure(1);
+    this.buf[this.pos++] = v & 0xff;
+  }
+
+  writeUint16(v: number): void {
+    this.ensure(2);
+    this.view.setUint16(this.pos, v, true);
+    this.pos += 2;
+  }
+
+  writeVarUint(v: number): void {
+    let n = v >>> 0;
+    this.ensure(5);
+    while (n >= 0x80) {
+      this.buf[this.pos++] = (n & 0x7f) | 0x80;
+      n >>>= 7;
     }
+    this.buf[this.pos++] = n;
+  }
+
+  writeVarSint(v: number): void {
+    const zz = ((v << 1) ^ (v >> 31)) >>> 0;
+    this.writeVarUint(zz);
+  }
+
+  writeFloat64(v: number): void {
+    this.ensure(8);
+    this.view.setFloat64(this.pos, v, true);
+    this.pos += 8;
+  }
+
+  writeRawBytes(src: Uint8Array, len: number): void {
+    this.ensure(len);
+    this.buf.set(src.subarray(0, len), this.pos);
+    this.pos += len;
+  }
+
+  writeUtf8String(s: string): void {
+    const len = s.length;
+    if (len === 0) {
+      this.writeUint8(0);
+      return;
+    }
+    // Fast ASCII path avoids TextEncoder allocation for keys, colors, and paths
+    let isAscii = true;
+    for (let i = 0; i < len; i++) {
+      if (s.charCodeAt(i) >= 0x80) {
+        isAscii = false;
+        break;
+      }
+    }
+    if (isAscii) {
+      this.writeVarUint(len);
+      this.ensure(len);
+      for (let i = 0; i < len; i++) {
+        this.buf[this.pos++] = s.charCodeAt(i);
+      }
+      return;
+    }
+    const encoded = textEncoder.encode(s);
+    this.writeVarUint(encoded.length);
+    this.writeRawBytes(encoded, encoded.length);
+  }
+}
+
+class BinaryReader {
+  readonly buf: Uint8Array;
+  readonly view: DataView;
+  pos = 0;
+
+  constructor(buf: Uint8Array) {
+    this.buf = buf;
+    this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+
+  private checkBounds(extra: number): void {
+    if (this.pos + extra > this.buf.length) {
+      throw new Error('Unexpected end of binary SceneDiffPacket');
+    }
+  }
+
+  readUint8(): number {
+    this.checkBounds(1);
+    return this.buf[this.pos++];
+  }
+
+  readUint16(): number {
+    this.checkBounds(2);
+    const v = this.view.getUint16(this.pos, true);
+    this.pos += 2;
+    return v;
+  }
+
+  readVarUint(): number {
+    let result = 0;
+    let shift = 0;
+    while (true) {
+      this.checkBounds(1);
+      const b = this.buf[this.pos++];
+      result |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return result >>> 0;
+      shift += 7;
+      if (shift > 35) throw new Error('Malformed varint in binary SceneDiffPacket');
+    }
+  }
+
+  readVarSint(): number {
+    const zz = this.readVarUint();
+    return (zz >>> 1) ^ -(zz & 1);
+  }
+
+  readFloat64(): number {
+    this.checkBounds(8);
+    const v = this.view.getFloat64(this.pos, true);
+    this.pos += 8;
+    return v;
+  }
+
+  readUtf8String(): string {
+    const byteLen = this.readVarUint();
+    if (byteLen === 0) return '';
+    this.checkBounds(byteLen);
+    const start = this.pos;
+    const end = start + byteLen;
+    this.pos = end;
+    if (byteLen <= 48) {
+      let ascii = true;
+      for (let i = start; i < end; i++) {
+        if (this.buf[i] >= 0x80) {
+          ascii = false;
+          break;
+        }
+      }
+      if (ascii) {
+        let out = '';
+        for (let i = start; i < end; i++) {
+          out += String.fromCharCode(this.buf[i]);
+        }
+        return out;
+      }
+    }
+    return textDecoder.decode(this.buf.subarray(start, end));
+  }
+}
+
+function writeRect(w: BinaryWriter, r: Rect): void {
+  if (isExactInt32(r.x) && isExactInt32(r.y) && isExactInt32(r.width) && isExactInt32(r.height)) {
+    w.writeUint8(0);
+    w.writeVarSint(r.x);
+    w.writeVarSint(r.y);
+    w.writeVarSint(r.width);
+    w.writeVarSint(r.height);
+  } else {
+    w.writeUint8(1);
+    w.writeFloat64(r.x);
+    w.writeFloat64(r.y);
+    w.writeFloat64(r.width);
+    w.writeFloat64(r.height);
+  }
+}
+
+function readRect(r: BinaryReader): Rect {
+  const tag = r.readUint8();
+  if (tag === 0) {
     return {
-      ...rest,
-      children,
+      x: r.readVarSint(),
+      y: r.readVarSint(),
+      width: r.readVarSint(),
+      height: r.readVarSint(),
+    };
+  }
+  return {
+    x: r.readFloat64(),
+    y: r.readFloat64(),
+    width: r.readFloat64(),
+    height: r.readFloat64(),
+  };
+}
+
+function isIdentityTransform(t: PresentationTransform): boolean {
+  return (
+    t.translateX === 0 &&
+    1 / t.translateX > 0 &&
+    t.translateY === 0 &&
+    1 / t.translateY > 0 &&
+    t.scale === 1 &&
+    t.opacity === 1
+  );
+}
+
+function writeGenericValue(
+  w: BinaryWriter,
+  val: unknown,
+  intern: (s: string) => number
+): void {
+  if (val === null) {
+    w.writeUint8(VAL_NULL);
+  } else if (val === false) {
+    w.writeUint8(VAL_FALSE);
+  } else if (val === true) {
+    w.writeUint8(VAL_TRUE);
+  } else if (val === undefined) {
+    w.writeUint8(VAL_UNDEFINED);
+  } else if (typeof val === 'number') {
+    if (isExactInt32(val)) {
+      w.writeUint8(VAL_INT32);
+      w.writeVarSint(val);
+    } else {
+      w.writeUint8(VAL_FLOAT64);
+      w.writeFloat64(val);
+    }
+  } else if (typeof val === 'string') {
+    w.writeUint8(VAL_STRING);
+    w.writeVarUint(intern(val));
+  } else if (Array.isArray(val)) {
+    w.writeUint8(VAL_ARRAY);
+    w.writeVarUint(val.length);
+    for (let i = 0; i < val.length; i++) {
+      writeGenericValue(w, val[i], intern);
+    }
+  } else if (typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    w.writeUint8(VAL_OBJECT);
+    w.writeVarUint(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      w.writeVarUint(intern(k));
+      writeGenericValue(w, obj[k], intern);
+    }
+  } else {
+    w.writeUint8(VAL_UNDEFINED);
+  }
+}
+
+function readGenericValue(r: BinaryReader, strings: string[]): unknown {
+  const tag = r.readUint8();
+  switch (tag) {
+    case VAL_NULL:
+      return null;
+    case VAL_FALSE:
+      return false;
+    case VAL_TRUE:
+      return true;
+    case VAL_UNDEFINED:
+      return undefined;
+    case VAL_INT32:
+      return r.readVarSint();
+    case VAL_FLOAT64:
+      return r.readFloat64();
+    case VAL_STRING:
+      return strings[r.readVarUint()];
+    case VAL_ARRAY: {
+      const len = r.readVarUint();
+      const arr = new Array<unknown>(len);
+      for (let i = 0; i < len; i++) arr[i] = readGenericValue(r, strings);
+      return arr;
+    }
+    case VAL_OBJECT: {
+      const len = r.readVarUint();
+      const obj: Record<string, unknown> = {};
+      for (let i = 0; i < len; i++) {
+        const k = strings[r.readVarUint()];
+        obj[k] = readGenericValue(r, strings);
+      }
+      return obj;
+    }
+    default:
+      throw new Error(`Unknown binary value tag: ${tag}`);
+  }
+}
+
+function writeNodeBody(
+  w: BinaryWriter,
+  node: Omit<SerializableSceneNode, 'children'> & { childCount?: number; childKeys?: string[] },
+  intern: (s: string) => number,
+  isFlat: boolean
+): void {
+  w.writeVarUint(intern(node.type));
+
+  let flags = 0;
+  if (node.testID !== undefined) flags |= NODE_FLAG_TEST_ID;
+  if (node.text !== undefined) flags |= NODE_FLAG_TEXT;
+  if (node.placeholder !== undefined) flags |= NODE_FLAG_PLACEHOLDER;
+  if (node.accessibilityLabel !== undefined) flags |= NODE_FLAG_A11Y_LABEL;
+  if (node.accessibilityRole !== undefined) flags |= NODE_FLAG_A11Y_ROLE;
+  if (node.scrollOffset !== undefined) flags |= NODE_FLAG_SCROLL_OFFSET;
+  if (node.style !== undefined) flags |= NODE_FLAG_STYLE;
+  if (node.spring !== undefined) flags |= NODE_FLAG_SPRING;
+  if (node.glass !== undefined) flags |= NODE_FLAG_GLASS;
+
+  const hasModelRect = node.modelRect !== undefined;
+  const hasPresRect = node.presentationRect !== undefined;
+  const bothRectsEqual = hasModelRect && hasPresRect && rectEqual(node.modelRect, node.presentationRect);
+  if (hasModelRect) flags |= NODE_FLAG_MODEL_RECT;
+  if (hasPresRect) flags |= NODE_FLAG_PRES_RECT;
+  if (bothRectsEqual) flags |= NODE_FLAG_RECTS_EQUAL;
+
+  if (node.presentationTransform !== undefined) {
+    if (isIdentityTransform(node.presentationTransform)) {
+      flags |= NODE_FLAG_PRES_TRANSFORM_IDENTITY;
+    } else {
+      flags |= NODE_FLAG_PRES_TRANSFORM;
+    }
+  }
+  if (isFlat && node.childKeys !== undefined) flags |= NODE_FLAG_HAS_CHILD_KEYS;
+
+  w.writeUint16(flags);
+
+  if (flags & NODE_FLAG_TEST_ID) w.writeVarUint(intern(node.testID!));
+  if (flags & NODE_FLAG_TEXT) w.writeVarUint(intern(node.text!));
+  if (flags & NODE_FLAG_PLACEHOLDER) w.writeVarUint(intern(node.placeholder!));
+  if (flags & NODE_FLAG_A11Y_LABEL) w.writeVarUint(intern(node.accessibilityLabel!));
+  if (flags & NODE_FLAG_A11Y_ROLE) w.writeVarUint(intern(node.accessibilityRole!));
+  if (flags & NODE_FLAG_SCROLL_OFFSET) w.writeFloat64(node.scrollOffset!);
+
+  if (flags & NODE_FLAG_STYLE) {
+    const style = node.style!;
+    const keys = Object.keys(style);
+    w.writeVarUint(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      w.writeVarUint(intern(k));
+      writeGenericValue(w, style[k], intern);
+    }
+  }
+
+  if (flags & NODE_FLAG_SPRING) {
+    const sp = node.spring!;
+    if (typeof sp === 'boolean') {
+      w.writeUint8(sp ? 1 : 0);
+    } else {
+      w.writeUint8(2);
+      let sm = 0;
+      if (sp.stiffness !== undefined) sm |= 1;
+      if (sp.damping !== undefined) sm |= 2;
+      if (sp.mass !== undefined) sm |= 4;
+      if (sp.precision !== undefined) sm |= 8;
+      w.writeUint8(sm);
+      if (sm & 1) w.writeFloat64(sp.stiffness!);
+      if (sm & 2) w.writeFloat64(sp.damping!);
+      if (sm & 4) w.writeFloat64(sp.mass!);
+      if (sm & 8) w.writeFloat64(sp.precision!);
+    }
+  }
+
+  if (flags & NODE_FLAG_GLASS) {
+    const gl = node.glass!;
+    if (typeof gl === 'boolean') {
+      w.writeUint8(gl ? 1 : 0);
+    } else {
+      w.writeUint8(2);
+      let gm = 0;
+      if (gl.blurRadius !== undefined) gm |= 1;
+      if (gl.tintColor !== undefined) gm |= 2;
+      if (gl.borderHighlight !== undefined) gm |= 4;
+      if (gl.saturation !== undefined) gm |= 8;
+      if (gl.specularOpacity !== undefined) gm |= 16;
+      w.writeUint8(gm);
+      if (gm & 1) w.writeFloat64(gl.blurRadius!);
+      if (gm & 2) w.writeVarUint(intern(gl.tintColor!));
+      if (gm & 4) w.writeVarUint(intern(gl.borderHighlight!));
+      if (gm & 8) w.writeFloat64(gl.saturation!);
+      if (gm & 16) w.writeFloat64(gl.specularOpacity!);
+    }
+  }
+
+  if (flags & NODE_FLAG_MODEL_RECT) {
+    writeRect(w, node.modelRect!);
+  }
+  if ((flags & NODE_FLAG_PRES_RECT) && !(flags & NODE_FLAG_RECTS_EQUAL)) {
+    writeRect(w, node.presentationRect!);
+  }
+  if (flags & NODE_FLAG_PRES_TRANSFORM) {
+    const t = node.presentationTransform!;
+    w.writeFloat64(t.translateX);
+    w.writeFloat64(t.translateY);
+    w.writeFloat64(t.scale);
+    w.writeFloat64(t.opacity);
+  }
+
+  if (isFlat) {
+    const count = node.childCount ?? 0;
+    w.writeVarUint(count);
+    if (flags & NODE_FLAG_HAS_CHILD_KEYS) {
+      const ck = node.childKeys!;
+      w.writeVarUint(ck.length);
+      for (let i = 0; i < ck.length; i++) {
+        w.writeVarUint(intern(ck[i]));
+      }
+    }
+  }
+}
+
+function readNodeBody(
+  r: BinaryReader,
+  strings: string[],
+  isFlat: boolean
+): Omit<SerializableSceneNode, 'children'> & { childCount?: number; childKeys?: string[] } {
+  const type = strings[r.readVarUint()];
+  const flags = r.readUint16();
+  const node: Omit<SerializableSceneNode, 'children'> & { childCount?: number; childKeys?: string[] } = {
+    type,
+  };
+
+  if (flags & NODE_FLAG_TEST_ID) node.testID = strings[r.readVarUint()];
+  if (flags & NODE_FLAG_TEXT) node.text = strings[r.readVarUint()];
+  if (flags & NODE_FLAG_PLACEHOLDER) node.placeholder = strings[r.readVarUint()];
+  if (flags & NODE_FLAG_A11Y_LABEL) node.accessibilityLabel = strings[r.readVarUint()];
+  if (flags & NODE_FLAG_A11Y_ROLE) node.accessibilityRole = strings[r.readVarUint()];
+  if (flags & NODE_FLAG_SCROLL_OFFSET) node.scrollOffset = r.readFloat64();
+
+  if (flags & NODE_FLAG_STYLE) {
+    const keyCount = r.readVarUint();
+    const style: Record<string, unknown> = {};
+    for (let i = 0; i < keyCount; i++) {
+      const k = strings[r.readVarUint()];
+      style[k] = readGenericValue(r, strings);
+    }
+    node.style = style;
+  }
+
+  if (flags & NODE_FLAG_SPRING) {
+    const tag = r.readUint8();
+    if (tag === 0) {
+      node.spring = false;
+    } else if (tag === 1) {
+      node.spring = true;
+    } else {
+      const sm = r.readUint8();
+      const sp: SpringConfig = {};
+      if (sm & 1) sp.stiffness = r.readFloat64();
+      if (sm & 2) sp.damping = r.readFloat64();
+      if (sm & 4) sp.mass = r.readFloat64();
+      if (sm & 8) sp.precision = r.readFloat64();
+      node.spring = sp;
+    }
+  }
+
+  if (flags & NODE_FLAG_GLASS) {
+    const tag = r.readUint8();
+    if (tag === 0) {
+      node.glass = false;
+    } else if (tag === 1) {
+      node.glass = true;
+    } else {
+      const gm = r.readUint8();
+      const gl: GlassMaterial = {};
+      if (gm & 1) gl.blurRadius = r.readFloat64();
+      if (gm & 2) gl.tintColor = strings[r.readVarUint()];
+      if (gm & 4) gl.borderHighlight = strings[r.readVarUint()];
+      if (gm & 8) gl.saturation = r.readFloat64();
+      if (gm & 16) gl.specularOpacity = r.readFloat64();
+      node.glass = gl;
+    }
+  }
+
+  if (flags & NODE_FLAG_MODEL_RECT) {
+    node.modelRect = readRect(r);
+  }
+  if (flags & NODE_FLAG_PRES_RECT) {
+    if (flags & NODE_FLAG_RECTS_EQUAL) {
+      const mr = node.modelRect!;
+      node.presentationRect = { x: mr.x, y: mr.y, width: mr.width, height: mr.height };
+    } else {
+      node.presentationRect = readRect(r);
+    }
+  }
+  if (flags & NODE_FLAG_PRES_TRANSFORM_IDENTITY) {
+    node.presentationTransform = { translateX: 0, translateY: 0, scale: 1, opacity: 1 };
+  } else if (flags & NODE_FLAG_PRES_TRANSFORM) {
+    node.presentationTransform = {
+      translateX: r.readFloat64(),
+      translateY: r.readFloat64(),
+      scale: r.readFloat64(),
+      opacity: r.readFloat64(),
     };
   }
 
-  return rebuild('0');
+  if (isFlat) {
+    node.childCount = r.readVarUint();
+    if (flags & NODE_FLAG_HAS_CHILD_KEYS) {
+      const ckLen = r.readVarUint();
+      const ck = new Array<string>(ckLen);
+      for (let i = 0; i < ckLen; i++) ck[i] = strings[r.readVarUint()];
+      node.childKeys = ck;
+    }
+  }
+
+  return node;
+}
+
+function writeSceneNodeRecursive(
+  w: BinaryWriter,
+  node: SerializableSceneNode,
+  intern: (s: string) => number
+): void {
+  writeNodeBody(w, node, intern, false);
+  const children = node.children;
+  w.writeVarUint(children.length);
+  for (let i = 0; i < children.length; i++) {
+    writeSceneNodeRecursive(w, children[i], intern);
+  }
+}
+
+function readSceneNodeRecursive(r: BinaryReader, strings: string[]): SerializableSceneNode {
+  const body = readNodeBody(r, strings, false);
+  const childCount = r.readVarUint();
+  const children = new Array<SerializableSceneNode>(childCount);
+  for (let i = 0; i < childCount; i++) {
+    children[i] = readSceneNodeRecursive(r, strings);
+  }
+  return { ...body, children };
+}
+
+/**
+ * Encodes a SceneDiffPacket into a compact binary wire frame (OPSD v1) with
+ * string-table deduplication and typed numeric fields.
+ */
+export function encodeSceneDiffBinary(packet: SceneDiffPacket): Uint8Array {
+  const strings: string[] = [];
+  const strMap = new Map<string, number>();
+  const intern = (s: string): number => {
+    const existing = strMap.get(s);
+    if (existing !== undefined) return existing;
+    const idx = strings.length;
+    strings.push(s);
+    strMap.set(s, idx);
+    return idx;
+  };
+
+  const body = new BinaryWriter(Math.max(256, packet.patches.length * 48 + 128));
+
+  let pktFlags = 0;
+  if (packet.isKeyframe) pktFlags |= PKT_FLAG_KEYFRAME;
+  if (packet.inMotion) pktFlags |= PKT_FLAG_IN_MOTION;
+  if (packet.pathScheme === 'keyed') pktFlags |= 1 << PKT_FLAG_SCHEME_SHIFT;
+  else if (packet.pathScheme === 'positional') pktFlags |= 2 << PKT_FLAG_SCHEME_SHIFT;
+  if (packet.fullScene !== undefined) pktFlags |= PKT_FLAG_HAS_FULL_SCENE;
+  if (packet.accessibilityTree !== undefined) pktFlags |= PKT_FLAG_HAS_A11Y;
+
+  body.writeUint8(pktFlags);
+  body.writeVarUint(packet.seq);
+  body.writeVarUint(packet.frameNumber);
+  body.writeFloat64(packet.displayTimestampMs);
+  body.writeFloat64(packet.sentAtMs);
+  body.writeVarUint(intern(packet.sceneHash));
+
+  // Damage rects
+  const damageRects = packet.damageRects;
+  body.writeVarUint(damageRects.length);
+  for (let i = 0; i < damageRects.length; i++) {
+    writeRect(body, damageRects[i]);
+  }
+
+  // Spring descriptors
+  const springs = packet.springs;
+  body.writeVarUint(springs.length);
+  for (let i = 0; i < springs.length; i++) {
+    const s = springs[i];
+    body.writeVarUint(intern(s.nodeKey));
+    const propIdx =
+      s.property === 'translateX'
+        ? 0
+        : s.property === 'translateY'
+          ? 1
+          : s.property === 'scale'
+            ? 2
+            : 3;
+    body.writeUint8(propIdx);
+    body.writeFloat64(s.from);
+    body.writeFloat64(s.to);
+    body.writeFloat64(s.velocity);
+    body.writeFloat64(s.stiffness);
+    body.writeFloat64(s.damping);
+    body.writeFloat64(s.mass);
+    body.writeFloat64(s.precision);
+  }
+
+  // Node patches
+  const patches = packet.patches;
+  body.writeVarUint(patches.length);
+  for (let i = 0; i < patches.length; i++) {
+    const p = patches[i];
+    if (p.op === 'remove') {
+      body.writeUint8(0);
+      body.writeVarUint(intern(p.path));
+    } else if (!p.node) {
+      body.writeUint8(1);
+      body.writeVarUint(intern(p.path));
+    } else {
+      body.writeUint8(2);
+      body.writeVarUint(intern(p.path));
+      writeNodeBody(body, p.node, intern, true);
+    }
+  }
+
+  // Optional fullScene
+  if (pktFlags & PKT_FLAG_HAS_FULL_SCENE) {
+    if (packet.fullScene === null) {
+      body.writeUint8(0);
+    } else {
+      body.writeUint8(1);
+      writeSceneNodeRecursive(body, packet.fullScene!, intern);
+    }
+  }
+
+  // Optional accessibilityTree
+  if (pktFlags & PKT_FLAG_HAS_A11Y) {
+    writeGenericValue(body, packet.accessibilityTree, intern);
+  }
+
+  // Assemble header + string table + body into final Uint8Array
+  const out = new BinaryWriter(body.pos + strings.length * 16 + 32);
+  out.writeUint8(OPSD_MAGIC_0);
+  out.writeUint8(OPSD_MAGIC_1);
+  out.writeUint8(OPSD_MAGIC_2);
+  out.writeUint8(OPSD_MAGIC_3);
+  out.writeUint8(OPSD_VERSION);
+  out.writeVarUint(strings.length);
+  for (let i = 0; i < strings.length; i++) {
+    out.writeUtf8String(strings[i]);
+  }
+  out.writeRawBytes(body.buf, body.pos);
+  return out.buf.subarray(0, out.pos);
+}
+
+/**
+ * Decodes a compact binary wire frame (OPSD v1) back into a SceneDiffPacket.
+ */
+export function decodeSceneDiffBinary(bytes: Uint8Array): SceneDiffPacket {
+  if (bytes.length < 6) {
+    throw new Error('Invalid binary SceneDiffPacket: buffer too short');
+  }
+  if (
+    bytes[0] !== OPSD_MAGIC_0 ||
+    bytes[1] !== OPSD_MAGIC_1 ||
+    bytes[2] !== OPSD_MAGIC_2 ||
+    bytes[3] !== OPSD_MAGIC_3
+  ) {
+    throw new Error('Invalid binary SceneDiffPacket: bad magic header');
+  }
+  if (bytes[4] !== OPSD_VERSION) {
+    throw new Error(`Unsupported binary SceneDiffPacket version: ${bytes[4]}`);
+  }
+
+  const r = new BinaryReader(bytes);
+  r.pos = 5;
+
+  const strCount = r.readVarUint();
+  const strings = new Array<string>(strCount);
+  for (let i = 0; i < strCount; i++) {
+    strings[i] = r.readUtf8String();
+  }
+
+  const pktFlags = r.readUint8();
+  const isKeyframe = (pktFlags & PKT_FLAG_KEYFRAME) !== 0;
+  const inMotion = (pktFlags & PKT_FLAG_IN_MOTION) !== 0;
+  const schemeCode = (pktFlags & PKT_FLAG_SCHEME_MASK) >>> PKT_FLAG_SCHEME_SHIFT;
+  const pathScheme: ScenePathScheme | undefined =
+    schemeCode === 1 ? 'keyed' : schemeCode === 2 ? 'positional' : undefined;
+
+  const seq = r.readVarUint();
+  const frameNumber = r.readVarUint();
+  const displayTimestampMs = r.readFloat64();
+  const sentAtMs = r.readFloat64();
+  const sceneHash = strings[r.readVarUint()];
+
+  const damageCount = r.readVarUint();
+  const damageRects = new Array<Rect>(damageCount);
+  for (let i = 0; i < damageCount; i++) {
+    damageRects[i] = readRect(r);
+  }
+
+  const springCount = r.readVarUint();
+  const springs = new Array<SpringDescriptor>(springCount);
+  for (let i = 0; i < springCount; i++) {
+    const nodeKey = strings[r.readVarUint()];
+    const propIdx = r.readUint8();
+    const property = ANIM_PROPS[propIdx] ?? 'translateX';
+    springs[i] = {
+      nodeKey,
+      property,
+      from: r.readFloat64(),
+      to: r.readFloat64(),
+      velocity: r.readFloat64(),
+      stiffness: r.readFloat64(),
+      damping: r.readFloat64(),
+      mass: r.readFloat64(),
+      precision: r.readFloat64(),
+    };
+  }
+
+  const patchCount = r.readVarUint();
+  const patches = new Array<SceneNodePatch>(patchCount);
+  for (let i = 0; i < patchCount; i++) {
+    const opTag = r.readUint8();
+    const path = strings[r.readVarUint()];
+    if (opTag === 0) {
+      patches[i] = { op: 'remove', path };
+    } else if (opTag === 1) {
+      patches[i] = { op: 'upsert', path };
+    } else {
+      const node = readNodeBody(r, strings, true) as FlatNode;
+      patches[i] = { op: 'upsert', path, node };
+    }
+  }
+
+  const packet: SceneDiffPacket = {
+    type: 'scene_diff',
+    seq,
+    frameNumber,
+    displayTimestampMs,
+    sentAtMs,
+    sceneHash,
+    isKeyframe,
+    inMotion,
+    ...(pathScheme !== undefined ? { pathScheme } : {}),
+    patches,
+    springs,
+    damageRects,
+  };
+
+  if (pktFlags & PKT_FLAG_HAS_FULL_SCENE) {
+    const hasNode = r.readUint8();
+    packet.fullScene = hasNode === 0 ? null : readSceneNodeRecursive(r, strings);
+  }
+
+  if (pktFlags & PKT_FLAG_HAS_A11Y) {
+    packet.accessibilityTree = readGenericValue(r, strings);
+  }
+
+  return packet;
+}
+
+/**
+ * Convenience helper: computes the scene diff and directly encodes it into
+ * the compact OPSD v1 binary wire format.
+ */
+export function encodeSceneDiffToBinary(
+  prevRaw: any,
+  nextRaw: any,
+  options: EncodeDiffOptions
+): Uint8Array {
+  return encodeSceneDiffBinary(encodeSceneDiff(prevRaw, nextRaw, options));
 }
 
 /**
