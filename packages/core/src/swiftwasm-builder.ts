@@ -23,6 +23,44 @@ import {
   type SwiftPipeline,
 } from './swiftui-project-scanner.ts';
 import { OP_WASM_EXPORTS } from './scene-commit-format.ts';
+import {
+  buildSdkLinkManifest,
+  canUseDirectSdkLink,
+  compileAndLinkDirectAsync,
+  compileAndLinkDirectSync,
+  detectMacroPluginUsage,
+  extractSwiftImports,
+  normalizeWasmOptMode,
+  OPENPEACH_SDK_DEPENDENCY_GRAPH,
+  readSdkLinkManifest,
+  resolveRequiredOpenPeachSdkProducts,
+  resolveWasmLdBinary,
+  resolveWasmOptBinary,
+  runWasmOptAsync,
+  runWasmOptSync,
+  SDK_LINK_MANIFEST_FILENAME,
+  WASM_OPT_OZ_FLAGS,
+  writeSdkLinkManifest,
+  type DirectLinkBuildInput,
+  type SdkLinkManifest,
+  type WasmOptMode,
+} from './swiftwasm-shrink.ts';
+
+export {
+  buildSdkLinkManifest,
+  canUseDirectSdkLink,
+  detectMacroPluginUsage,
+  extractSwiftImports,
+  OPENPEACH_SDK_DEPENDENCY_GRAPH,
+  readSdkLinkManifest,
+  resolveRequiredOpenPeachSdkProducts,
+  resolveWasmLdBinary,
+  resolveWasmOptBinary,
+  SDK_LINK_MANIFEST_FILENAME,
+  WASM_OPT_OZ_FLAGS,
+  type SdkLinkManifest,
+  type WasmOptMode,
+};
 
 const DEFAULT_WORKSPACE_ROOT = path.resolve(import.meta.dir, '../../..');
 const DEFAULT_SWIFT_SDK = 'swift-6.4.3-RELEASE_wasm';
@@ -64,6 +102,10 @@ export const DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS = [
   'release',
   '-Xswiftc',
   '-Osize',
+  '-Xcc',
+  '-ffunction-sections',
+  '-Xcc',
+  '-fdata-sections',
 ] as const;
 
 export const SHARED_SWIFTWASM_CACHE_ENV = 'OPENPEACH_SWIFTWASM_CACHE_DIR';
@@ -72,6 +114,12 @@ export const DEFAULT_SWIFTWASM_COMPILER_FLAGS = [
   'release',
   '-Xswiftc',
   '-Osize',
+  '-Xcc',
+  '-ffunction-sections',
+  '-Xcc',
+  '-fdata-sections',
+  '-Xlinker',
+  '--gc-sections',
   '-Xlinker',
   '--strip-all',
 ] as const;
@@ -226,6 +274,8 @@ export interface OpenPeachSdkPrebuiltResult {
   scratchPath: string;
   swiftSdk: string;
   products: string[];
+  /** Path to generated `sdk-link-manifest.json` for direct `swiftc` + `wasm-ld` incremental linking. */
+  linkManifestPath?: string;
   cacheHit: boolean;
   durationMs: number;
 }
@@ -251,6 +301,10 @@ export interface BuildSwiftWasmOptions {
   env?: Record<string, string | undefined>;
   /** Optional extra compiler flags included in both `swift build` and the content hash. */
   compilerFlags?: string[];
+  /** Post-link `wasm-opt -Oz` optimization policy (`'auto'` runs on cold/full builds, skips on warm 1-file incremental rebuilds; `'oz'`/true always runs; `'off'`/false disables). */
+  wasmOpt?: boolean | WasmOptMode;
+  /** Disable direct `swiftc` + `wasm-ld` manifest linking and force SwiftPM. */
+  disableDirectLink?: boolean;
   /** Cross-process lock acquisition timeout (ms). */
   lockTimeoutMs?: number;
   /** Age threshold for stale lock recovery (ms). */
@@ -423,6 +477,8 @@ export interface PreparedEphemeralSwiftWasmPackage {
   localPackageTargets: DiscoveredLocalSwiftPackageTarget[];
   appLanguageMode: SwiftLanguageMode;
   pipeline: SwiftPipeline;
+  /** Pruned OpenPeachSDK products linked for framework builds (transitive closure of app imports). */
+  linkedSdkProducts?: string[];
   resolvedExternalDependencies: ResolvedExternalDependenciesResult;
   resourceFiles: Record<string, string>;
   scan: ScannedSwiftUIProject;
@@ -448,6 +504,14 @@ export interface SwiftWasmBuildResult {
   pipeline: SwiftPipeline;
   /** Prebuilt `swift/OpenPeachSDK` cache directory used when `pipeline === 'framework'`. */
   sdkPrebuiltCacheDir?: string;
+  /** Path to `sdk-link-manifest.json` when available for framework builds. */
+  sdkLinkManifestPath?: string;
+  /** Pruned OpenPeachSDK module closure linked into this build (`pipeline === 'framework'`). */
+  linkedSdkProducts?: string[];
+  /** Linking backend used for this build (`'direct-manifest'`, `'swiftpm'`, or `'cache'`). */
+  linkMode?: 'direct-manifest' | 'swiftpm' | 'cache';
+  /** Whether post-link `wasm-opt -Oz` ran on this build output. */
+  wasmOptApplied?: boolean;
   scan: ScannedSwiftUIProject;
   /** Map of JSON resource filename -> absolute path in cache resources dir. */
   resourceFiles: Record<string, string>;
@@ -2076,7 +2140,8 @@ export function generateFrameworkPackageSwift(
   sdkPackagePath: string,
   appLanguageMode: SwiftLanguageMode = 'v5',
   externalDependencies?: ResolvedExternalDependenciesResult,
-  localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[] = []
+  localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[] = [],
+  requiredSdkProducts?: readonly string[]
 ): string {
   const emittedExt = filterRedundantExternalDependencies(
     externalDependencies?.emittedDependencies ?? [],
@@ -2087,7 +2152,11 @@ export function generateFrameworkPackageSwift(
     ...emittedExt.map((d) => `        ${d.packageClause},`),
   ];
 
-  const sdkProductEntries: string[] = OPENPEACH_SDK_PRODUCTS.map(
+  const effectiveSdkProducts: readonly string[] =
+    requiredSdkProducts && requiredSdkProducts.length > 0
+      ? requiredSdkProducts
+      : OPENPEACH_SDK_PRODUCTS;
+  const sdkProductEntries: string[] = effectiveSdkProducts.map(
     (prod) => `.product(name: "${prod}", package: "OpenPeachSDK")`
   );
   const externalProductByName = new Map<string, string>();
@@ -2157,6 +2226,7 @@ ${localTargetsPrefix}        .executableTarget(
             linkerSettings: [
                 .unsafeFlags(
                     [
+                        "-Xlinker", "--gc-sections",
                         "-Xlinker", "--strip-all",
 ${exportFlags}
                     ],
@@ -2191,6 +2261,25 @@ function collectSdkFilesSorted(dir: string): string[] {
   return out;
 }
 
+interface CachedOpenPeachSdkHash {
+  sdkPackageDir: string;
+  sdkHash: string;
+  swiftSdk: string;
+  compilerFlags: string[];
+  files: string[];
+  fileStats: Array<{ path: string; mtimeMs: number; size: number }>;
+}
+
+const openPeachSdkHashCache = new Map<string, CachedOpenPeachSdkHash>();
+
+function copyFileFastSync(src: string, dst: string): void {
+  try {
+    fs.copyFileSync(src, dst, fs.constants.COPYFILE_FICLONE);
+  } catch {
+    fs.copyFileSync(src, dst);
+  }
+}
+
 /**
  * Computes a deterministic SHA-256 content hash across `swift/OpenPeachSDK/Package.swift`,
  * all source/header files under `swift/OpenPeachSDK/Sources/`, the SwiftWasm SDK id, and
@@ -2218,20 +2307,66 @@ export function computeOpenPeachSdkHash(
   const sourceFiles = collectSdkFilesSorted(sourcesDir);
   const files = fs.existsSync(manifestPath) ? [manifestPath, ...sourceFiles] : sourceFiles;
 
+  const cacheKey = `${sdkPackageDir}\0${swiftSdk}\0${JSON.stringify(compilerFlags)}`;
+  const cached = openPeachSdkHashCache.get(cacheKey);
+  if (cached && cached.fileStats.length === files.length) {
+    let allMatch = true;
+    for (let i = 0; i < files.length; i++) {
+      const abs = files[i]!;
+      const prev = cached.fileStats[i]!;
+      if (prev.path !== abs) {
+        allMatch = false;
+        break;
+      }
+      try {
+        const st = fs.statSync(abs);
+        if (st.mtimeMs !== prev.mtimeMs || st.size !== prev.size) {
+          allMatch = false;
+          break;
+        }
+      } catch {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      return {
+        sdkPackageDir: cached.sdkPackageDir,
+        sdkHash: cached.sdkHash,
+        swiftSdk: cached.swiftSdk,
+        compilerFlags: [...cached.compilerFlags],
+        files: [...cached.files],
+      };
+    }
+  }
+
   const hash = createHash('sha256');
   hash.update(`openpeach-sdk-prebuilt-v1\n`);
   hash.update(`sdk:${swiftSdk}\n`);
   hash.update(`flags:${JSON.stringify(compilerFlags)}\n`);
+  const fileStats: Array<{ path: string; mtimeMs: number; size: number }> = [];
   for (const abs of files) {
     const rel = path.relative(sdkPackageDir, abs).split(path.sep).join('/');
+    const st = fs.statSync(abs);
+    fileStats.push({ path: abs, mtimeMs: st.mtimeMs, size: st.size });
     hash.update(`file:${rel}\n`);
     hash.update(fs.readFileSync(abs));
     hash.update('\n');
   }
 
+  const sdkHash = hash.digest('hex');
+  openPeachSdkHashCache.set(cacheKey, {
+    sdkPackageDir,
+    sdkHash,
+    swiftSdk,
+    compilerFlags: [...compilerFlags],
+    files: [...files],
+    fileStats,
+  });
+
   return {
     sdkPackageDir,
-    sdkHash: hash.digest('hex'),
+    sdkHash,
     swiftSdk,
     compilerFlags,
     files,
@@ -2256,13 +2391,16 @@ function isSdkPrebuiltValid(metaPath: string, scratchPath: string, expectedHash:
   }
 }
 
-function buildSdkPrebuiltPlan(options: BuildOpenPeachSdkOptions = {}) {
+function buildSdkPrebuiltPlan(
+  options: BuildOpenPeachSdkOptions = {},
+  precomputedInfo?: ReturnType<typeof computeOpenPeachSdkHash>
+) {
   const started = performance.now();
   const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
   const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, {
     sharedCacheDir: options.sharedCacheDir,
   });
-  const info = computeOpenPeachSdkHash(options);
+  const info = precomputedInfo ?? computeOpenPeachSdkHash(options);
   const cacheDir = path.join(sharedCacheDir, `sdk-${info.sdkHash.slice(0, 16)}`);
   const scratchPath = path.join(cacheDir, '.build');
   const metaPath = path.join(cacheDir, 'sdk-meta.json');
@@ -2281,8 +2419,25 @@ function buildSdkPrebuiltPlan(options: BuildOpenPeachSdkOptions = {}) {
   ];
   const commandStr = args.join(' ');
 
+  const ensureLinkManifest = (): string | undefined => {
+    const existing = readSdkLinkManifest(cacheDir, info.sdkHash);
+    if (existing) {
+      return path.join(cacheDir, SDK_LINK_MANIFEST_FILENAME);
+    }
+    const manifest = buildSdkLinkManifest({
+      sdkPackageDir: info.sdkPackageDir,
+      sdkHash: info.sdkHash,
+      swiftSdk: info.swiftSdk,
+      scratchPath,
+      compilerFlags: info.compilerFlags,
+    });
+    if (!manifest) return undefined;
+    return writeSdkLinkManifest(cacheDir, manifest);
+  };
+
   const hitResult = (): OpenPeachSdkPrebuiltResult | null => {
     if (!options.forceRebuild && isSdkPrebuiltValid(metaPath, scratchPath, info.sdkHash)) {
+      const linkManifestPath = ensureLinkManifest();
       return {
         sdkPackageDir: info.sdkPackageDir,
         sdkHash: info.sdkHash,
@@ -2290,6 +2445,7 @@ function buildSdkPrebuiltPlan(options: BuildOpenPeachSdkOptions = {}) {
         scratchPath,
         swiftSdk: info.swiftSdk,
         products: [...OPENPEACH_SDK_PRODUCTS],
+        ...(linkManifestPath ? { linkManifestPath } : {}),
         cacheHit: true,
         durationMs: performance.now() - started,
       };
@@ -2301,6 +2457,7 @@ function buildSdkPrebuiltPlan(options: BuildOpenPeachSdkOptions = {}) {
     fs.mkdirSync(sharedCacheDir, { recursive: true });
     fs.mkdirSync(cacheDir, { recursive: true });
     fs.rmSync(metaPath, { force: true });
+    fs.rmSync(path.join(cacheDir, SDK_LINK_MANIFEST_FILENAME), { force: true });
   };
 
   const complete = (proc: SwiftWasmCompileOutput): OpenPeachSdkPrebuiltResult => {
@@ -2323,6 +2480,7 @@ function buildSdkPrebuiltPlan(options: BuildOpenPeachSdkOptions = {}) {
         cacheDir,
       });
     }
+    const linkManifestPath = ensureLinkManifest();
     const meta: SdkPrebuiltMeta = {
       sdkHash: info.sdkHash,
       swiftSdk: info.swiftSdk,
@@ -2340,6 +2498,7 @@ function buildSdkPrebuiltPlan(options: BuildOpenPeachSdkOptions = {}) {
       scratchPath,
       swiftSdk: info.swiftSdk,
       products: [...OPENPEACH_SDK_PRODUCTS],
+      ...(linkManifestPath ? { linkManifestPath } : {}),
       cacheHit: false,
       durationMs: performance.now() - started,
     };
@@ -2365,10 +2524,11 @@ function buildSdkPrebuiltPlan(options: BuildOpenPeachSdkOptions = {}) {
  * under `.openpeach-cache/swiftwasm/sdk-<hash>/`. Subsequent builds with unchanged SDK
  * sources return immediately with `cacheHit: true`.
  */
-export function buildOpenPeachSdkPrebuilt(
-  options: BuildOpenPeachSdkOptions = {}
+function buildOpenPeachSdkPrebuiltWithInfo(
+  options: BuildOpenPeachSdkOptions = {},
+  precomputedInfo?: ReturnType<typeof computeOpenPeachSdkHash>
 ): OpenPeachSdkPrebuiltResult {
-  const plan = buildSdkPrebuiltPlan(options);
+  const plan = buildSdkPrebuiltPlan(options, precomputedInfo);
   const hit = plan.hitResult();
   if (hit) return hit;
 
@@ -2395,13 +2555,17 @@ export function buildOpenPeachSdkPrebuilt(
   );
 }
 
-/**
- * Async variant of {@link buildOpenPeachSdkPrebuilt} that keeps the event loop responsive.
- */
-export async function buildOpenPeachSdkPrebuiltAsync(
+export function buildOpenPeachSdkPrebuilt(
   options: BuildOpenPeachSdkOptions = {}
+): OpenPeachSdkPrebuiltResult {
+  return buildOpenPeachSdkPrebuiltWithInfo(options);
+}
+
+async function buildOpenPeachSdkPrebuiltAsyncWithInfo(
+  options: BuildOpenPeachSdkOptions = {},
+  precomputedInfo?: ReturnType<typeof computeOpenPeachSdkHash>
 ): Promise<OpenPeachSdkPrebuiltResult> {
-  const plan = buildSdkPrebuiltPlan(options);
+  const plan = buildSdkPrebuiltPlan(options, precomputedInfo);
   const hit = plan.hitResult();
   if (hit) return hit;
 
@@ -2425,6 +2589,15 @@ export async function buildOpenPeachSdkPrebuiltAsync(
     },
     plan.lockOptions
   );
+}
+
+/**
+ * Async variant of {@link buildOpenPeachSdkPrebuilt} that keeps the event loop responsive.
+ */
+export async function buildOpenPeachSdkPrebuiltAsync(
+  options: BuildOpenPeachSdkOptions = {}
+): Promise<OpenPeachSdkPrebuiltResult> {
+  return buildOpenPeachSdkPrebuiltAsyncWithInfo(options);
 }
 
 function seedAppScratchFromPrebuiltSdk(cacheDir: string, sdkScratchPath: string): void {
@@ -3135,6 +3308,18 @@ function assertCacheOutsideProjectDir(cacheDir: string, projectRootDir: string):
  * and materializes an ephemeral SwiftPM workspace under `cacheRoot/<project-hash>/`
  * (NEVER inside the scanned project directory).
  */
+function computeRequiredFrameworkSdkProducts(
+  scan: ScannedSwiftUIProject,
+  localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[]
+): string[] {
+  const allSwiftFiles = [
+    ...scan.swiftSources,
+    ...localPackageTargets.flatMap((t) => t.swiftFiles),
+  ];
+  const fwBridge = generateFrameworkWasmBridgeSwift(scan);
+  return resolveRequiredOpenPeachSdkProducts(allSwiftFiles, fwBridge ? [fwBridge] : []);
+}
+
 export function prepareEphemeralSwiftWasmPackage(
   projectDir: string,
   options: BuildSwiftWasmOptions = {}
@@ -3162,6 +3347,10 @@ export function prepareEphemeralSwiftWasmPackage(
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
+  const linkedSdkProducts =
+    pipeline === 'framework'
+      ? computeRequiredFrameworkSdkProducts(scan, localPackageTargets)
+      : undefined;
 
   fs.mkdirSync(cacheDir, { recursive: true });
   const sdkPackageDir = path.join(workspaceRoot, 'swift/OpenPeachSDK');
@@ -3171,7 +3360,8 @@ export function prepareEphemeralSwiftWasmPackage(
           sdkPackageDir,
           appLanguageMode,
           resolvedExternalDependencies,
-          localPackageTargets
+          localPackageTargets,
+          linkedSdkProducts
         )
       : generatePackageSwift(
           discoveredTargets,
@@ -3210,6 +3400,7 @@ export function prepareEphemeralSwiftWasmPackage(
     localPackageTargets,
     appLanguageMode,
     pipeline,
+    ...(linkedSdkProducts ? { linkedSdkProducts } : {}),
     resolvedExternalDependencies,
     resourceFiles,
     scan,
@@ -3225,7 +3416,7 @@ export function computeProjectSwiftWasmContentHash(
   projectDir: string,
   options: Pick<
     BuildSwiftWasmOptions,
-    'workspaceRoot' | 'sharedCacheDir' | 'swiftSdk' | 'swiftLanguageMode' | 'compilerFlags' | 'pipeline' | 'env'
+    'workspaceRoot' | 'sharedCacheDir' | 'swiftSdk' | 'swiftLanguageMode' | 'compilerFlags' | 'pipeline' | 'env' | 'wasmOpt'
   > = {}
 ): {
   contentHash: string;
@@ -3235,12 +3426,14 @@ export function computeProjectSwiftWasmContentHash(
   compilerFlags: string[];
   sourceSha256: string;
   pipeline: SwiftPipeline;
+  linkedSdkProducts?: string[];
 } {
   const workspaceRoot = path.resolve(options.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT);
   const sharedCacheDir = resolveSharedSwiftWasmCacheDir(workspaceRoot, options.sharedCacheDir);
   const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_SDK;
   const scan = scanSwiftUIProject(projectDir, { env: options.env });
   const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
+  const wasmOptMode = normalizeWasmOptMode(options.wasmOpt, options.env);
   const discoveredTargets =
     pipeline === 'framework' ? [] : discoverAvailableSdkTargets(workspaceRoot);
   const reservedTargetNames = new Set<string>([
@@ -3252,6 +3445,10 @@ export function computeProjectSwiftWasmContentHash(
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
+  const linkedSdkProducts =
+    pipeline === 'framework'
+      ? computeRequiredFrameworkSdkProducts(scan, localPackageTargets)
+      : undefined;
   const sdkInfo =
     pipeline === 'framework'
       ? computeOpenPeachSdkHash({ workspaceRoot, swiftSdk })
@@ -3262,7 +3459,8 @@ export function computeProjectSwiftWasmContentHash(
           sdkInfo!.sdkPackageDir,
           appLanguageMode,
           resolvedExternalDependencies,
-          localPackageTargets
+          localPackageTargets,
+          linkedSdkProducts
         )
       : generatePackageSwift(
           discoveredTargets,
@@ -3277,7 +3475,7 @@ export function computeProjectSwiftWasmContentHash(
   const toolchainHash =
     pipeline === 'framework'
       ? sha256Hex(
-          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\n`
+          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\nsdkProducts:${(linkedSdkProducts ?? []).join(',')}\nwasmOpt:${wasmOptMode}\n`
         )
       : computeToolchainHash(
           workspaceRoot,
@@ -3304,6 +3502,7 @@ export function computeProjectSwiftWasmContentHash(
     compilerFlags,
     sourceSha256: scan.sourceSha256,
     pipeline,
+    ...(linkedSdkProducts ? { linkedSdkProducts } : {}),
   };
 }
 
@@ -3323,6 +3522,7 @@ function planSwiftWasmBuild(
 
   const scan = scanSwiftUIProject(projectDir, { env: options.env });
   const pipeline: SwiftPipeline = options.pipeline ?? scan.pipeline;
+  const wasmOptMode = normalizeWasmOptMode(options.wasmOpt, options.env);
   const projectHash = sha256Hex(scan.rootDir).slice(0, 16);
   const cacheDir = path.join(cacheRoot, projectHash);
   assertCacheOutsideProjectDir(cacheDir, scan.rootDir);
@@ -3331,10 +3531,6 @@ function planSwiftWasmBuild(
 
   const discoveredTargets =
     pipeline === 'framework' ? [] : discoverAvailableSdkTargets(workspaceRoot);
-  const discoveredTargetNames =
-    pipeline === 'framework'
-      ? [...OPENPEACH_SDK_PRODUCTS]
-      : discoveredTargets.map((t) => t.name);
   const reservedTargetNames = new Set<string>([
     TARGET_NAME,
     ...discoveredTargets.map((t) => t.name),
@@ -3345,6 +3541,14 @@ function planSwiftWasmBuild(
   const appLanguageMode: SwiftLanguageMode =
     options.swiftLanguageMode ?? detectAppSwiftLanguageMode(scan);
   const resolvedExternalDependencies = resolveExternalSwiftDependencies(scan, discoveredTargets);
+  const linkedSdkProducts =
+    pipeline === 'framework'
+      ? computeRequiredFrameworkSdkProducts(scan, localPackageTargets)
+      : undefined;
+  const discoveredTargetNames =
+    pipeline === 'framework'
+      ? [...(linkedSdkProducts ?? OPENPEACH_SDK_PRODUCTS)]
+      : discoveredTargets.map((t) => t.name);
   const sdkInfo =
     pipeline === 'framework'
       ? computeOpenPeachSdkHash({ workspaceRoot, swiftSdk })
@@ -3358,7 +3562,8 @@ function planSwiftWasmBuild(
           sdkInfo!.sdkPackageDir,
           appLanguageMode,
           resolvedExternalDependencies,
-          localPackageTargets
+          localPackageTargets,
+          linkedSdkProducts
         )
       : generatePackageSwift(
           discoveredTargets,
@@ -3374,7 +3579,7 @@ function planSwiftWasmBuild(
   const toolchainHash =
     pipeline === 'framework'
       ? sha256Hex(
-          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\n`
+          `pipeline:framework\nsdk:${swiftSdk}\nopenPeachSdk:${sdkInfo!.sdkHash}\nlang:${appLanguageMode}\nlocalTargets:${localPackageTargets.map((t) => t.name).join(',')}\nsdkProducts:${(linkedSdkProducts ?? []).join(',')}\nwasmOpt:${wasmOptMode}\n`
         )
       : computeToolchainHash(
           workspaceRoot,
@@ -3439,6 +3644,8 @@ function planSwiftWasmBuild(
       rootViewName: scan.rootViewName,
       pipeline,
       ...(sdkPrebuiltCacheDir ? { sdkPrebuiltCacheDir } : {}),
+      ...(linkedSdkProducts ? { linkedSdkProducts } : {}),
+      linkMode: 'cache',
       scan,
       resourceFiles,
       discoveredSdkTargets: discoveredTargetNames,
@@ -3496,9 +3703,6 @@ function planSwiftWasmBuild(
       } else {
         fs.rmSync(bridgePath, { force: true });
       }
-      if (sdkPrebuilt) {
-        seedAppScratchFromPrebuiltSdk(cacheDir, sdkPrebuilt.scratchPath);
-      }
     } else {
       syncSdkTargetSymlinks(cacheDir, discoveredTargets);
       syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'legacy');
@@ -3507,52 +3711,117 @@ function planSwiftWasmBuild(
       writeFileIfChanged(bridgePath, generateWasmBridgeSwift(scan));
     }
 
+    const targetSourcesDir = path.join(cacheDir, 'Sources', TARGET_NAME);
+    const stagedSwiftFiles = collectSwiftFilesSorted(targetSourcesDir);
+    const directOutputWasmPath = path.join(cacheDir, '.build', 'release', `${TARGET_NAME}.wasm`);
+
+    let directLinkInput: DirectLinkBuildInput | undefined;
+    let sdkLinkManifestPath: string | undefined;
+    if (pipeline === 'framework' && sdkPrebuilt) {
+      const manifest = readSdkLinkManifest(sdkPrebuilt.cacheDir, sdkPrebuilt.sdkHash);
+      if (manifest) {
+        sdkLinkManifestPath = path.join(sdkPrebuilt.cacheDir, SDK_LINK_MANIFEST_FILENAME);
+      }
+      const eligibility = canUseDirectSdkLink({
+        manifest,
+        requiredSdkProducts: linkedSdkProducts ?? [],
+        hasExternalDependencies: resolvedExternalDependencies.emittedDependencies.length > 0,
+        hasLocalPackageTargets: localPackageTargets.length > 0,
+        usesMacroPlugins: detectMacroPluginUsage(stagedSwiftFiles),
+        disableDirectLink: options.disableDirectLink,
+      });
+      if (eligibility.eligible && manifest && stagedSwiftFiles.length > 0) {
+        directLinkInput = {
+          cacheDir,
+          targetName: TARGET_NAME,
+          swiftcExec: resolveSwiftcExecutable(),
+          manifest,
+          stagedSwiftFiles,
+          requiredSdkProducts: linkedSdkProducts ?? [],
+          appLanguageMode,
+          outputWasmPath: directOutputWasmPath,
+        };
+      } else {
+        seedAppScratchFromPrebuiltSdk(cacheDir, sdkPrebuilt.scratchPath);
+      }
+    }
+
     // 3. Sync bundled JSON resources
     const resourceFiles = syncJsonResources(cacheDir, scan);
 
-    // 4. Ensure host macro plugin for `#Preview` and `SwiftData` (`@Model`/`@Attribute`/`@Relationship`/`@Transient`/`#Predicate`)
-    const macroBin = ensureMacroPluginBinary(workspaceRoot);
+    // 4-5. Build SwiftPM fallback invocation lazily so the warm direct-manifest path
+    // skips host macro-plugin checks and SwiftPM argument construction unless needed.
+    let cachedSwiftPmInvocation: { args: string[]; commandStr: string } | null = null;
+    const getSwiftPmInvocation = (): { args: string[]; commandStr: string } => {
+      if (cachedSwiftPmInvocation) return cachedSwiftPmInvocation;
+      const macroBin = ensureMacroPluginBinary(workspaceRoot);
+      const swiftExec = resolveSwiftExecutable();
+      const buildArgs = [
+        swiftExec,
+        'build',
+        '--package-path',
+        cacheDir,
+        '--swift-sdk',
+        swiftSdk,
+        ...compilerFlags,
+      ];
 
-    // 5. Compile with SwiftWasm SDK
-    const swiftExec = resolveSwiftExecutable();
-    const buildArgs = [
-      swiftExec,
-      'build',
-      '--package-path',
-      cacheDir,
-      '--swift-sdk',
-      swiftSdk,
-      ...compilerFlags,
-    ];
-
-    if (macroBin) {
-      const macroModules = new Set<string>(['OpenPeachPreviewMacros']);
-      if (pipeline === 'framework') {
-        macroModules.add('OpenPeachSwiftDataMacros');
-      }
-      for (const target of discoveredTargets) {
-        if (target.usesMacroPlugin && target.macroPluginModules) {
-          for (const modName of target.macroPluginModules) {
-            macroModules.add(modName);
+      if (macroBin) {
+        const macroModules = new Set<string>(['OpenPeachPreviewMacros']);
+        if (pipeline === 'framework') {
+          macroModules.add('OpenPeachSwiftDataMacros');
+        }
+        for (const target of discoveredTargets) {
+          if (target.usesMacroPlugin && target.macroPluginModules) {
+            for (const modName of target.macroPluginModules) {
+              macroModules.add(modName);
+            }
           }
         }
+        buildArgs.push(
+          '-Xswiftc',
+          '-load-plugin-executable',
+          '-Xswiftc',
+          `${macroBin}#${Array.from(macroModules).join(',')}`
+        );
       }
-      buildArgs.push(
-        '-Xswiftc',
-        '-load-plugin-executable',
-        '-Xswiftc',
-        `${macroBin}#${Array.from(macroModules).join(',')}`
-      );
-    }
 
-    return { args: buildArgs, commandStr: buildArgs.join(' '), resourceFiles };
+      cachedSwiftPmInvocation = {
+        args: buildArgs,
+        commandStr: buildArgs.join(' '),
+      };
+      return cachedSwiftPmInvocation;
+    };
+
+    return {
+      getSwiftPmInvocation,
+      resourceFiles,
+      directLinkInput,
+      sdkLinkManifestPath,
+      sdkScratchPath: sdkPrebuilt?.scratchPath,
+    };
+  };
+
+  const locateBuiltWasm = (): string | null => {
+    const releaseDir = path.join(cacheDir, '.build/release');
+    const wasmFileName = fs.existsSync(releaseDir)
+      ? fs
+          .readdirSync(releaseDir)
+          .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')))
+      : undefined;
+    return wasmFileName ? path.join(releaseDir, wasmFileName) : null;
   };
 
   const complete = (
     prepared: PreparedSwiftWasmCompile,
-    proc: SwiftWasmCompileOutput
+    proc: SwiftWasmCompileOutput,
+    metaInfo: { linkMode: 'direct-manifest' | 'swiftpm'; wasmOptApplied: boolean; commandStr?: string } = {
+      linkMode: 'swiftpm',
+      wasmOptApplied: false,
+    }
   ): SwiftWasmBuildResult => {
-    const { commandStr, resourceFiles } = prepared;
+    const { resourceFiles } = prepared;
+    const commandStr = metaInfo.commandStr ?? prepared.getSwiftPmInvocation().commandStr;
     const { stdout, stderr } = proc;
     if (proc.exitCode !== 0) {
       fs.rmSync(cachedWasmPath, { force: true });
@@ -3576,18 +3845,12 @@ function planSwiftWasmBuild(
       });
     }
 
-    const releaseDir = path.join(cacheDir, '.build/release');
-    const wasmFileName = fs.existsSync(releaseDir)
-      ? fs
-          .readdirSync(releaseDir)
-          .find((f) => f === `${TARGET_NAME}.wasm` || (f.endsWith('.wasm') && !f.startsWith('._')))
-      : undefined;
-
-    if (!wasmFileName) {
+    const builtWasmPath = locateBuiltWasm();
+    if (!builtWasmPath) {
       fs.rmSync(cachedWasmPath, { force: true });
       fs.rmSync(cacheMetaPath, { force: true });
       throw new SwiftWasmBuildError({
-        message: `SwiftWasm build succeeded but no .wasm output was found in ${releaseDir}`,
+        message: `SwiftWasm build succeeded but no .wasm output was found in ${path.join(cacheDir, '.build/release')}`,
         exitCode: 1,
         stdout,
         stderr,
@@ -3598,7 +3861,6 @@ function planSwiftWasmBuild(
       });
     }
 
-    const builtWasmPath = path.join(releaseDir, wasmFileName);
     if (!hasValidWasmMagic(builtWasmPath)) {
       fs.rmSync(cachedWasmPath, { force: true });
       fs.rmSync(cacheMetaPath, { force: true });
@@ -3617,11 +3879,11 @@ function planSwiftWasmBuild(
     // Atomically commit compiled .wasm into BOTH shared content-hashed cache and per-project cache
     const uniqueSuffix = `${process.pid}.${Date.now()}`;
     const tmpShared = `${sharedCachePath}.tmp.${uniqueSuffix}`;
-    fs.copyFileSync(builtWasmPath, tmpShared);
+    copyFileFastSync(builtWasmPath, tmpShared);
     fs.renameSync(tmpShared, sharedCachePath);
 
     const tmpWasm = `${cachedWasmPath}.tmp.${uniqueSuffix}`;
-    fs.copyFileSync(sharedCachePath, tmpWasm);
+    copyFileFastSync(sharedCachePath, tmpWasm);
     fs.renameSync(tmpWasm, cachedWasmPath);
 
     const wasmBytesSize = fs.statSync(sharedCachePath).size;
@@ -3665,6 +3927,10 @@ function planSwiftWasmBuild(
       rootViewName: scan.rootViewName,
       pipeline,
       ...(sdkPrebuiltCacheDir ? { sdkPrebuiltCacheDir } : {}),
+      ...(prepared.sdkLinkManifestPath ? { sdkLinkManifestPath: prepared.sdkLinkManifestPath } : {}),
+      ...(linkedSdkProducts ? { linkedSdkProducts } : {}),
+      linkMode: metaInfo.linkMode,
+      wasmOptApplied: metaInfo.wasmOptApplied,
       scan,
       resourceFiles,
       discoveredSdkTargets: discoveredTargetNames,
@@ -3687,8 +3953,11 @@ function planSwiftWasmBuild(
 
   return {
     workspaceRoot,
+    cacheDir,
     pipeline,
+    wasmOptMode,
     sdkPrebuiltOptions,
+    sdkInfo,
     lockPath: path.join(sharedCacheDir, '.build.lock'),
     lockOptions: {
       timeoutMs: options.lockTimeoutMs,
@@ -3702,14 +3971,17 @@ function planSwiftWasmBuild(
         ? buildHitResult(sharedCachePath)
         : null,
     prepare,
+    locateBuiltWasm,
     complete,
   };
 }
 
 interface PreparedSwiftWasmCompile {
-  args: string[];
-  commandStr: string;
+  getSwiftPmInvocation: () => { args: string[]; commandStr: string };
   resourceFiles: Record<string, string>;
+  directLinkInput?: DirectLinkBuildInput;
+  sdkLinkManifestPath?: string;
+  sdkScratchPath?: string;
 }
 
 interface SwiftWasmCompileOutput {
@@ -3720,8 +3992,11 @@ interface SwiftWasmCompileOutput {
 
 interface SwiftWasmBuildPlan {
   workspaceRoot: string;
+  cacheDir: string;
   pipeline: SwiftPipeline;
+  wasmOptMode: WasmOptMode;
   sdkPrebuiltOptions: BuildOpenPeachSdkOptions | null;
+  sdkInfo: ReturnType<typeof computeOpenPeachSdkHash> | null;
   lockPath: string;
   lockOptions: BuildLockOptions;
   /** Lock-free shared / per-project cache fast paths. */
@@ -3730,8 +4005,14 @@ interface SwiftWasmBuildPlan {
   lockedHit: () => SwiftWasmBuildResult | null;
   /** Writes the ephemeral SwiftPM package and returns the compiler invocation. */
   prepare: (sdkPrebuilt?: OpenPeachSdkPrebuiltResult) => PreparedSwiftWasmCompile;
+  /** Returns path to the newly built `.wasm` in `<cacheDir>/.build/release`. */
+  locateBuiltWasm: () => string | null;
   /** Validates compiler output and commits the `.wasm` into the caches. */
-  complete: (prepared: PreparedSwiftWasmCompile, proc: SwiftWasmCompileOutput) => SwiftWasmBuildResult;
+  complete: (
+    prepared: PreparedSwiftWasmCompile,
+    proc: SwiftWasmCompileOutput,
+    metaInfo?: { linkMode: 'direct-manifest' | 'swiftpm'; wasmOptApplied: boolean; commandStr?: string }
+  ) => SwiftWasmBuildResult;
 }
 
 /**
@@ -3748,7 +4029,7 @@ export function buildSwiftWasmProject(
 
   // Ensure prebuilt OpenPeachSDK cache before acquiring the app build lock (separate lock file)
   const sdkPrebuilt = plan.sdkPrebuiltOptions
-    ? buildOpenPeachSdkPrebuilt(plan.sdkPrebuiltOptions)
+    ? buildOpenPeachSdkPrebuiltWithInfo(plan.sdkPrebuiltOptions, plan.sdkInfo ?? undefined)
     : undefined;
 
   // Cache miss: acquire cross-process build lock so parallel builds never contend
@@ -3760,17 +4041,70 @@ export function buildSwiftWasmProject(
       const prepared = plan.prepare(sdkPrebuilt);
       // The heartbeat timer cannot fire while spawnSync blocks; refresh around the compile.
       lock.refresh();
-      const proc = Bun.spawnSync(prepared.args, {
+
+      if (prepared.directLinkInput) {
+        const directOut = compileAndLinkDirectSync(prepared.directLinkInput, plan.workspaceRoot);
+        lock.refresh();
+        if (directOut.exitCode === 0) {
+          const shouldOpt =
+            plan.wasmOptMode === 'oz' ||
+            (plan.wasmOptMode === 'auto' && !directOut.wasWarmIncremental);
+          let wasmOptApplied = false;
+          if (shouldOpt) {
+            const optRes = runWasmOptSync(
+              prepared.directLinkInput.outputWasmPath,
+              prepared.directLinkInput.outputWasmPath,
+              plan.workspaceRoot
+            );
+            wasmOptApplied = optRes.applied;
+            lock.refresh();
+          }
+          return plan.complete(
+            prepared,
+            { exitCode: 0, stdout: directOut.stdout, stderr: directOut.stderr },
+            { linkMode: 'direct-manifest', wasmOptApplied, commandStr: directOut.commandStr }
+          );
+        }
+        // Surface Swift compiler syntax/type errors immediately; only fall back to SwiftPM on unexpected linker failures.
+        if (!directOut.linkerFailed) {
+          return plan.complete(
+            prepared,
+            { exitCode: directOut.exitCode, stdout: directOut.stdout, stderr: directOut.stderr },
+            { linkMode: 'direct-manifest', wasmOptApplied: false, commandStr: directOut.commandStr }
+          );
+        }
+        if (prepared.sdkScratchPath) {
+          seedAppScratchFromPrebuiltSdk(plan.cacheDir, prepared.sdkScratchPath);
+        }
+      }
+
+      const swiftPmInvocation = prepared.getSwiftPmInvocation();
+      const proc = Bun.spawnSync(swiftPmInvocation.args, {
         cwd: plan.workspaceRoot,
         stdout: 'pipe',
         stderr: 'pipe',
       });
       lock.refresh();
-      return plan.complete(prepared, {
-        exitCode: proc.exitCode,
-        stdout: new TextDecoder().decode(proc.stdout),
-        stderr: new TextDecoder().decode(proc.stderr),
-      });
+
+      let wasmOptApplied = false;
+      if (proc.exitCode === 0 && plan.pipeline === 'framework' && plan.wasmOptMode !== 'off') {
+        const builtWasm = plan.locateBuiltWasm();
+        if (builtWasm) {
+          const optRes = runWasmOptSync(builtWasm, builtWasm, plan.workspaceRoot);
+          wasmOptApplied = optRes.applied;
+          lock.refresh();
+        }
+      }
+
+      return plan.complete(
+        prepared,
+        {
+          exitCode: proc.exitCode,
+          stdout: new TextDecoder().decode(proc.stdout),
+          stderr: new TextDecoder().decode(proc.stderr),
+        },
+        { linkMode: 'swiftpm', wasmOptApplied }
+      );
     },
     plan.lockOptions
   );
@@ -3789,7 +4123,7 @@ export async function buildSwiftWasmProjectAsync(
   if (hit) return hit;
 
   const sdkPrebuilt = plan.sdkPrebuiltOptions
-    ? await buildOpenPeachSdkPrebuiltAsync(plan.sdkPrebuiltOptions)
+    ? await buildOpenPeachSdkPrebuiltAsyncWithInfo(plan.sdkPrebuiltOptions, plan.sdkInfo ?? undefined)
     : undefined;
 
   return withBuildLockAsync(
@@ -3798,7 +4132,45 @@ export async function buildSwiftWasmProjectAsync(
       const lockedHit = plan.lockedHit();
       if (lockedHit) return lockedHit;
       const prepared = plan.prepare(sdkPrebuilt);
-      const proc = Bun.spawn(prepared.args, {
+
+      if (prepared.directLinkInput) {
+        const directOut = await compileAndLinkDirectAsync(
+          prepared.directLinkInput,
+          plan.workspaceRoot
+        );
+        if (directOut.exitCode === 0) {
+          const shouldOpt =
+            plan.wasmOptMode === 'oz' ||
+            (plan.wasmOptMode === 'auto' && !directOut.wasWarmIncremental);
+          let wasmOptApplied = false;
+          if (shouldOpt) {
+            const optRes = await runWasmOptAsync(
+              prepared.directLinkInput.outputWasmPath,
+              prepared.directLinkInput.outputWasmPath,
+              plan.workspaceRoot
+            );
+            wasmOptApplied = optRes.applied;
+          }
+          return plan.complete(
+            prepared,
+            { exitCode: 0, stdout: directOut.stdout, stderr: directOut.stderr },
+            { linkMode: 'direct-manifest', wasmOptApplied, commandStr: directOut.commandStr }
+          );
+        }
+        if (!directOut.linkerFailed) {
+          return plan.complete(
+            prepared,
+            { exitCode: directOut.exitCode, stdout: directOut.stdout, stderr: directOut.stderr },
+            { linkMode: 'direct-manifest', wasmOptApplied: false, commandStr: directOut.commandStr }
+          );
+        }
+        if (prepared.sdkScratchPath) {
+          seedAppScratchFromPrebuiltSdk(plan.cacheDir, prepared.sdkScratchPath);
+        }
+      }
+
+      const swiftPmInvocation = prepared.getSwiftPmInvocation();
+      const proc = Bun.spawn(swiftPmInvocation.args, {
         cwd: plan.workspaceRoot,
         stdout: 'pipe',
         stderr: 'pipe',
@@ -3808,7 +4180,21 @@ export async function buildSwiftWasmProjectAsync(
         new Response(proc.stderr).text(),
         proc.exited,
       ]);
-      return plan.complete(prepared, { exitCode, stdout, stderr });
+
+      let wasmOptApplied = false;
+      if (exitCode === 0 && plan.pipeline === 'framework' && plan.wasmOptMode !== 'off') {
+        const builtWasm = plan.locateBuiltWasm();
+        if (builtWasm) {
+          const optRes = await runWasmOptAsync(builtWasm, builtWasm, plan.workspaceRoot);
+          wasmOptApplied = optRes.applied;
+        }
+      }
+
+      return plan.complete(
+        prepared,
+        { exitCode, stdout, stderr },
+        { linkMode: 'swiftpm', wasmOptApplied }
+      );
     },
     plan.lockOptions
   );
