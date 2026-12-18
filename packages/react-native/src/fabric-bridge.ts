@@ -253,6 +253,8 @@ export interface FabricBridge {
   dispatchEvent: (eventTarget: unknown, type: string, payload?: unknown) => boolean;
   toSceneInput: (options?: SceneInputOptions) => SceneNodeInput | null;
   getLastCommitBytes: () => Uint8Array | null;
+  getLayerIdForTag: (reactTag: number) => number | undefined;
+  commitAnimationOps: (ops: CommitOp[]) => Uint8Array;
   getStats: () => FabricBridgeStats;
   reset: () => void;
 }
@@ -992,6 +994,17 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     },
     getLastCommitBytes() {
       return lastCommitBytes;
+    },
+    getLayerIdForTag(reactTag) {
+      return tagToLayerId.get(reactTag);
+    },
+    commitAnimationOps(ops) {
+      sequence += 1;
+      const bytes = encodeCommit({ sequence, ops });
+      lastCommitBytes = bytes;
+      applier.applyBytes(bytes);
+      commitCount += 1;
+      return bytes;
     },
     getStats() {
       const mountedViewTypes: Record<string, number> = {};

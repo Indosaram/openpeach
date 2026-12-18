@@ -201,6 +201,7 @@ open class UIApplication: UIResponder {
         if OpenPeachRunLoop.main.hasPendingBlocks
             || OpenPeachRunLoop.main.nextTimerFireTime != nil
             || CATransaction.hasPendingCommit
+            || CADisplayLink._hasActiveLinks
         {
             bits |= UInt32(OP_TICK_NEEDS_FRAME)
         }

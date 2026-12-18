@@ -68,12 +68,14 @@ public protocol CALayerDelegate: AnyObject {
     func display(_ layer: CALayer)
     func draw(_ layer: CALayer, in ctx: CGContext)
     func layoutSublayers(of layer: CALayer)
+    func action(for layer: CALayer, forKey event: String) -> (any CAAction)?
 }
 
 public extension CALayerDelegate {
     func display(_ layer: CALayer) {}
     func draw(_ layer: CALayer, in ctx: CGContext) {}
     func layoutSublayers(of layer: CALayer) {}
+    func action(for layer: CALayer, forKey event: String) -> (any CAAction)? { nil }
 }
 
 // MARK: - CALayer
@@ -83,6 +85,10 @@ open class CALayer {
     public let openPeachLayerKind: UInt32
     let openPeachGeneration: UInt64
 
+    private let isPresentationLayer: Bool
+    private weak var _modelLayer: CALayer?
+    private var suppressImplicitActionsUntilFlush: Bool = false
+
     private var dirtyFieldMask: UInt32 = 0
     private var dirtyFieldOrder: [UInt16] = []
     var contentDirty: Bool = false
@@ -91,33 +97,73 @@ open class CALayer {
     private var isDestroyed: Bool = false
 
     private var animationsByKey: [String: CAAnimation] = [:]
+    private var activeAnimationsByKey: [String: OPActiveAnimationRecord] = [:]
     private var animationKeyOrder: [String] = []
     private var anonymousAnimationCounter: UInt32 = 0
+
+    /// Per-layer action dictionary checked by `action(forKey:)` before `defaultAction(forKey:)`.
+    public var actions: [String: any CAAction]?
 
     // MARK: Geometry
 
     public var bounds: CGRect = .zero {
-        didSet { markFieldDirty(UInt16(OP_FIELD_BOUNDS)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_BOUNDS))
+            if oldValue != bounds {
+                triggerImplicitActionIfNeeded(key: "bounds", fieldId: UInt16(OP_FIELD_BOUNDS), oldValue: oldValue, newValue: bounds)
+            }
+        }
     }
 
     public var position: CGPoint = .zero {
-        didSet { markFieldDirty(UInt16(OP_FIELD_POSITION)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_POSITION))
+            if oldValue != position {
+                triggerImplicitActionIfNeeded(key: "position", fieldId: UInt16(OP_FIELD_POSITION), oldValue: oldValue, newValue: position)
+            }
+        }
     }
 
     public var anchorPoint: CGPoint = CGPoint(x: 0.5, y: 0.5) {
-        didSet { markFieldDirty(UInt16(OP_FIELD_ANCHOR_POINT)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_ANCHOR_POINT))
+            if oldValue != anchorPoint {
+                triggerImplicitActionIfNeeded(key: "anchorPoint", fieldId: UInt16(OP_FIELD_ANCHOR_POINT), oldValue: oldValue, newValue: anchorPoint)
+            }
+        }
     }
 
     public var zPosition: CGFloat = 0 {
-        didSet { markFieldDirty(UInt16(OP_FIELD_Z_POSITION)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_Z_POSITION))
+            if oldValue != zPosition {
+                triggerImplicitActionIfNeeded(key: "zPosition", fieldId: UInt16(OP_FIELD_Z_POSITION), oldValue: oldValue, newValue: zPosition)
+            }
+        }
     }
 
     public var transform: CATransform3D = .identity {
-        didSet { markFieldDirty(UInt16(OP_FIELD_TRANSFORM)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_TRANSFORM))
+            if oldValue != transform {
+                triggerImplicitActionIfNeeded(key: "transform", fieldId: UInt16(OP_FIELD_TRANSFORM), oldValue: oldValue, newValue: transform)
+            }
+        }
     }
 
     public var sublayerTransform: CATransform3D = .identity {
-        didSet { markFieldDirty(UInt16(OP_FIELD_SUBLAYER_TRANSFORM)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_SUBLAYER_TRANSFORM))
+            if oldValue != sublayerTransform {
+                triggerImplicitActionIfNeeded(key: "sublayerTransform", fieldId: UInt16(OP_FIELD_SUBLAYER_TRANSFORM), oldValue: oldValue, newValue: sublayerTransform)
+            }
+        }
     }
 
     /// Derived from `bounds`, `position`, `anchorPoint`, and `transform`.
@@ -169,83 +215,188 @@ open class CALayer {
     // MARK: Appearance
 
     public var opacity: Float = 1 {
-        didSet { markFieldDirty(UInt16(OP_FIELD_OPACITY)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_OPACITY))
+            if oldValue != opacity {
+                triggerImplicitActionIfNeeded(key: "opacity", fieldId: UInt16(OP_FIELD_OPACITY), oldValue: Double(oldValue), newValue: Double(opacity))
+            }
+        }
     }
 
     public var isHidden: Bool = false {
-        didSet { markFieldDirty(UInt16(OP_FIELD_HIDDEN)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_HIDDEN))
+        }
     }
 
     public var backgroundColor: CGColor? = nil {
-        didSet { markFieldDirty(UInt16(OP_FIELD_BACKGROUND_COLOR)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_BACKGROUND_COLOR))
+            if oldValue != backgroundColor {
+                triggerImplicitActionIfNeeded(
+                    key: "backgroundColor",
+                    fieldId: UInt16(OP_FIELD_BACKGROUND_COLOR),
+                    oldValue: oldValue ?? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0),
+                    newValue: backgroundColor ?? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0)
+                )
+            }
+        }
     }
 
     public var cornerRadius: CGFloat = 0 {
-        didSet { markFieldDirty(UInt16(OP_FIELD_CORNER_RADIUS)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_CORNER_RADIUS))
+            if oldValue != cornerRadius {
+                triggerImplicitActionIfNeeded(key: "cornerRadius", fieldId: UInt16(OP_FIELD_CORNER_RADIUS), oldValue: Double(oldValue), newValue: Double(cornerRadius))
+            }
+        }
     }
 
     public var cornerCurve: CALayerCornerCurve = .circular {
-        didSet { markFieldDirty(UInt16(OP_FIELD_CORNER_CURVE)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_CORNER_CURVE))
+        }
     }
 
     public var maskedCorners: CACornerMask = .allCorners {
-        didSet { markFieldDirty(UInt16(OP_FIELD_MASKED_CORNERS)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_MASKED_CORNERS))
+        }
     }
 
     public var borderWidth: CGFloat = 0 {
-        didSet { markFieldDirty(UInt16(OP_FIELD_BORDER_WIDTH)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_BORDER_WIDTH))
+            if oldValue != borderWidth {
+                triggerImplicitActionIfNeeded(key: "borderWidth", fieldId: UInt16(OP_FIELD_BORDER_WIDTH), oldValue: Double(oldValue), newValue: Double(borderWidth))
+            }
+        }
     }
 
     public var borderColor: CGColor? = nil {
-        didSet { markFieldDirty(UInt16(OP_FIELD_BORDER_COLOR)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_BORDER_COLOR))
+            if oldValue != borderColor {
+                triggerImplicitActionIfNeeded(
+                    key: "borderColor",
+                    fieldId: UInt16(OP_FIELD_BORDER_COLOR),
+                    oldValue: oldValue ?? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0),
+                    newValue: borderColor ?? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0)
+                )
+            }
+        }
     }
 
     public var masksToBounds: Bool = false {
-        didSet { markFieldDirty(UInt16(OP_FIELD_MASKS_TO_BOUNDS)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_MASKS_TO_BOUNDS))
+        }
     }
 
     // MARK: Shadow
 
     public var shadowColor: CGColor? = .black {
-        didSet { markFieldDirty(UInt16(OP_FIELD_SHADOW_COLOR)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_SHADOW_COLOR))
+            if oldValue != shadowColor {
+                triggerImplicitActionIfNeeded(
+                    key: "shadowColor",
+                    fieldId: UInt16(OP_FIELD_SHADOW_COLOR),
+                    oldValue: oldValue ?? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0),
+                    newValue: shadowColor ?? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0)
+                )
+            }
+        }
     }
 
     public var shadowOpacity: Float = 0 {
-        didSet { markFieldDirty(UInt16(OP_FIELD_SHADOW_OPACITY)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_SHADOW_OPACITY))
+            if oldValue != shadowOpacity {
+                triggerImplicitActionIfNeeded(key: "shadowOpacity", fieldId: UInt16(OP_FIELD_SHADOW_OPACITY), oldValue: Double(oldValue), newValue: Double(shadowOpacity))
+            }
+        }
     }
 
     public var shadowRadius: CGFloat = 3 {
-        didSet { markFieldDirty(UInt16(OP_FIELD_SHADOW_RADIUS)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_SHADOW_RADIUS))
+            if oldValue != shadowRadius {
+                triggerImplicitActionIfNeeded(key: "shadowRadius", fieldId: UInt16(OP_FIELD_SHADOW_RADIUS), oldValue: Double(oldValue), newValue: Double(shadowRadius))
+            }
+        }
     }
 
     public var shadowOffset: CGSize = CGSize(width: 0, height: -3) {
-        didSet { markFieldDirty(UInt16(OP_FIELD_SHADOW_OFFSET)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_SHADOW_OFFSET))
+            if oldValue != shadowOffset {
+                triggerImplicitActionIfNeeded(key: "shadowOffset", fieldId: UInt16(OP_FIELD_SHADOW_OFFSET), oldValue: oldValue, newValue: shadowOffset)
+            }
+        }
     }
 
     public var shadowPath: CGPath? = nil {
-        didSet { markFieldDirty(UInt16(OP_FIELD_SHADOW_PATH)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_SHADOW_PATH))
+        }
     }
 
     // MARK: Mask & Contents
 
     public var mask: CALayer? = nil {
-        didSet { markFieldDirty(UInt16(OP_FIELD_MASK_LAYER)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_MASK_LAYER))
+        }
     }
 
     public var contentsRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1) {
-        didSet { markFieldDirty(UInt16(OP_FIELD_CONTENTS_RECT)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_CONTENTS_RECT))
+            if oldValue != contentsRect {
+                triggerImplicitActionIfNeeded(key: "contentsRect", fieldId: UInt16(OP_FIELD_CONTENTS_RECT), oldValue: oldValue, newValue: contentsRect)
+            }
+        }
     }
 
     public var contentsGravity: CALayerContentsGravity = .resize {
-        didSet { markFieldDirty(UInt16(OP_FIELD_CONTENTS_GRAVITY)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_CONTENTS_GRAVITY))
+        }
     }
 
     public var contentsScale: CGFloat = 1 {
-        didSet { markFieldDirty(UInt16(OP_FIELD_CONTENTS_SCALE)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_CONTENTS_SCALE))
+            if oldValue != contentsScale {
+                triggerImplicitActionIfNeeded(key: "contentsScale", fieldId: UInt16(OP_FIELD_CONTENTS_SCALE), oldValue: Double(oldValue), newValue: Double(contentsScale))
+            }
+        }
     }
 
     public var isDoubleSided: Bool = true {
-        didSet { markFieldDirty(UInt16(OP_FIELD_IS_DOUBLE_SIDED)) }
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_IS_DOUBLE_SIDED))
+        }
     }
 
     public var name: String?
@@ -294,19 +445,70 @@ open class CALayer {
 
     // MARK: Initialization & Destruction
 
+    private nonisolated(unsafe) static var _pendingPresentationModel: CALayer?
+
     public convenience init() {
         self.init(openPeachKind: UInt32(OP_KIND_LAYER))
     }
 
     public init(openPeachKind kind: UInt32) {
+        if let model = CALayer._pendingPresentationModel {
+            CALayer._pendingPresentationModel = nil
+            self.openPeachLayerId = model.openPeachLayerId
+            self.openPeachLayerKind = model.openPeachLayerKind
+            self.openPeachGeneration = model.openPeachGeneration
+            self.isPresentationLayer = true
+            self._modelLayer = model
+            self.suppressImplicitActionsUntilFlush = true
+            self.bounds = model.bounds
+            self.position = model.position
+            self.anchorPoint = model.anchorPoint
+            self.zPosition = model.zPosition
+            self.transform = model.transform
+            self.sublayerTransform = model.sublayerTransform
+            self.opacity = model.opacity
+            self.isHidden = model.isHidden
+            self.backgroundColor = model.backgroundColor
+            self.cornerRadius = model.cornerRadius
+            self.cornerCurve = model.cornerCurve
+            self.maskedCorners = model.maskedCorners
+            self.borderWidth = model.borderWidth
+            self.borderColor = model.borderColor
+            self.masksToBounds = model.masksToBounds
+            self.shadowColor = model.shadowColor
+            self.shadowOpacity = model.shadowOpacity
+            self.shadowRadius = model.shadowRadius
+            self.shadowOffset = model.shadowOffset
+            self.shadowPath = model.shadowPath
+            self.mask = model.mask
+            self.contentsRect = model.contentsRect
+            self.contentsGravity = model.contentsGravity
+            self.contentsScale = model.contentsScale
+            self.isDoubleSided = model.isDoubleSided
+            self.name = model.name
+            self.delegate = model.delegate
+            return
+        }
         let registration = OPTransactionCoordinator.shared.registerNewLayer(kind: kind)
         self.openPeachLayerId = registration.id
         self.openPeachLayerKind = kind
         self.openPeachGeneration = registration.generation
+        self.isPresentationLayer = false
+        self._modelLayer = nil
+        if registration.inActiveTransaction {
+            self.suppressImplicitActionsUntilFlush = true
+            OPTransactionCoordinator.shared.registerInitialTransactionLayer(self)
+        }
+    }
+
+    /// Creates a non-committing presentation snapshot copy of `model`.
+    private convenience init(openPeachPresentationOf model: CALayer) {
+        CALayer._pendingPresentationModel = model
+        self.init(openPeachKind: model.openPeachLayerKind)
     }
 
     deinit {
-        if !isDestroyed {
+        if !isDestroyed && !isPresentationLayer {
             OPTransactionCoordinator.shared.recordDestroy(
                 layerId: openPeachLayerId,
                 generation: openPeachGeneration
@@ -314,9 +516,13 @@ open class CALayer {
         }
     }
 
+    func markInitialTransactionFlushed() {
+        suppressImplicitActionsUntilFlush = false
+    }
+
     /// Explicitly marks this layer destroyed in the next commit (useful when deterministic destroy timing is needed).
     public func openPeachDestroy() {
-        guard !isDestroyed else { return }
+        guard !isDestroyed && !isPresentationLayer else { return }
         isDestroyed = true
         if superlayer != nil {
             removeFromSuperlayer()
@@ -479,9 +685,77 @@ open class CALayer {
         delegate?.draw(self, in: ctx)
     }
 
+    // MARK: Implicit Actions
+
+    private static let animatableActionKeys: Set<String> = [
+        "bounds", "position", "anchorPoint", "zPosition",
+        "transform", "sublayerTransform",
+        "opacity", "backgroundColor", "cornerRadius",
+        "borderWidth", "borderColor",
+        "shadowColor", "shadowOpacity", "shadowRadius", "shadowOffset",
+        "contentsRect", "contentsScale",
+    ]
+
+    /// Returns the default implicit animation action for `event`, or `nil` if `event` is not animatable.
+    open class func defaultAction(forKey event: String) -> (any CAAction)? {
+        guard animatableActionKeys.contains(event) else { return nil }
+        let anim = CABasicAnimation(keyPath: event)
+        anim.duration = CATransaction.animationDuration()
+        anim.timingFunction = CATransaction.animationTimingFunction()
+        return anim
+    }
+
+    /// Returns the action object assigned to `event`, respecting `CATransaction.disableActions()`,
+    /// layer delegate, `actions` dictionary, and `defaultAction(forKey:)`.
+    open func action(forKey event: String) -> (any CAAction)? {
+        if CATransaction.disableActions() { return nil }
+        if openPeachLayerKind == UInt32(OP_KIND_ROOT) { return nil }
+        if suppressImplicitActionsUntilFlush { return nil }
+
+        if let delegateAction = delegate?.action(for: self, forKey: event) {
+            if delegateAction is NSNull { return nil }
+            return delegateAction
+        }
+
+        if let customAction = actions?[event] {
+            if customAction is NSNull { return nil }
+            return customAction
+        }
+
+        return type(of: self).defaultAction(forKey: event)
+    }
+
+    private func triggerImplicitActionIfNeeded(key: String, fieldId: UInt16, oldValue: Any, newValue: Any) {
+        guard !isPresentationLayer,
+              !suppressImplicitActionsUntilFlush,
+              OPTransactionCoordinator.shared.hasActiveTransaction,
+              !CATransaction.disableActions()
+        else {
+            return
+        }
+        guard let action = self.action(forKey: key), !(action is NSNull) else { return }
+
+        if let basic = action as? CABasicAnimation {
+            if basic.fromValue == nil {
+                basic.fromValue = currentPresentationValue(forField: fieldId, fallbackModelValue: oldValue)
+            }
+            if basic.toValue == nil {
+                basic.toValue = newValue
+            }
+            if basic.duration == 0 {
+                basic.duration = CATransaction.animationDuration()
+            }
+            if basic.timingFunction == nil {
+                basic.timingFunction = CATransaction.animationTimingFunction()
+            }
+        }
+        action.run(forKey: key, object: self, arguments: nil)
+    }
+
     // MARK: Animations
 
     public func add(_ anim: CAAnimation, forKey key: String?) {
+        guard !isPresentationLayer else { return }
         let resolvedKey: String
         if let key, !key.isEmpty {
             resolvedKey = key
@@ -496,17 +770,39 @@ open class CALayer {
             animationKeyOrder.append(resolvedKey)
         }
         animationsByKey[resolvedKey] = copied
-        OPTransactionCoordinator.shared.recordAddAnimation(layerId: openPeachLayerId, key: resolvedKey, animation: copied)
+        let now = CACurrentMediaTime()
+        activeAnimationsByKey[resolvedKey] = OPActiveAnimationRecord(
+            key: resolvedKey,
+            animation: copied,
+            resolvedBeginTime: copied.beginTime == 0 ? now : copied.beginTime,
+            defaultDuration: CATransaction.animationDuration(),
+            defaultTimingFunction: CATransaction.animationTimingFunction(),
+            isCommitted: false
+        )
+        OPTransactionCoordinator.shared.recordAddAnimation(layer: self, key: resolvedKey, animation: copied)
+    }
+
+    func markAnimationCommitted(key: String, commitTime: CFTimeInterval) {
+        guard var record = activeAnimationsByKey[key] else { return }
+        record.isCommitted = true
+        if record.animation.beginTime == 0 {
+            record.resolvedBeginTime = commitTime
+        }
+        activeAnimationsByKey[key] = record
     }
 
     public func removeAnimation(forKey key: String) {
+        guard !isPresentationLayer else { return }
         animationsByKey.removeValue(forKey: key)
+        activeAnimationsByKey.removeValue(forKey: key)
         animationKeyOrder.removeAll { $0 == key }
         OPTransactionCoordinator.shared.recordRemoveAnimation(layerId: openPeachLayerId, key: key)
     }
 
     public func removeAllAnimations() {
+        guard !isPresentationLayer else { return }
         animationsByKey.removeAll()
+        activeAnimationsByKey.removeAll()
         animationKeyOrder.removeAll()
         OPTransactionCoordinator.shared.recordRemoveAnimation(layerId: openPeachLayerId, key: "")
     }
@@ -520,16 +816,270 @@ open class CALayer {
     }
 
     public func model() -> CALayer {
-        self
+        _modelLayer ?? self
     }
 
+    /// Returns a presentation copy of this layer reflecting live compositor values (`op_presentation_value`)
+    /// and/or active `CAAnimation` interpolation sampled at `CACurrentMediaTime()`.
     public func presentation() -> CALayer? {
-        self
+        if isPresentationLayer {
+            return self
+        }
+        let copy = CALayer(openPeachPresentationOf: self)
+        let now = CACurrentMediaTime()
+
+        // Fields with uncommitted local animations must use local evaluation so retargeting before
+        // `CATransaction.commit()` immediately reflects the new animation without stale host values.
+        var uncommittedFields: Set<UInt16> = []
+        for key in animationKeyOrder {
+            guard let record = activeAnimationsByKey[key], !record.isCommitted,
+                  let prop = record.animation as? CAPropertyAnimation,
+                  let kp = prop.keyPath,
+                  let target = OPAnimationEncoder.resolve(keyPath: kp)
+            else {
+                continue
+            }
+            uncommittedFields.insert(target.field)
+        }
+
+        // 1. Query host compositor `op_presentation_value` for animatable fields when available.
+        var hostResolvedFields: Set<UInt16> = []
+        let presentationFields: [(UInt16, Int32)] = [
+            (UInt16(OP_FIELD_BOUNDS), OP_VT_RECT),
+            (UInt16(OP_FIELD_POSITION), OP_VT_VEC2),
+            (UInt16(OP_FIELD_ANCHOR_POINT), OP_VT_VEC2),
+            (UInt16(OP_FIELD_Z_POSITION), OP_VT_F64),
+            (UInt16(OP_FIELD_TRANSFORM), OP_VT_TRANSFORM3D),
+            (UInt16(OP_FIELD_SUBLAYER_TRANSFORM), OP_VT_TRANSFORM3D),
+            (UInt16(OP_FIELD_OPACITY), OP_VT_F64),
+            (UInt16(OP_FIELD_HIDDEN), OP_VT_U32),
+            (UInt16(OP_FIELD_BACKGROUND_COLOR), OP_VT_COLOR),
+            (UInt16(OP_FIELD_CORNER_RADIUS), OP_VT_F64),
+            (UInt16(OP_FIELD_BORDER_WIDTH), OP_VT_F64),
+            (UInt16(OP_FIELD_BORDER_COLOR), OP_VT_COLOR),
+            (UInt16(OP_FIELD_SHADOW_COLOR), OP_VT_COLOR),
+            (UInt16(OP_FIELD_SHADOW_OPACITY), OP_VT_F64),
+            (UInt16(OP_FIELD_SHADOW_RADIUS), OP_VT_F64),
+            (UInt16(OP_FIELD_SHADOW_OFFSET), OP_VT_VEC2),
+            (UInt16(OP_FIELD_CONTENTS_RECT), OP_VT_RECT),
+            (UInt16(OP_FIELD_CONTENTS_SCALE), OP_VT_F64),
+        ]
+
+        for (fieldId, valueType) in presentationFields where !uncommittedFields.contains(fieldId) {
+            if let hostVec = OPAnimationEvaluator.readHostPresentation(
+                layerId: openPeachLayerId,
+                fieldId: fieldId,
+                valueType: valueType
+            ) {
+                copy.applyFieldVector(hostVec, forField: fieldId)
+                hostResolvedFields.insert(fieldId)
+            }
+        }
+
+        // 2. Evaluate active local animations in attachment order for any field not resolved by host.
+        for key in animationKeyOrder {
+            guard let record = activeAnimationsByKey[key],
+                  let prop = record.animation as? CAPropertyAnimation,
+                  let kp = prop.keyPath,
+                  let target = OPAnimationEncoder.resolve(keyPath: kp)
+            else {
+                continue
+            }
+            if record.isCommitted && hostResolvedFields.contains(target.field) {
+                continue
+            }
+            guard let modelVec = self.fieldVector(forField: target.field),
+                  let currentVec = copy.fieldVector(forField: target.field)
+            else {
+                continue
+            }
+            if let evaluated = OPAnimationEvaluator.apply(
+                record: record,
+                at: now,
+                modelVector: modelVec,
+                currentVector: currentVec
+            ) {
+                copy.applyFieldVector(evaluated, forField: target.field)
+            }
+        }
+
+        return copy
+    }
+
+    /// Samples the current presentation value for `fieldId` using `fallbackModelValue` as the pre-mutation
+    /// model value (used by implicit animations to guarantee zero-jump mid-flight retargeting).
+    private func currentPresentationValue(forField fieldId: UInt16, fallbackModelValue: Any) -> Any {
+        let now = CACurrentMediaTime()
+        guard let fallbackVec = Self.vector(fromSwiftValue: fallbackModelValue, forField: fieldId) else {
+            return fallbackModelValue
+        }
+
+        var hasUncommitted = false
+        for key in animationKeyOrder {
+            if let record = activeAnimationsByKey[key], !record.isCommitted,
+               let prop = record.animation as? CAPropertyAnimation,
+               let kp = prop.keyPath,
+               let target = OPAnimationEncoder.resolve(keyPath: kp),
+               target.field == fieldId
+            {
+                hasUncommitted = true
+                break
+            }
+        }
+
+        if !hasUncommitted, let valueType = Self.valueType(forField: fieldId),
+           let hostVec = OPAnimationEvaluator.readHostPresentation(layerId: openPeachLayerId, fieldId: fieldId, valueType: valueType),
+           let swiftVal = Self.swiftValue(fromVector: hostVec, forField: fieldId)
+        {
+            return swiftVal
+        }
+
+        var currentVec = fallbackVec
+        var appliedAny = false
+        for key in animationKeyOrder {
+            guard let record = activeAnimationsByKey[key],
+                  let prop = record.animation as? CAPropertyAnimation,
+                  let kp = prop.keyPath,
+                  let target = OPAnimationEncoder.resolve(keyPath: kp),
+                  target.field == fieldId
+            else {
+                continue
+            }
+            if let evaluated = OPAnimationEvaluator.apply(
+                record: record,
+                at: now,
+                modelVector: fallbackVec,
+                currentVector: currentVec
+            ) {
+                currentVec = evaluated
+                appliedAny = true
+            }
+        }
+
+        if appliedAny, let swiftVal = Self.swiftValue(fromVector: currentVec, forField: fieldId) {
+            return swiftVal
+        }
+        return fallbackModelValue
+    }
+
+    private static func valueType(forField fieldId: UInt16) -> Int32? {
+        switch Int32(fieldId) {
+        case OP_FIELD_BOUNDS, OP_FIELD_CONTENTS_RECT: return OP_VT_RECT
+        case OP_FIELD_POSITION, OP_FIELD_ANCHOR_POINT, OP_FIELD_SHADOW_OFFSET: return OP_VT_VEC2
+        case OP_FIELD_Z_POSITION, OP_FIELD_OPACITY, OP_FIELD_CORNER_RADIUS, OP_FIELD_BORDER_WIDTH,
+             OP_FIELD_SHADOW_OPACITY, OP_FIELD_SHADOW_RADIUS, OP_FIELD_CONTENTS_SCALE: return OP_VT_F64
+        case OP_FIELD_TRANSFORM, OP_FIELD_SUBLAYER_TRANSFORM: return OP_VT_TRANSFORM3D
+        case OP_FIELD_HIDDEN: return OP_VT_U32
+        case OP_FIELD_BACKGROUND_COLOR, OP_FIELD_BORDER_COLOR, OP_FIELD_SHADOW_COLOR: return OP_VT_COLOR
+        default: return nil
+        }
+    }
+
+    private static func vector(fromSwiftValue value: Any, forField fieldId: UInt16) -> [Double]? {
+        guard let vt = valueType(forField: fieldId),
+              let commitVal = OPAnimationEncoder.convertValue(value, expectedType: UInt8(vt))
+        else {
+            return nil
+        }
+        return OPAnimationEvaluator.vector(from: commitVal)
+    }
+
+    private static func swiftValue(fromVector v: [Double], forField fieldId: UInt16) -> Any? {
+        switch Int32(fieldId) {
+        case OP_FIELD_BOUNDS, OP_FIELD_CONTENTS_RECT:
+            guard v.count >= 4 else { return nil }
+            return CGRect(x: v[0], y: v[1], width: v[2], height: v[3])
+        case OP_FIELD_POSITION, OP_FIELD_ANCHOR_POINT:
+            guard v.count >= 2 else { return nil }
+            return CGPoint(x: v[0], y: v[1])
+        case OP_FIELD_SHADOW_OFFSET:
+            guard v.count >= 2 else { return nil }
+            return CGSize(width: v[0], height: v[1])
+        case OP_FIELD_Z_POSITION, OP_FIELD_OPACITY, OP_FIELD_CORNER_RADIUS, OP_FIELD_BORDER_WIDTH,
+             OP_FIELD_SHADOW_OPACITY, OP_FIELD_SHADOW_RADIUS, OP_FIELD_CONTENTS_SCALE:
+            guard let first = v.first else { return nil }
+            return first
+        case OP_FIELD_TRANSFORM, OP_FIELD_SUBLAYER_TRANSFORM:
+            guard v.count == 16 else { return nil }
+            return CATransform3D(
+                m11: CGFloat(v[0]), m12: CGFloat(v[1]), m13: CGFloat(v[2]), m14: CGFloat(v[3]),
+                m21: CGFloat(v[4]), m22: CGFloat(v[5]), m23: CGFloat(v[6]), m24: CGFloat(v[7]),
+                m31: CGFloat(v[8]), m32: CGFloat(v[9]), m33: CGFloat(v[10]), m34: CGFloat(v[11]),
+                m41: CGFloat(v[12]), m42: CGFloat(v[13]), m43: CGFloat(v[14]), m44: CGFloat(v[15])
+            )
+        case OP_FIELD_BACKGROUND_COLOR, OP_FIELD_BORDER_COLOR, OP_FIELD_SHADOW_COLOR:
+            guard v.count >= 4 else { return nil }
+            return CGColor(srgbRed: CGFloat(v[0]), green: CGFloat(v[1]), blue: CGFloat(v[2]), alpha: CGFloat(v[3]))
+        case OP_FIELD_HIDDEN:
+            guard let first = v.first else { return nil }
+            return first != 0
+        default:
+            return nil
+        }
+    }
+
+    private func fieldVector(forField fieldId: UInt16) -> [Double]? {
+        guard let commitVal = commitValue(forField: fieldId) else { return nil }
+        return OPAnimationEvaluator.vector(from: commitVal)
+    }
+
+    private func applyFieldVector(_ v: [Double], forField fieldId: UInt16) {
+        switch Int32(fieldId) {
+        case OP_FIELD_BOUNDS where v.count >= 4:
+            bounds = CGRect(x: v[0], y: v[1], width: v[2], height: v[3])
+        case OP_FIELD_POSITION where v.count >= 2:
+            position = CGPoint(x: v[0], y: v[1])
+        case OP_FIELD_ANCHOR_POINT where v.count >= 2:
+            anchorPoint = CGPoint(x: v[0], y: v[1])
+        case OP_FIELD_Z_POSITION where !v.isEmpty:
+            zPosition = CGFloat(v[0])
+        case OP_FIELD_TRANSFORM where v.count == 16:
+            transform = CATransform3D(
+                m11: CGFloat(v[0]), m12: CGFloat(v[1]), m13: CGFloat(v[2]), m14: CGFloat(v[3]),
+                m21: CGFloat(v[4]), m22: CGFloat(v[5]), m23: CGFloat(v[6]), m24: CGFloat(v[7]),
+                m31: CGFloat(v[8]), m32: CGFloat(v[9]), m33: CGFloat(v[10]), m34: CGFloat(v[11]),
+                m41: CGFloat(v[12]), m42: CGFloat(v[13]), m43: CGFloat(v[14]), m44: CGFloat(v[15])
+            )
+        case OP_FIELD_SUBLAYER_TRANSFORM where v.count == 16:
+            sublayerTransform = CATransform3D(
+                m11: CGFloat(v[0]), m12: CGFloat(v[1]), m13: CGFloat(v[2]), m14: CGFloat(v[3]),
+                m21: CGFloat(v[4]), m22: CGFloat(v[5]), m23: CGFloat(v[6]), m24: CGFloat(v[7]),
+                m31: CGFloat(v[8]), m32: CGFloat(v[9]), m33: CGFloat(v[10]), m34: CGFloat(v[11]),
+                m41: CGFloat(v[12]), m42: CGFloat(v[13]), m43: CGFloat(v[14]), m44: CGFloat(v[15])
+            )
+        case OP_FIELD_OPACITY where !v.isEmpty:
+            opacity = Float(v[0])
+        case OP_FIELD_HIDDEN where !v.isEmpty:
+            isHidden = v[0] != 0
+        case OP_FIELD_BACKGROUND_COLOR where v.count >= 4:
+            backgroundColor = CGColor(srgbRed: CGFloat(v[0]), green: CGFloat(v[1]), blue: CGFloat(v[2]), alpha: CGFloat(v[3]))
+        case OP_FIELD_CORNER_RADIUS where !v.isEmpty:
+            cornerRadius = CGFloat(v[0])
+        case OP_FIELD_BORDER_WIDTH where !v.isEmpty:
+            borderWidth = CGFloat(v[0])
+        case OP_FIELD_BORDER_COLOR where v.count >= 4:
+            borderColor = CGColor(srgbRed: CGFloat(v[0]), green: CGFloat(v[1]), blue: CGFloat(v[2]), alpha: CGFloat(v[3]))
+        case OP_FIELD_SHADOW_COLOR where v.count >= 4:
+            shadowColor = CGColor(srgbRed: CGFloat(v[0]), green: CGFloat(v[1]), blue: CGFloat(v[2]), alpha: CGFloat(v[3]))
+        case OP_FIELD_SHADOW_OPACITY where !v.isEmpty:
+            shadowOpacity = Float(v[0])
+        case OP_FIELD_SHADOW_RADIUS where !v.isEmpty:
+            shadowRadius = CGFloat(v[0])
+        case OP_FIELD_SHADOW_OFFSET where v.count >= 2:
+            shadowOffset = CGSize(width: v[0], height: v[1])
+        case OP_FIELD_CONTENTS_RECT where v.count >= 4:
+            contentsRect = CGRect(x: v[0], y: v[1], width: v[2], height: v[3])
+        case OP_FIELD_CONTENTS_SCALE where !v.isEmpty:
+            contentsScale = CGFloat(v[0])
+        default:
+            break
+        }
     }
 
     // MARK: Dirty Tracking & Commit Encoding
 
     func markFieldDirty(_ fieldId: UInt16) {
+        guard !isPresentationLayer else { return }
         let bit = UInt32(1) << UInt32(fieldId - 1)
         if (dirtyFieldMask & bit) == 0 {
             dirtyFieldMask |= bit
@@ -539,6 +1089,7 @@ open class CALayer {
     }
 
     func markContentDirty() {
+        guard !isPresentationLayer else { return }
         contentDirty = true
         OPTransactionCoordinator.shared.markLayerDirty(self)
     }

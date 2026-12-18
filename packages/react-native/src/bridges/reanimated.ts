@@ -12,7 +12,7 @@
  *     `createAnimatedComponent`
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import type { FrameLoop, FrameTickCallback } from '../../../core/src/frameloop.ts';
 
 // ============================================================================
@@ -55,6 +55,41 @@ export interface WithSpringConfig {
   duration?: number;
 }
 
+export interface WithDecayConfig {
+  velocity?: number;
+  deceleration?: number;
+  clamp?: readonly [number, number];
+  velocityFactor?: number;
+  rubberBandEffect?: boolean;
+  rubberBandFactor?: number;
+}
+
+export type DeclarativeAnimationSpec =
+  | {
+      kind: 'timing';
+      toValue: number | string;
+      durationMs: number;
+      bezier: [number, number, number, number] | null;
+      easing: EasingFn;
+    }
+  | {
+      kind: 'spring';
+      toValue: number;
+      mass: number;
+      stiffness: number;
+      damping: number;
+      velocity: number;
+      restDisplacementThreshold: number;
+      restSpeedThreshold: number;
+      overshootClamping: boolean;
+    }
+  | {
+      kind: 'decay';
+      velocity: number;
+      deceleration: number;
+      clamp?: readonly [number, number];
+    };
+
 export interface AnimationInstance<T = number> {
   readonly kind: string;
   start(currentValue: T, nowMs: number): void;
@@ -64,7 +99,8 @@ export interface AnimationInstance<T = number> {
 
 export interface AnimationDescriptor<T = number> {
   readonly [REANIMATED_ANIMATION_BRAND]: true;
-  readonly kind: 'timing' | 'spring' | 'sequence' | 'delay' | 'repeat';
+  readonly kind: 'timing' | 'spring' | 'decay' | 'sequence' | 'delay' | 'repeat';
+  readonly spec?: DeclarativeAnimationSpec;
   createInstance(): AnimationInstance<T>;
 }
 
@@ -123,7 +159,7 @@ function cubicBezier(x1: number, y1: number, x2: number, y2: number): EasingFn {
   const sampleY = (u: number) => ((ay * u + by) * u + cy) * u;
   const sampleDerivX = (u: number) => (3 * ax * u + 2 * bx) * u + cx;
 
-  return (t: number) => {
+  const fn: EasingFn & { __bezier?: [number, number, number, number] } = (t: number) => {
     const x = clamp01(t);
     if (x === 0 || x === 1) return x;
     // Newton-Raphson with bisection fallback
@@ -147,6 +183,8 @@ function cubicBezier(x1: number, y1: number, x2: number, y2: number): EasingFn {
     }
     return sampleY(u);
   };
+  fn.__bezier = [x1, y1, x2, y2];
+  return fn;
 }
 
 export const Easing = {
@@ -600,11 +638,22 @@ export function withTiming<T extends number | string>(
     };
   };
 
+  const easingBezier =
+    (easing as EasingFn & { __bezier?: [number, number, number, number] }).__bezier ??
+    (easing === Easing.linear ? ([0, 0, 1, 1] as [number, number, number, number]) : null);
+
   const descriptor: AnimationDescriptor<T> & {
     createReversedInstance?: (target: T) => AnimationInstance<T>;
   } = {
     [REANIMATED_ANIMATION_BRAND]: true,
     kind: 'timing',
+    spec: {
+      kind: 'timing',
+      toValue: isInvalidNumberTarget ? Number.NaN : toValue,
+      durationMs: duration,
+      bezier: easingBezier,
+      easing,
+    },
     createInstance(): AnimationInstance<T> {
       return createTimingInstance(
         isInvalidNumberTarget ? (Number.NaN as unknown as T) : toValue,
@@ -749,11 +798,118 @@ export function withSpring(
   } = {
     [REANIMATED_ANIMATION_BRAND]: true,
     kind: 'spring',
+    spec: {
+      kind: 'spring',
+      toValue,
+      mass,
+      stiffness,
+      damping,
+      velocity: initialVelocity,
+      restDisplacementThreshold,
+      restSpeedThreshold,
+      overshootClamping,
+    },
     createInstance(): AnimationInstance<number> {
       return createSpringInstance(toValue, callback);
     },
     createReversedInstance(target: number): AnimationInstance<number> {
       return createSpringInstance(target);
+    },
+  };
+
+  return descriptor as unknown as number;
+}
+
+export function withDecay(
+  userConfig?: WithDecayConfig,
+  callback?: AnimationCallback
+): number {
+  const velocityFactor =
+    userConfig?.velocityFactor !== undefined && Number.isFinite(userConfig.velocityFactor)
+      ? userConfig.velocityFactor
+      : 1;
+  const rawVel = userConfig?.velocity;
+  const initialVelocity =
+    rawVel !== undefined && Number.isFinite(rawVel) ? rawVel * velocityFactor : 0;
+  const rawDecel = userConfig?.deceleration;
+  const deceleration =
+    rawDecel !== undefined && Number.isFinite(rawDecel)
+      ? Math.min(0.9999, Math.max(0.1, rawDecel))
+      : 0.998;
+  const clampBounds = userConfig?.clamp;
+
+  const createDecayInstance = (cb?: AnimationCallback): AnimationInstance<number> => {
+    let x0 = 0;
+    let x = 0;
+    let elapsedMs = 0;
+    let done = false;
+    const lnDecel = Math.log(deceleration);
+
+    return {
+      kind: 'decay',
+      start(currentValue: number) {
+        x0 = Number.isFinite(currentValue) ? currentValue : 0;
+        x = x0;
+        elapsedMs = 0;
+        done = false;
+      },
+      step(dtMs: number) {
+        if (done) {
+          return { value: x, finished: true, leftoverMs: dtMs };
+        }
+        if (Math.abs(initialVelocity) < 1e-3 || dtMs < 0) {
+          done = true;
+          cb?.(true, x);
+          return { value: x, finished: true, leftoverMs: Math.max(0, dtMs) };
+        }
+        elapsedMs += dtMs;
+        const factor = Math.pow(deceleration, elapsedMs);
+        const currentVel = initialVelocity * factor;
+        x = x0 + (initialVelocity * (factor - 1)) / (1000 * lnDecel);
+
+        if (clampBounds && clampBounds.length === 2) {
+          const [minVal, maxVal] = clampBounds;
+          if (x <= minVal) {
+            x = minVal;
+            done = true;
+            cb?.(true, x);
+            return { value: x, finished: true, leftoverMs: 0 };
+          }
+          if (x >= maxVal) {
+            x = maxVal;
+            done = true;
+            cb?.(true, x);
+            return { value: x, finished: true, leftoverMs: 0 };
+          }
+        }
+
+        if (Math.abs(currentVel) < 1.0) {
+          done = true;
+          cb?.(true, x);
+          return { value: x, finished: true, leftoverMs: 0 };
+        }
+        return { value: x, finished: false, leftoverMs: 0 };
+      },
+      cancel() {
+        if (!done) {
+          done = true;
+          cb?.(false, x);
+        }
+      },
+    };
+  };
+
+  const descriptor: AnimationDescriptor<number> = {
+    [REANIMATED_ANIMATION_BRAND]: true,
+    kind: 'decay',
+    spec: {
+      kind: 'decay',
+      velocity: initialVelocity,
+      deceleration,
+      clamp: clampBounds,
+    },
+    createInstance(): AnimationInstance<number> {
+      return createDecayInstance(callback);
     },
   };
 
@@ -993,7 +1149,56 @@ export function withRepeat<T = number>(
 // SharedValue Implementation & cancelAnimation
 // ============================================================================
 
+export interface SharedValueAnimationMeta {
+  fromValue: unknown;
+  spec: DeclarativeAnimationSpec;
+  startTimeMs: number;
+}
+
 const sharedValueCancelMap = new WeakMap<SharedValue<any>, () => void>();
+const sharedValueAnimMetaMap = new WeakMap<SharedValue<any>, SharedValueAnimationMeta | null>();
+const sharedValueCancelHooks = new WeakMap<SharedValue<any>, Set<() => unknown>>();
+const sharedValueAnimListeners = new WeakMap<
+  SharedValue<any>,
+  Set<(meta: SharedValueAnimationMeta | null) => void>
+>();
+const sharedValueDirectSetters = new WeakMap<SharedValue<any>, (val: unknown) => void>();
+
+export function getSharedValueAnimationMeta(
+  sv: SharedValue<any>
+): SharedValueAnimationMeta | null {
+  return sharedValueAnimMetaMap.get(sv) ?? null;
+}
+
+export function registerSharedValueCancelHook(
+  sv: SharedValue<any>,
+  hook: () => unknown
+): () => void {
+  let set = sharedValueCancelHooks.get(sv);
+  if (!set) {
+    set = new Set();
+    sharedValueCancelHooks.set(sv, set);
+  }
+  set.add(hook);
+  return () => {
+    set?.delete(hook);
+  };
+}
+
+export function subscribeSharedValueAnimation(
+  sv: SharedValue<any>,
+  listener: (meta: SharedValueAnimationMeta | null) => void
+): () => void {
+  let set = sharedValueAnimListeners.get(sv);
+  if (!set) {
+    set = new Set();
+    sharedValueAnimListeners.set(sv, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+  };
+}
 
 export function makeMutable<T>(initialValue: T): SharedValue<T> {
   let currentValue: T = initialValue;
@@ -1006,6 +1211,16 @@ export function makeMutable<T>(initialValue: T): SharedValue<T> {
     }
   };
 
+  const emitAnimMeta = (meta: SharedValueAnimationMeta | null) => {
+    sharedValueAnimMetaMap.set(sv, meta);
+    const animListeners = sharedValueAnimListeners.get(sv);
+    if (animListeners) {
+      for (const l of Array.from(animListeners)) {
+        l(meta);
+      }
+    }
+  };
+
   const driver: ActiveSharedValueDriver = {
     tick(dtMs: number, nowMs: number) {
       if (!activeAnim) return;
@@ -1014,6 +1229,7 @@ export function makeMutable<T>(initialValue: T): SharedValue<T> {
       currentValue = res.value;
       if (res.finished) {
         activeAnim = null;
+        emitAnimMeta(null);
       }
       if (changed) {
         notify();
@@ -1024,21 +1240,41 @@ export function makeMutable<T>(initialValue: T): SharedValue<T> {
     },
   };
 
-  const cancelCurrent = () => {
+  const cancelCurrent = (explicitCancel: boolean) => {
+    const hadActive = activeAnim !== null;
     if (activeAnim) {
       const anim = activeAnim;
       activeAnim = null;
       activeDrivers.delete(driver);
       anim.cancel();
     }
+    if (explicitCancel || hadActive) {
+      const hooks = sharedValueCancelHooks.get(sv);
+      if (hooks && hooks.size > 0) {
+        for (const hook of Array.from(hooks)) {
+          const frozenVal = hook();
+          if (typeof frozenVal === 'number' && Number.isFinite(frozenVal)) {
+            currentValue = frozenVal as unknown as T;
+          }
+        }
+      }
+      emitAnimMeta(null);
+    }
   };
 
   const setInternal = (next: T | AnimationDescriptor<T>) => {
-    cancelCurrent();
+    cancelCurrent(false);
     if (isAnimationDescriptor(next)) {
       activeAnim = next.createInstance();
       activeAnim.start(currentValue, clockNowMs);
       activeDrivers.add(driver);
+      if (next.spec) {
+        emitAnimMeta({
+          fromValue: currentValue,
+          spec: next.spec,
+          startTimeMs: clockNowMs,
+        });
+      }
       return;
     }
     const changed = !Object.is(currentValue, next);
@@ -1078,7 +1314,11 @@ export function makeMutable<T>(initialValue: T): SharedValue<T> {
     },
   };
 
-  sharedValueCancelMap.set(sv, cancelCurrent);
+  sharedValueCancelMap.set(sv, () => cancelCurrent(true));
+  sharedValueAnimMetaMap.set(sv, null);
+  sharedValueDirectSetters.set(sv, (val: unknown) => {
+    currentValue = val as T;
+  });
   return sv;
 }
 
@@ -1180,6 +1420,7 @@ export function useDerivedValue<T>(updater: () => T, deps?: readonly unknown[]):
 function createAnimatedStyleHandle(updater: () => Record<string, unknown>): ReanimatedStyleHandle {
   let currentUpdater = updater;
   let unsubs: Array<() => void> = [];
+  let trackedDeps = new Set<SharedValue<any>>();
   const listeners = new Set<() => void>();
   let latestStyle: Record<string, unknown> = {};
 
@@ -1191,6 +1432,7 @@ function createAnimatedStyleHandle(updater: () => Record<string, unknown>): Rean
 
   const evaluate = (): Record<string, unknown> => {
     const { result, deps } = runWithTracking(() => currentUpdater());
+    trackedDeps = deps;
     latestStyle = result && typeof result === 'object' ? { ...result } : {};
     for (const u of unsubs) u();
     unsubs = [];
@@ -1198,6 +1440,7 @@ function createAnimatedStyleHandle(updater: () => Record<string, unknown>): Rean
       unsubs.push(
         sv.addListener(() => {
           const next = runWithTracking(() => currentUpdater());
+          trackedDeps = next.deps;
           latestStyle = next.result && typeof next.result === 'object' ? { ...next.result } : {};
           syncOwnProperties();
           notify();
@@ -1251,7 +1494,7 @@ function createAnimatedStyleHandle(updater: () => Record<string, unknown>): Rean
 
   evaluate();
 
-  // Attach internal updater setter for React re-renders
+  // Attach internal updater setter & dependency inspector for compositor graph compilation
   Object.defineProperty(handle, '__setUpdater', {
     value: (fn: () => Record<string, unknown>) => {
       currentUpdater = fn;
@@ -1260,8 +1503,23 @@ function createAnimatedStyleHandle(updater: () => Record<string, unknown>): Rean
     enumerable: false,
     configurable: true,
   });
+  Object.defineProperty(handle, '__getDeps', {
+    value: () => Array.from(trackedDeps),
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(handle, '__getUpdater', {
+    value: () => currentUpdater,
+    enumerable: false,
+    configurable: true,
+  });
 
   return handle;
+}
+
+export function getReanimatedStyleDeps(handle: ReanimatedStyleHandle): SharedValue<any>[] {
+  const getter = (handle as unknown as { __getDeps?: () => SharedValue<any>[] }).__getDeps;
+  return typeof getter === 'function' ? getter() : [];
 }
 
 export function useAnimatedStyle<T extends Record<string, unknown>>(
@@ -1330,27 +1588,13 @@ function collectStyleHandles(styleProp: unknown, out: ReanimatedStyleHandle[] = 
 export function createAnimatedComponent<P extends Record<string, any>>(
   Component: React.ComponentType<P> | string
 ): React.ComponentType<P> {
+  // Zero main-thread React `setTick` re-renders: animated styles & transforms are
+  // subscribed directly on the host SceneNode / native compositor presentation tree
+  // and updated off the React reconciliation path at 120Hz.
   const AnimatedComponent: React.FC<P> = (props: P) => {
-    const [, setTick] = useState(0);
-    const handles = collectStyleHandles(props.style);
     const animatedPropsHandle = isReanimatedStyleHandle(props.animatedProps)
       ? props.animatedProps
       : null;
-    if (animatedPropsHandle) {
-      handles.push(animatedPropsHandle);
-    }
-
-    useEffect(() => {
-      if (handles.length === 0) return;
-      const unsubs = handles.map((h) =>
-        h.subscribe(() => {
-          setTick((t) => t + 1);
-        })
-      );
-      return () => {
-        for (const u of unsubs) u();
-      };
-    }, [handles.length]);
 
     if (animatedPropsHandle) {
       const { animatedProps: _ignored, ...rest } = props;

@@ -623,7 +623,16 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
         }
     }
 
+    nonisolated public func action(for layer: CALayer, forKey event: String) -> (any CAAction)? {
+        _ = layer
+        _ = event
+        return UIView._isInsideAnimationBlock ? nil : NSNull()
+    }
+
     // MARK: - Block Animation Convenience
+
+    nonisolated(unsafe) private static var _animationBlockDepth: Int = 0
+    nonisolated private static var _isInsideAnimationBlock: Bool { _animationBlockDepth > 0 }
 
     public class func animate(
         withDuration duration: TimeInterval,
@@ -635,6 +644,8 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
         if let completion {
             CATransaction.setCompletionBlock { completion(true) }
         }
+        _animationBlockDepth += 1
+        defer { _animationBlockDepth -= 1 }
         animations()
         CATransaction.commit()
     }

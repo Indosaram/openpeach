@@ -124,6 +124,11 @@ internal final class _NavigationMetadataSink {
 // MARK: - Render Context & Rendered Node
 
 @MainActor
+internal final class _TransitionRenderSink {
+    var mounted: [String: _MountedTransitionRecord] = [:]
+}
+
+@MainActor
 internal struct _OpenPeachRenderContext {
     let stateStore: _OpenPeachStateStore
     var environment: EnvironmentValues
@@ -137,6 +142,9 @@ internal struct _OpenPeachRenderContext {
     let onInvalidate: @MainActor () -> Void
     weak var navigationController: UINavigationController?
     weak var navigationSink: _NavigationMetadataSink?
+    var activeAnimation: Animation? = nil
+    var isInitialRender: Bool = false
+    weak var transitionSink: _TransitionRenderSink? = nil
 
     func child(_ segment: String, proposedSize: CGSize? = nil) -> _OpenPeachRenderContext {
         var copy = self
@@ -1203,11 +1211,342 @@ extension _ContextModifierView: _OpenPeachPrimitiveRenderable {
     }
 }
 
+private func _transformsDiffer(_ a: CATransform3D, _ b: CATransform3D) -> Bool {
+    let eps: CGFloat = 1e-6
+    return abs(a.m11 - b.m11) > eps || abs(a.m12 - b.m12) > eps || abs(a.m13 - b.m13) > eps || abs(a.m14 - b.m14) > eps
+        || abs(a.m21 - b.m21) > eps || abs(a.m22 - b.m22) > eps || abs(a.m23 - b.m23) > eps || abs(a.m24 - b.m24) > eps
+        || abs(a.m31 - b.m31) > eps || abs(a.m32 - b.m32) > eps || abs(a.m33 - b.m33) > eps || abs(a.m34 - b.m34) > eps
+        || abs(a.m41 - b.m41) > eps || abs(a.m42 - b.m42) > eps || abs(a.m43 - b.m43) > eps || abs(a.m44 - b.m44) > eps
+}
+
+private func _isTransformFinite(_ t: CATransform3D) -> Bool {
+    t.m11.isFinite && t.m12.isFinite && t.m13.isFinite && t.m14.isFinite
+        && t.m21.isFinite && t.m22.isFinite && t.m23.isFinite && t.m24.isFinite
+        && t.m31.isFinite && t.m32.isFinite && t.m33.isFinite && t.m34.isFinite
+        && t.m41.isFinite && t.m42.isFinite && t.m43.isFinite && t.m44.isFinite
+}
+
+@MainActor
+private func _attachTransitionAnimations(
+    effects: [_OpenPeachAnyTransition._Effect],
+    isRemoval: Bool,
+    animation: Animation,
+    layer: CALayer,
+    size: CGSize,
+    containerSize: CGSize,
+    sampledPresentation: CALayer?
+) -> [String] {
+    let spanW = max(1.0, containerSize.width > 0 ? containerSize.width : (size.width > 0 ? size.width : 320.0))
+    let spanH = max(1.0, containerSize.height > 0 ? containerSize.height : (size.height > 0 ? size.height : 200.0))
+    var keys: [String] = []
+
+    let presOpacity = sampledPresentation?.opacity
+    let presTx = sampledPresentation?.transform.m41
+    let presTy = sampledPresentation?.transform.m42
+    let presScale = sampledPresentation?.transform.m11
+
+    for effect in effects {
+        switch effect {
+        case .identity:
+            break
+        case .opacity:
+            let key = "swiftui.transition.opacity"
+            let modelOpacity = Double(layer.opacity)
+            let fromVal: Double = isRemoval ? Double(presOpacity ?? layer.opacity) : Double(presOpacity ?? 0.0)
+            let toVal: Double = isRemoval ? 0.0 : modelOpacity
+            let caAnim = animation.makeCAAnimation(keyPath: "opacity", from: fromVal, to: toVal)
+            if isRemoval {
+                caAnim.fillMode = .forwards
+                caAnim.isRemovedOnCompletion = false
+            }
+            layer.add(caAnim, forKey: key)
+            keys.append(key)
+        case let .scale(scaleFactor, _):
+            let key = "swiftui.transition.scale"
+            let safeScale = scaleFactor.isFinite ? max(0.001, Double(scaleFactor)) : 0.01
+            let currentScale = (presScale != nil && presScale!.isFinite && presScale! > 0) ? Double(presScale!) : (isRemoval ? 1.0 : safeScale)
+            let fromVal: Double = currentScale
+            let toVal: Double = isRemoval ? safeScale : 1.0
+            let caAnim = animation.makeCAAnimation(keyPath: "transform.scale", from: fromVal, to: toVal)
+            if isRemoval {
+                caAnim.fillMode = .forwards
+                caAnim.isRemovedOnCompletion = false
+            }
+            layer.add(caAnim, forKey: key)
+            keys.append(key)
+        case .slide:
+            let key = "swiftui.transition.translation.x"
+            let fromVal: Double
+            let toVal: Double
+            if isRemoval {
+                fromVal = (presTx != nil && presTx!.isFinite) ? Double(presTx!) : 0.0
+                toVal = Double(spanW)
+            } else {
+                fromVal = (presTx != nil && presTx!.isFinite) ? Double(presTx!) : Double(-spanW)
+                toVal = 0.0
+            }
+            let caAnim = animation.makeCAAnimation(keyPath: "transform.translation.x", from: fromVal, to: toVal)
+            if isRemoval {
+                caAnim.fillMode = .forwards
+                caAnim.isRemovedOnCompletion = false
+            }
+            layer.add(caAnim, forKey: key)
+            keys.append(key)
+        case let .move(edge):
+            switch edge {
+            case .leading, .trailing:
+                let key = "swiftui.transition.translation.x"
+                let edgeX: Double = (edge == .leading) ? Double(-spanW) : Double(spanW)
+                let fromVal: Double = isRemoval
+                    ? ((presTx != nil && presTx!.isFinite) ? Double(presTx!) : 0.0)
+                    : ((presTx != nil && presTx!.isFinite) ? Double(presTx!) : edgeX)
+                let toVal: Double = isRemoval ? edgeX : 0.0
+                let caAnim = animation.makeCAAnimation(keyPath: "transform.translation.x", from: fromVal, to: toVal)
+                if isRemoval {
+                    caAnim.fillMode = .forwards
+                    caAnim.isRemovedOnCompletion = false
+                }
+                layer.add(caAnim, forKey: key)
+                keys.append(key)
+            case .top, .bottom:
+                let key = "swiftui.transition.translation.y"
+                let edgeY: Double = (edge == .top) ? Double(-spanH) : Double(spanH)
+                let fromVal: Double = isRemoval
+                    ? ((presTy != nil && presTy!.isFinite) ? Double(presTy!) : 0.0)
+                    : ((presTy != nil && presTy!.isFinite) ? Double(presTy!) : edgeY)
+                let toVal: Double = isRemoval ? edgeY : 0.0
+                let caAnim = animation.makeCAAnimation(keyPath: "transform.translation.y", from: fromVal, to: toVal)
+                if isRemoval {
+                    caAnim.fillMode = .forwards
+                    caAnim.isRemovedOnCompletion = false
+                }
+                layer.add(caAnim, forKey: key)
+                keys.append(key)
+            }
+        case let .offset(dx, dy):
+            if abs(dx) > 1e-6 || (presTx != nil && abs(presTx!) > 1e-6) {
+                let key = "swiftui.transition.translation.x"
+                let fromVal: Double = isRemoval
+                    ? ((presTx != nil && presTx!.isFinite) ? Double(presTx!) : 0.0)
+                    : ((presTx != nil && presTx!.isFinite) ? Double(presTx!) : Double(dx))
+                let toVal: Double = isRemoval ? Double(dx) : 0.0
+                let caAnim = animation.makeCAAnimation(keyPath: "transform.translation.x", from: fromVal, to: toVal)
+                if isRemoval {
+                    caAnim.fillMode = .forwards
+                    caAnim.isRemovedOnCompletion = false
+                }
+                layer.add(caAnim, forKey: key)
+                keys.append(key)
+            }
+            if abs(dy) > 1e-6 || (presTy != nil && abs(presTy!) > 1e-6) {
+                let key = "swiftui.transition.translation.y"
+                let fromVal: Double = isRemoval
+                    ? ((presTy != nil && presTy!.isFinite) ? Double(presTy!) : 0.0)
+                    : ((presTy != nil && presTy!.isFinite) ? Double(presTy!) : Double(dy))
+                let toVal: Double = isRemoval ? Double(dy) : 0.0
+                let caAnim = animation.makeCAAnimation(keyPath: "transform.translation.y", from: fromVal, to: toVal)
+                if isRemoval {
+                    caAnim.fillMode = .forwards
+                    caAnim.isRemovedOnCompletion = false
+                }
+                layer.add(caAnim, forKey: key)
+                keys.append(key)
+            }
+        }
+    }
+    return keys
+}
+
 extension _LayerModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let child = _renderAnyView(content, context: context)
+        let child = _renderAnyView(content, context: context.child("layerMod"))
         applyToView(child.view, child.size)
+
+        let path = context.structuralPath
+        let layer = child.view.layer
+        var activeKeys: Set<String> = []
+
+        if let prev = context.stateStore.layerSnapshots[path],
+           let anim = context.activeAnimation {
+            let pres = prev.lastLayer?.presentation()
+            let fromOpacity = pres?.opacity ?? prev.opacity
+            let fromTransform = (pres != nil && _isTransformFinite(pres!.transform)) ? pres!.transform : prev.transform
+            let fromCornerRadius = pres?.cornerRadius ?? prev.cornerRadius
+            let fromBorderWidth = pres?.borderWidth ?? prev.borderWidth
+            let fromZPosition = pres?.zPosition ?? prev.zPosition
+
+            if abs(fromOpacity - layer.opacity) > 1e-5 {
+                let key = "swiftui.opacity"
+                if prev.activeKeys.contains(key) {
+                    prev.lastLayer?.removeAnimation(forKey: key)
+                }
+                let caAnim = anim.makeCAAnimation(
+                    keyPath: "opacity",
+                    from: Double(fromOpacity),
+                    to: Double(layer.opacity)
+                )
+                layer.add(caAnim, forKey: key)
+                activeKeys.insert(key)
+            }
+
+            if _transformsDiffer(fromTransform, layer.transform) && _isTransformFinite(layer.transform) {
+                let key = "swiftui.transform"
+                if prev.activeKeys.contains(key) {
+                    prev.lastLayer?.removeAnimation(forKey: key)
+                }
+                let caAnim = anim.makeCAAnimation(
+                    keyPath: "transform",
+                    from: fromTransform,
+                    to: layer.transform
+                )
+                layer.add(caAnim, forKey: key)
+                activeKeys.insert(key)
+            }
+
+            if abs(fromCornerRadius - layer.cornerRadius) > 1e-5 {
+                let key = "swiftui.cornerRadius"
+                if prev.activeKeys.contains(key) {
+                    prev.lastLayer?.removeAnimation(forKey: key)
+                }
+                let caAnim = anim.makeCAAnimation(
+                    keyPath: "cornerRadius",
+                    from: Double(fromCornerRadius),
+                    to: Double(layer.cornerRadius)
+                )
+                layer.add(caAnim, forKey: key)
+                activeKeys.insert(key)
+            }
+
+            if abs(fromBorderWidth - layer.borderWidth) > 1e-5 {
+                let key = "swiftui.borderWidth"
+                if prev.activeKeys.contains(key) {
+                    prev.lastLayer?.removeAnimation(forKey: key)
+                }
+                let caAnim = anim.makeCAAnimation(
+                    keyPath: "borderWidth",
+                    from: Double(fromBorderWidth),
+                    to: Double(layer.borderWidth)
+                )
+                layer.add(caAnim, forKey: key)
+                activeKeys.insert(key)
+            }
+
+            if abs(fromZPosition - layer.zPosition) > 1e-5 {
+                let key = "swiftui.zPosition"
+                if prev.activeKeys.contains(key) {
+                    prev.lastLayer?.removeAnimation(forKey: key)
+                }
+                let caAnim = anim.makeCAAnimation(
+                    keyPath: "zPosition",
+                    from: Double(fromZPosition),
+                    to: Double(layer.zPosition)
+                )
+                layer.add(caAnim, forKey: key)
+                activeKeys.insert(key)
+            }
+        }
+
+        context.stateStore.layerSnapshots[path] = _LayerAnimSnapshot(
+            opacity: layer.opacity,
+            transform: layer.transform,
+            cornerRadius: layer.cornerRadius,
+            borderWidth: layer.borderWidth,
+            zPosition: layer.zPosition,
+            position: layer.position,
+            bounds: layer.bounds,
+            lastLayer: layer,
+            activeKeys: activeKeys
+        )
         return child
+    }
+}
+
+extension _AnimationModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let key = "\(context.structuralPath)#animValue"
+        var next = context.child("animValue")
+        if let prev = context.stateStore.animationValues[key] as? Value {
+            if prev != value {
+                next.activeAnimation = animation
+            }
+        }
+        context.stateStore.animationValues[key] = value
+        return _renderAnyView(content, context: next)
+    }
+}
+
+extension _ImplicitAnimationModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var next = context.child("animImplicit")
+        next.activeAnimation = animation
+        return _renderAnyView(content, context: next)
+    }
+}
+
+extension _TransitionModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let path = context.structuralPath
+        let child = _renderAnyView(content, context: context.child("transition"))
+        let record = _MountedTransitionRecord(
+            path: path,
+            transition: transition,
+            view: child.view,
+            size: child.size,
+            containerSize: context.proposedSize
+        )
+
+        let wasMounted = context.stateStore.mountedTransitions[path] != nil
+        let exiting = context.stateStore.exitingTransitions.removeValue(forKey: path)
+
+        if let exiting {
+            // Interrupted mid-flight removal: sample presentation, cancel removal ops cleanly,
+            // remove ghost view (zero orphan layers), and retarget insertion from current state.
+            let sampled = exiting.view.layer.presentation()
+            for key in exiting.activeKeys {
+                exiting.view.layer.removeAnimation(forKey: key)
+            }
+            exiting.view.layer.removeAllAnimations()
+            exiting.view.removeFromSuperview()
+
+            if let anim = transition.associatedAnimation ?? context.activeAnimation {
+                record.activeKeys = _attachTransitionAnimations(
+                    effects: transition.insertionEffects,
+                    isRemoval: false,
+                    animation: anim,
+                    layer: child.view.layer,
+                    size: child.size,
+                    containerSize: context.proposedSize,
+                    sampledPresentation: sampled
+                )
+            }
+        } else if !wasMounted && !context.isInitialRender {
+            if let anim = transition.associatedAnimation ?? context.activeAnimation {
+                record.activeKeys = _attachTransitionAnimations(
+                    effects: transition.insertionEffects,
+                    isRemoval: false,
+                    animation: anim,
+                    layer: child.view.layer,
+                    size: child.size,
+                    containerSize: context.proposedSize,
+                    sampledPresentation: nil
+                )
+            }
+        } else if let prevMounted = context.stateStore.mountedTransitions[path] {
+            record.activeKeys = prevMounted.activeKeys
+        }
+
+        context.transitionSink?.mounted[path] = record
+        return child
+    }
+}
+
+extension _OpenPeachTimelineView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let initialDate = schedule.entries(from: Date(), mode: .normal).first(where: { _ in true }) ?? Date()
+        let driver = context.stateStore.timelineDriver(forKey: context.structuralPath, initialDate: initialDate)
+        driver.configure(schedule: schedule, onInvalidate: context.onInvalidate)
+        let tlContext = TimelineViewDefaultContext(date: driver.currentDate, cadence: driver.currentCadence)
+        return _renderAnyView(content(tlContext), context: context.child("timeline"))
     }
 }
 
@@ -1302,6 +1641,8 @@ open class _UIHostingView<Content: View>: UIView {
     internal weak var _hostingController: UIViewController?
     private var _needsRender: Bool = true
     private var _renderedRootView: UIView?
+    private var _pendingAnimation: Animation?
+    private var _hasPendingAnimation: Bool = false
     public private(set) var renderCount: Int = 0
 
     public init(rootView: Content) {
@@ -1312,6 +1653,10 @@ open class _UIHostingView<Content: View>: UIView {
     }
 
     internal func _invalidateTree() {
+        if _OpenPeachAnimationTransactionStack.shared.isActive {
+            _pendingAnimation = _OpenPeachAnimationTransactionStack.shared.currentAnimation
+            _hasPendingAnimation = true
+        }
         _needsRender = true
         setNeedsLayout()
     }
@@ -1328,7 +1673,13 @@ open class _UIHostingView<Content: View>: UIView {
     }
 
     open override func sizeThatFits(_ size: CGSize) -> CGSize {
-        let context = _makeRenderContext(proposedSize: size, sink: nil)
+        let context = _makeRenderContext(
+            proposedSize: size,
+            sink: nil,
+            activeAnimation: nil,
+            isInitialRender: renderCount == 0,
+            transitionSink: nil
+        )
         let node = _renderAnyView(rootView, context: context)
         return node.size
     }
@@ -1343,7 +1694,10 @@ open class _UIHostingView<Content: View>: UIView {
 
     private func _makeRenderContext(
         proposedSize: CGSize,
-        sink: _NavigationMetadataSink?
+        sink: _NavigationMetadataSink?,
+        activeAnimation: Animation?,
+        isInitialRender: Bool,
+        transitionSink: _TransitionRenderSink?
     ) -> _OpenPeachRenderContext {
         var env = EnvironmentValues()
         env.colorScheme = traitCollection.userInterfaceStyle == .dark ? .dark : .light
@@ -1361,15 +1715,60 @@ open class _UIHostingView<Content: View>: UIView {
                 self?._invalidateTree()
             },
             navigationController: _hostingController?.navigationController,
-            navigationSink: sink
+            navigationSink: sink,
+            activeAnimation: activeAnimation,
+            isInitialRender: isInitialRender,
+            transitionSink: transitionSink
         )
     }
 
     private func _renderTree() {
         _needsRender = false
+        let renderAnim: Animation?
+        if _hasPendingAnimation {
+            renderAnim = _pendingAnimation
+            _pendingAnimation = nil
+            _hasPendingAnimation = false
+        } else {
+            renderAnim = _OpenPeachAnimationTransactionStack.shared.currentAnimation
+        }
+
+        let openedTransaction = (renderAnim != nil)
+        if let anim = renderAnim {
+            CATransaction.begin()
+            CATransaction.setDisableActions(false)
+            CATransaction.setAnimationDuration(anim.duration)
+            CATransaction.setAnimationTimingFunction(anim.caTimingFunction)
+        }
+        defer {
+            if openedTransaction {
+                CATransaction.commit()
+            }
+        }
+
+        let now = CACurrentMediaTime()
+        // Prune any completed exiting transition views so zero orphan layers remain.
+        let finishedPaths = _stateStore.exitingTransitions.compactMap { path, rec in
+            rec.endTime <= now ? path : nil
+        }
+        for path in finishedPaths {
+            if let rec = _stateStore.exitingTransitions.removeValue(forKey: path) {
+                rec.view.layer.removeAllAnimations()
+                rec.view.removeFromSuperview()
+            }
+        }
+
         let targetSize = bounds.size == .zero ? UIScreen.main.bounds.size : bounds.size
         let sink = _NavigationMetadataSink()
-        let context = _makeRenderContext(proposedSize: targetSize, sink: sink)
+        let transitionSink = _TransitionRenderSink()
+        let previousMounted = _stateStore.mountedTransitions
+        let context = _makeRenderContext(
+            proposedSize: targetSize,
+            sink: sink,
+            activeAnimation: renderAnim,
+            isInitialRender: renderCount == 0,
+            transitionSink: transitionSink
+        )
 
         _renderedRootView?.removeFromSuperview()
         let node = _renderAnyView(rootView, context: context)
@@ -1383,6 +1782,44 @@ open class _UIHostingView<Content: View>: UIView {
         addSubview(node.view)
         node.view.layoutIfNeeded()
         _renderedRootView = node.view
+
+        // Reconcile removed transitions: cancel any in-flight insertion animations cleanly,
+        // and if an animation is active, attach removal animations and track exiting view.
+        for (path, prevRec) in previousMounted where transitionSink.mounted[path] == nil {
+            let sampled = prevRec.view.layer.presentation()
+            for key in prevRec.activeKeys {
+                prevRec.view.layer.removeAnimation(forKey: key)
+            }
+            if let remAnim = prevRec.transition.associatedAnimation ?? renderAnim {
+                let remKeys = _attachTransitionAnimations(
+                    effects: prevRec.transition.removalEffects,
+                    isRemoval: true,
+                    animation: remAnim,
+                    layer: prevRec.view.layer,
+                    size: prevRec.size,
+                    containerSize: prevRec.containerSize,
+                    sampledPresentation: sampled
+                )
+                if !remKeys.isEmpty {
+                    addSubview(prevRec.view)
+                    let endTime = now + remAnim.duration + remAnim.delay
+                    _stateStore.exitingTransitions[path] = _ExitingTransitionRecord(
+                        path: path,
+                        view: prevRec.view,
+                        endTime: endTime,
+                        activeKeys: remKeys
+                    )
+                } else {
+                    prevRec.view.layer.removeAllAnimations()
+                    prevRec.view.removeFromSuperview()
+                }
+            } else {
+                prevRec.view.layer.removeAllAnimations()
+                prevRec.view.removeFromSuperview()
+            }
+        }
+        _stateStore.mountedTransitions = transitionSink.mounted
+
         renderCount += 1
     }
 }

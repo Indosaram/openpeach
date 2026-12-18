@@ -1,5 +1,7 @@
 import CoreGraphics
 import Foundation
+import OpenPeachFoundation
+import QuartzCore
 import UIKit
 
 // MARK: - TimelineSchedule & TimelineView
@@ -24,8 +26,9 @@ public struct AnimationTimelineSchedule: TimelineSchedule, Equatable, Hashable, 
     }
 
     public func entries(from startDate: Date, mode: TimelineScheduleMode) -> [Date] {
-        _ = mode
-        return [startDate]
+        guard !paused else { return [startDate] }
+        let step = max(1.0 / 120.0, minimumInterval ?? (mode == .lowFrequency ? 1.0 : 1.0 / 120.0))
+        return (0..<4).map { startDate.addingTimeInterval(Double($0) * step) }
     }
 }
 
@@ -35,12 +38,16 @@ public struct PeriodicTimelineSchedule: TimelineSchedule, Equatable, Hashable, S
 
     public init(from startDate: Date, by interval: TimeInterval) {
         self.startDate = startDate
-        self.interval = interval
+        self.interval = max(1e-3, interval.isFinite ? interval : 1.0)
     }
 
     public func entries(from startDate: Date, mode: TimelineScheduleMode) -> [Date] {
         _ = mode
-        return [startDate]
+        let base = max(self.startDate.timeIntervalSince1970, startDate.timeIntervalSince1970)
+        let elapsed = base - self.startDate.timeIntervalSince1970
+        let k = floor(elapsed / interval)
+        let first = self.startDate.addingTimeInterval(k * interval)
+        return (0..<4).map { first.addingTimeInterval(Double($0) * interval) }
     }
 }
 
@@ -49,7 +56,9 @@ public struct EveryMinuteTimelineSchedule: TimelineSchedule, Equatable, Hashable
 
     public func entries(from startDate: Date, mode: TimelineScheduleMode) -> [Date] {
         _ = mode
-        return [startDate]
+        let t = startDate.timeIntervalSince1970
+        let minuteFloor = floor(t / 60.0) * 60.0
+        return (0..<4).map { Date(timeIntervalSince1970: minuteFloor + Double($0) * 60.0) }
     }
 }
 
@@ -108,6 +117,178 @@ public struct TimelineViewDefaultContext: Sendable {
     public init(date: Date = Date(), cadence: Cadence = .live) {
         self.date = date
         self.cadence = cadence
+    }
+}
+
+@MainActor
+internal final class _TimelineViewDriver {
+    internal enum Mode {
+        case animation(minimumInterval: Double?, paused: Bool)
+        case periodic(startDate: Date, interval: TimeInterval)
+        case everyMinute
+        case explicit([Date])
+        case custom
+    }
+
+    private var displayLink: CADisplayLink?
+    private var anchorDate: Date
+    private var anchorMediaTime: CFTimeInterval?
+    private var lastEmittedMediaTime: CFTimeInterval?
+    private var lastPeriodicBucket: Int64?
+    private var lastMinuteBucket: Int64?
+    private var explicitIndex: Int = 0
+    private var mode: Mode = .animation(minimumInterval: nil, paused: false)
+    internal private(set) var currentDate: Date
+    internal private(set) var currentCadence: TimelineViewDefaultContext.Cadence = .live
+    internal private(set) var tickCount: Int = 0
+    internal var onInvalidate: (@MainActor () -> Void)?
+
+    init(initialDate: Date) {
+        self.anchorDate = initialDate
+        self.currentDate = initialDate
+        let nowMedia = CACurrentMediaTime()
+        self.anchorMediaTime = nowMedia
+        self.lastEmittedMediaTime = nowMedia
+    }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+
+    func invalidate() {
+        displayLink?.invalidate()
+        displayLink = nil
+        onInvalidate = nil
+    }
+
+    func configure<S: TimelineSchedule>(
+        schedule: S,
+        onInvalidate: @escaping @MainActor () -> Void
+    ) {
+        self.onInvalidate = onInvalidate
+
+        if let anim = schedule as? AnimationTimelineSchedule {
+            self.mode = .animation(minimumInterval: anim.minimumInterval, paused: anim.paused)
+            self.currentCadence = .live
+        } else if let periodic = schedule as? PeriodicTimelineSchedule {
+            self.mode = .periodic(startDate: periodic.startDate, interval: periodic.interval)
+            self.currentCadence = periodic.interval >= 60.0 ? .minutes : (periodic.interval >= 1.0 ? .seconds : .live)
+        } else if schedule is EveryMinuteTimelineSchedule {
+            self.mode = .everyMinute
+            self.currentCadence = .minutes
+        } else {
+            let entries = Array(schedule.entries(from: currentDate, mode: .normal).prefix(256))
+            if !entries.isEmpty {
+                self.mode = .explicit(entries)
+            } else {
+                self.mode = .custom
+            }
+            self.currentCadence = .live
+        }
+
+        let isPaused: Bool
+        let preferredFps: Float?
+        switch mode {
+        case let .animation(minInterval, paused):
+            isPaused = paused
+            if let minInterval, minInterval > 0 {
+                preferredFps = Float(1.0 / minInterval)
+            } else {
+                preferredFps = nil
+            }
+        case let .periodic(_, interval):
+            isPaused = false
+            preferredFps = interval >= 1.0 ? Float(max(1.0, min(120.0, 1.0 / interval))) : nil
+        case .everyMinute:
+            isPaused = false
+            preferredFps = nil
+        case let .explicit(dates):
+            isPaused = dates.count <= 1
+            preferredFps = nil
+        case .custom:
+            isPaused = false
+            preferredFps = nil
+        }
+
+        if isPaused {
+            displayLink?.isPaused = true
+            return
+        }
+
+        if displayLink == nil || displayLink?.isInvalidated == true {
+            let link = CADisplayLink { [weak self] link in
+                MainActor.assumeIsolated {
+                    self?.handleDisplayLinkTick(link)
+                }
+            }
+            if let fps = preferredFps {
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: min(fps, 1), maximum: max(fps, 1), preferred: fps)
+            }
+            link.add(to: OpenPeachRunLoop.main, forMode: .common)
+            displayLink = link
+        } else if let link = displayLink {
+            link.isPaused = false
+            if let fps = preferredFps {
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: min(fps, 1), maximum: max(fps, 1), preferred: fps)
+            } else {
+                link.preferredFrameRateRange = .default
+            }
+        }
+    }
+
+    private func handleDisplayLinkTick(_ link: CADisplayLink) {
+        let nowMedia = link.timestamp
+        if anchorMediaTime == nil {
+            anchorMediaTime = nowMedia
+        }
+        let elapsed = max(0.0, nowMedia - (anchorMediaTime ?? nowMedia))
+        let candidateDate = anchorDate.addingTimeInterval(elapsed)
+
+        var shouldEmit = false
+        var emittedDate = candidateDate
+
+        switch mode {
+        case let .animation(minInterval, paused):
+            guard !paused else { return }
+            if let minInterval, minInterval > 0, let last = lastEmittedMediaTime {
+                if (nowMedia - last) + 1e-6 < minInterval {
+                    return
+                }
+            }
+            shouldEmit = true
+            emittedDate = candidateDate
+        case let .periodic(startDate, interval):
+            let delta = candidateDate.timeIntervalSince1970 - startDate.timeIntervalSince1970
+            let bucket = Int64(floor(delta / interval))
+            if lastPeriodicBucket == nil || bucket > (lastPeriodicBucket ?? Int64.min) {
+                lastPeriodicBucket = bucket
+                emittedDate = startDate.addingTimeInterval(Double(bucket) * interval)
+                shouldEmit = true
+            }
+        case .everyMinute:
+            let bucket = Int64(floor(candidateDate.timeIntervalSince1970 / 60.0))
+            if lastMinuteBucket == nil || bucket > (lastMinuteBucket ?? Int64.min) {
+                lastMinuteBucket = bucket
+                emittedDate = Date(timeIntervalSince1970: Double(bucket) * 60.0)
+                shouldEmit = true
+            }
+        case let .explicit(dates):
+            while explicitIndex + 1 < dates.count && candidateDate >= dates[explicitIndex + 1] {
+                explicitIndex += 1
+                emittedDate = dates[explicitIndex]
+                shouldEmit = true
+            }
+        case .custom:
+            shouldEmit = true
+            emittedDate = candidateDate
+        }
+
+        if shouldEmit {
+            lastEmittedMediaTime = nowMedia
+            currentDate = emittedDate
+            tickCount += 1
+            onInvalidate?()
+        }
     }
 }
 
