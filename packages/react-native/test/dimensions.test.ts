@@ -9,7 +9,7 @@ import {
   setWindowDimensions,
   useWindowDimensions,
 } from '../src/index.ts';
-import { createOpenPeachRoot, flushSync } from '../src/reconciler.ts';
+import { createFabricRoot as createOpenPeachRoot, flushFabricSync as flushSync } from '../src/fabric-renderer.ts';
 
 const defaultPreset = resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID);
 const initialTypeScale = getDynamicTypeScale();

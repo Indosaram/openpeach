@@ -5,7 +5,7 @@ import QuartzCore
 /// Clean-room `UISwitch` backed by a capsule track `CALayer` and circular thumb `CALayer`.
 @MainActor
 open class UISwitch: UIView {
-    public static let defaultSize = CGSize(width: 51, height: 31)
+    public static let defaultSize = CGSize(width: 63, height: 28)
     private static let thumbInset: CGFloat = 2
 
     // MARK: - Backing Layers
@@ -26,7 +26,7 @@ open class UISwitch: UIView {
         didSet { _updateAppearance() }
     }
 
-    open var offTintColor: UIColor = .systemFill {
+    open var offTintColor: UIColor = UIColor(red: 197.0 / 255.0, green: 197.0 / 255.0, blue: 199.0 / 255.0, alpha: 1.0) {
         didSet { _updateAppearance() }
     }
 
@@ -142,11 +142,12 @@ open class UISwitch: UIView {
         trackLayer.frame = CGRect(x: 0, y: 0, width: w, height: h)
         trackLayer.cornerRadius = h / 2
 
-        let thumbDiameter = max(0, h - Self.thumbInset * 2)
+        let thumbH = max(0, h - Self.thumbInset * 2)
+        let thumbW = max(thumbH, (w * 37.0 / 63.0).rounded())
         let thumbX: CGFloat = _isOn
-            ? max(Self.thumbInset, w - Self.thumbInset - thumbDiameter)
+            ? max(Self.thumbInset, w - Self.thumbInset - thumbW)
             : Self.thumbInset
-        thumbLayer.frame = CGRect(x: thumbX, y: Self.thumbInset, width: thumbDiameter, height: thumbDiameter)
-        thumbLayer.cornerRadius = thumbDiameter / 2
+        thumbLayer.frame = CGRect(x: thumbX, y: Self.thumbInset, width: thumbW, height: thumbH)
+        thumbLayer.cornerRadius = thumbH / 2
     }
 }

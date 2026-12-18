@@ -491,12 +491,19 @@ public struct _OpenPeachNavigationSplitView<Sidebar: View, Content: View, Detail
         self.detail = detail()
     }
 
+    @ViewBuilder
     public var body: some View {
-        NavigationStack {
-            HStack(alignment: .top, spacing: 0) {
+        if UIScreen.main.bounds.width < 600 {
+            NavigationStack {
                 sidebar
-                content
-                detail
+            }
+        } else {
+            NavigationStack {
+                HStack(alignment: .top, spacing: 0) {
+                    sidebar
+                    content
+                    detail
+                }
             }
         }
     }

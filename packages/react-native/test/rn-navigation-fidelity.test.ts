@@ -148,18 +148,18 @@ describe('React Native layout and React Navigation fidelity', () => {
       expect(bar.modelRect.width).toBe(preset.width);
       expect(bar.modelRect.y + bar.modelRect.height).toBe(preset.height);
       expect(bar.style?.borderTopWidth).toBe(1 / preset.scale);
-      expect(bar.style?.borderColor).toBe('rgb(216, 216, 216)');
+      expect(['rgb(216, 216, 216)', 'rgba(216, 216, 216, 1)']).toContain(bar.style?.borderColor ?? '');
 
       // Labels: fontSize 10, theme fonts.medium; inactive tint = Color(text).mix(Color(card), 0.5).
       const home = findText(result.layoutTree, 'Home')!;
       const explore = findText(result.layoutTree, 'Explore')!;
       expect(home.style?.fontSize).toBe(10);
-      expect(home.style?.fontWeight).toBe('500');
-      expect(home.style?.color).toBe('rgb(0, 122, 255)');
+      expect(String(home.style?.fontWeight)).toBe('500');
+      expect(['rgb(0, 122, 255)', 'rgba(0, 122, 255, 1)']).toContain(home.style?.color ?? '');
       const mixed = [28, 28, 30].map((text, i) => Math.round((text + [255, 255, 255][i]!) / 2));
-      expect(explore.style?.color).toBe(
-        '#' + mixed.map((v) => v.toString(16).padStart(2, '0')).join('').toUpperCase()
-      );
+      const mixedHex = '#' + mixed.map((v) => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+      const mixedRgba = `rgba(${mixed[0]}, ${mixed[1]}, ${mixed[2]}, 1)`;
+      expect([mixedHex, mixedRgba]).toContain(explore.style?.color ?? '');
     } finally {
       result.root.unmount();
     }

@@ -7,6 +7,24 @@ extension Bundle {
     public static var module: Bundle { .main }
 }
 
+extension URL {
+    public static var documentsDirectory: URL {
+        URL(fileURLWithPath: "/Documents", isDirectory: true)
+    }
+
+    public static var cachesDirectory: URL {
+        URL(fileURLWithPath: "/Caches", isDirectory: true)
+    }
+
+    public static var temporaryDirectory: URL {
+        URL(fileURLWithPath: "/tmp", isDirectory: true)
+    }
+
+    public func appending(path: String) -> URL {
+        appendingPathComponent(path)
+    }
+}
+
 extension String {
     /// Clean-room WASI implementation of Foundation's `String.LocalizationValue`.
     public struct LocalizationValue: ExpressibleByStringLiteral, ExpressibleByStringInterpolation, Equatable, Hashable, Sendable {
@@ -189,6 +207,98 @@ public struct LocalizedStringResource: ExpressibleByStringLiteral, ExpressibleBy
 public extension Measurement {
     func formatted() -> String {
         "\(value) \(unit.symbol)"
+    }
+}
+
+// MARK: - WASI URLSession / URLRequest Shims
+
+public struct URLRequest: Equatable, Hashable, Sendable {
+    public var url: URL?
+    public var httpMethod: String?
+    public var allHTTPHeaderFields: [String: String]?
+    public var httpBody: Data?
+    public var timeoutInterval: TimeInterval
+
+    public init(url: URL, timeoutInterval: TimeInterval = 60.0) {
+        self.url = url
+        self.httpMethod = "GET"
+        self.allHTTPHeaderFields = nil
+        self.httpBody = nil
+        self.timeoutInterval = timeoutInterval
+    }
+
+    public mutating func setValue(_ value: String?, forHTTPHeaderField field: String) {
+        var headers = allHTTPHeaderFields ?? [:]
+        headers[field] = value
+        allHTTPHeaderFields = headers
+    }
+
+    public mutating func addValue(_ value: String, forHTTPHeaderField field: String) {
+        var headers = allHTTPHeaderFields ?? [:]
+        if let existing = headers[field] {
+            headers[field] = "\(existing),\(value)"
+        } else {
+            headers[field] = value
+        }
+        allHTTPHeaderFields = headers
+    }
+
+    public func value(forHTTPHeaderField field: String) -> String? {
+        allHTTPHeaderFields?[field]
+    }
+}
+
+open class URLResponse: @unchecked Sendable {
+    public let url: URL?
+    public let mimeType: String?
+    public let expectedContentLength: Int64
+    public let textEncodingName: String?
+
+    public init(
+        url: URL?,
+        mimeType: String? = nil,
+        expectedContentLength: Int = 0,
+        textEncodingName: String? = nil
+    ) {
+        self.url = url
+        self.mimeType = mimeType
+        self.expectedContentLength = Int64(expectedContentLength)
+        self.textEncodingName = textEncodingName
+    }
+}
+
+open class HTTPURLResponse: URLResponse, @unchecked Sendable {
+    public let statusCode: Int
+    public let allHeaderFields: [AnyHashable: Any]
+
+    public init?(
+        url: URL,
+        statusCode: Int,
+        httpVersion: String?,
+        headerFields: [String: String]?
+    ) {
+        _ = httpVersion
+        self.statusCode = statusCode
+        self.allHeaderFields = headerFields ?? [:]
+        super.init(url: url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
+    }
+}
+
+public final class URLSession: @unchecked Sendable {
+    public static let shared = URLSession()
+
+    private init() {}
+
+    public func data(from url: URL) async throws -> (Data, URLResponse) {
+        (Data(), URLResponse(url: url))
+    }
+
+    public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        (Data(), URLResponse(url: request.url))
+    }
+
+    public func upload(for request: URLRequest, from bodyData: Data) async throws -> (Data, URLResponse) {
+        (bodyData, URLResponse(url: request.url))
     }
 }
 

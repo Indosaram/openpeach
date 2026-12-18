@@ -2669,3 +2669,34 @@ public extension Publisher where Failure == Never {
         Publishers.SetFailureType(upstream: self)
     }
 }
+
+public protocol ConnectablePublisher: Publisher {
+    func connect() -> Cancellable
+}
+
+public extension ConnectablePublisher {
+    func autoconnect() -> Publishers.Autoconnect<Self> {
+        Publishers.Autoconnect(upstream: self)
+    }
+}
+
+public extension Publishers {
+    final class Autoconnect<Upstream: ConnectablePublisher>: Publisher {
+        public typealias Output = Upstream.Output
+        public typealias Failure = Upstream.Failure
+        public let upstream: Upstream
+        private var connection: Cancellable?
+
+        public init(upstream: Upstream) {
+            self.upstream = upstream
+        }
+
+        public func receive<S: Subscriber>(subscriber: S) where S.Input == Output, S.Failure == Failure {
+            if connection == nil {
+                connection = upstream.connect()
+            }
+            upstream.receive(subscriber: subscriber)
+        }
+    }
+}
+

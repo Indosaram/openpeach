@@ -11,7 +11,10 @@ import {
   instantiateSwiftWasmLandmarks,
   renderSceneWithSkia,
 } from '../../core/src/index.ts';
-import { lowerSwiftUIScene } from '../../core/src/swiftui-engine.ts';
+import {
+  loadSwiftUIProject,
+  renderSwiftUISceneWithSkia,
+} from '../../core/src/swiftui-project-runtime.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
 import {
   auditExternalAppGitClean,
@@ -321,42 +324,10 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
           expect(res.gradeReport).toBeDefined();
           grade = res.gradeReport!;
         } else {
-          const built = buildSwiftWasmProject(absAppDir);
-          const wasmBytes = new Uint8Array(fs.readFileSync(built.wasmPath));
-          const files: Record<string, Uint8Array | string> = {
-            ...((built as { bundleFiles?: Record<string, Uint8Array | string> }).bundleFiles ?? {}),
-          };
-          for (const [k, filePath] of Object.entries(built.resourceFiles ?? {})) {
-            if (!(k in files)) {
-              files[k] = new Uint8Array(fs.readFileSync(filePath));
-            }
-          }
-          const handle = await instantiateSwiftWasmLandmarks({ wasmBytes, files });
-          const payload = handle.render();
-          const scene = lowerSwiftUIScene(payload, {
-            width: logicalWidth,
-            height: logicalHeight,
-            resolveImage: createXcassetsImageResolver(findXcassetsDir(absAppDir)),
+          const runtime = await loadSwiftUIProject(absAppDir);
+          const { renderResult: rendered } = await renderSwiftUISceneWithSkia(runtime, null, {
+            mapTileCacheDir: path.join(REPO_ROOT, '.cache', 'map-tiles'),
           });
-
-          const restoreMeasurer = await installSkiaTextMeasurer();
-          let rendered;
-          try {
-            const layout = computeLayout(scene, {
-              x: 0,
-              y: 0,
-              width: logicalWidth,
-              height: logicalHeight,
-            });
-            rendered = await renderSceneWithSkia(layout, {
-              width: logicalWidth,
-              height: logicalHeight,
-              scale: manifest.simulator.scale,
-              backgroundColor: (scene.style?.backgroundColor as string) ?? '#F2F2F7',
-            });
-          } finally {
-            restoreMeasurer();
-          }
 
           expect(rendered.width).toBe(1206);
           expect(rendered.height).toBe(2622);

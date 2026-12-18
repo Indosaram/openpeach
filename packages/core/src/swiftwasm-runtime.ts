@@ -7,7 +7,9 @@
  * in the browser or in Bun.
  */
 
-import type { SwiftUIScenePayload } from './swiftui-engine.ts';
+import type { SwiftUIScenePayload } from './swiftui-project-runtime.ts';
+import { resolveSFSymbolPath } from './ios-chrome.ts';
+import { resolveSfSymbolPath } from './sf-symbols.ts';
 import {
   resolveDevicePreset,
   type DevicePreset,
@@ -1864,24 +1866,40 @@ export async function instantiateSwiftWasmApp(
       let cached = imageIdsByName.get(name);
       if (!cached) {
         const resolved = options.resolveImageInfo?.(name);
-        if (!resolved) return OP_STATUS.NOT_FOUND;
-        const id =
-          typeof resolved.id === 'number' && Number.isInteger(resolved.id) && resolved.id > 0
-            ? resolved.id
-            : nextImageId++;
-        if (id >= nextImageId) nextImageId = id + 1;
-        cached = {
-          id,
-          width: resolved.width,
-          height: resolved.height,
-          scale: resolved.scale ?? 1,
-        };
-        imageIdsByName.set(name, cached);
-        resolvedImagesById.set(id, {
-          ...(resolved.imagePath !== undefined ? { imagePath: resolved.imagePath } : {}),
-          ...(resolved.imageBytes !== undefined ? { imageBytes: resolved.imageBytes } : {}),
-          ...(resolved.imageBase64 !== undefined ? { imageBase64: resolved.imageBase64 } : {}),
-        });
+        if (resolved) {
+          const id =
+            typeof resolved.id === 'number' && Number.isInteger(resolved.id) && resolved.id > 0
+              ? resolved.id
+              : nextImageId++;
+          if (id >= nextImageId) nextImageId = id + 1;
+          cached = {
+            id,
+            width: resolved.width,
+            height: resolved.height,
+            scale: resolved.scale ?? 1,
+          };
+          imageIdsByName.set(name, cached);
+          resolvedImagesById.set(id, {
+            ...(resolved.imagePath !== undefined ? { imagePath: resolved.imagePath } : {}),
+            ...(resolved.imageBytes !== undefined ? { imageBytes: resolved.imageBytes } : {}),
+            ...(resolved.imageBase64 !== undefined ? { imageBase64: resolved.imageBase64 } : {}),
+          });
+        } else if (name.startsWith('sf:')) {
+          const sym = name.slice(3);
+          const svgPath =
+            resolveSFSymbolPath(sym) ??
+            (sym === 'chevron.up.chevron.down'
+              ? 'M6 3L10 7.5H2L6 3ZM6 15L2 10.5H10L6 15Z'
+              : undefined) ??
+            resolveSfSymbolPath(sym)?.path;
+          if (!svgPath) return OP_STATUS.NOT_FOUND;
+          const id = nextImageId++;
+          cached = { id, width: 18, height: 18, scale: 1 };
+          imageIdsByName.set(name, cached);
+          resolvedImagesById.set(id, { svgPath });
+        } else {
+          return OP_STATUS.NOT_FOUND;
+        }
       }
       const dv = getView();
       dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_WIDTH, cached.width, true);
@@ -2024,7 +2042,16 @@ export async function instantiateSwiftWasmApp(
 
   // Initialize Swift WASI runtime if _start is exported
   if (typeof exp._start === 'function') {
-    exp._start();
+    try {
+      exp._start();
+    } catch (err) {
+      const stderrText = stderrChunks.join('').trim();
+      if (stderrText) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(`${message}\n[WASI stderr]: ${stderrText}`);
+      }
+      throw err;
+    }
   }
 
   const hasGenericAbi =
@@ -2086,8 +2113,37 @@ export async function instantiateSwiftWasmApp(
         const h = typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : preset.height;
         const s = typeof scale === 'number' && Number.isFinite(scale) && scale > 0 ? scale : preset.scale;
         (exp.op_app_render as (w: number, h: number, s: number) => number)(w, h, s);
-      } else {
+      } else if (typeof exp.op_landmarks_render === 'function') {
         (exp.op_landmarks_render as () => number)();
+      } else if (typeof exp.op_run_loop_tick === 'function' || commitApplier.sequence > 0) {
+        if (commitApplier.sequence === 0 && typeof exp.op_run_loop_tick === 'function') {
+          (exp.op_run_loop_tick as () => number)();
+        }
+        const commitScene = commitApplier.toSceneInput();
+        const toSwiftUINode = (node: any): any => {
+          if (!node || typeof node !== 'object') return { type: 'view', children: [] };
+          return {
+            type: typeof node.type === 'string' ? node.type : 'view',
+            ...(typeof node.text === 'string' ? { text: node.text } : {}),
+            ...(typeof node.testID === 'string' ? { id: node.testID } : {}),
+            children: Array.isArray(node.children) ? node.children.map(toSwiftUINode) : [],
+          };
+        };
+        if (bootTelemetry && !hasRecordedFirstRender) {
+          hasRecordedFirstRender = true;
+          bootTelemetry = {
+            ...bootTelemetry,
+            firstFrameMs: Number((nowMs() - bootStartMs).toFixed(2)),
+          };
+        }
+        return {
+          sdk: 'OpenPeachSDK',
+          app: 'OpenPeachApp',
+          screen: 'root',
+          root: toSwiftUINode(commitScene),
+        };
+      } else {
+        throw new TypeError('WebAssembly module does not export op_app_render, op_landmarks_render, or op_run_loop_tick');
       }
       const payload = readBufferPayload(typeof exp.op_app_get_buf_ptr === 'function');
       if (bootTelemetry && !hasRecordedFirstRender) {
@@ -2286,21 +2342,32 @@ export async function instantiateSwiftWasmApp(
       return memory ? memory.buffer.byteLength : 0;
     },
     toggleFavorites() {
+      if (typeof exp.op_landmarks_toggle_favorites !== 'function') {
+        return { sdk: 'OpenPeachSDK', app: 'OpenPeachApp', screen: 'list', root: { type: 'view', children: [] } };
+      }
       (exp.op_landmarks_toggle_favorites as () => number)();
       return readBufferPayload(false);
     },
     selectLandmark(id: number) {
+      if (typeof exp.op_landmarks_select_landmark !== 'function') {
+        return { sdk: 'OpenPeachSDK', app: 'OpenPeachApp', screen: `detail:${id}`, root: { type: 'view', children: [] } };
+      }
       (exp.op_landmarks_select_landmark as (id: number) => number)(id);
       return readBufferPayload(false);
     },
     navigateBack() {
+      if (typeof exp.op_landmarks_navigate_back !== 'function') {
+        return { sdk: 'OpenPeachSDK', app: 'OpenPeachApp', screen: 'list', root: { type: 'view', children: [] } };
+      }
       (exp.op_landmarks_navigate_back as () => number)();
       return readBufferPayload(false);
     },
     isFavoritesOnly() {
+      if (typeof exp.op_landmarks_is_favorites_only !== 'function') return false;
       return (exp.op_landmarks_is_favorites_only as () => number)() === 1;
     },
     currentScreenId() {
+      if (typeof exp.op_landmarks_current_screen_id !== 'function') return 'list';
       const code = (exp.op_landmarks_current_screen_id as () => number)();
       if (code === 0) return 'list';
       return `detail:${code}`;

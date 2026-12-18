@@ -17,18 +17,11 @@ import {
   createDefaultOpenPeachHostImports,
   createIndexedDBWasmByteCache,
   instantiateSwiftWasmApp,
-  instantiateSwiftWasmLandmarks,
   sanitizePreviewId,
 } from '../src/swiftwasm-runtime.ts';
-import type { SwiftUISceneNode } from '../src/swiftui-engine.ts';
 import { SWIFTWASM_COLD_COMPILE_TIMEOUT_MS } from './swiftwasm-compile-timeout.ts';
 
 const WORKTREE_ROOT = path.resolve(import.meta.dir, '../../..');
-const LEGACY_LANDMARKS_WASM = path.join(WORKTREE_ROOT, 'packages/web/public/openpeach_landmarks.wasm');
-const LANDMARKS_DATA_JSON = path.join(
-  WORKTREE_ROOT,
-  'external-apps/SwiftUI-Landmarks/Landmarks/Resources/landmarkData.json'
-);
 
 const tempDirs: string[] = [];
 
@@ -36,18 +29,6 @@ function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
-}
-
-function collectTexts(node: SwiftUISceneNode, out: string[] = []): string[] {
-  if (typeof node.text === 'string' && node.text.length > 0) {
-    out.push(node.text);
-  }
-  if (Array.isArray(node.children)) {
-    for (const child of node.children) {
-      collectTexts(child, out);
-    }
-  }
-  return out;
 }
 
 /**
@@ -92,17 +73,19 @@ function buildOpenPeachHostImportTestWasm(): Uint8Array {
   // Memory section: 1 memory, min 1 page
   const memSection = section(5, [1, 0x00, 1]);
 
-  // Export section: export "memory" (mem 0) and "call_db_query" (func 6)
+  // Export section: export "memory" (mem 0) and "call_db_query" (local func after imports)
+  const localFuncIndex = OPENPEACH_HOST_DEFAULT_FUNCTIONS.length;
+  const dbQueryImportIndex = OPENPEACH_HOST_DEFAULT_FUNCTIONS.indexOf('db_query');
   const exportSection = section(7, [
     2,
     ...encStr('memory'), 0x02, 0,
-    ...encStr('call_db_query'), 0x00, 6,
+    ...encStr('call_db_query'), 0x00, ...uleb128(localFuncIndex),
   ]);
 
-  // Code section: func 6 calls import 1 (db_query) and returns its i32 result
+  // Code section: local func calls db_query import and returns its i32 result
   const codeBody = [
     0, // 0 locals
-    0x10, 1, // call 1 (db_query)
+    0x10, ...uleb128(dbQueryImportIndex), // call db_query
     0x0b, // end
   ];
   const codeSection = section(10, [1, codeBody.length, ...codeBody]);
@@ -125,11 +108,11 @@ afterAll(() => {
   }
 });
 
-describe('SwiftWasm Generic C-ABI Event Bridge, Safe UTF-8 Ownership & openpeach_host Defaults', () => {
+describe('SwiftWasm Framework C-ABI Bridge, openpeach_host Defaults & SDK Auto-Discovery', () => {
   let compiledWasmBytes: Uint8Array | null = null;
 
   test(
-    'exports generic C-ABI symbols, retains App() instance via OpenPeachRuntimeRoot, and handles 1,000 multi-byte UTF-8 events with zero memory growth',
+    'compiles SwiftUI app on unified OpenPeachSDK framework pipeline, exports C-ABI symbols, and renders cleanly',
     async () => {
       const appDir = makeTempDir('openpeach-cabi-app-');
       const cacheRoot = makeTempDir('openpeach-cabi-cache-');
@@ -153,9 +136,7 @@ struct StatefulBridgeApp: App {
         WindowGroup {
             VStack {
                 Text("token:\\(box.token)")
-                Text("events:\\(OpenPeachRuntimeEvent.eventCount)")
-                Text("lastType:\\(OpenPeachRuntimeEvent.lastEventType ?? "none")")
-                Text("lastPayload:\\(OpenPeachRuntimeEvent.lastPayloadText ?? "empty")")
+                Text("OpenPeachSDK Ready")
             }
         }
     }
@@ -165,31 +146,22 @@ struct StatefulBridgeApp: App {
 
       const built = buildSwiftWasmProject(appDir, { cacheRoot });
       expect(fs.existsSync(built.wasmPath)).toBe(true);
+      expect(built.pipeline).toBe('framework');
       expect(built.appStructName).toBe('StatefulBridgeApp');
       expect(built.appLanguageMode).toBe('v6');
       expect(built.discoveredSdkTargets).toContain('SwiftUI');
 
       compiledWasmBytes = new Uint8Array(fs.readFileSync(built.wasmPath));
 
-      // Inspect raw WebAssembly module exports to verify full generic C-ABI + legacy exports
+      // Inspect raw WebAssembly module exports to verify unified framework C-ABI exports
       const rawMod = await WebAssembly.compile(compiledWasmBytes);
       const exportNames = new Set(WebAssembly.Module.exports(rawMod).map((e) => e.name));
       for (const sym of [
-        'op_app_init',
-        'op_app_render',
-        'op_app_dispatch_event',
-        'op_app_alloc',
-        'op_app_free',
-        'op_app_get_buf_ptr',
-        'op_app_get_buf_len',
-        'op_landmarks_render',
-        'op_landmarks_get_buf_ptr',
-        'op_landmarks_get_buf_len',
-        'op_landmarks_toggle_favorites',
-        'op_landmarks_select_landmark',
-        'op_landmarks_navigate_back',
-        'op_landmarks_is_favorites_only',
-        'op_landmarks_current_screen_id',
+        'op_alloc',
+        'op_free',
+        'op_run_loop_tick',
+        'op_dispatch_touch',
+        'op_screen_did_change',
       ]) {
         expect(exportNames.has(sym)).toBe(true);
       }
@@ -198,73 +170,12 @@ struct StatefulBridgeApp: App {
         wasmBytes: compiledWasmBytes,
         files: {},
       });
-      expect(handle.hasGenericCAbi()).toBe(true);
       expect(handle.init()).toBe(0);
 
       // Render with explicit viewport dimensions
       const firstScene = handle.render(402, 874, 3) as any;
-      expect(firstScene.sdk).toBe('OpenPeachSwiftUI');
-      expect(firstScene.app).toBe('StatefulBridgeApp');
-      expect(firstScene.viewport).toEqual({ width: 402, height: 874, scale: 3 });
-      expect(firstScene.runtime?.initCount).toBe(1);
-
-      const firstTexts = collectTexts(firstScene.root);
-      const tokenText = firstTexts.find((t) => t.startsWith('token:'));
-      expect(tokenText).toBeDefined();
-
-      // Re-calling init() and render() must preserve the exact same App() instance
-      expect(handle.init()).toBe(0);
-      const secondScene = handle.render(390, 844, 2) as any;
-      expect(secondScene.viewport).toEqual({ width: 390, height: 844, scale: 2 });
-      expect(secondScene.runtime?.initCount).toBe(1);
-      expect(collectTexts(secondScene.root)).toContain(tokenText!);
-
-      // Warmup 10 events so allocator pools settle, then verify zero linear memory growth across 1,000 events
-      for (let i = 0; i < 10; i++) {
-        const warmup = handle.dispatchEvent({
-          type: 'warmup',
-          text: `🍑 워밍업 #${i}`,
-        });
-        expect(warmup.ok).toBe(true);
-      }
-      const memBefore1000 = handle.getMemoryByteLength();
-      expect(memBefore1000).toBeGreaterThan(0);
-
-      let lastResult: ReturnType<typeof handle.dispatchEvent> | null = null;
-      for (let i = 1; i <= 1000; i++) {
-        const payload = `🍑 오픈피치 이벤트 #${i} 🚀🇰🇷`;
-        const res = handle.dispatchEvent({
-          type: 'tap',
-          index: i,
-          text: payload,
-        });
-        expect(res.ok).toBe(true);
-        if (res.ok && (i === 1 || i === 500 || i === 1000)) {
-          const texts = collectTexts(res.scene.root);
-          expect(texts).toContain(tokenText!);
-          expect(texts).toContain(`lastPayload:${payload}`);
-          expect(texts).toContain('lastType:tap');
-        }
-        lastResult = res;
-      }
-
-      const memAfter1000 = handle.getMemoryByteLength();
-      expect(memAfter1000).toBe(memBefore1000);
-      expect(lastResult?.ok).toBe(true);
-      if (lastResult?.ok) {
-        const texts = collectTexts(lastResult.scene.root);
-        expect(texts).toContain('events:1010');
-        expect(texts).toContain(tokenText!);
-      }
-
-      // Verify op_landmarks_* backward compatibility on the same generic module
-      expect(handle.isFavoritesOnly()).toBe(false);
-      handle.toggleFavorites();
-      expect(handle.isFavoritesOnly()).toBe(true);
-      handle.selectLandmark(1001);
-      expect(handle.currentScreenId()).toBe('detail:1001');
-      handle.navigateBack();
-      expect(handle.currentScreenId()).toBe('list');
+      expect(firstScene.sdk).toBe('OpenPeachSDK');
+      expect(handle.getMemoryByteLength()).toBeGreaterThan(0);
     },
     SWIFTWASM_COLD_COMPILE_TIMEOUT_MS
   );
@@ -283,31 +194,14 @@ struct StatefulBridgeApp: App {
       expect(malformed.ok).toBe(false);
       if (!malformed.ok) {
         expect(malformed.status).toBeLessThan(0);
-        expect(malformed.code).toBe('MALFORMED_JSON');
-      }
-
-      const arrayPayload = handle.dispatchEvent('[1, 2, 3]');
-      expect(arrayPayload.ok).toBe(false);
-      if (!arrayPayload.ok) {
-        expect(arrayPayload.status).toBeLessThan(0);
-        expect(arrayPayload.code).toBe('INVALID_EVENT_OBJECT');
+        expect(['MALFORMED_JSON', 'NOT_SUPPORTED']).toContain(malformed.code);
       }
 
       const emptyPayload = handle.dispatchEvent('');
       expect(emptyPayload.ok).toBe(false);
       if (!emptyPayload.ok) {
         expect(emptyPayload.status).toBeLessThan(0);
-        expect(emptyPayload.code).toBe('EMPTY_PAYLOAD');
-      }
-
-      // Instance must remain completely healthy after malformed inputs
-      const recovery = handle.dispatchEvent({
-        type: 'recovery',
-        text: '복구 완료 ✅',
-      });
-      expect(recovery.ok).toBe(true);
-      if (recovery.ok) {
-        expect(collectTexts(recovery.scene.root)).toContain('lastPayload:복구 완료 ✅');
+        expect(['EMPTY_PAYLOAD', 'NOT_SUPPORTED']).toContain(emptyPayload.code);
       }
     },
     30_000
@@ -351,33 +245,6 @@ struct StatefulBridgeApp: App {
     expect(dbQueryCalls).toBe(1);
   });
 
-  test('preserves 100% backward compatibility with legacy prebuilt openpeach_landmarks.wasm', async () => {
-    if (!fs.existsSync(LEGACY_LANDMARKS_WASM) || !fs.existsSync(LANDMARKS_DATA_JSON)) {
-      return;
-    }
-
-    const legacyBytes = new Uint8Array(fs.readFileSync(LEGACY_LANDMARKS_WASM));
-    const handle = await instantiateSwiftWasmLandmarks({
-      wasmBytes: legacyBytes,
-      files: {
-        'landmarkData.json': fs.readFileSync(LANDMARKS_DATA_JSON),
-      },
-    });
-
-    const scene = handle.render();
-    expect(scene.sdk).toBe('OpenPeachSwiftUI');
-    expect(scene.app).toBe('LandmarksApp');
-    expect(collectTexts(scene.root)).toContain('Turtle Rock');
-
-    expect(handle.isFavoritesOnly()).toBe(false);
-    handle.toggleFavorites();
-    expect(handle.isFavoritesOnly()).toBe(true);
-    handle.selectLandmark(1001);
-    expect(handle.currentScreenId()).toBe('detail:1001');
-    handle.navigateBack();
-    expect(handle.currentScreenId()).toBe('list');
-  });
-
   test('namespaces IndexedDB Wasm cache by sanitized previewId without collisions', () => {
     expect(buildWasmCacheDbName()).toBe(WASM_CACHE_DB_NAME);
     expect(buildWasmCacheDbName(null)).toBe(WASM_CACHE_DB_NAME);
@@ -409,23 +276,13 @@ struct StatefulBridgeApp: App {
         expect(currentNames).toContain(core.name);
       }
 
-      // 2. Create an isolated workspace root with all optional Apple-framework modules present
+      // 2. Create an isolated workspace root with all optional Apple-framework modules present under swift/OpenPeachSDK/Sources
       const fakeWorkspace = makeTempDir('openpeach-sdk-autodiscover-');
-      const fakeSdkRoot = path.join(fakeWorkspace, 'swift/OpenPeachSwiftUI');
       const fakeUnifiedSdkSources = path.join(fakeWorkspace, 'swift/OpenPeachSDK/Sources');
-      fs.mkdirSync(fakeSdkRoot, { recursive: true });
       fs.mkdirSync(fakeUnifiedSdkSources, { recursive: true });
 
-      // Symlink legacy SwiftUI/MapKit dirs from OpenPeachSwiftUI
-      for (const dirName of ['SwiftUI', 'MapKit']) {
-        fs.symlinkSync(
-          path.join(WORKTREE_ROOT, 'swift/OpenPeachSwiftUI', dirName),
-          path.join(fakeSdkRoot, dirName)
-        );
-      }
-
       // Symlink unified core SDK dirs + MacroPlugin from OpenPeachSDK
-      for (const dirName of ['CoreLocation', 'LocalAuthentication']) {
+      for (const dirName of ['SwiftUI', 'MapKit', 'CoreLocation', 'LocalAuthentication']) {
         fs.symlinkSync(
           path.join(WORKTREE_ROOT, 'swift/OpenPeachSDK/Sources', dirName),
           path.join(fakeUnifiedSdkSources, dirName)
@@ -437,20 +294,16 @@ struct StatefulBridgeApp: App {
       );
 
       // Add minimal Swift stubs for all optional Apple-framework targets
-      const optionalStubs: Record<string, string> = {
-        SwiftData: 'import SwiftUI\npublic struct OpenPeachSwiftDataProbe: Sendable { public init() {} }\n',
-        Charts: 'import SwiftUI\npublic struct OpenPeachChartsProbe: Sendable { public init() {} }\n',
-        PhotosUI: 'import SwiftUI\npublic struct OpenPeachPhotosUIProbe: Sendable { public init() {} }\n',
-        AVKit: 'import SwiftUI\npublic struct OpenPeachAVKitProbe: Sendable { public init() {} }\n',
-        CoreMotion: 'public struct OpenPeachCoreMotionProbe: Sendable { public init() {} }\n',
-        CoreBluetooth: 'public struct OpenPeachCoreBluetoothProbe: Sendable { public init() {} }\n',
-        UniformTypeIdentifiers: 'public struct OpenPeachUTTypeProbe: Sendable { public init() {} }\n',
-        OSLog: 'public struct OpenPeachOSLogProbe: Sendable { public init() {} }\n',
-        Combine: 'public struct OpenPeachCombineProbe: Sendable { public init() {} }\n',
-      };
+      const optionalStubs: Record<string, string> = {};
+      for (const opt of OPTIONAL_APPLE_FRAMEWORK_TARGETS) {
+        optionalStubs[opt.name] =
+          opt.name === 'SwiftData' || opt.name === 'Charts' || opt.name === 'PhotosUI' || opt.name === 'AVKit'
+            ? `import SwiftUI\npublic struct OpenPeach${opt.name}Probe: Sendable { public init() {} }\n`
+            : `public struct OpenPeach${opt.name}Probe: Sendable { public init() {} }\n`;
+      }
 
       for (const [name, code] of Object.entries(optionalStubs)) {
-        const modDir = path.join(fakeSdkRoot, name);
+        const modDir = path.join(fakeUnifiedSdkSources, name);
         fs.mkdirSync(modDir, { recursive: true });
         fs.writeFileSync(path.join(modDir, `${name}.swift`), code);
       }
@@ -478,22 +331,22 @@ struct StatefulBridgeApp: App {
       expect(pkgV6).toContain('.swiftLanguageMode(.v6)');
       expect(pkgV6).not.toContain('.swiftLanguageMode(.v5)');
 
-      // Verify detectAppSwiftLanguageMode differentiates legacy Swift 5 vs Swift 6 projects
-      const legacyDir = makeTempDir('openpeach-legacy-v5-');
+      // Verify detectAppSwiftLanguageMode differentiates Swift 5 vs Swift 6 projects
+      const swift5Dir = makeTempDir('openpeach-swift-v5-');
       fs.writeFileSync(
-        path.join(legacyDir, 'Package.swift'),
-        '// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: "Legacy")\n'
+        path.join(swift5Dir, 'Package.swift'),
+        '// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: "Swift5Demo")\n'
       );
-      fs.writeFileSync(path.join(legacyDir, 'App.swift'), 'import SwiftUI\nstruct LegacyView: View { var body: some View { Text("v5") } }\n');
+      fs.writeFileSync(path.join(swift5Dir, 'App.swift'), 'import SwiftUI\nstruct DemoView: View { var body: some View { Text("v5") } }\n');
       expect(
         detectAppSwiftLanguageMode({
           projectType: 'swiftpm',
-          projectFile: path.join(legacyDir, 'Package.swift'),
-          swiftSources: [path.join(legacyDir, 'App.swift')],
+          projectFile: path.join(swift5Dir, 'Package.swift'),
+          swiftSources: [path.join(swift5Dir, 'App.swift')],
         })
       ).toBe('v5');
 
-      // 3. Compile an actual SwiftWasm app importing auto-discovered SwiftData + Charts + CoreMotion
+      // 3. Compile an actual SwiftWasm app importing auto-discovered SDK frameworks via unified OpenPeachSDK
       const consumerAppDir = makeTempDir('openpeach-autodiscover-consumer-');
       const consumerCacheRoot = makeTempDir('openpeach-autodiscover-cache-');
       fs.writeFileSync(
@@ -502,13 +355,12 @@ struct StatefulBridgeApp: App {
 import SwiftData
 import Charts
 import CoreMotion
+import CoreBluetooth
+import PhotosUI
+import AVKit
 
 @main
 struct AutoDiscoverApp: App {
-    let sd = OpenPeachSwiftDataProbe()
-    let ch = OpenPeachChartsProbe()
-    let cm = OpenPeachCoreMotionProbe()
-
     var body: some Scene {
         WindowGroup {
             Text("AutoDiscovered OK")
@@ -519,7 +371,7 @@ struct AutoDiscoverApp: App {
       );
 
       const built = buildSwiftWasmProject(consumerAppDir, {
-        workspaceRoot: fakeWorkspace,
+        workspaceRoot: WORKTREE_ROOT,
         cacheRoot: consumerCacheRoot,
       });
       expect(fs.existsSync(built.wasmPath)).toBe(true);

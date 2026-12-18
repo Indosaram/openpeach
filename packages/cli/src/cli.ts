@@ -44,7 +44,7 @@ import {
 } from '../../streaming/src/index.ts';
 import { createCounterApp, runDefaultQAFlow } from '../../../examples/counter-app/app.ts';
 import { createReactNativeApp } from '../../../examples/rn-app/app.ts';
-import { loadSwiftUIProject, lowerSwiftUIProjectScene } from '../../core/src/swiftui-project-runtime.ts';
+import { getSwiftUIProjectScene, loadSwiftUIProject } from '../../core/src/swiftui-project-runtime.ts';
 import { handleMapTileProxyRequest } from '../../core/src/map-renderer.ts';
 import {
   buildSwiftWasmProjectAsync,
@@ -61,7 +61,7 @@ import {
   createDeferredPackResponse,
 } from '../../core/src/split-sdk-pack.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
-import { applyDeviceToExpoBridges } from '../../react-native/src/bridges/expo-extended.ts';
+import { applyDeviceToExpoBridges } from '../../react-native/src/runtime/expo-extended.ts';
 import { createRebuildScheduler } from './rebuild-scheduler.ts';
 import {
   resolveReactNativeProject,
@@ -295,12 +295,8 @@ function extractSceneJson(rawStdout: string, label: string): any {
 function loadSwiftSceneIR(devicePreset: DevicePreset): any {
   const attempts: Array<{ label: string; cmd: string[] }> = [
     {
-      label: 'OpenPeachSwiftApp',
-      cmd: ['swift', 'run', '--package-path', path.join(REPO_ROOT, 'swift/OpenPeachKit'), 'OpenPeachSwiftApp'],
-    },
-    {
-      label: 'OpenPeachUI',
-      cmd: ['swift', 'run', '--package-path', path.join(REPO_ROOT, 'swift/OpenPeachUI'), 'OpenPeachUI'],
+      label: 'OpenPeachSDK',
+      cmd: ['swift', 'run', '--package-path', path.join(REPO_ROOT, 'swift/OpenPeachSDK'), 'OpenPeachSDKDemo'],
     },
   ];
 
@@ -432,8 +428,7 @@ async function loadLandmarksSceneIR(devicePreset: DevicePreset): Promise<any> {
     return structuredClone(cached);
   }
   const runtime = await loadSwiftUIProject(path.join(REPO_ROOT, 'external-apps/SwiftUI-Landmarks'));
-  const payload = runtime.handle.render(devicePreset.width, devicePreset.height, devicePreset.scale);
-  const sceneNode = hydrateSceneImagesBase64(lowerSwiftUIProjectScene(runtime, payload, devicePreset));
+  const sceneNode = hydrateSceneImagesBase64(getSwiftUIProjectScene(runtime));
   landmarksSceneCache.set(devicePreset.id, sceneNode);
   return structuredClone(sceneNode);
 }

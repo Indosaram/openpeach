@@ -18,7 +18,6 @@ import {
   instantiateSwiftWasmLandmarks,
   renderSceneWithSkia,
 } from '../../core/src/index.ts';
-import { lowerSwiftUIScene } from '../../core/src/swiftui-engine.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
 import { createManualFrameDriver, setAnimationFrameDriver } from '../../react-native/src/index.ts';
 import { installDepsWithoutDirtyTree, overlayMatchesSource } from '../../../benchmarks/setup-external-apps.ts';
@@ -91,14 +90,31 @@ async function renderSwiftUI(manifest: HeldoutManifest, absAppDir: string, outPn
   for (const [k, filePath] of Object.entries(built.resourceFiles ?? {})) {
     if (!(k in files)) files[k] = new Uint8Array(fs.readFileSync(filePath));
   }
-  const handle = await instantiateSwiftWasmLandmarks({ wasmBytes: new Uint8Array(fs.readFileSync(built.wasmPath)), files });
-  const scene = lowerSwiftUIScene(handle.render(), {
-    width: logicalWidth,
-    height: logicalHeight,
-    resolveImage: createXcassetsImageResolver(findXcassetsDir(absAppDir)),
-  });
+  const resolveImage = createXcassetsImageResolver(findXcassetsDir(absAppDir));
   const restoreMeasurer = await installSkiaTextMeasurer();
   try {
+    const handle = await instantiateSwiftWasmLandmarks({
+      wasmBytes: new Uint8Array(fs.readFileSync(built.wasmPath)),
+      files,
+      device: 'iphone-17-pro',
+      resolveImageInfo: (name) => {
+        const hit = resolveImage(name);
+        if (!hit) return null;
+        return {
+          width: hit.intrinsicWidth ?? 0,
+          height: hit.intrinsicHeight ?? 0,
+          scale: 1,
+          imagePath: hit.imagePath,
+        };
+      },
+    });
+    if (handle.getCommitApplier().sequence === 0) {
+      handle.runLoopTick();
+    }
+    const scene = handle.getCommitScene();
+    if (!scene) {
+      throw new Error(`SwiftUI framework app committed empty scene tree (${absAppDir})`);
+    }
     const layout = computeLayout(scene, { x: 0, y: 0, width: logicalWidth, height: logicalHeight });
     const rendered = await renderSceneWithSkia(layout, {
       width: logicalWidth,

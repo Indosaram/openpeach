@@ -49,19 +49,14 @@ import { detectAndroidProject, detectTauriProject } from '../project-adapter.ts'
 import {
   createCommunityStubFallbackPlugin,
   createProjectResolverPlugin,
-  EXPO_CORE_BRIDGE_PATH,
-  EXPO_EXTENDED_BRIDGE_PATH,
-  EXPO_ROUTER_BRIDGE_PATH,
-  GESTURE_HANDLER_BRIDGE_PATH,
-  getImplementedBridgeEntry,
   ProjectResolutionError,
-  REANIMATED_BRIDGE_PATH,
   resolveReactNativeProject,
-  STORAGE_BRIDGE_PATH,
-  SVG_BRIDGE_PATH,
-  type ImplementedBridgeRegistryEntry,
   type ResolvedReactNativeProject,
 } from '../../../react-native/src/index.ts';
+import {
+  resolveTurboExpoModuleBinding,
+  type TurboExpoModuleBinding,
+} from '../../../react-native/src/turbomodule-resolver.ts';
 
 export const BUILD_USAGE =
   'Usage: openpeach build <project-dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>]';
@@ -334,20 +329,20 @@ function writeHashedFile(
 }
 
 function resolveBridgeHostKey(entrypoint: string): string | null {
-  const normalized = path.resolve(entrypoint);
-  if (normalized === path.resolve(EXPO_CORE_BRIDGE_PATH)) return '__bridge__:expo-core';
-  if (normalized === path.resolve(STORAGE_BRIDGE_PATH)) return '__bridge__:storage';
-  if (normalized === path.resolve(EXPO_ROUTER_BRIDGE_PATH)) return '__bridge__:expo-router';
-  if (normalized === path.resolve(REANIMATED_BRIDGE_PATH)) return '__bridge__:reanimated';
-  if (normalized === path.resolve(GESTURE_HANDLER_BRIDGE_PATH)) return '__bridge__:gesture-handler';
-  if (normalized === path.resolve(SVG_BRIDGE_PATH)) return '__bridge__:svg';
-  if (normalized === path.resolve(EXPO_EXTENDED_BRIDGE_PATH)) return '__bridge__:expo-extended';
-  if (normalized.endsWith(`${path.sep}mock-bus.ts`)) return '__bridge__:mock-bus';
+  const base = path.basename(entrypoint);
+  if (base === 'expo-core.ts') return '__bridge__:expo-core';
+  if (base === 'storage.ts') return '__bridge__:storage';
+  if (base === 'expo-router.ts') return '__bridge__:expo-router';
+  if (base === 'reanimated.ts') return '__bridge__:reanimated';
+  if (base === 'gesture-handler.ts') return '__bridge__:gesture-handler';
+  if (base === 'svg.ts') return '__bridge__:svg';
+  if (base === 'expo-extended.ts') return '__bridge__:expo-extended';
+  if (base === 'mock-bus.ts') return '__bridge__:mock-bus';
   return null;
 }
 
-function generateBrowserHostBridgeShim(entry: ImplementedBridgeRegistryEntry): string {
-  const hostKey = resolveBridgeHostKey(entry.entrypoint);
+function generateBrowserHostBridgeShim(entry: TurboExpoModuleBinding): string {
+  const hostKey = resolveBridgeHostKey(entry.hostModulePath);
   if (!hostKey) {
     return `export default {};\n`;
   }
@@ -409,7 +404,7 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
         if (args.path === 'react-native' || args.path === '@openpeach/react-native') {
           return { path: args.path, namespace: 'openpeach-browser-host-rn' };
         }
-        const bridgeEntry = getImplementedBridgeEntry(args.path);
+        const bridgeEntry = resolveTurboExpoModuleBinding(args.path);
         if (bridgeEntry) {
           return { path: bridgeEntry.packageName, namespace: 'openpeach-browser-host-bridge' };
         }
@@ -448,7 +443,7 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
       }));
 
       build.onLoad({ filter: /.*/, namespace: 'openpeach-browser-host-bridge' }, (args) => {
-        const entry = getImplementedBridgeEntry(args.path);
+        const entry = resolveTurboExpoModuleBinding(args.path);
         if (!entry) return undefined;
         return {
           contents: generateBrowserHostBridgeShim(entry),
@@ -559,19 +554,45 @@ export function createBrowserRuntimeSplitPlugin(
     setup(build) {
       build.onResolve({ filter: /^\.\/ffi(\.ts)?$/ }, () => ({ path: ffiShim }));
       build.onResolve({ filter: /^node:fs$/ }, () => ({ path: fsShim }));
+      build.onResolve({ filter: /^node:module$/ }, () => ({
+        path: 'node-module-stub',
+        namespace: 'browser-node-stub',
+      }));
+      build.onResolve({ filter: /native-package-builder(\.ts)?$/ }, () => ({
+        path: 'native-package-builder-stub',
+        namespace: 'browser-node-stub',
+      }));
+      build.onResolve({ filter: /swiftui-project-scanner(\.ts)?$/ }, () => ({
+        path: 'swiftui-project-scanner-stub',
+        namespace: 'browser-node-stub',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'browser-node-stub' }, (args) => {
+        if (args.path === 'node-module-stub') {
+          return {
+            contents: `export const createRequire = () => { throw new Error('createRequire unavailable in browser'); };`,
+            loader: 'js',
+          };
+        }
+        if (args.path === 'native-package-builder-stub') {
+          return {
+            contents: `export const createWasmJsiHostImports = () => ({ imports: {}, bindInstance: () => {}, getHandleStats: () => ({ objects: 0, strings: 0, hostFunctions: 0 }) });`,
+            loader: 'js',
+          };
+        }
+        return {
+          contents: `export {};`,
+          loader: 'js',
+        };
+      });
 
       if (mode === 'rn') {
-        // RN/Expo static exports exclude SwiftWasm host, SwiftData, and SwiftUI engine code
+        // RN/Expo static exports exclude SwiftWasm host and SwiftData code
         build.onResolve({ filter: /swiftwasm-runtime(\.ts)?$/ }, () => ({
           path: 'swiftwasm-runtime-stub',
           namespace: 'openpeach-rn-only-stub',
         }));
         build.onResolve({ filter: /swiftdata-host(\.ts)?$/ }, () => ({
           path: 'swiftdata-host-stub',
-          namespace: 'openpeach-rn-only-stub',
-        }));
-        build.onResolve({ filter: /swiftui-engine(\.ts)?$/ }, () => ({
-          path: 'swiftui-engine-stub',
           namespace: 'openpeach-rn-only-stub',
         }));
 
@@ -591,23 +612,15 @@ export function createBrowserRuntimeSplitPlugin(
               loader: 'js',
             };
           }
-          if (args.path === 'swiftdata-host-stub') {
-            return {
-              contents: `
-                export class SwiftDataHostStore {
-                  constructor() {}
-                  createImports() { return {}; }
-                  exec() { return ''; }
-                  query() { return '[]'; }
-                  reset() {}
-                }
-              `,
-              loader: 'js',
-            };
-          }
           return {
             contents: `
-              export const lowerSwiftUIScene = () => ({ type: 'View', children: [] });
+              export class SwiftDataHostStore {
+                constructor() {}
+                createImports() { return {}; }
+                exec() { return ''; }
+                query() { return '[]'; }
+                reset() {}
+              }
             `,
             loader: 'js',
           };
@@ -679,12 +692,24 @@ export function createBrowserRuntimeSplitPlugin(
               loader: 'js',
             };
           }
-          if (args.path.includes('reconciler')) {
+          if (args.path.includes('reconciler') || args.path.includes('fabric-renderer')) {
             return {
               contents: `
                 export const createOpenPeachRoot = () => {
                   throw new Error('React Native reconciler excluded from SwiftUI static bundle');
                 };
+                export const createFabricRoot = () => {
+                  throw new Error('React Native reconciler excluded from SwiftUI static bundle');
+                };
+              `,
+              loader: 'js',
+            };
+          }
+          if (args.path.includes('expo-extended')) {
+            return {
+              contents: `
+                export const applyDeviceToExpoBridges = () => {};
+                export default {};
               `,
               loader: 'js',
             };
@@ -696,6 +721,7 @@ export function createBrowserRuntimeSplitPlugin(
               export const jsxDEV = () => null;
               export const Fragment = Symbol.for('react.fragment');
               export const createElement = () => null;
+              export const setWindowDimensions = () => {};
               export default {};
             `,
             loader: 'js',
@@ -706,7 +732,7 @@ export function createBrowserRuntimeSplitPlugin(
       build.onResolve(
         {
           filter:
-            /^\.\/(rn-runner|bundler|native-module-compiler|project-resolver|bridges\/registry)\.ts$/,
+            /^\.\/(rn-runner|bundler|native-module-compiler|project-resolver|turbomodule-resolver)\.ts$/,
         },
         (args) => {
           if (args.importer === rnIndexPath) {

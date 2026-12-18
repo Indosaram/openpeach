@@ -2282,7 +2282,10 @@ function drawNodeText(
             : undefined;
         const isSingleLineClip =
           effectiveMaxLines === 1 &&
-          (style.ellipsis === '' || node.props?.lineBreakMode === 2);
+          (style.ellipsis === '' || node.props?.lineBreakMode === 2) &&
+          style.textAlign !== 'center' &&
+          style.textAlign !== 'right' &&
+          style.textAlign !== 'end';
         const ctWidthPt = isSingleLineClip
           ? Math.min(Math.floor(4096 / renderScale), Math.max(innerW, 1300))
           : innerW;

@@ -38,7 +38,7 @@ import {
   type ExtrapolationConfig,
   type ExtrapolationType,
   type SharedValue,
-} from './bridges/reanimated.ts';
+} from './runtime/reanimated.ts';
 import type { ReanimatedWorkletRuntime } from './reanimated-worklet-runtime.ts';
 
 export type ReanimatedLayerProperty =

@@ -843,6 +843,40 @@ private struct VerticalSizeClassKey: EnvironmentKey {
     static let defaultValue: UserInterfaceSizeClass? = .regular
 }
 
+public enum ScenePhase: Int, Comparable, Equatable, Hashable, Sendable {
+    case background = 0
+    case inactive = 1
+    case active = 2
+
+    public static func < (lhs: ScenePhase, rhs: ScenePhase) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+private struct ScenePhaseKey: EnvironmentKey {
+    static let defaultValue: ScenePhase = .active
+}
+
+private struct AccessibilityDifferentiateWithoutColorKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct AccessibilityVoiceOverEnabledKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct AccessibilityReduceMotionKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct AccessibilityReduceTransparencyKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct AccessibilityEnabledKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
 public typealias EnvironmentValues = _OpenPeachEnvironmentValues
 
 public struct _OpenPeachEnvironmentValues {
@@ -861,6 +895,18 @@ public struct _OpenPeachEnvironmentValues {
     }
 
     internal func environmentObject<T: ObservableObject>(ofType type: T.Type = T.self) -> T? {
+        objects[ObjectIdentifier(type)] as? T
+    }
+
+    internal mutating func setObservableObject<T: AnyObject & Observable>(_ object: T?) {
+        if let object {
+            objects[ObjectIdentifier(T.self)] = object
+        } else {
+            objects.removeValue(forKey: ObjectIdentifier(T.self))
+        }
+    }
+
+    internal func observableObject<T: AnyObject & Observable>(ofType type: T.Type = T.self) -> T? {
         objects[ObjectIdentifier(type)] as? T
     }
 
@@ -932,6 +978,36 @@ public struct _OpenPeachEnvironmentValues {
     public var requestReview: RequestReviewAction {
         get { self[RequestReviewKey.self] }
         set { self[RequestReviewKey.self] = newValue }
+    }
+
+    public var scenePhase: ScenePhase {
+        get { self[ScenePhaseKey.self] }
+        set { self[ScenePhaseKey.self] = newValue }
+    }
+
+    public var accessibilityDifferentiateWithoutColor: Bool {
+        get { self[AccessibilityDifferentiateWithoutColorKey.self] }
+        set { self[AccessibilityDifferentiateWithoutColorKey.self] = newValue }
+    }
+
+    public var accessibilityVoiceOverEnabled: Bool {
+        get { self[AccessibilityVoiceOverEnabledKey.self] }
+        set { self[AccessibilityVoiceOverEnabledKey.self] = newValue }
+    }
+
+    public var accessibilityReduceMotion: Bool {
+        get { self[AccessibilityReduceMotionKey.self] }
+        set { self[AccessibilityReduceMotionKey.self] = newValue }
+    }
+
+    public var accessibilityReduceTransparency: Bool {
+        get { self[AccessibilityReduceTransparencyKey.self] }
+        set { self[AccessibilityReduceTransparencyKey.self] = newValue }
+    }
+
+    public var accessibilityEnabled: Bool {
+        get { self[AccessibilityEnabledKey.self] }
+        set { self[AccessibilityEnabledKey.self] = newValue }
     }
 }
 
@@ -1511,22 +1587,61 @@ public extension View {
 }
 
 internal final class _EnvironmentBox<Value>: @unchecked Sendable {
-    var value: Value
-    init(_ value: Value) { self.value = value }
+    var value: Value?
+    init(_ value: Value?) { self.value = value }
+}
+
+@propertyWrapper
+@dynamicMemberLookup
+public struct Bindable<Value: AnyObject & Observable> {
+    public var wrappedValue: Value
+
+    public init(wrappedValue: Value) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public init(_ wrappedValue: Value) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public var projectedValue: Bindable<Value> { self }
+
+    public subscript<Subject>(dynamicMember keyPath: ReferenceWritableKeyPath<Value, Subject>) -> Binding<Subject> {
+        nonisolated(unsafe) let object = self.wrappedValue
+        nonisolated(unsafe) let kp = keyPath
+        return Binding<Subject>(
+            get: { object[keyPath: kp] },
+            set: { object[keyPath: kp] = $0 }
+        )
+    }
 }
 
 @propertyWrapper
 public struct Environment<Value>: _OpenPeachDynamicProperty {
-    private let keyPath: KeyPath<EnvironmentValues, Value>
+    private let _resolver: @Sendable (EnvironmentValues) -> Value?
     private let _box: _EnvironmentBox<Value>
 
     public init(_ keyPath: KeyPath<EnvironmentValues, Value>) {
-        self.keyPath = keyPath
+        nonisolated(unsafe) let kp = keyPath
+        self._resolver = { env in env[keyPath: kp] }
         self._box = _EnvironmentBox(EnvironmentValues()[keyPath: keyPath])
     }
 
+    public init(_ objectType: Value.Type) where Value: AnyObject & Observable {
+        self._resolver = { env in env.observableObject(ofType: Value.self) }
+        self._box = _EnvironmentBox(nil)
+    }
+
+    public init<T: AnyObject & Observable>(_ objectType: T.Type) where Value == T? {
+        self._resolver = { env in env.observableObject(ofType: T.self) }
+        self._box = _EnvironmentBox(nil as T?)
+    }
+
     public var wrappedValue: Value {
-        _box.value
+        if let v = _box.value {
+            return v
+        }
+        fatalError("No Observable object of type \(Value.self) found in EnvironmentValues. A View.environment(_:) for \(Value.self) may be missing as an ancestor of this view.")
     }
 
     @MainActor
@@ -1539,6 +1654,68 @@ public struct Environment<Value>: _OpenPeachDynamicProperty {
         _ = store
         _ = key
         _ = onInvalidate
-        _box.value = environment[keyPath: keyPath]
+        if let resolved = _resolver(environment) {
+            _box.value = resolved
+        }
     }
 }
+
+// MARK: - Combine onReceive & Timer.publish
+
+public extension View {
+    func onReceive<P: Combine.Publisher>(
+        _ publisher: P,
+        perform action: @escaping (P.Output) -> Void
+    ) -> Self where P.Failure == Never {
+        _ = (publisher, action)
+        return self
+    }
+}
+
+#if !os(macOS)
+public struct OpenPeachTimerRunLoopMode: Sendable {
+    public static let common = OpenPeachTimerRunLoopMode()
+    public static let `default` = OpenPeachTimerRunLoopMode()
+    public init() {}
+}
+
+public struct OpenPeachTimerPublisher: Combine.ConnectablePublisher, Sendable {
+    public typealias Output = Date
+    public typealias Failure = Never
+
+    public let interval: TimeInterval
+    public let tolerance: TimeInterval?
+
+    public init(interval: TimeInterval, tolerance: TimeInterval? = nil) {
+        self.interval = interval
+        self.tolerance = tolerance
+    }
+
+    public func receive<S: Combine.Subscriber>(subscriber: S) where S.Input == Date, S.Failure == Never {
+        let sub = _EmptyTimerSubscription()
+        subscriber.receive(subscription: sub)
+    }
+
+    public func connect() -> Combine.Cancellable {
+        Combine.AnyCancellable {}
+    }
+
+    private final class _EmptyTimerSubscription: Combine.Subscription {
+        func request(_ demand: Combine.Subscribers.Demand) { _ = demand }
+        func cancel() {}
+    }
+}
+
+public extension Foundation.Timer {
+    static func publish(
+        every interval: TimeInterval,
+        tolerance: TimeInterval? = nil,
+        on runLoop: OpenPeachRunLoop,
+        in mode: OpenPeachTimerRunLoopMode
+    ) -> OpenPeachTimerPublisher {
+        _ = (runLoop, mode)
+        return OpenPeachTimerPublisher(interval: interval, tolerance: tolerance)
+    }
+}
+#endif
+

@@ -6,7 +6,7 @@
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./reconciler": "./src/reconciler.ts"
+    "./fabric": "./src/fabric-renderer.ts"
   },
   "scripts": {
     "test": "bun test test/react-native.test.ts"

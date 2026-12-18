@@ -621,19 +621,30 @@ open class UINavigationBar: UIView {
         container.isUserInteractionEnabled = item.isEnabled
         container.alpha = item.isEnabled ? 1.0 : 0.4
 
-        let label = UILabel()
-        label.text = item.title ?? ""
-        label.font = item.style == .done
-            ? .systemFont(ofSize: 17, weight: .semibold)
-            : .systemFont(ofSize: 17, weight: .regular)
-        label.textColor = item.tintColor ?? tintColor
-        label.numberOfLines = 1
-        let fitted = label.sizeThatFits(CGSize(width: 200, height: Self.standardHeight))
-        let w = item.width > 0 ? item.width : max(28, fitted.width + 8)
-        let h = Self.standardHeight
-        label.frame = CGRect(x: 4, y: (h - fitted.height) / 2, width: w - 8, height: fitted.height)
-        container.frame = CGRect(x: 0, y: 0, width: w, height: h)
-        container.addSubview(label)
+        if let img = item.image {
+            let side: CGFloat = 44
+            container.frame = CGRect(x: 0, y: 0, width: side, height: side)
+            let iv = UIImageView(image: img)
+            iv.tintColor = item.tintColor ?? tintColor
+            iv.contentMode = .scaleAspectFit
+            let iconSide: CGFloat = 20
+            iv.frame = CGRect(x: (side - iconSide) / 2, y: (side - iconSide) / 2, width: iconSide, height: iconSide)
+            container.addSubview(iv)
+        } else {
+            let label = UILabel()
+            label.text = item.title ?? ""
+            label.font = item.style == .done
+                ? .systemFont(ofSize: 17, weight: .semibold)
+                : .systemFont(ofSize: 17, weight: .regular)
+            label.textColor = item.tintColor ?? tintColor
+            label.numberOfLines = 1
+            let fitted = label.sizeThatFits(CGSize(width: 200, height: Self.standardHeight))
+            let w = item.width > 0 ? item.width : max(28, fitted.width + 8)
+            let h = Self.standardHeight
+            label.frame = CGRect(x: 4, y: (h - fitted.height) / 2, width: w - 8, height: fitted.height)
+            container.frame = CGRect(x: 0, y: 0, width: w, height: h)
+            container.addSubview(label)
+        }
 
         let tap = UITapGestureRecognizer { [weak item] _ in
             item?.performAction()
@@ -705,7 +716,7 @@ open class UINavigationBar: UIView {
             let fitted = largeTitleLabel.sizeThatFits(CGSize(width: max(0, w - 32), height: largeAreaH))
             largeTitleLabel.frame = CGRect(
                 x: 16,
-                y: barRowH + max(0, (largeAreaH - fitted.height) / 2),
+                y: barRowH + max(0, (largeAreaH - fitted.height) / 2) + 3,
                 width: max(0, w - 32),
                 height: fitted.height
             )

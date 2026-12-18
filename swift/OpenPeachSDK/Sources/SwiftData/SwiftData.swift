@@ -1,5 +1,8 @@
 @_exported import Foundation
 import SwiftUI
+#if os(WASI)
+import WASILibc
+#endif
 
 // MARK: - Schema Options & SwiftData Macros
 
@@ -288,20 +291,39 @@ public extension PersistentModel {
     }
 }
 
-// MARK: - Predicate, SortDescriptor & FetchDescriptor
+// MARK: - Errors, Predicate, SortDescriptor & FetchDescriptor
+
+public enum SwiftDataError: Error, Equatable, Sendable {
+    case invalidFilter(String)
+    case persistenceFailure(String)
+    case modelNotFound(String)
+}
 
 public struct Predicate<T>: @unchecked Sendable {
     private let evaluator: (T) -> Bool
     public let sourceExpression: String?
+    public let rawFilterJSON: String?
 
     public init(_ evaluator: @escaping (T) -> Bool) {
         self.evaluator = evaluator
         self.sourceExpression = nil
+        self.rawFilterJSON = nil
     }
 
-    public init(evaluate: @escaping (T) -> Bool, sourceExpression: String? = nil) {
+    public init(
+        evaluate: @escaping (T) -> Bool,
+        sourceExpression: String? = nil,
+        rawFilterJSON: String? = nil
+    ) {
         self.evaluator = evaluate
         self.sourceExpression = sourceExpression
+        self.rawFilterJSON = rawFilterJSON
+    }
+
+    public init(rawFilterJSON: String) {
+        self.evaluator = { _ in true }
+        self.sourceExpression = nil
+        self.rawFilterJSON = rawFilterJSON
     }
 
     public func evaluate(_ value: T) -> Bool {
@@ -309,18 +331,22 @@ public struct Predicate<T>: @unchecked Sendable {
     }
 }
 
-public enum SortOrder: Equatable, Hashable, Sendable {
-    case forward
-    case reverse
+public enum SortOrder: String, Equatable, Hashable, Sendable {
+    case forward = "asc"
+    case reverse = "desc"
 }
 
 public struct SortDescriptor<Compared>: @unchecked Sendable {
+    public let propertyName: String?
+    public let order: SortOrder
     private let comparator: (Compared, Compared) -> ComparisonResult
 
     public init<Value: Comparable>(
         _ keyPath: KeyPath<Compared, Value>,
         order: SortOrder = .forward
     ) {
+        self.propertyName = nil
+        self.order = order
         self.comparator = { lhs, rhs in
             let lv = lhs[keyPath: keyPath]
             let rv = rhs[keyPath: keyPath]
@@ -334,6 +360,12 @@ public struct SortDescriptor<Compared>: @unchecked Sendable {
         }
     }
 
+    public init(property: String, order: SortOrder = .forward) {
+        self.propertyName = property
+        self.order = order
+        self.comparator = { _, _ in .orderedSame }
+    }
+
     public func compare(_ lhs: Compared, _ rhs: Compared) -> ComparisonResult {
         comparator(lhs, rhs)
     }
@@ -344,13 +376,146 @@ public struct FetchDescriptor<T: PersistentModel> {
     public var sortBy: [SortDescriptor<T>]
     public var fetchLimit: Int?
     public var fetchOffset: Int?
+    public var rawFilterJSON: String?
 
     public init(
         predicate: Predicate<T>? = nil,
-        sortBy: [SortDescriptor<T>] = []
+        sortBy: [SortDescriptor<T>] = [],
+        fetchLimit: Int? = nil,
+        fetchOffset: Int? = nil,
+        rawFilterJSON: String? = nil
     ) {
         self.predicate = predicate
         self.sortBy = sortBy
+        self.fetchLimit = fetchLimit
+        self.fetchOffset = fetchOffset
+        self.rawFilterJSON = rawFilterJSON ?? predicate?.rawFilterJSON
+    }
+}
+
+// MARK: - WASI openpeach_host Bridge (db_exec / db_query)
+
+private final class NativeInMemorySwiftDataFallback: @unchecked Sendable {
+    static let shared = NativeInMemorySwiftDataFallback()
+    private var tables: [String: [String: [String: Any]]] = [:]
+
+    func exec(_ payload: [String: Any]) -> [String: Any] {
+        let op = payload["op"] as? String ?? ""
+        let entity = payload["entity"] as? String ?? ""
+        switch op {
+        case "upsert":
+            guard let id = payload["id"] as? String, !entity.isEmpty else {
+                return ["ok": false, "code": "INVALID_UPSERT", "error": "Missing entity or id"]
+            }
+            let props = payload["properties"] as? [String: Any] ?? [:]
+            var table = tables[entity] ?? [:]
+            table[id] = props
+            tables[entity] = table
+            return ["ok": true, "affected": 1]
+        case "delete":
+            guard let id = payload["id"] as? String, !entity.isEmpty else {
+                return ["ok": true, "affected": 0]
+            }
+            let existed = tables[entity]?.removeValue(forKey: id) != nil
+            return ["ok": true, "affected": existed ? 1 : 0]
+        case "clear":
+            if entity.isEmpty {
+                tables.removeAll()
+            } else {
+                tables[entity]?.removeAll()
+            }
+            return ["ok": true, "affected": 1]
+        default:
+            return ["ok": true, "affected": 0]
+        }
+    }
+
+    func query(_ payload: [String: Any]) -> [String: Any] {
+        if let rawFilter = payload["rawFilterJSON"] as? String, !rawFilter.isEmpty {
+            guard let filterData = rawFilter.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: filterData)) is [String: Any] else {
+                return [
+                    "ok": false,
+                    "code": "INVALID_FILTER",
+                    "error": "Corrupted or invalid filter JSON payload"
+                ]
+            }
+        }
+        let entity = payload["entity"] as? String ?? ""
+        let table = tables[entity] ?? [:]
+        let rows: [[String: Any]] = table.keys.sorted().map { id in
+            [
+                "id": id,
+                "entity": entity,
+                "properties": table[id] ?? [:]
+            ]
+        }
+        return ["ok": true, "rows": rows]
+    }
+}
+
+private enum SwiftDataHostBridge {
+    private static func callHost(isQuery: Bool, payload: [String: Any]) -> [String: Any] {
+        #if os(WASI)
+        guard let reqData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return ["ok": false, "code": "ENCODE_ERROR", "error": "Failed to serialize SwiftData request"]
+        }
+        let hostPath = isQuery ? "/.openpeach_host/db_query" : "/.openpeach_host/db_exec"
+        let fd = hostPath.withCString { cPath in
+            WASILibc.open(cPath, WASILibc.O_RDWR)
+        }
+        guard fd >= 0 else {
+            return isQuery
+                ? NativeInMemorySwiftDataFallback.shared.query(payload)
+                : NativeInMemorySwiftDataFallback.shared.exec(payload)
+        }
+        defer { _ = WASILibc.close(fd) }
+
+        let reqBytes = Array(reqData)
+        let written: Int = reqBytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return WASILibc.write(fd, base, reqBytes.count)
+        }
+        if written < 0 {
+            return ["ok": false, "code": "HOST_WRITE_ERROR", "error": "Failed to write to openpeach_host"]
+        }
+
+        var responseData = Data()
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let nRead: Int = chunk.withUnsafeMutableBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return WASILibc.read(fd, base, 8192)
+            }
+            if nRead <= 0 {
+                break
+            }
+            responseData.append(contentsOf: chunk.prefix(nRead))
+        }
+
+        if responseData.isEmpty {
+            return isQuery
+                ? NativeInMemorySwiftDataFallback.shared.query(payload)
+                : NativeInMemorySwiftDataFallback.shared.exec(payload)
+        }
+
+        if let decoded = (try? JSONSerialization.jsonObject(with: responseData)) as? [String: Any] {
+            return decoded
+        }
+        return ["ok": false, "code": "DECODE_ERROR", "error": "Invalid JSON returned by openpeach_host"]
+        #else
+        return isQuery
+            ? NativeInMemorySwiftDataFallback.shared.query(payload)
+            : NativeInMemorySwiftDataFallback.shared.exec(payload)
+        #endif
+    }
+
+    static func exec(_ payload: [String: Any]) -> [String: Any] {
+        callHost(isQuery: false, payload: payload)
+    }
+
+    static func query(_ payload: [String: Any]) -> [String: Any] {
+        callHost(isQuery: true, payload: payload)
     }
 }
 
@@ -419,38 +584,115 @@ public struct ModelConfiguration: @unchecked Sendable {
 
 public final class ModelContext: @unchecked Sendable {
     public let container: ModelContainer
-    private var recordsByEntity: [String: [PersistentIdentifier: any PersistentModel]] = [:]
-    private var insertionOrderByEntity: [String: [PersistentIdentifier]] = [:]
+    public var autosaveEnabled: Bool = true
+    private var trackedModels: [PersistentIdentifier: any PersistentModel] = [:]
 
     public init(_ container: ModelContainer) {
         self.container = container
     }
 
     public func insert<T: PersistentModel>(_ model: T) {
-        let entity = T.entityName
         model.modelContext = self
-        if recordsByEntity[entity]?[model.persistentModelID] == nil {
-            insertionOrderByEntity[entity, default: []].append(model.persistentModelID)
+        trackedModels[model.persistentModelID] = model
+        if autosaveEnabled {
+            _ = persistModel(model)
         }
-        recordsByEntity[entity, default: [:]][model.persistentModelID] = model
     }
 
     public func delete<T: PersistentModel>(_ model: T) {
-        let entity = T.entityName
-        recordsByEntity[entity]?.removeValue(forKey: model.persistentModelID)
-        insertionOrderByEntity[entity]?.removeAll { $0 == model.persistentModelID }
+        delete(id: model.persistentModelID)
         model.modelContext = nil
     }
 
-    public func save() throws {}
+    public func delete(id persistentID: PersistentIdentifier) {
+        trackedModels.removeValue(forKey: persistentID)
+        _ = SwiftDataHostBridge.exec([
+            "op": "delete",
+            "entity": persistentID.entityName,
+            "id": persistentID.id
+        ])
+    }
 
-    public func notifyModelMutated(_ model: any PersistentModel, propertyName: String) {}
+    public func delete<T: PersistentModel>(
+        model: T.Type,
+        where predicate: Predicate<T>? = nil
+    ) throws {
+        let matches = try fetch(FetchDescriptor<T>(predicate: predicate))
+        for item in matches {
+            delete(item)
+        }
+    }
+
+    public func save() throws {
+        for (_, model) in trackedModels {
+            let resp = persistModel(model)
+            if (resp["ok"] as? Bool) == false {
+                let errMsg = resp["error"] as? String ?? "Failed to save model"
+                throw SwiftDataError.persistenceFailure(errMsg)
+            }
+        }
+    }
+
+    public func notifyModelMutated(_ model: any PersistentModel, propertyName: String) {
+        _ = propertyName
+        trackedModels[model.persistentModelID] = model
+        if autosaveEnabled {
+            _ = persistModel(model)
+        }
+    }
+
+    @discardableResult
+    private func persistModel(_ model: any PersistentModel) -> [String: Any] {
+        return SwiftDataHostBridge.exec([
+            "op": "upsert",
+            "entity": model.persistentModelID.entityName,
+            "id": model.persistentModelID.id,
+            "properties": model.encodeModelProperties()
+        ])
+    }
 
     public func fetch<T: PersistentModel>(_ descriptor: FetchDescriptor<T> = FetchDescriptor<T>()) throws -> [T] {
         let entity = T.entityName
-        let order = insertionOrderByEntity[entity] ?? []
-        let map = recordsByEntity[entity] ?? [:]
-        var results: [T] = order.compactMap { map[$0] as? T }
+        var payload: [String: Any] = [
+            "entity": entity
+        ]
+        if let rawFilter = descriptor.rawFilterJSON {
+            payload["rawFilterJSON"] = rawFilter
+        }
+        if !descriptor.sortBy.isEmpty {
+            let sortSpecs: [[String: Any]] = descriptor.sortBy.compactMap { sd in
+                guard let prop = sd.propertyName else { return nil }
+                return ["property": prop, "order": sd.order.rawValue]
+            }
+            if !sortSpecs.isEmpty {
+                payload["sort"] = sortSpecs
+            }
+        }
+
+        let resp = SwiftDataHostBridge.query(payload)
+        if (resp["ok"] as? Bool) == false {
+            let code = resp["code"] as? String ?? "QUERY_ERROR"
+            let message = resp["error"] as? String ?? "SwiftData query failed"
+            if code == "INVALID_FILTER" {
+                throw SwiftDataError.invalidFilter(message)
+            }
+            throw SwiftDataError.persistenceFailure(message)
+        }
+
+        let rawRows = resp["rows"] as? [[String: Any]] ?? []
+        var results: [T] = []
+        results.reserveCapacity(rawRows.count)
+
+        for row in rawRows {
+            guard let rowId = row["id"] as? String else { continue }
+            let rowEntity = (row["entity"] as? String) ?? entity
+            let props = row["properties"] as? [String: Any] ?? [:]
+            let pid = PersistentIdentifier(entityName: rowEntity, id: rowId)
+            let instance = T(openPeachPersistentID: pid, openPeachProperties: props)
+            instance.modelContext = self
+            trackedModels[pid] = instance
+            results.append(instance)
+        }
 
         if let predicate = descriptor.predicate {
             results = results.filter { predicate.evaluate($0) }
@@ -500,6 +742,26 @@ public final class ModelContainer: @unchecked Sendable {
         self.schema = schema
         self.modelTypes = schema.entities
         self.configurations = configurations.isEmpty ? [ModelConfiguration()] : configurations
+        self.registerSchemas()
+        ModelContainer.activeMainContext = self.mainContext
+    }
+
+    private func registerSchemas() {
+        for modelType in modelTypes {
+            let entity = String(describing: modelType)
+            let cols: [[String: Any]] = modelType.schemaMetadata.map { meta in
+                [
+                    "name": meta.name,
+                    "typeName": meta.typeName,
+                    "isOptional": meta.isOptional
+                ]
+            }
+            _ = SwiftDataHostBridge.exec([
+                "op": "init_schema",
+                "entity": entity,
+                "columns": cols
+            ])
+        }
     }
 
     public convenience init(

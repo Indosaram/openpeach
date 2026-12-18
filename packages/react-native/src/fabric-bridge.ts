@@ -7,7 +7,7 @@
  * `native/compositor/` OPCM emission so upstream `ReactFabric` (or its vendored
  * `react-reconciler` fallback) speaks the exact `nativeFabricUIManager` ABI.
  *
- * Supports `OPENPEACH_PIPELINE=framework` routing without affecting legacy RN paths.
+ * Routes React Native apps through the unified Fabric framework pipeline.
  */
 
 import {
@@ -49,16 +49,16 @@ import type {
   DevicePresetId,
   ReferenceDeviceId,
 } from '../../core/src/device-presets.ts';
-import { OPENPEACH_PIPELINE_ENV } from '../../core/src/swiftui-project-scanner.ts';
+import { applyReactNativeFlexLayout } from './rn-flex-layout.ts';
 
 // ============================================================================
-// Pipeline Routing (`OPENPEACH_PIPELINE=framework|legacy`)
+// Pipeline Routing (Unified Fabric Framework Pipeline)
 // ============================================================================
 
-export type ReactNativePipeline = 'legacy' | 'framework';
+export type ReactNativePipeline = 'framework';
 
 export interface ResolveReactNativePipelineOptions {
-  /** Optional explicit override (`'framework'` or `'legacy'`). */
+  /** Optional explicit pipeline (`'framework'`). */
   explicitPipeline?: ReactNativePipeline;
   /** Optional environment map (defaults to `process.env`). */
   env?: Record<string, string | undefined>;
@@ -67,37 +67,24 @@ export interface ResolveReactNativePipelineOptions {
 }
 
 /**
- * Resolves whether React Native uses the clean-room Fabric framework pipeline
- * or the legacy TS reconciler. Honors `OPENPEACH_PIPELINE=framework|legacy`
- * and never branches on app names.
+ * Resolves the clean-room Fabric framework pipeline for React Native apps.
+ * Never branches on app names.
  */
 export function resolveReactNativePipeline(
   options: ResolveReactNativePipelineOptions = {},
 ): { pipeline: ReactNativePipeline; reason: string } {
-  if (options.explicitPipeline === 'framework' || options.explicitPipeline === 'legacy') {
+  if (options.explicitPipeline === 'framework') {
     return {
-      pipeline: options.explicitPipeline,
-      reason: `explicit:${options.explicitPipeline}`,
+      pipeline: 'framework',
+      reason: 'explicit:framework',
     };
-  }
-
-  const env = options.env ?? process.env;
-  const rawOverride = env[OPENPEACH_PIPELINE_ENV];
-  if (typeof rawOverride === 'string') {
-    const normalized = rawOverride.trim().toLowerCase();
-    if (normalized === 'framework') {
-      return { pipeline: 'framework', reason: `env:${OPENPEACH_PIPELINE_ENV}=framework` };
-    }
-    if (normalized === 'legacy') {
-      return { pipeline: 'legacy', reason: `env:${OPENPEACH_PIPELINE_ENV}=legacy` };
-    }
   }
 
   if (options.hasFabricRuntime) {
     return { pipeline: 'framework', reason: 'capability:fabric-runtime' };
   }
 
-  return { pipeline: 'legacy', reason: 'capability:rn-legacy' };
+  return { pipeline: 'framework', reason: 'default:framework' };
 }
 
 // ============================================================================
@@ -653,6 +640,13 @@ function parseRgbaColor(raw: unknown): Rgba | null {
 
 function flattenStyle(rawStyle: unknown): Record<string, unknown> {
   if (!rawStyle) return {};
+  if (typeof rawStyle === 'function') {
+    try {
+      return flattenStyle((rawStyle as (state: { pressed: boolean }) => unknown)({ pressed: false }));
+    } catch {
+      return {};
+    }
+  }
   if (Array.isArray(rawStyle)) {
     const merged: Record<string, unknown> = {};
     for (const item of rawStyle) {
@@ -769,8 +763,11 @@ function extractTextValue(
   props: Record<string, unknown>,
   componentView: FabricComponentViewName,
 ): string | null {
-  if (typeof props.text === 'string') return props.text;
   if (isTextInputView(componentView)) {
+    if (props.__preferPlaceholder === true && typeof props.placeholder === 'string') {
+      return props.placeholder;
+    }
+    if (typeof props.text === 'string' && props.text.length > 0) return props.text;
     if (typeof props.value === 'string' && props.value.length > 0) return props.value;
     if (typeof props.value === 'number' && props.value !== 0) return String(props.value);
     if (typeof props.defaultValue === 'string' && props.defaultValue.length > 0) {
@@ -779,6 +776,7 @@ function extractTextValue(
     if (typeof props.placeholder === 'string') return props.placeholder;
     return '';
   }
+  if (typeof props.text === 'string') return props.text;
   if (componentView === 'RNSScreenStackHeaderConfig' && typeof props.title === 'string') {
     return props.title;
   }
@@ -975,10 +973,72 @@ interface SafeAreaEdges {
   left: number;
 }
 
+interface SafeAreaOverlapSpec {
+  basePadTop: number;
+  basePadBottom: number;
+  basePadLeft: number;
+  basePadRight: number;
+  insets: SafeAreaEdges;
+  applyTop: boolean;
+  applyBottom: boolean;
+  applyLeft: boolean;
+  applyRight: boolean;
+}
+
 interface ShadowLayoutEntry {
   node: FabricNodeHandle;
   foldedTextChildren: FabricNodeHandle[];
   childEntries: ShadowLayoutEntry[];
+  safeAreaOverlap?: SafeAreaOverlapSpec;
+  hasScrollContentWrapper?: boolean;
+}
+
+function expandYogaStyleShorthands(style: Record<string, unknown>): void {
+  for (const [logical, physical] of [
+    ['marginStart', 'marginLeft'],
+    ['marginEnd', 'marginRight'],
+    ['paddingStart', 'paddingLeft'],
+    ['paddingEnd', 'paddingRight'],
+    ['start', 'left'],
+    ['end', 'right'],
+  ] as const) {
+    const val = style[logical];
+    if (typeof val === 'number') {
+      style[physical] = val;
+      delete style[logical];
+    }
+  }
+  if (style.flexBasis === 0 && typeof style.flexGrow === 'number' && style.flexGrow > 0) {
+    style.flex = style.flexGrow;
+  }
+  if (typeof style.margin === 'number') {
+    if (style.marginTop === undefined) style.marginTop = style.margin;
+    if (style.marginBottom === undefined) style.marginBottom = style.margin;
+    if (style.marginLeft === undefined) style.marginLeft = style.margin;
+    if (style.marginRight === undefined) style.marginRight = style.margin;
+  }
+  if (typeof style.marginVertical === 'number') {
+    if (style.marginTop === undefined) style.marginTop = style.marginVertical;
+    if (style.marginBottom === undefined) style.marginBottom = style.marginVertical;
+  }
+  if (typeof style.marginHorizontal === 'number') {
+    if (style.marginLeft === undefined) style.marginLeft = style.marginHorizontal;
+    if (style.marginRight === undefined) style.marginRight = style.marginHorizontal;
+  }
+  if (typeof style.padding === 'number') {
+    if (style.paddingTop === undefined) style.paddingTop = style.padding;
+    if (style.paddingBottom === undefined) style.paddingBottom = style.padding;
+    if (style.paddingLeft === undefined) style.paddingLeft = style.padding;
+    if (style.paddingRight === undefined) style.paddingRight = style.padding;
+  }
+  if (typeof style.paddingVertical === 'number') {
+    if (style.paddingTop === undefined) style.paddingTop = style.paddingVertical;
+    if (style.paddingBottom === undefined) style.paddingBottom = style.paddingVertical;
+  }
+  if (typeof style.paddingHorizontal === 'number') {
+    if (style.paddingLeft === undefined) style.paddingLeft = style.paddingHorizontal;
+    if (style.paddingRight === undefined) style.paddingRight = style.paddingHorizontal;
+  }
 }
 
 function parseScreenPresentation(props: Record<string, unknown>): NavigationHeaderPresentation {
@@ -1035,6 +1095,30 @@ function buildShadowSceneInput(
 ): { input: SceneNodeInput; entry: ShadowLayoutEntry } {
   const rawStyle = flattenStyle(node.props.style);
   const style: Record<string, unknown> = { ...rawStyle };
+
+  // Yoga resolves `*Start` / `*End` edges by LTR layout direction and `flexBasis: 0` + `flexGrow: g` -> `flex: g`
+  for (const [logical, physical] of [
+    ['marginStart', 'marginLeft'],
+    ['marginEnd', 'marginRight'],
+    ['paddingStart', 'paddingLeft'],
+    ['paddingEnd', 'paddingRight'],
+    ['start', 'left'],
+    ['end', 'right'],
+  ] as const) {
+    const val = style[logical];
+    if (typeof val === 'number') {
+      style[physical] = val;
+      delete style[logical];
+    }
+  }
+  if (style.flexBasis === 0 && typeof style.flexGrow === 'number' && style.flexGrow > 0) {
+    style.flex = style.flexGrow;
+  }
+
+  // React Native RCTText defaults to 14pt when fontSize is unspecified
+  if (isParagraphView(node.componentView) && style.fontSize === undefined) {
+    style.fontSize = 14;
+  }
 
   // Expand React Native Yoga shorthand margins/paddings into explicit edges for `computeLayout`
   if (typeof style.margin === 'number') {
@@ -1120,6 +1204,7 @@ function buildShadowSceneInput(
 
   // SafeAreaView inset propagation (mirrors iOS RNCSafeAreaView Yoga padding)
   let nextSafeArea: SafeAreaEdges = remainingSafeArea;
+  let safeAreaOverlap: SafeAreaOverlapSpec | undefined;
   if (isSafeAreaView(node.componentView)) {
     const propInsets = node.props.safeAreaInsets as Partial<SafeAreaEdges> | undefined;
     const effectiveInsets: SafeAreaEdges = {
@@ -1132,29 +1217,55 @@ function buildShadowSceneInput(
     // do not double-pad it.
     const alreadyOffsetTop =
       typeof style.top === 'number' && Number.isFinite(style.top) && style.top > 0;
-    const edges = Array.isArray(node.props.edges)
-      ? new Set(node.props.edges as string[])
-      : null;
-    const applyTop = !alreadyOffsetTop && (!edges || edges.has('top'));
-    const applyBottom = !alreadyOffsetTop && (!edges || edges.has('bottom'));
-    const applyLeft = !edges || edges.has('left');
-    const applyRight = !edges || edges.has('right');
+    const rawEdges = node.props.edges;
+    const hasEdge = (edge: 'top' | 'bottom' | 'left' | 'right'): boolean => {
+      if (Array.isArray(rawEdges)) return (rawEdges as string[]).includes(edge);
+      if (rawEdges && typeof rawEdges === 'object') {
+        const mode = (rawEdges as Record<string, unknown>)[edge];
+        return mode !== undefined && mode !== 'off';
+      }
+      return true;
+    };
+    const applyTop = !alreadyOffsetTop && hasEdge('top');
+    const applyBottom = !alreadyOffsetTop && hasEdge('bottom');
+    const applyLeft = hasEdge('left');
+    const applyRight = hasEdge('right');
 
     const basePad = numOr(style.padding, 0);
     const basePadV = numOr(style.paddingVertical, basePad);
     const basePadH = numOr(style.paddingHorizontal, basePad);
+    const basePadTop = numOr(style.paddingTop, basePadV);
+    const basePadBottom = numOr(style.paddingBottom, basePadV);
+    const basePadLeft = numOr(style.paddingLeft, basePadH);
+    const basePadRight = numOr(style.paddingRight, basePadH);
 
     if (applyTop && effectiveInsets.top > 0) {
-      style.paddingTop = numOr(style.paddingTop, basePadV) + effectiveInsets.top;
+      style.paddingTop = basePadTop + effectiveInsets.top;
     }
     if (applyBottom && effectiveInsets.bottom > 0) {
-      style.paddingBottom = numOr(style.paddingBottom, basePadV) + effectiveInsets.bottom;
+      style.paddingBottom = basePadBottom + effectiveInsets.bottom;
     }
     if (applyLeft && effectiveInsets.left > 0) {
-      style.paddingLeft = numOr(style.paddingLeft, basePadH) + effectiveInsets.left;
+      style.paddingLeft = basePadLeft + effectiveInsets.left;
     }
     if (applyRight && effectiveInsets.right > 0) {
-      style.paddingRight = numOr(style.paddingRight, basePadH) + effectiveInsets.right;
+      style.paddingRight = basePadRight + effectiveInsets.right;
+    }
+
+    // For RN built-in SafeAreaView (no explicit edges override), UIView.safeAreaInsets
+    // only applies insets on edges whose laid-out frame actually overlaps the window's safe area.
+    if (rawEdges === undefined) {
+      safeAreaOverlap = {
+        basePadTop,
+        basePadBottom,
+        basePadLeft,
+        basePadRight,
+        insets: effectiveInsets,
+        applyTop,
+        applyBottom,
+        applyLeft,
+        applyRight,
+      };
     }
 
     nextSafeArea = {
@@ -1237,6 +1348,29 @@ function buildShadowSceneInput(
   const textValue = extractTextValue(node, mergedProps, node.componentView);
   const imageUri = isImageView(node.componentView) ? extractImageSourceUri(mergedProps) : null;
 
+  let effectiveChildren: SceneNodeInput[] | undefined =
+    childInputs.length > 0 ? childInputs : undefined;
+  let hasScrollContentWrapper = false;
+  if (
+    isScrollView(node.componentView) &&
+    node.props.contentContainerStyle != null &&
+    childInputs.length > 0
+  ) {
+    const contentStyle: Record<string, unknown> = {
+      flexDirection: node.props.horizontal ? 'row' : 'column',
+      ...flattenStyle(node.props.contentContainerStyle),
+    };
+    expandYogaStyleShorthands(contentStyle);
+    effectiveChildren = [
+      {
+        type: 'View',
+        style: contentStyle as SceneNodeInput['style'],
+        children: childInputs,
+      },
+    ];
+    hasScrollContentWrapper = true;
+  }
+
   const input: SceneNodeInput = {
     type: sceneNodeTypeForView(node.componentView),
     testID: typeof node.props.testID === 'string' ? node.props.testID : undefined,
@@ -1247,13 +1381,99 @@ function buildShadowSceneInput(
         ? node.props.placeholder
         : undefined,
     imagePath: imageUri ?? undefined,
-    children: childInputs.length > 0 ? childInputs : undefined,
+    children: effectiveChildren,
   };
 
   return {
     input,
-    entry: { node, foldedTextChildren, childEntries },
+    entry: {
+      node,
+      foldedTextChildren,
+      childEntries,
+      safeAreaOverlap,
+      hasScrollContentWrapper: hasScrollContentWrapper || undefined,
+    },
   };
+}
+
+function refineSafeAreaOverlap(
+  input: SceneNodeInput,
+  entry: ShadowLayoutEntry | null,
+  layout: LayoutNode,
+  windowRect: { x: number; y: number; width: number; height: number },
+): boolean {
+  let changed = false;
+  if (entry?.safeAreaOverlap && input.style) {
+    const spec = entry.safeAreaOverlap;
+    const r = layout.modelRect;
+    const overlap = (inset: number, distance: number, extent: number) =>
+      Math.min(extent, Math.max(0, inset - distance));
+    const nextTop =
+      spec.basePadTop + (spec.applyTop ? overlap(spec.insets.top, r.y - windowRect.y, r.height) : 0);
+    const nextBottom =
+      spec.basePadBottom +
+      (spec.applyBottom
+        ? overlap(spec.insets.bottom, windowRect.y + windowRect.height - (r.y + r.height), r.height)
+        : 0);
+    const nextLeft =
+      spec.basePadLeft + (spec.applyLeft ? overlap(spec.insets.left, r.x - windowRect.x, r.width) : 0);
+    const nextRight =
+      spec.basePadRight +
+      (spec.applyRight
+        ? overlap(spec.insets.right, windowRect.x + windowRect.width - (r.x + r.width), r.width)
+        : 0);
+    const st = input.style as Record<string, unknown>;
+    for (const [key, val] of [
+      ['paddingTop', nextTop],
+      ['paddingBottom', nextBottom],
+      ['paddingLeft', nextLeft],
+      ['paddingRight', nextRight],
+    ] as const) {
+      if (Math.abs(numOr(st[key], 0) - val) > 1e-6) {
+        st[key] = val;
+        changed = true;
+      }
+    }
+  }
+  const inputChildren = entry?.hasScrollContentWrapper
+    ? (input.children?.[0]?.children ?? [])
+    : (input.children ?? []);
+  const layoutChildren = entry?.hasScrollContentWrapper
+    ? (layout.children[0]?.children ?? [])
+    : layout.children;
+  const entryChildren = entry?.childEntries ?? [];
+  const count = Math.min(inputChildren.length, layoutChildren.length);
+  for (let i = 0; i < count; i++) {
+    if (
+      refineSafeAreaOverlap(
+        inputChildren[i]!,
+        entryChildren[i] ?? null,
+        layoutChildren[i]!,
+        windowRect,
+      )
+    ) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function layoutShadowTree(
+  input: SceneNodeInput,
+  entry: ShadowLayoutEntry | null,
+  layoutViewport: { x: number; y: number; width: number; height: number },
+): LayoutNode {
+  let laidOut = applyReactNativeFlexLayout(
+    computeLayout(input, layoutViewport, { borderBox: true }),
+    layoutViewport,
+  );
+  for (let pass = 0; pass < 3 && refineSafeAreaOverlap(input, entry, laidOut, layoutViewport); pass++) {
+    laidOut = applyReactNativeFlexLayout(
+      computeLayout(input, layoutViewport, { borderBox: true }),
+      layoutViewport,
+    );
+  }
+  return laidOut;
 }
 
 // ============================================================================
@@ -1518,11 +1738,18 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       }
     }
 
+    const textInputOpticalDy =
+      isTextInputView(node.componentView) &&
+      merged.lineHeight == null &&
+      merged.translateY == null
+        ? -Math.round(numOr(merged.fontSize, 17) * 0.03 * 3) / 3
+        : 0;
+
     const fields: LayerFieldValue[] = [
       { field: OP_FIELD.BOUNDS.id, value: { type: OP_VT.RECT, value: [boundsX, boundsY, w, h] } },
       {
         field: OP_FIELD.POSITION.id,
-        value: { type: OP_VT.VEC2, value: [x + w * 0.5, y + h * 0.5] },
+        value: { type: OP_VT.VEC2, value: [x + w * 0.5, y + h * 0.5 + textInputOpticalDy] },
       },
     ];
 
@@ -1685,16 +1912,21 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       const textStr = extractTextValue(node, merged, node.componentView) ?? '';
       const isShowingPlaceholder =
         isTextInputView(node.componentView) &&
-        !merged.value &&
-        !merged.defaultValue &&
+        (merged.__preferPlaceholder === true || (!merged.value && !merged.defaultValue)) &&
         typeof merged.placeholder === 'string';
       const textColor =
         parseRgbaColor(
           isShowingPlaceholder
-            ? merged.placeholderTextColor ?? merged.color
+            ? merged.__placeholderColor ?? merged.placeholderTextColor ?? merged.color
             : merged.color ?? merged.titleColor ?? merged.fill,
         ) ?? ([0, 0, 0, 1] as Rgba);
-      const fontSize = numOr(merged.fontSize ?? merged.titleFontSize, 17);
+      const defaultFontSize =
+        node.componentView === 'RNSScreenStackHeaderConfig'
+          ? 17
+          : isTextInputView(node.componentView)
+            ? 15
+            : 14;
+      const fontSize = numOr(merged.fontSize ?? merged.titleFontSize, defaultFontSize);
       const fontFamily =
         typeof merged.fontFamily === 'string'
           ? merged.fontFamily
@@ -1703,31 +1935,88 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
             : '';
       const fontWeight = mapFontWeightToUiKit(merged.fontWeight ?? merged.titleFontWeight);
       const lineHeight = numOr(merged.lineHeight, 0);
-      const numberOfLines = Math.max(0, Math.floor(numOr(merged.numberOfLines, 0)));
+      const isSingleLineInput =
+        isTextInputView(node.componentView) && merged.multiline !== true;
+      const numberOfLines = isSingleLineInput
+        ? 1
+        : Math.max(0, Math.floor(numOr(merged.numberOfLines, 0)));
+
+      const baseRun = {
+        fontFamily,
+        fontSize,
+        fontWeight,
+        fontTraits: 0,
+        color: textColor,
+        kern: numOr(merged.letterSpacing, 0),
+        underlineStyle: 0,
+        strikethroughStyle: 0,
+        baselineOffset: 0,
+      };
+      const runs: CommitText['runs'] = [];
+      const collectRuns = (childNode: FabricNodeHandle, inherited: typeof baseRun): void => {
+        const childStyle = flattenStyle(childNode.props.style);
+        const childMerged: Record<string, unknown> = { ...childNode.props, ...childStyle };
+        const nextStyle: typeof baseRun = {
+          fontFamily:
+            typeof childMerged.fontFamily === 'string'
+              ? childMerged.fontFamily
+              : inherited.fontFamily,
+          fontSize:
+            typeof childMerged.fontSize === 'number'
+              ? childMerged.fontSize
+              : inherited.fontSize,
+          fontWeight:
+            childMerged.fontWeight !== undefined
+              ? mapFontWeightToUiKit(childMerged.fontWeight)
+              : inherited.fontWeight,
+          fontTraits: inherited.fontTraits,
+          color: parseRgbaColor(childMerged.color) ?? inherited.color,
+          kern:
+            typeof childMerged.letterSpacing === 'number'
+              ? childMerged.letterSpacing
+              : inherited.kern,
+          underlineStyle: inherited.underlineStyle,
+          strikethroughStyle: inherited.strikethroughStyle,
+          baselineOffset: inherited.baselineOffset,
+        };
+        if (typeof childNode.props.text === 'string' && childNode.props.text.length > 0) {
+          runs.push({ text: childNode.props.text, ...nextStyle });
+          return;
+        }
+        if (typeof childNode.props.children === 'string' && childNode.props.children.length > 0) {
+          runs.push({ text: childNode.props.children, ...nextStyle });
+          return;
+        }
+        if (typeof childNode.props.children === 'number') {
+          runs.push({ text: String(childNode.props.children), ...nextStyle });
+          return;
+        }
+        for (const grand of childNode.children) {
+          collectRuns(grand, nextStyle);
+        }
+      };
+      if (isParagraphView(node.componentView) && entry.foldedTextChildren.length > 0) {
+        for (const folded of entry.foldedTextChildren) {
+          collectRuns(folded, baseRun);
+        }
+      }
+      if (runs.length === 0) {
+        runs.push({ text: textStr, ...baseRun });
+      }
 
       const commitText: CommitText = {
         alignment: mapTextAlign(merged.textAlign),
-        lineBreakMode:
-          numberOfLines > 0 ? OP_LINE_BREAK.TRUNCATE_TAIL : OP_LINE_BREAK.WORD_WRAP,
+        lineBreakMode: isSingleLineInput
+          ? OP_LINE_BREAK.CLIP
+          : numberOfLines > 0
+            ? OP_LINE_BREAK.TRUNCATE_TAIL
+            : OP_LINE_BREAK.WORD_WRAP,
         numberOfLines,
         lineSpacing: 0,
         minimumLineHeight: lineHeight,
         maximumLineHeight: lineHeight,
         lineHeightMultiple: 0,
-        runs: [
-          {
-            text: textStr,
-            fontFamily,
-            fontSize,
-            fontWeight,
-            fontTraits: 0,
-            color: textColor,
-            kern: numOr(merged.letterSpacing, 0),
-            underlineStyle: 0,
-            strikethroughStyle: 0,
-            baselineOffset: 0,
-          },
-        ],
+        runs,
       };
 
       ops.push({
@@ -1753,7 +2042,9 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
       }
     }
 
-    const childLayouts = layoutNode?.children ?? [];
+    const childLayouts = entry.hasScrollContentWrapper
+      ? (layoutNode?.children?.[0]?.children ?? [])
+      : (layoutNode?.children ?? []);
     for (let i = 0; i < entry.childEntries.length; i++) {
       emitShadowEntryOps(
         entry.childEntries[i]!,
@@ -1906,7 +2197,7 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           true,
           options.deviceId,
         );
-        const laidOut = computeLayout(built.input, layoutViewport, { borderBox: true });
+        const laidOut = layoutShadowTree(built.input, built.entry, layoutViewport);
         emitShadowEntryOps(
           built.entry,
           laidOut,
@@ -1972,7 +2263,20 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
           },
           children: builtChildren.map((b) => b.input),
         };
-        const laidOutRoot = computeLayout(rootInput, layoutViewport, { borderBox: true });
+        const syntheticEntry: ShadowLayoutEntry = {
+          node: {
+            reactTag: rootTag,
+            viewName: 'RCTRootComponentView',
+            componentView: 'RCTRootComponentView',
+            rootTag,
+            props: {},
+            eventTarget: null,
+            children: [],
+          },
+          foldedTextChildren: [],
+          childEntries: builtChildren.map((b) => b.entry),
+        };
+        const laidOutRoot = layoutShadowTree(rootInput, syntheticEntry, layoutViewport);
 
         for (let i = 0; i < builtChildren.length; i++) {
           emitShadowEntryOps(

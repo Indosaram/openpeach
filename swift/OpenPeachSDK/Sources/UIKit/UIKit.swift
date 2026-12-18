@@ -3,7 +3,7 @@
 @_exported import QuartzCore
 @_exported import CoreText
 
-public enum _OpenPeachUIKit {}
+public enum _OPUIKit {}
 
 // MARK: - Geometry & Interface Types
 

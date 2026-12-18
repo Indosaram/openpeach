@@ -19,11 +19,11 @@ import {
   type BridgeCallLogEntry,
   type LocationObject,
   type MockBridgeState,
-} from '../src/bridges/expo-core.ts';
+} from '../src/runtime/expo-core.ts';
 import {
   Linking,
   bundleReactNativeApp,
-  renderToSceneTree,
+  renderToFabricSceneTree as renderToSceneTree,
 } from '../src/index.ts';
 
 describe('Todo 13: Expo & Native Core Bridges', () => {
@@ -251,8 +251,9 @@ describe('Todo 13: Expo & Native Core Bridges', () => {
 
       const tree = renderToSceneTree(React.createElement(DemoScreen));
       if (!tree) throw new Error('DemoScreen rendered no scene tree');
-      const img1 = tree.children?.[0];
-      const img2 = tree.children?.[1];
+      const container = tree.children?.[0] ?? tree;
+      const img1 = container.children?.[0];
+      const img2 = container.children?.[1];
 
       expect(img1?.type).toBe('Image');
       expect(img1?.testID).toBe('expo-img-fill');
@@ -308,7 +309,8 @@ describe('Todo 13: Expo & Native Core Bridges', () => {
       if (!tree) throw new Error('FontConsumer rendered no scene tree');
       expect(observedLoaded).toBe(true);
       expect(observedError).toBeNull();
-      expect(tree.text).toBe('ready');
+      const textNode = tree.text ? tree : tree.children?.[0];
+      expect(textNode?.text).toBe('ready');
     });
   });
 

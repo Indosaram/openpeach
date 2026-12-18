@@ -6,15 +6,15 @@ import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import { computeLayout } from '../../core/src/scene.ts';
 import { renderSceneWithSkia } from '../../core/src/skia-renderer.ts';
 import {
-  BRIDGE_REGISTRY,
-  SVG_BRIDGE_PATH,
   bundleReactNativeApp,
-  createOpenPeachRoot,
-  getImplementedBridgeEntry,
-  hasImplementedBridge,
-  resetBridgeRegistry,
+  createFabricRoot as createOpenPeachRoot,
   resetCommunityStubDiagnostics,
 } from '../src/index.ts';
+import {
+  hasTurboExpoModuleBinding,
+  resetTurboExpoModuleBindings,
+  resolveTurboExpoModuleBinding,
+} from '../src/turbomodule-resolver.ts';
 import Svg, {
   Circle,
   ClipPath,
@@ -33,7 +33,7 @@ import Svg, {
   TSpan,
   Text as SvgText,
   parseSvgXmlToVectorDrawList,
-} from '../src/bridges/svg.ts';
+} from '../src/runtime/svg.ts';
 
 const createdTempDirs: string[] = [];
 
@@ -61,7 +61,7 @@ function readPixel(
 
 describe('Todo 9: react-native-svg Primitive Components -> VectorDrawList Lowering', () => {
   beforeEach(() => {
-    resetBridgeRegistry();
+    resetTurboExpoModuleBindings();
     resetCommunityStubDiagnostics();
   });
 
@@ -103,7 +103,7 @@ describe('Todo 9: react-native-svg Primitive Components -> VectorDrawList Loweri
       })
     );
 
-    const scene = root.render(element);
+    const scene = root.render(element)?.children[0] ?? null;
     expect(scene).not.toBeNull();
     expect(scene?.testID).toBe('hero-svg');
     expect(scene?.props?.vectorDrawList).toBeDefined();
@@ -217,7 +217,7 @@ describe('Todo 9: react-native-svg Primitive Components -> VectorDrawList Loweri
       )
     );
 
-    const scene = root.render(element);
+    const scene = root.render(element)?.children[0] ?? null;
     const drawList = scene?.props?.vectorDrawList;
     expect(drawList).toBeDefined();
     expect(drawList!.ops.length).toBe(3);
@@ -305,7 +305,7 @@ describe('Todo 9: react-native-svg Primitive Components -> VectorDrawList Loweri
       </svg>`;
 
     const root = createOpenPeachRoot();
-    const scene = root.render(React.createElement(SvgXml, { xml, testID: 'xml-icon' }));
+    const scene = root.render(React.createElement(SvgXml, { xml, testID: 'xml-icon' }))?.children[0] ?? null;
     expect(scene).not.toBeNull();
     expect(scene?.props?.vectorDrawList?.viewBox).toEqual({
       x: 0,
@@ -366,7 +366,7 @@ describe('Todo 9: react-native-svg Primitive Components -> VectorDrawList Loweri
       })
     );
 
-    const missingScene = root.render(missingRefEl);
+    const missingScene = root.render(missingRefEl)?.children[0] ?? null;
     expect(missingScene).not.toBeNull();
     const ops = missingScene?.props?.vectorDrawList?.ops ?? [];
     expect(ops.length).toBe(1);
@@ -388,9 +388,10 @@ describe('Todo 9: react-native-svg Primitive Components -> VectorDrawList Loweri
     expect([r, g, b, a]).toEqual([255, 255, 255, 255]);
 
     // 2. Empty SvgXml xml=""
-    const emptyXmlScene = root.render(
-      React.createElement(SvgXml, { xml: '', width: 40, height: 40, testID: 'empty-xml' })
-    );
+    const emptyXmlScene =
+      root.render(
+        React.createElement(SvgXml, { xml: '', width: 40, height: 40, testID: 'empty-xml' })
+      )?.children[0] ?? null;
     expect(emptyXmlScene).not.toBeNull();
     expect(emptyXmlScene?.props?.vectorDrawList?.ops).toEqual([]);
 
@@ -404,14 +405,12 @@ describe('Todo 9: react-native-svg Primitive Components -> VectorDrawList Loweri
     root.unmount();
   });
 
-  test('Bridge registry & bundler resolve react-native-svg to SVG_BRIDGE_PATH without community stub fallback', async () => {
-    expect(hasImplementedBridge('react-native-svg')).toBe(true);
-    const entry = getImplementedBridgeEntry('react-native-svg');
+  test('TurboModule resolver & bundler resolve react-native-svg to runtime/svg.ts without community stub fallback', async () => {
+    expect(hasTurboExpoModuleBinding('react-native-svg')).toBe(true);
+    const entry = resolveTurboExpoModuleBinding('react-native-svg');
     expect(entry).toBeDefined();
-    expect(entry?.wave).toBe(2);
-    expect(entry?.category).toBe('graphics');
-    expect(entry?.entrypoint).toBe(SVG_BRIDGE_PATH);
-    expect(BRIDGE_REGISTRY.get('react-native-svg')?.status).toBe('implemented');
+    expect(entry?.hostModulePath).toEndWith('runtime/svg.ts');
+    const svgHostPath = entry!.hostModulePath;
 
     const tmpDir = makeTempDir('op-t9-rn-svg-');
     const entryFile = path.join(tmpDir, 'App.tsx');
@@ -447,7 +446,7 @@ export { SvgXml };
 
     const bundled = await bundleReactNativeApp({ entryPath: entryFile });
     expect(bundled.bytes).toBeGreaterThan(0);
-    expect(bundled.code).toContain(SVG_BRIDGE_PATH);
+    expect(bundled.code).toContain(svgHostPath);
     expect(bundled.code).not.toContain('openpeach-rn-community-stub');
     expect(bundled.diagnostics.length).toBe(0);
     const warned = (globalThis as { __openpeachCommunityStubWarned?: Set<string> })
@@ -457,7 +456,7 @@ export { SvgXml };
     // Execute the bundled app module and verify it produces a populated VectorDrawList
     const mod = await bundled.loadModule<{ default: React.FC }>();
     const root = createOpenPeachRoot();
-    const scene = root.render(React.createElement(mod.default));
+    const scene = root.render(React.createElement(mod.default))?.children[0] ?? null;
     expect(scene?.props?.vectorDrawList?.ops.length).toBe(3);
     root.unmount();
   });

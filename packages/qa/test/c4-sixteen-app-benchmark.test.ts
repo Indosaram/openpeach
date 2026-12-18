@@ -10,12 +10,11 @@ import {
   instantiateSwiftWasmLandmarks,
   renderSceneWithSkia,
 } from '../../core/src/index.ts';
-import { lowerSwiftUIScene } from '../../core/src/swiftui-engine.ts';
 import {
   renderReactNativeScene,
   runReactNativeApp,
 } from '../../react-native/src/rn-runner.ts';
-import { resetStorageBridges } from '../../react-native/src/bridges/storage.ts';
+import { resetStorageBridges } from '../../react-native/src/runtime/storage.ts';
 import {
   createManualFrameDriver,
   getAnimationFrameDriver,
@@ -614,17 +613,32 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Com
           }
         }
 
-        const handle = await instantiateSwiftWasmLandmarks({ wasmBytes, files });
-        const payload = handle.render();
-        const scene = lowerSwiftUIScene(payload, {
-          width: logicalWidth,
-          height: logicalHeight,
-          resolveImage: createXcassetsImageResolver(findXcassetsDir(absAppDir)),
-        });
-
+        const resolveImage = createXcassetsImageResolver(findXcassetsDir(absAppDir));
         const restoreMeasurer = await installSkiaTextMeasurer();
         let rendered;
         try {
+          const handle = await instantiateSwiftWasmLandmarks({
+            wasmBytes,
+            files,
+            device: 'iphone-17-pro',
+            resolveImageInfo: (name) => {
+              const hit = resolveImage(name);
+              if (!hit) return null;
+              return {
+                width: hit.intrinsicWidth ?? 0,
+                height: hit.intrinsicHeight ?? 0,
+                scale: 1,
+                imagePath: hit.imagePath,
+              };
+            },
+          });
+          if (handle.getCommitApplier().sequence === 0) {
+            handle.runLoopTick();
+          }
+          const scene = handle.getCommitScene();
+          if (!scene) {
+            throw new Error(`SwiftUI framework app ${app.id} committed empty scene tree`);
+          }
           const layout = computeLayout(scene, {
             x: 0,
             y: 0,

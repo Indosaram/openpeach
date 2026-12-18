@@ -14,7 +14,7 @@ import {
   resolveLocalNodeModule,
   resolveReactNativeProject,
 } from '../src/project-resolver.ts';
-import { createOpenPeachRoot, type SceneNode } from '../src/index.ts';
+import { createFabricRoot as createOpenPeachRoot, type SceneNode } from '../src/index.ts';
 
 const tempDirs: string[] = [];
 

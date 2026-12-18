@@ -13,7 +13,6 @@ import {
   parsePbxprojTargets,
 } from '../src/xcode-targets.ts';
 import {
-  OPENPEACH_PIPELINE_ENV,
   scanSwiftUIProject,
 } from '../src/swiftui-project-scanner.ts';
 import { buildSwiftWasmProject } from '../src/swiftwasm-builder.ts';
@@ -531,7 +530,7 @@ struct MultiWidgetsBundle: WidgetBundle {
 `
       );
 
-      const scan = scanSwiftUIProject(root, { env: { [OPENPEACH_PIPELINE_ENV]: 'framework' } });
+      const scan = scanSwiftUIProject(root);
       expect(scan.primaryTargetName).toBe('MultiApp');
       expect(scan.excludedTargetNames).toEqual(['MultiWidgetsExtension']);
       expect(scan.assetColorsets.map((c) => c.name)).toEqual(['BrandAccent', 'Theme/SurfaceCard']);
@@ -539,7 +538,6 @@ struct MultiWidgetsBundle: WidgetBundle {
 
       const built = buildSwiftWasmProject(root, {
         cacheRoot,
-        env: { [OPENPEACH_PIPELINE_ENV]: 'framework' },
       });
 
       expect(built.pipeline).toBe('framework');
@@ -693,7 +691,7 @@ struct EdgeAssetView: View {
         })
       );
 
-      const scan = scanSwiftUIProject(root, { env: { [OPENPEACH_PIPELINE_ENV]: 'framework' } });
+      const scan = scanSwiftUIProject(root);
       expect(scan.assetColorsets.map((c) => c.name)).toEqual([
         '123-badge',
         'brand-primary',
@@ -703,7 +701,6 @@ struct EdgeAssetView: View {
 
       const built = buildSwiftWasmProject(root, {
         cacheRoot,
-        env: { [OPENPEACH_PIPELINE_ENV]: 'framework' },
       });
       expect(built.pipeline).toBe('framework');
       expect(fs.existsSync(built.wasmPath)).toBe(true);

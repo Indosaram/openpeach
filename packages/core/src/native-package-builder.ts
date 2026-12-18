@@ -607,24 +607,39 @@ export function parseExpoModuleConfig(
 
   const parsed = JSON.parse(content) as {
     platforms?: string[];
-    apple?: { modules?: string[]; podspecPath?: string; swiftModuleName?: string };
-    ios?: { modules?: string[]; podspecPath?: string; swiftModuleName?: string };
+    apple?: { modules?: string[]; podspecPath?: string | string[]; swiftModuleName?: string };
+    ios?: { modules?: string[]; podspecPath?: string | string[]; swiftModuleName?: string };
   };
 
   const platforms = Array.isArray(parsed.platforms) ? parsed.platforms : [];
   const appleSection = parsed.apple ?? parsed.ios ?? {};
   const appleModules = Array.isArray(appleSection.modules) ? appleSection.modules : [];
-  const podspecPath = appleSection.podspecPath;
+  const rawPodspecPath = appleSection.podspecPath;
+  const podspecPaths = Array.isArray(rawPodspecPath)
+    ? rawPodspecPath.filter((p): p is string => typeof p === 'string' && p.length > 0)
+    : typeof rawPodspecPath === 'string' && rawPodspecPath.length > 0
+      ? [rawPodspecPath]
+      : [];
+  const podspecPath = podspecPaths[0];
   const swiftModuleName = appleSection.swiftModuleName;
 
   let resolvedFiles: string[] = [];
   if (resolvedRoot && fs.existsSync(resolvedRoot)) {
-    if (podspecPath) {
-      const fullPodspec = path.resolve(resolvedRoot, podspecPath);
-      if (fs.existsSync(fullPodspec)) {
-        const pod = parsePodspecSources(fullPodspec, path.dirname(fullPodspec));
-        const podRelDir = path.relative(resolvedRoot, path.dirname(fullPodspec)).replace(/\\/g, '/');
-        resolvedFiles = pod.resolvedFiles.map((f) => (podRelDir ? `${podRelDir}/${f}` : f));
+    if (podspecPaths.length > 0) {
+      const seen = new Set<string>();
+      for (const candidatePodspec of podspecPaths) {
+        const fullPodspec = path.resolve(resolvedRoot, candidatePodspec);
+        if (fs.existsSync(fullPodspec)) {
+          const pod = parsePodspecSources(fullPodspec, path.dirname(fullPodspec));
+          const podRelDir = path.relative(resolvedRoot, path.dirname(fullPodspec)).replace(/\\/g, '/');
+          for (const f of pod.resolvedFiles) {
+            const rel = podRelDir ? `${podRelDir}/${f}` : f;
+            if (!seen.has(rel)) {
+              seen.add(rel);
+              resolvedFiles.push(rel);
+            }
+          }
+        }
       }
     }
     if (resolvedFiles.length === 0) {

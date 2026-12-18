@@ -1250,7 +1250,7 @@ internal struct _EmbeddedOPCMWriter {
         bytes[start + 7] = UInt8((len >> 24) & 0xFF)
     }
 
-    mutating func emitCommit(root: _LayoutBox, screenW: Double, screenH: Double, isDark: Bool, sequence: UInt32) -> [UInt8] {
+    mutating func emitCommit(root: _LayoutBox, screenW: Double, screenH: Double, safeTop: Double = 0.0, safeBottom: Double = 0.0, isDark: Bool, sequence: UInt32) -> [UInt8] {
         // Reserve 24-byte header
         for _ in 0..<Int(OP_COMMIT_HEADER_SIZE) { bytes.append(0) }
 
@@ -1280,11 +1280,15 @@ internal struct _EmbeddedOPCMWriter {
         }
         opCount += 1
 
-        // Center root view inside screen bounds (matching UIHostingController)
+        // Center root view inside safe area bounds (matching UIHostingController)
         var centeredRoot = root
+        let safeH = max(0.0, screenH - safeTop - safeBottom)
+        let centeredY = (safeTop > 0 || safeBottom > 0)
+            ? safeTop + (safeH - root.size.height) * 0.5
+            : (screenH - root.size.height) * 0.5
         centeredRoot.origin = CGPoint(
             x: (screenW - root.size.width) * 0.5,
-            y: (screenH - root.size.height) * 0.5
+            y: centeredY
         )
         emitNode(centeredRoot, parentId: 1, childIndex: 0, nextLayerId: &nextLayerId, opCount: &opCount)
 
@@ -1435,6 +1439,8 @@ internal final class _EmbeddedRuntime: @unchecked Sendable {
         let status = op_screen_metrics(&metrics)
         let screenW = (status == OP_STATUS_OK && metrics.width > 0) ? metrics.width : 393.0
         let screenH = (status == OP_STATUS_OK && metrics.height > 0) ? metrics.height : 852.0
+        let safeTop = (status == OP_STATUS_OK && metrics.safe_area_top > 0) ? metrics.safe_area_top : 0.0
+        let safeBottom = (status == OP_STATUS_OK && metrics.safe_area_bottom > 0) ? metrics.safe_area_bottom : 0.0
         let isDark = (status == OP_STATUS_OK && metrics.user_interface_style == UInt32(OP_STYLE_DARK))
 
         var env = _RenderEnv()
@@ -1443,7 +1449,10 @@ internal final class _EmbeddedRuntime: @unchecked Sendable {
 
         hitTargets.removeAll(keepingCapacity: true)
         let rootOffsetX = (screenW - rootBox.size.width) * 0.5
-        let rootOffsetY = (screenH - rootBox.size.height) * 0.5
+        let safeH = max(0.0, screenH - safeTop - safeBottom)
+        let rootOffsetY = (safeTop > 0 || safeBottom > 0)
+            ? safeTop + (safeH - rootBox.size.height) * 0.5
+            : (screenH - rootBox.size.height) * 0.5
         collectHitTargets(rootBox, offsetX: rootOffsetX, offsetY: rootOffsetY)
 
         sequence &+= 1
@@ -1452,6 +1461,8 @@ internal final class _EmbeddedRuntime: @unchecked Sendable {
             root: rootBox,
             screenW: screenW,
             screenH: screenH,
+            safeTop: safeTop,
+            safeBottom: safeBottom,
             isDark: isDark,
             sequence: sequence
         )

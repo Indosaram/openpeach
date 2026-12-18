@@ -6,13 +6,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:tes
 import { computeLayout } from '../../core/src/scene.ts';
 import { renderSceneWithSkia } from '../../core/src/skia-renderer.ts';
 import {
-  BRIDGE_REGISTRY,
-  EXPO_ROUTER_BRIDGE_PATH,
   Linking,
   bundleResolvedReactNativeProject,
   createExpoRouterStore,
-  createOpenPeachRoot,
-  hasImplementedBridge,
+  createFabricRoot as createOpenPeachRoot,
   matchExpoRoute,
   mockBridgeBus,
   parseDeepLinkToHref,
@@ -23,6 +20,10 @@ import {
   triggerMockDeepLink,
   type SceneNode,
 } from '../src/index.ts';
+import {
+  hasTurboExpoModuleBinding,
+  resolveTurboExpoModuleBinding,
+} from '../src/turbomodule-resolver.ts';
 import {
   ExpoRouterProvider,
   Link,
@@ -40,7 +41,7 @@ import {
   useSegments,
   type ExpoRouterComponentMap,
   type StackProps,
-} from '../src/bridges/expo-router.ts';
+} from '../src/runtime/expo-router.ts';
 
 const createdTempDirs: string[] = [];
 
@@ -618,9 +619,9 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
     expect(findByTestID(root.getSceneTree(), 'redirected-settings')).not.toBeNull();
     root.unmount();
 
-    // Verify registry & bundler integration
-    expect(hasImplementedBridge('expo-router')).toBe(true);
-    expect(BRIDGE_REGISTRY.get('expo-router')?.entrypoint).toBe(EXPO_ROUTER_BRIDGE_PATH);
+    // Verify TurboModule/ExpoModulesCore resolver & bundler integration
+    expect(hasTurboExpoModuleBinding('expo-router')).toBe(true);
+    expect(resolveTurboExpoModuleBinding('expo-router')?.hostModulePath).toEndWith('runtime/expo-router.ts');
 
     const outDir = makeTempDir('openpeach-t7-bundle-out-');
     const bundled = await bundleResolvedReactNativeProject(projectDir, { outDir });
@@ -704,7 +705,8 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
     expect(parseDeepLinkToHref('not a valid url')).toBeNull();
     expect(matchExpoRoute(manifest, '/does/not/exist').matched).toBe(false);
 
-    const bridgeSource = fs.readFileSync(EXPO_ROUTER_BRIDGE_PATH, 'utf8');
+    const routerHostPath = resolveTurboExpoModuleBinding('expo-router')!.hostModulePath;
+    const bridgeSource = fs.readFileSync(routerHostPath, 'utf8');
     expect(bridgeSource).not.toMatch(/window\.history/);
     expect(Unmatched).toBeDefined();
   });
@@ -809,7 +811,7 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
     expect(tabBar).not.toBeNull();
     // 49pt UIKit bar + 34pt iPhone 17 Pro bottom safe area = 83pt
     expect(tabBar?.style.height).toBe(83);
-    expect(tabBar?.style.backgroundColor).toBe('rgb(255, 255, 255)');
+    expect(['rgb(255, 255, 255)', 'rgba(255, 255, 255, 1)']).toContain(tabBar?.style.backgroundColor ?? '');
 
     // Labels hidden when tabBarShowLabel=false, icons rendered with active/inactive tints
     expect(findByTestID(tree, 'expo-router-tab-label-index')).toBeNull();
@@ -817,9 +819,9 @@ describe('Todo 7: expo-router File-Based Route Manifest, Runtime & Linking Sync'
     const activeIcon = findByTestID(tree, 'icon-products');
     const inactiveIcon = findByTestID(tree, 'icon-settings');
     expect(activeIcon?.text).toBe('F');
-    expect(activeIcon?.style.color).toBe('rgb(0, 122, 255)');
+    expect(['rgb(0, 122, 255)', 'rgba(0, 122, 255, 1)']).toContain(activeIcon?.style.color ?? '');
     expect(inactiveIcon?.text).toBe('U');
-    expect(inactiveIcon?.style.color).toBe('#8E8E8F');
+    expect(['#8E8E8F', 'rgba(142, 142, 143, 1)']).toContain(inactiveIcon?.style.color ?? '');
     root.unmount();
   });
 });

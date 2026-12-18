@@ -634,15 +634,15 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
 });
 
 describe('Swift default device metrics', () => {
-  test('OpenPeachDefaultDevice in SwiftUI.swift matches the default device preset', () => {
+  test('UIScreen.main defaults in OpenPeachSDK match the default device preset', () => {
     const swift = fs.readFileSync(
-      path.join(REPO_ROOT, 'swift/OpenPeachSwiftUI/SwiftUI/SwiftUI.swift'),
+      path.join(REPO_ROOT, 'swift/OpenPeachSDK/Sources/UIKit/UIScreen.swift'),
       'utf8'
     );
     const preset = resolveDevicePreset();
-    const size = swift.match(/static let size = CGSize\(width: ([\d.]+), height: ([\d.]+)\)/);
+    const size = swift.match(/bounds: CGRect = CGRect\(x: 0, y: 0, width: ([\d.]+), height: ([\d.]+)\)/);
     const insets = swift.match(
-      /static let safeAreaInsets = EdgeInsets\(top: ([\d.]+), leading: ([\d.]+), bottom: ([\d.]+), trailing: ([\d.]+)\)/
+      /safeAreaInsets: UIEdgeInsets = UIEdgeInsets\(top: ([\d.]+), left: ([\d.]+), bottom: ([\d.]+), right: ([\d.]+)\)/
     );
     expect(size?.slice(1).map(Number)).toEqual([preset.width, preset.height]);
     expect(insets?.slice(1).map(Number)).toEqual([

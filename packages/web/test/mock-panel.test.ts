@@ -8,7 +8,7 @@ import {
   mockBridgeBus,
   resetMockBridgeBus,
   type LocationObject,
-} from '../../react-native/src/bridges/expo-core.ts';
+} from '../../react-native/src/runtime/expo-core.ts';
 import {
   createMockPanelController,
   GPS_PRESETS,

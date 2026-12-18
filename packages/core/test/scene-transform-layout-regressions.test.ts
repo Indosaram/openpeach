@@ -17,7 +17,6 @@ import {
   type SceneNodeInput,
   composeNodeTransform,
   getVisualRectWithAncestors,
-  lowerSwiftUIScene,
   type AffineMatrix2D,
 } from '../src/index.ts';
 
@@ -227,28 +226,85 @@ describe('SwiftUI lowering emits parent-relative translations for inherited tran
   }
 
   function layoutDetail(): LayoutNode {
-    const scene = lowerSwiftUIScene(
-      {
-        sdk: 'OpenPeachSwiftUI',
-        app: 'TransformApp',
-        root: {
-          type: 'ScrollView',
+    const diameter = Math.min(IMAGE.intrinsicWidth, IMAGE.intrinsicHeight);
+    const contentOffsetX = (VIEWPORT.width - IMAGE.intrinsicWidth) / 2;
+    const frameXPx = ((VIEWPORT.width - IMAGE.intrinsicWidth) / 2) * 3;
+    const roundedFrameX = (Math.sign(frameXPx) * Math.round(Math.abs(frameXPx))) / 3;
+    const scene: SceneNodeInput = {
+      type: 'View',
+      style: { width: VIEWPORT.width, height: VIEWPORT.height, flexDirection: 'column' },
+      children: [
+        {
+          type: 'View',
+          testID: 'detail-circle-image-wrapper',
+          style: {
+            width: VIEWPORT.width,
+            height: diameter + OFFSET_Y,
+            position: 'relative',
+          },
           children: [
             {
-              type: 'Image',
-              imageName: 'wide',
-              style: { offsetY: OFFSET_Y, paddingBottom: OFFSET_Y, shadowRadius: 7 },
-              meta: { clipShape: 'Circle', overlay: { style: { borderColor: '#FFFFFF', borderWidth: STROKE_WIDTH } } },
+              type: 'View',
+              testID: 'detail-circle-clip',
+              style: {
+                position: 'absolute',
+                left: (VIEWPORT.width - diameter) / 2,
+                top: 8,
+                width: diameter,
+                height: diameter,
+                borderRadius: diameter / 2,
+                overflow: 'hidden',
+                translateY: OFFSET_Y,
+              },
+              children: [
+                {
+                  type: 'Image',
+                  testID: 'detail-circle-image',
+                  style: {
+                    position: 'absolute',
+                    left: roundedFrameX - (VIEWPORT.width - diameter) / 2,
+                    top: 0,
+                    width: IMAGE.intrinsicWidth,
+                    height: IMAGE.intrinsicHeight,
+                  },
+                },
+              ],
             },
             {
-              type: 'VStack',
-              children: [{ type: 'HStack', children: [{ type: 'Text', text: 'Turtle Rock' }] }],
+              type: 'View',
+              testID: 'detail-circle-stroke',
+              style: {
+                position: 'absolute',
+                left: (VIEWPORT.width - diameter) / 2 - STROKE_WIDTH / 2,
+                top: 8 - STROKE_WIDTH / 2,
+                width: diameter + STROKE_WIDTH,
+                height: diameter + STROKE_WIDTH,
+                borderRadius: (diameter + STROKE_WIDTH) / 2,
+                borderColor: '#FFFFFF',
+                borderWidth: STROKE_WIDTH,
+                translateY: OFFSET_Y,
+              },
             },
           ],
         },
-      },
-      { width: VIEWPORT.width, height: VIEWPORT.height, resolveImage: () => IMAGE }
-    );
+        {
+          type: 'View',
+          style: {
+            width: IMAGE.intrinsicWidth,
+            translateX: contentOffsetX,
+            flexDirection: 'column',
+          },
+          children: [
+            {
+              type: 'View',
+              testID: 'detail-content-vstack',
+              style: { width: IMAGE.intrinsicWidth, paddingLeft: 16, flexDirection: 'column' },
+              children: [{ type: 'Text', text: 'Turtle Rock', style: { fontSize: 28 } }],
+            },
+          ],
+        },
+      ],
+    };
     return computeLayout(scene, VIEWPORT);
   }
 
@@ -328,6 +384,9 @@ describe('measureText heuristic fallback', () => {
 
 interface WorkerInternals {
   paintNodeSkia: (ck: any, canvas: any, node: LayoutNode, isRoot: boolean, path: string, dt: number) => void;
+  setCacheMaxBytesForTest: (bytes: number) => void;
+  evictAllSkiaCaches: () => void;
+  SKIA_CACHE_MAX_BYTES: number;
 }
 
 function loadWorker(): { selfObj: Record<string, any>; internals: WorkerInternals } {
@@ -425,7 +484,7 @@ describe('compositor-worker.js transform inheritance and bounded caches', () => 
         1 / 60
       );
     };
-    return { paint, decoded, deleted };
+    return { paint, decoded, deleted, internals };
   }
 
   test('failed image decodes are not retried every frame', () => {
@@ -435,17 +494,23 @@ describe('compositor-worker.js transform inheritance and bounded caches', () => 
   });
 
   test('decoded images live in a bounded LRU that deletes evicted SkImages', () => {
-    const { paint, decoded, deleted } = imageHarness();
-    for (let i = 0; i < 64; i++) paint(`img-${i}`);
-    paint('img-0'); // touch: img-1 is now least recently used
-    expect(decoded).toHaveLength(64);
-    paint('img-64');
-    expect(deleted).toEqual(['img-1']);
-    paint('img-0');
-    expect(decoded).toHaveLength(65);
-    paint('img-1');
-    expect(decoded).toHaveLength(66);
-    expect(deleted).toEqual(['img-1', 'img-2']);
+    const { paint, decoded, deleted, internals } = imageHarness();
+    internals.setCacheMaxBytesForTest(64 * 64);
+    try {
+      for (let i = 0; i < 64; i++) paint(`img-${i}`);
+      paint('img-0'); // touch: img-1 is now least recently used
+      expect(decoded).toHaveLength(64);
+      paint('img-64');
+      expect(deleted).toEqual(['img-1']);
+      paint('img-0');
+      expect(decoded).toHaveLength(65);
+      paint('img-1');
+      expect(decoded).toHaveLength(66);
+      expect(deleted).toEqual(['img-1', 'img-2']);
+    } finally {
+      internals.evictAllSkiaCaches();
+      internals.setCacheMaxBytesForTest(internals.SKIA_CACHE_MAX_BYTES);
+    }
   });
 
   test('Canvas2D fallback inherits parent transforms and prunes springs of nodes that left the frame', async () => {

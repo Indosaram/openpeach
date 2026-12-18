@@ -404,6 +404,35 @@ open class UITableView: UIScrollView {
         didSet { setNeedsLayout() }
     }
 
+    /// Corner radius for `.insetGrouped` section cards (defaults to 10 for classic UIKit; SwiftUI iOS 27.2 uses 26).
+    open var sectionCardCornerRadius: CGFloat = 10 {
+        didSet { setNeedsLayout() }
+    }
+
+    /// Vertical gap between sections in `.grouped`/`.insetGrouped` styles.
+    open var sectionSpacing: CGFloat = 18 {
+        didSet { setNeedsLayout() }
+    }
+
+    open var headedSectionTopSpacing: CGFloat? = nil {
+        didSet { setNeedsLayout() }
+    }
+
+    /// Top inset before the first section in `.grouped`/`.insetGrouped` styles.
+    open var firstSectionTopInset: CGFloat = 12 {
+        didSet { setNeedsLayout() }
+    }
+
+    /// Whether `.grouped`/`.insetGrouped` section header titles are uppercased (false for iOS 27.2 SwiftUI Form).
+    open var uppercasesSectionHeaders: Bool = true {
+        didSet { setNeedsLayout() }
+    }
+
+    /// Font used for `.grouped`/`.insetGrouped` section header titles when non-nil.
+    open var sectionHeaderFont: UIFont? = nil {
+        didSet { setNeedsLayout() }
+    }
+
     open var separatorStyle: SeparatorStyle = .singleLine {
         didSet { setNeedsLayout() }
     }
@@ -413,6 +442,11 @@ open class UITableView: UIScrollView {
     }
 
     open var separatorInset: UIEdgeInsets = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 0)
+
+    /// Optional extra vertical flow height reserved for each inter-row separator (0 for standard UIKit hairline overlay).
+    open var separatorFlowHeight: CGFloat = 0 {
+        didSet { setNeedsLayout() }
+    }
 
     open var allowsSelection: Bool = true
     open var allowsMultipleSelection: Bool = false
@@ -620,7 +654,7 @@ open class UITableView: UIScrollView {
         let width = bounds.width > 0 ? bounds.width : UIScreen.main.bounds.width
         let horizontalMargin: CGFloat = (style == .insetGrouped) ? 16 : 0
         let contentWidth = max(0, width - horizontalMargin * 2)
-        let sectionGap: CGFloat = (style == .plain) ? 0 : 18
+        let sectionGap: CGFloat = (style == .plain) ? 0 : sectionSpacing
 
         var cursorY: CGFloat = 0
 
@@ -632,14 +666,20 @@ open class UITableView: UIScrollView {
         }
 
         for section in 0..<sections {
-            if style != .plain && cursorY == 0 {
-                cursorY += 12
+            let customHeader = _activeTableDelegate?.tableView(self, viewForHeaderInSection: section)
+            let headerTitle = ds.tableView(self, titleForHeaderInSection: section)
+            let hasHeader = (customHeader != nil) || (headerTitle != nil && !(headerTitle!.isEmpty))
+
+            if style != .plain {
+                if section == 0 && cursorY == 0 {
+                    cursorY += firstSectionTopInset
+                } else if section > 0 {
+                    cursorY += hasHeader ? (headedSectionTopSpacing ?? sectionGap) : sectionGap
+                }
             }
             let sectionStartY = cursorY
 
             // Section Header
-            let customHeader = _activeTableDelegate?.tableView(self, viewForHeaderInSection: section)
-            let headerTitle = ds.tableView(self, titleForHeaderInSection: section)
             if let customHeader {
                 let delegateH = _activeTableDelegate?.tableView(self, heightForHeaderInSection: section) ?? UITableView.automaticDimension
                 let h = delegateH != UITableView.automaticDimension ? delegateH : max(sectionHeaderHeight, customHeader.frame.height)
@@ -652,9 +692,11 @@ open class UITableView: UIScrollView {
                 let h = delegateH != UITableView.automaticDimension ? delegateH : max(28, sectionHeaderHeight)
                 let headerView = UIView(frame: CGRect(x: horizontalMargin, y: cursorY, width: contentWidth, height: h))
                 headerView.backgroundColor = (style == .plain) ? .secondarySystemBackground : .clear
-                let lbl = UILabel(frame: CGRect(x: 16, y: 0, width: max(0, contentWidth - 32), height: h))
-                lbl.text = (style == .plain) ? headerTitle : headerTitle.uppercased()
-                lbl.font = .systemFont(ofSize: 13, weight: style == .plain ? .semibold : .regular)
+                let lblY: CGFloat = (style != .plain && !uppercasesSectionHeaders) ? max(0, h - 30) : 0
+                let lblH: CGFloat = (style != .plain && !uppercasesSectionHeaders) ? min(20, h) : h
+                let lbl = UILabel(frame: CGRect(x: 20, y: lblY, width: max(0, contentWidth - 40), height: lblH))
+                lbl.text = (style == .plain || !uppercasesSectionHeaders) ? headerTitle : headerTitle.uppercased()
+                lbl.font = sectionHeaderFont ?? .systemFont(ofSize: 13, weight: style == .plain ? .semibold : .regular)
                 lbl.textColor = .secondaryLabel
                 headerView.addSubview(lbl)
                 addSubview(headerView)
@@ -668,7 +710,7 @@ open class UITableView: UIScrollView {
             if style == .insetGrouped && rows > 0 {
                 let card = UIView()
                 card.backgroundColor = .secondarySystemGroupedBackground
-                card.layer.cornerRadius = 10
+                card.layer.cornerRadius = sectionCardCornerRadius
                 card.clipsToBounds = true
                 addSubview(card)
                 _decorationViews.append(card)
@@ -711,11 +753,13 @@ open class UITableView: UIScrollView {
                 cell.addGestureRecognizer(tap)
 
                 // Hairline separator between rows
-                if separatorStyle == .singleLine && (style == .plain || row < rows - 1) {
-                    let sepY = (sectionCardContainer != nil ? localY : cursorY) + cellH - 0.5
+                let hasSep = separatorStyle == .singleLine && (style == .plain || row < rows - 1)
+                if hasSep {
+                    let sepH: CGFloat = separatorFlowHeight > 0 ? separatorFlowHeight : 0.5
+                    let sepY = (sectionCardContainer != nil ? localY : cursorY) + cellH - (separatorFlowHeight > 0 ? 0 : 0.5)
                     let sepX = (sectionCardContainer != nil ? 0 : horizontalMargin) + separatorInset.left
                     let sepW = max(0, contentWidth - separatorInset.left - separatorInset.right)
-                    let sep = UIView(frame: CGRect(x: sepX, y: sepY, width: sepW, height: 0.5))
+                    let sep = UIView(frame: CGRect(x: sepX, y: sepY, width: sepW, height: sepH))
                     sep.backgroundColor = separatorColor ?? .separator
                     sep.isUserInteractionEnabled = false
                     if let card = sectionCardContainer {
@@ -726,8 +770,9 @@ open class UITableView: UIScrollView {
                     }
                 }
 
-                cursorY += cellH
-                localY += cellH
+                let extraSep: CGFloat = (hasSep && separatorFlowHeight > 0) ? separatorFlowHeight : 0
+                cursorY += cellH + extraSep
+                localY += cellH + extraSep
             }
 
             if let card = sectionCardContainer {
@@ -766,10 +811,6 @@ open class UITableView: UIScrollView {
                 height: max(0, cursorY - sectionStartY)
             )
             _sectionRects.append(sectionRect)
-
-            if section < sections - 1 {
-                cursorY += sectionGap
-            }
         }
 
         if let footer = tableFooterView {

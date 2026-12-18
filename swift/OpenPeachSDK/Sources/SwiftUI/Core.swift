@@ -1,5 +1,6 @@
 @_exported import CoreGraphics
 @_exported import OpenPeachFoundation
+@_exported import OpenPeachObservation
 @_exported import QuartzCore
 @_exported import UIKit
 

@@ -297,15 +297,13 @@ export type {
   MapTileFetchResult,
 } from './map-renderer.ts';
 
-export { lowerSwiftUIScene } from './swiftui-engine.ts';
 export type {
   ResolvedImageAsset,
   SwiftUIImageResolver,
-  SwiftUILowerOptions,
   SwiftUISceneStyle,
   SwiftUISceneNode,
   SwiftUIScenePayload,
-} from './swiftui-engine.ts';
+} from './swiftui-project-runtime.ts';
 
 export { FrameLoop, DEVICE_PROFILES, renderEnvironmentForDevice } from './frameloop.ts';
 export type {
@@ -372,7 +370,7 @@ export {
   createXcassetsImageResolver,
   createAssetCatalogsImageResolver,
   loadSwiftUIProject,
-  lowerSwiftUIProjectScene,
+  getSwiftUIProjectScene,
   renderSwiftUISceneWithSkia,
 } from './swiftui-project-runtime.ts';
 export type {

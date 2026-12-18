@@ -31,14 +31,14 @@ import type {
   VirtualizationMetadata,
 } from '../../core/src/scene.ts';
 import { computeVirtualWindow } from '../../core/src/scroll-physics.ts';
-import type { GestureDescriptor, GestureRunner } from './bridges/gesture-handler.ts';
+import type { GestureDescriptor, GestureRunner } from './runtime/gesture-handler.ts';
 import {
   clampDynamicTypeScale,
   getThemeTokens,
   type ColorScheme,
   type ThemeEnvironment,
 } from '../../core/src/theme-tokens.ts';
-import { Linking } from './bridges/expo-core.ts';
+import { Linking } from './runtime/expo-core.ts';
 import {
   AnimatedEvent,
   AnimatedInterpolation,
@@ -66,7 +66,7 @@ import {
   subtract,
   timing,
   unforkEvent,
-} from './animated.ts';
+} from './runtime/animated-driver.ts';
 
 export {
   AnimatedNode,
@@ -79,7 +79,7 @@ export {
   type ManualFrameDriver,
   type CompositeAnimation,
   type EndResult,
-} from './animated.ts';
+} from './runtime/animated-driver.ts';
 import {
   DEFAULT_DEVICE_PRESET_ID,
   IOS_SWITCH_MEASUREMENT,
@@ -2836,7 +2836,7 @@ export {
   type MockBridgeState,
   type MockBridgeStateListener,
   type BridgeCallLogListener,
-} from './bridges/expo-core.ts';
+} from './runtime/expo-core.ts';
 
 // ============================================================================
 // M4 Re-exports: Native Module Compiler, Metro-Compat Bun Bundler, RN Runner
@@ -2868,33 +2868,6 @@ export {
 } from './bundler.ts';
 
 export {
-  BRIDGE_REGISTRY,
-  DEFAULT_BRIDGE_REGISTRY_ENTRIES,
-  EXPO_CORE_BRIDGE_PATH,
-  STORAGE_BRIDGE_PATH,
-  EXPO_ROUTER_BRIDGE_PATH,
-  REANIMATED_BRIDGE_PATH,
-  GESTURE_HANDLER_BRIDGE_PATH,
-  SVG_BRIDGE_PATH,
-  EXPO_EXTENDED_BRIDGE_PATH,
-  extractCanonicalPackageName,
-  getBridgeEntry,
-  getImplementedBridgeEntry,
-  hasImplementedBridge,
-  isRegisteredBridgePackage,
-  listImplementedBridgePackages,
-  listRegisteredBridgePackages,
-  getImplementedBridgeEntrypoints,
-  registerBridgeEntry,
-  resetBridgeRegistry,
-  generateBridgeWrapperSource,
-  type BridgeStatus,
-  type BridgeCategory,
-  type BridgeRegistryEntry,
-  type ImplementedBridgeRegistryEntry,
-} from './bridges/registry.ts';
-
-export {
   applyReactNativeFlexLayout,
   runReactNativeApp,
   type RunReactNativeAppOptions,
@@ -2902,20 +2875,15 @@ export {
 } from './rn-runner.ts';
 
 export {
-  openPeachReconciler,
-  flushSync,
-  createOpenPeachRoot,
-  renderRoot,
-  renderToSceneTree,
-  resolveContainerSceneTree,
-  type OpenPeachHostType,
-  type OpenPeachHostProps,
-  type OpenPeachHostContext,
-  type OpenPeachErrorRecord,
-  type OpenPeachContainer,
-  type CreateOpenPeachRootOptions,
-  type OpenPeachRoot,
-} from './reconciler.ts';
+  createFabricRoot,
+  renderFabricRoot,
+  renderToFabricSceneTree,
+  flushFabricSync,
+  type FabricErrorRecord,
+  type CreateFabricRootOptions,
+  type FabricRoot,
+  type ReactFabricRendererMode,
+} from './fabric-renderer.ts';
 
 export {
   DEFAULT_ASSET_HTTP_PREFIX,
@@ -2980,7 +2948,7 @@ export {
   type ExpoRouterInstance,
   type ExpoRouterComponentMap,
   type ExpoRouterProviderProps,
-} from './bridges/expo-router.ts';
+} from './runtime/expo-router.ts';
 
 export {
   AsyncStorage,
@@ -3007,7 +2975,7 @@ export {
   type SecureStoreOptions,
   type SecureStoreStatic,
   type StorageBridgeInstance,
-} from './bridges/storage.ts';
+} from './runtime/storage.ts';
 
 export {
   ExpoCamera,
@@ -3073,7 +3041,7 @@ export {
   type DeviceTypeValue,
   type NetInfoState,
   type NetInfoChangeHandler,
-} from './bridges/expo-extended.ts';
+} from './runtime/expo-extended.ts';
 
 export {
   Svg,
@@ -3117,7 +3085,7 @@ export {
   type TextProps as SvgTextProps,
   type TSpanProps,
   type ParsedSvgXmlResult,
-} from './bridges/svg.ts';
+} from './runtime/svg.ts';
 
 const registeredApps = new Map<string, () => unknown>();
 

@@ -1,13 +1,13 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { getSfSymbolGlyph, getTabBarSfSymbolGlyph } from '../src/bridges/sf-symbol-glyphs.ts';
+import { getSfSymbolGlyph, getTabBarSfSymbolGlyph } from '../src/runtime/sf-symbol-glyphs.ts';
 import {
   referencedSfSymbolNames,
   sfSymbolGlyph,
   sfSymbolGlyphs,
   sfSymbolSetInfo,
-} from '../src/bridges/generated/sf-symbols.ts';
+} from '../src/runtime/generated/sf-symbols.ts';
 
 const CORE_GLYPHS_NAME_COUNT = 9649; // name_availability.plist of the iOS 27.2 (24B8117) runtime
 
@@ -49,7 +49,7 @@ describe('SF Symbols generated from the iOS 27.2 runtime', () => {
 
   test('legacy alias names resolve to their canonical symbol', () => {
     const aliases = JSON.parse(
-      readFileSync(join(import.meta.dir, '../src/bridges/generated/sf-symbols/aliases.json'), 'utf8')
+      readFileSync(join(import.meta.dir, '../src/runtime/generated/sf-symbols/aliases.json'), 'utf8')
     ) as Record<string, string>;
     const [alias, canonical] = Object.entries(aliases).find(([, c]) => sfSymbolGlyph('symbol-view', c))!;
     expect(sfSymbolGlyph('symbol-view', alias)).toEqual(sfSymbolGlyph('symbol-view', canonical));

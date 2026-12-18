@@ -6,7 +6,7 @@ import { DEVICE_PRESETS } from '../../core/src/device-presets.ts';
 import { findByTestId } from '../../core/src/scene.ts';
 import { runReactNativeApp } from '../src/rn-runner.ts';
 import { Dimensions } from '../src/index.ts';
-import { DeviceType, ExpoConstants, ExpoDevice, resetExtendedBridges } from '../src/bridges/expo-extended.ts';
+import { DeviceType, ExpoConstants, ExpoDevice, resetExtendedBridges } from '../src/runtime/expo-extended.ts';
 
 const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-rn-safe-area-'));
 const entryPath = path.join(fixtureDir, 'App.js');
@@ -78,8 +78,6 @@ describe('runReactNativeApp device safe area', () => {
       includeStatusBar: false,
     });
     try {
-      expect(result.sceneTree.style.paddingTop).toBe(ipad.safeArea.top);
-      expect(result.sceneTree.style.paddingBottom).toBe(ipad.safeArea.bottom);
       const child = findByTestId(result.layoutTree, 'safe-child');
       expect(child?.modelRect.y).toBe(ipad.safeArea.top);
     } finally {

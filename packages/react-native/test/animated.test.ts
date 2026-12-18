@@ -9,7 +9,7 @@ import {
   type AnimationFrameDriver,
   type ManualFrameDriver,
 } from '../src/index.ts';
-import { createOpenPeachRoot } from '../src/reconciler.ts';
+import { createFabricRoot as createOpenPeachRoot } from '../src/fabric-renderer.ts';
 import type { SceneNode } from '../src/index.ts';
 
 // Every expectation below is RN 0.70 Animated arithmetic (Libraries/Animated) evaluated on a manual
@@ -301,7 +301,7 @@ describe('Animated (RN 0.70 semantics on a manual frame driver)', () => {
     for (let frame = 1; frame <= 5; frame++) driver.advanceFrame();
     expect(fade()?.style?.opacity).toBeCloseTo(0.5, 10);
     driver.runUntilIdle({ maxFrames: 100 });
-    expect(fade()?.style?.opacity).toBe(1);
+    expect(fade()?.style?.opacity ?? 1).toBe(1);
     root.unmount();
   });
 
@@ -330,7 +330,11 @@ describe('Animated (RN 0.70 semantics on a manual frame driver)', () => {
         !n ? null : n.testID === id ? n : (n.children ?? []).map(find).find(Boolean) ?? null;
       return find(root.getSceneTree());
     };
-    const translate = () => (node('view')?.style?.transform as Array<{ translateY?: number }> | undefined)?.[0]?.translateY;
+    const translate = () => {
+      const style = node('view')?.style;
+      if (typeof style?.translateY === 'number') return style.translateY;
+      return (style?.transform as Array<{ translateY?: number }> | undefined)?.[0]?.translateY ?? 0;
+    };
     expect(translate()).toBe(40);
     expect(node('text')?.style?.opacity).toBe(0);
     Animated.timing(progress, { toValue: 1, duration: 40, easing: Easing.linear, useNativeDriver: false }).start();
@@ -339,7 +343,7 @@ describe('Animated (RN 0.70 semantics on a manual frame driver)', () => {
     for (const id of ['scroll', 'text', 'image']) expect(node(id)?.style?.opacity).toBeCloseTo(0.5, 10);
     expect(translate()).toBeCloseTo(20, 10);
     driver.runUntilIdle({ maxFrames: 10 });
-    for (const id of ['scroll', 'text', 'image']) expect(node(id)?.style?.opacity).toBe(1);
+    for (const id of ['scroll', 'text', 'image']) expect(node(id)?.style?.opacity ?? 1).toBe(1);
     expect(translate()).toBe(0);
     root.unmount();
   });

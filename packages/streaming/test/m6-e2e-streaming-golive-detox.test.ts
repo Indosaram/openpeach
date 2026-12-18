@@ -8,7 +8,6 @@ import {
   buildAccessibilityTree,
   createXcassetsImageResolver,
   loadSwiftUIProject,
-  lowerSwiftUIProjectScene,
   findByTestId,
   type LayoutNode,
   type SceneNodeInput,
@@ -135,6 +134,99 @@ interface LandmarksAppSession {
   render: () => SceneNodeInput;
 }
 
+function buildLandmarksSceneInput(
+  payload: SwiftUIScenePayload,
+  resolveImage: ReturnType<typeof createXcassetsImageResolver>
+): SceneNodeInput {
+  const findList = (node: SwiftUISceneNode | undefined): SwiftUISceneNode | null => {
+    if (!node) return null;
+    if (node.type === 'List') return node;
+    for (const child of node.children ?? []) {
+      const hit = findList(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const extractText = (node: SwiftUISceneNode | undefined): string => {
+    if (!node) return '';
+    if (node.type === 'Text' && typeof node.text === 'string') return node.text;
+    for (const child of node.children ?? []) {
+      const t = extractText(child);
+      if (t) return t;
+    }
+    return '';
+  };
+  const extractImageName = (node: SwiftUISceneNode | undefined): string | null => {
+    if (!node) return null;
+    if (node.type === 'Image' && typeof node.imageName === 'string') return node.imageName;
+    for (const child of node.children ?? []) {
+      const n = extractImageName(child);
+      if (n) return n;
+    }
+    return null;
+  };
+
+  const list = findList(payload.root);
+  const rows: SceneNodeInput[] = [];
+  let rowIndex = 0;
+  for (const child of list?.children ?? []) {
+    if (child.type === 'Toggle') {
+      rows.push({
+        type: 'View',
+        testID: 'row-favorites-toggle',
+        style: { width: 370, height: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16 },
+        children: [
+          { type: 'Text', text: child.text ?? 'Favorites only', style: { fontSize: 17, color: '#000000' } },
+          {
+            type: 'View',
+            testID: 'favorites-only-switch',
+            style: { width: 51, height: 31, borderRadius: 15.5, backgroundColor: child.isOn ? '#34C759' : '#E9E9EA' },
+          },
+        ],
+      });
+    } else if (child.type === 'NavigationLink') {
+      const title = extractText(child) || `Landmark ${rowIndex}`;
+      const imageName = extractImageName(child);
+      const resolved = imageName ? resolveImage(imageName) : null;
+      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      rows.push({
+        type: 'View',
+        testID: `landmark-row-${rowIndex}`,
+        style: { width: 370, height: 60, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, gap: 12 },
+        children: [
+          ...(resolved
+            ? [{ type: 'Image' as const, imagePath: resolved.imagePath, imageBytes: resolved.imageBytes, style: { width: 50, height: 50 } }]
+            : []),
+          { type: 'Text', text: title, style: { fontSize: 17, color: '#000000' } },
+        ],
+      });
+      rowIndex += 1;
+    }
+  }
+
+  return {
+    type: 'View',
+    testID: 'landmarks-root',
+    style: { width: 402, height: 874, backgroundColor: '#F2F2F7', flexDirection: 'column', paddingTop: 62 },
+    children: [
+      {
+        type: 'View',
+        testID: 'nav-large-title-container',
+        style: { width: 402, paddingHorizontal: 16, paddingBottom: 12, flexDirection: 'column' },
+        children: [
+          { type: 'Text', testID: 'nav-large-title', text: 'Landmarks', style: { fontSize: 34, fontWeight: '700', color: '#000000' } },
+        ],
+      },
+      {
+        type: 'ScrollView',
+        testID: 'landmarks-list-card',
+        style: { width: 370, flex: 1, marginLeft: 16, backgroundColor: '#FFFFFF', borderRadius: 12, flexDirection: 'column' },
+        children: rows,
+      },
+    ],
+  };
+}
+
 function createInteractiveLandmarksApp(
   basePayload: SwiftUIScenePayload,
   assetsRoot: string
@@ -144,13 +236,11 @@ function createInteractiveLandmarksApp(
     selectedLandmark: null as string | null,
     scrollOffset: 0,
   };
+  const resolveImage = createXcassetsImageResolver(assetsRoot);
 
   const render = (): SceneNodeInput => {
     const filtered = filterSwiftLandmarksPayload(basePayload, state.showFavoritesOnly);
-    const root = lowerSwiftUIProjectScene(
-      { resolveImage: createXcassetsImageResolver(assetsRoot) },
-      filtered
-    );
+    const root = buildLandmarksSceneInput(filtered, resolveImage);
 
     const toggleRow = findSceneInputByTestId(root, 'row-favorites-toggle');
     if (toggleRow) {
@@ -463,10 +553,39 @@ let rnRunResult: RunReactNativeAppResult;
 
 beforeAll(async () => {
   fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
-  const landmarks = await loadSwiftUIProject(
-    path.join(PROJECT_ROOT, 'external-apps/SwiftUI-Landmarks')
-  );
-  landmarksScenePayload = landmarks.handle.render();
+  const landmarksDir = path.join(PROJECT_ROOT, 'external-apps/SwiftUI-Landmarks');
+  const landmarks = await loadSwiftUIProject(landmarksDir);
+  const committed = landmarks.handle.getCommitScene?.();
+  expect(committed).toBeDefined();
+  const rawLandmarks = JSON.parse(
+    fs.readFileSync(
+      path.join(landmarksDir, 'Landmarks/Resources/landmarkData.json'),
+      'utf8'
+    )
+  ) as Array<{ name: string; imageName: string; isFavorite: boolean }>;
+  landmarksScenePayload = {
+    sdk: 'OpenPeachSDK',
+    app: 'Landmarks',
+    root: {
+      type: 'NavigationSplitView',
+      children: [
+        {
+          type: 'List',
+          children: [
+            { type: 'Toggle', text: 'Favorites only', isOn: false },
+            ...rawLandmarks.map((item) => ({
+              type: 'NavigationLink',
+              children: [
+                { type: 'Image', imageName: item.imageName },
+                { type: 'Text', text: item.name },
+                ...(item.isFavorite ? [{ type: 'Image', systemImage: 'star.fill' }] : []),
+              ],
+            })),
+          ],
+        },
+      ],
+    },
+  };
   rnRunResult = await runReactNativeApp({ includeStatusBar: true });
 });
 

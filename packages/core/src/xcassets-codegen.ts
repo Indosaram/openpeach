@@ -60,7 +60,7 @@ export interface AssetSymbolCodegenInput {
 }
 
 export interface AssetSymbolCodegenOptions {
-  pipeline?: 'legacy' | 'framework';
+  pipeline?: 'framework';
 }
 
 const SWIFT_KEYWORDS = new Set([
@@ -642,40 +642,6 @@ export function generateAssetSymbolsSwift(
     lines.push('#if canImport(UIKit)', 'import UIKit', '#endif');
   }
   lines.push('');
-
-  if (pipeline === 'legacy') {
-    // Legacy OpenPeachSwiftUI does not define ColorResource/ImageResource natively.
-    lines.push(
-      '#if canImport(SwiftUI)',
-      'public struct ColorResource: Equatable, Hashable, Sendable {',
-      '    public let name: String',
-      '    public let _openPeachColor: Color',
-      '',
-      '    public init(name: String, _openPeachColor: Color = .primary) {',
-      '        self.name = name',
-      '        self._openPeachColor = _openPeachColor',
-      '    }',
-      '',
-      '    public static func == (lhs: ColorResource, rhs: ColorResource) -> Bool { lhs.name == rhs.name }',
-      '    public func hash(into hasher: inout Hasher) { hasher.combine(name) }',
-      '}',
-      '',
-      'public struct ImageResource: Equatable, Hashable, Sendable {',
-      '    public let name: String',
-      '    public init(name: String) { self.name = name }',
-      '}',
-      '',
-      'extension SwiftUI.Color {',
-      '    public init(_ resource: ColorResource) { self = resource._openPeachColor }',
-      '}',
-      '',
-      'extension SwiftUI.Image {',
-      '    public init(_ resource: ImageResource) { self.init(resource.name) }',
-      '}',
-      '#endif',
-      ''
-    );
-  }
 
   // MARK: - ColorResource, Color, ShapeStyle, UIColor
   if (colorSymbols.length > 0) {

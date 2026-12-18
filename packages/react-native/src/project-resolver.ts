@@ -27,7 +27,6 @@ import {
   type ParsedExpoModuleConfig,
   type ParsedPodspec,
 } from '../../core/src/native-package-builder.ts';
-import { OPENPEACH_PIPELINE_ENV } from '../../core/src/swiftui-project-scanner.ts';
 import {
   bundleReactNativeApp,
   type BundleReactNativeOptions,
@@ -37,7 +36,7 @@ import {
   hasTurboExpoModuleBinding,
   listTurboExpoModulePackages,
 } from './turbomodule-resolver.ts';
-import { referencedSfSymbolNames, sfSymbolGlyph, sfSymbolGlyphs } from './bridges/generated/sf-symbols.ts';
+import { referencedSfSymbolNames, sfSymbolGlyph, sfSymbolGlyphs } from './runtime/generated/sf-symbols.ts';
 import {
   expoVectorIconsRange,
   generatedVectorIconFont,
@@ -46,7 +45,7 @@ import {
   sourceStringLiterals,
   vectorIconFamilySources,
   type VectorIconFont,
-} from './bridges/vector-icon-glyphs.ts';
+} from './runtime/vector-icon-glyphs.ts';
 import { IOS_SWIFTUI_BUTTON_MEASUREMENT } from '../../core/src/device-presets.ts';
 import type {
   ExpoRouterLayoutEntry,
@@ -55,7 +54,7 @@ import type {
   ExpoRouterRouteEntry,
   ExpoRouterScreenOptions,
   ExpoRouterSegment,
-} from './bridges/expo-router.ts';
+} from './runtime/expo-router.ts';
 
 export type {
   ExpoRouterLayoutEntry,
@@ -64,7 +63,7 @@ export type {
   ExpoRouterRouteEntry,
   ExpoRouterScreenOptions,
   ExpoRouterSegment,
-} from './bridges/expo-router.ts';
+} from './runtime/expo-router.ts';
 
 // ============================================================================
 // Constants & Types
@@ -2901,18 +2900,22 @@ export function createProjectResolverPlugin(
         }
       });
 
+      // Canonical realpath for the project root so tsconfig aliases and relative imports
+      // resolve to the same physical module path even under symlinked directories (e.g. git worktrees or /var -> /private/var).
+      const resolvedProjectRoot = fs.realpathSync(path.resolve(resolved.projectDir));
+
       // 6. tsconfig.json path aliases (covers both assets like `@/assets/*` and source modules like `@/*`)
       // Exclude `#`-prefixed package.json subpath imports so Bun resolves `package.json#imports` natively.
       if (Object.keys(resolved.tsconfigPaths).length > 0) {
         build.onResolve({ filter: /^[^./#]/ }, (args) => {
-          const targets = resolveTsconfigAlias(args.path, resolved.projectDir, resolved.tsconfigPaths);
+          const targets = resolveTsconfigAlias(args.path, resolvedProjectRoot, resolved.tsconfigPaths);
           for (const target of targets) {
             if (STATIC_ASSET_EXT_REGEX.test(target) && isFile(target)) {
-              return { path: target, namespace: 'openpeach-project-static-asset' };
+              return { path: fs.realpathSync(target), namespace: 'openpeach-project-static-asset' };
             }
             const codeTarget = resolveWithExtensions(target, platform);
             if (codeTarget) {
-              return { path: codeTarget };
+              return { path: fs.realpathSync(codeTarget) };
             }
           }
           return undefined;
@@ -2970,8 +2973,6 @@ export function createProjectResolverPlugin(
       // 7b. Relative source imports inside the resolved project directory
       // (ensures deterministic `.ts`/`.tsx`/`.js`/platform extension resolution
       // even when Bun.build runs inside a parent ESM workspace package).
-      // Real paths: Bun reports resolveDir with symlinks resolved (e.g. macOS /var -> /private/var).
-      const resolvedProjectRoot = fs.realpathSync(path.resolve(resolved.projectDir));
       // Metro applies platform extensions to every module it resolves, so the overlay node_modules
       // (installed outside the project) get them too, e.g. @react-navigation's useDocumentTitle.native.js.
       const platformResolvedRoots = [
@@ -3093,7 +3094,7 @@ export interface AutolinkedNativePackage {
 export interface DiscoverAutolinkedNativePackagesOptions {
   /** Additional parent directories containing a `node_modules` folder (e.g. external dep overlays). */
   extraNodeModulesDirs?: string[];
-  /** Optional environment map for `OPENPEACH_PIPELINE` override resolution (defaults to `process.env`). */
+  /** Optional environment map (defaults to `process.env`). */
   env?: Record<string, string | undefined>;
 }
 
@@ -3101,7 +3102,7 @@ export interface AutolinkedNativePackagesReport {
   projectRoot: string;
   packages: AutolinkedNativePackage[];
   frameworkReady: boolean;
-  recommendedPipeline: 'framework' | 'legacy';
+  recommendedPipeline: 'framework';
   pipelineReason: string;
   blockingPackages: string[];
   summary: {
@@ -3388,23 +3389,10 @@ export function discoverAutolinkedNativePackages(
   const blockingPackages = packages.filter((p) => !p.frameworkReady).map((p) => p.name);
   const frameworkReady = blockingPackages.length === 0;
 
-  const env = options.env ?? process.env;
-  const rawOverride = env[OPENPEACH_PIPELINE_ENV]?.trim().toLowerCase();
-  let recommendedPipeline: 'framework' | 'legacy';
-  let pipelineReason: string;
-  if (rawOverride === 'framework') {
-    recommendedPipeline = 'framework';
-    pipelineReason = `env:${OPENPEACH_PIPELINE_ENV}=framework`;
-  } else if (rawOverride === 'legacy') {
-    recommendedPipeline = 'legacy';
-    pipelineReason = `env:${OPENPEACH_PIPELINE_ENV}=legacy`;
-  } else if (frameworkReady) {
-    recommendedPipeline = 'framework';
-    pipelineReason = 'capability:all-native-packages-ready';
-  } else {
-    recommendedPipeline = 'legacy';
-    pipelineReason = `capability:blocking-native-packages:${blockingPackages.join(',')}`;
-  }
+  const recommendedPipeline: 'framework' = 'framework';
+  const pipelineReason = frameworkReady
+    ? 'capability:all-native-packages-ready'
+    : `capability:blocking-native-packages:${blockingPackages.join(',')}`;
 
   return {
     projectRoot: absRoot,

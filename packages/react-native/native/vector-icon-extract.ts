@@ -1,4 +1,4 @@
-// Generates src/bridges/generated/vector-icons/<package>@<version>/ from the icon fonts and
+// Generates src/runtime/generated/vector-icons/<package>@<version>/ from the icon fonts and
 // glyphmaps a published icon package ships, for apps whose node_modules are not installed.
 //
 //   bun packages/react-native/native/vector-icon-extract.ts <package> <version> [<package> <version> ...]
@@ -16,9 +16,9 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { readVectorIconFont, vectorIconFamilySources } from '../src/bridges/vector-icon-glyphs.ts';
+import { readVectorIconFont, vectorIconFamilySources } from '../src/runtime/vector-icon-glyphs.ts';
 
-const GENERATED = join(import.meta.dir, '../src/bridges/generated/vector-icons');
+const GENERATED = join(import.meta.dir, '../src/runtime/generated/vector-icons');
 
 async function run(cmd: string[], cwd: string): Promise<string> {
   const proc = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe' });

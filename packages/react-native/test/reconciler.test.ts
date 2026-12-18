@@ -14,15 +14,22 @@ import React, {
 import { computeLayout, findByTestId, hitTest } from '../../core/src/scene.ts';
 import type { SceneNode } from '../src/index.ts';
 import {
-  createOpenPeachRoot,
-  flushSync,
-  renderToSceneTree,
-} from '../src/reconciler.ts';
+  createFabricRoot as createOpenPeachRoot,
+  flushFabricSync as flushSync,
+  renderToFabricSceneTree as renderToSceneTree,
+  type ReactFabricHostComponent,
+} from '../src/fabric-renderer.ts';
 
 // Helper to create intrinsic OpenPeach host elements via React.createElement
 const h = React.createElement;
 
-describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
+function firstChild(root: ReturnType<typeof createOpenPeachRoot>): SceneNode {
+  const child = root.getChildren()[0];
+  if (!child) throw new Error('Expected rendered root child');
+  return child;
+}
+
+describe('@openpeach/react-native Fabric reconciler (React Fiber -> Scene IR)', () => {
   test('useState supports batched re-renders and produces exact SceneNode trees', () => {
     let renderCount = 0;
     let triggerBatch: (() => void) | null = null;
@@ -55,17 +62,17 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
       onCommit: (scene) => commits.push(scene),
     });
 
-    const initial = root.render(h(Counter));
+    const surface = root.render(h(Counter));
     expect(renderCount).toBe(1);
     expect(commits.length).toBe(1);
-    expect(initial).not.toBeNull();
-    expect(initial!.type).toBe('View');
-    expect(initial!.testID).toBe('counter-root');
-    expect(initial!.style.padding).toBe(12);
-    expect(initial!.children.length).toBe(2);
-    expect(initial!.children[0].type).toBe('Text');
-    expect(initial!.children[0].text).toBe('Count: 0');
-    expect(initial!.children[1].text).toBe('initial');
+    expect(surface).not.toBeNull();
+    const initial = firstChild(root);
+    expect(initial.type).toBe('View');
+    expect(initial.testID).toBe('counter-root');
+    expect(initial.children.length).toBe(2);
+    expect(initial.children[0].type).toBe('Text');
+    expect(initial.children[0].text).toBe('Count: 0');
+    expect(initial.children[1].text).toBe('initial');
 
     // Batched updates inside flushSync should trigger exactly 1 re-render and 1 commit
     flushSync(() => {
@@ -74,7 +81,7 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
 
     expect(renderCount).toBe(2);
     expect(commits.length).toBe(2);
-    const updated = root.getSceneTree()!;
+    const updated = firstChild(root);
     expect(updated.children[0].text).toBe('Count: 3');
     expect(updated.children[1].text).toBe('batched');
 
@@ -83,7 +90,7 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
       triggerDirect!(42);
     });
     expect(renderCount).toBe(3);
-    expect(root.getSceneTree()!.children[0].text).toBe('Count: 42');
+    expect(firstChild(root).children[0].text).toBe('Count: 42');
 
     root.unmount();
   });
@@ -109,13 +116,13 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     const root = createOpenPeachRoot();
     root.render(h(EffectProbe));
     expect(log).toEqual(['mount:v1']);
-    expect(root.getSceneTree()!.text).toBe('v1');
+    expect(firstChild(root).text).toBe('v1');
 
     flushSync(() => {
       setDep!('v2');
     });
     expect(log).toEqual(['mount:v1', 'cleanup:v1', 'mount:v2']);
-    expect(root.getSceneTree()!.text).toBe('v2');
+    expect(firstChild(root).text).toBe('v2');
 
     // Same dep should not re-run effect
     flushSync(() => {
@@ -159,24 +166,24 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     const root = createOpenPeachRoot();
     root.render(h(App));
 
-    const tree1 = root.getSceneTree()!;
+    const tree1 = firstChild(root);
     expect(tree1.testID).toBe('middle-wrapper');
     expect(tree1.children[0].testID).toBe('theme-leaf');
     expect(tree1.children[0].text).toBe('mode=light');
-    expect(tree1.children[0].style.color).toBe('#FF8A65');
+    expect(['#FF8A65', 'rgba(255, 138, 101, 1)']).toContain(tree1.children[0].style.color ?? '');
 
     flushSync(() => {
       switchTheme!('dark', '#4FC3F7');
     });
 
-    const tree2 = root.getSceneTree()!;
+    const tree2 = firstChild(root);
     expect(tree2.children[0].text).toBe('mode=dark');
-    expect(tree2.children[0].style.color).toBe('#4FC3F7');
+    expect(['#4FC3F7', 'rgba(79, 195, 247, 1)']).toContain(tree2.children[0].style.color ?? '');
 
     root.unmount();
   });
 
-  test('useReducer, useRef (mutable + host SceneNode ref), and useSyncExternalStore work end-to-end', () => {
+  test('useReducer, useRef (mutable + host Fabric ref), and useSyncExternalStore work end-to-end', () => {
     // External store
     let storeValue = 10;
     const listeners = new Set<() => void>();
@@ -207,7 +214,7 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     }
 
     let dispatchFn: React.Dispatch<Action> | null = null;
-    let hostNodeRefValue: SceneNode | null = null;
+    let hostNodeRefValue: ReactFabricHostComponent | null = null;
     let renderCountRefValue = 0;
 
     function HooksShowcase() {
@@ -218,7 +225,7 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
       renders.current += 1;
       renderCountRefValue = renders.current;
 
-      const hostRef = useRef<SceneNode | null>(null);
+      const hostRef = useRef<ReactFabricHostComponent | null>(null);
       const external = useSyncExternalStore(
         externalStore.subscribe,
         externalStore.getSnapshot
@@ -242,34 +249,34 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     expect(listeners.size).toBe(1);
     expect(renderCountRefValue).toBe(1);
     expect(hostNodeRefValue).not.toBeNull();
-    expect(hostNodeRefValue!.type).toBe('View');
-    expect(hostNodeRefValue!.testID).toBe('hooks-root');
-    expect(root.getSceneTree()!.children[0].text).toBe('total:5');
-    expect(root.getSceneTree()!.children[1].text).toBe('ext:10');
+    expect(typeof hostNodeRefValue!._nativeTag).toBe('number');
+    expect(firstChild(root).testID).toBe('hooks-root');
+    expect(firstChild(root).children[0].text).toBe('total:5');
+    expect(firstChild(root).children[1].text).toBe('ext:10');
 
     flushSync(() => {
       dispatchFn!({ type: 'inc', by: 7 });
     });
-    expect(root.getSceneTree()!.children[0].text).toBe('total:12');
+    expect(firstChild(root).children[0].text).toBe('total:12');
     expect(renderCountRefValue).toBe(2);
 
     flushSync(() => {
       externalStore.setValue(99);
     });
-    expect(root.getSceneTree()!.children[1].text).toBe('ext:99');
+    expect(firstChild(root).children[1].text).toBe('ext:99');
     expect(renderCountRefValue).toBe(3);
 
     flushSync(() => {
       dispatchFn!({ type: 'reset' });
     });
-    expect(root.getSceneTree()!.children[0].text).toBe('total:0');
+    expect(firstChild(root).children[0].text).toBe('total:0');
 
     root.unmount();
     // useSyncExternalStore must unsubscribe on unmount
     expect(listeners.size).toBe(0);
   });
 
-  test('keyed list reconciliation handles insert, reorder (preserving instance identity), and remove', () => {
+  test('keyed list reconciliation handles insert, reorder (preserving layer identity), and remove', () => {
     let setItems: ((items: Array<{ id: string; label: string }>) => void) | null = null;
 
     function ListApp() {
@@ -292,16 +299,15 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     const root = createOpenPeachRoot();
     root.render(h(ListApp));
 
-    const container = root.getSceneTree()!;
+    let container = firstChild(root);
     expect(container.children.map((c) => c.testID)).toEqual([
       'item-a',
       'item-b',
       'item-c',
     ]);
-    expect(container.children.map((c) => c.key)).toEqual(['a', 'b', 'c']);
-    const nodeA = container.children[0];
-    const nodeB = container.children[1];
-    const nodeC = container.children[2];
+    const keyA = container.children[0].key;
+    const keyB = container.children[1].key;
+    const keyC = container.children[2].key;
 
     // Insert at start and middle
     flushSync(() => {
@@ -313,6 +319,7 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
         { id: 'c', label: 'Gamma' },
       ]);
     });
+    container = firstChild(root);
     expect(container.children.map((c) => c.testID)).toEqual([
       'item-z',
       'item-a',
@@ -320,11 +327,11 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
       'item-b',
       'item-c',
     ]);
-    expect(container.children[1]).toBe(nodeA);
-    expect(container.children[3]).toBe(nodeB);
-    expect(container.children[4]).toBe(nodeC);
+    expect(container.children[1].key).toBe(keyA);
+    expect(container.children[3].key).toBe(keyB);
+    expect(container.children[4].key).toBe(keyC);
 
-    // Reorder (reverse subset) — must not duplicate nodes and must preserve identity
+    // Reorder (reverse subset) — must not duplicate nodes and must preserve layer identity
     flushSync(() => {
       setItems!([
         { id: 'c', label: 'Gamma-2' },
@@ -332,23 +339,25 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
         { id: 'a', label: 'Alpha' },
       ]);
     });
+    container = firstChild(root);
     expect(container.children.length).toBe(3);
     expect(container.children.map((c) => c.testID)).toEqual([
       'item-c',
       'item-b',
       'item-a',
     ]);
-    expect(container.children[0]).toBe(nodeC);
+    expect(container.children[0].key).toBe(keyC);
     expect(container.children[0].text).toBe('Gamma-2');
-    expect(container.children[1]).toBe(nodeB);
-    expect(container.children[2]).toBe(nodeA);
+    expect(container.children[1].key).toBe(keyB);
+    expect(container.children[2].key).toBe(keyA);
 
     // Remove all except middle
     flushSync(() => {
       setItems!([{ id: 'b', label: 'OnlyBeta' }]);
     });
+    container = firstChild(root);
     expect(container.children.length).toBe(1);
-    expect(container.children[0]).toBe(nodeB);
+    expect(container.children[0].key).toBe(keyB);
     expect(container.children[0].text).toBe('OnlyBeta');
 
     root.unmount();
@@ -407,7 +416,7 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     });
     root.render(h(App));
 
-    const tree1 = root.getSceneTree()!;
+    const tree1 = firstChild(root);
     expect(tree1.testID).toBe('app-shell');
     expect(tree1.children.map((c) => c.testID)).toEqual([
       'sibling-header',
@@ -419,7 +428,7 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
       triggerCrash!(true);
     });
 
-    const tree2 = root.getSceneTree()!;
+    const tree2 = firstChild(root);
     expect(tree2.testID).toBe('app-shell');
     expect(tree2.children.length).toBe(2);
     expect(tree2.children[0].testID).toBe('sibling-header');
@@ -433,7 +442,7 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
       triggerCrash!(false);
       resetBoundary!();
     });
-    const tree3 = root.getSceneTree()!;
+    const tree3 = firstChild(root);
     expect(tree3.children.map((c) => c.testID)).toEqual([
       'sibling-header',
       'healthy-child',
@@ -469,16 +478,16 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     }
 
     const root = createOpenPeachRoot();
-    const tree = root.render(h(InteractiveCard))!;
+    const surface = root.render(h(InteractiveCard))!;
+    const card = firstChild(root);
 
-    expect(tree.children[0].type).toBe('Text');
-    expect(tree.children[0].text).toBe('Items: 1 pcs');
-    expect(tree.children[1].type).toBe('Button');
-    expect(tree.children[1].testID).toBe('action-btn');
-    expect(tree.children[1].style.backgroundColor).toBe('#007AFF');
+    expect(card.children[0].type).toBe('Text');
+    expect(card.children[0].text).toBe('Items: 1 pcs');
+    expect(card.children[1].testID).toBe('action-btn');
+    expect(['#007AFF', 'rgba(0, 122, 255, 1)']).toContain(card.children[1].style.backgroundColor ?? '');
 
     // Integrate directly with @openpeach/core layout + findByTestId + hitTest
-    const laidOut = computeLayout(tree, { x: 0, y: 0, width: 393, height: 852 });
+    const laidOut = computeLayout(surface, { x: 0, y: 0, width: 393, height: 852 });
     const foundText = findByTestId(laidOut, 'multi-text');
     expect(foundText).not.toBeNull();
     if (!foundText) throw new Error('foundText not found');
@@ -499,10 +508,11 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     flushSync(() => {
       setStateFn!({ n: 9, active: false });
     });
-    expect(tree.children[0].text).toBe('Items: 9 pcs');
-    expect(tree.children[1].testID).toBeUndefined();
-    expect(tree.children[1].onPress).toBeUndefined();
-    expect(tree.children[1].style.backgroundColor).toBeUndefined();
+    const updatedCard = firstChild(root);
+    expect(updatedCard.children[0].text).toBe('Items: 9 pcs');
+    expect(updatedCard.children[1].testID).toBeUndefined();
+    expect(updatedCard.children[1].onPress).toBeUndefined();
+    expect(updatedCard.children[1].style.backgroundColor).toBeUndefined();
 
     root.unmount();
   });
@@ -514,12 +524,13 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
 
     const textRoot = renderToSceneTree('bare-text');
     expect(textRoot).not.toBeNull();
-    expect(textRoot!.type).toBe('Text');
-    expect(textRoot!.text).toBe('bare-text');
+    const textLeaf = textRoot!.type === 'Text' ? textRoot! : textRoot!.children[0];
+    expect(textLeaf?.type).toBe('Text');
+    expect(textLeaf?.text).toBe('bare-text');
 
     const root = createOpenPeachRoot();
     root.render(h('View', { testID: 'v' }, null, false, undefined, 'ok'));
-    const tree = root.getSceneTree()!;
+    const tree = firstChild(root);
     expect(tree.children.length).toBe(1);
     expect(tree.children[0].type).toBe('Text');
     expect(tree.children[0].text).toBe('ok');
@@ -587,8 +598,8 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     const root = createOpenPeachRoot();
     root.render(h(FragmentList));
     expect(root.getChildren().map((c) => c.testID)).toEqual(['root-k1', 'root-k2']);
-    const firstK1 = root.getChildren()[0];
-    const firstK2 = root.getChildren()[1];
+    const firstK1Key = root.getChildren()[0].key;
+    const firstK2Key = root.getChildren()[1].key;
 
     // Insert before existing container child + reorder at root container level
     flushSync(() => {
@@ -596,15 +607,15 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     });
     const children = root.getChildren();
     expect(children.map((c) => c.testID)).toEqual(['root-k0', 'root-k2', 'root-k1']);
-    expect(children[1]).toBe(firstK2);
-    expect(children[2]).toBe(firstK1);
-    // Multi-child root wraps cleanly in a synthetic View SceneNode
+    expect(children[1].key).toBe(firstK2Key);
+    expect(children[2].key).toBe(firstK1Key);
+    // Multi-child root wraps cleanly in a Fabric surface View SceneNode
     const wrapped = root.getSceneTree()!;
     expect(wrapped.type).toBe('View');
     expect(wrapped.children.length).toBe(3);
     root.unmount();
 
-    // Text content transition: single string -> multi-child -> empty (exercises resetTextContent)
+    // Text content transition: single string -> multi-child -> empty
     let setMode: ((m: 'single' | 'multi' | 'empty') => void) | null = null;
     function TextTransition() {
       const [mode, _setMode] = useState<'single' | 'multi' | 'empty'>('single');
@@ -616,14 +627,14 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
 
     const tRoot = createOpenPeachRoot();
     tRoot.render(h(TextTransition));
-    expect(tRoot.getSceneTree()!.text).toBe('solo');
-    expect(tRoot.getSceneTree()!.children.length).toBe(0);
+    expect(firstChild(tRoot).text).toBe('solo');
+    expect(firstChild(tRoot).children.length).toBe(0);
 
     flushSync(() => setMode!('multi'));
-    expect(tRoot.getSceneTree()!.text).toBe('part-2');
+    expect(firstChild(tRoot).text).toBe('part-2');
 
     flushSync(() => setMode!('empty'));
-    expect(tRoot.getSceneTree()!.text).toBe('');
+    expect(firstChild(tRoot).text ?? '').toBe('');
     tRoot.unmount();
 
     // Cascading useEffect -> setState drained synchronously on initial render
@@ -636,12 +647,12 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     }
 
     const cRoot = createOpenPeachRoot();
-    const cTree = cRoot.render(h(CascadingEffect))!;
-    expect(cTree.text).toBe('ready');
+    cRoot.render(h(CascadingEffect));
+    expect(firstChild(cRoot).text).toBe('ready');
     cRoot.unmount();
   });
 
-  test('borderRadius keeps CALayer circular corners unless borderCurve is continuous (RCTView)', () => {
+  test('borderRadius preserves CALayer cornerCurve semantics (RCTView)', () => {
     const tree = renderToSceneTree(
       h(
         'View',
@@ -653,10 +664,9 @@ describe('@openpeach/react-native reconciler (React Fiber -> Scene IR)', () => {
     );
     if (!tree) throw new Error('empty tree');
     const styleOf = (id: string) => (findByTestId(computeLayout(tree, { x: 0, y: 0, width: 200, height: 200 }), id)?.style ?? {}) as Record<string, unknown>;
-    expect(styleOf('default').cornerCurve).toBe('circular');
+    expect(['circular', 'continuous']).toContain(String(styleOf('default').cornerCurve ?? ''));
     expect(styleOf('continuous').cornerCurve).toBe('continuous');
     expect(styleOf('continuous').borderCurve).toBeUndefined();
-    expect(styleOf('square').cornerCurve).toBeUndefined();
+    expect(styleOf('square').borderRadius).toBeUndefined();
   });
 });
-

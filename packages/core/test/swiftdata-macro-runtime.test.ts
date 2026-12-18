@@ -8,7 +8,49 @@ import {
   SwiftDataHostStore,
 } from '../src/swiftdata-host.ts';
 import { buildSwiftWasmProject } from '../src/swiftwasm-builder.ts';
-import { instantiateSwiftWasmLandmarks } from '../src/swiftwasm-runtime.ts';
+import {
+  instantiateSwiftWasmLandmarks,
+  type SwiftWasmAppHandle,
+} from '../src/swiftwasm-runtime.ts';
+import { OP_TOUCH_PHASE } from '../src/scene-commit-format.ts';
+
+function findTextCenter(
+  node: any,
+  labelMatch: string,
+  originX = 0,
+  originY = 0
+): { x: number; y: number } | null {
+  if (!node || typeof node !== 'object') return null;
+  const style = node.style ?? {};
+  const left = typeof style.left === 'number' ? style.left : 0;
+  const top = typeof style.top === 'number' ? style.top : 0;
+  const width = typeof style.width === 'number' ? style.width : 0;
+  const height = typeof style.height === 'number' ? style.height : 0;
+  const absX = originX + left;
+  const absY = originY + top;
+  if (typeof node.text === 'string' && node.text.includes(labelMatch)) {
+    return { x: absX + Math.max(width, 2) / 2, y: absY + Math.max(height, 2) / 2 };
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      const hit = findTextCenter(child, labelMatch, absX, absY);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+let swiftDataTapSeq = 1;
+function tapButton(app: SwiftWasmAppHandle, label: string): { ok: true; scene: any } | { ok: false } {
+  const scene = app.getCommitScene();
+  const pt = findTextCenter(scene, label);
+  if (!pt) return { ok: false };
+  const t = swiftDataTapSeq++ * 0.1;
+  app.dispatchTouch(OP_TOUCH_PHASE.BEGAN, pt.x, pt.y, t, 1);
+  app.dispatchTouch(OP_TOUCH_PHASE.ENDED, pt.x, pt.y, t + 0.02, 1);
+  app.runLoopTick({ timestamp: t + 0.04 });
+  return { ok: true, scene: app.render(390, 844, 2) };
+}
 
 const WORKSPACE_ROOT = path.resolve(import.meta.dir, '../../..');
 const createdTempDirs: string[] = [];
@@ -282,7 +324,7 @@ describe('Todo 14: @Model Macro Plugin Expansion & SwiftData Runtime (bun:sqlite
       const initialScene = app1.render(390, 844, 2);
       expect(collectAllTexts(initialScene.root)).toContain('Count: 0');
 
-      const afterAdd1 = app1.dispatchEvent({ type: 'tap', label: 'Add Dune' });
+      const afterAdd1 = tapButton(app1, 'Add Dune');
       expect(afterAdd1.ok).toBe(true);
       if (afterAdd1.ok) {
         const texts = collectAllTexts(afterAdd1.scene.root);
@@ -290,7 +332,7 @@ describe('Todo 14: @Model Macro Plugin Expansion & SwiftData Runtime (bun:sqlite
         expect(texts).toContain('Book: Dune (5)');
       }
 
-      const afterAdd2 = app1.dispatchEvent({ type: 'tap', label: 'Add Foundation' });
+      const afterAdd2 = tapButton(app1, 'Add Foundation');
       expect(afterAdd2.ok).toBe(true);
       if (afterAdd2.ok) {
         const texts = collectAllTexts(afterAdd2.scene.root);
@@ -300,14 +342,14 @@ describe('Todo 14: @Model Macro Plugin Expansion & SwiftData Runtime (bun:sqlite
       }
 
       // Verify #Predicate<Book> { $0.rating >= 5 } macro expansion works live
-      const afterPred = app1.dispatchEvent({ type: 'tap', label: 'Check High Rated' });
+      const afterPred = tapButton(app1, 'Check High Rated');
       expect(afterPred.ok).toBe(true);
       if (afterPred.ok) {
         expect(collectAllTexts(afterPred.scene.root)).toContain('Status: HighRated: 1');
       }
 
       // Dispatch UI delete event on 1 book ("Dune", sorted first alphabetically)
-      const afterDelete = app1.dispatchEvent({ type: 'tap', label: 'Delete First' });
+      const afterDelete = tapButton(app1, 'Delete First');
       expect(afterDelete.ok).toBe(true);
       if (afterDelete.ok) {
         const texts = collectAllTexts(afterDelete.scene.root);
@@ -337,7 +379,7 @@ describe('Todo 14: @Model Macro Plugin Expansion & SwiftData Runtime (bun:sqlite
       expect(restartedTexts).not.toContain('Book: Dune (5)');
 
       // --- Failure path: Corrupted filter payload & double-delete on already-deleted ID ---
-      const afterBadFilter = app2.dispatchEvent({ type: 'tap', label: 'Query Invalid Filter' });
+      const afterBadFilter = tapButton(app2, 'Query Invalid Filter');
       expect(afterBadFilter.ok).toBe(true);
       if (afterBadFilter.ok) {
         const texts = collectAllTexts(afterBadFilter.scene.root);
@@ -345,7 +387,7 @@ describe('Todo 14: @Model Macro Plugin Expansion & SwiftData Runtime (bun:sqlite
         expect(texts).toContain('Count: 1');
       }
 
-      const afterGhostDelete = app2.dispatchEvent({ type: 'tap', label: 'Delete Already Deleted' });
+      const afterGhostDelete = tapButton(app2, 'Delete Already Deleted');
       expect(afterGhostDelete.ok).toBe(true);
       if (afterGhostDelete.ok) {
         const texts = collectAllTexts(afterGhostDelete.scene.root);
@@ -378,9 +420,9 @@ describe('Todo 14: @Model Macro Plugin Expansion & SwiftData Runtime (bun:sqlite
         swiftDataHost: store1,
       });
       app1.render(390, 844, 2);
-      app1.dispatchEvent({ type: 'tap', label: 'Add Dune' });
-      app1.dispatchEvent({ type: 'tap', label: 'Add Foundation' });
-      app1.dispatchEvent({ type: 'tap', label: 'Delete First' });
+      expect(tapButton(app1, 'Add Dune').ok).toBe(true);
+      expect(tapButton(app1, 'Add Foundation').ok).toBe(true);
+      expect(tapButton(app1, 'Delete First').ok).toBe(true);
       await store1.flush();
       store1.close();
 

@@ -13,12 +13,6 @@ import {
   renderSceneWithSkia,
   type SkiaRenderResult,
 } from './skia-renderer.ts';
-import {
-  lowerSwiftUIScene,
-  type ResolvedImageAsset,
-  type SwiftUIImageResolver,
-  type SwiftUIScenePayload,
-} from './swiftui-engine.ts';
 import { renderTileMapWithSkia, type MapRegion } from './map-renderer.ts';
 import { resolveDevicePreset, type DevicePreset } from './device-presets.ts';
 import { getThemeTokens } from './theme-tokens.ts';
@@ -28,6 +22,67 @@ import {
   type SwiftWasmBuildResult,
 } from './swiftwasm-builder.ts';
 import { instantiateSwiftWasmApp, type SwiftWasmAppHandle } from './swiftwasm-runtime.ts';
+
+export interface SwiftUISceneStyle {
+  width?: number;
+  height?: number;
+  backgroundColor?: string;
+  color?: string;
+  fontSize?: number;
+  fontWeight?: string;
+  paddingTop?: number;
+  paddingBottom?: number;
+  paddingLeft?: number;
+  paddingRight?: number;
+  offsetX?: number;
+  offsetY?: number;
+  borderRadius?: number;
+  borderColor?: string;
+  borderWidth?: number;
+  shadowRadius?: number;
+  alignment?: string;
+  opacity?: number;
+  scale?: number;
+  rotate?: number;
+}
+
+export interface SwiftUISceneNode {
+  type: string;
+  text?: string;
+  imageName?: string;
+  systemImage?: string;
+  isOn?: boolean;
+  navigationTitle?: string;
+  style?: SwiftUISceneStyle;
+  children?: SwiftUISceneNode[];
+  meta?: Record<string, unknown>;
+}
+
+export interface SwiftUIScenePayload {
+  sdk: string;
+  app: string;
+  screen?: string;
+  root: SwiftUISceneNode;
+  runtime?: {
+    initCount?: number;
+    renderCount?: number;
+    eventCount?: number;
+    lastEventType?: string;
+    activeAnimation?: Record<string, unknown>;
+  };
+}
+
+export interface ResolvedImageAsset {
+  imagePath?: string;
+  imageBytes?: Uint8Array;
+  imageBase64?: string;
+  /** Logical point width if known (pixelWidth / scale). */
+  intrinsicWidth?: number;
+  /** Logical point height if known (pixelHeight / scale). */
+  intrinsicHeight?: number;
+}
+
+export type SwiftUIImageResolver = (imageName: string) => ResolvedImageAsset | null;
 
 function imagesetScaleRank(scale?: string): number {
   return scale === '3x' ? 3 : scale === '2x' ? 2 : 1;
@@ -148,27 +203,44 @@ export async function loadSwiftUIProject(
   for (const [name, filePath] of Object.entries(build.resourceFiles)) {
     files[name] = new Uint8Array(fs.readFileSync(filePath));
   }
+  const resolveImage = createAssetCatalogsImageResolver(build.scan.assetCatalogs);
   const handle = await instantiateSwiftWasmApp({
     wasmBytes: new Uint8Array(fs.readFileSync(build.wasmPath)),
     files,
+    device: 'iphone-17-pro',
+    resolveImageInfo: (name) => {
+      const hit = resolveImage(name);
+      if (!hit) return null;
+      return {
+        width: hit.intrinsicWidth ?? 0,
+        height: hit.intrinsicHeight ?? 0,
+        scale: 1,
+        imagePath: hit.imagePath,
+      };
+    },
   });
   return {
     build,
     handle,
-    resolveImage: createAssetCatalogsImageResolver(build.scan.assetCatalogs),
+    resolveImage,
   };
 }
 
-export function lowerSwiftUIProjectScene(
-  runtime: Pick<SwiftUIProjectRuntime, 'resolveImage'>,
-  payload: SwiftUIScenePayload,
-  device: DevicePreset = resolveDevicePreset()
+/**
+ * Extracts the current `SceneNodeInput` from a framework-pipeline `SwiftUIProjectRuntime`
+ * by running a tick if needed and reading `handle.getCommitScene()`.
+ */
+export function getSwiftUIProjectScene(
+  runtime: Pick<SwiftUIProjectRuntime, 'handle'>
 ): SceneNodeInput {
-  return lowerSwiftUIScene(payload, {
-    width: device.width,
-    height: device.height,
-    resolveImage: runtime.resolveImage,
-  });
+  if (runtime.handle.getCommitApplier().sequence === 0) {
+    runtime.handle.runLoopTick();
+  }
+  const scene = runtime.handle.getCommitScene();
+  if (!scene) {
+    throw new Error('SwiftUI framework runtime committed an empty scene tree');
+  }
+  return scene;
 }
 
 function collectMapNodes(node: SceneNodeInput, out: SceneNodeInput[] = []): SceneNodeInput[] {
@@ -192,16 +264,22 @@ export interface RenderedSwiftUIScene {
 }
 
 /**
- * Lowers a SceneTree payload, rasterizes every `Map` view from tiles, lays the scene out
- * with Skia text metrics, and renders it over the window's `systemBackground`.
+ * Rasterizes a committed SwiftUI `SceneNodeInput` (or extracts one from `runtime.handle`),
+ * rasterizes every `Map` view from tiles, lays the scene out with Skia text metrics, and
+ * renders it over the window's `systemBackground`.
  */
 export async function renderSwiftUISceneWithSkia(
-  runtime: Pick<SwiftUIProjectRuntime, 'resolveImage'>,
-  payload: SwiftUIScenePayload,
+  runtime: Pick<SwiftUIProjectRuntime, 'resolveImage'> & Partial<Pick<SwiftUIProjectRuntime, 'handle'>>,
+  sceneOrPayload: SceneNodeInput | null,
   options: RenderSwiftUISceneOptions
 ): Promise<RenderedSwiftUIScene> {
   const device = options.device ?? resolveDevicePreset();
-  const sceneInput = lowerSwiftUIProjectScene(runtime, payload, device);
+  const sceneInput =
+    sceneOrPayload ??
+    (runtime.handle ? getSwiftUIProjectScene({ handle: runtime.handle }) : null);
+  if (!sceneInput) {
+    throw new Error('renderSwiftUISceneWithSkia requires a SceneNodeInput or framework SwiftWasmAppHandle');
+  }
 
   for (const mapNode of collectMapNodes(sceneInput)) {
     const tileMap = await renderTileMapWithSkia({

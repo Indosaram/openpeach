@@ -12,7 +12,7 @@
  */
 
 import React, { cloneElement, isValidElement, useMemo, useRef, type ReactElement, type ReactNode } from 'react';
-import { AnimatedEvent } from '../animated.ts';
+import { AnimatedEvent } from './animated-driver.ts';
 import { MultiTouchGestureTracker, type SwipeDirection } from '../../../core/src/gestures.ts';
 
 // ============================================================================

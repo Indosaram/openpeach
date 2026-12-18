@@ -6,10 +6,8 @@ import {
   findByTestId,
   hitTest,
   installSkiaTextMeasurer,
-  lowerSwiftUIScene,
   renderSceneWithSkia,
   type SceneNodeInput,
-  type SwiftUIScenePayload,
 } from '../src/index.ts';
 import {
   NavigationStackController,
@@ -113,66 +111,48 @@ describe('Todo 5 — Overlay Stack (Modal, Sheet, Alert) & Multi-Level Navigatio
     tabCtrl.selectTab(99);
     expect(tabCtrl.activeTab.id).toBe('favorites');
 
-    // Build SwiftUI payload containing TabView + multi-level NavigationStack
-    const swiftPayload: SwiftUIScenePayload = {
-      sdk: 'OpenPeachSwiftUI',
-      app: 'TravelGuideApp',
-      screen: 'tab-nav',
-      root: {
-        type: 'WindowGroup',
-        children: [
-          {
-            type: 'TabView',
-            meta: { selectedIndex: 1 },
-            children: [
-              {
-                type: 'VStack',
-                meta: { tabId: 'explore', tabTitle: 'Explore', tabSystemImage: 'house.fill' },
-                children: [{ type: 'Text', text: 'Explore Feed' }],
-              },
-              {
-                type: 'NavigationStack',
-                navigationTitle: 'Mist Trail',
-                meta: {
-                  tabId: 'favorites',
-                  tabTitle: 'Favorites',
-                  tabSystemImage: 'star.fill',
-                  selected: true,
-                  depth: 2,
-                  path: ['Favorites', 'Yosemite Valley', 'Mist Trail'],
-                  backTitle: 'Yosemite Valley',
-                },
-                children: [
-                  {
-                    type: 'VStack',
-                    style: { paddingTop: 20, paddingLeft: 20, paddingRight: 20 },
-                    children: [
-                      {
-                        type: 'Text',
-                        text: 'Mist Trail Overview',
-                        style: { fontSize: 24, fontWeight: '700', color: '#1C1C1E' },
-                      },
-                      {
-                        type: 'Text',
-                        text: '3.0 miles round trip to Vernal Fall footbridge and top of the waterfall with mist spray year-round.',
-                        style: { fontSize: 16, fontWeight: '400', color: '#3C3C43' },
-                      },
-                    ],
-                  },
-                ],
-              },
-              {
-                type: 'VStack',
-                meta: { tabId: 'profile', tabTitle: 'Profile', tabSystemImage: 'person.fill' },
-                children: [{ type: 'Text', text: 'Profile Settings' }],
-              },
-            ],
-          },
-        ],
-      },
+    // Build SceneNodeInput containing inline NavigationStack bar + bottom TabView bar
+    const lowered: SceneNodeInput = {
+      type: 'View',
+      style: { width: 402, height: 874, backgroundColor: '#FFFFFF', flexDirection: 'column' },
+      children: [
+        buildIOSStatusBar({ width: 402, style: 'dark' }),
+        {
+          type: 'View',
+          testID: 'detail-nav-bar',
+          style: { width: 402, height: 44, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16 },
+          children: [
+            { type: 'Text', testID: 'detail-back-button', text: '‹ Yosemite Valley', style: { fontSize: 17, color: '#007AFF' } },
+            { type: 'Text', text: 'Mist Trail', style: { fontSize: 17, fontWeight: '600', color: '#000000' } },
+          ],
+        },
+        {
+          type: 'View',
+          style: { flex: 1, paddingTop: 20, paddingLeft: 20, paddingRight: 20, flexDirection: 'column' },
+          children: [
+            {
+              type: 'Text',
+              text: 'Mist Trail Overview',
+              style: { fontSize: 24, fontWeight: '700', color: '#1C1C1E' },
+            },
+            {
+              type: 'Text',
+              text: '3.0 miles round trip to Vernal Fall footbridge and top of the waterfall with mist spray year-round.',
+              style: { fontSize: 16, fontWeight: '400', color: '#3C3C43' },
+            },
+          ],
+        },
+        buildIOSTabBar({
+          width: 402,
+          tabs: [
+            { id: 'explore', title: 'Explore', systemImage: 'house.fill' },
+            { id: 'favorites', title: 'Favorites', systemImage: 'star.fill' },
+            { id: 'profile', title: 'Profile', systemImage: 'person.fill' },
+          ],
+          activeTabId: 'favorites',
+        }),
+      ],
     };
-
-    const lowered = lowerSwiftUIScene(swiftPayload, { width: 402, height: 874 });
     const laidOut = computeLayout(lowered, { x: 0, y: 0, width: 402, height: 874 });
 
     // Verify inline nav bar (from NavigationStack depth 2) and bottom tab bar both exist
@@ -352,32 +332,29 @@ describe('Todo 5 — Overlay Stack (Modal, Sheet, Alert) & Multi-Level Navigatio
     hitAfterDismiss?.onPress?.({ x: ux, y: uy, frameNumber: 3 });
     expect(underlyingPressCount).toBe(1);
 
-    // 3. SwiftUI .sheet modifier lowering also produces a hit-trapping sheet overlay
-    const swiftSheetPayload: SwiftUIScenePayload = {
-      sdk: 'OpenPeachSwiftUI',
-      app: 'SheetDemoApp',
-      root: {
-        type: 'WindowGroup',
-        children: [
-          {
-            type: 'VStack',
-            meta: {
-              sheet: {
-                isPresented: true,
-                title: 'Quick Note',
-                content: {
-                  type: 'VStack',
-                  children: [{ type: 'Text', text: 'Drafting a SwiftUI sheet card.' }],
-                },
-              },
-            },
-            children: [{ type: 'Text', text: 'Main Content' }],
-          },
-        ],
-      },
+    // 3. Shared iOS sheet overlay composition produces a hit-trapping sheet + backdrop
+    const sheetOverlayStack = new OverlayStack();
+    sheetOverlayStack.push({
+      id: 'swift-sheet-demo',
+      kind: 'sheet',
+      trapsHitTest: true,
+      node: buildIOSSheetCard({
+        width: 402,
+        height: 874,
+        title: 'Quick Note',
+        children: [{ type: 'Text', text: 'Drafting a SwiftUI sheet card.' }],
+      }),
+    });
+    const baseSheetScene: SceneNodeInput = {
+      type: 'View',
+      style: { width: 402, height: 874, backgroundColor: '#FFFFFF' },
+      children: [{ type: 'Text', text: 'Main Content' }],
     };
-    const loweredSheet = lowerSwiftUIScene(swiftSheetPayload, { width: 402, height: 874 });
-    const laidOutSwiftSheet = computeLayout(loweredSheet, { x: 0, y: 0, width: 402, height: 874 });
+    const composedSheet = composeSceneWithOverlays(baseSheetScene, sheetOverlayStack, {
+      width: 402,
+      height: 874,
+    });
+    const laidOutSwiftSheet = computeLayout(composedSheet, { x: 0, y: 0, width: 402, height: 874 });
     expect(findByTestId(laidOutSwiftSheet, 'ios-sheet-card')).not.toBeNull();
     expect(findByTestId(laidOutSwiftSheet, 'ios-overlay-backdrop')).not.toBeNull();
   });

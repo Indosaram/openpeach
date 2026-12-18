@@ -32,10 +32,10 @@ import {
 } from '../../core/src/index.ts';
 import {
   bundleReactNativeApp,
-  getImplementedBridgeEntry,
   type SceneNode,
 } from '../src/index.ts';
-import { createOpenPeachRoot } from '../src/reconciler.ts';
+import { createFabricRoot as createOpenPeachRoot } from '../src/fabric-renderer.ts';
+import { resolveTurboExpoModuleBinding as getTurboExpoBinding } from '../src/turbomodule-resolver.ts';
 import Animated, {
   useSharedValue,
   useDerivedValue,
@@ -57,7 +57,7 @@ import Animated, {
   stepReanimatedClock,
   resetReanimatedEngine,
   type SharedValue,
-} from '../src/bridges/reanimated.ts';
+} from '../src/runtime/reanimated.ts';
 import {
   Gesture,
   GestureDetector,
@@ -72,7 +72,7 @@ import {
   type PanEvent,
   type TapEvent,
   type LongPressEvent,
-} from '../src/bridges/gesture-handler.ts';
+} from '../src/runtime/gesture-handler.ts';
 
 const FRAME_MS = 1000 / 60; // ~16.6667ms
 
@@ -690,17 +690,15 @@ describe('Todo 8: Reanimated Frame-Clock Engine & Multi-Touch Gesture Handler', 
   });
 
   describe('5. Registry Precedence & Browser-Safe Bundling', () => {
-    test('registry marks react-native-reanimated and react-native-gesture-handler as implemented', () => {
-      const reanimEntry = getImplementedBridgeEntry('react-native-reanimated');
-      const ghEntry = getImplementedBridgeEntry('react-native-gesture-handler');
+    test('turbomodule-resolver maps react-native-reanimated and react-native-gesture-handler to runtime host modules', () => {
+      const reanimEntry = getTurboExpoBinding('react-native-reanimated');
+      const ghEntry = getTurboExpoBinding('react-native-gesture-handler');
 
       expect(reanimEntry).toBeDefined();
-      expect(reanimEntry!.status).toBe('implemented');
-      expect(reanimEntry!.entrypoint).toContain('bridges/reanimated.ts');
+      expect(reanimEntry!.hostModulePath).toContain('runtime/reanimated.ts');
 
       expect(ghEntry).toBeDefined();
-      expect(ghEntry!.status).toBe('implemented');
-      expect(ghEntry!.entrypoint).toContain('bridges/gesture-handler.ts');
+      expect(ghEntry!.hostModulePath).toContain('runtime/gesture-handler.ts');
     });
 
     test('bundler resolves react-native-reanimated and react-native-gesture-handler to real bridges without community stub shadowing', async () => {

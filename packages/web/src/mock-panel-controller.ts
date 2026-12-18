@@ -38,7 +38,7 @@ import {
   type SensorReadingInput,
   type SensorType,
   type VirtualFileEntry,
-} from '../../react-native/src/bridges/mock-bus.ts';
+} from '../../react-native/src/runtime/mock-bus.ts';
 
 export type NetworkPresetId = 'wifi' | 'cellular' | 'offline';
 

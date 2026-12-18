@@ -23,9 +23,7 @@ import {
 export type SwiftProjectType = 'xcodeproj' | 'swiftpm' | 'swift-directory';
 export type SwiftAppFramework = 'swiftui' | 'uikit' | 'mixed' | 'unknown';
 export type SwiftAppEntryKind = 'swiftui-app' | 'uikit-app-delegate' | 'uikit-main' | 'unknown';
-export type SwiftPipeline = 'legacy' | 'framework';
-
-export const OPENPEACH_PIPELINE_ENV = 'OPENPEACH_PIPELINE';
+export type SwiftPipeline = 'framework';
 
 export interface SwiftPipelineCapabilities {
   appFramework: SwiftAppFramework;
@@ -35,30 +33,18 @@ export interface SwiftPipelineCapabilities {
 }
 
 export interface ScanSwiftProjectOptions {
-  /** Optional environment map for `OPENPEACH_PIPELINE` override resolution (defaults to `process.env`). */
+  /** Optional environment map for scanner resolution (defaults to `process.env`). */
   env?: Record<string, string | undefined>;
 }
 
 /**
- * Capability-based pipeline selection (`framework` vs `legacy`) with temporary
- * `OPENPEACH_PIPELINE=legacy|framework` environment override for A/B grading.
+ * Resolves the unified OpenPeach framework compilation/runtime pipeline.
  * Never branches on app names.
  */
 export function resolveOpenPeachPipeline(
   capabilities: SwiftPipelineCapabilities,
-  env: Record<string, string | undefined> = process.env
+  _env: Record<string, string | undefined> = process.env
 ): { pipeline: SwiftPipeline; reason: string } {
-  const rawOverride = env[OPENPEACH_PIPELINE_ENV];
-  if (typeof rawOverride === 'string') {
-    const normalized = rawOverride.trim().toLowerCase();
-    if (normalized === 'framework') {
-      return { pipeline: 'framework', reason: `env:${OPENPEACH_PIPELINE_ENV}=framework` };
-    }
-    if (normalized === 'legacy') {
-      return { pipeline: 'legacy', reason: `env:${OPENPEACH_PIPELINE_ENV}=legacy` };
-    }
-  }
-
   // UIKit apps (UIApplicationMain / UIApplicationDelegate / UIKit-only entry points)
   // require the clean-room framework SDK commit pipeline.
   if (
@@ -69,7 +55,7 @@ export function resolveOpenPeachPipeline(
     return { pipeline: 'framework', reason: `capability:${capabilities.entryKind !== 'unknown' ? capabilities.entryKind : 'uikit'}` };
   }
 
-  return { pipeline: 'legacy', reason: 'capability:swiftui-legacy' };
+  return { pipeline: 'framework', reason: 'default:framework' };
 }
 
 export interface ScannedAssetVariant {
@@ -192,7 +178,7 @@ export interface ScannedSwiftUIProject {
   appFramework: SwiftAppFramework;
   /** Entry-point mechanism detected (`swiftui-app`, `uikit-app-delegate`, `uikit-main`, `unknown`). */
   entryKind: SwiftAppEntryKind;
-  /** Selected compilation/runtime pipeline (`framework` vs `legacy`), honoring `OPENPEACH_PIPELINE`. */
+  /** Selected compilation/runtime pipeline (`framework`). */
   pipeline: SwiftPipeline;
   /** Human-readable reason for the selected pipeline (capability rule or env override). */
   pipelineReason: string;

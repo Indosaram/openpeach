@@ -11,7 +11,7 @@
  */
 
 import React from 'react';
-import { parseColorRGBA } from '../../core/src/color.ts';
+import { parseColorRGBA } from '../../../core/src/color.ts';
 
 // ============================================================================
 // Frame driver

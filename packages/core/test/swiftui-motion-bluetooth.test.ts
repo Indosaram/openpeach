@@ -6,8 +6,10 @@ import { buildSwiftWasmProject } from '../src/swiftwasm-builder.ts';
 import {
   createMockBusSensorBridge,
   instantiateSwiftWasmLandmarks,
+  type SwiftWasmAppHandle,
 } from '../src/swiftwasm-runtime.ts';
-import { MockBridgeBus } from '../../react-native/src/bridges/mock-bus.ts';
+import { OP_TOUCH_PHASE } from '../src/scene-commit-format.ts';
+import { MockBridgeBus } from '../../react-native/src/runtime/mock-bus.ts';
 import {
   BLE_PRESET_PERIPHERALS,
   createMockPanelController,
@@ -16,23 +18,42 @@ import {
 
 const WORKSPACE_ROOT = path.resolve(import.meta.dir, '../../..');
 
-function findButtonActionId(node: any, labelMatch: string): string | null {
+function findTextCenter(
+  node: any,
+  labelMatch: string,
+  originX = 0,
+  originY = 0
+): { x: number; y: number } | null {
   if (!node || typeof node !== 'object') return null;
-  if (
-    node.type === 'Button' &&
-    typeof node.text === 'string' &&
-    node.text.includes(labelMatch) &&
-    typeof node.meta?.actionId === 'string'
-  ) {
-    return node.meta.actionId;
+  const style = node.style ?? {};
+  const left = typeof style.left === 'number' ? style.left : 0;
+  const top = typeof style.top === 'number' ? style.top : 0;
+  const width = typeof style.width === 'number' ? style.width : 0;
+  const height = typeof style.height === 'number' ? style.height : 0;
+  const absX = originX + left;
+  const absY = originY + top;
+  if (typeof node.text === 'string' && node.text.includes(labelMatch)) {
+    return { x: absX + Math.max(width, 2) / 2, y: absY + Math.max(height, 2) / 2 };
   }
   if (Array.isArray(node.children)) {
     for (const child of node.children) {
-      const hit = findButtonActionId(child, labelMatch);
+      const hit = findTextCenter(child, labelMatch, absX, absY);
       if (hit) return hit;
     }
   }
   return null;
+}
+
+let motionTapSeq = 1;
+function tapButtonByLabel(handle: SwiftWasmAppHandle, labelMatch: string): boolean {
+  const scene = handle.getCommitScene();
+  const pt = findTextCenter(scene, labelMatch);
+  if (!pt) return false;
+  const t = motionTapSeq++ * 0.1;
+  handle.dispatchTouch(OP_TOUCH_PHASE.BEGAN, pt.x, pt.y, t, 1);
+  handle.dispatchTouch(OP_TOUCH_PHASE.ENDED, pt.x, pt.y, t + 0.02, 1);
+  handle.runLoopTick({ timestamp: t + 0.04 });
+  return true;
 }
 
 const MOTION_BLE_FIXTURE_SWIFT = `import Foundation
@@ -214,7 +235,7 @@ struct MotionBluetoothContentView: View {
             Text("BLE_GATT:SVC=\\(store.discoveredServices.joined(separator: ",")):CHR=\\(store.discoveredChars.joined(separator: ","))")
             Text("BLE_NOTIFY:HEX=\\(store.lastNotifyHex):BPM=\\(store.lastHeartRateBPM):CNT=\\(store.notifyCount):DISC=\\(store.disconnectCount):T=\\(tick)")
 
-            HStack(spacing: 6) {
+            VStack(spacing: 6) {
                 Button("Start Motion") {
                     store.startMotion()
                     tick += 1
@@ -349,46 +370,42 @@ describe('Todo 17 [C3] — CoreMotion & CoreBluetooth Mock Bridges + Mock Panel 
             sensorBridge,
           });
 
-          const initial = handle.render(390, 844, 1);
-          const startMotionId = findButtonActionId(initial.root, 'Start Motion');
-          const pollMotionId = findButtonActionId(initial.root, 'Poll Motion');
-          const stopMotionId = findButtonActionId(initial.root, 'Stop Motion');
-          const scanBleId = findButtonActionId(initial.root, 'Scan BLE');
-          const pollBleId = findButtonActionId(initial.root, 'Poll BLE');
-          expect(startMotionId).toBeTruthy();
-          expect(pollMotionId).toBeTruthy();
-          expect(stopMotionId).toBeTruthy();
-          expect(scanBleId).toBeTruthy();
-          expect(pollBleId).toBeTruthy();
+          handle.render(390, 844, 1);
+          const initialCommit = handle.getCommitScene();
+          expect(findTextCenter(initialCommit, 'Start Motion')).toBeTruthy();
+          expect(findTextCenter(initialCommit, 'Poll Motion')).toBeTruthy();
+          expect(findTextCenter(initialCommit, 'Stop Motion')).toBeTruthy();
+          expect(findTextCenter(initialCommit, 'Scan BLE')).toBeTruthy();
+          expect(findTextCenter(initialCommit, 'Poll BLE')).toBeTruthy();
 
           // 3. Happy path (CoreMotion): start updates -> receives exact (0.50, -0.80, 0.20)
-          expect(handle.dispatchEvent({ type: 'tap', actionId: startMotionId! }).ok).toBe(true);
+          expect(tapButtonByLabel(handle, 'Start Motion')).toBe(true);
           const afterStartMotion = JSON.stringify(handle.render(390, 844, 1).root);
           expect(afterStartMotion).toContain('ACCEL:0.50,-0.80,0.20:N=1');
           expect(afterStartMotion).toContain('GYRO:1.10,-0.40,0.70:DM=1');
 
           // Apply Shake preset from MockPanelController & poll -> SwiftUI updates live
           panel.applySensorPreset('shake');
-          expect(handle.dispatchEvent({ type: 'tap', actionId: pollMotionId! }).ok).toBe(true);
+          expect(tapButtonByLabel(handle, 'Poll Motion')).toBe(true);
           const afterShake = JSON.stringify(handle.render(390, 844, 1).root);
           expect(afterShake).toContain('ACCEL:2.40,-1.90,1.50:N=2');
 
           // 4. Happy path (CoreBluetooth): scan -> discover 180D -> connect -> discover 2A37 -> notify bytes
-          expect(handle.dispatchEvent({ type: 'tap', actionId: scanBleId! }).ok).toBe(true);
+          expect(tapButtonByLabel(handle, 'Scan BLE')).toBe(true);
           const afterScan = JSON.stringify(handle.render(390, 844, 1).root);
           expect(afterScan).toContain('BLE:connected:NAME=HeartRate-180D:RSSI=-52');
           expect(afterScan).toContain('BLE_GATT:SVC=180D:CHR=2A37');
 
           // Emit heart rate notification bytes [0x00, 0x48] (72 BPM) from MockPanelController
           panel.emitBleNotification('ble-hr-180d', 'hex:0048', '2A37');
-          expect(handle.dispatchEvent({ type: 'tap', actionId: pollBleId! }).ok).toBe(true);
+          expect(tapButtonByLabel(handle, 'Poll BLE')).toBe(true);
           const afterNotify = JSON.stringify(handle.render(390, 844, 1).root);
           expect(afterNotify).toContain('BLE_NOTIFY:HEX=0048:BPM=72:CNT=1:DISC=0');
 
           // 5. Failure path (CoreMotion): stopAccelerometerUpdates -> callbacks cease immediately
-          expect(handle.dispatchEvent({ type: 'tap', actionId: stopMotionId! }).ok).toBe(true);
+          expect(tapButtonByLabel(handle, 'Stop Motion')).toBe(true);
           panel.setSensorReading('accelerometer', { x: 9.9, y: 9.9, z: 9.9 });
-          expect(handle.dispatchEvent({ type: 'tap', actionId: pollMotionId! }).ok).toBe(true);
+          expect(tapButtonByLabel(handle, 'Poll Motion')).toBe(true);
           const afterStopMotion = JSON.stringify(handle.render(390, 844, 1).root);
           // Count remains N=2 and vector stays at pre-stop (2.40, -1.90, 1.50), NOT 9.90
           expect(afterStopMotion).toContain('ACCEL:2.40,-1.90,1.50:N=2');
@@ -396,14 +413,14 @@ describe('Todo 17 [C3] — CoreMotion & CoreBluetooth Mock Bridges + Mock Panel 
 
           // 6. Failure path (CoreBluetooth): disconnect BLE peripheral mid-stream -> didDisconnectPeripheral fires cleanly & notifications cease
           panel.setBlePeripheralConnected('ble-hr-180d', false);
-          expect(handle.dispatchEvent({ type: 'tap', actionId: pollBleId! }).ok).toBe(true);
+          expect(tapButtonByLabel(handle, 'Poll BLE')).toBe(true);
           const afterDisconnect = JSON.stringify(handle.render(390, 844, 1).root);
           expect(afterDisconnect).toContain('BLE:disconnected:NAME=HeartRate-180D:RSSI=-52');
           expect(afterDisconnect).toContain('BLE_NOTIFY:HEX=0048:BPM=72:CNT=1:DISC=1');
 
           // Subsequent notify after disconnect must NOT fire didUpdateValueFor
           panel.emitBleNotification('ble-hr-180d', 'hex:0064', '2A37');
-          expect(handle.dispatchEvent({ type: 'tap', actionId: pollBleId! }).ok).toBe(true);
+          expect(tapButtonByLabel(handle, 'Poll BLE')).toBe(true);
           const afterPostDisconnectNotify = JSON.stringify(handle.render(390, 844, 1).root);
           expect(afterPostDisconnectNotify).toContain('BLE_NOTIFY:HEX=0048:BPM=72:CNT=1:DISC=1');
         } finally {

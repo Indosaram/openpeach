@@ -887,6 +887,7 @@ public extension View {
         _ContextModifierView(content: self) { ctx in
             if let color {
                 ctx.foregroundColor = color.uiColor
+                ctx.hasExplicitForegroundColor = true
             }
         }
     }
@@ -895,6 +896,7 @@ public extension View {
         let resolved = _resolveShapeStyleColor(style, fallback: .label)
         return _ContextModifierView(content: self) { ctx in
             ctx.foregroundColor = resolved
+            ctx.hasExplicitForegroundColor = true
         }
     }
 
@@ -1042,6 +1044,132 @@ public extension View {
         )
     }
 
+    func rotationEffect(_ angle: Angle, anchor: UnitPoint = .center) -> _LayerModifierView<Self> {
+        _ = anchor
+        return _LayerModifierView(
+            content: self,
+            transformEffect: { $0.rotated(by: CGFloat(angle.radians)) },
+            applyToView: { _, _ in }
+        )
+    }
+
+    func allowsHitTesting(_ enabled: Bool) -> _LayerModifierView<Self> {
+        _LayerModifierView(content: self) { view, _ in
+            view.isUserInteractionEnabled = enabled
+        }
+    }
+
+    func onDelete(perform action: ((IndexSet) -> Void)?) -> Self {
+        _ = action
+        return self
+    }
+
+    func onMove(perform action: ((IndexSet, Int) -> Void)?) -> Self {
+        _ = action
+        return self
+    }
+
+    func onLongPressGesture(
+        minimumDuration: Double = 0.5,
+        maximumDistance: CGFloat = 10,
+        perform action: @escaping () -> Void,
+        onPressingChanged: ((Bool) -> Void)? = nil
+    ) -> Self {
+        _ = (minimumDuration, maximumDistance, action, onPressingChanged)
+        return self
+    }
+
+    func onLongPressGesture(
+        minimumDuration: Double = 0.5,
+        perform action: @escaping () -> Void
+    ) -> Self {
+        _ = (minimumDuration, action)
+        return self
+    }
+
+    func containerRelativeFrame(
+        _ axes: Axis.Set,
+        alignment: Alignment = .center,
+        _ length: @escaping (CGFloat, Axis) -> CGFloat
+    ) -> Self {
+        _ = (axes, alignment, length)
+        return self
+    }
+
+    func containerRelativeFrame(
+        _ axes: Axis.Set,
+        alignment: Alignment = .center
+    ) -> Self {
+        _ = (axes, alignment)
+        return self
+    }
+
+    func containerRelativeFrame(
+        _ axes: Axis.Set,
+        count: Int,
+        span: Int = 1,
+        spacing: CGFloat,
+        alignment: Alignment = .center
+    ) -> Self {
+        _ = (axes, count, span, spacing, alignment)
+        return self
+    }
+
+    func accessibilityAddTraits(_ traits: AccessibilityTraits) -> Self {
+        _ = traits
+        return self
+    }
+
+    func accessibilityRemoveTraits(_ traits: AccessibilityTraits) -> Self {
+        _ = traits
+        return self
+    }
+
+    func accessibilityLabel(_ label: Text) -> Self {
+        _ = label
+        return self
+    }
+
+    func accessibilityLabel(_ label: String) -> Self {
+        _ = label
+        return self
+    }
+
+    func accessibilityLabel(_ labelKey: LocalizedStringKey) -> Self {
+        _ = labelKey
+        return self
+    }
+
+    func accessibilityHint(_ hint: Text) -> Self {
+        _ = hint
+        return self
+    }
+
+    func accessibilityHint(_ hint: String) -> Self {
+        _ = hint
+        return self
+    }
+
+    func accessibilityValue(_ value: Text) -> Self {
+        _ = value
+        return self
+    }
+
+    func accessibilityValue(_ value: String) -> Self {
+        _ = value
+        return self
+    }
+
+    func accessibilityHidden(_ hidden: Bool) -> Self {
+        _ = hidden
+        return self
+    }
+
+    func accessibilityElement(children: AccessibilityChildBehavior = .ignore) -> Self {
+        _ = children
+        return self
+    }
+
     func border<S: ShapeStyle>(_ content: S, width: CGFloat = 1) -> _LayerModifierView<Self> {
         let borderColor = _resolveShapeStyleColor(content, fallback: .separator)
         return _LayerModifierView(content: self) { view, _ in
@@ -1086,6 +1214,13 @@ public extension View {
         }
     }
 
+    func environment<T: AnyObject & Observable>(_ object: T?) -> _ContextModifierView<Self> {
+        nonisolated(unsafe) let obj = object
+        return _ContextModifierView(content: self) { ctx in
+            ctx.environment.setObservableObject(obj)
+        }
+    }
+
     func id<ID: Hashable>(_ id: ID) -> _ContextModifierView<Self> {
         let token = "id:\(String(reflecting: ID.self)):\(String(describing: id))"
         return _ContextModifierView(content: self) { ctx in
@@ -1095,6 +1230,17 @@ public extension View {
 
     func onTapGesture(count: Int = 1, perform action: @escaping () -> Void) -> _TapGestureModifierView<Self> {
         _TapGestureModifierView(content: self, count: count, action: action)
+    }
+
+    func onTapGesture(
+        count: Int = 1,
+        coordinateSpace: CoordinateSpace = .local,
+        perform action: @escaping (CGPoint) -> Void
+    ) -> _TapGestureModifierView<Self> {
+        _ = coordinateSpace
+        return _TapGestureModifierView(content: self, count: count) {
+            action(.zero)
+        }
     }
 
     func navigationTitle(_ title: String) -> _NavigationTitleModifierView<Self> {
@@ -1144,16 +1290,28 @@ public extension View {
     func ignoresSafeArea(_ regions: SafeAreaRegions = .all, edges: Edge.Set = .all) -> _IgnoresSafeAreaView<Self> {
         _IgnoresSafeAreaView(content: self, regions: regions, edges: edges)
     }
-    func aspectRatio(_ aspectRatio: CGFloat? = nil, contentMode: ContentMode) -> Self {
-        _ = (aspectRatio, contentMode)
-        return self
+    func aspectRatio(_ aspectRatio: CGFloat? = nil, contentMode: ContentMode) -> _ContextModifierView<Self> {
+        _ = aspectRatio
+        return _ContextModifierView(content: self) { ctx in
+            ctx.imageContentMode = contentMode
+        }
     }
-    func aspectRatio(_ aspectRatio: CGSize, contentMode: ContentMode) -> Self {
-        _ = (aspectRatio, contentMode)
-        return self
+    func aspectRatio(_ aspectRatio: CGSize, contentMode: ContentMode) -> _ContextModifierView<Self> {
+        _ = aspectRatio
+        return _ContextModifierView(content: self) { ctx in
+            ctx.imageContentMode = contentMode
+        }
     }
-    func scaledToFit() -> Self { self }
-    func scaledToFill() -> Self { self }
+    func scaledToFit() -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.imageContentMode = .fit
+        }
+    }
+    func scaledToFill() -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.imageContentMode = .fill
+        }
+    }
     func background(ignoresSafeAreaEdges edges: Edge.Set = .all) -> Self {
         _ = edges
         return self
@@ -1572,3 +1730,220 @@ public struct SafeAreaRegions: OptionSet, Equatable, Hashable, Sendable {
     public static let keyboard = SafeAreaRegions(rawValue: 1 << 1)
     public static let all: SafeAreaRegions = [.container, .keyboard]
 }
+
+public struct ScrollBounceBehavior: Equatable, Hashable, Sendable {
+    internal let rawValue: String
+    private init(_ rawValue: String) { self.rawValue = rawValue }
+    public static let automatic = ScrollBounceBehavior("automatic")
+    public static let always = ScrollBounceBehavior("always")
+    public static let basedOnSize = ScrollBounceBehavior("basedOnSize")
+}
+
+public extension View {
+    func scrollBounceBehavior(_ behavior: ScrollBounceBehavior, axes: Axis.Set = [.vertical]) -> Self {
+        _ = (behavior, axes)
+        return self
+    }
+
+    func preferredColorScheme(_ colorScheme: ColorScheme?) -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            if let scheme = colorScheme {
+                ctx.environment.colorScheme = scheme
+            }
+        }
+    }
+
+    func colorScheme(_ colorScheme: ColorScheme) -> some View {
+        environment(\.colorScheme, colorScheme)
+    }
+
+    func keyboardType(_ type: UIKeyboardType) -> Self {
+        _ = type
+        return self
+    }
+
+    func gesture<T: Gesture>(_ gesture: T, including mask: GestureMask = .all) -> Self {
+        _ = (gesture, mask)
+        return self
+    }
+
+    func highPriorityGesture<T: Gesture>(_ gesture: T, including mask: GestureMask = .all) -> Self {
+        _ = (gesture, mask)
+        return self
+    }
+
+    func simultaneousGesture<T: Gesture>(_ gesture: T, including mask: GestureMask = .all) -> Self {
+        _ = (gesture, mask)
+        return self
+    }
+}
+
+public enum UIKeyboardType: Int, Equatable, Hashable, Sendable {
+    case `default` = 0
+    case asciiCapable = 1
+    case numbersAndPunctuation = 2
+    case URL = 3
+    case numberPad = 4
+    case phonePad = 5
+    case namePhonePad = 6
+    case emailAddress = 7
+    case decimalPad = 8
+    case twitter = 9
+    case webSearch = 10
+    case asciiCapableNumberPad = 11
+}
+
+public struct GestureMask: OptionSet, Equatable, Hashable, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+    public static let none = GestureMask([])
+    public static let gesture = GestureMask(rawValue: 1 << 0)
+    public static let subviews = GestureMask(rawValue: 1 << 1)
+    public static let all: GestureMask = [.gesture, .subviews]
+}
+
+public protocol Gesture {
+    associatedtype Value
+}
+
+public struct _ChangedGesture<Base: Gesture>: Gesture {
+    public typealias Value = Base.Value
+    public let base: Base
+    public let action: (Base.Value) -> Void
+    public init(base: Base, action: @escaping (Base.Value) -> Void) {
+        self.base = base
+        self.action = action
+    }
+}
+
+public struct _EndedGesture<Base: Gesture>: Gesture {
+    public typealias Value = Base.Value
+    public let base: Base
+    public let action: (Base.Value) -> Void
+    public init(base: Base, action: @escaping (Base.Value) -> Void) {
+        self.base = base
+        self.action = action
+    }
+}
+
+public extension Gesture {
+    func onChanged(_ action: @escaping (Value) -> Void) -> _ChangedGesture<Self> {
+        _ChangedGesture(base: self, action: action)
+    }
+
+    func onEnded(_ action: @escaping (Value) -> Void) -> _EndedGesture<Self> {
+        _EndedGesture(base: self, action: action)
+    }
+}
+
+public struct DragGesture: Gesture {
+    public struct Value: Equatable, Sendable {
+        public var time: Date
+        public var location: CGPoint
+        public var startLocation: CGPoint
+        public var translation: CGSize
+        public var velocity: CGSize
+        public var predictedEndLocation: CGPoint
+        public var predictedEndTranslation: CGSize
+
+        public init(
+            time: Date = Date(),
+            location: CGPoint = .zero,
+            startLocation: CGPoint = .zero,
+            translation: CGSize = .zero,
+            velocity: CGSize = .zero,
+            predictedEndLocation: CGPoint = .zero,
+            predictedEndTranslation: CGSize = .zero
+        ) {
+            self.time = time
+            self.location = location
+            self.startLocation = startLocation
+            self.translation = translation
+            self.velocity = velocity
+            self.predictedEndLocation = predictedEndLocation
+            self.predictedEndTranslation = predictedEndTranslation
+        }
+    }
+
+    public var minimumDistance: CGFloat
+    public var coordinateSpace: CoordinateSpace
+
+    public init(minimumDistance: CGFloat = 10, coordinateSpace: CoordinateSpace = .local) {
+        self.minimumDistance = minimumDistance
+        self.coordinateSpace = coordinateSpace
+    }
+}
+
+public struct TapGesture: Gesture {
+    public typealias Value = Void
+    public var count: Int
+    public init(count: Int = 1) {
+        self.count = count
+    }
+}
+
+public struct LongPressGesture: Gesture {
+    public typealias Value = Bool
+    public var minimumDuration: Double
+    public var maximumDistance: CGFloat
+    public init(minimumDuration: Double = 0.5, maximumDistance: CGFloat = 10) {
+        self.minimumDuration = minimumDuration
+        self.maximumDistance = maximumDistance
+    }
+}
+
+public struct AccessibilityTraits: OptionSet, Equatable, Hashable, Sendable {
+    public let rawValue: UInt64
+    public init(rawValue: UInt64) { self.rawValue = rawValue }
+    public static let isButton = AccessibilityTraits(rawValue: 1 << 0)
+    public static let isHeader = AccessibilityTraits(rawValue: 1 << 1)
+    public static let isSelected = AccessibilityTraits(rawValue: 1 << 2)
+    public static let isLink = AccessibilityTraits(rawValue: 1 << 3)
+    public static let isSearchField = AccessibilityTraits(rawValue: 1 << 4)
+    public static let isImage = AccessibilityTraits(rawValue: 1 << 5)
+    public static let playsSound = AccessibilityTraits(rawValue: 1 << 6)
+    public static let isKeyboardKey = AccessibilityTraits(rawValue: 1 << 7)
+    public static let isStaticText = AccessibilityTraits(rawValue: 1 << 8)
+    public static let isSummaryElement = AccessibilityTraits(rawValue: 1 << 9)
+    public static let updatesFrequently = AccessibilityTraits(rawValue: 1 << 10)
+    public static let startsMediaSession = AccessibilityTraits(rawValue: 1 << 11)
+    public static let allowsDirectInteraction = AccessibilityTraits(rawValue: 1 << 12)
+    public static let causesPageTurn = AccessibilityTraits(rawValue: 1 << 13)
+    public static let isModal = AccessibilityTraits(rawValue: 1 << 14)
+    public static let isToggle = AccessibilityTraits(rawValue: 1 << 15)
+}
+
+public enum AccessibilityChildBehavior: Equatable, Hashable, Sendable {
+    case ignore
+    case contain
+    case combine
+}
+
+public extension RangeReplaceableCollection {
+    mutating func remove(atOffsets offsets: IndexSet) {
+        for offset in offsets.sorted(by: >) {
+            if offset >= 0, offset < count {
+                let idx = index(startIndex, offsetBy: offset)
+                remove(at: idx)
+            }
+        }
+    }
+}
+
+public extension MutableCollection where Self: RangeReplaceableCollection {
+    mutating func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        let sorted = source.sorted()
+        var moved: [Element] = []
+        for offset in sorted.reversed() {
+            if offset >= 0, offset < count {
+                let idx = index(startIndex, offsetBy: offset)
+                moved.insert(remove(at: idx), at: 0)
+            }
+        }
+        let removedBeforeDest = sorted.filter { $0 < destination }.count
+        let target = Swift.max(0, Swift.min(count, destination - removedBeforeDest))
+        let insertIdx = index(startIndex, offsetBy: target)
+        insert(contentsOf: moved, at: insertIdx)
+    }
+}
+
