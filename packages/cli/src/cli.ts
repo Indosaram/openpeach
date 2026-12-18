@@ -145,6 +145,8 @@ Usage:
   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force]             Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
   openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
+  openpeach verify [dir] --native [--platform ios] [--remote <url> --token <secret>]    Run on-demand native simulator verification (local macOS or BYO Remote Mac)
+  openpeach worker --token <secret> [--port 4789] [--host 127.0.0.1]                    Start BYO Remote Mac native verification worker daemon
   openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
   openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
@@ -588,6 +590,13 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   await runBuildCommand(args);
 } else if (cmd === 'share') {
   await runShareCommand(args);
+} else if (cmd === 'verify') {
+  const { runVerifyCommand } = await import('./commands/verify.ts');
+  const exitCode = await runVerifyCommand(args);
+  process.exit(exitCode);
+} else if (cmd === 'worker') {
+  const { runWorkerCommand } = await import('./commands/worker.ts');
+  await runWorkerCommand(args);
 } else if (cmd === 'serve') {
   const rawPort = parseFlagValue(args, '--port');
   const port = rawPort ? Number(rawPort) : 4173;

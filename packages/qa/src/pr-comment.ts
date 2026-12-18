@@ -16,8 +16,10 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import type { NativeVerifyReport } from './native-verify-types';
 
 export const OPENPEACH_PR_COMMENT_MARKER = '<!-- openpeach-visual-regression -->';
+export const OPENPEACH_NATIVE_VERIFY_MARKER = '<!-- openpeach-native-verify -->';
 export const DEFAULT_VISUAL_DIFF_THRESHOLD = 1.0;
 export const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
 
@@ -44,6 +46,14 @@ export interface NormalizedVisualRegressionReport {
   simulator?: string;
   timestamp?: string;
   previewUrl?: string;
+  nativeVerify?: NativeVerifyReport;
+}
+
+export interface FormatNativeVerifyMarkdownOptions {
+  /** Optional secrets to redact from any rendered error or crash output. */
+  redactSecrets?: string[];
+  /** Include the sticky `<!-- openpeach-native-verify -->` HTML marker (default: true). */
+  includeMarker?: boolean;
 }
 
 export interface PrCommentCliOptions {
@@ -440,8 +450,147 @@ export function formatVisualRegressionMarkdown(
     lines.push('', `> Regression detected above threshold: ${failedNames}`);
   }
 
+  if (report.nativeVerify) {
+    lines.push('', formatNativeVerifyMarkdown(report.nativeVerify, { includeMarker: false }));
+  }
+
   return lines.join('\n');
 }
+
+function redactNativeText(text: string, secrets?: string[]): string {
+  let sanitized = text;
+  if (secrets) {
+    for (const secret of secrets) {
+      sanitized = redactSecret(sanitized, secret);
+    }
+  }
+  sanitized = sanitized
+    .replace(/(Bearer\s+)[^\s"'`]+/gi, '$1[REDACTED]')
+    .replace(/(--token(?:=|\s+))[^\s"'`]+/gi, '$1[REDACTED]')
+    .replace(/(OPENPEACH_WORKER_TOKEN=)[^\s"'`]+/g, '$1[REDACTED]');
+  return sanitized;
+}
+
+function formatDurationMs(ms: number): string {
+  if (!Number.isFinite(ms)) return '—';
+  if (ms >= 1000) {
+    return `${(ms / 1000).toFixed(2)} s (${Math.round(ms)} ms)`;
+  }
+  return `${Math.round(ms)} ms`;
+}
+
+/**
+ * Pure additive helper that renders a `NativeVerifyReport` as compact,
+ * PR-comment-ready Markdown with build, launch, performance budget, visual
+ * oracle match %, crash count, and redacted error summary.
+ */
+export function formatNativeVerifyMarkdown(
+  report: NativeVerifyReport,
+  options: FormatNativeVerifyMarkdownOptions = {},
+): string {
+  const includeMarker = options.includeMarker !== false;
+  const overallBadge = report.passed ? 'PASS' : 'FAIL';
+  const perfMetrics = report.performance?.metrics;
+  const perfBudget = report.performance?.budget;
+  const violationsByMetric = new Map(
+    (perfBudget?.violations ?? []).map((v) => [v.metric, v]),
+  );
+
+  const coldLaunchMs = perfMetrics?.coldLaunchMs ?? report.launch.coldLaunchMs;
+  const peakMemoryMb = perfMetrics?.peakMemoryMb ?? null;
+  const avgFps = perfMetrics?.avgFps ?? null;
+  const hitchRatioPercent = perfMetrics?.hitchRatioPercent ?? null;
+
+  const lines: string[] = [];
+  if (includeMarker) {
+    lines.push(OPENPEACH_NATIVE_VERIFY_MARKER);
+  }
+
+  lines.push(
+    `## OpenPeach Native Verification (${overallBadge})`,
+    '',
+    `**Status:** ${overallBadge} | **Platform:** \`${escapeMarkdownCell(report.platform)}\` (${escapeMarkdownCell(report.executionMode)}) | **Device:** \`${escapeMarkdownCell(report.device.name)}\` (\`${escapeMarkdownCell(report.device.runtime)}\`) | **Total:** ${formatDurationMs(report.totalDurationMs)}`,
+    '',
+    '| Metric | Value | Status |',
+    '| --- | --- | :---: |',
+    `| Build (${escapeMarkdownCell(report.build.scheme)}) | ${formatDurationMs(report.build.durationMs)} (${report.build.cacheHit ? 'cache hit' : 'fresh build'}) | ${report.build.success ? (violationsByMetric.has('buildDurationMs') ? 'FAIL' : 'PASS') : 'FAIL'} |`,
+    `| Cold Launch | ${coldLaunchMs !== null ? `${Math.round(coldLaunchMs)} ms` : '—'} | ${!report.launch.launched ? 'FAIL' : violationsByMetric.has('coldLaunchMs') ? 'FAIL' : coldLaunchMs !== null ? 'PASS' : '—'} |`,
+    `| Peak Memory | ${peakMemoryMb !== null ? `${peakMemoryMb.toFixed(1)} MB` : '—'} | ${violationsByMetric.has('peakMemoryMb') ? 'FAIL' : peakMemoryMb !== null ? 'PASS' : '—'} |`,
+    `| Avg FPS | ${avgFps !== null ? `${avgFps.toFixed(1)} fps` : '—'} | ${violationsByMetric.has('avgFps') ? 'FAIL' : avgFps !== null ? 'PASS' : '—'} |`,
+    `| Hitch Ratio | ${hitchRatioPercent !== null ? `${hitchRatioPercent.toFixed(2)}%` : '—'} | ${violationsByMetric.has('hitchRatioPercent') ? 'FAIL' : hitchRatioPercent !== null ? 'PASS' : '—'} |`,
+  );
+
+  if (report.visual) {
+    const matchPct = Math.max(0, 100 - report.visual.averageDiffPercent);
+    lines.push(
+      `| Visual Oracle Match | ${matchPct.toFixed(2)}% (avg diff ${formatPercent(report.visual.averageDiffPercent)}, max ${formatPercent(report.visual.maxObservedDiffPercent)}) | ${report.visual.allPassed ? 'PASS' : 'FAIL'} |`,
+    );
+  }
+
+  lines.push(
+    `| Crashes | ${report.logs.crashCount} crash(es), ${report.logs.errorCount} error(s) | ${report.logs.crashCount === 0 ? 'PASS' : 'FAIL'} |`,
+  );
+
+  if (report.replay) {
+    lines.push(
+      `| Replay (\`.oprec\`) | ${report.replay.executedActions}/${report.replay.totalInputs} executed (${report.replay.skippedActions} skipped), ${report.replay.checkpointsCaptured} checkpoint(s) | PASS |`,
+    );
+  }
+
+  if (perfBudget) {
+    const budgetStatus = perfBudget.passed ? 'PASS' : 'FAIL';
+    const templateNote = perfMetrics?.templateUsed
+      ? ` (template: \`${escapeMarkdownCell(perfMetrics.templateUsed)}\`)`
+      : '';
+    lines.push('', `### Performance Budgets (${budgetStatus})${templateNote}`);
+
+    if (perfBudget.violations.length === 0) {
+      lines.push('', 'All configured performance budgets passed.');
+    } else {
+      lines.push(
+        '',
+        '| Metric | Observed | Limit | Status |',
+        '| --- | ---: | ---: | :---: |',
+      );
+      for (const v of perfBudget.violations) {
+        const unitSuffix = v.unit ? ` ${v.unit}` : '';
+        lines.push(
+          `| ${escapeMarkdownCell(v.metric)} | ${v.observed}${unitSuffix} | ${v.limit}${unitSuffix} | FAIL |`,
+        );
+      }
+    }
+  }
+
+  const errorParts: string[] = [];
+  if (!report.build.success && report.build.stderrSnippet) {
+    const cleanStderr = redactNativeText(report.build.stderrSnippet, options.redactSecrets)
+      .trim()
+      .slice(0, 500);
+    if (cleanStderr.length > 0) {
+      errorParts.push(`Build error: ${cleanStderr}`);
+    }
+  }
+  if (report.logs.crashCount > 0 && report.logs.crashes.length > 0) {
+    const cleanCrashes = report.logs.crashes
+      .slice(0, 5)
+      .map((c) => redactNativeText(c, options.redactSecrets));
+    errorParts.push(`Crashes: ${cleanCrashes.join(', ')}`);
+  }
+
+  if (errorParts.length > 0) {
+    lines.push('', '### Error Summary', '');
+    for (const part of errorParts) {
+      lines.push(`> ${escapeMarkdownCell(part)}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Alias for `formatNativeVerifyMarkdown` for ergonomic PR comment generation.
+ */
+export const formatNativeVerifyPrComment = formatNativeVerifyMarkdown;
 
 /**
  * Resolves the GitHub Pull Request number from CLI flag, environment
