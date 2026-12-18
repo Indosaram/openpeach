@@ -607,8 +607,7 @@ describe('Loopback E2E: openpeach verify --native + worker daemon', () => {
       },
     );
 
-    expect(wrongCode).not.toBe(0);
-    expect([1, 2]).toContain(wrongCode);
+    expect(wrongCode).toBe(2);
     expect(invocations).toHaveLength(0);
 
     const headCall = wrongSpy.calls.find(
@@ -721,10 +720,11 @@ describe('Loopback E2E: openpeach verify --native + worker daemon', () => {
       { kind: 'push', payload: { aps: { alert: 'Hello E2E' } } },
     ];
 
-    // 1. CLI -> RemoteMacVerifyBackend -> Worker -> Backend for --os-event and --replay-speed
+    // 1. CLI -> RemoteMacVerifyBackend -> Worker -> Backend for --replay, --os-event, and --replay-speed
     const cliOutDir = path.join(makeTempDir('openpeach-e2e-events-out-'), 'out');
     const cliStdout: string[] = [];
     const cliStderr: string[] = [];
+    const oprecPath = path.join(projectDir, 'flows', 'demo.oprec');
 
     const cliExitCode = await runVerifyCommand(
       [
@@ -733,6 +733,8 @@ describe('Loopback E2E: openpeach verify --native + worker daemon', () => {
         worker.url,
         '--token',
         WORKER_SECRET,
+        '--replay',
+        oprecPath,
         '--os-event',
         'openurl:myapp://detail/42',
         '--os-event',
@@ -757,9 +759,20 @@ describe('Loopback E2E: openpeach verify --native + worker daemon', () => {
     );
 
     expect(cliExitCode).toBe(0);
+    expect(cliStderr).toHaveLength(0);
     expect(invocations).toHaveLength(1);
-    expect(invocations[0]!.req.osEvents).toEqual(expectedOsEvents);
-    expect(invocations[0]!.req.replaySpeed).toBe(2);
+    const firstReq = invocations[0]!.req;
+    expect(firstReq.osEvents).toEqual(expectedOsEvents);
+    expect(firstReq.replaySpeed).toBe(2);
+    expect(firstReq.oprecPath).toBe(
+      path.join(fs.realpathSync(firstReq.projectDir), 'flows', 'demo.oprec'),
+    );
+    expect(fs.existsSync(firstReq.oprecPath!)).toBe(true);
+    expect(fs.readFileSync(firstReq.oprecPath!, 'utf8')).toContain('myapp://home');
+
+    const cliReport = JSON.parse(cliStdout.join('\n')) as NativeVerifyReport;
+    expect(cliReport.passed).toBe(true);
+    expect(cliReport.replay?.executedActions).toBe(2);
 
     // 2. RemoteMacVerifyBackend -> Worker -> Backend with workspace-relative oprecPath
     //    Worker resolves & confines oprecPath inside the extracted workspace so backend can read it

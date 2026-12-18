@@ -103,6 +103,32 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Converts an optional workspace path (`oprecPath` or `baselineDir`) into a
+ * POSIX workspace-relative subpath when it resolves inside `projectDir`.
+ * Escaping or traversal paths are left untouched so the remote worker's
+ * confinement check rejects them cleanly with HTTP 400.
+ */
+function toRemoteWorkspaceSubpath(projectDir: string, rawPath: string): string {
+  const resolvedProjectDir = path.resolve(projectDir);
+  const resolvedTarget = path.resolve(resolvedProjectDir, rawPath);
+  const rel = path.relative(resolvedProjectDir, resolvedTarget).replaceAll('\\', '/');
+  if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return rel || '.';
+  }
+  try {
+    const realProjectDir = realpathSync(resolvedProjectDir);
+    const realTarget = realpathSync(resolvedTarget);
+    const realRel = path.relative(realProjectDir, realTarget).replaceAll('\\', '/');
+    if (!realRel.startsWith('..') && !path.isAbsolute(realRel)) {
+      return realRel || '.';
+    }
+  } catch {
+    // Non-existent path; preserve rawPath so worker confinement validates/rejects it.
+  }
+  return rawPath.replaceAll('\\', '/');
+}
+
+/**
  * Validates that a remote artifact name is a strictly safe single-segment
  * basename so a malicious or buggy worker can never write files outside `outDir`.
  */
@@ -806,14 +832,23 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
       throwIfAborted();
 
       // 3. Submit job via POST /v1/jobs (JSON on cache hit, multipart on cache miss)
+      const remoteOprecPath =
+        req.oprecPath !== undefined
+          ? toRemoteWorkspaceSubpath(req.projectDir, req.oprecPath)
+          : undefined;
+      const remoteBaselineDir =
+        req.baselineDir !== undefined
+          ? toRemoteWorkspaceSubpath(req.projectDir, req.baselineDir)
+          : undefined;
+
       const cleanRequest: Omit<NativeVerifyRequest, 'projectDir' | 'outDir'> = {
         platform: req.platform,
         profile: req.profile,
         ...(req.scheme !== undefined ? { scheme: req.scheme } : {}),
         ...(req.device !== undefined ? { device: req.device } : {}),
-        ...(req.oprecPath !== undefined ? { oprecPath: req.oprecPath } : {}),
+        ...(remoteOprecPath !== undefined ? { oprecPath: remoteOprecPath } : {}),
         ...(req.replaySpeed !== undefined ? { replaySpeed: req.replaySpeed } : {}),
-        ...(req.baselineDir !== undefined ? { baselineDir: req.baselineDir } : {}),
+        ...(remoteBaselineDir !== undefined ? { baselineDir: remoteBaselineDir } : {}),
         ...(req.xctraceTemplate !== undefined ? { xctraceTemplate: req.xctraceTemplate } : {}),
         ...(req.profileDurationSec !== undefined
           ? { profileDurationSec: req.profileDurationSec }
