@@ -987,10 +987,13 @@ async function runReactNativeAppViaFramework(
     if (!frameworkSceneInput) {
       throw new Error('runReactNativeAppViaFramework: SceneCommitApplier returned null scene');
     }
+
     const frameworkLaidOut = computeLayout(frameworkSceneInput, viewport, { borderBox: true });
 
     const rootBg =
-      (typeof sceneTree.style?.backgroundColor === 'string' && sceneTree.style.backgroundColor) ||
+      backdropColorAt(frameworkLaidOut, width / 2, 10) ||
+      (typeof frameworkSceneInput.style?.backgroundColor === 'string' &&
+        frameworkSceneInput.style.backgroundColor) ||
       backgroundColor;
     const isDarkBg = (() => {
       const [r, g, b, a] = parseColorRGBA(rootBg);
@@ -1000,14 +1003,24 @@ async function runReactNativeAppViaFramework(
     const screenChildren: LayoutNode[] = [frameworkLaidOut];
     if (options.includeStatusBar !== false) {
       const statusBarStyle = requestedStatusBarContentStyle() ?? (isDarkBg ? 'light' : 'dark');
-      const statusBar = computeLayout(
-        buildIOSStatusBar({
-          width,
-          style: statusBarStyle,
-          boltCutoutColor: isDarkBg ? rootBg : undefined,
-        }),
-        { x: 0, y: 0, width, height: resolveDevicePreset('iphone-17-pro').statusBarHeight },
-      );
+      const layoutStatusBar = (boltCutoutColor: string | undefined) =>
+        computeLayout(
+          buildIOSStatusBar({ width, style: statusBarStyle, boltCutoutColor }),
+          { x: 0, y: 0, width, height: resolveDevicePreset('iphone-17-pro').statusBarHeight },
+        );
+      let statusBar = layoutStatusBar(isDarkBg ? rootBg : undefined);
+      const bolt =
+        statusBarStyle === 'light'
+          ? findLayoutNodeByTestID(statusBar, 'ios-status-battery-bolt')
+          : null;
+      const behindBolt = bolt
+        ? backdropColorAt(
+            frameworkLaidOut,
+            bolt.modelRect.x + bolt.modelRect.width / 2,
+            bolt.modelRect.y + bolt.modelRect.height / 2,
+          )
+        : undefined;
+      if (behindBolt) statusBar = layoutStatusBar(behindBolt);
       screenChildren.push(statusBar);
     }
 

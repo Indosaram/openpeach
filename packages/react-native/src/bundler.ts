@@ -16,11 +16,11 @@ import path from 'node:path';
 import type { BunPlugin, PluginBuilder } from 'bun';
 import { resolvePackageRoot } from '../../core/src/package-paths.ts';
 import {
-  generateBridgeWrapperSource,
-  getImplementedBridgeEntry,
-  getImplementedBridgeEntrypoints,
-  hasImplementedBridge,
-} from './bridges/registry.ts';
+  generateTurboExpoModuleWrapperSource,
+  getTurboExpoHostEntrypoints,
+  hasTurboExpoModuleBinding,
+  resolveTurboExpoModuleBinding,
+} from './turbomodule-resolver.ts';
 
 export interface BundlerDiagnostic {
   code: 'OPENPEACH_RN_UNSHIMMED_MODULE';
@@ -99,10 +99,10 @@ function registerCommunityStubFallback(
   const seenBuildModules = new Set<string>();
 
   // Generic fallback shim for uninstalled community `react-native-*` native UI packages.
-  // Never intercepts explicit user aliases or modules backed by the unified bridge registry.
+  // Never intercepts explicit user aliases or modules backed by TurboModule / ExpoModulesCore host bindings.
   build.onResolve({ filter: /^react-native-.+/ }, (args) => {
     if (args.path in extraAliases) return undefined;
-    if (hasImplementedBridge(args.path)) return undefined;
+    if (hasTurboExpoModuleBinding(args.path)) return undefined;
     return { path: args.path, namespace: 'openpeach-rn-community-stub' };
   });
 
@@ -239,32 +239,32 @@ export function createMetroCompatPlugin(
         if (args.path === '@openpeach/react-native') {
           return { path: OPENPEACH_RN_RUNTIME_PATH };
         }
-        const bridgeEntry = getImplementedBridgeEntry(args.path);
-        if (bridgeEntry) {
-          return { path: bridgeEntry.packageName, namespace: 'openpeach-bridge-registry' };
+        const turboExpoBinding = resolveTurboExpoModuleBinding(args.path);
+        if (turboExpoBinding) {
+          return { path: turboExpoBinding.packageName, namespace: 'openpeach-turbomodule-host' };
         }
         return undefined;
       });
 
-      // 2. Unified bridge registry loader (all implemented Wave 1 / Wave 2 bridges)
-      build.onLoad({ filter: /.*/, namespace: 'openpeach-bridge-registry' }, (args) => {
-        const bridgeEntry = getImplementedBridgeEntry(args.path);
-        if (!bridgeEntry) return undefined;
+      // 2. TurboModule / ExpoModulesCore host binding loader
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-turbomodule-host' }, (args) => {
+        const turboExpoBinding = resolveTurboExpoModuleBinding(args.path);
+        if (!turboExpoBinding) return undefined;
         return {
-          contents: generateBridgeWrapperSource(bridgeEntry),
+          contents: generateTurboExpoModuleWrapperSource(turboExpoBinding),
           loader: 'js',
         };
       });
 
-      // 3. Keep host React, OpenPeach RN runtime, and all implemented bridge entrypoints
+      // 3. Keep host React, OpenPeach RN runtime, and all TurboModule/ExpoModulesCore host entrypoints
       // external so bundled ESM files share the exact same singleton instances as the host.
       // Exclude `#`-prefixed package.json subpath imports so Bun resolves them natively.
       build.onResolve({ filter: /^[^#]/ }, (args) => {
-        const bridgeEntrypoints = getImplementedBridgeEntrypoints();
+        const hostEntrypoints = getTurboExpoHostEntrypoints();
         if (
           realReactPaths.has(args.path) ||
           args.path === OPENPEACH_RN_RUNTIME_PATH ||
-          bridgeEntrypoints.has(args.path)
+          hostEntrypoints.has(args.path)
         ) {
           return { path: args.path, external: true };
         }
