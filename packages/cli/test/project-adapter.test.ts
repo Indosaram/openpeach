@@ -217,7 +217,9 @@ describe('Task 2 — HMR Protocol Extensions, Adapter Registry & Wave 0 Packagin
     expect(await androidAdapter.handleInput?.({ type: 'tap', x: 10, y: 10 })).toBeNull();
     expect(await androidAdapter.onDeviceChange?.(resolveDevicePreset('iphone-17-pro'))).toBeNull();
     expect(androidAdapter.getInitialKeyframePacket?.()).toBeNull();
-    expect(androidAdapter.getLastHmrError?.()).toBeNull();
+    const androidResolveErr = androidAdapter.getLastHmrError?.();
+    expect(androidResolveErr?.type).toBe('hmr_error');
+    expect(androidResolveErr?.phase).toBe('resolve');
     unsubA();
     await androidAdapter.stop();
 

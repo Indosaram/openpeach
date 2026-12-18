@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenPeach Tauri Demo</title>
+    <style>
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        margin: 0;
+        padding: 32px;
+        background: #0f172a;
+        color: #f8fafc;
+      }
+      main {
+        max-width: 520px;
+        margin: 0 auto;
+        background: #1e293b;
+        border-radius: 16px;
+        padding: 24px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      }
+      h1 {
+        margin-top: 0;
+        font-size: 22px;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-top: 16px;
+      }
+      input {
+        flex: 1;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid #475569;
+        background: #0f172a;
+        color: #f8fafc;
+      }
+      button {
+        padding: 10px 16px;
+        border-radius: 8px;
+        border: none;
+        background: #38bdf8;
+        color: #0f172a;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      #greet-output {
+        margin-top: 16px;
+        padding: 12px;
+        border-radius: 8px;
+        background: #0f172a;
+        min-height: 24px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>OpenPeach Tauri v2 Demo</h1>
+      <p>Live Rust backend HMR powered by OpenPeach.</p>
+      <div class="row">
+        <input id="name-input" type="text" value="OpenPeach" placeholder="Enter your name" />
+        <button id="greet-btn" type="button">Greet</button>
+      </div>
+      <div id="greet-output" role="status">Ready</div>
+    </main>
+    <script>
+      const inputEl = document.getElementById('name-input');
+      const outputEl = document.getElementById('greet-output');
+      const btnEl = document.getElementById('greet-btn');
+
+      async function runGreet() {
+        const tauri = window.__TAURI_INTERNALS__;
+        if (!tauri || typeof tauri.invoke !== 'function') {
+          outputEl.textContent = 'Tauri IPC not available';
+          return;
+        }
+        try {
+          const result = await tauri.invoke('greet', { name: inputEl.value || 'World' });
+          outputEl.textContent = String(result);
+        } catch (err) {
+          outputEl.textContent = 'Error: ' + (err && err.message ? err.message : String(err));
+        }
+      }
+
+      btnEl.addEventListener('click', runGreet);
+    </script>
+  </body>
+</html>

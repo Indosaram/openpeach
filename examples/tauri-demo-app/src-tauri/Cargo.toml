@@ -1,0 +1,11 @@
+[package]
+name = "openpeach-tauri-demo"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "openpeach_tauri_demo_lib"
+crate-type = ["lib"]
+
+[dependencies]
+tauri = "2"
