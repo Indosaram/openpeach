@@ -11,9 +11,44 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  buildAutolinkedNativeReactor,
   discoverNativePackageSources,
+  type AutolinkedNativePackageInput,
+  type BuildAutolinkedReactorOptions,
+  type BuildAutolinkedReactorResult,
+  type CompiledAutolinkedPackage,
   type DiscoveredNativePackageSources,
+  type NativePackageDiagnostic,
+  type SkippedAutolinkedPackage,
 } from '../../core/src/native-package-builder.ts';
+
+export type {
+  AutolinkedNativePackageInput,
+  BuildAutolinkedReactorOptions,
+  BuildAutolinkedReactorResult,
+  CompiledAutolinkedPackage,
+  NativePackageDiagnostic,
+  SkippedAutolinkedPackage,
+};
+
+/**
+ * Core upstream React Native / Expo native packages targeted by OpenPeach
+ * autolinking compilation & linking to wasm32.
+ */
+export const CORE_AUTOLINKED_NATIVE_PACKAGES: readonly string[] = [
+  'react-native-safe-area-context',
+  'react-native-screens',
+  'react-native-gesture-handler',
+  'react-native-svg',
+  'react-native-reanimated',
+  'expo-modules-core',
+  'expo-image',
+  'expo-font',
+  'expo-haptics',
+  'expo-secure-store',
+  '@react-native-async-storage/async-storage',
+  'react-native-mmkv',
+] as const;
 
 export type NativePackageConfigKind =
   | 'podspec'
@@ -28,6 +63,8 @@ export interface DiscoveredAutolinkedPackage {
   readonly kinds: NativePackageConfigKind[];
   readonly hasRnConfig: boolean;
   readonly sourceCount: number;
+  readonly unsupportedBinaries: string[];
+  readonly diagnostics: NativePackageDiagnostic[];
   readonly discovered: DiscoveredNativePackageSources;
 }
 
@@ -36,6 +73,7 @@ export interface NativeAutolinkingResult {
   readonly scannedNodeModulesDirs: string[];
   readonly packages: DiscoveredAutolinkedPackage[];
   readonly totalNativeSources: number;
+  readonly diagnostics: NativePackageDiagnostic[];
 }
 
 export interface DiscoverNativePackagesOptions {
@@ -189,6 +227,7 @@ export function discoverNativePackages(
   const scannedNodeModulesDirs = collectNodeModulesDirs(options);
   const seenPackages = new Set<string>();
   const packages: DiscoveredAutolinkedPackage[] = [];
+  const diagnostics: NativePackageDiagnostic[] = [];
   let totalNativeSources = 0;
 
   for (const nmDir of scannedNodeModulesDirs) {
@@ -201,6 +240,9 @@ export function discoverNativePackages(
       const discovered = discoverNativePackageSources(candidate.dir);
       const sourceCount = discovered.allSourceFiles.length;
       totalNativeSources += sourceCount;
+      if (discovered.diagnostics.length > 0) {
+        diagnostics.push(...discovered.diagnostics);
+      }
 
       packages.push({
         name: candidate.name,
@@ -209,6 +251,8 @@ export function discoverNativePackages(
         kinds,
         hasRnConfig,
         sourceCount,
+        unsupportedBinaries: discovered.unsupportedBinaries,
+        diagnostics: discovered.diagnostics,
         discovered,
       });
     }
@@ -221,5 +265,91 @@ export function discoverNativePackages(
     scannedNodeModulesDirs,
     packages,
     totalNativeSources,
+    diagnostics,
+  };
+}
+
+export interface AutolinkAndBuildOptions
+  extends Omit<BuildAutolinkedReactorOptions, 'packages'> {
+  /** Optional package-name filter (if provided, only matching discovered packages are compiled). */
+  packageFilter?: (pkg: DiscoveredAutolinkedPackage) => boolean;
+  /** Optional map of package name -> wasm exported function symbols to retain during linking. */
+  exportedFunctionsByPackage?: Readonly<Record<string, readonly string[]>>;
+  /** Optional additional native package inputs (e.g., local ExpoModulesCore Swift modules). */
+  additionalPackages?: readonly AutolinkedNativePackageInput[];
+}
+
+export interface AutolinkedNativeBuildResult {
+  readonly autolinking: NativeAutolinkingResult;
+  readonly reactor: BuildAutolinkedReactorResult;
+  readonly compiledPackages: CompiledAutolinkedPackage[];
+  readonly skippedPackages: SkippedAutolinkedPackage[];
+  readonly diagnostics: NativePackageDiagnostic[];
+  readonly wasmPath: string | null;
+  readonly wasmBytes: Uint8Array | null;
+  /** True when every compiled package and the linked reactor were served from content-hashed cache. */
+  readonly cacheHit: boolean;
+}
+
+/**
+ * Discovers autolinked native packages (`react-native-safe-area-context`,
+ * `react-native-screens`, `react-native-gesture-handler`, `react-native-svg`,
+ * `react-native-reanimated`, `ExpoModulesCore` Swift modules, etc.) and hands
+ * them to `@openpeach/core`'s `buildAutolinkedNativeReactor` to compile to
+ * wasm32 `.o`/`.a` artifacts and link into the app reactor with content-hashed
+ * caching.
+ */
+export function autolinkAndBuildNativePackages(
+  input: string | DiscoverNativePackagesOptions | NativeAutolinkingResult,
+  options: AutolinkAndBuildOptions = {},
+): AutolinkedNativeBuildResult {
+  const autolinking: NativeAutolinkingResult =
+    typeof input === 'object' && 'packages' in input && 'scannedNodeModulesDirs' in input
+      ? input
+      : discoverNativePackages(input);
+
+  const selected = options.packageFilter
+    ? autolinking.packages.filter(options.packageFilter)
+    : autolinking.packages;
+
+  const packageInputs: AutolinkedNativePackageInput[] = selected.map((pkg) => ({
+    name: pkg.name,
+    packageDir: pkg.packageDir,
+    discovered: pkg.discovered,
+    exportedFunctions: options.exportedFunctionsByPackage?.[pkg.name],
+  }));
+
+  if (options.additionalPackages && options.additionalPackages.length > 0) {
+    packageInputs.push(...options.additionalPackages);
+  }
+
+  const reactor = buildAutolinkedNativeReactor({
+    packages: packageInputs,
+    workspaceRoot: options.workspaceRoot,
+    sharedCacheDir: options.sharedCacheDir,
+    outputWasmPath: options.outputWasmPath,
+    rnVersion: options.rnVersion,
+    toolchain: options.toolchain,
+    includeRuntimeHost: options.includeRuntimeHost,
+    includeUpstreamYoga: options.includeUpstreamYoga,
+    exportedFunctions: options.exportedFunctions,
+    continueOnError: options.continueOnError,
+    forceRebuild: options.forceRebuild,
+  });
+
+  const allPackagesCacheHit =
+    reactor.compiledPackages.length > 0
+      ? reactor.compiledPackages.every((p) => p.cacheHit)
+      : true;
+
+  return {
+    autolinking,
+    reactor,
+    compiledPackages: reactor.compiledPackages,
+    skippedPackages: reactor.skippedPackages,
+    diagnostics: reactor.diagnostics,
+    wasmPath: reactor.wasmPath,
+    wasmBytes: reactor.wasmBytes,
+    cacheHit: reactor.reactorCacheHit && allPackagesCacheHit,
   };
 }

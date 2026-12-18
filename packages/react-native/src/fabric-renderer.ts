@@ -276,8 +276,122 @@ interface FabricContainer {
   commitVersion: number;
   errors: FabricErrorRecord[];
   safeArea: SafeAreaInsets;
+  lastCommittedNodes?: FabricNodeHandle[];
   onCommit?: (scene: SceneNode | null, container: FabricContainer) => void;
   commitListeners: Set<(scene: SceneNode | null) => void>;
+}
+
+function extractImageSourceFromProps(props: Record<string, unknown>): {
+  imageBase64?: string;
+  imagePath?: string;
+  contentMode?: string;
+} {
+  let imageBase64 = typeof props.imageBase64 === 'string' ? props.imageBase64 : undefined;
+  let imagePath = typeof props.imagePath === 'string' ? props.imagePath : undefined;
+  const source = props.source;
+  let uri: string | undefined;
+  if (typeof source === 'string') {
+    uri = source;
+  } else if (source && typeof source === 'object' && typeof (source as { uri?: unknown }).uri === 'string') {
+    uri = (source as { uri: string }).uri;
+  }
+  if (uri && !imageBase64 && !imagePath) {
+    const dataMatch = uri.match(/^data:[^;]+;base64,(.+)$/i);
+    if (dataMatch) {
+      imageBase64 = dataMatch[1];
+    } else {
+      imagePath = uri;
+    }
+  }
+  const contentMode =
+    (typeof props.contentMode === 'string' && props.contentMode) ||
+    (typeof props.contentFit === 'string' && props.contentFit) ||
+    (typeof props.resizeMode === 'string' && props.resizeMode) ||
+    undefined;
+  return { imageBase64, imagePath, contentMode };
+}
+
+function enrichSceneNodeWithFabricNode(
+  sceneNode: SceneNode,
+  fabricNode: FabricNodeHandle,
+): void {
+  const props = fabricNode.props ?? {};
+  if (typeof props.testID === 'string' && !sceneNode.testID) {
+    sceneNode.testID = props.testID;
+  }
+  if (props.vectorDrawList && typeof props.vectorDrawList === 'object') {
+    (sceneNode as { vectorDrawList?: unknown }).vectorDrawList = props.vectorDrawList;
+  }
+  const isImageView =
+    fabricNode.viewName === 'RCTImageView' ||
+    fabricNode.viewName === 'ExpoImage' ||
+    fabricNode.viewName === 'Image';
+  if (isImageView || props.imageBase64 || props.imagePath || props.source) {
+    const img = extractImageSourceFromProps(props);
+    if (isImageView || img.imageBase64 || img.imagePath) {
+      sceneNode.type = 'Image';
+      if (img.imageBase64) sceneNode.imageBase64 = img.imageBase64;
+      if (img.imagePath) sceneNode.imagePath = img.imagePath;
+      if (img.contentMode) {
+        (sceneNode as { contentMode?: string }).contentMode = img.contentMode;
+      }
+    }
+  }
+  const flatStyle =
+    props.style && typeof props.style === 'object' && !Array.isArray(props.style)
+      ? (props.style as Record<string, unknown>)
+      : undefined;
+  if (flatStyle && sceneNode.style) {
+    const s = sceneNode.style as Record<string, unknown>;
+    for (const key of [
+      'borderWidth',
+      'borderColor',
+      'borderTopWidth',
+      'borderBottomWidth',
+      'borderLeftWidth',
+      'borderRightWidth',
+      'borderTopColor',
+      'borderBottomColor',
+      'overflow',
+      'fontFamily',
+      'fontWeight',
+      'fontStyle',
+      'lineHeight',
+      'letterSpacing',
+      'textDecorationLine',
+      'shadowColor',
+      'shadowOpacity',
+      'shadowRadius',
+      'shadowOffset',
+    ]) {
+      if (flatStyle[key] !== undefined && s[key] === undefined) {
+        s[key] = flatStyle[key];
+      }
+    }
+  }
+
+  const sceneChildren = sceneNode.children ?? [];
+  const fabricChildren = fabricNode.children.filter(
+    (c) => c.viewName !== 'RCTRawText' && c.viewName !== 'RawText',
+  );
+  const count = Math.min(sceneChildren.length, fabricChildren.length);
+  for (let i = 0; i < count; i++) {
+    enrichSceneNodeWithFabricNode(sceneChildren[i]!, fabricChildren[i]!);
+  }
+}
+
+function getEnrichedFabricScene(container: FabricContainer): SceneNode | null {
+  const scene = (container.bridge.toSceneInput() as unknown as SceneNode) ?? null;
+  if (!scene || !container.lastCommittedNodes) return scene;
+  const sceneChildren = scene.children ?? [];
+  const fabricChildren = container.lastCommittedNodes.filter(
+    (c) => c.viewName !== 'RCTRawText' && c.viewName !== 'RawText',
+  );
+  const count = Math.min(sceneChildren.length, fabricChildren.length);
+  for (let i = 0; i < count; i++) {
+    enrichSceneNodeWithFabricNode(sceneChildren[i]!, fabricChildren[i]!);
+  }
+  return scene;
 }
 
 /**
@@ -409,7 +523,16 @@ function normalizeHostProps(
     }
     if (key === 'style') {
       const flattened = StyleSheet.flatten(value as Parameters<typeof StyleSheet.flatten>[0]);
-      out.style = flattened ? { ...flattened } : {};
+      const s = (flattened ? { ...flattened } : {}) as Record<string, unknown>;
+      if (s.position === 'absolute') {
+        if (s.left === 0 && s.right === 0 && s.width === undefined) {
+          s.width = '100%';
+        }
+        if (s.top === 0 && s.bottom === 0 && s.height === undefined) {
+          s.height = '100%';
+        }
+      }
+      out.style = s;
       continue;
     }
     out[key] = value;
@@ -539,7 +662,7 @@ const fabricHostConfig: Record<string, unknown> = {
 
   resetAfterCommit(container: FabricContainer): void {
     container.commitVersion += 1;
-    const scene = (container.bridge.toSceneInput() as unknown as SceneNode) ?? null;
+    const scene = getEnrichedFabricScene(container);
     if (container.onCommit) {
       container.onCommit(scene, container);
     }
@@ -668,6 +791,7 @@ const fabricHostConfig: Record<string, unknown> = {
     container: FabricContainer,
     newChildren: { children: FabricChild[] },
   ): void {
+    container.lastCommittedNodes = newChildren.children.map((c) => c.node);
     const nativeChildSet: FabricChildSet = container.ui.createChildSet(container.rootTag);
     for (const child of newChildren.children) {
       container.ui.appendChildToSet(nativeChildSet, child.node);
@@ -982,7 +1106,7 @@ export function createFabricRoot(options: CreateFabricRootOptions = {}): FabricR
 
   const getSceneTree = (): SceneNode | null => {
     if (container.unmounted) return null;
-    return (bridge.toSceneInput() as unknown as SceneNode) ?? null;
+    return getEnrichedFabricScene(container);
   };
 
   const notifyCommitListeners = (scene: SceneNode | null): void => {

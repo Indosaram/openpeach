@@ -10,8 +10,8 @@ import {
   type SceneNode,
 } from '../src/index.ts';
 import { compileAndLoadExpoHapticsModule } from '../src/expo-haptics-module.ts';
+import { renderFabricRoot } from '../src/fabric-renderer.ts';
 import { bundleResolvedReactNativeProject } from '../src/project-resolver.ts';
-import { renderToSceneTree } from '../src/reconciler.ts';
 import { runReactNativeApp } from '../src/rn-runner.ts';
 import { loadBenchmarkManifest, resolveBaselinePngPath } from '../../qa/src/manifest.ts';
 import { gradeAgainstSimulator } from '../../qa/src/simctl-oracle.ts';
@@ -151,10 +151,19 @@ describe('G2: Unmodified StickerSmash + Real Upstream expo/expo HapticsModule.sw
     const mod = await bundle.loadModule<{ default: () => ReactNode }>();
     expect(typeof mod.default).toBe('function');
 
-    const tree = renderToSceneTree(createElement(mod.default));
+    const fabricRoot = renderFabricRoot(createElement(mod.default));
+    const tree = fabricRoot.getSceneTree();
+    fabricRoot.unmount();
     if (!tree) throw new Error('stickersmash index route rendered no scene tree');
     expect(tree.type).toBe('View');
-    expect(tree.style.backgroundColor).toBe('#25292e');
+    const bgViews = findNodes(
+      tree,
+      (n) =>
+        n.type === 'View' &&
+        (n.style?.backgroundColor === '#25292e' ||
+          n.style?.backgroundColor === 'rgba(37, 41, 46, 1)'),
+    );
+    expect(bgViews.length).toBeGreaterThanOrEqual(1);
 
     const images = findNodes(tree, (n) => n.type === 'Image');
     expect(images.length).toBe(1);
@@ -177,9 +186,13 @@ describe('G2: Unmodified StickerSmash + Real Upstream expo/expo HapticsModule.sw
     const result = await runReactNativeApp({
       projectDir: STICKERSMASH_DIR,
       outputPngPath: openpeachPngPath,
+      pipeline: 'framework',
     });
     result.root.unmount();
 
+    expect(result.framework?.pipeline).toBe('framework');
+    expect(result.framework?.wasmInitResult).toBe(1);
+    expect(result.framework?.autolinking).toBeDefined();
     expect(result.render.backend).toBe('Skia-CanvasKit-Wasm');
     expect(result.render.width).toBe(1206);
     expect(result.render.height).toBe(2622);
