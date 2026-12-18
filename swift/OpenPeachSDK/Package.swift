@@ -11,7 +11,7 @@
 import PackageDescription
 
 let sdkTargets: [Target.Dependency] = [
-    "OpenPeachCommit", "OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit", "Combine", "UniformTypeIdentifiers", "OSLog", "os",
+    "OpenPeachCommit", "OpenPeachFoundation", "OpenPeachObservation", "CoreGraphics", "QuartzCore", "CoreText", "UIKit", "Combine", "UniformTypeIdentifiers", "OSLog", "os",
 ]
 
 let allSDKTargets: [Target.Dependency] = sdkTargets + [
@@ -35,9 +35,11 @@ let allSDKTargets: [Target.Dependency] = sdkTargets + [
 
 let package = Package(
     name: "OpenPeachSDK",
+    platforms: [.macOS(.v14)],
     products: [
         .library(name: "OpenPeachCommit", targets: ["OpenPeachCommit"]),
         .library(name: "OpenPeachFoundation", targets: ["OpenPeachFoundation"]),
+        .library(name: "OpenPeachObservation", targets: ["OpenPeachObservation"]),
         .library(name: "CoreGraphics", targets: ["CoreGraphics"]),
         .library(name: "QuartzCore", targets: ["QuartzCore"]),
         .library(name: "CoreText", targets: ["CoreText"]),
@@ -70,6 +72,9 @@ let package = Package(
         // Foundation additions (run loop with CFRunLoop observer phases). Re-exports the toolchain's
         // swift-foundation; the module cannot itself be named `Foundation` without shadowing it.
         .target(name: "OpenPeachFoundation", path: "Sources/Foundation"),
+        // Observation bridge (re-exports toolchain `Observation` + cancellable tracking tokens
+        // without shadowing `Observation` or `ObservationMacros` on Darwin or wasm32).
+        .target(name: "OpenPeachObservation", path: "Sources/Observation"),
         .target(name: "CoreGraphics"),
         .target(name: "QuartzCore", dependencies: ["OpenPeachFoundation", "CoreGraphics", "OpenPeachCommit"]),
         .target(name: "CoreText", dependencies: ["CoreGraphics", "OpenPeachCommit"]),
@@ -80,7 +85,7 @@ let package = Package(
         // Phase 2: SwiftUI hosted directly on UIKit/CALayer (zero JSON).
         .target(
             name: "SwiftUI",
-            dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit", "UIKit", "Combine"]
+            dependencies: ["OpenPeachFoundation", "OpenPeachObservation", "CoreGraphics", "QuartzCore", "CoreText", "OpenPeachCommit", "UIKit", "Combine"]
         ),
         // Phase 2: Apple framework shims.
         .target(name: "Combine"),
