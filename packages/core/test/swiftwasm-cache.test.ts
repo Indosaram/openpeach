@@ -15,7 +15,15 @@ import {
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const LANDMARKS_WASM_PATH = path.join(REPO_ROOT, 'packages/web/public/openpeach_landmarks.wasm');
-const CHROME_BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME_CANDIDATES = [
+  process.env.CHROME_BIN,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium-browser',
+  '/usr/bin/chromium',
+].filter((candidate): candidate is string => Boolean(candidate));
+const CHROME_BIN = CHROME_CANDIDATES.find((candidate) => fs.existsSync(candidate)) ?? '';
 
 // Minimal valid WebAssembly module (empty module: magic + version)
 const MINIMAL_WASM_V1 = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
@@ -313,7 +321,7 @@ describe('SwiftWasm Streaming Compilation & IndexedDB Byte Cache (Unit)', () => 
 });
 
 describe('SwiftWasm Headless Chrome CDP Cold vs Warm IndexedDB Benchmark', () => {
-  it(
+  it.skipIf(!CHROME_BIN || !fs.existsSync(LANDMARKS_WASM_PATH))(
     'streams & caches openpeach_landmarks.wasm on cold load, hits IndexedDB (<1500ms, wasmFetchMs===0) on warm reload, and invalidates on ETag mismatch',
     async () => {
       expect(fs.existsSync(CHROME_BIN)).toBe(true);

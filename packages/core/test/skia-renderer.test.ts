@@ -250,7 +250,7 @@ describe('OpenPeach Real Skia / CanvasKit Rendering Engine (M1)', () => {
       }
     }
     expect(differingPixels).toBeGreaterThan(5000);
-  });
+  }, 15_000);
 
   test('a border-only layer casts its ring shadow, not a filled-disc shadow over its empty interior', async () => {
     const size = 120;

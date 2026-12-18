@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -7,8 +7,13 @@ import {
   hitTest,
   installSkiaTextMeasurer,
   renderSceneWithSkia,
+  setTextMeasurer,
   type SceneNodeInput,
 } from '../src/index.ts';
+
+afterAll(() => {
+  setTextMeasurer(null);
+});
 import {
   NavigationStackController,
   OverlayStack,

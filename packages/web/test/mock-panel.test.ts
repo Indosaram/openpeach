@@ -20,7 +20,15 @@ import {
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EVIDENCE_DIR = path.join(REPO_ROOT, '.omo/evidence/openpeach-1-0-complete');
 const SCREENSHOT_PATH = path.join(EVIDENCE_DIR, 'mock-panel-open.png');
-const CHROME_BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME_CANDIDATES = [
+  process.env.CHROME_BIN,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium-browser',
+  '/usr/bin/chromium',
+].filter((candidate): candidate is string => Boolean(candidate));
+const CHROME_BIN = CHROME_CANDIDATES.find((candidate) => fs.existsSync(candidate)) ?? '';
 
 // ============================================================================
 // Minimal CDP Client (zero external npm dependencies)
@@ -368,6 +376,7 @@ describe('Todo 14 — Headless Chrome CDP Mock Control Panel E2E & Canvas Geomet
           [
             CHROME_BIN,
             '--headless=new',
+            ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
             `--remote-debugging-port=${cdpPort}`,
             `--user-data-dir=${userDataDir}`,
             '--window-size=1440,1040',

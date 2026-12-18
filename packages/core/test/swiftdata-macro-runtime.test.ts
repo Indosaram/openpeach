@@ -299,8 +299,20 @@ async function ensureCompiledBookAppWasm(): Promise<Uint8Array> {
   return compiledWasmBytes;
 }
 
+function detectSwiftWasmSdk(): boolean {
+  try {
+    const proc = Bun.spawnSync(['swift', 'sdk', 'list'], { stdout: 'pipe', stderr: 'pipe' });
+    if (proc.exitCode !== 0) return false;
+    return new TextDecoder().decode(proc.stdout).toLowerCase().includes('wasm');
+  } catch {
+    return false;
+  }
+}
+
+const HAS_SWIFTWASM_SDK = detectSwiftWasmSdk();
+
 describe('Todo 14: @Model Macro Plugin Expansion & SwiftData Runtime (bun:sqlite + IndexedDB)', () => {
-  test(
+  test.skipIf(!HAS_SWIFTWASM_SDK)(
     'Happy path + Failure path (bun:sqlite): @Model Book compiles to SwiftWasm, inserts 2 books, deletes 1, persists across Wasm restart, and handles corrupted filter / double-delete safely',
     async () => {
       const wasmBytes = await ensureCompiledBookAppWasm();
@@ -401,7 +413,7 @@ describe('Todo 14: @Model Macro Plugin Expansion & SwiftData Runtime (bun:sqlite
     120_000
   );
 
-  test(
+  test.skipIf(!HAS_SWIFTWASM_SDK)(
     'Browser IndexedDB backend: persists @Model Book rows across fresh ModelContainer & Wasm restarts and isolates previewIds',
     async () => {
       const wasmBytes = await ensureCompiledBookAppWasm();

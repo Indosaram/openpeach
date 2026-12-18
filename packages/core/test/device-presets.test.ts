@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -16,10 +16,15 @@ import {
   renderSceneWithSkia,
   decodePngToRgba,
   installSkiaTextMeasurer,
+  setTextMeasurer,
   type DevicePreset,
   type DevicePresetId,
   type SceneNodeInput,
 } from '../src/index.ts';
+
+afterAll(() => {
+  setTextMeasurer(null);
+});
 import { IOS_CHROME_MEASUREMENT_RUNTIME, IOS_CHROME_MEASUREMENTS } from '../src/device-presets.ts';
 import { DEVICE_PROFILES } from '../src/frameloop.ts';
 import {

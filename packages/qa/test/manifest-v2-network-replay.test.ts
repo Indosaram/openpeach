@@ -282,7 +282,11 @@ describe('Todo 19 — Parameterized CHROME_BIN Resolution', () => {
 });
 
 describe('Todo 19 — Zero-Dirty-Tree Setup & external-apps/ Git Invariant', () => {
-  test('Happy path: all core external-apps/ repos pass verifyOnly setup with empty git status --porcelain', () => {
+  const hasExternalAppsCheckout = fs.existsSync(
+    path.join(EXTERNAL_APPS_ROOT, 'external-apps/expo-examples')
+  );
+
+  test.skipIf(!hasExternalAppsCheckout)('Happy path: all core external-apps/ repos pass verifyOnly setup with empty git status --porcelain', () => {
     const report = setupExternalApps({
       tier: 'core',
       verifyOnly: true,

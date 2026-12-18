@@ -72,7 +72,7 @@ afterAll(() => {
 });
 
 describe('Todo 7: Universal RN/Expo Project & Static Asset Resolver', () => {
-  describe('Unmodified external-apps RN/Expo repositories', () => {
+  describe.skipIf(!fs.existsSync(BLANK_DIR))('Unmodified external-apps RN/Expo repositories', () => {
     test('resolves and bundles external-apps/expo-examples/blank without mutation', async () => {
       const resolved = resolveReactNativeProject(BLANK_DIR);
 

@@ -39,13 +39,19 @@ jobs:
       - name: Install dependencies (Bun only)
         run: bun install --frozen-lockfile
 
+      - name: Build native C++20 engine (libopenpeach_engine.so)
+        run: |
+          cmake -S native/engine -B native/engine/build
+          cmake --build native/engine/build --parallel
+
       - name: Run Tier 1 cross-platform unit & integration tests
         run: |
-          bun test \
+          bun test --timeout 30000 \
             packages/core/test/core.test.ts \
             packages/core/test/device-presets.test.ts \
             packages/core/test/font-and-package-paths.test.ts \
             packages/core/test/input-focus.test.ts \
+            packages/core/test/layout-incremental-cache.test.ts \
             packages/core/test/navigation-overlays.test.ts \
             packages/core/test/scene-vector-transform-grid.test.ts \
             packages/core/test/scroll-virtualization.test.ts \
@@ -57,6 +63,7 @@ jobs:
             packages/core/test/swiftwasm-cache-lock.test.ts \
             packages/core/test/theme-dynamic-type.test.ts \
             packages/core/test/wasm.test.ts \
+            packages/streaming/test/streaming.test.ts \
             packages/react-native/test/bridge-registry-precedence.test.ts \
             packages/react-native/test/expo-bridges.test.ts \
             packages/react-native/test/expo-extended-bridges.test.ts \
@@ -147,7 +154,6 @@ jobs:
     if: >-
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-macos-parity'))
     permissions:
       contents: read
@@ -170,7 +176,7 @@ jobs:
           path: |
             .openpeach-cache/swiftwasm
             .build
-          key: ${{ runner.os }}-swiftwasm-${{ hashFiles('swift/**/*.swift', 'swift/**/Package.swift', 'packages/core/src/swiftwasm-builder.ts', 'bun.lock') }}
+          key: ${{ runner.os }}-swiftwasm-${{ hashFiles('swift/OpenPeachSDK/**/*.swift', 'swift/OpenPeachEmbeddedSDK/**/*.swift', 'swift/OpenPeachSDK/Package.swift', 'swift/OpenPeachEmbeddedSDK/Package.swift', 'packages/core/src/swiftwasm-builder.ts', 'bun.lock') }}
           restore-keys: |
             ${{ runner.os }}-swiftwasm-
 

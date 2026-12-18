@@ -55,7 +55,7 @@ afterAll(() => {
 });
 
 describe('scanSwiftUIProject', () => {
-  test('scans unmodified external-apps/SwiftUI-Landmarks (.xcodeproj)', () => {
+  test.skipIf(!fs.existsSync(LANDMARKS_DIR))('scans unmodified external-apps/SwiftUI-Landmarks (.xcodeproj)', () => {
     const manifest: ScannedSwiftUIProject = scanSwiftUIProject(LANDMARKS_DIR);
 
     expect(manifest.projectType).toBe('xcodeproj');
@@ -256,7 +256,7 @@ final class PeachDemoTests: XCTestCase {}
     );
   });
 
-  test('external-apps/SwiftUI-Landmarks remains completely unmodified in git', () => {
+  test.skipIf(!fs.existsSync(LANDMARKS_DIR))('external-apps/SwiftUI-Landmarks remains completely unmodified in git', () => {
     const proc = Bun.spawnSync(['git', 'status', '--short'], {
       cwd: LANDMARKS_DIR,
       stdout: 'pipe',

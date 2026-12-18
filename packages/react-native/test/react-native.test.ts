@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import { DEVICE_PRESETS } from '../../core/src/device-presets.ts';
 import { computeLayout, findByTestId, hitTest } from '../../core/src/scene.ts';
 import {
@@ -26,6 +26,10 @@ import {
 
 describe('@openpeach/react-native', () => {
   beforeEach(() => {
+    resetNativeModules();
+  });
+
+  afterAll(() => {
     resetNativeModules();
   });
 

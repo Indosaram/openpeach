@@ -609,7 +609,16 @@ let package = Package(
   });
 
   describe('End-to-end SwiftWasm compilation with local external SwiftPM package dependency', () => {
-    test('compiles a SwiftUI app importing a local SwiftPM library into a valid .wasm binary with 0-line git diff on both repos', () => {
+    const hasSwiftWasmSdk = (() => {
+      try {
+        const proc = Bun.spawnSync(['swift', 'sdk', 'list'], { stdout: 'pipe', stderr: 'pipe' });
+        return proc.exitCode === 0 && new TextDecoder().decode(proc.stdout).toLowerCase().includes('wasm');
+      } catch {
+        return false;
+      }
+    })();
+
+    test.skipIf(!hasSwiftWasmSdk)('compiles a SwiftUI app importing a local SwiftPM library into a valid .wasm binary with 0-line git diff on both repos', () => {
       const sandbox = makeTempDir('openpeach-t18-e2e-');
       const helperPkgDir = path.join(sandbox, 'GreetingKit');
       const appDir = path.join(sandbox, 'MyApp');

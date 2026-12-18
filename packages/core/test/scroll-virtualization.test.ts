@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -9,8 +9,12 @@ import {
   type ScrollMomentumState,
 } from '../src/scroll-physics.ts';
 import { FrameLoop } from '../src/frameloop.ts';
-import { computeLayout, findByTestId } from '../src/scene.ts';
+import { computeLayout, findByTestId, setTextMeasurer } from '../src/scene.ts';
 import { installSkiaTextMeasurer, renderSceneWithSkia } from '../src/skia-renderer.ts';
+
+afterAll(() => {
+  setTextMeasurer(null);
+});
 import { FlatList, ScrollView, Text, View } from '../../react-native/src/index.ts';
 import { createBrowserScrollController } from '../../web/src/browser-runtime.ts';
 
