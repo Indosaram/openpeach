@@ -513,7 +513,7 @@ async function runReferenceIosProbe(
       };
     } else if (process.platform === 'darwin') {
       try {
-        sim = discoverSimulator({ preferBooted: true });
+        sim = discoverSimulator();
       } catch {
         sim = null;
       }
