@@ -315,6 +315,7 @@ export class AndroidHmrWatcher {
   private version = 0;
   private seq = 0;
   private frameNumber = 0;
+  private lifecycleGeneration = 0;
   private startedAtMs = Date.now();
   private updateCount = 0;
   private errorCount = 0;
@@ -465,12 +466,17 @@ export class AndroidHmrWatcher {
       return this.getInitialKeyframePacket();
     }
 
+    const generation = ++this.lifecycleGeneration;
     this.startedAtMs = Date.now();
     this.running = true;
 
     const startedAt = performance.now();
     const initial = await this.worker.compileAndReload();
     const rebuildMs = Math.round((performance.now() - startedAt) * 100) / 100;
+
+    if (!this.running || generation !== this.lifecycleGeneration) {
+      return null;
+    }
 
     if (initial.ok) {
       try {
@@ -495,7 +501,7 @@ export class AndroidHmrWatcher {
       this.recordWorkerError(initial, initial.changedFile ?? '', rebuildMs);
     }
 
-    if (this.watchEnabled) {
+    if (this.watchEnabled && this.running && generation === this.lifecycleGeneration) {
       this.startFileWatcher();
     }
 
@@ -528,9 +534,14 @@ export class AndroidHmrWatcher {
       return null;
     }
 
+    const generation = this.lifecycleGeneration;
     const startedAt = performance.now();
     const res = await this.worker.dispatchInput(payload);
     const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
+
+    if (!this.running || generation !== this.lifecycleGeneration) {
+      return null;
+    }
 
     if (!res.ok) {
       this.recordWorkerError(res, '', elapsedMs);
@@ -575,10 +586,14 @@ export class AndroidHmrWatcher {
    */
   async switchDevice(preset: DevicePreset | DevicePresetId): Promise<SceneDiffPacket | null> {
     this.activeDevice = resolveDevicePreset(preset);
+    const generation = this.lifecycleGeneration;
 
     let nextRaw = this.rawScene;
     if (this.running && this.worker.isRunning()) {
       const rendered = await this.worker.render();
+      if (!this.running || generation !== this.lifecycleGeneration) {
+        return null;
+      }
       if (rendered.ok) {
         nextRaw = rendered.scene;
         this.lastStateSnapshot = rendered.stateSnapshot;
@@ -620,6 +635,7 @@ export class AndroidHmrWatcher {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.lifecycleGeneration += 1;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
