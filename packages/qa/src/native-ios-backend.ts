@@ -168,7 +168,6 @@ export class DefaultProcessRunner implements ProcessRunner {
       let timedOut = false;
       let aborted = false;
       let settled = false;
-      let killTimer: ReturnType<typeof setTimeout> | null = null;
       let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
       let terminating = false;
 
@@ -176,7 +175,9 @@ export class DefaultProcessRunner implements ProcessRunner {
         if (terminating || settled) return;
         terminating = true;
         killProcessGroup(child.pid, 'SIGTERM');
-        killTimer = setTimeout(() => {
+        // Never cleared on close: group members that ignore SIGTERM can outlive the
+        // leader, so the SIGKILL fallback must still reach the group.
+        const killTimer = setTimeout(() => {
           killProcessGroup(child.pid, 'SIGKILL');
         }, SIGKILL_FALLBACK_DELAY_MS);
         killTimer.unref?.();
@@ -191,10 +192,6 @@ export class DefaultProcessRunner implements ProcessRunner {
         if (timeoutTimer) {
           clearTimeout(timeoutTimer);
           timeoutTimer = null;
-        }
-        if (killTimer) {
-          clearTimeout(killTimer);
-          killTimer = null;
         }
         if (opts.signal) {
           opts.signal.removeEventListener('abort', onAbort);
