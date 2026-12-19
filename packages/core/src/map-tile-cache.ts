@@ -59,6 +59,7 @@ export class MapTileCache {
   private readonly inFlight = new Map<string, Promise<MapTileFetchResult>>();
   private clearEpoch = 0;
   private dbGeneration = 0;
+  private idbWriteChain: Promise<void> = Promise.resolve();
   private dbPromise: Promise<IDBDatabase | null> | null = null;
   private dbInstance: IDBDatabase | null = null;
 
@@ -200,6 +201,12 @@ export class MapTileCache {
     });
   }
 
+  private enqueueIdbWrite(op: () => Promise<void>): Promise<void> {
+    const next = this.idbWriteChain.then(op, op);
+    this.idbWriteChain = next.catch(() => {});
+    return next;
+  }
+
   async put(
     z: number,
     x: number,
@@ -216,20 +223,23 @@ export class MapTileCache {
     };
     this.memorySet(record);
 
-    const db = await this.openDb();
-    if (!db || epoch !== this.clearEpoch) return;
+    await this.enqueueIdbWrite(async () => {
+      if (epoch !== this.clearEpoch) return;
+      const db = await this.openDb();
+      if (!db || epoch !== this.clearEpoch) return;
 
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(this.storeName, 'readwrite');
-        const store = tx.objectStore(this.storeName);
-        const req = store.put(record);
-        tx.oncomplete = () => resolve();
-        req.onerror = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
+      await new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(this.storeName, 'readwrite');
+          const store = tx.objectStore(this.storeName);
+          const req = store.put(record);
+          tx.oncomplete = () => resolve();
+          req.onerror = () => resolve();
+          tx.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
     });
   }
 
@@ -291,20 +301,22 @@ export class MapTileCache {
     this.inFlight.clear();
     this.memory.clear();
     this.memoryBytes = 0;
-    const db = await this.openDb();
-    if (!db) return;
+    await this.enqueueIdbWrite(async () => {
+      const db = await this.openDb();
+      if (!db) return;
 
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(this.storeName, 'readwrite');
-        const store = tx.objectStore(this.storeName);
-        const req = store.clear();
-        tx.oncomplete = () => resolve();
-        req.onerror = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
+      await new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(this.storeName, 'readwrite');
+          const store = tx.objectStore(this.storeName);
+          const req = store.clear();
+          tx.oncomplete = () => resolve();
+          req.onerror = () => resolve();
+          tx.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
     });
   }
 

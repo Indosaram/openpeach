@@ -91,4 +91,94 @@ describe('MapTileCache concurrency & lifecycle invariants', () => {
     expect(result).toBeNull();
     expect(closeCalls).toBe(1);
   });
+
+  test('put() called while clear() IDB store.clear() is pending must not be wiped from IndexedDB', async () => {
+    const idbStore = new Map<string, unknown>();
+    let releaseClearTx: (() => void) | null = null;
+    const clearStarted = createDeferred<void>();
+
+    const fakeDb = {
+      objectStoreNames: { contains: () => true },
+      createObjectStore: () => ({}),
+      close: () => {},
+      transaction: (_storeName: string, _mode: string) => {
+        const tx: {
+          oncomplete?: (() => void) | null;
+          onerror?: (() => void) | null;
+          objectStore: () => {
+            clear: () => { onerror?: (() => void) | null };
+            put: (record: { key: string }) => { onerror?: (() => void) | null };
+            get: (key: string) => { result?: unknown; onsuccess?: (() => void) | null; onerror?: (() => void) | null };
+          };
+        } = {
+          objectStore: () => ({
+            clear: () => {
+              clearStarted.resolve();
+              releaseClearTx = () => {
+                idbStore.clear();
+                tx.oncomplete?.();
+              };
+              return {};
+            },
+            put: (record: { key: string }) => {
+              idbStore.set(record.key, record);
+              queueMicrotask(() => tx.oncomplete?.());
+              return {};
+            },
+            get: (key: string) => {
+              const req: { result?: unknown; onsuccess?: (() => void) | null; onerror?: (() => void) | null } = {
+                result: idbStore.get(key),
+              };
+              queueMicrotask(() => req.onsuccess?.());
+              return req;
+            },
+          }),
+        };
+        return tx;
+      },
+    } as unknown as IDBDatabase;
+
+    const fakeIndexedDB = {
+      open: () => {
+        const req: {
+          result?: IDBDatabase;
+          onsuccess?: (() => void) | null;
+          onerror?: (() => void) | null;
+          onupgradeneeded?: (() => void) | null;
+        } = {};
+        queueMicrotask(() => {
+          req.result = fakeDb;
+          req.onsuccess?.();
+        });
+        return req as unknown as IDBOpenDBRequest;
+      },
+    } as unknown as IDBFactory;
+
+    const cache = new MapTileCache({
+      indexedDB: fakeIndexedDB,
+      fetchImpl: asFetch(async () => new Response(makeTileBytes(1), { status: 200 })),
+    });
+
+    // Seed old tile
+    await cache.put(1, 2, 3, makeTileBytes(1));
+    expect(idbStore.size).toBe(1);
+
+    // Start clear() — memory clears immediately, IDB clear transaction is gated
+    const clearPromise = cache.clear();
+    await clearStarted.promise;
+
+    // Insert a brand-new post-clear tile while clear()'s IDB transaction is still in flight
+    const putPromise = cache.put(9, 8, 7, makeTileBytes(9));
+    // Flush microtasks so an unserialized put() runs before clear()'s transaction finishes
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Allow clear()'s IDB transaction to finish
+    releaseClearTx!();
+    await Promise.all([clearPromise, putPromise]);
+
+    // Post-clear tile MUST survive in IndexedDB (not wiped by the earlier clear!)
+    expect(idbStore.has(MapTileCache.makeKey(9, 8, 7, 'standard'))).toBe(true);
+    cache.close();
+  });
 });
