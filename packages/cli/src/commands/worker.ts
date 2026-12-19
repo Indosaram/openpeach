@@ -39,12 +39,14 @@ import {
   type RemoteJobStatusResponse,
 } from '../../../qa/src/native-verify-types.ts';
 import { redactSecret } from '../../../qa/src/pr-comment.ts';
+import { evaluateOriginAndPna } from '../daemon/security.ts';
 
 // ---------------------------------------------------------------------------
 // Constants & Defaults
 // ---------------------------------------------------------------------------
 
 export const WORKER_PROTOCOL_VERSION = 1 as const;
+export const WORKER_CORS_ALLOW_METHODS = 'GET, POST, HEAD, DELETE, OPTIONS';
 export const DEFAULT_WORKER_HOST = '127.0.0.1';
 export const DEFAULT_WORKER_PORT = 4789;
 export const MIN_WORKER_TOKEN_LENGTH = 16;
@@ -73,6 +75,7 @@ Options:
   --job-timeout-ms <n>     Per-job timeout in milliseconds (default: ${DEFAULT_JOB_TIMEOUT_MS})
   --concurrency <n>        Maximum concurrent verification jobs (default: ${DEFAULT_WORKER_CONCURRENCY})
   --warm-device <name>     Optional iOS simulator name/UDID to pre-warm on startup
+  --allow-origin <origin>  Allowed browser CORS/PNA origin (repeatable, or OPENPEACH_WORKER_ALLOWED_ORIGINS)
   -h, --help               Show this help message`;
 
 // ---------------------------------------------------------------------------
@@ -587,6 +590,7 @@ export interface WorkerServerOptions {
   jobTimeoutMs?: number;
   concurrency?: number;
   warmDevice?: string;
+  allowedOrigins?: Iterable<string>;
   backend?: WorkerBackendFactory;
   now?: () => number;
   evictIntervalMs?: number;
@@ -904,6 +908,22 @@ export function resolveJobDerivedDataKey(
     .digest('hex');
 }
 
+function normalizeOriginEntry(origin: string): string {
+  return origin.trim().replace(/\/+$/, '');
+}
+
+export function normalizeAllowedOrigins(origins?: Iterable<string>): Set<string> {
+  const allowed = new Set<string>();
+  if (!origins) return allowed;
+  for (const entry of origins) {
+    const normalized = normalizeOriginEntry(entry);
+    if (normalized && normalized !== 'null') {
+      allowed.add(normalized);
+    }
+  }
+  return allowed;
+}
+
 export function startWorkerServer(options: WorkerServerOptions): RunningWorkerServer {
   const token = assertValidWorkerToken(options.token);
   const host = options.host ?? DEFAULT_WORKER_HOST;
@@ -911,6 +931,8 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new WorkerCommandError(`Invalid --port value: ${port} (expected integer 0-65535)`);
   }
+  const allowedOriginsSet = normalizeAllowedOrigins(options.allowedOrigins);
+  const allowedOriginsList = Array.from(allowedOriginsSet);
 
   const cacheDir = path.resolve(
     options.cacheDir ?? path.join(os.homedir(), '.cache', 'openpeach-worker'),
@@ -1741,167 +1763,205 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       : null;
   evictTimer?.unref?.();
 
+  const handleRoute = async (
+    req: Request,
+    pathname: string,
+    method: string,
+  ): Promise<Response> => {
+    // Unauthenticated liveness probe
+    if (method === 'GET' && pathname === '/healthz') {
+      return jsonResponse({
+        ok: true,
+        version: WORKER_PROTOCOL_VERSION,
+        protocolVersion: WORKER_PROTOCOL_VERSION,
+        platform: process.platform,
+        arch: process.arch,
+      });
+    }
+
+    // Every /v1/* endpoint requires constant-time Bearer token auth
+    if (pathname.startsWith('/v1/')) {
+      const auth = verifyBearerAuthHeader(req.headers.get('authorization'), token);
+      if (!auth.ok) {
+        return jsonResponse({ error: auth.error }, auth.status);
+      }
+    }
+
+    // GET /v1/health
+    if (method === 'GET' && pathname === '/v1/health') {
+      let backendStatus: { ok: boolean; reason?: string };
+      try {
+        const backend = await resolveBackend();
+        backendStatus = await backend.isAvailable();
+      } catch (err) {
+        backendStatus = {
+          ok: false,
+          reason: safeRedact(err instanceof Error ? err.message : String(err)),
+        };
+      }
+      return jsonResponse({
+        ok: true,
+        version: WORKER_PROTOCOL_VERSION,
+        protocolVersion: WORKER_PROTOCOL_VERSION,
+        platform: process.platform,
+        arch: process.arch,
+        backend: backendStatus,
+        activeJobs,
+        queuedJobs: pendingQueue.length,
+        maxConcurrency,
+        cache: cacheManager.getStats(),
+      });
+    }
+
+    // HEAD /v1/cache/:hash
+    const cacheMatch = /^\/v1\/cache\/([^/]+)$/.exec(pathname);
+    if (cacheMatch && (method === 'HEAD' || method === 'GET')) {
+      const hash = cacheMatch[1]!;
+      if (!SHA256_HEX_RE.test(hash)) {
+        return new Response(null, { status: 400 });
+      }
+      const hit = cacheManager.hasWorkspace(hash);
+      if (method === 'HEAD') {
+        return new Response(null, { status: hit ? 200 : 404 });
+      }
+      return jsonResponse({ contentHash: hash, cached: hit }, hit ? 200 : 404);
+    }
+
+    // POST /v1/jobs (frozen multi-step wire protocol)
+    if (method === 'POST' && pathname === '/v1/jobs') {
+      const created = await ingestAndEnqueueJob(req);
+      if (!created.ok) return created.response;
+      const body: RemoteJobCreateResponse = {
+        jobId: created.job.jobId,
+        status: created.job.status === 'running' ? 'running' : 'queued',
+        cacheHit: created.job.cacheHit,
+      };
+      return jsonResponse(body, 202);
+    }
+
+    // POST /v1/verify (single-shot NDJSON streaming endpoint)
+    if (method === 'POST' && pathname === '/v1/verify') {
+      const created = await ingestAndEnqueueJob(req);
+      if (!created.ok) return created.response;
+      return createNdjsonStreamResponse(created.job, req.signal);
+    }
+
+    // GET /v1/jobs/:id/stream
+    const streamMatch = /^\/v1\/jobs\/([^/]+)\/stream$/.exec(pathname);
+    if (method === 'GET' && streamMatch) {
+      const jobId = streamMatch[1]!;
+      if (!JOB_ID_RE.test(jobId)) {
+        return jsonResponse({ error: 'Bad Request: invalid jobId' }, 400);
+      }
+      const job = jobs.get(jobId);
+      if (!job) {
+        return jsonResponse({ error: 'Not Found: job does not exist' }, 404);
+      }
+      return createNdjsonStreamResponse(job);
+    }
+
+    // GET /v1/jobs/:id/artifacts/:name
+    const jobArtifactMatch = /^\/v1\/jobs\/([^/]+)\/artifacts\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && jobArtifactMatch) {
+      return handleArtifactDownload(jobArtifactMatch[1]!, jobArtifactMatch[2]!);
+    }
+
+    // GET /v1/artifacts/:jobId/:name (direct artifact alias)
+    const directArtifactMatch = /^\/v1\/artifacts\/([^/]+)\/([^/]+)$/.exec(pathname);
+    if (method === 'GET' && directArtifactMatch) {
+      return handleArtifactDownload(directArtifactMatch[1]!, directArtifactMatch[2]!);
+    }
+
+    // GET /v1/jobs/:id and DELETE /v1/jobs/:id
+    const jobMatch = /^\/v1\/jobs\/([^/]+)$/.exec(pathname);
+    if (jobMatch) {
+      const jobId = jobMatch[1]!;
+      if (!JOB_ID_RE.test(jobId)) {
+        return jsonResponse({ error: 'Bad Request: invalid jobId' }, 400);
+      }
+      const job = jobs.get(jobId);
+      if (!job) {
+        return jsonResponse({ error: 'Not Found: job does not exist' }, 404);
+      }
+
+      if (method === 'GET') {
+        return jsonResponse(toJobStatusResponse(job), 200);
+      }
+
+      if (method === 'DELETE') {
+        if (!isTerminalStatus(job.status)) {
+          const prevStatus = job.status;
+          job.status = 'cancelled';
+          job.error = 'Job cancelled by client';
+          job.completedAtMs = job.completedAtMs ?? nowFn();
+          job.abortController.abort(new Error('Job cancelled by client'));
+          emitJobEvent(job, {
+            type: 'error',
+            message: job.error,
+            timestampMs: Date.now(),
+          });
+          // Only unpin queued jobs immediately; for running jobs, let executeJob()'s
+          // finally block release pins after backend / child processes terminate.
+          if (prevStatus === 'queued') {
+            unpinJob(job);
+          }
+        }
+        return jsonResponse(toJobStatusResponse(job), 200);
+      }
+    }
+
+    return jsonResponse({ error: 'Not Found' }, 404);
+  };
+
+  let actualPort = port;
   const server = Bun.serve({
     hostname: host,
     port,
     maxRequestBodySize: maxUploadBytes + 1024 * 1024,
-    async fetch(req: Request): Promise<Response> {
+    async fetch(req: Request, srv): Promise<Response> {
+      const effectivePort = srv?.port ?? actualPort;
+      const originEval = evaluateOriginAndPna(
+        req,
+        allowedOriginsList,
+        effectivePort,
+        WORKER_CORS_ALLOW_METHODS,
+      );
+      const withCors = (response: Response): Response => {
+        for (const [key, value] of Object.entries(originEval.headers)) {
+          response.headers.set(key, value);
+        }
+        return response;
+      };
+
       const rawPathname = extractRawPathname(req.url);
 
       if (hasRawTraversal(rawPathname)) {
-        return jsonResponse({ error: 'Bad Request: path traversal is not allowed' }, 400);
+        return withCors(
+          jsonResponse({ error: 'Bad Request: path traversal is not allowed' }, 400),
+        );
       }
 
-      const pathname = rawPathname;
       const method = req.method.toUpperCase();
 
-      // Unauthenticated liveness probe
-      if (method === 'GET' && pathname === '/healthz') {
-        return jsonResponse({
-          ok: true,
-          version: WORKER_PROTOCOL_VERSION,
-          protocolVersion: WORKER_PROTOCOL_VERSION,
-          platform: process.platform,
-          arch: process.arch,
+      // Reject disallowed Origin headers uniformly BEFORE OPTIONS handling or Bearer auth
+      if (!originEval.allowed) {
+        return withCors(jsonResponse({ error: 'Forbidden: disallowed Origin' }, 403));
+      }
+
+      // Handle CORS/PNA preflight uniformly across all worker routes
+      if (method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: originEval.headers,
         });
       }
 
-      // Every /v1/* endpoint requires constant-time Bearer token auth
-      if (pathname.startsWith('/v1/')) {
-        const auth = verifyBearerAuthHeader(req.headers.get('authorization'), token);
-        if (!auth.ok) {
-          return jsonResponse({ error: auth.error }, auth.status);
-        }
-      }
-
-      // GET /v1/health
-      if (method === 'GET' && pathname === '/v1/health') {
-        let backendStatus: { ok: boolean; reason?: string };
-        try {
-          const backend = await resolveBackend();
-          backendStatus = await backend.isAvailable();
-        } catch (err) {
-          backendStatus = {
-            ok: false,
-            reason: safeRedact(err instanceof Error ? err.message : String(err)),
-          };
-        }
-        return jsonResponse({
-          ok: true,
-          version: WORKER_PROTOCOL_VERSION,
-          protocolVersion: WORKER_PROTOCOL_VERSION,
-          platform: process.platform,
-          arch: process.arch,
-          backend: backendStatus,
-          activeJobs,
-          queuedJobs: pendingQueue.length,
-          maxConcurrency,
-          cache: cacheManager.getStats(),
-        });
-      }
-
-      // HEAD /v1/cache/:hash
-      const cacheMatch = /^\/v1\/cache\/([^/]+)$/.exec(pathname);
-      if (cacheMatch && (method === 'HEAD' || method === 'GET')) {
-        const hash = cacheMatch[1]!;
-        if (!SHA256_HEX_RE.test(hash)) {
-          return new Response(null, { status: 400 });
-        }
-        const hit = cacheManager.hasWorkspace(hash);
-        if (method === 'HEAD') {
-          return new Response(null, { status: hit ? 200 : 404 });
-        }
-        return jsonResponse({ contentHash: hash, cached: hit }, hit ? 200 : 404);
-      }
-
-      // POST /v1/jobs (frozen multi-step wire protocol)
-      if (method === 'POST' && pathname === '/v1/jobs') {
-        const created = await ingestAndEnqueueJob(req);
-        if (!created.ok) return created.response;
-        const body: RemoteJobCreateResponse = {
-          jobId: created.job.jobId,
-          status: created.job.status === 'running' ? 'running' : 'queued',
-          cacheHit: created.job.cacheHit,
-        };
-        return jsonResponse(body, 202);
-      }
-
-      // POST /v1/verify (single-shot NDJSON streaming endpoint)
-      if (method === 'POST' && pathname === '/v1/verify') {
-        const created = await ingestAndEnqueueJob(req);
-        if (!created.ok) return created.response;
-        return createNdjsonStreamResponse(created.job, req.signal);
-      }
-
-      // GET /v1/jobs/:id/stream
-      const streamMatch = /^\/v1\/jobs\/([^/]+)\/stream$/.exec(pathname);
-      if (method === 'GET' && streamMatch) {
-        const jobId = streamMatch[1]!;
-        if (!JOB_ID_RE.test(jobId)) {
-          return jsonResponse({ error: 'Bad Request: invalid jobId' }, 400);
-        }
-        const job = jobs.get(jobId);
-        if (!job) {
-          return jsonResponse({ error: 'Not Found: job does not exist' }, 404);
-        }
-        return createNdjsonStreamResponse(job);
-      }
-
-      // GET /v1/jobs/:id/artifacts/:name
-      const jobArtifactMatch = /^\/v1\/jobs\/([^/]+)\/artifacts\/([^/]+)$/.exec(pathname);
-      if (method === 'GET' && jobArtifactMatch) {
-        return handleArtifactDownload(jobArtifactMatch[1]!, jobArtifactMatch[2]!);
-      }
-
-      // GET /v1/artifacts/:jobId/:name (direct artifact alias)
-      const directArtifactMatch = /^\/v1\/artifacts\/([^/]+)\/([^/]+)$/.exec(pathname);
-      if (method === 'GET' && directArtifactMatch) {
-        return handleArtifactDownload(directArtifactMatch[1]!, directArtifactMatch[2]!);
-      }
-
-      // GET /v1/jobs/:id and DELETE /v1/jobs/:id
-      const jobMatch = /^\/v1\/jobs\/([^/]+)$/.exec(pathname);
-      if (jobMatch) {
-        const jobId = jobMatch[1]!;
-        if (!JOB_ID_RE.test(jobId)) {
-          return jsonResponse({ error: 'Bad Request: invalid jobId' }, 400);
-        }
-        const job = jobs.get(jobId);
-        if (!job) {
-          return jsonResponse({ error: 'Not Found: job does not exist' }, 404);
-        }
-
-        if (method === 'GET') {
-          return jsonResponse(toJobStatusResponse(job), 200);
-        }
-
-        if (method === 'DELETE') {
-          if (!isTerminalStatus(job.status)) {
-            const prevStatus = job.status;
-            job.status = 'cancelled';
-            job.error = 'Job cancelled by client';
-            job.completedAtMs = job.completedAtMs ?? nowFn();
-            job.abortController.abort(new Error('Job cancelled by client'));
-            emitJobEvent(job, {
-              type: 'error',
-              message: job.error,
-              timestampMs: Date.now(),
-            });
-            // Only unpin queued jobs immediately; for running jobs, let executeJob()'s
-            // finally block release pins after backend / child processes terminate.
-            if (prevStatus === 'queued') {
-              unpinJob(job);
-            }
-          }
-          return jsonResponse(toJobStatusResponse(job), 200);
-        }
-      }
-
-      return jsonResponse({ error: 'Not Found' }, 404);
+      const response = await handleRoute(req, rawPathname, method);
+      return withCors(response);
     },
   });
 
-  const actualPort = server.port ?? port;
+  actualPort = server.port ?? port;
   const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
   const urlHost =
     displayHost.includes(':') && !displayHost.startsWith('[')
@@ -1954,6 +2014,7 @@ export interface ParsedWorkerArgs {
   jobTimeoutMs: number;
   concurrency: number;
   warmDevice?: string;
+  allowedOrigins: string[];
 }
 
 const WORKER_VALUE_FLAGS = new Set([
@@ -1982,12 +2043,23 @@ export function parseWorkerArgs(
   env: Record<string, string | undefined> = process.env,
 ): ParsedWorkerArgs {
   const flagValues = new Map<string, string>();
+  const cliAllowedOrigins: string[] = [];
   let help = false;
 
   for (let i = 0; i < cliArgs.length; i++) {
     const arg = cliArgs[i]!;
     if (arg === '-h' || arg === '--help') {
       help = true;
+      continue;
+    }
+
+    if (arg === '--allow-origin') {
+      const next = cliArgs[i + 1];
+      if (next === undefined || next.startsWith('-')) {
+        throw new WorkerCommandError(`Missing value for --allow-origin.\n${WORKER_USAGE}`);
+      }
+      cliAllowedOrigins.push(next);
+      i++;
       continue;
     }
 
@@ -2008,6 +2080,14 @@ export function parseWorkerArgs(
     const eqIdx = arg.indexOf('=');
     if (arg.startsWith('--') && eqIdx > 0) {
       const flagName = arg.slice(0, eqIdx);
+      if (flagName === '--allow-origin') {
+        const value = arg.slice(eqIdx + 1);
+        if (!value) {
+          throw new WorkerCommandError(`Missing value for --allow-origin.\n${WORKER_USAGE}`);
+        }
+        cliAllowedOrigins.push(value);
+        continue;
+      }
       if (WORKER_VALUE_FLAGS.has(flagName)) {
         const value = arg.slice(eqIdx + 1);
         if (!value) {
@@ -2033,6 +2113,7 @@ export function parseWorkerArgs(
       maxUploadMb: DEFAULT_MAX_UPLOAD_MB,
       jobTimeoutMs: DEFAULT_JOB_TIMEOUT_MS,
       concurrency: DEFAULT_WORKER_CONCURRENCY,
+      allowedOrigins: [],
     };
   }
 
@@ -2066,6 +2147,14 @@ export function parseWorkerArgs(
     : DEFAULT_WORKER_CONCURRENCY;
   const warmDevice = flagValues.get('--warm-device');
 
+  const envAllowedOrigins = (env.OPENPEACH_WORKER_ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const allowedOrigins = Array.from(
+    normalizeAllowedOrigins([...envAllowedOrigins, ...cliAllowedOrigins]),
+  );
+
   return {
     help: false,
     host,
@@ -2078,6 +2167,7 @@ export function parseWorkerArgs(
     jobTimeoutMs,
     concurrency,
     warmDevice,
+    allowedOrigins,
   };
 }
 
@@ -2102,6 +2192,7 @@ export async function runWorkerCommand(cliArgs: string[]): Promise<void> {
       jobTimeoutMs: parsed.jobTimeoutMs,
       concurrency: parsed.concurrency,
       warmDevice: parsed.warmDevice,
+      allowedOrigins: parsed.allowedOrigins,
     });
 
     console.log(
@@ -2112,7 +2203,10 @@ export async function runWorkerCommand(cliArgs: string[]): Promise<void> {
         `  Max Cache:    ${parsed.maxCacheGb} GB (TTL ${parsed.cacheTtlHours}h)\n` +
         `  Max Upload:   ${parsed.maxUploadMb} MB\n` +
         `  Concurrency:  ${parsed.concurrency}\n` +
-        `  Auth:         Bearer token configured (${parsed.token.length} chars, [REDACTED])`,
+        `  Auth:         Bearer token configured (${parsed.token.length} chars, [REDACTED])` +
+        (parsed.allowedOrigins.length > 0
+          ? `\n  CORS Origins: ${parsed.allowedOrigins.join(', ')}`
+          : ''),
     );
 
     if (running.host !== '127.0.0.1' && running.host !== 'localhost' && running.host !== '::1') {
