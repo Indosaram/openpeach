@@ -49,6 +49,11 @@ import {
   type DaemonProjectEntry,
   type DaemonProjectListResponse,
   type DaemonRegisterProjectRequest,
+  type DaemonRemoteProfileListResponse,
+  type DaemonRemoteProfileSummary,
+  type DaemonRemoteProfileUpsertRequest,
+  type DaemonRemoteTestRequest,
+  type DaemonRemoteTestResponse,
   type DaemonStateFile,
   type NativeBackendProvider,
   type NativeExecutionMode,
@@ -291,6 +296,227 @@ interface PersistedProjectsFile {
   version: typeof DAEMON_PROTOCOL_VERSION;
   activeProjectId: string | null;
   projects: DaemonProjectEntry[];
+}
+
+interface PersistedRemoteWorkerProfile {
+  id: string;
+  name: string;
+  url: string;
+  token: string;
+  updatedAt: string;
+}
+
+interface PersistedRemoteWorkersFile {
+  version: typeof DAEMON_PROTOCOL_VERSION;
+  profiles: PersistedRemoteWorkerProfile[];
+}
+
+const REMOTE_TEST_TIMEOUT_MS = 5_000;
+const REMOTE_TEST_MAX_BODY_BYTES = 65_536;
+const CAPABILITIES_CACHE_TTL_MS = 30_000;
+
+const BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  '169.254.170.2',
+  'fd00:ec2::254',
+  'metadata.google.internal',
+  'metadata.goog',
+  '::ffff:169.254.169.254',
+  '::ffff:a9fe:a9fe',
+  '::ffff:169.254.170.2',
+  '::ffff:a9fe:aa02',
+  '0:0:0:0:0:ffff:a9fe:a9fe',
+  '0:0:0:0:0:ffff:a9fe:aa02',
+]);
+
+function normalizeHostForSsrfCheck(rawHostname: string): string {
+  return rawHostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[(.*)\]$/, '$1')
+    .replace(/\.+$/, '');
+}
+
+function isBlockedMetadataHost(hostname: string): boolean {
+  const normalized = normalizeHostForSsrfCheck(hostname);
+  if (!normalized) {
+    return true;
+  }
+  if (BLOCKED_METADATA_HOSTS.has(normalized)) {
+    return true;
+  }
+  if (
+    normalized.endsWith('.metadata.google.internal') ||
+    normalized.endsWith('.metadata.goog')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function validateRemoteWorkerUrl(
+  rawUrl: unknown,
+): { ok: true; normalizedUrl: string } | { ok: false; error: string } {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    return {
+      ok: false,
+      error: 'Remote worker URL must be a non-empty http:// or https:// URL',
+    };
+  }
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Invalid remote worker URL' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: `Unsupported remote worker URL scheme "${parsed.protocol}". Only http: and https: are allowed.`,
+    };
+  }
+
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    return {
+      ok: false,
+      error: 'Remote worker URL must not contain embedded username or password credentials',
+    };
+  }
+
+  const authorityMatch = /^https?:\/\/([^/?#]*)/i.exec(trimmed);
+  if (authorityMatch?.[1]?.includes('@')) {
+    return {
+      ok: false,
+      error: 'Remote worker URL must not contain embedded username or password credentials',
+    };
+  }
+
+  if (isBlockedMetadataHost(parsed.hostname)) {
+    return {
+      ok: false,
+      error: 'Remote worker URL points to a blocked cloud metadata host',
+    };
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return { ok: true, normalizedUrl: `${parsed.origin}${cleanPath}` };
+}
+
+function loadRemoteWorkersFile(remoteWorkersPath: string): PersistedRemoteWorkersFile {
+  if (!fs.existsSync(remoteWorkersPath)) {
+    return {
+      version: DAEMON_PROTOCOL_VERSION,
+      profiles: [],
+    };
+  }
+  try {
+    const raw = fs.readFileSync(remoteWorkersPath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PersistedRemoteWorkersFile>;
+    const profiles = Array.isArray(parsed.profiles)
+      ? parsed.profiles.filter(
+          (p): p is PersistedRemoteWorkerProfile =>
+            typeof p === 'object' &&
+            p !== null &&
+            typeof p.id === 'string' &&
+            p.id.length > 0 &&
+            typeof p.name === 'string' &&
+            typeof p.url === 'string' &&
+            typeof p.token === 'string' &&
+            typeof p.updatedAt === 'string',
+        )
+      : [];
+    return {
+      version: DAEMON_PROTOCOL_VERSION,
+      profiles,
+    };
+  } catch {
+    return {
+      version: DAEMON_PROTOCOL_VERSION,
+      profiles: [],
+    };
+  }
+}
+
+function toRemoteProfileSummary(
+  profile: PersistedRemoteWorkerProfile,
+): DaemonRemoteProfileSummary {
+  return {
+    id: profile.id,
+    name: profile.name,
+    url: profile.url,
+    hasToken: Boolean(profile.token),
+    updatedAt: profile.updatedAt,
+  };
+}
+
+async function readResponseBodyCapped(
+  res: Response,
+  maxBytes = REMOTE_TEST_MAX_BODY_BYTES,
+): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  const contentLengthHeader = res.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Best-effort cancel.
+      }
+      return {
+        ok: false,
+        error: `Remote worker health response exceeded ${maxBytes} byte limit`,
+      };
+    }
+  }
+
+  if (!res.body) {
+    return { ok: true, text: '' };
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Best-effort cancel.
+        }
+        return {
+          ok: false,
+          error: `Remote worker health response exceeded ${maxBytes} byte limit`,
+        };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Already released.
+    }
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
 }
 
 function atomicWriteJson(filePath: string, data: unknown, mode = 0o600): void {
@@ -566,6 +792,7 @@ export interface DaemonServerHandle {
   stateDir: string;
   statePath: string;
   projectsPath: string;
+  remoteWorkersPath: string;
   stop: () => Promise<void>;
 }
 
@@ -590,20 +817,39 @@ function sanitizeEvent(
   };
 }
 
+function computeXenociAuthHint(
+  env: Record<string, string | undefined>,
+  xenociBox: boolean,
+): 'env-token' | 'cli-installed' | 'missing' {
+  if (env.XENOCI_TOKEN?.trim() || env.XENOCI_API_KEY?.trim()) {
+    return 'env-token';
+  }
+  if (xenociBox) {
+    return 'cli-installed';
+  }
+  return 'missing';
+}
+
 function defaultDetectCapabilities(
   hostPlatform: NodeJS.Platform,
   env: Record<string, string | undefined>,
+  hasRemoteProfiles = false,
 ): DaemonCapabilities {
   const which = (bin: string): boolean => {
     if (typeof Bun !== 'undefined' && typeof Bun.which === 'function') {
+      if (typeof env.PATH === 'string') {
+        return Bun.which(bin, { PATH: env.PATH }) !== null;
+      }
       return Bun.which(bin) !== null;
     }
     return false;
   };
+  const xenociBox = which('box');
   return {
     localXcode: hostPlatform === 'darwin' && which('xcodebuild'),
-    xenociBox: which('box'),
-    remoteWorkerConfigured: Boolean(env.OPENPEACH_REMOTE_URL?.trim()),
+    xenociBox,
+    remoteWorkerConfigured: Boolean(env.OPENPEACH_REMOTE_URL?.trim()) || hasRemoteProfiles,
+    xenociAuthHint: computeXenociAuthHint(env, xenociBox),
   };
 }
 
@@ -636,6 +882,7 @@ export async function startDaemonServer(
   const stateDir = path.resolve(options.stateDir ?? resolveDefaultDaemonStateDir(env));
   const statePath = path.join(stateDir, 'daemon.json');
   const projectsPath = path.join(stateDir, 'projects.json');
+  const remoteWorkersPath = path.join(stateDir, 'remote-workers.json');
   const webPublicDir = path.resolve(options.webPublicDir ?? resolveDefaultWebPublicDir());
 
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -661,8 +908,46 @@ export async function startDaemonServer(
     resolveNativeVerifyBackend;
 
   const projectsState = loadProjectsFile(projectsPath);
+  const remoteWorkersState = loadRemoteWorkersFile(remoteWorkersPath);
   const jobs = new Map<string, DaemonNativeVerifyJob>();
   const wsClients = new Set<ServerWebSocket<DaemonWsData>>();
+
+  let cachedCapabilities: { value: DaemonCapabilities; detectedAt: number } | null = null;
+
+  const getAllSecrets = (extraSecrets: readonly (string | undefined)[] = []): string[] => {
+    const out: string[] = [token];
+    for (const profile of remoteWorkersState.profiles) {
+      if (profile.token) {
+        out.push(profile.token);
+      }
+    }
+    for (const secret of extraSecrets) {
+      if (secret) {
+        out.push(secret);
+      }
+    }
+    return out;
+  };
+
+  const getCapabilities = async (forceRefresh: boolean): Promise<DaemonCapabilities> => {
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      cachedCapabilities !== null &&
+      now - cachedCapabilities.detectedAt < CAPABILITIES_CACHE_TTL_MS
+    ) {
+      return cachedCapabilities.value;
+    }
+    const raw = options.getCapabilities
+      ? await options.getCapabilities()
+      : defaultDetectCapabilities(hostPlatform, env, remoteWorkersState.profiles.length > 0);
+    const enriched: DaemonCapabilities = {
+      ...raw,
+      xenociAuthHint: raw.xenociAuthHint ?? computeXenociAuthHint(env, raw.xenociBox),
+    };
+    cachedCapabilities = { value: enriched, detectedAt: now };
+    return enriched;
+  };
 
   const logSafe = (msg: string, extraSecrets: readonly (string | undefined)[] = []): void => {
     if (!options.onLog) {
@@ -670,14 +955,14 @@ export async function startDaemonServer(
     }
     const redacted = redactDaemonSecrets(
       redactSecret(msg, token),
-      [token, ...extraSecrets],
+      getAllSecrets(extraSecrets),
     );
     options.onLog(redacted);
   };
 
   const broadcastWs = (payload: Record<string, unknown>, extraSecrets: string[] = []): void => {
     const raw = JSON.stringify(payload);
-    const safe = redactDaemonSecrets(redactSecret(raw, token), [token, ...extraSecrets]);
+    const safe = redactDaemonSecrets(redactSecret(raw, token), getAllSecrets(extraSecrets));
     for (const ws of wsClients) {
       try {
         ws.send(safe);
@@ -689,6 +974,11 @@ export async function startDaemonServer(
 
   const persistProjects = (): void => {
     atomicWriteJson(projectsPath, projectsState, 0o600);
+  };
+
+  const persistRemoteWorkers = (): void => {
+    atomicWriteJson(remoteWorkersPath, remoteWorkersState, 0o600);
+    cachedCapabilities = null;
   };
 
   const jsonResponse = (
@@ -714,7 +1004,7 @@ export async function startDaemonServer(
   ): Response => {
     const safeError = redactDaemonSecrets(
       redactSecret(message, token),
-      [token, ...extraSecrets],
+      getAllSecrets(extraSecrets),
     );
     const payload: DaemonErrorResponse = code
       ? { ok: false, error: safeError, code }
@@ -726,7 +1016,7 @@ export async function startDaemonServer(
   let baseUrl = `http://${bindHost}:${actualPort}`;
 
   const pushJobEvent = (job: DaemonNativeVerifyJob, evt: NativeVerifyProgressEvent): void => {
-    const safeEvt = sanitizeEvent(evt, [token, ...job.secrets]);
+    const safeEvt = sanitizeEvent(evt, getAllSecrets(job.secrets));
     job.events.push(safeEvt);
     for (const sub of job.subscribers) {
       try {
@@ -905,9 +1195,9 @@ export async function startDaemonServer(
 
         // 3e. GET /api/daemon/health
         if (method === 'GET' && pathname === DAEMON_ROUTES.HEALTH) {
-          const capabilities = options.getCapabilities
-            ? await options.getCapabilities()
-            : defaultDetectCapabilities(hostPlatform, env);
+          const refreshParam = url.searchParams.get('refresh');
+          const forceRefresh = refreshParam === '1' || refreshParam === 'true';
+          const capabilities = await getCapabilities(forceRefresh);
           const health: DaemonHealthResponse = {
             ok: true,
             version: DAEMON_PROTOCOL_VERSION,
@@ -918,6 +1208,246 @@ export async function startDaemonServer(
             capabilities,
           };
           return jsonResponse(health, 200, originEval.headers);
+        }
+
+        // 3e-1. GET /api/daemon/remote/profiles
+        if (method === 'GET' && pathname === DAEMON_ROUTES.REMOTE_PROFILES) {
+          const payload: DaemonRemoteProfileListResponse = {
+            profiles: remoteWorkersState.profiles.map(toRemoteProfileSummary),
+          };
+          return jsonResponse(payload, 200, originEval.headers);
+        }
+
+        // 3e-2. POST /api/daemon/remote/profiles
+        if (method === 'POST' && pathname === DAEMON_ROUTES.REMOTE_PROFILES) {
+          let body: Partial<DaemonRemoteProfileUpsertRequest>;
+          try {
+            body = (await req.json()) as Partial<DaemonRemoteProfileUpsertRequest>;
+          } catch {
+            return errorResponse(400, 'Invalid JSON request body', originEval.headers);
+          }
+
+          if (typeof body.name !== 'string') {
+            return errorResponse(400, 'Profile name must be a non-empty string (1-64 characters)', originEval.headers);
+          }
+          const trimmedName = body.name.trim();
+          if (trimmedName.length < 1 || trimmedName.length > 64) {
+            return errorResponse(400, 'Profile name must be between 1 and 64 characters', originEval.headers);
+          }
+
+          const urlValidation = validateRemoteWorkerUrl(body.url);
+          if (!urlValidation.ok) {
+            return errorResponse(400, urlValidation.error, originEval.headers, 'INVALID_REMOTE_URL');
+          }
+
+          if (body.token !== undefined && typeof body.token !== 'string') {
+            return errorResponse(400, 'Profile token must be a string when provided', originEval.headers);
+          }
+
+          const now = new Date().toISOString();
+          const requestedId =
+            typeof body.id === 'string' && body.id.trim().length > 0
+              ? body.id.trim()
+              : undefined;
+
+          if (requestedId) {
+            const existing = remoteWorkersState.profiles.find((p) => p.id === requestedId);
+            if (existing) {
+              existing.name = trimmedName;
+              existing.url = urlValidation.normalizedUrl;
+              if (body.token !== undefined) {
+                existing.token = body.token.trim();
+              }
+              existing.updatedAt = now;
+              persistRemoteWorkers();
+              return jsonResponse(toRemoteProfileSummary(existing), 200, originEval.headers);
+            }
+          }
+
+          const created: PersistedRemoteWorkerProfile = {
+            id: requestedId ?? `rwp-${randomBytes(6).toString('hex')}`,
+            name: trimmedName,
+            url: urlValidation.normalizedUrl,
+            token: typeof body.token === 'string' ? body.token.trim() : '',
+            updatedAt: now,
+          };
+          remoteWorkersState.profiles.push(created);
+          persistRemoteWorkers();
+          return jsonResponse(toRemoteProfileSummary(created), 201, originEval.headers);
+        }
+
+        // 3e-3. DELETE /api/daemon/remote/profiles/:id
+        const deleteRemoteProfileMatch = /^\/api\/daemon\/remote\/profiles\/([^/]+)$/.exec(pathname);
+        if (method === 'DELETE' && deleteRemoteProfileMatch) {
+          const profileId = decodeURIComponent(deleteRemoteProfileMatch[1]!);
+          const idx = remoteWorkersState.profiles.findIndex((p) => p.id === profileId);
+          if (idx === -1) {
+            return errorResponse(
+              404,
+              `Remote worker profile not found: ${profileId}`,
+              originEval.headers,
+            );
+          }
+          remoteWorkersState.profiles.splice(idx, 1);
+          persistRemoteWorkers();
+          return jsonResponse(
+            {
+              ok: true,
+              deletedId: profileId,
+            },
+            200,
+            originEval.headers,
+          );
+        }
+
+        // 3e-4. POST /api/daemon/remote/test
+        if (method === 'POST' && pathname === DAEMON_ROUTES.REMOTE_TEST) {
+          let body: Partial<DaemonRemoteTestRequest>;
+          try {
+            body = (await req.json()) as Partial<DaemonRemoteTestRequest>;
+          } catch {
+            return errorResponse(400, 'Invalid JSON request body', originEval.headers);
+          }
+
+          let matchedProfile: PersistedRemoteWorkerProfile | undefined;
+          if (typeof body.profileId === 'string' && body.profileId.trim().length > 0) {
+            const profileId = body.profileId.trim();
+            matchedProfile = remoteWorkersState.profiles.find((p) => p.id === profileId);
+            if (!matchedProfile) {
+              return errorResponse(
+                404,
+                `Remote worker profile not found: ${profileId}`,
+                originEval.headers,
+              );
+            }
+          }
+
+          const rawRemoteUrl = body.remoteUrl?.trim() || matchedProfile?.url || '';
+          const urlValidation = validateRemoteWorkerUrl(rawRemoteUrl);
+          if (!urlValidation.ok) {
+            return errorResponse(400, urlValidation.error, originEval.headers, 'INVALID_REMOTE_URL');
+          }
+
+          const remoteToken = body.remoteToken?.trim() || matchedProfile?.token || undefined;
+          const allSecrets = getAllSecrets([remoteToken]);
+          const probeUrl = `${urlValidation.normalizedUrl}/v1/health`;
+
+          const probeHeaders: Record<string, string> = {
+            Accept: 'application/json',
+          };
+          if (remoteToken) {
+            probeHeaders.Authorization = `Bearer ${remoteToken}`;
+          }
+
+          const startedAt = Date.now();
+          let probeRes: Response;
+          try {
+            probeRes = await fetch(probeUrl, {
+              method: 'GET',
+              headers: probeHeaders,
+              redirect: 'manual',
+              signal: AbortSignal.timeout(REMOTE_TEST_TIMEOUT_MS),
+            });
+          } catch (err) {
+            const latencyMs = Math.max(0, Date.now() - startedAt);
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const isTimeout =
+              err instanceof Error &&
+              (err.name === 'TimeoutError' || err.name === 'AbortError');
+            const safeErr = redactDaemonSecrets(
+              isTimeout
+                ? `Remote worker health check timed out after ${REMOTE_TEST_TIMEOUT_MS}ms`
+                : `Remote worker unreachable: ${rawMsg}`,
+              allSecrets,
+            );
+            const payload: DaemonRemoteTestResponse = {
+              ok: false,
+              latencyMs,
+              error: safeErr,
+            };
+            return jsonResponse(payload, 200, originEval.headers);
+          }
+
+          const latencyMs = Math.max(0, Date.now() - startedAt);
+
+          if (probeRes.status >= 300 && probeRes.status < 400) {
+            try {
+              await probeRes.body?.cancel();
+            } catch {
+              // Best-effort cancel.
+            }
+            const payload: DaemonRemoteTestResponse = {
+              ok: false,
+              statusCode: probeRes.status,
+              latencyMs,
+              error: 'Redirect blocked',
+            };
+            return jsonResponse(payload, 200, originEval.headers);
+          }
+
+          const bodyRead = await readResponseBodyCapped(probeRes, REMOTE_TEST_MAX_BODY_BYTES);
+          if (!bodyRead.ok) {
+            const payload: DaemonRemoteTestResponse = {
+              ok: false,
+              statusCode: probeRes.status,
+              latencyMs,
+              error: redactDaemonSecrets(bodyRead.error, allSecrets),
+            };
+            return jsonResponse(payload, 200, originEval.headers);
+          }
+
+          if (!probeRes.ok) {
+            const errorMsg =
+              probeRes.status === 401 || probeRes.status === 403
+                ? `Remote worker authentication failed (HTTP ${probeRes.status})`
+                : `Remote worker health check failed (HTTP ${probeRes.status})`;
+            const payload: DaemonRemoteTestResponse = {
+              ok: false,
+              statusCode: probeRes.status,
+              latencyMs,
+              error: redactDaemonSecrets(errorMsg, allSecrets),
+            };
+            return jsonResponse(payload, 200, originEval.headers);
+          }
+
+          let parsedHealth: Record<string, unknown>;
+          try {
+            const decoded: unknown = JSON.parse(bodyRead.text);
+            if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) {
+              throw new Error('non-object');
+            }
+            parsedHealth = decoded as Record<string, unknown>;
+          } catch {
+            const payload: DaemonRemoteTestResponse = {
+              ok: false,
+              statusCode: probeRes.status,
+              latencyMs,
+              error: 'Remote worker returned invalid JSON from /v1/health',
+            };
+            return jsonResponse(payload, 200, originEval.headers);
+          }
+
+          const protocolVersion =
+            typeof parsedHealth.protocolVersion === 'number'
+              ? parsedHealth.protocolVersion
+              : typeof parsedHealth.version === 'number'
+                ? parsedHealth.version
+                : undefined;
+          const platform =
+            typeof parsedHealth.platform === 'string'
+              ? redactDaemonSecrets(parsedHealth.platform.slice(0, 64), allSecrets)
+              : undefined;
+          const isHealthy = parsedHealth.ok !== false;
+
+          const payload: DaemonRemoteTestResponse = {
+            ok: isHealthy,
+            statusCode: probeRes.status,
+            ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+            ...(platform !== undefined ? { platform } : {}),
+            latencyMs,
+            ...(!isHealthy ? { error: 'Remote worker reported unhealthy status' } : {}),
+          };
+          return jsonResponse(payload, 200, originEval.headers);
         }
 
         // 3f. GET /api/daemon/projects
@@ -1098,10 +1628,33 @@ export async function startDaemonServer(
             return errorResponse(404, `Project not found: ${targetProjectId}`, originEval.headers);
           }
 
-          const remoteUrl = body.remoteUrl?.trim() || env.OPENPEACH_REMOTE_URL?.trim() || undefined;
+          let profileRemoteUrl: string | undefined;
+          let profileRemoteToken: string | undefined;
+          if (typeof body.remoteProfileId === 'string' && body.remoteProfileId.trim().length > 0) {
+            const profileId = body.remoteProfileId.trim();
+            const profile = remoteWorkersState.profiles.find((p) => p.id === profileId);
+            if (!profile) {
+              return errorResponse(
+                404,
+                `Remote worker profile not found: ${profileId}`,
+                originEval.headers,
+              );
+            }
+            profileRemoteUrl = profile.url;
+            profileRemoteToken = profile.token || undefined;
+          }
+
+          const remoteUrl =
+            body.remoteUrl?.trim() ||
+            profileRemoteUrl ||
+            env.OPENPEACH_REMOTE_URL?.trim() ||
+            undefined;
           const remoteToken =
-            body.remoteToken?.trim() || env.OPENPEACH_WORKER_TOKEN?.trim() || undefined;
-          const jobSecrets = [token, remoteToken].filter((s): s is string => Boolean(s));
+            body.remoteToken?.trim() ||
+            profileRemoteToken ||
+            env.OPENPEACH_WORKER_TOKEN?.trim() ||
+            undefined;
+          const jobSecrets = getAllSecrets([remoteToken]);
 
           let resolved: ResolvedNativeBackend;
           try {
@@ -1196,7 +1749,7 @@ export async function startDaemonServer(
                 type: 'error',
                 message: isCancelled
                   ? 'Native verification job cancelled'
-                  : redactDaemonSecrets(redactSecret(rawMsg, token), jobSecrets),
+                  : redactDaemonSecrets(redactSecret(rawMsg, token), getAllSecrets(job.secrets)),
                 timestampMs: Date.now(),
               });
             } finally {
@@ -1419,6 +1972,7 @@ export async function startDaemonServer(
     stateDir,
     statePath,
     projectsPath,
+    remoteWorkersPath,
     stop,
   };
 }
