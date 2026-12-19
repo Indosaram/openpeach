@@ -1054,14 +1054,16 @@ export class DirectWorkerClient {
    * (never unauthenticated `/healthz`). Never throws or leaks the raw token.
    */
   async checkHealth(signal?: AbortSignal): Promise<DaemonRemoteTestResponse> {
-    if (!this.baseUrl) {
+    const baseUrl = this.baseUrl;
+    const token = this.token;
+    if (!baseUrl) {
       return {
         ok: false,
         latencyMs: 0,
         error: 'Remote worker URL is required.',
       };
     }
-    if (!this.token) {
+    if (!token) {
       return {
         ok: false,
         latencyMs: 0,
@@ -1069,11 +1071,22 @@ export class DirectWorkerClient {
       };
     }
 
+    const redactHealthError = (text: string): string => {
+      let out = sanitizeTokenFromText(text, token);
+      if (this.token && this.token !== token) {
+        out = sanitizeTokenFromText(out, this.token);
+      }
+      return out;
+    };
+
     const startedAt = Date.now();
     try {
-      const resp = await this.fetchImpl(`${this.baseUrl}/v1/health`, {
+      const resp = await this.fetchImpl(`${baseUrl}/v1/health`, {
         method: 'GET',
-        headers: this.authHeaders({ Accept: 'application/json' }),
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
         signal,
       });
       const latencyMs = Math.max(0, Date.now() - startedAt);
@@ -1098,7 +1111,7 @@ export class DirectWorkerClient {
           ok: false,
           statusCode: resp.status,
           latencyMs,
-          error: sanitizeTokenFromText(rawErr, this.token),
+          error: redactHealthError(rawErr),
         };
       }
 
@@ -1130,7 +1143,7 @@ export class DirectWorkerClient {
       return {
         ok: false,
         latencyMs,
-        error: sanitizeTokenFromText(rawMsg, this.token),
+        error: redactHealthError(rawMsg),
       };
     }
   }
