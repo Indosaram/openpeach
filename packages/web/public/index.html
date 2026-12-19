@@ -3018,6 +3018,14 @@
             opacity: readFloat64(),
           };
         }
+        if (flags & (1 << 15)) {
+          const tm = readUint8();
+          if (tm & 1) node.focused = (tm & 2) !== 0;
+          if (tm & 4) node.caretVisible = (tm & 8) !== 0;
+          if (tm & 16) node.selectionStart = readVarUint();
+          if (tm & 32) node.selectionEnd = readVarUint();
+          if (tm & 64) node.composingText = strings[readVarUint()];
+        }
         if (isFlat) {
           node.childCount = readVarUint();
           if (flags & (1 << 13)) {
@@ -3641,6 +3649,8 @@
         if (!msg) return;
         if (msg.type === 'role_assigned') {
           updateRoleUI(msg.role, msg.spectatorCount);
+        } else if (msg.type === 'input_rejected') {
+          document.getElementById('m-playout').textContent = 'Spectator (click Claim Control)';
         } else if (msg.type === 'target_changed') {
           updateTargetUI(msg.target, '', false);
         } else if (msg.type === 'controller_update') {
@@ -3884,6 +3894,21 @@
     };
     canvas.addEventListener('pointerup', finishPointerDrag);
     canvas.addEventListener('pointercancel', finishPointerDrag);
+    function hitTestTextInput(node, x, y, scrollY = 0) {
+      if (!node || typeof node !== 'object') return null;
+      const r = node.presentationRect || node.modelRect;
+      const inside = r && x >= r.x && x <= r.x + r.width && y >= r.y - scrollY && y <= r.y - scrollY + r.height;
+      const nextScrollY = node.type === 'ScrollView' ? scrollY + (node.scrollOffset || 0) : scrollY;
+      if (Array.isArray(node.children)) {
+        for (let i = node.children.length - 1; i >= 0; i--) {
+          const hit = hitTestTextInput(node.children[i], x, y, nextScrollY);
+          if (hit) return hit;
+        }
+      }
+      if (node.type === 'TextInput' && inside) return node;
+      return null;
+    }
+
     canvas.addEventListener('click', (e) => {
       if (inspectorActive) {
         e.preventDefault();
@@ -3907,6 +3932,9 @@
         if (res) presentBrowserResult(res);
         else if (keyboardBridge) keyboardBridge.blur();
         return;
+      }
+      if (keyboardBridge && currentScene && hitTestTextInput(currentScene, x, y)) {
+        keyboardBridge.focus();
       }
       sendInput({ type: 'tap', x, y });
     });

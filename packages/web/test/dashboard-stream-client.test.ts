@@ -315,4 +315,61 @@ describe('dashboard stream client mirrors packages/streaming', () => {
       server.stop(true);
     }
   });
+
+  test('TextInput focus, caret, selection, and IME composingText survive OPSD v1 binary diff round-trip', () => {
+    const prev = {
+      type: 'View',
+      testID: 'root',
+      modelRect: { x: 0, y: 0, width: 402, height: 874 },
+      presentationRect: { x: 0, y: 0, width: 402, height: 874 },
+      children: [
+        {
+          type: 'TextInput',
+          testID: 'task-input',
+          text: '',
+          placeholder: 'Add item...',
+          focused: false,
+          selectionStart: 0,
+          selectionEnd: 0,
+          caretVisible: false,
+          composingText: '',
+          modelRect: { x: 18, y: 300, width: 284, height: 38 },
+          presentationRect: { x: 18, y: 300, width: 284, height: 38 },
+          children: [],
+        },
+      ],
+    };
+    const next = {
+      ...prev,
+      children: [
+        {
+          ...prev.children[0],
+          text: '안녕',
+          focused: true,
+          selectionStart: 2,
+          selectionEnd: 2,
+          caretVisible: true,
+          composingText: '하',
+        },
+      ],
+    };
+
+    const kfBin = encodeSceneDiffBinary(encodeSceneDiff(null, prev, diffOptions(1, 'keyed')));
+    const diffPkt = encodeSceneDiff(prev, next, diffOptions(2, 'keyed'));
+    expect(diffPkt.patches.length).toBeGreaterThan(0);
+    const diffBin = encodeSceneDiffBinary(diffPkt);
+
+    const kfDecoded = client.decodeSceneDiffBinary(kfBin);
+    const diffDecoded = client.decodeSceneDiffBinary(diffBin);
+    expect(diffDecoded).toEqual(sharedDecodeSceneDiffBinary(diffBin));
+
+    const scene1 = client.applySceneDiff(null, kfDecoded);
+    const scene2 = client.applySceneDiff(scene1, diffDecoded);
+    expect(scene2).toEqual(stripSceneCallbacks(next));
+    expect(scene2.children[0].focused).toBe(true);
+    expect(scene2.children[0].caretVisible).toBe(true);
+    expect(scene2.children[0].selectionStart).toBe(2);
+    expect(scene2.children[0].selectionEnd).toBe(2);
+    expect(scene2.children[0].composingText).toBe('하');
+  });
 });

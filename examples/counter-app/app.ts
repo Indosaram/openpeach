@@ -15,6 +15,7 @@ export interface CounterAppState {
   count: number;
   draft: string;
   tasks: string[];
+  completedTasks: Record<string, boolean>;
   scrollOffset: number;
   cardExpanded: boolean;
   glassIntensity: number;
@@ -36,10 +37,19 @@ export function createCounterApp(): CounterAppInstance {
       'Validate Liquid Glass backdrop pass',
       'Run .oprec Go-Live Resume replay',
     ],
+    completedTasks: {},
     scrollOffset: 0,
     cardExpanded: false,
     glassIntensity: 1,
   };
+
+  function submitDraftTask() {
+    const trimmed = state.draft.trim();
+    if (trimmed) {
+      state.tasks = [trimmed, ...state.tasks];
+      state.draft = '';
+    }
+  }
 
   function render(environment: RenderEnvironment = renderEnvironmentForDevice()) {
     return VStack(
@@ -176,17 +186,16 @@ export function createCounterApp(): CounterAppInstance {
           onChangeText: (val: string) => {
             state.draft = val;
           },
+          onSubmitEditing: () => {
+            submitDraftTask();
+          },
         }),
         Button({
           testID: 'btn-add-task',
           title: 'Add',
           style: { width: 74, backgroundColor: '#34C759', borderRadius: 14 },
           onPress: () => {
-            const trimmed = state.draft.trim();
-            if (trimmed) {
-              state.tasks = [trimmed, ...state.tasks];
-              state.draft = '';
-            }
+            submitDraftTask();
           },
         })
       ),
@@ -211,30 +220,38 @@ export function createCounterApp(): CounterAppInstance {
             paddingBottom: 24,
           },
         },
-        ...state.tasks.map((task, idx) =>
-          VStack(
+        ...state.tasks.map((task, idx) => {
+          const isDone = Boolean(state.completedTasks[task]);
+          return VStack(
             {
               testID: `task-item-${idx}`,
               spring: idx === 0 ? { stiffness: 300, damping: 24 } : undefined,
               glass: {
                 blurRadius: 14,
-                tintColor: 'rgba(255, 255, 255, 0.72)',
-                borderHighlight: 'rgba(255, 255, 255, 0.85)',
+                tintColor: isDone ? 'rgba(220, 252, 231, 0.78)' : 'rgba(255, 255, 255, 0.72)',
+                borderHighlight: isDone ? 'rgba(52, 199, 89, 0.7)' : 'rgba(255, 255, 255, 0.85)',
               },
               style: {
-                backgroundColor: 'rgba(255, 255, 255, 0.78)',
-                borderColor: 'rgba(255, 255, 255, 0.85)',
-                borderWidth: 1,
+                backgroundColor: isDone ? 'rgba(220, 252, 231, 0.82)' : 'rgba(255, 255, 255, 0.78)',
+                borderColor: isDone ? 'rgba(52, 199, 89, 0.75)' : 'rgba(255, 255, 255, 0.85)',
+                borderWidth: isDone ? 1.5 : 1,
                 borderRadius: 16,
                 padding: 14,
+              },
+              onPress: () => {
+                state.completedTasks[task] = !state.completedTasks[task];
               },
             },
             Text(task, {
               testID: `task-text-${idx}`,
-              style: { fontSize: 15, fontWeight: '500', color: '#1E293B' },
+              style: {
+                fontSize: 15,
+                fontWeight: '500',
+                color: isDone ? '#15803D' : '#1E293B',
+              },
             })
-          )
-        )
+          );
+        })
       )
     );
   }

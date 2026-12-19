@@ -126,6 +126,11 @@ export interface SerializableSceneNode {
   accessibilityLabel?: string;
   accessibilityRole?: string;
   scrollOffset?: number;
+  focused?: boolean;
+  selectionStart?: number;
+  selectionEnd?: number;
+  caretVisible?: boolean;
+  composingText?: string;
   style?: Record<string, unknown>;
   spring?: boolean | SpringConfig;
   glass?: boolean | GlassMaterial;
@@ -299,6 +304,11 @@ export function stripSceneCallbacks(node: any): SerializableSceneNode | null {
   if (node.accessibilityLabel !== undefined) out.accessibilityLabel = node.accessibilityLabel;
   if (node.accessibilityRole !== undefined) out.accessibilityRole = node.accessibilityRole;
   if (node.scrollOffset !== undefined) out.scrollOffset = node.scrollOffset;
+  if (node.focused !== undefined) out.focused = Boolean(node.focused);
+  if (node.selectionStart !== undefined) out.selectionStart = node.selectionStart;
+  if (node.selectionEnd !== undefined) out.selectionEnd = node.selectionEnd;
+  if (node.caretVisible !== undefined) out.caretVisible = Boolean(node.caretVisible);
+  if (node.composingText !== undefined) out.composingText = node.composingText;
   if (node.style !== undefined) out.style = { ...node.style };
   if (node.spring !== undefined) {
     out.spring = typeof node.spring === 'object' ? { ...node.spring } : Boolean(node.spring);
@@ -368,6 +378,11 @@ function stripSceneCallbacksCached(node: any): SerializableSceneNode | null {
   if (node.accessibilityLabel !== undefined) out.accessibilityLabel = node.accessibilityLabel;
   if (node.accessibilityRole !== undefined) out.accessibilityRole = node.accessibilityRole;
   if (node.scrollOffset !== undefined) out.scrollOffset = node.scrollOffset;
+  if (node.focused !== undefined) out.focused = Boolean(node.focused);
+  if (node.selectionStart !== undefined) out.selectionStart = node.selectionStart;
+  if (node.selectionEnd !== undefined) out.selectionEnd = node.selectionEnd;
+  if (node.caretVisible !== undefined) out.caretVisible = Boolean(node.caretVisible);
+  if (node.composingText !== undefined) out.composingText = node.composingText;
   if (node.style !== undefined) out.style = { ...node.style };
   if (node.spring !== undefined) {
     out.spring = typeof node.spring === 'object' ? { ...node.spring } : Boolean(node.spring);
@@ -453,6 +468,11 @@ function toFlatNode(node: SerializableSceneNode, scheme: ScenePathScheme): FlatN
   if (node.accessibilityLabel !== undefined) flat.accessibilityLabel = node.accessibilityLabel;
   if (node.accessibilityRole !== undefined) flat.accessibilityRole = node.accessibilityRole;
   if (node.scrollOffset !== undefined) flat.scrollOffset = node.scrollOffset;
+  if (node.focused !== undefined) flat.focused = node.focused;
+  if (node.selectionStart !== undefined) flat.selectionStart = node.selectionStart;
+  if (node.selectionEnd !== undefined) flat.selectionEnd = node.selectionEnd;
+  if (node.caretVisible !== undefined) flat.caretVisible = node.caretVisible;
+  if (node.composingText !== undefined) flat.composingText = node.composingText;
   if (node.style !== undefined) flat.style = node.style;
   if (node.spring !== undefined) flat.spring = node.spring;
   if (node.glass !== undefined) flat.glass = node.glass;
@@ -607,6 +627,11 @@ function flatNodeEqual(a: FlatNode, b: FlatNode): boolean {
     a.accessibilityLabel === b.accessibilityLabel &&
     a.accessibilityRole === b.accessibilityRole &&
     a.scrollOffset === b.scrollOffset &&
+    a.focused === b.focused &&
+    a.selectionStart === b.selectionStart &&
+    a.selectionEnd === b.selectionEnd &&
+    a.caretVisible === b.caretVisible &&
+    a.composingText === b.composingText &&
     rectEqual(a.modelRect, b.modelRect) &&
     rectEqual(a.presentationRect, b.presentationRect) &&
     transformEqual(a.presentationTransform, b.presentationTransform) &&
@@ -869,6 +894,11 @@ function cloneSceneNode(node: SerializableSceneNode): SerializableSceneNode {
   if (node.accessibilityLabel !== undefined) out.accessibilityLabel = node.accessibilityLabel;
   if (node.accessibilityRole !== undefined) out.accessibilityRole = node.accessibilityRole;
   if (node.scrollOffset !== undefined) out.scrollOffset = node.scrollOffset;
+  if (node.focused !== undefined) out.focused = node.focused;
+  if (node.selectionStart !== undefined) out.selectionStart = node.selectionStart;
+  if (node.selectionEnd !== undefined) out.selectionEnd = node.selectionEnd;
+  if (node.caretVisible !== undefined) out.caretVisible = node.caretVisible;
+  if (node.composingText !== undefined) out.composingText = node.composingText;
   if (node.style !== undefined) out.style = cloneJsonValue(node.style);
   if (node.spring !== undefined) {
     out.spring = typeof node.spring === 'object' ? { ...node.spring } : node.spring;
@@ -907,6 +937,11 @@ function flatNodeToSceneNode(
   if (flat.accessibilityLabel !== undefined) out.accessibilityLabel = flat.accessibilityLabel;
   if (flat.accessibilityRole !== undefined) out.accessibilityRole = flat.accessibilityRole;
   if (flat.scrollOffset !== undefined) out.scrollOffset = flat.scrollOffset;
+  if (flat.focused !== undefined) out.focused = flat.focused;
+  if (flat.selectionStart !== undefined) out.selectionStart = flat.selectionStart;
+  if (flat.selectionEnd !== undefined) out.selectionEnd = flat.selectionEnd;
+  if (flat.caretVisible !== undefined) out.caretVisible = flat.caretVisible;
+  if (flat.composingText !== undefined) out.composingText = flat.composingText;
   if (flat.style !== undefined) out.style = cloneJsonValue(flat.style);
   if (flat.spring !== undefined) {
     out.spring = typeof flat.spring === 'object' ? { ...flat.spring } : flat.spring;
@@ -1147,6 +1182,7 @@ const NODE_FLAG_PRES_TRANSFORM = 1 << 11;
 const NODE_FLAG_PRES_TRANSFORM_IDENTITY = 1 << 12;
 const NODE_FLAG_HAS_CHILD_KEYS = 1 << 13;
 const NODE_FLAG_RECTS_EQUAL = 1 << 14;
+const NODE_FLAG_TEXT_INPUT_STATE = 1 << 15;
 
 const VAL_NULL = 0;
 const VAL_FALSE = 1;
@@ -1507,6 +1543,13 @@ function writeNodeBody(
     }
   }
   if (isFlat && node.childKeys !== undefined) flags |= NODE_FLAG_HAS_CHILD_KEYS;
+  const hasTextInputState =
+    node.focused !== undefined ||
+    node.caretVisible !== undefined ||
+    node.selectionStart !== undefined ||
+    node.selectionEnd !== undefined ||
+    node.composingText !== undefined;
+  if (hasTextInputState) flags |= NODE_FLAG_TEXT_INPUT_STATE;
 
   w.writeUint16(flags);
 
@@ -1583,6 +1626,18 @@ function writeNodeBody(
     w.writeFloat64(t.translateY);
     w.writeFloat64(t.scale);
     w.writeFloat64(t.opacity);
+  }
+  if (flags & NODE_FLAG_TEXT_INPUT_STATE) {
+    let tm = 0;
+    if (node.focused !== undefined) tm |= 1 | (node.focused ? 2 : 0);
+    if (node.caretVisible !== undefined) tm |= 4 | (node.caretVisible ? 8 : 0);
+    if (node.selectionStart !== undefined) tm |= 16;
+    if (node.selectionEnd !== undefined) tm |= 32;
+    if (node.composingText !== undefined) tm |= 64;
+    w.writeUint8(tm);
+    if (tm & 16) w.writeVarUint(Math.max(0, node.selectionStart! | 0));
+    if (tm & 32) w.writeVarUint(Math.max(0, node.selectionEnd! | 0));
+    if (tm & 64) w.writeVarUint(intern(node.composingText!));
   }
 
   if (isFlat) {
@@ -1681,6 +1736,14 @@ function readNodeBody(
       scale: r.readFloat64(),
       opacity: r.readFloat64(),
     };
+  }
+  if (flags & NODE_FLAG_TEXT_INPUT_STATE) {
+    const tm = r.readUint8();
+    if (tm & 1) node.focused = (tm & 2) !== 0;
+    if (tm & 4) node.caretVisible = (tm & 8) !== 0;
+    if (tm & 16) node.selectionStart = r.readVarUint();
+    if (tm & 32) node.selectionEnd = r.readVarUint();
+    if (tm & 64) node.composingText = strings[r.readVarUint()];
   }
 
   if (isFlat) {
