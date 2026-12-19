@@ -106,6 +106,8 @@ export class DeferredSDKRegistry {
   private readonly descriptors = new Map<string, DeferredModuleDescriptor>();
   private readonly resolved = new Map<string, unknown>();
   private readonly inFlight = new Map<string, Promise<unknown>>();
+  /** In-flight module id -> the dependency its load is currently awaiting. */
+  private readonly waitingOn = new Map<string, string>();
   private readonly loadOrder: string[] = [];
 
   constructor(options: DeferredSDKRegistryOptions = {}) {
@@ -219,15 +221,19 @@ export class DeferredSDKRegistry {
   /**
    * Resolves a module (and its dependencies) on demand, memoizing its export.
    */
-  async resolve<T = unknown>(id: string, stack: Set<string> = new Set()): Promise<T> {
-    if (this.resolved.has(id)) {
-      return this.resolved.get(id) as T;
-    }
+  async resolve<T = unknown>(id: string): Promise<T> {
+    return (await this.load(id, null)) as T;
+  }
 
-    if (stack.has(id)) {
-      throw new Error(
-        `DeferredSDKRegistry: cyclic dependency detected (${[...stack, id].join(' -> ')})`
-      );
+  /**
+   * Loads `id` for `requester` (the module whose dependency it is, or `null` for a caller).
+   * Concurrent loads share one in-flight promise per module, so a dependency cycle shows up as
+   * a cycle of modules awaiting each other. Joining an in-flight load first checks that the
+   * join does not close such a cycle; that also covers cycles completed by a late register().
+   */
+  private async load(id: string, requester: string | null): Promise<unknown> {
+    if (this.resolved.has(id)) {
+      return this.resolved.get(id);
     }
 
     const descriptor = this.descriptors.get(id);
@@ -237,16 +243,24 @@ export class DeferredSDKRegistry {
 
     const existingPromise = this.inFlight.get(id);
     if (existingPromise) {
-      return (await existingPromise) as T;
+      if (requester !== null) this.assertNoWaitCycle(id, requester);
+      return await existingPromise;
     }
 
-    const nextStack = new Set(stack);
-    nextStack.add(id);
+    // Publish the in-flight entry before the body runs, so a synchronous cycle back to `id` joins it.
+    const pending = Promise.withResolvers<unknown>();
+    this.inFlight.set(id, pending.promise);
+    this.runLoad(id, descriptor).then(pending.resolve, pending.reject);
+    return await pending.promise;
+  }
 
-    const loadPromise = (async () => {
+  private async runLoad(id: string, descriptor: DeferredModuleDescriptor): Promise<unknown> {
+    try {
       for (const depId of descriptor.dependencies ?? []) {
-        await this.resolve(depId, nextStack);
+        this.waitingOn.set(id, depId);
+        await this.load(depId, id);
       }
+      this.waitingOn.delete(id);
 
       let slice: Uint8Array | undefined;
       if (descriptor.tableRange && this.sliceLoader) {
@@ -257,13 +271,22 @@ export class DeferredSDKRegistry {
       this.resolved.set(id, modExports);
       this.loadOrder.push(id);
       return modExports;
-    })();
-
-    this.inFlight.set(id, loadPromise);
-    try {
-      return (await loadPromise) as T;
     } finally {
+      this.waitingOn.delete(id);
       this.inFlight.delete(id);
+    }
+  }
+
+  /** Throws when `requester` awaiting in-flight `id` would close a cycle of awaiting loads. */
+  private assertNoWaitCycle(id: string, requester: string): void {
+    const cycle = [id];
+    let current: string | undefined = id;
+    while (current !== undefined && current !== requester) {
+      current = this.waitingOn.get(current);
+      if (current !== undefined) cycle.push(current);
+    }
+    if (current === requester) {
+      throw new Error(`DeferredSDKRegistry: cyclic dependency detected (${[...cycle, id].join(' -> ')})`);
     }
   }
 
