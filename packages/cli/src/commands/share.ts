@@ -510,6 +510,15 @@ export function buildPreviewManifestEntry(options: {
   return entry;
 }
 
+/**
+ * S3 conditional-write statuses that mean the manifest changed under us and must be re-read:
+ * 412 (ETag / existence precondition failed), 409 ConditionalRequestConflict (write raced
+ * another operation), and 404 on an If-Match PUT (the manifest was deleted after our GET).
+ */
+function isConcurrentManifestWriteConflict(statusCode: number | undefined, sentIfMatch: boolean): boolean {
+  return statusCode === 412 || statusCode === 409 || (statusCode === 404 && sentIfMatch);
+}
+
 export async function updateRemotePreviewManifest(
   options: UpdateRemotePreviewManifestOptions
 ): Promise<PreviewManifestUpdateResult> {
@@ -609,13 +618,13 @@ export async function updateRemotePreviewManifest(
         manifest: merged,
       };
     } catch (err) {
-      if (err instanceof S3UploadError && err.statusCode === 412) {
+      if (err instanceof S3UploadError && isConcurrentManifestWriteConflict(err.statusCode, Boolean(etag))) {
         if (attempt < maxAttempts) {
           continue;
         }
         throw new S3UploadError(
-          `Failed to update "${manifestKey}" after ${maxAttempts} attempts due to concurrent modification (HTTP 412 Precondition Failed).`,
-          { statusCode: 412, exitCode: err.exitCode }
+          `Failed to update "${manifestKey}" after ${maxAttempts} attempts due to concurrent modification: ${err.message}`,
+          { statusCode: err.statusCode, exitCode: err.exitCode }
         );
       }
       throw err;
