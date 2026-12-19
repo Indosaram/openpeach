@@ -265,6 +265,8 @@ describe('Windows (win32) Task Scheduler generator & installer', () => {
         command: 'schtasks',
         args: ['/Create', '/TN', 'OpenPeachDaemon', '/XML', installed.targetPath, '/F'],
       },
+      { command: 'schtasks', args: ['/End', '/TN', 'OpenPeachDaemon'] },
+      { command: 'schtasks', args: ['/Run', '/TN', 'OpenPeachDaemon'] },
     ]);
 
     calls.length = 0;

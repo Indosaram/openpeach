@@ -537,7 +537,11 @@ function buildCommandsForPlatform(
 
   return {
     installCommands: [
+      // `/Create /F` re-registers without stopping a running instance and `/Run` is ignored while
+      // one runs (IgnoreNew), so end the old instance after re-registering; `/End` fails when none runs.
       { command: 'schtasks', args: ['/Create', '/TN', WINDOWS_TASK_NAME, '/XML', targetPath, '/F'] },
+      { command: 'schtasks', args: ['/End', '/TN', WINDOWS_TASK_NAME], ignoreFailure: true },
+      { command: 'schtasks', args: ['/Run', '/TN', WINDOWS_TASK_NAME] },
     ],
     uninstallCommands: [
       { command: 'schtasks', args: ['/Delete', '/TN', WINDOWS_TASK_NAME, '/F'], ignoreFailure: true },
