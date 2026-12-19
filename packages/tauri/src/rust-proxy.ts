@@ -1225,10 +1225,12 @@ export class TauriRustProxy {
     this.scheduler = createRebuildScheduler({
       build: () => this.compileAndSwap(this.pendingChangedFile || 'src-tauri/src/lib.rs', this.pendingScope),
       onBuilt: (result) => {
+        if (this.stopped) return;
         this.lastError = null;
         this.onEvent?.(result);
       },
       onError: (err, reason) => {
+        if (this.stopped) return;
         const msg: HmrErrorMessage = {
           type: 'hmr_error',
           version: this.version,
@@ -1557,6 +1559,7 @@ export class TauriRustProxy {
   }
 
   private startWatchers(): void {
+    if (this.stopped) return;
     const tauriDir = this.scanResult?.tauriDir ?? path.join(this.projectDir, 'src-tauri');
     if (!fs.existsSync(tauriDir)) return;
 
