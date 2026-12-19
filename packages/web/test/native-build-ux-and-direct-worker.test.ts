@@ -14,6 +14,7 @@ import {
   sanitizeTokenFromText,
   saveDirectWorkerSession,
   type DaemonBrowserEnv,
+  type DaemonFetchLike,
   type DaemonHealthResponse,
   type DaemonRemoteProfileSummary,
   type DaemonRemoteTestResponse,
@@ -381,7 +382,7 @@ describe('Wave 2 Task 5 — DaemonClient Refresh, Remote Test & Profile CRUD', (
     const calls: Array<{ url: string; auth: string | null }> = [];
     let mode: 'ok' | 'unauth' | 'network' = 'ok';
 
-    const fetchImpl: typeof fetch = async (input, init) => {
+    const fetchImpl: DaemonFetchLike = async (input, init) => {
       const url = String(input);
       const headers = new Headers(init?.headers);
       calls.push({ url, auth: headers.get('Authorization') });
@@ -445,7 +446,7 @@ describe('Wave 2 Task 5 — DaemonClient Refresh, Remote Test & Profile CRUD', (
       updatedAt: '2026-12-19T10:00:00.000Z',
     };
 
-    const fetchImpl: typeof fetch = async (input, init) => {
+    const fetchImpl: DaemonFetchLike = async (input, init) => {
       const url = String(input);
       const method = init?.method ?? 'GET';
       const headers = new Headers(init?.headers);
@@ -557,7 +558,7 @@ describe('Wave 2 Task 5 — DirectWorkerClient & sessionStorage-Only Security', 
     const seenAuth: Array<string | null> = [];
     let scenario: 'ok' | 'unauth-leak' | 'network-leak' = 'ok';
 
-    const fetchImpl: typeof fetch = async (input, init) => {
+    const fetchImpl: DaemonFetchLike = async (input, init) => {
       const url = String(input);
       seenUrls.push(url);
       seenAuth.push(new Headers(init?.headers).get('Authorization'));
@@ -643,7 +644,7 @@ describe('Wave 2 Task 5 — DirectWorkerClient & sessionStorage-Only Security', 
     let failStatus = false;
     let failStream = false;
 
-    const fetchImpl: typeof fetch = async (input, init) => {
+    const fetchImpl: DaemonFetchLike = async (input, init) => {
       const url = String(input);
       const auth = new Headers(init?.headers).get('Authorization');
       expect(auth).toBe(`Bearer ${secretToken}`);
@@ -663,7 +664,6 @@ describe('Wave 2 Task 5 — DirectWorkerClient & sessionStorage-Only Security', 
         };
         const ev2: NativeVerifyProgressEvent = {
           type: 'complete',
-          phase: 'complete',
           message: 'Done',
           timestampMs: 200,
           report,
@@ -806,7 +806,7 @@ describe('Wave 2 Task 5 — resolveEffectiveBackendPreview & xenociAuthHint', ()
 describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection Tester, Recheck & Copy', () => {
   test('hides [data-backend="local"] via hidden=true on non-macOS hosts and auto-resets local -> auto', async () => {
     let currentPlatform = 'darwin';
-    const fetchImpl: typeof fetch = async (input) => {
+    const fetchImpl: DaemonFetchLike = async (input) => {
       const url = String(input);
       if (url.includes(DAEMON_ROUTES.HEALTH)) {
         return new Response(
@@ -880,10 +880,12 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
         updatedAt: '2026-12-19T10:00:00.000Z',
       },
     ];
-    let lastVerifyStartBody: Record<string, unknown> | null = null;
+    const captured: { lastVerifyStartBody: Record<string, unknown> | null } = {
+      lastVerifyStartBody: null,
+    };
     let testMode: 'ok' | 'fail-leak' = 'ok';
 
-    const fetchImpl: typeof fetch = async (input, init) => {
+    const fetchImpl: DaemonFetchLike = async (input, init) => {
       const url = String(input);
       const method = init?.method ?? 'GET';
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
@@ -963,7 +965,7 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
         );
       }
       if (url.endsWith(DAEMON_ROUTES.NATIVE_VERIFY) && method === 'POST') {
-        lastVerifyStartBody = body ?? null;
+        captured.lastVerifyStartBody = body ?? null;
         return new Response(
           JSON.stringify({ jobId: 'job-99', resolvedBackend: 'remote' }),
           { status: 200 }
@@ -972,7 +974,6 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
       if (url.endsWith('/stream')) {
         const doneEv: NativeVerifyProgressEvent = {
           type: 'complete',
-          phase: 'complete',
           message: 'Build passed',
           timestampMs: 500,
           report: {
@@ -1019,8 +1020,8 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
 
     // Run build -> verifies remoteProfileId is sent to daemon
     await studio.controller.runBuild();
-    expect(lastVerifyStartBody).not.toBeNull();
-    expect(lastVerifyStartBody?.remoteProfileId).toBe('prof-mac-1');
+    expect(captured.lastVerifyStartBody).not.toBeNull();
+    expect(captured.lastVerifyStartBody?.remoteProfileId).toBe('prof-mac-1');
     expect(studio.controller.getState().runStatus).toBe('passed');
 
     // Test remote connection failure with leaked token -> sanitized in state and DOM
@@ -1060,7 +1061,7 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
     const sessionStorage = createMockStorage();
     let shouldFail = false;
 
-    const directFetch: typeof fetch = async (input, init) => {
+    const directFetch: DaemonFetchLike = async (input, init) => {
       expect(String(input)).toBe('https://direct-mac.ts.net:7777/v1/health');
       expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${secretToken}`);
       if (shouldFail) {
@@ -1181,7 +1182,7 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
     const sessionStorage = createMockStorage();
     const calls: string[] = [];
 
-    const directFetch: typeof fetch = async (input) => {
+    const directFetch: DaemonFetchLike = async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       calls.push(url);
       if (url.endsWith('/v1/jobs/job_attach_1')) {
@@ -1295,7 +1296,7 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
     };
 
     try {
-      const directFetch: typeof fetch = async (input) => {
+      const directFetch: DaemonFetchLike = async (input) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         if (url.endsWith('/v1/jobs/job_eof')) {
           return new Response(JSON.stringify({ jobId: 'job_eof', status: 'running' }), {

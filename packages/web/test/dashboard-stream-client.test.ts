@@ -366,6 +366,9 @@ describe('dashboard stream client mirrors packages/streaming', () => {
     const scene1 = client.applySceneDiff(null, kfDecoded);
     const scene2 = client.applySceneDiff(scene1, diffDecoded);
     expect(scene2).toEqual(stripSceneCallbacks(next));
+    if (!scene2) {
+      throw new Error('Expected scene2 to be non-null');
+    }
     expect(scene2.children[0].focused).toBe(true);
     expect(scene2.children[0].caretVisible).toBe(true);
     expect(scene2.children[0].selectionStart).toBe(2);

@@ -1084,7 +1084,7 @@ describe('Wave 3 Task 7 — Remote Console Wiring, Native UX & Preview Hub Integ
     });
     const directWorkerClient = new DirectWorkerClient({
       fetchImpl: workerFetch,
-      storage: createMockStorage(),
+      env: { sessionStorage: createMockStorage() },
     });
     const studio = mountNativeBuildStudio({
       doc,

@@ -35,7 +35,7 @@ describe('s3-adapter manifest GET / conditional ETag PUT helpers', () => {
         headers: (init?.headers ?? {}) as Record<string, string>,
       });
       return new Response('NoSuchKey', { status: 404, statusText: 'Not Found' });
-    }) as typeof fetch;
+    });
 
     const result = await getObjectFromS3({
       bucket: 'my-previews',
@@ -59,7 +59,7 @@ describe('s3-adapter manifest GET / conditional ETag PUT helpers', () => {
       new Response(payload, {
         status: 200,
         headers: { etag: '"etag-abc-123"', 'content-type': 'application/json' },
-      })) as typeof fetch;
+      })) ;
 
     const result = await getObjectFromS3({
       bucket: 'my-previews',
@@ -82,7 +82,7 @@ describe('s3-adapter manifest GET / conditional ETag PUT helpers', () => {
       new Response(
         `AccessDenied for key ${TEST_CREDS.secretAccessKey} token=${TEST_CREDS.sessionToken}`,
         { status: 403, statusText: 'Forbidden' },
-      )) as typeof fetch;
+      ));
 
     let caught: unknown;
     try {
@@ -114,7 +114,7 @@ describe('s3-adapter manifest GET / conditional ETag PUT helpers', () => {
         headers: (init?.headers ?? {}) as Record<string, string>,
       });
       return new Response(null, { status: 200, headers: { etag: '"new-etag-1"' } });
-    }) as typeof fetch;
+    });
 
     const body = JSON.stringify({ version: 1, updatedAt: '2026-04-01T12:00:00.000Z', previews: [] });
     const res = await putObjectToS3({
@@ -151,7 +151,7 @@ describe('s3-adapter manifest GET / conditional ETag PUT helpers', () => {
         status: 412,
         statusText: 'Precondition Failed',
       });
-    }) as typeof fetch;
+    });
 
     let caught: unknown;
     try {
@@ -186,7 +186,7 @@ describe('s3-adapter manifest GET / conditional ETag PUT helpers', () => {
     const fetchImpl = (async () => {
       called = true;
       return new Response(null, { status: 200 });
-    }) as typeof fetch;
+    });
 
     const payload = '{"version":1,"updatedAt":"2026-04-01T12:00:00.000Z","previews":[]}';
     const res = await putObjectToS3({
