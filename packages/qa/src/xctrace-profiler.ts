@@ -169,16 +169,11 @@ export function createDefaultXctraceProcessRunner(
         let signalSent: NodeJS.Signals | null = null;
         let killedWithSigkill = false;
         let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
-        let killTimer: ReturnType<typeof setTimeout> | null = null;
 
         const cleanupTimersAndListeners = () => {
           if (timeoutTimer !== null) {
             clearTimeout(timeoutTimer);
             timeoutTimer = null;
-          }
-          if (killTimer !== null) {
-            clearTimeout(killTimer);
-            killTimer = null;
           }
           if (signal) {
             signal.removeEventListener('abort', onAbort);
@@ -221,9 +216,12 @@ export function createDefaultXctraceProcessRunner(
           signalSent = flushSignal;
           sendSignalToProcessGroup(pid, flushSignal, platform, killImpl);
 
-          killTimer = setTimeout(() => {
-            if (settled) return;
-            killedWithSigkill = true;
+          // Never cleared on close: detached process-group members that ignore flushSignal
+          // can outlive the leader, so the SIGKILL fallback must still reach the group.
+          const killTimer = setTimeout(() => {
+            if (!settled) {
+              killedWithSigkill = true;
+            }
             sendSignalToProcessGroup(pid, 'SIGKILL', platform, killImpl);
           }, killGraceMs);
           killTimer.unref?.();
