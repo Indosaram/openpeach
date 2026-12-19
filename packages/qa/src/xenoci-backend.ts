@@ -539,6 +539,29 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
   ): Promise<NativeVerifyReport> {
     const totalStartMs = Date.now();
     const effectiveTimeoutMs = req.timeoutMs ?? this.timeoutMs;
+    const deadlineMs = totalStartMs + effectiveTimeoutMs;
+    const runWithinBudget = (
+      cmd: string,
+      args: string[],
+      opts: CommandRunOptions,
+      stepCapMs = Number.POSITIVE_INFINITY,
+    ): Promise<CommandRunResult> => {
+      if (!(effectiveTimeoutMs > 0)) {
+        return this.runner.run(cmd, args, { ...opts, timeoutMs: effectiveTimeoutMs });
+      }
+      const remainingMs = Math.min(stepCapMs, deadlineMs - Date.now());
+      if (remainingMs <= 0) {
+        return Promise.resolve({
+          exitCode: -1,
+          stdout: '',
+          stderr: '',
+          timedOut: true,
+          aborted: false,
+          durationMs: 0,
+        });
+      }
+      return this.runner.run(cmd, args, { ...opts, timeoutMs: remainingMs });
+    };
     const emit = (evt: NativeVerifyProgressEvent): void => {
       onProgress?.({
         ...evt,
@@ -639,10 +662,9 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
       });
     };
 
-    const buildRes = await this.runner.run(invocation.cmd, buildArgs, {
+    const buildRes = await runWithinBudget(invocation.cmd, buildArgs, {
       cwd: req.projectDir,
       env: this.env,
-      timeoutMs: effectiveTimeoutMs,
       signal: req.signal,
       onStdoutLine: (line) => pushLogLine('build', line),
       onStderrLine: (line) => pushLogLine('build', line),
@@ -735,10 +757,9 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
       if (req.scheme) {
         testArgs.push('--scheme', req.scheme);
       }
-      const testRes = await this.runner.run(invocation.cmd, testArgs, {
+      const testRes = await runWithinBudget(invocation.cmd, testArgs, {
         cwd: req.projectDir,
         env: this.env,
-        timeoutMs: effectiveTimeoutMs,
         signal: req.signal,
         onStdoutLine: (line) => pushLogLine('launch', line),
         onStderrLine: (line) => pushLogLine('launch', line),
@@ -783,14 +804,18 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
         screenshotPath,
       ];
 
-      const screenshotRes = await this.runner.run(invocation.cmd, screenshotArgs, {
-        cwd: req.projectDir,
-        env: this.env,
-        timeoutMs: Math.min(effectiveTimeoutMs, DEFAULT_XENOCI_SCREENSHOT_TIMEOUT_MS),
-        signal: req.signal,
-        onStdoutLine: (line) => pushLogLine('launch', line),
-        onStderrLine: (line) => pushLogLine('launch', line),
-      });
+      const screenshotRes = await runWithinBudget(
+        invocation.cmd,
+        screenshotArgs,
+        {
+          cwd: req.projectDir,
+          env: this.env,
+          signal: req.signal,
+          onStdoutLine: (line) => pushLogLine('launch', line),
+          onStderrLine: (line) => pushLogLine('launch', line),
+        },
+        DEFAULT_XENOCI_SCREENSHOT_TIMEOUT_MS,
+      );
 
       if (screenshotRes.aborted || req.signal?.aborted) {
         emit({
