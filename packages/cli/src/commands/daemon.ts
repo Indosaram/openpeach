@@ -750,6 +750,7 @@ interface DaemonNativeVerifyJob {
   outDir: string;
   abortController: AbortController;
   status: NativeVerifyJobStatus;
+  terminalEventEmitted: boolean;
   events: NativeVerifyProgressEvent[];
   subscribers: Set<(evt: NativeVerifyProgressEvent | null) => void>;
   report?: NativeVerifyReport;
@@ -1016,6 +1017,12 @@ export async function startDaemonServer(
   let baseUrl = `http://${bindHost}:${actualPort}`;
 
   const pushJobEvent = (job: DaemonNativeVerifyJob, evt: NativeVerifyProgressEvent): void => {
+    if (job.terminalEventEmitted) {
+      return;
+    }
+    if (evt.type === 'complete' || evt.type === 'error') {
+      job.terminalEventEmitted = true;
+    }
     const safeEvt = sanitizeEvent(evt, getAllSecrets(job.secrets));
     job.events.push(safeEvt);
     for (const sub of job.subscribers) {
@@ -1691,6 +1698,7 @@ export async function startDaemonServer(
             outDir,
             abortController,
             status: 'running',
+            terminalEventEmitted: false,
             events: [],
             subscribers: new Set(),
             secrets: jobSecrets,
@@ -1713,22 +1721,28 @@ export async function startDaemonServer(
                   signal: abortController.signal,
                 },
                 (evt) => {
+                  if (job.status !== 'running' || job.terminalEventEmitted) {
+                    return;
+                  }
+                  if (evt.type === 'complete' && evt.report) {
+                    job.report = evt.report;
+                    job.status = 'completed';
+                  }
                   pushJobEvent(job, evt);
                 },
               );
 
-              if (abortController.signal.aborted) {
-                job.status = 'cancelled';
-                pushJobEvent(job, {
-                  type: 'error',
-                  message: 'Native verification job cancelled',
-                  timestampMs: Date.now(),
-                });
-              } else {
-                job.report = report;
-                job.status = 'completed';
-                const alreadyCompleted = job.events.some((e) => e.type === 'complete');
-                if (!alreadyCompleted) {
+              if (job.status === 'running') {
+                if (abortController.signal.aborted) {
+                  job.status = 'cancelled';
+                  pushJobEvent(job, {
+                    type: 'error',
+                    message: 'Native verification job cancelled',
+                    timestampMs: Date.now(),
+                  });
+                } else {
+                  job.report = report;
+                  job.status = 'completed';
                   pushJobEvent(job, {
                     type: 'complete',
                     message: report.passed
@@ -1744,7 +1758,9 @@ export async function startDaemonServer(
               const isCancelled =
                 abortController.signal.aborted ||
                 (err instanceof Error && err.name === 'AbortError');
-              job.status = isCancelled ? 'cancelled' : 'failed';
+              if (job.status === 'running') {
+                job.status = isCancelled ? 'cancelled' : 'failed';
+              }
               pushJobEvent(job, {
                 type: 'error',
                 message: isCancelled
@@ -1830,10 +1846,16 @@ export async function startDaemonServer(
           if (!job) {
             return errorResponse(404, `Native verification job not found: ${jobId}`, originEval.headers);
           }
-          if (job.status === 'running') {
+          if (job.status === 'running' && !job.terminalEventEmitted) {
             job.status = 'cancelled';
+            pushJobEvent(job, {
+              type: 'error',
+              message: 'Native verification job cancelled',
+              timestampMs: Date.now(),
+            });
+            finishJobSubscribers(job);
+            job.abortController.abort();
           }
-          job.abortController.abort();
           return jsonResponse(
             {
               ok: true,
