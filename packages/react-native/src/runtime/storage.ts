@@ -587,10 +587,34 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
   let resolved = resolveDriver(config);
   let driver = resolved.driver;
 
+  // The native module runs every AsyncStorage request on one serial executor, so each call
+  // completes before the next one starts, in call order. Compound operations here await the driver
+  // several times (mergeItem reads then writes; multi* loop over keys), so they run through this
+  // queue to keep other calls from interleaving with them.
+  let pending: Promise<unknown> = Promise.resolve();
+  const serial = <T>(operation: () => Promise<T>): Promise<T> => {
+    const run = pending.then(operation);
+    pending = run.catch(() => undefined);
+    return run;
+  };
+
+  const mergeIntoDriver = async (key: string, value: string): Promise<void> => {
+    const existingRaw = await driver.get('asyncStorage', key);
+    let nextValue = value;
+    if (existingRaw !== null) {
+      const existingParsed = JSON.parse(existingRaw) as unknown;
+      const incomingParsed = JSON.parse(value) as unknown;
+      if (isPlainObject(existingParsed) && isPlainObject(incomingParsed)) {
+        nextValue = JSON.stringify(deepMergeObjects(existingParsed, incomingParsed));
+      }
+    }
+    await driver.set('asyncStorage', key, nextValue);
+  };
+
   const asyncStorage: AsyncStorageStatic = {
     async getItem(key: string, callback?: AsyncStorageCallback<string | null>): Promise<string | null> {
       try {
-        const value = await driver.get('asyncStorage', String(key));
+        const value = await serial(() => driver.get('asyncStorage', String(key)));
         callback?.(null, value);
         return value;
       } catch (err) {
@@ -605,7 +629,7 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
         if (typeof value !== 'string') {
           throw new TypeError(`AsyncStorage.setItem: value for key "${key}" must be a string`);
         }
-        await driver.set('asyncStorage', String(key), value);
+        await serial(() => driver.set('asyncStorage', String(key), value));
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -616,7 +640,7 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
 
     async removeItem(key: string, callback?: AsyncStorageCallback): Promise<void> {
       try {
-        await driver.remove('asyncStorage', String(key));
+        await serial(() => driver.remove('asyncStorage', String(key)));
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -627,16 +651,7 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
 
     async mergeItem(key: string, value: string, callback?: AsyncStorageCallback): Promise<void> {
       try {
-        const existingRaw = await driver.get('asyncStorage', String(key));
-        let nextValue = value;
-        if (existingRaw !== null) {
-          const existingParsed = JSON.parse(existingRaw) as unknown;
-          const incomingParsed = JSON.parse(value) as unknown;
-          if (isPlainObject(existingParsed) && isPlainObject(incomingParsed)) {
-            nextValue = JSON.stringify(deepMergeObjects(existingParsed, incomingParsed));
-          }
-        }
-        await driver.set('asyncStorage', String(key), nextValue);
+        await serial(() => mergeIntoDriver(String(key), value));
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -650,12 +665,14 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       callback?: AsyncStorageMultiCallback<readonly [string, string | null][]>
     ): Promise<readonly [string, string | null][]> {
       try {
-        const results: [string, string | null][] = [];
-        for (const key of keys) {
-          const k = String(key);
-          const v = await driver.get('asyncStorage', k);
-          results.push([k, v]);
-        }
+        const results = await serial(async () => {
+          const pairs: [string, string | null][] = [];
+          for (const key of keys) {
+            const k = String(key);
+            pairs.push([k, await driver.get('asyncStorage', k)]);
+          }
+          return pairs;
+        });
         callback?.(null, results);
         return results;
       } catch (err) {
@@ -670,12 +687,14 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       callback?: AsyncStorageMultiCallback
     ): Promise<void> {
       try {
-        for (const [key, value] of keyValuePairs) {
-          if (typeof value !== 'string') {
-            throw new TypeError(`AsyncStorage.multiSet: value for key "${key}" must be a string`);
+        await serial(async () => {
+          for (const [key, value] of keyValuePairs) {
+            if (typeof value !== 'string') {
+              throw new TypeError(`AsyncStorage.multiSet: value for key "${key}" must be a string`);
+            }
+            await driver.set('asyncStorage', String(key), value);
           }
-          await driver.set('asyncStorage', String(key), value);
-        }
+        });
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -689,9 +708,11 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       callback?: AsyncStorageMultiCallback
     ): Promise<void> {
       try {
-        for (const key of keys) {
-          await driver.remove('asyncStorage', String(key));
-        }
+        await serial(async () => {
+          for (const key of keys) {
+            await driver.remove('asyncStorage', String(key));
+          }
+        });
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -705,9 +726,11 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       callback?: AsyncStorageMultiCallback
     ): Promise<void> {
       try {
-        for (const [key, value] of keyValuePairs) {
-          await asyncStorage.mergeItem(key, value);
-        }
+        await serial(async () => {
+          for (const [key, value] of keyValuePairs) {
+            await mergeIntoDriver(String(key), value);
+          }
+        });
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -720,7 +743,7 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       callback?: AsyncStorageCallback<readonly string[]>
     ): Promise<readonly string[]> {
       try {
-        const keys = await driver.keys('asyncStorage');
+        const keys = await serial(() => driver.keys('asyncStorage'));
         callback?.(null, keys);
         return keys;
       } catch (err) {
@@ -732,7 +755,7 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
 
     async clear(callback?: AsyncStorageCallback): Promise<void> {
       try {
-        await driver.clear('asyncStorage');
+        await serial(() => driver.clear('asyncStorage'));
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -788,9 +811,11 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       await driver.reload();
     },
     async reset(): Promise<void> {
-      await driver.clearAll();
-      resolved = resolveDriver(config);
-      driver = resolved.driver;
+      await serial(async () => {
+        await driver.clearAll();
+        resolved = resolveDriver(config);
+        driver = resolved.driver;
+      });
     },
   };
 }
