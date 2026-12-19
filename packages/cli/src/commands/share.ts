@@ -20,6 +20,13 @@ import {
   type DevicePreset,
   type DevicePresetId,
 } from '../../../core/src/device-presets.ts';
+import {
+  parsePreviewManifest,
+  PREVIEW_MANIFEST_FILENAME,
+  upsertPreviewManifestEntry,
+  type PreviewManifestEntry,
+  type PreviewManifestV1,
+} from '../../../core/src/index.ts';
 import { sanitizePreviewId } from '../../../core/src/swiftwasm-runtime.ts';
 import {
   buildStaticPreview,
@@ -30,14 +37,19 @@ import {
 import {
   getCacheControlHeader,
   getMimeType,
+  getObjectFromS3,
+  NO_CACHE_CONTROL,
+  putObjectToS3,
   S3UploadError,
   uploadDirectoryToS3,
   type S3UploadResult,
 } from '../storage/s3-adapter.ts';
 
+export const MANIFEST_UPDATE_MAX_ATTEMPTS = 3;
+
 export const SHARE_USAGE = `Usage:
-  openpeach share <project-or-build-dir> --serve [--port <n>] [--host <h>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--out <dir>] [--coop-coep]
-  openpeach share <project-or-build-dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--region <region>] [--prefix <path>] [--public-url <url>] [--preview-id <id>] [--device <preset>] [--out <dir>] [--dry-run]`;
+  openpeach share <project-or-build-dir> --serve [--port <n>] [--host <h>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--out <dir>] [--coop-coep] [--update-manifest] [--project <name>] [--branch <name>] [--commit <sha>] [--pr <number>] [--pixel-diff <pct>]
+  openpeach share <project-or-build-dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--region <region>] [--prefix <path>] [--public-url <url>] [--preview-id <id>] [--device <preset>] [--out <dir>] [--update-manifest] [--manifest-key <key>] [--project <name>] [--branch <name>] [--commit <sha>] [--pr <number>] [--pixel-diff <pct>] [--dry-run]`;
 
 export class ShareCommandError extends Error {
   readonly exitCode: number;
@@ -66,6 +78,13 @@ export interface ParsedShareArgs {
   prefix?: string;
   publicUrl?: string;
   dryRun: boolean;
+  updateManifest: boolean;
+  manifestKey?: string;
+  project?: string;
+  branch?: string;
+  commit?: string;
+  pr?: number;
+  pixelDiff?: number;
 }
 
 export interface PreparedShareBuild {
@@ -82,6 +101,14 @@ export interface PreviewServerOptions {
   host?: string;
   baseUrl?: string;
   coopCoep?: boolean;
+  updateManifest?: boolean;
+  manifestEntry?: PreviewManifestEntry;
+  manifest?: StaticExportManifest;
+  project?: string;
+  branch?: string;
+  commit?: string;
+  pr?: number;
+  pixelDiff?: number;
 }
 
 export interface RunningPreviewServer {
@@ -92,7 +119,47 @@ export interface RunningPreviewServer {
   url: string;
   previewId: string;
   outDir: string;
+  manifestUrl?: string;
   stop: () => void;
+}
+
+export interface UpdateRemotePreviewManifestOptions {
+  bucket: string;
+  manifestKey?: string;
+  entry: PreviewManifestEntry;
+  endpoint?: string;
+  region?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
+  dryRun?: boolean;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+  now?: Date;
+  maxAttempts?: number;
+}
+
+export interface PreviewManifestUpdateResult {
+  key: string;
+  url: string;
+  bytes: number;
+  etag?: string;
+  dryRun: boolean;
+  attempts: number;
+  manifest: PreviewManifestV1;
+}
+
+export interface ShareUploadDeps {
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+  now?: Date;
+}
+
+export interface ShareUploadResult extends S3UploadResult {
+  manifestUpdate?: PreviewManifestUpdateResult;
 }
 
 const VALUE_FLAGS = new Set([
@@ -108,15 +175,22 @@ const VALUE_FLAGS = new Set([
   '--region',
   '--prefix',
   '--public-url',
+  '--manifest-key',
+  '--project',
+  '--branch',
+  '--commit',
+  '--pr',
+  '--pixel-diff',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['--serve', '--coop-coep', '--dry-run']);
+const BOOLEAN_FLAGS = new Set(['--serve', '--coop-coep', '--dry-run', '--update-manifest']);
 
 export function parseShareArgs(cliArgs: string[]): ParsedShareArgs {
   let targetDir: string | undefined;
   let serve = false;
   let coopCoep = false;
   let dryRun = false;
+  let updateManifest = false;
   const flagValues = new Map<string, string>();
 
   for (let i = 0; i < cliArgs.length; i++) {
@@ -125,6 +199,7 @@ export function parseShareArgs(cliArgs: string[]): ParsedShareArgs {
       if (arg === '--serve') serve = true;
       if (arg === '--coop-coep') coopCoep = true;
       if (arg === '--dry-run') dryRun = true;
+      if (arg === '--update-manifest') updateManifest = true;
       continue;
     }
 
@@ -219,6 +294,35 @@ export function parseShareArgs(cliArgs: string[]): ParsedShareArgs {
   const rawOut = flagValues.get('--out');
   const outDir = rawOut ? path.resolve(rawOut) : undefined;
 
+  const rawPr = flagValues.get('--pr');
+  let pr: number | undefined;
+  if (rawPr !== undefined) {
+    const parsedPr = Number(rawPr);
+    if (!Number.isInteger(parsedPr) || parsedPr < 0) {
+      throw new ShareCommandError(
+        `Invalid --pr "${rawPr}": must be a non-negative integer.`
+      );
+    }
+    pr = parsedPr;
+  }
+
+  const rawPixelDiff = flagValues.get('--pixel-diff');
+  let pixelDiff: number | undefined;
+  if (rawPixelDiff !== undefined) {
+    const parsedPixelDiff = Number(rawPixelDiff);
+    if (!rawPixelDiff.trim() || !Number.isFinite(parsedPixelDiff)) {
+      throw new ShareCommandError(
+        `Invalid --pixel-diff "${rawPixelDiff}": must be a finite number.`
+      );
+    }
+    pixelDiff = parsedPixelDiff;
+  }
+
+  const rawManifestKey = flagValues.get('--manifest-key')?.trim();
+  const manifestKey = rawManifestKey
+    ? rawManifestKey.replace(/\\/g, '/').replace(/^\/+/, '')
+    : undefined;
+
   return {
     targetDir: path.resolve(targetDir),
     mode: serve ? 'serve' : 'upload',
@@ -236,6 +340,13 @@ export function parseShareArgs(cliArgs: string[]): ParsedShareArgs {
     prefix: flagValues.get('--prefix'),
     publicUrl: flagValues.get('--public-url'),
     dryRun,
+    updateManifest,
+    manifestKey,
+    project: flagValues.get('--project')?.trim() || undefined,
+    branch: flagValues.get('--branch')?.trim() || undefined,
+    commit: flagValues.get('--commit')?.trim() || undefined,
+    pr,
+    pixelDiff,
   };
 }
 
@@ -354,6 +465,169 @@ export function resolveMountPath(previewId: string, baseUrl?: string): string {
   return `/previews/${sanitizePreviewId(previewId)}/`;
 }
 
+function tryReadStaticManifest(outDir: string): Partial<StaticExportManifest> | null {
+  const manifestPath = path.join(outDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Partial<StaticExportManifest>;
+  } catch {
+    return null;
+  }
+}
+
+export function buildPreviewManifestEntry(options: {
+  previewId: string;
+  url: string;
+  manifest?: Partial<StaticExportManifest> | null;
+  project?: string;
+  branch?: string;
+  commit?: string;
+  pr?: number;
+  pixelDiff?: number;
+  device?: string;
+  now?: Date;
+}): PreviewManifestEntry {
+  const entry: PreviewManifestEntry = {
+    previewId: sanitizePreviewId(options.previewId),
+    project: options.project?.trim() || options.manifest?.appName || options.previewId,
+    branch: options.branch?.trim() || 'main',
+    url: options.url,
+    framework: options.manifest?.framework || 'react-native',
+    device: options.manifest?.device || options.device || DEFAULT_DEVICE_PRESET_ID,
+    updatedAt: (options.now ?? new Date()).toISOString(),
+  };
+
+  if (options.commit?.trim()) {
+    entry.commitSha = options.commit.trim();
+  }
+  if (options.pr !== undefined) {
+    entry.prNumber = options.pr;
+  }
+  if (options.pixelDiff !== undefined) {
+    entry.pixelDiffPct = options.pixelDiff;
+  }
+
+  return entry;
+}
+
+export async function updateRemotePreviewManifest(
+  options: UpdateRemotePreviewManifestOptions
+): Promise<PreviewManifestUpdateResult> {
+  const manifestKey =
+    options.manifestKey?.trim().replace(/\\/g, '/').replace(/^\/+/, '') ||
+    PREVIEW_MANIFEST_FILENAME;
+  const maxAttempts = options.maxAttempts ?? MANIFEST_UPDATE_MAX_ATTEMPTS;
+
+  if (options.dryRun) {
+    const merged = upsertPreviewManifestEntry(null, options.entry);
+    const body = `${JSON.stringify(merged, null, 2)}\n`;
+    const putRes = await putObjectToS3({
+      bucket: options.bucket,
+      key: manifestKey,
+      body,
+      contentType: 'application/json; charset=utf-8',
+      cacheControl: NO_CACHE_CONTROL,
+      ifNoneMatch: '*',
+      endpoint: options.endpoint,
+      region: options.region,
+      accessKeyId: options.accessKeyId,
+      secretAccessKey: options.secretAccessKey,
+      sessionToken: options.sessionToken,
+      dryRun: true,
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      now: options.now,
+    });
+    return {
+      ...putRes,
+      attempts: 1,
+      manifest: merged,
+    };
+  }
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const existing = await getObjectFromS3({
+      bucket: options.bucket,
+      key: manifestKey,
+      endpoint: options.endpoint,
+      region: options.region,
+      accessKeyId: options.accessKeyId,
+      secretAccessKey: options.secretAccessKey,
+      sessionToken: options.sessionToken,
+      env: options.env,
+      fetchImpl: options.fetchImpl,
+      now: options.now,
+    });
+
+    let currentManifest: PreviewManifestV1 | null = null;
+    let etag: string | undefined;
+
+    if (existing.found) {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(existing.body ?? '');
+      } catch (err) {
+        throw new ShareCommandError(
+          `Remote preview manifest "${manifestKey}" contains corrupted JSON: ${err instanceof Error ? err.message : String(err)}. Repair or delete "${manifestKey}" in bucket "${options.bucket}" and retry.`
+        );
+      }
+      try {
+        currentManifest = parsePreviewManifest(parsedJson);
+      } catch (err) {
+        throw new ShareCommandError(
+          `Remote preview manifest "${manifestKey}" is invalid: ${err instanceof Error ? err.message : String(err)}. Repair or delete "${manifestKey}" in bucket "${options.bucket}" and retry.`
+        );
+      }
+      etag = existing.etag;
+    }
+
+    const merged = upsertPreviewManifestEntry(currentManifest, options.entry);
+    const body = `${JSON.stringify(merged, null, 2)}\n`;
+
+    try {
+      const putRes = await putObjectToS3({
+        bucket: options.bucket,
+        key: manifestKey,
+        body,
+        contentType: 'application/json; charset=utf-8',
+        cacheControl: NO_CACHE_CONTROL,
+        ...(etag ? { ifMatch: etag } : !existing.found ? { ifNoneMatch: '*' } : {}),
+        endpoint: options.endpoint,
+        region: options.region,
+        accessKeyId: options.accessKeyId,
+        secretAccessKey: options.secretAccessKey,
+        sessionToken: options.sessionToken,
+        dryRun: false,
+        env: options.env,
+        fetchImpl: options.fetchImpl,
+        now: options.now,
+      });
+
+      return {
+        ...putRes,
+        attempts: attempt,
+        manifest: merged,
+      };
+    } catch (err) {
+      if (err instanceof S3UploadError && err.statusCode === 412) {
+        if (attempt < maxAttempts) {
+          continue;
+        }
+        throw new S3UploadError(
+          `Failed to update "${manifestKey}" after ${maxAttempts} attempts due to concurrent modification (HTTP 412 Precondition Failed).`,
+          { statusCode: 412, exitCode: err.exitCode }
+        );
+      }
+      throw err;
+    }
+  }
+
+  throw new S3UploadError(
+    `Failed to update "${manifestKey}" after ${maxAttempts} attempts.`,
+    { statusCode: 412 }
+  );
+}
+
 export function startPreviewServer(options: PreviewServerOptions): RunningPreviewServer {
   const outDir = path.resolve(options.outDir);
   if (!fs.existsSync(outDir) || !fs.statSync(outDir).isDirectory()) {
@@ -367,6 +641,25 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 4173;
   const coopCoep = Boolean(options.coopCoep);
+
+  let servedManifestJson: string | null = null;
+  if (options.updateManifest) {
+    const staticManifest = options.manifest ?? tryReadStaticManifest(realRootDir);
+    const entry =
+      options.manifestEntry ??
+      buildPreviewManifestEntry({
+        previewId,
+        url: mountPath,
+        manifest: staticManifest,
+        project: options.project,
+        branch: options.branch ?? 'local',
+        commit: options.commit,
+        pr: options.pr,
+        pixelDiff: options.pixelDiff,
+      });
+    const manifestDoc = upsertPreviewManifestEntry(null, entry);
+    servedManifestJson = `${JSON.stringify(manifestDoc, null, 2)}\n`;
+  }
 
   const server = Bun.serve({
     hostname: host,
@@ -402,6 +695,23 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
           status: 400,
           headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         });
+      }
+
+      if (servedManifestJson !== null && decodedPath === `/${PREVIEW_MANIFEST_FILENAME}`) {
+        const manifestHeaders: Record<string, string> = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': NO_CACHE_CONTROL,
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Length': String(Buffer.byteLength(servedManifestJson, 'utf8')),
+        };
+        if (coopCoep) {
+          manifestHeaders['Cross-Origin-Opener-Policy'] = 'same-origin';
+          manifestHeaders['Cross-Origin-Embedder-Policy'] = 'require-corp';
+        }
+        if (req.method === 'HEAD') {
+          return new Response(null, { status: 200, headers: manifestHeaders });
+        }
+        return new Response(servedManifestJson, { status: 200, headers: manifestHeaders });
       }
 
       if (decodedPath === '/' || decodedPath === mountPathNoSlash) {
@@ -492,6 +802,10 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
   const actualPort = server.port ?? port;
   const displayHost = host === '0.0.0.0' ? 'localhost' : host;
   const url = `http://${displayHost}:${actualPort}${mountPath}`;
+  const manifestUrl =
+    servedManifestJson !== null
+      ? `http://${displayHost}:${actualPort}/${PREVIEW_MANIFEST_FILENAME}`
+      : undefined;
 
   return {
     server,
@@ -501,6 +815,7 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
     url,
     previewId,
     outDir,
+    manifestUrl,
     stop: () => {
       server.stop(true);
     },
@@ -509,8 +824,9 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
 
 export async function runShareUpload(
   parsed: ParsedShareArgs,
-  prepared: PreparedShareBuild
-): Promise<S3UploadResult> {
+  prepared: PreparedShareBuild,
+  deps: ShareUploadDeps = {}
+): Promise<ShareUploadResult> {
   if (!parsed.bucket) {
     throw new ShareCommandError(
       `Missing required --bucket <name> for --upload ${parsed.uploadProvider}.\n${SHARE_USAGE}`
@@ -518,7 +834,7 @@ export async function runShareUpload(
   }
 
   const prefix = parsed.prefix ?? `previews/${prepared.previewId}`;
-  return uploadDirectoryToS3({
+  const uploadResult = await uploadDirectoryToS3({
     sourceDir: prepared.outDir,
     bucket: parsed.bucket,
     prefix,
@@ -526,7 +842,50 @@ export async function runShareUpload(
     region: parsed.region,
     publicUrl: parsed.publicUrl,
     dryRun: parsed.dryRun,
+    accessKeyId: deps.accessKeyId,
+    secretAccessKey: deps.secretAccessKey,
+    sessionToken: deps.sessionToken,
+    env: deps.env,
+    fetchImpl: deps.fetchImpl,
+    now: deps.now,
   });
+
+  if (!parsed.updateManifest) {
+    return uploadResult;
+  }
+
+  const entry = buildPreviewManifestEntry({
+    previewId: prepared.previewId,
+    url: uploadResult.publicUrl,
+    manifest: prepared.manifest,
+    project: parsed.project,
+    branch: parsed.branch,
+    commit: parsed.commit,
+    pr: parsed.pr,
+    pixelDiff: parsed.pixelDiff,
+    device: parsed.devicePreset.id,
+    now: deps.now,
+  });
+
+  const manifestUpdate = await updateRemotePreviewManifest({
+    bucket: parsed.bucket,
+    manifestKey: parsed.manifestKey,
+    entry,
+    endpoint: parsed.endpoint,
+    region: parsed.region,
+    accessKeyId: deps.accessKeyId,
+    secretAccessKey: deps.secretAccessKey,
+    sessionToken: deps.sessionToken,
+    dryRun: parsed.dryRun,
+    env: deps.env,
+    fetchImpl: deps.fetchImpl,
+    now: deps.now,
+  });
+
+  return {
+    ...uploadResult,
+    manifestUpdate,
+  };
 }
 
 export async function runShareCommand(cliArgs: string[]): Promise<void> {
@@ -549,27 +908,40 @@ export async function runShareCommand(cliArgs: string[]): Promise<void> {
         host: parsed.host,
         baseUrl: parsed.baseUrl,
         coopCoep: parsed.coopCoep,
+        updateManifest: parsed.updateManifest,
+        manifest: prepared.manifest,
+        project: parsed.project,
+        branch: parsed.branch,
+        commit: parsed.commit,
+        pr: parsed.pr,
+        pixelDiff: parsed.pixelDiff,
       });
 
+      const manifestLine = running.manifestUrl ? `\n  Manifest:   ${running.manifestUrl}` : '';
       console.log(
         `OpenPeach preview server ready:\n` +
           `  URL:        ${running.url}\n` +
           `  Preview ID: ${running.previewId}\n` +
           `  Directory:  ${running.outDir}\n` +
-          `  COOP/COEP:  ${parsed.coopCoep ? 'enabled' : 'disabled'}`
+          `  COOP/COEP:  ${parsed.coopCoep ? 'enabled' : 'disabled'}` +
+          manifestLine
       );
       return;
     }
 
     const result = await runShareUpload(parsed, prepared);
     const actionLabel = result.dryRun ? 'Dry-run upload plan' : 'Uploaded OpenPeach preview';
+    const manifestLine = result.manifestUpdate
+      ? `\n  Manifest:   ${result.manifestUpdate.key} (${result.manifestUpdate.dryRun ? 'dry-run' : `updated in ${result.manifestUpdate.attempts} attempt(s)`})`
+      : '';
     console.log(
       `${actionLabel} (${parsed.uploadProvider?.toUpperCase()}):\n` +
         `  Bucket:     ${result.bucket}\n` +
         `  Prefix:     ${result.prefix || '(root)'}\n` +
         `  Endpoint:   ${result.endpoint}\n` +
         `  Files:      ${result.uploaded.length} (${result.totalBytes} bytes)\n` +
-        `  Public URL: ${result.publicUrl}`
+        `  Public URL: ${result.publicUrl}` +
+        manifestLine
     );
   } catch (err) {
     if (err instanceof ShareCommandError || err instanceof S3UploadError) {

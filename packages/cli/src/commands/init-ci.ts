@@ -33,6 +33,7 @@ Options:
   --provider <xenoci|byo|github-macos>  Tier-2 native iOS runner provider (default: xenoci)
   --out <path>                          Output workflow file path (default: ${DEFAULT_INIT_CI_OUT})
   --release-ipa                         Add a gated workflow_dispatch/tag .ipa archive & export job
+  --publish-preview                     Publish static preview to S3/R2 and update previews.json in Tier 1
   --project-dir <dir>                   Project directory for commands & default output (default: .)
   --force                               Overwrite an existing workflow file
   --dry-run                             Print generated YAML to stdout without writing to disk
@@ -54,6 +55,7 @@ export interface ParsedInitCiArgs {
   outPath: string;
   projectDir: string;
   releaseIpa: boolean;
+  publishPreview: boolean;
   force: boolean;
   dryRun: boolean;
 }
@@ -61,12 +63,14 @@ export interface ParsedInitCiArgs {
 export interface GenerateWorkflowOptions {
   provider: InitCiProvider;
   releaseIpa?: boolean;
+  publishPreview?: boolean;
   projectDir?: string;
 }
 
 export interface ValidateWorkflowOptions {
   provider: InitCiProvider;
   releaseIpa?: boolean;
+  publishPreview?: boolean;
 }
 
 export interface WorkflowValidationResult {
@@ -107,6 +111,9 @@ const MACOS_ONLY_TOOL_RE = /\b(simctl|xcodebuild)\b/i;
 const SECRET_EXPRESSION_RE = /\$\{\{\s*secrets\.([^}\s]+)\s*\}\}/g;
 const MALFORMED_SECRET_EXPR_RE = /\$\{\{[^}]*secrets\.[^}]*\}\}/g;
 const VALID_SECRET_NAME_RE = /^[A-Z][A-Z0-9_]*$/;
+const SECRETS_IN_IF_RE = /\bsecrets\./;
+const UNTRUSTED_RUN_CONTEXT_RE =
+  /\$\{\{[^}]*\b(?:github\.head_ref|github\.event\.pull_request\.(?:title|body|head\.ref)|github\.event\.issue\.(?:title|body)|github\.event\.comment\.body|github\.event\.head_commit\.message)\b[^}]*\}\}/;
 
 const HARDCODED_SECRET_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   { label: 'GitHub personal access token', regex: /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/ },
@@ -179,6 +186,7 @@ export function parseInitCiArgs(
   let outArg: string | undefined;
   let projectDirArg = '.';
   let releaseIpa = false;
+  let publishPreview = false;
   let force = false;
   let dryRun = false;
 
@@ -192,6 +200,11 @@ export function parseInitCiArgs(
 
     if (arg === '--release-ipa') {
       releaseIpa = true;
+      continue;
+    }
+
+    if (arg === '--publish-preview') {
+      publishPreview = true;
       continue;
     }
 
@@ -249,6 +262,7 @@ export function parseInitCiArgs(
     outPath: resolvedOutPath,
     projectDir: resolvedProjectDir,
     releaseIpa,
+    publishPreview,
     force,
     dryRun,
   };
@@ -289,6 +303,36 @@ function buildHeaderComments(provider: InitCiProvider): string[] {
   ];
 }
 
+function resolvePreviewDistDir(targetDir: string): string {
+  const normalized = normalizeProjectArg(targetDir).replace(/\/+$/, '');
+  if (normalized === '.') {
+    return 'dist-openpeach';
+  }
+  return `${normalized}/dist-openpeach`;
+}
+
+function buildPublishPreviewStepLines(targetDir: string): string[] {
+  const resolvedDistDir = resolvePreviewDistDir(targetDir);
+  return [
+    '',
+    '      - name: Publish static preview and update previews.json',
+    "        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_preview != false }}",
+    '        env:',
+    '          OPENPEACH_PREVIEW_BUCKET: ${{ secrets.OPENPEACH_PREVIEW_BUCKET }}',
+    '          OPENPEACH_PREVIEW_ENDPOINT: ${{ secrets.OPENPEACH_PREVIEW_ENDPOINT }}',
+    '          OPENPEACH_PREVIEW_PUBLIC_URL: ${{ secrets.OPENPEACH_PREVIEW_PUBLIC_URL }}',
+    '          AWS_ACCESS_KEY_ID: ${{ secrets.OPENPEACH_PREVIEW_ACCESS_KEY_ID }}',
+    '          AWS_SECRET_ACCESS_KEY: ${{ secrets.OPENPEACH_PREVIEW_SECRET_ACCESS_KEY }}',
+    '          OP_REPO_NAME: ${{ github.event.repository.name }}',
+    '          OP_BRANCH_NAME: ${{ github.head_ref || github.ref_name }}',
+    '          OP_COMMIT_SHA: ${{ github.sha }}',
+    `          OP_DIST_DIR: ${resolvedDistDir}`,
+    '        run: |',
+    '          if [ -z "$OPENPEACH_PREVIEW_BUCKET" ]; then exit 0; fi',
+    '          bunx openpeach share "$OP_DIST_DIR" --upload r2 --bucket "$OPENPEACH_PREVIEW_BUCKET" --endpoint "$OPENPEACH_PREVIEW_ENDPOINT" --public-url "$OPENPEACH_PREVIEW_PUBLIC_URL" --update-manifest --project "$OP_REPO_NAME" --branch "$OP_BRANCH_NAME" --commit "$OP_COMMIT_SHA"',
+  ];
+}
+
 function buildTier2JobLines(provider: InitCiProvider, targetDir: string): string[] {
   const gateCondition =
     "github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'run-native-verify')";
@@ -308,7 +352,10 @@ function buildTier2JobLines(provider: InitCiProvider, targetDir: string): string
       '        uses: oven-sh/setup-bun@v2',
       '',
       '      - name: Run native iOS verification',
-      `        run: bunx openpeach verify ${targetDir} --native --backend local --pr-comment .openpeach-verify/pr.md`,
+      '        env:',
+      "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
+      "          OP_BACKEND: ${{ inputs.backend || 'local' }}",
+      `        run: bunx openpeach verify ${targetDir} --native --backend "$OP_BACKEND" --device "$OP_DEVICE" --pr-comment .openpeach-verify/pr.md`,
       '',
       '      - name: Upload verification artifacts',
       '        if: always()',
@@ -335,7 +382,10 @@ function buildTier2JobLines(provider: InitCiProvider, targetDir: string): string
       '        uses: oven-sh/setup-bun@v2',
       '',
       '      - name: Run native iOS verification via BYO Mac worker',
-      `        run: bunx openpeach verify ${targetDir} --native --remote "${'${{ secrets.OPENPEACH_REMOTE_URL }}'}" --token "${'${{ secrets.OPENPEACH_WORKER_TOKEN }}'}" --pr-comment .openpeach-verify/pr.md`,
+      '        env:',
+      "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
+      "          OP_BACKEND: ${{ inputs.backend || 'remote' }}",
+      `        run: bunx openpeach verify ${targetDir} --native --backend "$OP_BACKEND" --device "$OP_DEVICE" --remote "${'${{ secrets.OPENPEACH_REMOTE_URL }}'}" --token "${'${{ secrets.OPENPEACH_WORKER_TOKEN }}'}" --pr-comment .openpeach-verify/pr.md`,
       '',
       '      - name: Upload verification artifacts',
       '        if: always()',
@@ -361,7 +411,10 @@ function buildTier2JobLines(provider: InitCiProvider, targetDir: string): string
     '        uses: oven-sh/setup-bun@v2',
     '',
     '      - name: Run native iOS verification',
-    `        run: bunx openpeach verify ${targetDir} --native --backend local --pr-comment .openpeach-verify/pr.md`,
+    '        env:',
+    "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
+    "          OP_BACKEND: ${{ inputs.backend || 'local' }}",
+    `        run: bunx openpeach verify ${targetDir} --native --backend "$OP_BACKEND" --device "$OP_DEVICE" --pr-comment .openpeach-verify/pr.md`,
     '',
     '      - name: Upload verification artifacts',
     '        if: always()',
@@ -452,7 +505,7 @@ function buildReleaseIpaJobLines(provider: InitCiProvider): string[] {
  * Generates a 2-tier GitHub Actions YAML workflow for an OpenPeach user project.
  */
 export function generateWorkflowYaml(options: GenerateWorkflowOptions): string {
-  const { provider, releaseIpa = false } = options;
+  const { provider, releaseIpa = false, publishPreview = false } = options;
   if (!isValidProvider(provider)) {
     throw new InitCiCommandError(
       `Invalid provider "${String(provider)}". Expected one of: ${VALID_INIT_CI_PROVIDERS.join(', ')}.`,
@@ -486,6 +539,28 @@ export function generateWorkflowYaml(options: GenerateWorkflowOptions): string {
     '  pull_request:',
     ...pushTriggerLines,
     '  workflow_dispatch:',
+    '    inputs:',
+    '      device:',
+    '        description: Target device preset',
+    '        type: choice',
+    '        default: iphone-17-pro',
+    '        options:',
+    '          - iphone-17-pro',
+    '          - ipad-pro-11',
+    '          - pixel-9',
+    '      backend:',
+    '        description: Native verification backend',
+    '        type: choice',
+    '        default: auto',
+    '        options:',
+    '          - auto',
+    '          - xenoci',
+    '          - remote',
+    '          - local',
+    '      publish_preview:',
+    '        description: Publish static preview to S3/R2 and update previews.json',
+    '        type: boolean',
+    '        default: true',
     '',
     'permissions:',
     '  contents: read',
@@ -503,10 +578,15 @@ export function generateWorkflowYaml(options: GenerateWorkflowOptions): string {
     '        uses: oven-sh/setup-bun@v2',
     '',
     '      - name: Run OpenPeach Zero-VM tests',
-    `        run: bunx openpeach test ${targetDir}`,
+    '        env:',
+    "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
+    `        run: bunx openpeach test ${targetDir} --device "$OP_DEVICE"`,
     '',
     '      - name: Build static preview export',
-    `        run: bunx openpeach build ${targetDir}`,
+    '        env:',
+    "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
+    `        run: bunx openpeach build ${targetDir} --device "$OP_DEVICE"`,
+    ...(publishPreview ? buildPublishPreviewStepLines(targetDir) : []),
     '',
     ...buildTier2JobLines(provider, targetDir),
     ...(releaseIpa ? buildReleaseIpaJobLines(provider) : []),
@@ -621,6 +701,7 @@ export function validateGeneratedWorkflowYaml(
   let hasTier1Ubuntu = false;
   let hasTier2ExpectedRunner = false;
   let hasReleaseIpaJob = false;
+  let hasPublishPreviewStep = false;
 
   for (const [jobId, rawJob] of Object.entries(jobs)) {
     jobsList.push(jobId);
@@ -631,6 +712,12 @@ export function validateGeneratedWorkflowYaml(
     const job = rawJob as WorkflowJob;
     const runsOn = getRunsOnList(job);
     const steps = Array.isArray(job.steps) ? job.steps : [];
+
+    if (typeof job.if === 'string' && SECRETS_IN_IF_RE.test(job.if)) {
+      errors.push(
+        `Job \`${jobId}\` references \`secrets.*\` inside \`if:\`, which is unsupported in GitHub Actions expressions. Pass secrets via \`env:\` instead.`,
+      );
+    }
 
     if (runsOn.length === 0) {
       errors.push(`Job \`${jobId}\` must specify \`runs-on\`.`);
@@ -646,12 +733,25 @@ export function validateGeneratedWorkflowYaml(
 
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i]!;
+      const stepLabel = step.name ?? `#${i + 1}`;
+      if (typeof step.if === 'string' && SECRETS_IN_IF_RE.test(step.if)) {
+        errors.push(
+          `Job \`${jobId}\` step "${stepLabel}" references \`secrets.*\` inside \`if:\`, which is unsupported in GitHub Actions expressions. Pass secrets via \`env:\` instead.`,
+        );
+      }
+
       const runText = typeof step.run === 'string' ? step.run : '';
       if (runText) {
         const jsToolMatch = runText.match(DISALLOWED_JS_TOOL_RE);
         if (jsToolMatch) {
           errors.push(
-            `Job \`${jobId}\` step "${step.name ?? `#${i + 1}`}" violates Bun-only hygiene by invoking \`${jsToolMatch[1]}\`.`,
+            `Job \`${jobId}\` step "${stepLabel}" violates Bun-only hygiene by invoking \`${jsToolMatch[1]}\`.`,
+          );
+        }
+        const untrustedMatch = runText.match(UNTRUSTED_RUN_CONTEXT_RE);
+        if (untrustedMatch) {
+          errors.push(
+            `Job \`${jobId}\` step "${stepLabel}" interpolates untrusted GitHub context \`${untrustedMatch[0]}\` directly in \`run:\` (shell injection risk). Pass it via step \`env:\` instead.`,
           );
         }
       }
@@ -673,6 +773,9 @@ export function validateGeneratedWorkflowYaml(
       }
       if (MACOS_ONLY_TOOL_RE.test(combinedText)) {
         errors.push(`Tier 1 job \`${jobId}\` must never invoke macOS-only tools (\`xcodebuild\`/\`simctl\`).`);
+      }
+      if (/bunx\s+openpeach\s+share\b/.test(combinedText) && combinedText.includes('--update-manifest')) {
+        hasPublishPreviewStep = true;
       }
     }
 
@@ -744,6 +847,16 @@ export function validateGeneratedWorkflowYaml(
     errors.push('Workflow with `releaseIpa: false` must not include a `release-ipa` job.');
   }
 
+  if (options.publishPreview === true && !hasPublishPreviewStep) {
+    errors.push(
+      'Workflow with `publishPreview: true` must include a Tier-1 `bunx openpeach share ... --update-manifest` step.',
+    );
+  } else if (options.publishPreview === false && hasPublishPreviewStep) {
+    errors.push(
+      'Workflow with `publishPreview: false` must not include a Tier-1 preview publish step.',
+    );
+  }
+
   return {
     valid: errors.length === 0,
     errors,
@@ -787,12 +900,14 @@ export async function runInitCiCommand(
   const yamlText = generateWorkflowYaml({
     provider: parsed.provider,
     releaseIpa: parsed.releaseIpa,
+    publishPreview: parsed.publishPreview,
     projectDir: relativeProjectDir === '' ? '.' : relativeProjectDir,
   });
 
   const validation = validateGeneratedWorkflowYaml(yamlText, {
     provider: parsed.provider,
     releaseIpa: parsed.releaseIpa,
+    publishPreview: parsed.publishPreview,
   });
   if (!validation.valid) {
     stderr(`Error: Generated workflow failed validation:\n- ${validation.errors.join('\n- ')}`);
