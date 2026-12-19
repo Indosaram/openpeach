@@ -941,7 +941,11 @@ export function mountGitHubDispatchPanel(
     }
   };
 
+  let authGeneration = 0;
+  let unmounted = false;
+
   const onConnectClick = async (): Promise<void> => {
+    const generation = ++authGeneration;
     const rawToken = tokenInput.value.trim();
     if (rawToken) {
       client.setToken(rawToken);
@@ -949,14 +953,21 @@ export function mountGitHubDispatchPanel(
     }
     try {
       const user = await client.validateToken();
+      if (unmounted || generation !== authGeneration || !client.hasToken()) {
+        return;
+      }
       disconnectButton.hidden = false;
       setStatus(`Connected as ${user.login}`);
     } catch (err) {
+      if (unmounted || generation !== authGeneration) {
+        return;
+      }
       setStatus(err instanceof Error ? err.message : 'GitHub token validation failed.', true);
     }
   };
 
   const onDisconnectClick = (): void => {
+    authGeneration += 1;
     client.disconnect();
     disconnectButton.hidden = true;
     clearChildren(runsList);
@@ -984,6 +995,7 @@ export function mountGitHubDispatchPanel(
   };
 
   const onDispatchClick = async (): Promise<void> => {
+    const generation = authGeneration;
     const slug = repoInput.value.trim();
     const parsedRepo = parseRepoSlug(slug);
     if (!parsedRepo) {
@@ -1004,11 +1016,17 @@ export function mountGitHubDispatchPanel(
           publish_preview: publishPreviewInput.checked,
         },
       });
+      if (unmounted || generation !== authGeneration || !client.hasToken()) {
+        return;
+      }
       setStatus(
         `Dispatched ${result.workflowId} on ${result.owner}/${result.repo}@${result.ref}.`,
       );
       options.onDispatched?.(result);
     } catch (err) {
+      if (unmounted || generation !== authGeneration) {
+        return;
+      }
       setStatus(err instanceof Error ? err.message : 'Workflow dispatch failed.', true);
     }
   };
@@ -1025,6 +1043,8 @@ export function mountGitHubDispatchPanel(
     renderRuns,
     setStatus,
     unmount: () => {
+      unmounted = true;
+      authGeneration += 1;
       connectButton.removeEventListener('click', onConnectClick);
       disconnectButton.removeEventListener('click', onDisconnectClick);
       dispatchButton.removeEventListener('click', onDispatchClick);
