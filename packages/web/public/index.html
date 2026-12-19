@@ -4091,16 +4091,19 @@
       }
       const daemonClient = nativeBuildStudio && nativeBuildStudio.daemonClient;
       const daemonState = daemonClient ? daemonClient.getState() : null;
+      let socket;
       if (daemonClient && daemonState && daemonState.hasToken && daemonState.baseUrl) {
-        ws = daemonClient.createWebSocket('/ws?encoding=binary');
+        socket = daemonClient.createWebSocket('/ws?encoding=binary');
       } else {
         const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-        ws = new WebSocket(`${proto}${location.host}/ws?encoding=binary`);
+        socket = new WebSocket(`${proto}${location.host}/ws?encoding=binary`);
       }
-      ws.binaryType = 'arraybuffer';
+      ws = socket;
+      socket.binaryType = 'arraybuffer';
       const wsPill = document.getElementById('pill-ws');
 
-      ws.onopen = () => {
+      socket.onopen = () => {
+        if (socket !== ws) return;
         wsReconnectAttempts = 0;
         if (wsPill) {
           wsPill.textContent = 'WS: Connected';
@@ -4108,7 +4111,8 @@
         }
       };
 
-      ws.onclose = () => {
+      socket.onclose = () => {
+        if (socket !== ws) return;
         if (wsPill) {
           wsPill.textContent = 'WS: Reconnecting...';
           wsPill.className = 'pill';
@@ -4123,7 +4127,8 @@
         }
       };
 
-      ws.onmessage = (ev) => {
+      socket.onmessage = (ev) => {
+        if (socket !== ws) return;
         let msg = null;
         try {
           msg = decodeWebSocketMessage(ev.data);
