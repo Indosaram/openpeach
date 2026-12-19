@@ -5230,7 +5230,12 @@
     ) {
       remoteConsoleStudio = window.OpenPeachBrowserRuntime.mountStudioRemoteConsole({
         autoConnect: !IS_STATIC_MODE,
-        previewHubAutoLoad: true,
+        previewHubAutoLoad:
+          !IS_STATIC_MODE ||
+          Boolean(
+            new URLSearchParams(window.location.search).get('manifest') ||
+            (window.__OPENPEACH_CONSOLE_CONFIG__ && window.__OPENPEACH_CONSOLE_CONFIG__.manifestUrl)
+          ),
         onDaemonConnected: (daemonState) => {
           window.__OPENPEACH_STATE__.daemon = daemonState;
           if (!IS_STATIC_MODE && (!ws || ws.readyState === WebSocket.CLOSED)) {
