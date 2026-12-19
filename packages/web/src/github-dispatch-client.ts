@@ -854,8 +854,8 @@ export function mountGitHubDispatchPanel(
   const deviceInput = doc.createElement('input');
   deviceInput.type = 'text';
   deviceInput.className = 'gh-dispatch-device';
-  deviceInput.placeholder = 'iphone-16-pro';
-  deviceInput.value = options.defaultDevice ?? 'iphone-16-pro';
+  deviceInput.placeholder = 'iphone-17-pro';
+  deviceInput.value = options.defaultDevice ?? 'iphone-17-pro';
   formRow.appendChild(deviceInput);
 
   const backendInput = doc.createElement('input');

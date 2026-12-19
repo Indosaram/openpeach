@@ -295,6 +295,9 @@ function createFullStudioStubDocument() {
   register('button', 'btn-native-remote-test');
   const remoteTestStatus = register('span', 'native-remote-test-status');
   remoteTestStatus.hidden = true;
+  register('input', 'native-remote-job-id');
+  const btnRemoteAttach = register('button', 'btn-native-remote-attach');
+  btnRemoteAttach.disabled = true;
   register('button', 'btn-native-recheck');
 
   register('button', 'btn-native-build-run');
@@ -1160,6 +1163,124 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
     expect(copiedTexts[1]).toBe('openpeach worker --port 7777');
     expect(btn2.dataset.copied).toBe('true');
     expect(btn2.textContent).toBe('Copied');
+
+    studio.dispose();
+  });
+
+  test('Direct BYO Worker Job ID attach streams NDJSON, loads screenshot artifact, sanitizes token, and wires DOM controls', async () => {
+    // 1. Verify index.html declares the attach DOM controls
+    const indexHtml = fs.readFileSync(
+      path.join(REPO_ROOT, 'packages/web/public/index.html'),
+      'utf8'
+    );
+    expect(indexHtml).toContain('id="native-remote-job-id"');
+    expect(indexHtml).toContain('id="btn-native-remote-attach"');
+
+    // 2. Wire mounted studio with offline daemon + DirectWorkerClient mock
+    const secretToken = 'op_direct_attach_secret_xyz987';
+    const sessionStorage = createMockStorage();
+    const calls: string[] = [];
+
+    const directFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      calls.push(url);
+      if (url.endsWith('/v1/jobs/job_attach_1')) {
+        return new Response(
+          JSON.stringify({
+            jobId: 'job_attach_1',
+            status: 'running',
+            artifacts: ['boot-screen.png'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/v1/jobs/job_attach_1/stream')) {
+        const lines = [
+          `${JSON.stringify({ type: 'phase', phase: 'build', message: 'Compiling on remote Mac' })}\n`,
+          `${JSON.stringify({ type: 'artifact', phase: 'capture', artifactName: 'boot-screen.png', message: 'Captured boot-screen.png' })}\n`,
+          `${JSON.stringify({
+            type: 'result',
+            phase: 'done',
+            message: 'Verification complete',
+            report: {
+              passed: true,
+              executionMode: 'remote',
+              totalDurationMs: 1234,
+              device: { name: 'iPhone 17 Pro' },
+              artifacts: { 'boot-screen.png': 'boot-screen.png' },
+            },
+          })}\n`,
+        ];
+        return new Response(createNdjsonStream(lines), {
+          status: 200,
+          headers: { 'Content-Type': 'application/x-ndjson' },
+        });
+      }
+      if (url.endsWith('/v1/jobs/job_attach_1/artifacts/boot-screen.png')) {
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' },
+        });
+      }
+      return new Response(JSON.stringify({ error: `Unauthorized ${secretToken}` }), {
+        status: 401,
+      });
+    };
+
+    const { doc, byId } = createFullStudioStubDocument();
+    const offlineDaemon = new DaemonClient({
+      env: { sessionStorage: createMockStorage() },
+      fetchImpl: async () => new Response('', { status: 500 }),
+    });
+    const directWorker = new DirectWorkerClient({
+      env: { sessionStorage },
+      fetchImpl: directFetch,
+      restoreFromSession: false,
+    });
+
+    const studio = mountNativeBuildStudio({
+      doc,
+      daemonClient: offlineDaemon,
+      directWorkerClient: directWorker,
+      autoConnect: false,
+    });
+
+    const remoteUrlInput = byId.get('native-remote-url')!;
+    const remoteTokenInput = byId.get('native-remote-token')!;
+    const remoteJobIdInput = byId.get('native-remote-job-id')!;
+    const btnRemoteAttach = byId.get('btn-native-remote-attach')!;
+
+    expect(btnRemoteAttach.disabled).toBe(true);
+
+    studio.controller.setBackend('remote');
+    remoteUrlInput.value = 'https://mac-mini.ts.net:7777';
+    remoteTokenInput.value = secretToken;
+    remoteUrlInput.dispatchEvent('input');
+    expect(btnRemoteAttach.disabled).toBe(true);
+
+    remoteJobIdInput.value = 'job_attach_1';
+    remoteJobIdInput.dispatchEvent('input');
+    expect(btnRemoteAttach.disabled).toBe(false);
+
+    // Trigger attach via button click
+    btnRemoteAttach.dispatchEvent('click');
+    await new Promise((r) => setTimeout(r, 30));
+
+    const st = studio.controller.getState();
+    expect(st.runStatus).toBe('passed');
+    expect(st.activeJobId).toBe('job_attach_1');
+    expect(st.logs.some((l) => l.message.includes('Compiling on remote Mac'))).toBe(true);
+    expect(calls.some((u) => u.endsWith('/v1/jobs/job_attach_1'))).toBe(true);
+    expect(calls.some((u) => u.endsWith('/v1/jobs/job_attach_1/stream'))).toBe(true);
+    expect(calls.some((u) => u.endsWith('/v1/jobs/job_attach_1/artifacts/boot-screen.png'))).toBe(true);
+    expect(st.screenshotUrl).toBeTruthy();
+
+    // Verify error sanitization never leaks direct worker token
+    await studio.controller.attachDirectWorkerJob('job_unauthorized');
+    const errState = studio.controller.getState();
+    expect(errState.runStatus).toBe('failed');
+    expect(errState.errorExcerpt).toBeTruthy();
+    expect(errState.errorExcerpt!).not.toContain(secretToken);
 
     studio.dispose();
   });

@@ -805,6 +805,192 @@ export class NativeBuildController {
     }
   }
 
+  private async loadDirectWorkerScreenshot(jobId: string, artifactName: string, signal: AbortSignal): Promise<void> {
+    try {
+      const blobUrl = await this.directWorkerClient.fetchArtifactBlobUrl(jobId, artifactName, signal);
+      if (this.state.activeJobId === jobId || this.state.report !== null) {
+        this.patchState({
+          screenshotUrl: blobUrl,
+          screenshotName: artifactName,
+        });
+      }
+    } catch {
+      // Non-fatal: screenshot preview is best-effort
+    }
+  }
+
+  /**
+   * Attaches directly to an existing remote BYO `openpeach worker` job without a local daemon,
+   * streaming NDJSON progress events, polling status, and loading screenshot artifacts.
+   */
+  async attachDirectWorkerJob(jobId: string): Promise<NativeVerifyReport | null> {
+    const trimmedJobId = jobId.trim();
+    if (!trimmedJobId) {
+      this.patchState({
+        runStatus: 'failed',
+        errorExcerpt: 'Enter a remote worker Job ID to attach.',
+      });
+      return null;
+    }
+    if (this.state.runStatus === 'running') {
+      return null;
+    }
+
+    const remoteUrl = this.state.remoteUrl.trim();
+    if (!remoteUrl) {
+      this.patchState({
+        runStatus: 'failed',
+        errorExcerpt: 'Enter a remote worker URL before attaching to a job.',
+      });
+      return null;
+    }
+
+    try {
+      this.directWorkerClient.configure(remoteUrl, this.remoteToken, { persist: true });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Invalid remote worker URL';
+      this.patchState({
+        runStatus: 'failed',
+        errorExcerpt: sanitizeTokenFromText(rawMsg, this.remoteToken),
+      });
+      return null;
+    }
+
+    const abort = new AbortController();
+    this.activeAbort = abort;
+
+    this.patchState({
+      runStatus: 'running',
+      activeJobId: trimmedJobId,
+      resolvedBackend: 'remote',
+      steps: { upload: 'done', build: 'active', launch: 'pending', grade: 'pending' },
+      elapsedMs: 0,
+      logs: [],
+      screenshotUrl: null,
+      screenshotName: null,
+      report: null,
+      errorExcerpt: null,
+    });
+    this.startTimer();
+
+    try {
+      // Verify job exists via authenticated GET /v1/jobs/:id before streaming
+      await this.directWorkerClient.getJobStatus(trimmedJobId, abort.signal);
+
+      let sawErrorEvent = false;
+      let lastErrorMsg: string | null = null;
+      let loadedScreenshot = false;
+
+      const report = await this.directWorkerClient.streamJob(
+        trimmedJobId,
+        (event) => {
+          const logs = this.appendLog(event);
+          let steps = this.state.steps;
+          const mappedStep = mapPhaseToStep(event.phase);
+          if (mappedStep) {
+            steps = this.advanceStep(mappedStep);
+          }
+
+          if (event.type === 'artifact' && event.artifactName && isImageArtifactName(event.artifactName)) {
+            loadedScreenshot = true;
+            void this.loadDirectWorkerScreenshot(trimmedJobId, event.artifactName, abort.signal);
+          }
+
+          if (event.type === 'error') {
+            sawErrorEvent = true;
+            lastErrorMsg = sanitizeTokenFromText(event.message, this.remoteToken);
+            steps = this.markActiveStepError();
+          }
+
+          this.patchState({
+            logs,
+            steps,
+            elapsedMs: Date.now() - this.runStartedAtMs,
+            errorExcerpt: event.type === 'error' ? lastErrorMsg : this.state.errorExcerpt,
+          });
+        },
+        abort.signal
+      );
+
+      this.stopTimer();
+      const finalElapsed = report?.totalDurationMs ?? Date.now() - this.runStartedAtMs;
+
+      if (!loadedScreenshot && report?.artifacts) {
+        const imageEntry = Object.keys(report.artifacts).find((k) => isImageArtifactName(k));
+        if (imageEntry) {
+          void this.loadDirectWorkerScreenshot(trimmedJobId, imageEntry, abort.signal);
+        }
+      }
+
+      if (report) {
+        const passed = Boolean(report.passed) && !sawErrorEvent;
+        const excerpt = !passed
+          ? sanitizeTokenFromText(
+              report.build?.stderrSnippet ||
+                report.logs?.crashes?.[0] ||
+                lastErrorMsg ||
+                'Remote worker verification failed.',
+              this.remoteToken
+            )
+          : null;
+        this.patchState({
+          runStatus: passed ? 'passed' : 'failed',
+          steps: passed ? this.markAllStepsDone() : this.markActiveStepError(),
+          elapsedMs: finalElapsed,
+          report,
+          errorExcerpt: excerpt,
+        });
+        return report;
+      }
+
+      if (sawErrorEvent) {
+        this.patchState({
+          runStatus: 'failed',
+          steps: this.markActiveStepError(),
+          elapsedMs: finalElapsed,
+          errorExcerpt: lastErrorMsg || 'Remote worker job failed.',
+        });
+        return null;
+      }
+
+      this.patchState({
+        runStatus: 'passed',
+        steps: this.markAllStepsDone(),
+        elapsedMs: finalElapsed,
+      });
+      return null;
+    } catch (err) {
+      this.stopTimer();
+      const isAbort =
+        abort.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      if (isAbort) {
+        this.patchState({
+          runStatus: 'cancelled',
+          elapsedMs: Date.now() - this.runStartedAtMs,
+          errorExcerpt: 'Remote job stream cancelled.',
+        });
+        return null;
+      }
+      const message = sanitizeTokenFromText(
+        err instanceof Error ? err.message : String(err),
+        this.remoteToken
+      );
+      this.patchState({
+        runStatus: 'failed',
+        steps: this.markActiveStepError(),
+        elapsedMs: Date.now() - this.runStartedAtMs,
+        errorExcerpt: message,
+      });
+      return null;
+    } finally {
+      if (this.activeAbort === abort) {
+        this.activeAbort = null;
+      }
+    }
+  }
+
   /**
    * Starts a native iOS build/verify job against the connected daemon and
    * consumes the live NDJSON event stream until completion, failure, or cancellation.
@@ -1075,6 +1261,8 @@ export function mountNativeBuildStudio(
   const btnRemoteDelete = byId<HTMLButtonElement>('btn-native-remote-delete');
   const btnRemoteTest = byId<HTMLButtonElement>('btn-native-remote-test');
   const remoteTestStatusEl = byId<HTMLElement>('native-remote-test-status');
+  const remoteJobIdInput = byId<HTMLInputElement>('native-remote-job-id');
+  const btnRemoteAttach = byId<HTMLButtonElement>('btn-native-remote-attach');
   const btnRecheck = byId<HTMLButtonElement>('btn-native-recheck');
 
   const btnRun = byId<HTMLButtonElement>('btn-native-build-run');
@@ -1263,6 +1451,14 @@ export function mountNativeBuildStudio(
       remoteTestStatusEl.hidden = !state.remoteTestMessage;
       // Strict textContent rendering (never innerHTML)
       remoteTestStatusEl.textContent = state.remoteTestMessage ?? '';
+    }
+    if (btnRemoteAttach) {
+      const hasJobId = Boolean(remoteJobIdInput?.value.trim());
+      const canAttach =
+        state.runStatus !== 'running' &&
+        state.remoteUrl.trim().length > 0 &&
+        hasJobId;
+      btnRemoteAttach.disabled = !canAttach;
     }
     if (btnRecheck) {
       btnRecheck.disabled = !daemon.hasToken || daemon.status === 'connecting';
@@ -1481,6 +1677,31 @@ export function mountNativeBuildStudio(
 
   on(btnRemoteTest, 'click', () => {
     void controller.testRemoteConnection();
+  });
+
+  const syncRemoteAttachDisabled = () => {
+    if (!btnRemoteAttach) return;
+    const st = controller.getState();
+    btnRemoteAttach.disabled =
+      st.runStatus === 'running' ||
+      st.remoteUrl.trim().length === 0 ||
+      !(remoteJobIdInput?.value.trim());
+  };
+
+  on(remoteJobIdInput, 'input', () => {
+    syncRemoteAttachDisabled();
+  });
+
+  on(remoteJobIdInput, 'keydown', (ev) => {
+    const ke = ev as KeyboardEvent;
+    if (ke.key === 'Enter' && btnRemoteAttach && !btnRemoteAttach.disabled) {
+      ke.preventDefault?.();
+      void controller.attachDirectWorkerJob(remoteJobIdInput?.value ?? '');
+    }
+  });
+
+  on(btnRemoteAttach, 'click', () => {
+    void controller.attachDirectWorkerJob(remoteJobIdInput?.value ?? '');
   });
 
   on(btnRecheck, 'click', () => {

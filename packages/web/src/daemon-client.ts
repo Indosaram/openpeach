@@ -1187,6 +1187,34 @@ export class DirectWorkerClient {
     }
     return `${this.baseUrl}/v1/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(name)}`;
   }
+
+  /**
+   * Fetches an authenticated worker artifact and returns an object/data URL for previewing.
+   */
+  async fetchArtifactBlobUrl(
+    jobId: string,
+    name: string,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const { token } = this.requireConfig();
+    const url = this.getArtifactUrl(jobId, name);
+    const resp = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: this.authHeaders(),
+      signal,
+    });
+    if (!resp.ok) {
+      throw new DaemonRequestError(
+        sanitizeTokenFromText(`Worker artifact fetch failed (${resp.status})`, token),
+        resp.status
+      );
+    }
+    const blob = await resp.blob();
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      return URL.createObjectURL(blob);
+    }
+    return url;
+  }
 }
 
 export function createDirectWorkerClient(

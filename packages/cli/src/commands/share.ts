@@ -665,13 +665,6 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
     hostname: host,
     port,
     fetch(req) {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        return new Response('Method Not Allowed', {
-          status: 405,
-          headers: { Allow: 'GET, HEAD' },
-        });
-      }
-
       const rawPath = extractRawPathname(req.url);
       if (hasPathTraversalPayload(rawPath)) {
         return new Response('Bad Request: path traversal is not allowed', {
@@ -698,11 +691,30 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
       }
 
       if (servedManifestJson !== null && decodedPath === `/${PREVIEW_MANIFEST_FILENAME}`) {
+        const manifestCorsHeaders: Record<string, string> = {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+          'Access-Control-Allow-Headers': 'Accept, Cache-Control',
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+        };
+        if (req.headers.get('access-control-request-private-network') === 'true') {
+          manifestCorsHeaders['Access-Control-Allow-Private-Network'] = 'true';
+        }
+        if (req.method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: manifestCorsHeaders });
+        }
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          return new Response('Method Not Allowed', {
+            status: 405,
+            headers: { Allow: 'GET, HEAD, OPTIONS', ...manifestCorsHeaders },
+          });
+        }
         const manifestHeaders: Record<string, string> = {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': NO_CACHE_CONTROL,
           'X-Content-Type-Options': 'nosniff',
           'Content-Length': String(Buffer.byteLength(servedManifestJson, 'utf8')),
+          ...manifestCorsHeaders,
         };
         if (coopCoep) {
           manifestHeaders['Cross-Origin-Opener-Policy'] = 'same-origin';
@@ -712,6 +724,13 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
           return new Response(null, { status: 200, headers: manifestHeaders });
         }
         return new Response(servedManifestJson, { status: 200, headers: manifestHeaders });
+      }
+
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return new Response('Method Not Allowed', {
+          status: 405,
+          headers: { Allow: 'GET, HEAD' },
+        });
       }
 
       if (decodedPath === '/' || decodedPath === mountPathNoSlash) {

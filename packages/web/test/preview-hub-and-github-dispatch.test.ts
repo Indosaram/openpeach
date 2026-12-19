@@ -883,4 +883,26 @@ describe('GitHubDispatchClient, PKCE Helpers & mountGitHubDispatchPanel', () => 
 
     panel.unmount();
   });
+
+  test('defaults workflow_dispatch device input to iphone-17-pro matching init-ci.ts choices', () => {
+    const session = createMockStorage();
+    const client = new GitHubDispatchClient({
+      storage: session,
+      fetchImpl: async () => new Response('', { status: 204 }),
+    });
+    const doc = new StubDocument();
+    const root = doc.createElement('div');
+    const panel = mountGitHubDispatchPanel({
+      client,
+      root: root as unknown as HTMLElement,
+      doc: doc as unknown as Document,
+    });
+
+    const inputs = findNodesByTag(root, 'input');
+    const deviceInput = inputs.find((el) => el.placeholder === 'iphone-17-pro');
+    expect(deviceInput).toBeDefined();
+    expect(deviceInput!.value).toBe('iphone-17-pro');
+
+    panel.unmount();
+  });
 });

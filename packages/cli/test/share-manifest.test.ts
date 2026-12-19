@@ -490,6 +490,8 @@ describe('openpeach share --serve --update-manifest', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toBe('application/json; charset=utf-8');
     expect(res.headers.get('cache-control')).toBe(NO_CACHE_CONTROL);
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    expect(res.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
 
     const parsed = parsePreviewManifest(await res.json());
     expect(parsed.version).toBe(PREVIEW_MANIFEST_VERSION);
@@ -502,11 +504,26 @@ describe('openpeach share --serve --update-manifest', () => {
     expect(parsed.previews[0]!.pixelDiffPct).toBe(0.04);
     expect(parsed.previews[0]!.url).toBe('/previews/local-serve-manifest/');
 
-    // HEAD also works
+    // HEAD also works with CORS headers
     const headRes = await fetch(running.manifestUrl!, { method: 'HEAD' });
     expect(headRes.status).toBe(200);
     expect(headRes.headers.get('cache-control')).toBe(NO_CACHE_CONTROL);
+    expect(headRes.headers.get('access-control-allow-origin')).toBe('*');
     expect(await headRes.text()).toBe('');
+
+    // OPTIONS preflight (including Private Network Access) works for cross-origin Studio consoles
+    const optRes = await fetch(running.manifestUrl!, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://studio.openpeach.dev',
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Private-Network': 'true',
+      },
+    });
+    expect(optRes.status).toBe(204);
+    expect(optRes.headers.get('access-control-allow-origin')).toBe('*');
+    expect(optRes.headers.get('access-control-allow-methods')).toContain('GET');
+    expect(optRes.headers.get('access-control-allow-private-network')).toBe('true');
 
     running.stop();
   });
