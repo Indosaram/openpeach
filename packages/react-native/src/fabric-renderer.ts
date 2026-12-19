@@ -568,7 +568,9 @@ function getEnrichedFabricScene(container: FabricContainer): SceneNode | null {
     (container as { needsNativePropsCommit?: boolean }).needsNativePropsCommit = false;
     container.ui.completeRoot(container.rootTag, container.lastCommittedNodes);
   }
-  const scene = (container.bridge.toSceneInput() as unknown as SceneNode) ?? null;
+  const rootId = container.bridge.getRootLayerIdForRootTag(container.rootTag);
+  if (rootId === undefined) return null;
+  const scene = (container.bridge.toSceneInput({ rootId }) as unknown as SceneNode) ?? null;
   if (!scene || !container.lastCommittedNodes) return scene;
   const sceneChildren = scene.children ?? [];
   const fabricChildren = container.lastCommittedNodes.filter(
