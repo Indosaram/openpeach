@@ -207,6 +207,17 @@ export function normalizeReplayUrl(rawUrl: string): string {
   }
 }
 
+/** One `installGlobalFetch` call, linked to the install stacked directly on top of it. */
+interface GlobalFetchInstall {
+  readonly interceptor: typeof fetch;
+  /** The fetch this install replaced; restored when it is unlinked while on top. */
+  previous: typeof fetch;
+  successor: GlobalFetchInstall | null;
+}
+
+/** Unrestored installs keyed by their interceptor, so a new install can find the one it covers. */
+const activeGlobalFetchInstalls = new WeakMap<typeof fetch, GlobalFetchInstall>();
+
 export class NetworkReplayTape {
   private readonly entries = new Map<string, NetworkReplayEntry>();
   /** `method url` -> keys of every entry recorded for that request line. */
@@ -433,19 +444,36 @@ export class NetworkReplayTape {
 
   /**
    * Installs this replay tape on `globalThis.fetch` (strict offline mode by default)
-   * and returns a restore function that reinstates the original `globalThis.fetch`.
+   * and returns a restore function that reinstates the `globalThis.fetch` that was
+   * current at install time. Restores may run in any order: restoring an install that
+   * another install sits on top of hands its previous fetch to that successor instead
+   * of reassigning `globalThis.fetch`, and a fetch assigned outside the tape is kept.
    */
   installGlobalFetch(options: ReplayFetchOptions = {}): () => void {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = this.createFetch({
-      strict: options.strict ?? !options.fallbackFetch,
-      ...options,
-    });
+    const install: GlobalFetchInstall = {
+      interceptor: this.createFetch({
+        strict: options.strict ?? !options.fallbackFetch,
+        ...options,
+      }),
+      previous: globalThis.fetch,
+      successor: null,
+    };
+    const predecessor = activeGlobalFetchInstalls.get(install.previous);
+    if (predecessor) predecessor.successor = install;
+    activeGlobalFetchInstalls.set(install.interceptor, install);
+    globalThis.fetch = install.interceptor;
+
     let restored = false;
     return () => {
-      if (!restored) {
-        globalThis.fetch = originalFetch;
-        restored = true;
+      if (restored) return;
+      restored = true;
+      activeGlobalFetchInstalls.delete(install.interceptor);
+      const below = activeGlobalFetchInstalls.get(install.previous);
+      if (below?.successor === install) below.successor = install.successor;
+      if (install.successor) {
+        install.successor.previous = install.previous;
+      } else if (globalThis.fetch === install.interceptor) {
+        globalThis.fetch = install.previous;
       }
     };
   }
