@@ -3561,11 +3561,14 @@ export async function createBrowserC3DemoRuntime(options?: {
   ): Promise<void> {
     locationPermission = nextPerm;
     if (nextPerm === 'denied') {
+      let deniedMessage: string | null = null;
       try {
         await ExpoLocation.getCurrentPositionAsync();
       } catch (err) {
-        locationError = err instanceof Error ? err.message : 'Location permission denied';
+        deniedMessage = err instanceof Error ? err.message : 'Location permission denied';
       }
+      if (disposed || locationPermission !== 'denied') return;
+      if (deniedMessage !== null) locationError = deniedMessage;
       emitFrame();
     } else {
       locationError = null;
