@@ -18,8 +18,12 @@
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -89,6 +93,8 @@ interface CollectedFile {
   fullPath: string;
   size: number;
   mode: number;
+  dev: number;
+  ino: number;
 }
 
 interface ValidatedTarEntry {
@@ -180,6 +186,8 @@ function collectProjectFiles(
           fullPath,
           size: stat.size,
           mode: (stat.mode & 0o111) !== 0 ? 0o755 : 0o644,
+          dev: stat.dev,
+          ino: stat.ino,
         });
       }
     }
@@ -188,6 +196,37 @@ function collectProjectFiles(
   walk(rootDir, '');
   collected.sort((a, b) => compareCodePoint(a.relPosix, b.relPosix));
   return collected;
+}
+
+/**
+ * Reads the exact regular file the scan lstat'ed. Opening with O_NOFOLLOW and comparing the fd's
+ * dev/ino stops a path swapped for a symlink (or another file) from packing content from outside
+ * the project, and the size check keeps the buffer and maxUncompressedBytes sized from the scan.
+ */
+function readCollectedFile(file: CollectedFile): Buffer {
+  const changed = (detail: string) =>
+    new Error(`File "${file.relPosix}" changed while packing (${detail}); retry once writes settle`);
+
+  let fd: number;
+  try {
+    fd = openSync(file.fullPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ELOOP') throw changed('replaced by a symlink');
+    throw err;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.dev !== file.dev || stat.ino !== file.ino) {
+      throw changed('replaced by a different file');
+    }
+    const bytes = readFileSync(fd);
+    if (bytes.byteLength !== file.size) {
+      throw changed(`${file.size} -> ${bytes.byteLength} bytes`);
+    }
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -348,14 +387,7 @@ export async function packFilteredProjectArchive(
   let offset = 0;
 
   for (const file of files) {
-    const fileBytes = readFileSync(file.fullPath);
-    // Sizes come from the earlier lstat; a file rewritten since then would overflow the preallocated
-    // buffer or leave stale sizes in the result, and would bypass maxUncompressedBytes.
-    if (fileBytes.byteLength !== file.size) {
-      throw new Error(
-        `File "${file.relPosix}" changed while packing (${file.size} -> ${fileBytes.byteLength} bytes); retry once writes settle`,
-      );
-    }
+    const fileBytes = readCollectedFile(file);
     const header = buildUstarHeader(file.relPosix, fileBytes.byteLength, file.mode);
     tarBuffer.set(header, offset);
     offset += TAR_BLOCK_SIZE;

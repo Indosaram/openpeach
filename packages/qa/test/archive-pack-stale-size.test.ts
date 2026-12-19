@@ -3,19 +3,28 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, mock, test } from 'bun:test';
 
+const realOpenSync = realFs.openSync;
 const realReadFileSync = realFs.readFileSync;
 let rewriteBeforeRead: { filePath: string; contents: string } | null = null;
 
+function rewriteIfTargeted(file: unknown): void {
+  const target = rewriteBeforeRead;
+  if (target && file === target.filePath) {
+    rewriteBeforeRead = null;
+    realFs.writeFileSync(target.filePath, target.contents);
+  }
+}
+
 // The filesystem is the boundary: an external writer (editor, bundler) rewrites a project file
-// after packFilteredProjectArchive has lstat'ed it but before it reads the bytes.
+// after packFilteredProjectArchive has lstat'ed it but before it opens or reads the bytes.
 mock.module('node:fs', () => ({
   ...realFs,
+  openSync: (...args: Parameters<typeof realFs.openSync>) => {
+    rewriteIfTargeted(args[0]);
+    return realOpenSync(...args);
+  },
   readFileSync: (...args: Parameters<typeof realFs.readFileSync>) => {
-    const target = rewriteBeforeRead;
-    if (target && args[0] === target.filePath) {
-      rewriteBeforeRead = null;
-      realFs.writeFileSync(target.filePath, target.contents);
-    }
+    rewriteIfTargeted(args[0]);
     return realReadFileSync(...args);
   },
 }));
