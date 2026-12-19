@@ -494,6 +494,10 @@ export class AndroidJvmWorker {
    * Ensures the precompiled runtime host JAR exists and the persistent JVM worker is running.
    */
   async ensureReady(): Promise<string> {
+    if (this.stopping) {
+      throw new Error('Android JVM worker stopped');
+    }
+
     if (!this.hostJarPath || !fs.existsSync(this.hostJarPath)) {
       const jarRes = await ensureRuntimeHostJar({
         cacheRoot: this.cacheRoot,
@@ -501,6 +505,10 @@ export class AndroidJvmWorker {
         compileTimeoutMs: this.compileTimeoutMs,
       });
       this.hostJarPath = jarRes.jarPath;
+    }
+
+    if (this.stopping) {
+      throw new Error('Android JVM worker stopped');
     }
 
     if (!this.isRunning()) {
@@ -511,7 +519,9 @@ export class AndroidJvmWorker {
   }
 
   private spawnJvmProcess(hostJar: string): void {
-    this.stopping = false;
+    if (this.stopping) {
+      throw new Error('Android JVM worker stopped');
+    }
     this.lineBuffer = '';
     this.stderrLines = [];
 
@@ -785,6 +795,17 @@ export class AndroidJvmWorker {
       }
 
       // 5. Hot-swap URLClassLoader inside persistent JVM worker
+      if (this.stopping) {
+        this.safeRemoveDir(versionDir);
+        return {
+          ok: false,
+          phase: 'evaluate',
+          error: 'Android JVM worker stopped',
+          compileMs,
+          evalMs: 0,
+          changedFile,
+        };
+      }
       const evalStart = performance.now();
       let rpcRes: Record<string, unknown>;
       try {
