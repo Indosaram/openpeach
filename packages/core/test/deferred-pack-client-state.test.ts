@@ -175,4 +175,49 @@ describe('DeferredPackLoader state-machine invariants', () => {
     await loader.fetchChunk('font:Inter.ttf');
     expect(packCalls).toBe(2);
   });
+
+  test('concurrent loadManifest(forceRefresh) does not let an older slower response overwrite a newer manifest', async () => {
+    const v1Bytes = new TextEncoder().encode('v1-body');
+    const v2Bytes = new TextEncoder().encode('v2-body');
+    const v1Manifest = await makeManifest('v1', '1111aaaa', v1Bytes);
+    const v2Manifest = await makeManifest('v2', '2222bbbb', v2Bytes);
+
+    const req1Gate = createDeferred<Response>();
+    const req2Gate = createDeferred<Response>();
+    let manifestCall = 0;
+
+    const fetchImpl: typeof fetch = Object.assign(
+      async (): Promise<Response> => {
+        manifestCall += 1;
+        return manifestCall === 1 ? req1Gate.promise : req2Gate.promise;
+      },
+      { preconnect: () => {} }
+    );
+
+    const loader = new DeferredPackLoader({ fetchImpl });
+
+    // Launch req1 first, then req2 concurrently
+    const p1 = loader.loadManifest({ forceRefresh: true });
+    const p2 = loader.loadManifest({ forceRefresh: true });
+
+    // req2 finishes FIRST with newer v2 manifest
+    req2Gate.resolve(
+      new Response(JSON.stringify(v2Manifest), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+    await p2;
+    expect(loader.getManifest()?.manifestSha256).toBe('2222bbbb');
+
+    // req1 finishes LATE with older v1 manifest — must NOT regress loader.getManifest() back to v1!
+    req1Gate.resolve(
+      new Response(JSON.stringify(v1Manifest), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+    await p1;
+    expect(loader.getManifest()?.manifestSha256).toBe('2222bbbb');
+  });
 });
