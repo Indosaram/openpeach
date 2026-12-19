@@ -10,7 +10,10 @@ import {
   measureText,
   measureTextWithSkia,
   renderSceneWithSkia,
+  renderSwiftUISceneWithSkia,
+  setTextMeasurer,
   type SceneNodeInput,
+  type TextMeasurer,
 } from '../src/index.ts';
 import { resolveDevicePreset } from '../src/device-presets.ts';
 import { continuousRoundedRectCommands } from '../src/skia-renderer.ts';
@@ -462,5 +465,54 @@ describe('continuous corners match iOS 27.2', () => {
     const circularPill = screen('caCircularPill');
     expect(await renderedEdges(circularPill, 'circular')).toBeLessThan(0.2);
     expect(await renderedEdges(circularPill, 'continuous')).toBeGreaterThan(0.5);
+  });
+});
+
+describe('installSkiaTextMeasurer restore', () => {
+  const callerMeasurer: TextMeasurer = () => ({ width: 7, height: 7, lines: ['x'] });
+  const wideRatio = () =>
+    measureText('WWWWWW', { fontFamily: 'SF Pro', fontSize: 20 }).width /
+    measureText('iiiiii', { fontFamily: 'SF Pro', fontSize: 20 }).width;
+
+  test('renderSwiftUISceneWithSkia leaves the caller-installed measurer in place', async () => {
+    setTextMeasurer(callerMeasurer);
+    try {
+      await renderSwiftUISceneWithSkia(
+        { resolveImage: () => null },
+        { type: 'Text', text: 'Hello', style: { fontSize: 17 } },
+        { mapTileCacheDir: '/tmp/openpeach-unused-map-cache' }
+      );
+      expect(getTextMeasurer()).toBe(callerMeasurer);
+    } finally {
+      setTextMeasurer(null);
+    }
+  });
+
+  test('overlapping installs keep Skia metrics until the last one restores the caller measurer', async () => {
+    setTextMeasurer(callerMeasurer);
+    try {
+      const [restoreA, restoreB] = await Promise.all([installSkiaTextMeasurer(), installSkiaTextMeasurer()]);
+      restoreA();
+      expect(wideRatio()).toBeGreaterThan(2);
+      restoreA();
+      expect(wideRatio()).toBeGreaterThan(2);
+      restoreB();
+      expect(getTextMeasurer()).toBe(callerMeasurer);
+    } finally {
+      setTextMeasurer(null);
+    }
+  });
+
+  test('a caller replacing the measurer ends the Skia scope of an install that is never cleaned up', async () => {
+    await installSkiaTextMeasurer();
+    setTextMeasurer(callerMeasurer);
+    try {
+      const restore = await installSkiaTextMeasurer();
+      expect(wideRatio()).toBeGreaterThan(2);
+      restore();
+      expect(getTextMeasurer()).toBe(callerMeasurer);
+    } finally {
+      setTextMeasurer(null);
+    }
   });
 });
