@@ -344,6 +344,8 @@ export class SwiftDataHostStore {
       dynamicImport('node:os'),
       dynamicImport('node:path'),
     ]);
+    // close() may run while the modules load; a closed store must not create or open the file.
+    if (this.closed) return;
 
     let targetPath = this.sqlitePath;
     if (!targetPath) {
@@ -385,6 +387,10 @@ export class SwiftDataHostStore {
       req.onerror = () => reject(req.error ?? new Error(`Failed to open IndexedDB ${this.dbName}`));
     });
 
+    if (this.closed) {
+      db.close();
+      return;
+    }
     this.idbDb = db;
 
     // Hydrate mirror from persisted IndexedDB records
