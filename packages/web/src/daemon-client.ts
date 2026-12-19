@@ -1213,7 +1213,21 @@ export class DirectWorkerClient {
     if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
       return URL.createObjectURL(blob);
     }
-    return url;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const mime = blob.type || resp.headers.get('content-type') || 'application/octet-stream';
+    let base64 = '';
+    if (typeof Buffer !== 'undefined') {
+      base64 = Buffer.from(bytes).toString('base64');
+    } else if (typeof btoa === 'function') {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      base64 = btoa(bin);
+    } else {
+      throw new DaemonRequestError('Unable to materialize authenticated artifact URL in this environment', 0);
+    }
+    return `data:${mime};base64,${base64}`;
   }
 }
 

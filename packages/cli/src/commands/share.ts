@@ -701,7 +701,14 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
           manifestCorsHeaders['Access-Control-Allow-Private-Network'] = 'true';
         }
         if (req.method === 'OPTIONS') {
-          return new Response(null, { status: 204, headers: manifestCorsHeaders });
+          return new Response(null, {
+            status: 204,
+            headers: {
+              ...manifestCorsHeaders,
+              Vary: 'Access-Control-Request-Private-Network',
+              'Cache-Control': 'no-store',
+            },
+          });
         }
         if (req.method !== 'GET' && req.method !== 'HEAD') {
           return new Response('Method Not Allowed', {

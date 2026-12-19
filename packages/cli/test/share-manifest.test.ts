@@ -524,6 +524,8 @@ describe('openpeach share --serve --update-manifest', () => {
     expect(optRes.headers.get('access-control-allow-origin')).toBe('*');
     expect(optRes.headers.get('access-control-allow-methods')).toContain('GET');
     expect(optRes.headers.get('access-control-allow-private-network')).toBe('true');
+    expect(optRes.headers.get('vary')).toBe('Access-Control-Request-Private-Network');
+    expect(optRes.headers.get('cache-control')).toBe('no-store');
 
     running.stop();
   });

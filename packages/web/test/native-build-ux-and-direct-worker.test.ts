@@ -1199,8 +1199,8 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
           `${JSON.stringify({ type: 'phase', phase: 'build', message: 'Compiling on remote Mac' })}\n`,
           `${JSON.stringify({ type: 'artifact', phase: 'capture', artifactName: 'boot-screen.png', message: 'Captured boot-screen.png' })}\n`,
           `${JSON.stringify({
-            type: 'result',
-            phase: 'done',
+            type: 'complete',
+            phase: 'complete',
             message: 'Verification complete',
             report: {
               passed: true,
@@ -1268,6 +1268,7 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
 
     const st = studio.controller.getState();
     expect(st.runStatus).toBe('passed');
+    expect(st.report?.passed).toBe(true);
     expect(st.activeJobId).toBe('job_attach_1');
     expect(st.logs.some((l) => l.message.includes('Compiling on remote Mac'))).toBe(true);
     expect(calls.some((u) => u.endsWith('/v1/jobs/job_attach_1'))).toBe(true);
@@ -1283,5 +1284,68 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
     expect(errState.errorExcerpt!).not.toContain(secretToken);
 
     studio.dispose();
+  });
+
+  test('Direct BYO Worker attach fails explicitly on premature EOF without report and revokes prior blob URLs', async () => {
+    const revoked: string[] = [];
+    const origRevoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url);
+      if (typeof origRevoke === 'function') origRevoke(url);
+    };
+
+    try {
+      const directFetch: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith('/v1/jobs/job_eof')) {
+          return new Response(JSON.stringify({ jobId: 'job_eof', status: 'running' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/v1/jobs/job_eof/stream')) {
+          return new Response(
+            createNdjsonStream([
+              `${JSON.stringify({ type: 'artifact', phase: 'capture', artifactName: 'shot.png', message: 'shot' })}\n`,
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } }
+          );
+        }
+        if (url.endsWith('/v1/jobs/job_eof/artifacts/shot.png')) {
+          return new Response(new Uint8Array([137, 80, 78, 71]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      };
+
+      const offlineDaemon = new DaemonClient({
+        env: { sessionStorage: createMockStorage() },
+        fetchImpl: async () => new Response('', { status: 500 }),
+      });
+      const directWorker = new DirectWorkerClient({
+        env: { sessionStorage: createMockStorage() },
+        fetchImpl: directFetch,
+        restoreFromSession: false,
+      });
+      const controller = new NativeBuildController(offlineDaemon, directWorker);
+      controller.setBackend('remote');
+      controller.setRemoteConfig('https://mac-mini.ts.net:7777', 'tok_eof');
+
+      await controller.attachDirectWorkerJob('job_eof');
+      await new Promise((r) => setTimeout(r, 20));
+
+      const st = controller.getState();
+      expect(st.runStatus).toBe('failed');
+      expect(st.errorExcerpt).toBe('Remote worker stream ended without a verification report.');
+      const createdBlob = st.screenshotUrl;
+      expect(createdBlob?.startsWith('blob:')).toBe(true);
+
+      controller.dispose();
+      expect(revoked).toContain(createdBlob!);
+    } finally {
+      URL.revokeObjectURL = origRevoke;
+    }
   });
 });

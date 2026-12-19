@@ -791,15 +791,40 @@ export class NativeBuildController {
     return next;
   }
 
+  private revokeBlobUrl(url: string | null): void {
+    if (
+      url &&
+      url.startsWith('blob:') &&
+      typeof URL !== 'undefined' &&
+      typeof URL.revokeObjectURL === 'function'
+    ) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revocation errors in stub environments
+      }
+    }
+  }
+
+  private setScreenshotArtifact(jobId: string, artifactName: string, blobUrl: string, signal: AbortSignal): void {
+    if (signal.aborted || this.state.activeJobId !== jobId) {
+      this.revokeBlobUrl(blobUrl);
+      return;
+    }
+    const prev = this.state.screenshotUrl;
+    if (prev && prev !== blobUrl) {
+      this.revokeBlobUrl(prev);
+    }
+    this.patchState({
+      screenshotUrl: blobUrl,
+      screenshotName: artifactName,
+    });
+  }
+
   private async loadScreenshotArtifact(jobId: string, artifactName: string, signal: AbortSignal): Promise<void> {
     try {
       const blobUrl = await this.daemonClient.fetchArtifactBlobUrl(jobId, artifactName, signal);
-      if (this.state.activeJobId === jobId || this.state.report !== null) {
-        this.patchState({
-          screenshotUrl: blobUrl,
-          screenshotName: artifactName,
-        });
-      }
+      this.setScreenshotArtifact(jobId, artifactName, blobUrl, signal);
     } catch {
       // Non-fatal: screenshot preview is best-effort
     }
@@ -808,12 +833,7 @@ export class NativeBuildController {
   private async loadDirectWorkerScreenshot(jobId: string, artifactName: string, signal: AbortSignal): Promise<void> {
     try {
       const blobUrl = await this.directWorkerClient.fetchArtifactBlobUrl(jobId, artifactName, signal);
-      if (this.state.activeJobId === jobId || this.state.report !== null) {
-        this.patchState({
-          screenshotUrl: blobUrl,
-          screenshotName: artifactName,
-        });
-      }
+      this.setScreenshotArtifact(jobId, artifactName, blobUrl, signal);
     } catch {
       // Non-fatal: screenshot preview is best-effort
     }
@@ -858,6 +878,7 @@ export class NativeBuildController {
 
     const abort = new AbortController();
     this.activeAbort = abort;
+    this.revokeBlobUrl(this.state.screenshotUrl);
 
     this.patchState({
       runStatus: 'running',
@@ -954,9 +975,10 @@ export class NativeBuildController {
       }
 
       this.patchState({
-        runStatus: 'passed',
-        steps: this.markAllStepsDone(),
+        runStatus: 'failed',
+        steps: this.markActiveStepError(),
         elapsedMs: finalElapsed,
+        errorExcerpt: 'Remote worker stream ended without a verification report.',
       });
       return null;
     } catch (err) {
@@ -1178,6 +1200,7 @@ export class NativeBuildController {
   dispose(): void {
     this.stopTimer();
     this.activeAbort?.abort();
+    this.revokeBlobUrl(this.state.screenshotUrl);
     this.unsubDaemon();
     this.listeners.clear();
   }
