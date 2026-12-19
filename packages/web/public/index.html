@@ -1826,10 +1826,11 @@
       /* The wrapped topbar is several rows tall here, so it scrolls away instead of pinning. */
       .studio-topbar { position: static; height: auto; flex-wrap: wrap; padding: 10px 12px; gap: 8px; width: 100%; max-width: 100%; }
       .topbar-left, .topbar-center, .topbar-right { flex: 1 1 100%; max-width: 100%; }
-      .target-switcher { min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+      .target-switcher { min-width: 0; max-width: 100%; flex-wrap: wrap; height: auto; overflow-x: visible; }
       /* Wrap instead of scrolling: a scroll container would clip the absolutely positioned QR popover. */
       .collab-toolbar { min-width: 0; max-width: 100%; flex-wrap: wrap; height: auto; }
-      .topbar-right { margin-left: 0; flex-wrap: wrap; justify-content: flex-start; gap: 6px; }
+      .topbar-right { margin-left: 0; flex-wrap: wrap; justify-content: flex-start; gap: 6px; position: relative; }
+      .daemon-pairing-popover { left: 0; right: 0; width: auto; max-width: calc(100vw - 24px); }
       .stage { padding: 12px 12px 16px; max-width: 100%; }
       .status-strip { flex-wrap: wrap; justify-content: center; border-radius: var(--radius-lg); padding: 6px 8px; }
       .status-strip .pill { font-size: 12px; height: 26px; }
@@ -1840,9 +1841,11 @@
       .daemon-pair-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
       .icon-close-btn { width: 44px !important; height: 44px !important; }
       .sidebar button, .mock-drawer button, .native-build-drawer button,
-      .native-backend-btn, .daemon-popover-actions button,
+      .mock-chip, .native-backend-btn, .daemon-popover-actions button,
       details.workbench-details summary,
       input[type="text"], .daemon-field input, input[type="range"] { min-height: 44px; }
+      .mock-drawer button, .mock-chip { min-width: 44px; }
+      .mock-upload-row input[type="file"] { min-height: 44px; padding: 10px 0; }
       .device-selector-wrap select { background-position: calc(100% - 10px) 20px, calc(100% - 6px) 20px; }
       pre#a11y-tree, .pill, .target-status, .hmr-hud, .hmr-error-body, .badge, .section-title, .brand-version,
       .inspector-kv span, .inspector-kv strong, .inspector-path, .scrubber-meta,
@@ -4764,6 +4767,12 @@
         if (wsPill) {
           wsPill.textContent = 'Static Mode (Offline)';
           wsPill.className = 'pill ws-ok';
+        }
+        const noProjBadge = document.getElementById('daemon-no-project');
+        if (noProjBadge) {
+          noProjBadge.textContent = STATIC_CONFIG.appName
+            ? `${STATIC_CONFIG.appName} · Static Preview`
+            : 'Static Preview · Offline';
         }
         window.__OPENPEACH_STATE__.staticMode = true;
         window.__OPENPEACH_STATE__.previewId = STATIC_CONFIG.previewId || 'default';
