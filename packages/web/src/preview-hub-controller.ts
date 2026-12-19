@@ -232,6 +232,7 @@ export class PreviewHubController {
   private readonly explicitManifestUrl: string | null;
   private readonly listeners = new Set<PreviewHubListener>();
   private state: PreviewHubState;
+  private loadGeneration = 0;
 
   constructor(options: PreviewHubControllerOptions = {}) {
     this.env = options.env ?? getDefaultBrowserEnv();
@@ -311,6 +312,7 @@ export class PreviewHubController {
    * and `error = null`.
    */
   async load(): Promise<PreviewManifestV1 | null> {
+    const generation = ++this.loadGeneration;
     const target = this.resolveTarget();
     this.setState({
       loading: true,
@@ -327,6 +329,7 @@ export class PreviewHubController {
         },
       });
     } catch (err) {
+      if (generation !== this.loadGeneration) return null;
       if (target.source === 'fallback') {
         this.setState({
           available: false,
@@ -346,6 +349,8 @@ export class PreviewHubController {
       });
       return null;
     }
+
+    if (generation !== this.loadGeneration) return null;
 
     if (response.status === 404) {
       this.setState({
@@ -373,6 +378,7 @@ export class PreviewHubController {
     try {
       rawJson = await response.json();
     } catch {
+      if (generation !== this.loadGeneration) return null;
       this.setState({
         available: false,
         loading: false,
@@ -382,6 +388,8 @@ export class PreviewHubController {
       });
       return null;
     }
+
+    if (generation !== this.loadGeneration) return null;
 
     let manifest: PreviewManifestV1;
     try {
