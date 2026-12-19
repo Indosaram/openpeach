@@ -591,3 +591,238 @@ export async function uploadDirectoryToS3(options: S3UploadOptions): Promise<S3U
     uploaded,
   };
 }
+
+export interface S3GetObjectOptions {
+  bucket: string;
+  key: string;
+  endpoint?: string;
+  region?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+  now?: Date;
+}
+
+export interface S3GetObjectResult {
+  found: boolean;
+  body?: string;
+  etag?: string;
+}
+
+export interface S3PutObjectOptions {
+  bucket: string;
+  key: string;
+  body: Uint8Array | string;
+  contentType: string;
+  cacheControl?: string;
+  ifMatch?: string;
+  ifNoneMatch?: string;
+  endpoint?: string;
+  region?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
+  dryRun?: boolean;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+  now?: Date;
+}
+
+export interface S3PutObjectResult {
+  key: string;
+  url: string;
+  bytes: number;
+  etag?: string;
+  dryRun: boolean;
+}
+
+function resolveSingleObjectTarget(opts: {
+  bucket: string;
+  key: string;
+  endpoint?: string;
+  region?: string;
+  env?: Record<string, string | undefined>;
+}): {
+  env: Record<string, string | undefined>;
+  bucket: string;
+  key: string;
+  endpoint?: string;
+  region: string;
+  objectUrl: string;
+} {
+  const env = opts.env ?? process.env;
+  const bucket = opts.bucket?.trim();
+  if (!bucket) {
+    throw new S3UploadError('Missing required bucket name for S3/R2 request.');
+  }
+  if (!/^[a-zA-Z0-9._-]+$/.test(bucket)) {
+    throw new S3UploadError(`Invalid S3/R2 bucket name "${bucket}".`);
+  }
+
+  const key = opts.key?.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!key) {
+    throw new S3UploadError('Missing required object key for S3/R2 request.');
+  }
+
+  const endpoint = opts.endpoint?.trim() || env.OPENPEACH_S3_ENDPOINT?.trim() || undefined;
+  const isR2Endpoint = endpoint ? /\.r2\.cloudflarestorage\.com/i.test(endpoint) : false;
+  const region =
+    opts.region?.trim() ||
+    env.OPENPEACH_S3_REGION?.trim() ||
+    env.AWS_REGION?.trim() ||
+    (isR2Endpoint ? 'auto' : 'us-east-1');
+
+  const { objectUrl } = buildObjectUrl(bucket, key, region, endpoint);
+  return { env, bucket, key, endpoint, region, objectUrl };
+}
+
+export async function getObjectFromS3(opts: S3GetObjectOptions): Promise<S3GetObjectResult> {
+  const { env, key, region, objectUrl } = resolveSingleObjectTarget(opts);
+  const credentials = resolveS3Credentials({ ...opts, env });
+  const fetchImpl = opts.fetchImpl ?? fetch;
+
+  const signed = await signAwsV4Request({
+    method: 'GET',
+    url: objectUrl,
+    region,
+    service: 's3',
+    accessKeyId: credentials.accessKeyId,
+    secretAccessKey: credentials.secretAccessKey,
+    sessionToken: credentials.sessionToken,
+    now: opts.now,
+  });
+
+  let response: Response;
+  try {
+    response = await fetchImpl(objectUrl, {
+      method: 'GET',
+      headers: signed.headers,
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = redactSecrets(rawMsg, [
+      credentials.secretAccessKey,
+      credentials.sessionToken,
+    ]);
+    throw new S3UploadError(`S3/R2 GET network error for "${key}": ${safeMsg}`);
+  }
+
+  if (response.status === 404) {
+    return { found: false };
+  }
+
+  if (!response.ok) {
+    let bodySnippet = '';
+    try {
+      const text = await response.text();
+      bodySnippet = text.trim().slice(0, 300);
+    } catch {
+      // ignore body read error
+    }
+    const safeSnippet = redactSecrets(bodySnippet, [
+      credentials.secretAccessKey,
+      credentials.sessionToken,
+    ]);
+    const suffix = safeSnippet ? ` — ${safeSnippet}` : '';
+    throw new S3UploadError(
+      `S3/R2 GET failed for "${key}" with HTTP ${response.status} ${response.statusText}${suffix}`,
+      { statusCode: response.status },
+    );
+  }
+
+  const body = await response.text();
+  return {
+    found: true,
+    body,
+    etag: response.headers.get('etag') ?? undefined,
+  };
+}
+
+export async function putObjectToS3(opts: S3PutObjectOptions): Promise<S3PutObjectResult> {
+  const { env, key, region, objectUrl } = resolveSingleObjectTarget(opts);
+  const dryRun = Boolean(opts.dryRun);
+  const bodyBytes =
+    typeof opts.body === 'string' ? new TextEncoder().encode(opts.body) : opts.body;
+  const cacheControl = opts.cacheControl ?? NO_CACHE_CONTROL;
+
+  if (dryRun) {
+    return {
+      key,
+      url: objectUrl,
+      bytes: bodyBytes.byteLength,
+      dryRun: true,
+    };
+  }
+
+  const credentials = resolveS3Credentials({ ...opts, env });
+  const fetchImpl = opts.fetchImpl ?? fetch;
+
+  const headers: Record<string, string> = {
+    'Content-Type': opts.contentType,
+    'Cache-Control': cacheControl,
+  };
+  if (opts.ifMatch !== undefined) {
+    headers['If-Match'] = opts.ifMatch;
+  }
+  if (opts.ifNoneMatch !== undefined) {
+    headers['If-None-Match'] = opts.ifNoneMatch;
+  }
+
+  const signed = await signAwsV4Request({
+    method: 'PUT',
+    url: objectUrl,
+    region,
+    service: 's3',
+    accessKeyId: credentials.accessKeyId,
+    secretAccessKey: credentials.secretAccessKey,
+    sessionToken: credentials.sessionToken,
+    headers,
+    body: bodyBytes,
+    now: opts.now,
+  });
+
+  let response: Response;
+  try {
+    response = await fetchImpl(objectUrl, {
+      method: 'PUT',
+      headers: signed.headers,
+      body: bodyBytes,
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = redactSecrets(rawMsg, [
+      credentials.secretAccessKey,
+      credentials.sessionToken,
+    ]);
+    throw new S3UploadError(`S3/R2 PUT network error for "${key}": ${safeMsg}`);
+  }
+
+  if (!response.ok) {
+    let bodySnippet = '';
+    try {
+      const text = await response.text();
+      bodySnippet = text.trim().slice(0, 300);
+    } catch {
+      // ignore body read error
+    }
+    const safeSnippet = redactSecrets(bodySnippet, [
+      credentials.secretAccessKey,
+      credentials.sessionToken,
+    ]);
+    const suffix = safeSnippet ? ` — ${safeSnippet}` : '';
+    throw new S3UploadError(
+      `S3/R2 PUT failed for "${key}" with HTTP ${response.status} ${response.statusText}${suffix}`,
+      { statusCode: response.status },
+    );
+  }
+
+  return {
+    key,
+    url: objectUrl,
+    bytes: bodyBytes.byteLength,
+    etag: response.headers.get('etag') ?? undefined,
+    dryRun: false,
+  };
+}

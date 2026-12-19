@@ -236,6 +236,7 @@ export function evaluateOriginAndPna(
   req: Request,
   allowedOrigins: readonly string[],
   daemonPort: number,
+  allowedMethods: string = CORS_ALLOW_METHODS,
 ): OriginPnaEvaluation {
   const baseHeaders: Record<string, string> = {
     Vary: VARY_HEADER_VALUE,
@@ -266,11 +267,13 @@ export function evaluateOriginAndPna(
     return { allowed: false, headers: baseHeaders };
   }
 
+  const effectiveAllowMethods = allowedMethods.trim() || CORS_ALLOW_METHODS;
+
   const headers: Record<string, string> = {
     Vary: VARY_HEADER_VALUE,
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
-    'Access-Control-Allow-Methods': CORS_ALLOW_METHODS,
+    'Access-Control-Allow-Methods': effectiveAllowMethods,
   };
 
   const isPreflight = req.method.toUpperCase() === 'OPTIONS';

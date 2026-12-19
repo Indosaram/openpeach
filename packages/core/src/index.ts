@@ -606,4 +606,16 @@ export type {
   EmbeddedRuntimePack,
 } from './split-sdk-pack.ts';
 
+export {
+  PREVIEW_MANIFEST_VERSION,
+  PREVIEW_MANIFEST_FILENAME,
+  parsePreviewManifest,
+  upsertPreviewManifestEntry,
+} from './preview-manifest.ts';
+export type {
+  PreviewManifestEntry,
+  PreviewManifestV1,
+} from './preview-manifest.ts';
+
+
 

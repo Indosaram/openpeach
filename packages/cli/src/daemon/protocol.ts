@@ -41,6 +41,9 @@ export const DAEMON_ROUTES = {
   PROJECTS: '/api/daemon/projects',
   PROJECT_BY_ID: '/api/daemon/projects/:id',
   PROJECT_ACTIVATE: '/api/daemon/projects/:id/activate',
+  REMOTE_TEST: '/api/daemon/remote/test',
+  REMOTE_PROFILES: '/api/daemon/remote/profiles',
+  REMOTE_PROFILE_BY_ID: '/api/daemon/remote/profiles/:id',
   NATIVE_VERIFY: '/api/daemon/native-verify',
   NATIVE_VERIFY_JOB: '/api/daemon/native-verify/:jobId',
   NATIVE_VERIFY_STREAM: '/api/daemon/native-verify/:jobId/stream',
@@ -56,6 +59,7 @@ export interface DaemonCapabilities {
   localXcode: boolean;
   xenociBox: boolean;
   remoteWorkerConfigured: boolean;
+  xenociAuthHint?: 'env-token' | 'cli-installed' | 'missing';
 }
 
 export interface DaemonHealthResponse {
@@ -91,6 +95,44 @@ export interface DaemonRegisterProjectRequest {
 }
 
 // ---------------------------------------------------------------------------
+// Remote Worker Test & Profile DTOs
+// ---------------------------------------------------------------------------
+
+export interface DaemonRemoteTestRequest {
+  remoteUrl: string;
+  remoteToken?: string;
+  profileId?: string;
+}
+
+export interface DaemonRemoteTestResponse {
+  ok: boolean;
+  statusCode?: number;
+  protocolVersion?: number;
+  platform?: string;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface DaemonRemoteProfileSummary {
+  id: string;
+  name: string;
+  url: string;
+  hasToken: boolean;
+  updatedAt: string;
+}
+
+export interface DaemonRemoteProfileUpsertRequest {
+  id?: string;
+  name: string;
+  url: string;
+  token?: string;
+}
+
+export interface DaemonRemoteProfileListResponse {
+  profiles: DaemonRemoteProfileSummary[];
+}
+
+// ---------------------------------------------------------------------------
 // Native Verify Job DTOs
 // ---------------------------------------------------------------------------
 
@@ -101,6 +143,7 @@ export interface DaemonNativeVerifyStartRequest {
   device?: string;
   remoteUrl?: string;
   remoteToken?: string;
+  remoteProfileId?: string;
   profile?: boolean;
   deviceBuild?: boolean;
   allowNpx?: boolean;
