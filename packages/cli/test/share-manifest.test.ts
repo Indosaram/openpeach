@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, setSystemTime, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -528,5 +528,94 @@ describe('openpeach share --serve --update-manifest', () => {
     expect(optRes.headers.get('cache-control')).toBe('no-store');
 
     running.stop();
+  });
+});
+
+describe('openpeach share --upload --update-manifest — share ordering', () => {
+  const dummyCreds = {
+    accessKeyId: 'TESTKEYID1234567890',
+    secretAccessKey: 'test-secret-access-key-0123456789abcdef',
+  };
+
+  afterEach(() => {
+    setSystemTime();
+  });
+
+  test('a share that started earlier keeps the newer entry for the same previewId and sends no PUT', async () => {
+    const newer: PreviewManifestEntry = {
+      previewId: 'pr-7',
+      project: 'demo-app',
+      branch: 'feat/seven',
+      commitSha: 'bbbbbbb',
+      url: 'https://previews.example.com/previews/pr-7/index.html',
+      framework: 'react-native',
+      device: 'iphone-17-pro',
+      updatedAt: '2026-12-19T00:05:00.000Z',
+    };
+    const older: PreviewManifestEntry = { ...newer, commitSha: 'aaaaaaa', updatedAt: '2026-12-19T00:01:00.000Z' };
+    const storedBody = JSON.stringify({ version: PREVIEW_MANIFEST_VERSION, updatedAt: newer.updatedAt, previews: [newer] });
+    let manifestPuts = 0;
+    const mockFetch: typeof fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if ((init?.method ?? 'GET') === 'GET') {
+        return new Response(storedBody, { status: 200, headers: { ETag: '"v1"' } });
+      }
+      manifestPuts++;
+      return new Response(null, { status: 200, headers: { ETag: '"v2"' } });
+    }) as typeof fetch;
+
+    const res = await updateRemotePreviewManifest({
+      bucket: 'openpeach-previews',
+      endpoint: 'https://mock-r2.local',
+      entry: older,
+      ...dummyCreds,
+      fetchImpl: mockFetch,
+    });
+
+    expect(manifestPuts).toBe(0);
+    expect(res.supersededBy?.commitSha).toBe('bbbbbbb');
+    expect(res.manifest.previews.map((p) => p.commitSha)).toEqual(['bbbbbbb']);
+  });
+
+  test('stamps the manifest entry with the time the share started, not when its upload finished', async () => {
+    const startedAt = new Date('2026-12-19T00:01:00.000Z');
+    const uploadFinishedAt = new Date('2026-12-19T00:09:00.000Z');
+    let manifestBody = '';
+    const mockFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      const method = init?.method ?? 'GET';
+      if (!url.pathname.endsWith(`/${PREVIEW_MANIFEST_FILENAME}`)) {
+        setSystemTime(uploadFinishedAt);
+        return new Response(null, { status: 200, headers: { ETag: '"asset-etag"' } });
+      }
+      if (method === 'GET') {
+        return new Response('NoSuchKey', { status: 404 });
+      }
+      const raw = init?.body;
+      manifestBody = typeof raw === 'string' ? raw : raw instanceof Uint8Array ? new TextDecoder().decode(raw) : '';
+      return new Response(null, { status: 200, headers: { ETag: '"v1"' } });
+    }) as typeof fetch;
+
+    const previewDir = createPrebuiltPreviewDir('pr-7');
+    const parsed = parseShareArgs([
+      previewDir,
+      '--upload',
+      'r2',
+      '--bucket',
+      'openpeach-previews',
+      '--endpoint',
+      'https://mock-r2.local',
+      '--public-url',
+      'https://previews.example.com',
+      '--preview-id',
+      'pr-7',
+      '--update-manifest',
+    ]);
+    const prepared = await prepareShareBuild({ targetDir: parsed.targetDir, mode: 'upload', previewId: parsed.previewId });
+
+    setSystemTime(startedAt);
+    await runShareUpload(parsed, prepared, { ...dummyCreds, fetchImpl: mockFetch });
+
+    const manifest = parsePreviewManifest(JSON.parse(manifestBody));
+    expect(manifest.previews.map((p) => p.updatedAt)).toEqual([startedAt.toISOString()]);
   });
 });

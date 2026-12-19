@@ -141,12 +141,12 @@ export interface UpdateRemotePreviewManifestOptions {
 
 export interface PreviewManifestUpdateResult {
   key: string;
-  url: string;
-  bytes: number;
   etag?: string;
   dryRun: boolean;
   attempts: number;
   manifest: PreviewManifestV1;
+  /** Newer entry already in previews.json that this (older) share left in place without writing. */
+  supersededBy?: PreviewManifestEntry;
 }
 
 export interface ShareUploadDeps {
@@ -511,6 +511,23 @@ export function buildPreviewManifestEntry(options: {
 }
 
 /**
+ * Finds an existing entry that `upsertPreviewManifestEntry` would replace but that was
+ * recorded by a share started after `entry`'s, so an older share never overwrites it.
+ */
+function findNewerReplacedEntry(
+  manifest: PreviewManifestV1 | null,
+  entry: PreviewManifestEntry
+): PreviewManifestEntry | undefined {
+  const incomingTime = Date.parse(entry.updatedAt);
+  return manifest?.previews.find(
+    (item) =>
+      (item.previewId === entry.previewId ||
+        (item.project === entry.project && item.branch === entry.branch)) &&
+      Date.parse(item.updatedAt) > incomingTime
+  );
+}
+
+/**
  * S3 conditional-write statuses that mean the manifest changed under us and must be re-read:
  * 412 (ETag / existence precondition failed), 409 ConditionalRequestConflict (write raced
  * another operation), and 404 on an If-Match PUT (the manifest was deleted after our GET).
@@ -588,6 +605,18 @@ export async function updateRemotePreviewManifest(
         );
       }
       etag = existing.etag;
+    }
+
+    const newer = findNewerReplacedEntry(currentManifest, options.entry);
+    if (currentManifest && newer) {
+      return {
+        key: manifestKey,
+        etag,
+        dryRun: false,
+        attempts: attempt,
+        manifest: currentManifest,
+        supersededBy: newer,
+      };
     }
 
     const merged = upsertPreviewManifestEntry(currentManifest, options.entry);
@@ -872,6 +901,7 @@ export async function runShareUpload(
     );
   }
 
+  const startedAt = deps.now ?? new Date();
   const prefix = parsed.prefix ?? `previews/${prepared.previewId}`;
   const uploadResult = await uploadDirectoryToS3({
     sourceDir: prepared.outDir,
@@ -903,7 +933,7 @@ export async function runShareUpload(
     pr: parsed.pr,
     pixelDiff: parsed.pixelDiff,
     device: parsed.devicePreset.id,
-    now: deps.now,
+    now: startedAt,
   });
 
   const manifestUpdate = await updateRemotePreviewManifest({
@@ -971,7 +1001,7 @@ export async function runShareCommand(cliArgs: string[]): Promise<void> {
     const result = await runShareUpload(parsed, prepared);
     const actionLabel = result.dryRun ? 'Dry-run upload plan' : 'Uploaded OpenPeach preview';
     const manifestLine = result.manifestUpdate
-      ? `\n  Manifest:   ${result.manifestUpdate.key} (${result.manifestUpdate.dryRun ? 'dry-run' : `updated in ${result.manifestUpdate.attempts} attempt(s)`})`
+      ? `\n  Manifest:   ${result.manifestUpdate.key} (${result.manifestUpdate.dryRun ? 'dry-run' : result.manifestUpdate.supersededBy ? `kept newer entry from ${result.manifestUpdate.supersededBy.updatedAt}` : `updated in ${result.manifestUpdate.attempts} attempt(s)`})`
       : '';
     console.log(
       `${actionLabel} (${parsed.uploadProvider?.toUpperCase()}):\n` +
