@@ -409,7 +409,14 @@ export class IndexedDBWasmByteCache implements WasmByteCacheStore {
       return Promise.resolve(null);
     }
     if (this.dbPromise) return this.dbPromise;
-    this.dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    let openPromise: Promise<IDBDatabase | null> | null = null;
+    openPromise = new Promise<IDBDatabase | null>((resolve) => {
+      const fail = () => {
+        if (this.dbPromise === openPromise) {
+          this.dbPromise = null;
+        }
+        resolve(null);
+      };
       try {
         const req = indexedDB.open(this.dbName, 1);
         req.onupgradeneeded = () => {
@@ -419,12 +426,13 @@ export class IndexedDBWasmByteCache implements WasmByteCacheStore {
           }
         };
         req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        req.onerror = fail;
       } catch {
-        resolve(null);
+        fail();
       }
     });
-    return this.dbPromise;
+    this.dbPromise = openPromise;
+    return openPromise;
   }
 
   async getByUrl(url: string): Promise<WasmByteCacheEntry | null> {
