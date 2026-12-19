@@ -16,9 +16,14 @@ import {
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
   DaemonClient,
+  DirectWorkerClient,
   createDaemonClient,
+  createDirectWorkerClient,
+  sanitizeTokenFromText,
   type DaemonClientState,
   type DaemonHealthResponse,
+  type DaemonRemoteProfileSummary,
+  type DaemonRemoteTestResponse,
   type NativeBackendProvider,
   type NativeExecutionMode,
   type NativeVerifyProgressEvent,
@@ -29,6 +34,7 @@ export const NATIVE_BUILD_STEPS = ['upload', 'build', 'launch', 'grade'] as cons
 export type NativeBuildStep = (typeof NATIVE_BUILD_STEPS)[number];
 export type NativeBuildStepStatus = 'pending' | 'active' | 'done' | 'error';
 export type NativeBuildRunStatus = 'idle' | 'running' | 'passed' | 'failed' | 'cancelled';
+export type RemoteTestStatus = 'idle' | 'testing' | 'ok' | 'error';
 
 export interface NativeBuildLogLine {
   timestampMs: number;
@@ -43,6 +49,7 @@ export interface BackendResolutionPreview {
   label: string;
   reason: string;
   needsSetup: boolean;
+  xenociAuthHint?: 'env-token' | 'cli-installed' | 'missing';
   capabilities: {
     local: boolean;
     xenoci: boolean;
@@ -52,8 +59,14 @@ export interface BackendResolutionPreview {
 
 export interface NativeBuildState {
   drawerOpen: boolean;
+  hideLocalBackend: boolean;
   selectedBackend: NativeBackendProvider;
   remoteUrl: string;
+  profiles: DaemonRemoteProfileSummary[];
+  selectedProfileId: string | null;
+  remoteTestStatus: RemoteTestStatus;
+  remoteTestMessage: string | null;
+  remoteTestResult: DaemonRemoteTestResponse | null;
   runStatus: NativeBuildRunStatus;
   activeJobId: string | null;
   resolvedBackend: NativeExecutionMode | null;
@@ -119,6 +132,69 @@ export function formatElapsedDuration(ms: number): string {
   return `${(clamped / 1000).toFixed(1)}s`;
 }
 
+export function extractCommandText(rawText: string): string {
+  return rawText.trim().replace(/^\$\s+/, '').trim();
+}
+
+export async function copyTextToClipboard(
+  text: string,
+  clipboard?: { writeText?: (value: string) => Promise<void> }
+): Promise<boolean> {
+  const writer =
+    clipboard?.writeText ??
+    (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
+      ? navigator.clipboard.writeText.bind(navigator.clipboard)
+      : undefined);
+  if (!writer) {
+    return false;
+  }
+  try {
+    await writer(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function formatRemoteTestStatusMessage(
+  result: DaemonRemoteTestResponse,
+  secretToken?: string | null
+): string {
+  if (result.ok) {
+    const parts: string[] = ['Connected'];
+    if (typeof result.protocolVersion === 'number') {
+      parts.push(`v${result.protocolVersion}`);
+    }
+    if (result.platform) {
+      parts.push(result.platform);
+    }
+    parts.push(`${Math.max(0, Math.round(result.latencyMs))}ms`);
+    return parts.join(' · ');
+  }
+  const fallback =
+    result.statusCode === 401 || result.statusCode === 403
+      ? `Authentication failed (${result.statusCode}): check worker token.`
+      : result.statusCode
+        ? `Connection failed (${result.statusCode}).`
+        : 'Connection failed.';
+  const raw = result.error && result.error.trim().length > 0 ? result.error.trim() : fallback;
+  return sanitizeTokenFromText(raw, secretToken);
+}
+
+function computeHideLocalBackend(health: DaemonHealthResponse | null): boolean {
+  return Boolean(health && health.platform !== 'darwin');
+}
+
+function deriveProfileName(rawUrl: string): string {
+  try {
+    const withScheme = /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : `http://${rawUrl.trim()}`;
+    const parsed = new URL(withScheme);
+    return parsed.host || 'Remote Worker';
+  } catch {
+    return rawUrl.trim() || 'Remote Worker';
+  }
+}
+
 /**
  * Pure capability preview mirroring `resolveNativeVerifyBackend` so the drawer
  * displays why `Auto` resolves to `Local Mac`, `XenoCI`, or `BYO Remote`, or
@@ -134,6 +210,7 @@ export function resolveEffectiveBackendPreview(
     xenociBox: false,
     remoteWorkerConfigured: false,
   };
+  const xenociAuthHint = caps.xenociAuthHint;
   const hasRemote = caps.remoteWorkerConfigured || remoteUrl.trim().length > 0;
   const capabilities = {
     local: Boolean(caps.localXcode),
@@ -148,6 +225,7 @@ export function resolveEffectiveBackendPreview(
       label: 'Daemon offline',
       reason: 'Connect a local OpenPeach daemon to detect Xcode, XenoCI Box, or BYO remote workers.',
       needsSetup: false,
+      xenociAuthHint,
       capabilities,
     };
   }
@@ -160,6 +238,7 @@ export function resolveEffectiveBackendPreview(
         label: 'Local Mac',
         reason: `macOS Xcode & simctl ready (${health.platform}/${health.arch}).`,
         needsSetup: false,
+        xenociAuthHint,
         capabilities,
       };
     }
@@ -172,27 +251,40 @@ export function resolveEffectiveBackendPreview(
           ? 'Xcode Command Line Tools / simctl not detected on this Mac. Use XenoCI or a BYO Remote Mac.'
           : `Local Xcode requires macOS (host is ${health.platform}). Use XenoCI or a BYO Remote Mac.`,
       needsSetup: true,
+      xenociAuthHint,
       capabilities,
     };
   }
 
   if (selected === 'xenoci') {
     if (capabilities.xenoci) {
+      const reason =
+        xenociAuthHint === 'env-token'
+          ? 'XenoCI Box CLI (`box`) and API token detected — ready for managed native iOS builds.'
+          : xenociAuthHint === 'cli-installed'
+            ? 'XenoCI Box CLI (`box`) installed — verify login (`box login` or `XENOCI_API_KEY`) before building.'
+            : 'XenoCI Box CLI (`box`) detected and ready for managed native iOS builds.';
       return {
         selected,
         resolved: 'xenoci',
         label: 'XenoCI (Mac mini M4)',
-        reason: 'XenoCI Box CLI (`box`) detected and ready for managed native iOS builds.',
+        reason,
         needsSetup: false,
+        xenociAuthHint,
         capabilities,
       };
     }
+    const missingReason =
+      xenociAuthHint === 'missing'
+        ? 'XenoCI Box CLI (`box`) is missing — install `@xenoci/box` or connect a BYO Remote Mac.'
+        : 'XenoCI Box CLI (`box`) is not installed yet. Install `@xenoci/box` or connect a BYO Remote Mac.';
     return {
       selected,
       resolved: null,
       label: 'XenoCI setup required',
-      reason: 'XenoCI Box CLI (`box`) is not installed yet. Install `@xenoci/box` or connect a BYO Remote Mac.',
+      reason: missingReason,
       needsSetup: true,
+      xenociAuthHint,
       capabilities,
     };
   }
@@ -205,6 +297,7 @@ export function resolveEffectiveBackendPreview(
         label: 'BYO Remote Mac',
         reason: 'Remote OpenPeach Mac worker configured.',
         needsSetup: false,
+        xenociAuthHint,
         capabilities,
       };
     }
@@ -214,6 +307,7 @@ export function resolveEffectiveBackendPreview(
       label: 'BYO Remote URL required',
       reason: 'Enter your `openpeach worker` URL and token below, or use XenoCI Managed Mac.',
       needsSetup: true,
+      xenociAuthHint,
       capabilities,
     };
   }
@@ -226,6 +320,7 @@ export function resolveEffectiveBackendPreview(
       label: 'Auto -> BYO Remote',
       reason: 'Auto selected BYO Remote because a worker URL is configured.',
       needsSetup: false,
+      xenociAuthHint,
       capabilities,
     };
   }
@@ -236,16 +331,24 @@ export function resolveEffectiveBackendPreview(
       label: 'Auto -> Local Mac',
       reason: 'Auto detected local macOS Xcode & simctl on this host.',
       needsSetup: false,
+      xenociAuthHint,
       capabilities,
     };
   }
   if (capabilities.xenoci) {
+    const autoXenociReason =
+      xenociAuthHint === 'env-token'
+        ? 'Auto selected XenoCI Box (`@xenoci/box`, API token ready) for managed native iOS verification.'
+        : xenociAuthHint === 'cli-installed'
+          ? 'Auto selected XenoCI Box (`@xenoci/box`, CLI installed — verify login if needed) for managed native iOS verification.'
+          : 'Auto selected XenoCI Box (`@xenoci/box`) for managed native iOS verification.';
     return {
       selected,
       resolved: 'xenoci',
       label: 'Auto -> XenoCI',
-      reason: 'Auto selected XenoCI Box (`@xenoci/box`) for managed native iOS verification.',
+      reason: autoXenociReason,
       needsSetup: false,
+      xenociAuthHint,
       capabilities,
     };
   }
@@ -256,6 +359,7 @@ export function resolveEffectiveBackendPreview(
       label: 'Auto -> BYO Remote',
       reason: 'Auto selected configured BYO Remote Mac worker.',
       needsSetup: false,
+      xenociAuthHint,
       capabilities,
     };
   }
@@ -263,8 +367,12 @@ export function resolveEffectiveBackendPreview(
     selected,
     resolved: null,
     label: 'Setup required',
-    reason: 'No local Xcode, XenoCI Box CLI, or BYO Remote Mac worker detected on this host.',
+    reason:
+      xenociAuthHint === 'missing'
+        ? 'No local Xcode, XenoCI Box CLI (missing), or BYO Remote Mac worker detected on this host.'
+        : 'No local Xcode, XenoCI Box CLI, or BYO Remote Mac worker detected on this host.',
     needsSetup: true,
+    xenociAuthHint,
     capabilities,
   };
 }
@@ -275,6 +383,7 @@ function isImageArtifactName(name: string): boolean {
 
 export class NativeBuildController {
   readonly daemonClient: DaemonClient;
+  readonly directWorkerClient: DirectWorkerClient;
   private state: NativeBuildState;
   private readonly listeners = new Set<NativeBuildListener>();
   private readonly unsubDaemon: () => void;
@@ -283,13 +392,24 @@ export class NativeBuildController {
   private timerHandle: ReturnType<typeof setInterval> | null = null;
   private runStartedAtMs = 0;
 
-  constructor(daemonClient: DaemonClient = createDaemonClient()) {
+  constructor(
+    daemonClient: DaemonClient = createDaemonClient(),
+    directWorkerClient: DirectWorkerClient = createDirectWorkerClient()
+  ) {
     this.daemonClient = daemonClient;
+    this.directWorkerClient = directWorkerClient;
     const daemonState = daemonClient.getState();
+    const hideLocalBackend = computeHideLocalBackend(daemonState.health);
     this.state = {
       drawerOpen: false,
+      hideLocalBackend,
       selectedBackend: 'auto',
-      remoteUrl: '',
+      remoteUrl: directWorkerClient.getState().baseUrl ?? '',
+      profiles: [],
+      selectedProfileId: null,
+      remoteTestStatus: 'idle',
+      remoteTestMessage: null,
+      remoteTestResult: null,
       runStatus: 'idle',
       activeJobId: null,
       resolvedBackend: null,
@@ -301,14 +421,28 @@ export class NativeBuildController {
       report: null,
       errorExcerpt: null,
       daemon: daemonState,
-      backendPreview: resolveEffectiveBackendPreview('auto', daemonState.health, ''),
+      backendPreview: resolveEffectiveBackendPreview(
+        'auto',
+        daemonState.health,
+        directWorkerClient.getState().baseUrl ?? ''
+      ),
     };
 
     this.unsubDaemon = daemonClient.subscribe((nextDaemon) => {
+      const nextHideLocal = computeHideLocalBackend(nextDaemon.health);
+      const nextSelectedBackend: NativeBackendProvider =
+        nextHideLocal && this.state.selectedBackend === 'local'
+          ? 'auto'
+          : this.state.selectedBackend;
+      const disconnected = nextDaemon.status !== 'connected';
       this.patchState({
         daemon: nextDaemon,
+        hideLocalBackend: nextHideLocal,
+        selectedBackend: nextSelectedBackend,
+        profiles: disconnected ? [] : this.state.profiles,
+        selectedProfileId: disconnected ? null : this.state.selectedProfileId,
         backendPreview: resolveEffectiveBackendPreview(
-          this.state.selectedBackend,
+          nextSelectedBackend,
           nextDaemon.health,
           this.state.remoteUrl
         ),
@@ -319,6 +453,8 @@ export class NativeBuildController {
   getState(): NativeBuildState {
     return {
       ...this.state,
+      profiles: this.state.profiles.map((p) => ({ ...p })),
+      remoteTestResult: this.state.remoteTestResult ? { ...this.state.remoteTestResult } : null,
       steps: { ...this.state.steps },
       logs: this.state.logs.slice(),
       daemon: this.daemonClient.getState(),
@@ -356,10 +492,12 @@ export class NativeBuildController {
   }
 
   setBackend(backend: NativeBackendProvider): void {
+    const effectiveBackend: NativeBackendProvider =
+      this.state.hideLocalBackend && backend === 'local' ? 'auto' : backend;
     this.patchState({
-      selectedBackend: backend,
+      selectedBackend: effectiveBackend,
       backendPreview: resolveEffectiveBackendPreview(
-        backend,
+        effectiveBackend,
         this.state.daemon.health,
         this.state.remoteUrl
       ),
@@ -377,6 +515,210 @@ export class NativeBuildController {
         trimmedUrl
       ),
     });
+  }
+
+  async loadRemoteProfiles(signal?: AbortSignal): Promise<DaemonRemoteProfileSummary[]> {
+    if (this.daemonClient.getState().status !== 'connected') {
+      this.patchState({ profiles: [], selectedProfileId: null });
+      return [];
+    }
+    const res = await this.daemonClient.listRemoteProfiles(signal);
+    const profiles = Array.isArray(res.profiles) ? res.profiles : [];
+    const stillExists =
+      this.state.selectedProfileId !== null &&
+      profiles.some((p) => p.id === this.state.selectedProfileId);
+    this.patchState({
+      profiles,
+      selectedProfileId: stillExists ? this.state.selectedProfileId : null,
+    });
+    return profiles;
+  }
+
+  selectProfile(profileId: string | null): void {
+    const nextId = profileId && profileId.trim().length > 0 ? profileId.trim() : null;
+    if (!nextId) {
+      this.patchState({ selectedProfileId: null });
+      return;
+    }
+    const matched = this.state.profiles.find((p) => p.id === nextId);
+    if (!matched) {
+      this.patchState({ selectedProfileId: null });
+      return;
+    }
+    // Clear in-memory raw token so daemon uses its 0o600 stored token unless overridden
+    this.remoteToken = '';
+    this.patchState({
+      selectedProfileId: matched.id,
+      remoteUrl: matched.url,
+      remoteTestStatus: 'idle',
+      remoteTestMessage: null,
+      remoteTestResult: null,
+      backendPreview: resolveEffectiveBackendPreview(
+        this.state.selectedBackend,
+        this.state.daemon.health,
+        matched.url
+      ),
+    });
+  }
+
+  async saveProfile(
+    opts: { id?: string; name?: string; url?: string; token?: string } = {},
+    signal?: AbortSignal
+  ): Promise<DaemonRemoteProfileSummary | null> {
+    if (this.daemonClient.getState().status !== 'connected') {
+      return null;
+    }
+    const url = (opts.url ?? this.state.remoteUrl).trim();
+    if (!url) {
+      return null;
+    }
+    const name = (opts.name ?? '').trim() || deriveProfileName(url);
+    const token = (opts.token ?? this.remoteToken).trim() || undefined;
+    const id = opts.id ?? this.state.selectedProfileId ?? undefined;
+
+    const saved = await this.daemonClient.saveRemoteProfile(
+      { id, name, url, token },
+      signal
+    );
+
+    let nextProfiles = this.state.profiles.filter((p) => p.id !== saved.id).concat(saved);
+    try {
+      const list = await this.daemonClient.listRemoteProfiles(signal);
+      if (Array.isArray(list.profiles)) {
+        nextProfiles = list.profiles;
+      }
+    } catch {
+      // Keep locally merged list if refresh fails
+    }
+
+    this.patchState({
+      profiles: nextProfiles,
+      selectedProfileId: saved.id,
+      remoteUrl: saved.url,
+      backendPreview: resolveEffectiveBackendPreview(
+        this.state.selectedBackend,
+        this.state.daemon.health,
+        saved.url
+      ),
+    });
+    return saved;
+  }
+
+  async deleteProfile(id?: string, signal?: AbortSignal): Promise<boolean> {
+    if (this.daemonClient.getState().status !== 'connected') {
+      return false;
+    }
+    const targetId = (id ?? this.state.selectedProfileId ?? '').trim();
+    if (!targetId) {
+      return false;
+    }
+    await this.daemonClient.deleteRemoteProfile(targetId, signal);
+
+    let nextProfiles = this.state.profiles.filter((p) => p.id !== targetId);
+    try {
+      const list = await this.daemonClient.listRemoteProfiles(signal);
+      if (Array.isArray(list.profiles)) {
+        nextProfiles = list.profiles;
+      }
+    } catch {
+      // Keep locally filtered list if refresh fails
+    }
+
+    const nextSelected =
+      this.state.selectedProfileId === targetId ? null : this.state.selectedProfileId;
+    this.patchState({
+      profiles: nextProfiles,
+      selectedProfileId: nextSelected,
+    });
+    return true;
+  }
+
+  async testRemoteConnection(signal?: AbortSignal): Promise<DaemonRemoteTestResponse> {
+    this.patchState({
+      remoteTestStatus: 'testing',
+      remoteTestMessage: 'Testing connection...',
+      remoteTestResult: null,
+    });
+
+    const daemonConnected = this.daemonClient.getState().status === 'connected';
+    let result: DaemonRemoteTestResponse;
+
+    if (daemonConnected) {
+      const remoteUrl = this.state.remoteUrl.trim();
+      const profileId = this.state.selectedProfileId || undefined;
+      if (!remoteUrl && !profileId) {
+        result = {
+          ok: false,
+          latencyMs: 0,
+          error: 'Enter a remote worker URL or select a saved profile.',
+        };
+      } else {
+        try {
+          result = await this.daemonClient.testRemoteWorker(
+            {
+              remoteUrl,
+              remoteToken: this.remoteToken || undefined,
+              profileId,
+            },
+            signal
+          );
+        } catch (err) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          result = {
+            ok: false,
+            latencyMs: 0,
+            error: sanitizeTokenFromText(rawMsg, this.remoteToken),
+          };
+        }
+      }
+    } else {
+      const remoteUrl = this.state.remoteUrl.trim();
+      if (remoteUrl) {
+        try {
+          this.directWorkerClient.configure(remoteUrl, this.remoteToken, { persist: true });
+        } catch (err) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          result = {
+            ok: false,
+            latencyMs: 0,
+            error: sanitizeTokenFromText(rawMsg, this.remoteToken),
+          };
+          const msg = formatRemoteTestStatusMessage(result, this.remoteToken);
+          this.patchState({
+            remoteTestStatus: 'error',
+            remoteTestMessage: msg,
+            remoteTestResult: { ...result, error: msg },
+          });
+          return { ...result, error: msg };
+        }
+      }
+      result = await this.directWorkerClient.checkHealth(signal);
+    }
+
+    const sanitizedMessage = formatRemoteTestStatusMessage(result, this.remoteToken);
+    const sanitizedResult: DaemonRemoteTestResponse = result.ok
+      ? result
+      : { ...result, error: sanitizedMessage };
+
+    this.patchState({
+      remoteTestStatus: result.ok ? 'ok' : 'error',
+      remoteTestMessage: sanitizedMessage,
+      remoteTestResult: sanitizedResult,
+    });
+
+    return sanitizedResult;
+  }
+
+  async recheckCapabilities(signal?: AbortSignal): Promise<DaemonHealthResponse | null> {
+    const health = await this.daemonClient.refreshHealth(signal);
+    if (health && this.daemonClient.getState().status === 'connected') {
+      try {
+        await this.loadRemoteProfiles(signal);
+      } catch {
+        // Best-effort profile refresh
+      }
+    }
+    return health;
   }
 
   private startTimer(): void {
@@ -507,6 +849,7 @@ export class NativeBuildController {
           device: opts.device,
           remoteUrl: this.state.remoteUrl || undefined,
           remoteToken: this.remoteToken || undefined,
+          remoteProfileId: this.state.selectedProfileId || undefined,
           profile: opts.profile,
         },
         abort.signal
@@ -654,15 +997,20 @@ export class NativeBuildController {
   }
 }
 
-export function createNativeBuildController(daemonClient?: DaemonClient): NativeBuildController {
-  return new NativeBuildController(daemonClient);
+export function createNativeBuildController(
+  daemonClient?: DaemonClient,
+  directWorkerClient?: DirectWorkerClient
+): NativeBuildController {
+  return new NativeBuildController(daemonClient, directWorkerClient);
 }
 
 export interface MountNativeBuildStudioOptions {
   doc?: Document;
   daemonClient?: DaemonClient;
+  directWorkerClient?: DirectWorkerClient;
   controller?: NativeBuildController;
   autoConnect?: boolean;
+  clipboard?: { writeText: (text: string) => Promise<void> };
   onProjectActivated?: (projectId: string) => void;
   onDaemonConnected?: (state: DaemonClientState) => void;
 }
@@ -682,7 +1030,8 @@ export function mountNativeBuildStudio(
 ): MountedNativeBuildStudio {
   const doc = options.doc ?? (typeof document !== 'undefined' ? document : undefined);
   const daemonClient = options.daemonClient ?? createDaemonClient();
-  const controller = options.controller ?? createNativeBuildController(daemonClient);
+  const controller =
+    options.controller ?? createNativeBuildController(daemonClient, options.directWorkerClient);
   const cleanups: Array<() => void> = [];
 
   if (!doc) {
@@ -719,6 +1068,15 @@ export function mountNativeBuildStudio(
   const remoteFieldsEl = byId<HTMLElement>('native-remote-fields');
   const remoteUrlInput = byId<HTMLInputElement>('native-remote-url');
   const remoteTokenInput = byId<HTMLInputElement>('native-remote-token');
+
+  // Optional Wave 2/3 Native UX controls (defensively wired; may not exist in DOM yet)
+  const remoteProfileSelectEl = byId<HTMLSelectElement>('native-remote-profile-select');
+  const btnRemoteSave = byId<HTMLButtonElement>('btn-native-remote-save');
+  const btnRemoteDelete = byId<HTMLButtonElement>('btn-native-remote-delete');
+  const btnRemoteTest = byId<HTMLButtonElement>('btn-native-remote-test');
+  const remoteTestStatusEl = byId<HTMLElement>('native-remote-test-status');
+  const btnRecheck = byId<HTMLButtonElement>('btn-native-recheck');
+
   const btnRun = byId<HTMLButtonElement>('btn-native-build-run');
   const btnCancel = byId<HTMLButtonElement>('btn-native-build-cancel');
   const timerEl = byId<HTMLElement>('native-build-timer');
@@ -821,11 +1179,15 @@ export function mountNativeBuildStudio(
       offlineBannerEl.hidden = daemon.status === 'connected';
     }
 
-    // 5. Segmented Backend Selector + capability badges
+    // 5. Segmented Backend Selector + capability badges + OS-aware visibility
     if (backendSelectorEl) {
       const buttons = backendSelectorEl.querySelectorAll<HTMLButtonElement>('[data-backend]');
       for (const btn of Array.from(buttons)) {
         const key = btn.dataset.backend as NativeBackendProvider;
+        if (key === 'local') {
+          // OS-aware visibility: hide via `hidden` attribute on non-macOS hosts (never remove from DOM)
+          btn.hidden = state.hideLocalBackend;
+        }
         const isActive = key === state.selectedBackend;
         btn.classList.toggle('active', isActive);
         btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
@@ -852,9 +1214,58 @@ export function mountNativeBuildStudio(
       capabilityNoteEl.textContent = backendPreview.reason;
     }
 
-    // 6. BYO Remote inputs
+    // 6. BYO Remote inputs, profiles & connection tester
     if (remoteFieldsEl) {
       remoteFieldsEl.hidden = state.selectedBackend !== 'remote';
+    }
+    if (remoteProfileSelectEl) {
+      remoteProfileSelectEl.disabled = daemon.status !== 'connected';
+      const existingValues = Array.from(remoteProfileSelectEl.options)
+        .map((o) => `${o.value}:${o.textContent}`)
+        .join('|');
+      const nextEntries: Array<{ value: string; label: string }> = [
+        { value: '', label: 'Manual / Custom' },
+        ...state.profiles.map((p) => ({
+          value: p.id,
+          label: p.hasToken ? `${p.name} (saved)` : p.name,
+        })),
+      ];
+      const nextValues = nextEntries.map((e) => `${e.value}:${e.label}`).join('|');
+      if (existingValues !== nextValues) {
+        remoteProfileSelectEl.innerHTML = '';
+        for (const entry of nextEntries) {
+          const opt = doc.createElement('option');
+          opt.value = entry.value;
+          opt.textContent = entry.label;
+          remoteProfileSelectEl.appendChild(opt);
+        }
+      }
+      const desiredVal = state.selectedProfileId ?? '';
+      if (remoteProfileSelectEl.value !== desiredVal) {
+        remoteProfileSelectEl.value = desiredVal;
+      }
+    }
+    if (btnRemoteSave) {
+      btnRemoteSave.disabled = daemon.status !== 'connected' || state.remoteUrl.trim().length === 0;
+    }
+    if (btnRemoteDelete) {
+      btnRemoteDelete.disabled = daemon.status !== 'connected' || !state.selectedProfileId;
+    }
+    if (btnRemoteTest) {
+      const canTest =
+        state.remoteTestStatus !== 'testing' &&
+        (state.remoteUrl.trim().length > 0 ||
+          (daemon.status === 'connected' && Boolean(state.selectedProfileId)));
+      btnRemoteTest.disabled = !canTest;
+    }
+    if (remoteTestStatusEl) {
+      remoteTestStatusEl.dataset.status = state.remoteTestStatus;
+      remoteTestStatusEl.hidden = !state.remoteTestMessage;
+      // Strict textContent rendering (never innerHTML)
+      remoteTestStatusEl.textContent = state.remoteTestMessage ?? '';
+    }
+    if (btnRecheck) {
+      btnRecheck.disabled = !daemon.hasToken || daemon.status === 'connecting';
     }
 
     // 7. Setup Card (neutral dual-option XenoCI + BYO worker)
@@ -1002,6 +1413,7 @@ export function mountNativeBuildStudio(
       }
       const ok = await daemonClient.connect();
       if (ok) {
+        void controller.loadRemoteProfiles().catch(() => {});
         setPairingPopoverOpen(false);
         options.onDaemonConnected?.(daemonClient.getState());
       }
@@ -1047,6 +1459,77 @@ export function mountNativeBuildStudio(
     controller.setRemoteConfig(remoteUrlInput?.value ?? '', remoteTokenInput?.value ?? '');
   });
 
+  on(remoteProfileSelectEl, 'change', () => {
+    const nextId = remoteProfileSelectEl?.value || null;
+    controller.selectProfile(nextId);
+    const nextState = controller.getState();
+    if (remoteUrlInput && nextId) {
+      remoteUrlInput.value = nextState.remoteUrl;
+    }
+    if (remoteTokenInput && nextId) {
+      remoteTokenInput.value = '';
+    }
+  });
+
+  on(btnRemoteSave, 'click', () => {
+    void controller.saveProfile().catch(() => {});
+  });
+
+  on(btnRemoteDelete, 'click', () => {
+    void controller.deleteProfile().catch(() => {});
+  });
+
+  on(btnRemoteTest, 'click', () => {
+    void controller.testRemoteConnection();
+  });
+
+  on(btnRecheck, 'click', () => {
+    void controller.recheckCapabilities();
+  });
+
+  // 1-click copy helper for `.daemon-cmd-hint` setup command blocks (defensive)
+  if (typeof doc.querySelectorAll === 'function') {
+    const hintBlocks = doc.querySelectorAll<HTMLElement>('.daemon-cmd-hint');
+    for (const hint of Array.from(hintBlocks)) {
+      const copyBtn =
+        typeof hint.querySelector === 'function'
+          ? hint.querySelector<HTMLButtonElement>('[data-copy-cmd], .btn-copy-cmd, button')
+          : null;
+      if (!copyBtn) continue;
+      let resetTimer: ReturnType<typeof setTimeout> | null = null;
+      const originalLabel = copyBtn.textContent || 'Copy';
+      on(copyBtn, 'click', async (ev) => {
+        ev.stopPropagation();
+        const codeEl =
+          typeof hint.querySelector === 'function' ? hint.querySelector<HTMLElement>('code') : null;
+        const rawCmd =
+          copyBtn.dataset.copyCmd ||
+          hint.dataset.copyCmd ||
+          codeEl?.textContent ||
+          (hint.textContent || '').replace(originalLabel, '');
+        const cmdText = extractCommandText(rawCmd);
+        if (!cmdText) return;
+        const ok = await copyTextToClipboard(cmdText, options.clipboard);
+        if (ok) {
+          copyBtn.dataset.copied = 'true';
+          copyBtn.textContent = 'Copied';
+          if (resetTimer !== null) clearTimeout(resetTimer);
+          resetTimer = setTimeout(() => {
+            copyBtn.dataset.copied = 'false';
+            copyBtn.textContent = originalLabel;
+            resetTimer = null;
+          }, 1500);
+        }
+      });
+      cleanups.push(() => {
+        if (resetTimer !== null) {
+          clearTimeout(resetTimer);
+          resetTimer = null;
+        }
+      });
+    }
+  }
+
   on(btnRun, 'click', () => {
     void controller.runBuild();
   });
@@ -1081,6 +1564,7 @@ export function mountNativeBuildStudio(
   if (options.autoConnect !== false && daemonClient.getState().hasToken) {
     void daemonClient.connect().then((ok) => {
       if (ok) {
+        void controller.loadRemoteProfiles().catch(() => {});
         options.onDaemonConnected?.(daemonClient.getState());
       }
     });

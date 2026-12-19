@@ -30,6 +30,11 @@ import {
   type DaemonProjectEntry,
   type DaemonProjectListResponse,
   type DaemonRegisterProjectRequest,
+  type DaemonRemoteProfileListResponse,
+  type DaemonRemoteProfileSummary,
+  type DaemonRemoteProfileUpsertRequest,
+  type DaemonRemoteTestRequest,
+  type DaemonRemoteTestResponse,
   type NativeBackendProvider,
   type NativeExecutionMode,
   type NativeVerifyProgressEvent,
@@ -53,6 +58,11 @@ export type {
   DaemonProjectEntry,
   DaemonProjectListResponse,
   DaemonRegisterProjectRequest,
+  DaemonRemoteProfileListResponse,
+  DaemonRemoteProfileSummary,
+  DaemonRemoteProfileUpsertRequest,
+  DaemonRemoteTestRequest,
+  DaemonRemoteTestResponse,
   NativeBackendProvider,
   NativeExecutionMode,
   NativeVerifyProgressEvent,
@@ -62,6 +72,11 @@ export type {
 export const DAEMON_STORAGE_KEYS = {
   BASE_URL: 'openpeach.daemon.baseUrl',
   TOKEN: 'openpeach.daemon.token',
+} as const;
+
+export const DIRECT_WORKER_STORAGE_KEYS = {
+  BASE_URL: 'openpeach.directWorker.baseUrl',
+  TOKEN: 'openpeach.directWorker.token',
 } as const;
 
 export type DaemonMode = 'direct' | 'hosted' | 'offline';
@@ -557,18 +572,17 @@ export class DaemonClient {
     return (await resp.json()) as T;
   }
 
-  /**
-   * Probes `GET /api/daemon/health` using Bearer auth.
-   * Gracefully updates state to `offline` or `unauthorized` on failure without throwing.
-   */
-  async checkHealth(signal?: AbortSignal): Promise<DaemonHealthResponse | null> {
+  private async probeHealth(
+    path: string,
+    signal?: AbortSignal
+  ): Promise<DaemonHealthResponse | null> {
     if (!this.state.baseUrl || !this.token) {
       this.updateState({ status: 'offline', health: null, error: null });
       return null;
     }
     this.updateState({ status: 'connecting', error: null });
     try {
-      const health = await this.requestJson<DaemonHealthResponse>(DAEMON_ROUTES.HEALTH, { signal });
+      const health = await this.requestJson<DaemonHealthResponse>(path, { signal });
       this.updateState({
         status: 'connected',
         health,
@@ -593,6 +607,57 @@ export class DaemonClient {
       });
       return null;
     }
+  }
+
+  /**
+   * Probes `GET /api/daemon/health` using Bearer auth.
+   * Gracefully updates state to `offline` or `unauthorized` on failure without throwing.
+   */
+  async checkHealth(signal?: AbortSignal): Promise<DaemonHealthResponse | null> {
+    return this.probeHealth(DAEMON_ROUTES.HEALTH, signal);
+  }
+
+  /**
+   * Forces a fresh capability probe via `GET /api/daemon/health?refresh=1`.
+   * Gracefully updates state on failure without throwing.
+   */
+  async refreshHealth(signal?: AbortSignal): Promise<DaemonHealthResponse | null> {
+    return this.probeHealth(`${DAEMON_ROUTES.HEALTH}?refresh=1`, signal);
+  }
+
+  async testRemoteWorker(
+    req: DaemonRemoteTestRequest,
+    signal?: AbortSignal
+  ): Promise<DaemonRemoteTestResponse> {
+    return this.requestJson<DaemonRemoteTestResponse>(DAEMON_ROUTES.REMOTE_TEST, {
+      method: 'POST',
+      body: req,
+      signal,
+    });
+  }
+
+  async listRemoteProfiles(signal?: AbortSignal): Promise<DaemonRemoteProfileListResponse> {
+    return this.requestJson<DaemonRemoteProfileListResponse>(DAEMON_ROUTES.REMOTE_PROFILES, {
+      signal,
+    });
+  }
+
+  async saveRemoteProfile(
+    req: DaemonRemoteProfileUpsertRequest,
+    signal?: AbortSignal
+  ): Promise<DaemonRemoteProfileSummary> {
+    return this.requestJson<DaemonRemoteProfileSummary>(DAEMON_ROUTES.REMOTE_PROFILES, {
+      method: 'POST',
+      body: req,
+      signal,
+    });
+  }
+
+  async deleteRemoteProfile(id: string, signal?: AbortSignal): Promise<void> {
+    await this.requestJson<void>(`${DAEMON_ROUTES.REMOTE_PROFILES}/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      signal,
+    });
   }
 
   /**
@@ -773,4 +838,359 @@ export class DaemonClient {
 
 export function createDaemonClient(options?: DaemonClientOptions): DaemonClient {
   return new DaemonClient(options);
+}
+
+// ---------------------------------------------------------------------------
+// Direct BYO Worker Client (Inspection & Live Monitoring Without Local Daemon)
+// ---------------------------------------------------------------------------
+
+export interface DirectWorkerSessionConfig {
+  baseUrl: string;
+  token: string;
+}
+
+export interface DirectWorkerClientOptions {
+  baseUrl?: string;
+  token?: string;
+  env?: DaemonBrowserEnv;
+  fetchImpl?: DaemonFetchLike;
+  restoreFromSession?: boolean;
+}
+
+export interface DirectWorkerClientState {
+  baseUrl: string | null;
+  hasToken: boolean;
+}
+
+export function sanitizeTokenFromText(text: string, token?: string | null): string {
+  let out = text;
+  const trimmedToken = token?.trim();
+  if (trimmedToken && trimmedToken.length > 0) {
+    out = out.split(trimmedToken).join('[REDACTED]');
+  }
+  // Redact any inline Bearer token patterns
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+  return out;
+}
+
+export function normalizeDirectWorkerBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error('Remote worker URL is required');
+  }
+  const hasExplicitScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  const withScheme = hasExplicitScheme ? trimmed : `http://${trimmed}`;
+  const parsed = new URL(withScheme);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported worker protocol: ${parsed.protocol}`);
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.protocol}//${parsed.host}${cleanPath}`;
+}
+
+/**
+ * Reads direct BYO worker credentials from `sessionStorage` (never `localStorage`).
+ */
+export function loadDirectWorkerSession(
+  env: DaemonBrowserEnv = getDefaultBrowserEnv()
+): DirectWorkerSessionConfig | null {
+  const rawUrl = safeStorageGet(env.sessionStorage, DIRECT_WORKER_STORAGE_KEYS.BASE_URL)?.trim() ?? '';
+  const token = safeStorageGet(env.sessionStorage, DIRECT_WORKER_STORAGE_KEYS.TOKEN)?.trim() ?? '';
+  if (!rawUrl || !token) {
+    return null;
+  }
+  try {
+    return {
+      baseUrl: normalizeDirectWorkerBaseUrl(rawUrl),
+      token,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persists direct BYO worker credentials strictly in `sessionStorage` (never `localStorage`).
+ */
+export function saveDirectWorkerSession(
+  baseUrl: string,
+  token: string,
+  env: DaemonBrowserEnv = getDefaultBrowserEnv()
+): DirectWorkerSessionConfig {
+  const normalizedUrl = normalizeDirectWorkerBaseUrl(baseUrl);
+  const trimmedToken = token.trim();
+  if (!trimmedToken) {
+    throw new Error('Worker Bearer token is required');
+  }
+  safeStorageSet(env.sessionStorage, DIRECT_WORKER_STORAGE_KEYS.BASE_URL, normalizedUrl);
+  safeStorageSet(env.sessionStorage, DIRECT_WORKER_STORAGE_KEYS.TOKEN, trimmedToken);
+  return { baseUrl: normalizedUrl, token: trimmedToken };
+}
+
+/**
+ * Clears direct BYO worker credentials from `sessionStorage`.
+ */
+export function clearDirectWorkerSession(
+  env: DaemonBrowserEnv = getDefaultBrowserEnv()
+): void {
+  safeStorageRemove(env.sessionStorage, DIRECT_WORKER_STORAGE_KEYS.BASE_URL);
+  safeStorageRemove(env.sessionStorage, DIRECT_WORKER_STORAGE_KEYS.TOKEN);
+}
+
+/**
+ * Browser-safe client talking directly to a user-provided BYO `openpeach worker`
+ * for authenticated health inspection, job status polling, live NDJSON job
+ * streaming, and artifact URL construction without requiring a local daemon.
+ *
+ * Security contract:
+ *   - Uses `Authorization: Bearer <token>` against `/v1/health` and `/v1/jobs/*`.
+ *   - Credentials are stored strictly in `sessionStorage` (NEVER `localStorage`).
+ *   - Raw tokens are never exposed in public state snapshots or error messages.
+ */
+export class DirectWorkerClient {
+  private readonly env: DaemonBrowserEnv;
+  private readonly fetchImpl: DaemonFetchLike;
+  private baseUrl: string | null = null;
+  private token: string | null = null;
+
+  constructor(options: DirectWorkerClientOptions = {}) {
+    this.env = options.env ?? getDefaultBrowserEnv();
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+
+    if (options.baseUrl !== undefined && options.baseUrl.trim().length > 0) {
+      this.baseUrl = normalizeDirectWorkerBaseUrl(options.baseUrl);
+    }
+    if (options.token !== undefined && options.token.trim().length > 0) {
+      this.token = options.token.trim();
+    }
+
+    if (options.restoreFromSession !== false && (!this.baseUrl || !this.token)) {
+      const restored = loadDirectWorkerSession(this.env);
+      if (restored) {
+        if (!this.baseUrl) this.baseUrl = restored.baseUrl;
+        if (!this.token) this.token = restored.token;
+      }
+    }
+  }
+
+  getState(): DirectWorkerClientState {
+    return {
+      baseUrl: this.baseUrl,
+      hasToken: Boolean(this.token),
+    };
+  }
+
+  configure(
+    rawBaseUrl: string,
+    rawToken: string,
+    opts: { persist?: boolean } = {}
+  ): DirectWorkerClientState {
+    const normalizedUrl = normalizeDirectWorkerBaseUrl(rawBaseUrl);
+    const trimmedToken = rawToken.trim();
+    this.baseUrl = normalizedUrl;
+    this.token = trimmedToken.length > 0 ? trimmedToken : null;
+    if (opts.persist !== false) {
+      if (this.token) {
+        saveDirectWorkerSession(normalizedUrl, this.token, this.env);
+      } else {
+        safeStorageSet(this.env.sessionStorage, DIRECT_WORKER_STORAGE_KEYS.BASE_URL, normalizedUrl);
+        safeStorageRemove(this.env.sessionStorage, DIRECT_WORKER_STORAGE_KEYS.TOKEN);
+      }
+    }
+    return this.getState();
+  }
+
+  saveToSession(): void {
+    if (!this.baseUrl || !this.token) {
+      throw new Error('Direct worker URL and token must be configured before saving to session');
+    }
+    saveDirectWorkerSession(this.baseUrl, this.token, this.env);
+  }
+
+  clearSession(): void {
+    this.baseUrl = null;
+    this.token = null;
+    clearDirectWorkerSession(this.env);
+  }
+
+  private requireConfig(): { baseUrl: string; token: string } {
+    if (!this.baseUrl) {
+      throw new DaemonRequestError('Remote worker URL is required', 0, 'NOT_CONFIGURED');
+    }
+    if (!this.token) {
+      throw new DaemonRequestError('Remote worker Bearer token is required', 0, 'NOT_CONFIGURED');
+    }
+    return { baseUrl: this.baseUrl, token: this.token };
+  }
+
+  private authHeaders(extra?: Record<string, string>): Record<string, string> {
+    const { token } = this.requireConfig();
+    return {
+      Authorization: `Bearer ${token}`,
+      ...extra,
+    };
+  }
+
+  /**
+   * Probes `GET <baseUrl>/v1/health` with `Authorization: Bearer <token>`
+   * (never unauthenticated `/healthz`). Never throws or leaks the raw token.
+   */
+  async checkHealth(signal?: AbortSignal): Promise<DaemonRemoteTestResponse> {
+    if (!this.baseUrl) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: 'Remote worker URL is required.',
+      };
+    }
+    if (!this.token) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        error: 'Remote worker Bearer token is required.',
+      };
+    }
+
+    const startedAt = Date.now();
+    try {
+      const resp = await this.fetchImpl(`${this.baseUrl}/v1/health`, {
+        method: 'GET',
+        headers: this.authHeaders({ Accept: 'application/json' }),
+        signal,
+      });
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+
+      if (!resp.ok) {
+        let rawErr =
+          resp.status === 401 || resp.status === 403
+            ? `Authentication failed (${resp.status}): invalid worker token.`
+            : `Worker health check failed (${resp.status}).`;
+        try {
+          const errBody = (await resp.json()) as { error?: unknown };
+          if (errBody && typeof errBody.error === 'string' && errBody.error.trim().length > 0) {
+            rawErr =
+              resp.status === 401 || resp.status === 403
+                ? `Authentication failed (${resp.status}): ${errBody.error.trim()}`
+                : errBody.error.trim();
+          }
+        } catch {
+          // Ignore non-JSON error body
+        }
+        return {
+          ok: false,
+          statusCode: resp.status,
+          latencyMs,
+          error: sanitizeTokenFromText(rawErr, this.token),
+        };
+      }
+
+      let data: Record<string, unknown> = {};
+      try {
+        data = (await resp.json()) as Record<string, unknown>;
+      } catch {
+        // Accept empty/minimal 200 OK
+      }
+
+      const protocolVersion =
+        typeof data.protocolVersion === 'number'
+          ? data.protocolVersion
+          : typeof data.version === 'number'
+            ? data.version
+            : undefined;
+      const platform = typeof data.platform === 'string' ? data.platform : undefined;
+
+      return {
+        ok: true,
+        statusCode: resp.status,
+        protocolVersion,
+        platform,
+        latencyMs,
+      };
+    } catch (err) {
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      const rawMsg = err instanceof Error ? err.message : 'Remote worker unreachable';
+      return {
+        ok: false,
+        latencyMs,
+        error: sanitizeTokenFromText(rawMsg, this.token),
+      };
+    }
+  }
+
+  /**
+   * Fetches job status via `GET <baseUrl>/v1/jobs/:id` with Bearer auth.
+   */
+  async getJobStatus<T = Record<string, unknown>>(
+    jobId: string,
+    signal?: AbortSignal
+  ): Promise<T> {
+    const { baseUrl, token } = this.requireConfig();
+    const url = `${baseUrl}/v1/jobs/${encodeURIComponent(jobId)}`;
+    const resp = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: this.authHeaders({ Accept: 'application/json' }),
+      signal,
+    });
+    if (!resp.ok) {
+      let errMsg = `Worker job status failed (${resp.status})`;
+      let code: string | undefined;
+      try {
+        const body = (await resp.json()) as DaemonErrorResponse;
+        if (body?.error) errMsg = body.error;
+        if (body?.code) code = body.code;
+      } catch {
+        // Ignore non-JSON error body
+      }
+      throw new DaemonRequestError(sanitizeTokenFromText(errMsg, token), resp.status, code);
+    }
+    return (await resp.json()) as T;
+  }
+
+  /**
+   * Streams live NDJSON progress events via `GET <baseUrl>/v1/jobs/:id/stream`
+   * with Bearer auth using `readNdjsonStream`.
+   */
+  async streamJob(
+    jobId: string,
+    onEvent: (event: NativeVerifyProgressEvent) => void,
+    signal?: AbortSignal
+  ): Promise<NativeVerifyReport | null> {
+    const { baseUrl, token } = this.requireConfig();
+    const url = `${baseUrl}/v1/jobs/${encodeURIComponent(jobId)}/stream`;
+    const resp = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: this.authHeaders({ Accept: 'application/x-ndjson' }),
+      signal,
+    });
+    if (!resp.ok) {
+      let errMsg = `Worker job stream failed (${resp.status})`;
+      try {
+        const body = (await resp.json()) as DaemonErrorResponse;
+        if (body?.error) errMsg = body.error;
+      } catch {
+        // Ignore non-JSON error body
+      }
+      throw new DaemonRequestError(sanitizeTokenFromText(errMsg, token), resp.status);
+    }
+    if (!resp.body) {
+      return null;
+    }
+    return readNdjsonStream(resp.body, onEvent, signal);
+  }
+
+  /**
+   * Returns `<baseUrl>/v1/jobs/:id/artifacts/:name` with cleanly encoded segments.
+   */
+  getArtifactUrl(jobId: string, name: string): string {
+    if (!this.baseUrl) {
+      throw new DaemonRequestError('Remote worker URL is required', 0, 'NOT_CONFIGURED');
+    }
+    return `${this.baseUrl}/v1/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(name)}`;
+  }
+}
+
+export function createDirectWorkerClient(
+  options?: DirectWorkerClientOptions
+): DirectWorkerClient {
+  return new DirectWorkerClient(options);
 }
