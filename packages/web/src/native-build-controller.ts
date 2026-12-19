@@ -280,6 +280,7 @@ export class NativeBuildController {
   private readonly unsubDaemon: () => void;
   private remoteToken = '';
   private activeAbort: AbortController | null = null;
+  private runGeneration = 0;
   private timerHandle: ReturnType<typeof setInterval> | null = null;
   private runStartedAtMs = 0;
 
@@ -449,10 +450,15 @@ export class NativeBuildController {
     return next;
   }
 
-  private async loadScreenshotArtifact(jobId: string, artifactName: string, signal: AbortSignal): Promise<void> {
+  private async loadScreenshotArtifact(
+    jobId: string,
+    artifactName: string,
+    signal: AbortSignal,
+    generation: number
+  ): Promise<void> {
     try {
       const blobUrl = await this.daemonClient.fetchArtifactBlobUrl(jobId, artifactName, signal);
-      if (this.state.activeJobId === jobId || this.state.report !== null) {
+      if (generation === this.runGeneration && this.state.activeJobId === jobId) {
         this.patchState({
           screenshotUrl: blobUrl,
           screenshotName: artifactName,
@@ -481,6 +487,7 @@ export class NativeBuildController {
       return null;
     }
 
+    const generation = ++this.runGeneration;
     const abort = new AbortController();
     this.activeAbort = abort;
 
@@ -533,7 +540,7 @@ export class NativeBuildController {
 
           if (event.type === 'artifact' && event.artifactName && isImageArtifactName(event.artifactName)) {
             loadedScreenshot = true;
-            void this.loadScreenshotArtifact(startRes.jobId, event.artifactName, abort.signal);
+            void this.loadScreenshotArtifact(startRes.jobId, event.artifactName, abort.signal, generation);
           }
 
           if (event.type === 'error') {
@@ -558,7 +565,7 @@ export class NativeBuildController {
       if (!loadedScreenshot && report?.artifacts) {
         const imageEntry = Object.keys(report.artifacts).find((k) => isImageArtifactName(k));
         if (imageEntry) {
-          void this.loadScreenshotArtifact(startRes.jobId, imageEntry, abort.signal);
+          void this.loadScreenshotArtifact(startRes.jobId, imageEntry, abort.signal, generation);
         }
       }
 
@@ -581,20 +588,21 @@ export class NativeBuildController {
         return report;
       }
 
-      if (sawErrorEvent) {
+      if (abort.signal.aborted) {
         this.patchState({
-          runStatus: 'failed',
-          steps: this.markActiveStepError(),
+          runStatus: 'cancelled',
           elapsedMs: finalElapsed,
-          errorExcerpt: lastErrorMsg || 'Native build failed.',
+          errorExcerpt: 'Native build cancelled.',
         });
         return null;
       }
 
       this.patchState({
-        runStatus: 'passed',
-        steps: this.markAllStepsDone(),
+        runStatus: 'failed',
+        steps: this.markActiveStepError(),
         elapsedMs: finalElapsed,
+        errorExcerpt:
+          lastErrorMsg || 'Native build stream ended unexpectedly without a completion report.',
       });
       return null;
     } catch (err) {
@@ -627,6 +635,9 @@ export class NativeBuildController {
   }
 
   async cancelBuild(): Promise<void> {
+    if (this.state.runStatus !== 'running') {
+      return;
+    }
     const jobId = this.state.activeJobId;
     if (this.activeAbort) {
       this.activeAbort.abort();
@@ -639,14 +650,17 @@ export class NativeBuildController {
         // Best-effort cancellation on daemon
       }
     }
-    this.patchState({
-      runStatus: 'cancelled',
-      elapsedMs: this.runStartedAtMs > 0 ? Date.now() - this.runStartedAtMs : this.state.elapsedMs,
-      errorExcerpt: 'Native build cancelled.',
-    });
+    if (this.state.runStatus === 'running') {
+      this.patchState({
+        runStatus: 'cancelled',
+        elapsedMs: this.runStartedAtMs > 0 ? Date.now() - this.runStartedAtMs : this.state.elapsedMs,
+        errorExcerpt: 'Native build cancelled.',
+      });
+    }
   }
 
   dispose(): void {
+    this.runGeneration += 1;
     this.stopTimer();
     this.activeAbort?.abort();
     this.unsubDaemon();
