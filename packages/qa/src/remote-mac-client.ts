@@ -100,6 +100,11 @@ interface HealthResponseBody {
   error?: unknown;
 }
 
+interface RemoteStreamOutcome {
+  report: NativeVerifyReport | null;
+  deferredEvents: NativeVerifyProgressEvent[];
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -444,9 +449,12 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
   private async consumeNdjsonStream(
     res: Response,
     onProgress?: (evt: NativeVerifyProgressEvent) => void,
-  ): Promise<NativeVerifyReport | null> {
+  ): Promise<RemoteStreamOutcome> {
+    // 'artifact' and 'complete' frames name files that exist only on the worker until
+    // downloadArtifacts() copies them into req.outDir, so verify() re-emits them afterwards.
+    const deferredEvents: NativeVerifyProgressEvent[] = [];
     if (!res.body) {
-      return null;
+      return { report: null, deferredEvents };
     }
 
     const reader = res.body.getReader();
@@ -478,7 +486,11 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
         evt.message = this.redact(evt.message);
       }
 
-      onProgress?.(evt);
+      if (evt.type === 'artifact' || evt.type === 'complete') {
+        deferredEvents.push(evt);
+      } else {
+        onProgress?.(evt);
+      }
 
       if (evt.type === 'error') {
         throw new RemoteMacClientError(
@@ -516,7 +528,7 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
           buffer = buffer.slice(newlineIdx + 1);
           if (processLine(line)) {
             await reader.cancel().catch(() => {});
-            return terminalReport;
+            return { report: terminalReport, deferredEvents };
           }
           newlineIdx = buffer.indexOf('\n');
         }
@@ -534,7 +546,7 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
         processLine(buffer);
       }
 
-      return terminalReport;
+      return { report: terminalReport, deferredEvents };
     } catch (err) {
       await reader.cancel().catch(() => {});
       throw err;
@@ -1054,7 +1066,8 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
         );
       }
 
-      let report = await this.consumeNdjsonStream(streamRes, onProgress);
+      const streamOutcome = await this.consumeNdjsonStream(streamRes, onProgress);
+      let report = streamOutcome.report;
 
       // Fallback to polling GET /v1/jobs/:id if stream closed prematurely
       if (!report) {
@@ -1090,6 +1103,14 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
             }
           : {}),
       };
+
+      for (const evt of streamOutcome.deferredEvents) {
+        if (evt.type === 'complete') {
+          onProgress?.({ ...evt, report: finalReport });
+        } else if (evt.artifactName !== undefined && evt.artifactName in localArtifacts) {
+          onProgress?.(evt);
+        }
+      }
 
       // Job finished cleanly; clear activeJobId so no late DELETE is sent
       activeJobId = null;
