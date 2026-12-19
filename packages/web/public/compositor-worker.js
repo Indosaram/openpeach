@@ -435,7 +435,10 @@ function createSkiaSurface(ck, targetCanvas) {
   let resolvedBackend = 'Skia-CanvasKit-Wasm';
   if (typeof ck.MakeWebGLCanvasSurface === 'function') {
     try {
-      surface = ck.MakeWebGLCanvasSurface(targetCanvas);
+      // Dirty-rect partial repaints require preserving the WebGL backbuffer between frames;
+      // otherwise the browser clears untouched regions outside the dirty clip to solid black.
+      const colorSpace = (ck.ColorSpace && ck.ColorSpace.SRGB) ? ck.ColorSpace.SRGB : null;
+      surface = ck.MakeWebGLCanvasSurface(targetCanvas, colorSpace, { preserveDrawingBuffer: 1 });
       if (surface) {
         resolvedBackend = 'Skia-CanvasKit-WebGL';
       }

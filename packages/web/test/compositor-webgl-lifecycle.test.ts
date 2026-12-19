@@ -38,6 +38,7 @@ function createInstrumentedCanvasKit(imageByteSize = 1024 * 1024 * 4) {
   const tracker = {
     surfaceCreated: 0,
     surfaceDeleted: 0,
+    surfaceWebGLAttrs: null as Record<string, unknown> | null,
     imageCreated: 0,
     imageDeleted: 0,
     pictureCreated: 0,
@@ -201,8 +202,9 @@ function createInstrumentedCanvasKit(imageByteSize = 1024 * 1024 * 4) {
         }
       );
     },
-    MakeWebGLCanvasSurface() {
+    MakeWebGLCanvasSurface(_canvas: unknown, _colorSpace?: unknown, attrs?: Record<string, unknown>) {
       tracker.surfaceCreated += 1;
+      tracker.surfaceWebGLAttrs = attrs ?? null;
       const surfaceCanvas = makeMockCanvas();
       return makeDisposable(
         () => {
@@ -302,6 +304,7 @@ describe('WebGL CanvasKit persistent surface, 6-invariant dirty-rect clipping, a
 
     const stats = internals.getSkiaLifecycleStats();
     expect(tracker.surfaceCreated).toBe(1);
+    expect(tracker.surfaceWebGLAttrs?.preserveDrawingBuffer).toBeTruthy();
     expect(stats.skSurfaceAllocCount).toBe(1);
     expect(stats.surfaceReuseCount).toBe(120);
     expect(stats.pngEncodeCount).toBe(0);
