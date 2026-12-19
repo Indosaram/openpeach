@@ -196,7 +196,8 @@ describe('Linux (linux) systemd --user generator & installer', () => {
     expect(fs.existsSync(installed.targetPath)).toBe(true);
     expect(calls).toEqual([
       { command: 'systemctl', args: ['--user', 'daemon-reload'] },
-      { command: 'systemctl', args: ['--user', 'enable', '--now', 'openpeach-daemon.service'] },
+      { command: 'systemctl', args: ['--user', 'enable', 'openpeach-daemon.service'] },
+      { command: 'systemctl', args: ['--user', 'restart', 'openpeach-daemon.service'] },
     ]);
 
     calls.length = 0;
