@@ -56,6 +56,7 @@ export class ReanimatedWorkletRuntime {
   private readonly f64: Float64Array;
 
   private worker: Worker | null = null;
+  private workerError: Error | null = null;
   private disposed = false;
   private nextSlot = 0;
   private nextReqId = 1;
@@ -120,6 +121,16 @@ export class ReanimatedWorkletRuntime {
         timestampMs: performance.now(),
       });
       const err = new Error(`Reanimated worklet worker error: ${message}`);
+      this.workerError = err;
+      const failedWorker = this.worker;
+      this.worker = null;
+      if (failedWorker) {
+        try {
+          failedWorker.terminate();
+        } catch {
+          // ignore terminate errors on crashed worker
+        }
+      }
       for (const entry of this.pending.values()) {
         entry.reject(err);
       }
@@ -138,6 +149,9 @@ export class ReanimatedWorkletRuntime {
   }
 
   private sendRequest(payload: Record<string, unknown>): Promise<any> {
+    if (this.workerError) {
+      return Promise.reject(this.workerError);
+    }
     if (this.disposed || !this.worker) {
       return Promise.reject(new Error('ReanimatedWorkletRuntime has been disposed'));
     }
