@@ -349,6 +349,13 @@ export async function packFilteredProjectArchive(
 
   for (const file of files) {
     const fileBytes = readFileSync(file.fullPath);
+    // Sizes come from the earlier lstat; a file rewritten since then would overflow the preallocated
+    // buffer or leave stale sizes in the result, and would bypass maxUncompressedBytes.
+    if (fileBytes.byteLength !== file.size) {
+      throw new Error(
+        `File "${file.relPosix}" changed while packing (${file.size} -> ${fileBytes.byteLength} bytes); retry once writes settle`,
+      );
+    }
     const header = buildUstarHeader(file.relPosix, fileBytes.byteLength, file.mode);
     tarBuffer.set(header, offset);
     offset += TAR_BLOCK_SIZE;
