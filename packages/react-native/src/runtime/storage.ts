@@ -217,6 +217,9 @@ class MemoryFileDriver implements StorageDriver {
     secureStore: new Map(),
   };
   private hydrated = false;
+  private hydrationPromise: Promise<void> | null = null;
+  private hydrationGeneration = 0;
+  private flushChain: Promise<void> = Promise.resolve();
   private persistPath?: string;
 
   constructor(persistPath?: string) {
@@ -226,41 +229,68 @@ class MemoryFileDriver implements StorageDriver {
   setPersistPath(persistPath?: string): void {
     this.persistPath = persistPath;
     this.hydrated = false;
+    this.hydrationPromise = null;
+    this.hydrationGeneration++;
   }
 
-  private async ensureHydrated(): Promise<void> {
-    if (this.hydrated) return;
-    this.hydrated = true;
-    if (!this.persistPath) return;
+  private ensureHydrated(): Promise<void> {
+    if (this.hydrated) return Promise.resolve();
+    if (this.hydrationPromise) return this.hydrationPromise;
 
-    try {
-      const bunRuntime = (globalThis as { Bun?: typeof Bun }).Bun;
-      if (bunRuntime) {
-        const file = bunRuntime.file(this.persistPath);
-        if (await file.exists()) {
-          const raw = await file.text();
-          if (raw.trim().length > 0) {
-            const parsed = JSON.parse(raw) as Partial<PersistedStorageSnapshot>;
-            this.stores.asyncStorage = new Map(Object.entries(parsed.asyncStorage ?? {}));
-            this.stores.secureStore = new Map(Object.entries(parsed.secureStore ?? {}));
+    const persistPath = this.persistPath;
+    if (!persistPath) {
+      this.hydrated = true;
+      return Promise.resolve();
+    }
+
+    const generation = this.hydrationGeneration;
+    const promise = (async () => {
+      try {
+        const bunRuntime = (globalThis as { Bun?: typeof Bun }).Bun;
+        if (bunRuntime) {
+          const file = bunRuntime.file(persistPath);
+          if (await file.exists()) {
+            const raw = await file.text();
+            if (generation !== this.hydrationGeneration) {
+              return;
+            }
+            if (raw.trim().length > 0) {
+              const parsed = JSON.parse(raw) as Partial<PersistedStorageSnapshot>;
+              this.stores.asyncStorage = new Map(Object.entries(parsed.asyncStorage ?? {}));
+              this.stores.secureStore = new Map(Object.entries(parsed.secureStore ?? {}));
+            }
           }
         }
+      } catch {
+        // Ignore missing/unreadable snapshot and start clean
+      } finally {
+        if (generation === this.hydrationGeneration) {
+          this.hydrated = true;
+          this.hydrationPromise = null;
+        }
       }
-    } catch {
-      // Ignore missing/unreadable snapshot and start clean
-    }
+    })();
+
+    this.hydrationPromise = promise;
+    return promise;
   }
 
   private async flush(): Promise<void> {
-    if (!this.persistPath) return;
+    const persistPath = this.persistPath;
+    if (!persistPath) return;
     const bunRuntime = (globalThis as { Bun?: typeof Bun }).Bun;
     if (!bunRuntime) return;
 
-    const snapshot: PersistedStorageSnapshot = {
-      asyncStorage: Object.fromEntries(this.stores.asyncStorage.entries()),
-      secureStore: Object.fromEntries(this.stores.secureStore.entries()),
-    };
-    await bunRuntime.write(this.persistPath, JSON.stringify(snapshot, null, 2));
+    const next = this.flushChain.then(async () => {
+      if (this.persistPath !== persistPath) return;
+      const snapshot: PersistedStorageSnapshot = {
+        asyncStorage: Object.fromEntries(this.stores.asyncStorage.entries()),
+        secureStore: Object.fromEntries(this.stores.secureStore.entries()),
+      };
+      await bunRuntime.write(persistPath, JSON.stringify(snapshot, null, 2));
+    });
+    this.flushChain = next.catch(() => {});
+    await next;
   }
 
   async get(ns: StorageNamespace, key: string): Promise<string | null> {
@@ -293,6 +323,8 @@ class MemoryFileDriver implements StorageDriver {
   }
 
   async clearAll(): Promise<void> {
+    this.hydrationGeneration++;
+    this.hydrationPromise = null;
     this.stores.asyncStorage.clear();
     this.stores.secureStore.clear();
     this.hydrated = true;
@@ -302,6 +334,8 @@ class MemoryFileDriver implements StorageDriver {
   }
 
   async reload(): Promise<void> {
+    this.hydrationGeneration++;
+    this.hydrationPromise = null;
     this.stores.asyncStorage.clear();
     this.stores.secureStore.clear();
     this.hydrated = false;
