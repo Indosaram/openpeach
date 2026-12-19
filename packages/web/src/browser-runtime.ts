@@ -5953,6 +5953,7 @@ export function mountStudioRemoteConsole(
   }
 
   let githubDispatch: MountedGitHubDispatchPanel | null = null;
+  let recentRunsRequestSerial = 0;
   const ghDispatchRootEl = byId('native-gh-dispatch-root');
   if (ghDispatchRootEl) {
     const githubClient = options.githubClient ?? new GitHubDispatchClient();
@@ -5966,6 +5967,7 @@ export function mountStudioRemoteConsole(
       defaultDevice: options.defaultDevice,
       defaultBackend: options.defaultBackend,
       onDispatched: (result) => {
+        const serial = ++recentRunsRequestSerial;
         void githubClient
           .listRecentRuns({
             owner: result.owner,
@@ -5974,12 +5976,16 @@ export function mountStudioRemoteConsole(
             perPage: 5,
           })
           .then((runs) => {
+            if (serial !== recentRunsRequestSerial || !githubClient.hasToken()) return;
             githubDispatch?.renderRuns(runs);
           })
           .catch(() => {});
       },
     });
     githubDispatch.elements.dispatchButton.textContent = 'Trigger CI Build';
+    on(githubDispatch.elements.disconnectButton, 'click', () => {
+      recentRunsRequestSerial += 1;
+    });
   }
 
   return {
@@ -5988,6 +5994,7 @@ export function mountStudioRemoteConsole(
     githubDispatch,
     setPreviewHubOpen,
     dispose: () => {
+      recentRunsRequestSerial += 1;
       for (const fn of cleanups) {
         fn();
       }
