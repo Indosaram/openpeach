@@ -3468,6 +3468,7 @@ export async function createBrowserC3DemoRuntime(options?: {
   let mapTilesLoaded = 0;
   let mapAttribution = '© OpenStreetMap';
   let mapRequestSerial = 0;
+  let pickRequestSerial = 0;
 
   // Image Picker state
   let pickedImageUri: string | null = null;
@@ -3511,8 +3512,9 @@ export async function createBrowserC3DemoRuntime(options?: {
     pickedImageUri = asset.uri;
     pickedImageLabel = `${asset.fileName ?? 'photo.png'} (${asset.width}×${asset.height})`;
     pickedImageCount += 1;
+    const serial = ++pickRequestSerial;
     const png = await rasterizeImageUriToPngBase64(asset.uri, 240, 180);
-    if (disposed) return;
+    if (disposed || serial !== pickRequestSerial) return;
     pickedImageBase64 = png;
     emitFrame();
   }
