@@ -1413,18 +1413,26 @@ export const decay = (value: AnimatableValue, config: DecayAnimationConfig): Com
 
 export function sequence(animations: CompositeAnimation[]): CompositeAnimation {
   let current = 0;
+  let finished = false;
   return {
     start(callback) {
+      // Matches RN >=0.75/main sequenceImpl: a finished sequence started again, even without
+      // reset(), runs from its first animation. RN 0.70-0.74 threw here (facebook/react-native#59916).
+      if (finished) {
+        current = 0;
+        finished = false;
+      }
       const onComplete = (result: EndResult) => {
         if (!result.finished) {
           callback?.(result);
           return;
         }
-        current++;
-        if (current === animations.length) {
+        if (current === animations.length - 1) {
+          finished = true;
           callback?.(result);
           return;
         }
+        current++;
         animations[current]!.start(onComplete);
       };
       if (animations.length === 0) callback?.({ finished: true });
@@ -1438,6 +1446,7 @@ export function sequence(animations: CompositeAnimation[]): CompositeAnimation {
         if (idx <= current) animation.reset();
       });
       current = 0;
+      finished = false;
     },
     _startNativeLoop() {
       throw new Error('Loops run using the native driver cannot contain Animated.sequence animations');
