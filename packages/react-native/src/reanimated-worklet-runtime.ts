@@ -113,11 +113,17 @@ export class ReanimatedWorkletRuntime {
     };
 
     this.worker.onerror = (ev: ErrorEvent) => {
+      const message = ev.message || 'Worker runtime error';
       this.errors.push({
         workletId: '__worker__',
-        message: ev.message || 'Worker runtime error',
+        message,
         timestampMs: performance.now(),
       });
+      const err = new Error(`Reanimated worklet worker error: ${message}`);
+      for (const entry of this.pending.values()) {
+        entry.reject(err);
+      }
+      this.pending.clear();
     };
 
     this.initPromise = this.sendRequest({
@@ -138,7 +144,12 @@ export class ReanimatedWorkletRuntime {
     const reqId = this.nextReqId++;
     return new Promise((resolve, reject) => {
       this.pending.set(reqId, { resolve, reject });
-      this.worker!.postMessage({ ...payload, reqId });
+      try {
+        this.worker!.postMessage({ ...payload, reqId });
+      } catch (err) {
+        this.pending.delete(reqId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
