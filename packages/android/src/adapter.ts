@@ -101,6 +101,8 @@ export class AndroidProjectAdapter implements LiveProjectAdapter {
   private hmrEnabled = true;
   private openpeachPort = 0;
   private initialScan: AndroidProjectScan | null = null;
+  /** Bumped by every start() and stop(); a start() whose generation is stale abandons itself. */
+  private lifecycleGeneration = 0;
 
   constructor(projectDir: string, options: AndroidProjectAdapterOptions = {}) {
     this.projectDir = path.resolve(projectDir);
@@ -109,8 +111,10 @@ export class AndroidProjectAdapter implements LiveProjectAdapter {
   }
 
   async start(opts: LiveProjectAdapterStartOptions): Promise<void> {
+    const generation = ++this.lifecycleGeneration;
     if (this.watcher) {
-      await this.stop();
+      await this.teardown();
+      if (generation !== this.lifecycleGeneration) return;
     }
 
     this.activeDevice = opts.device ?? resolveDevicePreset('pixel-9');
@@ -137,6 +141,8 @@ export class AndroidProjectAdapter implements LiveProjectAdapter {
     });
 
     await watcher.start();
+    // stop() (or a newer start()) already detached and stopped this watcher.
+    if (generation !== this.lifecycleGeneration) return;
     this.initialScan = watcher.getLastScan() ?? this.initialScan;
   }
 
@@ -275,6 +281,11 @@ export class AndroidProjectAdapter implements LiveProjectAdapter {
   }
 
   async stop(): Promise<void> {
+    this.lifecycleGeneration += 1;
+    await this.teardown();
+  }
+
+  private async teardown(): Promise<void> {
     if (this.watcherUnsubscribe) {
       this.watcherUnsubscribe();
       this.watcherUnsubscribe = null;
