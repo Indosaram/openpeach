@@ -473,15 +473,17 @@ class IndexedDBDriver implements StorageDriver {
     mode: IDBTransactionMode,
     op: (store: IDBObjectStore) => IDBRequest<T>
   ): Promise<{ ok: true; value: T } | { ok: false }> {
-    const db = await this.openDB();
+    const opening = this.openDB();
+    const db = await opening;
+    if (opening !== this.dbPromise) return this.runTx(ns, mode, op);
     if (!db) return { ok: false };
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(ns, mode);
         const store = tx.objectStore(ns);
         const req = op(store);
-        req.onsuccess = () => resolve({ ok: true, value: req.result });
-        req.onerror = () => resolve({ ok: false });
+        tx.oncomplete = () => resolve({ ok: true, value: req.result });
+        tx.onabort = () => resolve({ ok: false });
       } catch {
         resolve({ ok: false });
       }
@@ -521,7 +523,9 @@ class IndexedDBDriver implements StorageDriver {
   }
 
   async reload(): Promise<void> {
+    const opened = this.dbPromise;
     this.dbPromise = null;
+    (await opened)?.close();
   }
 }
 

@@ -65,13 +65,16 @@ function createMockIndexedDB(): {
   >();
   const openedDbNames: string[] = [];
 
-  function makeReq<T>(value: T): IDBRequest<T> {
+  function makeReq<T>(value: T, tx: { oncomplete: (() => void) | null }): IDBRequest<T> {
     const req = {
       result: value,
       onsuccess: null as ((ev: Event) => void) | null,
       onerror: null as ((ev: Event) => void) | null,
     } as unknown as IDBRequest<T>;
-    queueMicrotask(() => req.onsuccess?.({ target: req } as unknown as Event));
+    queueMicrotask(() => {
+      req.onsuccess?.({ target: req } as unknown as Event);
+      tx.oncomplete?.();
+    });
     return req;
   }
 
@@ -95,26 +98,27 @@ function createMockIndexedDB(): {
         createObjectStore: () => ({}),
         transaction(ns: 'asyncStorage' | 'secureStore') {
           const map = dbStores[ns];
-          return {
+          const tx: { oncomplete: (() => void) | null } = { oncomplete: null };
+          return Object.assign(tx, {
             objectStore() {
               return {
-                get: (key: string) => makeReq(map.get(key)),
+                get: (key: string) => makeReq(map.get(key), tx),
                 put: (val: string, key: string) => {
                   map.set(key, val);
-                  return makeReq(key);
+                  return makeReq(key, tx);
                 },
                 delete: (key: string) => {
                   map.delete(key);
-                  return makeReq(undefined);
+                  return makeReq(undefined, tx);
                 },
-                getAllKeys: () => makeReq(Array.from(map.keys())),
+                getAllKeys: () => makeReq(Array.from(map.keys()), tx),
                 clear: () => {
                   map.clear();
-                  return makeReq(undefined);
+                  return makeReq(undefined, tx);
                 },
               };
             },
-          };
+          });
         },
       } as unknown as IDBDatabase;
 
