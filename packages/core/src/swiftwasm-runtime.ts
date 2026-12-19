@@ -423,6 +423,9 @@ export class IndexedDBWasmByteCache implements WasmByteCacheStore {
       } catch {
         resolve(null);
       }
+    }).then((db) => {
+      if (!db) this.dbPromise = null;
+      return db;
     });
     return this.dbPromise;
   }
