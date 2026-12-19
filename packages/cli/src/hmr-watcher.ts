@@ -235,6 +235,8 @@ export class HmrWatcher {
   private lastError: HmrErrorMessage | null = null;
 
   private rebuilding = false;
+  private lifecycleGeneration = 0;
+  private inFlightRebuild: Promise<void> | null = null;
   private pendingChange: { relPath: string; detectedAt: number } | null = null;
   private batchFirstDetectedAt: number | null = null;
   private batchChangedFile: string | null = null;
@@ -329,6 +331,7 @@ export class HmrWatcher {
     if (this.running) {
       return this.getInitialKeyframePacket();
     }
+    const generation = ++this.lifecycleGeneration;
     this.startedAtMs = Date.now();
     this.outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-hmr-bundle-'));
 
@@ -340,7 +343,10 @@ export class HmrWatcher {
 
     // The app bundle shares the host bridge singletons: expo-device / expo-constants describe this device.
     applyDeviceToExpoBridges(this.device);
-    const initial = await this.bundleAndEvaluate(true);
+    const initial = await this.bundleAndEvaluate(true, generation);
+    if (!initial) {
+      throw new Error('HmrWatcher: stopped during initial mount');
+    }
     this.currentScene = initial.scene;
     this.lastGoodScene = initial.scene;
     this.currentAccessibilityTree = initial.accessibilityTree;
@@ -379,6 +385,7 @@ export class HmrWatcher {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.lifecycleGeneration += 1;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -394,6 +401,14 @@ export class HmrWatcher {
         // ignore close errors
       }
       this.watcher = null;
+    }
+
+    if (this.inFlightRebuild) {
+      try {
+        await this.inFlightRebuild;
+      } catch {
+        // ignore errors from cancelled in-flight rebuild
+      }
     }
 
     if (this.root && !this.root.isUnmounted()) {
@@ -454,12 +469,18 @@ export class HmrWatcher {
       return;
     }
 
+    const generation = this.lifecycleGeneration;
     this.rebuilding = true;
+    const rebuildPromise = this.executeRebuild(changedFile, detectedAt, generation);
+    this.inFlightRebuild = rebuildPromise;
     try {
-      await this.executeRebuild(changedFile, detectedAt);
+      await rebuildPromise;
     } finally {
+      if (this.inFlightRebuild === rebuildPromise) {
+        this.inFlightRebuild = null;
+      }
       this.rebuilding = false;
-      if (this.pendingChange && this.running) {
+      if (this.pendingChange && this.running && generation === this.lifecycleGeneration) {
         const next = this.pendingChange;
         this.pendingChange = null;
         void this.handleChange(next.relPath, next.detectedAt);
@@ -500,13 +521,16 @@ export class HmrWatcher {
     return { laidOut, serializable, accessibilityTree, sceneHash };
   }
 
-  private async bundleAndEvaluate(isInitial: boolean): Promise<{
+  private async bundleAndEvaluate(
+    isInitial: boolean,
+    generation: number
+  ): Promise<{
     scene: SerializableSceneNode;
     accessibilityTree: unknown;
     sceneHash: string;
     bundleMs: number;
     statePreserved: boolean;
-  }> {
+  } | null> {
     if (!this.project || !this.outDir) {
       throw Object.assign(new Error('HmrWatcher: project not initialized'), {
         hmrPhase: 'resolve' as HmrErrorPhase,
@@ -534,9 +558,20 @@ export class HmrWatcher {
       } catch {
         // ignore
       }
+      if (generation !== this.lifecycleGeneration || (!isInitial && !this.running)) {
+        return null;
+      }
       throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
         hmrPhase: 'bundle' as HmrErrorPhase,
       });
+    }
+    if (generation !== this.lifecycleGeneration || (!isInitial && !this.running)) {
+      try {
+        fs.rmSync(versionOutDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      return null;
     }
     this.lastBuildDir = versionOutDir;
     if (prevBuildDir && prevBuildDir !== versionOutDir) {
@@ -554,9 +589,16 @@ export class HmrWatcher {
         bundled.bundlePath
       );
     } catch (err) {
+      if (generation !== this.lifecycleGeneration || (!isInitial && !this.running)) {
+        return null;
+      }
       throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
         hmrPhase: 'evaluate' as HmrErrorPhase,
       });
+    }
+
+    if (generation !== this.lifecycleGeneration || (!isInitial && !this.running)) {
+      return null;
     }
 
     if (typeof mod.default !== 'function') {
@@ -660,8 +702,12 @@ export class HmrWatcher {
     };
   }
 
-  private async executeRebuild(changedFile: string, detectedAt: number): Promise<void> {
-    if (!this.running) return;
+  private async executeRebuild(
+    changedFile: string,
+    detectedAt: number,
+    generation: number
+  ): Promise<void> {
+    if (!this.running || generation !== this.lifecycleGeneration) return;
     const nextVersion = ++this.version;
 
     try {
@@ -684,7 +730,10 @@ export class HmrWatcher {
       }
 
       const prevScene = this.lastGoodScene;
-      const result = await this.bundleAndEvaluate(false);
+      const result = await this.bundleAndEvaluate(false, generation);
+      if (!result || !this.running || generation !== this.lifecycleGeneration) {
+        return;
+      }
 
       this.frameNumber += 1;
       const diff = encodeSceneDiff(prevScene, result.scene, {
@@ -722,6 +771,9 @@ export class HmrWatcher {
       };
       this.emit(updateMsg);
     } catch (err) {
+      if (!this.running || generation !== this.lifecycleGeneration) {
+        return;
+      }
       const rebuildMs = Math.round((performance.now() - detectedAt) * 100) / 100;
       const phase: HmrErrorPhase =
         (err as { hmrPhase?: HmrErrorPhase })?.hmrPhase ?? 'bundle';
