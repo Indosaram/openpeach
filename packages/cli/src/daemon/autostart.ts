@@ -523,7 +523,10 @@ function buildCommandsForPlatform(
     return {
       installCommands: [
         { command: 'systemctl', args: ['--user', 'daemon-reload'] },
-        { command: 'systemctl', args: ['--user', 'enable', '--now', LINUX_SYSTEMD_UNIT_NAME] },
+        { command: 'systemctl', args: ['--user', 'enable', LINUX_SYSTEMD_UNIT_NAME] },
+        // `enable --now` is a no-op on an already-active unit, so a reinstall would keep the
+        // old ExecStart running; restart starts a stopped unit or replaces a running one.
+        { command: 'systemctl', args: ['--user', 'restart', LINUX_SYSTEMD_UNIT_NAME] },
       ],
       uninstallCommands: [
         { command: 'systemctl', args: ['--user', 'disable', '--now', LINUX_SYSTEMD_UNIT_NAME], ignoreFailure: true },
