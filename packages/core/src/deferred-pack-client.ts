@@ -193,6 +193,8 @@ export class DeferredPackLoader {
   private readonly fetchFn: typeof fetch;
   private manifest: DeferredPackManifest | null;
   private cacheEpoch = 0;
+  private manifestRequestSeq = 0;
+  private appliedManifestSeq = 0;
   private readonly chunkCache = new Map<string, Uint8Array>();
   private readonly inFlight = new Map<string, Promise<Uint8Array>>();
   private readonly fetchHistory: DeferredPackFetchMetrics[] = [];
@@ -218,8 +220,10 @@ export class DeferredPackLoader {
     const expectedHash = options?.expectedManifestSha256 ?? this.expectedManifestSha256;
     let candidate = this.manifest;
     let fetchedNew = false;
+    let requestSeq = 0;
 
     if (!candidate || options?.forceRefresh) {
+      requestSeq = ++this.manifestRequestSeq;
       const url = resolvePackUrl(this.baseUrl, this.manifestUrl);
       const res = await this.fetchFn(url, { method: 'GET' });
       if (!res.ok) {
@@ -245,12 +249,16 @@ export class DeferredPackLoader {
     }
 
     if (fetchedNew) {
+      if (requestSeq < this.appliedManifestSeq && this.manifest !== null) {
+        return this.manifest;
+      }
       const prevHash = this.manifest?.manifestSha256?.toLowerCase() ?? '';
       const nextHash = candidate.manifestSha256?.toLowerCase() ?? '';
       if (this.manifest !== null && (!prevHash || !nextHash || prevHash !== nextHash)) {
         this.clearCache();
       }
       this.manifest = candidate;
+      this.appliedManifestSeq = requestSeq;
     }
 
     return this.manifest!;

@@ -71,4 +71,31 @@ describe('ReanimatedWorkletRuntime RPC & error-lifecycle invariants', () => {
       await runtime.dispose();
     }
   });
+
+  test('subsequent RPC calls after worker.onerror reject immediately without hanging', async () => {
+    const runtime = new ReanimatedWorkletRuntime(32);
+    try {
+      await runtime.ready();
+
+      const internal = runtime as unknown as RuntimeInternals;
+      const worker = internal.worker!;
+
+      // Crash the worker via onerror
+      worker.onerror?.({ message: 'Fatal OOM crash' } as ErrorEvent);
+
+      // Liveness probe reports false without enqueueing a hung pending RPC
+      await expect(runtime.ping()).resolves.toBe(false);
+      expect(internal.pending.size).toBe(0);
+
+      // Subsequent RPCs reject immediately with the worker crash error and never enqueue in pending
+      const postCrashStep = runtime.stepAll({ frameTimeSec: 0 });
+      postCrashStep.catch(() => {});
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(internal.pending.size).toBe(0);
+      await expect(postCrashStep).rejects.toThrow(/Fatal OOM crash/);
+    } finally {
+      await runtime.dispose();
+    }
+  });
 });

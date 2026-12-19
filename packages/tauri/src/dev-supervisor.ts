@@ -506,6 +506,7 @@ export class TauriDevSupervisor {
   private attachedToExisting = false;
   private injectScriptProvider: string | (() => string);
   private stopped = false;
+  private startGeneration = 0;
 
   constructor(options: TauriDevSupervisorOptions) {
     this.options = options;
@@ -562,6 +563,7 @@ export class TauriDevSupervisor {
   }
 
   async start(): Promise<{ proxyUrl: string; proxyOrigin: string; proxyPort: number }> {
+    const generation = ++this.startGeneration;
     this.stopped = false;
 
     if (this.options.devUrl) {
@@ -570,16 +572,26 @@ export class TauriDevSupervisor {
       const devUrlStr = this.upstreamDevUrl.toString();
 
       if (await isUrlReachable(devUrlStr, 800)) {
+        if (this.stopped || generation !== this.startGeneration) {
+          throw new Error('TauriDevSupervisor stopped during start');
+        }
         this.attachedToExisting = true;
       } else if (this.options.beforeDevCommand) {
+        if (this.stopped || generation !== this.startGeneration) {
+          throw new Error('TauriDevSupervisor stopped during start');
+        }
         this.attachedToExisting = false;
-        await this.spawnAndAwaitDevServer(this.options.beforeDevCommand, devUrlStr);
+        await this.spawnAndAwaitDevServer(this.options.beforeDevCommand, devUrlStr, generation);
       } else {
         this.attachedToExisting = false;
       }
     } else {
       this.upstreamDevUrl = null;
       this.staticRootDir = this.resolveStaticRoot();
+    }
+
+    if (this.stopped || generation !== this.startGeneration) {
+      throw new Error('TauriDevSupervisor stopped during start');
     }
 
     this.server = Bun.serve<ProxyWsData>({
@@ -693,7 +705,11 @@ export class TauriDevSupervisor {
     };
   }
 
-  private async spawnAndAwaitDevServer(command: string, devUrl: string): Promise<void> {
+  private async spawnAndAwaitDevServer(
+    command: string,
+    devUrl: string,
+    generation: number
+  ): Promise<void> {
     const cwd = this.options.beforeDevCommandCwd
       ? path.resolve(this.options.projectDir, this.options.beforeDevCommandCwd)
       : path.resolve(this.options.projectDir);
@@ -732,8 +748,20 @@ export class TauriDevSupervisor {
     const deadline = Date.now() + readyTimeoutMs;
 
     while (Date.now() < deadline) {
-      if (this.stopped) return;
+      if (this.stopped || generation !== this.startGeneration) {
+        await killProcessGroup(child);
+        if (this.devChild === child) {
+          this.devChild = null;
+        }
+        return;
+      }
       if (await isUrlReachable(devUrl, 750)) {
+        if (this.stopped || generation !== this.startGeneration) {
+          await killProcessGroup(child);
+          if (this.devChild === child) {
+            this.devChild = null;
+          }
+        }
         return;
       }
       if (exitState.exited) {
@@ -907,6 +935,7 @@ export class TauriDevSupervisor {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.startGeneration += 1;
     const srv = this.server;
     this.server = null;
     if (srv) {
