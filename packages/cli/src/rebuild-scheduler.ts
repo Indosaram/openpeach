@@ -19,16 +19,19 @@ export function createRebuildScheduler<T>(options: {
 
   async function drain(firstReason: string): Promise<void> {
     let reason: string | null = firstReason;
-    while (reason !== null) {
-      try {
-        options.onBuilt(await options.build(), reason);
-      } catch (err) {
-        options.onError(err, reason);
+    try {
+      while (reason !== null) {
+        try {
+          options.onBuilt(await options.build(), reason);
+        } catch (err) {
+          options.onError(err, reason);
+        }
+        reason = pendingReason;
+        pendingReason = null;
       }
-      reason = pendingReason;
-      pendingReason = null;
+    } finally {
+      running = null;
     }
-    running = null;
   }
 
   return {
