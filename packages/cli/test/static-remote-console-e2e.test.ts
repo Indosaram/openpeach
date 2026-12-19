@@ -212,7 +212,10 @@ describe('static-remote-console E2E (Wave 3 Task 8)', () => {
     });
     const badTestBody = (await badTestRes.json()) as DaemonRemoteTestResponse;
     expect(badTestBody.ok).toBe(false);
-    expect([401, 403]).toContain(badTestBody.statusCode);
+    expect(typeof badTestBody.statusCode).toBe('number');
+    if (typeof badTestBody.statusCode === 'number') {
+      expect([401, 403]).toContain(badTestBody.statusCode);
+    }
   });
 
   test('worker enforces CORS, PNA preflight, auth, and origin allowlist on /v1/health', async () => {

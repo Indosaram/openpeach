@@ -32,6 +32,8 @@ export interface S3Credentials {
   sessionToken?: string;
 }
 
+export type S3FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
 export interface S3UploadOptions {
   sourceDir: string;
   bucket: string;
@@ -45,7 +47,7 @@ export interface S3UploadOptions {
   dryRun?: boolean;
   env?: Record<string, string | undefined>;
   now?: Date;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: S3FetchLike;
 }
 
 export interface UploadedObjectRecord {
@@ -601,7 +603,7 @@ export interface S3GetObjectOptions {
   secretAccessKey?: string;
   sessionToken?: string;
   env?: Record<string, string | undefined>;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: S3FetchLike;
   now?: Date;
 }
 
@@ -626,7 +628,7 @@ export interface S3PutObjectOptions {
   sessionToken?: string;
   dryRun?: boolean;
   env?: Record<string, string | undefined>;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: S3FetchLike;
   now?: Date;
 }
 
@@ -788,7 +790,7 @@ export async function putObjectToS3(opts: S3PutObjectOptions): Promise<S3PutObje
     response = await fetchImpl(objectUrl, {
       method: 'PUT',
       headers: signed.headers,
-      body: bodyBytes,
+      body: new Uint8Array(bodyBytes),
     });
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
