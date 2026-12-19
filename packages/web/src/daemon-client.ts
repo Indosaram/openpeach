@@ -382,6 +382,7 @@ export class DaemonClient {
   private readonly createObjectURLImpl?: (blob: Blob) => string;
 
   private token: string | null = null;
+  private sessionGeneration = 0;
   private state: DaemonClientState;
   private readonly listeners = new Set<DaemonClientListener>();
 
@@ -455,6 +456,7 @@ export class DaemonClient {
     if (!token) {
       throw new Error('Daemon pairing token is required');
     }
+    this.sessionGeneration += 1;
     this.token = token;
     if (opts.persist !== false) {
       safeStorageSet(this.env.sessionStorage, DAEMON_STORAGE_KEYS.BASE_URL, baseUrl);
@@ -470,6 +472,7 @@ export class DaemonClient {
   }
 
   disconnect(opts: { clearStorage?: boolean } = {}): void {
+    this.sessionGeneration += 1;
     this.token = null;
     if (opts.clearStorage !== false) {
       safeStorageRemove(this.env.sessionStorage, DAEMON_STORAGE_KEYS.BASE_URL);
@@ -520,6 +523,7 @@ export class DaemonClient {
     path: string,
     init: { method?: string; body?: unknown; signal?: AbortSignal } = {}
   ): Promise<T> {
+    const generation = this.sessionGeneration;
     const { baseUrl } = this.requireConfig();
     const headers = this.authHeaders(
       init.body !== undefined ? { 'Content-Type': 'application/json' } : undefined
@@ -545,7 +549,7 @@ export class DaemonClient {
       } catch {
         // Ignore non-JSON error body
       }
-      if (resp.status === 401 || resp.status === 403) {
+      if ((resp.status === 401 || resp.status === 403) && generation === this.sessionGeneration) {
         this.updateState({ status: 'unauthorized', error: errMsg });
       }
       throw new DaemonRequestError(errMsg, resp.status, code);
@@ -566,9 +570,13 @@ export class DaemonClient {
       this.updateState({ status: 'offline', health: null, error: null });
       return null;
     }
+    const generation = this.sessionGeneration;
     this.updateState({ status: 'connecting', error: null });
     try {
       const health = await this.requestJson<DaemonHealthResponse>(DAEMON_ROUTES.HEALTH, { signal });
+      if (generation !== this.sessionGeneration) {
+        return null;
+      }
       this.updateState({
         status: 'connected',
         health,
@@ -577,6 +585,9 @@ export class DaemonClient {
       });
       return health;
     } catch (err) {
+      if (generation !== this.sessionGeneration) {
+        return null;
+      }
       if (err instanceof DaemonRequestError && (err.status === 401 || err.status === 403)) {
         this.updateState({
           status: 'unauthorized',
@@ -600,8 +611,9 @@ export class DaemonClient {
    * Returns `true` if connected, `false` if offline/unauthorized (never throws).
    */
   async connect(signal?: AbortSignal): Promise<boolean> {
+    const generation = this.sessionGeneration;
     const health = await this.checkHealth(signal);
-    if (!health) {
+    if (!health || generation !== this.sessionGeneration) {
       return false;
     }
     try {
@@ -609,15 +621,18 @@ export class DaemonClient {
     } catch {
       // Health succeeded; project list failure shouldn't break connectivity.
     }
-    return true;
+    return generation === this.sessionGeneration;
   }
 
   async listProjects(signal?: AbortSignal): Promise<DaemonProjectListResponse> {
+    const generation = this.sessionGeneration;
     const list = await this.requestJson<DaemonProjectListResponse>(DAEMON_ROUTES.PROJECTS, { signal });
-    this.updateState({
-      projects: Array.isArray(list.projects) ? list.projects : [],
-      activeProjectId: list.activeProjectId ?? null,
-    });
+    if (generation === this.sessionGeneration) {
+      this.updateState({
+        projects: Array.isArray(list.projects) ? list.projects : [],
+        activeProjectId: list.activeProjectId ?? null,
+      });
+    }
     return list;
   }
 
@@ -654,6 +669,7 @@ export class DaemonClient {
     projectId: string,
     signal?: AbortSignal
   ): Promise<{ activeProjectId: string; project?: DaemonProjectEntry }> {
+    const generation = this.sessionGeneration;
     const res = await this.requestJson<{ activeProjectId?: string; project?: DaemonProjectEntry }>(
       `${DAEMON_ROUTES.PROJECTS}/${encodeURIComponent(projectId)}/activate`,
       {
@@ -662,7 +678,9 @@ export class DaemonClient {
       }
     );
     const activeProjectId = res?.activeProjectId ?? projectId;
-    this.updateState({ activeProjectId });
+    if (generation === this.sessionGeneration) {
+      this.updateState({ activeProjectId });
+    }
     return { activeProjectId, project: res?.project };
   }
 

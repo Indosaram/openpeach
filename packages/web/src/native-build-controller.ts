@@ -638,6 +638,7 @@ export class NativeBuildController {
     if (this.state.runStatus !== 'running') {
       return;
     }
+    const generation = this.runGeneration;
     const jobId = this.state.activeJobId;
     if (this.activeAbort) {
       this.activeAbort.abort();
@@ -650,7 +651,7 @@ export class NativeBuildController {
         // Best-effort cancellation on daemon
       }
     }
-    if (this.state.runStatus === 'running') {
+    if (generation === this.runGeneration && this.state.runStatus === 'running') {
       this.patchState({
         runStatus: 'cancelled',
         elapsedMs: this.runStartedAtMs > 0 ? Date.now() - this.runStartedAtMs : this.state.elapsedMs,
