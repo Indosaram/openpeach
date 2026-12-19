@@ -98,6 +98,8 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
   private proxyOrigin: string | null = null;
   private proxyPort: number | null = null;
   private started = false;
+  /** Bumped by every start() and stop(); a start() whose generation is stale abandons itself. */
+  private lifecycleGeneration = 0;
 
   constructor(projectDir: string, options: TauriProjectAdapterOptions = {}) {
     this.projectDir = path.resolve(projectDir);
@@ -152,8 +154,10 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
   }
 
   async start(opts: LiveProjectAdapterStartOptions): Promise<void> {
-    if (this.started) {
-      await this.stop();
+    const generation = ++this.lifecycleGeneration;
+    if (this.started || this.devSupervisor || this.rustProxy) {
+      await this.teardown();
+      if (generation !== this.lifecycleGeneration) return;
     }
 
     this.activeDevice = opts.device;
@@ -192,8 +196,19 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
         }),
     });
 
-    const proxyInfo = await supervisor.start();
+    // Own the supervisor before awaiting it so a concurrent stop() can release it.
     this.devSupervisor = supervisor;
+    let proxyInfo: Awaited<ReturnType<TauriDevSupervisor['start']>>;
+    try {
+      proxyInfo = await supervisor.start();
+    } catch (err) {
+      if (generation !== this.lifecycleGeneration) return;
+      this.devSupervisor = null;
+      await supervisor.stop();
+      throw err;
+    }
+    // stop() (or a newer start()) already stopped this supervisor.
+    if (generation !== this.lifecycleGeneration) return;
     this.proxyUrl = proxyInfo.proxyUrl;
     this.proxyOrigin = proxyInfo.proxyOrigin;
     this.proxyPort = proxyInfo.proxyPort;
@@ -219,10 +234,12 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
       try {
         await proxy.start();
       } catch (err) {
+        if (generation !== this.lifecycleGeneration) return;
         // Clean up supervisor and proxy if initial Rust build fails
         await this.stop();
         throw err;
       }
+      if (generation !== this.lifecycleGeneration) return;
     }
 
     this.started = true;
@@ -512,6 +529,11 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
   }
 
   async stop(): Promise<void> {
+    this.lifecycleGeneration += 1;
+    await this.teardown();
+  }
+
+  private async teardown(): Promise<void> {
     const proxy = this.rustProxy;
     const supervisor = this.devSupervisor;
     this.rustProxy = null;
