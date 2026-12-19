@@ -112,10 +112,19 @@ export class PlayoutBuffer<T extends PlayoutPacket = PlayoutPacket> {
     this.recordTransit(transitMs);
 
     if (!packet.inMotion) {
-      // Idle bypass: zero-latency presentation. Queued motion packets are incremental
-      // diffs, so they are released in order ahead of this packet instead of dropped.
-      const flushed = this.queue.map((entry) => entry.packet);
-      this.queue = [];
+      // Idle bypass: zero-latency presentation. Release only queued motion diffs
+      // with seq <= packet.seq ahead of this packet so higher-seq packets never
+      // play before an out-of-order lower-seq idle packet.
+      const flushed: T[] = [];
+      const remaining: typeof this.queue = [];
+      for (const entry of this.queue) {
+        if (entry.packet.seq <= packet.seq) {
+          flushed.push(entry.packet);
+        } else {
+          remaining.push(entry);
+        }
+      }
+      this.queue = remaining;
       this.bypassedCount += 1;
       return {
         immediate: packet,

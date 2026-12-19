@@ -2636,8 +2636,16 @@
           const { targetDelayMs } = this.computeMetrics();
 
           if (!packet.inMotion) {
-            const flushed = queue.map((entry) => entry.packet);
-            queue = [];
+            const flushed = [];
+            const remaining = [];
+            for (const entry of queue) {
+              if (entry.packet.seq <= packet.seq) {
+                flushed.push(entry.packet);
+              } else {
+                remaining.push(entry);
+              }
+            }
+            queue = remaining;
             return { immediate: packet, flushed, playoutAtMs: nowMs, delayMs: 0, bypassed: true, targetDelayMs };
           }
           const playoutAtMs = Math.max(nowMs, packet.sentAtMs + targetDelayMs);
