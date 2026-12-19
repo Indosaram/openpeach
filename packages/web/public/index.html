@@ -47,6 +47,12 @@
       --status-ok: #34D399;
       --status-warn: #FBBF24;
       --status-error: #F87171;
+      --stage-grid-dot: rgba(255, 255, 255, 0.055);
+      --stage-keylight: radial-gradient(ellipse 680px 380px at 50% 0%, rgba(255, 148, 115, 0.075), transparent 72%);
+      --hud-bg: rgba(14, 14, 16, 0.90);
+      --hud-error-bg: rgba(26, 13, 15, 0.96);
+      --bezel-shadow: 0 28px 72px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 0 0 1px rgba(0, 0, 0, 0.6);
+      --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
 
       --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -84,6 +90,12 @@
       --status-ok: #008236;
       --status-warn: #BB4D00;
       --status-error: #C10007;
+      --stage-grid-dot: rgba(14, 14, 16, 0.07);
+      --stage-keylight: radial-gradient(ellipse 680px 380px at 50% 0%, rgba(195, 80, 57, 0.065), transparent 72%);
+      --hud-bg: rgba(255, 255, 255, 0.92);
+      --hud-error-bg: rgba(255, 245, 245, 0.97);
+      --bezel-shadow: 0 24px 56px rgba(14, 14, 16, 0.18), 0 4px 14px rgba(14, 14, 16, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 0 0 1px rgba(0, 0, 0, 0.6);
+      --card-shadow: 0 1px 2px rgba(14, 14, 16, 0.05);
     }
 
     * { box-sizing: border-box; }
@@ -423,12 +435,14 @@
       flex-direction: column;
       align-items: center;
       justify-content: flex-start;
-      padding: 12px 20px 16px;
-      gap: 8px;
+      padding: 14px 24px 18px;
+      gap: 10px;
       overflow: auto;
       background-color: var(--surface-canvas);
-      background-image: radial-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px);
-      background-size: 24px 24px;
+      background-image:
+        var(--stage-keylight),
+        radial-gradient(var(--stage-grid-dot) 1px, transparent 1px);
+      background-size: 100% 100%, 24px 24px;
     }
 
     /* One non-wrapping row so the strip height never changes and the device keeps its native size when it fits. */
@@ -438,6 +452,11 @@
       align-items: center;
       justify-content: safe center;
       gap: 6px;
+      padding: 4px 8px;
+      border-radius: var(--radius-pill);
+      background: color-mix(in srgb, var(--surface-panel) 84%, transparent);
+      border: 1px solid var(--border-subtle);
+      backdrop-filter: blur(8px);
       max-width: 100%;
       overflow-x: auto;
       scrollbar-width: none;
@@ -448,7 +467,7 @@
       flex-shrink: 0;
       height: 22px;
       font-size: 10.5px;
-      background: color-mix(in srgb, var(--surface-panel) 82%, transparent);
+      background: color-mix(in srgb, var(--surface-elevated) 78%, transparent);
       border-color: var(--border-subtle);
     }
     .status-strip .pill::before { display: none; }
@@ -469,12 +488,9 @@
       position: relative;
       padding: 12px;
       border-radius: 52px;
-      background: linear-gradient(160deg, #25262B 0%, #15161A 52%, #1C1D22 100%);
-      border: 1px solid rgba(255, 255, 255, 0.11);
-      box-shadow:
-        0 24px 64px rgba(0, 0, 0, 0.56),
-        inset 0 1px 0 rgba(255, 255, 255, 0.14),
-        inset 0 0 0 1px rgba(0, 0, 0, 0.6);
+      background: linear-gradient(160deg, #27282E 0%, #141519 52%, #1D1E24 100%);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: var(--bezel-shadow);
       flex-shrink: 0;
       transition: border-radius var(--motion-emphasis);
     }
@@ -526,7 +542,7 @@
       background: linear-gradient(180deg, #2A2C32 0%, #22242A 100%);
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       color: var(--ink-secondary);
-      font-family: var(--font-ui);
+      font-family: var(--font-sans);
       font-size: 12px;
       font-weight: 500;
     }
@@ -644,11 +660,23 @@
       pointer-events: none;
       display: none;
       z-index: 6;
-      border-top: 59px solid rgba(255, 148, 115, 0.16);
-      border-bottom: 34px solid rgba(255, 148, 115, 0.16);
-      box-shadow: inset 0 1px 0 rgba(255, 148, 115, 0.5), inset 0 -1px 0 rgba(255, 148, 115, 0.5);
     }
     .safe-area-overlay.visible { display: block; }
+    .safe-area-band {
+      position: absolute;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(255, 148, 115, 0.18);
+      border: 1px dashed rgba(255, 148, 115, 0.58);
+      color: var(--accent-peach);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.02em;
+      pointer-events: none;
+    }
 
     .inspector-overlay {
       position: absolute;
@@ -695,7 +723,7 @@
       min-width: 118px;
       padding: 8px 10px;
       border-radius: var(--radius-md);
-      background: rgba(14, 14, 16, 0.88);
+      background: var(--hud-bg);
       backdrop-filter: blur(10px);
       border: 1px solid var(--border-default);
       font-family: var(--font-mono);
@@ -724,7 +752,7 @@
       z-index: 9;
       padding: 4px 10px;
       border-radius: var(--radius-pill);
-      background: rgba(19, 19, 19, 0.92);
+      background: var(--hud-bg);
       border: 1px solid var(--border-default);
       color: var(--ink-primary);
       font-family: var(--font-mono);
@@ -750,7 +778,7 @@
       gap: 6px;
       padding: 12px;
       border-radius: var(--radius-md);
-      background: rgba(24, 14, 16, 0.96);
+      background: var(--hud-error-bg);
       border: 1px solid var(--status-error);
       color: var(--ink-primary);
     }
@@ -790,19 +818,20 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      padding-bottom: 10px;
+      gap: 10px;
+      padding-bottom: 12px;
       border-bottom: 1px solid var(--border-subtle);
     }
     .sidebar-header h1 {
       margin: 0;
-      font-size: 13px;
+      font-size: 28px;
       font-weight: 600;
-      letter-spacing: -0.01em;
+      line-height: 1.1;
+      letter-spacing: -0.03em;
       color: var(--ink-primary);
       display: flex;
-      align-items: center;
-      gap: 8px;
+      align-items: baseline;
+      gap: 10px;
     }
     .badge {
       font-family: var(--font-mono);
@@ -811,8 +840,10 @@
       color: var(--ink-secondary);
       background: var(--surface-elevated);
       border: 1px solid var(--border-default);
-      padding: 2px 7px;
+      padding: 2px 8px;
       border-radius: var(--radius-pill);
+      letter-spacing: 0;
+      line-height: 1.35;
     }
 
     .section-title {
@@ -828,15 +859,31 @@
       background: var(--surface-elevated);
       border: 1px solid var(--border-default);
       border-radius: var(--radius-lg);
-      padding: 12px;
+      padding: 13px 14px;
       display: flex;
       flex-direction: column;
       gap: 10px;
+      box-shadow: var(--card-shadow);
     }
 
     .controls {
       display: flex;
       flex-wrap: wrap;
+      gap: 6px;
+    }
+    .controls-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .controls-grid .primary {
+      grid-column: 1 / -1;
+      height: 36px;
+      font-size: 12.5px;
+    }
+    .controls-timeline {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
       gap: 6px;
     }
 
@@ -1162,10 +1209,16 @@
     .mock-drawer.open { display: flex; }
 
     .mock-drawer-header {
+      position: sticky;
+      top: -16px;
+      z-index: 4;
+      margin: -16px -16px 0;
+      padding: 14px 16px 10px;
+      background: color-mix(in srgb, var(--surface-panel) 92%, transparent);
+      backdrop-filter: blur(8px);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding-bottom: 10px;
       border-bottom: 1px solid var(--border-subtle);
     }
     .mock-drawer-header h2 {
@@ -1612,7 +1665,7 @@
       background: var(--ink-tertiary);
     }
     .native-step[data-status="active"] {
-      background: var(--wash-active);
+      background: var(--accent-peach-soft);
       border-color: var(--border-strong);
       color: var(--ink-primary);
       font-weight: 600;
@@ -1769,26 +1822,42 @@
     }
 
     @media (max-width: 1023px) {
-      body { height: auto; overflow: auto; }
+      body { height: auto; overflow-x: clip; overflow-y: auto; }
       /* The wrapped topbar is several rows tall here, so it scrolls away instead of pinning. */
-      .studio-topbar { position: static; height: auto; flex-wrap: wrap; padding: 10px 12px; }
-      .topbar-left, .topbar-center { flex: 1 1 100%; }
+      .studio-topbar { position: static; height: auto; flex-wrap: wrap; padding: 10px 12px; gap: 8px; width: 100%; max-width: 100%; }
+      .topbar-left, .topbar-center, .topbar-right { flex: 1 1 100%; max-width: 100%; }
       .target-switcher { min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
       /* Wrap instead of scrolling: a scroll container would clip the absolutely positioned QR popover. */
       .collab-toolbar { min-width: 0; max-width: 100%; flex-wrap: wrap; height: auto; }
-      .topbar-right { margin-left: auto; }
-      .status-strip { flex-wrap: wrap; justify-content: center; }
-      .status-strip .pill { font-size: 12px; }
-      /* Touch-sized controls and a 12px text floor on the stacked phone/tablet layout. */
-      .target-btn, .toolbar-btn, .mock-toggle-btn, .device-selector-wrap select { height: 36px; }
-      .collab-toolbar .toolbar-btn { width: 36px; }
-      .sidebar button, .mock-drawer button, .native-build-drawer button { min-height: 36px; }
-      .device-selector-wrap select { background-position: calc(100% - 10px) 16px, calc(100% - 6px) 16px; }
-      .pill, .target-status, .hmr-hud, .hmr-error-body, .badge, .section-title, .inspector-kv span, .inspector-kv strong,
-      .inspector-path, .scrubber-meta, details.workbench-details summary, .metric span, .metric strong, .mock-log-pre,
-      .mock-meta, .mock-chips button, .mock-error, .perm-badge, .mock-upload-row, .mock-upload-row input[type="file"] { font-size: 12px; }
-      .workbench { flex-direction: column; overflow: visible; }
-      .sidebar, .mock-drawer, .native-build-drawer { width: 100%; border-left: none; border-top: 1px solid var(--border-subtle); }
+      .topbar-right { margin-left: 0; flex-wrap: wrap; justify-content: flex-start; gap: 6px; }
+      .stage { padding: 12px 12px 16px; max-width: 100%; }
+      .status-strip { flex-wrap: wrap; justify-content: center; border-radius: var(--radius-lg); padding: 6px 8px; }
+      .status-strip .pill { font-size: 12px; height: 26px; }
+      .controls-timeline { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      /* Touch-sized controls (>= 44px WCAG/HIG) and a strict 12px text floor on the stacked phone/tablet layout. */
+      .target-btn, .toolbar-btn, .mock-toggle-btn, .device-selector-wrap select, .project-switcher, .project-switcher select { min-height: 44px; height: 44px; font-size: 12px; }
+      .collab-toolbar .toolbar-btn { width: 44px; min-width: 44px; }
+      .daemon-pair-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+      .icon-close-btn { width: 44px !important; height: 44px !important; }
+      .sidebar button, .mock-drawer button, .native-build-drawer button,
+      .native-backend-btn, .daemon-popover-actions button,
+      details.workbench-details summary,
+      input[type="text"], .daemon-field input, input[type="range"] { min-height: 44px; }
+      .device-selector-wrap select { background-position: calc(100% - 10px) 20px, calc(100% - 6px) 20px; }
+      pre#a11y-tree, .pill, .target-status, .hmr-hud, .hmr-error-body, .badge, .section-title, .brand-version,
+      .inspector-kv span, .inspector-kv strong, .inspector-path, .scrubber-meta,
+      details.workbench-details summary, .metric span, .metric strong, .mock-log-pre,
+      .mock-meta, .mock-chips button, .mock-error, .perm-badge, .mock-upload-row,
+      .mock-upload-row input[type="file"], .daemon-status-badge, .daemon-cmd-hint,
+      .daemon-field label, .daemon-field input, .native-backend-btn, .native-capability-note, .native-step,
+      .native-sponsor-pill, .native-summary-pill, .native-error-excerpt, .native-log-pre,
+      .native-setup-option p, .native-setup-link,
+      .tauri-inspector-subtitle, .tauri-command-chip, .tauri-ipc-log, .tauri-empty,
+      .perf-hud, .inspector-dim-badge, .qr-share-url, .native-timer,
+      .desktop-win-btn, .desktop-window-title, .device-selector-wrap label,
+      .safe-area-band, .sidebar button, .mock-drawer button, .native-build-drawer button { font-size: 12px; }
+      .workbench { flex-direction: column; overflow: visible; max-width: 100%; }
+      .sidebar, .mock-drawer, .native-build-drawer { width: 100%; max-width: 100%; border-left: none; border-top: 1px solid var(--border-subtle); }
     }
   </style>
 </head>
@@ -1862,6 +1931,16 @@
 
     <div class="topbar-right">
       <span id="pill-ws" class="pill">WS: Connecting</span>
+      <button
+        id="btn-studio-theme"
+        type="button"
+        class="daemon-pair-btn"
+        aria-pressed="false"
+        aria-label="Switch Studio Theme"
+        title="Switch Studio Dark / Light Theme"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+      </button>
       <button
         id="btn-daemon-pair"
         type="button"
@@ -2012,12 +2091,27 @@
 
       <div class="card">
         <div class="section-title" style="margin-bottom: 0;">Session Controls</div>
-        <div class="controls">
-          <button type="button" class="primary" id="btn-qa">Run QA Replay</button>
-          <button type="button" id="btn-reset">Reset App</button>
-          <button type="button" id="btn-claim">Claim Control</button>
-          <button type="button" id="btn-damage">Damage Rects</button>
-          <button type="button" id="btn-hitbox">Hitboxes</button>
+        <div class="controls-grid">
+          <button type="button" class="primary" id="btn-qa">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+            <span>Run QA Replay</span>
+          </button>
+          <button type="button" id="btn-reset">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            <span>Reset App</span>
+          </button>
+          <button type="button" id="btn-claim">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Claim Control</span>
+          </button>
+          <button type="button" id="btn-damage" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="4 3"/></svg>
+            <span>Damage Rects</span>
+          </button>
+          <button type="button" id="btn-hitbox" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+            <span>Hitboxes</span>
+          </button>
         </div>
       </div>
 
@@ -2043,12 +2137,12 @@
 
       <div class="card">
         <div class="section-title" style="margin-bottom: 0;">.oprec Timeline &amp; Replay</div>
-        <input id="scrubber" type="range" min="0" max="0" value="0" />
+        <input id="scrubber" type="range" min="0" max="0" value="0" aria-label="Session Timeline Scrubber" />
         <div class="scrubber-meta">
           <span id="scrub-label">Commit 0 / 0</span>
           <span id="scrub-ts">0ms</span>
         </div>
-        <div class="controls">
+        <div class="controls-timeline">
           <button type="button" id="btn-load-rec">Sync</button>
           <button type="button" class="go-live" id="btn-go-live">Go Live</button>
           <button type="button" id="btn-download-rec">Export .oprec</button>
@@ -2514,8 +2608,10 @@
       }
       const minScale = isDesktopPresetId(activeDevice) ? 0.25 : 0.3;
       scale = Math.max(minScale, Math.min(1, scale));
-      const scaledW = `${Math.round(LOGICAL_W * scale)}px`;
-      const scaledH = `${Math.round(LOGICAL_H * scale)}px`;
+      const scaledWNum = Math.max(1, Math.floor(LOGICAL_W * scale));
+      const scaledHNum = Math.max(1, Math.round((scaledWNum * LOGICAL_H) / LOGICAL_W));
+      const scaledW = `${scaledWNum}px`;
+      const scaledH = `${scaledHNum}px`;
       canvas.style.width = scaledW;
       canvas.style.height = scaledH;
       if (tauriWebviewEl) {
@@ -3478,6 +3574,9 @@
       banner.classList.add('visible');
     }
 
+    let wsReconnectTimer = null;
+    let wsReconnectAttempts = 0;
+
     function connectWebSocket() {
       if (IS_STATIC_MODE) {
         const wsPill = document.getElementById('pill-ws');
@@ -3485,6 +3584,13 @@
           wsPill.textContent = 'Static Mode (Offline)';
           wsPill.className = 'pill ws-ok';
         }
+        return;
+      }
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         return;
       }
       const daemonClient = nativeBuildStudio && nativeBuildStudio.daemonClient;
@@ -3499,18 +3605,36 @@
       const wsPill = document.getElementById('pill-ws');
 
       ws.onopen = () => {
-        wsPill.textContent = 'WS: Connected';
-        wsPill.className = 'pill ws-ok';
+        wsReconnectAttempts = 0;
+        if (wsPill) {
+          wsPill.textContent = 'WS: Connected';
+          wsPill.className = 'pill ws-ok';
+        }
       };
 
       ws.onclose = () => {
-        wsPill.textContent = 'WS: Reconnecting...';
-        wsPill.className = 'pill';
-        setTimeout(connectWebSocket, 1200);
+        if (wsPill) {
+          wsPill.textContent = 'WS: Reconnecting...';
+          wsPill.className = 'pill';
+        }
+        const delayMs = Math.min(15000, 1200 * Math.pow(1.5, Math.min(wsReconnectAttempts, 6)));
+        wsReconnectAttempts += 1;
+        if (!wsReconnectTimer) {
+          wsReconnectTimer = setTimeout(() => {
+            wsReconnectTimer = null;
+            connectWebSocket();
+          }, Math.round(delayMs));
+        }
       };
 
       ws.onmessage = (ev) => {
-        const msg = decodeWebSocketMessage(ev.data);
+        let msg = null;
+        try {
+          msg = decodeWebSocketMessage(ev.data);
+        } catch (err) {
+          console.warn('[openpeach] ignored malformed WebSocket frame:', err);
+          return;
+        }
         if (!msg) return;
         if (msg.type === 'role_assigned') {
           updateRoleUI(msg.role, msg.spectatorCount);
@@ -3608,13 +3732,19 @@
 
     async function sendInput(event) {
       if (sendStreamMessage({ type: 'input', event })) return;
-      const res = await fetch('/api/input', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(event),
-      });
-      const data = await res.json();
-      presentPacket({ isKeyframe: true, fullScene: data.scene, frameNumber: data.frameNumber, sceneHash: data.sceneHash, accessibilityTree: data.accessibilityTree, damageRects: [] }, 'http');
+      if (IS_STATIC_MODE) return;
+      try {
+        const res = await fetch('/api/input', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(event),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        presentPacket({ isKeyframe: true, fullScene: data.scene, frameNumber: data.frameNumber, sceneHash: data.sceneHash, accessibilityTree: data.accessibilityTree, damageRects: [] }, 'http');
+      } catch {
+        // Ignore transient network errors when offline
+      }
     }
 
     // Hidden <input> IME/keyboard bridge wired via OpenPeachBrowserRuntime
@@ -3778,11 +3908,21 @@
       sendInput({ type: 'tap', x, y });
     });
 
-    // Blur focused TextInput on outside tap (ignoring sidebar & mock drawer controls)
+    // Blur focused TextInput on outside tap (ignoring sidebar, drawers & popovers)
     document.addEventListener('pointerdown', (e) => {
       if (!keyboardBridge) return;
       if (e.target === canvas || e.target === imeInputEl) return;
-      if (e.target && e.target.closest && (e.target.closest('.sidebar') || e.target.closest('.mock-drawer'))) return;
+      if (
+        e.target &&
+        e.target.closest &&
+        (e.target.closest('.sidebar') ||
+          e.target.closest('.mock-drawer') ||
+          e.target.closest('.native-build-drawer') ||
+          e.target.closest('.daemon-pairing-popover') ||
+          e.target.closest('.qr-share-popover'))
+      ) {
+        return;
+      }
       keyboardBridge.blur();
       if (!browserRuntime) {
         sendInput({ type: 'blur' });
@@ -3809,15 +3949,23 @@
     });
 
     document.getElementById('btn-qa').addEventListener('click', async () => {
-      if (!sendStreamMessage({ type: 'qa_run' })) {
-        await fetch('/api/qa/run', { method: 'POST' });
+      try {
+        if (!sendStreamMessage({ type: 'qa_run' }) && !IS_STATIC_MODE) {
+          await fetch('/api/qa/run', { method: 'POST' });
+        }
+      } catch {
+        // Ignore offline/network errors
       }
       setTimeout(syncRecording, 150);
     });
 
     document.getElementById('btn-reset').addEventListener('click', async () => {
-      if (!sendStreamMessage({ type: 'reset' })) {
-        await fetch('/api/reset', { method: 'POST' });
+      try {
+        if (!sendStreamMessage({ type: 'reset' }) && !IS_STATIC_MODE) {
+          await fetch('/api/reset', { method: 'POST' });
+        }
+      } catch {
+        // Ignore offline/network errors
       }
     });
 
@@ -3827,13 +3975,17 @@
 
     document.getElementById('btn-damage').addEventListener('click', (e) => {
       showDamage = !showDamage;
-      e.target.classList.toggle('active', showDamage);
+      const btn = e.currentTarget;
+      btn.classList.toggle('active', showDamage);
+      btn.setAttribute('aria-pressed', String(showDamage));
       if (worker) worker.postMessage({ type: 'set_overlays', showDamage, showHitboxes });
     });
 
     document.getElementById('btn-hitbox').addEventListener('click', (e) => {
       showHitboxes = !showHitboxes;
-      e.target.classList.toggle('active', showHitboxes);
+      const btn = e.currentTarget;
+      btn.classList.toggle('active', showHitboxes);
+      btn.setAttribute('aria-pressed', String(showHitboxes));
       if (worker) worker.postMessage({ type: 'set_overlays', showDamage, showHitboxes });
     });
 
@@ -3897,14 +4049,19 @@
     // .oprec Recording Scrubber + Go-Live Resume
     async function syncRecording() {
       if (IS_STATIC_MODE) return;
-      const res = await fetch('/api/recording');
-      const data = await res.json();
-      recordedTimeline = data.timeline || [];
-      recordedJsonl = data.jsonl || '';
-      const slider = document.getElementById('scrubber');
-      slider.max = String(Math.max(0, recordedTimeline.length - 1));
-      slider.value = slider.max;
-      updateScrubberLabel(Number(slider.value));
+      try {
+        const res = await fetch('/api/recording');
+        if (!res.ok) return;
+        const data = await res.json();
+        recordedTimeline = data.timeline || [];
+        recordedJsonl = data.jsonl || '';
+        const slider = document.getElementById('scrubber');
+        slider.max = String(Math.max(0, recordedTimeline.length - 1));
+        slider.value = slider.max;
+        updateScrubberLabel(Number(slider.value));
+      } catch {
+        // Ignore when offline or recording endpoint unavailable
+      }
     }
 
     function updateScrubberLabel(idx) {
@@ -3919,22 +4076,27 @@
       const idx = Number(e.target.value);
       updateScrubberLabel(idx);
       const pt = recordedTimeline[idx];
-      if (!pt) return;
+      if (!pt || IS_STATIC_MODE) return;
       scrubbing = true;
-      const res = await fetch(`/api/recording/scrub?frame=${pt.frameNumber}`);
-      const data = await res.json();
-      if (data.scene) {
-        presentPacket(
-          {
-            isKeyframe: true,
-            fullScene: data.scene,
-            frameNumber: data.frameNumber,
-            sceneHash: data.sceneHash,
-            accessibilityTree: data.accessibilityTree,
-            damageRects: [],
-          },
-          'scrubbed'
-        );
+      try {
+        const res = await fetch(`/api/recording/scrub?frame=${pt.frameNumber}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.scene) {
+          presentPacket(
+            {
+              isKeyframe: true,
+              fullScene: data.scene,
+              frameNumber: data.frameNumber,
+              sceneHash: data.sceneHash,
+              accessibilityTree: data.accessibilityTree,
+              damageRects: [],
+            },
+            'scrubbed'
+          );
+        }
+      } catch {
+        // Ignore scrub fetch errors
       }
     });
 
@@ -3945,14 +4107,19 @@
       const pt = recordedTimeline[idx];
       if (!pt) return;
       scrubbing = false;
-      if (!sendStreamMessage({ type: 'go_live', frameNumber: pt.frameNumber, timestampMs: pt.timestampMs })) {
-        const res = await fetch('/api/go-live', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ frameNumber: pt.frameNumber, timestampMs: pt.timestampMs }),
-        });
-        const data = await res.json();
-        presentPacket({ isKeyframe: true, fullScene: data.scene, frameNumber: data.frameNumber, sceneHash: data.sceneHash, accessibilityTree: data.accessibilityTree, damageRects: [] }, 'go-live');
+      if (!sendStreamMessage({ type: 'go_live', frameNumber: pt.frameNumber, timestampMs: pt.timestampMs }) && !IS_STATIC_MODE) {
+        try {
+          const res = await fetch('/api/go-live', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ frameNumber: pt.frameNumber, timestampMs: pt.timestampMs }),
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          presentPacket({ isKeyframe: true, fullScene: data.scene, frameNumber: data.frameNumber, sceneHash: data.sceneHash, accessibilityTree: data.accessibilityTree, damageRects: [] }, 'go-live');
+        } catch {
+          // Ignore offline errors
+        }
       }
     });
 
@@ -4455,8 +4622,7 @@
     }
 
     if (btnQrShare && qrPopoverEl) {
-      btnQrShare.addEventListener('click', () => {
-        const nextOpen = !qrPopoverEl.classList.contains('visible');
+      const setQrPopoverOpen = (nextOpen) => {
         qrPopoverEl.classList.toggle('visible', nextOpen);
         qrPopoverEl.setAttribute('aria-hidden', String(!nextOpen));
         btnQrShare.classList.toggle('active', nextOpen);
@@ -4469,6 +4635,58 @@
             qrSvgContainerEl.innerHTML = rtApi.generateQrSvg(shareUrl, { size: 176 });
           }
         }
+      };
+      btnQrShare.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        setQrPopoverOpen(!qrPopoverEl.classList.contains('visible'));
+      });
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && qrPopoverEl.classList.contains('visible')) {
+          setQrPopoverOpen(false);
+        }
+      });
+      document.addEventListener('click', (ev) => {
+        if (!qrPopoverEl.classList.contains('visible')) return;
+        const t = ev.target;
+        if (t && !qrPopoverEl.contains(t) && !btnQrShare.contains(t)) {
+          setQrPopoverOpen(false);
+        }
+      });
+    }
+
+    // Studio Chrome Light/Dark Theme Toggle (persisted in localStorage)
+    const btnStudioTheme = document.getElementById('btn-studio-theme');
+    const applyStudioTheme = (theme) => {
+      const next = theme === 'light' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      const metaTheme = document.querySelector('meta[name="theme-color"]');
+      if (metaTheme) metaTheme.setAttribute('content', next === 'light' ? '#F5F5F7' : '#0E0E10');
+      if (btnStudioTheme) {
+        const isLight = next === 'light';
+        btnStudioTheme.setAttribute('aria-pressed', String(isLight));
+        btnStudioTheme.setAttribute('aria-label', isLight ? 'Switch to Dark Studio Theme' : 'Switch to Light Studio Theme');
+        btnStudioTheme.innerHTML = isLight
+          ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>'
+          : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>';
+      }
+      try {
+        localStorage.setItem('openpeach.studio.theme', next);
+      } catch {
+        // Ignore storage errors
+      }
+    };
+    try {
+      const savedStudioTheme = localStorage.getItem('openpeach.studio.theme');
+      if (savedStudioTheme === 'light' || savedStudioTheme === 'dark') {
+        applyStudioTheme(savedStudioTheme);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    if (btnStudioTheme) {
+      btnStudioTheme.addEventListener('click', () => {
+        const cur = document.documentElement.getAttribute('data-theme');
+        applyStudioTheme(cur === 'light' ? 'dark' : 'light');
       });
     }
 
@@ -4518,6 +4736,17 @@
         onProjectActivated: (projectId) => {
           window.__OPENPEACH_STATE__.activeProjectId = projectId;
         },
+      });
+    }
+
+    // Symmetric right-rail mutual exclusion: opening Mock Controls closes Native iOS drawer
+    const btnToggleMockEl = document.getElementById('btn-toggle-mock-panel');
+    const mockPanelEl = document.getElementById('mock-control-panel');
+    if (btnToggleMockEl && mockPanelEl) {
+      btnToggleMockEl.addEventListener('click', () => {
+        if (mockPanelEl.classList.contains('open') && nativeBuildStudio && nativeBuildStudio.controller) {
+          nativeBuildStudio.controller.setDrawerOpen(false);
+        }
       });
     }
 
