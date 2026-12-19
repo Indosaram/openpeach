@@ -1037,6 +1037,25 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
   const isTerminalStatus = (status: RemoteJobStatus): boolean =>
     status === 'completed' || status === 'failed' || status === 'cancelled';
 
+  const cancelJob = (job: WorkerJobRecord, reason: string): void => {
+    if (isTerminalStatus(job.status)) return;
+    const prevStatus = job.status;
+    job.status = 'cancelled';
+    job.error = reason;
+    job.completedAtMs = job.completedAtMs ?? nowFn();
+    job.abortController.abort(new Error(reason));
+    emitJobEvent(job, {
+      type: 'error',
+      message: job.error,
+      timestampMs: Date.now(),
+    });
+    // Only unpin queued jobs immediately; for running jobs, let executeJob()'s
+    // finally block release pins after backend / child processes terminate.
+    if (prevStatus === 'queued') {
+      unpinJob(job);
+    }
+  };
+
   const pruneExpiredJobs = (): void => {
     const currentNow = nowFn();
     for (const [jobId, job] of jobs.entries()) {
@@ -1330,16 +1349,11 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
         if (cancelOnDisconnectSignal) {
           onClientAbort = (): void => {
             cleanupClientAbort();
-            if (!isTerminalStatus(job.status)) {
-              job.status = 'cancelled';
-              job.error = 'Client disconnected';
-              job.completedAtMs = job.completedAtMs ?? nowFn();
-              job.abortController.abort(new Error('Client disconnected'));
-            }
             if (listener) {
               job.subscribers.delete(listener);
               listener = null;
             }
+            cancelJob(job, 'Client disconnected');
             if (!closed) {
               closed = true;
               try {
@@ -1364,11 +1378,8 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
           job.subscribers.delete(listener);
           listener = null;
         }
-        if (cancelOnDisconnectSignal && !isTerminalStatus(job.status)) {
-          job.status = 'cancelled';
-          job.error = 'Client disconnected';
-          job.completedAtMs = job.completedAtMs ?? nowFn();
-          job.abortController.abort(new Error('Client disconnected'));
+        if (cancelOnDisconnectSignal) {
+          cancelJob(job, 'Client disconnected');
         }
       },
     });
@@ -1889,23 +1900,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       }
 
       if (method === 'DELETE') {
-        if (!isTerminalStatus(job.status)) {
-          const prevStatus = job.status;
-          job.status = 'cancelled';
-          job.error = 'Job cancelled by client';
-          job.completedAtMs = job.completedAtMs ?? nowFn();
-          job.abortController.abort(new Error('Job cancelled by client'));
-          emitJobEvent(job, {
-            type: 'error',
-            message: job.error,
-            timestampMs: Date.now(),
-          });
-          // Only unpin queued jobs immediately; for running jobs, let executeJob()'s
-          // finally block release pins after backend / child processes terminate.
-          if (prevStatus === 'queued') {
-            unpinJob(job);
-          }
-        }
+        cancelJob(job, 'Job cancelled by client');
         return jsonResponse(toJobStatusResponse(job), 200);
       }
     }
@@ -1976,13 +1971,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       clearInterval(evictTimer);
     }
     for (const job of jobs.values()) {
-      if (!isTerminalStatus(job.status)) {
-        job.status = 'cancelled';
-        job.error = 'Worker shutting down';
-        job.completedAtMs = job.completedAtMs ?? nowFn();
-        job.abortController.abort(new Error('Worker shutting down'));
-        unpinJob(job);
-      }
+      cancelJob(job, 'Worker shutting down');
     }
     pendingQueue.length = 0;
     server.stop(true);
