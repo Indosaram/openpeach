@@ -192,6 +192,7 @@ export class DeferredPackLoader {
   private readonly expectedManifestSha256?: string;
   private readonly fetchFn: typeof fetch;
   private manifest: DeferredPackManifest | null;
+  private cacheEpoch = 0;
   private readonly chunkCache = new Map<string, Uint8Array>();
   private readonly inFlight = new Map<string, Promise<Uint8Array>>();
   private readonly fetchHistory: DeferredPackFetchMetrics[] = [];
@@ -215,8 +216,10 @@ export class DeferredPackLoader {
     forceRefresh?: boolean;
   }): Promise<DeferredPackManifest> {
     const expectedHash = options?.expectedManifestSha256 ?? this.expectedManifestSha256;
+    let candidate = this.manifest;
+    let fetchedNew = false;
 
-    if (!this.manifest || options?.forceRefresh) {
+    if (!candidate || options?.forceRefresh) {
       const url = resolvePackUrl(this.baseUrl, this.manifestUrl);
       const res = await this.fetchFn(url, { method: 'GET' });
       if (!res.ok) {
@@ -226,11 +229,12 @@ export class DeferredPackLoader {
       if (!parsed || !Array.isArray(parsed.deferred)) {
         throw new Error(`Invalid deferred pack manifest payload from ${url}`);
       }
-      this.manifest = parsed;
+      candidate = parsed;
+      fetchedNew = true;
     }
 
     if (expectedHash) {
-      const actualHash = this.manifest.manifestSha256 ?? '';
+      const actualHash = candidate.manifestSha256 ?? '';
       if (!actualHash || actualHash.toLowerCase() !== expectedHash.toLowerCase()) {
         throw new DeferredPackVersionMismatchError({
           expectedSha256: expectedHash,
@@ -240,7 +244,16 @@ export class DeferredPackLoader {
       }
     }
 
-    return this.manifest;
+    if (fetchedNew) {
+      const prevHash = this.manifest?.manifestSha256?.toLowerCase() ?? '';
+      const nextHash = candidate.manifestSha256?.toLowerCase() ?? '';
+      if (this.manifest !== null && (!prevHash || !nextHash || prevHash !== nextHash)) {
+        this.clearCache();
+      }
+      this.manifest = candidate;
+    }
+
+    return this.manifest!;
   }
 
   /** Returns the currently loaded manifest, or `null` if not yet fetched. */
@@ -285,8 +298,11 @@ export class DeferredPackLoader {
       return existingPromise;
     }
 
-    const task = this.fetchChunkUncached(entryName, options).finally(() => {
-      this.inFlight.delete(entryName);
+    const capturedEpoch = this.cacheEpoch;
+    const task = this.fetchChunkUncached(entryName, capturedEpoch, options).finally(() => {
+      if (this.inFlight.get(entryName) === task) {
+        this.inFlight.delete(entryName);
+      }
     });
     this.inFlight.set(entryName, task);
     return task;
@@ -294,6 +310,7 @@ export class DeferredPackLoader {
 
   private async fetchChunkUncached(
     entryName: string,
+    capturedEpoch: number,
     options?: { expectedManifestSha256?: string }
   ): Promise<Uint8Array> {
     const started = nowMs();
@@ -382,7 +399,9 @@ export class DeferredPackLoader {
       });
     }
 
-    this.chunkCache.set(entryName, chunkBytes);
+    if (capturedEpoch === this.cacheEpoch) {
+      this.chunkCache.set(entryName, chunkBytes);
+    }
     this.fetchHistory.push({
       entryName,
       status: res.status,
@@ -471,8 +490,10 @@ export class DeferredPackLoader {
     };
   }
 
-  /** Clears the in-memory verified chunk cache. */
+  /** Clears the in-memory verified chunk cache and invalidates in-flight fetches. */
   clearCache(): void {
+    this.cacheEpoch += 1;
     this.chunkCache.clear();
+    this.inFlight.clear();
   }
 }
