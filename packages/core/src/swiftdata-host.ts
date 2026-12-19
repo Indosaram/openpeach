@@ -294,7 +294,8 @@ export class SwiftDataHostStore {
   private idbFactory: IDBFactory | null = null;
   private idbDb: IDBDatabase | null = null;
   private readonly mirror = new Map<string, SwiftDataRow>();
-  private readonly pendingWrites: Array<Promise<void>> = [];
+  private readonly pendingWrites = new Set<Promise<void>>();
+  private writeFailure: Error | null = null;
   private initPromise: Promise<void>;
   private closed = false;
 
@@ -418,12 +419,15 @@ export class SwiftDataHostStore {
     await this.initPromise;
   }
 
-  /** Wait for all queued asynchronous IndexedDB write-through transactions to commit. */
+  /**
+   * Wait for all queued asynchronous IndexedDB write-through transactions to commit.
+   * Rejects with the first write-through failure: once a write is lost, the mirror no longer
+   * matches the durable store, so no later flush can claim durability.
+   */
   async flush(): Promise<void> {
     await this.initPromise;
-    if (this.pendingWrites.length === 0) return;
-    const batch = this.pendingWrites.splice(0, this.pendingWrites.length);
-    await Promise.all(batch);
+    await Promise.allSettled(Array.from(this.pendingWrites));
+    if (this.writeFailure) throw this.writeFailure;
   }
 
   private enqueueIdbWrite(fn: (store: IDBObjectStore) => void): void {
@@ -440,10 +444,17 @@ export class SwiftDataHostStore {
       } catch (err) {
         reject(err);
       }
-    }).catch(() => {
-      // Never leave unhandled rejections on background write-through
     });
-    this.pendingWrites.push(p);
+    this.pendingWrites.add(p);
+    p.then(
+      () => {
+        this.pendingWrites.delete(p);
+      },
+      (err: unknown) => {
+        this.pendingWrites.delete(p);
+        this.writeFailure ??= err instanceof Error ? err : new Error(String(err));
+      }
+    );
   }
 
   /** Synchronous exec handler for `openpeach_host.db_exec`. */
