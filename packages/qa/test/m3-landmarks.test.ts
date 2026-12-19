@@ -19,6 +19,8 @@ const SCENE_OUT_PATH = path.join(EVIDENCE_DIR, 'm3-landmarks-scene.json');
 const OPENPEACH_LIST_PNG = path.join(EVIDENCE_DIR, 'm3-landmarks-openpeach-list.png');
 const DIFF_HEATMAP_PNG = path.join(EVIDENCE_DIR, 'm3-landmarks-diff.png');
 const REPORT_JSON_PATH = path.join(EVIDENCE_DIR, 'm3-landmarks-report.json');
+const hasLandmarksCheckout = fs.existsSync(LANDMARKS_DIR);
+const hasSimulatorListCapture = fs.existsSync(SIM_LIST_PNG);
 
 function findNode(node: SwiftUISceneNode | undefined, type: string): SwiftUISceneNode | null {
   if (!node) return null;
@@ -31,7 +33,7 @@ function findNode(node: SwiftUISceneNode | undefined, type: string): SwiftUIScen
 }
 
 describe('M3 — Unmodified SwiftUI-Landmarks on OpenPeach Clean-Room SDK', () => {
-  test('external-apps/SwiftUI-Landmarks has 0 modified or untracked files', () => {
+  test.skipIf(!hasLandmarksCheckout)('external-apps/SwiftUI-Landmarks has 0 modified or untracked files', () => {
     const statusProc = Bun.spawnSync(
       ['git', '-C', 'external-apps/SwiftUI-Landmarks', 'status', '--short'],
       { cwd: PROJECT_ROOT, stdout: 'pipe', stderr: 'pipe' }
@@ -47,7 +49,7 @@ describe('M3 — Unmodified SwiftUI-Landmarks on OpenPeach Clean-Room SDK', () =
     expect(new TextDecoder().decode(diffProc.stdout).trim()).toBe('');
   });
 
-  test(
+  test.skipIf(!hasLandmarksCheckout || !hasSimulatorListCapture)(
     'compiles unmodified SwiftUI-Landmarks, emits real SceneTree JSON, renders 1206x2622 via Skia, and passes < 1.0% pixel diff vs iOS 27.2 Simulator',
     async () => {
       expect(fs.existsSync(SIM_LIST_PNG)).toBe(true);

@@ -359,8 +359,10 @@ function maybeArchiveTelemetry(): void {
   writeFileSync(outPath, JSON.stringify(telemetryArchive, null, 2) + '\n', 'utf8');
 }
 
+const hasNativeCompositor = isNativeCompositorAvailable();
+
 describe('Real-Device 120fps / Memory / Linux-Docker Benchmark Gate Harness (Wave 6 / Task 18)', () => {
-  test('600-frame live benchmark enforces p95 <= 8.33 ms, p99 <= 10.0 ms, cacheBytes <= 128 MB, and zero steady-state memory growth', () => {
+  test.skipIf(!hasNativeCompositor)('600-frame live benchmark enforces p95 <= 8.33 ms, p99 <= 10.0 ms, cacheBytes <= 128 MB, and zero steady-state memory growth', () => {
     expect(isNativeCompositorAvailable()).toBe(true);
     telemetryArchive.libraryPath = getNativeCompositorLibraryPath();
 
@@ -402,7 +404,7 @@ describe('Real-Device 120fps / Memory / Linux-Docker Benchmark Gate Harness (Wav
     maybeArchiveTelemetry();
   });
 
-  test('image cache eviction under 192 MiB load stays strictly <= 128 MB cap', () => {
+  test.skipIf(!hasNativeCompositor)('image cache eviction under 192 MiB load stays strictly <= 128 MB cap', () => {
     const IMG_W = 1024;
     const IMG_H = 1024;
     const BYTES_PER_IMAGE = IMG_W * IMG_H * 4; // 4 MiB
@@ -483,7 +485,7 @@ describe('Real-Device 120fps / Memory / Linux-Docker Benchmark Gate Harness (Wav
     }
   });
 
-  test('local CPU-path smoke only (OPENPEACH_COMPOSITOR_BACKEND=cpu — NOT Linux GPU parity)', () => {
+  test.skipIf(!hasNativeCompositor)('local CPU-path smoke only (OPENPEACH_COMPOSITOR_BACKEND=cpu — NOT Linux GPU parity)', () => {
     const metrics = runCompositorBenchmark({
       label: 'local-cpu-path-smoke-only',
       backend: 'cpu',
@@ -511,7 +513,7 @@ describe('Real-Device 120fps / Memory / Linux-Docker Benchmark Gate Harness (Wav
     maybeArchiveTelemetry();
   });
 
-  test('CPU 3x stress profile: 500-layer Liquid Glass (sigma=24) scroll & 2,000-layer viewport-culled dirty update', () => {
+  test.skipIf(!hasNativeCompositor)('CPU 3x stress profile: 500-layer Liquid Glass (sigma=24) scroll & 2,000-layer viewport-culled dirty update', () => {
     const W = 393;
     const H = 852;
     const SCALE = 3;

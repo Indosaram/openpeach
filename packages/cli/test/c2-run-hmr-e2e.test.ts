@@ -7,6 +7,8 @@ const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EVIDENCE_DIR = path.join(REPO_ROOT, '.omo/evidence/openpeach-1-0-complete');
 const CHROME_BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const CLI_ENTRY = path.join(REPO_ROOT, 'packages/cli/src/cli.ts');
+const LANDMARKS_DIR = path.join(REPO_ROOT, 'external-apps/SwiftUI-Landmarks');
+const hasChromeAndLandmarksCheckout = fs.existsSync(CHROME_BIN) && fs.existsSync(LANDMARKS_DIR);
 
 const tempDirsToCleanup: string[] = [];
 
@@ -478,12 +480,12 @@ describe('Todo 11 — Universal openpeach run <dir> CLI + Live HMR + SwiftUI Aut
     60000
   );
 
-  test(
+  test.skipIf(!hasChromeAndLandmarksCheckout)(
     'SwiftUI Auto-Detect E2E: openpeach run external-apps/SwiftUI-Landmarks compiles & renders via SwiftWasm with 0 errors and 0 external-apps git changes',
     async () => {
       expect(fs.existsSync(CHROME_BIN)).toBe(true);
 
-      const landmarksDir = path.join(REPO_ROOT, 'external-apps/SwiftUI-Landmarks');
+      const landmarksDir = LANDMARKS_DIR;
       expect(fs.existsSync(landmarksDir)).toBe(true);
 
       const serverPort = 4700 + Math.floor(Math.random() * 300);
