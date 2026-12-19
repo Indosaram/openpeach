@@ -433,21 +433,39 @@ class IndexedDBDriver implements StorageDriver {
   private readonly dbName: string;
   private readonly fallback: LocalStorageDriver;
   private dbPromise: Promise<IDBDatabase | null> | null = null;
+  private generation = 0;
 
   constructor(dbName: string = DEFAULT_DB_NAME, prefix: string = DEFAULT_PREFIX) {
     this.dbName = dbName;
     this.fallback = new LocalStorageDriver(prefix);
   }
 
+  private closeDbQuietly(db: IDBDatabase | null): void {
+    if (db && typeof db.close === 'function') {
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
   private openDB(): Promise<IDBDatabase | null> {
     if (this.dbPromise) return this.dbPromise;
     const idb = (globalThis as { indexedDB?: IDBFactory }).indexedDB;
     if (!idb) {
-      this.dbPromise = Promise.resolve(null);
-      return this.dbPromise;
+      return Promise.resolve(null);
     }
 
-    this.dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    const gen = this.generation;
+    let openPromise: Promise<IDBDatabase | null> | null = null;
+    openPromise = new Promise<IDBDatabase | null>((resolve) => {
+      const fail = () => {
+        if (this.dbPromise === openPromise) {
+          this.dbPromise = null;
+        }
+        resolve(null);
+      };
       try {
         const req = idb.open(this.dbName, 1);
         req.onupgradeneeded = () => {
@@ -459,13 +477,22 @@ class IndexedDBDriver implements StorageDriver {
             db.createObjectStore('secureStore');
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        req.onsuccess = () => {
+          const db = req.result;
+          if (gen !== this.generation) {
+            this.closeDbQuietly(db);
+            resolve(null);
+            return;
+          }
+          resolve(db);
+        };
+        req.onerror = fail;
       } catch {
-        resolve(null);
+        fail();
       }
     });
-    return this.dbPromise;
+    this.dbPromise = openPromise;
+    return openPromise;
   }
 
   private async runTx<T>(
@@ -476,14 +503,42 @@ class IndexedDBDriver implements StorageDriver {
     const db = await this.openDB();
     if (!db) return { ok: false };
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (outcome: { ok: true; value: T } | { ok: false }) => {
+        if (settled) return;
+        settled = true;
+        resolve(outcome);
+      };
       try {
         const tx = db.transaction(ns, mode);
+        const supportsTxLifecycle = 'oncomplete' in tx;
         const store = tx.objectStore(ns);
         const req = op(store);
-        req.onsuccess = () => resolve({ ok: true, value: req.result });
-        req.onerror = () => resolve({ ok: false });
+        let hasResult = false;
+        let resultValue!: T;
+
+        req.onsuccess = () => {
+          hasResult = true;
+          resultValue = req.result;
+          if (!supportsTxLifecycle) {
+            finish({ ok: true, value: resultValue });
+          }
+        };
+        req.onerror = () => finish({ ok: false });
+
+        if (supportsTxLifecycle) {
+          tx.oncomplete = () => {
+            if (hasResult) {
+              finish({ ok: true, value: resultValue });
+            } else {
+              finish({ ok: false });
+            }
+          };
+          tx.onabort = () => finish({ ok: false });
+          tx.onerror = () => finish({ ok: false });
+        }
       } catch {
-        resolve({ ok: false });
+        finish({ ok: false });
       }
     });
   }
@@ -521,7 +576,13 @@ class IndexedDBDriver implements StorageDriver {
   }
 
   async reload(): Promise<void> {
+    this.generation++;
+    const prev = this.dbPromise;
     this.dbPromise = null;
+    if (prev) {
+      const db = await prev;
+      this.closeDbQuietly(db);
+    }
   }
 }
 
