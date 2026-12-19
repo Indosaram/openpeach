@@ -163,8 +163,10 @@ import {
   DEFAULT_DAEMON_PORT,
   DaemonClient,
   DaemonRequestError,
+  DirectWorkerClient,
   WS_TOKEN_SUBPROTOCOL_PREFIX,
   createDaemonClient,
+  createDirectWorkerClient,
   detectDaemonConfig,
   isLoopbackHostname,
   normalizeDaemonBaseUrl,
@@ -185,9 +187,12 @@ import {
 import {
   NATIVE_BUILD_STEPS,
   NativeBuildController,
+  copyTextToClipboard,
   createNativeBuildController,
+  extractCommandText,
   formatBackendDisplayName,
   formatElapsedDuration,
+  formatRemoteTestStatusMessage,
   mapPhaseToStep,
   mountNativeBuildStudio,
   resolveEffectiveBackendPreview,
@@ -201,6 +206,63 @@ import {
   type NativeBuildStep,
   type NativeBuildStepStatus,
 } from './native-build-controller.ts';
+import {
+  DEFAULT_PREVIEW_MANIFEST_URL,
+  PREVIEW_MANIFEST_FILENAME,
+  PreviewHubController,
+  assertSafePreviewNavigationUrl,
+  filterPreviewEntries,
+  mountPreviewHub,
+  parsePreviewManifest,
+  resolveManifestUrl,
+  validatePreviewNavigationUrl,
+  type MountPreviewHubOptions,
+  type MountedPreviewHub,
+  type OpenPeachConsoleConfig,
+  type PreviewHubBrowserEnv,
+  type PreviewHubClipboardLike,
+  type PreviewHubControllerOptions,
+  type PreviewHubFetchLike,
+  type PreviewHubListener,
+  type PreviewHubState,
+  type PreviewManifestEntry,
+  type PreviewManifestV1,
+  type ResolvedManifestTarget,
+} from './preview-hub-controller.ts';
+import {
+  DEFAULT_GITHUB_WORKFLOW_ID,
+  GITHUB_API_BASE_URL,
+  GITHUB_OAUTH_AUTHORIZE_URL,
+  GITHUB_SCOPE_HINT,
+  GITHUB_STORAGE_KEYS,
+  GitHubApiError,
+  GitHubDispatchClient,
+  buildPkceAuthUrl,
+  exchangePkceCode,
+  generatePkcePair,
+  mountGitHubDispatchPanel,
+  parseRepoSlug,
+  resolveGitHubOAuthConfig,
+  validateGitHubHtmlUrl,
+  type BuildPkceAuthUrlParams,
+  type ExchangePkceCodeParams,
+  type ExchangePkceCodeResult,
+  type GitHubDispatchClientOptions,
+  type GitHubDispatchWorkflowParams,
+  type GitHubDispatchWorkflowResult,
+  type GitHubFetchLike,
+  type GitHubListRecentRunsParams,
+  type GitHubOAuthConsoleConfig,
+  type GitHubPkcePair,
+  type GitHubPollRunStatusParams,
+  type GitHubSessionStorageLike,
+  type GitHubUserProfile,
+  type GitHubWorkflowDispatchInputs,
+  type GitHubWorkflowRunSummary,
+  type MountGitHubDispatchPanelOptions,
+  type MountedGitHubDispatchPanel,
+  type ResolvedGitHubOAuthConfig,
+} from './github-dispatch-client.ts';
 
 export {
   DAEMON_PROTOCOL_VERSION,
@@ -208,23 +270,52 @@ export {
   DAEMON_STORAGE_KEYS,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
+  DEFAULT_GITHUB_WORKFLOW_ID,
+  DEFAULT_PREVIEW_MANIFEST_URL,
   DaemonClient,
   DaemonRequestError,
+  DirectWorkerClient,
+  GITHUB_API_BASE_URL,
+  GITHUB_OAUTH_AUTHORIZE_URL,
+  GITHUB_SCOPE_HINT,
+  GITHUB_STORAGE_KEYS,
+  GitHubApiError,
+  GitHubDispatchClient,
   NATIVE_BUILD_STEPS,
   NativeBuildController,
+  PREVIEW_MANIFEST_FILENAME,
+  PreviewHubController,
   WS_TOKEN_SUBPROTOCOL_PREFIX,
+  assertSafePreviewNavigationUrl,
+  buildPkceAuthUrl,
+  copyTextToClipboard,
   createDaemonClient,
+  createDirectWorkerClient,
   createNativeBuildController,
   detectDaemonConfig,
+  exchangePkceCode,
+  extractCommandText,
+  filterPreviewEntries,
   formatBackendDisplayName,
   formatElapsedDuration,
+  formatRemoteTestStatusMessage,
+  generatePkcePair,
   isLoopbackHostname,
   mapPhaseToStep,
+  mountGitHubDispatchPanel,
   mountNativeBuildStudio,
+  mountPreviewHub,
   normalizeDaemonBaseUrl,
+  parsePreviewManifest,
+  parseRepoSlug,
   readNdjsonStream,
   resolveEffectiveBackendPreview,
+  resolveGitHubOAuthConfig,
+  resolveManifestUrl,
+  validateGitHubHtmlUrl,
+  validatePreviewNavigationUrl,
   type BackendResolutionPreview,
+  type BuildPkceAuthUrlParams,
   type DaemonBrowserEnv,
   type DaemonCapabilities,
   type DaemonClientListener,
@@ -236,14 +327,43 @@ export {
   type DaemonPairingConfig,
   type DaemonProjectEntry,
   type DaemonProjectListResponse,
+  type ExchangePkceCodeParams,
+  type ExchangePkceCodeResult,
+  type GitHubDispatchClientOptions,
+  type GitHubDispatchWorkflowParams,
+  type GitHubDispatchWorkflowResult,
+  type GitHubFetchLike,
+  type GitHubListRecentRunsParams,
+  type GitHubOAuthConsoleConfig,
+  type GitHubPkcePair,
+  type GitHubPollRunStatusParams,
+  type GitHubSessionStorageLike,
+  type GitHubUserProfile,
+  type GitHubWorkflowDispatchInputs,
+  type GitHubWorkflowRunSummary,
+  type MountGitHubDispatchPanelOptions,
   type MountNativeBuildStudioOptions,
+  type MountPreviewHubOptions,
+  type MountedGitHubDispatchPanel,
   type MountedNativeBuildStudio,
+  type MountedPreviewHub,
   type NativeBuildListener,
   type NativeBuildLogLine,
   type NativeBuildRunStatus,
   type NativeBuildState,
   type NativeBuildStep,
   type NativeBuildStepStatus,
+  type OpenPeachConsoleConfig,
+  type PreviewHubBrowserEnv,
+  type PreviewHubClipboardLike,
+  type PreviewHubControllerOptions,
+  type PreviewHubFetchLike,
+  type PreviewHubListener,
+  type PreviewHubState,
+  type PreviewManifestEntry,
+  type PreviewManifestV1,
+  type ResolvedGitHubOAuthConfig,
+  type ResolvedManifestTarget,
   type WindowDaemonBootstrap,
 };
 
@@ -5684,6 +5804,200 @@ export async function createBrowserFrameworkRuntime(
   };
 }
 
+export interface MountStudioRemoteConsoleOptions extends MountNativeBuildStudioOptions {
+  previewHubController?: PreviewHubController;
+  previewHubAutoLoad?: boolean;
+  githubClient?: GitHubDispatchClient;
+  githubOAuthConfig?: GitHubOAuthConsoleConfig | null;
+  defaultWorkflowId?: string;
+  defaultRef?: string;
+  defaultDevice?: string;
+  defaultBackend?: string;
+}
+
+export interface MountedStudioRemoteConsole {
+  nativeBuildStudio: MountedNativeBuildStudio;
+  previewHub: MountedPreviewHub | null;
+  githubDispatch: MountedGitHubDispatchPanel | null;
+  setPreviewHubOpen: (open: boolean) => void;
+  dispose: () => void;
+}
+
+/**
+ * Mounts Native Build Studio, Preview Hub (`#preview-hub-drawer`), and
+ * GitHub Actions Dispatch (`#native-gh-dispatch-root`) with 3-way right-rail
+ * mutual exclusion across Mock Controls, Native Build, and Preview Hub drawers.
+ */
+export function mountStudioRemoteConsole(
+  options: MountStudioRemoteConsoleOptions = {}
+): MountedStudioRemoteConsole {
+  const doc = options.doc ?? (typeof document !== 'undefined' ? document : undefined);
+  const nativeBuildStudio = mountNativeBuildStudio(options);
+  const cleanups: Array<() => void> = [];
+
+  if (!doc) {
+    return {
+      nativeBuildStudio,
+      previewHub: null,
+      githubDispatch: null,
+      setPreviewHubOpen: () => {},
+      dispose: () => nativeBuildStudio.dispose(),
+    };
+  }
+
+  const byId = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
+    doc.getElementById(id) as T | null;
+
+  const on = (el: EventTarget | null, type: string, handler: EventListener) => {
+    if (!el) return;
+    el.addEventListener(type, handler);
+    cleanups.push(() => el.removeEventListener(type, handler));
+  };
+
+  const mockPanelEl = byId('mock-control-panel');
+  const btnToggleMockEl = byId('btn-toggle-mock-panel');
+  const btnToggleNativeEl = byId('btn-toggle-native-build');
+  const previewDrawerEl = byId('preview-hub-drawer');
+  const previewRootEl = byId('preview-hub-root');
+  const btnTogglePreviewEl = byId<HTMLButtonElement>('btn-toggle-preview-hub');
+  const btnClosePreviewEl = byId<HTMLButtonElement>('btn-close-preview-hub');
+
+  let previewDrawerOpen = false;
+  const setPreviewHubOpen = (open: boolean): void => {
+    previewDrawerOpen = open;
+    if (previewDrawerEl) {
+      previewDrawerEl.classList.toggle('open', open);
+      previewDrawerEl.setAttribute('aria-hidden', open ? 'false' : 'true');
+    }
+    if (btnTogglePreviewEl) {
+      btnTogglePreviewEl.classList.toggle('active', open);
+      btnTogglePreviewEl.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    if (open) {
+      // Mutual exclusion: close Mock Controls and Native Build drawers
+      nativeBuildStudio.controller.setDrawerOpen(false);
+      if (mockPanelEl?.classList.contains('open')) {
+        mockPanelEl.classList.remove('open');
+        mockPanelEl.setAttribute('aria-hidden', 'true');
+        btnToggleMockEl?.classList.remove('active');
+        btnToggleMockEl?.setAttribute('aria-expanded', 'false');
+      }
+    }
+  };
+
+  // Mutual exclusion: opening Mock Controls or Native Build closes Preview Hub
+  on(btnToggleMockEl, 'click', () => {
+    if (previewDrawerOpen) {
+      setPreviewHubOpen(false);
+    }
+    if (mockPanelEl?.classList.contains('open')) {
+      nativeBuildStudio.controller.setDrawerOpen(false);
+    }
+  });
+
+  on(btnToggleNativeEl, 'click', () => {
+    if (previewDrawerOpen) {
+      setPreviewHubOpen(false);
+    }
+  });
+
+  on(btnTogglePreviewEl, 'click', (ev) => {
+    ev.stopPropagation();
+    setPreviewHubOpen(!previewDrawerOpen);
+  });
+
+  on(btnClosePreviewEl, 'click', () => {
+    setPreviewHubOpen(false);
+  });
+
+  on(doc, 'keydown', (ev) => {
+    const ke = ev as KeyboardEvent;
+    if (ke.key === 'Escape' && previewDrawerOpen) {
+      setPreviewHubOpen(false);
+    }
+  });
+
+  on(doc, 'click', (ev) => {
+    if (!previewDrawerOpen || !previewDrawerEl) return;
+    const target = ev.target as Node | null;
+    if (
+      target &&
+      !previewDrawerEl.contains(target) &&
+      !(btnTogglePreviewEl && btnTogglePreviewEl.contains(target))
+    ) {
+      setPreviewHubOpen(false);
+    }
+  });
+
+  let previewHub: MountedPreviewHub | null = null;
+  if (previewRootEl) {
+    const previewController = options.previewHubController ?? new PreviewHubController();
+    const syncPreviewButtonVisibility = (state: PreviewHubState) => {
+      if (btnTogglePreviewEl) {
+        btnTogglePreviewEl.hidden = !state.available;
+      }
+      if (!state.available && previewDrawerOpen) {
+        setPreviewHubOpen(false);
+      }
+    };
+    const unsubPreview = previewController.subscribe(syncPreviewButtonVisibility);
+    cleanups.push(unsubPreview);
+
+    previewHub = mountPreviewHub({
+      controller: previewController,
+      root: previewRootEl,
+      doc,
+      autoLoad: options.previewHubAutoLoad ?? true,
+    });
+    syncPreviewButtonVisibility(previewController.getState());
+  }
+
+  let githubDispatch: MountedGitHubDispatchPanel | null = null;
+  const ghDispatchRootEl = byId('native-gh-dispatch-root');
+  if (ghDispatchRootEl) {
+    const githubClient = options.githubClient ?? new GitHubDispatchClient();
+    githubDispatch = mountGitHubDispatchPanel({
+      client: githubClient,
+      root: ghDispatchRootEl,
+      doc,
+      oauthConfig: options.githubOAuthConfig,
+      defaultWorkflowId: options.defaultWorkflowId,
+      defaultRef: options.defaultRef,
+      defaultDevice: options.defaultDevice,
+      defaultBackend: options.defaultBackend,
+      onDispatched: (result) => {
+        void githubClient
+          .listRecentRuns({
+            owner: result.owner,
+            repo: result.repo,
+            workflowId: result.workflowId,
+            perPage: 5,
+          })
+          .then((runs) => {
+            githubDispatch?.renderRuns(runs);
+          })
+          .catch(() => {});
+      },
+    });
+    githubDispatch.elements.dispatchButton.textContent = 'Trigger CI Build';
+  }
+
+  return {
+    nativeBuildStudio,
+    previewHub,
+    githubDispatch,
+    setPreviewHubOpen,
+    dispose: () => {
+      for (const fn of cleanups) {
+        fn();
+      }
+      previewHub?.unmount();
+      githubDispatch?.unmount();
+      nativeBuildStudio.dispose();
+    },
+  };
+}
+
 // Expose globally for `packages/web/public/index.html`
 if (typeof window !== 'undefined') {
   (window as any).OpenPeachBrowserRuntime = {
@@ -5722,7 +6036,9 @@ if (typeof window !== 'undefined') {
     mountMockControlPanel,
     DaemonClient,
     DaemonRequestError,
+    DirectWorkerClient,
     createDaemonClient,
+    createDirectWorkerClient,
     detectDaemonConfig,
     readNdjsonStream,
     DAEMON_STORAGE_KEYS,
@@ -5731,6 +6047,16 @@ if (typeof window !== 'undefined') {
     mountNativeBuildStudio,
     resolveEffectiveBackendPreview,
     NATIVE_BUILD_STEPS,
+    PreviewHubController,
+    mountPreviewHub,
+    resolveManifestUrl,
+    filterPreviewEntries,
+    validatePreviewNavigationUrl,
+    GitHubDispatchClient,
+    mountGitHubDispatchPanel,
+    resolveGitHubOAuthConfig,
+    validateGitHubHtmlUrl,
+    mountStudioRemoteConsole,
     GPS_PRESETS,
     NETWORK_PRESETS,
     SENSOR_PRESETS,

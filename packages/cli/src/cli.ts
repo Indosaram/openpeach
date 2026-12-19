@@ -144,15 +144,15 @@ const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIM
 Usage:
   openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, or Android/Compose project and launch live simulator with HMR
   openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--embedded off|auto|force] Build self-contained static browser export (zero /ws server)
-  openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] Serve static preview under /previews/<id>/ with CDN cache headers
-  openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--dry-run] Upload static preview via pure-Bun AWS SigV4
+  openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] [--update-manifest] Serve static preview under /previews/<id>/ and optionally update previews.json
+  openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--update-manifest] [--dry-run] Upload static preview via pure-Bun AWS SigV4
   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force] [--embedded off|auto|force] Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
   openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
   openpeach daemon <start|stop|status|install|uninstall> [--port 4791] [--foreground]   Manage localhost Browser Studio multi-project bridge daemon
-  openpeach init-ci [--provider xenoci|byo|github-macos] [--out <path>] [--release-ipa] Generate 2-tier GitHub Actions CI workflow (Zero-VM + Native iOS)
+  openpeach init-ci [--provider xenoci|byo|github-macos] [--out <path>] [--publish-preview] [--release-ipa] Generate 2-tier GitHub Actions CI workflow (Zero-VM + Native iOS)
   openpeach verify [dir] --native [--backend auto|local|remote|xenoci] [--remote <url>] Run on-demand native simulator verification (Local Mac, XenoCI, or BYO Remote Mac)
-  openpeach worker --token <secret> [--port 4789] [--host 127.0.0.1]                    Start BYO Remote Mac native verification worker daemon
+  openpeach worker --token <secret> [--port 4789] [--host 127.0.0.1] [--allow-origin <origin>] Start BYO Remote Mac native verification worker daemon
   openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
   openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]

@@ -5,6 +5,7 @@ import {
   DAEMON_PROTOCOL_VERSION,
   DAEMON_STORAGE_KEYS,
   DaemonClient,
+  DirectWorkerClient,
   WS_TOKEN_SUBPROTOCOL_PREFIX,
   detectDaemonConfig,
   readNdjsonStream,
@@ -23,9 +24,15 @@ import {
   mountNativeBuildStudio,
   resolveEffectiveBackendPreview,
 } from '../src/native-build-controller.ts';
+import {
+  GitHubDispatchClient,
+  PreviewHubController,
+  mountStudioRemoteConsole,
+} from '../src/browser-runtime.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const INDEX_HTML_PATH = path.join(REPO_ROOT, 'packages/web/public/index.html');
+const CLI_TS_PATH = path.join(REPO_ROOT, 'packages/cli/src/cli.ts');
 
 function createMockStorage(): NonNullable<DaemonBrowserEnv['sessionStorage']> & {
   store: Map<string, string>;
@@ -126,6 +133,10 @@ class StubElement {
     return this.children;
   }
 
+  get firstChild(): StubElement | null {
+    return this.children[0] ?? null;
+  }
+
   set innerHTML(_val: string) {
     this.children = [];
   }
@@ -134,6 +145,14 @@ class StubElement {
     this.children.push(child);
     if (this.tagName === 'SELECT' && !this.value) {
       this.value = child.value;
+    }
+    return child;
+  }
+
+  removeChild(child: StubElement): StubElement {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
     }
     return child;
   }
@@ -207,7 +226,10 @@ class StubElement {
         if (
           (selector === '[data-backend]' && 'backend' in ch.dataset) ||
           (selector === '[data-step]' && 'step' in ch.dataset) ||
-          (selector === '.backend-cap-dot' && ch.classes.has('backend-cap-dot'))
+          (selector === '.backend-cap-dot' && ch.classes.has('backend-cap-dot')) ||
+          (selector === 'code' && ch.tagName === 'CODE') ||
+          (selector === '[data-copy-cmd], .btn-copy-cmd, button' &&
+            ('copyCmd' in ch.dataset || ch.classes.has('btn-copy-cmd') || ch.tagName === 'BUTTON'))
         ) {
           out.push(ch);
         }
@@ -259,15 +281,33 @@ function createStudioStubDocument() {
   }
 
   register('p', 'native-backend-capability-note');
+  register('button', 'btn-native-recheck');
   const remoteFields = register('div', 'native-remote-fields');
   remoteFields.hidden = true;
+  register('select', 'native-remote-profile-select');
+  register('button', 'btn-native-remote-save');
+  register('button', 'btn-native-remote-delete');
   register('input', 'native-remote-url');
   register('input', 'native-remote-token');
+  register('button', 'btn-native-remote-test');
+  const remoteTestStatus = register('div', 'native-remote-test-status');
+  remoteTestStatus.hidden = true;
   register('button', 'btn-native-build-run');
   register('button', 'btn-native-build-cancel');
   register('span', 'native-build-timer');
   const setupCard = register('section', 'native-build-setup-card');
   setupCard.hidden = true;
+
+  const cmdHint = new StubElement('div');
+  cmdHint.classes.add('daemon-cmd-hint');
+  const cmdCode = new StubElement('code');
+  cmdCode.textContent = '$ openpeach worker --token <secret>';
+  const copyBtn = new StubElement('button', '', { copyCmd: 'openpeach worker --token <secret>' });
+  copyBtn.classes.add('btn-copy-cmd');
+  copyBtn.textContent = 'Copy';
+  cmdHint.appendChild(cmdCode);
+  cmdHint.appendChild(copyBtn);
+  setupCard.appendChild(cmdHint);
 
   const stepper = register('div', 'native-build-stepper');
   for (const step of NATIVE_BUILD_STEPS) {
@@ -286,11 +326,30 @@ function createStudioStubDocument() {
   register('img', 'native-build-screenshot');
   register('pre', 'native-build-log');
 
+  register('details', 'native-gh-dispatch-section');
+  register('div', 'native-gh-dispatch-root');
+
+  const btnTogglePreview = register('button', 'btn-toggle-preview-hub');
+  btnTogglePreview.hidden = true;
+  register('button', 'btn-close-preview-hub');
+  register('aside', 'preview-hub-drawer');
+  const previewRoot = register('div', 'preview-hub-root');
+  previewRoot.hidden = true;
+
+  register('aside', 'mock-control-panel');
+  register('button', 'btn-toggle-mock-panel');
+
   const docListeners = new Map<string, Set<EventListener>>();
 
   const doc = {
     getElementById(id: string) {
       return byId.get(id) ?? null;
+    },
+    querySelectorAll(selector: string) {
+      if (selector === '.daemon-cmd-hint') {
+        return [cmdHint];
+      }
+      return [];
     },
     createElement(tag: string) {
       return new StubElement(tag);
@@ -785,7 +844,7 @@ describe('Wave 2 Task 6 — Offline Fallback, Setup Card & Helper Formatting', (
     expect(byId.get('native-build-setup-card')!.hidden).toBe(false);
 
     // Configuring a BYO remote URL resolves Auto -> BYO Remote and hides setup card
-    controller.setRemoteConfig('http://mac-mini.local:4792', 'worker-secret');
+    controller.setRemoteConfig('http://mac-mini.local:4789', 'worker-secret');
     expect(controller.getState().backendPreview.resolved).toBe('remote');
     expect(byId.get('native-build-setup-card')!.hidden).toBe(true);
 
@@ -891,21 +950,43 @@ describe('Wave 2 Task 6 — DESIGN.md §8 Preserved DOM IDs & Visual Hygiene', (
       'native-build-setup-card',
       'btn-native-build-run',
       'btn-native-build-cancel',
+      // Wave 3 Task 7 Remote Console, Native UX & Preview Hub IDs
+      'native-remote-profile-select',
+      'btn-native-remote-save',
+      'btn-native-remote-delete',
+      'btn-native-remote-test',
+      'native-remote-test-status',
+      'btn-native-recheck',
+      'native-gh-dispatch-section',
+      'native-gh-dispatch-root',
+      'btn-toggle-preview-hub',
+      'btn-close-preview-hub',
+      'preview-hub-drawer',
+      'preview-hub-root',
     ];
 
     for (const id of requiredDomIds) {
       expect(html).toContain(`id="${id}"`);
     }
+
+    // Worker default port placeholder is :4789 (never stale :4792)
+    expect(html).toContain('placeholder="http://mac-mini.local:4789"');
+    expect(html).not.toContain('http://mac-mini.local:4792');
   });
 
   test('enforces DESIGN.md tokens: zero coloured border-left: 2px, 16px inline SVG on native build button, tabular-nums timer, and zero emojis in new studio UI', () => {
     expect(html).not.toMatch(/border-left:\s*2px/i);
     expect(html).toMatch(/\.native-timer[\s\S]*?font-variant-numeric:\s*tabular-nums/);
 
-    // 16px inline SVG inside #btn-toggle-native-build
+    // 16px inline SVG inside #btn-toggle-native-build & #btn-toggle-preview-hub
     const btnMatch = html.match(/id="btn-toggle-native-build"[\s\S]*?<\/button>/);
     expect(btnMatch).not.toBeNull();
     expect(btnMatch![0]).toContain('<svg width="16" height="16"');
+
+    const previewBtnMatch = html.match(/id="btn-toggle-preview-hub"[\s\S]*?<\/button>/);
+    expect(previewBtnMatch).not.toBeNull();
+    expect(previewBtnMatch![0]).toContain('<svg width="16" height="16"');
+    expect(previewBtnMatch![0]).toContain('hidden');
 
     // Dual-option neutral setup card mentions both XenoCI Managed Mac sponsor and BYO openpeach worker
     const drawerMatch = html.match(/id="native-build-drawer"[\s\S]*?<\/aside>/);
@@ -913,14 +994,229 @@ describe('Wave 2 Task 6 — DESIGN.md §8 Preserved DOM IDs & Visual Hygiene', (
     expect(drawerMatch![0]).toContain('XenoCI Managed Mac');
     expect(drawerMatch![0]).toContain('Sponsor');
     expect(drawerMatch![0]).toContain('openpeach worker');
+    expect(drawerMatch![0]).toContain('Cloud CI Dispatch (GitHub Actions)');
 
-    // Zero emojis across new Hybrid Studio HTML blocks
+    // Inline 16x16 SVGs on Re-check, Test Connection, and .btn-copy-cmd buttons
+    const recheckBtnMatch = html.match(/id="btn-native-recheck"[\s\S]*?<\/button>/);
+    expect(recheckBtnMatch).not.toBeNull();
+    expect(recheckBtnMatch![0]).toContain('<svg width="16" height="16"');
+
+    const testBtnMatch = html.match(/id="btn-native-remote-test"[\s\S]*?<\/button>/);
+    expect(testBtnMatch).not.toBeNull();
+    expect(testBtnMatch![0]).toContain('<svg width="16" height="16"');
+
+    const copyButtons = html.match(/class="btn-copy-cmd"[\s\S]*?<\/button>/g) ?? [];
+    expect(copyButtons.length).toBeGreaterThanOrEqual(4);
+    for (const copyBtn of copyButtons) {
+      expect(copyBtn).toContain('<svg width="16" height="16"');
+    }
+
+    const previewDrawerMatch = html.match(/id="preview-hub-drawer"[\s\S]*?<\/aside>/);
+    expect(previewDrawerMatch).not.toBeNull();
+    expect(previewDrawerMatch![0]).toContain('<svg width="16" height="16"');
+
+    // Zero emojis across new Hybrid Studio & Preview Hub HTML blocks
     const emojiRe = /\p{Extended_Pictographic}/u;
     expect(emojiRe.test(btnMatch![0])).toBe(false);
+    expect(emojiRe.test(previewBtnMatch![0])).toBe(false);
     expect(emojiRe.test(drawerMatch![0])).toBe(false);
+    expect(emojiRe.test(previewDrawerMatch![0])).toBe(false);
 
     const popoverMatch = html.match(/id="daemon-pairing-popover"[\s\S]*?<\/div>\s*<button\s+id="btn-toggle-native-build"/);
     expect(popoverMatch).not.toBeNull();
     expect(emojiRe.test(popoverMatch![0])).toBe(false);
+  });
+});
+
+describe('Wave 3 Task 7 — Remote Console Wiring, Native UX & Preview Hub Integration', () => {
+  test('hides [data-backend="local"] on non-macOS hosts, tests /v1/health directly when offline, re-checks capabilities, and copies setup commands', async () => {
+    const requestedUrls: string[] = [];
+    let healthCallCount = 0;
+
+    const daemonFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/api/daemon/health')) {
+        healthCallCount++;
+        return new Response(
+          JSON.stringify(
+            makeHealth({
+              platform: 'linux',
+              arch: 'x64',
+              capabilities: {
+                localXcode: false,
+                xenociBox: healthCallCount > 1,
+                remoteWorkerConfigured: false,
+              },
+            })
+          ),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/daemon/projects')) {
+        return new Response(JSON.stringify({ projects: [], activeProjectId: null }), { status: 200 });
+      }
+      if (url.endsWith('/api/daemon/remote-profiles')) {
+        return new Response(JSON.stringify({ profiles: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+    }) as typeof fetch;
+
+    const workerFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      const headers = new Headers(init?.headers);
+      if (url === 'http://mac-mini.local:4789/v1/health') {
+        expect(headers.get('Authorization')).toBe('Bearer direct-secret');
+        return new Response(
+          JSON.stringify({ ok: true, protocolVersion: 1, platform: 'darwin', arch: 'arm64' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+    }) as typeof fetch;
+
+    const copiedTexts: string[] = [];
+    const { doc, byId } = createStudioStubDocument();
+    const daemonClient = new DaemonClient({
+      env: { daemonBootstrap: { baseUrl: 'http://127.0.0.1:4791', token: 'tok-ux' } },
+      fetchImpl: daemonFetch,
+    });
+    const directWorkerClient = new DirectWorkerClient({
+      fetchImpl: workerFetch,
+      storage: createMockStorage(),
+    });
+    const studio = mountNativeBuildStudio({
+      doc,
+      daemonClient,
+      directWorkerClient,
+      autoConnect: false,
+      clipboard: {
+        async writeText(text: string) {
+          copiedTexts.push(text);
+        },
+      },
+    });
+
+    // Connect on non-macOS (linux) -> [data-backend="local"] gets hidden = true while staying in DOM
+    expect(await daemonClient.connect()).toBe(true);
+    const localBtn = byId
+      .get('native-backend-selector')!
+      .querySelectorAll('[data-backend]')
+      .find((b) => b.dataset.backend === 'local')!;
+    expect(localBtn).toBeDefined();
+    expect(localBtn.hidden).toBe(true);
+
+    // Click Re-check -> hits /api/daemon/health?refresh=1 and picks up newly available xenociBox
+    byId.get('btn-native-recheck')!.dispatchEvent('click');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(requestedUrls.some((u) => u.includes('/api/daemon/health?refresh=1'))).toBe(true);
+    expect(studio.controller.getState().backendPreview.capabilities.xenoci).toBe(true);
+
+    // Click 1-click copy button on .daemon-cmd-hint -> writes command without leading "$ "
+    const hintCopyBtn = (doc as unknown as { querySelectorAll: (s: string) => StubElement[] })
+      .querySelectorAll('.daemon-cmd-hint')[0]!
+      .querySelector('[data-copy-cmd], .btn-copy-cmd, button')!;
+    hintCopyBtn.dispatchEvent('click');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(copiedTexts).toEqual(['openpeach worker --token <secret>']);
+
+    // Disconnect daemon, enter BYO remote worker URL/token, click Test Connection -> hits /v1/health
+    daemonClient.disconnect();
+    studio.controller.setBackend('remote');
+    byId.get('native-remote-url')!.value = 'http://mac-mini.local:4789';
+    byId.get('native-remote-token')!.value = 'direct-secret';
+    byId.get('native-remote-url')!.dispatchEvent('input');
+    byId.get('btn-native-remote-test')!.dispatchEvent('click');
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(requestedUrls).toContain('http://mac-mini.local:4789/v1/health');
+    expect(byId.get('native-remote-test-status')!.hidden).toBe(false);
+    expect(byId.get('native-remote-test-status')!.dataset.status).toBe('ok');
+    expect(byId.get('native-remote-test-status')!.textContent).toContain('Connected');
+
+    studio.dispose();
+  });
+
+  test('mountStudioRemoteConsole hides #btn-toggle-preview-hub when no previews.json is served and wires 3-way drawer mutual exclusion when available', async () => {
+    // 1. Missing previews.json (404) -> #btn-toggle-preview-hub stays cleanly hidden
+    const { doc: doc404, byId: byId404 } = createStudioStubDocument();
+    const preview404 = new PreviewHubController({
+      fetchImpl: async () => new Response('Not Found', { status: 404 }),
+    });
+    const console404 = mountStudioRemoteConsole({
+      doc: doc404,
+      autoConnect: false,
+      previewHubController: preview404,
+      previewHubAutoLoad: false,
+      githubClient: new GitHubDispatchClient({ storage: createMockStorage() }),
+    });
+    await preview404.load();
+    expect(byId404.get('btn-toggle-preview-hub')!.hidden).toBe(true);
+    expect(console404.githubDispatch).not.toBeNull();
+    expect(console404.githubDispatch!.elements.dispatchButton.textContent).toBe('Trigger CI Build');
+    console404.dispose();
+
+    // 2. Valid previews.json -> #btn-toggle-preview-hub becomes visible and mutually exclusive with Mock & Native drawers
+    const { doc, byId } = createStudioStubDocument();
+    const previewOk = new PreviewHubController({
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            version: 1,
+            updatedAt: '2026-12-19T00:00:00.000Z',
+            previews: [
+              {
+                previewId: 'pr-42',
+                project: 'Landmarks',
+                branch: 'feat/remote-console',
+                prNumber: 42,
+                commitSha: 'abcdef1234567',
+                framework: 'swiftui',
+                device: 'iphone-17-pro',
+                url: '/previews/pr-42/',
+                updatedAt: '2026-12-19T00:00:00.000Z',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+    });
+    const consoleOk = mountStudioRemoteConsole({
+      doc,
+      autoConnect: false,
+      previewHubController: previewOk,
+      previewHubAutoLoad: false,
+      githubClient: new GitHubDispatchClient({ storage: createMockStorage() }),
+    });
+    await previewOk.load();
+
+    expect(byId.get('btn-toggle-preview-hub')!.hidden).toBe(false);
+
+    // Open Native Build drawer, then open Preview Hub -> Native Build closes
+    consoleOk.nativeBuildStudio.controller.setDrawerOpen(true);
+    expect(byId.get('native-build-drawer')!.classList.contains('open')).toBe(true);
+    byId.get('btn-toggle-preview-hub')!.dispatchEvent('click');
+    expect(byId.get('preview-hub-drawer')!.classList.contains('open')).toBe(true);
+    expect(byId.get('native-build-drawer')!.classList.contains('open')).toBe(false);
+
+    // Press Escape -> Preview Hub closes
+    (doc as unknown as { dispatchEvent: (t: string, e: Record<string, unknown>) => void }).dispatchEvent(
+      'keydown',
+      { key: 'Escape' }
+    );
+    expect(byId.get('preview-hub-drawer')!.classList.contains('open')).toBe(false);
+
+    consoleOk.dispose();
+  });
+
+  test('CLI_USAGE documents share --update-manifest, worker --allow-origin, and init-ci --publish-preview', () => {
+    const cliSource = fs.readFileSync(CLI_TS_PATH, 'utf8');
+    expect(cliSource).toContain('openpeach share <dir> --serve');
+    expect(cliSource).toContain('--update-manifest');
+    expect(cliSource).toContain('openpeach worker --token <secret>');
+    expect(cliSource).toContain('--allow-origin <origin>');
+    expect(cliSource).toContain('openpeach init-ci');
+    expect(cliSource).toContain('--publish-preview');
   });
 });
