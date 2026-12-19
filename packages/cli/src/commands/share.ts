@@ -701,11 +701,15 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
           manifestCorsHeaders['Access-Control-Allow-Private-Network'] = 'true';
         }
         if (req.method === 'OPTIONS') {
+          const existingVary = manifestCorsHeaders.Vary;
+          const varyHeader = existingVary
+            ? `${existingVary}, Access-Control-Request-Private-Network`
+            : 'Access-Control-Request-Private-Network';
           return new Response(null, {
             status: 204,
             headers: {
               ...manifestCorsHeaders,
-              Vary: 'Access-Control-Request-Private-Network',
+              Vary: varyHeader,
               'Cache-Control': 'no-store',
             },
           });

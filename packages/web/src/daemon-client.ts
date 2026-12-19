@@ -1215,7 +1215,10 @@ export class DirectWorkerClient {
     }
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const rawMime = blob.type || resp.headers.get('content-type') || 'application/octet-stream';
-    const mime = rawMime.split(';')[0]?.trim() || 'application/octet-stream';
+    const normalizedMime = (rawMime.split(';')[0]?.trim() || '').toLowerCase();
+    const mime = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(normalizedMime)
+      ? normalizedMime
+      : 'application/octet-stream';
     let base64 = '';
     if (typeof Buffer !== 'undefined') {
       base64 = Buffer.from(bytes).toString('base64');

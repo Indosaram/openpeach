@@ -1348,4 +1348,31 @@ describe('Wave 2 Task 5 — OS-Aware Local Backend Hiding, Profiles, Connection 
       URL.revokeObjectURL = origRevoke;
     }
   });
+
+  test('DirectWorkerClient.fetchArtifactBlobUrl normalizes and validates MIME in data: URL fallback when createObjectURL is unavailable', async () => {
+    const origCreate = URL.createObjectURL;
+    (URL as unknown as { createObjectURL?: unknown }).createObjectURL = undefined;
+    try {
+      let headerMime = 'IMAGE/PNG; charset=utf-8';
+      const client = new DirectWorkerClient({
+        env: { sessionStorage: createMockStorage() },
+        restoreFromSession: false,
+        fetchImpl: async () =>
+          new Response(new Uint8Array([137, 80, 78, 71]), {
+            status: 200,
+            headers: { 'Content-Type': headerMime },
+          }),
+      });
+      client.configure('https://mac-mini.ts.net:7777', 'tok_mime');
+
+      const canonical = await client.fetchArtifactBlobUrl('job_1', 'shot.png');
+      expect(canonical).toStartWith('data:image/png;base64,');
+
+      headerMime = 'invalid mime / payload';
+      const fallback = await client.fetchArtifactBlobUrl('job_1', 'bad.bin');
+      expect(fallback).toStartWith('data:application/octet-stream;base64,');
+    } finally {
+      URL.createObjectURL = origCreate;
+    }
+  });
 });
