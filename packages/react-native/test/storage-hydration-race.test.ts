@@ -81,7 +81,7 @@ describe('MemoryFileDriver hydration concurrency invariants', () => {
     const bridges = createStorageBridges({ mode: 'memory', persistPath });
 
     const readPromise = bridges.AsyncStorage.getItem('stale');
-    await bridges.reset({ keepConfig: true });
+    await bridges.reset();
     await readPromise;
 
     expect(await bridges.AsyncStorage.getItem('stale')).toBeNull();
