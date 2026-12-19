@@ -29,18 +29,41 @@ function createDeferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-function makeReport(projectDir: string): NativeVerifyReport {
+function makeReport(req: NativeVerifyRequest): NativeVerifyReport {
   return {
+    schemaVersion: 1,
     passed: true,
-    backend: 'local-macos',
+    platform: req.platform,
     executionMode: 'local',
-    device: 'iPhone 17 Pro',
-    projectDir,
-    startedAt: new Date().toISOString(),
-    completedAt: new Date().toISOString(),
-    durationMs: 10,
+    device: {
+      name: req.device ?? 'iPhone 17 Pro',
+      udid: 'SIM-UDID-CANCEL',
+      runtime: 'com.apple.CoreSimulator.SimRuntime.iOS-18-0',
+    },
+    build: {
+      success: true,
+      durationMs: 10,
+      cacheHit: false,
+      appBundlePath: null,
+      bundleId: null,
+      derivedDataPath: path.join(req.outDir, 'derived'),
+      scheme: req.scheme ?? 'DemoApp',
+      command: 'xcodebuild -scheme DemoApp',
+    },
+    launch: {
+      launched: true,
+      pid: null,
+      coldLaunchMs: null,
+    },
+    logs: {
+      crashCount: 0,
+      errorCount: 0,
+      crashes: [],
+      logExcerpt: [],
+    },
     artifacts: {},
-    checks: [],
+    totalDurationMs: 10,
+    timestamp: new Date().toISOString(),
   };
 }
 
@@ -104,7 +127,7 @@ describe('startWorkerServer cancel & disconnect lifecycle invariants', () => {
     const releaseJob1 = createDeferred<void>();
 
     const backend: NativeVerifyBackend = {
-      name: 'mock-blocking-backend',
+      platform: 'ios',
       async isAvailable() {
         return { ok: true };
       },
@@ -114,7 +137,7 @@ describe('startWorkerServer cancel & disconnect lifecycle invariants', () => {
       ): Promise<NativeVerifyReport> {
         job1Started.resolve();
         await releaseJob1.promise;
-        return makeReport(req.projectDir);
+        return makeReport(req);
       },
     };
 
@@ -185,14 +208,14 @@ describe('startWorkerServer cancel & disconnect lifecycle invariants', () => {
     const releaseBackend = createDeferred<void>();
 
     const backend: NativeVerifyBackend = {
-      name: 'mock-slow-shutdown-backend',
+      platform: 'ios',
       async isAvailable() {
         return { ok: true };
       },
       async verify(req: NativeVerifyRequest): Promise<NativeVerifyReport> {
         jobStarted.resolve();
         await releaseBackend.promise;
-        return makeReport(req.projectDir);
+        return makeReport(req);
       },
     };
 

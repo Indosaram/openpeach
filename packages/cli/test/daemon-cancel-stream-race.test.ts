@@ -49,8 +49,15 @@ function makeFakeReport(outDir: string): NativeVerifyReport {
       coldLaunchMs: 50,
       pid: 1234,
     },
+    logs: {
+      crashCount: 0,
+      errorCount: 0,
+      crashes: [],
+      logExcerpt: [],
+    },
     artifacts: {},
     totalDurationMs: 150,
+    timestamp: new Date().toISOString(),
   };
 }
 
@@ -73,7 +80,7 @@ afterEach(async () => {
 
 describe('Daemon native-verify DELETE vs /stream and completion invariants', () => {
   test('GET /stream immediately after DELETE must replay terminal cancellation event rather than premature EOF', async () => {
-    const configDir = makeTempDir('openpeach-daemon-cancel-cfg-');
+    const stateDir = makeTempDir('openpeach-daemon-cancel-state-');
     const projectDir = makeTempDir('openpeach-daemon-cancel-proj-');
 
     let releaseVerify!: () => void;
@@ -86,7 +93,7 @@ describe('Daemon native-verify DELETE vs /stream and completion invariants', () 
     });
 
     const slowBackend: NativeVerifyBackend = {
-      name: 'xenoci',
+      platform: 'ios',
       async isAvailable() {
         return { ok: true };
       },
@@ -99,9 +106,8 @@ describe('Daemon native-verify DELETE vs /stream and completion invariants', () 
 
     const daemon = await startDaemonServer({
       port: 0,
-      configDir,
+      stateDir,
       token: TEST_TOKEN,
-      initialProjectDir: projectDir,
       resolveBackend: async () => ({ mode: 'xenoci', backend: slowBackend, reason: 'test' }),
     });
     activeServers.push(daemon);
@@ -149,7 +155,7 @@ describe('Daemon native-verify DELETE vs /stream and completion invariants', () 
   });
 
   test('DELETE racing after onProgress(complete) must not emit duplicate contradictory terminal events', async () => {
-    const configDir = makeTempDir('openpeach-daemon-dup-cfg-');
+    const stateDir = makeTempDir('openpeach-daemon-dup-state-');
     const projectDir = makeTempDir('openpeach-daemon-dup-proj-');
 
     let completeEmitted!: () => void;
@@ -162,7 +168,7 @@ describe('Daemon native-verify DELETE vs /stream and completion invariants', () 
     });
 
     const racingBackend: NativeVerifyBackend = {
-      name: 'xenoci',
+      platform: 'ios',
       async isAvailable() {
         return { ok: true };
       },
@@ -182,9 +188,8 @@ describe('Daemon native-verify DELETE vs /stream and completion invariants', () 
 
     const daemon = await startDaemonServer({
       port: 0,
-      configDir,
+      stateDir,
       token: TEST_TOKEN,
-      initialProjectDir: projectDir,
       resolveBackend: async () => ({ mode: 'xenoci', backend: racingBackend, reason: 'test' }),
     });
     activeServers.push(daemon);
