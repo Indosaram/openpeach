@@ -135,6 +135,7 @@ const CORE_SHIMMED_PACKAGES = new Set([
   'react-native-gesture-handler',
   'react-native-reanimated',
   'react-native-view-shot',
+  '@shopify/flash-list',
 ]);
 
 const OPENPEACH_RN_RUNTIME_PATH = (() => {
@@ -1804,7 +1805,7 @@ export function createProjectResolverPlugin(
       build.onResolve(
         {
           filter:
-            /^(react-native-safe-area-context|expo|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|stack|elements|core)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar)$/,
+            /^(react-native-safe-area-context|expo|expo-modules-core(\/.*)?|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|stack|elements|core)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar|@shopify\/flash-list)$/,
         },
         (args) => {
           if (hasTurboExpoModuleBinding(args.path) || usesRealPackage(args.path)) {
@@ -1815,7 +1816,9 @@ export function createProjectResolverPlugin(
               ? '@expo/ui'
               : args.path.startsWith('expo-router')
                 ? 'expo-router'
-                : args.path,
+                : args.path.startsWith('expo-modules-core')
+                  ? 'expo-modules-core'
+                  : args.path,
             namespace: 'openpeach-project-adapter',
           };
         }
@@ -2888,6 +2891,125 @@ export function createProjectResolverPlugin(
                   return 'file:///tmp/openpeach-capture.png';
                 }
                 export default { captureRef };
+              `,
+              loader: 'js',
+            };
+
+          case '@shopify/flash-list':
+            return {
+              contents: `
+                import React from 'react';
+                import { FlatList, Animated } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                export const FlashList = React.forwardRef(function FlashList(props, ref) {
+                  return React.createElement(FlatList, { ...props, ref });
+                });
+                export const MasonryFlashList = FlashList;
+                export const AnimatedFlashList = Animated && Animated.createAnimatedComponent
+                  ? Animated.createAnimatedComponent(FlashList)
+                  : FlashList;
+                export function useRecyclingState(initialState, deps) {
+                  return React.useState(typeof initialState === 'function' ? initialState() : initialState);
+                }
+                export function useMappingHelper() {
+                  return { getMappingKey: (itemKey, index) => String(itemKey ?? index) };
+                }
+                export default { FlashList, MasonryFlashList, AnimatedFlashList, useRecyclingState, useMappingHelper };
+              `,
+              loader: 'js',
+            };
+
+          case 'expo-modules-core':
+            return {
+              contents: `
+                import React from 'react';
+                import { Platform as RNPlatform, View } from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+                export class CodedError extends Error {
+                  constructor(code, message) { super(message || code); this.code = code; }
+                }
+                export class UnavailabilityError extends CodedError {
+                  constructor(moduleName, propertyName) {
+                    super('ERR_UNAVAILABLE', \`The method or property \${moduleName}.\${propertyName} is not available.\`);
+                  }
+                }
+                export class EventEmitter {
+                  constructor() { this._l = new Map(); }
+                  addListener(event, fn) {
+                    const set = this._l.get(event) || new Set();
+                    set.add(fn); this._l.set(event, set);
+                    return { remove: () => set.delete(fn) };
+                  }
+                  removeAllListeners(event) { event ? this._l.delete(event) : this._l.clear(); }
+                  removeSubscription(sub) { sub && sub.remove && sub.remove(); }
+                  emit(event, ...args) { const s = this._l.get(event); if (s) s.forEach((fn) => fn(...args)); }
+                  listenerCount(event) { return (this._l.get(event) || new Set()).size; }
+                }
+                export const LegacyEventEmitter = EventEmitter;
+                export class NativeModule extends EventEmitter {}
+                export class SharedObject extends EventEmitter { release() {} }
+                export class SharedRef extends SharedObject {}
+                export const Platform = {
+                  OS: (RNPlatform && RNPlatform.OS) || 'ios',
+                  select(specifics) {
+                    if (!specifics || typeof specifics !== 'object') return undefined;
+                    const os = (RNPlatform && RNPlatform.OS) || 'ios';
+                    if (os in specifics) return specifics[os];
+                    if ('native' in specifics) return specifics.native;
+                    return specifics.default;
+                  },
+                  isDOMAvailable: typeof window !== 'undefined',
+                  canUseEventListeners: typeof window !== 'undefined',
+                  canUseViewport: typeof window !== 'undefined',
+                };
+                export const PermissionStatus = { GRANTED: 'granted', DENIED: 'denied', UNDETERMINED: 'undetermined' };
+                export function createPermissionHook({ getMethod, requestMethod } = {}) {
+                  return function usePermission() {
+                    const [status, setStatus] = React.useState({ status: 'granted', granted: true, canAskAgain: true, expires: 'never' });
+                    const req = React.useCallback(async () => {
+                      const next = requestMethod ? await requestMethod() : status;
+                      if (next) setStatus(next);
+                      return next || status;
+                    }, [status]);
+                    const get = React.useCallback(async () => {
+                      const next = getMethod ? await getMethod() : status;
+                      if (next) setStatus(next);
+                      return next || status;
+                    }, [status]);
+                    return [status, req, get];
+                  };
+                }
+                const _webModules = new Map();
+                export function registerWebModule(Mod, name) {
+                  const inst = typeof Mod === 'function' ? new Mod() : Mod;
+                  if (name) _webModules.set(name, inst);
+                  return inst;
+                }
+                function _makeModuleProxy(name) {
+                  return new Proxy(new NativeModule(), {
+                    get(t, p) {
+                      if (p in t) return t[p];
+                      if (p === 'then' || typeof p === 'symbol') return undefined;
+                      return () => Promise.resolve(null);
+                    },
+                  });
+                }
+                export function requireOptionalNativeModule(name) {
+                  return _webModules.get(name) || (globalThis.expo && globalThis.expo.modules && globalThis.expo.modules[name]) || _makeModuleProxy(name);
+                }
+                export function requireNativeModule(name) {
+                  return requireOptionalNativeModule(name);
+                }
+                export function requireNativeViewManager(name) {
+                  return React.forwardRef(function NativeViewStub(props, ref) {
+                    return React.createElement(View, { ...props, ref });
+                  });
+                }
+                export const requireNativeView = requireNativeViewManager;
+                export const uuid = { v4: () => '00000000-0000-4000-8000-000000000000' };
+                export default {
+                  CodedError, UnavailabilityError, EventEmitter, LegacyEventEmitter, NativeModule, SharedObject, SharedRef,
+                  Platform, PermissionStatus, createPermissionHook, registerWebModule,
+                  requireNativeModule, requireOptionalNativeModule, requireNativeViewManager, requireNativeView, uuid,
+                };
               `,
               loader: 'js',
             };

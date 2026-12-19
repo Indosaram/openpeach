@@ -236,6 +236,9 @@ export function createMetroCompatPlugin(
         if (args.path === 'react-native') {
           return { path: 'react-native', namespace: 'openpeach-rn-cjs' };
         }
+        if (args.path.startsWith('react-native/')) {
+          return { path: args.path, namespace: 'openpeach-rn-subpath' };
+        }
         if (args.path === '@openpeach/react-native') {
           return { path: OPENPEACH_RN_RUNTIME_PATH };
         }
@@ -244,6 +247,40 @@ export function createMetroCompatPlugin(
           return { path: turboExpoBinding.packageName, namespace: 'openpeach-turbomodule-host' };
         }
         return undefined;
+      });
+
+      // 1b. Flow-typed internal `react-native/*` subpath shims (e.g. `react-native/Libraries/*`,
+      // `react-native/src/*`, `react-native/unstable-internals-do-not-use`) imported by
+      // Expo SDK 52+, react-native-screens, or community libraries.
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-rn-subpath' }, (args) => {
+        const sub = args.path;
+        if (sub.endsWith('AppContainer')) {
+          return {
+            contents: `export default function AppContainer(props) { return props && props.children ? props.children : null; }\n`,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('ReactNativeStyleAttributes')) {
+          return {
+            contents: `const attrs = new Proxy({}, { get: () => true });\nexport default attrs;\n`,
+            loader: 'js',
+          };
+        }
+        return {
+          contents: `import * as rn from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+const fallback = new Proxy(rn || {}, {
+  get(target, prop) {
+    if (prop === '__esModule') return true;
+    if (prop === 'default') return fallback;
+    if (prop === 'then' || typeof prop === 'symbol') return undefined;
+    if (prop in target) return target[prop];
+    return () => null;
+  },
+});
+export default fallback;
+`,
+          loader: 'js',
+        };
       });
 
       // 2. TurboModule / ExpoModulesCore host binding loader

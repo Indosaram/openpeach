@@ -404,6 +404,9 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
         if (args.path === 'react-native' || args.path === '@openpeach/react-native') {
           return { path: args.path, namespace: 'openpeach-browser-host-rn' };
         }
+        if (args.path.startsWith('react-native/')) {
+          return { path: args.path, namespace: 'openpeach-browser-host-rn-subpath' };
+        }
         const bridgeEntry = resolveTurboExpoModuleBinding(args.path);
         if (bridgeEntry) {
           return { path: bridgeEntry.packageName, namespace: 'openpeach-browser-host-bridge' };
@@ -441,6 +444,46 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
         `,
         loader: 'js',
       }));
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-browser-host-rn-subpath' }, (args) => {
+        const sub = args.path;
+        if (sub.endsWith('AppContainer')) {
+          return {
+            contents: `
+              function AppContainer(props) { return props && props.children ? props.children : null; }
+              module.exports = AppContainer;
+              module.exports.default = AppContainer;
+            `,
+            loader: 'js',
+          };
+        }
+        if (sub.endsWith('ReactNativeStyleAttributes')) {
+          return {
+            contents: `
+              const attrs = new Proxy({}, { get: () => true });
+              module.exports = attrs;
+              module.exports.default = attrs;
+            `,
+            loader: 'js',
+          };
+        }
+        return {
+          contents: `
+            const rn = (globalThis.__OPENPEACH_HOST_MODULES__ && globalThis.__OPENPEACH_HOST_MODULES__['react-native']) || {};
+            const fallback = new Proxy(rn, {
+              get(target, prop) {
+                if (prop === '__esModule') return true;
+                if (prop === 'default') return fallback;
+                if (prop === 'then' || typeof prop === 'symbol') return undefined;
+                if (prop in target) return target[prop];
+                return () => null;
+              },
+            });
+            module.exports = fallback;
+          `,
+          loader: 'js',
+        };
+      });
 
       build.onLoad({ filter: /.*/, namespace: 'openpeach-browser-host-bridge' }, (args) => {
         const entry = resolveTurboExpoModuleBinding(args.path);
@@ -480,6 +523,7 @@ async function bundleRnAppForBrowser(
       target: 'browser',
       format: 'iife',
       minify: true,
+      banner: `if(typeof globalThis.process==="undefined"){globalThis.process={env:{NODE_ENV:"production"},platform:"ios",version:""};}`,
       define: {
         'process.env.NODE_ENV': '"production"',
         'import.meta.url': '""',
