@@ -31,6 +31,10 @@ let allSDKTargets: [Target.Dependency] = sdkTargets + [
     "ActivityKit",
     "AppIntents",
     "WidgetKit",
+    "AVFoundation",
+    "Network",
+    "WebKit",
+    "UserNotifications",
 ]
 
 let package = Package(
@@ -64,6 +68,10 @@ let package = Package(
         .library(name: "ActivityKit", targets: ["ActivityKit"]),
         .library(name: "AppIntents", targets: ["AppIntents"]),
         .library(name: "WidgetKit", targets: ["WidgetKit"]),
+        .library(name: "AVFoundation", targets: ["AVFoundation"]),
+        .library(name: "Network", targets: ["Network"]),
+        .library(name: "WebKit", targets: ["WebKit"]),
+        .library(name: "UserNotifications", targets: ["UserNotifications"]),
         .library(name: "ExpoModulesCore", targets: ["ExpoModulesCore"]),
     ],
     targets: [
@@ -128,6 +136,10 @@ let package = Package(
         .target(name: "ActivityKit"),
         .target(name: "AppIntents", dependencies: ["SwiftUI"]),
         .target(name: "WidgetKit", dependencies: ["CoreGraphics", "SwiftUI", "AppIntents", "ActivityKit"]),
+        .target(name: "AVFoundation", dependencies: ["OpenPeachFoundation"]),
+        .target(name: "Network", dependencies: ["OpenPeachFoundation"]),
+        .target(name: "WebKit", dependencies: ["CoreGraphics", "UIKit"]),
+        .target(name: "UserNotifications"),
         // Phase 4: Clean-room ExpoModulesCore wasm32 port + HapticsModule + FontModule.
         .target(
             name: "ExpoModulesCore",
@@ -156,6 +168,10 @@ let package = Package(
                 "ActivityKit",
                 "AppIntents",
                 "WidgetKit",
+                "AVFoundation",
+                "Network",
+                "WebKit",
+                "UserNotifications",
                 "SwiftUI",
                 "UIKit",
                 "os",

@@ -28,12 +28,118 @@ private enum _OpenPeachNotificationStorage {
     nonisolated(unsafe) static var observers: [ObjectIdentifier: [_OpenPeachNotificationObserver]] = [:]
 }
 
+public final class OperationQueue: @unchecked Sendable {
+    public static let main = OperationQueue()
+    public init() {}
+    public func addOperation(_ block: @escaping @Sendable () -> Void) {
+        block()
+    }
+}
+
+public final class OpenPeachTimer: @unchecked Sendable {
+    public var tolerance: TimeInterval = 0
+    public private(set) var isValid: Bool = true
+    public let timeInterval: TimeInterval
+
+    public init(
+        timeInterval interval: TimeInterval,
+        repeats: Bool,
+        block: @escaping @Sendable (OpenPeachTimer) -> Void
+    ) {
+        self.timeInterval = interval
+        _ = (repeats, block)
+    }
+
+    @discardableResult
+    public class func scheduledTimer(
+        withTimeInterval interval: TimeInterval,
+        repeats: Bool,
+        block: @escaping @Sendable (OpenPeachTimer) -> Void
+    ) -> OpenPeachTimer {
+        OpenPeachTimer(timeInterval: interval, repeats: repeats, block: block)
+    }
+
+    public func invalidate() {
+        isValid = false
+    }
+
+    public func fire() {}
+}
+
+public final class OpenPeachByteCountFormatter: @unchecked Sendable {
+    public enum CountStyle: Int, Sendable {
+        case file = 0
+        case memory = 1
+        case decimal = 2
+        case binary = 3
+    }
+
+    public struct Units: OptionSet, Sendable {
+        public let rawValue: UInt
+        public init(rawValue: UInt) { self.rawValue = rawValue }
+        public static let useDefault = Units([])
+        public static let useBytes = Units(rawValue: 1 << 0)
+        public static let useKB = Units(rawValue: 1 << 1)
+        public static let useMB = Units(rawValue: 1 << 2)
+        public static let useGB = Units(rawValue: 1 << 3)
+        public static let useTB = Units(rawValue: 1 << 4)
+        public static let useAll = Units(rawValue: 0xFFFF)
+    }
+
+    public var countStyle: CountStyle = .file
+    public var allowedUnits: Units = .useDefault
+    public var allowsNonnumericFormatting: Bool = true
+    public var includesUnit: Bool = true
+    public var includesCount: Bool = true
+    public var zeroPadsFractionDigits: Bool = false
+
+    public init() {}
+
+    public func string(fromByteCount byteCount: Int64) -> String {
+        if byteCount == 0 && allowsNonnumericFormatting {
+            return "Zero KB"
+        }
+        let sign = byteCount < 0 ? "-" : ""
+        let absBytes = Double(byteCount == Int64.min ? UInt64(Int64.max) + 1 : UInt64(abs(byteCount)))
+        let base: Double = (countStyle == .binary || countStyle == .memory) ? 1024.0 : 1000.0
+        let units = ["bytes", "KB", "MB", "GB", "TB", "PB"]
+        if absBytes < base {
+            let n = Int64(absBytes)
+            if n == 0 { return "0 bytes" }
+            if n == 1 { return "\(sign)1 byte" }
+            return "\(sign)\(n) bytes"
+        }
+        var value = absBytes
+        var idx = 0
+        while value >= base && idx + 1 < units.count {
+            value /= base
+            idx += 1
+        }
+        let rounded = (value * 10.0).rounded() / 10.0
+        let formatted: String
+        if rounded == rounded.rounded() && !zeroPadsFractionDigits {
+            formatted = "\(Int64(rounded))"
+        } else {
+            let whole = Int64(rounded)
+            let frac = Int64(((rounded - Double(whole)) * 10.0).rounded())
+            formatted = "\(whole).\(abs(frac))"
+        }
+        return "\(sign)\(formatted) \(units[idx])"
+    }
+
+    public class func string(fromByteCount byteCount: Int64, countStyle: CountStyle) -> String {
+        let f = OpenPeachByteCountFormatter()
+        f.countStyle = countStyle
+        return f.string(fromByteCount: byteCount)
+    }
+}
+
 public extension NotificationCenter {
     @discardableResult
     func addObserver(
         forName name: Notification.Name?,
         object obj: Any?,
-        queue: AnyObject? = nil,
+        queue: OperationQueue? = nil,
         using block: @escaping @Sendable (Notification) -> Void
     ) -> any NSObjectProtocol {
         let token = _OpenPeachNotificationObserver(name: name, object: obj, block: block)
@@ -87,6 +193,12 @@ public extension NotificationCenter {
         userInfo aUserInfo: [AnyHashable: Any]? = nil
     ) {
         post(Notification(name: aName, object: anObject, userInfo: aUserInfo))
+    }
+}
+
+public extension RunLoop {
+    func add(_ timer: OpenPeachTimer, forMode mode: RunLoop.Mode) {
+        _ = (timer, mode)
     }
 }
 

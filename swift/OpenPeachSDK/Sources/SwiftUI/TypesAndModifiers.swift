@@ -909,6 +909,7 @@ public extension View {
         _BackgroundModifierView(content: self, background: content(), alignment: alignment)
     }
 
+    @_disfavoredOverload
     func background<Background: View>(
         _ background: Background,
         alignment: Alignment = .center

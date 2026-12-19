@@ -129,6 +129,10 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'ActivityKit',
   'AppIntents',
   'WidgetKit',
+  'AVFoundation',
+  'Network',
+  'WebKit',
+  'UserNotifications',
 ] as const;
 
 export const DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS = [
@@ -242,6 +246,10 @@ export const OPTIONAL_APPLE_FRAMEWORK_TARGETS: readonly AppleFrameworkTargetSpec
   { name: 'ActivityKit', dependencies: [] },
   { name: 'AppIntents', dependencies: ['SwiftUI'] },
   { name: 'WidgetKit', dependencies: ['SwiftUI', 'AppIntents', 'ActivityKit'] },
+  { name: 'AVFoundation', dependencies: ['OpenPeachFoundation'] },
+  { name: 'Network', dependencies: ['OpenPeachFoundation'] },
+  { name: 'WebKit', dependencies: ['UIKit'] },
+  { name: 'UserNotifications', dependencies: [] },
 ];
 
 export interface SwiftCompilerDiagnostic {
@@ -2186,7 +2194,8 @@ export function generateFrameworkPackageSwift(
   appLanguageMode: SwiftLanguageMode = 'v5',
   externalDependencies?: ResolvedExternalDependenciesResult,
   localPackageTargets: readonly DiscoveredLocalSwiftPackageTarget[] = [],
-  requiredSdkProducts?: readonly string[]
+  requiredSdkProducts?: readonly string[],
+  includeWasiDarwinShim: boolean = false
 ): string {
   const emittedExt = filterRedundantExternalDependencies(
     externalDependencies?.emittedDependencies ?? [],
@@ -2214,10 +2223,14 @@ export function generateFrameworkPackageSwift(
     }
   }
 
+  const darwinTargetBlock = includeWasiDarwinShim
+    ? `        .target(\n            name: "OpenPeachWasiDarwin",\n            path: "Sources/OpenPeachWasiDarwin"\n        ),\n`
+    : '';
   const localTargetBlocks = localPackageTargets
     .map((localTarget) => {
       const deps: string[] = [
         ...sdkProductEntries,
+        ...(includeWasiDarwinShim ? ['"OpenPeachWasiDarwin"'] : []),
         ...localTarget.localDependencies.map((d) => `"${escapeSwiftString(d)}"`),
       ];
       for (const rawDep of localTarget.rawDependencies) {
@@ -2232,6 +2245,7 @@ export function generateFrameworkPackageSwift(
 
   const execDepEntries: string[] = [
     ...sdkProductEntries,
+    ...(includeWasiDarwinShim ? ['"OpenPeachWasiDarwin"'] : []),
     ...localPackageTargets.map((t) => `"${escapeSwiftString(t.name)}"`),
   ];
   for (const ext of emittedExt) {
@@ -2248,7 +2262,8 @@ export function generateFrameworkPackageSwift(
     .map((sym) => `                        "-Xlinker", "--export-if-defined=${sym}",`)
     .join('\n');
 
-  const localTargetsPrefix = localTargetBlocks.length > 0 ? `${localTargetBlocks}\n` : '';
+  const localTargetsPrefix =
+    darwinTargetBlock + (localTargetBlocks.length > 0 ? `${localTargetBlocks}\n` : '');
 
   return `// swift-tools-version: 6.0
 import PackageDescription
@@ -3102,8 +3117,31 @@ function sanitizeSwiftSourceForWasm(
   if (/^\s*import\s+Foundation\b/m.test(transformed)) {
     transformed = transformed.replace(/^(\s*)import\s+Foundation\b/gm, '$1import OpenPeachFoundation');
   }
+  if (/\bcanImport\(\s*Darwin\s*\)/.test(transformed)) {
+    transformed = transformed.replace(/\bcanImport\(\s*Darwin\s*\)/g, 'canImport(OpenPeachWasiDarwin)');
+  }
+  if (/^\s*import\s+Darwin\b/m.test(transformed)) {
+    transformed = transformed.replace(/^(\s*)import\s+Darwin\b/gm, '$1import OpenPeachWasiDarwin');
+  }
   if (transformed.includes('.formatted(date:')) {
     transformed = transformed.replace(/\.formatted\(\s*date:/g, '._openPeachFormatted(date:');
+  }
+  if (transformed.includes('RunLoop.main.add(')) {
+    transformed = transformed.replace(/^(\s*)RunLoop\.main\.add\([^\n]+\)/gm, '$1_ = ()');
+  }
+  // WASI Foundation.Timer calls CoreFoundation CFRunLoopTimerCreate which traps without a live CFRunLoop.
+  // Route Timer annotations and initializers to OpenPeachFoundation.OpenPeachTimer in ephemeral copies.
+  if (/\bTimer\b/.test(transformed)) {
+    transformed = transformed
+      .replace(/(?<![.\w])Timer(?=\s*\?|\s*\(|\.scheduledTimer\b)/g, 'OpenPeachFoundation.OpenPeachTimer')
+      .replace(/(?<=:\s*)Timer\b(?!\.publish)/g, 'OpenPeachFoundation.OpenPeachTimer');
+  }
+  // WASI Foundation.ByteCountFormatter calls ICU/CFNumberFormatter which traps when ICU data is stubbed.
+  if (/\bByteCountFormatter\b/.test(transformed)) {
+    transformed = transformed.replace(
+      /(?<![.\w])ByteCountFormatter\b/g,
+      'OpenPeachFoundation.OpenPeachByteCountFormatter'
+    );
   }
   return transformed;
 }
@@ -3233,11 +3271,23 @@ function syncAppSources(
   const stagedEntries = computeStagedSwiftRelativePaths(scan.rootDir, appSwiftSources);
   const primaryEntryResolved = scan.entryFile ? path.resolve(scan.entryFile) : null;
 
+  const existingColorStaticNames = new Set<string>();
   for (const entry of stagedEntries) {
     const destPath = path.join(appSourcesRoot, entry.stagedRelPosix);
     expectedFiles.add(destPath);
 
     const raw = fs.readFileSync(entry.absSrc, 'utf8');
+    // Scan user-declared `extension Color { static let/var ... }` to prevent GeneratedAssetSymbols redeclaration
+    const colorExtRegex = /\bextension\s+(?:SwiftUI\.)?Color\b[^{]*\{([\s\S]*?)\}/g;
+    let extMatch: RegExpExecArray | null;
+    while ((extMatch = colorExtRegex.exec(raw)) !== null) {
+      const body = extMatch[1] ?? '';
+      const staticRegex = /\bstatic\s+(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+      let stMatch: RegExpExecArray | null;
+      while ((stMatch = staticRegex.exec(body)) !== null) {
+        if (stMatch[1]) existingColorStaticNames.add(stMatch[1]);
+      }
+    }
     const isPrimaryEntryFile =
       primaryEntryResolved === null || path.resolve(entry.absSrc) === primaryEntryResolved;
     const transformed = sanitizeSwiftSourceForWasm(raw, pipeline, isPrimaryEntryFile);
@@ -3250,7 +3300,7 @@ function syncAppSources(
       assetColorsets: scan.assetColorsets ?? [],
       assetImagesets: scan.assetImagesets ?? [],
     },
-    { pipeline }
+    { pipeline, existingColorStaticNames }
   );
   if (generatedAssetsSwift !== null) {
     const generatedAssetsPath = path.join(appSourcesRoot, 'GeneratedAssetSymbols.swift');
@@ -3633,6 +3683,15 @@ function planSwiftWasmBuild(
   const sdkPrebuiltCacheDir = sdkInfo
     ? path.join(sharedCacheDir, `sdk-${sdkInfo.sdkHash.slice(0, 16)}`)
     : undefined;
+  const needsWasiDarwinShim =
+    pipeline === 'framework' &&
+    scan.swiftSources.some((filePath) => {
+      try {
+        return /\bimport\s+Darwin\b/.test(fs.readFileSync(filePath, 'utf8'));
+      } catch {
+        return false;
+      }
+    });
   const packageSwiftContent =
     pipeline === 'framework'
       ? generateFrameworkPackageSwift(
@@ -3640,7 +3699,8 @@ function planSwiftWasmBuild(
           appLanguageMode,
           resolvedExternalDependencies,
           localPackageTargets,
-          linkedSdkProducts
+          linkedSdkProducts,
+          needsWasiDarwinShim
         )
       : generatePackageSwift(
           discoveredTargets,
@@ -3772,6 +3832,14 @@ function planSwiftWasmBuild(
     const bridgePath = path.join(cacheDir, 'Sources', TARGET_NAME, 'WasmBridge.swift');
 
     syncLocalPackageTargets(cacheDir, localPackageTargets, reservedTargetNames, 'framework');
+    if (needsWasiDarwinShim) {
+      const wasiDarwinSrc = path.join(workspaceRoot, 'swift', 'OpenPeachSDK', 'Sources', 'WasiDarwin', 'Darwin.swift');
+      if (fs.existsSync(wasiDarwinSrc)) {
+        const darwinDestDir = path.join(cacheDir, 'Sources', 'OpenPeachWasiDarwin');
+        fs.mkdirSync(darwinDestDir, { recursive: true });
+        ensureSymlink(path.join(darwinDestDir, 'Darwin.swift'), wasiDarwinSrc);
+      }
+    }
     syncAppSources(cacheDir, scan, 'framework', localOwnedSwiftFiles);
     const fwBridge = generateFrameworkWasmBridgeSwift(scan);
     if (fwBridge !== null) {
@@ -3795,7 +3863,7 @@ function planSwiftWasmBuild(
         manifest,
         requiredSdkProducts: linkedSdkProducts ?? [],
         hasExternalDependencies: resolvedExternalDependencies.emittedDependencies.length > 0,
-        hasLocalPackageTargets: localPackageTargets.length > 0,
+        hasLocalPackageTargets: localPackageTargets.length > 0 || needsWasiDarwinShim,
         usesMacroPlugins: detectMacroPluginUsage(stagedSwiftFiles),
         disableDirectLink: options.disableDirectLink,
       });

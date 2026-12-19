@@ -86,7 +86,22 @@ open class UIApplication: UIResponder {
         public init(rawValue: String) { self.rawValue = rawValue }
     }
 
+    public struct OpenExternalURLOptionsKey: RawRepresentable, Equatable, Hashable, Sendable {
+        public let rawValue: String
+        public init(rawValue: String) { self.rawValue = rawValue }
+    }
+
     public static let shared = UIApplication()
+    public static let openSettingsURLString = "app-settings:"
+
+    public func open(
+        _ url: URL,
+        options: [OpenExternalURLOptionsKey: Any] = [:],
+        completionHandler completion: ((Bool) -> Void)? = nil
+    ) {
+        _ = (url, options)
+        completion?(true)
+    }
 
     open var delegate: (any UIApplicationDelegate)?
     public private(set) var windows: [UIWindow] = []

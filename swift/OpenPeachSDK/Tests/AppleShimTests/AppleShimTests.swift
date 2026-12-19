@@ -1,16 +1,20 @@
 import ActivityKit
 import AppIntents
 import AuthenticationServices
+import AVFoundation
 import Combine
 import CoreLocation
 import Foundation
+import Network
 import OSLog
 import StoreKit
 import SwiftData
 import SwiftUI
 import Testing
 import UniformTypeIdentifiers
+import UserNotifications
 import WeatherKit
+import WebKit
 import WidgetKit
 
 @Suite("Apple Shims", .serialized)
@@ -705,5 +709,64 @@ struct AppleShimTests {
             }
         }
         _ = activityConfig.activityBackgroundTint(.black)
+    }
+
+    // MARK: - AVFoundation, Network, WebKit, UserNotifications
+
+    @Test("AVFoundation AVAudioSession and AVAudioPlayer clean-room shims")
+    func avFoundationAudioShims() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, options: [.mixWithOthers])
+        try session.setActive(true)
+        let player = try AVAudioPlayer(data: Data([0x52, 0x49, 0x46, 0x46]))
+        player.numberOfLoops = -1
+        player.volume = 0
+        #expect(player.play() == true)
+        #expect(player.isPlaying == true)
+        player.stop()
+        #expect(player.isPlaying == false)
+    }
+
+    @Test("Network NWPathMonitor, NWListener, and NWConnection clean-room shims")
+    func networkShims() throws {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { _ in }
+        monitor.cancel()
+        let port = NWEndpoint.Port(rawValue: 8080)
+        #expect(port?.rawValue == 8080)
+        let listener = try NWListener(using: .tcp, on: port!)
+        listener.cancel()
+        let conn = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: port!, using: .tcp)
+        conn.cancel()
+    }
+
+    @Test("WebKit WKWebView and WKWebViewConfiguration clean-room shims")
+    @MainActor
+    func webKitShims() {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        let webView = WKWebView(frame: .zero, configuration: config)
+        let url = URL(string: "https://example.com")!
+        webView.load(URLRequest(url: url))
+        #expect(webView.url == url)
+        #expect(webView.canGoBack == false)
+    }
+
+    @Test("UserNotifications UNUserNotificationCenter clean-room shims")
+    func userNotificationsShims() async throws {
+        let center = UNUserNotificationCenter.current()
+        let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+        #expect(granted == true)
+        let content = UNMutableNotificationContent()
+        content.title = "Reminder"
+        content.body = "Test notification"
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 5, repeats: false)
+        let request = UNNotificationRequest(identifier: "req-1", content: content, trigger: trigger)
+        try await center.add(request)
+        let pending = await center.pendingNotificationRequests()
+        #expect(pending.contains(where: { $0.identifier == "req-1" }))
+        center.removeAllPendingNotificationRequests()
+        let afterClear = await center.pendingNotificationRequests()
+        #expect(afterClear.isEmpty)
     }
 }

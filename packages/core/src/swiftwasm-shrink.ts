@@ -57,6 +57,10 @@ export const OPENPEACH_SDK_DEPENDENCY_GRAPH: Record<string, readonly string[]> =
   ActivityKit: [],
   AppIntents: ['SwiftUI'],
   WidgetKit: ['CoreGraphics', 'SwiftUI', 'AppIntents', 'ActivityKit'],
+  AVFoundation: ['OpenPeachFoundation'],
+  Network: ['OpenPeachFoundation'],
+  WebKit: ['CoreGraphics', 'UIKit'],
+  UserNotifications: [],
   ExpoModulesCore: ['OpenPeachFoundation', 'CoreGraphics', 'CoreText', 'UIKit', 'OpenPeachCommit'],
 };
 
@@ -92,6 +96,10 @@ export const CANONICAL_SDK_PRODUCT_ORDER: readonly string[] = [
   'ActivityKit',
   'AppIntents',
   'WidgetKit',
+  'AVFoundation',
+  'Network',
+  'WebKit',
+  'UserNotifications',
   'ExpoModulesCore',
 ];
 

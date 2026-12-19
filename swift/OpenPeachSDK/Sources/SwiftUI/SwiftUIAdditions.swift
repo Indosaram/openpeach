@@ -1,0 +1,259 @@
+import CoreGraphics
+import Foundation
+import UIKit
+
+public typealias UIPasteboard = UIKit.UIPasteboard
+
+// MARK: - Font.TextStyle & System Font Overload
+
+public extension Font {
+    static func system(
+        _ style: TextStyle,
+        design: Design? = nil,
+        weight: Weight? = nil
+    ) -> Font {
+        let size: CGFloat
+        switch style {
+        case .largeTitle: size = 34
+        case .title: size = 28
+        case .title2: size = 22
+        case .title3: size = 20
+        case .headline: size = 17
+        case .subheadline: size = 15
+        case .body: size = 17
+        case .callout: size = 16
+        case .footnote: size = 13
+        case .caption: size = 12
+        case .caption2: size = 11
+        }
+        return Font(
+            size: size,
+            weight: weight ?? (style == .headline ? .semibold : .regular),
+            design: design ?? .default
+        )
+    }
+}
+
+// MARK: - SymbolEffectTransition & ContentTransition.symbolEffect
+
+public struct SymbolEffectTransition: Equatable, Sendable {
+    public let name: String
+    private init(_ name: String) { self.name = name }
+    public static let replace = SymbolEffectTransition("replace")
+    public static let automatic = SymbolEffectTransition("automatic")
+}
+
+public extension ContentTransition {
+    static func symbolEffect(_ effect: SymbolEffectTransition) -> ContentTransition {
+        _ = effect
+        return .opacity
+    }
+}
+
+// MARK: - SensoryFeedback
+
+public struct SensoryFeedback: Equatable, Sendable {
+    public enum Weight: Equatable, Sendable {
+        case light
+        case medium
+        case heavy
+    }
+
+    public enum Flexibility: Equatable, Sendable {
+        case rigid
+        case solid
+        case soft
+    }
+
+    public let kind: String
+    private init(_ kind: String) { self.kind = kind }
+
+    public static let success = SensoryFeedback("success")
+    public static let warning = SensoryFeedback("warning")
+    public static let error = SensoryFeedback("error")
+    public static let selection = SensoryFeedback("selection")
+    public static let increase = SensoryFeedback("increase")
+    public static let decrease = SensoryFeedback("decrease")
+    public static let start = SensoryFeedback("start")
+    public static let stop = SensoryFeedback("stop")
+    public static let alignment = SensoryFeedback("alignment")
+    public static let levelChange = SensoryFeedback("levelChange")
+    public static let impact = SensoryFeedback("impact")
+
+    public static func impact(weight: Weight = .medium, intensity: Double = 1.0) -> SensoryFeedback {
+        _ = (weight, intensity)
+        return SensoryFeedback("impact")
+    }
+
+    public static func impact(flexibility: Flexibility, intensity: Double = 1.0) -> SensoryFeedback {
+        _ = (flexibility, intensity)
+        return SensoryFeedback("impact")
+    }
+}
+
+// MARK: - TextSelectability
+
+public protocol TextSelectability: Sendable {}
+
+public struct EnabledTextSelectability: TextSelectability {
+    public init() {}
+}
+
+public struct DisabledTextSelectability: TextSelectability {
+    public init() {}
+}
+
+public extension TextSelectability where Self == EnabledTextSelectability {
+    static var enabled: EnabledTextSelectability { EnabledTextSelectability() }
+}
+
+public extension TextSelectability where Self == DisabledTextSelectability {
+    static var disabled: DisabledTextSelectability { DisabledTextSelectability() }
+}
+
+// MARK: - TabView & TabViewStyle
+
+public protocol TabViewStyle: Sendable {}
+
+public struct DefaultTabViewStyle: TabViewStyle {
+    public init() {}
+}
+
+public struct PageTabViewStyle: TabViewStyle {
+    public struct IndexDisplayMode: Equatable, Sendable {
+        public let rawValue: String
+        private init(_ rawValue: String) { self.rawValue = rawValue }
+        public static let automatic = IndexDisplayMode("automatic")
+        public static let always = IndexDisplayMode("always")
+        public static let never = IndexDisplayMode("never")
+    }
+
+    public let indexDisplayMode: IndexDisplayMode
+    public init(indexDisplayMode: IndexDisplayMode = .automatic) {
+        self.indexDisplayMode = indexDisplayMode
+    }
+}
+
+public extension TabViewStyle where Self == DefaultTabViewStyle {
+    static var automatic: DefaultTabViewStyle { DefaultTabViewStyle() }
+}
+
+public extension TabViewStyle where Self == PageTabViewStyle {
+    static var page: PageTabViewStyle { PageTabViewStyle() }
+    static func page(indexDisplayMode: PageTabViewStyle.IndexDisplayMode) -> PageTabViewStyle {
+        PageTabViewStyle(indexDisplayMode: indexDisplayMode)
+    }
+}
+
+public struct TabView<SelectionValue: Hashable, Content: View>: View {
+    public let selection: Binding<SelectionValue>?
+    public let content: Content
+
+    public init(
+        selection: Binding<SelectionValue>?,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.selection = selection
+        self.content = content()
+    }
+
+    public var body: some View {
+        content
+    }
+}
+
+public extension TabView where SelectionValue == Int {
+    init(@ViewBuilder content: () -> Content) {
+        self.selection = nil
+        self.content = content()
+    }
+}
+
+// MARK: - Additional View Modifiers
+
+public extension View {
+    func onOpenURL(perform action: @escaping (URL) -> Void) -> Self {
+        _ = action
+        return self
+    }
+
+    func sensoryFeedback<T: Equatable>(
+        _ feedback: SensoryFeedback,
+        trigger: T
+    ) -> Self {
+        _ = (feedback, trigger)
+        return self
+    }
+
+    func sensoryFeedback<T: Equatable>(
+        _ feedback: SensoryFeedback,
+        trigger: T,
+        condition: @escaping (_ oldValue: T, _ newValue: T) -> Bool
+    ) -> Self {
+        _ = (feedback, trigger, condition)
+        return self
+    }
+
+    func minimumScaleFactor(_ factor: CGFloat) -> Self {
+        _ = factor
+        return self
+    }
+
+    func contentShape<S: Shape>(_ shape: S, eoFill: Bool = false) -> Self {
+        _ = (shape, eoFill)
+        return self
+    }
+
+    func monospacedDigit() -> Self {
+        self
+    }
+
+    func textSelection<S: TextSelectability>(_ selectability: S) -> Self {
+        _ = selectability
+        return self
+    }
+
+    func tabViewStyle<S: TabViewStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+
+    func fullScreenCover<Content: View>(
+        isPresented: Binding<Bool>,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> Self {
+        _ = (isPresented, onDismiss, content)
+        return self
+    }
+
+    func buttonBorderShape(_ shape: ButtonBorderShape) -> Self {
+        _ = shape
+        return self
+    }
+
+    func onSubmit(of triggers: SubmitTriggers = .text, _ action: @escaping () -> Void) -> Self {
+        _ = (triggers, action)
+        return self
+    }
+}
+
+public struct ButtonBorderShape: Equatable, Sendable {
+    public let rawValue: String
+    private init(_ rawValue: String) { self.rawValue = rawValue }
+    public static let automatic = ButtonBorderShape("automatic")
+    public static let capsule = ButtonBorderShape("capsule")
+    public static let roundedRectangle = ButtonBorderShape("roundedRectangle")
+    public static let circle = ButtonBorderShape("circle")
+    public static func roundedRectangle(radius: CGFloat) -> ButtonBorderShape {
+        _ = radius
+        return ButtonBorderShape("roundedRectangle")
+    }
+}
+
+public struct SubmitTriggers: OptionSet, Sendable {
+    public let rawValue: UInt
+    public init(rawValue: UInt) { self.rawValue = rawValue }
+    public static let text = SubmitTriggers(rawValue: 1 << 0)
+    public static let search = SubmitTriggers(rawValue: 1 << 1)
+}

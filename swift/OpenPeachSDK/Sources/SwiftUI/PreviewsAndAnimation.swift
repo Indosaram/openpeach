@@ -159,6 +159,18 @@ public struct _OpenPeachAnimation: Equatable, Hashable, Sendable {
     public static let smooth = _OpenPeachAnimation.spring(duration: 0.4, bounce: 0.0)
     public static let snappy = _OpenPeachAnimation.spring(duration: 0.3, bounce: 0.15)
 
+    public static func bouncy(duration: Double = 0.5, extraBounce: Double = 0.0) -> _OpenPeachAnimation {
+        _OpenPeachAnimation.spring(duration: duration, bounce: 0.3 + extraBounce)
+    }
+
+    public static func smooth(duration: Double = 0.4, extraBounce: Double = 0.0) -> _OpenPeachAnimation {
+        _OpenPeachAnimation.spring(duration: duration, bounce: extraBounce)
+    }
+
+    public static func snappy(duration: Double = 0.3, extraBounce: Double = 0.0) -> _OpenPeachAnimation {
+        _OpenPeachAnimation.spring(duration: duration, bounce: 0.15 + extraBounce)
+    }
+
     public static func linear(duration: Double) -> _OpenPeachAnimation {
         _OpenPeachAnimation(
             duration: duration,

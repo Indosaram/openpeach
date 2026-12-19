@@ -61,6 +61,7 @@ export interface AssetSymbolCodegenInput {
 
 export interface AssetSymbolCodegenOptions {
   pipeline?: 'framework';
+  existingColorStaticNames?: ReadonlySet<string>;
 }
 
 const SWIFT_KEYWORDS = new Set([
@@ -691,8 +692,10 @@ export function generateAssetSymbolsSwift(
     lines.push('}');
     lines.push('');
 
-    // SwiftUI.Color static symbol extensions (skipping built-in Color statics to avoid shadowing)
-    const safeColorStatics = colorSymbols.filter((s) => !BUILTIN_SWIFTUI_COLOR_STATICS.has(s.flatId));
+    // SwiftUI.Color static symbol extensions (skipping built-in and user-declared Color statics to avoid shadowing/redeclaration)
+    const safeColorStatics = colorSymbols.filter(
+      (s) => !BUILTIN_SWIFTUI_COLOR_STATICS.has(s.flatId) && !options.existingColorStaticNames?.has(s.flatId)
+    );
     if (safeColorStatics.length > 0 || colorNsTree.size > 0) {
       lines.push('extension SwiftUI.Color {');
       for (const sym of safeColorStatics) {
