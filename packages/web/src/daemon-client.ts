@@ -1214,7 +1214,8 @@ export class DirectWorkerClient {
       return URL.createObjectURL(blob);
     }
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    const mime = blob.type || resp.headers.get('content-type') || 'application/octet-stream';
+    const rawMime = blob.type || resp.headers.get('content-type') || 'application/octet-stream';
+    const mime = rawMime.split(';')[0]?.trim() || 'application/octet-stream';
     let base64 = '';
     if (typeof Buffer !== 'undefined') {
       base64 = Buffer.from(bytes).toString('base64');

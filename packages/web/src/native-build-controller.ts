@@ -1033,6 +1033,7 @@ export class NativeBuildController {
 
     const abort = new AbortController();
     this.activeAbort = abort;
+    this.revokeBlobUrl(this.state.screenshotUrl);
 
     this.patchState({
       runStatus: 'running',
@@ -1143,9 +1144,10 @@ export class NativeBuildController {
       }
 
       this.patchState({
-        runStatus: 'passed',
-        steps: this.markAllStepsDone(),
+        runStatus: 'failed',
+        steps: this.markActiveStepError(),
         elapsedMs: finalElapsed,
+        errorExcerpt: 'Native verification stream ended without a report.',
       });
       return null;
     } catch (err) {
