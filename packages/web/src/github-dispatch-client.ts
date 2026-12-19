@@ -724,6 +724,9 @@ export class GitHubDispatchClient {
         }
       }
 
+      if (params.signal?.aborted) {
+        throw new DOMException('Polling aborted.', 'AbortError');
+      }
       latest = normalizeRunSummary(rawRun, artifactCount);
       params.onUpdate?.(latest);
 
