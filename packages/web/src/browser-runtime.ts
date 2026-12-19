@@ -3469,6 +3469,7 @@ export async function createBrowserC3DemoRuntime(options?: {
   let mapAttribution = '© OpenStreetMap';
   let mapRequestSerial = 0;
   let pickRequestSerial = 0;
+  let storageDemoQueue: Promise<void> = Promise.resolve();
 
   // Image Picker state
   let pickedImageUri: string | null = null;
@@ -3535,25 +3536,38 @@ export async function createBrowserC3DemoRuntime(options?: {
     }
   }
 
-  async function saveDemoStorage(): Promise<void> {
-    const noteVal = 'openpeach-c3-note-v1';
-    const tokenVal = 'sec-token-4242';
-    await AsyncStorage.setItem(C3_ASYNC_STORAGE_KEY, noteVal);
-    await SecureStore.setItemAsync(C3_SECURE_STORE_KEY, tokenVal);
-    asyncStorageValue = await AsyncStorage.getItem(C3_ASYNC_STORAGE_KEY);
-    secureStoreValue = await SecureStore.getItemAsync(C3_SECURE_STORE_KEY);
-    storageStatusText = 'Saved';
-    emitFrame();
+  function enqueueStorageDemo(op: () => Promise<void>): Promise<void> {
+    const run = storageDemoQueue.then(op);
+    storageDemoQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
   }
 
-  async function clearDemoStorage(): Promise<void> {
-    await AsyncStorage.removeItem(C3_ASYNC_STORAGE_KEY);
-    await SecureStore.deleteItemAsync(C3_SECURE_STORE_KEY);
-    asyncStorageValue = null;
-    secureStoreValue = null;
-    storageRestoredOnBoot = false;
-    storageStatusText = 'Cleared';
-    emitFrame();
+  function saveDemoStorage(): Promise<void> {
+    return enqueueStorageDemo(async () => {
+      const noteVal = 'openpeach-c3-note-v1';
+      const tokenVal = 'sec-token-4242';
+      await AsyncStorage.setItem(C3_ASYNC_STORAGE_KEY, noteVal);
+      await SecureStore.setItemAsync(C3_SECURE_STORE_KEY, tokenVal);
+      asyncStorageValue = await AsyncStorage.getItem(C3_ASYNC_STORAGE_KEY);
+      secureStoreValue = await SecureStore.getItemAsync(C3_SECURE_STORE_KEY);
+      storageStatusText = 'Saved';
+      emitFrame();
+    });
+  }
+
+  function clearDemoStorage(): Promise<void> {
+    return enqueueStorageDemo(async () => {
+      await AsyncStorage.removeItem(C3_ASYNC_STORAGE_KEY);
+      await SecureStore.deleteItemAsync(C3_SECURE_STORE_KEY);
+      asyncStorageValue = null;
+      secureStoreValue = null;
+      storageRestoredOnBoot = false;
+      storageStatusText = 'Cleared';
+      emitFrame();
+    });
   }
 
   async function syncLocationPermissionFromBus(
