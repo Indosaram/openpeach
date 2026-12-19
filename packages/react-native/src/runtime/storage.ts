@@ -598,17 +598,36 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
     return run;
   };
 
-  const mergeIntoDriver = async (key: string, value: string): Promise<void> => {
-    const existingRaw = await driver.get('asyncStorage', key);
-    let nextValue = value;
-    if (existingRaw !== null) {
-      const existingParsed = JSON.parse(existingRaw) as unknown;
-      const incomingParsed = JSON.parse(value) as unknown;
-      if (isPlainObject(existingParsed) && isPlainObject(incomingParsed)) {
-        nextValue = JSON.stringify(deepMergeObjects(existingParsed, incomingParsed));
+  // Native multiSet/multiMerge run in one transaction: every pair is validated and merged before
+  // anything is written, so a bad pair leaves storage untouched.
+  const stageMerges = async (
+    method: string,
+    keyValuePairs: readonly [string, string][]
+  ): Promise<Map<string, string>> => {
+    const staged = new Map<string, string>();
+    for (const [rawKey, value] of keyValuePairs) {
+      const key = String(rawKey);
+      if (typeof value !== 'string') {
+        throw new TypeError(`AsyncStorage.${method}: value for key "${key}" must be a string`);
       }
+      const existingRaw = staged.get(key) ?? (await driver.get('asyncStorage', key));
+      let nextValue = value;
+      if (existingRaw !== null) {
+        const existingParsed = JSON.parse(existingRaw) as unknown;
+        const incomingParsed = JSON.parse(value) as unknown;
+        if (isPlainObject(existingParsed) && isPlainObject(incomingParsed)) {
+          nextValue = JSON.stringify(deepMergeObjects(existingParsed, incomingParsed));
+        }
+      }
+      staged.set(key, nextValue);
     }
-    await driver.set('asyncStorage', key, nextValue);
+    return staged;
+  };
+
+  const writeStaged = async (staged: Map<string, string>): Promise<void> => {
+    for (const [key, value] of staged) {
+      await driver.set('asyncStorage', key, value);
+    }
   };
 
   const asyncStorage: AsyncStorageStatic = {
@@ -651,7 +670,7 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
 
     async mergeItem(key: string, value: string, callback?: AsyncStorageCallback): Promise<void> {
       try {
-        await serial(() => mergeIntoDriver(String(key), value));
+        await serial(async () => writeStaged(await stageMerges('mergeItem', [[key, value]])));
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
@@ -688,12 +707,14 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
     ): Promise<void> {
       try {
         await serial(async () => {
+          const staged = new Map<string, string>();
           for (const [key, value] of keyValuePairs) {
             if (typeof value !== 'string') {
               throw new TypeError(`AsyncStorage.multiSet: value for key "${key}" must be a string`);
             }
-            await driver.set('asyncStorage', String(key), value);
+            staged.set(String(key), value);
           }
+          await writeStaged(staged);
         });
         callback?.(null);
       } catch (err) {
@@ -726,11 +747,7 @@ export function createStorageBridges(config: StorageBridgeConfig = {}): StorageB
       callback?: AsyncStorageMultiCallback
     ): Promise<void> {
       try {
-        await serial(async () => {
-          for (const [key, value] of keyValuePairs) {
-            await mergeIntoDriver(String(key), value);
-          }
-        });
+        await serial(async () => writeStaged(await stageMerges('multiMerge', keyValuePairs)));
         callback?.(null);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
