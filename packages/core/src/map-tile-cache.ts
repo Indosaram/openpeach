@@ -57,6 +57,8 @@ export class MapTileCache {
   private readonly memory = new Map<string, StoredTileRecord>();
   private memoryBytes = 0;
   private readonly inFlight = new Map<string, Promise<MapTileFetchResult>>();
+  private clearEpoch = 0;
+  private dbGeneration = 0;
   private dbPromise: Promise<IDBDatabase | null> | null = null;
   private dbInstance: IDBDatabase | null = null;
 
@@ -114,7 +116,8 @@ export class MapTileCache {
     if (!this.idbFactory) return Promise.resolve(null);
     if (this.dbPromise) return this.dbPromise;
 
-    this.dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    const generation = this.dbGeneration;
+    const pendingOpen = new Promise<IDBDatabase | null>((resolve) => {
       try {
         const req = this.idbFactory!.open(this.dbName, 1);
         req.onupgradeneeded = () => {
@@ -124,18 +127,34 @@ export class MapTileCache {
           }
         };
         req.onsuccess = () => {
+          if (generation !== this.dbGeneration) {
+            try {
+              req.result.close();
+            } catch {
+              // ignore close errors on stale handle
+            }
+            resolve(null);
+            return;
+          }
           this.dbInstance = req.result;
           resolve(req.result);
         };
         req.onerror = () => {
+          if (this.dbPromise === pendingOpen) {
+            this.dbPromise = null;
+          }
           resolve(null);
         };
       } catch {
+        if (this.dbPromise === pendingOpen) {
+          this.dbPromise = null;
+        }
         resolve(null);
       }
     });
 
-    return this.dbPromise;
+    this.dbPromise = pendingOpen;
+    return pendingOpen;
   }
 
   private isFresh(record: StoredTileRecord | undefined): record is StoredTileRecord {
@@ -152,8 +171,9 @@ export class MapTileCache {
       return mem.bytes;
     }
 
+    const epoch = this.clearEpoch;
     const db = await this.openDb();
-    if (!db) return null;
+    if (!db || epoch !== this.clearEpoch) return null;
 
     return new Promise<Uint8Array | null>((resolve) => {
       try {
@@ -161,6 +181,10 @@ export class MapTileCache {
         const store = tx.objectStore(this.storeName);
         const req = store.get(key);
         req.onsuccess = () => {
+          if (epoch !== this.clearEpoch) {
+            resolve(null);
+            return;
+          }
           const record = req.result as StoredTileRecord | undefined;
           if (this.isFresh(record)) {
             this.memorySet(record);
@@ -183,6 +207,7 @@ export class MapTileCache {
     bytes: Uint8Array,
     style = 'standard'
   ): Promise<void> {
+    const epoch = this.clearEpoch;
     const key = MapTileCache.makeKey(z, x, y, style);
     const record: StoredTileRecord = {
       key,
@@ -192,7 +217,7 @@ export class MapTileCache {
     this.memorySet(record);
 
     const db = await this.openDb();
-    if (!db) return;
+    if (!db || epoch !== this.clearEpoch) return;
 
     await new Promise<void>((resolve) => {
       try {
@@ -222,8 +247,11 @@ export class MapTileCache {
 
     const pending = this.inFlight.get(key);
     if (pending) return pending;
-    const request = this.loadTile(z, x, y, style).finally(() => {
-      this.inFlight.delete(key);
+    const epoch = this.clearEpoch;
+    const request = this.loadTile(z, x, y, style, epoch).finally(() => {
+      if (this.inFlight.get(key) === request) {
+        this.inFlight.delete(key);
+      }
     });
     this.inFlight.set(key, request);
     return request;
@@ -233,10 +261,11 @@ export class MapTileCache {
     z: number,
     x: number,
     y: number,
-    style: string
+    style: string,
+    epoch: number
   ): Promise<MapTileFetchResult> {
     const db = await this.openDb();
-    if (db) {
+    if (db && epoch === this.clearEpoch) {
       const fromIdb = await this.get(z, x, y, style);
       if (fromIdb) {
         return { bytes: fromIdb, source: 'indexeddb' };
@@ -251,11 +280,15 @@ export class MapTileCache {
       throw new Error(`Tile proxy fetch failed (${resp.status}) for ${url}`);
     }
     const bytes = new Uint8Array(await resp.arrayBuffer());
-    await this.put(z, x, y, bytes, style);
+    if (epoch === this.clearEpoch) {
+      await this.put(z, x, y, bytes, style);
+    }
     return { bytes, source: 'network' };
   }
 
   async clear(): Promise<void> {
+    this.clearEpoch += 1;
+    this.inFlight.clear();
     this.memory.clear();
     this.memoryBytes = 0;
     const db = await this.openDb();
@@ -276,6 +309,7 @@ export class MapTileCache {
   }
 
   close(): void {
+    this.dbGeneration += 1;
     if (this.dbInstance) {
       try {
         this.dbInstance.close();
