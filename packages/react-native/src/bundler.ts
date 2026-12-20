@@ -2792,7 +2792,7 @@ export function stripFlowTypes(source: string): string {
   return new FlowStripper(source).run();
 }
 
-function maybeStripFlowTypes(source: string): string {
+export function maybeStripFlowTypes(source: string): string {
   if (hasFlowPragma(source)) {
     return stripFlowTypes(source);
   }

@@ -619,7 +619,36 @@ export function resolveLocalNodeModule(
         }
       }
     }
-    const subResolved = resolveWithExtensions(path.join(pkgDir, parsed.subpath), platform);
+    const subDir = path.join(pkgDir, parsed.subpath);
+    const subPkgJsonPath = path.join(subDir, 'package.json');
+    if (isFile(subPkgJsonPath)) {
+      try {
+        const subPkg = JSON.parse(fs.readFileSync(subPkgJsonPath, 'utf8')) as {
+          'react-native'?: string;
+          module?: string;
+          main?: string;
+        };
+        const subCandidates: string[] = [];
+        if (entry === 'commonjs' && typeof subPkg.main === 'string') subCandidates.push(subPkg.main);
+        if (typeof subPkg['react-native'] === 'string') subCandidates.push(subPkg['react-native']);
+        if (typeof subPkg.module === 'string') subCandidates.push(subPkg.module);
+        if (typeof subPkg.main === 'string') subCandidates.push(subPkg.main);
+        for (const cand of subCandidates) {
+          const hit = resolveWithExtensions(path.resolve(subDir, cand), platform);
+          if (hit && PURE_JS_EXT_REGEX.test(hit)) {
+            return {
+              name: parsed.pkgName,
+              packageDir: pkgDir,
+              entryPath: hit,
+              isPureJs: true,
+            };
+          }
+        }
+      } catch {
+        // Ignore malformed subpath package.json
+      }
+    }
+    const subResolved = resolveWithExtensions(subDir, platform);
     if (subResolved && PURE_JS_EXT_REGEX.test(subResolved)) {
       return {
         name: parsed.pkgName,

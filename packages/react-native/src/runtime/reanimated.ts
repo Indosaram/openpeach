@@ -1619,6 +1619,29 @@ export function useScrollViewOffset(_ref?: { current: any }): SharedValue<number
   return useSharedValue(0);
 }
 
+export function useAnimatedScrollHandler(
+  handlers:
+    | ((event: any, ctx?: Record<string, unknown>) => void)
+    | {
+        onScroll?: (event: any, ctx?: Record<string, unknown>) => void;
+        onBeginDrag?: (event: any, ctx?: Record<string, unknown>) => void;
+        onEndDrag?: (event: any, ctx?: Record<string, unknown>) => void;
+        onMomentumBegin?: (event: any, ctx?: Record<string, unknown>) => void;
+        onMomentumEnd?: (event: any, ctx?: Record<string, unknown>) => void;
+      },
+  _deps?: readonly unknown[]
+): (event: any) => void {
+  const ctxRef = React.useRef<Record<string, unknown>>({});
+  return (event: any) => {
+    const payload = event?.nativeEvent ?? event;
+    if (typeof handlers === 'function') {
+      handlers(payload, ctxRef.current);
+    } else if (handlers && typeof handlers.onScroll === 'function') {
+      handlers.onScroll(payload, ctxRef.current);
+    }
+  };
+}
+
 export function scrollTo(
   animatedRef: { current: any } | null | undefined,
   x: number,

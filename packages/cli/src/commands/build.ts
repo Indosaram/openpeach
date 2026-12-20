@@ -69,6 +69,10 @@ import {
   resolveTurboExpoModuleBinding,
   type TurboExpoModuleBinding,
 } from '../../../react-native/src/turbomodule-resolver.ts';
+import {
+  maybeStripFlowTypes,
+  stripEmptyModuleReexports,
+} from '../../../react-native/src/bundler.ts';
 
 export const BUILD_USAGE =
   'Usage: openpeach build <project-dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>]';
@@ -126,6 +130,7 @@ export interface StaticExportManifest {
   manifestUrl: 'manifest.json';
   appBundle?: string;
   wasmUrl?: string;
+  resourceFiles?: Record<string, string>;
   compositorWorkerUrl: string;
   browserRuntimeUrl: string;
   assets: {
@@ -510,15 +515,51 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
             loader: 'js',
           };
         }
+        if (sub.includes('codegenNativeCommands')) {
+          return {
+            contents: `
+              function codegenNativeCommands(options) {
+                const cmds = {};
+                const list = (options && Array.isArray(options.supportedCommands)) ? options.supportedCommands : [];
+                for (const name of list) { cmds[name] = () => undefined; }
+                return new Proxy(cmds, { get(t, p) { return p in t ? t[p] : () => undefined; } });
+              }
+              module.exports = codegenNativeCommands;
+              module.exports.default = codegenNativeCommands;
+            `,
+            loader: 'js',
+          };
+        }
+        if (sub.includes('codegenNativeComponent')) {
+          return {
+            contents: `
+              const React = (globalThis.__OPENPEACH_HOST_MODULES__ && globalThis.__OPENPEACH_HOST_MODULES__['react']) || {};
+              const rn = (globalThis.__OPENPEACH_HOST_MODULES__ && globalThis.__OPENPEACH_HOST_MODULES__['react-native']) || {};
+              function codegenNativeComponent(name) {
+                const Comp = React.forwardRef
+                  ? React.forwardRef(function NativeStub(props, ref) {
+                      return React.createElement(rn.View || 'View', { ...props, ref });
+                    })
+                  : function NativeStub(props) { return React.createElement(rn.View || 'View', props); };
+                Comp.displayName = name || 'NativeComponent';
+                return Comp;
+              }
+              module.exports = codegenNativeComponent;
+              module.exports.default = codegenNativeComponent;
+            `,
+            loader: 'js',
+          };
+        }
         return {
           contents: `
             const rn = (globalThis.__OPENPEACH_HOST_MODULES__ && globalThis.__OPENPEACH_HOST_MODULES__['react-native']) || {};
-            const fallback = new Proxy(rn, {
-              get(target, prop) {
+            const baseFn = function () { return null; };
+            const fallback = new Proxy(baseFn, {
+              get(_target, prop) {
                 if (prop === '__esModule') return true;
                 if (prop === 'default') return fallback;
                 if (prop === 'then' || typeof prop === 'symbol') return undefined;
-                if (prop in target) return target[prop];
+                if (prop in rn) return rn[prop];
                 return () => null;
               },
             });
@@ -537,11 +578,19 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
         };
       });
 
-      // Metro parses `.js` files as JSX by default
+      // Metro parses `.js` files as JSX by default, strips Flow annotations,
+      // and tolerates ESM re-exports pointing at empty type-only `.js` files.
       build.onLoad({ filter: /\.js$/ }, async (args) => {
-        const contents = await Bun.file(args.path).text();
+        const raw = await Bun.file(args.path).text();
+        const contents = stripEmptyModuleReexports(maybeStripFlowTypes(raw), args.path);
         return { contents, loader: 'jsx' };
       });
+
+      // NativeWind / Tailwind `.css` imports are no-ops in the RN CanvasKit static runtime
+      build.onLoad({ filter: /\.css$/ }, () => ({
+        contents: 'export default {};',
+        loader: 'js',
+      }));
     },
   };
 }
@@ -593,23 +642,37 @@ async function bundleRnAppForBrowser(
     }
     fs.writeFileSync(virtualEntryPath, virtualSource, 'utf8');
 
+    const extraNodeModulesDirs = (process.env.OPENPEACH_EXTRA_NODE_MODULES || '')
+      .split(path.delimiter)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const expoPublicDefines: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (k.startsWith('EXPO_PUBLIC_') && typeof v === 'string') {
+        expoPublicDefines[`process.env.${k}`] = JSON.stringify(v);
+      }
+    }
     const result = await Bun.build({
       entrypoints: [virtualEntryPath],
       target: 'browser',
       format: 'iife',
       minify: true,
-      banner: `if(typeof globalThis.process==="undefined"){globalThis.process={env:{NODE_ENV:"production"},platform:"ios",version:""};}`,
+      banner: `if(typeof globalThis.global==="undefined"){globalThis.global=globalThis;}if(typeof globalThis.__DEV__==="undefined"){globalThis.__DEV__=false;}if(typeof globalThis.process==="undefined"){globalThis.process={env:{NODE_ENV:"production"},platform:"ios",version:""};}if(typeof globalThis.setImmediate==="undefined"){globalThis.setImmediate=function(fn,...a){return setTimeout(fn,0,...a)};globalThis.clearImmediate=function(id){clearTimeout(id)};}`,
       define: {
         'process.env.NODE_ENV': '"production"',
         'import.meta.url': '""',
         'import.meta.dir': '"."',
+        ...expoPublicDefines,
       },
       plugins: [
         createBrowserStaticRnHostPlugin(
           fsShimPath,
           path.join(repoRoot, 'packages/react-native/src/index.ts')
         ),
-        createProjectResolverPlugin(rnProject),
+        createProjectResolverPlugin(
+          rnProject,
+          extraNodeModulesDirs.length > 0 ? { extraNodeModulesDirs } : undefined
+        ),
         createCommunityStubFallbackPlugin(),
       ],
     });
@@ -1368,6 +1431,7 @@ export async function buildStaticPreview(
     let appName: string;
     let appBundleRelPath: string | undefined;
     let wasmRelPath: string | undefined;
+    let swiftResourceRelPaths: Record<string, string> | undefined;
     let primaryAppBytesLen = 0;
 
     if (rnProject) {
@@ -1400,6 +1464,29 @@ export async function buildStaticPreview(
       const wasmBytes = new Uint8Array(fs.readFileSync(swiftBuild.wasmPath));
       primaryAppBytesLen = wasmBytes.byteLength;
       wasmRelPath = writeHashedFile(stageDir, 'assets', 'app', '.wasm', wasmBytes, files);
+
+      // Emit Bundle.main resources (JSON, plist, text, binary) so WASI preopened FS resolves them in browser
+      const resMap: Record<string, string> = {};
+      const bundleFiles = (swiftBuild as { bundleFiles?: Record<string, Uint8Array | string> }).bundleFiles ?? {};
+      for (const [virtualName, raw] of Object.entries(bundleFiles)) {
+        const bytes = typeof raw === 'string' ? new TextEncoder().encode(raw) : new Uint8Array(raw);
+        const safeBase = path.basename(virtualName).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const ext = path.extname(safeBase) || '.bin';
+        const stem = path.basename(safeBase, ext) || 'res';
+        resMap[virtualName] = writeHashedFile(stageDir, 'resources', stem, ext, bytes, files);
+      }
+      for (const [virtualName, srcPath] of Object.entries(swiftBuild.resourceFiles ?? {})) {
+        if (virtualName in resMap) continue;
+        if (!srcPath || !fs.existsSync(srcPath) || !fs.statSync(srcPath).isFile()) continue;
+        const bytes = new Uint8Array(fs.readFileSync(srcPath));
+        const safeBase = path.basename(virtualName).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const ext = path.extname(safeBase) || '.bin';
+        const stem = path.basename(safeBase, ext) || 'res';
+        resMap[virtualName] = writeHashedFile(stageDir, 'resources', stem, ext, bytes, files);
+      }
+      if (Object.keys(resMap).length > 0) {
+        swiftResourceRelPaths = resMap;
+      }
     }
 
     // 3. Emit content-hashed framework-specific browser runtime, compositor worker, engine Wasm, CanvasKit, and fonts
@@ -1509,6 +1596,7 @@ export async function buildStaticPreview(
       manifestUrl: 'manifest.json',
       ...(appBundleRelPath ? { appBundle: appBundleRelPath } : {}),
       ...(wasmRelPath ? { wasmUrl: wasmRelPath } : {}),
+      ...(swiftResourceRelPaths ? { resourceFiles: swiftResourceRelPaths } : {}),
       compositorWorkerUrl: compositorWorkerRelPath,
       browserRuntimeUrl: browserRuntimeRelPath,
       assets: {
@@ -1530,6 +1618,7 @@ export async function buildStaticPreview(
       manifestUrl: 'manifest.json',
       ...(appBundleRelPath ? { appBundle: appBundleRelPath } : {}),
       ...(wasmRelPath ? { wasmUrl: wasmRelPath } : {}),
+      ...(swiftResourceRelPaths ? { resourceFiles: swiftResourceRelPaths } : {}),
       compositorWorkerUrl: compositorWorkerRelPath,
       browserRuntimeUrl: browserRuntimeRelPath,
       assets: manifest.assets,

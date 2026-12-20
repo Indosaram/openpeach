@@ -5054,8 +5054,10 @@ function resolveStaticComponent(mod: any): React.ComponentType<any> {
   if (mod && typeof mod.App === 'function') return mod.App;
   if (mod && typeof mod.Root === 'function') return mod.Root;
   if (mod && mod.default && typeof mod.default.default === 'function') return mod.default.default;
+  const registeredRoot = (globalThis as Record<string, unknown>).__openpeachRegisteredRoot;
+  if (typeof registeredRoot === 'function') return registeredRoot as React.ComponentType<any>;
   throw new Error(
-    'Static React Native bundle did not export a root React component (expected default, App, or Root export).'
+    'Static React Native bundle did not export a root React component (expected default, App, Root export, or registerRootComponent/AppRegistry).'
   );
 }
 
@@ -5115,6 +5117,7 @@ export async function createBrowserReactNativeAppRuntime(
 
   if (options.appBundleUrl && !options.appModule) {
     (globalThis as any).__OPENPEACH_STATIC_APP_MODULE__ = undefined;
+    (globalThis as any).__openpeachRegisteredRoot = undefined;
     await loadStaticScript(options.appBundleUrl);
   }
 

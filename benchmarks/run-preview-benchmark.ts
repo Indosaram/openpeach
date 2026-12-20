@@ -650,11 +650,22 @@ async function main() {
       if (!fs.existsSync(absAppDir)) {
         throw new Error(`App directory missing on disk: ${app.appDir}`);
       }
+      const extraNodeModules: string[] = [];
+      for (const overlayRoot of ['.cache/openpeach-ext-deps', '.cache/openpeach-heldout-deps']) {
+        const candidate = path.join(repoRoot, overlayRoot, app.id, 'node_modules');
+        if (fs.existsSync(candidate)) extraNodeModules.push(candidate);
+      }
       const buildProc = Bun.spawnSync(
         ['bun', cliEntry, 'build', absAppDir, '--out', outDir, '--base-url', mountPath, '--preview-id', app.id],
         {
           cwd: repoRoot,
-          env: { ...process.env, ...(app.buildEnv ?? {}) },
+          env: {
+            ...process.env,
+            ...(app.buildEnv ?? {}),
+            ...(extraNodeModules.length > 0
+              ? { OPENPEACH_EXTRA_NODE_MODULES: extraNodeModules.join(path.delimiter) }
+              : {}),
+          },
           stdout: 'pipe',
           stderr: 'pipe',
         }

@@ -5385,10 +5385,27 @@
             updateTargetUI('rn-static', `Static RN: ${STATIC_CONFIG.appName || 'app'}`, false);
           } else if (STATIC_CONFIG.platform === 'swiftui') {
             updateTargetUI('swiftui-static', `Booting ${STATIC_CONFIG.appName || 'SwiftUI App'} (Static)...`, false);
+            const staticSwiftFiles = {};
+            if (STATIC_CONFIG.resourceFiles && typeof STATIC_CONFIG.resourceFiles === 'object') {
+              const entries = Object.entries(STATIC_CONFIG.resourceFiles);
+              await Promise.all(
+                entries.map(async ([virtualName, relPath]) => {
+                  try {
+                    const resp = await fetch(resolveStaticAssetUrl(relPath));
+                    if (resp.ok) {
+                      staticSwiftFiles[virtualName] = new Uint8Array(await resp.arrayBuffer());
+                    }
+                  } catch {
+                    // Best-effort resource preload
+                  }
+                })
+              );
+            }
             browserRuntime = await createSwiftUIAppRuntime({
               wasmUrl: resolveStaticAssetUrl(STATIC_CONFIG.wasmUrl),
               appName: STATIC_CONFIG.appName || 'swiftui-app',
               previewId: STATIC_CONFIG.previewId || 'default',
+              files: Object.keys(staticSwiftFiles).length > 0 ? staticSwiftFiles : undefined,
             });
             presentBrowserResult(browserRuntime.getSnapshot());
             updateTargetUI('swiftui-static', `Static SwiftUI: ${STATIC_CONFIG.appName || 'app'}`, false);

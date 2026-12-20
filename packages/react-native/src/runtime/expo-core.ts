@@ -481,7 +481,13 @@ async function resolveFontBytes(source: FontSource): Promise<Uint8Array | null> 
   if (typeof source === 'string') {
     if (source.startsWith('data:') && source.includes(';base64,')) {
       const b64 = source.slice(source.indexOf(';base64,') + 8);
-      return new Uint8Array(Buffer.from(b64, 'base64'));
+      if (typeof Buffer !== 'undefined') {
+        return new Uint8Array(Buffer.from(b64, 'base64'));
+      }
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
     }
     const localPath = source.startsWith('file://') ? source.slice('file://'.length) : source;
     if (fs.existsSync(localPath)) {

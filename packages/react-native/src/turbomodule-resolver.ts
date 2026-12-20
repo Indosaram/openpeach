@@ -283,6 +283,7 @@ export const DEFAULT_TURBO_EXPO_BINDINGS: readonly TurboExpoModuleBinding[] = [
       'clamp',
       'useAnimatedRef',
       'useScrollViewOffset',
+      'useAnimatedScrollHandler',
       'scrollTo',
       'useAnimatedReaction',
       'useHandler',

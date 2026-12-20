@@ -1493,7 +1493,11 @@ let nextInteractionHandle = 0;
 function scheduleInteractionUpdate(): void {
   if (interactionUpdateScheduled) return;
   interactionUpdateScheduled = true;
-  setImmediate(processInteractionUpdate);
+  if (typeof setImmediate === 'function') {
+    setImmediate(processInteractionUpdate);
+  } else {
+    setTimeout(processInteractionUpdate, 0);
+  }
 }
 
 function processInteractionUpdate(): void {
