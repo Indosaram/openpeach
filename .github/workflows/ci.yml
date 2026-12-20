@@ -121,6 +121,15 @@ jobs:
           bun dist/cli.js build "$SMOKE_APP" --out "$SMOKE_OUT" --base-url /previews/ci-smoke/
           test -f "$SMOKE_OUT/index.html"
           test -f "$SMOKE_OUT/manifest.json"
+          SMOKE_SHARED_OUT="/tmp/openpeach-ci-static-shared-out"
+          SMOKE_SHARED_ASSETS="/tmp/openpeach-ci-shared-assets"
+          rm -rf "$SMOKE_SHARED_OUT" "$SMOKE_SHARED_ASSETS"
+          bun dist/cli.js build "$SMOKE_APP" --out "$SMOKE_SHARED_OUT" --base-url /previews/ci-smoke-shared/ --shared-assets-dir "$SMOKE_SHARED_ASSETS" --shared-assets-url /_openpeach_shared/
+          test -f "$SMOKE_SHARED_OUT/index.html"
+          test -f "$SMOKE_SHARED_OUT/manifest.json"
+          grep -q "/_openpeach_shared/assets/browser-runtime" "$SMOKE_SHARED_OUT/index.html"
+          test "$(find "$SMOKE_SHARED_ASSETS/assets" -maxdepth 1 -name 'browser-runtime.*.js' | wc -l)" -ge 1
+          test "$(find "$SMOKE_SHARED_OUT/assets" -maxdepth 1 -name 'browser-runtime.*.js' | wc -l)" -eq 0
           cat > /tmp/openpeach-tier1-report.json <<'EOF'
           {
             "threshold": 1.0,
@@ -179,6 +188,9 @@ jobs:
           key: ${{ runner.os }}-swiftwasm-${{ hashFiles('swift/OpenPeachSDK/**/*.swift', 'swift/OpenPeachEmbeddedSDK/**/*.swift', 'swift/OpenPeachSDK/Package.swift', 'swift/OpenPeachEmbeddedSDK/Package.swift', 'packages/core/src/swiftwasm-builder.ts', 'bun.lock') }}
           restore-keys: |
             ${{ runner.os }}-swiftwasm-
+
+      - name: Pre-warm SwiftWasm SDK cache
+        run: bun run prewarm:swift
 
       - name: Verify SwiftPM / Swift 6 framework tests
         run: bun run test:swift

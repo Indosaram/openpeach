@@ -211,4 +211,101 @@ describe('Framework-specific static bundle splitting', () => {
       }
     }
   });
+
+  test('sharedAssetsDir/sharedAssetsUrl deduplicates RN runtime, canvaskit, and fonts outside per-app output', async () => {
+    const rnProjectDir = makeTempDir('openpeach-shared-rn-proj-');
+    const rnOutDir = makeTempDir('openpeach-shared-rn-out-');
+    const sharedDir = makeTempDir('openpeach-shared-assets-');
+    createRnFixture(rnProjectDir, false);
+
+    await buildStaticPreview({
+      projectDir: rnProjectDir,
+      outDir: rnOutDir,
+      workspaceRoot: REPO_ROOT,
+      baseUrl: '/previews/rn-shared/',
+      sharedAssetsDir: sharedDir,
+      sharedAssetsUrl: '/_openpeach_shared/',
+    });
+
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(rnOutDir, 'manifest.json'), 'utf8')
+    ) as StaticExportManifest;
+    const indexHtml = fs.readFileSync(path.join(rnOutDir, 'index.html'), 'utf8');
+
+    expect(manifest.browserRuntimeUrl).toMatch(/^\/_openpeach_shared\/assets\/browser-runtime\.[0-9a-f]{8}\.js$/);
+    expect(indexHtml).toContain('/_openpeach_shared/assets/browser-runtime.');
+
+    const sharedRootFiles = fs.readdirSync(sharedDir);
+    const sharedAssetFiles = fs.readdirSync(path.join(sharedDir, 'assets'));
+    const sharedCanvasKitFiles = fs.readdirSync(path.join(sharedDir, 'canvaskit'));
+    expect(sharedAssetFiles.some((f) => /^browser-runtime\.[0-9a-f]{8}\.js$/.test(f))).toBe(true);
+    expect(sharedRootFiles.some((f) => /^compositor-worker\.[0-9a-f]{8}\.js$/.test(f))).toBe(true);
+    expect(sharedCanvasKitFiles.some((f) => /^canvaskit\.[0-9a-f]{8}\.wasm$/.test(f))).toBe(true);
+    expect(fs.existsSync(path.join(rnOutDir, 'canvaskit'))).toBe(false);
+
+    const perAppAssets = fs.readdirSync(path.join(rnOutDir, 'assets'));
+    expect(perAppAssets.some((f) => f.startsWith('browser-runtime.'))).toBe(false);
+    expect(perAppAssets.some((f) => f.startsWith('canvaskit.'))).toBe(false);
+    expect(perAppAssets.some((f) => /^app\.[0-9a-f]{8}\.js$/.test(f))).toBe(true);
+  });
+
+  test('Flutter JS-only export prunes skwasm/wimp/symbols and rewrites canvasKitBaseUrl when sharedAssetsDir is set', async () => {
+    const flutterProjectDir = makeTempDir('openpeach-flutter-prune-proj-');
+    const standaloneOutDir = makeTempDir('openpeach-flutter-standalone-out-');
+    const sharedOutDir = makeTempDir('openpeach-flutter-shared-out-');
+    const sharedDir = makeTempDir('openpeach-flutter-shared-assets-');
+
+    const webDir = path.join(flutterProjectDir, 'build', 'web');
+    const ckDir = path.join(webDir, 'canvaskit');
+    fs.mkdirSync(ckDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(flutterProjectDir, 'pubspec.yaml'),
+      'name: flutter_prune_demo\ndependencies:\n  flutter:\n    sdk: flutter\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(webDir, 'index.html'),
+      '<!doctype html><html><head><base href="/"></head><body><script src="flutter_bootstrap.js" async></script></body></html>',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(webDir, 'main.dart.js'), 'console.log("flutter");', 'utf8');
+    fs.writeFileSync(path.join(webDir, 'main.dart.js.symbols'), 'unused-symbols', 'utf8');
+    fs.writeFileSync(
+      path.join(webDir, 'flutter_bootstrap.js'),
+      '_flutter.loader.load({ onEntrypointLoaded: async function(e) {} });',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(ckDir, 'canvaskit.wasm'), VALID_WASM_HEADER);
+    fs.writeFileSync(path.join(ckDir, 'canvaskit.js'), 'var ck=1;', 'utf8');
+    fs.writeFileSync(path.join(ckDir, 'skwasm.wasm'), VALID_WASM_HEADER);
+    fs.writeFileSync(path.join(ckDir, 'wimp.wasm'), VALID_WASM_HEADER);
+
+    // 1. Standalone export prunes skwasm*, wimp*, and *.js.symbols while keeping canvaskit.wasm
+    await buildStaticPreview({
+      projectDir: flutterProjectDir,
+      outDir: standaloneOutDir,
+      workspaceRoot: REPO_ROOT,
+    });
+    expect(fs.existsSync(path.join(standaloneOutDir, 'app', 'canvaskit', 'canvaskit.wasm'))).toBe(true);
+    expect(fs.existsSync(path.join(standaloneOutDir, 'app', 'canvaskit', 'skwasm.wasm'))).toBe(false);
+    expect(fs.existsSync(path.join(standaloneOutDir, 'app', 'canvaskit', 'wimp.wasm'))).toBe(false);
+    expect(fs.existsSync(path.join(standaloneOutDir, 'app', 'main.dart.js.symbols'))).toBe(false);
+
+    // 2. Shared-assets export moves canvaskit into sharedDir/flutter-canvaskit/ and injects canvasKitBaseUrl
+    await buildStaticPreview({
+      projectDir: flutterProjectDir,
+      outDir: sharedOutDir,
+      workspaceRoot: REPO_ROOT,
+      sharedAssetsDir: sharedDir,
+      sharedAssetsUrl: '/_openpeach_shared/',
+    });
+    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', 'canvaskit.wasm'))).toBe(true);
+    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', 'skwasm.wasm'))).toBe(false);
+    expect(fs.existsSync(path.join(sharedOutDir, 'app', 'canvaskit', 'canvaskit.wasm'))).toBe(false);
+    const bootstrap = fs.readFileSync(
+      path.join(sharedOutDir, 'app', 'flutter_bootstrap.js'),
+      'utf8'
+    );
+    expect(bootstrap).toContain('canvasKitBaseUrl: "/_openpeach_shared/flutter-canvaskit/"');
+  });
 });
