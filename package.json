@@ -53,6 +53,7 @@
     "inspect": "bun packages/cli/src/cli.ts inspect",
     "test:swift": "swift test --package-path swift/OpenPeachSDK",
     "prewarm:swift": "bun scripts/prewarm-swift-cache.ts",
+    "platform:start": "bun packages/platform/src/cli.ts",
     "test:kotlin": "kotlinc kotlin/OpenPeachCompose/src/OpenPeachCompose.kt kotlin/OpenPeachCompose/src/OpenPeachComposeShims.kt kotlin/OpenPeachCompose/src/OpenPeachRuntimeHost.kt kotlin/OpenPeachCompose/src/shims/*.kt -include-runtime -d /tmp/openpeach-compose.jar && java -cp /tmp/openpeach-compose.jar openpeach.compose.OpenPeachComposeKt && rm -f /tmp/openpeach-compose.jar"
   },
   "keywords": [

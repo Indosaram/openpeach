@@ -79,6 +79,8 @@ jobs:
             packages/cli/test/hmr-watcher.test.ts \
             packages/cli/test/openpeach-share.test.ts \
             packages/cli/test/static-bundle-split.test.ts \
+            packages/cli/test/worker-xenoci-backend.test.ts \
+            packages/platform/test/platform.test.ts \
             packages/qa/test/ci-workflow.test.ts \
             packages/qa/test/manifest-v2-network-replay.test.ts \
             packages/qa/test/pr-comment.test.ts \

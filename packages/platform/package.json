@@ -1,0 +1,12 @@
+{
+  "name": "@openpeach/platform",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenPeach Platform Control Plane — multi-tenant Zero-VM preview hosting, metered XenoCI real-iPhone build gateway, and self-hosted single-node mode",
+  "main": "./src/index.ts",
+  "scripts": {
+    "start": "bun src/cli.ts",
+    "test": "bun test test/"
+  }
+}
