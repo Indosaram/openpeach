@@ -550,6 +550,12 @@ open class UIView: UIResponder, UITraitEnvironment, CALayerDelegate {
         CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
     }
 
+    @discardableResult
+    open func endEditing(_ force: Bool) -> Bool {
+        _ = force
+        return true
+    }
+
     open func invalidateIntrinsicContentSize() {}
 
     open func sizeThatFits(_ size: CGSize) -> CGSize {

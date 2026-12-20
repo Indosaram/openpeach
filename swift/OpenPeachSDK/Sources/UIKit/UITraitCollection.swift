@@ -13,6 +13,14 @@ public enum UIUserInterfaceIdiom: Int, Sendable {
     case unspecified = -1
     case phone = 0
     case pad = 1
+    case tv = 2
+    case carPlay = 3
+    case mac = 5
+    case vision = 6
+}
+
+public struct UIMutableTraits: Sendable {
+    public init() {}
 }
 
 public enum UIUserInterfaceLevel: Int, Sendable {

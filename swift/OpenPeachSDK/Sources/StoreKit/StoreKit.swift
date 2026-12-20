@@ -456,17 +456,20 @@ public struct Product: Identifiable, Equatable, Hashable, Sendable {
         public let subscriptionPeriod: SubscriptionPeriod
         public let introductoryOffer: SubscriptionOffer?
         public let promotionalOffers: [SubscriptionOffer]
+        public let groupLevel: Int
 
         public init(
             subscriptionGroupID: String,
             subscriptionPeriod: SubscriptionPeriod = .monthly,
             introductoryOffer: SubscriptionOffer? = nil,
-            promotionalOffers: [SubscriptionOffer] = []
+            promotionalOffers: [SubscriptionOffer] = [],
+            groupLevel: Int = 1
         ) {
             self.subscriptionGroupID = subscriptionGroupID
             self.subscriptionPeriod = subscriptionPeriod
             self.introductoryOffer = introductoryOffer
             self.promotionalOffers = promotionalOffers
+            self.groupLevel = groupLevel
         }
 
         public var status: [Status] {
@@ -614,6 +617,10 @@ public struct Transaction: Identifiable, Equatable, Hashable, Sendable {
         public init(rawValue: Int) { self.rawValue = rawValue }
         public static let developerIssue = RevocationReason(rawValue: 0)
         public static let other = RevocationReason(rawValue: 1)
+
+        public var localizedDescription: String {
+            rawValue == 0 ? "Developer Issue" : "Other"
+        }
     }
 
     public struct OfferType: RawRepresentable, Equatable, Hashable, Sendable {
@@ -807,6 +814,25 @@ public struct Message: Identifiable, Equatable, Hashable, Sendable {
     public func display(in scene: Any? = nil) throws {}
 }
 
+public struct DisplayMessageAction: Sendable {
+    public init() {}
+
+    public func callAsFunction(_ message: Message) throws {
+        try message.display()
+    }
+}
+
+private struct DisplayStoreKitMessageKey: EnvironmentKey {
+    static let defaultValue = DisplayMessageAction()
+}
+
+public extension EnvironmentValues {
+    var displayStoreKitMessage: DisplayMessageAction {
+        get { self[DisplayStoreKitMessageKey.self] }
+        set { self[DisplayStoreKitMessageKey.self] = newValue }
+    }
+}
+
 // MARK: - SwiftUI StoreKit Views & Modifiers
 
 public struct StoreView: View {
@@ -825,24 +851,106 @@ public struct StoreView: View {
     }
 }
 
-public struct ProductView: View {
+public struct ProductView<Icon: View>: View {
     public let id: String
+    private let icon: Icon
 
-    public init(id: String) {
+    public init(id: String, @ViewBuilder icon: () -> Icon) {
         self.id = id
+        self.icon = icon()
     }
 
     public var body: some View {
-        Text(id)
+        VStack {
+            icon
+            Text(id)
+        }
     }
+}
+
+public extension ProductView where Icon == EmptyView {
+    init(id: String) {
+        self.id = id
+        self.icon = EmptyView()
+    }
+}
+
+public enum ProductViewStyle: Sendable {
+    case automatic
+    case compact
+    case regular
+    case large
+}
+
+public enum EntitlementTaskState<Value> {
+    case loading
+    case failure(any Error)
+    case success(Value)
+
+    public var value: Value? {
+        if case .success(let v) = self { return v }
+        return nil
+    }
+
+    public var error: (any Error)? {
+        if case .failure(let e) = self { return e }
+        return nil
+    }
+
+    public func map<T>(_ transform: (Value) -> T) -> EntitlementTaskState<T> {
+        switch self {
+        case .loading:
+            return .loading
+        case .failure(let err):
+            return .failure(err)
+        case .success(let val):
+            return .success(transform(val))
+        }
+    }
+
+    public func map<T>(_ transform: (Value) async -> T) async -> EntitlementTaskState<T> {
+        switch self {
+        case .loading:
+            return .loading
+        case .failure(let err):
+            return .failure(err)
+        case .success(let val):
+            return .success(await transform(val))
+        }
+    }
+}
+
+extension EntitlementTaskState: Sendable where Value: Sendable {}
+
+public struct SubscriptionRelationship: OptionSet, Hashable, Sendable {
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+
+    public static let none = SubscriptionRelationship([])
+    public static let upgrade = SubscriptionRelationship(rawValue: 1 << 0)
+    public static let downgrade = SubscriptionRelationship(rawValue: 1 << 1)
+    public static let crossgrade = SubscriptionRelationship(rawValue: 1 << 2)
+    public static let current = SubscriptionRelationship(rawValue: 1 << 3)
+    public static let all: SubscriptionRelationship = [.upgrade, .downgrade, .crossgrade, .current]
+}
+
+public enum StoreKitContainerBackgroundPlacement: Sendable {
+    case subscriptionStoreFullHeight
+    case subscriptionStoreHeader
 }
 
 public struct SubscriptionStoreView<Content: View>: View {
     public let groupID: String
+    public let visibleRelationships: SubscriptionRelationship
     private let marketingContent: Content
 
-    public init(groupID: String, @ViewBuilder marketingContent: () -> Content) {
+    public init(
+        groupID: String,
+        visibleRelationships: SubscriptionRelationship = .all,
+        @ViewBuilder marketingContent: () -> Content
+    ) {
         self.groupID = groupID
+        self.visibleRelationships = visibleRelationships
         self.marketingContent = marketingContent()
     }
 
@@ -854,8 +962,9 @@ public struct SubscriptionStoreView<Content: View>: View {
 }
 
 public extension SubscriptionStoreView where Content == EmptyView {
-    init(groupID: String) {
+    init(groupID: String, visibleRelationships: SubscriptionRelationship = .all) {
         self.groupID = groupID
+        self.visibleRelationships = visibleRelationships
         self.marketingContent = EmptyView()
     }
 }
@@ -926,6 +1035,35 @@ public extension View {
         self
     }
 
+    func subscriptionStoreControlIcon<V: View>(
+        @ViewBuilder icon: @escaping (Product, Product.SubscriptionInfo) -> V
+    ) -> some View {
+        _ = icon
+        return self
+    }
+
+    func subscriptionStorePickerItemBackground<S: ShapeStyle>(_ style: S) -> some View {
+        _ = style
+        return self
+    }
+
+    func containerBackground<V: View>(
+        for placement: StoreKitContainerBackgroundPlacement,
+        alignment: Alignment = .center,
+        @ViewBuilder content: () -> V
+    ) -> some View {
+        _ = (placement, alignment, content())
+        return self
+    }
+
+    func containerBackground<S: ShapeStyle>(
+        _ style: S,
+        for placement: StoreKitContainerBackgroundPlacement
+    ) -> some View {
+        _ = (style, placement)
+        return self
+    }
+
     func subscriptionStorePolicyDestination(url: URL, for kind: SubscriptionStorePolicyKind) -> some View {
         self
     }
@@ -937,11 +1075,18 @@ public extension View {
         self
     }
 
+    func productViewStyle(_ style: ProductViewStyle) -> some View {
+        _ = style
+        return self
+    }
+
     func subscriptionStatusTask(
         for groupID: String,
-        action: @escaping @Sendable ([Product.SubscriptionInfo.Status]) async -> Void
+        priority: TaskPriority = .medium,
+        action: @escaping @Sendable (EntitlementTaskState<[Product.SubscriptionInfo.Status]>) async -> Void
     ) -> some View {
-        self
+        _ = (groupID, priority, action)
+        return self
     }
 
     func onInAppPurchaseCompletion(

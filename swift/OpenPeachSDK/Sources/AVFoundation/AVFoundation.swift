@@ -194,3 +194,99 @@ public final class AVCaptureDevice: @unchecked Sendable {
         return true
     }
 }
+
+// MARK: - AVAudioApplication & AVAudioEngine
+
+public final class AVAudioApplication: @unchecked Sendable {
+    public enum recordPermission: Int, Equatable, Hashable, Sendable {
+        case undetermined = 0
+        case denied = 1
+        case granted = 2
+    }
+
+    public static let shared = AVAudioApplication()
+    public var recordPermission: recordPermission = .granted
+
+    public static func requestRecordPermission(completionHandler response: @escaping @Sendable (Bool) -> Void) {
+        response(true)
+    }
+
+    public static func requestRecordPermission() async -> Bool {
+        true
+    }
+}
+
+public final class AVAudioFormat: @unchecked Sendable {
+    public let sampleRate: Double
+    public let channelCount: UInt32
+
+    public init(sampleRate: Double = 44100, channelCount: UInt32 = 1) {
+        self.sampleRate = sampleRate
+        self.channelCount = channelCount
+    }
+}
+
+public final class AVAudioPCMBuffer: @unchecked Sendable {
+    public let format: AVAudioFormat
+    public var frameLength: UInt32
+
+    public init(pcmFormat format: AVAudioFormat = AVAudioFormat(), frameCapacity: UInt32 = 0) {
+        self.format = format
+        self.frameLength = frameCapacity
+    }
+}
+
+public final class AVAudioTime: @unchecked Sendable {
+    public init() {}
+}
+
+public typealias AVAudioNodeBus = Int
+public typealias AVAudioFrameCount = UInt32
+public typealias AVAudioNodeTapBlock = @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void
+
+public final class AVAudioInputNode: @unchecked Sendable {
+    public init() {}
+
+    public func outputFormat(forBus bus: AVAudioNodeBus) -> AVAudioFormat {
+        _ = bus
+        return AVAudioFormat()
+    }
+
+    public func installTap(
+        onBus bus: AVAudioNodeBus,
+        bufferSize: AVAudioFrameCount,
+        format: AVAudioFormat?,
+        block tapBlock: @escaping AVAudioNodeTapBlock
+    ) {
+        _ = (bus, bufferSize, format, tapBlock)
+    }
+
+    public func removeTap(onBus bus: AVAudioNodeBus) {
+        _ = bus
+    }
+}
+
+public final class AVAudioEngine: @unchecked Sendable {
+    public let inputNode = AVAudioInputNode()
+    public private(set) var isRunning: Bool = false
+
+    public init() {}
+
+    public func prepare() {}
+
+    public func start() throws {
+        isRunning = true
+    }
+
+    public func stop() {
+        isRunning = false
+    }
+
+    public func pause() {
+        isRunning = false
+    }
+
+    public func reset() {
+        isRunning = false
+    }
+}

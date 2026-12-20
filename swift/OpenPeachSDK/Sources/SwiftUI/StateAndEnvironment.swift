@@ -806,6 +806,20 @@ private struct ColorSchemeKey: EnvironmentKey {
     static let defaultValue: ColorScheme = .light
 }
 
+public enum EditMode: Equatable, Hashable, Sendable {
+    case inactive
+    case transient
+    case active
+
+    public var isEditing: Bool {
+        self != .inactive
+    }
+}
+
+private struct EditModeKey: EnvironmentKey {
+    static var defaultValue: Binding<EditMode>? { nil }
+}
+
 private struct DismissKey: EnvironmentKey {
     static let defaultValue: DismissAction = DismissAction()
 }
@@ -918,6 +932,11 @@ public struct _OpenPeachEnvironmentValues {
     public var dismiss: DismissAction {
         get { self[DismissKey.self] }
         set { self[DismissKey.self] = newValue }
+    }
+
+    public var editMode: Binding<EditMode>? {
+        get { self[EditModeKey.self] }
+        set { self[EditModeKey.self] = newValue }
     }
 
     public var isEnabled: Bool {
@@ -1718,4 +1737,16 @@ public extension Foundation.Timer {
     }
 }
 #endif
+
+public protocol UITraitBridgedEnvironmentKey: EnvironmentKey {
+    static func read(from traitCollection: UITraitCollection) -> Value
+    static func write(to mutableTraits: inout UIMutableTraits, value: Value)
+}
+
+public enum ScrollIndicatorVisibility: Equatable, Hashable, Sendable {
+    case automatic
+    case visible
+    case hidden
+    case never
+}
 

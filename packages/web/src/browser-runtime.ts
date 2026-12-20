@@ -5299,6 +5299,52 @@ export async function createBrowserReactNativeAppRuntime(
   }
 
   ExpoExtendedBridge.applyDeviceToExpoBridges(activePreset);
+  if (!ReactNativeRuntime.NativeModules.RNDeviceInfo) {
+    const deviceInfoBase: Record<string, unknown> = {
+      appName: 'OpenPeachApp',
+      appVersion: '1.0.0',
+      brand: 'Apple',
+      buildNumber: '1',
+      bundleId: 'com.openpeach.app',
+      deviceId: activePreset.modelName ?? 'iPhone17,1',
+      deviceType: 'Handset',
+      isTablet: false,
+      model: activePreset.modelName ?? 'iPhone 17 Pro',
+      systemName: 'iOS',
+      systemVersion: activePreset.osVersion ?? '18.0',
+      getUniqueId: async () => 'openpeach-device-0001',
+      getUniqueIdSync: () => 'openpeach-device-0001',
+      getDeviceId: () => activePreset.modelName ?? 'iPhone17,1',
+      getSystemName: () => 'iOS',
+      getSystemVersion: () => activePreset.osVersion ?? '18.0',
+      getModel: () => activePreset.modelName ?? 'iPhone 17 Pro',
+      getBrand: () => 'Apple',
+      getBundleId: () => 'com.openpeach.app',
+      getVersion: () => '1.0.0',
+      getBuildNumber: () => '1',
+      getApplicationName: () => 'OpenPeachApp',
+      getDeviceName: async () => activePreset.modelName ?? 'iPhone 17 Pro',
+      getDeviceNameSync: () => activePreset.modelName ?? 'iPhone 17 Pro',
+      getDeviceType: () => 'Handset',
+      isEmulator: async () => true,
+      isEmulatorSync: () => true,
+      isTabletSync: () => false,
+      hasNotch: () => true,
+      hasDynamicIsland: () => true,
+      addListener: () => {},
+      removeListeners: () => {},
+    };
+    const rnDeviceInfoProxy = new Proxy(deviceInfoBase, {
+      get(target, prop) {
+        if (typeof prop === 'string' && prop in target) return target[prop];
+        if (typeof prop === 'symbol' || prop === 'then') return undefined;
+        return typeof prop === 'string' && prop.endsWith('Sync')
+          ? () => ''
+          : async () => '';
+      },
+    });
+    ReactNativeRuntime.registerNativeModule('RNDeviceInfo', rnDeviceInfoProxy);
+  }
   root = mountRoot();
   const initialResult = buildFrame(root.getSceneTree());
 

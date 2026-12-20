@@ -6,9 +6,15 @@
 
 import Foundation
 import SwiftUI
+#if os(WASI)
+import OpenPeachFoundation
+#endif
 
 // MARK: - LocalizedStringResource
 
+#if os(WASI)
+public typealias LocalizedStringResource = OpenPeachFoundation.LocalizedStringResource
+#else
 public struct LocalizedStringResource: ExpressibleByStringLiteral, ExpressibleByStringInterpolation, Equatable, Hashable, CustomStringConvertible, Sendable {
     public enum BundleDescription: Equatable, Hashable, Sendable {
         case main
@@ -62,6 +68,7 @@ public struct LocalizedStringResource: ExpressibleByStringLiteral, ExpressibleBy
         self.bundle = .main
     }
 }
+#endif
 
 // MARK: - Display Representations & Dialog
 
@@ -221,6 +228,59 @@ public struct EmptyIntentResult: IntentResult {
     public init() {}
 }
 
+public extension IntentResult where Self == EmptyIntentResult {
+    static func result() -> EmptyIntentResult {
+        EmptyIntentResult()
+    }
+}
+
+public extension IntentResult {
+    static func result<Value>(value: Value) -> IntentResultContainer<Value, EmptyView>
+    where Self == IntentResultContainer<Value, EmptyView> {
+        IntentResultContainer(value: value, dialog: "", view: EmptyView())
+    }
+
+    static func result(dialog: IntentDialog) -> IntentResultContainer<Void, EmptyView>
+    where Self == IntentResultContainer<Void, EmptyView> {
+        IntentResultContainer(value: (), dialog: dialog, view: EmptyView())
+    }
+
+    static func result<Value>(value: Value, dialog: IntentDialog) -> IntentResultContainer<Value, EmptyView>
+    where Self == IntentResultContainer<Value, EmptyView> {
+        IntentResultContainer(value: value, dialog: dialog, view: EmptyView())
+    }
+
+    static func result<V: View>(view: V) -> IntentResultContainer<Void, V>
+    where Self == IntentResultContainer<Void, V> {
+        IntentResultContainer(value: (), dialog: "", view: view)
+    }
+
+    static func result<V: View>(@ViewBuilder view: () -> V) -> IntentResultContainer<Void, V>
+    where Self == IntentResultContainer<Void, V> {
+        IntentResultContainer(value: (), dialog: "", view: view())
+    }
+
+    static func result<V: View>(dialog: IntentDialog, view: V) -> IntentResultContainer<Void, V>
+    where Self == IntentResultContainer<Void, V> {
+        IntentResultContainer(value: (), dialog: dialog, view: view)
+    }
+
+    static func result<V: View>(dialog: IntentDialog, @ViewBuilder view: () -> V) -> IntentResultContainer<Void, V>
+    where Self == IntentResultContainer<Void, V> {
+        IntentResultContainer(value: (), dialog: dialog, view: view())
+    }
+
+    static func result<Value, V: View>(value: Value, dialog: IntentDialog, view: V) -> IntentResultContainer<Value, V>
+    where Self == IntentResultContainer<Value, V> {
+        IntentResultContainer(value: value, dialog: dialog, view: view)
+    }
+
+    static func result<Value, V: View>(value: Value, dialog: IntentDialog, @ViewBuilder view: () -> V) -> IntentResultContainer<Value, V>
+    where Self == IntentResultContainer<Value, V> {
+        IntentResultContainer(value: value, dialog: dialog, view: view())
+    }
+}
+
 // MARK: - AppIntent & WidgetConfigurationIntent
 
 public protocol AppIntent {
@@ -315,7 +375,23 @@ public protocol AppEnum: RawRepresentable, CaseIterable, Hashable, Sendable {
 
 @propertyWrapper
 public struct Parameter<Value>: @unchecked Sendable {
-    public var wrappedValue: Value
+    private var _storage: Value?
+    public var wrappedValue: Value {
+        get {
+            if let value = _storage {
+                return value
+            }
+            if let optionalType = Value.self as? any _OptionalParameterValue.Type,
+               let nilValue = optionalType._nilValue as? Value {
+                return nilValue
+            }
+            fatalError("AppIntents.Parameter<\(Value.self)> accessed before initialization")
+        }
+        set {
+            _storage = newValue
+        }
+    }
+    public var projectedValue: Parameter<Value> { self }
     public let title: LocalizedStringResource
     public let description: IntentDescription?
     public let requestValueDialog: IntentDialog?
@@ -326,7 +402,7 @@ public struct Parameter<Value>: @unchecked Sendable {
         default defaultValue: Value,
         requestValueDialog: IntentDialog? = nil
     ) {
-        self.wrappedValue = defaultValue
+        self._storage = defaultValue
         self.title = title
         self.description = description
         self.requestValueDialog = requestValueDialog
@@ -338,24 +414,30 @@ public struct Parameter<Value>: @unchecked Sendable {
         description: IntentDescription? = nil,
         requestValueDialog: IntentDialog? = nil
     ) {
-        self.wrappedValue = wrappedValue
+        self._storage = wrappedValue
+        self.title = title
+        self.description = description
+        self.requestValueDialog = requestValueDialog
+    }
+
+    public init(
+        title: LocalizedStringResource,
+        description: IntentDescription? = nil,
+        requestValueDialog: IntentDialog? = nil
+    ) {
+        self._storage = nil
         self.title = title
         self.description = description
         self.requestValueDialog = requestValueDialog
     }
 }
 
-public extension Parameter {
-    init<Wrapped>(
-        title: LocalizedStringResource,
-        description: IntentDescription? = nil,
-        requestValueDialog: IntentDialog? = nil
-    ) where Value == Wrapped? {
-        self.wrappedValue = nil
-        self.title = title
-        self.description = description
-        self.requestValueDialog = requestValueDialog
-    }
+private protocol _OptionalParameterValue {
+    static var _nilValue: Self { get }
+}
+
+extension Optional: _OptionalParameterValue {
+    static var _nilValue: Optional<Wrapped> { nil }
 }
 
 // MARK: - AppShortcut & AppShortcutsProvider
@@ -391,8 +473,18 @@ public struct AppShortcutPhrase<Intent: AppIntent>: ExpressibleByStringLiteral, 
             storage.append(literal)
         }
 
-        public mutating func appendInterpolation(_ keyPath: KeyPath<AppShortcutPhraseToken, ApplicationNamePlaceholder>) {
+        public mutating func appendInterpolation(_ token: AppShortcutPhraseToken) {
+            _ = token
             storage.append("${applicationName}")
+        }
+
+        public mutating func appendInterpolation(_ keyPath: KeyPath<AppShortcutPhraseToken, ApplicationNamePlaceholder>) {
+            _ = keyPath
+            storage.append("${applicationName}")
+        }
+
+        public mutating func appendInterpolation<P>(_ keyPath: KeyPath<Intent, Parameter<P>>) {
+            storage.append("${\(String(describing: keyPath))}")
         }
 
         public mutating func appendInterpolation<T>(_ value: T) {
@@ -402,7 +494,9 @@ public struct AppShortcutPhrase<Intent: AppIntent>: ExpressibleByStringLiteral, 
 }
 
 public struct AppShortcutPhraseToken: Sendable {
+    public static let applicationName = AppShortcutPhraseToken()
     public let applicationName = ApplicationNamePlaceholder()
+    public init() {}
 }
 
 public struct AppShortcut: Sendable {
@@ -414,23 +508,12 @@ public struct AppShortcut: Sendable {
     public init<Intent: AppIntent>(
         intent: Intent,
         phrases: [AppShortcutPhrase<Intent>],
-        shortTitle: LocalizedStringResource,
-        systemImageName: String
+        shortTitle: LocalizedStringResource? = nil,
+        systemImageName: String = ""
     ) {
         self.intentTypeName = String(describing: Intent.self)
         self.phrases = phrases.map(\.pattern)
         self.shortTitle = shortTitle
-        self.systemImageName = systemImageName
-    }
-
-    public init<Intent: AppIntent>(
-        intent: Intent,
-        phrases: [AppShortcutPhrase<Intent>],
-        systemImageName: String
-    ) {
-        self.intentTypeName = String(describing: Intent.self)
-        self.phrases = phrases.map(\.pattern)
-        self.shortTitle = nil
         self.systemImageName = systemImageName
     }
 }

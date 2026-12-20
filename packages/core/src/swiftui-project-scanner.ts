@@ -702,7 +702,7 @@ function resolveImageset(
   };
 }
 
-function scanAssetCatalog(
+export function scanAssetCatalog(
   catalogDir: string,
   rootDir: string,
   outImagesets: ScannedAssetImageset[],
@@ -718,6 +718,28 @@ function scanAssetCatalog(
     if (entry.name.endsWith('.imageset')) {
       const resolved = resolveImageset(fullPath, rootDir, namespacePath);
       if (resolved) outImagesets.push(resolved);
+    } else if (entry.name.endsWith('.symbolset')) {
+      const baseName = entry.name.slice(0, -'.symbolset'.length);
+      const name = namespacePath.length > 0 ? `${namespacePath.join('/')}/${baseName}` : baseName;
+      let resolvedPath = path.join(fullPath, 'Contents.json');
+      try {
+        const symFiles = fs.readdirSync(fullPath).filter((f) => f.endsWith('.svg'));
+        if (symFiles[0]) resolvedPath = path.join(fullPath, symFiles[0]);
+      } catch {
+        // fallback to Contents.json
+      }
+      if (fs.existsSync(resolvedPath)) {
+        outImagesets.push({
+          name,
+          baseName,
+          namespacePath: [...namespacePath],
+          imagesetDir: fullPath,
+          resolvedPath,
+          relativePath: toPosixRelative(rootDir, resolvedPath),
+          scale: 1,
+          variants: [],
+        });
+      }
     } else if (entry.name.endsWith('.colorset')) {
       const resolved = parseColorset(fullPath, rootDir, namespacePath);
       if (resolved) outColorsets.push(resolved);
@@ -1629,6 +1651,7 @@ export function scanSwiftUIProject(
   let primaryTargetName: string | null = null;
   let excludedTargetNames: string[] = [];
   let pbxExcludedSourcePaths = new Set<string>();
+  let pbxPrimarySourcePaths = new Set<string>();
 
   if (projectType === 'xcodeproj' && projectFile) {
     const pbxprojPath = path.join(projectFile, 'project.pbxproj');
@@ -1642,6 +1665,7 @@ export function scanSwiftUIProject(
             .map((t) => t.name)
             .sort((a, b) => a.localeCompare(b));
           pbxExcludedSourcePaths = parsedTargets.excludedSourcePaths;
+          pbxPrimarySourcePaths = parsedTargets.primarySourcePaths;
         }
       } catch {
         // Malformed pbxproj diagnostics are already reported by scanSwiftPackageDependencies
@@ -1706,6 +1730,33 @@ export function scanSwiftUIProject(
   }
 
   walk(rootDir);
+
+  // Exclude orphaned duplicate `.swift` files on disk when `project.pbxproj`
+  // explicitly includes another file with the exact same basename in the
+  // primary app target (e.g. Apple's BackyardBirds keeps an unused duplicate
+  // `Multiplatform/PrefersTabNavigationEnvironmentKey.swift` alongside the
+  // active `Multiplatform/General/PrefersTabNavigationEnvironmentKey.swift`).
+  if (pbxPrimarySourcePaths.size > 0) {
+    const primaryBasenames = new Set<string>();
+    for (const file of swiftSources) {
+      if (pbxPrimarySourcePaths.has(path.resolve(file))) {
+        primaryBasenames.add(path.basename(file));
+      }
+    }
+    if (primaryBasenames.size > 0) {
+      const filtered: string[] = [];
+      for (const file of swiftSources) {
+        const resolved = path.resolve(file);
+        if (!pbxPrimarySourcePaths.has(resolved) && primaryBasenames.has(path.basename(file))) {
+          excludedTargetSources.push(file);
+        } else {
+          filtered.push(file);
+        }
+      }
+      swiftSources.length = 0;
+      swiftSources.push(...filtered);
+    }
+  }
 
   if (swiftSources.length === 0) {
     throw new SwiftProjectNotFoundError(rootDir, 'no Swift app source files found');

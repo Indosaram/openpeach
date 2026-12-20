@@ -3,6 +3,7 @@
 // ActivityState, ActivityUIDismissalPolicy, PushType, and AlertConfiguration.
 
 import Foundation
+@_exported import UserNotifications
 
 // MARK: - ActivityAttributes
 

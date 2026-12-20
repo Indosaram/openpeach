@@ -113,6 +113,16 @@ public struct Text: View {
         return self
     }
 
+    public func underline(_ active: Bool = true, color: Color? = nil) -> Text {
+        _ = (active, color)
+        return self
+    }
+
+    public func strikethrough(_ active: Bool = true, color: Color? = nil) -> Text {
+        _ = (active, color)
+        return self
+    }
+
     public static func + (lhs: Text, rhs: Text) -> Text {
         var combined = Text(lhs.content + rhs.content)
         combined.fontOverride = lhs.fontOverride ?? rhs.fontOverride
@@ -452,6 +462,14 @@ extension Section where Parent == Text, Content: View, Footer == EmptyView {
         self.content = content()
         self.footer = EmptyView()
     }
+
+    @_disfavoredOverload
+    public init(_ titleKey: LocalizedStringKey, _op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content) {
+        _ = _op
+        self.header = Text(titleKey)
+        self.content = content()
+        self.footer = EmptyView()
+    }
 }
 
 extension Section where Parent: View, Content: View, Footer == EmptyView {
@@ -460,6 +478,62 @@ extension Section where Parent: View, Content: View, Footer == EmptyView {
         self.header = header()
         self.content = content()
         self.footer = EmptyView()
+    }
+
+    public init(header: Parent, @ViewBuilder content: () -> Content) {
+        self.header = header
+        self.content = content()
+        self.footer = EmptyView()
+    }
+}
+
+extension Section where Parent == EmptyView, Content: View, Footer: View {
+    public init(footer: Footer, @ViewBuilder content: () -> Content) {
+        self.header = EmptyView()
+        self.content = content()
+        self.footer = footer
+    }
+
+    public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer) {
+        _ = _op
+        self.header = EmptyView()
+        self.content = content()
+        self.footer = footer()
+    }
+}
+
+public protocol ListStyle {}
+public struct DefaultListStyle: ListStyle { public init() {} }
+public struct AutomaticListStyle: ListStyle { public init() {} }
+public struct PlainListStyle: ListStyle { public init() {} }
+public struct GroupedListStyle: ListStyle { public init() {} }
+public struct InsetListStyle: ListStyle { public init() {} }
+public struct InsetGroupedListStyle: ListStyle { public init() {} }
+public struct SidebarListStyle: ListStyle { public init() {} }
+
+extension ListStyle where Self == AutomaticListStyle {
+    public static var automatic: AutomaticListStyle { AutomaticListStyle() }
+}
+extension ListStyle where Self == PlainListStyle {
+    public static var plain: PlainListStyle { PlainListStyle() }
+}
+extension ListStyle where Self == GroupedListStyle {
+    public static var grouped: GroupedListStyle { GroupedListStyle() }
+}
+extension ListStyle where Self == InsetListStyle {
+    public static var inset: InsetListStyle { InsetListStyle() }
+}
+extension ListStyle where Self == InsetGroupedListStyle {
+    public static var insetGrouped: InsetGroupedListStyle { InsetGroupedListStyle() }
+}
+extension ListStyle where Self == SidebarListStyle {
+    public static var sidebar: SidebarListStyle { SidebarListStyle() }
+}
+
+extension View {
+    public func listStyle<S: ListStyle>(_ style: S) -> Self {
+        _ = style
+        return self
     }
 }
 
@@ -482,6 +556,13 @@ extension List {
     ) {
         _ = selection
         self.content = content()
+    }
+
+    public init<RowContent: View>(
+        _ data: Range<Int>,
+        @ViewBuilder rowContent: @escaping (Int) -> RowContent
+    ) where Content == ForEach<Range<Int>, Int, RowContent> {
+        self.content = ForEach(data, id: \.self, content: rowContent)
     }
 
     public init<SelectionValue: Hashable>(
@@ -556,6 +637,14 @@ public struct NavigationStack<Content: View>: View {
     }
 
     public init(path: Binding<NavigationPath>, @ViewBuilder root: () -> Content) {
+        _ = path
+        self.root = root()
+    }
+
+    public init<Data: MutableCollection & RandomAccessCollection & RangeReplaceableCollection>(
+        path: Binding<Data>,
+        @ViewBuilder root: () -> Content
+    ) where Data.Element: Hashable {
         _ = path
         self.root = root()
     }
@@ -652,10 +741,31 @@ public enum ToolbarItemPlacement: Equatable, Hashable, Sendable {
 
 @MainActor @preconcurrency
 public protocol ToolbarContent {
+    associatedtype Body: ToolbarContent
+    var body: Body { get }
     var _toolbarItems: [ToolbarItem] { get }
 }
 
+@MainActor
+public extension ToolbarContent {
+    var _toolbarItems: [ToolbarItem] {
+        body._toolbarItems
+    }
+}
+
+extension Never: ToolbarContent {
+    public var _toolbarItems: [ToolbarItem] { [] }
+}
+
+extension Array: ToolbarContent where Element == ToolbarItem {
+    public typealias Body = Never
+    public var body: Never { fatalError("Array<ToolbarItem> is a primitive ToolbarContent") }
+    public var _toolbarItems: [ToolbarItem] { self }
+}
+
 public struct ToolbarItem: ToolbarContent {
+    public typealias Body = Never
+    public var body: Never { fatalError("ToolbarItem is a primitive ToolbarContent") }
     public let placement: ToolbarItemPlacement
     internal let titleText: String?
     internal let systemImage: String?
@@ -696,6 +806,8 @@ public struct ToolbarItem: ToolbarContent {
 }
 
 public struct ToolbarItemGroup<Content: View>: ToolbarContent {
+    public typealias Body = Never
+    public var body: Never { fatalError("ToolbarItemGroup is a primitive ToolbarContent") }
     public let placement: ToolbarItemPlacement
     public let content: Content
 
@@ -710,6 +822,8 @@ public struct ToolbarItemGroup<Content: View>: ToolbarContent {
 }
 
 public struct ToolbarTitleMenu<Content: View>: ToolbarContent {
+    public typealias Body = Never
+    public var body: Never { fatalError("ToolbarTitleMenu is a primitive ToolbarContent") }
     public let content: Content
 
     public init(@ViewBuilder content: () -> Content) {
@@ -742,7 +856,7 @@ internal protocol _LabelExtractable {
 @resultBuilder
 public struct ToolbarContentBuilder {
     public static func buildBlock() -> [ToolbarItem] { [] }
-    public static func buildBlock(_ items: ToolbarContent...) -> [ToolbarItem] {
+    public static func buildBlock(_ items: (any ToolbarContent)...) -> [ToolbarItem] {
         items.flatMap { $0._toolbarItems }
     }
     public static func buildBlock(_ items: ToolbarItem...) -> [ToolbarItem] {
@@ -772,19 +886,29 @@ public struct ButtonRole: Equatable, Hashable, Sendable {
     public static let cancel = ButtonRole(rawValue: "cancel")
 }
 
+@MainActor
+public protocol DynamicProperty {
+    mutating func update()
+}
+
+@MainActor
+public extension DynamicProperty {
+    mutating func update() {}
+}
+
 public struct Button<Label: View>: View, _ToolbarButtonExtractable {
     public typealias Body = Never
     public let role: ButtonRole?
-    public let action: () -> Void
+    public let action: @MainActor () -> Void
     public let label: Label
 
-    public init(action: @escaping () -> Void, @ViewBuilder label: () -> Label) {
+    public init(action: @escaping @MainActor () -> Void, @ViewBuilder label: () -> Label) {
         self.role = nil
         self.action = action
         self.label = label()
     }
 
-    public init(role: ButtonRole?, action: @escaping () -> Void, @ViewBuilder label: () -> Label) {
+    public init(role: ButtonRole?, action: @escaping @MainActor () -> Void, @ViewBuilder label: () -> Label) {
         self.role = role
         self.action = action
         self.label = label()
@@ -810,27 +934,27 @@ public struct Button<Label: View>: View, _ToolbarButtonExtractable {
 }
 
 extension Button where Label == Text {
-    public init(_ title: String, action: @escaping () -> Void) {
+    public init(_ title: String, action: @escaping @MainActor () -> Void) {
         self.role = nil
         self.action = action
         self.label = Text(title)
     }
 
-    public init(_ title: String, role: ButtonRole?, action: @escaping () -> Void) {
+    public init(_ title: String, role: ButtonRole?, action: @escaping @MainActor () -> Void) {
         self.role = role
         self.action = action
         self.label = Text(title)
     }
 
     @_disfavoredOverload
-    public init(_ titleKey: LocalizedStringKey, action: @escaping () -> Void) {
+    public init(_ titleKey: LocalizedStringKey, action: @escaping @MainActor () -> Void) {
         self.role = nil
         self.action = action
         self.label = Text(titleKey.key)
     }
 
     @_disfavoredOverload
-    public init(_ titleKey: LocalizedStringKey, role: ButtonRole?, action: @escaping () -> Void) {
+    public init(_ titleKey: LocalizedStringKey, role: ButtonRole?, action: @escaping @MainActor () -> Void) {
         self.role = role
         self.action = action
         self.label = Text(titleKey.key)
@@ -838,53 +962,53 @@ extension Button where Label == Text {
 }
 
 extension Button where Label == SwiftUI.Label<Text, Image> {
-    public init(_ title: String, systemImage: String, action: @escaping () -> Void) {
+    public init(_ title: String, systemImage: String, action: @escaping @MainActor () -> Void) {
         self.role = nil
         self.action = action
         self.label = SwiftUI.Label(title, systemImage: systemImage)
     }
 
-    public init(_ title: String, systemImage: String, role: ButtonRole?, action: @escaping () -> Void) {
+    public init(_ title: String, systemImage: String, role: ButtonRole?, action: @escaping @MainActor () -> Void) {
         self.role = role
         self.action = action
         self.label = SwiftUI.Label(title, systemImage: systemImage)
     }
 
     @_disfavoredOverload
-    public init(_ titleKey: LocalizedStringKey, systemImage: String, action: @escaping () -> Void) {
+    public init(_ titleKey: LocalizedStringKey, systemImage: String, action: @escaping @MainActor () -> Void) {
         self.role = nil
         self.action = action
         self.label = SwiftUI.Label(titleKey, systemImage: systemImage)
     }
 
     @_disfavoredOverload
-    public init(_ titleKey: LocalizedStringKey, systemImage: String, role: ButtonRole?, action: @escaping () -> Void) {
+    public init(_ titleKey: LocalizedStringKey, systemImage: String, role: ButtonRole?, action: @escaping @MainActor () -> Void) {
         self.role = role
         self.action = action
         self.label = SwiftUI.Label(titleKey, systemImage: systemImage)
     }
 
-    public init(_ title: String, image: String, action: @escaping () -> Void) {
+    public init(_ title: String, image: String, action: @escaping @MainActor () -> Void) {
         self.role = nil
         self.action = action
         self.label = SwiftUI.Label(title, image: image)
     }
 
-    public init(_ title: String, image: String, role: ButtonRole?, action: @escaping () -> Void) {
+    public init(_ title: String, image: String, role: ButtonRole?, action: @escaping @MainActor () -> Void) {
         self.role = role
         self.action = action
         self.label = SwiftUI.Label(title, image: image)
     }
 
     @_disfavoredOverload
-    public init(_ titleKey: LocalizedStringKey, image: String, action: @escaping () -> Void) {
+    public init(_ titleKey: LocalizedStringKey, image: String, action: @escaping @MainActor () -> Void) {
         self.role = nil
         self.action = action
         self.label = SwiftUI.Label(titleKey, image: image)
     }
 
     @_disfavoredOverload
-    public init(_ titleKey: LocalizedStringKey, image: String, role: ButtonRole?, action: @escaping () -> Void) {
+    public init(_ titleKey: LocalizedStringKey, image: String, role: ButtonRole?, action: @escaping @MainActor () -> Void) {
         self.role = role
         self.action = action
         self.label = SwiftUI.Label(titleKey, image: image)
@@ -918,6 +1042,17 @@ public struct TextField: View {
 
     public init(_ title: String, text: Binding<String>, prompt: Text? = nil) {
         self.placeholder = prompt?.content ?? title
+        self.text = text
+    }
+
+    public init(
+        _ title: String,
+        text: Binding<String>,
+        onEditingChanged: @escaping (Bool) -> Void,
+        onCommit: @escaping () -> Void = {}
+    ) {
+        _ = (onEditingChanged, onCommit)
+        self.placeholder = title
         self.text = text
     }
 
@@ -1017,6 +1152,12 @@ public struct SecureField: View {
         self.text = text
     }
 
+    public init(_ title: String, text: Binding<String>, onCommit: @escaping () -> Void) {
+        _ = onCommit
+        self.placeholder = title
+        self.text = text
+    }
+
     public init(_ titleKey: LocalizedStringKey, text: Binding<String>, prompt: Text? = nil) {
         self.placeholder = prompt?.content ?? titleKey.key
         self.text = text
@@ -1090,7 +1231,79 @@ public struct ProgressView: View {
         self.total = total
     }
 
+    public init(_ configuration: ProgressViewStyleConfiguration) {
+        self.value = configuration.fractionCompleted
+        self.total = 1.0
+    }
+
     public var body: Never { fatalError("ProgressView is a primitive view") }
+}
+
+public struct ProgressViewStyleConfiguration {
+    public struct Label: View {
+        public typealias Body = Never
+        public var body: Never { fatalError("ProgressViewStyleConfiguration.Label is a primitive view") }
+    }
+    public struct CurrentValueLabel: View {
+        public typealias Body = Never
+        public var body: Never { fatalError("ProgressViewStyleConfiguration.CurrentValueLabel is a primitive view") }
+    }
+    public let fractionCompleted: Double?
+    public let label: Label?
+    public let currentValueLabel: CurrentValueLabel?
+
+    public init(fractionCompleted: Double? = nil) {
+        self.fractionCompleted = fractionCompleted
+        self.label = nil
+        self.currentValueLabel = nil
+    }
+}
+
+@MainActor @preconcurrency
+public protocol ProgressViewStyle {
+    associatedtype Body: View
+    typealias Configuration = ProgressViewStyleConfiguration
+    @ViewBuilder func makeBody(configuration: Self.Configuration) -> Self.Body
+}
+
+public struct DefaultProgressViewStyle: ProgressViewStyle, Sendable {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        ProgressView(configuration)
+    }
+}
+
+public struct LinearProgressViewStyle: ProgressViewStyle, Sendable {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        ProgressView(configuration)
+    }
+}
+
+public struct CircularProgressViewStyle: ProgressViewStyle, Sendable {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        ProgressView(configuration)
+    }
+}
+
+public extension ProgressViewStyle where Self == DefaultProgressViewStyle {
+    static var automatic: DefaultProgressViewStyle { DefaultProgressViewStyle() }
+}
+
+public extension ProgressViewStyle where Self == LinearProgressViewStyle {
+    static var linear: LinearProgressViewStyle { LinearProgressViewStyle() }
+}
+
+public extension ProgressViewStyle where Self == CircularProgressViewStyle {
+    static var circular: CircularProgressViewStyle { CircularProgressViewStyle() }
+}
+
+public extension View {
+    func progressViewStyle<S: ProgressViewStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
 }
 
 // MARK: - GeometryReader
@@ -1105,6 +1318,11 @@ public struct GeometryProxy: Sendable {
     }
 
     public func frame(in coordinateSpace: CoordinateSpace) -> CGRect {
+        _ = coordinateSpace
+        return CGRect(origin: .zero, size: size)
+    }
+
+    public func bounds(of coordinateSpace: CoordinateSpace) -> CGRect? {
         _ = coordinateSpace
         return CGRect(origin: .zero, size: size)
     }

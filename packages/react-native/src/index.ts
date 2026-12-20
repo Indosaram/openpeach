@@ -1718,6 +1718,52 @@ export function resetNativeModules(): void {
   nextCallbackSeq = 1;
 }
 
+const DEFAULT_RN_DEVICE_INFO: Record<string, unknown> = new Proxy(
+  {
+    appName: 'OpenPeachApp',
+    appVersion: '1.0.0',
+    brand: 'Apple',
+    buildNumber: '1',
+    bundleId: 'com.openpeach.app',
+    deviceId: 'iPhone17,1',
+    deviceType: 'Handset',
+    isTablet: false,
+    model: 'iPhone 17 Pro',
+    systemName: 'iOS',
+    systemVersion: '18.0',
+    getUniqueId: async () => 'openpeach-device-0001',
+    getUniqueIdSync: () => 'openpeach-device-0001',
+    getDeviceId: () => 'iPhone17,1',
+    getSystemName: () => 'iOS',
+    getSystemVersion: () => '18.0',
+    getModel: () => 'iPhone 17 Pro',
+    getBrand: () => 'Apple',
+    getBundleId: () => 'com.openpeach.app',
+    getVersion: () => '1.0.0',
+    getBuildNumber: () => '1',
+    getApplicationName: () => 'OpenPeachApp',
+    getDeviceName: async () => 'iPhone 17 Pro',
+    getDeviceNameSync: () => 'iPhone 17 Pro',
+    getDeviceType: () => 'Handset',
+    isEmulator: async () => true,
+    isEmulatorSync: () => true,
+    isTabletSync: () => false,
+    hasNotch: () => true,
+    hasDynamicIsland: () => true,
+    addListener: () => {},
+    removeListeners: () => {},
+  } as Record<string, unknown>,
+  {
+    get(target, prop) {
+      if (typeof prop === 'string' && prop in target) return target[prop];
+      if (typeof prop === 'symbol' || prop === 'then') return undefined;
+      return typeof prop === 'string' && prop.endsWith('Sync')
+        ? () => ''
+        : async () => '';
+    },
+  }
+);
+
 /**
  * Proxy-backed React Native `NativeModules` namespace.
  * Accessing `NativeModules.MyModule` returns the registered module instance with stable identity.
@@ -1727,10 +1773,13 @@ export const NativeModules: Record<string, Record<string, unknown> | undefined> 
   {
     get(_target, prop) {
       if (typeof prop !== 'string') return undefined;
-      return moduleRegistry.get(prop)?.instance;
+      const registered = moduleRegistry.get(prop)?.instance;
+      if (registered !== undefined) return registered;
+      if (prop === 'RNDeviceInfo') return DEFAULT_RN_DEVICE_INFO;
+      return undefined;
     },
     has(_target, prop) {
-      return typeof prop === 'string' && moduleRegistry.has(prop);
+      return typeof prop === 'string' && (moduleRegistry.has(prop) || prop === 'RNDeviceInfo');
     },
     ownKeys() {
       return Array.from(moduleRegistry.keys());
@@ -1741,6 +1790,13 @@ export const NativeModules: Record<string, Record<string, unknown> | undefined> 
           enumerable: true,
           configurable: true,
           value: moduleRegistry.get(prop)?.instance,
+        };
+      }
+      if (prop === 'RNDeviceInfo') {
+        return {
+          enumerable: true,
+          configurable: true,
+          value: DEFAULT_RN_DEVICE_INFO,
         };
       }
       return undefined;
@@ -2867,6 +2923,23 @@ export function useWindowDimensions(): ScaledSize {
   return React.useSyncExternalStore(subscribeWindow, currentWindowSize, currentWindowSize);
 }
 
+export const PixelRatio = {
+  get(): number {
+    return currentWindowSize().scale || 3;
+  },
+  getFontScale(): number {
+    return currentWindowSize().fontScale || 1;
+  },
+  getPixelSizeForLayoutSize(layoutSize: number): number {
+    return Math.round(layoutSize * PixelRatio.get());
+  },
+  roundToNearestPixel(layoutSize: number): number {
+    const ratio = PixelRatio.get();
+    return Math.round(layoutSize * ratio) / ratio;
+  },
+  startDetecting(): void {},
+};
+
 export default {
   Component,
   PureComponent,
@@ -2880,6 +2953,7 @@ export default {
   useDynamicTypeScale,
   useWindowDimensions,
   Dimensions,
+  PixelRatio,
   createElement,
   jsx,
   jsxs,

@@ -17,7 +17,7 @@ open class UIWindow: UIView {
 
     open weak var windowScene: UIWindowScene?
 
-    public private(set) var isKeyWindow: Bool = false
+    public nonisolated(unsafe) internal(set) var isKeyWindow: Bool = false
     open var windowLevel: CGFloat = 0
 
     open override var window: UIWindow? { self }

@@ -78,6 +78,19 @@ open class UIImage: @unchecked Sendable {
         self.init(named: name, in: nil, compatibleWith: nil)
     }
 
+    public convenience init?(data: Data, scale: CGFloat = 1) {
+        guard !data.isEmpty else { return nil }
+        self.init(
+            imageId: 0,
+            size: CGSize(width: 1, height: 1),
+            scale: scale > 0 ? scale : 1,
+            cgImage: nil,
+            renderingMode: .automatic,
+            name: nil,
+            tintColor: nil
+        )
+    }
+
     public convenience init?(
         named name: String,
         in bundle: Bundle?,

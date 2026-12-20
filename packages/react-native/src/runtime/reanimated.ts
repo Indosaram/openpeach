@@ -1586,8 +1586,9 @@ function collectStyleHandles(styleProp: unknown, out: ReanimatedStyleHandle[] = 
 }
 
 export function createAnimatedComponent<P extends Record<string, any>>(
-  Component: React.ComponentType<P> | string
+  Component: React.ComponentType<P> | string | undefined
 ): React.ComponentType<P> {
+  const SafeComponent: React.ComponentType<P> | string = Component ?? 'View';
   // Zero main-thread React `setTick` re-renders: animated styles & transforms are
   // subscribed directly on the host SceneNode / native compositor presentation tree
   // and updated off the React reconciliation path at 120Hz.
@@ -1599,11 +1600,11 @@ export function createAnimatedComponent<P extends Record<string, any>>(
     if (animatedPropsHandle) {
       const { animatedProps: _ignored, ...rest } = props;
       const evaluated = animatedPropsHandle.evaluate();
-      return React.createElement(Component as any, { ...rest, ...evaluated });
+      return React.createElement(SafeComponent as any, { ...rest, ...evaluated });
     }
-    return React.createElement(Component as any, props);
+    return React.createElement(SafeComponent as any, props);
   };
-  AnimatedComponent.displayName = `Animated(${typeof Component === 'string' ? Component : Component.displayName || Component.name || 'Component'})`;
+  AnimatedComponent.displayName = `Animated(${typeof SafeComponent === 'string' ? SafeComponent : SafeComponent.displayName || SafeComponent.name || 'Component'})`;
   return AnimatedComponent;
 }
 
@@ -1802,10 +1803,56 @@ export function useEvent<T extends object = Record<string, unknown>>(
   return stableCallbackRef.current;
 }
 
+function createLayoutAnimationBuilder(name: string) {
+  const builder: Record<string, unknown> = {
+    name,
+    duration(_ms?: number) { return builder; },
+    delay(_ms?: number) { return builder; },
+    easing(_fn?: unknown) { return builder; },
+    springify(_damping?: number) { return builder; },
+    damping(_v?: number) { return builder; },
+    stiffness(_v?: number) { return builder; },
+    mass(_v?: number) { return builder; },
+    overshootClamping(_v?: boolean) { return builder; },
+    restDisplacementThreshold(_v?: number) { return builder; },
+    restSpeedThreshold(_v?: number) { return builder; },
+    withInitialValues(_v?: Record<string, unknown>) { return builder; },
+    withCallback(_cb?: (finished: boolean) => void) { return builder; },
+    randomDelay() { return builder; },
+    reduceMotion(_mode?: unknown) { return builder; },
+    build() { return () => ({ initialValues: {}, animations: {} }); },
+  };
+  return builder;
+}
+
+export const FadeIn = createLayoutAnimationBuilder('FadeIn');
+export const FadeOut = createLayoutAnimationBuilder('FadeOut');
+export const FadeInDown = createLayoutAnimationBuilder('FadeInDown');
+export const FadeInUp = createLayoutAnimationBuilder('FadeInUp');
+export const FadeOutDown = createLayoutAnimationBuilder('FadeOutDown');
+export const FadeOutUp = createLayoutAnimationBuilder('FadeOutUp');
+export const SlideInRight = createLayoutAnimationBuilder('SlideInRight');
+export const SlideOutRight = createLayoutAnimationBuilder('SlideOutRight');
+export const SlideInLeft = createLayoutAnimationBuilder('SlideInLeft');
+export const SlideOutLeft = createLayoutAnimationBuilder('SlideOutLeft');
+export const SlideInUp = createLayoutAnimationBuilder('SlideInUp');
+export const SlideInDown = createLayoutAnimationBuilder('SlideInDown');
+export const SlideOutUp = createLayoutAnimationBuilder('SlideOutUp');
+export const SlideOutDown = createLayoutAnimationBuilder('SlideOutDown');
+export const ZoomIn = createLayoutAnimationBuilder('ZoomIn');
+export const ZoomOut = createLayoutAnimationBuilder('ZoomOut');
+export const Layout = createLayoutAnimationBuilder('Layout');
+export const LinearTransition = createLayoutAnimationBuilder('LinearTransition');
+export const CurvedTransition = createLayoutAnimationBuilder('CurvedTransition');
+export const SequencedTransition = createLayoutAnimationBuilder('SequencedTransition');
+
 export const AnimatedView = createAnimatedComponent('View');
 export const AnimatedText = createAnimatedComponent('Text');
 export const AnimatedImage = createAnimatedComponent('Image');
 export const AnimatedScrollView = createAnimatedComponent('ScrollView');
+
+export function addWhitelistedUIProps(_props: Record<string, boolean>): void {}
+export function addWhitelistedNativeProps(_props: Record<string, boolean>): void {}
 
 export const Animated = {
   View: AnimatedView,
@@ -1813,6 +1860,8 @@ export const Animated = {
   Image: AnimatedImage,
   ScrollView: AnimatedScrollView,
   createAnimatedComponent,
+  addWhitelistedUIProps,
+  addWhitelistedNativeProps,
 };
 
 export default Animated;

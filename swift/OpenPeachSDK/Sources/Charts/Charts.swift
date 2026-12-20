@@ -691,8 +691,21 @@ public enum AxisMarkPosition: Sendable {
 
 public struct AxisMarkValues: Sendable {
     public static var automatic: AxisMarkValues { .init() }
-    public static func automatic(desiredCount: Int? = nil, roundLowerBound: Bool = true, roundUpperBound: Bool = true) -> AxisMarkValues {
+    public static func automatic(
+        desiredCount: Int? = nil,
+        roundLowerBound: Bool = true,
+        roundUpperBound: Bool = true
+    ) -> AxisMarkValues {
         _ = (desiredCount, roundLowerBound, roundUpperBound)
+        return .init()
+    }
+    public static func automatic<T>(
+        minimumStride: T,
+        desiredCount: Int? = nil,
+        roundLowerBound: Bool = true,
+        roundUpperBound: Bool = true
+    ) -> AxisMarkValues {
+        _ = (minimumStride, desiredCount, roundLowerBound, roundUpperBound)
         return .init()
     }
     public static func stride<T>(by step: T, roundLowerBound: Bool = true, roundUpperBound: Bool = true) -> AxisMarkValues {
@@ -711,10 +724,19 @@ public struct AxisMarks<Content: AxisMark>: AxisContent {
     public init(
         preset: AxisMarkPreset = .automatic,
         position: AxisMarkPosition = .automatic,
-        values: AxisMarkValues = .automatic,
         @AxisMarkBuilder content: @MainActor (AxisValue) -> Content
     ) {
-        _ = (preset, position, values, content(AxisValue()))
+        _ = (preset, position, content)
+    }
+
+    @MainActor @preconcurrency
+    public init(
+        preset: AxisMarkPreset = .automatic,
+        position: AxisMarkPosition = .automatic,
+        values: AxisMarkValues,
+        @AxisMarkBuilder content: @MainActor (AxisValue) -> Content
+    ) {
+        _ = (preset, position, values, content)
     }
 
     @MainActor @preconcurrency
@@ -724,7 +746,7 @@ public struct AxisMarks<Content: AxisMark>: AxisContent {
         values: Data,
         @AxisMarkBuilder content: @MainActor (AxisValue) -> Content
     ) {
-        _ = (preset, position, values, content(AxisValue()))
+        _ = (preset, position, values, content)
     }
 
     public init(
@@ -735,6 +757,7 @@ public struct AxisMarks<Content: AxisMark>: AxisContent {
         _ = (preset, position, values)
     }
 
+    @_disfavoredOverload
     public init<Data: RandomAccessCollection>(
         preset: AxisMarkPreset = .automatic,
         position: AxisMarkPosition = .automatic,
@@ -795,6 +818,31 @@ public struct AxisValueLabel<Content: View>: AxisMark {
         _ = (format, centered, anchor, multiLabelAlignment, collisionResolution, horizontalSpacing, verticalSpacing)
     }
 
+    public init(
+        _ title: String,
+        centered: Bool? = nil,
+        anchor: UnitPoint? = nil,
+        multiLabelAlignment: Alignment? = nil,
+        collisionResolution: AxisValueLabelCollisionResolution = .automatic,
+        horizontalSpacing: CGFloat? = nil,
+        verticalSpacing: CGFloat? = nil
+    ) where Content == Text {
+        _ = (title, centered, anchor, multiLabelAlignment, collisionResolution, horizontalSpacing, verticalSpacing)
+    }
+
+    @_disfavoredOverload
+    public init(
+        _ titleKey: LocalizedStringKey,
+        centered: Bool? = nil,
+        anchor: UnitPoint? = nil,
+        multiLabelAlignment: Alignment? = nil,
+        collisionResolution: AxisValueLabelCollisionResolution = .automatic,
+        horizontalSpacing: CGFloat? = nil,
+        verticalSpacing: CGFloat? = nil
+    ) where Content == Text {
+        _ = (titleKey, centered, anchor, multiLabelAlignment, collisionResolution, horizontalSpacing, verticalSpacing)
+    }
+
     public func foregroundStyle<S: ShapeStyle>(_ style: S) -> Self { _ = style; return self }
     public func font(_ font: Font?) -> Self { _ = font; return self }
 }
@@ -852,6 +900,12 @@ public extension ChartContent {
     }
 }
 
+public struct ChartProxy: Sendable {
+    public var plotSize: CGSize { .zero }
+    public var plotAreaSize: CGSize { .zero }
+    public init() {}
+}
+
 public struct ChartPlotContent: View {
     public init() {}
     public var body: some View { EmptyView() }
@@ -860,6 +914,20 @@ public struct ChartPlotContent: View {
 // MARK: - Chart View Modifiers
 
 public extension View {
+    func chartOverlay<Content: View>(
+        alignment: Alignment = .center,
+        @ViewBuilder content: @escaping (ChartProxy) -> Content
+    ) -> Self {
+        _ = (alignment, content)
+        return self
+    }
+    func chartBackground<Content: View>(
+        alignment: Alignment = .center,
+        @ViewBuilder content: @escaping (ChartProxy) -> Content
+    ) -> Self {
+        _ = (alignment, content)
+        return self
+    }
     func chartPlotStyle<Content: View>(@ViewBuilder content: @escaping (ChartPlotContent) -> Content) -> Self {
         _ = content(ChartPlotContent())
         return self

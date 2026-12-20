@@ -62,6 +62,7 @@ export interface AssetSymbolCodegenInput {
 export interface AssetSymbolCodegenOptions {
   pipeline?: 'framework';
   existingColorStaticNames?: ReadonlySet<string>;
+  existingImageStaticNames?: ReadonlySet<string>;
 }
 
 const SWIFT_KEYWORDS = new Set([
@@ -769,6 +770,7 @@ export function generateAssetSymbolsSwift(
 
     lines.push('extension SwiftUI.Image {');
     for (const sym of imageSymbols) {
+      if (options.existingImageStaticNames?.has(sym.flatId)) continue;
       lines.push(`    public static var ${sym.flatEscaped}: SwiftUI.Image { SwiftUI.Image(ImageResource.${sym.flatEscaped}) }`);
     }
     if (imageNsTree.size > 0) {

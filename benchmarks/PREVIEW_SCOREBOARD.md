@@ -1,13 +1,13 @@
 # OpenPeach 4-Framework Real-World Preview Scoreboard
 
-Generated: `2026-12-20T08:41:54.150Z` · Overall: **27/35 PASS (77.1%)**
+Generated: `2026-12-20T13:12:02.681Z` · Overall: **34/35 PASS (97.1%)**
 
 ## Summary by Framework
 
 | Framework | Pass Rate | Median Build (ms) | Median FMF (ms) | Median Gzip Bundle (KB) |
 | --- | ---: | ---: | ---: | ---: |
-| `react-native` | **10/14** (71.4%) | 120 | 349 | 4426 |
-| `swiftui` | **8/12** (66.7%) | 46926 | 681 | 9431 |
+| `react-native` | **13/14** (92.9%) | 147 | 355 | 4513 |
+| `swiftui` | **12/12** (100%) | 47006 | 708 | 9441 |
 | `capacitor` | **4/4** (100%) | 70 | 348 | 880 |
 | `flutter` | **5/5** (100%) | 13371 | 846 | 20065 |
 
@@ -40,13 +40,13 @@ Generated: `2026-12-20T08:41:54.150Z` · Overall: **27/35 PASS (77.1%)**
 | `swiftui-bookworm` | `swiftui` | **PASS** | 48510 | 706 | 9445 | 1 | 0 / 0 | {   "type": "View",   "testID": null,   "role": "container",   "label" |
 | `swiftui-moonshot` | `swiftui` | **PASS** | 316 | 704 | 9442 | 1 | 0 / 0 | {   "type": "View",   "testID": null,   "role": "container",   "label" |
 | `swiftui-flashzilla` | `swiftui` | **PASS** | 47001 | 710 | 9431 | 1 | 0 / 0 | {   "type": "View",   "testID": null,   "role": "container",   "label" |
-| `heldout-supabase-user-management` | `react-native` | **RUNTIME_FAIL** | 169 | 330 | 4446 | 1 | 2 / 0 | TypeError: Cannot read properties of null (reading 'claims')     at ht |
+| `heldout-supabase-user-management` | `react-native` | **RUNTIME_FAIL** | 320 | 671 | 4446 | 1 | 2 / 0 | TypeError: Cannot read properties of null (reading 'claims')     at ht |
 | `heldout-ignite-boilerplate` | `react-native` | **PASS** | 508 | 411 | 4918 | 1 | 0 / 0 | {   "type": "view",   "testID": "static-rn-viewport",   "role": "conta |
 | `heldout-rn-community-template` | `react-native` | **PASS** | 147 | 346 | 4513 | 1 | 0 / 0 | {   "type": "view",   "testID": "static-rn-viewport",   "role": "conta |
-| `heldout-otel-demo-app` | `react-native` | **RUNTIME_FAIL** | 194 | — | 4502 | 0 | 1 / 0 | initial render did not reach ready state |
-| `heldout-mealstogo` | `react-native` | **RUNTIME_FAIL** | 599 | — | 7935 | 0 | 1 / 0 | initial render did not reach ready state |
-| `heldout-obytes-template` | `react-native` | **BUILD_FAIL** | 302 | — | 0 | 0 | 0 / 0 | Error: Bundle failed |
-| `heldout-scrumdinger-sedlacek` | `swiftui` | **BUILD_FAIL** | 16643 | — | 0 | 0 | 0 / 0 | Error: SwiftWasm compilation failed for "/Users/indo/code/project/open |
-| `heldout-food-truck` | `swiftui` | **BUILD_FAIL** | 27604 | — | 0 | 0 | 0 / 0 | Error: SwiftWasm compilation failed for "/Users/indo/code/project/open |
-| `heldout-jinxiansen-swiftui` | `swiftui` | **BUILD_FAIL** | 324 | — | 0 | 0 | 0 / 0 | Error: SwiftWasm compilation failed for "/Users/indo/code/project/open |
-| `heldout-backyard-birds` | `swiftui` | **BUILD_FAIL** | 26785 | — | 0 | 0 | 0 / 0 | Error: SwiftWasm compilation failed for "/Users/indo/code/project/open |
+| `heldout-otel-demo-app` | `react-native` | **PASS** | 432 | 365 | 4515 | 1 | 0 / 0 | {   "type": "view",   "testID": "static-rn-viewport",   "role": "conta |
+| `heldout-mealstogo` | `react-native` | **PASS** | 465 | 584 | 7127 | 1 | 0 / 0 | {   "type": "view",   "testID": "static-rn-viewport",   "role": "conta |
+| `heldout-obytes-template` | `react-native` | **PASS** | 413 | 470 | 4640 | 1 | 0 / 0 | {   "type": "view",   "testID": "static-rn-viewport",   "role": "conta |
+| `heldout-scrumdinger-sedlacek` | `swiftui` | **PASS** | 296624 | 3251 | 9506 | 1 | 0 / 0 | {   "type": "View",   "testID": null,   "role": "container",   "label" |
+| `heldout-food-truck` | `swiftui` | **PASS** | 157488 | 1073 | 9771 | 1 | 0 / 0 | {   "type": "View",   "testID": null,   "role": "container",   "label" |
+| `heldout-jinxiansen-swiftui` | `swiftui` | **PASS** | 31451 | 1529 | 9474 | 1 | 0 / 0 | {   "type": "View",   "testID": null,   "role": "container",   "label" |
+| `heldout-backyard-birds` | `swiftui` | **PASS** | 122573 | 997 | 9656 | 1 | 0 / 0 | {   "type": "View",   "testID": null,   "role": "container",   "label" |

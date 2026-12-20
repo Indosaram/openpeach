@@ -52,25 +52,43 @@ open class UISceneConfiguration {
 // MARK: - UIScene & UIWindowScene
 
 @MainActor
-open class UIScene: UIResponder {
+open class UIScene: UIResponder, Hashable {
+    public enum ActivationState: Int, Sendable {
+        case unattached = -1
+        case foregroundActive = 0
+        case foregroundInactive = 1
+        case background = 2
+    }
+
     public final class ConnectionOptions {
         public init() {}
     }
 
     public let session: UISceneSession
     open var delegate: (any UISceneDelegate)?
+    open nonisolated(unsafe) var activationState: ActivationState = .foregroundActive
 
     public init(session: UISceneSession, connectionOptions: ConnectionOptions) {
         self.session = session
         super.init()
+    }
+
+    nonisolated public static func == (lhs: UIScene, rhs: UIScene) -> Bool {
+        lhs === rhs
+    }
+
+    nonisolated public func hash(into hasher: inout Hasher) {
+        hasher.combine(ObjectIdentifier(self))
     }
 }
 
 @MainActor
 open class UIWindowScene: UIScene {
     open var screen: UIScreen = .main
-    open var windows: [UIWindow] {
-        UIApplication.shared.windows.filter { $0.windowScene === self }
+    open nonisolated var windows: [UIWindow] {
+        MainActor.assumeIsolated {
+            UIApplication.shared.windows.filter { $0.windowScene === self }
+        }
     }
 
     public override init(session: UISceneSession, connectionOptions: ConnectionOptions) {
@@ -82,7 +100,6 @@ open class UIWindowScene: UIScene {
 
 @MainActor
 public protocol UISceneDelegate: AnyObject {
-    init()
     func scene(
         _ scene: UIScene,
         willConnectTo session: UISceneSession,

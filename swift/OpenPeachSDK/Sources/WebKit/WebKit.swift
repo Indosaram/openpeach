@@ -156,7 +156,7 @@ open class WKWebView: UIView, @unchecked Sendable {
     public private(set) var canGoForward: Bool = false
     public var allowsBackForwardNavigationGestures: Bool = false
 
-    public init(frame: CGRect, configuration: WKWebViewConfiguration = WKWebViewConfiguration()) {
+    public init(frame: CGRect = .zero, configuration: WKWebViewConfiguration = WKWebViewConfiguration()) {
         self.configuration = configuration
         super.init(frame: frame)
     }

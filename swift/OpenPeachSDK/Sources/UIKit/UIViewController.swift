@@ -147,6 +147,27 @@ open class UIViewController: UIResponder, UITraitEnvironment {
     open func willMove(toParent parent: UIViewController?) {}
     open func didMove(toParent parent: UIViewController?) {}
 
+    open var presentedViewController: UIViewController?
+    open weak var presentingViewController: UIViewController?
+
+    open func present(
+        _ viewControllerToPresent: UIViewController,
+        animated flag: Bool,
+        completion: (() -> Void)? = nil
+    ) {
+        _ = flag
+        presentedViewController = viewControllerToPresent
+        viewControllerToPresent.presentingViewController = self
+        completion?()
+    }
+
+    open func dismiss(animated flag: Bool, completion: (() -> Void)? = nil) {
+        _ = flag
+        presentedViewController?.presentingViewController = nil
+        presentedViewController = nil
+        completion?()
+    }
+
     // MARK: - Responder & Traits
 
     open override var next: UIResponder? {

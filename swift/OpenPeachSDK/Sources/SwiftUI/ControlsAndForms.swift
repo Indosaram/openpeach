@@ -82,6 +82,16 @@ public struct Picker<Label: View, SelectionValue: Hashable, Content: View>: View
         self.label = label()
     }
 
+    public init(
+        selection: Binding<SelectionValue>,
+        label: Label,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.selection = selection
+        self.label = label
+        self.content = content()
+    }
+
     public var body: some View {
         HStack {
             label
@@ -412,6 +422,13 @@ public struct TableColumn<RowValue: Identifiable, Sort, Content: View, Label: Vi
         _ = content
     }
 
+    @_disfavoredOverload
+    @MainActor @preconcurrency
+    public init<S: StringProtocol>(_ title: S, @ViewBuilder content: @escaping @MainActor (RowValue) -> Content) where Sort == Never, Label == Text {
+        self.title = String(title)
+        _ = content
+    }
+
     @MainActor @preconcurrency
     public init(
         _ title: String,
@@ -491,10 +508,14 @@ public struct _TableColumnsBuilderResult<RowValue: Identifiable>: TableColumnCon
 @MainActor @preconcurrency
 @resultBuilder
 public struct TableColumnBuilder<RowValue: Identifiable> {
-    public static func buildExpression<C: TableColumnContent>(
-        _ column: C
-    ) -> C where C.TableRowValue == RowValue { column }
+    public static func buildExpression<Sort, Content: View, Label: View>(
+        _ column: TableColumn<RowValue, Sort, Content, Label>
+    ) -> TableColumn<RowValue, Sort, Content, Label> { column }
     public static func buildBlock() -> _TableColumnsBuilderResult<RowValue> { .init() }
+    public static func buildBlock<Sort, Content: View, Label: View>(
+        _ c: TableColumn<RowValue, Sort, Content, Label>
+    ) -> TableColumn<RowValue, Sort, Content, Label> { c }
+    @_disfavoredOverload
     public static func buildBlock<C: TableColumnContent>(_ c: C) -> C where C.TableRowValue == RowValue { c }
     public static func buildBlock<C0: TableColumnContent, C1: TableColumnContent>(_ c0: C0, _ c1: C1) -> _TableColumnsBuilderResult<RowValue> where C0.TableRowValue == RowValue, C1.TableRowValue == RowValue { .init() }
     public static func buildBlock<C0: TableColumnContent, C1: TableColumnContent, C2: TableColumnContent>(_ c0: C0, _ c1: C1, _ c2: C2) -> _TableColumnsBuilderResult<RowValue> where C0.TableRowValue == RowValue, C1.TableRowValue == RowValue, C2.TableRowValue == RowValue { .init() }
@@ -568,11 +589,16 @@ public struct TableRowBuilder<Value: Identifiable> {
     public static func buildEither<R: TableRowContent>(second: R) -> _TableRowsBuilderResult<Value> where R.TableRowValue == Value { .init() }
 }
 
-public struct Table<Value: Identifiable, Columns: TableColumnContent>: View where Columns.TableRowValue == Value {
+public struct TableForEachContent<Data: RandomAccessCollection>: TableRowContent where Data.Element: Identifiable {
+    public typealias TableRowValue = Data.Element
+    public init() {}
+}
+
+public struct Table<Value: Identifiable, Rows: TableRowContent, Columns: TableColumnContent>: View where Value == Rows.TableRowValue, Rows.TableRowValue == Columns.TableRowValue {
     public init<Data: RandomAccessCollection>(
         _ data: Data,
         @TableColumnBuilder<Value> columns: () -> Columns
-    ) where Data.Element == Value {
+    ) where Rows == TableForEachContent<Data>, Columns.TableRowValue == Data.Element {
         _ = (data, columns())
     }
 
@@ -580,7 +606,7 @@ public struct Table<Value: Identifiable, Columns: TableColumnContent>: View wher
         _ data: Data,
         selection: Binding<Value.ID?>,
         @TableColumnBuilder<Value> columns: () -> Columns
-    ) where Data.Element == Value {
+    ) where Rows == TableForEachContent<Data>, Columns.TableRowValue == Data.Element {
         _ = (data, selection, columns())
     }
 
@@ -588,7 +614,7 @@ public struct Table<Value: Identifiable, Columns: TableColumnContent>: View wher
         _ data: Data,
         selection: Binding<Set<Value.ID>>,
         @TableColumnBuilder<Value> columns: () -> Columns
-    ) where Data.Element == Value {
+    ) where Rows == TableForEachContent<Data>, Columns.TableRowValue == Data.Element {
         _ = (data, selection, columns())
     }
 
@@ -596,7 +622,7 @@ public struct Table<Value: Identifiable, Columns: TableColumnContent>: View wher
         _ data: Data,
         sortOrder: Binding<[Sort]>,
         @TableColumnBuilder<Value> columns: () -> Columns
-    ) where Data.Element == Value {
+    ) where Rows == TableForEachContent<Data>, Columns.TableRowValue == Data.Element {
         _ = (data, sortOrder, columns())
     }
 
@@ -605,7 +631,7 @@ public struct Table<Value: Identifiable, Columns: TableColumnContent>: View wher
         selection: Binding<Value.ID?>,
         sortOrder: Binding<[Sort]>,
         @TableColumnBuilder<Value> columns: () -> Columns
-    ) where Data.Element == Value {
+    ) where Rows == TableForEachContent<Data>, Columns.TableRowValue == Data.Element {
         _ = (data, selection, sortOrder, columns())
     }
 
@@ -614,75 +640,75 @@ public struct Table<Value: Identifiable, Columns: TableColumnContent>: View wher
         selection: Binding<Set<Value.ID>>,
         sortOrder: Binding<[Sort]>,
         @TableColumnBuilder<Value> columns: () -> Columns
-    ) where Data.Element == Value {
+    ) where Rows == TableForEachContent<Data>, Columns.TableRowValue == Data.Element {
         _ = (data, selection, sortOrder, columns())
     }
 
-    public init<Rows: TableRowContent>(
+    public init(
         of valueType: Value.Type,
         @TableColumnBuilder<Value> columns: () -> Columns,
         @TableRowBuilder<Value> rows: () -> Rows
-    ) where Rows.TableRowValue == Value {
+    ) {
         _ = (valueType, columns(), rows())
     }
 
-    public init<Rows: TableRowContent>(
+    public init(
         of valueType: Value.Type,
         selection: Binding<Value.ID?>,
         @TableColumnBuilder<Value> columns: () -> Columns,
         @TableRowBuilder<Value> rows: () -> Rows
-    ) where Rows.TableRowValue == Value {
+    ) {
         _ = (valueType, selection, columns(), rows())
     }
 
-    public init<Rows: TableRowContent, Sort>(
+    public init<Sort>(
         of valueType: Value.Type,
         selection: Binding<Value.ID?>,
         sortOrder: Binding<[Sort]>,
         @TableColumnBuilder<Value> columns: () -> Columns,
         @TableRowBuilder<Value> rows: () -> Rows
-    ) where Rows.TableRowValue == Value {
+    ) {
         _ = (valueType, selection, sortOrder, columns(), rows())
     }
 
-    public init<Rows: TableRowContent>(
+    public init(
         @TableColumnBuilder<Value> columns: () -> Columns,
         @TableRowBuilder<Value> rows: () -> Rows
-    ) where Rows.TableRowValue == Value {
+    ) {
         _ = (columns(), rows())
     }
 
-    public init<Rows: TableRowContent>(
+    public init(
         selection: Binding<Value.ID?>,
         @TableColumnBuilder<Value> columns: () -> Columns,
         @TableRowBuilder<Value> rows: () -> Rows
-    ) where Rows.TableRowValue == Value {
+    ) {
         _ = (selection, columns(), rows())
     }
 
-    public init<Rows: TableRowContent>(
+    public init(
         selection: Binding<Set<Value.ID>>,
         @TableColumnBuilder<Value> columns: () -> Columns,
         @TableRowBuilder<Value> rows: () -> Rows
-    ) where Rows.TableRowValue == Value {
+    ) {
         _ = (selection, columns(), rows())
     }
 
-    public init<Rows: TableRowContent, Sort: SortComparator>(
+    public init<Sort: SortComparator>(
         selection: Binding<Value.ID?>,
         sortOrder: Binding<[Sort]>,
         @TableColumnBuilder<Value> columns: () -> Columns,
         @TableRowBuilder<Value> rows: () -> Rows
-    ) where Rows.TableRowValue == Value, Sort.Compared == Value {
+    ) where Sort.Compared == Value {
         _ = (selection, sortOrder, columns(), rows())
     }
 
-    public init<Rows: TableRowContent, Sort: SortComparator>(
+    public init<Sort: SortComparator>(
         selection: Binding<Set<Value.ID>>,
         sortOrder: Binding<[Sort]>,
         @TableColumnBuilder<Value> columns: () -> Columns,
         @TableRowBuilder<Value> rows: () -> Rows
-    ) where Rows.TableRowValue == Value, Sort.Compared == Value {
+    ) where Sort.Compared == Value {
         _ = (selection, sortOrder, columns(), rows())
     }
 
@@ -1104,3 +1130,202 @@ public extension Stepper where Label == Text {
         }
     }
 }
+
+public struct DatePickerComponents: OptionSet, Sendable {
+    public let rawValue: UInt
+    public init(rawValue: UInt) { self.rawValue = rawValue }
+    public static let hourAndMinute = DatePickerComponents(rawValue: 1 << 0)
+    public static let date = DatePickerComponents(rawValue: 1 << 1)
+}
+
+public struct DatePicker<Label: View>: View {
+    public let selection: Binding<Date>
+    public let displayedComponents: DatePickerComponents
+    public let label: Label
+
+    public init(
+        selection: Binding<Date>,
+        displayedComponents: DatePickerComponents = [.hourAndMinute, .date],
+        @ViewBuilder label: () -> Label
+    ) {
+        self.selection = selection
+        self.displayedComponents = displayedComponents
+        self.label = label()
+    }
+
+    public init(
+        selection: Binding<Date>,
+        in range: ClosedRange<Date>,
+        displayedComponents: DatePickerComponents = [.hourAndMinute, .date],
+        @ViewBuilder label: () -> Label
+    ) {
+        _ = range
+        self.selection = selection
+        self.displayedComponents = displayedComponents
+        self.label = label()
+    }
+
+    public init(
+        selection: Binding<Date>,
+        in range: PartialRangeFrom<Date>,
+        displayedComponents: DatePickerComponents = [.hourAndMinute, .date],
+        @ViewBuilder label: () -> Label
+    ) {
+        _ = range
+        self.selection = selection
+        self.displayedComponents = displayedComponents
+        self.label = label()
+    }
+
+    public init(
+        selection: Binding<Date>,
+        in range: PartialRangeThrough<Date>,
+        displayedComponents: DatePickerComponents = [.hourAndMinute, .date],
+        @ViewBuilder label: () -> Label
+    ) {
+        _ = range
+        self.selection = selection
+        self.displayedComponents = displayedComponents
+        self.label = label()
+    }
+
+    public var body: some View {
+        HStack {
+            label
+            Spacer()
+            Text(selection.wrappedValue.description)
+                .foregroundColor(.secondary)
+        }
+    }
+}
+
+public extension DatePicker where Label == Text {
+    init(
+        _ title: String,
+        selection: Binding<Date>,
+        displayedComponents: DatePickerComponents = [.hourAndMinute, .date]
+    ) {
+        self.init(selection: selection, displayedComponents: displayedComponents) {
+            Text(title)
+        }
+    }
+
+    init(
+        _ title: String,
+        selection: Binding<Date>,
+        in range: ClosedRange<Date>,
+        displayedComponents: DatePickerComponents = [.hourAndMinute, .date]
+    ) {
+        self.init(selection: selection, in: range, displayedComponents: displayedComponents) {
+            Text(title)
+        }
+    }
+}
+
+public struct Slider<Label: View, ValueLabel: View>: View {
+    public let value: Binding<Double>
+    public let bounds: ClosedRange<Double>
+    public let label: Label
+    public let minimumValueLabel: ValueLabel
+    public let maximumValueLabel: ValueLabel
+
+    public init<V: BinaryFloatingPoint>(
+        value: Binding<V>,
+        in bounds: ClosedRange<V> = 0...1,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in },
+        @ViewBuilder label: () -> Label,
+        @ViewBuilder minimumValueLabel: () -> ValueLabel,
+        @ViewBuilder maximumValueLabel: () -> ValueLabel
+    ) {
+        _ = onEditingChanged
+        self.value = Binding<Double>(
+            get: { Double(value.wrappedValue) },
+            set: { value.wrappedValue = V($0) }
+        )
+        self.bounds = Double(bounds.lowerBound)...Double(bounds.upperBound)
+        self.label = label()
+        self.minimumValueLabel = minimumValueLabel()
+        self.maximumValueLabel = maximumValueLabel()
+    }
+
+    public var body: some View {
+        HStack {
+            minimumValueLabel
+            Capsule()
+                .fill(Color.secondary.opacity(0.3))
+                .frame(height: 4)
+            maximumValueLabel
+        }
+    }
+}
+
+public extension Slider where ValueLabel == EmptyView {
+    init<V: BinaryFloatingPoint>(
+        value: Binding<V>,
+        in bounds: ClosedRange<V> = 0...1,
+        step: V.Stride = 1,
+        @ViewBuilder label: () -> Label,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) where V.Stride: BinaryFloatingPoint {
+        _ = step
+        self.init(
+            value: value,
+            in: bounds,
+            onEditingChanged: onEditingChanged,
+            label: label,
+            minimumValueLabel: { EmptyView() },
+            maximumValueLabel: { EmptyView() }
+        )
+    }
+
+    init<V: BinaryFloatingPoint>(
+        value: Binding<V>,
+        in bounds: ClosedRange<V> = 0...1,
+        @ViewBuilder label: () -> Label,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.init(
+            value: value,
+            in: bounds,
+            onEditingChanged: onEditingChanged,
+            label: label,
+            minimumValueLabel: { EmptyView() },
+            maximumValueLabel: { EmptyView() }
+        )
+    }
+}
+
+public extension Slider where Label == EmptyView, ValueLabel == EmptyView {
+    init<V: BinaryFloatingPoint>(
+        value: Binding<V>,
+        in bounds: ClosedRange<V> = 0...1,
+        step: V.Stride = 1,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) where V.Stride: BinaryFloatingPoint {
+        _ = step
+        self.init(
+            value: value,
+            in: bounds,
+            onEditingChanged: onEditingChanged,
+            label: { EmptyView() },
+            minimumValueLabel: { EmptyView() },
+            maximumValueLabel: { EmptyView() }
+        )
+    }
+
+    init<V: BinaryFloatingPoint>(
+        value: Binding<V>,
+        in bounds: ClosedRange<V> = 0...1,
+        onEditingChanged: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.init(
+            value: value,
+            in: bounds,
+            onEditingChanged: onEditingChanged,
+            label: { EmptyView() },
+            minimumValueLabel: { EmptyView() },
+            maximumValueLabel: { EmptyView() }
+        )
+    }
+}
+

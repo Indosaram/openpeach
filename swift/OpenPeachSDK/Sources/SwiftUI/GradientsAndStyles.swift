@@ -210,6 +210,34 @@ public struct _OpenPeachAnyShapeStyle: ShapeStyle, @unchecked Sendable {
     }
 }
 
+public struct SeparatorShapeStyle: ShapeStyle, Equatable, Hashable, Sendable {
+    public init() {}
+}
+
+public struct FillShapeStyle: ShapeStyle, Equatable, Hashable, Sendable {
+    public init() {}
+    public var primary: FillShapeStyle { self }
+    public var secondary: FillShapeStyle { self }
+    public var tertiary: FillShapeStyle { self }
+    public var quaternary: FillShapeStyle { self }
+    public var quinary: FillShapeStyle { self }
+}
+
+public extension ShapeStyle where Self == SeparatorShapeStyle {
+    static var separator: SeparatorShapeStyle { SeparatorShapeStyle() }
+}
+
+public extension ShapeStyle where Self == FillShapeStyle {
+    static var fill: FillShapeStyle { FillShapeStyle() }
+}
+
+public extension ShapeStyle {
+    func blendMode(_ mode: BlendMode) -> AnyShapeStyle {
+        _ = mode
+        return AnyShapeStyle(self)
+    }
+}
+
 public typealias Material = _OpenPeachMaterial
 
 public struct _OpenPeachMaterial: ShapeStyle, Equatable, Hashable, Sendable {
@@ -257,6 +285,11 @@ public typealias BackgroundStyle = _OpenPeachBackgroundStyle
 
 public struct _OpenPeachBackgroundStyle: ShapeStyle, Equatable, Hashable, Sendable {
     public init() {}
+
+    public var primary: BackgroundStyle { BackgroundStyle() }
+    public var secondary: BackgroundStyle { BackgroundStyle() }
+    public var tertiary: BackgroundStyle { BackgroundStyle() }
+    public var quaternary: BackgroundStyle { BackgroundStyle() }
 }
 
 public typealias ForegroundStyle = _OpenPeachForegroundStyle
@@ -295,6 +328,10 @@ public extension ShapeStyle where Self == ForegroundStyle {
 
 public extension ShapeStyle where Self == TintShapeStyle {
     static var tint: TintShapeStyle { TintShapeStyle() }
+}
+
+public extension ShapeStyle where Self == Color {
+    static var accent: Color { .accentColor }
 }
 
 public extension ShapeStyle where Self == LinearGradient {

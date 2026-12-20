@@ -177,6 +177,14 @@ public extension Shape {
         )
     }
 
+    func stroke(style: StrokeStyle) -> _StrokedShape<Self> {
+        _StrokedShape(shape: self, style: style)
+    }
+
+    func stroke(lineWidth: CGFloat = 1) -> _StrokedShape<Self> {
+        _StrokedShape(shape: self, style: StrokeStyle(lineWidth: lineWidth))
+    }
+
     func scale(_ scale: CGFloat, anchor: UnitPoint = .center, _op: _OpenPeachInitTag = .init()) -> ScaledShape<Self> {
         _ = _op
         return ScaledShape(shape: self, scale: CGSize(width: scale, height: scale), anchor: anchor)
@@ -185,6 +193,21 @@ public extension Shape {
     func scale(x: CGFloat = 1, y: CGFloat = 1, anchor: UnitPoint = .center, _op: _OpenPeachInitTag = .init()) -> ScaledShape<Self> {
         _ = _op
         return ScaledShape(shape: self, scale: CGSize(width: x, height: y), anchor: anchor)
+    }
+}
+
+public struct _StrokedShape<Content: Shape>: Shape {
+    public typealias Body = Never
+    public var shape: Content
+    public var style: StrokeStyle
+
+    public init(shape: Content, style: StrokeStyle) {
+        self.shape = shape
+        self.style = style
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        shape.path(in: rect)
     }
 }
 
@@ -397,6 +420,33 @@ public struct ContainerRelativeShape: InsettableShape, Equatable, Sendable {
 
     public func path(in rect: CGRect) -> Path {
         Path(roundedRect: rect.insetBy(dx: insetAmount, dy: insetAmount), cornerRadius: 8)
+    }
+}
+
+public extension Shape where Self == ContainerRelativeShape {
+    static var containerRelative: ContainerRelativeShape { ContainerRelativeShape() }
+}
+
+public struct RotatedShape<Content: Shape>: Shape {
+    public typealias Body = Never
+    public let shape: Content
+    public let angle: Angle
+    public let anchor: UnitPoint
+
+    public init(shape: Content, angle: Angle, anchor: UnitPoint = .center) {
+        self.shape = shape
+        self.angle = angle
+        self.anchor = anchor
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        shape.path(in: rect)
+    }
+}
+
+public extension Shape {
+    func rotation(_ angle: Angle, anchor: UnitPoint = .center) -> RotatedShape<Self> {
+        RotatedShape(shape: self, angle: angle, anchor: anchor)
     }
 }
 

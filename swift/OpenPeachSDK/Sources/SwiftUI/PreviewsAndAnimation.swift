@@ -548,6 +548,10 @@ public struct _OpenPeachAnyTransition: Sendable {
         return AnyTransition(insertion: [.scale(safeScale, anchor)], removal: [.scale(safeScale, anchor)])
     }
 
+    public static func scale(_ scale: CGFloat, anchor: UnitPoint = .center) -> AnyTransition {
+        .scale(scale: scale, anchor: anchor)
+    }
+
     public static func move(edge: Edge) -> AnyTransition {
         AnyTransition(insertion: [.move(edge)], removal: [.move(edge)])
     }

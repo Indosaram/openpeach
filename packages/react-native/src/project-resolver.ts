@@ -1672,13 +1672,23 @@ function createIconComponent(family) {
       : (props.style || {});
     const font = VECTOR_ICON_FONTS[family];
     const glyph = font?.glyphs[name];
+    const color = props.color ?? flatStyle.color ?? '#000000';
     if (!glyph) {
-      throw new Error('@expo/vector-icons: no glyph ' + family + '/' + name + ' in the project fonts (vector-icon-glyphs.ts)');
+      return React.createElement(View, {
+        testID: props.testID ?? ('vector-icon-' + family.toLowerCase() + '-' + name),
+        accessibilityLabel: props.accessibilityLabel ?? (family + ':' + name),
+        onPress: props.onPress,
+        style: {
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          ...flatStyle,
+        },
+      });
     }
     const scale = Dimensions.get('window').scale;
     const k = size / font.unitsPerEm;
     const lineHeight = font.ascender + font.descender;
-    const color = props.color ?? flatStyle.color ?? '#000000';
     return React.createElement(View, {
       testID: props.testID ?? ('vector-icon-' + family.toLowerCase() + '-' + name),
       accessibilityLabel: props.accessibilityLabel ?? (family + ':' + name),
@@ -1836,7 +1846,7 @@ export function createProjectResolverPlugin(
       build.onResolve(
         {
           filter:
-            /^(react-native-safe-area-context|expo|expo-modules-core(\/.*)?|@expo\/metro-runtime|expo-splash-screen|expo-status-bar|expo-sqlite|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|stack|elements|core)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|lucide-react-native|@tanstack\/react-query|react-i18next|i18next|livekit-client|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar|@shopify\/flash-list)$/,
+            /^(react-native-safe-area-context|expo|expo-modules-core(\/.*)?|@expo\/metro-runtime|@expo-google-fonts\/.*|styled-components(\/native)?|react-native-paper|expo-splash-screen|expo-status-bar|expo-sqlite|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|stack|elements|core)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|lucide-react-native|@tanstack\/react-query|react-i18next|i18next|livekit-client|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar|@shopify\/flash-list)$/,
         },
         (args) => {
           if (hasTurboExpoModuleBinding(args.path) || usesRealPackage(args.path)) {
@@ -1845,13 +1855,17 @@ export function createProjectResolverPlugin(
           return {
             path: args.path.startsWith('@expo/ui')
               ? '@expo/ui'
-              : args.path === 'expo-router/head'
-                ? 'expo-router/head'
-                : args.path.startsWith('expo-router')
-                  ? 'expo-router'
-                  : args.path.startsWith('expo-modules-core')
-                    ? 'expo-modules-core'
-                    : args.path,
+              : args.path.startsWith('@expo-google-fonts/')
+                ? '@expo-google-fonts'
+                : args.path.startsWith('styled-components')
+                  ? 'styled-components/native'
+                  : args.path === 'expo-router/head'
+                    ? 'expo-router/head'
+                    : args.path.startsWith('expo-router')
+                      ? 'expo-router'
+                      : args.path.startsWith('expo-modules-core')
+                        ? 'expo-modules-core'
+                        : args.path,
             namespace: 'openpeach-project-adapter',
           };
         }
@@ -2611,10 +2625,39 @@ export function createProjectResolverPlugin(
                   return React.useContext(NavigationContext) ?? { navigate() {}, goBack() {}, setOptions() {}, addListener() { return () => {}; }, getParent() { return undefined; }, getState() { return { index: 0, routes: [] }; }, isFocused() { return true; } };
                 }
                 export function useTheme() { return React.useContext(ThemeContext) ?? DefaultTheme; }
+                export function useIsFocused() { return true; }
+                export function useFocusEffect(effect) {
+                  React.useEffect(() => {
+                    if (typeof effect === 'function') return effect();
+                  }, [effect]);
+                }
+                export function useScrollToTop(_ref) {}
+                export function useLinkTo() { return () => {}; }
+                export const CommonActions = {
+                  navigate(name, params) { return { type: 'NAVIGATE', payload: { name, params } }; },
+                  reset(state) { return { type: 'RESET', payload: state }; },
+                  goBack() { return { type: 'GO_BACK' }; },
+                  setParams(params) { return { type: 'SET_PARAMS', payload: { params } }; },
+                };
+                export const StackActions = {
+                  push(name, params) { return { type: 'PUSH', payload: { name, params } }; },
+                  pop(count = 1) { return { type: 'POP', payload: { count } }; },
+                  popToTop() { return { type: 'POP_TO_TOP' }; },
+                  replace(name, params) { return { type: 'REPLACE', payload: { name, params } }; },
+                };
+                export const TabActions = {
+                  jumpTo(name, params) { return { type: 'JUMP_TO', payload: { name, params } }; },
+                };
+                export const DrawerActions = {
+                  openDrawer() { return { type: 'OPEN_DRAWER' }; },
+                  closeDrawer() { return { type: 'CLOSE_DRAWER' }; },
+                  toggleDrawer() { return { type: 'TOGGLE_DRAWER' }; },
+                  jumpTo(name, params) { return { type: 'JUMP_TO', payload: { name, params } }; },
+                };
                 export function useRoute() {
                   return React.useContext(NavigationRouteContext) ?? { key: 'Home-0', name: 'Home', params: {} };
                 }
-                export default { DefaultTheme, DarkTheme, ThemeContext, ThemeProvider, NavigationContainer, NavigationContext, NavigationRouteContext, createStaticNavigation, useNavigation, useTheme, useRoute };
+                export default { DefaultTheme, DarkTheme, ThemeContext, ThemeProvider, NavigationContainer, NavigationContext, NavigationRouteContext, createStaticNavigation, useNavigation, useTheme, useRoute, useIsFocused, useFocusEffect, useScrollToTop, useLinkTo, CommonActions, StackActions, TabActions, DrawerActions };
               `,
               loader: 'js',
             };
@@ -3199,6 +3242,166 @@ export function createProjectResolverPlugin(
               loader: 'js',
             };
 
+          case '@expo-google-fonts':
+            return {
+              contents: `
+                const googleFontProto = new Proxy({}, {
+                  get(_target, prop) {
+                    if (prop === '__esModule') return true;
+                    if (prop === 'default') return googleFontExports;
+                    if (prop === 'useFonts') return () => [true, null];
+                    if (prop === '__metadata__') return {};
+                    if (prop === 'then' || typeof prop === 'symbol') return undefined;
+                    return String(prop);
+                  },
+                });
+                const googleFontExports = Object.create(googleFontProto);
+                module.exports = googleFontExports;
+              `,
+              loader: 'js',
+            };
+
+          case 'styled-components/native':
+            return {
+              contents: `
+                import React from 'react';
+                import * as RN from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+
+                export const ThemeContext = React.createContext({});
+                export function ThemeProvider({ theme = {}, children }) {
+                  return React.createElement(ThemeContext.Provider, { value: theme }, children);
+                }
+                export function useTheme() {
+                  return React.useContext(ThemeContext) || {};
+                }
+                export function css(strings, ...exprs) {
+                  return { __css: true, strings, exprs };
+                }
+                function camelProp(k) {
+                  return k.trim().replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+                }
+                function parseCssToRnStyle(raw) {
+                  const style = {};
+                  if (!raw || typeof raw !== 'string') return style;
+                  for (const decl of raw.split(';')) {
+                    const idx = decl.indexOf(':');
+                    if (idx === -1) continue;
+                    const key = camelProp(decl.slice(0, idx));
+                    const val = decl.slice(idx + 1).trim();
+                    if (!key || !val) continue;
+                    if (/^-?\\d+(\\.\\d+)?px$/.test(val)) {
+                      style[key] = parseFloat(val);
+                    } else if (/^-?\\d+(\\.\\d+)?$/.test(val) && key !== 'fontWeight') {
+                      style[key] = parseFloat(val);
+                    } else {
+                      style[key] = val;
+                    }
+                  }
+                  return style;
+                }
+                function evalTemplate(strings, exprs, props) {
+                  if (!Array.isArray(strings)) return '';
+                  let out = '';
+                  for (let i = 0; i < strings.length; i++) {
+                    out += strings[i] || '';
+                    if (i < exprs.length) {
+                      const e = exprs[i];
+                      let v = typeof e === 'function' ? e(props) : e;
+                      if (v && typeof v === 'object' && v.__css) {
+                        v = evalTemplate(v.strings, v.exprs, props);
+                      }
+                      if (v !== undefined && v !== null && v !== false) out += String(v);
+                    }
+                  }
+                  return out;
+                }
+                function makeStyled(Component, extraAttrs) {
+                  const builder = (strings, ...exprs) => {
+                    const StyledComp = React.forwardRef((props, ref) => {
+                      const theme = React.useContext(ThemeContext) || {};
+                      const mergedBase = { theme, ...props };
+                      const attrsObj = typeof extraAttrs === 'function' ? extraAttrs(mergedBase) : (extraAttrs || {});
+                      const fullProps = { ...attrsObj, ...props, theme };
+                      const cssText = evalTemplate(strings, exprs, fullProps);
+                      const parsed = parseCssToRnStyle(cssText);
+                      const combinedStyle = props.style
+                        ? (Array.isArray(props.style) ? [parsed, ...props.style] : [parsed, props.style])
+                        : parsed;
+                      const { theme: _t, ...passProps } = fullProps;
+                      return React.createElement(Component || RN.View, { ...passProps, ref, style: combinedStyle }, props.children);
+                    });
+                    StyledComp.displayName = 'Styled(' + (typeof Component === 'string' ? Component : (Component && (Component.displayName || Component.name)) || 'View') + ')';
+                    return StyledComp;
+                  };
+                  builder.attrs = (attrs) => makeStyled(Component, attrs);
+                  return builder;
+                }
+                const styled = new Proxy(
+                  (Component) => makeStyled(Component, null),
+                  {
+                    get(_target, prop) {
+                      if (typeof prop !== 'string') return undefined;
+                      const comp = RN[prop] || RN.View;
+                      return makeStyled(comp, null);
+                    },
+                  }
+                );
+                export default styled;
+              `,
+              loader: 'js',
+            };
+
+          case 'react-native-paper':
+            return {
+              contents: `
+                import React from 'react';
+                import * as RN from ${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)};
+
+                export const DefaultTheme = { dark: false, colors: { primary: '#6200ee', background: '#f6f6f6', surface: '#ffffff', text: '#000000' } };
+                export const MD3LightTheme = DefaultTheme;
+                export const MD3DarkTheme = { dark: true, colors: { primary: '#bb86fc', background: '#121212', surface: '#1e1e1e', text: '#ffffff' } };
+                export function Provider({ children }) { return children ?? null; }
+                export const PaperProvider = Provider;
+                export function Button({ children, onPress, style, color, mode, ...rest }) {
+                  const bg = mode === 'contained' ? (color || '#2182BD') : 'transparent';
+                  return React.createElement(
+                    RN.TouchableOpacity,
+                    { onPress, style: [{ backgroundColor: bg, paddingHorizontal: 16, paddingVertical: 10, borderRadius: 6, alignItems: 'center', justifyContent: 'center' }, style], ...rest },
+                    typeof children === 'string'
+                      ? React.createElement(RN.Text, { style: { color: mode === 'contained' ? '#FFFFFF' : (color || '#2182BD'), fontWeight: '600', fontSize: 15 } }, children)
+                      : children
+                  );
+                }
+                export function TextInput({ label, value, onChangeText, style, ...rest }) {
+                  return React.createElement(RN.TextInput, { placeholder: label, value, onChangeText, style: [{ borderWidth: 1, borderColor: '#CCCCCC', borderRadius: 4, padding: 10, backgroundColor: '#FFFFFF' }, style], ...rest });
+                }
+                export function Searchbar({ placeholder, value, onChangeText, style, ...rest }) {
+                  return React.createElement(RN.TextInput, { placeholder: placeholder || 'Search', value, onChangeText, style: [{ borderWidth: 1, borderColor: '#DDDDDD', borderRadius: 8, padding: 10, backgroundColor: '#FFFFFF' }, style], ...rest });
+                }
+                export function ActivityIndicator(props) { return React.createElement(RN.ActivityIndicator, props); }
+                export function Text({ children, style, ...rest }) { return React.createElement(RN.Text, { style, ...rest }, children); }
+                export function Card({ children, style, ...rest }) { return React.createElement(RN.View, { style: [{ backgroundColor: '#FFFFFF', borderRadius: 8, padding: 12 }, style], ...rest }, children); }
+                Card.Cover = ({ source, style, ...rest }) => React.createElement(RN.Image, { source, style: [{ width: '100%', height: 180 }, style], ...rest });
+                Card.Content = ({ children, style, ...rest }) => React.createElement(RN.View, { style: [{ padding: 8 }, style], ...rest }, children);
+                Card.Title = ({ title, subtitle }) => React.createElement(RN.View, null, title ? React.createElement(RN.Text, null, title) : null, subtitle ? React.createElement(RN.Text, null, subtitle) : null);
+                export const List = {
+                  Accordion: ({ title, children }) => React.createElement(RN.View, null, React.createElement(RN.Text, null, title), children),
+                  Item: ({ title, description, onPress }) => React.createElement(RN.TouchableOpacity, { onPress }, React.createElement(RN.Text, null, title), description ? React.createElement(RN.Text, null, description) : null),
+                  Section: ({ children }) => React.createElement(RN.View, null, children),
+                  Icon: () => null,
+                };
+                export const Avatar = {
+                  Icon: ({ style }) => React.createElement(RN.View, { style: [{ width: 48, height: 48, borderRadius: 24, backgroundColor: '#2182BD' }, style] }),
+                  Image: ({ source, size = 48, style }) => React.createElement(RN.Image, { source, style: [{ width: size, height: size, borderRadius: size / 2 }, style] }),
+                  Text: ({ label, size = 48, style }) => React.createElement(RN.View, { style: [{ width: size, height: size, borderRadius: size / 2, backgroundColor: '#2182BD', alignItems: 'center', justifyContent: 'center' }, style] }, React.createElement(RN.Text, { style: { color: '#FFFFFF' } }, label)),
+                };
+                export const Divider = ({ style }) => React.createElement(RN.View, { style: [{ height: 1, backgroundColor: '#E0E0E0' }, style] });
+                export const Colors = { red800: '#C62828', blue300: '#64B5F6', white: '#FFFFFF', black: '#000000' };
+                export default { Provider, PaperProvider, Button, TextInput, Searchbar, ActivityIndicator, Text, Card, List, Avatar, Divider, Colors, DefaultTheme, MD3LightTheme, MD3DarkTheme };
+              `,
+              loader: 'js',
+            };
+
           case '@tanstack/react-query':
             return {
               contents: `
@@ -3275,14 +3478,26 @@ export function createProjectResolverPlugin(
               contents: `
                 const i18n = {
                   language: 'en',
+                  resolvedLanguage: 'en',
+                  languages: ['en'],
                   isInitialized: true,
+                  options: { fallbackLng: 'en' },
+                  services: { resourceStore: { data: {} } },
                   use() { return i18n; },
                   init() { return Promise.resolve(i18n.t); },
-                  changeLanguage(lng) { i18n.language = lng || 'en'; return Promise.resolve(i18n.t); },
+                  changeLanguage(lng) { i18n.language = lng || 'en'; i18n.resolvedLanguage = i18n.language; return Promise.resolve(i18n.t); },
+                  dir(lng) { return /^(ar|he|fa|ur)/.test(String(lng || i18n.language)) ? 'rtl' : 'ltr'; },
+                  exists() { return false; },
+                  getFixedT() { return i18n.t; },
+                  hasResourceBundle() { return false; },
+                  addResourceBundle() { return i18n; },
                   t(key, opts) { return (opts && typeof opts.defaultValue === 'string') ? opts.defaultValue : String(key ?? ''); },
                   on() {},
                   off() {},
                 };
+                export const dir = i18n.dir;
+                export const t = i18n.t;
+                export const changeLanguage = i18n.changeLanguage;
                 export default i18n;
               `,
               loader: 'js',
@@ -3292,7 +3507,12 @@ export function createProjectResolverPlugin(
             return {
               contents: `
                 import React from 'react';
-                const i18n = { language: 'en', changeLanguage: async () => {} };
+                const i18n = {
+                  language: 'en',
+                  resolvedLanguage: 'en',
+                  dir(lng) { return /^(ar|he|fa|ur)/.test(String(lng || i18n.language)) ? 'rtl' : 'ltr'; },
+                  changeLanguage: async (lng) => { i18n.language = lng || 'en'; },
+                };
                 export const initReactI18next = { type: '3rdParty', init() {} };
                 export function useTranslation() {
                   return {
@@ -3425,6 +3645,54 @@ export function createProjectResolverPlugin(
         const resolvedFile = resolveWithExtensions(candidate, platform);
         if (resolvedFile && !STATIC_ASSET_EXT_REGEX.test(resolvedFile)) {
           return { path: resolvedFile };
+        }
+        return undefined;
+      });
+
+      // 7b. Resolve `#`-prefixed package.json subpath imports (e.g. `#platform` in `@opentelemetry/instrumentation`)
+      // explicitly against the nearest enclosing package.json so Bun never drops declarations in extra overlay dirs.
+      build.onResolve({ filter: /^#/ }, (args) => {
+        if (!args.importer) return undefined;
+        let dir = path.dirname(args.importer);
+        for (let depth = 0; depth < 8; depth += 1) {
+          const pkgJsonPath = path.join(dir, 'package.json');
+          if (fs.existsSync(pkgJsonPath)) {
+            try {
+              const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
+                imports?: Record<string, unknown>;
+              };
+              const importsField = pkgJson.imports;
+              if (importsField && typeof importsField === 'object' && args.path in importsField) {
+                const rawTarget = importsField[args.path];
+                const pickBrowserTarget = (val: unknown): string | null => {
+                  if (typeof val === 'string') return val;
+                  if (val && typeof val === 'object' && !Array.isArray(val)) {
+                    const obj = val as Record<string, unknown>;
+                    for (const key of ['browser', 'react-native', 'import', 'default', 'require']) {
+                      if (key in obj) {
+                        const found = pickBrowserTarget(obj[key]);
+                        if (found) return found;
+                      }
+                    }
+                  }
+                  return null;
+                };
+                const relTarget = pickBrowserTarget(rawTarget);
+                if (relTarget) {
+                  const candidate = path.resolve(dir, relTarget);
+                  if (fs.existsSync(candidate)) {
+                    return { path: candidate };
+                  }
+                }
+              }
+            } catch {
+              // Ignore malformed package.json
+            }
+            break;
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
         }
         return undefined;
       });

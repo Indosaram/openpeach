@@ -16,7 +16,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  scanAssetCatalog,
   scanSwiftUIProject,
+  type ScannedAssetColorset,
+  type ScannedAssetImageset,
   type ScannedSwiftPackageDependency,
   type ScannedSwiftUIProject,
   type SwiftPackageDiagnostic,
@@ -130,6 +133,7 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'AppIntents',
   'WidgetKit',
   'AVFoundation',
+  'Speech',
   'Network',
   'WebKit',
   'UserNotifications',
@@ -243,10 +247,11 @@ export const OPTIONAL_APPLE_FRAMEWORK_TARGETS: readonly AppleFrameworkTargetSpec
   { name: 'StoreKit', dependencies: ['SwiftUI'] },
   { name: 'AuthenticationServices', dependencies: ['SwiftUI'] },
   { name: 'WeatherKit', dependencies: ['CoreLocation'] },
-  { name: 'ActivityKit', dependencies: [] },
+  { name: 'ActivityKit', dependencies: ['UserNotifications'] },
   { name: 'AppIntents', dependencies: ['SwiftUI'] },
   { name: 'WidgetKit', dependencies: ['SwiftUI', 'AppIntents', 'ActivityKit'] },
   { name: 'AVFoundation', dependencies: ['OpenPeachFoundation'] },
+  { name: 'Speech', dependencies: ['OpenPeachFoundation', 'AVFoundation'] },
   { name: 'Network', dependencies: ['OpenPeachFoundation'] },
   { name: 'WebKit', dependencies: ['UIKit'] },
   { name: 'UserNotifications', dependencies: [] },
@@ -1889,7 +1894,52 @@ export function discoverLocalSwiftPackageTargets(
     const languageMode = detectManifestLanguageMode(rawManifest);
     const stripped = stripSwiftCommentsForManifest(rawManifest);
     const parsed = parseLocalManifestTargets(stripped);
-    if (parsed.targets.length === 0) continue;
+    if (parsed.targets.length === 0) {
+      // Fallback for programmatic SwiftPM manifests (e.g. `InternalTarget.allCases.map(\.target)`)
+      // where literal `.target(name: ...)` calls are absent: discover targets from `Sources/<TargetName>`.
+      const sourcesDir = path.join(pkgDir, 'Sources');
+      if (fs.existsSync(sourcesDir)) {
+        let sourceEntries: fs.Dirent[] = [];
+        try {
+          sourceEntries = fs.readdirSync(sourcesDir, { withFileTypes: true });
+        } catch {
+          sourceEntries = [];
+        }
+        const subdirs = sourceEntries
+          .filter((e) => e.isDirectory() && !e.name.startsWith('.') && !e.name.endsWith('Tests'))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        for (const subdir of subdirs) {
+          const targetName = subdir.name;
+          if (reservedTargetNames.has(targetName) || discoveredByName.has(targetName)) continue;
+          const targetSourceDir = path.join(sourcesDir, targetName);
+          if (!isPathWithinRoot(resolvedRoot, targetSourceDir)) continue;
+          const swiftFiles = collectLocalTargetSwiftFiles(targetSourceDir, pkgDir, [], undefined);
+          if (swiftFiles.length === 0) continue;
+          const importSet = new Set<string>();
+          for (const absSrc of swiftFiles) {
+            try {
+              const raw = fs.readFileSync(absSrc, 'utf8');
+              for (const imp of extractSwiftImports(raw)) {
+                importSet.add(imp);
+              }
+            } catch {
+              // ignore unreadable files
+            }
+          }
+          discoveredByName.set(targetName, {
+            name: targetName,
+            packageDir: pkgDir,
+            manifestPath,
+            sourceDir: targetSourceDir,
+            swiftFiles,
+            localDependencies: [],
+            rawDependencies: Array.from(importSet),
+            languageMode,
+          });
+        }
+      }
+      continue;
+    }
 
     const regularTargets = parsed.targets.filter((t) => t.kind === 'target');
     if (regularTargets.length === 0) continue;
@@ -3130,7 +3180,22 @@ function sanitizeSwiftSourceForWasm(
   // Route `import Foundation` through `OpenPeachFoundation` (which `@_exported import Foundation`)
   // so WASI-safe DateFormatter / URLSession / localization shims apply cleanly when ICU data is stubbed.
   if (/^\s*import\s+Foundation\b/m.test(transformed)) {
-    transformed = transformed.replace(/^(\s*)import\s+Foundation\b/gm, '$1import OpenPeachFoundation');
+    const needsCombine =
+      (/\bObservableObject\b/.test(transformed) || /@Published\b/.test(transformed)) &&
+      !/^\s*import\s+(Combine|SwiftUI)\b/m.test(transformed);
+    const needsObservation =
+      /@Observable\b/.test(transformed) &&
+      !/^\s*import\s+Observation\b/m.test(transformed);
+    const extraImports = [
+      needsCombine ? 'import Combine' : '',
+      needsObservation ? 'import Observation' : '',
+    ].filter(Boolean);
+    transformed = transformed.replace(
+      /^(\s*)import\s+Foundation\b/gm,
+      extraImports.length > 0
+        ? `$1import OpenPeachFoundation\n${extraImports.map((imp) => `$1${imp}`).join('\n')}`
+        : '$1import OpenPeachFoundation'
+    );
   }
   if (/\bcanImport\(\s*Darwin\s*\)/.test(transformed)) {
     transformed = transformed.replace(/\bcanImport\(\s*Darwin\s*\)/g, 'canImport(OpenPeachWasiDarwin)');
@@ -3156,6 +3221,36 @@ function sanitizeSwiftSourceForWasm(
     transformed = transformed.replace(
       /(?<![.\w])ByteCountFormatter\b/g,
       'OpenPeachFoundation.OpenPeachByteCountFormatter'
+    );
+  }
+  // Non-Darwin SwiftWasm has no Objective-C runtime: strip @objc attributes and lower #selector(...) to string literals.
+  if (transformed.includes('@objc')) {
+    transformed = transformed.replace(/@objc(?:\s*\([^)]*\))?\s+/g, '');
+  }
+  if (transformed.includes('#selector(')) {
+    transformed = transformed.replace(/#selector\(\s*([^)]+?)\s*\)/g, '"$1"');
+  }
+  // OpenPeachSDK provides an iOS-compatible SwiftUI + UIKit runtime on WASI: treat `#if os(iOS)` as true on WASI.
+  if (transformed.includes('os(iOS)')) {
+    transformed = transformed.replace(
+      /^(\s*#(?:if|elseif)\b[^\n]*)$/gm,
+      (line) => line.replace(/\bos\(\s*iOS\s*\)/g, '(os(iOS) || os(WASI))')
+    );
+  }
+  // Lower SwiftData `@ModelActor` on `actor <Name>` into explicit `ModelActor` conformance + synthesized members.
+  if (transformed.includes('@ModelActor')) {
+    transformed = transformed.replace(
+      /@ModelActor\s*\n(\s*)((?:(?:public|internal|private|fileprivate)\s+)?)actor\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*([^{]+))?\s*\{/g,
+      (_match, indent: string, access: string, name: string, conformances?: string) => {
+        const cleanedConf = conformances?.trim();
+        const confClause = cleanedConf
+          ? cleanedConf.includes('ModelActor')
+            ? `: ${cleanedConf}`
+            : `: ${cleanedConf}, ModelActor`
+          : ': ModelActor';
+        const mod = access || '';
+        return `${indent}${mod}actor ${name}${confClause} {\n${indent}    ${mod}nonisolated let modelExecutor: any ModelExecutor\n${indent}    ${mod}nonisolated let modelContainer: ModelContainer\n${indent}    ${mod}init(modelContainer: ModelContainer) {\n${indent}        let modelContext = ModelContext(modelContainer)\n${indent}        self.modelExecutor = DefaultSerialModelExecutor(modelContext: modelContext)\n${indent}        self.modelContainer = modelContainer\n${indent}    }`;
+      }
     );
   }
   return transformed;
@@ -3243,14 +3338,70 @@ function syncLocalPackageTargets(
     const destRoot = path.join(sourcesRoot, target.name);
     fs.mkdirSync(destRoot, { recursive: true });
     const expectedFiles = new Set<string>();
+    const existingColorStaticNames = new Set<string>();
+    const existingImageStaticNames = new Set<string>();
 
     const stagedEntries = computeStagedSwiftRelativePaths(target.sourceDir, target.swiftFiles);
     for (const entry of stagedEntries) {
       const destPath = path.join(destRoot, entry.stagedRelPosix);
       expectedFiles.add(destPath);
       const raw = fs.readFileSync(entry.absSrc, 'utf8');
+      const colorExtRegex = /\bextension\s+(?:SwiftUI\.)?Color\b[^{]*\{([\s\S]*?)\}/g;
+      let extMatch: RegExpExecArray | null;
+      while ((extMatch = colorExtRegex.exec(raw)) !== null) {
+        const body = extMatch[1] ?? '';
+        const staticRegex = /\bstatic\s+(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+        let stMatch: RegExpExecArray | null;
+        while ((stMatch = staticRegex.exec(body)) !== null) {
+          if (stMatch[1]) existingColorStaticNames.add(stMatch[1]);
+        }
+      }
+      const imageExtRegex = /\bextension\s+(?:SwiftUI\.)?Image\b[^{]*\{([\s\S]*?)\}/g;
+      while ((extMatch = imageExtRegex.exec(raw)) !== null) {
+        const body = extMatch[1] ?? '';
+        const staticRegex = /\bstatic\s+(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+        let stMatch: RegExpExecArray | null;
+        while ((stMatch = staticRegex.exec(body)) !== null) {
+          if (stMatch[1]) existingImageStaticNames.add(stMatch[1]);
+        }
+      }
       const transformed = sanitizeSwiftSourceForWasm(raw, pipeline);
       writeFileIfChanged(destPath, transformed);
+    }
+
+    // Scan `.xcassets` inside the local target's sourceDir to emit GeneratedAssetSymbols.swift
+    const localImagesets: ScannedAssetImageset[] = [];
+    const localColorsets: ScannedAssetColorset[] = [];
+    const walkAssets = (dir: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.name.endsWith('.xcassets')) {
+          scanAssetCatalog(full, target.sourceDir, localImagesets, localColorsets);
+        } else {
+          walkAssets(full);
+        }
+      }
+    };
+    walkAssets(target.sourceDir);
+    if (localImagesets.length > 0 || localColorsets.length > 0) {
+      localImagesets.sort((a, b) => a.name.localeCompare(b.name));
+      localColorsets.sort((a, b) => a.name.localeCompare(b.name));
+      const generatedAssetsSwift = generateAssetSymbolsSwift(
+        { assetColorsets: localColorsets, assetImagesets: localImagesets },
+        { pipeline, existingColorStaticNames, existingImageStaticNames }
+      );
+      if (generatedAssetsSwift !== null) {
+        const generatedAssetsPath = path.join(destRoot, 'GeneratedAssetSymbols.swift');
+        expectedFiles.add(generatedAssetsPath);
+        writeFileIfChanged(generatedAssetsPath, generatedAssetsSwift);
+      }
     }
 
     for (const existing of collectFilesRecursive(destRoot)) {

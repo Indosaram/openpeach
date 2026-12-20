@@ -521,6 +521,102 @@ public enum CoordinateSpace: Equatable, Hashable, @unchecked Sendable {
     case global
     case local
     case named(AnyHashable)
+
+    public static let scrollView: CoordinateSpace = .named("scrollView")
+    public static func scrollView(axis: Axis) -> CoordinateSpace {
+        _ = axis
+        return .named("scrollView")
+    }
+}
+
+public enum ScrollTransitionPhase: Equatable, Hashable, Sendable {
+    case topLeading
+    case identity
+    case bottomTrailing
+
+    public var isIdentity: Bool { self == .identity }
+    public var value: Double {
+        switch self {
+        case .topLeading: return -1
+        case .identity: return 0
+        case .bottomTrailing: return 1
+        }
+    }
+}
+
+public struct ScenePadding: Equatable, Hashable, Sendable {
+    public static let minimum = ScenePadding()
+    public static let navigationBar = ScenePadding()
+    public init() {}
+}
+
+public struct TextInputAutocapitalization: Equatable, Hashable, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static let never = TextInputAutocapitalization(rawValue: "never")
+    public static let words = TextInputAutocapitalization(rawValue: "words")
+    public static let sentences = TextInputAutocapitalization(rawValue: "sentences")
+    public static let characters = TextInputAutocapitalization(rawValue: "characters")
+}
+
+public struct ToolbarRole: Equatable, Hashable, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static let automatic = ToolbarRole(rawValue: "automatic")
+    public static let navigationStack = ToolbarRole(rawValue: "navigationStack")
+    public static let browser = ToolbarRole(rawValue: "browser")
+    public static let editor = ToolbarRole(rawValue: "editor")
+}
+
+public struct ToolbarTitleDisplayMode: Equatable, Hashable, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static let automatic = ToolbarTitleDisplayMode(rawValue: "automatic")
+    public static let inline = ToolbarTitleDisplayMode(rawValue: "inline")
+    public static let inlineLarge = ToolbarTitleDisplayMode(rawValue: "inlineLarge")
+    public static let large = ToolbarTitleDisplayMode(rawValue: "large")
+}
+
+public struct ContentMarginPlacement: Equatable, Hashable, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static let automatic = ContentMarginPlacement(rawValue: "automatic")
+    public static let scrollContent = ContentMarginPlacement(rawValue: "scrollContent")
+    public static let scrollIndicators = ContentMarginPlacement(rawValue: "scrollIndicators")
+}
+
+public struct HoverEffect: Equatable, Hashable, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public static let automatic = HoverEffect(rawValue: "automatic")
+    public static let highlight = HoverEffect(rawValue: "highlight")
+    public static let lift = HoverEffect(rawValue: "lift")
+}
+
+public protocol ScrollTargetBehavior: Sendable {}
+
+public struct ViewAlignedScrollTargetBehavior: ScrollTargetBehavior, Equatable, Hashable, Sendable {
+    public enum LimitBehavior: Equatable, Hashable, Sendable {
+        case automatic
+        case always
+        case never
+    }
+    public init(limitBehavior: LimitBehavior = .automatic) { _ = limitBehavior }
+}
+
+public struct PagingScrollTargetBehavior: ScrollTargetBehavior, Equatable, Hashable, Sendable {
+    public init() {}
+}
+
+public extension ScrollTargetBehavior where Self == ViewAlignedScrollTargetBehavior {
+    static var viewAligned: ViewAlignedScrollTargetBehavior { ViewAlignedScrollTargetBehavior() }
+    static func viewAligned(limitBehavior: ViewAlignedScrollTargetBehavior.LimitBehavior) -> ViewAlignedScrollTargetBehavior {
+        ViewAlignedScrollTargetBehavior(limitBehavior: limitBehavior)
+    }
+}
+
+public extension ScrollTargetBehavior where Self == PagingScrollTargetBehavior {
+    static var paging: PagingScrollTargetBehavior { PagingScrollTargetBehavior() }
 }
 
 public enum TextAlignment: Equatable, Hashable, Sendable {
@@ -931,6 +1027,38 @@ public extension View {
         _OverlayModifierView(content: self, overlay: overlay, alignment: alignment)
     }
 
+    func overlay<S: ShapeStyle, T: Shape>(
+        _ style: S,
+        in shape: T,
+        fillStyle: FillStyle = FillStyle()
+    ) -> _OverlayModifierView<Self, _StyledShapeView<T>> {
+        _OverlayModifierView(
+            content: self,
+            overlay: shape.fill(style, style: fillStyle),
+            alignment: .center
+        )
+    }
+
+    func scrollClipDisabled(_ disabled: Bool = true) -> Self {
+        _ = disabled
+        return self
+    }
+
+    func scrollIndicators(_ visibility: ScrollIndicatorVisibility, axes: Axis.Set = [.vertical, .horizontal]) -> Self {
+        _ = (visibility, axes)
+        return self
+    }
+
+    func fontDesign(_ design: Font.Design?) -> Self {
+        _ = design
+        return self
+    }
+
+    func hueRotation(_ angle: Angle) -> Self {
+        _ = angle
+        return self
+    }
+
     func foregroundColor(_ color: Color?) -> _ContextModifierView<Self> {
         _ContextModifierView(content: self) { ctx in
             if let color {
@@ -954,6 +1082,11 @@ public extension View {
                 ctx.tintColor = tint.uiColor
             }
         }
+    }
+
+    func tint<S: ShapeStyle>(_ tint: S?) -> Self {
+        _ = tint
+        return self
     }
 
     func accentColor(_ accentColor: Color?) -> _ContextModifierView<Self> {
@@ -1001,6 +1134,32 @@ public extension View {
     func lineLimit(_ number: Int?) -> _ContextModifierView<Self> {
         _ContextModifierView(content: self) { ctx in
             ctx.lineLimit = number
+        }
+    }
+
+    func lineLimit(_ limit: Int, reservesSpace: Bool) -> _ContextModifierView<Self> {
+        _ = reservesSpace
+        return _ContextModifierView(content: self) { ctx in
+            ctx.lineLimit = limit
+        }
+    }
+
+    func lineLimit(_ limit: ClosedRange<Int>) -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.lineLimit = limit.upperBound
+        }
+    }
+
+    func lineLimit(_ limit: PartialRangeThrough<Int>) -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.lineLimit = limit.upperBound
+        }
+    }
+
+    func lineLimit(_ limit: PartialRangeFrom<Int>) -> _ContextModifierView<Self> {
+        _ = limit
+        return _ContextModifierView(content: self) { ctx in
+            ctx.lineLimit = nil
         }
     }
 
@@ -1178,6 +1337,7 @@ public extension View {
         return self
     }
 
+    @_disfavoredOverload
     func accessibilityLabel(_ label: String) -> Self {
         _ = label
         return self
@@ -1203,8 +1363,14 @@ public extension View {
         return self
     }
 
+    @_disfavoredOverload
     func accessibilityValue(_ value: String) -> Self {
         _ = value
+        return self
+    }
+
+    func accessibilityValue(_ valueKey: LocalizedStringKey) -> Self {
+        _ = valueKey
         return self
     }
 
@@ -1295,6 +1461,78 @@ public extension View {
         _NavigationTitleModifierView(content: self, title: title)
     }
 
+    func navigationBarTitle(
+        _ title: Text,
+        displayMode: NavigationBarItem.TitleDisplayMode = .automatic
+    ) -> _NavigationDisplayModeModifierView<_NavigationTitleModifierView<Self>> {
+        _NavigationDisplayModeModifierView(
+            content: _NavigationTitleModifierView(content: self, title: title.content),
+            mode: displayMode
+        )
+    }
+
+    func navigationBarTitle(
+        _ title: String,
+        displayMode: NavigationBarItem.TitleDisplayMode = .automatic
+    ) -> _NavigationDisplayModeModifierView<_NavigationTitleModifierView<Self>> {
+        _NavigationDisplayModeModifierView(
+            content: _NavigationTitleModifierView(content: self, title: title),
+            mode: displayMode
+        )
+    }
+
+    func navigationBarTitle(
+        _ titleKey: LocalizedStringKey,
+        displayMode: NavigationBarItem.TitleDisplayMode = .automatic
+    ) -> _NavigationDisplayModeModifierView<_NavigationTitleModifierView<Self>> {
+        _NavigationDisplayModeModifierView(
+            content: _NavigationTitleModifierView(content: self, title: titleKey.key),
+            mode: displayMode
+        )
+    }
+
+    func navigationBarItems<L: View>(leading: L) -> Self {
+        _ = leading
+        return self
+    }
+
+    func navigationBarItems<T: View>(trailing: T) -> Self {
+        _ = trailing
+        return self
+    }
+
+    func navigationBarItems<L: View, T: View>(leading: L, trailing: T) -> Self {
+        _ = leading
+        _ = trailing
+        return self
+    }
+
+    func popover<PopoverContent: View>(
+        isPresented: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> PopoverContent
+    ) -> _SheetModifierView<Self, PopoverContent> {
+        _SheetModifierView(content: self, isPresented: isPresented, sheetContent: content)
+    }
+
+    func actionSheet(
+        isPresented: Binding<Bool>,
+        content: @escaping () -> ActionSheet
+    ) -> Self {
+        _ = isPresented
+        _ = content
+        return self
+    }
+
+    func blur(radius: CGFloat, opaque: Bool = false) -> Self {
+        _ = (radius, opaque)
+        return self
+    }
+
+    func textFieldStyle<S: TextFieldStyle>(_ style: S) -> Self {
+        _ = style
+        return self
+    }
+
     func navigationBarTitleDisplayMode(
         _ displayMode: NavigationBarItem.TitleDisplayMode
     ) -> _NavigationDisplayModeModifierView<Self> {
@@ -1303,6 +1541,36 @@ public extension View {
 
     func toolbar(@ToolbarContentBuilder content: () -> [ToolbarItem]) -> _ToolbarModifierView<Self> {
         _ToolbarModifierView(content: self, items: content())
+    }
+
+    func toolbar<Content: ToolbarContent>(@ToolbarContentBuilder content: () -> Content) -> _ToolbarModifierView<Self> {
+        _ToolbarModifierView(content: self, items: content()._toolbarItems)
+    }
+
+    func navigationTitle(_ title: Text) -> _NavigationTitleModifierView<Self> {
+        _NavigationTitleModifierView(content: self, title: title.content)
+    }
+
+    func toolbarTitleDisplayMode(_ mode: ToolbarTitleDisplayMode) -> Self {
+        _ = mode
+        return self
+    }
+
+    func refreshable(action: @escaping @Sendable () async -> Void) -> Self {
+        _ = action
+        return self
+    }
+
+    func alert<E: LocalizedError, A: View, M: View>(
+        isPresented: Binding<Bool>,
+        error: E?,
+        @ViewBuilder actions: (E) -> A,
+        @ViewBuilder message: (E) -> M
+    ) -> Self {
+        if let error {
+            _ = (isPresented, actions(error), message(error))
+        }
+        return self
     }
 
     func sheet<SheetContent: View>(
@@ -1543,6 +1811,122 @@ public extension View {
 
     func headerProminence(_ prominence: Prominence) -> Self {
         _ = prominence
+        return self
+    }
+
+    func swipeActions<T: View>(
+        edge: HorizontalEdge = .trailing,
+        allowsFullSwipe: Bool = true,
+        @ViewBuilder content: () -> T
+    ) -> Self {
+        _ = (edge, allowsFullSwipe, content())
+        return self
+    }
+
+    func scenePadding(_ edges: Edge.Set = .all) -> Self {
+        _ = edges
+        return self
+    }
+
+    func scenePadding(_ padding: ScenePadding, edges: Edge.Set = .all) -> Self {
+        _ = (padding, edges)
+        return self
+    }
+
+    func textInputAutocapitalization(_ autocapitalization: TextInputAutocapitalization?) -> Self {
+        _ = autocapitalization
+        return self
+    }
+
+    func toolbarRole(_ role: ToolbarRole) -> Self {
+        _ = role
+        return self
+    }
+
+    func mask<Mask: View>(alignment: Alignment = .center, @ViewBuilder _ mask: () -> Mask) -> Self {
+        _ = (alignment, mask())
+        return self
+    }
+
+    func mask<Mask: View>(_ mask: Mask) -> Self {
+        _ = mask
+        return self
+    }
+
+    func listRowBackground<V: View>(_ view: V?) -> Self {
+        _ = view
+        return self
+    }
+
+    func alignmentGuide(
+        _ g: HorizontalAlignment,
+        computeValue: @escaping (ViewDimensions) -> CGFloat
+    ) -> Self {
+        _ = (g, computeValue)
+        return self
+    }
+
+    func alignmentGuide(
+        _ g: VerticalAlignment,
+        computeValue: @escaping (ViewDimensions) -> CGFloat
+    ) -> Self {
+        _ = (g, computeValue)
+        return self
+    }
+
+    func disableAutocorrection(_ disable: Bool?) -> Self {
+        _ = disable
+        return self
+    }
+
+    func contentMargins(
+        _ edges: Edge.Set = .all,
+        _ length: CGFloat?,
+        for placement: ContentMarginPlacement = .automatic
+    ) -> Self {
+        _ = (edges, length, placement)
+        return self
+    }
+
+    func contentMargins(
+        _ length: CGFloat,
+        for placement: ContentMarginPlacement = .automatic
+    ) -> Self {
+        _ = (length, placement)
+        return self
+    }
+
+    func contentMargins(
+        _ edges: Edge.Set = .all,
+        _ insets: EdgeInsets,
+        for placement: ContentMarginPlacement = .automatic
+    ) -> Self {
+        _ = (edges, insets, placement)
+        return self
+    }
+
+    func hoverEffect(_ effect: HoverEffect = .automatic) -> Self {
+        _ = effect
+        return self
+    }
+
+    func searchCompletion(_ completion: String) -> Self {
+        _ = completion
+        return self
+    }
+
+    func searchSuggestions<S: View>(@ViewBuilder _ suggestions: () -> S) -> Self {
+        _ = suggestions()
+        return self
+    }
+
+    func scrollTargetLayout(isEnabled: Bool = true) -> Self {
+        _ = isEnabled
+        return self
+    }
+
+    func scrollTargetBehavior<S: ScrollTargetBehavior>(_ behavior: S) -> Self {
+        _ = behavior
         return self
     }
 
@@ -2004,4 +2388,50 @@ public extension MutableCollection where Self: RangeReplaceableCollection {
         insert(contentsOf: moved, at: insertIdx)
     }
 }
+
+public struct ActionSheet {
+    public struct Button {
+        public let label: Text
+        public let action: (() -> Void)?
+
+        public static func `default`(_ label: Text, action: (() -> Void)? = nil) -> Button {
+            Button(label: label, action: action)
+        }
+        public static func cancel(_ label: Text, action: (() -> Void)? = nil) -> Button {
+            Button(label: label, action: action)
+        }
+        public static func cancel(_ action: (() -> Void)? = nil) -> Button {
+            Button(label: Text("Cancel"), action: action)
+        }
+        public static func destructive(_ label: Text, action: (() -> Void)? = nil) -> Button {
+            Button(label: label, action: action)
+        }
+    }
+
+    public let title: Text
+    public let message: Text?
+    public let buttons: [Button]
+
+    public init(title: Text, message: Text? = nil, buttons: [Button] = [.cancel()]) {
+        self.title = title
+        self.message = message
+        self.buttons = buttons
+    }
+}
+
+public protocol TextFieldStyle {}
+public struct DefaultTextFieldStyle: TextFieldStyle { public init() {} }
+public struct PlainTextFieldStyle: TextFieldStyle { public init() {} }
+public struct RoundedBorderTextFieldStyle: TextFieldStyle { public init() {} }
+
+extension TextFieldStyle where Self == DefaultTextFieldStyle {
+    public static var automatic: DefaultTextFieldStyle { DefaultTextFieldStyle() }
+}
+extension TextFieldStyle where Self == PlainTextFieldStyle {
+    public static var plain: PlainTextFieldStyle { PlainTextFieldStyle() }
+}
+extension TextFieldStyle where Self == RoundedBorderTextFieldStyle {
+    public static var roundedBorder: RoundedBorderTextFieldStyle { RoundedBorderTextFieldStyle() }
+}
+
 

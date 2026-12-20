@@ -233,6 +233,12 @@ public protocol ASAuthorizationControllerPresentationContextProviding: AnyObject
 }
 
 public final class ASAuthorizationController: @unchecked Sendable {
+    public struct RequestOptions: OptionSet, Sendable {
+        public let rawValue: UInt
+        public init(rawValue: UInt) { self.rawValue = rawValue }
+        public static let preferImmediatelyAvailableCredentials = RequestOptions(rawValue: 1 << 0)
+    }
+
     public let authorizationRequests: [ASAuthorizationRequest]
     public weak var delegate: ASAuthorizationControllerDelegate?
     public weak var presentationContextProvider: ASAuthorizationControllerPresentationContextProviding?
@@ -439,3 +445,128 @@ public extension View {
         self
     }
 }
+
+// MARK: - Passkey & SwiftUI AuthorizationController
+
+public final class ASAuthorizationPlatformPublicKeyCredentialAssertion: ASAuthorizationCredential, @unchecked Sendable {
+    public let userID: Data
+    public let credentialID: Data
+    public let signature: Data
+    public let rawAuthenticatorData: Data
+    public let rawClientDataJSON: Data
+
+    public init(
+        userID: Data = Data(),
+        credentialID: Data = Data(),
+        signature: Data = Data(),
+        rawAuthenticatorData: Data = Data(),
+        rawClientDataJSON: Data = Data()
+    ) {
+        self.userID = userID
+        self.credentialID = credentialID
+        self.signature = signature
+        self.rawAuthenticatorData = rawAuthenticatorData
+        self.rawClientDataJSON = rawClientDataJSON
+    }
+}
+
+public final class ASAuthorizationPlatformPublicKeyCredentialRegistration: ASAuthorizationCredential, @unchecked Sendable {
+    public let credentialID: Data
+    public let rawAttestationObject: Data?
+    public let rawClientDataJSON: Data
+
+    public init(
+        credentialID: Data = Data(),
+        rawAttestationObject: Data? = nil,
+        rawClientDataJSON: Data = Data()
+    ) {
+        self.credentialID = credentialID
+        self.rawAttestationObject = rawAttestationObject
+        self.rawClientDataJSON = rawClientDataJSON
+    }
+}
+
+public final class ASAuthorizationPlatformPublicKeyCredentialAssertionRequest: ASAuthorizationRequest, @unchecked Sendable {
+    public let challenge: Data
+    public let relyingPartyIdentifier: String
+
+    public init(provider: ASAuthorizationProvider, challenge: Data, relyingPartyIdentifier: String) {
+        self.challenge = challenge
+        self.relyingPartyIdentifier = relyingPartyIdentifier
+        super.init(provider: provider)
+    }
+}
+
+public final class ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest: ASAuthorizationRequest, @unchecked Sendable {
+    public let challenge: Data
+    public let name: String
+    public let userID: Data
+
+    public init(provider: ASAuthorizationProvider, challenge: Data, name: String, userID: Data) {
+        self.challenge = challenge
+        self.name = name
+        self.userID = userID
+        super.init(provider: provider)
+    }
+}
+
+public final class ASAuthorizationPlatformPublicKeyCredentialProvider: ASAuthorizationProvider, @unchecked Sendable {
+    public let relyingPartyIdentifier: String
+
+    public init(relyingPartyIdentifier: String) {
+        self.relyingPartyIdentifier = relyingPartyIdentifier
+    }
+
+    public func createCredentialAssertionRequest(challenge: Data) -> ASAuthorizationPlatformPublicKeyCredentialAssertionRequest {
+        ASAuthorizationPlatformPublicKeyCredentialAssertionRequest(
+            provider: self,
+            challenge: challenge,
+            relyingPartyIdentifier: relyingPartyIdentifier
+        )
+    }
+
+    public func createCredentialRegistrationRequest(
+        challenge: Data,
+        name: String,
+        userID: Data
+    ) -> ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest {
+        ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest(
+            provider: self,
+            challenge: challenge,
+            name: name,
+            userID: userID
+        )
+    }
+}
+
+public enum ASAuthorizationResult: @unchecked Sendable {
+    case appleID(ASAuthorizationAppleIDCredential)
+    case password(ASPasswordCredential)
+    case passkeyAssertion(ASAuthorizationPlatformPublicKeyCredentialAssertion)
+    case passkeyRegistration(ASAuthorizationPlatformPublicKeyCredentialRegistration)
+}
+
+public extension AuthorizationController {
+    func performRequest(
+        _ request: ASAuthorizationRequest,
+        options: ASAuthorizationController.RequestOptions = []
+    ) async throws -> ASAuthorizationResult {
+        try await performRequests([request], options: options)
+    }
+
+    func performRequests(
+        _ requests: [ASAuthorizationRequest],
+        options: ASAuthorizationController.RequestOptions = []
+    ) async throws -> ASAuthorizationResult {
+        _ = options
+        if let reg = requests.first(where: { $0 is ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest })
+            as? ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest
+        {
+            return .passkeyRegistration(
+                ASAuthorizationPlatformPublicKeyCredentialRegistration(credentialID: reg.userID)
+            )
+        }
+        return .password(ASPasswordCredential(user: "openpeach-user", password: ""))
+    }
+}
+

@@ -41,6 +41,11 @@ public struct SymbolEffectTransition: Equatable, Sendable {
     private init(_ name: String) { self.name = name }
     public static let replace = SymbolEffectTransition("replace")
     public static let automatic = SymbolEffectTransition("automatic")
+    public var upUp: SymbolEffectTransition { self }
+    public var downUp: SymbolEffectTransition { self }
+    public var offUp: SymbolEffectTransition { self }
+    public var byLayer: SymbolEffectTransition { self }
+    public var wholeSymbol: SymbolEffectTransition { self }
 }
 
 public extension ContentTransition {
@@ -172,6 +177,11 @@ public extension TabView where SelectionValue == Int {
 // MARK: - Additional View Modifiers
 
 public extension View {
+    func tabItem<V: View>(@ViewBuilder _ label: () -> V) -> Self {
+        _ = label
+        return self
+    }
+
     func onOpenURL(perform action: @escaping (URL) -> Void) -> Self {
         _ = action
         return self

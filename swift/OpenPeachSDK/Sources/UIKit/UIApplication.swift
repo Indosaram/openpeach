@@ -79,9 +79,10 @@ open class UIApplication: UIResponder {
     }
 
     open var delegate: (any UIApplicationDelegate)?
-    public private(set) var windows: [UIWindow] = []
+    public nonisolated(unsafe) internal(set) var windows: [UIWindow] = []
     public private(set) weak var keyWindow: UIWindow?
-    internal var _connectedScenes: [UIScene] = []
+    internal nonisolated(unsafe) var _connectedScenes: [UIScene] = []
+    public nonisolated var connectedScenes: Set<UIScene> { Set(_connectedScenes) }
     internal var _sceneDelegates: [AnyObject] = []
 
     private var layoutObserver: OpenPeachRunLoop.Observer?

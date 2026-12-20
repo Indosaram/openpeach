@@ -366,6 +366,36 @@ public struct SortDescriptor<Compared>: @unchecked Sendable {
         self.comparator = { _, _ in .orderedSame }
     }
 
+    public init(
+        _ keyPath: KeyPath<Compared, String>,
+        comparator: String.StandardComparator,
+        order: SortOrder = .forward
+    ) {
+        _ = comparator
+        self.init(keyPath, order: order)
+    }
+
+    public init(
+        _ keyPath: KeyPath<Compared, String?>,
+        comparator: String.StandardComparator,
+        order: SortOrder = .forward
+    ) {
+        _ = comparator
+        self.propertyName = nil
+        self.order = order
+        self.comparator = { lhs, rhs in
+            let lv = lhs[keyPath: keyPath] ?? ""
+            let rv = rhs[keyPath: keyPath] ?? ""
+            if lv == rv { return .orderedSame }
+            let asc = lv < rv
+            if order == .forward {
+                return asc ? .orderedAscending : .orderedDescending
+            } else {
+                return asc ? .orderedDescending : .orderedAscending
+            }
+        }
+    }
+
     public func compare(_ lhs: Compared, _ rhs: Compared) -> ComparisonResult {
         comparator(lhs, rhs)
     }
@@ -594,6 +624,7 @@ public final class ModelContext: @unchecked Sendable {
     public func insert<T: PersistentModel>(_ model: T) {
         model.modelContext = self
         trackedModels[model.persistentModelID] = model
+        container.storeTrackedModel(model)
         if autosaveEnabled {
             _ = persistModel(model)
         }
@@ -606,6 +637,7 @@ public final class ModelContext: @unchecked Sendable {
 
     public func delete(id persistentID: PersistentIdentifier) {
         trackedModels.removeValue(forKey: persistentID)
+        container.removeTrackedModel(id: persistentID)
         _ = SwiftDataHostBridge.exec([
             "op": "delete",
             "entity": persistentID.entityName,
@@ -688,9 +720,16 @@ public final class ModelContext: @unchecked Sendable {
             let rowEntity = (row["entity"] as? String) ?? entity
             let props = row["properties"] as? [String: Any] ?? [:]
             let pid = PersistentIdentifier(entityName: rowEntity, id: rowId)
-            let instance = T(openPeachPersistentID: pid, openPeachProperties: props)
-            instance.modelContext = self
-            trackedModels[pid] = instance
+            let instance: T
+            if let existing = (trackedModels[pid] as? T) ?? (container.trackedModel(id: pid) as? T) {
+                instance = existing
+                trackedModels[pid] = existing
+            } else {
+                instance = T(openPeachPersistentID: pid, openPeachProperties: props)
+                instance.modelContext = self
+                trackedModels[pid] = instance
+                container.storeTrackedModel(instance)
+            }
             results.append(instance)
         }
 
@@ -724,6 +763,27 @@ public final class ModelContext: @unchecked Sendable {
 
 public final class ModelContainer: @unchecked Sendable {
     public nonisolated(unsafe) static var activeMainContext: ModelContext?
+
+    private let identityLock = NSLock()
+    private var identityMap: [PersistentIdentifier: any PersistentModel] = [:]
+
+    internal func storeTrackedModel(_ model: any PersistentModel) {
+        identityLock.lock()
+        defer { identityLock.unlock() }
+        identityMap[model.persistentModelID] = model
+    }
+
+    internal func removeTrackedModel(id: PersistentIdentifier) {
+        identityLock.lock()
+        defer { identityLock.unlock() }
+        identityMap.removeValue(forKey: id)
+    }
+
+    internal func trackedModel(id: PersistentIdentifier) -> (any PersistentModel)? {
+        identityLock.lock()
+        defer { identityLock.unlock() }
+        return identityMap[id]
+    }
 
     public let schema: Schema
     public let modelTypes: [any PersistentModel.Type]
@@ -927,5 +987,28 @@ public extension Scene {
             configurations: [ModelConfiguration(isStoredInMemoryOnly: inMemory)]
         )
         return ModelContainerScene(content: self, container: container)
+    }
+}
+
+public protocol ModelExecutor: AnyObject, Sendable {
+    var modelContext: ModelContext { get }
+}
+
+public final class DefaultSerialModelExecutor: ModelExecutor, @unchecked Sendable {
+    public let modelContext: ModelContext
+
+    public init(modelContext: ModelContext) {
+        self.modelContext = modelContext
+    }
+}
+
+public protocol ModelActor: Actor {
+    nonisolated var modelExecutor: any ModelExecutor { get }
+    nonisolated var modelContainer: ModelContainer { get }
+}
+
+public extension ModelActor {
+    var modelContext: ModelContext {
+        modelExecutor.modelContext
     }
 }

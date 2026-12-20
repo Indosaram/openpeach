@@ -513,18 +513,25 @@ internal struct _RenderedNode {
 // MARK: - Dynamic Property Binding
 
 @MainActor
-internal func _bindDynamicProperties(of value: Any, context: _OpenPeachRenderContext) {
+internal func _bindDynamicProperties(
+    of value: Any,
+    context: _OpenPeachRenderContext,
+    keyPrefix: String? = nil
+) {
     let mirror = Mirror(reflecting: value)
-    let basePath = context.structuralID.pathKey
+    let basePath = keyPrefix ?? context.structuralID.pathKey
     for (idx, child) in mirror.children.enumerated() {
+        let label = child.label ?? "p\(idx)"
+        let childKey = "\(basePath).\(label)"
         if let prop = child.value as? _OpenPeachDynamicProperty {
-            let label = child.label ?? "p\(idx)"
             prop._bind(
                 store: context.stateStore,
-                key: "\(basePath).\(label)",
+                key: childKey,
                 environment: context.environment,
                 onInvalidate: context.onInvalidate
             )
+        } else if child.value is any DynamicProperty {
+            _bindDynamicProperties(of: child.value, context: context, keyPrefix: childKey)
         }
     }
 }
@@ -3503,6 +3510,10 @@ open class UIHostingController<Content: View>: UIViewController {
         self.hostingView._hostingController = self
     }
 
+    public override init() {
+        fatalError("UIHostingController requires init(rootView:)")
+    }
+
     open override func loadView() {
         view = hostingView
     }
@@ -3523,12 +3534,70 @@ open class UIHostingController<Content: View>: UIViewController {
 @MainActor
 internal protocol _OpenPeachSceneMountable {
     func _makeRootViewController() -> UIViewController
+    func _extractRootView() -> AnyView
 }
 
 extension WindowGroup: _OpenPeachSceneMountable {
     @MainActor
+    internal func _extractRootView() -> AnyView {
+        AnyView(content())
+    }
+
+    @MainActor
     internal func _makeRootViewController() -> UIViewController {
         UIHostingController(rootView: content())
+    }
+}
+
+@MainActor
+internal func _extractSwiftUISceneRootView<S: Scene>(_ scene: S) -> AnyView {
+    if let mountable = scene as? any _OpenPeachSceneMountable {
+        return mountable._extractRootView()
+    }
+    if S.Body.self != Never.self {
+        return _extractSwiftUISceneRootView(scene.body)
+    }
+    return AnyView(EmptyView())
+}
+
+public struct _OpenPeachEnvironmentScene<Base: Scene>: Scene, _OpenPeachSceneMountable {
+    public typealias Body = Never
+    internal let base: Base
+    internal let transform: @MainActor (AnyView) -> AnyView
+
+    public var body: Never { fatalError("_OpenPeachEnvironmentScene is a primitive scene") }
+
+    @MainActor
+    internal func _extractRootView() -> AnyView {
+        transform(_extractSwiftUISceneRootView(base))
+    }
+
+    @MainActor
+    internal func _makeRootViewController() -> UIViewController {
+        UIHostingController(rootView: _extractRootView())
+    }
+}
+
+public extension Scene {
+    func environment<V>(
+        _ keyPath: WritableKeyPath<EnvironmentValues, V>,
+        _ value: V
+    ) -> _OpenPeachEnvironmentScene<Self> {
+        _OpenPeachEnvironmentScene(base: self) { view in
+            AnyView(view.environment(keyPath, value))
+        }
+    }
+
+    func environment<T: AnyObject & Observable>(_ object: T?) -> _OpenPeachEnvironmentScene<Self> {
+        _OpenPeachEnvironmentScene(base: self) { view in
+            AnyView(view.environment(object))
+        }
+    }
+
+    func environmentObject<T: ObservableObject>(_ object: T) -> _OpenPeachEnvironmentScene<Self> {
+        _OpenPeachEnvironmentScene(base: self) { view in
+            AnyView(view.environmentObject(object))
+        }
     }
 }
 

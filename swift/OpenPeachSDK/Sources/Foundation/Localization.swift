@@ -134,6 +134,10 @@ extension String {
     }
 }
 
+public extension String.StandardComparator {
+    static var localizedStandard: String.StandardComparator { .lexical }
+}
+
 public struct LocalizedStringResource: ExpressibleByStringLiteral, ExpressibleByStringInterpolation, Equatable, Hashable, Sendable {
     public enum BundleDescription: Equatable, Hashable, @unchecked Sendable {
         case main
@@ -192,6 +196,20 @@ public struct LocalizedStringResource: ExpressibleByStringLiteral, ExpressibleBy
         self.table = nil
         self.locale = .current
         self.bundle = .main
+    }
+
+    @_disfavoredOverload
+    public init(
+        _ keyAndValue: String,
+        table: String? = nil,
+        locale: Locale = .current,
+        bundle: BundleDescription = .main
+    ) {
+        self.key = keyAndValue
+        self.defaultValue = String.LocalizationValue(keyAndValue)
+        self.table = table
+        self.locale = locale
+        self.bundle = bundle
     }
 
     public init(stringInterpolation: String.LocalizationValue.StringInterpolation) {
@@ -284,6 +302,24 @@ open class HTTPURLResponse: URLResponse, @unchecked Sendable {
     }
 }
 
+open class URLSessionTask: @unchecked Sendable {
+    public init() {}
+    open func resume() {}
+    open func cancel() {}
+    open func suspend() {}
+}
+
+open class URLSessionDataTask: URLSessionTask {
+    private let _onResume: (() -> Void)?
+    public init(onResume: (() -> Void)? = nil) {
+        self._onResume = onResume
+        super.init()
+    }
+    open override func resume() {
+        _onResume?()
+    }
+}
+
 public final class URLSession: @unchecked Sendable {
     public static let shared = URLSession()
 
@@ -299,6 +335,24 @@ public final class URLSession: @unchecked Sendable {
 
     public func upload(for request: URLRequest, from bodyData: Data) async throws -> (Data, URLResponse) {
         (bodyData, URLResponse(url: request.url))
+    }
+
+    public func dataTask(
+        with url: URL,
+        completionHandler: @escaping @Sendable (Data?, URLResponse?, Error?) -> Void
+    ) -> URLSessionDataTask {
+        URLSessionDataTask {
+            completionHandler(Data(), URLResponse(url: url), nil)
+        }
+    }
+
+    public func dataTask(
+        with request: URLRequest,
+        completionHandler: @escaping @Sendable (Data?, URLResponse?, Error?) -> Void
+    ) -> URLSessionDataTask {
+        URLSessionDataTask {
+            completionHandler(Data(), URLResponse(url: request.url), nil)
+        }
     }
 }
 
@@ -320,3 +374,91 @@ public extension AttributeDynamicLookup {
         self[T.self]
     }
 }
+
+#if os(WASI)
+public struct DispatchTime: Equatable, Comparable, Sendable {
+    public let uptimeNanoseconds: UInt64
+
+    public init(uptimeNanoseconds: UInt64) {
+        self.uptimeNanoseconds = uptimeNanoseconds
+    }
+
+    public static func now() -> DispatchTime {
+        DispatchTime(uptimeNanoseconds: 0)
+    }
+
+    public static func < (lhs: DispatchTime, rhs: DispatchTime) -> Bool {
+        lhs.uptimeNanoseconds < rhs.uptimeNanoseconds
+    }
+
+    public static func + (lhs: DispatchTime, rhs: Double) -> DispatchTime {
+        let delta = rhs > 0 ? UInt64(rhs * 1_000_000_000) : 0
+        return DispatchTime(uptimeNanoseconds: lhs.uptimeNanoseconds &+ delta)
+    }
+
+    public static func + (lhs: DispatchTime, rhs: DispatchTimeInterval) -> DispatchTime {
+        let delta: UInt64
+        switch rhs {
+        case .seconds(let v): delta = v > 0 ? UInt64(v) * 1_000_000_000 : 0
+        case .milliseconds(let v): delta = v > 0 ? UInt64(v) * 1_000_000 : 0
+        case .microseconds(let v): delta = v > 0 ? UInt64(v) * 1_000 : 0
+        case .nanoseconds(let v): delta = v > 0 ? UInt64(v) : 0
+        case .never: delta = .max
+        }
+        return DispatchTime(uptimeNanoseconds: lhs.uptimeNanoseconds &+ delta)
+    }
+}
+
+public enum DispatchTimeInterval: Equatable, Sendable {
+    case seconds(Int)
+    case milliseconds(Int)
+    case microseconds(Int)
+    case nanoseconds(Int)
+    case never
+}
+
+public final class DispatchQueue: @unchecked Sendable {
+    public static let main = DispatchQueue(label: "com.apple.main-thread")
+    public let label: String
+
+    public init(label: String) {
+        self.label = label
+    }
+
+    public static func global(qos: Int = 0) -> DispatchQueue {
+        _ = qos
+        return main
+    }
+
+    public func async(execute work: @escaping @Sendable () -> Void) {
+        work()
+    }
+
+    public func asyncAfter(deadline: DispatchTime, execute work: @escaping @Sendable () -> Void) {
+        _ = (deadline, work)
+    }
+}
+#endif
+
+#if os(WASI)
+public final class ListFormatter: @unchecked Sendable {
+    public var locale: Locale = .current
+
+    public init() {}
+
+    public func string(from items: [Any]) -> String? {
+        Self.localizedString(byJoining: items.map { String(describing: $0) })
+    }
+
+    public static func localizedString(byJoining strings: [String]) -> String {
+        switch strings.count {
+        case 0: return ""
+        case 1: return strings[0]
+        case 2: return "\(strings[0]) and \(strings[1])"
+        default:
+            let head = strings.dropLast().joined(separator: ", ")
+            return "\(head), and \(strings[strings.count - 1])"
+        }
+    }
+}
+#endif
