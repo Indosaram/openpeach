@@ -35,7 +35,9 @@ export function buildCapacitorBridgeShimScript(opts: CapacitorBridgeShimOptions)
   window.__OPENPEACH_CAPACITOR_SHIM__ = true;
 
   // Lock document.baseURI to the initial app mount directory so SPA history.pushState
-  // route changes (e.g. /os/login) do not break relative ./assets/ chunk or font URLs.
+  // route changes (e.g. /os/login) do not break relative ./assets/ chunk or font URLs,
+  // and normalize the initial iframe mount path (.../app/index.html) to '/' so
+  // Vue Router / React Router / Angular Router match root routes as on capacitor://localhost/.
   try {
     if (typeof document !== 'undefined' && document.head && typeof location !== 'undefined') {
       var resolvedBase = new URL('./', location.href).href;
@@ -45,6 +47,81 @@ export function buildCapacitorBridgeShimScript(opts: CapacitorBridgeShimOptions)
         document.head.insertBefore(baseEl, document.head.firstChild);
       }
       baseEl.setAttribute('href', resolvedBase);
+      if (
+        typeof history !== 'undefined' &&
+        typeof history.replaceState === 'function' &&
+        /\\/(?:app|__capacitor_app__)\\/index\\.html$/.test(location.pathname)
+      ) {
+        history.replaceState(history.state, '', '/' + (location.search || '') + (location.hash || ''));
+      }
+
+      // Rewrite root-absolute URLs ('/assets/...', origin + '/assets/...') inside fetch, XHR,
+      // and dynamically appended <link>/<script> elements so Capacitor apps hosted under a
+      // preview subpath (e.g. /previews/<id>/app/) resolve local assets as if at origin root.
+      var appOrigin = location.origin;
+      var basePath = new URL(resolvedBase).pathname;
+      if (basePath && basePath !== '/') {
+        var rewriteAppUrl = function (raw) {
+          if (typeof raw !== 'string' || !raw) return raw;
+          if (raw.charAt(0) === '/' && raw.charAt(1) !== '/') {
+            if (raw.indexOf(basePath) === 0) return raw;
+            return resolvedBase + raw.slice(1);
+          }
+          if (appOrigin && raw.indexOf(appOrigin + '/') === 0 && raw.indexOf(resolvedBase) !== 0) {
+            return resolvedBase + raw.slice(appOrigin.length + 1);
+          }
+          return raw;
+        };
+
+        if (typeof window.fetch === 'function') {
+          var origFetch = window.fetch.bind(window);
+          window.fetch = function (input, init) {
+            if (typeof input === 'string') {
+              return origFetch(rewriteAppUrl(input), init);
+            }
+            if (input && typeof input === 'object' && typeof input.url === 'string') {
+              var nextUrl = rewriteAppUrl(input.url);
+              if (nextUrl !== input.url && typeof Request === 'function') {
+                return origFetch(new Request(nextUrl, input), init);
+              }
+            }
+            return origFetch(input, init);
+          };
+        }
+
+        if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
+          var origOpen = XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open = function (method, url) {
+            var args = Array.prototype.slice.call(arguments);
+            if (typeof url === 'string') args[1] = rewriteAppUrl(url);
+            return origOpen.apply(this, args);
+          };
+        }
+
+        var patchNodeUrl = function (node) {
+          if (!node || node.nodeType !== 1) return;
+          var tag = node.tagName;
+          if (tag === 'LINK' && typeof node.href === 'string') {
+            var nh = rewriteAppUrl(node.href);
+            if (nh !== node.href) node.href = nh;
+          } else if ((tag === 'SCRIPT' || tag === 'IMG') && typeof node.src === 'string') {
+            var ns = rewriteAppUrl(node.src);
+            if (ns !== node.src) node.src = ns;
+          }
+        };
+        if (typeof Node !== 'undefined' && Node.prototype) {
+          var origAppend = Node.prototype.appendChild;
+          Node.prototype.appendChild = function (child) {
+            patchNodeUrl(child);
+            return origAppend.call(this, child);
+          };
+          var origInsert = Node.prototype.insertBefore;
+          Node.prototype.insertBefore = function (child, ref) {
+            patchNodeUrl(child);
+            return origInsert.call(this, child, ref);
+          };
+        }
+      }
     }
   } catch (_) {}
 

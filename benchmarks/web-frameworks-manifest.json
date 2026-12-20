@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "apps": [
+    {
+      "id": "cap-ionic-react-conference",
+      "name": "Ionic React Conference App",
+      "tier": "core",
+      "platform": "capacitor",
+      "framework": "capacitor",
+      "repoUrl": "https://github.com/ionic-team/ionic-react-conference-app.git",
+      "commitSha": "f075a916b2aca099c92891cd6b386202431d071b",
+      "repoDir": "external-apps/web-frameworks/ionic-react-conference",
+      "appDir": "external-apps/web-frameworks/ionic-react-conference",
+      "buildWebCmd": ["bun", "run", "build"],
+      "license": "MIT"
+    },
+    {
+      "id": "cap-photo-gallery-react",
+      "name": "Ionic Capacitor Photo Gallery (React)",
+      "tier": "core",
+      "platform": "capacitor",
+      "framework": "capacitor",
+      "repoUrl": "https://github.com/ionic-team/tutorial-photo-gallery-react.git",
+      "commitSha": "fb69e9a865b1148f3613d83e2d1c706941ecc925",
+      "repoDir": "external-apps/web-frameworks/photo-gallery-react",
+      "appDir": "external-apps/web-frameworks/photo-gallery-react",
+      "buildWebCmd": ["bun", "run", "build"],
+      "license": "MIT"
+    },
+    {
+      "id": "cap-photo-gallery-vue",
+      "name": "Ionic Capacitor Photo Gallery (Vue)",
+      "tier": "core",
+      "platform": "capacitor",
+      "framework": "capacitor",
+      "repoUrl": "https://github.com/ionic-team/tutorial-photo-gallery-vue.git",
+      "commitSha": "51dbff8225889bf79761c4dcbb9e14fb6d9fd8af",
+      "repoDir": "external-apps/web-frameworks/photo-gallery-vue",
+      "appDir": "external-apps/web-frameworks/photo-gallery-vue",
+      "buildWebCmd": ["bun", "run", "build"],
+      "license": "MIT"
+    },
+    {
+      "id": "cap-photo-gallery-angular",
+      "name": "Ionic Capacitor Photo Gallery (Angular)",
+      "tier": "core",
+      "platform": "capacitor",
+      "framework": "capacitor",
+      "repoUrl": "https://github.com/ionic-team/tutorial-photo-gallery-angular.git",
+      "commitSha": "3d032f5bcb3e72eaa2acd978389b78c9b0a39edc",
+      "repoDir": "external-apps/web-frameworks/photo-gallery-angular",
+      "appDir": "external-apps/web-frameworks/photo-gallery-angular",
+      "buildWebCmd": ["bun", "run", "build"],
+      "license": "MIT"
+    },
+    {
+      "id": "flutter-material-3-demo",
+      "name": "Flutter Official Material 3 Demo",
+      "tier": "core",
+      "platform": "flutter",
+      "framework": "flutter",
+      "repoUrl": "https://github.com/flutter/samples.git",
+      "commitSha": "dcaf555586f526911b0457ee7a0193308dda0024",
+      "repoDir": "external-apps/web-frameworks/flutter-samples",
+      "appDir": "external-apps/web-frameworks/flutter-samples/material_3_demo",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "id": "flutter-navigation-routing",
+      "name": "Flutter Official Navigation & Routing (GoRouter)",
+      "tier": "core",
+      "platform": "flutter",
+      "framework": "flutter",
+      "repoUrl": "https://github.com/flutter/samples.git",
+      "commitSha": "dcaf555586f526911b0457ee7a0193308dda0024",
+      "repoDir": "external-apps/web-frameworks/flutter-samples",
+      "appDir": "external-apps/web-frameworks/flutter-samples/navigation_and_routing",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "id": "flutter-form-app",
+      "name": "Flutter Official Form App",
+      "tier": "core",
+      "platform": "flutter",
+      "framework": "flutter",
+      "repoUrl": "https://github.com/flutter/samples.git",
+      "commitSha": "dcaf555586f526911b0457ee7a0193308dda0024",
+      "repoDir": "external-apps/web-frameworks/flutter-samples",
+      "appDir": "external-apps/web-frameworks/flutter-samples/form_app",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "id": "flutter-animations",
+      "name": "Flutter Official Animations Showcase",
+      "tier": "core",
+      "platform": "flutter",
+      "framework": "flutter",
+      "repoUrl": "https://github.com/flutter/samples.git",
+      "commitSha": "dcaf555586f526911b0457ee7a0193308dda0024",
+      "repoDir": "external-apps/web-frameworks/flutter-samples",
+      "appDir": "external-apps/web-frameworks/flutter-samples/animations",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "id": "flutter-cupertino-gallery",
+      "name": "Flutter Official Cupertino Gallery",
+      "tier": "core",
+      "platform": "flutter",
+      "framework": "flutter",
+      "repoUrl": "https://github.com/flutter/samples.git",
+      "commitSha": "dcaf555586f526911b0457ee7a0193308dda0024",
+      "repoDir": "external-apps/web-frameworks/flutter-samples",
+      "appDir": "external-apps/web-frameworks/flutter-samples/cupertino_gallery",
+      "license": "BSD-3-Clause"
+    }
+  ]
+}

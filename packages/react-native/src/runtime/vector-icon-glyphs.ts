@@ -407,7 +407,13 @@ export interface GeneratedVectorIconPackage {
   families: Record<string, { fonts: Record<string, string>; meta?: Record<string, string[]> }>;
 }
 
-const GENERATED_VECTOR_ICONS = join(import.meta.dir, 'generated/vector-icons');
+import { resolvePackageRoot } from '../../../core/src/package-paths.ts';
+
+const GENERATED_VECTOR_ICONS = (() => {
+  const local = join(import.meta.dir, 'generated/vector-icons');
+  if (existsSync(local)) return local;
+  return join(resolvePackageRoot(), 'packages/react-native/src/runtime/generated/vector-icons');
+})();
 const packageCache = new Map<string, GeneratedVectorIconPackage>();
 const fontCache = new Map<string, VectorIconFont>();
 

@@ -5,9 +5,10 @@
  * Node/Bun only (reads the packed shards from disk); bundle builders call it to embed just the
  * glyphs an app references.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { resolvePackageRoot } from '../../../../core/src/package-paths.ts';
 import type { SfSymbolGlyph } from '../sf-symbol-glyphs.ts';
 import { sourceStringLiterals } from '../vector-icon-glyphs.ts';
 
@@ -26,7 +27,11 @@ export interface SfSymbolSetInfo {
   shards: string[];
 }
 
-const ROOT = join(import.meta.dir, 'sf-symbols');
+const ROOT = (() => {
+  const local = join(import.meta.dir, 'sf-symbols');
+  if (existsSync(local)) return local;
+  return join(resolvePackageRoot(), 'packages/react-native/src/runtime/generated/sf-symbols');
+})();
 const infoCache = new Map<SfSymbolSet, SfSymbolSetInfo>();
 const shardCache = new Map<string, Record<string, [number, number, string]>>();
 let aliasCache: Record<string, string> | undefined;

@@ -47,6 +47,8 @@
     "serve": "bun packages/cli/src/cli.ts serve",
     "test": "bun test",
     "bench:ci": "bun test packages/qa/test/c4-sixteen-app-benchmark.test.ts",
+    "bench:preview": "bun benchmarks/run-preview-benchmark.ts",
+    "setup:web-frameworks": "bun benchmarks/setup-web-frameworks.ts --build-cap",
     "qa": "bun packages/cli/src/cli.ts test",
     "inspect": "bun packages/cli/src/cli.ts inspect",
     "test:swift": "swift test --package-path swift/OpenPeachSDK",
