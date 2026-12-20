@@ -577,6 +577,7 @@ export interface AccessibilityNode {
   label: string | null;
   value?: string;
   focused?: boolean;
+  interactive?: boolean;
   bounds: Rect;
   glassEffect?: GlassEffectDescriptor;
   children: AccessibilityNode[];
@@ -3463,6 +3464,9 @@ export interface AccessibilitySourceNode extends PresentedNodeLike {
   accessibilityRole?: string;
   accessibilityLabel?: string;
   focused?: boolean;
+  onPress?: unknown;
+  onChangeText?: unknown;
+  interactive?: boolean;
   glassEffect?: GlassEffectDescriptor;
   children?: readonly AccessibilitySourceNode[];
 }
@@ -3478,14 +3482,28 @@ function buildAccessibilityNode(
   if (!node) return null;
   const vis = getVisualRectWithAncestors(node, parentMatrix);
   const childMatrix = composeNodeTransform(node, parentMatrix);
+  const role = node.accessibilityRole ?? inferRole(node.type);
+  const isInteractive = Boolean(
+    node.interactive ||
+      typeof node.onPress === 'function' ||
+      typeof node.onChangeText === 'function' ||
+      node.type === 'Button' ||
+      node.type === 'TextInput' ||
+      role === 'button' ||
+      role === 'tab' ||
+      role === 'link' ||
+      role === 'switch' ||
+      role === 'checkbox'
+  );
 
   return {
     type: node.type,
     testID: node.testID ?? null,
-    role: node.accessibilityRole ?? inferRole(node.type),
+    role,
     label: node.accessibilityLabel ?? node.text ?? node.placeholder ?? null,
     value: node.type === 'TextInput' ? (node.text ?? '') : undefined,
     ...(node.focused ? { focused: true } : {}),
+    ...(isInteractive ? { interactive: true } : {}),
     bounds: {
       x: Math.round(vis.x),
       y: Math.round(vis.y),

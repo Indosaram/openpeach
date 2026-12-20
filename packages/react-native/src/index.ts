@@ -812,6 +812,23 @@ export function StatusBar(props: { barStyle?: StatusBarStyle } & Record<string, 
 StatusBar.setBarStyle = (style: StatusBarStyle): void => {
   statusBarDefaultBarStyle = style;
 };
+StatusBar.setHidden = (_hidden: boolean, _animation?: string): void => {};
+StatusBar.setBackgroundColor = (_color: string, _animated?: boolean): void => {};
+StatusBar.setTranslucent = (_translucent: boolean): void => {};
+StatusBar.setNetworkActivityIndicatorVisible = (_visible: boolean): void => {};
+StatusBar.currentHeight = 47;
+
+export function getDevServer(): {
+  url: string;
+  fullBundleUrl: string | null;
+  bundleLoadedFromServer: boolean;
+} {
+  return {
+    url: 'data:text/plain,',
+    fullBundleUrl: null,
+    bundleLoadedFromServer: false,
+  };
+}
 
 /**
  * The status bar content style the app asked for ('light-content' -> 'light', 'dark-content' ->
@@ -2961,6 +2978,7 @@ export default {
   View,
   SafeAreaView,
   StatusBar,
+  getDevServer,
   ActivityIndicator,
   RefreshControl,
   KeyboardAvoidingView,

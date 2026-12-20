@@ -3510,7 +3510,7 @@ open class UIHostingController<Content: View>: UIViewController {
         self.hostingView._hostingController = self
     }
 
-    public override init() {
+    public required init() {
         fatalError("UIHostingController requires init(rootView:)")
     }
 

@@ -137,7 +137,7 @@ function measureDirSizes(dir: string): { fileCount: number; totalBytes: number; 
         const buf = fs.readFileSync(full);
         totalBytes += buf.byteLength;
         const ext = path.extname(entry.name).toLowerCase();
-        if (['.js', '.mjs', '.css', '.html', '.wasm', '.json', '.svg'].includes(ext)) {
+        if (['.js', '.mjs', '.css', '.html', '.wasm', '.json', '.svg', '.ttf', '.otf', '.xml', '.txt'].includes(ext)) {
           gzipBytes += zlib.gzipSync(buf, { level: 6 }).byteLength;
         } else {
           gzipBytes += buf.byteLength;
@@ -176,10 +176,18 @@ class CdpClient {
     this.handlers.set(method, list);
   }
 
-  send(method: string, params: Record<string, unknown> = {}): Promise<any> {
+  send(method: string, params: Record<string, unknown> = {}, timeoutMs = 12000): Promise<any> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -200,7 +208,9 @@ class CdpClient {
 async function verifyInHeadlessChrome(
   distDir: string,
   mountPath: string,
-  framework: BenchFramework
+  framework: BenchFramework,
+  sharedAssetsDir?: string,
+  sharedAssetsUrl = '/_openpeach_shared/'
 ): Promise<{
   ok: boolean;
   fmfMs: number | null;
@@ -212,18 +222,27 @@ async function verifyInHeadlessChrome(
   failureReason?: string;
 }> {
   const normMount = mountPath.endsWith('/') ? mountPath : `${mountPath}/`;
+  const normShared = sharedAssetsUrl.endsWith('/') ? sharedAssetsUrl : `${sharedAssetsUrl}/`;
   const server = Bun.serve({
     port: 0,
     hostname: '127.0.0.1',
     fetch(req) {
       const url = new URL(req.url);
       let rel = url.pathname;
-      if (rel.startsWith(normMount)) rel = rel.slice(normMount.length);
-      else if (rel === normMount.slice(0, -1)) rel = '';
-      else return new Response('Not Found', { status: 404 });
+      let rootDir = distDir;
+      if (sharedAssetsDir && rel.startsWith(normShared)) {
+        rootDir = sharedAssetsDir;
+        rel = rel.slice(normShared.length);
+      } else if (rel.startsWith(normMount)) {
+        rel = rel.slice(normMount.length);
+      } else if (rel === normMount.slice(0, -1)) {
+        rel = '';
+      } else {
+        return new Response('Not Found', { status: 404 });
+      }
       if (!rel || rel.endsWith('/')) rel = `${rel}index.html`;
-      const abs = path.resolve(distDir, rel);
-      if (!abs.startsWith(path.resolve(distDir)) || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
+      const abs = path.resolve(rootDir, rel);
+      if (!abs.startsWith(path.resolve(rootDir)) || !fs.existsSync(abs) || fs.statSync(abs).isDirectory()) {
         return new Response('Not Found', { status: 404 });
       }
       const ext = path.extname(abs).toLowerCase();
@@ -318,6 +337,9 @@ async function verifyInHeadlessChrome(
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
+    cdp.on('Page.javascriptDialogOpening', () => {
+      cdp.send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+    });
 
     const navStart = performance.now();
     await cdp.send('Page.navigate', { url: `${originPrefix}${normMount}` });
@@ -328,40 +350,92 @@ async function verifyInHeadlessChrome(
     let initialOk = false;
 
     if (framework === 'react-native' || framework === 'swiftui') {
+      const readSceneTreeExpr = `(() => {
+        const canvas = document.querySelector('#sim-canvas');
+        const a11y = document.querySelector('#a11y-tree');
+        const txt = a11y ? (a11y.textContent || '').trim() : '';
+        const targets = [];
+        const fallbackTargets = [];
+        const textSnippets = [];
+        const seenText = new Set();
+        let logicalW = 0;
+        let logicalH = 0;
+        const INTERACTIVE_ROLES = new Set([
+          'button', 'tab', 'link', 'switch', 'checkbox', 'menuitem',
+          'radio', 'slider', 'textbox', 'searchbox', 'combobox', 'adjustable'
+        ]);
+        const INTERACTIVE_TYPES = new Set([
+          'button', 'pressable', 'touchable', 'switch', 'input', 'slider'
+        ]);
+        const firstDescendantLabel = (node) => {
+          if (!node || typeof node !== 'object') return '';
+          const own = String(node.label || node.accessibilityLabel || node.text || '').trim();
+          if (own) return own;
+          if (Array.isArray(node.children)) {
+            for (const c of node.children) {
+              const found = firstDescendantLabel(c);
+              if (found) return found;
+            }
+          }
+          return '';
+        };
+        if (txt.startsWith('{') || txt.startsWith('[')) {
+          try {
+            const parsed = JSON.parse(txt);
+            const rootBounds = parsed && parsed.bounds;
+            if (rootBounds && rootBounds.width > 0 && rootBounds.height > 0) {
+              logicalW = rootBounds.width;
+              logicalH = rootBounds.height;
+            }
+            const walk = (n) => {
+              if (!n || typeof n !== 'object') return;
+              if (Array.isArray(n)) { n.forEach(walk); return; }
+              const ownLbl = String(n.label || n.accessibilityLabel || n.text || '').trim().replace(/\\s+/g, ' ');
+              if (ownLbl && !seenText.has(ownLbl) && textSnippets.length < 8) {
+                seenText.add(ownLbl);
+                textSnippets.push(ownLbl.slice(0, 32));
+              }
+              const f = n.bounds || n.frame || n.rect;
+              const role = String(n.role || '').toLowerCase();
+              const typ = String(n.type || '').toLowerCase();
+              const isInteractive = Boolean(
+                n.interactive || n.onPress || INTERACTIVE_ROLES.has(role) || INTERACTIVE_TYPES.has(typ)
+              );
+              if (f && f.width >= 12 && f.height >= 12) {
+                const cx = f.x + f.width / 2;
+                const cy = f.y + f.height / 2;
+                const inBounds = (!logicalW || (cx >= 2 && cx <= logicalW - 2)) && (!logicalH || (cy >= 2 && cy <= logicalH - 2));
+                if (inBounds && isInteractive) {
+                  const lbl = (ownLbl || firstDescendantLabel(n) || n.testID || role || typ || 'control').trim().replace(/\\s+/g, ' ').slice(0, 36);
+                  targets.push({ key: lbl + '@' + Math.round(cx) + ',' + Math.round(cy), label: lbl, cx, cy });
+                } else if (inBounds && ownLbl && cy >= 64 && f.height <= 96 && f.width <= (logicalW || 500) * 0.95) {
+                  const lbl = ownLbl.slice(0, 36);
+                  fallbackTargets.push({ key: lbl + '@' + Math.round(cx) + ',' + Math.round(cy), label: lbl, cx, cy });
+                }
+              }
+              if (Array.isArray(n.children)) n.children.forEach(walk);
+            };
+            walk(parsed);
+          } catch {}
+        }
+        const rect = canvas ? canvas.getBoundingClientRect() : null;
+        const isEmpty = txt.includes('static-rn-empty');
+        const effectiveTargets = targets.length > 0 ? targets : (${JSON.stringify(framework)} === 'swiftui' ? fallbackTargets : []);
+        return {
+          w: canvas ? canvas.width : 0,
+          h: canvas ? canvas.height : 0,
+          logicalW: logicalW || (canvas ? canvas.width : 0),
+          logicalH: logicalH || (canvas ? canvas.height : 0),
+          a11yLen: txt.length,
+          isEmpty,
+          sample: textSnippets.join(' · ').slice(0, 100) || txt.slice(0, 100),
+          rect: rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height } : null,
+          targets: effectiveTargets.slice(0, 16),
+        };
+      })()`;
       let info: any = {};
       for (let i = 0; i < 24; i++) {
-        info = await cdp.eval(`(() => {
-          const canvas = document.querySelector('#sim-canvas');
-          const a11y = document.querySelector('#a11y-tree');
-          const txt = a11y ? (a11y.textContent || '').trim() : '';
-          let targets = [];
-          if (txt.startsWith('{') || txt.startsWith('[')) {
-            try {
-              const walk = (n) => {
-                if (!n || typeof n !== 'object') return;
-                if (Array.isArray(n)) { n.forEach(walk); return; }
-                const lbl = (n.accessibilityLabel || n.text || '').trim();
-                const f = n.frame || n.rect;
-                if (lbl && f && f.width > 8 && f.height > 8 && (n.interactive || n.onPress || n.role === 'button' || n.role === 'tab' || n.role === 'link')) {
-                  targets.push({ label: lbl.slice(0, 32), cx: f.x + f.width / 2, cy: f.y + f.height / 2 });
-                }
-                if (Array.isArray(n.children)) n.children.forEach(walk);
-              };
-              walk(JSON.parse(txt));
-            } catch {}
-          }
-          const rect = canvas ? canvas.getBoundingClientRect() : null;
-          const isEmpty = txt.includes('static-rn-empty');
-          return {
-            w: canvas ? canvas.width : 0,
-            h: canvas ? canvas.height : 0,
-            a11yLen: txt.length,
-            isEmpty,
-            sample: txt.slice(0, 100),
-            rect: rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height } : null,
-            targets: targets.slice(0, 8),
-          };
-        })()`);
+        info = await cdp.eval(readSceneTreeExpr);
         if (info.w > 0 && info.a11yLen > 20 && !info.isEmpty) {
           fmfMs = Math.round(performance.now() - navStart);
           initialOk = true;
@@ -372,20 +446,22 @@ async function verifyInHeadlessChrome(
       sample = info.sample || '';
       if (initialOk) {
         pagesVisited = 1;
-        if (info.rect && info.w > 0 && (info.targets || []).length > 0) {
-          const scaleX = info.rect.width / info.w;
-          const scaleY = info.rect.height / info.h;
-          const seen = new Set<string>();
-          for (const t of info.targets.slice(0, 6)) {
-            if (seen.has(t.label)) continue;
-            seen.add(t.label);
-            const px = info.rect.left + t.cx * scaleX;
-            const py = info.rect.top + t.cy * scaleY;
-            await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 1 });
-            await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 1 });
-            await Bun.sleep(300);
-            pagesVisited += 1;
-          }
+        const clickedKeys = new Set<string>();
+        let current = info;
+        for (let step = 0; step < 5; step++) {
+          if (!current.rect || !current.logicalW || !current.logicalH) break;
+          const nextTarget = (current.targets || []).find((t: any) => !clickedKeys.has(t.key));
+          if (!nextTarget) break;
+          clickedKeys.add(nextTarget.key);
+          const scaleX = current.rect.width / current.logicalW;
+          const scaleY = current.rect.height / current.logicalH;
+          const px = current.rect.left + nextTarget.cx * scaleX;
+          const py = current.rect.top + nextTarget.cy * scaleY;
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 1 });
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 1 });
+          await Bun.sleep(350);
+          pagesVisited += 1;
+          current = await cdp.eval(readSceneTreeExpr);
         }
       }
     } else if (framework === 'capacitor') {
@@ -640,7 +716,10 @@ async function main() {
     for (const r of prev.results || []) existingById.set(r.id, r);
   }
 
+  const sharedAssetsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-bench-shared-'));
+  const sharedAssetsUrl = '/_openpeach_shared/';
   const runResults: AppBenchmarkResult[] = [];
+  try {
   for (const app of selected) {
     const absAppDir = path.join(repoRoot, app.appDir);
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `op-bench-${app.id}-`));
@@ -656,7 +735,22 @@ async function main() {
         if (fs.existsSync(candidate)) extraNodeModules.push(candidate);
       }
       const buildProc = Bun.spawnSync(
-        ['bun', cliEntry, 'build', absAppDir, '--out', outDir, '--base-url', mountPath, '--preview-id', app.id],
+        [
+          'bun',
+          cliEntry,
+          'build',
+          absAppDir,
+          '--out',
+          outDir,
+          '--base-url',
+          mountPath,
+          '--preview-id',
+          app.id,
+          '--shared-assets-dir',
+          sharedAssetsDir,
+          '--shared-assets-url',
+          sharedAssetsUrl,
+        ],
         {
           cwd: repoRoot,
           env: {
@@ -703,7 +797,13 @@ async function main() {
       }
 
       const sizes = measureDirSizes(outDir);
-      const chromeRes = await verifyInHeadlessChrome(outDir, mountPath, app.framework);
+      const chromeRes = await verifyInHeadlessChrome(
+        outDir,
+        mountPath,
+        app.framework,
+        sharedAssetsDir,
+        sharedAssetsUrl
+      );
       const result: AppBenchmarkResult = {
         id: app.id,
         name: app.name,
@@ -762,6 +862,9 @@ async function main() {
     } finally {
       fs.rmSync(outDir, { recursive: true, force: true });
     }
+  }
+  } finally {
+    fs.rmSync(sharedAssetsDir, { recursive: true, force: true });
   }
 
   for (const r of runResults) existingById.set(r.id, r);

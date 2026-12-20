@@ -39,7 +39,7 @@ open class UIViewController: UIResponder, UITraitEnvironment {
         }
     }
 
-    public override init() {
+    public required override init() {
         super.init()
     }
 

@@ -5001,8 +5001,19 @@ async function installBrowserSkiaTextMeasurer(): Promise<void> {
   const staticConfig = rawConfig && rawConfig.mode === 'static' ? rawConfig : null;
   const rawBase = (staticConfig && typeof staticConfig.baseUrl === 'string' && staticConfig.baseUrl.trim()) || '/';
   const baseHref = new URL(rawBase.endsWith('/') ? rawBase : `${rawBase}/`, location.href).href;
-  const resolveAsset = (relPath: string) => new URL(relPath.replace(/^\.?\/+/, ''), baseHref).href;
+  const resolveAsset = (relPath: string) => {
+    const str = String(relPath || '');
+    if (/^(?:https?:|data:|blob:)/.test(str)) return str;
+    if (str.startsWith('/')) return new URL(str, baseHref).href;
+    return new URL(str.replace(/^\.\//, ''), baseHref).href;
+  };
   const assets = staticConfig?.assets ?? {};
+  const configuredFonts: string[] = Array.isArray(assets.fonts) ? assets.fonts : [];
+  const resolveFontAsset = (fallbackRel: string) => {
+    const baseName = fallbackRel.split('/').pop() || fallbackRel;
+    const matched = configuredFonts.find((f) => typeof f === 'string' && f.endsWith(`/${baseName}`) || f === baseName);
+    return resolveAsset(matched || fallbackRel);
+  };
 
   if (typeof (globalThis as any).CanvasKitInit !== 'function') {
     await loadStaticScript(resolveAsset(assets.canvaskitJsUrl || 'canvaskit/canvaskit.js'));
@@ -5018,7 +5029,7 @@ async function installBrowserSkiaTextMeasurer(): Promise<void> {
   let loadedFont = false;
   for (const group of BROWSER_FONT_GROUPS) {
     for (const file of group.files) {
-      const resp = await fetch(resolveAsset(file)).catch(() => null);
+      const resp = await fetch(resolveFontAsset(file)).catch(() => null);
       if (!resp || !resp.ok) continue;
       const buf = await resp.arrayBuffer();
       if (buf.byteLength === 0) continue;

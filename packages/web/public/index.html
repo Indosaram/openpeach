@@ -2953,8 +2953,10 @@
 
     function resolveStaticAssetUrl(relPath) {
       if (!relPath) return relPath;
-      if (/^(?:https?:|data:|blob:)/.test(relPath)) return relPath;
-      const clean = String(relPath).replace(/^\.\//, '').replace(/^\/+/, '');
+      const str = String(relPath);
+      if (/^(?:https?:|data:|blob:)/.test(str)) return str;
+      if (str.startsWith('/')) return new URL(str, resolveStaticBaseHref()).href;
+      const clean = str.replace(/^\.\//, '');
       return new URL(clean, resolveStaticBaseHref()).href;
     }
 

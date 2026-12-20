@@ -64,8 +64,11 @@ function normalizeBaseUrl(rawBaseUrl) {
 }
 
 function resolveAssetUrl(relativePath, baseUrlOverride) {
-  const clean = String(relativePath || '').replace(/^\/+/, '');
+  const str = String(relativePath || '');
+  if (/^(?:https?:|data:|blob:)/.test(str)) return str;
   const base = normalizeBaseUrl(baseUrlOverride !== undefined ? baseUrlOverride : assetBaseUrl);
+  if (str.startsWith('/')) return new URL(str, base).href;
+  const clean = str.replace(/^\.\//, '');
   return new URL(clean, base).href;
 }
 
@@ -1077,9 +1080,19 @@ async function initSkia(targetCanvas) {
 
     const provider = ck.TypefaceFontProvider.Make();
     let loadedFont = false;
+    const configuredFonts = Array.isArray(assetOverrides && assetOverrides.fonts)
+      ? assetOverrides.fonts
+      : [];
+    const resolveFontUrl = (fallbackRel) => {
+      const baseName = fallbackRel.split('/').pop() || fallbackRel;
+      const matched = configuredFonts.find(
+        (f) => typeof f === 'string' && (f.endsWith('/' + baseName) || f === baseName)
+      );
+      return resolveAssetUrl(matched || fallbackRel);
+    };
     const fontGroups = [
       {
-        urls: [resolveAssetUrl('fonts/Inter-Variable.ttf'), resolveAssetUrl('fonts/SFNS.ttf')],
+        urls: [resolveFontUrl('fonts/Inter-Variable.ttf'), resolveFontUrl('fonts/SFNS.ttf')],
         families: [
           'SF Pro',
           'SF Pro Text',
@@ -1092,7 +1105,7 @@ async function initSkia(targetCanvas) {
         ],
       },
       {
-        urls: [resolveAssetUrl('fonts/JetBrainsMono-Variable.ttf'), resolveAssetUrl('fonts/SFNSMono.ttf')],
+        urls: [resolveFontUrl('fonts/JetBrainsMono-Variable.ttf'), resolveFontUrl('fonts/SFNSMono.ttf')],
         families: ['SF Mono', 'SFMono-Regular', 'JetBrains Mono', 'ui-monospace', 'monospace'],
       },
     ];

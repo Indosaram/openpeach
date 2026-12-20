@@ -75,7 +75,7 @@ import {
 } from '../../../react-native/src/bundler.ts';
 
 export const BUILD_USAGE =
-  'Usage: openpeach build <project-dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>]';
+  'Usage: openpeach build <project-dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--shared-assets-dir <dir> --shared-assets-url <url>]';
 
 export class StaticBuildError extends Error {
   readonly exitCode: number;
@@ -93,6 +93,8 @@ export interface ParsedBuildArgs {
   baseUrl: string;
   previewId: string;
   devicePreset: DevicePreset;
+  sharedAssetsDir?: string;
+  sharedAssetsUrl?: string;
 }
 
 export interface BuildStaticPreviewOptions {
@@ -102,6 +104,8 @@ export interface BuildStaticPreviewOptions {
   previewId?: string;
   device?: DevicePresetId | DevicePreset;
   workspaceRoot?: string;
+  sharedAssetsDir?: string;
+  sharedAssetsUrl?: string;
 }
 
 export interface StaticExportFileRecord {
@@ -263,7 +267,14 @@ export function parseFlagFromArgs(cliArgs: string[], flag: string): string | und
 
 export function parseBuildArgs(cliArgs: string[]): ParsedBuildArgs {
   let projectDir: string | undefined;
-  const valueFlags = new Set(['--out', '--base-url', '--preview-id', '--device']);
+  const valueFlags = new Set([
+    '--out',
+    '--base-url',
+    '--preview-id',
+    '--device',
+    '--shared-assets-dir',
+    '--shared-assets-url',
+  ]);
 
   for (let i = 0; i < cliArgs.length; i++) {
     const arg = cliArgs[i]!;
@@ -275,7 +286,9 @@ export function parseBuildArgs(cliArgs: string[]): ParsedBuildArgs {
       arg.startsWith('--out=') ||
       arg.startsWith('--base-url=') ||
       arg.startsWith('--preview-id=') ||
-      arg.startsWith('--device=')
+      arg.startsWith('--device=') ||
+      arg.startsWith('--shared-assets-dir=') ||
+      arg.startsWith('--shared-assets-url=')
     ) {
       continue;
     }
@@ -296,6 +309,15 @@ export function parseBuildArgs(cliArgs: string[]): ParsedBuildArgs {
   const rawPreviewId = parseFlagFromArgs(cliArgs, '--preview-id');
   const rawDevice = parseFlagFromArgs(cliArgs, '--device') ?? DEFAULT_DEVICE_PRESET_ID;
   const devicePreset = resolveDevicePreset(rawDevice);
+  const rawSharedDir = parseFlagFromArgs(cliArgs, '--shared-assets-dir');
+  const rawSharedUrl = parseFlagFromArgs(cliArgs, '--shared-assets-url');
+  if ((rawSharedDir && !rawSharedUrl) || (!rawSharedDir && rawSharedUrl)) {
+    throw new StaticBuildError(
+      `Both --shared-assets-dir and --shared-assets-url must be provided together.\n${BUILD_USAGE}`
+    );
+  }
+  const sharedAssetsDir = rawSharedDir ? path.resolve(rawSharedDir) : undefined;
+  const sharedAssetsUrl = rawSharedUrl ? normalizeBaseUrl(rawSharedUrl) : undefined;
 
   const resolvedProjectDir = path.resolve(projectDir);
   const outDir = outArg
@@ -313,6 +335,8 @@ export function parseBuildArgs(cliArgs: string[]): ParsedBuildArgs {
     baseUrl,
     previewId: derivedId,
     devicePreset,
+    ...(sharedAssetsDir ? { sharedAssetsDir } : {}),
+    ...(sharedAssetsUrl ? { sharedAssetsUrl } : {}),
   };
 }
 
@@ -345,6 +369,26 @@ function writeHashedFile(
     bytes: bytes.byteLength,
   });
   return relPath;
+}
+
+function writeSharedHashedFile(
+  sharedDir: string,
+  sharedUrlPrefix: string,
+  relDir: string,
+  baseName: string,
+  ext: string,
+  bytes: Uint8Array
+): string {
+  const fullHash = sha256Hex(bytes);
+  const hash8 = fullHash.slice(0, 8);
+  const fileName = `${baseName}.${hash8}${ext}`;
+  const relPath = relDir ? `${relDir}/${fileName}` : fileName;
+  const absPath = path.join(sharedDir, relPath);
+  if (!fs.existsSync(absPath)) {
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, bytes);
+  }
+  return `${sharedUrlPrefix}${relPath}`;
 }
 
 function resolveBridgeHostKey(entrypoint: string): string | null {
@@ -546,6 +590,17 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
               }
               module.exports = codegenNativeComponent;
               module.exports.default = codegenNativeComponent;
+            `,
+            loader: 'js',
+          };
+        }
+        if (sub.includes('unstable-internals') || sub.includes('getDevServer')) {
+          return {
+            contents: `
+              export function getDevServer() {
+                return { url: 'data:text/plain,', fullBundleUrl: null, bundleLoadedFromServer: false };
+              }
+              export default { getDevServer };
             `,
             loader: 'js',
           };
@@ -1006,8 +1061,11 @@ function buildStaticIndexHtml(
   browserRuntimeRelPath: string
 ): string {
   const safeBaseUrl = normalizeBaseUrl(baseUrl);
-  const safeRelPath = browserRuntimeRelPath.replace(/^\/+/, '');
-  const scriptSrc = escapeHtmlAttribute(`${safeBaseUrl}${safeRelPath}`);
+  const rawScriptSrc =
+    browserRuntimeRelPath.startsWith('/') || /^https?:\/\//i.test(browserRuntimeRelPath)
+      ? browserRuntimeRelPath
+      : `${safeBaseUrl}${browserRuntimeRelPath.replace(/^\/+/, '')}`;
+  const scriptSrc = escapeHtmlAttribute(rawScriptSrc);
   const serializedConfig = JSON.stringify(staticConfig).replace(/</g, '\\u003c');
   const serializedPreviewId = JSON.stringify(String(staticConfig.previewId || 'default'));
   const injection = [
@@ -1103,7 +1161,8 @@ function copyDirAndRecordFiles(
   files: StaticExportFileRecord[],
   transformIndexHtml?: (rawHtml: string) => string,
   transformAsset?: (relAppPath: string, bytes: Uint8Array) => Uint8Array,
-  relAppPrefix = ''
+  relAppPrefix = '',
+  shouldSkip?: (relAppPath: string, isDir: boolean) => boolean
 ): number {
   let totalBytes = 0;
   fs.mkdirSync(dstDir, { recursive: true });
@@ -1113,6 +1172,9 @@ function copyDirAndRecordFiles(
     const dstPath = path.join(dstDir, entry.name);
     const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
     const relAppPath = relAppPrefix ? `${relAppPrefix}/${entry.name}` : entry.name;
+    if (shouldSkip && shouldSkip(relAppPath, entry.isDirectory())) {
+      continue;
+    }
     if (entry.isDirectory()) {
       totalBytes += copyDirAndRecordFiles(
         srcPath,
@@ -1121,7 +1183,8 @@ function copyDirAndRecordFiles(
         files,
         undefined,
         transformAsset,
-        relAppPath
+        relAppPath,
+        shouldSkip
       );
     } else if (entry.isFile()) {
       let bytes: Uint8Array;
@@ -1199,6 +1262,16 @@ export async function buildStaticPreview(
 
   const devicePreset = resolveDevicePreset(options.device ?? DEFAULT_DEVICE_PRESET_ID);
   const baseUrl = normalizeBaseUrl(options.baseUrl);
+  if (
+    (options.sharedAssetsDir && !options.sharedAssetsUrl) ||
+    (!options.sharedAssetsDir && options.sharedAssetsUrl)
+  ) {
+    throw new StaticBuildError(
+      'Both sharedAssetsDir and sharedAssetsUrl must be provided together.'
+    );
+  }
+  const sharedAssetsDir = options.sharedAssetsDir ? path.resolve(options.sharedAssetsDir) : undefined;
+  const sharedAssetsUrl = options.sharedAssetsUrl ? normalizeBaseUrl(options.sharedAssetsUrl) : undefined;
   const previewId =
     sanitizePreviewId(options.previewId ?? path.basename(resolvedProjectDir)) || 'default';
   const outDir = options.outDir
@@ -1252,6 +1325,49 @@ export async function buildStaticPreview(
     const files: StaticExportFileRecord[] = [];
     try {
       const targetOs = devicePreset.os === 'android' ? 'android' : 'ios';
+      const isFlutterJsOnly =
+        !isCapacitor && !fs.existsSync(path.join(sourceWebDir, 'main.dart.wasm'));
+      const flutterCanvaskitSrc = path.join(sourceWebDir, 'canvaskit');
+      const useSharedFlutterCanvaskit =
+        !isCapacitor &&
+        Boolean(sharedAssetsDir && sharedAssetsUrl) &&
+        fs.existsSync(flutterCanvaskitSrc) &&
+        fs.statSync(flutterCanvaskitSrc).isDirectory();
+      const shouldSkipFlutterUnused = (relAppPath: string): boolean => {
+        if (!isFlutterJsOnly) return false;
+        if (relAppPath.endsWith('.js.symbols')) return true;
+        if (/^canvaskit\/(?:skwasm|wimp)/i.test(relAppPath)) return true;
+        return false;
+      };
+      if (useSharedFlutterCanvaskit && sharedAssetsDir) {
+        const sharedCkDst = path.join(sharedAssetsDir, 'flutter-canvaskit');
+        if (!fs.existsSync(path.join(sharedCkDst, 'canvaskit.wasm'))) {
+          const dummyFiles: StaticExportFileRecord[] = [];
+          copyDirAndRecordFiles(
+            flutterCanvaskitSrc,
+            sharedCkDst,
+            'flutter-canvaskit',
+            dummyFiles,
+            undefined,
+            undefined,
+            'canvaskit',
+            (relAppPath) => shouldSkipFlutterUnused(relAppPath)
+          );
+        }
+      }
+      const flutterAssetRewriter =
+        useSharedFlutterCanvaskit && sharedAssetsUrl
+          ? (relAppPath: string, bytes: Uint8Array): Uint8Array => {
+              if (relAppPath !== 'flutter_bootstrap.js') return bytes;
+              const raw = new TextDecoder().decode(bytes);
+              const ckBase = `${sharedAssetsUrl}flutter-canvaskit/`;
+              const updated = raw.replace(
+                /_flutter\.loader\.load\(\s*\{/,
+                `_flutter.loader.load({\n  config: { canvasKitBaseUrl: ${JSON.stringify(ckBase)} },`
+              );
+              return updated === raw ? bytes : new TextEncoder().encode(updated);
+            }
+          : undefined;
       const totalAppBytes = copyDirAndRecordFiles(
         sourceWebDir,
         path.join(stageDir, 'app'),
@@ -1275,7 +1391,14 @@ export async function buildStaticPreview(
                 platform: targetOs,
                 safeArea: devicePreset.safeArea,
               }),
-        isCapacitor ? createCapacitorAssetRewriter(sourceWebDir) : undefined
+        isCapacitor ? createCapacitorAssetRewriter(sourceWebDir) : flutterAssetRewriter,
+        '',
+        (relAppPath) => {
+          if (useSharedFlutterCanvaskit && (relAppPath === 'canvaskit' || relAppPath.startsWith('canvaskit/'))) {
+            return true;
+          }
+          return shouldSkipFlutterUnused(relAppPath);
+        }
       );
 
       const webviewUrl = 'app/index.html';
@@ -1490,18 +1613,26 @@ export async function buildStaticPreview(
     }
 
     // 3. Emit content-hashed framework-specific browser runtime, compositor worker, engine Wasm, CanvasKit, and fonts
+    const emitRuntimeAsset = (
+      relDir: string,
+      baseName: string,
+      ext: string,
+      bytes: Uint8Array
+    ): string =>
+      sharedAssetsDir && sharedAssetsUrl
+        ? writeSharedHashedFile(sharedAssetsDir, sharedAssetsUrl, relDir, baseName, ext, bytes)
+        : writeHashedFile(stageDir, relDir, baseName, ext, bytes, files);
+
     const browserRuntimeBytes = await loadOrBuildBrowserRuntimeBytes(
       repoRoot,
       webPublicDir,
       platform
     );
-    const browserRuntimeRelPath = writeHashedFile(
-      stageDir,
+    const browserRuntimeRelPath = emitRuntimeAsset(
       'assets',
       'browser-runtime',
       '.js',
-      browserRuntimeBytes,
-      files
+      browserRuntimeBytes
     );
     const totalBundleBytes = browserRuntimeBytes.byteLength + primaryAppBytesLen;
 
@@ -1510,13 +1641,11 @@ export async function buildStaticPreview(
       throw new StaticBuildError(`Missing compositor worker at "${workerSrcPath}".`);
     }
     const workerBytes = new Uint8Array(fs.readFileSync(workerSrcPath));
-    const compositorWorkerRelPath = writeHashedFile(
-      stageDir,
+    const compositorWorkerRelPath = emitRuntimeAsset(
       '',
       'compositor-worker',
       '.js',
-      workerBytes,
-      files
+      workerBytes
     );
 
     const engineWasmSrc = resolveEngineWasmPath();
@@ -1524,13 +1653,11 @@ export async function buildStaticPreview(
       throw new StaticBuildError('Missing openpeach_engine.wasm required for static export.');
     }
     const engineWasmBytes = new Uint8Array(fs.readFileSync(engineWasmSrc));
-    const engineWasmRelPath = writeHashedFile(
-      stageDir,
+    const engineWasmRelPath = emitRuntimeAsset(
       'assets',
       'openpeach_engine',
       '.wasm',
-      engineWasmBytes,
-      files
+      engineWasmBytes
     );
 
     const ckPaths = resolveCanvasKitPaths();
@@ -1546,36 +1673,39 @@ export async function buildStaticPreview(
     }
     const ckJsBytes = new Uint8Array(fs.readFileSync(ckPaths.jsPath));
     const ckWasmBytes = new Uint8Array(fs.readFileSync(ckPaths.wasmPath));
-    const ckJsRelPath = writeHashedFile(stageDir, 'canvaskit', 'canvaskit', '.js', ckJsBytes, files);
-    const ckWasmRelPath = writeHashedFile(
-      stageDir,
-      'canvaskit',
-      'canvaskit',
-      '.wasm',
-      ckWasmBytes,
-      files
-    );
+    const ckJsRelPath = emitRuntimeAsset('canvaskit', 'canvaskit', '.js', ckJsBytes);
+    const ckWasmRelPath = emitRuntimeAsset('canvaskit', 'canvaskit', '.wasm', ckWasmBytes);
 
     // Copy bundled fonts
     const fontRelPaths: string[] = [];
     const fontsSrcDir = resolveBundledFontsDir();
     if (fontsSrcDir && fs.existsSync(fontsSrcDir)) {
-      const stageFontsDir = path.join(stageDir, 'fonts');
-      fs.mkdirSync(stageFontsDir, { recursive: true });
+      const targetFontsDir =
+        sharedAssetsDir && sharedAssetsUrl
+          ? path.join(sharedAssetsDir, 'fonts')
+          : path.join(stageDir, 'fonts');
+      fs.mkdirSync(targetFontsDir, { recursive: true });
       for (const entry of fs.readdirSync(fontsSrcDir, { withFileTypes: true })) {
         if (!entry.isFile()) continue;
         if (!/\.(ttf|otf|woff2?)$/i.test(entry.name)) continue;
         const srcFont = path.join(fontsSrcDir, entry.name);
-        const bytes = new Uint8Array(fs.readFileSync(srcFont));
-        const dstFont = path.join(stageFontsDir, entry.name);
-        fs.writeFileSync(dstFont, bytes);
-        const relPath = `fonts/${entry.name}`;
-        fontRelPaths.push(relPath);
-        files.push({
-          path: relPath,
-          sha256: sha256Hex(bytes),
-          bytes: bytes.byteLength,
-        });
+        const dstFont = path.join(targetFontsDir, entry.name);
+        if (sharedAssetsDir && sharedAssetsUrl) {
+          if (!fs.existsSync(dstFont)) {
+            fs.copyFileSync(srcFont, dstFont);
+          }
+          fontRelPaths.push(`${sharedAssetsUrl}fonts/${entry.name}`);
+        } else {
+          const bytes = new Uint8Array(fs.readFileSync(srcFont));
+          fs.writeFileSync(dstFont, bytes);
+          const relPath = `fonts/${entry.name}`;
+          fontRelPaths.push(relPath);
+          files.push({
+            path: relPath,
+            sha256: sha256Hex(bytes),
+            bytes: bytes.byteLength,
+          });
+        }
       }
     }
 
@@ -1696,6 +1826,8 @@ export async function runBuildCommand(cliArgs: string[]): Promise<void> {
       baseUrl: parsed.baseUrl,
       previewId: parsed.previewId,
       device: parsed.devicePreset,
+      ...(parsed.sharedAssetsDir ? { sharedAssetsDir: parsed.sharedAssetsDir } : {}),
+      ...(parsed.sharedAssetsUrl ? { sharedAssetsUrl: parsed.sharedAssetsUrl } : {}),
     });
     console.log(
       `Built static OpenPeach preview (${result.platform}) in ${result.durationMs}ms:\n` +
