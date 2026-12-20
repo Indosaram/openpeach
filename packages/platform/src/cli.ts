@@ -45,7 +45,23 @@ function parseArgs(argv: string[]) {
     masterKey = randomBytes(32).toString('hex');
   }
 
-  return { host, port, mode, dataDir, workerUrl, workerToken, masterKey };
+  const oauth = {
+    publicBaseUrl: process.env.PUBLIC_BASE_URL,
+    github:
+      process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET
+        ? { clientId: process.env.GITHUB_CLIENT_ID, clientSecret: process.env.GITHUB_CLIENT_SECRET }
+        : undefined,
+    google:
+      process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
+        ? { clientId: process.env.GOOGLE_CLIENT_ID, clientSecret: process.env.GOOGLE_CLIENT_SECRET }
+        : undefined,
+  };
+  const stripe = {
+    secretKey: process.env.STRIPE_SECRET_KEY,
+    webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
+  };
+
+  return { host, port, mode, dataDir, workerUrl, workerToken, masterKey, oauth, stripe };
 }
 
 const opts = parseArgs(process.argv.slice(2));

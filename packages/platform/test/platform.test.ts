@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startPlatformServer, type RunningPlatformServer } from '../src/server.ts';
+import { signStripePayloadForTest } from '../src/billing-auth.ts';
 import { startWorkerServer, type RunningWorkerServer } from '../../cli/src/commands/worker.ts';
 import { packFilteredProjectArchive } from '../../qa/src/archive.ts';
 import {
@@ -277,5 +278,193 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     // Credits deducted after both completed jobs
     const updatedTenant = platform.store.getTenant(pro.tenant.id)!;
     expect(updatedTenant.macSecondsBalance).toBeLessThan(120);
+  });
+
+  test('self-service auth (email register/login/logout + API key rotation), GitHub OAuth CSRF callback, and Stripe signed webhook idempotency', async () => {
+    const tmp = makeTempDir('openpeach-auth-billing-');
+    const webhookSecret = 'whsec_test_openpeach_billing_999';
+    const platform = startPlatformServer({
+      port: 0,
+      mode: 'managed',
+      dataDir: path.join(tmp, 'data'),
+      workspaceRoot: REPO_ROOT,
+      masterKey: MASTER_KEY,
+      oauth: {
+        github: { clientId: 'gh_id_test', clientSecret: 'gh_secret_test' },
+        exchangeOverride: async (provider, code) => {
+          expect(provider).toBe('github');
+          expect(code).toBe('gh_auth_code_123');
+          return { subject: 'gh-user-42', email: 'founder@peach.dev', name: 'Peach Founder' };
+        },
+      },
+      stripe: {
+        webhookSecret,
+        checkoutOverride: async ({ tenantId, pack }) => ({
+          id: `cs_test_${tenantId}_${pack.id}`,
+          url: `https://checkout.stripe.com/c/pay/cs_test_${pack.id}`,
+        }),
+      },
+    });
+    platformServers.push(platform);
+
+    // 1. Auth providers discovery
+    const provRes = await fetch(`${platform.url}/api/v1/auth/providers`);
+    expect(provRes.status).toBe(200);
+    const prov = (await provRes.json()) as { emailPassword: boolean; github: boolean; google: boolean };
+    expect(prov.emailPassword).toBe(true);
+    expect(prov.github).toBe(true);
+    expect(prov.google).toBe(false);
+
+    // 2. Email/password registration -> session + initial API key
+    const regRes = await fetch(`${platform.url}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'dev@acme.io', password: 'strongpassword123', name: 'Acme Dev' }),
+    });
+    expect(regRes.status).toBe(201);
+    const reg = (await regRes.json()) as {
+      sessionToken: string;
+      apiKey: string;
+      tenant: { id: string; plan: string; macSecondsBalance: number };
+    };
+    expect(reg.sessionToken.startsWith('op_sess_')).toBe(true);
+    expect(reg.apiKey.startsWith('op_live_')).toBe(true);
+    expect(reg.tenant.macSecondsBalance).toBe(300);
+
+    // Duplicate email rejected with 409
+    const dupRes = await fetch(`${platform.url}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'dev@acme.io', password: 'strongpassword123' }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // Session token authenticates /api/v1/me
+    const meSess = await fetch(`${platform.url}/api/v1/me`, {
+      headers: { Authorization: `Bearer ${reg.sessionToken}` },
+    });
+    expect(meSess.status).toBe(200);
+
+    // Logout revokes session token
+    const logoutRes = await fetch(`${platform.url}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${reg.sessionToken}` },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(
+      (await fetch(`${platform.url}/api/v1/me`, { headers: { Authorization: `Bearer ${reg.sessionToken}` } })).status
+    ).toBe(401);
+
+    // Email login issues fresh session; wrong password rejected
+    expect(
+      (
+        await fetch(`${platform.url}/api/v1/auth/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ email: 'dev@acme.io', password: 'wrongpassword' }),
+        })
+      ).status
+    ).toBe(401);
+    const loginRes = await fetch(`${platform.url}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'dev@acme.io', password: 'strongpassword123' }),
+    });
+    expect(loginRes.status).toBe(200);
+    const login = (await loginRes.json()) as { sessionToken: string };
+    const authHdr = { Authorization: `Bearer ${login.sessionToken}` };
+
+    // Rotate API key invalidates old API key & activates new one
+    const rotRes = await fetch(`${platform.url}/api/v1/auth/rotate-key`, { method: 'POST', headers: authHdr });
+    expect(rotRes.status).toBe(200);
+    const rot = (await rotRes.json()) as { apiKey: string };
+    expect(rot.apiKey).not.toBe(reg.apiKey);
+    expect((await fetch(`${platform.url}/api/v1/me`, { headers: { Authorization: `Bearer ${reg.apiKey}` } })).status).toBe(401);
+    expect((await fetch(`${platform.url}/api/v1/me`, { headers: { Authorization: `Bearer ${rot.apiKey}` } })).status).toBe(200);
+
+    // 3. GitHub OAuth start -> CSRF state -> callback -> #session= redirect
+    const startRes = await fetch(`${platform.url}/api/v1/auth/oauth/github/start`, { redirect: 'manual' });
+    expect(startRes.status).toBe(302);
+    const loc = new URL(startRes.headers.get('location')!);
+    const stateNonce = loc.searchParams.get('state')!;
+    expect(stateNonce.length).toBeGreaterThan(10);
+
+    // Invalid state rejected
+    expect(
+      (await fetch(`${platform.url}/api/v1/auth/oauth/github/callback?code=gh_auth_code_123&state=bad`, { redirect: 'manual' }))
+        .status
+    ).toBe(400);
+
+    // Valid callback redirects with #session=op_sess_...
+    const cbRes = await fetch(
+      `${platform.url}/api/v1/auth/oauth/github/callback?code=gh_auth_code_123&state=${encodeURIComponent(stateNonce)}`,
+      { redirect: 'manual' }
+    );
+    expect(cbRes.status).toBe(302);
+    const cbLoc = cbRes.headers.get('location')!;
+    expect(cbLoc.startsWith('/#session=op_sess_')).toBe(true);
+    const oauthTok = decodeURIComponent(cbLoc.slice('/#session='.length));
+    expect((await fetch(`${platform.url}/api/v1/me`, { headers: { Authorization: `Bearer ${oauthTok}` } })).status).toBe(200);
+
+    // 4. Stripe Checkout + HMAC-SHA256 Signed Webhook + Duplicate-Event Idempotency
+    const coRes = await fetch(`${platform.url}/api/v1/billing/checkout`, {
+      method: 'POST',
+      headers: { ...authHdr, 'content-type': 'application/json' },
+      body: JSON.stringify({ packId: 'pro_1h' }),
+    });
+    expect(coRes.status).toBe(200);
+    const co = (await coRes.json()) as { checkoutUrl: string };
+    expect(co.checkoutUrl).toContain('checkout.stripe.com');
+
+    const webhookPayload = JSON.stringify({
+      id: 'evt_stripe_idempotent_001',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          amount_total: 2900,
+          metadata: {
+            tenant_id: reg.tenant.id,
+            pack_id: 'pro_1h',
+            mac_seconds: '3600',
+            upgrade_plan: 'pro',
+          },
+        },
+      },
+    });
+
+    // Bad signature rejected with 400
+    expect(
+      (
+        await fetch(`${platform.url}/api/v1/webhooks/stripe`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'stripe-signature': 't=123,v1=deadbeef' },
+          body: webhookPayload,
+        })
+      ).status
+    ).toBe(400);
+
+    // Valid signature credits +3600s and upgrades plan to pro
+    const validSig = signStripePayloadForTest(webhookPayload, webhookSecret);
+    const wh1 = await fetch(`${platform.url}/api/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'stripe-signature': validSig },
+      body: webhookPayload,
+    });
+    expect(wh1.status).toBe(200);
+    const wh1Json = (await wh1.json()) as { applied: boolean; tenant: { plan: string; macSecondsBalance: number } };
+    expect(wh1Json.applied).toBe(true);
+    expect(wh1Json.tenant.plan).toBe('pro');
+    expect(wh1Json.tenant.macSecondsBalance).toBe(3900);
+
+    // Replayed duplicate Stripe event is strictly idempotent (no double-credit!)
+    const wh2 = await fetch(`${platform.url}/api/v1/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'stripe-signature': validSig },
+      body: webhookPayload,
+    });
+    expect(wh2.status).toBe(200);
+    const wh2Json = (await wh2.json()) as { applied: boolean; tenant: { macSecondsBalance: number } };
+    expect(wh2Json.applied).toBe(false);
+    expect(wh2Json.tenant.macSecondsBalance).toBe(3900);
   });
 });

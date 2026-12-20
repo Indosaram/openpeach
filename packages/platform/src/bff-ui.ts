@@ -388,20 +388,61 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
 
   <!-- Screen 1: Unauthenticated Sign-In Gate -->
   <main class="auth-gate" id="authGate">
-    <form class="auth-card" id="authForm">
+    <div class="auth-card">
       <p class="overline">Control Plane Access</p>
       <h1>Connect to OpenPeach</h1>
-      <p>Sign in with your tenant API key to build instant Zero-VM browser previews and run metered real-iPhone XenoCI builds. Keys stay in <span class="mono">sessionStorage</span> only.</p>
+      <p>Build instant Zero-VM browser previews and run metered real-iPhone XenoCI builds. Tokens stay in <span class="mono">sessionStorage</span> only.</p>
       <div class="banner error" id="authError" role="alert"></div>
-      <label class="field">
-        Tenant API Key
-        <input id="apiKeyInput" type="password" autocomplete="off" placeholder="op_live_..." required />
-      </label>
-      <button type="submit" class="btn primary" id="connectBtn">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
-        Connect Workspace
-      </button>
-    </form>
+      <nav class="segmented" id="authTabs" aria-label="Authentication Method" style="width:100%;">
+        <button type="button" data-auth-tab="apikey" aria-pressed="true" style="flex:1;justify-content:center;">API Key</button>
+        <button type="button" data-auth-tab="login" aria-pressed="false" style="flex:1;justify-content:center;">Email Sign In</button>
+        <button type="button" data-auth-tab="register" aria-pressed="false" style="flex:1;justify-content:center;">Create Account</button>
+      </nav>
+
+      <form id="authForm" style="display:flex;flex-direction:column;gap:12px;">
+        <label class="field">
+          Tenant API Key
+          <input id="apiKeyInput" type="password" autocomplete="off" placeholder="op_live_..." required />
+        </label>
+        <button type="submit" class="btn primary" id="connectBtn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
+          Connect Workspace
+        </button>
+      </form>
+
+      <form id="loginForm" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+        <label class="field">
+          Email
+          <input id="loginEmail" type="email" autocomplete="email" placeholder="you@company.com" required />
+        </label>
+        <label class="field">
+          Password
+          <input id="loginPassword" type="password" autocomplete="current-password" placeholder="••••••••" required />
+        </label>
+        <button type="submit" class="btn primary" id="loginBtn">Sign In</button>
+      </form>
+
+      <form id="registerForm" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+        <label class="field">
+          Workspace / Name
+          <input id="regName" type="text" autocomplete="organization" placeholder="Acme Mobile Studio" required />
+        </label>
+        <label class="field">
+          Email
+          <input id="regEmail" type="email" autocomplete="email" placeholder="you@company.com" required />
+        </label>
+        <label class="field">
+          Password (min 8 chars)
+          <input id="regPassword" type="password" autocomplete="new-password" minlength="8" placeholder="••••••••" required />
+        </label>
+        <button type="submit" class="btn primary" id="registerBtn">Create Free Workspace</button>
+      </form>
+
+      <div id="oauthRow" class="row hidden" style="padding-top:6px;border-top:1px solid var(--border-subtle);">
+        <a id="oauthGithubBtn" class="btn hidden" href="/api/v1/auth/oauth/github/start" style="flex:1;text-decoration:none;">Continue with GitHub</a>
+        <a id="oauthGoogleBtn" class="btn hidden" href="/api/v1/auth/oauth/google/start" style="flex:1;text-decoration:none;">Continue with Google</a>
+      </div>
+    </div>
   </main>
 
   <!-- Connected Workspace -->
@@ -563,11 +604,15 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
             </div>
             <div class="meter-track"><div class="meter-fill" id="acctMeterFill" style="width:0%;"></div></div>
             <p class="caption" id="acctRateLimit">Rate limit: —</p>
-            <p class="overline" style="margin-top:8px;">CLI Quickstart</p>
+            <p class="overline" style="margin-top:8px;">CLI Quickstart &amp; API Key</p>
             <div class="cli-bar">
               <code id="cliSnippet">curl -H "Authorization: Bearer $OPENPEACH_API_KEY" ${mode === 'self-hosted' ? 'http://127.0.0.1:4800' : 'https://platform.openpeach.dev'}/api/v1/previews</code>
               <button type="button" class="btn sm" id="copyCliBtn">Copy</button>
             </div>
+            <div class="row" style="margin-top:4px;">
+              <button type="button" class="btn sm" id="rotateKeyBtn">Rotate API Key</button>
+            </div>
+            <div class="banner" id="keyBanner" role="alert"></div>
           </div>
 
           <div class="card">
@@ -599,6 +644,15 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
               <button type="submit" class="btn primary" id="saveAppleBtn">Save Encrypted Credentials</button>
             </form>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="space-between">
+            <p class="overline">Mac Build Credit Top-Up (Stripe Billing)</p>
+            <span class="caption" id="billingStatusLabel">One-time packs &amp; plan upgrades</span>
+          </div>
+          <div class="banner" id="billingBanner" role="alert"></div>
+          <div class="grid-3" id="billingPacks"></div>
         </div>
       </div>
     </section>
@@ -863,12 +917,152 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
       setTheme(cur === 'dark' ? 'light' : 'dark');
     };
     $('btnSignOut').onclick = () => {
+      const tok = sessionStorage.getItem(KEY_STORAGE);
+      if (tok && tok.startsWith('op_sess_')) {
+        fetch('/api/v1/auth/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + tok } }).catch(() => {});
+      }
       sessionStorage.removeItem(KEY_STORAGE);
       state.tenant = null;
       state.selectedPreviewId = null;
       $('apiKeyInput').value = '';
       showSignedOutState();
     };
+
+    for (const tabBtn of document.querySelectorAll('#authTabs button')) {
+      tabBtn.onclick = () => {
+        const mode = tabBtn.dataset.authTab;
+        showBanner('authError', '', '');
+        for (const b of document.querySelectorAll('#authTabs button')) {
+          b.setAttribute('aria-pressed', b.dataset.authTab === mode ? 'true' : 'false');
+        }
+        $('authForm').classList.toggle('hidden', mode !== 'apikey');
+        $('loginForm').classList.toggle('hidden', mode !== 'login');
+        $('registerForm').classList.toggle('hidden', mode !== 'register');
+      };
+    }
+
+    $('loginForm').onsubmit = async (e) => {
+      e.preventDefault();
+      showBanner('authError', '', '');
+      const res = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: $('loginEmail').value.trim(), password: $('loginPassword').value }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.sessionToken) {
+        showBanner('authError', 'error', data.error || 'Invalid email or password.');
+        return;
+      }
+      $('loginPassword').value = '';
+      sessionStorage.setItem(KEY_STORAGE, data.sessionToken);
+      await refreshSession();
+    };
+
+    $('registerForm').onsubmit = async (e) => {
+      e.preventDefault();
+      showBanner('authError', '', '');
+      const res = await fetch('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: $('regName').value.trim(),
+          email: $('regEmail').value.trim(),
+          password: $('regPassword').value,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.sessionToken) {
+        showBanner('authError', 'error', data.error || 'Registration failed.');
+        return;
+      }
+      $('regPassword').value = '';
+      sessionStorage.setItem(KEY_STORAGE, data.sessionToken);
+      await refreshSession();
+      if (data.apiKey) {
+        showBanner('keyBanner', 'ok', 'Workspace created. Save your initial CLI API key now: ' + data.apiKey);
+      }
+    };
+
+    $('rotateKeyBtn').onclick = async () => {
+      $('rotateKeyBtn').disabled = true;
+      showBanner('keyBanner', '', '');
+      try {
+        const res = await fetch('/api/v1/auth/rotate-key', { method: 'POST', headers: authHeaders() });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.apiKey) {
+          showBanner('keyBanner', 'error', data.error || 'Failed to rotate API key');
+          return;
+        }
+        const cur = sessionStorage.getItem(KEY_STORAGE) || '';
+        if (cur.startsWith('op_live_')) {
+          sessionStorage.setItem(KEY_STORAGE, data.apiKey);
+        }
+        showBanner('keyBanner', 'ok', 'New API key (shown once): ' + data.apiKey);
+      } finally {
+        $('rotateKeyBtn').disabled = false;
+      }
+    };
+
+    async function loadBillingPacks() {
+      const res = await fetch('/api/v1/billing/packs');
+      if (!res.ok) return;
+      const data = await res.json();
+      const wrap = $('billingPacks');
+      wrap.replaceChildren();
+      $('billingStatusLabel').textContent = data.stripeConfigured
+        ? 'Stripe Checkout active'
+        : 'Configure STRIPE_SECRET_KEY to enable live checkout';
+      for (const pack of data.packs || []) {
+        const card = document.createElement('div');
+        card.className = 'card';
+        const head = document.createElement('div');
+        head.className = 'space-between';
+        const title = document.createElement('strong');
+        title.textContent = pack.label;
+        const price = document.createElement('span');
+        price.className = 'mono';
+        price.textContent = '$' + (pack.amountCents / 100).toFixed(0);
+        head.append(title, price);
+        const desc = document.createElement('p');
+        desc.className = 'caption';
+        desc.textContent = pack.description;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn sm primary';
+        btn.textContent = 'Buy ' + pack.label;
+        btn.onclick = async () => {
+          btn.disabled = true;
+          showBanner('billingBanner', '', '');
+          try {
+            const cRes = await fetch('/api/v1/billing/checkout', {
+              method: 'POST',
+              headers: { ...authHeaders(), 'content-type': 'application/json' },
+              body: JSON.stringify({ packId: pack.id }),
+            });
+            const cData = await cRes.json().catch(() => ({}));
+            if (!cRes.ok || !cData.checkoutUrl) {
+              showBanner('billingBanner', 'error', cData.error || 'Checkout unavailable');
+              return;
+            }
+            window.location.assign(cData.checkoutUrl);
+          } finally {
+            btn.disabled = false;
+          }
+        };
+        card.append(head, desc, btn);
+        wrap.appendChild(card);
+      }
+    }
+
+    async function initAuthProviders() {
+      const res = await fetch('/api/v1/auth/providers').catch(() => null);
+      if (!res || !res.ok) return;
+      const p = await res.json();
+      if (p.github) $('oauthGithubBtn').classList.remove('hidden');
+      if (p.google) $('oauthGoogleBtn').classList.remove('hidden');
+      if (p.github || p.google) $('oauthRow').classList.remove('hidden');
+    }
     for (const btn of document.querySelectorAll('#mainNav button')) {
       btn.onclick = () => switchView(btn.dataset.view);
     }
@@ -1062,6 +1256,13 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
 
     const savedTheme = sessionStorage.getItem(THEME_STORAGE);
     if (savedTheme === 'light' || savedTheme === 'dark') setTheme(savedTheme);
+    if (window.location.hash.startsWith('#session=')) {
+      const tok = decodeURIComponent(window.location.hash.slice('#session='.length));
+      if (tok) sessionStorage.setItem(KEY_STORAGE, tok);
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    initAuthProviders();
+    loadBillingPacks();
     if (sessionStorage.getItem(KEY_STORAGE)) refreshSession();
   </script>
 </body>

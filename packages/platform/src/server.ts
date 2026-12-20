@@ -24,12 +24,24 @@ import {
   extractSafeTarGz,
 } from '../../qa/src/archive.ts';
 import { renderPlatformConsoleHtml } from './bff-ui.ts';
+import {
+  BILLING_PACKS,
+  buildOAuthAuthorizeUrl,
+  createStripeCheckoutSession,
+  exchangeOAuthCode,
+  getBillingPack,
+  verifyStripeSignature,
+  type OAuthConfig,
+  type StripeConfig,
+} from './billing-auth.ts';
 import { PlatformJobQueue } from './queue.ts';
 import {
   PlatformStore,
   type NativeBuildMode,
   type NativeJobRecord,
+  type OAuthProvider,
   type PreviewRecord,
+  type TenantPlan,
   type TenantRecord,
 } from './store.ts';
 
@@ -47,6 +59,8 @@ export interface PlatformServerOptions {
   maxUploadBytes?: number;
   maxConcurrentNativeJobs?: number;
   retryBaseDelayMs?: number;
+  oauth?: OAuthConfig;
+  stripe?: StripeConfig;
 }
 
 export interface RunningPlatformServer {
@@ -170,6 +184,16 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
     retryBaseDelayMs: options.retryBaseDelayMs ?? 100,
   });
   const consoleHtml = renderPlatformConsoleHtml(mode);
+  const oauthCfg: OAuthConfig = options.oauth ?? {};
+  const stripeCfg: StripeConfig = options.stripe ?? {};
+  const oauthStates = new Map<string, { provider: OAuthProvider; expiresAt: number }>();
+
+  const pruneOAuthStates = () => {
+    const now = Date.now();
+    for (const [k, v] of oauthStates) {
+      if (v.expiresAt <= now) oauthStates.delete(k);
+    }
+  };
 
   const requireTenant = (req: Request): TenantRecord | Response => {
     const token = extractBearerToken(req);
@@ -250,7 +274,203 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
         appleSigningConfigured: Boolean(appleCreds),
         appleCredentials: appleCreds,
         nativeWorkerAvailable: Boolean(workerUrl && workerToken),
+        stripeConfigured: Boolean(stripeCfg.secretKey || stripeCfg.checkoutOverride),
+        billingEvents: store.listBillingEvents(tenantOrRes.id),
       });
+    }
+
+    // 4b. Self-service Auth & OAuth endpoints
+    if (method === 'GET' && pathname === '/api/v1/auth/providers') {
+      return jsonResponse({
+        emailPassword: true,
+        apiKey: true,
+        github: Boolean(oauthCfg.github?.clientId && oauthCfg.github?.clientSecret),
+        google: Boolean(oauthCfg.google?.clientId && oauthCfg.google?.clientSecret),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/register') {
+      let body: Record<string, unknown>;
+      try {
+        body = (await req.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+      }
+      const email = typeof body.email === 'string' ? body.email : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      const name = typeof body.name === 'string' ? body.name : undefined;
+      try {
+        const result = store.registerUserWithEmail({
+          email,
+          password,
+          name,
+          plan: mode === 'self-hosted' ? 'self-hosted' : 'free',
+        });
+        return jsonResponse(result, 201);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return jsonResponse({ error: msg }, msg.includes('already exists') ? 409 : 400);
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/login') {
+      let body: Record<string, unknown>;
+      try {
+        body = (await req.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+      }
+      const email = typeof body.email === 'string' ? body.email : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      const result = store.loginUserWithEmail(email, password);
+      if (!result) {
+        return jsonResponse({ error: 'Invalid email or password' }, 401);
+      }
+      return jsonResponse(result, 200);
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/logout') {
+      const token = extractBearerToken(req);
+      store.revokeSession(token);
+      return jsonResponse({ ok: true }, 200);
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/auth/rotate-key') {
+      const tenantOrRes = requireTenant(req);
+      if (tenantOrRes instanceof Response) return tenantOrRes;
+      const apiKey = store.rotateTenantApiKey(tenantOrRes.id);
+      return jsonResponse({ ok: true, apiKey }, 200);
+    }
+
+    const oauthStartMatch = /^\/api\/v1\/auth\/oauth\/(github|google)\/start$/.exec(pathname);
+    if (method === 'GET' && oauthStartMatch) {
+      const provider = oauthStartMatch[1] as OAuthProvider;
+      const providerCfg = provider === 'github' ? oauthCfg.github : oauthCfg.google;
+      if (!providerCfg?.clientId || !providerCfg?.clientSecret) {
+        return jsonResponse({ error: `OAuth provider "${provider}" is not configured` }, 503);
+      }
+      pruneOAuthStates();
+      const stateNonce = randomBytes(16).toString('hex');
+      oauthStates.set(stateNonce, { provider, expiresAt: Date.now() + 10 * 60 * 1000 });
+      const base = (oauthCfg.publicBaseUrl || url.origin).replace(/\/+$/, '');
+      const redirectUri = `${base}/api/v1/auth/oauth/${provider}/callback`;
+      const targetUrl = buildOAuthAuthorizeUrl(provider, providerCfg, redirectUri, stateNonce);
+      return new Response(null, { status: 302, headers: { Location: targetUrl } });
+    }
+
+    const oauthCbMatch = /^\/api\/v1\/auth\/oauth\/(github|google)\/callback$/.exec(pathname);
+    if (method === 'GET' && oauthCbMatch) {
+      const provider = oauthCbMatch[1] as OAuthProvider;
+      const stateNonce = url.searchParams.get('state') || '';
+      const code = url.searchParams.get('code') || '';
+      pruneOAuthStates();
+      const pending = oauthStates.get(stateNonce);
+      if (!pending || pending.provider !== provider || !code) {
+        return jsonResponse({ error: 'Invalid or expired OAuth state/code' }, 400);
+      }
+      oauthStates.delete(stateNonce);
+      const base = (oauthCfg.publicBaseUrl || url.origin).replace(/\/+$/, '');
+      const redirectUri = `${base}/api/v1/auth/oauth/${provider}/callback`;
+      try {
+        const profile = await exchangeOAuthCode(provider, oauthCfg, code, redirectUri);
+        const result = store.upsertOAuthUser({
+          provider,
+          subject: profile.subject,
+          email: profile.email,
+          name: profile.name,
+        });
+        return new Response(null, {
+          status: 302,
+          headers: { Location: `/#session=${encodeURIComponent(result.sessionToken)}` },
+        });
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 502);
+      }
+    }
+
+    // 4c. Billing Packs, Stripe Checkout & Signed Webhook (`POST /api/v1/webhooks/stripe`)
+    if (method === 'GET' && pathname === '/api/v1/billing/packs') {
+      return jsonResponse({
+        packs: BILLING_PACKS,
+        stripeConfigured: Boolean(stripeCfg.secretKey || stripeCfg.checkoutOverride),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/billing/checkout') {
+      const tenantOrRes = requireTenant(req);
+      if (tenantOrRes instanceof Response) return tenantOrRes;
+      let body: Record<string, unknown>;
+      try {
+        body = (await req.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+      }
+      const packId = typeof body.packId === 'string' ? body.packId.trim() : '';
+      const pack = getBillingPack(packId);
+      if (!pack) {
+        return jsonResponse({ error: `Unknown billing pack: ${packId}` }, 400);
+      }
+      const base = (oauthCfg.publicBaseUrl || url.origin).replace(/\/+$/, '');
+      try {
+        const session = await createStripeCheckoutSession({
+          stripe: stripeCfg,
+          tenantId: tenantOrRes.id,
+          pack,
+          successUrl: `${base}/?billing=success#account`,
+          cancelUrl: `${base}/?billing=cancelled#account`,
+        });
+        return jsonResponse({ checkoutId: session.id, checkoutUrl: session.url, pack }, 200);
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 503);
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/webhooks/stripe') {
+      if (!stripeCfg.webhookSecret) {
+        return jsonResponse({ error: 'Stripe webhook secret is not configured' }, 503);
+      }
+      const rawBody = await req.text();
+      const sigHeader = req.headers.get('stripe-signature');
+      if (!verifyStripeSignature(rawBody, sigHeader, stripeCfg.webhookSecret)) {
+        return jsonResponse({ error: 'Invalid Stripe webhook signature' }, 400);
+      }
+      let evt: {
+        id?: string;
+        type?: string;
+        data?: {
+          object?: {
+            amount_total?: number;
+            metadata?: Record<string, string>;
+          };
+        };
+      };
+      try {
+        evt = JSON.parse(rawBody);
+      } catch {
+        return jsonResponse({ error: 'Invalid webhook JSON payload' }, 400);
+      }
+      if (!evt.id || !evt.type) {
+        return jsonResponse({ error: 'Missing event id or type' }, 400);
+      }
+      if (evt.type === 'checkout.session.completed' || evt.type === 'invoice.paid') {
+        const obj = evt.data?.object;
+        const meta = obj?.metadata ?? {};
+        const tenantId = meta.tenant_id;
+        const macSeconds = Number(meta.mac_seconds ?? 0);
+        const upgradePlan = meta.upgrade_plan as TenantPlan | undefined;
+        if (tenantId && Number.isFinite(macSeconds) && macSeconds > 0) {
+          const res = store.applyBillingCredit({
+            stripeEventId: evt.id,
+            tenantId,
+            kind: evt.type,
+            macSecondsDelta: Math.floor(macSeconds),
+            amountCents: Number(obj?.amount_total ?? 0),
+            upgradePlan,
+          });
+          return jsonResponse({ received: true, applied: res.applied, tenant: res.tenant }, 200);
+        }
+      }
+      return jsonResponse({ received: true, applied: false }, 200);
     }
 
     // 5. Register/update encrypted Apple App Store Connect credentials (`PUT /api/v1/apple-credentials`)

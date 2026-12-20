@@ -12,15 +12,35 @@ import {
   createDecipheriv,
   createHash,
   randomBytes,
+  scryptSync,
   timingSafeEqual,
 } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type TenantPlan = 'self-hosted' | 'free' | 'pro';
+export type TenantPlan = 'self-hosted' | 'free' | 'pro' | 'enterprise';
+export type OAuthProvider = 'github' | 'google';
 export type PreviewStatus = 'building' | 'ready' | 'failed';
 export type NativeBuildMode = 'simulator' | 'device-build' | 'testflight';
 export type NativeJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface UserRecord {
+  id: string;
+  email: string;
+  name: string;
+  tenantId: string;
+  oauthProvider: OAuthProvider | null;
+  createdAt: number;
+}
+
+export interface BillingEventRecord {
+  stripeEventId: string;
+  tenantId: string;
+  kind: string;
+  macSecondsDelta: number;
+  amountCents: number;
+  createdAt: number;
+}
 
 export interface TenantRecord {
   id: string;
@@ -186,8 +206,42 @@ export class PlatformStore {
         FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        password_hash TEXT,
+        oauth_provider TEXT,
+        oauth_subject TEXT,
+        tenant_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS billing_events (
+        stripe_event_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        mac_seconds_delta INTEGER NOT NULL,
+        amount_cents INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE
+      );
+
       CREATE INDEX IF NOT EXISTS idx_previews_tenant ON previews(tenant_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_jobs_tenant ON native_jobs(tenant_id, created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oauth ON users(oauth_provider, oauth_subject) WHERE oauth_provider IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_billing_tenant ON billing_events(tenant_id, created_at DESC);
     `);
   }
 
@@ -241,18 +295,333 @@ export class PlatformStore {
           created_at: number;
         }
       | null;
-    if (!row) return null;
-    const a = Buffer.from(row.api_key_hash, 'hex');
-    const b = Buffer.from(candidateHash, 'hex');
-    if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+    if (row) {
+      const a = Buffer.from(row.api_key_hash, 'hex');
+      const b = Buffer.from(candidateHash, 'hex');
+      if (a.length === b.length && timingSafeEqual(a, b)) {
+        return {
+          id: row.id,
+          name: row.name,
+          plan: row.plan,
+          macSecondsBalance: row.mac_seconds_balance,
+          rateLimitPerHour: row.rate_limit_per_hour,
+          createdAt: row.created_at,
+        };
+      }
+      return null;
+    }
+
+    // Also accept valid non-expired user session tokens (`op_sess_...`)
+    const sess = this.db
+      .query(
+        `SELECT s.token_hash, s.expires_at, t.id, t.name, t.plan, t.mac_seconds_balance, t.rate_limit_per_hour, t.created_at
+         FROM sessions s
+         JOIN tenants t ON t.id = s.tenant_id
+         WHERE s.token_hash = ?`
+      )
+      .get(candidateHash) as
+      | {
+          token_hash: string;
+          expires_at: number;
+          id: string;
+          name: string;
+          plan: TenantPlan;
+          mac_seconds_balance: number;
+          rate_limit_per_hour: number;
+          created_at: number;
+        }
+      | null;
+    if (!sess || sess.expires_at <= Date.now()) return null;
+    const sa = Buffer.from(sess.token_hash, 'hex');
+    const sb = Buffer.from(candidateHash, 'hex');
+    if (sa.length !== sb.length || !timingSafeEqual(sa, sb)) return null;
     return {
-      id: row.id,
-      name: row.name,
-      plan: row.plan,
-      macSecondsBalance: row.mac_seconds_balance,
-      rateLimitPerHour: row.rate_limit_per_hour,
-      createdAt: row.created_at,
+      id: sess.id,
+      name: sess.name,
+      plan: sess.plan,
+      macSecondsBalance: sess.mac_seconds_balance,
+      rateLimitPerHour: sess.rate_limit_per_hour,
+      createdAt: sess.created_at,
     };
+  }
+
+  private hashPassword(password: string): string {
+    const salt = randomBytes(16).toString('hex');
+    const derived = scryptSync(password, salt, 32).toString('hex');
+    return `${salt}:${derived}`;
+  }
+
+  private verifyPassword(password: string, stored: string): boolean {
+    const parts = stored.split(':');
+    if (parts.length !== 2) return false;
+    const [salt, hex] = parts as [string, string];
+    const derived = scryptSync(password, salt, 32);
+    const expected = Buffer.from(hex, 'hex');
+    return derived.length === expected.length && timingSafeEqual(derived, expected);
+  }
+
+  createSession(userId: string, tenantId: string, ttlMs = 7 * 24 * 60 * 60 * 1000): string {
+    const token = `op_sess_${randomBytes(24).toString('hex')}`;
+    const now = Date.now();
+    this.db
+      .query(
+        `INSERT INTO sessions (token_hash, user_id, tenant_id, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(sha256Hex(token), userId, tenantId, now, now + ttlMs);
+    return token;
+  }
+
+  revokeSession(rawToken: string | undefined): void {
+    const trimmed = rawToken?.trim();
+    if (!trimmed) return;
+    this.db.query(`DELETE FROM sessions WHERE token_hash = ?`).run(sha256Hex(trimmed));
+  }
+
+  registerUserWithEmail(opts: {
+    email: string;
+    password: string;
+    name?: string;
+    plan?: TenantPlan;
+  }): { user: UserRecord; tenant: TenantRecord; sessionToken: string; apiKey: string } {
+    const email = opts.email.trim().toLowerCase();
+    if (!email || !email.includes('@')) throw new Error('Valid email address is required');
+    if (opts.password.length < 8) throw new Error('Password must be at least 8 characters');
+    const existing = this.db.query(`SELECT id FROM users WHERE email = ?`).get(email);
+    if (existing) throw new Error('An account with this email already exists');
+
+    const displayName = opts.name?.trim() || email.split('@')[0] || 'Workspace';
+    const { tenant, apiKey } = this.createTenant({
+      name: displayName,
+      plan: opts.plan ?? 'free',
+    });
+    const userId = `usr_${randomBytes(6).toString('hex')}`;
+    const createdAt = Date.now();
+    this.db
+      .query(
+        `INSERT INTO users (id, email, name, password_hash, oauth_provider, oauth_subject, tenant_id, created_at)
+         VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)`
+      )
+      .run(userId, email, displayName, this.hashPassword(opts.password), tenant.id, createdAt);
+
+    const sessionToken = this.createSession(userId, tenant.id);
+    return {
+      user: { id: userId, email, name: displayName, tenantId: tenant.id, oauthProvider: null, createdAt },
+      tenant,
+      sessionToken,
+      apiKey,
+    };
+  }
+
+  loginUserWithEmail(
+    emailRaw: string,
+    password: string
+  ): { user: UserRecord; tenant: TenantRecord; sessionToken: string } | null {
+    const email = emailRaw.trim().toLowerCase();
+    const row = this.db
+      .query(
+        `SELECT id, email, name, password_hash, oauth_provider, tenant_id, created_at
+         FROM users WHERE email = ?`
+      )
+      .get(email) as
+      | {
+          id: string;
+          email: string;
+          name: string;
+          password_hash: string | null;
+          oauth_provider: OAuthProvider | null;
+          tenant_id: string;
+          created_at: number;
+        }
+      | null;
+    if (!row || !row.password_hash) return null;
+    if (!this.verifyPassword(password, row.password_hash)) return null;
+    const tenant = this.getTenant(row.tenant_id);
+    if (!tenant) return null;
+    const sessionToken = this.createSession(row.id, tenant.id);
+    return {
+      user: {
+        id: row.id,
+        email: row.email,
+        name: row.name,
+        tenantId: row.tenant_id,
+        oauthProvider: row.oauth_provider,
+        createdAt: row.created_at,
+      },
+      tenant,
+      sessionToken,
+    };
+  }
+
+  upsertOAuthUser(opts: {
+    provider: OAuthProvider;
+    subject: string;
+    email: string;
+    name?: string;
+  }): { user: UserRecord; tenant: TenantRecord; sessionToken: string; created: boolean } {
+    const email = opts.email.trim().toLowerCase();
+    const byOAuth = this.db
+      .query(
+        `SELECT id, email, name, oauth_provider, tenant_id, created_at
+         FROM users WHERE oauth_provider = ? AND oauth_subject = ?`
+      )
+      .get(opts.provider, opts.subject) as
+      | {
+          id: string;
+          email: string;
+          name: string;
+          oauth_provider: OAuthProvider;
+          tenant_id: string;
+          created_at: number;
+        }
+      | null;
+    if (byOAuth) {
+      const tenant = this.getTenant(byOAuth.tenant_id)!;
+      return {
+        user: {
+          id: byOAuth.id,
+          email: byOAuth.email,
+          name: byOAuth.name,
+          tenantId: byOAuth.tenant_id,
+          oauthProvider: byOAuth.oauth_provider,
+          createdAt: byOAuth.created_at,
+        },
+        tenant,
+        sessionToken: this.createSession(byOAuth.id, tenant.id),
+        created: false,
+      };
+    }
+
+    const byEmail = this.db
+      .query(
+        `SELECT id, email, name, tenant_id, created_at FROM users WHERE email = ?`
+      )
+      .get(email) as { id: string; email: string; name: string; tenant_id: string; created_at: number } | null;
+    if (byEmail) {
+      this.db
+        .query(`UPDATE users SET oauth_provider = ?, oauth_subject = ? WHERE id = ?`)
+        .run(opts.provider, opts.subject, byEmail.id);
+      const tenant = this.getTenant(byEmail.tenant_id)!;
+      return {
+        user: {
+          id: byEmail.id,
+          email: byEmail.email,
+          name: byEmail.name,
+          tenantId: byEmail.tenant_id,
+          oauthProvider: opts.provider,
+          createdAt: byEmail.created_at,
+        },
+        tenant,
+        sessionToken: this.createSession(byEmail.id, tenant.id),
+        created: false,
+      };
+    }
+
+    const displayName = opts.name?.trim() || email.split('@')[0] || 'Workspace';
+    const { tenant } = this.createTenant({ name: displayName, plan: 'free' });
+    const userId = `usr_${randomBytes(6).toString('hex')}`;
+    const createdAt = Date.now();
+    this.db
+      .query(
+        `INSERT INTO users (id, email, name, password_hash, oauth_provider, oauth_subject, tenant_id, created_at)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, ?)`
+      )
+      .run(userId, email, displayName, opts.provider, opts.subject, tenant.id, createdAt);
+    return {
+      user: {
+        id: userId,
+        email,
+        name: displayName,
+        tenantId: tenant.id,
+        oauthProvider: opts.provider,
+        createdAt,
+      },
+      tenant,
+      sessionToken: this.createSession(userId, tenant.id),
+      created: true,
+    };
+  }
+
+  rotateTenantApiKey(tenantId: string): string {
+    const newApiKey = `op_live_${randomBytes(24).toString('hex')}`;
+    this.db
+      .query(`UPDATE tenants SET api_key_hash = ? WHERE id = ?`)
+      .run(sha256Hex(newApiKey), tenantId);
+    return newApiKey;
+  }
+
+  applyBillingCredit(opts: {
+    stripeEventId: string;
+    tenantId: string;
+    kind: string;
+    macSecondsDelta: number;
+    amountCents: number;
+    upgradePlan?: TenantPlan;
+  }): { applied: boolean; tenant: TenantRecord | null } {
+    const existing = this.db
+      .query(`SELECT stripe_event_id FROM billing_events WHERE stripe_event_id = ?`)
+      .get(opts.stripeEventId);
+    if (existing) {
+      return { applied: false, tenant: this.getTenant(opts.tenantId) };
+    }
+    const tx = this.db.transaction(() => {
+      this.db
+        .query(
+          `INSERT INTO billing_events (stripe_event_id, tenant_id, kind, mac_seconds_delta, amount_cents, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          opts.stripeEventId,
+          opts.tenantId,
+          opts.kind,
+          opts.macSecondsDelta,
+          opts.amountCents,
+          Date.now()
+        );
+      if (opts.upgradePlan) {
+        this.db
+          .query(
+            `UPDATE tenants
+             SET mac_seconds_balance = mac_seconds_balance + ?, plan = ?
+             WHERE id = ?`
+          )
+          .run(opts.macSecondsDelta, opts.upgradePlan, opts.tenantId);
+      } else {
+        this.db
+          .query(
+            `UPDATE tenants
+             SET mac_seconds_balance = mac_seconds_balance + ?
+             WHERE id = ?`
+          )
+          .run(opts.macSecondsDelta, opts.tenantId);
+      }
+    });
+    tx();
+    return { applied: true, tenant: this.getTenant(opts.tenantId) };
+  }
+
+  listBillingEvents(tenantId: string): BillingEventRecord[] {
+    const rows = this.db
+      .query(
+        `SELECT stripe_event_id, tenant_id, kind, mac_seconds_delta, amount_cents, created_at
+         FROM billing_events WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 25`
+      )
+      .all(tenantId) as Array<{
+      stripe_event_id: string;
+      tenant_id: string;
+      kind: string;
+      mac_seconds_delta: number;
+      amount_cents: number;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      stripeEventId: r.stripe_event_id,
+      tenantId: r.tenant_id,
+      kind: r.kind,
+      macSecondsDelta: r.mac_seconds_delta,
+      amountCents: r.amount_cents,
+      createdAt: r.created_at,
+    }));
   }
 
   getTenant(tenantId: string): TenantRecord | null {
