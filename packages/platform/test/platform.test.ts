@@ -467,4 +467,70 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     expect(wh2Json.applied).toBe(false);
     expect(wh2Json.tenant.macSecondsBalance).toBe(3900);
   });
+
+  test('Preview origin & sandbox isolation headers + iframe sandbox attribute', async () => {
+    const tmpDir = makeTempDir('openpeach-plat-sandbox-');
+    const archiveBytes = await createSampleRnTarGz();
+
+    const platform = startPlatformServer({
+      port: 0,
+      mode: 'managed',
+      dataDir: path.join(tmpDir, 'platform-sandbox-data'),
+      masterKey: 'sandbox-isolation-master-key-32b',
+      previewOrigin: 'https://preview.openpeach.dev/',
+    });
+    platformServers.push(platform);
+
+    // 1. BFF Console HTML enforces strict sandbox on previewFrame (no allow-same-origin)
+    const consoleRes = await fetch(`${platform.url}/`);
+    expect(consoleRes.status).toBe(200);
+    const consoleHtml = await consoleRes.text();
+    expect(consoleHtml).toContain(
+      'id="previewFrame" title="OpenPeach Hosted Browser Preview" sandbox="allow-scripts allow-forms allow-pointer-lock"'
+    );
+    expect(consoleHtml).not.toContain('allow-same-origin');
+
+    // 2. Upload preview and verify previewOrigin prefix + sandbox CSP + CORS headers
+    const { apiKey } = platform.store.createTenant({ name: 'Sandbox Tenant', plan: 'free' });
+    const form = new FormData();
+    form.set('name', 'sandboxed-app');
+    form.set('archive', new Blob([archiveBytes], { type: 'application/gzip' }), 'app.tar.gz');
+
+    const upRes = await fetch(`${platform.url}/api/v1/previews`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: form,
+    });
+    expect(upRes.status).toBe(201);
+    const upJson = (await upRes.json()) as { preview: { id: string; previewUrl: string } };
+    expect(upJson.preview.previewUrl).toBe(`https://preview.openpeach.dev/p/${upJson.preview.id}/`);
+
+    const listRes = await fetch(`${platform.url}/api/v1/previews`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    const listJson = (await listRes.json()) as { previews: Array<{ id: string; previewUrl: string }> };
+    expect(listJson.previews[0]?.previewUrl).toBe(
+      `https://preview.openpeach.dev/p/${upJson.preview.id}/`
+    );
+
+    // 3. Preview HTML returns CSP sandbox header + CORS + CORP
+    const htmlRes = await fetch(`${platform.url}/p/${upJson.preview.id}/`);
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get('content-security-policy')).toBe(
+      'sandbox allow-scripts allow-forms allow-pointer-lock'
+    );
+    expect(htmlRes.headers.get('access-control-allow-origin')).toBe('*');
+    expect(htmlRes.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
+    expect(htmlRes.headers.get('x-content-type-options')).toBe('nosniff');
+
+    // 4. Shared runtime asset under /_openpeach_shared/ returns CORS + CORP for null-origin sandboxes
+    const sharedDir = path.join(tmpDir, 'platform-sandbox-data', 'shared-assets');
+    const sharedFiles = fs.readdirSync(sharedDir).filter((f) => !f.startsWith('.'));
+    if (sharedFiles.length > 0) {
+      const sharedRes = await fetch(`${platform.url}/_openpeach_shared/${sharedFiles[0]}`);
+      expect(sharedRes.status).toBe(200);
+      expect(sharedRes.headers.get('access-control-allow-origin')).toBe('*');
+      expect(sharedRes.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
+    }
+  });
 });

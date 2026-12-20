@@ -14,6 +14,13 @@ docker compose up -d --build
 
 Caddy automatically provisions TLS certificates for `PLATFORM_DOMAIN`, sets `Cache-Control: public, max-age=31536000, immutable` on `/_openpeach_shared/*`, and streams unbuffered NDJSON on `/api/v1/native-jobs/*/stream`.
 
+### Preview Origin & Sandbox Isolation
+
+All hosted previews at `/p/<id>/` are isolated by default via:
+- `<iframe id="previewFrame" sandbox="allow-scripts allow-forms allow-pointer-lock">` (without `allow-same-origin` or `allow-top-navigation`).
+- HTTP `Content-Security-Policy: sandbox allow-scripts allow-forms allow-pointer-lock` on `/p/<id>/` HTML documents (so even opening `/p/<id>/` in a new tab executes in an opaque `null` origin isolated from console `sessionStorage`).
+- Optional dedicated origin: set `PREVIEW_ORIGIN=https://preview.example.com` (and uncomment the `{$PREVIEW_DOMAIN}` block in `deploy/Caddyfile`) so previews are served from a completely separate domain.
+
 ## 2. Fly.io Deployment
 
 ```bash

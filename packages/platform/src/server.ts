@@ -59,6 +59,7 @@ export interface PlatformServerOptions {
   maxUploadBytes?: number;
   maxConcurrentNativeJobs?: number;
   retryBaseDelayMs?: number;
+  previewOrigin?: string;
   oauth?: OAuthConfig;
   stripe?: StripeConfig;
 }
@@ -120,7 +121,14 @@ function guessMime(filePath: string): string {
   }
 }
 
-function serveStaticFile(rootDir: string, relPath: string, immutable: boolean): Response | null {
+const PREVIEW_SANDBOX_CSP = 'sandbox allow-scripts allow-forms allow-pointer-lock';
+
+function serveStaticFile(
+  rootDir: string,
+  relPath: string,
+  immutable: boolean,
+  opts?: { cors?: boolean; sandboxHtml?: boolean }
+): Response | null {
   const cleanRel = relPath.replace(/^\/+/, '') || 'index.html';
   const resolvedRoot = path.resolve(rootDir);
   const candidate = path.resolve(resolvedRoot, cleanRel);
@@ -132,19 +140,30 @@ function serveStaticFile(rootDir: string, relPath: string, immutable: boolean): 
   const filePath = stat.isDirectory() ? path.join(candidate, 'index.html') : candidate;
   if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null;
 
-  const isHtmlOrManifest =
-    filePath.endsWith('.html') || path.basename(filePath) === 'manifest.json';
+  const isHtml = filePath.endsWith('.html');
+  const isHtmlOrManifest = isHtml || path.basename(filePath) === 'manifest.json';
   const cacheControl =
     immutable && !isHtmlOrManifest
       ? 'public, max-age=31536000, immutable'
       : 'public, max-age=0, must-revalidate';
 
+  const headers: Record<string, string> = {
+    'content-type': guessMime(filePath),
+    'cache-control': cacheControl,
+  };
+  if (opts?.cors) {
+    headers['access-control-allow-origin'] = '*';
+    headers['cross-origin-resource-policy'] = 'cross-origin';
+  }
+  if (opts?.sandboxHtml && isHtml) {
+    headers['content-security-policy'] = PREVIEW_SANDBOX_CSP;
+    headers['x-content-type-options'] = 'nosniff';
+    headers['referrer-policy'] = 'no-referrer';
+  }
+
   return new Response(Bun.file(filePath), {
     status: 200,
-    headers: {
-      'content-type': guessMime(filePath),
-      'cache-control': cacheControl,
-    },
+    headers,
   });
 }
 
@@ -168,6 +187,9 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
   const maxUploadBytes = options.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
   const workerUrl = options.workerUrl?.replace(/\/+$/, '');
   const workerToken = options.workerToken;
+  const previewOrigin = options.previewOrigin?.trim().replace(/\/+$/, '') || '';
+  const formatPreviewUrl = (id: string) =>
+    previewOrigin ? `${previewOrigin}/p/${id}/` : `/p/${id}/`;
 
   fs.mkdirSync(sharedAssetsDir, { recursive: true });
   fs.mkdirSync(previewsDir, { recursive: true });
@@ -232,7 +254,7 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
     // 2. Shared immutable runtime assets (`/_openpeach_shared/*`)
     if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/_openpeach_shared/')) {
       const rel = pathname.slice('/_openpeach_shared/'.length);
-      const res = serveStaticFile(sharedAssetsDir, rel, true);
+      const res = serveStaticFile(sharedAssetsDir, rel, true, { cors: true });
       return res ?? new Response('Not Found', { status: 404 });
     }
 
@@ -249,7 +271,10 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
         return new Response('Preview Not Found', { status: 404 });
       }
       const isHashedAsset = subPath.startsWith('/assets/') || subPath.startsWith('/canvaskit/');
-      const res = serveStaticFile(record.previewPath, subPath, isHashedAsset);
+      const res = serveStaticFile(record.previewPath, subPath, isHashedAsset, {
+        cors: true,
+        sandboxHtml: true,
+      });
       return res ?? new Response('Not Found', { status: 404 });
     }
 
@@ -508,7 +533,7 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
       if (tenantOrRes instanceof Response) return tenantOrRes;
       const previews = store.listPreviews(tenantOrRes.id).map((p) => ({
         ...p,
-        previewUrl: `/p/${p.id}/`,
+        previewUrl: formatPreviewUrl(p.id),
       }));
       return jsonResponse({ previews });
     }
@@ -590,7 +615,7 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
           {
             preview: {
               ...record,
-              previewUrl: `/p/${previewId}/`,
+              previewUrl: formatPreviewUrl(previewId),
             },
           },
           201

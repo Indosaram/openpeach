@@ -499,7 +499,7 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
               <strong>Select or upload a preview</strong>
               <span class="caption">Builds run with shared immutable CanvasKit &amp; runtime assets (Zero Mac cost).</span>
             </div>
-            <iframe id="previewFrame" title="OpenPeach Hosted Browser Preview" class="hidden"></iframe>
+            <iframe id="previewFrame" title="OpenPeach Hosted Browser Preview" sandbox="allow-scripts allow-forms allow-pointer-lock" class="hidden"></iframe>
           </div>
         </main>
       </div>

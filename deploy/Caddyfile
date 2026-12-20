@@ -19,3 +19,15 @@
 
   reverse_proxy platform:4800
 }
+
+# Optional: Dedicated Preview Origin for strict cross-origin tenant preview isolation.
+# Uncomment and set PREVIEW_DOMAIN + PREVIEW_ORIGIN=https://preview.example.com in .env.production.
+# {$PREVIEW_DOMAIN} {
+#   encode zstd gzip
+#   @allowed path /p/* /_openpeach_shared/*
+#   handle @allowed {
+#     reverse_proxy platform:4800
+#   }
+#   respond 404
+# }
+

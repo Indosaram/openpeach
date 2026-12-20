@@ -23,6 +23,7 @@ function parseArgs(argv: string[]) {
   let workerUrl = process.env.OPENPEACH_WORKER_URL;
   let workerToken = process.env.OPENPEACH_WORKER_TOKEN;
   let masterKey = process.env.OPENPEACH_PLATFORM_MASTER_KEY;
+  let previewOrigin = process.env.PREVIEW_ORIGIN;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -34,6 +35,7 @@ function parseArgs(argv: string[]) {
     else if (arg === '--worker-url') workerUrl = next();
     else if (arg === '--worker-token') workerToken = next();
     else if (arg === '--master-key') masterKey = next();
+    else if (arg === '--preview-origin') previewOrigin = next();
   }
 
   if (!masterKey) {
@@ -61,7 +63,7 @@ function parseArgs(argv: string[]) {
     webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
   };
 
-  return { host, port, mode, dataDir, workerUrl, workerToken, masterKey, oauth, stripe };
+  return { host, port, mode, dataDir, workerUrl, workerToken, masterKey, previewOrigin, oauth, stripe };
 }
 
 const opts = parseArgs(process.argv.slice(2));
