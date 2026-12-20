@@ -758,6 +758,23 @@ function normalizeJobCreateBody(raw: unknown): {
     throw new WorkerCommandError('Invalid request field: must be an object');
   }
 
+  const rawApple =
+    rawReq.appleSigning && typeof rawReq.appleSigning === 'object' && !Array.isArray(rawReq.appleSigning)
+      ? (rawReq.appleSigning as Record<string, unknown>)
+      : null;
+  const appleSigning =
+    rawApple &&
+    typeof rawApple.issuerId === 'string' &&
+    typeof rawApple.keyId === 'string' &&
+    typeof rawApple.privateKeyPem === 'string'
+      ? {
+          issuerId: rawApple.issuerId,
+          keyId: rawApple.keyId,
+          privateKeyPem: rawApple.privateKeyPem,
+          ...(typeof rawApple.teamId === 'string' ? { teamId: rawApple.teamId } : {}),
+        }
+      : undefined;
+
   const platform = rawReq.platform === 'android' ? 'android' : 'ios';
   const request: Omit<NativeVerifyRequest, 'projectDir' | 'outDir'> = {
     platform,
@@ -765,6 +782,7 @@ function normalizeJobCreateBody(raw: unknown): {
     deviceBuild: typeof rawReq.deviceBuild === 'boolean' ? rawReq.deviceBuild : undefined,
     shipToTestFlight:
       typeof rawReq.shipToTestFlight === 'boolean' ? rawReq.shipToTestFlight : undefined,
+    appleSigning,
     scheme: typeof rawReq.scheme === 'string' ? rawReq.scheme : undefined,
     device: typeof rawReq.device === 'string' ? rawReq.device : undefined,
     oprecPath: typeof rawReq.oprecPath === 'string' ? rawReq.oprecPath : undefined,

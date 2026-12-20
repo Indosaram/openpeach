@@ -61,14 +61,36 @@ afterEach(() => {
 });
 
 describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', () => {
-  test('full managed flow: Zero-VM preview with shared immutable runtime + metered XenoCI device-build + tenant isolation + Apple credential encryption', async () => {
+  test('full managed flow: BFF console + Zero-VM preview + durable async queue + real ephemeral Apple .p8 TestFlight signing + device-build + cancellation', async () => {
     const workerCacheDir = makeTempDir('openpeach-plat-worker-cache-');
     const platformDataDir = makeTempDir('openpeach-plat-data-');
+
+    let capturedAscIssuer: string | undefined;
+    let capturedAscKeyId: string | undefined;
+    let capturedAscKeyPath: string | undefined;
+    let capturedAscKeyContent: string | undefined;
 
     const mockBoxRunner: CommandRunner = {
       async run(_cmd: string, args: string[], opts?: CommandRunOptions): Promise<CommandRunResult> {
         if (args[0] === '--version') {
           return { exitCode: 0, stdout: 'box 1.4.0\n', stderr: '', timedOut: false, aborted: false, durationMs: 4 };
+        }
+        if (args[0] === 'ship') {
+          capturedAscIssuer = opts?.env?.APP_STORE_CONNECT_ISSUER_ID;
+          capturedAscKeyId = opts?.env?.APP_STORE_CONNECT_KEY_ID;
+          capturedAscKeyPath = opts?.env?.APP_STORE_CONNECT_PRIVATE_KEY_PATH;
+          if (capturedAscKeyPath && fs.existsSync(capturedAscKeyPath)) {
+            capturedAscKeyContent = fs.readFileSync(capturedAscKeyPath, 'utf8');
+          }
+          opts?.onStdoutLine?.(`Shipping with issuer=${capturedAscIssuer} pem=SECRET_P8_BODY`);
+          return {
+            exitCode: 0,
+            stdout: 'Uploaded signed build to TestFlight\n',
+            stderr: '',
+            timedOut: false,
+            aborted: false,
+            durationMs: 1_800,
+          };
         }
         const outJobDir = path.join(opts!.cwd!, '.box', 'out', 'job-real-iphone-1');
         fs.mkdirSync(outJobDir, { recursive: true });
@@ -119,8 +141,14 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     const zeroHeaders = { Authorization: `Bearer ${zeroCredit.apiKey}` };
     const otherHeaders = { Authorization: `Bearer ${other.apiKey}` };
 
-    // Unauthenticated request rejected with 401
+    // Unauthenticated request rejected with 401; BFF Web Console served at GET /
     expect((await fetch(`${platform.url}/api/v1/me`)).status).toBe(401);
+    const bffRes = await fetch(`${platform.url}/`);
+    expect(bffRes.status).toBe(200);
+    const bffHtml = await bffRes.text();
+    expect(bffHtml).toContain('OpenPeach Platform (managed)');
+    expect(bffHtml).toContain('sessionStorage');
+    expect(bffHtml).not.toContain('localStorage');
 
     // 3. Upload & build Zero-VM static preview (shared immutable runtime, zero Mac cost)
     const tarGz = await createSampleRnTarGz();
@@ -196,7 +224,7 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     expect(saveAppleText).not.toContain('SECRET_P8_BODY');
     expect(platform.store.decryptAppleCredentials(pro.tenant.id)?.privateKeyPem).toContain('SECRET_P8_BODY');
 
-    // 7. Full Real-iPhone managed build: trigger -> stream NDJSON -> download device-build.zip -> credits deducted
+    // 7. Full Real-iPhone managed build via durable async queue: returns queued immediately -> streams NDJSON -> downloads device-build.zip
     const buildRes = await fetch(`${platform.url}/api/v1/previews/${preview.id}/native-build`, {
       method: 'POST',
       headers: { ...proHeaders, 'content-type': 'application/json' },
@@ -204,9 +232,10 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     });
     expect(buildRes.status).toBe(202);
     const { job, streamUrl } = (await buildRes.json()) as {
-      job: { id: string };
+      job: { id: string; status: string };
       streamUrl: string;
     };
+    expect(job.status).toBe('queued');
 
     const streamRes = await fetch(`${platform.url}${streamUrl}`, { headers: proHeaders });
     expect(streamRes.status).toBe(200);
@@ -227,7 +256,25 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     });
     expect(otherZipRes.status).toBe(403);
 
-    // Credits deducted after completion
+    // 8. Real TestFlight signing flow: platform decrypts Apple key -> worker passes ephemeral .p8 to box ship -> wipes .p8 in finally
+    const shipRes = await fetch(`${platform.url}/api/v1/previews/${preview.id}/native-build`, {
+      method: 'POST',
+      headers: { ...proHeaders, 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'testflight' }),
+    });
+    expect(shipRes.status).toBe(202);
+    const shipData = (await shipRes.json()) as { job: { id: string }; streamUrl: string };
+    const shipStreamRes = await fetch(`${platform.url}${shipData.streamUrl}`, { headers: proHeaders });
+    expect(shipStreamRes.status).toBe(200);
+    const shipNdjson = await shipStreamRes.text();
+    expect(shipNdjson).not.toContain('SECRET_P8_BODY');
+    expect(capturedAscIssuer).toBe('issuer-1234');
+    expect(capturedAscKeyId).toBe('KEY5678');
+    expect(capturedAscKeyContent).toContain('SECRET_P8_BODY');
+    expect(capturedAscKeyPath).toBeDefined();
+    expect(fs.existsSync(capturedAscKeyPath!)).toBe(false);
+
+    // Credits deducted after both completed jobs
     const updatedTenant = platform.store.getTenant(pro.tenant.id)!;
     expect(updatedTenant.macSecondsBalance).toBeLessThan(120);
   });

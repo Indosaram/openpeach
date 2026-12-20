@@ -12,6 +12,8 @@ export {
   type TenantPlan,
   type TenantRecord,
 } from './store.ts';
+export { renderPlatformConsoleHtml } from './bff-ui.ts';
+export { PlatformJobQueue, type PlatformJobQueueOptions } from './queue.ts';
 export {
   startPlatformServer,
   type PlatformMode,

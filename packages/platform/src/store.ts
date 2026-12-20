@@ -20,7 +20,7 @@ import path from 'node:path';
 export type TenantPlan = 'self-hosted' | 'free' | 'pro';
 export type PreviewStatus = 'building' | 'ready' | 'failed';
 export type NativeBuildMode = 'simulator' | 'device-build' | 'testflight';
-export type NativeJobStatus = 'queued' | 'running' | 'completed' | 'failed';
+export type NativeJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
 export interface TenantRecord {
   id: string;
@@ -52,6 +52,11 @@ export interface NativeJobRecord {
   mode: NativeBuildMode;
   status: NativeJobStatus;
   workerJobId: string | null;
+  scheme?: string | null;
+  device?: string | null;
+  attempts: number;
+  maxAttempts: number;
+  nextRunAt: number;
   macSecondsUsed: number;
   artifacts: string[];
   error: string | null;
@@ -157,6 +162,11 @@ export class PlatformStore {
         mode TEXT NOT NULL,
         status TEXT NOT NULL,
         worker_job_id TEXT,
+        scheme TEXT,
+        device TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3,
+        next_run_at INTEGER NOT NULL DEFAULT 0,
         mac_seconds_used INTEGER NOT NULL DEFAULT 0,
         artifacts_json TEXT NOT NULL DEFAULT '[]',
         error TEXT,
@@ -393,8 +403,8 @@ export class PlatformStore {
     this.db
       .query(
         `INSERT OR REPLACE INTO native_jobs
-         (id, tenant_id, preview_id, mode, status, worker_job_id, mac_seconds_used, artifacts_json, error, created_at, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, tenant_id, preview_id, mode, status, worker_job_id, scheme, device, attempts, max_attempts, next_run_at, mac_seconds_used, artifacts_json, error, created_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         job.id,
@@ -403,6 +413,11 @@ export class PlatformStore {
         job.mode,
         job.status,
         job.workerJobId,
+        job.scheme ?? null,
+        job.device ?? null,
+        job.attempts,
+        job.maxAttempts,
+        job.nextRunAt,
         job.macSecondsUsed,
         JSON.stringify(job.artifacts),
         job.error,
@@ -411,28 +426,24 @@ export class PlatformStore {
       );
   }
 
-  getNativeJob(jobId: string): NativeJobRecord | null {
-    const row = this.db
-      .query(
-        `SELECT id, tenant_id, preview_id, mode, status, worker_job_id, mac_seconds_used, artifacts_json, error, created_at, completed_at
-         FROM native_jobs WHERE id = ?`
-      )
-      .get(jobId) as
-      | {
-          id: string;
-          tenant_id: string;
-          preview_id: string;
-          mode: NativeBuildMode;
-          status: NativeJobStatus;
-          worker_job_id: string | null;
-          mac_seconds_used: number;
-          artifacts_json: string;
-          error: string | null;
-          created_at: number;
-          completed_at: number | null;
-        }
-      | null;
-    if (!row) return null;
+  private mapNativeJobRow(row: {
+    id: string;
+    tenant_id: string;
+    preview_id: string;
+    mode: NativeBuildMode;
+    status: NativeJobStatus;
+    worker_job_id: string | null;
+    scheme: string | null;
+    device: string | null;
+    attempts: number;
+    max_attempts: number;
+    next_run_at: number;
+    mac_seconds_used: number;
+    artifacts_json: string;
+    error: string | null;
+    created_at: number;
+    completed_at: number | null;
+  }): NativeJobRecord {
     return {
       id: row.id,
       tenantId: row.tenant_id,
@@ -440,12 +451,59 @@ export class PlatformStore {
       mode: row.mode,
       status: row.status,
       workerJobId: row.worker_job_id,
+      scheme: row.scheme,
+      device: row.device,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      nextRunAt: row.next_run_at,
       macSecondsUsed: row.mac_seconds_used,
       artifacts: JSON.parse(row.artifacts_json) as string[],
       error: row.error,
       createdAt: row.created_at,
       completedAt: row.completed_at,
     };
+  }
+
+  getNativeJob(jobId: string): NativeJobRecord | null {
+    const row = this.db
+      .query(
+        `SELECT id, tenant_id, preview_id, mode, status, worker_job_id, scheme, device, attempts, max_attempts, next_run_at, mac_seconds_used, artifacts_json, error, created_at, completed_at
+         FROM native_jobs WHERE id = ?`
+      )
+      .get(jobId) as Parameters<PlatformStore['mapNativeJobRow']>[0] | null;
+    if (!row) return null;
+    return this.mapNativeJobRow(row);
+  }
+
+  listNativeJobs(tenantId: string): NativeJobRecord[] {
+    const rows = this.db
+      .query(
+        `SELECT id, tenant_id, preview_id, mode, status, worker_job_id, scheme, device, attempts, max_attempts, next_run_at, mac_seconds_used, artifacts_json, error, created_at, completed_at
+         FROM native_jobs WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100`
+      )
+      .all(tenantId) as Array<Parameters<PlatformStore['mapNativeJobRow']>[0]>;
+    return rows.map((r) => this.mapNativeJobRow(r));
+  }
+
+  claimNextQueuedJob(nowMs: number = Date.now()): NativeJobRecord | null {
+    const row = this.db
+      .query(
+        `SELECT id, tenant_id, preview_id, mode, status, worker_job_id, scheme, device, attempts, max_attempts, next_run_at, mac_seconds_used, artifacts_json, error, created_at, completed_at
+         FROM native_jobs
+         WHERE status = 'queued' AND next_run_at <= ?
+         ORDER BY next_run_at ASC, created_at ASC
+         LIMIT 1`
+      )
+      .get(nowMs) as Parameters<PlatformStore['mapNativeJobRow']>[0] | null;
+    if (!row) return null;
+    const job = this.mapNativeJobRow(row);
+    const updated: NativeJobRecord = {
+      ...job,
+      status: 'running',
+      attempts: job.attempts + 1,
+    };
+    this.saveNativeJob(updated);
+    return updated;
   }
 
   saveAppleCredentials(tenantId: string, creds: AppleCredentialsInput): AppleCredentialsMeta {

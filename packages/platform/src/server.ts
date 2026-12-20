@@ -22,8 +22,9 @@ import { buildStaticPreview } from '../../cli/src/commands/build.ts';
 import {
   ArchiveSecurityError,
   extractSafeTarGz,
-  packFilteredProjectArchive,
 } from '../../qa/src/archive.ts';
+import { renderPlatformConsoleHtml } from './bff-ui.ts';
+import { PlatformJobQueue } from './queue.ts';
 import {
   PlatformStore,
   type NativeBuildMode,
@@ -44,6 +45,8 @@ export interface PlatformServerOptions {
   workerUrl?: string;
   workerToken?: string;
   maxUploadBytes?: number;
+  maxConcurrentNativeJobs?: number;
+  retryBaseDelayMs?: number;
 }
 
 export interface RunningPlatformServer {
@@ -53,6 +56,7 @@ export interface RunningPlatformServer {
   port: number;
   mode: PlatformMode;
   store: PlatformStore;
+  queue: PlatformJobQueue;
   stop: () => void;
 }
 
@@ -156,6 +160,16 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
   fs.mkdirSync(sourcesDir, { recursive: true });
 
   const store = new PlatformStore(dbPath, options.masterKey);
+  const queue = new PlatformJobQueue({
+    store,
+    dataDir,
+    sourcesDir,
+    workerUrl,
+    workerToken,
+    maxConcurrency: options.maxConcurrentNativeJobs ?? 2,
+    retryBaseDelayMs: options.retryBaseDelayMs ?? 100,
+  });
+  const consoleHtml = renderPlatformConsoleHtml(mode);
 
   const requireTenant = (req: Request): TenantRecord | Response => {
     const token = extractBearerToken(req);
@@ -170,6 +184,17 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
     const url = new URL(req.url);
     const { pathname } = url;
     const method = req.method.toUpperCase();
+
+    // 0. Browser-Facing Frontend (BFF) Console
+    if ((method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '/index.html')) {
+      return new Response(consoleHtml, {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-cache',
+        },
+      });
+    }
 
     // 1. Public health
     if (method === 'GET' && pathname === '/healthz') {
@@ -429,74 +454,45 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
       }
 
       const jobId = `job_${randomBytes(6).toString('hex')}`;
-      const tmpArchive = path.join(dataDir, `upload-${jobId}.tar.gz`);
-      try {
-        const packed = await packFilteredProjectArchive(srcDir, tmpArchive);
-        const archiveBytes = new Uint8Array(fs.readFileSync(packed.archivePath));
-        const form = new FormData();
-        form.set(
-          'metadata',
-          JSON.stringify({
-            contentHash: packed.contentHash,
-            request: {
-              platform: 'ios',
-              profile: false,
-              scheme: typeof body.scheme === 'string' ? body.scheme : undefined,
-              device: typeof body.device === 'string' ? body.device : undefined,
-              deviceBuild: buildMode === 'device-build',
-              shipToTestFlight: buildMode === 'testflight',
-            },
-          })
-        );
-        form.set(
-          'archive',
-          new Blob([archiveBytes], { type: 'application/gzip' }),
-          'workspace.tar.gz'
-        );
+      const jobRecord: NativeJobRecord = {
+        id: jobId,
+        tenantId: tenantOrRes.id,
+        previewId,
+        mode: buildMode,
+        status: 'queued',
+        workerJobId: null,
+        scheme: typeof body.scheme === 'string' ? body.scheme : null,
+        device: typeof body.device === 'string' ? body.device : null,
+        attempts: 0,
+        maxAttempts: 3,
+        nextRunAt: Date.now(),
+        macSecondsUsed: 0,
+        artifacts: [],
+        error: null,
+        createdAt: Date.now(),
+        completedAt: null,
+      };
+      queue.enqueue(jobRecord);
 
-        const workerRes = await fetch(`${workerUrl}/v1/jobs`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${workerToken}` },
-          body: form,
-        });
-        const workerJson = (await workerRes.json()) as { jobId?: string; error?: string };
-        if (!workerRes.ok || !workerJson.jobId) {
-          return jsonResponse(
-            { error: workerJson.error ?? `Worker rejected job (${workerRes.status})` },
-            502
-          );
-        }
-
-        const jobRecord: NativeJobRecord = {
-          id: jobId,
-          tenantId: tenantOrRes.id,
-          previewId,
-          mode: buildMode,
-          status: 'running',
-          workerJobId: workerJson.jobId,
-          macSecondsUsed: 0,
-          artifacts: [],
-          error: null,
-          createdAt: Date.now(),
-          completedAt: null,
-        };
-        store.saveNativeJob(jobRecord);
-
-        return jsonResponse(
-          {
-            job: jobRecord,
-            streamUrl: `/api/v1/native-jobs/${jobId}/stream`,
-          },
-          202
-        );
-      } finally {
-        fs.rmSync(tmpArchive, { force: true });
-      }
+      return jsonResponse(
+        {
+          job: jobRecord,
+          streamUrl: `/api/v1/native-jobs/${jobId}/stream`,
+        },
+        202
+      );
     }
 
-    // 9. Get native job status (`GET /api/v1/native-jobs/:id`)
+    // 8b. List tenant native jobs (`GET /api/v1/native-jobs`)
+    if (method === 'GET' && pathname === '/api/v1/native-jobs') {
+      const tenantOrRes = requireTenant(req);
+      if (tenantOrRes instanceof Response) return tenantOrRes;
+      return jsonResponse({ jobs: store.listNativeJobs(tenantOrRes.id) });
+    }
+
+    // 9. Get or cancel native job (`GET` / `DELETE /api/v1/native-jobs/:id`)
     const jobStatusMatch = /^\/api\/v1\/native-jobs\/([^/]+)$/.exec(pathname);
-    if (method === 'GET' && jobStatusMatch) {
+    if ((method === 'GET' || method === 'DELETE') && jobStatusMatch) {
       const tenantOrRes = requireTenant(req);
       if (tenantOrRes instanceof Response) return tenantOrRes;
       const job = store.getNativeJob(jobStatusMatch[1]!);
@@ -504,10 +500,14 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
       if (job.tenantId !== tenantOrRes.id) {
         return jsonResponse({ error: 'Forbidden: job belongs to another tenant' }, 403);
       }
+      if (method === 'DELETE') {
+        const cancelled = await queue.cancel(job.id);
+        return jsonResponse({ job: cancelled });
+      }
       return jsonResponse({ job });
     }
 
-    // 10. Stream native job NDJSON & meter macSeconds on completion (`GET /api/v1/native-jobs/:id/stream`)
+    // 10. Real incremental NDJSON stream (`GET /api/v1/native-jobs/:id/stream`)
     const jobStreamMatch = /^\/api\/v1\/native-jobs\/([^/]+)\/stream$/.exec(pathname);
     if (method === 'GET' && jobStreamMatch) {
       const tenantOrRes = requireTenant(req);
@@ -517,65 +517,13 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
       if (job.tenantId !== tenantOrRes.id) {
         return jsonResponse({ error: 'Forbidden: job belongs to another tenant' }, 403);
       }
-      if (!workerUrl || !workerToken || !job.workerJobId) {
-        return jsonResponse({ error: 'Worker stream unavailable' }, 503);
-      }
 
-      const upstream = await fetch(`${workerUrl}/v1/jobs/${job.workerJobId}/stream`, {
-        headers: { Authorization: `Bearer ${workerToken}` },
-      });
-      if (!upstream.ok) {
-        return jsonResponse({ error: `Worker stream failed (${upstream.status})` }, 502);
-      }
-      const ndjsonText = await upstream.text();
-      // Meter macSecondsUsed and persist discovered artifacts once when terminal event arrives
-      if (job.status !== 'completed' && job.status !== 'failed') {
-        let finalStatus: NativeJobRecord['status'] = 'completed';
-        let durationMs = 1000;
-        let errMsg: string | null = null;
-        const foundArtifacts = new Set<string>(job.artifacts);
-        for (const line of ndjsonText.split('\n')) {
-          if (!line.trim()) continue;
-          try {
-            const evt = JSON.parse(line) as {
-              type?: string;
-              artifactName?: string;
-              message?: string;
-              report?: { totalDurationMs?: number; artifacts?: Record<string, string>; passed?: boolean };
-            };
-            if (evt.type === 'artifact' && evt.artifactName) {
-              foundArtifacts.add(evt.artifactName);
-            }
-            if (evt.type === 'complete' && evt.report) {
-              durationMs = Math.max(1000, evt.report.totalDurationMs ?? 1000);
-              for (const k of Object.keys(evt.report.artifacts ?? {})) {
-                foundArtifacts.add(k);
-              }
-              finalStatus = evt.report.passed === false ? 'failed' : 'completed';
-            }
-            if (evt.type === 'error') {
-              finalStatus = 'failed';
-              errMsg = evt.message ?? 'Native build failed';
-            }
-          } catch {
-            // Ignore non-JSON lines
-          }
-        }
-        const macSecondsUsed = Math.max(1, Math.ceil(durationMs / 1000));
-        store.deductMacSeconds(job.tenantId, macSecondsUsed);
-        store.saveNativeJob({
-          ...job,
-          status: finalStatus,
-          macSecondsUsed,
-          artifacts: Array.from(foundArtifacts).sort(),
-          error: errMsg,
-          completedAt: Date.now(),
-        });
-      }
-
-      return new Response(ndjsonText, {
+      return new Response(queue.createNdjsonStream(job.id), {
         status: 200,
-        headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+        headers: {
+          'content-type': 'application/x-ndjson; charset=utf-8',
+          'cache-control': 'no-cache',
+        },
       });
     }
 
@@ -629,7 +577,9 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
     url: `http://${host}:${boundPort}`,
     mode,
     store,
+    queue,
     stop: () => {
+      queue.stop();
       server.stop(true);
       store.close();
     },

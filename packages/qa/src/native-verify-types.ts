@@ -122,6 +122,13 @@ export interface NativeReplaySummary {
   durationMs: number;
 }
 
+export interface AppleSigningCredentials {
+  issuerId: string;
+  keyId: string;
+  privateKeyPem: string;
+  teamId?: string;
+}
+
 export interface NativeVerifyRequest {
   projectDir: string;
   platform: NativePlatform;
@@ -138,6 +145,7 @@ export interface NativeVerifyRequest {
   outDir: string;
   deviceBuild?: boolean;
   shipToTestFlight?: boolean;
+  appleSigning?: AppleSigningCredentials;
   timeoutMs?: number;
   signal?: AbortSignal;
 }

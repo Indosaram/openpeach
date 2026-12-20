@@ -19,10 +19,13 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   evaluatePerformanceBudgets,
@@ -692,8 +695,25 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
     });
 
     const streamedLines: string[] = [];
+    const perReqSecrets: string[] = [];
+    if (req.appleSigning?.privateKeyPem) {
+      perReqSecrets.push(req.appleSigning.privateKeyPem);
+      for (const pemLine of req.appleSigning.privateKeyPem.split(/\r?\n/)) {
+        const trimmed = pemLine.trim();
+        if (trimmed.length >= 8 && !trimmed.startsWith('-----')) {
+          perReqSecrets.push(trimmed);
+        }
+      }
+    }
+    const redactLine = (text: string): string => {
+      let out = this.redact(text);
+      for (const secret of perReqSecrets) {
+        out = redactSecret(out, secret);
+      }
+      return out;
+    };
     const pushLogLine = (phase: NativeVerifyPhase, line: string): void => {
-      const sanitized = this.redact(line);
+      const sanitized = redactLine(line);
       if (sanitized.length === 0) return;
       if (streamedLines.length < MAX_LOG_EXCERPT_LINES) {
         streamedLines.push(sanitized);
@@ -706,13 +726,35 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
       });
     };
 
-    const buildRes = await runWithinBudget(invocation.cmd, buildArgs, {
-      cwd: req.projectDir,
-      env: this.env,
-      signal: req.signal,
-      onStdoutLine: (line) => pushLogLine('build', line),
-      onStderrLine: (line) => pushLogLine('build', line),
-    });
+    // Materialize ephemeral 0o600 Apple .p8 key only for this invocation and always wipe in finally
+    let ephemeralSigningDir: string | null = null;
+    const runEnv: Record<string, string | undefined> = { ...(this.env ?? {}) };
+    if (effectiveShip && req.appleSigning) {
+      ephemeralSigningDir = mkdtempSync(path.join(os.tmpdir(), 'openpeach-asc-key-'));
+      const keyFilePath = path.join(ephemeralSigningDir, `AuthKey_${req.appleSigning.keyId}.p8`);
+      writeFileSync(keyFilePath, req.appleSigning.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
+      runEnv.APP_STORE_CONNECT_ISSUER_ID = req.appleSigning.issuerId;
+      runEnv.APP_STORE_CONNECT_KEY_ID = req.appleSigning.keyId;
+      runEnv.APP_STORE_CONNECT_PRIVATE_KEY_PATH = keyFilePath;
+      if (req.appleSigning.teamId) {
+        runEnv.APPLE_TEAM_ID = req.appleSigning.teamId;
+      }
+    }
+
+    let buildRes: CommandRunResult;
+    try {
+      buildRes = await runWithinBudget(invocation.cmd, buildArgs, {
+        cwd: req.projectDir,
+        env: runEnv,
+        signal: req.signal,
+        onStdoutLine: (line) => pushLogLine('build', line),
+        onStderrLine: (line) => pushLogLine('build', line),
+      });
+    } finally {
+      if (ephemeralSigningDir) {
+        rmSync(ephemeralSigningDir, { recursive: true, force: true });
+      }
+    }
 
     if (buildRes.aborted || req.signal?.aborted) {
       emit({
