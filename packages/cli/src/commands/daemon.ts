@@ -822,7 +822,7 @@ function computeXenociAuthHint(
   env: Record<string, string | undefined>,
   xenociBox: boolean,
 ): 'env-token' | 'cli-installed' | 'missing' {
-  if (env.XENOCI_TOKEN?.trim() || env.XENOCI_API_KEY?.trim()) {
+  if (env.BOX_API_KEY?.trim() || env.XENOCI_TOKEN?.trim() || env.XENOCI_API_KEY?.trim()) {
     return 'env-token';
   }
   if (xenociBox) {

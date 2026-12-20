@@ -101,3 +101,34 @@ bun run prewarm:swift
 With a warm cache volume:
 - Subsequent unchanged app builds hit the content-hashed `.wasm` cache in **~100–220 ms**.
 - New SwiftUI apps skip SDK recompilation and link directly against the prebuilt SDK archive.
+
+## 4. Self-Hosted & Managed Real-iPhone Build Worker (`openpeach worker`)
+
+OpenPeach separates **instant Zero-VM browser previews** from **on-demand real-iPhone / native iOS builds** using the same HTTP + NDJSON worker protocol (`openpeach worker`), so the browser UI behaves identically whether a build runs locally or on a managed cloud host:
+
+### Option A — Self-Hosted (Your Own Mac or Your Own XenoCI Key)
+
+Run on your own Mac (uses local Xcode/simctl):
+
+```bash
+openpeach worker --backend local --token "$OPENPEACH_WORKER_TOKEN" --host 0.0.0.0 --port 4789
+```
+
+Or run on any Linux server backed by your XenoCI account:
+
+```bash
+export BOX_API_KEY="box_..."
+openpeach worker --backend xenoci --token "$OPENPEACH_WORKER_TOKEN" --host 0.0.0.0 --port 4789
+```
+
+(`--backend auto` automatically selects `local` on macOS with Xcode and `xenoci` on Linux/cloud hosts.)
+
+### Option B — Managed Platform Service (Browser-Only UX for End Users)
+
+1. Host the static browser preview via `openpeach build` (Zero-VM, instant load).
+2. Run `openpeach worker --backend xenoci` inside your private platform network with the platform's `BOX_API_KEY` (never exposed to browsers; redacted from all logs, NDJSON streams, and reports).
+3. When a user clicks **"Test on Real iPhone"** in the browser, your platform API forwards the job to `/v1/jobs` with:
+   - `{ deviceBuild: true }` -> XenoCI builds a real-device Release archive and the worker serves `/v1/jobs/:id/artifacts/device-build.zip`.
+   - `{ shipToTestFlight: true }` -> XenoCI runs `box ship` to archive, sign, and upload to TestFlight for direct iPhone installation.
+   - Default (`deviceBuild: false`) -> XenoCI simulator build + `screenshot.png` streamed live over `/v1/jobs/:id/stream`.
+

@@ -37,6 +37,7 @@ import {
   type RemoteJobCreateResponse,
   type RemoteJobStatus,
   type RemoteJobStatusResponse,
+  type XenoCiBackendOptions,
 } from '../../../qa/src/native-verify-types.ts';
 import { redactSecret } from '../../../qa/src/pr-comment.ts';
 import { evaluateOriginAndPna } from '../daemon/security.ts';
@@ -61,6 +62,10 @@ export const DERIVED_DATA_WILDCARD_PIN = '*:derived-data' as const;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const JOB_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
+export type WorkerBackendMode = 'auto' | 'local' | 'xenoci';
+export const DEFAULT_WORKER_BACKEND: WorkerBackendMode = 'auto';
+const VALID_WORKER_BACKENDS = new Set<WorkerBackendMode>(['auto', 'local', 'xenoci']);
+
 export const WORKER_USAGE = `Usage:
   openpeach worker --token <secret> [options]
 
@@ -68,13 +73,15 @@ Options:
   --port <n>               Port to listen on (default: ${DEFAULT_WORKER_PORT})
   --host <addr>            Bind address (default: ${DEFAULT_WORKER_HOST})
   --token <secret>         Bearer auth token (or OPENPEACH_WORKER_TOKEN, min ${MIN_WORKER_TOKEN_LENGTH} chars)
+  --backend <mode>         Execution backend: auto | local | xenoci (default: ${DEFAULT_WORKER_BACKEND}, or OPENPEACH_WORKER_BACKEND)
+  --allow-npx              Allow npx fallback for @xenoci/box when --backend xenoci is used
   --cache-dir <path>       Cache root directory (default: ~/.cache/openpeach-worker)
   --max-cache-gb <n>       Maximum cache size in GB (default: ${DEFAULT_MAX_CACHE_GB})
   --cache-ttl-hours <n>    Cache entry TTL in hours (default: ${DEFAULT_CACHE_TTL_HOURS})
   --max-upload-mb <n>      Maximum compressed upload size in MB (default: ${DEFAULT_MAX_UPLOAD_MB})
   --job-timeout-ms <n>     Per-job timeout in milliseconds (default: ${DEFAULT_JOB_TIMEOUT_MS})
   --concurrency <n>        Maximum concurrent verification jobs (default: ${DEFAULT_WORKER_CONCURRENCY})
-  --warm-device <name>     Optional iOS simulator name/UDID to pre-warm on startup
+  --warm-device <name>     Optional iOS simulator name/UDID to pre-warm on startup (local backend)
   --allow-origin <origin>  Allowed browser CORS/PNA origin (repeatable, or OPENPEACH_WORKER_ALLOWED_ORIGINS)
   -h, --help               Show this help message`;
 
@@ -591,6 +598,9 @@ export interface WorkerServerOptions {
   concurrency?: number;
   warmDevice?: string;
   allowedOrigins?: Iterable<string>;
+  backendMode?: WorkerBackendMode;
+  allowNpx?: boolean;
+  xenociOptions?: XenoCiBackendOptions;
   backend?: WorkerBackendFactory;
   now?: () => number;
   evictIntervalMs?: number;
@@ -752,6 +762,9 @@ function normalizeJobCreateBody(raw: unknown): {
   const request: Omit<NativeVerifyRequest, 'projectDir' | 'outDir'> = {
     platform,
     profile: Boolean(rawReq.profile),
+    deviceBuild: typeof rawReq.deviceBuild === 'boolean' ? rawReq.deviceBuild : undefined,
+    shipToTestFlight:
+      typeof rawReq.shipToTestFlight === 'boolean' ? rawReq.shipToTestFlight : undefined,
     scheme: typeof rawReq.scheme === 'string' ? rawReq.scheme : undefined,
     device: typeof rawReq.device === 'string' ? rawReq.device : undefined,
     oprecPath: typeof rawReq.oprecPath === 'string' ? rawReq.oprecPath : undefined,
@@ -959,6 +972,16 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
     now: options.now,
   });
 
+  const requestedBackendMode: WorkerBackendMode = options.backendMode ?? DEFAULT_WORKER_BACKEND;
+  const resolvedBackendMode: 'local' | 'xenoci' =
+    requestedBackendMode === 'xenoci'
+      ? 'xenoci'
+      : requestedBackendMode === 'local'
+        ? 'local'
+        : process.platform === 'darwin' && typeof Bun !== 'undefined' && Bun.which('xcodebuild') !== null
+          ? 'local'
+          : 'xenoci';
+
   let defaultBackendPromise: Promise<NativeVerifyBackend> | null = null;
   const resolveBackend = async (): Promise<NativeVerifyBackend> => {
     if (options.backend) {
@@ -966,6 +989,14 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
     }
     if (!defaultBackendPromise) {
       defaultBackendPromise = (async () => {
+        if (resolvedBackendMode === 'xenoci') {
+          const { XenoCiVerifyBackend } = await import('../../../qa/src/xenoci-backend.ts');
+          return new XenoCiVerifyBackend({
+            allowNpx: options.allowNpx ?? false,
+            timeoutMs: jobTimeoutMs,
+            ...(options.xenociOptions ?? {}),
+          });
+        }
         const [{ IosNativeVerifyBackend, WarmSimulatorPool }, { XctraceProfiler }, { OprecNativeReplayer }] =
           await Promise.all([
             import('../../../qa/src/native-ios-backend.ts'),
@@ -992,7 +1023,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
     return defaultBackendPromise;
   };
 
-  if (options.warmDevice && !options.backend && process.platform === 'darwin') {
+  if (options.warmDevice && !options.backend && resolvedBackendMode === 'local' && process.platform === 'darwin') {
     void resolveBackend().catch(() => {
       // Best-effort startup warm-up
     });
@@ -1003,7 +1034,14 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
   let activeJobs = 0;
   let stopped = false;
 
-  const safeRedact = (msg: string): string => redactSecret(msg, token);
+  const safeRedact = (msg: string): string => {
+    let out = redactSecret(msg, token);
+    const boxKey = process.env.BOX_API_KEY?.trim();
+    if (boxKey) out = redactSecret(out, boxKey);
+    const xenoKey = process.env.XENOCI_API_KEY?.trim();
+    if (xenoKey) out = redactSecret(out, xenoKey);
+    return out;
+  };
 
   const emitJobEvent = (job: WorkerJobRecord, evt: NativeVerifyProgressEvent): void => {
     const isTerminalEvent = evt.type === 'complete' || evt.type === 'error';
@@ -1146,6 +1184,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       projectDir: job.workspaceDir,
       outDir: job.artifactsDir,
       timeoutMs: effectiveTimeoutMs,
+      signal: job.abortController.signal,
     };
 
     let verifyPromise: Promise<NativeVerifyReport> | null = null;
@@ -1816,6 +1855,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
         protocolVersion: WORKER_PROTOCOL_VERSION,
         platform: process.platform,
         arch: process.arch,
+        backendMode: resolvedBackendMode,
         backend: backendStatus,
         activeJobs,
         queuedJobs: pendingQueue.length,
@@ -1996,6 +2036,8 @@ export interface ParsedWorkerArgs {
   host: string;
   port: number;
   token: string;
+  backendMode: WorkerBackendMode;
+  allowNpx: boolean;
   cacheDir: string;
   maxCacheGb: number;
   cacheTtlHours: number;
@@ -2010,6 +2052,7 @@ const WORKER_VALUE_FLAGS = new Set([
   '--port',
   '--host',
   '--token',
+  '--backend',
   '--cache-dir',
   '--max-cache-gb',
   '--cache-ttl-hours',
@@ -2034,11 +2077,17 @@ export function parseWorkerArgs(
   const flagValues = new Map<string, string>();
   const cliAllowedOrigins: string[] = [];
   let help = false;
+  let allowNpx = false;
 
   for (let i = 0; i < cliArgs.length; i++) {
     const arg = cliArgs[i]!;
     if (arg === '-h' || arg === '--help') {
       help = true;
+      continue;
+    }
+
+    if (arg === '--allow-npx') {
+      allowNpx = true;
       continue;
     }
 
@@ -2096,6 +2145,8 @@ export function parseWorkerArgs(
       host: DEFAULT_WORKER_HOST,
       port: DEFAULT_WORKER_PORT,
       token: '',
+      backendMode: DEFAULT_WORKER_BACKEND,
+      allowNpx: false,
       cacheDir: path.join(os.homedir(), '.cache', 'openpeach-worker'),
       maxCacheGb: DEFAULT_MAX_CACHE_GB,
       cacheTtlHours: DEFAULT_CACHE_TTL_HOURS,
@@ -2105,6 +2156,20 @@ export function parseWorkerArgs(
       allowedOrigins: [],
     };
   }
+
+  const rawBackend = (
+    flagValues.get('--backend') ??
+    env.OPENPEACH_WORKER_BACKEND ??
+    DEFAULT_WORKER_BACKEND
+  )
+    .trim()
+    .toLowerCase();
+  if (!VALID_WORKER_BACKENDS.has(rawBackend as WorkerBackendMode)) {
+    throw new WorkerCommandError(
+      `Invalid --backend value: "${rawBackend}" (expected auto, local, or xenoci)`,
+    );
+  }
+  const backendMode = rawBackend as WorkerBackendMode;
 
   const host = flagValues.get('--host') ?? DEFAULT_WORKER_HOST;
   const rawPort = flagValues.get('--port');
@@ -2149,6 +2214,8 @@ export function parseWorkerArgs(
     host,
     port,
     token,
+    backendMode,
+    allowNpx,
     cacheDir,
     maxCacheGb,
     cacheTtlHours,
@@ -2174,6 +2241,8 @@ export async function runWorkerCommand(cliArgs: string[]): Promise<void> {
       host: parsed.host,
       port: parsed.port,
       token: parsed.token,
+      backendMode: parsed.backendMode,
+      allowNpx: parsed.allowNpx,
       cacheDir: parsed.cacheDir,
       maxCacheGb: parsed.maxCacheGb,
       cacheTtlHours: parsed.cacheTtlHours,
@@ -2185,7 +2254,7 @@ export async function runWorkerCommand(cliArgs: string[]): Promise<void> {
     });
 
     console.log(
-      `OpenPeach BYO Remote Mac worker listening:\n` +
+      `OpenPeach Native Build Worker listening (${parsed.backendMode}):\n` +
         `  URL:          ${running.url}\n` +
         `  Bind:         ${running.host}:${running.port}\n` +
         `  Cache Dir:    ${running.cacheManager.cacheDir}\n` +

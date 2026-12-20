@@ -25,6 +25,7 @@ export interface XenoCiBackendOptions {
   boxBin?: string;
   allowNpx?: boolean;
   deviceBuild?: boolean;
+  shipToTestFlight?: boolean;
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
 }
@@ -135,6 +136,8 @@ export interface NativeVerifyRequest {
   budgets?: PerformanceBudgets;
   osEvents?: NativeOsEventSpec[];
   outDir: string;
+  deviceBuild?: boolean;
+  shipToTestFlight?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
 }

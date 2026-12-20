@@ -15,7 +15,14 @@
  */
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import {
   evaluatePerformanceBudgets,
@@ -50,6 +57,7 @@ export const XENOCI_UNAVAILABLE_REASON =
   'XenoCI Box CLI (`box`) not found. Install via `npm i -g @xenoci/box && box login` (first GitHub sign-in includes $10 free credit) or use `--backend remote` with your own BYO Mac worker.';
 
 const SENSITIVE_ENV_KEYS = [
+  'BOX_API_KEY',
   'XENOCI_TOKEN',
   'XENOCI_API_KEY',
   'OPENPEACH_WORKER_TOKEN',
@@ -59,6 +67,36 @@ const SENSITIVE_ENV_KEYS = [
   'APPLE_CERT_P12_BASE64',
   'APPLE_PROVISIONING_PROFILE_BASE64',
 ] as const;
+
+function findDeviceBuildArchive(projectDir: string, jobId?: string): string | null {
+  if (jobId) {
+    const exact = path.join(projectDir, '.box', 'out', jobId, 'device-build.zip');
+    if (existsSync(exact)) return exact;
+  }
+  const boxOutDir = path.join(projectDir, '.box', 'out');
+  if (existsSync(boxOutDir)) {
+    let newestPath: string | null = null;
+    let newestMtime = -1;
+    try {
+      for (const entry of readdirSync(boxOutDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidate = path.join(boxOutDir, entry.name, 'device-build.zip');
+        if (!existsSync(candidate)) continue;
+        const mtime = statSync(candidate).mtimeMs;
+        if (mtime > newestMtime) {
+          newestMtime = mtime;
+          newestPath = candidate;
+        }
+      }
+    } catch {
+      // Ignore unreadable .box/out directory
+    }
+    if (newestPath) return newestPath;
+  }
+  const rootCandidate = path.join(projectDir, 'device-build.zip');
+  if (existsSync(rootCandidate)) return rootCandidate;
+  return null;
+}
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -455,6 +493,7 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
   private readonly boxBin: string;
   private readonly allowNpx: boolean;
   private readonly deviceBuild: boolean;
+  private readonly shipToTestFlight: boolean;
   private readonly timeoutMs: number;
   private readonly env?: Record<string, string | undefined>;
   private readonly runner: CommandRunner;
@@ -467,6 +506,7 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
     this.boxBin = opts.boxBin ?? 'box';
     this.allowNpx = opts.allowNpx ?? false;
     this.deviceBuild = opts.deviceBuild ?? false;
+    this.shipToTestFlight = opts.shipToTestFlight ?? false;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_XENOCI_TIMEOUT_MS;
     this.env = opts.env;
     this.runner = opts.runner ?? defaultCommandRunner;
@@ -619,15 +659,20 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
 
     throwIfAborted('build');
 
-    // Phase 2: build
-    const buildArgs = [...invocation.prefixArgs, 'build', '--platform', 'ios'];
-    if (this.deviceBuild) {
+    // Phase 2: build (or ship to TestFlight)
+    const effectiveShip = req.shipToTestFlight ?? this.shipToTestFlight;
+    const effectiveDeviceBuild = effectiveShip ? true : (req.deviceBuild ?? this.deviceBuild);
+
+    const buildArgs = effectiveShip
+      ? [...invocation.prefixArgs, 'ship', '--platform', 'ios']
+      : [...invocation.prefixArgs, 'build', '--platform', 'ios'];
+    if (!effectiveShip && effectiveDeviceBuild) {
       buildArgs.push('--device-build');
     }
     if (req.scheme) {
       buildArgs.push('--scheme', req.scheme);
     }
-    if (req.device) {
+    if (!effectiveShip && req.device) {
       buildArgs.push('--device', req.device);
     }
 
@@ -638,9 +683,11 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
     emit({
       type: 'phase',
       phase: 'build',
-      message: this.deviceBuild
-        ? 'Running XenoCI iOS device build'
-        : 'Running XenoCI iOS simulator build',
+      message: effectiveShip
+        ? 'Archiving, signing, and uploading iOS build to TestFlight via XenoCI'
+        : effectiveDeviceBuild
+          ? 'Running XenoCI iOS device build'
+          : 'Running XenoCI iOS simulator build',
       timestampMs: Date.now(),
     });
 
@@ -735,17 +782,34 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
 
     throwIfAborted('launch');
 
-    // Phase 3: launch (optional box test + box screenshot)
+    // Phase 3: launch (optional box test + box screenshot, or collect device-build.zip)
     emit({
       type: 'phase',
       phase: 'launch',
-      message: this.deviceBuild
-        ? 'Finalizing iOS device build output'
-        : 'Launching app and capturing artifacts on XenoCI simulator',
+      message: effectiveShip
+        ? 'Finalizing TestFlight upload on XenoCI'
+        : effectiveDeviceBuild
+          ? 'Finalizing iOS device build output'
+          : 'Launching app and capturing artifacts on XenoCI simulator',
       timestampMs: Date.now(),
     });
 
     const artifacts: Record<string, string> = {};
+    if (effectiveDeviceBuild && !effectiveShip) {
+      const deviceZipSrc = findDeviceBuildArchive(req.projectDir, jobId);
+      if (deviceZipSrc) {
+        const deviceZipDst = path.join(req.outDir, 'device-build.zip');
+        copyFileSync(deviceZipSrc, deviceZipDst);
+        artifacts['device-build.zip'] = deviceZipDst;
+        emit({
+          type: 'artifact',
+          phase: 'launch',
+          artifactName: 'device-build.zip',
+          message: `Collected iOS device build archive: ${deviceZipDst}`,
+          timestampMs: Date.now(),
+        });
+      }
+    }
     let testFailed = false;
     let testFailureSnippet: string | undefined;
 
@@ -790,7 +854,7 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
       }
     }
 
-    if (this.captureScreenshot && !this.deviceBuild && !testFailed) {
+    if (this.captureScreenshot && !effectiveDeviceBuild && !testFailed) {
       throwIfAborted('launch');
       const screenshotPath = path.join(req.outDir, 'screenshot.png');
       const screenshotArgs = [
@@ -875,7 +939,7 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
       buildDurationMs: buildRes.durationMs,
       buildCommand: buildCommandDisplay,
       stderrSnippet: testFailureSnippet,
-      launched: !this.deviceBuild,
+      launched: !effectiveDeviceBuild,
       errorCount: testFailed ? 1 : 0,
       logExcerpt: streamedLines.slice(-MAX_LOG_EXCERPT_LINES),
       artifacts,
@@ -932,7 +996,11 @@ export class XenoCiVerifyBackend implements NativeVerifyBackend {
       device: {
         name:
           params.req.device ??
-          (this.deviceBuild ? 'iOS Device Build' : 'XenoCI iOS Simulator'),
+          (params.req.shipToTestFlight || this.shipToTestFlight
+            ? 'iOS TestFlight'
+            : params.req.deviceBuild || this.deviceBuild
+              ? 'iOS Device Build'
+              : 'XenoCI iOS Simulator'),
         udid: params.jobId ?? 'xenoci-remote',
         runtime: 'iOS (XenoCI)',
       },
