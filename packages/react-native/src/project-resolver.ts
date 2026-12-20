@@ -126,11 +126,13 @@ const CORE_SHIMMED_PACKAGES = new Set([
   'expo',
   'expo-router',
   'expo-status-bar',
+  'expo-sqlite',
   'expo-symbols',
   'expo-haptics',
   'expo-media-library',
   '@expo/vector-icons',
   '@expo/ui',
+  'lucide-react-native',
   'react-native-safe-area-context',
   'react-native-gesture-handler',
   'react-native-reanimated',
@@ -1805,7 +1807,7 @@ export function createProjectResolverPlugin(
       build.onResolve(
         {
           filter:
-            /^(react-native-safe-area-context|expo|expo-modules-core(\/.*)?|@expo\/metro-runtime|expo-splash-screen|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|stack|elements|core)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar|@shopify\/flash-list)$/,
+            /^(react-native-safe-area-context|expo|expo-modules-core(\/.*)?|@expo\/metro-runtime|expo-splash-screen|expo-status-bar|expo-sqlite|expo-web-browser|expo-blur|expo-router(\/.*)?|@react-navigation\/(native|bottom-tabs|native-stack|stack|elements|core)|expo-symbols|@expo\/ui(\/.*)?|expo-media-library|expo-haptics|lucide-react-native|@tanstack\/react-query|react-i18next|i18next|livekit-client|react-native-gesture-handler|react-native-reanimated|react-native-view-shot|react-native-snackbar|@shopify\/flash-list)$/,
         },
         (args) => {
           if (hasTurboExpoModuleBinding(args.path) || usesRealPackage(args.path)) {
@@ -1814,11 +1816,13 @@ export function createProjectResolverPlugin(
           return {
             path: args.path.startsWith('@expo/ui')
               ? '@expo/ui'
-              : args.path.startsWith('expo-router')
-                ? 'expo-router'
-                : args.path.startsWith('expo-modules-core')
-                  ? 'expo-modules-core'
-                  : args.path,
+              : args.path === 'expo-router/head'
+                ? 'expo-router/head'
+                : args.path.startsWith('expo-router')
+                  ? 'expo-router'
+                  : args.path.startsWith('expo-modules-core')
+                    ? 'expo-modules-core'
+                    : args.path,
             namespace: 'openpeach-project-adapter',
           };
         }
@@ -3010,6 +3014,276 @@ export function createProjectResolverPlugin(
                   Platform, PermissionStatus, createPermissionHook, registerWebModule,
                   requireNativeModule, requireOptionalNativeModule, requireNativeViewManager, requireNativeView, uuid,
                 };
+              `,
+              loader: 'js',
+            };
+
+          case 'expo-router/head':
+            return {
+              contents: `export function Head() { return null; }\nexport default Head;\n`,
+              loader: 'js',
+            };
+
+          case 'expo-status-bar':
+            return {
+              contents: `
+                import React from 'react';
+                export function StatusBar() { return null; }
+                export function setStatusBarStyle() {}
+                export function setStatusBarHidden() {}
+                export function setStatusBarBackgroundColor() {}
+                export function setStatusBarTranslucent() {}
+                export function setStatusBarNetworkActivityIndicatorVisible() {}
+                export default {
+                  StatusBar,
+                  setStatusBarStyle,
+                  setStatusBarHidden,
+                  setStatusBarBackgroundColor,
+                  setStatusBarTranslucent,
+                  setStatusBarNetworkActivityIndicatorVisible,
+                };
+              `,
+              loader: 'js',
+            };
+
+          case 'expo-sqlite':
+            return {
+              contents: `
+                import React from 'react';
+                const _dbs = new Map();
+                function createDb(name) {
+                  if (_dbs.has(name)) return _dbs.get(name);
+                  const tables = new Map();
+                  const db = {
+                    databaseName: name,
+                    async execAsync(_sql) {},
+                    execSync(_sql) {},
+                    async runAsync(sql, ...params) {
+                      const flat = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
+                      const m = /INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO\\s+([A-Za-z0-9_]+)\\s*\\(([^)]+)\\)/i.exec(sql);
+                      if (m) {
+                        const table = m[1];
+                        const cols = m[2].split(',').map((c) => c.trim());
+                        const row = {};
+                        cols.forEach((c, i) => { row[c] = flat[i]; });
+                        const list = tables.get(table) || [];
+                        list.unshift(row);
+                        tables.set(table, list);
+                      }
+                      return { changes: 1, lastInsertRowId: 1 };
+                    },
+                    runSync(sql, ...params) {
+                      return { changes: 1, lastInsertRowId: 1 };
+                    },
+                    async getAllAsync(sql) {
+                      const m = /FROM\\s+([A-Za-z0-9_]+)/i.exec(sql);
+                      if (m && tables.has(m[1])) return [...tables.get(m[1])];
+                      return [];
+                    },
+                    getAllSync(sql) {
+                      const m = /FROM\\s+([A-Za-z0-9_]+)/i.exec(sql);
+                      if (m && tables.has(m[1])) return [...tables.get(m[1])];
+                      return [];
+                    },
+                    async getFirstAsync(sql) {
+                      const rows = await db.getAllAsync(sql);
+                      return rows[0] ?? null;
+                    },
+                    getFirstSync(sql) {
+                      const rows = db.getAllSync(sql);
+                      return rows[0] ?? null;
+                    },
+                    async withTransactionAsync(task) { if (task) await task(); },
+                    async withExclusiveTransactionAsync(task) { if (task) await task(db); },
+                    async closeAsync() {},
+                    closeSync() {},
+                  };
+                  _dbs.set(name, db);
+                  return db;
+                }
+                const SQLiteContext = React.createContext(null);
+                export async function openDatabaseAsync(name) { return createDb(name || 'default.db'); }
+                export function openDatabaseSync(name) { return createDb(name || 'default.db'); }
+                export async function deleteDatabaseAsync(name) { _dbs.delete(name); }
+                export function deleteDatabaseSync(name) { _dbs.delete(name); }
+                export function SQLiteProvider({ databaseName, children }) {
+                  const db = React.useMemo(() => createDb(databaseName || 'default.db'), [databaseName]);
+                  return React.createElement(SQLiteContext.Provider, { value: db }, children);
+                }
+                export function useSQLiteContext() {
+                  return React.useContext(SQLiteContext) || createDb('default.db');
+                }
+                export default {
+                  openDatabaseAsync, openDatabaseSync, deleteDatabaseAsync, deleteDatabaseSync,
+                  SQLiteProvider, useSQLiteContext,
+                };
+              `,
+              loader: 'js',
+            };
+
+          case 'lucide-react-native':
+            return {
+              contents: `
+                const React = require('react');
+                const { Text } = require(${JSON.stringify(OPENPEACH_RN_RUNTIME_PATH)});
+                const iconCache = new Map();
+                function makeIcon(name) {
+                  if (iconCache.has(name)) return iconCache.get(name);
+                  const IconComponent = React.forwardRef(function LucideIcon(props, ref) {
+                    const size = Number(props && props.size) || 20;
+                    const color = (props && props.color) || '#64748B';
+                    return React.createElement(
+                      Text,
+                      {
+                        ref,
+                        accessibilityLabel: name,
+                        style: [{ fontSize: Math.round(size * 0.8), color, width: size, height: size, textAlign: 'center' }, props && props.style],
+                      },
+                      '•'
+                    );
+                  });
+                  IconComponent.displayName = String(name);
+                  iconCache.set(name, IconComponent);
+                  return IconComponent;
+                }
+                const iconProto = new Proxy({}, {
+                  get(_target, prop) {
+                    if (prop === '__esModule') return true;
+                    if (prop === 'default') return iconExports;
+                    if (prop === 'then' || typeof prop === 'symbol') return undefined;
+                    return makeIcon(String(prop));
+                  },
+                });
+                const iconExports = Object.create(iconProto);
+                module.exports = iconExports;
+              `,
+              loader: 'js',
+            };
+
+          case '@tanstack/react-query':
+            return {
+              contents: `
+                import React from 'react';
+                const QueryClientContext = React.createContext(null);
+                export class QueryClient {
+                  constructor(opts) { this._opts = opts || {}; this._cache = new Map(); }
+                  invalidateQueries() { return Promise.resolve(); }
+                  refetchQueries() { return Promise.resolve(); }
+                  setQueryData(k, v) { this._cache.set(JSON.stringify(k), v); }
+                  getQueryData(k) { return this._cache.get(JSON.stringify(k)); }
+                  clear() { this._cache.clear(); }
+                }
+                export function QueryClientProvider({ client, children }) {
+                  const c = React.useMemo(() => client || new QueryClient(), [client]);
+                  return React.createElement(QueryClientContext.Provider, { value: c }, children);
+                }
+                export function useQueryClient() {
+                  return React.useContext(QueryClientContext) || new QueryClient();
+                }
+                export function useQuery(options = {}) {
+                  const [state, setState] = React.useState({
+                    data: options.initialData ?? options.placeholderData,
+                    error: null,
+                    isLoading: false,
+                    isPending: false,
+                    isFetching: false,
+                    isError: false,
+                    isSuccess: true,
+                    status: 'success',
+                  });
+                  const refetch = React.useCallback(async () => state, [state]);
+                  return { ...state, refetch };
+                }
+                export function useMutation(options = {}) {
+                  const [isPending, setIsPending] = React.useState(false);
+                  const mutateAsync = React.useCallback(async (vars) => {
+                    setIsPending(true);
+                    try {
+                      const res = options.mutationFn ? await options.mutationFn(vars) : undefined;
+                      options.onSuccess?.(res, vars);
+                      return res;
+                    } finally {
+                      setIsPending(false);
+                    }
+                  }, []);
+                  const mutate = React.useCallback((vars) => { mutateAsync(vars).catch(() => {}); }, [mutateAsync]);
+                  return { mutate, mutateAsync, isPending, isLoading: isPending, isError: false, error: null, reset: () => {} };
+                }
+                export const notifyManager = {
+                  setScheduler() {},
+                  setBatchNotifyFunction() {},
+                  batch(cb) { return cb ? cb() : undefined; },
+                  batchCalls(cb) { return cb; },
+                  schedule(cb) { if (cb) cb(); },
+                };
+                export const focusManager = {
+                  setEventListener() {},
+                  setFocused() {},
+                  isFocused() { return true; },
+                };
+                export const onlineManager = {
+                  setEventListener() {},
+                  setOnline() {},
+                  isOnline() { return true; },
+                };
+                export default { QueryClient, QueryClientProvider, useQueryClient, useQuery, useMutation, notifyManager, focusManager, onlineManager };
+              `,
+              loader: 'js',
+            };
+
+          case 'i18next':
+            return {
+              contents: `
+                const i18n = {
+                  language: 'en',
+                  isInitialized: true,
+                  use() { return i18n; },
+                  init() { return Promise.resolve(i18n.t); },
+                  changeLanguage(lng) { i18n.language = lng || 'en'; return Promise.resolve(i18n.t); },
+                  t(key, opts) { return (opts && typeof opts.defaultValue === 'string') ? opts.defaultValue : String(key ?? ''); },
+                  on() {},
+                  off() {},
+                };
+                export default i18n;
+              `,
+              loader: 'js',
+            };
+
+          case 'react-i18next':
+            return {
+              contents: `
+                import React from 'react';
+                const i18n = { language: 'en', changeLanguage: async () => {} };
+                export const initReactI18next = { type: '3rdParty', init() {} };
+                export function useTranslation() {
+                  return {
+                    t: (key, opts) => (opts && typeof opts.defaultValue === 'string') ? opts.defaultValue : String(key ?? ''),
+                    i18n,
+                    ready: true,
+                  };
+                }
+                export function I18nextProvider({ children }) { return children ?? null; }
+                export function Trans({ children, i18nKey }) { return children ?? i18nKey ?? null; }
+                export default { initReactI18next, useTranslation, I18nextProvider, Trans };
+              `,
+              loader: 'js',
+            };
+
+          case 'livekit-client':
+            return {
+              contents: `
+                export class Room {
+                  constructor() { this.state = 'disconnected'; this.remoteParticipants = new Map(); }
+                  async connect() { this.state = 'connected'; }
+                  async disconnect() { this.state = 'disconnected'; }
+                  on() { return this; }
+                  off() { return this; }
+                }
+                export const RoomEvent = { Connected: 'connected', Disconnected: 'disconnected', TrackSubscribed: 'trackSubscribed', TrackUnsubscribed: 'trackUnsubscribed', ParticipantConnected: 'participantConnected', ParticipantDisconnected: 'participantDisconnected', DataReceived: 'dataReceived' };
+                export const ConnectionState = { Connected: 'connected', Disconnected: 'disconnected', Connecting: 'connecting', Reconnecting: 'reconnecting' };
+                export const Track = { Kind: { Video: 'video', Audio: 'audio', Unknown: 'unknown' }, Source: { Camera: 'camera', Microphone: 'microphone', ScreenShare: 'screen_share', Unknown: 'unknown' } };
+                export const VideoPresets = { h720: { width: 1280, height: 720, frameRate: 30 }, h1080: { width: 1920, height: 1080, frameRate: 30 }, h540: { width: 960, height: 540, frameRate: 24 } };
+                export default { Room, RoomEvent, ConnectionState, Track, VideoPresets };
               `,
               loader: 'js',
             };

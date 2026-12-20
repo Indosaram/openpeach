@@ -10,6 +10,7 @@ export interface FlutterProjectDetection {
   buildWebDirAbs: string;
   hasBuiltWebDir: boolean;
   isWorkspaceRoot: boolean;
+  workspaceRootDir?: string;
   workspaceApps: string[];
 }
 
@@ -44,6 +45,28 @@ function parseWorkspaceMembers(content: string): string[] {
   return members;
 }
 
+function findEnclosingPubWorkspaceRoot(appDir: string, appPubspecRaw: string): string | undefined {
+  if (!/^\s*resolution\s*:\s*['"]?workspace['"]?/m.test(appPubspecRaw)) {
+    return undefined;
+  }
+  const resolvedApp = path.resolve(appDir);
+  let cur = path.dirname(resolvedApp);
+  for (let depth = 0; depth < 6; depth++) {
+    const candidatePubspec = path.join(cur, 'pubspec.yaml');
+    if (fs.existsSync(candidatePubspec) && fs.statSync(candidatePubspec).isFile()) {
+      const parentRaw = fs.readFileSync(candidatePubspec, 'utf8');
+      const members = parseWorkspaceMembers(parentRaw);
+      if (members.some((rel) => path.resolve(cur, rel) === resolvedApp)) {
+        return cur;
+      }
+    }
+    const next = path.dirname(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+  return undefined;
+}
+
 export function detectFlutterProject(projectDir: string): FlutterProjectDetection | null {
   const resolvedDir = path.resolve(projectDir);
   if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
@@ -59,6 +82,7 @@ export function detectFlutterProject(projectDir: string): FlutterProjectDetectio
   if (isFlutterAppPubspec(raw)) {
     const appName = parsePubspecName(raw, path.basename(resolvedDir));
     const buildWebDirAbs = path.join(resolvedDir, 'build', 'web');
+    const workspaceRootDir = findEnclosingPubWorkspaceRoot(resolvedDir, raw);
     return {
       kind: 'flutter',
       projectDir: resolvedDir,
@@ -68,6 +92,7 @@ export function detectFlutterProject(projectDir: string): FlutterProjectDetectio
       buildWebDirAbs,
       hasBuiltWebDir: fs.existsSync(path.join(buildWebDirAbs, 'index.html')),
       isWorkspaceRoot: false,
+      workspaceRootDir,
       workspaceApps: [],
     };
   }
@@ -115,6 +140,7 @@ export function detectFlutterProject(projectDir: string): FlutterProjectDetectio
     buildWebDirAbs,
     hasBuiltWebDir: fs.existsSync(path.join(buildWebDirAbs, 'index.html')),
     isWorkspaceRoot: true,
+    workspaceRootDir: resolvedDir,
     workspaceApps: candidateApps.map((c) => c.rel),
   };
 }

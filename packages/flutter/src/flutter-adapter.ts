@@ -201,7 +201,7 @@ export class FlutterProjectAdapter implements LiveProjectAdapter {
     }
     const builtDir = await ensureFlutterWebBuild(
       detected.appDir,
-      detected.isWorkspaceRoot ? detected.projectDir : undefined
+      detected.workspaceRootDir ?? (detected.isWorkspaceRoot ? detected.projectDir : undefined)
     );
     this.detection = {
       ...detected,

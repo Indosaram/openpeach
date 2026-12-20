@@ -99,6 +99,7 @@ export const DEFAULT_TURBO_EXPO_BINDINGS: readonly TurboExpoModuleBinding[] = [
       'useFocusEffect',
       'useNavigation',
       'useRootNavigationState',
+      'useLoaderData',
       'matchExpoRoute',
       'parseHref',
       'parseDeepLinkToHref',

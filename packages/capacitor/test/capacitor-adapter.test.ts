@@ -67,6 +67,7 @@ describe('@openpeach/capacitor', () => {
     expect(out).toContain('data-openpeach-capacitor-shim="1"');
     expect(out).toContain('<base href="./" />');
     expect(out).toContain('src="./assets/app.js"');
+    expect(out).toContain("new URL('./', location.href).href");
   });
 
   test('CapacitorProjectAdapter serves built webDir with injected shim and blocks path traversal', async () => {

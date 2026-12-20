@@ -34,6 +34,20 @@ export function buildCapacitorBridgeShimScript(opts: CapacitorBridgeShimOptions)
   if (window.__OPENPEACH_CAPACITOR_SHIM__) return;
   window.__OPENPEACH_CAPACITOR_SHIM__ = true;
 
+  // Lock document.baseURI to the initial app mount directory so SPA history.pushState
+  // route changes (e.g. /os/login) do not break relative ./assets/ chunk or font URLs.
+  try {
+    if (typeof document !== 'undefined' && document.head && typeof location !== 'undefined') {
+      var resolvedBase = new URL('./', location.href).href;
+      var baseEl = document.querySelector('base');
+      if (!baseEl) {
+        baseEl = document.createElement('base');
+        document.head.insertBefore(baseEl, document.head.firstChild);
+      }
+      baseEl.setAttribute('href', resolvedBase);
+    }
+  } catch (_) {}
+
   var state = ${escapeInlineJson(initial)};
   var mockState = {
     network: { connected: true, connectionType: 'wifi' },

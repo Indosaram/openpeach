@@ -1880,6 +1880,7 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
         let capturedEnvironment = context.environment
         interactive.onTapAction = {
             MainActor.assumeIsolated {
+                guard Destination.self != Never.self else { return }
                 guard let nav else { return }
                 let hostVC = UIHostingController(rootView: destBuilder())
                 hostVC.hostingView._inheritedEnvironment = capturedEnvironment

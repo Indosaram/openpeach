@@ -823,6 +823,65 @@ export function requestedStatusBarContentStyle(): 'light' | 'dark' | undefined {
   return barStyle === 'light-content' ? 'light' : barStyle === 'dark-content' ? 'dark' : undefined;
 }
 
+export function ActivityIndicator(
+  props: {
+    animating?: boolean;
+    color?: string;
+    size?: 'small' | 'large' | number;
+    hidesWhenStopped?: boolean;
+    style?: StyleProp<SceneStyle>;
+    testID?: string;
+  } = {}
+): SceneNode {
+  const animating = props.animating !== false;
+  const hides = props.hidesWhenStopped !== false;
+  if (!animating && hides) {
+    if (isInsideReactRender()) return null as unknown as SceneNode;
+    return {
+      type: 'View',
+      testID: props.testID ?? 'rn-activity-indicator-hidden',
+      style: { width: 0, height: 0, opacity: 0 },
+      children: [],
+    };
+  }
+  const dim = typeof props.size === 'number' ? props.size : props.size === 'large' ? 36 : 20;
+  const color = props.color ?? '#8E8E93';
+  const indicatorStyle: SceneStyle = {
+    width: dim,
+    height: dim,
+    borderRadius: dim / 2,
+    borderWidth: Math.max(2, Math.round(dim / 10)),
+    borderColor: color,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...resolveStyle(props.style),
+  };
+  if (isInsideReactRender()) {
+    return React.createElement('View', {
+      testID: props.testID ?? 'rn-activity-indicator',
+      accessibilityRole: 'progressbar',
+      style: indicatorStyle,
+    }) as unknown as SceneNode;
+  }
+  return {
+    type: 'View',
+    testID: props.testID ?? 'rn-activity-indicator',
+    style: indicatorStyle,
+    children: [],
+  };
+}
+
+export function RefreshControl(_props: Record<string, unknown> = {}): SceneNode | null {
+  return null;
+}
+
+export function KeyboardAvoidingView(
+  props: ViewProps & { behavior?: 'height' | 'position' | 'padding'; keyboardVerticalOffset?: number } = {},
+  ...children: SceneChild[]
+): SceneNode {
+  return buildView(props, children);
+}
+
 export type ImageSourcePropType =
   | string
   | number
@@ -2224,6 +2283,63 @@ export interface ModalProps {
 
 export function Modal(props: ModalProps = {}, ...children: SceneChild[]): SceneNode {
   const visible = props.visible !== false;
+  if (isInsideReactRender()) {
+    if (!visible) {
+      return null as unknown as SceneNode;
+    }
+    const width = props.viewportWidth ?? resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).width;
+    const height = props.viewportHeight ?? resolveDevicePreset(DEFAULT_DEVICE_PRESET_ID).height;
+    const resolvedStyle = resolveStyle(props.style);
+    const backdropColor = props.transparent ? 'rgba(0, 0, 0, 0.42)' : '#FFFFFF';
+    return React.createElement(
+      'View',
+      {
+        key: props.key,
+        testID: props.testID ?? 'rn-modal-overlay',
+        trapsHitTest: true,
+        overlayRole: 'modal',
+        style: {
+          position: 'absolute',
+          left: 0,
+          top: 0,
+          width,
+          height,
+          zIndex: 1000,
+          ...resolvedStyle,
+        },
+      },
+      React.createElement('Pressable', {
+        testID: props.testID ? `${props.testID}-backdrop` : 'rn-modal-backdrop',
+        onPress: props.onRequestClose,
+        style: {
+          position: 'absolute',
+          left: 0,
+          top: 0,
+          width,
+          height,
+          backgroundColor: backdropColor,
+        },
+      }),
+      React.createElement(
+        'View',
+        {
+          testID: props.testID ? `${props.testID}-content` : 'rn-modal-content',
+          trapsHitTest: true,
+          overlayRole: 'modal',
+          style: {
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            width,
+            height,
+            flexDirection: 'column',
+            zIndex: 1001,
+          },
+        },
+        props.children as React.ReactNode
+      )
+    ) as unknown as SceneNode;
+  }
   if (!visible) {
     return {
       type: 'View',
@@ -2738,6 +2854,9 @@ export default {
   View,
   SafeAreaView,
   StatusBar,
+  ActivityIndicator,
+  RefreshControl,
+  KeyboardAvoidingView,
   Text,
   Image,
   TouchableOpacity,

@@ -395,6 +395,27 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
     name: 'openpeach-static-rn-host',
     setup(build) {
       build.onResolve({ filter: /^node:fs$/ }, () => ({ path: fsShimPath }));
+      build.onResolve(
+        { filter: /^(node:)?(util\/types|tls|dns|net|stream|zlib|http|https|child_process|crypto)$/ },
+        (args) => ({ path: args.path, namespace: 'openpeach-browser-node-stub' })
+      );
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-browser-node-stub' }, () => ({
+        contents: `
+          const noop = () => undefined;
+          const proto = new Proxy({}, {
+            get(_t, p) {
+              if (p === '__esModule') return true;
+              if (p === 'default') return exp;
+              if (p === 'isDate') return (v) => v instanceof Date;
+              if (p === 'then' || typeof p === 'symbol') return undefined;
+              return noop;
+            },
+          });
+          const exp = Object.create(proto);
+          module.exports = exp;
+        `,
+        loader: 'js',
+      }));
 
       // Intercept absolute imports of OpenPeach's host RN runtime (emitted by
       // `createProjectResolverPlugin` virtual shims like `@expo/vector-icons` and
@@ -420,6 +441,9 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
         }
         if (args.path.startsWith('react-native/')) {
           return { path: args.path, namespace: 'openpeach-browser-host-rn-subpath' };
+        }
+        if (args.path === 'expo-router/head') {
+          return { path: 'expo-router/head', namespace: 'openpeach-browser-host-expo-head' };
         }
         const bridgeEntry = resolveTurboExpoModuleBinding(args.path);
         if (bridgeEntry) {
@@ -450,6 +474,11 @@ function createBrowserStaticRnHostPlugin(fsShimPath: string, rnRuntimePath: stri
           loader: 'js',
         };
       });
+
+      build.onLoad({ filter: /.*/, namespace: 'openpeach-browser-host-expo-head' }, () => ({
+        contents: `export function Head() { return null; }\nexport default Head;\n`,
+        loader: 'js',
+      }));
 
       build.onLoad({ filter: /.*/, namespace: 'openpeach-browser-host-rn' }, () => ({
         contents: `
@@ -525,11 +554,43 @@ async function bundleRnAppForBrowser(
   const tmpEntryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-rn-static-entry-'));
   try {
     const virtualEntryPath = path.join(tmpEntryDir, 'static-entry.tsx');
-    const virtualSource = [
-      `import * as AppModule from ${JSON.stringify(rnProject.entryPath)};`,
-      `globalThis.__OPENPEACH_STATIC_APP_MODULE__ = AppModule;`,
-      ``,
-    ].join('\n');
+    let virtualSource: string;
+    if (
+      rnProject.projectKind === 'expo-router' &&
+      rnProject.routerManifest &&
+      (rnProject.routerManifest.layouts.length > 0 || rnProject.routerManifest.routes.length > 0)
+    ) {
+      const manifest = rnProject.routerManifest;
+      const files = [
+        ...manifest.layouts.map((l) => ({ key: l.id, filePath: l.filePath })),
+        ...manifest.routes.map((r) => ({ key: r.routeKey, filePath: r.filePath })),
+        ...(manifest.notFoundRoute
+          ? [{ key: manifest.notFoundRoute.routeKey, filePath: manifest.notFoundRoute.filePath }]
+          : []),
+      ];
+      const imports = files.map((f, i) => `import * as M${i} from ${JSON.stringify(f.filePath)};`);
+      const components = files.map((f, i) => `  ${JSON.stringify(f.key)}: M${i}.default,`);
+      virtualSource = [
+        `import React from 'react';`,
+        `import { ExpoRouterProvider } from 'expo-router';`,
+        ...imports,
+        `const manifest = ${JSON.stringify(manifest)};`,
+        `const components = {`,
+        ...components,
+        `};`,
+        `function ExpoRouterStaticApp() {`,
+        `  return React.createElement(ExpoRouterProvider, { manifest, components, initialUrl: '/' });`,
+        `}`,
+        `globalThis.__OPENPEACH_STATIC_APP_MODULE__ = { default: ExpoRouterStaticApp };`,
+        ``,
+      ].join('\n');
+    } else {
+      virtualSource = [
+        `import * as AppModule from ${JSON.stringify(rnProject.entryPath)};`,
+        `globalThis.__OPENPEACH_STATIC_APP_MODULE__ = AppModule;`,
+        ``,
+      ].join('\n');
+    }
     fs.writeFileSync(virtualEntryPath, virtualSource, 'utf8');
 
     const result = await Bun.build({
@@ -922,12 +983,64 @@ function copyDirRecursive(srcDir: string, dstDir: string): void {
   }
 }
 
+function createCapacitorAssetRewriter(
+  sourceWebDir: string
+): (relAppPath: string, bytes: Uint8Array) => Uint8Array {
+  const topDirs = new Set<string>();
+  try {
+    for (const entry of fs.readdirSync(sourceWebDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.name.startsWith('.')) {
+        topDirs.add(entry.name);
+      }
+    }
+  } catch {
+    return (_rel, bytes) => bytes;
+  }
+  if (topDirs.size === 0) return (_rel, bytes) => bytes;
+
+  const escapedDirs = [...topDirs]
+    .sort((a, b) => b.length - a.length)
+    .map((d) => d.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|');
+  const cssUrlRe = new RegExp(`url\\((["']?)\\/(${escapedDirs})\\/([^)"']+)\\1\\)`, 'g');
+  const vitePreloadBaseRe = new RegExp(
+    `return(["'\`])\\/(${escapedDirs})\\/\\1\\+([A-Za-z_$][\\w$]*)`,
+    'g'
+  );
+
+  return (relAppPath: string, bytes: Uint8Array): Uint8Array => {
+    const ext = path.extname(relAppPath).toLowerCase();
+    if (ext !== '.css' && ext !== '.js' && ext !== '.mjs') return bytes;
+    const raw = new TextDecoder().decode(bytes);
+    const dirPosix = path.posix.dirname(relAppPath);
+    let updated = raw;
+    if (ext === '.css') {
+      updated = raw.replace(cssUrlRe, (_m, quote: string, topDir: string, rest: string) => {
+        let rel = path.posix.relative(dirPosix === '.' ? '' : dirPosix, `${topDir}/${rest}`);
+        if (!rel.startsWith('.')) rel = `./${rel}`;
+        return `url(${quote}${rel}${quote})`;
+      });
+    } else {
+      updated = raw.replace(vitePreloadBaseRe, (_m, _quote: string, topDir: string, varName: string) => {
+        let rel = path.posix.relative(dirPosix === '.' ? '' : dirPosix, topDir);
+        if (!rel) rel = '.';
+        if (!rel.startsWith('.')) rel = `./${rel}`;
+        if (!rel.endsWith('/')) rel = `${rel}/`;
+        return `return${JSON.stringify(rel)}+${varName}`;
+      });
+    }
+    return updated === raw ? bytes : new TextEncoder().encode(updated);
+  };
+}
+
 function copyDirAndRecordFiles(
   srcDir: string,
   dstDir: string,
   relPrefix: string,
   files: StaticExportFileRecord[],
-  transformIndexHtml?: (rawHtml: string) => string
+  transformIndexHtml?: (rawHtml: string) => string,
+  transformAsset?: (relAppPath: string, bytes: Uint8Array) => Uint8Array,
+  relAppPrefix = ''
 ): number {
   let totalBytes = 0;
   fs.mkdirSync(dstDir, { recursive: true });
@@ -936,8 +1049,17 @@ function copyDirAndRecordFiles(
     const srcPath = path.join(srcDir, entry.name);
     const dstPath = path.join(dstDir, entry.name);
     const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const relAppPath = relAppPrefix ? `${relAppPrefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      totalBytes += copyDirAndRecordFiles(srcPath, dstPath, relPath, files, undefined);
+      totalBytes += copyDirAndRecordFiles(
+        srcPath,
+        dstPath,
+        relPath,
+        files,
+        undefined,
+        transformAsset,
+        relAppPath
+      );
     } else if (entry.isFile()) {
       let bytes: Uint8Array;
       if (transformIndexHtml && entry.name === 'index.html') {
@@ -945,6 +1067,9 @@ function copyDirAndRecordFiles(
         bytes = new TextEncoder().encode(transformIndexHtml(raw));
       } else {
         bytes = new Uint8Array(fs.readFileSync(srcPath));
+        if (transformAsset) {
+          bytes = transformAsset(relAppPath, bytes);
+        }
       }
       fs.writeFileSync(dstPath, bytes);
       totalBytes += bytes.byteLength;
@@ -1050,7 +1175,8 @@ export async function buildStaticPreview(
       try {
         sourceWebDir = await ensureFlutterWebBuild(
           flutterDetected!.appDir,
-          flutterDetected!.isWorkspaceRoot ? flutterDetected!.projectDir : undefined
+          flutterDetected!.workspaceRootDir ??
+            (flutterDetected!.isWorkspaceRoot ? flutterDetected!.projectDir : undefined)
         );
       } catch (err) {
         throw new StaticBuildError(
@@ -1085,7 +1211,8 @@ export async function buildStaticPreview(
                 appName,
                 platform: targetOs,
                 safeArea: devicePreset.safeArea,
-              })
+              }),
+        isCapacitor ? createCapacitorAssetRewriter(sourceWebDir) : undefined
       );
 
       const webviewUrl = 'app/index.html';

@@ -2003,6 +2003,10 @@ export function ExpoRouterProvider(props: ExpoRouterProviderProps): ReactElement
   );
 }
 
+export function useLoaderData<T = unknown>(): T | undefined {
+  return undefined;
+}
+
 // ============================================================================
 // 7. Namespace & Default Export
 // ============================================================================
@@ -2029,6 +2033,7 @@ export const ExpoRouter = {
   useFocusEffect,
   useNavigation,
   useRootNavigationState,
+  useLoaderData,
   matchExpoRoute,
   parseHref,
   parseDeepLinkToHref,
