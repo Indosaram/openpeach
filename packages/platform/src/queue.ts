@@ -298,10 +298,14 @@ export class PlatformJobQueue {
       let errMsg: string | null = null;
       const artifacts = new Set<string>(runningJob.artifacts);
 
+      const sanitizeHostPath = (text: string): string =>
+        text
+          .replace(/(?:\/(?:var\/folders|private\/var|tmp|Users|home)\/[^\s"'`]+\/)([^\s"'`/]+)/g, '$1')
+          .replace(/\bjob_[a-z0-9]{6,}_[a-f0-9]{8,}\b/g, job.id);
+
       const handleLine = (rawLine: string) => {
         const trimmed = rawLine.trim();
         if (!trimmed) return;
-        this.publish(job.id, trimmed);
         try {
           const evt = JSON.parse(trimmed) as {
             type?: string;
@@ -313,13 +317,21 @@ export class PlatformJobQueue {
               passed?: boolean;
             };
           };
+          if (typeof evt.message === 'string') {
+            evt.message = sanitizeHostPath(evt.message);
+          }
           if (evt.type === 'artifact' && evt.artifactName) {
             artifacts.add(evt.artifactName);
           }
           if (evt.type === 'complete' && evt.report) {
             durationMs = Math.max(1000, evt.report.totalDurationMs ?? 1000);
+            const cleanArtifacts: Record<string, string> = {};
             for (const k of Object.keys(evt.report.artifacts ?? {})) {
               artifacts.add(k);
+              cleanArtifacts[k] = k;
+            }
+            if (evt.report.artifacts) {
+              evt.report = { ...evt.report, artifacts: cleanArtifacts };
             }
             finalStatus = evt.report.passed === false ? 'failed' : 'completed';
           }
@@ -327,8 +339,9 @@ export class PlatformJobQueue {
             finalStatus = 'failed';
             errMsg = evt.message ?? 'Native build failed';
           }
+          this.publish(job.id, JSON.stringify(evt));
         } catch {
-          // Ignore non-JSON lines
+          this.publish(job.id, sanitizeHostPath(trimmed));
         }
       };
 

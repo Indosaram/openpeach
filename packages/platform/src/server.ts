@@ -234,8 +234,19 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
       const tenantOrRes = requireTenant(req);
       if (tenantOrRes instanceof Response) return tenantOrRes;
       const appleCreds = store.getAppleCredentialsMeta(tenantOrRes.id);
+      const planQuotaSeconds =
+        tenantOrRes.plan === 'self-hosted'
+          ? null
+          : tenantOrRes.plan === 'enterprise'
+            ? 36000
+            : tenantOrRes.plan === 'pro'
+              ? 3600
+              : 300;
+      const quotaSeconds =
+        planQuotaSeconds === null ? null : Math.max(planQuotaSeconds, tenantOrRes.macSecondsBalance);
       return jsonResponse({
         tenant: tenantOrRes,
+        quotaSeconds,
         appleSigningConfigured: Boolean(appleCreds),
         appleCredentials: appleCreds,
         nativeWorkerAvailable: Boolean(workerUrl && workerToken),

@@ -627,6 +627,8 @@ export async function extractSafeTarGz(
   let fileCount = 0;
   let offset = 0;
 
+  let pendingPaxPath: string | null = null;
+
   // Phase 1: Strictly parse and validate ALL entries before touching the filesystem.
   while (offset < tarBytes.byteLength) {
     if (offset + TAR_BLOCK_SIZE > tarBytes.byteLength) {
@@ -661,6 +663,41 @@ export async function extractSafeTarGz(
       );
     }
 
+    // Support PAX extended headers ('x' per-file metadata, 'g' global metadata) emitted by macOS BSD tar
+    if (typeChar === 'x' || typeChar === 'g') {
+      const paxSize = parseOctalField(header, 124, 12, 'size');
+      if (paxSize > 65_536) {
+        throw new ArchiveSecurityError('MALFORMED_TAR', `PAX extended header too large (${paxSize} bytes)`);
+      }
+      const paxStart = offset + TAR_BLOCK_SIZE;
+      const paxEnd = paxStart + paxSize;
+      const paxNext = paxStart + Math.ceil(paxSize / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
+      if (paxEnd > tarBytes.byteLength || paxNext > tarBytes.byteLength) {
+        throw new ArchiveSecurityError('MALFORMED_TAR', `Truncated PAX header at offset ${offset}`);
+      }
+      const paxText = new TextDecoder().decode(tarBytes.subarray(paxStart, paxEnd));
+      pendingPaxPath = null;
+      for (const line of paxText.split('\n')) {
+        const sp = line.indexOf(' ');
+        if (sp === -1) continue;
+        const kv = line.slice(sp + 1);
+        if (kv.startsWith('linkpath=')) {
+          throw new ArchiveSecurityError('SYMLINK_FORBIDDEN', `Forbidden PAX linkpath at offset ${offset}`);
+        }
+        if (kv.startsWith('size=')) {
+          throw new ArchiveSecurityError('MALFORMED_TAR', `Unsupported PAX size override at offset ${offset}`);
+        }
+        if (kv.startsWith('path=')) {
+          if (typeChar === 'g') {
+            throw new ArchiveSecurityError('MALFORMED_TAR', `Forbidden global PAX path override at offset ${offset}`);
+          }
+          pendingPaxPath = kv.slice('path='.length);
+        }
+      }
+      offset = paxNext;
+      continue;
+    }
+
     if (typeChar !== '0' && typeChar !== '5') {
       throw new ArchiveSecurityError(
         'MALFORMED_TAR',
@@ -671,7 +708,8 @@ export async function extractSafeTarGz(
     const isDir = typeChar === '5';
     const name = readUstarPathField(header, 0, USTAR_NAME_MAX_BYTES, 'name');
     const prefix = readUstarPathField(header, 345, USTAR_PREFIX_MAX_BYTES, 'prefix');
-    const rawPath = prefix ? `${prefix}/${name}` : name;
+    const rawPath = pendingPaxPath ?? (prefix ? `${prefix}/${name}` : name);
+    pendingPaxPath = null;
 
     const relPosix = validateEntryPath(rawPath, isDir, resolvedDest);
     const mode = parseOctalField(header, 100, 8, 'mode');

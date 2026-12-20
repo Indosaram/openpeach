@@ -146,7 +146,7 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     const bffRes = await fetch(`${platform.url}/`);
     expect(bffRes.status).toBe(200);
     const bffHtml = await bffRes.text();
-    expect(bffHtml).toContain('OpenPeach Platform (managed)');
+    expect(bffHtml).toContain('OpenPeach Platform — Managed Cloud');
     expect(bffHtml).toContain('sessionStorage');
     expect(bffHtml).not.toContain('localStorage');
 
