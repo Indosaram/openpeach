@@ -79,7 +79,10 @@ import { runShareCommand } from './commands/share.ts';
 import {
   createProjectAdapter,
   detectAndroidProject,
+  detectCapacitorProject,
+  detectFlutterProject,
   detectTauriProject,
+  isLiveAdapterKind,
   resolveDefaultDeviceForProject,
   type LiveProjectAdapter,
 } from './project-adapter.ts';
@@ -177,7 +180,7 @@ type RunProjectContext =
       embeddedMode?: EmbeddedSwiftMode;
     }
   | {
-      kind: 'android' | 'tauri';
+      kind: 'android' | 'tauri' | 'capacitor' | 'flutter';
       projectDir: string;
       appName: string;
       adapter: LiveProjectAdapter;
@@ -835,6 +838,44 @@ async function runProject(
     return;
   }
 
+  // 1b. Capacitor (checked before RN/Expo since Capacitor projects have package.json + capacitor.config.*)
+  const capacitorDetected = detectCapacitorProject(resolvedDir);
+  if (capacitorDetected) {
+    const effectiveDevice = resolveDefaultDeviceForProject(
+      'capacitor',
+      options.devicePreset,
+      options.deviceExplicit
+    );
+    const adapter = createProjectAdapter('capacitor', resolvedDir);
+    await runServe(options.port, 'demo', effectiveDevice, undefined, {
+      kind: 'capacitor',
+      projectDir: resolvedDir,
+      appName: capacitorDetected.appName,
+      adapter,
+      hmr: options.hmr,
+    });
+    return;
+  }
+
+  // 1c. Flutter (checked before SwiftUI/Android since Flutter projects contain ios/ and android/ subdirs)
+  const flutterDetected = detectFlutterProject(resolvedDir);
+  if (flutterDetected) {
+    const effectiveDevice = resolveDefaultDeviceForProject(
+      'flutter',
+      options.devicePreset,
+      options.deviceExplicit
+    );
+    const adapter = createProjectAdapter('flutter', resolvedDir);
+    await runServe(options.port, 'demo', effectiveDevice, undefined, {
+      kind: 'flutter',
+      projectDir: resolvedDir,
+      appName: flutterDetected.appName,
+      adapter,
+      hmr: options.hmr,
+    });
+    return;
+  }
+
   // 2. React Native / Expo
   const platform = options.devicePreset.os === 'android' ? 'android' : 'ios';
   let rnErr: unknown = null;
@@ -1159,7 +1200,7 @@ async function runServe(
   let recorder = session.recorder;
   let hmrWatcher: HmrWatcher | null = null;
   const activeAdapter: LiveProjectAdapter | null =
-    runContext && (runContext.kind === 'android' || runContext.kind === 'tauri')
+    runContext && isLiveAdapterKind(runContext.kind)
       ? runContext.adapter
       : null;
   let adapterUnsubscribe: (() => void) | null = null;
@@ -1400,7 +1441,7 @@ async function runServe(
             imageAssets: runContext.swiftScan.assetImagesets.map((a) => a.name),
           });
         }
-        if (activeAdapter && (runContext?.kind === 'android' || runContext?.kind === 'tauri')) {
+        if (activeAdapter && isLiveAdapterKind(runContext?.kind)) {
           return Response.json({
             mode: 'run',
             projectType: runContext.kind,
@@ -1444,9 +1485,9 @@ async function runServe(
           if (pkt) {
             const roleSnap = roles.getSnapshot();
             return Response.json({
-              target: runContext?.kind === 'android' ? 'android-project' : 'tauri-project',
+              target: `${runContext?.kind ?? 'tauri'}-project`,
               appName:
-                runContext && (runContext.kind === 'android' || runContext.kind === 'tauri')
+                runContext && isLiveAdapterKind(runContext.kind)
                   ? runContext.appName
                   : app.appName,
               profile: activeDevice,
@@ -1550,9 +1591,9 @@ async function runServe(
             broadcastSceneDiff(srv, packet);
             const roleSnap = roles.getSnapshot();
             return Response.json({
-              target: runContext?.kind === 'android' ? 'android-project' : 'tauri-project',
+              target: `${runContext?.kind ?? 'tauri'}-project`,
               appName:
-                runContext && (runContext.kind === 'android' || runContext.kind === 'tauri')
+                runContext && isLiveAdapterKind(runContext.kind)
                   ? runContext.appName
                   : app.appName,
               profile: activeDevice,
@@ -1960,13 +2001,17 @@ async function runServe(
                 ? 'android-project'
                 : runContext?.kind === 'tauri'
                   ? 'tauri-project'
-                  : activeTarget;
+                  : runContext?.kind === 'capacitor'
+                    ? 'capacitor-project'
+                    : runContext?.kind === 'flutter'
+                      ? 'flutter-project'
+                      : activeTarget;
         const announcedAppName =
           runContext?.kind === 'rn'
             ? runContext.rnProject.name
             : runContext?.kind === 'swiftui'
               ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
-              : runContext?.kind === 'android' || runContext?.kind === 'tauri'
+              : isLiveAdapterKind(runContext?.kind)
                 ? runContext.appName
                 : app.appName;
         ws.send(
@@ -2170,7 +2215,7 @@ async function runServe(
     });
   }
 
-  if (activeAdapter && (runContext?.kind === 'android' || runContext?.kind === 'tauri')) {
+  if (activeAdapter && isLiveAdapterKind(runContext?.kind)) {
     adapterUnsubscribe = activeAdapter.onMessage((msg) => {
       if (msg.type === 'scene_diff') {
         broadcastSceneDiff(server, msg);

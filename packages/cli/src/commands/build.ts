@@ -25,10 +25,12 @@ import path from 'node:path';
 import type { BunPlugin } from 'bun';
 import {
   DEFAULT_DEVICE_PRESET_ID,
+  DEVICE_PRESETS,
   resolveDevicePreset,
   type DevicePreset,
   type DevicePresetId,
 } from '../../../core/src/device-presets.ts';
+import { DEVICE_TOOLBAR_PRESETS } from '../../../web/src/inspector-controller.ts';
 import {
   resolveBundledFontsDir,
   resolveCanvasKitPaths,
@@ -45,7 +47,17 @@ import {
   scanSwiftUIProject,
   SwiftProjectNotFoundError,
 } from '../../../core/src/swiftui-project-scanner.ts';
-import { detectAndroidProject, detectTauriProject } from '../project-adapter.ts';
+import {
+  detectAndroidProject,
+  detectCapacitorProject,
+  detectFlutterProject,
+  detectTauriProject,
+} from '../project-adapter.ts';
+import { injectCapacitorShimIntoHtml } from '../../../capacitor/src/index.ts';
+import {
+  ensureFlutterWebBuild,
+  injectFlutterShimIntoHtml,
+} from '../../../flutter/src/index.ts';
 import {
   createCommunityStubFallbackPlugin,
   createProjectResolverPlugin,
@@ -94,13 +106,15 @@ export interface StaticExportFileRecord {
   bytes: number;
 }
 
-export type StaticExportFramework = 'react-native' | 'expo' | 'swiftui';
+export type StaticExportFramework = 'react-native' | 'expo' | 'swiftui' | 'capacitor' | 'flutter';
 
 export interface StaticExportManifest {
   version: 1;
   mode: 'static';
-  platform: 'rn' | 'swiftui';
+  platform: 'rn' | 'swiftui' | 'capacitor' | 'flutter';
   framework: StaticExportFramework;
+  renderMode?: 'scene' | 'webview';
+  webviewUrl?: string;
   bundleBytes: number;
   browserRuntimeBytes: number;
   appName: string;
@@ -125,7 +139,7 @@ export interface StaticExportManifest {
 
 export interface BuildStaticPreviewResult {
   outDir: string;
-  platform: 'rn' | 'swiftui';
+  platform: 'rn' | 'swiftui' | 'capacitor' | 'flutter';
   manifest: StaticExportManifest;
   durationMs: number;
 }
@@ -908,10 +922,67 @@ function copyDirRecursive(srcDir: string, dstDir: string): void {
   }
 }
 
+function copyDirAndRecordFiles(
+  srcDir: string,
+  dstDir: string,
+  relPrefix: string,
+  files: StaticExportFileRecord[],
+  transformIndexHtml?: (rawHtml: string) => string
+): number {
+  let totalBytes = 0;
+  fs.mkdirSync(dstDir, { recursive: true });
+  const entries = fs.readdirSync(srcDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      totalBytes += copyDirAndRecordFiles(srcPath, dstPath, relPath, files, undefined);
+    } else if (entry.isFile()) {
+      let bytes: Uint8Array;
+      if (transformIndexHtml && entry.name === 'index.html') {
+        const raw = fs.readFileSync(srcPath, 'utf8');
+        bytes = new TextEncoder().encode(transformIndexHtml(raw));
+      } else {
+        bytes = new Uint8Array(fs.readFileSync(srcPath));
+      }
+      fs.writeFileSync(dstPath, bytes);
+      totalBytes += bytes.byteLength;
+      files.push({
+        path: relPath,
+        sha256: sha256Hex(bytes),
+        bytes: bytes.byteLength,
+      });
+    }
+  }
+  return totalBytes;
+}
+
+function buildWebViewStaticIndexHtml(
+  templateHtml: string,
+  staticConfig: Record<string, unknown>
+): string {
+  const serializedConfig = JSON.stringify(staticConfig).replace(/</g, '\\u003c');
+  const serializedPreviewId = JSON.stringify(String(staticConfig.previewId || 'default'));
+  const serializedPresets = JSON.stringify(DEVICE_PRESETS).replace(/</g, '\\u003c');
+  const serializedToolbar = JSON.stringify(DEVICE_TOOLBAR_PRESETS).replace(/</g, '\\u003c');
+  const minimalRuntime = `(function(){if(window.OpenPeachBrowserRuntime)return;var P=${serializedPresets};var T=${serializedToolbar};window.OpenPeachBrowserRuntime={DEFAULT_DEVICE_PRESET_ID:${JSON.stringify(DEFAULT_DEVICE_PRESET_ID)},DEVICE_PRESETS:P,DEVICE_TOOLBAR_PRESETS:T,resolveDevicePreset:function(id){return P[id]||P[${JSON.stringify(DEFAULT_DEVICE_PRESET_ID)}];},resolveToolbarPreset:function(id){return T.find(function(x){return x.id===id||x.corePresetId===id;})||T[0];}};})();`;
+  const injection = `  <script>window.__OPENPEACH_PREVIEW_ID__ = ${serializedPreviewId}; window.__OPENPEACH_STATIC_CONFIG__ = ${serializedConfig}; ${minimalRuntime}</script>`;
+  const runtimeTag = '<script src="/openpeach-browser-runtime.js"></script>';
+  if (!templateHtml.includes(runtimeTag)) {
+    throw new StaticBuildError(
+      'Web shell template index.html is missing expected "/openpeach-browser-runtime.js" script tag.'
+    );
+  }
+  let html = templateHtml.replace(runtimeTag, injection);
+  html = html.replace(": '/compositor-worker.js';", ": 'compositor-worker.js';");
+  return html;
+}
+
 /**
- * Builds a 100% self-contained static preview directory for a React Native / Expo
- * or SwiftUI project. Uses atomic staging so failed builds NEVER leave partial
- * output directories behind.
+ * Builds a 100% self-contained static preview directory for a React Native / Expo,
+ * SwiftUI, Capacitor, or Flutter project. Uses atomic staging so failed builds NEVER
+ * leave partial output directories behind.
  */
 export async function buildStaticPreview(
   options: BuildStaticPreviewOptions
@@ -957,6 +1028,157 @@ export async function buildStaticPreview(
       `\`openpeach build\` static export is not yet supported for Tauri projects ("${resolvedProjectDir}"). ` +
         `Use \`openpeach run "${resolvedProjectDir}"\` for live HMR instead.`
     );
+  }
+
+  // 1b. Capacitor / Flutter WebView-host static exports
+  const capacitorDetected = detectCapacitorProject(resolvedProjectDir);
+  const flutterDetected = capacitorDetected ? null : detectFlutterProject(resolvedProjectDir);
+
+  if (capacitorDetected || flutterDetected) {
+    const isCapacitor = Boolean(capacitorDetected);
+    const platform: 'capacitor' | 'flutter' = isCapacitor ? 'capacitor' : 'flutter';
+    const appName = capacitorDetected ? capacitorDetected.appName : flutterDetected!.appName;
+    let sourceWebDir: string;
+    if (capacitorDetected) {
+      if (!capacitorDetected.hasBuiltWebDir) {
+        throw new StaticBuildError(
+          `Capacitor webDir "${capacitorDetected.webDirAbs}" does not contain index.html. Run your web build first.`
+        );
+      }
+      sourceWebDir = capacitorDetected.webDirAbs;
+    } else {
+      try {
+        sourceWebDir = await ensureFlutterWebBuild(
+          flutterDetected!.appDir,
+          flutterDetected!.isWorkspaceRoot ? flutterDetected!.projectDir : undefined
+        );
+      } catch (err) {
+        throw new StaticBuildError(
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+
+    const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-build-stage-'));
+    const files: StaticExportFileRecord[] = [];
+    try {
+      const targetOs = devicePreset.os === 'android' ? 'android' : 'ios';
+      const totalAppBytes = copyDirAndRecordFiles(
+        sourceWebDir,
+        path.join(stageDir, 'app'),
+        'app',
+        files,
+        (rawHtml) =>
+          isCapacitor
+            ? injectCapacitorShimIntoHtml(
+                rawHtml,
+                {
+                  appId: capacitorDetected!.appId,
+                  appName,
+                  platform: targetOs,
+                  safeArea: devicePreset.safeArea,
+                  pluginsConfig: capacitorDetected!.plugins,
+                },
+                true
+              )
+            : injectFlutterShimIntoHtml(rawHtml, {
+                appName,
+                platform: targetOs,
+                safeArea: devicePreset.safeArea,
+              })
+      );
+
+      const webviewUrl = 'app/index.html';
+      const manifest: StaticExportManifest = {
+        version: 1,
+        mode: 'static',
+        platform,
+        framework: platform,
+        renderMode: 'webview',
+        webviewUrl,
+        bundleBytes: totalAppBytes,
+        browserRuntimeBytes: 0,
+        appName,
+        previewId,
+        baseUrl,
+        device: devicePreset.id,
+        builtAt: new Date().toISOString(),
+        entryHtml: 'index.html',
+        manifestUrl: 'manifest.json',
+        compositorWorkerUrl: '',
+        browserRuntimeUrl: '',
+        assets: {
+          engineWasmUrl: '',
+          canvaskitJsUrl: '',
+          canvaskitWasmUrl: '',
+          fonts: [],
+        },
+        files,
+      };
+
+      const staticConfig = {
+        mode: 'static',
+        platform,
+        framework: platform,
+        renderMode: 'webview',
+        webviewUrl,
+        appName,
+        previewId,
+        baseUrl,
+        device: devicePreset.id,
+        manifestUrl: 'manifest.json',
+      };
+
+      const templatePath = path.join(webPublicDir, 'index.html');
+      if (!fs.existsSync(templatePath)) {
+        throw new StaticBuildError(`Missing web shell template at "${templatePath}".`);
+      }
+      const templateHtml = fs.readFileSync(templatePath, 'utf8');
+      const finalHtml = buildWebViewStaticIndexHtml(templateHtml, staticConfig);
+      const indexBytes = new TextEncoder().encode(finalHtml);
+      fs.writeFileSync(path.join(stageDir, 'index.html'), indexBytes);
+      files.push({
+        path: 'index.html',
+        sha256: sha256Hex(indexBytes),
+        bytes: indexBytes.byteLength,
+      });
+
+      const brandAssetDir = path.join(repoRoot, 'docs');
+      const brandAssetNames = fs.existsSync(brandAssetDir)
+        ? fs
+            .readdirSync(brandAssetDir)
+            .filter((name) => STATIC_BRAND_ASSET_NAME.test(name))
+            .sort()
+        : [];
+      for (const name of brandAssetNames) {
+        const bytes = new Uint8Array(fs.readFileSync(path.join(brandAssetDir, name)));
+        fs.writeFileSync(path.join(stageDir, name), bytes);
+        files.push({ path: name, sha256: sha256Hex(bytes), bytes: bytes.byteLength });
+      }
+
+      const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
+      fs.writeFileSync(path.join(stageDir, 'manifest.json'), manifestJson, 'utf8');
+
+      fs.rmSync(outDir, { recursive: true, force: true });
+      fs.mkdirSync(path.dirname(outDir), { recursive: true });
+      try {
+        fs.renameSync(stageDir, outDir);
+      } catch {
+        copyDirRecursive(stageDir, outDir);
+      }
+
+      const durationMs = Math.round(performance.now() - startMs);
+      return {
+        outDir,
+        platform,
+        manifest,
+        durationMs,
+      };
+    } finally {
+      if (fs.existsSync(stageDir)) {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+      }
+    }
   }
 
   const platformOs = devicePreset.os === 'android' ? 'android' : 'ios';

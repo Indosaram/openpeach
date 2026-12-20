@@ -200,7 +200,7 @@ describe('Task 2 — HMR Protocol Extensions, Adapter Registry & Wave 0 Packagin
   });
 
   test('adapter registry exposes both android and tauri stubs with full lifecycle hooks', async () => {
-    expect(Object.keys(ADAPTER_REGISTRY).sort()).toEqual(['android', 'tauri']);
+    expect(Object.keys(ADAPTER_REGISTRY).sort()).toEqual(['android', 'capacitor', 'flutter', 'tauri']);
 
     const androidDir = makeTempDir('op-adapter-android-');
     const androidAdapter = createProjectAdapter('android', androidDir);

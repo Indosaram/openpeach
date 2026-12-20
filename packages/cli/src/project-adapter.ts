@@ -9,7 +9,7 @@ import type {
   SceneDiffPacket,
   ServerStreamMessage,
 } from '../../streaming/src/protocol.ts';
-// Static literal imports ensure tsc --noEmit and Bun.build bundle both adapters into dist/cli.js.
+// Static literal imports ensure tsc --noEmit and Bun.build bundle all adapters into dist/cli.js.
 import {
   detectAndroidProject,
   createAndroidProjectAdapter,
@@ -20,10 +20,24 @@ import {
   createTauriProjectAdapter,
   type TauriProjectDetection,
 } from '../../tauri/src/index.ts';
+import {
+  detectCapacitorProject,
+  createCapacitorProjectAdapter,
+  type CapacitorProjectDetection,
+} from '../../capacitor/src/index.ts';
+import {
+  detectFlutterProject,
+  createFlutterProjectAdapter,
+  type FlutterProjectDetection,
+} from '../../flutter/src/index.ts';
 
-export type LiveProjectAdapterKind = 'android' | 'tauri';
+export type LiveProjectAdapterKind = 'android' | 'tauri' | 'capacitor' | 'flutter';
 
-export type SupportedProjectKind = 'tauri' | 'rn' | 'swiftui' | 'android';
+export type SupportedProjectKind = 'tauri' | 'capacitor' | 'flutter' | 'rn' | 'swiftui' | 'android';
+
+export function isLiveAdapterKind(kind: string | undefined): kind is LiveProjectAdapterKind {
+  return kind === 'android' || kind === 'tauri' || kind === 'capacitor' || kind === 'flutter';
+}
 
 export interface LiveProjectAdapterStartOptions {
   projectDir: string;
@@ -45,7 +59,11 @@ export interface LiveProjectAdapter {
   stop(): Promise<void>;
 }
 
-export type AdapterDetectionResult = AndroidProjectDetection | TauriProjectDetection;
+export type AdapterDetectionResult =
+  | AndroidProjectDetection
+  | TauriProjectDetection
+  | CapacitorProjectDetection
+  | FlutterProjectDetection;
 
 export interface AdapterRegistration {
   kind: LiveProjectAdapterKind;
@@ -60,6 +78,18 @@ export const ADAPTER_REGISTRY: Record<LiveProjectAdapterKind, AdapterRegistratio
     defaultDeviceId: 'macos-desktop',
     detect: detectTauriProject,
     create: createTauriProjectAdapter,
+  },
+  capacitor: {
+    kind: 'capacitor',
+    defaultDeviceId: 'iphone-17-pro',
+    detect: detectCapacitorProject,
+    create: createCapacitorProjectAdapter,
+  },
+  flutter: {
+    kind: 'flutter',
+    defaultDeviceId: 'iphone-17-pro',
+    detect: detectFlutterProject,
+    create: createFlutterProjectAdapter,
   },
   android: {
     kind: 'android',
@@ -82,7 +112,7 @@ export function createProjectAdapter(
  * - When `--device` was omitted, picks framework-appropriate defaults:
  *   - `tauri` -> `macos-desktop`
  *   - `android` -> `pixel-9`
- *   - `rn` / `swiftui` -> `iphone-17-pro` (preserves existing default)
+ *   - `capacitor` / `flutter` / `rn` / `swiftui` -> `iphone-17-pro`
  */
 export function resolveDefaultDeviceForProject(
   kind: SupportedProjectKind,
@@ -98,6 +128,12 @@ export function resolveDefaultDeviceForProject(
   if (kind === 'android') {
     return resolveDevicePreset(ADAPTER_REGISTRY.android.defaultDeviceId);
   }
+  if (kind === 'capacitor') {
+    return resolveDevicePreset(ADAPTER_REGISTRY.capacitor.defaultDeviceId);
+  }
+  if (kind === 'flutter') {
+    return resolveDevicePreset(ADAPTER_REGISTRY.flutter.defaultDeviceId);
+  }
   return requestedDevice;
 }
 
@@ -106,6 +142,12 @@ export {
   createAndroidProjectAdapter,
   detectTauriProject,
   createTauriProjectAdapter,
+  detectCapacitorProject,
+  createCapacitorProjectAdapter,
+  detectFlutterProject,
+  createFlutterProjectAdapter,
   type AndroidProjectDetection,
   type TauriProjectDetection,
+  type CapacitorProjectDetection,
+  type FlutterProjectDetection,
 };

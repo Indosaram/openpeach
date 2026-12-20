@@ -3125,8 +3125,13 @@
     };
 
     // 1. Multi-worker compositor setup (OffscreenCanvas + WebGPU detection / Canvas2D fallback)
+    const IS_STATIC_WEBVIEW =
+      IS_STATIC_MODE &&
+      (STATIC_CONFIG.renderMode === 'webview' ||
+        STATIC_CONFIG.platform === 'capacitor' ||
+        STATIC_CONFIG.platform === 'flutter');
     let worker = null;
-    if (typeof Worker !== 'undefined' && typeof canvas.transferControlToOffscreen === 'function') {
+    if (!IS_STATIC_WEBVIEW && typeof Worker !== 'undefined' && typeof canvas.transferControlToOffscreen === 'function') {
       const workerUrl = IS_STATIC_MODE
         ? resolveStaticAssetUrl(STATIC_CONFIG.compositorWorkerUrl || 'compositor-worker.js')
         : '/compositor-worker.js';
@@ -5321,7 +5326,51 @@
         window.__OPENPEACH_STATE__.staticConfig = STATIC_CONFIG;
         const rtApi = window.OpenPeachBrowserRuntime;
         try {
-          if (STATIC_CONFIG.platform === 'rn') {
+          if (
+            STATIC_CONFIG.renderMode === 'webview' ||
+            STATIC_CONFIG.platform === 'capacitor' ||
+            STATIC_CONFIG.platform === 'flutter'
+          ) {
+            const fw = STATIC_CONFIG.platform || 'capacitor';
+            activeFramework = fw;
+            window.__OPENPEACH_STATE__.framework = fw;
+            window.__OPENPEACH_STATE__.bridgeEvents = [];
+            activeTauriProxyUrl = resolveStaticAssetUrl(STATIC_CONFIG.webviewUrl || 'app/index.html');
+            setStageRenderMode('webview');
+            const syncWebviewHostState = () => {
+              try {
+                if (tauriWebviewEl && tauriWebviewEl.contentWindow) {
+                  tauriWebviewEl.contentWindow.postMessage({
+                    type: 'openpeach:host-state',
+                    platform: String(activeDevice || '').includes('pixel') ? 'android' : 'ios',
+                    safeArea: activeDevice === 'pixel-9'
+                      ? { top: 48, bottom: 24, left: 0, right: 0 }
+                      : { top: 59, bottom: 34, left: 0, right: 0 },
+                    colorScheme: (activeTheme && activeTheme.colorScheme) || 'light',
+                  }, '*');
+                }
+              } catch (_) {}
+            };
+            window.addEventListener('message', (ev) => {
+              const msg = ev && ev.data;
+              if (msg && msg.type === 'openpeach:bridge-event') {
+                window.__OPENPEACH_STATE__.bridgeEvents.push(msg);
+              }
+            });
+            if (tauriWebviewEl) {
+              tauriWebviewEl.addEventListener('load', () => {
+                syncWebviewHostState();
+                window.__OPENPEACH_STATE__.ready = true;
+              });
+              tauriWebviewEl.src = activeTauriProxyUrl;
+            }
+            const gpuPill = document.getElementById('pill-gpu');
+            if (gpuPill) {
+              gpuPill.textContent = fw === 'flutter' ? 'WebView: Flutter' : 'WebView: Capacitor';
+            }
+            updateTargetUI(`${fw}-static`, `Static ${fw === 'flutter' ? 'Flutter' : 'Capacitor'}: ${STATIC_CONFIG.appName || 'app'}`, false);
+            window.__OPENPEACH_STATE__.staticBootError = null;
+          } else if (STATIC_CONFIG.platform === 'rn') {
             updateTargetUI('rn-static', `Booting ${STATIC_CONFIG.appName || 'RN App'} (Static)...`, false);
             browserRuntime = await rtApi.createBrowserReactNativeAppRuntime({
               appBundleUrl: resolveStaticAssetUrl(STATIC_CONFIG.appBundle),
@@ -5369,6 +5418,51 @@
           if (cfgResp.ok) {
             const cfg = await cfgResp.json();
             window.__OPENPEACH_STATE__.runConfig = cfg;
+            if (cfg.mode === 'run' && (cfg.projectType === 'capacitor' || cfg.projectType === 'flutter')) {
+              const fw = cfg.projectType;
+              activeFramework = fw;
+              window.__OPENPEACH_STATE__.framework = fw;
+              window.__OPENPEACH_STATE__.bridgeEvents = [];
+              const targetDevice = requestedInitialDevice || cfg.device || 'iphone-17-pro';
+              await switchDevicePreset(targetDevice);
+              activeTauriProxyUrl = cfg.webviewUrl || null;
+              setStageRenderMode('webview');
+              const syncWebviewHostState = () => {
+                try {
+                  if (tauriWebviewEl && tauriWebviewEl.contentWindow) {
+                    tauriWebviewEl.contentWindow.postMessage({
+                      type: 'openpeach:host-state',
+                      platform: String(activeDevice || '').includes('pixel') ? 'android' : 'ios',
+                      safeArea: activeDevice === 'pixel-9'
+                        ? { top: 48, bottom: 24, left: 0, right: 0 }
+                        : { top: 59, bottom: 34, left: 0, right: 0 },
+                      colorScheme: (activeTheme && activeTheme.colorScheme) || 'light',
+                    }, '*');
+                  }
+                } catch (_) {}
+              };
+              window.addEventListener('message', (ev) => {
+                const msg = ev && ev.data;
+                if (msg && msg.type === 'openpeach:bridge-event') {
+                  window.__OPENPEACH_STATE__.bridgeEvents.push(msg);
+                }
+              });
+              if (tauriWebviewEl && activeTauriProxyUrl) {
+                tauriWebviewEl.addEventListener('load', () => {
+                  syncWebviewHostState();
+                  window.__OPENPEACH_STATE__.ready = true;
+                });
+                tauriWebviewEl.src = activeTauriProxyUrl;
+              }
+              const gpuPill = document.getElementById('pill-gpu');
+              if (gpuPill) {
+                gpuPill.textContent = fw === 'flutter' ? 'WebView: Flutter' : 'WebView: Capacitor';
+              }
+              updateTargetUI(`${fw}-project`, `${fw === 'flutter' ? 'Flutter' : 'Capacitor'} WebView: ${cfg.appName || 'app'}`, false);
+              showHmrHud(`${fw === 'flutter' ? 'Flutter' : 'Capacitor'} WebView · HMR Ready`, false);
+              connectWebSocket();
+              return;
+            }
             if (cfg.mode === 'run' && (cfg.projectType === 'tauri' || cfg.renderMode === 'webview')) {
               activeFramework = 'tauri';
               window.__OPENPEACH_STATE__.framework = 'tauri';
