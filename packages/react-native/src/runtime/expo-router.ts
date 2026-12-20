@@ -2003,6 +2003,18 @@ export function ExpoRouterProvider(props: ExpoRouterProviderProps): ReactElement
   );
 }
 
+export function ErrorBoundary(props: { error?: Error; retry?: () => Promise<void> | void } = {}): ReactElement {
+  return React.createElement(
+    'View',
+    { style: { flex: 1, padding: 16, justifyContent: 'center', alignItems: 'center' } },
+    React.createElement(
+      'Text',
+      { style: { fontSize: 16, fontWeight: '600', color: '#FF3B30' } },
+      props.error?.message || 'Something went wrong'
+    )
+  );
+}
+
 export function useLoaderData<T = unknown>(): T | undefined {
   return undefined;
 }
@@ -2024,6 +2036,7 @@ export const ExpoRouter = {
   Link,
   Redirect,
   Unmatched,
+  ErrorBoundary,
   NativeTabs,
   useRouter,
   useLocalSearchParams,

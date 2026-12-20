@@ -490,7 +490,7 @@ async function resolveFontBytes(source: FontSource): Promise<Uint8Array | null> 
       return out;
     }
     const localPath = source.startsWith('file://') ? source.slice('file://'.length) : source;
-    if (fs.existsSync(localPath)) {
+    if (typeof fs?.existsSync === 'function' && fs.existsSync(localPath)) {
       const buf = fs.readFileSync(localPath);
       return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     }

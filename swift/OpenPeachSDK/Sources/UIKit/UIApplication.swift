@@ -8,7 +8,6 @@ import QuartzCore
 
 @MainActor
 public protocol UIApplicationDelegate: AnyObject {
-    init()
     var window: UIWindow? { get set }
     func application(
         _ application: UIApplication,
@@ -51,30 +50,6 @@ public extension UIApplicationDelegate {
     func applicationDidBecomeActive(_ application: UIApplication) {}
     func applicationDidEnterBackground(_ application: UIApplication) {}
     func applicationWillEnterForeground(_ application: UIApplication) {}
-
-    static func main() {
-        let delegate = Self()
-        let app = UIApplication.shared
-        app.delegate = delegate
-        _ = delegate.application(app, didFinishLaunchingWithOptions: nil)
-        if app.windows.isEmpty {
-            let session = UISceneSession(role: .windowApplication)
-            let options = UIScene.ConnectionOptions()
-            let config = delegate.application(
-                app,
-                configurationForConnecting: session,
-                options: options
-            )
-            if let sceneDelegateType = config.delegateClass as? (any UISceneDelegate.Type) {
-                let sceneDelegate = sceneDelegateType.init()
-                let windowScene = UIWindowScene(session: session, connectionOptions: options)
-                windowScene.delegate = sceneDelegate
-                app._registerScene(windowScene, delegate: sceneDelegate)
-                sceneDelegate.scene(windowScene, willConnectTo: session, options: options)
-            }
-        }
-        _ = app._runLoopTick()
-    }
 }
 
 // MARK: - UIApplication

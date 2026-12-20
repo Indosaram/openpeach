@@ -1619,6 +1619,10 @@ export function useScrollViewOffset(_ref?: { current: any }): SharedValue<number
   return useSharedValue(0);
 }
 
+export function useReducedMotion(): boolean {
+  return false;
+}
+
 export function useAnimatedScrollHandler(
   handlers:
     | ((event: any, ctx?: Record<string, unknown>) => void)

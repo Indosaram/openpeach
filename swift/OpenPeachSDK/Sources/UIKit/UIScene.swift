@@ -12,7 +12,7 @@ open class NSCoder {
 // MARK: - UISceneSession
 
 @MainActor
-open class UISceneSession {
+open class UISceneSession: Hashable {
     public struct Role: RawRepresentable, Equatable, Hashable, Sendable {
         public let rawValue: String
         public init(rawValue: String) { self.rawValue = rawValue }
@@ -24,6 +24,14 @@ open class UISceneSession {
 
     public init(role: Role = .windowApplication) {
         self.role = role
+    }
+
+    nonisolated public static func == (lhs: UISceneSession, rhs: UISceneSession) -> Bool {
+        lhs === rhs
+    }
+
+    nonisolated public func hash(into hasher: inout Hasher) {
+        hasher.combine(ObjectIdentifier(self))
     }
 }
 

@@ -699,7 +699,11 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
         });
       }
 
-      if (servedManifestJson !== null && decodedPath === `/${PREVIEW_MANIFEST_FILENAME}`) {
+      if (
+        servedManifestJson !== null &&
+        (decodedPath === `/${PREVIEW_MANIFEST_FILENAME}` ||
+          decodedPath === `${mountPath}${PREVIEW_MANIFEST_FILENAME}`)
+      ) {
         const manifestCorsHeaders: Record<string, string> = {
           'Access-Control-Allow-Origin': '*',
           'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
@@ -818,11 +822,23 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
         });
       }
 
+      const isRootIndexHtml = servedManifestJson !== null && relPath === 'index.html';
+      let injectedHtmlBody: string | null = null;
+      if (isRootIndexHtml) {
+        const rawHtml = fs.readFileSync(realFilePath, 'utf8');
+        const manifestConfigScript = `<script>window.__OPENPEACH_CONSOLE_CONFIG__=Object.assign({},window.__OPENPEACH_CONSOLE_CONFIG__,{manifestUrl:${JSON.stringify(`/${PREVIEW_MANIFEST_FILENAME}`)}});</script>`;
+        injectedHtmlBody = rawHtml.includes('</head>')
+          ? rawHtml.replace('</head>', `${manifestConfigScript}</head>`)
+          : `${manifestConfigScript}${rawHtml}`;
+      }
+
       const headers: Record<string, string> = {
         'Content-Type': getMimeType(relPath),
         'Cache-Control': getCacheControlHeader(relPath),
         'X-Content-Type-Options': 'nosniff',
-        'Content-Length': String(stat.size),
+        'Content-Length': String(
+          injectedHtmlBody !== null ? Buffer.byteLength(injectedHtmlBody, 'utf8') : stat.size
+        ),
       };
 
       if (coopCoep) {
@@ -832,6 +848,10 @@ export function startPreviewServer(options: PreviewServerOptions): RunningPrevie
 
       if (req.method === 'HEAD') {
         return new Response(null, { status: 200, headers });
+      }
+
+      if (injectedHtmlBody !== null) {
+        return new Response(injectedHtmlBody, { status: 200, headers });
       }
 
       return new Response(Bun.file(realFilePath), { status: 200, headers });

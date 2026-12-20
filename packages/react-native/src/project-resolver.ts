@@ -2506,7 +2506,9 @@ export function createProjectResolverPlugin(
               contents: `
                 export async function preventAutoHideAsync() { return true; }
                 export async function hideAsync() { return true; }
-                export default { preventAutoHideAsync, hideAsync };
+                export function hide() {}
+                export function setOptions(_options) {}
+                export default { preventAutoHideAsync, hideAsync, hide, setOptions };
               `,
               loader: 'js',
             };
@@ -2581,8 +2583,16 @@ export function createProjectResolverPlugin(
                   },
                   fonts: IOS_FONTS,
                 };
+                export const ThemeContext = React.createContext(DefaultTheme);
+                export function ThemeProvider(props = {}) {
+                  return React.createElement(ThemeContext.Provider, { value: props.value ?? DefaultTheme }, props.children);
+                }
                 export function NavigationContainer(props = {}) {
-                  return React.createElement(View, { style: { flex: 1 } }, props.children);
+                  return React.createElement(
+                    ThemeContext.Provider,
+                    { value: props.theme ?? DefaultTheme },
+                    React.createElement(View, { style: { flex: 1 } }, props.children)
+                  );
                 }
                 export function createStaticNavigation(rootNav) {
                   return function StaticNavigation(props = {}) {
@@ -2600,11 +2610,11 @@ export function createProjectResolverPlugin(
                 export function useNavigation() {
                   return React.useContext(NavigationContext) ?? { navigate() {}, goBack() {}, setOptions() {}, addListener() { return () => {}; }, getParent() { return undefined; }, getState() { return { index: 0, routes: [] }; }, isFocused() { return true; } };
                 }
-                export function useTheme() { return DefaultTheme; }
+                export function useTheme() { return React.useContext(ThemeContext) ?? DefaultTheme; }
                 export function useRoute() {
                   return React.useContext(NavigationRouteContext) ?? { key: 'Home-0', name: 'Home', params: {} };
                 }
-                export default { DefaultTheme, DarkTheme, NavigationContainer, NavigationContext, NavigationRouteContext, createStaticNavigation, useNavigation, useTheme, useRoute };
+                export default { DefaultTheme, DarkTheme, ThemeContext, ThemeProvider, NavigationContainer, NavigationContext, NavigationRouteContext, createStaticNavigation, useNavigation, useTheme, useRoute };
               `,
               loader: 'js',
             };

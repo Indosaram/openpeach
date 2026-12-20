@@ -932,6 +932,35 @@ export function Image(props: ImageProps = {}): SceneNode {
   };
 }
 
+export interface ImageBackgroundProps extends ImageProps {
+  imageStyle?: StyleProp<SceneStyle>;
+  children?: unknown;
+}
+
+export function ImageBackground(props: ImageBackgroundProps = {}): SceneNode {
+  const { children, style, imageStyle, source, resizeMode, contentFit, testID, ...rest } = props;
+  if (isInsideReactRender()) {
+    return React.createElement(
+      'View',
+      { ...(rest as Record<string, unknown>), testID, style },
+      React.createElement('Image', {
+        source,
+        resizeMode,
+        contentFit,
+        style: [{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }, imageStyle],
+      }),
+      children as React.ReactNode
+    ) as unknown as SceneNode;
+  }
+  const bgImg = Image({
+    source,
+    resizeMode,
+    contentFit,
+    style: [{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }, imageStyle],
+  });
+  return View({ ...(rest as ViewProps), testID, style, children: [bgImg, ...(Array.isArray(children) ? children : children ? [children] : [])] });
+}
+
 export const Platform = {
   OS: 'ios' as 'ios' | 'android' | 'web' | 'macos' | 'windows',
   Version: '27.2',
@@ -3209,6 +3238,37 @@ export {
   type TSpanProps,
   type ParsedSvgXmlResult,
 } from './runtime/svg.ts';
+
+export function codegenNativeComponent<Props = Record<string, unknown>>(
+  componentName: string,
+  _options?: Record<string, unknown>
+): (props?: Props) => SceneNode {
+  const HostComponent = (props: Props = {} as Props): SceneNode => {
+    const p = (props ?? {}) as Record<string, unknown>;
+    if (isInsideReactRender()) {
+      return React.createElement('View', p) as unknown as SceneNode;
+    }
+    return View(p as ViewProps);
+  };
+  (HostComponent as unknown as { displayName?: string }).displayName = componentName;
+  return HostComponent;
+}
+
+export function requireNativeComponent<Props = Record<string, unknown>>(
+  viewName: string
+): (props?: Props) => SceneNode {
+  return codegenNativeComponent<Props>(viewName);
+}
+
+export function codegenNativeCommands<T extends Record<string, (...args: unknown[]) => unknown>>(
+  options?: { supportedCommands?: ReadonlyArray<keyof T & string> }
+): T {
+  const cmds: Record<string, (...args: unknown[]) => void> = {};
+  for (const name of options?.supportedCommands ?? []) {
+    cmds[name] = () => {};
+  }
+  return cmds as T;
+}
 
 const registeredApps = new Map<string, () => unknown>();
 

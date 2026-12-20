@@ -2213,9 +2213,12 @@ export function generateFrameworkPackageSwift(
   const sdkProductEntries: string[] = effectiveSdkProducts.map(
     (prod) => `.product(name: "${prod}", package: "OpenPeachSDK")`
   );
+  const isBuildToolPluginProduct = (name: string): boolean =>
+    name.startsWith('plugin:') || /BuildToolPlugin$/i.test(name) || /LintPlugin$/i.test(name);
   const externalProductByName = new Map<string, string>();
   for (const ext of emittedExt) {
     for (const prod of ext.products) {
+      if (isBuildToolPluginProduct(prod.name)) continue;
       externalProductByName.set(
         prod.name,
         `.product(name: "${escapeSwiftString(prod.name)}", package: "${escapeSwiftString(prod.package)}")`
@@ -2250,6 +2253,7 @@ export function generateFrameworkPackageSwift(
   ];
   for (const ext of emittedExt) {
     for (const prod of ext.products) {
+      if (isBuildToolPluginProduct(prod.name)) continue;
       execDepEntries.push(
         `.product(name: "${escapeSwiftString(prod.name)}", package: "${escapeSwiftString(prod.package)}")`
       );
@@ -2690,9 +2694,12 @@ export function generatePackageSwift(
     externalDependencies?.emittedDependencies ?? [],
     localPackageTargets
   );
+  const isBuildToolPluginProduct = (name: string): boolean =>
+    name.startsWith('plugin:') || /BuildToolPlugin$/i.test(name) || /LintPlugin$/i.test(name);
   const externalProductByName = new Map<string, string>();
   for (const ext of emittedExt) {
     for (const prod of ext.products) {
+      if (isBuildToolPluginProduct(prod.name)) continue;
       externalProductByName.set(
         prod.name,
         `.product(name: "${escapeSwiftString(prod.name)}", package: "${escapeSwiftString(prod.package)}")`
@@ -2738,6 +2745,7 @@ export function generatePackageSwift(
   ];
   for (const ext of emittedExt) {
     for (const prod of ext.products) {
+      if (isBuildToolPluginProduct(prod.name)) continue;
       execDepEntries.push(
         `.product(name: "${escapeSwiftString(prod.name)}", package: "${escapeSwiftString(prod.package)}")`
       );
@@ -3103,7 +3111,14 @@ function sanitizeSwiftSourceForWasm(
       transformed = transformed.replace(/@UIApplicationMain\b/g, '/* @UIApplicationMain */');
     }
   } else if (raw.includes('@UIApplicationMain')) {
-    transformed = raw.replace(/@UIApplicationMain\b/g, '@main');
+    transformed = raw.replace(/@UIApplicationMain\b/g, '/* @UIApplicationMain */');
+    const classMatch = transformed.match(
+      /\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\bUIApplicationDelegate\b/
+    );
+    if (classMatch) {
+      const delegateClass = classMatch[1];
+      transformed += `\n@main\n@MainActor\nenum _OpenPeachUIApplicationMainEntry {\n    static func main() {\n        _ = UIApplicationMain(${delegateClass}())\n    }\n}\n`;
+    }
   }
   // WASI FoundationEssentials marks Data.WritingOptions.atomic as unavailable; strip it in ephemeral copies only.
   if (transformed.includes('.atomic')) {
