@@ -2048,6 +2048,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
   const server = Bun.serve({
     hostname: host,
     port,
+    idleTimeout: 0,
     maxRequestBodySize: maxUploadBytes + 1024 * 1024,
     async fetch(req: Request, srv): Promise<Response> {
       const effectivePort = srv?.port ?? actualPort;

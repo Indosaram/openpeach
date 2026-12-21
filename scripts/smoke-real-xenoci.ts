@@ -17,8 +17,28 @@ import { startWorkerServer } from '../packages/cli/src/commands/worker.ts';
 import { startPlatformServer } from '../packages/platform/src/server.ts';
 import { packFilteredProjectArchive } from '../packages/qa/src/archive.ts';
 
+function resolveDefaultProjectDir(): string {
+  const candidates = [
+    path.resolve(import.meta.dir, '../external-apps/SwiftUI-Landmarks'),
+    path.resolve(import.meta.dir, '../examples/rn-app'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0]!;
+}
+
+function hasLocalBoxLogin(): boolean {
+  try {
+    const res = Bun.spawnSync(['box', 'status'], { stdout: 'pipe', stderr: 'pipe' });
+    return res.exitCode === 0;
+  } catch {
+    return false;
+  }
+}
+
 function parseArgs(argv: string[]) {
-  let projectDir = path.resolve(import.meta.dir, '../examples/react-native-app');
+  let projectDir = resolveDefaultProjectDir();
   let mode: 'simulator' | 'device-build' | 'testflight' = 'device-build';
   let checkOnly = false;
   for (let i = 0; i < argv.length; i++) {
@@ -32,8 +52,9 @@ function parseArgs(argv: string[]) {
 
 const { projectDir, mode, checkOnly } = parseArgs(process.argv.slice(2));
 const boxApiKey = process.env.BOX_API_KEY?.trim();
+const localBoxAuth = !boxApiKey && hasLocalBoxLogin();
 
-if (!boxApiKey) {
+if (!boxApiKey && !localBoxAuth) {
   console.error(
     'Live XenoCI smoke check requires BOX_API_KEY in environment.\n' +
       'Example:\n' +
@@ -52,7 +73,7 @@ if (mode === 'testflight') {
 }
 
 if (checkOnly) {
-  console.log(`Preflight OK: BOX_API_KEY present, mode=${mode}, project=${projectDir}`);
+  console.log(`Preflight OK: auth=${boxApiKey ? 'BOX_API_KEY' : 'box-login'}, mode=${mode}, project=${projectDir}`);
   process.exit(0);
 }
 

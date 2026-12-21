@@ -27,10 +27,13 @@ import { renderPlatformConsoleHtml } from './bff-ui.ts';
 import {
   BILLING_PACKS,
   buildOAuthAuthorizeUrl,
+  createCreemCheckoutSession,
   createStripeCheckoutSession,
   exchangeOAuthCode,
   getBillingPack,
+  verifyCreemSignature,
   verifyStripeSignature,
+  type CreemConfig,
   type OAuthConfig,
   type StripeConfig,
 } from './billing-auth.ts';
@@ -61,6 +64,7 @@ export interface PlatformServerOptions {
   retryBaseDelayMs?: number;
   previewOrigin?: string;
   oauth?: OAuthConfig;
+  creem?: CreemConfig;
   stripe?: StripeConfig;
 }
 
@@ -207,7 +211,10 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
   });
   const consoleHtml = renderPlatformConsoleHtml(mode);
   const oauthCfg: OAuthConfig = options.oauth ?? {};
+  const creemCfg: CreemConfig = options.creem ?? {};
   const stripeCfg: StripeConfig = options.stripe ?? {};
+  const isCreemConfigured = () => Boolean(creemCfg.apiKey || creemCfg.checkoutOverride);
+  const isStripeConfigured = () => Boolean(stripeCfg.secretKey || stripeCfg.checkoutOverride);
   const oauthStates = new Map<string, { provider: OAuthProvider; expiresAt: number }>();
 
   const pruneOAuthStates = () => {
@@ -299,7 +306,9 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
         appleSigningConfigured: Boolean(appleCreds),
         appleCredentials: appleCreds,
         nativeWorkerAvailable: Boolean(workerUrl && workerToken),
-        stripeConfigured: Boolean(stripeCfg.secretKey || stripeCfg.checkoutOverride),
+        billingProvider: isCreemConfigured() ? 'creem' : isStripeConfigured() ? 'stripe' : null,
+        creemConfigured: isCreemConfigured(),
+        stripeConfigured: isStripeConfigured(),
         billingEvents: store.listBillingEvents(tenantOrRes.id),
       });
     }
@@ -413,11 +422,13 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
       }
     }
 
-    // 4c. Billing Packs, Stripe Checkout & Signed Webhook (`POST /api/v1/webhooks/stripe`)
+    // 4c. Billing Packs, Creem / Stripe Checkout & Signed Webhooks
     if (method === 'GET' && pathname === '/api/v1/billing/packs') {
       return jsonResponse({
         packs: BILLING_PACKS,
-        stripeConfigured: Boolean(stripeCfg.secretKey || stripeCfg.checkoutOverride),
+        billingProvider: isCreemConfigured() ? 'creem' : isStripeConfigured() ? 'stripe' : null,
+        creemConfigured: isCreemConfigured(),
+        stripeConfigured: isStripeConfigured(),
       });
     }
 
@@ -436,7 +447,25 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
         return jsonResponse({ error: `Unknown billing pack: ${packId}` }, 400);
       }
       const base = (oauthCfg.publicBaseUrl || url.origin).replace(/\/+$/, '');
+      const requestedProvider =
+        typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+      const useCreem =
+        requestedProvider === 'creem' ||
+        (requestedProvider !== 'stripe' && isCreemConfigured());
       try {
+        if (useCreem) {
+          const session = await createCreemCheckoutSession({
+            creem: creemCfg,
+            tenantId: tenantOrRes.id,
+            pack,
+            successUrl: `${base}/?billing=success#account`,
+            customerEmail: store.getPrimaryEmailForTenant(tenantOrRes.id),
+          });
+          return jsonResponse(
+            { provider: 'creem', checkoutId: session.id, checkoutUrl: session.url, pack },
+            200
+          );
+        }
         const session = await createStripeCheckoutSession({
           stripe: stripeCfg,
           tenantId: tenantOrRes.id,
@@ -444,10 +473,94 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
           successUrl: `${base}/?billing=success#account`,
           cancelUrl: `${base}/?billing=cancelled#account`,
         });
-        return jsonResponse({ checkoutId: session.id, checkoutUrl: session.url, pack }, 200);
+        return jsonResponse(
+          { provider: 'stripe', checkoutId: session.id, checkoutUrl: session.url, pack },
+          200
+        );
       } catch (err) {
         return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 503);
       }
+    }
+
+    if (method === 'POST' && pathname === '/api/v1/webhooks/creem') {
+      if (!creemCfg.webhookSecret) {
+        return jsonResponse({ error: 'Creem webhook secret is not configured' }, 503);
+      }
+      const rawBody = await req.text();
+      const sigHeader = req.headers.get('creem-signature');
+      if (!verifyCreemSignature(rawBody, sigHeader, creemCfg.webhookSecret)) {
+        return jsonResponse({ error: 'Invalid Creem webhook signature' }, 400);
+      }
+      let evt: {
+        id?: string;
+        eventType?: string;
+        object?: {
+          id?: string;
+          metadata?: Record<string, string>;
+          order?: {
+            amount?: number;
+            amount_paid?: number;
+            product?: string;
+            metadata?: Record<string, string>;
+          };
+          product?: {
+            id?: string;
+            price?: number;
+          };
+        };
+      };
+      try {
+        evt = JSON.parse(rawBody);
+      } catch {
+        return jsonResponse({ error: 'Invalid webhook JSON payload' }, 400);
+      }
+      if (!evt.id || !evt.eventType) {
+        return jsonResponse({ error: 'Missing event id or eventType' }, 400);
+      }
+      if (evt.eventType === 'checkout.completed' || evt.eventType === 'subscription.paid') {
+        const obj = evt.object;
+        const meta = obj?.metadata ?? obj?.order?.metadata ?? {};
+        const tenantId = meta.tenant_id;
+        const productId = obj?.product?.id ?? obj?.order?.product;
+        const mappedPackId =
+          meta.pack_id ??
+          Object.entries(creemCfg.productIds ?? {}).find(([, pid]) => pid && pid === productId)?.[0];
+        const pack = mappedPackId ? getBillingPack(mappedPackId) : undefined;
+        const macSeconds = Number(meta.mac_seconds ?? pack?.macSeconds ?? 0);
+        const upgradePlan = (meta.upgrade_plan ?? pack?.upgradePlan) as TenantPlan | undefined;
+        const amountCents = Number(
+          obj?.order?.amount_paid ?? obj?.order?.amount ?? obj?.product?.price ?? pack?.amountCents ?? 0
+        );
+        if (tenantId && Number.isFinite(macSeconds) && macSeconds > 0) {
+          const res = store.applyBillingCredit({
+            stripeEventId: `creem:${evt.id}`,
+            tenantId,
+            kind: `creem:${evt.eventType}`,
+            macSecondsDelta: Math.floor(macSeconds),
+            amountCents,
+            upgradePlan,
+          });
+          return jsonResponse({ received: true, applied: res.applied, tenant: res.tenant }, 200);
+        }
+      }
+      if (
+        evt.eventType === 'subscription.canceled' ||
+        evt.eventType === 'subscription.expired' ||
+        evt.eventType === 'subscription.revoked'
+      ) {
+        const obj = evt.object;
+        const meta = obj?.metadata ?? obj?.order?.metadata ?? {};
+        const tenantId = meta.tenant_id;
+        if (tenantId) {
+          const res = store.applySubscriptionRevocation({
+            eventId: `creem:${evt.id}`,
+            tenantId,
+            kind: `creem:${evt.eventType}`,
+          });
+          return jsonResponse({ received: true, applied: res.applied, tenant: res.tenant }, 200);
+        }
+      }
+      return jsonResponse({ received: true, applied: false }, 200);
     }
 
     if (method === 'POST' && pathname === '/api/v1/webhooks/stripe') {
@@ -822,6 +935,7 @@ export function startPlatformServer(options: PlatformServerOptions): RunningPlat
   const server = Bun.serve({
     hostname: host,
     port,
+    idleTimeout: 0,
     fetch: handleRequest,
   });
 
