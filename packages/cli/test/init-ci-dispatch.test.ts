@@ -71,9 +71,9 @@ describe('openpeach init-ci — workflow_dispatch inputs & --publish-preview', (
 
     // Tier-1 and Tier-2 wiring via step env
     const tier1Steps = parsed.jobs['zero-vm-checks'].steps as Array<Record<string, any>>;
-    const testStep = tier1Steps.find((s) => typeof s.run === 'string' && s.run.includes('openpeach test'));
-    const buildStep = tier1Steps.find((s) => typeof s.run === 'string' && s.run.includes('openpeach build'));
-    const publishStep = tier1Steps.find((s) => typeof s.run === 'string' && s.run.includes('openpeach share'));
+    const testStep = tier1Steps.find((s) => typeof s.run === 'string' && s.run.includes('@openpeach/cli test'));
+    const buildStep = tier1Steps.find((s) => typeof s.run === 'string' && s.run.includes('@openpeach/cli build'));
+    const publishStep = tier1Steps.find((s) => typeof s.run === 'string' && s.run.includes('@openpeach/cli share'));
 
     expect(testStep?.env?.OP_DEVICE).toBe("${{ inputs.device || 'iphone-17-pro' }}");
     expect(testStep?.run).toContain('--device "$OP_DEVICE"');
@@ -98,13 +98,13 @@ describe('openpeach init-ci — workflow_dispatch inputs & --publish-preview', (
 
     expect(publishStep?.run).toContain('if [ -z "$OPENPEACH_PREVIEW_BUCKET" ]; then exit 0; fi');
     expect(publishStep?.run).toContain(
-      'bunx openpeach share "$OP_DIST_DIR" --upload r2 --bucket "$OPENPEACH_PREVIEW_BUCKET" --endpoint "$OPENPEACH_PREVIEW_ENDPOINT" --public-url "$OPENPEACH_PREVIEW_PUBLIC_URL" --update-manifest --project "$OP_REPO_NAME" --branch "$OP_BRANCH_NAME" --commit "$OP_COMMIT_SHA"',
+      'bunx @openpeach/cli share "$OP_DIST_DIR" --upload r2 --bucket "$OPENPEACH_PREVIEW_BUCKET" --endpoint "$OPENPEACH_PREVIEW_ENDPOINT" --public-url "$OPENPEACH_PREVIEW_PUBLIC_URL" --update-manifest --project "$OP_REPO_NAME" --branch "$OP_BRANCH_NAME" --commit "$OP_COMMIT_SHA"',
     );
     expect(publishStep?.run).not.toContain('github.head_ref');
 
     // Tier-2 wiring
     const tier2Steps = parsed.jobs['native-ios-verify'].steps as Array<Record<string, any>>;
-    const verifyStep = tier2Steps.find((s) => typeof s.run === 'string' && s.run.includes('openpeach verify'));
+    const verifyStep = tier2Steps.find((s) => typeof s.run === 'string' && s.run.includes('@openpeach/cli verify'));
     expect(verifyStep?.env?.OP_DEVICE).toBe("${{ inputs.device || 'iphone-17-pro' }}");
     expect(verifyStep?.env?.OP_BACKEND).toBe("${{ inputs.backend || 'local' }}");
     expect(verifyStep?.run).toContain('--backend "$OP_BACKEND" --device "$OP_DEVICE"');

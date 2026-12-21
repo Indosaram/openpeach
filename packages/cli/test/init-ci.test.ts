@@ -81,8 +81,8 @@ describe('openpeach init-ci — YAML generation & validation', () => {
       expect(result.valid).toBe(true);
       expect(result.jobs).toEqual(['zero-vm-checks', 'native-ios-verify']);
       expect(yaml).toContain('oven-sh/setup-bun@v2');
-      expect(yaml).toContain('bunx openpeach test .');
-      expect(yaml).toContain('bunx openpeach build .');
+      expect(yaml).toContain('bunx @openpeach/cli test .');
+      expect(yaml).toContain('bunx @openpeach/cli build .');
     });
 
     test(`generates valid 2-tier workflow for provider=${provider} (releaseIpa=true)`, () => {
@@ -127,9 +127,9 @@ describe('openpeach init-ci — YAML generation & validation', () => {
       projectDir: 'apps/mobile',
       releaseIpa: false,
     });
-    expect(yaml).toContain('bunx openpeach test apps/mobile');
-    expect(yaml).toContain('bunx openpeach build apps/mobile');
-    expect(yaml).toContain('bunx openpeach verify apps/mobile --native');
+    expect(yaml).toContain('bunx @openpeach/cli test apps/mobile');
+    expect(yaml).toContain('bunx @openpeach/cli build apps/mobile');
+    expect(yaml).toContain('bunx @openpeach/cli verify apps/mobile --native');
     const result = validateGeneratedWorkflowYaml(yaml, { provider: 'xenoci', releaseIpa: false });
     expect(result.valid).toBe(true);
   });
@@ -142,7 +142,7 @@ describe('openpeach init-ci — YAML generation & validation', () => {
 
   test('validator rejects node/npm/npx commands in Tier 1', () => {
     const yaml = generateWorkflowYaml({ provider: 'xenoci' }).replace(
-      'bunx openpeach test .',
+      'bunx @openpeach/cli test .',
       'npx openpeach test .',
     );
     const res = validateGeneratedWorkflowYaml(yaml, { provider: 'xenoci' });

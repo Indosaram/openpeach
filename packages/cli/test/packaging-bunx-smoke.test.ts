@@ -31,7 +31,7 @@ function runBun(args: string[], cwd: string, extraEnv?: Record<string, string>) 
   };
 }
 
-describe('Todo 13 [C5] — Single-Package bunx openpeach CLI Bundle & Pack Smoke Test', () => {
+describe('Todo 13 [C5] — Single-Package @openpeach/cli bunx CLI Bundle & Pack Smoke Test', () => {
   test('builds CLI + browser runtime and produces clean <25 MB tarball with zero demo .wasm or Apple fonts', () => {
     const buildRes = runBun(['run', 'build:cli'], REPO_ROOT);
     expect(buildRes.exitCode).toBe(0);
@@ -55,6 +55,7 @@ describe('Todo 13 [C5] — Single-Package bunx openpeach CLI Bundle & Pack Smoke
 
     const tgzFiles = fs.readdirSync(PACK_DIR).filter((f) => f.endsWith('.tgz'));
     expect(tgzFiles.length).toBe(1);
+    expect(tgzFiles[0]).toMatch(/^openpeach-cli-.*\.tgz$/);
     tarballPath = path.join(PACK_DIR, tgzFiles[0]!);
 
     const stat = fs.statSync(tarballPath);
@@ -84,6 +85,23 @@ describe('Todo 13 [C5] — Single-Package bunx openpeach CLI Bundle & Pack Smoke
     expect(entries).toContain('package/packages/web/public/openpeach_engine.wasm');
     expect(entries).toContain('package/README.md');
     expect(entries).toContain('package/LICENSE');
+    if (fs.existsSync(path.join(REPO_ROOT, 'SKILL.md'))) {
+      expect(entries).toContain('package/SKILL.md');
+    }
+
+    const packedPkgJson = Bun.spawnSync(['tar', '-xOzf', tarballPath, 'package/package.json'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(packedPkgJson.exitCode).toBe(0);
+    const pkgMeta = JSON.parse(packedPkgJson.stdout.toString('utf8')) as {
+      name?: string;
+      bin?: Record<string, string>;
+      publishConfig?: { access?: string };
+    };
+    expect(pkgMeta.name).toBe('@openpeach/cli');
+    expect(pkgMeta.bin?.openpeach).toBe('./dist/cli.js');
+    expect(pkgMeta.publishConfig?.access).toBe('public');
     // Brand assets served by `serve` and copied by static export resolve from docs/ in an installed package.
     const webManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'docs/site.webmanifest'), 'utf8')) as {
       icons: Array<{ src: string }>;

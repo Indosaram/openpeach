@@ -1,9 +1,20 @@
 {
-  "name": "openpeach",
+  "name": "@openpeach/cli",
   "version": "1.0.0",
   "description": "Open-source Bun-powered clean-room mobile UI simulator (C++20 + Bun FFI, Swift 6, React Native, Kotlin/Compose, WebGPU/Canvas2D, WebSocket Scene Streaming, Pixel-Diff & Detox QA)",
   "type": "module",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://indosaram.github.io/openpeach/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Indosaram/openpeach.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Indosaram/openpeach/issues"
+  },
   "workspaces": [
     "packages/*"
   ],
@@ -36,7 +47,8 @@
     "swift/OpenPeachSDK/MacroPlugin/",
     "kotlin/OpenPeachCompose/",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "SKILL.md"
   ],
   "scripts": {
     "build:cli": "bun scripts/build-cli.ts",
