@@ -15,6 +15,7 @@ import {
   readCatalogProvidesNamespace,
   type ScannedAssetColorset,
 } from './xcassets-codegen.ts';
+export type { ScannedAssetColorset };
 import {
   classifyNonAppMainEntryFile,
   parsePbxprojTargets,
@@ -736,7 +737,7 @@ export function scanAssetCatalog(
           imagesetDir: fullPath,
           resolvedPath,
           relativePath: toPosixRelative(rootDir, resolvedPath),
-          scale: 1,
+          scale: '1x',
           variants: [],
         });
       }

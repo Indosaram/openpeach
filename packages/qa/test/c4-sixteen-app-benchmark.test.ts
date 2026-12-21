@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { findUpstreamReactNativeDir } from '../../core/src/native-package-builder.ts';
 import {
   buildSwiftWasmProject,
   computeLayout,
@@ -50,6 +51,8 @@ afterAll(() => {
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EXTERNAL_APPS_ROOT = resolveExternalAppsRoot(REPO_ROOT);
+const hasLocalExternalApps = fs.existsSync(path.join(REPO_ROOT, 'external-apps'));
+const hasUpstreamReactNativeSources = findUpstreamReactNativeDir(REPO_ROOT) !== null;
 const MANIFEST_PATH = path.join(REPO_ROOT, 'benchmarks/external-apps-manifest.json');
 const OVERLAY_ROOT = path.join(REPO_ROOT, '.cache/openpeach-ext-deps');
 const BENCH_RENDERS_DIR = path.join(
@@ -232,7 +235,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
     }
   });
 
-  test(
+  test.skipIf(!hasLocalExternalApps || !hasUpstreamReactNativeSources)(
     'rn/expo renders all 8 unmodified RN/Expo apps (5 core + 3 complex) and multi-screen transitions at 1206x2622 @3x with < 1.0% RGBA diff',
     async () => {
       fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
@@ -469,7 +472,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
     180_000
   );
 
-  test(
+  test.skipIf(!hasLocalExternalApps || !hasUpstreamReactNativeSources)(
     'rn/expo benchmark comparator failure path: >2% pixel perturbation fails loudly with exact % diff and writes diff PNG',
     async () => {
       fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
@@ -587,7 +590,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Com
     }
   });
 
-  test(
+  test.skipIf(!hasLocalExternalApps)(
     'swiftui compiles and renders all 8 unmodified SwiftUI apps (5 core + 3 complex: Bookworm, Moonshot, Flashzilla) at 1206x2622 @3x with < 1.0% RGBA diff',
     async () => {
       fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
