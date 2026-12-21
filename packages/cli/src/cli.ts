@@ -2251,6 +2251,35 @@ async function runServe(
     });
   }
 
+  const shutdownServer = async () => {
+    if (swiftDebounceTimer) {
+      clearTimeout(swiftDebounceTimer);
+      swiftDebounceTimer = null;
+    }
+    if (swiftWatcher) {
+      try {
+        swiftWatcher.close();
+      } catch {
+        // ignore
+      }
+      swiftWatcher = null;
+    }
+    if (hmrWatcher) {
+      await hmrWatcher.stop();
+    }
+    if (adapterUnsubscribe) {
+      adapterUnsubscribe();
+      adapterUnsubscribe = null;
+    }
+    if (activeAdapter) {
+      await activeAdapter.stop();
+    }
+    server.stop(true);
+    process.exit(0);
+  };
+  process.once('SIGINT', () => void shutdownServer());
+  process.once('SIGTERM', () => void shutdownServer());
+
   if (activeAdapter && isLiveAdapterKind(runContext?.kind)) {
     adapterUnsubscribe = activeAdapter.onMessage((msg) => {
       if (msg.type === 'scene_diff') {
@@ -2329,35 +2358,6 @@ async function runServe(
       }, 250);
     });
   }
-
-  const shutdownServer = async () => {
-    if (swiftDebounceTimer) {
-      clearTimeout(swiftDebounceTimer);
-      swiftDebounceTimer = null;
-    }
-    if (swiftWatcher) {
-      try {
-        swiftWatcher.close();
-      } catch {
-        // ignore
-      }
-      swiftWatcher = null;
-    }
-    if (hmrWatcher) {
-      await hmrWatcher.stop();
-    }
-    if (adapterUnsubscribe) {
-      adapterUnsubscribe();
-      adapterUnsubscribe = null;
-    }
-    if (activeAdapter) {
-      await activeAdapter.stop();
-    }
-    server.stop(true);
-    process.exit(0);
-  };
-  process.once('SIGINT', () => void shutdownServer());
-  process.once('SIGTERM', () => void shutdownServer());
 
   if (runContext) {
     const appLabel =
