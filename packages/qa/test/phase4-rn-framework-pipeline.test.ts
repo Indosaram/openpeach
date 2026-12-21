@@ -9,6 +9,7 @@ import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const CALCULATOR_DIR = path.join(REPO_ROOT, 'external-apps/react-native-calculator');
+const hasCalculatorCheckout = fs.existsSync(CALCULATOR_DIR);
 const EVIDENCE_DIR = path.join(REPO_ROOT, '.omo/evidence/phase4');
 
 describe('Phase 4 — RN Framework Pipeline End-to-End (autolinking -> FabricBridge -> OPCM -> SkiaRenderer)', () => {
@@ -79,7 +80,7 @@ describe('Phase 4 — RN Framework Pipeline End-to-End (autolinking -> FabricBri
     expect(resolved.reason).toBe('default:framework');
   });
 
-  test(
+  test.skipIf(!hasCalculatorCheckout)(
     'renders external-apps/react-native-calculator end-to-end through FabricBridge -> OPCM -> SceneCommitApplier -> SkiaRenderer',
     async () => {
       expect(fs.existsSync(CALCULATOR_DIR)).toBe(true);

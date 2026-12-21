@@ -10,6 +10,7 @@ import {
   type CapturedScreenshot,
   type SimDevice,
 } from '../src/index';
+import { isNativeLoaded } from '../../core/src/index';
 
 const EVIDENCE_DIR =
   '/Users/indo/code/project/openpeach/.omo/ulw-loop/openpeach-peach-parity-20261215-2108/evidence';
@@ -41,6 +42,8 @@ function perturbRgbaPatch(rgba: Uint8Array, pixelCount: number): Uint8Array {
   }
   return mutated;
 }
+
+const hasNativeEngine = isNativeLoaded();
 
 describe('simctl-oracle (Real Xcode iOS Simulator Oracle Harness)', () => {
   let sim: SimDevice;
@@ -88,7 +91,7 @@ describe('simctl-oracle (Real Xcode iOS Simulator Oracle Harness)', () => {
     expect(Array.from(actualShot.png.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
   }, 30_000);
 
-  test('exact 1:1 comparison of two live simulator captures passes < 1.0% using native C++ FFI', async () => {
+  test.skipIf(!hasNativeEngine)('exact 1:1 comparison of two live simulator captures passes < 1.0% using native C++ FFI', async () => {
     const liveHeatmapPath = registerTemp('live-self-heatmap.png');
     const report = await gradeAgainstSimulator({
       screenName: 'live-sim-self-match',
@@ -106,7 +109,7 @@ describe('simctl-oracle (Real Xcode iOS Simulator Oracle Harness)', () => {
     expect(report.passed).toBe(true);
   }, 30_000);
 
-  test('synthetic 0.25% perturbation passes (< 1.0%) and writes valid diff heatmap PNG + JSON report', async () => {
+  test.skipIf(!hasNativeEngine)('synthetic 0.25% perturbation passes (< 1.0%) and writes valid diff heatmap PNG + JSON report', async () => {
     const totalPixels = expectedShot.width * expectedShot.height;
     const targetDiffPixels = Math.round(totalPixels * 0.0025); // 0.25%
     const perturbedRgba = perturbRgbaPatch(expectedShot.rgba, targetDiffPixels);
@@ -155,7 +158,7 @@ describe('simctl-oracle (Real Xcode iOS Simulator Oracle Harness)', () => {
     expect(reportJson.usedNative).toBe(true);
   }, 30_000);
 
-  test('synthetic 2.5% perturbation fails (> 1.0% Peach bar) and runMultiScreenOracle aggregates results', async () => {
+  test.skipIf(!hasNativeEngine)('synthetic 2.5% perturbation fails (> 1.0% Peach bar) and runMultiScreenOracle aggregates results', async () => {
     const totalPixels = expectedShot.width * expectedShot.height;
     const failDiffPixels = Math.round(totalPixels * 0.025); // 2.5%
     const failingRgba = perturbRgbaPatch(expectedShot.rgba, failDiffPixels);

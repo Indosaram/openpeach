@@ -648,8 +648,8 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
 
         <div class="card">
           <div class="space-between">
-            <p class="overline">Mac Build Credit Top-Up (Stripe Billing)</p>
-            <span class="caption" id="billingStatusLabel">One-time packs &amp; plan upgrades</span>
+            <p class="overline">Plans &amp; Real-iPhone Build Packs (Stripe Billing)</p>
+            <span class="caption" id="billingStatusLabel">Outcome-based plans &amp; one-time build top-ups</span>
           </div>
           <div class="banner" id="billingBanner" role="alert"></div>
           <div class="grid-3" id="billingPacks"></div>
@@ -1022,15 +1022,44 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
         title.textContent = pack.label;
         const price = document.createElement('span');
         price.className = 'mono';
-        price.textContent = '$' + (pack.amountCents / 100).toFixed(0);
+        price.textContent = '$' + (pack.amountCents / 100).toFixed(0) + (pack.billingCycle === 'monthly' ? '/mo' : '');
         head.append(title, price);
+        const meta = document.createElement('div');
+        meta.className = 'row';
+        if (typeof pack.includedBuilds === 'number') {
+          const buildsPill = document.createElement('span');
+          buildsPill.className = 'status-chip mono';
+          buildsPill.textContent = pack.includedBuilds + ' M4 builds';
+          meta.appendChild(buildsPill);
+        }
+        const cyclePill = document.createElement('span');
+        cyclePill.className = 'status-chip';
+        cyclePill.textContent = pack.billingCycle === 'monthly' ? 'Monthly plan' : 'One-time top-up';
+        meta.appendChild(cyclePill);
         const desc = document.createElement('p');
         desc.className = 'caption';
         desc.textContent = pack.description;
+        card.append(head, meta, desc);
+        if (Array.isArray(pack.features) && pack.features.length) {
+          const list = document.createElement('ul');
+          list.className = 'caption';
+          list.style.margin = '0';
+          list.style.paddingLeft = '18px';
+          list.style.display = 'flex';
+          list.style.flexDirection = 'column';
+          list.style.gap = '3px';
+          for (const feat of pack.features) {
+            const li = document.createElement('li');
+            li.textContent = feat;
+            list.appendChild(li);
+          }
+          card.appendChild(list);
+        }
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn sm primary';
-        btn.textContent = 'Buy ' + pack.label;
+        btn.style.marginTop = 'auto';
+        btn.textContent = pack.billingCycle === 'monthly' ? 'Select Plan' : 'Buy Top-Up';
         btn.onclick = async () => {
           btn.disabled = true;
           showBanner('billingBanner', '', '');
@@ -1050,7 +1079,7 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
             btn.disabled = false;
           }
         };
-        card.append(head, desc, btn);
+        card.appendChild(btn);
         wrap.appendChild(card);
       }
     }

@@ -38,6 +38,10 @@ const SCENE_DETAIL_JSON = path.join(G1_EVIDENCE_DIR, 'g1-landmarks-scene-detail.
 const REPORT_JSON_PATH = path.join(G1_EVIDENCE_DIR, 'g1-landmarks-multiscreen-report.json');
 
 const LANDMARKS_DIR = path.join(PROJECT_ROOT, 'external-apps/SwiftUI-Landmarks');
+const hasLandmarksCheckout = fs.existsSync(LANDMARKS_DIR);
+const hasSimulatorCaptures = [SIM_LIST_PNG, SIM_FAVORITES_PNG, SIM_DETAIL_PNG].every((png) =>
+  fs.existsSync(png)
+);
 const MAP_TILE_CACHE_DIR = path.join(PROJECT_ROOT, '.cache', 'map-tiles');
 
 /**
@@ -80,7 +84,7 @@ function findNode(node: SwiftUISceneNode | undefined, type: string): SwiftUIScen
 }
 
 describe('G1 — Multi-Screen Unmodified SwiftUI-Landmarks (list, favorites, detail)', () => {
-  test('external-apps/SwiftUI-Landmarks has 0 modified or untracked files', () => {
+  test.skipIf(!hasLandmarksCheckout)('external-apps/SwiftUI-Landmarks has 0 modified or untracked files', () => {
     const statusProc = Bun.spawnSync(
       ['git', '-C', 'external-apps/SwiftUI-Landmarks', 'status', '--short'],
       { cwd: PROJECT_ROOT, stdout: 'pipe', stderr: 'pipe' }
@@ -96,7 +100,7 @@ describe('G1 — Multi-Screen Unmodified SwiftUI-Landmarks (list, favorites, det
     expect(new TextDecoder().decode(diffProc.stdout).trim()).toBe('');
   });
 
-  test(
+  test.skipIf(!hasLandmarksCheckout || !hasSimulatorCaptures)(
     'runs unmodified SwiftUI-Landmarks for list, favorites, and detail, renders 1206x2622 via Skia, and passes < 1.0% RGBA diff via runMultiScreenOracle',
     async () => {
       expect(fs.existsSync(SIM_LIST_PNG)).toBe(true);

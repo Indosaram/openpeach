@@ -527,9 +527,10 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
 
     // 4. Shared runtime asset under /_openpeach_shared/ returns CORS + CORP for null-origin sandboxes
     const sharedDir = path.join(tmpDir, 'platform-sandbox-data', 'shared-assets');
-    const sharedFiles = fs.readdirSync(sharedDir).filter((f) => !f.startsWith('.'));
-    if (sharedFiles.length > 0) {
-      const sharedRes = await fetch(`${platform.url}/_openpeach_shared/${sharedFiles[0]}`);
+    const sharedEntries = fs.readdirSync(sharedDir, { withFileTypes: true }).filter((e) => !e.name.startsWith('.'));
+    const sharedFile = sharedEntries.find((e) => e.isFile())?.name;
+    if (sharedFile) {
+      const sharedRes = await fetch(`${platform.url}/_openpeach_shared/${sharedFile}`);
       expect(sharedRes.status).toBe(200);
       expect(sharedRes.headers.get('access-control-allow-origin')).toBe('*');
       expect(sharedRes.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
@@ -770,5 +771,66 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     } finally {
       store.close();
     }
+  });
+
+  test('outcome-based billing packs expose backwards-compatible IDs, metadata, and BFF console cards', async () => {
+    const tmp = makeTempDir('openpeach-billing-packs-');
+    const platform = startPlatformServer({
+      port: 0,
+      mode: 'managed',
+      dataDir: path.join(tmp, 'data'),
+      masterKey: MASTER_KEY,
+    });
+    platformServers.push(platform);
+
+    const packsRes = await fetch(`${platform.url}/api/v1/billing/packs`);
+    expect(packsRes.status).toBe(200);
+    const { packs } = (await packsRes.json()) as {
+      packs: Array<{
+        id: string;
+        label: string;
+        description: string;
+        macSeconds: number;
+        amountCents: number;
+        upgradePlan?: string;
+        includedBuilds?: number;
+        billingCycle?: string;
+        features?: string[];
+      }>;
+    };
+
+    expect(packs.map((p) => p.id)).toEqual(['pack_30m', 'pro_1h', 'scale_5h']);
+
+    const starter = packs.find((p) => p.id === 'pack_30m')!;
+    expect(starter.label).toBe('Starter Top-Up (10 Real-iPhone Builds)');
+    expect(starter.amountCents).toBe(1500);
+    expect(starter.macSeconds).toBe(1800);
+    expect(starter.includedBuilds).toBe(10);
+    expect(starter.billingCycle).toBe('one-time');
+    expect(starter.features?.length).toBeGreaterThanOrEqual(3);
+
+    const pro = packs.find((p) => p.id === 'pro_1h')!;
+    expect(pro.label).toBe('Pro Plan (PR Hub + 20 Builds/mo)');
+    expect(pro.amountCents).toBe(2900);
+    expect(pro.macSeconds).toBe(3600);
+    expect(pro.upgradePlan).toBe('pro');
+    expect(pro.includedBuilds).toBe(20);
+    expect(pro.billingCycle).toBe('monthly');
+    expect(pro.features?.length).toBeGreaterThanOrEqual(3);
+
+    const scale = packs.find((p) => p.id === 'scale_5h')!;
+    expect(scale.label).toBe('Team / Scale (100 Builds + Dedicated Pool)');
+    expect(scale.amountCents).toBe(9900);
+    expect(scale.macSeconds).toBe(18000);
+    expect(scale.upgradePlan).toBe('enterprise');
+    expect(scale.includedBuilds).toBe(100);
+    expect(scale.billingCycle).toBe('monthly');
+    expect(scale.features?.length).toBeGreaterThanOrEqual(3);
+
+    const consoleHtml = await (await fetch(`${platform.url}/`)).text();
+    expect(consoleHtml).toContain('Plans &amp; Real-iPhone Build Packs (Stripe Billing)');
+    expect(consoleHtml).toContain('pack.includedBuilds');
+    expect(consoleHtml).toContain('pack.billingCycle');
+    expect(consoleHtml).toContain('pack.features');
   });
 });

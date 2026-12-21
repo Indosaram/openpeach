@@ -19,12 +19,13 @@ import { createFabricBridge } from '../../react-native/src/fabric-bridge.ts';
 import { bundleResolvedReactNativeProject } from '../../react-native/src/project-resolver.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
+const hasUpstreamReactNativeSources = findUpstreamReactNativeDir(REPO_ROOT) !== null;
 const PHASE3B_BUILD_DIR = path.join(REPO_ROOT, '.omo/build-cache/phase3b');
 
 describe('Phase 3b — Real Upstream C++/ObjC++ -> wasm32 Compilation, Link & Fabric JSI/SceneCommit Proof', () => {
   let built: BuildPhase3bFabricWasmResult;
 
-  test('compiles real upstream ReactCommon Yoga + ObjCRuntime + JSIHost + ObjC++ (.mm) and links runnable wasm32 reactor', () => {
+  test.skipIf(!hasUpstreamReactNativeSources)('compiles real upstream ReactCommon Yoga + ObjCRuntime + JSIHost + ObjC++ (.mm) and links runnable wasm32 reactor', () => {
     const rnDir = findUpstreamReactNativeDir(REPO_ROOT);
     expect(rnDir).not.toBeNull();
 
@@ -59,7 +60,7 @@ describe('Phase 3b — Real Upstream C++/ObjC++ -> wasm32 Compilation, Link & Fa
     expect(WebAssembly.validate(built.wasmBytes)).toBe(true);
   }, 60_000);
 
-  test('instantiates linked wasm32 module in FabricBridge and executes real JS <-> C++ JSI <-> binary SceneCommit round-trip', async () => {
+  test.skipIf(!hasUpstreamReactNativeSources)('instantiates linked wasm32 module in FabricBridge and executes real JS <-> C++ JSI <-> binary SceneCommit round-trip', async () => {
     expect(built).toBeDefined();
     const bridge = createFabricBridge({ viewport: { width: 393, height: 852, scale: 3 } });
     const loaded = await bridge.loadWasmModule(built.wasmBytes);

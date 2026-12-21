@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import CanvasKitInit from 'canvaskit-wasm';
+import { findUpstreamReactNativeDir } from '../../core/src/native-package-builder.ts';
 import {
   buildSwiftWasmProject,
   computeLayout,
@@ -50,6 +51,7 @@ interface AppBenchmarkRecord {
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EXTERNAL_APPS_ROOT = resolveExternalAppsRoot(REPO_ROOT);
+const hasUpstreamReactNativeSources = findUpstreamReactNativeDir(REPO_ROOT) !== null;
 const MANIFEST_PATH = path.join(REPO_ROOT, 'benchmarks/external-apps-manifest.json');
 const EVIDENCE_DIR = path.join(REPO_ROOT, '.omo/evidence/openpeach-1-0-complete');
 const BENCH_RENDERS_DIR = path.join(EVIDENCE_DIR, 'bench-renders');
@@ -291,7 +293,7 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
     }
   });
 
-  test(
+  test.skipIf(!hasUpstreamReactNativeSources)(
     'renders all core unmodified external apps generically at 1206x2622 @3x with < 1.0% RGBA diff',
     async () => {
       fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
@@ -527,7 +529,7 @@ describe('C4 — 10-App Unmodified External Benchmark CI Suite (5 Expo/RN + 5 Sw
     30_000
   );
 
-  test('writes structured evidence JSON to .omo/evidence/openpeach-1-0-complete/task-21-openpeach-1-0-complete.json', () => {
+  test.skipIf(!hasUpstreamReactNativeSources)('writes structured evidence JSON to .omo/evidence/openpeach-1-0-complete/task-21-openpeach-1-0-complete.json', () => {
     expect(benchmarkState.apps.length).toBeGreaterThanOrEqual(10);
     expect(benchmarkState.externalRepos.length).toBe(6);
     expect(benchmarkState.chromeE2E?.passed).toBe(true);
