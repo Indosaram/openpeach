@@ -907,7 +907,11 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
       };
 
+      const clientJobId = `job_${Date.now().toString(36)}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      activeJobId = clientJobId;
+
       const metadata: RemoteJobCreateJsonBody = {
+        jobId: clientJobId,
         contentHash: packed.contentHash,
         request: cleanRequest,
       };
@@ -1033,7 +1037,10 @@ export class RemoteMacVerifyBackend implements NativeVerifyBackend {
         );
       }
 
-      activeJobId = created.jobId;
+      if (created.jobId !== activeJobId) {
+        activeJobId = created.jobId;
+        cancelPromise = null;
+      }
       throwIfAborted();
 
       // 4. Stream NDJSON progress via GET /v1/jobs/:id/stream
