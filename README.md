@@ -9,20 +9,22 @@
 
 <h1>OpenPeach</h1>
 
-<h3>Run unmodified React Native/Expo and SwiftUI apps in the browser.<br />Zero mobile OS VM.</h3>
+<h3>Run unmodified React Native/Expo, SwiftUI, Capacitor, and Flutter apps in the browser.<br />Zero mobile OS VM.</h3>
 
 <p>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-E8694A?style=flat-square" /></a>
   <img alt="Runtime: Bun" src="https://img.shields.io/badge/runtime-Bun-1B1B1B?style=flat-square&logo=bun&logoColor=white" />
-  <img alt="Parity: 16/16 apps under 1.0% pixel diff" src="https://img.shields.io/badge/parity-16%2F16%20apps%20%3C1.0%25%20diff-E8694A?style=flat-square" />
+  <img alt="4 Frameworks: 34/35 PASS (97.1%)" src="https://img.shields.io/badge/4%20frameworks-34%2F35%20PASS%20(97.1%25)-E8694A?style=flat-square" />
+  <img alt="Parity: 16/16 + 8/8 apps under 1.0% pixel diff" src="https://img.shields.io/badge/parity-16%2F16%20%2B%208%2F8%20%3C1.0%25%20diff-1B1B1B?style=flat-square" />
   <img alt="Renderer: CanvasKit/Skia" src="https://img.shields.io/badge/renderer-CanvasKit%2FSkia-1B1B1B?style=flat-square" />
 </p>
 
 <p>
-  <a href="https://indosaram.github.io/openpeach/"><strong>Landing page</strong></a> &nbsp;·&nbsp;
+  <a href="https://indosaram.github.io/openpeach/#playground"><strong>Live Playground</strong></a> &nbsp;·&nbsp;
+  <a href="https://indosaram.github.io/openpeach/">Landing page</a> &nbsp;·&nbsp;
   <a href="#quick-start"><strong>Quick start</strong></a> &nbsp;·&nbsp;
-  <a href="#visual-showcase">Showcase</a> &nbsp;·&nbsp;
-  <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
+  <a href="#ai-agent--mcp-integration">AI / MCP</a> &nbsp;·&nbsp;
+  <a href="#one-command-pr-preview-ci--real-iphone-hybrid">PR CI &amp; Hybrid</a> &nbsp;·&nbsp;
   <a href="#verified-parity-benchmarks">Benchmarks</a>
 </p>
 
@@ -35,14 +37,16 @@
 <br />
 
 ```bash
-bunx openpeach run ./your-app
+bunx @openpeach/cli run ./your-app
+# or install standalone (no Bun required):
+curl -fsSL https://raw.githubusercontent.com/Indosaram/openpeach/main/scripts/install.sh | sh
 ```
 
 <table>
   <tr>
-    <td align="center" width="25%"><h3>16 / 16</h3><sub>unmodified upstream apps<br />under 1.0% RGBA diff</sub></td>
+    <td align="center" width="25%"><h3>34 / 35</h3><sub>4 frameworks (97.1%)<br />unmodified apps PASS</sub></td>
+    <td align="center" width="25%"><h3>16/16 + 8/8</h3><sub>under 1.0% RGBA diff<br />vs iOS Simulator baselines</sub></td>
     <td align="center" width="25%"><h3>0 lines</h3><sub>changed in the apps<br />under test</sub></td>
-    <td align="center" width="25%"><h3>1 IR</h3><sub>SceneTree shared by<br />RN/Expo and SwiftUI</sub></td>
     <td align="center" width="25%"><h3>2.85 MB</h3><sub>Bun-only CLI<br />package</sub></td>
   </tr>
 </table>
@@ -51,7 +55,7 @@ bunx openpeach run ./your-app
 
 ## Why OpenPeach
 
-Instead of booting a multi-gigabyte mobile OS emulator and streaming compressed video frames, **OpenPeach** replaces the platform at the **framework and compositor boundary**. React Native/Expo (via real upstream **ReactFabric** + universal `wasm32` native autolinking) and SwiftUI (compiled to SwiftWasm against a single clean-room **OpenPeachSDK**) lower into a single deterministic `SceneTree` IR. Frames are rendered by a **Native Skia C++ Compositor** (`bun:ffi`) with pixel-identical **CanvasKit/Skia WebGL** parity in the browser, graded against real iOS Simulator baselines at **`< 1.0%` RGBA pixel diff across 16 unmodified upstream apps + 8 UIKit apps** (0-line git diff).
+Instead of booting a multi-gigabyte mobile OS emulator and streaming compressed video frames, **OpenPeach** replaces the platform at the **framework and compositor boundary**. Four frameworks run unmodified in the browser — **React Native/Expo**, **SwiftUI** (compiled to SwiftWasm against a single clean-room **OpenPeachSDK**), **Capacitor** (React/Vue/Angular), and **Flutter** — passing **34/35 (97.1%)** unmodified open-source apps in the [4-framework preview scoreboard](benchmarks/PREVIEW_SCOREBOARD.md). React Native/Expo and SwiftUI lower into a single deterministic `SceneTree` IR rendered by a **Native Skia C++ Compositor** (`bun:ffi`) with pixel-identical **CanvasKit/Skia WebGL** parity in the browser, graded against real iOS Simulator baselines at **`< 1.0%` RGBA pixel diff across 16 unmodified upstream apps + 8 UIKit apps** (0-line git diff).
 
 > [!NOTE]
 > OpenPeach is an independent MIT-licensed clean-room implementation inspired by the public architectural concepts in the [Peach white paper](https://peachsim.com/why). It contains no proprietary code, private frameworks, or binary assets from Apple, Google, or Peach.
@@ -91,18 +95,21 @@ Instead of booting a multi-gigabyte mobile OS emulator and streaming compressed 
 
 ## Quick Start
 
-OpenPeach ships as a single **[Bun](https://bun.sh)-only** package (`2.85 MB` packed tarball, zero `node`/`npm`/`npx` dependencies).
+OpenPeach ships as a single **[Bun](https://bun.sh)-only** package (`2.85 MB` packed tarball, zero `node`/`npm`/`npx` dependencies) — or install the standalone binary via shell script without Bun.
 
 ```bash
-# 1. Run any unmodified React Native/Expo or SwiftUI project with live WebSocket HMR
-bunx openpeach run ./your-mobile-app --device iphone-17-pro
+# Install without Bun (macOS / Linux):
+curl -fsSL https://raw.githubusercontent.com/Indosaram/openpeach/main/scripts/install.sh | sh
+
+# 1. Run any unmodified React Native/Expo, SwiftUI, Capacitor, or Flutter project with live HMR
+bunx @openpeach/cli run ./your-mobile-app --device iphone-17-pro
 
 # 2. Export a 100% self-contained static HTML/JS/Wasm preview (framework-split runtime)
-bunx openpeach build ./your-mobile-app --out ./dist-openpeach --base-url /previews/demo/
+bunx @openpeach/cli build ./your-mobile-app --out ./dist-openpeach --base-url /previews/demo/
 
 # 3. Share locally (zero-cost static server) or publish to S3 / Cloudflare R2 via native SigV4
-bunx openpeach share ./dist-openpeach --serve --port 4173
-bunx openpeach share ./dist-openpeach --s3 s3://<bucket>/<prefix> [--endpoint <url>] [--public-url <url>]
+bunx @openpeach/cli share ./dist-openpeach --serve --port 4173
+bunx @openpeach/cli share ./dist-openpeach --upload s3 --bucket <name> [--endpoint <url>] [--prefix <path>]
 ```
 
 <details>
@@ -112,18 +119,18 @@ bunx openpeach share ./dist-openpeach --s3 s3://<bucket>/<prefix> [--endpoint <u
 
 ```bash
 # Built-in simulator targets (demo | rn | swift | kotlin | landmarks | rn-external)
-bunx openpeach serve [--port 4173] [--target landmarks] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+bunx @openpeach/cli serve [--port 4173] [--target landmarks] [--device iphone-17-pro|ipad-pro-11|pixel-9]
 
 # Compile a SwiftUI project directly into a stripped browser-ready .wasm binary
-bunx openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--embedded off|auto|force] [--force]
+bunx @openpeach/cli build-swiftwasm [--project <dir>] [--out <file.wasm>] [--embedded off|auto|force] [--force]
 
 # Deterministic headless QA replay & accessibility tree inspection
-bunx openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]
-bunx openpeach inspect [--target rn] [--device iphone-17-pro]
+bunx @openpeach/cli test [--device iphone-17-pro|ipad-pro-11|pixel-9]
+bunx @openpeach/cli inspect [--target rn] [--device iphone-17-pro]
 
 # Record and replay zero-pixel .oprec sessions with Go-Live Resume
-bunx openpeach record [--out /tmp/session.oprec]
-bunx openpeach replay /tmp/session.oprec
+bunx @openpeach/cli record [--out /tmp/session.oprec]
+bunx @openpeach/cli replay /tmp/session.oprec
 ```
 
 **Workspace Development (from repo root):**
@@ -136,11 +143,44 @@ bun run build:wasm          # Build Rust wasm32 engine (openpeach_engine.wasm)
 bun test                    # Run 689 Bun unit, integration, and E2E tests
 bun run test:swift          # Run 137 Swift 6 framework tests (OpenPeachSDK)
 bun run test:kotlin         # Compile & run clean-room Kotlin/Compose prototype
+bun run bench:preview       # Execute 4-framework 35-app preview scoreboard
 bun run bench:ci            # Execute external app pixel-parity benchmark suite
+bun run verify:formal       # Run TLA+ specs, trace checks, fast-check, proptest, and Kani proofs
 bun run pack:check          # Verify single-package bunx tarball & smoke tests
 ```
 
 </details>
+
+## AI Agent &amp; MCP Integration
+
+Give coding agents (**Claude Code**, **Cursor**, **Codex**, or any MCP client) direct eyes and hands on your running mobile app without booting an OS simulator:
+
+```bash
+# Start the OpenPeach MCP server over stdio
+bunx @openpeach/cli mcp
+```
+
+- **`describe`** — returns the structured accessibility & `SceneTree` layout snapshot of the active screen (labels, roles, hitboxes, state).
+- **`do`** — executes deterministic UI interactions (`tap`, `type`, `swipe`, `scroll`, `back`, device rotation, mock GPS/permissions) against the live runtime.
+- **`screenshot`** — captures a deterministic PNG frame directly from the Skia compositor for visual verification.
+- **`SKILL.md`** — drop-in agent skill instructions for Claude Code, Cursor, and Codex to run, inspect, interact, and self-verify mobile UI changes in a single loop.
+
+## One-Command PR Preview CI &amp; Real-iPhone Hybrid
+
+Scaffold a 2-tier GitHub Actions workflow that publishes shareable Zero-VM PR previews on every pull request and escalates to real-iPhone / TestFlight builds only when needed:
+
+```bash
+# Generate .github/workflows/openpeach.yml with Zero-VM PR preview publishing
+bunx @openpeach/cli init-ci --publish-preview
+
+# Optional: include native iOS / TestFlight release lane via XenoCI M4 or your own Mac
+bunx @openpeach/cli init-ci --provider xenoci --publish-preview --release-ipa
+```
+
+**Zero-VM + Real iPhone Hybrid Architecture:**
+- **Zero-VM PR Previews** — instant static HTML/JS/Wasm previews hosted on GitHub Pages, S3/R2, or the managed **PR Preview Hub**.
+- **Local Mac or XenoCI M4 Worker** — run `bunx @openpeach/cli worker --backend local` on your own Mac (Xcode/`simctl`) or `--backend xenoci` against XenoCI Mac mini M4 hardware.
+- **Managed Platform** — hosted multi-tenant PR Preview Hub + metered real-iPhone/TestFlight builds (`deviceBuild` + `shipToTestFlight`) with encrypted per-tenant Apple `.p8` signing. See [docs/HOSTING.md](docs/HOSTING.md) and [docs/PRODUCTION.md](docs/PRODUCTION.md).
 
 ## Capabilities
 
@@ -225,9 +265,11 @@ OpenPeach is verified across **689/689 Bun tests**, **137/137 Swift 6 tests (`Op
 
 | Metric | Verified Result |
 | :--- | :--- |
+| **4-Framework Preview Scoreboard** | **34 / 35 PASS (97.1%)** — React Native/Expo `13/14` (`92.9%`), SwiftUI `12/12` (`100%`), Capacitor `4/4` (`100%`), Flutter `5/5` (`100%`) ([full scoreboard](benchmarks/PREVIEW_SCOREBOARD.md)) |
 | **Unmodified Upstream Parity** | **16 / 16 C4 apps + 8 / 8 UIKit-8 apps PASS** (`< 1.0%` RGBA diff, 0-line git diff) |
 | **Held-Out & Behavioral Parity** | **12 / 12 held-out apps** · **8 / 8 behavioral scenarios** (coasting-scroll tap, nested gestures, keyboard avoidance, AX4 Dynamic Type) |
 | **Test Suites** | **689 / 689** Bun tests passing · **137 / 137** Swift 6 (`OpenPeachSDK`) tests passing · **4 / 4** 120fps gate |
+| **Formal Verification** | TLA+ model checks (`BillingCredits`, `PlatformJobQueue`, `RebuildAndStreaming`, `ShareCasAndLocks`), trace checks, Kani Rust proofs, `proptest`, and `fast-check` property tests in [`specs/`](specs/) (`bun run verify:formal`) |
 | **SwiftWasm Phase A / B Shrink** | Phase A: **13.38 MB** raw / **5.01 MB** gzip (`~501 ms` warm edit, **169×** cache) · Phase B `--embedded=auto`: **117.6–233.8 KB** raw / **46.1–85.7 KB** gzip (**−98.3% to −99.1%**) · Range `206` **89.88%** cold-start avoided |
 | **120fps Compositor & Layout Engine** | Metal GPU: **0.039 ms** 500-layer / **0.004 ms** Liquid Glass `σ=24` · CPU 3x fallback: **3.175 ms** Liquid Glass / **0.114 ms** 2k-layer dirty · `computeLayout`: **0.119 ms** p50 (12.5×) · `computeDamageRects`: **0.003 ms** (195×) |
 | **Binary Streaming & Rust Wasm Kernels** | OPSD v1 binary WS (`/ws?encoding=binary`): **0.419 ms** p50 / **21.9 KB** (**−88.4%** wire vs JSON) · `openpeach_engine.wasm` (`2.69 KB`): **0.025 ms** 10k-spring batch (134×) · **0.37–0.45 ms** 3x RGBA diff (11–13.8×) |
@@ -259,8 +301,9 @@ Complex 6-app matrix (`expo-tab-router`, `rn-query-boilerplate`, `expo-stepcount
 
 ## 2-Tier GitHub Actions CI
 
-- **Tier 1 (`ubuntu-latest` — every PR & push to `main`)**: Bun-only (`oven-sh/setup-bun@v2`) unit & integration suites across `core`, `react-native`, `web`, `cli`, and `qa`; builds & smoke-tests the `2.85 MB` `bunx openpeach` tarball; verifies `openpeach build` static export; posts a fork-safe sticky PR summary via `packages/qa/src/pr-comment.ts` (falling back to `$GITHUB_STEP_SUMMARY` with zero paid secrets).
+- **Tier 1 (`ubuntu-latest` — every PR & push to `main`)**: Bun-only (`oven-sh/setup-bun@v2`) unit & integration suites across `core`, `react-native`, `web`, `cli`, and `qa`; builds & smoke-tests the `2.85 MB` `bunx @openpeach/cli` tarball; verifies `openpeach build` static export; posts a fork-safe sticky PR summary via `packages/qa/src/pr-comment.ts` (falling back to `$GITHUB_STEP_SUMMARY` with zero paid secrets).
 - **Tier 2 (`macos-15` — nightly `schedule`, `workflow_dispatch`, `run-macos-parity` PR label, or `main` push)**: Runs `bun run test:swift` (`137` Swift 6 tests on `OpenPeachSDK`) and the full 16-app unmodified external parity matrix (`packages/qa/test/c4-sixteen-app-benchmark.test.ts`), uploads visual diff artifacts on failure, and posts sticky PR diff comments.
+- **Formal Verification (`specs/`)**: TLA+ specs (`PlatformJobQueue.tla`, `BillingCredits.tla`, `ShareCasAndLocks.tla`, `RebuildAndStreaming.tla`), trace checks, Kani Rust proofs (`scripts/run-kani.mjs`), Rust `proptest`, and `fast-check` property tests (`bun run verify:formal`).
 
 <details>
 <summary><strong>Repository Layout</strong></summary>
