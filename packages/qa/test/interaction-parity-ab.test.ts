@@ -68,12 +68,14 @@ function findVisibleNodeByPrefix(
   return null;
 }
 
+const LANDMARKS_WASM_CANDIDATES = [
+  path.resolve(import.meta.dir, '../../web/public/openpeach_landmarks.wasm'),
+  '/Users/indo/code/project/openpeach/packages/web/public/openpeach_landmarks.wasm',
+];
+const hasLandmarksWasm = LANDMARKS_WASM_CANDIDATES.some((p) => existsSync(p));
+
 async function createTestLandmarksRuntime() {
-  const candidateWasmPaths = [
-    path.resolve(import.meta.dir, '../../web/public/openpeach_landmarks.wasm'),
-    '/Users/indo/code/project/openpeach/packages/web/public/openpeach_landmarks.wasm',
-  ];
-  const wasmPath = candidateWasmPaths.find((p) => existsSync(p));
+  const wasmPath = LANDMARKS_WASM_CANDIDATES.find((p) => existsSync(p));
   if (!wasmPath) {
     throw new Error('openpeach_landmarks.wasm not found in worktree or main repo');
   }
@@ -112,7 +114,7 @@ async function createTestLandmarksRuntime() {
 }
 
 describe('Goal G3 — Browser-Runtime Coasting-Tap Arrest Parity', () => {
-  test('Landmarks browser-runtime: touch-down/tap while coasting arrests scroll without activating row; tap at rest activates once', async () => {
+  test.skipIf(!hasLandmarksWasm)('Landmarks browser-runtime: touch-down/tap while coasting arrests scroll without activating row; tap at rest activates once', async () => {
     const rt = await createTestLandmarksRuntime();
     rt.render();
     expect(rt.getState().screen).toBe('list');

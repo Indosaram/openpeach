@@ -12,31 +12,55 @@ export interface BillingPack {
   macSeconds: number;
   amountCents: number;
   upgradePlan?: TenantPlan;
+  includedBuilds?: number;
+  billingCycle?: 'one-time' | 'monthly';
+  features?: readonly string[];
 }
 
 export const BILLING_PACKS: readonly BillingPack[] = Object.freeze([
   {
     id: 'pack_30m',
-    label: '30 min Mac Credits',
-    description: '1,800s of Mac mini M4 XenoCI builds (one-time top-up).',
+    label: 'Starter Top-Up (10 Real-iPhone Builds)',
+    description: '10 on-demand Mac mini M4 builds (1,800s pool) for device archives & TestFlight.',
     macSeconds: 1800,
     amountCents: 1500,
+    includedBuilds: 10,
+    billingCycle: 'one-time',
+    features: Object.freeze([
+      '10 on-demand Mac mini M4 builds',
+      '1,800s metered build pool',
+      'Device archives & TestFlight uploads',
+    ]),
   },
   {
     id: 'pro_1h',
-    label: 'Pro Plan (60 min Mac)',
-    description: '3,600s Mac mini M4 credits + Pro plan tier & TestFlight signing.',
+    label: 'Pro Plan (PR Hub + 20 Builds/mo)',
+    description: 'Unlimited Zero-VM PR Previews, team access controls, TestFlight signing + 20 M4 builds (3,600s pool).',
     macSeconds: 3600,
     amountCents: 2900,
     upgradePlan: 'pro',
+    includedBuilds: 20,
+    billingCycle: 'monthly',
+    features: Object.freeze([
+      'Unlimited Zero-VM PR Previews',
+      'Team access controls & TestFlight signing',
+      '20 M4 builds/mo (3,600s pool)',
+    ]),
   },
   {
     id: 'scale_5h',
-    label: 'Scale Pack (5 hr Mac)',
-    description: '18,000s Mac mini M4 credits for high-volume teams & CI.',
+    label: 'Team / Scale (100 Builds + Dedicated Pool)',
+    description: 'Unlimited Zero-VM previews, SSO/audit logs, priority M4 worker pool + 100 builds (18,000s pool).',
     macSeconds: 18000,
     amountCents: 9900,
     upgradePlan: 'enterprise',
+    includedBuilds: 100,
+    billingCycle: 'monthly',
+    features: Object.freeze([
+      'Unlimited Zero-VM previews',
+      'SSO & audit logs',
+      'Priority M4 worker pool + 100 builds (18,000s)',
+    ]),
   },
 ]);
 
