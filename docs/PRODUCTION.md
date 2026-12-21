@@ -1,6 +1,17 @@
 # OpenPeach Platform — Production Deployment Runbook
 
-OpenPeach supports both **Self-Hosted** (single-node, unlimited) and **Managed Multi-Tenant SaaS** (Zero-VM previews + metered XenoCI Mac mini M4 builds + Stripe billing + OAuth).
+OpenPeach supports both **Self-Hosted** (single-node, unlimited, MIT-licensed) and **Managed Multi-Tenant SaaS** (Zero-VM PR Preview Hub + metered XenoCI Mac mini M4 real-iPhone/TestFlight builds + Stripe billing + OAuth).
+
+## Plans & Outcome-Based Billing
+
+OpenPeach separates unlimited zero-VM previews (always free to run locally or self-host via `bunx @openpeach/cli`) from outcome-based hosted workflows:
+
+| Plan | Best For | Included Workflows |
+| :--- | :--- | :--- |
+| **Free / Self-Hosted** | Local dev & OSS repos | Unlimited `bunx @openpeach/cli run` / `build` / `share`, local Mac `worker`, self-hosted PR previews |
+| **Pro** | Indie builders & small teams | Hosted **PR Preview Hub** with shareable URLs, persistent build cache, and metered real-iPhone / TestFlight builds (`deviceBuild` + `shipToTestFlight`) |
+| **Team** | Product orgs shipping weekly | Shared org **PR Preview Hub**, team RBAC, pooled XenoCI Mac mini M4 build credits, and encrypted per-tenant Apple `.p8` signing for TestFlight |
+| **Enterprise** | Regulated / high-volume CI | Dedicated worker pools, custom `PREVIEW_ORIGIN` domain isolation, SLA, and SSO |
 
 ## 1. Docker Compose + Automatic HTTPS (Caddy)
 
@@ -40,7 +51,19 @@ fly deploy --config deploy/fly.toml
 - **Google OAuth Callback**: `https://<PLATFORM_DOMAIN>/api/v1/auth/oauth/google/callback`
 - **Stripe Webhook Endpoint**: `https://<PLATFORM_DOMAIN>/api/v1/webhooks/stripe` (subscribe to `checkout.session.completed` and `invoice.paid`)
 
-## 4. Live XenoCI Real-Device Smoke Verification
+## 4. CLI Quick Reference & Live XenoCI Real-Device Smoke Verification
+
+Generate a 2-tier GitHub Actions workflow that publishes Zero-VM PR previews and routes native iOS builds to your worker:
+
+```bash
+bunx @openpeach/cli init-ci --provider xenoci --publish-preview --release-ipa
+```
+
+Start a BYO Mac or XenoCI worker pointing at your platform:
+
+```bash
+bunx @openpeach/cli worker --backend xenoci --token "$OPENPEACH_WORKER_TOKEN" --host 0.0.0.0 --port 4789
+```
 
 Run against real XenoCI Mac mini M4 infrastructure before launch:
 

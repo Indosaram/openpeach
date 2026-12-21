@@ -1,13 +1,13 @@
 # OpenPeach Production Hosting & CI Caching Guide
 
-OpenPeach static previews (`openpeach build`) work out of the box as 100% self-contained directories, and also support **shared immutable runtime assets** plus **pre-warmed SwiftWasm SDK caches** for multi-preview hosting and fast CI builds.
+OpenPeach static previews (`bunx @openpeach/cli build`) work out of the box as 100% self-contained directories, and also support **shared immutable runtime assets** plus **pre-warmed SwiftWasm SDK caches** for multi-preview hosting and fast CI builds.
 
 ## 1. Multi-Preview Hosting with Shared Immutable Assets
 
 When hosting multiple app previews on the same origin or CDN, pass `--shared-assets-dir` and `--shared-assets-url` so heavy runtime binaries (`canvaskit.wasm`, `openpeach_engine.wasm`, `browser-runtime.*.js`, `compositor-worker.*.js`, bundled fonts, and `flutter-canvaskit/`) are stored and cached **once** instead of duplicated per app:
 
 ```bash
-openpeach build ./apps/my-rn-app \
+bunx @openpeach/cli build ./apps/my-rn-app \
   --out ./site/previews/my-rn-app \
   --base-url /previews/my-rn-app/ \
   --shared-assets-dir ./site/_openpeach_shared \
@@ -102,31 +102,33 @@ With a warm cache volume:
 - Subsequent unchanged app builds hit the content-hashed `.wasm` cache in **~100–220 ms**.
 - New SwiftUI apps skip SDK recompilation and link directly against the prebuilt SDK archive.
 
-## 4. Self-Hosted & Managed Real-iPhone Build Worker (`openpeach worker`)
+## 4. Self-Hosted & Managed Real-iPhone Build Worker (`bunx @openpeach/cli worker`)
 
-OpenPeach separates **instant Zero-VM browser previews** from **on-demand real-iPhone / native iOS builds** using the same HTTP + NDJSON worker protocol (`openpeach worker`), so the browser UI behaves identically whether a build runs locally or on a managed cloud host:
+OpenPeach separates **instant Zero-VM browser previews** from **on-demand real-iPhone / native iOS builds** using the same HTTP + NDJSON worker protocol (`bunx @openpeach/cli worker`), so the browser UI behaves identically whether a build runs locally or on a managed cloud host:
 
 ### Option A — Self-Hosted (Your Own Mac or Your Own XenoCI Key)
 
 Run on your own Mac (uses local Xcode/simctl):
 
 ```bash
-openpeach worker --backend local --token "$OPENPEACH_WORKER_TOKEN" --host 0.0.0.0 --port 4789
+bunx @openpeach/cli worker --backend local --token "$OPENPEACH_WORKER_TOKEN" --host 0.0.0.0 --port 4789
 ```
 
 Or run on any Linux server backed by your XenoCI account:
 
 ```bash
 export BOX_API_KEY="box_..."
-openpeach worker --backend xenoci --token "$OPENPEACH_WORKER_TOKEN" --host 0.0.0.0 --port 4789
+bunx @openpeach/cli worker --backend xenoci --token "$OPENPEACH_WORKER_TOKEN" --host 0.0.0.0 --port 4789
 ```
 
 (`--backend auto` automatically selects `local` on macOS with Xcode and `xenoci` on Linux/cloud hosts.)
 
-### Option B — Managed Platform Service (Browser-Only UX for End Users)
+### Option B — Managed Platform Service (Pro / Team Outcome-Based Plans)
 
-1. Host the static browser preview via `openpeach build` (Zero-VM, instant load).
-2. Run `openpeach worker --backend xenoci` inside your private platform network with the platform's `BOX_API_KEY` (never exposed to browsers; redacted from all logs, NDJSON streams, and reports).
+For teams that prefer a zero-ops **Hosted PR Preview Hub** and on-demand **real-iPhone / TestFlight builds** without managing Mac hardware or XenoCI credentials (see [PRODUCTION.md](PRODUCTION.md) for plan details):
+
+1. Host the static browser preview via `bunx @openpeach/cli build` (Zero-VM, instant load) or push automatically with `bunx @openpeach/cli init-ci --publish-preview`.
+2. Run `bunx @openpeach/cli worker --backend xenoci` inside your private platform network with the platform's `BOX_API_KEY` (never exposed to browsers; redacted from all logs, NDJSON streams, and reports).
 3. When a user clicks **"Test on Real iPhone"** in the browser, your platform API forwards the job to `/v1/jobs` with:
    - `{ deviceBuild: true }` -> XenoCI builds a real-device Release archive and the worker serves `/v1/jobs/:id/artifacts/device-build.zip`.
    - `{ shipToTestFlight: true }` -> XenoCI runs `box ship` to archive, sign, and upload to TestFlight for direct iPhone installation.
