@@ -1,0 +1,26 @@
+# OpenPeach Platform — Litestream Continuous SQLite WAL Replication
+#
+# Continuously replicates /data/platform.sqlite (WAL mode enabled in PlatformStore)
+# to AWS S3, Cloudflare R2, or any S3-compatible object store so single-node Fly.io
+# or Docker deployments remain recoverable against volume loss.
+#
+# Required environment variables:
+#   LITESTREAM_REPLICA_URL        e.g. s3://your-bucket.s3.us-east-1.amazonaws.com/openpeach-platform
+#                                 or   s3://your-bucket.<account-id>.r2.cloudflarestorage.com/openpeach-platform
+#   LITESTREAM_ACCESS_KEY_ID      S3/R2 access key ID
+#   LITESTREAM_SECRET_ACCESS_KEY  S3/R2 secret access key
+#
+# Usage:
+#   Replicate: litestream replicate -config deploy/litestream.yml
+#   Restore:   litestream restore -config deploy/litestream.yml -if-db-not-exists /data/platform.sqlite
+
+dbs:
+  - path: /data/platform.sqlite
+    replicas:
+      - url: ${LITESTREAM_REPLICA_URL}
+        access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
+        secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+        sync-interval: 1s
+        snapshot-interval: 24h
+        retention: 168h
+        validation-interval: 6h
