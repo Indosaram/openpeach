@@ -159,6 +159,10 @@ Usage:
   openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
   openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+  openpeach describe [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>] [--json] Print compact accessibility + layout tree
+  openpeach do <tap|type|scroll> <target> [--value <text>] [--target ...] [--project <dir>] [--device <preset>] [--json] Execute semantic action on live SceneTree
+  openpeach screenshot [--out <file.png>] [--target ...] [--project <dir>] [--device <preset>] [--base64] Render PNG frame via Skia/CanvasKit
+  openpeach mcp [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>]   Start MCP JSON-RPC 2.0 stdio server for AI agents
   openpeach --version                                                                   Print CLI version
   openpeach --help                                                                      Show this help message`;
 
@@ -619,6 +623,22 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const target = parseTargetArg(args);
   const devicePreset = parseDeviceArg(args);
   await runInspect(target, devicePreset);
+} else if (cmd === 'describe') {
+  const { runDescribeCommand } = await import('./commands/agent.ts');
+  const exitCode = await runDescribeCommand(args);
+  process.exit(exitCode);
+} else if (cmd === 'do') {
+  const { runDoCommand } = await import('./commands/agent.ts');
+  const exitCode = await runDoCommand(args);
+  process.exit(exitCode);
+} else if (cmd === 'screenshot') {
+  const { runScreenshotCommand } = await import('./commands/agent.ts');
+  const exitCode = await runScreenshotCommand(args);
+  process.exit(exitCode);
+} else if (cmd === 'mcp') {
+  const { runMcpCommand } = await import('./commands/mcp.ts');
+  const exitCode = await runMcpCommand(args);
+  process.exit(exitCode);
 } else if (cmd === 'record') {
   const outPath = parseFlagValue(args, '--out') ?? '/tmp/session.oprec';
   const devicePreset = parseDeviceArg(args);
