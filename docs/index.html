@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>OpenPeach — Run mobile apps in the browser. Zero mobile OS VM.</title>
-  <meta name="description" content="OpenPeach is an independent MIT-licensed, Bun-powered mobile UI simulator. Run unmodified React Native/Expo and SwiftUI apps in the browser with deterministic CanvasKit/Skia rendering and under 1.0% pixel diff across 16 upstream apps." />
+  <meta name="description" content="OpenPeach is an independent MIT-licensed, Bun-powered mobile UI simulator. Run unmodified React Native/Expo, SwiftUI, Capacitor, and Flutter apps in the browser (34/35 apps PASS) with AI Agent MCP, 2-tier PR previews, XenoCI M4 bridge, and TLA+/Kani formal verification." />
   <meta property="og:title" content="OpenPeach — Run mobile apps in the browser. Zero mobile OS VM." />
-  <meta property="og:description" content="Framework-boundary mobile UI simulation for unmodified React Native/Expo and SwiftUI apps. 16/16 apps under 1.0% RGBA diff, 169x warm SwiftWasm cache, 2.85 MB Bun CLI." />
+  <meta property="og:description" content="4 frameworks (React Native/Expo, SwiftUI, Capacitor, Flutter) — 34/35 unmodified apps PASS. AI Agent MCP &amp; CLI, openpeach init-ci PR previews, XenoCI M4 bridge, and TLA+/Kani formal verification." />
   <link rel="canonical" href="https://indosaram.github.io/openpeach/" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="OpenPeach" />
@@ -19,7 +19,7 @@
   <meta property="og:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="OpenPeach — Run mobile apps in the browser. Zero mobile OS VM." />
-  <meta name="twitter:description" content="Framework-boundary mobile UI simulation for unmodified React Native/Expo and SwiftUI apps. 16/16 apps under 1.0% RGBA diff, 169x warm SwiftWasm cache, 2.85 MB Bun CLI." />
+  <meta name="twitter:description" content="4 frameworks (React Native/Expo, SwiftUI, Capacitor, Flutter) — 34/35 unmodified apps PASS. AI Agent MCP &amp; CLI, openpeach init-ci PR previews, XenoCI M4 bridge, and TLA+/Kani formal verification." />
   <meta name="twitter:image" content="https://indosaram.github.io/openpeach/assets/og-image.png" />
   <meta name="twitter:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
   <meta name="theme-color" content="#F5F5F7" />
@@ -1395,6 +1395,204 @@
       }
     }
 
+    /* Live Interactive Zero-VM Playground */
+    .playground-shell {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-xl);
+      overflow: hidden;
+      box-shadow: var(--shadow-stage);
+    }
+    .playground-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      padding: var(--space-4) var(--space-5);
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--surface-panel);
+    }
+    .playground-tabs {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-pill);
+      padding: 4px;
+    }
+    .playground-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 34px;
+      padding: 6px 14px;
+      border-radius: var(--radius-pill);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      transition: background var(--motion-micro), color var(--motion-micro);
+    }
+    .playground-tab:hover {
+      background: var(--wash-hover);
+      color: var(--ink-primary);
+    }
+    .playground-tab[aria-selected="true"] {
+      background: var(--ink-primary);
+      color: var(--surface-canvas);
+    }
+    .playground-pill-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      opacity: 0.78;
+    }
+    .playground-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-3);
+      font-size: 13px;
+      color: var(--ink-secondary);
+    }
+    .playground-open-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 34px;
+      padding: 6px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: var(--surface-elevated);
+      color: var(--ink-primary);
+      font-weight: 600;
+      font-size: 13px;
+      transition: background var(--motion-micro), border-color var(--motion-micro);
+    }
+    .playground-open-link:hover {
+      background: var(--wash-hover);
+      border-color: var(--border-strong);
+    }
+    .playground-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 320px;
+      min-height: 680px;
+    }
+    .playground-stage {
+      position: relative;
+      background: var(--surface-code);
+      min-height: 680px;
+    }
+    .playground-iframe {
+      display: block;
+      width: 100%;
+      height: 100%;
+      min-height: 680px;
+      border: 0;
+      background: #0E0E10;
+    }
+    .playground-meta {
+      padding: var(--space-6);
+      border-left: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: var(--space-6);
+      background: var(--surface-elevated);
+    }
+    .playground-meta-title {
+      margin: 0 0 var(--space-2);
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink-primary);
+    }
+    .playground-meta-desc {
+      margin: 0 0 var(--space-5);
+      font-size: 14px;
+      line-height: 1.55;
+      color: var(--ink-secondary);
+    }
+    .playground-specs {
+      display: grid;
+      gap: var(--space-3);
+      margin: 0 0 var(--space-5);
+    }
+    .playground-spec-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: var(--space-2);
+      padding-bottom: var(--space-2);
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 13px;
+    }
+    .playground-spec-label {
+      color: var(--ink-tertiary);
+    }
+    .playground-spec-value {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+    .capability-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: var(--space-4);
+      margin-top: var(--space-8);
+    }
+    .capability-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: var(--space-5);
+      box-shadow: var(--shadow-card);
+    }
+    .capability-kicker {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--accent-peach);
+      margin-bottom: var(--space-2);
+    }
+    .capability-title {
+      margin: 0 0 var(--space-2);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+    .capability-desc {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--ink-secondary);
+    }
+
+    @media (max-width: 960px) {
+      .playground-grid {
+        grid-template-columns: 1fr;
+      }
+      .playground-meta {
+        border-left: 0;
+        border-top: 1px solid var(--border-subtle);
+      }
+      .capability-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+    @media (max-width: 640px) {
+      .playground-stage,
+      .playground-iframe {
+        min-height: 580px;
+      }
+      .capability-strip {
+        grid-template-columns: 1fr;
+      }
+    }
+
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
         animation-duration: 0.01ms !important;
@@ -1421,6 +1619,7 @@
       </a>
 
       <nav class="nav-links" aria-label="Primary">
+        <a class="nav-link" href="#playground">Playground</a>
         <a class="nav-link" href="#why">Why</a>
         <a class="nav-link" href="#showcase">Showcase</a>
         <a class="nav-link" href="#benchmarks">Benchmarks</a>
@@ -1490,17 +1689,17 @@
             </h1>
 
             <p class="hero-lead">
-              Unmodified React Native/Expo and SwiftUI apps, lowered into one deterministic SceneTree and rendered by CanvasKit/Skia.
+              Unmodified React Native/Expo, SwiftUI, Capacitor, and Flutter apps — lowered into one deterministic SceneTree and rendered by CanvasKit/Skia. 34/35 apps pass with AI Agent MCP, 2-tier PR previews, and XenoCI M4 escalation.
             </p>
 
             <div class="hero-actions">
               <div class="cli-bar" role="group" aria-label="Quick start CLI command">
-                <code class="cli-bar-code"><span class="cli-prompt">$</span>bunx openpeach run ./your-app</code>
+                <code class="cli-bar-code"><span class="cli-prompt">$</span>bunx @openpeach/cli run ./your-app</code>
                 <button
                   type="button"
                   class="copy-btn"
-                  data-copy="bunx openpeach run ./your-app"
-                  aria-label="Copy bunx openpeach run command"
+                  data-copy="bunx @openpeach/cli run ./your-app"
+                  aria-label="Copy bunx @openpeach/cli run command"
                 >
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="9" y="9" width="13" height="13" rx="2" />
@@ -1528,8 +1727,8 @@
 
         <div class="stat-bar" aria-label="Verified performance and parity metrics">
           <div class="stat-item stat-item-lead">
-            <div class="stat-value tabular">16/16</div>
-            <div class="stat-label">Unmodified Apps &lt;1.0% RGBA Diff</div>
+            <div class="stat-value tabular">34/35</div>
+            <div class="stat-label">Unmodified Apps Pass · 4 Frameworks</div>
           </div>
           <div class="stat-item">
             <div class="stat-value tabular">169&times;</div>
@@ -1540,8 +1739,158 @@
             <div class="stat-label">Bun-Only CLI Package</div>
           </div>
           <div class="stat-item">
-            <div class="stat-value tabular">689 + 137</div>
-            <div class="stat-label">Bun &amp; Swift 6 Tests</div>
+            <div class="stat-value tabular">TLA+ / Kani</div>
+            <div class="stat-label">Formally Verified Core</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Interactive Zero-VM Playground -->
+    <section id="playground" class="section">
+      <div class="container-wide">
+        <div class="section-head-row">
+          <div class="section-head-copy">
+            <div class="section-kicker">
+              <span class="kicker-dot" aria-hidden="true"></span>
+              <span>Live Interactive Zero-VM Playground</span>
+            </div>
+            <h2 class="section-h2">Tap a real mobile app right in your browser.</h2>
+            <p class="section-sub">100% static client-side previews sharing one immutable runtime bundle (&lt;10 MB total). Zero server, zero install, zero mobile OS VM.</p>
+          </div>
+        </div>
+
+        <div class="playground-shell">
+          <div class="playground-bar">
+            <div class="playground-tabs" role="tablist" aria-label="Playground framework previews">
+              <button
+                type="button"
+                class="playground-tab"
+                id="pg-tab-rn"
+                role="tab"
+                aria-selected="true"
+                data-pg-src="./playground/rn-tasks/index.html"
+                data-pg-title="React Native Tasks"
+                data-pg-framework="React Native"
+                data-pg-size="278.6 KB app + shared runtime"
+                data-pg-renderer="CanvasKit / Skia WASM"
+                data-pg-desc="Interactive task manager built with standard react-native primitives (View, Text, Pressable, ScrollView, TextInput, StyleSheet). Add tasks, filter by status, and tap cards to complete."
+                data-pg-cmd="bunx @openpeach/cli build ./rn-tasks --out ./dist"
+              >
+                <span>React Native</span>
+                <span class="playground-pill-tag">278 KB</span>
+              </button>
+              <button
+                type="button"
+                class="playground-tab"
+                id="pg-tab-counter"
+                role="tab"
+                aria-selected="false"
+                data-pg-src="./playground/counter-app/index.html"
+                data-pg-title="Liquid Glass Counter"
+                data-pg-framework="OpenPeach Core / UIKit IR"
+                data-pg-size="312.6 KB app + shared runtime"
+                data-pg-renderer="CanvasKit / Skia WASM"
+                data-pg-desc="Built directly from examples/counter-app in this repository. Exercises spring physics, hit-testing, scrollable task cards, and Liquid Glass backdrop passes."
+                data-pg-cmd="bunx @openpeach/cli build examples/counter-app --out ./dist"
+              >
+                <span>Core / Liquid Glass</span>
+                <span class="playground-pill-tag">313 KB</span>
+              </button>
+              <button
+                type="button"
+                class="playground-tab"
+                id="pg-tab-capacitor"
+                role="tab"
+                aria-selected="false"
+                data-pg-src="./playground/capacitor-notes/index.html"
+                data-pg-title="PeachNotes WebView"
+                data-pg-framework="Capacitor"
+                data-pg-size="300.8 KB standalone"
+                data-pg-renderer="Device-Framed WebView Shim"
+                data-pg-desc="Static Capacitor preview with safe-area insets and shimmed mobile chrome. Tap any note to pin it or add new entries instantly without a native build."
+                data-pg-cmd="bunx @openpeach/cli build ./capacitor-notes --out ./dist"
+              >
+                <span>Capacitor</span>
+                <span class="playground-pill-tag">301 KB</span>
+              </button>
+            </div>
+
+            <div class="playground-actions">
+              <a
+                id="pg-open-link"
+                class="playground-open-link"
+                href="./playground/rn-tasks/index.html"
+                target="_blank"
+                rel="noopener"
+              >
+                <span>Open Fullscreen</span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                  <polyline points="15 3 21 3 21 9" />
+                  <line x1="10" y1="14" x2="21" y2="3" />
+                </svg>
+              </a>
+            </div>
+          </div>
+
+          <div class="playground-grid">
+            <div class="playground-stage">
+              <iframe
+                id="playground-iframe"
+                class="playground-iframe"
+                src="./playground/rn-tasks/index.html"
+                title="OpenPeach Live Interactive Zero-VM Playground"
+                loading="eager"
+                allow="clipboard-write"
+              ></iframe>
+            </div>
+
+            <aside class="playground-meta" aria-live="polite">
+              <div>
+                <h3 class="playground-meta-title" id="pg-meta-title">React Native Tasks</h3>
+                <p class="playground-meta-desc" id="pg-meta-desc">
+                  Interactive task manager built with standard react-native primitives (View, Text, Pressable, ScrollView, TextInput, StyleSheet). Add tasks, filter by status, and tap cards to complete.
+                </p>
+
+                <div class="playground-specs">
+                  <div class="playground-spec-row">
+                    <span class="playground-spec-label">Framework</span>
+                    <span class="playground-spec-value" id="pg-meta-framework">React Native</span>
+                  </div>
+                  <div class="playground-spec-row">
+                    <span class="playground-spec-label">Payload</span>
+                    <span class="playground-spec-value" id="pg-meta-size">278.6 KB app + shared runtime</span>
+                  </div>
+                  <div class="playground-spec-row">
+                    <span class="playground-spec-label">Renderer</span>
+                    <span class="playground-spec-value" id="pg-meta-renderer">CanvasKit / Skia WASM</span>
+                  </div>
+                  <div class="playground-spec-row">
+                    <span class="playground-spec-label">Backend</span>
+                    <span class="playground-spec-value">None (100% static)</span>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div class="terminal-box">
+                  <pre class="terminal-code"><code id="pg-meta-cmd">bunx @openpeach/cli build ./rn-tasks --out ./dist</code></pre>
+                  <button
+                    type="button"
+                    class="terminal-copy"
+                    id="pg-meta-copy"
+                    data-copy="bunx @openpeach/cli build ./rn-tasks --out ./dist"
+                    aria-label="Copy playground build command"
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="9" y="9" width="13" height="13" rx="2" />
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </aside>
           </div>
         </div>
       </div>
@@ -1560,11 +1909,34 @@
             Booting a multi-gigabyte mobile OS emulator and streaming H.264 video frames to a browser is slow to start, expensive to host in CI, and impossible to share as a static build artifact.
           </p>
           <p class="editorial-p">
-            OpenPeach intercepts the stack one layer higher — at the <strong>framework and compositor boundary</strong>. Unmodified React Native/Expo projects run through the real upstream ReactFabric renderer and universal wasm32 native autolinking, while unmodified SwiftUI apps compile via stripped SwiftWasm (-Osize --strip-all) backed by a content-hashed shared cache delivering <strong>169&times; faster</strong> warm builds.
+            OpenPeach intercepts the stack one layer higher — at the <strong>framework and compositor boundary</strong>. Unmodified <strong>React Native/Expo</strong>, <strong>SwiftUI</strong>, <strong>Capacitor</strong>, and <strong>Flutter</strong> projects run directly in the browser without a mobile OS VM — with <strong>34/35 unmodified apps passing</strong> and a content-hashed shared SwiftWasm cache delivering <strong>169&times; faster</strong> warm builds.
           </p>
           <p class="editorial-p">
-            Both toolchains emit the same deterministic <code class="inline-code">SceneTree</code> IR — complete with Flexbox geometry, <strong>73 built-in SF Symbols</strong>, and theme tokens — rendered directly by <strong>CanvasKit/Skia</strong> in an OffscreenCanvas worker. The result is pixel-accurate verification (<strong>0-line git diff</strong> across 16 upstream apps) and zero-server static HTML/Wasm previews with <strong>&minus;66.3%</strong> SwiftUI and <strong>&minus;11.5%</strong> RN/Expo split-runtime savings.
+            SceneTree toolchains emit the same deterministic <code class="inline-code">SceneTree</code> IR — complete with Flexbox geometry, <strong>73 built-in SF Symbols</strong>, and theme tokens — rendered directly by <strong>CanvasKit/Skia</strong> in an OffscreenCanvas worker. Beyond previews, OpenPeach ships an <strong>AI Agent MCP server &amp; CLI</strong>, a <strong>2-tier PR preview bot</strong> (<code class="inline-code">openpeach init-ci</code>), a <strong>XenoCI M4 real-device &amp; TestFlight bridge</strong>, and <strong>TLA+/Kani formal verification</strong>.
           </p>
+        </div>
+
+        <div class="capability-strip" aria-label="Platform capabilities">
+          <div class="capability-card">
+            <div class="capability-kicker">AI Agent Ready</div>
+            <h3 class="capability-title">MCP Server &amp; CLI</h3>
+            <p class="capability-desc">Drive any preview from Claude, Codex, or CI using <code class="inline-code">openpeach mcp</code>, <code class="inline-code">describe</code>, <code class="inline-code">do</code>, and <code class="inline-code">screenshot</code>.</p>
+          </div>
+          <div class="capability-card">
+            <div class="capability-kicker">2-Tier CI Bot</div>
+            <h3 class="capability-title">openpeach init-ci</h3>
+            <p class="capability-desc">Scaffold instant zero-VM PR preview comments in one command, backed by immutable shared runtime caching.</p>
+          </div>
+          <div class="capability-card">
+            <div class="capability-kicker">Hardware Escape Hatch</div>
+            <h3 class="capability-title">XenoCI M4 Bridge</h3>
+            <p class="capability-desc">Escalate from instant browser previews to managed or self-hosted Apple Silicon M4 real-device &amp; TestFlight builds.</p>
+          </div>
+          <div class="capability-card">
+            <div class="capability-kicker">Formal Rigor</div>
+            <h3 class="capability-title">TLA+ &amp; Kani Verified</h3>
+            <p class="capability-desc">Concurrency, lease recovery, and state-machine invariants continuously checked with TLC model checking and Kani.</p>
+          </div>
         </div>
 
         <div class="container-diagram">
@@ -1647,7 +2019,7 @@
 
                 <div class="lane-metrics">
                   <span>Split Runtime: <strong>&minus;66.3% SwiftUI · &minus;11.5% RN</strong></span>
-                  <span>Parity: <strong>16/16 Apps Pass</strong></span>
+                  <span>Parity: <strong>34/35 Apps Pass (4 Frameworks)</strong></span>
                   <span>Delivery: <strong>Static HTML/Wasm or WS HMR</strong></span>
                 </div>
               </div>
@@ -1984,14 +2356,14 @@
             <div>
               <div class="step-badge">Run · Live HMR</div>
               <h3 class="step-title">Launch any unmodified app in the browser</h3>
-              <p class="step-desc">Point OpenPeach at an existing React Native/Expo or SwiftUI repository for WebSocket hot reload, SceneTree Inspector, FPS/p95 HUD, and Mock Control Panel.</p>
+              <p class="step-desc">Point OpenPeach at an existing React Native/Expo, SwiftUI, Capacitor, or Flutter repository for WebSocket hot reload, SceneTree Inspector, AI Agent MCP, and Mock Control Panel.</p>
             </div>
             <div class="terminal-box">
-              <pre class="terminal-code"><code>bunx openpeach run ./your-mobile-app --device iphone-17-pro</code></pre>
+              <pre class="terminal-code"><code>bunx @openpeach/cli run ./your-mobile-app --device iphone-17-pro</code></pre>
               <button
                 type="button"
                 class="terminal-copy"
-                data-copy="bunx openpeach run ./your-mobile-app --device iphone-17-pro"
+                data-copy="bunx @openpeach/cli run ./your-mobile-app --device iphone-17-pro"
                 aria-label="Copy run command"
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2007,11 +2379,11 @@
             <h3 class="step-title">Emit a static HTML/Wasm bundle</h3>
             <p class="step-desc">Compile a self-contained static preview with framework-split runtimes (&minus;66.3% SwiftUI, &minus;11.5% RN/Expo) for subpath hosting or PR artifacts.</p>
             <div class="terminal-box">
-              <pre class="terminal-code"><code>bunx openpeach build ./your-mobile-app --out ./dist-openpeach --base-url /previews/demo/</code></pre>
+              <pre class="terminal-code"><code>bunx @openpeach/cli build ./your-mobile-app --out ./dist-openpeach --base-url /previews/demo/</code></pre>
               <button
                 type="button"
                 class="terminal-copy"
-                data-copy="bunx openpeach build ./your-mobile-app --out ./dist-openpeach --base-url /previews/demo/"
+                data-copy="bunx @openpeach/cli build ./your-mobile-app --out ./dist-openpeach --base-url /previews/demo/"
                 aria-label="Copy build command"
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2027,11 +2399,11 @@
             <h3 class="step-title">Preview locally or publish directly</h3>
             <p class="step-desc">Serve the static export locally with zero WebSocket backend, or upload directly to S3 and Cloudflare R2 via native SigV4 signing.</p>
             <div class="terminal-box">
-              <pre class="terminal-code"><code>bunx openpeach share ./dist-openpeach --serve --port 4173</code></pre>
+              <pre class="terminal-code"><code>bunx @openpeach/cli share ./dist-openpeach --serve --port 4173</code></pre>
               <button
                 type="button"
                 class="terminal-copy"
-                data-copy="bunx openpeach share ./dist-openpeach --serve --port 4173"
+                data-copy="bunx @openpeach/cli share ./dist-openpeach --serve --port 4173"
                 aria-label="Copy share command"
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -2064,6 +2436,7 @@
       </div>
 
       <nav class="footer-links" aria-label="Footer">
+        <a href="#playground">Playground</a>
         <a href="#why">Why</a>
         <a href="#showcase">Showcase</a>
         <a href="#benchmarks">Benchmarks</a>
@@ -2155,6 +2528,54 @@
         var saved = localStorage.getItem("openpeach-landing-theme");
         if (saved === "dark" || saved === "light") setTheme(saved);
       } catch (_) {}
+
+      var pgTabs = Array.prototype.slice.call(document.querySelectorAll(".playground-tab"));
+      var pgIframe = document.getElementById("playground-iframe");
+      var pgOpenLink = document.getElementById("pg-open-link");
+      var pgTitle = document.getElementById("pg-meta-title");
+      var pgDesc = document.getElementById("pg-meta-desc");
+      var pgFw = document.getElementById("pg-meta-framework");
+      var pgSize = document.getElementById("pg-meta-size");
+      var pgRenderer = document.getElementById("pg-meta-renderer");
+      var pgCmd = document.getElementById("pg-meta-cmd");
+      var pgCopy = document.getElementById("pg-meta-copy");
+
+      function activatePlaygroundTab(tab, moveFocus) {
+        pgTabs.forEach(function (t) {
+          var active = t === tab;
+          t.setAttribute("aria-selected", active ? "true" : "false");
+          t.setAttribute("tabindex", active ? "0" : "-1");
+        });
+        var src = tab.getAttribute("data-pg-src") || "";
+        var cmd = tab.getAttribute("data-pg-cmd") || "";
+        if (pgIframe && src && pgIframe.getAttribute("src") !== src) {
+          pgIframe.setAttribute("src", src);
+        }
+        if (pgOpenLink && src) pgOpenLink.setAttribute("href", src);
+        if (pgTitle) pgTitle.textContent = tab.getAttribute("data-pg-title") || "";
+        if (pgDesc) pgDesc.textContent = tab.getAttribute("data-pg-desc") || "";
+        if (pgFw) pgFw.textContent = tab.getAttribute("data-pg-framework") || "";
+        if (pgSize) pgSize.textContent = tab.getAttribute("data-pg-size") || "";
+        if (pgRenderer) pgRenderer.textContent = tab.getAttribute("data-pg-renderer") || "";
+        if (pgCmd) pgCmd.textContent = cmd;
+        if (pgCopy) pgCopy.setAttribute("data-copy", cmd);
+        if (moveFocus) tab.focus();
+      }
+
+      pgTabs.forEach(function (tab, idx) {
+        tab.setAttribute("tabindex", tab.getAttribute("aria-selected") === "true" ? "0" : "-1");
+        tab.addEventListener("click", function () { activatePlaygroundTab(tab, false); });
+        tab.addEventListener("keydown", function (e) {
+          var nextIdx = idx;
+          if (e.key === "ArrowRight") nextIdx = (idx + 1) % pgTabs.length;
+          else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + pgTabs.length) % pgTabs.length;
+          else if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = pgTabs.length - 1;
+          else return;
+          e.preventDefault();
+          activatePlaygroundTab(pgTabs[nextIdx], true);
+        });
+      });
 
       var tabs = Array.prototype.slice.call(document.querySelectorAll("[data-showcase-tab]"));
       function activateTab(tab, moveFocus) {

@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "mode": "static",
+  "platform": "capacitor",
+  "framework": "capacitor",
+  "renderMode": "webview",
+  "webviewUrl": "app/index.html",
+  "bundleBytes": 23929,
+  "browserRuntimeBytes": 0,
+  "appName": "PeachNotes",
+  "previewId": "capacitor-notes",
+  "baseUrl": "./",
+  "device": "iphone-17-pro",
+  "builtAt": "2026-12-21T07:31:21.011Z",
+  "entryHtml": "index.html",
+  "manifestUrl": "manifest.json",
+  "compositorWorkerUrl": "",
+  "browserRuntimeUrl": "",
+  "assets": {
+    "engineWasmUrl": "",
+    "canvaskitJsUrl": "",
+    "canvaskitWasmUrl": "",
+    "fonts": []
+  },
+  "files": [
+    {
+      "path": "app/index.html",
+      "sha256": "e89f1a651f51de83654259411d88e91bc04460f86b7c87d431c5ad310799fda3",
+      "bytes": 23929
+    },
+    {
+      "path": "index.html",
+      "sha256": "8c9fc9fde786b3367565bc1e0158db8e0a6ce934cf80c3295dd1d49ffd2eb062",
+      "bytes": 221682
+    },
+    {
+      "path": "apple-touch-icon.png",
+      "sha256": "90259e594e97005e92974dfbb2c9994af641df2f8310072b120049e8024d42bb",
+      "bytes": 5436
+    },
+    {
+      "path": "favicon.ico",
+      "sha256": "dec5fe44ad5b528480f80a2f0a5bd8285ca6e91ee1d01fef0bdf1a1831c34b84",
+      "bytes": 3692
+    },
+    {
+      "path": "favicon.svg",
+      "sha256": "48481c2ad1abcd11921e1fb739631a18cdb2eaff9ccb9bd3f74c14c86e13b831",
+      "bytes": 662
+    },
+    {
+      "path": "icon-192.png",
+      "sha256": "5d4c27f98d826a2864812838b439671da9a2632ac2eb524ddd2b5ab084a4f982",
+      "bytes": 7874
+    },
+    {
+      "path": "icon-512.png",
+      "sha256": "888e6772523bbf74557fb111b4833ffda71782787ff49c9df8a2c3c0f6ae3521",
+      "bytes": 25052
+    },
+    {
+      "path": "icon-maskable-512.png",
+      "sha256": "6fe9925069a8d21d51a26a267b1ec87361a636d35eb51926e6a2bcf2fdc7882b",
+      "bytes": 17095
+    },
+    {
+      "path": "site.webmanifest",
+      "sha256": "c1932562eac6eccef429945fbfd3a46ffe5f03d2cd5452d49fe1a5ef181cf838",
+      "bytes": 604
+    }
+  ]
+}

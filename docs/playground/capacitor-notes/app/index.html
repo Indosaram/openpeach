@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script data-openpeach-capacitor-shim="1">(function () {
+  if (window.__OPENPEACH_CAPACITOR_SHIM__) return;
+  window.__OPENPEACH_CAPACITOR_SHIM__ = true;
+
+  // Lock document.baseURI to the initial app mount directory so SPA history.pushState
+  // route changes (e.g. /os/login) do not break relative ./assets/ chunk or font URLs,
+  // and normalize the initial iframe mount path (.../app/index.html) to '/' so
+  // Vue Router / React Router / Angular Router match root routes as on capacitor://localhost/.
+  try {
+    if (typeof document !== 'undefined' && document.head && typeof location !== 'undefined') {
+      var resolvedBase = new URL('./', location.href).href;
+      var baseEl = document.querySelector('base');
+      if (!baseEl) {
+        baseEl = document.createElement('base');
+        document.head.insertBefore(baseEl, document.head.firstChild);
+      }
+      baseEl.setAttribute('href', resolvedBase);
+      if (
+        typeof history !== 'undefined' &&
+        typeof history.replaceState === 'function' &&
+        /\/(?:app|__capacitor_app__)\/index\.html$/.test(location.pathname)
+      ) {
+        history.replaceState(history.state, '', '/' + (location.search || '') + (location.hash || ''));
+      }
+
+      // Rewrite root-absolute URLs ('/assets/...', origin + '/assets/...') inside fetch, XHR,
+      // and dynamically appended <link>/<script> elements so Capacitor apps hosted under a
+      // preview subpath (e.g. /previews/<id>/app/) resolve local assets as if at origin root.
+      var appOrigin = location.origin;
+      var basePath = new URL(resolvedBase).pathname;
+      if (basePath && basePath !== '/') {
+        var rewriteAppUrl = function (raw) {
+          if (typeof raw !== 'string' || !raw) return raw;
+          if (raw.charAt(0) === '/' && raw.charAt(1) !== '/') {
+            if (raw.indexOf(basePath) === 0) return raw;
+            return resolvedBase + raw.slice(1);
+          }
+          if (appOrigin && raw.indexOf(appOrigin + '/') === 0 && raw.indexOf(resolvedBase) !== 0) {
+            return resolvedBase + raw.slice(appOrigin.length + 1);
+          }
+          return raw;
+        };
+
+        if (typeof window.fetch === 'function') {
+          var origFetch = window.fetch.bind(window);
+          window.fetch = function (input, init) {
+            if (typeof input === 'string') {
+              return origFetch(rewriteAppUrl(input), init);
+            }
+            if (input && typeof input === 'object' && typeof input.url === 'string') {
+              var nextUrl = rewriteAppUrl(input.url);
+              if (nextUrl !== input.url && typeof Request === 'function') {
+                return origFetch(new Request(nextUrl, input), init);
+              }
+            }
+            return origFetch(input, init);
+          };
+        }
+
+        if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
+          var origOpen = XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open = function (method, url) {
+            var args = Array.prototype.slice.call(arguments);
+            if (typeof url === 'string') args[1] = rewriteAppUrl(url);
+            return origOpen.apply(this, args);
+          };
+        }
+
+        var patchNodeUrl = function (node) {
+          if (!node || node.nodeType !== 1) return;
+          var tag = node.tagName;
+          if (tag === 'LINK' && typeof node.href === 'string') {
+            var nh = rewriteAppUrl(node.href);
+            if (nh !== node.href) node.href = nh;
+          } else if ((tag === 'SCRIPT' || tag === 'IMG') && typeof node.src === 'string') {
+            var ns = rewriteAppUrl(node.src);
+            if (ns !== node.src) node.src = ns;
+          }
+        };
+        if (typeof Node !== 'undefined' && Node.prototype) {
+          var origAppend = Node.prototype.appendChild;
+          Node.prototype.appendChild = function (child) {
+            patchNodeUrl(child);
+            return origAppend.call(this, child);
+          };
+          var origInsert = Node.prototype.insertBefore;
+          Node.prototype.insertBefore = function (child, ref) {
+            patchNodeUrl(child);
+            return origInsert.call(this, child, ref);
+          };
+        }
+      }
+    }
+  } catch (_) {}
+
+  var state = {"appId":"dev.openpeach.notes","appName":"PeachNotes","platform":"ios","safeArea":{"top":62,"bottom":34,"left":0,"right":0},"colorScheme":"light","pluginsConfig":{}};
+  var mockState = {
+    network: { connected: true, connectionType: 'wifi' },
+    geolocation: { latitude: 37.5665, longitude: 126.9780, accuracy: 12 },
+    purchases: { entitled: false, products: [{ identifier: 'premium', priceString: '$4.99', price: 4.99, currencyCode: 'USD', title: 'Premium' }] },
+    notifications: [],
+    files: {}
+  };
+  var listeners = Object.create(null);
+
+  function emitHostEvent(plugin, method, payload) {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({
+          type: 'openpeach:bridge-event',
+          framework: 'capacitor',
+          plugin: plugin,
+          method: method,
+          payload: payload || {},
+          ts: Date.now()
+        }, '*');
+      }
+    } catch (_) {}
+  }
+
+  function applySafeAreaAndTheme() {
+    var root = document.documentElement;
+    if (!root) return;
+    var sa = state.safeArea || { top: 0, bottom: 0, left: 0, right: 0 };
+    root.style.setProperty('--openpeach-safe-top', sa.top + 'px');
+    root.style.setProperty('--openpeach-safe-bottom', sa.bottom + 'px');
+    root.style.setProperty('--openpeach-safe-left', sa.left + 'px');
+    root.style.setProperty('--openpeach-safe-right', sa.right + 'px');
+    root.setAttribute('data-openpeach-platform', state.platform || 'ios');
+    root.setAttribute('data-openpeach-theme', state.colorScheme || 'light');
+  }
+
+  function addPluginListener(pluginName, eventName, cb) {
+    var key = pluginName + ':' + eventName;
+    if (!listeners[key]) listeners[key] = [];
+    listeners[key].push(cb);
+    var handle = {
+      remove: function () {
+        listeners[key] = (listeners[key] || []).filter(function (fn) { return fn !== cb; });
+        return Promise.resolve();
+      }
+    };
+    return Promise.resolve(handle);
+  }
+
+  function notifyPluginListeners(pluginName, eventName, data) {
+    var key = pluginName + ':' + eventName;
+    var list = listeners[key] || [];
+    for (var i = 0; i < list.length; i++) {
+      try { list[i](data); } catch (_) {}
+    }
+  }
+
+  function makePlugin(name, impl) {
+    var base = Object.assign({
+      addListener: function (eventName, cb) { return addPluginListener(name, eventName, cb); },
+      removeAllListeners: function () {
+        var prefix = name + ':';
+        Object.keys(listeners).forEach(function (k) {
+          if (k.indexOf(prefix) === 0) delete listeners[k];
+        });
+        return Promise.resolve();
+      }
+    }, impl || {});
+    return new Proxy(base, {
+      get: function (target, prop) {
+        if (prop in target) return target[prop];
+        if (typeof prop === 'string' && prop !== 'then') {
+          return function () {
+            var args = Array.prototype.slice.call(arguments);
+            emitHostEvent(name, prop, { args: args });
+            return Promise.resolve({});
+          };
+        }
+        return undefined;
+      }
+    });
+  }
+
+  var Plugins = {
+    App: makePlugin('App', {
+      getInfo: function () { return Promise.resolve({ name: state.appName, id: state.appId, build: '1', version: '1.0.0' }); },
+      getState: function () { return Promise.resolve({ isActive: true }); },
+      getLaunchUrl: function () { return Promise.resolve({ url: window.location.href }); },
+      exitApp: function () { emitHostEvent('App', 'exitApp', {}); return Promise.resolve(); },
+      minimizeApp: function () { emitHostEvent('App', 'minimizeApp', {}); return Promise.resolve(); }
+    }),
+    StatusBar: makePlugin('StatusBar', {
+      setStyle: function (opts) { emitHostEvent('StatusBar', 'setStyle', opts); return Promise.resolve(); },
+      setBackgroundColor: function (opts) { emitHostEvent('StatusBar', 'setBackgroundColor', opts); return Promise.resolve(); },
+      setOverlaysWebView: function (opts) { emitHostEvent('StatusBar', 'setOverlaysWebView', opts); return Promise.resolve(); },
+      show: function () { emitHostEvent('StatusBar', 'show', {}); return Promise.resolve(); },
+      hide: function () { emitHostEvent('StatusBar', 'hide', {}); return Promise.resolve(); },
+      getInfo: function () { return Promise.resolve({ visible: true, style: state.colorScheme === 'dark' ? 'DARK' : 'LIGHT', overlays: false }); }
+    }),
+    SplashScreen: makePlugin('SplashScreen', {
+      show: function (opts) { emitHostEvent('SplashScreen', 'show', opts); return Promise.resolve(); },
+      hide: function (opts) { emitHostEvent('SplashScreen', 'hide', opts); return Promise.resolve(); }
+    }),
+    Haptics: makePlugin('Haptics', {
+      impact: function (opts) { emitHostEvent('Haptics', 'impact', opts); return Promise.resolve(); },
+      notification: function (opts) { emitHostEvent('Haptics', 'notification', opts); return Promise.resolve(); },
+      vibrate: function (opts) { emitHostEvent('Haptics', 'vibrate', opts); return Promise.resolve(); },
+      selectionStart: function () { emitHostEvent('Haptics', 'selectionStart', {}); return Promise.resolve(); },
+      selectionChanged: function () { emitHostEvent('Haptics', 'selectionChanged', {}); return Promise.resolve(); },
+      selectionEnd: function () { emitHostEvent('Haptics', 'selectionEnd', {}); return Promise.resolve(); }
+    }),
+    LocalNotifications: makePlugin('LocalNotifications', {
+      checkPermissions: function () { return Promise.resolve({ display: 'granted' }); },
+      requestPermissions: function () { return Promise.resolve({ display: 'granted' }); },
+      schedule: function (opts) {
+        var list = (opts && opts.notifications) || [];
+        mockState.notifications = mockState.notifications.concat(list);
+        emitHostEvent('LocalNotifications', 'schedule', { count: list.length });
+        return Promise.resolve({ notifications: list.map(function (n) { return { id: n.id }; }) });
+      },
+      getPending: function () { return Promise.resolve({ notifications: mockState.notifications.slice() }); },
+      cancel: function (opts) {
+        var ids = ((opts && opts.notifications) || []).map(function (n) { return n.id; });
+        mockState.notifications = mockState.notifications.filter(function (n) { return ids.indexOf(n.id) === -1; });
+        return Promise.resolve();
+      }
+    }),
+    Filesystem: makePlugin('Filesystem', {
+      readFile: function (opts) {
+        var key = (opts && opts.path) || '';
+        if (!(key in mockState.files)) return Promise.reject(new Error('File does not exist: ' + key));
+        return Promise.resolve({ data: mockState.files[key] });
+      },
+      writeFile: function (opts) {
+        var key = (opts && opts.path) || '';
+        mockState.files[key] = (opts && opts.data) || '';
+        emitHostEvent('Filesystem', 'writeFile', { path: key });
+        return Promise.resolve({ uri: 'openpeach-fs://' + key });
+      },
+      deleteFile: function (opts) {
+        var key = (opts && opts.path) || '';
+        delete mockState.files[key];
+        return Promise.resolve();
+      },
+      readdir: function () { return Promise.resolve({ files: Object.keys(mockState.files).map(function (name) { return { name: name, type: 'file', size: String(mockState.files[name]).length }; }) }); },
+      checkPermissions: function () { return Promise.resolve({ publicStorage: 'granted' }); },
+      requestPermissions: function () { return Promise.resolve({ publicStorage: 'granted' }); }
+    }),
+    Share: makePlugin('Share', {
+      canShare: function () { return Promise.resolve({ value: true }); },
+      share: function (opts) { emitHostEvent('Share', 'share', opts); return Promise.resolve({ activityType: 'openpeach.mock.share' }); }
+    }),
+    Network: makePlugin('Network', {
+      getStatus: function () { return Promise.resolve(Object.assign({}, mockState.network)); }
+    }),
+    Camera: makePlugin('Camera', {
+      checkPermissions: function () { return Promise.resolve({ camera: 'granted', photos: 'granted' }); },
+      requestPermissions: function () { return Promise.resolve({ camera: 'granted', photos: 'granted' }); },
+      getPhoto: function (opts) {
+        emitHostEvent('Camera', 'getPhoto', opts);
+        return Promise.resolve({
+          format: 'png',
+          saved: false,
+          dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
+        });
+      }
+    }),
+    Geolocation: makePlugin('Geolocation', {
+      checkPermissions: function () { return Promise.resolve({ location: 'granted', coarseLocation: 'granted' }); },
+      requestPermissions: function () { return Promise.resolve({ location: 'granted', coarseLocation: 'granted' }); },
+      getCurrentPosition: function () {
+        var g = mockState.geolocation;
+        return Promise.resolve({
+          timestamp: Date.now(),
+          coords: { latitude: g.latitude, longitude: g.longitude, accuracy: g.accuracy, altitude: null, altitudeAccuracy: null, heading: null, speed: null }
+        });
+      },
+      watchPosition: function (_opts, cb) {
+        if (typeof cb === 'function') {
+          var g = mockState.geolocation;
+          cb({ timestamp: Date.now(), coords: { latitude: g.latitude, longitude: g.longitude, accuracy: g.accuracy } });
+        }
+        return Promise.resolve('openpeach-geo-watch-1');
+      },
+      clearWatch: function () { return Promise.resolve(); }
+    }),
+    Purchases: makePlugin('Purchases', {
+      configure: function (opts) { emitHostEvent('Purchases', 'configure', opts); return Promise.resolve(); },
+      getCustomerInfo: function () {
+        var active = mockState.purchases.entitled ? { premium: { isActive: true, identifier: 'premium' } } : {};
+        return Promise.resolve({ customerInfo: { entitlements: { active: active, all: active }, activeSubscriptions: mockState.purchases.entitled ? ['premium'] : [] } });
+      },
+      getOfferings: function () {
+        return Promise.resolve({ current: { identifier: 'default', availablePackages: mockState.purchases.products.map(function (p) { return { identifier: p.identifier, product: p }; }) } });
+      },
+      purchasePackage: function (opts) {
+        mockState.purchases.entitled = true;
+        emitHostEvent('Purchases', 'purchasePackage', opts);
+        return Plugins.Purchases.getCustomerInfo();
+      },
+      restorePurchases: function () {
+        emitHostEvent('Purchases', 'restorePurchases', {});
+        return Plugins.Purchases.getCustomerInfo();
+      }
+    }),
+    Preferences: makePlugin('Preferences', {
+      get: function (opts) {
+        var val = null;
+        try { val = window.localStorage.getItem('openpeach_cap_pref_' + (opts && opts.key)); } catch (_) {}
+        return Promise.resolve({ value: val });
+      },
+      set: function (opts) {
+        try { window.localStorage.setItem('openpeach_cap_pref_' + (opts && opts.key), String((opts && opts.value) ?? '')); } catch (_) {}
+        return Promise.resolve();
+      },
+      remove: function (opts) {
+        try { window.localStorage.removeItem('openpeach_cap_pref_' + (opts && opts.key)); } catch (_) {}
+        return Promise.resolve();
+      },
+      clear: function () { return Promise.resolve(); },
+      keys: function () { return Promise.resolve({ keys: [] }); }
+    }),
+    Device: makePlugin('Device', {
+      getId: function () { return Promise.resolve({ identifier: 'openpeach-sim-device' }); },
+      getInfo: function () {
+        return Promise.resolve({
+          model: state.platform === 'android' ? 'Pixel 9' : 'iPhone 17 Pro',
+          platform: state.platform || 'ios',
+          operatingSystem: state.platform || 'ios',
+          osVersion: state.platform === 'android' ? '15' : '27.0',
+          manufacturer: state.platform === 'android' ? 'Google' : 'Apple',
+          isVirtual: true,
+          webViewVersion: '132.0'
+        });
+      },
+      getLanguageCode: function () { return Promise.resolve({ value: (navigator.language || 'en').slice(0, 2) }); }
+    }),
+    Keyboard: makePlugin('Keyboard', {
+      show: function () { return Promise.resolve(); },
+      hide: function () { return Promise.resolve(); },
+      setAccessoryBarVisible: function () { return Promise.resolve(); },
+      setScroll: function () { return Promise.resolve(); }
+    }),
+    Browser: makePlugin('Browser', {
+      open: function (opts) { emitHostEvent('Browser', 'open', opts); return Promise.resolve(); },
+      close: function () { emitHostEvent('Browser', 'close', {}); return Promise.resolve(); }
+    }),
+    FirebaseMessaging: makePlugin('FirebaseMessaging', {
+      checkPermissions: function () { return Promise.resolve({ receive: 'granted' }); },
+      requestPermissions: function () { return Promise.resolve({ receive: 'granted' }); },
+      getToken: function () { return Promise.resolve({ token: 'openpeach-mock-fcm-token' }); }
+    })
+  };
+
+  var pluginProxy = new Proxy(Plugins, {
+    get: function (target, prop) {
+      if (prop in target) return target[prop];
+      if (typeof prop === 'string') {
+        target[prop] = makePlugin(prop, {});
+        return target[prop];
+      }
+      return undefined;
+    }
+  });
+
+  window.Capacitor = {
+    isNativePlatform: function () { return true; },
+    getPlatform: function () { return state.platform || 'ios'; },
+    isPluginAvailable: function (name) { return typeof name === 'string' && name.length > 0; },
+    convertFileSrc: function (filePath) { return filePath; },
+    Plugins: pluginProxy,
+    registerPlugin: function (pluginName, implementations) {
+      if (pluginName in Plugins) return Plugins[pluginName];
+      if (implementations && typeof implementations.web === 'function') {
+        try {
+          var instance = implementations.web();
+          if (instance) return instance;
+        } catch (_) {}
+      }
+      Plugins[pluginName] = makePlugin(pluginName, {});
+      return Plugins[pluginName];
+    }
+  };
+
+  window.addEventListener('message', function (ev) {
+    var msg = ev && ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'openpeach:host-state') {
+      if (msg.platform === 'ios' || msg.platform === 'android') state.platform = msg.platform;
+      if (msg.safeArea) state.safeArea = msg.safeArea;
+      if (msg.colorScheme === 'light' || msg.colorScheme === 'dark') state.colorScheme = msg.colorScheme;
+      if (msg.network) {
+        mockState.network = Object.assign(mockState.network, msg.network);
+        notifyPluginListeners('Network', 'networkStatusChange', Object.assign({}, mockState.network));
+      }
+      if (msg.geolocation) {
+        mockState.geolocation = Object.assign(mockState.geolocation, msg.geolocation);
+      }
+      if (msg.purchases) {
+        mockState.purchases = Object.assign(mockState.purchases, msg.purchases);
+      }
+      applySafeAreaAndTheme();
+    }
+  });
+
+  applySafeAreaAndTheme();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', applySafeAreaAndTheme, { once: true });
+  }
+})();</script>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>PeachNotes — Capacitor Zero-VM</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; background: #F5F5F7; color: #111827; }
+    .app { display: flex; flex-direction: column; height: 100%; padding: 54px 16px 18px; gap: 12px; }
+    .bar { display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.88); border: 1px solid rgba(17,24,39,0.08); border-radius: 16px; padding: 12px 14px; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: #B5442D; text-transform: uppercase; }
+    h1 { margin: 2px 0 0; font-size: 20px; font-weight: 700; }
+    .pill { background: #E5F5EB; color: #006B2B; border-radius: 999px; font-size: 11px; font-weight: 700; padding: 4px 10px; }
+    .compose { display: flex; gap: 8px; }
+    input { flex: 1; height: 42px; border: 1px solid #D4D4D8; border-radius: 12px; padding: 0 12px; font-size: 14px; background: #FFFFFF; color: #111827; }
+    button.add { height: 42px; padding: 0 16px; border: 0; border-radius: 12px; background: #111827; color: #FFFFFF; font-weight: 600; font-size: 14px; cursor: pointer; }
+    .notes { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+    .note { background: #FFFFFF; border: 1px solid rgba(17,24,39,0.08); border-radius: 14px; padding: 12px 14px; display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; cursor: pointer; transition: transform 120ms ease; }
+    .note:active { transform: scale(0.98); }
+    .note.pinned { border-color: #E8795A; background: #FFF8F5; }
+    .note-title { font-size: 14px; font-weight: 600; line-height: 1.35; }
+    .note-meta { font-size: 11px; color: #6B7280; margin-top: 3px; }
+    .pin { border: 0; background: #F3F4F6; color: #374151; border-radius: 8px; font-size: 11px; font-weight: 600; padding: 4px 8px; cursor: pointer; }
+    .note.pinned .pin { background: #FFE4DC; color: #B5442D; }
+    .foot { text-align: center; font-size: 11px; color: #6B7280; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="bar">
+      <div>
+        <div class="eyebrow">Capacitor · WebView Shim</div>
+        <h1>PeachNotes</h1>
+      </div>
+      <span class="pill" id="count">3 notes</span>
+    </div>
+    <form class="compose" id="form">
+      <input id="input" type="text" placeholder="Write a quick note..." />
+      <button class="add" type="submit">Save</button>
+    </form>
+    <div class="notes" id="notes"></div>
+    <div class="foot">Tap any note to pin · Zero mobile OS VM</div>
+  </div>
+  <script>
+    const notes = [
+      { id: 1, title: 'Zero-VM Capacitor preview ready', meta: 'Static bundle · 0 server calls', pinned: true },
+      { id: 2, title: 'Test safe-area insets on iPhone 17 Pro', meta: 'Status bar + home indicator shimmed', pinned: false },
+      { id: 3, title: 'Wire PR previews with openpeach init-ci', meta: 'Tier 1 Web + Tier 2 XenoCI M4', pinned: false },
+    ];
+    const list = document.getElementById('notes');
+    const count = document.getElementById('count');
+    const input = document.getElementById('input');
+    const form = document.getElementById('form');
+
+    function render() {
+      const sorted = [...notes].sort((a, b) => Number(b.pinned) - Number(a.pinned));
+      count.textContent = notes.length + (notes.length === 1 ? ' note' : ' notes');
+      list.innerHTML = sorted.map((n) => (
+        '<div class="note' + (n.pinned ? ' pinned' : '') + '" data-id="' + n.id + '">' +
+          '<div><div class="note-title">' + n.title.replace(/</g, '&lt;') + '</div><div class="note-meta">' + n.meta + '</div></div>' +
+          '<button class="pin" type="button">' + (n.pinned ? 'Pinned' : 'Pin') + '</button>' +
+        '</div>'
+      )).join('');
+      list.querySelectorAll('.note').forEach((el) => {
+        el.addEventListener('click', () => {
+          const id = Number(el.dataset.id);
+          const item = notes.find((n) => n.id === id);
+          if (item) { item.pinned = !item.pinned; render(); }
+        });
+      });
+    }
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const val = input.value.trim();
+      if (!val) return;
+      notes.unshift({ id: Date.now(), title: val, meta: 'Just now · local shim', pinned: false });
+      input.value = '';
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>

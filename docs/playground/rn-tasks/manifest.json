@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "mode": "static",
+  "platform": "rn",
+  "framework": "react-native",
+  "bundleBytes": 903284,
+  "browserRuntimeBytes": 896851,
+  "appName": "rn-tasks",
+  "previewId": "rn-tasks",
+  "baseUrl": "./",
+  "device": "iphone-17-pro",
+  "builtAt": "2026-12-21T07:31:20.999Z",
+  "entryHtml": "index.html",
+  "manifestUrl": "manifest.json",
+  "appBundle": "assets/app.26018b05.js",
+  "compositorWorkerUrl": "../../_openpeach_shared/compositor-worker.3b14affd.js",
+  "browserRuntimeUrl": "../../_openpeach_shared/assets/browser-runtime.df652510.js",
+  "assets": {
+    "engineWasmUrl": "../../_openpeach_shared/assets/openpeach_engine.c53e1c93.wasm",
+    "canvaskitJsUrl": "../../_openpeach_shared/canvaskit/canvaskit.44377759.js",
+    "canvaskitWasmUrl": "../../_openpeach_shared/canvaskit/canvaskit.25ebed8e.wasm",
+    "fonts": [
+      "../../_openpeach_shared/fonts/JetBrainsMono-Variable.ttf",
+      "../../_openpeach_shared/fonts/Inter-Variable.ttf"
+    ]
+  },
+  "files": [
+    {
+      "path": "assets/app.26018b05.js",
+      "sha256": "26018b0570d143d9cdbe033266f7b162b62b4025b60e0268c8ca712798c65db6",
+      "bytes": 6433
+    },
+    {
+      "path": "index.html",
+      "sha256": "f48431a56751aa673df57ee8ffa2ac02be6b9641dd407073d55781127fd7bf78",
+      "bytes": 216094
+    },
+    {
+      "path": "apple-touch-icon.png",
+      "sha256": "90259e594e97005e92974dfbb2c9994af641df2f8310072b120049e8024d42bb",
+      "bytes": 5436
+    },
+    {
+      "path": "favicon.ico",
+      "sha256": "dec5fe44ad5b528480f80a2f0a5bd8285ca6e91ee1d01fef0bdf1a1831c34b84",
+      "bytes": 3692
+    },
+    {
+      "path": "favicon.svg",
+      "sha256": "48481c2ad1abcd11921e1fb739631a18cdb2eaff9ccb9bd3f74c14c86e13b831",
+      "bytes": 662
+    },
+    {
+      "path": "icon-192.png",
+      "sha256": "5d4c27f98d826a2864812838b439671da9a2632ac2eb524ddd2b5ab084a4f982",
+      "bytes": 7874
+    },
+    {
+      "path": "icon-512.png",
+      "sha256": "888e6772523bbf74557fb111b4833ffda71782787ff49c9df8a2c3c0f6ae3521",
+      "bytes": 25052
+    },
+    {
+      "path": "icon-maskable-512.png",
+      "sha256": "6fe9925069a8d21d51a26a267b1ec87361a636d35eb51926e6a2bcf2fdc7882b",
+      "bytes": 17095
+    },
+    {
+      "path": "site.webmanifest",
+      "sha256": "c1932562eac6eccef429945fbfd3a46ffe5f03d2cd5452d49fe1a5ef181cf838",
+      "bytes": 604
+    }
+  ]
+}

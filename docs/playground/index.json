@@ -1,0 +1,30 @@
+{
+  "generatedAt": "2026-12-21T07:31:21.021Z",
+  "sharedAssetsUrl": "../_openpeach_shared/",
+  "sharedBytes": 9513571,
+  "playgroundBytes": 913434,
+  "totalBytes": 10427005,
+  "apps": [
+    {
+      "slug": "counter-app",
+      "label": "Liquid Glass Counter",
+      "framework": "react-native",
+      "entry": "./counter-app/index.html",
+      "bytes": 320152
+    },
+    {
+      "slug": "rn-tasks",
+      "label": "React Native Tasks",
+      "framework": "react-native",
+      "entry": "./rn-tasks/index.html",
+      "bytes": 285304
+    },
+    {
+      "slug": "capacitor-notes",
+      "label": "PeachNotes WebView",
+      "framework": "capacitor",
+      "entry": "./capacitor-notes/index.html",
+      "bytes": 307978
+    }
+  ]
+}
