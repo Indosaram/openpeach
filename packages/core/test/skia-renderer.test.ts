@@ -9,6 +9,7 @@ import {
   installSkiaTextMeasurer,
   measureText,
   measureTextWithSkia,
+  registerSkiaFont,
   renderSceneWithSkia,
   renderSwiftUISceneWithSkia,
   setTextMeasurer,
@@ -513,6 +514,29 @@ describe('installSkiaTextMeasurer restore', () => {
       expect(getTextMeasurer()).toBe(callerMeasurer);
     } finally {
       setTextMeasurer(null);
+    }
+  });
+});
+
+describe('Skia text metrics after a late custom font registration', () => {
+  test('measureText and measureTextWithSkia drop metrics cached before the family was registered', async () => {
+    const style = { fontFamily: 'OpenPeachLateMonoTest', fontSize: 20 };
+    const restore = await installSkiaTextMeasurer();
+    try {
+      const fallbackScene = measureText('iiiiii', style).width;
+      const fallbackDirect = (await measureTextWithSkia('iiiiii', style)).width;
+
+      const monoUrl = new URL('../assets/fonts/JetBrainsMono-Variable.ttf', import.meta.url);
+      registerSkiaFont(style.fontFamily, new Uint8Array(readFileSync(monoUrl)));
+      const registered = (await measureTextWithSkia('iiiiii', style, 5000)).width;
+
+      expect(registered).toBeGreaterThan(fallbackDirect * 2);
+      expect((await measureTextWithSkia('iiiiii', style)).width).toBe(registered);
+      const sceneRegistered = measureText('iiiiii', style, 5000).width;
+      expect(sceneRegistered).toBeGreaterThan(fallbackScene * 2);
+      expect(measureText('iiiiii', style).width).toBe(sceneRegistered);
+    } finally {
+      restore();
     }
   });
 });
