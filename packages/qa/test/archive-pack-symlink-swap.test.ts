@@ -2,7 +2,8 @@ import * as realFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { afterAll, describe, expect, mock, test } from 'bun:test';
+import { afterAll, describe, expect, spyOn, test } from 'bun:test';
+import { packFilteredProjectArchive } from '../src/archive';
 
 const realOpenSync = realFs.openSync;
 const realReadFileSync = realFs.readFileSync;
@@ -17,24 +18,16 @@ function replaceIfTargeted(file: unknown): void {
 }
 
 // The filesystem is the boundary: another process replaces a project file after
-// packFilteredProjectArchive has lstat'ed it but before it opens or reads it.
-mock.module('node:fs', () => ({
-  ...realFs,
-  openSync: (...args: Parameters<typeof realFs.openSync>) => {
-    replaceIfTargeted(args[0]);
-    return realOpenSync(...args);
-  },
-  readFileSync: (...args: Parameters<typeof realFs.readFileSync>) => {
-    replaceIfTargeted(args[0]);
-    return realReadFileSync(...args);
-  },
-}));
-
-const { packFilteredProjectArchive } = await import('../src/archive');
+// packFilteredProjectArchive has lstat'ed it but before it opens it.
+const openSpy = spyOn(realFs, 'openSync').mockImplementation((...args: Parameters<typeof realFs.openSync>) => {
+  replaceIfTargeted(args[0]);
+  return realOpenSync(...args);
+});
 
 const SECRET = 'SECRET-OUTSIDE-PROJECT'.padEnd(100, '!');
 const tempDirs: string[] = [];
 afterAll(() => {
+  openSpy.mockRestore();
   replaceBeforeRead = null;
   for (const dir of tempDirs) realFs.rmSync(dir, { recursive: true, force: true });
 });

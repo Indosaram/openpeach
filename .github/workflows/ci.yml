@@ -88,7 +88,45 @@ jobs:
             packages/web/test/mock-panel.test.ts \
             packages/core/test/state-machines.prop.test.ts \
             packages/platform/test/billing-auth.prop.test.ts \
-            packages/cli/test/rebuild-scheduler.prop.test.ts
+            packages/cli/test/rebuild-scheduler.prop.test.ts \
+            packages/core/test/deferred-sdk-cycle-race.test.ts \
+            packages/core/test/map-tile-cache-race.test.ts \
+            packages/core/test/swiftdata-host-close-during-init.test.ts \
+            packages/core/test/swiftdata-host-flush.test.ts \
+            packages/streaming/test/playout-idle-seq-order.test.ts \
+            packages/react-native/test/animated-sequence-restart.test.ts \
+            packages/react-native/test/asyncstorage-serial-queue.test.ts \
+            packages/react-native/test/reanimated-worklet-lifecycle.test.ts \
+            packages/react-native/test/storage-hydration-race.test.ts \
+            packages/cli/test/daemon-autostart-reinstall.test.ts \
+            packages/cli/test/daemon-cancel-stream-race.test.ts \
+            packages/cli/test/daemon-remote-job-contract.test.ts \
+            packages/cli/test/hmr-watcher-stop-race.test.ts \
+            packages/cli/test/rebuild-scheduler-wedge.test.ts \
+            packages/cli/test/share-manifest-conflict-retry.test.ts \
+            packages/cli/test/worker-cancel-lifecycle.test.ts \
+            packages/qa/test/archive-pack-stale-size.test.ts \
+            packages/qa/test/archive-pack-symlink-swap.test.ts \
+            packages/qa/test/network-replay-global-fetch.test.ts \
+            packages/qa/test/xenoci-backend.test.ts \
+            packages/qa/test/xenoci-runner-pgkill.test.ts \
+            packages/qa/test/xenoci-timeout-budget.test.ts \
+            packages/web/test/c3-location-permission-race.test.ts \
+            packages/web/test/compositor-init-dispose-race.test.ts \
+            packages/web/test/daemon-client-build-race.test.ts \
+            packages/web/test/dashboard-ws-stale-socket.test.ts \
+            packages/web/test/direct-worker-redaction-race.test.ts \
+            packages/web/test/github-dispatch-panel-race.test.ts \
+            packages/web/test/photo-pick-stale-raster.test.ts \
+            packages/web/test/poll-run-abort-artifacts.test.ts \
+            packages/web/test/preview-hub-load-race.test.ts \
+            packages/web/test/studio-runs-stale-render.test.ts \
+            packages/tauri/test/rust-proxy-stop-race.test.ts \
+            packages/tauri/test/tauri-adapter-stop-race.test.ts \
+            packages/tauri/test/tauri-supervisor-stop-race.test.ts \
+            packages/android/test/adapter-restart-stop-race.test.ts \
+            packages/android/test/android-hmr-lifecycle.test.ts \
+            packages/android/test/jvm-worker-stop-race.test.ts
 
       - name: Build CLI bundle & verify bun pm pack / bunx openpeach smoke test
         run: |

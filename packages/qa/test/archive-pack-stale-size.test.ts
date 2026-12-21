@@ -1,10 +1,10 @@
 import * as realFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, mock, test } from 'bun:test';
+import { afterAll, describe, expect, spyOn, test } from 'bun:test';
+import { packFilteredProjectArchive } from '../src/archive';
 
 const realOpenSync = realFs.openSync;
-const realReadFileSync = realFs.readFileSync;
 let rewriteBeforeRead: { filePath: string; contents: string } | null = null;
 
 function rewriteIfTargeted(file: unknown): void {
@@ -16,23 +16,15 @@ function rewriteIfTargeted(file: unknown): void {
 }
 
 // The filesystem is the boundary: an external writer (editor, bundler) rewrites a project file
-// after packFilteredProjectArchive has lstat'ed it but before it opens or reads the bytes.
-mock.module('node:fs', () => ({
-  ...realFs,
-  openSync: (...args: Parameters<typeof realFs.openSync>) => {
-    rewriteIfTargeted(args[0]);
-    return realOpenSync(...args);
-  },
-  readFileSync: (...args: Parameters<typeof realFs.readFileSync>) => {
-    rewriteIfTargeted(args[0]);
-    return realReadFileSync(...args);
-  },
-}));
-
-const { packFilteredProjectArchive } = await import('../src/archive');
+// after packFilteredProjectArchive has lstat'ed it but before it opens the file.
+const openSpy = spyOn(realFs, 'openSync').mockImplementation((...args: Parameters<typeof realFs.openSync>) => {
+  rewriteIfTargeted(args[0]);
+  return realOpenSync(...args);
+});
 
 const tempDirs: string[] = [];
 afterAll(() => {
+  openSpy.mockRestore();
   rewriteBeforeRead = null;
   for (const dir of tempDirs) realFs.rmSync(dir, { recursive: true, force: true });
 });
