@@ -123,7 +123,10 @@ async function collectShareCasAndLocksTrace(): Promise<TraceEvent[]> {
   let etagCounter = 0;
   let injectConflictOnce = true;
 
-  const mockFetch: typeof fetch = async (input, init) => {
+  const mockFetch = Object.assign(async (
+    input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1],
+  ): Promise<Response> => {
     const method = (init?.method ?? "GET").toUpperCase();
     const headers = new Headers(init?.headers);
 
@@ -187,7 +190,7 @@ async function collectShareCasAndLocksTrace(): Promise<TraceEvent[]> {
     }
 
     throw new Error(`Unexpected mock S3 method: ${method} for ${String(input)}`);
-  };
+  }, { preconnect: fetch.preconnect });
 
   const baseS3Opts = {
     bucket: "openpeach-test-bucket",
