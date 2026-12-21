@@ -163,6 +163,8 @@ Usage:
   openpeach do <tap|type|scroll> <target> [--value <text>] [--target ...] [--project <dir>] [--device <preset>] [--json] Execute semantic action on live SceneTree
   openpeach screenshot [--out <file.png>] [--target ...] [--project <dir>] [--device <preset>] [--base64] Render PNG frame via Skia/CanvasKit
   openpeach mcp [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>]   Start MCP JSON-RPC 2.0 stdio server for AI agents
+  openpeach doctor [--json]                                                             Check local environment readiness (Bun, CanvasKit, Skia, optional toolchains)
+  openpeach compat <project-dir> [--json]                                               Scan a mobile project and estimate Zero-VM readiness
   openpeach --version                                                                   Print CLI version
   openpeach --help                                                                      Show this help message`;
 
@@ -190,6 +192,12 @@ type RunProjectContext =
       adapter: LiveProjectAdapter;
       hmr: boolean;
     };
+
+function isLiveAdapterRunContext(
+  ctx: RunProjectContext | undefined
+): ctx is Extract<RunProjectContext, { adapter: LiveProjectAdapter }> {
+  return ctx !== undefined && isLiveAdapterKind(ctx.kind);
+}
 
 const RUN_USAGE =
   'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force]';
@@ -638,6 +646,14 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
 } else if (cmd === 'mcp') {
   const { runMcpCommand } = await import('./commands/mcp.ts');
   const exitCode = await runMcpCommand(args);
+  process.exit(exitCode);
+} else if (cmd === 'doctor') {
+  const { runDoctorCommand } = await import('./commands/doctor.ts');
+  const exitCode = await runDoctorCommand(args);
+  process.exit(exitCode);
+} else if (cmd === 'compat') {
+  const { runCompatCommand } = await import('./commands/doctor.ts');
+  const exitCode = await runCompatCommand(args);
   process.exit(exitCode);
 } else if (cmd === 'record') {
   const outPath = parseFlagValue(args, '--out') ?? '/tmp/session.oprec';
@@ -1220,7 +1236,7 @@ async function runServe(
   let recorder = session.recorder;
   let hmrWatcher: HmrWatcher | null = null;
   const activeAdapter: LiveProjectAdapter | null =
-    runContext && isLiveAdapterKind(runContext.kind)
+    isLiveAdapterRunContext(runContext)
       ? runContext.adapter
       : null;
   let adapterUnsubscribe: (() => void) | null = null;
@@ -1507,7 +1523,7 @@ async function runServe(
             return Response.json({
               target: `${runContext?.kind ?? 'tauri'}-project`,
               appName:
-                runContext && isLiveAdapterKind(runContext.kind)
+                isLiveAdapterRunContext(runContext)
                   ? runContext.appName
                   : app.appName,
               profile: activeDevice,
@@ -1613,7 +1629,7 @@ async function runServe(
             return Response.json({
               target: `${runContext?.kind ?? 'tauri'}-project`,
               appName:
-                runContext && isLiveAdapterKind(runContext.kind)
+                isLiveAdapterRunContext(runContext)
                   ? runContext.appName
                   : app.appName,
               profile: activeDevice,
