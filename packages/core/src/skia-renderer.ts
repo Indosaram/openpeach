@@ -39,6 +39,7 @@ import {
   getRegisteredSkiaFontData,
   getRegisteredSkiaFonts,
   loadDefaultFonts,
+  onCustomFontRegistryChange,
   registerSkiaFont,
   type LoadDefaultFontsOptions,
   type LoadDefaultFontsResult,
@@ -477,6 +478,11 @@ function buildSkiaParagraph(
 
 const SKIA_TEXT_MEASURE_CACHE = new Map<string, SkiaTextMetrics>();
 const SKIA_TEXT_MEASURE_CACHE_MAX = 2048;
+
+onCustomFontRegistryChange(() => {
+  SKIA_TEXT_MEASURE_CACHE.clear();
+  setTextMeasurer(getTextMeasurer());
+});
 
 /** RN iOS ceils measured text to the screen's pixel grid (RCTCeilPixelValue). */
 const TEXT_PIXEL_SCALE = resolveDevicePreset().scale;
