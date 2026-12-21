@@ -79,6 +79,30 @@ describe('Todo 25 [C6] — 2-Tier GitHub Actions CI Workflow Guardrails', () => 
     ).toBe(true);
   });
 
+  test('every Tier 1 test file exists and the race regression suites run on Ubuntu', () => {
+    const yamlText = fs.readFileSync(CI_WORKFLOW_PATH, 'utf8');
+    const tier1Run = yamlText.slice(
+      yamlText.indexOf('Run Tier 1 cross-platform unit & integration tests'),
+      yamlText.indexOf('Build CLI bundle & verify bun pm pack')
+    );
+    const listed: string[] = tier1Run.match(/packages\/[\w-]+\/test\/[\w.-]+\.test\.ts/g) ?? [];
+
+    expect(listed.length).toBeGreaterThan(0);
+    expect(new Set(listed).size).toBe(listed.length);
+    expect(listed.filter((file) => !fs.existsSync(path.join(REPO_ROOT, file)))).toEqual([]);
+
+    const raceSuites = fs
+      .readdirSync(path.join(REPO_ROOT, 'packages'))
+      .flatMap((pkg) => {
+        const testDir = path.join(REPO_ROOT, 'packages', pkg, 'test');
+        return fs.existsSync(testDir)
+          ? fs.readdirSync(testDir).map((name) => `packages/${pkg}/test/${name}`)
+          : [];
+      })
+      .filter((file) => /-race\.test\.ts$/.test(file));
+    expect(raceSuites.filter((file) => !listed.includes(file))).toEqual([]);
+  });
+
   test('failure path: rejects workflow containing npx, npm, or node CLI invocations', () => {
     const baseYaml = fs.readFileSync(CI_WORKFLOW_PATH, 'utf8');
 
