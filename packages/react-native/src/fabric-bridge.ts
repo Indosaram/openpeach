@@ -2212,11 +2212,8 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
         );
         rootLayerIdByRootTag.set(rootTag, ensureLayerIdForTag(singleExplicitRoot.reactTag));
       } else {
-        let rootLayerId = rootLayerIdByRootTag.get(rootTag);
-        if (rootLayerId === undefined) {
-          rootLayerId = ensureLayerIdForTag(rootTag);
-          rootLayerIdByRootTag.set(rootTag, rootLayerId);
-        }
+        const rootLayerId = ensureLayerIdForTag(rootTag);
+        rootLayerIdByRootTag.set(rootTag, rootLayerId);
         nextRootLayers.add(rootLayerId);
         nextRootTags.add(rootTag);
         mountedViewTypeByLayerId.set(rootLayerId, 'RCTRootComponentView');
