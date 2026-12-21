@@ -1,6 +1,6 @@
 {
   "name": "@openpeach/cli",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Open-source Bun-powered clean-room mobile UI simulator (C++20 + Bun FFI, Swift 6, React Native, Kotlin/Compose, WebGPU/Canvas2D, WebSocket Scene Streaming, Pixel-Diff & Detox QA)",
   "type": "module",
   "license": "MIT",

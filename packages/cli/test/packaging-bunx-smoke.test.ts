@@ -148,7 +148,12 @@ describe('Todo 13 [C5] — Single-Package @openpeach/cli bunx CLI Bundle & Pack 
       stderr: 'pipe',
     });
     expect(versionProc.exitCode).toBe(0);
-    expect(versionProc.stdout.toString('utf8')).toContain('1.0.0');
+    const pkgVersion = (
+      JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+        version: string;
+      }
+    ).version;
+    expect(versionProc.stdout.toString('utf8')).toContain(pkgVersion);
 
     const helpProc = Bun.spawnSync(['bunx', 'openpeach', '--help'], {
       cwd: SMOKE_DIR,

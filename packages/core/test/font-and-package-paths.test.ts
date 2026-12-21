@@ -22,7 +22,7 @@ describe('package-paths cross-platform resolver', () => {
     const pkgJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as {
       name?: string;
     };
-    expect(pkgJson.name).toBe('openpeach');
+    expect(pkgJson.name).toBe('@openpeach/cli');
 
     const webPublicDir = resolveWebPublicDir();
     expect(fs.existsSync(webPublicDir)).toBe(true);
