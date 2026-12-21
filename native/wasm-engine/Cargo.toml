@@ -5,7 +5,13 @@ edition = "2021"
 description = "Zero-dependency no_std WebAssembly engine for OpenPeach spring physics, FNV-1a hashing, and RGBA diffing"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[dev-dependencies]
+proptest = "1"
 
 [profile.release]
 opt-level = "z"
