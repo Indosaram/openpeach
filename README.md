@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/Indosaram/openpeach/main/scripts/in
     <td align="center" width="25%"><h3>34 / 35</h3><sub>4 frameworks (97.1%)<br />unmodified apps PASS</sub></td>
     <td align="center" width="25%"><h3>16/16 + 8/8</h3><sub>under 1.0% RGBA diff<br />vs iOS Simulator baselines</sub></td>
     <td align="center" width="25%"><h3>0 lines</h3><sub>changed in the apps<br />under test</sub></td>
-    <td align="center" width="25%"><h3>2.85 MB</h3><sub>Bun-only CLI<br />package</sub></td>
+    <td align="center" width="25%"><h3>3.4 MB</h3><sub>Bun-only CLI<br />package</sub></td>
   </tr>
 </table>
 
@@ -95,7 +95,7 @@ Instead of booting a multi-gigabyte mobile OS emulator and streaming compressed 
 
 ## Quick Start
 
-OpenPeach ships as a single **[Bun](https://bun.sh)-only** package (`2.85 MB` packed tarball, zero `node`/`npm`/`npx` dependencies) — or install the standalone binary via shell script without Bun.
+OpenPeach ships as a single **[Bun](https://bun.sh)-only** package (`3.4 MB` packed tarball, zero `node`/`npm`/`npx` dependencies) — or install the standalone binary via shell script without Bun.
 
 ```bash
 # Install without Bun (macOS / Linux):
@@ -221,7 +221,7 @@ bunx @openpeach/cli init-ci --provider xenoci --publish-preview --release-ipa
         <strong>120fps Compositor &amp; Binary Scene Streaming</strong><br />
         OPSD v1 binary WebSockets (<strong>−88.4%</strong> wire, <code>0.419 ms</code> diff), <code>0.119 ms</code> incremental layout, <code>0.025 ms</code> Rust Wasm 10k-spring batch, Metal <code>0.004 ms</code> / CPU <code>3.175 ms</code> 3x Liquid Glass, and framework-split static bundles (<strong>−66.3%</strong> SwiftUI / <strong>−11.5%</strong> RN).
         <br /><br />
-        <strong>2.85 MB Single-Package CLI</strong><br />
+        <strong>3.4 MB Single-Package CLI</strong><br />
         Zero-server static exports, CPU-only WebSocket scene streaming (1 controller + N spectators), <code>.oprec</code> Go-Live Resume, and Detox-compatible driver.
       </td>
     </tr>
@@ -275,7 +275,7 @@ OpenPeach is verified across **689/689 Bun tests**, **137/137 Swift 6 tests (`Op
 | **Binary Streaming & Rust Wasm Kernels** | OPSD v1 binary WS (`/ws?encoding=binary`): **0.419 ms** p50 / **21.9 KB** (**−88.4%** wire vs JSON) · `openpeach_engine.wasm` (`2.69 KB`): **0.025 ms** 10k-spring batch (134×) · **0.37–0.45 ms** 3x RGBA diff (11–13.8×) |
 | **Static Runtime Split Savings** | **−66.3%** SwiftUI static runtime · **−11.5%** RN/Expo static runtime |
 | **Built-in Vector Iconography** | **73** SF Symbols vector paths (`packages/core/src/sf-symbols.ts`) + CoreText custom TTF registration |
-| **Single-Package Distribution** | **2.85 MB** `bun pm pack` tarball (zero `node`/`npm`/`npx`, zero proprietary fonts) |
+| **Single-Package Distribution** | **3.4 MB** `bun pm pack` tarball (zero `node`/`npm`/`npx`, zero proprietary fonts) |
 
 <details>
 <summary><strong>Core 10-App iOS Simulator Pixel-Diff Breakdown (Avg 0.5811% · Max 0.9114%)</strong></summary>
@@ -301,7 +301,7 @@ Complex 6-app matrix (`expo-tab-router`, `rn-query-boilerplate`, `expo-stepcount
 
 ## 2-Tier GitHub Actions CI
 
-- **Tier 1 (`ubuntu-latest` — every PR & push to `main`)**: Bun-only (`oven-sh/setup-bun@v2`) unit & integration suites across `core`, `react-native`, `web`, `cli`, and `qa`; builds & smoke-tests the `2.85 MB` `bunx @openpeach/cli` tarball; verifies `openpeach build` static export; posts a fork-safe sticky PR summary via `packages/qa/src/pr-comment.ts` (falling back to `$GITHUB_STEP_SUMMARY` with zero paid secrets).
+- **Tier 1 (`ubuntu-latest` — every PR & push to `main`)**: Bun-only (`oven-sh/setup-bun@v2`) unit & integration suites across `core`, `react-native`, `web`, `cli`, and `qa`; builds & smoke-tests the `3.4 MB` `bunx @openpeach/cli` tarball; verifies `openpeach build` static export; posts a fork-safe sticky PR summary via `packages/qa/src/pr-comment.ts` (falling back to `$GITHUB_STEP_SUMMARY` with zero paid secrets).
 - **Tier 2 (`macos-15` — nightly `schedule`, `workflow_dispatch`, `run-macos-parity` PR label, or `main` push)**: Runs `bun run test:swift` (`137` Swift 6 tests on `OpenPeachSDK`) and the full 16-app unmodified external parity matrix (`packages/qa/test/c4-sixteen-app-benchmark.test.ts`), uploads visual diff artifacts on failure, and posts sticky PR diff comments.
 - **Formal Verification (`specs/`)**: TLA+ specs (`PlatformJobQueue.tla`, `BillingCredits.tla`, `ShareCasAndLocks.tla`, `RebuildAndStreaming.tla`), trace checks, Kani Rust proofs (`scripts/run-kani.mjs`), Rust `proptest`, and `fast-check` property tests (`bun run verify:formal`).
 
