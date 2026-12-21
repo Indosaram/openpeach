@@ -1531,10 +1531,22 @@ const interactionSet = new Set<number>();
 const addInteractionSet = new Set<number>();
 const deleteInteractionSet = new Set<number>();
 const interactionTaskQueue: InteractionTask[] = [];
+// TaskQueue._queueStack: each running PromiseTask gets its own queue, so tasks it schedules run
+// before the tasks queued after it; the queue pops once the promise settled and it drained.
+type PromiseTaskQueue = { tasks: InteractionTask[]; popable: boolean };
+const promiseTaskQueues: PromiseTaskQueue[] = [];
 const interactionListeners: Record<string, Set<() => void>> = { interactionStart: new Set(), interactionComplete: new Set() };
 let interactionUpdateScheduled = false;
-let interactionTaskRunning = false;
 let nextInteractionHandle = 0;
+
+function currentInteractionQueue(): InteractionTask[] {
+  let top = promiseTaskQueues.at(-1);
+  while (top && top.popable && top.tasks.length === 0) {
+    promiseTaskQueues.pop();
+    top = promiseTaskQueues.at(-1);
+  }
+  return top ? top.tasks : interactionTaskQueue;
+}
 
 function scheduleInteractionUpdate(): void {
   if (interactionUpdateScheduled) return;
@@ -1559,15 +1571,16 @@ function processInteractionUpdate(): void {
   }
   addInteractionSet.clear();
   deleteInteractionSet.clear();
-  while (nextInteractionCount === 0 && !interactionTaskRunning && interactionTaskQueue.length > 0) {
-    const task = interactionTaskQueue.shift()!;
+  while (nextInteractionCount === 0) {
+    const task = currentInteractionQueue().shift();
+    if (!task) break;
     if (typeof task === 'function') task();
     else if ('run' in task) task.run();
     else {
-      // PromiseTask: later tasks wait until the generated promise settles (TaskQueue).
-      interactionTaskRunning = true;
+      const queue: PromiseTaskQueue = { tasks: [], popable: false };
+      promiseTaskQueues.push(queue);
       task.gen().finally(() => {
-        interactionTaskRunning = false;
+        queue.popable = true;
         scheduleInteractionUpdate();
       });
     }
@@ -1582,15 +1595,17 @@ export const InteractionManager = {
       scheduleInteractionUpdate();
       if (task) queued.push(task);
       queued.push({ run: resolve, name: 'resolve' });
-      interactionTaskQueue.push(...queued);
+      currentInteractionQueue().push(...queued);
     });
     return {
       then: promise.then.bind(promise),
       done: promise.then.bind(promise),
       cancel() {
-        for (const t of queued) {
-          const i = interactionTaskQueue.indexOf(t);
-          if (i !== -1) interactionTaskQueue.splice(i, 1);
+        for (const queue of [interactionTaskQueue, ...promiseTaskQueues.map((q) => q.tasks)]) {
+          for (const t of queued) {
+            const i = queue.indexOf(t);
+            if (i !== -1) queue.splice(i, 1);
+          }
         }
       },
     };
