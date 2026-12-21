@@ -951,3 +951,33 @@ describe('FabricRoot scenes on a shared bridge', () => {
     }
   });
 });
+
+describe('completeRoot root kind transitions', () => {
+  test('a surface can switch between an explicit RCTRootComponentView and implicit children', () => {
+    const bridge = createFabricBridge({ viewport: { width: 393, height: 852, scale: 3 } });
+    const ui = bridge.nativeFabricUIManager;
+    const box = (tag: number, color: string) =>
+      ui.createNode(tag, 'RCTView', 1, { style: { width: 10, height: 10, backgroundColor: color } });
+    const colors = () => (bridge.toSceneInput()?.children ?? []).map((c) => c.style?.backgroundColor);
+
+    const explicitRoot = ui.createNode(101, 'RCTRootComponentView', 1, { style: { width: 393, height: 852 } });
+    ui.appendChild(explicitRoot, box(103, '#ff0000'));
+    ui.completeRoot(1, [explicitRoot]);
+    expect(colors()).toEqual(['rgba(255, 0, 0, 1)']);
+
+    const implicitChild = box(105, '#00ff00');
+    ui.completeRoot(1, [implicitChild]);
+    ui.completeRoot(1, [implicitChild]);
+    expect(colors()).toEqual(['rgba(0, 255, 0, 1)']);
+    expect(bridge.getStats().layerCount).toBe(2);
+
+    const nextRoot = ui.createNode(107, 'RCTRootComponentView', 1, { style: { width: 393, height: 852 } });
+    ui.appendChild(nextRoot, box(109, '#0000ff'));
+    ui.completeRoot(1, [nextRoot]);
+    expect(colors()).toEqual(['rgba(0, 0, 255, 1)']);
+    expect(bridge.getStats().layerCount).toBe(2);
+
+    ui.completeRoot(1, []);
+    expect(bridge.getStats().layerCount).toBe(0);
+  });
+});
