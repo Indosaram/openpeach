@@ -19,6 +19,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export type TenantPlan = 'self-hosted' | 'free' | 'pro' | 'enterprise';
+
+const PLAN_RANK: Record<TenantPlan, number> = {
+  free: 0,
+  pro: 1,
+  enterprise: 2,
+  'self-hosted': 3,
+};
+
+export interface PlatformStoreOptions {
+  onTraceEvent?: (evt: Record<string, unknown>) => void;
+}
 export type OAuthProvider = 'github' | 'google';
 export type PreviewStatus = 'building' | 'ready' | 'failed';
 export type NativeBuildMode = 'simulator' | 'device-build' | 'testflight';
@@ -136,13 +147,15 @@ export function decryptJson<T>(ciphertext: string, masterKey: string): T {
 export class PlatformStore {
   private readonly db: Database;
   private readonly masterKey: string;
+  private readonly onTraceEvent?: (evt: Record<string, unknown>) => void;
 
-  constructor(dbPath: string, masterKey: string) {
+  constructor(dbPath: string, masterKey: string, opts?: PlatformStoreOptions) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new Database(dbPath);
     this.masterKey = masterKey;
+    this.onTraceEvent = opts?.onTraceEvent;
     this.db.run('PRAGMA journal_mode = WAL;');
     this.db.run('PRAGMA foreign_keys = ON;');
     this.migrate();
@@ -558,16 +571,12 @@ export class PlatformStore {
     amountCents: number;
     upgradePlan?: TenantPlan;
   }): { applied: boolean; tenant: TenantRecord | null } {
-    const existing = this.db
-      .query(`SELECT stripe_event_id FROM billing_events WHERE stripe_event_id = ?`)
-      .get(opts.stripeEventId);
-    if (existing) {
-      return { applied: false, tenant: this.getTenant(opts.tenantId) };
-    }
+    // Defect #3 fix: enforce stripe_event_id idempotency atomically inside the transaction
+    // using INSERT OR IGNORE + changes === 0, and enforce monotonic plan rank (no downgrade).
     const tx = this.db.transaction(() => {
-      this.db
+      const insertRes = this.db
         .query(
-          `INSERT INTO billing_events (stripe_event_id, tenant_id, kind, mac_seconds_delta, amount_cents, created_at)
+          `INSERT OR IGNORE INTO billing_events (stripe_event_id, tenant_id, kind, mac_seconds_delta, amount_cents, created_at)
            VALUES (?, ?, ?, ?, ?, ?)`
         )
         .run(
@@ -578,26 +587,49 @@ export class PlatformStore {
           opts.amountCents,
           Date.now()
         );
+      if (insertRes.changes === 0) {
+        return false;
+      }
+
       if (opts.upgradePlan) {
+        const current = this.getTenant(opts.tenantId);
+        const nextPlan =
+          current && PLAN_RANK[opts.upgradePlan] < PLAN_RANK[current.plan]
+            ? current.plan
+            : opts.upgradePlan;
         this.db
           .query(
             `UPDATE tenants
-             SET mac_seconds_balance = mac_seconds_balance + ?, plan = ?
+             SET mac_seconds_balance = MAX(0, mac_seconds_balance + ?), plan = ?
              WHERE id = ?`
           )
-          .run(opts.macSecondsDelta, opts.upgradePlan, opts.tenantId);
+          .run(opts.macSecondsDelta, nextPlan, opts.tenantId);
       } else {
         this.db
           .query(
             `UPDATE tenants
-             SET mac_seconds_balance = mac_seconds_balance + ?
+             SET mac_seconds_balance = MAX(0, mac_seconds_balance + ?)
              WHERE id = ?`
           )
           .run(opts.macSecondsDelta, opts.tenantId);
       }
+      return true;
     });
-    tx();
-    return { applied: true, tenant: this.getTenant(opts.tenantId) };
+    const applied = tx();
+    const tenant = this.getTenant(opts.tenantId);
+    if (this.onTraceEvent) {
+      this.onTraceEvent({
+        action: applied ? 'ApplyCredit' : 'DuplicateEventIgnored',
+        stripeEventId: opts.stripeEventId,
+        tenantId: opts.tenantId,
+        macSecondsDelta: opts.macSecondsDelta,
+        requestedPlan: opts.upgradePlan ?? null,
+        plan: tenant?.plan ?? 'free',
+        macSecondsBalance: tenant?.macSecondsBalance ?? 0,
+        applied,
+      });
+    }
+    return { applied, tenant };
   }
 
   listBillingEvents(tenantId: string): BillingEventRecord[] {
@@ -664,7 +696,18 @@ export class PlatformStore {
          WHERE id = ?`
       )
       .run(delta, delta, tenantId);
-    return this.getTenant(tenantId)?.macSecondsBalance ?? 0;
+    const tenant = this.getTenant(tenantId);
+    const macSecondsBalance = tenant?.macSecondsBalance ?? 0;
+    if (this.onTraceEvent) {
+      this.onTraceEvent({
+        action: 'DeductCredits',
+        tenantId,
+        delta,
+        plan: tenant?.plan ?? 'free',
+        macSecondsBalance,
+      });
+    }
+    return macSecondsBalance;
   }
 
   countRecentNativeJobs(tenantId: string, windowMs: number): number {

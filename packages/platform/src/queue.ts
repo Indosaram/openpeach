@@ -24,6 +24,7 @@ export interface PlatformJobQueueOptions {
   maxConcurrency?: number;
   pollIntervalMs?: number;
   retryBaseDelayMs?: number;
+  onTraceEvent?: (evt: Record<string, unknown>) => void;
 }
 
 interface JobStreamChannel {
@@ -41,6 +42,7 @@ export class PlatformJobQueue {
   private readonly workerToken?: string;
   private readonly maxConcurrency: number;
   private readonly retryBaseDelayMs: number;
+  private readonly onTraceEvent?: (evt: Record<string, unknown>) => void;
   private readonly channels = new Map<string, JobStreamChannel>();
   private activeCount = 0;
   private stopped = false;
@@ -54,6 +56,7 @@ export class PlatformJobQueue {
     this.workerToken = opts.workerToken;
     this.maxConcurrency = Math.max(1, opts.maxConcurrency ?? 2);
     this.retryBaseDelayMs = Math.max(25, opts.retryBaseDelayMs ?? 150);
+    this.onTraceEvent = opts.onTraceEvent;
 
     this.pollTimer = setInterval(() => {
       this.pump();
@@ -94,6 +97,16 @@ export class PlatformJobQueue {
 
   enqueue(job: NativeJobRecord): NativeJobRecord {
     this.store.saveNativeJob(job);
+    if (this.onTraceEvent) {
+      this.onTraceEvent({
+        action: 'Enqueue',
+        jobId: job.id,
+        mode: job.mode,
+        status: job.status,
+        activeCount: this.activeCount,
+        maxConcurrency: this.maxConcurrency,
+      });
+    }
     this.publish(
       job.id,
       JSON.stringify({
@@ -121,6 +134,17 @@ export class PlatformJobQueue {
       completedAt: Date.now(),
     };
     this.store.saveNativeJob(cancelled);
+    if (this.onTraceEvent) {
+      this.onTraceEvent({
+        action: 'CancelJob',
+        jobId,
+        mode: current.mode,
+        status: 'cancelled',
+        workerJobId: current.workerJobId ?? null,
+        activeCount: this.activeCount,
+        maxConcurrency: this.maxConcurrency,
+      });
+    }
 
     const ch = this.channels.get(jobId);
     ch?.abortController.abort(new Error('Job cancelled by tenant'));
@@ -204,8 +228,27 @@ export class PlatformJobQueue {
       const next = this.store.claimNextQueuedJob(Date.now());
       if (!next) break;
       this.activeCount++;
+      if (this.onTraceEvent) {
+        this.onTraceEvent({
+          action: 'ClaimJob',
+          jobId: next.id,
+          mode: next.mode,
+          status: 'running',
+          activeCount: this.activeCount,
+          maxConcurrency: this.maxConcurrency,
+        });
+      }
       void this.runJob(next).finally(() => {
         this.activeCount--;
+        if (this.onTraceEvent) {
+          this.onTraceEvent({
+            action: 'ReleaseSlot',
+            jobId: next.id,
+            mode: next.mode,
+            activeCount: this.activeCount,
+            maxConcurrency: this.maxConcurrency,
+          });
+        }
         if (!this.stopped) {
           queueMicrotask(() => this.pump());
         }
@@ -233,6 +276,16 @@ export class PlatformJobQueue {
         job.mode === 'testflight'
           ? this.store.decryptAppleCredentials(job.tenantId) ?? undefined
           : undefined;
+      if (appleSigning && this.onTraceEvent) {
+        this.onTraceEvent({
+          action: 'DecryptP8',
+          jobId: job.id,
+          mode: job.mode,
+          status: 'running',
+          activeCount: this.activeCount,
+          maxConcurrency: this.maxConcurrency,
+        });
+      }
       if (job.mode === 'testflight' && !appleSigning) {
         this.failJob(job, 'Apple App Store Connect credentials missing for TestFlight build', false);
         return;
@@ -279,8 +332,51 @@ export class PlatformJobQueue {
         return;
       }
 
+      // Defect #1 fix: re-read job state after async POST /v1/jobs returns so a
+      // cancel-during-submit never resurrects status back to 'running' or orphans workerJobId.
+      const preSaveLatest = this.store.getNativeJob(job.id);
+      if (preSaveLatest?.status === 'cancelled' || ch.abortController.signal.aborted) {
+        const cancelledBase = preSaveLatest ?? job;
+        this.store.saveNativeJob({
+          ...cancelledBase,
+          status: 'cancelled',
+          workerJobId: createJson.jobId,
+          error: cancelledBase.error ?? 'Job cancelled by tenant',
+          completedAt: cancelledBase.completedAt ?? Date.now(),
+        });
+        if (this.onTraceEvent) {
+          this.onTraceEvent({
+            action: 'CancelDuringSubmit',
+            jobId: job.id,
+            mode: job.mode,
+            status: 'cancelled',
+            workerJobId: createJson.jobId,
+            orphanDeleted: true,
+            activeCount: this.activeCount,
+            maxConcurrency: this.maxConcurrency,
+          });
+        }
+        void fetch(`${this.workerUrl}/v1/jobs/${createJson.jobId}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${this.workerToken}` },
+        }).catch(() => {});
+        this.closeChannel(job.id);
+        return;
+      }
+
       const runningJob: NativeJobRecord = { ...job, workerJobId: createJson.jobId };
       this.store.saveNativeJob(runningJob);
+      if (this.onTraceEvent) {
+        this.onTraceEvent({
+          action: 'WorkerSubmitted',
+          jobId: job.id,
+          mode: job.mode,
+          status: 'running',
+          workerJobId: createJson.jobId,
+          activeCount: this.activeCount,
+          maxConcurrency: this.maxConcurrency,
+        });
+      }
 
       const streamRes = await fetch(`${this.workerUrl}/v1/jobs/${createJson.jobId}/stream`, {
         headers: { Authorization: `Bearer ${this.workerToken}` },
@@ -360,6 +456,17 @@ export class PlatformJobQueue {
       // Check if cancelled mid-flight
       const latest = this.store.getNativeJob(job.id);
       if (latest?.status === 'cancelled') {
+        if (this.onTraceEvent) {
+          this.onTraceEvent({
+            action: 'CancelMidFlightIgnored',
+            jobId: job.id,
+            mode: job.mode,
+            status: 'cancelled',
+            workerJobId: latest.workerJobId ?? runningJob.workerJobId,
+            activeCount: this.activeCount,
+            maxConcurrency: this.maxConcurrency,
+          });
+        }
         this.closeChannel(job.id);
         return;
       }
@@ -374,6 +481,17 @@ export class PlatformJobQueue {
         error: errMsg,
         completedAt: Date.now(),
       });
+      if (this.onTraceEvent) {
+        this.onTraceEvent({
+          action: finalStatus === 'completed' ? 'CompleteJob' : 'FailJob',
+          jobId: job.id,
+          mode: job.mode,
+          status: finalStatus,
+          workerJobId: runningJob.workerJobId,
+          activeCount: this.activeCount,
+          maxConcurrency: this.maxConcurrency,
+        });
+      }
       this.closeChannel(job.id);
     } catch (err) {
       const latest = this.store.getNativeJob(job.id);
@@ -389,6 +507,24 @@ export class PlatformJobQueue {
   }
 
   private failJob(job: NativeJobRecord, message: string, retryable: boolean): void {
+    // Defect #2 fix: never overwrite a cancelled job back to 'queued' or 'failed'.
+    const latest = this.store.getNativeJob(job.id);
+    if (latest?.status === 'cancelled') {
+      if (this.onTraceEvent) {
+        this.onTraceEvent({
+          action: 'FailIgnoredCancelled',
+          jobId: job.id,
+          mode: job.mode,
+          status: 'cancelled',
+          workerJobId: latest.workerJobId ?? job.workerJobId ?? null,
+          activeCount: this.activeCount,
+          maxConcurrency: this.maxConcurrency,
+        });
+      }
+      this.closeChannel(job.id);
+      return;
+    }
+
     if (retryable && job.attempts < job.maxAttempts) {
       const delay = this.retryBaseDelayMs * Math.pow(2, Math.max(0, job.attempts - 1));
       this.store.saveNativeJob({
@@ -397,6 +533,17 @@ export class PlatformJobQueue {
         nextRunAt: Date.now() + delay,
         error: message,
       });
+      if (this.onTraceEvent) {
+        this.onTraceEvent({
+          action: 'RetryJob',
+          jobId: job.id,
+          mode: job.mode,
+          status: 'queued',
+          workerJobId: job.workerJobId ?? null,
+          activeCount: this.activeCount,
+          maxConcurrency: this.maxConcurrency,
+        });
+      }
       this.publish(
         job.id,
         JSON.stringify({
@@ -415,6 +562,17 @@ export class PlatformJobQueue {
       error: message,
       completedAt: Date.now(),
     });
+    if (this.onTraceEvent) {
+      this.onTraceEvent({
+        action: 'FailJob',
+        jobId: job.id,
+        mode: job.mode,
+        status: 'failed',
+        workerJobId: job.workerJobId ?? null,
+        activeCount: this.activeCount,
+        maxConcurrency: this.maxConcurrency,
+      });
+    }
     this.publish(
       job.id,
       JSON.stringify({
