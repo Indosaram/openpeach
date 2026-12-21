@@ -9,6 +9,7 @@ import {
 import {
   buildStaticPreview,
   loadOrBuildBrowserRuntimeBytes,
+  pruneUnusedSharedAssets,
   type StaticExportManifest,
 } from '../src/commands/build.ts';
 
@@ -291,21 +292,110 @@ describe('Framework-specific static bundle splitting', () => {
     expect(fs.existsSync(path.join(standaloneOutDir, 'app', 'canvaskit', 'wimp.wasm'))).toBe(false);
     expect(fs.existsSync(path.join(standaloneOutDir, 'app', 'main.dart.js.symbols'))).toBe(false);
 
-    // 2. Shared-assets export moves canvaskit into sharedDir/flutter-canvaskit/ and injects canvasKitBaseUrl
-    await buildStaticPreview({
+    // 2. Shared-assets export moves canvaskit into content-hashed sharedDir/flutter-canvaskit/<hash8>/ and injects canvasKitBaseUrl
+    const sharedRes = await buildStaticPreview({
       projectDir: flutterProjectDir,
       outDir: sharedOutDir,
       workspaceRoot: REPO_ROOT,
       sharedAssetsDir: sharedDir,
       sharedAssetsUrl: '/_openpeach_shared/',
     });
-    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', 'canvaskit.wasm'))).toBe(true);
-    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', 'skwasm.wasm'))).toBe(false);
+    const ckHashes = fs
+      .readdirSync(path.join(sharedDir, 'flutter-canvaskit'))
+      .filter((d) => /^[0-9a-f]{8}$/.test(d));
+    expect(ckHashes).toHaveLength(1);
+    const ckHash = ckHashes[0]!;
+    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', ckHash, 'canvaskit.wasm'))).toBe(true);
+    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', ckHash, 'skwasm.wasm'))).toBe(false);
     expect(fs.existsSync(path.join(sharedOutDir, 'app', 'canvaskit', 'canvaskit.wasm'))).toBe(false);
     const bootstrap = fs.readFileSync(
       path.join(sharedOutDir, 'app', 'flutter_bootstrap.js'),
       'utf8'
     );
-    expect(bootstrap).toContain('canvasKitBaseUrl: "/_openpeach_shared/flutter-canvaskit/"');
+    expect(bootstrap).toContain(`canvasKitBaseUrl: "/_openpeach_shared/flutter-canvaskit/${ckHash}/"`);
+    expect(sharedRes.manifest.assets.canvaskitWasmUrl).toBe(
+      `/_openpeach_shared/flutter-canvaskit/${ckHash}/canvaskit.wasm`
+    );
+  });
+
+  test('Flutter version bumps coexist under distinct content-hashed dirs and pruneUnusedSharedAssets cleans up expired hashes', async () => {
+    const previewsRoot = makeTempDir('openpeach-flutter-previews-root-');
+    const sharedDir = makeTempDir('openpeach-flutter-shared-gc-');
+
+    const makeFlutterFixture = (name: string, wasmPayload: Uint8Array): string => {
+      const projDir = makeTempDir(`openpeach-${name}-`);
+      const webDir = path.join(projDir, 'build', 'web');
+      const ckDir = path.join(webDir, 'canvaskit');
+      fs.mkdirSync(ckDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(projDir, 'pubspec.yaml'),
+        `name: ${name}\ndependencies:\n  flutter:\n    sdk: flutter\n`,
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(webDir, 'index.html'),
+        '<!doctype html><html><head><base href="/"></head><body><script src="flutter_bootstrap.js" async></script></body></html>',
+        'utf8'
+      );
+      fs.writeFileSync(path.join(webDir, 'main.dart.js'), `console.log("${name}");`, 'utf8');
+      fs.writeFileSync(
+        path.join(webDir, 'flutter_bootstrap.js'),
+        '_flutter.loader.load({ onEntrypointLoaded: async function(e) {} });',
+        'utf8'
+      );
+      fs.writeFileSync(path.join(ckDir, 'canvaskit.wasm'), wasmPayload);
+      fs.writeFileSync(path.join(ckDir, 'canvaskit.js'), `var ck="${name}";`, 'utf8');
+      return projDir;
+    };
+
+    const projV1 = makeFlutterFixture('flutter_v1', new Uint8Array([...VALID_WASM_HEADER, 1, 1, 1]));
+    const projV2 = makeFlutterFixture('flutter_v2', new Uint8Array([...VALID_WASM_HEADER, 2, 2, 2]));
+    const outV1 = path.join(previewsRoot, 'pr-101');
+    const outV2 = path.join(previewsRoot, 'pr-102');
+
+    await buildStaticPreview({
+      projectDir: projV1,
+      outDir: outV1,
+      workspaceRoot: REPO_ROOT,
+      sharedAssetsDir: sharedDir,
+      sharedAssetsUrl: '/_openpeach_shared/',
+    });
+    await buildStaticPreview({
+      projectDir: projV2,
+      outDir: outV2,
+      workspaceRoot: REPO_ROOT,
+      sharedAssetsDir: sharedDir,
+      sharedAssetsUrl: '/_openpeach_shared/',
+    });
+
+    const bootstrapV1 = fs.readFileSync(path.join(outV1, 'app', 'flutter_bootstrap.js'), 'utf8');
+    const bootstrapV2 = fs.readFileSync(path.join(outV2, 'app', 'flutter_bootstrap.js'), 'utf8');
+    const hashV1 = /flutter-canvaskit\/([0-9a-f]{8})\//.exec(bootstrapV1)?.[1];
+    const hashV2 = /flutter-canvaskit\/([0-9a-f]{8})\//.exec(bootstrapV2)?.[1];
+    expect(hashV1).toBeTruthy();
+    expect(hashV2).toBeTruthy();
+    expect(hashV1).not.toBe(hashV2);
+    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', hashV1!, 'canvaskit.wasm'))).toBe(true);
+    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', hashV2!, 'canvaskit.wasm'))).toBe(true);
+
+    // While both PR previews exist, prune removes nothing
+    const noopPrune = pruneUnusedSharedAssets({
+      sharedAssetsDir: sharedDir,
+      previewDirs: [previewsRoot],
+    });
+    expect(noopPrune.removedFlutterCanvasKitHashes).toEqual([]);
+    expect(noopPrune.referencedFlutterCanvasKitHashes).toEqual([hashV1!, hashV2!].sort());
+
+    // After PR 101 is deleted/expired, prune removes only hashV1 and keeps hashV2 intact
+    fs.rmSync(outV1, { recursive: true, force: true });
+    const pruned = pruneUnusedSharedAssets({
+      sharedAssetsDir: sharedDir,
+      previewDirs: [previewsRoot],
+    });
+    expect(pruned.removedFlutterCanvasKitHashes).toEqual([hashV1!]);
+    expect(pruned.referencedFlutterCanvasKitHashes).toEqual([hashV2!]);
+    expect(pruned.reclaimedBytes).toBeGreaterThan(0);
+    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', hashV1!))).toBe(false);
+    expect(fs.existsSync(path.join(sharedDir, 'flutter-canvaskit', hashV2!, 'canvaskit.wasm'))).toBe(true);
   });
 });

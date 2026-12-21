@@ -75,7 +75,7 @@ import {
 } from '../../../react-native/src/bundler.ts';
 
 export const BUILD_USAGE =
-  'Usage: openpeach build <project-dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--shared-assets-dir <dir> --shared-assets-url <url>]';
+  'Usage: openpeach build <project-dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--shared-assets-dir <dir> --shared-assets-url <url>] [--prune-shared-root <dir>]';
 
 export class StaticBuildError extends Error {
   readonly exitCode: number;
@@ -95,6 +95,22 @@ export interface ParsedBuildArgs {
   devicePreset: DevicePreset;
   sharedAssetsDir?: string;
   sharedAssetsUrl?: string;
+  pruneSharedRoot?: string;
+}
+
+export interface PruneSharedAssetsOptions {
+  sharedAssetsDir: string;
+  /** Directories containing active static previews (either individual preview dirs with manifest.json, or parent dirs whose immediate children contain manifest.json). */
+  previewDirs: string[];
+  sharedAssetsUrl?: string;
+  dryRun?: boolean;
+}
+
+export interface PruneSharedAssetsResult {
+  referencedFlutterCanvasKitHashes: string[];
+  removedFlutterCanvasKitHashes: string[];
+  removedFiles: string[];
+  reclaimedBytes: number;
 }
 
 export interface BuildStaticPreviewOptions {
@@ -274,6 +290,7 @@ export function parseBuildArgs(cliArgs: string[]): ParsedBuildArgs {
     '--device',
     '--shared-assets-dir',
     '--shared-assets-url',
+    '--prune-shared-root',
   ]);
 
   for (let i = 0; i < cliArgs.length; i++) {
@@ -288,7 +305,8 @@ export function parseBuildArgs(cliArgs: string[]): ParsedBuildArgs {
       arg.startsWith('--preview-id=') ||
       arg.startsWith('--device=') ||
       arg.startsWith('--shared-assets-dir=') ||
-      arg.startsWith('--shared-assets-url=')
+      arg.startsWith('--shared-assets-url=') ||
+      arg.startsWith('--prune-shared-root=')
     ) {
       continue;
     }
@@ -311,13 +329,20 @@ export function parseBuildArgs(cliArgs: string[]): ParsedBuildArgs {
   const devicePreset = resolveDevicePreset(rawDevice);
   const rawSharedDir = parseFlagFromArgs(cliArgs, '--shared-assets-dir');
   const rawSharedUrl = parseFlagFromArgs(cliArgs, '--shared-assets-url');
+  const rawPruneSharedRoot = parseFlagFromArgs(cliArgs, '--prune-shared-root');
   if ((rawSharedDir && !rawSharedUrl) || (!rawSharedDir && rawSharedUrl)) {
     throw new StaticBuildError(
       `Both --shared-assets-dir and --shared-assets-url must be provided together.\n${BUILD_USAGE}`
     );
   }
+  if (rawPruneSharedRoot && !rawSharedDir) {
+    throw new StaticBuildError(
+      `--prune-shared-root requires --shared-assets-dir and --shared-assets-url.\n${BUILD_USAGE}`
+    );
+  }
   const sharedAssetsDir = rawSharedDir ? path.resolve(rawSharedDir) : undefined;
   const sharedAssetsUrl = rawSharedUrl ? normalizeBaseUrl(rawSharedUrl) : undefined;
+  const pruneSharedRoot = rawPruneSharedRoot ? path.resolve(rawPruneSharedRoot) : undefined;
 
   const resolvedProjectDir = path.resolve(projectDir);
   const outDir = outArg
@@ -337,6 +362,7 @@ export function parseBuildArgs(cliArgs: string[]): ParsedBuildArgs {
     devicePreset,
     ...(sharedAssetsDir ? { sharedAssetsDir } : {}),
     ...(sharedAssetsUrl ? { sharedAssetsUrl } : {}),
+    ...(pruneSharedRoot ? { pruneSharedRoot } : {}),
   };
 }
 
@@ -344,6 +370,33 @@ function sha256Hex(bytes: Uint8Array): string {
   const hasher = new Bun.CryptoHasher('sha256');
   hasher.update(bytes);
   return hasher.digest('hex');
+}
+
+function hashDirectoryFiltered(
+  dirPath: string,
+  relPrefix: string,
+  shouldSkip?: (relPath: string) => boolean
+): string {
+  const hasher = new Bun.CryptoHasher('sha256');
+  const walk = (currentDir: string, currentRel: string): void => {
+    const entries = fs
+      .readdirSync(currentDir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const nextRel = currentRel ? `${currentRel}/${entry.name}` : entry.name;
+      if (shouldSkip && shouldSkip(nextRel)) continue;
+      const absPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(absPath, nextRel);
+      } else if (entry.isFile()) {
+        const bytes = new Uint8Array(fs.readFileSync(absPath));
+        hasher.update(`${nextRel}\0${bytes.byteLength}\0`);
+        hasher.update(bytes);
+      }
+    }
+  };
+  walk(dirPath, relPrefix);
+  return hasher.digest('hex').slice(0, 8);
 }
 
 const STATIC_BRAND_ASSET_NAME = /^(?:favicon\.ico|favicon\.svg|apple-touch-icon\.png|site\.webmanifest|icon-[a-z0-9-]+\.png)$/;
@@ -1339,14 +1392,22 @@ export async function buildStaticPreview(
         if (/^canvaskit\/(?:skwasm|wimp)/i.test(relAppPath)) return true;
         return false;
       };
-      if (useSharedFlutterCanvaskit && sharedAssetsDir) {
-        const sharedCkDst = path.join(sharedAssetsDir, 'flutter-canvaskit');
+      let sharedFlutterCanvaskitBaseUrl = '';
+      if (useSharedFlutterCanvaskit && sharedAssetsDir && sharedAssetsUrl) {
+        const flutterCanvaskitHash = hashDirectoryFiltered(
+          flutterCanvaskitSrc,
+          'canvaskit',
+          (relAppPath) => shouldSkipFlutterUnused(relAppPath)
+        );
+        const sharedCkRelDir = `flutter-canvaskit/${flutterCanvaskitHash}`;
+        const sharedCkDst = path.join(sharedAssetsDir, 'flutter-canvaskit', flutterCanvaskitHash);
+        sharedFlutterCanvaskitBaseUrl = `${sharedAssetsUrl}${sharedCkRelDir}/`;
         if (!fs.existsSync(path.join(sharedCkDst, 'canvaskit.wasm'))) {
           const dummyFiles: StaticExportFileRecord[] = [];
           copyDirAndRecordFiles(
             flutterCanvaskitSrc,
             sharedCkDst,
-            'flutter-canvaskit',
+            sharedCkRelDir,
             dummyFiles,
             undefined,
             undefined,
@@ -1356,14 +1417,13 @@ export async function buildStaticPreview(
         }
       }
       const flutterAssetRewriter =
-        useSharedFlutterCanvaskit && sharedAssetsUrl
+        useSharedFlutterCanvaskit && sharedFlutterCanvaskitBaseUrl
           ? (relAppPath: string, bytes: Uint8Array): Uint8Array => {
               if (relAppPath !== 'flutter_bootstrap.js') return bytes;
               const raw = new TextDecoder().decode(bytes);
-              const ckBase = `${sharedAssetsUrl}flutter-canvaskit/`;
               const updated = raw.replace(
                 /_flutter\.loader\.load\(\s*\{/,
-                `_flutter.loader.load({\n  config: { canvasKitBaseUrl: ${JSON.stringify(ckBase)} },`
+                `_flutter.loader.load({\n  config: { canvasKitBaseUrl: ${JSON.stringify(sharedFlutterCanvaskitBaseUrl)} },`
               );
               return updated === raw ? bytes : new TextEncoder().encode(updated);
             }
@@ -1422,8 +1482,12 @@ export async function buildStaticPreview(
         browserRuntimeUrl: '',
         assets: {
           engineWasmUrl: '',
-          canvaskitJsUrl: '',
-          canvaskitWasmUrl: '',
+          canvaskitJsUrl: sharedFlutterCanvaskitBaseUrl
+            ? `${sharedFlutterCanvaskitBaseUrl}canvaskit.js`
+            : '',
+          canvaskitWasmUrl: sharedFlutterCanvaskitBaseUrl
+            ? `${sharedFlutterCanvaskitBaseUrl}canvaskit.wasm`
+            : '',
           fonts: [],
         },
         files,
@@ -1817,6 +1881,140 @@ export async function buildStaticPreview(
   }
 }
 
+function computeDirBytes(dirPath: string): number {
+  if (!fs.existsSync(dirPath)) return 0;
+  let total = 0;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const abs = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      total += computeDirBytes(abs);
+    } else if (entry.isFile()) {
+      total += fs.statSync(abs).size;
+    }
+  }
+  return total;
+}
+
+function collectActivePreviewDirs(previewDirs: string[]): string[] {
+  const result = new Set<string>();
+  for (const rawDir of previewDirs) {
+    const resolved = path.resolve(rawDir);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) continue;
+    if (fs.existsSync(path.join(resolved, 'manifest.json'))) {
+      result.add(resolved);
+      continue;
+    }
+    for (const entry of fs.readdirSync(resolved, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const child = path.join(resolved, entry.name);
+      if (fs.existsSync(path.join(child, 'manifest.json'))) {
+        result.add(child);
+      }
+    }
+  }
+  return Array.from(result);
+}
+
+/**
+ * Reference-based garbage collection for shared immutable runtime assets.
+ * Scans active preview manifests (and Flutter `app/flutter_bootstrap.js` files)
+ * and removes any content-hashed `flutter-canvaskit/<8hex>/` directories or
+ * content-hashed shared runtime files (`*.<8hex>.{js,wasm,mjs}`) that are no
+ * longer referenced by any active preview.
+ */
+export function pruneUnusedSharedAssets(
+  options: PruneSharedAssetsOptions
+): PruneSharedAssetsResult {
+  const sharedAssetsDir = path.resolve(options.sharedAssetsDir);
+  const dryRun = Boolean(options.dryRun);
+  const referencedFlutterHashes = new Set<string>();
+  const referencedSharedRelPaths = new Set<string>();
+
+  const collectRefsFromText = (text: string): void => {
+    for (const m of text.matchAll(/flutter-canvaskit\/([0-9a-f]{8})\//g)) {
+      if (m[1]) referencedFlutterHashes.add(m[1]);
+    }
+    for (const m of text.matchAll(
+      /(?:assets|canvaskit)\/[A-Za-z0-9._-]+\.[0-9a-f]{8}\.(?:js|wasm|mjs)/g
+    )) {
+      referencedSharedRelPaths.add(m[0]);
+    }
+    for (const m of text.matchAll(/compositor-worker\.[0-9a-f]{8}\.js/g)) {
+      referencedSharedRelPaths.add(m[0]);
+    }
+  };
+
+  for (const previewDir of collectActivePreviewDirs(options.previewDirs)) {
+    const manifestPath = path.join(previewDir, 'manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      collectRefsFromText(fs.readFileSync(manifestPath, 'utf8'));
+    }
+    const flutterBootstrapPath = path.join(previewDir, 'app', 'flutter_bootstrap.js');
+    if (fs.existsSync(flutterBootstrapPath)) {
+      collectRefsFromText(fs.readFileSync(flutterBootstrapPath, 'utf8'));
+    }
+  }
+
+  const removedFlutterCanvasKitHashes: string[] = [];
+  const removedFiles: string[] = [];
+  let reclaimedBytes = 0;
+
+  if (!fs.existsSync(sharedAssetsDir) || !fs.statSync(sharedAssetsDir).isDirectory()) {
+    return {
+      referencedFlutterCanvasKitHashes: Array.from(referencedFlutterHashes).sort(),
+      removedFlutterCanvasKitHashes,
+      removedFiles,
+      reclaimedBytes,
+    };
+  }
+
+  // 1. Prune unreferenced content-hashed flutter-canvaskit/<8hex>/ directories
+  const flutterCkRoot = path.join(sharedAssetsDir, 'flutter-canvaskit');
+  if (fs.existsSync(flutterCkRoot) && fs.statSync(flutterCkRoot).isDirectory()) {
+    for (const entry of fs.readdirSync(flutterCkRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^[0-9a-f]{8}$/.test(entry.name)) continue;
+      if (referencedFlutterHashes.has(entry.name)) continue;
+      const hashDir = path.join(flutterCkRoot, entry.name);
+      reclaimedBytes += computeDirBytes(hashDir);
+      removedFlutterCanvasKitHashes.push(entry.name);
+      if (!dryRun) {
+        fs.rmSync(hashDir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  // 2. Prune unreferenced content-hashed shared runtime files (assets/*, canvaskit/*, compositor-worker.*.js)
+  const checkHashedDir = (subdir: '' | 'assets' | 'canvaskit'): void => {
+    const targetDir = subdir ? path.join(sharedAssetsDir, subdir) : sharedAssetsDir;
+    if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) return;
+    for (const entry of fs.readdirSync(targetDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const isHashed = subdir
+        ? /\.[0-9a-f]{8}\.(?:js|wasm|mjs)$/.test(entry.name)
+        : /^compositor-worker\.[0-9a-f]{8}\.js$/.test(entry.name);
+      if (!isHashed) continue;
+      const relPosix = subdir ? `${subdir}/${entry.name}` : entry.name;
+      if (referencedSharedRelPaths.has(relPosix)) continue;
+      const absPath = path.join(targetDir, entry.name);
+      reclaimedBytes += fs.statSync(absPath).size;
+      removedFiles.push(relPosix);
+      if (!dryRun) {
+        fs.rmSync(absPath, { force: true });
+      }
+    }
+  };
+  checkHashedDir('');
+  checkHashedDir('assets');
+  checkHashedDir('canvaskit');
+
+  return {
+    referencedFlutterCanvasKitHashes: Array.from(referencedFlutterHashes).sort(),
+    removedFlutterCanvasKitHashes: removedFlutterCanvasKitHashes.sort(),
+    removedFiles: removedFiles.sort(),
+    reclaimedBytes,
+  };
+}
+
 export async function runBuildCommand(cliArgs: string[]): Promise<void> {
   try {
     const parsed = parseBuildArgs(cliArgs);
@@ -1829,6 +2027,17 @@ export async function runBuildCommand(cliArgs: string[]): Promise<void> {
       ...(parsed.sharedAssetsDir ? { sharedAssetsDir: parsed.sharedAssetsDir } : {}),
       ...(parsed.sharedAssetsUrl ? { sharedAssetsUrl: parsed.sharedAssetsUrl } : {}),
     });
+    let pruneSummary = '';
+    if (parsed.pruneSharedRoot && parsed.sharedAssetsDir) {
+      const pruned = pruneUnusedSharedAssets({
+        sharedAssetsDir: parsed.sharedAssetsDir,
+        previewDirs: [parsed.pruneSharedRoot, parsed.outDir],
+        sharedAssetsUrl: parsed.sharedAssetsUrl,
+      });
+      pruneSummary =
+        `\n  Pruned:     ${pruned.removedFlutterCanvasKitHashes.length} Flutter CanvasKit hash(es), ` +
+        `${pruned.removedFiles.length} shared file(s) (${pruned.reclaimedBytes} bytes reclaimed)`;
+    }
     console.log(
       `Built static OpenPeach preview (${result.platform}) in ${result.durationMs}ms:\n` +
         `  Output:     ${result.outDir}\n` +
@@ -1836,7 +2045,7 @@ export async function runBuildCommand(cliArgs: string[]): Promise<void> {
         `  Preview ID: ${result.manifest.previewId}\n` +
         `  Base URL:   ${result.manifest.baseUrl}\n` +
         `  Device:     ${result.manifest.device}\n` +
-        `  Files:      ${result.manifest.files.length} (+ manifest.json)`
+        `  Files:      ${result.manifest.files.length} (+ manifest.json)${pruneSummary}`
     );
   } catch (err) {
     if (err instanceof StaticBuildError) {

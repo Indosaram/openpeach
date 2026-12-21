@@ -4,14 +4,15 @@ OpenPeach static previews (`bunx @openpeach/cli build`) work out of the box as 1
 
 ## 1. Multi-Preview Hosting with Shared Immutable Assets
 
-When hosting multiple app previews on the same origin or CDN, pass `--shared-assets-dir` and `--shared-assets-url` so heavy runtime binaries (`canvaskit.wasm`, `openpeach_engine.wasm`, `browser-runtime.*.js`, `compositor-worker.*.js`, bundled fonts, and `flutter-canvaskit/`) are stored and cached **once** instead of duplicated per app:
+When hosting multiple app previews on the same origin or CDN, pass `--shared-assets-dir` and `--shared-assets-url` so heavy runtime binaries (`canvaskit.wasm`, `openpeach_engine.wasm`, `browser-runtime.*.js`, `compositor-worker.*.js`, bundled fonts, and content-hashed `flutter-canvaskit/<sha256-8>/`) are stored and cached **once** instead of duplicated per app:
 
 ```bash
 bunx @openpeach/cli build ./apps/my-rn-app \
   --out ./site/previews/my-rn-app \
   --base-url /previews/my-rn-app/ \
   --shared-assets-dir ./site/_openpeach_shared \
-  --shared-assets-url /_openpeach_shared/
+  --shared-assets-url /_openpeach_shared/ \
+  --prune-shared-root ./site/previews
 ```
 
 Typical per-app gzipped payload with shared assets enabled:
@@ -19,11 +20,11 @@ Typical per-app gzipped payload with shared assets enabled:
 - **Flutter (JS target)**: ~2.4 MB (down from ~7.6 MB pruned standalone / ~20 MB unpruned)
 - **SwiftUI (SwiftWasm)**: ~5.3 MB (down from ~9.4 MB standalone)
 
-Omitting `--shared-assets-dir` / `--shared-assets-url` produces a completely self-contained static directory.
+Omitting `--shared-assets-dir` / `--shared-assets-url` produces a completely self-contained static directory. Passing `--prune-shared-root <previews-dir>` (or calling `pruneUnusedSharedAssets()` programmatically) scans all active preview `manifest.json` / `app/flutter_bootstrap.js` files under `<previews-dir>` and removes any unreferenced `flutter-canvaskit/<sha256-8>/` directories or stale content-hashed shared runtime binaries after older PR previews expire or Flutter versions bump.
 
 ## 2. Recommended HTTP Cache Headers
 
-All files under `/_openpeach_shared/` and per-app `/assets/` are content-hashed (except `flutter-canvaskit/` which is versioned per Flutter SDK). Serve them with long-lived immutable caching while keeping `index.html` and `manifest.json` revalidated.
+All files under `/_openpeach_shared/` (including `flutter-canvaskit/<sha256-8>/`) and per-app `/assets/` are content-hashed. Serve them with long-lived immutable caching while keeping `index.html` and `manifest.json` revalidated.
 
 ### Cloudflare Pages / Netlify (`_headers`)
 
