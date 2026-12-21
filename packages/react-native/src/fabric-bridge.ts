@@ -563,6 +563,7 @@ export interface FabricBridge {
   toSceneInput: (options?: SceneInputOptions) => SceneNodeInput | null;
   getLastCommitBytes: () => Uint8Array | null;
   getLayerIdForTag: (reactTag: number) => number | undefined;
+  getRootLayerIdForRootTag: (rootTag: number) => number | undefined;
   getLayoutMetricsForTag: (reactTag: number) => FabricLayoutMetrics | null;
   getJSResponder: () => FabricJSResponderState | null;
   getDispatchedCommands: () => readonly FabricCommandRecord[];
@@ -3117,6 +3118,9 @@ export function createFabricBridge(options: FabricBridgeOptions = {}): FabricBri
     },
     getLayerIdForTag(reactTag) {
       return tagToLayerId.get(reactTag);
+    },
+    getRootLayerIdForRootTag(rootTag) {
+      return rootLayerIdByRootTag.get(rootTag);
     },
     getLayoutMetricsForTag(reactTag) {
       return layoutMetricsByTag.get(reactTag) ?? null;

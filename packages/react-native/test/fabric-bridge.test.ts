@@ -925,3 +925,29 @@ exports.unmountComponentAtNode = function unmountComponentAtNode() {};
     expect(root.bridge.getStats().layerCount).toBe(0);
   });
 });
+
+describe('FabricRoot scenes on a shared bridge', () => {
+  const textsOf = (node: SceneNodeInput | null): string[] =>
+    node ? [...(node.text ? [node.text] : []), ...(node.children ?? []).flatMap(textsOf)] : [];
+
+  test('each root reads and reports its own surface', () => {
+    const alpha = createFabricRoot({});
+    const betaCommits: string[][] = [];
+    const beta = createFabricRoot({
+      bridge: alpha.bridge,
+      onCommit: (scene) => betaCommits.push(textsOf(scene)),
+    });
+    try {
+      alpha.render(React.createElement(RNText, null, 'Alpha'));
+      expect(beta.getSceneTree()).toBeNull();
+
+      beta.render(React.createElement(RNText, null, 'Beta'));
+      expect(textsOf(alpha.getSceneTree())).toEqual(['Alpha']);
+      expect(textsOf(beta.getSceneTree())).toEqual(['Beta']);
+      expect(betaCommits.at(-1)).toEqual(['Beta']);
+    } finally {
+      beta.unmount();
+      alpha.unmount();
+    }
+  });
+});
