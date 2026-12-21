@@ -587,6 +587,11 @@ export async function updateRemotePreviewManifest(
           `Remote preview manifest "${manifestKey}" is invalid: ${err instanceof Error ? err.message : String(err)}. Repair or delete "${manifestKey}" in bucket "${options.bucket}" and retry.`
         );
       }
+      if (!existing.etag) {
+        throw new ShareCommandError(
+          `Remote preview manifest "${manifestKey}" was returned without an ETag, so it cannot be updated safely against concurrent writers. Use an S3/R2 endpoint (and any proxy in front of it) that returns the ETag header on GET.`
+        );
+      }
       etag = existing.etag;
     }
 
@@ -600,7 +605,7 @@ export async function updateRemotePreviewManifest(
         body,
         contentType: 'application/json; charset=utf-8',
         cacheControl: NO_CACHE_CONTROL,
-        ...(etag ? { ifMatch: etag } : !existing.found ? { ifNoneMatch: '*' } : {}),
+        ...(etag ? { ifMatch: etag } : { ifNoneMatch: '*' }),
         endpoint: options.endpoint,
         region: options.region,
         accessKeyId: options.accessKeyId,
