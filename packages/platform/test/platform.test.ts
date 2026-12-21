@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { startPlatformServer, type RunningPlatformServer } from '../src/server.ts';
 import { signStripePayloadForTest } from '../src/billing-auth.ts';
+import { PlatformJobQueue } from '../src/queue.ts';
+import { PlatformStore } from '../src/store.ts';
 import { startWorkerServer, type RunningWorkerServer } from '../../cli/src/commands/worker.ts';
 import { packFilteredProjectArchive } from '../../qa/src/archive.ts';
 import {
@@ -531,6 +533,242 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
       expect(sharedRes.status).toBe(200);
       expect(sharedRes.headers.get('access-control-allow-origin')).toBe('*');
       expect(sharedRes.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
+    }
+  });
+
+  test('regression Defect #1: cancel-during-submit keeps status cancelled, persists workerJobId, and DELETEs orphan worker job', async () => {
+    const tmpDir = makeTempDir('openpeach-plat-d1-');
+    const dataDir = path.join(tmpDir, 'data');
+    const sourcesDir = path.join(tmpDir, 'sources');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(sourcesDir, 'prev_d1'), { recursive: true });
+    fs.writeFileSync(path.join(sourcesDir, 'prev_d1', 'package.json'), JSON.stringify({ name: 'd1' }), 'utf8');
+
+    const deletedWorkerIds: string[] = [];
+    const mockWorker = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (req.method === 'POST' && url.pathname === '/v1/jobs') {
+          return Response.json({ jobId: 'wjob_orphan_1' }, { status: 201 });
+        }
+        if (req.method === 'DELETE' && url.pathname.startsWith('/v1/jobs/')) {
+          deletedWorkerIds.push(url.pathname.slice('/v1/jobs/'.length));
+          return Response.json({ deleted: true }, { status: 200 });
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+
+    const store = new PlatformStore(path.join(dataDir, 'platform.sqlite'), MASTER_KEY);
+    const traceEvents: Array<Record<string, unknown>> = [];
+    const queue = new PlatformJobQueue({
+      store,
+      dataDir,
+      sourcesDir,
+      workerUrl: mockWorker.url.toString(),
+      workerToken: WORKER_TOKEN,
+      maxConcurrency: 1,
+      pollIntervalMs: 20,
+      onTraceEvent: (evt) => traceEvents.push(evt),
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await origFetch(input, init);
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (init?.method === 'POST' && urlStr.endsWith('/v1/jobs')) {
+        const realJson = res.json.bind(res);
+        res.json = async () => {
+          const data = await realJson();
+          // Simulate cancel landing right after POST /v1/jobs returns jobId, before saveNativeJob(runningJob)
+          await queue.cancel('job_d1');
+          return data;
+        };
+      }
+      return res;
+    }) as typeof fetch;
+
+    try {
+      const { tenant } = store.createTenant({ name: 'D1 Tenant', plan: 'pro', macSecondsBalance: 500 });
+      store.savePreview({
+        id: 'prev_d1',
+        tenantId: tenant.id,
+        name: 'D1 Preview',
+        framework: 'react-native',
+        status: 'ready',
+        contentHash: 'd1hash',
+        previewPath: path.join(sourcesDir, 'prev_d1'),
+        bundleBytes: 64,
+        buildMs: 5,
+        error: null,
+        createdAt: Date.now(),
+      });
+
+      queue.enqueue({
+        id: 'job_d1',
+        tenantId: tenant.id,
+        previewId: 'prev_d1',
+        mode: 'device-build',
+        status: 'queued',
+        workerJobId: null,
+        attempts: 0,
+        maxAttempts: 2,
+        nextRunAt: 0,
+        macSecondsUsed: 0,
+        artifacts: [],
+        error: null,
+        createdAt: Date.now(),
+        completedAt: null,
+      });
+
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && !deletedWorkerIds.includes('wjob_orphan_1')) {
+        await Bun.sleep(15);
+      }
+
+      const finalJob = store.getNativeJob('job_d1')!;
+      expect(finalJob.status).toBe('cancelled');
+      expect(finalJob.workerJobId).toBe('wjob_orphan_1');
+      expect(deletedWorkerIds).toContain('wjob_orphan_1');
+      expect(traceEvents.some((e) => e.action === 'CancelDuringSubmit' && e.orphanDeleted === true)).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+      queue.stop();
+      mockWorker.stop(true);
+      store.close();
+    }
+  });
+
+  test('regression Defect #2: failJob never overwrites an already cancelled job to queued or failed', () => {
+    const tmpDir = makeTempDir('openpeach-plat-d2-');
+    const dataDir = path.join(tmpDir, 'data');
+    const sourcesDir = path.join(tmpDir, 'sources');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(sourcesDir, { recursive: true });
+
+    const store = new PlatformStore(path.join(dataDir, 'platform.sqlite'), MASTER_KEY);
+    const traceEvents: Array<Record<string, unknown>> = [];
+    const queue = new PlatformJobQueue({
+      store,
+      dataDir,
+      sourcesDir,
+      maxConcurrency: 1,
+      pollIntervalMs: 500,
+      onTraceEvent: (evt) => traceEvents.push(evt),
+    });
+
+    try {
+      const { tenant } = store.createTenant({ name: 'D2 Tenant', plan: 'pro', macSecondsBalance: 500 });
+      store.savePreview({
+        id: 'prev_d2',
+        tenantId: tenant.id,
+        name: 'D2 Preview',
+        framework: 'react-native',
+        status: 'ready',
+        contentHash: 'd2hash',
+        previewPath: sourcesDir,
+        bundleBytes: 64,
+        buildMs: 5,
+        error: null,
+        createdAt: Date.now(),
+      });
+
+      const job = {
+        id: 'job_d2',
+        tenantId: tenant.id,
+        previewId: 'prev_d2',
+        mode: 'simulator' as const,
+        status: 'cancelled' as const,
+        workerJobId: null,
+        attempts: 1,
+        maxAttempts: 3,
+        nextRunAt: 0,
+        macSecondsUsed: 0,
+        artifacts: [],
+        error: 'Job cancelled by tenant',
+        createdAt: Date.now(),
+        completedAt: Date.now(),
+      };
+      store.saveNativeJob(job);
+
+      // Call private failJob with retryable=true and retryable=false on already-cancelled job
+      const failJobFn = (queue as unknown as {
+        failJob: (j: typeof job, msg: string, retryable: boolean) => void;
+      }).failJob.bind(queue);
+
+      failJobFn({ ...job, status: 'queued' }, 'transient failure', true);
+      expect(store.getNativeJob('job_d2')?.status).toBe('cancelled');
+
+      failJobFn({ ...job, status: 'queued' }, 'permanent failure', false);
+      expect(store.getNativeJob('job_d2')?.status).toBe('cancelled');
+      expect(traceEvents.filter((e) => e.action === 'FailIgnoredCancelled').length).toBe(2);
+    } finally {
+      queue.stop();
+      store.close();
+    }
+  });
+
+  test('regression Defect #3: applyBillingCredit enforces atomic idempotency and monotonic plan rank', () => {
+    const tmpDir = makeTempDir('openpeach-plat-d3-');
+    const store = new PlatformStore(path.join(tmpDir, 'platform.sqlite'), MASTER_KEY);
+    try {
+      const ent = store.createTenant({ name: 'Ent', plan: 'enterprise', macSecondsBalance: 1000 });
+
+      // Enterprise buying pro_1h gets credits but MUST NOT downgrade to pro
+      const r1 = store.applyBillingCredit({
+        stripeEventId: 'evt_ent_pro_1',
+        tenantId: ent.tenant.id,
+        kind: 'pro_1h',
+        macSecondsDelta: 3600,
+        amountCents: 2900,
+        upgradePlan: 'pro',
+      });
+      expect(r1.applied).toBe(true);
+      expect(r1.tenant?.plan).toBe('enterprise');
+      expect(r1.tenant?.macSecondsBalance).toBe(4600);
+
+      // Duplicate stripe_event_id is ignored atomically inside the transaction
+      const r2 = store.applyBillingCredit({
+        stripeEventId: 'evt_ent_pro_1',
+        tenantId: ent.tenant.id,
+        kind: 'pro_1h',
+        macSecondsDelta: 3600,
+        amountCents: 2900,
+        upgradePlan: 'pro',
+      });
+      expect(r2.applied).toBe(false);
+      expect(r2.tenant?.plan).toBe('enterprise');
+      expect(r2.tenant?.macSecondsBalance).toBe(4600);
+
+      // Self-hosted buying enterprise scale_5h MUST stay self-hosted
+      const sh = store.createTenant({ name: 'SH', plan: 'self-hosted', macSecondsBalance: 5000 });
+      const r3 = store.applyBillingCredit({
+        stripeEventId: 'evt_sh_ent_1',
+        tenantId: sh.tenant.id,
+        kind: 'scale_5h',
+        macSecondsDelta: 18000,
+        amountCents: 9900,
+        upgradePlan: 'enterprise',
+      });
+      expect(r3.applied).toBe(true);
+      expect(r3.tenant?.plan).toBe('self-hosted');
+
+      // Free buying pro_1h DOES upgrade to pro
+      const fr = store.createTenant({ name: 'Free', plan: 'free', macSecondsBalance: 300 });
+      const r4 = store.applyBillingCredit({
+        stripeEventId: 'evt_free_pro_1',
+        tenantId: fr.tenant.id,
+        kind: 'pro_1h',
+        macSecondsDelta: 3600,
+        amountCents: 2900,
+        upgradePlan: 'pro',
+      });
+      expect(r4.applied).toBe(true);
+      expect(r4.tenant?.plan).toBe('pro');
+      expect(r4.tenant?.macSecondsBalance).toBe(3900);
+    } finally {
+      store.close();
     }
   });
 });
