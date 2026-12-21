@@ -45,7 +45,7 @@ bun run deploy:pages
 ```
 
 Configure your Creem.io webhook endpoint to:
-`https://openpeach.pages.dev/api/v1/billing/webhook/creem`
+`https://openpeach.pages.dev/api/v1/webhooks/creem`
 (Subscribe to `checkout.completed`, `subscription.paid`, `subscription.canceled`, `subscription.expired`, `subscription.revoked`).
 
 ## 1. Docker Compose + Automatic HTTPS (Caddy)

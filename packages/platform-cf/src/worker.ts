@@ -100,6 +100,9 @@ interface TenantRow {
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const MAX_PREVIEW_FILES = 200;
+const MAX_PREVIEW_BYTES = 25 * 1024 * 1024;
+const ALLOWED_WEBHOOK_PLANS = new Set<TenantPlan>(['pro', 'enterprise']);
 
 function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), {
@@ -206,21 +209,26 @@ async function createTenantAndUser(
     .bind(tenantId, opts.name, apiKeyHash, now)
     .run();
 
-  await env.DB.prepare(
-    `INSERT INTO users (id, email, name, password_hash, oauth_provider, oauth_subject, tenant_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      userId,
-      opts.email.toLowerCase(),
-      opts.name,
-      opts.passwordHash ?? null,
-      opts.oauthProvider ?? null,
-      opts.oauthSubject ?? null,
-      tenantId,
-      now
+  try {
+    await env.DB.prepare(
+      `INSERT INTO users (id, email, name, password_hash, oauth_provider, oauth_subject, tenant_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run();
+      .bind(
+        userId,
+        opts.email.toLowerCase(),
+        opts.name,
+        opts.passwordHash ?? null,
+        opts.oauthProvider ?? null,
+        opts.oauthSubject ?? null,
+        tenantId,
+        now
+      )
+      .run();
+  } catch (err) {
+    await env.DB.prepare(`DELETE FROM tenants WHERE id = ?`).bind(tenantId).run().catch(() => {});
+    throw err;
+  }
 
   await env.DB.prepare(
     `INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at, created_at)
@@ -400,18 +408,15 @@ export async function handlePlatformCfRequest(req: Request, env: PlatformCfEnv):
 
     const obj = await env.PREVIEWS.get(`${rec.r2_prefix}/${rel}`);
     if (!obj) return new Response('Not Found', { status: 404 });
-    const contentType = obj.httpMetadata?.contentType ?? guessContentType(rel);
-    const isHtml = contentType.startsWith('text/html');
+    const contentType = guessContentType(rel);
     const isHashed = rel.startsWith('assets/') || rel.startsWith('canvaskit/');
     const headers: Record<string, string> = {
       'content-type': contentType,
       'cache-control': isHashed ? 'public, max-age=31536000, immutable' : 'no-cache',
       'access-control-allow-origin': '*',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': 'sandbox allow-scripts allow-forms allow-pointer-lock',
     };
-    if (isHtml) {
-      headers['content-security-policy'] =
-        'sandbox allow-scripts allow-forms allow-pointer-lock';
-    }
     return new Response(method === 'HEAD' ? null : (obj.body as BodyInit), { status: 200, headers });
   }
 
@@ -748,7 +753,10 @@ export async function handlePlatformCfRequest(req: Request, env: PlatformCfEnv):
     }
   }
 
-  if (method === 'POST' && pathname === '/api/v1/webhooks/creem') {
+  if (
+    method === 'POST' &&
+    (pathname === '/api/v1/webhooks/creem' || pathname === '/api/v1/billing/webhook/creem')
+  ) {
     if (!env.CREEM_WEBHOOK_SECRET) {
       return jsonResponse({ error: 'Creem webhook secret is not configured' }, 503);
     }
@@ -769,7 +777,7 @@ export async function handlePlatformCfRequest(req: Request, env: PlatformCfEnv):
           product?: string;
           metadata?: Record<string, string>;
         };
-        product?: { id?: string; price?: number };
+        product?: string | { id?: string; price?: number };
       };
     };
     try {
@@ -786,16 +794,22 @@ export async function handlePlatformCfRequest(req: Request, env: PlatformCfEnv):
     const tenantId = meta.tenant_id;
 
     if (evt.eventType === 'checkout.completed' || evt.eventType === 'subscription.paid') {
-      const productId = obj?.product?.id ?? obj?.order?.product;
+      const productId =
+        typeof obj?.product === 'string'
+          ? obj.product
+          : (obj?.product?.id ?? obj?.order?.product);
+      const productPrice = typeof obj?.product === 'object' ? obj.product?.price : undefined;
       const productIds = getCreemProductIds(env);
       const mappedPackId =
         meta.pack_id ??
         Object.entries(productIds).find(([, pid]) => pid && pid === productId)?.[0];
       const pack = mappedPackId ? getBillingPack(mappedPackId) : undefined;
       const macSeconds = Number(meta.mac_seconds ?? pack?.macSeconds ?? 0);
-      const upgradePlan = (meta.upgrade_plan ?? pack?.upgradePlan) as TenantPlan | undefined;
+      const rawUpgradePlan = (meta.upgrade_plan ?? pack?.upgradePlan) as TenantPlan | undefined;
+      const upgradePlan =
+        rawUpgradePlan && ALLOWED_WEBHOOK_PLANS.has(rawUpgradePlan) ? rawUpgradePlan : undefined;
       const amountCents = Number(
-        obj?.order?.amount_paid ?? obj?.order?.amount ?? obj?.product?.price ?? pack?.amountCents ?? 0
+        obj?.order?.amount_paid ?? obj?.order?.amount ?? productPrice ?? pack?.amountCents ?? 0
       );
       if (tenantId && Number.isFinite(macSeconds) && macSeconds > 0) {
         const res = await applyBillingCreditD1(env, {
@@ -975,17 +989,43 @@ export async function handlePlatformCfRequest(req: Request, env: PlatformCfEnv):
     if (files.length === 0) {
       return jsonResponse({ error: 'files array is required and must not be empty' }, 400);
     }
-    const previewId = `prv_${randomHex(6)}`;
-    const r2Prefix = `previews/${previewId}`;
+    if (files.length > MAX_PREVIEW_FILES) {
+      return jsonResponse({ error: `Too many files (max ${MAX_PREVIEW_FILES})` }, 413);
+    }
+
+    const validated: Array<{ rel: string; bytes: Uint8Array; contentType: string }> = [];
+    const seenPaths = new Set<string>();
     let totalBytes = 0;
 
     for (const f of files) {
+      if (!f || typeof f.path !== 'string' || typeof f.contentBase64 !== 'string') {
+        return jsonResponse({ error: 'Each file must include string path and contentBase64' }, 400);
+      }
       const rel = sanitizeRelPath(f.path);
       if (!rel) return jsonResponse({ error: `Invalid file path: ${f.path}` }, 400);
-      const bytes = base64ToBytes(f.contentBase64);
+      if (seenPaths.has(rel)) {
+        return jsonResponse({ error: `Duplicate file path: ${rel}` }, 400);
+      }
+      seenPaths.add(rel);
+      let bytes: Uint8Array;
+      try {
+        bytes = base64ToBytes(f.contentBase64);
+      } catch {
+        return jsonResponse({ error: `Invalid base64 payload for ${rel}` }, 400);
+      }
       totalBytes += bytes.byteLength;
-      await env.PREVIEWS.put(`${r2Prefix}/${rel}`, bytes, {
-        httpMetadata: { contentType: f.contentType || guessContentType(rel) },
+      if (totalBytes > MAX_PREVIEW_BYTES) {
+        return jsonResponse({ error: `Preview bundle exceeds max size (${MAX_PREVIEW_BYTES} bytes)` }, 413);
+      }
+      validated.push({ rel, bytes, contentType: guessContentType(rel) });
+    }
+
+    const previewId = `prv_${randomHex(6)}`;
+    const r2Prefix = `previews/${previewId}`;
+
+    for (const item of validated) {
+      await env.PREVIEWS.put(`${r2Prefix}/${item.rel}`, item.bytes, {
+        httpMetadata: { contentType: item.contentType },
       });
     }
 

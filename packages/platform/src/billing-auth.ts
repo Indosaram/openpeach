@@ -348,13 +348,11 @@ export async function exchangeOAuthCode(
     const userRes = await fetch('https://api.github.com/user', { headers });
     const userJson = (await userRes.json()) as { id?: number; email?: string | null; name?: string; login?: string };
     if (!userRes.ok || !userJson.id) throw new Error('GitHub user lookup failed');
-    let email = userJson.email ?? '';
-    if (!email) {
-      const emailsRes = await fetch('https://api.github.com/user/emails', { headers });
-      if (emailsRes.ok) {
-        const list = (await emailsRes.json()) as Array<{ email: string; primary: boolean; verified: boolean }>;
-        email = (list.find((e) => e.primary && e.verified) ?? list.find((e) => e.verified) ?? list[0])?.email ?? '';
-      }
+    let email = '';
+    const emailsRes = await fetch('https://api.github.com/user/emails', { headers });
+    if (emailsRes.ok) {
+      const list = (await emailsRes.json()) as Array<{ email: string; primary: boolean; verified: boolean }>;
+      email = (list.find((e) => e.primary && e.verified) ?? list.find((e) => e.verified))?.email ?? '';
     }
     if (!email) throw new Error('GitHub account has no verified email address');
     return {
@@ -384,7 +382,14 @@ export async function exchangeOAuthCode(
   const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
     headers: { Authorization: `Bearer ${tokJson.access_token}` },
   });
-  const info = (await infoRes.json()) as { sub?: string; email?: string; name?: string };
-  if (!infoRes.ok || !info.sub || !info.email) throw new Error('Google userinfo lookup failed');
+  const info = (await infoRes.json()) as {
+    sub?: string;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+  };
+  if (!infoRes.ok || !info.sub || !info.email || info.email_verified !== true) {
+    throw new Error('Google account has no verified email address');
+  }
   return { subject: info.sub, email: info.email, name: info.name };
 }

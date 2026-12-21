@@ -67,6 +67,7 @@ function createMockR2(): R2BucketLike {
     async delete(keys: string | string[]) {
       for (const k of Array.isArray(keys) ? keys : [keys]) store.delete(k);
     },
+    size: () => store.size,
   };
 }
 
@@ -233,6 +234,63 @@ describe('@openpeach/platform-cf — All-Cloudflare Workers + D1 + R2 E2E', () =
     expect(served.headers.get('content-security-policy')).toBe(
       'sandbox allow-scripts allow-forms allow-pointer-lock'
     );
+    expect(served.headers.get('x-content-type-options')).toBe('nosniff');
     expect(await served.text()).toContain('Hello CF R2');
+
+    // 9. Security regression: SVG content-type spoofing is ignored & sandboxed with CSP + nosniff
+    const svgB64 = btoa('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    const svgUp = await call('/api/v1/previews/upload', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'SVG Sandbox Test',
+        files: [{ path: 'evil.svg', contentBase64: svgB64, contentType: 'text/html' }],
+      }),
+    });
+    expect(svgUp.status).toBe(201);
+    const { preview: svgPrev } = (await svgUp.json()) as { preview: { id: string } };
+    const svgServed = await call(`/p/${svgPrev.id}/evil.svg`);
+    expect(svgServed.status).toBe(200);
+    expect(svgServed.headers.get('content-type')).toBe('image/svg+xml');
+    expect(svgServed.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(svgServed.headers.get('content-security-policy')).toBe(
+      'sandbox allow-scripts allow-forms allow-pointer-lock'
+    );
+
+    // 10. Upload validation regression: malformed base64 returns 400 (not 500) & writes 0 R2 objects
+    const r2Mock = env.PREVIEWS as ReturnType<typeof createMockR2>;
+    const r2CountBefore = r2Mock.size();
+    const badB64Res = await call('/api/v1/previews/upload', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Bad Upload',
+        files: [
+          { path: 'ok.txt', contentBase64: btoa('ok') },
+          { path: 'bad.txt', contentBase64: '!!!not-valid-base64!!!' },
+        ],
+      }),
+    });
+    expect(badB64Res.status).toBe(400);
+    expect(r2Mock.size()).toBe(r2CountBefore);
+
+    // 11. Webhook privilege escalation regression: `upgrade_plan: "self-hosted"` is ignored
+    const escBody = JSON.stringify({
+      id: 'evt_creem_escalate_1',
+      eventType: 'checkout.completed',
+      object: {
+        product: 'prod_pack30m',
+        metadata: { tenant_id: tenant.id, mac_seconds: '60', upgrade_plan: 'self-hosted' },
+      },
+    });
+    const escSig = await signCreemPayloadForTest(escBody, env.CREEM_WEBHOOK_SECRET!);
+    const escRes = await call('/api/v1/webhooks/creem', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'creem-signature': escSig },
+      body: escBody,
+    });
+    expect(escRes.status).toBe(200);
+    const escJson = (await escRes.json()) as { tenant: { plan: string } };
+    expect(escJson.tenant.plan).not.toBe('self-hosted');
   });
 });
