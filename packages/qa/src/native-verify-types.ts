@@ -228,6 +228,8 @@ export const REMOTE_STREAM_CONTENT_TYPE = 'application/x-ndjson; charset=utf-8' 
 export interface RemoteJobCreateJsonBody {
   contentHash: string;
   request: Omit<NativeVerifyRequest, 'projectDir' | 'outDir'>;
+  /** Optional client-generated job id (`^[a-zA-Z0-9_-]{1,128}$`) so abort during submit can DELETE by id. */
+  jobId?: string;
 }
 
 export interface RemoteJobCreateResponse {

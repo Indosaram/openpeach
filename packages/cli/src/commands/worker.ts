@@ -733,6 +733,7 @@ function sanitizeReportArtifacts(
 }
 
 function normalizeJobCreateBody(raw: unknown): {
+  jobId?: string;
   contentHash: string;
   request: Omit<NativeVerifyRequest, 'projectDir' | 'outDir'>;
 } {
@@ -740,6 +741,15 @@ function normalizeJobCreateBody(raw: unknown): {
     throw new WorkerCommandError('Request body must be a JSON object');
   }
   const obj = raw as Record<string, unknown>;
+  let clientJobId: string | undefined;
+  if (obj.jobId !== undefined) {
+    if (typeof obj.jobId !== 'string' || !JOB_ID_RE.test(obj.jobId)) {
+      throw new WorkerCommandError(
+        'Invalid jobId: must be 1-128 characters matching /^[a-zA-Z0-9_-]+$/',
+      );
+    }
+    clientJobId = obj.jobId;
+  }
   const rawHash =
     typeof obj.contentHash === 'string'
       ? obj.contentHash
@@ -802,7 +812,11 @@ function normalizeJobCreateBody(raw: unknown): {
     timeoutMs: typeof rawReq.timeoutMs === 'number' ? rawReq.timeoutMs : undefined,
   };
 
-  return { contentHash: rawHash, request };
+  return {
+    ...(clientJobId !== undefined ? { jobId: clientJobId } : {}),
+    contentHash: rawHash,
+    request,
+  };
 }
 
 const LOCKFILE_CANDIDATES = [
@@ -1048,9 +1062,35 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
   }
 
   const jobs = new Map<string, WorkerJobRecord>();
+  const cancelledJobTombstones = new Map<string, number>();
+  const MAX_CANCELLED_TOMBSTONES = 4096;
   const pendingQueue: WorkerJobRecord[] = [];
   let activeJobs = 0;
   let stopped = false;
+
+  const pruneCancelledTombstones = (currentNow: number): void => {
+    const tombstoneTtlMs = Math.max(jobRetentionMs, 60_000);
+    for (const [id, recordedAt] of cancelledJobTombstones.entries()) {
+      if (currentNow - recordedAt > tombstoneTtlMs) {
+        cancelledJobTombstones.delete(id);
+      }
+    }
+  };
+
+  const recordCancelledTombstone = (id: string): void => {
+    const currentNow = nowFn();
+    pruneCancelledTombstones(currentNow);
+    if (
+      !cancelledJobTombstones.has(id) &&
+      cancelledJobTombstones.size >= MAX_CANCELLED_TOMBSTONES
+    ) {
+      const oldest = cancelledJobTombstones.keys().next().value;
+      if (oldest !== undefined) {
+        cancelledJobTombstones.delete(oldest);
+      }
+    }
+    cancelledJobTombstones.set(id, currentNow);
+  };
 
   const safeRedact = (msg: string): string => {
     let out = redactSecret(msg, token);
@@ -1114,6 +1154,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
 
   const pruneExpiredJobs = (): void => {
     const currentNow = nowFn();
+    pruneCancelledTombstones(currentNow);
     for (const [jobId, job] of jobs.entries()) {
       if (
         isTerminalStatus(job.status) &&
@@ -1470,6 +1511,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
     }
 
     const contentType = (req.headers.get('content-type') ?? '').toLowerCase();
+    let requestedJobId: string | undefined;
     let contentHash = '';
     let requestSpec: Omit<NativeVerifyRequest, 'projectDir' | 'outDir'>;
     let cacheHit = false;
@@ -1487,6 +1529,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
 
       try {
         const parsed = normalizeJobCreateBody(rawBody);
+        requestedJobId = parsed.jobId;
         contentHash = parsed.contentHash;
         requestSpec = parsed.request;
       } catch (err) {
@@ -1555,6 +1598,7 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
 
       try {
         const parsed = normalizeJobCreateBody(rawMeta);
+        requestedJobId = parsed.jobId;
         contentHash = parsed.contentHash;
         requestSpec = parsed.request;
       } catch (err) {
@@ -1710,7 +1754,38 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       };
     }
 
-    const jobId = `job_${Date.now().toString(36)}_${randomBytes(6).toString('hex')}`;
+    if (requestedJobId !== undefined) {
+      if (cancelledJobTombstones.has(requestedJobId)) {
+        cancelledJobTombstones.delete(requestedJobId);
+        cacheManager.unpin(contentHash);
+        return {
+          ok: false,
+          response: jsonResponse(
+            {
+              error: 'Conflict: job was already cancelled by client',
+              code: 'JOB_CANCELLED',
+            },
+            409,
+          ),
+        };
+      }
+      if (jobs.has(requestedJobId)) {
+        cacheManager.unpin(contentHash);
+        return {
+          ok: false,
+          response: jsonResponse(
+            {
+              error: 'Conflict: jobId already exists',
+              code: 'DUPLICATE_JOB_ID',
+            },
+            409,
+          ),
+        };
+      }
+    }
+
+    const jobId =
+      requestedJobId ?? `job_${Date.now().toString(36)}_${randomBytes(6).toString('hex')}`;
     const artifactsDir = path.join(cacheManager.jobsDir, jobId, 'artifacts');
     fs.mkdirSync(artifactsDir, { recursive: true });
 
@@ -1950,6 +2025,9 @@ export function startWorkerServer(options: WorkerServerOptions): RunningWorkerSe
       }
       const job = jobs.get(jobId);
       if (!job) {
+        if (method === 'DELETE') {
+          recordCancelledTombstone(jobId);
+        }
         return jsonResponse({ error: 'Not Found: job does not exist' }, 404);
       }
 
