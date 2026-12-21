@@ -33,13 +33,24 @@ static ALLOC_STATE: SyncAllocState = SyncAllocState(UnsafeCell::new(AllocState {
 }));
 
 #[inline]
-fn align_up(value: usize, align: usize) -> usize {
-    (value.saturating_add(align - 1)) & !(align - 1)
+fn checked_align_up(value: usize, align: usize) -> Option<usize> {
+    if !align.is_power_of_two() {
+        return None;
+    }
+    let mask = align - 1;
+    value.checked_add(mask).map(|v| v & !mask)
 }
 
 #[inline]
-fn normalized_alloc_size(size: usize) -> usize {
-    align_up(size.max(size_of::<FreeNode>()), ALIGN)
+fn normalized_alloc_size(size: usize) -> Option<usize> {
+    checked_align_up(size.max(size_of::<FreeNode>()), ALIGN)
+}
+
+#[inline]
+fn pages_needed_for_alloc(alloc_size: usize) -> Option<usize> {
+    alloc_size
+        .checked_add(WASM_PAGE_SIZE - 1)
+        .map(|n| n / WASM_PAGE_SIZE)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -56,7 +67,10 @@ pub extern "C" fn op_wasm_alloc(size: usize) -> *mut u8 {
         return ptr::null_mut();
     }
 
-    let alloc_size = normalized_alloc_size(size);
+    let alloc_size = match normalized_alloc_size(size) {
+        Some(n) => n,
+        None => return ptr::null_mut(),
+    };
 
     unsafe {
         let state = &mut *ALLOC_STATE.0.get();
@@ -84,28 +98,50 @@ pub extern "C" fn op_wasm_alloc(size: usize) -> *mut u8 {
         }
 
         // 2. Bump-allocate from current grown arena, growing linear memory if needed.
-        let aligned_pos = align_up(state.heap_pos, ALIGN);
-        if aligned_pos.saturating_add(alloc_size) <= state.heap_end {
-            state.heap_pos = aligned_pos + alloc_size;
-            return aligned_pos as *mut u8;
+        if let Some(aligned_pos) = checked_align_up(state.heap_pos, ALIGN) {
+            if aligned_pos
+                .checked_add(alloc_size)
+                .is_some_and(|end| end <= state.heap_end)
+            {
+                state.heap_pos = aligned_pos + alloc_size;
+                return aligned_pos as *mut u8;
+            }
         }
 
         #[cfg(target_arch = "wasm32")]
         {
-            let pages_needed = (alloc_size + WASM_PAGE_SIZE - 1) / WASM_PAGE_SIZE;
+            let pages_needed = match pages_needed_for_alloc(alloc_size) {
+                Some(p) => p,
+                None => return ptr::null_mut(),
+            };
             let prev_pages = core::arch::wasm32::memory_grow(0, pages_needed);
             if prev_pages == usize::MAX {
                 return ptr::null_mut();
             }
-            let base = prev_pages * WASM_PAGE_SIZE;
-            state.heap_pos = base + alloc_size;
-            state.heap_end = base + pages_needed * WASM_PAGE_SIZE;
+            let base = match prev_pages.checked_mul(WASM_PAGE_SIZE) {
+                Some(b) => b,
+                None => return ptr::null_mut(),
+            };
+            let grown_bytes = match pages_needed.checked_mul(WASM_PAGE_SIZE) {
+                Some(b) => b,
+                None => return ptr::null_mut(),
+            };
+            let new_pos = match base.checked_add(alloc_size) {
+                Some(p) => p,
+                None => return ptr::null_mut(),
+            };
+            let new_end = match base.checked_add(grown_bytes) {
+                Some(e) => e,
+                None => return ptr::null_mut(),
+            };
+            state.heap_pos = new_pos;
+            state.heap_end = new_end;
             base as *mut u8
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = WASM_PAGE_SIZE;
+            let _ = (WASM_PAGE_SIZE, pages_needed_for_alloc(alloc_size));
             ptr::null_mut()
         }
     }
@@ -118,7 +154,10 @@ pub extern "C" fn op_wasm_dealloc(ptr: *mut u8, size: usize) {
         return;
     }
 
-    let alloc_size = normalized_alloc_size(size);
+    let alloc_size = match normalized_alloc_size(size) {
+        Some(n) => n,
+        None => return,
+    };
     unsafe {
         let state = &mut *ALLOC_STATE.0.get();
         let node = ptr as *mut FreeNode;
@@ -207,8 +246,12 @@ pub extern "C" fn op_wasm_spring_velocity(
 /// `[value, velocity, target, stiffness, damping, mass]`.
 /// Updates `value` (slot 0) and `velocity` (slot 1) in place, bit-identical to
 /// `op_wasm_spring_step` / `op_wasm_spring_velocity`.
+///
+/// # Safety
+/// If `states_ptr` is non-null and `count > 0`, it must be valid for reads and
+/// writes of `count * 6` contiguous `f64` elements and properly aligned.
 #[no_mangle]
-pub extern "C" fn op_wasm_spring_batch(states_ptr: *mut f64, count: usize, dt: f64) {
+pub unsafe extern "C" fn op_wasm_spring_batch(states_ptr: *mut f64, count: usize, dt: f64) {
     if states_ptr.is_null() || count == 0 || !(dt > 0.0) {
         return;
     }
@@ -260,8 +303,12 @@ pub extern "C" fn op_wasm_spring_batch(states_ptr: *mut f64, count: usize, dt: f
 }
 
 /// Computes a deterministic 32-bit FNV-1a hash over `len` bytes at `ptr`.
+///
+/// # Safety
+/// If `ptr` is non-null and `len > 0`, it must be valid for reads of `len`
+/// contiguous bytes.
 #[no_mangle]
-pub extern "C" fn op_wasm_fnv1a(ptr: *const u8, len: usize) -> u32 {
+pub unsafe extern "C" fn op_wasm_fnv1a(ptr: *const u8, len: usize) -> u32 {
     let mut hash = FNV1A_OFFSET_BASIS;
     if ptr.is_null() || len == 0 {
         return hash;
@@ -305,8 +352,12 @@ fn diff_u64_pair(va: u64, vb: u64, threshold: u8) -> u32 {
 /// Compares two tightly-packed RGBA8 buffers (`pixel_count * 4` bytes).
 /// Counts pixels where max(|dR|, |dG|, |dB|, |dA|) > threshold.
 /// Uses a fast 4x `u64` (8-pixel / 32-byte) equality skip before per-channel diffing.
+///
+/// # Safety
+/// If `a_ptr` and `b_ptr` are non-null and `pixel_count > 0`, each must be
+/// valid for reads of `pixel_count * 4` contiguous bytes.
 #[no_mangle]
-pub extern "C" fn op_wasm_rgba_diff(
+pub unsafe extern "C" fn op_wasm_rgba_diff(
     a_ptr: *const u8,
     b_ptr: *const u8,
     pixel_count: usize,
@@ -413,3 +464,285 @@ pub extern "C" fn op_wasm_narrow_ptr64_to_32(ptr64: u64) -> u32 {
     }
 }
 
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn prop_checked_align_up_invariants(value in any::<usize>(), shift in 0u32..usize::BITS) {
+            let align = 1usize << shift;
+            match checked_align_up(value, align) {
+                Some(aligned) => {
+                    prop_assert!(aligned >= value);
+                    prop_assert_eq!(aligned % align, 0);
+                    prop_assert!(aligned - value < align);
+                    if value % align == 0 {
+                        prop_assert_eq!(aligned, value);
+                    }
+                }
+                None => {
+                    prop_assert!(value > usize::MAX - (align - 1));
+                }
+            }
+        }
+
+        #[test]
+        fn prop_checked_align_up_rejects_non_power_of_two(value in any::<usize>(), align in any::<usize>()) {
+            prop_assume!(!align.is_power_of_two());
+            prop_assert_eq!(checked_align_up(value, align), None);
+        }
+
+        #[test]
+        fn prop_pages_needed_invariants(alloc_size in any::<usize>()) {
+            match pages_needed_for_alloc(alloc_size) {
+                Some(pages) => {
+                    let bytes = pages.checked_mul(WASM_PAGE_SIZE).unwrap();
+                    prop_assert!(bytes >= alloc_size);
+                    prop_assert!(bytes - alloc_size < WASM_PAGE_SIZE);
+                }
+                None => {
+                    prop_assert!(alloc_size > usize::MAX - (WASM_PAGE_SIZE - 1));
+                }
+            }
+        }
+
+        #[test]
+        fn prop_compute_spring_and_batch_bit_identical(
+            specs in prop::collection::vec(
+                (
+                    -1000.0f64..1000.0f64,
+                    -1000.0f64..1000.0f64,
+                    -1000.0f64..1000.0f64,
+                    0.0f64..500.0f64,
+                    0.0f64..100.0f64,
+                    -10.0f64..10.0f64,
+                ),
+                1..=8,
+            ),
+            dt in -0.5f64..1.0f64,
+        ) {
+            let mut packed = Vec::with_capacity(specs.len() * 6);
+            let mut expected = Vec::with_capacity(specs.len());
+            for &(v, vel, target, stiffness, damping, mass) in &specs {
+                packed.extend_from_slice(&[v, vel, target, stiffness, damping, mass]);
+                let step_v = op_wasm_spring_step(v, vel, target, dt, stiffness, damping, mass);
+                let step_vel = op_wasm_spring_velocity(v, vel, target, dt, stiffness, damping, mass);
+                let (cv, cvel) = compute_spring(v, vel, target, dt, stiffness, damping, mass);
+                prop_assert_eq!(step_v.to_bits(), cv.to_bits());
+                prop_assert_eq!(step_vel.to_bits(), cvel.to_bits());
+                expected.push((step_v, step_vel));
+            }
+
+            unsafe {
+                op_wasm_spring_batch(packed.as_mut_ptr(), specs.len(), dt);
+            }
+
+            for (i, (ev, evel)) in expected.into_iter().enumerate() {
+                prop_assert_eq!(packed[i * 6].to_bits(), ev.to_bits());
+                prop_assert_eq!(packed[i * 6 + 1].to_bits(), evel.to_bits());
+            }
+        }
+
+        #[test]
+        fn prop_fnv1a_deterministic(bytes in prop::collection::vec(any::<u8>(), 0..=256)) {
+            let h1 = unsafe { op_wasm_fnv1a(bytes.as_ptr(), bytes.len()) };
+            let h2 = unsafe { op_wasm_fnv1a(bytes.as_ptr(), bytes.len()) };
+            prop_assert_eq!(h1, h2);
+
+            let mut expected = FNV1A_OFFSET_BASIS;
+            for &b in &bytes {
+                expected ^= b as u32;
+                expected = expected.wrapping_mul(FNV1A_PRIME);
+            }
+            prop_assert_eq!(h1, expected);
+        }
+
+        #[test]
+        fn prop_rgba_diff_symmetry_identity_bounds(
+            pixel_count in 0usize..=48,
+            threshold in any::<u8>(),
+            a in prop::collection::vec(any::<u8>(), 48 * 4),
+            b in prop::collection::vec(any::<u8>(), 48 * 4),
+        ) {
+            let byte_len = pixel_count * 4;
+            let sa = &a[..byte_len];
+            let sb = &b[..byte_len];
+
+            prop_assert_eq!(unsafe { op_wasm_rgba_diff(sa.as_ptr(), sa.as_ptr(), pixel_count, threshold) }, 0);
+            let ab = unsafe { op_wasm_rgba_diff(sa.as_ptr(), sb.as_ptr(), pixel_count, threshold) };
+            let ba = unsafe { op_wasm_rgba_diff(sb.as_ptr(), sa.as_ptr(), pixel_count, threshold) };
+            prop_assert_eq!(ab, ba);
+            prop_assert!(ab <= pixel_count as u32);
+
+            let mut ref_diff = 0u32;
+            for i in 0..pixel_count {
+                let off = i * 4;
+                let dr = sa[off].abs_diff(sb[off]);
+                let dg = sa[off + 1].abs_diff(sb[off + 1]);
+                let db = sa[off + 2].abs_diff(sb[off + 2]);
+                let da = sa[off + 3].abs_diff(sb[off + 3]);
+                if dr.max(dg).max(db).max(da) > threshold {
+                    ref_diff += 1;
+                }
+            }
+            prop_assert_eq!(ab, ref_diff);
+        }
+
+        #[test]
+        fn prop_int64_shl_semantics(val in any::<i64>(), shift in any::<i64>()) {
+            let out = op_wasm_int64_shl(val, shift);
+            if !(0..64).contains(&shift) {
+                prop_assert_eq!(out, 0);
+            } else {
+                prop_assert_eq!(out, val.wrapping_shl(shift as u32));
+            }
+        }
+
+        #[test]
+        fn prop_narrow_ptr64_to_32_bounds(ptr64 in any::<u64>()) {
+            let out = op_wasm_narrow_ptr64_to_32(ptr64);
+            if ptr64 > u32::MAX as u64 {
+                prop_assert_eq!(out, 0);
+            } else {
+                prop_assert_eq!(out as u64, ptr64);
+            }
+        }
+    }
+
+    #[test]
+    fn alloc_and_dealloc_overflow_guard() {
+        assert!(op_wasm_alloc(0).is_null());
+        assert!(op_wasm_alloc(usize::MAX).is_null());
+        assert!(op_wasm_alloc(usize::MAX - (ALIGN - 2)).is_null());
+        assert_eq!(normalized_alloc_size(usize::MAX), None);
+
+        // Guarded dealloc must return early without corrupting the buffer or free list.
+        let mut sentinel = [0xAAu8; 32];
+        op_wasm_dealloc(sentinel.as_mut_ptr(), usize::MAX);
+        assert_eq!(sentinel, [0xAAu8; 32]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_checked_align_up() {
+        let value: usize = kani::any();
+        let shift: u32 = kani::any();
+        kani::assume(shift < usize::BITS);
+        let align = 1usize << shift;
+
+        match checked_align_up(value, align) {
+            Some(aligned) => {
+                assert!(aligned >= value);
+                assert!(aligned % align == 0);
+                assert!(aligned - value < align);
+            }
+            None => {
+                assert!(value > usize::MAX - (align - 1));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_checked_align_up_non_power_of_two() {
+        let value: usize = kani::any();
+        assert!(checked_align_up(value, 0).is_none());
+        assert!(checked_align_up(value, 3).is_none());
+        assert!(checked_align_up(value, 6).is_none());
+    }
+
+    #[kani::proof]
+    fn proof_pages_needed_for_alloc() {
+        let alloc_size: usize = kani::any();
+        match pages_needed_for_alloc(alloc_size) {
+            Some(pages) => {
+                let bytes = pages.checked_mul(WASM_PAGE_SIZE).unwrap();
+                assert!(bytes >= alloc_size);
+                assert!(bytes - alloc_size < WASM_PAGE_SIZE);
+            }
+            None => {
+                assert!(alloc_size > usize::MAX - (WASM_PAGE_SIZE - 1));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_op_wasm_int64_shl() {
+        let val: i64 = kani::any();
+        let shift: i64 = kani::any();
+        let out = op_wasm_int64_shl(val, shift);
+        if shift < 0 || shift >= 64 {
+            assert_eq!(out, 0);
+        } else {
+            assert_eq!(out, val.wrapping_shl(shift as u32));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_op_wasm_narrow_ptr64_to_32() {
+        let ptr64: u64 = kani::any();
+        let out = op_wasm_narrow_ptr64_to_32(ptr64);
+        if ptr64 > u32::MAX as u64 {
+            assert_eq!(out, 0);
+        } else {
+            assert_eq!(out as u64, ptr64);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_pixel_exceeds_threshold_and_diff_u64_pair() {
+        let va: u64 = kani::any();
+        let vb: u64 = kani::any();
+        let threshold: u8 = kani::any();
+
+        assert_eq!(diff_u64_pair(va, va, threshold), 0);
+        let ab = diff_u64_pair(va, vb, threshold);
+        let ba = diff_u64_pair(vb, va, threshold);
+        assert_eq!(ab, ba);
+        assert!(ab <= 2);
+
+        let pa = va as u32;
+        let pb = vb as u32;
+        assert!(!pixel_exceeds_threshold(pa, pa, threshold));
+        assert_eq!(
+            pixel_exceeds_threshold(pa, pb, threshold),
+            pixel_exceeds_threshold(pb, pa, threshold)
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_op_wasm_rgba_diff_identity_bounded() {
+        let a: [u8; 36] = kani::any();
+        let pixel_count: usize = kani::any();
+        let threshold: u8 = kani::any();
+        kani::assume((1..=9).contains(&pixel_count));
+
+        assert_eq!(
+            unsafe { op_wasm_rgba_diff(a.as_ptr(), a.as_ptr(), pixel_count, threshold) },
+            0
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_op_wasm_rgba_diff_bounded() {
+        let a: [u8; 36] = kani::any();
+        let b: [u8; 36] = kani::any();
+        let pixel_count: usize = kani::any();
+        let threshold: u8 = kani::any();
+        kani::assume((1..=9).contains(&pixel_count));
+
+        // Proves memory safety (no OOB/overflow/UB across 32-byte, 8-byte, and tail paths)
+        // and result bound <= pixel_count. Full symmetry is proved exhaustively for every
+        // u64 pair in proof_pixel_exceeds_threshold_and_diff_u64_pair.
+        let ab = unsafe { op_wasm_rgba_diff(a.as_ptr(), b.as_ptr(), pixel_count, threshold) };
+        assert!(ab <= pixel_count as u32);
+    }
+}
