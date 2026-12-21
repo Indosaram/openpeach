@@ -34,6 +34,8 @@ All hosted previews at `/p/<id>/` are isolated by default via:
 
 ## 2. Fly.io Deployment
 
+`deploy/fly.toml` and `Dockerfile` run `packages/platform/src/cli.ts` on port `4800` with healthcheck `GET /healthz`, persistent volume `/data` (`OPENPEACH_PLATFORM_DATA_DIR=/data`), and `min_machines_running = 1` (single-node SQLite — do not scale horizontally beyond 1 machine while using local SQLite).
+
 ```bash
 fly launch --config deploy/fly.toml --no-deploy
 fly secrets set \
@@ -41,9 +43,30 @@ fly secrets set \
   OPENPEACH_WORKER_URL="https://worker.internal" \
   OPENPEACH_WORKER_TOKEN="..." \
   STRIPE_SECRET_KEY="sk_live_..." \
-  STRIPE_WEBHOOK_SECRET="whsec_..."
+  STRIPE_WEBHOOK_SECRET="whsec_..." \
+  LITESTREAM_REPLICA_URL="s3://your-bucket.<account-id>.r2.cloudflarestorage.com/openpeach-platform" \
+  LITESTREAM_ACCESS_KEY_ID="..." \
+  LITESTREAM_SECRET_ACCESS_KEY="..."
 fly deploy --config deploy/fly.toml
 ```
+
+### Continuous SQLite Backup & Restore (Litestream)
+
+`PlatformStore` persists state in `/data/platform.sqlite` using `PRAGMA journal_mode = WAL`. `deploy/litestream.yml` continuously replicates `/data/platform.sqlite` to AWS S3 or Cloudflare R2 (1s WAL sync, 24h snapshots, 7-day retention).
+
+Run the replicator alongside the platform process (or in a sidecar/entrypoint wrapper with `litestream` installed):
+
+```bash
+litestream replicate -config deploy/litestream.yml
+```
+
+To restore `/data/platform.sqlite` onto a fresh `/data` volume after volume loss (stop the platform server first):
+
+```bash
+litestream restore -config deploy/litestream.yml -if-db-not-exists /data/platform.sqlite
+```
+
+For point-in-time recovery, pass `-timestamp <RFC3339>` to `litestream restore`. Always keep `OPENPEACH_PLATFORM_MASTER_KEY` backed up separately — encrypted tenant Apple `.p8` keys inside `platform.sqlite` cannot be decrypted without it.
 
 ## 3. OAuth & Stripe Webhook Endpoints
 
