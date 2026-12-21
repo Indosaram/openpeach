@@ -54,6 +54,7 @@ import { iosSystemTextBoxHeight } from './ios-system-font.ts';
 import {
   composeNodeTransform,
   computeLayout,
+  getTextMeasurer,
   getVisualRectWithAncestors,
   normalizeVectorDrawList,
   setTextMeasurer,
@@ -67,6 +68,7 @@ import {
   type Rect,
   type SceneNodeInput,
   type TextLineMetric,
+  type TextMeasurer,
   type TextMetrics,
   type VectorDrawList,
   type VectorDrawOp,
@@ -685,20 +687,42 @@ export async function computeCaretXWithSkia(
   }
 }
 
+interface SkiaMeasurerScope {
+  measurer: TextMeasurer;
+  previous: TextMeasurer | null;
+  installs: number;
+}
+
+let skiaMeasurerScope: SkiaMeasurerScope | null = null;
+
 /**
  * Initializes CanvasKit + system fonts and installs real Skia text measurement
  * into `packages/core/src/scene.ts` so `measureText` and `computeLayout` use real font metrics.
- * Returns a cleanup function that restores the default text measurer.
+ * Returns a cleanup function. Overlapping installs share one measurer; the last cleanup
+ * restores the measurer that was active before the first install, unless another caller
+ * has replaced the Skia measurer in the meantime.
  */
 export async function installSkiaTextMeasurer(): Promise<() => void> {
   const ck = await getCanvasKit();
   initFontProvider(ck);
-  setTextMeasurer((text, style, maxWidth) => {
-    const { fontProvider } = initFontProvider(ck);
-    return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth);
-  });
+  if (!skiaMeasurerScope || getTextMeasurer() !== skiaMeasurerScope.measurer) {
+    const measurer: TextMeasurer = (text, style, maxWidth) => {
+      const { fontProvider } = initFontProvider(ck);
+      return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth);
+    };
+    skiaMeasurerScope = { measurer, previous: getTextMeasurer(), installs: 0 };
+    setTextMeasurer(measurer);
+  }
+  const scope = skiaMeasurerScope;
+  scope.installs++;
+  let restored = false;
   return () => {
-    setTextMeasurer(null);
+    if (restored || skiaMeasurerScope !== scope) return;
+    restored = true;
+    scope.installs--;
+    if (scope.installs > 0) return;
+    skiaMeasurerScope = null;
+    if (getTextMeasurer() === scope.measurer) setTextMeasurer(scope.previous);
   };
 }
 
