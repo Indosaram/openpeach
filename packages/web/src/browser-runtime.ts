@@ -137,6 +137,7 @@ import {
   resetMockBridgeBus,
   type BridgePermissionKey,
   type ImagePickerAsset,
+  type MockBridgeState,
 } from '../../react-native/src/runtime/mock-bus.ts';
 import {
   AsyncStorage,
@@ -3648,7 +3649,7 @@ export async function createBrowserC3DemoRuntime(options?: {
   });
 
   // 4. Subscribe to MockBridgeBus state changes (permissions, location, mock photo selection)
-  const unsubBus = mockBridgeBus.subscribe((busState) => {
+  const onBusState = (busState: MockBridgeState) => {
     if (disposed) return;
     if (busState.permissions.location !== locationPermission) {
       void syncLocationPermissionFromBus(busState.permissions.location);
@@ -3672,7 +3673,9 @@ export async function createBrowserC3DemoRuntime(options?: {
       lastSeenBusImageUri = firstImg.uri;
       void pickPhotoViaBridge();
     }
-  });
+  };
+  const unsubBus = mockBridgeBus.subscribe(onBusState);
+  onBusState(mockBridgeBus.getState());
 
   function buildScene(): SceneNodeInput {
     const tokens = getThemeTokens(theme.colorScheme);
