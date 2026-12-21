@@ -500,7 +500,9 @@ class IndexedDBDriver implements StorageDriver {
     mode: IDBTransactionMode,
     op: (store: IDBObjectStore) => IDBRequest<T>
   ): Promise<{ ok: true; value: T } | { ok: false }> {
+    const generation = this.generation;
     const db = await this.openDB();
+    if (generation !== this.generation) return this.runTx(ns, mode, op);
     if (!db) return { ok: false };
     return new Promise((resolve) => {
       let settled = false;
