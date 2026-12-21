@@ -2876,32 +2876,43 @@ function renderFrame(frameNumber = 0, options = {}) {
 // ---------------------------------------------------------------------------
 // 5. Worker Message Bus
 // ---------------------------------------------------------------------------
+let initGeneration = 0;
+
 self.onmessage = async (event) => {
   const msg = event.data;
   if (!msg || typeof msg !== 'object') return;
 
   if (msg.type === 'init') {
-    canvas = msg.canvas;
+    const myGen = ++initGeneration;
+    const targetCanvas = msg.canvas;
+    canvas = targetCanvas;
     logicalWidth = msg.width || 393;
     logicalHeight = msg.height || 852;
     dpr = msg.dpr || 1;
     assetBaseUrl = normalizeBaseUrl(msg.baseUrl);
     assetOverrides = msg.assets && typeof msg.assets === 'object' ? msg.assets : null;
-    canvas.width = Math.round(logicalWidth * dpr);
-    canvas.height = Math.round(logicalHeight * dpr);
+    targetCanvas.width = Math.round(logicalWidth * dpr);
+    targetCanvas.height = Math.round(logicalHeight * dpr);
 
     // Load wasm32 spring physics engine first
     await loadWasmEngine();
+    if (myGen !== initGeneration) return;
 
     // Primary: Real Skia / CanvasKit WASM rendering pipeline
-    const skiaReady = await initSkia(canvas);
+    const skiaReady = await initSkia(targetCanvas);
+    if (myGen !== initGeneration) {
+      detachWebGLContextListeners();
+      teardownSkiaResources({ includeFontProvider: false });
+      return;
+    }
     if (!skiaReady) {
       // Fallback: WebGPU -> OffscreenCanvas 2D
-      const gpuReady = await initWebGPU(canvas);
+      const gpuReady = await initWebGPU(targetCanvas);
+      if (myGen !== initGeneration) return;
       if (!gpuReady) {
-        ctx = canvas.getContext('2d');
+        ctx = targetCanvas.getContext('2d');
         if (typeof OffscreenCanvas !== 'undefined') {
-          backdropCanvas = new OffscreenCanvas(canvas.width, canvas.height);
+          backdropCanvas = new OffscreenCanvas(targetCanvas.width, targetCanvas.height);
           backdropCtx = backdropCanvas.getContext('2d');
         }
         backendName = wasmLoaded
@@ -2910,6 +2921,7 @@ self.onmessage = async (event) => {
       }
     }
 
+    if (myGen !== initGeneration) return;
     self.postMessage({
       type: 'ready',
       backend: backendName,
@@ -2974,8 +2986,13 @@ self.onmessage = async (event) => {
   }
 
   if (msg.type === 'dispose') {
+    initGeneration += 1;
     detachWebGLContextListeners();
     teardownSkiaResources({ includeFontProvider: msg.includeFontProvider === true });
+    canvas = null;
+    ctx = null;
+    backdropCanvas = null;
+    backdropCtx = null;
     self.postMessage({
       type: 'disposed',
       liveHandleCount: getLiveHandleCount(),

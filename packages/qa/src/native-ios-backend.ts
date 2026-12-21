@@ -168,7 +168,6 @@ export class DefaultProcessRunner implements ProcessRunner {
       let timedOut = false;
       let aborted = false;
       let settled = false;
-      let killTimer: ReturnType<typeof setTimeout> | null = null;
       let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
       let terminating = false;
 
@@ -176,7 +175,9 @@ export class DefaultProcessRunner implements ProcessRunner {
         if (terminating || settled) return;
         terminating = true;
         killProcessGroup(child.pid, 'SIGTERM');
-        killTimer = setTimeout(() => {
+        // Never cleared on close: detached process-group members that ignore SIGTERM
+        // can outlive the leader, so the SIGKILL fallback must still reach the group.
+        const killTimer = setTimeout(() => {
           killProcessGroup(child.pid, 'SIGKILL');
         }, SIGKILL_FALLBACK_DELAY_MS);
         killTimer.unref?.();
@@ -191,10 +192,6 @@ export class DefaultProcessRunner implements ProcessRunner {
         if (timeoutTimer) {
           clearTimeout(timeoutTimer);
           timeoutTimer = null;
-        }
-        if (killTimer) {
-          clearTimeout(killTimer);
-          killTimer = null;
         }
         if (opts.signal) {
           opts.signal.removeEventListener('abort', onAbort);
@@ -804,6 +801,8 @@ export class WarmSimulatorPool {
   private readonly runner: ProcessRunner;
   private readonly locks = new Map<string, UdidLockState>();
   private readonly warmBootedUdids = new Set<string>();
+  private readonly warmBootedGen = new Map<string, number>();
+  private bootGeneration = 0;
 
   constructor(runner: ProcessRunner = defaultProcessRunner) {
     this.runner = runner;
@@ -817,6 +816,7 @@ export class WarmSimulatorPool {
     preferredNameOrUdid?: string,
     opts: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<SimDevice> {
+    const listStartGen = this.bootGeneration;
     const listed = await this.runner.run('xcrun', ['simctl', 'list', 'devices', '-j'], {
       timeoutMs: opts.timeoutMs ?? 15_000,
       signal: opts.signal,
@@ -907,14 +907,24 @@ export class WarmSimulatorPool {
       throw new Error('WarmSimulatorPool: failed to select an iOS simulator');
     }
     for (const candidate of availableDevices) {
-      if (candidate.state !== 'Booted') {
+      const bootedGen = this.warmBootedGen.get(candidate.udid) ?? 0;
+      if (
+        candidate.state !== 'Booted' &&
+        !this.locks.get(candidate.udid)?.locked &&
+        bootedGen <= listStartGen
+      ) {
         this.warmBootedUdids.delete(candidate.udid);
+        this.warmBootedGen.delete(candidate.udid);
       }
     }
     return selected;
   }
 
   private acquireUdidLock(udid: string, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) {
+      return Promise.reject(new Error(`Aborted while waiting for simulator lease (${udid})`));
+    }
+
     let state = this.locks.get(udid);
     if (!state) {
       state = { locked: false, waiters: [] };
@@ -924,10 +934,6 @@ export class WarmSimulatorPool {
     if (!state.locked) {
       state.locked = true;
       return Promise.resolve(false);
-    }
-
-    if (signal?.aborted) {
-      return Promise.reject(new Error(`Aborted while waiting for simulator lease (${udid})`));
     }
 
     return new Promise<boolean>((resolve, reject) => {
@@ -973,12 +979,15 @@ export class WarmSimulatorPool {
     preferredNameOrUdid?: string,
     opts: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<SimulatorLease> {
+    const selectStartGen = this.bootGeneration;
     const selected = await this.selectDevice(preferredNameOrUdid, opts);
     const waitedOnLock = await this.acquireUdidLock(selected.udid, opts.signal);
 
     let device = selected;
+    const bootedAfterSelectStart = (this.warmBootedGen.get(device.udid) ?? 0) > selectStartGen;
     const reusedWarm =
-      device.state === 'Booted' || (waitedOnLock && this.warmBootedUdids.has(device.udid));
+      device.state === 'Booted' ||
+      ((waitedOnLock || bootedAfterSelectStart) && this.warmBootedUdids.has(device.udid));
     if (reusedWarm && device.state !== 'Booted') {
       device = { ...device, state: 'Booted' };
     }
@@ -1014,6 +1023,8 @@ export class WarmSimulatorPool {
         device = { ...device, state: 'Booted' };
       }
       this.warmBootedUdids.add(device.udid);
+      this.bootGeneration += 1;
+      this.warmBootedGen.set(device.udid, this.bootGeneration);
     } catch (err) {
       this.releaseUdidLock(selected.udid);
       throw err;

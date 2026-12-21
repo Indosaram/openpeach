@@ -1460,16 +1460,23 @@ export function parallel(
   config?: { stopTogether?: boolean } | null
 ): CompositeAnimation {
   let doneCount = 0;
+  let runId = 0;
   const hasEnded: Record<number, boolean> = {};
   const stopTogether = !(config && config.stopTogether === false);
   const result: CompositeAnimation = {
     start(callback) {
-      if (doneCount === animations.length) {
+      const currentRun = ++runId;
+      doneCount = 0;
+      for (let i = 0; i < animations.length; i++) {
+        hasEnded[i] = false;
+      }
+      if (animations.length === 0) {
         callback?.({ finished: true });
         return;
       }
       animations.forEach((animation, idx) => {
         const cb = (endResult: EndResult) => {
+          if (currentRun !== runId || hasEnded[idx]) return;
           hasEnded[idx] = true;
           doneCount++;
           if (doneCount === animations.length) {
@@ -1490,10 +1497,11 @@ export function parallel(
       });
     },
     reset() {
+      runId++;
+      doneCount = 0;
       animations.forEach((animation, idx) => {
         animation?.reset();
         hasEnded[idx] = false;
-        doneCount = 0;
       });
     },
     _startNativeLoop() {
@@ -1516,9 +1524,14 @@ export function loop(
 ): CompositeAnimation {
   let isFinished = false;
   let iterationsSoFar = 0;
+  let runId = 0;
   return {
     start(callback) {
+      const currentRun = ++runId;
+      isFinished = false;
+      iterationsSoFar = 0;
       const restart = (result: EndResult = { finished: true }) => {
+        if (currentRun !== runId) return;
         if (isFinished || iterationsSoFar === iterations || result.finished === false) {
           callback?.(result);
         } else {
@@ -1535,6 +1548,7 @@ export function loop(
       animation.stop();
     },
     reset() {
+      runId++;
       iterationsSoFar = 0;
       isFinished = false;
       animation.reset();
