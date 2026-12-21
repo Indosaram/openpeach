@@ -2,7 +2,7 @@
  * @openpeach/cli — 2-Tier GitHub Actions CI Generator (`openpeach init-ci`)
  *
  * Generates a 2-tier GitHub Actions workflow for user projects:
- *   - Tier 1 (`ubuntu-latest`): Bun-only Zero-VM checks (`bunx openpeach test` + `bunx openpeach build`)
+ *   - Tier 1 (`ubuntu-latest`): Bun-only Zero-VM checks (`bunx @openpeach/cli test` + `bunx @openpeach/cli build`)
  *   - Tier 2 (Native iOS Verification & optional `.ipa` release):
  *       - `xenoci` (default): `runs-on: xenoci` (Mac mini M4, optional managed sponsor)
  *       - `byo`: `runs-on: ubuntu-latest` delegating to a BYO `openpeach worker` via secrets
@@ -329,7 +329,7 @@ function buildPublishPreviewStepLines(targetDir: string): string[] {
     `          OP_DIST_DIR: ${resolvedDistDir}`,
     '        run: |',
     '          if [ -z "$OPENPEACH_PREVIEW_BUCKET" ]; then exit 0; fi',
-    '          bunx openpeach share "$OP_DIST_DIR" --upload r2 --bucket "$OPENPEACH_PREVIEW_BUCKET" --endpoint "$OPENPEACH_PREVIEW_ENDPOINT" --public-url "$OPENPEACH_PREVIEW_PUBLIC_URL" --update-manifest --project "$OP_REPO_NAME" --branch "$OP_BRANCH_NAME" --commit "$OP_COMMIT_SHA"',
+    '          bunx @openpeach/cli share "$OP_DIST_DIR" --upload r2 --bucket "$OPENPEACH_PREVIEW_BUCKET" --endpoint "$OPENPEACH_PREVIEW_ENDPOINT" --public-url "$OPENPEACH_PREVIEW_PUBLIC_URL" --update-manifest --project "$OP_REPO_NAME" --branch "$OP_BRANCH_NAME" --commit "$OP_COMMIT_SHA"',
   ];
 }
 
@@ -355,7 +355,7 @@ function buildTier2JobLines(provider: InitCiProvider, targetDir: string): string
       '        env:',
       "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
       "          OP_BACKEND: ${{ inputs.backend || 'local' }}",
-      `        run: bunx openpeach verify ${targetDir} --native --backend "$OP_BACKEND" --device "$OP_DEVICE" --pr-comment .openpeach-verify/pr.md`,
+      `        run: bunx @openpeach/cli verify ${targetDir} --native --backend "$OP_BACKEND" --device "$OP_DEVICE" --pr-comment .openpeach-verify/pr.md`,
       '',
       '      - name: Upload verification artifacts',
       '        if: always()',
@@ -385,7 +385,7 @@ function buildTier2JobLines(provider: InitCiProvider, targetDir: string): string
       '        env:',
       "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
       "          OP_BACKEND: ${{ inputs.backend || 'remote' }}",
-      `        run: bunx openpeach verify ${targetDir} --native --backend "$OP_BACKEND" --device "$OP_DEVICE" --remote "${'${{ secrets.OPENPEACH_REMOTE_URL }}'}" --token "${'${{ secrets.OPENPEACH_WORKER_TOKEN }}'}" --pr-comment .openpeach-verify/pr.md`,
+      `        run: bunx @openpeach/cli verify ${targetDir} --native --backend "$OP_BACKEND" --device "$OP_DEVICE" --remote "${'${{ secrets.OPENPEACH_REMOTE_URL }}'}" --token "${'${{ secrets.OPENPEACH_WORKER_TOKEN }}'}" --pr-comment .openpeach-verify/pr.md`,
       '',
       '      - name: Upload verification artifacts',
       '        if: always()',
@@ -414,7 +414,7 @@ function buildTier2JobLines(provider: InitCiProvider, targetDir: string): string
     '        env:',
     "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
     "          OP_BACKEND: ${{ inputs.backend || 'local' }}",
-    `        run: bunx openpeach verify ${targetDir} --native --backend "$OP_BACKEND" --device "$OP_DEVICE" --pr-comment .openpeach-verify/pr.md`,
+    `        run: bunx @openpeach/cli verify ${targetDir} --native --backend "$OP_BACKEND" --device "$OP_DEVICE" --pr-comment .openpeach-verify/pr.md`,
     '',
     '      - name: Upload verification artifacts',
     '        if: always()',
@@ -580,12 +580,12 @@ export function generateWorkflowYaml(options: GenerateWorkflowOptions): string {
     '      - name: Run OpenPeach Zero-VM tests',
     '        env:',
     "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
-    `        run: bunx openpeach test ${targetDir} --device "$OP_DEVICE"`,
+    `        run: bunx @openpeach/cli test ${targetDir} --device "$OP_DEVICE"`,
     '',
     '      - name: Build static preview export',
     '        env:',
     "          OP_DEVICE: ${{ inputs.device || 'iphone-17-pro' }}",
-    `        run: bunx openpeach build ${targetDir} --device "$OP_DEVICE"`,
+    `        run: bunx @openpeach/cli build ${targetDir} --device "$OP_DEVICE"`,
     ...(publishPreview ? buildPublishPreviewStepLines(targetDir) : []),
     '',
     ...buildTier2JobLines(provider, targetDir),
@@ -765,16 +765,16 @@ export function validateGeneratedWorkflowYaml(
       if (!runsOn.includes('ubuntu-latest')) {
         errors.push(`Tier 1 job \`${jobId}\` must run on \`ubuntu-latest\`.`);
       }
-      if (!/bunx\s+openpeach\s+test/.test(combinedText)) {
-        errors.push(`Tier 1 job \`${jobId}\` must run \`bunx openpeach test\`.`);
+      if (!/bunx\s+@openpeach\/cli\s+test/.test(combinedText)) {
+        errors.push(`Tier 1 job \`${jobId}\` must run \`bunx @openpeach/cli test\`.`);
       }
-      if (!/bunx\s+openpeach\s+build/.test(combinedText)) {
-        errors.push(`Tier 1 job \`${jobId}\` must run \`bunx openpeach build\`.`);
+      if (!/bunx\s+@openpeach\/cli\s+build/.test(combinedText)) {
+        errors.push(`Tier 1 job \`${jobId}\` must run \`bunx @openpeach/cli build\`.`);
       }
       if (MACOS_ONLY_TOOL_RE.test(combinedText)) {
         errors.push(`Tier 1 job \`${jobId}\` must never invoke macOS-only tools (\`xcodebuild\`/\`simctl\`).`);
       }
-      if (/bunx\s+openpeach\s+share\b/.test(combinedText) && combinedText.includes('--update-manifest')) {
+      if (/bunx\s+@openpeach\/cli\s+share\b/.test(combinedText) && combinedText.includes('--update-manifest')) {
         hasPublishPreviewStep = true;
       }
     }
@@ -849,7 +849,7 @@ export function validateGeneratedWorkflowYaml(
 
   if (options.publishPreview === true && !hasPublishPreviewStep) {
     errors.push(
-      'Workflow with `publishPreview: true` must include a Tier-1 `bunx openpeach share ... --update-manifest` step.',
+      'Workflow with `publishPreview: true` must include a Tier-1 `bunx @openpeach/cli share ... --update-manifest` step.',
     );
   } else if (options.publishPreview === false && hasPublishPreviewStep) {
     errors.push(
