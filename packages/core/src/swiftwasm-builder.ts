@@ -789,38 +789,63 @@ function isTakeoverGuardStale(guardPath: string): boolean {
 }
 
 /**
- * Replaces a stale lock while holding the `O_EXCL` takeover guard, and only if the lock file
- * is still the exact file (inode and content) observed as stale. Contenders therefore can
- * never both win, and nobody replaces a lock that was freshly created in the meantime.
+ * Takeover guards form a chain of `O_EXCL` files: generation 0 is `<lock>.takeover`, later
+ * generations are `<lock>.takeover.<n>`. A contender skips a generation whose owner is dead
+ * instead of deleting it, so a guard can never be removed from under a live owner.
+ */
+function takeoverGuardPath(lockPath: string, generation: number): string {
+  return generation === 0 ? `${lockPath}.takeover` : `${lockPath}.takeover.${generation}`;
+}
+
+/**
+ * Called only by a contender that has just replaced the stale lock: every other guard holder
+ * observed the replaced lock, so none of them can still act on it.
+ */
+function removeAbandonedTakeoverGuards(lockPath: string): void {
+  const dir = path.dirname(lockPath);
+  const prefix = `${path.basename(lockPath)}.takeover`;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.startsWith(prefix)) continue;
+    const suffix = name.slice(prefix.length);
+    if (suffix !== '' && !/^\.\d+$/.test(suffix)) continue;
+    const guardPath = path.join(dir, name);
+    if (isTakeoverGuardStale(guardPath)) fs.rmSync(guardPath, { force: true });
+  }
+}
+
+/**
+ * Replaces a stale lock while holding a takeover guard, and only if the lock file is still the
+ * exact file (inode and content) observed as stale. Contenders therefore can never both win,
+ * and nobody replaces a lock that was freshly created in the meantime.
  */
 function takeOverStaleLock(
   ctx: LockAttemptContext,
   stale: ObservedLockFile,
   ownLockTmpPath: string
 ): LockAttempt {
-  const guardPath = `${ctx.lockPath}.takeover`;
-  let guardFd: number;
-  try {
-    guardFd = fs.openSync(guardPath, 'wx');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
-    if (isTakeoverGuardStale(guardPath)) {
-      fs.rmSync(guardPath, { force: true });
-      return 'retry';
+  for (let generation = 0; ; generation += 1) {
+    const guardPath = takeoverGuardPath(ctx.lockPath, generation);
+    let guardFd: number;
+    try {
+      guardFd = fs.openSync(guardPath, 'wx');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      if (isTakeoverGuardStale(guardPath)) continue;
+      return 'wait';
     }
-    return 'wait';
-  }
-  try {
-    fs.writeSync(guardFd, JSON.stringify({ pid: process.pid, host: os.hostname() }));
-    fs.closeSync(guardFd);
-    const current = observeLockFile(ctx.lockPath);
-    if (!current) return 'retry';
-    if (current.ino !== stale.ino || current.raw !== stale.raw) return 'retry';
-    if (!isLockHolderStale(current, ctx.staleMs)) return 'wait';
-    fs.renameSync(ownLockTmpPath, ctx.lockPath);
-    return createBuildLockHandle(ctx, true);
-  } finally {
-    fs.rmSync(guardPath, { force: true });
+    try {
+      fs.writeSync(guardFd, JSON.stringify({ pid: process.pid, host: os.hostname() }));
+      fs.closeSync(guardFd);
+      const current = observeLockFile(ctx.lockPath);
+      if (!current) return 'retry';
+      if (current.ino !== stale.ino || current.raw !== stale.raw) return 'retry';
+      if (!isLockHolderStale(current, ctx.staleMs)) return 'wait';
+      fs.renameSync(ownLockTmpPath, ctx.lockPath);
+      removeAbandonedTakeoverGuards(ctx.lockPath);
+      return createBuildLockHandle(ctx, true);
+    } finally {
+      fs.rmSync(guardPath, { force: true });
+    }
   }
 }
 
