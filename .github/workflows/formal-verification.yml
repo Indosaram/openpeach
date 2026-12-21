@@ -1,0 +1,110 @@
+name: Formal Verification
+
+on:
+  pull_request:
+    paths:
+      - 'specs/**'
+      - 'scripts/run-tlc.mjs'
+      - 'scripts/run-kani.mjs'
+      - 'scripts/verify-formal.mjs'
+      - 'packages/platform/src/**'
+      - 'packages/core/src/{swiftwasm-builder,swiftdata-host,overlay-stack,focus-manager,scroll-physics,deferred-sdk}.ts'
+      - 'packages/cli/src/{rebuild-scheduler.ts,commands/share.ts,commands/worker.ts}'
+      - 'packages/streaming/src/**'
+      - 'native/wasm-engine/**'
+      - '.github/workflows/formal-verification.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'specs/**'
+      - 'scripts/run-tlc.mjs'
+      - 'scripts/run-kani.mjs'
+      - 'scripts/verify-formal.mjs'
+      - 'packages/platform/src/**'
+      - 'packages/core/src/{swiftwasm-builder,swiftdata-host,overlay-stack,focus-manager,scroll-physics,deferred-sdk}.ts'
+      - 'packages/cli/src/{rebuild-scheduler.ts,commands/share.ts,commands/worker.ts}'
+      - 'packages/streaming/src/**'
+      - 'native/wasm-engine/**'
+      - '.github/workflows/formal-verification.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: openpeach-formal-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tla-specs:
+    name: Verify TLA+ Specs & Trace Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache TLA+ JARs
+        uses: actions/cache@v4
+        with:
+          path: .cache/tla
+          key: ${{ runner.os }}-tla-${{ hashFiles('scripts/run-tlc.mjs') }}
+
+      - name: Install dependencies (Bun only)
+        run: bun install --frozen-lockfile
+
+      - name: Run TLC model checks
+        run: bun scripts/verify-formal.mjs --only=tla
+
+      - name: Run trace validation checks
+        run: bun scripts/verify-formal.mjs --only=traces
+
+  verify-kani-wasm:
+    name: Verify Rust/WASM Proptest & Kani Proofs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Cargo & Kani installation
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.kani
+            native/wasm-engine/target
+          key: ${{ runner.os }}-kani-${{ hashFiles('native/wasm-engine/Cargo.toml', 'native/wasm-engine/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-kani-
+
+      - name: Install & setup Kani verifier
+        run: |
+          if ! command -v cargo-kani >/dev/null 2>&1; then
+            cargo install --locked kani-verifier
+            cargo kani setup
+          fi
+
+      - name: Run Rust proptest & unit tests
+        run: cargo test --manifest-path native/wasm-engine/Cargo.toml
+
+      - name: Run Kani proofs
+        run: bun scripts/run-kani.mjs

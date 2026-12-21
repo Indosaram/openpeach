@@ -85,7 +85,10 @@ jobs:
             packages/qa/test/manifest-v2-network-replay.test.ts \
             packages/qa/test/pr-comment.test.ts \
             packages/qa/test/qa.test.ts \
-            packages/web/test/mock-panel.test.ts
+            packages/web/test/mock-panel.test.ts \
+            packages/core/test/state-machines.prop.test.ts \
+            packages/platform/test/billing-auth.prop.test.ts \
+            packages/cli/test/rebuild-scheduler.prop.test.ts
 
       - name: Build CLI bundle & verify bun pm pack / bunx openpeach smoke test
         run: |
