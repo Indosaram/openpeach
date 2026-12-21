@@ -91,8 +91,104 @@ export interface StripeConfig {
   }) => Promise<{ id: string; url: string }>;
 }
 
+export interface CreemConfig {
+  apiKey?: string;
+  webhookSecret?: string;
+  testMode?: boolean;
+  /** Map from OpenPeach pack ID (`pack_30m`, `pro_1h`, `scale_5h`) to Creem `prod_...` ID. */
+  productIds?: Partial<Record<string, string>>;
+  checkoutOverride?: (opts: {
+    tenantId: string;
+    pack: BillingPack;
+    productId: string;
+    successUrl: string;
+    customerEmail?: string;
+  }) => Promise<{ id: string; url: string }>;
+}
+
 export function getBillingPack(packId: string): BillingPack | undefined {
   return BILLING_PACKS.find((p) => p.id === packId);
+}
+
+/**
+ * Verifies a Creem `creem-signature` header (HMAC-SHA256 hex digest of raw request body)
+ * using constant-time comparison.
+ */
+export function verifyCreemSignature(
+  rawBody: string,
+  sigHeader: string | null,
+  webhookSecret: string
+): boolean {
+  if (!sigHeader || !webhookSecret) return false;
+  const sig = sigHeader.trim();
+  if (!/^[0-9a-f]{64}$/i.test(sig)) return false;
+  const expectedHex = createHmac('sha256', webhookSecret).update(rawBody, 'utf8').digest('hex');
+  return timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expectedHex, 'hex'));
+}
+
+export function signCreemPayloadForTest(rawBody: string, webhookSecret: string): string {
+  return createHmac('sha256', webhookSecret).update(rawBody, 'utf8').digest('hex');
+}
+
+export async function createCreemCheckoutSession(opts: {
+  creem: CreemConfig;
+  tenantId: string;
+  pack: BillingPack;
+  successUrl: string;
+  customerEmail?: string;
+}): Promise<{ id: string; url: string }> {
+  const productId = opts.creem.productIds?.[opts.pack.id]?.trim() || '';
+  if (opts.creem.checkoutOverride) {
+    return opts.creem.checkoutOverride({
+      tenantId: opts.tenantId,
+      pack: opts.pack,
+      productId: productId || `prod_${opts.pack.id}`,
+      successUrl: opts.successUrl,
+      customerEmail: opts.customerEmail,
+    });
+  }
+  if (!opts.creem.apiKey) {
+    throw new Error('Creem billing is not configured on this server (missing CREEM_API_KEY)');
+  }
+  if (!productId) {
+    throw new Error(
+      `Creem product ID is not configured for pack "${opts.pack.id}" (set CREEM_PRODUCT_${opts.pack.id.toUpperCase()})`
+    );
+  }
+  const isTest = opts.creem.testMode === true || opts.creem.apiKey.startsWith('creem_test_');
+  const apiBase = isTest ? 'https://test-api.creem.io' : 'https://api.creem.io';
+  const payload: Record<string, unknown> = {
+    product_id: productId,
+    request_id: `${opts.tenantId}:${opts.pack.id}:${Date.now()}`,
+    success_url: opts.successUrl,
+    metadata: {
+      tenant_id: opts.tenantId,
+      pack_id: opts.pack.id,
+      mac_seconds: String(opts.pack.macSeconds),
+      ...(opts.pack.upgradePlan ? { upgrade_plan: opts.pack.upgradePlan } : {}),
+    },
+  };
+  if (opts.customerEmail) {
+    payload.customer = { email: opts.customerEmail };
+  }
+  const res = await fetch(`${apiBase}/v1/checkouts`, {
+    method: 'POST',
+    headers: {
+      'x-api-key': opts.creem.apiKey,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  const json = (await res.json()) as {
+    id?: string;
+    checkout_url?: string;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok || !json.id || !json.checkout_url) {
+    throw new Error(json.message ?? json.error ?? `Creem checkout failed (${res.status})`);
+  }
+  return { id: json.id, url: json.checkout_url };
 }
 
 /**

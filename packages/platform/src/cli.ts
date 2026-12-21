@@ -58,12 +58,22 @@ function parseArgs(argv: string[]) {
         ? { clientId: process.env.GOOGLE_CLIENT_ID, clientSecret: process.env.GOOGLE_CLIENT_SECRET }
         : undefined,
   };
+  const creem = {
+    apiKey: process.env.CREEM_API_KEY,
+    webhookSecret: process.env.CREEM_WEBHOOK_SECRET,
+    testMode: process.env.CREEM_TEST_MODE === '1' || process.env.CREEM_TEST_MODE === 'true',
+    productIds: {
+      pack_30m: process.env.CREEM_PRODUCT_PACK_30M,
+      pro_1h: process.env.CREEM_PRODUCT_PRO_1H,
+      scale_5h: process.env.CREEM_PRODUCT_SCALE_5H,
+    },
+  };
   const stripe = {
     secretKey: process.env.STRIPE_SECRET_KEY,
     webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
   };
 
-  return { host, port, mode, dataDir, workerUrl, workerToken, masterKey, previewOrigin, oauth, stripe };
+  return { host, port, mode, dataDir, workerUrl, workerToken, masterKey, previewOrigin, oauth, creem, stripe };
 }
 
 const opts = parseArgs(process.argv.slice(2));

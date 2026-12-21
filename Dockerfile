@@ -3,11 +3,10 @@ FROM oven/bun:1.4-alpine AS base
 WORKDIR /app
 
 COPY package.json bun.lock ./
-COPY packages/cli/package.json packages/cli/package.json
-COPY packages/core/package.json packages/core/package.json
-COPY packages/qa/package.json packages/qa/package.json
-COPY packages/web/package.json packages/web/package.json
+COPY packages/capacitor/package.json packages/capacitor/package.json
+COPY packages/flutter/package.json packages/flutter/package.json
 COPY packages/platform/package.json packages/platform/package.json
+COPY packages/react-native/package.json packages/react-native/package.json
 
 RUN bun install --frozen-lockfile --ignore-scripts
 

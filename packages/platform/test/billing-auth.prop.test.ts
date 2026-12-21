@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import * as fc from 'fast-check';
 import {
+  signCreemPayloadForTest,
   signStripePayloadForTest,
+  verifyCreemSignature,
   verifyStripeSignature,
 } from '../src/billing-auth.ts';
 
@@ -104,6 +106,52 @@ describe('verifyStripeSignature properties (fast-check)', () => {
           expect(verifyStripeSignature(rawBody, signStripePayloadForTest(rawBody, secret, nowSec), '', nowSec)).toBe(false);
         }
       ),
+      { numRuns: NUM_RUNS }
+    );
+  });
+});
+
+describe('verifyCreemSignature properties (fast-check)', () => {
+  const secretArb = fc.string({ minLength: 1, maxLength: 128 });
+  const bodyArb = fc.string({ minLength: 0, maxLength: 512 });
+
+  test('round-trips for arbitrary UTF-8 bodies and secrets', () => {
+    fc.assert(
+      fc.property(bodyArb, secretArb, (rawBody, secret) => {
+        const sig = signCreemPayloadForTest(rawBody, secret);
+        expect(verifyCreemSignature(rawBody, sig, secret)).toBe(true);
+      }),
+      { numRuns: NUM_RUNS }
+    );
+  });
+
+  test('rejects tampered bodies and mismatched secrets', () => {
+    fc.assert(
+      fc.property(bodyArb, bodyArb, secretArb, secretArb, (rawBody, otherBody, secret, wrongSecret) => {
+        const sig = signCreemPayloadForTest(rawBody, secret);
+        if (rawBody !== otherBody) {
+          expect(verifyCreemSignature(otherBody, sig, secret)).toBe(false);
+        }
+        if (secret !== wrongSecret) {
+          expect(verifyCreemSignature(rawBody, sig, wrongSecret)).toBe(false);
+        }
+      }),
+      { numRuns: NUM_RUNS }
+    );
+  });
+
+  test('rejects malformed headers and empty secrets', () => {
+    const malformedArb = fc.oneof(
+      fc.constant(null),
+      fc.constant(''),
+      fc.constant('short'),
+      fc.constant('z'.repeat(64))
+    );
+    fc.assert(
+      fc.property(bodyArb, malformedArb, secretArb, (rawBody, badSig, secret) => {
+        expect(verifyCreemSignature(rawBody, badSig, secret)).toBe(false);
+        expect(verifyCreemSignature(rawBody, signCreemPayloadForTest(rawBody, secret), '')).toBe(false);
+      }),
       { numRuns: NUM_RUNS }
     );
   });

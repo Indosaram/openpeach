@@ -648,7 +648,7 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
 
         <div class="card">
           <div class="space-between">
-            <p class="overline">Plans &amp; Real-iPhone Build Packs (Stripe Billing)</p>
+            <p class="overline">Plans &amp; Real-iPhone Build Packs (Creem / Stripe Billing)</p>
             <span class="caption" id="billingStatusLabel">Outcome-based plans &amp; one-time build top-ups</span>
           </div>
           <div class="banner" id="billingBanner" role="alert"></div>
@@ -1010,9 +1010,11 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
       const data = await res.json();
       const wrap = $('billingPacks');
       wrap.replaceChildren();
-      $('billingStatusLabel').textContent = data.stripeConfigured
-        ? 'Stripe Checkout active'
-        : 'Configure STRIPE_SECRET_KEY to enable live checkout';
+      $('billingStatusLabel').textContent = data.creemConfigured
+        ? 'Creem Checkout active (MoR · Global tax included)'
+        : data.stripeConfigured
+          ? 'Stripe Checkout active'
+          : 'Configure CREEM_API_KEY (or STRIPE_SECRET_KEY) to enable live checkout';
       for (const pack of data.packs || []) {
         const card = document.createElement('div');
         card.className = 'card';
@@ -1290,9 +1292,39 @@ export function renderPlatformConsoleHtml(mode: 'self-hosted' | 'managed'): stri
       if (tok) sessionStorage.setItem(KEY_STORAGE, tok);
       history.replaceState(null, '', window.location.pathname + window.location.search);
     }
+    const urlParams = new URLSearchParams(window.location.search);
+    const billingParam = urlParams.get('billing');
+    const requestedPlan = urlParams.get('plan');
+    if (requestedPlan) {
+      sessionStorage.setItem('openpeach_pending_plan', requestedPlan);
+    }
     initAuthProviders();
     loadBillingPacks();
-    if (sessionStorage.getItem(KEY_STORAGE)) refreshSession();
+    if (sessionStorage.getItem(KEY_STORAGE)) {
+      refreshSession().then(() => {
+        const wantAccount =
+          window.location.hash === '#account' ||
+          billingParam === 'success' ||
+          billingParam === 'cancelled' ||
+          Boolean(sessionStorage.getItem('openpeach_pending_plan'));
+        if (wantAccount) {
+          switchView('account');
+        }
+        if (billingParam === 'success') {
+          showBanner('billingBanner', 'ok', 'Payment completed! Your build credits and plan have been updated.');
+          history.replaceState(null, '', window.location.pathname + '#account');
+        } else if (billingParam === 'cancelled') {
+          showBanner('billingBanner', 'error', 'Checkout was cancelled. No charge was made.');
+          history.replaceState(null, '', window.location.pathname + '#account');
+        } else {
+          const pendingPlan = sessionStorage.getItem('openpeach_pending_plan');
+          if (pendingPlan) {
+            sessionStorage.removeItem('openpeach_pending_plan');
+            showBanner('billingBanner', 'ok', 'Signed in — select your chosen plan below to continue to checkout.');
+          }
+        }
+      });
+    }
   </script>
 </body>
 </html>`;

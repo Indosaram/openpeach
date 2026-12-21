@@ -1132,6 +1132,109 @@
       color: var(--ink-secondary);
     }
 
+    /* Pricing Grid */
+    .pricing-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: var(--space-4);
+    }
+
+    .pricing-card {
+      display: flex;
+      flex-direction: column;
+      padding: 24px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-default);
+      box-shadow: var(--shadow-card);
+      min-width: 0;
+    }
+
+    .pricing-card-featured {
+      border-color: var(--accent-peach);
+      box-shadow: 0 0 0 1px var(--accent-peach-soft), var(--shadow-card);
+    }
+
+    .pricing-price {
+      display: flex;
+      align-items: baseline;
+      gap: 4px;
+      margin: 6px 0 10px;
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      color: var(--ink-primary);
+    }
+
+    .pricing-cycle {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+    }
+
+    .pricing-list {
+      list-style: none;
+      margin: 0 0 var(--space-5);
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--ink-secondary);
+      flex: 1;
+    }
+
+    .pricing-list li::before {
+      content: "✓ ";
+      color: var(--accent-peach);
+      font-weight: 700;
+    }
+
+    .pricing-cta {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 40px;
+      padding: 0 16px;
+      border-radius: var(--radius-md);
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid var(--border-strong);
+      color: var(--ink-primary);
+      background: transparent;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .pricing-cta:hover {
+      background: var(--surface-code);
+      border-color: var(--accent-peach);
+    }
+
+    .pricing-card-featured .pricing-cta {
+      background: var(--accent-peach);
+      border-color: var(--accent-peach);
+      color: #fff;
+    }
+
+    .pricing-card-featured .pricing-cta:hover {
+      filter: brightness(1.06);
+    }
+
+    @media (max-width: 1080px) {
+      .pricing-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      .pricing-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
     /* Quick Start Asymmetric Workflow */
     .steps-asymmetric {
       display: grid;
@@ -1623,6 +1726,7 @@
         <a class="nav-link" href="#why">Why</a>
         <a class="nav-link" href="#showcase">Showcase</a>
         <a class="nav-link" href="#benchmarks">Benchmarks</a>
+        <a class="nav-link" href="#pricing">Pricing</a>
         <a class="nav-link" href="#quickstart">Quick Start</a>
       </nav>
 
@@ -2337,6 +2441,76 @@
       </div>
     </section>
 
+    <!-- Section 3.5: Hosted Platform & Real-iPhone Build Pricing -->
+    <section id="pricing" class="section">
+      <div class="container-wide">
+        <div class="section-head-row">
+          <div class="section-head-copy">
+            <div class="section-kicker">
+              <span class="kicker-dot" aria-hidden="true"></span>
+              <span>Pricing</span>
+            </div>
+            <h2 class="section-h2">Free locally forever. Pay only for hosted PR Hubs &amp; Mac mini M4 builds.</h2>
+            <p class="section-sub">Zero-VM browser previews are MIT-licensed and unlimited locally or self-hosted. Upgrade when you want hosted PR preview URLs, encrypted TestFlight signing, and on-demand real-iPhone M4 builds.</p>
+          </div>
+        </div>
+
+        <div class="pricing-grid">
+          <article class="pricing-card">
+            <div class="step-badge">MIT · Local / Self-Host</div>
+            <h3 class="step-title">Free / OSS</h3>
+            <div class="pricing-price tabular">$0 <span class="pricing-cycle">forever</span></div>
+            <ul class="pricing-list">
+              <li>Unlimited Zero-VM local &amp; CI previews</li>
+              <li><code>bunx @openpeach/cli</code> + MCP agent server</li>
+              <li>Bring-your-own Mac <code>openpeach worker</code></li>
+              <li>Self-hosted single-node platform (Docker/Fly)</li>
+            </ul>
+            <a class="pricing-cta" href="#quickstart">Run Locally</a>
+          </article>
+
+          <article class="pricing-card">
+            <div class="step-badge">One-Time Top-Up</div>
+            <h3 class="step-title">Starter Pack</h3>
+            <div class="pricing-price tabular">$15 <span class="pricing-cycle">one-time</span></div>
+            <ul class="pricing-list">
+              <li>10 on-demand Mac mini M4 builds</li>
+              <li>1,800s metered build credit pool</li>
+              <li>Real-iPhone archives &amp; TestFlight upload</li>
+              <li>Global VAT &amp; invoicing via Creem MoR</li>
+            </ul>
+            <a class="pricing-cta" href="https://openpeach.pages.dev/console?plan=pack_30m#account" rel="noopener">Buy Top-Up</a>
+          </article>
+
+          <article class="pricing-card pricing-card-featured">
+            <div class="step-badge">Most Popular</div>
+            <h3 class="step-title">Pro Plan</h3>
+            <div class="pricing-price tabular">$29 <span class="pricing-cycle">/ month</span></div>
+            <ul class="pricing-list">
+              <li>Unlimited hosted Zero-VM PR Previews</li>
+              <li>20 Mac mini M4 builds/mo (3,600s pool)</li>
+              <li>Encrypted Apple <code>.p8</code> TestFlight signing</li>
+              <li>Team access controls &amp; persistent build cache</li>
+            </ul>
+            <a class="pricing-cta" href="https://openpeach.pages.dev/console?plan=pro_1h#account" rel="noopener">Start Pro</a>
+          </article>
+
+          <article class="pricing-card">
+            <div class="step-badge">Product Teams</div>
+            <h3 class="step-title">Team / Scale</h3>
+            <div class="pricing-price tabular">$99 <span class="pricing-cycle">/ month</span></div>
+            <ul class="pricing-list">
+              <li>Unlimited hosted Zero-VM previews</li>
+              <li>100 Mac mini M4 builds/mo (18,000s pool)</li>
+              <li>Priority M4 worker pool &amp; SSO/audit logs</li>
+              <li>Dedicated <code>PREVIEW_ORIGIN</code> isolation</li>
+            </ul>
+            <a class="pricing-cta" href="https://openpeach.pages.dev/console?plan=scale_5h#account" rel="noopener">Start Team</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
     <!-- Section 4: 3-Step Quick Start -->
     <section id="quickstart" class="section">
       <div class="container-wide">
@@ -2440,6 +2614,7 @@
         <a href="#why">Why</a>
         <a href="#showcase">Showcase</a>
         <a href="#benchmarks">Benchmarks</a>
+        <a href="#pricing">Pricing</a>
         <a href="https://github.com/Indosaram/openpeach/blob/main/docs/ARCHITECTURE.md" rel="noopener">Architecture</a>
         <a href="https://github.com/Indosaram/openpeach" rel="noopener">GitHub</a>
       </nav>

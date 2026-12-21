@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startPlatformServer, type RunningPlatformServer } from '../src/server.ts';
-import { signStripePayloadForTest } from '../src/billing-auth.ts';
+import { signCreemPayloadForTest, signStripePayloadForTest } from '../src/billing-auth.ts';
 import { PlatformJobQueue } from '../src/queue.ts';
 import { PlatformStore } from '../src/store.ts';
 import { startWorkerServer, type RunningWorkerServer } from '../../cli/src/commands/worker.ts';
@@ -828,9 +828,190 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     expect(scale.features?.length).toBeGreaterThanOrEqual(3);
 
     const consoleHtml = await (await fetch(`${platform.url}/`)).text();
-    expect(consoleHtml).toContain('Plans &amp; Real-iPhone Build Packs (Stripe Billing)');
+    expect(consoleHtml).toContain('Plans &amp; Real-iPhone Build Packs (Creem / Stripe Billing)');
     expect(consoleHtml).toContain('pack.includedBuilds');
     expect(consoleHtml).toContain('pack.billingCycle');
     expect(consoleHtml).toContain('pack.features');
+  });
+
+  test('Creem.io checkout & HMAC-SHA256 signed webhooks (checkout.completed + subscription.paid) are idempotent and reject bad signatures', async () => {
+    const dataDir = makeTempDir('openpeach-plat-creem-');
+    const webhookSecret = 'whsec_creem_test_secret_987654';
+    const platform = startPlatformServer({
+      host: '127.0.0.1',
+      port: 0,
+      mode: 'managed',
+      dataDir,
+      masterKey: MASTER_KEY,
+      creem: {
+        apiKey: 'creem_test_key_123',
+        webhookSecret,
+        productIds: {
+          pack_30m: 'prod_starter_topup',
+          pro_1h: 'prod_pro_monthly',
+          scale_5h: 'prod_scale_monthly',
+        },
+        checkoutOverride: async ({ tenantId, pack, productId, successUrl, customerEmail }) => ({
+          id: `ch_creem_${pack.id}_${tenantId}`,
+          url: `https://checkout.creem.io/test/${productId}?email=${encodeURIComponent(customerEmail ?? '')}&success=${encodeURIComponent(successUrl)}`,
+        }),
+      },
+    });
+    platformServers.push(platform);
+
+    const regRes = await fetch(`${platform.url}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'creem-buyer@example.com',
+        password: 'strong-password-123',
+        name: 'Creem Buyer',
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const { apiKey, tenant } = (await regRes.json()) as { apiKey: string; tenant: { id: string } };
+
+    // 1. Billing packs reports Creem as active provider
+    const packsRes = await fetch(`${platform.url}/api/v1/billing/packs`);
+    const packsBody = (await packsRes.json()) as {
+      billingProvider: string;
+      creemConfigured: boolean;
+      stripeConfigured: boolean;
+    };
+    expect(packsBody.billingProvider).toBe('creem');
+    expect(packsBody.creemConfigured).toBe(true);
+    expect(packsBody.stripeConfigured).toBe(false);
+
+    // 2. Checkout routes through Creem
+    const checkoutRes = await fetch(`${platform.url}/api/v1/billing/checkout`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${apiKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ packId: 'pro_1h' }),
+    });
+    expect(checkoutRes.status).toBe(200);
+    const checkoutBody = (await checkoutRes.json()) as {
+      provider: string;
+      checkoutId: string;
+      checkoutUrl: string;
+    };
+    expect(checkoutBody.provider).toBe('creem');
+    expect(checkoutBody.checkoutId).toBe(`ch_creem_pro_1h_${tenant.id}`);
+    expect(checkoutBody.checkoutUrl).toContain('https://checkout.creem.io/test/prod_pro_monthly');
+    expect(checkoutBody.checkoutUrl).toContain('email=creem-buyer%40example.com');
+
+    // 3. Invalid signature rejected
+    const badRes = await fetch(`${platform.url}/api/v1/webhooks/creem`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'creem-signature': '0'.repeat(64),
+      },
+      body: JSON.stringify({ id: 'evt_bad', eventType: 'checkout.completed' }),
+    });
+    expect(badRes.status).toBe(400);
+
+    // 4. Valid signed checkout.completed credits balance + upgrades plan
+    const payload = JSON.stringify({
+      id: 'evt_creem_001',
+      eventType: 'checkout.completed',
+      object: {
+        id: 'ch_creem_001',
+        order: { amount_paid: 2900, product: 'prod_pro_monthly' },
+        metadata: {
+          tenant_id: tenant.id,
+          pack_id: 'pro_1h',
+          mac_seconds: '3600',
+          upgrade_plan: 'pro',
+        },
+      },
+    });
+    const sig = signCreemPayloadForTest(payload, webhookSecret);
+    const wh1 = await fetch(`${platform.url}/api/v1/webhooks/creem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'creem-signature': sig },
+      body: payload,
+    });
+    expect(wh1.status).toBe(200);
+    const wh1Body = (await wh1.json()) as {
+      applied: boolean;
+      tenant: { plan: string; macSecondsBalance: number };
+    };
+    expect(wh1Body.applied).toBe(true);
+    expect(wh1Body.tenant.plan).toBe('pro');
+    expect(wh1Body.tenant.macSecondsBalance).toBeGreaterThanOrEqual(3600);
+    const balanceAfterFirst = wh1Body.tenant.macSecondsBalance;
+
+    // 5. Duplicate webhook delivery is idempotent
+    const wh2 = await fetch(`${platform.url}/api/v1/webhooks/creem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'creem-signature': sig },
+      body: payload,
+    });
+    expect(wh2.status).toBe(200);
+    const wh2Body = (await wh2.json()) as {
+      applied: boolean;
+      tenant: { macSecondsBalance: number };
+    };
+    expect(wh2Body.applied).toBe(false);
+    expect(wh2Body.tenant.macSecondsBalance).toBe(balanceAfterFirst);
+
+    // 6. Recurring subscription.paid resolves pack via product.id fallback
+    const subPayload = JSON.stringify({
+      id: 'evt_creem_sub_002',
+      eventType: 'subscription.paid',
+      object: {
+        id: 'sub_creem_001',
+        product: { id: 'prod_pro_monthly', price: 2900 },
+        metadata: { tenant_id: tenant.id },
+      },
+    });
+    const subSig = signCreemPayloadForTest(subPayload, webhookSecret);
+    const wh3 = await fetch(`${platform.url}/api/v1/webhooks/creem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'creem-signature': subSig },
+      body: subPayload,
+    });
+    expect(wh3.status).toBe(200);
+    const wh3Body = (await wh3.json()) as {
+      applied: boolean;
+      tenant: { macSecondsBalance: number };
+    };
+    expect(wh3Body.applied).toBe(true);
+    expect(wh3Body.tenant.macSecondsBalance).toBe(balanceAfterFirst + 3600);
+
+    // 7. subscription.canceled downgrades plan to free while preserving remaining credits (idempotent)
+    const cancelPayload = JSON.stringify({
+      id: 'evt_creem_cancel_003',
+      eventType: 'subscription.canceled',
+      object: {
+        id: 'sub_creem_001',
+        metadata: { tenant_id: tenant.id },
+      },
+    });
+    const cancelSig = signCreemPayloadForTest(cancelPayload, webhookSecret);
+    const wh4 = await fetch(`${platform.url}/api/v1/webhooks/creem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'creem-signature': cancelSig },
+      body: cancelPayload,
+    });
+    expect(wh4.status).toBe(200);
+    const wh4Body = (await wh4.json()) as {
+      applied: boolean;
+      tenant: { plan: string; macSecondsBalance: number };
+    };
+    expect(wh4Body.applied).toBe(true);
+    expect(wh4Body.tenant.plan).toBe('free');
+    expect(wh4Body.tenant.macSecondsBalance).toBe(balanceAfterFirst + 3600);
+
+    const wh4Dup = await fetch(`${platform.url}/api/v1/webhooks/creem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'creem-signature': cancelSig },
+      body: cancelPayload,
+    });
+    expect(wh4Dup.status).toBe(200);
+    expect(((await wh4Dup.json()) as { applied: boolean }).applied).toBe(false);
   });
 });

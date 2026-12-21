@@ -632,6 +632,36 @@ export class PlatformStore {
     return { applied, tenant };
   }
 
+  getPrimaryEmailForTenant(tenantId: string): string | undefined {
+    const row = this.db
+      .query(`SELECT email FROM users WHERE tenant_id = ? ORDER BY created_at ASC LIMIT 1`)
+      .get(tenantId) as { email: string } | null;
+    return row?.email || undefined;
+  }
+
+  applySubscriptionRevocation(opts: {
+    eventId: string;
+    tenantId: string;
+    kind: string;
+  }): { applied: boolean; tenant: TenantRecord | null } {
+    const tx = this.db.transaction(() => {
+      const insertRes = this.db
+        .query(
+          `INSERT OR IGNORE INTO billing_events (stripe_event_id, tenant_id, kind, mac_seconds_delta, amount_cents, created_at)
+           VALUES (?, ?, ?, 0, 0, ?)`
+        )
+        .run(opts.eventId, opts.tenantId, opts.kind, Date.now());
+      if (insertRes.changes === 0) return false;
+      const current = this.getTenant(opts.tenantId);
+      if (current && current.plan !== 'self-hosted' && current.plan !== 'free') {
+        this.db.query(`UPDATE tenants SET plan = 'free' WHERE id = ?`).run(opts.tenantId);
+      }
+      return true;
+    });
+    const applied = tx();
+    return { applied, tenant: this.getTenant(opts.tenantId) };
+  }
+
   listBillingEvents(tenantId: string): BillingEventRecord[] {
     const rows = this.db
       .query(
