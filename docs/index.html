@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OpenPeach — Run mobile apps in the browser. Zero mobile OS VM.</title>
-  <meta name="description" content="OpenPeach is an independent MIT-licensed, Bun-powered mobile UI simulator. Run unmodified React Native/Expo, SwiftUI, Capacitor, and Flutter apps in the browser (34/35 apps PASS) with AI Agent MCP, 2-tier PR previews, XenoCI M4 bridge, and TLA+/Kani formal verification." />
-  <meta property="og:title" content="OpenPeach — Run mobile apps in the browser. Zero mobile OS VM." />
-  <meta property="og:description" content="4 frameworks (React Native/Expo, SwiftUI, Capacitor, Flutter) — 34/35 unmodified apps PASS. AI Agent MCP &amp; CLI, openpeach init-ci PR previews, XenoCI M4 bridge, and TLA+/Kani formal verification." />
+  <title>OpenPeach - Zero-VM mobile UI runtime &amp; MCP server for AI agents</title>
+  <meta name="description" content="OpenPeach is an MIT-licensed, Bun-powered zero-VM mobile UI runtime and MCP server. Let AI coding agents inspect, tap, and screenshot unmodified React Native/Expo, SwiftUI, Capacitor, and Flutter apps without macOS." />
+  <meta property="og:title" content="OpenPeach - Zero-VM mobile UI runtime &amp; MCP server for AI agents" />
+  <meta property="og:description" content="MIT open-source zero-VM mobile UI runtime &amp; MCP server for React Native/Expo, SwiftUI, Capacitor, and Flutter (34/35 apps PASS), static PR previews, and TLA+/Kani formal verification." />
   <link rel="canonical" href="https://indosaram.github.io/openpeach/" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="OpenPeach" />
@@ -16,10 +16,10 @@
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
+  <meta property="og:image:alt" content="OpenPeach: Zero-VM mobile UI runtime and MCP server for AI coding agents." />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="OpenPeach — Run mobile apps in the browser. Zero mobile OS VM." />
-  <meta name="twitter:description" content="4 frameworks (React Native/Expo, SwiftUI, Capacitor, Flutter) — 34/35 unmodified apps PASS. AI Agent MCP &amp; CLI, openpeach init-ci PR previews, XenoCI M4 bridge, and TLA+/Kani formal verification." />
+  <meta name="twitter:title" content="OpenPeach - Zero-VM mobile UI runtime &amp; MCP server for AI agents" />
+  <meta name="twitter:description" content="MIT open-source zero-VM mobile UI runtime &amp; MCP server for React Native/Expo, SwiftUI, Capacitor, and Flutter (34/35 apps PASS), static PR previews, and TLA+/Kani formal verification." />
   <meta name="twitter:image" content="https://indosaram.github.io/openpeach/assets/og-image.png" />
   <meta name="twitter:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
   <meta name="theme-color" content="#F5F5F7" />
@@ -761,8 +761,8 @@
 
     .inline-code {
       font-family: var(--font-mono);
-      font-size: 0.84em;
-      line-height: 1;
+      font-size: max(12px, 0.86em);
+      line-height: 1.2;
       padding: 0 4px;
       border-radius: 3px;
       background: var(--surface-panel);
@@ -1132,109 +1132,6 @@
       color: var(--ink-secondary);
     }
 
-    /* Pricing Grid */
-    .pricing-grid {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: var(--space-4);
-    }
-
-    .pricing-card {
-      display: flex;
-      flex-direction: column;
-      padding: 24px;
-      border-radius: var(--radius-lg);
-      background: var(--surface-elevated);
-      border: 1px solid var(--border-default);
-      box-shadow: var(--shadow-card);
-      min-width: 0;
-    }
-
-    .pricing-card-featured {
-      border-color: var(--accent-peach);
-      box-shadow: 0 0 0 1px var(--accent-peach-soft), var(--shadow-card);
-    }
-
-    .pricing-price {
-      display: flex;
-      align-items: baseline;
-      gap: 4px;
-      margin: 6px 0 10px;
-      font-size: 32px;
-      font-weight: 700;
-      letter-spacing: -0.03em;
-      color: var(--ink-primary);
-    }
-
-    .pricing-cycle {
-      font-size: 13.5px;
-      font-weight: 500;
-      color: var(--ink-secondary);
-    }
-
-    .pricing-list {
-      list-style: none;
-      margin: 0 0 var(--space-5);
-      padding: 0;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      font-size: 13.5px;
-      line-height: 1.5;
-      color: var(--ink-secondary);
-      flex: 1;
-    }
-
-    .pricing-list li::before {
-      content: "✓ ";
-      color: var(--accent-peach);
-      font-weight: 700;
-    }
-
-    .pricing-cta {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 100%;
-      min-height: 40px;
-      padding: 0 16px;
-      border-radius: var(--radius-md);
-      font-size: 14px;
-      font-weight: 600;
-      text-decoration: none;
-      border: 1px solid var(--border-strong);
-      color: var(--ink-primary);
-      background: transparent;
-      transition: background 0.15s ease, border-color 0.15s ease;
-    }
-
-    .pricing-cta:hover {
-      background: var(--surface-code);
-      border-color: var(--accent-peach);
-    }
-
-    .pricing-card-featured .pricing-cta {
-      background: var(--accent-peach);
-      border-color: var(--accent-peach);
-      color: #fff;
-    }
-
-    .pricing-card-featured .pricing-cta:hover {
-      filter: brightness(1.06);
-    }
-
-    @media (max-width: 1080px) {
-      .pricing-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-      }
-    }
-
-    @media (max-width: 640px) {
-      .pricing-grid {
-        grid-template-columns: minmax(0, 1fr);
-      }
-    }
-
     /* Quick Start Asymmetric Workflow */
     .steps-asymmetric {
       display: grid;
@@ -1529,8 +1426,8 @@
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      min-height: 34px;
-      padding: 6px 14px;
+      min-height: 44px;
+      padding: 8px 14px;
       border-radius: var(--radius-pill);
       font-size: 13px;
       font-weight: 600;
@@ -1547,9 +1444,9 @@
     }
     .playground-pill-tag {
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 12px;
       font-weight: 500;
-      opacity: 0.78;
+      opacity: 0.82;
     }
     .playground-actions {
       display: inline-flex;
@@ -1562,8 +1459,8 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      min-height: 34px;
-      padding: 6px 12px;
+      min-height: 44px;
+      padding: 8px 14px;
       border-radius: var(--radius-sm);
       border: 1px solid var(--border-default);
       background: var(--surface-elevated);
@@ -1654,7 +1551,7 @@
     }
     .capability-kicker {
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 12px;
       font-weight: 600;
       letter-spacing: 0.04em;
       text-transform: uppercase;
@@ -1726,7 +1623,6 @@
         <a class="nav-link" href="#why">Why</a>
         <a class="nav-link" href="#showcase">Showcase</a>
         <a class="nav-link" href="#benchmarks">Benchmarks</a>
-        <a class="nav-link" href="#pricing">Pricing</a>
         <a class="nav-link" href="#quickstart">Quick Start</a>
       </nav>
 
@@ -1785,25 +1681,25 @@
           <div class="hero-copy">
             <div class="hero-eyebrow">
               <span class="kicker-dot" aria-hidden="true"></span>
-              <span>MIT Clean-Room · Bun-Only Runtime</span>
+              <span>MIT Open Source · Bun-Only CLI · Zero OS VM</span>
             </div>
 
             <h1 class="hero-title">
-              Run mobile apps in the browser. <span class="hero-title-accent">Zero mobile OS&nbsp;VM.</span>
+              Let AI agents test mobile UI. <span class="hero-title-accent">Zero mobile OS&nbsp;VM.</span>
             </h1>
 
             <p class="hero-lead">
-              Unmodified React Native/Expo, SwiftUI, Capacitor, and Flutter apps — lowered into one deterministic SceneTree and rendered by CanvasKit/Skia. 34/35 apps pass with AI Agent MCP, 2-tier PR previews, and XenoCI M4 escalation.
+              An open-source, zero-VM mobile UI runtime and MCP server for React Native/Expo, SwiftUI, Capacitor, and Flutter. Run unmodified apps in the browser or drive them from Claude Code, Cursor, Codex, and Linux CI with describe, do, and screenshot.
             </p>
 
             <div class="hero-actions">
-              <div class="cli-bar" role="group" aria-label="Quick start CLI command">
-                <code class="cli-bar-code"><span class="cli-prompt">$</span>bunx @openpeach/cli run ./your-app</code>
+              <div class="cli-bar" role="group" aria-label="Quick start MCP CLI command">
+                <code class="cli-bar-code"><span class="cli-prompt">$</span>bunx @openpeach/cli mcp</code>
                 <button
                   type="button"
                   class="copy-btn"
-                  data-copy="bunx @openpeach/cli run ./your-app"
-                  aria-label="Copy bunx @openpeach/cli run command"
+                  data-copy="bunx @openpeach/cli mcp"
+                  aria-label="Copy bunx @openpeach/cli mcp command"
                 >
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="9" y="9" width="13" height="13" rx="2" />
@@ -1831,6 +1727,10 @@
 
         <div class="stat-bar" aria-label="Verified performance and parity metrics">
           <div class="stat-item stat-item-lead">
+            <div class="stat-value tabular">MCP Ready</div>
+            <div class="stat-label">describe · do · screenshot Loop</div>
+          </div>
+          <div class="stat-item">
             <div class="stat-value tabular">34/35</div>
             <div class="stat-label">Unmodified Apps Pass · 4 Frameworks</div>
           </div>
@@ -1840,11 +1740,7 @@
           </div>
           <div class="stat-item">
             <div class="stat-value tabular">3.4 MB</div>
-            <div class="stat-label">Bun-Only CLI Package</div>
-          </div>
-          <div class="stat-item">
-            <div class="stat-value tabular">TLA+ / Kani</div>
-            <div class="stat-label">Formally Verified Core</div>
+            <div class="stat-label">MIT Bun-Only CLI Package</div>
           </div>
         </div>
       </div>
@@ -2010,31 +1906,31 @@
           </div>
           <h2 class="section-h2">Simulate the UI framework, not the entire operating system.</h2>
           <p class="editorial-lead">
-            Booting a multi-gigabyte mobile OS emulator and streaming H.264 video frames to a browser is slow to start, expensive to host in CI, and impossible to share as a static build artifact.
+            Booting a multi-gigabyte iOS Simulator or Android Emulator slows down AI coding loops, breaks on Linux CI, and leaves agents guessing coordinates from lossy video streams.
           </p>
           <p class="editorial-p">
-            OpenPeach intercepts the stack one layer higher — at the <strong>framework and compositor boundary</strong>. Unmodified <strong>React Native/Expo</strong>, <strong>SwiftUI</strong>, <strong>Capacitor</strong>, and <strong>Flutter</strong> projects run directly in the browser without a mobile OS VM — with <strong>34/35 unmodified apps passing</strong> and a content-hashed shared SwiftWasm cache delivering <strong>169&times; faster</strong> warm builds.
+            OpenPeach intercepts the stack one layer higher at the framework and compositor boundary. Unmodified React Native/Expo, SwiftUI, Capacitor, and Flutter projects run directly without a mobile OS VM, with 34/35 unmodified apps passing and a content-hashed shared SwiftWasm cache delivering 169&times; faster warm builds.
           </p>
           <p class="editorial-p">
-            SceneTree toolchains emit the same deterministic <code class="inline-code">SceneTree</code> IR — complete with Flexbox geometry, <strong>73 built-in SF Symbols</strong>, and theme tokens — rendered directly by <strong>CanvasKit/Skia</strong> in an OffscreenCanvas worker. Beyond previews, OpenPeach ships an <strong>AI Agent MCP server &amp; CLI</strong>, a <strong>2-tier PR preview bot</strong> (<code class="inline-code">openpeach init-ci</code>), a <strong>XenoCI M4 real-device &amp; TestFlight bridge</strong>, and <strong>TLA+/Kani formal verification</strong>.
+            Toolchains lower views into one deterministic SceneTree IR with Flexbox geometry, 73 built-in SF Symbols, and theme tokens rendered by CanvasKit/Skia in an OffscreenCanvas worker. Everything ships as MIT open source: an AI Agent MCP server and CLI, static GitHub PR previews (openpeach init-ci), direct S3/R2 static exports, and TLA+/Kani formal verification.
           </p>
         </div>
 
-        <div class="capability-strip" aria-label="Platform capabilities">
+        <div class="capability-strip" aria-label="Open-source capabilities">
           <div class="capability-card">
             <div class="capability-kicker">AI Agent Ready</div>
             <h3 class="capability-title">MCP Server &amp; CLI</h3>
-            <p class="capability-desc">Drive any preview from Claude, Codex, or CI using <code class="inline-code">openpeach mcp</code>, <code class="inline-code">describe</code>, <code class="inline-code">do</code>, and <code class="inline-code">screenshot</code>.</p>
+            <p class="capability-desc">Drive any preview from Claude Code, Cursor, or Codex with <code class="inline-code">openpeach mcp</code>, <code class="inline-code">describe</code>, <code class="inline-code">do</code>, and <code class="inline-code">screenshot</code>.</p>
           </div>
           <div class="capability-card">
-            <div class="capability-kicker">2-Tier CI Bot</div>
+            <div class="capability-kicker">Zero-VM CI Bot</div>
             <h3 class="capability-title">openpeach init-ci</h3>
-            <p class="capability-desc">Scaffold instant zero-VM PR preview comments in one command, backed by immutable shared runtime caching.</p>
+            <p class="capability-desc">Scaffold instant zero-VM GitHub PR preview comments in one command, backed by immutable shared runtime caching.</p>
           </div>
           <div class="capability-card">
-            <div class="capability-kicker">Hardware Escape Hatch</div>
-            <h3 class="capability-title">XenoCI M4 Bridge</h3>
-            <p class="capability-desc">Escalate from instant browser previews to managed or self-hosted Apple Silicon M4 real-device &amp; TestFlight builds.</p>
+            <div class="capability-kicker">100% Open Source</div>
+            <h3 class="capability-title">Static Self-Hosting</h3>
+            <p class="capability-desc">Export a self-contained HTML/Wasm bundle with zero backend and publish straight to GitHub Pages, S3, or Cloudflare R2.</p>
           </div>
           <div class="capability-card">
             <div class="capability-kicker">Formal Rigor</div>
@@ -2294,7 +2190,7 @@
             </div>
             <h2 class="section-h2">16 unmodified upstream apps. Under 1.0% pixel diff.</h2>
             <p class="section-sub">
-              Graded against real iOS Simulator baselines (3,162,132 px/frame, per-channel threshold 12) with 0-line git diff, 689/689 Bun tests, and 137/137 Swift 6 tests.
+              Graded against real iOS Simulator baselines (3,162,132 px/frame, per-channel threshold 12) on the macOS native Skia compositor via host CoreText (SF Pro). Browser CanvasKit and Linux builds fall back to Inter, so font metrics differ slightly. 0-line git diff, 689/689 Bun tests, and 137/137 Swift 6 tests.
             </p>
           </div>
 
@@ -2441,76 +2337,6 @@
       </div>
     </section>
 
-    <!-- Section 3.5: Hosted Platform & Real-iPhone Build Pricing -->
-    <section id="pricing" class="section">
-      <div class="container-wide">
-        <div class="section-head-row">
-          <div class="section-head-copy">
-            <div class="section-kicker">
-              <span class="kicker-dot" aria-hidden="true"></span>
-              <span>Pricing</span>
-            </div>
-            <h2 class="section-h2">Free locally forever. Pay only for hosted PR Hubs &amp; Mac mini M4 builds.</h2>
-            <p class="section-sub">Zero-VM browser previews are MIT-licensed and unlimited locally or self-hosted. Upgrade when you want hosted PR preview URLs, encrypted TestFlight signing, and on-demand real-iPhone M4 builds.</p>
-          </div>
-        </div>
-
-        <div class="pricing-grid">
-          <article class="pricing-card">
-            <div class="step-badge">MIT · Local / Self-Host</div>
-            <h3 class="step-title">Free / OSS</h3>
-            <div class="pricing-price tabular">$0 <span class="pricing-cycle">forever</span></div>
-            <ul class="pricing-list">
-              <li>Unlimited Zero-VM local &amp; CI previews</li>
-              <li><code>bunx @openpeach/cli</code> + MCP agent server</li>
-              <li>Bring-your-own Mac <code>openpeach worker</code></li>
-              <li>Self-hosted single-node platform (Docker/Fly)</li>
-            </ul>
-            <a class="pricing-cta" href="#quickstart">Run Locally</a>
-          </article>
-
-          <article class="pricing-card">
-            <div class="step-badge">One-Time Top-Up</div>
-            <h3 class="step-title">Starter Pack</h3>
-            <div class="pricing-price tabular">$15 <span class="pricing-cycle">one-time</span></div>
-            <ul class="pricing-list">
-              <li>10 on-demand Mac mini M4 builds</li>
-              <li>1,800s metered build credit pool</li>
-              <li>Real-iPhone archives &amp; TestFlight upload</li>
-              <li>Global VAT &amp; invoicing via Creem MoR</li>
-            </ul>
-            <a class="pricing-cta" href="https://openpeach.pages.dev/console?plan=pack_30m#account" rel="noopener">Buy Top-Up</a>
-          </article>
-
-          <article class="pricing-card pricing-card-featured">
-            <div class="step-badge">Most Popular</div>
-            <h3 class="step-title">Pro Plan</h3>
-            <div class="pricing-price tabular">$29 <span class="pricing-cycle">/ month</span></div>
-            <ul class="pricing-list">
-              <li>Unlimited hosted Zero-VM PR Previews</li>
-              <li>20 Mac mini M4 builds/mo (3,600s pool)</li>
-              <li>Encrypted Apple <code>.p8</code> TestFlight signing</li>
-              <li>Team access controls &amp; persistent build cache</li>
-            </ul>
-            <a class="pricing-cta" href="https://openpeach.pages.dev/console?plan=pro_1h#account" rel="noopener">Start Pro</a>
-          </article>
-
-          <article class="pricing-card">
-            <div class="step-badge">Product Teams</div>
-            <h3 class="step-title">Team / Scale</h3>
-            <div class="pricing-price tabular">$99 <span class="pricing-cycle">/ month</span></div>
-            <ul class="pricing-list">
-              <li>Unlimited hosted Zero-VM previews</li>
-              <li>100 Mac mini M4 builds/mo (18,000s pool)</li>
-              <li>Priority M4 worker pool &amp; SSO/audit logs</li>
-              <li>Dedicated <code>PREVIEW_ORIGIN</code> isolation</li>
-            </ul>
-            <a class="pricing-cta" href="https://openpeach.pages.dev/console?plan=scale_5h#account" rel="noopener">Start Team</a>
-          </article>
-        </div>
-      </div>
-    </section>
-
     <!-- Section 4: 3-Step Quick Start -->
     <section id="quickstart" class="section">
       <div class="container-wide">
@@ -2520,18 +2346,38 @@
               <span class="kicker-dot" aria-hidden="true"></span>
               <span>Quick Start</span>
             </div>
-            <h2 class="section-h2">Run, build, and share in three Bun commands.</h2>
-            <p class="section-sub">Single 3.4 MB Bun package. Zero Node, npm, npx, or mobile OS emulators required.</p>
+            <h2 class="section-h2">Connect an agent, run live, or export static previews.</h2>
+            <p class="section-sub">Single 3.4 MB MIT-licensed Bun CLI. Zero Node, npm, or mobile OS emulators required.</p>
           </div>
         </div>
 
         <div class="steps-asymmetric">
           <article class="step-card step-card-primary">
             <div>
-              <div class="step-badge">Run · Live HMR</div>
-              <h3 class="step-title">Launch any unmodified app in the browser</h3>
-              <p class="step-desc">Point OpenPeach at an existing React Native/Expo, SwiftUI, Capacitor, or Flutter repository for WebSocket hot reload, SceneTree Inspector, AI Agent MCP, and Mock Control Panel.</p>
+              <div class="step-badge">MCP · Agent Loop</div>
+              <h3 class="step-title">Attach to Claude Code, Cursor, or Codex</h3>
+              <p class="step-desc">Expose structured SceneTree inspection (describe), interaction (do), and frame capture (screenshot) over MCP so coding agents verify mobile UI edits without booting an emulator.</p>
             </div>
+            <div class="terminal-box">
+              <pre class="terminal-code"><code>bunx @openpeach/cli mcp</code></pre>
+              <button
+                type="button"
+                class="terminal-copy"
+                data-copy="bunx @openpeach/cli mcp"
+                aria-label="Copy MCP server command"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+              </button>
+            </div>
+          </article>
+
+          <article class="step-card">
+            <div class="step-badge">Run · Live HMR</div>
+            <h3 class="step-title">Launch any unmodified app in the browser</h3>
+            <p class="step-desc">Point OpenPeach at an existing React Native/Expo, SwiftUI, Capacitor, or Flutter repo for WebSocket hot reload, SceneTree Inspector, and hardware mocks.</p>
             <div class="terminal-box">
               <pre class="terminal-code"><code>bunx @openpeach/cli run ./your-mobile-app --device iphone-17-pro</code></pre>
               <button
@@ -2549,36 +2395,16 @@
           </article>
 
           <article class="step-card">
-            <div class="step-badge">Build · Static Split</div>
-            <h3 class="step-title">Emit a static HTML/Wasm bundle</h3>
-            <p class="step-desc">Compile a self-contained static preview with framework-split runtimes (&minus;66.3% SwiftUI, &minus;11.5% RN/Expo) for subpath hosting or PR artifacts.</p>
+            <div class="step-badge">Build &amp; Share · Static</div>
+            <h3 class="step-title">Export zero-backend PR previews</h3>
+            <p class="step-desc">Emit framework-split static HTML/Wasm bundles (&minus;66.3% SwiftUI, &minus;11.5% RN/Expo) for local preview, GitHub Pages, S3, or Cloudflare R2.</p>
             <div class="terminal-box">
-              <pre class="terminal-code"><code>bunx @openpeach/cli build ./your-mobile-app --out ./dist-openpeach --base-url /previews/demo/</code></pre>
+              <pre class="terminal-code"><code>bunx @openpeach/cli build ./your-mobile-app --out ./dist-openpeach</code></pre>
               <button
                 type="button"
                 class="terminal-copy"
-                data-copy="bunx @openpeach/cli build ./your-mobile-app --out ./dist-openpeach --base-url /previews/demo/"
+                data-copy="bunx @openpeach/cli build ./your-mobile-app --out ./dist-openpeach"
                 aria-label="Copy build command"
-              >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="9" y="9" width="13" height="13" rx="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                </svg>
-              </button>
-            </div>
-          </article>
-
-          <article class="step-card">
-            <div class="step-badge">Share · Local or S3/R2</div>
-            <h3 class="step-title">Preview locally or publish directly</h3>
-            <p class="step-desc">Serve the static export locally with zero WebSocket backend, or upload directly to S3 and Cloudflare R2 via native SigV4 signing.</p>
-            <div class="terminal-box">
-              <pre class="terminal-code"><code>bunx @openpeach/cli share ./dist-openpeach --serve --port 4173</code></pre>
-              <button
-                type="button"
-                class="terminal-copy"
-                data-copy="bunx @openpeach/cli share ./dist-openpeach --serve --port 4173"
-                aria-label="Copy share command"
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="9" y="9" width="13" height="13" rx="2" />
@@ -2614,7 +2440,6 @@
         <a href="#why">Why</a>
         <a href="#showcase">Showcase</a>
         <a href="#benchmarks">Benchmarks</a>
-        <a href="#pricing">Pricing</a>
         <a href="https://github.com/Indosaram/openpeach/blob/main/docs/ARCHITECTURE.md" rel="noopener">Architecture</a>
         <a href="https://github.com/Indosaram/openpeach" rel="noopener">GitHub</a>
       </nav>
