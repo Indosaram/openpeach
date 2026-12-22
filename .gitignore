@@ -19,6 +19,7 @@ packages/react-native/native/build/
 packages/web/public/openpeach_landmarks.wasm
 swift/OpenPeachLandmarksWasm/.build/
 .omo/
+.gestalt/
 
 # HyperFrames render cache (video/hero and its mobile sub-project)
 .hyperframes/

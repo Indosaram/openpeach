@@ -21,7 +21,7 @@
   <meta name="twitter:title" content="OpenPeach - Zero-VM mobile UI runtime &amp; MCP server for AI agents" />
   <meta name="twitter:description" content="MIT open-source zero-VM mobile UI runtime &amp; MCP server for React Native/Expo, SwiftUI, Capacitor, and Flutter (34/35 apps PASS), static PR previews, and TLA+/Kani formal verification." />
   <meta name="twitter:image" content="https://indosaram.github.io/openpeach/assets/og-image.png" />
-  <meta name="twitter:image:alt" content="OpenPeach: Run mobile apps in the browser. Zero mobile OS VM. The simulator running the SwiftUI Landmarks app." />
+  <meta name="twitter:image:alt" content="OpenPeach: Zero-VM mobile UI runtime and MCP server for AI coding agents." />
   <meta name="theme-color" content="#F5F5F7" />
   <link rel="icon" href="./favicon.ico" sizes="32x32" />
   <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
@@ -752,11 +752,6 @@
       font-size: 16px;
       line-height: 1.88;
       color: var(--ink-secondary);
-    }
-
-    .editorial-p strong {
-      color: var(--ink-primary);
-      font-weight: 600;
     }
 
     .inline-code {
@@ -1912,7 +1907,7 @@
             OpenPeach intercepts the stack one layer higher at the framework and compositor boundary. Unmodified React Native/Expo, SwiftUI, Capacitor, and Flutter projects run directly without a mobile OS VM, with 34/35 unmodified apps passing and a content-hashed shared SwiftWasm cache delivering 169&times; faster warm builds.
           </p>
           <p class="editorial-p">
-            Toolchains lower views into one deterministic SceneTree IR with Flexbox geometry, 73 built-in SF Symbols, and theme tokens rendered by CanvasKit/Skia in an OffscreenCanvas worker. Everything ships as MIT open source: an AI Agent MCP server and CLI, static GitHub PR previews (openpeach init-ci), direct S3/R2 static exports, and TLA+/Kani formal verification.
+            Toolchains lower views into one deterministic SceneTree IR with Flexbox geometry, 73 built-in SF Symbols, and theme tokens rendered by CanvasKit/Skia in an OffscreenCanvas worker. Everything ships as MIT open source: an AI Agent MCP server and CLI, static GitHub PR previews (<code class="inline-code">openpeach init-ci</code>), direct S3/R2 static exports, and TLA+/Kani formal verification.
           </p>
         </div>
 
@@ -2096,7 +2091,7 @@
               <div>
                 <h3 class="caption-lead-title">Unmodified React Native &amp; Expo with Live Tooling</h3>
                 <p class="caption-lead-desc">
-                  Runs directly through the real upstream ReactFabric renderer and universal wasm32 native autolinking inside an interactive iPhone 17 Pro, iPad Pro 11, or Pixel 9 bezel — with live SceneTree inspection and instant hardware mock controls.
+                  Runs directly through the real upstream ReactFabric renderer and universal wasm32 native autolinking inside an interactive iPhone 17 Pro, iPad Pro 11, or Pixel 9 bezel, with live SceneTree inspection and instant hardware mock controls.
                 </p>
               </div>
               <ul class="caption-specs">
@@ -2160,7 +2155,7 @@
               <div>
                 <h3 class="caption-lead-title">Self-Contained Static HTML/Wasm Previews</h3>
                 <p class="caption-lead-desc">
-                  Export any target with <code class="inline-code">openpeach build</code> into a framework-split static directory that runs from any subpath or bucket — complete with offline pure-SVG QR share, PNG capture, and zero WebSocket backend.
+                  Export any target with <code class="inline-code">openpeach build</code> into a framework-split static directory that runs from any subpath or bucket, complete with offline pure-SVG QR share, PNG capture, and zero WebSocket backend.
                 </p>
               </div>
               <ul class="caption-specs">
