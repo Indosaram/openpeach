@@ -375,12 +375,18 @@ export async function handlePlatformCfRequest(req: Request, env: PlatformCfEnv):
     });
   }
 
-  // 2. Shared immutable runtime assets from R2 (`/_openpeach_shared/*`)
+  // 2. Shared immutable runtime assets from R2 (`/_openpeach_shared/*`), falling back to Pages static ASSETS
   if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/_openpeach_shared/')) {
     const rel = sanitizeRelPath(pathname.slice('/_openpeach_shared/'.length));
     if (!rel) return new Response('Bad Request', { status: 400 });
     const obj = await env.PREVIEWS.get(`_openpeach_shared/${rel}`);
-    if (!obj) return new Response('Not Found', { status: 404 });
+    if (!obj) {
+      if (env.ASSETS) {
+        const assetRes = await env.ASSETS.fetch(req);
+        if (assetRes.status !== 404) return assetRes;
+      }
+      return new Response('Not Found', { status: 404 });
+    }
     return new Response(method === 'HEAD' ? null : (obj.body as BodyInit), {
       status: 200,
       headers: {
