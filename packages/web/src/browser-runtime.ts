@@ -5079,6 +5079,34 @@ async function loadStaticScript(url: string): Promise<void> {
   });
 }
 
+interface StaticSdkAppInstance {
+  state?: unknown;
+  render: (environment?: Record<string, unknown>) => any;
+}
+
+function resolveStaticSdkApp(mod: any): StaticSdkAppInstance | null {
+  if (!mod || typeof mod !== 'object') return null;
+  if (typeof mod.render === 'function') {
+    return mod as StaticSdkAppInstance;
+  }
+  const candidateKeys = ['createCounterApp', 'createApp', 'createOpenPeachApp'];
+  for (const key of Object.keys(mod)) {
+    if (key.startsWith('create') && key.endsWith('App') && !candidateKeys.includes(key)) {
+      candidateKeys.push(key);
+    }
+  }
+  for (const key of candidateKeys) {
+    const factory = mod[key];
+    if (typeof factory === 'function') {
+      const inst = factory();
+      if (inst && typeof inst === 'object' && typeof inst.render === 'function') {
+        return inst as StaticSdkAppInstance;
+      }
+    }
+  }
+  return null;
+}
+
 function resolveStaticComponent(mod: any): React.ComponentType<any> {
   if (typeof mod === 'function') return mod;
   if (mod && typeof mod.default === 'function') return mod.default;
@@ -5156,7 +5184,8 @@ export async function createBrowserReactNativeAppRuntime(
     options.appModule !== undefined
       ? options.appModule
       : (globalThis as any).__OPENPEACH_STATIC_APP_MODULE__;
-  const AppComponent = resolveStaticComponent(rawModule);
+  const sdkApp = resolveStaticSdkApp(rawModule);
+  const AppComponent = sdkApp ? null : resolveStaticComponent(rawModule);
 
   let frameNumber = 0;
   let scrollY = 0;
@@ -5300,8 +5329,23 @@ export async function createBrowserReactNativeAppRuntime(
     return result;
   }
 
+  function getCurrentRawScene(): any {
+    if (sdkApp) {
+      return sdkApp.render({
+        device: activePreset.id,
+        width,
+        height,
+        scale: activePreset.scale,
+        safeArea: activePreset.safeArea,
+        colorScheme: theme.colorScheme,
+        dynamicTypeScale: theme.dynamicTypeScale,
+      });
+    }
+    return root ? root.getSceneTree() : null;
+  }
+
   function emitCurrentFrame(): BrowserRenderResult {
-    const res = buildFrame(root ? root.getSceneTree() : null);
+    const res = buildFrame(getCurrentRawScene());
     for (const listener of listeners) {
       try {
         listener(res);
@@ -5313,7 +5357,11 @@ export async function createBrowserReactNativeAppRuntime(
   }
 
   let initialized = false;
-  function mountRoot(): FabricRoot {
+  function mountRoot(): FabricRoot | null {
+    if (sdkApp || !AppComponent) {
+      initialized = true;
+      return null;
+    }
     initialized = false;
     const next = createFabricRoot({
       safeArea: activePreset.safeArea,
@@ -5377,7 +5425,7 @@ export async function createBrowserReactNativeAppRuntime(
     ReactNativeRuntime.registerNativeModule('RNDeviceInfo', rnDeviceInfoProxy);
   }
   root = mountRoot();
-  const initialResult = buildFrame(root.getSceneTree());
+  const initialResult = buildFrame(getCurrentRawScene());
 
   function getInteractiveRects(): Record<string, { x: number; y: number; width: number; height: number }> {
     const rects: Record<string, { x: number; y: number; width: number; height: number }> = {};

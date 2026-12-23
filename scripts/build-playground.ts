@@ -115,7 +115,7 @@ const INITIAL_TASKS: TaskItem[] = [
   { id: '2', title: 'Stream zero-VM SceneTree diffs in <1s', tag: 'WASM', done: true },
   { id: '3', title: 'Post PR preview links with openpeach init-ci', tag: 'CI', done: false },
   { id: '4', title: 'Drive UI tests with openpeach mcp + describe', tag: 'MCP', done: false },
-  { id: '5', title: 'Escalate signed builds to XenoCI M4 bridge', tag: 'CI', done: false },
+  { id: '5', title: 'Export zero-backend static builds to S3/R2', tag: 'CI', done: false },
 ];
 
 export default function App() {

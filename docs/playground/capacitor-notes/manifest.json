@@ -11,7 +11,7 @@
   "previewId": "capacitor-notes",
   "baseUrl": "./",
   "device": "iphone-17-pro",
-  "builtAt": "2026-12-21T07:31:21.011Z",
+  "builtAt": "2026-12-23T10:35:46.055Z",
   "entryHtml": "index.html",
   "manifestUrl": "manifest.json",
   "compositorWorkerUrl": "",
@@ -30,8 +30,8 @@
     },
     {
       "path": "index.html",
-      "sha256": "8c9fc9fde786b3367565bc1e0158db8e0a6ce934cf80c3295dd1d49ffd2eb062",
-      "bytes": 221682
+      "sha256": "734fab5b11e70e1856daa9a8268a7c3978f02fba6cd67dca950dafab7b7fe427",
+      "bytes": 222426
     },
     {
       "path": "apple-touch-icon.png",

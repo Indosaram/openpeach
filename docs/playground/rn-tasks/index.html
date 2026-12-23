@@ -2252,6 +2252,15 @@
       .safe-area-band, .sidebar button, .mock-drawer button, .native-build-drawer button, .preview-hub-drawer button { font-size: 12px; }
       .workbench { flex-direction: column; overflow: visible; max-width: 100%; }
       .sidebar, .mock-drawer, .native-build-drawer, .preview-hub-drawer { width: 100%; max-width: 100%; border-left: none; border-top: 1px solid var(--border-subtle); }
+      body.embedded-static .studio-topbar { padding: 6px 10px; gap: 6px; flex-wrap: nowrap; }
+      body.embedded-static .topbar-left,
+      body.embedded-static .topbar-right { flex: 0 1 auto; }
+      body.embedded-static .topbar-center,
+      body.embedded-static .target-switcher,
+      body.embedded-static #btn-native-build,
+      body.embedded-static #btn-preview-hub,
+      body.embedded-static #btn-daemon-pair { display: none !important; }
+      body.embedded-static .stage { padding: 8px 8px 12px; }
     }
   </style>
 </head>
@@ -2937,8 +2946,8 @@
     </aside>
   </div>
 
-    <script>window.__OPENPEACH_PREVIEW_ID__ = "rn-tasks"; window.__OPENPEACH_STATIC_CONFIG__ = {"mode":"static","platform":"rn","appName":"rn-tasks","previewId":"rn-tasks","baseUrl":"./","device":"iphone-17-pro","manifestUrl":"manifest.json","appBundle":"assets/app.26018b05.js","compositorWorkerUrl":"../../_openpeach_shared/compositor-worker.3b14affd.js","browserRuntimeUrl":"../../_openpeach_shared/assets/browser-runtime.df652510.js","assets":{"engineWasmUrl":"../../_openpeach_shared/assets/openpeach_engine.c53e1c93.wasm","canvaskitJsUrl":"../../_openpeach_shared/canvaskit/canvaskit.44377759.js","canvaskitWasmUrl":"../../_openpeach_shared/canvaskit/canvaskit.25ebed8e.wasm","fonts":["../../_openpeach_shared/fonts/JetBrainsMono-Variable.ttf","../../_openpeach_shared/fonts/Inter-Variable.ttf"]}};</script>
-  <script src="../../_openpeach_shared/assets/browser-runtime.df652510.js"></script>
+    <script>window.__OPENPEACH_PREVIEW_ID__ = "rn-tasks"; window.__OPENPEACH_STATIC_CONFIG__ = {"mode":"static","platform":"rn","appName":"rn-tasks","previewId":"rn-tasks","baseUrl":"./","device":"iphone-17-pro","manifestUrl":"manifest.json","appBundle":"assets/app.804c6243.js","compositorWorkerUrl":"../../_openpeach_shared/compositor-worker.3b14affd.js","browserRuntimeUrl":"../../_openpeach_shared/assets/browser-runtime.8367a3a6.js","assets":{"engineWasmUrl":"../../_openpeach_shared/assets/openpeach_engine.c53e1c93.wasm","canvaskitJsUrl":"../../_openpeach_shared/canvaskit/canvaskit.44377759.js","canvaskitWasmUrl":"../../_openpeach_shared/canvaskit/canvaskit.25ebed8e.wasm","fonts":["../../_openpeach_shared/fonts/JetBrainsMono-Variable.ttf","../../_openpeach_shared/fonts/Inter-Variable.ttf"]}};</script>
+  <script src="../../_openpeach_shared/assets/browser-runtime.8367a3a6.js"></script>
   <script>
     const STATIC_CONFIG =
       window.__OPENPEACH_STATIC_CONFIG__ && window.__OPENPEACH_STATIC_CONFIG__.mode === 'static'
@@ -5312,6 +5321,12 @@
     }
     const requestedInitialTarget = initialParams.get('target') || initialParams.get('app');
     if (IS_STATIC_MODE) {
+      document.body.classList.add('static-mode');
+      try {
+        if (window.self !== window.top) document.body.classList.add('embedded-static');
+      } catch (_) {
+        document.body.classList.add('embedded-static');
+      }
       (async () => {
         const wsPill = document.getElementById('pill-ws');
         if (wsPill) {

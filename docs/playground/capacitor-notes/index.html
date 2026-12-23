@@ -2252,6 +2252,15 @@
       .safe-area-band, .sidebar button, .mock-drawer button, .native-build-drawer button, .preview-hub-drawer button { font-size: 12px; }
       .workbench { flex-direction: column; overflow: visible; max-width: 100%; }
       .sidebar, .mock-drawer, .native-build-drawer, .preview-hub-drawer { width: 100%; max-width: 100%; border-left: none; border-top: 1px solid var(--border-subtle); }
+      body.embedded-static .studio-topbar { padding: 6px 10px; gap: 6px; flex-wrap: nowrap; }
+      body.embedded-static .topbar-left,
+      body.embedded-static .topbar-right { flex: 0 1 auto; }
+      body.embedded-static .topbar-center,
+      body.embedded-static .target-switcher,
+      body.embedded-static #btn-native-build,
+      body.embedded-static #btn-preview-hub,
+      body.embedded-static #btn-daemon-pair { display: none !important; }
+      body.embedded-static .stage { padding: 8px 8px 12px; }
     }
   </style>
 </head>
@@ -5311,6 +5320,12 @@
     }
     const requestedInitialTarget = initialParams.get('target') || initialParams.get('app');
     if (IS_STATIC_MODE) {
+      document.body.classList.add('static-mode');
+      try {
+        if (window.self !== window.top) document.body.classList.add('embedded-static');
+      } catch (_) {
+        document.body.classList.add('embedded-static');
+      }
       (async () => {
         const wsPill = document.getElementById('pill-ws');
         if (wsPill) {

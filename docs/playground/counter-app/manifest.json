@@ -3,18 +3,18 @@
   "mode": "static",
   "platform": "rn",
   "framework": "react-native",
-  "bundleBytes": 938116,
-  "browserRuntimeBytes": 896851,
+  "bundleBytes": 939581,
+  "browserRuntimeBytes": 898316,
   "appName": "counter-app",
   "previewId": "counter-app",
   "baseUrl": "./",
   "device": "iphone-17-pro",
-  "builtAt": "2026-12-21T07:31:20.943Z",
+  "builtAt": "2026-12-23T10:35:43.664Z",
   "entryHtml": "index.html",
   "manifestUrl": "manifest.json",
   "appBundle": "assets/app.505decb2.js",
   "compositorWorkerUrl": "../../_openpeach_shared/compositor-worker.3b14affd.js",
-  "browserRuntimeUrl": "../../_openpeach_shared/assets/browser-runtime.df652510.js",
+  "browserRuntimeUrl": "../../_openpeach_shared/assets/browser-runtime.8367a3a6.js",
   "assets": {
     "engineWasmUrl": "../../_openpeach_shared/assets/openpeach_engine.c53e1c93.wasm",
     "canvaskitJsUrl": "../../_openpeach_shared/canvaskit/canvaskit.44377759.js",
@@ -32,8 +32,8 @@
     },
     {
       "path": "index.html",
-      "sha256": "d2d2aaea62fa0f5c96e6986f0441d17bda2c11e2b15ca118aeeaa9ea87a7855d",
-      "bytes": 216103
+      "sha256": "8044dacd7a652466fbd258146bd838e5c310103374810076363460c806be08ee",
+      "bytes": 216847
     },
     {
       "path": "apple-touch-icon.png",
