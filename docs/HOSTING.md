@@ -103,19 +103,17 @@ With a warm cache volume:
 - Subsequent unchanged app builds hit the content-hashed `.wasm` cache in **~100–220 ms**.
 - New SwiftUI apps skip SDK recompilation and link directly against the prebuilt SDK archive.
 
-## 4. Self-Hosted & Managed Real-iPhone Build Worker (`bunx @openpeach/cli worker`)
+## 4. Self-Hosted Real-iPhone Build Worker (`bunx @openpeach/cli worker`)
 
-OpenPeach separates **instant Zero-VM browser previews** from **on-demand real-iPhone / native iOS builds** using the same HTTP + NDJSON worker protocol (`bunx @openpeach/cli worker`), so the browser UI behaves identically whether a build runs locally or on a managed cloud host:
+OpenPeach separates **instant Zero-VM browser previews** from **on-demand real-iPhone / native iOS builds** using the open-source HTTP + NDJSON worker protocol (`bunx @openpeach/cli worker`). You bring your own Mac or CI runner — OpenPeach is 100% MIT open source with no managed cloud lock-in.
 
-### Option A — Self-Hosted (Your Own Mac or Your Own XenoCI Key)
-
-Run on your own Mac (uses local Xcode/simctl):
+### Run on Your Own Mac (Local Xcode / `simctl`)
 
 ```bash
 bunx @openpeach/cli worker --backend local --token "$OPENPEACH_WORKER_TOKEN" --host 0.0.0.0 --port 4789
 ```
 
-Or run on any Linux server backed by your XenoCI account:
+### Run on a Linux Host with Your Own Remote Mac Runner (`--backend xenoci`)
 
 ```bash
 export BOX_API_KEY="box_..."
@@ -124,14 +122,9 @@ bunx @openpeach/cli worker --backend xenoci --token "$OPENPEACH_WORKER_TOKEN" --
 
 (`--backend auto` automatically selects `local` on macOS with Xcode and `xenoci` on Linux/cloud hosts.)
 
-### Option B — Managed Platform Service (Pro / Team Outcome-Based Plans)
+### Static PR Previews on GitHub Pages, S3, or Cloudflare R2
 
-For teams that prefer a zero-ops **Hosted PR Preview Hub** and on-demand **real-iPhone / TestFlight builds** without managing Mac hardware or XenoCI credentials (see [PRODUCTION.md](PRODUCTION.md) for plan details):
-
-1. Host the static browser preview via `bunx @openpeach/cli build` (Zero-VM, instant load) or push automatically with `bunx @openpeach/cli init-ci --publish-preview`.
-2. Run `bunx @openpeach/cli worker --backend xenoci` inside your private platform network with the platform's `BOX_API_KEY` (never exposed to browsers; redacted from all logs, NDJSON streams, and reports).
-3. When a user clicks **"Test on Real iPhone"** in the browser, your platform API forwards the job to `/v1/jobs` with:
-   - `{ deviceBuild: true }` -> XenoCI builds a real-device Release archive and the worker serves `/v1/jobs/:id/artifacts/device-build.zip`.
-   - `{ shipToTestFlight: true }` -> XenoCI runs `box ship` to archive, sign, and upload to TestFlight for direct iPhone installation.
-   - Default (`deviceBuild: false`) -> XenoCI simulator build + `screenshot.png` streamed live over `/v1/jobs/:id/stream`.
+1. Build a self-contained static preview with `bunx @openpeach/cli build . --out ./dist-preview`, or scaffold automated PR previews via `bunx @openpeach/cli init-ci --publish-preview`.
+2. Publish to GitHub Pages, Cloudflare Pages (static `docs/`), S3, or Cloudflare R2 (`bunx @openpeach/cli share ./dist-preview --upload r2 --bucket my-previews --update-manifest`).
+3. When a PR needs real-device testing or TestFlight distribution, point your CI or local runner at your self-hosted `openpeach worker` endpoint (`/v1/jobs` with `{ deviceBuild: true }` or `{ shipToTestFlight: true }`).
 

@@ -83,8 +83,8 @@ bunx @openpeach/cli share ./dist-preview --serve --port 4173 --coop-coep --updat
 # Upload a static preview to S3 or Cloudflare R2 (pure-Bun AWS SigV4)
 bunx @openpeach/cli share ./dist-preview --upload r2 --bucket my-previews --update-manifest
 
-# Generate a 2-tier GitHub Actions CI workflow (Zero-VM Tier 1 + Native iOS Tier 2)
-bunx @openpeach/cli init-ci --provider xenoci --publish-preview
+# Generate a 2-tier GitHub Actions CI workflow (Zero-VM PR previews + optional native iOS lane)
+bunx @openpeach/cli init-ci --publish-preview
 ```
 
 For full headless QA replay and `.oprec` recordings:

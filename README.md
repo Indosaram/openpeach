@@ -37,7 +37,9 @@
 <br />
 
 ```bash
+# Run your mobile app in the browser (zero VM) or connect your AI coding agent via MCP
 bunx @openpeach/cli run ./your-app
+bunx @openpeach/cli mcp
 # or install standalone (no Bun required):
 curl -fsSL https://raw.githubusercontent.com/Indosaram/openpeach/main/scripts/install.sh | sh
 ```
@@ -141,7 +143,7 @@ bun run build:compositor    # Build Native Skia C++20 compositor (libopenpeach_c
 bun run build:native        # Build C++20 engine kernels + Native Skia compositor
 bun run build:wasm          # Build Rust wasm32 engine (openpeach_engine.wasm)
 bun test                    # Run 689 Bun unit, integration, and E2E tests
-bun run test:swift          # Run 137 Swift 6 framework tests (OpenPeachSDK)
+bun run test:swift          # Run 143 Swift 6 framework tests (OpenPeachSDK)
 bun run test:kotlin         # Compile & run clean-room Kotlin/Compose prototype
 bun run bench:preview       # Execute 4-framework 35-app preview scoreboard
 bun run bench:ci            # Execute external app pixel-parity benchmark suite
@@ -177,10 +179,9 @@ bunx @openpeach/cli init-ci --publish-preview
 bunx @openpeach/cli init-ci --provider xenoci --publish-preview --release-ipa
 ```
 
-**Zero-VM + Real iPhone Hybrid Architecture:**
-- **Zero-VM PR Previews** — instant static HTML/JS/Wasm previews hosted on GitHub Pages, S3/R2, or the managed **PR Preview Hub**.
-- **Local Mac or XenoCI M4 Worker** — run `bunx @openpeach/cli worker --backend local` on your own Mac (Xcode/`simctl`) or `--backend xenoci` against XenoCI Mac mini M4 hardware.
-- **Managed Platform** — hosted multi-tenant PR Preview Hub + metered real-iPhone/TestFlight builds (`deviceBuild` + `shipToTestFlight`) with encrypted per-tenant Apple `.p8` signing. See [docs/HOSTING.md](docs/HOSTING.md) and [docs/PRODUCTION.md](docs/PRODUCTION.md).
+**Zero-VM + Self-Hosted Real-iPhone Hybrid Architecture (100% MIT Open Source):**
+- **Zero-VM PR Previews** — instant static HTML/JS/Wasm previews hosted on GitHub Pages, Cloudflare Pages, S3, or Cloudflare R2.
+- **Self-Hosted Mac or Remote Worker** — run `bunx @openpeach/cli worker --backend local` on your own Mac (Xcode/`simctl`) or `--backend xenoci` with your own remote Mac runner key (`BOX_API_KEY`) for real-device builds and TestFlight uploads. See [docs/HOSTING.md](docs/HOSTING.md).
 
 ## Capabilities
 
@@ -261,15 +262,15 @@ flowchart LR
 
 ## Verified Parity Benchmarks
 
-OpenPeach is verified across **689/689 Bun tests**, **137/137 Swift 6 tests (`OpenPeachSDK`)**, **4/4 120fps compositor gates**, **16/16 C4 + 8/8 UIKit-8 unmodified upstream apps** (`< 1.0%` RGBA pixel diff, per-channel threshold `12`, `3,162,132` pixels per frame against real iOS Simulator baselines, 0-line git diff in `external-apps/`), **12/12 held-out apps**, and **8/8 behavioral parity scenarios**.
+OpenPeach is verified across **143/143 Swift 6 tests (`OpenPeachSDK`)**, **4/4 120fps compositor gates**, **16/16 C4 + 8/8 UIKit-8 unmodified upstream apps** (`< 1.0%` RGBA pixel diff, per-channel threshold `12`, `3,162,132` pixels per frame against real iOS Simulator baselines on the macOS native Skia compositor via host CoreText SF Pro, 0-line git diff in `external-apps/` — browser CanvasKit and Linux builds fall back to Inter so font metrics differ slightly), **12/12 held-out apps**, and **8/8 behavioral parity scenarios**.
 
 | Metric | Verified Result |
 | :--- | :--- |
 | **4-Framework Preview Scoreboard** | **34 / 35 PASS (97.1%)** — React Native/Expo `13/14` (`92.9%`), SwiftUI `12/12` (`100%`), Capacitor `4/4` (`100%`), Flutter `5/5` (`100%`) ([full scoreboard](benchmarks/PREVIEW_SCOREBOARD.md)) |
-| **Unmodified Upstream Parity** | **16 / 16 C4 apps + 8 / 8 UIKit-8 apps PASS** (`< 1.0%` RGBA diff, 0-line git diff) |
+| **Unmodified Upstream Parity** | **16 / 16 C4 apps + 8 / 8 UIKit-8 apps PASS** (`< 1.0%` RGBA diff on macOS native Skia / CoreText SF Pro, 0-line git diff) |
 | **Held-Out & Behavioral Parity** | **12 / 12 held-out apps** · **8 / 8 behavioral scenarios** (coasting-scroll tap, nested gestures, keyboard avoidance, AX4 Dynamic Type) |
-| **Test Suites** | **689 / 689** Bun tests passing · **137 / 137** Swift 6 (`OpenPeachSDK`) tests passing · **4 / 4** 120fps gate |
-| **Formal Verification** | TLA+ model checks (`BillingCredits`, `PlatformJobQueue`, `RebuildAndStreaming`, `ShareCasAndLocks`), trace checks, Kani Rust proofs, `proptest`, and `fast-check` property tests in [`specs/`](specs/) (`bun run verify:formal`) |
+| **Test Suites** | **143 / 143** Swift 6 (`OpenPeachSDK`) tests passing · **4 / 4** 120fps gate · Cross-platform Bun unit, integration & race-regression suites |
+| **Formal Verification** | TLA+ model checks (`RebuildAndStreaming`, `ShareCasAndLocks`), trace checks, Kani Rust proofs, `proptest`, and `fast-check` property tests in [`specs/`](specs/) (`bun run verify:formal`) |
 | **SwiftWasm Phase A / B Shrink** | Phase A: **13.38 MB** raw / **5.01 MB** gzip (`~501 ms` warm edit, **169×** cache) · Phase B `--embedded=auto`: **117.6–233.8 KB** raw / **46.1–85.7 KB** gzip (**−98.3% to −99.1%**) · Range `206` **89.88%** cold-start avoided |
 | **120fps Compositor & Layout Engine** | Metal GPU: **0.039 ms** 500-layer / **0.004 ms** Liquid Glass `σ=24` · CPU 3x fallback: **3.175 ms** Liquid Glass / **0.114 ms** 2k-layer dirty · `computeLayout`: **0.119 ms** p50 (12.5×) · `computeDamageRects`: **0.003 ms** (195×) |
 | **Binary Streaming & Rust Wasm Kernels** | OPSD v1 binary WS (`/ws?encoding=binary`): **0.419 ms** p50 / **21.9 KB** (**−88.4%** wire vs JSON) · `openpeach_engine.wasm` (`2.69 KB`): **0.025 ms** 10k-spring batch (134×) · **0.37–0.45 ms** 3x RGBA diff (11–13.8×) |
@@ -302,8 +303,8 @@ Complex 6-app matrix (`expo-tab-router`, `rn-query-boilerplate`, `expo-stepcount
 ## 2-Tier GitHub Actions CI
 
 - **Tier 1 (`ubuntu-latest` — every PR & push to `main`)**: Bun-only (`oven-sh/setup-bun@v2`) unit & integration suites across `core`, `react-native`, `web`, `cli`, and `qa`; builds & smoke-tests the `3.4 MB` `bunx @openpeach/cli` tarball; verifies `openpeach build` static export; posts a fork-safe sticky PR summary via `packages/qa/src/pr-comment.ts` (falling back to `$GITHUB_STEP_SUMMARY` with zero paid secrets).
-- **Tier 2 (`macos-15` — nightly `schedule`, `workflow_dispatch`, `run-macos-parity` PR label, or `main` push)**: Runs `bun run test:swift` (`137` Swift 6 tests on `OpenPeachSDK`) and the full 16-app unmodified external parity matrix (`packages/qa/test/c4-sixteen-app-benchmark.test.ts`), uploads visual diff artifacts on failure, and posts sticky PR diff comments.
-- **Formal Verification (`specs/`)**: TLA+ specs (`PlatformJobQueue.tla`, `BillingCredits.tla`, `ShareCasAndLocks.tla`, `RebuildAndStreaming.tla`), trace checks, Kani Rust proofs (`scripts/run-kani.mjs`), Rust `proptest`, and `fast-check` property tests (`bun run verify:formal`).
+- **Tier 2 (`macos-15` — nightly `schedule`, `workflow_dispatch`, `run-macos-parity` PR label, or `main` push)**: Runs `bun run test:swift` (`143` Swift 6 tests on `OpenPeachSDK`) and the full 16-app unmodified external parity matrix (`packages/qa/test/c4-sixteen-app-benchmark.test.ts`), uploads visual diff artifacts on failure, and posts sticky PR diff comments.
+- **Formal Verification (`specs/`)**: TLA+ specs (`ShareCasAndLocks.tla`, `RebuildAndStreaming.tla`), trace checks, Kani Rust proofs (`scripts/run-kani.mjs`), Rust `proptest`, and `fast-check` property tests (`bun run verify:formal`).
 
 <details>
 <summary><strong>Repository Layout</strong></summary>
