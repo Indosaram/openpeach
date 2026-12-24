@@ -10,13 +10,10 @@ const REPO_ROOT = resolve(__dirname, '..');
 const GROUPS = {
   tla: [
     ['bun', 'specs/checks/run-tlc.check.mjs'],
-    ['bun', 'scripts/run-tlc.mjs', 'specs/PlatformJobQueue.tla'],
-    ['bun', 'scripts/run-tlc.mjs', 'specs/BillingCredits.tla'],
     ['bun', 'scripts/run-tlc.mjs', 'specs/ShareCasAndLocks.tla'],
     ['bun', 'scripts/run-tlc.mjs', 'specs/RebuildAndStreaming.tla'],
   ],
   traces: [
-    ['bun', 'specs/checks/platform-traces.check.ts'],
     ['bun', 'specs/checks/share-rebuild-traces.check.ts'],
   ],
   'fast-check': [
@@ -24,7 +21,6 @@ const GROUPS = {
       'bun',
       'test',
       'packages/core/test/state-machines.prop.test.ts',
-      'packages/platform/test/billing-auth.prop.test.ts',
       'packages/cli/test/rebuild-scheduler.prop.test.ts',
     ],
   ],

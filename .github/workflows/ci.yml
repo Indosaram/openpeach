@@ -80,14 +80,12 @@ jobs:
             packages/cli/test/openpeach-share.test.ts \
             packages/cli/test/static-bundle-split.test.ts \
             packages/cli/test/worker-xenoci-backend.test.ts \
-            packages/platform/test/platform.test.ts \
             packages/qa/test/ci-workflow.test.ts \
             packages/qa/test/manifest-v2-network-replay.test.ts \
             packages/qa/test/pr-comment.test.ts \
             packages/qa/test/qa.test.ts \
             packages/web/test/mock-panel.test.ts \
             packages/core/test/state-machines.prop.test.ts \
-            packages/platform/test/billing-auth.prop.test.ts \
             packages/cli/test/rebuild-scheduler.prop.test.ts \
             packages/core/test/deferred-sdk-cycle-race.test.ts \
             packages/core/test/map-tile-cache-race.test.ts \

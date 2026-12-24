@@ -53,7 +53,6 @@
   "scripts": {
     "build:cli": "bun scripts/build-cli.ts",
     "pack:check": "bun test packages/cli/test/packaging-bunx-smoke.test.ts",
-    "smoke:xenoci": "bun scripts/smoke-real-xenoci.ts",
     "build:compositor": "SKIA_DIR=\"$(bun run scripts/fetch-skia.ts --print-dir)\" && cmake -S native/compositor -B native/compositor/build -DSKIA_DIR=\"$SKIA_DIR\" && cmake --build native/compositor/build --parallel",
     "build:native": "cmake -S native/engine -B native/engine/build && cmake --build native/engine/build && bun run build:compositor",
     "build:wasm": "cargo build --manifest-path native/wasm-engine/Cargo.toml --target wasm32-unknown-unknown --release && cp native/wasm-engine/target/wasm32-unknown-unknown/release/openpeach_engine.wasm packages/web/public/openpeach_engine.wasm",
@@ -66,7 +65,6 @@
     "inspect": "bun packages/cli/src/cli.ts inspect",
     "test:swift": "swift test --package-path swift/OpenPeachSDK -Xswiftc -I -Xswiftc \"$PWD/swift/OpenPeachSDK/Sources/OpenPeachCommit/include\" -Xswiftc -I -Xswiftc \"$PWD/swift/OpenPeachSDK/Sources/UniformTypeIdentifiers/HostBridge/include\" -Xswiftc -I -Xswiftc \"$PWD/swift/OpenPeachSDK/Sources/os/HostBridge/include\"",
     "prewarm:swift": "bun scripts/prewarm-swift-cache.ts",
-    "platform:start": "bun packages/platform/src/cli.ts",
     "verify:formal": "bun scripts/verify-formal.mjs",
     "test:kotlin": "kotlinc kotlin/OpenPeachCompose/src/OpenPeachCompose.kt kotlin/OpenPeachCompose/src/OpenPeachComposeShims.kt kotlin/OpenPeachCompose/src/OpenPeachRuntimeHost.kt kotlin/OpenPeachCompose/src/shims/*.kt -include-runtime -d /tmp/openpeach-compose.jar && java -cp /tmp/openpeach-compose.jar openpeach.compose.OpenPeachComposeKt && rm -f /tmp/openpeach-compose.jar"
   },
