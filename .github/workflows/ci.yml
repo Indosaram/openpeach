@@ -239,7 +239,9 @@ jobs:
             rm -f /tmp/swiftly.pkg
             "$HOME/.swiftly/bin/swiftly" init --quiet-shell-followup -y --skip-install
           fi
-          echo "$HOME/.swiftly/bin" >> "$GITHUB_PATH"
+          # Keep swiftly out of GITHUB_PATH so host `swift test` uses Xcode's
+          # SDK-matched /usr/bin/swift, while swiftwasm-builder.ts auto-detects
+          # ~/.swiftly/bin/swift for SwiftWasm cross-compilation.
           export PATH="$HOME/.swiftly/bin:$PATH"
           if ! swift --version 2>/dev/null | grep -q "6\.4\.3"; then
             swiftly install 6.4.3 --use -y
