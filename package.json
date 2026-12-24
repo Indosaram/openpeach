@@ -64,7 +64,7 @@
     "setup:web-frameworks": "bun benchmarks/setup-web-frameworks.ts --build-cap",
     "qa": "bun packages/cli/src/cli.ts test",
     "inspect": "bun packages/cli/src/cli.ts inspect",
-    "test:swift": "swift test --package-path swift/OpenPeachSDK",
+    "test:swift": "swift test --package-path swift/OpenPeachSDK -Xswiftc -I -Xswiftc \"$PWD/swift/OpenPeachSDK/Sources/OpenPeachCommit/include\" -Xswiftc -I -Xswiftc \"$PWD/swift/OpenPeachSDK/Sources/UniformTypeIdentifiers/HostBridge/include\" -Xswiftc -I -Xswiftc \"$PWD/swift/OpenPeachSDK/Sources/os/HostBridge/include\"",
     "prewarm:swift": "bun scripts/prewarm-swift-cache.ts",
     "platform:start": "bun packages/platform/src/cli.ts",
     "verify:formal": "bun scripts/verify-formal.mjs",
