@@ -1,0 +1,4 @@
+module osHostBridge {
+    umbrella header "os_host_bridge.h"
+    export *
+}

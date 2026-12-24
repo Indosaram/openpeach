@@ -1,0 +1,4 @@
+module UniformTypeIdentifiersHostBridge {
+    umbrella header "uttype_host_bridge.h"
+    export *
+}

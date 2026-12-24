@@ -27,7 +27,7 @@ public typealias EmptyView = _OpenPeachEmptyView
 
 public struct _OpenPeachEmptyView: View {
     public typealias Body = Never
-    public init() {}
+    nonisolated public init() {}
     public var body: Never { fatalError("EmptyView is a primitive view") }
 }
 
