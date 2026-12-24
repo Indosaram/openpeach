@@ -147,18 +147,22 @@ private final class TrackedNativeHandle: NSObject {}
 
 @MainActor
 final class ExpoModulesCoreTests: XCTestCase {
-    override func setUp() async throws {
-        try await super.setUp()
-        FontHostMockState.shared.reset()
-        withUnsafePointer(to: &_fontHostImports) { ptr in
-            op_host_set_imports(ptr)
+    override func setUp() {
+        super.setUp()
+        MainActor.assumeIsolated {
+            FontHostMockState.shared.reset()
+            withUnsafePointer(to: &_fontHostImports) { ptr in
+                op_host_set_imports(ptr)
+            }
         }
     }
 
-    override func tearDown() async throws {
-        op_host_set_imports(nil)
-        OpenPeachHapticsRecorder.shared.reset()
-        try await super.tearDown()
+    override func tearDown() {
+        MainActor.assumeIsolated {
+            op_host_set_imports(nil)
+            OpenPeachHapticsRecorder.shared.reset()
+        }
+        super.tearDown()
     }
 
     // MARK: 1. Sync Function & Constants
