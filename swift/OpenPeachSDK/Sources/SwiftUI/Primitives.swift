@@ -446,6 +446,7 @@ extension Section: View where Parent: View, Content: View, Footer: View {
     public var body: Never { fatalError("Section is a primitive view") }
 }
 
+@MainActor
 extension Section where Parent == EmptyView, Content: View, Footer == EmptyView {
     public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content) {
         _ = _op
@@ -455,6 +456,7 @@ extension Section where Parent == EmptyView, Content: View, Footer == EmptyView 
     }
 }
 
+@MainActor
 extension Section where Parent == Text, Content: View, Footer == EmptyView {
     public init(_ header: String, _op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content) {
         _ = _op
@@ -472,6 +474,7 @@ extension Section where Parent == Text, Content: View, Footer == EmptyView {
     }
 }
 
+@MainActor
 extension Section where Parent: View, Content: View, Footer == EmptyView {
     public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: () -> Content, @ViewBuilder header: () -> Parent) {
         _ = _op
@@ -487,6 +490,7 @@ extension Section where Parent: View, Content: View, Footer == EmptyView {
     }
 }
 
+@MainActor
 extension Section where Parent == EmptyView, Content: View, Footer: View {
     public init(footer: Footer, @ViewBuilder content: () -> Content) {
         self.header = EmptyView()

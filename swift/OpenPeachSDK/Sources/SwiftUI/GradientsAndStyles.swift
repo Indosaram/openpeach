@@ -334,6 +334,7 @@ public extension ShapeStyle where Self == Color {
     static var accent: Color { .accentColor }
 }
 
+@MainActor
 public extension ShapeStyle where Self == LinearGradient {
     static func linearGradient(
         _ gradient: Gradient,
@@ -360,6 +361,7 @@ public extension ShapeStyle where Self == LinearGradient {
     }
 }
 
+@MainActor
 public extension ShapeStyle where Self == RadialGradient {
     static func radialGradient(
         _ gradient: Gradient,
@@ -380,6 +382,7 @@ public extension ShapeStyle where Self == RadialGradient {
     }
 }
 
+@MainActor
 public extension ShapeStyle where Self == AngularGradient {
     static func angularGradient(
         _ gradient: Gradient,

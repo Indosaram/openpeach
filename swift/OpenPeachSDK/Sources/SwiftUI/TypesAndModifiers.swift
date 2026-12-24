@@ -2389,7 +2389,9 @@ public extension MutableCollection where Self: RangeReplaceableCollection {
     }
 }
 
+@MainActor
 public struct ActionSheet {
+    @MainActor
     public struct Button {
         public let label: Text
         public let action: (() -> Void)?

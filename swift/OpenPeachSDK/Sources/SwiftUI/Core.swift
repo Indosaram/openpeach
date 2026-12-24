@@ -18,7 +18,7 @@ public protocol View {
 
 extension Never: View {
     public typealias Body = Never
-    nonisolated public var body: Never { fatalError("Never has no body") }
+    public var body: Never { fatalError("Never has no body") }
 }
 
 // MARK: - EmptyView

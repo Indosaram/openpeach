@@ -897,6 +897,7 @@ public extension View {
 // MARK: - Alert
 
 public struct Alert {
+    @MainActor
     public struct Button {
         public let label: Text
         public let action: (() -> Void)?

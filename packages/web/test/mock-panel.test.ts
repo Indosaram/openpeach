@@ -113,7 +113,7 @@ class CdpClient {
   }
 }
 
-async function waitForHttp(url: string, timeoutMs = 15000): Promise<void> {
+async function waitForHttp(url: string, timeoutMs = 30000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {

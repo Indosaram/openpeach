@@ -159,26 +159,7 @@ let package = Package(
         .testTarget(name: "SwiftUITests", dependencies: allSDKTargets),
         .testTarget(
             name: "AppleShimTests",
-            dependencies: [
-                "UniformTypeIdentifiers",
-                "OSLog",
-                "Combine",
-                "CoreLocation",
-                "StoreKit",
-                "SwiftData",
-                "AuthenticationServices",
-                "WeatherKit",
-                "ActivityKit",
-                "AppIntents",
-                "WidgetKit",
-                "AVFoundation",
-                "Network",
-                "WebKit",
-                "UserNotifications",
-                "SwiftUI",
-                "UIKit",
-                "os",
-            ]
+            dependencies: allSDKTargets
         ),
         .testTarget(name: "ExpoModulesCoreTests", dependencies: sdkTargets + ["ExpoModulesCore"]),
     ]
