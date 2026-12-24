@@ -1,7 +1,7 @@
 import CoreGraphics
 import CoreText
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 import QuartzCore
 
 /// Clean-room UILabel backed by an `OP_KIND_TEXT` layer and `OPCommitContent.text`.

@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 /// Clean-room `UITouch` representing the location, phase, and timing of a touch on the screen.
 @MainActor

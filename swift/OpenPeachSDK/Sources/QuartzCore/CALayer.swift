@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 // MARK: - Layer Supporting Types
 

@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 import QuartzCore
 
 /// Clean-room `UIEvent` carrying touch event metadata and the `op_dispatch_touch` C-ABI entry point.

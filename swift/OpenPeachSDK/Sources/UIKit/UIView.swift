@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 import QuartzCore
 
 /// Clean-room UIView backed by a `QuartzCore.CALayer`.

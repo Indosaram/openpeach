@@ -1,7 +1,7 @@
 import CoreGraphics
 import CoreText
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 /// Clean-room UIFont subclassing `CoreText.CTFont` (toll-free bridged on iOS).
 open class UIFont: CTFont, Equatable, Hashable, @unchecked Sendable {

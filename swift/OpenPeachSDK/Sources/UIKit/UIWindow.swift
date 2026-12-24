@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 import QuartzCore
 
 /// Clean-room UIWindow backed by an `OP_KIND_ROOT` layer.

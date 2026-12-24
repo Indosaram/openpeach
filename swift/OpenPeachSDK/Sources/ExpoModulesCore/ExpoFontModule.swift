@@ -1,7 +1,7 @@
 import CoreGraphics
 import CoreText
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 /// Clean-room wasm32-native `ExpoFontLoader` module implementing `loadAsync` and `getLoadedFonts`.
 /// Calls `op_font_register` so loaded font bytes register into the host CoreText/Skia font table.

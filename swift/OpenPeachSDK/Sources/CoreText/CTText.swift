@@ -1,6 +1,6 @@
 import Foundation
 import CoreGraphics
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 #if !canImport(Darwin)
 public struct CFRange: Equatable, Hashable, Sendable {

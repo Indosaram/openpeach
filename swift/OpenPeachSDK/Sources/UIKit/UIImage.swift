@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 /// Clean-room UIImage backed by engine-resolved image ids (`op_image_info`) or `CGImage`.
 open class UIImage: @unchecked Sendable {

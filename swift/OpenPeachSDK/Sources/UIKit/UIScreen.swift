@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 /// Physical and logical display metrics sourced from the host `op_screen_metrics` import,
 /// falling back to the iPhone 17 Pro (402x874 @3x) device preset when no host import table is installed.

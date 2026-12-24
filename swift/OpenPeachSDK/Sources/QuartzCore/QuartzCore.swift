@@ -1,6 +1,6 @@
 // OpenPeach clean-room QuartzCore (plan: .omo/plans/architecture-switch.md, track T2).
 @_exported import CoreGraphics
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 public typealias CFTimeInterval = Double
 

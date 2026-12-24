@@ -1,7 +1,7 @@
 import CoreGraphics
 import CoreText
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 import OpenPeachFoundation
 import QuartzCore
 import UIKit
@@ -532,7 +532,7 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
             shading: Shading? = nil,
             baseline: CGFloat = 0,
             openPeachImageId: UInt32 = 0,
-            renderingMode: UInt32 = UInt32(OP_IMAGE_RENDERING_ORIGINAL)
+            renderingMode: UInt32 = 0 // OP_IMAGE_RENDERING_ORIGINAL
         ) {
             self.size = size
             self.shading = shading

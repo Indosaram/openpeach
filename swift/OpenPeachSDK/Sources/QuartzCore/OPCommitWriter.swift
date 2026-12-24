@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 // MARK: - Commit Wire Model (mirrors op_commit.h)
 
@@ -120,8 +120,8 @@ public struct OPCommitText: Equatable, Sendable {
     public var runs: [OPCommitTextRun]
 
     public init(
-        alignment: UInt32 = UInt32(OP_TEXT_ALIGN_NATURAL),
-        lineBreakMode: UInt32 = UInt32(OP_LINE_BREAK_TRUNCATE_TAIL),
+        alignment: UInt32 = 4, // OP_TEXT_ALIGN_NATURAL
+        lineBreakMode: UInt32 = 4, // OP_LINE_BREAK_TRUNCATE_TAIL
         numberOfLines: UInt32 = 1,
         lineSpacing: Double = 0,
         minimumLineHeight: Double = 0,

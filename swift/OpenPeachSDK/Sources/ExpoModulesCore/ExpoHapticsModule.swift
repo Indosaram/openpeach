@@ -1,5 +1,5 @@
 import Foundation
-import OpenPeachCommit
+internal import OpenPeachCommit
 
 /// Recorded haptic feedback invocation captured from `HapticsModule` on wasm32 or host tests.
 public struct OpenPeachHapticEvent: Equatable, Sendable {
