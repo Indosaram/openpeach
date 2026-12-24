@@ -546,7 +546,7 @@ interface PlaygroundTarget {
   label: string;
   framework: string;
   projectDir: string;
-  device: 'iphone-17-pro' | 'pixel-9-pro';
+  device: 'iphone-17-pro' | 'pixel-9';
 }
 
 async function main() {

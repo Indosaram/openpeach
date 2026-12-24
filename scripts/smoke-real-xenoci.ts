@@ -37,14 +37,16 @@ function hasLocalBoxLogin(): boolean {
   }
 }
 
-function parseArgs(argv: string[]) {
+type SmokeMode = 'simulator' | 'device-build' | 'testflight';
+
+function parseArgs(argv: string[]): { projectDir: string; mode: SmokeMode; checkOnly: boolean } {
   let projectDir = resolveDefaultProjectDir();
-  let mode: 'simulator' | 'device-build' | 'testflight' = 'device-build';
+  let mode: SmokeMode = 'device-build';
   let checkOnly = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === '--project') projectDir = path.resolve(argv[++i]!);
-    else if (a === '--mode') mode = argv[++i] as typeof mode;
+    else if (a === '--mode') mode = argv[++i] as SmokeMode;
     else if (a === '--check-only') checkOnly = true;
   }
   return { projectDir, mode, checkOnly };
@@ -136,8 +138,16 @@ try {
 
   console.log(`Streaming live XenoCI job ${job.id} (${mode})...`);
   const streamRes = await fetch(`${platform.url}${streamUrl}`, { headers });
-  for await (const chunk of streamRes.body!) {
-    process.stdout.write(new TextDecoder().decode(chunk));
+  const reader = streamRes.body?.getReader();
+  const decoder = new TextDecoder();
+  if (reader) {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      process.stdout.write(decoder.decode(value, { stream: true }));
+    }
+    const tail = decoder.decode();
+    if (tail) process.stdout.write(tail);
   }
 
   const finalRes = await fetch(`${platform.url}/api/v1/native-jobs/${job.id}`, { headers });

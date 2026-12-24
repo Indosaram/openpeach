@@ -157,7 +157,7 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     const tarGz = await createSampleRnTarGz();
     const form = new FormData();
     form.set('name', 'My RN App');
-    form.set('archive', new Blob([tarGz], { type: 'application/gzip' }), 'app.tar.gz');
+    form.set('archive', new Blob([tarGz as BlobPart], { type: 'application/gzip' }), 'app.tar.gz');
 
     const createPreviewRes = await fetch(`${platform.url}/api/v1/previews`, {
       method: 'POST',
@@ -193,7 +193,7 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     // 5. Credit enforcement: 0-credit user creates own preview, gets 402 on native build
     const formZero = new FormData();
     formZero.set('name', 'Zero Credit App');
-    formZero.set('archive', new Blob([tarGz], { type: 'application/gzip' }), 'app.tar.gz');
+    formZero.set('archive', new Blob([tarGz as BlobPart], { type: 'application/gzip' }), 'app.tar.gz');
     const zeroPrev = (await (
       await fetch(`${platform.url}/api/v1/previews`, { method: 'POST', headers: zeroHeaders, body: formZero })
     ).json()) as { preview: { id: string } };
@@ -496,7 +496,7 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
     const { apiKey } = platform.store.createTenant({ name: 'Sandbox Tenant', plan: 'free' });
     const form = new FormData();
     form.set('name', 'sandboxed-app');
-    form.set('archive', new Blob([archiveBytes], { type: 'application/gzip' }), 'app.tar.gz');
+    form.set('archive', new Blob([archiveBytes as BlobPart], { type: 'application/gzip' }), 'app.tar.gz');
 
     const upRes = await fetch(`${platform.url}/api/v1/previews`, {
       method: 'POST',
@@ -695,7 +695,7 @@ describe('@openpeach/platform — Control Plane E2E (Managed & Self-Hosted)', ()
 
       // Call private failJob with retryable=true and retryable=false on already-cancelled job
       const failJobFn = (queue as unknown as {
-        failJob: (j: typeof job, msg: string, retryable: boolean) => void;
+        failJob: (j: Omit<typeof job, 'status'> & { status: string }, msg: string, retryable: boolean) => void;
       }).failJob.bind(queue);
 
       failJobFn({ ...job, status: 'queued' }, 'transient failure', true);

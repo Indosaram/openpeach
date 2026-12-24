@@ -892,13 +892,6 @@ export function RefreshControl(_props: Record<string, unknown> = {}): SceneNode 
   return null;
 }
 
-export function KeyboardAvoidingView(
-  props: ViewProps & { behavior?: 'height' | 'position' | 'padding'; keyboardVerticalOffset?: number } = {},
-  ...children: SceneChild[]
-): SceneNode {
-  return buildView(props, children);
-}
-
 export type ImageSourcePropType =
   | string
   | number

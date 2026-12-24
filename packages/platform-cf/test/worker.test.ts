@@ -41,7 +41,7 @@ function createMockD1(): D1DatabaseLike {
   };
 }
 
-function createMockR2(): R2BucketLike {
+function createMockR2(): R2BucketLike & { size: () => number } {
   const store = new Map<string, { data: Uint8Array; contentType?: string }>();
   return {
     async get(key: string) {

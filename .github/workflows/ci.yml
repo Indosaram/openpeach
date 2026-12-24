@@ -222,6 +222,36 @@ jobs:
       - name: Install dependencies (Bun only)
         run: bun install --frozen-lockfile
 
+      - name: Cache Swift toolchain (swiftly) and SwiftWasm SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.swiftly
+            ~/Library/Developer/Toolchains
+            ~/Library/org.swift.swiftpm/swift-sdks
+          key: ${{ runner.os }}-swift-6.4.3-wasm-sdk-v1
+
+      - name: Setup Swift 6.4.3 and SwiftWasm SDK
+        run: |
+          if [ ! -x "$HOME/.swiftly/bin/swiftly" ]; then
+            curl -fsSL https://download.swift.org/swiftly/darwin/swiftly.pkg -o /tmp/swiftly.pkg
+            installer -pkg /tmp/swiftly.pkg -target CurrentUserHomeDirectory
+            rm -f /tmp/swiftly.pkg
+            "$HOME/.swiftly/bin/swiftly" init --quiet-shell-followup -y --skip-install
+          fi
+          echo "$HOME/.swiftly/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.swiftly/bin:$PATH"
+          if ! swift --version 2>/dev/null | grep -q "6\.4\.3"; then
+            swiftly install 6.4.3 --use -y
+          fi
+          swift --version
+          if ! swift sdk list 2>/dev/null | grep -q "^swift-6\.4\.3-RELEASE_wasm$"; then
+            curl -fsSL https://download.swift.org/swift-6.4.3-release/wasm-sdk/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE_wasm.artifactbundle.tar.gz -o /tmp/swift-6.4.3-RELEASE_wasm.artifactbundle.tar.gz
+            swift sdk install /tmp/swift-6.4.3-RELEASE_wasm.artifactbundle.tar.gz
+            rm -f /tmp/swift-6.4.3-RELEASE_wasm.artifactbundle.tar.gz
+          fi
+          swift sdk list
+
       - name: Cache SwiftWasm artifacts and SwiftPM build directory
         uses: actions/cache@v4
         with:
