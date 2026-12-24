@@ -221,7 +221,9 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
     }
   });
 
-  test('rn/expo external-apps git checkouts have 0 modified/untracked files and 0-line git diff', () => {
+  test.skipIf(!hasLocalExternalApps)(
+    'rn/expo external-apps git checkouts have 0 modified/untracked files and 0-line git diff',
+    () => {
     const uniqueRepos = new Set(rnExpoApps.map((a) => a.repoDir));
     expect(uniqueRepos.size).toBeGreaterThanOrEqual(6);
 
