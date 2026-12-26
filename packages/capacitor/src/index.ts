@@ -6,6 +6,7 @@ export {
   buildCapacitorBridgeShimScript,
   buildCapacitorBridgeShimTag,
   injectCapacitorShimIntoHtml,
+  rewriteSafeAreaEnv,
   type CapacitorBridgeShimOptions,
 } from './bridge-shim.ts';
 export {

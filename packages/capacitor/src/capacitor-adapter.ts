@@ -10,7 +10,7 @@ import type {
   SceneDiffPacket,
   ServerStreamMessage,
 } from '../../streaming/src/protocol.ts';
-import { injectCapacitorShimIntoHtml } from './bridge-shim.ts';
+import { injectCapacitorShimIntoHtml, rewriteSafeAreaEnv } from './bridge-shim.ts';
 import {
   detectCapacitorProject,
   type CapacitorProjectDetection,
@@ -165,8 +165,9 @@ export class CapacitorProjectAdapter implements LiveProjectAdapter {
       });
     }
 
-    const bytes = fs.readFileSync(filePath);
-    return new Response(bytes, {
+    const rewritable = ext === '.css' || ext === '.js' || ext === '.mjs';
+    const body = rewritable ? rewriteSafeAreaEnv(fs.readFileSync(filePath, 'utf8')) : fs.readFileSync(filePath);
+    return new Response(body, {
       status: 200,
       headers: {
         'Content-Type': contentType,

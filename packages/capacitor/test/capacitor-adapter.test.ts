@@ -5,8 +5,10 @@ import path from 'node:path';
 import {
   CAPACITOR_MOUNT_PREFIX,
   CapacitorProjectAdapter,
+  buildCapacitorBridgeShimScript,
   detectCapacitorProject,
   injectCapacitorShimIntoHtml,
+  rewriteSafeAreaEnv,
 } from '../src/index.ts';
 import { resolveDevicePreset } from '../../core/src/device-presets.ts';
 
@@ -68,6 +70,39 @@ describe('@openpeach/capacitor', () => {
     expect(out).toContain('<base href="./" />');
     expect(out).toContain('src="./assets/app.js"');
     expect(out).toContain("new URL('./', location.href).href");
+  });
+
+  test('shim exposes the platform and native plugins through the hooks bundled @capacitor/core reads', async () => {
+    const root = { style: { setProperty() {} }, setAttribute() {} };
+    const win: Record<string, any> = { addEventListener() {} };
+    const doc = { documentElement: root, readyState: 'complete', addEventListener() {} };
+    new Function('window', 'document', buildCapacitorBridgeShimScript({ appId: 'a', appName: 'A', platform: 'android' }))(win, doc);
+    expect(win.CapacitorCustomPlatform.name).toBe('android');
+
+    const cap = win.Capacitor;
+    const purchases = cap.PluginHeaders.find((h: { name: string }) => h.name === 'Purchases');
+    expect(purchases.methods).toContainEqual({ name: 'purchasePackage', rtype: 'promise' });
+    expect(purchases.methods).toContainEqual({ name: 'addListener', rtype: 'callback' });
+
+    // @capacitor/core replaces the entry with a proxy that calls back into nativePromise.
+    cap.Plugins.Purchases = { getCustomerInfo: () => cap.nativePromise('Network', 'unexpected') };
+    expect((await cap.nativePromise('Purchases', 'getCustomerInfo')).customerInfo.activeSubscriptions).toEqual([]);
+
+    let pushed: { activeSubscriptions: string[] } | undefined;
+    await cap.nativeCallback('Purchases', 'addCustomerInfoUpdateListener', (info: typeof pushed) => { pushed = info; });
+    await cap.nativePromise('Purchases', 'purchasePackage', {});
+    expect(pushed?.activeSubscriptions).toEqual(['premium']);
+
+    const callbackId = await cap.nativeCallback('Network', 'addListener', { eventName: 'networkStatusChange' }, () => {});
+    expect(typeof callbackId).toBe('string');
+    await cap.nativePromise('Network', 'removeListener', { eventName: 'networkStatusChange', callbackId });
+  });
+
+  test('rewriteSafeAreaEnv points safe-area env() at the device insets and keeps fallbacks', () => {
+    expect(rewriteSafeAreaEnv('padding:calc(16px + env(safe-area-inset-top)) env( safe-area-inset-right, 4px)')).toBe(
+      'padding:calc(16px + var(--openpeach-safe-top)) var(--openpeach-safe-right, 4px)'
+    );
+    expect(rewriteSafeAreaEnv('height:env(keyboard-inset-height)')).toBe('height:env(keyboard-inset-height)');
   });
 
   test('CapacitorProjectAdapter serves built webDir with injected shim and blocks path traversal', async () => {

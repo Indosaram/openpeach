@@ -319,16 +319,25 @@ export function buildCapacitorBridgeShimScript(opts: CapacitorBridgeShimOptions)
         return Promise.resolve({ customerInfo: { entitlements: { active: active, all: active }, activeSubscriptions: mockState.purchases.entitled ? ['premium'] : [] } });
       },
       getOfferings: function () {
-        return Promise.resolve({ current: { identifier: 'default', availablePackages: mockState.purchases.products.map(function (p) { return { identifier: p.identifier, product: p }; }) } });
+        return Promise.resolve({ current: { identifier: 'default', availablePackages: mockState.purchases.products.map(function (p) {
+          var product = Object.assign({ productCategory: 'NON_SUBSCRIPTION', productType: 'NON_CONSUMABLE', subscriptionPeriod: null }, p);
+          return { identifier: p.identifier, packageType: p.packageType || 'LIFETIME', product: product };
+        }) } });
+      },
+      addCustomerInfoUpdateListener: function (_opts, cb) {
+        return addPluginListener('Purchases', 'customerInfo', cb).then(function () { return 'customerInfo'; });
       },
       purchasePackage: function (opts) {
         mockState.purchases.entitled = true;
         emitHostEvent('Purchases', 'purchasePackage', opts);
-        return Plugins.Purchases.getCustomerInfo();
+        return nativePlugins.Purchases.getCustomerInfo().then(function (result) {
+          notifyPluginListeners('Purchases', 'customerInfo', result.customerInfo);
+          return result;
+        });
       },
       restorePurchases: function () {
         emitHostEvent('Purchases', 'restorePurchases', {});
-        return Plugins.Purchases.getCustomerInfo();
+        return nativePlugins.Purchases.getCustomerInfo();
       }
     }),
     Preferences: makePlugin('Preferences', {
@@ -391,7 +400,50 @@ export function buildCapacitorBridgeShimScript(opts: CapacitorBridgeShimOptions)
     }
   });
 
+  // Bundled @capacitor/core replaces getPlatform/registerPlugin on window.Capacitor. These are the
+  // hooks it reads instead: the platform name, and the plugins that have a native side.
+  window.CapacitorCustomPlatform = {
+    get name() { return state.platform || 'ios'; },
+    plugins: {}
+  };
+  var pluginHeaders = Object.keys(Plugins).map(function (name) {
+    var methods = Object.keys(Plugins[name]).filter(function (key) { return typeof Plugins[name][key] === 'function'; });
+    return {
+      name: name,
+      methods: methods.concat('removeListener').map(function (method) {
+        return { name: method, rtype: /^(watchPosition|add\\w*Listener)$/.test(method) ? 'callback' : 'promise' };
+      })
+    };
+  });
+  // @capacitor/core overwrites window.Capacitor.Plugins entries with its own proxies.
+  var nativePlugins = Object.assign({}, Plugins);
+  var listenerHandles = Object.create(null);
+  var nextListenerId = 0;
+
+  function nativePromise(pluginName, method, options) {
+    if (method === 'removeListener') {
+      var handle = listenerHandles[options.callbackId];
+      delete listenerHandles[options.callbackId];
+      return handle ? handle.remove() : Promise.resolve();
+    }
+    return nativePlugins[pluginName][method](options);
+  }
+
+  function nativeCallback(pluginName, method, options, callback) {
+    // Plugins such as Purchases take the callback as their only argument.
+    if (typeof options === 'function') { callback = options; options = {}; }
+    if (method !== 'addListener') return nativePlugins[pluginName][method](options, callback);
+    return nativePlugins[pluginName].addListener(options.eventName, callback).then(function (handle) {
+      var id = String(++nextListenerId);
+      listenerHandles[id] = handle;
+      return id;
+    });
+  }
+
   window.Capacitor = {
+    PluginHeaders: pluginHeaders,
+    nativePromise: nativePromise,
+    nativeCallback: nativeCallback,
     isNativePlatform: function () { return true; },
     getPlatform: function () { return state.platform || 'ios'; },
     isPluginAvailable: function (name) { return typeof name === 'string' && name.length > 0; },
@@ -409,6 +461,14 @@ export function buildCapacitorBridgeShimScript(opts: CapacitorBridgeShimOptions)
       return Plugins[pluginName];
     }
   };
+
+  // <base> points at the mount directory, so a plain '#route' link would reload the page.
+  document.addEventListener('click', function (ev) {
+    var link = ev.target && ev.target.closest && ev.target.closest('a[href^="#"]');
+    if (!link || link.target || ev.defaultPrevented || ev.button || ev.metaKey || ev.ctrlKey || ev.shiftKey) return;
+    ev.preventDefault();
+    location.hash = link.getAttribute('href');
+  });
 
   window.addEventListener('message', function (ev) {
     var msg = ev && ev.data;
@@ -438,6 +498,14 @@ export function buildCapacitorBridgeShimScript(opts: CapacitorBridgeShimOptions)
 })();`;
 }
 
+/**
+ * A desktop browser reports 0 for `env(safe-area-inset-*)`, so app styles read the
+ * device insets the shim sets on the document root instead.
+ */
+export function rewriteSafeAreaEnv(source: string): string {
+  return source.replace(/\benv\(\s*safe-area-inset-(top|bottom|left|right)\b/g, 'var(--openpeach-safe-$1');
+}
+
 export function buildCapacitorBridgeShimTag(opts: CapacitorBridgeShimOptions): string {
   return `<script data-openpeach-capacitor-shim="1">${buildCapacitorBridgeShimScript(opts)}</script>`;
 }
@@ -453,7 +521,7 @@ export function injectCapacitorShimIntoHtml(
   rewriteRootRelative = false
 ): string {
   const tag = buildCapacitorBridgeShimTag(opts);
-  let out = html;
+  let out = rewriteSafeAreaEnv(html);
   if (rewriteRootRelative) {
     out = out.replace(/<base\s+href=["']\/["']\s*\/?>/i, '<base href="./" />');
     // Rewrite root-relative src="/..." and href="/..." (excluding protocol-relative "//..." and anchor links)

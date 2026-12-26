@@ -53,7 +53,7 @@ import {
   detectFlutterProject,
   detectTauriProject,
 } from '../project-adapter.ts';
-import { injectCapacitorShimIntoHtml } from '../../../capacitor/src/index.ts';
+import { injectCapacitorShimIntoHtml, rewriteSafeAreaEnv } from '../../../capacitor/src/index.ts';
 import {
   ensureFlutterWebBuild,
   injectFlutterShimIntoHtml,
@@ -1170,7 +1170,6 @@ function createCapacitorAssetRewriter(
   } catch {
     return (_rel, bytes) => bytes;
   }
-  if (topDirs.size === 0) return (_rel, bytes) => bytes;
 
   const escapedDirs = [...topDirs]
     .sort((a, b) => b.length - a.length)
@@ -1187,15 +1186,15 @@ function createCapacitorAssetRewriter(
     if (ext !== '.css' && ext !== '.js' && ext !== '.mjs') return bytes;
     const raw = new TextDecoder().decode(bytes);
     const dirPosix = path.posix.dirname(relAppPath);
-    let updated = raw;
-    if (ext === '.css') {
-      updated = raw.replace(cssUrlRe, (_m, quote: string, topDir: string, rest: string) => {
+    let updated = rewriteSafeAreaEnv(raw);
+    if (topDirs.size > 0 && ext === '.css') {
+      updated = updated.replace(cssUrlRe, (_m, quote: string, topDir: string, rest: string) => {
         let rel = path.posix.relative(dirPosix === '.' ? '' : dirPosix, `${topDir}/${rest}`);
         if (!rel.startsWith('.')) rel = `./${rel}`;
         return `url(${quote}${rel}${quote})`;
       });
-    } else {
-      updated = raw.replace(vitePreloadBaseRe, (_m, _quote: string, topDir: string, varName: string) => {
+    } else if (topDirs.size > 0) {
+      updated = updated.replace(vitePreloadBaseRe, (_m, _quote: string, topDir: string, varName: string) => {
         let rel = path.posix.relative(dirPosix === '.' ? '' : dirPosix, topDir);
         if (!rel) rel = '.';
         if (!rel.startsWith('.')) rel = `./${rel}`;
