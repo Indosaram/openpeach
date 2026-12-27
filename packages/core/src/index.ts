@@ -617,5 +617,40 @@ export type {
   PreviewManifestV1,
 } from './preview-manifest.ts';
 
+export {
+  LOCATION_HOST_CHANNEL,
+  WEATHER_HOST_CHANNEL,
+  LOCATION_WEATHER_CONTRACT_VERSION,
+  LOCATION_PRESETS,
+  DEFAULT_WEATHER_FIXTURES,
+  validateCoordinates,
+  findNearestLocationPreset,
+  resolveDeterministicPlacemark,
+  createLocationWeatherBridge,
+  createMockBusLocationWeatherBridge,
+} from './location-weather-bridge.ts';
+export type {
+  LocationAuthorizationStatus,
+  LocationPresetId,
+  DeterministicPlacemarkPayload,
+  LocationPresetDefinition,
+  WeatherCurrentFixture,
+  WeatherHourFixture,
+  WeatherDayFixture,
+  WeatherAttributionFixture,
+  WeatherFixturePayload,
+  LocationCoordinateValidationResult,
+  LocationQueryRequest,
+  LocationQuerySuccessResponse,
+  LocationWeatherErrorResponse,
+  LocationQueryResponse,
+  WeatherQueryRequest,
+  WeatherQuerySuccessResponse,
+  WeatherQueryResponse,
+  SwiftWasmLocationWeatherBridge,
+  LocationWeatherBridgeOptions,
+  MockBridgeBusLocationAdapter,
+} from './location-weather-bridge.ts';
+
 
 

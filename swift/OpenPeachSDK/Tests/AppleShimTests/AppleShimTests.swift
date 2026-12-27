@@ -543,6 +543,82 @@ struct AppleShimTests {
         #expect(dailyOnly.first?.highTemperature.value ?? 0 > dailyOnly.first?.lowTemperature.value ?? 999)
     }
 
+    // MARK: - CoreLocation
+
+    private final class SampleLocationDelegate: CLLocationManagerDelegate {
+        var locations: [CLLocation] = []
+        var errors: [any Error] = []
+        var authChanges: [CLAuthorizationStatus] = []
+
+        func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+            self.locations.append(contentsOf: locations)
+        }
+
+        func locationManager(_ manager: CLLocationManager, didFailWithError error: any Error) {
+            self.errors.append(error)
+        }
+
+        func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+            self.authChanges.append(manager.authorizationStatus)
+        }
+    }
+
+    @Test("CoreLocation CLGeocoder returns deterministic Tokyo/Seoul/Cupertino placemarks and handles invalid coords")
+    func coreLocationGeocoderAndManagerStubs() async throws {
+        let geocoder = CLGeocoder()
+
+        let tokyo = try await geocoder.reverseGeocodeLocation(CLLocation(latitude: 35.6940, longitude: 139.7536))
+        #expect(tokyo.first?.locality == "千代田区")
+        #expect(tokyo.first?.administrativeArea == "東京都")
+        #expect(tokyo.first?.isoCountryCode == "JP")
+
+        let seoul = try await geocoder.reverseGeocodeLocation(CLLocation(latitude: 37.5634, longitude: 127.0369))
+        #expect(seoul.first?.locality == "성동구")
+        #expect(seoul.first?.administrativeArea == "서울특별시")
+        #expect(seoul.first?.isoCountryCode == "KR")
+
+        let cupertino = try await geocoder.reverseGeocodeLocation(CLLocation(latitude: 37.3349, longitude: -122.0090))
+        #expect(cupertino.first?.locality == "Cupertino")
+        #expect(cupertino.first?.isoCountryCode == "US")
+
+        // Out-of-range and NaN coordinates return clean CLError without crash
+        do {
+            _ = try await geocoder.reverseGeocodeLocation(CLLocation(latitude: 999, longitude: 999))
+            Issue.record("Expected CLError for out-of-range coordinates (999, 999)")
+        } catch let err as CLError {
+            #expect(err.code == .geocodeFoundNoResult)
+        }
+
+        do {
+            _ = try await geocoder.reverseGeocodeLocation(CLLocation(latitude: Double.nan, longitude: 139.7536))
+            Issue.record("Expected CLError for NaN coordinates")
+        } catch let err as CLError {
+            #expect(err.code == .geocodeFoundNoResult)
+        }
+
+        // Completion handler overload compiles and returns deterministic placemark / error
+        var handlerLocality: String?
+        geocoder.reverseGeocodeLocation(CLLocation(latitude: 35.6940, longitude: 139.7536)) { placemarks, error in
+            #expect(error == nil)
+            handlerLocality = placemarks?.first?.locality
+        }
+        #expect(handlerLocality == "千代田区")
+
+        // CLLocationManager & delegate
+        let manager = CLLocationManager()
+        let delegate = SampleLocationDelegate()
+        manager.delegate = delegate
+        manager.requestWhenInUseAuthorization()
+        manager.requestLocation()
+        #expect(delegate.authChanges.count == 1)
+        #expect(delegate.locations.count == 1)
+        #expect(delegate.errors.isEmpty)
+
+        manager.authorizationStatus = .denied
+        manager.requestLocation()
+        #expect(delegate.errors.count == 1)
+    }
+
     // MARK: - ActivityKit
 
     private struct SampleTruckAttributes: ActivityAttributes {

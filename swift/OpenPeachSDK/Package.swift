@@ -99,7 +99,7 @@ let package = Package(
         ),
         // Phase 2: Apple framework shims.
         .target(name: "Combine"),
-        .target(name: "CoreLocation"),
+        .target(name: "CoreLocation", dependencies: ["OpenPeachCommit"]),
         .target(name: "LocalAuthentication"),
         .target(name: "CoreMotion"),
         .target(name: "CoreBluetooth"),
@@ -134,7 +134,7 @@ let package = Package(
         .target(name: "SwiftData", dependencies: ["SwiftUI"]),
         .target(name: "StoreKit", dependencies: ["SwiftUI"]),
         .target(name: "AuthenticationServices", dependencies: ["UIKit", "SwiftUI"]),
-        .target(name: "WeatherKit", dependencies: ["CoreLocation"]),
+        .target(name: "WeatherKit", dependencies: ["CoreLocation", "OpenPeachCommit"]),
         .target(name: "ActivityKit", dependencies: ["UserNotifications"]),
         .target(name: "AppIntents", dependencies: ["SwiftUI"]),
         .target(name: "WidgetKit", dependencies: ["CoreGraphics", "SwiftUI", "AppIntents", "ActivityKit"]),
