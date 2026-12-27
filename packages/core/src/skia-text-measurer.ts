@@ -247,9 +247,13 @@ function measureWithParagraph(
           : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
     // Without an explicit lineHeight the line box is UIFont.lineHeight, not Skia's whole-point line.
+    const extraLineSpacing =
+      style.lineHeight == null && typeof style.lineSpacing === 'number' && style.lineSpacing > 0
+        ? Math.max(0, lines.length - 1) * style.lineSpacing
+        : 0;
     const height =
       style.lineHeight == null && fontSize > 0
-        ? Math.round(iosSystemTextBoxHeight(Math.max(1, lines.length), fontSize, resolveDevicePreset().scale) * 100) / 100
+        ? Math.round((iosSystemTextBoxHeight(Math.max(1, lines.length), fontSize, resolveDevicePreset().scale) + extraLineSpacing) * 100) / 100
         : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
 
     return {
@@ -286,7 +290,7 @@ export function createSkiaTextMeasurer(ck: CanvasKit, provider: TypefaceFontProv
             )
             .join(',')
         : '';
-    const key = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
+    const key = `${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
     const cached = cache.get(key);
     if (cached) return cached;
     const result = measureWithParagraph(ck, provider, content, style, layoutWidth);

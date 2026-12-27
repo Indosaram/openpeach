@@ -658,17 +658,21 @@ open class UINavigationBar: UIView {
         let w = bounds.width
         let h = bounds.height
         let barRowH = min(Self.compactHeight(for: .main, isModalSheet: isModalSheet), h)
-        let horizontalInset: CGFloat = 12
+        let topRowH: CGFloat = (!isModalSheet &&
+            UIScreen.main.traitCollection.userInterfaceIdiom == .phone &&
+            !UIScreen.main.orientation.isLandscape &&
+            barRowH >= 44) ? 44 : barRowH
+        let horizontalInset: CGFloat = 16
 
         // Back button
         var leftCursor = horizontalInset
         if !backButtonView.isHidden {
-            let fitted = backButtonLabel.sizeThatFits(CGSize(width: w * 0.4, height: barRowH))
+            let fitted = backButtonLabel.sizeThatFits(CGSize(width: w * 0.4, height: topRowH))
             let btnW = max(44, fitted.width + 8)
-            backButtonView.frame = CGRect(x: leftCursor, y: 0, width: btnW, height: barRowH)
+            backButtonView.frame = CGRect(x: leftCursor, y: 0, width: btnW, height: topRowH)
             backButtonLabel.frame = CGRect(
                 x: 0,
-                y: (barRowH - fitted.height) / 2,
+                y: (topRowH - fitted.height) / 2,
                 width: btnW,
                 height: fitted.height
             )
@@ -677,34 +681,34 @@ open class UINavigationBar: UIView {
 
         // Left items
         for v in _leftItemViews {
-            let size = v.frame.size == .zero ? CGSize(width: 44, height: barRowH) : v.frame.size
-            v.frame = CGRect(x: leftCursor, y: (barRowH - size.height) / 2, width: size.width, height: size.height)
+            let size = v.frame.size == .zero ? CGSize(width: 44, height: topRowH) : v.frame.size
+            v.frame = CGRect(x: leftCursor, y: (topRowH - size.height) / 2, width: size.width, height: size.height)
             leftCursor += size.width + 8
         }
 
         // Right items (laid out right-to-left)
         var rightCursor = w - horizontalInset
         for v in _rightItemViews {
-            let size = v.frame.size == .zero ? CGSize(width: 44, height: barRowH) : v.frame.size
+            let size = v.frame.size == .zero ? CGSize(width: 44, height: topRowH) : v.frame.size
             rightCursor -= size.width
-            v.frame = CGRect(x: rightCursor, y: (barRowH - size.height) / 2, width: size.width, height: size.height)
+            v.frame = CGRect(x: rightCursor, y: (topRowH - size.height) / 2, width: size.width, height: size.height)
             rightCursor -= 8
         }
 
         // Inline title or custom titleView
         if let customTitle = _activeTitleView {
             let availW = max(0, rightCursor - leftCursor)
-            let fitted = customTitle.sizeThatFits(CGSize(width: availW, height: barRowH))
+            let fitted = customTitle.sizeThatFits(CGSize(width: availW, height: topRowH))
             let tw = min(availW, fitted.width > 0 ? fitted.width : availW)
-            let th = min(barRowH, fitted.height > 0 ? fitted.height : barRowH)
-            customTitle.frame = CGRect(x: (w - tw) / 2, y: (barRowH - th) / 2, width: tw, height: th)
+            let th = min(topRowH, fitted.height > 0 ? fitted.height : topRowH)
+            customTitle.frame = CGRect(x: (w - tw) / 2, y: (topRowH - th) / 2, width: tw, height: th)
         } else {
             let sideMargin = max(leftCursor, w - rightCursor)
             let availW = max(0, w - sideMargin * 2)
-            let fitted = titleLabel.sizeThatFits(CGSize(width: availW, height: barRowH))
+            let fitted = titleLabel.sizeThatFits(CGSize(width: availW, height: topRowH))
             titleLabel.frame = CGRect(
-                x: sideMargin,
-                y: (barRowH - fitted.height) / 2,
+                x: sideMargin - 0.33,
+                y: (topRowH - fitted.height) / 2,
                 width: availW,
                 height: fitted.height
             )

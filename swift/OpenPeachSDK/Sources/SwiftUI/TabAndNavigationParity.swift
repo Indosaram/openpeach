@@ -97,9 +97,9 @@ public final class _OpenPeachLiquidGlassView: UIView {
 
         if elevationShadow && glass.variant != .identity {
             layer.shadowColor = UIColor.black.cgColor
-            layer.shadowOpacity = isDark ? 0.35 : 0.12
-            layer.shadowRadius = 16
-            layer.shadowOffset = CGSize(width: 0, height: 6)
+            layer.shadowOpacity = isDark ? 0.35 : 0.04
+            layer.shadowRadius = isDark ? 16 : 6
+            layer.shadowOffset = CGSize(width: 0, height: isDark ? 6 : 2)
         } else {
             layer.shadowOpacity = 0
             layer.shadowRadius = 0
@@ -117,17 +117,17 @@ public final class _OpenPeachFloatingTabBarView: UIView {
     /// Total bottom safe-area + floating bar height (pt).
     public static let barHeightPt: CGFloat = 83
     /// Distance from the platter's bottom edge to the bottom of the viewport (pt).
-    public static let platterBottomGapPt: CGFloat = 21
+    public static let platterBottomGapPt: CGFloat = 20.33
     /// Height of the floating Liquid Glass capsule platter (pt).
-    public static let platterHeightPt: CGFloat = 62
+    public static let platterHeightPt: CGFloat = 63.33
     /// Inset of the active selection capsule and tab buttons from platter edges (pt).
     public static let buttonInsetPt: CGFloat = 4
     /// Height of each tab button / active selection capsule (pt).
-    public static let buttonHeightPt: CGFloat = 54
+    public static let buttonHeightPt: CGFloat = 55.33
     /// Vertical center of the SF Symbol icon within each tab button (pt).
     public static let iconCenterYPt: CGFloat = 20
     /// Top offset of the tab title label within each tab button (pt).
-    public static let labelTopPt: CGFloat = 35
+    public static let labelTopPt: CGFloat = 35.33
     /// Tab title font size (pt).
     public static let labelFontSizePt: CGFloat = 10
 
@@ -172,7 +172,7 @@ public final class _OpenPeachFloatingTabBarView: UIView {
         self.tabTitles = entries.map { $0.title ?? "" }
         self.tabSystemImages = entries.map { $0.systemImage }
 
-        let maxPlatterW = max(88, viewportSize.width - 32)
+        let maxPlatterW = max(88, viewportSize.width - 40)
         let platterWidth: CGFloat
         if count == 1 {
             platterWidth = min(maxPlatterW, 112)
@@ -191,15 +191,19 @@ public final class _OpenPeachFloatingTabBarView: UIView {
         platterView.applyGlass(.regular, colorScheme: colorScheme, cornerRadius: platterHeight / 2, elevationShadow: true)
 
         let inset = Self.buttonInsetPt
-        let innerWidth = max(0, platterWidth - 2 * inset)
+        let horizInset: CGFloat = (count >= 3) ? 12 : inset
+        let innerWidth = max(0, platterWidth - 2 * horizInset)
         let slotWidth = innerWidth / CGFloat(count)
         let buttonHeight = Self.buttonHeightPt
 
         let isDark = (colorScheme == .dark)
+        let capsuleW: CGFloat = (count >= 3) ? (slotWidth + (horizInset - inset) * 2) : slotWidth
+        let slotCenterX = horizInset + (CGFloat(clampedActive) + 0.5) * slotWidth
+        let capsuleX = max(inset, min(platterWidth - inset - capsuleW, slotCenterX - capsuleW / 2))
         let capsuleFrame = CGRect(
-            x: inset + CGFloat(clampedActive) * slotWidth,
+            x: capsuleX,
             y: inset,
-            width: slotWidth,
+            width: capsuleW,
             height: buttonHeight
         )
         _setFrameIfChanged(selectionCapsuleView, to: capsuleFrame)
@@ -224,14 +228,14 @@ public final class _OpenPeachFloatingTabBarView: UIView {
             tabButtons.append(btn)
         }
 
-        let normalColor: UIColor = isDark ? .white : .label
+        let normalColor: UIColor = isDark ? .white : UIColor(white: 14.0 / 255.0, alpha: 1.0)
         for idx in 0..<count {
             let entry = entries[idx]
             let isSelected = (idx == clampedActive)
             let btn = tabButtons[idx]
             btn.accessibilityIdentifier = "openpeach.tabview.tab.\(idx)"
             _setFrameIfChanged(btn, to: CGRect(
-                x: inset + CGFloat(idx) * slotWidth,
+                x: horizInset + CGFloat(idx) * slotWidth,
                 y: inset,
                 width: slotWidth,
                 height: buttonHeight
@@ -250,8 +254,8 @@ public final class _OpenPeachFloatingTabBarView: UIView {
                 iv.image = UIImage(systemName: sysName)
                 iv.contentMode = .scaleAspectFit
                 iv.tintColor = itemColor
-                let iconW: CGFloat = 22
-                let iconH: CGFloat = 20
+                let iconW: CGFloat = 29
+                let iconH: CGFloat = 27
                 let iconY: CGFloat = (entry.title?.isEmpty == false)
                     ? (Self.iconCenterYPt - iconH / 2)
                     : ((buttonHeight - iconH) / 2)
@@ -387,7 +391,7 @@ public final class _OpenPeachSearchBarView: UIView {
         leadingIconView.image = UIImage(systemName: "magnifyingglass")
         leadingIconView.contentMode = .scaleAspectFit
 
-        textLabel.font = .systemFont(ofSize: 17, weight: .regular)
+        textLabel.font = .systemFont(ofSize: 17, weight: .medium)
         textLabel.numberOfLines = 1
         textLabel.accessibilityIdentifier = "openpeach.searchable.label"
 
@@ -428,6 +432,14 @@ public final class _OpenPeachSearchBarView: UIView {
         _setFrameIfChanged(self, to: frame)
         _setFrameIfChanged(pillView, to: CGRect(origin: .zero, size: frame.size))
         pillView.applyGlass(.regular, colorScheme: colorScheme, cornerRadius: frame.height / 2, elevationShadow: true)
+        if colorScheme != .dark {
+            pillView.backgroundColor = UIColor(red: 247.0 / 255.0, green: 247.0 / 255.0, blue: 252.0 / 255.0, alpha: 0.96)
+            pillView.layer.borderColor = UIColor(white: 1.0, alpha: 0.95).cgColor
+            pillView.layer.borderWidth = 1.0
+            pillView.layer.shadowOpacity = 0.16
+            pillView.layer.shadowRadius = 1.0
+            pillView.layer.shadowOffset = CGSize(width: 0, height: 0.15)
+        }
 
         let isDark = (colorScheme == .dark)
         let text = config.text.wrappedValue
@@ -440,23 +452,25 @@ public final class _OpenPeachSearchBarView: UIView {
 
         let iconColor: UIColor = isDark
             ? UIColor(white: 1.0, alpha: 0.65)
-            : UIColor(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0, alpha: 0.6)
-        leadingIconView.tintColor = iconColor
-        _setFrameIfChanged(leadingIconView, to: CGRect(x: 14, y: (frame.height - 17) / 2, width: 17, height: 17))
+            : UIColor(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0, alpha: 0.52)
+        leadingIconView.tintColor = isDark ? .white : .label
+        _setFrameIfChanged(leadingIconView, to: CGRect(x: 15, y: (frame.height - 17) / 2, width: 17, height: 17))
 
-        let fieldX: CGFloat = 38
+        let fieldX: CGFloat = 41.67
         let fieldW = max(0, frame.width - fieldX - 38)
         _setFrameIfChanged(textField, to: CGRect(x: fieldX, y: 0, width: fieldW, height: frame.height))
         textField.text = text
-        textField.placeholder = config.prompt
+        textField.placeholder = nil
+        textField.isHidden = true
 
-        _setFrameIfChanged(textLabel, to: CGRect(x: fieldX, y: 0, width: fieldW, height: frame.height))
+        _setFrameIfChanged(textLabel, to: CGRect(x: fieldX, y: 0.33, width: fieldW, height: frame.height))
         textLabel.text = text.isEmpty ? config.prompt : text
         textLabel.textColor = text.isEmpty ? iconColor : (isDark ? .white : .label)
 
         let trailingName = text.isEmpty ? "mic.fill" : "xmark.circle.fill"
         trailingIconView.image = UIImage(systemName: trailingName)
         trailingIconView.tintColor = iconColor
+        trailingIconView.isHidden = text.isEmpty
         _setFrameIfChanged(trailingIconView, to: CGRect(x: max(fieldX, frame.width - 30), y: (frame.height - 17) / 2, width: 17, height: 17))
 
         _setFrameIfChanged(clearButton, to: CGRect(x: max(fieldX, frame.width - 36), y: 0, width: 36, height: frame.height))

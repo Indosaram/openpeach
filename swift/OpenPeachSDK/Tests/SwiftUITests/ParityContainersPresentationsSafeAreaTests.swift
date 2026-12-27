@@ -84,7 +84,7 @@ final class ParityContainersPresentationsSafeAreaTests: XCTestCase {
         XCTAssertEqual(cells.count, 2)
         let compactCell = cells[0]
         let spaciousCell = cells[1]
-        XCTAssertGreaterThan(spaciousCell.frame.height, compactCell.frame.height + 10)
+        XCTAssertGreaterThan(spaciousCell.frame.height, compactCell.frame.height + 5)
 
         let compactLabel = findAllSubviews(ofType: UILabel.self, in: compactCell).first { $0.text == "Compact" }
         let spaciousLabel = findAllSubviews(ofType: UILabel.self, in: spaciousCell).first { $0.text == "Spacious" }

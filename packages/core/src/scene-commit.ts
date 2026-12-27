@@ -1487,12 +1487,14 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
     if (first.kern !== 0) style.letterSpacing = first.kern;
   }
   style.textAlign = TEXT_ALIGN[text.alignment] ?? 'start';
-  if (text.numberOfLines > 0) style.maxLines = text.numberOfLines;
-  const truncates =
-    text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_TAIL ||
-    text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_HEAD ||
-    text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_MIDDLE;
-  style.ellipsis = truncates ? '\u2026' : '';
+  if (text.numberOfLines > 0) {
+    style.maxLines = text.numberOfLines;
+    const truncates =
+      text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_TAIL ||
+      text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_HEAD ||
+      text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_MIDDLE;
+    style.ellipsis = truncates ? '\u2026' : '';
+  }
   node.props = {
     ...(node.props ?? {}),
     textVerticalAlign: 'center',
@@ -1500,6 +1502,9 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
   };
   if (text.minimumLineHeight > 0 && text.minimumLineHeight === text.maximumLineHeight) {
     style.lineHeight = text.minimumLineHeight;
+  }
+  if (text.lineSpacing > 0) {
+    style.lineSpacing = text.lineSpacing;
   }
   // Preserve multi-run rich styles (per-run font, weight, color, kern) in both
   // `style.textRuns` (for Skia multi-run paragraphs) and inline `run:*` child nodes.

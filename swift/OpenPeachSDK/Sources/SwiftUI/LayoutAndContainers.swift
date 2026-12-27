@@ -139,6 +139,13 @@ internal final class _LayoutSubviewProxy {
         return CGSize(width: w, height: h)
     }
 
+    func renderNode(_ proposal: ProposedViewSize) -> _RenderedNode {
+        let node = renderForProposal(proposal)
+        lastNode = node
+        lastProposal = proposal
+        return node
+    }
+
     func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize {
         let node = renderForProposal(proposal)
         lastNode = node
@@ -580,6 +587,7 @@ public struct _OpenPeachLabeledContent<Label: View, Content: View>: View {
             label
             Spacer()
             content
+                .foregroundColor(.secondary)
         }
     }
 }

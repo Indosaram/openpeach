@@ -537,6 +537,7 @@ export interface CoreTextRasterizeParams {
   colorA: number;
   textAlign: 'left' | 'center' | 'right';
   lineHeight?: number;
+  lineSpacing?: number;
   letterSpacing?: number;
   maxLines?: number;
   isMonospace?: boolean;
@@ -752,6 +753,7 @@ int op_rasterize_coretext(
     double r, double g, double b, double a,
     int textAlign,
     double lineHeight,
+    double lineSpacing,
     double letterSpacing,
     int useCustomTracking,
     int maxLines,
@@ -883,7 +885,8 @@ int op_rasterize_coretext(
             double metricAscent = usedCustom ? fontAscent : (fontSize * OP_IOS_SF_ASCENDER / OP_IOS_SF_UNITS_PER_EM);
             double metricDescent = usedCustom ? fontDescent : (fontSize * OP_IOS_SF_DESCENDER / OP_IOS_SF_UNITS_PER_EM);
             double metricLineH = usedCustom ? natLineH : (metricAscent + metricDescent);
-            double step = (lineHeight > 0.0) ? lineHeight : natLineH;
+            double extraSpacing = (lineSpacing > 0.0) ? lineSpacing : ((lineHeight < 0.0) ? (-lineHeight) : 0.0);
+            double step = ((lineHeight > 0.0) ? lineHeight : natLineH) + extraSpacing;
             double lineHeightBaseline = (lineHeight >= metricLineH)
                 ? (lineHeight + metricAscent - metricDescent) / 2.0
                 : lineHeight - metricDescent;
@@ -894,8 +897,8 @@ int op_rasterize_coretext(
                 double lineW = CTLineGetTypographicBounds(line, &lAsc, &lDesc, &lLead);
                 double useAsc = lAsc > fontAscent ? (double)lAsc : fontAscent;
                 double firstBaseline = (lineHeight > 0.0)
-                    ? lineHeightBaseline
-                    : ((!usedCustom && fontSize >= 17.0 && fontSize <= 33.0) ? (useAsc - 1.0 / scale) : useAsc);
+                    ? ((!usedCustom && fontSize >= 12.0 && fontSize <= 14.0 && lineHeight <= metricLineH) ? (lineHeightBaseline - 1.0 / scale) : lineHeightBaseline)
+                    : ((!usedCustom && fontSize >= 12.0 && fontSize <= 33.0) ? (useAsc - ((fontSize >= 14.5 && fontSize <= 16.5) ? 1.5 : 1.0) / scale) : useAsc);
                 double baselineFromTop = firstBaseline + (double)i * step;
                 double cgY = topY - baselineFromTop;
                 double cgX = 0.0;
@@ -933,6 +936,7 @@ type CoreTextFn = (
   a: number,
   textAlign: number,
   lineHeight: number,
+  lineSpacing: number,
   letterSpacing: number,
   useCustomTracking: number,
   maxLines: number,
@@ -1057,6 +1061,7 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
           FFIType.f64,
           FFIType.f64,
           FFIType.i32,
+          FFIType.f64,
           FFIType.f64,
           FFIType.f64,
           FFIType.i32,
@@ -1214,6 +1219,9 @@ export function rasterizeTextWithCoreText(
     alignCode,
     typeof params.lineHeight === 'number' && Number.isFinite(params.lineHeight)
       ? params.lineHeight
+      : 0,
+    typeof params.lineSpacing === 'number' && Number.isFinite(params.lineSpacing)
+      ? params.lineSpacing
       : 0,
     useCustomTracking ? params.letterSpacing! : 0,
     useCustomTracking,

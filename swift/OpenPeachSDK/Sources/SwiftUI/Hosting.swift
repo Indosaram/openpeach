@@ -92,7 +92,10 @@ public final class _OpenPeachInteractiveView: UIView {
 @MainActor
 public final class _OpenPeachSliderView: UIView {
     public static let thumbDiameter: CGFloat = 28
-    public static let trackHeight: CGFloat = 4
+    public static let thumbWidth: CGFloat = 37
+    public static let thumbHeight: CGFloat = 24
+    public static let controlHeight: CGFloat = 31.0
+    public static let trackHeight: CGFloat = 6
 
     public let inactiveTrackView = UIView(frame: .zero)
     public let activeTrackView = UIView(frame: .zero)
@@ -119,11 +122,12 @@ public final class _OpenPeachSliderView: UIView {
         addSubview(activeTrackView)
 
         thumbView.backgroundColor = .white
-        thumbView.layer.cornerRadius = Self.thumbDiameter / 2
+        thumbView.layer.cornerRadius = Self.thumbHeight / 2
+        thumbView.layer.cornerCurve = .continuous
         thumbView.layer.shadowColor = UIColor.black.cgColor
-        thumbView.layer.shadowOpacity = 0.2
+        thumbView.layer.shadowOpacity = 0.14
         thumbView.layer.shadowRadius = 4
-        thumbView.layer.shadowOffset = CGSize(width: 0, height: 2)
+        thumbView.layer.shadowOffset = CGSize(width: 0, height: 1.5)
         addSubview(thumbView)
 
         let pan = UIPanGestureRecognizer { [weak self] recognizer in
@@ -158,9 +162,9 @@ public final class _OpenPeachSliderView: UIView {
     public func updateValue(forLocationX x: CGFloat) {
         guard isUserInteractionEnabled else { return }
         guard x.isFinite else { return }
-        let thumbRadius = Self.thumbDiameter / 2
-        let usable = max(1, trackWidth - Self.thumbDiameter)
-        let rawFraction = (x - trackOriginX - thumbRadius) / usable
+        let thumbHalfW = Self.thumbWidth / 2
+        let usable = max(1, trackWidth - Self.thumbWidth)
+        let rawFraction = (x - trackOriginX - thumbHalfW) / usable
         let clampedFraction = min(max(rawFraction, 0), 1)
         setValue(forNormalizedFraction: clampedFraction)
     }
@@ -181,18 +185,18 @@ public final class _OpenPeachSliderView: UIView {
     internal func updateTrackLayout(fraction: CGFloat) {
         let clampedFraction = fraction.isFinite ? min(max(fraction, 0), 1) : 0
         let h = bounds.height
-        let trackY = (h - Self.trackHeight) / 2
+        let trackY = ceil(((h - Self.trackHeight) / 2) * 3) / 3
         let safeTrackW = max(0, trackWidth.isFinite ? trackWidth : 0)
         let safeTrackX = trackOriginX.isFinite ? trackOriginX : 0
 
         _setFrameIfChanged(inactiveTrackView, to: CGRect(x: safeTrackX, y: trackY, width: safeTrackW, height: Self.trackHeight))
 
-        let travel = max(0, safeTrackW - Self.thumbDiameter)
+        let travel = max(0, safeTrackW - Self.thumbWidth)
         let thumbX = safeTrackX + travel * clampedFraction
-        let thumbY = (h - Self.thumbDiameter) / 2
-        _setFrameIfChanged(thumbView, to: CGRect(x: thumbX, y: thumbY, width: Self.thumbDiameter, height: Self.thumbDiameter))
+        let thumbY = ceil(((h - Self.thumbHeight) / 2) * 3) / 3
+        _setFrameIfChanged(thumbView, to: CGRect(x: thumbX, y: thumbY, width: Self.thumbWidth, height: Self.thumbHeight))
 
-        let activeW = min(safeTrackW, max(0, (thumbX + Self.thumbDiameter / 2) - safeTrackX))
+        let activeW = min(safeTrackW, max(0, (thumbX + Self.thumbWidth / 2) - safeTrackX))
         _setFrameIfChanged(activeTrackView, to: CGRect(x: safeTrackX, y: trackY, width: activeW, height: Self.trackHeight))
     }
 }
@@ -241,10 +245,16 @@ internal final class _NavigationMetadataSink {
                 if let sysImg = item.systemImage, !sysImg.isEmpty {
                     let pill = _OpenPeachLiquidGlassView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
                     pill.applyGlass(.regular, colorScheme: scheme, cornerRadius: 22, elevationShadow: true)
+                    if !isDark {
+                        pill.layer.borderColor = UIColor(white: 1.0, alpha: 0.92).cgColor
+                        pill.layer.shadowOpacity = 0.08
+                        pill.layer.shadowRadius = 2.0
+                        pill.layer.shadowOffset = CGSize(width: 0, height: 0.5)
+                    }
                     let iv = UIImageView(image: UIImage(systemName: sysImg))
                     iv.tintColor = isDark ? .white : .label
                     iv.contentMode = .scaleAspectFit
-                    iv.frame = CGRect(x: 13.5, y: 13.5, width: 17, height: 17)
+                    iv.frame = CGRect(x: 9.5, y: 9.5, width: 25, height: 25)
                     pill.addSubview(iv)
                     let action = item.action
                     let tap = UITapGestureRecognizer { _ in action?() }
@@ -286,7 +296,34 @@ internal final class _NavigationMetadataSink {
             if !left.isEmpty {
                 controller.navigationItem.leftBarButtonItems = left
             }
-            if !right.isEmpty {
+            if right.count >= 2 && right.allSatisfy({ $0.image != nil }) {
+                let slotW: CGFloat = 55
+                let capW: CGFloat = right.count == 2 ? 103 : CGFloat(right.count) * slotW
+                let capsule = _OpenPeachLiquidGlassView(frame: CGRect(x: 0, y: 0, width: capW, height: 44))
+                capsule.applyGlass(.regular, colorScheme: scheme, cornerRadius: 22, elevationShadow: true)
+                if !isDark {
+                    capsule.layer.borderColor = UIColor(white: 1.0, alpha: 0.92).cgColor
+                    capsule.layer.shadowOpacity = 0.08
+                    capsule.layer.shadowRadius = 2.0
+                    capsule.layer.shadowOffset = CGSize(width: 0, height: 0.5)
+                }
+                for (idx, rItem) in right.enumerated() {
+                    let slotX: CGFloat = right.count == 2 ? (idx == 0 ? 0 : 49) : CGFloat(idx) * slotW
+                    let slot = UIView(frame: CGRect(x: slotX, y: 0, width: slotW, height: 44))
+                    slot.backgroundColor = .clear
+                    let iv = UIImageView(image: rItem.image)
+                    iv.tintColor = isDark ? .white : .label
+                    iv.contentMode = .scaleAspectFit
+                    let iconX: CGFloat = right.count == 2 ? (idx == 0 ? 11.5 : 18) : (slotW - 25) / 2
+                    iv.frame = CGRect(x: iconX, y: 9.5, width: 25, height: 25)
+                    slot.addSubview(iv)
+                    let action = rItem.actionHandler
+                    slot.addGestureRecognizer(UITapGestureRecognizer { _ in action?() })
+                    capsule.addSubview(slot)
+                }
+                let grouped = UIBarButtonItem(customView: capsule)
+                controller.navigationItem.rightBarButtonItems = [grouped]
+            } else if !right.isEmpty {
                 controller.navigationItem.rightBarButtonItems = right
             }
         }
@@ -552,6 +589,7 @@ internal struct _OpenPeachRenderContext {
     var multilineTextAlignment: NSTextAlignment
     var lineLimit: Int?
     var hasExplicitForegroundColor: Bool = false
+    var hasExplicitTintColor: Bool = false
     var inListOrForm: Bool = false
     var listStyleKind: _ListStyleKind = .automatic
     var listCardWidth: CGFloat = 0
@@ -951,6 +989,26 @@ extension Text: _OpenPeachPrimitiveRenderable {
         if !reused || label.text != content {
             label.text = content
         }
+        let targetLineSpacing: CGFloat
+        if targetLines == 1 {
+            targetLineSpacing = 0
+        } else {
+            switch Int(resolvedFont.size.rounded()) {
+            case 12: targetLineSpacing = 1.68
+            case 13: targetLineSpacing = 2.49
+            case 15: targetLineSpacing = 2.00
+            case 16: targetLineSpacing = 1.91
+            case 17: targetLineSpacing = 1.71
+            case 20: targetLineSpacing = 1.13
+            case 22: targetLineSpacing = 1.75
+            case 28: targetLineSpacing = 0.59
+            case 34: targetLineSpacing = 0.43
+            default: targetLineSpacing = 0
+            }
+        }
+        if !reused || abs(label._openPeachLineSpacing - targetLineSpacing) > 1e-4 {
+            label._openPeachLineSpacing = targetLineSpacing
+        }
 
         let fitLimit = CGSize(
             width: context.proposedSize.width > 0 ? context.proposedSize.width : 10000,
@@ -1026,8 +1084,14 @@ extension Image: _OpenPeachPrimitiveRenderable {
         } else if isResizable && context.proposedSize.width > 0 && context.proposedSize.height > 0 {
             defaultSize = context.proposedSize
         } else if isSystemSymbol {
-            let symbolSide = max(16, context.font.uiFont.pointSize * 1.05)
-            defaultSize = CGSize(width: symbolSide, height: symbolSide)
+            if let s = uiImg?.size, s.width > 0 && s.height > 0 {
+                let pt = context.font.uiFont.pointSize
+                let scale = pt >= 20 ? (pt / 14.8) : (pt / 17.0)
+                defaultSize = CGSize(width: s.width * scale, height: s.height * scale)
+            } else {
+                let symbolSide = max(16, context.font.uiFont.pointSize * 1.05)
+                defaultSize = CGSize(width: symbolSide, height: symbolSide)
+            }
         } else if let s = uiImg?.size, s.width > 0 && s.height > 0 {
             defaultSize = s
         } else {
@@ -1080,6 +1144,45 @@ extension Color: _OpenPeachPrimitiveRenderable {
     }
 }
 
+extension Label: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var iconCtx = context.child("LabelIcon")
+        if context.inListOrForm {
+            if !context.hasExplicitForegroundColor {
+                iconCtx.foregroundColor = context.tintColor
+            }
+            if context.font == .body {
+                iconCtx.font = .system(size: 23, weight: .regular)
+            }
+        }
+        let iconNode = _renderAnyView(icon, context: iconCtx)
+        let titleCtx = context.child("LabelTitle")
+        let titleNode = _renderAnyView(title, context: titleCtx)
+
+        let slotW: CGFloat = context.inListOrForm ? 28 : iconNode.size.width
+        let gap: CGFloat = context.inListOrForm ? 12 : 10.33
+        let totalW = slotW + gap + titleNode.size.width
+        let totalH = context.inListOrForm ? titleNode.size.height : max(iconNode.size.height, titleNode.size.height)
+        let size = CGSize(width: totalW, height: totalH)
+
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .clear
+            return v
+        }
+        if reused && (abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: size)
+        }
+        let iconX = (slotW - iconNode.size.width) / 2 - (context.inListOrForm ? 1.0 : 0)
+        let iconY = (totalH - iconNode.size.height) / 2
+        let titleY = (totalH - titleNode.size.height) / 2
+        _setFrameIfChanged(iconNode.view, to: CGRect(x: iconX, y: iconY, width: iconNode.size.width, height: iconNode.size.height))
+        _setFrameIfChanged(titleNode.view, to: CGRect(x: slotW + gap, y: titleY, width: titleNode.size.width, height: titleNode.size.height))
+        _reconcileSubviews(of: container, desired: [iconNode.view, titleNode.view])
+        return _RenderedNode(view: container, size: size)
+    }
+}
+
 extension Spacer: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let minLen = minLength ?? 0
@@ -1104,15 +1207,16 @@ extension Spacer: _OpenPeachPrimitiveRenderable {
 extension Divider: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let w = context.proposedSize.width > 0 ? context.proposedSize.width : 100
+        let lineH: CGFloat = 1.0 / max(1.0, UIScreen.main.scale)
         let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
-            let div = UIView(frame: CGRect(x: 0, y: 0, width: w, height: 1))
+            let div = UIView(frame: CGRect(x: 0, y: 0, width: w, height: lineH))
             div.backgroundColor = .separator
             return div
         }
-        if reused && (abs(v.bounds.size.width - w) > 1e-4 || abs(v.bounds.size.height - 1) > 1e-4) {
-            v.frame = CGRect(origin: v.frame.origin, size: CGSize(width: w, height: 1))
+        if reused && (abs(v.bounds.size.width - w) > 1e-4 || abs(v.bounds.size.height - lineH) > 1e-4) {
+            v.frame = CGRect(origin: v.frame.origin, size: CGSize(width: w, height: lineH))
         }
-        return _RenderedNode(view: v, size: CGSize(width: w, height: 1), expandsWidth: true)
+        return _RenderedNode(view: v, size: CGSize(width: w, height: lineH), expandsWidth: true)
     }
 }
 
@@ -1258,6 +1362,54 @@ extension _StyledShapeView: _OpenPeachPrimitiveRenderable {
             _applyBackdropShape(shape, to: v, size: size)
             return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
         }
+        if let anyGradient {
+            let size = CGSize(
+                width: context.proposedSize.width > 0 ? context.proposedSize.width : 40,
+                height: context.proposedSize.height > 0 ? context.proposedSize.height : 40
+            )
+            let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
+                let view = UIView(frame: CGRect(origin: .zero, size: size))
+                view.backgroundColor = .clear
+                view.clipsToBounds = true
+                return view
+            }
+            if reused && (abs(v.bounds.size.width - size.width) > 1e-4 || abs(v.bounds.size.height - size.height) > 1e-4) {
+                v.frame = CGRect(origin: v.frame.origin, size: size)
+            }
+            v.clipsToBounds = true
+            _applyBackdropShape(shape, to: v, size: size)
+            let base = anyGradient.color.uiColor.resolvedColor(with: v.traitCollection).cgColor.extendedSRGBComponents
+            let steps = 16
+            let stripH = size.height / CGFloat(steps)
+            var shapes: [OPShape] = []
+            shapes.reserveCapacity(steps)
+            for i in 0..<steps {
+                let t = CGFloat(i) / CGFloat(max(1, steps - 1))
+                let k = 0.20 * max(0.0, 1.0 - t / 0.72)
+                let r = base[0] + (1.0 - base[0]) * k
+                let g = base[1] + (1.0 - base[1]) * k
+                let b = base[2] + (1.0 - base[2]) * k
+                let cgColor = CGColor(red: r, green: g, blue: b, alpha: base[3])
+                let p = CGMutablePath()
+                p.addRect(CGRect(x: 0, y: CGFloat(i) * stripH, width: size.width, height: stripH + 0.5))
+                shapes.append(OPShape(
+                    path: p,
+                    fillColor: cgColor,
+                    strokeColor: nil,
+                    lineWidth: 0,
+                    fillRule: .winding,
+                    lineCap: .butt,
+                    lineJoin: .miter,
+                    miterLimit: 10,
+                    strokeStart: 0,
+                    strokeEnd: 1,
+                    lineDashPhase: 0,
+                    lineDashPattern: []
+                ))
+            }
+            v.layer.openPeachContent = .vector(shapes)
+            return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
+        }
         return _renderShape(
             shape,
             fillColor: fillColor,
@@ -1374,7 +1526,8 @@ private func _layoutHStack(
         let y: CGFloat
         switch alignment {
         case .top: y = 0
-        case .center, .firstTextBaseline, .lastTextBaseline: y = (containerH - childH) / 2
+        case .center, .firstTextBaseline, .lastTextBaseline:
+            y = (containerH - childH) / 2
         case .bottom: y = containerH - childH
         }
         _setFrameIfChanged(child.view, to: CGRect(x: cursorX, y: y, width: childW, height: childH))
@@ -1461,8 +1614,53 @@ extension LazyVStack: _OpenPeachPrimitiveRenderable {
 
 extension HStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let children = _flattenNodes(content, context: context.child("HStack"))
-        return _layoutHStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
+        let gap = spacing ?? 8
+        let hCtx = context.child("HStack")
+        var children = _flattenNodes(content, context: hCtx)
+        let proposedW = context.proposedSize.width
+        if proposedW > 0 && proposedW < 9000 && children.count > 1 {
+            let totalSpacing = gap * CGFloat(children.count - 1)
+            let fixedWidth = children.reduce(CGFloat(0)) { acc, child in
+                acc + (child.isSpacer ? child.spacerMinLength : child.size.width)
+            }
+            if fixedWidth + totalSpacing > proposedW + 0.5 {
+                var proxies: [_LayoutSubviewProxy] = []
+                _collectLayoutChildrenOf(content, context: hCtx, into: &proxies)
+                if proxies.count == children.count {
+                    let spacerMinTotal = children.reduce(CGFloat(0)) { $0 + ($1.isSpacer ? $1.spacerMinLength : 0) }
+                    var remainingW = max(0, proposedW - totalSpacing - spacerMinTotal)
+                    var unallocated = children.indices.filter { !children[$0].isSpacer }
+                    var allocatedW: [Int: CGFloat] = [:]
+                    var changed = true
+                    while changed && !unallocated.isEmpty {
+                        changed = false
+                        let share = remainingW / CGFloat(unallocated.count)
+                        var next: [Int] = []
+                        for idx in unallocated {
+                            if children[idx].size.width <= share + 0.5 {
+                                allocatedW[idx] = children[idx].size.width
+                                remainingW = max(0, remainingW - children[idx].size.width)
+                                changed = true
+                            } else {
+                                next.append(idx)
+                            }
+                        }
+                        unallocated = next
+                    }
+                    if !unallocated.isEmpty {
+                        let share = remainingW / CGFloat(unallocated.count)
+                        for idx in unallocated {
+                            let constrained = proxies[idx].renderNode(ProposedViewSize(
+                                width: share,
+                                height: context.proposedSize.height > 0 ? context.proposedSize.height : nil
+                            ))
+                            children[idx] = constrained
+                        }
+                    }
+                }
+            }
+        }
+        return _layoutHStack(children: children, alignment: alignment, spacing: gap, proposed: context.proposedSize, context: context)
     }
 }
 
@@ -1740,13 +1938,24 @@ extension ScrollView: _OpenPeachPrimitiveRenderable {
             scrollView.showsHorizontalScrollIndicator = showH
         }
 
-        let scrollSafe = context.scrollSafeAreaInset
+        let inheritedTop: CGFloat = (!context.ignoresSafeArea && axes.contains(.vertical)) ? context.safeAreaInsets.top : 0
+        let inheritedBottom: CGFloat = (!context.ignoresSafeArea && axes.contains(.vertical)) ? context.safeAreaInsets.bottom : 0
+        let scrollSafe = EdgeInsets(
+            top: max(context.scrollSafeAreaInset.top, inheritedTop),
+            leading: context.scrollSafeAreaInset.leading,
+            bottom: max(context.scrollSafeAreaInset.bottom, inheritedBottom),
+            trailing: context.scrollSafeAreaInset.trailing
+        )
         let childProposal = CGSize(
             width: axes.contains(.horizontal) ? 10000 : max(0, viewport.width - scrollSafe.leading - scrollSafe.trailing),
             height: axes.contains(.vertical) ? 10000 : max(0, viewport.height - scrollSafe.top - scrollSafe.bottom)
         )
         var childCtx = context.child("ScrollView", proposedSize: childProposal)
         childCtx.scrollSafeAreaInset = EdgeInsets()
+        if axes.contains(.vertical) {
+            childCtx.safeAreaInsets.top = 0
+            childCtx.safeAreaInsets.bottom = 0
+        }
         let childNode = _renderAnyView(content, context: childCtx)
         let contentOrigin = CGPoint(x: scrollSafe.leading, y: scrollSafe.top)
         _setFrameIfChanged(childNode.view, to: CGRect(origin: contentOrigin, size: childNode.size))
@@ -1816,7 +2025,7 @@ internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewD
 
     private func _rowHeight(for row: _RenderedNode) -> CGFloat {
         if let insets = row.listRowInsets {
-            return max(1, ceil(row.size.height + insets.top + insets.bottom))
+            return max(minRowHeight, round((row.size.height + insets.top + insets.bottom) * 3) / 3)
         }
         if row.size.height <= 36 {
             return minRowHeight
@@ -1824,7 +2033,7 @@ internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewD
         if row.expandsWidth && row.size.height >= minRowHeight && row.size.height <= 64 {
             return row.size.height
         }
-        return max(minRowHeight, ceil(row.size.height + tallRowVerticalPadding))
+        return max(minRowHeight, round((row.size.height + tallRowVerticalPadding) * 3) / 3)
     }
 
     func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
@@ -1846,25 +2055,49 @@ internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewD
             let effectiveCardWidth = cardWidth > 0
                 ? cardWidth
                 : max(0, tableView.bounds.width - (tableView.style == .insetGrouped ? 32 : 0))
-            let availableW = max(0, effectiveCardWidth - insets.leading - insets.trailing)
+            let availableW = max(0, effectiveCardWidth - insets.leading - insets.trailing + (tableView.style == .insetGrouped ? 0.33 : 0))
             let rowW = row.expandsWidth ? availableW : min(row.size.width, availableW)
+            let h = _rowHeight(for: row)
+            let rowY: CGFloat = (insets.top + insets.bottom < 25)
+                ? max(0, ceil((h - row.size.height) / 2) - 0.33)
+                : (insets.top - 0.33)
             row.view.frame = CGRect(
                 x: insets.leading,
-                y: insets.top,
+                y: rowY,
                 width: rowW,
                 height: row.size.height
             )
+            cell.separatorInset = nil
         } else {
             let h = _rowHeight(for: row)
+            let hasLeadingIcon = tableView.style == .insetGrouped && _viewHasLeadingIcon(row.view, originX: 0)
             row.view.frame = CGRect(
                 x: rowHorizontalInset,
-                y: max(0, ceil((h - row.size.height) / 2)),
+                y: max(0, ceil((h - row.size.height) / 2) - ((hasLeadingIcon && row.size.height <= 36) ? 0.33 : 0)),
                 width: row.size.width,
                 height: row.size.height
             )
+            if hasLeadingIcon {
+                cell.separatorInset = UIEdgeInsets(top: 0, left: 60, bottom: 0, right: 20)
+            } else {
+                cell.separatorInset = nil
+            }
         }
         cell.contentView.addSubview(row.view)
         return cell
+    }
+
+    private func _viewHasLeadingIcon(_ view: UIView, originX: CGFloat) -> Bool {
+        if view is UIImageView {
+            return originX < 32
+        }
+        for sub in view.subviews {
+            let subX = originX + sub.frame.origin.x
+            if subX < 32 && _viewHasLeadingIcon(sub, originX: subX) {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -1872,7 +2105,7 @@ extension _ListRowInsetsModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         var childCtx = context.child("listRowInsets")
         if let insets, context.inListOrForm, context.listCardWidth > 0 {
-            let availW = max(0, context.listCardWidth - insets.leading - insets.trailing)
+            let availW = max(0, context.listCardWidth - insets.leading - insets.trailing + 0.33)
             childCtx.proposedSize = CGSize(width: availW, height: context.proposedSize.height)
         }
         var node = _renderAnyView(content, context: childCtx)
@@ -1932,7 +2165,7 @@ private func _renderTableContainer<Content: View>(
         case .inset, .insetGrouped, .automatic: return 20
         }
     }()
-    let rowContentWidth = max(0, cardWidth - defaultRowHorizontalInset * 2)
+    let rowContentWidth = max(0, cardWidth - defaultRowHorizontalInset * 2 + (isInsetGroupedGeometry ? 0.67 : 0))
     var rowCtx = context.child(pathKey, proposedSize: CGSize(width: rowContentWidth, height: 52))
     rowCtx.inListOrForm = true
     rowCtx.listCardWidth = cardWidth
@@ -2046,12 +2279,12 @@ private func _renderTableContainer<Content: View>(
         cardCornerRadius = 26
         sectionSpacingVal = isForm ? 35 : 18
         headedTopSpacing = 22
-        firstTopInset = 10
+        firstTopInset = (context.navigationSink?.displayMode == .inline) ? 6.0 : (43.0 / 3.0)
         uppercasesHeaders = false
         headerHeight = 36
         headerFont = .systemFont(ofSize: 17, weight: .semibold)
         sepStyle = .singleLine
-        sepInset = UIEdgeInsets(top: 0, left: 20, bottom: 0, right: 0)
+        sepInset = UIEdgeInsets(top: 0, left: 20, bottom: 0, right: 20)
     }
 
     context.navigationSink?.contentBackgroundColor = bgColor
@@ -2073,6 +2306,7 @@ private func _renderTableContainer<Content: View>(
     table.uppercasesSectionHeaders = uppercasesHeaders
     table.sectionHeaderHeight = headerHeight
     table.sectionHeaderFont = headerFont
+    table.sectionHeaderTitleBottomOffset = (isForm || context.navigationSink?.displayMode == .inline) ? 30.66 : 30.33
     table.separatorStyle = sepStyle
     table.separatorInset = sepInset
     table.separatorColor = (context.environment.colorScheme == .dark)
@@ -2082,9 +2316,9 @@ private func _renderTableContainer<Content: View>(
 
     let ds = _SwiftUIListDataSource(
         sections: sections,
-        minRowHeight: isForm ? 52 : 51.33,
+        minRowHeight: isForm ? 52 : 51.0,
         rowHorizontalInset: defaultRowHorizontalInset,
-        tallRowVerticalPadding: isForm ? 30 : 29,
+        tallRowVerticalPadding: isForm ? 30 : 28.9,
         cardWidth: cardWidth
     )
     table.retainedDataSource = ds
@@ -2273,17 +2507,13 @@ private func _renderNavigationContainer<Root: View>(
     let topSafe = UIScreen.main.safeAreaInsets.top
     let estimatedBarH = UINavigationBar.largeTitleTotalHeight
     var innerCtx = context.child(pathKey, proposedSize: CGSize(width: viewport.width, height: max(0, viewport.height - topSafe - estimatedBarH)))
+    innerCtx.safeAreaInsets.top = 0
     innerCtx.navigationController = nav
     innerCtx.navigationSink = sink
     innerCtx.navigationPathAdapter = pathAdapter
 
     let renderedRoot = _renderAnyView(rootView, context: innerCtx)
     sink.apply(to: rootVC)
-
-    let isScrollRoot = (renderedRoot.view is UIScrollView) && !(renderedRoot.view is UITableView)
-    if isScrollRoot && sink.displayMode == nil {
-        rootVC.navigationItem.largeTitleDisplayMode = .never
-    }
 
     let effectiveScheme = sink.preferredColorScheme ?? context.environment.colorScheme
     if let scheme = sink.preferredColorScheme {
@@ -2305,16 +2535,30 @@ private func _renderNavigationContainer<Root: View>(
     }
 
     // Reconcile rendered root view into rootVC.view in place
-    let actualBarH: CGFloat = (rootVC.navigationItem.largeTitleDisplayMode == .never)
+    let isInlineBar = (rootVC.navigationItem.largeTitleDisplayMode == .never)
+    let actualBarH: CGFloat = isInlineBar
         ? UINavigationBar.standardHeight
         : UINavigationBar.largeTitleTotalHeight
     let isTopDrawerSearch = (sink.searchable?.placement == .navigationBarDrawer)
     let searchDrawerOffset: CGFloat = isTopDrawerSearch ? 48 : 0
+    let isLargeTitleScroll = !isInlineBar
+        && (renderedRoot.view is UIScrollView)
+        && !(renderedRoot.view is UITableView)
+    let isTableRoot = (renderedRoot.view is UITableView)
+    let navTopAdjustment: CGFloat
+    if isLargeTitleScroll {
+        navTopAdjustment = 10
+    } else if isTableRoot {
+        navTopAdjustment = isInlineBar ? -1.5 : 0
+    } else {
+        navTopAdjustment = 0
+    }
+    let topContentOffset = searchDrawerOffset + navTopAdjustment
     let effectiveRootSize = CGSize(
         width: renderedRoot.expandsWidth ? viewport.width : renderedRoot.size.width,
-        height: renderedRoot.expandsHeight ? max(0, viewport.height - topSafe - actualBarH - searchDrawerOffset) : renderedRoot.size.height
+        height: renderedRoot.expandsHeight ? max(0, viewport.height - topSafe - actualBarH - topContentOffset) : renderedRoot.size.height
     )
-    _setFrameIfChanged(renderedRoot.view, to: CGRect(x: 0, y: searchDrawerOffset, width: effectiveRootSize.width, height: effectiveRootSize.height))
+    _setFrameIfChanged(renderedRoot.view, to: CGRect(x: 0, y: topContentOffset, width: effectiveRootSize.width, height: effectiveRootSize.height))
     _reconcileSubviews(of: rootVC.view, desired: [renderedRoot.view])
 
     // Sync NavigationPath / Binding<Data> programmatic push/pop
@@ -2422,12 +2666,12 @@ private func _renderNavigationContainer<Root: View>(
                 height: 40
             )
         } else {
-            let bottomGap = max(21, context.tabBarBottomInset > 0 ? context.tabBarBottomInset + 8 : 21)
+            let bottomGap = max(28, context.tabBarBottomInset > 0 ? context.tabBarBottomInset + 8 : 28)
             searchFrame = CGRect(
-                x: 16,
-                y: max(0, viewport.height - bottomGap - 44),
-                width: max(0, viewport.width - 32),
-                height: 44
+                x: 27,
+                y: max(0, viewport.height - bottomGap - 48),
+                width: max(0, viewport.width - 54),
+                height: 48
             )
         }
         searchBar.configure(
@@ -2451,8 +2695,8 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
             labelCtx.foregroundColor = context.tintColor
         }
         let inRow = context.inListOrForm
-        if inRow && context.proposedSize.width > 24 {
-            labelCtx.proposedSize = CGSize(width: context.proposedSize.width - 24, height: context.proposedSize.height)
+        if inRow && context.proposedSize.width > 22 {
+            labelCtx.proposedSize = CGSize(width: context.proposedSize.width - 22, height: context.proposedSize.height)
         }
         let labelNode = _renderAnyView(label, context: labelCtx)
 
@@ -2482,7 +2726,7 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
                 return iv
             }
             chev.tintColor = UIColor(red: 197.0 / 255.0, green: 197.0 / 255.0, blue: 199.0 / 255.0, alpha: 1.0)
-            _setFrameIfChanged(chev, to: CGRect(x: max(0, finalW - 9.3), y: (finalH - 12) / 2, width: 7, height: 12))
+            _setFrameIfChanged(chev, to: CGRect(x: max(0, finalW - 12.63), y: (finalH - 14.67) / 2, width: 10.67, height: 14.67))
             desired.append(chev)
         }
         _reconcileSubviews(of: interactive, desired: desired)
@@ -2528,15 +2772,15 @@ private func _buttonControlSizeMetrics(_ size: ControlSize) -> (fontSize: CGFloa
     // Measured iOS 27.2 SwiftUI Button metrics from packages/core/src/device-presets.ts
     switch size {
     case .mini:
-        return (15, 10, 5)
+        return (15, 9.84, 4.83)
     case .small:
-        return (15, 10, 5)
+        return (15, 9.67, 4.83)
     case .regular:
-        return (17, 12, 7)
+        return (17, 11.49, 7)
     case .large:
-        return (17, 20, 15)
+        return (17, 19.67, 15)
     case .extraLarge:
-        return (17, 20, 15)
+        return (17, 19.84, 15)
     }
 }
 
@@ -2558,29 +2802,39 @@ extension Button: _OpenPeachPrimitiveRenderable {
             hasChrome = false
         }
 
+        let padH: CGFloat = hasChrome ? metrics.padH : 0
+        let padV: CGFloat = hasChrome ? metrics.padV : 0
         var labelCtx = context.child("ButtonLabel")
+        if hasChrome && context.proposedSize.width > 0 && context.proposedSize.width < 9000 {
+            labelCtx.proposedSize.width = max(0, context.proposedSize.width - padH * 2)
+            labelCtx.multilineTextAlignment = .center
+        }
         if controlSize != .regular || hasChrome {
             if context.font == .body {
                 labelCtx.font = .system(size: metrics.fontSize, weight: .regular)
             }
         }
+        if hasChrome {
+            labelCtx.multilineTextAlignment = .center
+        }
         if !context.hasExplicitForegroundColor {
+            let disabledLabelColor: UIColor = isDark
+                ? .tertiaryLabel
+                : UIColor(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0, alpha: 0.22)
             switch style {
             case .plain:
-                labelCtx.foregroundColor = isEnabled ? (isDark ? .white : .label) : .tertiaryLabel
+                labelCtx.foregroundColor = isEnabled ? (isDark ? .white : .label) : disabledLabelColor
             case .borderedProminent, .glassProminent:
-                labelCtx.foregroundColor = isEnabled ? .white : .tertiaryLabel
+                labelCtx.foregroundColor = isEnabled ? .white : disabledLabelColor
             case .glass:
-                labelCtx.foregroundColor = isEnabled ? (isDark ? .white : .label) : .tertiaryLabel
+                labelCtx.foregroundColor = isEnabled ? (isDark ? .white : .label) : disabledLabelColor
             case .bordered, .automatic, .borderless:
-                labelCtx.foregroundColor = isEnabled ? effectiveTint : .tertiaryLabel
+                labelCtx.foregroundColor = isEnabled ? effectiveTint : disabledLabelColor
             }
         }
 
         let labelNode = _renderAnyView(label, context: labelCtx)
-        let padH: CGFloat = hasChrome ? metrics.padH : 0
-        let padV: CGFloat = hasChrome ? metrics.padV : 0
-        var w = labelNode.size.width + padH * 2
+        var w = hasChrome ? (labelNode.size.width + padH * 2) : max(0, labelNode.size.width - 0.50)
         var h = labelNode.size.height + padV * 2
         if hasChrome && borderShape == .circle {
             let side = max(w, h)
@@ -2613,9 +2867,19 @@ extension Button: _OpenPeachPrimitiveRenderable {
         case .automatic, .plain, .borderless:
             bgColor = .clear
         case .bordered:
-            bgColor = isEnabled
-                ? effectiveTint.withAlphaComponent(isDark ? 0.24 : 0.15)
-                : (isDark ? UIColor(white: 1.0, alpha: 0.10) : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.12))
+            if isEnabled {
+                if context.hasExplicitTintColor || role == .destructive {
+                    bgColor = effectiveTint.withAlphaComponent(isDark ? 0.24 : 0.18)
+                } else {
+                    bgColor = isDark
+                        ? UIColor(white: 1.0, alpha: 0.14)
+                        : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.16)
+                }
+            } else {
+                bgColor = isDark
+                    ? UIColor(white: 1.0, alpha: 0.10)
+                    : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.16)
+            }
         case .borderedProminent:
             bgColor = isEnabled
                 ? effectiveTint
@@ -2623,14 +2887,14 @@ extension Button: _OpenPeachPrimitiveRenderable {
         case .glass:
             bgColor = isDark
                 ? UIColor(white: 1.0, alpha: isEnabled ? 0.16 : 0.08)
-                : UIColor(white: 1.0, alpha: isEnabled ? 0.72 : 0.45)
-            borderWidth = 0.5
+                : UIColor(red: 247.0 / 255.0, green: 247.0 / 255.0, blue: 252.0 / 255.0, alpha: isEnabled ? 0.92 : 0.45)
+            borderWidth = isDark ? 0.5 : 1.0
             borderColor = isDark
                 ? UIColor(white: 1.0, alpha: 0.18).cgColor
-                : UIColor(white: 0.0, alpha: 0.08).cgColor
-            shadowOpacity = 0.08
-            shadowRadius = 4
-            shadowOffset = CGSize(width: 0, height: 2)
+                : UIColor(white: 1.0, alpha: 0.95).cgColor
+            shadowOpacity = isDark ? 0.10 : 0.16
+            shadowRadius = isDark ? 4 : 1.0
+            shadowOffset = CGSize(width: 0, height: isDark ? 2 : 0.15)
         case .glassProminent:
             bgColor = isEnabled
                 ? effectiveTint.withAlphaComponent(0.85)
@@ -2678,14 +2942,14 @@ extension Button: _OpenPeachPrimitiveRenderable {
         if !reused || btnView.isUserInteractionEnabled != isEnabled {
             btnView.isUserInteractionEnabled = isEnabled
         }
-        let targetAlpha: CGFloat = isEnabled ? 1.0 : (hasChrome ? 0.65 : 0.4)
+        let targetAlpha: CGFloat = isEnabled ? 1.0 : (hasChrome ? 1.0 : 0.4)
         if !reused || abs(btnView.alpha - targetAlpha) > 1e-5 {
             btnView.alpha = targetAlpha
         }
 
         let labelOrigin = CGPoint(
-            x: (w - labelNode.size.width) / 2,
-            y: (h - labelNode.size.height) / 2
+            x: hasChrome ? round(((w - labelNode.size.width) / 2) * 3) / 3 : 0,
+            y: (h - labelNode.size.height) / 2 + ((hasChrome && (controlSize == .mini || controlSize == .small)) ? 0.34 : 0)
         )
         _setFrameIfChanged(labelNode.view, to: CGRect(origin: labelOrigin, size: labelNode.size))
         _reconcileSubviews(of: btnView, desired: [labelNode.view])
@@ -2716,7 +2980,7 @@ extension Slider: _OpenPeachPrimitiveRenderable {
         let proposedW = context.proposedSize.width > 0 ? context.proposedSize.width : 280
         let w = max(proposedW, minLabelW + maxLabelW + _OpenPeachSliderView.thumbDiameter)
         let h = max(
-            _OpenPeachSliderView.thumbDiameter,
+            _OpenPeachSliderView.controlHeight,
             max(minLabelNode?.size.height ?? 0, maxLabelNode?.size.height ?? 0)
         )
         let size = CGSize(width: w, height: h)
@@ -2752,7 +3016,7 @@ extension Slider: _OpenPeachPrimitiveRenderable {
         sliderView.inactiveTrackView.backgroundColor = isDark
             ? UIColor(white: 1.0, alpha: 0.22)
             : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.20)
-        sliderView.activeTrackView.backgroundColor = isEnabled ? context.tintColor : .systemGray3
+        sliderView.activeTrackView.backgroundColor = context.tintColor
         sliderView.isUserInteractionEnabled = isEnabled
         sliderView.alpha = isEnabled ? 1.0 : 0.5
 
@@ -2802,8 +3066,9 @@ extension Toggle: _OpenPeachPrimitiveRenderable {
         if !switchReused || uiSwitch.isOn != isOn.wrappedValue {
             uiSwitch.setOn(isOn.wrappedValue, animated: false)
         }
-        if !switchReused || uiSwitch.onTintColor != context.tintColor {
-            uiSwitch.onTintColor = context.tintColor
+        let targetOnTint = context.hasExplicitTintColor ? context.tintColor : UIColor.systemGreen
+        if !switchReused || uiSwitch.onTintColor != targetOnTint {
+            uiSwitch.onTintColor = targetOnTint
         }
         if !switchReused || uiSwitch.isEnabled != context.environment.isEnabled {
             uiSwitch.isEnabled = context.environment.isEnabled
@@ -2814,9 +3079,9 @@ extension Toggle: _OpenPeachPrimitiveRenderable {
         }
 
         let spacing: CGFloat = 12
-        let targetW = context.inListOrForm && context.proposedSize.width > 0
+        let targetW = context.proposedSize.width > 0
             ? context.proposedSize.width
-            : max(labelNode.size.width + spacing + UISwitch.defaultSize.width, min(context.proposedSize.width, 320))
+            : (labelNode.size.width + spacing + UISwitch.defaultSize.width)
         let w = max(labelNode.size.width + spacing + UISwitch.defaultSize.width, targetW)
         let h = max(labelNode.size.height, UISwitch.defaultSize.height)
         let size = CGSize(width: w, height: h)
@@ -2831,16 +3096,14 @@ extension Toggle: _OpenPeachPrimitiveRenderable {
 
         _setFrameIfChanged(labelNode.view, to: CGRect(
             x: 0,
-            y: (h - labelNode.size.height) / 2,
+            y: ceil(((h - labelNode.size.height) / 2) * 3) / 3,
             width: labelNode.size.width,
             height: labelNode.size.height
         ))
-        let switchX = context.inListOrForm
-            ? (w - UISwitch.defaultSize.width + 2)
-            : (w - UISwitch.defaultSize.width)
+        let switchX = w - UISwitch.defaultSize.width + (context.inListOrForm ? 1.33 : 2)
         _setFrameIfChanged(uiSwitch, to: CGRect(
             x: switchX,
-            y: (h - UISwitch.defaultSize.height) / 2,
+            y: (h - UISwitch.defaultSize.height) / 2 + (context.inListOrForm ? 0.33 : 0),
             width: UISwitch.defaultSize.width,
             height: UISwitch.defaultSize.height
         ))
@@ -2918,7 +3181,8 @@ extension Stepper: _OpenPeachPrimitiveRenderable {
         if reused && (abs(container.bounds.size.width - w) > 1e-4 || abs(container.bounds.size.height - h) > 1e-4) {
             container.frame = CGRect(origin: container.frame.origin, size: size)
         }
-        _setFrameIfChanged(labelNode.view, to: CGRect(x: 0, y: (h - labelNode.size.height) / 2, width: labelNode.size.width, height: labelNode.size.height))
+        let stepperLabelY = ceil(((h - labelNode.size.height) / 2) * 3) / 3
+        _setFrameIfChanged(labelNode.view, to: CGRect(x: 0, y: stepperLabelY, width: labelNode.size.width, height: labelNode.size.height))
 
         let (pill, _) = context.reuseOrCreateView(for: context.structuralID.child("StepperPill"), as: UIView.self) {
             let v = UIView(frame: CGRect(origin: .zero, size: CGSize(width: pillW, height: pillH)))
@@ -2927,7 +3191,7 @@ extension Stepper: _OpenPeachPrimitiveRenderable {
             v.clipsToBounds = true
             return v
         }
-        pill.backgroundColor = isDark ? .secondarySystemFill : UIColor(red: 238.0 / 255.0, green: 238.0 / 255.0, blue: 239.0 / 255.0, alpha: 1.0)
+        pill.backgroundColor = isDark ? .secondarySystemFill : UIColor(red: 118.0 / 255.0, green: 118.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.12)
         _setFrameIfChanged(pill, to: CGRect(x: max(0, w - pillW), y: (h - pillH) / 2, width: pillW, height: pillH))
 
         let pressedColor = isDark
@@ -3058,27 +3322,27 @@ extension Picker: _OpenPeachPrimitiveRenderable {
         // MARK: Segmented Picker
         if context.pickerStyleKind == .segmented && !options.isEmpty {
             let trackH: CGFloat = 32
-            let size = CGSize(width: w, height: trackH)
+            let size = CGSize(width: w, height: 31)
             let (track, reused) = context.reuseOrCreateView(as: UIView.self) {
-                let v = UIView(frame: CGRect(origin: .zero, size: size))
+                let v = UIView(frame: CGRect(origin: .zero, size: CGSize(width: w, height: trackH)))
                 v.layer.cornerRadius = 16
                 v.layer.cornerCurve = .continuous
                 v.clipsToBounds = true
                 return v
             }
             if reused && (abs(track.bounds.size.width - w) > 1e-4 || abs(track.bounds.size.height - trackH) > 1e-4) {
-                track.frame = CGRect(origin: track.frame.origin, size: size)
+                track.frame = CGRect(origin: track.frame.origin, size: CGSize(width: w, height: trackH))
             }
-            track.backgroundColor = isDark ? .secondarySystemFill : UIColor(red: 238.0 / 255.0, green: 238.0 / 255.0, blue: 239.0 / 255.0, alpha: 1.0)
+            track.backgroundColor = isDark ? .secondarySystemFill : UIColor(red: 118.0 / 255.0, green: 118.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.12)
             track.alpha = isEnabled ? 1.0 : 0.5
 
             let segCount = options.count
-            let innerW = max(0, w - 4)
+            let innerW = max(0, w)
             let segW = innerW / CGFloat(segCount)
             var segViews: [UIView] = []
             for (idx, opt) in options.enumerated() {
                 let isSelected = idx == selectedIndex
-                let segFrame = CGRect(x: 2 + CGFloat(idx) * segW, y: 2, width: segW, height: trackH - 4)
+                let segFrame = CGRect(x: CGFloat(idx) * segW + 2, y: 2, width: max(0, segW - 4), height: trackH - 4)
                 let (seg, _) = context.reuseOrCreateView(
                     for: context.structuralID.child("PickerSeg_\(idx)"),
                     as: _OpenPeachInteractiveView.self
@@ -3094,8 +3358,8 @@ extension Picker: _OpenPeachPrimitiveRenderable {
                     ? (isDark ? UIColor(red: 99.0 / 255.0, green: 99.0 / 255.0, blue: 102.0 / 255.0, alpha: 1.0) : .white)
                     : .clear
                 seg.layer.shadowColor = isSelected ? UIColor.black.cgColor : nil
-                seg.layer.shadowOpacity = isSelected ? 0.12 : 0
-                seg.layer.shadowRadius = isSelected ? 2 : 0
+                seg.layer.shadowOpacity = isSelected ? 0.04 : 0
+                seg.layer.shadowRadius = isSelected ? 1 : 0
                 seg.layer.shadowOffset = isSelected ? CGSize(width: 0, height: 1) : .zero
                 seg.isUserInteractionEnabled = isEnabled
 
@@ -3103,11 +3367,11 @@ extension Picker: _OpenPeachPrimitiveRenderable {
                     for: context.structuralID.child("PickerSegLbl_\(idx)"),
                     as: UILabel.self
                 ) {
-                    UILabel(frame: CGRect(origin: .zero, size: segFrame.size))
+                    UILabel(frame: CGRect(x: 0, y: 0.33, width: segFrame.size.width, height: segFrame.size.height))
                 }
-                _setFrameIfChanged(lbl, to: CGRect(origin: .zero, size: segFrame.size))
+                _setFrameIfChanged(lbl, to: CGRect(x: 0, y: 0.33, width: segFrame.size.width, height: segFrame.size.height))
                 lbl.text = opt.label
-                lbl.font = .systemFont(ofSize: 13, weight: isSelected ? .semibold : .medium)
+                lbl.font = .systemFont(ofSize: 13, weight: isSelected ? .semibold : .regular)
                 lbl.textColor = isDark ? .white : .label
                 lbl.textAlignment = .center
                 _reconcileSubviews(of: seg, desired: [lbl])
@@ -3135,11 +3399,16 @@ extension Picker: _OpenPeachPrimitiveRenderable {
                 wrapper.addSubview(track)
                 return _RenderedNode(view: wrapper, size: CGSize(width: w, height: rowH), expandsWidth: true)
             }
-            return _RenderedNode(view: track, size: size, expandsWidth: true)
+            let outer = UIView(frame: CGRect(origin: .zero, size: size))
+            outer.backgroundColor = .clear
+            outer.clipsToBounds = false
+            track.frame = CGRect(x: 0, y: 0, width: w, height: trackH)
+            outer.addSubview(track)
+            return _RenderedNode(view: outer, size: size, expandsWidth: true)
         }
 
-        // MARK: Inline Picker
-        if context.pickerStyleKind == .inline && !options.isEmpty {
+        // MARK: Inline Picker (inside List/Form -> checkmark rows; outside List/Form -> wheel)
+        if context.pickerStyleKind == .inline && context.inListOrForm && !options.isEmpty {
             let rowH: CGFloat = 40
             let totalH = CGFloat(options.count) * rowH
             let size = CGSize(width: w, height: totalH)
@@ -3199,10 +3468,10 @@ extension Picker: _OpenPeachPrimitiveRenderable {
             return _RenderedNode(view: container, size: size, expandsWidth: true)
         }
 
-        // MARK: Wheel Picker
-        if context.pickerStyleKind == .wheel && !options.isEmpty {
-            let wheelH: CGFloat = 170
-            let rowH: CGFloat = 34
+        // MARK: Wheel Picker (and .inline outside List/Form on iOS)
+        if (context.pickerStyleKind == .wheel || (context.pickerStyleKind == .inline && !context.inListOrForm)) && !options.isEmpty {
+            let wheelH: CGFloat = 216
+            let rowH: CGFloat = 32
             let size = CGSize(width: w, height: wheelH)
             let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
                 let v = UIView(frame: CGRect(origin: .zero, size: size))
@@ -3214,10 +3483,10 @@ extension Picker: _OpenPeachPrimitiveRenderable {
                 container.frame = CGRect(origin: container.frame.origin, size: size)
             }
             let centerY = (wheelH - rowH) / 2
-            let highlightBand = UIView(frame: CGRect(x: 8, y: centerY, width: max(0, w - 16), height: rowH))
+            let highlightBand = UIView(frame: CGRect(x: 8, y: centerY + 1, width: max(0, w - 16), height: 30))
             highlightBand.backgroundColor = isDark
-                ? UIColor(white: 1.0, alpha: 0.12)
-                : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.12)
+                ? UIColor(white: 1.0, alpha: 0.08)
+                : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.08)
             highlightBand.layer.cornerRadius = 8
             highlightBand.layer.cornerCurve = .continuous
 
@@ -3226,7 +3495,10 @@ extension Picker: _OpenPeachPrimitiveRenderable {
                 let idx = selectedIndex + offset
                 guard idx >= 0 && idx < options.count else { continue }
                 let opt = options[idx]
-                let rowY = centerY + CGFloat(offset) * rowH
+                let dist = abs(offset)
+                let sign: CGFloat = offset < 0 ? -1 : (offset > 0 ? 1 : 0)
+                let dy: CGFloat = dist == 0 ? 0 : (dist == 1 ? sign * 29.67 : sign * 56.67)
+                let rowY = centerY + dy
                 let rowFrame = CGRect(x: 0, y: rowY, width: w, height: rowH)
                 let (row, _) = context.reuseOrCreateView(
                     for: context.structuralID.child("PickerWheelRow_\(idx)"),
@@ -3240,13 +3512,12 @@ extension Picker: _OpenPeachPrimitiveRenderable {
                 _setFrameIfChanged(row, to: rowFrame)
                 row.isUserInteractionEnabled = isEnabled
 
-                let dist = abs(offset)
                 let lbl = UILabel(frame: CGRect(origin: .zero, size: rowFrame.size))
                 lbl.text = opt.label
                 lbl.textAlignment = .center
-                lbl.font = .systemFont(ofSize: dist == 0 ? 20 : (dist == 1 ? 17 : 15), weight: dist == 0 ? .medium : .regular)
+                lbl.font = .systemFont(ofSize: dist == 0 ? 21 : (dist == 1 ? 20.5 : 19.5), weight: .regular)
                 let baseColor: UIColor = isDark ? .white : .label
-                lbl.textColor = baseColor.withAlphaComponent(dist == 0 ? 1.0 : (dist == 1 ? 0.55 : 0.3))
+                lbl.textColor = baseColor.withAlphaComponent(dist == 0 ? 1.0 : (dist == 1 ? 0.35 : 0.33))
                 _reconcileSubviews(of: row, desired: [lbl])
 
                 let optionVal = opt.value
@@ -3295,15 +3566,15 @@ extension Picker: _OpenPeachPrimitiveRenderable {
             valLabel.textAlignment = .right
             let valFit = valLabel.sizeThatFits(CGSize(width: w * 0.5, height: h))
             valLabel.frame = CGRect(
-                x: max(0, w - chevW - chevGap - valFit.width),
-                y: (h - valFit.height) / 2,
+                x: max(0, w - chevW - chevGap - valFit.width - 1.0),
+                y: (h - valFit.height) / 2 + 0.33,
                 width: valFit.width,
                 height: valFit.height
             )
             let chev = UIImageView(image: UIImage(systemName: "chevron.up.chevron.down"))
             chev.tintColor = secondaryTint
             chev.contentMode = .scaleAspectFit
-            chev.frame = CGRect(x: max(0, w - chevW), y: (h - 14) / 2, width: chevW, height: 14)
+            chev.frame = CGRect(x: max(0, w - chevW - 1.0), y: (h - 14) / 2 + 0.33, width: chevW, height: 14)
 
             _reconcileSubviews(of: container, desired: [labelNode.view, valLabel, chev])
             triggerView = container
@@ -3312,8 +3583,9 @@ extension Picker: _OpenPeachPrimitiveRenderable {
             valLabel.textColor = accent
             valLabel.textAlignment = .left
             let valFit = valLabel.sizeThatFits(CGSize(width: max(80, w - chevW - chevGap), height: 28))
-            let h = max(22, valFit.height)
-            let compactW = valFit.width + chevGap + chevW
+            let h = max(34.33, valFit.height + 12)
+            let trailingPad: CGFloat = 13.0
+            let compactW = valFit.width + chevGap + chevW + trailingPad
             containerSize = CGSize(width: compactW, height: h)
             let (container, reused) = context.reuseOrCreateView(as: _OpenPeachInteractiveView.self) {
                 let v = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: containerSize))
@@ -3567,9 +3839,9 @@ extension ProgressView: _OpenPeachPrimitiveRenderable {
             _setFrameIfChanged(spinner, to: CGRect(origin: .zero, size: CGSize(width: spinnerSide, height: spinnerSide)))
 
             let spokeCount = 8
-            let spokeColor: UIColor = (context.tintColor == .systemBlue && !context.hasExplicitForegroundColor)
-                ? .secondaryLabel
-                : context.tintColor
+            let spokeColor: UIColor = (context.hasExplicitTintColor || context.hasExplicitForegroundColor)
+                ? context.tintColor
+                : .secondaryLabel
             let center = CGPoint(x: spinnerSide / 2, y: spinnerSide / 2)
             let radius: CGFloat = 7.0
             let spokeW: CGFloat = 2.0
@@ -3681,7 +3953,7 @@ extension ProgressView: _OpenPeachPrimitiveRenderable {
             return _RenderedNode(view: track, size: CGSize(width: w, height: trackH), expandsWidth: true)
         }
 
-        let spacing: CGFloat = 6
+        let spacing: CGFloat = 4
         let totalW = max(w, labelNode.size.width)
         let totalH = labelNode.size.height + spacing + trackH
         let size = CGSize(width: totalW, height: totalH)

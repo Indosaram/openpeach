@@ -177,6 +177,14 @@ open class UILabel: UIView {
         return CGSize(width: CGFloat(metrics.width), height: CGFloat(metrics.height))
     }
 
+    public var _openPeachLineSpacing: CGFloat = 0 {
+        didSet {
+            if abs(_openPeachLineSpacing - oldValue) > 1e-6 {
+                updateTextContent()
+            }
+        }
+    }
+
     open override func sizeThatFits(_ size: CGSize) -> CGSize {
         let paragraph = makeParagraph(applyScaleToFit: false)
         guard !paragraph.isEmpty else { return .zero }
@@ -237,7 +245,7 @@ open class UILabel: UIView {
                 alignment: textAlignment,
                 lineBreakMode: lineBreakMode,
                 numberOfLines: lines,
-                lineSpacing: 0,
+                lineSpacing: Double(_openPeachLineSpacing),
                 minimumLineHeight: 0,
                 maximumLineHeight: 0,
                 lineHeightMultiple: 0,

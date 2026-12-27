@@ -109,18 +109,34 @@ open class UIImage: @unchecked Sendable {
     }
 
     public convenience init?(systemName: String) {
-        let resolved = Self.resolveHostImage(named: "sf:\(systemName)")
+        if let resolved = Self.resolveHostImage(named: "sf:\(systemName)")
             ?? Self.resolveHostImage(named: systemName)
-        guard let resolved else { return nil }
-        self.init(
-            imageId: resolved.imageId,
-            size: resolved.size,
-            scale: resolved.scale,
-            cgImage: resolved.cgImage,
-            renderingMode: .alwaysTemplate,
-            name: systemName,
-            tintColor: nil
-        )
+        {
+            self.init(
+                imageId: resolved.imageId,
+                size: resolved.size,
+                scale: resolved.scale,
+                cgImage: resolved.cgImage,
+                renderingMode: .alwaysTemplate,
+                name: systemName,
+                tintColor: nil
+            )
+            return
+        }
+        if let builtin = _OpenPeachBuiltinSFSymbols.resolve(systemName: systemName) {
+            self.init(
+                imageId: 0,
+                size: builtin.size,
+                scale: 1,
+                cgImage: nil,
+                renderingMode: .alwaysTemplate,
+                name: systemName,
+                tintColor: nil,
+                recordedShapes: builtin.shapes
+            )
+            return
+        }
+        return nil
     }
 
     public func withRenderingMode(_ renderingMode: RenderingMode) -> UIImage {

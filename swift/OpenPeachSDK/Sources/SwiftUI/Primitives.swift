@@ -1292,7 +1292,7 @@ public struct Label<Title: View, Icon: View>: View, _LabelExtractable {
     }
 
     public var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10.33) {
             icon
             title
         }

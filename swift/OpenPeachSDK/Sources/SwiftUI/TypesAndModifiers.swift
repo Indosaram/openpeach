@@ -201,13 +201,22 @@ internal func _resolveShapeStyleColor(_ style: any ShapeStyle, fallback: UIColor
     if let hierarchical = style as? HierarchicalShapeStyle {
         switch hierarchical.level {
         case 0: return .label
-        case 1: return .secondaryLabel
+        case 1:
+            return UIColor { traits in
+                if traits.userInterfaceStyle == .dark {
+                    return UIColor.secondaryLabel.resolvedColor(with: traits)
+                }
+                return UIColor(red: 30.0 / 255.0, green: 30.0 / 255.0, blue: 34.0 / 255.0, alpha: 0.55)
+            }
         case 2: return .tertiaryLabel
         default: return .quaternaryLabel
         }
     }
     if let material = style as? Material {
         return material.resolvedUIColor
+    }
+    if let anyGrad = style as? AnyGradient {
+        return anyGrad.color.uiColor
     }
     if let gradient = style as? Gradient {
         return gradient.primaryColor.uiColor
@@ -1258,6 +1267,7 @@ public extension View {
         _ContextModifierView(content: self) { ctx in
             if let tint {
                 ctx.tintColor = tint.uiColor
+                ctx.hasExplicitTintColor = true
             }
         }
     }

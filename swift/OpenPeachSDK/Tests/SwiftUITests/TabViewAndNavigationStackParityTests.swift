@@ -54,17 +54,17 @@ final class TabViewAndNavigationStackParityTests: XCTestCase {
         XCTAssertEqual(bar.activeIndex, 0)
 
         // Verify iOS 27.2 Liquid Glass pill geometry
-        XCTAssertEqual(bar.platterView.frame.height, 62, accuracy: 0.5)
-        XCTAssertEqual(bar.platterView.layer.cornerRadius, 31, accuracy: 0.5)
+        XCTAssertEqual(bar.platterView.frame.height, 63.33, accuracy: 0.5)
+        XCTAssertEqual(bar.platterView.layer.cornerRadius, 31.665, accuracy: 0.5)
         XCTAssertEqual(bar.platterView.layer.cornerCurve, .continuous)
         XCTAssertEqual(bar.platterView.backdropBlurSigma, 18.0, accuracy: 0.01)
         XCTAssertGreaterThan(bar.platterView.glassSpecularOpacity, 0.2)
-        // Bottom gap above home indicator (874 - 21 - 62 = 791)
-        XCTAssertEqual(bar.frame.origin.y, 874 - 21 - 62, accuracy: 0.5)
+        // Bottom gap above home indicator (874 - 20.33 - 63.33 = 790.34)
+        XCTAssertEqual(bar.frame.origin.y, 874 - 20.33 - 63.33, accuracy: 0.5)
 
         // Active selection capsule highlight geometry
-        XCTAssertEqual(bar.selectionCapsuleView.frame.height, 54, accuracy: 0.5)
-        XCTAssertEqual(bar.selectionCapsuleView.layer.cornerRadius, 27, accuracy: 0.5)
+        XCTAssertEqual(bar.selectionCapsuleView.frame.height, 55.33, accuracy: 0.5)
+        XCTAssertEqual(bar.selectionCapsuleView.layer.cornerRadius, 27.665, accuracy: 0.5)
         XCTAssertEqual(bar.selectionCapsuleView.frame.origin.x, 4, accuracy: 0.5)
 
         // Verify 2-tab exact measured platter width (188pt) & Tab(...) struct extraction
@@ -377,7 +377,7 @@ final class TabViewAndNavigationStackParityTests: XCTestCase {
         XCTAssertEqual(searchBar.accessibilityIdentifier, "openpeach.searchable.bar")
         XCTAssertEqual(searchBar.prompt, "Search components")
         XCTAssertEqual(searchBar.textLabel.text, "Search components")
-        XCTAssertEqual(searchBar.pillView.layer.cornerRadius, 22, accuracy: 0.5)
+        XCTAssertEqual(searchBar.pillView.layer.cornerRadius, 24, accuracy: 0.5)
         XCTAssertEqual(searchBar.pillView.backdropBlurSigma, 18.0, accuracy: 0.01)
         XCTAssertGreaterThan(searchBar.frame.origin.y, 700, "Automatic iOS 27.2 searchable bar floats near bottom")
 

@@ -389,6 +389,7 @@ export interface NodeStyle {
   fontWeight?: string | number;
   letterSpacing?: number;
   lineHeight?: number;
+  lineSpacing?: number;
   textAlign?: 'left' | 'center' | 'right' | 'justify' | 'start' | 'end';
   maxLines?: number;
   ellipsis?: string;

@@ -190,7 +190,7 @@ open class UIColor: Equatable, Hashable, @unchecked Sendable, _CTTextColor {
     public static let systemYellow = dynamic(light: rgba(255, 204, 0), dark: rgba(255, 214, 10))
     public static let systemPink = dynamic(light: rgba(255, 45, 85), dark: rgba(255, 55, 95))
     public static let systemPurple = dynamic(light: rgba(203, 48, 224), dark: rgba(219, 52, 242))
-    public static let systemTeal = dynamic(light: rgba(48, 176, 199), dark: rgba(64, 200, 224))
+    public static let systemTeal = dynamic(light: rgba(0, 195, 208), dark: rgba(64, 200, 224))
     public static let systemIndigo = dynamic(light: rgba(97, 85, 245), dark: rgba(109, 124, 255))
     public static let systemMint = dynamic(light: rgba(0, 199, 190), dark: rgba(99, 230, 226))
     public static let systemCyan = dynamic(light: rgba(50, 173, 230), dark: rgba(100, 210, 255))
@@ -206,7 +206,7 @@ open class UIColor: Equatable, Hashable, @unchecked Sendable, _CTTextColor {
     // MARK: - Semantic UI Colors
 
     public static let label = dynamic(light: rgba(0, 0, 0, 1), dark: rgba(255, 255, 255, 1))
-    public static let secondaryLabel = dynamic(light: rgba(60, 60, 67, 0.6), dark: rgba(235, 235, 245, 0.6))
+    public static let secondaryLabel = dynamic(light: rgba(45, 45, 51, 0.59), dark: rgba(235, 235, 245, 0.6))
     public static let tertiaryLabel = dynamic(light: rgba(60, 60, 67, 0.3), dark: rgba(235, 235, 245, 0.3))
     public static let quaternaryLabel = dynamic(light: rgba(60, 60, 67, 0.18), dark: rgba(235, 235, 245, 0.18))
     public static let placeholderText = dynamic(light: rgba(60, 60, 67, 0.3), dark: rgba(235, 235, 245, 0.3))

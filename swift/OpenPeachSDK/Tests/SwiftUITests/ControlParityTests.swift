@@ -118,10 +118,10 @@ final class ControlParityTests: XCTestCase {
         XCTAssertEqual(sliders.count, 1)
         let sliderView = sliders[0]
 
-        // 28pt circular thumb with shadow
-        XCTAssertEqual(sliderView.thumbView.bounds.width, 28, accuracy: 0.1)
-        XCTAssertEqual(sliderView.thumbView.bounds.height, 28, accuracy: 0.1)
-        XCTAssertEqual(sliderView.thumbView.layer.cornerRadius, 14, accuracy: 0.1)
+        // iOS 27.2 Liquid Glass 37x24 capsule thumb with shadow
+        XCTAssertEqual(sliderView.thumbView.bounds.width, 37, accuracy: 0.1)
+        XCTAssertEqual(sliderView.thumbView.bounds.height, 24, accuracy: 0.1)
+        XCTAssertEqual(sliderView.thumbView.layer.cornerRadius, 12, accuracy: 0.1)
         XCTAssertGreaterThan(sliderView.thumbView.layer.shadowOpacity, 0)
 
         // Drag to 50%

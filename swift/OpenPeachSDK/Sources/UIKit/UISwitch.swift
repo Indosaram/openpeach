@@ -62,9 +62,9 @@ open class UISwitch: UIView {
         layer.addSublayer(trackLayer)
 
         thumbLayer.shadowColor = UIColor.black.cgColor
-        thumbLayer.shadowOpacity = 0.18
-        thumbLayer.shadowRadius = 2.0
-        thumbLayer.shadowOffset = CGSize(width: 0, height: 1.5)
+        thumbLayer.shadowOpacity = 0.06
+        thumbLayer.shadowRadius = 1.5
+        thumbLayer.shadowOffset = CGSize(width: 0, height: 1.0)
         layer.addSublayer(thumbLayer)
 
         _updateAppearance()

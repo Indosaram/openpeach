@@ -581,7 +581,7 @@ function measureTextSyncWithSkia(
           )
           .join(',')
       : '';
-  const cacheKey = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
+  const cacheKey = `${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
   const cached = SKIA_TEXT_MEASURE_CACHE.get(cacheKey);
   if (cached) {
     return cached;
@@ -626,9 +626,13 @@ function measureTextSyncWithSkia(
           : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
     // Without an explicit lineHeight the line box is UIFont.lineHeight, not Skia's whole-point line.
+    const extraLineSpacing =
+      style.lineHeight == null && typeof style.lineSpacing === 'number' && style.lineSpacing > 0
+        ? Math.max(0, lines.length - 1) * style.lineSpacing
+        : 0;
     const height =
       style.lineHeight == null && fontSize > 0
-        ? Math.round(iosSystemTextBoxHeight(Math.max(1, lines.length), fontSize, TEXT_PIXEL_SCALE) * 100) / 100
+        ? Math.round((iosSystemTextBoxHeight(Math.max(1, lines.length), fontSize, TEXT_PIXEL_SCALE) + extraLineSpacing) * 100) / 100
         : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
 
     const result: SkiaTextMetrics = {
@@ -2612,9 +2616,11 @@ function drawNodeText(
         const ctLineHeight =
           typeof style.lineHeight === 'number'
             ? style.lineHeight
-            : !useCoreTextForCustom && isVerticallyCentered
-              ? fontSize * 1.19
-              : undefined;
+            : typeof style.lineSpacing === 'number' && style.lineSpacing > 0
+              ? -style.lineSpacing
+              : !useCoreTextForCustom && isVerticallyCentered
+                ? fontSize * 1.19
+                : undefined;
         const ctBitmap = rasterizeTextWithCoreText({
           text: ctDisplayText,
           widthPt: ctWidthPt,
@@ -2633,6 +2639,10 @@ function drawNodeText(
                 ? 'right'
                 : 'left',
           lineHeight: ctLineHeight,
+          lineSpacing:
+            typeof style.lineSpacing === 'number' && style.lineSpacing > 0
+              ? style.lineSpacing
+              : undefined,
           letterSpacing: explicitTracking,
           maxLines: isSingleLineClip ? 1 : effectiveMaxLines,
           isMonospace: !useCoreTextForCustom && families[0] === 'SF Mono',
@@ -2664,12 +2674,16 @@ function drawNodeText(
                   effectiveMaxLines && effectiveMaxLines > 0
                     ? Math.min(Math.max(1, skiaLines || 1), effectiveMaxLines)
                     : Math.max(1, skiaLines || 1);
+                const extraLineSpacing =
+                  visibleLines > 1 && typeof style.lineSpacing === 'number' && style.lineSpacing > 0
+                    ? (visibleLines - 1) * style.lineSpacing
+                    : 0;
                 const ctParaH =
-                  typeof style.lineHeight === 'number' && style.lineHeight > 0
+                  (typeof style.lineHeight === 'number' && style.lineHeight > 0
                     ? visibleLines * style.lineHeight
                     : useCoreTextForCustom
                       ? paraH
-                      : visibleLines * fontSize * (fontSize >= 20 ? 1.18 : 1.19);
+                      : visibleLines * fontSize * (fontSize >= 20 ? 1.18 : 1.19)) + extraLineSpacing;
                 ctYOffset =
                   padTop +
                   Math.floor(Math.max(0, (innerH - ctParaH) / 2) * renderScale) / renderScale;
