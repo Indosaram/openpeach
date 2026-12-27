@@ -1183,17 +1183,29 @@ function numericFontWeight(weight) {
   const named = { thin: 100, extralight: 200, ultralight: 200, light: 300, normal: 400, regular: 400, medium: 500, semibold: 600, demibold: 600, bold: 700, extrabold: 800, ultrabold: 800, heavy: 800, black: 900 };
   if (typeof w === 'string' && named[w] !== undefined) return named[w];
   const n = Number(w);
-  return Number.isFinite(n) && n > 0 ? n : 400;
+  return Number.isFinite(n) && n > 0 ? Math.min(900, Math.max(100, n)) : 400;
 }
 
 function layoutTextStyleExtras(st, fontSize) {
-  const usesSystemSF = !st.fontFamily || SYSTEM_SF_FAMILIES.includes(st.fontFamily);
-  const letterSpacing =
-    typeof st.letterSpacing === 'number' && Number.isFinite(st.letterSpacing)
+  const primaryFamily =
+    typeof st.fontFamily === 'string' && st.fontFamily.trim().length > 0
+      ? st.fontFamily.split(',')[0].trim().replace(/^['"]|['"]$/g, '')
+      : '';
+  const usesSystemSF =
+    !primaryFamily || primaryFamily === 'System' || SYSTEM_SF_FAMILIES.includes(primaryFamily);
+  const opticalTracking = usesSystemSF
+    ? APPLE_SYSTEM_TRACKING.find(([maxSize]) => fontSize <= maxSize)[1]
+    : undefined;
+  const explicitKern =
+    typeof st.letterSpacing === 'number' &&
+    Number.isFinite(st.letterSpacing) &&
+    !(opticalTracking !== undefined && Math.abs(st.letterSpacing - opticalTracking) <= 0.12)
       ? st.letterSpacing
-      : usesSystemSF
-        ? APPLE_SYSTEM_TRACKING.find(([maxSize]) => fontSize <= maxSize)[1]
-        : undefined;
+      : undefined;
+  const letterSpacing =
+    opticalTracking === undefined && explicitKern === undefined
+      ? undefined
+      : (opticalTracking ?? 0) + (explicitKern ?? 0);
   return {
     letterSpacing,
     fontVariations: [
@@ -1204,16 +1216,139 @@ function layoutTextStyleExtras(st, fontSize) {
 }
 // </worker-text-style>
 
+// On-demand OFL CJK font fallback (Noto Sans KR / Noto Sans JP) triggered lazily when
+// CJK codepoints (U+3000-U+9FFF, U+AC00-U+D7AF) are encountered in browser CanvasKit.
+const WORKER_CJK_FONT_SPECS = {
+  kr: {
+    filename: 'NotoSansKR-Variable.ttf',
+    url: 'https://raw.githubusercontent.com/google/fonts/4efc2774c63917927efe769ca845def6bd6debae/ofl/notosanskr/NotoSansKR%5Bwght%5D.ttf',
+    sha256: '194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252',
+    families: ['Noto Sans KR', 'Apple SD Gothic Neo'],
+  },
+  jp: {
+    filename: 'NotoSansJP-Variable.ttf',
+    url: 'https://raw.githubusercontent.com/google/fonts/295d98a7a0c17c68f1341eaeea354e7960ea70d3/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf',
+    sha256: 'c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f',
+    families: ['Noto Sans JP', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN'],
+  },
+};
+const workerLoadedCjkScripts = new Set();
+const workerFailedCjkScripts = new Set();
+const workerInflightCjkScripts = new Map();
+
+function detectWorkerCjkScripts(text) {
+  if (typeof text !== 'string' || text.length === 0) return [];
+  let needsKr = false;
+  let needsJp = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if ((code >= 0xac00 && code <= 0xd7af) || (code >= 0x3130 && code <= 0x318f)) {
+      needsKr = true;
+    } else if (code >= 0x3000 && code <= 0x9fff) {
+      needsJp = true;
+    }
+    if (needsKr && needsJp) break;
+  }
+  const scripts = [];
+  if (needsKr) scripts.push('kr');
+  if (needsJp) scripts.push('jp');
+  return scripts;
+}
+
+async function verifyWorkerSha256(buf, expectedHex) {
+  if (!expectedHex || !globalThis.crypto || !globalThis.crypto.subtle) return true;
+  try {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', buf);
+    const actualHex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return actualHex === expectedHex.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function ensureWorkerCjkFonts(text) {
+  if (!skiaFontProvider) return;
+  const scripts = detectWorkerCjkScripts(text);
+  for (const script of scripts) {
+    if (
+      workerLoadedCjkScripts.has(script) ||
+      workerFailedCjkScripts.has(script) ||
+      workerInflightCjkScripts.has(script)
+    ) {
+      continue;
+    }
+    const spec = WORKER_CJK_FONT_SPECS[script];
+    if (!spec) continue;
+    const configuredCjk =
+      assetOverrides && assetOverrides.cjkFonts && typeof assetOverrides.cjkFonts[script] === 'string'
+        ? assetOverrides.cjkFonts[script]
+        : null;
+    const urls = configuredCjk
+      ? [resolveAssetUrl(configuredCjk), spec.url]
+      : [resolveAssetUrl('fonts/' + spec.filename), spec.url];
+    const p = (async () => {
+      try {
+        for (const url of urls) {
+          try {
+            const resp = await fetch(url);
+            if (!resp || !resp.ok) continue;
+            const buf = await resp.arrayBuffer();
+            if (!buf || buf.byteLength < 12) continue;
+            if (url === spec.url) {
+              const ok = await verifyWorkerSha256(buf, spec.sha256);
+              if (!ok) continue;
+            }
+            if (skiaFontProvider) {
+              for (const fam of spec.families) {
+                skiaFontProvider.registerFont(buf, fam);
+              }
+              workerLoadedCjkScripts.add(script);
+              return true;
+            }
+          } catch {
+            // Try next candidate URL; gracefully fall back if offline
+          }
+        }
+        workerFailedCjkScripts.add(script);
+        return false;
+      } catch {
+        workerFailedCjkScripts.add(script);
+        return false;
+      } finally {
+        workerInflightCjkScripts.delete(script);
+      }
+    })();
+    workerInflightCjkScripts.set(script, p);
+    p.catch(() => {});
+  }
+}
+
 function skiaFontWeight(ck, weight) {
   if (weight == null) return ck.FontWeight.Normal;
   const w = typeof weight === 'string' ? weight.trim().toLowerCase() : weight;
   if (w === 'thin' || w === 100 || w === '100') return ck.FontWeight.Thin;
+  if (w === 'extralight' || w === 'ultralight' || w === 200 || w === '200') return ck.FontWeight.ExtraLight;
   if (w === 'light' || w === 300 || w === '300') return ck.FontWeight.Light;
+  if (w === 'normal' || w === 'regular' || w === 400 || w === '400') return ck.FontWeight.Normal;
   if (w === 'medium' || w === 500 || w === '500') return ck.FontWeight.Medium;
-  if (w === 'semibold' || w === 600 || w === '600') return ck.FontWeight.SemiBold;
+  if (w === 'semibold' || w === 'demibold' || w === 600 || w === '600') return ck.FontWeight.SemiBold;
   if (w === 'bold' || w === 700 || w === '700') return ck.FontWeight.Bold;
-  if (w === 'extrabold' || w === 'heavy' || w === 800 || w === '800') return ck.FontWeight.ExtraBold;
+  if (w === 'extrabold' || w === 'ultrabold' || w === 'heavy' || w === 800 || w === '800') return ck.FontWeight.ExtraBold;
   if (w === 'black' || w === 900 || w === '900') return ck.FontWeight.Black;
+  const num = Number(w);
+  if (Number.isFinite(num)) {
+    if (num <= 150) return ck.FontWeight.Thin;
+    if (num <= 250) return ck.FontWeight.ExtraLight;
+    if (num <= 350) return ck.FontWeight.Light;
+    if (num <= 450) return ck.FontWeight.Normal;
+    if (num <= 550) return ck.FontWeight.Medium;
+    if (num <= 650) return ck.FontWeight.SemiBold;
+    if (num <= 750) return ck.FontWeight.Bold;
+    if (num <= 850) return ck.FontWeight.ExtraBold;
+    return ck.FontWeight.Black;
+  }
   return ck.FontWeight.Normal;
 }
 
@@ -2407,13 +2542,17 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
 
         try {
           if (display) {
+            ensureWorkerCjkFonts(display);
+            const baseFamilies = st.fontFamily
+              ? [st.fontFamily, 'SF Pro', 'sans-serif', 'Noto Sans KR', 'Noto Sans JP']
+              : ['SF Pro', 'SF Pro Text', 'sans-serif', 'Noto Sans KR', 'Noto Sans JP'];
             const pStyle = new ck.ParagraphStyle({
               textAlign: skiaTextAlign(ck, st.textAlign),
               maxLines: st.maxLines || undefined,
               ellipsis: st.ellipsis || (st.maxLines ? '…' : undefined),
               textStyle: {
                 color: skiaColor(ck, isPlaceholder ? '#8E8E93' : st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
-                fontFamilies: st.fontFamily ? [st.fontFamily, 'SF Pro', 'sans-serif'] : ['SF Pro', 'SF Pro Text', 'sans-serif'],
+                fontFamilies: baseFamilies,
                 fontSize,
                 fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
                 ...layoutTextStyleExtras(st, fontSize),
@@ -2422,7 +2561,34 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
               },
             });
             builder = ck.ParagraphBuilder.MakeFromFontProvider(pStyle, skiaFontProvider);
-            builder.addText(display);
+            if (!isPlaceholder && Array.isArray(st.textRuns) && st.textRuns.length > 1) {
+              for (const run of st.textRuns) {
+                const runSize = run.fontSize || fontSize;
+                const runSt = {
+                  fontFamily: run.fontFamily || st.fontFamily,
+                  fontWeight: run.fontWeight != null ? run.fontWeight : st.fontWeight,
+                  letterSpacing: run.letterSpacing != null ? run.letterSpacing : st.letterSpacing,
+                };
+                const runFamilies = runSt.fontFamily
+                  ? [runSt.fontFamily, 'SF Pro', 'sans-serif', 'Noto Sans KR', 'Noto Sans JP']
+                  : ['SF Pro', 'SF Pro Text', 'sans-serif', 'Noto Sans KR', 'Noto Sans JP'];
+                builder.pushStyle(
+                  new ck.TextStyle({
+                    color: skiaColor(ck, run.color || st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
+                    fontFamilies: runFamilies,
+                    fontSize: runSize,
+                    fontStyle: { weight: skiaFontWeight(ck, runSt.fontWeight) },
+                    ...layoutTextStyleExtras(runSt, runSize),
+                    heightMultiplier: heightMult,
+                    halfLeading: heightMult !== undefined,
+                  })
+                );
+                builder.addText(run.text || '');
+                builder.pop();
+              }
+            } else {
+              builder.addText(display);
+            }
             paragraph = builder.build();
             paragraph.layout(innerW);
             paraH = paragraph.getHeight() || paraH;

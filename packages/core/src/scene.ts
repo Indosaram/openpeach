@@ -303,6 +303,19 @@ export interface LinearGradientStyle {
   end?: [number, number];
 }
 
+export interface TextRunStyle {
+  text: string;
+  fontFamily?: string;
+  fontSize?: number;
+  fontWeight?: string | number;
+  color?: string;
+  letterSpacing?: number;
+  fontTraits?: number;
+  underlineStyle?: number;
+  strikethroughStyle?: number;
+  baselineOffset?: number;
+}
+
 export interface NodeStyle {
   display?: 'flex' | 'grid';
   position?: 'relative' | 'absolute';
@@ -379,6 +392,8 @@ export interface NodeStyle {
   textAlign?: 'left' | 'center' | 'right' | 'justify' | 'start' | 'end';
   maxLines?: number;
   ellipsis?: string;
+  /** Per-run rich text styles preserved from multi-run CommitText / AttributedString. */
+  textRuns?: TextRunStyle[];
   svgPath?: string;
   sfSymbol?: string;
   contentMode?: 'cover' | 'contain' | 'fill';

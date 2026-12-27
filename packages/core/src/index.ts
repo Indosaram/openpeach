@@ -538,6 +538,14 @@ export {
   getCrossPlatformFontCalibration,
   loadDefaultFonts,
   attachSkiaFontProvider,
+  CJK_FONT_SPECS,
+  detectCjkScripts,
+  computeFontSha256,
+  verifyFontSha256,
+  resolveCjkFontCacheDir,
+  loadCachedCjkFontsSync,
+  ensureCjkFontsLoaded,
+  clearLoadedCjkFonts,
 } from './font-registry.ts';
 export type {
   SkiaFontProviderTarget,
@@ -548,6 +556,11 @@ export type {
   LoadedDefaultFont,
   LoadDefaultFontsResult,
   CrossPlatformFontCalibration,
+  CjkScriptId,
+  CjkFontSpec,
+  CjkScriptDetection,
+  EnsureCjkFontsOptions,
+  EnsureCjkFontsResult,
 } from './font-registry.ts';
 
 export {

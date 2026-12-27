@@ -9,6 +9,7 @@
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkData.h"
 #include "include/core/SkFont.h"
+#include "include/core/SkFontArguments.h"
 #include "include/core/SkFontMgr.h"
 #include "include/core/SkFontTypes.h"
 #include "include/core/SkImage.h"
@@ -61,6 +62,7 @@
 #include <limits>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -1695,27 +1697,183 @@ struct op_compositor {
 #endif
   }
 
+  // Exact iOS 27.2 UIFont.Weight raw values -> CSS weights (100..900),
+  // matching packages/core/src/swift-host-text.ts UIFONT_WEIGHTS.
+  struct UIFontWeightEntry {
+    double raw;
+    int css;
+  };
+  static constexpr std::array<UIFontWeightEntry, 9> kIosUIFontWeights = {{
+      {-0.800000011920929, 100},   // ultraLight
+      {-0.6000000238418579, 200},  // thin
+      {-0.4000000059604645, 300},  // light
+      {0.0, 400},                  // regular
+      {0.23000000417232513, 500},  // medium
+      {0.30000001192092896, 600},  // semibold
+      {0.4000000059604645, 700},   // bold
+      {0.5600000023841858, 800},   // heavy
+      {0.6200000047683716, 900},   // black
+  }};
+
+  // iOS 27.2 SFUI.ttf hhea vertical metrics (ascender: 1950, descender: 494, unitsPerEm: 2048).
+  static constexpr double kIosSfUnitsPerEm = 2048.0;
+  static constexpr double kIosSfAscender = 1950.0;
+  static constexpr double kIosSfDescender = 494.0;
+  static constexpr double kIosSfNaturalLineHeightRatio =
+      (kIosSfAscender + kIosSfDescender) / kIosSfUnitsPerEm;
+
+  static int resolveCssWeightFromUIFontWeight(double raw_weight) {
+    if (!std::isfinite(raw_weight)) return 400;
+    if (raw_weight >= 100.0) {
+      return std::clamp(static_cast<int>(std::round(raw_weight)), 100, 900);
+    }
+    const UIFontWeightEntry* best = &kIosUIFontWeights[3];
+    double best_dist = std::abs(best->raw - raw_weight);
+    for (const auto& entry : kIosUIFontWeights) {
+      const double dist = std::abs(entry.raw - raw_weight);
+      if (dist < best_dist) {
+        best = &entry;
+        best_dist = dist;
+      }
+    }
+    return best->css;
+  }
+
+  // Apple CoreText UIFont.systemFont(ofSize:) optical tracking table for SF Pro,
+  // matching packages/core/src/skia-renderer.ts resolveAppleSystemTracking.
+  static std::optional<double> resolveAppleSystemTracking(double font_size) {
+    if (font_size <= 12.0) return std::nullopt;
+    if (font_size <= 13.5) return -0.08;
+    if (font_size <= 14.5) return -0.15;
+    if (font_size <= 15.5) return -0.23;
+    if (font_size <= 16.5) return -0.31;
+    if (font_size <= 17.5) return -0.43;
+    if (font_size <= 20.5) return -0.45;
+    if (font_size <= 23.5) return -0.26;
+    if (font_size <= 27.5) return 0.36;
+    if (font_size <= 33.5) return 0.38;
+    return 0.4;
+  }
+
+  static bool isSystemSfFamily(const std::string& family) {
+    return family.empty() || family == "System" || family == "SF Pro" ||
+           family == "SF Pro Text" || family == "SF Pro Display";
+  }
+
+  static void configureParagraphStyle(
+      skia::textlayout::ParagraphStyle& para_style,
+      const openpeach::TextData& td) {
+    switch (td.alignment) {
+      case OP_TEXT_ALIGN_CENTER:
+        para_style.setTextAlign(skia::textlayout::TextAlign::kCenter);
+        break;
+      case OP_TEXT_ALIGN_RIGHT:
+        para_style.setTextAlign(skia::textlayout::TextAlign::kRight);
+        break;
+      case OP_TEXT_ALIGN_JUSTIFIED:
+        para_style.setTextAlign(skia::textlayout::TextAlign::kJustify);
+        break;
+      default:
+        para_style.setTextAlign(skia::textlayout::TextAlign::kLeft);
+        break;
+    }
+    if (td.number_of_lines > 0) {
+      para_style.setMaxLines(td.number_of_lines);
+      const bool truncates =
+          td.line_break_mode == OP_LINE_BREAK_TRUNCATE_HEAD ||
+          td.line_break_mode == OP_LINE_BREAK_TRUNCATE_TAIL ||
+          td.line_break_mode == OP_LINE_BREAK_TRUNCATE_MIDDLE;
+      if (truncates) {
+        para_style.setEllipsis(SkString("\xE2\x80\xA6"));
+      }
+    }
+  }
+
   static void configureCalibratedTextStyle(
       skia::textlayout::TextStyle& ts,
       const openpeach::TextRunData& run,
-      double opacity) {
+      double opacity,
+      const openpeach::TextData* text_data = nullptr) {
     const double fsize = run.font_size > 0.0 ? run.font_size : 17.0;
+    const bool uses_system_sf = isSystemSfFamily(run.font_family);
     ts.setFontSize(static_cast<SkScalar>(fsize));
     ts.setColor(run.foreground.toSkColor(opacity));
-    if (!run.font_family.empty()) {
-      ts.setFontFamilies({SkString(run.font_family.c_str()), SkString("SF Pro"), SkString("Inter")});
+    if (!run.font_family.empty() && run.font_family != "System") {
+      ts.setFontFamilies({
+          SkString(run.font_family.c_str()),
+          SkString("SF Pro"),
+          SkString("SF Pro Text"),
+#if defined(__APPLE__)
+          SkString(".AppleSystemUIFont"),
+#endif
+          SkString("Inter"),
+          SkString("Noto Sans KR"),
+          SkString("Noto Sans JP"),
+      });
     } else {
-      ts.setFontFamilies({SkString("SF Pro"), SkString("Inter")});
+      ts.setFontFamilies({
+          SkString("SF Pro"),
+          SkString("SF Pro Text"),
+#if defined(__APPLE__)
+          SkString(".AppleSystemUIFont"),
+#endif
+          SkString("Inter"),
+          SkString("Noto Sans KR"),
+          SkString("Noto Sans JP"),
+      });
     }
-    const int weight = (run.font_weight >= 100.0)
-        ? std::clamp(static_cast<int>(std::round(run.font_weight)), 100, 900)
-        : std::clamp(static_cast<int>(std::round(400.0 + run.font_weight * 500.0)), 100, 900);
+    const int weight = resolveCssWeightFromUIFontWeight(run.font_weight);
     const SkFontStyle::Slant slant =
         (run.font_traits & OP_FONT_TRAIT_ITALIC) ? SkFontStyle::kItalic_Slant : SkFontStyle::kUpright_Slant;
     ts.setFontStyle(SkFontStyle(weight, SkFontStyle::kNormal_Width, slant));
-    if (run.kern != 0.0) {
-      ts.setLetterSpacing(static_cast<SkScalar>(run.kern));
+
+    // Apply wght + opsz variable font axes for optical weight/size parity.
+    const SkFontArguments::VariationPosition::Coordinate var_coords[2] = {
+        {SkSetFourByteTag('w', 'g', 'h', 't'), static_cast<float>(weight)},
+        {SkSetFourByteTag('o', 'p', 's', 'z'), static_cast<float>(fsize)},
+    };
+    SkFontArguments font_args;
+    font_args.setVariationDesignPosition({var_coords, 2});
+    ts.setFontArguments(font_args);
+
+    // Apple SF Pro size-dependent optical tracking, additive with explicit NSKern.
+    const std::optional<double> optical_tracking =
+        uses_system_sf ? resolveAppleSystemTracking(fsize) : std::nullopt;
+    const bool has_explicit_kern =
+        std::isfinite(run.kern) && run.kern != 0.0 &&
+        !(optical_tracking.has_value() && std::abs(run.kern - *optical_tracking) <= 0.12);
+    if (optical_tracking.has_value() || has_explicit_kern) {
+      const double total_tracking =
+          (optical_tracking.has_value() ? *optical_tracking : 0.0) +
+          (has_explicit_kern ? run.kern : 0.0);
+      ts.setLetterSpacing(static_cast<SkScalar>(total_tracking));
     }
+
+    // Apply iOS SFUI.ttf vertical metrics (ascender: 1950, descender: 494, unitsPerEm: 2048)
+    // and NSParagraphStyle line height constraints.
+    const double min_lh = text_data ? text_data->min_line_height : 0.0;
+    const double max_lh = text_data ? text_data->max_line_height : 0.0;
+    const double lh_mult = text_data ? text_data->line_height_multiple : 0.0;
+    const double line_spacing = text_data ? text_data->line_spacing : 0.0;
+    if (min_lh > 0.0 && min_lh == max_lh) {
+      ts.setHeight(static_cast<SkScalar>(min_lh / fsize));
+      ts.setHeightOverride(true);
+      ts.setHalfLeading(true);
+    } else if (uses_system_sf) {
+      const double natural = fsize * kIosSfNaturalLineHeightRatio;
+      double effective_h = lh_mult > 0.0 ? natural * lh_mult : natural;
+      if (max_lh > 0.0) effective_h = std::min(effective_h, max_lh);
+      if (min_lh > 0.0) effective_h = std::max(effective_h, min_lh);
+      if (line_spacing > 0.0) effective_h += line_spacing;
+      ts.setHeight(static_cast<SkScalar>(effective_h / fsize));
+      ts.setHeightOverride(true);
+      ts.setHalfLeading(true);
+    } else if (lh_mult > 0.0) {
+      ts.setHeight(static_cast<SkScalar>(lh_mult));
+      ts.setHeightOverride(true);
+      ts.setHalfLeading(true);
+    }
+
     ts.setSubpixel(true);
 #if defined(__linux__)
     // Calibrated Linux FreeType rasterization: kSlight/kNormal hinting + kSubpixelAntiAlias
@@ -2805,23 +2963,7 @@ struct op_compositor {
     }
 
     skia::textlayout::ParagraphStyle para_style;
-    switch (node.text_content.alignment) {
-      case OP_TEXT_ALIGN_CENTER:
-        para_style.setTextAlign(skia::textlayout::TextAlign::kCenter);
-        break;
-      case OP_TEXT_ALIGN_RIGHT:
-        para_style.setTextAlign(skia::textlayout::TextAlign::kRight);
-        break;
-      case OP_TEXT_ALIGN_JUSTIFIED:
-        para_style.setTextAlign(skia::textlayout::TextAlign::kJustify);
-        break;
-      default:
-        para_style.setTextAlign(skia::textlayout::TextAlign::kLeft);
-        break;
-    }
-    if (node.text_content.number_of_lines > 0) {
-      para_style.setMaxLines(node.text_content.number_of_lines);
-    }
+    configureParagraphStyle(para_style, node.text_content);
 
     auto builder = skia::textlayout::ParagraphBuilder::make(para_style, font_collection, unicode);
     if (!builder) return;
@@ -2832,7 +2974,7 @@ struct op_compositor {
       skia::textlayout::TextStyle ts;
       const double fsize = run.font_size > 0.0 ? run.font_size : 17.0;
       max_font_size = std::max(max_font_size, fsize);
-      configureCalibratedTextStyle(ts, run, 1.0);
+      configureCalibratedTextStyle(ts, run, 1.0, &node.text_content);
       builder->pushStyle(ts);
       builder->addText(run.text.c_str(), run.text.size());
       builder->pop();
@@ -3096,20 +3238,12 @@ struct op_compositor {
           if (!font_collection || !unicode || cmd.text.runs.empty() || cur.opacity <= 0.0) break;
           if (!std::isfinite(cmd.rect_x) || !std::isfinite(cmd.rect_y)) break;
           skia::textlayout::ParagraphStyle para_style;
-          switch (cmd.text.alignment) {
-            case OP_TEXT_ALIGN_CENTER: para_style.setTextAlign(skia::textlayout::TextAlign::kCenter); break;
-            case OP_TEXT_ALIGN_RIGHT: para_style.setTextAlign(skia::textlayout::TextAlign::kRight); break;
-            case OP_TEXT_ALIGN_JUSTIFIED: para_style.setTextAlign(skia::textlayout::TextAlign::kJustify); break;
-            default: para_style.setTextAlign(skia::textlayout::TextAlign::kLeft); break;
-          }
-          if (cmd.text.number_of_lines > 0) {
-            para_style.setMaxLines(cmd.text.number_of_lines);
-          }
+          configureParagraphStyle(para_style, cmd.text);
           auto builder = skia::textlayout::ParagraphBuilder::make(para_style, font_collection, unicode);
           if (!builder) break;
           for (const auto& run : cmd.text.runs) {
             skia::textlayout::TextStyle ts;
-            configureCalibratedTextStyle(ts, run, cur.opacity);
+            configureCalibratedTextStyle(ts, run, cur.opacity, &cmd.text);
             builder->pushStyle(ts);
             builder->addText(run.text.c_str(), run.text.size());
             builder->pop();

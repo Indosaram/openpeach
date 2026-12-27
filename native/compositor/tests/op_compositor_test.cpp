@@ -484,12 +484,79 @@ void testCanvasOpcmRenderingAndEdgeCases() {
   op_comp_destroy(comp);
 }
 
+void testTypographyWeightsTrackingEllipsis() {
+  auto renderSingleWeight = [&](double uiFontWeight, const std::string& text, uint32_t lineBreak, uint32_t maxLines) {
+    int32_t st = 0;
+    op_comp_handle_t comp = op_comp_create(256, 96, 1.0f, OP_COMP_BACKEND_CPU, &st);
+    CHECK(st == OP_COMP_OK && comp != nullptr, "Typography CPU compositor created");
+    if (!comp) return uint64_t{0};
+
+    CommitBuilder cb(1);
+    cb.addCreate(1, OP_KIND_ROOT);
+    cb.addSetRectLayer(1, 0, 0, 256, 96, 1.0, 1.0, 1.0, 1.0, 0.0);
+    cb.addCreate(2, OP_KIND_TEXT);
+    cb.addSetRectLayer(2, 8, 8, 240, 80, 1.0, 1.0, 1.0, 0.0, 0.0);
+    cb.addInsert(1, 2, 0);
+    cb.beginRecord(OP_CODE_SET_CONTENT);
+    cb.appendU32(2);
+    cb.appendU32(OP_CONTENT_TEXT);
+    cb.appendU32(OP_TEXT_ALIGN_LEFT);
+    cb.appendU32(lineBreak);
+    cb.appendU32(maxLines);
+    cb.appendU32(1);  // run_count
+    cb.appendF64(0.0);
+    cb.appendF64(0.0);
+    cb.appendF64(0.0);
+    cb.appendF64(0.0);
+    cb.appendString(text);
+    cb.appendString("");  // system SF Pro
+    cb.appendF64(28.0);
+    cb.appendF64(uiFontWeight);
+    cb.appendU32(0);
+    cb.appendF64(0.0); cb.appendF64(0.0); cb.appendF64(0.0); cb.appendF64(1.0);
+    cb.appendF64(0.0);  // kern
+    cb.appendU32(0);
+    cb.appendU32(0);
+    cb.appendF64(0.0);
+    cb.endRecord();
+
+    auto bytes = cb.finish();
+    CHECK(op_comp_commit_and_render(comp, bytes.data(), bytes.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK,
+          "Typography text commit rendered");
+    std::vector<uint8_t> rgba(256u * 96u * 4u, 0);
+    CHECK(op_comp_read_pixels(comp, rgba.data(), rgba.size()) == OP_COMP_OK,
+          "Typography readback ok");
+    uint64_t darkInk = 0;
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+      if (rgba[i] < 200 || rgba[i + 1] < 200 || rgba[i + 2] < 200) {
+        darkInk += (255u - rgba[i]);
+      }
+    }
+    op_comp_destroy(comp);
+    return darkInk;
+  };
+
+  const uint64_t thinInk = renderSingleWeight(-0.6000000238418579, "OpenPeach", OP_LINE_BREAK_WORD_WRAP, 1);
+  const uint64_t semiboldInk = renderSingleWeight(0.30000001192092896, "OpenPeach", OP_LINE_BREAK_WORD_WRAP, 1);
+  CHECK(thinInk > 0, "Thin weight (-0.60 -> 200) renders visible ink");
+  CHECK(semiboldInk > thinInk, "Semibold weight (0.30 -> 600) has heavier ink than Thin (-0.60 -> 200)");
+
+  // Truncation ellipsis on constrained single line
+  const uint64_t truncInk = renderSingleWeight(
+      0.0,
+      "The quick brown fox jumps over the lazy dog near the riverbank and keeps going",
+      OP_LINE_BREAK_TRUNCATE_TAIL,
+      1);
+  CHECK(truncInk > 0, "Truncated single-line paragraph with ellipsis renders cleanly");
+}
+
 }  // namespace
 
 int main() {
   testPersistentSurface120Frames();
   testEdgeCasesAndCpuDeterminism();
   testCanvasOpcmRenderingAndEdgeCases();
+  testTypographyWeightsTrackingEllipsis();
   if (g_failures != 0) {
     std::cerr << "op_compositor_tests FAILED with " << g_failures << " failure(s)\n";
     return 1;
