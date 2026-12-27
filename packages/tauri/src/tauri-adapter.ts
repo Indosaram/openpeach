@@ -38,6 +38,12 @@ export interface TauriProjectAdapterOptions {
   readyTimeoutMs?: number;
   proxyPort?: number;
   devReadyTimeoutMs?: number;
+  /**
+   * When true (default unless `OPENPEACH_TAURI_STRICT_RUST=1`), a failing initial
+   * `TauriRustProxy` compile degrades gracefully to frontend-only preview mode instead
+   * of tearing down `TauriDevSupervisor`.
+   */
+  allowRustProxyFallback?: boolean;
 }
 
 function jsonResponse(
@@ -235,9 +241,20 @@ export class TauriProjectAdapter implements LiveProjectAdapter {
         await proxy.start();
       } catch (err) {
         if (generation !== this.lifecycleGeneration) return;
-        // Clean up supervisor and proxy if initial Rust build fails
-        await this.stop();
-        throw err;
+        const allowFallback =
+          this.options.allowRustProxyFallback ?? process.env.OPENPEACH_TAURI_STRICT_RUST !== '1';
+        if (!allowFallback) {
+          // Clean up supervisor and proxy if initial Rust build fails in strict mode
+          await this.stop();
+          throw err;
+        }
+        await proxy.stop().catch(() => {});
+        this.rustProxy = null;
+        const detail = err instanceof Error ? err.message : String(err);
+        const firstLine = detail.split('\n')[0]?.slice(0, 220) || 'Rust sidecar build failed';
+        console.warn(
+          `[openpeach/tauri] Rust sidecar unavailable (${firstLine}); continuing in frontend-only preview mode.`
+        );
       }
       if (generation !== this.lifecycleGeneration) return;
     }
