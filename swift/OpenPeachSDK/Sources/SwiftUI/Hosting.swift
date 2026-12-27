@@ -1160,8 +1160,8 @@ extension Image: _OpenPeachPrimitiveRenderable {
                 // SF Pro Display (>= 24pt) has a slightly taller capHeight ratio than SF Pro Text (17pt).
                 let displayHeightScale: CGFloat = pt >= 24.0 ? 1.008 : 1.0
                 let captionWidthScale: CGFloat = pt <= 12.0 ? 0.97 : 1.0
-                let weightWidthScale: CGFloat = context.font.uiFont._weight >= UIFont.Weight.semibold.rawValue ? 1.05 : 1.0
-                defaultSize = CGSize(width: s.width * sf * captionWidthScale * weightWidthScale, height: s.height * sf * displayHeightScale)
+                let weightScale: CGFloat = context.font.uiFont._weight >= UIFont.Weight.semibold.rawValue ? 1.05 : 1.0
+                defaultSize = CGSize(width: s.width * sf * captionWidthScale * weightScale, height: s.height * sf * displayHeightScale * weightScale)
             } else {
                 let widthMult: CGFloat
                 let heightMult: CGFloat
@@ -1256,7 +1256,7 @@ extension Label: _OpenPeachPrimitiveRenderable {
         let titleNode = _renderAnyView(title, context: titleCtx)
 
         let slotW: CGFloat = context.inListOrForm ? 28 : iconNode.size.width
-        let gap: CGFloat = context.inListOrForm ? 12 : 10.33
+        let gap: CGFloat = context.inListOrForm ? 12 : 8.0
         let totalW = slotW + gap + titleNode.size.width
         let totalH = context.inListOrForm ? titleNode.size.height : max(iconNode.size.height, titleNode.size.height)
         let size = CGSize(width: totalW, height: totalH)
@@ -1271,7 +1271,7 @@ extension Label: _OpenPeachPrimitiveRenderable {
         }
         let iconX = (slotW - iconNode.size.width) / 2 - (context.inListOrForm ? 1.0 : 0)
         let iconY = (totalH - iconNode.size.height) / 2
-        let titleY = (totalH - titleNode.size.height) / 2
+        let titleY = (totalH - titleNode.size.height) / 2 - (context.inListOrForm ? 0 : 1.0 / max(1.0, UIScreen.main.scale))
         _setFrameIfChanged(iconNode.view, to: CGRect(x: iconX, y: iconY, width: iconNode.size.width, height: iconNode.size.height))
         _setFrameIfChanged(titleNode.view, to: CGRect(x: slotW + gap, y: titleY, width: titleNode.size.width, height: titleNode.size.height))
         _reconcileSubviews(of: container, desired: [iconNode.view, titleNode.view])
@@ -1359,7 +1359,9 @@ extension Divider: _OpenPeachPrimitiveRenderable {
         let hairH: CGFloat = 1.0 / max(1.0, UIScreen.main.scale)
         let divColor: UIColor = context.environment.colorScheme == .dark
             ? UIColor(white: 1.0, alpha: 0.22)
-            : .separator
+            : (context.isInPresentedSheet
+                ? UIColor(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0, alpha: 0.14)
+                : .separator)
         let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
             let div = UIView(frame: CGRect(x: 0, y: 0, width: w, height: hairH))
             div.backgroundColor = divColor
@@ -5084,7 +5086,7 @@ private func _renderPresentedSheetLayer<SheetContent: View>(
 
     let isDarkSheet = context.environment.colorScheme == .dark
     let sheetTopCornerRadius: CGFloat = coversScreen ? 28 : 34
-    let sheetBottomCornerRadius: CGFloat = coversScreen ? 0 : 54
+    let sheetBottomCornerRadius: CGFloat = coversScreen ? 0 : 52
     let sheetCorners: CACornerMask = coversScreen
         ? [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]

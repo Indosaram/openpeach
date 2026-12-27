@@ -1241,12 +1241,6 @@ int op_rasterize_coretext(
                 : ((explicitLineH >= metricLineH)
                     ? (explicitLineH + metricAscent - metricDescent) / 2.0
                     : explicitLineH - metricDescent);
-            if (appliedJaParity && fontSize >= 16.5 && fontSize <= 18.0) {
-                lineHeightBaseline += 1.0 / scale;
-            }
-            if (!usedCustom && !appliedJaParity && fontSize >= 9.5 && fontSize <= 10.5 && fontWeight >= 550) {
-                lineHeightBaseline += 1.0 / scale;
-            }
 
             for (CFIndex i = 0; i < drawCount; i++) {
                 CTLineRef rawLine = (__bridge CTLineRef)drawLines[(NSUInteger)i];
@@ -1445,7 +1439,7 @@ int op_measure_sf_symbol(
         if (!img) return -4;
         NSSize sz = img.size;
         if (sz.width <= 0.0 || sz.height <= 0.0) return -5;
-        *outWidthPt = floor(((double)sz.width / probeScale) * 3.0 + 0.5) / 3.0;
+        *outWidthPt = round(((double)sz.width / probeScale) * 2.0) / 2.0;
         *outHeightPt = floor(((double)sz.height / probeScale) * 3.0 + 0.07) / 3.0;
         return 0;
     }

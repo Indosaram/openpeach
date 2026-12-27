@@ -1857,35 +1857,39 @@ function drawLiquidGlass(
         darkEdgePaint?.delete();
       }
     } else if (specularTop > 0 && !isLightGlassTint && !hasPartialMask && clampedR > 0) {
-      const outerStrokeWidth = 0.67;
-      const outset = outerStrokeWidth * 0.5;
-      const outerPaint = new ck.Paint();
-      outerPaint.setAntiAlias(true);
-      outerPaint.setStyle(ck.PaintStyle.Stroke);
-      outerPaint.setStrokeWidth(outerStrokeWidth);
-      const outerShader = ck.Shader.MakeLinearGradient(
-        [0, 0],
-        [0, h],
-        [
-          ck.Color4f(0, 0, 0, 0),
-          ck.Color4f(0, 0, 0, 0.58),
-          ck.Color4f(0, 0, 0, 0.58),
-          ck.Color4f(0, 0, 0, 0),
-        ],
-        [0, 0.18, 0.82, 1],
-        ck.TileMode.Clamp
-      );
-      outerPaint.setShader(outerShader);
-      try {
-        canvas.save();
-        canvas.clipRRect(rrect, ck.ClipOp.Difference, true);
-        const outerRect = ck.LTRBRect(-outset, -outset, w + outset, h + outset);
-        canvas.drawRRect(ck.RRectXY(outerRect, clampedR + outset, clampedR + outset), outerPaint);
-        canvas.restore();
-      } finally {
-        outerShader.delete();
-        outerPaint.delete();
-      }
+      const paintOuterRing = (strokeW: number, alpha: number) => {
+        const outset = strokeW * 0.5;
+        const outerPaint = new ck.Paint();
+        outerPaint.setAntiAlias(true);
+        outerPaint.setStyle(ck.PaintStyle.Stroke);
+        outerPaint.setStrokeWidth(strokeW);
+        const outerShader = ck.Shader.MakeLinearGradient(
+          [0, 0],
+          [0, h],
+          [
+            ck.Color4f(0, 0, 0, 0),
+            ck.Color4f(0, 0, 0, alpha),
+            ck.Color4f(0, 0, 0, alpha),
+            ck.Color4f(0, 0, 0, 0),
+          ],
+          [0, 0.18, 0.82, 1],
+          ck.TileMode.Clamp
+        );
+        outerPaint.setShader(outerShader);
+        try {
+          const outerRect = ck.LTRBRect(-outset, -outset, w + outset, h + outset);
+          canvas.drawRRect(ck.RRectXY(outerRect, clampedR + outset, clampedR + outset), outerPaint);
+        } finally {
+          outerShader.delete();
+          outerPaint.delete();
+        }
+      };
+      canvas.save();
+      canvas.clipRRect(rrect, ck.ClipOp.Difference, true);
+      // Outer 2px (0.67pt) soft contact rim + inner 1px (0.33pt) darker edge matching iOS Liquid Glass falloff.
+      paintOuterRing(0.67, 0.16);
+      paintOuterRing(0.34, 0.44);
+      canvas.restore();
     }
   } finally {
     backdropFilter?.delete();
@@ -3395,7 +3399,7 @@ function drawNodeText(
           (rgbaCol[1] ?? 0) > 0.85 &&
           (rgbaCol[2] ?? 0) > 0.85 &&
           (rgbaCol[3] ?? 1) >= 0.45 &&
-          (rgbaCol[3] ?? 1) <= 0.68;
+          (rgbaCol[3] ?? 1) <= 0.62;
         const vibrantDarkAdd = vibrancyMode === 'dark-glass' ? 0.32 : 0.43;
         const totalMat =
           typeof (canvas as unknown as { getTotalMatrix?: () => number[] }).getTotalMatrix === 'function'
