@@ -271,6 +271,12 @@ jobs:
       - name: Run 16-app unmodified external parity matrix (<1.0% RGBA diff, 0-line git diff)
         run: bun test --timeout 180000 packages/qa/test/c4-sixteen-app-benchmark.test.ts
 
+      - name: Run UIKit-8 conformance suite (<1.0% RGBA diff)
+        run: bun run bench:uikit-conformance
+
+      - name: Run SwiftUI-14 conformance suite (<0.5% RGBA diff)
+        run: bun run bench:swiftui-conformance
+
       - name: Upload visual diff artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4

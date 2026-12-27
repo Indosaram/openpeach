@@ -59,6 +59,8 @@
     "serve": "bun packages/cli/src/cli.ts serve",
     "test": "bun test",
     "bench:ci": "bun test packages/qa/test/c4-sixteen-app-benchmark.test.ts",
+    "bench:uikit-conformance": "bun test packages/qa/test/uikit-conformance.test.ts",
+    "bench:swiftui-conformance": "bun test packages/qa/test/swiftui-conformance.test.ts",
     "bench:preview": "bun benchmarks/run-preview-benchmark.ts",
     "setup:web-frameworks": "bun benchmarks/setup-web-frameworks.ts --build-cap",
     "qa": "bun packages/cli/src/cli.ts test",
