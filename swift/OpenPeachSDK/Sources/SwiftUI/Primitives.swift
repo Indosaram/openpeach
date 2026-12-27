@@ -540,10 +540,34 @@ extension ListStyle where Self == SidebarListStyle {
     public static var sidebar: SidebarListStyle { SidebarListStyle() }
 }
 
+internal enum _ListStyleKind: Equatable, Sendable {
+    case automatic
+    case plain
+    case grouped
+    case inset
+    case insetGrouped
+    case sidebar
+}
+
 extension View {
-    public func listStyle<S: ListStyle>(_ style: S) -> Self {
-        _ = style
-        return self
+    public func listStyle<S: ListStyle>(_ style: S) -> _ContextModifierView<Self> {
+        let kind: _ListStyleKind
+        if style is PlainListStyle {
+            kind = .plain
+        } else if style is GroupedListStyle {
+            kind = .grouped
+        } else if style is InsetListStyle {
+            kind = .inset
+        } else if style is InsetGroupedListStyle {
+            kind = .insetGrouped
+        } else if style is SidebarListStyle {
+            kind = .sidebar
+        } else {
+            kind = .automatic
+        }
+        return _ContextModifierView(content: self) { ctx in
+            ctx.listStyleKind = kind
+        }
     }
 }
 
@@ -940,6 +964,16 @@ public struct Button<Label: View>: View, _ToolbarButtonExtractable {
 
     internal var _toolbarAction: (() -> Void)? {
         action
+    }
+}
+
+extension Button: _AlertButtonExtractable {
+    internal var _alertButtonSpec: _AlertButtonSpec {
+        _AlertButtonSpec(
+            title: _toolbarTitle ?? "OK",
+            role: role,
+            action: action
+        )
     }
 }
 
@@ -1360,7 +1394,8 @@ public struct GeometryReader<Content: View>: View {
     public typealias Body = Never
     public let content: (GeometryProxy) -> Content
 
-    public init(@ViewBuilder content: @escaping (GeometryProxy) -> Content) {
+    public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: @escaping (GeometryProxy) -> Content) {
+        _ = _op
         self.content = content
     }
 

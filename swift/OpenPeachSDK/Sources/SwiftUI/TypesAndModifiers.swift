@@ -500,7 +500,8 @@ public struct EdgeInsets: Equatable, Hashable, Sendable {
     public var bottom: CGFloat
     public var trailing: CGFloat
 
-    public init(top: CGFloat = 0, leading: CGFloat = 0, bottom: CGFloat = 0, trailing: CGFloat = 0) {
+    public init(top: CGFloat = 0, leading: CGFloat = 0, bottom: CGFloat = 0, trailing: CGFloat = 0, _op: _OpenPeachInitTag = .init()) {
+        _ = _op
         self.top = top
         self.leading = leading
         self.bottom = bottom
@@ -879,7 +880,113 @@ public struct _SheetModifierView<Content: View, SheetContent: View>: View {
     public typealias Body = Never
     public let content: Content
     public let isPresented: Binding<Bool>
+    public let onDismiss: (() -> Void)?
     public let sheetContent: () -> SheetContent
+    public init(
+        content: Content,
+        isPresented: Binding<Bool>,
+        onDismiss: (() -> Void)? = nil,
+        sheetContent: @escaping () -> SheetContent
+    ) {
+        self.content = content
+        self.isPresented = isPresented
+        self.onDismiss = onDismiss
+        self.sheetContent = sheetContent
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _ItemSheetModifierView<Content: View, Item: Identifiable, SheetContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let item: Binding<Item?>
+    public let onDismiss: (() -> Void)?
+    public let sheetContent: (Item) -> SheetContent
+    public init(
+        content: Content,
+        item: Binding<Item?>,
+        onDismiss: (() -> Void)? = nil,
+        sheetContent: @escaping (Item) -> SheetContent
+    ) {
+        self.content = content
+        self.item = item
+        self.onDismiss = onDismiss
+        self.sheetContent = sheetContent
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _FullScreenCoverModifierView<Content: View, CoverContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let isPresented: Binding<Bool>
+    public let onDismiss: (() -> Void)?
+    public let coverContent: () -> CoverContent
+    public init(
+        content: Content,
+        isPresented: Binding<Bool>,
+        onDismiss: (() -> Void)? = nil,
+        coverContent: @escaping () -> CoverContent
+    ) {
+        self.content = content
+        self.isPresented = isPresented
+        self.onDismiss = onDismiss
+        self.coverContent = coverContent
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _ItemFullScreenCoverModifierView<Content: View, Item: Identifiable, CoverContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let item: Binding<Item?>
+    public let onDismiss: (() -> Void)?
+    public let coverContent: (Item) -> CoverContent
+    public init(
+        content: Content,
+        item: Binding<Item?>,
+        onDismiss: (() -> Void)? = nil,
+        coverContent: @escaping (Item) -> CoverContent
+    ) {
+        self.content = content
+        self.item = item
+        self.onDismiss = onDismiss
+        self.coverContent = coverContent
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _ListRowInsetsModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let insets: EdgeInsets?
+    public init(content: Content, insets: EdgeInsets?) {
+        self.content = content
+        self.insets = insets
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _SafeAreaInsetModifierView<Content: View, InsetContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let edge: Edge
+    public let alignment: Alignment
+    public let spacing: CGFloat?
+    public let insetContent: InsetContent
+    public init(
+        content: Content,
+        edge: Edge,
+        alignment: Alignment,
+        spacing: CGFloat?,
+        insetContent: InsetContent
+    ) {
+        self.content = content
+        self.edge = edge
+        self.alignment = alignment
+        self.spacing = spacing
+        self.insetContent = insetContent
+    }
     public var body: Never { fatalError() }
 }
 
@@ -1576,11 +1683,18 @@ public extension View {
         error: E?,
         @ViewBuilder actions: (E) -> A,
         @ViewBuilder message: (E) -> M
-    ) -> Self {
-        if let error {
-            _ = (isPresented, actions(error), message(error))
-        }
-        return self
+    ) -> _AlertModifierView<Self> {
+        let presented = isPresented.wrappedValue && error != nil
+        let buttons: [_AlertButtonSpec] = (presented && error != nil) ? _extractAlertButtons(from: actions(error!)) : []
+        let msg: String? = (presented && error != nil) ? _extractAlertMessage(from: message(error!)) : nil
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue && error != nil },
+            dismiss: { isPresented.wrappedValue = false },
+            title: error?.errorDescription ?? error?.localizedDescription ?? "Error",
+            message: msg,
+            buttons: buttons
+        )
     }
 
     func sheet<SheetContent: View>(
@@ -1588,8 +1702,12 @@ public extension View {
         onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping () -> SheetContent
     ) -> _SheetModifierView<Self, SheetContent> {
-        _ = onDismiss
-        return _SheetModifierView(content: self, isPresented: isPresented, sheetContent: content)
+        _SheetModifierView(
+            content: self,
+            isPresented: isPresented,
+            onDismiss: onDismiss,
+            sheetContent: content
+        )
     }
 
     /// Sets the heights the enclosing sheet can rest at. The sheet opens at the smallest one.
@@ -1606,9 +1724,13 @@ public extension View {
         item: Binding<Item?>,
         onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Item) -> SheetContent
-    ) -> Self {
-        _ = (item, onDismiss, content)
-        return self
+    ) -> _ItemSheetModifierView<Self, Item, SheetContent> {
+        _ItemSheetModifierView(
+            content: self,
+            item: item,
+            onDismiss: onDismiss,
+            sheetContent: content
+        )
     }
 
     func labelsHidden() -> Self { self }
@@ -1779,9 +1901,8 @@ public extension View {
         _LayoutPriorityView(content: self, priority: value)
     }
 
-    func listRowInsets(_ insets: EdgeInsets?) -> Self {
-        _ = insets
-        return self
+    func listRowInsets(_ insets: EdgeInsets?) -> _ListRowInsetsModifierView<Self> {
+        _ListRowInsetsModifierView(content: self, insets: insets)
     }
 
     func badge(_ count: Int) -> Self {
@@ -1809,9 +1930,14 @@ public extension View {
         alignment: HorizontalAlignment = .center,
         spacing: CGFloat? = nil,
         @ViewBuilder content: () -> V
-    ) -> Self {
-        _ = (edge, alignment, spacing, content())
-        return self
+    ) -> _SafeAreaInsetModifierView<Self, V> {
+        _SafeAreaInsetModifierView(
+            content: self,
+            edge: edge == .top ? .top : .bottom,
+            alignment: Alignment(horizontal: alignment, vertical: edge == .top ? .top : .bottom),
+            spacing: spacing,
+            insetContent: content()
+        )
     }
 
     func safeAreaInset<V: View>(
@@ -1819,9 +1945,14 @@ public extension View {
         alignment: VerticalAlignment = .center,
         spacing: CGFloat? = nil,
         @ViewBuilder content: () -> V
-    ) -> Self {
-        _ = (edge, alignment, spacing, content())
-        return self
+    ) -> _SafeAreaInsetModifierView<Self, V> {
+        _SafeAreaInsetModifierView(
+            content: self,
+            edge: edge == .leading ? .leading : .trailing,
+            alignment: Alignment(horizontal: edge == .leading ? .leading : .trailing, vertical: alignment),
+            spacing: spacing,
+            insetContent: content()
+        )
     }
 
     func backgroundStyle<S: ShapeStyle>(_ style: S) -> Self {

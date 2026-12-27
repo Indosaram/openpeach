@@ -894,28 +894,156 @@ public extension View {
     }
 }
 
-// MARK: - Alert
+// MARK: - Alert & ConfirmationDialog
+
+internal struct _AlertButtonSpec {
+    let title: String
+    let role: ButtonRole?
+    let action: (@MainActor () -> Void)?
+}
+
+@MainActor
+internal protocol _AlertButtonExtractable {
+    var _alertButtonSpec: _AlertButtonSpec { get }
+}
+
+@MainActor
+internal func _extractAlertButtons(from value: Any) -> [_AlertButtonSpec] {
+    if value is EmptyView {
+        return []
+    }
+    if let extractable = value as? _AlertButtonExtractable {
+        return [extractable._alertButtonSpec]
+    }
+    let typeName = String(describing: type(of: value))
+    if typeName.hasPrefix("Optional<") {
+        let mirror = Mirror(reflecting: value)
+        if let child = mirror.children.first {
+            return _extractAlertButtons(from: child.value)
+        }
+        return []
+    }
+    if typeName.hasPrefix("TupleView<") {
+        let mirror = Mirror(reflecting: value)
+        if let tupleVal = mirror.children.first?.value {
+            var result: [_AlertButtonSpec] = []
+            for item in Mirror(reflecting: tupleVal).children {
+                result.append(contentsOf: _extractAlertButtons(from: item.value))
+            }
+            return result
+        }
+        return []
+    }
+    if typeName.hasPrefix("_ConditionalContent<") {
+        let mirror = Mirror(reflecting: value)
+        if let storage = mirror.children.first?.value {
+            if let branch = Mirror(reflecting: storage).children.first?.value {
+                return _extractAlertButtons(from: branch)
+            }
+        }
+        return []
+    }
+    if typeName.hasPrefix("Group<") {
+        let mirror = Mirror(reflecting: value)
+        if let content = mirror.children.first(where: { $0.label == "content" })?.value {
+            return _extractAlertButtons(from: content)
+        }
+        return []
+    }
+    return []
+}
+
+@MainActor
+internal func _extractAlertMessage(from value: Any) -> String? {
+    if value is EmptyView {
+        return nil
+    }
+    if let text = value as? Text {
+        return text.content.isEmpty ? nil : text.content
+    }
+    let typeName = String(describing: type(of: value))
+    if typeName.hasPrefix("Optional<") {
+        let mirror = Mirror(reflecting: value)
+        if let child = mirror.children.first {
+            return _extractAlertMessage(from: child.value)
+        }
+        return nil
+    }
+    if typeName.hasPrefix("TupleView<") {
+        let mirror = Mirror(reflecting: value)
+        if let tupleVal = mirror.children.first?.value {
+            let parts = Mirror(reflecting: tupleVal).children.compactMap { _extractAlertMessage(from: $0.value) }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        }
+        return nil
+    }
+    if typeName.hasPrefix("_ConditionalContent<") {
+        let mirror = Mirror(reflecting: value)
+        if let storage = mirror.children.first?.value,
+           let branch = Mirror(reflecting: storage).children.first?.value {
+            return _extractAlertMessage(from: branch)
+        }
+        return nil
+    }
+    return nil
+}
+
+public struct _AlertModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    internal let isPresented: @MainActor () -> Bool
+    internal let dismiss: @MainActor () -> Void
+    internal let title: String
+    internal let message: String?
+    internal let buttons: [_AlertButtonSpec]
+
+    public var body: Never { fatalError("_AlertModifierView is a primitive view") }
+}
+
+public struct _ConfirmationDialogModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    internal let isPresented: @MainActor () -> Bool
+    internal let dismiss: @MainActor () -> Void
+    internal let title: String
+    internal let titleVisibility: Visibility
+    internal let message: String?
+    internal let buttons: [_AlertButtonSpec]
+
+    public var body: Never { fatalError("_ConfirmationDialogModifierView is a primitive view") }
+}
 
 public struct Alert {
     @MainActor
     public struct Button {
         public let label: Text
-        public let action: (() -> Void)?
+        public let role: ButtonRole?
+        public let action: (@MainActor () -> Void)?
 
-        public static func `default`(_ label: Text, action: (() -> Void)? = nil) -> Button {
-            Button(label: label, action: action)
+        public init(label: Text, role: ButtonRole? = nil, action: (@MainActor () -> Void)? = nil) {
+            self.label = label
+            self.role = role
+            self.action = action
         }
 
-        public static func cancel(_ label: Text, action: (() -> Void)? = nil) -> Button {
-            Button(label: label, action: action)
+        public static func `default`(_ label: Text, action: (@MainActor () -> Void)? = nil) -> Button {
+            Button(label: label, role: nil, action: action)
         }
 
-        public static func cancel(_ action: (() -> Void)? = nil) -> Button {
-            Button(label: Text("Cancel"), action: action)
+        public static func cancel(_ label: Text, action: (@MainActor () -> Void)? = nil) -> Button {
+            Button(label: label, role: .cancel, action: action)
         }
 
-        public static func destructive(_ label: Text, action: (() -> Void)? = nil) -> Button {
-            Button(label: label, action: action)
+        public static func cancel(_ action: (@MainActor () -> Void)? = nil) -> Button {
+            Button(label: Text("Cancel"), role: .cancel, action: action)
+        }
+
+        public static func destructive(_ label: Text, action: (@MainActor () -> Void)? = nil) -> Button {
+            Button(label: label, role: .destructive, action: action)
+        }
+
+        internal var _spec: _AlertButtonSpec {
+            _AlertButtonSpec(title: label.content, role: role, action: action)
         }
     }
 
@@ -937,26 +1065,59 @@ public struct Alert {
         self.primaryButton = primaryButton
         self.secondaryButton = secondaryButton
     }
+
+    @MainActor
+    internal var _buttonSpecs: [_AlertButtonSpec] {
+        var specs: [_AlertButtonSpec] = []
+        if let primary = primaryButton { specs.append(primary._spec) }
+        if let secondary = secondaryButton { specs.append(secondary._spec) }
+        return specs
+    }
 }
 
 public extension View {
-    func alert(isPresented: Binding<Bool>, content: () -> Alert) -> Self {
-        _ = (isPresented, content)
-        return self
+    @MainActor
+    func alert(isPresented: Binding<Bool>, content: () -> Alert) -> _AlertModifierView<Self> {
+        let presented = isPresented.wrappedValue
+        let alertValue = presented ? content() : nil
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: alertValue?.title.content ?? "",
+            message: alertValue?.message?.content,
+            buttons: alertValue?._buttonSpecs ?? []
+        )
     }
 
-    func alert<Item: Identifiable>(item: Binding<Item?>, content: (Item) -> Alert) -> Self {
-        _ = (item, content)
-        return self
+    @MainActor
+    func alert<Item: Identifiable>(item: Binding<Item?>, content: (Item) -> Alert) -> _AlertModifierView<Self> {
+        let current = item.wrappedValue
+        let alertValue = current.map(content)
+        return _AlertModifierView(
+            content: self,
+            isPresented: { item.wrappedValue != nil },
+            dismiss: { item.wrappedValue = nil },
+            title: alertValue?.title.content ?? "",
+            message: alertValue?.message?.content,
+            buttons: alertValue?._buttonSpecs ?? []
+        )
     }
 
     func alert<A: View>(
         _ title: String,
         isPresented: Binding<Bool>,
         @ViewBuilder actions: () -> A
-    ) -> Self {
-        _ = (title, isPresented, actions())
-        return self
+    ) -> _AlertModifierView<Self> {
+        let buttons = isPresented.wrappedValue ? _extractAlertButtons(from: actions()) : []
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            message: nil,
+            buttons: buttons
+        )
     }
 
     func alert<A: View, M: View>(
@@ -964,9 +1125,18 @@ public extension View {
         isPresented: Binding<Bool>,
         @ViewBuilder actions: () -> A,
         @ViewBuilder message: () -> M
-    ) -> Self {
-        _ = (title, isPresented, actions(), message())
-        return self
+    ) -> _AlertModifierView<Self> {
+        let presented = isPresented.wrappedValue
+        let buttons = presented ? _extractAlertButtons(from: actions()) : []
+        let msg = presented ? _extractAlertMessage(from: message()) : nil
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            message: msg,
+            buttons: buttons
+        )
     }
 
     func alert<A: View, M: View, T>(
@@ -975,9 +1145,26 @@ public extension View {
         presenting data: T?,
         @ViewBuilder actions: (T) -> A,
         @ViewBuilder message: (T) -> M
-    ) -> Self {
-        _ = (title, isPresented, data, actions, message)
-        return self
+    ) -> _AlertModifierView<Self> {
+        let presented = isPresented.wrappedValue && data != nil
+        let buttons: [_AlertButtonSpec] = (presented && data != nil) ? _extractAlertButtons(from: actions(data!)) : []
+        let msg: String? = (presented && data != nil) ? _extractAlertMessage(from: message(data!)) : nil
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue && data != nil },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            message: msg,
+            buttons: buttons
+        )
+    }
+
+    func alert<A: View>(
+        _ titleKey: LocalizedStringKey,
+        isPresented: Binding<Bool>,
+        @ViewBuilder actions: () -> A
+    ) -> _AlertModifierView<Self> {
+        alert(titleKey.key, isPresented: isPresented, actions: actions)
     }
 
     func alert<A: View, M: View>(
@@ -985,9 +1172,88 @@ public extension View {
         isPresented: Binding<Bool>,
         @ViewBuilder actions: () -> A,
         @ViewBuilder message: () -> M
-    ) -> Self {
-        _ = (titleKey, isPresented, actions(), message())
-        return self
+    ) -> _AlertModifierView<Self> {
+        alert(titleKey.key, isPresented: isPresented, actions: actions, message: message)
+    }
+
+    func confirmationDialog<A: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A
+    ) -> _ConfirmationDialogModifierView<Self> {
+        let buttons = isPresented.wrappedValue ? _extractAlertButtons(from: actions()) : []
+        return _ConfirmationDialogModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            titleVisibility: titleVisibility,
+            message: nil,
+            buttons: buttons
+        )
+    }
+
+    func confirmationDialog<A: View, M: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A,
+        @ViewBuilder message: () -> M
+    ) -> _ConfirmationDialogModifierView<Self> {
+        let presented = isPresented.wrappedValue
+        let buttons = presented ? _extractAlertButtons(from: actions()) : []
+        let msg = presented ? _extractAlertMessage(from: message()) : nil
+        return _ConfirmationDialogModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            titleVisibility: titleVisibility,
+            message: msg,
+            buttons: buttons
+        )
+    }
+
+    func confirmationDialog<A: View>(
+        _ titleKey: LocalizedStringKey,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A
+    ) -> _ConfirmationDialogModifierView<Self> {
+        confirmationDialog(titleKey.key, isPresented: isPresented, titleVisibility: titleVisibility, actions: actions)
+    }
+
+    func confirmationDialog<A: View, M: View>(
+        _ titleKey: LocalizedStringKey,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A,
+        @ViewBuilder message: () -> M
+    ) -> _ConfirmationDialogModifierView<Self> {
+        confirmationDialog(titleKey.key, isPresented: isPresented, titleVisibility: titleVisibility, actions: actions, message: message)
+    }
+
+    func confirmationDialog<A: View, M: View, T>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        presenting data: T?,
+        @ViewBuilder actions: (T) -> A,
+        @ViewBuilder message: (T) -> M
+    ) -> _ConfirmationDialogModifierView<Self> {
+        let presented = isPresented.wrappedValue && data != nil
+        let buttons: [_AlertButtonSpec] = (presented && data != nil) ? _extractAlertButtons(from: actions(data!)) : []
+        let msg: String? = (presented && data != nil) ? _extractAlertMessage(from: message(data!)) : nil
+        return _ConfirmationDialogModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue && data != nil },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            titleVisibility: titleVisibility,
+            message: msg,
+            buttons: buttons
+        )
     }
 }
 
