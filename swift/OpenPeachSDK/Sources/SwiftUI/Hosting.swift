@@ -88,6 +88,10 @@ internal final class _NavigationMetadataSink {
     var toolbarItems: [ToolbarItem] = []
     var preferredColorScheme: ColorScheme?
     var contentBackgroundColor: UIColor?
+    var destinationFactories: [ObjectIdentifier: (AnyHashable) -> AnyView] = [:]
+    var presentedDestinations: [(isPresented: Binding<Bool>, destination: () -> AnyView)] = []
+    var itemDestinations: [(id: AnyHashable, clear: () -> Void, destination: () -> AnyView)] = []
+    var searchable: _SearchableConfig?
 
     func apply(to controller: UIViewController) {
         if let title {
@@ -105,21 +109,15 @@ internal final class _NavigationMetadataSink {
             }
         }
         let isDark = preferredColorScheme == .dark
+        let scheme: ColorScheme = isDark ? .dark : .light
         if !toolbarItems.isEmpty {
             var left: [UIBarButtonItem] = []
             var right: [UIBarButtonItem] = []
             for item in toolbarItems {
                 let barItem: UIBarButtonItem
                 if let sysImg = item.systemImage, !sysImg.isEmpty {
-                    let pill = UIView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
-                    pill.backgroundColor = isDark
-                        ? UIColor(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 0.88)
-                        : .white
-                    pill.layer.cornerRadius = 22
-                    pill.layer.borderWidth = 0.75
-                    pill.layer.borderColor = (isDark
-                        ? UIColor(white: 1.0, alpha: 0.14)
-                        : UIColor(red: 229.0 / 255.0, green: 229.0 / 255.0, blue: 234.0 / 255.0, alpha: 1.0)).cgColor
+                    let pill = _OpenPeachLiquidGlassView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+                    pill.applyGlass(.regular, colorScheme: scheme, cornerRadius: 22, elevationShadow: true)
                     let iv = UIImageView(image: UIImage(systemName: sysImg))
                     iv.tintColor = isDark ? .white : .label
                     iv.contentMode = .scaleAspectFit
@@ -142,15 +140,8 @@ internal final class _NavigationMetadataSink {
                     lbl.textAlignment = .center
                     let fitted = lbl.sizeThatFits(CGSize(width: 160, height: 44))
                     let pillW = max(56, ceil(fitted.width) + 24)
-                    let pill = UIView(frame: CGRect(x: 0, y: 0, width: pillW, height: 44))
-                    pill.backgroundColor = isDark
-                        ? UIColor(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 0.88)
-                        : .white
-                    pill.layer.cornerRadius = 22
-                    pill.layer.borderWidth = 0.75
-                    pill.layer.borderColor = (isDark
-                        ? UIColor(white: 1.0, alpha: 0.14)
-                        : UIColor(red: 229.0 / 255.0, green: 229.0 / 255.0, blue: 234.0 / 255.0, alpha: 1.0)).cgColor
+                    let pill = _OpenPeachLiquidGlassView(frame: CGRect(x: 0, y: 0, width: pillW, height: 44))
+                    pill.applyGlass(.regular, colorScheme: scheme, cornerRadius: 22, elevationShadow: true)
                     lbl.frame = CGRect(x: 12, y: (44 - fitted.height) / 2, width: pillW - 24, height: fitted.height)
                     pill.addSubview(lbl)
                     let action = item.action
@@ -440,6 +431,8 @@ internal struct _OpenPeachRenderContext {
     var hasExplicitForegroundColor: Bool = false
     var inListOrForm: Bool = false
     var pickerStyleKind: _PickerStyleKind = .automatic
+    var tabViewStyleKind: _TabViewStyleKind = .automatic
+    var tabBarBottomInset: CGFloat = 0
     var ignoresSafeArea: Bool = false
     var imageContentMode: ContentMode? = nil
     var hasExplicitFrameHeight: Bool = false
@@ -452,6 +445,7 @@ internal struct _OpenPeachRenderContext {
     var dirtyObservationIDs: Set<StructuralID> = []
     weak var navigationController: UINavigationController?
     weak var navigationSink: _NavigationMetadataSink?
+    var navigationPathAdapter: _NavigationPathAdapter? = nil
     weak var sheetPresentationSink: _SheetPresentationSink? = nil
     var activeAnimation: Animation? = nil
     var isInitialRender: Bool = false
@@ -1727,17 +1721,80 @@ extension Form: _OpenPeachPrimitiveRenderable {
 // MARK: - NavigationStack, NavigationView, NavigationLink
 
 @MainActor
-private final class _HostedNavContainerView: UIView {
-    let navController: UINavigationController
+internal final class _NavigationPathSyncState: UINavigationControllerDelegate {
+    var syncedEntries: [(element: AnyHashable, controller: UIViewController)] = []
+    var isSyncingFromModel: Bool = false
+    var presentedController: UIViewController? = nil
+    var presentedItemID: AnyHashable? = nil
+    var onInteractivePop: (@MainActor (Int) -> Void)? = nil
+
+    func navigationController(
+        _ navigationController: UINavigationController,
+        didShow viewController: UIViewController,
+        animated: Bool
+    ) {
+        guard !isSyncingFromModel else { return }
+        let pushedCount = max(0, navigationController.viewControllers.count - 1)
+        if pushedCount < syncedEntries.count {
+            let removed = syncedEntries.count - pushedCount
+            syncedEntries.removeLast(removed)
+            onInteractivePop?(removed)
+        }
+    }
+}
+
+@MainActor
+public final class _HostedNavContainerView: UIView {
+    public let navController: UINavigationController
+    public let scrollEdgeBackdropView = _OpenPeachLiquidGlassView()
+    public private(set) var scrollEdgeBlurProgress: CGFloat = 0
+    public private(set) var searchBarView: _OpenPeachSearchBarView?
+
     init(navController: UINavigationController, frame: CGRect) {
         self.navController = navController
         super.init(frame: frame)
+        scrollEdgeBackdropView.accessibilityIdentifier = "openpeach.navigation.scrollEdgeBackdrop"
+        scrollEdgeBackdropView.isUserInteractionEnabled = false
+        scrollEdgeBackdropView.alpha = 0
         addSubview(navController.view)
         navController.view.frame = bounds
         navController.view.layoutIfNeeded()
     }
 
-    override func layoutSubviews() {
+    public func updateScrollEdgeTransition(
+        for scrollView: UIScrollView?,
+        barHeight: CGFloat,
+        colorScheme: ColorScheme
+    ) {
+        let offsetY = scrollView?.contentOffset.y ?? 0
+        let progress = min(1.0, max(0.0, offsetY / 24.0))
+        scrollEdgeBlurProgress = progress
+        let topSafe = UIScreen.main.safeAreaInsets.top
+        let backdropFrame = CGRect(x: 0, y: 0, width: bounds.width, height: topSafe + barHeight)
+        _setFrameIfChanged(scrollEdgeBackdropView, to: backdropFrame)
+        scrollEdgeBackdropView.applyGlass(
+            progress > 0.01 ? .regular : .identity,
+            colorScheme: colorScheme,
+            cornerRadius: 0,
+            elevationShadow: false
+        )
+        scrollEdgeBackdropView.alpha = progress
+        if scrollEdgeBackdropView.superview !== navController.view {
+            navController.view.insertSubview(scrollEdgeBackdropView, belowSubview: navController.navigationBar)
+        }
+    }
+
+    internal func updateSearchBar(_ searchBar: _OpenPeachSearchBarView?) {
+        if let existing = searchBarView, existing !== searchBar {
+            existing.removeFromSuperview()
+        }
+        searchBarView = searchBar
+        if let searchBar, searchBar.superview !== self {
+            addSubview(searchBar)
+        }
+    }
+
+    public override func layoutSubviews() {
         super.layoutSubviews()
         _setFrameIfChanged(navController.view, to: bounds)
         navController.view.layoutIfNeeded()
@@ -1746,20 +1803,44 @@ private final class _HostedNavContainerView: UIView {
 
 extension NavigationStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        _renderNavigationContainer(rootView: root, pathKey: "NavigationStack", context: context)
+        _renderNavigationContainer(
+            rootView: root,
+            pathKey: "NavigationStack",
+            pathAdapter: _pathAdapter,
+            context: context
+        )
     }
 }
 
 extension NavigationView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        _renderNavigationContainer(rootView: content, pathKey: "NavigationView", context: context)
+        _renderNavigationContainer(
+            rootView: content,
+            pathKey: "NavigationView",
+            pathAdapter: nil,
+            context: context
+        )
     }
+}
+
+@MainActor
+private func _findPrimaryScrollView(in view: UIView) -> UIScrollView? {
+    if let scroll = view as? UIScrollView {
+        return scroll
+    }
+    for sub in view.subviews {
+        if let scroll = _findPrimaryScrollView(in: sub) {
+            return scroll
+        }
+    }
+    return nil
 }
 
 @MainActor
 private func _renderNavigationContainer<Root: View>(
     rootView: Root,
     pathKey: String,
+    pathAdapter: _NavigationPathAdapter?,
     context: _OpenPeachRenderContext
 ) -> _RenderedNode {
     let viewport = CGSize(
@@ -1771,10 +1852,25 @@ private func _renderNavigationContainer<Root: View>(
         initialValue: UINavigationController(),
         onInvalidate: context.onInvalidate
     )
+    let syncBox = context.stateStore.stateBox(
+        forKey: "\(context.structuralID.pathKey)/\(pathKey).pathSync",
+        initialValue: _NavigationPathSyncState(),
+        onInvalidate: context.onInvalidate
+    )
     let nav = navBox.value
+    let syncState = syncBox.value
     nav.navigationBar.prefersLargeTitles = true
     nav.navigationBar.backgroundColor = .clear
     nav.navigationBar.separatorView.isHidden = true
+
+    if pathAdapter != nil {
+        nav.delegate = syncState
+        let onInvalidate = context.onInvalidate
+        syncState.onInteractivePop = { removedCount in
+            pathAdapter?.removeLast(removedCount)
+            onInvalidate()
+        }
+    }
 
     let rootVC: UIViewController
     if let existingRoot = nav.viewControllers.first {
@@ -1790,6 +1886,7 @@ private func _renderNavigationContainer<Root: View>(
     var innerCtx = context.child(pathKey, proposedSize: CGSize(width: viewport.width, height: max(0, viewport.height - topSafe - estimatedBarH)))
     innerCtx.navigationController = nav
     innerCtx.navigationSink = sink
+    innerCtx.navigationPathAdapter = pathAdapter
 
     let renderedRoot = _renderAnyView(rootView, context: innerCtx)
     sink.apply(to: rootVC)
@@ -1799,6 +1896,7 @@ private func _renderNavigationContainer<Root: View>(
         rootVC.navigationItem.largeTitleDisplayMode = .never
     }
 
+    let effectiveScheme = sink.preferredColorScheme ?? context.environment.colorScheme
     if let scheme = sink.preferredColorScheme {
         let uiStyle: UIUserInterfaceStyle = (scheme == .dark) ? .dark : .light
         nav.view.overrideUserInterfaceStyle = uiStyle
@@ -1821,12 +1919,85 @@ private func _renderNavigationContainer<Root: View>(
     let actualBarH: CGFloat = (rootVC.navigationItem.largeTitleDisplayMode == .never)
         ? UINavigationBar.standardHeight
         : UINavigationBar.largeTitleTotalHeight
+    let isTopDrawerSearch = (sink.searchable?.placement == .navigationBarDrawer)
+    let searchDrawerOffset: CGFloat = isTopDrawerSearch ? 48 : 0
     let effectiveRootSize = CGSize(
         width: renderedRoot.expandsWidth ? viewport.width : renderedRoot.size.width,
-        height: renderedRoot.expandsHeight ? max(0, viewport.height - topSafe - actualBarH) : renderedRoot.size.height
+        height: renderedRoot.expandsHeight ? max(0, viewport.height - topSafe - actualBarH - searchDrawerOffset) : renderedRoot.size.height
     )
-    _setFrameIfChanged(renderedRoot.view, to: CGRect(origin: .zero, size: effectiveRootSize))
+    _setFrameIfChanged(renderedRoot.view, to: CGRect(x: 0, y: searchDrawerOffset, width: effectiveRootSize.width, height: effectiveRootSize.height))
     _reconcileSubviews(of: rootVC.view, desired: [renderedRoot.view])
+
+    // Sync NavigationPath / Binding<Data> programmatic push/pop
+    if let pathAdapter {
+        let desiredElements = pathAdapter.getElements()
+        syncState.isSyncingFromModel = true
+        defer { syncState.isSyncingFromModel = false }
+
+        var prefixLen = 0
+        while prefixLen < syncState.syncedEntries.count && prefixLen < desiredElements.count {
+            if syncState.syncedEntries[prefixLen].element == desiredElements[prefixLen],
+               prefixLen + 1 < nav.viewControllers.count,
+               nav.viewControllers[prefixLen + 1] === syncState.syncedEntries[prefixLen].controller {
+                prefixLen += 1
+            } else {
+                break
+            }
+        }
+
+        if syncState.syncedEntries.count > prefixLen || nav.viewControllers.count > prefixLen + 1 {
+            syncState.syncedEntries.removeSubrange(prefixLen...)
+            let keptControllers = [rootVC] + syncState.syncedEntries.map(\.controller)
+            nav.setViewControllers(keptControllers, animated: false)
+        }
+
+        if desiredElements.count > prefixLen {
+            for idx in prefixLen..<desiredElements.count {
+                let element = desiredElements[idx]
+                let destView: AnyView
+                if let factory = sink.destinationFactories[ObjectIdentifier(type(of: element.base))] {
+                    destView = factory(element)
+                } else if let factory = sink.destinationFactories[ObjectIdentifier(type(of: element))] {
+                    destView = factory(element)
+                } else {
+                    destView = AnyView(EmptyView())
+                }
+                let hostVC = UIHostingController(rootView: destView)
+                hostVC.hostingView._inheritedEnvironment = context.environment
+                nav.pushViewController(hostVC, animated: false)
+                hostVC.hostingView.renderNow(flush: false)
+                syncState.syncedEntries.append((element: element, controller: hostVC))
+            }
+        }
+    } else if let activePresented = sink.presentedDestinations.first(where: { $0.isPresented.wrappedValue }) {
+        if syncState.presentedController == nil {
+            let hostVC = UIHostingController(rootView: activePresented.destination())
+            hostVC.hostingView._inheritedEnvironment = context.environment
+            syncState.presentedController = hostVC
+            nav.pushViewController(hostVC, animated: false)
+            hostVC.hostingView.renderNow(flush: false)
+        }
+    } else if let existingPresented = syncState.presentedController {
+        syncState.presentedController = nil
+        if nav.viewControllers.contains(where: { $0 === existingPresented }) {
+            nav.setViewControllers([rootVC], animated: false)
+        }
+    } else if let activeItem = sink.itemDestinations.first {
+        if syncState.presentedItemID != activeItem.id {
+            let hostVC = UIHostingController(rootView: activeItem.destination())
+            hostVC.hostingView._inheritedEnvironment = context.environment
+            syncState.presentedItemID = activeItem.id
+            syncState.presentedController = hostVC
+            nav.setViewControllers([rootVC, hostVC], animated: false)
+            hostVC.hostingView.renderNow(flush: false)
+        }
+    } else if syncState.presentedItemID != nil {
+        syncState.presentedItemID = nil
+        syncState.presentedController = nil
+        if nav.viewControllers.count > 1 {
+            nav.setViewControllers([rootVC], animated: false)
+        }
+    }
 
     let (container, reused) = context.reuseOrCreateView(as: _HostedNavContainerView.self) {
         _HostedNavContainerView(navController: nav, frame: CGRect(origin: .zero, size: viewport))
@@ -1836,6 +2007,51 @@ private func _renderNavigationContainer<Root: View>(
     }
     container.setNeedsLayout()
     container.layoutIfNeeded()
+
+    // Update iOS 27.2 scroll-edge Liquid Glass blur transition
+    let primaryScroll = _findPrimaryScrollView(in: renderedRoot.view)
+    container.updateScrollEdgeTransition(
+        for: primaryScroll,
+        barHeight: actualBarH,
+        colorScheme: effectiveScheme
+    )
+
+    // Render iOS 27.2 Liquid Glass .searchable bar when declared
+    if let searchable = sink.searchable, nav.viewControllers.count <= 1 {
+        let (searchBar, _) = context.reuseOrCreateView(
+            for: context.structuralID.child("\(pathKey).searchable"),
+            as: _OpenPeachSearchBarView.self
+        ) {
+            _OpenPeachSearchBarView()
+        }
+        let searchFrame: CGRect
+        if searchable.placement == .navigationBarDrawer {
+            searchFrame = CGRect(
+                x: 16,
+                y: topSafe + actualBarH + 4,
+                width: max(0, viewport.width - 32),
+                height: 40
+            )
+        } else {
+            let bottomGap = max(21, context.tabBarBottomInset > 0 ? context.tabBarBottomInset + 8 : 21)
+            searchFrame = CGRect(
+                x: 16,
+                y: max(0, viewport.height - bottomGap - 44),
+                width: max(0, viewport.width - 32),
+                height: 44
+            )
+        }
+        searchBar.configure(
+            config: searchable,
+            frame: searchFrame,
+            colorScheme: effectiveScheme,
+            onInvalidate: context.onInvalidate
+        )
+        container.updateSearchBar(searchBar)
+    } else {
+        container.updateSearchBar(nil)
+    }
+
     return _RenderedNode(view: container, size: viewport, expandsWidth: true, expandsHeight: true)
 }
 
@@ -1883,11 +2099,28 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
         _reconcileSubviews(of: interactive, desired: desired)
 
         let nav = context.navigationController
+        let navSink = context.navigationSink
+        let pathAdapter = context.navigationPathAdapter
+        let onInvalidate = context.onInvalidate
         let destBuilder = destination
+        let linkValue = _value
         let capturedEnvironment = context.environment
         interactive.onTapAction = {
             MainActor.assumeIsolated {
-                guard Destination.self != Never.self else { return }
+                if Destination.self == Never.self {
+                    guard let linkValue else { return }
+                    if let pathAdapter {
+                        pathAdapter.append(linkValue)
+                        onInvalidate()
+                    } else if let nav,
+                              let factory = navSink?.destinationFactories[ObjectIdentifier(type(of: linkValue.base))]
+                                ?? navSink?.destinationFactories[ObjectIdentifier(type(of: linkValue))] {
+                        let hostVC = UIHostingController(rootView: factory(linkValue))
+                        hostVC.hostingView._inheritedEnvironment = capturedEnvironment
+                        nav.pushViewController(hostVC, animated: true)
+                    }
+                    return
+                }
                 guard let nav else { return }
                 let hostVC = UIHostingController(rootView: destBuilder())
                 hostVC.hostingView._inheritedEnvironment = capturedEnvironment

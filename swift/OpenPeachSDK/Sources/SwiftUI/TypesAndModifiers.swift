@@ -875,6 +875,46 @@ public struct _ToolbarModifierView<Content: View>: View {
     public var body: Never { fatalError() }
 }
 
+public struct _TagModifierView<Content: View, TagValue: Hashable>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let tag: TagValue
+    public var body: Never { fatalError() }
+}
+
+public struct _NavigationDestinationForModifierView<Content: View, Data: Hashable, Destination: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let dataType: Data.Type
+    public let destination: (Data) -> Destination
+    public var body: Never { fatalError() }
+}
+
+public struct _NavigationDestinationPresentedModifierView<Content: View, Destination: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let isPresented: Binding<Bool>
+    public let destination: () -> Destination
+    public var body: Never { fatalError() }
+}
+
+public struct _NavigationDestinationItemModifierView<Content: View, Data: Hashable, Destination: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let item: Binding<Data?>
+    public let destination: (Data) -> Destination
+    public var body: Never { fatalError() }
+}
+
+public struct _SearchableModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let text: Binding<String>
+    public let placement: SearchFieldPlacement
+    public let prompt: String
+    public var body: Never { fatalError() }
+}
+
 public struct _SheetModifierView<Content: View, SheetContent: View>: View {
     public typealias Body = Never
     public let content: Content
@@ -1953,53 +1993,61 @@ public extension View {
     func navigationDestination<D: Hashable, C: View>(
         for data: D.Type,
         @ViewBuilder destination: @escaping (D) -> C
-    ) -> Self {
-        _ = (data, destination)
-        return self
+    ) -> _NavigationDestinationForModifierView<Self, D, C> {
+        _NavigationDestinationForModifierView(content: self, dataType: data, destination: destination)
     }
 
     func navigationDestination<V: View>(
         isPresented: Binding<Bool>,
-        @ViewBuilder destination: () -> V
-    ) -> Self {
-        _ = (isPresented, destination)
-        return self
+        @ViewBuilder destination: @escaping () -> V
+    ) -> _NavigationDestinationPresentedModifierView<Self, V> {
+        _NavigationDestinationPresentedModifierView(content: self, isPresented: isPresented, destination: destination)
     }
 
     func navigationDestination<D: Hashable, C: View>(
         item: Binding<D?>,
         @ViewBuilder destination: @escaping (D) -> C
-    ) -> Self {
-        _ = (item, destination)
-        return self
+    ) -> _NavigationDestinationItemModifierView<Self, D, C> {
+        _NavigationDestinationItemModifierView(content: self, item: item, destination: destination)
     }
-    func tag<V: Hashable>(_ tag: V) -> Self {
-        _ = tag
-        return self
+    func tag<V: Hashable>(_ tag: V) -> _TagModifierView<Self, V> {
+        _TagModifierView(content: self, tag: tag)
     }
     func searchable(
         text: Binding<String>,
         placement: SearchFieldPlacement = .automatic,
         prompt: Text? = nil
-    ) -> Self {
-        _ = (text, placement, prompt)
-        return self
+    ) -> _SearchableModifierView<Self> {
+        _SearchableModifierView(
+            content: self,
+            text: text,
+            placement: placement,
+            prompt: prompt?.content ?? "Search"
+        )
     }
     func searchable(
         text: Binding<String>,
         placement: SearchFieldPlacement = .automatic,
         prompt: String
-    ) -> Self {
-        _ = (text, placement, prompt)
-        return self
+    ) -> _SearchableModifierView<Self> {
+        _SearchableModifierView(
+            content: self,
+            text: text,
+            placement: placement,
+            prompt: prompt
+        )
     }
     func searchable(
         text: Binding<String>,
         placement: SearchFieldPlacement = .automatic,
         prompt: LocalizedStringKey
-    ) -> Self {
-        _ = (text, placement, prompt)
-        return self
+    ) -> _SearchableModifierView<Self> {
+        _SearchableModifierView(
+            content: self,
+            text: text,
+            placement: placement,
+            prompt: prompt.key
+        )
     }
     func textContentType(_ textContentType: UITextContentType?) -> Self {
         _ = textContentType
@@ -2044,7 +2092,7 @@ public extension View {
 
 extension Color: View {}
 
-public struct SearchFieldPlacement: Sendable {
+public struct SearchFieldPlacement: Equatable, Hashable, Sendable {
     public enum NavigationBarDrawerDisplayMode: Sendable {
         case automatic
         case always

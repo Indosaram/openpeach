@@ -621,42 +621,82 @@ extension List {
 // MARK: - Navigation & Toolbar
 
 public struct NavigationPath: Equatable {
-    private var elements: [AnyHashable] = []
+    internal var _elements: [AnyHashable] = []
 
     public init() {}
 
-    public var count: Int { elements.count }
-    public var isEmpty: Bool { elements.isEmpty }
+    public var count: Int { _elements.count }
+    public var isEmpty: Bool { _elements.isEmpty }
 
     public mutating func append<V: Hashable>(_ value: V) {
-        elements.append(AnyHashable(value))
+        _elements.append(AnyHashable(value))
+    }
+
+    internal mutating func _appendAnyHashable(_ value: AnyHashable) {
+        _elements.append(value)
     }
 
     public mutating func removeLast(_ k: Int = 1) {
-        let countToRemove = min(max(0, k), elements.count)
-        elements.removeLast(countToRemove)
+        let countToRemove = min(max(0, k), _elements.count)
+        _elements.removeLast(countToRemove)
     }
+}
+
+internal struct _NavigationPathAdapter {
+    let getElements: () -> [AnyHashable]
+    let append: (AnyHashable) -> Void
+    let removeLast: (Int) -> Void
 }
 
 public struct NavigationStack<Content: View>: View {
     public typealias Body = Never
     public let root: Content
+    internal let _pathAdapter: _NavigationPathAdapter?
 
     public init(@ViewBuilder root: () -> Content) {
         self.root = root()
+        self._pathAdapter = nil
     }
 
     public init(path: Binding<NavigationPath>, @ViewBuilder root: () -> Content) {
-        _ = path
         self.root = root()
+        self._pathAdapter = _NavigationPathAdapter(
+            getElements: { path.wrappedValue._elements },
+            append: { element in
+                var updated = path.wrappedValue
+                updated._appendAnyHashable(element)
+                path.wrappedValue = updated
+            },
+            removeLast: { count in
+                var updated = path.wrappedValue
+                updated.removeLast(count)
+                path.wrappedValue = updated
+            }
+        )
     }
 
     public init<Data: MutableCollection & RandomAccessCollection & RangeReplaceableCollection>(
         path: Binding<Data>,
         @ViewBuilder root: () -> Content
     ) where Data.Element: Hashable {
-        _ = path
         self.root = root()
+        self._pathAdapter = _NavigationPathAdapter(
+            getElements: { path.wrappedValue.map { AnyHashable($0) } },
+            append: { element in
+                guard let typed = element.base as? Data.Element else { return }
+                var updated = path.wrappedValue
+                updated.append(typed)
+                path.wrappedValue = updated
+            },
+            removeLast: { count in
+                var updated = path.wrappedValue
+                let toRemove = min(max(0, count), updated.count)
+                if toRemove > 0 {
+                    updated.removeLast(toRemove)
+                    path.wrappedValue = updated
+                }
+            }
+        )
     }
 
     public var body: Never { fatalError("NavigationStack is a primitive view") }
@@ -677,6 +717,7 @@ public struct NavigationLink<Label: View, Destination: View>: View {
     public typealias Body = Never
     public let destination: () -> Destination
     public let label: Label
+    internal let _value: AnyHashable?
 
     public init(
         @ViewBuilder destination: @escaping () -> Destination,
@@ -684,6 +725,7 @@ public struct NavigationLink<Label: View, Destination: View>: View {
     ) {
         self.destination = destination
         self.label = label()
+        self._value = nil
     }
 
     public init(
@@ -692,6 +734,17 @@ public struct NavigationLink<Label: View, Destination: View>: View {
     ) {
         self.destination = { destination }
         self.label = label()
+        self._value = nil
+    }
+
+    internal init(
+        _value: AnyHashable?,
+        destination: @escaping () -> Destination,
+        label: Label
+    ) {
+        self._value = _value
+        self.destination = destination
+        self.label = label
     }
 
     public var body: Never { fatalError("NavigationLink is a primitive view") }
@@ -701,33 +754,41 @@ extension NavigationLink where Label == Text {
     public init(_ title: String, @ViewBuilder destination: @escaping () -> Destination) {
         self.destination = destination
         self.label = Text(title)
+        self._value = nil
     }
 
     public init(_ title: String, destination: Destination) {
         self.destination = { destination }
         self.label = Text(title)
+        self._value = nil
     }
 }
 
 extension NavigationLink where Destination == Never {
     public init<P: Hashable>(value: P?, @ViewBuilder label: () -> Label) {
-        _ = value
-        self.destination = { fatalError("Value-based NavigationLink has no inline destination") }
-        self.label = label()
+        self.init(
+            _value: value.map { AnyHashable($0) },
+            destination: { fatalError("Value-based NavigationLink has no inline destination") },
+            label: label()
+        )
     }
 }
 
 extension NavigationLink where Label == Text, Destination == Never {
     public init<P: Hashable>(_ title: String, value: P?) {
-        _ = value
-        self.destination = { fatalError("Value-based NavigationLink has no inline destination") }
-        self.label = Text(title)
+        self.init(
+            _value: value.map { AnyHashable($0) },
+            destination: { fatalError("Value-based NavigationLink has no inline destination") },
+            label: Text(title)
+        )
     }
 
     public init<P: Hashable>(_ titleKey: LocalizedStringKey, value: P?) {
-        _ = value
-        self.destination = { fatalError("Value-based NavigationLink has no inline destination") }
-        self.label = Text(titleKey)
+        self.init(
+            _value: value.map { AnyHashable($0) },
+            destination: { fatalError("Value-based NavigationLink has no inline destination") },
+            label: Text(titleKey)
+        )
     }
 }
 

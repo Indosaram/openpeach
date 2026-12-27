@@ -116,7 +116,13 @@ public extension TextSelectability where Self == DisabledTextSelectability {
     static var disabled: DisabledTextSelectability { DisabledTextSelectability() }
 }
 
-// MARK: - TabView & TabViewStyle
+// MARK: - TabView, Tab & TabViewStyle
+
+public struct TabRole: Equatable, Hashable, Sendable {
+    public let rawValue: String
+    private init(_ rawValue: String) { self.rawValue = rawValue }
+    public static let search = TabRole("search")
+}
 
 public protocol TabViewStyle: Sendable {}
 
@@ -150,7 +156,124 @@ public extension TabViewStyle where Self == PageTabViewStyle {
     }
 }
 
+public struct Tab<Value: Hashable, Content: View, Label: View>: View {
+    public typealias Body = Never
+    public let value: Value?
+    public let role: TabRole?
+    public let content: Content
+    public let label: Label
+
+    public init(
+        value: Value,
+        role: TabRole? = nil,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder label: () -> Label
+    ) {
+        self.value = value
+        self.role = role
+        self.content = content()
+        self.label = label()
+    }
+
+    public var body: Never { fatalError("Tab is a primitive view") }
+}
+
+public extension Tab where Label == SwiftUI.Label<Text, Image> {
+    init(
+        _ title: String,
+        systemImage: String,
+        value: Value,
+        role: TabRole? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.value = value
+        self.role = role
+        self.content = content()
+        self.label = SwiftUI.Label(title, systemImage: systemImage)
+    }
+
+    init(
+        _ titleKey: LocalizedStringKey,
+        systemImage: String,
+        value: Value,
+        role: TabRole? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.value = value
+        self.role = role
+        self.content = content()
+        self.label = SwiftUI.Label(titleKey, systemImage: systemImage)
+    }
+
+    init(
+        _ title: String,
+        image: String,
+        value: Value,
+        role: TabRole? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.value = value
+        self.role = role
+        self.content = content()
+        self.label = SwiftUI.Label(title, image: image)
+    }
+}
+
+public extension Tab where Value == Never {
+    init(
+        role: TabRole? = nil,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder label: () -> Label
+    ) {
+        self.value = nil
+        self.role = role
+        self.content = content()
+        self.label = label()
+    }
+}
+
+public extension Tab where Value == Never, Label == SwiftUI.Label<Text, Image> {
+    init(
+        _ title: String,
+        systemImage: String,
+        role: TabRole? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.value = nil
+        self.role = role
+        self.content = content()
+        self.label = SwiftUI.Label(title, systemImage: systemImage)
+    }
+
+    init(
+        _ titleKey: LocalizedStringKey,
+        systemImage: String,
+        role: TabRole? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.value = nil
+        self.role = role
+        self.content = content()
+        self.label = SwiftUI.Label(titleKey, systemImage: systemImage)
+    }
+}
+
+public struct _TabItemModifierView<Content: View, Label: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let label: Label
+    public var body: Never { fatalError("_TabItemModifierView is a primitive view") }
+}
+
+public struct _TabViewStyleModifierView<Content: View, Style: TabViewStyle>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let style: Style
+    public var body: Never { fatalError("_TabViewStyleModifierView is a primitive view") }
+}
+
 public struct TabView<SelectionValue: Hashable, Content: View>: View {
+    public typealias Body = Never
     public let selection: Binding<SelectionValue>?
     public let content: Content
 
@@ -162,9 +285,7 @@ public struct TabView<SelectionValue: Hashable, Content: View>: View {
         self.content = content()
     }
 
-    public var body: some View {
-        content
-    }
+    public var body: Never { fatalError("TabView is a primitive view") }
 }
 
 public extension TabView where SelectionValue == Int {
@@ -177,9 +298,8 @@ public extension TabView where SelectionValue == Int {
 // MARK: - Additional View Modifiers
 
 public extension View {
-    func tabItem<V: View>(@ViewBuilder _ label: () -> V) -> Self {
-        _ = label
-        return self
+    func tabItem<V: View>(@ViewBuilder _ label: () -> V) -> _TabItemModifierView<Self, V> {
+        _TabItemModifierView(content: self, label: label())
     }
 
     func onOpenURL(perform action: @escaping (URL) -> Void) -> Self {
@@ -223,9 +343,8 @@ public extension View {
         return self
     }
 
-    func tabViewStyle<S: TabViewStyle>(_ style: S) -> Self {
-        _ = style
-        return self
+    func tabViewStyle<S: TabViewStyle>(_ style: S) -> _TabViewStyleModifierView<Self, S> {
+        _TabViewStyleModifierView(content: self, style: style)
     }
 
     func fullScreenCover<Content: View>(
