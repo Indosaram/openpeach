@@ -820,6 +820,13 @@ public struct _ContextModifierView<Content: View>: View {
     public var body: Never { fatalError() }
 }
 
+public struct _TaggedView<Content: View, TagValue: Hashable>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let tagValue: TagValue
+    public var body: Never { fatalError() }
+}
+
 public struct _LayerModifierView<Content: View>: View {
     public typealias Body = Never
     public let content: Content
@@ -1744,9 +1751,10 @@ public extension View {
         _ = action
         return self
     }
-    func controlSize(_ controlSize: ControlSize) -> Self {
-        _ = controlSize
-        return self
+    func controlSize(_ controlSize: ControlSize) -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.controlSize = controlSize
+        }
     }
     func compositingGroup() -> Self { self }
     func drawingGroup(opaque: Bool = false, colorMode: ColorRenderingMode = .nonLinear) -> Self {

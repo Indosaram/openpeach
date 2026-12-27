@@ -851,7 +851,26 @@ extension _TabViewStyleModifierView: _OpenPeachPrimitiveRenderable {
 
 extension _TagModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        _renderAnyView(content, context: context)
+        var node = _renderAnyView(content, context: context.child("tag"))
+        node.tagValue = AnyHashable(tag)
+        return node
+    }
+}
+
+extension _TaggedView: _OpenPeachTabMetadataUnwrappable {
+    @MainActor func _extractTabEntry() -> _OpenPeachTabEntry {
+        if let inner = content as? _OpenPeachTabMetadataUnwrappable {
+            var entry = inner._extractTabEntry()
+            entry.tag = AnyHashable(tagValue)
+            return entry
+        }
+        return _OpenPeachTabEntry(
+            content: AnyView(content),
+            title: nil,
+            systemImage: nil,
+            tag: AnyHashable(tagValue),
+            role: nil
+        )
     }
 }
 

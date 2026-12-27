@@ -882,15 +882,42 @@ public extension ButtonStyle where Self == BorderedButtonStyle { static var bord
 public extension ButtonStyle where Self == BorderedProminentButtonStyle { static var borderedProminent: BorderedProminentButtonStyle { .init() } }
 public extension ButtonStyle where Self == BorderlessButtonStyle { static var borderless: BorderlessButtonStyle { .init() } }
 
+internal enum _ButtonStyleKind: Equatable, Sendable {
+    case automatic
+    case plain
+    case bordered
+    case borderedProminent
+    case borderless
+    case glass
+    case glassProminent
+}
+
 public extension View {
     func labelStyle<S: LabelStyle>(_ style: S) -> Self {
         _ = style
         return self
     }
 
-    func buttonStyle<S: ButtonStyle>(_ style: S) -> Self {
-        _ = style
-        return self
+    func buttonStyle<S: ButtonStyle>(_ style: S) -> _ContextModifierView<Self> {
+        let kind: _ButtonStyleKind
+        if style is PlainButtonStyle {
+            kind = .plain
+        } else if style is BorderedButtonStyle {
+            kind = .bordered
+        } else if style is BorderedProminentButtonStyle {
+            kind = .borderedProminent
+        } else if style is BorderlessButtonStyle {
+            kind = .borderless
+        } else if style is GlassProminentButtonStyle {
+            kind = .glassProminent
+        } else if style is GlassButtonStyle {
+            kind = .glass
+        } else {
+            kind = .automatic
+        }
+        return _ContextModifierView(content: self) { ctx in
+            ctx.buttonStyleKind = kind
+        }
     }
 }
 
@@ -1006,6 +1033,8 @@ public struct Stepper<Label: View>: View {
     public let label: Label
     internal let onIncrement: (() -> Void)?
     internal let onDecrement: (() -> Void)?
+    internal let canIncrement: () -> Bool
+    internal let canDecrement: () -> Bool
 
     public init(
         onIncrement: (() -> Void)?,
@@ -1017,6 +1046,8 @@ public struct Stepper<Label: View>: View {
         self.label = label()
         self.onIncrement = onIncrement
         self.onDecrement = onDecrement
+        self.canIncrement = { onIncrement != nil }
+        self.canDecrement = { onDecrement != nil }
     }
 
     public init<V: Strideable>(
@@ -1029,6 +1060,8 @@ public struct Stepper<Label: View>: View {
         self.label = label()
         self.onIncrement = { value.wrappedValue = value.wrappedValue.advanced(by: step) }
         self.onDecrement = { value.wrappedValue = value.wrappedValue.advanced(by: -step) }
+        self.canIncrement = { true }
+        self.canDecrement = { true }
     }
 
     public init<V: Strideable>(
@@ -1047,6 +1080,12 @@ public struct Stepper<Label: View>: View {
         self.onDecrement = {
             let prev = value.wrappedValue.advanced(by: -step)
             if prev >= bounds.lowerBound { value.wrappedValue = prev }
+        }
+        self.canIncrement = {
+            value.wrappedValue.advanced(by: step) <= bounds.upperBound
+        }
+        self.canDecrement = {
+            value.wrappedValue.advanced(by: -step) >= bounds.lowerBound
         }
     }
 
@@ -1229,6 +1268,26 @@ public struct Slider<Label: View, ValueLabel: View>: View {
     public let label: Label
     public let minimumValueLabel: ValueLabel
     public let maximumValueLabel: ValueLabel
+    internal let step: Double?
+    internal let onEditingChanged: (Bool) -> Void
+
+    internal init(
+        rawValue: Binding<Double>,
+        bounds: ClosedRange<Double>,
+        step: Double?,
+        onEditingChanged: @escaping (Bool) -> Void,
+        label: Label,
+        minimumValueLabel: ValueLabel,
+        maximumValueLabel: ValueLabel
+    ) {
+        self.value = rawValue
+        self.bounds = bounds
+        self.step = step
+        self.onEditingChanged = onEditingChanged
+        self.label = label
+        self.minimumValueLabel = minimumValueLabel
+        self.maximumValueLabel = maximumValueLabel
+    }
 
     public init<V: BinaryFloatingPoint>(
         value: Binding<V>,
@@ -1238,12 +1297,13 @@ public struct Slider<Label: View, ValueLabel: View>: View {
         @ViewBuilder minimumValueLabel: () -> ValueLabel,
         @ViewBuilder maximumValueLabel: () -> ValueLabel
     ) {
-        _ = onEditingChanged
         self.value = Binding<Double>(
             get: { Double(value.wrappedValue) },
             set: { value.wrappedValue = V($0) }
         )
         self.bounds = Double(bounds.lowerBound)...Double(bounds.upperBound)
+        self.step = nil
+        self.onEditingChanged = onEditingChanged
         self.label = label()
         self.minimumValueLabel = minimumValueLabel()
         self.maximumValueLabel = maximumValueLabel()
@@ -1268,14 +1328,17 @@ public extension Slider where ValueLabel == EmptyView {
         @ViewBuilder label: () -> Label,
         onEditingChanged: @escaping (Bool) -> Void = { _ in }
     ) where V.Stride: BinaryFloatingPoint {
-        _ = step
         self.init(
-            value: value,
-            in: bounds,
+            rawValue: Binding<Double>(
+                get: { Double(value.wrappedValue) },
+                set: { value.wrappedValue = V($0) }
+            ),
+            bounds: Double(bounds.lowerBound)...Double(bounds.upperBound),
+            step: Double(step),
             onEditingChanged: onEditingChanged,
-            label: label,
-            minimumValueLabel: { EmptyView() },
-            maximumValueLabel: { EmptyView() }
+            label: label(),
+            minimumValueLabel: EmptyView(),
+            maximumValueLabel: EmptyView()
         )
     }
 
@@ -1303,14 +1366,17 @@ public extension Slider where Label == EmptyView, ValueLabel == EmptyView {
         step: V.Stride = 1,
         onEditingChanged: @escaping (Bool) -> Void = { _ in }
     ) where V.Stride: BinaryFloatingPoint {
-        _ = step
         self.init(
-            value: value,
-            in: bounds,
+            rawValue: Binding<Double>(
+                get: { Double(value.wrappedValue) },
+                set: { value.wrappedValue = V($0) }
+            ),
+            bounds: Double(bounds.lowerBound)...Double(bounds.upperBound),
+            step: Double(step),
             onEditingChanged: onEditingChanged,
-            label: { EmptyView() },
-            minimumValueLabel: { EmptyView() },
-            maximumValueLabel: { EmptyView() }
+            label: EmptyView(),
+            minimumValueLabel: EmptyView(),
+            maximumValueLabel: EmptyView()
         )
     }
 

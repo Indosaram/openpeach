@@ -68,9 +68,132 @@ public extension UIViewControllerRepresentable where Coordinator == Void {
 @MainActor
 public final class _OpenPeachInteractiveView: UIView {
     public var onTapAction: (() -> Void)?
+    public var highlightColor: UIColor?
+    public var normalBackgroundColor: UIColor?
+    public private(set) var isPressed: Bool = false
 
     public func triggerTap() {
         onTapAction?()
+    }
+
+    public func setPressed(_ pressed: Bool) {
+        isPressed = pressed
+        guard let highlightColor else { return }
+        if pressed {
+            backgroundColor = highlightColor
+        } else {
+            backgroundColor = normalBackgroundColor ?? .clear
+        }
+    }
+}
+
+/// Interactive backing view for SwiftUI `Slider` supporting active/inactive tracks,
+/// a 28pt circular thumb with shadow, drag/tap gestures, and bounds clamping.
+@MainActor
+public final class _OpenPeachSliderView: UIView {
+    public static let thumbDiameter: CGFloat = 28
+    public static let trackHeight: CGFloat = 4
+
+    public let inactiveTrackView = UIView(frame: .zero)
+    public let activeTrackView = UIView(frame: .zero)
+    public let thumbView = UIView(frame: .zero)
+
+    internal var trackOriginX: CGFloat = 0
+    internal var trackWidth: CGFloat = 0
+    internal var lowerBound: Double = 0
+    internal var upperBound: Double = 1
+    internal var step: Double? = nil
+    internal var onValueChanged: ((Double) -> Void)?
+    internal var onEditingChanged: ((Bool) -> Void)?
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+
+        inactiveTrackView.layer.cornerRadius = Self.trackHeight / 2
+        inactiveTrackView.clipsToBounds = true
+        addSubview(inactiveTrackView)
+
+        activeTrackView.layer.cornerRadius = Self.trackHeight / 2
+        activeTrackView.clipsToBounds = true
+        addSubview(activeTrackView)
+
+        thumbView.backgroundColor = .white
+        thumbView.layer.cornerRadius = Self.thumbDiameter / 2
+        thumbView.layer.shadowColor = UIColor.black.cgColor
+        thumbView.layer.shadowOpacity = 0.2
+        thumbView.layer.shadowRadius = 4
+        thumbView.layer.shadowOffset = CGSize(width: 0, height: 2)
+        addSubview(thumbView)
+
+        let pan = UIPanGestureRecognizer { [weak self] recognizer in
+            guard let self, self.isUserInteractionEnabled else { return }
+            let loc = recognizer.location(in: self)
+            switch recognizer.state {
+            case .began:
+                self.onEditingChanged?(true)
+                self.updateValue(forLocationX: loc.x)
+            case .changed:
+                self.updateValue(forLocationX: loc.x)
+            case .ended, .cancelled:
+                self.updateValue(forLocationX: loc.x)
+                self.onEditingChanged?(false)
+            default:
+                break
+            }
+        }
+        pan.minimumMovement = 0
+        addGestureRecognizer(pan)
+
+        let tap = UITapGestureRecognizer { [weak self] recognizer in
+            guard let self, self.isUserInteractionEnabled else { return }
+            let loc = recognizer.location(in: self)
+            self.onEditingChanged?(true)
+            self.updateValue(forLocationX: loc.x)
+            self.onEditingChanged?(false)
+        }
+        addGestureRecognizer(tap)
+    }
+
+    public func updateValue(forLocationX x: CGFloat) {
+        guard isUserInteractionEnabled else { return }
+        guard x.isFinite else { return }
+        let thumbRadius = Self.thumbDiameter / 2
+        let usable = max(1, trackWidth - Self.thumbDiameter)
+        let rawFraction = (x - trackOriginX - thumbRadius) / usable
+        let clampedFraction = min(max(rawFraction, 0), 1)
+        setValue(forNormalizedFraction: clampedFraction)
+    }
+
+    public func setValue(forNormalizedFraction fraction: CGFloat) {
+        guard isUserInteractionEnabled else { return }
+        let safeFraction = fraction.isFinite ? min(max(Double(fraction), 0), 1) : 0
+        let span = upperBound - lowerBound
+        var newValue = span > 0 ? (lowerBound + safeFraction * span) : lowerBound
+        if let step, step.isFinite, step > 0, span > 0 {
+            newValue = lowerBound + (round((newValue - lowerBound) / step) * step)
+        }
+        newValue = min(max(newValue, lowerBound), upperBound)
+        updateTrackLayout(fraction: span > 0 ? CGFloat((newValue - lowerBound) / span) : 0)
+        onValueChanged?(newValue)
+    }
+
+    internal func updateTrackLayout(fraction: CGFloat) {
+        let clampedFraction = fraction.isFinite ? min(max(fraction, 0), 1) : 0
+        let h = bounds.height
+        let trackY = (h - Self.trackHeight) / 2
+        let safeTrackW = max(0, trackWidth.isFinite ? trackWidth : 0)
+        let safeTrackX = trackOriginX.isFinite ? trackOriginX : 0
+
+        _setFrameIfChanged(inactiveTrackView, to: CGRect(x: safeTrackX, y: trackY, width: safeTrackW, height: Self.trackHeight))
+
+        let travel = max(0, safeTrackW - Self.thumbDiameter)
+        let thumbX = safeTrackX + travel * clampedFraction
+        let thumbY = (h - Self.thumbDiameter) / 2
+        _setFrameIfChanged(thumbView, to: CGRect(x: thumbX, y: thumbY, width: Self.thumbDiameter, height: Self.thumbDiameter))
+
+        let activeW = min(safeTrackW, max(0, (thumbX + Self.thumbDiameter / 2) - safeTrackX))
+        _setFrameIfChanged(activeTrackView, to: CGRect(x: safeTrackX, y: trackY, width: activeW, height: Self.trackHeight))
     }
 }
 
@@ -433,6 +556,10 @@ internal struct _OpenPeachRenderContext {
     var pickerStyleKind: _PickerStyleKind = .automatic
     var tabViewStyleKind: _TabViewStyleKind = .automatic
     var tabBarBottomInset: CGFloat = 0
+    var buttonStyleKind: _ButtonStyleKind = .automatic
+    var controlSize: ControlSize = .regular
+    var buttonBorderShape: ButtonBorderShape = .automatic
+    var progressViewStyleKind: _ProgressViewStyleKind = .automatic
     var ignoresSafeArea: Bool = false
     var imageContentMode: ContentMode? = nil
     var hasExplicitFrameHeight: Bool = false
@@ -502,6 +629,7 @@ internal struct _RenderedNode {
     var layoutValues: [ObjectIdentifier: Any] = [:]
     var viewSpacing: ViewSpacing = ViewSpacing()
     var ignoresKeyboardSafeArea: Bool = false
+    var tagValue: AnyHashable? = nil
 }
 
 // MARK: - Dynamic Property Binding
@@ -2134,14 +2262,71 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
 
 // MARK: - Controls: Button, Toggle, TextField, SecureField, ProgressView
 
+@MainActor
+private func _buttonControlSizeMetrics(_ size: ControlSize) -> (fontSize: CGFloat, padH: CGFloat, padV: CGFloat) {
+    // Measured iOS 27.2 SwiftUI Button metrics from packages/core/src/device-presets.ts
+    switch size {
+    case .mini:
+        return (15, 10, 5)
+    case .small:
+        return (15, 10, 5)
+    case .regular:
+        return (17, 12, 7)
+    case .large:
+        return (17, 20, 15)
+    case .extraLarge:
+        return (17, 20, 15)
+    }
+}
+
 extension Button: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        var labelCtx = context.child("ButtonLabel")
-        if !context.hasExplicitForegroundColor {
-            labelCtx.foregroundColor = context.tintColor
+        let isDark = context.environment.colorScheme == .dark
+        let isEnabled = context.environment.isEnabled
+        let style = context.buttonStyleKind
+        let controlSize = context.controlSize
+        let borderShape = context.buttonBorderShape
+        let metrics = _buttonControlSizeMetrics(controlSize)
+        let effectiveTint: UIColor = (role == .destructive) ? .systemRed : context.tintColor
+
+        let hasChrome: Bool
+        switch style {
+        case .bordered, .borderedProminent, .glass, .glassProminent:
+            hasChrome = true
+        case .automatic, .plain, .borderless:
+            hasChrome = false
         }
+
+        var labelCtx = context.child("ButtonLabel")
+        if controlSize != .regular || hasChrome {
+            if context.font == .body {
+                labelCtx.font = .system(size: metrics.fontSize, weight: .regular)
+            }
+        }
+        if !context.hasExplicitForegroundColor {
+            switch style {
+            case .plain:
+                labelCtx.foregroundColor = isEnabled ? (isDark ? .white : .label) : .tertiaryLabel
+            case .borderedProminent, .glassProminent:
+                labelCtx.foregroundColor = isEnabled ? .white : .tertiaryLabel
+            case .glass:
+                labelCtx.foregroundColor = isEnabled ? (isDark ? .white : .label) : .tertiaryLabel
+            case .bordered, .automatic, .borderless:
+                labelCtx.foregroundColor = isEnabled ? effectiveTint : .tertiaryLabel
+            }
+        }
+
         let labelNode = _renderAnyView(label, context: labelCtx)
-        let size = labelNode.size
+        let padH: CGFloat = hasChrome ? metrics.padH : 0
+        let padV: CGFloat = hasChrome ? metrics.padV : 0
+        var w = labelNode.size.width + padH * 2
+        var h = labelNode.size.height + padV * 2
+        if hasChrome && borderShape == .circle {
+            let side = max(w, h)
+            w = side
+            h = side
+        }
+        let size = CGSize(width: w, height: h)
 
         let (btnView, reused) = context.reuseOrCreateView(as: _OpenPeachInteractiveView.self) {
             let v = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: size))
@@ -2155,16 +2340,93 @@ extension Button: _OpenPeachPrimitiveRenderable {
         if reused && (abs(btnView.bounds.size.width - size.width) > 1e-4 || abs(btnView.bounds.size.height - size.height) > 1e-4) {
             btnView.frame = CGRect(origin: btnView.frame.origin, size: size)
         }
-        let isEnabled = context.environment.isEnabled
+
+        let bgColor: UIColor
+        var borderWidth: CGFloat = 0
+        var borderColor: CGColor? = nil
+        var shadowOpacity: Float = 0
+        var shadowRadius: CGFloat = 0
+        var shadowOffset: CGSize = .zero
+
+        switch style {
+        case .automatic, .plain, .borderless:
+            bgColor = .clear
+        case .bordered:
+            bgColor = isEnabled
+                ? effectiveTint.withAlphaComponent(isDark ? 0.24 : 0.15)
+                : (isDark ? UIColor(white: 1.0, alpha: 0.10) : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.12))
+        case .borderedProminent:
+            bgColor = isEnabled
+                ? effectiveTint
+                : (isDark ? UIColor(white: 1.0, alpha: 0.12) : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.16))
+        case .glass:
+            bgColor = isDark
+                ? UIColor(white: 1.0, alpha: isEnabled ? 0.16 : 0.08)
+                : UIColor(white: 1.0, alpha: isEnabled ? 0.72 : 0.45)
+            borderWidth = 0.5
+            borderColor = isDark
+                ? UIColor(white: 1.0, alpha: 0.18).cgColor
+                : UIColor(white: 0.0, alpha: 0.08).cgColor
+            shadowOpacity = 0.08
+            shadowRadius = 4
+            shadowOffset = CGSize(width: 0, height: 2)
+        case .glassProminent:
+            bgColor = isEnabled
+                ? effectiveTint.withAlphaComponent(0.85)
+                : (isDark ? UIColor(white: 1.0, alpha: 0.12) : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.16))
+            borderWidth = 0.5
+            borderColor = UIColor(white: 1.0, alpha: 0.25).cgColor
+            shadowOpacity = 0.10
+            shadowRadius = 4
+            shadowOffset = CGSize(width: 0, height: 2)
+        }
+
+        let cornerRadius: CGFloat
+        if hasChrome {
+            switch borderShape.rawValue {
+            case "capsule":
+                cornerRadius = h / 2
+            case "circle":
+                cornerRadius = min(w, h) / 2
+            case "roundedRectangle":
+                cornerRadius = borderShape.cornerRadius ?? 10
+            default:
+                // iOS 27.2 default bordered/glass button border shape is capsule
+                cornerRadius = h / 2
+            }
+        } else {
+            cornerRadius = 0
+        }
+
+        btnView.normalBackgroundColor = bgColor
+        btnView.highlightColor = hasChrome
+            ? bgColor.withAlphaComponent(min(1.0, bgColor.cgColor.alpha * 0.75 + 0.08))
+            : nil
+        if !btnView.isPressed {
+            btnView.backgroundColor = bgColor
+        }
+        btnView.layer.cornerRadius = cornerRadius
+        btnView.layer.cornerCurve = .continuous
+        btnView.layer.borderWidth = borderWidth
+        btnView.layer.borderColor = borderColor
+        btnView.layer.shadowColor = shadowOpacity > 0 ? UIColor.black.cgColor : nil
+        btnView.layer.shadowOpacity = shadowOpacity
+        btnView.layer.shadowRadius = shadowRadius
+        btnView.layer.shadowOffset = shadowOffset
+
         if !reused || btnView.isUserInteractionEnabled != isEnabled {
             btnView.isUserInteractionEnabled = isEnabled
         }
-        let targetAlpha: CGFloat = isEnabled ? 1.0 : 0.4
+        let targetAlpha: CGFloat = isEnabled ? 1.0 : (hasChrome ? 0.65 : 0.4)
         if !reused || abs(btnView.alpha - targetAlpha) > 1e-5 {
             btnView.alpha = targetAlpha
         }
 
-        _setFrameIfChanged(labelNode.view, to: CGRect(origin: .zero, size: labelNode.size))
+        let labelOrigin = CGPoint(
+            x: (w - labelNode.size.width) / 2,
+            y: (h - labelNode.size.height) / 2
+        )
+        _setFrameIfChanged(labelNode.view, to: CGRect(origin: labelOrigin, size: labelNode.size))
         _reconcileSubviews(of: btnView, desired: [labelNode.view])
 
         let handler = action
@@ -2173,6 +2435,97 @@ extension Button: _OpenPeachPrimitiveRenderable {
             handler()
         }
         return _RenderedNode(view: btnView, size: size)
+    }
+}
+
+extension Slider: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let isDark = context.environment.colorScheme == .dark
+        let isEnabled = context.environment.isEnabled
+
+        let hasMinLabel = !(minimumValueLabel is EmptyView)
+        let hasMaxLabel = !(maximumValueLabel is EmptyView)
+        let minLabelNode: _RenderedNode? = hasMinLabel ? _renderAnyView(minimumValueLabel, context: context.child("SliderMinLabel")) : nil
+        let maxLabelNode: _RenderedNode? = hasMaxLabel ? _renderAnyView(maximumValueLabel, context: context.child("SliderMaxLabel")) : nil
+
+        let labelGap: CGFloat = 8
+        let minLabelW = minLabelNode.map { $0.size.width + labelGap } ?? 0
+        let maxLabelW = maxLabelNode.map { $0.size.width + labelGap } ?? 0
+
+        let proposedW = context.proposedSize.width > 0 ? context.proposedSize.width : 280
+        let w = max(proposedW, minLabelW + maxLabelW + _OpenPeachSliderView.thumbDiameter)
+        let h = max(
+            _OpenPeachSliderView.thumbDiameter,
+            max(minLabelNode?.size.height ?? 0, maxLabelNode?.size.height ?? 0)
+        )
+        let size = CGSize(width: w, height: h)
+
+        let (sliderView, reused) = context.reuseOrCreateView(as: _OpenPeachSliderView.self) {
+            _OpenPeachSliderView(frame: CGRect(origin: .zero, size: size))
+        }
+        if reused && (abs(sliderView.bounds.size.width - w) > 1e-4 || abs(sliderView.bounds.size.height - h) > 1e-4) {
+            sliderView.frame = CGRect(origin: sliderView.frame.origin, size: size)
+        }
+
+        let lower = bounds.lowerBound.isFinite ? bounds.lowerBound : 0.0
+        let upper = bounds.upperBound.isFinite ? bounds.upperBound : 1.0
+        let safeUpper = max(lower, upper)
+        let span = safeUpper - lower
+        let rawVal = value.wrappedValue
+        let clampedVal: Double
+        if !rawVal.isFinite || span <= 0 {
+            clampedVal = lower
+        } else {
+            clampedVal = min(max(rawVal, lower), safeUpper)
+        }
+        let fraction: CGFloat = span > 0 ? CGFloat((clampedVal - lower) / span) : 0
+
+        let trackX = minLabelW
+        let trackW = max(0, w - minLabelW - maxLabelW)
+        sliderView.trackOriginX = trackX
+        sliderView.trackWidth = trackW
+        sliderView.lowerBound = lower
+        sliderView.upperBound = safeUpper
+        sliderView.step = step
+
+        sliderView.inactiveTrackView.backgroundColor = isDark
+            ? UIColor(white: 1.0, alpha: 0.22)
+            : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.20)
+        sliderView.activeTrackView.backgroundColor = isEnabled ? context.tintColor : .systemGray3
+        sliderView.isUserInteractionEnabled = isEnabled
+        sliderView.alpha = isEnabled ? 1.0 : 0.5
+
+        let binding = value
+        let editingHandler = onEditingChanged
+        sliderView.onValueChanged = { newVal in
+            binding.wrappedValue = newVal
+        }
+        sliderView.onEditingChanged = editingHandler
+
+        sliderView.updateTrackLayout(fraction: fraction)
+
+        var desired: [UIView] = [sliderView.inactiveTrackView, sliderView.activeTrackView, sliderView.thumbView]
+        if let minNode = minLabelNode {
+            _setFrameIfChanged(minNode.view, to: CGRect(
+                x: 0,
+                y: (h - minNode.size.height) / 2,
+                width: minNode.size.width,
+                height: minNode.size.height
+            ))
+            desired.insert(minNode.view, at: 0)
+        }
+        if let maxNode = maxLabelNode {
+            _setFrameIfChanged(maxNode.view, to: CGRect(
+                x: w - maxNode.size.width,
+                y: (h - maxNode.size.height) / 2,
+                width: maxNode.size.width,
+                height: maxNode.size.height
+            ))
+            desired.append(maxNode.view)
+        }
+        _reconcileSubviews(of: sliderView, desired: desired)
+
+        return _RenderedNode(view: sliderView, size: size, expandsWidth: true)
     }
 }
 
@@ -2285,6 +2638,10 @@ extension TextField: _OpenPeachPrimitiveRenderable {
 extension Stepper: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let isDark = context.environment.colorScheme == .dark
+        let isEnabled = context.environment.isEnabled
+        let minusEnabled = isEnabled && canDecrement()
+        let plusEnabled = isEnabled && canIncrement()
+
         let labelNode = _renderAnyView(label, context: context.child("StepperLabel"))
         let pillW: CGFloat = 94
         let pillH: CGFloat = 32
@@ -2305,40 +2662,80 @@ extension Stepper: _OpenPeachPrimitiveRenderable {
         let (pill, _) = context.reuseOrCreateView(for: context.structuralID.child("StepperPill"), as: UIView.self) {
             let v = UIView(frame: CGRect(origin: .zero, size: CGSize(width: pillW, height: pillH)))
             v.layer.cornerRadius = 16
+            v.layer.cornerCurve = .continuous
             v.clipsToBounds = true
             return v
         }
         pill.backgroundColor = isDark ? .secondarySystemFill : UIColor(red: 238.0 / 255.0, green: 238.0 / 255.0, blue: 239.0 / 255.0, alpha: 1.0)
         _setFrameIfChanged(pill, to: CGRect(x: max(0, w - pillW), y: (h - pillH) / 2, width: pillW, height: pillH))
 
-        let minusBtn = _OpenPeachInteractiveView(frame: CGRect(x: 0, y: 0, width: 46.5, height: pillH))
-        minusBtn.backgroundColor = .clear
-        let minusLbl = UILabel(frame: minusBtn.bounds)
-        minusLbl.text = "−"
-        minusLbl.font = .systemFont(ofSize: 18, weight: .regular)
-        minusLbl.textColor = isDark ? .white : .label
-        minusLbl.textAlignment = .center
-        minusBtn.addSubview(minusLbl)
-        let dec = onDecrement
-        minusBtn.onTapAction = { dec?() }
-        minusBtn.addGestureRecognizer(UITapGestureRecognizer { [weak minusBtn] _ in minusBtn?.triggerTap() })
+        let pressedColor = isDark
+            ? UIColor(white: 1.0, alpha: 0.14)
+            : UIColor(white: 0.0, alpha: 0.08)
+        let activeIconColor: UIColor = isDark ? .white : .label
+        let disabledIconColor: UIColor = activeIconColor.withAlphaComponent(0.3)
 
-        let divider = UIView(frame: CGRect(x: 46.5, y: 7, width: 1, height: 18))
+        let (minusBtn, _) = context.reuseOrCreateView(for: context.structuralID.child("StepperMinus"), as: _OpenPeachInteractiveView.self) {
+            let v = _OpenPeachInteractiveView(frame: CGRect(x: 0, y: 0, width: 46.5, height: pillH))
+            v.backgroundColor = .clear
+            v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
+            return v
+        }
+        _setFrameIfChanged(minusBtn, to: CGRect(x: 0, y: 0, width: 46.5, height: pillH))
+        minusBtn.normalBackgroundColor = .clear
+        minusBtn.highlightColor = minusEnabled ? pressedColor : nil
+        minusBtn.isUserInteractionEnabled = minusEnabled
+        if !minusBtn.isPressed { minusBtn.backgroundColor = .clear }
+
+        let (minusIcon, _) = context.reuseOrCreateView(for: context.structuralID.child("StepperMinusIcon"), as: UIImageView.self) {
+            let iv = UIImageView(image: UIImage(systemName: "minus"))
+            iv.contentMode = .scaleAspectFit
+            return iv
+        }
+        minusIcon.tintColor = minusEnabled ? activeIconColor : disabledIconColor
+        _setFrameIfChanged(minusIcon, to: CGRect(x: (46.5 - 15) / 2, y: (pillH - 15) / 2, width: 15, height: 15))
+        _reconcileSubviews(of: minusBtn, desired: [minusIcon])
+
+        let dec = onDecrement
+        minusBtn.onTapAction = {
+            guard minusEnabled else { return }
+            dec?()
+        }
+
+        let (divider, _) = context.reuseOrCreateView(for: context.structuralID.child("StepperDivider"), as: UIView.self) {
+            UIView(frame: CGRect(x: 46.5, y: 7, width: 1, height: 18))
+        }
+        _setFrameIfChanged(divider, to: CGRect(x: 46.5, y: 7, width: 1, height: 18))
         divider.backgroundColor = isDark
             ? UIColor(red: 84.0 / 255.0, green: 84.0 / 255.0, blue: 88.0 / 255.0, alpha: 1.0)
             : UIColor(red: 209.0 / 255.0, green: 209.0 / 255.0, blue: 214.0 / 255.0, alpha: 1.0)
 
-        let plusBtn = _OpenPeachInteractiveView(frame: CGRect(x: 47.5, y: 0, width: 46.5, height: pillH))
-        plusBtn.backgroundColor = .clear
-        let plusLbl = UILabel(frame: plusBtn.bounds)
-        plusLbl.text = "+"
-        plusLbl.font = .systemFont(ofSize: 18, weight: .regular)
-        plusLbl.textColor = isDark ? .white : .label
-        plusLbl.textAlignment = .center
-        plusBtn.addSubview(plusLbl)
+        let (plusBtn, _) = context.reuseOrCreateView(for: context.structuralID.child("StepperPlus"), as: _OpenPeachInteractiveView.self) {
+            let v = _OpenPeachInteractiveView(frame: CGRect(x: 47.5, y: 0, width: 46.5, height: pillH))
+            v.backgroundColor = .clear
+            v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
+            return v
+        }
+        _setFrameIfChanged(plusBtn, to: CGRect(x: 47.5, y: 0, width: 46.5, height: pillH))
+        plusBtn.normalBackgroundColor = .clear
+        plusBtn.highlightColor = plusEnabled ? pressedColor : nil
+        plusBtn.isUserInteractionEnabled = plusEnabled
+        if !plusBtn.isPressed { plusBtn.backgroundColor = .clear }
+
+        let (plusIcon, _) = context.reuseOrCreateView(for: context.structuralID.child("StepperPlusIcon"), as: UIImageView.self) {
+            let iv = UIImageView(image: UIImage(systemName: "plus"))
+            iv.contentMode = .scaleAspectFit
+            return iv
+        }
+        plusIcon.tintColor = plusEnabled ? activeIconColor : disabledIconColor
+        _setFrameIfChanged(plusIcon, to: CGRect(x: (46.5 - 15) / 2, y: (pillH - 15) / 2, width: 15, height: 15))
+        _reconcileSubviews(of: plusBtn, desired: [plusIcon])
+
         let inc = onIncrement
-        plusBtn.onTapAction = { inc?() }
-        plusBtn.addGestureRecognizer(UITapGestureRecognizer { [weak plusBtn] _ in plusBtn?.triggerTap() })
+        plusBtn.onTapAction = {
+            guard plusEnabled else { return }
+            inc?()
+        }
 
         _reconcileSubviews(of: pill, desired: [minusBtn, divider, plusBtn])
         _reconcileSubviews(of: container, desired: [labelNode.view, pill])
@@ -2362,27 +2759,49 @@ private func _extractTextFromView(_ view: UIView) -> String? {
 extension Picker: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let isDark = context.environment.colorScheme == .dark
+        let isEnabled = context.environment.isEnabled
         let optionNodes = _flattenNodes(content, context: context.child("PickerOptions"))
-        let optionLabels = optionNodes.compactMap { _extractTextFromView($0.view) }
+
+        let options: [(label: String, value: SelectionValue?, tagHash: AnyHashable?)] = optionNodes.enumerated().map { idx, node in
+            let text = _extractTextFromView(node.view) ?? ""
+            let typedValue: SelectionValue?
+            if let tagged = node.tagValue?.base as? SelectionValue {
+                typedValue = tagged
+            } else if let intVal = idx as? SelectionValue {
+                typedValue = intVal
+            } else if let strVal = text as? SelectionValue {
+                typedValue = strVal
+            } else {
+                typedValue = nil
+            }
+            return (label: text, value: typedValue, tagHash: node.tagValue)
+        }
 
         let selVal = selection.wrappedValue
-        var selectedIndex = 0
+        let selHash = AnyHashable(selVal)
         let selStr = String(describing: selVal)
-        if let exactIdx = optionLabels.firstIndex(where: { $0 == selStr || $0 == "\(selStr)%" }) {
+        var selectedIndex = 0
+        if let tagIdx = options.firstIndex(where: { $0.tagHash == selHash || ($0.value != nil && $0.value == selVal) }) {
+            selectedIndex = tagIdx
+        } else if let exactIdx = options.firstIndex(where: { $0.label == selStr || $0.label == "\(selStr)%" }) {
             selectedIndex = exactIdx
-        } else if let intVal = selVal as? Int, intVal >= 0, intVal < optionLabels.count {
+        } else if let intVal = selVal as? Int, intVal >= 0, intVal < options.count {
             selectedIndex = intVal
         }
-        let selectedLabel = selectedIndex < optionLabels.count ? optionLabels[selectedIndex] : selStr
+        let selectedLabel = selectedIndex < options.count ? options[selectedIndex].label : selStr
 
         let w = context.proposedSize.width > 0 ? context.proposedSize.width : 330
+        let selectionBinding = selection
+        let invalidate = context.onInvalidate
 
-        if context.pickerStyleKind == .segmented && !optionLabels.isEmpty {
+        // MARK: Segmented Picker
+        if context.pickerStyleKind == .segmented && !options.isEmpty {
             let trackH: CGFloat = 32
             let size = CGSize(width: w, height: trackH)
             let (track, reused) = context.reuseOrCreateView(as: UIView.self) {
                 let v = UIView(frame: CGRect(origin: .zero, size: size))
                 v.layer.cornerRadius = 16
+                v.layer.cornerCurve = .continuous
                 v.clipsToBounds = true
                 return v
             }
@@ -2390,25 +2809,61 @@ extension Picker: _OpenPeachPrimitiveRenderable {
                 track.frame = CGRect(origin: track.frame.origin, size: size)
             }
             track.backgroundColor = isDark ? .secondarySystemFill : UIColor(red: 238.0 / 255.0, green: 238.0 / 255.0, blue: 239.0 / 255.0, alpha: 1.0)
+            track.alpha = isEnabled ? 1.0 : 0.5
 
-            let segCount = optionLabels.count
+            let segCount = options.count
             let innerW = max(0, w - 4)
             let segW = innerW / CGFloat(segCount)
             var segViews: [UIView] = []
-            for (idx, opt) in optionLabels.enumerated() {
+            for (idx, opt) in options.enumerated() {
                 let isSelected = idx == selectedIndex
-                let seg = UIView(frame: CGRect(x: 2 + CGFloat(idx) * segW, y: 2, width: segW, height: trackH - 4))
+                let segFrame = CGRect(x: 2 + CGFloat(idx) * segW, y: 2, width: segW, height: trackH - 4)
+                let (seg, _) = context.reuseOrCreateView(
+                    for: context.structuralID.child("PickerSeg_\(idx)"),
+                    as: _OpenPeachInteractiveView.self
+                ) {
+                    let v = _OpenPeachInteractiveView(frame: segFrame)
+                    v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
+                    return v
+                }
+                _setFrameIfChanged(seg, to: segFrame)
                 seg.layer.cornerRadius = 14
+                seg.layer.cornerCurve = .continuous
                 seg.backgroundColor = isSelected
                     ? (isDark ? UIColor(red: 99.0 / 255.0, green: 99.0 / 255.0, blue: 102.0 / 255.0, alpha: 1.0) : .white)
                     : .clear
-                let lbl = UILabel(frame: seg.bounds)
-                lbl.text = opt
+                seg.layer.shadowColor = isSelected ? UIColor.black.cgColor : nil
+                seg.layer.shadowOpacity = isSelected ? 0.12 : 0
+                seg.layer.shadowRadius = isSelected ? 2 : 0
+                seg.layer.shadowOffset = isSelected ? CGSize(width: 0, height: 1) : .zero
+                seg.isUserInteractionEnabled = isEnabled
+
+                let (lbl, _) = context.reuseOrCreateView(
+                    for: context.structuralID.child("PickerSegLbl_\(idx)"),
+                    as: UILabel.self
+                ) {
+                    UILabel(frame: CGRect(origin: .zero, size: segFrame.size))
+                }
+                _setFrameIfChanged(lbl, to: CGRect(origin: .zero, size: segFrame.size))
+                lbl.text = opt.label
                 lbl.font = .systemFont(ofSize: 13, weight: isSelected ? .semibold : .medium)
                 lbl.textColor = isDark ? .white : .label
                 lbl.textAlignment = .center
-                seg.addSubview(lbl)
+                _reconcileSubviews(of: seg, desired: [lbl])
+
+                let optionVal = opt.value
+                seg.onTapAction = {
+                    guard isEnabled, let val = optionVal else { return }
+                    selectionBinding.wrappedValue = val
+                    invalidate()
+                }
                 segViews.append(seg)
+
+                if idx < segCount - 1 && !isSelected && (idx + 1) != selectedIndex {
+                    let sep = UIView(frame: CGRect(x: 2 + CGFloat(idx + 1) * segW - 0.5, y: 9, width: 1, height: 14))
+                    sep.backgroundColor = UIColor.separator.withAlphaComponent(0.4)
+                    segViews.append(sep)
+                }
             }
             _reconcileSubviews(of: track, desired: segViews)
             if context.inListOrForm {
@@ -2422,42 +2877,295 @@ extension Picker: _OpenPeachPrimitiveRenderable {
             return _RenderedNode(view: track, size: size, expandsWidth: true)
         }
 
-        // Default / menu Picker row: label on left, selected value + up/down chevron on right
-        let labelNode = _renderAnyView(label, context: context.child("PickerLabel"))
-        let h = max(22, labelNode.size.height)
-        let size = CGSize(width: w, height: h)
-        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
-            let v = UIView(frame: CGRect(origin: .zero, size: size))
-            v.backgroundColor = .clear
-            return v
+        // MARK: Inline Picker
+        if context.pickerStyleKind == .inline && !options.isEmpty {
+            let rowH: CGFloat = 40
+            let totalH = CGFloat(options.count) * rowH
+            let size = CGSize(width: w, height: totalH)
+            let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+                let v = UIView(frame: CGRect(origin: .zero, size: size))
+                v.backgroundColor = .clear
+                return v
+            }
+            if reused && (abs(container.bounds.size.width - w) > 1e-4 || abs(container.bounds.size.height - totalH) > 1e-4) {
+                container.frame = CGRect(origin: container.frame.origin, size: size)
+            }
+            var rowViews: [UIView] = []
+            for (idx, opt) in options.enumerated() {
+                let isSelected = idx == selectedIndex
+                let rowFrame = CGRect(x: 0, y: CGFloat(idx) * rowH, width: w, height: rowH)
+                let (row, _) = context.reuseOrCreateView(
+                    for: context.structuralID.child("PickerInlineRow_\(idx)"),
+                    as: _OpenPeachInteractiveView.self
+                ) {
+                    let v = _OpenPeachInteractiveView(frame: rowFrame)
+                    v.backgroundColor = .clear
+                    v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
+                    return v
+                }
+                _setFrameIfChanged(row, to: rowFrame)
+                row.isUserInteractionEnabled = isEnabled
+
+                let lbl = UILabel(frame: CGRect(x: 0, y: 0, width: max(0, w - 28), height: rowH))
+                lbl.text = opt.label
+                lbl.font = .systemFont(ofSize: 17, weight: .regular)
+                lbl.textColor = isDark ? .white : .label
+                var rowChildren: [UIView] = [lbl]
+
+                if isSelected {
+                    let check = UIImageView(image: UIImage(systemName: "checkmark"))
+                    check.tintColor = context.tintColor
+                    check.contentMode = .scaleAspectFit
+                    check.frame = CGRect(x: max(0, w - 18), y: (rowH - 16) / 2, width: 16, height: 16)
+                    rowChildren.append(check)
+                }
+                if idx < options.count - 1 {
+                    let sep = UIView(frame: CGRect(x: 0, y: rowH - 0.5, width: w, height: 0.5))
+                    sep.backgroundColor = UIColor.separator.withAlphaComponent(0.5)
+                    rowChildren.append(sep)
+                }
+                _reconcileSubviews(of: row, desired: rowChildren)
+
+                let optionVal = opt.value
+                row.onTapAction = {
+                    guard isEnabled, let val = optionVal else { return }
+                    selectionBinding.wrappedValue = val
+                    invalidate()
+                }
+                rowViews.append(row)
+            }
+            _reconcileSubviews(of: container, desired: rowViews)
+            return _RenderedNode(view: container, size: size, expandsWidth: true)
         }
-        if reused && (abs(container.bounds.size.width - w) > 1e-4 || abs(container.bounds.size.height - h) > 1e-4) {
-            container.frame = CGRect(origin: container.frame.origin, size: size)
+
+        // MARK: Wheel Picker
+        if context.pickerStyleKind == .wheel && !options.isEmpty {
+            let wheelH: CGFloat = 170
+            let rowH: CGFloat = 34
+            let size = CGSize(width: w, height: wheelH)
+            let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+                let v = UIView(frame: CGRect(origin: .zero, size: size))
+                v.backgroundColor = .clear
+                v.clipsToBounds = true
+                return v
+            }
+            if reused && (abs(container.bounds.size.width - w) > 1e-4 || abs(container.bounds.size.height - wheelH) > 1e-4) {
+                container.frame = CGRect(origin: container.frame.origin, size: size)
+            }
+            let centerY = (wheelH - rowH) / 2
+            let highlightBand = UIView(frame: CGRect(x: 8, y: centerY, width: max(0, w - 16), height: rowH))
+            highlightBand.backgroundColor = isDark
+                ? UIColor(white: 1.0, alpha: 0.12)
+                : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.12)
+            highlightBand.layer.cornerRadius = 8
+            highlightBand.layer.cornerCurve = .continuous
+
+            var children: [UIView] = [highlightBand]
+            for offset in -2...2 {
+                let idx = selectedIndex + offset
+                guard idx >= 0 && idx < options.count else { continue }
+                let opt = options[idx]
+                let rowY = centerY + CGFloat(offset) * rowH
+                let rowFrame = CGRect(x: 0, y: rowY, width: w, height: rowH)
+                let (row, _) = context.reuseOrCreateView(
+                    for: context.structuralID.child("PickerWheelRow_\(idx)"),
+                    as: _OpenPeachInteractiveView.self
+                ) {
+                    let v = _OpenPeachInteractiveView(frame: rowFrame)
+                    v.backgroundColor = .clear
+                    v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
+                    return v
+                }
+                _setFrameIfChanged(row, to: rowFrame)
+                row.isUserInteractionEnabled = isEnabled
+
+                let dist = abs(offset)
+                let lbl = UILabel(frame: CGRect(origin: .zero, size: rowFrame.size))
+                lbl.text = opt.label
+                lbl.textAlignment = .center
+                lbl.font = .systemFont(ofSize: dist == 0 ? 20 : (dist == 1 ? 17 : 15), weight: dist == 0 ? .medium : .regular)
+                let baseColor: UIColor = isDark ? .white : .label
+                lbl.textColor = baseColor.withAlphaComponent(dist == 0 ? 1.0 : (dist == 1 ? 0.55 : 0.3))
+                _reconcileSubviews(of: row, desired: [lbl])
+
+                let optionVal = opt.value
+                row.onTapAction = {
+                    guard isEnabled, let val = optionVal else { return }
+                    selectionBinding.wrappedValue = val
+                    invalidate()
+                }
+                children.append(row)
+            }
+            _reconcileSubviews(of: container, desired: children)
+            return _RenderedNode(view: container, size: size, expandsWidth: true)
         }
-        _setFrameIfChanged(labelNode.view, to: CGRect(x: 0, y: (h - labelNode.size.height) / 2, width: labelNode.size.width, height: labelNode.size.height))
+
+        // MARK: Default / Menu Picker
+        let menuKey = context.structuralID.pathKey + ".pickerMenuOpen"
+        let stateStore = context.stateStore
+        let isMenuOpen = stateStore.openPickerMenuKeys.contains(menuKey)
 
         let valLabel = UILabel()
         valLabel.text = selectedLabel
         valLabel.font = .systemFont(ofSize: 17, weight: .regular)
-        valLabel.textColor = isDark ? .secondaryLabel : UIColor(red: 138.0 / 255.0, green: 138.0 / 255.0, blue: 142.0 / 255.0, alpha: 1.0)
-        valLabel.textAlignment = .right
-        let valFit = valLabel.sizeThatFits(CGSize(width: w * 0.5, height: h))
         let chevW: CGFloat = 10
         let chevGap: CGFloat = 5
-        valLabel.frame = CGRect(
-            x: max(0, w - chevW - chevGap - valFit.width),
-            y: (h - valFit.height) / 2,
-            width: valFit.width,
-            height: valFit.height
-        )
 
-        let chev = UIImageView(image: UIImage(systemName: "chevron.up.chevron.down"))
-        chev.tintColor = isDark ? .secondaryLabel : UIColor(red: 138.0 / 255.0, green: 138.0 / 255.0, blue: 142.0 / 255.0, alpha: 1.0)
-        chev.contentMode = .scaleAspectFit
-        chev.frame = CGRect(x: max(0, w - chevW), y: (h - 14) / 2, width: chevW, height: 14)
+        let triggerView: _OpenPeachInteractiveView
+        let containerSize: CGSize
 
-        _reconcileSubviews(of: container, desired: [labelNode.view, valLabel, chev])
-        return _RenderedNode(view: container, size: size)
+        if context.inListOrForm {
+            let labelNode = _renderAnyView(label, context: context.child("PickerLabel"))
+            let h = max(22, labelNode.size.height)
+            containerSize = CGSize(width: w, height: h)
+            let (container, reused) = context.reuseOrCreateView(as: _OpenPeachInteractiveView.self) {
+                let v = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: containerSize))
+                v.backgroundColor = .clear
+                v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
+                return v
+            }
+            if reused && (abs(container.bounds.size.width - w) > 1e-4 || abs(container.bounds.size.height - h) > 1e-4) {
+                container.frame = CGRect(origin: container.frame.origin, size: containerSize)
+            }
+            _setFrameIfChanged(labelNode.view, to: CGRect(x: 0, y: (h - labelNode.size.height) / 2, width: labelNode.size.width, height: labelNode.size.height))
+
+            let secondaryTint = isDark ? UIColor.secondaryLabel : UIColor(red: 138.0 / 255.0, green: 138.0 / 255.0, blue: 142.0 / 255.0, alpha: 1.0)
+            valLabel.textColor = secondaryTint
+            valLabel.textAlignment = .right
+            let valFit = valLabel.sizeThatFits(CGSize(width: w * 0.5, height: h))
+            valLabel.frame = CGRect(
+                x: max(0, w - chevW - chevGap - valFit.width),
+                y: (h - valFit.height) / 2,
+                width: valFit.width,
+                height: valFit.height
+            )
+            let chev = UIImageView(image: UIImage(systemName: "chevron.up.chevron.down"))
+            chev.tintColor = secondaryTint
+            chev.contentMode = .scaleAspectFit
+            chev.frame = CGRect(x: max(0, w - chevW), y: (h - 14) / 2, width: chevW, height: 14)
+
+            _reconcileSubviews(of: container, desired: [labelNode.view, valLabel, chev])
+            triggerView = container
+        } else {
+            let accent = isEnabled ? context.tintColor : .tertiaryLabel
+            valLabel.textColor = accent
+            valLabel.textAlignment = .left
+            let valFit = valLabel.sizeThatFits(CGSize(width: max(80, w - chevW - chevGap), height: 28))
+            let h = max(22, valFit.height)
+            let compactW = valFit.width + chevGap + chevW
+            containerSize = CGSize(width: compactW, height: h)
+            let (container, reused) = context.reuseOrCreateView(as: _OpenPeachInteractiveView.self) {
+                let v = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: containerSize))
+                v.backgroundColor = .clear
+                v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
+                return v
+            }
+            if reused && (abs(container.bounds.size.width - compactW) > 1e-4 || abs(container.bounds.size.height - h) > 1e-4) {
+                container.frame = CGRect(origin: container.frame.origin, size: containerSize)
+            }
+            valLabel.frame = CGRect(x: 0, y: (h - valFit.height) / 2, width: valFit.width, height: valFit.height)
+            let chev = UIImageView(image: UIImage(systemName: "chevron.up.chevron.down"))
+            chev.tintColor = accent
+            chev.contentMode = .scaleAspectFit
+            chev.frame = CGRect(x: valFit.width + chevGap, y: (h - 14) / 2, width: chevW, height: 14)
+
+            _reconcileSubviews(of: container, desired: [valLabel, chev])
+            triggerView = container
+        }
+
+        triggerView.isUserInteractionEnabled = isEnabled
+        triggerView.onTapAction = {
+            guard isEnabled, !options.isEmpty else { return }
+            if stateStore.openPickerMenuKeys.contains(menuKey) {
+                stateStore.openPickerMenuKeys.remove(menuKey)
+            } else {
+                stateStore.openPickerMenuKeys.insert(menuKey)
+            }
+            invalidate()
+        }
+
+        if isMenuOpen && !options.isEmpty {
+            let buildMenuOverlay: @MainActor (CGSize) -> UIView = { screenSize in
+                let overlay = UIView(frame: CGRect(origin: .zero, size: screenSize))
+                overlay.backgroundColor = .clear
+
+                let backdrop = _OpenPeachInteractiveView(frame: overlay.bounds)
+                backdrop.backgroundColor = UIColor(white: 0, alpha: 0.08)
+                backdrop.addGestureRecognizer(UITapGestureRecognizer { [weak backdrop] _ in backdrop?.triggerTap() })
+                backdrop.onTapAction = {
+                    stateStore.openPickerMenuKeys.remove(menuKey)
+                    invalidate()
+                }
+                overlay.addSubview(backdrop)
+
+                let menuW: CGFloat = min(240, max(160, screenSize.width - 48))
+                let itemH: CGFloat = 44
+                let menuH = CGFloat(options.count) * itemH
+                let menuX = max(16, screenSize.width - menuW - 16)
+                let menuY = max(64, (screenSize.height - menuH) / 2)
+                let card = UIView(frame: CGRect(x: menuX, y: menuY, width: menuW, height: menuH))
+                card.backgroundColor = isDark
+                    ? UIColor(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 0.96)
+                    : UIColor(white: 1.0, alpha: 0.96)
+                card.layer.cornerRadius = 14
+                card.layer.cornerCurve = .continuous
+                card.layer.borderWidth = 0.5
+                card.layer.borderColor = UIColor.separator.cgColor
+                card.layer.shadowColor = UIColor.black.cgColor
+                card.layer.shadowOpacity = 0.18
+                card.layer.shadowRadius = 16
+                card.layer.shadowOffset = CGSize(width: 0, height: 6)
+
+                for (idx, opt) in options.enumerated() {
+                    let isSelected = idx == selectedIndex
+                    let itemView = _OpenPeachInteractiveView(frame: CGRect(x: 0, y: CGFloat(idx) * itemH, width: menuW, height: itemH))
+                    itemView.backgroundColor = .clear
+                    itemView.addGestureRecognizer(UITapGestureRecognizer { [weak itemView] _ in itemView?.triggerTap() })
+
+                    if isSelected {
+                        let check = UIImageView(image: UIImage(systemName: "checkmark"))
+                        check.tintColor = isDark ? .white : .label
+                        check.contentMode = .scaleAspectFit
+                        check.frame = CGRect(x: 14, y: (itemH - 14) / 2, width: 14, height: 14)
+                        itemView.addSubview(check)
+                    }
+
+                    let itemLbl = UILabel(frame: CGRect(x: 36, y: 0, width: menuW - 48, height: itemH))
+                    itemLbl.text = opt.label
+                    itemLbl.font = .systemFont(ofSize: 16, weight: .regular)
+                    itemLbl.textColor = isDark ? .white : .label
+                    itemView.addSubview(itemLbl)
+
+                    if idx < options.count - 1 {
+                        let sep = UIView(frame: CGRect(x: 0, y: itemH - 0.5, width: menuW, height: 0.5))
+                        sep.backgroundColor = UIColor.separator.withAlphaComponent(0.5)
+                        itemView.addSubview(sep)
+                    }
+
+                    let optionVal = opt.value
+                    itemView.onTapAction = {
+                        if let val = optionVal {
+                            selectionBinding.wrappedValue = val
+                        }
+                        stateStore.openPickerMenuKeys.remove(menuKey)
+                        invalidate()
+                    }
+                    card.addSubview(itemView)
+                }
+
+                overlay.addSubview(card)
+                return overlay
+            }
+
+            if let sink = context.sheetPresentationSink {
+                sink.presenters.append(buildMenuOverlay)
+            } else {
+                let menuOverlay = buildMenuOverlay(CGSize(width: max(w, 260), height: max(220, CGFloat(options.count) * 44 + 80)))
+                triggerView.addSubview(menuOverlay)
+            }
+        }
+
+        return _RenderedNode(view: triggerView, size: containerSize)
     }
 }
 
@@ -2564,35 +3272,172 @@ extension SecureField: _OpenPeachPrimitiveRenderable {
 
 extension ProgressView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let w = context.proposedSize.width > 0 ? min(context.proposedSize.width, 240) : 160
-        let h: CGFloat = 6
-        let size = CGSize(width: w, height: h)
-        let (track, reused) = context.reuseOrCreateView(as: UIView.self) {
-            let v = UIView(frame: CGRect(origin: .zero, size: size))
+        let isDark = context.environment.colorScheme == .dark
+        let effectiveStyle: _ProgressViewStyleKind
+        switch context.progressViewStyleKind {
+        case .circular:
+            effectiveStyle = .circular
+        case .linear:
+            effectiveStyle = .linear
+        case .automatic:
+            effectiveStyle = (value == nil) ? .circular : .linear
+        }
+
+        let labelNode: _RenderedNode? = labelView.map {
+            var lblCtx = context.child("ProgressLabel")
+            if !context.hasExplicitForegroundColor {
+                lblCtx.foregroundColor = effectiveStyle == .circular
+                    ? (isDark ? .secondaryLabel : .secondaryLabel)
+                    : (isDark ? .white : .label)
+            }
+            return _renderAnyView($0, context: lblCtx)
+        }
+
+        if effectiveStyle == .circular {
+            let spinnerSide: CGFloat = 20
+            let (spinner, _) = context.reuseOrCreateView(
+                for: context.structuralID.child("ProgressSpinner"),
+                as: UIView.self
+            ) {
+                let v = UIView(frame: CGRect(origin: .zero, size: CGSize(width: spinnerSide, height: spinnerSide)))
+                v.backgroundColor = .clear
+                return v
+            }
+            _setFrameIfChanged(spinner, to: CGRect(origin: .zero, size: CGSize(width: spinnerSide, height: spinnerSide)))
+
+            let spokeCount = 8
+            let spokeColor: UIColor = (context.tintColor == .systemBlue && !context.hasExplicitForegroundColor)
+                ? .secondaryLabel
+                : context.tintColor
+            let center = CGPoint(x: spinnerSide / 2, y: spinnerSide / 2)
+            let radius: CGFloat = 7.0
+            let spokeW: CGFloat = 2.0
+            let spokeH: CGFloat = 5.5
+            var spokes: [UIView] = []
+            for i in 0..<spokeCount {
+                let angle = (CGFloat(i) / CGFloat(spokeCount)) * (.pi * 2) - (.pi / 2)
+                let opacity = CGFloat(i + 1) / CGFloat(spokeCount)
+                let (spoke, _) = context.reuseOrCreateView(
+                    for: context.structuralID.child("ProgressSpoke_\(i)"),
+                    as: UIView.self
+                ) {
+                    let s = UIView(frame: CGRect(x: 0, y: 0, width: spokeW, height: spokeH))
+                    s.layer.cornerRadius = spokeW / 2
+                    return s
+                }
+                spoke.backgroundColor = spokeColor.withAlphaComponent(0.2 + 0.8 * opacity)
+                let cx = center.x + cos(angle) * radius
+                let cy = center.y + sin(angle) * radius
+                spoke.transform = .identity
+                _setFrameIfChanged(spoke, to: CGRect(x: cx - spokeW / 2, y: cy - spokeH / 2, width: spokeW, height: spokeH))
+                spoke.transform = CGAffineTransform(rotationAngle: angle + .pi / 2)
+                spokes.append(spoke)
+            }
+            _reconcileSubviews(of: spinner, desired: spokes)
+
+            guard let labelNode else {
+                return _RenderedNode(view: spinner, size: CGSize(width: spinnerSide, height: spinnerSide))
+            }
+
+            let spacing: CGFloat = 6
+            let w = max(spinnerSide, labelNode.size.width)
+            let h = spinnerSide + spacing + labelNode.size.height
+            let size = CGSize(width: w, height: h)
+            let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+                let v = UIView(frame: CGRect(origin: .zero, size: size))
+                v.backgroundColor = .clear
+                return v
+            }
+            if reused && (abs(container.bounds.size.width - w) > 1e-4 || abs(container.bounds.size.height - h) > 1e-4) {
+                container.frame = CGRect(origin: container.frame.origin, size: size)
+            }
+            _setFrameIfChanged(spinner, to: CGRect(x: (w - spinnerSide) / 2, y: 0, width: spinnerSide, height: spinnerSide))
+            _setFrameIfChanged(labelNode.view, to: CGRect(
+                x: (w - labelNode.size.width) / 2,
+                y: spinnerSide + spacing,
+                width: labelNode.size.width,
+                height: labelNode.size.height
+            ))
+            _reconcileSubviews(of: container, desired: [spinner, labelNode.view])
+            return _RenderedNode(view: container, size: size)
+        }
+
+        // MARK: Linear ProgressView
+        let w = context.proposedSize.width > 0 ? context.proposedSize.width : 160
+        let trackH: CGFloat = 4
+        let safeTotal = (total.isFinite && total > 0) ? total : 1.0
+        let ratio: Double
+        if let v = value {
+            if v.isFinite {
+                ratio = max(0.0, min(1.0, v / safeTotal))
+            } else if v == .infinity {
+                ratio = 1.0
+            } else {
+                ratio = 0.0
+            }
+        } else {
+            ratio = 0.5
+        }
+
+        let (track, trackReused) = context.reuseOrCreateView(
+            for: context.structuralID.child("ProgressTrack"),
+            as: UIView.self
+        ) {
+            let v = UIView(frame: CGRect(origin: .zero, size: CGSize(width: w, height: trackH)))
             v.backgroundColor = .systemFill
-            v.layer.cornerRadius = h / 2
+            v.layer.cornerRadius = trackH / 2
             v.clipsToBounds = true
             return v
         }
-        if reused && (abs(track.bounds.size.width - w) > 1e-4 || abs(track.bounds.size.height - h) > 1e-4) {
-            track.frame = CGRect(origin: track.frame.origin, size: size)
+        if !trackReused {
+            track.layer.cornerRadius = trackH / 2
+            track.clipsToBounds = true
         }
-        let ratio = value.map { max(0, min(1, $0 / max(0.0001, total))) } ?? 0.5
-        let fillRect = CGRect(x: 0, y: 0, width: w * CGFloat(ratio), height: h)
+        track.backgroundColor = isDark
+            ? UIColor(white: 1.0, alpha: 0.22)
+            : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.20)
+        _setFrameIfChanged(track, to: CGRect(origin: .zero, size: CGSize(width: w, height: trackH)))
+
+        let fillW = max(0, min(w, w * CGFloat(ratio)))
+        let fillRect = CGRect(x: 0, y: 0, width: fillW, height: trackH)
         let (fill, fillReused) = context.reuseOrCreateView(
             for: context.structuralID.child("ProgressFill"),
             as: UIView.self
         ) {
             let v = UIView(frame: fillRect)
             v.backgroundColor = context.tintColor
+            v.layer.cornerRadius = trackH / 2
             return v
         }
         _setFrameIfChanged(fill, to: fillRect)
+        fill.layer.cornerRadius = trackH / 2
         if !fillReused || fill.backgroundColor != context.tintColor {
             fill.backgroundColor = context.tintColor
         }
         _reconcileSubviews(of: track, desired: [fill])
-        return _RenderedNode(view: track, size: size)
+
+        guard let labelNode else {
+            return _RenderedNode(view: track, size: CGSize(width: w, height: trackH), expandsWidth: true)
+        }
+
+        let spacing: CGFloat = 6
+        let totalW = max(w, labelNode.size.width)
+        let totalH = labelNode.size.height + spacing + trackH
+        let size = CGSize(width: totalW, height: totalH)
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: size))
+            v.backgroundColor = .clear
+            return v
+        }
+        if reused && (abs(container.bounds.size.width - totalW) > 1e-4 || abs(container.bounds.size.height - totalH) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: size)
+        }
+        _setFrameIfChanged(labelNode.view, to: CGRect(x: 0, y: 0, width: labelNode.size.width, height: labelNode.size.height))
+        _setFrameIfChanged(track, to: CGRect(x: 0, y: labelNode.size.height + spacing, width: totalW, height: trackH))
+        let adjustedFillRect = CGRect(x: 0, y: 0, width: max(0, min(totalW, totalW * CGFloat(ratio))), height: trackH)
+        _setFrameIfChanged(fill, to: adjustedFillRect)
+        _reconcileSubviews(of: container, desired: [labelNode.view, track])
+        return _RenderedNode(view: container, size: size, expandsWidth: true)
     }
 }
 
@@ -2802,6 +3647,14 @@ extension _ContextModifierView: _OpenPeachPrimitiveRenderable {
         var next = context
         mutateContext(&next)
         return _renderAnyView(content, context: next)
+    }
+}
+
+extension _TaggedView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var node = _renderAnyView(content, context: context.child("tag"))
+        node.tagValue = AnyHashable(tagValue)
+        return node
     }
 }
 

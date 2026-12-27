@@ -356,9 +356,10 @@ public extension View {
         return self
     }
 
-    func buttonBorderShape(_ shape: ButtonBorderShape) -> Self {
-        _ = shape
-        return self
+    func buttonBorderShape(_ shape: ButtonBorderShape) -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.buttonBorderShape = shape
+        }
     }
 
     func onSubmit(of triggers: SubmitTriggers = .text, _ action: @escaping () -> Void) -> Self {
@@ -369,14 +370,17 @@ public extension View {
 
 public struct ButtonBorderShape: Equatable, Sendable {
     public let rawValue: String
-    private init(_ rawValue: String) { self.rawValue = rawValue }
+    public let cornerRadius: CGFloat?
+    private init(_ rawValue: String, cornerRadius: CGFloat? = nil) {
+        self.rawValue = rawValue
+        self.cornerRadius = cornerRadius
+    }
     public static let automatic = ButtonBorderShape("automatic")
     public static let capsule = ButtonBorderShape("capsule")
     public static let roundedRectangle = ButtonBorderShape("roundedRectangle")
     public static let circle = ButtonBorderShape("circle")
     public static func roundedRectangle(radius: CGFloat) -> ButtonBorderShape {
-        _ = radius
-        return ButtonBorderShape("roundedRectangle")
+        ButtonBorderShape("roundedRectangle", cornerRadius: radius)
     }
 }
 
