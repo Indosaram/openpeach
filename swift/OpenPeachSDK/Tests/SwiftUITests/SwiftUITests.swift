@@ -514,13 +514,13 @@ final class SwiftUITests: XCTestCase {
         func sheetFrame(in hostVC: UIHostingController<SheetHost>) -> CGRect? {
             let label = findAllSubviews(ofType: UILabel.self, in: hostVC.view).first { $0.text == "Sheet" }
             var view = label?.superview
-            while let current = view, current.layer.cornerRadius != 28 { view = current.superview }
+            while let current = view, current.layer.cornerRadius != 34 && current.layer.cornerRadius != 28 { view = current.superview }
             return view?.frame
         }
 
         let medium = host([.medium, .large])
-        XCTAssertEqual(sheetFrame(in: medium), CGRect(x: 0, y: 400, width: 390, height: 400))
-        let grabbers = findAllSubviews(ofType: UIView.self, in: medium.view).filter { $0.bounds.size == CGSize(width: 36, height: 5) }
+        XCTAssertEqual(sheetFrame(in: medium), CGRect(x: 8, y: 378, width: 374, height: 414))
+        let grabbers = findAllSubviews(ofType: UIView.self, in: medium.view).filter { $0.bounds.size == CGSize(width: 57, height: 4) }
         XCTAssertEqual(grabbers.count, 1)
 
         let dimming = findAllSubviews(ofType: _OpenPeachInteractiveView.self, in: medium.view)
@@ -534,11 +534,11 @@ final class SwiftUITests: XCTestCase {
         XCTAssertTrue(texts.contains("Dismissed"))
         XCTAssertFalse(texts.contains("Sheet"))
 
-        XCTAssertEqual(sheetFrame(in: host([.height(250)])), CGRect(x: 0, y: 550, width: 390, height: 250))
+        XCTAssertEqual(sheetFrame(in: host([.height(250)])), CGRect(x: 8, y: 528, width: 374, height: 264))
 
         let full = host(nil)
         XCTAssertEqual(sheetFrame(in: full), CGRect(x: 0, y: 0, width: 390, height: 800))
-        XCTAssertTrue(findAllSubviews(ofType: UIView.self, in: full.view).allSatisfy { $0.bounds.size != CGSize(width: 36, height: 5) })
+        XCTAssertTrue(findAllSubviews(ofType: UIView.self, in: full.view).allSatisfy { $0.bounds.size != CGSize(width: 57, height: 4) })
     }
 
     func testNestedSheetInsideDetentSheetIsPresentedOnce() {

@@ -641,16 +641,16 @@ final class CanvasRenderingTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(glassLayers.count, 3, "Expected .regular, .clear, and tinted .glassEffect layers")
         let hasRegularGlass = glassLayers.contains { layer in
-            abs(Double(layer.backdropBlurSigma) - 20.0) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.42) < 1e-4
+            abs(Double(layer.backdropBlurSigma) - 12.0) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.42) < 1e-4
         }
         let hasClearGlass = glassLayers.contains { layer in
-            abs(Double(layer.backdropBlurSigma) - 10.0) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.30) < 1e-4
+            abs(Double(layer.backdropBlurSigma) - 6.0) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.30) < 1e-4
         }
         XCTAssertTrue(hasRegularGlass)
         XCTAssertTrue(hasClearGlass)
         XCTAssertGreaterThanOrEqual(materialLayers.count, 6, "Expected all 6 Material styles to emit backdrop blur + tint")
         let materialSigmas = Set(materialLayers.map { Int($0.backdropBlurSigma.rounded()) })
-        for expectedSigma in [12, 16, 22, 24, 28, 34] {
+        for expectedSigma in [12, 24, 26, 28, 30] {
             XCTAssertTrue(materialSigmas.contains(expectedSigma), "Missing Material sigma \(expectedSigma)")
         }
         XCTAssertGreaterThanOrEqual(blurOnlyLayers.count, 1, "Expected .blur(radius: 14) to emit backdropBlurSigma = 14")

@@ -155,8 +155,10 @@ export function commitTextToSceneText(text: CommitText): SceneText {
     style.color = firstMapped.color;
     if (firstMapped.fontFamily !== undefined) style.fontFamily = firstMapped.fontFamily;
     if (firstMapped.letterSpacing !== undefined) style.letterSpacing = firstMapped.letterSpacing;
+    if (firstMapped.fontTraits !== undefined) style.fontTraits = firstMapped.fontTraits;
     const lineHeight = paragraphLineHeight(text, first.fontSize, first.fontFamily.length === 0);
     if (lineHeight !== undefined) style.lineHeight = lineHeight;
+    if (text.lineSpacing > 0) style.lineSpacing = text.lineSpacing;
   }
   if (runs.length > 1 && firstMapped && runs.some((r) => runHasRichDifference(r, firstMapped))) {
     style.textRuns = runs;

@@ -2560,6 +2560,43 @@ struct op_compositor {
                 visual_changed = true;
                 break;
               }
+              case OP_FIELD_LINEAR_GRADIENT: {
+                if (value_type != OP_VT_BYTES) return OP_COMP_ERR_INVALID_COMMIT;
+                std::vector<uint8_t> bytes;
+                if (!rec.readBytes(bytes)) return OP_COMP_ERR_INVALID_COMMIT;
+                if (bytes.empty()) {
+                  node->gradient.enabled = false;
+                  node->gradient.colors.clear();
+                  node->gradient.positions.clear();
+                } else {
+                  openpeach::BinaryReader gr(bytes.data(), bytes.size());
+                  double x0 = 0, y0 = 0, x1 = 0, y1 = 1;
+                  uint32_t count = 0;
+                  if (!gr.readF64(x0) || !gr.readF64(y0) || !gr.readF64(x1) || !gr.readF64(y1) ||
+                      !gr.readU32(count) || count > 64) {
+                    return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  node->gradient.x0 = static_cast<float>(x0);
+                  node->gradient.y0 = static_cast<float>(y0);
+                  node->gradient.x1 = static_cast<float>(x1);
+                  node->gradient.y1 = static_cast<float>(y1);
+                  node->gradient.colors.clear();
+                  node->gradient.positions.clear();
+                  node->gradient.colors.reserve(count);
+                  node->gradient.positions.reserve(count);
+                  for (uint32_t gi = 0; gi < count; ++gi) {
+                    double loc = 0;
+                    openpeach::Rgba c;
+                    if (!gr.readF64(loc) || !gr.readColor(c)) return OP_COMP_ERR_INVALID_COMMIT;
+                    node->gradient.positions.push_back(static_cast<SkScalar>(loc));
+                    node->gradient.colors.push_back(c.toSkColor());
+                  }
+                  node->gradient.enabled = (count >= 2);
+                }
+                local_changed = true;
+                visual_changed = true;
+                break;
+              }
               default:
                 if (!rec.skipTypedValue(value_type)) return OP_COMP_ERR_INVALID_COMMIT;
                 break;
@@ -3630,6 +3667,32 @@ struct op_compositor {
     canvas->resetMatrix();
     SkPaint up_paint;
     up_paint.setAntiAlias(true);
+    const bool is_colored_tint =
+        node.backdrop_tint.a > 0.0 &&
+        (std::max({node.backdrop_tint.r, node.backdrop_tint.g, node.backdrop_tint.b}) -
+         std::min({node.backdrop_tint.r, node.backdrop_tint.g, node.backdrop_tint.b})) > 0.15;
+    const float sat_amount =
+        (std::isfinite(node.glass_specular_opacity) && node.glass_specular_opacity >= 0.35 &&
+         !is_colored_tint)
+            ? 1.8f
+            : ((!std::isfinite(node.glass_specular_opacity) || node.glass_specular_opacity <= 0.0) &&
+                       node.backdrop_blur_sigma >= 20.0
+                   ? 1.5f
+                   : 1.0f);
+    if (sat_amount > 1.001f) {
+      const float s = sat_amount;
+      constexpr float lr = 0.2126f;
+      constexpr float lg = 0.7152f;
+      constexpr float lb = 0.0722f;
+      const float inv = 1.0f - s;
+      const float sat_m[20] = {
+          inv * lr + s, inv * lg, inv * lb, 0, 0,
+          inv * lr, inv * lg + s, inv * lb, 0, 0,
+          inv * lr, inv * lg, inv * lb + s, 0, 0,
+          0, 0, 0, 1, 0,
+      };
+      up_paint.setColorFilter(SkColorFilters::Matrix(sat_m));
+    }
     canvas->drawImageRect(blurred_img, SkRect::Make(src_rect), linear_sampling, &up_paint);
     canvas->restore();
     return true;
@@ -3706,6 +3769,18 @@ struct op_compositor {
       } else {
         canvas->clipRect(rect, true);
       }
+      const bool is_colored_tint =
+          has_backdrop_tint &&
+          (std::max({node.backdrop_tint.r, node.backdrop_tint.g, node.backdrop_tint.b}) -
+               std::min({node.backdrop_tint.r, node.backdrop_tint.g, node.backdrop_tint.b}) >
+           0.15);
+      const bool is_light_glass_tint =
+          !is_colored_tint && has_backdrop_tint &&
+          node.backdrop_tint.r > 0.9 && node.backdrop_tint.g > 0.9 &&
+          node.backdrop_tint.b > 0.9 && node.backdrop_tint.a >= 0.4;
+      const bool is_clear_glass =
+          has_glass_specular && node.glass_specular_opacity <= 0.32 &&
+          (!has_backdrop_tint || node.backdrop_tint.a < 0.25);
       if (has_backdrop_blur) {
         if (!drawCpuDownsampledBackdropBlur(canvas, node, rit->second, child_on_root_surface)) {
           sk_sp<SkImageFilter> blur = SkImageFilters::Blur(
@@ -3713,7 +3788,28 @@ struct op_compositor {
               static_cast<SkScalar>(node.backdrop_blur_sigma),
               SkTileMode::kClamp,
               nullptr);
-          SkCanvas::SaveLayerRec slr(&rect, nullptr, blur.get(), 0);
+          sk_sp<SkImageFilter> backdrop_filter = blur;
+          const float sat_amount =
+              (has_glass_specular && node.glass_specular_opacity >= 0.35 && !is_colored_tint)
+                  ? 1.8f
+                  : ((!has_glass_specular && node.backdrop_blur_sigma >= 20.0) ? 1.5f : 1.0f);
+          if (sat_amount > 1.001f) {
+            const float s = sat_amount;
+            const float rw = 0.2126f * (1.0f - s);
+            const float gw = 0.7152f * (1.0f - s);
+            const float bw = 0.0722f * (1.0f - s);
+            const float sat_matrix[20] = {
+                rw + s, gw, bw, 0.0f, 0.0f,
+                rw, gw + s, bw, 0.0f, 0.0f,
+                rw, gw, bw + s, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+            };
+            sk_sp<SkColorFilter> sat_cf = SkColorFilters::Matrix(sat_matrix);
+            if (sat_cf) {
+              backdrop_filter = SkImageFilters::ColorFilter(std::move(sat_cf), std::move(blur));
+            }
+          }
+          SkCanvas::SaveLayerRec slr(&rect, nullptr, backdrop_filter.get(), 0);
           canvas->saveLayer(slr);
           canvas->restore();
         }
@@ -3724,6 +3820,14 @@ struct op_compositor {
         tint_paint.setAntiAlias(true);
         tint_paint.setStyle(SkPaint::kFill_Style);
         tint_paint.setColor(node.backdrop_tint.toSkColor());
+        const bool is_clear_white_glass =
+            is_clear_glass &&
+            node.backdrop_tint.r >= 0.98 &&
+            node.backdrop_tint.g >= 0.98 &&
+            node.backdrop_tint.b >= 0.98;
+        if (is_clear_white_glass) {
+          tint_paint.setBlendMode(SkBlendMode::kPlus);
+        }
         if (node.corner_radius > 0.0) {
           canvas->drawRRect(rrect, tint_paint);
         } else {
@@ -3732,29 +3836,50 @@ struct op_compositor {
       }
 
       if (has_glass_specular) {
-        const float spec_top =
+        const float raw_spec =
             static_cast<float>(std::clamp(node.glass_specular_opacity, 0.0, 1.0));
-        const float spec_mid =
-            static_cast<float>(std::clamp(spec_top * (0.06 / 0.42), 0.0, 1.0));
-        const float spec_bot =
-            static_cast<float>(std::clamp(spec_top * (0.14 / 0.42), 0.0, 1.0));
+        const float edge_top = is_light_glass_tint
+            ? 0.13f
+            : is_clear_glass
+                ? std::clamp(raw_spec * 0.38f, 0.0f, 0.45f)
+                : is_colored_tint
+                    ? std::clamp(raw_spec * 0.36f, 0.0f, 0.45f)
+                    : std::clamp(raw_spec * 0.42f, 0.0f, 0.45f);
+        const float inner_top =
+            is_light_glass_tint ? 0.05f : std::clamp(raw_spec * 0.08f, 0.0f, 0.15f);
+        const float inner_bot =
+            is_light_glass_tint ? 0.05f : std::clamp(raw_spec * 0.04f, 0.0f, 0.15f);
+        const float edge_bot = is_light_glass_tint
+            ? 0.13f
+            : is_clear_glass
+                ? std::clamp(raw_spec * 0.38f, 0.0f, 0.45f)
+                : is_colored_tint
+                    ? std::clamp(raw_spec * 0.34f, 0.0f, 0.45f)
+                    : std::clamp(raw_spec * 0.35f, 0.0f, 0.45f);
+        const SkScalar top_stop = is_light_glass_tint
+            ? std::min(0.12f, 1.6f / std::max(1.0f, rect.height()))
+            : std::min(0.16f, 3.0f / std::max(1.0f, rect.height()));
+        const SkScalar bot_stop = 1.0f - top_stop;
         const SkPoint pts[2] = {
             SkPoint::Make(0.0f, 0.0f),
             SkPoint::Make(0.0f, rect.height()),
         };
-        const SkColor4f sheen_colors[3] = {
-            SkColor4f{1.0f, 1.0f, 1.0f, spec_top},
-            SkColor4f{1.0f, 1.0f, 1.0f, spec_mid},
-            SkColor4f{1.0f, 1.0f, 1.0f, spec_bot},
+        const SkColor4f sheen_colors[5] = {
+            SkColor4f{edge_top, edge_top, edge_top, 1.0f},
+            SkColor4f{inner_top, inner_top, inner_top, 1.0f},
+            SkColor4f{0.0f, 0.0f, 0.0f, 1.0f},
+            SkColor4f{inner_bot, inner_bot, inner_bot, 1.0f},
+            SkColor4f{edge_bot, edge_bot, edge_bot, 1.0f},
         };
-        const SkScalar sheen_pos[3] = {0.0f, 0.38f, 1.0f};
+        const SkScalar sheen_pos[5] = {0.0f, top_stop, 0.45f, bot_stop, 1.0f};
         sk_sp<SkShader> sheen = SkGradientShader::MakeLinear(
-            pts, sheen_colors, SkColorSpace::MakeSRGB(), sheen_pos, 3, SkTileMode::kClamp);
+            pts, sheen_colors, SkColorSpace::MakeSRGB(), sheen_pos, 5, SkTileMode::kClamp);
         if (sheen) {
           SkPaint sheen_paint;
           sheen_paint.setAntiAlias(true);
           sheen_paint.setStyle(SkPaint::kFill_Style);
           sheen_paint.setShader(std::move(sheen));
+          sheen_paint.setBlendMode(SkBlendMode::kColorDodge);
           if (node.corner_radius > 0.0) {
             canvas->drawRRect(rrect, sheen_paint);
           } else {
@@ -3766,7 +3891,7 @@ struct op_compositor {
       if (has_glass_specular) {
         const SkScalar rim_w = (node.border_width > 0.0)
             ? static_cast<SkScalar>(node.border_width)
-            : 0.75f;
+            : (is_clear_glass ? 0.62f : 0.75f);
         const SkScalar inset = rim_w * 0.5f;
         const SkRect rim_rect = SkRect::MakeLTRB(
             inset,
@@ -3780,8 +3905,42 @@ struct op_compositor {
         if (node.border_color.a > 0.0) {
           rim_paint.setColor(node.border_color.toSkColor());
         } else {
-          rim_paint.setColor4f(
-              SkColor4f{1.0f, 1.0f, 1.0f, 0.78f}, SkColorSpace::MakeSRGB().get());
+          const float rim_dodge = is_clear_glass
+              ? 0.52f
+              : is_light_glass_tint
+                  ? 0.06f
+                  : is_colored_tint
+                      ? 0.14f
+                      : (node.glass_specular_opacity >= 0.35 ? 0.16f : 0.08f);
+          const float clamped_r = static_cast<float>(
+              std::min(std::max(0.0, node.corner_radius),
+                       std::min(static_cast<double>(rect.width()), static_cast<double>(rect.height())) * 0.5));
+          const SkScalar edge_band = is_clear_glass
+              ? std::clamp(
+                    (std::max(clamped_r, 12.0f) * 0.45f) / std::max(1.0f, rect.height()),
+                    0.06f,
+                    0.28f)
+              : std::clamp(
+                    (std::max(clamped_r, 12.0f) * 0.35f) / std::max(1.0f, rect.height()),
+                    0.03f,
+                    0.22f);
+          const SkPoint rim_pts[2] = {
+              SkPoint::Make(0.0f, 0.0f),
+              SkPoint::Make(0.0f, rect.height()),
+          };
+          const SkColor4f rim_colors[4] = {
+              SkColor4f{rim_dodge, rim_dodge, rim_dodge, 1.0f},
+              SkColor4f{0.0f, 0.0f, 0.0f, 0.0f},
+              SkColor4f{0.0f, 0.0f, 0.0f, 0.0f},
+              SkColor4f{rim_dodge, rim_dodge, rim_dodge, 1.0f},
+          };
+          const SkScalar rim_pos[4] = {0.0f, edge_band, 1.0f - edge_band, 1.0f};
+          sk_sp<SkShader> rim_shader = SkGradientShader::MakeLinear(
+              rim_pts, rim_colors, SkColorSpace::MakeSRGB(), rim_pos, 4, SkTileMode::kClamp);
+          if (rim_shader) {
+            rim_paint.setShader(std::move(rim_shader));
+          }
+          rim_paint.setBlendMode(SkBlendMode::kColorDodge);
         }
         if (node.corner_radius > 0.0) {
           SkRRect rim_rrect = rrect;
@@ -3792,6 +3951,38 @@ struct op_compositor {
         }
       }
       canvas->restore();
+
+      // Subtle outer dark contact rim along Liquid Glass edges (outside clip, fading on top/bottom)
+      if (has_glass_specular && !is_light_glass_tint && node.corner_radius > 0.0) {
+        const SkScalar outer_w = 0.67f;
+        const SkScalar outset = outer_w * 0.5f;
+        SkPaint outer_paint;
+        outer_paint.setAntiAlias(true);
+        outer_paint.setStyle(SkPaint::kStroke_Style);
+        outer_paint.setStrokeWidth(outer_w);
+        const SkPoint outer_pts[2] = {
+            SkPoint::Make(0.0f, 0.0f),
+            SkPoint::Make(0.0f, rect.height()),
+        };
+        const SkColor4f outer_colors[4] = {
+            SkColor4f{0.0f, 0.0f, 0.0f, 0.0f},
+            SkColor4f{0.0f, 0.0f, 0.0f, 0.58f},
+            SkColor4f{0.0f, 0.0f, 0.0f, 0.58f},
+            SkColor4f{0.0f, 0.0f, 0.0f, 0.0f},
+        };
+        const SkScalar outer_pos[4] = {0.0f, 0.18f, 0.82f, 1.0f};
+        sk_sp<SkShader> outer_shader = SkGradientShader::MakeLinear(
+            outer_pts, outer_colors, SkColorSpace::MakeSRGB(), outer_pos, 4, SkTileMode::kClamp);
+        if (outer_shader) {
+          outer_paint.setShader(std::move(outer_shader));
+        }
+        canvas->save();
+        canvas->clipRRect(rrect, SkClipOp::kDifference, true);
+        SkRRect outer_rrect = rrect;
+        outer_rrect.outset(outset, outset);
+        canvas->drawRRect(outer_rrect, outer_paint);
+        canvas->restore();
+      }
     }
 
     // Invariant 6: Local-space SkPicture caching (transform/opacity independent)

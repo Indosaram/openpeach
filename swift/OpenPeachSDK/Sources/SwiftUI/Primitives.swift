@@ -7,11 +7,23 @@ import UIKit
 
 public struct Text: View {
     public typealias Body = Never
+    internal struct _Run {
+        var content: String
+        var fontOverride: Font?
+        var foregroundColorOverride: UIColor?
+        var isBold: Bool = false
+        var isItalic: Bool = false
+        var isMonospacedDigit: Bool = false
+        var tracking: CGFloat?
+    }
     public let content: String
     internal var fontOverride: Font?
     internal var foregroundColorOverride: UIColor?
     internal var isBold: Bool = false
     internal var isItalic: Bool = false
+    internal var isMonospacedDigit: Bool = false
+    internal var trackingValue: CGFloat?
+    internal var runs: [_Run]?
 
     public init(_ content: String) {
         self.content = content
@@ -106,17 +118,21 @@ public struct Text: View {
     }
 
     public func monospacedDigit() -> Text {
-        self
+        var copy = self
+        copy.isMonospacedDigit = true
+        return copy
     }
 
     public func kerning(_ kerning: CGFloat) -> Text {
-        _ = kerning
-        return self
+        var copy = self
+        copy.trackingValue = kerning
+        return copy
     }
 
     public func tracking(_ tracking: CGFloat) -> Text {
-        _ = tracking
-        return self
+        var copy = self
+        copy.trackingValue = tracking
+        return copy
     }
 
     public func underline(_ active: Bool = true, color: Color? = nil) -> Text {
@@ -129,12 +145,33 @@ public struct Text: View {
         return self
     }
 
+    internal func _resolvedRuns() -> [_Run] {
+        if let runs {
+            return runs.map { run in
+                var r = run
+                if r.fontOverride == nil { r.fontOverride = fontOverride }
+                if r.foregroundColorOverride == nil { r.foregroundColorOverride = foregroundColorOverride }
+                if isBold { r.isBold = true }
+                if isItalic { r.isItalic = true }
+                if isMonospacedDigit { r.isMonospacedDigit = true }
+                if r.tracking == nil { r.tracking = trackingValue }
+                return r
+            }
+        }
+        return [_Run(
+            content: content,
+            fontOverride: fontOverride,
+            foregroundColorOverride: foregroundColorOverride,
+            isBold: isBold,
+            isItalic: isItalic,
+            isMonospacedDigit: isMonospacedDigit,
+            tracking: trackingValue
+        )]
+    }
+
     public static func + (lhs: Text, rhs: Text) -> Text {
         var combined = Text(lhs.content + rhs.content)
-        combined.fontOverride = lhs.fontOverride ?? rhs.fontOverride
-        combined.foregroundColorOverride = lhs.foregroundColorOverride ?? rhs.foregroundColorOverride
-        combined.isBold = lhs.isBold || rhs.isBold
-        combined.isItalic = lhs.isItalic || rhs.isItalic
+        combined.runs = lhs._resolvedRuns() + rhs._resolvedRuns()
         return combined
     }
 }
@@ -1292,7 +1329,7 @@ public struct Label<Title: View, Icon: View>: View, _LabelExtractable {
     }
 
     public var body: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             icon
             title
         }

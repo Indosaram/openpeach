@@ -93,6 +93,7 @@ export const OP_FIELD = {
   GLASS_SPECULAR_OPACITY: { id: 28, type: OP_VT.F64 },
   SYMBOL_RENDERING_MODE: { id: 29, type: OP_VT.U32 },
   FOREGROUND_PALETTE: { id: 30, type: OP_VT.BYTES },
+  LINEAR_GRADIENT: { id: 31, type: OP_VT.BYTES },
 } as const satisfies Record<string, { id: number; type: OpValueType }>;
 export type OpFieldName = keyof typeof OP_FIELD;
 
@@ -1194,6 +1195,46 @@ export function decodeColorPalette(bytes: Uint8Array): Rgba[] {
   }
   if (r.offset !== bytes.length) throw new CommitFormatError('trailing bytes after foreground palette', r.offset);
   return colors;
+}
+
+export interface CommitLinearGradient {
+  start: [number, number];
+  end: [number, number];
+  colors: Rgba[];
+  stops: number[];
+}
+
+/** Encodes a linear gradient payload for OP_FIELD.LINEAR_GRADIENT. */
+export function encodeLinearGradient(grad: CommitLinearGradient): Uint8Array {
+  const w = new ByteWriter();
+  w.f64(grad.start[0]);
+  w.f64(grad.start[1]);
+  w.f64(grad.end[0]);
+  w.f64(grad.end[1]);
+  w.u32(grad.colors.length);
+  for (let i = 0; i < grad.colors.length; i++) {
+    w.f64(grad.stops[i] ?? (grad.colors.length > 1 ? i / (grad.colors.length - 1) : 0));
+    writeQuad(w, grad.colors[i]!);
+  }
+  return w.finish();
+}
+
+/** Decodes an OP_FIELD.LINEAR_GRADIENT bytes payload. */
+export function decodeLinearGradient(bytes: Uint8Array): CommitLinearGradient {
+  const r = new ByteReader(bytes, 0, bytes.length);
+  const x0 = r.f64();
+  const y0 = r.f64();
+  const x1 = r.f64();
+  const y1 = r.f64();
+  const count = r.u32();
+  const colors: Rgba[] = [];
+  const stops: number[] = [];
+  for (let i = 0; i < count; i++) {
+    stops.push(r.f64());
+    colors.push(readQuad(r));
+  }
+  if (r.offset !== bytes.length) throw new CommitFormatError('trailing bytes after linear gradient', r.offset);
+  return { start: [x0, y0], end: [x1, y1], colors, stops };
 }
 
 // ---------------------------------------------------------------------------------------------

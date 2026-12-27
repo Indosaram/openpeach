@@ -1545,6 +1545,8 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
   const specTop = Number.isFinite(rawSpec) ? Math.min(1, Math.max(0, rawSpec)) : 0;
 
   let blurFilter = null;
+  let satColorFilter = null;
+  let backdropFilter = null;
   let tintPaint = null;
   let specShader = null;
   let specPaint = null;
@@ -1557,45 +1559,107 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
       skCanvas.clipRect(rect, ck.ClipOp.Intersect, true);
     }
 
-    if (sigma > 0) {
-      blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
-      skCanvas.saveLayer(undefined, rect, blurFilter, 0);
-      skCanvas.restore();
-    }
-
     const tintSource =
       st.backdropTint ??
       cfg.tintColor ??
       (hasWireFields ? undefined : st.backgroundColor ?? 'rgba(255, 255, 255, 0.35)');
-    if (tintSource) {
-      const tintRgba = parseColorToRGBA(tintSource, [1, 1, 1, 0.35]);
-      if (tintRgba[3] > 0) {
-        tintPaint = new ck.Paint();
-        tintPaint.setAntiAlias(true);
-        tintPaint.setStyle(ck.PaintStyle.Fill);
-        tintPaint.setColor(skiaColor(ck, tintSource, [1, 1, 1, 0.35]));
-        if (clampedR > 0) {
-          skCanvas.drawRRect(rrect, tintPaint);
-        } else {
-          skCanvas.drawRect(rect, tintPaint);
-        }
+    const tintRgba = tintSource ? parseColorToRGBA(tintSource, [1, 1, 1, 0.35]) : null;
+    const isColoredTint = Boolean(
+      tintRgba &&
+        Math.max(tintRgba[0], tintRgba[1], tintRgba[2]) -
+          Math.min(tintRgba[0], tintRgba[1], tintRgba[2]) >
+          0.15
+    );
+    const isClearGlass = specTop > 0 && specTop <= 0.32 && (!tintRgba || tintRgba[3] < 0.25);
+    const isLightGlassTint = Boolean(
+      !isColoredTint &&
+        tintRgba &&
+        tintRgba[0] > 0.9 &&
+        tintRgba[1] > 0.9 &&
+        tintRgba[2] > 0.9 &&
+        tintRgba[3] >= 0.4
+    );
+    if (sigma > 0) {
+      blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
+      const satAmount =
+        specTop >= 0.35 && !isColoredTint ? 1.8 : specTop === 0 && sigma >= 20 ? 1.5 : 1.0;
+      if (satAmount > 1.001) {
+        const s = satAmount;
+        const lr = 0.2126;
+        const lg = 0.7152;
+        const lb = 0.0722;
+        const inv = 1 - s;
+        satColorFilter = ck.ColorFilter.MakeMatrix([
+          inv * lr + s, inv * lg, inv * lb, 0, 0,
+          inv * lr, inv * lg + s, inv * lb, 0, 0,
+          inv * lr, inv * lg, inv * lb + s, 0, 0,
+          0, 0, 0, 1, 0,
+        ]);
+        backdropFilter = ck.ImageFilter.MakeColorFilter(satColorFilter, blurFilter);
+      }
+      skCanvas.saveLayer(undefined, rect, backdropFilter || blurFilter, 0);
+      skCanvas.restore();
+    }
+
+    if (tintSource && tintRgba && tintRgba[3] > 0) {
+      tintPaint = new ck.Paint();
+      tintPaint.setAntiAlias(true);
+      tintPaint.setStyle(ck.PaintStyle.Fill);
+      tintPaint.setColor(skiaColor(ck, tintSource, [1, 1, 1, 0.35]));
+      const isClearWhiteGlass =
+        isClearGlass &&
+        tintRgba[0] >= 0.98 &&
+        tintRgba[1] >= 0.98 &&
+        tintRgba[2] >= 0.98;
+      if (isClearWhiteGlass) {
+        tintPaint.setBlendMode(ck.BlendMode.Plus);
+      }
+      if (clampedR > 0) {
+        skCanvas.drawRRect(rrect, tintPaint);
+      } else {
+        skCanvas.drawRect(rect, tintPaint);
       }
     }
 
     if (specTop > 0) {
-      const specMid = Math.min(1, Math.max(0, specTop * (0.06 / 0.42)));
-      const specBot = Math.min(1, Math.max(0, specTop * (0.14 / 0.42)));
+      const edgeTop = isLightGlassTint
+        ? 0.13
+        : isClearGlass
+          ? Math.min(0.45, Math.max(0, specTop * 0.38))
+          : isColoredTint
+            ? Math.min(0.45, Math.max(0, specTop * 0.36))
+            : Math.min(0.45, Math.max(0, specTop * 0.42));
+      const innerTop = isLightGlassTint ? 0.05 : Math.min(0.15, Math.max(0, specTop * 0.08));
+      const innerBot = isLightGlassTint ? 0.05 : Math.min(0.15, Math.max(0, specTop * 0.04));
+      const edgeBot = isLightGlassTint
+        ? 0.13
+        : isClearGlass
+          ? Math.min(0.45, Math.max(0, specTop * 0.38))
+          : isColoredTint
+            ? Math.min(0.45, Math.max(0, specTop * 0.34))
+            : Math.min(0.45, Math.max(0, specTop * 0.35));
+      const topStop = isLightGlassTint
+        ? Math.min(0.12, 1.6 / Math.max(1, h))
+        : Math.min(0.16, 3.0 / Math.max(1, h));
+      const botStop = 1 - topStop;
       specShader = ck.Shader.MakeLinearGradient(
         [0, 0],
         [0, h],
-        [ck.Color4f(1, 1, 1, specTop), ck.Color4f(1, 1, 1, specMid), ck.Color4f(1, 1, 1, specBot)],
-        [0, 0.38, 1],
+        [
+          ck.Color4f(edgeTop, edgeTop, edgeTop, 1),
+          ck.Color4f(innerTop, innerTop, innerTop, 1),
+          ck.Color4f(0, 0, 0, 1),
+          ck.Color4f(innerBot, innerBot, innerBot, 1),
+          ck.Color4f(edgeBot, edgeBot, edgeBot, 1),
+        ],
+        [0, topStop, 0.45, botStop, 1],
         ck.TileMode.Clamp
       );
       specPaint = new ck.Paint();
       specPaint.setAntiAlias(true);
       specPaint.setStyle(ck.PaintStyle.Fill);
       specPaint.setShader(specShader);
+      specPaint.setBlendMode(ck.BlendMode.ColorDodge);
       if (clampedR > 0) {
         skCanvas.drawRRect(rrect, specPaint);
       } else {
@@ -1604,7 +1668,8 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
     }
 
     if (specTop > 0 || Boolean(cfg.borderHighlight)) {
-      const rimW = st.borderWidth && st.borderWidth > 0 ? st.borderWidth : 0.75;
+      const rimW =
+        st.borderWidth && st.borderWidth > 0 ? st.borderWidth : isClearGlass ? 0.93 : 0.75;
       const inset = rimW / 2;
       const rimRect = ck.LTRBRect(inset, inset, Math.max(inset, w - inset), Math.max(inset, h - inset));
       rimPaint = new ck.Paint();
@@ -1613,19 +1678,91 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
       rimPaint.setStrokeWidth(rimW);
       const explicitBorder =
         st.borderColor && parseColorToRGBA(st.borderColor, [0, 0, 0, 0])[3] > 0 ? st.borderColor : undefined;
-      rimPaint.setColor(
-        skiaColor(ck, cfg.borderHighlight ?? explicitBorder ?? 'rgba(255, 255, 255, 0.78)', [1, 1, 1, 0.78])
-      );
-      if (clampedR > 0) {
-        const rimRRect = ck.RRectXY(rimRect, Math.max(0, clampedR - inset), Math.max(0, clampedR - inset));
-        skCanvas.drawRRect(rimRRect, rimPaint);
+      let rimShader = null;
+      if (!cfg.borderHighlight && !explicitBorder) {
+        const rimDodge = isClearGlass
+          ? 0.46
+          : isLightGlassTint
+            ? 0.06
+            : isColoredTint
+              ? 0.14
+              : specTop >= 0.35
+                ? 0.16
+                : 0.08;
+        const edgeBand = isClearGlass
+          ? Math.min(0.28, Math.max(0.06, (Math.max(clampedR, 12) * 0.45) / Math.max(1, h)))
+          : Math.min(0.22, Math.max(0.03, (Math.max(clampedR, 12) * 0.35) / Math.max(1, h)));
+        rimShader = ck.Shader.MakeLinearGradient(
+          [0, 0],
+          [0, h],
+          [
+            ck.Color4f(rimDodge, rimDodge, rimDodge, 1),
+            ck.Color4f(0, 0, 0, 0),
+            ck.Color4f(0, 0, 0, 0),
+            ck.Color4f(rimDodge, rimDodge, rimDodge, 1),
+          ],
+          [0, edgeBand, 1 - edgeBand, 1],
+          ck.TileMode.Clamp
+        );
+        rimPaint.setShader(rimShader);
+        rimPaint.setBlendMode(ck.BlendMode.ColorDodge);
       } else {
-        skCanvas.drawRect(rimRect, rimPaint);
+        rimPaint.setColor(
+          skiaColor(
+            ck,
+            cfg.borderHighlight ?? explicitBorder ?? 'rgba(255, 255, 255, 0.08)',
+            [1, 1, 1, 0.08]
+          )
+        );
+      }
+      try {
+        if (clampedR > 0) {
+          const rimRRect = ck.RRectXY(rimRect, Math.max(0, clampedR - inset), Math.max(0, clampedR - inset));
+          skCanvas.drawRRect(rimRRect, rimPaint);
+        } else {
+          skCanvas.drawRect(rimRect, rimPaint);
+        }
+      } finally {
+        if (rimShader) rimShader.delete();
       }
     }
 
     skCanvas.restore();
+
+    if (specTop > 0 && !isLightGlassTint && clampedR > 0) {
+      const outerStrokeWidth = 0.67;
+      const outset = outerStrokeWidth * 0.5;
+      const outerPaint = new ck.Paint();
+      outerPaint.setAntiAlias(true);
+      outerPaint.setStyle(ck.PaintStyle.Stroke);
+      outerPaint.setStrokeWidth(outerStrokeWidth);
+      const outerShader = ck.Shader.MakeLinearGradient(
+        [0, 0],
+        [0, h],
+        [
+          ck.Color4f(0, 0, 0, 0),
+          ck.Color4f(0, 0, 0, 0.58),
+          ck.Color4f(0, 0, 0, 0.58),
+          ck.Color4f(0, 0, 0, 0),
+        ],
+        [0, 0.18, 0.82, 1],
+        ck.TileMode.Clamp
+      );
+      outerPaint.setShader(outerShader);
+      try {
+        skCanvas.save();
+        skCanvas.clipRRect(rrect, ck.ClipOp.Difference, true);
+        const outerRect = ck.LTRBRect(-outset, -outset, w + outset, h + outset);
+        skCanvas.drawRRect(ck.RRectXY(outerRect, clampedR + outset, clampedR + outset), outerPaint);
+        skCanvas.restore();
+      } finally {
+        outerShader.delete();
+        outerPaint.delete();
+      }
+    }
   } finally {
+    if (backdropFilter) backdropFilter.delete();
+    if (satColorFilter) satColorFilter.delete();
     if (blurFilter) blurFilter.delete();
     if (tintPaint) tintPaint.delete();
     if (specShader) specShader.delete();

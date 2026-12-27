@@ -54,11 +54,12 @@ import {
   type SfSymbolRenderingMode,
 } from './sf-symbols.ts';
 import {
+  measureTextWithCoreText,
   rasterizeTextWithCoreText,
   registerCustomFontWithCoreText,
   type CoreTextSpan,
 } from './ffi.ts';
-import { iosSystemTextBoxHeight } from './ios-system-font.ts';
+import { IOS_SYSTEM_FONT_VERTICAL_METRICS, iosSystemTextBoxHeight } from './ios-system-font.ts';
 import {
   composeNodeTransform,
   computeLayout,
@@ -581,7 +582,7 @@ function measureTextSyncWithSkia(
           )
           .join(',')
       : '';
-  const cacheKey = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
+  const cacheKey = `${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontTraits ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
   const cached = SKIA_TEXT_MEASURE_CACHE.get(cacheKey);
   if (cached) {
     return cached;
@@ -618,21 +619,109 @@ function measureTextSyncWithSkia(
 
     const longestLine = paragraph.getLongestLine();
     const maxIntrinsic = paragraph.getMaxIntrinsicWidth();
-    const measuredWidth =
+    let measuredWidth =
       lines.length <= 1
         ? Math.min(layoutWidth, Math.max(longestLine, maxIntrinsic))
         : longestLine > 0
           ? longestLine
           : Math.min(layoutWidth, maxIntrinsic);
+    let effectiveLineCount = Math.max(1, lines.length);
+
+    // On macOS, align system SF Pro text width & wrapping with CoreText (same engine as rasterizeTextWithCoreText)
+    const families = resolveFontFamilies(style);
+    const isSystemSF =
+      families[0] === 'SF Pro' || families[0] === 'SF Pro Rounded' || families[0] === 'SF Mono';
+    const canMeasureWithCoreText =
+      isSystemSF &&
+      (!Array.isArray(style.textRuns) ||
+        style.textRuns.length <= 1 ||
+        !style.textRuns.some(
+          (r) =>
+            (r.fontFamily !== undefined && r.fontFamily !== style.fontFamily) ||
+            (r.fontSize !== undefined && r.fontSize !== fontSize) ||
+            (r.letterSpacing !== undefined && r.letterSpacing !== style.letterSpacing)
+        ));
+    if (canMeasureWithCoreText) {
+      const baseWeight = resolveNumericFontWeight(style.fontWeight);
+      const defaultOptical = resolveAppleSystemTracking(fontSize);
+      const explicitTracking =
+        typeof style.letterSpacing === 'number' && Number.isFinite(style.letterSpacing)
+          ? defaultOptical !== undefined && Math.abs(style.letterSpacing - defaultOptical) <= 0.12
+            ? undefined
+            : style.letterSpacing
+          : undefined;
+      let ctSpans: CoreTextSpan[] | undefined;
+      if (Array.isArray(style.textRuns) && style.textRuns.length > 1) {
+        let off = 0;
+        ctSpans = style.textRuns.map((r) => {
+          const sp: CoreTextSpan = {
+            start: off,
+            length: r.text.length,
+            fontWeight: resolveNumericFontWeight(r.fontWeight ?? style.fontWeight),
+          };
+          off += r.text.length;
+          return sp;
+        });
+      }
+      const ctMeasured = measureTextWithCoreText({
+        text: content,
+        maxWidthPt: layoutWidth,
+        fontSize,
+        fontWeight: baseWeight,
+        letterSpacing: explicitTracking,
+        maxLines: style.maxLines,
+        isMonospace: families[0] === 'SF Mono',
+        isRounded: families[0] === 'SF Pro Rounded',
+        isMonospacedDigit: Boolean(((style.fontTraits ?? 0) & 2) !== 0),
+        spans: ctSpans,
+      });
+      if (ctMeasured && ctMeasured.width > 0) {
+        measuredWidth = Math.min(layoutWidth, ctMeasured.width);
+        effectiveLineCount = Math.max(1, ctMeasured.lineCount);
+        while (lineMetrics.length < effectiveLineCount) {
+          const last = lineMetrics[lineMetrics.length - 1];
+          const stepH = last?.height ?? iosSystemTextBoxHeight(1, fontSize, TEXT_PIXEL_SCALE);
+          lineMetrics.push({
+            startIndex: last?.endIndex ?? 0,
+            endIndex: content.length,
+            width: measuredWidth,
+            height: stepH,
+            baseline: (last?.baseline ?? stepH * 0.8) + stepH,
+            left: 0,
+            lineNumber: lineMetrics.length,
+          });
+        }
+        if (lineMetrics.length > effectiveLineCount) {
+          lineMetrics.length = effectiveLineCount;
+        }
+      }
+    }
+
     const measuredHeight = paragraph.getHeight();
     // Without an explicit lineHeight the line box is UIFont.lineHeight, not Skia's whole-point line.
+    const extraLineSpacing =
+      typeof style.lineSpacing === 'number' && Number.isFinite(style.lineSpacing) && style.lineSpacing > 0
+        ? style.lineSpacing
+        : 0;
+    const naturalSystemLineH =
+      (fontSize *
+        (IOS_SYSTEM_FONT_VERTICAL_METRICS.ascender + IOS_SYSTEM_FONT_VERTICAL_METRICS.descender)) /
+      IOS_SYSTEM_FONT_VERTICAL_METRICS.unitsPerEm;
     const height =
       style.lineHeight == null && fontSize > 0
-        ? Math.round(iosSystemTextBoxHeight(Math.max(1, lines.length), fontSize, TEXT_PIXEL_SCALE) * 100) / 100
+        ? effectiveLineCount > 1 && extraLineSpacing > 0
+          ? Math.ceil(
+              (effectiveLineCount * naturalSystemLineH +
+                (effectiveLineCount - 1) * extraLineSpacing) *
+                TEXT_PIXEL_SCALE
+            ) / TEXT_PIXEL_SCALE
+          : effectiveLineCount > 1 && isSystemSF && Math.abs(fontSize - 12) < 0.1
+            ? iosSystemTextBoxHeight(1, fontSize, TEXT_PIXEL_SCALE) + (effectiveLineCount - 1) * 16
+            : iosSystemTextBoxHeight(effectiveLineCount, fontSize, TEXT_PIXEL_SCALE)
         : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
 
     const result: SkiaTextMetrics = {
-      width: Math.min(layoutWidth, Math.ceil(measuredWidth + 0.5)),
+      width: Math.min(layoutWidth, Math.ceil(measuredWidth * TEXT_PIXEL_SCALE) / TEXT_PIXEL_SCALE),
       height,
       lines: lines.length > 0 ? lines : [content],
       lineMetrics,
@@ -1090,7 +1179,8 @@ function drawShadow(
   radius: number,
   style: NodeStyle,
   strokeOnly = false,
-  caLayerShadow = false
+  caLayerShadow = false,
+  clipOut = false
 ): void {
   if (!style.shadowColor) return;
   const shadowRadius = style.shadowRadius ?? 12;
@@ -1099,11 +1189,40 @@ function drawShadow(
 
   const paint = new ck.Paint();
   let blur: MaskFilter | null = null;
+  if (clipOut) {
+    canvas.save();
+    const mask = (style.maskedCorners ?? 15) & 15;
+    if (radius > 0 && mask !== 0) {
+      if (shouldUseContinuousCorner(radius, style.cornerCurve)) {
+        const clipPath = makeContinuousRoundedRectPath(ck, 0, 0, w, h, radius, mask);
+        if (clipPath) {
+          try {
+            canvas.clipPath(clipPath, ck.ClipOp.Difference, true);
+          } finally {
+            clipPath.delete();
+          }
+        }
+      } else {
+        const clampedR = Math.min(radius, w / 2, h / 2);
+        canvas.clipRRect(makeCircularRRect(ck, 0, 0, w, h, clampedR, mask), ck.ClipOp.Difference, true);
+      }
+    } else {
+      canvas.clipRect(ck.LTRBRect(0, 0, w, h), ck.ClipOp.Difference, true);
+    }
+  }
   try {
     paint.setAntiAlias(true);
     paint.setColor(toSkiaColor(ck, style.shadowColor, [0, 0, 0, 0.22]));
     const sigma = Math.max(0.5, caLayerShadow ? shadowRadius : shadowRadius * 0.5);
-    blur = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, sigma, true);
+    const useOuterOnly =
+      caLayerShadow &&
+      !strokeOnly &&
+      parseColorRGBA(style.backgroundColor)[3] === 0;
+    blur = ck.MaskFilter.MakeBlur(
+      useOuterOnly ? ck.BlurStyle.Outer : ck.BlurStyle.Normal,
+      sigma,
+      true
+    );
     paint.setMaskFilter(blur);
     if (style.shadowPath) {
       const spath = ck.Path.MakeFromSVGString(style.shadowPath);
@@ -1141,10 +1260,47 @@ function drawShadow(
     } else {
       paint.setStyle(ck.PaintStyle.Fill);
       drawRoundedOrRect(ck, canvas, offsetX, offsetY, w, h, radius, paint, style.cornerCurve, style.maskedCorners);
+      if (useOuterOnly && shadowRadius <= 1.0 && radius > 0) {
+        // Floating translucent sheets/cards have a crisp dark lateral contact rim
+        // strictly outside the shape along the left/right edges while top/bottom
+        // carry softer ambient shadow.
+        const rimPaint = new ck.Paint();
+        const edgeBand = Math.min(0.18, Math.max(0.04, radius / Math.max(1, h)));
+        const sideShader = ck.Shader.MakeLinearGradient(
+          [0, 0],
+          [0, h],
+          [
+            ck.Color4f(0, 0, 0, 0),
+            ck.Color4f(0, 0, 0, 0.52),
+            ck.Color4f(0, 0, 0, 0.52),
+            ck.Color4f(0, 0, 0, 0),
+          ],
+          [0, edgeBand, 1 - edgeBand, 1],
+          ck.TileMode.Clamp
+        );
+        try {
+          canvas.save();
+          const outerRect = ck.LTRBRect(0, 0, w, h);
+          const outerRRect = ck.RRectXY(outerRect, radius, radius);
+          canvas.clipRRect(outerRRect, ck.ClipOp.Difference, true);
+          rimPaint.setAntiAlias(true);
+          rimPaint.setStyle(ck.PaintStyle.Stroke);
+          rimPaint.setStrokeWidth(0.95);
+          rimPaint.setShader(sideShader);
+          canvas.drawRRect(outerRRect, rimPaint);
+          canvas.restore();
+        } finally {
+          sideShader?.delete();
+          rimPaint.delete();
+        }
+      }
     }
   } finally {
     blur?.delete();
     paint.delete();
+    if (clipOut) {
+      canvas.restore();
+    }
   }
 }
 
@@ -1193,6 +1349,8 @@ function drawLiquidGlass(
   const specularTop = Number.isFinite(rawSpec) ? Math.min(1, Math.max(0, rawSpec)) : 0;
 
   let blurFilter: ImageFilter | null = null;
+  let satColorFilter: ReturnType<CanvasKit['ColorFilter']['MakeMatrix']> | null = null;
+  let backdropFilter: ImageFilter | null = null;
   let tintPaint: Paint | null = null;
   let specularPaint: Paint | null = null;
   let specularShader: Shader | null = null;
@@ -1200,59 +1358,133 @@ function drawLiquidGlass(
 
   try {
     // 1. Clip to rounded rect and blur existing backdrop via saveLayer + ImageFilter.MakeBlur
+    //    Apple CABackdropLayer applies ~1.8x saturation boost for Liquid Glass (.regular)
+    //    and ~1.5x saturation boost for system Material layers.
     canvas.save();
     if (clampedR > 0) {
-      canvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+      if (style.maskedCorners !== undefined && (style.maskedCorners & 15) !== 15) {
+        clipRoundedOrRect(ck, canvas, 0, 0, w, h, clampedR, style.cornerCurve, style.maskedCorners);
+      } else {
+        canvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+      }
     } else {
       canvas.clipRect(rect, ck.ClipOp.Intersect, true);
     }
 
-    if (sigma > 0) {
-      blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
-      canvas.saveLayer(undefined, rect, blurFilter, 0);
-      canvas.restore();
-    }
-
-    // 2. Translucent tint overlay
+    const hasPartialMask =
+      style.maskedCorners !== undefined && (style.maskedCorners & 15) !== 15;
     const tintSource =
       style.backdropTint ??
       glass.tintColor ??
       (hasWireFields ? undefined : style.backgroundColor ?? 'rgba(255, 255, 255, 0.35)');
-    if (tintSource) {
-      const tintRgba = parseColorRGBA(tintSource);
-      if (tintRgba[3] > 0) {
-        tintPaint = new ck.Paint();
-        tintPaint.setAntiAlias(true);
-        tintPaint.setStyle(ck.PaintStyle.Fill);
-        tintPaint.setColor(toSkiaColor(ck, tintSource, [1, 1, 1, 0.35]));
-        if (clampedR > 0) {
-          canvas.drawRRect(rrect, tintPaint);
-        } else {
-          canvas.drawRect(rect, tintPaint);
-        }
+    const tintRgba = tintSource ? parseColorRGBA(tintSource) : null;
+    const isColoredTint = Boolean(
+      tintRgba &&
+        Math.max(tintRgba[0], tintRgba[1], tintRgba[2]) -
+          Math.min(tintRgba[0], tintRgba[1], tintRgba[2]) >
+          0.15
+    );
+    const isClearGlass =
+      specularTop > 0 && specularTop <= 0.32 && (!tintRgba || tintRgba[3] < 0.25);
+    if (sigma > 0) {
+      blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
+      const satAmount =
+        specularTop >= 0.35 && !isColoredTint
+          ? 1.8
+          : specularTop === 0 && sigma >= 20
+            ? 1.5
+            : 1.0;
+      if (satAmount > 1.001) {
+        const s = satAmount;
+        const lr = 0.2126;
+        const lg = 0.7152;
+        const lb = 0.0722;
+        const inv = 1 - s;
+        satColorFilter = ck.ColorFilter.MakeMatrix([
+          inv * lr + s, inv * lg, inv * lb, 0, 0,
+          inv * lr, inv * lg + s, inv * lb, 0, 0,
+          inv * lr, inv * lg, inv * lb + s, 0, 0,
+          0, 0, 0, 1, 0,
+        ]);
+        backdropFilter = ck.ImageFilter.MakeColorFilter(satColorFilter, blurFilter);
+      }
+      canvas.saveLayer(undefined, rect, backdropFilter ?? blurFilter, 0);
+      canvas.restore();
+    }
+
+    // 2. Translucent tint overlay
+    if (tintSource && tintRgba && tintRgba[3] > 0) {
+      tintPaint = new ck.Paint();
+      tintPaint.setAntiAlias(true);
+      tintPaint.setStyle(ck.PaintStyle.Fill);
+      tintPaint.setColor(toSkiaColor(ck, tintSource, [1, 1, 1, 0.35]));
+      const isClearWhiteGlass =
+        isClearGlass &&
+        tintRgba[0] >= 0.98 &&
+        tintRgba[1] >= 0.98 &&
+        tintRgba[2] >= 0.98;
+      if (isClearWhiteGlass) {
+        tintPaint.setBlendMode(ck.BlendMode.Plus);
+      }
+      if (clampedR > 0 && !hasPartialMask) {
+        canvas.drawRRect(rrect, tintPaint);
+      } else {
+        canvas.drawRect(rect, tintPaint);
       }
     }
 
-    // 3. Top-to-bottom 3-stop calibrated specular sheen gradient (Liquid Glass only)
+    // 3. Top-and-bottom edge specular refraction bevel (Liquid Glass only)
+    //    Uses ColorDodge with opaque grayscale stops (v=0 is identity) so edge
+    //    highlights preserve underlying backdrop hue/saturation rather than
+    //    desaturating toward flat white.
+    const isLightGlassTint = Boolean(
+      !isColoredTint &&
+        tintRgba &&
+        tintRgba[0] > 0.9 &&
+        tintRgba[1] > 0.9 &&
+        tintRgba[2] > 0.9 &&
+        tintRgba[3] >= 0.4
+    );
     if (specularTop > 0) {
-      const specularMid = Math.min(1, Math.max(0, specularTop * (0.06 / 0.42)));
-      const specularBot = Math.min(1, Math.max(0, specularTop * (0.14 / 0.42)));
+      const edgeTop = isLightGlassTint
+        ? 0.13
+        : isClearGlass
+          ? Math.min(0.45, Math.max(0, specularTop * 0.38))
+          : isColoredTint
+            ? Math.min(0.45, Math.max(0, specularTop * 0.36))
+            : Math.min(0.45, Math.max(0, specularTop * 0.42));
+      const innerTop = isLightGlassTint ? 0.05 : Math.min(0.15, Math.max(0, specularTop * 0.08));
+      const innerBot = isLightGlassTint ? 0.05 : Math.min(0.15, Math.max(0, specularTop * 0.04));
+      const edgeBot = isLightGlassTint
+        ? 0.13
+        : isClearGlass
+          ? Math.min(0.45, Math.max(0, specularTop * 0.38))
+          : isColoredTint
+            ? Math.min(0.45, Math.max(0, specularTop * 0.34))
+            : Math.min(0.45, Math.max(0, specularTop * 0.35));
+      const topStop = isLightGlassTint
+        ? Math.min(0.12, 1.6 / Math.max(1, h))
+        : Math.min(0.16, 3.0 / Math.max(1, h));
+      const botStop = 1 - topStop;
       specularShader = ck.Shader.MakeLinearGradient(
         [0, 0],
         [0, h],
         [
-          ck.Color4f(1, 1, 1, specularTop),
-          ck.Color4f(1, 1, 1, specularMid),
-          ck.Color4f(1, 1, 1, specularBot),
+          ck.Color4f(edgeTop, edgeTop, edgeTop, 1),
+          ck.Color4f(innerTop, innerTop, innerTop, 1),
+          ck.Color4f(0, 0, 0, 1),
+          ck.Color4f(innerBot, innerBot, innerBot, 1),
+          ck.Color4f(edgeBot, edgeBot, edgeBot, 1),
         ],
-        [0, 0.38, 1],
+        [0, topStop, 0.45, botStop, 1],
         ck.TileMode.Clamp
       );
       specularPaint = new ck.Paint();
       specularPaint.setAntiAlias(true);
       specularPaint.setStyle(ck.PaintStyle.Fill);
       specularPaint.setShader(specularShader);
-      if (clampedR > 0) {
+      specularPaint.setBlendMode(ck.BlendMode.ColorDodge);
+      if (clampedR > 0 && !hasPartialMask) {
         canvas.drawRRect(rrect, specularPaint);
       } else {
         canvas.drawRect(rect, specularPaint);
@@ -1261,7 +1493,12 @@ function drawLiquidGlass(
 
     // 4. Subtle 0.75px inset specular rim highlight border (Liquid Glass only, clipped inside shape)
     if (specularTop > 0 || Boolean(glass.borderHighlight)) {
-      const rimWidth = style.borderWidth && style.borderWidth > 0 ? style.borderWidth : 0.75;
+      const rimWidth =
+        style.borderWidth && style.borderWidth > 0
+          ? style.borderWidth
+          : isClearGlass
+            ? 0.93
+            : 0.75;
       const inset = rimWidth / 2;
       const rimRect = ck.LTRBRect(
         inset,
@@ -1277,27 +1514,104 @@ function drawLiquidGlass(
         style.borderColor && parseColorRGBA(style.borderColor)[3] > 0
           ? style.borderColor
           : undefined;
-      rimPaint.setColor(
-        toSkiaColor(
-          ck,
-          glass.borderHighlight ?? explicitBorder ?? 'rgba(255, 255, 255, 0.78)',
-          [1, 1, 1, 0.78]
-        )
-      );
-      if (clampedR > 0) {
-        const rimRRect = ck.RRectXY(
-          rimRect,
-          Math.max(0, clampedR - inset),
-          Math.max(0, clampedR - inset)
+      let rimShader: Shader | null = null;
+      if (!glass.borderHighlight && !explicitBorder) {
+        // iOS Liquid Glass specular rim concentrates along top/bottom horizontal edges
+        // and fades to 0 along vertical side edges (for both .regular and .clear).
+        const rimDodge = isClearGlass
+          ? 0.46
+          : isLightGlassTint
+            ? 0.06
+            : isColoredTint
+              ? 0.14
+              : specularTop >= 0.35
+                ? 0.16
+                : 0.08;
+        const edgeBand = isClearGlass
+          ? Math.min(0.28, Math.max(0.06, (Math.max(clampedR, 12) * 0.45) / Math.max(1, h)))
+          : Math.min(0.22, Math.max(0.03, (Math.max(clampedR, 12) * 0.35) / Math.max(1, h)));
+        rimShader = ck.Shader.MakeLinearGradient(
+          [0, 0],
+          [0, h],
+          [
+            ck.Color4f(rimDodge, rimDodge, rimDodge, 1),
+            ck.Color4f(0, 0, 0, 0),
+            ck.Color4f(0, 0, 0, 0),
+            ck.Color4f(rimDodge, rimDodge, rimDodge, 1),
+          ],
+          [0, edgeBand, 1 - edgeBand, 1],
+          ck.TileMode.Clamp
         );
-        canvas.drawRRect(rimRRect, rimPaint);
+        rimPaint.setShader(rimShader);
+        rimPaint.setBlendMode(ck.BlendMode.ColorDodge);
       } else {
-        canvas.drawRect(rimRect, rimPaint);
+        rimPaint.setColor(
+          toSkiaColor(
+            ck,
+            glass.borderHighlight ?? explicitBorder ?? 'rgba(255, 255, 255, 0.08)',
+            [1, 1, 1, 0.08]
+          )
+        );
+      }
+      try {
+        if (clampedR > 0) {
+          drawRoundedOrRect(
+            ck,
+            canvas,
+            inset,
+            inset,
+            Math.max(0, w - inset * 2),
+            Math.max(0, h - inset * 2),
+            Math.max(0, clampedR - inset),
+            rimPaint,
+            style.cornerCurve,
+            style.maskedCorners
+          );
+        } else {
+          canvas.drawRect(rimRect, rimPaint);
+        }
+      } finally {
+        rimShader?.delete();
       }
     }
 
     canvas.restore();
+
+    // 5. Subtle outer dark contact rim along Liquid Glass edges (outside clip, fading on top/bottom)
+    if (specularTop > 0 && !isLightGlassTint && !hasPartialMask && clampedR > 0) {
+      const outerStrokeWidth = 0.67;
+      const outset = outerStrokeWidth * 0.5;
+      const outerPaint = new ck.Paint();
+      outerPaint.setAntiAlias(true);
+      outerPaint.setStyle(ck.PaintStyle.Stroke);
+      outerPaint.setStrokeWidth(outerStrokeWidth);
+      const outerShader = ck.Shader.MakeLinearGradient(
+        [0, 0],
+        [0, h],
+        [
+          ck.Color4f(0, 0, 0, 0),
+          ck.Color4f(0, 0, 0, 0.58),
+          ck.Color4f(0, 0, 0, 0.58),
+          ck.Color4f(0, 0, 0, 0),
+        ],
+        [0, 0.18, 0.82, 1],
+        ck.TileMode.Clamp
+      );
+      outerPaint.setShader(outerShader);
+      try {
+        canvas.save();
+        canvas.clipRRect(rrect, ck.ClipOp.Difference, true);
+        const outerRect = ck.LTRBRect(-outset, -outset, w + outset, h + outset);
+        canvas.drawRRect(ck.RRectXY(outerRect, clampedR + outset, clampedR + outset), outerPaint);
+        canvas.restore();
+      } finally {
+        outerShader.delete();
+        outerPaint.delete();
+      }
+    }
   } finally {
+    backdropFilter?.delete();
+    satColorFilter?.delete();
     blurFilter?.delete();
     tintPaint?.delete();
     specularShader?.delete();
@@ -1312,7 +1626,8 @@ function drawFillOrGradient(
   w: number,
   h: number,
   radius: number,
-  style: NodeStyle
+  style: NodeStyle,
+  vibrancyMode: 'none' | 'light' | 'dark-glass' | 'dark-material' = 'none'
 ): void {
   const grad = style.linearGradient;
   if (grad && Array.isArray(grad.colors) && grad.colors.length >= 2) {
@@ -1351,7 +1666,19 @@ function drawFillOrGradient(
     try {
       paint.setAntiAlias(true);
       paint.setStyle(ck.PaintStyle.Fill);
-      paint.setColor(ck.Color4f(r, g, b, a));
+      if (
+        vibrancyMode === 'light' &&
+        r < 0.15 &&
+        g < 0.15 &&
+        b < 0.15 &&
+        a >= 0.25 &&
+        a <= 0.45
+      ) {
+        paint.setColor(ck.Color4f(0.23, 0.23, 0.23, 1));
+        paint.setBlendMode(ck.BlendMode.Difference);
+      } else {
+        paint.setColor(ck.Color4f(r, g, b, a));
+      }
       drawRoundedOrRect(ck, canvas, 0, 0, w, h, radius, paint, style.cornerCurve, style.maskedCorners);
     } finally {
       paint.delete();
@@ -2277,7 +2604,7 @@ function drawSvgPath(
   }
 
   let svgStr = node.svgPath ?? node.props?.svgPath ?? style.svgPath;
-  let sfFillRule: 'nonzero' | 'evenodd' | undefined;
+  let sfFillRule: 'nonzero' | 'evenodd' | undefined = resolvedSfSpec?.fillRule;
   if (!svgStr || typeof svgStr !== 'string') {
     if (resolvedSfSpec) {
       svgStr = resolvedSfSpec.path;
@@ -2363,7 +2690,8 @@ function drawNodeText(
   h: number,
   node: LayoutNode,
   style: NodeStyle,
-  renderScale: number = 3
+  renderScale: number = 3,
+  vibrancyMode: 'none' | 'light' | 'dark-glass' | 'dark-material' = 'none'
 ): void {
   const isTextNode =
     node.type === 'Text' ||
@@ -2524,7 +2852,6 @@ function drawNodeText(
         style.textRuns.length > 1 &&
         style.textRuns.some(
           (r) =>
-            (r.color !== undefined && r.color !== style.color) ||
             (r.fontFamily !== undefined && r.fontFamily !== style.fontFamily) ||
             (r.fontSize !== undefined && r.fontSize !== style.fontSize) ||
             (r.letterSpacing !== undefined && r.letterSpacing !== style.letterSpacing)
@@ -2545,12 +2872,14 @@ function drawNodeText(
           [0.11, 0.11, 0.118, 1]
         );
         const drawH = Math.max(innerH, paraH) + Math.ceil(fontSize * 0.25);
+        const singleLineBoxH = iosSystemTextBoxHeight(1, fontSize, renderScale);
         const skiaLines =
           typeof paragraph.getLineMetrics === 'function' ? paragraph.getLineMetrics().length : 0;
+        const boxImpliesMultiLine = innerH > singleLineBoxH * 1.45;
         const effectiveMaxLines =
           typeof style.maxLines === 'number'
             ? style.maxLines
-            : skiaLines === 1 && !display.includes('\n')
+            : skiaLines === 1 && !boxImpliesMultiLine && !display.includes('\n')
               ? 1
               : undefined;
         const baseWeight = resolveNumericFontWeight(style.fontWeight);
@@ -2609,12 +2938,67 @@ function drawNodeText(
             }
           }
         }
+        const hasLineSpacing =
+          typeof style.lineSpacing === 'number' &&
+          Number.isFinite(style.lineSpacing) &&
+          style.lineSpacing > 0;
+        const isCaption12 = Math.abs(fontSize - 12) < 0.1;
+        const isMultiLineWithSpacing = hasLineSpacing && !isCaption12 && boxImpliesMultiLine;
         const ctLineHeight =
           typeof style.lineHeight === 'number'
             ? style.lineHeight
-            : !useCoreTextForCustom && isVerticallyCentered
+            : !useCoreTextForCustom && isVerticallyCentered && !isMultiLineWithSpacing
               ? fontSize * 1.19
               : undefined;
+        const ctSpans: CoreTextSpan[] | undefined = isPlaceholder
+          ? undefined
+          : Array.isArray(style.textRuns) && style.textRuns.length > 1
+            ? (() => {
+                let off = 0;
+                return style.textRuns!.map((r) => {
+                  const sp: CoreTextSpan = {
+                    start: off,
+                    length: r.text.length,
+                    fontWeight: resolveNumericFontWeight(r.fontWeight ?? style.fontWeight),
+                  };
+                  if (r.color && r.color !== style.color) {
+                    const rc = toSkiaColor(ck, r.color, [0.11, 0.11, 0.118, 1]);
+                    sp.colorR = rc[0] ?? 0;
+                    sp.colorG = rc[1] ?? 0;
+                    sp.colorB = rc[2] ?? 0;
+                    sp.colorA = rc[3] ?? 1;
+                  }
+                  off += r.text.length;
+                  return sp;
+                });
+              })()
+            : collectInlineTextSpans(node, baseWeight, display);
+        const isVibrantLightSecondary =
+          vibrancyMode === 'light' &&
+          (rgbaCol[0] ?? 0) < 0.3 &&
+          (rgbaCol[1] ?? 0) < 0.3 &&
+          (rgbaCol[2] ?? 0) < 0.3 &&
+          (rgbaCol[3] ?? 1) >= 0.45 &&
+          (rgbaCol[3] ?? 1) <= 0.68;
+        const isVibrantDarkSecondary =
+          (vibrancyMode === 'dark-glass' || vibrancyMode === 'dark-material') &&
+          (rgbaCol[0] ?? 0) > 0.85 &&
+          (rgbaCol[1] ?? 0) > 0.85 &&
+          (rgbaCol[2] ?? 0) > 0.85 &&
+          (rgbaCol[3] ?? 1) >= 0.45 &&
+          (rgbaCol[3] ?? 1) <= 0.68;
+        const vibrantDarkAdd = vibrancyMode === 'dark-glass' ? 0.32 : 0.43;
+        const totalMat =
+          typeof (canvas as unknown as { getTotalMatrix?: () => number[] }).getTotalMatrix === 'function'
+            ? (canvas as unknown as { getTotalMatrix: () => number[] }).getTotalMatrix()
+            : null;
+        const isUnscaledAlignedMat =
+          totalMat != null &&
+          totalMat.length >= 6 &&
+          Math.abs(totalMat[1] ?? 0) < 1e-4 &&
+          Math.abs(totalMat[3] ?? 0) < 1e-4 &&
+          Math.abs((totalMat[0] ?? 0) - renderScale) < 0.01 &&
+          Math.abs((totalMat[4] ?? 0) - renderScale) < 0.01;
         const ctBitmap = rasterizeTextWithCoreText({
           text: ctDisplayText,
           widthPt: ctWidthPt,
@@ -2622,10 +3006,10 @@ function drawNodeText(
           scale: renderScale,
           fontSize,
           fontWeight: baseWeight,
-          colorR: rgbaCol[0] ?? 0,
-          colorG: rgbaCol[1] ?? 0,
-          colorB: rgbaCol[2] ?? 0,
-          colorA: rgbaCol[3] ?? 1,
+          colorR: isVibrantLightSecondary ? 0.40 : isVibrantDarkSecondary ? vibrantDarkAdd : (rgbaCol[0] ?? 0),
+          colorG: isVibrantLightSecondary ? 0.40 : isVibrantDarkSecondary ? vibrantDarkAdd : (rgbaCol[1] ?? 0),
+          colorB: isVibrantLightSecondary ? 0.40 : isVibrantDarkSecondary ? vibrantDarkAdd : (rgbaCol[2] ?? 0),
+          colorA: isVibrantLightSecondary || isVibrantDarkSecondary ? 1.0 : (rgbaCol[3] ?? 1),
           textAlign:
             style.textAlign === 'center'
               ? 'center'
@@ -2633,12 +3017,17 @@ function drawNodeText(
                 ? 'right'
                 : 'left',
           lineHeight: ctLineHeight,
+          lineSpacing:
+            typeof style.lineSpacing === 'number' && style.lineSpacing > 0
+              ? style.lineSpacing
+              : undefined,
           letterSpacing: explicitTracking,
           maxLines: isSingleLineClip ? 1 : effectiveMaxLines,
           isMonospace: !useCoreTextForCustom && families[0] === 'SF Mono',
           isRounded: !useCoreTextForCustom && families[0] === 'SF Pro Rounded',
+          isMonospacedDigit: !useCoreTextForCustom && Boolean(((style.fontTraits ?? 0) & 2) !== 0),
           customFontFamily: matchedCustomFamily,
-          spans: isPlaceholder ? undefined : collectInlineTextSpans(node, baseWeight, display),
+          spans: ctSpans,
         });
         if (ctBitmap) {
           const ctImg = ck.MakeImage(
@@ -2655,21 +3044,34 @@ function drawNodeText(
           if (ctImg) {
             const imgPaint = new ck.Paint();
             imgPaint.setAntiAlias(true);
+            if (isVibrantLightSecondary) {
+              imgPaint.setBlendMode(ck.BlendMode.Difference);
+            } else if (isVibrantDarkSecondary) {
+              imgPaint.setBlendMode(ck.BlendMode.Plus);
+            }
             try {
               const dstW = ctBitmap.widthPx / renderScale;
               const dstH = ctBitmap.heightPx / renderScale;
               let ctYOffset = yOffset;
               if (isVerticallyCentered) {
+                const rawLines = boxImpliesMultiLine
+                  ? Math.max(skiaLines || 1, Math.round(innerH / Math.max(1, singleLineBoxH)))
+                  : Math.max(1, skiaLines || 1);
                 const visibleLines =
                   effectiveMaxLines && effectiveMaxLines > 0
-                    ? Math.min(Math.max(1, skiaLines || 1), effectiveMaxLines)
-                    : Math.max(1, skiaLines || 1);
+                    ? Math.min(rawLines, effectiveMaxLines)
+                    : rawLines;
                 const ctParaH =
                   typeof style.lineHeight === 'number' && style.lineHeight > 0
                     ? visibleLines * style.lineHeight
                     : useCoreTextForCustom
                       ? paraH
-                      : visibleLines * fontSize * (fontSize >= 20 ? 1.18 : 1.19);
+                      : visibleLines > 1 && isCaption12
+                        ? singleLineBoxH + (visibleLines - 1) * 16
+                        : isMultiLineWithSpacing && visibleLines > 1
+                          ? visibleLines * fontSize * (fontSize >= 20 ? 1.18 : 1.19) +
+                            (visibleLines - 1) * style.lineSpacing!
+                          : visibleLines * fontSize * (fontSize >= 20 ? 1.18 : 1.19);
                 ctYOffset =
                   padTop +
                   Math.floor(Math.max(0, (innerH - ctParaH) / 2) * renderScale) / renderScale;
@@ -2682,12 +3084,36 @@ function drawNodeText(
                   true
                 );
               }
-              canvas.drawImageRect(
-                ctImg,
-                ck.LTRBRect(0, 0, ctBitmap.widthPx, ctBitmap.heightPx),
-                ck.LTRBRect(padLeft, ctYOffset, padLeft + dstW, ctYOffset + dstH),
-                imgPaint
-              );
+              let drawPadLeft = padLeft;
+              const drawCtYOffset = ctYOffset;
+              if (isUnscaledAlignedMat && totalMat) {
+                const sx = totalMat[0] as number;
+                const tx = totalMat[2] as number;
+                drawPadLeft = (Math.round(sx * padLeft + tx) - tx) / sx;
+              }
+              const ctSrcRect = ck.LTRBRect(0, 0, ctBitmap.widthPx, ctBitmap.heightPx);
+              const ctDstRect = ck.LTRBRect(drawPadLeft, drawCtYOffset, drawPadLeft + dstW, drawCtYOffset + dstH);
+              if (typeof (canvas as unknown as { drawImageRectOptions?: Function }).drawImageRectOptions === 'function') {
+                (canvas as unknown as {
+                  drawImageRectOptions: (
+                    img: unknown,
+                    src: Float32Array,
+                    dst: Float32Array,
+                    filter: unknown,
+                    mipmap: unknown,
+                    paint: Paint
+                  ) => void;
+                }).drawImageRectOptions(
+                  ctImg,
+                  ctSrcRect,
+                  ctDstRect,
+                  ck.FilterMode.Linear,
+                  ck.MipmapMode.None,
+                  imgPaint
+                );
+              } else {
+                canvas.drawImageRect(ctImg, ctSrcRect, ctDstRect, imgPaint);
+              }
               if (isSingleLineClip) {
                 canvas.restore();
               }
@@ -3097,7 +3523,8 @@ function paintNode(
   clipBounds: ClipBounds,
   telemetry: SkiaPaintTelemetry,
   activeTheme?: ThemeEnvironment,
-  parentMatrix: AffineMatrix2D | null = null
+  parentMatrix: AffineMatrix2D | null = null,
+  vibrancyMode: 'none' | 'light' | 'dark-glass' | 'dark-material' = 'none'
 ): void {
   if (!node) return;
   const r = node.presentationRect ?? node.modelRect;
@@ -3227,6 +3654,17 @@ function paintNode(
           };
         }
       }
+      const clipOutShadow =
+        Boolean(glass) ||
+        (!paintsOnlyBorder &&
+          parseColorRGBA(style.backgroundColor)[3] === 0 &&
+          !style.linearGradient &&
+          !node.text &&
+          !node.imageBytes &&
+          !node.imageBase64 &&
+          !node.imagePath &&
+          !node.svgPath &&
+          !node.vectorDrawList);
       drawShadow(
         ck,
         canvas,
@@ -3235,14 +3673,15 @@ function paintNode(
         shadowCornerRadius,
         shadowStyle,
         paintsOnlyBorder,
-        Boolean((style as Record<string, unknown>).__caLayerShadow)
+        Boolean((style as Record<string, unknown>).__caLayerShadow),
+        clipOutShadow
       );
 
       // 2. Surface fill: Liquid Glass OR solid/gradient fill + border
       if (glass) {
         drawLiquidGlass(ck, canvas, r.width, r.height, radius, style, glass);
       } else {
-        drawFillOrGradient(ck, canvas, r.width, r.height, radius, style);
+        drawFillOrGradient(ck, canvas, r.width, r.height, radius, style, vibrancyMode);
         if (!style.borderOverSublayers) {
           drawBorder(ck, canvas, r.width, r.height, radius, style);
         }
@@ -3268,7 +3707,7 @@ function paintNode(
       }
 
       // 5. Real Skia Paragraph text (if any)
-      drawNodeText(ck, canvas, provider, r.width, r.height, node, style, options.scale ?? 3);
+      drawNodeText(ck, canvas, provider, r.width, r.height, node, style, options.scale ?? 3, vibrancyMode);
 
       // 6. Optional hitbox debug overlay
       if (options.showHitboxes && node.testID) {
@@ -3301,6 +3740,49 @@ function paintNode(
           .map((entry) => entry.child);
       }
 
+      let childVibrancy: 'none' | 'light' | 'dark-glass' | 'dark-material' = vibrancyMode;
+      if (glass) {
+        const tintSrc = style.backdropTint ?? glass.tintColor;
+        if (tintSrc) {
+          const rgba = parseColorRGBA(tintSrc);
+          const lum = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2];
+          const isGlassSurface = (style.glassSpecularOpacity ?? glass.specularOpacity ?? 0) > 0;
+          childVibrancy =
+            lum > 0.7 && rgba[3] >= 0.35 ? 'light' : isGlassSurface ? 'dark-glass' : 'dark-material';
+        }
+      } else if (style.backgroundColor && parseColorRGBA(style.backgroundColor)[3] >= 0.95) {
+        childVibrancy = 'none';
+      }
+
+      const paintChildrenWithSiblingVibrancy = (clipRect: Bounds | null) => {
+        let activeVibrancy = childVibrancy;
+        for (const child of paintOrder) {
+          paintNode(ck, canvas, provider, child, options, clipRect, telemetry, nodeTheme, childMatrix, activeVibrancy);
+          let bgCandidate: LayoutNode | null = child;
+          let childGlass = normalizeGlassConfig(child);
+          while (!childGlass && bgCandidate?.children && bgCandidate.children.length === 1) {
+            bgCandidate = bgCandidate.children[0] ?? null;
+            childGlass = bgCandidate ? normalizeGlassConfig(bgCandidate) : null;
+          }
+          const bgRect = bgCandidate?.presentationRect ?? bgCandidate?.modelRect;
+          if (childGlass && bgRect && r.width > 0 && r.height > 0) {
+            const coversParent =
+              bgRect.width >= r.width * 0.9 && bgRect.height >= r.height * 0.9;
+            if (coversParent) {
+              const tintSrc = bgCandidate?.style?.backdropTint ?? childGlass.tintColor;
+              if (tintSrc) {
+                const rgba = parseColorRGBA(tintSrc);
+                const lum = 0.2126 * rgba[0] + 0.7152 * rgba[1] + 0.0722 * rgba[2];
+                const isGlassSurface =
+                  (bgCandidate?.style?.glassSpecularOpacity ?? childGlass.specularOpacity ?? 0) > 0;
+                activeVibrancy =
+                  lum > 0.7 && rgba[3] >= 0.35 ? 'light' : isGlassSurface ? 'dark-glass' : 'dark-material';
+              }
+            }
+          }
+        }
+      };
+
       const shouldClip = style.overflow === 'hidden' || style.overflow === 'scroll';
       if (shouldClip) {
         // Clip in the transformed space; cull children against its root-space AABB
@@ -3308,14 +3790,10 @@ function paintNode(
           hasTransform3d || hasSublayerTransform ? clipBounds : intersectBounds(clipBounds, visRect);
         canvas.save();
         clipRoundedOrRect(ck, canvas, r.x, r.y, r.width, r.height, radius, style.cornerCurve, style.maskedCorners);
-        for (const child of paintOrder) {
-          paintNode(ck, canvas, provider, child, options, childClip, telemetry, nodeTheme, childMatrix);
-        }
+        paintChildrenWithSiblingVibrancy(childClip);
         canvas.restore();
       } else {
-        for (const child of paintOrder) {
-          paintNode(ck, canvas, provider, child, options, clipBounds, telemetry, nodeTheme, childMatrix);
-        }
+        paintChildrenWithSiblingVibrancy(clipBounds);
       }
       canvas.restore();
     }
