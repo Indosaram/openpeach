@@ -87,6 +87,12 @@ public struct Text: View {
         return copy
     }
 
+    public func foregroundStyle<S: ShapeStyle>(_ style: S) -> Text {
+        var copy = self
+        copy.foregroundColorOverride = _resolveShapeStyleColor(style, fallback: .label)
+        return copy
+    }
+
     public func bold() -> Text {
         var copy = self
         copy.isBold = true
@@ -1230,7 +1236,25 @@ public struct ProgressView: View {
         self.total = 1.0
     }
 
+    public init(_ title: String) {
+        _ = title
+        self.value = nil
+        self.total = 1.0
+    }
+
+    public init(_ title: String, value: Double?, total: Double = 1.0) {
+        _ = title
+        self.value = value
+        self.total = total
+    }
+
     public init(value: Double, total: Double = 1.0) {
+        self.value = value
+        self.total = total
+    }
+
+    public init<Label: View>(value: Double?, total: Double = 1.0, @ViewBuilder label: () -> Label) {
+        _ = label
         self.value = value
         self.total = total
     }

@@ -352,6 +352,16 @@ public struct Font: Equatable, Hashable, Sendable {
         copy.weight = weight
         return copy
     }
+
+    public func monospaced() -> Font {
+        var copy = self
+        copy.design = .monospaced
+        return copy
+    }
+
+    public func monospacedDigit() -> Font {
+        self
+    }
 }
 
 // MARK: - Geometry, Alignment, Edge & Visibility Types
