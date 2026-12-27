@@ -2,7 +2,12 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CanvasKit, TypefaceFontProvider } from 'canvaskit-wasm';
-import { getCanvasKit, installSkiaTextMeasurer, measureText } from '../../core/src/index.ts';
+import {
+  createSkiaTextMeasurer,
+  getCanvasKit,
+  measureText,
+  setTextMeasurer,
+} from '../../core/src/index.ts';
 import { resolveBundledFontsDir } from '../../core/src/package-paths.ts';
 
 const WORKER_PATH = path.resolve(import.meta.dir, '../public/compositor-worker.js');
@@ -37,12 +42,13 @@ let restoreMeasurer: () => void = () => {};
 const layoutTextStyleExtras = loadWorkerTextStyle();
 
 beforeAll(async () => {
-  restoreMeasurer = await installSkiaTextMeasurer();
   ck = await getCanvasKit();
   provider = ck.TypefaceFontProvider.Make();
   // Same font file and family aliases the worker registers first (compositor-worker.js fontGroups).
   const inter = fs.readFileSync(path.join(resolveBundledFontsDir(), 'Inter-Variable.ttf'));
   for (const family of ['SF Pro', 'SF Pro Text', 'SF Pro Display', 'Inter']) provider.registerFont(inter, family);
+  setTextMeasurer(createSkiaTextMeasurer(ck, provider));
+  restoreMeasurer = () => setTextMeasurer(null);
 });
 
 afterAll(() => restoreMeasurer());

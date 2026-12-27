@@ -770,6 +770,7 @@ function measureTextSyncWithSkia(
             (r.fontSize !== undefined && r.fontSize !== fontSize) ||
             (r.letterSpacing !== undefined && r.letterSpacing !== style.letterSpacing)
         ));
+    let usedCoreTextMeasure = false;
     if (canMeasureWithCoreText) {
       const baseWeight = resolveNumericFontWeight(style.fontWeight);
       const defaultOptical = resolveAppleSystemTracking(fontSize);
@@ -805,6 +806,7 @@ function measureTextSyncWithSkia(
         spans: ctSpans,
       });
       if (ctMeasured && ctMeasured.width > 0) {
+        usedCoreTextMeasure = true;
         measuredWidth = Math.min(layoutWidth, ctMeasured.width);
         effectiveLineCount = Math.max(1, ctMeasured.lineCount);
         while (lineMetrics.length < effectiveLineCount) {
@@ -835,6 +837,12 @@ function measureTextSyncWithSkia(
       (fontSize *
         (IOS_SYSTEM_FONT_VERTICAL_METRICS.ascender + IOS_SYSTEM_FONT_VERTICAL_METRICS.descender)) /
       IOS_SYSTEM_FONT_VERTICAL_METRICS.unitsPerEm;
+    const explicitMeasuredHeight =
+      usedCoreTextMeasure && effectiveLineCount !== Math.max(1, lines.length) && typeof style.lineHeight === 'number' && style.lineHeight > 0
+        ? effectiveLineCount * style.lineHeight
+        : measuredHeight > 0
+          ? measuredHeight
+          : fallbackLineHeight;
     const height =
       style.lineHeight == null && fontSize > 0
         ? effectiveLineCount > 1 && extraLineSpacing > 0
@@ -846,7 +854,7 @@ function measureTextSyncWithSkia(
           : effectiveLineCount > 1 && isSystemSF && Math.abs(fontSize - 12) < 0.1
             ? iosSystemTextBoxHeight(1, fontSize, TEXT_PIXEL_SCALE) + (effectiveLineCount - 1) * 16
             : iosSystemTextBoxHeight(effectiveLineCount, fontSize, TEXT_PIXEL_SCALE)
-        : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
+        : Math.ceil(explicitMeasuredHeight * 100) / 100;
 
     const result: SkiaTextMetrics = {
       width: Math.min(layoutWidth, Math.ceil(measuredWidth * TEXT_PIXEL_SCALE) / TEXT_PIXEL_SCALE),

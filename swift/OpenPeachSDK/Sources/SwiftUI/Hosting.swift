@@ -2280,7 +2280,7 @@ internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewD
             return max(minRowHeight, round((row.size.height + insets.top + insets.bottom) * 3) / 3)
         }
         if row.size.height <= 36 {
-            return row.size.height > 26 ? max(minRowHeight, 51.33) : minRowHeight
+            return minRowHeight
         }
         if row.expandsWidth && row.size.height >= minRowHeight && row.size.height <= 64 {
             return row.size.height
@@ -2534,7 +2534,7 @@ private func _renderTableContainer<Content: View>(
         let firstSectionHasHeader = !(sections.first?.headerTitle?.isEmpty ?? true)
         firstTopInset = (context.navigationSink?.displayMode == .inline)
             ? 6.0
-            : (firstSectionHasHeader ? (43.0 / 3.0) : 10.0)
+            : (firstSectionHasHeader ? (43.0 / 3.0) : (31.0 / 3.0))
         uppercasesHeaders = false
         headerHeight = 36
         headerFont = .systemFont(ofSize: 17, weight: .semibold)

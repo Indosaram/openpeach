@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { createSkiaTextMeasurer, getSkiaFontProvider, measureTextWithSkia } from '../src/index.ts';
+import {
+  createSkiaTextMeasurer,
+  getSkiaFontProvider,
+  getTextMeasurer,
+  installSkiaTextMeasurer,
+  measureTextWithSkia,
+} from '../src/index.ts';
 import { getCanvasKit } from '../src/skia-renderer.ts';
 import {
   type CommitText,
@@ -79,22 +85,26 @@ const CASES: Array<{ name: string; text: CommitText; maxWidth: number }> = [
 
 describe('op_text_measure over the Skia measurer', () => {
   test('measurements equal the renderer paragraph metrics', async () => {
-    const ck = await getCanvasKit();
-    const measurer = createSkiaTextMeasurer(ck, getSkiaFontProvider(ck).fontProvider);
-    for (const { name, text, maxWidth } of CASES) {
-      const scene = commitTextToSceneText(text);
-      const painted = await measureTextWithSkia(scene.text, scene.style, maxWidth > 0 ? maxWidth : Infinity);
-      const lines = painted.lineMetrics!;
-      const measured = measureCommitText(text, maxWidth, measurer);
-      expect({ name, ...measured, truncated: undefined }).toEqual({
-        name,
-        width: painted.width,
-        height: painted.height,
-        firstBaseline: lines[0]!.baseline,
-        lastBaseline: lines[lines.length - 1]!.baseline,
-        lineCount: lines.length,
-        truncated: undefined,
-      });
+    const restore = await installSkiaTextMeasurer();
+    try {
+      const measurer = getTextMeasurer()!;
+      for (const { name, text, maxWidth } of CASES) {
+        const scene = commitTextToSceneText(text);
+        const painted = await measureTextWithSkia(scene.text, scene.style, maxWidth > 0 ? maxWidth : Infinity);
+        const lines = painted.lineMetrics!;
+        const measured = measureCommitText(text, maxWidth, measurer);
+        expect({ name, ...measured, truncated: undefined }).toEqual({
+          name,
+          width: painted.width,
+          height: painted.height,
+          firstBaseline: lines[0]!.baseline,
+          lastBaseline: lines[lines.length - 1]!.baseline,
+          lineCount: lines.length,
+          truncated: undefined,
+        });
+      }
+    } finally {
+      restore();
     }
   });
 

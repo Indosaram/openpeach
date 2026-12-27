@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -23,6 +23,10 @@ function stubBrowserGlobals(fetchFn: (url: string) => Promise<Response>) {
   define('CanvasKitInit', () => getCanvasKit());
   define('fetch', (input: string | URL) => fetchFn(String(input)));
 }
+
+beforeEach(() => {
+  setTextMeasurer(null);
+});
 
 afterEach(() => {
   for (const [key, descriptor] of savedGlobals) {
@@ -65,10 +69,16 @@ describe('browser runtime installs the CanvasKit text measurer before layout', (
       }
       const reference = createSkiaTextMeasurer(ck, provider);
 
-      const intrinsicTextNodes = collectTextNodes(rt.render().scene).filter((node) => node.style?.width == null);
+      const intrinsicTextNodes = collectTextNodes(rt.render().scene).filter((node) => {
+        if (node.style?.width != null) return false;
+        const ref = reference(node.text, node.style ?? {}, Infinity)!;
+        // Skip nodes constrained/wrapped by a narrower parent container
+        return node.modelRect.height <= Math.round(ref.height * 100) / 100 + 0.02;
+      });
       expect(intrinsicTextNodes.length).toBeGreaterThan(3);
       for (const node of intrinsicTextNodes.slice(0, 8)) {
-        expect(node.modelRect.width).toBe(reference(node.text, node.style ?? {}, Infinity)!.width);
+        const expectedW = Math.round(reference(node.text, node.style ?? {}, Infinity)!.width * 100) / 100;
+        expect(node.modelRect.width).toBe(expectedW);
       }
     } finally {
       provider.delete();

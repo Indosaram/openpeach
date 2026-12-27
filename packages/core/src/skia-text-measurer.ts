@@ -354,7 +354,9 @@ function measureWithParagraph(
           : iosSystemTextBoxHeight(lineCnt, fontSize, scale)
         : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
 
-    const widthSlack = lines.length > 1 ? 0.5 : 0;
+    // Skia Paragraph with negative SF Pro optical tracking wraps when laid out at exact
+    // maxIntrinsicWidth; keep 0.5pt slack so browser compositor-worker draws on one line.
+    const widthSlack = 0.5;
     return {
       width: Math.min(layoutWidth, Math.ceil((measuredWidth + widthSlack) * scale) / scale),
       height,

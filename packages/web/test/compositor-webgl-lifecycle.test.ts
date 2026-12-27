@@ -180,8 +180,12 @@ function createInstrumentedCanvasKit(imageByteSize = 1024 * 1024 * 4) {
     MaskFilter: {
       MakeBlur: () => makeDisposable(() => {}),
     },
+    ColorFilter: {
+      MakeMatrix: () => makeDisposable(() => {}),
+    },
     ImageFilter: {
       MakeBlur: () => makeDisposable(() => {}),
+      MakeColorFilter: () => makeDisposable(() => {}),
     },
     Path: {
       MakeFromSVGString: () =>
