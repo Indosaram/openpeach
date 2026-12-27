@@ -1492,14 +1492,50 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
   if (text.minimumLineHeight > 0 && text.minimumLineHeight === text.maximumLineHeight) {
     style.lineHeight = text.minimumLineHeight;
   }
-  // Runs that differ only in weight become the renderer's inline weight spans.
-  if (text.runs.length > 1 && text.runs.some((run) => run.fontWeight !== first?.fontWeight)) {
-    node.children = text.runs.map((run, index) => ({
-      type: 'Text',
-      key: `run:${index}`,
-      text: run.text,
-      style: { fontWeight: cssFontWeight(run.fontWeight) },
-    }));
+  // Preserve multi-run rich styles (per-run font, weight, color, kern) in both
+  // `style.textRuns` (for Skia multi-run paragraphs) and inline `run:*` child nodes.
+  if (text.runs.length > 1 && first) {
+    const hasRichDiff = text.runs.some(
+      (run) =>
+        run.fontWeight !== first.fontWeight ||
+        run.fontSize !== first.fontSize ||
+        run.fontFamily !== first.fontFamily ||
+        run.kern !== first.kern ||
+        run.fontTraits !== first.fontTraits ||
+        run.color[0] !== first.color[0] ||
+        run.color[1] !== first.color[1] ||
+        run.color[2] !== first.color[2] ||
+        run.color[3] !== first.color[3]
+    );
+    if (hasRichDiff) {
+      style.textRuns = text.runs.map((run) => {
+        const mapped: NonNullable<NodeStyle['textRuns']>[number] = {
+          text: run.text,
+          fontSize: run.fontSize,
+          fontWeight: cssFontWeight(run.fontWeight),
+          color: cssColor(run.color),
+        };
+        if (run.fontFamily !== '') mapped.fontFamily = run.fontFamily;
+        if (run.kern !== 0) mapped.letterSpacing = run.kern;
+        if (run.fontTraits !== 0) mapped.fontTraits = run.fontTraits;
+        if (run.underlineStyle !== 0) mapped.underlineStyle = run.underlineStyle;
+        if (run.strikethroughStyle !== 0) mapped.strikethroughStyle = run.strikethroughStyle;
+        if (run.baselineOffset !== 0) mapped.baselineOffset = run.baselineOffset;
+        return mapped;
+      });
+      node.children = text.runs.map((run, index) => ({
+        type: 'Text',
+        key: `run:${index}`,
+        text: run.text,
+        style: {
+          ...(run.fontFamily !== '' ? { fontFamily: run.fontFamily } : {}),
+          fontSize: run.fontSize,
+          fontWeight: cssFontWeight(run.fontWeight),
+          color: cssColor(run.color),
+          ...(run.kern !== 0 ? { letterSpacing: run.kern } : {}),
+        },
+      }));
+    }
   }
 }
 

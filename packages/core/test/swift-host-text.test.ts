@@ -119,6 +119,62 @@ describe('op_text_measure over the Skia measurer', () => {
     expect(clip.style.ellipsis).toBe('');
     expect(commitTextToSceneText(label([run('a')], { numberOfLines: 0 })).style.maxLines).toBeUndefined();
     expect(UIFONT_WEIGHTS.map((w) => cssWeightFromUIFontWeight(w.raw))).toEqual([100, 200, 300, 400, 500, 600, 700, 800, 900]);
+    expect(cssWeightFromUIFontWeight(0.3)).toBe(600);
+    expect(cssWeightFromUIFontWeight(-0.6)).toBe(200);
+  });
+
+  test('preserves multi-run rich styles (font, weight, color, kern) instead of flattening to run 0', () => {
+    const semiboldRaw = UIFONT_WEIGHTS[5]!.raw; // 0.30 -> 600
+    const thinRaw = UIFONT_WEIGHTS[1]!.raw; // -0.60 -> 200
+    const multi = label([
+      run('Bold Red', {
+        fontFamily: 'SF Pro Display',
+        fontSize: 20,
+        fontWeight: BOLD,
+        color: [1, 0, 0, 1],
+        kern: 0.5,
+      }),
+      run(' + ', {
+        fontSize: 17,
+        fontWeight: thinRaw,
+        color: [0.5, 0.5, 0.5, 1],
+      }),
+      run('Semibold Blue', {
+        fontFamily: 'SF Mono',
+        fontSize: 18,
+        fontWeight: semiboldRaw,
+        color: [0, 0, 1, 1],
+        kern: 1.2,
+      }),
+    ]);
+
+    const scene = commitTextToSceneText(multi);
+    expect(scene.text).toBe('Bold Red + Semibold Blue');
+    expect(scene.runs).toHaveLength(3);
+    expect(scene.style.textRuns).toHaveLength(3);
+
+    expect(scene.runs[0]).toMatchObject({
+      text: 'Bold Red',
+      fontFamily: 'SF Pro Display',
+      fontSize: 20,
+      fontWeight: 700,
+      color: 'rgba(255, 0, 0, 1)',
+      letterSpacing: 0.5,
+    });
+    expect(scene.runs[1]).toMatchObject({
+      text: ' + ',
+      fontSize: 17,
+      fontWeight: 200,
+      color: 'rgba(128, 128, 128, 1)',
+    });
+    expect(scene.runs[2]).toMatchObject({
+      text: 'Semibold Blue',
+      fontFamily: 'SF Mono',
+      fontSize: 18,
+      fontWeight: 600,
+      color: 'rgba(0, 0, 255, 1)',
+      letterSpacing: 1.2,
+    });
   });
 
   test('the host import reads the text encoding from memory and writes op_text_metrics_t', async () => {

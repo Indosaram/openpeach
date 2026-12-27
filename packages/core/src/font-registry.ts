@@ -7,6 +7,7 @@
  * open-source fonts (`packages/core/assets/fonts/`).
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveBundledFontsDir } from './package-paths.ts';
@@ -607,3 +608,380 @@ export function getCrossPlatformFontCalibration(
 
   return { ...NEUTRAL_FONT_CALIBRATION };
 }
+
+// ---------------------------------------------------------------------------
+// On-Demand OFL CJK Font Fallback (Noto Sans KR / Noto Sans JP)
+// ---------------------------------------------------------------------------
+
+export type CjkScriptId = 'kr' | 'jp';
+
+export interface CjkFontSpec {
+  id: CjkScriptId;
+  filename: string;
+  url: string;
+  sha256: string;
+  families: readonly string[];
+}
+
+/**
+ * Pinned OFL-1.1 Noto Sans KR / Noto Sans JP variable fonts fetched lazily on demand
+ * when CJK codepoints (U+3000–U+9FFF, U+AC00–U+D7AF) are detected under CanvasKit/Linux
+ * or `OPENPEACH_DISABLE_SYSTEM_FONTS=1`. Never bundled into `packages/core/assets/fonts/`.
+ */
+export const CJK_FONT_SPECS: Readonly<Record<CjkScriptId, CjkFontSpec>> = Object.freeze({
+  kr: Object.freeze({
+    id: 'kr' as const,
+    filename: 'NotoSansKR-Variable.ttf',
+    url: 'https://raw.githubusercontent.com/google/fonts/4efc2774c63917927efe769ca845def6bd6debae/ofl/notosanskr/NotoSansKR%5Bwght%5D.ttf',
+    sha256: '194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252',
+    families: Object.freeze(['Noto Sans KR', 'Apple SD Gothic Neo']),
+  }),
+  jp: Object.freeze({
+    id: 'jp' as const,
+    filename: 'NotoSansJP-Variable.ttf',
+    url: 'https://raw.githubusercontent.com/google/fonts/295d98a7a0c17c68f1341eaeea354e7960ea70d3/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf',
+    sha256: 'c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f',
+    families: Object.freeze(['Noto Sans JP', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN']),
+  }),
+});
+
+export interface CjkScriptDetection {
+  hasCjk: boolean;
+  needsKorean: boolean;
+  needsJapanese: boolean;
+  scripts: CjkScriptId[];
+}
+
+/**
+ * Detects CJK codepoints in `U+3000–U+9FFF` (CJK symbols, Hiragana, Katakana,
+ * CJK Unified Ideographs) and `U+AC00–U+D7AF` (Hangul Syllables).
+ */
+export function detectCjkScripts(text: string): CjkScriptDetection {
+  let needsKorean = false;
+  let needsJapanese = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xac00 && code <= 0xd7af) {
+      needsKorean = true;
+    } else if (code >= 0x3130 && code <= 0x318f) {
+      needsKorean = true;
+    } else if (code >= 0x3000 && code <= 0x9fff) {
+      needsJapanese = true;
+    }
+    if (needsKorean && needsJapanese) break;
+  }
+  const scripts: CjkScriptId[] = [];
+  if (needsKorean) scripts.push('kr');
+  if (needsJapanese) scripts.push('jp');
+  return {
+    hasCjk: scripts.length > 0,
+    needsKorean,
+    needsJapanese,
+    scripts,
+  };
+}
+
+export function computeFontSha256(data: ArrayBuffer | Uint8Array): string {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+export function verifyFontSha256(data: ArrayBuffer | Uint8Array, expectedSha256: string): boolean {
+  return computeFontSha256(data) === expectedSha256.trim().toLowerCase();
+}
+
+export interface EnsureCjkFontsOptions {
+  env?: Record<string, string | undefined>;
+  cacheDir?: string;
+  cwd?: string;
+  fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
+  timeoutMs?: number;
+  verifyEnvDirSha256?: boolean;
+}
+
+export interface EnsureCjkFontsResult {
+  neededScripts: CjkScriptId[];
+  loadedScripts: CjkScriptId[];
+  failedScripts: CjkScriptId[];
+  usedCache: boolean;
+  usedEnvDir: boolean;
+  errors: Partial<Record<CjkScriptId, string>>;
+}
+
+const loadedCjkFontBuffers = new Map<CjkScriptId, ArrayBuffer>();
+const inflightCjkFetches = new Map<string, Promise<ArrayBuffer | null>>();
+
+export function resolveCjkFontCacheDir(options?: {
+  cacheDir?: string;
+  env?: Record<string, string | undefined>;
+  cwd?: string;
+}): string {
+  if (options?.cacheDir) return options.cacheDir;
+  const env = options?.env ?? process.env;
+  const envCacheDir = env.OPENPEACH_FONT_CACHE_DIR?.trim();
+  if (envCacheDir) return envCacheDir;
+  const startDir = options?.cwd ?? process.cwd();
+  let cur = path.resolve(startDir);
+  for (let depth = 0; depth < 6; depth++) {
+    const candidate = path.join(cur, '.openpeach-cache', 'fonts');
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return path.join(path.resolve(startDir), '.openpeach-cache', 'fonts');
+}
+
+function findCjkFontInEnvDir(fontDir: string, spec: CjkFontSpec): string | null {
+  try {
+    if (!fs.existsSync(fontDir) || !fs.statSync(fontDir).isDirectory()) return null;
+    const exact = path.join(fontDir, spec.filename);
+    if (fs.existsSync(exact)) return exact;
+    const files = fs.readdirSync(fontDir).filter(isFontFile).sort();
+    const pattern = spec.id === 'kr' ? /noto.*kr|korean|hangul|gothic.*kr/i : /noto.*jp|japanese|hiragino/i;
+    const match = files.find((f) => pattern.test(f));
+    return match ? path.join(fontDir, match) : null;
+  } catch {
+    return null;
+  }
+}
+
+function registerCjkBytesOnProvider(
+  spec: CjkFontSpec,
+  bytes: ArrayBuffer,
+  provider?: SkiaFontProviderTarget | null
+): void {
+  const target = provider === undefined ? activeFontProvider : provider;
+  if (!target) return;
+  for (const family of spec.families) {
+    try {
+      target.registerFont(bytes, family);
+    } catch {
+      // Ignore registration failure on mock/disposed providers
+    }
+  }
+}
+
+/**
+ * Synchronously registers any CJK fonts already present in memory, `OPENPEACH_FONT_DIR`,
+ * or `.openpeach-cache/fonts/` (with SHA-256 verification on cached files).
+ */
+export function loadCachedCjkFontsSync(
+  provider?: SkiaFontProviderTarget | null,
+  options?: { env?: Record<string, string | undefined>; cacheDir?: string; cwd?: string }
+): CjkScriptId[] {
+  const env = options?.env ?? process.env;
+  const customDir = env.OPENPEACH_FONT_DIR?.trim();
+  const cacheDir = resolveCjkFontCacheDir(options);
+  const loaded: CjkScriptId[] = [];
+
+  for (const script of ['kr', 'jp'] as const) {
+    const spec = CJK_FONT_SPECS[script];
+    let bytes = loadedCjkFontBuffers.get(script);
+    if (!bytes && customDir) {
+      const envPath = findCjkFontInEnvDir(customDir, spec);
+      if (envPath) {
+        try {
+          const raw = fs.readFileSync(envPath);
+          if (isValidFontPayload(raw)) {
+            bytes = toOwnedArrayBuffer(raw);
+            loadedCjkFontBuffers.set(script, bytes);
+          }
+        } catch {
+          // Fall through to cache check
+        }
+      }
+    }
+    if (!bytes) {
+      const cachedPath = path.join(cacheDir, spec.filename);
+      if (fs.existsSync(cachedPath)) {
+        try {
+          const raw = fs.readFileSync(cachedPath);
+          if (isValidFontPayload(raw) && verifyFontSha256(raw, spec.sha256)) {
+            bytes = toOwnedArrayBuffer(raw);
+            loadedCjkFontBuffers.set(script, bytes);
+          }
+        } catch {
+          // Ignore unreadable cache file
+        }
+      }
+    }
+    if (bytes) {
+      registerCjkBytesOnProvider(spec, bytes, provider);
+      loaded.push(script);
+    }
+  }
+  return loaded;
+}
+
+/**
+ * Lazily ensures OFL Noto Sans KR / Noto Sans JP fonts are loaded whenever `text`
+ * contains CJK codepoints (`U+3000–U+9FFF`, `U+AC00–U+D7AF`).
+ *
+ * Resolution order:
+ * 1. In-memory already-loaded CJK buffer
+ * 2. `OPENPEACH_FONT_DIR` offline pre-warm (CI/Linux under `OPENPEACH_DISABLE_SYSTEM_FONTS=1`)
+ * 3. `.openpeach-cache/fonts/` disk cache (SHA-256 verified)
+ * 4. On-demand fetch from pinned GitHub OFL URL with SHA-256 verification + cache write
+ *
+ * Always settles cleanly — offline fetch failure returns gracefully in `failedScripts`
+ * without throwing or causing an unhandled promise rejection.
+ */
+export async function ensureCjkFontsLoaded(
+  text: string,
+  provider?: SkiaFontProviderTarget | null,
+  options?: EnsureCjkFontsOptions
+): Promise<EnsureCjkFontsResult> {
+  const detected = detectCjkScripts(text);
+  if (!detected.hasCjk) {
+    return {
+      neededScripts: [],
+      loadedScripts: [],
+      failedScripts: [],
+      usedCache: false,
+      usedEnvDir: false,
+      errors: {},
+    };
+  }
+
+  const env = options?.env ?? process.env;
+  const customDir = env.OPENPEACH_FONT_DIR?.trim();
+  const cacheDir = resolveCjkFontCacheDir(options);
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options?.timeoutMs ?? 15_000;
+
+  const loadedScripts: CjkScriptId[] = [];
+  const failedScripts: CjkScriptId[] = [];
+  const errors: Partial<Record<CjkScriptId, string>> = {};
+  let usedCache = false;
+  let usedEnvDir = false;
+
+  await Promise.all(
+    detected.scripts.map(async (script) => {
+      const spec = CJK_FONT_SPECS[script];
+      const existing = loadedCjkFontBuffers.get(script);
+      if (existing) {
+        registerCjkBytesOnProvider(spec, existing, provider);
+        loadedScripts.push(script);
+        usedCache = true;
+        return;
+      }
+
+      if (customDir) {
+        const envPath = findCjkFontInEnvDir(customDir, spec);
+        if (envPath) {
+          try {
+            const raw = fs.readFileSync(envPath);
+            const shaOk = !options?.verifyEnvDirSha256 || verifyFontSha256(raw, spec.sha256);
+            if (isValidFontPayload(raw) && shaOk) {
+              const buf = toOwnedArrayBuffer(raw);
+              loadedCjkFontBuffers.set(script, buf);
+              registerCjkBytesOnProvider(spec, buf, provider);
+              loadedScripts.push(script);
+              usedEnvDir = true;
+              return;
+            }
+          } catch {
+            // Fall through to cache / network
+          }
+        }
+      }
+
+      const cachedPath = path.join(cacheDir, spec.filename);
+      if (fs.existsSync(cachedPath)) {
+        try {
+          const raw = fs.readFileSync(cachedPath);
+          if (isValidFontPayload(raw) && verifyFontSha256(raw, spec.sha256)) {
+            const buf = toOwnedArrayBuffer(raw);
+            loadedCjkFontBuffers.set(script, buf);
+            registerCjkBytesOnProvider(spec, buf, provider);
+            loadedScripts.push(script);
+            usedCache = true;
+            return;
+          }
+        } catch {
+          // Corrupted or unreadable cache entry — proceed to fetch
+        }
+      }
+
+      const inflightKey = `${cacheDir}:${script}`;
+      let inflight = inflightCjkFetches.get(inflightKey);
+      if (!inflight) {
+        inflight = (async (): Promise<ArrayBuffer | null> => {
+          if (typeof fetchImpl !== 'function') {
+            errors[script] = 'fetch unavailable';
+            return null;
+          }
+          const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+          try {
+            const resp = await fetchImpl(spec.url, controller ? { signal: controller.signal } : undefined);
+            if (!resp || !resp.ok) {
+              errors[script] = `HTTP ${resp ? resp.status : 'error'}`;
+              return null;
+            }
+            const rawBuf = await resp.arrayBuffer();
+            if (!isValidFontPayload(rawBuf)) {
+              errors[script] = 'invalid SFNT payload';
+              return null;
+            }
+            if (!verifyFontSha256(rawBuf, spec.sha256)) {
+              errors[script] = 'SHA-256 verification failed';
+              return null;
+            }
+            const owned = toOwnedArrayBuffer(rawBuf);
+            try {
+              fs.mkdirSync(cacheDir, { recursive: true });
+              const tmpPath = `${cachedPath}.${process.pid}.${Date.now()}.tmp`;
+              fs.writeFileSync(tmpPath, Buffer.from(owned));
+              fs.renameSync(tmpPath, cachedPath);
+            } catch {
+              // Cache write failure is non-fatal; font is still usable in memory
+            }
+            return owned;
+          } catch (err) {
+            errors[script] = err instanceof Error ? err.message : String(err);
+            return null;
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        })();
+        inflightCjkFetches.set(inflightKey, inflight);
+      }
+
+      try {
+        const fetched = await inflight;
+        if (fetched) {
+          loadedCjkFontBuffers.set(script, fetched);
+          registerCjkBytesOnProvider(spec, fetched, provider);
+          loadedScripts.push(script);
+        } else {
+          failedScripts.push(script);
+        }
+      } catch (err) {
+        errors[script] = err instanceof Error ? err.message : String(err);
+        failedScripts.push(script);
+      } finally {
+        if (inflightCjkFetches.get(inflightKey) === inflight) {
+          inflightCjkFetches.delete(inflightKey);
+        }
+      }
+    })
+  );
+
+  return {
+    neededScripts: detected.scripts,
+    loadedScripts,
+    failedScripts,
+    usedCache,
+    usedEnvDir,
+    errors,
+  };
+}
+
+/** Clears in-memory CJK font cache (primarily for test isolation). */
+export function clearLoadedCjkFonts(): void {
+  loadedCjkFontBuffers.clear();
+  inflightCjkFetches.clear();
+}
+

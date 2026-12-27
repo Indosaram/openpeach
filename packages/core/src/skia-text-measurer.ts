@@ -29,6 +29,12 @@ function resolveFontFamilies(style: NodeStyle): string[] {
   if (!families.includes('SF Pro')) {
     families.push('SF Pro', 'SF Pro Text', 'sans-serif');
   }
+  if (!families.includes('Noto Sans KR')) {
+    families.push('Noto Sans KR');
+  }
+  if (!families.includes('Noto Sans JP')) {
+    families.push('Noto Sans JP');
+  }
   return families;
 }
 
@@ -146,7 +152,52 @@ function buildParagraph(
   });
 
   const builder = ck.ParagraphBuilder.MakeFromFontProvider(paraStyle, provider);
-  builder.addText(text);
+  if (Array.isArray(style.textRuns) && style.textRuns.length > 1) {
+    for (const run of style.textRuns) {
+      const runSize = run.fontSize ?? fontSize;
+      const runWeight = resolveNumericFontWeight(run.fontWeight ?? style.fontWeight);
+      const runFamilies = resolveFontFamilies({
+        ...style,
+        fontFamily: run.fontFamily ?? style.fontFamily,
+      });
+      const runUsesSystemSF =
+        !(run.fontFamily ?? style.fontFamily) ||
+        runFamilies[0] === 'System' ||
+        runFamilies[0] === 'SF Pro' ||
+        runFamilies[0] === 'SF Pro Text' ||
+        runFamilies[0] === 'SF Pro Display';
+      const runOptical = runUsesSystemSF ? resolveAppleSystemTracking(runSize) : undefined;
+      const rawRunKern = run.letterSpacing ?? style.letterSpacing;
+      const runExplicitKern =
+        typeof rawRunKern === 'number' &&
+        Number.isFinite(rawRunKern) &&
+        !(runOptical !== undefined && Math.abs(rawRunKern - runOptical) <= 0.12)
+          ? rawRunKern
+          : undefined;
+      const runLetterSpacing =
+        runOptical === undefined && runExplicitKern === undefined
+          ? undefined
+          : (runOptical ?? 0) + (runExplicitKern ?? 0);
+      builder.pushStyle(
+        new ck.TextStyle({
+          fontFamilies: runFamilies,
+          fontSize: runSize,
+          letterSpacing: runLetterSpacing,
+          fontStyle: { weight: mapFontWeight(ck, runWeight) },
+          fontVariations: [
+            { axis: 'wght', value: runWeight },
+            { axis: 'opsz', value: runSize },
+          ],
+          heightMultiplier,
+          halfLeading: heightMultiplier !== undefined,
+        } as Record<string, unknown>)
+      );
+      builder.addText(run.text);
+      builder.pop();
+    }
+  } else {
+    builder.addText(text);
+  }
   return { builder, paragraph: builder.build() };
 }
 
@@ -226,7 +277,16 @@ export function createSkiaTextMeasurer(ck: CanvasKit, provider: TypefaceFontProv
     }
     const content = String(text);
     const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
-    const key = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${layoutWidth}|${content}`;
+    const runsKey =
+      Array.isArray(style.textRuns) && style.textRuns.length > 1
+        ? style.textRuns
+            .map(
+              (r) =>
+                `${r.fontFamily ?? ''}:${r.fontSize ?? ''}:${r.fontWeight ?? ''}:${r.letterSpacing ?? ''}:${r.text.length}`
+            )
+            .join(',')
+        : '';
+    const key = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
     const cached = cache.get(key);
     if (cached) return cached;
     const result = measureWithParagraph(ck, provider, content, style, layoutWidth);

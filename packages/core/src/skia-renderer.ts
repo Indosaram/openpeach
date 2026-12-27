@@ -36,8 +36,11 @@ import CanvasKitInit, {
 import {
   attachSkiaFontProvider,
   clearRegisteredSkiaFonts,
+  detectCjkScripts,
+  ensureCjkFontsLoaded,
   getRegisteredSkiaFontData,
   getRegisteredSkiaFonts,
+  loadCachedCjkFontsSync,
   loadDefaultFonts,
   onCustomFontRegistryChange,
   registerSkiaFont,
@@ -296,6 +299,9 @@ function initFontProvider(ck: CanvasKit): { fontProvider: TypefaceFontProvider; 
   if (attachSkiaFontProvider(provider) > 0) {
     loadedAny = true;
   }
+  if (loadCachedCjkFontsSync(provider).length > 0) {
+    loadedAny = true;
+  }
 
   fontProviderInstance = provider;
   fontLoadedFlag = loadedAny;
@@ -370,6 +376,12 @@ function resolveFontFamilies(style: NodeStyle): string[] {
   }
   if (!families.includes('SF Pro')) {
     families.push('SF Pro', 'SF Pro Text', 'sans-serif');
+  }
+  if (!families.includes('Noto Sans KR')) {
+    families.push('Noto Sans KR');
+  }
+  if (!families.includes('Noto Sans JP')) {
+    families.push('Noto Sans JP');
   }
   return families;
 }
@@ -467,7 +479,54 @@ function buildSkiaParagraph(
   });
 
   const builder = ck.ParagraphBuilder.MakeFromFontProvider(paraStyle, provider);
-  builder.addText(text);
+  if (Array.isArray(style.textRuns) && style.textRuns.length > 1) {
+    for (const run of style.textRuns) {
+      const runSize = run.fontSize ?? fontSize;
+      const runWeight = resolveNumericFontWeight(run.fontWeight ?? style.fontWeight);
+      const runFamilies = resolveFontFamilies({
+        ...style,
+        fontFamily: run.fontFamily ?? style.fontFamily,
+      });
+      const runUsesSystemSF =
+        !(run.fontFamily ?? style.fontFamily) ||
+        runFamilies[0] === 'System' ||
+        runFamilies[0] === 'SF Pro' ||
+        runFamilies[0] === 'SF Pro Text' ||
+        runFamilies[0] === 'SF Pro Display';
+      const runOptical = runUsesSystemSF ? resolveAppleSystemTracking(runSize) : undefined;
+      const rawRunKern = run.letterSpacing ?? style.letterSpacing;
+      const runExplicitKern =
+        typeof rawRunKern === 'number' &&
+        Number.isFinite(rawRunKern) &&
+        !(runOptical !== undefined && Math.abs(rawRunKern - runOptical) <= 0.12)
+          ? rawRunKern
+          : undefined;
+      const runLetterSpacing =
+        runOptical === undefined && runExplicitKern === undefined
+          ? undefined
+          : (runOptical ?? 0) + (runExplicitKern ?? 0);
+      const runTextStyle = new ck.TextStyle({
+        color: toSkiaColor(ck, run.color ?? colorOverride ?? style.color ?? '#1C1C1E', [0.11, 0.11, 0.118, 1]),
+        fontFamilies: runFamilies,
+        fontSize: runSize,
+        letterSpacing: runLetterSpacing,
+        fontStyle: {
+          weight: mapFontWeight(ck, run.fontWeight ?? style.fontWeight),
+        },
+        fontVariations: [
+          { axis: 'wght', value: runWeight },
+          { axis: 'opsz', value: runSize },
+        ],
+        heightMultiplier,
+        halfLeading: heightMultiplier !== undefined,
+      } as Record<string, unknown>);
+      builder.pushStyle(runTextStyle);
+      builder.addText(run.text);
+      builder.pop();
+    }
+  } else {
+    builder.addText(text);
+  }
   const paragraph = builder.build();
   return { builder, paragraph };
 }
@@ -509,7 +568,16 @@ function measureTextSyncWithSkia(
 
   const content = String(text);
   const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
-  const cacheKey = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${layoutWidth}|${content}`;
+  const runsKey =
+    Array.isArray(style.textRuns) && style.textRuns.length > 1
+      ? style.textRuns
+          .map(
+            (r) =>
+              `${r.fontFamily ?? ''}:${r.fontSize ?? ''}:${r.fontWeight ?? ''}:${r.letterSpacing ?? ''}:${r.text.length}`
+          )
+          .join(',')
+      : '';
+  const cacheKey = `${fontSize}|${style.lineHeight ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
   const cached = SKIA_TEXT_MEASURE_CACHE.get(cacheKey);
   if (cached) {
     return cached;
@@ -2359,11 +2427,22 @@ function drawNodeText(
           }
         }
       }
+      const hasRichMultiRunStyles =
+        Array.isArray(style.textRuns) &&
+        style.textRuns.length > 1 &&
+        style.textRuns.some(
+          (r) =>
+            (r.color !== undefined && r.color !== style.color) ||
+            (r.fontFamily !== undefined && r.fontFamily !== style.fontFamily) ||
+            (r.fontSize !== undefined && r.fontSize !== style.fontSize) ||
+            (r.letterSpacing !== undefined && r.letterSpacing !== style.letterSpacing)
+        );
       const useCoreTextForSystem = isSystemSF && !disableSystemFonts;
       const useCoreTextForCustom = Boolean(matchedCustomFamily);
       let drewWithCoreText = false;
       if (
         !disableCoreText &&
+        !hasRichMultiRunStyles &&
         (useCoreTextForSystem || useCoreTextForCustom) &&
         !isFocusedInput &&
         node.type !== 'TextInput'
@@ -3211,6 +3290,41 @@ function drawDamageOverlay(ck: CanvasKit, canvas: Canvas, damageRects: DamageRec
   }
 }
 
+function collectSceneCjkSample(root: LayoutNode): string {
+  let hasKr = false;
+  let hasJp = false;
+  let sample = '';
+  const stack: LayoutNode[] = [root];
+  while (stack.length > 0 && !(hasKr && hasJp)) {
+    const cur = stack.pop()!;
+    const candidates: string[] = [];
+    if (typeof cur.text === 'string' && cur.text.length > 0) candidates.push(cur.text);
+    if (typeof cur.placeholder === 'string' && cur.placeholder.length > 0) candidates.push(cur.placeholder);
+    if (Array.isArray(cur.style?.textRuns)) {
+      for (const r of cur.style.textRuns) {
+        if (r.text) candidates.push(r.text);
+      }
+    }
+    for (const s of candidates) {
+      const det = detectCjkScripts(s);
+      if (det.needsKorean && !hasKr) {
+        hasKr = true;
+        sample += s;
+      }
+      if (det.needsJapanese && !hasJp) {
+        hasJp = true;
+        sample += s;
+      }
+    }
+    if (cur.children) {
+      for (let i = cur.children.length - 1; i >= 0; i--) {
+        stack.push(cur.children[i]!);
+      }
+    }
+  }
+  return sample;
+}
+
 /**
  * Renders a laid-out Scene Graph (`LayoutNode`) using real Skia / CanvasKit WASM
  * into both raw RGBA_8888 pixels and an encoded PNG buffer.
@@ -3221,6 +3335,14 @@ export async function renderSceneWithSkia(
 ): Promise<SkiaRenderResult> {
   const ck = await getCanvasKit();
   const { fontProvider, fontLoaded } = initFontProvider(ck);
+  const cjkSample = collectSceneCjkSample(root);
+  if (cjkSample.length > 0) {
+    const disableSystemFonts = isTruthyEnvFlag(process.env.OPENPEACH_DISABLE_SYSTEM_FONTS);
+    const disableCoreText = isTruthyEnvFlag(process.env.OPENPEACH_DISABLE_CORETEXT);
+    if (disableSystemFonts || disableCoreText || process.platform !== 'darwin') {
+      await ensureCjkFontsLoaded(cjkSample, fontProvider);
+    }
+  }
 
   const preset = options.device !== undefined ? resolveDevicePreset(options.device) : null;
   const defaultPreset = resolveDevicePreset();
