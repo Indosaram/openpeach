@@ -351,9 +351,26 @@ public extension View {
         isPresented: Binding<Bool>,
         onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping () -> Content
-    ) -> Self {
-        _ = (isPresented, onDismiss, content)
-        return self
+    ) -> _FullScreenCoverModifierView<Self, Content> {
+        _FullScreenCoverModifierView(
+            content: self,
+            isPresented: isPresented,
+            onDismiss: onDismiss,
+            coverContent: content
+        )
+    }
+
+    func fullScreenCover<Item: Identifiable, Content: View>(
+        item: Binding<Item?>,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping (Item) -> Content
+    ) -> _ItemFullScreenCoverModifierView<Self, Item, Content> {
+        _ItemFullScreenCoverModifierView(
+            content: self,
+            item: item,
+            onDismiss: onDismiss,
+            coverContent: content
+        )
     }
 
     func buttonBorderShape(_ shape: ButtonBorderShape) -> _ContextModifierView<Self> {

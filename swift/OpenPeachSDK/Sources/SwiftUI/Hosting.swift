@@ -553,6 +553,8 @@ internal struct _OpenPeachRenderContext {
     var lineLimit: Int?
     var hasExplicitForegroundColor: Bool = false
     var inListOrForm: Bool = false
+    var listStyleKind: _ListStyleKind = .automatic
+    var listCardWidth: CGFloat = 0
     var pickerStyleKind: _PickerStyleKind = .automatic
     var tabViewStyleKind: _TabViewStyleKind = .automatic
     var tabBarBottomInset: CGFloat = 0
@@ -561,6 +563,10 @@ internal struct _OpenPeachRenderContext {
     var buttonBorderShape: ButtonBorderShape = .automatic
     var progressViewStyleKind: _ProgressViewStyleKind = .automatic
     var ignoresSafeArea: Bool = false
+    var safeAreaInsets: EdgeInsets = EdgeInsets()
+    var scrollSafeAreaInset: EdgeInsets = EdgeInsets()
+    var ignoredSafeAreaEdges: Edge.Set = []
+    var rootBoundsSize: CGSize = .zero
     var imageContentMode: ContentMode? = nil
     var hasExplicitFrameHeight: Bool = false
     var inLazyGrid: Bool = false
@@ -630,6 +636,8 @@ internal struct _RenderedNode {
     var viewSpacing: ViewSpacing = ViewSpacing()
     var ignoresKeyboardSafeArea: Bool = false
     var tagValue: AnyHashable? = nil
+    var ignoredSafeAreaEdges: Edge.Set = []
+    var listRowInsets: EdgeInsets? = nil
 }
 
 // MARK: - Dynamic Property Binding
@@ -1623,15 +1631,23 @@ extension ScrollView: _OpenPeachPrimitiveRenderable {
             scrollView.showsHorizontalScrollIndicator = showH
         }
 
+        let scrollSafe = context.scrollSafeAreaInset
         let childProposal = CGSize(
-            width: axes.contains(.horizontal) ? 10000 : viewport.width,
-            height: axes.contains(.vertical) ? 10000 : viewport.height
+            width: axes.contains(.horizontal) ? 10000 : max(0, viewport.width - scrollSafe.leading - scrollSafe.trailing),
+            height: axes.contains(.vertical) ? 10000 : max(0, viewport.height - scrollSafe.top - scrollSafe.bottom)
         )
-        let childNode = _renderAnyView(content, context: context.child("ScrollView", proposedSize: childProposal))
-        _setFrameIfChanged(childNode.view, to: CGRect(origin: .zero, size: childNode.size))
+        var childCtx = context.child("ScrollView", proposedSize: childProposal)
+        childCtx.scrollSafeAreaInset = EdgeInsets()
+        let childNode = _renderAnyView(content, context: childCtx)
+        let contentOrigin = CGPoint(x: scrollSafe.leading, y: scrollSafe.top)
+        _setFrameIfChanged(childNode.view, to: CGRect(origin: contentOrigin, size: childNode.size))
         _reconcileSubviews(of: scrollView, desired: [childNode.view])
-        if !reused || scrollView.contentSize != childNode.size {
-            scrollView.contentSize = childNode.size
+        let totalContentSize = CGSize(
+            width: childNode.size.width + scrollSafe.leading + scrollSafe.trailing,
+            height: childNode.size.height + scrollSafe.top + scrollSafe.bottom
+        )
+        if !reused || scrollView.contentSize != totalContentSize {
+            scrollView.contentSize = totalContentSize
         }
         return _RenderedNode(view: scrollView, size: viewport, expandsWidth: true, expandsHeight: true)
     }
@@ -1650,12 +1666,20 @@ internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewD
     let minRowHeight: CGFloat
     let rowHorizontalInset: CGFloat
     let tallRowVerticalPadding: CGFloat
+    let cardWidth: CGFloat
 
-    init(sections: [_SwiftUIListSectionData], minRowHeight: CGFloat = 52, rowHorizontalInset: CGFloat = 20, tallRowVerticalPadding: CGFloat = 30) {
+    init(
+        sections: [_SwiftUIListSectionData],
+        minRowHeight: CGFloat = 52,
+        rowHorizontalInset: CGFloat = 20,
+        tallRowVerticalPadding: CGFloat = 30,
+        cardWidth: CGFloat = 0
+    ) {
         self.sections = sections
         self.minRowHeight = minRowHeight
         self.rowHorizontalInset = rowHorizontalInset
         self.tallRowVerticalPadding = tallRowVerticalPadding
+        self.cardWidth = cardWidth
     }
 
     func numberOfSections(in tableView: UITableView) -> Int {
@@ -1682,6 +1706,9 @@ internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewD
     }
 
     private func _rowHeight(for row: _RenderedNode) -> CGFloat {
+        if let insets = row.listRowInsets {
+            return max(1, ceil(row.size.height + insets.top + insets.bottom))
+        }
         if row.size.height <= 36 {
             return minRowHeight
         }
@@ -1706,15 +1733,42 @@ internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewD
         for sub in cell.contentView.subviews where sub !== cell.textLabel && sub !== cell.detailTextLabel && sub !== cell.imageView {
             sub.removeFromSuperview()
         }
-        let h = _rowHeight(for: row)
-        row.view.frame = CGRect(
-            x: rowHorizontalInset,
-            y: max(0, ceil((h - row.size.height) / 2)),
-            width: row.size.width,
-            height: row.size.height
-        )
+        if let insets = row.listRowInsets {
+            let effectiveCardWidth = cardWidth > 0
+                ? cardWidth
+                : max(0, tableView.bounds.width - (tableView.style == .insetGrouped ? 32 : 0))
+            let availableW = max(0, effectiveCardWidth - insets.leading - insets.trailing)
+            let rowW = row.expandsWidth ? availableW : min(row.size.width, availableW)
+            row.view.frame = CGRect(
+                x: insets.leading,
+                y: insets.top,
+                width: rowW,
+                height: row.size.height
+            )
+        } else {
+            let h = _rowHeight(for: row)
+            row.view.frame = CGRect(
+                x: rowHorizontalInset,
+                y: max(0, ceil((h - row.size.height) / 2)),
+                width: row.size.width,
+                height: row.size.height
+            )
+        }
         cell.contentView.addSubview(row.view)
         return cell
+    }
+}
+
+extension _ListRowInsetsModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        var childCtx = context.child("listRowInsets")
+        if let insets, context.inListOrForm, context.listCardWidth > 0 {
+            let availW = max(0, context.listCardWidth - insets.leading - insets.trailing)
+            childCtx.proposedSize = CGSize(width: availW, height: context.proposedSize.height)
+        }
+        var node = _renderAnyView(content, context: childCtx)
+        node.listRowInsets = insets
+        return node
     }
 }
 
@@ -1759,10 +1813,20 @@ private func _renderTableContainer<Content: View>(
         width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
         height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
     )
-    let cardWidth = max(0, viewport.width - 32)
-    let rowContentWidth = max(0, cardWidth - 40)
+    let styleKind = isForm ? (context.listStyleKind == .automatic ? .insetGrouped : context.listStyleKind) : context.listStyleKind
+
+    let isInsetGroupedGeometry = (styleKind == .automatic || styleKind == .insetGrouped || styleKind == .sidebar)
+    let cardWidth = isInsetGroupedGeometry ? max(0, viewport.width - 32) : viewport.width
+    let defaultRowHorizontalInset: CGFloat = {
+        switch styleKind {
+        case .plain, .grouped, .sidebar: return 16
+        case .inset, .insetGrouped, .automatic: return 20
+        }
+    }()
+    let rowContentWidth = max(0, cardWidth - defaultRowHorizontalInset * 2)
     var rowCtx = context.child(pathKey, proposedSize: CGSize(width: rowContentWidth, height: 52))
     rowCtx.inListOrForm = true
+    rowCtx.listCardWidth = cardWidth
     var sections: [_SwiftUIListSectionData] = []
 
     if let sec = content as? _SectionExtractable {
@@ -1798,12 +1862,93 @@ private func _renderTableContainer<Content: View>(
 
     let totalRows = sections.reduce(0) { $0 + $1.rows.count }
     let hasHeadersOrFooters = sections.contains { $0.headerTitle != nil || $0.footerTitle != nil }
-    let usePlainBackground = !isForm && totalRows == 0 && !hasHeadersOrFooters
-    let tableStyle: UITableView.Style = usePlainBackground ? .plain : .insetGrouped
-    let bgColor: UIColor = usePlainBackground ? .systemBackground : .systemGroupedBackground
+    let effectiveStyleKind: _ListStyleKind
+    if styleKind == .automatic {
+        let usePlainEmpty = !isForm && totalRows == 0 && !hasHeadersOrFooters
+        effectiveStyleKind = usePlainEmpty ? .plain : .insetGrouped
+    } else {
+        effectiveStyleKind = styleKind
+    }
+
+    let tableStyle: UITableView.Style
+    let bgColor: UIColor
+    let cardCornerRadius: CGFloat
+    let sectionSpacingVal: CGFloat
+    let headedTopSpacing: CGFloat?
+    let firstTopInset: CGFloat
+    let uppercasesHeaders: Bool
+    let headerHeight: CGFloat
+    let headerFont: UIFont
+    let sepStyle: UITableView.SeparatorStyle
+    let sepInset: UIEdgeInsets
+
+    switch effectiveStyleKind {
+    case .plain:
+        tableStyle = .plain
+        bgColor = .systemBackground
+        cardCornerRadius = 0
+        sectionSpacingVal = 0
+        headedTopSpacing = nil
+        firstTopInset = 0
+        uppercasesHeaders = false
+        headerHeight = 28
+        headerFont = .systemFont(ofSize: 15, weight: .semibold)
+        sepStyle = .singleLine
+        sepInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 0)
+    case .inset:
+        tableStyle = .plain
+        bgColor = .systemBackground
+        cardCornerRadius = 0
+        sectionSpacingVal = 0
+        headedTopSpacing = nil
+        firstTopInset = 0
+        uppercasesHeaders = false
+        headerHeight = 28
+        headerFont = .systemFont(ofSize: 15, weight: .semibold)
+        sepStyle = .singleLine
+        sepInset = UIEdgeInsets(top: 0, left: 20, bottom: 0, right: 20)
+    case .grouped:
+        tableStyle = .grouped
+        bgColor = .systemGroupedBackground
+        cardCornerRadius = 0
+        sectionSpacingVal = 20
+        headedTopSpacing = 22
+        firstTopInset = 10
+        uppercasesHeaders = true
+        headerHeight = 32
+        headerFont = .systemFont(ofSize: 13, weight: .regular)
+        sepStyle = .singleLine
+        sepInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 0)
+    case .sidebar:
+        tableStyle = .insetGrouped
+        bgColor = .secondarySystemBackground
+        cardCornerRadius = 12
+        sectionSpacingVal = 14
+        headedTopSpacing = 18
+        firstTopInset = 8
+        uppercasesHeaders = false
+        headerHeight = 32
+        headerFont = .systemFont(ofSize: 15, weight: .semibold)
+        sepStyle = .none
+        sepInset = .zero
+    case .insetGrouped, .automatic:
+        tableStyle = .insetGrouped
+        bgColor = .systemGroupedBackground
+        cardCornerRadius = 26
+        sectionSpacingVal = isForm ? 35 : 18
+        headedTopSpacing = 22
+        firstTopInset = 10
+        uppercasesHeaders = false
+        headerHeight = 36
+        headerFont = .systemFont(ofSize: 17, weight: .semibold)
+        sepStyle = .singleLine
+        sepInset = UIEdgeInsets(top: 0, left: 20, bottom: 0, right: 0)
+    }
+
     context.navigationSink?.contentBackgroundColor = bgColor
 
-    let (table, reused) = context.reuseOrCreateView(as: _HostedTableView.self) {
+    let tableID = context.structuralID.child("table_\(tableStyle.rawValue)")
+    let (table, reused) = context.reuseOrCreateView(for: tableID, as: _HostedTableView.self) {
         let tv = _HostedTableView(frame: CGRect(origin: .zero, size: viewport), style: tableStyle)
         tv.register(UITableViewCell.self, forCellReuseIdentifier: "SwiftUIRow")
         return tv
@@ -1812,20 +1957,27 @@ private func _renderTableContainer<Content: View>(
         table.frame = CGRect(origin: table.frame.origin, size: viewport)
     }
     table.backgroundColor = bgColor
-    table.sectionCardCornerRadius = 26
-    table.sectionSpacing = isForm ? 35 : 18
-    table.headedSectionTopSpacing = 22
-    table.firstSectionTopInset = 10
-    table.uppercasesSectionHeaders = false
-    table.sectionHeaderHeight = 36
-    table.sectionHeaderFont = .systemFont(ofSize: 17, weight: .semibold)
-    table.separatorInset = UIEdgeInsets(top: 0, left: 20, bottom: 0, right: 0)
+    table.sectionCardCornerRadius = cardCornerRadius
+    table.sectionSpacing = sectionSpacingVal
+    table.headedSectionTopSpacing = headedTopSpacing
+    table.firstSectionTopInset = firstTopInset
+    table.uppercasesSectionHeaders = uppercasesHeaders
+    table.sectionHeaderHeight = headerHeight
+    table.sectionHeaderFont = headerFont
+    table.separatorStyle = sepStyle
+    table.separatorInset = sepInset
     table.separatorColor = (context.environment.colorScheme == .dark)
         ? .separator
         : UIColor(red: 232.0 / 255.0, green: 232.0 / 255.0, blue: 232.0 / 255.0, alpha: 1.0)
     table.separatorFlowHeight = isForm ? 0.67 : 1.0
 
-    let ds = _SwiftUIListDataSource(sections: sections, minRowHeight: isForm ? 52 : 51.33, rowHorizontalInset: 20, tallRowVerticalPadding: isForm ? 30 : 29)
+    let ds = _SwiftUIListDataSource(
+        sections: sections,
+        minRowHeight: isForm ? 52 : 51.33,
+        rowHorizontalInset: defaultRowHorizontalInset,
+        tallRowVerticalPadding: isForm ? 30 : 29,
+        cardWidth: cardWidth
+    )
     table.retainedDataSource = ds
     table.dataSource = ds
     table.tableDelegate = ds
@@ -3455,7 +3607,7 @@ extension GeometryReader: _OpenPeachPrimitiveRenderable {
         if reused && (abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4) {
             container.frame = CGRect(origin: container.frame.origin, size: size)
         }
-        let proxy = GeometryProxy(size: size)
+        let proxy = GeometryProxy(size: size, safeAreaInsets: context.safeAreaInsets)
         let coordView = context.anchorCoordinateView ?? container
         let child = _OpenPeachGeometryProxyContext.withCoordinateView(coordView) {
             _renderAnyView(content(proxy), context: context.child("GeometryReader", proposedSize: size))
@@ -4134,107 +4286,608 @@ extension _ToolbarModifierView: _OpenPeachPrimitiveRenderable {
     }
 }
 
+@MainActor
+private func _renderPresentedSheetLayer<SheetContent: View>(
+    in size: CGSize,
+    context: _OpenPeachRenderContext,
+    dismissAction: @escaping @MainActor () -> Void,
+    sheetContent: () -> SheetContent
+) -> UIView {
+    let dismiss = DismissAction {
+        dismissAction()
+    }
+    // The sheet's content declares its detents and grabber through preferences, so render it once at
+    // full height to read them, then again at the resting height when that is shorter.
+    func renderSheet(height: CGFloat) -> (node: _RenderedNode, preferences: _PreferenceRenderSink) {
+        var sheetCtx = context.child("sheet", proposedSize: CGSize(width: size.width, height: height))
+        sheetCtx.environment.dismiss = dismiss
+        let preferences = _PreferenceRenderSink()
+        sheetCtx.preferenceSink = preferences
+        return (_renderAnyView(sheetContent(), context: sheetCtx), preferences)
+    }
+    let savedPresenterCount = context.sheetPresentationSink?.presenters.count
+    var (sheetNode, preferences) = renderSheet(height: size.height)
+    let detents = preferences.value(for: _PresentationDetentsKey.self) ?? [.large]
+    let sheetHeight = detents
+        .map { $0._resolvedHeight(in: size.height) }
+        .min() ?? size.height
+    let coversScreen = sheetHeight >= size.height - 0.5
+    if !coversScreen {
+        if let savedPresenterCount, let sink = context.sheetPresentationSink, sink.presenters.count > savedPresenterCount {
+            sink.presenters.removeSubrange(savedPresenterCount...)
+        }
+        (sheetNode, preferences) = renderSheet(height: sheetHeight)
+    }
+    let sheetFrame = CGRect(x: 0, y: size.height - sheetHeight, width: size.width, height: sheetHeight)
+
+    let (sheetWrapper, _) = context.reuseOrCreateView(
+        for: context.structuralID.child("sheetWrapper"),
+        as: UIView.self
+    ) {
+        let v = UIView(frame: sheetFrame)
+        v.backgroundColor = .systemBackground
+        v.layer.cornerRadius = 28
+        v.layer.cornerCurve = .continuous
+        v.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        v.clipsToBounds = true
+        return v
+    }
+    sheetWrapper.layer.cornerRadius = 28
+    sheetWrapper.layer.cornerCurve = .continuous
+    sheetWrapper.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+    _setFrameIfChanged(sheetWrapper, to: sheetFrame)
+    _setFrameIfChanged(sheetNode.view, to: CGRect(origin: .zero, size: sheetNode.size))
+
+    var sheetSubviews: [UIView] = [sheetNode.view]
+    let indicator = preferences.value(for: _PresentationDragIndicatorKey.self) ?? .automatic
+    if indicator == .visible || (indicator == .automatic && detents.count > 1) {
+        let isDark = context.environment.colorScheme == .dark
+        let (grabber, _) = context.reuseOrCreateView(
+            for: context.structuralID.child("sheetGrabber"),
+            as: UIView.self
+        ) {
+            let v = UIView(frame: .zero)
+            v.layer.cornerRadius = 2.5
+            return v
+        }
+        grabber.backgroundColor = isDark
+            ? UIColor(white: 1.0, alpha: 0.3)
+            : UIColor(white: 0.24, alpha: 0.3)
+        _setFrameIfChanged(grabber, to: CGRect(x: (size.width - 36) / 2, y: 5, width: 36, height: 5))
+        sheetSubviews.append(grabber)
+    }
+    _reconcileSubviews(of: sheetWrapper, desired: sheetSubviews)
+    guard !coversScreen else { return sheetWrapper }
+
+    // Like UIKit's sheet presentation, dim what is behind and dismiss on a tap outside the sheet. The
+    // dimming is the sheet's sibling, so taps inside the sheet never reach its recognizer.
+    let (dimming, _) = context.reuseOrCreateView(
+        for: context.structuralID.child("sheetDimming"),
+        as: _OpenPeachInteractiveView.self
+    ) {
+        let v = _OpenPeachInteractiveView(frame: .zero)
+        v.backgroundColor = UIColor(white: 0, alpha: 0.32)
+        v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
+        return v
+    }
+    dimming.onTapAction = { dismiss() }
+    _setFrameIfChanged(dimming, to: CGRect(origin: .zero, size: size))
+    let (layer, _) = context.reuseOrCreateView(
+        for: context.structuralID.child("sheetLayer"),
+        as: UIView.self
+    ) {
+        UIView(frame: .zero)
+    }
+    _setFrameIfChanged(layer, to: CGRect(origin: .zero, size: size))
+    _reconcileSubviews(of: layer, desired: [dimming, sheetWrapper])
+    return layer
+}
+
 extension _SheetModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let base = _renderAnyView(content, context: context.child("sheetBase"))
         guard isPresented.wrappedValue else { return base }
+        let binding = isPresented
+        let onDismissCb = onDismiss
+        let contentBuilder = sheetContent
+        let renderLayer: @MainActor (CGSize) -> UIView = { screenSize in
+            _renderPresentedSheetLayer(
+                in: screenSize,
+                context: context,
+                dismissAction: {
+                    binding.wrappedValue = false
+                    onDismissCb?()
+                },
+                sheetContent: contentBuilder
+            )
+        }
         if let sink = context.sheetPresentationSink {
-            sink.presenters.append { screenSize in _renderSheetLayer(in: screenSize, context: context) }
+            sink.presenters.append(renderLayer)
             return base
         }
-        // Rendered outside a hosting view: present over the declaring view instead.
         let (container, _) = context.reuseOrCreateView(as: UIView.self) {
             UIView(frame: CGRect(origin: .zero, size: base.size))
         }
         _setFrameIfChanged(container, to: CGRect(origin: container.frame.origin, size: base.size))
         _setFrameIfChanged(base.view, to: CGRect(origin: .zero, size: base.size))
-        _reconcileSubviews(of: container, desired: [base.view, _renderSheetLayer(in: base.size, context: context)])
+        _reconcileSubviews(of: container, desired: [base.view, renderLayer(base.size)])
         return _RenderedNode(view: container, size: base.size)
     }
+}
 
-    /// The dimming view and the sheet, sized to `size` and resting at the sheet's smallest detent.
-    @MainActor private func _renderSheetLayer(in size: CGSize, context: _OpenPeachRenderContext) -> UIView {
+extension _ItemSheetModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let base = _renderAnyView(content, context: context.child("itemSheetBase"))
+        guard let currentItem = item.wrappedValue else { return base }
+        let binding = item
+        let onDismissCb = onDismiss
+        let contentBuilder = sheetContent
+        let renderLayer: @MainActor (CGSize) -> UIView = { screenSize in
+            _renderPresentedSheetLayer(
+                in: screenSize,
+                context: context,
+                dismissAction: {
+                    binding.wrappedValue = nil
+                    onDismissCb?()
+                },
+                sheetContent: { contentBuilder(currentItem) }
+            )
+        }
+        if let sink = context.sheetPresentationSink {
+            sink.presenters.append(renderLayer)
+            return base
+        }
+        let (container, _) = context.reuseOrCreateView(as: UIView.self) {
+            UIView(frame: CGRect(origin: .zero, size: base.size))
+        }
+        _setFrameIfChanged(container, to: CGRect(origin: container.frame.origin, size: base.size))
+        _setFrameIfChanged(base.view, to: CGRect(origin: .zero, size: base.size))
+        _reconcileSubviews(of: container, desired: [base.view, renderLayer(base.size)])
+        return _RenderedNode(view: container, size: base.size)
+    }
+}
+
+@MainActor
+private func _renderFullScreenCoverLayer<CoverContent: View>(
+    in size: CGSize,
+    context: _OpenPeachRenderContext,
+    dismissAction: @escaping @MainActor () -> Void,
+    coverContent: () -> CoverContent
+) -> UIView {
+    let dismiss = DismissAction { dismissAction() }
+    var coverCtx = context.child("fullScreenCover", proposedSize: size)
+    coverCtx.environment.dismiss = dismiss
+    let coverNode = _renderAnyView(coverContent(), context: coverCtx)
+    let (wrapper, _) = context.reuseOrCreateView(
+        for: context.structuralID.child("fullScreenCoverWrapper"),
+        as: UIView.self
+    ) {
+        let v = UIView(frame: CGRect(origin: .zero, size: size))
+        v.backgroundColor = .systemBackground
+        v.layer.cornerRadius = 0
+        v.clipsToBounds = true
+        return v
+    }
+    _setFrameIfChanged(wrapper, to: CGRect(origin: .zero, size: size))
+    let origin = _alignedOrigin(childSize: coverNode.size, containerSize: size, alignment: .center)
+    _setFrameIfChanged(coverNode.view, to: CGRect(origin: origin, size: coverNode.size))
+    _reconcileSubviews(of: wrapper, desired: [coverNode.view])
+    return wrapper
+}
+
+extension _FullScreenCoverModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let base = _renderAnyView(content, context: context.child("coverBase"))
+        guard isPresented.wrappedValue else { return base }
         let binding = isPresented
-        let dismiss = DismissAction {
-            binding.wrappedValue = false
+        let onDismissCb = onDismiss
+        let contentBuilder = coverContent
+        let renderLayer: @MainActor (CGSize) -> UIView = { screenSize in
+            _renderFullScreenCoverLayer(
+                in: screenSize,
+                context: context,
+                dismissAction: {
+                    binding.wrappedValue = false
+                    onDismissCb?()
+                },
+                coverContent: contentBuilder
+            )
         }
-        // The sheet's content declares its detents and grabber through preferences, so render it once at
-        // full height to read them, then again at the resting height when that is shorter.
-        func renderSheet(height: CGFloat) -> (node: _RenderedNode, preferences: _PreferenceRenderSink) {
-            var sheetCtx = context.child("sheet", proposedSize: CGSize(width: size.width, height: height))
-            sheetCtx.environment.dismiss = dismiss
-            let preferences = _PreferenceRenderSink()
-            sheetCtx.preferenceSink = preferences
-            return (_renderAnyView(sheetContent(), context: sheetCtx), preferences)
+        if let sink = context.sheetPresentationSink {
+            sink.presenters.append(renderLayer)
+            return base
         }
-        let savedPresenterCount = context.sheetPresentationSink?.presenters.count
-        var (sheetNode, preferences) = renderSheet(height: size.height)
-        let detents = preferences.value(for: _PresentationDetentsKey.self) ?? [.large]
-        let sheetHeight = detents
-            .map { $0._resolvedHeight(in: size.height) }
-            .min() ?? size.height
-        let coversScreen = sheetHeight >= size.height - 0.5
-        if !coversScreen {
-            if let savedPresenterCount, let sink = context.sheetPresentationSink, sink.presenters.count > savedPresenterCount {
-                sink.presenters.removeSubrange(savedPresenterCount...)
-            }
-            (sheetNode, preferences) = renderSheet(height: sheetHeight)
+        let (container, _) = context.reuseOrCreateView(as: UIView.self) {
+            UIView(frame: CGRect(origin: .zero, size: base.size))
         }
-        let sheetFrame = CGRect(x: 0, y: size.height - sheetHeight, width: size.width, height: sheetHeight)
+        _setFrameIfChanged(container, to: CGRect(origin: container.frame.origin, size: base.size))
+        _setFrameIfChanged(base.view, to: CGRect(origin: .zero, size: base.size))
+        _reconcileSubviews(of: container, desired: [base.view, renderLayer(base.size)])
+        return _RenderedNode(view: container, size: base.size)
+    }
+}
 
-        let (sheetWrapper, _) = context.reuseOrCreateView(
-            for: context.structuralID.child("sheetWrapper"),
-            as: UIView.self
-        ) {
-            let v = UIView(frame: sheetFrame)
-            v.backgroundColor = .systemBackground
-            v.layer.cornerRadius = 16
-            v.clipsToBounds = true
+extension _ItemFullScreenCoverModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let base = _renderAnyView(content, context: context.child("itemCoverBase"))
+        guard let currentItem = item.wrappedValue else { return base }
+        let binding = item
+        let onDismissCb = onDismiss
+        let contentBuilder = coverContent
+        let renderLayer: @MainActor (CGSize) -> UIView = { screenSize in
+            _renderFullScreenCoverLayer(
+                in: screenSize,
+                context: context,
+                dismissAction: {
+                    binding.wrappedValue = nil
+                    onDismissCb?()
+                },
+                coverContent: { contentBuilder(currentItem) }
+            )
+        }
+        if let sink = context.sheetPresentationSink {
+            sink.presenters.append(renderLayer)
+            return base
+        }
+        let (container, _) = context.reuseOrCreateView(as: UIView.self) {
+            UIView(frame: CGRect(origin: .zero, size: base.size))
+        }
+        _setFrameIfChanged(container, to: CGRect(origin: container.frame.origin, size: base.size))
+        _setFrameIfChanged(base.view, to: CGRect(origin: .zero, size: base.size))
+        _reconcileSubviews(of: container, desired: [base.view, renderLayer(base.size)])
+        return _RenderedNode(view: container, size: base.size)
+    }
+}
+
+extension _AlertModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let base = _renderAnyView(content, context: context.child("alertBase"))
+        guard isPresented() else { return base }
+        let dismissFn = dismiss
+        let alertTitle = title
+        let alertMessage = message
+        let alertButtons = buttons
+        let renderAlert: @MainActor (CGSize) -> UIView = { screenSize in
+            let isDark = context.environment.colorScheme == .dark
+            let cardWidth: CGFloat = 270
+            let normalizedButtons: [_AlertButtonSpec] = alertButtons.isEmpty
+                ? [_AlertButtonSpec(title: "OK", role: nil, action: nil)]
+                : alertButtons
+
+            let overlay = UIView(frame: CGRect(origin: .zero, size: screenSize))
+            overlay.backgroundColor = .clear
+
+            let backdrop = UIView(frame: CGRect(origin: .zero, size: screenSize))
+            backdrop.backgroundColor = UIColor(white: 0, alpha: 0.42)
+            overlay.addSubview(backdrop)
+
+            let card = UIView(frame: .zero)
+            card.backgroundColor = isDark
+                ? UIColor(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 0.96)
+                : UIColor(red: 242.0 / 255.0, green: 242.0 / 255.0, blue: 247.0 / 255.0, alpha: 0.96)
+            card.layer.cornerRadius = 14
+            card.layer.cornerCurve = .continuous
+            card.clipsToBounds = true
+
+            var cursorY: CGFloat = 20
+            let textWidth = cardWidth - 32
+
+            let titleLabel = UILabel()
+            titleLabel.text = alertTitle
+            titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+            titleLabel.textColor = isDark ? .white : .label
+            titleLabel.textAlignment = .center
+            titleLabel.numberOfLines = 0
+            let titleSize = titleLabel.sizeThatFits(CGSize(width: textWidth, height: 200))
+            let titleH = max(22, ceil(titleSize.height))
+            titleLabel.frame = CGRect(x: 16, y: cursorY, width: textWidth, height: titleH)
+            card.addSubview(titleLabel)
+            cursorY += titleH
+
+            if let msg = alertMessage, !msg.isEmpty {
+                cursorY += 6
+                let msgLabel = UILabel()
+                msgLabel.text = msg
+                msgLabel.font = .systemFont(ofSize: 13, weight: .regular)
+                msgLabel.textColor = isDark
+                    ? .secondaryLabel
+                    : UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 1.0)
+                msgLabel.textAlignment = .center
+                msgLabel.numberOfLines = 0
+                let msgSize = msgLabel.sizeThatFits(CGSize(width: textWidth, height: 300))
+                let msgH = max(18, ceil(msgSize.height))
+                msgLabel.frame = CGRect(x: 16, y: cursorY, width: textWidth, height: msgH)
+                card.addSubview(msgLabel)
+                cursorY += msgH
+            }
+
+            cursorY += 18
+
+            let sepColor: UIColor = .separator
+            let headerSep = UIView(frame: CGRect(x: 0, y: cursorY, width: cardWidth, height: 0.5))
+            headerSep.backgroundColor = sepColor
+            card.addSubview(headerSep)
+            cursorY += 0.5
+
+            @MainActor
+            func makeAlertButton(_ spec: _AlertButtonSpec, frame: CGRect) -> _OpenPeachInteractiveView {
+                let btn = _OpenPeachInteractiveView(frame: frame)
+                btn.backgroundColor = .clear
+                let lbl = UILabel(frame: CGRect(x: 6, y: (frame.height - 22) / 2, width: max(0, frame.width - 12), height: 22))
+                lbl.text = spec.title
+                lbl.font = .systemFont(ofSize: 17, weight: spec.role == .cancel ? .semibold : .regular)
+                lbl.textColor = spec.role == .destructive ? .systemRed : .systemBlue
+                lbl.textAlignment = .center
+                btn.addSubview(lbl)
+                btn.onTapAction = {
+                    spec.action?()
+                    dismissFn()
+                }
+                btn.addGestureRecognizer(UITapGestureRecognizer { [weak btn] _ in btn?.triggerTap() })
+                return btn
+            }
+
+            if normalizedButtons.count == 2 {
+                let halfW = (cardWidth - 0.5) / 2
+                let btn0 = makeAlertButton(normalizedButtons[0], frame: CGRect(x: 0, y: cursorY, width: halfW, height: 44))
+                let vSep = UIView(frame: CGRect(x: halfW, y: cursorY, width: 0.5, height: 44))
+                vSep.backgroundColor = sepColor
+                let btn1 = makeAlertButton(normalizedButtons[1], frame: CGRect(x: halfW + 0.5, y: cursorY, width: halfW, height: 44))
+                card.addSubview(btn0)
+                card.addSubview(vSep)
+                card.addSubview(btn1)
+                cursorY += 44
+            } else {
+                for (idx, spec) in normalizedButtons.enumerated() {
+                    if idx > 0 {
+                        let hSep = UIView(frame: CGRect(x: 0, y: cursorY, width: cardWidth, height: 0.5))
+                        hSep.backgroundColor = sepColor
+                        card.addSubview(hSep)
+                        cursorY += 0.5
+                    }
+                    let btn = makeAlertButton(spec, frame: CGRect(x: 0, y: cursorY, width: cardWidth, height: 44))
+                    card.addSubview(btn)
+                    cursorY += 44
+                }
+            }
+
+            let cardH = cursorY
+            card.frame = CGRect(
+                x: floor((screenSize.width - cardWidth) / 2),
+                y: floor((screenSize.height - cardH) / 2),
+                width: cardWidth,
+                height: cardH
+            )
+            overlay.addSubview(card)
+            return overlay
+        }
+
+        if let sink = context.sheetPresentationSink {
+            sink.presenters.append(renderAlert)
+            return base
+        }
+        let (container, _) = context.reuseOrCreateView(as: UIView.self) {
+            UIView(frame: CGRect(origin: .zero, size: base.size))
+        }
+        _setFrameIfChanged(container, to: CGRect(origin: container.frame.origin, size: base.size))
+        _setFrameIfChanged(base.view, to: CGRect(origin: .zero, size: base.size))
+        _reconcileSubviews(of: container, desired: [base.view, renderAlert(base.size)])
+        return _RenderedNode(view: container, size: base.size)
+    }
+}
+
+extension _ConfirmationDialogModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let base = _renderAnyView(content, context: context.child("dialogBase"))
+        guard isPresented() else { return base }
+        let dismissFn = dismiss
+        let dialogTitle = title
+        let dialogTitleVis = titleVisibility
+        let dialogMessage = message
+        let dialogButtons = buttons
+        let safeBottom = context.safeAreaInsets.bottom
+
+        let renderDialog: @MainActor (CGSize) -> UIView = { screenSize in
+            let isDark = context.environment.colorScheme == .dark
+            let margin: CGFloat = 8
+            let cardWidth = max(200, screenSize.width - margin * 2)
+            let cardBg = isDark
+                ? UIColor(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 0.96)
+                : UIColor(red: 242.0 / 255.0, green: 242.0 / 255.0, blue: 247.0 / 255.0, alpha: 0.96)
+
+            let overlay = UIView(frame: CGRect(origin: .zero, size: screenSize))
+            overlay.backgroundColor = .clear
+
+            let backdrop = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: screenSize))
+            backdrop.backgroundColor = UIColor(white: 0, alpha: 0.42)
+            backdrop.onTapAction = { dismissFn() }
+            backdrop.addGestureRecognizer(UITapGestureRecognizer { [weak backdrop] _ in backdrop?.triggerTap() })
+            overlay.addSubview(backdrop)
+
+            let cancelSpec = dialogButtons.first { $0.role == .cancel }
+                ?? _AlertButtonSpec(title: "Cancel", role: .cancel, action: nil)
+            let actionSpecs = dialogButtons.filter { $0.role != .cancel }
+
+            @MainActor
+            func makeDialogButton(_ spec: _AlertButtonSpec, frame: CGRect, isCancel: Bool) -> _OpenPeachInteractiveView {
+                let btn = _OpenPeachInteractiveView(frame: frame)
+                btn.backgroundColor = .clear
+                let lbl = UILabel(frame: CGRect(x: 12, y: (frame.height - 24) / 2, width: max(0, frame.width - 24), height: 24))
+                lbl.text = spec.title
+                lbl.font = .systemFont(ofSize: 20, weight: isCancel ? .semibold : .regular)
+                lbl.textColor = spec.role == .destructive ? .systemRed : .systemBlue
+                lbl.textAlignment = .center
+                btn.addSubview(lbl)
+                btn.onTapAction = {
+                    spec.action?()
+                    dismissFn()
+                }
+                btn.addGestureRecognizer(UITapGestureRecognizer { [weak btn] _ in btn?.triggerTap() })
+                return btn
+            }
+
+            let cancelCard = UIView(frame: .zero)
+            cancelCard.backgroundColor = isDark ? UIColor(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 1.0) : .white
+            cancelCard.layer.cornerRadius = 14
+            cancelCard.layer.cornerCurve = .continuous
+            cancelCard.clipsToBounds = true
+            let cancelBtn = makeDialogButton(cancelSpec, frame: CGRect(x: 0, y: 0, width: cardWidth, height: 56), isCancel: true)
+            cancelCard.addSubview(cancelBtn)
+
+            let bottomPad = max(8, safeBottom)
+            let cancelY = screenSize.height - bottomPad - 56
+            cancelCard.frame = CGRect(x: margin, y: cancelY, width: cardWidth, height: 56)
+            overlay.addSubview(cancelCard)
+
+            let showHeader = dialogTitleVis != .hidden && (!dialogTitle.isEmpty || (dialogMessage != nil && !dialogMessage!.isEmpty))
+            if showHeader || !actionSpecs.isEmpty {
+                let mainCard = UIView(frame: .zero)
+                mainCard.backgroundColor = cardBg
+                mainCard.layer.cornerRadius = 14
+                mainCard.layer.cornerCurve = .continuous
+                mainCard.clipsToBounds = true
+                var cursorY: CGFloat = 0
+
+                if showHeader {
+                    cursorY += 14
+                    if !dialogTitle.isEmpty {
+                        let tLbl = UILabel()
+                        tLbl.text = dialogTitle
+                        tLbl.font = .systemFont(ofSize: 13, weight: .semibold)
+                        tLbl.textColor = .secondaryLabel
+                        tLbl.textAlignment = .center
+                        tLbl.numberOfLines = 0
+                        let sz = tLbl.sizeThatFits(CGSize(width: cardWidth - 32, height: 120))
+                        let h = max(18, ceil(sz.height))
+                        tLbl.frame = CGRect(x: 16, y: cursorY, width: cardWidth - 32, height: h)
+                        mainCard.addSubview(tLbl)
+                        cursorY += h
+                    }
+                    if let msg = dialogMessage, !msg.isEmpty {
+                        cursorY += 4
+                        let mLbl = UILabel()
+                        mLbl.text = msg
+                        mLbl.font = .systemFont(ofSize: 13, weight: .regular)
+                        mLbl.textColor = .secondaryLabel
+                        mLbl.textAlignment = .center
+                        mLbl.numberOfLines = 0
+                        let sz = mLbl.sizeThatFits(CGSize(width: cardWidth - 32, height: 160))
+                        let h = max(18, ceil(sz.height))
+                        mLbl.frame = CGRect(x: 16, y: cursorY, width: cardWidth - 32, height: h)
+                        mainCard.addSubview(mLbl)
+                        cursorY += h
+                    }
+                    cursorY += 14
+                }
+
+                for (idx, spec) in actionSpecs.enumerated() {
+                    if showHeader || idx > 0 {
+                        let sep = UIView(frame: CGRect(x: 0, y: cursorY, width: cardWidth, height: 0.5))
+                        sep.backgroundColor = .separator
+                        mainCard.addSubview(sep)
+                        cursorY += 0.5
+                    }
+                    let btn = makeDialogButton(spec, frame: CGRect(x: 0, y: cursorY, width: cardWidth, height: 56), isCancel: false)
+                    mainCard.addSubview(btn)
+                    cursorY += 56
+                }
+
+                mainCard.frame = CGRect(x: margin, y: cancelY - 8 - cursorY, width: cardWidth, height: cursorY)
+                overlay.addSubview(mainCard)
+            }
+
+            return overlay
+        }
+
+        if let sink = context.sheetPresentationSink {
+            sink.presenters.append(renderDialog)
+            return base
+        }
+        let (container, _) = context.reuseOrCreateView(as: UIView.self) {
+            UIView(frame: CGRect(origin: .zero, size: base.size))
+        }
+        _setFrameIfChanged(container, to: CGRect(origin: container.frame.origin, size: base.size))
+        _setFrameIfChanged(base.view, to: CGRect(origin: .zero, size: base.size))
+        _reconcileSubviews(of: container, desired: [base.view, renderDialog(base.size)])
+        return _RenderedNode(view: container, size: base.size)
+    }
+}
+
+extension _SafeAreaInsetModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let viewport = CGSize(
+            width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
+            height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
+        )
+        let gap = spacing ?? 0
+
+        let insetCtx = context.child("safeAreaInsetBar", proposedSize: viewport)
+        let insetNode = _renderAnyView(insetContent, context: insetCtx)
+
+        var childCtx = context.child("safeAreaInsetContent", proposedSize: viewport)
+        let insetOrigin: CGPoint
+        let insetSize: CGSize
+        switch edge {
+        case .top:
+            let safeTop = context.safeAreaInsets.top
+            let barH = insetNode.size.height
+            let barW = insetNode.expandsWidth ? viewport.width : min(viewport.width, insetNode.size.width)
+            let barX = _alignedOrigin(childSize: CGSize(width: barW, height: barH), containerSize: viewport, alignment: alignment).x
+            insetOrigin = CGPoint(x: barX, y: safeTop)
+            insetSize = CGSize(width: barW, height: barH)
+            childCtx.safeAreaInsets.top = safeTop + barH + gap
+            childCtx.scrollSafeAreaInset.top = max(context.scrollSafeAreaInset.top, safeTop) + barH + gap
+        case .bottom:
+            let safeBottom = context.safeAreaInsets.bottom
+            let barH = insetNode.size.height
+            let barW = insetNode.expandsWidth ? viewport.width : min(viewport.width, insetNode.size.width)
+            let barX = _alignedOrigin(childSize: CGSize(width: barW, height: barH), containerSize: viewport, alignment: alignment).x
+            insetOrigin = CGPoint(x: barX, y: max(0, viewport.height - safeBottom - barH))
+            insetSize = CGSize(width: barW, height: barH)
+            childCtx.safeAreaInsets.bottom = safeBottom + barH + gap
+            childCtx.scrollSafeAreaInset.bottom = max(context.scrollSafeAreaInset.bottom, safeBottom) + barH + gap
+        case .leading:
+            let safeLeading = context.safeAreaInsets.leading
+            let barW = insetNode.size.width
+            let barH = insetNode.expandsHeight ? viewport.height : min(viewport.height, insetNode.size.height)
+            let barY = _alignedOrigin(childSize: CGSize(width: barW, height: barH), containerSize: viewport, alignment: alignment).y
+            insetOrigin = CGPoint(x: safeLeading, y: barY)
+            insetSize = CGSize(width: barW, height: barH)
+            childCtx.safeAreaInsets.leading = safeLeading + barW + gap
+            childCtx.scrollSafeAreaInset.leading = max(context.scrollSafeAreaInset.leading, safeLeading) + barW + gap
+        case .trailing:
+            let safeTrailing = context.safeAreaInsets.trailing
+            let barW = insetNode.size.width
+            let barH = insetNode.expandsHeight ? viewport.height : min(viewport.height, insetNode.size.height)
+            let barY = _alignedOrigin(childSize: CGSize(width: barW, height: barH), containerSize: viewport, alignment: alignment).y
+            insetOrigin = CGPoint(x: max(0, viewport.width - safeTrailing - barW), y: barY)
+            insetSize = CGSize(width: barW, height: barH)
+            childCtx.safeAreaInsets.trailing = safeTrailing + barW + gap
+            childCtx.scrollSafeAreaInset.trailing = max(context.scrollSafeAreaInset.trailing, safeTrailing) + barW + gap
+        }
+
+        let baseNode = _renderAnyView(content, context: childCtx)
+        let containerSize = CGSize(
+            width: max(viewport.width, baseNode.size.width),
+            height: max(viewport.height, baseNode.size.height)
+        )
+        let (container, _) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: containerSize))
+            v.backgroundColor = .clear
             return v
         }
-        _setFrameIfChanged(sheetWrapper, to: sheetFrame)
-        _setFrameIfChanged(sheetNode.view, to: CGRect(origin: .zero, size: sheetNode.size))
-
-        var sheetSubviews: [UIView] = [sheetNode.view]
-        let indicator = preferences.value(for: _PresentationDragIndicatorKey.self) ?? .automatic
-        if indicator == .visible || (indicator == .automatic && detents.count > 1) {
-            let (grabber, _) = context.reuseOrCreateView(
-                for: context.structuralID.child("sheetGrabber"),
-                as: UIView.self
-            ) {
-                let v = UIView(frame: .zero)
-                v.backgroundColor = UIColor(white: 0.24, alpha: 0.3)
-                v.layer.cornerRadius = 2.5
-                return v
-            }
-            _setFrameIfChanged(grabber, to: CGRect(x: (size.width - 36) / 2, y: 5, width: 36, height: 5))
-            sheetSubviews.append(grabber)
-        }
-        _reconcileSubviews(of: sheetWrapper, desired: sheetSubviews)
-        guard !coversScreen else { return sheetWrapper }
-
-        // Like UIKit's sheet presentation, dim what is behind and dismiss on a tap outside the sheet. The
-        // dimming is the sheet's sibling, so taps inside the sheet never reach its recognizer.
-        let (dimming, _) = context.reuseOrCreateView(
-            for: context.structuralID.child("sheetDimming"),
-            as: _OpenPeachInteractiveView.self
-        ) {
-            let v = _OpenPeachInteractiveView(frame: .zero)
-            v.backgroundColor = UIColor(white: 0, alpha: 0.2)
-            v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
-            return v
-        }
-        dimming.onTapAction = { dismiss() }
-        _setFrameIfChanged(dimming, to: CGRect(origin: .zero, size: size))
-        let (layer, _) = context.reuseOrCreateView(
-            for: context.structuralID.child("sheetLayer"),
-            as: UIView.self
-        ) {
-            UIView(frame: .zero)
-        }
-        _setFrameIfChanged(layer, to: CGRect(origin: .zero, size: size))
-        _reconcileSubviews(of: layer, desired: [dimming, sheetWrapper])
-        return layer
+        _setFrameIfChanged(container, to: CGRect(origin: container.frame.origin, size: containerSize))
+        _setFrameIfChanged(baseNode.view, to: CGRect(origin: .zero, size: baseNode.size))
+        _setFrameIfChanged(insetNode.view, to: CGRect(origin: insetOrigin, size: insetSize))
+        _reconcileSubviews(of: container, desired: [baseNode.view, insetNode.view])
+        return _RenderedNode(
+            view: container,
+            size: containerSize,
+            expandsWidth: baseNode.expandsWidth,
+            expandsHeight: baseNode.expandsHeight,
+            ignoresKeyboardSafeArea: baseNode.ignoresKeyboardSafeArea,
+            ignoredSafeAreaEdges: baseNode.ignoredSafeAreaEdges
+        )
     }
 }
 
@@ -4260,6 +4913,7 @@ open class _UIHostingView<Content: View>: UIView {
     private var _dirtyObservationIDs: Set<StructuralID> = []
     private var _renderedRootView: UIView?
     private var _renderedRootIgnoresKeyboard: Bool = false
+    private var _renderedRootIgnoredSafeAreaEdges: Edge.Set = []
     private var _pendingAnimation: Animation?
     private var _hasPendingAnimation: Bool = false
     nonisolated(unsafe) private var _keyboardObservers: [NSObjectProtocol] = []
@@ -4331,20 +4985,40 @@ open class _UIHostingView<Content: View>: UIView {
         setNeedsLayout()
     }
 
-    private func _rootAlignedOrigin(childSize: CGSize, containerSize: CGSize) -> CGPoint {
+    private func _effectiveSafeAreaInsets() -> EdgeInsets {
+        let uiSafe: UIEdgeInsets = (superview != nil) ? safeAreaInsets : UIScreen.main.safeAreaInsets
+        return EdgeInsets(
+            top: uiSafe.top,
+            leading: uiSafe.left,
+            bottom: uiSafe.bottom,
+            trailing: uiSafe.right
+        )
+    }
+
+    private func _rootAlignedOrigin(
+        childSize: CGSize,
+        containerSize: CGSize,
+        ignoredEdges: Edge.Set = []
+    ) -> CGPoint {
         let base = _alignedOrigin(childSize: childSize, containerSize: containerSize, alignment: .center)
         if _hostingController?.navigationController == nil && childSize.height < containerSize.height {
             if childSize.width >= containerSize.width - 1 {
+                if ignoredEdges.contains(.top) {
+                    return CGPoint(x: max(0, base.x), y: 0)
+                }
                 return CGPoint(x: base.x, y: UIScreen.main.statusBarHeight)
             }
-            let safeTop = safeAreaInsets.top
-            let safeBottom = safeAreaInsets.bottom
+            let safeTop = ignoredEdges.contains(.top) ? 0 : safeAreaInsets.top
+            let safeBottom = ignoredEdges.contains(.bottom) ? 0 : safeAreaInsets.bottom
             if safeTop > 0 || safeBottom > 0 {
                 let safeH = max(0, containerSize.height - safeTop - safeBottom)
                 return CGPoint(x: base.x, y: safeTop + (safeH - childSize.height) / 2)
             }
         }
-        return base
+        return CGPoint(
+            x: max(0, min(base.x, max(0, containerSize.width - childSize.width))),
+            y: max(0, min(base.y, max(0, containerSize.height - childSize.height)))
+        )
     }
 
     open override func layoutSubviews() {
@@ -4356,7 +5030,11 @@ open class _UIHostingView<Content: View>: UIView {
             let containerSize = (kbHeight > 0 && !_renderedRootIgnoresKeyboard)
                 ? CGSize(width: bounds.size.width, height: max(0, bounds.size.height - kbHeight))
                 : bounds.size
-            let origin = _rootAlignedOrigin(childSize: rendered.frame.size, containerSize: containerSize)
+            let origin = _rootAlignedOrigin(
+                childSize: rendered.frame.size,
+                containerSize: containerSize,
+                ignoredEdges: _renderedRootIgnoredSafeAreaEdges
+            )
             _setFrameIfChanged(rendered, to: CGRect(origin: origin, size: rendered.frame.size))
             rendered.layoutIfNeeded()
         }
@@ -4492,6 +5170,8 @@ open class _UIHostingView<Content: View>: UIView {
         )
         context.keyboardInsetBottom = kbHeight
         context.keyboardSafeAreaHeight = safeSize.height
+        context.safeAreaInsets = _effectiveSafeAreaInsets()
+        context.rootBoundsSize = targetSize
         let sheetSink = _SheetPresentationSink()
         context.sheetPresentationSink = sheetSink
 
@@ -4553,7 +5233,11 @@ open class _UIHostingView<Content: View>: UIView {
         }
 
         let alignmentContainer = (kbHeight > 0 && !node.ignoresKeyboardSafeArea) ? safeSize : targetSize
-        let origin = _rootAlignedOrigin(childSize: node.size, containerSize: alignmentContainer)
+        let origin = _rootAlignedOrigin(
+            childSize: node.size,
+            containerSize: alignmentContainer,
+            ignoredEdges: node.ignoredSafeAreaEdges
+        )
         _setFrameIfChanged(node.view, to: CGRect(origin: origin, size: node.size))
         _reconcileSubviews(of: self, desired: [node.view] + sheetViews, preserve: exitingViewIDs)
         node.view.layoutIfNeeded()
@@ -4565,6 +5249,7 @@ open class _UIHostingView<Content: View>: UIView {
         )
         _renderedRootView = node.view
         _renderedRootIgnoresKeyboard = node.ignoresKeyboardSafeArea
+        _renderedRootIgnoredSafeAreaEdges = node.ignoredSafeAreaEdges
 
         // Deterministic eviction of unmounted state boxes, Combine subscriptions, and UIViews/CALayers.
         let stateEviction = _stateStore.endRenderPass()

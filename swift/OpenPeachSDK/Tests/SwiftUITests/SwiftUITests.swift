@@ -514,7 +514,7 @@ final class SwiftUITests: XCTestCase {
         func sheetFrame(in hostVC: UIHostingController<SheetHost>) -> CGRect? {
             let label = findAllSubviews(ofType: UILabel.self, in: hostVC.view).first { $0.text == "Sheet" }
             var view = label?.superview
-            while let current = view, current.layer.cornerRadius != 16 { view = current.superview }
+            while let current = view, current.layer.cornerRadius != 28 { view = current.superview }
             return view?.frame
         }
 
