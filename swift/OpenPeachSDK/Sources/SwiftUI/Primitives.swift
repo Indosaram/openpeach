@@ -1230,38 +1230,42 @@ public struct ProgressView: View {
     public typealias Body = Never
     public let value: Double?
     public let total: Double
+    internal let labelView: AnyView?
 
     public init() {
         self.value = nil
         self.total = 1.0
+        self.labelView = nil
     }
 
     public init(_ title: String) {
-        _ = title
         self.value = nil
         self.total = 1.0
+        self.labelView = AnyView(Text(title))
     }
 
     public init(_ title: String, value: Double?, total: Double = 1.0) {
-        _ = title
         self.value = value
         self.total = total
+        self.labelView = AnyView(Text(title))
     }
 
     public init(value: Double, total: Double = 1.0) {
         self.value = value
         self.total = total
+        self.labelView = nil
     }
 
     public init<Label: View>(value: Double?, total: Double = 1.0, @ViewBuilder label: () -> Label) {
-        _ = label
         self.value = value
         self.total = total
+        self.labelView = AnyView(label())
     }
 
     public init(_ configuration: ProgressViewStyleConfiguration) {
         self.value = configuration.fractionCompleted
         self.total = 1.0
+        self.labelView = nil
     }
 
     public var body: Never { fatalError("ProgressView is a primitive view") }
@@ -1327,10 +1331,25 @@ public extension ProgressViewStyle where Self == CircularProgressViewStyle {
     static var circular: CircularProgressViewStyle { CircularProgressViewStyle() }
 }
 
+internal enum _ProgressViewStyleKind: Equatable, Sendable {
+    case automatic
+    case linear
+    case circular
+}
+
 public extension View {
-    func progressViewStyle<S: ProgressViewStyle>(_ style: S) -> Self {
-        _ = style
-        return self
+    func progressViewStyle<S: ProgressViewStyle>(_ style: S) -> _ContextModifierView<Self> {
+        let kind: _ProgressViewStyleKind
+        if style is CircularProgressViewStyle {
+            kind = .circular
+        } else if style is LinearProgressViewStyle {
+            kind = .linear
+        } else {
+            kind = .automatic
+        }
+        return _ContextModifierView(content: self) { ctx in
+            ctx.progressViewStyleKind = kind
+        }
     }
 }
 
