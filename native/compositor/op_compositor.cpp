@@ -233,6 +233,7 @@ struct LayerNode {
   // Extended compositor effects (Liquid Glass / linear gradients)
   double backdrop_blur_sigma = 0.0;
   Rgba backdrop_tint{0.0, 0.0, 0.0, 0.0};
+  double glass_specular_opacity = 0.0;
   LinearGradientData gradient;
 
   uint32_t content_kind = OP_CONTENT_NONE;
@@ -265,6 +266,7 @@ struct FrameLayerRecord {
   double opacity = 1.0;
   bool hidden = false;
   double backdrop_blur_sigma = 0.0;
+  double glass_specular_opacity = 0.0;
   SkM44 world_matrix = SkM44();
   SkIRect world_bounds = SkIRect::MakeEmpty();
   SkIRect subtree_world_bounds = SkIRect::MakeEmpty();
@@ -2323,6 +2325,46 @@ struct op_compositor {
                 visual_changed = true;
                 break;
               }
+              case OP_FIELD_BACKDROP_BLUR_SIGMA: {
+                double sigma = 0.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(sigma)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                const double sanitized =
+                    (std::isfinite(sigma) && sigma > 0.0) ? sigma : 0.0;
+                if (sanitized != node->backdrop_blur_sigma) {
+                  node->backdrop_blur_sigma = sanitized;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_BACKDROP_TINT: {
+                openpeach::Rgba tint;
+                if (value_type != OP_VT_COLOR || !rec.readColor(tint)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (tint != node->backdrop_tint) {
+                  node->backdrop_tint = tint;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_GLASS_SPECULAR_OPACITY: {
+                double spec = 0.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(spec)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                const double sanitized =
+                    std::isfinite(spec) ? std::clamp(spec, 0.0, 1.0) : 0.0;
+                if (sanitized != node->glass_specular_opacity) {
+                  node->glass_specular_opacity = sanitized;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
               default:
                 if (!rec.skipTypedValue(value_type)) return OP_COMP_ERR_INVALID_COMMIT;
                 break;
@@ -2761,6 +2803,7 @@ struct op_compositor {
     rec.opacity = node.opacity;
     rec.hidden = node.hidden;
     rec.backdrop_blur_sigma = node.backdrop_blur_sigma;
+    rec.glass_specular_opacity = node.glass_specular_opacity;
     rec.world_matrix = layer_world;
     rec.world_bounds = world_bounds;
     rec.subtree_world_bounds = subtree_bounds;
@@ -3448,8 +3491,14 @@ struct op_compositor {
     const bool self_intersects_dirty =
         SkIRect::Intersects(rit->second.world_bounds, dirty_clip);
 
-    // Liquid Glass / backdropFilter blur (drawn live against persistent surface)
-    if (self_intersects_dirty && node.backdrop_blur_sigma > 0.0 &&
+    // Liquid Glass / backdropFilter blur + tint + specular sheen + 0.75px rim highlight
+    const bool has_backdrop_blur =
+        std::isfinite(node.backdrop_blur_sigma) && node.backdrop_blur_sigma > 0.0;
+    const bool has_backdrop_tint = node.backdrop_tint.a > 0.0;
+    const bool has_glass_specular =
+        std::isfinite(node.glass_specular_opacity) && node.glass_specular_opacity > 0.0;
+    if (self_intersects_dirty &&
+        (has_backdrop_blur || has_backdrop_tint || has_glass_specular) &&
         rect.width() > 0.0f && rect.height() > 0.0f) {
       canvas->save();
       if (node.corner_radius > 0.0) {
@@ -3457,25 +3506,89 @@ struct op_compositor {
       } else {
         canvas->clipRect(rect, true);
       }
-      if (!drawCpuDownsampledBackdropBlur(canvas, node, rit->second, child_on_root_surface)) {
-        sk_sp<SkImageFilter> blur = SkImageFilters::Blur(
-            static_cast<SkScalar>(node.backdrop_blur_sigma),
-            static_cast<SkScalar>(node.backdrop_blur_sigma),
-            SkTileMode::kClamp,
-            nullptr);
-        SkCanvas::SaveLayerRec slr(&rect, nullptr, blur.get(), 0);
-        canvas->saveLayer(slr);
-        canvas->restore();
+      if (has_backdrop_blur) {
+        if (!drawCpuDownsampledBackdropBlur(canvas, node, rit->second, child_on_root_surface)) {
+          sk_sp<SkImageFilter> blur = SkImageFilters::Blur(
+              static_cast<SkScalar>(node.backdrop_blur_sigma),
+              static_cast<SkScalar>(node.backdrop_blur_sigma),
+              SkTileMode::kClamp,
+              nullptr);
+          SkCanvas::SaveLayerRec slr(&rect, nullptr, blur.get(), 0);
+          canvas->saveLayer(slr);
+          canvas->restore();
+        }
       }
 
-      if (node.backdrop_tint.a > 0.0) {
+      if (has_backdrop_tint) {
         SkPaint tint_paint;
         tint_paint.setAntiAlias(true);
+        tint_paint.setStyle(SkPaint::kFill_Style);
         tint_paint.setColor(node.backdrop_tint.toSkColor());
         if (node.corner_radius > 0.0) {
           canvas->drawRRect(rrect, tint_paint);
         } else {
           canvas->drawRect(rect, tint_paint);
+        }
+      }
+
+      if (has_glass_specular) {
+        const float spec_top =
+            static_cast<float>(std::clamp(node.glass_specular_opacity, 0.0, 1.0));
+        const float spec_mid =
+            static_cast<float>(std::clamp(spec_top * (0.06 / 0.42), 0.0, 1.0));
+        const float spec_bot =
+            static_cast<float>(std::clamp(spec_top * (0.14 / 0.42), 0.0, 1.0));
+        const SkPoint pts[2] = {
+            SkPoint::Make(0.0f, 0.0f),
+            SkPoint::Make(0.0f, rect.height()),
+        };
+        const SkColor4f sheen_colors[3] = {
+            SkColor4f{1.0f, 1.0f, 1.0f, spec_top},
+            SkColor4f{1.0f, 1.0f, 1.0f, spec_mid},
+            SkColor4f{1.0f, 1.0f, 1.0f, spec_bot},
+        };
+        const SkScalar sheen_pos[3] = {0.0f, 0.38f, 1.0f};
+        sk_sp<SkShader> sheen = SkGradientShader::MakeLinear(
+            pts, sheen_colors, SkColorSpace::MakeSRGB(), sheen_pos, 3, SkTileMode::kClamp);
+        if (sheen) {
+          SkPaint sheen_paint;
+          sheen_paint.setAntiAlias(true);
+          sheen_paint.setStyle(SkPaint::kFill_Style);
+          sheen_paint.setShader(std::move(sheen));
+          if (node.corner_radius > 0.0) {
+            canvas->drawRRect(rrect, sheen_paint);
+          } else {
+            canvas->drawRect(rect, sheen_paint);
+          }
+        }
+      }
+
+      if (has_glass_specular) {
+        const SkScalar rim_w = (node.border_width > 0.0)
+            ? static_cast<SkScalar>(node.border_width)
+            : 0.75f;
+        const SkScalar inset = rim_w * 0.5f;
+        const SkRect rim_rect = SkRect::MakeLTRB(
+            inset,
+            inset,
+            std::max(inset, rect.width() - inset),
+            std::max(inset, rect.height() - inset));
+        SkPaint rim_paint;
+        rim_paint.setAntiAlias(true);
+        rim_paint.setStyle(SkPaint::kStroke_Style);
+        rim_paint.setStrokeWidth(rim_w);
+        if (node.border_color.a > 0.0) {
+          rim_paint.setColor(node.border_color.toSkColor());
+        } else {
+          rim_paint.setColor4f(
+              SkColor4f{1.0f, 1.0f, 1.0f, 0.78f}, SkColorSpace::MakeSRGB().get());
+        }
+        if (node.corner_radius > 0.0) {
+          SkRRect rim_rrect = rrect;
+          rim_rrect.inset(inset, inset);
+          canvas->drawRRect(rim_rrect, rim_paint);
+        } else {
+          canvas->drawRect(rim_rect, rim_paint);
         }
       }
       canvas->restore();
@@ -3644,6 +3757,7 @@ struct op_compositor {
             prev.hidden != curr.hidden ||
             std::fabs(prev.opacity - curr.opacity) > 1e-6 ||
             std::fabs(prev.backdrop_blur_sigma - curr.backdrop_blur_sigma) > 1e-6 ||
+            std::fabs(prev.glass_specular_opacity - curr.glass_specular_opacity) > 1e-6 ||
             prev.world_clip != curr.world_clip ||
             !openpeach::matricesEqual(prev.world_matrix, curr.world_matrix);
         if (changed) {
@@ -3664,7 +3778,9 @@ struct op_compositor {
           expanded = false;
           for (const auto& kv : curr_records) {
             const auto& rec = kv.second;
-            if (rec.backdrop_blur_sigma > 0.0 && !rec.world_bounds.isEmpty()) {
+            if (std::isfinite(rec.backdrop_blur_sigma) &&
+                rec.backdrop_blur_sigma > 0.0 &&
+                !rec.world_bounds.isEmpty()) {
               const int32_t pad = static_cast<int32_t>(
                   std::ceil(3.0 * rec.backdrop_blur_sigma * static_cast<double>(scale)) + 2.0);
               SkIRect glass_reach = rec.world_bounds.makeOutset(pad, pad);
@@ -4029,8 +4145,12 @@ OP_COMP_API int32_t op_comp_set_layer_backdrop_blur(
     return OP_COMP_ERR_INVALID_ARG;
   }
   auto& node = it->second;
-  node.backdrop_blur_sigma = std::max(0.0, sigma);
-  node.backdrop_tint = {tint_r, tint_g, tint_b, tint_a};
+  node.backdrop_blur_sigma = (sigma > 0.0) ? sigma : 0.0;
+  auto clamp01 = [](double v) -> double {
+    return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.0;
+  };
+  node.backdrop_tint = {
+      clamp01(tint_r), clamp01(tint_g), clamp01(tint_b), clamp01(tint_a)};
   node.local_content_version += 1;
   node.visual_version += 1;
   return OP_COMP_OK;

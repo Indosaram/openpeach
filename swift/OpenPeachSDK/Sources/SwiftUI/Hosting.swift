@@ -1147,9 +1147,118 @@ internal func _renderShape<S: Shape>(
     return _RenderedNode(view: shapeView, size: size, expandsWidth: true, expandsHeight: true)
 }
 
+@MainActor
+internal func _applyBackdropShape<S: Shape>(_ shape: S, to view: UIView, size: CGSize) {
+    let minDim = min(max(0, size.width), max(0, size.height))
+    if let rr = shape as? RoundedRectangle {
+        let r = min(max(0, rr.cornerSize.width), minDim * 0.5)
+        if abs(view.layer.cornerRadius - r) > 1e-6 {
+            view.layer.cornerRadius = r
+        }
+        let curve: CALayerCornerCurve = (rr.style == .continuous) ? .continuous : .circular
+        if view.layer.cornerCurve != curve {
+            view.layer.cornerCurve = curve
+        }
+        if view.layer.mask != nil {
+            view.layer.mask = nil
+        }
+        if !view.clipsToBounds {
+            view.clipsToBounds = true
+        }
+        return
+    }
+    if shape is Capsule {
+        let r = minDim * 0.5
+        if abs(view.layer.cornerRadius - r) > 1e-6 {
+            view.layer.cornerRadius = r
+        }
+        if view.layer.cornerCurve != .continuous {
+            view.layer.cornerCurve = .continuous
+        }
+        if view.layer.mask != nil {
+            view.layer.mask = nil
+        }
+        if !view.clipsToBounds {
+            view.clipsToBounds = true
+        }
+        return
+    }
+    if shape is Circle {
+        let r = minDim * 0.5
+        if abs(view.layer.cornerRadius - r) > 1e-6 {
+            view.layer.cornerRadius = r
+        }
+        if view.layer.cornerCurve != .circular {
+            view.layer.cornerCurve = .circular
+        }
+        if view.layer.mask != nil {
+            view.layer.mask = nil
+        }
+        if !view.clipsToBounds {
+            view.clipsToBounds = true
+        }
+        return
+    }
+    if shape is Rectangle {
+        if abs(view.layer.cornerRadius) > 1e-6 {
+            view.layer.cornerRadius = 0
+        }
+        if view.layer.mask != nil {
+            view.layer.mask = nil
+        }
+        if !view.clipsToBounds {
+            view.clipsToBounds = true
+        }
+        return
+    }
+    let rect = CGRect(origin: .zero, size: size)
+    let maskLayer: CAShapeLayer
+    if let existing = view.layer.mask as? CAShapeLayer {
+        maskLayer = existing
+    } else {
+        maskLayer = CAShapeLayer()
+        view.layer.mask = maskLayer
+    }
+    if maskLayer.frame != rect {
+        maskLayer.frame = rect
+    }
+    maskLayer.path = shape.path(in: rect).cgPath
+    if !view.clipsToBounds {
+        view.clipsToBounds = true
+    }
+}
+
 extension _StyledShapeView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        _renderShape(
+        if let material {
+            let size = CGSize(
+                width: context.proposedSize.width > 0 ? context.proposedSize.width : 40,
+                height: context.proposedSize.height > 0 ? context.proposedSize.height : 40
+            )
+            let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
+                let view = UIView(frame: CGRect(origin: .zero, size: size))
+                view.backgroundColor = .clear
+                return view
+            }
+            if reused && (abs(v.bounds.size.width - size.width) > 1e-4 || abs(v.bounds.size.height - size.height) > 1e-4) {
+                v.frame = CGRect(origin: v.frame.origin, size: size)
+            }
+            let sigma = material.backdropBlurSigma
+            if abs(v.layer.backdropBlurSigma - sigma) > 1e-6 {
+                v.layer.backdropBlurSigma = sigma
+            }
+            let tint = material.backdropTintColor.cgColor
+            if v.layer.backdropTint != tint {
+                v.layer.backdropTint = tint
+            }
+            let spec = material.glassSpecularOpacity
+            if abs(v.layer.glassSpecularOpacity - spec) > 1e-6 {
+                v.layer.glassSpecularOpacity = spec
+            }
+            _applyBackdropShape(shape, to: v, size: size)
+            return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
+        }
+        return _renderShape(
             shape,
             fillColor: fillColor,
             fillStyle: fillStyle,
@@ -4234,6 +4343,78 @@ extension _ClipShapeModifierView: _OpenPeachPrimitiveRenderable {
             child.view.clipsToBounds = true
         }
         return child
+    }
+}
+
+extension _MaterialBackgroundView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let size = CGSize(
+            width: context.proposedSize.width > 0 ? context.proposedSize.width : 0,
+            height: context.proposedSize.height > 0 ? context.proposedSize.height : 0
+        )
+        let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let view = UIView(frame: CGRect(origin: .zero, size: size))
+            view.backgroundColor = .clear
+            return view
+        }
+        if reused && (abs(v.bounds.size.width - size.width) > 1e-4 || abs(v.bounds.size.height - size.height) > 1e-4) {
+            v.frame = CGRect(origin: v.frame.origin, size: size)
+        }
+        let sigma = material.backdropBlurSigma
+        if abs(v.layer.backdropBlurSigma - sigma) > 1e-6 {
+            v.layer.backdropBlurSigma = sigma
+        }
+        let tint = material.backdropTintColor.cgColor
+        if v.layer.backdropTint != tint {
+            v.layer.backdropTint = tint
+        }
+        let spec = material.glassSpecularOpacity
+        if abs(v.layer.glassSpecularOpacity - spec) > 1e-6 {
+            v.layer.glassSpecularOpacity = spec
+        }
+        return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
+    }
+}
+
+extension _GlassEffectModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let child = _renderAnyView(content, context: context.child("glassContent"))
+        if glass.variant == .identity {
+            return child
+        }
+        let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let v = UIView(frame: CGRect(origin: .zero, size: child.size))
+            v.backgroundColor = .clear
+            return v
+        }
+        if reused && (abs(container.bounds.size.width - child.size.width) > 1e-4 || abs(container.bounds.size.height - child.size.height) > 1e-4) {
+            container.frame = CGRect(origin: container.frame.origin, size: child.size)
+        }
+        let sigma = glass.backdropBlurSigma
+        if abs(container.layer.backdropBlurSigma - sigma) > 1e-6 {
+            container.layer.backdropBlurSigma = sigma
+        }
+        let tint = glass.resolvedBackdropTintColor?.cgColor
+        if container.layer.backdropTint != tint {
+            container.layer.backdropTint = tint
+        }
+        let spec = glass.glassSpecularOpacity
+        if abs(container.layer.glassSpecularOpacity - spec) > 1e-6 {
+            container.layer.glassSpecularOpacity = spec
+        }
+        _applyBackdropShape(shape, to: container, size: child.size)
+        _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
+        _reconcileSubviews(of: container, desired: [child.view])
+        var node = _RenderedNode(
+            view: container,
+            size: child.size,
+            expandsWidth: child.expandsWidth,
+            expandsHeight: child.expandsHeight
+        )
+        node.layoutPriority = child.layoutPriority
+        node.layoutValues = child.layoutValues
+        node.viewSpacing = child.viewSpacing
+        return node
     }
 }
 

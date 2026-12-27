@@ -854,6 +854,20 @@ public struct _ClipShapeModifierView<Content: View, S: Shape>: View {
     public var body: Never { fatalError() }
 }
 
+public struct _GlassEffectModifierView<Content: View, S: Shape>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let glass: Glass
+    public let shape: S
+    public var body: Never { fatalError() }
+}
+
+public struct _MaterialBackgroundView: View {
+    public typealias Body = Never
+    public let material: Material
+    public var body: Never { fatalError() }
+}
+
 public struct _TapGestureModifierView<Content: View>: View {
     public typealias Body = Never
     public let content: Content
@@ -1687,9 +1701,16 @@ public extension View {
         return self
     }
 
-    func blur(radius: CGFloat, opaque: Bool = false) -> Self {
-        _ = (radius, opaque)
-        return self
+    func blur(radius: CGFloat, opaque: Bool = false) -> _LayerModifierView<Self> {
+        _LayerModifierView(content: self) { view, _ in
+            let sigma: CGFloat = (radius.isFinite && radius > 0) ? radius : 0
+            if abs(view.layer.backdropBlurSigma - sigma) > 1e-6 {
+                view.layer.backdropBlurSigma = sigma
+            }
+            if opaque && !view.clipsToBounds {
+                view.clipsToBounds = true
+            }
+        }
     }
 
     func textFieldStyle<S: TextFieldStyle>(_ style: S) -> Self {
@@ -1828,6 +1849,17 @@ public extension View {
         _ = (shape, fillStyle)
         return self
     }
+    func background(
+        _ material: Material,
+        ignoresSafeAreaEdges edges: Edge.Set = .all
+    ) -> _BackgroundModifierView<Self, _MaterialBackgroundView> {
+        _ = edges
+        return _BackgroundModifierView(
+            content: self,
+            background: _MaterialBackgroundView(material: material),
+            alignment: .center
+        )
+    }
     func background<S: ShapeStyle>(
         _ style: S,
         ignoresSafeAreaEdges edges: Edge.Set = .all
@@ -1935,14 +1967,12 @@ public extension View {
         return self
     }
 
-    func glassEffect(_ glass: Glass = .regular) -> Self {
-        _ = glass
-        return self
+    func glassEffect(_ glass: Glass = .regular) -> _GlassEffectModifierView<Self, Capsule> {
+        _GlassEffectModifierView(content: self, glass: glass, shape: Capsule())
     }
 
-    func glassEffect<S: Shape>(_ glass: Glass = .regular, in shape: S) -> Self {
-        _ = (glass, shape)
-        return self
+    func glassEffect<S: Shape>(_ glass: Glass = .regular, in shape: S) -> _GlassEffectModifierView<Self, S> {
+        _GlassEffectModifierView(content: self, glass: glass, shape: shape)
     }
 
     func layoutPriority(_ value: Double) -> _LayoutPriorityView<Self> {
