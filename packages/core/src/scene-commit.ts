@@ -13,6 +13,7 @@
  * animations), so there is one decoder of record for those payloads. scene-commit.test.ts checks
  * that both paths produce the same tree.
  */
+import { resolveSfSymbolPath } from './sf-symbols.ts';
 import {
   CommitFormatError,
   decodeColorPalette,
@@ -807,7 +808,16 @@ export class SceneCommitApplier {
         if (source?.svgPath !== undefined || source?.sfSymbol !== undefined) {
           node.type = 'View';
           if (source.svgPath !== undefined) node.svgPath = source.svgPath;
-          if (source.sfSymbol !== undefined) node.sfSymbol = source.sfSymbol;
+          if (source.sfSymbol !== undefined) {
+            node.sfSymbol = source.sfSymbol;
+            const resolvedSf = resolveSfSymbolPath(source.sfSymbol);
+            if (resolvedSf?.layers && resolvedSf.layers.length > 0) {
+              (node as Record<string, unknown>).sfSymbolLayers = resolvedSf.layers;
+            }
+            if (resolvedSf?.fillRule) {
+              (node as Record<string, unknown>).sfSymbolFillRule = resolvedSf.fillRule;
+            }
+          }
           if (!style.symbolRenderingMode) {
             const contentMode = SYMBOL_RENDERING_MODE_NAME[content.renderingMode];
             if (contentMode) style.symbolRenderingMode = contentMode;

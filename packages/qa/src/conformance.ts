@@ -24,6 +24,7 @@ import {
   installSkiaTextMeasurer,
   renderSceneWithSkia,
   resolveDevicePreset,
+  type LayoutNode,
   type SceneNodeInput,
 } from '../../core/src/index';
 import { buildDeviceChromeOverlay, resolveSFSymbolPath } from '../../core/src/ios-chrome';
@@ -787,6 +788,7 @@ export interface RenderConformanceScreenResult {
   png: Uint8Array;
   commitCount: number;
   layerCount: number;
+  layout: LayoutNode;
   outPngPath?: string;
 }
 
@@ -1411,6 +1413,7 @@ export async function renderConformanceScreen(
       png: rendered.png,
       commitCount,
       layerCount: applier.layerCount,
+      layout,
       outPngPath: options.outPngPath,
     };
   } finally {

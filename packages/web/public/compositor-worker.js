@@ -1403,14 +1403,15 @@ const CONTINUOUS_CORNER_FULL_LEAD = [Math.fround(1.08849), Math.fround(0.868407)
 const CONTINUOUS_CORNER_SHORT_LEAD = [Math.fround(0.96), Math.fround(0.82)];
 const CONTINUOUS_CORNER_MIDDLE = [Math.fround(0.631494), Math.fround(0.0749114), Math.fround(0.372824), Math.fround(0.16906)];
 
-function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
+function makeContinuousRoundedRectPath(ck, x, y, w, h, radius, maskedCorners = 15) {
   const r = Math.min(radius, w / 2, h / 2);
   const [ax, ay, bx, by] = CONTINUOUS_CORNER_MIDDLE;
+  // Bitmask matches CACornerMask: 1=TL, 2=TR, 4=BL, 8=BR
   const corners = [
-    [x + w, y + h, 0, 1, -1, 0, h, w],
-    [x, y + h, -1, 0, 0, -1, w, h],
-    [x, y, 0, -1, 1, 0, h, w],
-    [x + w, y, 1, 0, 0, 1, w, h],
+    [x + w, y + h, 0, 1, -1, 0, h, w, 8],
+    [x, y + h, -1, 0, 0, -1, w, h, 4],
+    [x, y, 0, -1, 1, 0, h, w, 1],
+    [x + w, y, 1, 0, 0, 1, w, h, 2],
   ];
   const lead = (side) => {
     const e = Math.min(CONTINUOUS_CORNER_EDGE * r, side / 2) / r;
@@ -1424,6 +1425,10 @@ function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
   const at = (c, a, b) => [c[0] - a * r * c[2] + b * r * c[4], c[1] - a * r * c[3] + b * r * c[5]];
   const cmds = [['M', x + w, y + h / 2]];
   for (const c of corners) {
+    if ((maskedCorners & c[8]) === 0) {
+      cmds.push(['L', c[0], c[1]]);
+      continue;
+    }
     const [ei, c1i, c2i] = lead(c[6]);
     const [eo, c1o, c2o] = lead(c[7]);
     cmds.push(['L', ...at(c, ei, 0)]);
@@ -1435,17 +1440,30 @@ function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
   return ck.Path.MakeFromSVGString(cmds.map((cmd) => cmd.join(' ')).join(' '));
 }
 
+function makeCircularRRect(ck, x, y, w, h, r, maskedCorners = 15) {
+  const mask = maskedCorners & 15;
+  if (mask === 15) {
+    return ck.RRectXY(ck.LTRBRect(x, y, x + w, y + h), r, r);
+  }
+  const tl = mask & 1 ? r : 0;
+  const tr = mask & 2 ? r : 0;
+  const bl = mask & 4 ? r : 0;
+  const br = mask & 8 ? r : 0;
+  return new Float32Array([x, y, x + w, y + h, tl, tl, tr, tr, br, br, bl, bl]);
+}
+
 function shouldUseContinuousCorner(radius, cornerCurve) {
   if (radius <= 0) return false;
   if (cornerCurve !== undefined) return cornerCurve === 'continuous';
   return radius >= 6;
 }
 
-function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurve) {
+function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurve, maskedCorners = 15) {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
-  if (radius > 0) {
+  const mask = maskedCorners & 15;
+  if (radius > 0 && mask !== 0) {
     if (shouldUseContinuousCorner(radius, cornerCurve)) {
-      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, mask);
       if (path) {
         try {
           skCanvas.drawPath(path, paint);
@@ -1456,9 +1474,32 @@ function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurv
       }
     }
     const r = Math.min(radius, w / 2, h / 2);
-    skCanvas.drawRRect(ck.RRectXY(rect, r, r), paint);
+    skCanvas.drawRRect(makeCircularRRect(ck, x, y, w, h, r, mask), paint);
   } else {
     skCanvas.drawRect(rect, paint);
+  }
+}
+
+function skiaClipRRectOrRect(ck, skCanvas, x, y, w, h, radius, cornerCurve, maskedCorners = 15, clipOp = null) {
+  const op = clipOp ?? ck.ClipOp.Intersect;
+  const rect = ck.LTRBRect(x, y, x + w, y + h);
+  const mask = maskedCorners & 15;
+  if (radius > 0 && mask !== 0) {
+    if (shouldUseContinuousCorner(radius, cornerCurve)) {
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, mask);
+      if (path) {
+        try {
+          skCanvas.clipPath(path, op, true);
+          return;
+        } finally {
+          path.delete();
+        }
+      }
+    }
+    const r = Math.min(radius, w / 2, h / 2);
+    skCanvas.clipRRect(makeCircularRRect(ck, x, y, w, h, r, mask), op, true);
+  } else {
+    skCanvas.clipRect(rect, op, true);
   }
 }
 
@@ -1553,8 +1594,14 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
   let rimPaint = null;
   try {
     skCanvas.save();
+    const hasPartialMask =
+      st.maskedCorners !== undefined && (st.maskedCorners & 15) !== 15;
     if (clampedR > 0) {
-      skCanvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+      if (hasPartialMask) {
+        skiaClipRRectOrRect(ck, skCanvas, 0, 0, w, h, clampedR, st.cornerCurve, st.maskedCorners);
+      } else {
+        skCanvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+      }
     } else {
       skCanvas.clipRect(rect, ck.ClipOp.Intersect, true);
     }
@@ -1571,6 +1618,16 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
           0.15
     );
     const isClearGlass = specTop > 0 && specTop <= 0.32 && (!tintRgba || tintRgba[3] < 0.25);
+    const isDarkVibrantGlass = Boolean(
+      hasWireFields &&
+        specTop === 0 &&
+        tintRgba &&
+        tintRgba[0] >= 0.95 &&
+        tintRgba[1] >= 0.95 &&
+        tintRgba[2] >= 0.95 &&
+        tintRgba[3] > 0 &&
+        tintRgba[3] <= 0.25
+    );
     const isLightGlassTint = Boolean(
       !isColoredTint &&
         tintRgba &&
@@ -1581,8 +1638,13 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
     );
     if (sigma > 0) {
       blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
-      const satAmount =
-        specTop >= 0.35 && !isColoredTint ? 1.8 : specTop === 0 && sigma >= 20 ? 1.5 : 1.0;
+      const satAmount = isDarkVibrantGlass
+        ? 1.1
+        : specTop >= 0.35 && !isColoredTint
+          ? 1.8
+          : specTop === 0 && sigma >= 20
+            ? 1.5
+            : 1.0;
       if (satAmount > 1.001) {
         const s = satAmount;
         const lr = 0.2126;
@@ -1602,22 +1664,50 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
     }
 
     if (tintSource && tintRgba && tintRgba[3] > 0) {
-      tintPaint = new ck.Paint();
-      tintPaint.setAntiAlias(true);
-      tintPaint.setStyle(ck.PaintStyle.Fill);
-      tintPaint.setColor(skiaColor(ck, tintSource, [1, 1, 1, 0.35]));
-      const isClearWhiteGlass =
-        isClearGlass &&
-        tintRgba[0] >= 0.98 &&
-        tintRgba[1] >= 0.98 &&
-        tintRgba[2] >= 0.98;
-      if (isClearWhiteGlass) {
-        tintPaint.setBlendMode(ck.BlendMode.Plus);
-      }
-      if (clampedR > 0) {
-        skCanvas.drawRRect(rrect, tintPaint);
+      if (isDarkVibrantGlass) {
+        const dodge = Math.min(0.2, tintRgba[3] * 0.95);
+        const dodgePaint = new ck.Paint();
+        try {
+          dodgePaint.setAntiAlias(true);
+          dodgePaint.setStyle(ck.PaintStyle.Fill);
+          dodgePaint.setBlendMode(ck.BlendMode.ColorDodge);
+          dodgePaint.setColor(ck.Color4f(dodge, dodge, dodge, 1));
+          if (clampedR > 0 && !hasPartialMask) {
+            skCanvas.drawRRect(rrect, dodgePaint);
+          } else {
+            skCanvas.drawRect(rect, dodgePaint);
+          }
+        } finally {
+          dodgePaint.delete();
+        }
+        const frostAlpha = tintRgba[3] * 0.42;
+        tintPaint = new ck.Paint();
+        tintPaint.setAntiAlias(true);
+        tintPaint.setStyle(ck.PaintStyle.Fill);
+        tintPaint.setColor(ck.Color4f(1, 1, 1, frostAlpha));
+        if (clampedR > 0 && !hasPartialMask) {
+          skCanvas.drawRRect(rrect, tintPaint);
+        } else {
+          skCanvas.drawRect(rect, tintPaint);
+        }
       } else {
-        skCanvas.drawRect(rect, tintPaint);
+        tintPaint = new ck.Paint();
+        tintPaint.setAntiAlias(true);
+        tintPaint.setStyle(ck.PaintStyle.Fill);
+        tintPaint.setColor(skiaColor(ck, tintSource, [1, 1, 1, 0.35]));
+        const isClearWhiteGlass =
+          isClearGlass &&
+          tintRgba[0] >= 0.98 &&
+          tintRgba[1] >= 0.98 &&
+          tintRgba[2] >= 0.98;
+        if (isClearWhiteGlass) {
+          tintPaint.setBlendMode(ck.BlendMode.Plus);
+        }
+        if (clampedR > 0 && !hasPartialMask) {
+          skCanvas.drawRRect(rrect, tintPaint);
+        } else {
+          skCanvas.drawRect(rect, tintPaint);
+        }
       }
     }
 
@@ -1667,7 +1757,37 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
       }
     }
 
-    if (specTop > 0 || Boolean(cfg.borderHighlight)) {
+    if (isDarkVibrantGlass && h > 4) {
+      const rimDepthPt = 1.45;
+      const topStop = Math.min(0.25, rimDepthPt / h);
+      const botStop = Math.max(0.75, 1 - rimDepthPt / h);
+      const darkRimShader = ck.Shader.MakeLinearGradient(
+        [0, 0],
+        [0, h],
+        [
+          ck.Color4f(0.18, 0.19, 0.2, 1),
+          ck.Color4f(0, 0, 0, 1),
+          ck.Color4f(0, 0, 0, 1),
+          ck.Color4f(0.18, 0.19, 0.2, 1),
+        ],
+        [0, topStop, botStop, 1],
+        ck.TileMode.Clamp
+      );
+      rimPaint = new ck.Paint();
+      try {
+        rimPaint.setAntiAlias(true);
+        rimPaint.setStyle(ck.PaintStyle.Fill);
+        rimPaint.setBlendMode(ck.BlendMode.Plus);
+        rimPaint.setShader(darkRimShader);
+        if (clampedR > 0 && !hasPartialMask) {
+          skCanvas.drawRRect(rrect, rimPaint);
+        } else {
+          skCanvas.drawRect(rect, rimPaint);
+        }
+      } finally {
+        darkRimShader.delete();
+      }
+    } else if (specTop > 0 || Boolean(cfg.borderHighlight)) {
       const rimW =
         st.borderWidth && st.borderWidth > 0 ? st.borderWidth : isClearGlass ? 0.93 : 0.75;
       const inset = rimW / 2;
@@ -2551,20 +2671,74 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
   const radius = st.borderRadius || 0;
   const glassCfg = getGlassConfig(node);
 
-    // Drop shadow
+    // Drop shadow (matches skia-renderer.ts drawDropShadow including __caLayerShadow & BlurStyle.Outer)
     if (st.shadowColor) {
+      const caLayerShadow = Boolean(st.__caLayerShadow);
+      const rawShadowRadius = st.shadowRadius ?? 12;
+      const bgAlpha = st.backgroundColor ? parseColorToRGBA(st.backgroundColor, [0, 0, 0, 0])[3] : 0;
+      const useOuterOnly = caLayerShadow && bgAlpha === 0;
+      const clipOut = !st.backgroundColor && !st.linearGradient && !glassCfg && !useOuterOnly;
+      const offsetX = st.shadowOffsetX ?? 0;
+      const offsetY = st.shadowOffsetY ?? 4;
       const sp = new ck.Paint();
-      const sigma = Math.max(0.5, (st.shadowRadius ?? 12) * 0.5);
-      const mf = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, sigma, true);
+      const sigma = Math.max(0.5, caLayerShadow ? rawShadowRadius : rawShadowRadius * 0.5);
+      const mf = ck.MaskFilter.MakeBlur(
+        useOuterOnly ? ck.BlurStyle.Outer : ck.BlurStyle.Normal,
+        sigma,
+        true
+      );
+      if (clipOut) {
+        skCanvas.save();
+        skiaClipRRectOrRect(
+          ck,
+          skCanvas,
+          0,
+          0,
+          r.width,
+          r.height,
+          radius,
+          st.cornerCurve,
+          st.maskedCorners ?? 15,
+          ck.ClipOp.Difference
+        );
+      }
       try {
         sp.setAntiAlias(true);
         sp.setStyle(ck.PaintStyle.Fill);
         sp.setColor(skiaColor(ck, st.shadowColor, [0, 0, 0, 0.22]));
         sp.setMaskFilter(mf);
-        skiaDrawRRectOrRect(ck, skCanvas, st.shadowOffsetX ?? 0, st.shadowOffsetY ?? 4, r.width, r.height, radius, sp, st.cornerCurve);
+        if (st.shadowPath) {
+          const spath = ck.Path.MakeFromSVGString(st.shadowPath);
+          if (spath) {
+            try {
+              skCanvas.save();
+              skCanvas.translate(offsetX, offsetY);
+              skCanvas.drawPath(spath, sp);
+              skCanvas.restore();
+            } finally {
+              spath.delete();
+            }
+          }
+        } else {
+          skiaDrawRRectOrRect(
+            ck,
+            skCanvas,
+            offsetX,
+            offsetY,
+            r.width,
+            r.height,
+            radius,
+            sp,
+            st.cornerCurve,
+            st.maskedCorners ?? 15
+          );
+        }
       } finally {
         mf.delete();
         sp.delete();
+        if (clipOut) {
+          skCanvas.restore();
+        }
       }
     }
 
@@ -2835,6 +3009,9 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
         if (svgStr) {
           const skPath = ck.Path.MakeFromSVGString(svgStr);
           if (skPath) {
+            if (node.sfSymbolFillRule === 'evenodd') {
+              skPath.setFillType(ck.FillType.EvenOdd);
+            }
             const vp = new ck.Paint();
             try {
               const bounds = skPath.computeTightBounds();
@@ -2930,9 +3107,19 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
         try {
           if (display) {
             ensureWorkerCjkFonts(display);
+            const cjkInfo = detectWorkerCjkScripts(display);
+            const cjkOrder =
+              cjkInfo.needsJapanese && !cjkInfo.needsKorean
+                ? ['Noto Sans JP', 'Noto Sans KR']
+                : ['Noto Sans KR', 'Noto Sans JP'];
             const baseFamilies = st.fontFamily
-              ? [st.fontFamily, 'SF Pro', 'sans-serif', 'Noto Sans KR', 'Noto Sans JP']
-              : ['SF Pro', 'SF Pro Text', 'sans-serif', 'Noto Sans KR', 'Noto Sans JP'];
+              ? [st.fontFamily, 'SF Pro', 'sans-serif', ...cjkOrder]
+              : ['SF Pro', 'SF Pro Text', 'sans-serif', ...cjkOrder];
+            const textFeatures =
+              typeof st.fontTraits === 'number' && (st.fontTraits & 2) !== 0
+                ? [{ name: 'tnum', value: 1 }]
+                : undefined;
+            const styleExtras = layoutTextStyleExtras(st, fontSize);
             const pStyle = new ck.ParagraphStyle({
               textAlign: skiaTextAlign(ck, st.textAlign),
               maxLines: st.maxLines || undefined,
@@ -2942,7 +3129,8 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
                 fontFamilies: baseFamilies,
                 fontSize,
                 fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
-                ...layoutTextStyleExtras(st, fontSize),
+                ...styleExtras,
+                ...(textFeatures ? { fontFeatures: textFeatures } : {}),
                 heightMultiplier: heightMult,
                 halfLeading: heightMult !== undefined,
               },
@@ -2957,8 +3145,8 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
                   letterSpacing: run.letterSpacing != null ? run.letterSpacing : st.letterSpacing,
                 };
                 const runFamilies = runSt.fontFamily
-                  ? [runSt.fontFamily, 'SF Pro', 'sans-serif', 'Noto Sans KR', 'Noto Sans JP']
-                  : ['SF Pro', 'SF Pro Text', 'sans-serif', 'Noto Sans KR', 'Noto Sans JP'];
+                  ? [runSt.fontFamily, 'SF Pro', 'sans-serif', ...cjkOrder]
+                  : ['SF Pro', 'SF Pro Text', 'sans-serif', ...cjkOrder];
                 builder.pushStyle(
                   new ck.TextStyle({
                     color: skiaColor(ck, run.color || st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
@@ -2966,6 +3154,7 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
                     fontSize: runSize,
                     fontStyle: { weight: skiaFontWeight(ck, runSt.fontWeight) },
                     ...layoutTextStyleExtras(runSt, runSize),
+                    ...(textFeatures ? { fontFeatures: textFeatures } : {}),
                     heightMultiplier: heightMult,
                     halfLeading: heightMult !== undefined,
                   })
@@ -2973,13 +3162,44 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
                 builder.addText(run.text || '');
                 builder.pop();
               }
+            } else if (/[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(display)) {
+              const cjkRe = /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+|[^\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+/g;
+              let m;
+              while ((m = cjkRe.exec(display)) !== null) {
+                const seg = m[0];
+                if (/[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(seg[0])) {
+                  const explicitKern =
+                    typeof st.letterSpacing === 'number' && Number.isFinite(st.letterSpacing)
+                      ? st.letterSpacing
+                      : undefined;
+                  builder.pushStyle(
+                    new ck.TextStyle({
+                      color: skiaColor(ck, isPlaceholder ? '#8E8E93' : st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
+                      fontFamilies: baseFamilies,
+                      fontSize,
+                      fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
+                      fontVariations: styleExtras.fontVariations,
+                      ...(explicitKern !== undefined ? { letterSpacing: explicitKern } : {}),
+                      ...(textFeatures ? { fontFeatures: textFeatures } : {}),
+                      heightMultiplier: heightMult,
+                      halfLeading: heightMult !== undefined,
+                    })
+                  );
+                  builder.addText(seg);
+                  builder.pop();
+                } else {
+                  builder.addText(seg);
+                }
+              }
             } else {
               builder.addText(display);
             }
             paragraph = builder.build();
             paragraph.layout(innerW);
             paraH = paragraph.getHeight() || paraH;
-            yPos = node.type === 'TextInput' ? padT + Math.max(0, (innerH - paraH) / 2) : padT;
+            const isVerticallyCentered =
+              node.type === 'TextInput' || (node.props && node.props.textVerticalAlign === 'center');
+            yPos = isVerticallyCentered ? padT + Math.max(0, (innerH - paraH) / 2) : padT;
 
             if (isFocusedInput && !isPlaceholder && selEnd > selStart) {
               const sx = measureCaretOffset(paragraph, selStart);
@@ -3086,13 +3306,17 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
     if (children.length > 0) {
       if (st.overflow === 'hidden' || st.overflow === 'scroll') {
         skCanvas.save();
-        const clipRect = ck.LTRBRect(r.x, r.y, r.x + r.width, r.y + r.height);
-        if (radius > 0) {
-          const cr = Math.min(radius, r.width / 2, r.height / 2);
-          skCanvas.clipRRect(ck.RRectXY(clipRect, cr, cr), ck.ClipOp.Intersect, true);
-        } else {
-          skCanvas.clipRect(clipRect, ck.ClipOp.Intersect, true);
-        }
+        skiaClipRRectOrRect(
+          ck,
+          skCanvas,
+          r.x,
+          r.y,
+          r.width,
+          r.height,
+          radius,
+          st.cornerCurve,
+          st.maskedCorners ?? 15
+        );
         for (let i = 0; i < children.length; i++) {
           paintNodeSkia(ck, skCanvas, children[i], false, `${path}.${i}`, dt);
         }
