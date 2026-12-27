@@ -10,7 +10,7 @@ import type { DevicePreset } from './device-presets';
 export const OP_COMMIT = {
   MAGIC: 0x4d43504f,
   VERSION_MAJOR: 1,
-  VERSION_MINOR: 1,
+  VERSION_MINOR: 2,
   LITTLE_ENDIAN: 1,
   ALIGNMENT: 4,
   HEADER_SIZE: 24,
@@ -88,6 +88,11 @@ export const OP_FIELD = {
   CONTENTS_GRAVITY: { id: 23, type: OP_VT.U32 },
   CONTENTS_SCALE: { id: 24, type: OP_VT.F64 },
   IS_DOUBLE_SIDED: { id: 25, type: OP_VT.U32 },
+  BACKDROP_BLUR_SIGMA: { id: 26, type: OP_VT.F64 },
+  BACKDROP_TINT: { id: 27, type: OP_VT.COLOR },
+  GLASS_SPECULAR_OPACITY: { id: 28, type: OP_VT.F64 },
+  SYMBOL_RENDERING_MODE: { id: 29, type: OP_VT.U32 },
+  FOREGROUND_PALETTE: { id: 30, type: OP_VT.BYTES },
 } as const satisfies Record<string, { id: number; type: OpValueType }>;
 export type OpFieldName = keyof typeof OP_FIELD;
 
@@ -122,7 +127,13 @@ export const OP_VCMD = {
   SAVE_LAYER: 11,
 } as const;
 export const OP_CLIP_FLAG = { INVERSE: 1 } as const;
-export const OP_IMAGE_RENDERING = { ORIGINAL: 0, TEMPLATE: 1 } as const;
+export const OP_IMAGE_RENDERING = {
+  ORIGINAL: 0,
+  TEMPLATE: 1,
+  HIERARCHICAL: 2,
+  PALETTE: 3,
+  MULTICOLOR: 4,
+} as const;
 export const OP_PATH = { MOVE: 0, LINE: 1, QUAD: 2, CUBIC: 3, CLOSE: 4 } as const;
 export const OP_FILL_RULE = { NONZERO: 0, EVEN_ODD: 1 } as const;
 export const OP_LINE_CAP = { BUTT: 0, ROUND: 1, SQUARE: 2 } as const;
@@ -1158,6 +1169,31 @@ export function decodeCommitPath(bytes: Uint8Array): PathElement[] {
   const path = readPath(r);
   if (r.offset !== bytes.length) throw new CommitFormatError('trailing bytes after path', r.offset);
   return path;
+}
+
+/** Encodes a foreground color palette for OP_FIELD.FOREGROUND_PALETTE (u32 count + count x COLOR). */
+export function encodeColorPalette(colors: readonly Rgba[]): Uint8Array {
+  const w = new ByteWriter();
+  w.u32(colors.length);
+  for (const color of colors) {
+    if (color.length !== 4) {
+      throw new CommitFormatError(`palette color needs 4 components, got ${color.length}`, w.length);
+    }
+    writeQuad(w, color);
+  }
+  return w.finish();
+}
+
+/** Decodes an OP_FIELD.FOREGROUND_PALETTE bytes payload back into RGBA colors. */
+export function decodeColorPalette(bytes: Uint8Array): Rgba[] {
+  const r = new ByteReader(bytes, 0, bytes.length);
+  const count = r.u32();
+  const colors: Rgba[] = [];
+  for (let i = 0; i < count; i++) {
+    colors.push(readQuad(r));
+  }
+  if (r.offset !== bytes.length) throw new CommitFormatError('trailing bytes after foreground palette', r.offset);
+  return colors;
 }
 
 // ---------------------------------------------------------------------------------------------

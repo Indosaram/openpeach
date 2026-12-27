@@ -21,7 +21,9 @@ import {
   OP_TEXT_ALIGN,
   OP_VCMD,
   OP_VT,
+  decodeColorPalette,
   decodeCommit,
+  encodeColorPalette,
   encodeCommit,
   type CommitOp,
   type CommitText,
@@ -78,9 +80,13 @@ function rectFields(x: number, y: number, w: number, h: number, bg: Rgba): Layer
 }
 
 describe('OP_COMMIT_VERSION_MINOR 4-way lockstep', () => {
-  test('op_commit.h, scene-commit-format.ts, native/compositor, and compositor-worker.js agree on v1.1 + OP_CONTENT_CANVAS', () => {
+  test('op_commit.h (both SDKs), scene-commit-format.ts, native/compositor, and compositor-worker.js agree on v1.2 + OP_CONTENT_CANVAS', () => {
     const headerSrc = readFileSync(
       path.join(REPO_ROOT, 'swift/OpenPeachSDK/Sources/OpenPeachCommit/include/op_commit.h'),
+      'utf8'
+    );
+    const embeddedHeaderSrc = readFileSync(
+      path.join(REPO_ROOT, 'swift/OpenPeachEmbeddedSDK/Sources/OpenPeachCommit/include/op_commit.h'),
       'utf8'
     );
     const workerSrc = readFileSync(
@@ -92,14 +98,74 @@ describe('OP_COMMIT_VERSION_MINOR 4-way lockstep', () => {
       'utf8'
     );
 
-    expect(headerSrc).toMatch(/#define\s+OP_COMMIT_VERSION_MINOR\s+1\b/);
+    expect(embeddedHeaderSrc).toBe(headerSrc);
+    expect(headerSrc).toMatch(/#define\s+OP_COMMIT_VERSION_MINOR\s+2\b/);
     expect(headerSrc).toMatch(/#define\s+OP_CONTENT_CANVAS\s+5\b/);
-    expect(OP_COMMIT.VERSION_MINOR).toBe(1);
+    expect(headerSrc).toMatch(/#define\s+OP_FIELD_BACKDROP_BLUR_SIGMA\s+26\b/);
+    expect(headerSrc).toMatch(/#define\s+OP_FIELD_FOREGROUND_PALETTE\s+30\b/);
+    expect(headerSrc).toMatch(/#define\s+OP_IMAGE_RENDERING_MULTICOLOR\s+4\b/);
+    expect(OP_COMMIT.VERSION_MINOR).toBe(2);
     expect(OP_CONTENT.CANVAS).toBe(5);
     expect(compositorSrc).toContain('OP_CONTENT_CANVAS');
     expect(compositorSrc).toContain('OP_VCMD_SAVE_LAYER');
-    expect(workerSrc).toMatch(/const\s+OP_COMMIT_VERSION_MINOR\s*=\s*1\b/);
+    expect(workerSrc).toMatch(/const\s+OP_COMMIT_VERSION_MINOR\s*=\s*2\b/);
     expect(workerSrc).toMatch(/const\s+OP_CONTENT_CANVAS\s*=\s*5\b/);
+  });
+
+  test('SceneCommitApplier applies v1.2 Liquid Glass and SF Symbol fields identically across fast and reference paths', () => {
+    const palette: Rgba[] = [
+      [1, 1, 1, 1],
+      [0.2, 0.6, 1, 1],
+    ];
+    const encodedPalette = encodeColorPalette(palette);
+    const ops: CommitOp[] = [
+      { op: 'create', id: 1, kind: OP_KIND.ROOT },
+      { op: 'setLayer', id: 1, fields: rectFields(0, 0, 200, 160, [0, 0, 0, 1]) },
+      { op: 'create', id: 2, kind: OP_KIND.LAYER },
+      {
+        op: 'setLayer',
+        id: 2,
+        fields: [
+          ...rectFields(10, 20, 120, 48, [0, 0, 0, 0]),
+          { field: OP_FIELD.BACKDROP_BLUR_SIGMA.id, value: { type: OP_VT.F64, value: 18 } },
+          { field: OP_FIELD.BACKDROP_TINT.id, value: { type: OP_VT.COLOR, value: [1, 1, 1, 0.25] } },
+          { field: OP_FIELD.GLASS_SPECULAR_OPACITY.id, value: { type: OP_VT.F64, value: 0.35 } },
+          { field: OP_FIELD.SYMBOL_RENDERING_MODE.id, value: { type: OP_VT.U32, value: OP_IMAGE_RENDERING.PALETTE } },
+          { field: OP_FIELD.FOREGROUND_PALETTE.id, value: { type: OP_VT.BYTES, value: encodedPalette } },
+        ],
+      },
+      { op: 'insert', parent: 1, id: 2, index: 0 },
+    ];
+
+    const bytes = encodeCommit({ sequence: 1, ops });
+    const decoded = decodeCommit(bytes);
+
+    const fastApplier = new SceneCommitApplier();
+    fastApplier.applyBytes(bytes);
+    const refApplier = new SceneCommitApplier();
+    refApplier.applyCommit(decoded);
+
+    const fastScene = fastApplier.toSceneInput();
+    const refScene = refApplier.toSceneInput();
+    expect(fastScene).toEqual(refScene);
+
+    const child = fastScene?.children?.[0];
+    expect(child?.glassEffect).toEqual({
+      material: 'regular',
+      blurRadius: 18,
+      tintColor: 'rgba(255, 255, 255, 0.25)',
+      refraction: 0.35,
+    });
+    expect(child?.style?.backdropBlurSigma).toBe(18);
+    expect(child?.style?.glassSpecularOpacity).toBe(0.35);
+    expect(child?.style?.symbolRenderingMode).toBe('palette');
+    expect(child?.style?.foregroundPalette).toEqual(['rgba(255, 255, 255, 1)', 'rgba(51, 153, 255, 1)']);
+
+    const modelPalette = fastApplier.modelValue(2, OP_FIELD.FOREGROUND_PALETTE.id);
+    expect(modelPalette?.type).toBe(OP_VT.BYTES);
+    if (modelPalette?.type === OP_VT.BYTES) {
+      expect(decodeColorPalette(modelPalette.value)).toEqual(palette);
+    }
   });
 });
 
@@ -167,7 +233,7 @@ describe('OP_CONTENT.CANVAS wire codec and SceneCommitApplier', () => {
 
     const bytes = encodeCommit({ sequence: 1, ops });
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    expect(view.getUint16(6, true)).toBe(1);
+    expect(view.getUint16(6, true)).toBe(2);
 
     const decoded = decodeCommit(bytes);
     expect(decoded.ops.length).toBe(ops.length);

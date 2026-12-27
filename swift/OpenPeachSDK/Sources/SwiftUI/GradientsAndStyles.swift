@@ -407,3 +407,78 @@ public extension ShapeStyle {
         Color(_resolveShapeStyleColor(self, fallback: .label).withAlphaComponent(CGFloat(opacity)))
     }
 }
+
+// MARK: - Liquid Glass (iOS 26.0+ / iOS 27.2)
+
+public typealias Glass = _OpenPeachGlass
+
+public struct _OpenPeachGlass: Equatable, Hashable, Sendable {
+    public enum Variant: String, Equatable, Hashable, Sendable {
+        case regular
+        case clear
+        case identity
+    }
+
+    public let variant: Variant
+    public var tintColor: Color?
+    public var isInteractive: Bool
+
+    public init(variant: Variant = .regular, tintColor: Color? = nil, isInteractive: Bool = false) {
+        self.variant = variant
+        self.tintColor = tintColor
+        self.isInteractive = isInteractive
+    }
+
+    public static let regular = Glass(variant: .regular)
+    public static let clear = Glass(variant: .clear)
+    public static let identity = Glass(variant: .identity)
+
+    public func tint(_ color: Color?) -> Glass {
+        var copy = self
+        copy.tintColor = color
+        return copy
+    }
+
+    public func interactive(_ isEnabled: Bool = true) -> Glass {
+        var copy = self
+        copy.isInteractive = isEnabled
+        return copy
+    }
+}
+
+public struct GlassEffectContainer<Content: View>: View {
+    public let spacing: CGFloat?
+    public let content: Content
+
+    @MainActor
+    public init(spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        content
+    }
+}
+
+public struct GlassButtonStyle: ButtonStyle, Sendable {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+    }
+}
+
+public struct GlassProminentButtonStyle: ButtonStyle, Sendable {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+    }
+}
+
+public extension ButtonStyle where Self == GlassButtonStyle {
+    static var glass: GlassButtonStyle { .init() }
+}
+
+public extension ButtonStyle where Self == GlassProminentButtonStyle {
+    static var glassProminent: GlassProminentButtonStyle { .init() }
+}

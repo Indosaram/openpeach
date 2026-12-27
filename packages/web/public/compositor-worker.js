@@ -27,7 +27,7 @@ let assetOverrides = null;
 
 // OPCM wire-format version lockstep (mirrors op_commit.h / scene-commit-format.ts / native/compositor)
 const OP_COMMIT_VERSION_MAJOR = 1;
-const OP_COMMIT_VERSION_MINOR = 1;
+const OP_COMMIT_VERSION_MINOR = 2;
 const OP_CONTENT_CANVAS = 5;
 const OP_VCMD = {
   SAVE: 1,

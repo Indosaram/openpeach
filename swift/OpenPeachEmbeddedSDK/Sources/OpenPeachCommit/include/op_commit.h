@@ -56,7 +56,11 @@
  *   OP_CODE_INSERT            u32 parent_id, u32 layer_id, u32 index (detaches from any old parent)
  *   OP_CODE_REMOVE            u32 layer_id (removeFromSuperlayer; the layer stays alive)
  *   OP_CODE_SET_LAYER         u32 layer_id, u32 field_count, then per field u16 field_id (OP_FIELD_*),
- *                             u8 value_type (must equal the field's OP_FIELD_*_TYPE), u8 0, value
+ *                             u8 value_type (must equal the field's OP_FIELD_*_TYPE), u8 0, value.
+ *                             Version 1.2 adds Liquid Glass backdrop fields (BACKDROP_BLUR_SIGMA,
+ *                             BACKDROP_TINT, GLASS_SPECULAR_OPACITY) and SF Symbol fields
+ *                             (SYMBOL_RENDERING_MODE, FOREGROUND_PALETTE encoded as u32 color_count
+ *                             followed by color_count x COLOR).
  *   OP_CODE_SET_CONTENT       u32 layer_id, u32 content_kind (OP_CONTENT_*), then:
  *                               NONE   nothing
  *                               TEXT   text
@@ -109,7 +113,7 @@ extern "C" {
 /* Buffer header */
 #define OP_COMMIT_MAGIC 0x4D43504Fu
 #define OP_COMMIT_VERSION_MAJOR 1
-#define OP_COMMIT_VERSION_MINOR 1
+#define OP_COMMIT_VERSION_MINOR 2
 #define OP_COMMIT_LITTLE_ENDIAN 1
 #define OP_COMMIT_ALIGNMENT 4
 #define OP_COMMIT_HEADER_SIZE 24
@@ -209,6 +213,17 @@ extern "C" {
 #define OP_FIELD_CONTENTS_SCALE_TYPE 2
 #define OP_FIELD_IS_DOUBLE_SIDED 25
 #define OP_FIELD_IS_DOUBLE_SIDED_TYPE 1
+/* Liquid Glass backdrop & SF Symbol styling fields (version 1.2) */
+#define OP_FIELD_BACKDROP_BLUR_SIGMA 26
+#define OP_FIELD_BACKDROP_BLUR_SIGMA_TYPE 2
+#define OP_FIELD_BACKDROP_TINT 27
+#define OP_FIELD_BACKDROP_TINT_TYPE 5
+#define OP_FIELD_GLASS_SPECULAR_OPACITY 28
+#define OP_FIELD_GLASS_SPECULAR_OPACITY_TYPE 2
+#define OP_FIELD_SYMBOL_RENDERING_MODE 29
+#define OP_FIELD_SYMBOL_RENDERING_MODE_TYPE 1
+#define OP_FIELD_FOREGROUND_PALETTE 30
+#define OP_FIELD_FOREGROUND_PALETTE_TYPE 7
 
 /* Corner curve (CALayerCornerCurve) */
 #define OP_CORNER_CURVE_CIRCULAR 0
@@ -258,9 +273,12 @@ extern "C" {
 /* Clip flags for OP_VCMD_CLIP_PATH */
 #define OP_CLIP_FLAG_INVERSE 1
 
-/* Image rendering mode (UIImage.RenderingMode subset) */
+/* Image & SF Symbol rendering mode (UIImage.RenderingMode + SymbolRenderingMode, v1.2) */
 #define OP_IMAGE_RENDERING_ORIGINAL 0
 #define OP_IMAGE_RENDERING_TEMPLATE 1
+#define OP_IMAGE_RENDERING_HIERARCHICAL 2
+#define OP_IMAGE_RENDERING_PALETTE 3
+#define OP_IMAGE_RENDERING_MULTICOLOR 4
 
 /* Path verbs (CGPathElementType raw values) */
 #define OP_PATH_MOVE 0
