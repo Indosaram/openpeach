@@ -35,6 +35,38 @@ import {
 } from './scene-commit-format.ts';
 import { createTextMeasureImport } from './swift-host-text.ts';
 import {
+  createLocationWeatherBridge,
+  createMockBusLocationWeatherBridge,
+  DEFAULT_WEATHER_FIXTURES,
+  findNearestLocationPreset,
+  LOCATION_HOST_CHANNEL,
+  LOCATION_PRESETS,
+  LOCATION_WEATHER_CONTRACT_VERSION,
+  resolveDeterministicPlacemark,
+  validateCoordinates,
+  WEATHER_HOST_CHANNEL,
+  type DeterministicPlacemarkPayload,
+  type LocationAuthorizationStatus,
+  type LocationCoordinateValidationResult,
+  type LocationPresetDefinition,
+  type LocationPresetId,
+  type LocationQueryRequest,
+  type LocationQueryResponse,
+  type LocationQuerySuccessResponse,
+  type LocationWeatherBridgeOptions,
+  type LocationWeatherErrorResponse,
+  type MockBridgeBusLocationAdapter,
+  type SwiftWasmLocationWeatherBridge,
+  type WeatherAttributionFixture,
+  type WeatherCurrentFixture,
+  type WeatherDayFixture,
+  type WeatherFixturePayload,
+  type WeatherHourFixture,
+  type WeatherQueryRequest,
+  type WeatherQueryResponse,
+  type WeatherQuerySuccessResponse,
+} from './location-weather-bridge.ts';
+import {
   DeferredPackLoader,
   DeferredPackVersionMismatchError,
   DeferredPackIntegrityError,
@@ -64,6 +96,41 @@ export type {
   DeferredPackTier,
 };
 
+export {
+  createLocationWeatherBridge,
+  createMockBusLocationWeatherBridge,
+  DEFAULT_WEATHER_FIXTURES,
+  findNearestLocationPreset,
+  LOCATION_HOST_CHANNEL,
+  LOCATION_PRESETS,
+  LOCATION_WEATHER_CONTRACT_VERSION,
+  resolveDeterministicPlacemark,
+  validateCoordinates,
+  WEATHER_HOST_CHANNEL,
+};
+export type {
+  DeterministicPlacemarkPayload,
+  LocationAuthorizationStatus,
+  LocationCoordinateValidationResult,
+  LocationPresetDefinition,
+  LocationPresetId,
+  LocationQueryRequest,
+  LocationQueryResponse,
+  LocationQuerySuccessResponse,
+  LocationWeatherBridgeOptions,
+  LocationWeatherErrorResponse,
+  MockBridgeBusLocationAdapter,
+  SwiftWasmLocationWeatherBridge,
+  WeatherAttributionFixture,
+  WeatherCurrentFixture,
+  WeatherDayFixture,
+  WeatherFixturePayload,
+  WeatherHourFixture,
+  WeatherQueryRequest,
+  WeatherQueryResponse,
+  WeatherQuerySuccessResponse,
+};
+
 export const WASM_CACHE_DB_NAME = 'openpeach-wasm-cache';
 export const WASM_CACHE_STORE_NAME = 'wasm-modules';
 export const OPENPEACH_HOST_MODULE_NAME = 'openpeach_host';
@@ -74,6 +141,8 @@ export const OPENPEACH_HOST_DEFAULT_FUNCTIONS = [
   'media_pick',
   'video_cmd',
   'ble_scan',
+  'location_query',
+  'weather_query',
   'op_commit',
   'op_screen_metrics',
   'op_text_measure',
@@ -106,6 +175,8 @@ export interface OpenPeachHostImports {
   media_pick: (...args: number[]) => number;
   video_cmd: (...args: number[]) => number;
   ble_scan: (...args: number[]) => number;
+  location_query: (...args: number[]) => number;
+  weather_query: (...args: number[]) => number;
   op_commit: (...args: number[]) => number;
   op_screen_metrics: (...args: number[]) => number;
   op_text_measure: (...args: number[]) => number;
@@ -127,6 +198,8 @@ export function createDefaultOpenPeachHostImports(
     media_pick: () => 0,
     video_cmd: () => 0,
     ble_scan: () => 0,
+    location_query: () => 0,
+    weather_query: () => 0,
     op_commit: () => 0,
     op_screen_metrics: () => 0,
     op_text_measure: () => 0,
@@ -715,7 +788,15 @@ interface OpenFd {
   bytes?: Uint8Array;
   offset: number;
   ino: bigint;
-  hostChannel?: 'db_exec' | 'db_query' | 'media_pick' | 'video_cmd' | 'sensor_read' | 'ble_scan';
+  hostChannel?:
+    | 'db_exec'
+    | 'db_query'
+    | 'media_pick'
+    | 'video_cmd'
+    | 'sensor_read'
+    | 'ble_scan'
+    | 'location_query'
+    | 'weather_query';
 }
 
 export interface SwiftWasmMediaAssetPayload {
@@ -1234,6 +1315,8 @@ export interface InstantiateSwiftWasmOptions {
   mediaBridge?: SwiftWasmMediaBridge;
   /** Optional CoreMotion/CoreBluetooth sensor bridge (`sensor_read` & `ble_scan`) backed by `MockBridgeBus`. */
   sensorBridge?: SwiftWasmSensorBridge;
+  /** Optional CoreLocation/WeatherKit host bridge (`location_query` & `weather_query`) backed by presets or `MockBridgeBus`. */
+  locationWeatherBridge?: SwiftWasmLocationWeatherBridge;
   /** Optional `SceneCommitApplier` receiving binary commits from `op_commit` (defaults to a fresh instance). */
   commitApplier?: SceneCommitApplier;
   /** Optional callback fired after `op_commit` applies a commit buffer. */
@@ -1264,6 +1347,8 @@ export async function instantiateSwiftWasmApp(
   const bootStartMs = nowMs();
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+  const locationWeatherBridge =
+    options.locationWeatherBridge ?? createLocationWeatherBridge();
 
   const fileMap = new Map<string, VirtualFileEntry>();
   const fileList: VirtualFileEntry[] = [];
@@ -1465,7 +1550,9 @@ export async function instantiateSwiftWasmApp(
         norm === '.openpeach_host/media_pick' ||
         norm === '.openpeach_host/video_cmd' ||
         norm === '.openpeach_host/sensor_read' ||
-        norm === '.openpeach_host/ble_scan'
+        norm === '.openpeach_host/ble_scan' ||
+        norm === '.openpeach_host/location_query' ||
+        norm === '.openpeach_host/weather_query'
       ) {
         const channel = norm.endsWith('db_exec')
           ? 'db_exec'
@@ -1477,7 +1564,11 @@ export async function instantiateSwiftWasmApp(
                 ? 'video_cmd'
                 : norm.endsWith('sensor_read')
                   ? 'sensor_read'
-                  : 'ble_scan';
+                  : norm.endsWith('ble_scan')
+                    ? 'ble_scan'
+                    : norm.endsWith('location_query')
+                      ? 'location_query'
+                      : 'weather_query';
         const fd = nextFd++;
         fds.set(fd, {
           kind: 'file',
@@ -1639,7 +1730,27 @@ export async function instantiateSwiftWasmApp(
           combined.set(chunk, pos);
           pos += chunk.length;
         }
-        if (entry.hostChannel === 'sensor_read' || entry.hostChannel === 'ble_scan') {
+        if (entry.hostChannel === 'location_query' || entry.hostChannel === 'weather_query') {
+          try {
+            const reqObj = JSON.parse(decoder.decode(combined));
+            const respObj =
+              entry.hostChannel === 'location_query'
+                ? locationWeatherBridge.locationQuery(reqObj)
+                : locationWeatherBridge.weatherQuery(reqObj);
+            entry.bytes = encoder.encode(JSON.stringify(respObj));
+            entry.offset = 0;
+          } catch (err) {
+            entry.bytes = encoder.encode(
+              JSON.stringify({
+                ok: false,
+                contractVersion: LOCATION_WEATHER_CONTRACT_VERSION,
+                code: 'MALFORMED_REQUEST',
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+            entry.offset = 0;
+          }
+        } else if (entry.hostChannel === 'sensor_read' || entry.hostChannel === 'ble_scan') {
           try {
             const reqObj = JSON.parse(decoder.decode(combined));
             if (entry.hostChannel === 'sensor_read') {
