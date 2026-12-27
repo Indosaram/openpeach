@@ -419,6 +419,12 @@ export interface NodeStyle {
   doubleSided?: boolean;
   /** Alpha mask layer whose alpha channel masks this layer and its sublayers (CALayer.mask). */
   mask?: SceneNodeInput;
+  /** Backdrop blur sigma in points (Liquid Glass / Material). */
+  backdropBlurSigma?: number;
+  /** Translucent backdrop tint color string (Liquid Glass / Material). */
+  backdropTint?: string;
+  /** Liquid Glass specular sheen top opacity (0..1). */
+  glassSpecularOpacity?: number;
   opacity?: number;
   [key: string]: unknown;
 }

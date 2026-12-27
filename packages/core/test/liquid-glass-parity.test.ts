@@ -11,8 +11,8 @@ import {
   OP_FIELD,
   OP_KIND,
   OP_VT,
-  type CommitField,
   type CommitOp,
+  type LayerFieldValue,
   type Rgba,
 } from '../src/scene-commit-format';
 import { SceneCommitApplier } from '../src/scene-commit';
@@ -25,8 +25,8 @@ function rectFields(
   w: number,
   h: number,
   bg: Rgba,
-  extra: CommitField[] = []
-): CommitField[] {
+  extra: LayerFieldValue[] = []
+): LayerFieldValue[] {
   return [
     { field: OP_FIELD.BOUNDS.id, value: { type: OP_VT.RECT, value: [0, 0, w, h] } },
     { field: OP_FIELD.POSITION.id, value: { type: OP_VT.VEC2, value: [x + w / 2, y + h / 2] } },
