@@ -534,7 +534,8 @@ struct AppleShimTests {
         let weather = try await WeatherService.shared.weather(for: location)
         #expect(weather.hourlyForecast.count == 24)
         #expect(weather.dailyForecast.count == 7)
-        #expect(weather.currentWeather.condition == .partlyCloudy)
+        #expect(weather.currentWeather.condition == .clear)
+        #expect(weather.currentWeather.symbolName == "sun.max.fill")
 
         let currentOnly = try await WeatherService.shared.weather(for: location, including: .current)
         #expect(currentOnly.temperature.unit == .celsius)
