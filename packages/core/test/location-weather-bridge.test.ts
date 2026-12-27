@@ -276,7 +276,7 @@ describe('CoreLocation / WeatherKit host-bridge contract', () => {
     first.weather.currentWeather.temperatureC = -999;
     first.weather.hourlyForecast[0].temperatureC = -888;
     first.weather.dailyForecast[0].highTemperatureC = -777;
-    first.weather.attribution.provider = 'POISONED';
+    first.weather.attribution.serviceName = 'POISONED';
 
     // Subsequent query on same bridge and fresh bridge must remain unpoisoned
     const second = bridge1.weatherQuery({
@@ -287,7 +287,7 @@ describe('CoreLocation / WeatherKit host-bridge contract', () => {
     expect(second.ok).toBe(true);
     if (second.ok) {
       expect(second.weather.currentWeather.temperatureC).toBe(originalTokyoTemp);
-      expect(second.weather.attribution.provider).not.toBe('POISONED');
+      expect(second.weather.attribution.serviceName).not.toBe('POISONED');
     }
 
     const bridge2 = createLocationWeatherBridge({ defaultPreset: 'tokyo' });
