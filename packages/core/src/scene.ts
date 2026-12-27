@@ -398,6 +398,8 @@ export interface NodeStyle {
   sfSymbol?: string;
   symbolRenderingMode?: 'monochrome' | 'hierarchical' | 'palette' | 'multicolor';
   foregroundPalette?: string[];
+  /** Bitmask of OP_FONT_TRAIT_* flags (bit 1 = monospacedDigit / tabular numerals). */
+  fontTraits?: number;
   contentMode?: 'cover' | 'contain' | 'fill';
   /** Non-scaling visual contents gravity (CALayer.contentsGravity). */
   contentsGravity?:

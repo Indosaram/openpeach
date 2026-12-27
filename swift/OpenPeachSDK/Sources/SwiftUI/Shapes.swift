@@ -154,7 +154,8 @@ public extension Shape {
             fillStyle: style,
             strokeColor: nil,
             strokeStyle: nil,
-            material: content as? Material
+            material: content as? Material,
+            linearGradient: content as? LinearGradient
         )
     }
 
@@ -249,6 +250,7 @@ public struct _StyledShapeView<S: Shape>: View {
     public let strokeColor: UIColor?
     public let strokeStyle: StrokeStyle?
     public let material: Material?
+    public let linearGradient: LinearGradient?
 
     public init(
         shape: S,
@@ -256,7 +258,8 @@ public struct _StyledShapeView<S: Shape>: View {
         fillStyle: FillStyle,
         strokeColor: UIColor?,
         strokeStyle: StrokeStyle?,
-        material: Material? = nil
+        material: Material? = nil,
+        linearGradient: LinearGradient? = nil
     ) {
         self.shape = shape
         self.fillColor = fillColor
@@ -264,6 +267,7 @@ public struct _StyledShapeView<S: Shape>: View {
         self.strokeColor = strokeColor
         self.strokeStyle = strokeStyle
         self.material = material
+        self.linearGradient = linearGradient
     }
 
     public var body: Never { fatalError() }

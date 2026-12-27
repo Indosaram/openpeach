@@ -12,6 +12,7 @@ public struct Text: View {
     internal var foregroundColorOverride: UIColor?
     internal var isBold: Bool = false
     internal var isItalic: Bool = false
+    internal var isMonospacedDigit: Bool = false
 
     public init(_ content: String) {
         self.content = content
@@ -106,7 +107,9 @@ public struct Text: View {
     }
 
     public func monospacedDigit() -> Text {
-        self
+        var copy = self
+        copy.isMonospacedDigit = true
+        return copy
     }
 
     public func kerning(_ kerning: CGFloat) -> Text {
@@ -184,6 +187,7 @@ public struct Image: View {
     internal var renderingMode: UIImage.RenderingMode?
     internal var interpolationQuality: Interpolation = .low
     internal var isAntialiased: Bool = true
+    internal var symbolRenderingModeOverride: SymbolRenderingMode? = nil
 
     public init(_ name: String) {
         self.source = .named(name)
@@ -260,8 +264,9 @@ public struct Image: View {
     }
 
     public func symbolRenderingMode(_ mode: SymbolRenderingMode?) -> Image {
-        _ = mode
-        return self
+        var copy = self
+        copy.symbolRenderingModeOverride = mode
+        return copy
     }
 }
 

@@ -17,7 +17,9 @@ import {
   CommitFormatError,
   decodeColorPalette,
   decodeCommit,
+  decodeLinearGradient,
   encodeColorPalette,
+  encodeLinearGradient,
   OP_ANIM,
   OP_ANIM_FLAG,
   OP_CALCULATION,
@@ -45,6 +47,7 @@ import {
   type Commit,
   type CommitAnimation,
   type CommitContent,
+  type CommitLinearGradient,
   type CommitOp,
   type CommitShape,
   type CommitText,
@@ -164,6 +167,7 @@ interface LayerState {
   readonly model: Float64Array;
   shadowPath: PathElement[] | null;
   foregroundPalette: Rgba[] | null;
+  linearGradient: CommitLinearGradient | null;
   content: CommitContent | null;
   parent: LayerState | null;
   /** Set while this layer is another layer's `mask` (a mask has no superlayer). */
@@ -408,6 +412,7 @@ export class SceneCommitApplier {
       model: new Float64Array(LAYER_DEFAULTS),
       shadowPath: null,
       foregroundPalette: null,
+      linearGradient: null,
       content: null,
       parent: null,
       maskHost: null,
@@ -556,6 +561,9 @@ export class SceneCommitApplier {
     } else if (field === OP_FIELD.FOREGROUND_PALETTE.id) {
       layer.foregroundPalette = value.length === 0 ? null : decodeColorPalette(value);
       markSelf(layer);
+    } else if (field === OP_FIELD.LINEAR_GRADIENT.id) {
+      layer.linearGradient = value.length === 0 ? null : decodeLinearGradient(value);
+      markSelf(layer);
     }
   }
 
@@ -621,6 +629,12 @@ export class SceneCommitApplier {
       return {
         type: OP_VT.BYTES,
         value: layer.foregroundPalette ? encodeColorPalette(layer.foregroundPalette) : new Uint8Array(0),
+      };
+    }
+    if (field === OP_FIELD.LINEAR_GRADIENT.id) {
+      return {
+        type: OP_VT.BYTES,
+        value: layer.linearGradient ? encodeLinearGradient(layer.linearGradient) : new Uint8Array(0),
       };
     }
     return fieldValue(layer, this.presentationValues(layer, time), field);
@@ -755,7 +769,7 @@ export class SceneCommitApplier {
     originY: number,
     time: number | undefined
   ): SceneNodeInput {
-    const style = layerStyle(v, originX, originY, layer.shadowPath, layer.foregroundPalette);
+    const style = layerStyle(v, originX, originY, layer.shadowPath, layer.foregroundPalette, layer.linearGradient);
     const node: SceneNodeInput = { type: 'View', key: `layer:${layer.id}`, style };
     const blurSigma = v[S_BACKDROP_BLUR_SIGMA]!;
     const backdropTint = colorAt(v, S_BACKDROP_TINT);
@@ -995,6 +1009,12 @@ function fieldValue(layer: LayerState, values: Float64Array, field: number): Com
       value: layer.foregroundPalette ? encodeColorPalette(layer.foregroundPalette) : new Uint8Array(0),
     };
   }
+  if (field === OP_FIELD.LINEAR_GRADIENT.id) {
+    return {
+      type: OP_VT.BYTES,
+      value: layer.linearGradient ? encodeLinearGradient(layer.linearGradient) : new Uint8Array(0),
+    };
+  }
   const base = field <= MAX_FIELD_ID ? FIELD_SLOT[field]! : -1;
   if (base < 0) return null;
   const type = FIELD_TYPE[field]! as OpValueType;
@@ -1077,7 +1097,8 @@ function layerStyle(
   originX: number,
   originY: number,
   shadowPath: PathElement[] | null,
-  foregroundPalette: Rgba[] | null
+  foregroundPalette: Rgba[] | null,
+  linearGradient: CommitLinearGradient | null
 ): NodeStyle {
   const width = v[S_BOUNDS + 2]!;
   const height = v[S_BOUNDS + 3]!;
@@ -1141,6 +1162,14 @@ function layerStyle(
   if (symbolMode) style.symbolRenderingMode = symbolMode;
   if (foregroundPalette && foregroundPalette.length > 0) {
     style.foregroundPalette = foregroundPalette.map(cssColor);
+  }
+  if (linearGradient && linearGradient.colors.length >= 2) {
+    style.linearGradient = {
+      colors: linearGradient.colors.map(cssColor),
+      stops: linearGradient.stops.length === linearGradient.colors.length ? [...linearGradient.stops] : undefined,
+      start: linearGradient.start,
+      end: linearGradient.end,
+    };
   }
   return style;
 }
@@ -1485,6 +1514,7 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
     style.fontWeight = cssFontWeight(first.fontWeight);
     style.color = cssColor(first.color);
     if (first.kern !== 0) style.letterSpacing = first.kern;
+    if (first.fontTraits !== 0) style.fontTraits = first.fontTraits;
   }
   style.textAlign = TEXT_ALIGN[text.alignment] ?? 'start';
   if (text.numberOfLines > 0) style.maxLines = text.numberOfLines;

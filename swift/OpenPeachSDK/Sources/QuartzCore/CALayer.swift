@@ -379,6 +379,41 @@ open class CALayer {
         }
     }
 
+    public struct LinearGradientPayload: Equatable, Sendable {
+        public var startPoint: CGPoint
+        public var endPoint: CGPoint
+        public var colors: [CGColor]
+        public var locations: [CGFloat]
+
+        public init(startPoint: CGPoint, endPoint: CGPoint, colors: [CGColor], locations: [CGFloat] = []) {
+            self.startPoint = startPoint
+            self.endPoint = endPoint
+            self.colors = colors
+            self.locations = locations
+        }
+    }
+
+    public var linearGradient: LinearGradientPayload? = nil {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_LINEAR_GRADIENT))
+        }
+    }
+
+    public var symbolRenderingMode: UInt32 = 0 {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_SYMBOL_RENDERING_MODE))
+        }
+    }
+
+    public var foregroundPalette: [CGColor] = [] {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_FOREGROUND_PALETTE))
+        }
+    }
+
     // MARK: Mask & Contents
 
     public var mask: CALayer? = nil {
@@ -506,6 +541,9 @@ open class CALayer {
             self.backdropBlurSigma = model.backdropBlurSigma
             self.backdropTint = model.backdropTint
             self.glassSpecularOpacity = model.glassSpecularOpacity
+            self.linearGradient = model.linearGradient
+            self.symbolRenderingMode = model.symbolRenderingMode
+            self.foregroundPalette = model.foregroundPalette
             self.mask = model.mask
             self.contentsRect = model.contentsRect
             self.contentsGravity = model.contentsGravity
@@ -1191,6 +1229,52 @@ open class CALayer {
         case OP_FIELD_GLASS_SPECULAR_OPACITY:
             let o = Double(glassSpecularOpacity)
             return .f64(o.isFinite ? min(1, max(0, o)) : 0)
+        case OP_FIELD_SYMBOL_RENDERING_MODE:
+            return .u32(symbolRenderingMode)
+        case OP_FIELD_FOREGROUND_PALETTE:
+            guard !foregroundPalette.isEmpty else { return .bytes([]) }
+            var out: [UInt8] = []
+            var countLE = UInt32(foregroundPalette.count).littleEndian
+            withUnsafeBytes(of: &countLE) { out.append(contentsOf: $0) }
+            for color in foregroundPalette {
+                let rgba = color.extendedSRGBComponents
+                for c in rgba {
+                    var bits = Double(c).bitPattern.littleEndian
+                    withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+                }
+            }
+            return .bytes(out)
+        case OP_FIELD_LINEAR_GRADIENT:
+            guard let grad = linearGradient, grad.colors.count >= 2 else {
+                return .bytes([])
+            }
+            var out: [UInt8] = []
+            func appendF64(_ v: Double) {
+                var bits = v.bitPattern.littleEndian
+                withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+            }
+            func appendU32(_ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            appendF64(Double(grad.startPoint.x))
+            appendF64(Double(grad.startPoint.y))
+            appendF64(Double(grad.endPoint.x))
+            appendF64(Double(grad.endPoint.y))
+            appendU32(UInt32(grad.colors.count))
+            let hasLocs = grad.locations.count == grad.colors.count
+            for (idx, color) in grad.colors.enumerated() {
+                let loc: Double = hasLocs
+                    ? Double(grad.locations[idx])
+                    : Double(idx) / Double(max(1, grad.colors.count - 1))
+                appendF64(loc)
+                let rgba = color.extendedSRGBComponents
+                appendF64(Double(rgba[0]))
+                appendF64(Double(rgba[1]))
+                appendF64(Double(rgba[2]))
+                appendF64(Double(rgba[3]))
+            }
+            return .bytes(out)
         default: return nil
         }
     }

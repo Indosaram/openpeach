@@ -245,6 +245,7 @@ describe('SwiftUI End-to-End SwiftWasm -> SceneCommit -> Skia Conformance', () =
           wasmBytes,
           screenId,
           interfaceStyle: screen!.interfaceStyle ?? 'light',
+          preferredLanguages: screen!.preferredLanguages,
           width: screen!.width,
           height: screen!.height,
           scale: screen!.scale,
