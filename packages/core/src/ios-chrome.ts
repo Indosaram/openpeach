@@ -162,7 +162,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
         svgPath: SF_SYMBOLS['wifi.light'],
         style: {
           position: 'absolute',
-          left: width - 88.33,
+          left: width - 88.0,
           top: 25.67,
           width: 18.33,
           height: 13.33,

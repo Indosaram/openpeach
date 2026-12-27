@@ -39,6 +39,8 @@ import {
   writeScreenMetrics,
 } from '../../core/src/scene-commit-format';
 import { resolveSfSymbolPath } from '../../core/src/sf-symbols';
+import { measureSfSymbolWithAppKit } from '../../core/src/ffi';
+import { getPreferredLanguages, setPreferredLanguages } from '../../core/src/skia-text-measurer';
 import { createTextMeasureImport } from '../../core/src/swift-host-text';
 import { compareRgbaBuffers } from './pixel-diff';
 import { decodePngToRgba, encodeRgbaToPng, type DecodedRgbaImage } from './simctl-oracle';
@@ -57,6 +59,7 @@ export interface ConformanceScreenSpec {
   scale: number;
   sha256: string;
   interfaceStyle?: 'light' | 'dark';
+  preferredLanguages?: string[];
   description?: string;
 }
 
@@ -761,6 +764,7 @@ export interface RenderConformanceScreenOptions {
   wasmBytes: Uint8Array;
   screenId: string;
   interfaceStyle?: 'light' | 'dark';
+  preferredLanguages?: string[];
   width?: number;
   height?: number;
   scale?: number;
@@ -1092,6 +1096,25 @@ export async function renderConformanceScreen(
     process.env.OPENPEACH_USE_SYSTEM_FONTS = '1';
   }
 
+  const resolvedLanguages: string[] = [...(options.preferredLanguages ?? [])];
+  if (resolvedLanguages.length === 0 && Array.isArray(options.extraArgs)) {
+    for (let i = 0; i < options.extraArgs.length - 1; i++) {
+      const flag = options.extraArgs[i];
+      const val = options.extraArgs[i + 1] ?? '';
+      if (flag === '-AppleLanguages') {
+        const cleaned = val.replace(/[()"\s]/g, '');
+        for (const lang of cleaned.split(',')) {
+          if (lang) resolvedLanguages.push(lang);
+        }
+      } else if (flag === '-AppleLocale' && resolvedLanguages.length === 0 && val) {
+        const lang = val.split(/[_-]/)[0];
+        if (lang) resolvedLanguages.push(lang);
+      }
+    }
+  }
+  const prevPreferredLanguages = [...getPreferredLanguages()];
+  setPreferredLanguages(resolvedLanguages);
+
   const restoreMeasurer = await installSkiaTextMeasurer();
   try {
     const encoder = new TextEncoder();
@@ -1209,7 +1232,7 @@ export async function renderConformanceScreen(
     const resolvedImagesById = new Map<number, ResolvedImageSource>();
     let nextImageId = 1;
     const applier = new SceneCommitApplier({
-      resolveImage: (id) => resolvedImagesById.get(id),
+      resolveImage: (imageId) => resolvedImagesById.get(imageId),
     });
     let commitCount = 0;
     const textMeasureImport = createTextMeasureImport({
@@ -1254,29 +1277,40 @@ export async function renderConformanceScreen(
       op_frame_clock(): number {
         return OP_STATUS.UNAVAILABLE;
       },
-      op_image_info(namePtr: number, nameLen: number, outPtr: number): number {
+      op_image_info(namePtr: number, nameLength: number, outPtr: number): number {
         if (!memory) return OP_STATUS.UNAVAILABLE;
         const bufLen = memory.buffer.byteLength;
         if (
           namePtr < 0 ||
-          nameLen < 0 ||
-          namePtr + nameLen > bufLen ||
+          nameLength < 0 ||
+          namePtr + nameLength > bufLen ||
           outPtr < 0 ||
           outPtr + OP_IMAGE_INFO.SIZE > bufLen
         ) {
           return OP_STATUS.INVALID;
         }
-        const name = decoder.decode(getU8().subarray(namePtr, namePtr + nameLen));
+        const name = decoder.decode(getU8().subarray(namePtr, namePtr + nameLength));
         let cached = imageIdsByName.get(name);
         if (!cached) {
           if (name.startsWith('sf:')) {
             const sym = name.slice(3);
             const svgPath = resolveSfSymbolPath(sym)?.path ?? resolveSFSymbolPath(sym);
-            if (!svgPath) return OP_STATUS.NOT_FOUND;
+            if (!svgPath && process.platform !== 'darwin') return OP_STATUS.NOT_FOUND;
             const id = nextImageId++;
-            cached = { id, width: 18, height: 18, scale: 1 };
+            const measured =
+              process.platform === 'darwin' &&
+              process.env.OPENPEACH_DISABLE_SYSTEM_FONTS !== '1' &&
+              process.env.OPENPEACH_DISABLE_CORETEXT !== '1'
+                ? measureSfSymbolWithAppKit(sym, 17)
+                : null;
+            cached = {
+              id,
+              width: measured ? measured.width : 18,
+              height: measured ? measured.height : 18,
+              scale: 1,
+            };
             imageIdsByName.set(name, cached);
-            resolvedImagesById.set(id, { svgPath, sfSymbol: sym });
+            resolvedImagesById.set(id, { ...(svgPath ? { svgPath } : {}), sfSymbol: sym });
           } else {
             return OP_STATUS.NOT_FOUND;
           }
@@ -1381,6 +1415,7 @@ export async function renderConformanceScreen(
     };
   } finally {
     restoreMeasurer();
+    setPreferredLanguages(prevPreferredLanguages);
     if (forcedSystemFonts) {
       delete process.env.OPENPEACH_USE_SYSTEM_FONTS;
     }
@@ -1475,6 +1510,7 @@ export async function runConformanceSuite(
       wasmBytes,
       screenId: screen.id,
       interfaceStyle: screen.interfaceStyle ?? 'light',
+      preferredLanguages: screen.preferredLanguages,
       width: screen.width,
       height: screen.height,
       scale: screen.scale,

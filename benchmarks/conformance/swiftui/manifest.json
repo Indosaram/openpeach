@@ -169,6 +169,7 @@
       "scale": 3,
       "sha256": "1fe0caa3a5de48d7d75d2971c26848a4faa95cbb2cd19ecbea8c3ce6dd481f5b",
       "interfaceStyle": "dark",
+      "preferredLanguages": ["ja"],
       "description": "Deterministic Chiyoda-ku Japanese weather composite screen (--weather-source fixture, ja_JP locale) with 7-day forecast and Liquid Glass tab bar."
     }
   ]

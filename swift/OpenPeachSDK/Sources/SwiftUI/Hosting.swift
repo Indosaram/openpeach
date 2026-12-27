@@ -585,6 +585,8 @@ internal struct _OpenPeachRenderContext {
     var proposedViewSize: ProposedViewSize? = nil
     var font: Font
     var foregroundColor: UIColor
+    var foregroundPalette: [UIColor]? = nil
+    var symbolRenderingMode: SymbolRenderingMode? = nil
     var tintColor: UIColor
     var multilineTextAlignment: NSTextAlignment
     var lineLimit: Int?
@@ -611,6 +613,7 @@ internal struct _OpenPeachRenderContext {
     var inLazyGrid: Bool = false
     var gridVStackDepth: Int = 0
     var inZStack: Bool = false
+    var isInGlassEffect: Bool = false
     let onInvalidate: @MainActor () -> Void
     var onSubtreeInvalidate: (@MainActor (StructuralID) -> Void)? = nil
     var isFullRender: Bool = true
@@ -678,6 +681,7 @@ internal struct _RenderedNode {
     var ignoredSafeAreaEdges: Edge.Set = []
     var handlesSafeAreaInsets: Bool = false
     var listRowInsets: EdgeInsets? = nil
+    var reRenderWithProposedWidth: (@MainActor (CGFloat) -> _RenderedNode)? = nil
 }
 
 // MARK: - Dynamic Property Binding
@@ -973,7 +977,22 @@ extension Text: _OpenPeachPrimitiveRenderable {
             if isMonospacedDigit { resolvedFont = resolvedFont.monospacedDigit() }
         }
         let targetUIFont = resolvedFont.uiFont
-        let targetColor = foregroundColorOverride ?? context.foregroundColor
+        let colorTraits = UITraitCollection(userInterfaceStyle: context.environment.colorScheme == .dark ? .dark : .light)
+        var targetColor = (foregroundColorOverride ?? context.foregroundColor).resolvedColor(with: colorTraits)
+        if context.isInGlassEffect && context.environment.colorScheme == .dark {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            if targetColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                if chroma > 0.2 {
+                    targetColor = UIColor(
+                        red: min(1.0, r + 0.22),
+                        green: min(1.0, g + 0.17),
+                        blue: min(1.0, b + 0.01),
+                        alpha: a
+                    )
+                }
+            }
+        }
         let targetAlignment = context.multilineTextAlignment
         let targetLines = context.lineLimit ?? 0
 
@@ -1092,8 +1111,34 @@ extension Image: _OpenPeachPrimitiveRenderable {
         if !reused || iv.image !== resolvedImg {
             iv.image = resolvedImg
         }
-        if !reused || iv.tintColor != context.foregroundColor {
-            iv.tintColor = context.foregroundColor
+        let colorTraits = UITraitCollection(userInterfaceStyle: context.environment.colorScheme == .dark ? .dark : .light)
+        let resolvedTint = context.foregroundColor.resolvedColor(with: colorTraits)
+        if !reused || iv.tintColor != resolvedTint {
+            iv.tintColor = resolvedTint
+        }
+        if isSystemSymbol {
+            let resolvedMode = symbolRenderingModeOverride ?? context.symbolRenderingMode
+            // Matches OP_IMAGE_RENDERING_* in op_commit.h:
+            // 0 = original/auto, 1 = template/monochrome, 2 = hierarchical, 3 = palette, 4 = multicolor
+            let modeCode: UInt32
+            if resolvedMode == .multicolor {
+                modeCode = 4
+            } else if resolvedMode == .hierarchical {
+                modeCode = 2
+            } else if resolvedMode == .palette {
+                modeCode = 3
+            } else if resolvedMode == .monochrome {
+                modeCode = 1
+            } else {
+                modeCode = 0
+            }
+            if iv.layer.symbolRenderingMode != modeCode {
+                iv.layer.symbolRenderingMode = modeCode
+            }
+            let paletteCGColors = (context.foregroundPalette ?? []).map { $0.resolvedColor(with: colorTraits).cgColor }
+            if iv.layer.foregroundPalette != paletteCGColors {
+                iv.layer.foregroundPalette = paletteCGColors
+            }
         }
         let targetMode: UIView.ContentMode
         if isResizable && context.inLazyGrid {
@@ -1120,12 +1165,15 @@ extension Image: _OpenPeachPrimitiveRenderable {
         } else if isResizable && context.proposedSize.width > 0 && context.proposedSize.height > 0 {
             defaultSize = context.proposedSize
         } else if isSystemSymbol {
+            let pt = context.font.uiFont.pointSize
             if let s = uiImg?.size, s.width > 0 && s.height > 0 {
-                let pt = context.font.uiFont.pointSize
-                let scale = pt >= 20 ? (pt / 14.8) : (pt / 17.0)
-                defaultSize = CGSize(width: s.width * scale, height: s.height * scale)
+                let sf = pt / 17.0
+                // SF Pro Display (>= 24pt) has a slightly taller capHeight ratio than SF Pro Text (17pt).
+                let displayHeightScale: CGFloat = pt >= 24.0 ? 1.008 : 1.0
+                let captionWidthScale: CGFloat = pt <= 12.0 ? 0.97 : 1.0
+                let weightWidthScale: CGFloat = context.font.uiFont._weight >= UIFont.Weight.semibold.rawValue ? 1.05 : 1.0
+                defaultSize = CGSize(width: s.width * sf * captionWidthScale * weightWidthScale, height: s.height * sf * displayHeightScale)
             } else {
-                let pt = context.font.uiFont.pointSize
                 let widthMult: CGFloat
                 let heightMult: CGFloat
                 var minSide: CGFloat = 16
@@ -1319,20 +1367,24 @@ extension Spacer: _OpenPeachPrimitiveRenderable {
 extension Divider: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let w = context.proposedSize.width > 0 ? context.proposedSize.width : 100
-        let h = 1.0 / max(1.0, UIScreen.main.scale)
+        let hairH: CGFloat = 1.0 / max(1.0, UIScreen.main.scale)
+        let divColor: UIColor = context.environment.colorScheme == .dark
+            ? UIColor(white: 1.0, alpha: 0.22)
+            : UIColor(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0, alpha: 0.14)
         let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
-            let div = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
-            div.backgroundColor = UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 84.0 / 255.0, green: 84.0 / 255.0, blue: 88.0 / 255.0, alpha: 0.6)
-                    : UIColor(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0, alpha: 0.14)
-            }
+            let div = UIView(frame: CGRect(x: 0, y: 0, width: w, height: hairH))
+            div.backgroundColor = divColor
             return div
         }
-        if reused && (abs(v.bounds.size.width - w) > 1e-4 || abs(v.bounds.size.height - h) > 1e-4) {
-            v.frame = CGRect(origin: v.frame.origin, size: CGSize(width: w, height: h))
+        if reused {
+            if v.backgroundColor != divColor {
+                v.backgroundColor = divColor
+            }
+            if abs(v.bounds.size.width - w) > 1e-4 || abs(v.bounds.size.height - hairH) > 1e-4 {
+                v.frame = CGRect(origin: v.frame.origin, size: CGSize(width: w, height: hairH))
+            }
         }
-        return _RenderedNode(view: v, size: CGSize(width: w, height: h), expandsWidth: true)
+        return _RenderedNode(view: v, size: CGSize(width: w, height: hairH), expandsWidth: true)
     }
 }
 
@@ -1448,8 +1500,65 @@ internal func _applyBackdropShape<S: Shape>(_ shape: S, to view: UIView, size: C
     }
 }
 
+private func _makeLayerLinearGradient(_ grad: LinearGradient, colorScheme: ColorScheme) -> CALayer.LinearGradientPayload? {
+    guard grad.gradient.stops.count >= 2 else { return nil }
+    let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+    return CALayer.LinearGradientPayload(
+        startPoint: CGPoint(x: grad.startPoint.x, y: grad.startPoint.y),
+        endPoint: CGPoint(x: grad.endPoint.x, y: grad.endPoint.y),
+        colors: grad.gradient.stops.map { $0.color.uiColor.resolvedColor(with: traits).cgColor },
+        locations: grad.gradient.stops.map { $0.location }
+    )
+}
+
+extension _OpenPeachLinearGradient: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let size = CGSize(
+            width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
+            height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
+        )
+        let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
+            let view = UIView(frame: CGRect(origin: .zero, size: size))
+            view.backgroundColor = .clear
+            return view
+        }
+        if reused && (abs(v.bounds.size.width - size.width) > 1e-4 || abs(v.bounds.size.height - size.height) > 1e-4) {
+            v.frame = CGRect(origin: v.frame.origin, size: size)
+        }
+        if let payload = _makeLayerLinearGradient(self, colorScheme: context.environment.colorScheme) {
+            if v.layer.linearGradient != payload {
+                v.layer.linearGradient = payload
+            }
+            v.backgroundColor = .clear
+        } else {
+            v.layer.linearGradient = nil
+            v.backgroundColor = gradient.primaryColor.uiColor
+        }
+        return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
+    }
+}
+
 extension _StyledShapeView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        if let linearGradient, let payload = _makeLayerLinearGradient(linearGradient, colorScheme: context.environment.colorScheme) {
+            let size = CGSize(
+                width: context.proposedSize.width > 0 ? context.proposedSize.width : 40,
+                height: context.proposedSize.height > 0 ? context.proposedSize.height : 40
+            )
+            let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
+                let view = UIView(frame: CGRect(origin: .zero, size: size))
+                view.backgroundColor = .clear
+                return view
+            }
+            if reused && (abs(v.bounds.size.width - size.width) > 1e-4 || abs(v.bounds.size.height - size.height) > 1e-4) {
+                v.frame = CGRect(origin: v.frame.origin, size: size)
+            }
+            if v.layer.linearGradient != payload {
+                v.layer.linearGradient = payload
+            }
+            _applyBackdropShape(shape, to: v, size: size)
+            return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
+        }
         if let material {
             let size = CGSize(
                 width: context.proposedSize.width > 0 ? context.proposedSize.width : 40,
@@ -1573,6 +1682,7 @@ private func _layoutVStack(
     let maxChildWidth = children.reduce(CGFloat(0)) { max($0, $1.isSpacer ? 0 : $1.size.width) }
     let containerW = maxChildWidth
 
+    let scale = max(1.0, UIScreen.main.scale)
     var cursorY: CGFloat = 0
     for (idx, child) in children.enumerated() {
         let childH = child.isSpacer ? (child.spacerMinLength + extraPerSpacer) : child.size.height
@@ -1583,7 +1693,8 @@ private func _layoutVStack(
         case .center: x = (containerW - childW) / 2
         case .trailing: x = containerW - childW
         }
-        _setFrameIfChanged(child.view, to: CGRect(x: x, y: cursorY, width: childW, height: childH))
+        let alignedY = round(cursorY * scale) / scale
+        _setFrameIfChanged(child.view, to: CGRect(x: x, y: alignedY, width: childW, height: childH))
         cursorY += childH
         if idx < children.count - 1 {
             cursorY += spacing
@@ -1603,12 +1714,13 @@ private func _layoutVStack(
 
 @MainActor
 private func _layoutHStack(
-    children: [_RenderedNode],
+    children initialChildren: [_RenderedNode],
     alignment: VerticalAlignment,
     spacing: CGFloat,
     proposed: CGSize,
     context: _OpenPeachRenderContext
 ) -> _RenderedNode {
+    var children = initialChildren
     let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
         let v = UIView()
         v.backgroundColor = .clear
@@ -1625,6 +1737,28 @@ private func _layoutHStack(
     }
 
     let totalSpacing = spacing * CGFloat(max(0, children.count - 1))
+    let flexIndices = children.indices.filter { children[$0].expandsWidth && !children[$0].isSpacer }
+    if !flexIndices.isEmpty && proposed.width > 0 && proposed.width < 9000 {
+        let nonFlexWidth = children.enumerated().reduce(CGFloat(0)) { acc, pair in
+            if pair.element.expandsWidth && !pair.element.isSpacer { return acc }
+            return acc + (pair.element.isSpacer ? pair.element.spacerMinLength : pair.element.size.width)
+        }
+        let currentTotalWidth = children.reduce(CGFloat(0)) { acc, child in
+            acc + (child.isSpacer ? child.spacerMinLength : child.size.width)
+        } + totalSpacing
+        if currentTotalWidth > proposed.width + 0.5 {
+            let availForFlex = max(0, proposed.width - nonFlexWidth - totalSpacing)
+            let perFlex = availForFlex / CGFloat(flexIndices.count)
+            for idx in flexIndices {
+                if let reRender = children[idx].reRenderWithProposedWidth {
+                    children[idx] = reRender(perFlex)
+                } else {
+                    children[idx].size.width = perFlex
+                }
+            }
+        }
+    }
+
     let spacerCount = children.filter(\.isSpacer).count
     let expandingCount = children.filter { !$0.isSpacer && $0.expandsWidth }.count
     let fixedWidth = children.reduce(CGFloat(0)) { acc, child in
@@ -2086,14 +2220,19 @@ extension ScrollView: _OpenPeachPrimitiveRenderable {
             scrollView.showsHorizontalScrollIndicator = showH
         }
 
-        let inheritedTop: CGFloat = (!context.ignoresSafeArea && axes.contains(.vertical)) ? context.safeAreaInsets.top : 0
-        let inheritedBottom: CGFloat = (!context.ignoresSafeArea && axes.contains(.vertical)) ? context.safeAreaInsets.bottom : 0
-        let scrollSafe = EdgeInsets(
-            top: max(context.scrollSafeAreaInset.top, inheritedTop),
-            leading: context.scrollSafeAreaInset.leading,
-            bottom: max(context.scrollSafeAreaInset.bottom, inheritedBottom),
-            trailing: context.scrollSafeAreaInset.trailing
-        )
+        let safeTop = (!axes.contains(.vertical) || context.ignoresSafeArea || context.ignoredSafeAreaEdges.contains(.top))
+            ? context.scrollSafeAreaInset.top
+            : max(context.scrollSafeAreaInset.top, context.safeAreaInsets.top)
+        let safeBottom = (!axes.contains(.vertical) || context.ignoresSafeArea || context.ignoredSafeAreaEdges.contains(.bottom))
+            ? context.scrollSafeAreaInset.bottom
+            : max(context.scrollSafeAreaInset.bottom, context.safeAreaInsets.bottom)
+        let safeLeading = (context.ignoresSafeArea || context.ignoredSafeAreaEdges.contains(.leading))
+            ? context.scrollSafeAreaInset.leading
+            : max(context.scrollSafeAreaInset.leading, context.safeAreaInsets.leading)
+        let safeTrailing = (context.ignoresSafeArea || context.ignoredSafeAreaEdges.contains(.trailing))
+            ? context.scrollSafeAreaInset.trailing
+            : max(context.scrollSafeAreaInset.trailing, context.safeAreaInsets.trailing)
+        let scrollSafe = EdgeInsets(top: safeTop, leading: safeLeading, bottom: safeBottom, trailing: safeTrailing)
         let childProposal = CGSize(
             width: axes.contains(.horizontal) ? 10000 : max(0, viewport.width - scrollSafe.leading - scrollSafe.trailing),
             height: axes.contains(.vertical) ? 10000 : max(0, viewport.height - scrollSafe.top - scrollSafe.bottom)
@@ -2104,6 +2243,7 @@ extension ScrollView: _OpenPeachPrimitiveRenderable {
             childCtx.safeAreaInsets.top = 0
             childCtx.safeAreaInsets.bottom = 0
         }
+        childCtx.inZStack = false
         let childNode = _renderAnyView(content, context: childCtx)
         let contentOrigin = CGPoint(x: scrollSafe.leading, y: scrollSafe.top)
         _setFrameIfChanged(childNode.view, to: CGRect(origin: contentOrigin, size: childNode.size))
@@ -3853,7 +3993,7 @@ extension Picker: _OpenPeachPrimitiveRenderable {
 
 extension LazyVGrid: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let availW = UIScreen.main.bounds.width
+        let availW = context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width
         let rowGap = spacing ?? 8
         let colGap = columns.first?.spacing ?? 8
 
@@ -3864,8 +4004,7 @@ extension LazyVGrid: _OpenPeachPrimitiveRenderable {
             colCount = max(1, columns.count)
         }
         let cellW = max(1, (availW - colGap * CGFloat(colCount - 1)) / CGFloat(colCount))
-        var itemCtx = context.child("LazyVGrid", proposedSize: CGSize(width: availW, height: context.proposedSize.height))
-        itemCtx.inLazyGrid = true
+        let itemCtx = context.child("LazyVGrid", proposedSize: CGSize(width: cellW, height: context.proposedSize.height))
         let children = _flattenNodes(content, context: itemCtx)
 
         var rowHeights: [CGFloat] = []
@@ -3900,8 +4039,11 @@ extension LazyVGrid: _OpenPeachPrimitiveRenderable {
                 let idx = r * colCount + c
                 guard idx < children.count else { break }
                 let child = children[idx]
-                let x = CGFloat(c) * (cellW + colGap)
-                _setFrameIfChanged(child.view, to: CGRect(x: x, y: cursorY, width: child.size.width, height: child.size.height))
+                let cellX = CGFloat(c) * (cellW + colGap)
+                let drawW = min(cellW, child.size.width)
+                let x = cellX + max(0, (cellW - drawW) / 2)
+                let y = cursorY + max(0, (rh - child.size.height) / 2)
+                _setFrameIfChanged(child.view, to: CGRect(x: x, y: y, width: drawW, height: child.size.height))
                 subviews.append(child.view)
             }
             cursorY += rh + rowGap
@@ -4144,7 +4286,13 @@ extension GeometryReader: _OpenPeachPrimitiveRenderable {
         }
         _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
         _reconcileSubviews(of: container, desired: [child.view])
-        return _RenderedNode(view: container, size: size, expandsWidth: true, expandsHeight: true)
+        var node = _RenderedNode(view: container, size: size, expandsWidth: true, expandsHeight: true)
+        node.reRenderWithProposedWidth = { newWidth in
+            var nextCtx = context
+            nextCtx.proposedSize.width = newWidth
+            return self._renderNode(context: nextCtx)
+        }
+        return node
     }
 }
 
@@ -4217,24 +4365,25 @@ extension _FrameModifierView: _OpenPeachPrimitiveRenderable {
         _setFrameIfChanged(child.view, to: CGRect(origin: origin, size: childSize))
         child.view.layoutIfNeeded()
         _reconcileSubviews(of: container, desired: [child.view])
-        var node = _RenderedNode(
-            view: container,
-            size: finalSize,
-            expandsWidth: (maxWidth == .infinity) || child.expandsWidth,
-            expandsHeight: (maxHeight == .infinity) || child.expandsHeight
-        )
+        let expandsW = (width == nil) && (child.expandsWidth || maxWidth == .infinity)
+        let expandsH = (height == nil) && (child.expandsHeight || maxHeight == .infinity)
+        var node = _RenderedNode(view: container, size: finalSize, expandsWidth: expandsW, expandsHeight: expandsH)
         node.layoutPriority = child.layoutPriority
         node.layoutValues = child.layoutValues
         node.viewSpacing = child.viewSpacing
+        if expandsW {
+            node.reRenderWithProposedWidth = { newWidth in
+                var nextCtx = context
+                nextCtx.proposedSize.width = newWidth
+                return self._renderNode(context: nextCtx)
+            }
+        }
         return node
     }
 }
 
 extension _PaddingModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        if context.inLazyGrid {
-            return _renderAnyView(content, context: context.child("pad"))
-        }
         let innerProposal = CGSize(
             width: max(0, context.proposedSize.width - insets.leading - insets.trailing),
             height: max(0, context.proposedSize.height - insets.top - insets.bottom)
@@ -4267,8 +4416,11 @@ extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
         var childCtx = context.child("bgContent")
         childCtx.backgroundSafeAreaBleed = EdgeInsets()
         let child = _renderAnyView(content, context: childCtx)
-        if child.view is UIScrollView {
+        if child.view is UITableView {
             return child
+        }
+        if child.view is UIScrollView && child.view.backgroundColor == nil {
+            child.view.backgroundColor = .clear
         }
         let bleed = context.backgroundSafeAreaBleed
         let bleedProposed = CGSize(
@@ -4310,9 +4462,6 @@ extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
 extension _OverlayModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let child = _renderAnyView(content, context: context.child("ovContent"))
-        if context.inLazyGrid {
-            return child
-        }
         let ov = _renderAnyView(overlay, context: context.child("ov", proposedSize: child.size))
         let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
             let v = UIView(frame: CGRect(origin: .zero, size: child.size))
@@ -4814,7 +4963,11 @@ extension _MaterialBackgroundView: _OpenPeachPrimitiveRenderable {
 
 extension _GlassEffectModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let child = _renderAnyView(content, context: context.child("glassContent"))
+        var childCtx = context.child("glassContent")
+        if glass.variant != .identity {
+            childCtx.isInGlassEffect = true
+        }
+        let child = _renderAnyView(content, context: childCtx)
         if glass.variant == .identity {
             return child
         }
@@ -4826,17 +4979,27 @@ extension _GlassEffectModifierView: _OpenPeachPrimitiveRenderable {
         if reused && (abs(container.bounds.size.width - child.size.width) > 1e-4 || abs(container.bounds.size.height - child.size.height) > 1e-4) {
             container.frame = CGRect(origin: container.frame.origin, size: child.size)
         }
+        let isDark = context.environment.colorScheme == .dark
         let sigma = glass.backdropBlurSigma
         if abs(container.layer.backdropBlurSigma - sigma) > 1e-6 {
             container.layer.backdropBlurSigma = sigma
         }
-        let tint = glass.resolvedBackdropTintColor?.cgColor
+        let tint: CGColor?
+        if isDark && glass.tintColor == nil && glass.variant == .regular {
+            tint = UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.08).cgColor
+        } else {
+            tint = glass.resolvedBackdropTintColor?.cgColor
+        }
         if container.layer.backdropTint != tint {
             container.layer.backdropTint = tint
         }
-        let spec = glass.glassSpecularOpacity
+        let spec = isDark ? 0.0 : glass.glassSpecularOpacity
         if abs(container.layer.glassSpecularOpacity - spec) > 1e-6 {
             container.layer.glassSpecularOpacity = spec
+        }
+        if isDark {
+            container.layer.borderWidth = 0.0
+            container.layer.borderColor = nil
         }
         _applyBackdropShape(shape, to: container, size: child.size)
         _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))

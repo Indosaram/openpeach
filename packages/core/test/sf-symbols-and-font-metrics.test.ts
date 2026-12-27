@@ -369,7 +369,7 @@ describe('Track P3 — Expanded SF Symbols Vector Registry', () => {
       const g = rendered.rgba[i + 1]!;
       const b = rendered.rgba[i + 2]!;
       if (r > 235 && g > 235 && b > 235) whiteCloudPixels++;
-      if (b > 200 && r < 50 && g > 90 && g < 180) blueRainPixels++;
+      if (b > 200 && ((r < 50 && g > 90 && g < 180) || (r < 90 && g > 180))) blueRainPixels++;
     }
 
     expect(whiteCloudPixels).toBeGreaterThan(800);

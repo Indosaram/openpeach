@@ -83,12 +83,19 @@ public final class _OpenPeachLiquidGlassView: UIView {
 
         layer.cornerRadius = cornerRadius
         layer.cornerCurve = .continuous
-        backgroundColor = resolvedTint
+        if isDark && glass.variant != .identity && glass.tintColor == nil {
+            backgroundColor = .clear
+            layer.backdropBlurSigma = sigma
+            layer.backdropTint = UIColor(white: 1.0, alpha: glass.variant == .regular ? 0.08 : 0.04).cgColor
+            layer.glassSpecularOpacity = 0.0
+        } else {
+            backgroundColor = resolvedTint
+        }
 
         if glass.variant != .identity {
             layer.borderWidth = 0.75
             layer.borderColor = (isDark
-                ? UIColor(white: 1.0, alpha: 0.18)
+                ? UIColor(white: 1.0, alpha: 0.12)
                 : UIColor(white: 0.0, alpha: 0.08)).cgColor
         } else {
             layer.borderWidth = 0
@@ -97,9 +104,9 @@ public final class _OpenPeachLiquidGlassView: UIView {
 
         if elevationShadow && glass.variant != .identity {
             layer.shadowColor = UIColor.black.cgColor
-            layer.shadowOpacity = isDark ? 0.35 : 0.04
-            layer.shadowRadius = isDark ? 16 : 6
-            layer.shadowOffset = CGSize(width: 0, height: isDark ? 6 : 2)
+            layer.shadowOpacity = isDark ? 0.05 : 0.04
+            layer.shadowRadius = 6
+            layer.shadowOffset = CGSize(width: 0, height: 2)
         } else {
             layer.shadowOpacity = 0
             layer.shadowRadius = 0
@@ -125,7 +132,7 @@ public final class _OpenPeachFloatingTabBarView: UIView {
     /// Height of each tab button / active selection capsule (pt).
     public static let buttonHeightPt: CGFloat = 55.33
     /// Vertical center of the SF Symbol icon within each tab button (pt).
-    public static let iconCenterYPt: CGFloat = 20
+    public static let iconCenterYPt: CGFloat = 19.5
     /// Top offset of the tab title label within each tab button (pt).
     public static let labelTopPt: CGFloat = 35.33
     /// Tab title font size (pt).
@@ -180,7 +187,7 @@ public final class _OpenPeachFloatingTabBarView: UIView {
             // Exact measured iOS 27.2 platter width for 2 items
             platterWidth = min(maxPlatterW, 188)
         } else {
-            platterWidth = min(maxPlatterW, max(188, CGFloat(count) * 90 + 8))
+            platterWidth = min(maxPlatterW, max(188, CGFloat(count) * 89 + 7))
         }
         let platterHeight = Self.platterHeightPt
         let platterX = max(0, (viewportSize.width - platterWidth) / 2)
@@ -189,28 +196,40 @@ public final class _OpenPeachFloatingTabBarView: UIView {
         _setFrameIfChanged(self, to: CGRect(x: 0, y: platterY, width: viewportSize.width, height: platterHeight + Self.platterBottomGapPt))
         _setFrameIfChanged(platterView, to: CGRect(x: platterX, y: 0, width: platterWidth, height: platterHeight))
         platterView.applyGlass(.regular, colorScheme: colorScheme, cornerRadius: platterHeight / 2, elevationShadow: true)
+        let isDark = (colorScheme == .dark)
+        if isDark {
+            platterView.layer.backdropTint = UIColor(white: 1.0, alpha: 0.20).cgColor
+            platterView.layer.borderWidth = 0
+            platterView.layer.borderColor = nil
+        }
 
         let inset = Self.buttonInsetPt
-        let horizInset: CGFloat = (count >= 3) ? 12 : inset
-        let innerWidth = max(0, platterWidth - 2 * horizInset)
+        let horizontalInset: CGFloat = (count == 3) ? 8.33 : inset
+        let innerWidth = max(0, platterWidth - 2 * horizontalInset)
         let slotWidth = innerWidth / CGFloat(count)
         let buttonHeight = Self.buttonHeightPt
 
-        let isDark = (colorScheme == .dark)
-        let capsuleW: CGFloat = (count >= 3) ? (slotWidth + (horizInset - inset) * 2) : slotWidth
-        let slotCenterX = horizInset + (CGFloat(clampedActive) + 0.5) * slotWidth
-        let capsuleX = max(inset, min(platterWidth - inset - capsuleW, slotCenterX - capsuleW / 2))
+        let capsuleWidth = count >= 3 ? min(platterWidth - 2 * inset, slotWidth + 9) : slotWidth
+        let capsuleX: CGFloat
+        if clampedActive == 0 {
+            capsuleX = inset
+        } else if clampedActive == count - 1 {
+            capsuleX = platterWidth - inset - capsuleWidth
+        } else {
+            let activeCenterX = horizontalInset + (CGFloat(clampedActive) + 0.5) * slotWidth
+            capsuleX = max(inset, min(platterWidth - inset - capsuleWidth, activeCenterX - capsuleWidth / 2))
+        }
         let capsuleFrame = CGRect(
             x: capsuleX,
             y: inset,
-            width: capsuleW,
+            width: capsuleWidth,
             height: buttonHeight
         )
         _setFrameIfChanged(selectionCapsuleView, to: capsuleFrame)
         selectionCapsuleView.layer.cornerRadius = buttonHeight / 2
         selectionCapsuleView.layer.cornerCurve = .continuous
         selectionCapsuleView.backgroundColor = isDark
-            ? UIColor(white: 1.0, alpha: 0.14)
+            ? UIColor(red: 0.0, green: 0.14, blue: 0.30, alpha: 0.48)
             : UIColor(white: 0.0, alpha: 0.07)
 
         // Reuse or rebuild tab buttons
@@ -229,13 +248,18 @@ public final class _OpenPeachFloatingTabBarView: UIView {
         }
 
         let normalColor: UIColor = isDark ? .white : UIColor(white: 14.0 / 255.0, alpha: 1.0)
+        let activeColor: UIColor = isDark
+            ? (tintColor == .systemBlue
+                ? UIColor(red: 54.0 / 255.0, green: 199.0 / 255.0, blue: 1.0, alpha: 1.0)
+                : tintColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)))
+            : tintColor
         for idx in 0..<count {
             let entry = entries[idx]
             let isSelected = (idx == clampedActive)
             let btn = tabButtons[idx]
             btn.accessibilityIdentifier = "openpeach.tabview.tab.\(idx)"
             _setFrameIfChanged(btn, to: CGRect(
-                x: horizInset + CGFloat(idx) * slotWidth,
+                x: horizontalInset + CGFloat(idx) * slotWidth,
                 y: inset,
                 width: slotWidth,
                 height: buttonHeight
@@ -246,21 +270,30 @@ public final class _OpenPeachFloatingTabBarView: UIView {
                 }
             }
 
-            let itemColor = isSelected ? tintColor : normalColor
+            let itemColor = isSelected ? activeColor : normalColor
             var desiredChildren: [UIView] = []
 
             if let sysName = entry.systemImage, !sysName.isEmpty {
                 let iv = (btn.subviews.first { $0 is UIImageView } as? UIImageView) ?? UIImageView()
-                iv.image = UIImage(systemName: sysName)
+                let symImg = UIImage(systemName: sysName)
+                iv.image = symImg
                 iv.contentMode = .scaleAspectFit
                 iv.tintColor = itemColor
-                let iconW: CGFloat = 29
-                let iconH: CGFloat = 27
+                let iconW: CGFloat
+                let iconH: CGFloat
+                if let s = symImg?.size, s.width > 0 && s.height > 0 {
+                    let sf: CGFloat = 23.2 / 17.0
+                    iconW = s.width * sf
+                    iconH = s.height * sf
+                } else {
+                    iconW = 24
+                    iconH = 24
+                }
                 let iconY: CGFloat = (entry.title?.isEmpty == false)
                     ? (Self.iconCenterYPt - iconH / 2)
                     : ((buttonHeight - iconH) / 2)
                 _setFrameIfChanged(iv, to: CGRect(
-                    x: (slotWidth - iconW) / 2,
+                    x: ((slotWidth - iconW) / 2 * 3).rounded() / 3,
                     y: iconY,
                     width: iconW,
                     height: iconH

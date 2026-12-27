@@ -1907,16 +1907,27 @@ public extension View {
         _ primary: S1,
         _ secondary: S2
     ) -> _ContextModifierView<Self> {
-        _ = secondary
-        return foregroundStyle(primary)
+        let p = _resolveShapeStyleColor(primary, fallback: .label)
+        let s = _resolveShapeStyleColor(secondary, fallback: .secondaryLabel)
+        return _ContextModifierView(content: self) { ctx in
+            ctx.foregroundColor = p
+            ctx.hasExplicitForegroundColor = true
+            ctx.foregroundPalette = [p, s]
+        }
     }
     func foregroundStyle<S1: ShapeStyle, S2: ShapeStyle, S3: ShapeStyle>(
         _ primary: S1,
         _ secondary: S2,
         _ tertiary: S3
     ) -> _ContextModifierView<Self> {
-        _ = (secondary, tertiary)
-        return foregroundStyle(primary)
+        let p = _resolveShapeStyleColor(primary, fallback: .label)
+        let s = _resolveShapeStyleColor(secondary, fallback: .secondaryLabel)
+        let t = _resolveShapeStyleColor(tertiary, fallback: .tertiaryLabel)
+        return _ContextModifierView(content: self) { ctx in
+            ctx.foregroundColor = p
+            ctx.hasExplicitForegroundColor = true
+            ctx.foregroundPalette = [p, s, t]
+        }
     }
     func onAppear(perform action: (() -> Void)? = nil) -> Self {
         action?()
@@ -1983,9 +1994,10 @@ public extension View {
         return self
     }
 
-    func symbolRenderingMode(_ mode: SymbolRenderingMode?) -> Self {
-        _ = mode
-        return self
+    func symbolRenderingMode(_ mode: SymbolRenderingMode?) -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.symbolRenderingMode = mode
+        }
     }
 
     func glassEffect(_ glass: Glass = .regular) -> _GlassEffectModifierView<Self, Capsule> {

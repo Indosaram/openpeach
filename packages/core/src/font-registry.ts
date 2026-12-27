@@ -710,6 +710,139 @@ export interface EnsureCjkFontsResult {
 
 const loadedCjkFontBuffers = new Map<CjkScriptId, ArrayBuffer>();
 const inflightCjkFetches = new Map<string, Promise<ArrayBuffer | null>>();
+let cachedMacOsSystemCjkFaces: { kr: ArrayBuffer[]; jp: ArrayBuffer[] } | null = null;
+
+/**
+ * Extracts a single standalone SFNT font buffer from a TrueType/OpenType Collection (`.ttc`).
+ * Used on macOS when `OPENPEACH_USE_SYSTEM_FONTS=1` to register all weights of system CJK
+ * collections (`AppleSDGothicNeo.ttc`, `ヒラギノ角ゴシック W*.ttc`) with CanvasKit at runtime
+ * without bundling any proprietary font files.
+ */
+function extractTtcFace(ttc: Uint8Array, faceIndex: number): ArrayBuffer | null {
+  if (ttc.byteLength < 16) return null;
+  const dv = new DataView(ttc.buffer, ttc.byteOffset, ttc.byteLength);
+  if (dv.getUint32(0) !== 0x74746366) return null; // 'ttcf'
+  const numFonts = dv.getUint32(8);
+  if (faceIndex < 0 || faceIndex >= numFonts || 12 + numFonts * 4 > ttc.byteLength) return null;
+  const faceOff = dv.getUint32(12 + faceIndex * 4);
+  if (faceOff + 12 > ttc.byteLength) return null;
+  const sfntVersion = dv.getUint32(faceOff);
+  const numTables = dv.getUint16(faceOff + 4);
+  if (numTables === 0 || faceOff + 12 + numTables * 16 > ttc.byteLength) return null;
+  const headerSize = 12 + numTables * 16;
+  let totalSize = headerSize;
+  const tables: Array<{ tag: number; checkSum: number; origOff: number; len: number; newOff: number }> = [];
+  for (let i = 0; i < numTables; i++) {
+    const rec = faceOff + 12 + i * 16;
+    const tag = dv.getUint32(rec);
+    const checkSum = dv.getUint32(rec + 4);
+    const origOff = dv.getUint32(rec + 8);
+    const len = dv.getUint32(rec + 12);
+    if (origOff + len > ttc.byteLength) return null;
+    const alignedLen = (len + 3) & ~3;
+    tables.push({ tag, checkSum, origOff, len, newOff: totalSize });
+    totalSize += alignedLen;
+  }
+  const out = new Uint8Array(totalSize);
+  const odv = new DataView(out.buffer);
+  odv.setUint32(0, sfntVersion);
+  odv.setUint16(4, numTables);
+  odv.setUint16(6, dv.getUint16(faceOff + 6));
+  odv.setUint16(8, dv.getUint16(faceOff + 8));
+  odv.setUint16(10, dv.getUint16(faceOff + 10));
+  for (let i = 0; i < numTables; i++) {
+    const t = tables[i]!;
+    const rec = 12 + i * 16;
+    odv.setUint32(rec, t.tag);
+    odv.setUint32(rec + 4, t.checkSum);
+    odv.setUint32(rec + 8, t.newOff);
+    odv.setUint32(rec + 12, t.len);
+    out.set(ttc.subarray(t.origOff, t.origOff + t.len), t.newOff);
+  }
+  return out.buffer;
+}
+
+/**
+ * On macOS with `OPENPEACH_USE_SYSTEM_FONTS=1` (and not `OPENPEACH_DISABLE_SYSTEM_FONTS=1`),
+ * registers the host OS's native Apple SD Gothic Neo and Hiragino Sans system fonts on
+ * `provider` so Skia text measurement (`op_text_measure`) matches CoreText glyph metrics.
+ */
+export function loadMacOsSystemCjkFontsSync(
+  provider?: SkiaFontProviderTarget | null,
+  options?: { env?: Record<string, string | undefined>; platform?: NodeJS.Platform }
+): CjkScriptId[] {
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  if (
+    platform !== 'darwin' ||
+    !isTruthyFlag(env.OPENPEACH_USE_SYSTEM_FONTS) ||
+    isTruthyFlag(env.OPENPEACH_DISABLE_SYSTEM_FONTS)
+  ) {
+    return [];
+  }
+  const target = provider === undefined ? activeFontProvider : provider;
+  if (!target) return [];
+
+  if (!cachedMacOsSystemCjkFaces) {
+    const kr: ArrayBuffer[] = [];
+    const jp: ArrayBuffer[] = [];
+    try {
+      const krPath = '/System/Library/Fonts/AppleSDGothicNeo.ttc';
+      if (fs.existsSync(krPath)) {
+        const raw = new Uint8Array(fs.readFileSync(krPath));
+        // Faces 0, 2, 4, 6, 8 cover Regular (400), Medium (500), SemiBold (600), Bold (700), Light (300).
+        for (const idx of [0, 2, 4, 6, 8]) {
+          const face = extractTtcFace(raw, idx);
+          if (face) kr.push(face);
+        }
+      }
+    } catch {
+      // System Korean font unavailable
+    }
+    try {
+      const fontDir = '/System/Library/Fonts';
+      if (fs.existsSync(fontDir)) {
+        const jpFiles = fs
+          .readdirSync(fontDir)
+          .filter((f) => /^ヒラギノ角ゴシック W[34567]\.ttc$/.test(f.normalize('NFC')))
+          .sort();
+        for (const f of jpFiles) {
+          const raw = new Uint8Array(fs.readFileSync(path.join(fontDir, f)));
+          const face = extractTtcFace(raw, 0);
+          if (face) jp.push(face);
+        }
+      }
+    } catch {
+      // System Japanese font unavailable
+    }
+    cachedMacOsSystemCjkFaces = { kr, jp };
+  }
+
+  const loaded: CjkScriptId[] = [];
+  if (cachedMacOsSystemCjkFaces.kr.length > 0) {
+    for (const face of cachedMacOsSystemCjkFaces.kr) {
+      try {
+        target.registerFont(face, 'Apple SD Gothic Neo');
+      } catch {
+        // Ignore individual face failure
+      }
+    }
+    loaded.push('kr');
+  }
+  if (cachedMacOsSystemCjkFaces.jp.length > 0) {
+    for (const face of cachedMacOsSystemCjkFaces.jp) {
+      for (const fam of ['Hiragino Sans', 'Hiragino Kaku Gothic ProN']) {
+        try {
+          target.registerFont(face, fam);
+        } catch {
+          // Ignore individual face failure
+        }
+      }
+    }
+    loaded.push('jp');
+  }
+  return loaded;
+}
 
 export function resolveCjkFontCacheDir(options?: {
   cacheDir?: string;

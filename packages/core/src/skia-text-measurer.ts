@@ -18,6 +18,21 @@ import { iosSystemTextBoxHeight } from './ios-system-font.ts';
 
 const MEASURE_CACHE_MAX = 2048;
 
+let preferredLanguagesState: string[] = [];
+
+export function getPreferredLanguages(): readonly string[] {
+  return preferredLanguagesState;
+}
+
+export function setPreferredLanguages(languages: readonly string[]): void {
+  preferredLanguagesState = languages.map((l) => l.trim()).filter((l) => l.length > 0);
+}
+
+function preferJapaneseFallback(): boolean {
+  const first = preferredLanguagesState[0]?.toLowerCase() ?? '';
+  return first === 'ja' || first.startsWith('ja-') || first.startsWith('ja_');
+}
+
 function resolveFontFamilies(style: NodeStyle): string[] {
   const families: string[] = [];
   if (typeof style.fontFamily === 'string' && style.fontFamily.trim().length > 0) {
@@ -29,11 +44,32 @@ function resolveFontFamilies(style: NodeStyle): string[] {
   if (!families.includes('SF Pro')) {
     families.push('SF Pro', 'SF Pro Text', 'sans-serif');
   }
-  if (!families.includes('Noto Sans KR')) {
-    families.push('Noto Sans KR');
-  }
-  if (!families.includes('Noto Sans JP')) {
-    families.push('Noto Sans JP');
+  if (preferJapaneseFallback()) {
+    if (!families.includes('Hiragino Sans')) {
+      families.push('Hiragino Sans');
+    }
+    if (!families.includes('Apple SD Gothic Neo')) {
+      families.push('Apple SD Gothic Neo');
+    }
+    if (!families.includes('Noto Sans JP')) {
+      families.push('Noto Sans JP');
+    }
+    if (!families.includes('Noto Sans KR')) {
+      families.push('Noto Sans KR');
+    }
+  } else {
+    if (!families.includes('Apple SD Gothic Neo')) {
+      families.push('Apple SD Gothic Neo');
+    }
+    if (!families.includes('Hiragino Sans')) {
+      families.push('Hiragino Sans');
+    }
+    if (!families.includes('Noto Sans KR')) {
+      families.push('Noto Sans KR');
+    }
+    if (!families.includes('Noto Sans JP')) {
+      families.push('Noto Sans JP');
+    }
   }
   return families;
 }
@@ -86,6 +122,9 @@ function mapTextAlign(ck: CanvasKit, align: NodeStyle['textAlign']): EmbindEnumE
 
 /** Apple CoreText optical tracking for SF Pro (applied when no explicit letterSpacing). */
 function resolveAppleSystemTracking(fontSize: number): number | undefined {
+  if (fontSize <= 9.5) return 0.17;
+  if (fontSize <= 10.5) return 0.12;
+  if (fontSize <= 11.5) return 0.06;
   if (fontSize <= 12) return undefined;
   if (fontSize <= 13.5) return -0.08;
   if (fontSize <= 14.5) return -0.15;
@@ -133,6 +172,11 @@ function buildParagraph(
       ? undefined
       : (opticalTracking ?? 0) + (explicitKern ?? 0);
 
+  const baseFontFeatures =
+    typeof style.fontTraits === 'number' && (style.fontTraits & 2) !== 0
+      ? [{ name: 'tnum', value: 1 }]
+      : undefined;
+
   const paraStyle = new ck.ParagraphStyle({
     textAlign: mapTextAlign(ck, style.textAlign),
     maxLines: typeof style.maxLines === 'number' && style.maxLines > 0 ? style.maxLines : undefined,
@@ -146,6 +190,7 @@ function buildParagraph(
         { axis: 'wght', value: numericWeight },
         { axis: 'opsz', value: fontSize },
       ],
+      fontFeatures: baseFontFeatures,
       heightMultiplier,
       halfLeading: heightMultiplier !== undefined,
     } as Record<string, unknown>,
@@ -178,6 +223,8 @@ function buildParagraph(
         runOptical === undefined && runExplicitKern === undefined
           ? undefined
           : (runOptical ?? 0) + (runExplicitKern ?? 0);
+      const runTraits = run.fontTraits ?? style.fontTraits ?? 0;
+      const runFontFeatures = (runTraits & 2) !== 0 ? [{ name: 'tnum', value: 1 }] : undefined;
       builder.pushStyle(
         new ck.TextStyle({
           fontFamilies: runFamilies,
@@ -188,12 +235,44 @@ function buildParagraph(
             { axis: 'wght', value: runWeight },
             { axis: 'opsz', value: runSize },
           ],
+          fontFeatures: runFontFeatures,
           heightMultiplier,
           halfLeading: heightMultiplier !== undefined,
         } as Record<string, unknown>)
       );
       builder.addText(run.text);
       builder.pop();
+    }
+  } else if (opticalTracking !== undefined && /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(text)) {
+    // SF Pro optical tracking applies only to Latin/SF Pro glyphs in CoreText, not to
+    // CJK fallback fonts (Apple SD Gothic Neo / Hiragino Sans). Split CJK segments so
+    // Skia measurement doesn't shrink CJK lines and cause premature wrapping in CoreText.
+    const cjkRe = /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+|[^\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+/g;
+    let m: RegExpExecArray | null;
+    while ((m = cjkRe.exec(text)) !== null) {
+      const seg = m[0];
+      const isCjkSeg = /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(seg[0]!);
+      if (isCjkSeg) {
+        builder.pushStyle(
+          new ck.TextStyle({
+            fontFamilies: families,
+            fontSize,
+            letterSpacing: explicitKern,
+            fontStyle: { weight: mapFontWeight(ck, numericWeight) },
+            fontVariations: [
+              { axis: 'wght', value: numericWeight },
+              { axis: 'opsz', value: fontSize },
+            ],
+            fontFeatures: baseFontFeatures,
+            heightMultiplier,
+            halfLeading: heightMultiplier !== undefined,
+          } as Record<string, unknown>)
+        );
+        builder.addText(seg);
+        builder.pop();
+      } else {
+        builder.addText(seg);
+      }
     }
   } else {
     builder.addText(text);
@@ -239,12 +318,21 @@ function measureWithParagraph(
 
     const longestLine = paragraph.getLongestLine();
     const maxIntrinsic = paragraph.getMaxIntrinsicWidth();
+    const isSingleLineTruncated =
+      lines.length === 1 &&
+      style.maxLines === 1 &&
+      Boolean(style.ellipsis) &&
+      maxIntrinsic > layoutWidth &&
+      longestLine > 0 &&
+      longestLine <= layoutWidth;
     const measuredWidth =
-      lines.length <= 1
-        ? Math.min(layoutWidth, Math.max(longestLine, maxIntrinsic))
-        : longestLine > 0
-          ? longestLine
-          : Math.min(layoutWidth, maxIntrinsic);
+      isSingleLineTruncated
+        ? longestLine
+        : lines.length <= 1
+          ? Math.min(layoutWidth, Math.max(longestLine, maxIntrinsic))
+          : longestLine > 0
+            ? longestLine
+            : Math.min(layoutWidth, maxIntrinsic);
     const measuredHeight = paragraph.getHeight();
     // Without an explicit lineHeight the line box is UIFont.lineHeight, not Skia's whole-point line.
     const extraLineSpacing =
@@ -266,8 +354,9 @@ function measureWithParagraph(
           : iosSystemTextBoxHeight(lineCnt, fontSize, scale)
         : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
 
+    const widthSlack = lines.length > 1 ? 0.5 : 0;
     return {
-      width: Math.min(layoutWidth, Math.ceil(measuredWidth + 0.5)),
+      width: Math.min(layoutWidth, Math.ceil((measuredWidth + widthSlack) * scale) / scale),
       height,
       lines: lines.length > 0 ? lines : [content],
       lineMetrics,
@@ -296,11 +385,12 @@ export function createSkiaTextMeasurer(ck: CanvasKit, provider: TypefaceFontProv
         ? style.textRuns
             .map(
               (r) =>
-                `${r.fontFamily ?? ''}:${r.fontSize ?? ''}:${r.fontWeight ?? ''}:${r.letterSpacing ?? ''}:${r.text.length}`
+                `${r.fontFamily ?? ''}:${r.fontSize ?? ''}:${r.fontWeight ?? ''}:${r.letterSpacing ?? ''}:${r.fontTraits ?? ''}:${r.text.length}`
             )
             .join(',')
         : '';
-    const key = `${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
+    const langKey = preferredLanguagesState.join(',');
+    const key = `${langKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.fontTraits ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
     const cached = cache.get(key);
     if (cached) return cached;
     const result = measureWithParagraph(ck, provider, content, style, layoutWidth);

@@ -1168,7 +1168,7 @@ function layerStyle(
       start: linearGradient.start,
       end: linearGradient.end,
       colors: linearGradient.colors.map(cssColor),
-      stops: linearGradient.stops,
+      stops: linearGradient.stops.length === linearGradient.colors.length ? [...linearGradient.stops] : undefined,
     };
   }
   return style;

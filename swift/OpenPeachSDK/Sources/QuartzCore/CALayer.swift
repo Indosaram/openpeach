@@ -385,7 +385,7 @@ open class CALayer {
         public var colors: [CGColor]
         public var locations: [CGFloat]
 
-        public init(startPoint: CGPoint, endPoint: CGPoint, colors: [CGColor], locations: [CGFloat]) {
+        public init(startPoint: CGPoint, endPoint: CGPoint, colors: [CGColor], locations: [CGFloat] = []) {
             self.startPoint = startPoint
             self.endPoint = endPoint
             self.colors = colors
@@ -399,6 +399,20 @@ open class CALayer {
             if oldValue != linearGradient {
                 markFieldDirty(UInt16(OP_FIELD_LINEAR_GRADIENT))
             }
+        }
+    }
+
+    public var symbolRenderingMode: UInt32 = 0 {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_SYMBOL_RENDERING_MODE))
+        }
+    }
+
+    public var foregroundPalette: [CGColor] = [] {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_FOREGROUND_PALETTE))
         }
     }
 
@@ -530,6 +544,8 @@ open class CALayer {
             self.backdropTint = model.backdropTint
             self.glassSpecularOpacity = model.glassSpecularOpacity
             self.linearGradient = model.linearGradient
+            self.symbolRenderingMode = model.symbolRenderingMode
+            self.foregroundPalette = model.foregroundPalette
             self.mask = model.mask
             self.contentsRect = model.contentsRect
             self.contentsGravity = model.contentsGravity
@@ -1215,8 +1231,23 @@ open class CALayer {
         case OP_FIELD_GLASS_SPECULAR_OPACITY:
             let o = Double(glassSpecularOpacity)
             return .f64(o.isFinite ? min(1, max(0, o)) : 0)
+        case OP_FIELD_SYMBOL_RENDERING_MODE:
+            return .u32(symbolRenderingMode)
+        case OP_FIELD_FOREGROUND_PALETTE:
+            guard !foregroundPalette.isEmpty else { return .bytes([]) }
+            var out: [UInt8] = []
+            var countLE = UInt32(foregroundPalette.count).littleEndian
+            withUnsafeBytes(of: &countLE) { out.append(contentsOf: $0) }
+            for color in foregroundPalette {
+                let rgba = color.extendedSRGBComponents
+                for c in rgba {
+                    var bits = Double(c).bitPattern.littleEndian
+                    withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+                }
+            }
+            return .bytes(out)
         case OP_FIELD_LINEAR_GRADIENT:
-            guard let g = linearGradient, g.colors.count >= 2 else {
+            guard let grad = linearGradient, grad.colors.count >= 2 else {
                 return .bytes([])
             }
             var out: [UInt8] = []
@@ -1228,26 +1259,22 @@ open class CALayer {
                 var le = v.littleEndian
                 withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
             }
-            appendF64(Double(g.startPoint.x))
-            appendF64(Double(g.startPoint.y))
-            appendF64(Double(g.endPoint.x))
-            appendF64(Double(g.endPoint.y))
-            appendU32(UInt32(g.colors.count))
-            for i in 0..<g.colors.count {
-                let loc: Double = i < g.locations.count
-                    ? Double(g.locations[i])
-                    : (g.colors.count > 1 ? Double(i) / Double(g.colors.count - 1) : 0.0)
+            appendF64(Double(grad.startPoint.x))
+            appendF64(Double(grad.startPoint.y))
+            appendF64(Double(grad.endPoint.x))
+            appendF64(Double(grad.endPoint.y))
+            appendU32(UInt32(grad.colors.count))
+            let hasLocs = grad.locations.count == grad.colors.count
+            for (idx, color) in grad.colors.enumerated() {
+                let loc: Double = hasLocs
+                    ? Double(grad.locations[idx])
+                    : Double(idx) / Double(max(1, grad.colors.count - 1))
                 appendF64(loc)
-                let c = g.colors[i]
-                let comps = c.components ?? [0, 0, 0, 1]
-                let r = comps.count >= 1 ? Double(comps[0]) : 0
-                let gr = comps.count >= 3 ? Double(comps[1]) : r
-                let b = comps.count >= 3 ? Double(comps[2]) : r
-                let a = comps.count >= 4 ? Double(comps[3]) : (comps.count == 2 ? Double(comps[1]) : Double(c.alpha))
-                appendF64(r)
-                appendF64(gr)
-                appendF64(b)
-                appendF64(a)
+                let rgba = color.extendedSRGBComponents
+                appendF64(Double(rgba[0]))
+                appendF64(Double(rgba[1]))
+                appendF64(Double(rgba[2]))
+                appendF64(Double(rgba[3]))
             }
             return .bytes(out)
         default: return nil

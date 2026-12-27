@@ -221,6 +221,7 @@ public struct Image: View {
     internal var renderingMode: UIImage.RenderingMode?
     internal var interpolationQuality: Interpolation = .low
     internal var isAntialiased: Bool = true
+    internal var symbolRenderingModeOverride: SymbolRenderingMode? = nil
 
     public init(_ name: String) {
         self.source = .named(name)
@@ -297,8 +298,9 @@ public struct Image: View {
     }
 
     public func symbolRenderingMode(_ mode: SymbolRenderingMode?) -> Image {
-        _ = mode
-        return self
+        var copy = self
+        copy.symbolRenderingModeOverride = mode
+        return copy
     }
 }
 
