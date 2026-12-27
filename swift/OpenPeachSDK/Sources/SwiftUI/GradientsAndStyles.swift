@@ -270,15 +270,65 @@ public struct _OpenPeachMaterial: ShapeStyle, Equatable, Hashable, Sendable {
     public static let ultraThick = ultraThickMaterial
 
     internal var resolvedUIColor: UIColor {
+        backdropTintColor
+    }
+
+    /// Calibrated Gaussian backdrop blur sigma (points) matching iOS 27.2 system materials.
+    public var backdropBlurSigma: CGFloat {
         switch kind {
-        case .ultraThin: return UIColor.systemBackground.withAlphaComponent(0.55)
-        case .thin: return UIColor.systemBackground.withAlphaComponent(0.7)
-        case .regular: return UIColor.systemBackground.withAlphaComponent(0.82)
-        case .thick: return UIColor.systemBackground.withAlphaComponent(0.92)
-        case .ultraThick: return UIColor.systemBackground.withAlphaComponent(0.97)
-        case .bar: return UIColor.secondarySystemBackground.withAlphaComponent(0.9)
+        case .ultraThin: return 12
+        case .thin: return 16
+        case .regular: return 22
+        case .thick: return 28
+        case .ultraThick: return 34
+        case .bar: return 24
         }
     }
+
+    /// Adaptive backdrop tint overlay color matching iOS 27.2 light/dark appearance.
+    internal var backdropTintColor: UIColor {
+        switch kind {
+        case .ultraThin:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.34)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.24)
+            }
+        case .thin:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.50)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.38)
+            }
+        case .regular:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.64)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.54)
+            }
+        case .thick:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.78)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.70)
+            }
+        case .ultraThick:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.88)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.84)
+            }
+        case .bar:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 32.0 / 255.0, green: 32.0 / 255.0, blue: 38.0 / 255.0, alpha: 0.78)
+                    : UIColor(red: 248.0 / 255.0, green: 248.0 / 255.0, blue: 248.0 / 255.0, alpha: 0.78)
+            }
+        }
+    }
+
+    /// System materials use frosted backdrop blur + tint without Liquid Glass specular sheen.
+    public var glassSpecularOpacity: CGFloat { 0 }
 }
 
 public typealias BackgroundStyle = _OpenPeachBackgroundStyle
@@ -444,6 +494,50 @@ public struct _OpenPeachGlass: Equatable, Hashable, Sendable {
         copy.isInteractive = isEnabled
         return copy
     }
+
+    /// Calibrated Gaussian backdrop blur sigma (points) matching iOS 27.2 Liquid Glass.
+    public var backdropBlurSigma: CGFloat {
+        switch variant {
+        case .regular: return 20
+        case .clear: return 10
+        case .identity: return 0
+        }
+    }
+
+    /// Calibrated top specular sheen opacity (0..1) matching iOS 27.2 Liquid Glass.
+    public var glassSpecularOpacity: CGFloat {
+        switch variant {
+        case .regular: return 0.42
+        case .clear: return 0.30
+        case .identity: return 0
+        }
+    }
+
+    /// Resolved backdrop tint color for this Liquid Glass configuration.
+    internal var resolvedBackdropTintColor: UIColor? {
+        switch variant {
+        case .identity:
+            return nil
+        case .regular, .clear:
+            let defaultAlpha: CGFloat = (variant == .regular) ? 0.32 : 0.18
+            if let tint = tintColor {
+                let ui = tint.uiColor
+                let existingAlpha = ui.cgColor.alpha
+                if existingAlpha < 0.99 {
+                    return ui
+                }
+                return ui.withAlphaComponent(defaultAlpha)
+            }
+            if variant == .clear {
+                return UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.12)
+            }
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.16)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.35)
+            }
+        }
+    }
 }
 
 public struct GlassEffectContainer<Content: View>: View {
@@ -465,6 +559,7 @@ public struct GlassButtonStyle: ButtonStyle, Sendable {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .glassEffect(.regular.interactive(), in: Capsule())
     }
 }
 
@@ -472,6 +567,7 @@ public struct GlassProminentButtonStyle: ButtonStyle, Sendable {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .glassEffect(.regular.tint(.accentColor).interactive(), in: Capsule())
     }
 }
 

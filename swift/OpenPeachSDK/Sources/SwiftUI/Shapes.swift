@@ -153,7 +153,8 @@ public extension Shape {
             fillColor: _resolveShapeStyleColor(content, fallback: .label),
             fillStyle: style,
             strokeColor: nil,
-            strokeStyle: nil
+            strokeStyle: nil,
+            material: content as? Material
         )
     }
 
@@ -247,6 +248,24 @@ public struct _StyledShapeView<S: Shape>: View {
     public let fillStyle: FillStyle
     public let strokeColor: UIColor?
     public let strokeStyle: StrokeStyle?
+    public let material: Material?
+
+    public init(
+        shape: S,
+        fillColor: UIColor?,
+        fillStyle: FillStyle,
+        strokeColor: UIColor?,
+        strokeStyle: StrokeStyle?,
+        material: Material? = nil
+    ) {
+        self.shape = shape
+        self.fillColor = fillColor
+        self.fillStyle = fillStyle
+        self.strokeColor = strokeColor
+        self.strokeStyle = strokeStyle
+        self.material = material
+    }
+
     public var body: Never { fatalError() }
 }
 

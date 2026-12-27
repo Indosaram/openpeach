@@ -743,6 +743,20 @@ function normalizeGlassConfig(node: LayoutNode): (Partial<GlassEffectDescriptor>
   if (node.glassEffect && typeof node.glassEffect === 'object') {
     return node.glassEffect;
   }
+  const st = node.style;
+  if (
+    st &&
+    ((typeof st.backdropBlurSigma === 'number' && Number.isFinite(st.backdropBlurSigma) && st.backdropBlurSigma > 0) ||
+      Boolean(st.backdropTint) ||
+      (typeof st.glassSpecularOpacity === 'number' && Number.isFinite(st.glassSpecularOpacity) && st.glassSpecularOpacity > 0))
+  ) {
+    return {
+      material: (st.glassSpecularOpacity ?? 0) > 0 ? 'regular' : 'clear',
+      blurRadius: st.backdropBlurSigma ?? 0,
+      tintColor: st.backdropTint ?? 'rgba(0, 0, 0, 0)',
+      specularOpacity: st.glassSpecularOpacity ?? 0,
+    };
+  }
   const legacyGlass = node.glass as
     | boolean
     | (Partial<GlassEffectDescriptor> & { borderHighlight?: string; specularOpacity?: number })
@@ -1071,10 +1085,40 @@ function drawLiquidGlass(
   style: NodeStyle,
   glass: Partial<GlassEffectDescriptor> & { borderHighlight?: string; specularOpacity?: number }
 ): void {
+  if (w <= 0 || h <= 0) return;
   const rect = ck.LTRBRect(0, 0, w, h);
-  const clampedR = Math.min(radius > 0 ? radius : 16, w / 2, h / 2);
+  const hasWireFields =
+    style.backdropBlurSigma !== undefined ||
+    style.backdropTint !== undefined ||
+    style.glassSpecularOpacity !== undefined;
+  const rawR =
+    hasWireFields || style.borderRadius !== undefined
+      ? Math.max(0, radius)
+      : radius > 0
+        ? radius
+        : 16;
+  const clampedR = Math.min(rawR, w / 2, h / 2);
   const rrect = ck.RRectXY(rect, clampedR, clampedR);
-  const sigma = Math.max(1.5, (glass.blurRadius ?? 20) * 0.5);
+  let sigma = 0;
+  if (typeof style.backdropBlurSigma === 'number') {
+    sigma =
+      Number.isFinite(style.backdropBlurSigma) && style.backdropBlurSigma > 0
+        ? style.backdropBlurSigma
+        : 0;
+  } else {
+    const raw = (glass.blurRadius ?? 20) * 0.5;
+    sigma = Number.isFinite(raw) && raw > 0 ? Math.max(1.5, raw) : 0;
+  }
+
+  const rawSpec =
+    typeof style.glassSpecularOpacity === 'number'
+      ? style.glassSpecularOpacity
+      : typeof glass.specularOpacity === 'number'
+        ? glass.specularOpacity
+        : hasWireFields
+          ? 0
+          : 0.42;
+  const specularTop = Number.isFinite(rawSpec) ? Math.min(1, Math.max(0, rawSpec)) : 0;
 
   let blurFilter: ImageFilter | null = null;
   let tintPaint: Paint | null = null;
@@ -1085,63 +1129,102 @@ function drawLiquidGlass(
   try {
     // 1. Clip to rounded rect and blur existing backdrop via saveLayer + ImageFilter.MakeBlur
     canvas.save();
-    canvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+    if (clampedR > 0) {
+      canvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+    } else {
+      canvas.clipRect(rect, ck.ClipOp.Intersect, true);
+    }
 
-    blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
-    canvas.saveLayer(undefined, rect, blurFilter, 0);
-    canvas.restore();
+    if (sigma > 0) {
+      blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
+      canvas.saveLayer(undefined, rect, blurFilter, 0);
+      canvas.restore();
+    }
 
     // 2. Translucent tint overlay
-    tintPaint = new ck.Paint();
-    tintPaint.setAntiAlias(true);
-    tintPaint.setStyle(ck.PaintStyle.Fill);
-    tintPaint.setColor(
-      toSkiaColor(
-        ck,
-        glass.tintColor ?? style.backgroundColor ?? 'rgba(255, 255, 255, 0.35)',
-        [1, 1, 1, 0.35]
-      )
-    );
-    canvas.drawRRect(rrect, tintPaint);
+    const tintSource =
+      style.backdropTint ??
+      glass.tintColor ??
+      (hasWireFields ? undefined : style.backgroundColor ?? 'rgba(255, 255, 255, 0.35)');
+    if (tintSource) {
+      const tintRgba = parseColorRGBA(tintSource);
+      if (tintRgba[3] > 0) {
+        tintPaint = new ck.Paint();
+        tintPaint.setAntiAlias(true);
+        tintPaint.setStyle(ck.PaintStyle.Fill);
+        tintPaint.setColor(toSkiaColor(ck, tintSource, [1, 1, 1, 0.35]));
+        if (clampedR > 0) {
+          canvas.drawRRect(rrect, tintPaint);
+        } else {
+          canvas.drawRect(rect, tintPaint);
+        }
+      }
+    }
 
-    // 3. Top-to-bottom specular highlight gradient
-    const specularTop = glass.specularOpacity ?? 0.42;
-    specularShader = ck.Shader.MakeLinearGradient(
-      [0, 0],
-      [0, h],
-      [
-        ck.Color4f(1, 1, 1, specularTop),
-        ck.Color4f(1, 1, 1, 0.06),
-        ck.Color4f(1, 1, 1, 0.14),
-      ],
-      [0, 0.38, 1],
-      ck.TileMode.Clamp
-    );
-    specularPaint = new ck.Paint();
-    specularPaint.setAntiAlias(true);
-    specularPaint.setStyle(ck.PaintStyle.Fill);
-    specularPaint.setShader(specularShader);
-    canvas.drawRRect(rrect, specularPaint);
+    // 3. Top-to-bottom 3-stop calibrated specular sheen gradient (Liquid Glass only)
+    if (specularTop > 0) {
+      const specularMid = Math.min(1, Math.max(0, specularTop * (0.06 / 0.42)));
+      const specularBot = Math.min(1, Math.max(0, specularTop * (0.14 / 0.42)));
+      specularShader = ck.Shader.MakeLinearGradient(
+        [0, 0],
+        [0, h],
+        [
+          ck.Color4f(1, 1, 1, specularTop),
+          ck.Color4f(1, 1, 1, specularMid),
+          ck.Color4f(1, 1, 1, specularBot),
+        ],
+        [0, 0.38, 1],
+        ck.TileMode.Clamp
+      );
+      specularPaint = new ck.Paint();
+      specularPaint.setAntiAlias(true);
+      specularPaint.setStyle(ck.PaintStyle.Fill);
+      specularPaint.setShader(specularShader);
+      if (clampedR > 0) {
+        canvas.drawRRect(rrect, specularPaint);
+      } else {
+        canvas.drawRect(rect, specularPaint);
+      }
+    }
+
+    // 4. Subtle 0.75px inset specular rim highlight border (Liquid Glass only, clipped inside shape)
+    if (specularTop > 0 || Boolean(glass.borderHighlight)) {
+      const rimWidth = style.borderWidth && style.borderWidth > 0 ? style.borderWidth : 0.75;
+      const inset = rimWidth / 2;
+      const rimRect = ck.LTRBRect(
+        inset,
+        inset,
+        Math.max(inset, w - inset),
+        Math.max(inset, h - inset)
+      );
+      rimPaint = new ck.Paint();
+      rimPaint.setAntiAlias(true);
+      rimPaint.setStyle(ck.PaintStyle.Stroke);
+      rimPaint.setStrokeWidth(rimWidth);
+      const explicitBorder =
+        style.borderColor && parseColorRGBA(style.borderColor)[3] > 0
+          ? style.borderColor
+          : undefined;
+      rimPaint.setColor(
+        toSkiaColor(
+          ck,
+          glass.borderHighlight ?? explicitBorder ?? 'rgba(255, 255, 255, 0.78)',
+          [1, 1, 1, 0.78]
+        )
+      );
+      if (clampedR > 0) {
+        const rimRRect = ck.RRectXY(
+          rimRect,
+          Math.max(0, clampedR - inset),
+          Math.max(0, clampedR - inset)
+        );
+        canvas.drawRRect(rimRRect, rimPaint);
+      } else {
+        canvas.drawRect(rimRect, rimPaint);
+      }
+    }
 
     canvas.restore();
-
-    // 4. Subtle 0.75px rim highlight border
-    const rimWidth = style.borderWidth ?? 0.75;
-    const inset = rimWidth / 2;
-    const rimRect = ck.LTRBRect(inset, inset, Math.max(inset, w - inset), Math.max(inset, h - inset));
-    const rimRRect = ck.RRectXY(rimRect, Math.max(0, clampedR - inset), Math.max(0, clampedR - inset));
-    rimPaint = new ck.Paint();
-    rimPaint.setAntiAlias(true);
-    rimPaint.setStyle(ck.PaintStyle.Stroke);
-    rimPaint.setStrokeWidth(rimWidth);
-    rimPaint.setColor(
-      toSkiaColor(
-        ck,
-        glass.borderHighlight ?? style.borderColor ?? 'rgba(255, 255, 255, 0.78)',
-        [1, 1, 1, 0.78]
-      )
-    );
-    canvas.drawRRect(rimRRect, rimPaint);
   } finally {
     blurFilter?.delete();
     tintPaint?.delete();

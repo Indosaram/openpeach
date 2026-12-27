@@ -772,10 +772,15 @@ function computeLocalVisualBounds(node, r) {
 }
 
 function getGlassBlurSigma(node) {
-  const glassCfg = node.glassEffect || node.glass || (node.style && node.style.backdropFilter ? node.style : null);
+  const st = node && node.style ? node.style : null;
+  if (st && typeof st.backdropBlurSigma === 'number') {
+    return Number.isFinite(st.backdropBlurSigma) && st.backdropBlurSigma > 0 ? st.backdropBlurSigma : 0;
+  }
+  const glassCfg = node.glassEffect || node.glass || (st && st.backdropFilter ? st : null);
   if (!glassCfg) return 0;
   const cfg = typeof glassCfg === 'object' ? glassCfg : {};
-  return Math.max(1.5, (cfg.blurRadius ?? 20) * 0.5);
+  const raw = (cfg.blurRadius ?? 20) * 0.5;
+  return Number.isFinite(raw) && raw > 0 ? Math.max(1.5, raw) : 0;
 }
 
 // Local-space content fingerprint: excludes presentationTransform, opacity, and world position (r.x, r.y)
@@ -1007,9 +1012,29 @@ function estimateSkPictureBytes(picture, r) {
   return Math.max(512, Math.min(262144, Math.ceil(area * 2)));
 }
 
+function getGlassConfig(node) {
+  if (!node) return null;
+  if (node.glassEffect || node.glass) return node.glassEffect || node.glass;
+  const st = node.style;
+  if (
+    st &&
+    ((typeof st.backdropBlurSigma === 'number' && Number.isFinite(st.backdropBlurSigma) && st.backdropBlurSigma > 0) ||
+      Boolean(st.backdropTint) ||
+      (typeof st.glassSpecularOpacity === 'number' && Number.isFinite(st.glassSpecularOpacity) && st.glassSpecularOpacity > 0))
+  ) {
+    return {
+      material: (st.glassSpecularOpacity ?? 0) > 0 ? 'regular' : 'clear',
+      blurRadius: st.backdropBlurSigma ?? 0,
+      tintColor: st.backdropTint ?? 'rgba(0, 0, 0, 0)',
+      specularOpacity: st.glassSpecularOpacity ?? 0,
+    };
+  }
+  return null;
+}
+
 function getOrRecordLocalSkPicture(ck, node, r, isRoot) {
   if (webglContextLost || !ck || typeof ck.PictureRecorder !== 'function') return null;
-  const glassCfg = node.glassEffect || node.glass || null;
+  const glassCfg = getGlassConfig(node);
   const st = node.style || {};
   // Backdrop-dependent glass layers and root ambient wallpaper are painted directly against the live surface.
   if (glassCfg || (isRoot && !st.linearGradient && !st.backgroundColor)) return null;
@@ -1345,11 +1370,38 @@ function paintAmbientWallpaperSkia(ck, skCanvas, w, h) {
 }
 
 function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
-  const cfg = typeof glassCfg === 'object' ? glassCfg : {};
+  if (w <= 0 || h <= 0) return;
+  const cfg = typeof glassCfg === 'object' && glassCfg !== null ? glassCfg : {};
   const rect = ck.LTRBRect(0, 0, w, h);
-  const clampedR = Math.min(radius > 0 ? radius : 16, w / 2, h / 2);
+  const hasWireFields =
+    st.backdropBlurSigma !== undefined ||
+    st.backdropTint !== undefined ||
+    st.glassSpecularOpacity !== undefined;
+  const rawR =
+    hasWireFields || st.borderRadius !== undefined
+      ? Math.max(0, radius)
+      : radius > 0
+        ? radius
+        : 16;
+  const clampedR = Math.min(rawR, w / 2, h / 2);
   const rrect = ck.RRectXY(rect, clampedR, clampedR);
-  const sigma = Math.max(1.5, (cfg.blurRadius ?? 20) * 0.5);
+  let sigma = 0;
+  if (typeof st.backdropBlurSigma === 'number') {
+    sigma = Number.isFinite(st.backdropBlurSigma) && st.backdropBlurSigma > 0 ? st.backdropBlurSigma : 0;
+  } else {
+    const raw = (cfg.blurRadius ?? 20) * 0.5;
+    sigma = Number.isFinite(raw) && raw > 0 ? Math.max(1.5, raw) : 0;
+  }
+
+  const rawSpec =
+    typeof st.glassSpecularOpacity === 'number'
+      ? st.glassSpecularOpacity
+      : typeof cfg.specularOpacity === 'number'
+        ? cfg.specularOpacity
+        : hasWireFields
+          ? 0
+          : 0.42;
+  const specTop = Number.isFinite(rawSpec) ? Math.min(1, Math.max(0, rawSpec)) : 0;
 
   let blurFilter = null;
   let tintPaint = null;
@@ -1358,48 +1410,80 @@ function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
   let rimPaint = null;
   try {
     skCanvas.save();
-    skCanvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+    if (clampedR > 0) {
+      skCanvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+    } else {
+      skCanvas.clipRect(rect, ck.ClipOp.Intersect, true);
+    }
 
-    blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
-    skCanvas.saveLayer(undefined, rect, blurFilter, 0);
+    if (sigma > 0) {
+      blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
+      skCanvas.saveLayer(undefined, rect, blurFilter, 0);
+      skCanvas.restore();
+    }
+
+    const tintSource =
+      st.backdropTint ??
+      cfg.tintColor ??
+      (hasWireFields ? undefined : st.backgroundColor ?? 'rgba(255, 255, 255, 0.35)');
+    if (tintSource) {
+      const tintRgba = parseColorToRGBA(tintSource, [1, 1, 1, 0.35]);
+      if (tintRgba[3] > 0) {
+        tintPaint = new ck.Paint();
+        tintPaint.setAntiAlias(true);
+        tintPaint.setStyle(ck.PaintStyle.Fill);
+        tintPaint.setColor(skiaColor(ck, tintSource, [1, 1, 1, 0.35]));
+        if (clampedR > 0) {
+          skCanvas.drawRRect(rrect, tintPaint);
+        } else {
+          skCanvas.drawRect(rect, tintPaint);
+        }
+      }
+    }
+
+    if (specTop > 0) {
+      const specMid = Math.min(1, Math.max(0, specTop * (0.06 / 0.42)));
+      const specBot = Math.min(1, Math.max(0, specTop * (0.14 / 0.42)));
+      specShader = ck.Shader.MakeLinearGradient(
+        [0, 0],
+        [0, h],
+        [ck.Color4f(1, 1, 1, specTop), ck.Color4f(1, 1, 1, specMid), ck.Color4f(1, 1, 1, specBot)],
+        [0, 0.38, 1],
+        ck.TileMode.Clamp
+      );
+      specPaint = new ck.Paint();
+      specPaint.setAntiAlias(true);
+      specPaint.setStyle(ck.PaintStyle.Fill);
+      specPaint.setShader(specShader);
+      if (clampedR > 0) {
+        skCanvas.drawRRect(rrect, specPaint);
+      } else {
+        skCanvas.drawRect(rect, specPaint);
+      }
+    }
+
+    if (specTop > 0 || Boolean(cfg.borderHighlight)) {
+      const rimW = st.borderWidth && st.borderWidth > 0 ? st.borderWidth : 0.75;
+      const inset = rimW / 2;
+      const rimRect = ck.LTRBRect(inset, inset, Math.max(inset, w - inset), Math.max(inset, h - inset));
+      rimPaint = new ck.Paint();
+      rimPaint.setAntiAlias(true);
+      rimPaint.setStyle(ck.PaintStyle.Stroke);
+      rimPaint.setStrokeWidth(rimW);
+      const explicitBorder =
+        st.borderColor && parseColorToRGBA(st.borderColor, [0, 0, 0, 0])[3] > 0 ? st.borderColor : undefined;
+      rimPaint.setColor(
+        skiaColor(ck, cfg.borderHighlight ?? explicitBorder ?? 'rgba(255, 255, 255, 0.78)', [1, 1, 1, 0.78])
+      );
+      if (clampedR > 0) {
+        const rimRRect = ck.RRectXY(rimRect, Math.max(0, clampedR - inset), Math.max(0, clampedR - inset));
+        skCanvas.drawRRect(rimRRect, rimPaint);
+      } else {
+        skCanvas.drawRect(rimRect, rimPaint);
+      }
+    }
+
     skCanvas.restore();
-
-    tintPaint = new ck.Paint();
-    tintPaint.setAntiAlias(true);
-    tintPaint.setStyle(ck.PaintStyle.Fill);
-    tintPaint.setColor(
-      skiaColor(ck, cfg.tintColor ?? st.backgroundColor ?? 'rgba(255, 255, 255, 0.38)', [1, 1, 1, 0.38])
-    );
-    skCanvas.drawRRect(rrect, tintPaint);
-
-    const specTop = cfg.specularOpacity ?? 0.42;
-    specShader = ck.Shader.MakeLinearGradient(
-      [0, 0],
-      [0, h],
-      [ck.Color4f(1, 1, 1, specTop), ck.Color4f(1, 1, 1, 0.06), ck.Color4f(1, 1, 1, 0.14)],
-      [0, 0.38, 1],
-      ck.TileMode.Clamp
-    );
-    specPaint = new ck.Paint();
-    specPaint.setAntiAlias(true);
-    specPaint.setStyle(ck.PaintStyle.Fill);
-    specPaint.setShader(specShader);
-    skCanvas.drawRRect(rrect, specPaint);
-
-    skCanvas.restore();
-
-    const rimW = st.borderWidth || 0.75;
-    const inset = rimW / 2;
-    const rimRect = ck.LTRBRect(inset, inset, Math.max(inset, w - inset), Math.max(inset, h - inset));
-    const rimRRect = ck.RRectXY(rimRect, Math.max(0, clampedR - inset), Math.max(0, clampedR - inset));
-    rimPaint = new ck.Paint();
-    rimPaint.setAntiAlias(true);
-    rimPaint.setStyle(ck.PaintStyle.Stroke);
-    rimPaint.setStrokeWidth(rimW);
-    rimPaint.setColor(
-      skiaColor(ck, cfg.borderHighlight ?? st.borderColor ?? 'rgba(255, 255, 255, 0.82)', [1, 1, 1, 0.82])
-    );
-    skCanvas.drawRRect(rimRRect, rimPaint);
   } finally {
     if (blurFilter) blurFilter.delete();
     if (tintPaint) tintPaint.delete();
@@ -2118,7 +2202,7 @@ function drawVectorDrawList(skCanvas, ck, drawList, bounds, provider = skiaFontP
 function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
   const st = node.style || {};
   const radius = st.borderRadius || 0;
-  const glassCfg = node.glassEffect || node.glass || null;
+  const glassCfg = getGlassConfig(node);
 
     // Drop shadow
     if (st.shadowColor) {
