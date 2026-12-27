@@ -64,7 +64,11 @@ final class SwiftUIConformanceCaptureTests: XCTestCase {
         let app = XCUIApplication()
         var args = ["--screen", screenId]
         if screenId == "14-weather-composite" {
-            args.append(contentsOf: ["--weather-source", weatherSource])
+            args.append(contentsOf: [
+                "--weather-source", weatherSource,
+                "-AppleLanguages", "(ja)",
+                "-AppleLocale", "ja_JP",
+            ])
         }
         app.launchArguments = args
         app.launch()

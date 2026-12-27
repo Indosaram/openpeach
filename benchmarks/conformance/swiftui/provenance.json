@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "swiftui-conformance",
+  "capturedAt": "2026-12-27T10:12:29.509054Z",
+  "source": {
+    "appDir": "benchmarks/conformance/swiftui/SwiftUIConformanceApp",
+    "noPlatformConditionals": true,
+    "screenCount": 14
+  },
+  "build": {
+    "xcode": "27.3 (27C47)",
+    "projectGenerator": "xcodegen (project.yml)",
+    "scheme": "SwiftUIConformanceApp",
+    "bundleId": "dev.openpeach.conformance.swiftui"
+  },
+  "capture": {
+    "simulator": {
+      "name": "oparch-swiftui-conformance-2320",
+      "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+      "runtime": "iOS 27.2 (27.2",
+      "temporary": true,
+      "deletedAfterCapture": true
+    },
+    "statusBarOverride": "xcrun simctl status_bar <udid> override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100",
+    "method": "XCUIScreen.main.screenshot().pngRepresentation via SwiftUIConformanceUITests (benchmarks/conformance/swiftui/capture.sh; --weather-source fixture, -AppleLanguages (ja) -AppleLocale ja_JP for 14-weather-composite)"
+  },
+  "captures": [
+    {
+      "id": "01-tabview-liquid-glass",
+      "baselinePng": "captures/01-tabview-liquid-glass.png",
+      "sha256": "647fa20f6202b003cb9fdb010ea5989824dc49fd8fd521d82830cb3abd96c4bd",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 268674
+    },
+    {
+      "id": "02-navigation-stack-toolbar",
+      "baselinePng": "captures/02-navigation-stack-toolbar.png",
+      "sha256": "9f8e39b17928f49dc05d45f9c18fdafe985cee08ec8cc16173e3131fc0d39e2b",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 208343
+    },
+    {
+      "id": "03-list-form-styles",
+      "baselinePng": "captures/03-list-form-styles.png",
+      "sha256": "545ff4820e17fd8880894273d212aa1d8b66233474aff46f3ae3b37d0201e07e",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 190732
+    },
+    {
+      "id": "04-buttons-styles-sizes",
+      "baselinePng": "captures/04-buttons-styles-sizes.png",
+      "sha256": "1986a8ce0eb733336a179e271d71118f2209217eef89e098931b719abd77468c",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 186583
+    },
+    {
+      "id": "05-toggle-stepper",
+      "baselinePng": "captures/05-toggle-stepper.png",
+      "sha256": "a0662aaa09f52c86c4c30e8e82993474be1ef61387131f60a7e87cc43485e3ee",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 172071
+    },
+    {
+      "id": "06-slider-progress",
+      "baselinePng": "captures/06-slider-progress.png",
+      "sha256": "2bbcbcded02b2c4d5822c9096bac8a0a7a96b841cab4b13e4ed88a1f1a7dcdbe",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 234488
+    },
+    {
+      "id": "07-picker-variants",
+      "baselinePng": "captures/07-picker-variants.png",
+      "sha256": "3eed230bc08e9e7f6308576a8919306eff1750c7756349f923a98f9ddc85c46c",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 155174
+    },
+    {
+      "id": "08-sheet-alert-presentations",
+      "baselinePng": "captures/08-sheet-alert-presentations.png",
+      "sha256": "2f9e106ee0d94ecc4fb534804a532854baa0e85c2a466c7b06f7f9c6ce0ad102",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 447325
+    },
+    {
+      "id": "09-scrollview-safearea",
+      "baselinePng": "captures/09-scrollview-safearea.png",
+      "sha256": "6286f9e6e087fa6ec6140951f27e4d320e70accad0f8774f0f5dd16463dd2781",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 615308
+    },
+    {
+      "id": "10-liquid-glass-materials",
+      "baselinePng": "captures/10-liquid-glass-materials.png",
+      "sha256": "a2974a37b7b3f5565f7d481c3ed4586999354bd2ebdf14c340007c3fc7af972b",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 2426392
+    },
+    {
+      "id": "11-typography-weights-tracking",
+      "baselinePng": "captures/11-typography-weights-tracking.png",
+      "sha256": "409202ca6f05e972b3db25461d0ec0aed15e6e4d85651522e6215c52d48fa2aa",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 324713
+    },
+    {
+      "id": "12-cjk-korean-japanese",
+      "baselinePng": "captures/12-cjk-korean-japanese.png",
+      "sha256": "cfb547b4ad8717f73995288598c28073209074ebf8f0838d59ff61564e507e8a",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 215602
+    },
+    {
+      "id": "13-sf-symbols-multicolor",
+      "baselinePng": "captures/13-sf-symbols-multicolor.png",
+      "sha256": "d4d88796bc20d622a7f5e498a537bcf0faea538e01df0237d8a494dacd39ba79",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 198220
+    },
+    {
+      "id": "14-weather-composite",
+      "baselinePng": "captures/14-weather-composite.png",
+      "sha256": "1fe0caa3a5de48d7d75d2971c26848a4faa95cbb2cd19ecbea8c3ce6dd481f5b",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "bytes": 514373
+    }
+  ]
+}
