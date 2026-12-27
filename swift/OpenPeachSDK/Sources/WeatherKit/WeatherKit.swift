@@ -1,13 +1,23 @@
-// Clean-room WeatherKit shim for OpenPeachSDK (host + wasm32).
+// Clean-room WeatherKit module for OpenPeachSDK (host + wasm32).
 // Provides WeatherService, Weather, CurrentWeather, DayWeather, HourWeather,
-// MinuteWeather, Temperature, WeatherCondition, Forecast, Wind, UVIndex, and WeatherAttribution.
+// MinuteWeather, Temperature, WeatherCondition, Forecast, Wind, UVIndex, and WeatherAttribution,
+// wired to the OpenPeach deterministic host-bridge (`/.openpeach_host/weather_query`).
 
 import CoreLocation
 import Foundation
+internal import OpenPeachCommit
+#if os(WASI)
+import WASILibc
+#endif
 
-// MARK: - Temperature
+// MARK: - Temperature & WeatherError
 
 public typealias Temperature = Measurement<UnitTemperature>
+
+public enum WeatherError: Error, Equatable, Hashable, Sendable {
+    case invalidCoordinates(latitude: Double, longitude: Double)
+    case unavailable(String)
+}
 
 // MARK: - WeatherCondition
 
@@ -49,24 +59,116 @@ public enum WeatherCondition: String, CaseIterable, Codable, Equatable, Hashable
 
     public var description: String {
         switch self {
+        case .blizzard: return "Blizzard"
+        case .blowingDust: return "Blowing Dust"
+        case .blowingSnow: return "Blowing Snow"
+        case .breezy: return "Breezy"
         case .clear: return "Clear"
-        case .mostlyClear: return "Mostly Clear"
-        case .partlyCloudy: return "Partly Cloudy"
-        case .mostlyCloudy: return "Mostly Cloudy"
         case .cloudy: return "Cloudy"
-        case .rain: return "Rain"
-        case .heavyRain: return "Heavy Rain"
         case .drizzle: return "Drizzle"
-        case .snow: return "Snow"
-        case .heavySnow: return "Heavy Snow"
-        case .thunderstorms: return "Thunderstorms"
-        case .windy: return "Windy"
+        case .flurries: return "Flurries"
         case .foggy: return "Foggy"
-        default: return rawValue
+        case .freezingDrizzle: return "Freezing Drizzle"
+        case .freezingRain: return "Freezing Rain"
+        case .frigid: return "Frigid"
+        case .hail: return "Hail"
+        case .haze: return "Haze"
+        case .heavyRain: return "Heavy Rain"
+        case .heavySnow: return "Heavy Snow"
+        case .hot: return "Hot"
+        case .hurricane: return "Hurricane"
+        case .isolatedThunderstorms: return "Isolated Thunderstorms"
+        case .mostlyClear: return "Mostly Clear"
+        case .mostlyCloudy: return "Mostly Cloudy"
+        case .partlyCloudy: return "Partly Cloudy"
+        case .rain: return "Rain"
+        case .scatteredThunderstorms: return "Scattered Thunderstorms"
+        case .sleet: return "Sleet"
+        case .smoky: return "Smoky"
+        case .snow: return "Snow"
+        case .strongStorms: return "Strong Storms"
+        case .sunFlurries: return "Sun Flurries"
+        case .sunShowers: return "Sun Showers"
+        case .thunderstorms: return "Thunderstorms"
+        case .tropicalStorm: return "Tropical Storm"
+        case .windy: return "Windy"
+        case .wintryMix: return "Wintry Mix"
         }
     }
 
     public var accessibilityDescription: String { description }
+
+    /// Returns a deterministic localized condition description for Japanese (`ja`),
+    /// Korean (`ko`), or English (`en`, default).
+    public func localizedDescription(for locale: Locale = .current) -> String {
+        let id = locale.identifier.lowercased()
+        if id.hasPrefix("ja") {
+            switch self {
+            case .clear, .mostlyClear: return "晴れ"
+            case .partlyCloudy: return "晴れ時々曇り"
+            case .mostlyCloudy: return "曇り時々晴れ"
+            case .cloudy: return "曇り"
+            case .rain, .sunShowers, .freezingRain: return "雨"
+            case .heavyRain: return "大雨"
+            case .drizzle, .freezingDrizzle: return "霧雨"
+            case .snow, .flurries, .sunFlurries, .blowingSnow: return "雪"
+            case .heavySnow, .blizzard: return "大雪"
+            case .sleet, .wintryMix: return "みぞれ"
+            case .hail: return "ひょう"
+            case .thunderstorms, .isolatedThunderstorms, .scatteredThunderstorms, .strongStorms: return "雷雨"
+            case .windy, .breezy: return "強風"
+            case .foggy, .haze, .smoky, .blowingDust: return "霧"
+            case .hot: return "猛暑"
+            case .frigid: return "極寒"
+            case .hurricane, .tropicalStorm: return "台風"
+            }
+        }
+        if id.hasPrefix("ko") {
+            switch self {
+            case .clear, .mostlyClear: return "맑음"
+            case .partlyCloudy: return "구름 조금"
+            case .mostlyCloudy: return "구름 많음"
+            case .cloudy: return "흐림"
+            case .rain, .sunShowers, .freezingRain: return "비"
+            case .heavyRain: return "폭우"
+            case .drizzle, .freezingDrizzle: return "이슬비"
+            case .snow, .flurries, .sunFlurries, .blowingSnow: return "눈"
+            case .heavySnow, .blizzard: return "폭설"
+            case .sleet, .wintryMix: return "진눈깨비"
+            case .hail: return "우박"
+            case .thunderstorms, .isolatedThunderstorms, .scatteredThunderstorms, .strongStorms: return "뇌우"
+            case .windy, .breezy: return "바람"
+            case .foggy, .haze, .smoky, .blowingDust: return "안개"
+            case .hot: return "폭염"
+            case .frigid: return "한파"
+            case .hurricane, .tropicalStorm: return "태풍"
+            }
+        }
+        return description
+    }
+
+    /// Standard SF Symbol name corresponding to this weather condition.
+    public var defaultSymbolName: String {
+        switch self {
+        case .clear, .mostlyClear, .hot: return "sun.max.fill"
+        case .partlyCloudy, .mostlyCloudy: return "cloud.sun.fill"
+        case .cloudy: return "cloud.fill"
+        case .rain, .freezingRain: return "cloud.rain.fill"
+        case .heavyRain: return "cloud.heavyrain.fill"
+        case .drizzle, .freezingDrizzle: return "cloud.drizzle.fill"
+        case .sunShowers: return "cloud.sun.rain.fill"
+        case .snow, .heavySnow, .flurries, .sunFlurries, .blowingSnow, .blizzard: return "cloud.snow.fill"
+        case .sleet, .wintryMix: return "cloud.sleet.fill"
+        case .hail: return "cloud.hail.fill"
+        case .thunderstorms, .isolatedThunderstorms, .scatteredThunderstorms, .strongStorms: return "cloud.bolt.rain.fill"
+        case .windy, .breezy: return "wind"
+        case .foggy: return "cloud.fog.fill"
+        case .haze: return "sun.haze.fill"
+        case .smoky, .blowingDust: return "smoke.fill"
+        case .frigid: return "snowflake"
+        case .hurricane, .tropicalStorm: return "hurricane"
+        }
+    }
 }
 
 // MARK: - WeatherMetadata, Wind, UVIndex
@@ -365,6 +467,449 @@ public struct WeatherAttribution: Equatable, Hashable, Sendable {
     }
 }
 
+// MARK: - Deterministic Fixtures & Host Bridge (`openpeach_host.weather_query`)
+
+/// Host-bridge connecting `WeatherKit` to OpenPeach's `/.openpeach_host/weather_query`
+/// WASI channel (backed by `packages/core/src/location-weather-bridge.ts`) and providing
+/// deterministic fixture injection for native SwiftPM tests and Mock Control Panel overrides.
+public enum WeatherKitHostBridge {
+    public static let hostChannelPath = "/.openpeach_host/weather_query"
+
+    /// Injectable JSON wire-protocol handler for native SwiftPM tests (mirrors `weather_query`).
+    public nonisolated(unsafe) static var nativeQueryHandler: (([String: Any]) -> [String: Any]?)? = nil
+
+    private final class StateBox: @unchecked Sendable {
+        let lock = NSLock()
+        var weatherOverride: Weather?
+        var presetFixtures: [String: Weather] = [:]
+        var fixtureResolver: (@Sendable (CLLocation) -> Weather?)?
+        var attributionOverride: WeatherAttribution?
+    }
+
+    private static let state = StateBox()
+
+    /// Injects a global `Weather` override (highest priority, e.g., Mock Control Panel override).
+    public static func setWeatherOverride(_ weather: Weather?) {
+        state.lock.lock()
+        state.weatherOverride = weather
+        state.lock.unlock()
+    }
+
+    /// Injects a `Weather` fixture for a named preset (`"tokyo"`, `"seoul"`, `"cupertino"`, or `"custom"`).
+    public static func setFixture(_ weather: Weather, for presetId: String) {
+        state.lock.lock()
+        state.presetFixtures[presetId] = weather
+        state.lock.unlock()
+    }
+
+    /// Removes a previously injected preset fixture.
+    public static func removeFixture(for presetId: String) {
+        state.lock.lock()
+        state.presetFixtures.removeValue(forKey: presetId)
+        state.lock.unlock()
+    }
+
+    /// Installs a custom coordinate-based weather fixture resolver.
+    public static func setFixtureResolver(_ resolver: (@Sendable (CLLocation) -> Weather?)?) {
+        state.lock.lock()
+        state.fixtureResolver = resolver
+        state.lock.unlock()
+    }
+
+    /// Injects a custom `WeatherAttribution` override.
+    public static func setAttributionOverride(_ attribution: WeatherAttribution?) {
+        state.lock.lock()
+        state.attributionOverride = attribution
+        state.lock.unlock()
+    }
+
+    /// Clears all overrides, injected fixtures, and native handlers.
+    public static func reset() {
+        nativeQueryHandler = nil
+        state.lock.lock()
+        state.weatherOverride = nil
+        state.presetFixtures.removeAll()
+        state.fixtureResolver = nil
+        state.attributionOverride = nil
+        state.lock.unlock()
+    }
+
+    /// Sends a JSON request over `/.openpeach_host/weather_query` on WASI, or invokes
+    /// `nativeQueryHandler` on native hosts.
+    public static func queryHost(_ payload: [String: Any]) -> [String: Any]? {
+        #if os(WASI)
+        guard let reqData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return nil
+        }
+        let fd = hostChannelPath.withCString { cPath in
+            WASILibc.open(cPath, WASILibc.O_RDWR)
+        }
+        guard fd >= 0 else {
+            return nil
+        }
+        defer { _ = WASILibc.close(fd) }
+
+        let wroteAll: Bool = reqData.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return false }
+            var total = 0
+            while total < reqData.count {
+                let n = WASILibc.write(fd, base.advanced(by: total), reqData.count - total)
+                if n <= 0 { return false }
+                total += n
+            }
+            return true
+        }
+        guard wroteAll else { return nil }
+
+        var responseBytes = Data()
+        var chunk = [UInt8](repeating: 0, count: 32768)
+        while true {
+            let n = chunk.withUnsafeMutableBytes { buf in
+                WASILibc.read(fd, buf.baseAddress, buf.count)
+            }
+            if n <= 0 { break }
+            responseBytes.append(contentsOf: chunk[0..<n])
+        }
+        guard !responseBytes.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: responseBytes, options: []) as? [String: Any]
+        else {
+            return nil
+        }
+        return json
+        #else
+        return nativeQueryHandler?(payload)
+        #endif
+    }
+
+    internal static func resolveWeather(for location: CLLocation) throws -> Weather {
+        guard CLLocationCoordinate2DIsValid(location.coordinate) else {
+            throw WeatherError.invalidCoordinates(
+                latitude: location.coordinate.latitude,
+                longitude: location.coordinate.longitude
+            )
+        }
+
+        state.lock.lock()
+        let overrideWeather = state.weatherOverride
+        let customResolver = state.fixtureResolver
+        let injectedPresets = state.presetFixtures
+        state.lock.unlock()
+
+        if let overrideWeather {
+            return overrideWeather
+        }
+        if let resolved = customResolver?(location) {
+            return resolved
+        }
+
+        if let json = queryHost([
+            "op": "weather",
+            "latitude": location.coordinate.latitude,
+            "longitude": location.coordinate.longitude,
+        ]) {
+            let ok = (json["ok"] as? Bool) ?? false
+            if !ok {
+                let code = (json["code"] as? String) ?? ""
+                let msg = (json["error"] as? String) ?? "Weather query failed."
+                if code == "INVALID_COORDINATES" {
+                    throw WeatherError.invalidCoordinates(
+                        latitude: location.coordinate.latitude,
+                        longitude: location.coordinate.longitude
+                    )
+                }
+                throw WeatherError.unavailable(msg)
+            }
+            if let weatherDict = json["weather"] as? [String: Any],
+               let parsed = parseWeatherPayload(weatherDict, location: location) {
+                return parsed
+            }
+        }
+
+        let matchedPreset = nearestPresetId(for: location)
+        if let presetId = matchedPreset, let injected = injectedPresets[presetId] {
+            return injected
+        }
+        if matchedPreset == nil, let customInjected = injectedPresets["custom"] {
+            return customInjected
+        }
+
+        return buildDefaultFixture(presetId: matchedPreset ?? "cupertino", location: location)
+    }
+
+    internal static func resolveAttribution() -> WeatherAttribution {
+        state.lock.lock()
+        let overrideAttr = state.attributionOverride
+        state.lock.unlock()
+        return overrideAttr ?? WeatherAttribution()
+    }
+
+    // MARK: - Preset Matching & Built-in Deterministic Fixtures
+
+    private struct PresetCoord {
+        let id: String
+        let latitude: Double
+        let longitude: Double
+    }
+
+    private static let knownPresets: [PresetCoord] = [
+        PresetCoord(id: "tokyo", latitude: 35.6940, longitude: 139.7536),
+        PresetCoord(id: "seoul", latitude: 37.5634, longitude: 127.0369),
+        PresetCoord(id: "cupertino", latitude: 37.3349, longitude: -122.0090),
+    ]
+
+    private static func nearestPresetId(for location: CLLocation) -> String? {
+        let maxMatchMeters = 25_000.0
+        var bestId: String?
+        var bestDistance = Double.infinity
+        for preset in knownPresets {
+            let presetLoc = CLLocation(latitude: preset.latitude, longitude: preset.longitude)
+            let dist = location.distance(from: presetLoc)
+            if dist <= maxMatchMeters && dist < bestDistance {
+                bestDistance = dist
+                bestId = preset.id
+            }
+        }
+        return bestId
+    }
+
+    /// Built-in deterministic fixtures mirroring `DEFAULT_WEATHER_FIXTURES` in
+    /// `packages/core/src/location-weather-bridge.ts`.
+    private static func buildDefaultFixture(presetId: String, location: CLLocation) -> Weather {
+        // Deterministic reference timestamp: 2026-04-01T09:00:00Z (1775034000)
+        let baseDate = Date(timeIntervalSince1970: 1_775_034_000)
+        let meta = WeatherMetadata(
+            date: baseDate,
+            expirationDate: baseDate.addingTimeInterval(3600),
+            location: location
+        )
+
+        let tempC: Double
+        let apparentC: Double
+        let dewPointC: Double
+        let humidity: Double
+        let condition: WeatherCondition
+        let symbolName: String
+        let cloudCover: Double
+        let uv: Int
+        let windSpeedKph: Double
+        let windDirDeg: Double
+        let windCompass: Wind.CompassDirection
+        let baseHighC: Double
+        let baseLowC: Double
+        let hourlyPrecip: Double
+        let dailyPrecip: Double
+
+        switch presetId {
+        case "tokyo":
+            tempC = 19; apparentC = 18; dewPointC = 11; humidity = 0.62
+            condition = .cloudy; symbolName = "cloud.fill"
+            cloudCover = 0.75; uv = 3
+            windSpeedKph = 11; windDirDeg = 135; windCompass = .southeast
+            baseHighC = 21; baseLowC = 13; hourlyPrecip = 0.2; dailyPrecip = 0.25
+        case "seoul":
+            tempC = 16; apparentC = 15; dewPointC = 8; humidity = 0.52
+            condition = .partlyCloudy; symbolName = "cloud.sun.fill"
+            cloudCover = 0.35; uv = 4
+            windSpeedKph = 14; windDirDeg = 290; windCompass = .westNorthwest
+            baseHighC = 19; baseLowC = 9; hourlyPrecip = 0.1; dailyPrecip = 0.15
+        default:
+            // cupertino + unmapped fallback
+            tempC = 22; apparentC = 22; dewPointC = 10; humidity = 0.45
+            condition = .clear; symbolName = "sun.max.fill"
+            cloudCover = 0.10; uv = 6
+            windSpeedKph = 9; windDirDeg = 270; windCompass = .west
+            baseHighC = 24; baseLowC = 12; hourlyPrecip = 0.05; dailyPrecip = 0.05
+        }
+
+        let wind = Wind(
+            compassDirection: windCompass,
+            direction: Measurement(value: windDirDeg, unit: .degrees),
+            speed: Measurement(value: windSpeedKph, unit: .kilometersPerHour)
+        )
+        let current = CurrentWeather(
+            date: baseDate,
+            temperature: Temperature(value: tempC, unit: .celsius),
+            apparentTemperature: Temperature(value: apparentC, unit: .celsius),
+            dewPoint: Temperature(value: dewPointC, unit: .celsius),
+            humidity: humidity,
+            condition: condition,
+            symbolName: symbolName,
+            isDaylight: true,
+            cloudCover: cloudCover,
+            uvIndex: UVIndex(value: uv),
+            wind: wind,
+            metadata: meta
+        )
+        let hourly: [HourWeather] = (0..<24).map { offset in
+            let t = tempC + Double((offset % 8) - 3)
+            return HourWeather(
+                date: baseDate.addingTimeInterval(Double(offset) * 3600),
+                temperature: Temperature(value: t, unit: .celsius),
+                apparentTemperature: Temperature(value: t - 1, unit: .celsius),
+                humidity: 0.55,
+                condition: condition,
+                symbolName: symbolName,
+                isDaylight: offset >= 6 && offset <= 18,
+                precipitationChance: hourlyPrecip,
+                precipitationAmount: Measurement(value: hourlyPrecip >= 0.4 ? 1.2 : 0, unit: .millimeters),
+                uvIndex: UVIndex(value: (offset >= 10 && offset <= 15) ? 4 : 1),
+                wind: wind
+            )
+        }
+        let daily: [DayWeather] = (0..<7).map { offset in
+            DayWeather(
+                date: baseDate.addingTimeInterval(Double(offset) * 86400),
+                condition: condition,
+                symbolName: symbolName,
+                highTemperature: Temperature(value: baseHighC + Double(offset % 4) - 1, unit: .celsius),
+                lowTemperature: Temperature(value: baseLowC + Double(offset % 3) - 1, unit: .celsius),
+                precipitationChance: dailyPrecip,
+                uvIndex: UVIndex(value: 4 + (offset % 3)),
+                wind: wind
+            )
+        }
+        return Weather(
+            currentWeather: current,
+            minuteForecast: nil,
+            hourlyForecast: Forecast(forecast: hourly, metadata: meta),
+            dailyForecast: Forecast(forecast: daily, metadata: meta)
+        )
+    }
+
+    // MARK: - JSON Wire Payload Parser
+
+    private static func parseWeatherPayload(_ dict: [String: Any], location: CLLocation) -> Weather? {
+        guard let currentDict = dict["currentWeather"] as? [String: Any] else { return nil }
+
+        let baseDate = parseISODate(currentDict["dateIso"] as? String)
+            ?? Date(timeIntervalSince1970: 1_775_034_000)
+        let meta = WeatherMetadata(
+            date: baseDate,
+            expirationDate: baseDate.addingTimeInterval(3600),
+            location: location
+        )
+
+        let conditionRaw = (currentDict["condition"] as? String) ?? "partlyCloudy"
+        let condition = WeatherCondition(rawValue: conditionRaw) ?? .partlyCloudy
+        let symbolName = (currentDict["symbolName"] as? String) ?? condition.defaultSymbolName
+        let tempC = (currentDict["temperatureC"] as? NSNumber)?.doubleValue ?? 21
+        let apparentC = (currentDict["apparentTemperatureC"] as? NSNumber)?.doubleValue ?? tempC
+        let dewPointC = (currentDict["dewPointC"] as? NSNumber)?.doubleValue ?? (tempC - 8)
+        let humidity = (currentDict["humidity"] as? NSNumber)?.doubleValue ?? 0.5
+        let isDaylight = (currentDict["isDaylight"] as? Bool) ?? true
+        let cloudCover = (currentDict["cloudCover"] as? NSNumber)?.doubleValue ?? 0.25
+        let uvVal = (currentDict["uvIndex"] as? NSNumber)?.intValue ?? 3
+        let windSpeed = (currentDict["windSpeedKph"] as? NSNumber)?.doubleValue ?? 8
+        let windDeg = (currentDict["windDirectionDegrees"] as? NSNumber)?.doubleValue ?? 270
+        let compassRaw = (currentDict["windCompassDirection"] as? String) ?? "west"
+        let compass = Wind.CompassDirection(rawValue: compassRaw) ?? .west
+        let wind = Wind(
+            compassDirection: compass,
+            direction: Measurement(value: windDeg, unit: .degrees),
+            speed: Measurement(value: windSpeed, unit: .kilometersPerHour)
+        )
+
+        let current = CurrentWeather(
+            date: baseDate,
+            temperature: Temperature(value: tempC, unit: .celsius),
+            apparentTemperature: Temperature(value: apparentC, unit: .celsius),
+            dewPoint: Temperature(value: dewPointC, unit: .celsius),
+            humidity: humidity,
+            condition: condition,
+            symbolName: symbolName,
+            isDaylight: isDaylight,
+            cloudCover: cloudCover,
+            uvIndex: UVIndex(value: uvVal),
+            wind: wind,
+            metadata: meta
+        )
+
+        let rawHourly = (dict["hourlyForecast"] as? [[String: Any]]) ?? []
+        let hourly: [HourWeather] = rawHourly.enumerated().map { idx, item in
+            let offset = (item["hourOffset"] as? NSNumber)?.intValue ?? idx
+            let hCond = WeatherCondition(rawValue: (item["condition"] as? String) ?? conditionRaw) ?? condition
+            let hSym = (item["symbolName"] as? String) ?? hCond.defaultSymbolName
+            let hTemp = (item["temperatureC"] as? NSNumber)?.doubleValue ?? tempC
+            let hApp = (item["apparentTemperatureC"] as? NSNumber)?.doubleValue ?? hTemp
+            let hHum = (item["humidity"] as? NSNumber)?.doubleValue ?? humidity
+            let hDaylight = (item["isDaylight"] as? Bool) ?? (offset >= 6 && offset <= 18)
+            let hPrecip = (item["precipitationChance"] as? NSNumber)?.doubleValue ?? 0.1
+            let hPrecipMm = (item["precipitationAmountMm"] as? NSNumber)?.doubleValue ?? 0
+            let hUv = (item["uvIndex"] as? NSNumber)?.intValue ?? uvVal
+            return HourWeather(
+                date: baseDate.addingTimeInterval(Double(offset) * 3600),
+                temperature: Temperature(value: hTemp, unit: .celsius),
+                apparentTemperature: Temperature(value: hApp, unit: .celsius),
+                humidity: hHum,
+                condition: hCond,
+                symbolName: hSym,
+                isDaylight: hDaylight,
+                precipitationChance: hPrecip,
+                precipitationAmount: Measurement(value: hPrecipMm, unit: .millimeters),
+                uvIndex: UVIndex(value: hUv),
+                wind: wind
+            )
+        }
+
+        let rawDaily = (dict["dailyForecast"] as? [[String: Any]]) ?? []
+        let daily: [DayWeather] = rawDaily.enumerated().map { idx, item in
+            let offset = (item["dayOffset"] as? NSNumber)?.intValue ?? idx
+            let dCond = WeatherCondition(rawValue: (item["condition"] as? String) ?? conditionRaw) ?? condition
+            let dSym = (item["symbolName"] as? String) ?? dCond.defaultSymbolName
+            let dHigh = (item["highTemperatureC"] as? NSNumber)?.doubleValue ?? (tempC + 3)
+            let dLow = (item["lowTemperatureC"] as? NSNumber)?.doubleValue ?? (tempC - 5)
+            let dPrecip = (item["precipitationChance"] as? NSNumber)?.doubleValue ?? 0.1
+            let dUv = (item["uvIndex"] as? NSNumber)?.intValue ?? uvVal
+            return DayWeather(
+                date: baseDate.addingTimeInterval(Double(offset) * 86400),
+                condition: dCond,
+                symbolName: dSym,
+                highTemperature: Temperature(value: dHigh, unit: .celsius),
+                lowTemperature: Temperature(value: dLow, unit: .celsius),
+                precipitationChance: dPrecip,
+                uvIndex: UVIndex(value: dUv),
+                wind: wind
+            )
+        }
+
+        if let attrDict = dict["attribution"] as? [String: Any],
+           let serviceName = attrDict["serviceName"] as? String,
+           let legalStr = attrDict["legalPageURL"] as? String,
+           let legalURL = URL(string: legalStr),
+           let darkStr = attrDict["combinedMarkDarkURL"] as? String,
+           let darkURL = URL(string: darkStr),
+           let lightStr = attrDict["combinedMarkLightURL"] as? String,
+           let lightURL = URL(string: lightStr) {
+            state.lock.lock()
+            if state.attributionOverride == nil {
+                state.attributionOverride = WeatherAttribution(
+                    serviceName: serviceName,
+                    legalPageURL: legalURL,
+                    combinedMarkDarkURL: darkURL,
+                    combinedMarkLightURL: lightURL
+                )
+            }
+            state.lock.unlock()
+        }
+
+        return Weather(
+            currentWeather: current,
+            minuteForecast: nil,
+            hourlyForecast: Forecast(forecast: hourly, metadata: meta),
+            dailyForecast: Forecast(forecast: daily, metadata: meta)
+        )
+    }
+
+    private static func parseISODate(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let formatter = ISO8601DateFormatter()
+        if let date = formatter.date(from: raw) {
+            return date
+        }
+        return nil
+    }
+}
+
 // MARK: - WeatherQuery & WeatherService
 
 public struct WeatherQuery<T: Sendable>: Sendable {
@@ -397,28 +942,7 @@ public final class WeatherService: @unchecked Sendable {
     public init() {}
 
     public func weather(for location: CLLocation) async throws -> Weather {
-        let now = Date()
-        let meta = WeatherMetadata(date: now, expirationDate: now.addingTimeInterval(3600), location: location)
-        let current = CurrentWeather(date: now, metadata: meta)
-        let hourly = (0..<24).map { offset in
-            HourWeather(
-                date: now.addingTimeInterval(Double(offset) * 3600),
-                temperature: Temperature(value: 18 + Double(offset % 8), unit: .celsius)
-            )
-        }
-        let daily = (0..<7).map { offset in
-            DayWeather(
-                date: now.addingTimeInterval(Double(offset) * 86400),
-                highTemperature: Temperature(value: 23 + Double(offset % 4), unit: .celsius),
-                lowTemperature: Temperature(value: 13 + Double(offset % 3), unit: .celsius)
-            )
-        }
-        return Weather(
-            currentWeather: current,
-            minuteForecast: nil,
-            hourlyForecast: Forecast(forecast: hourly, metadata: meta),
-            dailyForecast: Forecast(forecast: daily, metadata: meta)
-        )
+        try WeatherKitHostBridge.resolveWeather(for: location)
     }
 
     public func weather<T: Sendable>(
@@ -431,7 +955,7 @@ public final class WeatherService: @unchecked Sendable {
 
     public var attribution: WeatherAttribution {
         get async throws {
-            WeatherAttribution()
+            WeatherKitHostBridge.resolveAttribution()
         }
     }
 }
