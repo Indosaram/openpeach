@@ -45,7 +45,11 @@ import {
   type LoadDefaultFontsResult,
 } from './font-registry.ts';
 import { resolveCanvasKitPaths } from './package-paths.ts';
-import { resolveSfSymbolPath } from './sf-symbols.ts';
+import {
+  resolveSfSymbolPath,
+  resolveSfSymbolLayers,
+  type SfSymbolRenderingMode,
+} from './sf-symbols.ts';
 import {
   rasterizeTextWithCoreText,
   registerCustomFontWithCoreText,
@@ -2024,21 +2028,109 @@ function drawSvgPath(
     return;
   }
 
+  const sfSymbolName =
+    node.sfSymbol ??
+    node.systemImage ??
+    (typeof node.props?.sfSymbol === 'string' ? node.props.sfSymbol : undefined) ??
+    (typeof node.props?.systemImage === 'string' ? node.props.systemImage : undefined) ??
+    (typeof style.sfSymbol === 'string' ? style.sfSymbol : undefined);
+
+  const rawSymbolMode =
+    style.symbolRenderingMode ??
+    (typeof node.props?.symbolRenderingMode === 'string' ? node.props.symbolRenderingMode : undefined);
+  const symbolMode: SfSymbolRenderingMode =
+    rawSymbolMode === 'hierarchical' ||
+    rawSymbolMode === 'palette' ||
+    rawSymbolMode === 'multicolor' ||
+    rawSymbolMode === 'monochrome'
+      ? rawSymbolMode
+      : 'monochrome';
+
+  const rawPalette =
+    (Array.isArray(style.foregroundPalette) ? style.foregroundPalette : undefined) ??
+    (Array.isArray(node.props?.foregroundPalette)
+      ? (node.props.foregroundPalette as unknown[]).filter((c): c is string => typeof c === 'string')
+      : undefined);
+
+  const resolvedSfSpec = sfSymbolName ? resolveSfSymbolPath(sfSymbolName) : null;
+  if (
+    resolvedSfSpec &&
+    resolvedSfSpec.layers &&
+    resolvedSfSpec.layers.length > 0 &&
+    symbolMode !== 'monochrome'
+  ) {
+    const layers = resolveSfSymbolLayers(
+      resolvedSfSpec,
+      symbolMode,
+      style.color ?? '#1C1C1E',
+      rawPalette
+    );
+    const builtPaths: Array<{
+      skPath: SkPath;
+      color: string;
+      opacity: number;
+    }> = [];
+    let paint: Paint | null = null;
+    try {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+
+      for (const layer of layers) {
+        const p = ck.Path.MakeFromSVGString(layer.path);
+        if (!p) continue;
+        if (layer.fillRule === 'evenodd') {
+          p.setFillType(ck.FillType.EvenOdd);
+        }
+        const b = p.computeTightBounds();
+        if (b[2]! > b[0]! || b[3]! > b[1]!) {
+          if (b[0]! < minX) minX = b[0]!;
+          if (b[1]! < minY) minY = b[1]!;
+          if (b[2]! > maxX) maxX = b[2]!;
+          if (b[3]! > maxY) maxY = b[3]!;
+        }
+        builtPaths.push({ skPath: p, color: layer.color, opacity: layer.opacity });
+      }
+
+      if (builtPaths.length === 0 || !Number.isFinite(minX)) return;
+
+      const bw = Math.max(0.001, maxX - minX);
+      const bh = Math.max(0.001, maxY - minY);
+      const scale = Math.min(innerW / bw, innerH / bh);
+
+      paint = new ck.Paint();
+      paint.setAntiAlias(true);
+      paint.setStyle(ck.PaintStyle.Fill);
+
+      canvas.save();
+      const tx = padLeft + (innerW - bw * scale) / 2 - minX * scale;
+      const ty = padTop + (innerH - bh * scale) / 2 - minY * scale;
+      canvas.translate(tx, ty);
+      canvas.scale(scale, scale);
+
+      for (const item of builtPaths) {
+        const baseColor = toSkiaColor(ck, item.color, [0.11, 0.11, 0.118, 1]);
+        const alpha = Math.max(0, Math.min(1, baseColor[3]! * item.opacity));
+        paint.setColor(ck.Color4f(baseColor[0]!, baseColor[1]!, baseColor[2]!, alpha));
+        canvas.drawPath(item.skPath, paint);
+      }
+      canvas.restore();
+    } finally {
+      paint?.delete();
+      for (const item of builtPaths) {
+        item.skPath.delete();
+      }
+    }
+    return;
+  }
+
   let svgStr = node.svgPath ?? node.props?.svgPath ?? style.svgPath;
   let sfFillRule: 'nonzero' | 'evenodd' | undefined;
   if (!svgStr || typeof svgStr !== 'string') {
-    const sfSymbolName =
-      node.sfSymbol ??
-      node.systemImage ??
-      (typeof node.props?.sfSymbol === 'string' ? node.props.sfSymbol : undefined) ??
-      (typeof node.props?.systemImage === 'string' ? node.props.systemImage : undefined) ??
-      (typeof style.sfSymbol === 'string' ? style.sfSymbol : undefined);
-    if (sfSymbolName) {
-      const resolved = resolveSfSymbolPath(sfSymbolName);
-      if (resolved) {
-        svgStr = resolved.path;
-        sfFillRule = resolved.fillRule;
-      }
+    if (resolvedSfSpec) {
+      svgStr = resolvedSfSpec.path;
+      sfFillRule = resolvedSfSpec.fillRule;
     }
   }
   if (!svgStr || typeof svgStr !== 'string') return;

@@ -528,8 +528,15 @@ export type { CanvasKitPaths } from './package-paths.ts';
 export {
   SF_SYMBOL_VECTOR_PATHS,
   resolveSfSymbolPath,
+  resolveSfSymbolLayers,
 } from './sf-symbols.ts';
-export type { SfSymbolVectorSpec } from './sf-symbols.ts';
+export type {
+  SfSymbolLayerRole,
+  SfSymbolRenderingMode,
+  SfSymbolVectorLayer,
+  SfSymbolVectorSpec,
+  ResolvedSfSymbolLayer,
+} from './sf-symbols.ts';
 
 export {
   resolveDefaultFontEntries,
