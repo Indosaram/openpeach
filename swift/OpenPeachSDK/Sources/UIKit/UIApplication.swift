@@ -232,10 +232,26 @@ public func UIApplicationMain(
 
 @MainActor
 @discardableResult
-public func UIApplicationMain<Delegate: UIApplicationDelegate>(_ delegate: Delegate) -> Int32 {
+public func UIApplicationMain<Delegate: UIApplicationDelegate>(
+    _ delegate: Delegate,
+    sceneDelegate: (any UISceneDelegate)? = nil
+) -> Int32 {
     let app = UIApplication.shared
     app.delegate = delegate
     _ = delegate.application(app, didFinishLaunchingWithOptions: nil)
+    if app.windows.isEmpty, let sceneDelegate {
+        let session = UISceneSession(role: .windowApplication)
+        let options = UIScene.ConnectionOptions()
+        _ = delegate.application(
+            app,
+            configurationForConnecting: session,
+            options: options
+        )
+        let windowScene = UIWindowScene(session: session, connectionOptions: options)
+        windowScene.delegate = sceneDelegate
+        app._registerScene(windowScene, delegate: sceneDelegate)
+        sceneDelegate.scene(windowScene, willConnectTo: session, options: options)
+    }
     _ = app._runLoopTick()
     return 0
 }

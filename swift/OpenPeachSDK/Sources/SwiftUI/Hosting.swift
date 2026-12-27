@@ -2280,7 +2280,7 @@ internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewD
             return max(minRowHeight, round((row.size.height + insets.top + insets.bottom) * 3) / 3)
         }
         if row.size.height <= 36 {
-            return minRowHeight
+            return row.size.height > 26 ? max(minRowHeight, 51.33) : minRowHeight
         }
         if row.expandsWidth && row.size.height >= minRowHeight && row.size.height <= 64 {
             return row.size.height
@@ -2531,7 +2531,10 @@ private func _renderTableContainer<Content: View>(
         cardCornerRadius = 26
         sectionSpacingVal = isForm ? 35 : 18
         headedTopSpacing = 22
-        firstTopInset = (context.navigationSink?.displayMode == .inline) ? 6.0 : (43.0 / 3.0)
+        let firstSectionHasHeader = !(sections.first?.headerTitle?.isEmpty ?? true)
+        firstTopInset = (context.navigationSink?.displayMode == .inline)
+            ? 6.0
+            : (firstSectionHasHeader ? (43.0 / 3.0) : 10.0)
         uppercasesHeaders = false
         headerHeight = 36
         headerFont = .systemFont(ofSize: 17, weight: .semibold)
@@ -3622,9 +3625,9 @@ extension Picker: _OpenPeachPrimitiveRenderable {
                     for: context.structuralID.child("PickerSegLbl_\(idx)"),
                     as: UILabel.self
                 ) {
-                    UILabel(frame: CGRect(x: 0, y: 0.33, width: segFrame.size.width, height: segFrame.size.height))
+                    UILabel(frame: CGRect(x: 0, y: 0, width: segFrame.size.width, height: segFrame.size.height))
                 }
-                _setFrameIfChanged(lbl, to: CGRect(x: 0, y: 0.33, width: segFrame.size.width, height: segFrame.size.height))
+                _setFrameIfChanged(lbl, to: CGRect(x: 0, y: 0, width: segFrame.size.width, height: segFrame.size.height))
                 lbl.text = opt.label
                 lbl.font = .systemFont(ofSize: 13, weight: isSelected ? .semibold : .regular)
                 lbl.textColor = isDark ? .white : .label
@@ -6194,7 +6197,7 @@ open class UIHostingController<Content: View>: UIViewController {
         self.hostingView._hostingController = self
     }
 
-    public required init() {
+    public override init() {
         fatalError("UIHostingController requires init(rootView:)")
     }
 

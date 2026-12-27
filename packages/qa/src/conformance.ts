@@ -871,15 +871,46 @@ function writeIfChanged(filePath: string, content: string | Uint8Array): void {
   writeFileSync(filePath, content);
 }
 
-function syncDirectorySwiftFiles(srcDir: string, dstDir: string): void {
+function syncDirectorySwiftFiles(
+  srcDir: string,
+  dstDir: string,
+  framework: ConformanceAppFramework = 'uikit'
+): void {
   mkdirSync(dstDir, { recursive: true });
   const srcFiles = collectFilesSorted(srcDir, ['.swift']);
+  let sceneDelegateClass: string | null = null;
+  if (framework === 'uikit') {
+    for (const src of srcFiles) {
+      const text = readFileSync(src, 'utf8');
+      const m = text.match(
+        /\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\b(?:UIWindowSceneDelegate|UISceneDelegate)\b/
+      );
+      if (m) {
+        sceneDelegateClass = m[1]!;
+        break;
+      }
+    }
+  }
   const expected = new Set<string>();
   for (const src of srcFiles) {
     const rel = relative(srcDir, src);
     const dst = join(dstDir, rel);
     expected.add(dst);
-    writeIfChanged(dst, readFileSync(src));
+    let content: Buffer | string = readFileSync(src);
+    if (framework === 'uikit') {
+      const text = content.toString('utf8');
+      const delegateMatch = text.match(
+        /@main\s+(?:final\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\bUIApplicationDelegate\b/
+      );
+      if (delegateMatch) {
+        const delegateClass = delegateMatch[1]!;
+        const sceneArg = sceneDelegateClass ? `, sceneDelegate: ${sceneDelegateClass}()` : '';
+        content =
+          text.replace(/@main\b/, '/* @main */') +
+          `\n@main\n@MainActor\nenum _OpenPeachUIApplicationMainEntry {\n    static func main() {\n        _ = UIApplicationMain(${delegateClass}()${sceneArg})\n    }\n}\n`;
+      }
+    }
+    writeIfChanged(dst, content);
   }
   for (const existing of collectFilesSorted(dstDir, ['.swift'])) {
     if (!expected.has(existing)) {
@@ -937,7 +968,7 @@ export function buildConformanceWasm(
   }
 
   const targetSourcesDir = join(pkgDir, 'Sources', targetName);
-  syncDirectorySwiftFiles(appSourcesDir, targetSourcesDir);
+  syncDirectorySwiftFiles(appSourcesDir, targetSourcesDir, framework);
 
   const sdkDeps = sdkProducts
     .map((prod) => `.product(name: "${prod}", package: "OpenPeachSDK")`)

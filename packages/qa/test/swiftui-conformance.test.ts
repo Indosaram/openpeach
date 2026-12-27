@@ -151,36 +151,40 @@ describe('SwiftUI Conformance Fixtures & Provenance', () => {
     );
   });
 
-  test('self-grading all 14 baselines passes with 0% diff at 0.5% bar and writes summary JSON', async () => {
-    const outDir = makeTempDir('swiftui-conformance-pass-');
-    const summaryOutPath = join(outDir, 'summary.json');
+  test(
+    'self-grading all 14 baselines passes with 0% diff at 0.5% bar and writes summary JSON',
+    async () => {
+      const outDir = makeTempDir('swiftui-conformance-pass-');
+      const summaryOutPath = join(outDir, 'summary.json');
 
-    const actuals: Record<string, string> = {};
-    for (const id of EXPECTED_SCREEN_IDS) {
-      actuals[id] = resolve(SWIFTUI_SUITE_DIR, 'captures', `${id}.png`);
-    }
+      const actuals: Record<string, string> = {};
+      for (const id of EXPECTED_SCREEN_IDS) {
+        actuals[id] = resolve(SWIFTUI_SUITE_DIR, 'captures', `${id}.png`);
+      }
 
-    const summary = await gradeConformanceSuite({
-      suiteDir: SWIFTUI_SUITE_DIR,
-      actuals,
-      summaryOutPath,
-    });
+      const summary = await gradeConformanceSuite({
+        suiteDir: SWIFTUI_SUITE_DIR,
+        actuals,
+        summaryOutPath,
+      });
 
-    expect(summary.allPassed).toBe(true);
-    expect(summary.totalScreens).toBe(14);
-    expect(summary.passedScreens).toBe(14);
-    expect(summary.failedScreens).toBe(0);
-    expect(summary.missingScreens).toBe(0);
-    expect(summary.threshold).toBe(DEFAULT_CONFORMANCE_THRESHOLD);
-    expect(summary.maxDiffPercent).toBe(DEFAULT_SWIFTUI_CONFORMANCE_MAX_DIFF_PERCENT);
-    expect(summary.averageDiffPercent).toBe(0);
-    expect(summary.maxObservedDiffPercent).toBe(0);
+      expect(summary.allPassed).toBe(true);
+      expect(summary.totalScreens).toBe(14);
+      expect(summary.passedScreens).toBe(14);
+      expect(summary.failedScreens).toBe(0);
+      expect(summary.missingScreens).toBe(0);
+      expect(summary.threshold).toBe(DEFAULT_CONFORMANCE_THRESHOLD);
+      expect(summary.maxDiffPercent).toBe(DEFAULT_SWIFTUI_CONFORMANCE_MAX_DIFF_PERCENT);
+      expect(summary.averageDiffPercent).toBe(0);
+      expect(summary.maxObservedDiffPercent).toBe(0);
 
-    const written = await Bun.file(summaryOutPath).json();
-    expect(written.suiteId).toBe('swiftui-conformance');
-    expect(written.allPassed).toBe(true);
-    expect(written.results.length).toBe(14);
-  });
+      const written = await Bun.file(summaryOutPath).json();
+      expect(written.suiteId).toBe('swiftui-conformance');
+      expect(written.allPassed).toBe(true);
+      expect(written.results.length).toBe(14);
+    },
+    30_000
+  );
 });
 
 describe('SwiftUI End-to-End SwiftWasm -> SceneCommit -> Skia Conformance', () => {

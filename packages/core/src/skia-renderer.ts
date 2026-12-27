@@ -1345,6 +1345,7 @@ function drawShadow(
     const useOuterOnly =
       caLayerShadow &&
       !strokeOnly &&
+      !style.shadowPath &&
       parseColorRGBA(style.backgroundColor)[3] === 0;
     blur = ck.MaskFilter.MakeBlur(
       useOuterOnly ? ck.BlurStyle.Outer : ck.BlurStyle.Normal,
@@ -3471,15 +3472,40 @@ function drawNodeText(
                   typeof style.lineHeight === 'number' && style.lineHeight > 0
                     ? style.lineHeight
                     : fontSize * (fontSize >= 20 ? 1.18 : 1.19);
+                let ctMeasuredLines = 0;
+                if (boxImpliesMultiLine && !hasCjk && useCoreTextForSystem) {
+                  const measured = measureTextWithCoreText({
+                    text: ctDisplayText,
+                    maxWidthPt: ctWidthPt,
+                    fontSize,
+                    fontWeight: baseWeight,
+                    letterSpacing: explicitTracking,
+                    maxLines: isSingleLineClip ? 1 : effectiveMaxLines,
+                    isMonospace: families[0] === 'SF Mono',
+                    isRounded: families[0] === 'SF Pro Rounded',
+                    isMonospacedDigit: Boolean(((style.fontTraits ?? 0) & 2) !== 0),
+                    spans: ctSpans,
+                  });
+                  if (measured && measured.lineCount > 0) {
+                    ctMeasuredLines = measured.lineCount;
+                  }
+                }
                 const rawLines = hasCjk
                   ? Math.max(1, Math.round(innerH / Math.max(1, approxLineH)))
-                  : boxImpliesMultiLine
-                    ? Math.max(skiaLines || 1, Math.round(innerH / Math.max(1, singleLineBoxH)))
-                    : Math.max(1, skiaLines || 1);
+                  : ctMeasuredLines > 0
+                    ? ctMeasuredLines
+                    : boxImpliesMultiLine
+                      ? Math.max(skiaLines || 1, Math.round(innerH / Math.max(1, singleLineBoxH)))
+                      : Math.max(1, skiaLines || 1);
                 const visibleLines =
                   effectiveMaxLines && effectiveMaxLines > 0
                     ? Math.min(rawLines, effectiveMaxLines)
                     : rawLines;
+                const iosNaturalLineH =
+                  (fontSize *
+                    (IOS_SYSTEM_FONT_VERTICAL_METRICS.ascender +
+                      IOS_SYSTEM_FONT_VERTICAL_METRICS.descender)) /
+                  IOS_SYSTEM_FONT_VERTICAL_METRICS.unitsPerEm;
                 const ctParaH =
                   typeof style.lineHeight === 'number' && style.lineHeight > 0
                     ? visibleLines * style.lineHeight
@@ -3492,10 +3518,13 @@ function drawNodeText(
                           : isMultiLineWithSpacing && visibleLines > 1
                             ? visibleLines * fontSize * (fontSize >= 20 ? 1.18 : 1.19) +
                               (visibleLines - 1) * style.lineSpacing!
-                            : visibleLines * fontSize * (fontSize >= 20 ? 1.18 : 1.19);
+                            : visibleLines * iosNaturalLineH;
+                const verticalSlack = Math.max(0, innerH - ctParaH);
+                const centerPx = (verticalSlack / 2) * renderScale;
                 ctYOffset =
                   padTop +
-                  Math.floor(Math.max(0, (innerH - ctParaH) / 2) * renderScale) / renderScale;
+                  (verticalSlack >= 1.5 ? Math.round(centerPx) : Math.floor(centerPx)) /
+                    renderScale;
               }
               if (isSingleLineClip) {
                 canvas.save();
