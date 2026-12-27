@@ -387,7 +387,6 @@ export interface NodeStyle {
   fontFamily?: string;
   fontSize?: number;
   fontWeight?: string | number;
-  fontTraits?: number;
   letterSpacing?: number;
   lineHeight?: number;
   lineSpacing?: number;

@@ -152,7 +152,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
             width: 3.33,
             height: bh,
             backgroundColor: fg,
-            borderRadius: 1.3,
+            borderRadius: 1.66,
           },
         })
       ),
@@ -162,7 +162,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
         svgPath: SF_SYMBOLS['wifi.light'],
         style: {
           position: 'absolute',
-          left: width - 88.0,
+          left: width - 88.33,
           top: 25.67,
           width: 18.33,
           height: 13.33,
@@ -173,14 +173,14 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
         type: 'View',
         testID: 'ios-status-battery-fill',
         svgPath:
-          'M 4 0 L 12.5 0 L 7.0 5.9 L 7.0 8.0 L 10.3 8.6 L 9.0 13.33 L 4 13.33 Q 0 13.33 0 9.33 L 0 4 Q 0 0 4 0 Z ' +
-          'M 15.7 0 L 21 0 Q 25 0 25 4 L 25 9.33 Q 25 13.33 21 13.33 L 12.4 13.33 L 17.7 6.8 L 17.7 4.6 L 14.4 4.2 Z',
+          'M 4 0 L 12.5 0 L 7.0 5.9 L 7.0 8.0 L 10.3 8.6 L 9.0 13.0 L 4 13.0 Q 0 13.0 0 9.0 L 0 4 Q 0 0 4 0 Z ' +
+          'M 15.7 0 L 21 0 Q 25 0 25 4 L 25 9.0 Q 25 13.0 21 13.0 L 12.4 13.0 L 17.7 6.8 L 17.7 4.6 L 14.4 4.2 Z',
         style: {
           position: 'absolute',
           left: batX,
           top: batY,
           width: 25,
-          height: 13.33,
+          height: 13.0,
           color: batteryGreen,
         },
       },
@@ -257,7 +257,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
         style: {
           position: 'absolute',
           left: 55.67,
-          top: 22.33,
+          top: 22.67,
           width: 56,
           height: 20,
           fontFamily: 'SF Pro',
@@ -278,7 +278,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
             width: 3.33,
             height: bh,
             backgroundColor: '#000000',
-            borderRadius: 1.3,
+            borderRadius: 1.66,
           },
         })
       ),
@@ -303,7 +303,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
           left: batX,
           top: batY,
           width: 25,
-          height: 13.33,
+          height: 13.0,
           borderRadius: 4.0,
           backgroundColor: batteryGreen,
         },

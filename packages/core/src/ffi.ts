@@ -546,7 +546,6 @@ export interface CoreTextRasterizeParams {
   letterSpacing?: number;
   maxLines?: number;
   isMonospace?: boolean;
-  isMonospacedDigit?: boolean;
   isRounded?: boolean;
   isMonospacedDigit?: boolean;
   /** Optional custom TTF/OTF family name registered via `registerCustomFontWithCoreText`. */
@@ -984,7 +983,15 @@ int op_measure_coretext(
             NSString *lastStr = [[str substringWithRange:NSMakeRange((NSUInteger)lastRange.location, (NSUInteger)lastRange.length)]
                 stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             BOOL prevEndsNewline = [prevStr hasSuffix:@"\\n"];
-            BOOL lastIsSingleWord = ([lastStr length] > 0) && ([lastStr rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]].location == NSNotFound);
+            BOOL lastHasCjk = NO;
+            for (NSUInteger ci = 0; ci < [lastStr length]; ci++) {
+                unichar ch = [lastStr characterAtIndex:ci];
+                if ((ch >= 0x3000 && ch <= 0x9FFF) || (ch >= 0xAC00 && ch <= 0xD7AF) || (ch >= 0x3130 && ch <= 0x318F)) {
+                    lastHasCjk = YES;
+                    break;
+                }
+            }
+            BOOL lastIsSingleWord = (!lastHasCjk) && ([lastStr length] > 0) && ([lastStr rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]].location == NSNotFound);
             if (!prevEndsNewline && lastIsSingleWord) {
                 NSString *prevTrim = [prevStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                 NSRange lastSpace = [prevTrim rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet] options:NSBackwardsSearch];
@@ -1174,7 +1181,15 @@ int op_rasterize_coretext(
                 NSString *lastStr = [[str substringWithRange:NSMakeRange((NSUInteger)lastRange.location, (NSUInteger)lastRange.length)]
                     stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 BOOL prevEndsNewline = [prevStr hasSuffix:@"\\n"];
-                BOOL lastIsSingleWord = ([lastStr length] > 0) && ([lastStr rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]].location == NSNotFound);
+                BOOL lastHasCjk = NO;
+                for (NSUInteger ci = 0; ci < [lastStr length]; ci++) {
+                    unichar ch = [lastStr characterAtIndex:ci];
+                    if ((ch >= 0x3000 && ch <= 0x9FFF) || (ch >= 0xAC00 && ch <= 0xD7AF) || (ch >= 0x3130 && ch <= 0x318F)) {
+                        lastHasCjk = YES;
+                        break;
+                    }
+                }
+                BOOL lastIsSingleWord = (!lastHasCjk) && ([lastStr length] > 0) && ([lastStr rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]].location == NSNotFound);
                 if (!prevEndsNewline && lastIsSingleWord) {
                     NSString *prevTrim = [prevStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                     NSRange lastSpace = [prevTrim rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet] options:NSBackwardsSearch];
@@ -1239,7 +1254,7 @@ int op_rasterize_coretext(
                 CTLineRef line = rawLine;
                 CGFloat lAsc = 0, lDesc = 0, lLead = 0;
                 double lineW = CTLineGetTypographicBounds(rawLine, &lAsc, &lDesc, &lLead);
-                if (maxLines == 1 && lineW > widthPt + 0.1) {
+                if (maxLines == 1 && lineW > widthPt + 2.5) {
                     NSAttributedString *ellStr = [[NSAttributedString alloc] initWithString:@"…" attributes:attrs];
                     CTLineRef ellToken = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)ellStr);
                     if (ellToken) {
@@ -1366,10 +1381,13 @@ int op_rasterize_sf_symbol(
                 double boxW = (double)pxW / scale;
                 double boxH = (double)pxH / scale;
                 NSRect ar = img.alignmentRect;
+                double xOffsetPx = (!fitToBounds && pointSize >= 24.0) ? 1.0 : 0.0;
                 double x = (!fitToBounds && ar.size.width > 0.0 && ar.size.width <= drawW + 0.5)
-                    ? round((((boxW - (double)ar.size.width) / 2.0) - (double)ar.origin.x) * scale) / scale
-                    : round(((boxW - drawW) / 2.0) * scale) / scale;
-                double yOffsetPx = (!fitToBounds && pointSize >= 24.0) ? 1.0 : 0.0;
+                    ? round((((boxW - (double)ar.size.width) / 2.0) - (double)ar.origin.x) * scale + xOffsetPx) / scale
+                    : round(((boxW - drawW) / 2.0) * scale + xOffsetPx) / scale;
+                double yOffsetPx = (!fitToBounds && pointSize >= 24.0)
+                    ? ((pointSize >= 30.0 && (mode == 0 || mode == 2)) ? 2.0 : 1.0)
+                    : 0.0;
                 double y = round(((boxH - drawH) / 2.0) * scale + yOffsetPx) / scale;
                 [img drawInRect:NSMakeRect((CGFloat)x, (CGFloat)y, (CGFloat)drawW, (CGFloat)drawH)
                        fromRect:NSZeroRect
@@ -1433,7 +1451,7 @@ int op_measure_sf_symbol(
     }
 }
 
-int op_measure_coretext(
+int op_measure_coretext_single_line(
     const char *utf8Text,
     int textLen,
     double maxWidthPt,
@@ -1562,7 +1580,7 @@ type CoreTextRegisterFontFn = (
 type CoreTextHasFontFn = (familyName: FfiPtr, familyLen: number) => number;
 type CoreTextClearFontsFn = () => void;
 type CoreTextSetPreferredLanguagesFn = (csv: FfiPtr, csvLen: number) => void;
-type CoreTextMeasureFn = (
+type CoreTextSingleLineMeasureFn = (
   utf8Text: FfiPtr,
   textLen: number,
   maxWidthPt: number,
@@ -1618,7 +1636,7 @@ interface CoreTextLibrarySymbols {
   hasFont: CoreTextHasFontFn;
   clearFonts: CoreTextClearFontsFn;
   setPreferredLanguages: CoreTextSetPreferredLanguagesFn;
-  measureText: CoreTextMeasureFn;
+  measureText: CoreTextSingleLineMeasureFn;
 }
 
 let coreTextSyms: CoreTextLibrarySymbols | null = null;
@@ -1787,7 +1805,7 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
         args: [FFIType.ptr, FFIType.i32, FFIType.f64, FFIType.ptr, FFIType.ptr],
         returns: FFIType.i32,
       },
-      op_measure_coretext: {
+      op_measure_coretext_single_line: {
         args: [
           FFIType.ptr,
           FFIType.i32,
@@ -1814,7 +1832,7 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
       clearFonts: lib.symbols.op_clear_coretext_fonts as unknown as CoreTextClearFontsFn,
       setPreferredLanguages: lib.symbols
         .op_set_preferred_languages as unknown as CoreTextSetPreferredLanguagesFn,
-      measureText: lib.symbols.op_measure_coretext as unknown as CoreTextMeasureFn,
+      measureText: lib.symbols.op_measure_coretext_single_line as unknown as CoreTextSingleLineMeasureFn,
     };
     if (!coreTextRegistryListenerInstalled) {
       coreTextRegistryListenerInstalled = true;

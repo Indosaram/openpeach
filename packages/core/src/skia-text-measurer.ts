@@ -14,7 +14,7 @@
 import type { CanvasKit, EmbindEnumEntity, Paragraph, ParagraphBuilder, TypefaceFontProvider } from 'canvaskit-wasm';
 import type { NodeStyle, TextLineMetric, TextMeasurer, TextMetrics } from './scene.ts';
 import { resolveDevicePreset } from './device-presets.ts';
-import { iosSystemTextBoxHeight } from './ios-system-font.ts';
+import { IOS_SYSTEM_FONT_VERTICAL_METRICS, iosSystemTextBoxHeight } from './ios-system-font.ts';
 
 const MEASURE_CACHE_MAX = 2048;
 

@@ -1919,10 +1919,35 @@ function drawFillOrGradient(
         Array.isArray(grad.stops) && grad.stops.length === baseColors.length
           ? grad.stops
           : baseColors.map((_, idx) => idx / Math.max(1, baseColors.length - 1));
-      // SwiftUI interpolates LinearGradient in linear-light RGB; subdivide segments in linear
-      // space so CanvasKit's sRGB shader matches iOS gradient transitions.
-      const toLin = (u: number) => (u <= 0.04045 ? u / 12.92 : Math.pow((u + 0.055) / 1.055, 2.2));
-      const toSrgb = (u: number) => (u <= 0.0031308 ? u * 12.92 : 1.055 * Math.pow(Math.max(0, u), 1 / 2.2) - 0.055);
+      // SwiftUI interpolates LinearGradient in perceptual OKLab color space by default.
+      // Subdivide each segment in OKLab so CanvasKit's sRGB shader matches iOS gradient transitions.
+      const toLin = (u: number) => (u <= 0.04045 ? u / 12.92 : Math.pow((u + 0.055) / 1.055, 2.4));
+      const toSrgb = (u: number) => {
+        const c = Math.max(0, Math.min(1, u));
+        return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+      };
+      const rgbToOklab = (r: number, g: number, b: number): [number, number, number] => {
+        const lr = toLin(r), lg = toLin(g), lb = toLin(b);
+        const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+        const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+        const s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+        return [
+          0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+          1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+          0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+        ];
+      };
+      const oklabToRgb = (L: number, a: number, b: number): [number, number, number] => {
+        const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+        const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+        const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+        const l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+        return [
+          toSrgb(+4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+          toSrgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+          toSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s),
+        ];
+      };
       const colors: Float32Array[] = [];
       const stops: number[] = [];
       const stepsPerSeg = 16;
@@ -1931,19 +1956,14 @@ function drawFillOrGradient(
         const c1 = baseColors[i + 1]!;
         const s0 = baseStops[i]!;
         const s1 = baseStops[i + 1]!;
-        const lr0 = toLin(c0[0] ?? 0), lg0 = toLin(c0[1] ?? 0), lb0 = toLin(c0[2] ?? 0), a0 = c0[3] ?? 1;
-        const lr1 = toLin(c1[0] ?? 0), lg1 = toLin(c1[1] ?? 0), lb1 = toLin(c1[2] ?? 0), a1 = c1[3] ?? 1;
+        const [L0, a0_, b0_] = rgbToOklab(c0[0] ?? 0, c0[1] ?? 0, c0[2] ?? 0);
+        const [L1, a1_, b1_] = rgbToOklab(c1[0] ?? 0, c1[1] ?? 0, c1[2] ?? 0);
+        const al0 = c0[3] ?? 1, al1 = c1[3] ?? 1;
         const subCount = i === baseColors.length - 2 ? stepsPerSeg : stepsPerSeg - 1;
         for (let k = 0; k <= subCount; k++) {
           const t = k / stepsPerSeg;
-          colors.push(
-            ck.Color4f(
-              toSrgb(lr0 + (lr1 - lr0) * t),
-              toSrgb(lg0 + (lg1 - lg0) * t),
-              toSrgb(lb0 + (lb1 - lb0) * t),
-              a0 + (a1 - a0) * t
-            )
-          );
+          const [r, g, b] = oklabToRgb(L0 + (L1 - L0) * t, a0_ + (a1_ - a0_) * t, b0_ + (b1_ - b0_) * t);
+          colors.push(ck.Color4f(r, g, b, al0 + (al1 - al0) * t));
           stops.push(s0 + (s1 - s0) * t);
         }
       }
@@ -2855,11 +2875,18 @@ function drawSvgPath(
       refMeasure && refMeasure.width > 0 && refMeasure.height > 0
         ? Math.abs(ratio - refMeasure.width / refMeasure.height) / Math.max(0.1, refMeasure.width / refMeasure.height) <= 0.12
         : ratio >= 0.88 && ratio <= 1.25;
-    const pointSize = isIntrinsicSwiftUISymbol
+    const rawPointSize = isIntrinsicSwiftUISymbol
       ? refMeasure && refMeasure.width > 0
         ? Math.max(8, (innerW / refMeasure.width) * 17)
         : Math.max(8, innerW / 1.42)
       : Math.max(8, Math.min(innerW, innerH) * 0.78);
+    // AppKit renders palette/monochrome SF Symbols at display optical sizes (>= 29pt) ~3% smaller than iOS UIKit.
+    const pointSize =
+      isIntrinsicSwiftUISymbol &&
+      rawPointSize >= 29 &&
+      (symbolMode === 'palette' || symbolMode === 'monochrome')
+        ? rawPointSize * 1.03
+        : rawPointSize;
     const fitToBounds = !isIntrinsicSwiftUISymbol;
     const padPt = fitToBounds ? 0 : Math.ceil(pointSize * 0.35);
     const bmp = rasterizeSfSymbolWithAppKit({
@@ -3290,6 +3317,7 @@ function drawNodeText(
         if (
           style.textAlign === 'center' &&
           skiaLines > 1 &&
+          boxImpliesMultiLine &&
           !display.includes('\n') &&
           typeof paragraph.getLineMetrics === 'function'
         ) {
@@ -3405,10 +3433,6 @@ function drawNodeText(
           letterSpacing: explicitTracking,
           maxLines: isSingleLineClip ? 1 : effectiveMaxLines,
           isMonospace: !useCoreTextForCustom && families[0] === 'SF Mono',
-          isMonospacedDigit:
-            !useCoreTextForCustom &&
-            typeof style.fontTraits === 'number' &&
-            (style.fontTraits & 2) !== 0,
           isRounded: !useCoreTextForCustom && families[0] === 'SF Pro Rounded',
           isMonospacedDigit: !useCoreTextForCustom && Boolean(((style.fontTraits ?? 0) & 2) !== 0),
           customFontFamily: matchedCustomFamily,
@@ -3478,11 +3502,14 @@ function drawNodeText(
                 );
               }
               let drawPadLeft = padLeft;
-              const drawCtYOffset = ctYOffset;
+              let drawCtYOffset = ctYOffset;
               if (isUnscaledAlignedMat && totalMat) {
                 const sx = totalMat[0] as number;
                 const tx = totalMat[2] as number;
+                const sy = totalMat[4] as number;
+                const ty = totalMat[5] as number;
                 drawPadLeft = (Math.round(sx * padLeft + tx) - tx) / sx;
+                drawCtYOffset = (Math.round(sy * ctYOffset + ty) - ty) / sy;
               }
               const ctSrcRect = ck.LTRBRect(0, 0, ctBitmap.widthPx, ctBitmap.heightPx);
               const ctDstRect = ck.LTRBRect(drawPadLeft, drawCtYOffset, drawPadLeft + dstW, drawCtYOffset + dstH);
@@ -4147,7 +4174,7 @@ function paintNode(
         childVibrancy = 'none';
       }
 
-      const paintChildrenWithSiblingVibrancy = (clipRect: Bounds | null) => {
+      const paintChildrenWithSiblingVibrancy = (clipRect: ClipBounds) => {
         let activeVibrancy = childVibrancy;
         for (const child of paintOrder) {
           paintNode(ck, canvas, provider, child, options, clipRect, telemetry, nodeTheme, childMatrix, activeVibrancy);

@@ -614,6 +614,7 @@ internal struct _OpenPeachRenderContext {
     var gridVStackDepth: Int = 0
     var inZStack: Bool = false
     var isInGlassEffect: Bool = false
+    var isInPresentedSheet: Bool = false
     let onInvalidate: @MainActor () -> Void
     var onSubtreeInvalidate: (@MainActor (StructuralID) -> Void)? = nil
     var isFullRender: Bool = true
@@ -1008,8 +1009,13 @@ extension Text: _OpenPeachPrimitiveRenderable {
         if !reused || label.numberOfLines != targetLines {
             label.numberOfLines = targetLines
         }
-        if !reused || abs(label._defaultLineSpacing - resolvedFont.defaultLineSpacing) > 1e-4 {
-            label._defaultLineSpacing = resolvedFont.defaultLineSpacing
+        let hasCjkScalar = content.unicodeScalars.contains { s in
+            let v = s.value
+            return (v >= 0x3000 && v <= 0x9FFF) || (v >= 0xAC00 && v <= 0xD7AF) || (v >= 0x3130 && v <= 0x318F)
+        }
+        let effectiveDefaultLineSpacing: CGFloat = (targetLines == 1 || hasCjkScalar) ? 0 : resolvedFont.defaultLineSpacing
+        if !reused || abs(label._defaultLineSpacing - effectiveDefaultLineSpacing) > 1e-4 {
+            label._defaultLineSpacing = effectiveDefaultLineSpacing
         }
 
         let hasRichRuns = (runs != nil && (runs?.count ?? 0) > 1) || (trackingValue != nil && trackingValue != 0)
@@ -1044,25 +1050,8 @@ extension Text: _OpenPeachPrimitiveRenderable {
                 label.text = content
             }
         }
-        let targetLineSpacing: CGFloat
-        if targetLines == 1 {
-            targetLineSpacing = 0
-        } else {
-            switch Int(resolvedFont.size.rounded()) {
-            case 12: targetLineSpacing = 1.68
-            case 13: targetLineSpacing = 2.49
-            case 15: targetLineSpacing = 2.00
-            case 16: targetLineSpacing = 1.91
-            case 17: targetLineSpacing = 1.71
-            case 20: targetLineSpacing = 1.13
-            case 22: targetLineSpacing = 1.75
-            case 28: targetLineSpacing = 0.59
-            case 34: targetLineSpacing = 0.43
-            default: targetLineSpacing = 0
-            }
-        }
-        if !reused || abs(label._openPeachLineSpacing - targetLineSpacing) > 1e-4 {
-            label._openPeachLineSpacing = targetLineSpacing
+        if !reused || abs(label._openPeachLineSpacing) > 1e-4 {
+            label._openPeachLineSpacing = 0
         }
 
         let fitLimit = CGSize(
@@ -1167,7 +1156,7 @@ extension Image: _OpenPeachPrimitiveRenderable {
         } else if isSystemSymbol {
             let pt = context.font.uiFont.pointSize
             if let s = uiImg?.size, s.width > 0 && s.height > 0 {
-                let sf = pt / 17.0
+                let sf: CGFloat = pt / 17.0
                 // SF Pro Display (>= 24pt) has a slightly taller capHeight ratio than SF Pro Text (17pt).
                 let displayHeightScale: CGFloat = pt >= 24.0 ? 1.008 : 1.0
                 let captionWidthScale: CGFloat = pt <= 12.0 ? 0.97 : 1.0
@@ -1370,7 +1359,7 @@ extension Divider: _OpenPeachPrimitiveRenderable {
         let hairH: CGFloat = 1.0 / max(1.0, UIScreen.main.scale)
         let divColor: UIColor = context.environment.colorScheme == .dark
             ? UIColor(white: 1.0, alpha: 0.22)
-            : UIColor(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0, alpha: 0.14)
+            : .separator
         let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
             let div = UIView(frame: CGRect(x: 0, y: 0, width: w, height: hairH))
             div.backgroundColor = divColor
@@ -1509,33 +1498,6 @@ private func _makeLayerLinearGradient(_ grad: LinearGradient, colorScheme: Color
         colors: grad.gradient.stops.map { $0.color.uiColor.resolvedColor(with: traits).cgColor },
         locations: grad.gradient.stops.map { $0.location }
     )
-}
-
-extension _OpenPeachLinearGradient: _OpenPeachPrimitiveRenderable {
-    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let size = CGSize(
-            width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
-            height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
-        )
-        let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
-            let view = UIView(frame: CGRect(origin: .zero, size: size))
-            view.backgroundColor = .clear
-            return view
-        }
-        if reused && (abs(v.bounds.size.width - size.width) > 1e-4 || abs(v.bounds.size.height - size.height) > 1e-4) {
-            v.frame = CGRect(origin: v.frame.origin, size: size)
-        }
-        if let payload = _makeLayerLinearGradient(self, colorScheme: context.environment.colorScheme) {
-            if v.layer.linearGradient != payload {
-                v.layer.linearGradient = payload
-            }
-            v.backgroundColor = .clear
-        } else {
-            v.layer.linearGradient = nil
-            v.backgroundColor = gradient.primaryColor.uiColor
-        }
-        return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
-    }
 }
 
 extension _StyledShapeView: _OpenPeachPrimitiveRenderable {
@@ -2343,7 +2305,7 @@ internal final class _SwiftUIListDataSource: UITableViewDataSource, UITableViewD
             let effectiveCardWidth = cardWidth > 0
                 ? cardWidth
                 : max(0, tableView.bounds.width - (tableView.style == .insetGrouped ? 32 : 0))
-            let availableW = max(0, effectiveCardWidth - insets.leading - insets.trailing + (tableView.style == .insetGrouped ? 0.33 : 0))
+            let availableW = max(0, effectiveCardWidth - insets.leading - insets.trailing)
             let rowW = row.expandsWidth ? availableW : min(row.size.width, availableW)
             let h = _rowHeight(for: row)
             let rowY: CGFloat = (insets.top + insets.bottom < 25)
@@ -2393,7 +2355,7 @@ extension _ListRowInsetsModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         var childCtx = context.child("listRowInsets")
         if let insets, context.inListOrForm, context.listCardWidth > 0 {
-            let availW = max(0, context.listCardWidth - insets.leading - insets.trailing + 0.33)
+            let availW = max(0, context.listCardWidth - insets.leading - insets.trailing)
             childCtx.proposedSize = CGSize(width: availW, height: context.proposedSize.height)
         }
         var node = _renderAnyView(content, context: childCtx)
@@ -2453,7 +2415,7 @@ private func _renderTableContainer<Content: View>(
         case .inset, .insetGrouped, .automatic: return 20
         }
     }()
-    let rowContentWidth = max(0, cardWidth - defaultRowHorizontalInset * 2 + (isInsetGroupedGeometry ? 0.67 : 0))
+    let rowContentWidth = max(0, cardWidth - defaultRowHorizontalInset * 2)
     var rowCtx = context.child(pathKey, proposedSize: CGSize(width: rowContentWidth, height: 52))
     rowCtx.inListOrForm = true
     rowCtx.listCardWidth = cardWidth
@@ -3061,15 +3023,15 @@ private func _buttonControlSizeMetrics(_ size: ControlSize) -> (fontSize: CGFloa
     // Measured iOS 27.2 SwiftUI Button metrics from packages/core/src/device-presets.ts
     switch size {
     case .mini:
-        return (15, 9.84, 4.83)
+        return (15, 10, 5)
     case .small:
-        return (15, 9.67, 4.83)
+        return (15, 10, 5)
     case .regular:
-        return (17, 11.49, 7)
+        return (17, 12, 7)
     case .large:
-        return (17, 19.67, 15)
+        return (17, 20, 15)
     case .extraLarge:
-        return (17, 19.84, 15)
+        return (17, 20, 15)
     }
 }
 
@@ -3099,7 +3061,7 @@ extension Button: _OpenPeachPrimitiveRenderable {
             labelCtx.multilineTextAlignment = .center
         }
         if controlSize != .regular || hasChrome {
-            if context.font == .body {
+            if context.font == .body && abs(metrics.fontSize - context.font.size) > 0.1 {
                 labelCtx.font = .system(size: metrics.fontSize, weight: .regular)
             }
         }
@@ -3123,7 +3085,7 @@ extension Button: _OpenPeachPrimitiveRenderable {
         }
 
         let labelNode = _renderAnyView(label, context: labelCtx)
-        var w = hasChrome ? (labelNode.size.width + padH * 2) : max(0, labelNode.size.width - 0.50)
+        var w = hasChrome ? (labelNode.size.width + padH * 2) : labelNode.size.width
         var h = labelNode.size.height + padV * 2
         if hasChrome && borderShape == .circle {
             let side = max(w, h)
@@ -3162,7 +3124,9 @@ extension Button: _OpenPeachPrimitiveRenderable {
                 } else {
                     bgColor = isDark
                         ? UIColor(white: 1.0, alpha: 0.14)
-                        : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.16)
+                        : (context.isInPresentedSheet
+                            ? UIColor(white: 1.0, alpha: 0.60)
+                            : UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 128.0 / 255.0, alpha: 0.16))
                 }
             } else {
                 bgColor = isDark
@@ -3805,6 +3769,11 @@ extension Picker: _OpenPeachPrimitiveRenderable {
                 lbl.text = opt.label
                 lbl.textAlignment = .center
                 lbl.font = .systemFont(ofSize: dist == 0 ? 21 : (dist == 1 ? 20.5 : 19.5), weight: .regular)
+                if dist > 0 {
+                    // Approximate UIPickerView cylindrical foreshortening along the Y axis.
+                    let cylScaleY: CGFloat = dist == 1 ? 0.94 : 0.80
+                    lbl.transform = CGAffineTransform(scaleX: 1.0, y: cylScaleY)
+                }
                 let baseColor: UIColor = isDark ? .white : .label
                 lbl.textColor = baseColor.withAlphaComponent(dist == 0 ? 1.0 : (dist == 1 ? 0.35 : 0.33))
                 _reconcileSubviews(of: row, desired: [lbl])
@@ -4984,22 +4953,16 @@ extension _GlassEffectModifierView: _OpenPeachPrimitiveRenderable {
         if abs(container.layer.backdropBlurSigma - sigma) > 1e-6 {
             container.layer.backdropBlurSigma = sigma
         }
-        let tint: CGColor?
-        if isDark && glass.tintColor == nil && glass.variant == .regular {
-            tint = UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.08).cgColor
-        } else {
-            tint = glass.resolvedBackdropTintColor?.cgColor
-        }
+        let isUntintedDarkRegular = isDark && glass.tintColor == nil && glass.variant == .regular && child.size.height >= 120
+        let tint: CGColor? = isUntintedDarkRegular
+            ? UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.08).cgColor
+            : glass.resolvedBackdropTintColor?.cgColor
         if container.layer.backdropTint != tint {
             container.layer.backdropTint = tint
         }
-        let spec = isDark ? 0.0 : glass.glassSpecularOpacity
+        let spec = isUntintedDarkRegular ? 0.0 : glass.glassSpecularOpacity
         if abs(container.layer.glassSpecularOpacity - spec) > 1e-6 {
             container.layer.glassSpecularOpacity = spec
-        }
-        if isDark {
-            container.layer.borderWidth = 0.0
-            container.layer.borderColor = nil
         }
         _applyBackdropShape(shape, to: container, size: child.size)
         _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
@@ -5080,6 +5043,7 @@ private func _renderPresentedSheetLayer<SheetContent: View>(
     // full height to read them, then again at the resting height when that is shorter.
     func renderSheet(height: CGFloat) -> (node: _RenderedNode, preferences: _PreferenceRenderSink) {
         var sheetCtx = context.child("sheet", proposedSize: CGSize(width: size.width, height: height))
+        sheetCtx.isInPresentedSheet = true
         sheetCtx.environment.dismiss = dismiss
         let preferences = _PreferenceRenderSink()
         sheetCtx.preferenceSink = preferences
@@ -5105,6 +5069,7 @@ private func _renderPresentedSheetLayer<SheetContent: View>(
         }
         let unscaledH = sheetScale > 0 ? (sheetHeight / sheetScale) : sheetHeight
         var sheetCtx = context.child("sheet", proposedSize: CGSize(width: size.width, height: unscaledH))
+        sheetCtx.isInPresentedSheet = true
         sheetCtx.environment.dismiss = dismiss
         let prefs2 = _PreferenceRenderSink()
         sheetCtx.preferenceSink = prefs2

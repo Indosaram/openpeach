@@ -27,7 +27,7 @@ import {
   type SceneNodeInput,
 } from '../../core/src/index';
 import { buildDeviceChromeOverlay, resolveSFSymbolPath } from '../../core/src/ios-chrome';
-import { CommitApplyError, SceneCommitApplier, type ResolvedImageSource } from '../../core/src/scene-commit';
+import { CommitApplyError, SceneCommitApplier, type ResolvedImage } from '../../core/src/scene-commit';
 import {
   CommitFormatError,
   OP_IMAGE_INFO,
@@ -1229,7 +1229,7 @@ export async function renderConformanceScreen(
     });
 
     const imageIdsByName = new Map<string, { id: number; width: number; height: number; scale: number }>();
-    const resolvedImagesById = new Map<number, ResolvedImageSource>();
+    const resolvedImagesById = new Map<number, ResolvedImage>();
     let nextImageId = 1;
     const applier = new SceneCommitApplier({
       resolveImage: (imageId) => resolvedImagesById.get(imageId),

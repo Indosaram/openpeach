@@ -124,17 +124,17 @@ public final class _OpenPeachFloatingTabBarView: UIView {
     /// Total bottom safe-area + floating bar height (pt).
     public static let barHeightPt: CGFloat = 83
     /// Distance from the platter's bottom edge to the bottom of the viewport (pt).
-    public static let platterBottomGapPt: CGFloat = 20.33
+    public static let platterBottomGapPt: CGFloat = 21
     /// Height of the floating Liquid Glass capsule platter (pt).
-    public static let platterHeightPt: CGFloat = 63.33
+    public static let platterHeightPt: CGFloat = 62
     /// Inset of the active selection capsule and tab buttons from platter edges (pt).
     public static let buttonInsetPt: CGFloat = 4
     /// Height of each tab button / active selection capsule (pt).
-    public static let buttonHeightPt: CGFloat = 55.33
+    public static let buttonHeightPt: CGFloat = 54
     /// Vertical center of the SF Symbol icon within each tab button (pt).
     public static let iconCenterYPt: CGFloat = 19.5
     /// Top offset of the tab title label within each tab button (pt).
-    public static let labelTopPt: CGFloat = 35.33
+    public static let labelTopPt: CGFloat = 35.0
     /// Tab title font size (pt).
     public static let labelFontSizePt: CGFloat = 10
 
@@ -179,6 +179,13 @@ public final class _OpenPeachFloatingTabBarView: UIView {
         self.tabTitles = entries.map { $0.title ?? "" }
         self.tabSystemImages = entries.map { $0.systemImage }
 
+        let isDark = (colorScheme == .dark)
+        let platterBottomGap: CGFloat = isDark ? 21 : 20.33
+        let platterHeight: CGFloat = isDark ? 62 : 63.33
+        let buttonHeight: CGFloat = isDark ? 54 : 55.33
+        let iconCenterY: CGFloat = isDark ? 19.5 : 20.33
+        let labelTop: CGFloat = isDark ? 35.0 : 35.33
+
         let maxPlatterW = max(88, viewportSize.width - 40)
         let platterWidth: CGFloat
         if count == 1 {
@@ -187,16 +194,16 @@ public final class _OpenPeachFloatingTabBarView: UIView {
             // Exact measured iOS 27.2 platter width for 2 items
             platterWidth = min(maxPlatterW, 188)
         } else {
-            platterWidth = min(maxPlatterW, max(188, CGFloat(count) * 89 + 7))
+            platterWidth = isDark
+                ? min(maxPlatterW, max(188, CGFloat(count) * 89 + 7))
+                : min(maxPlatterW, max(188, CGFloat(count) * 90 + 8))
         }
-        let platterHeight = Self.platterHeightPt
         let platterX = max(0, (viewportSize.width - platterWidth) / 2)
-        let platterY = max(0, viewportSize.height - Self.platterBottomGapPt - platterHeight)
+        let platterY = max(0, viewportSize.height - platterBottomGap - platterHeight)
 
-        _setFrameIfChanged(self, to: CGRect(x: 0, y: platterY, width: viewportSize.width, height: platterHeight + Self.platterBottomGapPt))
+        _setFrameIfChanged(self, to: CGRect(x: 0, y: platterY, width: viewportSize.width, height: platterHeight + platterBottomGap))
         _setFrameIfChanged(platterView, to: CGRect(x: platterX, y: 0, width: platterWidth, height: platterHeight))
         platterView.applyGlass(.regular, colorScheme: colorScheme, cornerRadius: platterHeight / 2, elevationShadow: true)
-        let isDark = (colorScheme == .dark)
         if isDark {
             platterView.layer.backdropTint = UIColor(white: 1.0, alpha: 0.20).cgColor
             platterView.layer.borderWidth = 0
@@ -204,12 +211,13 @@ public final class _OpenPeachFloatingTabBarView: UIView {
         }
 
         let inset = Self.buttonInsetPt
-        let horizontalInset: CGFloat = (count == 3) ? 8.33 : inset
+        let horizontalInset: CGFloat = (count == 3) ? 8.33 : (count >= 4 ? 12 : inset)
         let innerWidth = max(0, platterWidth - 2 * horizontalInset)
         let slotWidth = innerWidth / CGFloat(count)
-        let buttonHeight = Self.buttonHeightPt
 
-        let capsuleWidth = count >= 3 ? min(platterWidth - 2 * inset, slotWidth + 9) : slotWidth
+        let capsuleWidth = count == 3
+            ? min(platterWidth - 2 * inset, slotWidth + 9)
+            : (count >= 4 ? min(platterWidth - 2 * inset, slotWidth + (horizontalInset - inset) * 2) : slotWidth)
         let capsuleX: CGFloat
         if clampedActive == 0 {
             capsuleX = inset
@@ -290,7 +298,7 @@ public final class _OpenPeachFloatingTabBarView: UIView {
                     iconH = 24
                 }
                 let iconY: CGFloat = (entry.title?.isEmpty == false)
-                    ? (Self.iconCenterYPt - iconH / 2)
+                    ? (iconCenterY - iconH / 2)
                     : ((buttonHeight - iconH) / 2)
                 _setFrameIfChanged(iv, to: CGRect(
                     x: ((slotWidth - iconW) / 2 * 3).rounded() / 3,
@@ -312,7 +320,7 @@ public final class _OpenPeachFloatingTabBarView: UIView {
                 lbl.textAlignment = .center
                 lbl.numberOfLines = 1
                 let lblY: CGFloat = (entry.systemImage?.isEmpty == false)
-                    ? Self.labelTopPt
+                    ? labelTop
                     : ((buttonHeight - 13) / 2)
                 _setFrameIfChanged(lbl, to: CGRect(
                     x: 2,
