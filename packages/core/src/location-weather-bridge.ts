@@ -424,6 +424,7 @@ export interface SwiftWasmLocationWeatherBridge {
   locationQuery(req: LocationQueryRequest): LocationQueryResponse;
   weatherQuery(req: WeatherQueryRequest): WeatherQueryResponse;
   setLocationOverride?(location: { latitude: number; longitude: number; altitude?: number }): void;
+  clearLocationOverride?(): void;
   setAuthorizationStatus?(status: LocationAuthorizationStatus): void;
   setWeatherFixture?(presetId: LocationPresetId, fixture: WeatherFixturePayload): void;
 }
@@ -486,7 +487,7 @@ export function createLocationWeatherBridge(
   if (options.weatherFixtures) {
     for (const [key, value] of Object.entries(options.weatherFixtures)) {
       if (value) {
-        fixtureOverrides.set(key as LocationPresetId, value);
+        fixtureOverrides.set(key as LocationPresetId, structuredClone(value));
       }
     }
   }
@@ -504,12 +505,22 @@ export function createLocationWeatherBridge(
       };
     },
 
+    clearLocationOverride() {
+      currentLocation = {
+        latitude: initialPreset.latitude,
+        longitude: initialPreset.longitude,
+        altitude: initialPreset.altitude,
+        horizontalAccuracy: initialPreset.horizontalAccuracy,
+        verticalAccuracy: initialPreset.verticalAccuracy,
+      };
+    },
+
     setAuthorizationStatus(status) {
       authorizationStatus = status;
     },
 
     setWeatherFixture(presetId, fixture) {
-      fixtureOverrides.set(presetId, fixture);
+      fixtureOverrides.set(presetId, structuredClone(fixture));
     },
 
     locationQuery(req: LocationQueryRequest): LocationQueryResponse {
@@ -608,13 +619,13 @@ export function createLocationWeatherBridge(
           ok: true,
           contractVersion: LOCATION_WEATHER_CONTRACT_VERSION,
           weather: {
-            ...fixture,
+            ...structuredClone(fixture),
             latitude: validLat,
             longitude: validLng,
           },
         };
       }
-      const fallback = DEFAULT_WEATHER_FIXTURES.cupertino;
+      const fallback = structuredClone(DEFAULT_WEATHER_FIXTURES.cupertino);
       return {
         ok: true,
         contractVersion: LOCATION_WEATHER_CONTRACT_VERSION,
@@ -676,11 +687,14 @@ export function createMockBusLocationWeatherBridge(
         longitude: loc.longitude,
         altitude: loc.altitude ?? 0,
       });
+    } else {
+      inner.clearLocationOverride?.();
     }
   };
 
   return {
     setLocationOverride: inner.setLocationOverride,
+    clearLocationOverride: inner.clearLocationOverride,
     setAuthorizationStatus: inner.setAuthorizationStatus,
     setWeatherFixture: inner.setWeatherFixture,
 

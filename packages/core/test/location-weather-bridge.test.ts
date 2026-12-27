@@ -218,4 +218,116 @@ describe('CoreLocation / WeatherKit host-bridge contract', () => {
     expect(recorded.length).toBe(3);
     expect(LOCATION_PRESETS.map((p) => p.id)).toEqual(['tokyo', 'seoul', 'cupertino']);
   });
+
+  test('STALE-1 regression: clearing MockBridgeBus GPS override to null reverts to default Tokyo preset', () => {
+    let mockLocation: { latitude: number; longitude: number; altitude?: number } | null = {
+      latitude: 37.5634,
+      longitude: 127.0369,
+      altitude: 24,
+    };
+    const mockBus: MockBridgeBusLocationAdapter = {
+      getLocationOverride: () => mockLocation,
+      getPermission: () => 'granted',
+    };
+
+    const bridge = createMockBusLocationWeatherBridge(mockBus);
+
+    // Override active -> Seoul
+    const overridden = bridge.locationQuery({ op: 'current' });
+    expect(overridden.ok).toBe(true);
+    if (overridden.ok) {
+      expect(overridden.location?.latitude).toBe(37.5634);
+      expect(overridden.location?.longitude).toBe(127.0369);
+    }
+
+    // Clear override to null -> reverts to default Tokyo preset
+    mockLocation = null;
+    const reverted = bridge.locationQuery({ op: 'current' });
+    expect(reverted.ok).toBe(true);
+    const tokyoPreset = LOCATION_PRESETS.find((p) => p.id === 'tokyo')!;
+    if (reverted.ok) {
+      expect(reverted.location?.latitude).toBe(tokyoPreset.latitude);
+      expect(reverted.location?.longitude).toBe(tokyoPreset.longitude);
+      expect(reverted.location?.altitude).toBe(tokyoPreset.altitude);
+    }
+
+    // Subsequent default weather query also reflects Tokyo preset
+    const weatherAfterClear = bridge.weatherQuery({ op: 'weather' });
+    expect(weatherAfterClear.ok).toBe(true);
+    if (weatherAfterClear.ok) {
+      expect(weatherAfterClear.weather.presetId).toBe('tokyo');
+    }
+  });
+
+  test('STALE-2 regression: mutating weatherQuery response or setWeatherFixture input does not poison fixtures', () => {
+    const originalTokyoTemp = DEFAULT_WEATHER_FIXTURES.tokyo.currentWeather.temperatureC;
+    const originalCupertinoTemp = DEFAULT_WEATHER_FIXTURES.cupertino.currentWeather.temperatureC;
+
+    const bridge1 = createLocationWeatherBridge({ defaultPreset: 'tokyo' });
+    const first = bridge1.weatherQuery({
+      op: 'weather',
+      latitude: 35.6940,
+      longitude: 139.7536,
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+
+    // Mutate nested fields on the returned response
+    first.weather.currentWeather.temperatureC = -999;
+    first.weather.hourlyForecast[0].temperatureC = -888;
+    first.weather.dailyForecast[0].highTemperatureC = -777;
+    first.weather.attribution.provider = 'POISONED';
+
+    // Subsequent query on same bridge and fresh bridge must remain unpoisoned
+    const second = bridge1.weatherQuery({
+      op: 'weather',
+      latitude: 35.6940,
+      longitude: 139.7536,
+    });
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.weather.currentWeather.temperatureC).toBe(originalTokyoTemp);
+      expect(second.weather.attribution.provider).not.toBe('POISONED');
+    }
+
+    const bridge2 = createLocationWeatherBridge({ defaultPreset: 'tokyo' });
+    const fresh = bridge2.weatherQuery({
+      op: 'weather',
+      latitude: 35.6940,
+      longitude: 139.7536,
+    });
+    expect(fresh.ok).toBe(true);
+    if (fresh.ok) {
+      expect(fresh.weather.currentWeather.temperatureC).toBe(originalTokyoTemp);
+    }
+    expect(DEFAULT_WEATHER_FIXTURES.tokyo.currentWeather.temperatureC).toBe(originalTokyoTemp);
+
+    // Fallback (custom coordinates far from presets) must also be deep-cloned
+    const fallback1 = bridge1.weatherQuery({ op: 'weather', latitude: 0, longitude: 0 });
+    expect(fallback1.ok).toBe(true);
+    if (fallback1.ok) {
+      fallback1.weather.currentWeather.temperatureC = -999;
+    }
+    const fallback2 = bridge1.weatherQuery({ op: 'weather', latitude: 0, longitude: 0 });
+    expect(fallback2.ok).toBe(true);
+    if (fallback2.ok) {
+      expect(fallback2.weather.currentWeather.temperatureC).toBe(originalCupertinoTemp);
+    }
+
+    // Mutating the caller's object after setWeatherFixture must not poison stored override
+    const customFixture = structuredClone(DEFAULT_WEATHER_FIXTURES.seoul);
+    customFixture.currentWeather.temperatureC = 15;
+    bridge1.setWeatherFixture?.('seoul', customFixture);
+    customFixture.currentWeather.temperatureC = -999;
+
+    const seoulRes = bridge1.weatherQuery({
+      op: 'weather',
+      latitude: 37.5634,
+      longitude: 127.0369,
+    });
+    expect(seoulRes.ok).toBe(true);
+    if (seoulRes.ok) {
+      expect(seoulRes.weather.currentWeather.temperatureC).toBe(15);
+    }
+  });
 });
