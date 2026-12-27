@@ -522,6 +522,10 @@ export interface CoreTextSpan {
   start: number;
   length: number;
   fontWeight: number;
+  colorR?: number;
+  colorG?: number;
+  colorB?: number;
+  colorA?: number;
 }
 
 export interface CoreTextRasterizeParams {
@@ -542,9 +546,28 @@ export interface CoreTextRasterizeParams {
   maxLines?: number;
   isMonospace?: boolean;
   isRounded?: boolean;
+  isMonospacedDigit?: boolean;
   /** Optional custom TTF/OTF family name registered via `registerCustomFontWithCoreText`. */
   customFontFamily?: string;
   spans?: CoreTextSpan[];
+}
+
+export interface CoreTextMeasureParams {
+  text: string;
+  maxWidthPt: number;
+  fontSize: number;
+  fontWeight: number;
+  letterSpacing?: number;
+  maxLines?: number;
+  isMonospace?: boolean;
+  isRounded?: boolean;
+  isMonospacedDigit?: boolean;
+  spans?: CoreTextSpan[];
+}
+
+export interface CoreTextMeasuredResult {
+  width: number;
+  lineCount: number;
 }
 
 export interface CoreTextRasterizedBitmap {
@@ -742,6 +765,133 @@ static NSFontWeight opMapFontWeight(int w) {
     return NSFontWeightBlack;
 }
 
+static NSFont *opCreateSystemFont(double fontSize, int fontWeight, int isMonospace, int fontFlags) {
+    NSFontWeight nsWeight = opMapFontWeight(fontWeight);
+    int isRounded = (fontFlags & 1) != 0;
+    int isMonospacedDigit = (fontFlags & 2) != 0;
+    if (isMonospace) {
+        return [NSFont monospacedSystemFontOfSize:(CGFloat)fontSize weight:nsWeight];
+    }
+    if (isMonospacedDigit) {
+        return [NSFont monospacedDigitSystemFontOfSize:(CGFloat)fontSize weight:nsWeight];
+    }
+    NSFont *sysFont = [NSFont systemFontOfSize:(CGFloat)fontSize weight:nsWeight];
+    if (isRounded && sysFont) {
+        NSFontDescriptor *desc = [sysFont.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
+        if (desc) {
+            NSFont *rounded = [NSFont fontWithDescriptor:desc size:(CGFloat)fontSize];
+            if (rounded) sysFont = rounded;
+        }
+    }
+    return sysFont;
+}
+
+int op_measure_coretext(
+    const char *utf8Text,
+    int textLen,
+    double maxWidthPt,
+    double fontSize,
+    int fontWeight,
+    double letterSpacing,
+    int useCustomTracking,
+    int maxLines,
+    int isMonospace,
+    int fontFlags,
+    const int *spanTriples,
+    int spanCount,
+    double *outWidthPt,
+    int *outLineCount
+) {
+    @autoreleasepool {
+        if (!utf8Text || textLen <= 0 || !outWidthPt || !outLineCount) return -1;
+        NSString *str = [[NSString alloc] initWithBytes:utf8Text length:(NSUInteger)textLen encoding:NSUTF8StringEncoding];
+        if (!str) return -2;
+        NSFont *sysFont = opCreateSystemFont(fontSize, fontWeight, isMonospace, fontFlags);
+        if (!sysFont) return -3;
+        NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+            (id)sysFont, (id)kCTFontAttributeName,
+            nil];
+        if (useCustomTracking) {
+            attrs[NSKernAttributeName] = @(letterSpacing);
+        }
+        NSMutableAttributedString *attrStr = [[NSMutableAttributedString alloc] initWithString:str attributes:attrs];
+        if (spanTriples && spanCount > 0) {
+            NSUInteger strLen = [str length];
+            for (int si = 0; si < spanCount; si++) {
+                int sStart = spanTriples[si * 3];
+                int sLen = spanTriples[si * 3 + 1];
+                int sWeight = spanTriples[si * 3 + 2];
+                if (sStart < 0 || sLen <= 0 || (NSUInteger)(sStart + sLen) > strLen) continue;
+                if (sWeight == fontWeight) continue;
+                NSFont *spanFont = opCreateSystemFont(fontSize, sWeight, isMonospace, fontFlags);
+                if (spanFont) {
+                    [attrStr addAttribute:(id)kCTFontAttributeName value:spanFont range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
+                }
+            }
+        }
+        CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
+        double wrapW = (maxWidthPt > 0.0 && maxWidthPt < 1e5) ? maxWidthPt : 1e5;
+        CGPathRef path = CGPathCreateWithRect(CGRectMake(0, 0, (CGFloat)wrapW, 1e5), NULL);
+        CTFrameRef frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), path, NULL);
+        CFArrayRef lines = CTFrameGetLines(frame);
+        CFIndex lineCount = CFArrayGetCount(lines);
+        CFIndex effectiveCount = (maxLines > 0 && lineCount > maxLines) ? maxLines : lineCount;
+        NSMutableArray *measLines = [NSMutableArray arrayWithCapacity:(NSUInteger)effectiveCount];
+        for (CFIndex i = 0; i < effectiveCount; i++) {
+            [measLines addObject:(__bridge id)CFArrayGetValueAtIndex(lines, i)];
+        }
+        if (effectiveCount == 2 && maxLines != 1 && effectiveCount == lineCount) {
+            CTLineRef prevLine = (__bridge CTLineRef)measLines[(NSUInteger)(effectiveCount - 2)];
+            CTLineRef lastLine = (__bridge CTLineRef)measLines[(NSUInteger)(effectiveCount - 1)];
+            CFRange prevRange = CTLineGetStringRange(prevLine);
+            CFRange lastRange = CTLineGetStringRange(lastLine);
+            NSString *prevStr = [str substringWithRange:NSMakeRange((NSUInteger)prevRange.location, (NSUInteger)prevRange.length)];
+            NSString *lastStr = [[str substringWithRange:NSMakeRange((NSUInteger)lastRange.location, (NSUInteger)lastRange.length)]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            BOOL prevEndsNewline = [prevStr hasSuffix:@"\\n"];
+            BOOL lastIsSingleWord = ([lastStr length] > 0) && ([lastStr rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]].location == NSNotFound);
+            if (!prevEndsNewline && lastIsSingleWord) {
+                NSString *prevTrim = [prevStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                NSRange lastSpace = [prevTrim rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet] options:NSBackwardsSearch];
+                if (lastSpace.location != NSNotFound && lastSpace.location > 0) {
+                    NSUInteger splitOffset = (NSUInteger)prevRange.location + lastSpace.location + 1;
+                    NSUInteger newPrevLen = lastSpace.location;
+                    NSUInteger newLastLen = (NSUInteger)(lastRange.location + lastRange.length) - splitOffset;
+                    NSAttributedString *candLastAttr = [attrStr attributedSubstringFromRange:NSMakeRange(splitOffset, newLastLen)];
+                    CTLineRef candLast = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)candLastAttr);
+                    if (candLast) {
+                        CGFloat cAsc = 0, cDesc = 0, cLead = 0;
+                        double candLastW = CTLineGetTypographicBounds(candLast, &cAsc, &cDesc, &cLead) - CTLineGetTrailingWhitespaceWidth(candLast);
+                        if (candLastW <= wrapW + 0.5) {
+                            NSAttributedString *candPrevAttr = [attrStr attributedSubstringFromRange:NSMakeRange((NSUInteger)prevRange.location, newPrevLen)];
+                            CTLineRef candPrev = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)candPrevAttr);
+                            if (candPrev) {
+                                measLines[(NSUInteger)(effectiveCount - 2)] = (__bridge_transfer id)candPrev;
+                                measLines[(NSUInteger)(effectiveCount - 1)] = (__bridge_transfer id)candLast;
+                                candLast = NULL;
+                            }
+                        }
+                        if (candLast) CFRelease(candLast);
+                    }
+                }
+            }
+        }
+        double maxLineW = 0.0;
+        for (CFIndex i = 0; i < effectiveCount; i++) {
+            CTLineRef line = (__bridge CTLineRef)measLines[(NSUInteger)i];
+            CGFloat asc = 0, desc = 0, lead = 0;
+            double lw = CTLineGetTypographicBounds(line, &asc, &desc, &lead) - CTLineGetTrailingWhitespaceWidth(line);
+            if (lw > maxLineW) maxLineW = lw;
+        }
+        *outWidthPt = maxLineW;
+        *outLineCount = (int)(effectiveCount > 0 ? effectiveCount : 1);
+        CFRelease(frame);
+        CGPathRelease(path);
+        CFRelease(framesetter);
+        return 0;
+    }
+}
+
 int op_rasterize_coretext(
     const char *utf8Text,
     int textLen,
@@ -762,6 +912,7 @@ int op_rasterize_coretext(
     const char *customFontFamily,
     int customFontFamilyLen,
     const int *spanTriples,
+    const double *spanColors,
     int spanCount,
     int *outUsedCustomFont,
     uint8_t *outRgba,
@@ -784,19 +935,7 @@ int op_rasterize_coretext(
 
         NSFont *sysFont = nil;
         if (!usedCustom) {
-            NSFontWeight nsWeight = opMapFontWeight(fontWeight);
-            if (isMonospace) {
-                sysFont = [NSFont monospacedSystemFontOfSize:(CGFloat)fontSize weight:nsWeight];
-            } else {
-                sysFont = [NSFont systemFontOfSize:(CGFloat)fontSize weight:nsWeight];
-                if (isRounded && sysFont) {
-                    NSFontDescriptor *desc = [sysFont.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
-                    if (desc) {
-                        NSFont *rounded = [NSFont fontWithDescriptor:desc size:(CGFloat)fontSize];
-                        if (rounded) sysFont = rounded;
-                    }
-                }
-            }
+            sysFont = opCreateSystemFont(fontSize, fontWeight, isMonospace, isRounded);
             if (!sysFont) return -3;
         }
 
@@ -821,30 +960,32 @@ int op_rasterize_coretext(
                 int sLen = spanTriples[si * 3 + 1];
                 int sWeight = spanTriples[si * 3 + 2];
                 if (sStart < 0 || sLen <= 0 || (NSUInteger)(sStart + sLen) > strLen) continue;
-                if (sWeight == fontWeight) continue;
-                if (usedCustom) {
-                    CTFontRef spanCustom = opCreateCustomCTFont(customKey, fontSize, sWeight);
-                    if (spanCustom) {
-                        [attrStr addAttribute:(id)kCTFontAttributeName value:(__bridge id)spanCustom range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
-                        CFRelease(spanCustom);
-                    }
-                } else {
-                    NSFontWeight spanNsWeight = opMapFontWeight(sWeight);
-                    NSFont *spanFont = nil;
-                    if (isMonospace) {
-                        spanFont = [NSFont monospacedSystemFontOfSize:(CGFloat)fontSize weight:spanNsWeight];
+                NSRange sRange = NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen);
+                if (sWeight != fontWeight) {
+                    if (usedCustom) {
+                        CTFontRef spanCustom = opCreateCustomCTFont(customKey, fontSize, sWeight);
+                        if (spanCustom) {
+                            [attrStr addAttribute:(id)kCTFontAttributeName value:(__bridge id)spanCustom range:sRange];
+                            CFRelease(spanCustom);
+                        }
                     } else {
-                        spanFont = [NSFont systemFontOfSize:(CGFloat)fontSize weight:spanNsWeight];
-                        if (isRounded && spanFont) {
-                            NSFontDescriptor *desc = [spanFont.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
-                            if (desc) {
-                                NSFont *rounded = [NSFont fontWithDescriptor:desc size:(CGFloat)fontSize];
-                                if (rounded) spanFont = rounded;
-                            }
+                        NSFont *spanFont = opCreateSystemFont(fontSize, sWeight, isMonospace, isRounded);
+                        if (spanFont) {
+                            [attrStr addAttribute:(id)kCTFontAttributeName value:spanFont range:sRange];
                         }
                     }
-                    if (spanFont) {
-                        [attrStr addAttribute:(id)kCTFontAttributeName value:spanFont range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
+                }
+                if (spanColors && spanColors[si * 4] >= 0.0) {
+                    CGFloat sComps[4] = {
+                        (CGFloat)spanColors[si * 4],
+                        (CGFloat)spanColors[si * 4 + 1],
+                        (CGFloat)spanColors[si * 4 + 2],
+                        (CGFloat)spanColors[si * 4 + 3]
+                    };
+                    CGColorRef sCgColor = CGColorCreate(cs, sComps);
+                    if (sCgColor) {
+                        [attrStr addAttribute:(id)kCTForegroundColorAttributeName value:(__bridge id)sCgColor range:sRange];
+                        CGColorRelease(sCgColor);
                     }
                 }
             }
@@ -876,6 +1017,49 @@ int op_rasterize_coretext(
             CFIndex lineCount = CFArrayGetCount(lines);
             CFIndex drawCount = (maxLines > 0 && lineCount > maxLines) ? maxLines : lineCount;
 
+            // iOS 14+ SwiftUI uses NSLineBreakStrategyPushOut by default: if the final line is a single
+            // orphan word (no internal spaces), pull the last word from the previous line when it fits.
+            NSMutableArray *drawLines = [NSMutableArray arrayWithCapacity:(NSUInteger)drawCount];
+            for (CFIndex i = 0; i < drawCount; i++) {
+                [drawLines addObject:(__bridge id)CFArrayGetValueAtIndex(lines, i)];
+            }
+            if (drawCount == 2 && maxLines != 1 && drawCount == lineCount) {
+                CTLineRef prevLine = (__bridge CTLineRef)drawLines[(NSUInteger)(drawCount - 2)];
+                CTLineRef lastLine = (__bridge CTLineRef)drawLines[(NSUInteger)(drawCount - 1)];
+                CFRange prevRange = CTLineGetStringRange(prevLine);
+                CFRange lastRange = CTLineGetStringRange(lastLine);
+                NSString *prevStr = [str substringWithRange:NSMakeRange((NSUInteger)prevRange.location, (NSUInteger)prevRange.length)];
+                NSString *lastStr = [[str substringWithRange:NSMakeRange((NSUInteger)lastRange.location, (NSUInteger)lastRange.length)]
+                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                BOOL prevEndsNewline = [prevStr hasSuffix:@"\\n"];
+                BOOL lastIsSingleWord = ([lastStr length] > 0) && ([lastStr rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet]].location == NSNotFound);
+                if (!prevEndsNewline && lastIsSingleWord) {
+                    NSString *prevTrim = [prevStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    NSRange lastSpace = [prevTrim rangeOfCharacterFromSet:[NSCharacterSet whitespaceCharacterSet] options:NSBackwardsSearch];
+                    if (lastSpace.location != NSNotFound && lastSpace.location > 0) {
+                        NSUInteger splitOffset = (NSUInteger)prevRange.location + lastSpace.location + 1;
+                        NSUInteger newPrevLen = lastSpace.location;
+                        NSUInteger newLastLen = (NSUInteger)(lastRange.location + lastRange.length) - splitOffset;
+                        NSAttributedString *candLastAttr = [attrStr attributedSubstringFromRange:NSMakeRange(splitOffset, newLastLen)];
+                        CTLineRef candLast = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)candLastAttr);
+                        if (candLast) {
+                            CGFloat cAsc = 0, cDesc = 0, cLead = 0;
+                            double candLastW = CTLineGetTypographicBounds(candLast, &cAsc, &cDesc, &cLead) - CTLineGetTrailingWhitespaceWidth(candLast);
+                            if (candLastW <= frameW + 0.5) {
+                                NSAttributedString *candPrevAttr = [attrStr attributedSubstringFromRange:NSMakeRange((NSUInteger)prevRange.location, newPrevLen)];
+                                CTLineRef candPrev = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)candPrevAttr);
+                                if (candPrev) {
+                                    drawLines[(NSUInteger)(drawCount - 2)] = (__bridge_transfer id)candPrev;
+                                    drawLines[(NSUInteger)(drawCount - 1)] = (__bridge_transfer id)candLast;
+                                    candLast = NULL;
+                                }
+                            }
+                            if (candLast) CFRelease(candLast);
+                        }
+                    }
+                }
+            }
+
             double topY = (double)pxH / scale;
             double fontAscent = usedCustom ? (double)CTFontGetAscent(customCtFont) : (double)sysFont.ascender;
             double fontDescent = usedCustom ? (double)CTFontGetDescent(customCtFont) : (double)(-sysFont.descender);
@@ -885,21 +1069,31 @@ int op_rasterize_coretext(
             double metricAscent = usedCustom ? fontAscent : (fontSize * OP_IOS_SF_ASCENDER / OP_IOS_SF_UNITS_PER_EM);
             double metricDescent = usedCustom ? fontDescent : (fontSize * OP_IOS_SF_DESCENDER / OP_IOS_SF_UNITS_PER_EM);
             double metricLineH = usedCustom ? natLineH : (metricAscent + metricDescent);
-            double extraSpacing = (lineSpacing > 0.0) ? lineSpacing : ((lineHeight < 0.0) ? (-lineHeight) : 0.0);
-            double step = ((lineHeight > 0.0) ? lineHeight : natLineH) + extraSpacing;
-            double lineHeightBaseline = (lineHeight >= metricLineH)
-                ? (lineHeight + metricAscent - metricDescent) / 2.0
-                : lineHeight - metricDescent;
+            double iosBoxLineH = usedCustom ? natLineH : (ceil(metricLineH * scale) / scale);
+            double explicitLineH = (lineHeight > 0.0) ? lineHeight : 0.0;
+            double extraLineSpacing = (lineSpacing > 0.0) ? lineSpacing : ((lineHeight < 0.0) ? (-lineHeight) : 0.0);
+            BOOL isSyntheticDefaultLH = (!usedCustom && explicitLineH > 0.0 && fabs(explicitLineH - fontSize * 1.19) < 0.05);
+            double defaultMultiStep = (!usedCustom && extraLineSpacing > 0.0)
+                ? (metricLineH + extraLineSpacing)
+                : ((!usedCustom && fabs(fontSize - 12.0) < 0.1) ? 16.0 : iosBoxLineH);
+            double step = (explicitLineH > 0.0)
+                ? (isSyntheticDefaultLH ? defaultMultiStep : explicitLineH)
+                : (extraLineSpacing > 0.0 ? (metricLineH + extraLineSpacing) : natLineH);
+            double lineHeightBaseline = isSyntheticDefaultLH
+                ? metricAscent
+                : ((explicitLineH >= metricLineH)
+                    ? (explicitLineH + metricAscent - metricDescent) / 2.0
+                    : explicitLineH - metricDescent);
 
             for (CFIndex i = 0; i < drawCount; i++) {
-                CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(lines, i);
+                CTLineRef line = (__bridge CTLineRef)drawLines[(NSUInteger)i];
                 CGFloat lAsc = 0, lDesc = 0, lLead = 0;
                 double lineW = CTLineGetTypographicBounds(line, &lAsc, &lDesc, &lLead);
                 double useAsc = lAsc > fontAscent ? (double)lAsc : fontAscent;
-                double firstBaseline = (lineHeight > 0.0)
-                    ? ((!usedCustom && fontSize >= 12.0 && fontSize <= 14.0 && lineHeight <= metricLineH) ? (lineHeightBaseline - 1.0 / scale) : lineHeightBaseline)
-                    : ((!usedCustom && fontSize >= 12.0 && fontSize <= 33.0) ? (useAsc - ((fontSize >= 14.5 && fontSize <= 16.5) ? 1.5 : 1.0) / scale) : useAsc);
-                double baselineFromTop = firstBaseline + (double)i * step;
+                double firstBaseline = (explicitLineH > 0.0)
+                    ? ((!usedCustom && !isSyntheticDefaultLH && fontSize >= 12.0 && fontSize <= 14.0 && explicitLineH <= metricLineH) ? (lineHeightBaseline - 1.0 / scale) : lineHeightBaseline)
+                    : ((!usedCustom && fontSize >= 11.0 && fontSize <= 33.0) ? (useAsc - 1.0 / scale) : useAsc);
+                double baselineFromTop = round((firstBaseline + (double)i * step) * scale) / scale;
                 double cgY = topY - baselineFromTop;
                 double cgX = 0.0;
                 if (textAlign == 1) cgX = fmax(0.0, (widthPt - lineW) / 2.0);
@@ -921,6 +1115,23 @@ int op_rasterize_coretext(
     }
 }
 `;
+
+type CoreTextMeasureFn = (
+  utf8Text: FfiPtr,
+  textLen: number,
+  maxWidthPt: number,
+  fontSize: number,
+  fontWeight: number,
+  letterSpacing: number,
+  useCustomTracking: number,
+  maxLines: number,
+  isMonospace: number,
+  fontFlags: number,
+  spanTriples: FfiPtr,
+  spanCount: number,
+  outWidthPt: FfiPtr,
+  outLineCount: FfiPtr
+) => number;
 
 type CoreTextFn = (
   utf8Text: FfiPtr,
@@ -945,6 +1156,7 @@ type CoreTextFn = (
   customFontFamily: FfiPtr,
   customFontFamilyLen: number,
   spanTriples: FfiPtr,
+  spanColors: FfiPtr,
   spanCount: number,
   outUsedCustomFont: FfiPtr,
   outRgba: FfiPtr,
@@ -962,6 +1174,7 @@ type CoreTextHasFontFn = (familyName: FfiPtr, familyLen: number) => number;
 type CoreTextClearFontsFn = () => void;
 
 interface CoreTextLibrarySymbols {
+  measure: CoreTextMeasureFn;
   rasterize: CoreTextFn;
   registerFont: CoreTextRegisterFontFn;
   hasFont: CoreTextHasFontFn;
@@ -1047,6 +1260,25 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
         args: [],
         returns: FFIType.void,
       },
+      op_measure_coretext: {
+        args: [
+          FFIType.ptr,
+          FFIType.i32,
+          FFIType.f64,
+          FFIType.f64,
+          FFIType.i32,
+          FFIType.f64,
+          FFIType.i32,
+          FFIType.i32,
+          FFIType.i32,
+          FFIType.i32,
+          FFIType.ptr,
+          FFIType.i32,
+          FFIType.ptr,
+          FFIType.ptr,
+        ],
+        returns: FFIType.i32,
+      },
       op_rasterize_coretext: {
         args: [
           FFIType.ptr,
@@ -1071,6 +1303,7 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
           FFIType.ptr,
           FFIType.i32,
           FFIType.ptr,
+          FFIType.ptr,
           FFIType.i32,
           FFIType.ptr,
           FFIType.ptr,
@@ -1080,6 +1313,7 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
       },
     });
     coreTextSyms = {
+      measure: lib.symbols.op_measure_coretext as unknown as CoreTextMeasureFn,
       rasterize: lib.symbols.op_rasterize_coretext as unknown as CoreTextFn,
       registerFont: lib.symbols.op_register_coretext_font as unknown as CoreTextRegisterFontFn,
       hasFont: lib.symbols.op_has_coretext_font as unknown as CoreTextHasFontFn,
@@ -1161,6 +1395,51 @@ export function clearCoreTextCustomFonts(): void {
   }
 }
 
+export function measureTextWithCoreText(
+  params: CoreTextMeasureParams
+): CoreTextMeasuredResult | null {
+  const syms = ensureCoreTextSyms();
+  if (!syms || !bunFfiModule || !params.text || params.fontSize <= 0) {
+    return null;
+  }
+  const utf8 = textEncoder.encode(params.text);
+  if (utf8.byteLength === 0) return null;
+  const useCustomTracking =
+    typeof params.letterSpacing === 'number' && Number.isFinite(params.letterSpacing) ? 1 : 0;
+  const validSpans = Array.isArray(params.spans) && params.spans.length > 0 ? params.spans : [];
+  const spanTriples = new Int32Array(Math.max(1, validSpans.length * 3));
+  for (let i = 0; i < validSpans.length; i++) {
+    const sp = validSpans[i]!;
+    spanTriples[i * 3] = Math.max(0, Math.floor(sp.start));
+    spanTriples[i * 3 + 1] = Math.max(0, Math.floor(sp.length));
+    spanTriples[i * 3 + 2] = Math.round(sp.fontWeight);
+  }
+  const fontFlags = (params.isRounded ? 1 : 0) | (params.isMonospacedDigit ? 2 : 0);
+  const outWidth = new Float64Array(1);
+  const outLineCount = new Int32Array(1);
+  const rc = syms.measure(
+    bunFfiModule.ptr(utf8),
+    utf8.byteLength,
+    Number.isFinite(params.maxWidthPt) && params.maxWidthPt > 0 ? params.maxWidthPt : 1e5,
+    params.fontSize,
+    Math.round(params.fontWeight),
+    useCustomTracking ? params.letterSpacing! : 0,
+    useCustomTracking,
+    typeof params.maxLines === 'number' && params.maxLines > 0 ? Math.floor(params.maxLines) : 0,
+    params.isMonospace ? 1 : 0,
+    fontFlags,
+    bunFfiModule.ptr(spanTriples),
+    validSpans.length,
+    bunFfiModule.ptr(outWidth),
+    bunFfiModule.ptr(outLineCount)
+  );
+  if (rc !== 0) return null;
+  return {
+    width: outWidth[0] ?? 0,
+    lineCount: Math.max(1, outLineCount[0] ?? 1),
+  };
+}
+
 export function rasterizeTextWithCoreText(
   params: CoreTextRasterizeParams
 ): CoreTextRasterizedBitmap | null {
@@ -1189,11 +1468,24 @@ export function rasterizeTextWithCoreText(
   const validSpans =
     Array.isArray(params.spans) && params.spans.length > 0 ? params.spans : [];
   const spanTriples = new Int32Array(Math.max(1, validSpans.length * 3));
+  const spanColors = new Float64Array(Math.max(4, validSpans.length * 4));
+  spanColors.fill(-1);
   for (let i = 0; i < validSpans.length; i++) {
     const sp = validSpans[i]!;
     spanTriples[i * 3] = Math.max(0, Math.floor(sp.start));
     spanTriples[i * 3 + 1] = Math.max(0, Math.floor(sp.length));
     spanTriples[i * 3 + 2] = Math.round(sp.fontWeight);
+    if (
+      typeof sp.colorR === 'number' &&
+      typeof sp.colorG === 'number' &&
+      typeof sp.colorB === 'number' &&
+      typeof sp.colorA === 'number'
+    ) {
+      spanColors[i * 4] = sp.colorR;
+      spanColors[i * 4 + 1] = sp.colorG;
+      spanColors[i * 4 + 2] = sp.colorB;
+      spanColors[i * 4 + 3] = sp.colorA;
+    }
   }
   const customFamilyBytes =
     params.customFontFamily && params.customFontFamily.trim().length > 0
@@ -1203,6 +1495,7 @@ export function rasterizeTextWithCoreText(
     params.customFontFamily && params.customFontFamily.trim().length > 0
       ? customFamilyBytes.byteLength
       : 0;
+  const fontFlags = (params.isRounded ? 1 : 0) | (params.isMonospacedDigit ? 2 : 0);
   const outUsedCustom = new Int32Array(1);
   const rc = syms.rasterize(
     bunFfiModule.ptr(utf8),
@@ -1217,7 +1510,7 @@ export function rasterizeTextWithCoreText(
     params.colorB,
     params.colorA,
     alignCode,
-    typeof params.lineHeight === 'number' && Number.isFinite(params.lineHeight)
+    typeof params.lineHeight === 'number' && Number.isFinite(params.lineHeight) && params.lineHeight > 0
       ? params.lineHeight
       : 0,
     typeof params.lineSpacing === 'number' && Number.isFinite(params.lineSpacing)
@@ -1227,10 +1520,11 @@ export function rasterizeTextWithCoreText(
     useCustomTracking,
     typeof params.maxLines === 'number' && params.maxLines > 0 ? Math.floor(params.maxLines) : 0,
     params.isMonospace ? 1 : 0,
-    params.isRounded ? 1 : 0,
+    fontFlags,
     bunFfiModule.ptr(customFamilyBytes),
     customFamilyLen,
     bunFfiModule.ptr(spanTriples),
+    bunFfiModule.ptr(spanColors),
     validSpans.length,
     bunFfiModule.ptr(outUsedCustom),
     bunFfiModule.ptr(rgba),

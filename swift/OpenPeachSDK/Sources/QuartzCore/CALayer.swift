@@ -379,6 +379,29 @@ open class CALayer {
         }
     }
 
+    public struct LinearGradientPayload: Equatable, Sendable {
+        public var startPoint: CGPoint
+        public var endPoint: CGPoint
+        public var colors: [CGColor]
+        public var locations: [CGFloat]
+
+        public init(startPoint: CGPoint, endPoint: CGPoint, colors: [CGColor], locations: [CGFloat]) {
+            self.startPoint = startPoint
+            self.endPoint = endPoint
+            self.colors = colors
+            self.locations = locations
+        }
+    }
+
+    public var linearGradient: LinearGradientPayload? = nil {
+        didSet {
+            guard !isPresentationLayer else { return }
+            if oldValue != linearGradient {
+                markFieldDirty(UInt16(OP_FIELD_LINEAR_GRADIENT))
+            }
+        }
+    }
+
     // MARK: Mask & Contents
 
     public var mask: CALayer? = nil {
@@ -506,6 +529,7 @@ open class CALayer {
             self.backdropBlurSigma = model.backdropBlurSigma
             self.backdropTint = model.backdropTint
             self.glassSpecularOpacity = model.glassSpecularOpacity
+            self.linearGradient = model.linearGradient
             self.mask = model.mask
             self.contentsRect = model.contentsRect
             self.contentsGravity = model.contentsGravity
@@ -1191,6 +1215,41 @@ open class CALayer {
         case OP_FIELD_GLASS_SPECULAR_OPACITY:
             let o = Double(glassSpecularOpacity)
             return .f64(o.isFinite ? min(1, max(0, o)) : 0)
+        case OP_FIELD_LINEAR_GRADIENT:
+            guard let g = linearGradient, g.colors.count >= 2 else {
+                return .bytes([])
+            }
+            var out: [UInt8] = []
+            func appendF64(_ v: Double) {
+                var bits = v.bitPattern.littleEndian
+                withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+            }
+            func appendU32(_ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            appendF64(Double(g.startPoint.x))
+            appendF64(Double(g.startPoint.y))
+            appendF64(Double(g.endPoint.x))
+            appendF64(Double(g.endPoint.y))
+            appendU32(UInt32(g.colors.count))
+            for i in 0..<g.colors.count {
+                let loc: Double = i < g.locations.count
+                    ? Double(g.locations[i])
+                    : (g.colors.count > 1 ? Double(i) / Double(g.colors.count - 1) : 0.0)
+                appendF64(loc)
+                let c = g.colors[i]
+                let comps = c.components ?? [0, 0, 0, 1]
+                let r = comps.count >= 1 ? Double(comps[0]) : 0
+                let gr = comps.count >= 3 ? Double(comps[1]) : r
+                let b = comps.count >= 3 ? Double(comps[2]) : r
+                let a = comps.count >= 4 ? Double(comps[3]) : (comps.count == 2 ? Double(comps[1]) : Double(c.alpha))
+                appendF64(r)
+                appendF64(gr)
+                appendF64(b)
+                appendF64(a)
+            }
+            return .bytes(out)
         default: return nil
         }
     }

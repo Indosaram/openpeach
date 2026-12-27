@@ -147,13 +147,18 @@ internal final class _LayoutSubviewProxy {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize {
+        let node = renderNode(for: proposal)
+        return Self.sanitizeSize(node.size)
+    }
+
+    func renderNode(for proposal: ProposedViewSize) -> _RenderedNode {
         let node = renderForProposal(proposal)
         lastNode = node
         lastProposal = proposal
         priority = node.layoutPriority
         spacing = node.viewSpacing
         layoutValues = node.layoutValues
-        return Self.sanitizeSize(node.size)
+        return node
     }
 
     func place(at position: CGPoint, anchor: UnitPoint, proposal: ProposedViewSize) {

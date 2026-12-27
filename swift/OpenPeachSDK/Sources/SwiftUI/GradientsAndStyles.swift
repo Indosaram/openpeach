@@ -277,10 +277,10 @@ public struct _OpenPeachMaterial: ShapeStyle, Equatable, Hashable, Sendable {
     public var backdropBlurSigma: CGFloat {
         switch kind {
         case .ultraThin: return 12
-        case .thin: return 16
-        case .regular: return 22
-        case .thick: return 28
-        case .ultraThick: return 34
+        case .thin: return 28
+        case .regular: return 24
+        case .thick: return 26
+        case .ultraThick: return 30
         case .bar: return 24
         }
     }
@@ -291,31 +291,31 @@ public struct _OpenPeachMaterial: ShapeStyle, Equatable, Hashable, Sendable {
         case .ultraThin:
             return UIColor { traits in
                 traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.34)
+                    ? UIColor(red: 66.0 / 255.0, green: 66.0 / 255.0, blue: 70.0 / 255.0, alpha: 0.50)
                     : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.24)
             }
         case .thin:
             return UIColor { traits in
                 traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.50)
+                    ? UIColor(red: 50.0 / 255.0, green: 50.0 / 255.0, blue: 54.0 / 255.0, alpha: 0.60)
                     : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.38)
             }
         case .regular:
             return UIColor { traits in
                 traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.64)
+                    ? UIColor(red: 46.0 / 255.0, green: 46.0 / 255.0, blue: 52.0 / 255.0, alpha: 0.77)
                     : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.54)
             }
         case .thick:
             return UIColor { traits in
                 traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.78)
+                    ? UIColor(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 33.0 / 255.0, alpha: 0.85)
                     : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.70)
             }
         case .ultraThick:
             return UIColor { traits in
                 traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.88)
+                    ? UIColor(red: 34.0 / 255.0, green: 34.0 / 255.0, blue: 36.0 / 255.0, alpha: 0.87)
                     : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.84)
             }
         case .bar:
@@ -498,8 +498,8 @@ public struct _OpenPeachGlass: Equatable, Hashable, Sendable {
     /// Calibrated Gaussian backdrop blur sigma (points) matching iOS 27.2 Liquid Glass.
     public var backdropBlurSigma: CGFloat {
         switch variant {
-        case .regular: return 20
-        case .clear: return 10
+        case .regular: return 12
+        case .clear: return 6
         case .identity: return 0
         }
     }
@@ -519,21 +519,34 @@ public struct _OpenPeachGlass: Equatable, Hashable, Sendable {
         case .identity:
             return nil
         case .regular, .clear:
-            let defaultAlpha: CGFloat = (variant == .regular) ? 0.32 : 0.18
+            let defaultAlpha: CGFloat = (variant == .regular) ? 0.90 : 0.45
             if let tint = tintColor {
                 let ui = tint.uiColor
-                let existingAlpha = ui.cgColor.alpha
-                if existingAlpha < 0.99 {
-                    return ui
+                return UIColor { traits in
+                    let resolved = ui.resolvedColor(with: traits)
+                    let existingAlpha = resolved.cgColor.alpha
+                    if existingAlpha < 0.99 {
+                        return resolved
+                    }
+                    if traits.userInterfaceStyle == .dark && variant == .regular {
+                        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+                        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+                        return UIColor(
+                            red: min(1.0, r + 8.0 / 255.0),
+                            green: min(1.0, g + 9.0 / 255.0),
+                            blue: min(1.0, b + 4.0 / 255.0),
+                            alpha: defaultAlpha
+                        )
+                    }
+                    return resolved.withAlphaComponent(defaultAlpha)
                 }
-                return ui.withAlphaComponent(defaultAlpha)
             }
             if variant == .clear {
-                return UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.12)
+                return UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.105)
             }
             return UIColor { traits in
                 traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.16)
+                    ? UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 120.0 / 255.0, alpha: 0.40)
                     : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.35)
             }
         }

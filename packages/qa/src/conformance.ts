@@ -26,10 +26,11 @@ import {
   resolveDevicePreset,
   type SceneNodeInput,
 } from '../../core/src/index';
-import { buildDeviceChromeOverlay } from '../../core/src/ios-chrome';
-import { CommitApplyError, SceneCommitApplier } from '../../core/src/scene-commit';
+import { buildDeviceChromeOverlay, resolveSFSymbolPath } from '../../core/src/ios-chrome';
+import { CommitApplyError, SceneCommitApplier, type ResolvedImageSource } from '../../core/src/scene-commit';
 import {
   CommitFormatError,
+  OP_IMAGE_INFO,
   OP_SCREEN_METRICS,
   OP_STATUS,
   OP_STYLE,
@@ -37,6 +38,7 @@ import {
   screenMetricsFromDevicePreset,
   writeScreenMetrics,
 } from '../../core/src/scene-commit-format';
+import { resolveSfSymbolPath } from '../../core/src/sf-symbols';
 import { createTextMeasureImport } from '../../core/src/swift-host-text';
 import { compareRgbaBuffers } from './pixel-diff';
 import { decodePngToRgba, encodeRgbaToPng, type DecodedRgbaImage } from './simctl-oracle';
@@ -1203,7 +1205,12 @@ export async function renderConformanceScreen(
       },
     });
 
-    const applier = new SceneCommitApplier();
+    const imageIdsByName = new Map<string, { id: number; width: number; height: number; scale: number }>();
+    const resolvedImagesById = new Map<number, ResolvedImageSource>();
+    let nextImageId = 1;
+    const applier = new SceneCommitApplier({
+      resolveImage: (id) => resolvedImagesById.get(id),
+    });
     let commitCount = 0;
     const textMeasureImport = createTextMeasureImport({
       memory: () => memory.buffer,
@@ -1247,8 +1254,38 @@ export async function renderConformanceScreen(
       op_frame_clock(): number {
         return OP_STATUS.UNAVAILABLE;
       },
-      op_image_info(): number {
-        return OP_STATUS.NOT_FOUND;
+      op_image_info(namePtr: number, nameLen: number, outPtr: number): number {
+        if (!memory) return OP_STATUS.UNAVAILABLE;
+        const bufLen = memory.buffer.byteLength;
+        if (
+          namePtr < 0 ||
+          nameLen < 0 ||
+          namePtr + nameLen > bufLen ||
+          outPtr < 0 ||
+          outPtr + OP_IMAGE_INFO.SIZE > bufLen
+        ) {
+          return OP_STATUS.INVALID;
+        }
+        const name = decoder.decode(getU8().subarray(namePtr, namePtr + nameLen));
+        let cached = imageIdsByName.get(name);
+        if (!cached) {
+          if (name.startsWith('sf:')) {
+            const sym = name.slice(3);
+            const svgPath = resolveSfSymbolPath(sym)?.path ?? resolveSFSymbolPath(sym);
+            if (!svgPath) return OP_STATUS.NOT_FOUND;
+            const id = nextImageId++;
+            cached = { id, width: 18, height: 18, scale: 1 };
+            imageIdsByName.set(name, cached);
+            resolvedImagesById.set(id, { svgPath, sfSymbol: sym });
+          } else {
+            return OP_STATUS.NOT_FOUND;
+          }
+        }
+        const dv = getView();
+        dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_WIDTH, cached.width, true);
+        dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_HEIGHT, cached.height, true);
+        dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_SCALE, cached.scale, true);
+        return cached.id;
       },
       op_font_register(): number {
         return OP_STATUS.UNAVAILABLE;

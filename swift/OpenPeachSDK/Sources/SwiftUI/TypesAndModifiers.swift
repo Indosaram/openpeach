@@ -291,6 +291,8 @@ public struct Font: Equatable, Hashable, Sendable {
     public var weight: Weight
     public var design: Design
     public var isItalic: Bool
+    public var isMonospacedDigit: Bool
+    public var defaultLineSpacing: CGFloat
     public var customName: String?
 
     public init(
@@ -298,12 +300,16 @@ public struct Font: Equatable, Hashable, Sendable {
         weight: Weight = .regular,
         design: Design = .default,
         isItalic: Bool = false,
+        isMonospacedDigit: Bool = false,
+        defaultLineSpacing: CGFloat = 0,
         customName: String? = nil
     ) {
         self.size = size
         self.weight = weight
         self.design = design
         self.isItalic = isItalic
+        self.isMonospacedDigit = isMonospacedDigit
+        self.defaultLineSpacing = defaultLineSpacing
         self.customName = customName
     }
 
@@ -314,23 +320,26 @@ public struct Font: Equatable, Hashable, Sendable {
         if design == .monospaced {
             return UIFont.monospacedSystemFont(ofSize: size, weight: weight.uiWeight)
         }
+        if isMonospacedDigit {
+            return UIFont.monospacedDigitSystemFont(ofSize: size, weight: weight.uiWeight)
+        }
         if isItalic {
             return UIFont.italicSystemFont(ofSize: size)
         }
         return UIFont.systemFont(ofSize: size, weight: weight.uiWeight)
     }
 
-    public static let largeTitle = Font(size: 34, weight: .regular)
-    public static let title = Font(size: 28, weight: .regular)
-    public static let title2 = Font(size: 22, weight: .regular)
-    public static let title3 = Font(size: 20, weight: .regular)
-    public static let headline = Font(size: 17, weight: .semibold)
-    public static let subheadline = Font(size: 15, weight: .regular)
-    public static let body = Font(size: 17, weight: .regular)
-    public static let callout = Font(size: 16, weight: .regular)
-    public static let footnote = Font(size: 13, weight: .regular)
-    public static let caption = Font(size: 12, weight: .regular)
-    public static let caption2 = Font(size: 11, weight: .regular)
+    public static let largeTitle = Font(size: 34, weight: .regular, defaultLineSpacing: 0.43)
+    public static let title = Font(size: 28, weight: .regular, defaultLineSpacing: 0.59)
+    public static let title2 = Font(size: 22, weight: .regular, defaultLineSpacing: 1.75)
+    public static let title3 = Font(size: 20, weight: .regular, defaultLineSpacing: 1.13)
+    public static let headline = Font(size: 17, weight: .semibold, defaultLineSpacing: 1.71)
+    public static let subheadline = Font(size: 15, weight: .regular, defaultLineSpacing: 2.10)
+    public static let body = Font(size: 17, weight: .regular, defaultLineSpacing: 1.71)
+    public static let callout = Font(size: 16, weight: .regular, defaultLineSpacing: 1.91)
+    public static let footnote = Font(size: 13, weight: .regular, defaultLineSpacing: 2.49)
+    public static let caption = Font(size: 12, weight: .regular, defaultLineSpacing: 1.67)
+    public static let caption2 = Font(size: 11, weight: .regular, defaultLineSpacing: 0)
 
     public static func system(
         size: CGFloat,
@@ -369,7 +378,9 @@ public struct Font: Equatable, Hashable, Sendable {
     }
 
     public func monospacedDigit() -> Font {
-        self
+        var copy = self
+        copy.isMonospacedDigit = true
+        return copy
     }
 }
 

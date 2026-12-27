@@ -155,6 +155,7 @@ export function commitTextToSceneText(text: CommitText): SceneText {
     style.color = firstMapped.color;
     if (firstMapped.fontFamily !== undefined) style.fontFamily = firstMapped.fontFamily;
     if (firstMapped.letterSpacing !== undefined) style.letterSpacing = firstMapped.letterSpacing;
+    if (firstMapped.fontTraits !== undefined) style.fontTraits = firstMapped.fontTraits;
     const lineHeight = paragraphLineHeight(text, first.fontSize, first.fontFamily.length === 0);
     if (lineHeight !== undefined) style.lineHeight = lineHeight;
     if (text.lineSpacing > 0 && Number.isFinite(text.lineSpacing)) {

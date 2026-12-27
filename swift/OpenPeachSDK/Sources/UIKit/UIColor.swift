@@ -193,7 +193,7 @@ open class UIColor: Equatable, Hashable, @unchecked Sendable, _CTTextColor {
     public static let systemTeal = dynamic(light: rgba(0, 195, 208), dark: rgba(64, 200, 224))
     public static let systemIndigo = dynamic(light: rgba(97, 85, 245), dark: rgba(109, 124, 255))
     public static let systemMint = dynamic(light: rgba(0, 199, 190), dark: rgba(99, 230, 226))
-    public static let systemCyan = dynamic(light: rgba(50, 173, 230), dark: rgba(100, 210, 255))
+    public static let systemCyan = dynamic(light: rgba(50, 173, 230), dark: rgba(60, 211, 254))
     public static let systemBrown = dynamic(light: rgba(162, 132, 94), dark: rgba(172, 142, 104))
 
     public static let systemGray = dynamic(light: rgba(142, 142, 147), dark: rgba(142, 142, 147))

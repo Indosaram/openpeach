@@ -603,6 +603,7 @@ internal struct _OpenPeachRenderContext {
     var ignoresSafeArea: Bool = false
     var safeAreaInsets: EdgeInsets = EdgeInsets()
     var scrollSafeAreaInset: EdgeInsets = EdgeInsets()
+    var backgroundSafeAreaBleed: EdgeInsets = EdgeInsets()
     var ignoredSafeAreaEdges: Edge.Set = []
     var rootBoundsSize: CGSize = .zero
     var imageContentMode: ContentMode? = nil
@@ -675,6 +676,7 @@ internal struct _RenderedNode {
     var ignoresKeyboardSafeArea: Bool = false
     var tagValue: AnyHashable? = nil
     var ignoredSafeAreaEdges: Edge.Set = []
+    var handlesSafeAreaInsets: Bool = false
     var listRowInsets: EdgeInsets? = nil
 }
 
@@ -968,6 +970,7 @@ extension Text: _OpenPeachPrimitiveRenderable {
         if !(context.inLazyGrid && context.gridVStackDepth > 0) {
             if isBold { resolvedFont = resolvedFont.bold() }
             if isItalic { resolvedFont = resolvedFont.italic() }
+            if isMonospacedDigit { resolvedFont = resolvedFont.monospacedDigit() }
         }
         let targetUIFont = resolvedFont.uiFont
         let targetColor = foregroundColorOverride ?? context.foregroundColor
@@ -986,8 +989,41 @@ extension Text: _OpenPeachPrimitiveRenderable {
         if !reused || label.numberOfLines != targetLines {
             label.numberOfLines = targetLines
         }
-        if !reused || label.text != content {
-            label.text = content
+        if !reused || abs(label._defaultLineSpacing - resolvedFont.defaultLineSpacing) > 1e-4 {
+            label._defaultLineSpacing = resolvedFont.defaultLineSpacing
+        }
+
+        let hasRichRuns = (runs != nil && (runs?.count ?? 0) > 1) || (trackingValue != nil && trackingValue != 0)
+        if hasRichRuns {
+            let resolvedRuns = _resolvedRuns()
+            let attributed = NSMutableAttributedString(string: "")
+            for run in resolvedRuns {
+                var runFont = (context.inLazyGrid && context.gridVStackDepth > 0) ? Font.body : (run.fontOverride ?? context.font)
+                if !(context.inLazyGrid && context.gridVStackDepth > 0) {
+                    if run.isBold { runFont = runFont.bold() }
+                    if run.isItalic { runFont = runFont.italic() }
+                    if run.isMonospacedDigit { runFont = runFont.monospacedDigit() }
+                }
+                let runColor = run.foregroundColorOverride ?? context.foregroundColor
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .font: runFont.uiFont,
+                    .foregroundColor: runColor,
+                ]
+                if let tr = run.tracking, tr != 0 {
+                    attrs[.kern] = Double(tr)
+                }
+                attributed.append(NSAttributedString(string: run.content, attributes: attrs))
+            }
+            if !reused || label.attributedText != attributed {
+                label.attributedText = attributed
+            }
+        } else {
+            if label._hasExplicitAttributedText {
+                label.attributedText = nil
+            }
+            if !reused || label.text != content {
+                label.text = content
+            }
         }
         let targetLineSpacing: CGFloat
         if targetLines == 1 {
@@ -1089,8 +1125,31 @@ extension Image: _OpenPeachPrimitiveRenderable {
                 let scale = pt >= 20 ? (pt / 14.8) : (pt / 17.0)
                 defaultSize = CGSize(width: s.width * scale, height: s.height * scale)
             } else {
-                let symbolSide = max(16, context.font.uiFont.pointSize * 1.05)
-                defaultSize = CGSize(width: symbolSide, height: symbolSide)
+                let pt = context.font.uiFont.pointSize
+                let widthMult: CGFloat
+                let heightMult: CGFloat
+                var minSide: CGFloat = 16
+                if case .system(let name) = source, name.hasPrefix("cloud.") {
+                    widthMult = 1.422
+                    heightMult = 1.355
+                } else if case .system(let name) = source, name == "drop" || name.hasPrefix("drop.") {
+                    widthMult = 1.035
+                    heightMult = 1.222
+                    minSide = 12
+                } else if case .system(let name) = source, name.contains("triangle") {
+                    widthMult = 1.236
+                    heightMult = 1.14
+                } else if pt >= 20 {
+                    widthMult = 1.118
+                    heightMult = 1.13
+                } else if pt >= 16.5 {
+                    widthMult = 1.158
+                    heightMult = 1.14
+                } else {
+                    widthMult = 1.05
+                    heightMult = 1.05
+                }
+                defaultSize = CGSize(width: max(minSide, pt * widthMult), height: max(minSide, pt * heightMult))
             }
         } else if let s = uiImg?.size, s.width > 0 && s.height > 0 {
             defaultSize = s
@@ -1183,6 +1242,59 @@ extension Label: _OpenPeachPrimitiveRenderable {
     }
 }
 
+extension _OpenPeachLinearGradient: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        let (v, reused) = context.reuseOrCreateView(as: UIView.self) { UIView() }
+        let stops = gradient.stops
+        if stops.count >= 2 {
+            let colors = stops.map { $0.color.uiColor.cgColor }
+            let locations = stops.map { $0.location }
+            let payload = CALayer.LinearGradientPayload(
+                startPoint: CGPoint(x: startPoint.x, y: startPoint.y),
+                endPoint: CGPoint(x: endPoint.x, y: endPoint.y),
+                colors: colors,
+                locations: locations
+            )
+            if v.layer.linearGradient != payload {
+                v.layer.linearGradient = payload
+            }
+            if v.backgroundColor != .clear {
+                v.backgroundColor = .clear
+            }
+        } else {
+            v.layer.linearGradient = nil
+            let c = gradient.primaryColor.uiColor
+            if !reused || v.backgroundColor != c {
+                v.backgroundColor = c
+            }
+        }
+        let width: CGFloat
+        let height: CGFloat
+        if let pvs = context.proposedViewSize {
+            if let pw = pvs.width {
+                width = pw.isFinite ? max(0, pw) : (context.proposedSize.width > 0 ? context.proposedSize.width : 10000)
+            } else {
+                width = 10
+            }
+            if let ph = pvs.height {
+                height = ph.isFinite ? max(0, ph) : (context.proposedSize.height > 0 ? context.proposedSize.height : 10000)
+            } else {
+                height = 10
+            }
+        } else {
+            width = context.proposedSize.width > 0 ? context.proposedSize.width : 10
+            height = context.proposedSize.height > 0 ? context.proposedSize.height : 10
+        }
+        let size = CGSize(width: width, height: height)
+        if !reused {
+            v.frame = CGRect(origin: .zero, size: size)
+        } else if abs(v.bounds.size.width - size.width) > 1e-4 || abs(v.bounds.size.height - size.height) > 1e-4 {
+            v.frame = CGRect(origin: v.frame.origin, size: size)
+        }
+        return _RenderedNode(view: v, size: size, expandsWidth: true, expandsHeight: true)
+    }
+}
+
 extension Spacer: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let minLen = minLength ?? 0
@@ -1207,16 +1319,20 @@ extension Spacer: _OpenPeachPrimitiveRenderable {
 extension Divider: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let w = context.proposedSize.width > 0 ? context.proposedSize.width : 100
-        let lineH: CGFloat = 1.0 / max(1.0, UIScreen.main.scale)
+        let h = 1.0 / max(1.0, UIScreen.main.scale)
         let (v, reused) = context.reuseOrCreateView(as: UIView.self) {
-            let div = UIView(frame: CGRect(x: 0, y: 0, width: w, height: lineH))
-            div.backgroundColor = .separator
+            let div = UIView(frame: CGRect(x: 0, y: 0, width: w, height: h))
+            div.backgroundColor = UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 84.0 / 255.0, green: 84.0 / 255.0, blue: 88.0 / 255.0, alpha: 0.6)
+                    : UIColor(red: 60.0 / 255.0, green: 60.0 / 255.0, blue: 67.0 / 255.0, alpha: 0.14)
+            }
             return div
         }
-        if reused && (abs(v.bounds.size.width - w) > 1e-4 || abs(v.bounds.size.height - lineH) > 1e-4) {
-            v.frame = CGRect(origin: v.frame.origin, size: CGSize(width: w, height: lineH))
+        if reused && (abs(v.bounds.size.width - w) > 1e-4 || abs(v.bounds.size.height - h) > 1e-4) {
+            v.frame = CGRect(origin: v.frame.origin, size: CGSize(width: w, height: h))
         }
-        return _RenderedNode(view: v, size: CGSize(width: w, height: lineH), expandsWidth: true)
+        return _RenderedNode(view: v, size: CGSize(width: w, height: h), expandsWidth: true)
     }
 }
 
@@ -1455,7 +1571,7 @@ private func _layoutVStack(
     let extraPerSpacer = (spacerCount > 0 && proposed.height > 0) ? remainingH / CGFloat(spacerCount) : 0
 
     let maxChildWidth = children.reduce(CGFloat(0)) { max($0, $1.isSpacer ? 0 : $1.size.width) }
-    let containerW = max(maxChildWidth, spacerCount > 0 && proposed.width > 0 ? proposed.width : maxChildWidth)
+    let containerW = maxChildWidth
 
     var cursorY: CGFloat = 0
     for (idx, child) in children.enumerated() {
@@ -1510,24 +1626,53 @@ private func _layoutHStack(
 
     let totalSpacing = spacing * CGFloat(max(0, children.count - 1))
     let spacerCount = children.filter(\.isSpacer).count
+    let expandingCount = children.filter { !$0.isSpacer && $0.expandsWidth }.count
     let fixedWidth = children.reduce(CGFloat(0)) { acc, child in
         acc + (child.isSpacer ? child.spacerMinLength : child.size.width)
     }
     let remainingW = max(0, proposed.width - fixedWidth - totalSpacing)
     let extraPerSpacer = (spacerCount > 0 && proposed.width > 0) ? remainingW / CGFloat(spacerCount) : 0
+    let splitExpanding = (spacerCount == 0 && expandingCount > 1 && proposed.width > 0 && fixedWidth + totalSpacing > proposed.width + 0.5)
+    let nonExpandingWidth = splitExpanding
+        ? children.reduce(CGFloat(0)) { acc, child in acc + (child.expandsWidth ? 0 : child.size.width) }
+        : 0
+    let widthPerExpanding = splitExpanding
+        ? max(0, (proposed.width - nonExpandingWidth - totalSpacing) / CGFloat(expandingCount))
+        : 0
 
     let maxChildHeight = children.reduce(CGFloat(0)) { max($0, $1.isSpacer ? 0 : $1.size.height) }
     let containerH = maxChildHeight
 
+    let displayScale = max(1.0, UIScreen.main.scale)
     var cursorX: CGFloat = 0
     for (idx, child) in children.enumerated() {
-        let childW = child.isSpacer ? (child.spacerMinLength + extraPerSpacer) : child.size.width
+        let childW: CGFloat
+        if child.isSpacer {
+            childW = child.spacerMinLength + extraPerSpacer
+        } else if splitExpanding && child.expandsWidth {
+            childW = widthPerExpanding
+            if child.view.subviews.count == 1, let inner = child.view.subviews.first {
+                let innerSize = inner.bounds.size
+                if innerSize.width < childW {
+                    let newOriginX = (childW - innerSize.width) / 2
+                    _setFrameIfChanged(inner, to: CGRect(x: newOriginX, y: inner.frame.origin.y, width: innerSize.width, height: innerSize.height))
+                }
+            }
+        } else {
+            var w = child.size.width
+            if proposed.width > 0 && !splitExpanding && cursorX + w > proposed.width + 0.5 {
+                w = max(0, proposed.width - cursorX)
+            }
+            childW = w
+        }
         let childH = child.size.height
         let y: CGFloat
         switch alignment {
         case .top: y = 0
-        case .center, .firstTextBaseline, .lastTextBaseline:
-            y = (containerH - childH) / 2
+        case .center:
+            y = ceil(((containerH - childH) / 2) * displayScale) / displayScale
+        case .firstTextBaseline, .lastTextBaseline:
+            y = round(((containerH - childH) / 2) * displayScale + 1e-6) / displayScale
         case .bottom: y = containerH - childH
         }
         _setFrameIfChanged(child.view, to: CGRect(x: cursorX, y: y, width: childW, height: childH))
@@ -1539,13 +1684,14 @@ private func _layoutHStack(
 
     _reconcileSubviews(of: container, desired: children.map(\.view))
 
-    let size = CGSize(width: cursorX, height: containerH)
+    let finalW = (proposed.width > 0 && cursorX > proposed.width + 0.5) ? proposed.width : cursorX
+    let size = CGSize(width: finalW, height: containerH)
     if !reused {
         container.frame = CGRect(origin: .zero, size: size)
     } else if abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4 {
         container.frame = CGRect(origin: container.frame.origin, size: size)
     }
-    return _RenderedNode(view: container, size: size, expandsWidth: spacerCount > 0)
+    return _RenderedNode(view: container, size: size, expandsWidth: spacerCount > 0 || expandingCount > 0)
 }
 
 extension VStack: _OpenPeachPrimitiveRenderable {
@@ -1580,25 +1726,6 @@ extension VStack: _OpenPeachPrimitiveRenderable {
             inner.view.frame = CGRect(x: padLeft, y: padTop, width: inner.size.width, height: inner.size.height)
             wrapper.addSubview(inner.view)
             return _RenderedNode(view: wrapper, size: CGSize(width: totalW, height: totalH), expandsWidth: true, expandsHeight: inner.expandsHeight)
-        }
-        if context.inZStack {
-            let children = _flattenNodes(content, context: context.child("VStack"))
-            let hasSpacerH = children.contains { $0.expandsHeight }
-            if !hasSpacerH {
-                let padLeft: CGFloat = 16
-                let padRight: CGFloat = 16
-                let padTop: CGFloat = 18
-                let padBottom: CGFloat = 16
-                let inner = _layoutVStack(children: children, alignment: .leading, spacing: spacing ?? 7, proposed: CGSize(width: max(0, context.proposedSize.width - padLeft - padRight), height: context.proposedSize.height), context: context)
-                let totalW = context.proposedSize.width > 0 ? context.proposedSize.width : (inner.size.width + padLeft + padRight)
-                let totalH = inner.size.height + padTop + padBottom
-                let wrapper = UIView(frame: CGRect(x: 0, y: 0, width: totalW, height: totalH))
-                wrapper.backgroundColor = .clear
-                inner.view.frame = CGRect(x: padLeft, y: padTop, width: inner.size.width, height: inner.size.height)
-                wrapper.addSubview(inner.view)
-                return _RenderedNode(view: wrapper, size: CGSize(width: totalW, height: totalH), expandsWidth: true, expandsHeight: false)
-            }
-            return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
         }
         let children = _flattenNodes(content, context: context.child("VStack"))
         return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
@@ -1649,12 +1776,12 @@ extension HStack: _OpenPeachPrimitiveRenderable {
                     }
                     if !unallocated.isEmpty {
                         let share = remainingW / CGFloat(unallocated.count)
+                        let narrowed = ProposedViewSize(
+                            width: share,
+                            height: context.proposedSize.height > 0 ? context.proposedSize.height : nil
+                        )
                         for idx in unallocated {
-                            let constrained = proxies[idx].renderNode(ProposedViewSize(
-                                width: share,
-                                height: context.proposedSize.height > 0 ? context.proposedSize.height : nil
-                            ))
-                            children[idx] = constrained
+                            children[idx] = proxies[idx].renderNode(for: narrowed)
                         }
                     }
                 }
@@ -1675,7 +1802,7 @@ extension ZStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         var zCtx = context.child("ZStack")
         zCtx.inZStack = true
-        var children = _flattenNodes(content, context: zCtx)
+        let children = _flattenNodes(content, context: zCtx)
         let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
             let v = UIView()
             v.backgroundColor = .clear
@@ -1688,22 +1815,43 @@ extension ZStack: _OpenPeachPrimitiveRenderable {
         }
 
         let maxW = children.reduce(CGFloat(0)) { max($0, $1.size.width) }
-        let nonExpandingMaxH = children.filter { !$0.expandsHeight }.reduce(CGFloat(0)) { max($0, $1.size.height) }
-        let hasExpandingH = children.contains { $0.expandsHeight }
-        let maxH: CGFloat
-        if nonExpandingMaxH > 0 && hasExpandingH {
-            maxH = nonExpandingMaxH
-            var zCtx2 = context.child("ZStack", proposedSize: CGSize(width: maxW, height: maxH))
-            zCtx2.inZStack = true
-            children = _flattenNodes(content, context: zCtx2)
-        } else {
-            maxH = children.reduce(CGFloat(0)) { max($0, $1.size.height) }
-        }
+        let maxH = children.reduce(CGFloat(0)) { max($0, $1.size.height) }
+        let expandsW = children.contains { $0.expandsWidth }
+        let expandsH = children.contains { $0.expandsHeight }
         let size = CGSize(width: maxW, height: maxH)
 
+        let applySafeInset =
+            !context.ignoresSafeArea &&
+            context.rootBoundsSize.height > 0 &&
+            maxH >= context.rootBoundsSize.height - 1 &&
+            (context.safeAreaInsets.top > 0 || context.safeAreaInsets.bottom > 0 ||
+             context.safeAreaInsets.leading > 0 || context.safeAreaInsets.trailing > 0)
+        let safeTop = applySafeInset ? context.safeAreaInsets.top : 0
+        let safeBottom = applySafeInset ? context.safeAreaInsets.bottom : 0
+        let safeLeading = applySafeInset ? context.safeAreaInsets.leading : 0
+        let safeTrailing = applySafeInset ? context.safeAreaInsets.trailing : 0
+        let safeSize = CGSize(
+            width: max(0, size.width - safeLeading - safeTrailing),
+            height: max(0, size.height - safeTop - safeBottom)
+        )
+
         for child in children {
-            let origin = _alignedOrigin(childSize: child.size, containerSize: size, alignment: alignment)
-            _setFrameIfChanged(child.view, to: CGRect(origin: origin, size: child.size))
+            let childIgnoresSafe =
+                !child.ignoredSafeAreaEdges.isEmpty ||
+                child.handlesSafeAreaInsets ||
+                child.view is UIScrollView
+            if applySafeInset && !childIgnoresSafe {
+                let effectiveChildSize = CGSize(
+                    width: min(child.size.width, safeSize.width),
+                    height: min(child.size.height, safeSize.height)
+                )
+                let rel = _alignedOrigin(childSize: effectiveChildSize, containerSize: safeSize, alignment: alignment)
+                let origin = CGPoint(x: safeLeading + rel.x, y: safeTop + rel.y)
+                _setFrameIfChanged(child.view, to: CGRect(origin: origin, size: effectiveChildSize))
+            } else {
+                let origin = _alignedOrigin(childSize: child.size, containerSize: size, alignment: alignment)
+                _setFrameIfChanged(child.view, to: CGRect(origin: origin, size: child.size))
+            }
         }
         _reconcileSubviews(of: container, desired: children.map(\.view))
         if !reused {
@@ -1711,7 +1859,7 @@ extension ZStack: _OpenPeachPrimitiveRenderable {
         } else if abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4 {
             container.frame = CGRect(origin: container.frame.origin, size: size)
         }
-        return _RenderedNode(view: container, size: size)
+        return _RenderedNode(view: container, size: size, expandsWidth: expandsW, expandsHeight: expandsH)
     }
 }
 
@@ -2508,6 +2656,7 @@ private func _renderNavigationContainer<Root: View>(
     let estimatedBarH = UINavigationBar.largeTitleTotalHeight
     var innerCtx = context.child(pathKey, proposedSize: CGSize(width: viewport.width, height: max(0, viewport.height - topSafe - estimatedBarH)))
     innerCtx.safeAreaInsets.top = 0
+    innerCtx.scrollSafeAreaInset.top = 0
     innerCtx.navigationController = nav
     innerCtx.navigationSink = sink
     innerCtx.navigationPathAdapter = pathAdapter
@@ -4068,7 +4217,12 @@ extension _FrameModifierView: _OpenPeachPrimitiveRenderable {
         _setFrameIfChanged(child.view, to: CGRect(origin: origin, size: childSize))
         child.view.layoutIfNeeded()
         _reconcileSubviews(of: container, desired: [child.view])
-        var node = _RenderedNode(view: container, size: finalSize)
+        var node = _RenderedNode(
+            view: container,
+            size: finalSize,
+            expandsWidth: (maxWidth == .infinity) || child.expandsWidth,
+            expandsHeight: (maxHeight == .infinity) || child.expandsHeight
+        )
         node.layoutPriority = child.layoutPriority
         node.layoutValues = child.layoutValues
         node.viewSpacing = child.viewSpacing
@@ -4110,11 +4264,20 @@ extension _PaddingModifierView: _OpenPeachPrimitiveRenderable {
 
 extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let child = _renderAnyView(content, context: context.child("bgContent"))
+        var childCtx = context.child("bgContent")
+        childCtx.backgroundSafeAreaBleed = EdgeInsets()
+        let child = _renderAnyView(content, context: childCtx)
         if child.view is UIScrollView {
             return child
         }
-        let bg = _renderAnyView(_background, context: context.child("bg", proposedSize: child.size))
+        let bleed = context.backgroundSafeAreaBleed
+        let bleedProposed = CGSize(
+            width: child.size.width + bleed.leading + bleed.trailing,
+            height: child.size.height + bleed.top + bleed.bottom
+        )
+        var bgCtx = context.child("bg", proposedSize: bleedProposed)
+        bgCtx.backgroundSafeAreaBleed = EdgeInsets()
+        let bg = _renderAnyView(_background, context: bgCtx)
         if context.inZStack, let bgCol = bg.view.backgroundColor, bgCol.cgColor.alpha > 0 && bgCol.cgColor.alpha < 0.99 {
             return child
         }
@@ -4127,10 +4290,11 @@ extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
             container.frame = CGRect(origin: container.frame.origin, size: child.size)
         }
         let bgSize = CGSize(
-            width: bg.expandsWidth ? child.size.width : bg.size.width,
-            height: bg.expandsHeight ? child.size.height : bg.size.height
+            width: bg.expandsWidth ? bleedProposed.width : bg.size.width,
+            height: bg.expandsHeight ? bleedProposed.height : bg.size.height
         )
-        let bgOrigin = _alignedOrigin(childSize: bgSize, containerSize: child.size, alignment: alignment)
+        let baseOrigin = _alignedOrigin(childSize: bgSize, containerSize: bleedProposed, alignment: alignment)
+        let bgOrigin = CGPoint(x: baseOrigin.x - bleed.leading, y: baseOrigin.y - bleed.top)
         _setFrameIfChanged(bg.view, to: CGRect(origin: bgOrigin, size: bgSize))
         bg.view.layoutIfNeeded()
         _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
@@ -4761,56 +4925,213 @@ private func _renderPresentedSheetLayer<SheetContent: View>(
     let savedPresenterCount = context.sheetPresentationSink?.presenters.count
     var (sheetNode, preferences) = renderSheet(height: size.height)
     let detents = preferences.value(for: _PresentationDetentsKey.self) ?? [.large]
-    let sheetHeight = detents
+    let rawSheetHeight = detents
         .map { $0._resolvedHeight(in: size.height) }
         .min() ?? size.height
-    let coversScreen = sheetHeight >= size.height - 0.5
+    let coversScreen = rawSheetHeight >= size.height - 0.5
+    let sheetInset: CGFloat = coversScreen ? 0 : 8
+    let sheetWidth = max(0, size.width - sheetInset * 2)
+    // iOS 26/27.2 floating medium sheet adds +14pt above half-viewport and floats 8pt off the edges.
+    let sheetHeight: CGFloat = coversScreen
+        ? size.height
+        : min(size.height - sheetInset * 2, rawSheetHeight + 14)
+    let sheetScale: CGFloat = (!coversScreen && size.width > 0) ? (sheetWidth / size.width) : 1.0
     if !coversScreen {
         if let savedPresenterCount, let sink = context.sheetPresentationSink, sink.presenters.count > savedPresenterCount {
             sink.presenters.removeSubrange(savedPresenterCount...)
         }
-        (sheetNode, preferences) = renderSheet(height: sheetHeight)
+        let unscaledH = sheetScale > 0 ? (sheetHeight / sheetScale) : sheetHeight
+        var sheetCtx = context.child("sheet", proposedSize: CGSize(width: size.width, height: unscaledH))
+        sheetCtx.environment.dismiss = dismiss
+        let prefs2 = _PreferenceRenderSink()
+        sheetCtx.preferenceSink = prefs2
+        (sheetNode, preferences) = (_renderAnyView(sheetContent(), context: sheetCtx), prefs2)
     }
-    let sheetFrame = CGRect(x: 0, y: size.height - sheetHeight, width: size.width, height: sheetHeight)
+    let sheetFrame = CGRect(
+        x: sheetInset,
+        y: size.height - sheetInset - sheetHeight,
+        width: sheetWidth,
+        height: sheetHeight
+    )
 
+    let isDarkSheet = context.environment.colorScheme == .dark
+    let sheetTopCornerRadius: CGFloat = coversScreen ? 28 : 34
+    let sheetBottomCornerRadius: CGFloat = coversScreen ? 0 : 54
+    let sheetCorners: CACornerMask = coversScreen
+        ? [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        : [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
     let (sheetWrapper, _) = context.reuseOrCreateView(
         for: context.structuralID.child("sheetWrapper"),
         as: UIView.self
     ) {
-        let v = UIView(frame: sheetFrame)
-        v.backgroundColor = .systemBackground
-        v.layer.cornerRadius = 28
+        let v = UIView(frame: coversScreen ? sheetFrame : CGRect(origin: .zero, size: sheetFrame.size))
+        v.backgroundColor = coversScreen ? .systemBackground : .clear
+        v.layer.cornerRadius = coversScreen ? sheetTopCornerRadius : sheetBottomCornerRadius
         v.layer.cornerCurve = .continuous
-        v.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        v.layer.maskedCorners = sheetCorners
         v.clipsToBounds = true
         return v
     }
-    sheetWrapper.layer.cornerRadius = 28
+    sheetWrapper.backgroundColor = coversScreen ? .systemBackground : .clear
+    sheetWrapper.layer.cornerRadius = coversScreen ? sheetTopCornerRadius : sheetBottomCornerRadius
     sheetWrapper.layer.cornerCurve = .continuous
-    sheetWrapper.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-    _setFrameIfChanged(sheetWrapper, to: sheetFrame)
-    _setFrameIfChanged(sheetNode.view, to: CGRect(origin: .zero, size: sheetNode.size))
+    sheetWrapper.layer.maskedCorners = sheetCorners
+    if !coversScreen {
+        sheetWrapper.layer.backdropBlurSigma = 24
+        sheetWrapper.layer.backdropTint = (
+            isDarkSheet
+                ? UIColor(red: 36.0 / 255.0, green: 36.0 / 255.0, blue: 42.0 / 255.0, alpha: 0.72)
+                : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.50)
+        ).cgColor
+        sheetWrapper.layer.glassSpecularOpacity = isDarkSheet ? 0.42 : 0.36
+        sheetWrapper.layer.borderWidth = 0
+        sheetWrapper.layer.borderColor = nil
+    } else {
+        sheetWrapper.layer.backdropBlurSigma = 0
+        sheetWrapper.layer.backdropTint = nil
+        sheetWrapper.layer.glassSpecularOpacity = 0
+        sheetWrapper.layer.borderWidth = 0
+        sheetWrapper.layer.borderColor = nil
+    }
+    _setFrameIfChanged(sheetWrapper, to: coversScreen ? sheetFrame : CGRect(origin: .zero, size: sheetFrame.size))
+    if !coversScreen && abs(sheetScale - 1.0) > 1e-4 {
+        sheetNode.view.transform = .identity
+        _setFrameIfChanged(sheetNode.view, to: CGRect(origin: .zero, size: sheetNode.size))
+        sheetNode.view.center = CGPoint(
+            x: sheetNode.size.width * sheetScale * 0.5,
+            y: sheetNode.size.height * sheetScale * 0.5
+        )
+        sheetNode.view.transform = CGAffineTransform(scaleX: sheetScale, y: sheetScale)
+    } else {
+        sheetNode.view.transform = .identity
+        _setFrameIfChanged(sheetNode.view, to: CGRect(origin: .zero, size: sheetNode.size))
+    }
 
     var sheetSubviews: [UIView] = [sheetNode.view]
     let indicator = preferences.value(for: _PresentationDragIndicatorKey.self) ?? .automatic
     if indicator == .visible || (indicator == .automatic && detents.count > 1) {
-        let isDark = context.environment.colorScheme == .dark
         let (grabber, _) = context.reuseOrCreateView(
             for: context.structuralID.child("sheetGrabber"),
             as: UIView.self
         ) {
             let v = UIView(frame: .zero)
-            v.layer.cornerRadius = 2.5
+            v.layer.cornerRadius = 2.0
             return v
         }
-        grabber.backgroundColor = isDark
-            ? UIColor(white: 1.0, alpha: 0.3)
-            : UIColor(white: 0.24, alpha: 0.3)
-        _setFrameIfChanged(grabber, to: CGRect(x: (size.width - 36) / 2, y: 5, width: 36, height: 5))
+        grabber.backgroundColor = isDarkSheet
+            ? UIColor(white: 1.0, alpha: 0.34)
+            : UIColor(white: 0.0, alpha: 0.38)
+        _setFrameIfChanged(grabber, to: CGRect(x: (sheetWidth - 57) / 2, y: 5.67, width: 57, height: 4))
         sheetSubviews.append(grabber)
     }
     _reconcileSubviews(of: sheetWrapper, desired: sheetSubviews)
     guard !coversScreen else { return sheetWrapper }
+
+    let (sheetTopClip, _) = context.reuseOrCreateView(
+        for: context.structuralID.child("sheetTopClip"),
+        as: UIView.self
+    ) {
+        let v = UIView(frame: CGRect(origin: .zero, size: sheetFrame.size))
+        v.backgroundColor = .clear
+        v.layer.cornerRadius = sheetTopCornerRadius
+        v.layer.cornerCurve = .continuous
+        v.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        v.clipsToBounds = true
+        return v
+    }
+    sheetTopClip.backgroundColor = .clear
+    sheetTopClip.layer.cornerRadius = sheetTopCornerRadius
+    sheetTopClip.layer.cornerCurve = .continuous
+    sheetTopClip.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+    sheetTopClip.clipsToBounds = true
+    _setFrameIfChanged(sheetTopClip, to: sheetFrame)
+    _reconcileSubviews(of: sheetTopClip, desired: [sheetWrapper])
+
+    let shadowMargin: CGFloat = 10
+    let halfH = sheetFrame.height * 0.5
+    let topClipRect = CGRect(
+        x: sheetFrame.minX - shadowMargin,
+        y: sheetFrame.minY - shadowMargin,
+        width: sheetFrame.width + shadowMargin * 2,
+        height: halfH + shadowMargin
+    )
+    let botClipRect = CGRect(
+        x: sheetFrame.minX - shadowMargin,
+        y: sheetFrame.minY + halfH,
+        width: sheetFrame.width + shadowMargin * 2,
+        height: sheetFrame.height - halfH + shadowMargin
+    )
+    let (sheetTopShadow, _) = context.reuseOrCreateView(
+        for: context.structuralID.child("sheetTopShadow"),
+        as: UIView.self
+    ) {
+        let v = UIView(frame: CGRect(x: shadowMargin, y: shadowMargin, width: sheetFrame.width, height: sheetFrame.height))
+        v.backgroundColor = .clear
+        v.clipsToBounds = false
+        v.layer.cornerCurve = .continuous
+        v.layer.shadowColor = UIColor.black.cgColor
+        v.layer.shadowOffset = .zero
+        return v
+    }
+    sheetTopShadow.backgroundColor = .clear
+    sheetTopShadow.clipsToBounds = false
+    sheetTopShadow.layer.cornerRadius = sheetTopCornerRadius
+    sheetTopShadow.layer.cornerCurve = .continuous
+    sheetTopShadow.layer.shadowColor = UIColor.black.cgColor
+    sheetTopShadow.layer.shadowOpacity = 0.65
+    sheetTopShadow.layer.shadowRadius = 0.60
+    sheetTopShadow.layer.shadowOffset = .zero
+    _setFrameIfChanged(sheetTopShadow, to: CGRect(x: shadowMargin, y: shadowMargin, width: sheetFrame.width, height: sheetFrame.height))
+
+    let (sheetTopShadowClip, _) = context.reuseOrCreateView(
+        for: context.structuralID.child("sheetTopShadowClip"),
+        as: UIView.self
+    ) {
+        let v = UIView(frame: topClipRect)
+        v.backgroundColor = .clear
+        v.clipsToBounds = true
+        return v
+    }
+    sheetTopShadowClip.backgroundColor = .clear
+    sheetTopShadowClip.clipsToBounds = true
+    _setFrameIfChanged(sheetTopShadowClip, to: topClipRect)
+    _reconcileSubviews(of: sheetTopShadowClip, desired: [sheetTopShadow])
+
+    let (sheetBotShadow, _) = context.reuseOrCreateView(
+        for: context.structuralID.child("sheetBotShadow"),
+        as: UIView.self
+    ) {
+        let v = UIView(frame: CGRect(x: shadowMargin, y: -halfH, width: sheetFrame.width, height: sheetFrame.height))
+        v.backgroundColor = .clear
+        v.clipsToBounds = false
+        v.layer.cornerCurve = .continuous
+        v.layer.shadowColor = UIColor.black.cgColor
+        v.layer.shadowOffset = .zero
+        return v
+    }
+    sheetBotShadow.backgroundColor = .clear
+    sheetBotShadow.clipsToBounds = false
+    sheetBotShadow.layer.cornerRadius = sheetBottomCornerRadius
+    sheetBotShadow.layer.cornerCurve = .continuous
+    sheetBotShadow.layer.shadowColor = UIColor.black.cgColor
+    sheetBotShadow.layer.shadowOpacity = 0.65
+    sheetBotShadow.layer.shadowRadius = 0.60
+    sheetBotShadow.layer.shadowOffset = .zero
+    _setFrameIfChanged(sheetBotShadow, to: CGRect(x: shadowMargin, y: -halfH, width: sheetFrame.width, height: sheetFrame.height))
+
+    let (sheetBotShadowClip, _) = context.reuseOrCreateView(
+        for: context.structuralID.child("sheetBotShadowClip"),
+        as: UIView.self
+    ) {
+        let v = UIView(frame: botClipRect)
+        v.backgroundColor = .clear
+        v.clipsToBounds = true
+        return v
+    }
+    sheetBotShadowClip.backgroundColor = .clear
+    sheetBotShadowClip.clipsToBounds = true
+    _setFrameIfChanged(sheetBotShadowClip, to: botClipRect)
+    _reconcileSubviews(of: sheetBotShadowClip, desired: [sheetBotShadow])
 
     // Like UIKit's sheet presentation, dim what is behind and dismiss on a tap outside the sheet. The
     // dimming is the sheet's sibling, so taps inside the sheet never reach its recognizer.
@@ -4819,10 +5140,11 @@ private func _renderPresentedSheetLayer<SheetContent: View>(
         as: _OpenPeachInteractiveView.self
     ) {
         let v = _OpenPeachInteractiveView(frame: .zero)
-        v.backgroundColor = UIColor(white: 0, alpha: 0.32)
+        v.backgroundColor = UIColor(white: 0, alpha: 0.20)
         v.addGestureRecognizer(UITapGestureRecognizer { [weak v] _ in v?.triggerTap() })
         return v
     }
+    dimming.backgroundColor = UIColor(white: 0, alpha: 0.20)
     dimming.onTapAction = { dismiss() }
     _setFrameIfChanged(dimming, to: CGRect(origin: .zero, size: size))
     let (layer, _) = context.reuseOrCreateView(
@@ -4832,7 +5154,7 @@ private func _renderPresentedSheetLayer<SheetContent: View>(
         UIView(frame: .zero)
     }
     _setFrameIfChanged(layer, to: CGRect(origin: .zero, size: size))
-    _reconcileSubviews(of: layer, desired: [dimming, sheetWrapper])
+    _reconcileSubviews(of: layer, desired: [dimming, sheetTopShadowClip, sheetBotShadowClip, sheetTopClip])
     return layer
 }
 
@@ -5272,9 +5594,15 @@ extension _SafeAreaInsetModifierView: _OpenPeachPrimitiveRenderable {
             width: context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width,
             height: context.proposedSize.height > 0 ? context.proposedSize.height : UIScreen.main.bounds.height
         )
-        let gap = spacing ?? 0
+        let gap = spacing ?? 8
 
-        let insetCtx = context.child("safeAreaInsetBar", proposedSize: viewport)
+        var insetCtx = context.child("safeAreaInsetBar", proposedSize: viewport)
+        switch edge {
+        case .top: insetCtx.backgroundSafeAreaBleed.top = context.safeAreaInsets.top
+        case .bottom: insetCtx.backgroundSafeAreaBleed.bottom = context.safeAreaInsets.bottom
+        case .leading: insetCtx.backgroundSafeAreaBleed.leading = context.safeAreaInsets.leading
+        case .trailing: insetCtx.backgroundSafeAreaBleed.trailing = context.safeAreaInsets.trailing
+        }
         let insetNode = _renderAnyView(insetContent, context: insetCtx)
 
         var childCtx = context.child("safeAreaInsetContent", proposedSize: viewport)
@@ -5339,7 +5667,8 @@ extension _SafeAreaInsetModifierView: _OpenPeachPrimitiveRenderable {
             expandsWidth: baseNode.expandsWidth,
             expandsHeight: baseNode.expandsHeight,
             ignoresKeyboardSafeArea: baseNode.ignoresKeyboardSafeArea,
-            ignoredSafeAreaEdges: baseNode.ignoredSafeAreaEdges
+            ignoredSafeAreaEdges: baseNode.ignoredSafeAreaEdges,
+            handlesSafeAreaInsets: true
         )
     }
 }
@@ -5624,6 +5953,7 @@ open class _UIHostingView<Content: View>: UIView {
         context.keyboardInsetBottom = kbHeight
         context.keyboardSafeAreaHeight = safeSize.height
         context.safeAreaInsets = _effectiveSafeAreaInsets()
+        context.scrollSafeAreaInset = context.safeAreaInsets
         context.rootBoundsSize = targetSize
         let sheetSink = _SheetPresentationSink()
         context.sheetPresentationSink = sheetSink

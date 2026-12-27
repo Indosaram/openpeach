@@ -130,16 +130,15 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
         allowFontScaling: false,
         style: {
           position: 'absolute',
-          left: 46.0,
-          top: 22.5,
-          width: 54,
-          height: 22,
-          fontFamily: 'SF Pro Text',
-          fontSize: 16.5,
+          left: 55.67,
+          top: 22.67,
+          width: 56,
+          height: 20,
+          fontFamily: 'SF Pro',
+          fontSize: 17,
           fontWeight: '600',
-          letterSpacing: -0.35,
+          letterSpacing: -0.43,
           color: fg,
-          textAlign: 'center',
         },
       },
       ...barHeights.map(
@@ -173,14 +172,16 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
       {
         type: 'View',
         testID: 'ios-status-battery-fill',
+        svgPath:
+          'M 4 0 L 12.5 0 L 7.0 5.9 L 7.0 8.0 L 10.3 8.6 L 9.0 13.33 L 4 13.33 Q 0 13.33 0 9.33 L 0 4 Q 0 0 4 0 Z ' +
+          'M 15.7 0 L 21 0 Q 25 0 25 4 L 25 9.33 Q 25 13.33 21 13.33 L 12.4 13.33 L 17.7 6.8 L 17.7 4.6 L 14.4 4.2 Z',
         style: {
           position: 'absolute',
           left: batX,
           top: batY,
           width: 25,
           height: 13.33,
-          backgroundColor: batteryGreen,
-          borderRadius: 4.0,
+          color: batteryGreen,
         },
       },
       {
@@ -198,28 +199,16 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
       },
       {
         type: 'View',
-        testID: 'ios-status-battery-bolt-halo',
-        svgPath: 'M 7.8 0.2 L 1.2 7.8 L 5.6 7.8 L 4.0 14.1 L 10.8 6.3 L 6.4 6.3 Z',
-        style: {
-          position: 'absolute',
-          left: batX + 6.5,
-          top: batY - 0.5,
-          width: 12,
-          height: 14.3,
-          color: cutout,
-        },
-      },
-      {
-        type: 'View',
         testID: 'ios-status-battery-bolt',
-        svgPath: 'M 6.8 0.4 L 1.5 6.8 L 5.2 6.8 L 3.9 11.9 L 9.1 5.5 L 5.4 5.5 Z',
+        svgPath:
+          'M 5.3 0.0 L 6.1 0.0 L 4.4 5.2 L 8.0 5.2 L 7.7 6.8 L 2.7 13.0 L 2.0 13.0 L 3.7 7.6 L 0.0 7.6 L 0.3 6.0 Z',
         style: {
           position: 'absolute',
-          left: batX + 7.2,
-          top: batY + 0.5,
-          width: 10.6,
-          height: 12.3,
-          color: '#929496',
+          left: batX + 8.33,
+          top: batY,
+          width: 8.0,
+          height: 13.0,
+          color: 'rgba(255, 255, 255, 0.5)',
         },
       },
     ];

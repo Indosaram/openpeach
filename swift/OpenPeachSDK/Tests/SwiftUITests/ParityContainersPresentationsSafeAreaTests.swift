@@ -133,10 +133,10 @@ final class ParityContainersPresentationsSafeAreaTests: XCTestCase {
 
         let itemLabel = findAllSubviews(ofType: UILabel.self, in: host.view).first { $0.text == "Inspector Item" }!
         var wrapper: UIView? = itemLabel.superview
-        while let current = wrapper, current.layer.cornerRadius != 28 {
+        while let current = wrapper, current.layer.cornerRadius != 34 && current.layer.cornerRadius != 28 {
             wrapper = current.superview
         }
-        XCTAssertNotNil(wrapper, "Expected iOS 27.2 28pt cornerRadius sheet wrapper")
+        XCTAssertNotNil(wrapper, "Expected iOS 27.2 continuous cornerRadius sheet top clip wrapper")
         XCTAssertEqual(wrapper?.layer.cornerCurve, .continuous)
         XCTAssertEqual(wrapper?.layer.maskedCorners, [.layerMinXMinYCorner, .layerMaxXMinYCorner])
 

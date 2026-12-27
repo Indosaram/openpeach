@@ -791,7 +791,7 @@ export const SF_SYMBOL_VECTOR_PATHS: Record<string, SfSymbolVectorSpec> = {
   ),
   'drop.fill': multiSym('drop.fill', [
     {
-      path: 'M12 2.4 C12 2.4 5 10.2 5 15.2 C5 19.1 8.1 22 12 22 C15.9 22 19 19.1 19 15.2 C19 10.2 12 2.4 12 2.4 Z',
+      path: 'M12 3.8 C12 3.8 6.4 10.2 6.4 14.5 C6.4 17.7 8.9 20.2 12 20.2 C15.1 20.2 17.6 17.7 17.6 14.5 C17.6 10.2 12 3.8 12 3.8 Z',
       role: 'primary',
       multicolorDefault: '#0A84FF',
     },
@@ -1834,13 +1834,14 @@ export const SF_SYMBOL_VECTOR_PATHS: Record<string, SfSymbolVectorSpec> = {
   ),
   sparkles: multiSym('sparkles', [
     {
-      path: 'M10 2 L11.8 7.2 L17 9 L11.8 10.8 L10 16 L8.2 10.8 L3 9 L8.2 7.2 Z',
+      path: 'M12.8 7.8 Q13.4 14.8 20.6 15.6 Q13.4 16.4 12.8 23.4 Q12.2 16.4 5.0 15.6 Q12.2 14.8 12.8 7.8 Z',
       role: 'primary',
       multicolorDefault: '#FFD60A',
     },
     {
-      path: 'M17.5 13 L18.6 16.2 L21.8 17.3 L18.6 18.4 L17.5 21.6 L16.4 18.4 L13.2 17.3 L16.4 16.2 Z',
-      role: 'secondary',
+      path: 'M5.2 4.6 Q5.7 7.7 8.8 8.2 Q5.7 8.7 5.2 11.8 Q4.7 8.7 1.6 8.2 Q4.7 7.7 5.2 4.6 Z ' +
+        'M10.7 0.2 Q11.1 2.4 13.3 2.8 Q11.1 3.2 10.7 5.4 Q10.3 3.2 8.1 2.8 Q10.3 2.4 10.7 0.2 Z',
+      role: 'primary',
       multicolorDefault: '#FFD60A',
     },
   ]),

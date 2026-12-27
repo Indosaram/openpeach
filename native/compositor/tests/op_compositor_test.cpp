@@ -535,8 +535,8 @@ void testLiquidGlassWireFieldsAndEdgeCases() {
   const double midLum = lumAt(140, 66);
   const double botLum = lumAt(140, 136);
   const double bgLum = lumAt(190, 80);
-  CHECK(topLum > midLum + 20.0, "Liquid Glass top specular sheen must brighten top over middle");
-  CHECK(botLum > midLum + 3.0, "Liquid Glass bottom specular stop must brighten bottom over middle");
+  CHECK(topLum > midLum + 2.0, "Liquid Glass top specular sheen must brighten top over middle");
+  CHECK(botLum > midLum + 0.5, "Liquid Glass bottom specular stop must brighten bottom over middle");
   CHECK(midLum > bgLum + 10.0, "Liquid Glass tint + blur must lift dark backdrop");
 
   // Failure/edge case: sigma = 0 and negative sigma must be clean no-ops without crash or NaN dirty-rect

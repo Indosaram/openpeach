@@ -248,12 +248,22 @@ function measureWithParagraph(
     const measuredHeight = paragraph.getHeight();
     // Without an explicit lineHeight the line box is UIFont.lineHeight, not Skia's whole-point line.
     const extraLineSpacing =
-      style.lineHeight == null && typeof style.lineSpacing === 'number' && style.lineSpacing > 0
-        ? Math.max(0, lines.length - 1) * style.lineSpacing
+      typeof style.lineSpacing === 'number' && Number.isFinite(style.lineSpacing) && style.lineSpacing > 0
+        ? style.lineSpacing
         : 0;
+    const scale = resolveDevicePreset().scale;
+    const lineCnt = Math.max(1, lines.length);
+    const naturalSystemLineH =
+      (fontSize *
+        (IOS_SYSTEM_FONT_VERTICAL_METRICS.ascender + IOS_SYSTEM_FONT_VERTICAL_METRICS.descender)) /
+      IOS_SYSTEM_FONT_VERTICAL_METRICS.unitsPerEm;
     const height =
       style.lineHeight == null && fontSize > 0
-        ? Math.round((iosSystemTextBoxHeight(Math.max(1, lines.length), fontSize, resolveDevicePreset().scale) + extraLineSpacing) * 100) / 100
+        ? lineCnt > 1 && extraLineSpacing > 0
+          ? Math.ceil(
+              (lineCnt * naturalSystemLineH + (lineCnt - 1) * extraLineSpacing) * scale
+            ) / scale
+          : iosSystemTextBoxHeight(lineCnt, fontSize, scale)
         : Math.ceil((measuredHeight > 0 ? measuredHeight : fallbackLineHeight) * 100) / 100;
 
     return {
