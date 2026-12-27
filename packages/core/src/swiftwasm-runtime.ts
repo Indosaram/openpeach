@@ -2006,16 +2006,13 @@ export async function instantiateSwiftWasmApp(
         } else if (name.startsWith('sf:')) {
           const sym = name.slice(3);
           const svgPath =
-            resolveSFSymbolPath(sym) ??
-            (sym === 'chevron.up.chevron.down'
-              ? 'M6 3L10 7.5H2L6 3ZM6 15L2 10.5H10L6 15Z'
-              : undefined) ??
-            resolveSfSymbolPath(sym)?.path;
+            resolveSfSymbolPath(sym)?.path ??
+            resolveSFSymbolPath(sym);
           if (!svgPath) return OP_STATUS.NOT_FOUND;
           const id = nextImageId++;
           cached = { id, width: 18, height: 18, scale: 1 };
           imageIdsByName.set(name, cached);
-          resolvedImagesById.set(id, { svgPath });
+          resolvedImagesById.set(id, { svgPath, sfSymbol: sym });
         } else {
           return OP_STATUS.NOT_FOUND;
         }

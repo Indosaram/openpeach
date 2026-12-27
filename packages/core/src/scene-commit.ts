@@ -193,6 +193,7 @@ export interface ResolvedImage {
   imageBytes?: Uint8Array;
   imageBase64?: string;
   svgPath?: string;
+  sfSymbol?: string;
 }
 
 export interface SceneCommitApplierOptions {
@@ -789,10 +790,18 @@ export class SceneCommitApplier {
         return;
       case OP_CONTENT.IMAGE: {
         const source = this.resolveImage?.(content.imageId);
-        if (source?.svgPath !== undefined) {
+        if (source?.svgPath !== undefined || source?.sfSymbol !== undefined) {
           node.type = 'View';
-          node.svgPath = source.svgPath;
-          if (content.renderingMode === OP_IMAGE_RENDERING.TEMPLATE) {
+          if (source.svgPath !== undefined) node.svgPath = source.svgPath;
+          if (source.sfSymbol !== undefined) node.sfSymbol = source.sfSymbol;
+          if (!style.symbolRenderingMode) {
+            const contentMode = SYMBOL_RENDERING_MODE_NAME[content.renderingMode];
+            if (contentMode) style.symbolRenderingMode = contentMode;
+          }
+          if (
+            content.renderingMode === OP_IMAGE_RENDERING.TEMPLATE ||
+            (content.tint[3] > 0 && !style.color)
+          ) {
             style.color = cssColor(content.tint);
           }
           return;
@@ -1056,7 +1065,7 @@ function decomposeAffine(
   return { translateX: m(12), translateY: m(13), rotate: Math.atan2(b, a), scaleX, scaleY: (a * d - b * c) / scaleX };
 }
 
-const SYMBOL_RENDERING_MODE_NAME: Readonly<Record<number, string>> = {
+const SYMBOL_RENDERING_MODE_NAME: Readonly<Record<number, NonNullable<NodeStyle['symbolRenderingMode']>>> = {
   [OP_IMAGE_RENDERING.TEMPLATE]: 'monochrome',
   [OP_IMAGE_RENDERING.HIERARCHICAL]: 'hierarchical',
   [OP_IMAGE_RENDERING.PALETTE]: 'palette',

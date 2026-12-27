@@ -790,6 +790,9 @@ function computeLocalContentKey(node, r, isRoot) {
   const imgKey = typeof node.imageBase64 === 'string' && node.imageBase64.length > 0 ? imageDataKey(node.imageBase64) : '';
   const vec = node.vectorDrawList || (node.props && node.props.vectorDrawList);
   const svgStr = node.svgPath || (node.props && node.props.svgPath) || st.svgPath || '';
+  const sfSym = node.sfSymbol || node.systemImage || (node.props && (node.props.sfSymbol || node.props.systemImage)) || st.sfSymbol || '';
+  const symMode = st.symbolRenderingMode || (node.props && node.props.symbolRenderingMode) || '';
+  const fgPalette = st.foregroundPalette || (node.props && node.props.foregroundPalette) || null;
   return JSON.stringify([
     node.type || '',
     isRoot ? 1 : 0,
@@ -832,6 +835,9 @@ function computeLocalContentKey(node, r, isRoot) {
     node.glassEffect || node.glass || null,
     imgKey,
     svgStr,
+    sfSym,
+    symMode,
+    fgPalette ? JSON.stringify(fgPalette) : '',
     vec ? JSON.stringify(vec) : '',
     showHitboxes && node.testID ? node.testID : '',
   ]);
@@ -2302,6 +2308,75 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
   }
 }
 
+// Clean-room multi-layer SF Symbols table for browser CanvasKit worker rendering
+const WORKER_SF_CLOUD_UPPER =
+  'M6.6 14.4 H17.8 C19.8 14.4 21.4 12.9 21.4 10.9 C21.4 9.1 20.1 7.6 18.3 7.4 C17.9 4.5 15.4 2.4 12.3 2.4 C9.4 2.4 7 4.4 6.4 7.1 C4.6 7.4 3.2 8.9 3.2 10.8 C3.2 12.8 4.7 14.4 6.6 14.4 Z';
+const WORKER_SF_CLOUD_FULL =
+  'M6.8 18.8 H18.2 C20.4 18.8 22 17.1 22 15 C22 13 20.5 11.4 18.6 11.2 C18.2 7.8 15.3 5.2 11.8 5.2 C8.5 5.2 5.8 7.5 5.2 10.7 C3.3 11.2 2 12.9 2 15 C2 17.1 3.7 18.8 6.8 18.8 Z';
+const WORKER_SF_SUN_PEEK =
+  'M15.8 5.4 C14.1 5.4 12.7 6.8 12.7 8.5 C12.7 10.2 14.1 11.6 15.8 11.6 C17.5 11.6 18.9 10.2 18.9 8.5 C18.9 6.8 17.5 5.4 15.8 5.4 Z M15.2 2.2 H16.4 V4.2 H15.2 Z M20.2 7.9 H22.2 V9.1 H20.2 Z M18.9 4.5 L20.3 3.1 L21.2 4.0 L19.8 5.4 Z';
+const WORKER_SF_RAIN_3 =
+  'M7.4 16.0 L6.0 20.2 C5.8 20.8 6.2 21.4 6.8 21.5 C7.4 21.6 7.9 21.2 8.1 20.6 L9.4 16.4 C9.6 15.8 9.2 15.3 8.6 15.2 C8.0 15.1 7.6 15.4 7.4 16.0 Z M11.6 16.4 L10.2 21.2 C10.0 21.8 10.4 22.4 11.0 22.5 C11.6 22.6 12.1 22.2 12.3 21.6 L13.6 16.8 C13.8 16.2 13.4 15.7 12.8 15.6 C12.2 15.5 11.8 15.8 11.6 16.4 Z M15.8 16.0 L14.4 20.2 C14.2 20.8 14.6 21.4 15.2 21.5 C15.8 21.6 16.3 21.2 16.5 20.6 L17.8 16.4 C18.0 15.8 17.6 15.3 17.0 15.2 C16.4 15.1 16.0 15.4 15.8 16.0 Z';
+const WORKER_SF_BOLT =
+  'M12.4 14.6 L8.6 19.6 H11.6 L10.6 23.2 L15.8 17.6 H12.7 L13.8 14.6 Z';
+const WORKER_SF_SNOW =
+  'M7.6 16.4 C6.8 16.4 6.2 17.0 6.2 17.8 C6.2 18.6 6.8 19.2 7.6 19.2 C8.4 19.2 9.0 18.6 9.0 17.8 C9.0 17.0 8.4 16.4 7.6 16.4 Z M12.0 18.6 C11.2 18.6 10.6 19.2 10.6 20.0 C10.6 20.8 11.2 21.4 12.0 21.4 C12.8 21.4 13.4 20.8 13.4 20.0 C13.4 19.2 12.8 18.6 12.0 18.6 Z M16.4 16.4 C15.6 16.4 15.0 17.0 15.0 17.8 C15.0 18.6 15.6 19.2 16.4 19.2 C17.2 19.2 17.8 18.6 17.8 17.8 C17.8 17.0 17.2 16.4 16.4 16.4 Z';
+const WORKER_SF_CIRCLE =
+  'M12 2 C6.48 2 2 6.48 2 12 C2 17.52 6.48 22 12 22 C17.52 22 22 17.52 22 12 C22 6.48 17.52 2 12 2 Z';
+
+const WORKER_SF_SYMBOL_LAYERS = {
+  'cloud.fill': [{ path: WORKER_SF_CLOUD_FULL, role: 'primary', multicolorDefault: '#FFFFFF' }],
+  'cloud.sun.fill': [
+    { path: WORKER_SF_SUN_PEEK, role: 'secondary', multicolorDefault: '#FFD60A' },
+    { path: WORKER_SF_CLOUD_FULL, role: 'primary', multicolorDefault: '#FFFFFF' },
+  ],
+  'cloud.rain.fill': [
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_RAIN_3, role: 'secondary', multicolorDefault: '#0A84FF' },
+  ],
+  'cloud.sun.rain.fill': [
+    { path: WORKER_SF_SUN_PEEK, role: 'tertiary', multicolorDefault: '#FFD60A' },
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_RAIN_3, role: 'secondary', multicolorDefault: '#0A84FF' },
+  ],
+  'cloud.bolt.fill': [
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_BOLT, role: 'secondary', multicolorDefault: '#FFD60A' },
+  ],
+  'cloud.bolt.rain.fill': [
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_BOLT, role: 'secondary', multicolorDefault: '#FFD60A' },
+    { path: WORKER_SF_RAIN_3, role: 'tertiary', multicolorDefault: '#0A84FF' },
+  ],
+  'cloud.snow.fill': [
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_SNOW, role: 'secondary', multicolorDefault: '#64D2FF' },
+  ],
+  'sun.max.fill': [
+    { path: 'M12 7 C9.24 7 7 9.24 7 12 C7 14.76 9.24 17 12 17 C14.76 17 17 14.76 17 12 C17 9.24 14.76 7 12 7 Z', role: 'primary', multicolorDefault: '#FFD60A' },
+    { path: 'M11 1.5 H13 V5 H11 Z M11 19 H13 V22.5 H11 Z M1.5 11 H5 V13 H1.5 Z M19 11 H22.5 V13 H19 Z M4.2 5.6 L5.6 4.2 L8.1 6.7 L6.7 8.1 Z M15.9 17.3 L17.3 15.9 L19.8 18.4 L18.4 19.8 Z M18.4 4.2 L19.8 5.6 L17.3 8.1 L15.9 6.7 Z M6.7 15.9 L8.1 17.3 L5.6 19.8 L4.2 18.4 Z', role: 'secondary', multicolorDefault: '#FFD60A' },
+  ],
+  'drop.fill': [
+    { path: 'M12 2.4 C12 2.4 5 10.2 5 15.2 C5 19.1 8.1 22 12 22 C15.9 22 19 19.1 19 15.2 C19 10.2 12 2.4 12 2.4 Z', role: 'primary', multicolorDefault: '#0A84FF' },
+  ],
+  'checkmark.circle.fill': [
+    { path: WORKER_SF_CIRCLE, role: 'secondary', multicolorDefault: '#34C759' },
+    { path: 'M10.2 16.2 L6.6 12.6 L8.0 11.2 L10.2 13.4 L16.0 7.6 L17.4 9.0 Z', role: 'primary', multicolorDefault: '#FFFFFF' },
+  ],
+  'xmark.circle.fill': [
+    { path: WORKER_SF_CIRCLE, role: 'secondary', multicolorDefault: '#FF3B30' },
+    { path: 'M8.7 7.3 L12 10.6 L15.3 7.3 L16.7 8.7 L13.4 12 L16.7 15.3 L15.3 16.7 L12 13.4 L8.7 16.7 L7.3 15.3 L10.6 12 L7.3 8.7 Z', role: 'primary', multicolorDefault: '#FFFFFF' },
+  ],
+  'exclamationmark.triangle.fill': [
+    { path: 'M12 2.5 L22 20.5 H2 Z', role: 'secondary', multicolorDefault: '#FFCC00' },
+    { path: 'M11 9 H13 V14.5 H11 Z M11 16.2 H13 V18.2 H11 Z', role: 'primary', multicolorDefault: '#1C1C1E' },
+  ],
+  'bell.badge.fill': [
+    { path: 'M12 2.5 C11.2 2.5 10.6 3.1 10.6 3.9 V4.5 C7.6 5.1 5.6 7.7 5.6 10.8 V15.4 L3.8 17.4 V18.6 H20.2 V17.4 L18.4 15.4 V10.8 C16.0 10.6 14.0 8.8 13.6 6.4 V4.5 C13.5 3.4 12.8 2.5 12 2.5 Z M9.6 19.6 C9.9 20.9 10.9 21.8 12 21.8 C13.1 21.8 14.1 20.9 14.4 19.6 Z', role: 'secondary', multicolorDefault: '#FFFFFF' },
+    { path: 'M17.5 3.0 C15.7 3.0 14.3 4.4 14.3 6.2 C14.3 8.0 15.7 9.4 17.5 9.4 C19.3 9.4 20.7 8.0 20.7 6.2 C20.7 4.4 19.3 3.0 17.5 3.0 Z', role: 'primary', multicolorDefault: '#FF3B30' },
+  ],
+};
+
 function drawVectorDrawList(skCanvas, ck, drawList, bounds, provider = skiaFontProvider) {
   if (!drawList || !Array.isArray(drawList.ops) || drawList.ops.length === 0) return;
   if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
@@ -2523,36 +2598,127 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
         skiaFontProvider
       );
     } else {
-      const svgStr = node.svgPath || (node.props && node.props.svgPath) || st.svgPath;
-      if (svgStr) {
-        const skPath = ck.Path.MakeFromSVGString(svgStr);
-        if (skPath) {
-          const vp = new ck.Paint();
-          try {
-            const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
-            const padR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
-            const padT = st.paddingTop ?? st.paddingVertical ?? st.padding ?? 0;
-            const padB = st.paddingBottom ?? st.paddingVertical ?? st.padding ?? 0;
-            const innerW = Math.max(1, r.width - padL - padR);
-            const innerH = Math.max(1, r.height - padT - padB);
-            const bounds = skPath.computeTightBounds();
-            const bw = Math.max(0.001, bounds[2] - bounds[0]);
-            const bh = Math.max(0.001, bounds[3] - bounds[1]);
+      const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
+      const padR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
+      const padT = st.paddingTop ?? st.paddingVertical ?? st.padding ?? 0;
+      const padB = st.paddingBottom ?? st.paddingVertical ?? st.padding ?? 0;
+      const innerW = Math.max(1, r.width - padL - padR);
+      const innerH = Math.max(1, r.height - padT - padB);
+      const sfSymName =
+        node.sfSymbol ||
+        node.systemImage ||
+        (node.props && (node.props.sfSymbol || node.props.systemImage)) ||
+        st.sfSymbol;
+      const symMode =
+        st.symbolRenderingMode ||
+        (node.props && node.props.symbolRenderingMode) ||
+        'monochrome';
+      const fgPalette =
+        (Array.isArray(st.foregroundPalette) ? st.foregroundPalette : null) ||
+        (node.props && Array.isArray(node.props.foregroundPalette) ? node.props.foregroundPalette : null);
+      const rawLayers =
+        (Array.isArray(node.sfSymbolLayers) ? node.sfSymbolLayers : null) ||
+        (node.props && Array.isArray(node.props.sfSymbolLayers) ? node.props.sfSymbolLayers : null) ||
+        (sfSymName ? WORKER_SF_SYMBOL_LAYERS[sfSymName] || null : null);
+
+      if (rawLayers && rawLayers.length > 0 && symMode !== 'monochrome') {
+        const roleAlpha = { primary: 1.0, secondary: 0.5, tertiary: 0.25 };
+        const primaryColor = st.color || '#1C1C1E';
+        const built = [];
+        const vp = new ck.Paint();
+        try {
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const layer of rawLayers) {
+            if (!layer || typeof layer.path !== 'string') continue;
+            const skPath = ck.Path.MakeFromSVGString(layer.path);
+            if (!skPath) continue;
+            if (layer.fillRule === 'evenodd') {
+              skPath.setFillType(ck.FillType.EvenOdd);
+            }
+            const b = skPath.computeTightBounds();
+            if (b[2] > b[0] || b[3] > b[1]) {
+              if (b[0] < minX) minX = b[0];
+              if (b[1] < minY) minY = b[1];
+              if (b[2] > maxX) maxX = b[2];
+              if (b[3] > maxY) maxY = b[3];
+            }
+            const role = layer.role || 'primary';
+            const baseOp = typeof layer.opacity === 'number' ? layer.opacity : 1;
+            let layerColor = primaryColor;
+            let layerAlpha = baseOp;
+            if (symMode === 'hierarchical') {
+              layerAlpha = baseOp * (roleAlpha[role] ?? 1.0);
+            } else if (symMode === 'palette') {
+              const p0 = (fgPalette && fgPalette[0]) || primaryColor;
+              const p1 = (fgPalette && fgPalette[1]) || p0;
+              const p2 = (fgPalette && fgPalette[2]) || p1;
+              layerColor = role === 'primary' ? p0 : role === 'secondary' ? p1 : p2;
+              if (!fgPalette || fgPalette.length <= 1) {
+                layerAlpha = baseOp * (roleAlpha[role] ?? 1.0);
+              }
+            } else if (symMode === 'multicolor') {
+              layerColor = layer.multicolorDefault || primaryColor;
+            }
+            built.push({ skPath, color: layerColor, alpha: Math.max(0, Math.min(1, layerAlpha)) });
+          }
+          if (built.length > 0 && Number.isFinite(minX)) {
+            const bw = Math.max(0.001, maxX - minX);
+            const bh = Math.max(0.001, maxY - minY);
             const sc = Math.min(innerW / bw, innerH / bh);
             vp.setAntiAlias(true);
             vp.setStyle(ck.PaintStyle.Fill);
-            vp.setColor(skiaColor(ck, st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]));
             skCanvas.save();
             skCanvas.translate(
-              padL + (innerW - bw * sc) / 2 - bounds[0] * sc,
-              padT + (innerH - bh * sc) / 2 - bounds[1] * sc
+              padL + (innerW - bw * sc) / 2 - minX * sc,
+              padT + (innerH - bh * sc) / 2 - minY * sc
             );
             skCanvas.scale(sc, sc);
-            skCanvas.drawPath(skPath, vp);
+            for (const item of built) {
+              const c = skiaColor(ck, item.color, [0.11, 0.11, 0.118, 1]);
+              vp.setColor(ck.Color4f(c[0], c[1], c[2], Math.max(0, Math.min(1, c[3] * item.alpha))));
+              skCanvas.drawPath(item.skPath, vp);
+            }
             skCanvas.restore();
-          } finally {
-            vp.delete();
-            skPath.delete();
+          }
+        } finally {
+          vp.delete();
+          for (const item of built) {
+            item.skPath.delete();
+          }
+        }
+      } else {
+        const svgStr =
+          node.svgPath ||
+          (node.props && node.props.svgPath) ||
+          st.svgPath ||
+          (rawLayers ? rawLayers.map((l) => l.path).join(' ') : '');
+        if (svgStr) {
+          const skPath = ck.Path.MakeFromSVGString(svgStr);
+          if (skPath) {
+            const vp = new ck.Paint();
+            try {
+              const bounds = skPath.computeTightBounds();
+              const bw = Math.max(0.001, bounds[2] - bounds[0]);
+              const bh = Math.max(0.001, bounds[3] - bounds[1]);
+              const sc = Math.min(innerW / bw, innerH / bh);
+              vp.setAntiAlias(true);
+              vp.setStyle(ck.PaintStyle.Fill);
+              vp.setColor(skiaColor(ck, st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]));
+              skCanvas.save();
+              skCanvas.translate(
+                padL + (innerW - bw * sc) / 2 - bounds[0] * sc,
+                padT + (innerH - bh * sc) / 2 - bounds[1] * sc
+              );
+              skCanvas.scale(sc, sc);
+              skCanvas.drawPath(skPath, vp);
+              skCanvas.restore();
+            } finally {
+              vp.delete();
+              skPath.delete();
+            }
           }
         }
       }

@@ -396,6 +396,8 @@ export interface NodeStyle {
   textRuns?: TextRunStyle[];
   svgPath?: string;
   sfSymbol?: string;
+  symbolRenderingMode?: 'monochrome' | 'hierarchical' | 'palette' | 'multicolor';
+  foregroundPalette?: string[];
   contentMode?: 'cover' | 'contain' | 'fill';
   /** Non-scaling visual contents gravity (CALayer.contentsGravity). */
   contentsGravity?:

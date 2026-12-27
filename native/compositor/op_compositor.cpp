@@ -232,11 +232,13 @@ struct LayerNode {
   double contents_scale = 1.0;
   bool is_double_sided = true;
 
-  // Extended compositor effects (Liquid Glass / linear gradients)
+  // Extended compositor effects (Liquid Glass / linear gradients / SF Symbol modes)
   double backdrop_blur_sigma = 0.0;
   Rgba backdrop_tint{0.0, 0.0, 0.0, 0.0};
   double glass_specular_opacity = 0.0;
   LinearGradientData gradient;
+  uint32_t symbol_rendering_mode = OP_IMAGE_RENDERING_ORIGINAL;
+  std::vector<Rgba> foreground_palette;
 
   uint32_t content_kind = OP_CONTENT_NONE;
   TextData text_content;
@@ -2523,6 +2525,41 @@ struct op_compositor {
                 }
                 break;
               }
+              case OP_FIELD_SYMBOL_RENDERING_MODE: {
+                uint32_t mode = OP_IMAGE_RENDERING_ORIGINAL;
+                if (value_type != OP_VT_U32 || !rec.readU32(mode)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (mode != node->symbol_rendering_mode) {
+                  node->symbol_rendering_mode = mode;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_FOREGROUND_PALETTE: {
+                if (value_type != OP_VT_BYTES) return OP_COMP_ERR_INVALID_COMMIT;
+                std::vector<uint8_t> bytes;
+                if (!rec.readBytes(bytes)) return OP_COMP_ERR_INVALID_COMMIT;
+                std::vector<openpeach::Rgba> pal;
+                if (!bytes.empty()) {
+                  openpeach::BinaryReader pr(bytes.data(), bytes.size());
+                  uint32_t count = 0;
+                  if (!pr.readU32(count) || count > 64) {
+                    return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  pal.reserve(count);
+                  for (uint32_t ci = 0; ci < count; ++ci) {
+                    openpeach::Rgba c;
+                    if (!pr.readColor(c)) return OP_COMP_ERR_INVALID_COMMIT;
+                    pal.push_back(c);
+                  }
+                }
+                node->foreground_palette = std::move(pal);
+                local_changed = true;
+                visual_changed = true;
+                break;
+              }
               default:
                 if (!rec.skipTypedValue(value_type)) return OP_COMP_ERR_INVALID_COMMIT;
                 break;
@@ -3071,21 +3108,48 @@ struct op_compositor {
 
     SkPaint paint;
     paint.setAntiAlias(true);
-    if (node.image_content.rendering_mode == OP_IMAGE_RENDERING_TEMPLATE) {
+    const uint32_t effective_mode =
+        (node.symbol_rendering_mode != OP_IMAGE_RENDERING_ORIGINAL)
+            ? node.symbol_rendering_mode
+            : node.image_content.rendering_mode;
+    const openpeach::Rgba primary_tint =
+        !node.foreground_palette.empty() ? node.foreground_palette[0] : node.image_content.tint;
+    if (effective_mode == OP_IMAGE_RENDERING_TEMPLATE ||
+        effective_mode == OP_IMAGE_RENDERING_HIERARCHICAL ||
+        effective_mode == OP_IMAGE_RENDERING_PALETTE) {
       paint.setColorFilter(
-          SkColorFilters::Blend(node.image_content.tint.toSkColor(), SkBlendMode::kSrcIn));
+          SkColorFilters::Blend(primary_tint.toSkColor(), SkBlendMode::kSrcIn));
     }
     const SkSamplingOptions sampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
     canvas->drawImageRect(img, src, dst, sampling, &paint, SkCanvas::kFast_SrcRectConstraint);
   }
 
   void drawShapesContent(SkCanvas* canvas, const openpeach::LayerNode& node) {
-    for (const auto& shape : node.shapes) {
-      if (shape.fill.a > 0.0) {
+    for (size_t idx = 0; idx < node.shapes.size(); ++idx) {
+      const auto& shape = node.shapes[idx];
+      openpeach::Rgba resolved_fill = shape.fill;
+      if (node.symbol_rendering_mode == OP_IMAGE_RENDERING_HIERARCHICAL) {
+        const openpeach::Rgba base =
+            !node.foreground_palette.empty() ? node.foreground_palette[0] : shape.fill;
+        const double role_alpha = (idx == 0) ? 1.0 : ((idx == 1) ? 0.5 : 0.25);
+        resolved_fill = openpeach::Rgba{base.r, base.g, base.b, base.a * role_alpha};
+      } else if (node.symbol_rendering_mode == OP_IMAGE_RENDERING_PALETTE &&
+                 !node.foreground_palette.empty()) {
+        const size_t pal_idx = std::min(idx, node.foreground_palette.size() - 1);
+        resolved_fill = node.foreground_palette[pal_idx];
+        if (node.foreground_palette.size() == 1) {
+          const double role_alpha = (idx == 0) ? 1.0 : ((idx == 1) ? 0.5 : 0.25);
+          resolved_fill.a *= role_alpha;
+        }
+      } else if (node.symbol_rendering_mode == OP_IMAGE_RENDERING_TEMPLATE &&
+                 !node.foreground_palette.empty()) {
+        resolved_fill = node.foreground_palette[0];
+      }
+      if (resolved_fill.a > 0.0) {
         SkPaint fill_paint;
         fill_paint.setAntiAlias(true);
         fill_paint.setStyle(SkPaint::kFill_Style);
-        fill_paint.setColor(shape.fill.toSkColor());
+        fill_paint.setColor(resolved_fill.toSkColor());
         canvas->drawPath(shape.path, fill_paint);
       }
       if (shape.stroke.a > 0.0 && shape.line_width > 0.0) {
@@ -3318,7 +3382,9 @@ struct op_compositor {
           img_paint.setAntiAlias(true);
           img_paint.setAlphaf(static_cast<float>(cur.opacity));
           img_paint.setBlendMode(cur.blend_mode);
-          if (cmd.rendering_mode == OP_IMAGE_RENDERING_TEMPLATE) {
+          if (cmd.rendering_mode == OP_IMAGE_RENDERING_TEMPLATE ||
+              cmd.rendering_mode == OP_IMAGE_RENDERING_HIERARCHICAL ||
+              cmd.rendering_mode == OP_IMAGE_RENDERING_PALETTE) {
             img_paint.setColorFilter(
                 SkColorFilters::Blend(cmd.color.toSkColor(), SkBlendMode::kSrcIn));
           }
