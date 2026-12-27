@@ -6,11 +6,22 @@
  * Linux, macOS, and browser CanvasKit without proprietary Apple symbol fonts.
  */
 
+export type SfSymbolLayerRole = 'primary' | 'secondary' | 'tertiary';
+
+export interface SfSymbolVectorLayer {
+  path: string;
+  fillRule?: 'nonzero' | 'evenodd';
+  role: SfSymbolLayerRole;
+  multicolorDefault?: string;
+  opacity?: number;
+}
+
 export interface SfSymbolVectorSpec {
   name: string;
   path: string;
   viewBox: { width: number; height: number };
   fillRule?: 'nonzero' | 'evenodd';
+  layers?: SfSymbolVectorLayer[];
 }
 
 const VB24 = { width: 24, height: 24 } as const;

@@ -1755,6 +1755,16 @@ public extension View {
         return self
     }
 
+    func glassEffect(_ glass: Glass = .regular) -> Self {
+        _ = glass
+        return self
+    }
+
+    func glassEffect<S: Shape>(_ glass: Glass = .regular, in shape: S) -> Self {
+        _ = (glass, shape)
+        return self
+    }
+
     func layoutPriority(_ value: Double) -> _LayoutPriorityView<Self> {
         _LayoutPriorityView(content: self, priority: value)
     }

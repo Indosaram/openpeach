@@ -451,11 +451,11 @@ final class CanvasRenderingTests: XCTestCase {
         XCTAssertTrue(commands.contains { if case .drawText = $0 { return true }; return false })
         XCTAssertTrue(commands.contains { if case .drawImage = $0 { return true }; return false })
 
-        // Verify OPCM wire encoding emits VERSION_MINOR == 1 and OP_CONTENT_CANVAS == 5.
+        // Verify OPCM wire encoding emits VERSION_MINOR == 2 and OP_CONTENT_CANVAS == 5.
         let bytes = OPCommitEncoder.encode(sequence: 1, ops: [.setContent(id: 42, content: .canvas(commands))])
         XCTAssertGreaterThan(bytes.count, Int(OP_COMMIT_HEADER_SIZE))
         let minor = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
-        XCTAssertEqual(minor, 1)
+        XCTAssertEqual(minor, 2)
         // First record starts at offset 24: opcode(2) flags(2) recLen(4) layerId(4) contentKind(4)
         let b0 = UInt32(bytes[36])
         let b1 = UInt32(bytes[37]) << 8
@@ -544,5 +544,40 @@ final class CanvasRenderingTests: XCTestCase {
         XCTAssertTrue(frame.origin.x.isFinite && frame.origin.y.isFinite)
         XCTAssertEqual(frame.size.width, 0, accuracy: 1e-6)
         XCTAssertEqual(frame.size.height, 0, accuracy: 1e-6)
+    }
+
+    func testLiquidGlassAndSymbolAPIStubsCompileAndRender() {
+        let regularGlass = Glass.regular.tint(.blue).interactive()
+        XCTAssertEqual(regularGlass.variant, .regular)
+        XCTAssertEqual(regularGlass.tintColor, .blue)
+        XCTAssertTrue(regularGlass.isInteractive)
+
+        let clearGlass = Glass.clear.interactive(false)
+        XCTAssertEqual(clearGlass.variant, .clear)
+        XCTAssertFalse(clearGlass.isInteractive)
+
+        let view = GlassEffectContainer(spacing: 12) {
+            VStack(spacing: 8) {
+                Text("Liquid Glass")
+                    .glassEffect()
+                    .glassEffect(.regular.tint(.cyan), in: Capsule())
+                    .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 16))
+                Button("Glass Action") {}
+                    .buttonStyle(.glass)
+                Button("Glass Prominent") {}
+                    .buttonStyle(.glassProminent)
+                Image(systemName: "cloud.rain.fill")
+                    .symbolRenderingMode(.multicolor)
+                    .foregroundStyle(Color.white, Color.blue)
+                Image(systemName: "sun.max.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(Color.yellow, Color.orange, Color.red)
+            }
+        }
+
+        let host = _UIHostingView(rootView: view)
+        host.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        host.renderNow()
+        XCTAssertFalse(host.subviews.isEmpty)
     }
 }

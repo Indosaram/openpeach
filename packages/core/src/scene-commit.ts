@@ -15,7 +15,9 @@
  */
 import {
   CommitFormatError,
+  decodeColorPalette,
   decodeCommit,
+  encodeColorPalette,
   OP_ANIM,
   OP_ANIM_FLAG,
   OP_CALCULATION,
@@ -51,6 +53,7 @@ import {
   type OpValueType,
   type PathElement,
   type Quad,
+  type Rgba,
 } from './scene-commit-format.ts';
 import type { SpringConfig } from './ffi.ts';
 import type {
@@ -119,6 +122,10 @@ const S_CONTENTS_RECT = slot(OP_FIELD.CONTENTS_RECT);
 const S_CONTENTS_GRAVITY = slot(OP_FIELD.CONTENTS_GRAVITY);
 const S_CONTENTS_SCALE = slot(OP_FIELD.CONTENTS_SCALE);
 const S_DOUBLE_SIDED = slot(OP_FIELD.IS_DOUBLE_SIDED);
+const S_BACKDROP_BLUR_SIGMA = slot(OP_FIELD.BACKDROP_BLUR_SIGMA);
+const S_BACKDROP_TINT = slot(OP_FIELD.BACKDROP_TINT);
+const S_GLASS_SPECULAR_OPACITY = slot(OP_FIELD.GLASS_SPECULAR_OPACITY);
+const S_SYMBOL_RENDERING_MODE = slot(OP_FIELD.SYMBOL_RENDERING_MODE);
 
 const IDENTITY_3D: readonly number[] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const ALL_CORNERS = 15;
@@ -156,6 +163,7 @@ interface LayerState {
   readonly kind: number;
   readonly model: Float64Array;
   shadowPath: PathElement[] | null;
+  foregroundPalette: Rgba[] | null;
   content: CommitContent | null;
   parent: LayerState | null;
   /** Set while this layer is another layer's `mask` (a mask has no superlayer). */
@@ -398,6 +406,7 @@ export class SceneCommitApplier {
       kind,
       model: new Float64Array(LAYER_DEFAULTS),
       shadowPath: null,
+      foregroundPalette: null,
       content: null,
       parent: null,
       maskHost: null,
@@ -540,9 +549,13 @@ export class SceneCommitApplier {
   }
 
   private setBytesField(layer: LayerState, field: number, value: Uint8Array): void {
-    if (field !== OP_FIELD.SHADOW_PATH.id) return;
-    layer.shadowPath = value.length === 0 ? null : decodePathBytes(value);
-    markSelf(layer);
+    if (field === OP_FIELD.SHADOW_PATH.id) {
+      layer.shadowPath = value.length === 0 ? null : decodePathBytes(value);
+      markSelf(layer);
+    } else if (field === OP_FIELD.FOREGROUND_PALETTE.id) {
+      layer.foregroundPalette = value.length === 0 ? null : decodeColorPalette(value);
+      markSelf(layer);
+    }
   }
 
   /** Bookkeeping for U32 fields whose value refers to another layer. */
@@ -602,6 +615,12 @@ export class SceneCommitApplier {
     if (!layer) return null;
     if (field === OP_FIELD.SHADOW_PATH.id) {
       return { type: OP_VT.BYTES, value: layer.shadowPath ? encodePathBytes(layer.shadowPath) : new Uint8Array(0) };
+    }
+    if (field === OP_FIELD.FOREGROUND_PALETTE.id) {
+      return {
+        type: OP_VT.BYTES,
+        value: layer.foregroundPalette ? encodeColorPalette(layer.foregroundPalette) : new Uint8Array(0),
+      };
     }
     return fieldValue(layer, this.presentationValues(layer, time), field);
   }
@@ -735,8 +754,19 @@ export class SceneCommitApplier {
     originY: number,
     time: number | undefined
   ): SceneNodeInput {
-    const style = layerStyle(v, originX, originY, layer.shadowPath);
+    const style = layerStyle(v, originX, originY, layer.shadowPath, layer.foregroundPalette);
     const node: SceneNodeInput = { type: 'View', key: `layer:${layer.id}`, style };
+    const blurSigma = v[S_BACKDROP_BLUR_SIGMA]!;
+    const backdropTint = colorAt(v, S_BACKDROP_TINT);
+    const specularOpacity = v[S_GLASS_SPECULAR_OPACITY]!;
+    if (blurSigma > 0 || backdropTint !== undefined || specularOpacity > 0) {
+      node.glassEffect = {
+        material: specularOpacity > 0 ? 'regular' : 'clear',
+        blurRadius: blurSigma,
+        tintColor: backdropTint ?? 'rgba(0, 0, 0, 0)',
+        refraction: specularOpacity,
+      };
+    }
     const content = layer.content;
     if (content) this.applyContent(node, style, content, v);
     if (time === undefined) {
@@ -950,6 +980,12 @@ function fieldValue(layer: LayerState, values: Float64Array, field: number): Com
   if (field === OP_FIELD.SHADOW_PATH.id) {
     return { type: OP_VT.BYTES, value: layer.shadowPath ? encodePathBytes(layer.shadowPath) : new Uint8Array(0) };
   }
+  if (field === OP_FIELD.FOREGROUND_PALETTE.id) {
+    return {
+      type: OP_VT.BYTES,
+      value: layer.foregroundPalette ? encodeColorPalette(layer.foregroundPalette) : new Uint8Array(0),
+    };
+  }
   const base = field <= MAX_FIELD_ID ? FIELD_SLOT[field]! : -1;
   if (base < 0) return null;
   const type = FIELD_TYPE[field]! as OpValueType;
@@ -1020,7 +1056,20 @@ function decomposeAffine(
   return { translateX: m(12), translateY: m(13), rotate: Math.atan2(b, a), scaleX, scaleY: (a * d - b * c) / scaleX };
 }
 
-function layerStyle(v: Float64Array, originX: number, originY: number, shadowPath: PathElement[] | null): NodeStyle {
+const SYMBOL_RENDERING_MODE_NAME: Readonly<Record<number, string>> = {
+  [OP_IMAGE_RENDERING.TEMPLATE]: 'monochrome',
+  [OP_IMAGE_RENDERING.HIERARCHICAL]: 'hierarchical',
+  [OP_IMAGE_RENDERING.PALETTE]: 'palette',
+  [OP_IMAGE_RENDERING.MULTICOLOR]: 'multicolor',
+};
+
+function layerStyle(
+  v: Float64Array,
+  originX: number,
+  originY: number,
+  shadowPath: PathElement[] | null,
+  foregroundPalette: Rgba[] | null
+): NodeStyle {
   const width = v[S_BOUNDS + 2]!;
   const height = v[S_BOUNDS + 3]!;
   const anchorX = v[S_ANCHOR]!;
@@ -1074,6 +1123,15 @@ function layerStyle(v: Float64Array, originX: number, originY: number, shadowPat
     style.shadowOffsetY = v[S_SHADOW_OFFSET + 1];
     (style as Record<string, unknown>).__caLayerShadow = true;
     if (shadowPath) style.shadowPath = svgPathData(shadowPath, v[S_BOUNDS]!, v[S_BOUNDS + 1]!);
+  }
+  if (v[S_BACKDROP_BLUR_SIGMA]! > 0) style.backdropBlurSigma = v[S_BACKDROP_BLUR_SIGMA];
+  const backdropTint = colorAt(v, S_BACKDROP_TINT);
+  if (backdropTint) style.backdropTint = backdropTint;
+  if (v[S_GLASS_SPECULAR_OPACITY]! > 0) style.glassSpecularOpacity = v[S_GLASS_SPECULAR_OPACITY];
+  const symbolMode = SYMBOL_RENDERING_MODE_NAME[v[S_SYMBOL_RENDERING_MODE]!];
+  if (symbolMode) style.symbolRenderingMode = symbolMode;
+  if (foregroundPalette && foregroundPalette.length > 0) {
+    style.foregroundPalette = foregroundPalette.map(cssColor);
   }
   return style;
 }
