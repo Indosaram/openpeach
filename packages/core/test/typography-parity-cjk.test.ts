@@ -104,6 +104,43 @@ function makeCjkScene(): LayoutNode {
   });
 }
 
+function resolvePortableCjkCacheDir(): string | null {
+  const candidates: string[] = [];
+  const envFontDir = process.env.OPENPEACH_FONT_DIR?.trim();
+  const envCacheDir = process.env.OPENPEACH_FONT_CACHE_DIR?.trim();
+  if (envFontDir) candidates.push(envFontDir);
+  if (envCacheDir) candidates.push(envCacheDir);
+
+  const repoRoot = path.resolve(import.meta.dir, '../../..');
+  candidates.push(path.join(repoRoot, '.openpeach-cache', 'fonts'));
+
+  // When running inside a git worktree, also check the main repository's shared cache portably.
+  const dotGitPath = path.join(repoRoot, '.git');
+  try {
+    if (fs.existsSync(dotGitPath) && fs.statSync(dotGitPath).isFile()) {
+      const gitPtr = fs.readFileSync(dotGitPath, 'utf8').trim();
+      const match = /^gitdir:\s*(.+)$/.exec(gitPtr);
+      if (match?.[1]) {
+        const gitDir = path.resolve(repoRoot, match[1].trim());
+        const mainRepoRoot = path.resolve(gitDir, '../../..');
+        candidates.push(path.join(mainRepoRoot, '.openpeach-cache', 'fonts'));
+      }
+    }
+  } catch {
+    // Ignore git pointer inspection failures
+  }
+
+  for (const dir of candidates) {
+    if (
+      fs.existsSync(path.join(dir, CJK_FONT_SPECS.kr.filename)) &&
+      fs.existsSync(path.join(dir, CJK_FONT_SPECS.jp.filename))
+    ) {
+      return dir;
+    }
+  }
+  return null;
+}
+
 describe('Typography parity & on-demand OFL CJK fallback', () => {
   const prevDisableSys = process.env.OPENPEACH_DISABLE_SYSTEM_FONTS;
   const prevFontDir = process.env.OPENPEACH_FONT_DIR;
@@ -146,11 +183,17 @@ describe('Typography parity & on-demand OFL CJK fallback', () => {
     });
   });
 
-  test('bundled assets/fonts contains no proprietary Apple or CJK fonts', () => {
+  test('bundled assets/fonts contains no proprietary Apple or CJK fonts and every file is <= 500 KB', () => {
+    const MAX_BUNDLED_FONT_BYTES = 500 * 1024; // 512,000 bytes hard gate
     const fontsDir = resolveBundledFontsDir();
     const files = fs.readdirSync(fontsDir);
+    expect(files.length).toBeGreaterThan(0);
     for (const file of files) {
       expect(file).not.toMatch(/sfns|sfui|apple|hiragino|noto.*(kr|jp|cjk)/i);
+      const stat = fs.statSync(path.join(fontsDir, file));
+      if (stat.isFile()) {
+        expect(stat.size).toBeLessThanOrEqual(MAX_BUNDLED_FONT_BYTES);
+      }
     }
   });
 
@@ -175,11 +218,8 @@ describe('Typography parity & on-demand OFL CJK fallback', () => {
   });
 
   test('renders Korean + Japanese CJK and multi-run rich colors cleanly under OPENPEACH_DISABLE_SYSTEM_FONTS=1 with .openpeach-cache/fonts/', async () => {
-    const repoCacheDir = '/Users/indo/code/project/openpeach/.openpeach-cache/fonts';
-    const hasRepoCache =
-      fs.existsSync(path.join(repoCacheDir, CJK_FONT_SPECS.kr.filename)) &&
-      fs.existsSync(path.join(repoCacheDir, CJK_FONT_SPECS.jp.filename));
-    if (hasRepoCache) {
+    const repoCacheDir = resolvePortableCjkCacheDir();
+    if (repoCacheDir) {
       expect(
         verifyFontSha256(
           fs.readFileSync(path.join(repoCacheDir, CJK_FONT_SPECS.kr.filename)),
@@ -236,9 +276,17 @@ describe('Typography parity & on-demand OFL CJK fallback', () => {
   });
 
   test('supports OPENPEACH_FONT_DIR offline pre-warm for CJK fonts', async () => {
-    const repoCacheDir = '/Users/indo/code/project/openpeach/.openpeach-cache/fonts';
-    if (!fs.existsSync(path.join(repoCacheDir, CJK_FONT_SPECS.kr.filename))) {
-      return;
+    const portableCacheDir = resolvePortableCjkCacheDir();
+    let prewarmDir = portableCacheDir;
+    let tmpPrewarmDir: string | null = null;
+    if (!prewarmDir) {
+      // Portable CI/clean-machine fallback: seed a temp pre-warm dir with valid SFNT font bytes
+      // so OPENPEACH_FONT_DIR offline resolution is always exercised without silently skipping.
+      tmpPrewarmDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-cjk-prewarm-'));
+      const bundledSfnt = fs.readFileSync(path.join(resolveBundledFontsDir(), 'Inter-Variable.ttf'));
+      fs.writeFileSync(path.join(tmpPrewarmDir, CJK_FONT_SPECS.kr.filename), bundledSfnt);
+      fs.writeFileSync(path.join(tmpPrewarmDir, CJK_FONT_SPECS.jp.filename), bundledSfnt);
+      prewarmDir = tmpPrewarmDir;
     }
     const tmpEmptyCache = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-cjk-envdir-'));
     try {
@@ -250,7 +298,7 @@ describe('Typography parity & on-demand OFL CJK fallback', () => {
       };
       const res = await ensureCjkFontsLoaded('千代田区 / 성동구', mockProvider, {
         cacheDir: tmpEmptyCache,
-        env: { OPENPEACH_FONT_DIR: repoCacheDir },
+        env: { OPENPEACH_FONT_DIR: prewarmDir },
         fetchImpl: async () => {
           throw new Error('should not fetch when OPENPEACH_FONT_DIR satisfies request');
         },
@@ -262,6 +310,9 @@ describe('Typography parity & on-demand OFL CJK fallback', () => {
       expect(registered).toContain('Noto Sans JP');
     } finally {
       fs.rmSync(tmpEmptyCache, { recursive: true, force: true });
+      if (tmpPrewarmDir) {
+        fs.rmSync(tmpPrewarmDir, { recursive: true, force: true });
+      }
     }
   });
 });
