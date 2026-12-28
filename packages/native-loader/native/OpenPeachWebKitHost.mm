@@ -990,6 +990,11 @@ static WKWebView * _Nullable op_findWKWebViewInApp(UIApplication *app) {
     NSString *_lastStatus;
     NSString *_lastDomSignature;
     NSInteger _stableChecks;
+    BOOL _hasAnimProgressSample;
+    double _lastTimelineTime;
+    double _lastFiniteAnimTimeSum;
+    double _animStallStartPerfNow;
+    double _pendingStallStartPerfNow;
     dispatch_source_t _deadlineTimer;
     dispatch_source_t _retryTimer;
 }
@@ -1191,8 +1196,11 @@ static OpenPeachCaptureController * _Nullable gCaptureController = nil;
         @"    }"
         @"  }"
         @"  let activeFiniteAnims = 0;"
-        @"  if (typeof document.getAnimations === 'function') {"
-        @"    const anims = document.getAnimations({ subtree: true });"
+        @"  let pendingFiniteAnims = 0;"
+        @"  let finiteAnimTimeSum = 0;"
+        @"  const scanAnims = (doc) => {"
+        @"    if (!doc || typeof doc.getAnimations !== 'function') return;"
+        @"    const anims = doc.getAnimations({ subtree: true });"
         @"    for (let i = 0; i < anims.length; i++) {"
         @"      const a = anims[i];"
         @"      if (!a || a.playState !== 'running') continue;"
@@ -1202,14 +1210,24 @@ static OpenPeachCaptureController * _Nullable gCaptureController = nil;
         @"      const activeDur = t.activeDuration;"
         @"      if (Number.isFinite(iters) && Number.isFinite(activeDur) && activeDur > 0 && activeDur < 10000) {"
         @"        activeFiniteAnims++;"
+        @"        if (a.pending || a.startTime === null) pendingFiniteAnims++;"
+        @"        if (typeof a.currentTime === 'number' && Number.isFinite(a.currentTime)) finiteAnimTimeSum += a.currentTime;"
         @"      }"
         @"    }"
-        @"  }"
+        @"    const frames = doc.querySelectorAll ? doc.querySelectorAll('iframe') : [];"
+        @"    for (let i = 0; i < frames.length; i++) {"
+        @"      try { if (frames[i].contentDocument) scanAnims(frames[i].contentDocument); } catch (_) {}"
+        @"    }"
+        @"  };"
+        @"  scanAnims(document);"
+        @"  const timelineTime = (document.timeline && typeof document.timeline.currentTime === 'number' && Number.isFinite(document.timeline.currentTime)) ? document.timeline.currentTime : -1;"
+        @"  const perfNow = performance.now();"
+        @"  const docHidden = Boolean(document.hidden);"
         @"  const mutSeq = typeof window.__openpeachMutSeq === 'number' ? window.__openpeachMutSeq : 0;"
         @"  const lastMutAt = typeof window.__openpeachLastMutAt === 'number' ? window.__openpeachLastMutAt : 0;"
-        @"  const msSinceLastMut = Math.max(0, performance.now() - lastMutAt);"
+        @"  const msSinceLastMut = Math.max(0, perfNow - lastMutAt);"
         @"  const href = location ? String(location.href) : '';"
-        @"  return { ready, textLen, childCount, fontsReady, pendingImages, activeFiniteAnims, mutSeq, msSinceLastMut, href };"
+        @"  return { ready, textLen, childCount, fontsReady, pendingImages, activeFiniteAnims, pendingFiniteAnims, finiteAnimTimeSum, timelineTime, perfNow, docHidden, mutSeq, msSinceLastMut, href };"
         @"})()";
 
     [wv evaluateJavaScript:js completionHandler:^(id _Nullable result, NSError * _Nullable error) {
@@ -1218,6 +1236,7 @@ static OpenPeachCaptureController * _Nullable gCaptureController = nil;
             self->_checkInFlight = NO;
             self->_stableChecks = 0;
             self->_lastDomSignature = nil;
+            self->_hasAnimProgressSample = NO;
             self->_lastStatus = [NSString stringWithFormat:@"DOM readiness probe pending (%@)",
                                  error ? error.localizedDescription : @"no result"];
             [self scheduleRetryForWebView:wv delayMs:100];
@@ -1230,6 +1249,11 @@ static OpenPeachCaptureController * _Nullable gCaptureController = nil;
         BOOL fontsReady = [info[@"fontsReady"] boolValue];
         NSInteger pendingImages = [info[@"pendingImages"] integerValue];
         NSInteger activeFiniteAnims = [info[@"activeFiniteAnims"] integerValue];
+        NSInteger pendingFiniteAnims = [info[@"pendingFiniteAnims"] integerValue];
+        double finiteAnimTimeSum = [info[@"finiteAnimTimeSum"] doubleValue];
+        double timelineTime = [info[@"timelineTime"] doubleValue];
+        double perfNow = [info[@"perfNow"] doubleValue];
+        BOOL docHidden = [info[@"docHidden"] boolValue];
         NSInteger mutSeq = [info[@"mutSeq"] integerValue];
         double msSinceLastMut = [info[@"msSinceLastMut"] doubleValue];
         NSString *href = [info[@"href"] isKindOfClass:[NSString class]] ? info[@"href"] : @"";
@@ -1238,10 +1262,90 @@ static OpenPeachCaptureController * _Nullable gCaptureController = nil;
             self->_checkInFlight = NO;
             self->_stableChecks = 0;
             self->_lastDomSignature = nil;
+            self->_hasAnimProgressSample = NO;
             self->_lastStatus = [NSString stringWithFormat:@"navigation not ready (ready=%d, textLen=%ld, children=%ld, href=%@)",
                                  ready ? 1 : 0, (long)textLen, (long)childCount, href];
             [self scheduleRetryForWebView:wv delayMs:100];
             return;
+        }
+
+        if (activeFiniteAnims == 0) {
+            self->_hasAnimProgressSample = NO;
+            self->_animStallStartPerfNow = 0;
+            self->_pendingStallStartPerfNow = 0;
+        } else {
+            if (!self->_hasAnimProgressSample) {
+                self->_hasAnimProgressSample = YES;
+                self->_lastTimelineTime = timelineTime;
+                self->_lastFiniteAnimTimeSum = finiteAnimTimeSum;
+                self->_animStallStartPerfNow = perfNow;
+                self->_pendingStallStartPerfNow = pendingFiniteAnims > 0 ? perfNow : 0;
+            } else {
+                BOOL timelineAdvanced = (timelineTime > self->_lastTimelineTime + 0.5);
+                BOOL animTimeAdvanced = (finiteAnimTimeSum > self->_lastFiniteAnimTimeSum + 0.5);
+                if (timelineAdvanced || animTimeAdvanced) {
+                    self->_lastTimelineTime = timelineTime;
+                    self->_animStallStartPerfNow = perfNow;
+                }
+                if (animTimeAdvanced || pendingFiniteAnims == 0) {
+                    self->_lastFiniteAnimTimeSum = finiteAnimTimeSum;
+                    self->_pendingStallStartPerfNow = pendingFiniteAnims > 0 ? perfNow : 0;
+                } else if (self->_pendingStallStartPerfNow == 0) {
+                    self->_pendingStallStartPerfNow = perfNow;
+                }
+
+                BOOL timelineStalled = (!timelineAdvanced && !animTimeAdvanced &&
+                                        (perfNow - self->_animStallStartPerfNow) >= 300.0);
+                BOOL pendingStalled = (pendingFiniteAnims > 0 && !animTimeAdvanced &&
+                                       self->_pendingStallStartPerfNow > 0 &&
+                                       (perfNow - self->_pendingStallStartPerfNow) >= 1000.0);
+
+                if (timelineStalled || pendingStalled) {
+                    // The page's animation timeline cannot advance on its own
+                    // (e.g. hidden/ordered-out/occluded window). Bring stalled
+                    // finite animations to their exact W3C end state via Web
+                    // Animations API finish() and re-verify readiness/DOM stability.
+                    NSString *finishStalledJs =
+                        @"(() => {"
+                        @"  const finishFinite = (doc) => {"
+                        @"    if (!doc || typeof doc.getAnimations !== 'function') return 0;"
+                        @"    let finished = 0;"
+                        @"    const anims = doc.getAnimations({ subtree: true });"
+                        @"    for (let i = 0; i < anims.length; i++) {"
+                        @"      const a = anims[i];"
+                        @"      if (!a || a.playState !== 'running') continue;"
+                        @"      const t = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;"
+                        @"      if (!t) continue;"
+                        @"      const iters = t.iterations;"
+                        @"      const activeDur = t.activeDuration;"
+                        @"      if (Number.isFinite(iters) && Number.isFinite(activeDur) && activeDur > 0 && activeDur < 10000) {"
+                        @"        try { a.finish(); finished++; } catch (_) {}"
+                        @"      }"
+                        @"    }"
+                        @"    const frames = doc.querySelectorAll ? doc.querySelectorAll('iframe') : [];"
+                        @"    for (let i = 0; i < frames.length; i++) {"
+                        @"      try { if (frames[i].contentDocument) finished += finishFinite(frames[i].contentDocument); } catch (_) {}"
+                        @"    }"
+                        @"    return finished;"
+                        @"  };"
+                        @"  return finishFinite(document);"
+                        @"})()";
+                    self->_hasAnimProgressSample = NO;
+                    self->_animStallStartPerfNow = 0;
+                    self->_pendingStallStartPerfNow = 0;
+                    self->_stableChecks = 0;
+                    self->_lastDomSignature = nil;
+                    self->_lastStatus = [NSString stringWithFormat:@"finishing stalled finite animations (active=%ld, hidden=%d)",
+                                         (long)activeFiniteAnims, docHidden ? 1 : 0];
+                    [wv evaluateJavaScript:finishStalledJs completionHandler:^(id _Nullable finRes, NSError * _Nullable finErr) {
+                        (void)finRes; (void)finErr;
+                        if (self->_completed) return;
+                        self->_checkInFlight = NO;
+                        [self scheduleRetryForWebView:wv delayMs:80];
+                    }];
+                    return;
+                }
+            }
         }
 
         if (!fontsReady || pendingImages > 0 || activeFiniteAnims > 0) {
