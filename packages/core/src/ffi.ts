@@ -1980,7 +1980,7 @@ export function clearCoreTextCustomFonts(): void {
 
 let lastSyncedPreferredLanguagesCsv: string | null = null;
 
-function syncPreferredLanguagesToCoreText(syms: CoreTextFfiSyms): void {
+function syncPreferredLanguagesToCoreText(syms: CoreTextLibrarySymbols): void {
   if (!bunFfiModule) return;
   const preferredCsv = getPreferredLanguages().join(',');
   if (preferredCsv !== lastSyncedPreferredLanguagesCsv) {

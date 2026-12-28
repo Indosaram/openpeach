@@ -19,14 +19,14 @@ function runCoreTextProbe(homeOverride?: string): ProbeOutput {
     import {
       measureTextWithCoreText,
       rasterizeTextWithCoreText,
-      setCoreTextPreferredLanguages,
     } from './packages/core/src/ffi.ts';
+    import { setPreferredLanguages } from './packages/core/src/skia-text-measurer.ts';
 
     const sample = '東京都千代田区 現在地';
     const hash = (rgba: Uint8Array) => createHash('sha256').update(rgba).digest('hex');
 
     function probe(langs: string[]) {
-      setCoreTextPreferredLanguages(langs);
+      setPreferredLanguages(langs);
       const m = measureTextWithCoreText({
         text: sample,
         maxWidthPt: 340,
