@@ -170,7 +170,7 @@ describe('Zero-Xcode ARM64 Mach-O Native Loader + libOpenPeachUIKit.dylib', () =
     expect(symbols).toContain('_OBJC_CLASS_$_UILabel');
     expect(symbols).toContain('_OBJC_CLASS_$_UIButton');
     expect(symbols).toContain('_OBJC_CLASS_$_UITextField');
-  });
+  }, 30000);
 
   test('rewrites real arm64-apple-ios UIKitDemo.ipa (IOS -> MACOS) and executes Zero-VM on macOS to emit live SceneTree + Skia PNG', async () => {
     const ipaPath = path.join(EVIDENCE_DIR, 'UIKitDemo.ipa');

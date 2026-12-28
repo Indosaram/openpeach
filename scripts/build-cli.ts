@@ -24,7 +24,7 @@ const cliBuild = await Bun.build({
   entrypoints: [cliEntry],
   target: 'bun',
   outdir: distDir,
-  minify: false,
+  minify: { whitespace: true, syntax: true },
   sourcemap: 'linked',
   external: ['canvaskit-wasm', 'react', 'react-reconciler'],
 });

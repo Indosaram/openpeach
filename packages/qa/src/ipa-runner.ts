@@ -61,15 +61,33 @@ import {
   launchApp,
   terminateApp,
 } from './simctl-oracle.ts';
+import {
+  inspectHbcCompatibility,
+  runHermesBytecode,
+} from './hermes-vm.ts';
+import {
+  analyzeMachOForNativeLoader,
+  rewriteAndRunMachOZeroVm,
+} from '../../native-loader/src/macho-runner.ts';
 
 export type IpaExecutionMode =
   | 'rn-jsbundle-skia'
+  | 'hermes-vm'
   | 'webview-bundle'
+  | 'native-zero-vm'
   | 'native-simulator'
   | 'native-device'
   | 'bundle-audit-preview';
 
-export type RequestedIpaMode = 'auto' | 'skia' | 'webview' | 'simulator' | 'device' | 'audit';
+export type RequestedIpaMode =
+  | 'auto'
+  | 'skia'
+  | 'hermes'
+  | 'webview'
+  | 'native-zero-vm'
+  | 'simulator'
+  | 'device'
+  | 'audit';
 
 export interface ConnectedIosDevice {
   udid: string;
@@ -249,8 +267,32 @@ function resolveMode(
       mode: 'bundle-audit-preview',
       reason:
         payload.rnBundleFormat === 'hermes-bytecode'
-          ? 'React Native main.jsbundle is compiled Hermes bytecode (not plain JS); falling back to honest bundle-audit-preview.'
+          ? 'React Native main.jsbundle is compiled Hermes bytecode (not plain JS); use --mode hermes or falling back to honest bundle-audit-preview.'
           : 'No plain-JS React Native main.jsbundle found; falling back to honest bundle-audit-preview.',
+    };
+  }
+  if (requested === 'hermes') {
+    if (payload.rnJsBundlePath && payload.rnBundleFormat === 'hermes-bytecode') {
+      return {
+        mode: 'hermes-vm',
+        reason: 'Explicitly requested --mode hermes for compiled Hermes .hbc bytecode bundle (Zero-VM).',
+      };
+    }
+    return {
+      mode: 'bundle-audit-preview',
+      reason: 'No compiled Hermes .hbc bundle found; falling back to honest bundle-audit-preview.',
+    };
+  }
+  if (requested === 'native-zero-vm') {
+    if (process.platform === 'darwin' && machO && !machO.isEncrypted && machO.architectures.includes('arm64')) {
+      return {
+        mode: 'native-zero-vm',
+        reason: 'Explicitly requested --mode native-zero-vm; executing arm64 Mach-O natively on macOS via libOpenPeachUIKit.dylib (Zero Xcode / Zero simctl).',
+      };
+    }
+    return {
+      mode: 'bundle-audit-preview',
+      reason: 'Zero-VM native Mach-O execution requires macOS Apple Silicon and an unencrypted arm64 binary; falling back to bundle-audit-preview.',
     };
   }
   if (requested === 'webview') {
@@ -1612,6 +1654,58 @@ export async function runIpaTest(
       a11yTree = res.a11yTree;
       screenshotBytes = res.screenshotBytes;
       finalScreenshotPath = res.screenshotPath;
+    } else if (mode === 'hermes-vm') {
+      const hbcPath = inspection.payload.rnJsBundlePath!;
+      const compat = await inspectHbcCompatibility(hbcPath);
+      checks.push({
+        id: 'hermes_hbc_compatibility',
+        name: 'Meta Hermes HBC bytecode compatibility',
+        status: compat.compatible ? 'pass' : 'warn',
+        detail: compat.reason,
+      });
+      if (compat.compatible) {
+        const res = await runHermesBytecode({
+          hbcPath,
+          appName: inspection.metadata.displayName ?? inspection.metadata.bundleName ?? undefined,
+          device: device.id,
+          screenshotOutPath: screenshotOutPath ?? undefined,
+        });
+        checks.push({
+          id: 'hermes_vm_exec',
+          name: 'Zero-VM Meta Hermes bytecode execution',
+          status: res.success ? 'pass' : 'warn',
+          detail: res.success
+            ? `Executed HBC v${res.bundleHbcVersion} in Meta Hermes (${res.hermesBin}) with exit 0, ${res.nodeCount} scene nodes (${res.interactiveCount} interactive).`
+            : res.error ?? `Hermes VM exited with code ${res.exitCode}.`,
+        });
+        screenshotBytes = res.screenshotBytes;
+        finalScreenshotPath = res.screenshotPath;
+      }
+    } else if (mode === 'native-zero-vm') {
+      const compat = await analyzeMachOForNativeLoader(handle.appBundleDir);
+      checks.push({
+        id: 'native_zero_vm_compat',
+        name: 'Zero-VM Mach-O framework compatibility',
+        status: compat.canRunZeroVm ? 'pass' : 'warn',
+        detail: compat.reason,
+      });
+      if (compat.canRunZeroVm) {
+        const res = await rewriteAndRunMachOZeroVm({
+          ipaOrBinaryPath: handle.appBundleDir,
+          device: device.id,
+          screenshotOutPath: screenshotOutPath ?? undefined,
+        });
+        checks.push({
+          id: 'native_zero_vm_exec',
+          name: 'Zero-Xcode ARM64 Mach-O execution (libOpenPeachUIKit.dylib)',
+          status: res.success ? 'pass' : 'fail',
+          detail: res.success
+            ? `Rewrote ${res.beforePlatform} -> ${res.afterPlatform}, executed natively on macOS (exit 0, ${res.durationMs}ms), captured ${res.nodeCount} UIKit nodes (${res.interactiveCount} interactive).`
+            : res.error ?? `Native process exited with code ${res.exitCode}.`,
+        });
+        screenshotBytes = res.screenshotBytes;
+        finalScreenshotPath = res.screenshotPath;
+      }
     } else if (mode === 'webview-bundle') {
       const res = await runWebViewBundleTest(
         handle,

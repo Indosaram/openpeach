@@ -153,10 +153,16 @@ export async function ensureOpenPeachUIKitDylib(outDir?: string): Promise<string
   fs.mkdirSync(targetDir, { recursive: true });
   const dylibPath = path.join(targetDir, 'libOpenPeachUIKit.dylib');
 
-  const nativeDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../native');
-  const sourcePath = path.join(nativeDir, 'OpenPeachUIKit.mm');
-  if (!fs.existsSync(sourcePath)) {
-    throw new Error(`OpenPeachUIKit.mm source not found at ${sourcePath}`);
+  const moduleDir = path.dirname(new URL(import.meta.url).pathname);
+  const candidateSources = [
+    path.resolve(moduleDir, '../native/OpenPeachUIKit.mm'),
+    path.resolve(moduleDir, '../packages/native-loader/native/OpenPeachUIKit.mm'),
+    path.resolve(process.cwd(), 'packages/native-loader/native/OpenPeachUIKit.mm'),
+  ];
+  const sourcePath = candidateSources.find((p) => fs.existsSync(p)) ?? null;
+  if (!sourcePath) {
+    if (fs.existsSync(dylibPath)) return dylibPath;
+    throw new Error(`OpenPeachUIKit.mm source not found (checked ${candidateSources.join(', ')})`);
   }
 
   const needsBuild =

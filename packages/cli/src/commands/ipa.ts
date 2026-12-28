@@ -36,7 +36,16 @@ import {
 } from '../../../core/src/index.ts';
 import { encodeSceneDiff } from '../../../streaming/src/index.ts';
 
-const VALID_MODES = new Set<RequestedIpaMode>(['auto', 'skia', 'webview', 'simulator', 'device', 'audit']);
+const VALID_MODES = new Set<RequestedIpaMode>([
+  'auto',
+  'skia',
+  'hermes',
+  'webview',
+  'native-zero-vm',
+  'simulator',
+  'device',
+  'audit',
+]);
 
 function parseFlag(args: string[], name: string): string | undefined {
   for (let i = 0; i < args.length; i++) {
