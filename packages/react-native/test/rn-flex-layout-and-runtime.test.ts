@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { computeLayout, type SceneNodeInput } from '../../core/src/scene.ts';
 import { ReactNativeVersion } from '../src/index.ts';
 import { applyReactNativeFlexLayout } from '../src/rn-runner.ts';
+import { roundLayoutTreeToPixelGrid } from '../src/rn-flex-layout.ts';
 
 function layoutRN(scene: SceneNodeInput, width = 400, height = 800) {
   const viewport = { x: 0, y: 0, width, height };
@@ -180,5 +181,30 @@ describe('React Native runtime globals — HermesInternal', () => {
     const props = hermes.getRuntimeProperties();
     expect(props['OSS Release Version']).toBe(`for RN ${ReactNativeVersion.getVersionString()}`);
     expect(hermes.hasPromise()).toBe(true);
+  });
+
+  test('roundLayoutTreeToPixelGrid snaps fractional boxes to integer physical pixels without edge drift', () => {
+    const scale = 2.8125;
+    const tree = layoutRN(
+      {
+        type: 'View',
+        style: { width: 384, height: 853.3333333333334 },
+        children: [
+          {
+            type: 'View',
+            testID: 'box',
+            style: { marginTop: 296.95, width: 352, height: 49.77777777777778 },
+          },
+        ],
+      },
+      384,
+      853.3333333333334,
+    );
+    roundLayoutTreeToPixelGrid(tree, scale);
+    const box = tree.children[0]!;
+    expect(Math.abs(box.modelRect.x * scale - Math.round(box.modelRect.x * scale))).toBeLessThan(1e-6);
+    expect(Math.abs(box.modelRect.y * scale - Math.round(box.modelRect.y * scale))).toBeLessThan(1e-6);
+    expect(Math.abs((box.modelRect.y + box.modelRect.height) * scale - Math.round((box.modelRect.y + box.modelRect.height) * scale))).toBeLessThan(1e-6);
+    expect(box.presentationRect).toEqual(box.modelRect);
   });
 });

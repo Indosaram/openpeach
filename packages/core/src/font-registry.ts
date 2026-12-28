@@ -431,6 +431,7 @@ export function registerSkiaFont(family: string, data: ArrayBuffer | Uint8Array)
   }
   const arrayBuf = toOwnedArrayBuffer(data);
   customSkiaFonts.set(family, arrayBuf);
+  customFontLineHeightRatioCache.delete(family.trim().toLowerCase());
   if (activeFontProvider) {
     try {
       activeFontProvider.registerFont(arrayBuf, family);
@@ -466,6 +467,75 @@ export function getRegisteredSkiaFontData(family: string): ArrayBuffer | undefin
   return undefined;
 }
 
+const customFontLineHeightRatioCache = new Map<string, number | null>();
+
+/**
+ * Reads `(ascent - descent + lineGap) / unitsPerEm` from the SFNT `head` and `hhea`
+ * tables of a registered TTF/OTF font. Returns `null` if unavailable or invalid.
+ */
+export function getRegisteredSkiaFontLineHeightRatio(family: string): number | null {
+  if (!family) return null;
+  const key = family.trim().toLowerCase();
+  const cached = customFontLineHeightRatioCache.get(key);
+  if (cached !== undefined) return cached;
+  const buf = getRegisteredSkiaFontData(family);
+  if (!buf || buf.byteLength < 12) {
+    customFontLineHeightRatioCache.set(key, null);
+    return null;
+  }
+  const view = new DataView(buf);
+  const numTables = view.getUint16(4, false);
+  if (12 + numTables * 16 > buf.byteLength) {
+    customFontLineHeightRatioCache.set(key, null);
+    return null;
+  }
+  let headOff = -1;
+  let headLen = 0;
+  let hheaOff = -1;
+  let hheaLen = 0;
+  for (let i = 0; i < numTables; i++) {
+    const rec = 12 + i * 16;
+    const tag = String.fromCharCode(
+      view.getUint8(rec),
+      view.getUint8(rec + 1),
+      view.getUint8(rec + 2),
+      view.getUint8(rec + 3),
+    );
+    const off = view.getUint32(rec + 8, false);
+    const len = view.getUint32(rec + 12, false);
+    if (tag === 'head') {
+      headOff = off;
+      headLen = len;
+    } else if (tag === 'hhea') {
+      hheaOff = off;
+      hheaLen = len;
+    }
+  }
+  if (
+    headOff < 0 ||
+    hheaOff < 0 ||
+    headLen < 20 ||
+    hheaLen < 10 ||
+    headOff + 20 > buf.byteLength ||
+    hheaOff + 10 > buf.byteLength
+  ) {
+    customFontLineHeightRatioCache.set(key, null);
+    return null;
+  }
+  const unitsPerEm = view.getUint16(headOff + 18, false);
+  if (unitsPerEm <= 0) {
+    customFontLineHeightRatioCache.set(key, null);
+    return null;
+  }
+  const ascender = view.getInt16(hheaOff + 4, false);
+  const descender = view.getInt16(hheaOff + 6, false);
+  const lineGap = view.getInt16(hheaOff + 8, false);
+  const ratio = (ascender - descender + lineGap) / unitsPerEm;
+  const result = Number.isFinite(ratio) && ratio > 0 ? ratio : null;
+  customFontLineHeightRatioCache.set(key, result);
+  return result;
+}
+
 /**
  * Returns all custom font families and their raw in-memory TTF/OTF buffers.
  */
@@ -485,6 +555,7 @@ export function getRegisteredSkiaFonts(): string[] {
 /** Clears queued custom font registrations (primarily for test isolation). */
 export function clearRegisteredSkiaFonts(): void {
   customSkiaFonts.clear();
+  customFontLineHeightRatioCache.clear();
   for (const listener of customFontListeners) {
     try {
       listener({ type: 'clear' });
