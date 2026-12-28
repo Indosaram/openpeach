@@ -1,0 +1,144 @@
+import { describe, expect, test } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createZipArchive } from '../ipa-loader';
+import { runIpaTest } from '../ipa-runner';
+
+function makeXmlPlist(fields: Record<string, string>): string {
+  const body = Object.entries(fields)
+    .map(([k, v]) => `<key>${k}</key><string>${v}</string>`)
+    .join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>${body}</dict></plist>`;
+}
+
+describe('ipa-runner: universal execution modes', () => {
+  test('executes a React Native plain-JS .ipa in rn-jsbundle-skia mode and captures a PNG', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-ipa-rn-'));
+    try {
+      const jsBundle = `
+        const React = require('react');
+        const { View, Text, AppRegistry } = require('react-native');
+        function DemoApp() {
+          return React.createElement(
+            View,
+            { style: { flex: 1, backgroundColor: '#111827', padding: 24, justifyContent: 'center' } },
+            React.createElement(Text, { style: { color: '#FFFFFF', fontSize: 28, fontWeight: '700' } }, 'IPA RN Test'),
+            React.createElement(Text, { style: { color: '#93C5FD', fontSize: 16, marginTop: 8 } }, 'Rendered via OpenPeach Skia')
+          );
+        }
+        AppRegistry.registerComponent('DemoApp', () => DemoApp);
+      `;
+
+      const ipaPath = path.join(dir, 'DemoRN.ipa');
+      const shotPath = path.join(dir, 'rn.png');
+      fs.writeFileSync(
+        ipaPath,
+        createZipArchive({
+          'Payload/DemoRN.app/Info.plist': makeXmlPlist({
+            CFBundleIdentifier: 'com.openpeach.demorn',
+            CFBundleDisplayName: 'Demo RN',
+            CFBundleShortVersionString: '1.0.0',
+          }),
+          'Payload/DemoRN.app/main.jsbundle': jsBundle,
+        })
+      );
+
+      const report = await runIpaTest(ipaPath, {
+        device: 'iphone-17-pro',
+        screenshotOutPath: shotPath,
+        scale: 1,
+      });
+
+      expect(report.passed).toBe(true);
+      expect(report.framework).toBe('react-native');
+      expect(report.executionMode).toBe('rn-jsbundle-skia');
+      expect(report.nodeCount).toBeGreaterThan(0);
+      expect(report.screenshotBytes).toBeGreaterThan(2000);
+      expect(fs.existsSync(shotPath)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('executes a Capacitor web-bundle .ipa in webview-bundle mode via headless Chrome', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-ipa-cap-'));
+    try {
+      const ipaPath = path.join(dir, 'DemoCap.ipa');
+      const shotPath = path.join(dir, 'cap.png');
+      fs.writeFileSync(
+        ipaPath,
+        createZipArchive({
+          'Payload/DemoCap.app/Info.plist': makeXmlPlist({
+            CFBundleIdentifier: 'com.openpeach.democap',
+            CFBundleDisplayName: 'Demo Cap',
+            CFBundleShortVersionString: '2.0.0',
+          }),
+          'Payload/DemoCap.app/capacitor.config.json': JSON.stringify({
+            appId: 'com.openpeach.democap',
+            appName: 'Demo Cap',
+          }),
+          'Payload/DemoCap.app/public/index.html': `<!doctype html>
+            <html>
+              <head><title>Cap IPA Smoke</title></head>
+              <body style="margin:0;background:#0f172a;color:#f8fafc;font-family:sans-serif;padding:64px 24px;">
+                <h1>Capacitor IPA Works</h1>
+                <p id="plat"></p>
+                <script>
+                  document.getElementById('plat').textContent = window.Capacitor ? window.Capacitor.getPlatform() : 'web';
+                </script>
+              </body>
+            </html>`,
+        })
+      );
+
+      const report = await runIpaTest(ipaPath, {
+        device: 'iphone-17-pro',
+        screenshotOutPath: shotPath,
+        scale: 1,
+      });
+
+      expect(report.passed).toBe(true);
+      expect(report.framework).toBe('capacitor');
+      expect(report.executionMode).toBe('webview-bundle');
+      expect(report.domTitle).toBe('Cap IPA Smoke');
+      expect(report.screenshotBytes).toBeGreaterThan(1024);
+      expect(fs.existsSync(shotPath)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  test('runs honest bundle-audit-preview for device-only native .ipa', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-ipa-audit-'));
+    try {
+      const ipaPath = path.join(dir, 'NativeApp.ipa');
+      const shotPath = path.join(dir, 'audit.png');
+      fs.writeFileSync(
+        ipaPath,
+        createZipArchive({
+          'Payload/NativeApp.app/Info.plist': makeXmlPlist({
+            CFBundleIdentifier: 'com.example.nativeapp',
+            CFBundleDisplayName: 'Native App',
+            CFBundleShortVersionString: '3.4.1',
+            MinimumOSVersion: '16.0',
+          }),
+        })
+      );
+
+      const report = await runIpaTest(ipaPath, {
+        device: 'iphone-17-pro',
+        screenshotOutPath: shotPath,
+        scale: 1,
+      });
+
+      expect(report.passed).toBe(true);
+      expect(report.executionMode).toBe('bundle-audit-preview');
+      expect(report.screenshotBytes).toBeGreaterThan(2000);
+      expect(fs.existsSync(shotPath)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
