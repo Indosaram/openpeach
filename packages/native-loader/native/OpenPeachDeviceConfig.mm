@@ -1,10 +1,11 @@
 // OpenPeach Zero-VM UIKit Shim — Strict Device Preset Configuration Loader
-// No hardcoded fallback dimensions, scale, or safe-area insets.
+// No hardcoded fallback dimensions, scale, safe-area insets, or device identity.
 
 #import "OpenPeachDeviceConfig.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <unistd.h>
 
 static BOOL op_parseDoubleEnv(const char *name, double minVal, BOOL strictPositive, double *outVal) {
@@ -22,6 +23,14 @@ static BOOL op_parseDoubleEnv(const char *name, double minVal, BOOL strictPositi
     }
     *outVal = val;
     return YES;
+}
+
+static const char *op_dupEnvString(const char *name) {
+    const char *raw = getenv(name);
+    if (!raw || raw[0] == '\0') {
+        return NULL;
+    }
+    return strdup(raw);
 }
 
 const OpenPeachDeviceConfig *op_getDeviceConfig(void) {
@@ -86,6 +95,16 @@ const OpenPeachDeviceConfig *op_getDeviceConfig(void) {
         op_parseDoubleEnv("OPENPEACH_SAFE_AREA_LANDSCAPE_LEFT", 0.0, NO, &landLeft);
         op_parseDoubleEnv("OPENPEACH_SAFE_AREA_LANDSCAPE_RIGHT", 0.0, NO, &landRight);
 
+        const char *webUA = op_dupEnvString("OPENPEACH_WEB_USER_AGENT");
+        const char *webPlat = op_dupEnvString("OPENPEACH_WEB_PLATFORM");
+        const char *webVendor = op_dupEnvString("OPENPEACH_WEB_VENDOR");
+        const char *webPointer = op_dupEnvString("OPENPEACH_WEB_POINTER");
+        const char *webHover = op_dupEnvString("OPENPEACH_WEB_HOVER");
+        double webTouchPts = 0.0;
+        BOOL hasTouchPts = op_parseDoubleEnv("OPENPEACH_WEB_MAX_TOUCH_POINTS", 0.0, NO, &webTouchPts);
+        const char *hasTouchEnv = getenv("OPENPEACH_WEB_HAS_TOUCH");
+        BOOL webHasTouch = (hasTouchEnv && strcmp(hasTouchEnv, "1") == 0) || (hasTouchPts && webTouchPts > 0);
+
         gConfig.width = (CGFloat)width;
         gConfig.height = (CGFloat)height;
         gConfig.scale = (CGFloat)scale;
@@ -98,6 +117,14 @@ const OpenPeachDeviceConfig *op_getDeviceConfig(void) {
         gConfig.safeAreaLandscapeLeft = (CGFloat)landLeft;
         gConfig.safeAreaLandscapeRight = (CGFloat)landRight;
         gConfig.fps = (NSInteger)llround(fps);
+        gConfig.webUserAgent = webUA;
+        gConfig.webPlatform = webPlat;
+        gConfig.webVendor = webVendor;
+        gConfig.webMaxTouchPoints = hasTouchPts ? (NSInteger)llround(webTouchPts) : 0;
+        gConfig.webPointer = webPointer;
+        gConfig.webHover = webHover;
+        gConfig.webHasTouch = webHasTouch;
+        gConfig.hasWebIdentity = (webUA != NULL || webPlat != NULL || webPointer != NULL || webHover != NULL || hasTouchPts);
     });
     return &gConfig;
 }

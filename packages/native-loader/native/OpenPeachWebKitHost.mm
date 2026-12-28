@@ -43,6 +43,17 @@ static char kOpenPeachFrameObserverKey;
 //   stylesheets, and Shadow DOM roots to var(--op-safe-area-inset-*, 0px).
 //   Updated automatically on load and on WKWebView frame resize / rotation.
 // ---------------------------------------------------------------------------
+static NSString *op_jsonStringLiteral(const char * _Nullable cstr) {
+    if (!cstr) return @"null";
+    NSString *s = [NSString stringWithUTF8String:cstr];
+    if (!s) return @"null";
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@[s] options:0 error:nil];
+    if (!data || data.length < 2) return @"null";
+    NSString *arr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (arr.length < 2) return @"null";
+    return [arr substringWithRange:NSMakeRange(1, arr.length - 2)];
+}
+
 static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *cfg) {
     NSString *header = [NSString stringWithFormat:
         @"(function() {\n"
@@ -50,7 +61,15 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         @"  window.__openpeachSafeAreaInstalled = true;\n"
         @"  const PORTRAIT = { top: %.6g, right: %.6g, bottom: %.6g, left: %.6g };\n"
         @"  const LANDSCAPE = { top: %.6g, right: %.6g, bottom: %.6g, left: %.6g };\n"
-        @"  const PRESET_IS_PORTRAIT = %s;\n",
+        @"  const PRESET_IS_PORTRAIT = %s;\n"
+        @"  const HAS_WEB_IDENTITY = %s;\n"
+        @"  const WEB_UA = %@;\n"
+        @"  const WEB_PLATFORM = %@;\n"
+        @"  const WEB_VENDOR = %@;\n"
+        @"  const WEB_MAX_TOUCH = %ld;\n"
+        @"  const WEB_POINTER = %@;\n"
+        @"  const WEB_HOVER = %@;\n"
+        @"  const WEB_HAS_TOUCH = %s;\n",
         (double)cfg->safeAreaTop,
         (double)cfg->safeAreaRight,
         (double)cfg->safeAreaBottom,
@@ -59,10 +78,121 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         (double)cfg->safeAreaLandscapeRight,
         (double)cfg->safeAreaLandscapeBottom,
         (double)cfg->safeAreaLandscapeLeft,
-        (cfg->height >= cfg->width) ? "true" : "false"
+        (cfg->height >= cfg->width) ? "true" : "false",
+        cfg->hasWebIdentity ? "true" : "false",
+        op_jsonStringLiteral(cfg->webUserAgent),
+        op_jsonStringLiteral(cfg->webPlatform),
+        op_jsonStringLiteral(cfg->webVendor),
+        (long)cfg->webMaxTouchPoints,
+        op_jsonStringLiteral(cfg->webPointer),
+        op_jsonStringLiteral(cfg->webHover),
+        cfg->webHasTouch ? "true" : "false"
     ];
 
     NSString *body = @""
+        "  // 1. Device identity overrides (run in every frame before any page scripts)\n"
+        "  const ALWAYS_TRUE_MQ = '(min-width: 0px)';\n"
+        "  const ALWAYS_FALSE_MQ = '(min-width: 999999px)';\n"
+        "  const MEDIA_PH_RE = /\\(\\s*(any-pointer|pointer|any-hover|hover)(?:\\s*:\\s*(coarse|fine|none|hover))?\\s*\\)/gi;\n"
+        "\n"
+        "  function evalPointerHoverFeature(feature, value) {\n"
+        "    const f = feature.toLowerCase();\n"
+        "    const v = value ? value.toLowerCase() : null;\n"
+        "    if (f === 'pointer' || f === 'any-pointer') {\n"
+        "      const p = WEB_POINTER || 'coarse';\n"
+        "      return v === null ? (p !== 'none') : (v === p);\n"
+        "    }\n"
+        "    if (f === 'hover' || f === 'any-hover') {\n"
+        "      const h = WEB_HOVER || 'none';\n"
+        "      return v === null ? (h === 'hover') : (v === h);\n"
+        "    }\n"
+        "    return false;\n"
+        "  }\n"
+        "\n"
+        "  function rewritePointerHoverMedia(query) {\n"
+        "    if (!HAS_WEB_IDENTITY || (!WEB_POINTER && !WEB_HOVER) || typeof query !== 'string') return query;\n"
+        "    if (!/(?:pointer|hover)/i.test(query)) return query;\n"
+        "    return query.replace(MEDIA_PH_RE, function(_m, feat, val) {\n"
+        "      return evalPointerHoverFeature(feat, val) ? ALWAYS_TRUE_MQ : ALWAYS_FALSE_MQ;\n"
+        "    });\n"
+        "  }\n"
+        "\n"
+        "  function rewriteMediaRulesInCss(css) {\n"
+        "    if (!HAS_WEB_IDENTITY || (!WEB_POINTER && !WEB_HOVER) || typeof css !== 'string') return css;\n"
+        "    if (css.indexOf('@media') === -1 && css.indexOf('@MEDIA') === -1) return css;\n"
+        "    if (!/(?:pointer|hover)/i.test(css)) return css;\n"
+        "    return css.replace(/@media\\b([^{;]+)/gi, function(match, prelude) {\n"
+        "      const next = rewritePointerHoverMedia(prelude);\n"
+        "      return next === prelude ? match : ('@media' + next);\n"
+        "    });\n"
+        "  }\n"
+        "\n"
+        "  if (HAS_WEB_IDENTITY) {\n"
+        "    try {\n"
+        "      const navProto = Object.getPrototypeOf(navigator) || Navigator.prototype;\n"
+        "      const defineNav = function(prop, val) {\n"
+        "        if (val === null || val === undefined) return;\n"
+        "        try {\n"
+        "          Object.defineProperty(navProto, prop, {\n"
+        "            get: function() { return val; },\n"
+        "            configurable: true,\n"
+        "            enumerable: true\n"
+        "          });\n"
+        "        } catch (_) {}\n"
+        "      };\n"
+        "      if (WEB_UA) {\n"
+        "        defineNav('userAgent', WEB_UA);\n"
+        "        defineNav('appVersion', WEB_UA.replace(/^Mozilla\\//, ''));\n"
+        "      }\n"
+        "      if (WEB_PLATFORM) defineNav('platform', WEB_PLATFORM);\n"
+        "      if (WEB_VENDOR) defineNav('vendor', WEB_VENDOR);\n"
+        "      defineNav('maxTouchPoints', WEB_MAX_TOUCH);\n"
+        "    } catch (_) {}\n"
+        "\n"
+        "    if (WEB_HAS_TOUCH) {\n"
+        "      try {\n"
+        "        if (!('ontouchstart' in window)) {\n"
+        "          Object.defineProperty(window, 'ontouchstart', {\n"
+        "            value: null,\n"
+        "            writable: true,\n"
+        "            configurable: true,\n"
+        "            enumerable: true\n"
+        "          });\n"
+        "        }\n"
+        "      } catch (_) {}\n"
+        "    }\n"
+        "\n"
+        "    if ((WEB_POINTER || WEB_HOVER) && typeof window.matchMedia === 'function') {\n"
+        "      try {\n"
+        "        const origMatchMedia = window.matchMedia;\n"
+        "        window.matchMedia = function(query) {\n"
+        "          const origQ = String(query);\n"
+        "          const rewrittenQ = rewritePointerHoverMedia(origQ);\n"
+        "          const mql = origMatchMedia.call(this, rewrittenQ);\n"
+        "          if (rewrittenQ !== origQ && mql) {\n"
+        "            try {\n"
+        "              Object.defineProperty(mql, 'media', {\n"
+        "                get: function() { return origQ; },\n"
+        "                configurable: true\n"
+        "              });\n"
+        "            } catch (_) {}\n"
+        "          }\n"
+        "          return mql;\n"
+        "        };\n"
+        "      } catch (_) {}\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  // 2. Settled-state DOM mutation counter (used by readiness capture)\n"
+        "  window.__openpeachMutSeq = 0;\n"
+        "  window.__openpeachLastMutAt = performance.now();\n"
+        "  let selfMutating = 0;\n"
+        "  function withSelfMutation(fn) {\n"
+        "    selfMutating++;\n"
+        "    try { return fn(); } finally { selfMutating--; }\n"
+        "  }\n"
+        "\n"
+        "  // 3. CSS env(safe-area-inset-*) polyfill\n"
         "  const ZERO = { top: 0, right: 0, bottom: 0, left: 0 };\n"
         "  const VALID_EDGES = {\n"
         "    'safe-area-inset-top': 'top',\n"
@@ -71,6 +201,7 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "    'safe-area-inset-left': 'left'\n"
         "  };\n"
         "  const QUICK_RE = /(?:env|constant)\\s*\\(/i;\n"
+        "  const CSS_QUICK_RE = /(?:(?:env|constant)\\s*\\(|@media\\b[^\\{;]*(?:pointer|hover))/i;\n"
         "  let nativeInsetsOverride = null;\n"
         "  let parentFrameState = null;\n"
         "\n"
@@ -136,7 +267,9 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "            const nameSlice = css.slice(p + 1, commaIdx === -1 ? j : commaIdx).trim();\n"
         "            const edge = VALID_EDGES[nameSlice];\n"
         "            if (edge) {\n"
-        "              out += 'var(--op-safe-area-inset-' + edge + ', 0px)';\n"
+        "              const rawFallback = commaIdx === -1 ? '' : css.slice(commaIdx + 1, j).trim();\n"
+        "              const fb = rawFallback ? rewriteEnvSafeArea(rawFallback) : '0px';\n"
+        "              out += 'var(--op-safe-area-inset-' + edge + ', ' + fb + ')';\n"
         "              i = j + 1;\n"
         "              changed = true;\n"
         "              continue;\n"
@@ -148,6 +281,13 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "      i++;\n"
         "    }\n"
         "    return changed ? out : css;\n"
+        "  }\n"
+        "\n"
+        "  function rewriteCssAll(css) {\n"
+        "    if (typeof css !== 'string') return css;\n"
+        "    let out = rewriteEnvSafeArea(css);\n"
+        "    out = rewriteMediaRulesInCss(out);\n"
+        "    return out;\n"
         "  }\n"
         "\n"
         "  function docHasViewportFitCover(doc) {\n"
@@ -201,13 +341,20 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "  function applyRootVars() {\n"
         "    const root = document.documentElement;\n"
         "    if (!root) return;\n"
+        "    root.__opSaRootApplied = true;\n"
         "    const cover = isViewportFitCoverActive();\n"
         "    const ins = computeActiveInsets();\n"
-        "    const s = root.style;\n"
-        "    s.setProperty('--op-safe-area-inset-top', ins.top + 'px');\n"
-        "    s.setProperty('--op-safe-area-inset-right', ins.right + 'px');\n"
-        "    s.setProperty('--op-safe-area-inset-bottom', ins.bottom + 'px');\n"
-        "    s.setProperty('--op-safe-area-inset-left', ins.left + 'px');\n"
+        "    withSelfMutation(function() {\n"
+        "      const s = root.style;\n"
+        "      const t = ins.top + 'px';\n"
+        "      const r = ins.right + 'px';\n"
+        "      const b = ins.bottom + 'px';\n"
+        "      const l = ins.left + 'px';\n"
+        "      if (s.getPropertyValue('--op-safe-area-inset-top') !== t) s.setProperty('--op-safe-area-inset-top', t);\n"
+        "      if (s.getPropertyValue('--op-safe-area-inset-right') !== r) s.setProperty('--op-safe-area-inset-right', r);\n"
+        "      if (s.getPropertyValue('--op-safe-area-inset-bottom') !== b) s.setProperty('--op-safe-area-inset-bottom', b);\n"
+        "      if (s.getPropertyValue('--op-safe-area-inset-left') !== l) s.setProperty('--op-safe-area-inset-left', l);\n"
+        "    });\n"
         "    broadcastToFrames(ins, cover);\n"
         "  }\n"
         "\n"
@@ -224,10 +371,16 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "    }\n"
         "  });\n"
         "\n"
-        "  function rewriteRuleList(rules) {\n"
+        "  function rewriteRuleList(rules, visited) {\n"
         "    if (!rules) return;\n"
         "    for (let i = 0; i < rules.length; i++) {\n"
         "      const rule = rules[i];\n"
+        "      if (rule.media && typeof rule.media.mediaText === 'string' && /(?:pointer|hover)/i.test(rule.media.mediaText)) {\n"
+        "        const nextMedia = rewritePointerHoverMedia(rule.media.mediaText);\n"
+        "        if (nextMedia !== rule.media.mediaText) {\n"
+        "          try { rule.media.mediaText = nextMedia; } catch (_) {}\n"
+        "        }\n"
+        "      }\n"
         "      if (rule.style) {\n"
         "        const raw = rule.style.cssText;\n"
         "        if (raw && QUICK_RE.test(raw)) {\n"
@@ -238,7 +391,10 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "        }\n"
         "      }\n"
         "      if (rule.cssRules && rule.cssRules.length > 0) {\n"
-        "        rewriteRuleList(rule.cssRules);\n"
+        "        rewriteRuleList(rule.cssRules, visited);\n"
+        "      }\n"
+        "      if (rule.type === 3 && rule.styleSheet) {\n"
+        "        rewriteStyleSheet(rule.styleSheet, null, visited);\n"
         "      }\n"
         "    }\n"
         "  }\n"
@@ -258,16 +414,18 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "  }\n"
         "\n"
         "  function applyRewrittenLinkCss(link, text) {\n"
-        "    if (!text || !QUICK_RE.test(text)) return;\n"
-        "    const rewritten = rewriteEnvSafeArea(resolveRelativeCssUrls(text, link.href));\n"
+        "    if (!text || !CSS_QUICK_RE.test(text)) return;\n"
+        "    const rewritten = rewriteCssAll(resolveRelativeCssUrls(text, link.href));\n"
         "    if (rewritten === text) return;\n"
         "    const styleEl = document.createElement('style');\n"
         "    styleEl.setAttribute('data-openpeach-sa-mirror', link.href);\n"
-        "    if (link.media) styleEl.media = link.media;\n"
+        "    if (link.media) styleEl.media = rewritePointerHoverMedia(link.media);\n"
         "    styleEl.textContent = rewritten;\n"
         "    if (link.parentNode) {\n"
         "      link.parentNode.insertBefore(styleEl, link.nextSibling);\n"
         "      link.disabled = true;\n"
+        "      styleEl.addEventListener('load', function() { if (styleEl.sheet) rewriteStyleSheet(styleEl.sheet); });\n"
+        "      if (styleEl.sheet) rewriteStyleSheet(styleEl.sheet);\n"
         "    }\n"
         "  }\n"
         "\n"
@@ -292,27 +450,56 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "    } catch (_) {}\n"
         "  }\n"
         "\n"
-        "  function rewriteStyleSheet(sheet, ownerLink) {\n"
+        "  function rewriteStyleSheet(sheet, ownerLink, visited) {\n"
         "    if (!sheet) return;\n"
+        "    const seen = visited || new WeakSet();\n"
+        "    if (seen.has(sheet)) return;\n"
+        "    seen.add(sheet);\n"
         "    try {\n"
         "      if (sheet.cssRules) {\n"
-        "        rewriteRuleList(sheet.cssRules);\n"
+        "        rewriteRuleList(sheet.cssRules, seen);\n"
         "        return;\n"
         "      }\n"
         "    } catch (_) {\n"
         "      const link = ownerLink || sheet.ownerNode;\n"
         "      if (link && link.tagName === 'LINK') {\n"
         "        rewriteInaccessibleLinkViaXHR(link);\n"
+        "      } else if (sheet.href && /^file:\\/\\//i.test(sheet.href) && !sheet.__opSaImportTried && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.__openpeachReadFileCss) {\n"
+        "        sheet.__opSaImportTried = true;\n"
+        "        const href = sheet.href;\n"
+        "        try {\n"
+        "          window.webkit.messageHandlers.__openpeachReadFileCss.postMessage(href).then(function(text) {\n"
+        "            if (typeof text === 'string' && text.length > 0 && CSS_QUICK_RE.test(text)) {\n"
+        "              const rewritten = rewriteCssAll(resolveRelativeCssUrls(text, href));\n"
+        "              if (rewritten !== text) {\n"
+        "                withSelfMutation(function() {\n"
+        "                  const s = document.createElement('style');\n"
+        "                  s.setAttribute('data-openpeach-sa-import', href);\n"
+        "                  s.textContent = rewritten;\n"
+        "                  (document.head || document.documentElement).appendChild(s);\n"
+        "                });\n"
+        "              }\n"
+        "            }\n"
+        "          }, function() {});\n"
+        "        } catch (_) {}\n"
         "      }\n"
         "    }\n"
         "  }\n"
         "\n"
         "  function rewriteStyleElement(el) {\n"
         "    if (!el || el.tagName !== 'STYLE') return;\n"
+        "    if (el.sheet) {\n"
+        "      try {\n"
+        "        if (el.sheet.cssRules && el.sheet.cssRules.length > 0) {\n"
+        "          rewriteRuleList(el.sheet.cssRules, new WeakSet([el.sheet]));\n"
+        "          return;\n"
+        "        }\n"
+        "      } catch (_) {}\n"
+        "    }\n"
         "    const raw = el.textContent;\n"
-        "    if (raw && QUICK_RE.test(raw)) {\n"
-        "      const next = rewriteEnvSafeArea(raw);\n"
-        "      if (next !== raw) el.textContent = next;\n"
+        "    if (raw && CSS_QUICK_RE.test(raw)) {\n"
+        "      const next = rewriteCssAll(raw);\n"
+        "      if (next !== raw) withSelfMutation(function() { el.textContent = next; });\n"
         "    }\n"
         "  }\n"
         "\n"
@@ -321,13 +508,16 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "    const raw = el.getAttribute('style');\n"
         "    if (raw && QUICK_RE.test(raw)) {\n"
         "      const next = rewriteEnvSafeArea(raw);\n"
-        "      if (next !== raw) el.setAttribute('style', next);\n"
+        "      if (next !== raw) withSelfMutation(function() { el.setAttribute('style', next); });\n"
         "    }\n"
         "  }\n"
         "\n"
         "  function hookLinkElement(link) {\n"
         "    if (!link || link.__opSaHooked) return;\n"
         "    link.__opSaHooked = true;\n"
+        "    if (link.media && /(?:pointer|hover)/i.test(link.media)) {\n"
+        "      link.media = rewritePointerHoverMedia(link.media);\n"
+        "    }\n"
         "    if (link.sheet) rewriteStyleSheet(link.sheet, link);\n"
         "    link.addEventListener('load', function() {\n"
         "      if (link.sheet) rewriteStyleSheet(link.sheet, link);\n"
@@ -352,6 +542,14 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "    for (let i = 0; i < styled.length; i++) rewriteInlineStyle(styled[i]);\n"
         "    const iframes = root.querySelectorAll('iframe');\n"
         "    for (let i = 0; i < iframes.length; i++) hookIframeElement(iframes[i]);\n"
+        "    const allEls = root.querySelectorAll('*');\n"
+        "    for (let i = 0; i < allEls.length; i++) {\n"
+        "      const sr = allEls[i].shadowRoot;\n"
+        "      if (sr && !sr.__opSaObserved) {\n"
+        "        observeRoot(sr);\n"
+        "        sweepRoot(sr);\n"
+        "      }\n"
+        "    }\n"
         "    if (root.styleSheets) {\n"
         "      for (let i = 0; i < root.styleSheets.length; i++) rewriteStyleSheet(root.styleSheets[i]);\n"
         "    }\n"
@@ -364,7 +562,11 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "    if (!root || root.__opSaObserved) return;\n"
         "    root.__opSaObserved = true;\n"
         "    const obs = new MutationObserver(function(mutations) {\n"
-        "      let viewportMaybeChanged = false;\n"
+        "      if (selfMutating === 0) {\n"
+        "        window.__openpeachMutSeq = (window.__openpeachMutSeq || 0) + 1;\n"
+        "        window.__openpeachLastMutAt = performance.now();\n"
+        "      }\n"
+        "      let viewportMaybeChanged = !!(document.documentElement && !document.documentElement.__opSaRootApplied);\n"
         "      for (let m = 0; m < mutations.length; m++) {\n"
         "        const mut = mutations[m];\n"
         "        if (mut.type === 'attributes') {\n"
@@ -385,33 +587,34 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
         "            else if (tag === 'LINK') hookLinkElement(node);\n"
         "            else if (tag === 'IFRAME') { hookIframeElement(node); viewportMaybeChanged = true; }\n"
         "            rewriteInlineStyle(node);\n"
+        "            if (node.shadowRoot) { observeRoot(node.shadowRoot); sweepRoot(node.shadowRoot); }\n"
         "            if (node.querySelectorAll) sweepRoot(node);\n"
         "          }\n"
         "        }\n"
         "      }\n"
         "      if (viewportMaybeChanged) applyRootVars();\n"
         "    });\n"
-        "    obs.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style', 'content', 'href'] });\n"
+        "    obs.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style', 'content', 'href', 'class', 'hidden'] });\n"
         "  }\n"
         "\n"
         "  // Patch CSSOM / DOM style setters so JS-inserted rules & inline styles are rewritten before parse\n"
         "  try {\n"
         "    const origInsertRule = CSSStyleSheet.prototype.insertRule;\n"
         "    CSSStyleSheet.prototype.insertRule = function(rule, index) {\n"
-        "      return origInsertRule.call(this, rewriteEnvSafeArea(rule), index);\n"
+        "      return origInsertRule.call(this, rewriteCssAll(rule), index);\n"
         "    };\n"
         "  } catch (_) {}\n"
         "  try {\n"
         "    if (CSSStyleSheet.prototype.replaceSync) {\n"
         "      const origReplaceSync = CSSStyleSheet.prototype.replaceSync;\n"
         "      CSSStyleSheet.prototype.replaceSync = function(text) {\n"
-        "        return origReplaceSync.call(this, rewriteEnvSafeArea(text));\n"
+        "        return origReplaceSync.call(this, rewriteCssAll(text));\n"
         "      };\n"
         "    }\n"
         "    if (CSSStyleSheet.prototype.replace) {\n"
         "      const origReplace = CSSStyleSheet.prototype.replace;\n"
         "      CSSStyleSheet.prototype.replace = function(text) {\n"
-        "        return origReplace.call(this, rewriteEnvSafeArea(text));\n"
+        "        return origReplace.call(this, rewriteCssAll(text));\n"
         "      };\n"
         "    }\n"
         "  } catch (_) {}\n"
@@ -501,6 +704,8 @@ static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *c
 
 static void op_installSafeAreaUserScriptOnConfiguration(WKWebViewConfiguration *cfg) {
     if (!cfg) return;
+    const OpenPeachDeviceConfig *devCfg = op_getDeviceConfig();
+
     WKUserContentController *ucc = cfg.userContentController;
     if (!ucc) {
         ucc = [[WKUserContentController alloc] init];
@@ -509,7 +714,6 @@ static void op_installSafeAreaUserScriptOnConfiguration(WKWebViewConfiguration *
     if (objc_getAssociatedObject(ucc, &kOpenPeachSafeAreaScriptInstalledKey)) {
         return;
     }
-    const OpenPeachDeviceConfig *devCfg = op_getDeviceConfig();
     NSString *src = op_buildSafeAreaUserScriptSource(devCfg);
     WKUserScript *script = [[WKUserScript alloc] initWithSource:src
                                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
@@ -654,9 +858,20 @@ void op_configureWebViewForDevice(WKWebView *wv) {
     if (!wv) return;
     const OpenPeachDeviceConfig *cfg = op_getDeviceConfig();
 
-    // Ensure the at-document-start safe-area user script is installed on the
-    // configuration's userContentController (covers any WKWebView subclass).
+    // Ensure the at-document-start device identity + safe-area user script is
+    // installed on the configuration's userContentController.
     op_installSafeAreaUserScriptOnConfiguration(wv.configuration);
+
+    // Set native customUserAgent to the active preset's measured UA so both
+    // HTTP headers and navigator.userAgent match before any page scripts run.
+    // Guard against redundant assignment if already configured to avoid poking
+    // WebPageProxy mid-navigation.
+    if (cfg->hasWebIdentity && cfg->webUserAgent) {
+        NSString *ua = [NSString stringWithUTF8String:cfg->webUserAgent];
+        if (ua && ![wv.customUserAgent isEqualToString:ua]) {
+            wv.customUserAgent = ua;
+        }
+    }
 
     // Override WebKit's device scale factor so window.devicePixelRatio and
     // WKWebView snapshots render at the exact preset scale (e.g. @3x on a @2x Mac).
@@ -773,6 +988,8 @@ static WKWebView * _Nullable op_findWKWebViewInApp(UIApplication *app) {
     BOOL _observingWebView;
     __weak WKWebView *_observedWebView;
     NSString *_lastStatus;
+    NSString *_lastDomSignature;
+    NSInteger _stableChecks;
     dispatch_source_t _deadlineTimer;
     dispatch_source_t _retryTimer;
 }
@@ -905,6 +1122,8 @@ static OpenPeachCaptureController * _Nullable gCaptureController = nil;
 
     if (!wv.isLoading) {
         [self evaluateReadinessOnWebView:wv];
+    } else {
+        [self scheduleRetryForWebView:wv delayMs:250];
     }
 }
 
@@ -947,12 +1166,15 @@ static OpenPeachCaptureController * _Nullable gCaptureController = nil;
 - (void)evaluateReadinessOnWebView:(WKWebView *)wv {
     if (_completed || _checkInFlight) return;
     if (wv.isLoading) {
+        _stableChecks = 0;
+        _lastDomSignature = nil;
         _lastStatus = [NSString stringWithFormat:@"WKWebView still loading %@", wv.URL.absoluteString ?: @"(no URL)"];
+        [self scheduleRetryForWebView:wv delayMs:200];
         return;
     }
 
     _checkInFlight = YES;
-    _lastStatus = @"checking DOM readiness";
+    _lastStatus = @"checking DOM, fonts, animations, and settled state";
 
     NSString *js =
         @"(() => {"
@@ -960,34 +1182,140 @@ static OpenPeachCaptureController * _Nullable gCaptureController = nil;
         @"  const body = document.body;"
         @"  const textLen = body ? (body.innerText || '').trim().length : 0;"
         @"  const childCount = body ? body.querySelectorAll('*').length : 0;"
+        @"  const fontsReady = !document.fonts || document.fonts.status === 'loaded';"
+        @"  let pendingImages = 0;"
+        @"  if (document.images) {"
+        @"    for (let i = 0; i < document.images.length; i++) {"
+        @"      const img = document.images[i];"
+        @"      if (img.getAttribute('src') && !img.complete) pendingImages++;"
+        @"    }"
+        @"  }"
+        @"  let activeFiniteAnims = 0;"
+        @"  if (typeof document.getAnimations === 'function') {"
+        @"    const anims = document.getAnimations({ subtree: true });"
+        @"    for (let i = 0; i < anims.length; i++) {"
+        @"      const a = anims[i];"
+        @"      if (!a || a.playState !== 'running') continue;"
+        @"      const t = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;"
+        @"      if (!t) continue;"
+        @"      const iters = t.iterations;"
+        @"      const activeDur = t.activeDuration;"
+        @"      if (Number.isFinite(iters) && Number.isFinite(activeDur) && activeDur > 0 && activeDur < 10000) {"
+        @"        activeFiniteAnims++;"
+        @"      }"
+        @"    }"
+        @"  }"
+        @"  const mutSeq = typeof window.__openpeachMutSeq === 'number' ? window.__openpeachMutSeq : 0;"
+        @"  const lastMutAt = typeof window.__openpeachLastMutAt === 'number' ? window.__openpeachLastMutAt : 0;"
+        @"  const msSinceLastMut = Math.max(0, performance.now() - lastMutAt);"
         @"  const href = location ? String(location.href) : '';"
-        @"  return { ready, textLen, childCount, href };"
+        @"  return { ready, textLen, childCount, fontsReady, pendingImages, activeFiniteAnims, mutSeq, msSinceLastMut, href };"
         @"})()";
 
     [wv evaluateJavaScript:js completionHandler:^(id _Nullable result, NSError * _Nullable error) {
         if (self->_completed) return;
         if (error || ![result isKindOfClass:[NSDictionary class]]) {
             self->_checkInFlight = NO;
+            self->_stableChecks = 0;
+            self->_lastDomSignature = nil;
             self->_lastStatus = [NSString stringWithFormat:@"DOM readiness probe pending (%@)",
                                  error ? error.localizedDescription : @"no result"];
-            [self scheduleRetryForWebView:wv delayMs:120];
+            [self scheduleRetryForWebView:wv delayMs:100];
             return;
         }
         NSDictionary *info = (NSDictionary *)result;
         BOOL ready = [info[@"ready"] boolValue];
         NSInteger textLen = [info[@"textLen"] integerValue];
         NSInteger childCount = [info[@"childCount"] integerValue];
+        BOOL fontsReady = [info[@"fontsReady"] boolValue];
+        NSInteger pendingImages = [info[@"pendingImages"] integerValue];
+        NSInteger activeFiniteAnims = [info[@"activeFiniteAnims"] integerValue];
+        NSInteger mutSeq = [info[@"mutSeq"] integerValue];
+        double msSinceLastMut = [info[@"msSinceLastMut"] doubleValue];
         NSString *href = [info[@"href"] isKindOfClass:[NSString class]] ? info[@"href"] : @"";
 
         if (!ready || (textLen == 0 && childCount == 0)) {
             self->_checkInFlight = NO;
+            self->_stableChecks = 0;
+            self->_lastDomSignature = nil;
             self->_lastStatus = [NSString stringWithFormat:@"navigation not ready (ready=%d, textLen=%ld, children=%ld, href=%@)",
                                  ready ? 1 : 0, (long)textLen, (long)childCount, href];
-            [self scheduleRetryForWebView:wv delayMs:120];
+            [self scheduleRetryForWebView:wv delayMs:100];
             return;
         }
 
-        [self attemptSnapshotOnWebView:wv];
+        if (!fontsReady || pendingImages > 0 || activeFiniteAnims > 0) {
+            self->_checkInFlight = NO;
+            self->_stableChecks = 0;
+            self->_lastDomSignature = nil;
+            self->_lastStatus = [NSString stringWithFormat:@"waiting for settled paint (fontsReady=%d, pendingImages=%ld, activeFiniteAnims=%ld)",
+                                 fontsReady ? 1 : 0, (long)pendingImages, (long)activeFiniteAnims];
+            [self scheduleRetryForWebView:wv delayMs:80];
+            return;
+        }
+
+        NSString *sig = [NSString stringWithFormat:@"%ld:%ld:%ld", (long)childCount, (long)textLen, (long)mutSeq];
+        if ([sig isEqualToString:self->_lastDomSignature] && msSinceLastMut >= 150.0) {
+            self->_stableChecks += 1;
+        } else {
+            self->_lastDomSignature = sig;
+            self->_stableChecks = 0;
+        }
+
+        if (self->_stableChecks < 1) {
+            self->_checkInFlight = NO;
+            self->_lastStatus = [NSString stringWithFormat:@"waiting for DOM stability (sig=%@, msSinceMut=%.0f)", sig, msSinceLastMut];
+            [self scheduleRetryForWebView:wv delayMs:90];
+            return;
+        }
+
+        // Defined repeatable capture state for infinite background animations:
+        // After all observable readiness gates pass (DOM complete, fonts loaded,
+        // images decoded, finite animations finished, DOM settled), pause any
+        // running infinite animations and seek them deterministically to
+        // currentTime = 0 across the main document and accessible child frames,
+        // then flush two animation frames (bounded by a 250ms fallback so an
+        // occluded/throttled window can never stall capture) before snapshotting.
+        NSString *prepareSnapJs =
+            @"const freezeInfinite = (doc) => {"
+            @"  if (!doc || typeof doc.getAnimations !== 'function') return;"
+            @"  const anims = doc.getAnimations({ subtree: true });"
+            @"  for (let i = 0; i < anims.length; i++) {"
+            @"    const a = anims[i];"
+            @"    if (!a) continue;"
+            @"    const t = a.effect && a.effect.getComputedTiming ? a.effect.getComputedTiming() : null;"
+            @"    if (!t) continue;"
+            @"    if (!Number.isFinite(t.iterations) || !Number.isFinite(t.activeDuration)) {"
+            @"      try { a.pause(); a.currentTime = 0; } catch (_) {}"
+            @"    }"
+            @"  }"
+            @"  const frames = doc.querySelectorAll ? doc.querySelectorAll('iframe') : [];"
+            @"  for (let i = 0; i < frames.length; i++) {"
+            @"    try { if (frames[i].contentDocument) freezeInfinite(frames[i].contentDocument); } catch (_) {}"
+            @"  }"
+            @"};"
+            @"freezeInfinite(document);"
+            @"return await new Promise((resolve) => {"
+            @"  let done = false;"
+            @"  const finish = () => { if (!done) { done = true; resolve(true); } };"
+            @"  setTimeout(finish, 250);"
+            @"  requestAnimationFrame(() => requestAnimationFrame(finish));"
+            @"});";
+        [wv callAsyncJavaScript:prepareSnapJs
+                      arguments:nil
+                        inFrame:nil
+                 inContentWorld:[WKContentWorld pageWorld]
+              completionHandler:^(id _Nullable rafResult, NSError * _Nullable rafErr) {
+                  (void)rafResult;
+                  if (self->_completed) return;
+                  if (rafErr) {
+                      self->_checkInFlight = NO;
+                      self->_lastStatus = [NSString stringWithFormat:@"pre-snapshot flush error: %@", rafErr.localizedDescription];
+                      [self scheduleRetryForWebView:wv delayMs:120];
+                      return;
+                  }
+                  [self attemptSnapshotOnWebView:wv];
+              }];
     }];
 }
 

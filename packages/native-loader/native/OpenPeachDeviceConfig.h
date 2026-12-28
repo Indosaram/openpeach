@@ -1,6 +1,7 @@
 // OpenPeach Zero-VM UIKit Shim — Device Preset Configuration
-// Strictly reads device dimensions, scale, and safe-area insets from env vars
-// passed by the runner (resolved from DevicePreset). Fails fast if absent/invalid.
+// Strictly reads device dimensions, scale, safe-area insets, and web device
+// identity from env vars passed by the runner (resolved from DevicePreset).
+// Fails fast if required geometry/safe-area env vars are absent/invalid.
 
 #pragma once
 
@@ -20,6 +21,14 @@ typedef struct OpenPeachDeviceConfig {
     CGFloat safeAreaLandscapeLeft;
     CGFloat safeAreaLandscapeRight;
     NSInteger fps;
+    const char *webUserAgent;
+    const char *webPlatform;
+    const char *webVendor;
+    NSInteger webMaxTouchPoints;
+    const char *webPointer;
+    const char *webHover;
+    BOOL webHasTouch;
+    BOOL hasWebIdentity;
 } OpenPeachDeviceConfig;
 
 typedef struct OpenPeachSafeAreaInsets {
