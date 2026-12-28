@@ -1,0 +1,14 @@
+{
+  "name": "@openpeach/native-loader",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/macho-runner.ts",
+  "exports": {
+    ".": "./src/macho-runner.ts"
+  },
+  "scripts": {
+    "build:native": "bash ./native/build.sh",
+    "test": "bun test"
+  }
+}
