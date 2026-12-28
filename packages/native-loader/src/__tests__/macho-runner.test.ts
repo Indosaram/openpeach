@@ -748,14 +748,19 @@ int main(int argc, char *argv[]) {
 
   test('REVIEW4 item 1: web device identity matches iOS 27.2 WKWebView for active preset in main frame and iframe before page scripts', async () => {
     const iphonePreset = resolveDevicePreset('iphone-17-pro');
+    const iphone12ProPreset = resolveDevicePreset('iphone-12-pro');
     const ipadPreset = resolveDevicePreset('ipad-pro-11');
     const iphoneId = resolveWebDeviceIdentity(iphonePreset);
+    const iphone12ProId = resolveWebDeviceIdentity(iphone12ProPreset);
     const ipadId = resolveWebDeviceIdentity(ipadPreset);
 
     expect(IOS_WKWEBVIEW_IDENTITY_PROVENANCE.runtime).toBe('com.apple.CoreSimulator.SimRuntime.iOS-27-2');
+    expect(IOS_WKWEBVIEW_IDENTITY_PROVENANCE.iphone12Pro.modelIdentifier).toBe('iPhone13,3');
     expect(iphoneId.platform).toBe('iPhone');
+    expect(iphone12ProId.platform).toBe('iPhone');
     expect(ipadId.platform).toBe('iPad');
     expect(iphoneId.maxTouchPoints).toBe(5);
+    expect(iphone12ProId.maxTouchPoints).toBe(5);
     expect(ipadId.maxTouchPoints).toBe(5);
 
     const fixtureDir = path.join(EVIDENCE_DIR, 'web-identity-fixture');
@@ -907,6 +912,7 @@ int main(int argc, char *argv[]) {
 
     for (const [deviceId, expected] of [
       ['iphone-17-pro', iphoneId],
+      ['iphone-12-pro', iphone12ProId],
       ['ipad-pro-11', ipadId],
     ] as const) {
       if (fs.existsSync(reportPath)) fs.unlinkSync(reportPath);

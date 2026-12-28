@@ -153,7 +153,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         device: {
           type: 'string',
-          description: 'Optional device preset ID (e.g. iphone-17-pro, pixel-9, ipad-pro-11).',
+          description: 'Optional device preset ID (e.g. iphone-17-pro, iphone-12-pro, pixel-9, ipad-pro-11).',
         },
       },
       additionalProperties: false,

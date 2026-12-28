@@ -11,6 +11,15 @@
  *   - `navigator.maxTouchPoints`: 5
  *   - `navigator.vendor`: "Apple Computer, Inc."
  *   - Media features: `pointer: coarse`, `any-pointer: coarse`, `hover: none`, `any-hover: none`
+ * - `iphone-12-pro` (real iPhone 12 Pro, `iPhone13,3`, iOS 26.6 build `23G71`,
+ *   `.omo/evidence/device-iphone12pro/measured.txt`):
+ *   - `navigator.userAgent`:
+ *     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+ *   - `navigator.platform`: "iPhone"
+ *   - `navigator.maxTouchPoints`: 5
+ *   - `navigator.vendor`: "Apple Computer, Inc."
+ *   - `ontouchstart in window`: true
+ *   - Media features: `pointer: coarse`, `any-pointer: coarse`, `hover: none`, `any-hover: none`
  * - `ipad-pro-11` (`com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-16GB`):
  *   - `navigator.userAgent`:
  *     "Mozilla/5.0 (iPad; CPU OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
@@ -49,6 +58,19 @@ export const IOS_WKWEBVIEW_IDENTITY_PROVENANCE = {
     pointer: 'coarse' as const,
     hover: 'none' as const,
   },
+  iphone12Pro: {
+    source: 'real-device probe (.omo/evidence/device-iphone12pro/measured.txt)',
+    modelIdentifier: 'iPhone13,3',
+    osVersion: '26.6',
+    build: '23G71',
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    platform: 'iPhone',
+    vendor: 'Apple Computer, Inc.',
+    maxTouchPoints: 5,
+    pointer: 'coarse' as const,
+    hover: 'none' as const,
+  },
   ipad: {
     deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-M5-16GB',
     userAgent:
@@ -62,6 +84,18 @@ export const IOS_WKWEBVIEW_IDENTITY_PROVENANCE = {
 } as const;
 
 export function resolveWebDeviceIdentity(preset: DevicePreset): WebDeviceIdentity {
+  if (preset.id === 'iphone-12-pro') {
+    const m = IOS_WKWEBVIEW_IDENTITY_PROVENANCE.iphone12Pro;
+    return {
+      userAgent: m.userAgent,
+      platform: m.platform,
+      vendor: m.vendor,
+      maxTouchPoints: m.maxTouchPoints,
+      pointer: m.pointer,
+      hover: m.hover,
+      hasTouch: true,
+    };
+  }
   if (preset.os === 'ios') {
     const m = IOS_WKWEBVIEW_IDENTITY_PROVENANCE.iphone;
     return {

@@ -546,6 +546,7 @@ export function generateWorkflowYaml(options: GenerateWorkflowOptions): string {
     '        default: iphone-17-pro',
     '        options:',
     '          - iphone-17-pro',
+    '          - iphone-12-pro',
     '          - ipad-pro-11',
     '          - pixel-9',
     '      backend:',

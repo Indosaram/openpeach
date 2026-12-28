@@ -437,6 +437,7 @@ describe('Todo 10: 10 High-Frequency Expo SDK Bridges & Mock Control Panel UI', 
     test('expo-device identity follows each device preset and resets to the default preset', () => {
       const expected = {
         'iphone-17-pro': { osName: 'iOS', deviceType: DeviceType.PHONE },
+        'iphone-12-pro': { osName: 'iOS', deviceType: DeviceType.PHONE },
         'ipad-pro-11': { osName: 'iPadOS', deviceType: DeviceType.TABLET },
         'pixel-9': { osName: 'Android', deviceType: DeviceType.PHONE },
         'macos-desktop': { osName: 'macOS', deviceType: DeviceType.DESKTOP },
