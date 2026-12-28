@@ -89,7 +89,7 @@ open class CALayer {
     private weak var _modelLayer: CALayer?
     private var suppressImplicitActionsUntilFlush: Bool = false
 
-    private var dirtyFieldMask: UInt32 = 0
+    private var dirtyFieldMask: UInt64 = 0
     private var dirtyFieldOrder: [UInt16] = []
     var contentDirty: Bool = false
     private var needsDisplayFlag: Bool = false
@@ -356,6 +356,66 @@ open class CALayer {
         }
     }
 
+    // MARK: Liquid Glass & Backdrop Effects (op_commit.h v1.2)
+
+    public var backdropBlurSigma: CGFloat = 0 {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_BACKDROP_BLUR_SIGMA))
+        }
+    }
+
+    public var backdropTint: CGColor? = nil {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_BACKDROP_TINT))
+        }
+    }
+
+    public var glassSpecularOpacity: CGFloat = 0 {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_GLASS_SPECULAR_OPACITY))
+        }
+    }
+
+    public struct LinearGradientPayload: Equatable, Sendable {
+        public var startPoint: CGPoint
+        public var endPoint: CGPoint
+        public var colors: [CGColor]
+        public var locations: [CGFloat]
+
+        public init(startPoint: CGPoint, endPoint: CGPoint, colors: [CGColor], locations: [CGFloat] = []) {
+            self.startPoint = startPoint
+            self.endPoint = endPoint
+            self.colors = colors
+            self.locations = locations
+        }
+    }
+
+    public var linearGradient: LinearGradientPayload? = nil {
+        didSet {
+            guard !isPresentationLayer else { return }
+            if oldValue != linearGradient {
+                markFieldDirty(UInt16(OP_FIELD_LINEAR_GRADIENT))
+            }
+        }
+    }
+
+    public var symbolRenderingMode: UInt32 = 0 {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_SYMBOL_RENDERING_MODE))
+        }
+    }
+
+    public var foregroundPalette: [CGColor] = [] {
+        didSet {
+            guard !isPresentationLayer else { return }
+            markFieldDirty(UInt16(OP_FIELD_FOREGROUND_PALETTE))
+        }
+    }
+
     // MARK: Mask & Contents
 
     public var mask: CALayer? = nil {
@@ -480,6 +540,12 @@ open class CALayer {
             self.shadowRadius = model.shadowRadius
             self.shadowOffset = model.shadowOffset
             self.shadowPath = model.shadowPath
+            self.backdropBlurSigma = model.backdropBlurSigma
+            self.backdropTint = model.backdropTint
+            self.glassSpecularOpacity = model.glassSpecularOpacity
+            self.linearGradient = model.linearGradient
+            self.symbolRenderingMode = model.symbolRenderingMode
+            self.foregroundPalette = model.foregroundPalette
             self.mask = model.mask
             self.contentsRect = model.contentsRect
             self.contentsGravity = model.contentsGravity
@@ -967,10 +1033,12 @@ open class CALayer {
         case OP_FIELD_BOUNDS, OP_FIELD_CONTENTS_RECT: return OP_VT_RECT
         case OP_FIELD_POSITION, OP_FIELD_ANCHOR_POINT, OP_FIELD_SHADOW_OFFSET: return OP_VT_VEC2
         case OP_FIELD_Z_POSITION, OP_FIELD_OPACITY, OP_FIELD_CORNER_RADIUS, OP_FIELD_BORDER_WIDTH,
-             OP_FIELD_SHADOW_OPACITY, OP_FIELD_SHADOW_RADIUS, OP_FIELD_CONTENTS_SCALE: return OP_VT_F64
+             OP_FIELD_SHADOW_OPACITY, OP_FIELD_SHADOW_RADIUS, OP_FIELD_CONTENTS_SCALE,
+             OP_FIELD_BACKDROP_BLUR_SIGMA, OP_FIELD_GLASS_SPECULAR_OPACITY: return OP_VT_F64
         case OP_FIELD_TRANSFORM, OP_FIELD_SUBLAYER_TRANSFORM: return OP_VT_TRANSFORM3D
         case OP_FIELD_HIDDEN: return OP_VT_U32
-        case OP_FIELD_BACKGROUND_COLOR, OP_FIELD_BORDER_COLOR, OP_FIELD_SHADOW_COLOR: return OP_VT_COLOR
+        case OP_FIELD_BACKGROUND_COLOR, OP_FIELD_BORDER_COLOR, OP_FIELD_SHADOW_COLOR,
+             OP_FIELD_BACKDROP_TINT: return OP_VT_COLOR
         default: return nil
         }
     }
@@ -996,7 +1064,8 @@ open class CALayer {
             guard v.count >= 2 else { return nil }
             return CGSize(width: v[0], height: v[1])
         case OP_FIELD_Z_POSITION, OP_FIELD_OPACITY, OP_FIELD_CORNER_RADIUS, OP_FIELD_BORDER_WIDTH,
-             OP_FIELD_SHADOW_OPACITY, OP_FIELD_SHADOW_RADIUS, OP_FIELD_CONTENTS_SCALE:
+             OP_FIELD_SHADOW_OPACITY, OP_FIELD_SHADOW_RADIUS, OP_FIELD_CONTENTS_SCALE,
+             OP_FIELD_BACKDROP_BLUR_SIGMA, OP_FIELD_GLASS_SPECULAR_OPACITY:
             guard let first = v.first else { return nil }
             return first
         case OP_FIELD_TRANSFORM, OP_FIELD_SUBLAYER_TRANSFORM:
@@ -1007,7 +1076,8 @@ open class CALayer {
                 m31: CGFloat(v[8]), m32: CGFloat(v[9]), m33: CGFloat(v[10]), m34: CGFloat(v[11]),
                 m41: CGFloat(v[12]), m42: CGFloat(v[13]), m43: CGFloat(v[14]), m44: CGFloat(v[15])
             )
-        case OP_FIELD_BACKGROUND_COLOR, OP_FIELD_BORDER_COLOR, OP_FIELD_SHADOW_COLOR:
+        case OP_FIELD_BACKGROUND_COLOR, OP_FIELD_BORDER_COLOR, OP_FIELD_SHADOW_COLOR,
+             OP_FIELD_BACKDROP_TINT:
             guard v.count >= 4 else { return nil }
             return CGColor(srgbRed: CGFloat(v[0]), green: CGFloat(v[1]), blue: CGFloat(v[2]), alpha: CGFloat(v[3]))
         case OP_FIELD_HIDDEN:
@@ -1071,6 +1141,12 @@ open class CALayer {
             contentsRect = CGRect(x: v[0], y: v[1], width: v[2], height: v[3])
         case OP_FIELD_CONTENTS_SCALE where !v.isEmpty:
             contentsScale = CGFloat(v[0])
+        case OP_FIELD_BACKDROP_BLUR_SIGMA where !v.isEmpty:
+            backdropBlurSigma = CGFloat(v[0])
+        case OP_FIELD_BACKDROP_TINT where v.count >= 4:
+            backdropTint = CGColor(srgbRed: CGFloat(v[0]), green: CGFloat(v[1]), blue: CGFloat(v[2]), alpha: CGFloat(v[3]))
+        case OP_FIELD_GLASS_SPECULAR_OPACITY where !v.isEmpty:
+            glassSpecularOpacity = CGFloat(v[0])
         default:
             break
         }
@@ -1080,7 +1156,7 @@ open class CALayer {
 
     func markFieldDirty(_ fieldId: UInt16) {
         guard !isPresentationLayer else { return }
-        let bit = UInt32(1) << UInt32(fieldId - 1)
+        let bit = UInt64(1) << UInt64(fieldId - 1)
         if (dirtyFieldMask & bit) == 0 {
             dirtyFieldMask |= bit
             dirtyFieldOrder.append(fieldId)
@@ -1148,6 +1224,59 @@ open class CALayer {
         case OP_FIELD_CONTENTS_GRAVITY: return .u32(contentsGravity.openPeachRawValue)
         case OP_FIELD_CONTENTS_SCALE: return .f64(Double(contentsScale))
         case OP_FIELD_IS_DOUBLE_SIDED: return .u32(isDoubleSided ? 1 : 0)
+        case OP_FIELD_BACKDROP_BLUR_SIGMA:
+            let s = Double(backdropBlurSigma)
+            return .f64((s.isFinite && s > 0) ? s : 0)
+        case OP_FIELD_BACKDROP_TINT: return .fromColor(backdropTint)
+        case OP_FIELD_GLASS_SPECULAR_OPACITY:
+            let o = Double(glassSpecularOpacity)
+            return .f64(o.isFinite ? min(1, max(0, o)) : 0)
+        case OP_FIELD_SYMBOL_RENDERING_MODE:
+            return .u32(symbolRenderingMode)
+        case OP_FIELD_FOREGROUND_PALETTE:
+            guard !foregroundPalette.isEmpty else { return .bytes([]) }
+            var out: [UInt8] = []
+            var countLE = UInt32(foregroundPalette.count).littleEndian
+            withUnsafeBytes(of: &countLE) { out.append(contentsOf: $0) }
+            for color in foregroundPalette {
+                let rgba = color.extendedSRGBComponents
+                for c in rgba {
+                    var bits = Double(c).bitPattern.littleEndian
+                    withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+                }
+            }
+            return .bytes(out)
+        case OP_FIELD_LINEAR_GRADIENT:
+            guard let grad = linearGradient, grad.colors.count >= 2 else {
+                return .bytes([])
+            }
+            var out: [UInt8] = []
+            func appendF64(_ v: Double) {
+                var bits = v.bitPattern.littleEndian
+                withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+            }
+            func appendU32(_ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+            }
+            appendF64(Double(grad.startPoint.x))
+            appendF64(Double(grad.startPoint.y))
+            appendF64(Double(grad.endPoint.x))
+            appendF64(Double(grad.endPoint.y))
+            appendU32(UInt32(grad.colors.count))
+            let hasLocs = grad.locations.count == grad.colors.count
+            for (idx, color) in grad.colors.enumerated() {
+                let loc: Double = hasLocs
+                    ? Double(grad.locations[idx])
+                    : Double(idx) / Double(max(1, grad.colors.count - 1))
+                appendF64(loc)
+                let rgba = color.extendedSRGBComponents
+                appendF64(Double(rgba[0]))
+                appendF64(Double(rgba[1]))
+                appendF64(Double(rgba[2]))
+                appendF64(Double(rgba[3]))
+            }
+            return .bytes(out)
         default: return nil
         }
     }

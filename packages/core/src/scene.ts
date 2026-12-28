@@ -303,6 +303,19 @@ export interface LinearGradientStyle {
   end?: [number, number];
 }
 
+export interface TextRunStyle {
+  text: string;
+  fontFamily?: string;
+  fontSize?: number;
+  fontWeight?: string | number;
+  color?: string;
+  letterSpacing?: number;
+  fontTraits?: number;
+  underlineStyle?: number;
+  strikethroughStyle?: number;
+  baselineOffset?: number;
+}
+
 export interface NodeStyle {
   display?: 'flex' | 'grid';
   position?: 'relative' | 'absolute';
@@ -376,11 +389,18 @@ export interface NodeStyle {
   fontWeight?: string | number;
   letterSpacing?: number;
   lineHeight?: number;
+  lineSpacing?: number;
   textAlign?: 'left' | 'center' | 'right' | 'justify' | 'start' | 'end';
   maxLines?: number;
   ellipsis?: string;
+  /** Per-run rich text styles preserved from multi-run CommitText / AttributedString. */
+  textRuns?: TextRunStyle[];
   svgPath?: string;
   sfSymbol?: string;
+  symbolRenderingMode?: 'monochrome' | 'hierarchical' | 'palette' | 'multicolor';
+  foregroundPalette?: string[];
+  /** Bitmask of OP_FONT_TRAIT_* flags (bit 1 = monospacedDigit / tabular numerals). */
+  fontTraits?: number;
   contentMode?: 'cover' | 'contain' | 'fill';
   /** Non-scaling visual contents gravity (CALayer.contentsGravity). */
   contentsGravity?:
@@ -419,6 +439,12 @@ export interface NodeStyle {
   doubleSided?: boolean;
   /** Alpha mask layer whose alpha channel masks this layer and its sublayers (CALayer.mask). */
   mask?: SceneNodeInput;
+  /** Backdrop blur sigma in points (Liquid Glass / Material). */
+  backdropBlurSigma?: number;
+  /** Translucent backdrop tint color string (Liquid Glass / Material). */
+  backdropTint?: string;
+  /** Liquid Glass specular sheen top opacity (0..1). */
+  glassSpecularOpacity?: number;
   opacity?: number;
   [key: string]: unknown;
 }

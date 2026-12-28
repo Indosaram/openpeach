@@ -114,6 +114,7 @@ const REAL_JS_UI_PACKAGES = new Set([
   '@react-navigation/elements',
   '@react-navigation/stack',
   '@react-navigation/bottom-tabs',
+  '@tanstack/react-query',
 ]);
 
 /** Core modules handled by OpenPeach's runtime, TurboModule/ExpoModulesCore host bindings, or Expo adapters. */

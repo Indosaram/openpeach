@@ -270,15 +270,65 @@ public struct _OpenPeachMaterial: ShapeStyle, Equatable, Hashable, Sendable {
     public static let ultraThick = ultraThickMaterial
 
     internal var resolvedUIColor: UIColor {
+        backdropTintColor
+    }
+
+    /// Calibrated Gaussian backdrop blur sigma (points) matching iOS 27.2 system materials.
+    public var backdropBlurSigma: CGFloat {
         switch kind {
-        case .ultraThin: return UIColor.systemBackground.withAlphaComponent(0.55)
-        case .thin: return UIColor.systemBackground.withAlphaComponent(0.7)
-        case .regular: return UIColor.systemBackground.withAlphaComponent(0.82)
-        case .thick: return UIColor.systemBackground.withAlphaComponent(0.92)
-        case .ultraThick: return UIColor.systemBackground.withAlphaComponent(0.97)
-        case .bar: return UIColor.secondarySystemBackground.withAlphaComponent(0.9)
+        case .ultraThin: return 12
+        case .thin: return 28
+        case .regular: return 24
+        case .thick: return 26
+        case .ultraThick: return 30
+        case .bar: return 24
         }
     }
+
+    /// Adaptive backdrop tint overlay color matching iOS 27.2 light/dark appearance.
+    internal var backdropTintColor: UIColor {
+        switch kind {
+        case .ultraThin:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 66.0 / 255.0, green: 66.0 / 255.0, blue: 70.0 / 255.0, alpha: 0.50)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.24)
+            }
+        case .thin:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 50.0 / 255.0, green: 50.0 / 255.0, blue: 54.0 / 255.0, alpha: 0.60)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.38)
+            }
+        case .regular:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 46.0 / 255.0, green: 46.0 / 255.0, blue: 52.0 / 255.0, alpha: 0.77)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.54)
+            }
+        case .thick:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 33.0 / 255.0, alpha: 0.85)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.70)
+            }
+        case .ultraThick:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 34.0 / 255.0, green: 34.0 / 255.0, blue: 36.0 / 255.0, alpha: 0.87)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.84)
+            }
+        case .bar:
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 32.0 / 255.0, green: 32.0 / 255.0, blue: 38.0 / 255.0, alpha: 0.78)
+                    : UIColor(red: 248.0 / 255.0, green: 248.0 / 255.0, blue: 248.0 / 255.0, alpha: 0.78)
+            }
+        }
+    }
+
+    /// System materials use frosted backdrop blur + tint without Liquid Glass specular sheen.
+    public var glassSpecularOpacity: CGFloat { 0 }
 }
 
 public typealias BackgroundStyle = _OpenPeachBackgroundStyle
@@ -406,4 +456,138 @@ public extension ShapeStyle {
     func opacity(_ opacity: Double) -> Color {
         Color(_resolveShapeStyleColor(self, fallback: .label).withAlphaComponent(CGFloat(opacity)))
     }
+}
+
+// MARK: - Liquid Glass (iOS 26.0+ / iOS 27.2)
+
+public typealias Glass = _OpenPeachGlass
+
+public struct _OpenPeachGlass: Equatable, Hashable, Sendable {
+    public enum Variant: String, Equatable, Hashable, Sendable {
+        case regular
+        case clear
+        case identity
+    }
+
+    public let variant: Variant
+    public var tintColor: Color?
+    public var isInteractive: Bool
+
+    public init(variant: Variant = .regular, tintColor: Color? = nil, isInteractive: Bool = false) {
+        self.variant = variant
+        self.tintColor = tintColor
+        self.isInteractive = isInteractive
+    }
+
+    public static let regular = Glass(variant: .regular)
+    public static let clear = Glass(variant: .clear)
+    public static let identity = Glass(variant: .identity)
+
+    public func tint(_ color: Color?) -> Glass {
+        var copy = self
+        copy.tintColor = color
+        return copy
+    }
+
+    public func interactive(_ isEnabled: Bool = true) -> Glass {
+        var copy = self
+        copy.isInteractive = isEnabled
+        return copy
+    }
+
+    /// Calibrated Gaussian backdrop blur sigma (points) matching iOS 27.2 Liquid Glass.
+    public var backdropBlurSigma: CGFloat {
+        switch variant {
+        case .regular: return 12
+        case .clear: return 6
+        case .identity: return 0
+        }
+    }
+
+    /// Calibrated top specular sheen opacity (0..1) matching iOS 27.2 Liquid Glass.
+    public var glassSpecularOpacity: CGFloat {
+        switch variant {
+        case .regular: return 0.42
+        case .clear: return 0.30
+        case .identity: return 0
+        }
+    }
+
+    /// Resolved backdrop tint color for this Liquid Glass configuration.
+    internal var resolvedBackdropTintColor: UIColor? {
+        switch variant {
+        case .identity:
+            return nil
+        case .regular, .clear:
+            let defaultAlpha: CGFloat = (variant == .regular) ? 0.90 : 0.45
+            if let tint = tintColor {
+                let ui = tint.uiColor
+                return UIColor { traits in
+                    let resolved = ui.resolvedColor(with: traits)
+                    let existingAlpha = resolved.cgColor.alpha
+                    if existingAlpha < 0.99 {
+                        return resolved
+                    }
+                    if traits.userInterfaceStyle == .dark && variant == .regular {
+                        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+                        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+                        return UIColor(
+                            red: min(1.0, r + 8.0 / 255.0),
+                            green: min(1.0, g + 9.0 / 255.0),
+                            blue: min(1.0, b + 4.0 / 255.0),
+                            alpha: defaultAlpha
+                        )
+                    }
+                    return resolved.withAlphaComponent(defaultAlpha)
+                }
+            }
+            if variant == .clear {
+                return UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.105)
+            }
+            return UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 120.0 / 255.0, green: 120.0 / 255.0, blue: 120.0 / 255.0, alpha: 0.40)
+                    : UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.35)
+            }
+        }
+    }
+}
+
+public struct GlassEffectContainer<Content: View>: View {
+    public let spacing: CGFloat?
+    public let content: Content
+
+    @MainActor
+    public init(spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        content
+    }
+}
+
+public struct GlassButtonStyle: ButtonStyle, Sendable {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .glassEffect(.regular.interactive(), in: Capsule())
+    }
+}
+
+public struct GlassProminentButtonStyle: ButtonStyle, Sendable {
+    public init() {}
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .glassEffect(.regular.tint(.accentColor).interactive(), in: Capsule())
+    }
+}
+
+public extension ButtonStyle where Self == GlassButtonStyle {
+    static var glass: GlassButtonStyle { .init() }
+}
+
+public extension ButtonStyle where Self == GlassProminentButtonStyle {
+    static var glassProminent: GlassProminentButtonStyle { .init() }
 }

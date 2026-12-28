@@ -10,6 +10,7 @@ import {
   OP_FIELD,
   OP_HOST_IMPORTS,
   OP_HOST_MODULE,
+  OP_IMAGE_RENDERING,
   OP_LINE_BREAK,
   OP_PATH,
   OP_SCREEN_METRICS,
@@ -20,16 +21,20 @@ import {
   OP_WASM_EXPORTS,
   type Commit,
   type CommitText,
+  type Rgba,
   type WasmSignature,
+  decodeColorPalette,
   decodeCommit,
   decodeCommitPath,
   decodeCommitText,
+  encodeColorPalette,
   encodeCommit,
   encodeCommitPath,
   encodeCommitText,
   screenMetricsFromDevicePreset,
   writeScreenMetrics,
 } from '../src/scene-commit-format';
+import { SF_SYMBOL_VECTOR_PATHS, type SfSymbolVectorSpec } from '../src/sf-symbols';
 
 const repoRoot = path.resolve(import.meta.dir, '../../..');
 const headerSource = readFileSync(
@@ -148,6 +153,18 @@ describe('op_commit.h <-> scene-commit-format.ts parity', () => {
     defines.delete('OP_COMMIT_H');
     expect(defines.size).toBeGreaterThan(150);
     expect(sortedObject(mirrorDefines())).toEqual(sortedObject(defines));
+  });
+
+  test('OpenPeachSDK and OpenPeachEmbeddedSDK op_commit.h headers are byte-identical', () => {
+    const embeddedHeader = readFileSync(
+      path.join(repoRoot, 'swift/OpenPeachEmbeddedSDK/Sources/OpenPeachCommit/include/op_commit.h'),
+      'utf8'
+    );
+    expect(embeddedHeader).toBe(headerSource);
+  });
+
+  test('OP_STYLE remains untouched as { LIGHT: 1, DARK: 2 }', () => {
+    expect(OP_STYLE).toEqual({ LIGHT: 1, DARK: 2 });
   });
 
   test('field ids and opcodes are unique', () => {
@@ -284,6 +301,75 @@ describe('reference codec', () => {
       encodeCommit({ sequence: 1, ops: [{ op: 'setContent', id: 1, content: { kind: OP_CONTENT.TEXT, text } }] })
     ).ops[0];
     expect(content).toEqual({ op: 'setContent', id: 1, content: { kind: OP_CONTENT.TEXT, text } });
+  });
+
+  test('v1.2 Liquid Glass & SF Symbol wire fields and color palette round-trip losslessly', () => {
+    const palette: Rgba[] = [
+      [1, 1, 1, 1],
+      [0.2, 0.6, 1, 0.9],
+      [1, 0.8, 0, 1],
+    ];
+    const encodedPalette = encodeColorPalette(palette);
+    expect(decodeColorPalette(encodedPalette)).toEqual(palette);
+
+    const commit: Commit = {
+      sequence: 7,
+      ops: [
+        {
+          op: 'setLayer',
+          id: 42,
+          fields: [
+            { field: OP_FIELD.BACKDROP_BLUR_SIGMA.id, value: { type: OP_VT.F64, value: 24.5 } },
+            { field: OP_FIELD.BACKDROP_TINT.id, value: { type: OP_VT.COLOR, value: [0.95, 0.97, 1, 0.35] } },
+            { field: OP_FIELD.GLASS_SPECULAR_OPACITY.id, value: { type: OP_VT.F64, value: 0.42 } },
+            {
+              field: OP_FIELD.SYMBOL_RENDERING_MODE.id,
+              value: { type: OP_VT.U32, value: OP_IMAGE_RENDERING.MULTICOLOR },
+            },
+            { field: OP_FIELD.FOREGROUND_PALETTE.id, value: { type: OP_VT.BYTES, value: encodedPalette } },
+          ],
+        },
+        {
+          op: 'setContent',
+          id: 42,
+          content: {
+            kind: OP_CONTENT.IMAGE,
+            imageId: 9,
+            renderingMode: OP_IMAGE_RENDERING.HIERARCHICAL,
+            tint: [0, 0.48, 1, 1],
+          },
+        },
+      ],
+    };
+
+    const encoded = encodeCommit(commit);
+    const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+    expect(view.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MINOR, true)).toBe(2);
+    expect(decodeCommit(encoded)).toEqual(commit);
+    expect(OP_IMAGE_RENDERING).toEqual({
+      ORIGINAL: 0,
+      TEMPLATE: 1,
+      HIERARCHICAL: 2,
+      PALETTE: 3,
+      MULTICOLOR: 4,
+    });
+  });
+
+  test('SfSymbolVectorSpec supports backward-compatible multi-layer specs', () => {
+    expect(Object.keys(SF_SYMBOL_VECTOR_PATHS).length).toBeGreaterThan(70);
+    const multiLayerSpec: SfSymbolVectorSpec = {
+      name: 'cloud.rain.fill',
+      path: 'M4 14 H20 Z',
+      viewBox: { width: 24, height: 24 },
+      fillRule: 'nonzero',
+      layers: [
+        { path: 'M4 14 H20 Z', fillRule: 'nonzero', role: 'primary', multicolorDefault: '#FFFFFF', opacity: 1 },
+        { path: 'M8 17 V21 M12 17 V22', role: 'secondary', multicolorDefault: '#38BDF8', opacity: 0.95 },
+      ],
+    };
+    expect(multiLayerSpec.layers).toHaveLength(2);
+    expect(multiLayerSpec.layers?.[0]?.role).toBe('primary');
+    expect(multiLayerSpec.layers?.[1]?.multicolorDefault).toBe('#38BDF8');
   });
 });
 

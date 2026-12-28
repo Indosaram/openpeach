@@ -451,11 +451,11 @@ final class CanvasRenderingTests: XCTestCase {
         XCTAssertTrue(commands.contains { if case .drawText = $0 { return true }; return false })
         XCTAssertTrue(commands.contains { if case .drawImage = $0 { return true }; return false })
 
-        // Verify OPCM wire encoding emits VERSION_MINOR == 1 and OP_CONTENT_CANVAS == 5.
+        // Verify OPCM wire encoding emits VERSION_MINOR == 2 and OP_CONTENT_CANVAS == 5.
         let bytes = OPCommitEncoder.encode(sequence: 1, ops: [.setContent(id: 42, content: .canvas(commands))])
         XCTAssertGreaterThan(bytes.count, Int(OP_COMMIT_HEADER_SIZE))
         let minor = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
-        XCTAssertEqual(minor, 1)
+        XCTAssertEqual(minor, 2)
         // First record starts at offset 24: opcode(2) flags(2) recLen(4) layerId(4) contentKind(4)
         let b0 = UInt32(bytes[36])
         let b1 = UInt32(bytes[37]) << 8
@@ -544,5 +544,115 @@ final class CanvasRenderingTests: XCTestCase {
         XCTAssertTrue(frame.origin.x.isFinite && frame.origin.y.isFinite)
         XCTAssertEqual(frame.size.width, 0, accuracy: 1e-6)
         XCTAssertEqual(frame.size.height, 0, accuracy: 1e-6)
+    }
+
+    func testLiquidGlassAndSymbolAPIStubsCompileAndRender() {
+        let regularGlass = Glass.regular.tint(.blue).interactive()
+        XCTAssertEqual(regularGlass.variant, .regular)
+        XCTAssertEqual(regularGlass.tintColor, .blue)
+        XCTAssertTrue(regularGlass.isInteractive)
+
+        let clearGlass = Glass.clear.interactive(false)
+        XCTAssertEqual(clearGlass.variant, .clear)
+        XCTAssertFalse(clearGlass.isInteractive)
+
+        let view = GlassEffectContainer(spacing: 12) {
+            VStack(spacing: 8) {
+                Text("Liquid Glass")
+                    .glassEffect()
+                    .glassEffect(.regular.tint(.cyan), in: Capsule())
+                    .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 16))
+                Button("Glass Action") {}
+                    .buttonStyle(.glass)
+                Button("Glass Prominent") {}
+                    .buttonStyle(.glassProminent)
+                Image(systemName: "cloud.rain.fill")
+                    .symbolRenderingMode(.multicolor)
+                    .foregroundStyle(Color.white, Color.blue)
+                Image(systemName: "sun.max.fill")
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(Color.yellow, Color.orange, Color.red)
+            }
+        }
+
+        let host = _UIHostingView(rootView: view)
+        host.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        host.renderNow()
+        XCTAssertFalse(host.subviews.isEmpty)
+    }
+
+    func testLiquidGlassMaterialsAndBlurEmitBackdropWireFields() {
+        func collectLayers(_ view: UIView) -> [CALayer] {
+            var result: [CALayer] = [view.layer]
+            for sub in view.subviews {
+                result.append(contentsOf: collectLayers(sub))
+            }
+            return result
+        }
+
+        let view = GlassEffectContainer(spacing: 12) {
+            VStack(spacing: 10) {
+                Group {
+                    Text("Regular Glass")
+                        .padding(12)
+                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    Text("Clear Pill")
+                        .padding(10)
+                        .glassEffect(.clear, in: Capsule())
+                    Text("Tinted Glass")
+                        .padding(10)
+                        .glassEffect(.regular.tint(.blue), in: Capsule())
+                    Text("Identity Glass")
+                        .glassEffect(.identity)
+                }
+                Group {
+                    Text("UltraThin")
+                        .padding(8)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    Text("Thin")
+                        .padding(8)
+                        .background(.thinMaterial)
+                    Text("Regular")
+                        .padding(8)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    Text("Thick")
+                        .padding(8)
+                        .background(.thickMaterial)
+                    Text("UltraThick")
+                        .padding(8)
+                        .background(.ultraThickMaterial)
+                    Text("Bar")
+                        .padding(8)
+                        .background(.bar)
+                    Text("Blurred")
+                        .blur(radius: 14)
+                }
+            }
+        }
+
+        let host = _UIHostingView(rootView: view)
+        host.frame = CGRect(x: 0, y: 0, width: 360, height: 700)
+        host.renderNow()
+
+        let layers = collectLayers(host)
+        let glassLayers = layers.filter { $0.glassSpecularOpacity > 0 }
+        let materialLayers = layers.filter { $0.backdropBlurSigma > 0 && $0.glassSpecularOpacity == 0 && $0.backdropTint != nil }
+        let blurOnlyLayers = layers.filter { abs(Double($0.backdropBlurSigma) - 14.0) < 1e-4 && $0.glassSpecularOpacity == 0 }
+
+        XCTAssertGreaterThanOrEqual(glassLayers.count, 3, "Expected .regular, .clear, and tinted .glassEffect layers")
+        let hasRegularGlass = glassLayers.contains { layer in
+            abs(Double(layer.backdropBlurSigma) - 12.0) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.42) < 1e-4
+        }
+        let hasClearGlass = glassLayers.contains { layer in
+            abs(Double(layer.backdropBlurSigma) - 6.0) < 1e-4 && abs(Double(layer.glassSpecularOpacity) - 0.30) < 1e-4
+        }
+        XCTAssertTrue(hasRegularGlass)
+        XCTAssertTrue(hasClearGlass)
+        XCTAssertGreaterThanOrEqual(materialLayers.count, 6, "Expected all 6 Material styles to emit backdrop blur + tint")
+        let materialSigmas = Set(materialLayers.map { Int($0.backdropBlurSigma.rounded()) })
+        for expectedSigma in [12, 24, 26, 28, 30] {
+            XCTAssertTrue(materialSigmas.contains(expectedSigma), "Missing Material sigma \(expectedSigma)")
+        }
+        XCTAssertGreaterThanOrEqual(blurOnlyLayers.count, 1, "Expected .blur(radius: 14) to emit backdropBlurSigma = 14")
     }
 }

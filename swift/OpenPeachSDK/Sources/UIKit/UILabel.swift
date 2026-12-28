@@ -13,8 +13,17 @@ open class UILabel: UIView {
 
     private var _text: String?
     private var _attributedText: NSAttributedString?
+    public var _hasExplicitAttributedText: Bool { _attributedText != nil }
     private var _font: UIFont = .systemFont(ofSize: UIFont.labelFontSize)
     private var _textColor: UIColor = .label
+    /// Extra inter-line spacing from semantic Dynamic Type TextStyles (e.g. `.caption`, `.subheadline`).
+    public var _defaultLineSpacing: CGFloat = 0 {
+        didSet {
+            guard abs(_defaultLineSpacing - oldValue) > 1e-4 else { return }
+            invalidateIntrinsicContentSize()
+            updateTextContent()
+        }
+    }
 
     // MARK: - Text Content Properties
 
@@ -177,6 +186,14 @@ open class UILabel: UIView {
         return CGSize(width: CGFloat(metrics.width), height: CGFloat(metrics.height))
     }
 
+    public var _openPeachLineSpacing: CGFloat = 0 {
+        didSet {
+            if abs(_openPeachLineSpacing - oldValue) > 1e-6 {
+                updateTextContent()
+            }
+        }
+    }
+
     open override func sizeThatFits(_ size: CGSize) -> CGSize {
         let paragraph = makeParagraph(applyScaleToFit: false)
         guard !paragraph.isEmpty else { return .zero }
@@ -237,7 +254,7 @@ open class UILabel: UIView {
                 alignment: textAlignment,
                 lineBreakMode: lineBreakMode,
                 numberOfLines: lines,
-                lineSpacing: 0,
+                lineSpacing: Double(_openPeachLineSpacing > 0 ? _openPeachLineSpacing : _defaultLineSpacing),
                 minimumLineHeight: 0,
                 maximumLineHeight: 0,
                 lineHeightMultiple: 0,

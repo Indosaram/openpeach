@@ -201,13 +201,22 @@ internal func _resolveShapeStyleColor(_ style: any ShapeStyle, fallback: UIColor
     if let hierarchical = style as? HierarchicalShapeStyle {
         switch hierarchical.level {
         case 0: return .label
-        case 1: return .secondaryLabel
+        case 1:
+            return UIColor { traits in
+                if traits.userInterfaceStyle == .dark {
+                    return UIColor.secondaryLabel.resolvedColor(with: traits)
+                }
+                return UIColor(red: 30.0 / 255.0, green: 30.0 / 255.0, blue: 34.0 / 255.0, alpha: 0.55)
+            }
         case 2: return .tertiaryLabel
         default: return .quaternaryLabel
         }
     }
     if let material = style as? Material {
         return material.resolvedUIColor
+    }
+    if let anyGrad = style as? AnyGradient {
+        return anyGrad.color.uiColor
     }
     if let gradient = style as? Gradient {
         return gradient.primaryColor.uiColor
@@ -282,6 +291,8 @@ public struct Font: Equatable, Hashable, Sendable {
     public var weight: Weight
     public var design: Design
     public var isItalic: Bool
+    public var isMonospacedDigit: Bool
+    public var defaultLineSpacing: CGFloat
     public var customName: String?
 
     public init(
@@ -289,12 +300,16 @@ public struct Font: Equatable, Hashable, Sendable {
         weight: Weight = .regular,
         design: Design = .default,
         isItalic: Bool = false,
+        isMonospacedDigit: Bool = false,
+        defaultLineSpacing: CGFloat = 0,
         customName: String? = nil
     ) {
         self.size = size
         self.weight = weight
         self.design = design
         self.isItalic = isItalic
+        self.isMonospacedDigit = isMonospacedDigit
+        self.defaultLineSpacing = defaultLineSpacing
         self.customName = customName
     }
 
@@ -305,23 +320,26 @@ public struct Font: Equatable, Hashable, Sendable {
         if design == .monospaced {
             return UIFont.monospacedSystemFont(ofSize: size, weight: weight.uiWeight)
         }
+        if isMonospacedDigit {
+            return UIFont.monospacedDigitSystemFont(ofSize: size, weight: weight.uiWeight)
+        }
         if isItalic {
             return UIFont.italicSystemFont(ofSize: size)
         }
         return UIFont.systemFont(ofSize: size, weight: weight.uiWeight)
     }
 
-    public static let largeTitle = Font(size: 34, weight: .regular)
-    public static let title = Font(size: 28, weight: .regular)
-    public static let title2 = Font(size: 22, weight: .regular)
-    public static let title3 = Font(size: 20, weight: .regular)
-    public static let headline = Font(size: 17, weight: .semibold)
-    public static let subheadline = Font(size: 15, weight: .regular)
-    public static let body = Font(size: 17, weight: .regular)
-    public static let callout = Font(size: 16, weight: .regular)
-    public static let footnote = Font(size: 13, weight: .regular)
-    public static let caption = Font(size: 12, weight: .regular)
-    public static let caption2 = Font(size: 11, weight: .regular)
+    public static let largeTitle = Font(size: 34, weight: .regular, defaultLineSpacing: 0.43)
+    public static let title = Font(size: 28, weight: .regular, defaultLineSpacing: 0.59)
+    public static let title2 = Font(size: 22, weight: .regular, defaultLineSpacing: 1.75)
+    public static let title3 = Font(size: 20, weight: .regular, defaultLineSpacing: 1.13)
+    public static let headline = Font(size: 17, weight: .semibold, defaultLineSpacing: 1.71)
+    public static let subheadline = Font(size: 15, weight: .regular, defaultLineSpacing: 2.10)
+    public static let body = Font(size: 17, weight: .regular, defaultLineSpacing: 1.71)
+    public static let callout = Font(size: 16, weight: .regular, defaultLineSpacing: 1.91)
+    public static let footnote = Font(size: 13, weight: .regular, defaultLineSpacing: 2.49)
+    public static let caption = Font(size: 12, weight: .regular, defaultLineSpacing: 1.67)
+    public static let caption2 = Font(size: 11, weight: .regular, defaultLineSpacing: 0)
 
     public static func system(
         size: CGFloat,
@@ -350,6 +368,18 @@ public struct Font: Equatable, Hashable, Sendable {
     public func weight(_ weight: Weight) -> Font {
         var copy = self
         copy.weight = weight
+        return copy
+    }
+
+    public func monospaced() -> Font {
+        var copy = self
+        copy.design = .monospaced
+        return copy
+    }
+
+    public func monospacedDigit() -> Font {
+        var copy = self
+        copy.isMonospacedDigit = true
         return copy
     }
 }
@@ -490,7 +520,8 @@ public struct EdgeInsets: Equatable, Hashable, Sendable {
     public var bottom: CGFloat
     public var trailing: CGFloat
 
-    public init(top: CGFloat = 0, leading: CGFloat = 0, bottom: CGFloat = 0, trailing: CGFloat = 0) {
+    public init(top: CGFloat = 0, leading: CGFloat = 0, bottom: CGFloat = 0, trailing: CGFloat = 0, _op: _OpenPeachInitTag = .init()) {
+        _ = _op
         self.top = top
         self.leading = leading
         self.bottom = bottom
@@ -810,6 +841,13 @@ public struct _ContextModifierView<Content: View>: View {
     public var body: Never { fatalError() }
 }
 
+public struct _TaggedView<Content: View, TagValue: Hashable>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let tagValue: TagValue
+    public var body: Never { fatalError() }
+}
+
 public struct _LayerModifierView<Content: View>: View {
     public typealias Body = Never
     public let content: Content
@@ -833,6 +871,20 @@ public struct _ClipShapeModifierView<Content: View, S: Shape>: View {
     public typealias Body = Never
     public let content: Content
     public let shape: S
+    public var body: Never { fatalError() }
+}
+
+public struct _GlassEffectModifierView<Content: View, S: Shape>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let glass: Glass
+    public let shape: S
+    public var body: Never { fatalError() }
+}
+
+public struct _MaterialBackgroundView: View {
+    public typealias Body = Never
+    public let material: Material
     public var body: Never { fatalError() }
 }
 
@@ -865,11 +917,157 @@ public struct _ToolbarModifierView<Content: View>: View {
     public var body: Never { fatalError() }
 }
 
+public struct _TagModifierView<Content: View, TagValue: Hashable>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let tag: TagValue
+    public var body: Never { fatalError() }
+}
+
+public struct _NavigationDestinationForModifierView<Content: View, Data: Hashable, Destination: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let dataType: Data.Type
+    public let destination: (Data) -> Destination
+    public var body: Never { fatalError() }
+}
+
+public struct _NavigationDestinationPresentedModifierView<Content: View, Destination: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let isPresented: Binding<Bool>
+    public let destination: () -> Destination
+    public var body: Never { fatalError() }
+}
+
+public struct _NavigationDestinationItemModifierView<Content: View, Data: Hashable, Destination: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let item: Binding<Data?>
+    public let destination: (Data) -> Destination
+    public var body: Never { fatalError() }
+}
+
+public struct _SearchableModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let text: Binding<String>
+    public let placement: SearchFieldPlacement
+    public let prompt: String
+    public var body: Never { fatalError() }
+}
+
 public struct _SheetModifierView<Content: View, SheetContent: View>: View {
     public typealias Body = Never
     public let content: Content
     public let isPresented: Binding<Bool>
+    public let onDismiss: (() -> Void)?
     public let sheetContent: () -> SheetContent
+    public init(
+        content: Content,
+        isPresented: Binding<Bool>,
+        onDismiss: (() -> Void)? = nil,
+        sheetContent: @escaping () -> SheetContent
+    ) {
+        self.content = content
+        self.isPresented = isPresented
+        self.onDismiss = onDismiss
+        self.sheetContent = sheetContent
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _ItemSheetModifierView<Content: View, Item: Identifiable, SheetContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let item: Binding<Item?>
+    public let onDismiss: (() -> Void)?
+    public let sheetContent: (Item) -> SheetContent
+    public init(
+        content: Content,
+        item: Binding<Item?>,
+        onDismiss: (() -> Void)? = nil,
+        sheetContent: @escaping (Item) -> SheetContent
+    ) {
+        self.content = content
+        self.item = item
+        self.onDismiss = onDismiss
+        self.sheetContent = sheetContent
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _FullScreenCoverModifierView<Content: View, CoverContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let isPresented: Binding<Bool>
+    public let onDismiss: (() -> Void)?
+    public let coverContent: () -> CoverContent
+    public init(
+        content: Content,
+        isPresented: Binding<Bool>,
+        onDismiss: (() -> Void)? = nil,
+        coverContent: @escaping () -> CoverContent
+    ) {
+        self.content = content
+        self.isPresented = isPresented
+        self.onDismiss = onDismiss
+        self.coverContent = coverContent
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _ItemFullScreenCoverModifierView<Content: View, Item: Identifiable, CoverContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let item: Binding<Item?>
+    public let onDismiss: (() -> Void)?
+    public let coverContent: (Item) -> CoverContent
+    public init(
+        content: Content,
+        item: Binding<Item?>,
+        onDismiss: (() -> Void)? = nil,
+        coverContent: @escaping (Item) -> CoverContent
+    ) {
+        self.content = content
+        self.item = item
+        self.onDismiss = onDismiss
+        self.coverContent = coverContent
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _ListRowInsetsModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let insets: EdgeInsets?
+    public init(content: Content, insets: EdgeInsets?) {
+        self.content = content
+        self.insets = insets
+    }
+    public var body: Never { fatalError() }
+}
+
+public struct _SafeAreaInsetModifierView<Content: View, InsetContent: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    public let edge: Edge
+    public let alignment: Alignment
+    public let spacing: CGFloat?
+    public let insetContent: InsetContent
+    public init(
+        content: Content,
+        edge: Edge,
+        alignment: Alignment,
+        spacing: CGFloat?,
+        insetContent: InsetContent
+    ) {
+        self.content = content
+        self.edge = edge
+        self.alignment = alignment
+        self.spacing = spacing
+        self.insetContent = insetContent
+    }
     public var body: Never { fatalError() }
 }
 
@@ -1080,6 +1278,7 @@ public extension View {
         _ContextModifierView(content: self) { ctx in
             if let tint {
                 ctx.tintColor = tint.uiColor
+                ctx.hasExplicitTintColor = true
             }
         }
     }
@@ -1523,9 +1722,16 @@ public extension View {
         return self
     }
 
-    func blur(radius: CGFloat, opaque: Bool = false) -> Self {
-        _ = (radius, opaque)
-        return self
+    func blur(radius: CGFloat, opaque: Bool = false) -> _LayerModifierView<Self> {
+        _LayerModifierView(content: self) { view, _ in
+            let sigma: CGFloat = (radius.isFinite && radius > 0) ? radius : 0
+            if abs(view.layer.backdropBlurSigma - sigma) > 1e-6 {
+                view.layer.backdropBlurSigma = sigma
+            }
+            if opaque && !view.clipsToBounds {
+                view.clipsToBounds = true
+            }
+        }
     }
 
     func textFieldStyle<S: TextFieldStyle>(_ style: S) -> Self {
@@ -1566,11 +1772,18 @@ public extension View {
         error: E?,
         @ViewBuilder actions: (E) -> A,
         @ViewBuilder message: (E) -> M
-    ) -> Self {
-        if let error {
-            _ = (isPresented, actions(error), message(error))
-        }
-        return self
+    ) -> _AlertModifierView<Self> {
+        let presented = isPresented.wrappedValue && error != nil
+        let buttons: [_AlertButtonSpec] = (presented && error != nil) ? _extractAlertButtons(from: actions(error!)) : []
+        let msg: String? = (presented && error != nil) ? _extractAlertMessage(from: message(error!)) : nil
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue && error != nil },
+            dismiss: { isPresented.wrappedValue = false },
+            title: error?.errorDescription ?? error?.localizedDescription ?? "Error",
+            message: msg,
+            buttons: buttons
+        )
     }
 
     func sheet<SheetContent: View>(
@@ -1578,8 +1791,12 @@ public extension View {
         onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping () -> SheetContent
     ) -> _SheetModifierView<Self, SheetContent> {
-        _ = onDismiss
-        return _SheetModifierView(content: self, isPresented: isPresented, sheetContent: content)
+        _SheetModifierView(
+            content: self,
+            isPresented: isPresented,
+            onDismiss: onDismiss,
+            sheetContent: content
+        )
     }
 
     /// Sets the heights the enclosing sheet can rest at. The sheet opens at the smallest one.
@@ -1596,9 +1813,13 @@ public extension View {
         item: Binding<Item?>,
         onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Item) -> SheetContent
-    ) -> Self {
-        _ = (item, onDismiss, content)
-        return self
+    ) -> _ItemSheetModifierView<Self, Item, SheetContent> {
+        _ItemSheetModifierView(
+            content: self,
+            item: item,
+            onDismiss: onDismiss,
+            sheetContent: content
+        )
     }
 
     func labelsHidden() -> Self { self }
@@ -1649,6 +1870,17 @@ public extension View {
         _ = (shape, fillStyle)
         return self
     }
+    func background(
+        _ material: Material,
+        ignoresSafeAreaEdges edges: Edge.Set = .all
+    ) -> _BackgroundModifierView<Self, _MaterialBackgroundView> {
+        _ = edges
+        return _BackgroundModifierView(
+            content: self,
+            background: _MaterialBackgroundView(material: material),
+            alignment: .center
+        )
+    }
     func background<S: ShapeStyle>(
         _ style: S,
         ignoresSafeAreaEdges edges: Edge.Set = .all
@@ -1675,16 +1907,27 @@ public extension View {
         _ primary: S1,
         _ secondary: S2
     ) -> _ContextModifierView<Self> {
-        _ = secondary
-        return foregroundStyle(primary)
+        let p = _resolveShapeStyleColor(primary, fallback: .label)
+        let s = _resolveShapeStyleColor(secondary, fallback: .secondaryLabel)
+        return _ContextModifierView(content: self) { ctx in
+            ctx.foregroundColor = p
+            ctx.hasExplicitForegroundColor = true
+            ctx.foregroundPalette = [p, s]
+        }
     }
     func foregroundStyle<S1: ShapeStyle, S2: ShapeStyle, S3: ShapeStyle>(
         _ primary: S1,
         _ secondary: S2,
         _ tertiary: S3
     ) -> _ContextModifierView<Self> {
-        _ = (secondary, tertiary)
-        return foregroundStyle(primary)
+        let p = _resolveShapeStyleColor(primary, fallback: .label)
+        let s = _resolveShapeStyleColor(secondary, fallback: .secondaryLabel)
+        let t = _resolveShapeStyleColor(tertiary, fallback: .tertiaryLabel)
+        return _ContextModifierView(content: self) { ctx in
+            ctx.foregroundColor = p
+            ctx.hasExplicitForegroundColor = true
+            ctx.foregroundPalette = [p, s, t]
+        }
     }
     func onAppear(perform action: (() -> Void)? = nil) -> Self {
         action?()
@@ -1694,9 +1937,10 @@ public extension View {
         _ = action
         return self
     }
-    func controlSize(_ controlSize: ControlSize) -> Self {
-        _ = controlSize
-        return self
+    func controlSize(_ controlSize: ControlSize) -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.controlSize = controlSize
+        }
     }
     func compositingGroup() -> Self { self }
     func drawingGroup(opaque: Bool = false, colorMode: ColorRenderingMode = .nonLinear) -> Self {
@@ -1750,18 +1994,26 @@ public extension View {
         return self
     }
 
-    func symbolRenderingMode(_ mode: SymbolRenderingMode?) -> Self {
-        _ = mode
-        return self
+    func symbolRenderingMode(_ mode: SymbolRenderingMode?) -> _ContextModifierView<Self> {
+        _ContextModifierView(content: self) { ctx in
+            ctx.symbolRenderingMode = mode
+        }
+    }
+
+    func glassEffect(_ glass: Glass = .regular) -> _GlassEffectModifierView<Self, Capsule> {
+        _GlassEffectModifierView(content: self, glass: glass, shape: Capsule())
+    }
+
+    func glassEffect<S: Shape>(_ glass: Glass = .regular, in shape: S) -> _GlassEffectModifierView<Self, S> {
+        _GlassEffectModifierView(content: self, glass: glass, shape: shape)
     }
 
     func layoutPriority(_ value: Double) -> _LayoutPriorityView<Self> {
         _LayoutPriorityView(content: self, priority: value)
     }
 
-    func listRowInsets(_ insets: EdgeInsets?) -> Self {
-        _ = insets
-        return self
+    func listRowInsets(_ insets: EdgeInsets?) -> _ListRowInsetsModifierView<Self> {
+        _ListRowInsetsModifierView(content: self, insets: insets)
     }
 
     func badge(_ count: Int) -> Self {
@@ -1789,9 +2041,14 @@ public extension View {
         alignment: HorizontalAlignment = .center,
         spacing: CGFloat? = nil,
         @ViewBuilder content: () -> V
-    ) -> Self {
-        _ = (edge, alignment, spacing, content())
-        return self
+    ) -> _SafeAreaInsetModifierView<Self, V> {
+        _SafeAreaInsetModifierView(
+            content: self,
+            edge: edge == .top ? .top : .bottom,
+            alignment: Alignment(horizontal: alignment, vertical: edge == .top ? .top : .bottom),
+            spacing: spacing,
+            insetContent: content()
+        )
     }
 
     func safeAreaInset<V: View>(
@@ -1799,9 +2056,14 @@ public extension View {
         alignment: VerticalAlignment = .center,
         spacing: CGFloat? = nil,
         @ViewBuilder content: () -> V
-    ) -> Self {
-        _ = (edge, alignment, spacing, content())
-        return self
+    ) -> _SafeAreaInsetModifierView<Self, V> {
+        _SafeAreaInsetModifierView(
+            content: self,
+            edge: edge == .leading ? .leading : .trailing,
+            alignment: Alignment(horizontal: edge == .leading ? .leading : .trailing, vertical: alignment),
+            spacing: spacing,
+            insetContent: content()
+        )
     }
 
     func backgroundStyle<S: ShapeStyle>(_ style: S) -> Self {
@@ -1933,53 +2195,61 @@ public extension View {
     func navigationDestination<D: Hashable, C: View>(
         for data: D.Type,
         @ViewBuilder destination: @escaping (D) -> C
-    ) -> Self {
-        _ = (data, destination)
-        return self
+    ) -> _NavigationDestinationForModifierView<Self, D, C> {
+        _NavigationDestinationForModifierView(content: self, dataType: data, destination: destination)
     }
 
     func navigationDestination<V: View>(
         isPresented: Binding<Bool>,
-        @ViewBuilder destination: () -> V
-    ) -> Self {
-        _ = (isPresented, destination)
-        return self
+        @ViewBuilder destination: @escaping () -> V
+    ) -> _NavigationDestinationPresentedModifierView<Self, V> {
+        _NavigationDestinationPresentedModifierView(content: self, isPresented: isPresented, destination: destination)
     }
 
     func navigationDestination<D: Hashable, C: View>(
         item: Binding<D?>,
         @ViewBuilder destination: @escaping (D) -> C
-    ) -> Self {
-        _ = (item, destination)
-        return self
+    ) -> _NavigationDestinationItemModifierView<Self, D, C> {
+        _NavigationDestinationItemModifierView(content: self, item: item, destination: destination)
     }
-    func tag<V: Hashable>(_ tag: V) -> Self {
-        _ = tag
-        return self
+    func tag<V: Hashable>(_ tag: V) -> _TagModifierView<Self, V> {
+        _TagModifierView(content: self, tag: tag)
     }
     func searchable(
         text: Binding<String>,
         placement: SearchFieldPlacement = .automatic,
         prompt: Text? = nil
-    ) -> Self {
-        _ = (text, placement, prompt)
-        return self
+    ) -> _SearchableModifierView<Self> {
+        _SearchableModifierView(
+            content: self,
+            text: text,
+            placement: placement,
+            prompt: prompt?.content ?? "Search"
+        )
     }
     func searchable(
         text: Binding<String>,
         placement: SearchFieldPlacement = .automatic,
         prompt: String
-    ) -> Self {
-        _ = (text, placement, prompt)
-        return self
+    ) -> _SearchableModifierView<Self> {
+        _SearchableModifierView(
+            content: self,
+            text: text,
+            placement: placement,
+            prompt: prompt
+        )
     }
     func searchable(
         text: Binding<String>,
         placement: SearchFieldPlacement = .automatic,
         prompt: LocalizedStringKey
-    ) -> Self {
-        _ = (text, placement, prompt)
-        return self
+    ) -> _SearchableModifierView<Self> {
+        _SearchableModifierView(
+            content: self,
+            text: text,
+            placement: placement,
+            prompt: prompt.key
+        )
     }
     func textContentType(_ textContentType: UITextContentType?) -> Self {
         _ = textContentType
@@ -2024,7 +2294,7 @@ public extension View {
 
 extension Color: View {}
 
-public struct SearchFieldPlacement: Sendable {
+public struct SearchFieldPlacement: Equatable, Hashable, Sendable {
     public enum NavigationBarDrawerDisplayMode: Sendable {
         case automatic
         case always

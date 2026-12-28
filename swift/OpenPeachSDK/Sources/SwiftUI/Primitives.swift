@@ -7,11 +7,23 @@ import UIKit
 
 public struct Text: View {
     public typealias Body = Never
+    internal struct _Run {
+        var content: String
+        var fontOverride: Font?
+        var foregroundColorOverride: UIColor?
+        var isBold: Bool = false
+        var isItalic: Bool = false
+        var isMonospacedDigit: Bool = false
+        var tracking: CGFloat?
+    }
     public let content: String
     internal var fontOverride: Font?
     internal var foregroundColorOverride: UIColor?
     internal var isBold: Bool = false
     internal var isItalic: Bool = false
+    internal var isMonospacedDigit: Bool = false
+    internal var trackingValue: CGFloat?
+    internal var runs: [_Run]?
 
     public init(_ content: String) {
         self.content = content
@@ -87,6 +99,12 @@ public struct Text: View {
         return copy
     }
 
+    public func foregroundStyle<S: ShapeStyle>(_ style: S) -> Text {
+        var copy = self
+        copy.foregroundColorOverride = _resolveShapeStyleColor(style, fallback: .label)
+        return copy
+    }
+
     public func bold() -> Text {
         var copy = self
         copy.isBold = true
@@ -100,17 +118,21 @@ public struct Text: View {
     }
 
     public func monospacedDigit() -> Text {
-        self
+        var copy = self
+        copy.isMonospacedDigit = true
+        return copy
     }
 
     public func kerning(_ kerning: CGFloat) -> Text {
-        _ = kerning
-        return self
+        var copy = self
+        copy.trackingValue = kerning
+        return copy
     }
 
     public func tracking(_ tracking: CGFloat) -> Text {
-        _ = tracking
-        return self
+        var copy = self
+        copy.trackingValue = tracking
+        return copy
     }
 
     public func underline(_ active: Bool = true, color: Color? = nil) -> Text {
@@ -123,12 +145,33 @@ public struct Text: View {
         return self
     }
 
+    internal func _resolvedRuns() -> [_Run] {
+        if let runs {
+            return runs.map { run in
+                var r = run
+                if r.fontOverride == nil { r.fontOverride = fontOverride }
+                if r.foregroundColorOverride == nil { r.foregroundColorOverride = foregroundColorOverride }
+                if isBold { r.isBold = true }
+                if isItalic { r.isItalic = true }
+                if isMonospacedDigit { r.isMonospacedDigit = true }
+                if r.tracking == nil { r.tracking = trackingValue }
+                return r
+            }
+        }
+        return [_Run(
+            content: content,
+            fontOverride: fontOverride,
+            foregroundColorOverride: foregroundColorOverride,
+            isBold: isBold,
+            isItalic: isItalic,
+            isMonospacedDigit: isMonospacedDigit,
+            tracking: trackingValue
+        )]
+    }
+
     public static func + (lhs: Text, rhs: Text) -> Text {
         var combined = Text(lhs.content + rhs.content)
-        combined.fontOverride = lhs.fontOverride ?? rhs.fontOverride
-        combined.foregroundColorOverride = lhs.foregroundColorOverride ?? rhs.foregroundColorOverride
-        combined.isBold = lhs.isBold || rhs.isBold
-        combined.isItalic = lhs.isItalic || rhs.isItalic
+        combined.runs = lhs._resolvedRuns() + rhs._resolvedRuns()
         return combined
     }
 }
@@ -178,6 +221,7 @@ public struct Image: View {
     internal var renderingMode: UIImage.RenderingMode?
     internal var interpolationQuality: Interpolation = .low
     internal var isAntialiased: Bool = true
+    internal var symbolRenderingModeOverride: SymbolRenderingMode? = nil
 
     public init(_ name: String) {
         self.source = .named(name)
@@ -254,8 +298,9 @@ public struct Image: View {
     }
 
     public func symbolRenderingMode(_ mode: SymbolRenderingMode?) -> Image {
-        _ = mode
-        return self
+        var copy = self
+        copy.symbolRenderingModeOverride = mode
+        return copy
     }
 }
 
@@ -534,10 +579,34 @@ extension ListStyle where Self == SidebarListStyle {
     public static var sidebar: SidebarListStyle { SidebarListStyle() }
 }
 
+internal enum _ListStyleKind: Equatable, Sendable {
+    case automatic
+    case plain
+    case grouped
+    case inset
+    case insetGrouped
+    case sidebar
+}
+
 extension View {
-    public func listStyle<S: ListStyle>(_ style: S) -> Self {
-        _ = style
-        return self
+    public func listStyle<S: ListStyle>(_ style: S) -> _ContextModifierView<Self> {
+        let kind: _ListStyleKind
+        if style is PlainListStyle {
+            kind = .plain
+        } else if style is GroupedListStyle {
+            kind = .grouped
+        } else if style is InsetListStyle {
+            kind = .inset
+        } else if style is InsetGroupedListStyle {
+            kind = .insetGrouped
+        } else if style is SidebarListStyle {
+            kind = .sidebar
+        } else {
+            kind = .automatic
+        }
+        return _ContextModifierView(content: self) { ctx in
+            ctx.listStyleKind = kind
+        }
     }
 }
 
@@ -615,42 +684,82 @@ extension List {
 // MARK: - Navigation & Toolbar
 
 public struct NavigationPath: Equatable {
-    private var elements: [AnyHashable] = []
+    internal var _elements: [AnyHashable] = []
 
     public init() {}
 
-    public var count: Int { elements.count }
-    public var isEmpty: Bool { elements.isEmpty }
+    public var count: Int { _elements.count }
+    public var isEmpty: Bool { _elements.isEmpty }
 
     public mutating func append<V: Hashable>(_ value: V) {
-        elements.append(AnyHashable(value))
+        _elements.append(AnyHashable(value))
+    }
+
+    internal mutating func _appendAnyHashable(_ value: AnyHashable) {
+        _elements.append(value)
     }
 
     public mutating func removeLast(_ k: Int = 1) {
-        let countToRemove = min(max(0, k), elements.count)
-        elements.removeLast(countToRemove)
+        let countToRemove = min(max(0, k), _elements.count)
+        _elements.removeLast(countToRemove)
     }
+}
+
+internal struct _NavigationPathAdapter {
+    let getElements: () -> [AnyHashable]
+    let append: (AnyHashable) -> Void
+    let removeLast: (Int) -> Void
 }
 
 public struct NavigationStack<Content: View>: View {
     public typealias Body = Never
     public let root: Content
+    internal let _pathAdapter: _NavigationPathAdapter?
 
     public init(@ViewBuilder root: () -> Content) {
         self.root = root()
+        self._pathAdapter = nil
     }
 
     public init(path: Binding<NavigationPath>, @ViewBuilder root: () -> Content) {
-        _ = path
         self.root = root()
+        self._pathAdapter = _NavigationPathAdapter(
+            getElements: { path.wrappedValue._elements },
+            append: { element in
+                var updated = path.wrappedValue
+                updated._appendAnyHashable(element)
+                path.wrappedValue = updated
+            },
+            removeLast: { count in
+                var updated = path.wrappedValue
+                updated.removeLast(count)
+                path.wrappedValue = updated
+            }
+        )
     }
 
     public init<Data: MutableCollection & RandomAccessCollection & RangeReplaceableCollection>(
         path: Binding<Data>,
         @ViewBuilder root: () -> Content
     ) where Data.Element: Hashable {
-        _ = path
         self.root = root()
+        self._pathAdapter = _NavigationPathAdapter(
+            getElements: { path.wrappedValue.map { AnyHashable($0) } },
+            append: { element in
+                guard let typed = element.base as? Data.Element else { return }
+                var updated = path.wrappedValue
+                updated.append(typed)
+                path.wrappedValue = updated
+            },
+            removeLast: { count in
+                var updated = path.wrappedValue
+                let toRemove = min(max(0, count), updated.count)
+                if toRemove > 0 {
+                    updated.removeLast(toRemove)
+                    path.wrappedValue = updated
+                }
+            }
+        )
     }
 
     public var body: Never { fatalError("NavigationStack is a primitive view") }
@@ -671,6 +780,7 @@ public struct NavigationLink<Label: View, Destination: View>: View {
     public typealias Body = Never
     public let destination: () -> Destination
     public let label: Label
+    internal let _value: AnyHashable?
 
     public init(
         @ViewBuilder destination: @escaping () -> Destination,
@@ -678,6 +788,7 @@ public struct NavigationLink<Label: View, Destination: View>: View {
     ) {
         self.destination = destination
         self.label = label()
+        self._value = nil
     }
 
     public init(
@@ -686,6 +797,17 @@ public struct NavigationLink<Label: View, Destination: View>: View {
     ) {
         self.destination = { destination }
         self.label = label()
+        self._value = nil
+    }
+
+    internal init(
+        _value: AnyHashable?,
+        destination: @escaping () -> Destination,
+        label: Label
+    ) {
+        self._value = _value
+        self.destination = destination
+        self.label = label
     }
 
     public var body: Never { fatalError("NavigationLink is a primitive view") }
@@ -695,33 +817,41 @@ extension NavigationLink where Label == Text {
     public init(_ title: String, @ViewBuilder destination: @escaping () -> Destination) {
         self.destination = destination
         self.label = Text(title)
+        self._value = nil
     }
 
     public init(_ title: String, destination: Destination) {
         self.destination = { destination }
         self.label = Text(title)
+        self._value = nil
     }
 }
 
 extension NavigationLink where Destination == Never {
     public init<P: Hashable>(value: P?, @ViewBuilder label: () -> Label) {
-        _ = value
-        self.destination = { fatalError("Value-based NavigationLink has no inline destination") }
-        self.label = label()
+        self.init(
+            _value: value.map { AnyHashable($0) },
+            destination: { fatalError("Value-based NavigationLink has no inline destination") },
+            label: label()
+        )
     }
 }
 
 extension NavigationLink where Label == Text, Destination == Never {
     public init<P: Hashable>(_ title: String, value: P?) {
-        _ = value
-        self.destination = { fatalError("Value-based NavigationLink has no inline destination") }
-        self.label = Text(title)
+        self.init(
+            _value: value.map { AnyHashable($0) },
+            destination: { fatalError("Value-based NavigationLink has no inline destination") },
+            label: Text(title)
+        )
     }
 
     public init<P: Hashable>(_ titleKey: LocalizedStringKey, value: P?) {
-        _ = value
-        self.destination = { fatalError("Value-based NavigationLink has no inline destination") }
-        self.label = Text(titleKey)
+        self.init(
+            _value: value.map { AnyHashable($0) },
+            destination: { fatalError("Value-based NavigationLink has no inline destination") },
+            label: Text(titleKey)
+        )
     }
 }
 
@@ -934,6 +1064,16 @@ public struct Button<Label: View>: View, _ToolbarButtonExtractable {
 
     internal var _toolbarAction: (() -> Void)? {
         action
+    }
+}
+
+extension Button: _AlertButtonExtractable {
+    internal var _alertButtonSpec: _AlertButtonSpec {
+        _AlertButtonSpec(
+            title: _toolbarTitle ?? "OK",
+            role: role,
+            action: action
+        )
     }
 }
 
@@ -1191,7 +1331,7 @@ public struct Label<Title: View, Icon: View>: View, _LabelExtractable {
     }
 
     public var body: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             icon
             title
         }
@@ -1224,20 +1364,42 @@ public struct ProgressView: View {
     public typealias Body = Never
     public let value: Double?
     public let total: Double
+    internal let labelView: AnyView?
 
     public init() {
         self.value = nil
         self.total = 1.0
+        self.labelView = nil
+    }
+
+    public init(_ title: String) {
+        self.value = nil
+        self.total = 1.0
+        self.labelView = AnyView(Text(title))
+    }
+
+    public init(_ title: String, value: Double?, total: Double = 1.0) {
+        self.value = value
+        self.total = total
+        self.labelView = AnyView(Text(title))
     }
 
     public init(value: Double, total: Double = 1.0) {
         self.value = value
         self.total = total
+        self.labelView = nil
+    }
+
+    public init<Label: View>(value: Double?, total: Double = 1.0, @ViewBuilder label: () -> Label) {
+        self.value = value
+        self.total = total
+        self.labelView = AnyView(label())
     }
 
     public init(_ configuration: ProgressViewStyleConfiguration) {
         self.value = configuration.fractionCompleted
         self.total = 1.0
+        self.labelView = nil
     }
 
     public var body: Never { fatalError("ProgressView is a primitive view") }
@@ -1303,10 +1465,25 @@ public extension ProgressViewStyle where Self == CircularProgressViewStyle {
     static var circular: CircularProgressViewStyle { CircularProgressViewStyle() }
 }
 
+internal enum _ProgressViewStyleKind: Equatable, Sendable {
+    case automatic
+    case linear
+    case circular
+}
+
 public extension View {
-    func progressViewStyle<S: ProgressViewStyle>(_ style: S) -> Self {
-        _ = style
-        return self
+    func progressViewStyle<S: ProgressViewStyle>(_ style: S) -> _ContextModifierView<Self> {
+        let kind: _ProgressViewStyleKind
+        if style is CircularProgressViewStyle {
+            kind = .circular
+        } else if style is LinearProgressViewStyle {
+            kind = .linear
+        } else {
+            kind = .automatic
+        }
+        return _ContextModifierView(content: self) { ctx in
+            ctx.progressViewStyleKind = kind
+        }
     }
 }
 
@@ -1336,7 +1513,8 @@ public struct GeometryReader<Content: View>: View {
     public typealias Body = Never
     public let content: (GeometryProxy) -> Content
 
-    public init(@ViewBuilder content: @escaping (GeometryProxy) -> Content) {
+    public init(_op: _OpenPeachInitTag = .init(), @ViewBuilder content: @escaping (GeometryProxy) -> Content) {
+        _ = _op
         self.content = content
     }
 

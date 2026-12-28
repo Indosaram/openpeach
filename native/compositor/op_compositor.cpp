@@ -9,6 +9,7 @@
 #include "include/core/SkColorSpace.h"
 #include "include/core/SkData.h"
 #include "include/core/SkFont.h"
+#include "include/core/SkFontArguments.h"
 #include "include/core/SkFontMgr.h"
 #include "include/core/SkFontTypes.h"
 #include "include/core/SkImage.h"
@@ -61,6 +62,7 @@
 #include <limits>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -230,10 +232,13 @@ struct LayerNode {
   double contents_scale = 1.0;
   bool is_double_sided = true;
 
-  // Extended compositor effects (Liquid Glass / linear gradients)
+  // Extended compositor effects (Liquid Glass / linear gradients / SF Symbol modes)
   double backdrop_blur_sigma = 0.0;
   Rgba backdrop_tint{0.0, 0.0, 0.0, 0.0};
+  double glass_specular_opacity = 0.0;
   LinearGradientData gradient;
+  uint32_t symbol_rendering_mode = OP_IMAGE_RENDERING_ORIGINAL;
+  std::vector<Rgba> foreground_palette;
 
   uint32_t content_kind = OP_CONTENT_NONE;
   TextData text_content;
@@ -265,6 +270,7 @@ struct FrameLayerRecord {
   double opacity = 1.0;
   bool hidden = false;
   double backdrop_blur_sigma = 0.0;
+  double glass_specular_opacity = 0.0;
   SkM44 world_matrix = SkM44();
   SkIRect world_bounds = SkIRect::MakeEmpty();
   SkIRect subtree_world_bounds = SkIRect::MakeEmpty();
@@ -1695,27 +1701,183 @@ struct op_compositor {
 #endif
   }
 
+  // Exact iOS 27.2 UIFont.Weight raw values -> CSS weights (100..900),
+  // matching packages/core/src/swift-host-text.ts UIFONT_WEIGHTS.
+  struct UIFontWeightEntry {
+    double raw;
+    int css;
+  };
+  static constexpr std::array<UIFontWeightEntry, 9> kIosUIFontWeights = {{
+      {-0.800000011920929, 100},   // ultraLight
+      {-0.6000000238418579, 200},  // thin
+      {-0.4000000059604645, 300},  // light
+      {0.0, 400},                  // regular
+      {0.23000000417232513, 500},  // medium
+      {0.30000001192092896, 600},  // semibold
+      {0.4000000059604645, 700},   // bold
+      {0.5600000023841858, 800},   // heavy
+      {0.6200000047683716, 900},   // black
+  }};
+
+  // iOS 27.2 SFUI.ttf hhea vertical metrics (ascender: 1950, descender: 494, unitsPerEm: 2048).
+  static constexpr double kIosSfUnitsPerEm = 2048.0;
+  static constexpr double kIosSfAscender = 1950.0;
+  static constexpr double kIosSfDescender = 494.0;
+  static constexpr double kIosSfNaturalLineHeightRatio =
+      (kIosSfAscender + kIosSfDescender) / kIosSfUnitsPerEm;
+
+  static int resolveCssWeightFromUIFontWeight(double raw_weight) {
+    if (!std::isfinite(raw_weight)) return 400;
+    if (raw_weight >= 100.0) {
+      return std::clamp(static_cast<int>(std::round(raw_weight)), 100, 900);
+    }
+    const UIFontWeightEntry* best = &kIosUIFontWeights[3];
+    double best_dist = std::abs(best->raw - raw_weight);
+    for (const auto& entry : kIosUIFontWeights) {
+      const double dist = std::abs(entry.raw - raw_weight);
+      if (dist < best_dist) {
+        best = &entry;
+        best_dist = dist;
+      }
+    }
+    return best->css;
+  }
+
+  // Apple CoreText UIFont.systemFont(ofSize:) optical tracking table for SF Pro,
+  // matching packages/core/src/skia-renderer.ts resolveAppleSystemTracking.
+  static std::optional<double> resolveAppleSystemTracking(double font_size) {
+    if (font_size <= 12.0) return std::nullopt;
+    if (font_size <= 13.5) return -0.08;
+    if (font_size <= 14.5) return -0.15;
+    if (font_size <= 15.5) return -0.23;
+    if (font_size <= 16.5) return -0.31;
+    if (font_size <= 17.5) return -0.43;
+    if (font_size <= 20.5) return -0.45;
+    if (font_size <= 23.5) return -0.26;
+    if (font_size <= 27.5) return 0.36;
+    if (font_size <= 33.5) return 0.38;
+    return 0.4;
+  }
+
+  static bool isSystemSfFamily(const std::string& family) {
+    return family.empty() || family == "System" || family == "SF Pro" ||
+           family == "SF Pro Text" || family == "SF Pro Display";
+  }
+
+  static void configureParagraphStyle(
+      skia::textlayout::ParagraphStyle& para_style,
+      const openpeach::TextData& td) {
+    switch (td.alignment) {
+      case OP_TEXT_ALIGN_CENTER:
+        para_style.setTextAlign(skia::textlayout::TextAlign::kCenter);
+        break;
+      case OP_TEXT_ALIGN_RIGHT:
+        para_style.setTextAlign(skia::textlayout::TextAlign::kRight);
+        break;
+      case OP_TEXT_ALIGN_JUSTIFIED:
+        para_style.setTextAlign(skia::textlayout::TextAlign::kJustify);
+        break;
+      default:
+        para_style.setTextAlign(skia::textlayout::TextAlign::kLeft);
+        break;
+    }
+    if (td.number_of_lines > 0) {
+      para_style.setMaxLines(td.number_of_lines);
+      const bool truncates =
+          td.line_break_mode == OP_LINE_BREAK_TRUNCATE_HEAD ||
+          td.line_break_mode == OP_LINE_BREAK_TRUNCATE_TAIL ||
+          td.line_break_mode == OP_LINE_BREAK_TRUNCATE_MIDDLE;
+      if (truncates) {
+        para_style.setEllipsis(SkString("\xE2\x80\xA6"));
+      }
+    }
+  }
+
   static void configureCalibratedTextStyle(
       skia::textlayout::TextStyle& ts,
       const openpeach::TextRunData& run,
-      double opacity) {
+      double opacity,
+      const openpeach::TextData* text_data = nullptr) {
     const double fsize = run.font_size > 0.0 ? run.font_size : 17.0;
+    const bool uses_system_sf = isSystemSfFamily(run.font_family);
     ts.setFontSize(static_cast<SkScalar>(fsize));
     ts.setColor(run.foreground.toSkColor(opacity));
-    if (!run.font_family.empty()) {
-      ts.setFontFamilies({SkString(run.font_family.c_str()), SkString("SF Pro"), SkString("Inter")});
+    if (!run.font_family.empty() && run.font_family != "System") {
+      ts.setFontFamilies({
+          SkString(run.font_family.c_str()),
+          SkString("SF Pro"),
+          SkString("SF Pro Text"),
+#if defined(__APPLE__)
+          SkString(".AppleSystemUIFont"),
+#endif
+          SkString("Inter"),
+          SkString("Noto Sans KR"),
+          SkString("Noto Sans JP"),
+      });
     } else {
-      ts.setFontFamilies({SkString("SF Pro"), SkString("Inter")});
+      ts.setFontFamilies({
+          SkString("SF Pro"),
+          SkString("SF Pro Text"),
+#if defined(__APPLE__)
+          SkString(".AppleSystemUIFont"),
+#endif
+          SkString("Inter"),
+          SkString("Noto Sans KR"),
+          SkString("Noto Sans JP"),
+      });
     }
-    const int weight = (run.font_weight >= 100.0)
-        ? std::clamp(static_cast<int>(std::round(run.font_weight)), 100, 900)
-        : std::clamp(static_cast<int>(std::round(400.0 + run.font_weight * 500.0)), 100, 900);
+    const int weight = resolveCssWeightFromUIFontWeight(run.font_weight);
     const SkFontStyle::Slant slant =
         (run.font_traits & OP_FONT_TRAIT_ITALIC) ? SkFontStyle::kItalic_Slant : SkFontStyle::kUpright_Slant;
     ts.setFontStyle(SkFontStyle(weight, SkFontStyle::kNormal_Width, slant));
-    if (run.kern != 0.0) {
-      ts.setLetterSpacing(static_cast<SkScalar>(run.kern));
+
+    // Apply wght + opsz variable font axes for optical weight/size parity.
+    const SkFontArguments::VariationPosition::Coordinate var_coords[2] = {
+        {SkSetFourByteTag('w', 'g', 'h', 't'), static_cast<float>(weight)},
+        {SkSetFourByteTag('o', 'p', 's', 'z'), static_cast<float>(fsize)},
+    };
+    SkFontArguments font_args;
+    font_args.setVariationDesignPosition({var_coords, 2});
+    ts.setFontArguments(font_args);
+
+    // Apple SF Pro size-dependent optical tracking, additive with explicit NSKern.
+    const std::optional<double> optical_tracking =
+        uses_system_sf ? resolveAppleSystemTracking(fsize) : std::nullopt;
+    const bool has_explicit_kern =
+        std::isfinite(run.kern) && run.kern != 0.0 &&
+        !(optical_tracking.has_value() && std::abs(run.kern - *optical_tracking) <= 0.12);
+    if (optical_tracking.has_value() || has_explicit_kern) {
+      const double total_tracking =
+          (optical_tracking.has_value() ? *optical_tracking : 0.0) +
+          (has_explicit_kern ? run.kern : 0.0);
+      ts.setLetterSpacing(static_cast<SkScalar>(total_tracking));
     }
+
+    // Apply iOS SFUI.ttf vertical metrics (ascender: 1950, descender: 494, unitsPerEm: 2048)
+    // and NSParagraphStyle line height constraints.
+    const double min_lh = text_data ? text_data->min_line_height : 0.0;
+    const double max_lh = text_data ? text_data->max_line_height : 0.0;
+    const double lh_mult = text_data ? text_data->line_height_multiple : 0.0;
+    const double line_spacing = text_data ? text_data->line_spacing : 0.0;
+    if (min_lh > 0.0 && min_lh == max_lh) {
+      ts.setHeight(static_cast<SkScalar>(min_lh / fsize));
+      ts.setHeightOverride(true);
+      ts.setHalfLeading(true);
+    } else if (uses_system_sf) {
+      const double natural = fsize * kIosSfNaturalLineHeightRatio;
+      double effective_h = lh_mult > 0.0 ? natural * lh_mult : natural;
+      if (max_lh > 0.0) effective_h = std::min(effective_h, max_lh);
+      if (min_lh > 0.0) effective_h = std::max(effective_h, min_lh);
+      if (line_spacing > 0.0) effective_h += line_spacing;
+      ts.setHeight(static_cast<SkScalar>(effective_h / fsize));
+      ts.setHeightOverride(true);
+      ts.setHalfLeading(true);
+    } else if (lh_mult > 0.0) {
+      ts.setHeight(static_cast<SkScalar>(lh_mult));
+      ts.setHeightOverride(true);
+      ts.setHalfLeading(true);
+    }
+
     ts.setSubpixel(true);
 #if defined(__linux__)
     // Calibrated Linux FreeType rasterization: kSlight/kNormal hinting + kSubpixelAntiAlias
@@ -2323,6 +2485,118 @@ struct op_compositor {
                 visual_changed = true;
                 break;
               }
+              case OP_FIELD_BACKDROP_BLUR_SIGMA: {
+                double sigma = 0.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(sigma)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                const double sanitized =
+                    (std::isfinite(sigma) && sigma > 0.0) ? std::min(sigma, 256.0) : 0.0;
+                if (sanitized != node->backdrop_blur_sigma) {
+                  node->backdrop_blur_sigma = sanitized;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_BACKDROP_TINT: {
+                openpeach::Rgba tint;
+                if (value_type != OP_VT_COLOR || !rec.readColor(tint)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (tint != node->backdrop_tint) {
+                  node->backdrop_tint = tint;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_GLASS_SPECULAR_OPACITY: {
+                double spec = 0.0;
+                if (value_type != OP_VT_F64 || !rec.readF64(spec)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                const double sanitized =
+                    std::isfinite(spec) ? std::clamp(spec, 0.0, 1.0) : 0.0;
+                if (sanitized != node->glass_specular_opacity) {
+                  node->glass_specular_opacity = sanitized;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_SYMBOL_RENDERING_MODE: {
+                uint32_t mode = OP_IMAGE_RENDERING_ORIGINAL;
+                if (value_type != OP_VT_U32 || !rec.readU32(mode)) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                if (mode != node->symbol_rendering_mode) {
+                  node->symbol_rendering_mode = mode;
+                  local_changed = true;
+                  visual_changed = true;
+                }
+                break;
+              }
+              case OP_FIELD_FOREGROUND_PALETTE: {
+                if (value_type != OP_VT_BYTES) return OP_COMP_ERR_INVALID_COMMIT;
+                std::vector<uint8_t> bytes;
+                if (!rec.readBytes(bytes)) return OP_COMP_ERR_INVALID_COMMIT;
+                std::vector<openpeach::Rgba> pal;
+                if (!bytes.empty()) {
+                  openpeach::BinaryReader pr(bytes.data(), bytes.size());
+                  uint32_t count = 0;
+                  if (!pr.readU32(count) || count > 64) {
+                    return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  pal.reserve(count);
+                  for (uint32_t ci = 0; ci < count; ++ci) {
+                    openpeach::Rgba c;
+                    if (!pr.readColor(c)) return OP_COMP_ERR_INVALID_COMMIT;
+                    pal.push_back(c);
+                  }
+                }
+                node->foreground_palette = std::move(pal);
+                local_changed = true;
+                visual_changed = true;
+                break;
+              }
+              case OP_FIELD_LINEAR_GRADIENT: {
+                if (value_type != OP_VT_BYTES) return OP_COMP_ERR_INVALID_COMMIT;
+                std::vector<uint8_t> bytes;
+                if (!rec.readBytes(bytes)) return OP_COMP_ERR_INVALID_COMMIT;
+                if (bytes.empty()) {
+                  node->gradient.enabled = false;
+                  node->gradient.colors.clear();
+                  node->gradient.positions.clear();
+                } else {
+                  openpeach::BinaryReader gr(bytes.data(), bytes.size());
+                  double x0 = 0, y0 = 0, x1 = 0, y1 = 1;
+                  uint32_t count = 0;
+                  if (!gr.readF64(x0) || !gr.readF64(y0) || !gr.readF64(x1) || !gr.readF64(y1) ||
+                      !gr.readU32(count) || count > 64) {
+                    return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  node->gradient.x0 = static_cast<float>(x0);
+                  node->gradient.y0 = static_cast<float>(y0);
+                  node->gradient.x1 = static_cast<float>(x1);
+                  node->gradient.y1 = static_cast<float>(y1);
+                  node->gradient.colors.clear();
+                  node->gradient.positions.clear();
+                  node->gradient.colors.reserve(count);
+                  node->gradient.positions.reserve(count);
+                  for (uint32_t gi = 0; gi < count; ++gi) {
+                    double loc = 0;
+                    openpeach::Rgba c;
+                    if (!gr.readF64(loc) || !gr.readColor(c)) return OP_COMP_ERR_INVALID_COMMIT;
+                    node->gradient.positions.push_back(static_cast<SkScalar>(loc));
+                    node->gradient.colors.push_back(c.toSkColor());
+                  }
+                  node->gradient.enabled = (count >= 2);
+                }
+                local_changed = true;
+                visual_changed = true;
+                break;
+              }
               default:
                 if (!rec.skipTypedValue(value_type)) return OP_COMP_ERR_INVALID_COMMIT;
                 break;
@@ -2761,6 +3035,7 @@ struct op_compositor {
     rec.opacity = node.opacity;
     rec.hidden = node.hidden;
     rec.backdrop_blur_sigma = node.backdrop_blur_sigma;
+    rec.glass_specular_opacity = node.glass_specular_opacity;
     rec.world_matrix = layer_world;
     rec.world_bounds = world_bounds;
     rec.subtree_world_bounds = subtree_bounds;
@@ -2805,23 +3080,7 @@ struct op_compositor {
     }
 
     skia::textlayout::ParagraphStyle para_style;
-    switch (node.text_content.alignment) {
-      case OP_TEXT_ALIGN_CENTER:
-        para_style.setTextAlign(skia::textlayout::TextAlign::kCenter);
-        break;
-      case OP_TEXT_ALIGN_RIGHT:
-        para_style.setTextAlign(skia::textlayout::TextAlign::kRight);
-        break;
-      case OP_TEXT_ALIGN_JUSTIFIED:
-        para_style.setTextAlign(skia::textlayout::TextAlign::kJustify);
-        break;
-      default:
-        para_style.setTextAlign(skia::textlayout::TextAlign::kLeft);
-        break;
-    }
-    if (node.text_content.number_of_lines > 0) {
-      para_style.setMaxLines(node.text_content.number_of_lines);
-    }
+    configureParagraphStyle(para_style, node.text_content);
 
     auto builder = skia::textlayout::ParagraphBuilder::make(para_style, font_collection, unicode);
     if (!builder) return;
@@ -2832,7 +3091,7 @@ struct op_compositor {
       skia::textlayout::TextStyle ts;
       const double fsize = run.font_size > 0.0 ? run.font_size : 17.0;
       max_font_size = std::max(max_font_size, fsize);
-      configureCalibratedTextStyle(ts, run, 1.0);
+      configureCalibratedTextStyle(ts, run, 1.0, &node.text_content);
       builder->pushStyle(ts);
       builder->addText(run.text.c_str(), run.text.size());
       builder->pop();
@@ -2886,21 +3145,48 @@ struct op_compositor {
 
     SkPaint paint;
     paint.setAntiAlias(true);
-    if (node.image_content.rendering_mode == OP_IMAGE_RENDERING_TEMPLATE) {
+    const uint32_t effective_mode =
+        (node.symbol_rendering_mode != OP_IMAGE_RENDERING_ORIGINAL)
+            ? node.symbol_rendering_mode
+            : node.image_content.rendering_mode;
+    const openpeach::Rgba primary_tint =
+        !node.foreground_palette.empty() ? node.foreground_palette[0] : node.image_content.tint;
+    if (effective_mode == OP_IMAGE_RENDERING_TEMPLATE ||
+        effective_mode == OP_IMAGE_RENDERING_HIERARCHICAL ||
+        effective_mode == OP_IMAGE_RENDERING_PALETTE) {
       paint.setColorFilter(
-          SkColorFilters::Blend(node.image_content.tint.toSkColor(), SkBlendMode::kSrcIn));
+          SkColorFilters::Blend(primary_tint.toSkColor(), SkBlendMode::kSrcIn));
     }
     const SkSamplingOptions sampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
     canvas->drawImageRect(img, src, dst, sampling, &paint, SkCanvas::kFast_SrcRectConstraint);
   }
 
   void drawShapesContent(SkCanvas* canvas, const openpeach::LayerNode& node) {
-    for (const auto& shape : node.shapes) {
-      if (shape.fill.a > 0.0) {
+    for (size_t idx = 0; idx < node.shapes.size(); ++idx) {
+      const auto& shape = node.shapes[idx];
+      openpeach::Rgba resolved_fill = shape.fill;
+      if (node.symbol_rendering_mode == OP_IMAGE_RENDERING_HIERARCHICAL) {
+        const openpeach::Rgba base =
+            !node.foreground_palette.empty() ? node.foreground_palette[0] : shape.fill;
+        const double role_alpha = (idx == 0) ? 1.0 : ((idx == 1) ? 0.5 : 0.25);
+        resolved_fill = openpeach::Rgba{base.r, base.g, base.b, base.a * role_alpha};
+      } else if (node.symbol_rendering_mode == OP_IMAGE_RENDERING_PALETTE &&
+                 !node.foreground_palette.empty()) {
+        const size_t pal_idx = std::min(idx, node.foreground_palette.size() - 1);
+        resolved_fill = node.foreground_palette[pal_idx];
+        if (node.foreground_palette.size() == 1) {
+          const double role_alpha = (idx == 0) ? 1.0 : ((idx == 1) ? 0.5 : 0.25);
+          resolved_fill.a *= role_alpha;
+        }
+      } else if (node.symbol_rendering_mode == OP_IMAGE_RENDERING_TEMPLATE &&
+                 !node.foreground_palette.empty()) {
+        resolved_fill = node.foreground_palette[0];
+      }
+      if (resolved_fill.a > 0.0) {
         SkPaint fill_paint;
         fill_paint.setAntiAlias(true);
         fill_paint.setStyle(SkPaint::kFill_Style);
-        fill_paint.setColor(shape.fill.toSkColor());
+        fill_paint.setColor(resolved_fill.toSkColor());
         canvas->drawPath(shape.path, fill_paint);
       }
       if (shape.stroke.a > 0.0 && shape.line_width > 0.0) {
@@ -3096,20 +3382,12 @@ struct op_compositor {
           if (!font_collection || !unicode || cmd.text.runs.empty() || cur.opacity <= 0.0) break;
           if (!std::isfinite(cmd.rect_x) || !std::isfinite(cmd.rect_y)) break;
           skia::textlayout::ParagraphStyle para_style;
-          switch (cmd.text.alignment) {
-            case OP_TEXT_ALIGN_CENTER: para_style.setTextAlign(skia::textlayout::TextAlign::kCenter); break;
-            case OP_TEXT_ALIGN_RIGHT: para_style.setTextAlign(skia::textlayout::TextAlign::kRight); break;
-            case OP_TEXT_ALIGN_JUSTIFIED: para_style.setTextAlign(skia::textlayout::TextAlign::kJustify); break;
-            default: para_style.setTextAlign(skia::textlayout::TextAlign::kLeft); break;
-          }
-          if (cmd.text.number_of_lines > 0) {
-            para_style.setMaxLines(cmd.text.number_of_lines);
-          }
+          configureParagraphStyle(para_style, cmd.text);
           auto builder = skia::textlayout::ParagraphBuilder::make(para_style, font_collection, unicode);
           if (!builder) break;
           for (const auto& run : cmd.text.runs) {
             skia::textlayout::TextStyle ts;
-            configureCalibratedTextStyle(ts, run, cur.opacity);
+            configureCalibratedTextStyle(ts, run, cur.opacity, &cmd.text);
             builder->pushStyle(ts);
             builder->addText(run.text.c_str(), run.text.size());
             builder->pop();
@@ -3141,7 +3419,9 @@ struct op_compositor {
           img_paint.setAntiAlias(true);
           img_paint.setAlphaf(static_cast<float>(cur.opacity));
           img_paint.setBlendMode(cur.blend_mode);
-          if (cmd.rendering_mode == OP_IMAGE_RENDERING_TEMPLATE) {
+          if (cmd.rendering_mode == OP_IMAGE_RENDERING_TEMPLATE ||
+              cmd.rendering_mode == OP_IMAGE_RENDERING_HIERARCHICAL ||
+              cmd.rendering_mode == OP_IMAGE_RENDERING_PALETTE) {
             img_paint.setColorFilter(
                 SkColorFilters::Blend(cmd.color.toSkColor(), SkBlendMode::kSrcIn));
           }
@@ -3387,6 +3667,32 @@ struct op_compositor {
     canvas->resetMatrix();
     SkPaint up_paint;
     up_paint.setAntiAlias(true);
+    const bool is_colored_tint =
+        node.backdrop_tint.a > 0.0 &&
+        (std::max({node.backdrop_tint.r, node.backdrop_tint.g, node.backdrop_tint.b}) -
+         std::min({node.backdrop_tint.r, node.backdrop_tint.g, node.backdrop_tint.b})) > 0.15;
+    const float sat_amount =
+        (std::isfinite(node.glass_specular_opacity) && node.glass_specular_opacity >= 0.35 &&
+         !is_colored_tint)
+            ? 1.8f
+            : ((!std::isfinite(node.glass_specular_opacity) || node.glass_specular_opacity <= 0.0) &&
+                       node.backdrop_blur_sigma >= 20.0
+                   ? 1.5f
+                   : 1.0f);
+    if (sat_amount > 1.001f) {
+      const float s = sat_amount;
+      constexpr float lr = 0.2126f;
+      constexpr float lg = 0.7152f;
+      constexpr float lb = 0.0722f;
+      const float inv = 1.0f - s;
+      const float sat_m[20] = {
+          inv * lr + s, inv * lg, inv * lb, 0, 0,
+          inv * lr, inv * lg + s, inv * lb, 0, 0,
+          inv * lr, inv * lg, inv * lb + s, 0, 0,
+          0, 0, 0, 1, 0,
+      };
+      up_paint.setColorFilter(SkColorFilters::Matrix(sat_m));
+    }
     canvas->drawImageRect(blurred_img, SkRect::Make(src_rect), linear_sampling, &up_paint);
     canvas->restore();
     return true;
@@ -3448,8 +3754,14 @@ struct op_compositor {
     const bool self_intersects_dirty =
         SkIRect::Intersects(rit->second.world_bounds, dirty_clip);
 
-    // Liquid Glass / backdropFilter blur (drawn live against persistent surface)
-    if (self_intersects_dirty && node.backdrop_blur_sigma > 0.0 &&
+    // Liquid Glass / backdropFilter blur + tint + specular sheen + 0.75px rim highlight
+    const bool has_backdrop_blur =
+        std::isfinite(node.backdrop_blur_sigma) && node.backdrop_blur_sigma > 0.0;
+    const bool has_backdrop_tint = node.backdrop_tint.a > 0.0;
+    const bool has_glass_specular =
+        std::isfinite(node.glass_specular_opacity) && node.glass_specular_opacity > 0.0;
+    if (self_intersects_dirty &&
+        (has_backdrop_blur || has_backdrop_tint || has_glass_specular) &&
         rect.width() > 0.0f && rect.height() > 0.0f) {
       canvas->save();
       if (node.corner_radius > 0.0) {
@@ -3457,28 +3769,220 @@ struct op_compositor {
       } else {
         canvas->clipRect(rect, true);
       }
-      if (!drawCpuDownsampledBackdropBlur(canvas, node, rit->second, child_on_root_surface)) {
-        sk_sp<SkImageFilter> blur = SkImageFilters::Blur(
-            static_cast<SkScalar>(node.backdrop_blur_sigma),
-            static_cast<SkScalar>(node.backdrop_blur_sigma),
-            SkTileMode::kClamp,
-            nullptr);
-        SkCanvas::SaveLayerRec slr(&rect, nullptr, blur.get(), 0);
-        canvas->saveLayer(slr);
-        canvas->restore();
+      const bool is_colored_tint =
+          has_backdrop_tint &&
+          (std::max({node.backdrop_tint.r, node.backdrop_tint.g, node.backdrop_tint.b}) -
+               std::min({node.backdrop_tint.r, node.backdrop_tint.g, node.backdrop_tint.b}) >
+           0.15);
+      const bool is_light_glass_tint =
+          !is_colored_tint && has_backdrop_tint &&
+          node.backdrop_tint.r > 0.9 && node.backdrop_tint.g > 0.9 &&
+          node.backdrop_tint.b > 0.9 && node.backdrop_tint.a >= 0.4;
+      const bool is_clear_glass =
+          has_glass_specular && node.glass_specular_opacity <= 0.32 &&
+          (!has_backdrop_tint || node.backdrop_tint.a < 0.25);
+      if (has_backdrop_blur) {
+        if (!drawCpuDownsampledBackdropBlur(canvas, node, rit->second, child_on_root_surface)) {
+          sk_sp<SkImageFilter> blur = SkImageFilters::Blur(
+              static_cast<SkScalar>(node.backdrop_blur_sigma),
+              static_cast<SkScalar>(node.backdrop_blur_sigma),
+              SkTileMode::kClamp,
+              nullptr);
+          sk_sp<SkImageFilter> backdrop_filter = blur;
+          const float sat_amount =
+              (has_glass_specular && node.glass_specular_opacity >= 0.35 && !is_colored_tint)
+                  ? 1.8f
+                  : ((!has_glass_specular && node.backdrop_blur_sigma >= 20.0) ? 1.5f : 1.0f);
+          if (sat_amount > 1.001f) {
+            const float s = sat_amount;
+            const float rw = 0.2126f * (1.0f - s);
+            const float gw = 0.7152f * (1.0f - s);
+            const float bw = 0.0722f * (1.0f - s);
+            const float sat_matrix[20] = {
+                rw + s, gw, bw, 0.0f, 0.0f,
+                rw, gw + s, bw, 0.0f, 0.0f,
+                rw, gw, bw + s, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+            };
+            sk_sp<SkColorFilter> sat_cf = SkColorFilters::Matrix(sat_matrix);
+            if (sat_cf) {
+              backdrop_filter = SkImageFilters::ColorFilter(std::move(sat_cf), std::move(blur));
+            }
+          }
+          SkCanvas::SaveLayerRec slr(&rect, nullptr, backdrop_filter.get(), 0);
+          canvas->saveLayer(slr);
+          canvas->restore();
+        }
       }
 
-      if (node.backdrop_tint.a > 0.0) {
+      if (has_backdrop_tint) {
         SkPaint tint_paint;
         tint_paint.setAntiAlias(true);
+        tint_paint.setStyle(SkPaint::kFill_Style);
         tint_paint.setColor(node.backdrop_tint.toSkColor());
+        const bool is_clear_white_glass =
+            is_clear_glass &&
+            node.backdrop_tint.r >= 0.98 &&
+            node.backdrop_tint.g >= 0.98 &&
+            node.backdrop_tint.b >= 0.98;
+        if (is_clear_white_glass) {
+          tint_paint.setBlendMode(SkBlendMode::kPlus);
+        }
         if (node.corner_radius > 0.0) {
           canvas->drawRRect(rrect, tint_paint);
         } else {
           canvas->drawRect(rect, tint_paint);
         }
       }
+
+      if (has_glass_specular) {
+        const float raw_spec =
+            static_cast<float>(std::clamp(node.glass_specular_opacity, 0.0, 1.0));
+        const float edge_top = is_light_glass_tint
+            ? 0.13f
+            : is_clear_glass
+                ? std::clamp(raw_spec * 0.38f, 0.0f, 0.45f)
+                : is_colored_tint
+                    ? std::clamp(raw_spec * 0.36f, 0.0f, 0.45f)
+                    : std::clamp(raw_spec * 0.42f, 0.0f, 0.45f);
+        const float inner_top =
+            is_light_glass_tint ? 0.05f : std::clamp(raw_spec * 0.08f, 0.0f, 0.15f);
+        const float inner_bot =
+            is_light_glass_tint ? 0.05f : std::clamp(raw_spec * 0.04f, 0.0f, 0.15f);
+        const float edge_bot = is_light_glass_tint
+            ? 0.13f
+            : is_clear_glass
+                ? std::clamp(raw_spec * 0.38f, 0.0f, 0.45f)
+                : is_colored_tint
+                    ? std::clamp(raw_spec * 0.34f, 0.0f, 0.45f)
+                    : std::clamp(raw_spec * 0.35f, 0.0f, 0.45f);
+        const SkScalar top_stop = is_light_glass_tint
+            ? std::min(0.12f, 1.6f / std::max(1.0f, rect.height()))
+            : std::min(0.16f, 3.0f / std::max(1.0f, rect.height()));
+        const SkScalar bot_stop = 1.0f - top_stop;
+        const SkPoint pts[2] = {
+            SkPoint::Make(0.0f, 0.0f),
+            SkPoint::Make(0.0f, rect.height()),
+        };
+        const SkColor4f sheen_colors[5] = {
+            SkColor4f{edge_top, edge_top, edge_top, 1.0f},
+            SkColor4f{inner_top, inner_top, inner_top, 1.0f},
+            SkColor4f{0.0f, 0.0f, 0.0f, 1.0f},
+            SkColor4f{inner_bot, inner_bot, inner_bot, 1.0f},
+            SkColor4f{edge_bot, edge_bot, edge_bot, 1.0f},
+        };
+        const SkScalar sheen_pos[5] = {0.0f, top_stop, 0.45f, bot_stop, 1.0f};
+        sk_sp<SkShader> sheen = SkGradientShader::MakeLinear(
+            pts, sheen_colors, SkColorSpace::MakeSRGB(), sheen_pos, 5, SkTileMode::kClamp);
+        if (sheen) {
+          SkPaint sheen_paint;
+          sheen_paint.setAntiAlias(true);
+          sheen_paint.setStyle(SkPaint::kFill_Style);
+          sheen_paint.setShader(std::move(sheen));
+          sheen_paint.setBlendMode(SkBlendMode::kColorDodge);
+          if (node.corner_radius > 0.0) {
+            canvas->drawRRect(rrect, sheen_paint);
+          } else {
+            canvas->drawRect(rect, sheen_paint);
+          }
+        }
+      }
+
+      if (has_glass_specular) {
+        const SkScalar rim_w = (node.border_width > 0.0)
+            ? static_cast<SkScalar>(node.border_width)
+            : (is_clear_glass ? 0.62f : 0.75f);
+        const SkScalar inset = rim_w * 0.5f;
+        const SkRect rim_rect = SkRect::MakeLTRB(
+            inset,
+            inset,
+            std::max(inset, rect.width() - inset),
+            std::max(inset, rect.height() - inset));
+        SkPaint rim_paint;
+        rim_paint.setAntiAlias(true);
+        rim_paint.setStyle(SkPaint::kStroke_Style);
+        rim_paint.setStrokeWidth(rim_w);
+        if (node.border_color.a > 0.0) {
+          rim_paint.setColor(node.border_color.toSkColor());
+        } else {
+          const float rim_dodge = is_clear_glass
+              ? 0.52f
+              : is_light_glass_tint
+                  ? 0.06f
+                  : is_colored_tint
+                      ? 0.14f
+                      : (node.glass_specular_opacity >= 0.35 ? 0.16f : 0.08f);
+          const float clamped_r = static_cast<float>(
+              std::min(std::max(0.0, node.corner_radius),
+                       std::min(static_cast<double>(rect.width()), static_cast<double>(rect.height())) * 0.5));
+          const SkScalar edge_band = is_clear_glass
+              ? std::clamp(
+                    (std::max(clamped_r, 12.0f) * 0.45f) / std::max(1.0f, rect.height()),
+                    0.06f,
+                    0.28f)
+              : std::clamp(
+                    (std::max(clamped_r, 12.0f) * 0.35f) / std::max(1.0f, rect.height()),
+                    0.03f,
+                    0.22f);
+          const SkPoint rim_pts[2] = {
+              SkPoint::Make(0.0f, 0.0f),
+              SkPoint::Make(0.0f, rect.height()),
+          };
+          const SkColor4f rim_colors[4] = {
+              SkColor4f{rim_dodge, rim_dodge, rim_dodge, 1.0f},
+              SkColor4f{0.0f, 0.0f, 0.0f, 0.0f},
+              SkColor4f{0.0f, 0.0f, 0.0f, 0.0f},
+              SkColor4f{rim_dodge, rim_dodge, rim_dodge, 1.0f},
+          };
+          const SkScalar rim_pos[4] = {0.0f, edge_band, 1.0f - edge_band, 1.0f};
+          sk_sp<SkShader> rim_shader = SkGradientShader::MakeLinear(
+              rim_pts, rim_colors, SkColorSpace::MakeSRGB(), rim_pos, 4, SkTileMode::kClamp);
+          if (rim_shader) {
+            rim_paint.setShader(std::move(rim_shader));
+          }
+          rim_paint.setBlendMode(SkBlendMode::kColorDodge);
+        }
+        if (node.corner_radius > 0.0) {
+          SkRRect rim_rrect = rrect;
+          rim_rrect.inset(inset, inset);
+          canvas->drawRRect(rim_rrect, rim_paint);
+        } else {
+          canvas->drawRect(rim_rect, rim_paint);
+        }
+      }
       canvas->restore();
+
+      // Subtle outer dark contact rim along Liquid Glass edges (outside clip, fading on top/bottom)
+      if (has_glass_specular && !is_light_glass_tint && node.corner_radius > 0.0) {
+        const SkScalar outer_w = 0.67f;
+        const SkScalar outset = outer_w * 0.5f;
+        SkPaint outer_paint;
+        outer_paint.setAntiAlias(true);
+        outer_paint.setStyle(SkPaint::kStroke_Style);
+        outer_paint.setStrokeWidth(outer_w);
+        const SkPoint outer_pts[2] = {
+            SkPoint::Make(0.0f, 0.0f),
+            SkPoint::Make(0.0f, rect.height()),
+        };
+        const SkColor4f outer_colors[4] = {
+            SkColor4f{0.0f, 0.0f, 0.0f, 0.0f},
+            SkColor4f{0.0f, 0.0f, 0.0f, 0.58f},
+            SkColor4f{0.0f, 0.0f, 0.0f, 0.58f},
+            SkColor4f{0.0f, 0.0f, 0.0f, 0.0f},
+        };
+        const SkScalar outer_pos[4] = {0.0f, 0.18f, 0.82f, 1.0f};
+        sk_sp<SkShader> outer_shader = SkGradientShader::MakeLinear(
+            outer_pts, outer_colors, SkColorSpace::MakeSRGB(), outer_pos, 4, SkTileMode::kClamp);
+        if (outer_shader) {
+          outer_paint.setShader(std::move(outer_shader));
+        }
+        canvas->save();
+        canvas->clipRRect(rrect, SkClipOp::kDifference, true);
+        SkRRect outer_rrect = rrect;
+        outer_rrect.outset(outset, outset);
+        canvas->drawRRect(outer_rrect, outer_paint);
+        canvas->restore();
+      }
     }
 
     // Invariant 6: Local-space SkPicture caching (transform/opacity independent)
@@ -3644,6 +4148,7 @@ struct op_compositor {
             prev.hidden != curr.hidden ||
             std::fabs(prev.opacity - curr.opacity) > 1e-6 ||
             std::fabs(prev.backdrop_blur_sigma - curr.backdrop_blur_sigma) > 1e-6 ||
+            std::fabs(prev.glass_specular_opacity - curr.glass_specular_opacity) > 1e-6 ||
             prev.world_clip != curr.world_clip ||
             !openpeach::matricesEqual(prev.world_matrix, curr.world_matrix);
         if (changed) {
@@ -3664,7 +4169,9 @@ struct op_compositor {
           expanded = false;
           for (const auto& kv : curr_records) {
             const auto& rec = kv.second;
-            if (rec.backdrop_blur_sigma > 0.0 && !rec.world_bounds.isEmpty()) {
+            if (std::isfinite(rec.backdrop_blur_sigma) &&
+                rec.backdrop_blur_sigma > 0.0 &&
+                !rec.world_bounds.isEmpty()) {
               const int32_t pad = static_cast<int32_t>(
                   std::ceil(3.0 * rec.backdrop_blur_sigma * static_cast<double>(scale)) + 2.0);
               SkIRect glass_reach = rec.world_bounds.makeOutset(pad, pad);
@@ -4029,8 +4536,12 @@ OP_COMP_API int32_t op_comp_set_layer_backdrop_blur(
     return OP_COMP_ERR_INVALID_ARG;
   }
   auto& node = it->second;
-  node.backdrop_blur_sigma = std::max(0.0, sigma);
-  node.backdrop_tint = {tint_r, tint_g, tint_b, tint_a};
+  node.backdrop_blur_sigma = (sigma > 0.0) ? std::min(sigma, 256.0) : 0.0;
+  auto clamp01 = [](double v) -> double {
+    return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.0;
+  };
+  node.backdrop_tint = {
+      clamp01(tint_r), clamp01(tint_g), clamp01(tint_b), clamp01(tint_a)};
   node.local_content_version += 1;
   node.visual_version += 1;
   return OP_COMP_OK;

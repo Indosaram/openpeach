@@ -111,7 +111,7 @@ open class UINavigationController: UIViewController {
 
     // MARK: - Initialization
 
-    public required init() {
+    public override init() {
         super.init()
         _configureNavigationBar()
     }

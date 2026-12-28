@@ -73,7 +73,11 @@ open class UIImageView: UIView {
             return
         }
         if let shapes = active.openPeachRecordedShapes {
-            layer.openPeachContent = .vector(transformRecordedShapes(shapes, imageSize: active.size))
+            let isTemplate = active.renderingMode == .alwaysTemplate || active.openPeachTintColor != nil
+            let tintCG: CGColor? = isTemplate
+                ? (active.openPeachTintColor ?? tintColor ?? .systemBlue).resolvedColor(with: traitCollection).cgColor
+                : nil
+            layer.openPeachContent = .vector(transformRecordedShapes(shapes, imageSize: active.size, tintColor: tintCG))
             return
         }
         let isTemplate = active.renderingMode == .alwaysTemplate || active.openPeachTintColor != nil
@@ -89,7 +93,7 @@ open class UIImageView: UIView {
         layer.openPeachContent = .image(imageId: active.openPeachImageId, renderingMode: mode, tint: tint)
     }
 
-    private func transformRecordedShapes(_ shapes: [OPShape], imageSize: CGSize) -> [OPShape] {
+    private func transformRecordedShapes(_ shapes: [OPShape], imageSize: CGSize, tintColor: CGColor? = nil) -> [OPShape] {
         let bw = bounds.width
         let bh = bounds.height
         let iw = imageSize.width
@@ -194,10 +198,12 @@ open class UIImageView: UIView {
             }
 
             let mappedPath = shape.path.copy(using: &transform) ?? shape.path
+            let resolvedFill = shape.fillColor != nil ? (tintColor ?? shape.fillColor) : nil
+            let resolvedStroke = shape.strokeColor != nil ? (tintColor ?? shape.strokeColor) : nil
             return OPShape(
                 path: mappedPath,
-                fillColor: shape.fillColor,
-                strokeColor: shape.strokeColor,
+                fillColor: resolvedFill,
+                strokeColor: resolvedStroke,
                 lineWidth: shape.lineWidth * uniformScale,
                 fillRule: shape.fillRule,
                 lineCap: shape.lineCap,

@@ -882,40 +882,195 @@ public extension ButtonStyle where Self == BorderedButtonStyle { static var bord
 public extension ButtonStyle where Self == BorderedProminentButtonStyle { static var borderedProminent: BorderedProminentButtonStyle { .init() } }
 public extension ButtonStyle where Self == BorderlessButtonStyle { static var borderless: BorderlessButtonStyle { .init() } }
 
+internal enum _ButtonStyleKind: Equatable, Sendable {
+    case automatic
+    case plain
+    case bordered
+    case borderedProminent
+    case borderless
+    case glass
+    case glassProminent
+}
+
 public extension View {
     func labelStyle<S: LabelStyle>(_ style: S) -> Self {
         _ = style
         return self
     }
 
-    func buttonStyle<S: ButtonStyle>(_ style: S) -> Self {
-        _ = style
-        return self
+    func buttonStyle<S: ButtonStyle>(_ style: S) -> _ContextModifierView<Self> {
+        let kind: _ButtonStyleKind
+        if style is PlainButtonStyle {
+            kind = .plain
+        } else if style is BorderedButtonStyle {
+            kind = .bordered
+        } else if style is BorderedProminentButtonStyle {
+            kind = .borderedProminent
+        } else if style is BorderlessButtonStyle {
+            kind = .borderless
+        } else if style is GlassProminentButtonStyle {
+            kind = .glassProminent
+        } else if style is GlassButtonStyle {
+            kind = .glass
+        } else {
+            kind = .automatic
+        }
+        return _ContextModifierView(content: self) { ctx in
+            ctx.buttonStyleKind = kind
+        }
     }
 }
 
-// MARK: - Alert
+// MARK: - Alert & ConfirmationDialog
+
+internal struct _AlertButtonSpec {
+    let title: String
+    let role: ButtonRole?
+    let action: (@MainActor () -> Void)?
+}
+
+@MainActor
+internal protocol _AlertButtonExtractable {
+    var _alertButtonSpec: _AlertButtonSpec { get }
+}
+
+@MainActor
+internal func _extractAlertButtons(from value: Any) -> [_AlertButtonSpec] {
+    if value is EmptyView {
+        return []
+    }
+    if let extractable = value as? _AlertButtonExtractable {
+        return [extractable._alertButtonSpec]
+    }
+    let typeName = String(describing: type(of: value))
+    if typeName.hasPrefix("Optional<") {
+        let mirror = Mirror(reflecting: value)
+        if let child = mirror.children.first {
+            return _extractAlertButtons(from: child.value)
+        }
+        return []
+    }
+    if typeName.hasPrefix("TupleView<") {
+        let mirror = Mirror(reflecting: value)
+        if let tupleVal = mirror.children.first?.value {
+            var result: [_AlertButtonSpec] = []
+            for item in Mirror(reflecting: tupleVal).children {
+                result.append(contentsOf: _extractAlertButtons(from: item.value))
+            }
+            return result
+        }
+        return []
+    }
+    if typeName.hasPrefix("_ConditionalContent<") {
+        let mirror = Mirror(reflecting: value)
+        if let storage = mirror.children.first?.value {
+            if let branch = Mirror(reflecting: storage).children.first?.value {
+                return _extractAlertButtons(from: branch)
+            }
+        }
+        return []
+    }
+    if typeName.hasPrefix("Group<") {
+        let mirror = Mirror(reflecting: value)
+        if let content = mirror.children.first(where: { $0.label == "content" })?.value {
+            return _extractAlertButtons(from: content)
+        }
+        return []
+    }
+    return []
+}
+
+@MainActor
+internal func _extractAlertMessage(from value: Any) -> String? {
+    if value is EmptyView {
+        return nil
+    }
+    if let text = value as? Text {
+        return text.content.isEmpty ? nil : text.content
+    }
+    let typeName = String(describing: type(of: value))
+    if typeName.hasPrefix("Optional<") {
+        let mirror = Mirror(reflecting: value)
+        if let child = mirror.children.first {
+            return _extractAlertMessage(from: child.value)
+        }
+        return nil
+    }
+    if typeName.hasPrefix("TupleView<") {
+        let mirror = Mirror(reflecting: value)
+        if let tupleVal = mirror.children.first?.value {
+            let parts = Mirror(reflecting: tupleVal).children.compactMap { _extractAlertMessage(from: $0.value) }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        }
+        return nil
+    }
+    if typeName.hasPrefix("_ConditionalContent<") {
+        let mirror = Mirror(reflecting: value)
+        if let storage = mirror.children.first?.value,
+           let branch = Mirror(reflecting: storage).children.first?.value {
+            return _extractAlertMessage(from: branch)
+        }
+        return nil
+    }
+    return nil
+}
+
+public struct _AlertModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    internal let isPresented: @MainActor () -> Bool
+    internal let dismiss: @MainActor () -> Void
+    internal let title: String
+    internal let message: String?
+    internal let buttons: [_AlertButtonSpec]
+
+    public var body: Never { fatalError("_AlertModifierView is a primitive view") }
+}
+
+public struct _ConfirmationDialogModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    internal let isPresented: @MainActor () -> Bool
+    internal let dismiss: @MainActor () -> Void
+    internal let title: String
+    internal let titleVisibility: Visibility
+    internal let message: String?
+    internal let buttons: [_AlertButtonSpec]
+
+    public var body: Never { fatalError("_ConfirmationDialogModifierView is a primitive view") }
+}
 
 public struct Alert {
     @MainActor
     public struct Button {
         public let label: Text
-        public let action: (() -> Void)?
+        public let role: ButtonRole?
+        public let action: (@MainActor () -> Void)?
 
-        public static func `default`(_ label: Text, action: (() -> Void)? = nil) -> Button {
-            Button(label: label, action: action)
+        public init(label: Text, role: ButtonRole? = nil, action: (@MainActor () -> Void)? = nil) {
+            self.label = label
+            self.role = role
+            self.action = action
         }
 
-        public static func cancel(_ label: Text, action: (() -> Void)? = nil) -> Button {
-            Button(label: label, action: action)
+        public static func `default`(_ label: Text, action: (@MainActor () -> Void)? = nil) -> Button {
+            Button(label: label, role: nil, action: action)
         }
 
-        public static func cancel(_ action: (() -> Void)? = nil) -> Button {
-            Button(label: Text("Cancel"), action: action)
+        public static func cancel(_ label: Text, action: (@MainActor () -> Void)? = nil) -> Button {
+            Button(label: label, role: .cancel, action: action)
         }
 
-        public static func destructive(_ label: Text, action: (() -> Void)? = nil) -> Button {
-            Button(label: label, action: action)
+        public static func cancel(_ action: (@MainActor () -> Void)? = nil) -> Button {
+            Button(label: Text("Cancel"), role: .cancel, action: action)
+        }
+
+        public static func destructive(_ label: Text, action: (@MainActor () -> Void)? = nil) -> Button {
+            Button(label: label, role: .destructive, action: action)
+        }
+
+        internal var _spec: _AlertButtonSpec {
+            _AlertButtonSpec(title: label.content, role: role, action: action)
         }
     }
 
@@ -937,26 +1092,59 @@ public struct Alert {
         self.primaryButton = primaryButton
         self.secondaryButton = secondaryButton
     }
+
+    @MainActor
+    internal var _buttonSpecs: [_AlertButtonSpec] {
+        var specs: [_AlertButtonSpec] = []
+        if let primary = primaryButton { specs.append(primary._spec) }
+        if let secondary = secondaryButton { specs.append(secondary._spec) }
+        return specs
+    }
 }
 
 public extension View {
-    func alert(isPresented: Binding<Bool>, content: () -> Alert) -> Self {
-        _ = (isPresented, content)
-        return self
+    @MainActor
+    func alert(isPresented: Binding<Bool>, content: () -> Alert) -> _AlertModifierView<Self> {
+        let presented = isPresented.wrappedValue
+        let alertValue = presented ? content() : nil
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: alertValue?.title.content ?? "",
+            message: alertValue?.message?.content,
+            buttons: alertValue?._buttonSpecs ?? []
+        )
     }
 
-    func alert<Item: Identifiable>(item: Binding<Item?>, content: (Item) -> Alert) -> Self {
-        _ = (item, content)
-        return self
+    @MainActor
+    func alert<Item: Identifiable>(item: Binding<Item?>, content: (Item) -> Alert) -> _AlertModifierView<Self> {
+        let current = item.wrappedValue
+        let alertValue = current.map(content)
+        return _AlertModifierView(
+            content: self,
+            isPresented: { item.wrappedValue != nil },
+            dismiss: { item.wrappedValue = nil },
+            title: alertValue?.title.content ?? "",
+            message: alertValue?.message?.content,
+            buttons: alertValue?._buttonSpecs ?? []
+        )
     }
 
     func alert<A: View>(
         _ title: String,
         isPresented: Binding<Bool>,
         @ViewBuilder actions: () -> A
-    ) -> Self {
-        _ = (title, isPresented, actions())
-        return self
+    ) -> _AlertModifierView<Self> {
+        let buttons = isPresented.wrappedValue ? _extractAlertButtons(from: actions()) : []
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            message: nil,
+            buttons: buttons
+        )
     }
 
     func alert<A: View, M: View>(
@@ -964,9 +1152,18 @@ public extension View {
         isPresented: Binding<Bool>,
         @ViewBuilder actions: () -> A,
         @ViewBuilder message: () -> M
-    ) -> Self {
-        _ = (title, isPresented, actions(), message())
-        return self
+    ) -> _AlertModifierView<Self> {
+        let presented = isPresented.wrappedValue
+        let buttons = presented ? _extractAlertButtons(from: actions()) : []
+        let msg = presented ? _extractAlertMessage(from: message()) : nil
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            message: msg,
+            buttons: buttons
+        )
     }
 
     func alert<A: View, M: View, T>(
@@ -975,9 +1172,26 @@ public extension View {
         presenting data: T?,
         @ViewBuilder actions: (T) -> A,
         @ViewBuilder message: (T) -> M
-    ) -> Self {
-        _ = (title, isPresented, data, actions, message)
-        return self
+    ) -> _AlertModifierView<Self> {
+        let presented = isPresented.wrappedValue && data != nil
+        let buttons: [_AlertButtonSpec] = (presented && data != nil) ? _extractAlertButtons(from: actions(data!)) : []
+        let msg: String? = (presented && data != nil) ? _extractAlertMessage(from: message(data!)) : nil
+        return _AlertModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue && data != nil },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            message: msg,
+            buttons: buttons
+        )
+    }
+
+    func alert<A: View>(
+        _ titleKey: LocalizedStringKey,
+        isPresented: Binding<Bool>,
+        @ViewBuilder actions: () -> A
+    ) -> _AlertModifierView<Self> {
+        alert(titleKey.key, isPresented: isPresented, actions: actions)
     }
 
     func alert<A: View, M: View>(
@@ -985,9 +1199,88 @@ public extension View {
         isPresented: Binding<Bool>,
         @ViewBuilder actions: () -> A,
         @ViewBuilder message: () -> M
-    ) -> Self {
-        _ = (titleKey, isPresented, actions(), message())
-        return self
+    ) -> _AlertModifierView<Self> {
+        alert(titleKey.key, isPresented: isPresented, actions: actions, message: message)
+    }
+
+    func confirmationDialog<A: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A
+    ) -> _ConfirmationDialogModifierView<Self> {
+        let buttons = isPresented.wrappedValue ? _extractAlertButtons(from: actions()) : []
+        return _ConfirmationDialogModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            titleVisibility: titleVisibility,
+            message: nil,
+            buttons: buttons
+        )
+    }
+
+    func confirmationDialog<A: View, M: View>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A,
+        @ViewBuilder message: () -> M
+    ) -> _ConfirmationDialogModifierView<Self> {
+        let presented = isPresented.wrappedValue
+        let buttons = presented ? _extractAlertButtons(from: actions()) : []
+        let msg = presented ? _extractAlertMessage(from: message()) : nil
+        return _ConfirmationDialogModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            titleVisibility: titleVisibility,
+            message: msg,
+            buttons: buttons
+        )
+    }
+
+    func confirmationDialog<A: View>(
+        _ titleKey: LocalizedStringKey,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A
+    ) -> _ConfirmationDialogModifierView<Self> {
+        confirmationDialog(titleKey.key, isPresented: isPresented, titleVisibility: titleVisibility, actions: actions)
+    }
+
+    func confirmationDialog<A: View, M: View>(
+        _ titleKey: LocalizedStringKey,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        @ViewBuilder actions: () -> A,
+        @ViewBuilder message: () -> M
+    ) -> _ConfirmationDialogModifierView<Self> {
+        confirmationDialog(titleKey.key, isPresented: isPresented, titleVisibility: titleVisibility, actions: actions, message: message)
+    }
+
+    func confirmationDialog<A: View, M: View, T>(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        titleVisibility: Visibility = .automatic,
+        presenting data: T?,
+        @ViewBuilder actions: (T) -> A,
+        @ViewBuilder message: (T) -> M
+    ) -> _ConfirmationDialogModifierView<Self> {
+        let presented = isPresented.wrappedValue && data != nil
+        let buttons: [_AlertButtonSpec] = (presented && data != nil) ? _extractAlertButtons(from: actions(data!)) : []
+        let msg: String? = (presented && data != nil) ? _extractAlertMessage(from: message(data!)) : nil
+        return _ConfirmationDialogModifierView(
+            content: self,
+            isPresented: { isPresented.wrappedValue && data != nil },
+            dismiss: { isPresented.wrappedValue = false },
+            title: title,
+            titleVisibility: titleVisibility,
+            message: msg,
+            buttons: buttons
+        )
     }
 }
 
@@ -1006,6 +1299,8 @@ public struct Stepper<Label: View>: View {
     public let label: Label
     internal let onIncrement: (() -> Void)?
     internal let onDecrement: (() -> Void)?
+    internal let canIncrement: () -> Bool
+    internal let canDecrement: () -> Bool
 
     public init(
         onIncrement: (() -> Void)?,
@@ -1017,6 +1312,8 @@ public struct Stepper<Label: View>: View {
         self.label = label()
         self.onIncrement = onIncrement
         self.onDecrement = onDecrement
+        self.canIncrement = { onIncrement != nil }
+        self.canDecrement = { onDecrement != nil }
     }
 
     public init<V: Strideable>(
@@ -1029,6 +1326,8 @@ public struct Stepper<Label: View>: View {
         self.label = label()
         self.onIncrement = { value.wrappedValue = value.wrappedValue.advanced(by: step) }
         self.onDecrement = { value.wrappedValue = value.wrappedValue.advanced(by: -step) }
+        self.canIncrement = { true }
+        self.canDecrement = { true }
     }
 
     public init<V: Strideable>(
@@ -1047,6 +1346,12 @@ public struct Stepper<Label: View>: View {
         self.onDecrement = {
             let prev = value.wrappedValue.advanced(by: -step)
             if prev >= bounds.lowerBound { value.wrappedValue = prev }
+        }
+        self.canIncrement = {
+            value.wrappedValue.advanced(by: step) <= bounds.upperBound
+        }
+        self.canDecrement = {
+            value.wrappedValue.advanced(by: -step) >= bounds.lowerBound
         }
     }
 
@@ -1229,6 +1534,26 @@ public struct Slider<Label: View, ValueLabel: View>: View {
     public let label: Label
     public let minimumValueLabel: ValueLabel
     public let maximumValueLabel: ValueLabel
+    internal let step: Double?
+    internal let onEditingChanged: (Bool) -> Void
+
+    internal init(
+        rawValue: Binding<Double>,
+        bounds: ClosedRange<Double>,
+        step: Double?,
+        onEditingChanged: @escaping (Bool) -> Void,
+        label: Label,
+        minimumValueLabel: ValueLabel,
+        maximumValueLabel: ValueLabel
+    ) {
+        self.value = rawValue
+        self.bounds = bounds
+        self.step = step
+        self.onEditingChanged = onEditingChanged
+        self.label = label
+        self.minimumValueLabel = minimumValueLabel
+        self.maximumValueLabel = maximumValueLabel
+    }
 
     public init<V: BinaryFloatingPoint>(
         value: Binding<V>,
@@ -1238,12 +1563,13 @@ public struct Slider<Label: View, ValueLabel: View>: View {
         @ViewBuilder minimumValueLabel: () -> ValueLabel,
         @ViewBuilder maximumValueLabel: () -> ValueLabel
     ) {
-        _ = onEditingChanged
         self.value = Binding<Double>(
             get: { Double(value.wrappedValue) },
             set: { value.wrappedValue = V($0) }
         )
         self.bounds = Double(bounds.lowerBound)...Double(bounds.upperBound)
+        self.step = nil
+        self.onEditingChanged = onEditingChanged
         self.label = label()
         self.minimumValueLabel = minimumValueLabel()
         self.maximumValueLabel = maximumValueLabel()
@@ -1268,14 +1594,17 @@ public extension Slider where ValueLabel == EmptyView {
         @ViewBuilder label: () -> Label,
         onEditingChanged: @escaping (Bool) -> Void = { _ in }
     ) where V.Stride: BinaryFloatingPoint {
-        _ = step
         self.init(
-            value: value,
-            in: bounds,
+            rawValue: Binding<Double>(
+                get: { Double(value.wrappedValue) },
+                set: { value.wrappedValue = V($0) }
+            ),
+            bounds: Double(bounds.lowerBound)...Double(bounds.upperBound),
+            step: Double(step),
             onEditingChanged: onEditingChanged,
-            label: label,
-            minimumValueLabel: { EmptyView() },
-            maximumValueLabel: { EmptyView() }
+            label: label(),
+            minimumValueLabel: EmptyView(),
+            maximumValueLabel: EmptyView()
         )
     }
 
@@ -1303,14 +1632,17 @@ public extension Slider where Label == EmptyView, ValueLabel == EmptyView {
         step: V.Stride = 1,
         onEditingChanged: @escaping (Bool) -> Void = { _ in }
     ) where V.Stride: BinaryFloatingPoint {
-        _ = step
         self.init(
-            value: value,
-            in: bounds,
+            rawValue: Binding<Double>(
+                get: { Double(value.wrappedValue) },
+                set: { value.wrappedValue = V($0) }
+            ),
+            bounds: Double(bounds.lowerBound)...Double(bounds.upperBound),
+            step: Double(step),
             onEditingChanged: onEditingChanged,
-            label: { EmptyView() },
-            minimumValueLabel: { EmptyView() },
-            maximumValueLabel: { EmptyView() }
+            label: EmptyView(),
+            minimumValueLabel: EmptyView(),
+            maximumValueLabel: EmptyView()
         )
     }
 

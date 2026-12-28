@@ -13,9 +13,14 @@
  * animations), so there is one decoder of record for those payloads. scene-commit.test.ts checks
  * that both paths produce the same tree.
  */
+import { resolveSfSymbolPath } from './sf-symbols.ts';
 import {
   CommitFormatError,
+  decodeColorPalette,
   decodeCommit,
+  decodeLinearGradient,
+  encodeColorPalette,
+  encodeLinearGradient,
   OP_ANIM,
   OP_ANIM_FLAG,
   OP_CALCULATION,
@@ -43,6 +48,7 @@ import {
   type Commit,
   type CommitAnimation,
   type CommitContent,
+  type CommitLinearGradient,
   type CommitOp,
   type CommitShape,
   type CommitText,
@@ -51,6 +57,7 @@ import {
   type OpValueType,
   type PathElement,
   type Quad,
+  type Rgba,
 } from './scene-commit-format.ts';
 import type { SpringConfig } from './ffi.ts';
 import type {
@@ -119,6 +126,10 @@ const S_CONTENTS_RECT = slot(OP_FIELD.CONTENTS_RECT);
 const S_CONTENTS_GRAVITY = slot(OP_FIELD.CONTENTS_GRAVITY);
 const S_CONTENTS_SCALE = slot(OP_FIELD.CONTENTS_SCALE);
 const S_DOUBLE_SIDED = slot(OP_FIELD.IS_DOUBLE_SIDED);
+const S_BACKDROP_BLUR_SIGMA = slot(OP_FIELD.BACKDROP_BLUR_SIGMA);
+const S_BACKDROP_TINT = slot(OP_FIELD.BACKDROP_TINT);
+const S_GLASS_SPECULAR_OPACITY = slot(OP_FIELD.GLASS_SPECULAR_OPACITY);
+const S_SYMBOL_RENDERING_MODE = slot(OP_FIELD.SYMBOL_RENDERING_MODE);
 
 const IDENTITY_3D: readonly number[] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const ALL_CORNERS = 15;
@@ -156,6 +167,8 @@ interface LayerState {
   readonly kind: number;
   readonly model: Float64Array;
   shadowPath: PathElement[] | null;
+  foregroundPalette: Rgba[] | null;
+  linearGradient: CommitLinearGradient | null;
   content: CommitContent | null;
   parent: LayerState | null;
   /** Set while this layer is another layer's `mask` (a mask has no superlayer). */
@@ -185,6 +198,7 @@ export interface ResolvedImage {
   imageBytes?: Uint8Array;
   imageBase64?: string;
   svgPath?: string;
+  sfSymbol?: string;
 }
 
 export interface SceneCommitApplierOptions {
@@ -398,6 +412,8 @@ export class SceneCommitApplier {
       kind,
       model: new Float64Array(LAYER_DEFAULTS),
       shadowPath: null,
+      foregroundPalette: null,
+      linearGradient: null,
       content: null,
       parent: null,
       maskHost: null,
@@ -540,9 +556,16 @@ export class SceneCommitApplier {
   }
 
   private setBytesField(layer: LayerState, field: number, value: Uint8Array): void {
-    if (field !== OP_FIELD.SHADOW_PATH.id) return;
-    layer.shadowPath = value.length === 0 ? null : decodePathBytes(value);
-    markSelf(layer);
+    if (field === OP_FIELD.SHADOW_PATH.id) {
+      layer.shadowPath = value.length === 0 ? null : decodePathBytes(value);
+      markSelf(layer);
+    } else if (field === OP_FIELD.FOREGROUND_PALETTE.id) {
+      layer.foregroundPalette = value.length === 0 ? null : decodeColorPalette(value);
+      markSelf(layer);
+    } else if (field === OP_FIELD.LINEAR_GRADIENT.id) {
+      layer.linearGradient = value.length === 0 ? null : decodeLinearGradient(value);
+      markSelf(layer);
+    }
   }
 
   /** Bookkeeping for U32 fields whose value refers to another layer. */
@@ -602,6 +625,18 @@ export class SceneCommitApplier {
     if (!layer) return null;
     if (field === OP_FIELD.SHADOW_PATH.id) {
       return { type: OP_VT.BYTES, value: layer.shadowPath ? encodePathBytes(layer.shadowPath) : new Uint8Array(0) };
+    }
+    if (field === OP_FIELD.FOREGROUND_PALETTE.id) {
+      return {
+        type: OP_VT.BYTES,
+        value: layer.foregroundPalette ? encodeColorPalette(layer.foregroundPalette) : new Uint8Array(0),
+      };
+    }
+    if (field === OP_FIELD.LINEAR_GRADIENT.id) {
+      return {
+        type: OP_VT.BYTES,
+        value: layer.linearGradient ? encodeLinearGradient(layer.linearGradient) : new Uint8Array(0),
+      };
     }
     return fieldValue(layer, this.presentationValues(layer, time), field);
   }
@@ -735,8 +770,19 @@ export class SceneCommitApplier {
     originY: number,
     time: number | undefined
   ): SceneNodeInput {
-    const style = layerStyle(v, originX, originY, layer.shadowPath);
+    const style = layerStyle(v, originX, originY, layer.shadowPath, layer.foregroundPalette, layer.linearGradient);
     const node: SceneNodeInput = { type: 'View', key: `layer:${layer.id}`, style };
+    const blurSigma = v[S_BACKDROP_BLUR_SIGMA]!;
+    const backdropTint = colorAt(v, S_BACKDROP_TINT);
+    const specularOpacity = v[S_GLASS_SPECULAR_OPACITY]!;
+    if (blurSigma > 0 || backdropTint !== undefined || specularOpacity > 0) {
+      node.glassEffect = {
+        material: specularOpacity > 0 ? 'regular' : 'clear',
+        blurRadius: blurSigma,
+        tintColor: backdropTint ?? 'rgba(0, 0, 0, 0)',
+        refraction: specularOpacity,
+      };
+    }
     const content = layer.content;
     if (content) this.applyContent(node, style, content, v);
     if (time === undefined) {
@@ -759,10 +805,27 @@ export class SceneCommitApplier {
         return;
       case OP_CONTENT.IMAGE: {
         const source = this.resolveImage?.(content.imageId);
-        if (source?.svgPath !== undefined) {
+        if (source?.svgPath !== undefined || source?.sfSymbol !== undefined) {
           node.type = 'View';
-          node.svgPath = source.svgPath;
-          if (content.renderingMode === OP_IMAGE_RENDERING.TEMPLATE) {
+          if (source.svgPath !== undefined) node.svgPath = source.svgPath;
+          if (source.sfSymbol !== undefined) {
+            node.sfSymbol = source.sfSymbol;
+            const resolvedSf = resolveSfSymbolPath(source.sfSymbol);
+            if (resolvedSf?.layers && resolvedSf.layers.length > 0) {
+              (node as Record<string, unknown>).sfSymbolLayers = resolvedSf.layers;
+            }
+            if (resolvedSf?.fillRule) {
+              (node as Record<string, unknown>).sfSymbolFillRule = resolvedSf.fillRule;
+            }
+          }
+          if (!style.symbolRenderingMode) {
+            const contentMode = SYMBOL_RENDERING_MODE_NAME[content.renderingMode];
+            if (contentMode) style.symbolRenderingMode = contentMode;
+          }
+          if (
+            content.renderingMode === OP_IMAGE_RENDERING.TEMPLATE ||
+            (content.tint[3] > 0 && !style.color)
+          ) {
             style.color = cssColor(content.tint);
           }
           return;
@@ -950,6 +1013,18 @@ function fieldValue(layer: LayerState, values: Float64Array, field: number): Com
   if (field === OP_FIELD.SHADOW_PATH.id) {
     return { type: OP_VT.BYTES, value: layer.shadowPath ? encodePathBytes(layer.shadowPath) : new Uint8Array(0) };
   }
+  if (field === OP_FIELD.FOREGROUND_PALETTE.id) {
+    return {
+      type: OP_VT.BYTES,
+      value: layer.foregroundPalette ? encodeColorPalette(layer.foregroundPalette) : new Uint8Array(0),
+    };
+  }
+  if (field === OP_FIELD.LINEAR_GRADIENT.id) {
+    return {
+      type: OP_VT.BYTES,
+      value: layer.linearGradient ? encodeLinearGradient(layer.linearGradient) : new Uint8Array(0),
+    };
+  }
   const base = field <= MAX_FIELD_ID ? FIELD_SLOT[field]! : -1;
   if (base < 0) return null;
   const type = FIELD_TYPE[field]! as OpValueType;
@@ -1020,7 +1095,21 @@ function decomposeAffine(
   return { translateX: m(12), translateY: m(13), rotate: Math.atan2(b, a), scaleX, scaleY: (a * d - b * c) / scaleX };
 }
 
-function layerStyle(v: Float64Array, originX: number, originY: number, shadowPath: PathElement[] | null): NodeStyle {
+const SYMBOL_RENDERING_MODE_NAME: Readonly<Record<number, NonNullable<NodeStyle['symbolRenderingMode']>>> = {
+  [OP_IMAGE_RENDERING.TEMPLATE]: 'monochrome',
+  [OP_IMAGE_RENDERING.HIERARCHICAL]: 'hierarchical',
+  [OP_IMAGE_RENDERING.PALETTE]: 'palette',
+  [OP_IMAGE_RENDERING.MULTICOLOR]: 'multicolor',
+};
+
+function layerStyle(
+  v: Float64Array,
+  originX: number,
+  originY: number,
+  shadowPath: PathElement[] | null,
+  foregroundPalette: Rgba[] | null,
+  linearGradient: CommitLinearGradient | null
+): NodeStyle {
   const width = v[S_BOUNDS + 2]!;
   const height = v[S_BOUNDS + 3]!;
   const anchorX = v[S_ANCHOR]!;
@@ -1074,6 +1163,23 @@ function layerStyle(v: Float64Array, originX: number, originY: number, shadowPat
     style.shadowOffsetY = v[S_SHADOW_OFFSET + 1];
     (style as Record<string, unknown>).__caLayerShadow = true;
     if (shadowPath) style.shadowPath = svgPathData(shadowPath, v[S_BOUNDS]!, v[S_BOUNDS + 1]!);
+  }
+  if (v[S_BACKDROP_BLUR_SIGMA]! > 0) style.backdropBlurSigma = v[S_BACKDROP_BLUR_SIGMA];
+  const backdropTint = colorAt(v, S_BACKDROP_TINT);
+  if (backdropTint) style.backdropTint = backdropTint;
+  if (v[S_GLASS_SPECULAR_OPACITY]! > 0) style.glassSpecularOpacity = v[S_GLASS_SPECULAR_OPACITY];
+  const symbolMode = SYMBOL_RENDERING_MODE_NAME[v[S_SYMBOL_RENDERING_MODE]!];
+  if (symbolMode) style.symbolRenderingMode = symbolMode;
+  if (foregroundPalette && foregroundPalette.length > 0) {
+    style.foregroundPalette = foregroundPalette.map(cssColor);
+  }
+  if (linearGradient && linearGradient.colors.length >= 2) {
+    style.linearGradient = {
+      start: linearGradient.start,
+      end: linearGradient.end,
+      colors: linearGradient.colors.map(cssColor),
+      stops: linearGradient.stops.length === linearGradient.colors.length ? [...linearGradient.stops] : undefined,
+    };
   }
   return style;
 }
@@ -1418,14 +1524,17 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
     style.fontWeight = cssFontWeight(first.fontWeight);
     style.color = cssColor(first.color);
     if (first.kern !== 0) style.letterSpacing = first.kern;
+    if (first.fontTraits !== 0) style.fontTraits = first.fontTraits;
   }
   style.textAlign = TEXT_ALIGN[text.alignment] ?? 'start';
-  if (text.numberOfLines > 0) style.maxLines = text.numberOfLines;
-  const truncates =
-    text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_TAIL ||
-    text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_HEAD ||
-    text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_MIDDLE;
-  style.ellipsis = truncates ? '\u2026' : '';
+  if (text.numberOfLines > 0) {
+    style.maxLines = text.numberOfLines;
+    const truncates =
+      text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_TAIL ||
+      text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_HEAD ||
+      text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_MIDDLE;
+    style.ellipsis = truncates ? '\u2026' : '';
+  }
   node.props = {
     ...(node.props ?? {}),
     textVerticalAlign: 'center',
@@ -1434,14 +1543,53 @@ function applyText(node: SceneNodeInput, style: NodeStyle, text: CommitText): vo
   if (text.minimumLineHeight > 0 && text.minimumLineHeight === text.maximumLineHeight) {
     style.lineHeight = text.minimumLineHeight;
   }
-  // Runs that differ only in weight become the renderer's inline weight spans.
-  if (text.runs.length > 1 && text.runs.some((run) => run.fontWeight !== first?.fontWeight)) {
-    node.children = text.runs.map((run, index) => ({
-      type: 'Text',
-      key: `run:${index}`,
-      text: run.text,
-      style: { fontWeight: cssFontWeight(run.fontWeight) },
-    }));
+  if (text.lineSpacing > 0) {
+    style.lineSpacing = text.lineSpacing;
+  }
+  // Preserve multi-run rich styles (per-run font, weight, color, kern) in both
+  // `style.textRuns` (for Skia multi-run paragraphs) and inline `run:*` child nodes.
+  if (text.runs.length > 1 && first) {
+    const hasRichDiff = text.runs.some(
+      (run) =>
+        run.fontWeight !== first.fontWeight ||
+        run.fontSize !== first.fontSize ||
+        run.fontFamily !== first.fontFamily ||
+        run.kern !== first.kern ||
+        run.fontTraits !== first.fontTraits ||
+        run.color[0] !== first.color[0] ||
+        run.color[1] !== first.color[1] ||
+        run.color[2] !== first.color[2] ||
+        run.color[3] !== first.color[3]
+    );
+    if (hasRichDiff) {
+      style.textRuns = text.runs.map((run) => {
+        const mapped: NonNullable<NodeStyle['textRuns']>[number] = {
+          text: run.text,
+          fontSize: run.fontSize,
+          fontWeight: cssFontWeight(run.fontWeight),
+          color: cssColor(run.color),
+        };
+        if (run.fontFamily !== '') mapped.fontFamily = run.fontFamily;
+        if (run.kern !== 0) mapped.letterSpacing = run.kern;
+        if (run.fontTraits !== 0) mapped.fontTraits = run.fontTraits;
+        if (run.underlineStyle !== 0) mapped.underlineStyle = run.underlineStyle;
+        if (run.strikethroughStyle !== 0) mapped.strikethroughStyle = run.strikethroughStyle;
+        if (run.baselineOffset !== 0) mapped.baselineOffset = run.baselineOffset;
+        return mapped;
+      });
+      node.children = text.runs.map((run, index) => ({
+        type: 'Text',
+        key: `run:${index}`,
+        text: run.text,
+        style: {
+          ...(run.fontFamily !== '' ? { fontFamily: run.fontFamily } : {}),
+          fontSize: run.fontSize,
+          fontWeight: cssFontWeight(run.fontWeight),
+          color: cssColor(run.color),
+          ...(run.kern !== 0 ? { letterSpacing: run.kern } : {}),
+        },
+      }));
+    }
   }
 }
 

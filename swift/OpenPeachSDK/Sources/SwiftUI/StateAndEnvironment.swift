@@ -193,6 +193,7 @@ internal final class _OpenPeachStateStore {
     internal var matchedGeometryFrames: [_MatchedGeometryKey: CGRect] = [:]
     internal var phaseAnimatorDrivers: [String: _PhaseAnimatorDriver] = [:]
     internal var keyframeAnimatorDrivers: [String: _KeyframeAnimatorDriver] = [:]
+    internal var openPickerMenuKeys: Set<String> = []
 
     private var isTrackingRenderPass: Bool = false
     private var activeBoxKeys: Set<String> = []

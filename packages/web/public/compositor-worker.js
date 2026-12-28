@@ -27,7 +27,7 @@ let assetOverrides = null;
 
 // OPCM wire-format version lockstep (mirrors op_commit.h / scene-commit-format.ts / native/compositor)
 const OP_COMMIT_VERSION_MAJOR = 1;
-const OP_COMMIT_VERSION_MINOR = 1;
+const OP_COMMIT_VERSION_MINOR = 2;
 const OP_CONTENT_CANVAS = 5;
 const OP_VCMD = {
   SAVE: 1,
@@ -772,10 +772,15 @@ function computeLocalVisualBounds(node, r) {
 }
 
 function getGlassBlurSigma(node) {
-  const glassCfg = node.glassEffect || node.glass || (node.style && node.style.backdropFilter ? node.style : null);
+  const st = node && node.style ? node.style : null;
+  if (st && typeof st.backdropBlurSigma === 'number') {
+    return Number.isFinite(st.backdropBlurSigma) && st.backdropBlurSigma > 0 ? st.backdropBlurSigma : 0;
+  }
+  const glassCfg = node.glassEffect || node.glass || (st && st.backdropFilter ? st : null);
   if (!glassCfg) return 0;
   const cfg = typeof glassCfg === 'object' ? glassCfg : {};
-  return Math.max(1.5, (cfg.blurRadius ?? 20) * 0.5);
+  const raw = (cfg.blurRadius ?? 20) * 0.5;
+  return Number.isFinite(raw) && raw > 0 ? Math.max(1.5, raw) : 0;
 }
 
 // Local-space content fingerprint: excludes presentationTransform, opacity, and world position (r.x, r.y)
@@ -785,6 +790,9 @@ function computeLocalContentKey(node, r, isRoot) {
   const imgKey = typeof node.imageBase64 === 'string' && node.imageBase64.length > 0 ? imageDataKey(node.imageBase64) : '';
   const vec = node.vectorDrawList || (node.props && node.props.vectorDrawList);
   const svgStr = node.svgPath || (node.props && node.props.svgPath) || st.svgPath || '';
+  const sfSym = node.sfSymbol || node.systemImage || (node.props && (node.props.sfSymbol || node.props.systemImage)) || st.sfSymbol || '';
+  const symMode = st.symbolRenderingMode || (node.props && node.props.symbolRenderingMode) || '';
+  const fgPalette = st.foregroundPalette || (node.props && node.props.foregroundPalette) || null;
   return JSON.stringify([
     node.type || '',
     isRoot ? 1 : 0,
@@ -827,6 +835,9 @@ function computeLocalContentKey(node, r, isRoot) {
     node.glassEffect || node.glass || null,
     imgKey,
     svgStr,
+    sfSym,
+    symMode,
+    fgPalette ? JSON.stringify(fgPalette) : '',
     vec ? JSON.stringify(vec) : '',
     showHitboxes && node.testID ? node.testID : '',
   ]);
@@ -1007,9 +1018,29 @@ function estimateSkPictureBytes(picture, r) {
   return Math.max(512, Math.min(262144, Math.ceil(area * 2)));
 }
 
+function getGlassConfig(node) {
+  if (!node) return null;
+  if (node.glassEffect || node.glass) return node.glassEffect || node.glass;
+  const st = node.style;
+  if (
+    st &&
+    ((typeof st.backdropBlurSigma === 'number' && Number.isFinite(st.backdropBlurSigma) && st.backdropBlurSigma > 0) ||
+      Boolean(st.backdropTint) ||
+      (typeof st.glassSpecularOpacity === 'number' && Number.isFinite(st.glassSpecularOpacity) && st.glassSpecularOpacity > 0))
+  ) {
+    return {
+      material: (st.glassSpecularOpacity ?? 0) > 0 ? 'regular' : 'clear',
+      blurRadius: st.backdropBlurSigma ?? 0,
+      tintColor: st.backdropTint ?? 'rgba(0, 0, 0, 0)',
+      specularOpacity: st.glassSpecularOpacity ?? 0,
+    };
+  }
+  return null;
+}
+
 function getOrRecordLocalSkPicture(ck, node, r, isRoot) {
   if (webglContextLost || !ck || typeof ck.PictureRecorder !== 'function') return null;
-  const glassCfg = node.glassEffect || node.glass || null;
+  const glassCfg = getGlassConfig(node);
   const st = node.style || {};
   // Backdrop-dependent glass layers and root ambient wallpaper are painted directly against the live surface.
   if (glassCfg || (isRoot && !st.linearGradient && !st.backgroundColor)) return null;
@@ -1183,17 +1214,29 @@ function numericFontWeight(weight) {
   const named = { thin: 100, extralight: 200, ultralight: 200, light: 300, normal: 400, regular: 400, medium: 500, semibold: 600, demibold: 600, bold: 700, extrabold: 800, ultrabold: 800, heavy: 800, black: 900 };
   if (typeof w === 'string' && named[w] !== undefined) return named[w];
   const n = Number(w);
-  return Number.isFinite(n) && n > 0 ? n : 400;
+  return Number.isFinite(n) && n > 0 ? Math.min(900, Math.max(100, n)) : 400;
 }
 
 function layoutTextStyleExtras(st, fontSize) {
-  const usesSystemSF = !st.fontFamily || SYSTEM_SF_FAMILIES.includes(st.fontFamily);
-  const letterSpacing =
-    typeof st.letterSpacing === 'number' && Number.isFinite(st.letterSpacing)
+  const primaryFamily =
+    typeof st.fontFamily === 'string' && st.fontFamily.trim().length > 0
+      ? st.fontFamily.split(',')[0].trim().replace(/^['"]|['"]$/g, '')
+      : '';
+  const usesSystemSF =
+    !primaryFamily || primaryFamily === 'System' || SYSTEM_SF_FAMILIES.includes(primaryFamily);
+  const opticalTracking = usesSystemSF
+    ? APPLE_SYSTEM_TRACKING.find(([maxSize]) => fontSize <= maxSize)[1]
+    : undefined;
+  const explicitKern =
+    typeof st.letterSpacing === 'number' &&
+    Number.isFinite(st.letterSpacing) &&
+    !(opticalTracking !== undefined && Math.abs(st.letterSpacing - opticalTracking) <= 0.12)
       ? st.letterSpacing
-      : usesSystemSF
-        ? APPLE_SYSTEM_TRACKING.find(([maxSize]) => fontSize <= maxSize)[1]
-        : undefined;
+      : undefined;
+  const letterSpacing =
+    opticalTracking === undefined && explicitKern === undefined
+      ? undefined
+      : (opticalTracking ?? 0) + (explicitKern ?? 0);
   return {
     letterSpacing,
     fontVariations: [
@@ -1204,16 +1247,139 @@ function layoutTextStyleExtras(st, fontSize) {
 }
 // </worker-text-style>
 
+// On-demand OFL CJK font fallback (Noto Sans KR / Noto Sans JP) triggered lazily when
+// CJK codepoints (U+3000-U+9FFF, U+AC00-U+D7AF) are encountered in browser CanvasKit.
+const WORKER_CJK_FONT_SPECS = {
+  kr: {
+    filename: 'NotoSansKR-Variable.ttf',
+    url: 'https://raw.githubusercontent.com/google/fonts/4efc2774c63917927efe769ca845def6bd6debae/ofl/notosanskr/NotoSansKR%5Bwght%5D.ttf',
+    sha256: '194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252',
+    families: ['Noto Sans KR', 'Apple SD Gothic Neo'],
+  },
+  jp: {
+    filename: 'NotoSansJP-Variable.ttf',
+    url: 'https://raw.githubusercontent.com/google/fonts/295d98a7a0c17c68f1341eaeea354e7960ea70d3/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf',
+    sha256: 'c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f',
+    families: ['Noto Sans JP', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN'],
+  },
+};
+const workerLoadedCjkScripts = new Set();
+const workerFailedCjkScripts = new Set();
+const workerInflightCjkScripts = new Map();
+
+function detectWorkerCjkScripts(text) {
+  if (typeof text !== 'string' || text.length === 0) return [];
+  let needsKr = false;
+  let needsJp = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if ((code >= 0xac00 && code <= 0xd7af) || (code >= 0x3130 && code <= 0x318f)) {
+      needsKr = true;
+    } else if (code >= 0x3000 && code <= 0x9fff) {
+      needsJp = true;
+    }
+    if (needsKr && needsJp) break;
+  }
+  const scripts = [];
+  if (needsKr) scripts.push('kr');
+  if (needsJp) scripts.push('jp');
+  return scripts;
+}
+
+async function verifyWorkerSha256(buf, expectedHex) {
+  if (!expectedHex || !globalThis.crypto || !globalThis.crypto.subtle) return true;
+  try {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', buf);
+    const actualHex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    return actualHex === expectedHex.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function ensureWorkerCjkFonts(text) {
+  if (!skiaFontProvider) return;
+  const scripts = detectWorkerCjkScripts(text);
+  for (const script of scripts) {
+    if (
+      workerLoadedCjkScripts.has(script) ||
+      workerFailedCjkScripts.has(script) ||
+      workerInflightCjkScripts.has(script)
+    ) {
+      continue;
+    }
+    const spec = WORKER_CJK_FONT_SPECS[script];
+    if (!spec) continue;
+    const configuredCjk =
+      assetOverrides && assetOverrides.cjkFonts && typeof assetOverrides.cjkFonts[script] === 'string'
+        ? assetOverrides.cjkFonts[script]
+        : null;
+    const urls = configuredCjk
+      ? [resolveAssetUrl(configuredCjk), spec.url]
+      : [resolveAssetUrl('fonts/' + spec.filename), spec.url];
+    const p = (async () => {
+      try {
+        for (const url of urls) {
+          try {
+            const resp = await fetch(url);
+            if (!resp || !resp.ok) continue;
+            const buf = await resp.arrayBuffer();
+            if (!buf || buf.byteLength < 12) continue;
+            if (url === spec.url) {
+              const ok = await verifyWorkerSha256(buf, spec.sha256);
+              if (!ok) continue;
+            }
+            if (skiaFontProvider) {
+              for (const fam of spec.families) {
+                skiaFontProvider.registerFont(buf, fam);
+              }
+              workerLoadedCjkScripts.add(script);
+              return true;
+            }
+          } catch {
+            // Try next candidate URL; gracefully fall back if offline
+          }
+        }
+        workerFailedCjkScripts.add(script);
+        return false;
+      } catch {
+        workerFailedCjkScripts.add(script);
+        return false;
+      } finally {
+        workerInflightCjkScripts.delete(script);
+      }
+    })();
+    workerInflightCjkScripts.set(script, p);
+    p.catch(() => {});
+  }
+}
+
 function skiaFontWeight(ck, weight) {
   if (weight == null) return ck.FontWeight.Normal;
   const w = typeof weight === 'string' ? weight.trim().toLowerCase() : weight;
   if (w === 'thin' || w === 100 || w === '100') return ck.FontWeight.Thin;
+  if (w === 'extralight' || w === 'ultralight' || w === 200 || w === '200') return ck.FontWeight.ExtraLight;
   if (w === 'light' || w === 300 || w === '300') return ck.FontWeight.Light;
+  if (w === 'normal' || w === 'regular' || w === 400 || w === '400') return ck.FontWeight.Normal;
   if (w === 'medium' || w === 500 || w === '500') return ck.FontWeight.Medium;
-  if (w === 'semibold' || w === 600 || w === '600') return ck.FontWeight.SemiBold;
+  if (w === 'semibold' || w === 'demibold' || w === 600 || w === '600') return ck.FontWeight.SemiBold;
   if (w === 'bold' || w === 700 || w === '700') return ck.FontWeight.Bold;
-  if (w === 'extrabold' || w === 'heavy' || w === 800 || w === '800') return ck.FontWeight.ExtraBold;
+  if (w === 'extrabold' || w === 'ultrabold' || w === 'heavy' || w === 800 || w === '800') return ck.FontWeight.ExtraBold;
   if (w === 'black' || w === 900 || w === '900') return ck.FontWeight.Black;
+  const num = Number(w);
+  if (Number.isFinite(num)) {
+    if (num <= 150) return ck.FontWeight.Thin;
+    if (num <= 250) return ck.FontWeight.ExtraLight;
+    if (num <= 350) return ck.FontWeight.Light;
+    if (num <= 450) return ck.FontWeight.Normal;
+    if (num <= 550) return ck.FontWeight.Medium;
+    if (num <= 650) return ck.FontWeight.SemiBold;
+    if (num <= 750) return ck.FontWeight.Bold;
+    if (num <= 850) return ck.FontWeight.ExtraBold;
+    return ck.FontWeight.Black;
+  }
   return ck.FontWeight.Normal;
 }
 
@@ -1237,14 +1403,15 @@ const CONTINUOUS_CORNER_FULL_LEAD = [Math.fround(1.08849), Math.fround(0.868407)
 const CONTINUOUS_CORNER_SHORT_LEAD = [Math.fround(0.96), Math.fround(0.82)];
 const CONTINUOUS_CORNER_MIDDLE = [Math.fround(0.631494), Math.fround(0.0749114), Math.fround(0.372824), Math.fround(0.16906)];
 
-function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
+function makeContinuousRoundedRectPath(ck, x, y, w, h, radius, maskedCorners = 15) {
   const r = Math.min(radius, w / 2, h / 2);
   const [ax, ay, bx, by] = CONTINUOUS_CORNER_MIDDLE;
+  // Bitmask matches CACornerMask: 1=TL, 2=TR, 4=BL, 8=BR
   const corners = [
-    [x + w, y + h, 0, 1, -1, 0, h, w],
-    [x, y + h, -1, 0, 0, -1, w, h],
-    [x, y, 0, -1, 1, 0, h, w],
-    [x + w, y, 1, 0, 0, 1, w, h],
+    [x + w, y + h, 0, 1, -1, 0, h, w, 8],
+    [x, y + h, -1, 0, 0, -1, w, h, 4],
+    [x, y, 0, -1, 1, 0, h, w, 1],
+    [x + w, y, 1, 0, 0, 1, w, h, 2],
   ];
   const lead = (side) => {
     const e = Math.min(CONTINUOUS_CORNER_EDGE * r, side / 2) / r;
@@ -1258,6 +1425,10 @@ function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
   const at = (c, a, b) => [c[0] - a * r * c[2] + b * r * c[4], c[1] - a * r * c[3] + b * r * c[5]];
   const cmds = [['M', x + w, y + h / 2]];
   for (const c of corners) {
+    if ((maskedCorners & c[8]) === 0) {
+      cmds.push(['L', c[0], c[1]]);
+      continue;
+    }
     const [ei, c1i, c2i] = lead(c[6]);
     const [eo, c1o, c2o] = lead(c[7]);
     cmds.push(['L', ...at(c, ei, 0)]);
@@ -1269,17 +1440,30 @@ function makeContinuousRoundedRectPath(ck, x, y, w, h, radius) {
   return ck.Path.MakeFromSVGString(cmds.map((cmd) => cmd.join(' ')).join(' '));
 }
 
+function makeCircularRRect(ck, x, y, w, h, r, maskedCorners = 15) {
+  const mask = maskedCorners & 15;
+  if (mask === 15) {
+    return ck.RRectXY(ck.LTRBRect(x, y, x + w, y + h), r, r);
+  }
+  const tl = mask & 1 ? r : 0;
+  const tr = mask & 2 ? r : 0;
+  const bl = mask & 4 ? r : 0;
+  const br = mask & 8 ? r : 0;
+  return new Float32Array([x, y, x + w, y + h, tl, tl, tr, tr, br, br, bl, bl]);
+}
+
 function shouldUseContinuousCorner(radius, cornerCurve) {
   if (radius <= 0) return false;
   if (cornerCurve !== undefined) return cornerCurve === 'continuous';
   return radius >= 6;
 }
 
-function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurve) {
+function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurve, maskedCorners = 15) {
   const rect = ck.LTRBRect(x, y, x + w, y + h);
-  if (radius > 0) {
+  const mask = maskedCorners & 15;
+  if (radius > 0 && mask !== 0) {
     if (shouldUseContinuousCorner(radius, cornerCurve)) {
-      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius);
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, mask);
       if (path) {
         try {
           skCanvas.drawPath(path, paint);
@@ -1290,9 +1474,32 @@ function skiaDrawRRectOrRect(ck, skCanvas, x, y, w, h, radius, paint, cornerCurv
       }
     }
     const r = Math.min(radius, w / 2, h / 2);
-    skCanvas.drawRRect(ck.RRectXY(rect, r, r), paint);
+    skCanvas.drawRRect(makeCircularRRect(ck, x, y, w, h, r, mask), paint);
   } else {
     skCanvas.drawRect(rect, paint);
+  }
+}
+
+function skiaClipRRectOrRect(ck, skCanvas, x, y, w, h, radius, cornerCurve, maskedCorners = 15, clipOp = null) {
+  const op = clipOp ?? ck.ClipOp.Intersect;
+  const rect = ck.LTRBRect(x, y, x + w, y + h);
+  const mask = maskedCorners & 15;
+  if (radius > 0 && mask !== 0) {
+    if (shouldUseContinuousCorner(radius, cornerCurve)) {
+      const path = makeContinuousRoundedRectPath(ck, x, y, w, h, radius, mask);
+      if (path) {
+        try {
+          skCanvas.clipPath(path, op, true);
+          return;
+        } finally {
+          path.delete();
+        }
+      }
+    }
+    const r = Math.min(radius, w / 2, h / 2);
+    skCanvas.clipRRect(makeCircularRRect(ck, x, y, w, h, r, mask), op, true);
+  } else {
+    skCanvas.clipRect(rect, op, true);
   }
 }
 
@@ -1345,62 +1552,337 @@ function paintAmbientWallpaperSkia(ck, skCanvas, w, h) {
 }
 
 function paintLiquidGlassSkia(ck, skCanvas, w, h, radius, st, glassCfg) {
-  const cfg = typeof glassCfg === 'object' ? glassCfg : {};
+  if (w <= 0 || h <= 0) return;
+  const cfg = typeof glassCfg === 'object' && glassCfg !== null ? glassCfg : {};
   const rect = ck.LTRBRect(0, 0, w, h);
-  const clampedR = Math.min(radius > 0 ? radius : 16, w / 2, h / 2);
+  const hasWireFields =
+    st.backdropBlurSigma !== undefined ||
+    st.backdropTint !== undefined ||
+    st.glassSpecularOpacity !== undefined;
+  const rawR =
+    hasWireFields || st.borderRadius !== undefined
+      ? Math.max(0, radius)
+      : radius > 0
+        ? radius
+        : 16;
+  const clampedR = Math.min(rawR, w / 2, h / 2);
   const rrect = ck.RRectXY(rect, clampedR, clampedR);
-  const sigma = Math.max(1.5, (cfg.blurRadius ?? 20) * 0.5);
+  let sigma = 0;
+  if (typeof st.backdropBlurSigma === 'number') {
+    sigma = Number.isFinite(st.backdropBlurSigma) && st.backdropBlurSigma > 0 ? st.backdropBlurSigma : 0;
+  } else {
+    const raw = (cfg.blurRadius ?? 20) * 0.5;
+    sigma = Number.isFinite(raw) && raw > 0 ? Math.max(1.5, raw) : 0;
+  }
+
+  const rawSpec =
+    typeof st.glassSpecularOpacity === 'number'
+      ? st.glassSpecularOpacity
+      : typeof cfg.specularOpacity === 'number'
+        ? cfg.specularOpacity
+        : hasWireFields
+          ? 0
+          : 0.42;
+  const specTop = Number.isFinite(rawSpec) ? Math.min(1, Math.max(0, rawSpec)) : 0;
 
   let blurFilter = null;
+  let satColorFilter = null;
+  let backdropFilter = null;
   let tintPaint = null;
   let specShader = null;
   let specPaint = null;
   let rimPaint = null;
   try {
     skCanvas.save();
-    skCanvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+    const hasPartialMask =
+      st.maskedCorners !== undefined && (st.maskedCorners & 15) !== 15;
+    if (clampedR > 0) {
+      if (hasPartialMask) {
+        skiaClipRRectOrRect(ck, skCanvas, 0, 0, w, h, clampedR, st.cornerCurve, st.maskedCorners);
+      } else {
+        skCanvas.clipRRect(rrect, ck.ClipOp.Intersect, true);
+      }
+    } else {
+      skCanvas.clipRect(rect, ck.ClipOp.Intersect, true);
+    }
 
-    blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
-    skCanvas.saveLayer(undefined, rect, blurFilter, 0);
+    const tintSource =
+      st.backdropTint ??
+      cfg.tintColor ??
+      (hasWireFields ? undefined : st.backgroundColor ?? 'rgba(255, 255, 255, 0.35)');
+    const tintRgba = tintSource ? parseColorToRGBA(tintSource, [1, 1, 1, 0.35]) : null;
+    const isColoredTint = Boolean(
+      tintRgba &&
+        Math.max(tintRgba[0], tintRgba[1], tintRgba[2]) -
+          Math.min(tintRgba[0], tintRgba[1], tintRgba[2]) >
+          0.15
+    );
+    const isClearGlass = specTop > 0 && specTop <= 0.32 && (!tintRgba || tintRgba[3] < 0.25);
+    const isDarkVibrantGlass = Boolean(
+      hasWireFields &&
+        specTop === 0 &&
+        tintRgba &&
+        tintRgba[0] >= 0.95 &&
+        tintRgba[1] >= 0.95 &&
+        tintRgba[2] >= 0.95 &&
+        tintRgba[3] > 0 &&
+        tintRgba[3] <= 0.25
+    );
+    const isLightGlassTint = Boolean(
+      !isColoredTint &&
+        tintRgba &&
+        tintRgba[0] > 0.9 &&
+        tintRgba[1] > 0.9 &&
+        tintRgba[2] > 0.9 &&
+        tintRgba[3] >= 0.4
+    );
+    if (sigma > 0) {
+      blurFilter = ck.ImageFilter.MakeBlur(sigma, sigma, ck.TileMode.Clamp, null);
+      const satAmount = isDarkVibrantGlass
+        ? 1.1
+        : specTop >= 0.35 && !isColoredTint
+          ? 1.8
+          : specTop === 0 && sigma >= 20
+            ? 1.5
+            : 1.0;
+      if (satAmount > 1.001) {
+        const s = satAmount;
+        const lr = 0.2126;
+        const lg = 0.7152;
+        const lb = 0.0722;
+        const inv = 1 - s;
+        satColorFilter = ck.ColorFilter.MakeMatrix([
+          inv * lr + s, inv * lg, inv * lb, 0, 0,
+          inv * lr, inv * lg + s, inv * lb, 0, 0,
+          inv * lr, inv * lg, inv * lb + s, 0, 0,
+          0, 0, 0, 1, 0,
+        ]);
+        backdropFilter = ck.ImageFilter.MakeColorFilter(satColorFilter, blurFilter);
+      }
+      skCanvas.saveLayer(undefined, rect, backdropFilter || blurFilter, 0);
+      skCanvas.restore();
+    }
+
+    if (tintSource && tintRgba && tintRgba[3] > 0) {
+      if (isDarkVibrantGlass) {
+        const dodge = Math.min(0.2, tintRgba[3] * 0.95);
+        const dodgePaint = new ck.Paint();
+        try {
+          dodgePaint.setAntiAlias(true);
+          dodgePaint.setStyle(ck.PaintStyle.Fill);
+          dodgePaint.setBlendMode(ck.BlendMode.ColorDodge);
+          dodgePaint.setColor(ck.Color4f(dodge, dodge, dodge, 1));
+          if (clampedR > 0 && !hasPartialMask) {
+            skCanvas.drawRRect(rrect, dodgePaint);
+          } else {
+            skCanvas.drawRect(rect, dodgePaint);
+          }
+        } finally {
+          dodgePaint.delete();
+        }
+        const frostAlpha = tintRgba[3] * 0.42;
+        tintPaint = new ck.Paint();
+        tintPaint.setAntiAlias(true);
+        tintPaint.setStyle(ck.PaintStyle.Fill);
+        tintPaint.setColor(ck.Color4f(1, 1, 1, frostAlpha));
+        if (clampedR > 0 && !hasPartialMask) {
+          skCanvas.drawRRect(rrect, tintPaint);
+        } else {
+          skCanvas.drawRect(rect, tintPaint);
+        }
+      } else {
+        tintPaint = new ck.Paint();
+        tintPaint.setAntiAlias(true);
+        tintPaint.setStyle(ck.PaintStyle.Fill);
+        tintPaint.setColor(skiaColor(ck, tintSource, [1, 1, 1, 0.35]));
+        const isClearWhiteGlass =
+          isClearGlass &&
+          tintRgba[0] >= 0.98 &&
+          tintRgba[1] >= 0.98 &&
+          tintRgba[2] >= 0.98;
+        if (isClearWhiteGlass) {
+          tintPaint.setBlendMode(ck.BlendMode.Plus);
+        }
+        if (clampedR > 0 && !hasPartialMask) {
+          skCanvas.drawRRect(rrect, tintPaint);
+        } else {
+          skCanvas.drawRect(rect, tintPaint);
+        }
+      }
+    }
+
+    if (specTop > 0) {
+      const edgeTop = isLightGlassTint
+        ? 0.13
+        : isClearGlass
+          ? Math.min(0.45, Math.max(0, specTop * 0.38))
+          : isColoredTint
+            ? Math.min(0.45, Math.max(0, specTop * 0.36))
+            : Math.min(0.45, Math.max(0, specTop * 0.42));
+      const innerTop = isLightGlassTint ? 0.05 : Math.min(0.15, Math.max(0, specTop * 0.08));
+      const innerBot = isLightGlassTint ? 0.05 : Math.min(0.15, Math.max(0, specTop * 0.04));
+      const edgeBot = isLightGlassTint
+        ? 0.13
+        : isClearGlass
+          ? Math.min(0.45, Math.max(0, specTop * 0.38))
+          : isColoredTint
+            ? Math.min(0.45, Math.max(0, specTop * 0.34))
+            : Math.min(0.45, Math.max(0, specTop * 0.35));
+      const topStop = isLightGlassTint
+        ? Math.min(0.12, 1.6 / Math.max(1, h))
+        : Math.min(0.16, 3.0 / Math.max(1, h));
+      const botStop = 1 - topStop;
+      specShader = ck.Shader.MakeLinearGradient(
+        [0, 0],
+        [0, h],
+        [
+          ck.Color4f(edgeTop, edgeTop, edgeTop, 1),
+          ck.Color4f(innerTop, innerTop, innerTop, 1),
+          ck.Color4f(0, 0, 0, 1),
+          ck.Color4f(innerBot, innerBot, innerBot, 1),
+          ck.Color4f(edgeBot, edgeBot, edgeBot, 1),
+        ],
+        [0, topStop, 0.45, botStop, 1],
+        ck.TileMode.Clamp
+      );
+      specPaint = new ck.Paint();
+      specPaint.setAntiAlias(true);
+      specPaint.setStyle(ck.PaintStyle.Fill);
+      specPaint.setShader(specShader);
+      specPaint.setBlendMode(ck.BlendMode.ColorDodge);
+      if (clampedR > 0) {
+        skCanvas.drawRRect(rrect, specPaint);
+      } else {
+        skCanvas.drawRect(rect, specPaint);
+      }
+    }
+
+    if (isDarkVibrantGlass && h > 4) {
+      const rimDepthPt = 1.45;
+      const topStop = Math.min(0.25, rimDepthPt / h);
+      const botStop = Math.max(0.75, 1 - rimDepthPt / h);
+      const darkRimShader = ck.Shader.MakeLinearGradient(
+        [0, 0],
+        [0, h],
+        [
+          ck.Color4f(0.18, 0.19, 0.2, 1),
+          ck.Color4f(0, 0, 0, 1),
+          ck.Color4f(0, 0, 0, 1),
+          ck.Color4f(0.18, 0.19, 0.2, 1),
+        ],
+        [0, topStop, botStop, 1],
+        ck.TileMode.Clamp
+      );
+      rimPaint = new ck.Paint();
+      try {
+        rimPaint.setAntiAlias(true);
+        rimPaint.setStyle(ck.PaintStyle.Fill);
+        rimPaint.setBlendMode(ck.BlendMode.Plus);
+        rimPaint.setShader(darkRimShader);
+        if (clampedR > 0 && !hasPartialMask) {
+          skCanvas.drawRRect(rrect, rimPaint);
+        } else {
+          skCanvas.drawRect(rect, rimPaint);
+        }
+      } finally {
+        darkRimShader.delete();
+      }
+    } else if (specTop > 0 || Boolean(cfg.borderHighlight)) {
+      const rimW =
+        st.borderWidth && st.borderWidth > 0 ? st.borderWidth : isClearGlass ? 0.93 : 0.75;
+      const inset = rimW / 2;
+      const rimRect = ck.LTRBRect(inset, inset, Math.max(inset, w - inset), Math.max(inset, h - inset));
+      rimPaint = new ck.Paint();
+      rimPaint.setAntiAlias(true);
+      rimPaint.setStyle(ck.PaintStyle.Stroke);
+      rimPaint.setStrokeWidth(rimW);
+      const explicitBorder =
+        st.borderColor && parseColorToRGBA(st.borderColor, [0, 0, 0, 0])[3] > 0 ? st.borderColor : undefined;
+      let rimShader = null;
+      if (!cfg.borderHighlight && !explicitBorder) {
+        const rimDodge = isClearGlass
+          ? 0.46
+          : isLightGlassTint
+            ? 0.06
+            : isColoredTint
+              ? 0.14
+              : specTop >= 0.35
+                ? 0.16
+                : 0.08;
+        const edgeBand = isClearGlass
+          ? Math.min(0.28, Math.max(0.06, (Math.max(clampedR, 12) * 0.45) / Math.max(1, h)))
+          : Math.min(0.22, Math.max(0.03, (Math.max(clampedR, 12) * 0.35) / Math.max(1, h)));
+        rimShader = ck.Shader.MakeLinearGradient(
+          [0, 0],
+          [0, h],
+          [
+            ck.Color4f(rimDodge, rimDodge, rimDodge, 1),
+            ck.Color4f(0, 0, 0, 0),
+            ck.Color4f(0, 0, 0, 0),
+            ck.Color4f(rimDodge, rimDodge, rimDodge, 1),
+          ],
+          [0, edgeBand, 1 - edgeBand, 1],
+          ck.TileMode.Clamp
+        );
+        rimPaint.setShader(rimShader);
+        rimPaint.setBlendMode(ck.BlendMode.ColorDodge);
+      } else {
+        rimPaint.setColor(
+          skiaColor(
+            ck,
+            cfg.borderHighlight ?? explicitBorder ?? 'rgba(255, 255, 255, 0.08)',
+            [1, 1, 1, 0.08]
+          )
+        );
+      }
+      try {
+        if (clampedR > 0) {
+          const rimRRect = ck.RRectXY(rimRect, Math.max(0, clampedR - inset), Math.max(0, clampedR - inset));
+          skCanvas.drawRRect(rimRRect, rimPaint);
+        } else {
+          skCanvas.drawRect(rimRect, rimPaint);
+        }
+      } finally {
+        if (rimShader) rimShader.delete();
+      }
+    }
+
     skCanvas.restore();
 
-    tintPaint = new ck.Paint();
-    tintPaint.setAntiAlias(true);
-    tintPaint.setStyle(ck.PaintStyle.Fill);
-    tintPaint.setColor(
-      skiaColor(ck, cfg.tintColor ?? st.backgroundColor ?? 'rgba(255, 255, 255, 0.38)', [1, 1, 1, 0.38])
-    );
-    skCanvas.drawRRect(rrect, tintPaint);
-
-    const specTop = cfg.specularOpacity ?? 0.42;
-    specShader = ck.Shader.MakeLinearGradient(
-      [0, 0],
-      [0, h],
-      [ck.Color4f(1, 1, 1, specTop), ck.Color4f(1, 1, 1, 0.06), ck.Color4f(1, 1, 1, 0.14)],
-      [0, 0.38, 1],
-      ck.TileMode.Clamp
-    );
-    specPaint = new ck.Paint();
-    specPaint.setAntiAlias(true);
-    specPaint.setStyle(ck.PaintStyle.Fill);
-    specPaint.setShader(specShader);
-    skCanvas.drawRRect(rrect, specPaint);
-
-    skCanvas.restore();
-
-    const rimW = st.borderWidth || 0.75;
-    const inset = rimW / 2;
-    const rimRect = ck.LTRBRect(inset, inset, Math.max(inset, w - inset), Math.max(inset, h - inset));
-    const rimRRect = ck.RRectXY(rimRect, Math.max(0, clampedR - inset), Math.max(0, clampedR - inset));
-    rimPaint = new ck.Paint();
-    rimPaint.setAntiAlias(true);
-    rimPaint.setStyle(ck.PaintStyle.Stroke);
-    rimPaint.setStrokeWidth(rimW);
-    rimPaint.setColor(
-      skiaColor(ck, cfg.borderHighlight ?? st.borderColor ?? 'rgba(255, 255, 255, 0.82)', [1, 1, 1, 0.82])
-    );
-    skCanvas.drawRRect(rimRRect, rimPaint);
+    if (specTop > 0 && !isLightGlassTint && clampedR > 0) {
+      const outerStrokeWidth = 0.67;
+      const outset = outerStrokeWidth * 0.5;
+      const outerPaint = new ck.Paint();
+      outerPaint.setAntiAlias(true);
+      outerPaint.setStyle(ck.PaintStyle.Stroke);
+      outerPaint.setStrokeWidth(outerStrokeWidth);
+      const outerShader = ck.Shader.MakeLinearGradient(
+        [0, 0],
+        [0, h],
+        [
+          ck.Color4f(0, 0, 0, 0),
+          ck.Color4f(0, 0, 0, 0.58),
+          ck.Color4f(0, 0, 0, 0.58),
+          ck.Color4f(0, 0, 0, 0),
+        ],
+        [0, 0.18, 0.82, 1],
+        ck.TileMode.Clamp
+      );
+      outerPaint.setShader(outerShader);
+      try {
+        skCanvas.save();
+        skCanvas.clipRRect(rrect, ck.ClipOp.Difference, true);
+        const outerRect = ck.LTRBRect(-outset, -outset, w + outset, h + outset);
+        skCanvas.drawRRect(ck.RRectXY(outerRect, clampedR + outset, clampedR + outset), outerPaint);
+        skCanvas.restore();
+      } finally {
+        outerShader.delete();
+        outerPaint.delete();
+      }
+    }
   } finally {
+    if (backdropFilter) backdropFilter.delete();
+    if (satColorFilter) satColorFilter.delete();
     if (blurFilter) blurFilter.delete();
     if (tintPaint) tintPaint.delete();
     if (specShader) specShader.delete();
@@ -2083,6 +2565,75 @@ function drawWorkerVectorOp(skCanvas, ck, op, coordBounds, provider, inheritedPa
   }
 }
 
+// Clean-room multi-layer SF Symbols table for browser CanvasKit worker rendering
+const WORKER_SF_CLOUD_UPPER =
+  'M6.6 14.4 H17.8 C19.8 14.4 21.4 12.9 21.4 10.9 C21.4 9.1 20.1 7.6 18.3 7.4 C17.9 4.5 15.4 2.4 12.3 2.4 C9.4 2.4 7 4.4 6.4 7.1 C4.6 7.4 3.2 8.9 3.2 10.8 C3.2 12.8 4.7 14.4 6.6 14.4 Z';
+const WORKER_SF_CLOUD_FULL =
+  'M6.8 18.8 H18.2 C20.4 18.8 22 17.1 22 15 C22 13 20.5 11.4 18.6 11.2 C18.2 7.8 15.3 5.2 11.8 5.2 C8.5 5.2 5.8 7.5 5.2 10.7 C3.3 11.2 2 12.9 2 15 C2 17.1 3.7 18.8 6.8 18.8 Z';
+const WORKER_SF_SUN_PEEK =
+  'M15.8 5.4 C14.1 5.4 12.7 6.8 12.7 8.5 C12.7 10.2 14.1 11.6 15.8 11.6 C17.5 11.6 18.9 10.2 18.9 8.5 C18.9 6.8 17.5 5.4 15.8 5.4 Z M15.2 2.2 H16.4 V4.2 H15.2 Z M20.2 7.9 H22.2 V9.1 H20.2 Z M18.9 4.5 L20.3 3.1 L21.2 4.0 L19.8 5.4 Z';
+const WORKER_SF_RAIN_3 =
+  'M7.4 16.0 L6.0 20.2 C5.8 20.8 6.2 21.4 6.8 21.5 C7.4 21.6 7.9 21.2 8.1 20.6 L9.4 16.4 C9.6 15.8 9.2 15.3 8.6 15.2 C8.0 15.1 7.6 15.4 7.4 16.0 Z M11.6 16.4 L10.2 21.2 C10.0 21.8 10.4 22.4 11.0 22.5 C11.6 22.6 12.1 22.2 12.3 21.6 L13.6 16.8 C13.8 16.2 13.4 15.7 12.8 15.6 C12.2 15.5 11.8 15.8 11.6 16.4 Z M15.8 16.0 L14.4 20.2 C14.2 20.8 14.6 21.4 15.2 21.5 C15.8 21.6 16.3 21.2 16.5 20.6 L17.8 16.4 C18.0 15.8 17.6 15.3 17.0 15.2 C16.4 15.1 16.0 15.4 15.8 16.0 Z';
+const WORKER_SF_BOLT =
+  'M12.4 14.6 L8.6 19.6 H11.6 L10.6 23.2 L15.8 17.6 H12.7 L13.8 14.6 Z';
+const WORKER_SF_SNOW =
+  'M7.6 16.4 C6.8 16.4 6.2 17.0 6.2 17.8 C6.2 18.6 6.8 19.2 7.6 19.2 C8.4 19.2 9.0 18.6 9.0 17.8 C9.0 17.0 8.4 16.4 7.6 16.4 Z M12.0 18.6 C11.2 18.6 10.6 19.2 10.6 20.0 C10.6 20.8 11.2 21.4 12.0 21.4 C12.8 21.4 13.4 20.8 13.4 20.0 C13.4 19.2 12.8 18.6 12.0 18.6 Z M16.4 16.4 C15.6 16.4 15.0 17.0 15.0 17.8 C15.0 18.6 15.6 19.2 16.4 19.2 C17.2 19.2 17.8 18.6 17.8 17.8 C17.8 17.0 17.2 16.4 16.4 16.4 Z';
+const WORKER_SF_CIRCLE =
+  'M12 2 C6.48 2 2 6.48 2 12 C2 17.52 6.48 22 12 22 C17.52 22 22 17.52 22 12 C22 6.48 17.52 2 12 2 Z';
+
+const WORKER_SF_SYMBOL_LAYERS = {
+  'cloud.fill': [{ path: WORKER_SF_CLOUD_FULL, role: 'primary', multicolorDefault: '#FFFFFF' }],
+  'cloud.sun.fill': [
+    { path: WORKER_SF_SUN_PEEK, role: 'secondary', multicolorDefault: '#FFD60A' },
+    { path: WORKER_SF_CLOUD_FULL, role: 'primary', multicolorDefault: '#FFFFFF' },
+  ],
+  'cloud.rain.fill': [
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_RAIN_3, role: 'secondary', multicolorDefault: '#0A84FF' },
+  ],
+  'cloud.sun.rain.fill': [
+    { path: WORKER_SF_SUN_PEEK, role: 'tertiary', multicolorDefault: '#FFD60A' },
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_RAIN_3, role: 'secondary', multicolorDefault: '#0A84FF' },
+  ],
+  'cloud.bolt.fill': [
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_BOLT, role: 'secondary', multicolorDefault: '#FFD60A' },
+  ],
+  'cloud.bolt.rain.fill': [
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_BOLT, role: 'secondary', multicolorDefault: '#FFD60A' },
+    { path: WORKER_SF_RAIN_3, role: 'tertiary', multicolorDefault: '#0A84FF' },
+  ],
+  'cloud.snow.fill': [
+    { path: WORKER_SF_CLOUD_UPPER, role: 'primary', multicolorDefault: '#FFFFFF' },
+    { path: WORKER_SF_SNOW, role: 'secondary', multicolorDefault: '#64D2FF' },
+  ],
+  'sun.max.fill': [
+    { path: 'M12 7 C9.24 7 7 9.24 7 12 C7 14.76 9.24 17 12 17 C14.76 17 17 14.76 17 12 C17 9.24 14.76 7 12 7 Z', role: 'primary', multicolorDefault: '#FFD60A' },
+    { path: 'M11 1.5 H13 V5 H11 Z M11 19 H13 V22.5 H11 Z M1.5 11 H5 V13 H1.5 Z M19 11 H22.5 V13 H19 Z M4.2 5.6 L5.6 4.2 L8.1 6.7 L6.7 8.1 Z M15.9 17.3 L17.3 15.9 L19.8 18.4 L18.4 19.8 Z M18.4 4.2 L19.8 5.6 L17.3 8.1 L15.9 6.7 Z M6.7 15.9 L8.1 17.3 L5.6 19.8 L4.2 18.4 Z', role: 'secondary', multicolorDefault: '#FFD60A' },
+  ],
+  'drop.fill': [
+    { path: 'M12 2.4 C12 2.4 5 10.2 5 15.2 C5 19.1 8.1 22 12 22 C15.9 22 19 19.1 19 15.2 C19 10.2 12 2.4 12 2.4 Z', role: 'primary', multicolorDefault: '#0A84FF' },
+  ],
+  'checkmark.circle.fill': [
+    { path: WORKER_SF_CIRCLE, role: 'secondary', multicolorDefault: '#34C759' },
+    { path: 'M10.2 16.2 L6.6 12.6 L8.0 11.2 L10.2 13.4 L16.0 7.6 L17.4 9.0 Z', role: 'primary', multicolorDefault: '#FFFFFF' },
+  ],
+  'xmark.circle.fill': [
+    { path: WORKER_SF_CIRCLE, role: 'secondary', multicolorDefault: '#FF3B30' },
+    { path: 'M8.7 7.3 L12 10.6 L15.3 7.3 L16.7 8.7 L13.4 12 L16.7 15.3 L15.3 16.7 L12 13.4 L8.7 16.7 L7.3 15.3 L10.6 12 L7.3 8.7 Z', role: 'primary', multicolorDefault: '#FFFFFF' },
+  ],
+  'exclamationmark.triangle.fill': [
+    { path: 'M12 2.5 L22 20.5 H2 Z', role: 'secondary', multicolorDefault: '#FFCC00' },
+    { path: 'M11 9 H13 V14.5 H11 Z M11 16.2 H13 V18.2 H11 Z', role: 'primary', multicolorDefault: '#1C1C1E' },
+  ],
+  'bell.badge.fill': [
+    { path: 'M12 2.5 C11.2 2.5 10.6 3.1 10.6 3.9 V4.5 C7.6 5.1 5.6 7.7 5.6 10.8 V15.4 L3.8 17.4 V18.6 H20.2 V17.4 L18.4 15.4 V10.8 C16.0 10.6 14.0 8.8 13.6 6.4 V4.5 C13.5 3.4 12.8 2.5 12 2.5 Z M9.6 19.6 C9.9 20.9 10.9 21.8 12 21.8 C13.1 21.8 14.1 20.9 14.4 19.6 Z', role: 'secondary', multicolorDefault: '#FFFFFF' },
+    { path: 'M17.5 3.0 C15.7 3.0 14.3 4.4 14.3 6.2 C14.3 8.0 15.7 9.4 17.5 9.4 C19.3 9.4 20.7 8.0 20.7 6.2 C20.7 4.4 19.3 3.0 17.5 3.0 Z', role: 'primary', multicolorDefault: '#FF3B30' },
+  ],
+};
+
 function drawVectorDrawList(skCanvas, ck, drawList, bounds, provider = skiaFontProvider) {
   if (!drawList || !Array.isArray(drawList.ops) || drawList.ops.length === 0) return;
   if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
@@ -2118,22 +2669,76 @@ function drawVectorDrawList(skCanvas, ck, drawList, bounds, provider = skiaFontP
 function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
   const st = node.style || {};
   const radius = st.borderRadius || 0;
-  const glassCfg = node.glassEffect || node.glass || null;
+  const glassCfg = getGlassConfig(node);
 
-    // Drop shadow
+    // Drop shadow (matches skia-renderer.ts drawDropShadow including __caLayerShadow & BlurStyle.Outer)
     if (st.shadowColor) {
+      const caLayerShadow = Boolean(st.__caLayerShadow);
+      const rawShadowRadius = st.shadowRadius ?? 12;
+      const bgAlpha = st.backgroundColor ? parseColorToRGBA(st.backgroundColor, [0, 0, 0, 0])[3] : 0;
+      const useOuterOnly = caLayerShadow && bgAlpha === 0;
+      const clipOut = !st.backgroundColor && !st.linearGradient && !glassCfg && !useOuterOnly;
+      const offsetX = st.shadowOffsetX ?? 0;
+      const offsetY = st.shadowOffsetY ?? 4;
       const sp = new ck.Paint();
-      const sigma = Math.max(0.5, (st.shadowRadius ?? 12) * 0.5);
-      const mf = ck.MaskFilter.MakeBlur(ck.BlurStyle.Normal, sigma, true);
+      const sigma = Math.max(0.5, caLayerShadow ? rawShadowRadius : rawShadowRadius * 0.5);
+      const mf = ck.MaskFilter.MakeBlur(
+        useOuterOnly ? ck.BlurStyle.Outer : ck.BlurStyle.Normal,
+        sigma,
+        true
+      );
+      if (clipOut) {
+        skCanvas.save();
+        skiaClipRRectOrRect(
+          ck,
+          skCanvas,
+          0,
+          0,
+          r.width,
+          r.height,
+          radius,
+          st.cornerCurve,
+          st.maskedCorners ?? 15,
+          ck.ClipOp.Difference
+        );
+      }
       try {
         sp.setAntiAlias(true);
         sp.setStyle(ck.PaintStyle.Fill);
         sp.setColor(skiaColor(ck, st.shadowColor, [0, 0, 0, 0.22]));
         sp.setMaskFilter(mf);
-        skiaDrawRRectOrRect(ck, skCanvas, st.shadowOffsetX ?? 0, st.shadowOffsetY ?? 4, r.width, r.height, radius, sp, st.cornerCurve);
+        if (st.shadowPath) {
+          const spath = ck.Path.MakeFromSVGString(st.shadowPath);
+          if (spath) {
+            try {
+              skCanvas.save();
+              skCanvas.translate(offsetX, offsetY);
+              skCanvas.drawPath(spath, sp);
+              skCanvas.restore();
+            } finally {
+              spath.delete();
+            }
+          }
+        } else {
+          skiaDrawRRectOrRect(
+            ck,
+            skCanvas,
+            offsetX,
+            offsetY,
+            r.width,
+            r.height,
+            radius,
+            sp,
+            st.cornerCurve,
+            st.maskedCorners ?? 15
+          );
+        }
       } finally {
         mf.delete();
         sp.delete();
+        if (clipOut) {
+          skCanvas.restore();
+        }
       }
     }
 
@@ -2304,36 +2909,130 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
         skiaFontProvider
       );
     } else {
-      const svgStr = node.svgPath || (node.props && node.props.svgPath) || st.svgPath;
-      if (svgStr) {
-        const skPath = ck.Path.MakeFromSVGString(svgStr);
-        if (skPath) {
-          const vp = new ck.Paint();
-          try {
-            const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
-            const padR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
-            const padT = st.paddingTop ?? st.paddingVertical ?? st.padding ?? 0;
-            const padB = st.paddingBottom ?? st.paddingVertical ?? st.padding ?? 0;
-            const innerW = Math.max(1, r.width - padL - padR);
-            const innerH = Math.max(1, r.height - padT - padB);
-            const bounds = skPath.computeTightBounds();
-            const bw = Math.max(0.001, bounds[2] - bounds[0]);
-            const bh = Math.max(0.001, bounds[3] - bounds[1]);
+      const padL = st.paddingLeft ?? st.paddingHorizontal ?? st.padding ?? 0;
+      const padR = st.paddingRight ?? st.paddingHorizontal ?? st.padding ?? 0;
+      const padT = st.paddingTop ?? st.paddingVertical ?? st.padding ?? 0;
+      const padB = st.paddingBottom ?? st.paddingVertical ?? st.padding ?? 0;
+      const innerW = Math.max(1, r.width - padL - padR);
+      const innerH = Math.max(1, r.height - padT - padB);
+      const sfSymName =
+        node.sfSymbol ||
+        node.systemImage ||
+        (node.props && (node.props.sfSymbol || node.props.systemImage)) ||
+        st.sfSymbol;
+      const symMode =
+        st.symbolRenderingMode ||
+        (node.props && node.props.symbolRenderingMode) ||
+        'monochrome';
+      const fgPalette =
+        (Array.isArray(st.foregroundPalette) ? st.foregroundPalette : null) ||
+        (node.props && Array.isArray(node.props.foregroundPalette) ? node.props.foregroundPalette : null);
+      const rawLayers =
+        (Array.isArray(node.sfSymbolLayers) ? node.sfSymbolLayers : null) ||
+        (node.props && Array.isArray(node.props.sfSymbolLayers) ? node.props.sfSymbolLayers : null) ||
+        (sfSymName ? WORKER_SF_SYMBOL_LAYERS[sfSymName] || null : null);
+
+      if (rawLayers && rawLayers.length > 0 && symMode !== 'monochrome') {
+        const roleAlpha = { primary: 1.0, secondary: 0.5, tertiary: 0.25 };
+        const primaryColor = st.color || '#1C1C1E';
+        const built = [];
+        const vp = new ck.Paint();
+        try {
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const layer of rawLayers) {
+            if (!layer || typeof layer.path !== 'string') continue;
+            const skPath = ck.Path.MakeFromSVGString(layer.path);
+            if (!skPath) continue;
+            if (layer.fillRule === 'evenodd') {
+              skPath.setFillType(ck.FillType.EvenOdd);
+            }
+            const b = skPath.computeTightBounds();
+            if (b[2] > b[0] || b[3] > b[1]) {
+              if (b[0] < minX) minX = b[0];
+              if (b[1] < minY) minY = b[1];
+              if (b[2] > maxX) maxX = b[2];
+              if (b[3] > maxY) maxY = b[3];
+            }
+            const role = layer.role || 'primary';
+            const baseOp = typeof layer.opacity === 'number' ? layer.opacity : 1;
+            let layerColor = primaryColor;
+            let layerAlpha = baseOp;
+            if (symMode === 'hierarchical') {
+              layerAlpha = baseOp * (roleAlpha[role] ?? 1.0);
+            } else if (symMode === 'palette') {
+              const p0 = (fgPalette && fgPalette[0]) || primaryColor;
+              const p1 = (fgPalette && fgPalette[1]) || p0;
+              const p2 = (fgPalette && fgPalette[2]) || p1;
+              layerColor = role === 'primary' ? p0 : role === 'secondary' ? p1 : p2;
+              if (!fgPalette || fgPalette.length <= 1) {
+                layerAlpha = baseOp * (roleAlpha[role] ?? 1.0);
+              }
+            } else if (symMode === 'multicolor') {
+              layerColor = layer.multicolorDefault || primaryColor;
+            }
+            built.push({ skPath, color: layerColor, alpha: Math.max(0, Math.min(1, layerAlpha)) });
+          }
+          if (built.length > 0 && Number.isFinite(minX)) {
+            const bw = Math.max(0.001, maxX - minX);
+            const bh = Math.max(0.001, maxY - minY);
             const sc = Math.min(innerW / bw, innerH / bh);
             vp.setAntiAlias(true);
             vp.setStyle(ck.PaintStyle.Fill);
-            vp.setColor(skiaColor(ck, st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]));
             skCanvas.save();
             skCanvas.translate(
-              padL + (innerW - bw * sc) / 2 - bounds[0] * sc,
-              padT + (innerH - bh * sc) / 2 - bounds[1] * sc
+              padL + (innerW - bw * sc) / 2 - minX * sc,
+              padT + (innerH - bh * sc) / 2 - minY * sc
             );
             skCanvas.scale(sc, sc);
-            skCanvas.drawPath(skPath, vp);
+            for (const item of built) {
+              const c = skiaColor(ck, item.color, [0.11, 0.11, 0.118, 1]);
+              vp.setColor(ck.Color4f(c[0], c[1], c[2], Math.max(0, Math.min(1, c[3] * item.alpha))));
+              skCanvas.drawPath(item.skPath, vp);
+            }
             skCanvas.restore();
-          } finally {
-            vp.delete();
-            skPath.delete();
+          }
+        } finally {
+          vp.delete();
+          for (const item of built) {
+            item.skPath.delete();
+          }
+        }
+      } else {
+        const svgStr =
+          node.svgPath ||
+          (node.props && node.props.svgPath) ||
+          st.svgPath ||
+          (rawLayers ? rawLayers.map((l) => l.path).join(' ') : '');
+        if (svgStr) {
+          const skPath = ck.Path.MakeFromSVGString(svgStr);
+          if (skPath) {
+            if (node.sfSymbolFillRule === 'evenodd') {
+              skPath.setFillType(ck.FillType.EvenOdd);
+            }
+            const vp = new ck.Paint();
+            try {
+              const bounds = skPath.computeTightBounds();
+              const bw = Math.max(0.001, bounds[2] - bounds[0]);
+              const bh = Math.max(0.001, bounds[3] - bounds[1]);
+              const sc = Math.min(innerW / bw, innerH / bh);
+              vp.setAntiAlias(true);
+              vp.setStyle(ck.PaintStyle.Fill);
+              vp.setColor(skiaColor(ck, st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]));
+              skCanvas.save();
+              skCanvas.translate(
+                padL + (innerW - bw * sc) / 2 - bounds[0] * sc,
+                padT + (innerH - bh * sc) / 2 - bounds[1] * sc
+              );
+              skCanvas.scale(sc, sc);
+              skCanvas.drawPath(skPath, vp);
+              skCanvas.restore();
+            } finally {
+              vp.delete();
+              skPath.delete();
+            }
           }
         }
       }
@@ -2407,26 +3106,100 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
 
         try {
           if (display) {
+            ensureWorkerCjkFonts(display);
+            const cjkInfo = detectWorkerCjkScripts(display);
+            const cjkOrder =
+              cjkInfo.needsJapanese && !cjkInfo.needsKorean
+                ? ['Noto Sans JP', 'Noto Sans KR']
+                : ['Noto Sans KR', 'Noto Sans JP'];
+            const baseFamilies = st.fontFamily
+              ? [st.fontFamily, 'SF Pro', 'sans-serif', ...cjkOrder]
+              : ['SF Pro', 'SF Pro Text', 'sans-serif', ...cjkOrder];
+            const textFeatures =
+              typeof st.fontTraits === 'number' && (st.fontTraits & 2) !== 0
+                ? [{ name: 'tnum', value: 1 }]
+                : undefined;
+            const styleExtras = layoutTextStyleExtras(st, fontSize);
             const pStyle = new ck.ParagraphStyle({
               textAlign: skiaTextAlign(ck, st.textAlign),
               maxLines: st.maxLines || undefined,
               ellipsis: st.ellipsis || (st.maxLines ? '…' : undefined),
               textStyle: {
                 color: skiaColor(ck, isPlaceholder ? '#8E8E93' : st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
-                fontFamilies: st.fontFamily ? [st.fontFamily, 'SF Pro', 'sans-serif'] : ['SF Pro', 'SF Pro Text', 'sans-serif'],
+                fontFamilies: baseFamilies,
                 fontSize,
                 fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
-                ...layoutTextStyleExtras(st, fontSize),
+                ...styleExtras,
+                ...(textFeatures ? { fontFeatures: textFeatures } : {}),
                 heightMultiplier: heightMult,
                 halfLeading: heightMult !== undefined,
               },
             });
             builder = ck.ParagraphBuilder.MakeFromFontProvider(pStyle, skiaFontProvider);
-            builder.addText(display);
+            if (!isPlaceholder && Array.isArray(st.textRuns) && st.textRuns.length > 1) {
+              for (const run of st.textRuns) {
+                const runSize = run.fontSize || fontSize;
+                const runSt = {
+                  fontFamily: run.fontFamily || st.fontFamily,
+                  fontWeight: run.fontWeight != null ? run.fontWeight : st.fontWeight,
+                  letterSpacing: run.letterSpacing != null ? run.letterSpacing : st.letterSpacing,
+                };
+                const runFamilies = runSt.fontFamily
+                  ? [runSt.fontFamily, 'SF Pro', 'sans-serif', ...cjkOrder]
+                  : ['SF Pro', 'SF Pro Text', 'sans-serif', ...cjkOrder];
+                builder.pushStyle(
+                  new ck.TextStyle({
+                    color: skiaColor(ck, run.color || st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
+                    fontFamilies: runFamilies,
+                    fontSize: runSize,
+                    fontStyle: { weight: skiaFontWeight(ck, runSt.fontWeight) },
+                    ...layoutTextStyleExtras(runSt, runSize),
+                    ...(textFeatures ? { fontFeatures: textFeatures } : {}),
+                    heightMultiplier: heightMult,
+                    halfLeading: heightMult !== undefined,
+                  })
+                );
+                builder.addText(run.text || '');
+                builder.pop();
+              }
+            } else if (/[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(display)) {
+              const cjkRe = /[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+|[^\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]+/g;
+              let m;
+              while ((m = cjkRe.exec(display)) !== null) {
+                const seg = m[0];
+                if (/[\u3000-\u9fff\uac00-\ud7af\u3130-\u318f]/.test(seg[0])) {
+                  const explicitKern =
+                    typeof st.letterSpacing === 'number' && Number.isFinite(st.letterSpacing)
+                      ? st.letterSpacing
+                      : undefined;
+                  builder.pushStyle(
+                    new ck.TextStyle({
+                      color: skiaColor(ck, isPlaceholder ? '#8E8E93' : st.color || '#1C1C1E', [0.11, 0.11, 0.118, 1]),
+                      fontFamilies: baseFamilies,
+                      fontSize,
+                      fontStyle: { weight: skiaFontWeight(ck, st.fontWeight) },
+                      fontVariations: styleExtras.fontVariations,
+                      ...(explicitKern !== undefined ? { letterSpacing: explicitKern } : {}),
+                      ...(textFeatures ? { fontFeatures: textFeatures } : {}),
+                      heightMultiplier: heightMult,
+                      halfLeading: heightMult !== undefined,
+                    })
+                  );
+                  builder.addText(seg);
+                  builder.pop();
+                } else {
+                  builder.addText(seg);
+                }
+              }
+            } else {
+              builder.addText(display);
+            }
             paragraph = builder.build();
             paragraph.layout(innerW);
             paraH = paragraph.getHeight() || paraH;
-            yPos = node.type === 'TextInput' ? padT + Math.max(0, (innerH - paraH) / 2) : padT;
+            const isVerticallyCentered =
+              node.type === 'TextInput' || (node.props && node.props.textVerticalAlign === 'center');
+            yPos = isVerticallyCentered ? padT + Math.max(0, (innerH - paraH) / 2) : padT;
 
             if (isFocusedInput && !isPlaceholder && selEnd > selStart) {
               const sx = measureCaretOffset(paragraph, selStart);
@@ -2533,13 +3306,17 @@ function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
     if (children.length > 0) {
       if (st.overflow === 'hidden' || st.overflow === 'scroll') {
         skCanvas.save();
-        const clipRect = ck.LTRBRect(r.x, r.y, r.x + r.width, r.y + r.height);
-        if (radius > 0) {
-          const cr = Math.min(radius, r.width / 2, r.height / 2);
-          skCanvas.clipRRect(ck.RRectXY(clipRect, cr, cr), ck.ClipOp.Intersect, true);
-        } else {
-          skCanvas.clipRect(clipRect, ck.ClipOp.Intersect, true);
-        }
+        skiaClipRRectOrRect(
+          ck,
+          skCanvas,
+          r.x,
+          r.y,
+          r.width,
+          r.height,
+          radius,
+          st.cornerCurve,
+          st.maskedCorners ?? 15
+        );
         for (let i = 0; i < children.length; i++) {
           paintNodeSkia(ck, skCanvas, children[i], false, `${path}.${i}`, dt);
         }

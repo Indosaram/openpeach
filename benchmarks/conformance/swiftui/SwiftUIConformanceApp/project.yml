@@ -1,0 +1,49 @@
+name: SwiftUIConformanceApp
+options:
+  bundleIdPrefix: dev.openpeach.conformance
+  deploymentTarget:
+    iOS: "26.0"
+  xcodeVersion: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    DEVELOPMENT_TEAM: ""
+    GENERATE_INFOPLIST_FILE: "YES"
+targets:
+  SwiftUIConformanceApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: SwiftUI Conformance
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.openpeach.conformance.swiftui
+  SwiftUIConformanceUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: SwiftUIConformanceApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.openpeach.conformance.swiftui.uitests
+        TEST_TARGET_NAME: SwiftUIConformanceApp
+schemes:
+  SwiftUIConformanceApp:
+    build:
+      targets:
+        SwiftUIConformanceApp: all
+        SwiftUIConformanceUITests: [test]
+    test:
+      targets:
+        - SwiftUIConformanceUITests

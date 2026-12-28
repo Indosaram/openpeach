@@ -484,12 +484,154 @@ void testCanvasOpcmRenderingAndEdgeCases() {
   op_comp_destroy(comp);
 }
 
+void testLiquidGlassWireFieldsAndEdgeCases() {
+  int32_t st = OP_COMP_OK;
+  op_comp_handle_t comp = op_comp_create(200, 160, 1.0f, OP_COMP_BACKEND_CPU, &st);
+  CHECK(comp != nullptr && st == OP_COMP_OK, "Liquid Glass CPU compositor create");
+  if (!comp) return;
+
+  // Build scene: dark navy root (id=1), vivid cyan left half (id=2), Liquid Glass card (id=3)
+  CommitBuilder cb(1);
+  cb.addCreate(1, OP_KIND_ROOT);
+  cb.addSetRectLayer(1, 0, 0, 200, 160, 0.08, 0.14, 0.36, 1.0, 0.0);
+  cb.addCreate(2, OP_KIND_LAYER);
+  cb.addSetRectLayer(2, 0, 0, 100, 160, 0.0, 0.85, 0.95, 1.0, 0.0);
+  cb.addInsert(1, 2, 0);
+
+  cb.addCreate(3, OP_KIND_LAYER);
+  cb.addSetRectLayer(3, 20, 20, 160, 120, 0.0, 0.0, 0.0, 0.0, 20.0);
+  cb.beginRecord(OP_CODE_SET_LAYER);
+  cb.appendU32(3);
+  cb.appendU32(3);
+  cb.appendU16(OP_FIELD_BACKDROP_BLUR_SIGMA);
+  cb.appendU8(OP_VT_F64);
+  cb.appendU8(0);
+  cb.appendF64(18.0);
+  cb.appendU16(OP_FIELD_BACKDROP_TINT);
+  cb.appendU8(OP_VT_COLOR);
+  cb.appendU8(0);
+  cb.appendF64(1.0); cb.appendF64(1.0); cb.appendF64(1.0); cb.appendF64(0.16);
+  cb.appendU16(OP_FIELD_GLASS_SPECULAR_OPACITY);
+  cb.appendU8(OP_VT_F64);
+  cb.appendU8(0);
+  cb.appendF64(0.42);
+  cb.endRecord();
+  cb.addInsert(1, 3, 1);
+
+  auto buf = cb.finish();
+  CHECK(op_comp_commit_and_render(comp, buf.data(), buf.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK,
+        "Liquid Glass v1.2 wire fields commit_and_render must succeed");
+
+  std::vector<uint8_t> px(200u * 160u * 4u, 0);
+  CHECK(op_comp_read_pixels(comp, px.data(), px.size()) == OP_COMP_OK, "Liquid Glass read_pixels");
+
+  auto lumAt = [&](int x, int y) {
+    size_t idx = (static_cast<size_t>(y) * 200u + static_cast<size_t>(x)) * 4u;
+    return 0.2126 * px[idx] + 0.7152 * px[idx + 1] + 0.0722 * px[idx + 2];
+  };
+  // Over the right dark navy half (x=140), top of glass (y=24) must be brighter than mid (y=66)
+  // due to the 3-stop vertical specular sheen gradient, and bottom (y=136) brighter than mid.
+  const double topLum = lumAt(140, 24);
+  const double midLum = lumAt(140, 66);
+  const double botLum = lumAt(140, 136);
+  const double bgLum = lumAt(190, 80);
+  CHECK(topLum > midLum + 2.0, "Liquid Glass top specular sheen must brighten top over middle");
+  CHECK(botLum > midLum + 0.5, "Liquid Glass bottom specular stop must brighten bottom over middle");
+  CHECK(midLum > bgLum + 10.0, "Liquid Glass tint + blur must lift dark backdrop");
+
+  // Failure/edge case: sigma = 0 and negative sigma must be clean no-ops without crash or NaN dirty-rect
+  CHECK(op_comp_set_layer_backdrop_blur(comp, 3, 0.0, 1.0, 1.0, 1.0, 0.0) == OP_COMP_OK,
+        "sigma = 0 must succeed as clean no-op");
+  CHECK(op_comp_set_layer_backdrop_blur(comp, 3, -12.5, 1.0, 1.0, 1.0, 0.0) == OP_COMP_OK,
+        "negative sigma must succeed and clamp to 0");
+  CHECK(op_comp_set_layer_backdrop_blur(comp, 3, std::numeric_limits<double>::quiet_NaN(), 0, 0, 0, 0) ==
+            OP_COMP_ERR_INVALID_ARG,
+        "NaN sigma must be rejected with INVALID_ARG");
+  CHECK(op_comp_commit_and_render(comp, nullptr, 0, 0.016, OP_COMP_FLAG_NONE) == OP_COMP_OK,
+        "render after sigma <= 0 disable must succeed cleanly");
+
+  op_comp_stats_t stats{};
+  stats.struct_size = sizeof(stats);
+  CHECK(op_comp_get_stats(comp, &stats) == OP_COMP_OK, "get_stats after sigma <= 0");
+  CHECK(stats.surface_alloc_count == 1, "no spurious surface realloc after sigma <= 0");
+
+  op_comp_destroy(comp);
+}
+
+void testTypographyWeightsTrackingEllipsis() {
+  auto renderSingleWeight = [&](double uiFontWeight, const std::string& text, uint32_t lineBreak, uint32_t maxLines) {
+    int32_t st = 0;
+    op_comp_handle_t comp = op_comp_create(256, 96, 1.0f, OP_COMP_BACKEND_CPU, &st);
+    CHECK(st == OP_COMP_OK && comp != nullptr, "Typography CPU compositor created");
+    if (!comp) return uint64_t{0};
+
+    CommitBuilder cb(1);
+    cb.addCreate(1, OP_KIND_ROOT);
+    cb.addSetRectLayer(1, 0, 0, 256, 96, 1.0, 1.0, 1.0, 1.0, 0.0);
+    cb.addCreate(2, OP_KIND_TEXT);
+    cb.addSetRectLayer(2, 8, 8, 240, 80, 1.0, 1.0, 1.0, 0.0, 0.0);
+    cb.addInsert(1, 2, 0);
+    cb.beginRecord(OP_CODE_SET_CONTENT);
+    cb.appendU32(2);
+    cb.appendU32(OP_CONTENT_TEXT);
+    cb.appendU32(OP_TEXT_ALIGN_LEFT);
+    cb.appendU32(lineBreak);
+    cb.appendU32(maxLines);
+    cb.appendU32(1);  // run_count
+    cb.appendF64(0.0);
+    cb.appendF64(0.0);
+    cb.appendF64(0.0);
+    cb.appendF64(0.0);
+    cb.appendString(text);
+    cb.appendString("");  // system SF Pro
+    cb.appendF64(28.0);
+    cb.appendF64(uiFontWeight);
+    cb.appendU32(0);
+    cb.appendF64(0.0); cb.appendF64(0.0); cb.appendF64(0.0); cb.appendF64(1.0);
+    cb.appendF64(0.0);  // kern
+    cb.appendU32(0);
+    cb.appendU32(0);
+    cb.appendF64(0.0);
+    cb.endRecord();
+
+    auto bytes = cb.finish();
+    CHECK(op_comp_commit_and_render(comp, bytes.data(), bytes.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK,
+          "Typography text commit rendered");
+    std::vector<uint8_t> rgba(256u * 96u * 4u, 0);
+    CHECK(op_comp_read_pixels(comp, rgba.data(), rgba.size()) == OP_COMP_OK,
+          "Typography readback ok");
+    uint64_t darkInk = 0;
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+      if (rgba[i] < 200 || rgba[i + 1] < 200 || rgba[i + 2] < 200) {
+        darkInk += (255u - rgba[i]);
+      }
+    }
+    op_comp_destroy(comp);
+    return darkInk;
+  };
+
+  const uint64_t thinInk = renderSingleWeight(-0.6000000238418579, "OpenPeach", OP_LINE_BREAK_WORD_WRAP, 1);
+  const uint64_t semiboldInk = renderSingleWeight(0.30000001192092896, "OpenPeach", OP_LINE_BREAK_WORD_WRAP, 1);
+  CHECK(thinInk > 0, "Thin weight (-0.60 -> 200) renders visible ink");
+  CHECK(semiboldInk > thinInk, "Semibold weight (0.30 -> 600) has heavier ink than Thin (-0.60 -> 200)");
+
+  // Truncation ellipsis on constrained single line
+  const uint64_t truncInk = renderSingleWeight(
+      0.0,
+      "The quick brown fox jumps over the lazy dog near the riverbank and keeps going",
+      OP_LINE_BREAK_TRUNCATE_TAIL,
+      1);
+  CHECK(truncInk > 0, "Truncated single-line paragraph with ellipsis renders cleanly");
+}
+
 }  // namespace
 
 int main() {
   testPersistentSurface120Frames();
   testEdgeCasesAndCpuDeterminism();
   testCanvasOpcmRenderingAndEdgeCases();
+  testLiquidGlassWireFieldsAndEdgeCases();
+  testTypographyWeightsTrackingEllipsis();
   if (g_failures != 0) {
     std::cerr << "op_compositor_tests FAILED with " << g_failures << " failure(s)\n";
     return 1;

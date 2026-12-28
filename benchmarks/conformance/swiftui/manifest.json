@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "swiftui-conformance",
+  "framework": "swiftui",
+  "device": {
+    "name": "iPhone 17 Pro",
+    "deviceType": "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+    "runtime": "iOS 27.2 (27.2",
+    "width": 1206,
+    "height": 2622,
+    "scale": 3
+  },
+  "grading": {
+    "threshold": 12,
+    "maxDiffPercent": 0.5,
+    "ignoreTopPx": 0,
+    "ignoreBottomPx": 0
+  },
+  "screens": [
+    {
+      "id": "01-tabview-liquid-glass",
+      "title": "TabView Liquid Glass Pill",
+      "baselinePng": "captures/01-tabview-liquid-glass.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "647fa20f6202b003cb9fdb010ea5989824dc49fd8fd521d82830cb3abd96c4bd",
+      "interfaceStyle": "light",
+      "description": "Floating iOS 27.2 Liquid Glass TabView pill bar with active tab selection and content view."
+    },
+    {
+      "id": "02-navigation-stack-toolbar",
+      "title": "NavigationStack & Toolbar",
+      "baselinePng": "captures/02-navigation-stack-toolbar.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "9f8e39b17928f49dc05d45f9c18fdafe985cee08ec8cc16173e3131fc0d39e2b",
+      "interfaceStyle": "light",
+      "description": "NavigationStack with large title, toolbar action items, and Liquid Glass navigation chrome."
+    },
+    {
+      "id": "03-list-form-styles",
+      "title": "List & Form Styles",
+      "baselinePng": "captures/03-list-form-styles.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "545ff4820e17fd8880894273d212aa1d8b66233474aff46f3ae3b37d0201e07e",
+      "interfaceStyle": "light",
+      "description": "SwiftUI insetGrouped List and Form sections with headers, footers, badges, and row accessories."
+    },
+    {
+      "id": "04-buttons-styles-sizes",
+      "title": "Button Styles & Control Sizes",
+      "baselinePng": "captures/04-buttons-styles-sizes.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "1986a8ce0eb733336a179e271d71118f2209217eef89e098931b719abd77468c",
+      "interfaceStyle": "light",
+      "description": "SwiftUI Button styles (automatic, plain, bordered, borderedProminent, borderless, glass) across control sizes."
+    },
+    {
+      "id": "05-toggle-stepper",
+      "title": "Toggle & Stepper Controls",
+      "baselinePng": "captures/05-toggle-stepper.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "a0662aaa09f52c86c4c30e8e82993474be1ef61387131f60a7e87cc43485e3ee",
+      "interfaceStyle": "light",
+      "description": "SwiftUI Toggle switches (on/off/tinted) and Stepper controls at normal and boundary values."
+    },
+    {
+      "id": "06-slider-progress",
+      "title": "Slider & ProgressView",
+      "baselinePng": "captures/06-slider-progress.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "2bbcbcded02b2c4d5822c9096bac8a0a7a96b841cab4b13e4ed88a1f1a7dcdbe",
+      "interfaceStyle": "light",
+      "description": "SwiftUI Slider controls and determinate linear / circular ProgressView indicators."
+    },
+    {
+      "id": "07-picker-variants",
+      "title": "Picker Variants",
+      "baselinePng": "captures/07-picker-variants.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "3eed230bc08e9e7f6308576a8919306eff1750c7756349f923a98f9ddc85c46c",
+      "interfaceStyle": "light",
+      "description": "SwiftUI Picker segmented, menu, and inline variants with deterministic selections."
+    },
+    {
+      "id": "08-sheet-alert-presentations",
+      "title": "Sheet & Alert Presentations",
+      "baselinePng": "captures/08-sheet-alert-presentations.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "2f9e106ee0d94ecc4fb534804a532854baa0e85c2a466c7b06f7f9c6ce0ad102",
+      "interfaceStyle": "light",
+      "description": "Medium-detent sheet presentation with continuous squircle corners, drag indicator, and action buttons."
+    },
+    {
+      "id": "09-scrollview-safearea",
+      "title": "ScrollView & SafeArea Insets",
+      "baselinePng": "captures/09-scrollview-safearea.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "6286f9e6e087fa6ec6140951f27e4d320e70accad0f8774f0f5dd16463dd2781",
+      "interfaceStyle": "light",
+      "description": "ScrollView and GeometryReader reporting iPhone 17 Pro safeAreaInsets with safeAreaInset bars."
+    },
+    {
+      "id": "10-liquid-glass-materials",
+      "title": "Liquid Glass & Materials",
+      "baselinePng": "captures/10-liquid-glass-materials.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "a2974a37b7b3f5565f7d481c3ed4586999354bd2ebdf14c340007c3fc7af972b",
+      "interfaceStyle": "dark",
+      "description": "Liquid Glass .glassEffect() and system Material layers over a vibrant dark backdrop."
+    },
+    {
+      "id": "11-typography-weights-tracking",
+      "title": "Typography Weights & Tracking",
+      "baselinePng": "captures/11-typography-weights-tracking.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "409202ca6f05e972b3db25461d0ec0aed15e6e4d85651522e6215c52d48fa2aa",
+      "interfaceStyle": "light",
+      "description": "SF Pro Dynamic Type styles, non-linear UIFont.Weight ladder, optical tracking, and multi-run text."
+    },
+    {
+      "id": "12-cjk-korean-japanese",
+      "title": "CJK Korean & Japanese Typography",
+      "baselinePng": "captures/12-cjk-korean-japanese.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "cfb547b4ad8717f73995288598c28073209074ebf8f0838d59ff61564e507e8a",
+      "interfaceStyle": "light",
+      "description": "Korean Hangul and Japanese Kanji/Kana mixed typography, line wrapping, and weights."
+    },
+    {
+      "id": "13-sf-symbols-multicolor",
+      "title": "SF Symbols Multicolor & Rendering Modes",
+      "baselinePng": "captures/13-sf-symbols-multicolor.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "d4d88796bc20d622a7f5e498a537bcf0faea538e01df0237d8a494dacd39ba79",
+      "interfaceStyle": "dark",
+      "description": "SF Symbols grid rendered in monochrome, hierarchical, palette, and multicolor modes."
+    },
+    {
+      "id": "14-weather-composite",
+      "title": "Weather Composite (Chiyoda-ku)",
+      "baselinePng": "captures/14-weather-composite.png",
+      "width": 1206,
+      "height": 2622,
+      "scale": 3,
+      "sha256": "1fe0caa3a5de48d7d75d2971c26848a4faa95cbb2cd19ecbea8c3ce6dd481f5b",
+      "interfaceStyle": "dark",
+      "preferredLanguages": ["ja"],
+      "description": "Deterministic Chiyoda-ku Japanese weather composite screen (--weather-source fixture, ja_JP locale) with 7-day forecast and Liquid Glass tab bar."
+    }
+  ]
+}

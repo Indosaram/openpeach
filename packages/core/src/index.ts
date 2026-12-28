@@ -528,8 +528,15 @@ export type { CanvasKitPaths } from './package-paths.ts';
 export {
   SF_SYMBOL_VECTOR_PATHS,
   resolveSfSymbolPath,
+  resolveSfSymbolLayers,
 } from './sf-symbols.ts';
-export type { SfSymbolVectorSpec } from './sf-symbols.ts';
+export type {
+  SfSymbolLayerRole,
+  SfSymbolRenderingMode,
+  SfSymbolVectorLayer,
+  SfSymbolVectorSpec,
+  ResolvedSfSymbolLayer,
+} from './sf-symbols.ts';
 
 export {
   resolveDefaultFontEntries,
@@ -538,6 +545,14 @@ export {
   getCrossPlatformFontCalibration,
   loadDefaultFonts,
   attachSkiaFontProvider,
+  CJK_FONT_SPECS,
+  detectCjkScripts,
+  computeFontSha256,
+  verifyFontSha256,
+  resolveCjkFontCacheDir,
+  loadCachedCjkFontsSync,
+  ensureCjkFontsLoaded,
+  clearLoadedCjkFonts,
 } from './font-registry.ts';
 export type {
   SkiaFontProviderTarget,
@@ -548,6 +563,11 @@ export type {
   LoadedDefaultFont,
   LoadDefaultFontsResult,
   CrossPlatformFontCalibration,
+  CjkScriptId,
+  CjkFontSpec,
+  CjkScriptDetection,
+  EnsureCjkFontsOptions,
+  EnsureCjkFontsResult,
 } from './font-registry.ts';
 
 export {
@@ -616,6 +636,41 @@ export type {
   PreviewManifestEntry,
   PreviewManifestV1,
 } from './preview-manifest.ts';
+
+export {
+  LOCATION_HOST_CHANNEL,
+  WEATHER_HOST_CHANNEL,
+  LOCATION_WEATHER_CONTRACT_VERSION,
+  LOCATION_PRESETS,
+  DEFAULT_WEATHER_FIXTURES,
+  validateCoordinates,
+  findNearestLocationPreset,
+  resolveDeterministicPlacemark,
+  createLocationWeatherBridge,
+  createMockBusLocationWeatherBridge,
+} from './location-weather-bridge.ts';
+export type {
+  LocationAuthorizationStatus,
+  LocationPresetId,
+  DeterministicPlacemarkPayload,
+  LocationPresetDefinition,
+  WeatherCurrentFixture,
+  WeatherHourFixture,
+  WeatherDayFixture,
+  WeatherAttributionFixture,
+  WeatherFixturePayload,
+  LocationCoordinateValidationResult,
+  LocationQueryRequest,
+  LocationQuerySuccessResponse,
+  LocationWeatherErrorResponse,
+  LocationQueryResponse,
+  WeatherQueryRequest,
+  WeatherQuerySuccessResponse,
+  WeatherQueryResponse,
+  SwiftWasmLocationWeatherBridge,
+  LocationWeatherBridgeOptions,
+  MockBridgeBusLocationAdapter,
+} from './location-weather-bridge.ts';
 
 
 

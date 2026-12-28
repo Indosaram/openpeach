@@ -215,11 +215,6 @@ private final class LifecycleViewController: UIViewController {
         super.init()
     }
 
-    required init() {
-        self.tagName = "vc"
-        super.init()
-    }
-
     override func loadView() {
         events.append("\(tagName):loadView")
         view = RecordingView(frame: UIScreen.main.bounds)

@@ -24,12 +24,14 @@ import {
   installSkiaTextMeasurer,
   renderSceneWithSkia,
   resolveDevicePreset,
+  type LayoutNode,
   type SceneNodeInput,
 } from '../../core/src/index';
-import { buildDeviceChromeOverlay } from '../../core/src/ios-chrome';
-import { CommitApplyError, SceneCommitApplier } from '../../core/src/scene-commit';
+import { buildDeviceChromeOverlay, resolveSFSymbolPath } from '../../core/src/ios-chrome';
+import { CommitApplyError, SceneCommitApplier, type ResolvedImage } from '../../core/src/scene-commit';
 import {
   CommitFormatError,
+  OP_IMAGE_INFO,
   OP_SCREEN_METRICS,
   OP_STATUS,
   OP_STYLE,
@@ -37,12 +39,17 @@ import {
   screenMetricsFromDevicePreset,
   writeScreenMetrics,
 } from '../../core/src/scene-commit-format';
+import { resolveSfSymbolPath } from '../../core/src/sf-symbols';
+import { measureSfSymbolWithAppKit } from '../../core/src/ffi';
+import { getPreferredLanguages, setPreferredLanguages } from '../../core/src/skia-text-measurer';
 import { createTextMeasureImport } from '../../core/src/swift-host-text';
 import { compareRgbaBuffers } from './pixel-diff';
 import { decodePngToRgba, encodeRgbaToPng, type DecodedRgbaImage } from './simctl-oracle';
 
 export const DEFAULT_CONFORMANCE_THRESHOLD = 12;
 export const DEFAULT_CONFORMANCE_MAX_DIFF_PERCENT = 1.0;
+export const DEFAULT_SWIFTUI_CONFORMANCE_MAX_DIFF_PERCENT = 0.5;
+export const DEFAULT_CROSS_BACKEND_MAX_DIFF_PERCENT = 1.0;
 
 export interface ConformanceScreenSpec {
   id: string;
@@ -53,6 +60,7 @@ export interface ConformanceScreenSpec {
   scale: number;
   sha256: string;
   interfaceStyle?: 'light' | 'dark';
+  preferredLanguages?: string[];
   description?: string;
 }
 
@@ -672,11 +680,15 @@ export async function gradeConformanceSuite(
 }
 
 // =============================================================================
-// Real End-to-End UIKit Conformance Pipeline (OpenPeachSDK SwiftWasm ->
-// CATransaction.flush() -> op_commit -> SceneCommitApplier -> SkiaRenderer)
+// Real End-to-End Conformance Pipeline (UIKit & SwiftUI via OpenPeachSDK
+// SwiftWasm -> CATransaction.flush() -> op_commit -> SceneCommitApplier ->
+// SkiaRenderer)
 // =============================================================================
 
+export type ConformanceAppFramework = 'uikit' | 'swiftui';
+
 const UIKIT_CONFORMANCE_TARGET_NAME = 'UIKitConformanceWasm';
+const SWIFTUI_CONFORMANCE_TARGET_NAME = 'SwiftUIConformanceWasm';
 const DEFAULT_SWIFT_WASM_SDK = 'swift-6.4.3-RELEASE_wasm';
 
 const UIKIT_CONFORMANCE_SDK_PRODUCTS = [
@@ -688,33 +700,87 @@ const UIKIT_CONFORMANCE_SDK_PRODUCTS = [
   'UIKit',
 ] as const;
 
-export interface BuildUIKitConformanceWasmOptions {
+const SWIFTUI_CONFORMANCE_SDK_PRODUCTS = [
+  'OpenPeachCommit',
+  'OpenPeachFoundation',
+  'OpenPeachObservation',
+  'CoreGraphics',
+  'QuartzCore',
+  'CoreText',
+  'UIKit',
+  'SwiftUI',
+  'CoreLocation',
+  'WeatherKit',
+  'Combine',
+] as const;
+
+export const CONFORMANCE_SDK_PRODUCTS: Record<ConformanceAppFramework, readonly string[]> = {
+  uikit: UIKIT_CONFORMANCE_SDK_PRODUCTS,
+  swiftui: SWIFTUI_CONFORMANCE_SDK_PRODUCTS,
+};
+
+export function resolveConformanceMaxDiffPercent(
+  framework: ConformanceAppFramework,
+  manifestMaxDiffPercent?: number,
+  explicitMaxDiffPercent?: number
+): number {
+  if (explicitMaxDiffPercent !== undefined) {
+    return explicitMaxDiffPercent;
+  }
+  if (framework === 'swiftui') {
+    const isNativeMacSkia =
+      process.platform === 'darwin' && process.env.OPENPEACH_DISABLE_SYSTEM_FONTS !== '1';
+    if (!isNativeMacSkia) {
+      return DEFAULT_CROSS_BACKEND_MAX_DIFF_PERCENT;
+    }
+    return manifestMaxDiffPercent ?? DEFAULT_SWIFTUI_CONFORMANCE_MAX_DIFF_PERCENT;
+  }
+  return manifestMaxDiffPercent ?? DEFAULT_CONFORMANCE_MAX_DIFF_PERCENT;
+}
+
+export interface BuildConformanceWasmOptions {
+  framework?: ConformanceAppFramework;
   repoRoot?: string;
   appSourcesDir?: string;
+  targetName?: string;
+  sdkProducts?: readonly string[];
   swiftSdk?: string;
   forceRebuild?: boolean;
 }
 
-export interface BuildUIKitConformanceWasmResult {
+export type BuildUIKitConformanceWasmOptions = Omit<BuildConformanceWasmOptions, 'framework'>;
+export type BuildSwiftUIConformanceWasmOptions = Omit<BuildConformanceWasmOptions, 'framework'>;
+
+export interface BuildConformanceWasmResult {
   wasmPath: string;
   wasmBytes: Uint8Array;
   cacheHit: boolean;
   sourceHash: string;
 }
 
-export interface RenderUIKitConformanceScreenOptions {
+export type BuildUIKitConformanceWasmResult = BuildConformanceWasmResult;
+export type BuildSwiftUIConformanceWasmResult = BuildConformanceWasmResult;
+
+export interface RenderConformanceScreenOptions {
   wasmBytes: Uint8Array;
   screenId: string;
   interfaceStyle?: 'light' | 'dark';
+  preferredLanguages?: string[];
   width?: number;
   height?: number;
   scale?: number;
   includeDeviceChrome?: boolean;
   includeCutout?: boolean;
   outPngPath?: string;
+  extraArgs?: string[];
+  extraEnv?: Record<string, string>;
+  targetName?: string;
 }
 
-export interface RenderUIKitConformanceScreenResult {
+export type RenderUIKitConformanceScreenOptions = RenderConformanceScreenOptions;
+export type RenderSwiftUIConformanceScreenOptions = RenderConformanceScreenOptions;
+
+export interface RenderConformanceScreenResult {
   screenId: string;
   width: number;
   height: number;
@@ -722,18 +788,36 @@ export interface RenderUIKitConformanceScreenResult {
   png: Uint8Array;
   commitCount: number;
   layerCount: number;
+  layout: LayoutNode;
   outPngPath?: string;
 }
 
-export interface RunUIKitConformanceSuiteOptions {
+export type RenderUIKitConformanceScreenResult = RenderConformanceScreenResult;
+export type RenderSwiftUIConformanceScreenResult = RenderConformanceScreenResult;
+
+export interface RunConformanceSuiteOptions {
+  framework?: ConformanceAppFramework;
   repoRoot?: string;
   suiteDir?: string;
+  appSourcesDir?: string;
   evidenceDir?: string;
+  diffHeatmapDir?: string;
+  summaryOutPath?: string;
   screenIds?: string[];
+  threshold?: number;
+  maxDiffPercent?: number;
+  ignoreTopPx?: number;
+  ignoreBottomPx?: number;
   forceRebuild?: boolean;
   includeDeviceChrome?: boolean;
   includeCutout?: boolean;
+  extraArgs?: string[];
+  extraEnv?: Record<string, string>;
+  wasmBytes?: Uint8Array;
 }
+
+export type RunUIKitConformanceSuiteOptions = Omit<RunConformanceSuiteOptions, 'framework'>;
+export type RunSwiftUIConformanceSuiteOptions = Omit<RunConformanceSuiteOptions, 'framework'>;
 
 function resolveSwiftExecutablePath(): string {
   const envSwift = process.env.OPENPEACH_SWIFT_BIN;
@@ -787,15 +871,46 @@ function writeIfChanged(filePath: string, content: string | Uint8Array): void {
   writeFileSync(filePath, content);
 }
 
-function syncDirectorySwiftFiles(srcDir: string, dstDir: string): void {
+function syncDirectorySwiftFiles(
+  srcDir: string,
+  dstDir: string,
+  framework: ConformanceAppFramework = 'uikit'
+): void {
   mkdirSync(dstDir, { recursive: true });
   const srcFiles = collectFilesSorted(srcDir, ['.swift']);
+  let sceneDelegateClass: string | null = null;
+  if (framework === 'uikit') {
+    for (const src of srcFiles) {
+      const text = readFileSync(src, 'utf8');
+      const m = text.match(
+        /\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\b(?:UIWindowSceneDelegate|UISceneDelegate)\b/
+      );
+      if (m) {
+        sceneDelegateClass = m[1]!;
+        break;
+      }
+    }
+  }
   const expected = new Set<string>();
   for (const src of srcFiles) {
     const rel = relative(srcDir, src);
     const dst = join(dstDir, rel);
     expected.add(dst);
-    writeIfChanged(dst, readFileSync(src));
+    let content: Buffer | string = readFileSync(src);
+    if (framework === 'uikit') {
+      const text = content.toString('utf8');
+      const delegateMatch = text.match(
+        /@main\s+(?:final\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\bUIApplicationDelegate\b/
+      );
+      if (delegateMatch) {
+        const delegateClass = delegateMatch[1]!;
+        const sceneArg = sceneDelegateClass ? `, sceneDelegate: ${sceneDelegateClass}()` : '';
+        content =
+          text.replace(/@main\b/, '/* @main */') +
+          `\n@main\n@MainActor\nenum _OpenPeachUIApplicationMainEntry {\n    static func main() {\n        _ = UIApplicationMain(${delegateClass}()${sceneArg})\n    }\n}\n`;
+      }
+    }
+    writeIfChanged(dst, content);
   }
   for (const existing of collectFilesSorted(dstDir, ['.swift'])) {
     if (!expected.has(existing)) {
@@ -805,27 +920,37 @@ function syncDirectorySwiftFiles(srcDir: string, dstDir: string): void {
 }
 
 /**
- * Compiles the unmodified `benchmarks/conformance/uikit/UIKitConformanceApp/Sources`
- * against the local `swift/OpenPeachSDK` package into a real SwiftWasm executable
- * with SHA-256 incremental caching.
+ * Compiles an unmodified conformance app (`uikit` or `swiftui`) against the
+ * local `swift/OpenPeachSDK` package into a real SwiftWasm executable with
+ * SHA-256 incremental caching.
  */
-export function buildUIKitConformanceWasm(
-  options: BuildUIKitConformanceWasmOptions = {}
-): BuildUIKitConformanceWasmResult {
+export function buildConformanceWasm(
+  options: BuildConformanceWasmOptions = {}
+): BuildConformanceWasmResult {
+  const framework: ConformanceAppFramework = options.framework ?? 'uikit';
   const repoRoot = resolve(options.repoRoot ?? resolve(import.meta.dir, '../../..'));
-  const appSourcesDir = resolve(
-    options.appSourcesDir ?? resolve(repoRoot, 'benchmarks/conformance/uikit/UIKitConformanceApp/Sources')
-  );
+  const defaultAppSourcesRel =
+    framework === 'swiftui'
+      ? 'benchmarks/conformance/swiftui/SwiftUIConformanceApp/Sources'
+      : 'benchmarks/conformance/uikit/UIKitConformanceApp/Sources';
+  const appSourcesDir = resolve(options.appSourcesDir ?? resolve(repoRoot, defaultAppSourcesRel));
+  const targetName =
+    options.targetName ??
+    (framework === 'swiftui' ? SWIFTUI_CONFORMANCE_TARGET_NAME : UIKIT_CONFORMANCE_TARGET_NAME);
+  const sdkProducts = options.sdkProducts ?? CONFORMANCE_SDK_PRODUCTS[framework];
   const sdkPackageDir = resolve(repoRoot, 'swift/OpenPeachSDK');
   const swiftSdk = options.swiftSdk ?? DEFAULT_SWIFT_WASM_SDK;
 
-  const pkgDir = resolve(repoRoot, '.build/uikit-conformance-wasm');
-  const cachedWasmPath = join(pkgDir, `${UIKIT_CONFORMANCE_TARGET_NAME}.cached.wasm`);
-  const cachedHashPath = join(pkgDir, `${UIKIT_CONFORMANCE_TARGET_NAME}.cached.sha256`);
+  const pkgDir = resolve(
+    repoRoot,
+    framework === 'swiftui' ? '.build/swiftui-conformance-wasm' : '.build/uikit-conformance-wasm'
+  );
+  const cachedWasmPath = join(pkgDir, `${targetName}.cached.wasm`);
+  const cachedHashPath = join(pkgDir, `${targetName}.cached.sha256`);
 
   const sourceHash = computeTreeHash(
     [appSourcesDir, join(sdkPackageDir, 'Sources')],
-    `uikit-conformance-v1|${swiftSdk}\n`
+    `${framework}-conformance-v1|${targetName}|${swiftSdk}|${sdkProducts.join(',')}\n`
   );
 
   if (
@@ -842,12 +967,12 @@ export function buildUIKitConformanceWasm(
     };
   }
 
-  const targetSourcesDir = join(pkgDir, 'Sources', UIKIT_CONFORMANCE_TARGET_NAME);
-  syncDirectorySwiftFiles(appSourcesDir, targetSourcesDir);
+  const targetSourcesDir = join(pkgDir, 'Sources', targetName);
+  syncDirectorySwiftFiles(appSourcesDir, targetSourcesDir, framework);
 
-  const sdkDeps = UIKIT_CONFORMANCE_SDK_PRODUCTS.map(
-    (prod) => `.product(name: "${prod}", package: "OpenPeachSDK")`
-  ).join(', ');
+  const sdkDeps = sdkProducts
+    .map((prod) => `.product(name: "${prod}", package: "OpenPeachSDK")`)
+    .join(', ');
   const exportFlags = Object.keys(OP_WASM_EXPORTS)
     .map((sym) => `                        "-Xlinker", "--export-if-defined=${sym}",`)
     .join('\n');
@@ -856,16 +981,16 @@ export function buildUIKitConformanceWasm(
 import PackageDescription
 
 let package = Package(
-    name: "${UIKIT_CONFORMANCE_TARGET_NAME}",
+    name: "${targetName}",
     products: [
-        .executable(name: "${UIKIT_CONFORMANCE_TARGET_NAME}", targets: ["${UIKIT_CONFORMANCE_TARGET_NAME}"]),
+        .executable(name: "${targetName}", targets: ["${targetName}"]),
     ],
     dependencies: [
         .package(path: "${sdkPackageDir.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"),
     ],
     targets: [
         .executableTarget(
-            name: "${UIKIT_CONFORMANCE_TARGET_NAME}",
+            name: "${targetName}",
             dependencies: [${sdkDeps}],
             swiftSettings: [
                 .swiftLanguageMode(.v5),
@@ -913,7 +1038,7 @@ ${exportFlags}
     const stderr = buildProc.stderr.toString();
     const stdout = buildProc.stdout.toString();
     throw new Error(
-      `buildUIKitConformanceWasm failed (exit ${buildProc.exitCode}):\n${stderr || stdout}`
+      `buildConformanceWasm(${framework}/${targetName}) failed (exit ${buildProc.exitCode}):\n${stderr || stdout}`
     );
   }
 
@@ -936,14 +1061,11 @@ ${exportFlags}
     }
   );
   const binDir = binPathProc.stdout.toString().trim();
-  const candidates = [
-    join(binDir, `${UIKIT_CONFORMANCE_TARGET_NAME}.wasm`),
-    join(binDir, UIKIT_CONFORMANCE_TARGET_NAME),
-  ];
+  const candidates = [join(binDir, `${targetName}.wasm`), join(binDir, targetName)];
   const builtWasmPath = candidates.find((p) => existsSync(p));
   if (!builtWasmPath) {
     throw new Error(
-      `buildUIKitConformanceWasm: could not locate compiled wasm in ${binDir} (checked ${candidates.join(', ')})`
+      `buildConformanceWasm(${framework}/${targetName}): could not locate compiled wasm in ${binDir} (checked ${candidates.join(', ')})`
     );
   }
 
@@ -960,13 +1082,36 @@ ${exportFlags}
 }
 
 /**
- * Instantiates the compiled UIKitConformanceApp SwiftWasm binary for a single screen,
- * drives `_start()` -> `AppDelegate.main()` -> `SceneDelegate` -> `CATransaction.flush()` ->
- * `op_commit` -> `SceneCommitApplier`, and renders the resulting scene tree through `SkiaRenderer`.
+ * Compiles the unmodified `benchmarks/conformance/uikit/UIKitConformanceApp/Sources`
+ * against the local `swift/OpenPeachSDK` package into a real SwiftWasm executable
+ * with SHA-256 incremental caching.
  */
-export async function renderUIKitConformanceScreen(
-  options: RenderUIKitConformanceScreenOptions
-): Promise<RenderUIKitConformanceScreenResult> {
+export function buildUIKitConformanceWasm(
+  options: BuildUIKitConformanceWasmOptions = {}
+): BuildUIKitConformanceWasmResult {
+  return buildConformanceWasm({ ...options, framework: 'uikit' });
+}
+
+/**
+ * Compiles the unmodified `benchmarks/conformance/swiftui/SwiftUIConformanceApp/Sources`
+ * against the local `swift/OpenPeachSDK` package into a real SwiftWasm executable
+ * with SHA-256 incremental caching.
+ */
+export function buildSwiftUIConformanceWasm(
+  options: BuildSwiftUIConformanceWasmOptions = {}
+): BuildSwiftUIConformanceWasmResult {
+  return buildConformanceWasm({ ...options, framework: 'swiftui' });
+}
+
+/**
+ * Instantiates a compiled conformance SwiftWasm binary (`UIKit` or `SwiftUI`)
+ * for a single screen, drives `_start()` -> `CATransaction.flush()` ->
+ * `op_commit` -> `SceneCommitApplier`, and renders the resulting scene tree
+ * through `SkiaRenderer`.
+ */
+export async function renderConformanceScreen(
+  options: RenderConformanceScreenOptions
+): Promise<RenderConformanceScreenResult> {
   const preset = resolveDevicePreset('iphone-17-pro');
   const scale = options.scale ?? preset.scale;
   const physicalWidth = options.width ?? Math.round(preset.width * scale);
@@ -976,6 +1121,7 @@ export async function renderUIKitConformanceScreen(
   const interfaceStyle = options.interfaceStyle ?? 'light';
   const includeDeviceChrome = options.includeDeviceChrome ?? true;
   const includeCutout = options.includeCutout ?? false;
+  const targetLabel = options.targetName ?? 'ConformanceWasm';
 
   const forcedSystemFonts =
     process.platform === 'darwin' && process.env.OPENPEACH_USE_SYSTEM_FONTS === undefined;
@@ -983,14 +1129,34 @@ export async function renderUIKitConformanceScreen(
     process.env.OPENPEACH_USE_SYSTEM_FONTS = '1';
   }
 
+  const resolvedLanguages: string[] = [...(options.preferredLanguages ?? [])];
+  if (resolvedLanguages.length === 0 && Array.isArray(options.extraArgs)) {
+    for (let i = 0; i < options.extraArgs.length - 1; i++) {
+      const flag = options.extraArgs[i];
+      const val = options.extraArgs[i + 1] ?? '';
+      if (flag === '-AppleLanguages') {
+        const cleaned = val.replace(/[()"\s]/g, '');
+        for (const lang of cleaned.split(',')) {
+          if (lang) resolvedLanguages.push(lang);
+        }
+      } else if (flag === '-AppleLocale' && resolvedLanguages.length === 0 && val) {
+        const lang = val.split(/[_-]/)[0];
+        if (lang) resolvedLanguages.push(lang);
+      }
+    }
+  }
+  const prevPreferredLanguages = [...getPreferredLanguages()];
+  setPreferredLanguages(resolvedLanguages);
+
   const restoreMeasurer = await installSkiaTextMeasurer();
   try {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
-    const argv = ['openpeach_app.wasm', '--screen', options.screenId];
+    const argv = ['openpeach_app.wasm', '--screen', options.screenId, ...(options.extraArgs ?? [])];
     const envVars = [
       'OPENPEACH_RUNTIME=swiftwasm',
       `CONFORMANCE_SCREEN=${options.screenId}`,
+      ...Object.entries(options.extraEnv ?? {}).map(([k, v]) => `${k}=${v}`),
     ];
 
     let memory!: WebAssembly.Memory;
@@ -1084,7 +1250,7 @@ export async function renderUIKitConformanceScreen(
       },
       proc_exit(code: number) {
         if (code !== 0) {
-          throw new Error(`UIKitConformanceWasm(${options.screenId}) exited with code ${code}`);
+          throw new Error(`${targetLabel}(${options.screenId}) exited with code ${code}`);
         }
       },
     };
@@ -1095,7 +1261,12 @@ export async function renderUIKitConformanceScreen(
       },
     });
 
-    const applier = new SceneCommitApplier();
+    const imageIdsByName = new Map<string, { id: number; width: number; height: number; scale: number }>();
+    const resolvedImagesById = new Map<number, ResolvedImage>();
+    let nextImageId = 1;
+    const applier = new SceneCommitApplier({
+      resolveImage: (imageId) => resolvedImagesById.get(imageId),
+    });
     let commitCount = 0;
     const textMeasureImport = createTextMeasureImport({
       memory: () => memory.buffer,
@@ -1139,8 +1310,49 @@ export async function renderUIKitConformanceScreen(
       op_frame_clock(): number {
         return OP_STATUS.UNAVAILABLE;
       },
-      op_image_info(): number {
-        return OP_STATUS.NOT_FOUND;
+      op_image_info(namePtr: number, nameLength: number, outPtr: number): number {
+        if (!memory) return OP_STATUS.UNAVAILABLE;
+        const bufLen = memory.buffer.byteLength;
+        if (
+          namePtr < 0 ||
+          nameLength < 0 ||
+          namePtr + nameLength > bufLen ||
+          outPtr < 0 ||
+          outPtr + OP_IMAGE_INFO.SIZE > bufLen
+        ) {
+          return OP_STATUS.INVALID;
+        }
+        const name = decoder.decode(getU8().subarray(namePtr, namePtr + nameLength));
+        let cached = imageIdsByName.get(name);
+        if (!cached) {
+          if (name.startsWith('sf:')) {
+            const sym = name.slice(3);
+            const svgPath = resolveSfSymbolPath(sym)?.path ?? resolveSFSymbolPath(sym);
+            if (!svgPath && process.platform !== 'darwin') return OP_STATUS.NOT_FOUND;
+            const id = nextImageId++;
+            const measured =
+              process.platform === 'darwin' &&
+              process.env.OPENPEACH_DISABLE_SYSTEM_FONTS !== '1' &&
+              process.env.OPENPEACH_DISABLE_CORETEXT !== '1'
+                ? measureSfSymbolWithAppKit(sym, 17)
+                : null;
+            cached = {
+              id,
+              width: measured ? measured.width : 18,
+              height: measured ? measured.height : 18,
+              scale: 1,
+            };
+            imageIdsByName.set(name, cached);
+            resolvedImagesById.set(id, { ...(svgPath ? { svgPath } : {}), sfSymbol: sym });
+          } else {
+            return OP_STATUS.NOT_FOUND;
+          }
+        }
+        const dv = getView();
+        dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_WIDTH, cached.width, true);
+        dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_HEIGHT, cached.height, true);
+        dv.setFloat64(outPtr + OP_IMAGE_INFO.OFFSET_SCALE, cached.scale, true);
+        return cached.id;
       },
       op_font_register(): number {
         return OP_STATUS.UNAVAILABLE;
@@ -1179,7 +1391,7 @@ export async function renderUIKitConformanceScreen(
     const appScene = applier.toSceneInput();
     if (!appScene) {
       throw new Error(
-        `renderUIKitConformanceScreen(${options.screenId}): Wasm app committed empty scene tree (commits=${commitCount})`
+        `renderConformanceScreen(${targetLabel}/${options.screenId}): Wasm app committed empty scene tree (commits=${commitCount})`
       );
     }
 
@@ -1232,37 +1444,94 @@ export async function renderUIKitConformanceScreen(
       png: rendered.png,
       commitCount,
       layerCount: applier.layerCount,
+      layout,
       outPngPath: options.outPngPath,
     };
   } finally {
     restoreMeasurer();
+    setPreferredLanguages(prevPreferredLanguages);
     if (forcedSystemFonts) {
       delete process.env.OPENPEACH_USE_SYSTEM_FONTS;
     }
   }
 }
 
+export async function renderUIKitConformanceScreen(
+  options: RenderUIKitConformanceScreenOptions
+): Promise<RenderUIKitConformanceScreenResult> {
+  return renderConformanceScreen({
+    ...options,
+    targetName: options.targetName ?? UIKIT_CONFORMANCE_TARGET_NAME,
+  });
+}
+
+export async function renderSwiftUIConformanceScreen(
+  options: RenderSwiftUIConformanceScreenOptions
+): Promise<RenderSwiftUIConformanceScreenResult> {
+  return renderConformanceScreen({
+    ...options,
+    targetName: options.targetName ?? SWIFTUI_CONFORMANCE_TARGET_NAME,
+    extraArgs: options.extraArgs ?? ['--weather-source', 'fixture'],
+  });
+}
+
 /**
- * End-to-end UIKit Conformance runner: compiles `UIKitConformanceApp` to SwiftWasm,
- * executes all 8 screens through `OpenPeachSDK` -> `CATransaction.flush()` -> `op_commit` ->
- * `SceneCommitApplier` -> `SkiaRenderer`, writes renders + diff PNGs + `uikit-summary.json`,
- * and returns the graded summary.
+ * End-to-end conformance runner supporting both `uikit` and `swiftui` suites:
+ * compiles the conformance app to SwiftWasm, executes every selected screen
+ * through `OpenPeachSDK` -> `CATransaction.flush()` -> `op_commit` ->
+ * `SceneCommitApplier` -> `SkiaRenderer`, writes renders + diff heatmap PNGs +
+ * structured JSON summary report, and returns the graded summary.
  */
-export async function runUIKitConformanceSuite(
-  options: RunUIKitConformanceSuiteOptions = {}
+export async function runConformanceSuite(
+  options: RunConformanceSuiteOptions = {}
 ): Promise<ConformanceSuiteSummary> {
   const repoRoot = resolve(options.repoRoot ?? resolve(import.meta.dir, '../../..'));
-  const suiteDir = resolve(options.suiteDir ?? resolve(repoRoot, 'benchmarks/conformance/uikit'));
-  const evidenceDir = resolve(options.evidenceDir ?? resolve(repoRoot, '.omo/evidence/conformance'));
-  const rendersDir = join(evidenceDir, 'renders');
-  const diffsDir = join(evidenceDir, 'diffs');
-  const summaryOutPath = join(evidenceDir, 'uikit-summary.json');
-
+  const inferredFramework: ConformanceAppFramework =
+    options.framework ??
+    (options.suiteDir && options.suiteDir.includes('swiftui') ? 'swiftui' : 'uikit');
+  const suiteDir = resolve(
+    options.suiteDir ??
+      resolve(
+        repoRoot,
+        inferredFramework === 'swiftui'
+          ? 'benchmarks/conformance/swiftui'
+          : 'benchmarks/conformance/uikit'
+      )
+  );
   const manifest = await loadConformanceManifest(suiteDir);
-  const built = buildUIKitConformanceWasm({
-    repoRoot,
-    forceRebuild: options.forceRebuild,
-  });
+  const framework: ConformanceAppFramework =
+    options.framework ?? (manifest.framework === 'swiftui' ? 'swiftui' : 'uikit');
+
+  const defaultEvidenceDir =
+    framework === 'swiftui'
+      ? resolve(repoRoot, '.omo/evidence/simulator-pixel-perfect-parity/tdd-baseline')
+      : resolve(repoRoot, '.omo/evidence/conformance');
+  const evidenceDir = resolve(options.evidenceDir ?? defaultEvidenceDir);
+  const rendersDir = join(evidenceDir, 'renders');
+  const diffsDir = resolve(options.diffHeatmapDir ?? join(evidenceDir, 'diffs'));
+  const summaryOutPath = resolve(
+    options.summaryOutPath ?? join(evidenceDir, `${framework}-summary.json`)
+  );
+
+  const maxDiffPercent = resolveConformanceMaxDiffPercent(
+    framework,
+    manifest.grading?.maxDiffPercent,
+    options.maxDiffPercent
+  );
+
+  const wasmBytes =
+    options.wasmBytes ??
+    buildConformanceWasm({
+      framework,
+      repoRoot,
+      appSourcesDir: options.appSourcesDir,
+      forceRebuild: options.forceRebuild,
+    }).wasmBytes;
+
+  const targetName =
+    framework === 'swiftui' ? SWIFTUI_CONFORMANCE_TARGET_NAME : UIKIT_CONFORMANCE_TARGET_NAME;
+  const extraArgs =
+    options.extraArgs ?? (framework === 'swiftui' ? ['--weather-source', 'fixture'] : undefined);
 
   const selectedScreens = options.screenIds
     ? manifest.screens.filter((s) => options.screenIds!.includes(s.id))
@@ -1271,16 +1540,20 @@ export async function runUIKitConformanceSuite(
   const actuals: ConformanceActualInput[] = [];
   for (const screen of selectedScreens) {
     const outPngPath = join(rendersDir, `${screen.id}.png`);
-    const rendered = await renderUIKitConformanceScreen({
-      wasmBytes: built.wasmBytes,
+    const rendered = await renderConformanceScreen({
+      wasmBytes,
       screenId: screen.id,
       interfaceStyle: screen.interfaceStyle ?? 'light',
+      preferredLanguages: screen.preferredLanguages,
       width: screen.width,
       height: screen.height,
       scale: screen.scale,
       includeDeviceChrome: options.includeDeviceChrome ?? true,
       includeCutout: options.includeCutout ?? false,
       outPngPath,
+      extraArgs,
+      extraEnv: options.extraEnv,
+      targetName,
     });
     actuals.push({
       screenId: screen.id,
@@ -1295,7 +1568,36 @@ export async function runUIKitConformanceSuite(
     suiteDir,
     actuals,
     screenIds: options.screenIds,
+    threshold: options.threshold,
+    maxDiffPercent,
+    ignoreTopPx: options.ignoreTopPx,
+    ignoreBottomPx: options.ignoreBottomPx,
     diffHeatmapDir: diffsDir,
     summaryOutPath,
   });
+}
+
+/**
+ * End-to-end UIKit Conformance runner: compiles `UIKitConformanceApp` to SwiftWasm,
+ * executes all 8 screens through `OpenPeachSDK` -> `CATransaction.flush()` -> `op_commit` ->
+ * `SceneCommitApplier` -> `SkiaRenderer`, writes renders + diff PNGs + `uikit-summary.json`,
+ * and returns the graded summary.
+ */
+export async function runUIKitConformanceSuite(
+  options: RunUIKitConformanceSuiteOptions = {}
+): Promise<ConformanceSuiteSummary> {
+  return runConformanceSuite({ ...options, framework: 'uikit' });
+}
+
+/**
+ * End-to-end SwiftUI Conformance runner: compiles `SwiftUIConformanceApp` to SwiftWasm
+ * linking `SwiftUI`, `UIKit`, `CoreLocation`, `WeatherKit`, `Combine`, and `OpenPeachObservation`,
+ * executes all 14 screens, writes renders + diff heatmaps + JSON summary report under
+ * `.omo/evidence/simulator-pixel-perfect-parity/` (or configured `evidenceDir`), and returns
+ * the graded summary (`0.5%` bar on macOS native Skia; `1.0%` cross-backend).
+ */
+export async function runSwiftUIConformanceSuite(
+  options: RunSwiftUIConformanceSuiteOptions = {}
+): Promise<ConformanceSuiteSummary> {
+  return runConformanceSuite({ ...options, framework: 'swiftui' });
 }

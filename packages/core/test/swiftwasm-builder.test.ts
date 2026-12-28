@@ -347,7 +347,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
       'utf8'
     );
     expect(copiedDelegate).toContain('@main');
-    expect(copiedDelegate).not.toContain('@UIApplicationMain');
+    expect(copiedDelegate).not.toMatch(/^\s*@UIApplicationMain\b/m);
     expect(fs.readFileSync(path.join(uikitDir, 'AppDelegate.swift'), 'utf8')).toContain(
       '@UIApplicationMain'
     );

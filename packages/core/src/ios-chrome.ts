@@ -61,9 +61,9 @@ export const SF_SYMBOLS: Record<string, string> = {
     'M2.4 5.5 C5.5 2.7 10.5 2.7 13.6 5.5 L12.4 6.7 C9.9 4.5 6.1 4.5 3.6 6.7 Z ' +
     'M0.1 3.1 C4.5 -0.9 11.5 -0.9 15.9 3.1 L14.7 4.3 C11.0 0.9 5.0 0.9 1.3 4.3 Z',
   'wifi.light':
-    'M 9.17 10.2 C 10.1 10.2 10.85 10.95 10.85 11.88 C 10.85 12.8 10.1 13.33 9.17 13.33 C 8.24 13.33 7.49 12.8 7.49 11.88 C 7.49 10.95 8.24 10.2 9.17 10.2 Z ' +
-    'M 5.0 7.9 C 7.3 5.8 11.03 5.8 13.33 7.9 L 11.85 9.45 C 10.35 8.05 7.98 8.05 6.48 9.45 Z ' +
-    'M 1.6 4.6 C 5.8 0.8 12.53 0.8 16.73 4.6 L 15.2 6.18 C 11.85 3.18 6.48 3.18 3.13 6.18 Z',
+    'M 9.17 9.6 C 10.35 9.6 11.3 10.5 11.3 11.6 C 11.3 12.7 10.35 13.5 9.17 13.5 C 7.99 13.5 7.04 12.7 7.04 11.6 C 7.04 10.5 7.99 9.6 9.17 9.6 Z ' +
+    'M 3.9 7.8 C 6.8 5.0 11.5 5.0 14.4 7.8 L 12.7 9.5 C 10.7 7.5 7.6 7.5 5.6 9.5 Z ' +
+    'M 0.5 4.8 C 5.3 0.1 13.0 0.1 17.8 4.8 L 16.0 6.5 C 12.2 2.8 6.1 2.8 2.3 6.5 Z',
   'battery.bolt':
     'M6 0 L1 6.5 H5 L4 11 L9 4.5 H5 Z',
   'house.fill':
@@ -130,16 +130,15 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
         allowFontScaling: false,
         style: {
           position: 'absolute',
-          left: 46.0,
-          top: 22.5,
-          width: 54,
-          height: 22,
-          fontFamily: 'SF Pro Text',
-          fontSize: 16.5,
+          left: 55.67,
+          top: 22.67,
+          width: 56,
+          height: 20,
+          fontFamily: 'SF Pro',
+          fontSize: 17,
           fontWeight: '600',
-          letterSpacing: -0.35,
+          letterSpacing: -0.43,
           color: fg,
-          textAlign: 'center',
         },
       },
       ...barHeights.map(
@@ -153,7 +152,7 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
             width: 3.33,
             height: bh,
             backgroundColor: fg,
-            borderRadius: 1.3,
+            borderRadius: 1.66,
           },
         })
       ),
@@ -173,14 +172,16 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
       {
         type: 'View',
         testID: 'ios-status-battery-fill',
+        svgPath:
+          'M 4 0 L 12.5 0 L 7.0 5.9 L 7.0 8.0 L 10.3 8.6 L 9.0 13.0 L 4 13.0 Q 0 13.0 0 9.0 L 0 4 Q 0 0 4 0 Z ' +
+          'M 15.7 0 L 21 0 Q 25 0 25 4 L 25 9.0 Q 25 13.0 21 13.0 L 12.4 13.0 L 17.7 6.8 L 17.7 4.6 L 14.4 4.2 Z',
         style: {
           position: 'absolute',
           left: batX,
           top: batY,
           width: 25,
-          height: 13.33,
-          backgroundColor: batteryGreen,
-          borderRadius: 4.0,
+          height: 13.0,
+          color: batteryGreen,
         },
       },
       {
@@ -198,28 +199,16 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
       },
       {
         type: 'View',
-        testID: 'ios-status-battery-bolt-halo',
-        svgPath: 'M 7.8 0.2 L 1.2 7.8 L 5.6 7.8 L 4.0 14.1 L 10.8 6.3 L 6.4 6.3 Z',
-        style: {
-          position: 'absolute',
-          left: batX + 6.5,
-          top: batY - 0.5,
-          width: 12,
-          height: 14.3,
-          color: cutout,
-        },
-      },
-      {
-        type: 'View',
         testID: 'ios-status-battery-bolt',
-        svgPath: 'M 6.8 0.4 L 1.5 6.8 L 5.2 6.8 L 3.9 11.9 L 9.1 5.5 L 5.4 5.5 Z',
+        svgPath:
+          'M 5.3 0.0 L 6.1 0.0 L 4.4 5.2 L 8.0 5.2 L 7.7 6.8 L 2.7 13.0 L 2.0 13.0 L 3.7 7.6 L 0.0 7.6 L 0.3 6.0 Z',
         style: {
           position: 'absolute',
-          left: batX + 7.2,
-          top: batY + 0.5,
-          width: 10.6,
-          height: 12.3,
-          color: '#929496',
+          left: batX + 8.33,
+          top: batY,
+          width: 8.0,
+          height: 13.0,
+          color: 'rgba(255, 255, 255, 0.5)',
         },
       },
     ];
@@ -243,16 +232,21 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
   }
 
   // Default dark-content iOS 27.2 status bar
+  const cellBaseX = width - 114;
+  const cellBottomY = 38.67;
+  const barHeights = [6.33, 8.33, 10.67, 13.0];
+  const batX = width - 63;
+  const batY = 26.33;
+  const batteryGreen = '#34C759';
+  const boltCutout = options.boltCutoutColor ?? '#F5F5F7';
+
   return {
     type: 'View',
     testID: 'ios-status-bar',
     style: {
-      flexDirection: 'row',
       width,
       height: IPHONE_PRESET.statusBarHeight,
-      paddingLeft: 55.67,
-      paddingRight: 35,
-      paddingTop: 15,
+      backgroundColor: 'transparent',
     },
     children: [
       {
@@ -261,6 +255,9 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
         text: time,
         allowFontScaling: false,
         style: {
+          position: 'absolute',
+          left: 55.67,
+          top: 22.67,
           width: 56,
           height: 20,
           fontFamily: 'SF Pro',
@@ -268,89 +265,89 @@ export function buildIOSStatusBar(options: IOSStatusBarOptions = {}): SceneNodeI
           fontWeight: '600',
           letterSpacing: -0.43,
           color: '#000000',
-          translateY: 7.67,
         },
       },
+      ...barHeights.map(
+        (bh, idx): SceneNodeInput => ({
+          type: 'View',
+          testID: idx === 0 ? 'status-bar-cellular' : `status-bar-cellular-${idx}`,
+          style: {
+            position: 'absolute',
+            left: cellBaseX + idx * 5.33,
+            top: cellBottomY - bh,
+            width: 3.33,
+            height: bh,
+            backgroundColor: '#000000',
+            borderRadius: 1.66,
+          },
+        })
+      ),
       {
         type: 'View',
-        style: { flex: 1, height: 20 },
-      },
-      {
-        type: 'View',
-        testID: 'status-bar-indicators',
+        testID: 'status-bar-wifi',
+        svgPath: SF_SYMBOLS['wifi.light'],
         style: {
-          flexDirection: 'row',
-          width: 79,
-          height: 20,
-          paddingTop: 10.67,
-          gap: 7.5,
+          position: 'absolute',
+          left: width - 88.33,
+          top: 25.67,
+          width: 18.33,
+          height: 13.33,
+          color: '#000000',
         },
-        children: [
-          {
-            type: 'View',
-            testID: 'status-bar-cellular',
-            svgPath: SF_SYMBOLS['cellular.bars'],
-            style: {
-              width: 18.67,
-              height: 12.67,
-              color: '#000000',
-            },
-          },
-          {
-            type: 'View',
-            testID: 'status-bar-wifi',
-            svgPath: SF_SYMBOLS['wifi'],
-            style: {
-              width: 17.33,
-              height: 12.67,
-              color: '#000000',
-            },
-          },
-          {
-            type: 'View',
-            testID: 'status-bar-battery',
-            style: {
-              flexDirection: 'row',
-              width: 28,
-              height: 13.33,
-              gap: 0.75,
-            },
-            children: [
-              {
-                type: 'View',
-                style: {
-                  width: 25,
-                  height: 13.33,
-                  borderRadius: 4,
-                  backgroundColor: '#34C759',
-                  paddingLeft: 8,
-                  paddingTop: 1.5,
-                },
-                children: [
-                  {
-                    type: 'View',
-                    svgPath: SF_SYMBOLS['battery.bolt'],
-                    style: {
-                      width: 8.5,
-                      height: 10.5,
-                      color: '#FFFFFF',
-                    },
-                  },
-                ],
-              },
-              {
-                type: 'View',
-                style: {
-                  width: 1.8,
-                  height: 4.5,
-                  borderRadius: 1,
-                  backgroundColor: '#34C759',
-                  translateY: 4.5,
-                },
-              },
-            ],
-          },
-        ],
+      },
+      {
+        type: 'View',
+        testID: 'status-bar-battery',
+        style: {
+          position: 'absolute',
+          left: batX,
+          top: batY,
+          width: 25,
+          height: 13.0,
+          borderRadius: 4.0,
+          backgroundColor: batteryGreen,
+        },
+      },
+      {
+        type: 'View',
+        testID: 'status-bar-battery-cap',
+        style: {
+          position: 'absolute',
+          left: batX + 25.67,
+          top: batY + 4.0,
+          width: 2.0,
+          height: 5.0,
+          borderRadius: 1.0,
+          backgroundColor: batteryGreen,
+        },
+      },
+      {
+        type: 'View',
+        testID: 'status-bar-battery-bolt-halo',
+        svgPath:
+          'M 5.5 0.0 L 8.7 0.0 L 7.4 4.7 L 10.7 5.1 L 10.7 7.3 L 5.4 14.3 L 2.0 14.3 L 3.3 9.1 L 0.0 8.5 L 0.0 6.4 Z',
+        style: {
+          position: 'absolute',
+          left: batX + 7.0,
+          top: batY - 0.5,
+          width: 10.7,
+          height: 14.3,
+          color: boltCutout,
+        },
+      },
+      {
+        type: 'View',
+        testID: 'status-bar-battery-bolt',
+        svgPath:
+          'M 5.3 0.0 L 6.1 0.0 L 4.4 5.2 L 8.0 5.2 L 7.7 6.8 L 2.7 13.0 L 2.0 13.0 L 3.7 7.6 L 0.0 7.6 L 0.3 6.0 Z',
+        style: {
+          position: 'absolute',
+          left: batX + 8.33,
+          top: batY,
+          width: 8.0,
+          height: 13.0,
+          color: '#AEAEB2',
+        },
       },
     ],
   };

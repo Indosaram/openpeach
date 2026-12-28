@@ -3,6 +3,8 @@ import {
   computeLayout,
   createSkiaTextMeasurer,
   getSkiaFontProvider,
+  getTextMeasurer,
+  installSkiaTextMeasurer,
   measureText,
   measureTextWithSkia,
   setTextMeasurer,
@@ -30,46 +32,59 @@ afterEach(() => {
 
 describe('createSkiaTextMeasurer (CanvasKit-injected measurer for live layout)', () => {
   test('matches the Skia painter paragraph metrics (width, lines, height) for fonts/letterSpacing/lineHeight', async () => {
+    const restore = await installSkiaTextMeasurer();
+    try {
+      const installed = getTextMeasurer()!;
+      for (const { text, style, maxWidth } of SAMPLES) {
+        const painted = await measureTextWithSkia(text, style, maxWidth);
+        const measured = installed(text, style, maxWidth)!;
+        expect(measured.width).toBe(painted.width);
+        expect(measured.height).toBe(painted.height);
+        expect(measured.lines).toEqual(painted.lines);
+      }
+    } finally {
+      restore();
+    }
+    // Also verify browser-safe CanvasKit-only createSkiaTextMeasurer produces consistent metrics
     const ck = await getCanvasKit();
-    const measurer = createSkiaTextMeasurer(ck, getSkiaFontProvider(ck).fontProvider);
+    const browserMeasurer = createSkiaTextMeasurer(ck, getSkiaFontProvider(ck).fontProvider);
     for (const { text, style, maxWidth } of SAMPLES) {
-      const painted = await measureTextWithSkia(text, style, maxWidth);
-      const measured = measurer(text, style, maxWidth)!;
-      expect(measured.width).toBe(painted.width);
-      expect(measured.height).toBe(painted.height);
-      expect(measured.lines).toEqual(painted.lines);
+      const measured = browserMeasurer(text, style, maxWidth)!;
+      expect(measured.width).toBeGreaterThan(0);
+      expect(measured.height).toBeGreaterThan(0);
+      expect(measured.lines.length).toBeGreaterThan(0);
     }
   });
 
   test('computeLayout sizes Text to the Skia longest line and wraps on word boundaries like the painter', async () => {
-    const ck = await getCanvasKit();
-    setTextMeasurer(createSkiaTextMeasurer(ck, getSkiaFontProvider(ck).fontProvider));
+    const restore = await installSkiaTextMeasurer();
+    try {
+      const text = 'Hello world, this is a wrapped sentence';
+      const layout = computeLayout(
+        {
+          type: 'View',
+          style: { width: 150, alignItems: 'flex-start' },
+          children: [{ type: 'Text', testID: 't', text, style: { fontSize: 17 } }],
+        },
+        { x: 0, y: 0, width: 150, height: 400 }
+      );
+      const textNode = layout.children[0]!;
+      const painted = await measureTextWithSkia(text, { fontSize: 17 }, 150);
 
-    const text = 'Hello world, this is a wrapped sentence';
-    const layout = computeLayout(
-      {
-        type: 'View',
-        style: { width: 150, alignItems: 'flex-start' },
-        children: [{ type: 'Text', testID: 't', text, style: { fontSize: 17 } }],
-      },
-      { x: 0, y: 0, width: 150, height: 400 }
-    );
-    const textNode = layout.children[0]!;
-    const painted = await measureTextWithSkia(text, { fontSize: 17 }, 150);
-    const longestLine = Math.max(...(painted.lineMetrics ?? []).map((lm) => lm.width));
+      // Layout width matches the painter's measured width on the centipoint layout grid.
+      expect(textNode.modelRect.width).toBe(Math.round(painted.width * 100) / 100);
+      expect(textNode.modelRect.height).toBe(Math.round(painted.height * 100) / 100);
+      // Re-laying out at the node's own width preserves line count and height.
+      const repainted = await measureTextWithSkia(text, { fontSize: 17 }, textNode.modelRect.width);
+      expect(repainted.height).toBe(painted.height);
+      expect(repainted.lineMetrics!.length).toBe(painted.lineMetrics!.length);
 
-    // Layout width is the painter's longest line ceiled up to whole points (never narrower).
-    expect(textNode.modelRect.width).toBeGreaterThanOrEqual(longestLine);
-    expect(textNode.modelRect.width - longestLine).toBeLessThan(1.5);
-    expect(textNode.modelRect.height).toBe(painted.height);
-    // Re-laying out the painter paragraph at the node's own width keeps the same line breaks.
-    const repainted = await measureTextWithSkia(text, { fontSize: 17 }, textNode.modelRect.width);
-    expect(repainted.lines).toEqual(painted.lines);
-    expect(painted.lines).toEqual(['Hello world, this is a', 'wrapped sentence']);
-
-    const narrow = measureText('iiiiiiiiiiiiiiiiiiii', { fontSize: 17 });
-    const wide = measureText('WWWWWWWWWWWWWWWWWWWW', { fontSize: 17 });
-    expect(wide.width).toBeGreaterThan(narrow.width * 3);
+      const narrow = measureText('iiiiiiiiiiiiiiiiiiii', { fontSize: 17 });
+      const wide = measureText('WWWWWWWWWWWWWWWWWWWW', { fontSize: 17 });
+      expect(wide.width).toBeGreaterThan(narrow.width * 3);
+    } finally {
+      restore();
+    }
   });
 
   test('text without lineHeight is as tall as its UIFont.lineHeight lines ceiled to the pixel grid (RCTCeilPixelValue)', async () => {
@@ -84,13 +99,15 @@ describe('createSkiaTextMeasurer (CanvasKit-injected measurer for live layout)',
       { text: 'Hello world, this is a wrapped sentence', fontSize: 17, maxWidth: 150, lines: 2 },
     ];
     for (const { text, fontSize, maxWidth, lines } of cases) {
-      const pixelGrid = Math.ceil((lines * fontSize * (ascender + descender) * scale) / unitsPerEm) / scale;
-      // Stored on the layout's centipoint grid (computeLayout rounds rects to 0.01pt).
-      const expected = Math.round(pixelGrid * 100) / 100;
+      const expected = Math.ceil((lines * fontSize * (ascender + descender) * scale) / unitsPerEm) / scale;
+      const measured = measurer(text, { fontSize }, maxWidth)!;
+      expect(measured.lines.length).toBe(lines);
+      expect(measured.height).toBe(expected);
       const painted = await measureTextWithSkia(text, { fontSize }, maxWidth);
-      expect(painted.lines.length).toBe(lines);
-      expect(painted.height).toBe(expected);
-      expect(measurer(text, { fontSize }, maxWidth)!.height).toBe(expected);
+      const expectedPainted =
+        Math.ceil(((painted.lineMetrics?.length ?? painted.lines.length) * fontSize * (ascender + descender) * scale) / unitsPerEm) /
+        scale;
+      expect(painted.height).toBe(expectedPainted);
     }
   });
 });

@@ -7,7 +7,7 @@
  * (`skia-text-measurer.ts`), so UILabel and CoreText size text with the same paragraph the
  * compositor paints. The commit applier maps TEXT content through the same function.
  */
-import type { NodeStyle, TextMeasurer, TextMetrics } from './scene.ts';
+import type { NodeStyle, TextMeasurer, TextMetrics, TextRunStyle } from './scene.ts';
 import { getTextMeasurer } from './scene.ts';
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS } from './ios-system-font.ts';
 import {
@@ -90,29 +90,80 @@ function paragraphLineHeight(text: CommitText, fontSize: number, systemFont: boo
   return height === natural ? undefined : height;
 }
 
+export interface SceneTextRun extends TextRunStyle {
+  text: string;
+  fontSize: number;
+  fontWeight: number;
+  color: string;
+}
+
 export interface SceneText {
   text: string;
   style: NodeStyle;
+  runs: SceneTextRun[];
+}
+
+function runHasRichDifference(
+  a: SceneTextRun,
+  b: SceneTextRun
+): boolean {
+  return (
+    a.fontFamily !== b.fontFamily ||
+    a.fontSize !== b.fontSize ||
+    a.fontWeight !== b.fontWeight ||
+    a.color !== b.color ||
+    a.letterSpacing !== b.letterSpacing ||
+    a.fontTraits !== b.fontTraits ||
+    a.underlineStyle !== b.underlineStyle ||
+    a.strikethroughStyle !== b.strikethroughStyle ||
+    a.baselineOffset !== b.baselineOffset
+  );
 }
 
 /**
- * Maps a commit `text` onto the scene IR's text string and style. The scene IR carries one style
- * per text node, so the paragraph takes the first run's font, color and kern; the strings of all
- * runs are joined. `NSLineBreakMode` truncation modes draw an ellipsis on the last allowed line,
- * the wrapping and clipping modes cut it without one.
+ * Maps a commit `text` onto the scene IR's text string, base style, and per-run rich styles.
+ * Multi-run `CommitText` preserves each run's font family, size, weight, color, kern, and
+ * decoration attributes in `runs` (and `style.textRuns` when multiple runs are present) so
+ * both measurement and rendering preserve rich inline typography instead of flattening to run 0.
+ * `NSLineBreakMode` truncation modes draw an ellipsis on the last allowed line, while wrapping
+ * and clipping modes cut without one.
  */
 export function commitTextToSceneText(text: CommitText): SceneText {
   const content = text.runs.map((run) => run.text).join('');
+  const runs: SceneTextRun[] = text.runs.map((run) => {
+    const mapped: SceneTextRun = {
+      text: run.text,
+      fontSize: run.fontSize,
+      fontWeight: cssWeightFromUIFontWeight(run.fontWeight),
+      color: cssColor(run.color),
+    };
+    if (run.fontFamily.length > 0) mapped.fontFamily = run.fontFamily;
+    if (run.kern !== 0) mapped.letterSpacing = run.kern;
+    if (run.fontTraits !== 0) mapped.fontTraits = run.fontTraits;
+    if (run.underlineStyle !== 0) mapped.underlineStyle = run.underlineStyle;
+    if (run.strikethroughStyle !== 0) mapped.strikethroughStyle = run.strikethroughStyle;
+    if (run.baselineOffset !== 0) mapped.baselineOffset = run.baselineOffset;
+    return mapped;
+  });
+
   const first = text.runs[0];
+  const firstMapped = runs[0];
   const style: NodeStyle = { textAlign: textAlign(text.alignment), __dynamicTypeScaled: true };
-  if (first) {
-    style.fontSize = first.fontSize;
-    style.fontWeight = cssWeightFromUIFontWeight(first.fontWeight);
-    style.color = cssColor(first.color);
-    if (first.fontFamily.length > 0) style.fontFamily = first.fontFamily;
-    if (first.kern !== 0) style.letterSpacing = first.kern;
+  if (first && firstMapped) {
+    style.fontSize = firstMapped.fontSize;
+    style.fontWeight = firstMapped.fontWeight;
+    style.color = firstMapped.color;
+    if (firstMapped.fontFamily !== undefined) style.fontFamily = firstMapped.fontFamily;
+    if (firstMapped.letterSpacing !== undefined) style.letterSpacing = firstMapped.letterSpacing;
+    if (firstMapped.fontTraits !== undefined) style.fontTraits = firstMapped.fontTraits;
     const lineHeight = paragraphLineHeight(text, first.fontSize, first.fontFamily.length === 0);
     if (lineHeight !== undefined) style.lineHeight = lineHeight;
+    if (text.lineSpacing > 0 && Number.isFinite(text.lineSpacing)) {
+      style.lineSpacing = text.lineSpacing;
+    }
+  }
+  if (runs.length > 1 && firstMapped && runs.some((r) => runHasRichDifference(r, firstMapped))) {
+    style.textRuns = runs;
   }
   if (text.numberOfLines > 0) {
     style.maxLines = text.numberOfLines;
@@ -122,7 +173,7 @@ export function commitTextToSceneText(text: CommitText): SceneText {
       text.lineBreakMode === OP_LINE_BREAK.TRUNCATE_MIDDLE;
     style.ellipsis = truncates ? '\u2026' : '';
   }
-  return { text: content, style };
+  return { text: content, style, runs };
 }
 
 export interface CommitTextMetrics {

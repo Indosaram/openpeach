@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   SF_SYMBOL_VECTOR_PATHS,
   resolveSfSymbolPath,
+  resolveSfSymbolLayers,
   getCrossPlatformFontCalibration,
   resolveActiveDefaultFontFamily,
   computeLayout,
@@ -203,6 +204,222 @@ describe('Track P3 — Expanded SF Symbols Vector Registry', () => {
     expect(redIconPixels).toBeGreaterThan(200);
     expect(blueIconPixels).toBeGreaterThan(150);
     expect(orangeIconPixels).toBeGreaterThan(150);
+  });
+
+  test('contains >= 160 unique SF Symbols covering WeatherKit, Navigation/Controls, System/Status, and SwiftUIConformanceApp', async () => {
+    const keys = Object.keys(SF_SYMBOL_VECTOR_PATHS);
+    expect(keys.length).toBeGreaterThanOrEqual(160);
+
+    const weatherAndSystemSymbols = [
+      // WeatherKit & Weather
+      'cloud',
+      'cloud.fill',
+      'cloud.sun.fill',
+      'cloud.moon.fill',
+      'cloud.rain.fill',
+      'cloud.sun.rain.fill',
+      'cloud.heavyrain.fill',
+      'cloud.drizzle.fill',
+      'cloud.bolt.fill',
+      'cloud.bolt.rain.fill',
+      'cloud.snow.fill',
+      'cloud.fog.fill',
+      'wind',
+      'thermometer.medium',
+      'thermometer.sun.fill',
+      'humidity.fill',
+      'drop.fill',
+      'sunrise.fill',
+      'sunset.fill',
+      'aqi.medium',
+      'eye.fill',
+      'gauge.with.needle',
+      'moon.stars.fill',
+      // Navigation & Controls
+      'chevron.up.chevron.down',
+      'chevron.backward',
+      'chevron.right.circle.fill',
+      'sidebar.left',
+      'line.3.horizontal',
+      'ellipsis.circle',
+      'arrow.clockwise',
+      'arrow.uturn.backward',
+      'slider.horizontal.3',
+      'list.bullet',
+      'rectangle.topthird.inset.filled',
+      'number.circle.fill',
+      'safari.fill',
+      'personalhotspot',
+      'dot.radiowaves.left.and.right',
+      // System & Status
+      'location',
+      'location.north.fill',
+      'mappin.and.ellipse',
+      'clock',
+      'calendar',
+      'envelope',
+      'phone',
+      'message',
+      'paperplane',
+      'wifi.slash',
+      'airplane',
+      'battery.0',
+      'battery.25',
+      'battery.50',
+      'battery.75',
+      'eye.slash',
+      'checkmark.circle',
+      'xmark.circle',
+      'plus.circle',
+      'minus.circle',
+      'info.circle.fill',
+      'bell.badge.fill',
+    ];
+
+    for (const symName of weatherAndSystemSymbols) {
+      const spec = resolveSfSymbolPath(symName);
+      expect(spec).not.toBeNull();
+      expect(spec!.name).toBe(symName);
+    }
+
+    // Validate every layer path across the entire registry parses cleanly in CanvasKit
+    const ck = await getCanvasKit();
+    for (const key of keys) {
+      const spec = SF_SYMBOL_VECTOR_PATHS[key]!;
+      if (spec.layers) {
+        for (const layer of spec.layers) {
+          const lp = ck.Path.MakeFromSVGString(layer.path);
+          expect(lp).not.toBeNull();
+          if (lp) {
+            const b = lp.computeTightBounds();
+            expect(b[2]! - b[0]!).toBeGreaterThan(0);
+            expect(b[3]! - b[1]!).toBeGreaterThan(0);
+            lp.delete();
+          }
+        }
+      }
+    }
+  });
+
+  test('renders multicolor cloud.rain.fill with distinct white cloud and blue rain pixels, plus hierarchical and palette modes', async () => {
+    const rainSpec = resolveSfSymbolPath('cloud.rain.fill')!;
+    const multiLayers = resolveSfSymbolLayers(rainSpec, 'multicolor', '#FFFFFF');
+    expect(multiLayers.length).toBe(2);
+    expect(multiLayers[0]!.color).toBe('#FFFFFF');
+    expect(multiLayers[1]!.color).toBe('#0A84FF');
+
+    const hierLayers = resolveSfSymbolLayers(rainSpec, 'hierarchical', '#0A84FF');
+    expect(hierLayers[0]!.opacity).toBe(1);
+    expect(hierLayers[1]!.opacity).toBe(0.5);
+
+    const palLayers = resolveSfSymbolLayers(rainSpec, 'palette', '#FFFFFF', ['#FF9500', '#0A84FF']);
+    expect(palLayers[0]!.color).toBe('#FF9500');
+    expect(palLayers[1]!.color).toBe('#0A84FF');
+
+    // Render multicolor cloud.rain.fill on dark background and verify white + blue pixels
+    const multiTree = computeLayout(
+      {
+        type: 'View',
+        style: {
+          width: 120,
+          height: 120,
+          alignItems: 'center',
+          justifyContent: 'center',
+          backgroundColor: '#141824',
+        },
+        children: [
+          {
+            type: 'View',
+            testID: 'sf-cloud-rain-multicolor',
+            sfSymbol: 'cloud.rain.fill',
+            style: {
+              width: 80,
+              height: 80,
+              color: '#FFFFFF',
+              symbolRenderingMode: 'multicolor',
+            },
+          },
+          {
+            type: 'View',
+            testID: 'sf-nonexistent-multicolor',
+            sfSymbol: 'totally.nonexistent.symbol.999',
+            style: {
+              width: 24,
+              height: 24,
+              color: '#FFFFFF',
+              symbolRenderingMode: 'multicolor',
+            },
+          },
+        ],
+      },
+      { x: 0, y: 0, width: 120, height: 120 }
+    );
+
+    const rendered = await renderSceneWithSkia(multiTree, {
+      width: 120,
+      height: 120,
+      scale: 2,
+      backgroundColor: '#141824',
+    });
+
+    let whiteCloudPixels = 0;
+    let blueRainPixels = 0;
+    for (let i = 0; i < rendered.rgba.length; i += 4) {
+      const r = rendered.rgba[i]!;
+      const g = rendered.rgba[i + 1]!;
+      const b = rendered.rgba[i + 2]!;
+      if (r > 235 && g > 235 && b > 235) whiteCloudPixels++;
+      if (b > 200 && ((r < 50 && g > 90 && g < 180) || (r < 90 && g > 180))) blueRainPixels++;
+    }
+
+    expect(whiteCloudPixels).toBeGreaterThan(800);
+    expect(blueRainPixels).toBeGreaterThan(200);
+
+    // Render palette mode (orange cloud + blue rain) and verify orange + blue pixels
+    const paletteTree = computeLayout(
+      {
+        type: 'View',
+        style: {
+          width: 100,
+          height: 100,
+          alignItems: 'center',
+          justifyContent: 'center',
+          backgroundColor: '#141824',
+        },
+        children: [
+          {
+            type: 'View',
+            sfSymbol: 'cloud.rain.fill',
+            style: {
+              width: 72,
+              height: 72,
+              symbolRenderingMode: 'palette',
+              foregroundPalette: ['#FF9500', '#0A84FF'],
+            },
+          },
+        ],
+      },
+      { x: 0, y: 0, width: 100, height: 100 }
+    );
+
+    const palRendered = await renderSceneWithSkia(paletteTree, {
+      width: 100,
+      height: 100,
+      scale: 2,
+      backgroundColor: '#141824',
+    });
+
+    let orangeCloudPixels = 0;
+    let palBlueRainPixels = 0;
+    for (let i = 0; i < palRendered.rgba.length; i += 4) {
+      const r = palRendered.rgba[i]!;
+      const g = palRendered.rgba[i + 1]!;
+      const b = palRendered.rgba[i + 2]!;
+      if (r > 220 && g > 120 && g < 180 && b < 40) orangeCloudPixels++;
+      if (b > 200 && r < 50 && g > 90 && g < 180) palBlueRainPixels++;
+    }
+    expect(orangeCloudPixels).toBeGreaterThan(500);
+    expect(palBlueRainPixels).toBeGreaterThan(150);
   });
 });
 

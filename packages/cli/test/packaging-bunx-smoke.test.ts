@@ -4,6 +4,56 @@ import os from 'node:os';
 import path from 'node:path';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
+const BUNDLED_FONTS_DIR = path.join(REPO_ROOT, 'packages', 'core', 'assets', 'fonts');
+export const MAX_TARBALL_BYTES = Math.floor(3.6 * 1024 * 1024); // 3.6 MB hard ceiling (3,774,873 bytes)
+export const MAX_BUNDLED_FONT_BYTES = 512_000; // 500 KB per bundled font file
+const FORBIDDEN_PROPRIETARY_FONT_RE =
+  /(SF[\s_-]?Pro|SFUI|SF[\s_-]?Symbols|SFNS(Mono|Rounded)?|AppleSDGothicNeo|Hiragino)/i;
+
+export interface BundledFontAuditEntry {
+  name: string;
+  bytes: number;
+}
+
+export interface BundledFontBudgetResult {
+  ok: boolean;
+  fonts: BundledFontAuditEntry[];
+  violations: string[];
+}
+
+export function validateBundledFontsDir(fontsDir: string): BundledFontBudgetResult {
+  const entries = fs.readdirSync(fontsDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
+  const fonts: BundledFontAuditEntry[] = [];
+  const violations: string[] = [];
+
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const fullPath = path.join(fontsDir, entry.name);
+    const bytes = fs.statSync(fullPath).size;
+    const isFontFile = /\.(ttf|otf|ttc|woff2?)$/i.test(entry.name);
+
+    if (FORBIDDEN_PROPRIETARY_FONT_RE.test(entry.name)) {
+      violations.push(`Proprietary Apple font filename forbidden: ${entry.name}`);
+    }
+    if (isFontFile) {
+      fonts.push({ name: entry.name, bytes });
+      if (bytes > MAX_BUNDLED_FONT_BYTES) {
+        violations.push(
+          `Bundled font ${entry.name} exceeds 500 KB budget: ${bytes} bytes > ${MAX_BUNDLED_FONT_BYTES} bytes`
+        );
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    fonts,
+    violations,
+  };
+}
+
 const PACK_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'op-pack-test-'));
 const SMOKE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'op-bunx-smoke-'));
 
@@ -31,8 +81,16 @@ function runBun(args: string[], cwd: string, extraEnv?: Record<string, string>) 
   };
 }
 
-describe('Todo 13 [C5] — Single-Package @openpeach/cli bunx CLI Bundle & Pack Smoke Test', () => {
-  test('builds CLI + browser runtime and produces clean <25 MB tarball with zero demo .wasm or Apple fonts', () => {
+describe('Todo 13/16 [C5] — Single-Package @openpeach/cli bunx CLI Bundle & Pack Smoke Test', () => {
+  test('builds CLI + browser runtime and produces clean <= 3.6 MB tarball with zero demo .wasm, oversized fonts, or Apple fonts', () => {
+    const fontAudit = validateBundledFontsDir(BUNDLED_FONTS_DIR);
+    expect(fontAudit.violations).toEqual([]);
+    expect(fontAudit.ok).toBe(true);
+    expect(fontAudit.fonts.length).toBeGreaterThanOrEqual(2);
+    for (const f of fontAudit.fonts) {
+      expect(f.bytes).toBeLessThanOrEqual(MAX_BUNDLED_FONT_BYTES);
+    }
+
     const buildRes = runBun(['run', 'build:cli'], REPO_ROOT);
     expect(buildRes.exitCode).toBe(0);
 
@@ -60,7 +118,7 @@ describe('Todo 13 [C5] — Single-Package @openpeach/cli bunx CLI Bundle & Pack 
 
     const stat = fs.statSync(tarballPath);
     expect(stat.size).toBeGreaterThan(100_000);
-    expect(stat.size).toBeLessThan(25 * 1024 * 1024);
+    expect(stat.size).toBeLessThanOrEqual(MAX_TARBALL_BYTES);
 
     const tarListProc = Bun.spawnSync(['tar', '-tzf', tarballPath], {
       stdout: 'pipe',
@@ -124,8 +182,32 @@ describe('Todo 13 [C5] — Single-Package @openpeach/cli bunx CLI Bundle & Pack 
     expect(entries.some((e) => e.includes('external-apps/'))).toBe(false);
     expect(entries.some((e) => e.includes('benchmarks/baselines/'))).toBe(false);
     expect(entries.some((e) => e.includes('/System/Library/Fonts'))).toBe(false);
-    expect(entries.some((e) => /SFNS(Mono|Rounded)?\.ttf/i.test(e))).toBe(false);
+    expect(
+      entries.some((e) => /\.(ttf|otf|ttc|woff2?)$/i.test(e) && FORBIDDEN_PROPRIETARY_FONT_RE.test(e))
+    ).toBe(false);
   }, 60_000);
+
+  test('negative font budget gate: rejects synthetic 600 KB .ttf and proprietary Apple font filenames', () => {
+    const tmpFontDir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-font-budget-neg-'));
+    try {
+      const dummyOversizedPath = path.join(tmpFontDir, 'DummyOversized-Regular.ttf');
+      fs.writeFileSync(dummyOversizedPath, Buffer.alloc(600 * 1024, 0x41));
+      const oversizedResult = validateBundledFontsDir(tmpFontDir);
+      expect(oversizedResult.ok).toBe(false);
+      expect(oversizedResult.violations.some((v) => v.includes('DummyOversized-Regular.ttf'))).toBe(
+        true
+      );
+      expect(oversizedResult.violations.some((v) => v.includes('500 KB'))).toBe(true);
+
+      const proprietaryPath = path.join(tmpFontDir, 'SF-Pro-Display.ttf');
+      fs.writeFileSync(proprietaryPath, Buffer.alloc(16 * 1024, 0x42));
+      const proprietaryResult = validateBundledFontsDir(tmpFontDir);
+      expect(proprietaryResult.ok).toBe(false);
+      expect(proprietaryResult.violations.some((v) => v.includes('SF-Pro-Display.ttf'))).toBe(true);
+    } finally {
+      fs.rmSync(tmpFontDir, { recursive: true, force: true });
+    }
+  });
 
   test('happy path: isolated /tmp install runs OPENPEACH_DISABLE_SYSTEM_FONTS=1 bunx openpeach --version, --help, and test', () => {
     expect(fs.existsSync(tarballPath)).toBe(true);
