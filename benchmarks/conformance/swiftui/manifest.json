@@ -147,6 +147,8 @@
       "scale": 3,
       "sha256": "cfb547b4ad8717f73995288598c28073209074ebf8f0838d59ff61564e507e8a",
       "interfaceStyle": "light",
+      "preferredLanguages": ["en-KR", "ko-KR"],
+      "preferredLanguagesProvenance": "Not recorded in provenance.json, capture.sh, or git history; inferred from capture host AppleLanguages (en-KR, ko-KR) when capture.sh booted a temporary iOS 27.2 Simulator without -AppleLanguages, placing AppleSDGothicNeo before PingFangUI (0.1067% diff vs 2.5093% under en-US).",
       "description": "Korean Hangul and Japanese Kanji/Kana mixed typography, line wrapping, and weights."
     },
     {

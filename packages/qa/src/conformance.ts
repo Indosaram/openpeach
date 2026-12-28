@@ -61,6 +61,7 @@ export interface ConformanceScreenSpec {
   sha256: string;
   interfaceStyle?: 'light' | 'dark';
   preferredLanguages?: string[];
+  preferredLanguagesProvenance?: string;
   description?: string;
 }
 
