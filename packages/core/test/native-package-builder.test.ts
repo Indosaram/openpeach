@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  WasiSysrootNotFoundError,
   buildNativePackage,
   compileJSIHostToWasm,
   compileObjCRuntimeToWasm,
@@ -13,6 +14,7 @@ import {
   parseExpoModuleConfig,
   parsePodspecSources,
   resolveNativeWasmToolchain,
+  resolveWasiSysroot,
   type WasmJsiExports,
 } from '../src/native-package-builder.ts';
 
@@ -427,5 +429,169 @@ extern "C" int mixed_sum_cpp(int n) {
     }
     const statsAfter = hostBridge.getHandleStats();
     expect(statsAfter.liveSlots - statsBefore.liveSlots).toBeLessThanOrEqual(2);
+  });
+});
+
+function withEnvOverrides<T>(
+  overrides: Record<string, string | undefined>,
+  fn: () => T,
+): T {
+  const saved: Record<string, string | undefined> = {};
+  for (const key of Object.keys(overrides)) {
+    saved[key] = process.env[key];
+    const next = overrides[key];
+    if (next === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = next;
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    for (const key of Object.keys(overrides)) {
+      const prev = saved[key];
+      if (prev === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = prev;
+      }
+    }
+  }
+}
+
+describe('native-package-builder WASI sysroot discovery', () => {
+  const REL_WASI_SDK = path.join(
+    'swift-6.4.3-RELEASE_wasm.artifactbundle',
+    'swift-6.4.3-RELEASE_wasm',
+    'wasm32-unknown-wasip1',
+    'WASI.sdk',
+  );
+
+  test('resolves WASI.sdk when only ~/.swiftpm/swift-sdks exists', () => {
+    const tmpHome = makeTempDir('openpeach-home-dotswiftpm-');
+    const dotSysroot = path.join(tmpHome, '.swiftpm', 'swift-sdks', REL_WASI_SDK);
+    fs.mkdirSync(dotSysroot, { recursive: true });
+
+    const resolved = withEnvOverrides(
+      {
+        HOME: tmpHome,
+        XDG_CONFIG_HOME: undefined,
+        OPENPEACH_WASI_SYSROOT: undefined,
+      },
+      () => resolveNativeWasmToolchain(),
+    );
+
+    expect(resolved.sysroot).toBe(path.resolve(dotSysroot));
+  });
+
+  test('resolves WASI.sdk when only ~/Library/org.swift.swiftpm/swift-sdks exists', () => {
+    const tmpHome = makeTempDir('openpeach-home-libswiftpm-');
+    const libSysroot = path.join(
+      tmpHome,
+      'Library',
+      'org.swift.swiftpm',
+      'swift-sdks',
+      REL_WASI_SDK,
+    );
+    fs.mkdirSync(libSysroot, { recursive: true });
+
+    const resolved = withEnvOverrides(
+      {
+        HOME: tmpHome,
+        XDG_CONFIG_HOME: undefined,
+        OPENPEACH_WASI_SYSROOT: undefined,
+      },
+      () => resolveNativeWasmToolchain(),
+    );
+
+    expect(resolved.sysroot).toBe(path.resolve(libSysroot));
+  });
+
+  test('raises WasiSysrootNotFoundError listing searched paths when neither location exists', () => {
+    const tmpHome = makeTempDir('openpeach-home-empty-');
+    const expectedLib = path.resolve(
+      tmpHome,
+      'Library',
+      'org.swift.swiftpm',
+      'swift-sdks',
+      REL_WASI_SDK,
+    );
+    const expectedDot = path.resolve(tmpHome, '.swiftpm', 'swift-sdks', REL_WASI_SDK);
+
+    let thrown: unknown = null;
+    try {
+      withEnvOverrides(
+        {
+          HOME: tmpHome,
+          XDG_CONFIG_HOME: undefined,
+          OPENPEACH_WASI_SYSROOT: undefined,
+        },
+        () => resolveNativeWasmToolchain(),
+      );
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(WasiSysrootNotFoundError);
+    const err = thrown as WasiSysrootNotFoundError;
+    expect(err.searchedPaths).toContain(expectedLib);
+    expect(err.searchedPaths).toContain(expectedDot);
+    expect(err.message).toContain(expectedLib);
+    expect(err.message).toContain(expectedDot);
+  });
+
+  test('respects OPENPEACH_WASI_SYSROOT and XDG_CONFIG_HOME overrides', () => {
+    const tmpHome = makeTempDir('openpeach-home-overrides-');
+    const customSysroot = path.join(tmpHome, 'custom-wasi-sdk');
+    const xdgRoot = path.join(tmpHome, 'xdg-cfg');
+    const xdgSysroot = path.join(xdgRoot, 'swiftpm', 'swift-sdks', REL_WASI_SDK);
+    fs.mkdirSync(customSysroot, { recursive: true });
+    fs.mkdirSync(xdgSysroot, { recursive: true });
+
+    const fromEnv = resolveWasiSysroot({
+      homeDir: tmpHome,
+      env: { HOME: tmpHome, OPENPEACH_WASI_SYSROOT: customSysroot },
+    });
+    expect(fromEnv.source).toBe('env');
+    expect(fromEnv.sysroot).toBe(path.resolve(customSysroot));
+
+    const fromXdg = resolveWasiSysroot({
+      homeDir: tmpHome,
+      env: { HOME: tmpHome, XDG_CONFIG_HOME: xdgRoot },
+    });
+    expect(fromXdg.source).toBe('swiftpm');
+    expect(fromXdg.sysroot).toBe(path.resolve(xdgSysroot));
+  });
+
+  test('end-to-end: compiles objc_runtime.c with HOME having SDK only under Library/org.swift.swiftpm', () => {
+    const realSysroot = resolveWasiSysroot().sysroot;
+    const realBundleDir = path.resolve(realSysroot, '../../..');
+    const realBundleName = path.basename(realBundleDir);
+
+    const tmpHome = makeTempDir('openpeach-home-e2e-libonly-');
+    const libSdksDir = path.join(tmpHome, 'Library', 'org.swift.swiftpm', 'swift-sdks');
+    fs.mkdirSync(libSdksDir, { recursive: true });
+    fs.symlinkSync(realBundleDir, path.join(libSdksDir, realBundleName), 'dir');
+    expect(fs.existsSync(path.join(tmpHome, '.swiftpm'))).toBe(false);
+
+    const cacheDir = makeTempDir('openpeach-objc-rt-libonly-cache-');
+    const compiled = withEnvOverrides(
+      {
+        HOME: tmpHome,
+        XDG_CONFIG_HOME: undefined,
+        OPENPEACH_WASI_SYSROOT: undefined,
+      },
+      () =>
+        compileObjCRuntimeToWasm({
+          workspaceRoot: WORKTREE_ROOT,
+          sharedCacheDir: cacheDir,
+        }),
+    );
+
+    expect(compiled.cacheHit).toBe(false);
+    expect(compiled.bytesSize).toBeGreaterThan(4096);
+    expect(fs.existsSync(compiled.objectPath)).toBe(true);
+    expect(isWasmBinary(compiled.objectPath)).toBe(true);
   });
 });

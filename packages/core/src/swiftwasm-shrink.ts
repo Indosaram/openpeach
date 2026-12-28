@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { OP_WASM_EXPORTS } from './scene-commit-format.ts';
+import { getSwiftPmSdksDirs } from './swift-sdk-resolver.ts';
 
 /**
  * Canonical module dependency graph matching `swift/OpenPeachSDK/Package.swift`.
@@ -544,10 +545,7 @@ export interface SwiftWasmSdkPaths {
 export function resolveSwiftWasmSdkPaths(
   swiftSdk: string = 'swift-6.4.3-RELEASE_wasm',
 ): SwiftWasmSdkPaths | null {
-  const candidateRoots = [
-    path.join(os.homedir(), '.swiftpm', 'swift-sdks'),
-    path.join(os.homedir(), 'Library', 'org.swift.swiftpm', 'swift-sdks'),
-  ].filter((d) => fs.existsSync(d));
+  const candidateRoots = getSwiftPmSdksDirs().filter((d) => fs.existsSync(d));
   if (candidateRoots.length === 0) return null;
 
   const targetTriple = 'wasm32-unknown-wasip1';
