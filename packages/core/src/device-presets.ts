@@ -78,6 +78,18 @@
  *   .omo/evidence/device-iphone12pro/*.png (bottom 72 px rows are solid background RGB 10..15); reuses
  *   the measured iPhone MTLumaDodgePillSettings+MTLumaDodgePillView geometry and sRGB tints from
  *   IOS_CHROME_MEASUREMENTS['iphone-17-pro'] rather than inventing an unmeasured 390pt width.
+ * - galaxy-note20 (SM-N981N, Android 13) size/density/scale/insets/cutout/corners: measured directly
+ *   on a real Samsung Galaxy Note20 5G (SM-N981N, Android 13) in .omo/evidence/device-note20/
+ *   (config.txt + insets.txt + portrait1.png): physical 1080x2400 px, density 450 dpi (scale 2.8125,
+ *   logical 384x853.333... dp), portrait status bar 92 px (ITYPE_STATUS_BAR [0,0][1080,92]), portrait
+ *   3-button navigation bar 135 px = 48 dp (ITYPE_NAVIGATION_BAR [0,2265][1080,2400],
+ *   R.dimen.navigation_bar_height=135, no gesture pill), mAppBounds Rect(0, 92 - 1080, 2265),
+ *   initCutout boundingRect Rect(503, 0 - 577, 92), mRoundedCorners radius 25 px on all four corners.
+ *   Landscape insets were not captured in insets.txt (ROTATION_0 only) and are derived from
+ *   mStatusBarHeightForRotation=[92, 68, 92, 68], rotated initCutout.insets.top=92, and
+ *   mNavigationBarCanMove=true with navigation_bar_height=135. Panel refresh rate 60 fps is unmeasured
+ *   in .omo/evidence/device-note20/ and cited from the Samsung Galaxy Note20 5G (SM-N981N) 60 Hz
+ *   Super AMOLED Plus hardware specification.
  * - brand / manufacturer / modelName follow the expo-device contract
  *   (https://docs.expo.dev/versions/latest/sdk/device/): iOS reports brand and manufacturer "Apple"
  *   and the marketing model name; Android reports android.os.Build BRAND "google", MANUFACTURER
@@ -90,6 +102,7 @@ export type DevicePresetId =
   | 'iphone-12-pro'
   | 'ipad-pro-11'
   | 'pixel-9'
+  | 'galaxy-note20'
   | 'macos-desktop'
   | 'windows-desktop';
 export type DeviceOS = 'ios' | 'ipados' | 'android' | 'macos' | 'windows';
@@ -204,6 +217,7 @@ export const VALID_DEVICE_PRESET_IDS: readonly DevicePresetId[] = [
   'iphone-12-pro',
   'ipad-pro-11',
   'pixel-9',
+  'galaxy-note20',
   'macos-desktop',
   'windows-desktop',
 ] as const;
@@ -334,6 +348,33 @@ export const IPHONE_12_PRO_DEVICE_MEASUREMENT = {
   },
   homeIndicatorSource:
     "Reuses measured IOS_CHROME_MEASUREMENTS['iphone-17-pro'].homeIndicator (not measured by probe and not visible in .omo/evidence/device-iphone12pro/*.png)",
+} as const;
+
+/**
+ * Real-device readings for Samsung Galaxy Note20 5G (`SM-N981N`, Android 13), recorded in
+ * `.omo/evidence/device-note20/{config.txt,insets.txt,portrait1.png}`.
+ */
+export const GALAXY_NOTE20_DEVICE_MEASUREMENT = {
+  source: 'real-device capture (.omo/evidence/device-note20/{config.txt,insets.txt,portrait1.png})',
+  modelName: 'SM-N981N',
+  brand: 'samsung',
+  manufacturer: 'samsung',
+  osVersion: '13',
+  densityDpi: 450,
+  scale: 450 / 160,
+  nativePx: { width: 1080, height: 2400 },
+  appBoundsPx: { left: 0, top: 92, right: 1080, bottom: 2265 },
+  statusBarHeightPx: 92,
+  statusBarHeightLandscapePx: 68,
+  navigationBarHeightPx: 135,
+  navigationBarMode: '3-button',
+  roundedCornerRadiusPx: 25,
+  cutoutBoundingRectPx: { left: 503, top: 0, width: 74, height: 92 },
+  fps: 60,
+  fpsSource:
+    'unmeasured in .omo/evidence/device-note20/; cited from Samsung Galaxy Note20 5G (SM-N981N) 60 Hz Super AMOLED Plus specification',
+  landscapeSafeAreaSource:
+    'unmeasured in landscape in .omo/evidence/device-note20/insets.txt (ROTATION_0 only); derived from mStatusBarHeightForRotation=[92,68,92,68], rotated initCutout.insets.top=92, and mNavigationBarCanMove=true with navigation_bar_height=135',
 } as const;
 
 /** sRGB colour, 0-255 per channel. */
@@ -805,6 +846,87 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
       defaultMode: 'single',
       sidebarWidth: 0,
       detailWidth: PIXEL_9_WIDTH_DP,
+    },
+  },
+  'galaxy-note20': {
+    id: 'galaxy-note20',
+    name: 'Samsung Galaxy Note20',
+    shortLabel: 'Galaxy Note20 (1080×2400 px @2.8125x)',
+    os: 'android',
+    osVersion: GALAXY_NOTE20_DEVICE_MEASUREMENT.osVersion,
+    formFactor: 'phone',
+    brand: GALAXY_NOTE20_DEVICE_MEASUREMENT.brand,
+    manufacturer: GALAXY_NOTE20_DEVICE_MEASUREMENT.manufacturer,
+    modelName: GALAXY_NOTE20_DEVICE_MEASUREMENT.modelName,
+    width: GALAXY_NOTE20_DEVICE_MEASUREMENT.nativePx.width / GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+    height:
+      GALAXY_NOTE20_DEVICE_MEASUREMENT.nativePx.height / GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+    scale: GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+    physicalWidth: GALAXY_NOTE20_DEVICE_MEASUREMENT.nativePx.width,
+    physicalHeight: GALAXY_NOTE20_DEVICE_MEASUREMENT.nativePx.height,
+    fps: GALAXY_NOTE20_DEVICE_MEASUREMENT.fps,
+    cornerRadius:
+      GALAXY_NOTE20_DEVICE_MEASUREMENT.roundedCornerRadiusPx /
+      GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+    statusBarHeight:
+      GALAXY_NOTE20_DEVICE_MEASUREMENT.statusBarHeightPx / GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+    homeIndicatorHeight:
+      GALAXY_NOTE20_DEVICE_MEASUREMENT.navigationBarHeightPx /
+      GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+    safeArea: {
+      top:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.statusBarHeightPx / GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+      bottom:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.navigationBarHeightPx /
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+      left: 0,
+      right: 0,
+    },
+    safeAreaLandscape: {
+      top:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.statusBarHeightLandscapePx /
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+      bottom: 0,
+      left:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.statusBarHeightPx / GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+      right:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.navigationBarHeightPx /
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+    },
+    cutout: {
+      kind: 'punch-hole',
+      left:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.cutoutBoundingRectPx.left /
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+      width:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.cutoutBoundingRectPx.width /
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+      height:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.cutoutBoundingRectPx.height /
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+      top:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.cutoutBoundingRectPx.top /
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+      borderRadius:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.cutoutBoundingRectPx.width /
+        2 /
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
+    },
+    // Real device uses 3-button navigation bar (135px = 48dp, ITYPE_LEFT_GESTURES/RIGHT_GESTURES
+    // width 0 in insets.txt, 3 buttons visible in portrait1.png); no gesture pill.
+    homeIndicator: {
+      kind: 'none',
+      width: 0,
+      height: 0,
+      bottom: 0,
+      borderRadius: 0,
+    },
+    splitView: {
+      supported: false,
+      defaultMode: 'single',
+      sidebarWidth: 0,
+      detailWidth:
+        GALAXY_NOTE20_DEVICE_MEASUREMENT.nativePx.width / GALAXY_NOTE20_DEVICE_MEASUREMENT.scale,
     },
   },
   'macos-desktop': {

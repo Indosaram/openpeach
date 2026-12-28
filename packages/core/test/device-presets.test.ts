@@ -29,6 +29,7 @@ import {
   IOS_CHROME_MEASUREMENT_RUNTIME,
   IOS_CHROME_MEASUREMENTS,
   IPHONE_12_PRO_DEVICE_MEASUREMENT,
+  GALAXY_NOTE20_DEVICE_MEASUREMENT,
 } from '../src/device-presets.ts';
 import { DEVICE_PROFILES } from '../src/frameloop.ts';
 import {
@@ -362,6 +363,7 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
       'iphone-12-pro',
       'ipad-pro-11',
       'pixel-9',
+      'galaxy-note20',
       'macos-desktop',
       'windows-desktop',
     ]);
@@ -447,6 +449,47 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(pixel.statusBarHeight).toBe(173 / 2.625);
     expect(pixel.safeArea).toEqual({ top: 173 / 2.625, bottom: 24, left: 0, right: 0 });
     expect(pixel.safeAreaLandscape).toEqual({ top: 24, bottom: 24, left: 173 / 2.625, right: 0 });
+
+    const note20 = resolveDevicePreset('galaxy-note20');
+    expect(note20.os).toBe('android');
+    expect(note20.osVersion).toBe('13');
+    expect(note20.brand).toBe('samsung');
+    expect(note20.manufacturer).toBe('samsung');
+    expect(note20.modelName).toBe('SM-N981N');
+    expect(note20.scale).toBe(450 / 160);
+    expect(note20.physicalWidth).toBe(1080);
+    expect(note20.physicalHeight).toBe(2400);
+    expect(note20.width).toBe(1080 / 2.8125);
+    expect(note20.height).toBe(2400 / 2.8125);
+    expect(note20.fps).toBe(GALAXY_NOTE20_DEVICE_MEASUREMENT.fps);
+    expect(note20.cornerRadius).toBe(25 / 2.8125);
+    expect(note20.statusBarHeight).toBe(92 / 2.8125);
+    expect(note20.homeIndicatorHeight).toBe(135 / 2.8125);
+    expect(note20.safeArea).toEqual({ top: 92 / 2.8125, bottom: 135 / 2.8125, left: 0, right: 0 });
+    expect(note20.safeAreaLandscape).toEqual({
+      top: 68 / 2.8125,
+      bottom: 0,
+      left: 92 / 2.8125,
+      right: 135 / 2.8125,
+    });
+    expect(note20.cutout).toEqual({
+      kind: 'punch-hole',
+      left: 503 / 2.8125,
+      width: 74 / 2.8125,
+      height: 92 / 2.8125,
+      top: 0,
+      borderRadius: 37 / 2.8125,
+    });
+    expect(note20.homeIndicator.kind).toBe('none');
+    expect(DEVICE_PROFILES['galaxy-note20']).toMatchObject({
+      id: 'galaxy-note20',
+      width: 384,
+      height: 2400 / 2.8125,
+      scale: 2.8125,
+      physicalWidth: 1080,
+      physicalHeight: 2400,
+      safeArea: { top: 92 / 2.8125, bottom: 48, left: 0, right: 0 },
+    });
 
     // Default resolveDevicePreset() returns iphone-17-pro
     expect(resolveDevicePreset().id).toBe('iphone-17-pro');

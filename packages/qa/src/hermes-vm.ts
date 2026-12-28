@@ -22,7 +22,10 @@ import {
   type NodeStyle,
   type SceneNodeInput,
 } from '../../core/src/index.ts';
-import { applyReactNativeFlexLayout } from '../../react-native/src/rn-flex-layout.ts';
+import {
+  applyReactNativeFlexLayout,
+  roundLayoutTreeToPixelGrid,
+} from '../../react-native/src/rn-flex-layout.ts';
 
 type FabricTextRun = NonNullable<NodeStyle['textRuns']>[number];
 
@@ -913,7 +916,10 @@ function numOrUndefined(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
-function extractFabricStyle(props: Record<string, unknown>): NodeStyle {
+function extractFabricStyle(
+  props: Record<string, unknown>,
+  ctx?: { platform?: 'android' | 'ios'; scale?: number },
+): NodeStyle {
   const style: NodeStyle = {};
   const setNum = (key: keyof NodeStyle & string, raw: unknown) => {
     const n = numOrUndefined(raw);
@@ -1038,6 +1044,17 @@ function extractFabricStyle(props: Record<string, unknown>): NodeStyle {
     style.fontFamily = props.fontFamily;
   }
   setNum('fontSize', props.fontSize);
+  // React Native Android TextAttributes.getEffectiveFontSize() rounds fontSize up to
+  // integer physical pixels: `(int) Math.ceil(PixelUtil.toPixelFromSP(fontSize))`.
+  if (
+    ctx?.platform === 'android' &&
+    typeof style.fontSize === 'number' &&
+    typeof ctx.scale === 'number' &&
+    Number.isFinite(ctx.scale) &&
+    ctx.scale > 0
+  ) {
+    style.fontSize = Math.ceil(style.fontSize * ctx.scale) / ctx.scale;
+  }
   if (typeof props.fontWeight === 'string' || typeof props.fontWeight === 'number') {
     style.fontWeight = props.fontWeight;
   } else if (typeof props.fontFamily === 'string') {
@@ -1046,6 +1063,9 @@ function extractFabricStyle(props: Record<string, unknown>): NodeStyle {
   }
   setNum('lineHeight', props.lineHeight);
   setNum('letterSpacing', props.letterSpacing);
+  if (Array.isArray(props.fontVariant) && props.fontVariant.includes('tabular-nums')) {
+    style.fontTraits = (style.fontTraits ?? 0) | 2;
+  }
   if (
     props.textAlign === 'left' ||
     props.textAlign === 'center' ||
@@ -1089,8 +1109,10 @@ function collectFabricTextRuns(
     fontWeight?: string | number;
     color?: string;
     letterSpacing?: number;
+    fontTraits?: number;
   },
   outRuns: FabricTextRun[],
+  ctx?: { platform?: 'android' | 'ios'; scale?: number },
 ): void {
   const props = node.props ?? {};
   if (node.viewName === 'RCTRawText' || node.viewName === 'RawText') {
@@ -1103,21 +1125,23 @@ function collectFabricTextRuns(
         fontWeight: inherited.fontWeight,
         color: inherited.color,
         letterSpacing: inherited.letterSpacing,
+        fontTraits: inherited.fontTraits,
       });
     }
     return;
   }
 
-  const ownStyle = extractFabricStyle(props);
+  const ownStyle = extractFabricStyle(props, ctx);
   const nextInherited = {
     fontFamily: ownStyle.fontFamily ?? inherited.fontFamily,
     fontSize: ownStyle.fontSize ?? inherited.fontSize,
     fontWeight: ownStyle.fontWeight ?? inherited.fontWeight,
     color: ownStyle.color ?? inherited.color,
     letterSpacing: ownStyle.letterSpacing ?? inherited.letterSpacing,
+    fontTraits: ownStyle.fontTraits ?? inherited.fontTraits,
   };
   for (const child of node.children ?? []) {
-    collectFabricTextRuns(child, nextInherited, outRuns);
+    collectFabricTextRuns(child, nextInherited, outRuns, ctx);
   }
 }
 
@@ -1594,7 +1618,7 @@ function convertFabricShadowNodeToSceneInput(
     return null;
   }
 
-  const style = extractFabricStyle(props);
+  const style = extractFabricStyle(props, ctx);
   const testID = typeof props.testID === 'string' ? props.testID : undefined;
   const accessibilityLabel =
     typeof props.accessibilityLabel === 'string' ? props.accessibilityLabel : undefined;
@@ -1617,8 +1641,10 @@ function convertFabricShadowNodeToSceneInput(
         fontWeight: style.fontWeight,
         color: style.color ?? '#000000',
         letterSpacing: style.letterSpacing,
+        fontTraits: style.fontTraits,
       },
       runs,
+      ctx,
     );
     const fullText = runs.map((r) => r.text).join('');
     if (runs.length > 1) {
@@ -2137,23 +2163,30 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
       interactiveCount = counts.interactive;
 
       if (options.screenshotOutPath) {
-        await installSkiaTextMeasurer();
-        const layoutViewport = { x: 0, y: 0, width, height };
-        const layoutTree = applyReactNativeFlexLayout(
-          computeLayout(sceneInput, layoutViewport, { borderBox: true }),
-          layoutViewport,
-        );
-        const rendered = await renderSceneWithSkia(layoutTree, {
-          device: device.id,
-          width,
-          height,
-          scale,
-        });
-        const absShot = path.resolve(options.screenshotOutPath);
-        fs.mkdirSync(path.dirname(absShot), { recursive: true });
-        fs.writeFileSync(absShot, rendered.png);
-        screenshotPath = absShot;
-        screenshotBytes = rendered.png.byteLength;
+        const uninstallMeasurer = await installSkiaTextMeasurer({ scale });
+        try {
+          const layoutViewport = { x: 0, y: 0, width, height };
+          const layoutTree = roundLayoutTreeToPixelGrid(
+            applyReactNativeFlexLayout(
+              computeLayout(sceneInput, layoutViewport, { borderBox: true }),
+              layoutViewport,
+            ),
+            scale,
+          );
+          const rendered = await renderSceneWithSkia(layoutTree, {
+            device: device.id,
+            width,
+            height,
+            scale,
+          });
+          const absShot = path.resolve(options.screenshotOutPath);
+          fs.mkdirSync(path.dirname(absShot), { recursive: true });
+          fs.writeFileSync(absShot, rendered.png);
+          screenshotPath = absShot;
+          screenshotBytes = rendered.png.byteLength;
+        } finally {
+          uninstallMeasurer();
+        }
       }
     }
 

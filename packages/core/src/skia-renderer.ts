@@ -39,6 +39,7 @@ import {
   detectCjkScripts,
   ensureCjkFontsLoaded,
   getRegisteredSkiaFontData,
+  getRegisteredSkiaFontLineHeightRatio,
   getRegisteredSkiaFonts,
   loadCachedCjkFontsSync,
   loadDefaultFonts,
@@ -627,16 +628,24 @@ function measureTextSyncWithSkia(
   provider: TypefaceFontProvider,
   text: string | undefined | null,
   style: NodeStyle = {},
-  maxWidth = Infinity
+  maxWidth = Infinity,
+  pixelScale = TEXT_PIXEL_SCALE
 ): SkiaTextMetrics {
   const fontSize = style.fontSize ?? 16;
   const fallbackLineHeight = style.lineHeight ?? Math.round(fontSize * 1.35);
   const hasText = Boolean(text && text.length > 0);
 
   if (!hasText) {
+    let emptyHeight = style.lineHeight;
+    if (emptyHeight == null && fontSize > 0) {
+      const spaceMetrics = measureTextSyncWithSkia(ck, provider, ' ', style, maxWidth, pixelScale);
+      emptyHeight = spaceMetrics.height > 0 ? spaceMetrics.height : fallbackLineHeight;
+    } else if (emptyHeight != null && emptyHeight > 0) {
+      emptyHeight = Math.ceil(emptyHeight * pixelScale) / pixelScale;
+    }
     return {
       width: 0,
-      height: fallbackLineHeight,
+      height: emptyHeight ?? fallbackLineHeight,
       lines: [''],
       lineMetrics: [],
     };
@@ -654,7 +663,7 @@ function measureTextSyncWithSkia(
           .join(',')
       : '';
   const langKey = getPreferredLanguages().join(',');
-  const cacheKey = `${langKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontTraits ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
+  const cacheKey = `${pixelScale}|${langKey}|${fontSize}|${style.lineHeight ?? ''}|${style.lineSpacing ?? ''}|${style.fontWeight ?? ''}|${style.fontTraits ?? ''}|${style.fontFamily ?? ''}|${style.letterSpacing ?? ''}|${style.textAlign ?? ''}|${style.maxLines ?? ''}|${style.ellipsis ?? ''}|${runsKey}|${layoutWidth}|${content}`;
   const cached = SKIA_TEXT_MEASURE_CACHE.get(cacheKey);
   if (cached) {
     return cached;
@@ -844,21 +853,31 @@ function measureTextSyncWithSkia(
         : measuredHeight > 0
           ? measuredHeight
           : fallbackLineHeight;
+    const customFontRatio =
+      !isSystemSF && typeof style.fontFamily === 'string' && style.fontFamily.length > 0
+        ? getRegisteredSkiaFontLineHeightRatio(style.fontFamily)
+        : null;
     const height =
       style.lineHeight == null && fontSize > 0
-        ? effectiveLineCount > 1 && extraLineSpacing > 0
+        ? customFontRatio !== null
           ? Math.ceil(
-              (effectiveLineCount * naturalSystemLineH +
-                (effectiveLineCount - 1) * extraLineSpacing) *
-                TEXT_PIXEL_SCALE
-            ) / TEXT_PIXEL_SCALE
-          : effectiveLineCount > 1 && isSystemSF && Math.abs(fontSize - 12) < 0.1
-            ? iosSystemTextBoxHeight(1, fontSize, TEXT_PIXEL_SCALE) + (effectiveLineCount - 1) * 16
-            : iosSystemTextBoxHeight(effectiveLineCount, fontSize, TEXT_PIXEL_SCALE)
-        : Math.ceil(explicitMeasuredHeight * 100) / 100;
+              (effectiveLineCount * fontSize * customFontRatio +
+                Math.max(0, effectiveLineCount - 1) * extraLineSpacing) *
+                pixelScale
+            ) / pixelScale
+          : effectiveLineCount > 1 && extraLineSpacing > 0
+            ? Math.ceil(
+                (effectiveLineCount * naturalSystemLineH +
+                  (effectiveLineCount - 1) * extraLineSpacing) *
+                  pixelScale
+              ) / pixelScale
+            : effectiveLineCount > 1 && isSystemSF && Math.abs(fontSize - 12) < 0.1
+              ? iosSystemTextBoxHeight(1, fontSize, pixelScale) + (effectiveLineCount - 1) * 16
+              : iosSystemTextBoxHeight(effectiveLineCount, fontSize, pixelScale)
+        : Math.ceil(explicitMeasuredHeight * pixelScale) / pixelScale;
 
     const result: SkiaTextMetrics = {
-      width: Math.min(layoutWidth, Math.ceil(measuredWidth * TEXT_PIXEL_SCALE) / TEXT_PIXEL_SCALE),
+      width: Math.min(layoutWidth, Math.ceil(measuredWidth * pixelScale) / pixelScale),
       height,
       lines: lines.length > 0 ? lines : [content],
       lineMetrics,
@@ -994,7 +1013,9 @@ export async function computeCaretXWithSkia(
 interface SkiaMeasurerScope {
   measurer: TextMeasurer;
   previous: TextMeasurer | null;
+  previousScope: SkiaMeasurerScope | null;
   installs: number;
+  pixelScale: number;
 }
 
 let skiaMeasurerScope: SkiaMeasurerScope | null = null;
@@ -1006,27 +1027,53 @@ let skiaMeasurerScope: SkiaMeasurerScope | null = null;
  * restores the measurer that was active before the first install, unless another caller
  * has replaced the Skia measurer in the meantime.
  */
-export async function installSkiaTextMeasurer(): Promise<() => void> {
+export interface InstallSkiaTextMeasurerOptions {
+  /** Device pixel density used for pixel-grid text rounding (defaults to default preset scale). */
+  scale?: number;
+}
+
+export async function installSkiaTextMeasurer(
+  options?: InstallSkiaTextMeasurerOptions,
+): Promise<() => void> {
   const ck = await getCanvasKit();
   initFontProvider(ck);
-  if (!skiaMeasurerScope || getTextMeasurer() !== skiaMeasurerScope.measurer) {
+  const pixelScale =
+    typeof options?.scale === 'number' && Number.isFinite(options.scale) && options.scale > 0
+      ? options.scale
+      : TEXT_PIXEL_SCALE;
+  const activeScope =
+    skiaMeasurerScope && getTextMeasurer() === skiaMeasurerScope.measurer
+      ? skiaMeasurerScope
+      : null;
+  if (!activeScope || activeScope.pixelScale !== pixelScale) {
     const measurer: TextMeasurer = (text, style, maxWidth) => {
       const { fontProvider } = initFontProvider(ck);
-      return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth);
+      return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth, pixelScale);
     };
-    skiaMeasurerScope = { measurer, previous: getTextMeasurer(), installs: 0 };
+    skiaMeasurerScope = {
+      measurer,
+      previous: getTextMeasurer(),
+      previousScope: activeScope,
+      installs: 0,
+      pixelScale,
+    };
     setTextMeasurer(measurer);
   }
-  const scope = skiaMeasurerScope;
+  const scope = skiaMeasurerScope!;
   scope.installs++;
   let restored = false;
   return () => {
-    if (restored || skiaMeasurerScope !== scope) return;
+    if (restored) return;
     restored = true;
     scope.installs--;
-    if (scope.installs > 0) return;
-    skiaMeasurerScope = null;
-    if (getTextMeasurer() === scope.measurer) setTextMeasurer(scope.previous);
+    if (skiaMeasurerScope !== scope) return;
+    let top: SkiaMeasurerScope | null = scope;
+    while (top && top.installs <= 0) {
+      const wasActive = getTextMeasurer() === top.measurer;
+      skiaMeasurerScope = top.previousScope;
+      if (wasActive) setTextMeasurer(top.previous);
+      top = top.previousScope;
+    }
   };
 }
 

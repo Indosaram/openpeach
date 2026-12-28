@@ -130,4 +130,22 @@ describe('createSkiaTextMeasurer (CanvasKit-injected measurer for live layout)',
       restore();
     }
   });
+
+  test('empty text measures real single-line font height and honors installSkiaTextMeasurer({ scale }) pixel density', async () => {
+    const scale = 2.8125;
+    const restore = await installSkiaTextMeasurer({ scale });
+    try {
+      const installed = getTextMeasurer()!;
+      const empty = installed('', { fontSize: 16 }, 300)!;
+      const space = installed(' ', { fontSize: 16 }, 300)!;
+      expect(empty.width).toBe(0);
+      expect(empty.height).toBe(space.height);
+      expect(Math.abs(empty.height * scale - Math.round(empty.height * scale))).toBeLessThan(1e-6);
+
+      const explicit = installed('Hello', { fontSize: 14, lineHeight: 20 }, 300)!;
+      expect(explicit.height).toBe(Math.ceil(20 * scale) / scale);
+    } finally {
+      restore();
+    }
+  });
 });
