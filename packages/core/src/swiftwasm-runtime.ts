@@ -1289,10 +1289,111 @@ function normalizeVirtualPath(raw: string): string {
   return p;
 }
 
+export const OPENPEACH_WASM_APP_ENTRY_SECTION = 'openpeach.entry';
+
+function encodeUleb128(value: number): number[] {
+  const out: number[] = [];
+  let v = value >>> 0;
+  do {
+    let byte = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) byte |= 0x80;
+    out.push(byte);
+  } while (v !== 0);
+  return out;
+}
+
+/**
+ * Appends a standard WebAssembly custom section (`openpeach.entry`) carrying the
+ * real Swift `@main` App struct or `UIApplicationDelegate` type name.
+ */
+export function appendWasmAppEntrySection(
+  wasmBytes: Uint8Array,
+  appEntryName: string
+): Uint8Array {
+  const trimmed = appEntryName.trim();
+  if (!trimmed) return wasmBytes;
+  const encoder = new TextEncoder();
+  const nameBytes = encoder.encode(OPENPEACH_WASM_APP_ENTRY_SECTION);
+  const payloadBytes = encoder.encode(trimmed);
+  const nameLenBytes = encodeUleb128(nameBytes.byteLength);
+  const sectionPayloadLen = nameLenBytes.length + nameBytes.byteLength + payloadBytes.byteLength;
+  const sectionLenBytes = encodeUleb128(sectionPayloadLen);
+  const sectionSize = 1 + sectionLenBytes.length + sectionPayloadLen;
+  // Avoid duplicating the exact same trailing custom section on repeated calls.
+  if (wasmBytes.byteLength >= sectionSize) {
+    const start = wasmBytes.byteLength - sectionSize;
+    let matches = wasmBytes[start] === 0x00;
+    let idx = start + 1;
+    if (matches) {
+      for (const b of sectionLenBytes) {
+        if (wasmBytes[idx++] !== b) {
+          matches = false;
+          break;
+        }
+      }
+    }
+    if (matches) {
+      for (const b of nameLenBytes) {
+        if (wasmBytes[idx++] !== b) {
+          matches = false;
+          break;
+        }
+      }
+    }
+    if (matches) {
+      for (const b of nameBytes) {
+        if (wasmBytes[idx++] !== b) {
+          matches = false;
+          break;
+        }
+      }
+    }
+    if (matches) {
+      for (const b of payloadBytes) {
+        if (wasmBytes[idx++] !== b) {
+          matches = false;
+          break;
+        }
+      }
+    }
+    if (matches) return wasmBytes;
+  }
+  const out = new Uint8Array(wasmBytes.byteLength + sectionSize);
+  let offset = 0;
+  out.set(wasmBytes, offset);
+  offset += wasmBytes.byteLength;
+  out[offset++] = 0x00;
+  out.set(sectionLenBytes, offset);
+  offset += sectionLenBytes.length;
+  out.set(nameLenBytes, offset);
+  offset += nameLenBytes.length;
+  out.set(nameBytes, offset);
+  offset += nameBytes.byteLength;
+  out.set(payloadBytes, offset);
+  return out;
+}
+
+/**
+ * Reads the embedded Swift `@main` entry type name from a compiled WebAssembly module's
+ * `openpeach.entry` custom section, or `null` when none was recorded.
+ */
+export function readWasmAppEntryName(module: WebAssembly.Module): string | null {
+  if (typeof WebAssembly.Module.customSections !== 'function') return null;
+  const sections = WebAssembly.Module.customSections(module, OPENPEACH_WASM_APP_ENTRY_SECTION);
+  if (!sections || sections.length === 0) return null;
+  const last = sections[sections.length - 1];
+  if (!last) return null;
+  const decoded = new TextDecoder().decode(new Uint8Array(last)).trim();
+  return decoded.length > 0 ? decoded : null;
+}
+
 export interface InstantiateSwiftWasmOptions {
   wasmBytes?: ArrayBuffer | Uint8Array;
   wasmModule?: WebAssembly.Module;
   url?: string;
+  /** Real Swift `@main` entry type name (`App` struct or `UIApplicationDelegate`), or `null` when unknown. */
+  appName?: string | null;
   previewId?: string | null;
   expectedEtag?: string | null;
   expectedSha256?: string | null;
@@ -2147,11 +2248,21 @@ export async function instantiateSwiftWasmApp(
     instance = await WebAssembly.instantiate(resolvedModule, imports);
   } else if (resolvedBytes) {
     const result = await WebAssembly.instantiate(resolvedBytes, imports);
+    resolvedModule = result.module;
     instance = result.instance;
   } else {
     throw new Error('No WebAssembly module or bytes available for instantiation.');
   }
   const instDurationMs = nowMs() - instStartMs;
+
+  const resolvedAppName: string | null =
+    typeof options.appName === 'string' && options.appName.trim().length > 0
+      ? options.appName.trim()
+      : options.appName === null
+        ? null
+        : resolvedModule
+          ? readWasmAppEntryName(resolvedModule)
+          : null;
 
   const exp = instance.exports as Record<string, any>;
   memory = exp.memory as WebAssembly.Memory;
@@ -2254,7 +2365,7 @@ export async function instantiateSwiftWasmApp(
         }
         return {
           sdk: 'OpenPeachSDK',
-          app: 'OpenPeachApp',
+          app: resolvedAppName,
           screen: 'root',
           root: toSwiftUINode(commitScene),
         };
@@ -2459,21 +2570,21 @@ export async function instantiateSwiftWasmApp(
     },
     toggleFavorites() {
       if (typeof exp.op_landmarks_toggle_favorites !== 'function') {
-        return { sdk: 'OpenPeachSDK', app: 'OpenPeachApp', screen: 'list', root: { type: 'view', children: [] } };
+        return { sdk: 'OpenPeachSDK', app: resolvedAppName, screen: 'list', root: { type: 'view', children: [] } };
       }
       (exp.op_landmarks_toggle_favorites as () => number)();
       return readBufferPayload(false);
     },
     selectLandmark(id: number) {
       if (typeof exp.op_landmarks_select_landmark !== 'function') {
-        return { sdk: 'OpenPeachSDK', app: 'OpenPeachApp', screen: `detail:${id}`, root: { type: 'view', children: [] } };
+        return { sdk: 'OpenPeachSDK', app: resolvedAppName, screen: `detail:${id}`, root: { type: 'view', children: [] } };
       }
       (exp.op_landmarks_select_landmark as (id: number) => number)(id);
       return readBufferPayload(false);
     },
     navigateBack() {
       if (typeof exp.op_landmarks_navigate_back !== 'function') {
-        return { sdk: 'OpenPeachSDK', app: 'OpenPeachApp', screen: 'list', root: { type: 'view', children: [] } };
+        return { sdk: 'OpenPeachSDK', app: resolvedAppName, screen: 'list', root: { type: 'view', children: [] } };
       }
       (exp.op_landmarks_navigate_back as () => number)();
       return readBufferPayload(false);

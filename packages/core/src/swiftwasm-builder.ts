@@ -26,6 +26,7 @@ import {
   type SwiftPipeline,
 } from './swiftui-project-scanner.ts';
 import { OP_WASM_EXPORTS } from './scene-commit-format.ts';
+import { appendWasmAppEntrySection } from './swiftwasm-runtime.ts';
 import {
   buildSdkLinkManifest,
   canUseDirectSdkLink,
@@ -4207,7 +4208,13 @@ function planSwiftWasmBuild(
     // Atomically commit compiled .wasm into BOTH shared content-hashed cache and per-project cache
     const uniqueSuffix = `${process.pid}.${Date.now()}`;
     const tmpShared = `${sharedCachePath}.tmp.${uniqueSuffix}`;
-    copyFileFastSync(builtWasmPath, tmpShared);
+    const appEntryName = scan.appStructName ?? scan.appDelegateName ?? null;
+    if (appEntryName) {
+      const rawWasm = new Uint8Array(fs.readFileSync(builtWasmPath));
+      fs.writeFileSync(tmpShared, appendWasmAppEntrySection(rawWasm, appEntryName));
+    } else {
+      copyFileFastSync(builtWasmPath, tmpShared);
+    }
     fs.renameSync(tmpShared, sharedCachePath);
 
     const tmpWasm = `${cachedWasmPath}.tmp.${uniqueSuffix}`;
@@ -4712,7 +4719,13 @@ function buildEmbeddedSwiftWasmSync(
 
       const uniqueSuffix = `${process.pid}.${Date.now()}`;
       const tmpShared = `${plan.sharedCachePath}.tmp.${uniqueSuffix}`;
-      copyFileFastSync(builtWasm, tmpShared);
+      const appEntryName = plan.scan.appStructName ?? plan.scan.appDelegateName ?? null;
+      if (appEntryName) {
+        const rawWasm = new Uint8Array(fs.readFileSync(builtWasm));
+        fs.writeFileSync(tmpShared, appendWasmAppEntrySection(rawWasm, appEntryName));
+      } else {
+        copyFileFastSync(builtWasm, tmpShared);
+      }
       fs.renameSync(tmpShared, plan.sharedCachePath);
       const tmpWasm = `${plan.cachedWasmPath}.tmp.${uniqueSuffix}`;
       copyFileFastSync(plan.sharedCachePath, tmpWasm);
@@ -4836,7 +4849,13 @@ async function buildEmbeddedSwiftWasmAsync(
 
       const uniqueSuffix = `${process.pid}.${Date.now()}`;
       const tmpShared = `${plan.sharedCachePath}.tmp.${uniqueSuffix}`;
-      copyFileFastSync(builtWasm, tmpShared);
+      const appEntryName = plan.scan.appStructName ?? plan.scan.appDelegateName ?? null;
+      if (appEntryName) {
+        const rawWasm = new Uint8Array(fs.readFileSync(builtWasm));
+        fs.writeFileSync(tmpShared, appendWasmAppEntrySection(rawWasm, appEntryName));
+      } else {
+        copyFileFastSync(builtWasm, tmpShared);
+      }
       fs.renameSync(tmpShared, plan.sharedCachePath);
       const tmpWasm = `${plan.cachedWasmPath}.tmp.${uniqueSuffix}`;
       copyFileFastSync(plan.sharedCachePath, tmpWasm);
