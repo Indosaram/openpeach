@@ -151,17 +151,17 @@ Usage:
   openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--update-manifest] [--dry-run] Upload static preview via pure-Bun AWS SigV4
   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force] [--embedded off|auto|force] Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
-  openpeach test [--device iphone-17-pro|ipad-pro-11|pixel-9]                           Run deterministic headless QA replay
+  openpeach test [<file.ipa>] [--device iphone-17-pro|ipad-pro-11|pixel-9] [--out <dir>] [--screenshot <file.png>] [--mode auto|skia|webview|simulator|audit] [--json] Run deterministic headless QA replay or test an arbitrary .ipa archive
   openpeach daemon <start|stop|status|install|uninstall> [--port 4791] [--foreground]   Manage localhost Browser Studio multi-project bridge daemon
   openpeach init-ci [--provider xenoci|byo|github-macos] [--out <path>] [--publish-preview] [--release-ipa] Generate 2-tier GitHub Actions CI workflow (Zero-VM + Native iOS)
   openpeach verify [dir] --native [--backend auto|local|remote|xenoci] [--remote <url>] Run on-demand native simulator verification (Local Mac, XenoCI, or BYO Remote Mac)
   openpeach worker --token <secret> [--port 4789] [--host 127.0.0.1] [--allow-origin <origin>] Start BYO Remote Mac native verification worker daemon
   openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
-  openpeach inspect [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+  openpeach inspect [<file.ipa>] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9] [--json]
   openpeach describe [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>] [--json] Print compact accessibility + layout tree
   openpeach do <tap|type|scroll> <target> [--value <text>] [--target ...] [--project <dir>] [--device <preset>] [--json] Execute semantic action on live SceneTree
-  openpeach screenshot [--out <file.png>] [--target ...] [--project <dir>] [--device <preset>] [--base64] Render PNG frame via Skia/CanvasKit
+  openpeach screenshot [--ipa <file.ipa>] [--out <file.png>] [--target ...] [--project <dir>] [--device <preset>] [--base64] Render PNG frame via Skia/CanvasKit or WebView
   openpeach mcp [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>]   Start MCP JSON-RPC 2.0 stdio server for AI agents
   openpeach doctor [--json]                                                             Check local environment readiness (Bun, CanvasKit, Skia, optional toolchains)
   openpeach compat <project-dir> [--json]                                               Scan a mobile project and estimate Zero-VM readiness
@@ -624,10 +624,22 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   console.log(CLI_USAGE);
   process.exit(0);
 } else if (cmd === 'test') {
+  const { findIpaArg, runIpaTestCommand } = await import('./commands/ipa.ts');
+  const ipaPath = findIpaArg(args);
   const devicePreset = parseDeviceArg(args);
+  if (ipaPath) {
+    const exitCode = await runIpaTestCommand(ipaPath, args, devicePreset);
+    process.exit(exitCode);
+  }
   await installSkiaTextMeasurer();
   runTest(devicePreset);
 } else if (cmd === 'inspect') {
+  const { findIpaArg, runIpaInspectCommand } = await import('./commands/ipa.ts');
+  const ipaPath = findIpaArg(args);
+  if (ipaPath) {
+    const exitCode = runIpaInspectCommand(ipaPath, args);
+    process.exit(exitCode);
+  }
   const target = parseTargetArg(args);
   const devicePreset = parseDeviceArg(args);
   await runInspect(target, devicePreset);
@@ -640,6 +652,13 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const exitCode = await runDoCommand(args);
   process.exit(exitCode);
 } else if (cmd === 'screenshot') {
+  const { findIpaArg, runIpaScreenshotCommand } = await import('./commands/ipa.ts');
+  const ipaPath = findIpaArg(args);
+  if (ipaPath) {
+    const devicePreset = parseDeviceArg(args);
+    const exitCode = await runIpaScreenshotCommand(ipaPath, args, devicePreset);
+    process.exit(exitCode);
+  }
   const { runScreenshotCommand } = await import('./commands/agent.ts');
   const exitCode = await runScreenshotCommand(args);
   process.exit(exitCode);

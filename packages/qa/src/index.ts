@@ -245,3 +245,41 @@ export {
   type CoastingTapParityABOptions,
   type CoastingTapParityABReport,
 } from './interaction-parity-ab';
+
+export {
+  DEFAULT_IPA_MAX_ENTRIES,
+  DEFAULT_IPA_MAX_UNCOMPRESSED_BYTES,
+  IpaSecurityError,
+  IpaValidationError,
+  validateSafeZipEntryPath,
+  listZipEntries,
+  createZipArchive,
+  parsePlistBuffer,
+  inspectMachOBuffer,
+  extractAndInspectIpa,
+  inspectIpa,
+  type IpaSecurityErrorCode,
+  type IpaValidationErrorCode,
+  type ZipEntryMeta,
+  type ExtractIpaOptions,
+  type MachOPlatform,
+  type MachOSliceInfo,
+  type MachOInspection,
+  type IpaFrameworkKind,
+  type RnBundleFormat,
+  type IpaMetadata,
+  type IpaPayloadInfo,
+  type IpaInspection,
+  type ExtractedIpaHandle,
+} from './ipa-loader';
+
+export {
+  runIpaTest,
+  type IpaExecutionMode,
+  type RequestedIpaMode,
+  type IpaCheckStatus,
+  type IpaTestCheck,
+  type RunIpaTestOptions,
+  type IpaTestReport,
+} from './ipa-runner';
+
