@@ -19,6 +19,31 @@ NS_ASSUME_NONNULL_BEGIN
 @class UIViewController;
 
 // ---------------------------------------------------------------------------
+// Exported UIKit Notification & UserInfo Constants
+// ---------------------------------------------------------------------------
+#define OP_EXPORT extern "C" __attribute__((visibility("default")))
+OP_EXPORT NSString * const UIApplicationDidBecomeActiveNotification = @"UIApplicationDidBecomeActiveNotification";
+OP_EXPORT NSString * const UIApplicationWillResignActiveNotification = @"UIApplicationWillResignActiveNotification";
+OP_EXPORT NSString * const UIApplicationDidEnterBackgroundNotification = @"UIApplicationDidEnterBackgroundNotification";
+OP_EXPORT NSString * const UIApplicationWillEnterForegroundNotification = @"UIApplicationWillEnterForegroundNotification";
+OP_EXPORT NSString * const UIApplicationWillTerminateNotification = @"UIApplicationWillTerminateNotification";
+OP_EXPORT NSString * const UIApplicationDidFinishLaunchingNotification = @"UIApplicationDidFinishLaunchingNotification";
+OP_EXPORT NSString * const UIKeyboardWillShowNotification = @"UIKeyboardWillShowNotification";
+OP_EXPORT NSString * const UIKeyboardDidShowNotification = @"UIKeyboardDidShowNotification";
+OP_EXPORT NSString * const UIKeyboardWillHideNotification = @"UIKeyboardWillHideNotification";
+OP_EXPORT NSString * const UIKeyboardDidHideNotification = @"UIKeyboardDidHideNotification";
+OP_EXPORT NSString * const UIKeyboardWillChangeFrameNotification = @"UIKeyboardWillChangeFrameNotification";
+OP_EXPORT NSString * const UIKeyboardDidChangeFrameNotification = @"UIKeyboardDidChangeFrameNotification";
+OP_EXPORT NSString * const UIKeyboardFrameBeginUserInfoKey = @"UIKeyboardFrameBeginUserInfoKey";
+OP_EXPORT NSString * const UIKeyboardFrameEndUserInfoKey = @"UIKeyboardFrameEndUserInfoKey";
+OP_EXPORT NSString * const UIKeyboardAnimationDurationUserInfoKey = @"UIKeyboardAnimationDurationUserInfoKey";
+OP_EXPORT NSString * const UIKeyboardAnimationCurveUserInfoKey = @"UIKeyboardAnimationCurveUserInfoKey";
+OP_EXPORT NSString * const UIImagePickerControllerMediaURL = @"UIImagePickerControllerMediaURL";
+OP_EXPORT NSString * const UIImagePickerControllerOriginalImage = @"UIImagePickerControllerOriginalImage";
+OP_EXPORT NSString * const UIPasteboardOptionLocalOnly = @"UIPasteboardOptionLocalOnly";
+OP_EXPORT NSString * const UIContentSizeCategoryDidChangeNotification = @"UIContentSizeCategoryDidChangeNotification";
+
+// ---------------------------------------------------------------------------
 // UIColor
 // ---------------------------------------------------------------------------
 @interface UIColor : NSObject
@@ -632,6 +657,210 @@ static UIApplication *gSharedApplication = nil;
         dict[@"title"] = self.rootViewController.navigationItem.title;
     }
     return dict;
+}
+@end
+
+// ---------------------------------------------------------------------------
+// Extended UIKit & SafariServices Classes for Real-World iOS Apps
+// ---------------------------------------------------------------------------
+@interface UIScene : UIResponder
+@property (nonatomic, strong, nullable) id delegate;
+@property (nonatomic, readonly) NSInteger activationState;
+@end
+@implementation UIScene
+- (NSInteger)activationState { return 0; }
+@end
+
+@interface UIWindowScene : UIScene
+@property (nonatomic, readonly, copy) NSArray<UIWindow *> *windows;
+@property (nonatomic, readonly, strong) UIScreen *screen;
+@end
+@implementation UIWindowScene
+- (NSArray<UIWindow *> *)windows { return [UIApplication sharedApplication].windows; }
+- (UIScreen *)screen { return [UIScreen mainScreen]; }
+@end
+
+@interface UIDevice : NSObject
+@property (nonatomic, readonly, copy) NSString *name;
+@property (nonatomic, readonly, copy) NSString *model;
+@property (nonatomic, readonly, copy) NSString *systemName;
+@property (nonatomic, readonly, copy) NSString *systemVersion;
+@property (nonatomic, readonly) NSInteger userInterfaceIdiom;
++ (instancetype)currentDevice;
+@end
+@implementation UIDevice
++ (instancetype)currentDevice {
+    static UIDevice *dev = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dev = [[UIDevice alloc] init]; });
+    return dev;
+}
+- (NSString *)name { return @"OpenPeach Virtual iPhone"; }
+- (NSString *)model { return @"iPhone"; }
+- (NSString *)systemName { return @"iOS"; }
+- (NSString *)systemVersion { return @"18.0"; }
+- (NSInteger)userInterfaceIdiom { return 0; }
+@end
+
+@interface UIPasteboard : NSObject
+@property (nonatomic, copy, nullable) NSString *string;
++ (instancetype)generalPasteboard;
+- (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items options:(NSDictionary<NSString *, id> *)options;
+@end
+@implementation UIPasteboard
++ (instancetype)generalPasteboard {
+    static UIPasteboard *pb = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ pb = [[UIPasteboard alloc] init]; });
+    return pb;
+}
+- (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items options:(NSDictionary<NSString *, id> *)options {
+    (void)items; (void)options;
+}
+@end
+
+@interface UIFeedbackGenerator : NSObject
+- (void)prepare;
+@end
+@implementation UIFeedbackGenerator
+- (void)prepare {}
+@end
+
+@interface UIImpactFeedbackGenerator : UIFeedbackGenerator
+- (instancetype)initWithStyle:(NSInteger)style;
+- (void)impactOccurred;
+- (void)impactOccurredWithIntensity:(CGFloat)intensity;
+@end
+@implementation UIImpactFeedbackGenerator
+- (instancetype)initWithStyle:(NSInteger)style { (void)style; return [super init]; }
+- (void)impactOccurred {}
+- (void)impactOccurredWithIntensity:(CGFloat)intensity { (void)intensity; }
+@end
+
+@interface UINotificationFeedbackGenerator : UIFeedbackGenerator
+- (void)notificationOccurred:(NSInteger)notificationType;
+@end
+@implementation UINotificationFeedbackGenerator
+- (void)notificationOccurred:(NSInteger)notificationType { (void)notificationType; }
+@end
+
+@interface UISelectionFeedbackGenerator : UIFeedbackGenerator
+- (void)selectionChanged;
+@end
+@implementation UISelectionFeedbackGenerator
+- (void)selectionChanged {}
+@end
+
+@interface UIBarButtonItem : NSObject
+@property (nonatomic, copy, nullable) NSString *title;
+@property (nonatomic, weak, nullable) id target;
+@property (nonatomic, nullable) SEL action;
+- (instancetype)initWithTitle:(nullable NSString *)title style:(NSInteger)style target:(nullable id)target action:(nullable SEL)action;
+- (instancetype)initWithBarButtonSystemItem:(NSInteger)systemItem target:(nullable id)target action:(nullable SEL)action;
+@end
+@implementation UIBarButtonItem
+- (instancetype)initWithTitle:(nullable NSString *)title style:(NSInteger)style target:(nullable id)target action:(nullable SEL)action {
+    (void)style;
+    self = [super init];
+    if (self) { _title = [title copy]; _target = target; _action = action; }
+    return self;
+}
+- (instancetype)initWithBarButtonSystemItem:(NSInteger)systemItem target:(nullable id)target action:(nullable SEL)action {
+    (void)systemItem;
+    return [self initWithTitle:@"" style:0 target:target action:action];
+}
+@end
+
+@interface UIAlertAction : NSObject
+@property (nonatomic, copy, readonly, nullable) NSString *title;
+@property (nonatomic, readonly) NSInteger style;
++ (instancetype)actionWithTitle:(nullable NSString *)title style:(NSInteger)style handler:(void (^ _Nullable)(UIAlertAction *action))handler;
+@end
+@implementation UIAlertAction
+- (instancetype)initWithTitle:(nullable NSString *)title style:(NSInteger)style {
+    self = [super init];
+    if (self) { _title = [title copy]; _style = style; }
+    return self;
+}
++ (instancetype)actionWithTitle:(nullable NSString *)title style:(NSInteger)style handler:(void (^ _Nullable)(UIAlertAction *action))handler {
+    (void)handler;
+    return [[self alloc] initWithTitle:title style:style];
+}
+@end
+
+@interface UIAlertController : UIViewController {
+    NSMutableArray<UIAlertAction *> *_actions;
+}
+@property (nonatomic, copy, nullable) NSString *message;
+@property (nonatomic, readonly) NSInteger preferredStyle;
+@property (nonatomic, readonly, copy) NSArray<UIAlertAction *> *actions;
++ (instancetype)alertControllerWithTitle:(nullable NSString *)title message:(nullable NSString *)message preferredStyle:(NSInteger)preferredStyle;
+- (void)addAction:(UIAlertAction *)action;
+@end
+@implementation UIAlertController
+- (instancetype)initWithTitle:(nullable NSString *)title message:(nullable NSString *)message preferredStyle:(NSInteger)style {
+    self = [super init];
+    if (self) { self.title = title; _message = [message copy]; _preferredStyle = style; _actions = [NSMutableArray array]; }
+    return self;
+}
++ (instancetype)alertControllerWithTitle:(nullable NSString *)title message:(nullable NSString *)message preferredStyle:(NSInteger)preferredStyle {
+    return [[self alloc] initWithTitle:title message:message preferredStyle:preferredStyle];
+}
+- (NSArray<UIAlertAction *> *)actions { return [_actions copy]; }
+- (void)addAction:(UIAlertAction *)action { if (action) [_actions addObject:action]; }
+@end
+
+@interface UIActivityViewController : UIViewController
+- (instancetype)initWithActivityItems:(NSArray *)activityItems applicationActivities:(nullable NSArray *)applicationActivities;
+@end
+@implementation UIActivityViewController
+- (instancetype)initWithActivityItems:(NSArray *)activityItems applicationActivities:(nullable NSArray *)applicationActivities {
+    (void)activityItems; (void)applicationActivities;
+    return [super init];
+}
+@end
+
+@interface UIDocumentPickerViewController : UIViewController
+@property (nonatomic, weak, nullable) id delegate;
+- (instancetype)initForOpeningContentTypes:(NSArray *)contentTypes;
+- (instancetype)initForOpeningContentTypes:(NSArray *)contentTypes asCopy:(BOOL)asCopy;
+@end
+@implementation UIDocumentPickerViewController
+- (instancetype)initForOpeningContentTypes:(NSArray *)contentTypes { (void)contentTypes; return [super init]; }
+- (instancetype)initForOpeningContentTypes:(NSArray *)contentTypes asCopy:(BOOL)asCopy { (void)contentTypes; (void)asCopy; return [super init]; }
+@end
+
+@interface UIImage : NSObject
+@property (nonatomic, readonly) CGSize size;
++ (nullable instancetype)imageNamed:(NSString *)name;
++ (nullable instancetype)imageWithData:(NSData *)data;
+@end
+@implementation UIImage
++ (nullable instancetype)imageNamed:(NSString *)name { (void)name; return [[self alloc] init]; }
++ (nullable instancetype)imageWithData:(NSData *)data { (void)data; return [[self alloc] init]; }
+@end
+
+@interface UIImageView : UIView
+@property (nonatomic, strong, nullable) UIImage *image;
+- (instancetype)initWithImage:(nullable UIImage *)image;
+@end
+@implementation UIImageView
+- (instancetype)initWithImage:(nullable UIImage *)image {
+    self = [super initWithFrame:CGRectZero];
+    if (self) { _image = image; }
+    return self;
+}
+@end
+
+@interface SFSafariViewController : UIViewController
+@property (nonatomic, strong, readonly) NSURL *url;
+- (instancetype)initWithURL:(NSURL *)URL;
+@end
+@implementation SFSafariViewController
+- (instancetype)initWithURL:(NSURL *)URL {
+    self = [super init];
+    if (self) { _url = URL; }
+    return self;
 }
 @end
 

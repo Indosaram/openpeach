@@ -7,6 +7,7 @@ import {
   compileJsToHbc,
   findHermesToolchain,
   inspectHbcCompatibility,
+  inspectHbcSections,
   readHbcHeader,
   runHermesBytecode,
 } from '../hermes-vm.ts';
@@ -88,6 +89,10 @@ RN.AppRegistry.registerComponent('HermesCounterApp', function() { return HermesC
     const compat = await inspectHbcCompatibility(compiled.hbcPath);
     expect(compat.validHbc).toBe(true);
     expect(compat.compatible).toBe(true);
+
+    const sections = inspectHbcSections(compiled.hbcPath);
+    expect(sections.ok).toBe(true);
+    expect(sections.sectionsText.length).toBeGreaterThan(20);
 
     const run = await runHermesBytecode({
       hbcPath: compiled.hbcPath,

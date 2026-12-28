@@ -157,16 +157,23 @@ function probeHermesBinary(binPath: string): HermesToolchainInfo | null {
 }
 
 /**
- * Locates a verified Meta Hermes runtime (`hermes` + `hermesc` + `hvm`).
+ * Discovers all installed Meta Hermes toolchains across versioned directories
+ * (`~/.openpeach/tools/hermes/`, `~/.openpeach/tools/hermes/v<N>/`, `.omo/tools/hermes/`, `PATH`).
  * Never mistakes unrelated binaries (such as Python `hermes-agent`) for Meta Hermes.
  */
-export function findHermesToolchain(customHermesBin?: string): HermesToolchainInfo | null {
+export function findAllHermesToolchains(customHermesBin?: string): HermesToolchainInfo[] {
   const candidates: string[] = [];
   if (customHermesBin) candidates.push(customHermesBin);
   if (process.env.OPENPEACH_HERMES_BIN) candidates.push(process.env.OPENPEACH_HERMES_BIN);
 
-  const homeHermes = path.join(os.homedir(), '.openpeach', 'tools', 'hermes', 'hermes');
-  candidates.push(homeHermes);
+  const toolsRoot = path.join(os.homedir(), '.openpeach', 'tools', 'hermes');
+  candidates.push(path.join(toolsRoot, 'hermes'));
+  if (fs.existsSync(toolsRoot)) {
+    for (const entry of fs.readdirSync(toolsRoot)) {
+      const sub = path.join(toolsRoot, entry, 'hermes');
+      if (fs.existsSync(sub)) candidates.push(sub);
+    }
+  }
 
   const cwdOmoHermes = path.resolve(process.cwd(), '.omo', 'tools', 'hermes', 'hermes');
   candidates.push(cwdOmoHermes);
@@ -180,14 +187,54 @@ export function findHermesToolchain(customHermesBin?: string): HermesToolchainIn
   }
 
   const seen = new Set<string>();
+  const found: HermesToolchainInfo[] = [];
   for (const cand of candidates) {
     const resolved = path.resolve(cand);
     if (seen.has(resolved)) continue;
     seen.add(resolved);
     const info = probeHermesBinary(resolved);
-    if (info) return info;
+    if (info) found.push(info);
   }
-  return null;
+  return found;
+}
+
+/**
+ * Locates a verified Meta Hermes runtime, preferring one that matches `targetHbcVersion`
+ * when multiple versions are installed.
+ */
+export function findHermesToolchain(
+  customHermesBin?: string,
+  targetHbcVersion?: number,
+): HermesToolchainInfo | null {
+  const all = findAllHermesToolchains(customHermesBin);
+  if (all.length === 0) return null;
+  if (targetHbcVersion !== undefined) {
+    const exact = all.find((t) => t.hbcVersion === targetHbcVersion);
+    if (exact) return exact;
+  }
+  return all[0]!;
+}
+
+/**
+ * Runs Meta `hbcdump -show-section-ranges` on a compatible `.hbc` bundle to inspect
+ * bytecode section layout without executing it.
+ */
+export function inspectHbcSections(hbcPath: string, hermesBin?: string): {
+  ok: boolean;
+  sectionsText: string;
+  hbcdumpBin: string | null;
+} {
+  const header = readHbcHeader(hbcPath);
+  const tc = findHermesToolchain(hermesBin, header.validMagic ? header.hbcVersion : undefined);
+  if (!tc?.hbcdumpBin) {
+    return { ok: false, sectionsText: '', hbcdumpBin: null };
+  }
+  const res = spawnSyncText([tc.hbcdumpBin, '-show-section-ranges', '-c', 'quit', hbcPath], 10000);
+  return {
+    ok: res.exitCode === 0,
+    sectionsText: res.stdout.trim(),
+    hbcdumpBin: tc.hbcdumpBin,
+  };
 }
 
 /**
@@ -248,7 +295,7 @@ export async function inspectHbcCompatibility(
   }
 
   const header = readHbcHeader(absPath);
-  const toolchain = findHermesToolchain(hermesBin);
+  const toolchain = findHermesToolchain(hermesBin, header.validMagic ? header.hbcVersion : undefined);
 
   if (!header.validMagic) {
     return {

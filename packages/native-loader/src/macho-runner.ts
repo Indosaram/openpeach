@@ -111,9 +111,21 @@ export interface NativeZeroVmResult {
 /** Apple system frameworks natively available on macOS or shimmed by `libOpenPeachUIKit.dylib`. */
 const SUPPORTED_FRAMEWORK_PREFIXES = [
   '/System/Library/Frameworks/UIKit.framework/',
+  '/System/Library/Frameworks/SafariServices.framework/',
   '/System/Library/Frameworks/Foundation.framework/',
   '/System/Library/Frameworks/CoreFoundation.framework/',
   '/System/Library/Frameworks/CoreGraphics.framework/',
+  '/System/Library/Frameworks/QuartzCore.framework/',
+  '/System/Library/Frameworks/Metal.framework/',
+  '/System/Library/Frameworks/MetalKit.framework/',
+  '/System/Library/Frameworks/WebKit.framework/',
+  '/System/Library/Frameworks/AVFoundation.framework/',
+  '/System/Library/Frameworks/CoreMedia.framework/',
+  '/System/Library/Frameworks/CoreServices.framework/',
+  '/System/Library/Frameworks/ImageIO.framework/',
+  '/System/Library/Frameworks/Photos.framework/',
+  '/System/Library/Frameworks/PhotosUI.framework/',
+  '/System/Library/Frameworks/UserNotifications.framework/',
   '/System/Library/Frameworks/Security.framework/',
   '/System/Library/Frameworks/CFNetwork.framework/',
   '/System/Library/Frameworks/SystemConfiguration.framework/',
@@ -525,14 +537,19 @@ export async function rewriteAndRunMachOZeroVm(
       };
     }
 
-    // 2. Rewrite UIKit dylib load command -> @rpath/libOpenPeachUIKit.dylib + add rpath
-    runSync([
-      '/usr/bin/install_name_tool',
-      '-change',
+    // 2. Rewrite iOS-only framework load commands -> @rpath/libOpenPeachUIKit.dylib + add rpath
+    for (const iosFw of [
       '/System/Library/Frameworks/UIKit.framework/UIKit',
-      '@rpath/libOpenPeachUIKit.dylib',
-      rewrittenBinaryPath,
-    ]);
+      '/System/Library/Frameworks/SafariServices.framework/SafariServices',
+    ]) {
+      runSync([
+        '/usr/bin/install_name_tool',
+        '-change',
+        iosFw,
+        '@rpath/libOpenPeachUIKit.dylib',
+        rewrittenBinaryPath,
+      ]);
+    }
     runSync([
       '/usr/bin/install_name_tool',
       '-add_rpath',

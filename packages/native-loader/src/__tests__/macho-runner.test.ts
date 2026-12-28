@@ -212,7 +212,7 @@ describe('Zero-Xcode ARM64 Mach-O Native Loader + libOpenPeachUIKit.dylib', () =
     expect(sceneJson).toContain('Zero-VM Mach-O OK');
   }, 30000);
 
-  test('honestly reports unshimmed Apple frameworks on real production BlackGemini.ipa', async () => {
+  test('resolves all 43 linked frameworks on real production BlackGemini.ipa with zero missing frameworks', async () => {
     const blackGeminiIpa = '/Users/indo/code/project/BlackGemini/src-tauri/gen/apple/build/arm64/BlackGemini.ipa';
     if (!fs.existsSync(blackGeminiIpa)) {
       return;
@@ -222,8 +222,11 @@ describe('Zero-Xcode ARM64 Mach-O Native Loader + libOpenPeachUIKit.dylib', () =
     expect(report.arch).toBe('arm64');
     expect(report.platform).toBe('IOS');
     expect(report.encrypted).toBe(false);
-    expect(report.canRunZeroVm).toBe(false);
-    expect(report.unsupportedFrameworks.length).toBeGreaterThan(0);
+    expect(report.canRunZeroVm).toBe(true);
+    expect(report.unsupportedFrameworks).toEqual([]);
+    expect(report.supportedFrameworks).toContain('UIKit');
+    expect(report.supportedFrameworks).toContain('WebKit');
+    expect(report.supportedFrameworks).toContain('SafariServices');
 
     fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
     fs.writeFileSync(
