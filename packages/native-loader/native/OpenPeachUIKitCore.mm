@@ -289,8 +289,13 @@ void op_ensureNSApplicationInitialized(void) {
     return nil;
 }
 - (UIEdgeInsets)safeAreaInsets {
-    const OpenPeachDeviceConfig *cfg = op_getDeviceConfig();
-    return { cfg->safeAreaTop, cfg->safeAreaLeft, cfg->safeAreaBottom, cfg->safeAreaRight };
+    CGSize sz = self.bounds.size;
+    if (sz.width <= 0 || sz.height <= 0) {
+        UIWindow *win = [self window];
+        if (win) sz = win.bounds.size;
+    }
+    OpenPeachSafeAreaInsets sa = op_activeSafeAreaInsetsForSize(sz);
+    return { sa.top, sa.left, sa.bottom, sa.right };
 }
 - (UITraitCollection *)traitCollection { return [UITraitCollection currentTraitCollection]; }
 - (NSArray *)subviews {

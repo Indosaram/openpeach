@@ -19,6 +19,7 @@ import {
   type DevicePresetId,
   type SceneNodeInput,
 } from '../../core/src/index.ts';
+import { resolveWebDeviceIdentity } from './web-device-identity.ts';
 
 export interface NativeSceneFrame {
   x: number;
@@ -643,6 +644,7 @@ export async function rewriteAndRunMachOZeroVm(
 
     // 4. Execute directly as a native macOS process (ZERO Xcode, ZERO simctl!)
     const device = resolveDevicePreset(options.device ?? DEFAULT_DEVICE_PRESET_ID);
+    const webIdentity = resolveWebDeviceIdentity(device);
     const defaultHomeDir = path.join(workDir, 'home');
     fs.mkdirSync(defaultHomeDir, { recursive: true });
 
@@ -671,7 +673,18 @@ export async function rewriteAndRunMachOZeroVm(
       OPENPEACH_SAFE_AREA_BOTTOM: String(device.safeArea.bottom),
       OPENPEACH_SAFE_AREA_LEFT: String(device.safeArea.left),
       OPENPEACH_SAFE_AREA_RIGHT: String(device.safeArea.right),
+      OPENPEACH_SAFE_AREA_LANDSCAPE_TOP: String(device.safeAreaLandscape.top),
+      OPENPEACH_SAFE_AREA_LANDSCAPE_BOTTOM: String(device.safeAreaLandscape.bottom),
+      OPENPEACH_SAFE_AREA_LANDSCAPE_LEFT: String(device.safeAreaLandscape.left),
+      OPENPEACH_SAFE_AREA_LANDSCAPE_RIGHT: String(device.safeAreaLandscape.right),
       OPENPEACH_DEVICE_FPS: String(device.fps),
+      OPENPEACH_WEB_USER_AGENT: webIdentity.userAgent,
+      OPENPEACH_WEB_PLATFORM: webIdentity.platform,
+      OPENPEACH_WEB_VENDOR: webIdentity.vendor,
+      OPENPEACH_WEB_MAX_TOUCH_POINTS: String(webIdentity.maxTouchPoints),
+      OPENPEACH_WEB_POINTER: webIdentity.pointer,
+      OPENPEACH_WEB_HOVER: webIdentity.hover,
+      OPENPEACH_WEB_HAS_TOUCH: webIdentity.hasTouch ? '1' : '0',
     };
     if (options.guiMode || captureWindowPngPath) {
       execEnv.OPENPEACH_GUI_MODE = '1';
