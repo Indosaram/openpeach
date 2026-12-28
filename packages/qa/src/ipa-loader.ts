@@ -1493,7 +1493,88 @@ export function extractAndInspectIpa(
   options: ExtractIpaOptions = {}
 ): ExtractedIpaHandle {
   const absIpaPath = path.resolve(ipaPath);
-  if (!fs.existsSync(absIpaPath) || !fs.statSync(absIpaPath).isFile()) {
+  if (!fs.existsSync(absIpaPath)) {
+    throw new IpaValidationError('FILE_NOT_FOUND', `IPA or .app bundle not found: ${absIpaPath}`);
+  }
+
+  // Support unpacked `.app` bundles directly (PeachSim parity: `openpeach open ./MyApp.app`)
+  const stat = fs.statSync(absIpaPath);
+  if (stat.isDirectory() && absIpaPath.toLowerCase().endsWith('.app')) {
+    const srcInfoPlist = path.join(absIpaPath, 'Info.plist');
+    if (!fs.existsSync(srcInfoPlist) || !fs.statSync(srcInfoPlist).isFile()) {
+      throw new IpaValidationError(
+        'MISSING_INFO_PLIST',
+        `Invalid .app bundle: missing Info.plist inside ${path.basename(absIpaPath)}/.`
+      );
+    }
+    const ownsExtractDir = !options.extractDir;
+    const extractDir = options.extractDir
+      ? path.resolve(options.extractDir)
+      : fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-app-'));
+    const appBundleName = path.basename(absIpaPath);
+    const appBundleDir = path.join(extractDir, 'Payload', appBundleName);
+    fs.mkdirSync(path.dirname(appBundleDir), { recursive: true });
+    fs.cpSync(absIpaPath, appBundleDir, { recursive: true });
+
+    const cleanup = () => {
+      if (ownsExtractDir) {
+        fs.rmSync(extractDir, { recursive: true, force: true });
+      }
+    };
+
+    try {
+      let entryCount = 0;
+      let totalBytes = 0;
+      const walkCount = (dir: string) => {
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+          entryCount += 1;
+          const p = path.join(dir, ent.name);
+          if (ent.isDirectory()) walkCount(p);
+          else if (ent.isFile()) totalBytes += fs.statSync(p).size;
+        }
+      };
+      walkCount(appBundleDir);
+
+      const plistBuf = fs.readFileSync(path.join(appBundleDir, 'Info.plist'));
+      const rawPlist = parsePlistBuffer(plistBuf);
+      const metadata = extractMetadataFromPlist(rawPlist);
+
+      let machO: MachOInspection | null = null;
+      let execBuf: Buffer | null = null;
+      if (metadata.executableName) {
+        const execPath = path.join(appBundleDir, metadata.executableName);
+        if (fs.existsSync(execPath) && fs.statSync(execPath).isFile()) {
+          execBuf = fs.readFileSync(execPath);
+          machO = inspectMachOBuffer(execBuf, execPath);
+        }
+      }
+
+      const payload = detectPayload(appBundleDir, metadata, machO, execBuf);
+      const inspection: IpaInspection = {
+        ipaPath: absIpaPath,
+        archiveSizeBytes: totalBytes,
+        entryCount,
+        uncompressedBytes: totalBytes,
+        appBundleName,
+        appBundleRelPath: `Payload/${appBundleName}`,
+        metadata,
+        machO,
+        payload,
+      };
+      return {
+        ipaPath: absIpaPath,
+        extractDir,
+        appBundleDir,
+        inspection,
+        cleanup,
+      };
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+  }
+
+  if (!stat.isFile()) {
     throw new IpaValidationError('FILE_NOT_FOUND', `IPA file not found: ${absIpaPath}`);
   }
 

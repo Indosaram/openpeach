@@ -145,6 +145,7 @@ const RUNTIME_ENGINE = detectRuntimeEngine();
 const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIME_ENGINE.mode})
 
 Usage:
+  openpeach open <file.ipa|dir.app> [--port 4173] [--device <preset>] [--headless] [--screenshot <file.png>] [--json] Open an unencrypted .ipa or .app bundle directly (live Simulator via ARM64 repack, or Browser Studio for RN/WebView)
   openpeach run <dir|file.ipa> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
   openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--embedded off|auto|force] Build self-contained static browser export (zero /ws server)
   openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] [--update-manifest] Serve static preview under /previews/<id>/ and optionally update previews.json
@@ -701,9 +702,21 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   }
   await installSkiaTextMeasurer();
   runReplay(filePath);
+} else if (cmd === 'open') {
+  const { findIpaArg, runIpaOpenCommand } = await import('./commands/ipa.ts');
+  const ipaPath = findIpaArg(args) ?? args.find((a) => !a.startsWith('-'));
+  if (!ipaPath) {
+    console.error('Usage: openpeach open <file.ipa|dir.app> [--port 4173] [--device <preset>] [--headless] [--screenshot <file.png>] [--json]');
+    process.exit(2);
+  }
+  const devicePreset = parseDeviceArg(args);
+  const rawPort = parseFlagValue(args, '--port');
+  const port = rawPort ? Number(rawPort) : 4173;
+  const exitCode = await runIpaOpenCommand(ipaPath, args, devicePreset, Number.isFinite(port) ? port : 4173);
+  process.exit(exitCode);
 } else if (cmd === 'run') {
   const { dirArg, port, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(args);
-  if (dirArg.toLowerCase().endsWith('.ipa')) {
+  if (dirArg.toLowerCase().endsWith('.ipa') || dirArg.toLowerCase().endsWith('.app')) {
     const { runIpaLiveServer } = await import('./commands/ipa.ts');
     await runIpaLiveServer(dirArg, { port, devicePreset });
   } else {

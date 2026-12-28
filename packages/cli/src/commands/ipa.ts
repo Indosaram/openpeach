@@ -70,7 +70,7 @@ export function findIpaArg(args: string[]): string | null {
       }
       continue;
     }
-    if (a.toLowerCase().endsWith('.ipa')) {
+    if (a.toLowerCase().endsWith('.ipa') || a.toLowerCase().endsWith('.app')) {
       return a;
     }
   }
@@ -100,6 +100,36 @@ function formatIpaTestSummary(report: IpaTestReport): string {
     lines.push(`    ${icon} ${c.name}: ${c.detail}`);
   }
   return lines.join('\n');
+}
+
+export async function runIpaOpenCommand(
+  ipaPath: string,
+  args: string[],
+  devicePreset: DevicePreset,
+  port: number
+): Promise<number> {
+  const info = inspectIpa(ipaPath);
+  const fw = info.payload.framework;
+  const isBrowserRunnable =
+    (fw === 'react-native' && info.payload.rnBundleFormat === 'plain-js') ||
+    ((fw === 'capacitor' || fw === 'cordova') && Boolean(info.payload.webBundleDir));
+  if (isBrowserRunnable) {
+    await runIpaLiveServer(ipaPath, { port, devicePreset });
+    return 0;
+  }
+  const report = await runIpaTest(ipaPath, {
+    device: devicePreset,
+    mode: 'auto',
+    keepRunning: true,
+    openGui: !args.includes('--headless'),
+    screenshotOutPath: parseFlag(args, '--screenshot'),
+  });
+  if (args.includes('--json')) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(formatIpaTestSummary(report));
+  }
+  return report.passed ? 0 : 1;
 }
 
 export async function runIpaTestCommand(

@@ -116,6 +116,10 @@ export interface RunIpaTestOptions {
   scale?: number;
   /** Virtual time budget in ms for headless Chrome webview capture (default: 4000). */
   webviewTimeoutMs?: number;
+  /** Keep the launched simulator app running after capture (used by `openpeach open`). */
+  keepRunning?: boolean;
+  /** Open macOS Simulator.app GUI window when launching on iOS Simulator. */
+  openGui?: boolean;
 }
 
 export interface IpaTestReport {
@@ -195,6 +199,39 @@ function isNonBlankRgba(rgba: Uint8Array): boolean {
   return false;
 }
 
+function hasAvailableIosSimulator(): boolean {
+  if (process.platform !== 'darwin') return false;
+  try {
+    const proc = Bun.spawnSync(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 5000,
+    });
+    if (proc.exitCode !== 0) return false;
+    const parsed = JSON.parse(Buffer.from(proc.stdout).toString('utf8'));
+    const devicesMap = parsed?.devices ?? {};
+    for (const [runtime, list] of Object.entries(devicesMap)) {
+      if (!runtime.includes('iOS') || !Array.isArray(list)) continue;
+      for (const d of list as Array<{ isAvailable?: boolean }>) {
+        if (d.isAvailable !== false) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function canRepackArm64ForSimulator(machO: IpaInspection['machO']): boolean {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') return false;
+  if (!machO || machO.isEncrypted || machO.isSimulatorCompatible) return false;
+  if (!machO.architectures.includes('arm64')) return false;
+  // Exclude tiny synthetic header-only test fixtures; real compiled iOS Mach-O binaries are >= 16 KB.
+  if (machO.fileSizeBytes < 16_384) return false;
+  if (!fs.existsSync('/usr/bin/vtool') || !fs.existsSync('/usr/bin/codesign')) return false;
+  return hasAvailableIosSimulator();
+}
+
 function resolveMode(
   inspection: IpaInspection,
   requested: RequestedIpaMode
@@ -229,9 +266,15 @@ function resolveMode(
     if (machO?.isSimulatorCompatible && process.platform === 'darwin') {
       return { mode: 'native-simulator', reason: 'Explicitly requested --mode simulator for simulator-compatible Mach-O.' };
     }
+    if (canRepackArm64ForSimulator(machO)) {
+      return {
+        mode: 'native-simulator',
+        reason: 'Explicitly requested --mode simulator; repacking unencrypted arm64 iOS Mach-O for Apple Silicon iOS Simulator.',
+      };
+    }
     return {
       mode: 'bundle-audit-preview',
-      reason: 'IPA binary does not contain an ios-simulator Mach-O slice (or host is non-macOS); falling back to bundle-audit-preview.',
+      reason: 'IPA binary cannot run on iOS Simulator (encrypted, non-arm64, or non-macOS host); falling back to bundle-audit-preview.',
     };
   }
   if (requested === 'device') {
@@ -278,6 +321,13 @@ function resolveMode(
       mode: 'bundle-audit-preview',
       reason:
         'Mach-O executable is FairPlay DRM-encrypted (cryptid != 0); cannot execute on host. Running honest bundle audit + visual preview.',
+    };
+  }
+
+  if (canRepackArm64ForSimulator(machO)) {
+    return {
+      mode: 'native-simulator',
+      reason: `Unencrypted arm64 ${payload.framework} binary on Apple Silicon macOS; repacking LC_BUILD_VERSION (IOS -> IOSSIMULATOR) to run live on iOS Simulator.`,
     };
   }
 
@@ -825,12 +875,184 @@ async function runWebViewBundleTest(
 }
 
 // ============================================================================
-// Mode 3: Native iOS Simulator (`xcrun simctl`) for simulator-compatible slices
+// Mode 3: Native iOS Simulator (`xcrun simctl`) + Apple Silicon ARM64 Repack
 // ============================================================================
+
+function isMachOFile(filePath: string): boolean {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const hdr = Buffer.alloc(4);
+    const n = fs.readSync(fd, hdr, 0, 4, 0);
+    fs.closeSync(fd);
+    if (n < 4) return false;
+    const magic = hdr.readUInt32BE(0);
+    return (
+      magic === 0xcffaedfe || // MH_MAGIC_64 (LE)
+      magic === 0xfeedfacf || // MH_MAGIC_64 (BE)
+      magic === 0xcafebabe || // FAT_MAGIC
+      magic === 0xbebafeca    // FAT_CIGAM
+    );
+  } catch {
+    return false;
+  }
+}
+
+export interface Arm64RepackResult {
+  patchedCount: number;
+  strippedDirs: string[];
+  errors: string[];
+}
+
+/**
+ * Repacks an unencrypted `arm64 (platform IOS)` `.app` bundle (in a temp copy) so it can
+ * install and execute natively on an Apple Silicon iOS Simulator:
+ *   1. Strips incompatible extensions (`PlugIns/`, `Watch/`) from the temp copy.
+ *   2. Patches `LC_BUILD_VERSION` from `PLATFORM_IOS (2)` -> `PLATFORM_IOSSIMULATOR (7)`
+ *      on the main executable and all embedded Frameworks/dylibs using `/usr/bin/vtool`.
+ *   3. Ad-hoc re-signs the bundle with `/usr/bin/codesign --force --sign - --deep`.
+ */
+export function patchArm64IosAppForSimulator(
+  appBundleDir: string,
+  executableName: string | null
+): Arm64RepackResult {
+  const strippedDirs: string[] = [];
+  const errors: string[] = [];
+  let patchedCount = 0;
+
+  for (const sub of ['PlugIns', 'Watch']) {
+    const p = path.join(appBundleDir, sub);
+    if (fs.existsSync(p)) {
+      fs.rmSync(p, { recursive: true, force: true });
+      strippedDirs.push(sub);
+    }
+  }
+
+  const candidateBins: string[] = [];
+  if (executableName) {
+    const mainBin = path.join(appBundleDir, executableName);
+    if (fs.existsSync(mainBin) && fs.statSync(mainBin).isFile()) {
+      candidateBins.push(mainBin);
+    }
+  }
+
+  const fwRoot = path.join(appBundleDir, 'Frameworks');
+  if (fs.existsSync(fwRoot) && fs.statSync(fwRoot).isDirectory()) {
+    const walk = (dir: string) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          walk(full);
+        } else if (ent.isFile() && isMachOFile(full)) {
+          candidateBins.push(full);
+        }
+      }
+    };
+    walk(fwRoot);
+  }
+
+  for (const binPath of candidateBins) {
+    const show = Bun.spawnSync(['/usr/bin/vtool', '-show-build', binPath], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 10000,
+    });
+    const out = Buffer.from(show.stdout).toString('utf8');
+    if (!/\bplatform\s+IOS\b/.test(out)) continue;
+
+    const minosMatch = out.match(/\bminos\s+([0-9]+(?:\.[0-9]+)?)/);
+    const minos = minosMatch ? minosMatch[1]! : '15.0';
+    const patchedTmp = `${binPath}.openpeach-sim`;
+    const patch = Bun.spawnSync(
+      ['/usr/bin/vtool', '-set-build-version', '7', minos, '18.0', '-replace', '-output', patchedTmp, binPath],
+      { stdout: 'pipe', stderr: 'pipe', timeout: 15000 }
+    );
+    if (patch.exitCode === 0 && fs.existsSync(patchedTmp)) {
+      const mode = fs.statSync(binPath).mode;
+      fs.renameSync(patchedTmp, binPath);
+      fs.chmodSync(binPath, mode | 0o111);
+      patchedCount += 1;
+    } else {
+      fs.rmSync(patchedTmp, { force: true });
+      errors.push(`${path.basename(binPath)}: ${Buffer.from(patch.stderr).toString('utf8').trim()}`);
+    }
+  }
+
+  const sign = Bun.spawnSync(['/usr/bin/codesign', '--force', '--sign', '-', '--deep', appBundleDir], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    timeout: 30000,
+  });
+  if (sign.exitCode !== 0) {
+    errors.push(`codesign: ${Buffer.from(sign.stderr).toString('utf8').trim().slice(0, 200)}`);
+  }
+
+  return { patchedCount, strippedDirs, errors };
+}
+
+function ensureSimulatorBooted(): { udid: string; name: string } {
+  try {
+    const booted = discoverSimulator();
+    return { udid: booted.udid, name: booted.name };
+  } catch {
+    // Boot the first available iPhone iOS simulator
+    const proc = Bun.spawnSync(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 10000,
+    });
+    if (proc.exitCode !== 0) {
+      throw new Error('Failed to list iOS Simulators via xcrun simctl.');
+    }
+    const parsed = JSON.parse(Buffer.from(proc.stdout).toString('utf8'));
+    const devicesMap = parsed?.devices ?? {};
+    let candidate: { udid: string; name: string } | null = null;
+    for (const [runtime, list] of Object.entries(devicesMap)) {
+      if (!runtime.includes('iOS') || !Array.isArray(list)) continue;
+      for (const d of list as Array<{ udid?: string; name?: string; isAvailable?: boolean }>) {
+        if (d.isAvailable === false || !d.udid) continue;
+        if (!candidate || (d.name ?? '').includes('iPhone')) {
+          candidate = { udid: d.udid, name: d.name ?? 'iOS Simulator' };
+          if ((d.name ?? '').includes('iPhone')) break;
+        }
+      }
+      if (candidate && candidate.name.includes('iPhone')) break;
+    }
+    if (!candidate) {
+      throw new Error('No available iOS Simulator found. Install an iOS Simulator runtime in Xcode.');
+    }
+    Bun.spawnSync(['xcrun', 'simctl', 'boot', candidate.udid], { stdout: 'pipe', stderr: 'pipe', timeout: 15000 });
+    Bun.spawnSync(['xcrun', 'simctl', 'bootstatus', candidate.udid, '-b'], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 60000,
+    });
+    return candidate;
+  }
+}
+
+function isSimulatorAppAlive(udid: string, bundleId: string): { alive: boolean; pid: number | null } {
+  const proc = Bun.spawnSync(['xcrun', 'simctl', 'spawn', udid, 'launchctl', 'list'], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    timeout: 5000,
+  });
+  if (proc.exitCode !== 0) return { alive: false, pid: null };
+  const text = Buffer.from(proc.stdout).toString('utf8');
+  for (const line of text.split('\n')) {
+    if (!line.includes(bundleId)) continue;
+    const cols = line.trim().split(/\s+/);
+    const pid = Number(cols[0]);
+    if (Number.isFinite(pid) && pid > 0) {
+      return { alive: true, pid };
+    }
+  }
+  return { alive: false, pid: null };
+}
 
 async function runNativeSimulatorTest(
   handle: ExtractedIpaHandle,
-  screenshotOutPath: string | null
+  screenshotOutPath: string | null,
+  options: { keepRunning?: boolean; openGui?: boolean } = {}
 ): Promise<{
   checks: IpaTestCheck[];
   screenshotBytes: number;
@@ -849,27 +1071,56 @@ async function runNativeSimulatorTest(
   }
 
   try {
-    const sim = discoverSimulator();
+    const needsRepack = !handle.inspection.machO?.isSimulatorCompatible && canRepackArm64ForSimulator(handle.inspection.machO);
+    if (needsRepack) {
+      const repack = patchArm64IosAppForSimulator(handle.appBundleDir, handle.inspection.metadata.executableName);
+      checks.push({
+        id: 'arm64_sim_repack',
+        name: 'ARM64 iOS -> Simulator binary repack',
+        status: repack.patchedCount > 0 ? 'pass' : 'fail',
+        detail: `Patched ${repack.patchedCount} Mach-O binary(s) to PLATFORM_IOSSIMULATOR + ad-hoc signed${
+          repack.strippedDirs.length > 0 ? ` (stripped ${repack.strippedDirs.join(', ')})` : ''
+        }${repack.errors.length > 0 ? `; warnings: ${repack.errors.join(' | ').slice(0, 200)}` : ''}.`,
+      });
+      if (repack.patchedCount === 0) {
+        return { checks, screenshotBytes: 0, screenshotPath: null };
+      }
+    }
+
+    const sim = ensureSimulatorBooted();
+    if (options.openGui) {
+      Bun.spawnSync(['open', '-a', 'Simulator', '--args', '-CurrentDeviceUDID', sim.udid], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 5000,
+      });
+    }
     installApp(sim.udid, handle.appBundleDir);
     launchApp(sim.udid, bundleId);
-    await new Promise((r) => setTimeout(r, 1500));
+    await new Promise((r) => setTimeout(r, 2500));
+
+    const liveness = isSimulatorAppAlive(sim.udid, bundleId);
 
     const outPath =
       screenshotOutPath ??
       path.join(os.tmpdir(), `openpeach-ipa-sim-${Date.now()}.png`);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     const captured = await captureSimulatorScreenshot(sim.udid, outPath);
-    try {
-      terminateApp(sim.udid, bundleId);
-    } catch {
-      // ignore if app already exited
+    if (!options.keepRunning) {
+      try {
+        terminateApp(sim.udid, bundleId);
+      } catch {
+        // ignore if app already exited
+      }
     }
 
     checks.push({
       id: 'simctl_launch_capture',
       name: 'iOS Simulator install, launch & screenshot',
-      status: captured.png.byteLength > 1024 ? 'pass' : 'fail',
-      detail: `Launched ${bundleId} on ${sim.name} (${sim.udid}), captured ${captured.width}x${captured.height} PNG (${captured.png.byteLength} bytes).`,
+      status: liveness.alive && captured.png.byteLength > 1024 ? 'pass' : 'fail',
+      detail: liveness.alive
+        ? `Launched ${bundleId} (PID ${liveness.pid}, alive after 2.5s) on ${sim.name}, captured ${captured.width}x${captured.height} PNG (${captured.png.byteLength} bytes).`
+        : `App ${bundleId} exited before 2.5s on ${sim.name} (likely incompatible device-only symbol or missing runtime resource); captured ${captured.png.byteLength} bytes.`,
     });
 
     const finalPath = screenshotOutPath ? outPath : null;
@@ -1374,7 +1625,10 @@ export async function runIpaTest(
       screenshotBytes = res.screenshotBytes;
       finalScreenshotPath = res.screenshotPath;
     } else if (mode === 'native-simulator') {
-      const res = await runNativeSimulatorTest(handle, screenshotOutPath);
+      const res = await runNativeSimulatorTest(handle, screenshotOutPath, {
+        keepRunning: options.keepRunning,
+        openGui: options.openGui,
+      });
       checks.push(...res.checks);
       screenshotBytes = res.screenshotBytes;
       finalScreenshotPath = res.screenshotPath;
