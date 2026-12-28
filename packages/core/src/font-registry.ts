@@ -1117,4 +1117,3 @@ export function clearLoadedCjkFonts(): void {
   loadedCjkFontBuffers.clear();
   inflightCjkFetches.clear();
 }
-

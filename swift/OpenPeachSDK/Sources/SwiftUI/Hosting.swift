@@ -613,6 +613,7 @@ internal struct _OpenPeachRenderContext {
     var inLazyGrid: Bool = false
     var gridVStackDepth: Int = 0
     var inZStack: Bool = false
+    var inIntrinsicZStack: Bool = false
     var isInGlassEffect: Bool = false
     var isInPresentedSheet: Bool = false
     let onInvalidate: @MainActor () -> Void
@@ -1825,6 +1826,27 @@ extension VStack: _OpenPeachPrimitiveRenderable {
             wrapper.addSubview(inner.view)
             return _RenderedNode(view: wrapper, size: CGSize(width: totalW, height: totalH), expandsWidth: true, expandsHeight: inner.expandsHeight)
         }
+        if context.inIntrinsicZStack {
+            var childCtx = context.child("VStack")
+            childCtx.inIntrinsicZStack = false
+            let children = _flattenNodes(content, context: childCtx)
+            let hasSpacerH = children.contains { $0.expandsHeight }
+            if !hasSpacerH {
+                let padLeft: CGFloat = 16
+                let padRight: CGFloat = 16
+                let padTop: CGFloat = 18
+                let padBottom: CGFloat = 16
+                let inner = _layoutVStack(children: children, alignment: .leading, spacing: spacing ?? 7, proposed: CGSize(width: max(0, context.proposedSize.width - padLeft - padRight), height: context.proposedSize.height), context: context)
+                let totalW = context.proposedSize.width > 0 ? context.proposedSize.width : (inner.size.width + padLeft + padRight)
+                let totalH = inner.size.height + padTop + padBottom
+                let wrapper = UIView(frame: CGRect(x: 0, y: 0, width: totalW, height: totalH))
+                wrapper.backgroundColor = .clear
+                inner.view.frame = CGRect(x: padLeft, y: padTop, width: inner.size.width, height: inner.size.height)
+                wrapper.addSubview(inner.view)
+                return _RenderedNode(view: wrapper, size: CGSize(width: totalW, height: totalH), expandsWidth: true, expandsHeight: false)
+            }
+            return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
+        }
         let children = _flattenNodes(content, context: context.child("VStack"))
         return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
     }
@@ -1900,7 +1922,7 @@ extension ZStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         var zCtx = context.child("ZStack")
         zCtx.inZStack = true
-        let children = _flattenNodes(content, context: zCtx)
+        var children = _flattenNodes(content, context: zCtx)
         let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
             let v = UIView()
             v.backgroundColor = .clear
@@ -1913,9 +1935,23 @@ extension ZStack: _OpenPeachPrimitiveRenderable {
         }
 
         let maxW = children.reduce(CGFloat(0)) { max($0, $1.size.width) }
-        let maxH = children.reduce(CGFloat(0)) { max($0, $1.size.height) }
+        let nonExpandingMaxH = children.filter { !$0.expandsHeight }.reduce(CGFloat(0)) { max($0, $1.size.height) }
+        let hasExpandingH = children.contains { $0.expandsHeight }
+        let hasFullBleedOrScroll = children.contains {
+            $0.expandsHeight && (!$0.ignoredSafeAreaEdges.isEmpty || $0.view is UIScrollView)
+        }
+        let maxH: CGFloat
+        if nonExpandingMaxH > 0 && hasExpandingH && !hasFullBleedOrScroll {
+            maxH = nonExpandingMaxH
+            var zCtx2 = context.child("ZStack", proposedSize: CGSize(width: maxW, height: maxH))
+            zCtx2.inZStack = true
+            zCtx2.inIntrinsicZStack = true
+            children = _flattenNodes(content, context: zCtx2)
+        } else {
+            maxH = children.reduce(CGFloat(0)) { max($0, $1.size.height) }
+        }
         let expandsW = children.contains { $0.expandsWidth }
-        let expandsH = children.contains { $0.expandsHeight }
+        let expandsH = hasFullBleedOrScroll ? true : (nonExpandingMaxH > 0 && hasExpandingH ? false : hasExpandingH)
         let size = CGSize(width: maxW, height: maxH)
 
         let applySafeInset =
@@ -2534,7 +2570,7 @@ private func _renderTableContainer<Content: View>(
         let firstSectionHasHeader = !(sections.first?.headerTitle?.isEmpty ?? true)
         firstTopInset = (context.navigationSink?.displayMode == .inline)
             ? 6.0
-            : (firstSectionHasHeader ? (43.0 / 3.0) : (31.0 / 3.0))
+            : (firstSectionHasHeader ? (43.0 / 3.0) : (isForm ? 10.0 : (31.0 / 3.0)))
         uppercasesHeaders = false
         headerHeight = 36
         headerFont = .systemFont(ofSize: 17, weight: .semibold)
@@ -2770,6 +2806,11 @@ private func _renderNavigationContainer<Root: View>(
 
     let renderedRoot = _renderAnyView(rootView, context: innerCtx)
     sink.apply(to: rootVC)
+
+    let isScrollRoot = (renderedRoot.view is UIScrollView) && !(renderedRoot.view is UITableView)
+    if isScrollRoot && sink.displayMode == nil && context.tabBarBottomInset == 0 {
+        rootVC.navigationItem.largeTitleDisplayMode = .never
+    }
 
     let effectiveScheme = sink.preferredColorScheme ?? context.environment.colorScheme
     if let scheme = sink.preferredColorScheme {
@@ -3967,18 +4008,24 @@ extension Picker: _OpenPeachPrimitiveRenderable {
 
 extension LazyVGrid: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
-        let availW = context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width
         let rowGap = spacing ?? 8
         let colGap = columns.first?.spacing ?? 8
 
         let colCount: Int
+        let isAdaptive: Bool
+        let availW: CGFloat
         if columns.count == 1, case let .adaptive(minimum, _) = columns[0].size {
+            availW = UIScreen.main.bounds.width
             colCount = max(1, Int(floor((availW + colGap) / (max(1, minimum) + colGap))))
+            isAdaptive = true
         } else {
+            availW = context.proposedSize.width > 0 ? context.proposedSize.width : UIScreen.main.bounds.width
             colCount = max(1, columns.count)
+            isAdaptive = false
         }
         let cellW = max(1, (availW - colGap * CGFloat(colCount - 1)) / CGFloat(colCount))
-        let itemCtx = context.child("LazyVGrid", proposedSize: CGSize(width: cellW, height: context.proposedSize.height))
+        var itemCtx = context.child("LazyVGrid", proposedSize: CGSize(width: isAdaptive ? availW : cellW, height: context.proposedSize.height))
+        itemCtx.inLazyGrid = isAdaptive
         let children = _flattenNodes(content, context: itemCtx)
 
         var rowHeights: [CGFloat] = []
@@ -4013,11 +4060,16 @@ extension LazyVGrid: _OpenPeachPrimitiveRenderable {
                 let idx = r * colCount + c
                 guard idx < children.count else { break }
                 let child = children[idx]
-                let cellX = CGFloat(c) * (cellW + colGap)
-                let drawW = min(cellW, child.size.width)
-                let x = cellX + max(0, (cellW - drawW) / 2)
-                let y = cursorY + max(0, (rh - child.size.height) / 2)
-                _setFrameIfChanged(child.view, to: CGRect(x: x, y: y, width: drawW, height: child.size.height))
+                if isAdaptive {
+                    let x = CGFloat(c) * (cellW + colGap)
+                    _setFrameIfChanged(child.view, to: CGRect(x: x, y: cursorY, width: child.size.width, height: child.size.height))
+                } else {
+                    let cellX = CGFloat(c) * (cellW + colGap)
+                    let drawW = min(cellW, child.size.width)
+                    let x = cellX + max(0, (cellW - drawW) / 2)
+                    let y = cursorY + max(0, (rh - child.size.height) / 2)
+                    _setFrameIfChanged(child.view, to: CGRect(x: x, y: y, width: drawW, height: child.size.height))
+                }
                 subviews.append(child.view)
             }
             cursorY += rh + rowGap
@@ -4358,6 +4410,9 @@ extension _FrameModifierView: _OpenPeachPrimitiveRenderable {
 
 extension _PaddingModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        if context.inLazyGrid {
+            return _renderAnyView(content, context: context.child("pad"))
+        }
         let innerProposal = CGSize(
             width: max(0, context.proposedSize.width - insets.leading - insets.trailing),
             height: max(0, context.proposedSize.height - insets.top - insets.bottom)
@@ -4390,7 +4445,7 @@ extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
         var childCtx = context.child("bgContent")
         childCtx.backgroundSafeAreaBleed = EdgeInsets()
         let child = _renderAnyView(content, context: childCtx)
-        if child.view is UITableView {
+        if child.view is UITableView || (child.view is UIScrollView && context.navigationController != nil) {
             return child
         }
         if child.view is UIScrollView && child.view.backgroundColor == nil {
@@ -4436,6 +4491,9 @@ extension _BackgroundModifierView: _OpenPeachPrimitiveRenderable {
 extension _OverlayModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let child = _renderAnyView(content, context: context.child("ovContent"))
+        if context.inLazyGrid {
+            return child
+        }
         let ov = _renderAnyView(overlay, context: context.child("ov", proposedSize: child.size))
         let (container, reused) = context.reuseOrCreateView(as: UIView.self) {
             let v = UIView(frame: CGRect(origin: .zero, size: child.size))

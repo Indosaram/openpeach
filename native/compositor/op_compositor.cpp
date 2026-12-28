@@ -2491,7 +2491,7 @@ struct op_compositor {
                   return OP_COMP_ERR_INVALID_COMMIT;
                 }
                 const double sanitized =
-                    (std::isfinite(sigma) && sigma > 0.0) ? sigma : 0.0;
+                    (std::isfinite(sigma) && sigma > 0.0) ? std::min(sigma, 256.0) : 0.0;
                 if (sanitized != node->backdrop_blur_sigma) {
                   node->backdrop_blur_sigma = sanitized;
                   local_changed = true;
@@ -4536,7 +4536,7 @@ OP_COMP_API int32_t op_comp_set_layer_backdrop_blur(
     return OP_COMP_ERR_INVALID_ARG;
   }
   auto& node = it->second;
-  node.backdrop_blur_sigma = (sigma > 0.0) ? sigma : 0.0;
+  node.backdrop_blur_sigma = (sigma > 0.0) ? std::min(sigma, 256.0) : 0.0;
   auto clamp01 = [](double v) -> double {
     return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.0;
   };
