@@ -42,17 +42,25 @@ BOOL op_isGuiModeEnabled(void) {
 }
 
 static BOOL gAppKitStarted = NO;
+static id _Nullable gOpenPeachActivityToken = nil;
 
 void op_ensureNSApplicationInitialized(void) {
     if (gAppKitStarted) return;
     gAppKitStarted = YES;
     NSApplication *nsApp = [NSApplication sharedApplication];
     [nsApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    if (!gOpenPeachActivityToken) {
+        gOpenPeachActivityToken = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                              reason:@"OpenPeach Zero-VM rendering and capture"];
+    }
 }
 
 // ---------------------------------------------------------------------------
 // OpenPeachNSWindow: prevents macOS from shrinking the window below the
-// requested device preset logical dimensions on smaller host screens.
+// requested device preset logical dimensions on smaller host screens, and
+// keeps occlusionState visible so WebKit never suspends rAF/CSS animations
+// when another app, fullscreen window, or Space occludes the host window.
 // ---------------------------------------------------------------------------
 @interface OpenPeachNSWindow : NSWindow
 @end
@@ -61,6 +69,9 @@ void op_ensureNSApplicationInitialized(void) {
 - (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(nullable NSScreen *)screen {
     (void)screen;
     return frameRect;
+}
+- (NSWindowOcclusionState)occlusionState {
+    return [super occlusionState] | NSWindowOcclusionStateVisible;
 }
 @end
 

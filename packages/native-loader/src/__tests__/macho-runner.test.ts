@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_DEVICE_PRESET_ID, resolveDevicePreset } from '../../../core/src/index.ts';
+import { decodePngToRgba } from '../../../qa/src/simctl-oracle.ts';
 import {
   analyzeMachOForNativeLoader,
   ensureOpenPeachUIKitDylib,
@@ -1405,4 +1406,94 @@ int main(int argc, char *argv[]) {
       serverProc.kill();
     }
   }, 45000);
+
+  test('regression: hidden/occluded window finite animation still settles to its real end state without timing out', async () => {
+    const preset = resolveDevicePreset('iphone-17-pro');
+    const ipaPath = buildIosFixtureIpa({
+      name: 'HiddenOccludedAnim',
+      bundleId: 'dev.openpeach.hiddenoccludedanim',
+      frameworks: ['Foundation', 'CoreGraphics', 'UIKit', 'WebKit'],
+      outIpaPath: path.join(EVIDENCE_DIR, 'HiddenOccludedAnim.ipa'),
+      objcSource: `
+#import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
+
+@interface HiddenOccludedDelegate : UIResponder <UIApplicationDelegate>
+@property (strong, nonatomic) UIWindow *window;
+@end
+
+@implementation HiddenOccludedDelegate
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    (void)application; (void)launchOptions;
+    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    UIViewController *vc = [[UIViewController alloc] init];
+    UIView *root = [[UIView alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    vc.view = root;
+    self.window.rootViewController = vc;
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:root.bounds configuration:[[WKWebViewConfiguration alloc] init]];
+    NSString *html = @"<!doctype html><html><head><style>"
+      "html,body{margin:0;width:100%;height:100%;background:#101218;overflow:hidden;}"
+      "@keyframes reveal{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:translateY(0)}}"
+      "#ref{position:fixed;top:16px;left:16px;width:40px;height:40px;background:#223355;}"
+      "#hero{position:fixed;top:300px;left:80px;width:240px;height:160px;background:#ffffff;opacity:0;animation:reveal 450ms ease-out forwards;}"
+      "</style></head><body><div id='ref'></div><div id='hero'></div></body></html>";
+    [wv loadHTMLString:html baseURL:nil];
+    [root addSubview:wv];
+    [self.window makeKeyAndVisible];
+    // Explicitly order out the AppKit window so WebKit marks document.hidden=true
+    // and freezes document.timeline; the finite CSS animation cannot progress by itself.
+    SEL nsWinSel = NSSelectorFromString(@"op_nsWindow");
+    if ([self.window respondsToSelector:nsWinSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        id nsWin = [self.window performSelector:nsWinSel];
+        SEL orderOutSel = NSSelectorFromString(@"orderOut:");
+        if (nsWin && [nsWin respondsToSelector:orderOutSel]) {
+            [nsWin performSelector:orderOutSel withObject:nil];
+        }
+#pragma clang diagnostic pop
+    }
+    return YES;
+}
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass([HiddenOccludedDelegate class])); }
+}
+`,
+    });
+
+    const capturePng = path.join(EVIDENCE_DIR, 'hidden-occluded-anim.png');
+    const result = await rewriteAndRunMachOZeroVm({
+      ipaOrBinaryPath: ipaPath,
+      dylibOutDir: TEST_DYLIB_DIR,
+      workDir: path.join(EVIDENCE_DIR, 'hidden-occluded-workdir'),
+      device: 'iphone-17-pro',
+      captureWindowPngPath: capturePng,
+      captureTimeoutMs: 6000,
+      timeoutMs: 15000,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.exitCode).toBe(0);
+    expect(fs.existsSync(capturePng)).toBe(true);
+    const decoded = await decodePngToRgba(new Uint8Array(fs.readFileSync(capturePng)));
+    expect(decoded.width).toBe(preset.physicalWidth);
+    expect(decoded.height).toBe(preset.physicalHeight);
+    // Center of #hero (left:80..320, top:300..460 pt -> center 200,380 pt) must be white (#ffffff),
+    // proving the finite fade-in animation reached its real opacity:1 end state.
+    const cx = Math.round(200 * preset.scale);
+    const cy = Math.round(380 * preset.scale);
+    const idx = (cy * decoded.width + cx) * 4;
+    expect(decoded.rgba[idx]).toBeGreaterThanOrEqual(250);
+    expect(decoded.rgba[idx + 1]).toBeGreaterThanOrEqual(250);
+    expect(decoded.rgba[idx + 2]).toBeGreaterThanOrEqual(250);
+    // Background pixel outside #hero (e.g. 200, 100 pt) must remain dark (#101218)
+    const bx = Math.round(200 * preset.scale);
+    const by = Math.round(100 * preset.scale);
+    const bIdx = (by * decoded.width + bx) * 4;
+    expect(decoded.rgba[bIdx]).toBeLessThanOrEqual(30);
+    expect(decoded.rgba[bIdx + 1]).toBeLessThanOrEqual(30);
+    expect(decoded.rgba[bIdx + 2]).toBeLessThanOrEqual(40);
+  }, 30000);
 });
