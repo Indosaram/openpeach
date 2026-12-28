@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { decodeCommit, OP_COMMIT } from '../../core/src/scene-commit-format.ts';
 import { discoverNativePackages } from '../../react-native/src/autolinking.ts';
-import { resolveReactNativePipeline } from '../../react-native/src/fabric-bridge.ts';
+import {
+  resolveReactNativePipeline,
+  type FabricNodeHandle,
+} from '../../react-native/src/fabric-bridge.ts';
 import { runReactNativeApp } from '../../react-native/src/rn-runner.ts';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
@@ -158,13 +161,49 @@ describe('Phase 4 — RN Framework Pipeline End-to-End (autolinking -> FabricBri
 
         // Verify interactive ReactFabric event round-trip via FabricEventEmitter:
         // type "1000" into TextInput -> press DOLLAR -> assert "14.00" committed via OPCM
+        const collectCommittedRoots = (): FabricNodeHandle[] => {
+          const roots: FabricNodeHandle[] = [];
+          const seen = new Set<number>();
+          const addRoot = (node: FabricNodeHandle | null): void => {
+            if (node && !seen.has(node.reactTag)) {
+              seen.add(node.reactTag);
+              roots.push(node);
+            }
+          };
+
+          const ui = fw.bridge.nativeFabricUIManager;
+          const directRoot = ui.findShadowNodeByTag_DEPRECATED(result.root.rootTag);
+          if (directRoot) {
+            addRoot(directRoot);
+            return roots;
+          }
+
+          const frameworkRoot = result.layoutTree.children[0] ?? result.layoutTree;
+          const sampleNodes =
+            frameworkRoot.children.length > 0 ? frameworkRoot.children : [frameworkRoot];
+          for (const layoutChild of sampleNodes) {
+            const { x, y, width, height } = layoutChild.modelRect;
+            if (width <= 0 || height <= 0) continue;
+            const hit = fw.bridge.hitTest(x + width / 2, y + height / 2, {
+              rootTag: result.root.rootTag,
+            });
+            if (!hit) continue;
+            for (let i = hit.ancestorTags.length - 1; i >= 0; i--) {
+              const ancestor = ui.findShadowNodeByTag_DEPRECATED(hit.ancestorTags[i]!);
+              if (ancestor) {
+                addRoot(ancestor);
+                break;
+              }
+            }
+          }
+          return roots;
+        };
+
         let inputTag: number | null = null;
         let dollarButtonTag: number | null = null;
-        for (let tag = 2; tag < 400; tag += 2) {
-          const shadow = fw.bridge.nativeFabricUIManager.findShadowNodeByTag_DEPRECATED(tag);
-          if (!shadow) continue;
+        const visitShadow = (shadow: FabricNodeHandle): void => {
           if (shadow.componentView === 'RCTTextInputComponentView') {
-            inputTag = tag;
+            inputTag = shadow.reactTag;
           }
           if (
             typeof shadow.props.onPress === 'function' &&
@@ -174,8 +213,14 @@ describe('Phase 4 — RN Framework Pipeline End-to-End (autolinking -> FabricBri
                 c.children.some((raw) => raw.props.text === 'DOLLAR'),
             )
           ) {
-            dollarButtonTag = tag;
+            dollarButtonTag = shadow.reactTag;
           }
+          for (const child of shadow.children) {
+            visitShadow(child);
+          }
+        };
+        for (const committedRoot of collectCommittedRoots()) {
+          visitShadow(committedRoot);
         }
         expect(inputTag).not.toBeNull();
         expect(dollarButtonTag).not.toBeNull();
