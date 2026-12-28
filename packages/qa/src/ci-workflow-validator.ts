@@ -6,8 +6,12 @@
  *   - Bun-only execution (`oven-sh/setup-bun@v2`, zero `node`/`npm`/`npx` CLI commands)
  *   - Tier 1 (`ubuntu-latest`): never invokes `simctl` or `xcodebuild`, never requires
  *     paid Cloudflare secrets, runs unit/integration + pack + static export + `pr-comment.ts`
- *   - Tier 2 (`macos-15`): gated on `schedule`, `workflow_dispatch`, `run-macos-parity` label,
- *     or `main` push; runs Swift tests + 16-app parity matrix + artifact upload + `pr-comment.ts`
+ *   - Tier 2 Swift (`macos-15`): gated on `schedule`, `workflow_dispatch`, or `run-macos-parity`
+ *     PR label; runs `bun run test:swift` (no parity suites on macos-15)
+ *   - Tier 2 Parity (`xcode-27`, macOS 27): gated on `schedule`, `workflow_dispatch`, or
+ *     `run-macos-parity` PR label; verifies macOS >= 27 (`sw_vers`), runs 16-app parity matrix,
+ *     UIKit-8, and SwiftUI-14 conformance suites + artifact upload + `pr-comment.ts`
+ *   - Zero `continue-on-error: true` on any job or step
  */
 
 export interface CiWorkflowValidationResult {
@@ -15,6 +19,7 @@ export interface CiWorkflowValidationResult {
   errors: string[];
   ubuntuJobs: string[];
   macosJobs: string[];
+  macosParityJobs: string[];
   parsed: Record<string, unknown> | null;
 }
 
@@ -34,6 +39,7 @@ interface WorkflowStep {
   run?: string;
   if?: string;
   env?: Record<string, unknown>;
+  'continue-on-error'?: boolean | string;
 }
 
 interface WorkflowJob {
@@ -43,6 +49,7 @@ interface WorkflowJob {
   permissions?: Record<string, unknown> | string;
   steps?: WorkflowStep[];
   env?: Record<string, unknown>;
+  'continue-on-error'?: boolean | string;
 }
 
 const DISALLOWED_JS_TOOL_RE = /(?:^|[\s;&|()`'"])(node|npm|npx)(?=[\s;&|()`'"]|$)/m;
@@ -95,6 +102,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
   const errors: string[] = [];
   const ubuntuJobs: string[] = [];
   const macosJobs: string[] = [];
+  const macosParityJobs: string[] = [];
 
   let parsedRaw: unknown;
   try {
@@ -107,6 +115,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
       ],
       ubuntuJobs,
       macosJobs,
+      macosParityJobs,
       parsed: null,
     };
   }
@@ -117,6 +126,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
       errors: ['Workflow root must be a YAML mapping object.'],
       ubuntuJobs,
       macosJobs,
+      macosParityJobs,
       parsed: null,
     };
   }
@@ -141,6 +151,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
       errors,
       ubuntuJobs,
       macosJobs,
+      macosParityJobs,
       parsed: workflow,
     };
   }
@@ -156,8 +167,23 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
 
     const isUbuntu = runsOnList.some((r) => r.includes('ubuntu-latest'));
     const isMacos15 = runsOnList.some((r) => r.includes('macos-15'));
+    const isXcode27 = runsOnList.some((r) => r.includes('xcode-27'));
     if (isUbuntu) ubuntuJobs.push(jobId);
     if (isMacos15) macosJobs.push(jobId);
+    if (isXcode27) macosParityJobs.push(jobId);
+
+    // No continue-on-error on any job or step
+    if (job['continue-on-error'] === true || job['continue-on-error'] === 'true') {
+      errors.push(`Job \`${jobId}\` must NOT set \`continue-on-error: true\`.`);
+    }
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i]!;
+      if (step['continue-on-error'] === true || step['continue-on-error'] === 'true') {
+        errors.push(
+          `Job \`${jobId}\` step "${step.name ?? `#${i + 1}`}" must NOT set \`continue-on-error: true\`.`
+        );
+      }
+    }
 
     // Every job must set up Bun via oven-sh/setup-bun@v2
     const hasSetupBun = steps.some(
@@ -236,7 +262,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
       }
     }
 
-    // Tier 2 (macos-15) specific guardrails
+    // Tier 2 Swift (macos-15) specific guardrails
     if (isMacos15) {
       const ifExpr = typeof job.if === 'string' ? job.if : '';
       for (const requiredCondition of ['schedule', 'workflow_dispatch', 'run-macos-parity']) {
@@ -255,14 +281,62 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
           `Tier 2 macos-15 job \`${jobId}\` must run Swift tests (\`bun run test:swift\`).`
         );
       }
+      for (const paritySuite of [
+        'c4-sixteen-app-benchmark.test.ts',
+        'bench:uikit-conformance',
+        'bench:swiftui-conformance',
+      ]) {
+        if (allRunText.includes(paritySuite)) {
+          errors.push(
+            `Tier 2 macos-15 job \`${jobId}\` must NOT run \`${paritySuite}\`; parity suites must run on \`xcode-27\` (macOS 27).`
+          );
+        }
+      }
+    }
+
+    // Tier 2 Parity (xcode-27 / macOS 27) specific guardrails
+    if (isXcode27) {
+      const ifExpr = typeof job.if === 'string' ? job.if : '';
+      for (const requiredCondition of ['schedule', 'workflow_dispatch', 'run-macos-parity']) {
+        if (!ifExpr.includes(requiredCondition)) {
+          errors.push(
+            `Tier 2 xcode-27 job \`${jobId}\` \`if\` condition must reference \`${requiredCondition}\`.`
+          );
+        }
+      }
+
+      if (!hasPullRequestsWritePermission(workflow, job)) {
+        errors.push(
+          `Tier 2 xcode-27 job \`${jobId}\` must declare \`pull-requests: write\` permission for sticky PR comments.`
+        );
+      }
+
+      const allRunText = steps
+        .map((s) => (typeof s.run === 'string' ? s.run : ''))
+        .join('\n');
+      if (!allRunText.includes('sw_vers') || !allRunText.includes('27')) {
+        errors.push(
+          `Tier 2 xcode-27 job \`${jobId}\` must verify the runner is macOS 27+ via \`sw_vers\` so older runners fail with a clear message.`
+        );
+      }
       if (!allRunText.includes('c4-sixteen-app-benchmark.test.ts')) {
         errors.push(
-          `Tier 2 macos-15 job \`${jobId}\` must run the 16-app parity matrix (\`c4-sixteen-app-benchmark.test.ts\`).`
+          `Tier 2 xcode-27 job \`${jobId}\` must run the 16-app parity matrix (\`c4-sixteen-app-benchmark.test.ts\`).`
+        );
+      }
+      if (!allRunText.includes('bench:uikit-conformance')) {
+        errors.push(
+          `Tier 2 xcode-27 job \`${jobId}\` must run the UIKit-8 conformance suite (\`bench:uikit-conformance\`).`
+        );
+      }
+      if (!allRunText.includes('bench:swiftui-conformance')) {
+        errors.push(
+          `Tier 2 xcode-27 job \`${jobId}\` must run the SwiftUI-14 conformance suite (\`bench:swiftui-conformance\`).`
         );
       }
       if (!allRunText.includes('packages/qa/src/pr-comment.ts')) {
         errors.push(
-          `Tier 2 macos-15 job \`${jobId}\` must invoke \`packages/qa/src/pr-comment.ts\`.`
+          `Tier 2 xcode-27 job \`${jobId}\` must invoke \`packages/qa/src/pr-comment.ts\`.`
         );
       }
       const hasUploadArtifact = steps.some(
@@ -271,7 +345,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
       );
       if (!hasUploadArtifact) {
         errors.push(
-          `Tier 2 macos-15 job \`${jobId}\` must upload failure diff artifacts via \`actions/upload-artifact@v4\`.`
+          `Tier 2 xcode-27 job \`${jobId}\` must upload failure diff artifacts via \`actions/upload-artifact@v4\`.`
         );
       }
     }
@@ -281,7 +355,10 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
     errors.push('Workflow must define a Tier 1 job running on `ubuntu-latest`.');
   }
   if (macosJobs.length === 0) {
-    errors.push('Workflow must define a Tier 2 job running on `macos-15`.');
+    errors.push('Workflow must define a Tier 2 Swift test job running on `macos-15`.');
+  }
+  if (macosParityJobs.length === 0) {
+    errors.push('Workflow must define a Tier 2 parity job running on `xcode-27` (macOS 27).');
   }
 
   return {
@@ -289,6 +366,7 @@ export function validateCiWorkflowYaml(yamlText: string): CiWorkflowValidationRe
     errors,
     ubuntuJobs,
     macosJobs,
+    macosParityJobs,
     parsed: workflow,
   };
 }

@@ -31,23 +31,59 @@ describe('Todo 25 [C6] — 2-Tier GitHub Actions CI Workflow Guardrails', () => 
     expect(result.errors).toEqual([]);
     expect(result.ubuntuJobs.length).toBeGreaterThanOrEqual(1);
     expect(result.macosJobs.length).toBeGreaterThanOrEqual(1);
+    expect(result.macosParityJobs.length).toBeGreaterThanOrEqual(1);
 
     // Explicit structural assertions on Tier 1 and Tier 2 jobs
     const ubuntuJob = parsed.jobs[result.ubuntuJobs[0]!];
-    const macosJob = parsed.jobs[result.macosJobs[0]!];
+    const macosSwiftJob = parsed.jobs[result.macosJobs[0]!];
+    const macosParityJob = parsed.jobs[result.macosParityJobs[0]!];
 
     expect(ubuntuJob['runs-on']).toBe('ubuntu-latest');
-    expect(macosJob['runs-on']).toBe('macos-15');
-    expect(macosJob.if).toContain('schedule');
-    expect(macosJob.if).toContain('workflow_dispatch');
-    expect(macosJob.if).toContain('run-macos-parity');
+    expect(macosSwiftJob['runs-on']).toBe('macos-15');
+    expect(macosSwiftJob.if).toContain('schedule');
+    expect(macosSwiftJob.if).toContain('workflow_dispatch');
+    expect(macosSwiftJob.if).toContain('run-macos-parity');
+    expect(
+      macosSwiftJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('test:swift')
+      )
+    ).toBe(true);
 
-    // Verify oven-sh/setup-bun@v2 on both tiers
+    expect(macosParityJob['runs-on']).toBe('xcode-27');
+    expect(macosParityJob.if).toContain('schedule');
+    expect(macosParityJob.if).toContain('workflow_dispatch');
+    expect(macosParityJob.if).toContain('run-macos-parity');
+    expect(
+      macosParityJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('sw_vers')
+      )
+    ).toBe(true);
+    expect(
+      macosParityJob.steps.some(
+        (s: any) =>
+          typeof s.run === 'string' && s.run.includes('c4-sixteen-app-benchmark.test.ts')
+      )
+    ).toBe(true);
+    expect(
+      macosParityJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('bench:uikit-conformance')
+      )
+    ).toBe(true);
+    expect(
+      macosParityJob.steps.some(
+        (s: any) => typeof s.run === 'string' && s.run.includes('bench:swiftui-conformance')
+      )
+    ).toBe(true);
+
+    // Verify oven-sh/setup-bun@v2 on all tiers
     expect(
       ubuntuJob.steps.some((s: any) => s.uses === 'oven-sh/setup-bun@v2')
     ).toBe(true);
     expect(
-      macosJob.steps.some((s: any) => s.uses === 'oven-sh/setup-bun@v2')
+      macosSwiftJob.steps.some((s: any) => s.uses === 'oven-sh/setup-bun@v2')
+    ).toBe(true);
+    expect(
+      macosParityJob.steps.some((s: any) => s.uses === 'oven-sh/setup-bun@v2')
     ).toBe(true);
 
     // Verify pull-requests: write permission and pr-comment.ts usage
@@ -59,7 +95,7 @@ describe('Todo 25 [C6] — 2-Tier GitHub Actions CI Workflow Guardrails', () => 
       )
     ).toBe(true);
     expect(
-      macosJob.steps.some(
+      macosParityJob.steps.some(
         (s: any) => typeof s.run === 'string' && s.run.includes('packages/qa/src/pr-comment.ts')
       )
     ).toBe(true);
@@ -71,9 +107,9 @@ describe('Todo 25 [C6] — 2-Tier GitHub Actions CI Workflow Guardrails', () => 
       )
     ).toBe(true);
 
-    // Verify macos-15 uploads failure diff artifacts
+    // Verify xcode-27 parity job uploads failure diff artifacts
     expect(
-      macosJob.steps.some(
+      macosParityJob.steps.some(
         (s: any) => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-artifact@v4')
       )
     ).toBe(true);
@@ -181,5 +217,52 @@ describe('Todo 25 [C6] — 2-Tier GitHub Actions CI Workflow Guardrails', () => 
     const syntaxRes = validateCiWorkflowYaml(brokenYaml);
     expect(syntaxRes.valid).toBe(false);
     expect(syntaxRes.errors.some((e) => e.includes('YAML syntax error'))).toBe(true);
+  });
+
+  test('failure path: rejects missing xcode-27 parity tier, parity suites on macos-15, missing macOS 27 guard, or continue-on-error', () => {
+    const baseYaml = fs.readFileSync(CI_WORKFLOW_PATH, 'utf8');
+
+    // Moving parity job off xcode-27 (e.g. onto macos-26)
+    const parityOnMacos26 = baseYaml.replace('runs-on: xcode-27', 'runs-on: macos-26');
+    const mac26Res = validateCiWorkflowYaml(parityOnMacos26);
+    expect(mac26Res.valid).toBe(false);
+    expect(mac26Res.errors.some((e) => e.includes('xcode-27'))).toBe(true);
+
+    // Running SwiftUI conformance on macos-15
+    const parityOnMacos15 = baseYaml.replace(
+      'run: bun run test:swift',
+      'run: |\n          bun run test:swift\n          bun run bench:swiftui-conformance'
+    );
+    const mac15ParityRes = validateCiWorkflowYaml(parityOnMacos15);
+    expect(mac15ParityRes.valid).toBe(false);
+    expect(
+      mac15ParityRes.errors.some(
+        (e) => e.includes('macos-15') && e.includes('bench:swiftui-conformance')
+      )
+    ).toBe(true);
+
+    // Missing SwiftUI-14 conformance suite on xcode-27
+    const withoutSwiftUi = baseYaml.replace(
+      'run: bun run bench:swiftui-conformance',
+      'run: echo skipped'
+    );
+    const noSwiftUiRes = validateCiWorkflowYaml(withoutSwiftUi);
+    expect(noSwiftUiRes.valid).toBe(false);
+    expect(noSwiftUiRes.errors.some((e) => e.includes('bench:swiftui-conformance'))).toBe(true);
+
+    // Missing macOS 27 version guard
+    const withoutSwVers = baseYaml.replace('sw_vers -productVersion', 'uname -s');
+    const noSwVersRes = validateCiWorkflowYaml(withoutSwVers);
+    expect(noSwVersRes.valid).toBe(false);
+    expect(noSwVersRes.errors.some((e) => e.includes('sw_vers'))).toBe(true);
+
+    // Disallowing continue-on-error: true
+    const withContinueOnError = baseYaml.replace(
+      'run: bun run bench:swiftui-conformance',
+      'continue-on-error: true\n        run: bun run bench:swiftui-conformance'
+    );
+    const coeRes = validateCiWorkflowYaml(withContinueOnError);
+    expect(coeRes.valid).toBe(false);
+    expect(coeRes.errors.some((e) => e.includes('continue-on-error'))).toBe(true);
   });
 });

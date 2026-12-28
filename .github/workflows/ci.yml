@@ -198,9 +198,33 @@ jobs:
             --report /tmp/openpeach-tier1-report.json \
             --threshold 1.0
 
-  tier2-macos-parity:
-    name: Tier 2 — macOS 15 SwiftWasm & 16-App Parity Matrix
+  tier2-macos-swift:
+    name: Tier 2 — macOS 15 Swift 6 Framework Tests
     runs-on: macos-15
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-macos-parity'))
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (Bun only)
+        run: bun install --frozen-lockfile
+
+      - name: Verify SwiftPM / Swift 6 framework tests
+        run: bun run test:swift
+
+  tier2-macos-parity:
+    name: Tier 2 — macOS 27 (xcode-27) Conformance & 16-App Parity Matrix
+    runs-on: xcode-27
     if: >-
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
@@ -211,6 +235,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify macOS 27+ runner (xcode-27)
+        run: |
+          MACOS_VER="$(sw_vers -productVersion)"
+          MACOS_MAJOR="${MACOS_VER%%.*}"
+          echo "Detected macOS ${MACOS_VER}"
+          if [ -z "$MACOS_MAJOR" ] || [ "$MACOS_MAJOR" -lt 27 ]; then
+            echo "::error::Parity suites require macOS 27+ (xcode-27) system fonts and CoreGlyphs; this runner is macOS ${MACOS_VER}."
+            exit 1
+          fi
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -227,7 +261,7 @@ jobs:
             ~/.swiftly
             ~/Library/Developer/Toolchains
             ~/Library/org.swift.swiftpm/swift-sdks
-          key: ${{ runner.os }}-swift-6.4.3-wasm-sdk-v1
+          key: ${{ runner.os }}-macos27-swift-6.4.3-wasm-sdk-v1
 
       - name: Setup Swift 6.4.3 and SwiftWasm SDK
         run: |
@@ -259,9 +293,9 @@ jobs:
             .openpeach-cache/swiftwasm
             .omo/build-cache/phase3b
             .build
-          key: ${{ runner.os }}-swiftwasm-${{ hashFiles('swift/OpenPeachSDK/**/*.swift', 'swift/OpenPeachEmbeddedSDK/**/*.swift', 'swift/OpenPeachSDK/Package.swift', 'swift/OpenPeachEmbeddedSDK/Package.swift', 'packages/core/src/swiftwasm-builder.ts', 'bun.lock') }}
+          key: ${{ runner.os }}-macos27-swiftwasm-${{ hashFiles('swift/OpenPeachSDK/**/*.swift', 'swift/OpenPeachEmbeddedSDK/**/*.swift', 'swift/OpenPeachSDK/Package.swift', 'swift/OpenPeachEmbeddedSDK/Package.swift', 'packages/core/src/swiftwasm-builder.ts', 'bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-swiftwasm-
+            ${{ runner.os }}-macos27-swiftwasm-
 
       - name: Cache pinned external benchmark apps and JS dependency overlays
         uses: actions/cache@v4
@@ -269,9 +303,9 @@ jobs:
           path: |
             external-apps
             .cache/openpeach-ext-deps
-          key: ${{ runner.os }}-external-apps-${{ hashFiles('benchmarks/external-apps-manifest.json', 'benchmarks/setup-external-apps.ts') }}
+          key: ${{ runner.os }}-macos27-external-apps-${{ hashFiles('benchmarks/external-apps-manifest.json', 'benchmarks/setup-external-apps.ts') }}
           restore-keys: |
-            ${{ runner.os }}-external-apps-
+            ${{ runner.os }}-macos27-external-apps-
 
       - name: Provision pinned external benchmark apps and RN/Yoga dependency overlays
         run: |
@@ -280,9 +314,6 @@ jobs:
 
       - name: Pre-warm SwiftWasm SDK cache
         run: bun run prewarm:swift
-
-      - name: Verify SwiftPM / Swift 6 framework tests
-        run: bun run test:swift
 
       - name: Run 16-app unmodified external parity matrix (<1.0% RGBA diff, 0-line git diff)
         env:

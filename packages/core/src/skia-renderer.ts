@@ -2903,10 +2903,23 @@ function drawSvgPath(
         : rawPointSize;
     const fitToBounds = !isIntrinsicSwiftUISymbol;
     const padPt = fitToBounds ? 0 : Math.ceil(pointSize * 0.35);
+    const rawPxW = Math.ceil((innerW + padPt * 2) * renderScale);
+    const rawPxH = Math.ceil((innerH + padPt * 2) * renderScale);
+    const evenPxW = rawPxW + (rawPxW & 1);
+    const evenPxH = rawPxH + (rawPxH & 1);
+    const mat = canvas.getTotalMatrix();
+    const tx = mat[2] ?? 0;
+    const ty = mat[5] ?? 0;
+    const dstW = evenPxW / renderScale;
+    const dstH = evenPxH / renderScale;
+    const absDstPxX = Math.round(tx + (padLeft + (innerW - dstW) / 2) * renderScale);
+    const absDstPxY = Math.round(ty + (padTop + (innerH - dstH) / 2) * renderScale);
+    const subpixelOffsetX = tx + (padLeft + innerW / 2) * renderScale - (absDstPxX + evenPxW / 2);
+    const subpixelOffsetY = ty + (padTop + innerH / 2) * renderScale - (absDstPxY + evenPxH / 2);
     const bmp = rasterizeSfSymbolWithAppKit({
       symbolName: sfSymbolName,
-      widthPt: innerW + padPt * 2,
-      heightPt: innerH + padPt * 2,
+      widthPt: dstW,
+      heightPt: dstH,
       scale: renderScale,
       pointSize,
       mode: symbolMode,
@@ -2915,6 +2928,8 @@ function drawSvgPath(
       tertiaryColor: c2 ? [c2[0] ?? 0, c2[1] ?? 0, c2[2] ?? 0, c2[3] ?? 1] : undefined,
       isDark,
       fitToBounds,
+      subpixelOffsetX,
+      subpixelOffsetY,
     });
     if (bmp) {
       const img = ck.MakeImage(
@@ -2932,10 +2947,8 @@ function drawSvgPath(
         const imgPaint = new ck.Paint();
         imgPaint.setAntiAlias(true);
         try {
-          const dstW = bmp.widthPx / renderScale;
-          const dstH = bmp.heightPx / renderScale;
-          const dstX = Math.round((padLeft + (innerW - dstW) / 2) * renderScale) / renderScale;
-          const dstY = Math.round((padTop + (innerH - dstH) / 2) * renderScale) / renderScale;
+          const dstX = (absDstPxX - tx) / renderScale;
+          const dstY = (absDstPxY - ty) / renderScale;
           canvas.drawImageRect(
             img,
             ck.LTRBRect(0, 0, bmp.widthPx, bmp.heightPx),

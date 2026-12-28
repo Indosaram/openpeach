@@ -592,6 +592,9 @@ export interface AppKitSfSymbolRasterizeParams {
   isDark?: boolean;
   /** When true, scale down to fit inside (widthPt, heightPt) if the natural symbol exceeds it. */
   fitToBounds?: boolean;
+  /** Sub-pixel residual (in physical pixels, screen Y-down) between node center and bitmap center to avoid double rounding. */
+  subpixelOffsetX?: number;
+  subpixelOffsetY?: number;
 }
 
 export { IOS_SYSTEM_FONT_VERTICAL_METRICS };
@@ -798,18 +801,53 @@ void op_set_preferred_languages(const char *csvUtf8, int csvLen) {
     }
 }
 
-static CTFontRef opApplyPreferredLanguagesToFont(CTFontRef baseFont) {
-    if (!baseFont) return NULL;
-    NSArray<NSString *> *langs = nil;
+static NSArray<NSString *> *opEffectivePreferredLanguages(void) {
+    NSArray<NSString *> *configured = nil;
     NSMutableArray<NSString *> *storage = opPreferredLanguagesStorage();
     @synchronized(storage) {
         if (storage.count > 0) {
-            langs = [storage copy];
+            configured = [storage copy];
         }
     }
-    if (!langs || langs.count == 0) {
-        return (CTFontRef)CFRetain(baseFont);
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    void (^addLang)(NSString *) = ^(NSString *lang) {
+        if (!lang || lang.length == 0) return;
+        NSString *lower = [lang lowercaseString];
+        NSString *key = lower;
+        if ([lower hasPrefix:@"zh-hans"] || [lower hasPrefix:@"zh_hans"] || [lower isEqualToString:@"zh-cn"] || [lower isEqualToString:@"zh_cn"]) {
+            key = @"zh-hans";
+        } else if ([lower hasPrefix:@"zh-hant"] || [lower hasPrefix:@"zh_hant"] || [lower isEqualToString:@"zh-tw"] || [lower isEqualToString:@"zh_tw"] || [lower isEqualToString:@"zh-hk"] || [lower isEqualToString:@"zh_hk"]) {
+            key = @"zh-hant";
+        } else {
+            NSRange sep = [lower rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"-_"]];
+            if (sep.location != NSNotFound) {
+                key = [lower substringToIndex:sep.location];
+            }
+        }
+        if (![seen containsObject:key]) {
+            [seen addObject:key];
+            [result addObject:lang];
+        }
+    };
+    if (configured && configured.count > 0) {
+        for (NSString *lang in configured) {
+            addLang(lang);
+        }
+    } else {
+        addLang(@"en-US");
     }
+    // Always append a deterministic CJK fallback tail so CoreText never falls
+    // through to the host machine's AppleLanguages for scripts omitted by the app.
+    for (NSString *fallback in @[@"en-US", @"zh-Hans", @"zh-Hant", @"ja", @"ko"]) {
+        addLang(fallback);
+    }
+    return result;
+}
+
+static CTFontRef opApplyPreferredLanguagesToFont(CTFontRef baseFont) {
+    if (!baseFont) return NULL;
+    NSArray<NSString *> *langs = opEffectivePreferredLanguages();
     CFArrayRef cascade = CTFontCopyDefaultCascadeListForLanguages(baseFont, (__bridge CFArrayRef)langs);
     if (!cascade) {
         return (CTFontRef)CFRetain(baseFont);
@@ -942,13 +980,17 @@ int op_measure_coretext(
         if (!str) return -2;
         NSFont *sysFont = opCreateSystemFont(fontSize, fontWeight, isMonospace, fontFlags);
         if (!sysFont) return -3;
+        CTFontRef primaryCtFont = opApplyPreferredLanguagesToFont((__bridge CTFontRef)sysFont);
         NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-            (id)sysFont, (id)kCTFontAttributeName,
+            (__bridge id)primaryCtFont, (id)kCTFontAttributeName,
             nil];
         if (useCustomTracking) {
             attrs[NSKernAttributeName] = @(letterSpacing);
         }
         NSMutableAttributedString *attrStr = [[NSMutableAttributedString alloc] initWithString:str attributes:attrs];
+        if (!isMonospace) {
+            opApplyJapaneseSystemFontParity(attrStr, str, fontSize, fontWeight, useCustomTracking);
+        }
         if (spanTriples && spanCount > 0) {
             NSUInteger strLen = [str length];
             for (int si = 0; si < spanCount; si++) {
@@ -959,10 +1001,13 @@ int op_measure_coretext(
                 if (sWeight == fontWeight) continue;
                 NSFont *spanFont = opCreateSystemFont(fontSize, sWeight, isMonospace, fontFlags);
                 if (spanFont) {
-                    [attrStr addAttribute:(id)kCTFontAttributeName value:spanFont range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
+                    CTFontRef localizedSpanFont = opApplyPreferredLanguagesToFont((__bridge CTFontRef)spanFont);
+                    [attrStr addAttribute:(id)kCTFontAttributeName value:(__bridge id)localizedSpanFont range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
+                    CFRelease(localizedSpanFont);
                 }
             }
         }
+        CFRelease(primaryCtFont);
         CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
         double wrapW = (maxWidthPt > 0.0 && maxWidthPt < 1e5) ? maxWidthPt : 1e5;
         CGPathRef path = CGPathCreateWithRect(CGRectMake(0, 0, (CGFloat)wrapW, 1e5), NULL);
@@ -1304,6 +1349,8 @@ int op_rasterize_sf_symbol(
     double r2, double g2, double b2, double a2,
     int isDark,
     int fitToBounds,
+    double subpixelOffsetX,
+    double subpixelOffsetY,
     uint8_t *outRgba,
     int outBufBytes
 ) {
@@ -1377,14 +1424,35 @@ int op_rasterize_sf_symbol(
                 double boxW = (double)pxW / scale;
                 double boxH = (double)pxH / scale;
                 NSRect ar = img.alignmentRect;
-                double xOffsetPx = (!fitToBounds && pointSize >= 24.0) ? 1.0 : 0.0;
-                double x = (!fitToBounds && ar.size.width > 0.0 && ar.size.width <= drawW + 0.5)
-                    ? round((((boxW - (double)ar.size.width) / 2.0) - (double)ar.origin.x) * scale + xOffsetPx) / scale
-                    : round(((boxW - drawW) / 2.0) * scale + xOffsetPx) / scale;
-                double yOffsetPx = (!fitToBounds && pointSize >= 24.0)
-                    ? ((pointSize >= 30.0 && (mode == 0 || mode == 2)) ? 2.0 : 1.0)
-                    : 0.0;
-                double y = round(((boxH - drawH) / 2.0) * scale + yOffsetPx) / scale;
+                double trueW = drawW;
+                double trueOriginX = 0.0;
+                double trueH = drawH;
+                int isScaledMonoOrPalette = (!fitToBounds && pointSize >= 30.0 && (mode == 0 || mode == 2));
+                if (!fitToBounds && pointSize >= 24.0) {
+                    double probePt = isScaledMonoOrPalette ? (pointSize / 1.03) : pointSize;
+                    NSImageSymbolConfiguration *probeCfg = [NSImageSymbolConfiguration
+                        configurationWithPointSize:(CGFloat)(probePt * 100.0)
+                        weight:NSFontWeightRegular
+                        scale:NSImageSymbolScaleMedium];
+                    NSImage *probeImg = [base imageWithSymbolConfiguration:probeCfg];
+                    if (probeImg && probeImg.size.width > 0.0 && probeImg.size.height > 0.0) {
+                        trueW = (double)probeImg.size.width / 100.0;
+                        trueH = (double)probeImg.size.height / 100.0;
+                        NSRect probeAr = probeImg.alignmentRect;
+                        if (probeAr.size.width > 0.0 && probeAr.size.width <= probeImg.size.width + 0.5) {
+                            trueW = (double)probeAr.size.width / 100.0;
+                            trueOriginX = (double)probeAr.origin.x / 100.0;
+                        }
+                    }
+                }
+                double x = (!fitToBounds && pointSize >= 24.0)
+                    ? round((((boxW - trueW) / 2.0) - trueOriginX) * scale + subpixelOffsetX) / scale
+                    : (!fitToBounds && ar.size.width > 0.0 && ar.size.width <= drawW + 0.5)
+                        ? round((((boxW - (double)ar.size.width) / 2.0) - (double)ar.origin.x) * scale + subpixelOffsetX) / scale
+                        : round(((boxW - drawW) / 2.0) * scale + subpixelOffsetX) / scale;
+                double y = (!fitToBounds && pointSize >= 24.0)
+                    ? round(((boxH - trueH) / 2.0) * scale - subpixelOffsetY) / scale
+                    : round(((boxH - drawH) / 2.0) * scale - subpixelOffsetY) / scale;
                 [img drawInRect:NSMakeRect((CGFloat)x, (CGFloat)y, (CGFloat)drawW, (CGFloat)drawH)
                        fromRect:NSZeroRect
                       operation:NSCompositingOperationSourceOver
@@ -1611,6 +1679,8 @@ type AppKitSfSymbolFn = (
   a2: number,
   isDark: number,
   fitToBounds: number,
+  subpixelOffsetX: number,
+  subpixelOffsetY: number,
   outRgba: FfiPtr,
   outBufBytes: number
 ) => number;
@@ -1792,6 +1862,8 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
           FFIType.f64,
           FFIType.i32,
           FFIType.i32,
+          FFIType.f64,
+          FFIType.f64,
           FFIType.ptr,
           FFIType.i32,
         ],
@@ -1906,6 +1978,21 @@ export function clearCoreTextCustomFonts(): void {
   }
 }
 
+let lastSyncedPreferredLanguagesCsv: string | null = null;
+
+function syncPreferredLanguagesToCoreText(syms: CoreTextLibrarySymbols): void {
+  if (!bunFfiModule) return;
+  const preferredCsv = getPreferredLanguages().join(',');
+  if (preferredCsv !== lastSyncedPreferredLanguagesCsv) {
+    lastSyncedPreferredLanguagesCsv = preferredCsv;
+    const csvBytes = preferredCsv.length > 0 ? textEncoder.encode(preferredCsv) : new Uint8Array(1);
+    syms.setPreferredLanguages(
+      bunFfiModule.ptr(csvBytes),
+      preferredCsv.length > 0 ? csvBytes.byteLength : 0
+    );
+  }
+}
+
 export function measureTextWithCoreText(
   params: CoreTextMeasureParams
 ): CoreTextMeasuredResult | null {
@@ -1913,6 +2000,7 @@ export function measureTextWithCoreText(
   if (!syms || !bunFfiModule || !params.text || params.fontSize <= 0) {
     return null;
   }
+  syncPreferredLanguagesToCoreText(syms);
   const utf8 = textEncoder.encode(params.text);
   if (utf8.byteLength === 0) return null;
   const useCustomTracking =
@@ -1951,8 +2039,6 @@ export function measureTextWithCoreText(
   };
 }
 
-let lastSyncedPreferredLanguagesCsv = '';
-
 export function rasterizeTextWithCoreText(
   params: CoreTextRasterizeParams
 ): CoreTextRasterizedBitmap | null {
@@ -1967,12 +2053,7 @@ export function rasterizeTextWithCoreText(
   ) {
     return null;
   }
-  const preferredCsv = getPreferredLanguages().join(',');
-  if (preferredCsv !== lastSyncedPreferredLanguagesCsv) {
-    lastSyncedPreferredLanguagesCsv = preferredCsv;
-    const csvBytes = preferredCsv.length > 0 ? textEncoder.encode(preferredCsv) : new Uint8Array(1);
-    syms.setPreferredLanguages(bunFfiModule.ptr(csvBytes), preferredCsv.length > 0 ? csvBytes.byteLength : 0);
-  }
+  syncPreferredLanguagesToCoreText(syms);
   const widthPx = Math.ceil(params.widthPt * params.scale);
   const heightPx = Math.ceil(params.heightPt * params.scale);
   if (widthPx <= 0 || heightPx <= 0 || widthPx > 4096 || heightPx > 4096) {
@@ -2109,6 +2190,8 @@ export function rasterizeSfSymbolWithAppKit(
     c2 ? c2[3] : -1,
     params.isDark ? 1 : 0,
     params.fitToBounds ? 1 : 0,
+    params.subpixelOffsetX ?? 0,
+    params.subpixelOffsetY ?? 0,
     bunFfiModule.ptr(rgba),
     rgba.byteLength
   );
@@ -2166,15 +2249,7 @@ export function measureSingleLineWidthWithCoreText(params: {
   if (!syms || !bunFfiModule || !params.text || params.fontSize <= 0) {
     return null;
   }
-  const preferredCsv = getPreferredLanguages().join(',');
-  if (preferredCsv !== lastSyncedPreferredLanguagesCsv) {
-    lastSyncedPreferredLanguagesCsv = preferredCsv;
-    const csvBytes = preferredCsv.length > 0 ? textEncoder.encode(preferredCsv) : new Uint8Array(1);
-    syms.setPreferredLanguages(
-      bunFfiModule.ptr(csvBytes),
-      preferredCsv.length > 0 ? csvBytes.byteLength : 0
-    );
-  }
+  syncPreferredLanguagesToCoreText(syms);
   const utf8 = textEncoder.encode(params.text);
   if (utf8.byteLength === 0) return null;
   const useCustomTracking =
