@@ -22,6 +22,8 @@ import os from 'node:os';
 import path from 'node:path';
 import React from 'react';
 import {
+  FrameLoop,
+  QARunner,
   buildAccessibilityTree,
   computeLayout,
   installSkiaTextMeasurer,
@@ -33,14 +35,20 @@ import {
   type LayoutNode,
   type SceneNodeInput,
 } from '../../core/src/index.ts';
+import {
+  createDetoxDriver,
+  type DetoxDriver,
+  type QARunnerLike,
+} from '../../detox/src/index.ts';
 import { buildIOSStatusBar } from '../../core/src/ios-chrome.ts';
 import { VStack, HStack, Text } from '../../sdk/src/index.js';
 import { injectCapacitorShimIntoHtml, rewriteSafeAreaEnv } from '../../capacitor/src/bridge-shim.ts';
 import { applyDeviceToExpoBridges } from '../../react-native/src/runtime/expo-extended.ts';
 import { createFabricBridge } from '../../react-native/src/fabric-bridge.ts';
-import { renderFabricRoot } from '../../react-native/src/fabric-renderer.ts';
+import { renderFabricRoot, type FabricRoot } from '../../react-native/src/fabric-renderer.ts';
 import * as OpenPeachRN from '../../react-native/src/index.ts';
 import {
+  decrushCgbiPng,
   extractAndInspectIpa,
   type ExtractedIpaHandle,
   type IpaInspection,
@@ -58,9 +66,33 @@ export type IpaExecutionMode =
   | 'rn-jsbundle-skia'
   | 'webview-bundle'
   | 'native-simulator'
+  | 'native-device'
   | 'bundle-audit-preview';
 
-export type RequestedIpaMode = 'auto' | 'skia' | 'webview' | 'simulator' | 'audit';
+export type RequestedIpaMode = 'auto' | 'skia' | 'webview' | 'simulator' | 'device' | 'audit';
+
+export interface ConnectedIosDevice {
+  udid: string;
+  name: string;
+  model: string;
+  osVersion: string;
+  transport: string;
+}
+
+export interface IpaInteractiveSession {
+  ipaPath: string;
+  appName: string;
+  bundleId: string | null;
+  device: DevicePreset;
+  executionMode: IpaExecutionMode;
+  inspection: IpaInspection;
+  webBundleDir: string | null;
+  capacitorConfigPath: string | null;
+  loop: FrameLoop;
+  qa: QARunner;
+  detox: DetoxDriver;
+  cleanup(): void;
+}
 
 export type IpaCheckStatus = 'pass' | 'warn' | 'fail';
 
@@ -202,6 +234,18 @@ function resolveMode(
       reason: 'IPA binary does not contain an ios-simulator Mach-O slice (or host is non-macOS); falling back to bundle-audit-preview.',
     };
   }
+  if (requested === 'device') {
+    if (process.platform === 'darwin' && !machO?.isEncrypted) {
+      return {
+        mode: 'native-device',
+        reason: 'Explicitly requested --mode device for physical iOS device via xcrun devicectl.',
+      };
+    }
+    return {
+      mode: 'bundle-audit-preview',
+      reason: 'Physical device execution requires macOS and an unencrypted/signed .ipa; falling back to bundle-audit-preview.',
+    };
+  }
 
   // Auto mode: choose highest-fidelity honest runtime
   if (payload.framework === 'react-native' && payload.rnJsBundlePath && payload.rnBundleFormat === 'plain-js') {
@@ -238,10 +282,13 @@ function resolveMode(
   }
 
   if (payload.framework === 'react-native' && payload.rnBundleFormat === 'hermes-bytecode') {
+    const hbc = payload.hermesInfo;
+    const hbcDetail = hbc
+      ? `HBC v${hbc.version} (${hbc.functionCount} functions, ${hbc.stringCount} strings)`
+      : 'Hermes bytecode';
     return {
       mode: 'bundle-audit-preview',
-      reason:
-        'React Native bundle is compiled Hermes bytecode (.hbc) with device-only Mach-O; running honest bundle audit + visual preview.',
+      reason: `React Native bundle is compiled ${hbcDetail} with device-only Mach-O; running honest bundle audit + visual preview.`,
     };
   }
 
@@ -253,24 +300,22 @@ function resolveMode(
 }
 
 // ============================================================================
-// Mode 1: React Native Plain-JS `main.jsbundle` -> OpenPeach RN + Skia
+// Mode 1: React Native Plain-JS `main.jsbundle` (CJS + Metro __d/__r) -> Skia
 // ============================================================================
 
-async function runRnJsBundleSkia(
-  handle: ExtractedIpaHandle,
-  device: DevicePreset,
-  scale: number,
-  screenshotOutPath: string | null
-): Promise<{
-  checks: IpaTestCheck[];
-  a11yTree: AccessibilityNode | null;
-  screenshotBytes: number;
-  screenshotPath: string | null;
-}> {
-  const checks: IpaTestCheck[] = [];
-  const jsBundlePath = handle.inspection.payload.rnJsBundlePath!;
-  const bundleCode = fs.readFileSync(jsBundlePath, 'utf8');
+interface EvaluatedIpaRnBundle {
+  appComponent: React.ComponentType<any> | null;
+  registeredAppKey: string | null;
+  bundleFormat: 'metro' | 'cjs';
+  bundleBytes: number;
+  stubbedModules: string[];
+}
 
+async function evaluateIpaRnBundle(
+  jsBundlePath: string,
+  device: DevicePreset
+): Promise<EvaluatedIpaRnBundle> {
+  const bundleCode = fs.readFileSync(jsBundlePath, 'utf8');
   applyDeviceToExpoBridges(device);
 
   let registeredComponent: React.ComponentType<any> | null = null;
@@ -287,16 +332,10 @@ async function runRnJsBundleSkia(
         return appKey;
       },
       runApplication() {
-        // handled by OpenPeach headless render below
+        // handled by OpenPeach headless render
       },
     },
   };
-
-  // Load bundle via a sandboxed CommonJS/global runner that resolves `react` and `react-native`
-  const prevDev = (globalThis as Record<string, unknown>).__DEV__;
-  const prevRnShim = (globalThis as Record<string, unknown>).__OPENPEACH_RN__;
-  (globalThis as Record<string, unknown>).__DEV__ = false;
-  (globalThis as Record<string, unknown>).__OPENPEACH_RN__ = rnShim;
 
   const jsxRuntime = await import('react/jsx-runtime');
   const jsxDevShim = {
@@ -308,7 +347,7 @@ async function runRnJsBundleSkia(
     const noop = () => {};
     return new Proxy(noop, {
       get(_target, prop) {
-        if (prop === '__esModule') return true;
+        if (prop === '__esModule') return false;
         if (prop === 'default') return createModuleProxy(`${modName}.default`);
         if (typeof prop === 'symbol') return undefined;
         return createModuleProxy(`${modName}.${String(prop)}`);
@@ -318,31 +357,158 @@ async function runRnJsBundleSkia(
       },
     });
   };
-  const localRequire = (id: string): unknown => {
-    if (id === 'react') return React;
-    if (id === 'react/jsx-runtime') return jsxRuntime;
-    if (id === 'react/jsx-dev-runtime') return jsxDevShim;
-    if (id === 'react-native' || id === 'react-native-web') return rnShim;
-    stubbedModules.push(id);
-    return createModuleProxy(id);
+  const localRequire = (id: string | number): unknown => {
+    const key = String(id);
+    if (key === 'react') return React;
+    if (key === 'react/jsx-runtime') return jsxRuntime;
+    if (key === 'react/jsx-dev-runtime') return jsxDevShim;
+    if (key === 'react-native' || key === 'react-native-web') return rnShim;
+    stubbedModules.push(key);
+    return createModuleProxy(key);
   };
+
+  // Metro `__d` / `__r` module registry support (for real Xcode Metro bundles)
+  type MetroFactory = (
+    globalObj: unknown,
+    metroRequire: (id: number | string) => unknown,
+    metroImportDefault: (id: number | string) => unknown,
+    metroImportAll: (id: number | string) => unknown,
+    moduleObj: { exports: any },
+    exportsObj: any,
+    dependencyMap?: Array<number | string>
+  ) => void;
+
+  const metroModules = new Map<
+    string,
+    { factory: MetroFactory; deps?: Array<number | string>; initialized: boolean; mod: { exports: any } }
+  >();
+  let usedMetro = false;
+
+  const metroRequire = (rawId: number | string): unknown => {
+    const key = String(rawId);
+    if (key === 'react' || key === 'react-native' || key === 'react-native-web' || key === 'react/jsx-runtime' || key === 'react/jsx-dev-runtime') {
+      return localRequire(key);
+    }
+    const entry = metroModules.get(key);
+    if (!entry) {
+      return localRequire(key);
+    }
+    if (!entry.initialized) {
+      entry.initialized = true;
+      const importDefault = (id: number | string) => {
+        const exp = metroRequire(id) as any;
+        return exp && exp.__esModule ? exp.default : exp;
+      };
+      const importAll = (id: number | string) => metroRequire(id);
+      entry.factory(globalThis, metroRequire, importDefault, importAll, entry.mod, entry.mod.exports, entry.deps);
+    }
+    return entry.mod.exports;
+  };
+
+  const metroDefine = (
+    factory: MetroFactory,
+    moduleId: number | string,
+    dependencyMap?: Array<number | string>
+  ) => {
+    usedMetro = true;
+    metroModules.set(String(moduleId), {
+      factory,
+      deps: dependencyMap,
+      initialized: false,
+      mod: { exports: {} },
+    });
+  };
+
+  const g = globalThis as Record<string, unknown>;
+  const prevDev = g.__DEV__;
+  const prevRnShim = g.__OPENPEACH_RN__;
+  const prevD = g.__d;
+  const prevR = g.__r;
+  const prevBundleStart = g.__BUNDLE_START_TIME__;
+  g.__DEV__ = false;
+  g.__OPENPEACH_RN__ = rnShim;
+  g.__d = metroDefine;
+  g.__r = metroRequire;
+  g.__BUNDLE_START_TIME__ = Date.now();
 
   const moduleObj: { exports: any } = { exports: {} };
   try {
-    const fn = new Function('require', 'module', 'exports', '__filename', '__dirname', bundleCode);
-    fn(localRequire, moduleObj, moduleObj.exports, jsBundlePath, path.dirname(jsBundlePath));
+    const fn = new Function(
+      'require',
+      'module',
+      'exports',
+      '__filename',
+      '__dirname',
+      '__d',
+      '__r',
+      bundleCode
+    );
+    fn(
+      localRequire,
+      moduleObj,
+      moduleObj.exports,
+      jsBundlePath,
+      path.dirname(jsBundlePath),
+      metroDefine,
+      metroRequire
+    );
+  } finally {
+    if (originalRegisterComponent && OpenPeachRN.AppRegistry) {
+      OpenPeachRN.AppRegistry.registerComponent = originalRegisterComponent;
+    }
+    g.__DEV__ = prevDev;
+    g.__OPENPEACH_RN__ = prevRnShim;
+    g.__d = prevD;
+    g.__r = prevR;
+    g.__BUNDLE_START_TIME__ = prevBundleStart;
+  }
+
+  const appComponent: React.ComponentType<any> | null =
+    registeredComponent ??
+    (typeof moduleObj.exports?.default === 'function'
+      ? moduleObj.exports.default
+      : typeof moduleObj.exports === 'function'
+        ? moduleObj.exports
+        : null);
+
+  return {
+    appComponent,
+    registeredAppKey,
+    bundleFormat: usedMetro ? 'metro' : 'cjs',
+    bundleBytes: bundleCode.length,
+    stubbedModules,
+  };
+}
+
+async function runRnJsBundleSkia(
+  handle: ExtractedIpaHandle,
+  device: DevicePreset,
+  scale: number,
+  screenshotOutPath: string | null
+): Promise<{
+  checks: IpaTestCheck[];
+  a11yTree: AccessibilityNode | null;
+  screenshotBytes: number;
+  screenshotPath: string | null;
+}> {
+  const checks: IpaTestCheck[] = [];
+  const jsBundlePath = handle.inspection.payload.rnJsBundlePath!;
+
+  let evalResult: EvaluatedIpaRnBundle;
+  try {
+    evalResult = await evaluateIpaRnBundle(jsBundlePath, device);
     checks.push({
       id: 'rn_bundle_eval',
       name: 'React Native JS bundle evaluation',
       status: 'pass',
-      detail: `Evaluated ${path.basename(jsBundlePath)} (${bundleCode.length} bytes)${registeredAppKey ? `, registered "${registeredAppKey}"` : ''}.`,
+      detail: `Evaluated ${path.basename(jsBundlePath)} (${evalResult.bundleBytes} bytes, format=${evalResult.bundleFormat})${evalResult.registeredAppKey ? `, registered "${evalResult.registeredAppKey}"` : ''}.`,
     });
-    if (stubbedModules.length > 0) {
+    if (evalResult.stubbedModules.length > 0) {
       checks.push({
         id: 'rn_stubbed_native_modules',
         name: 'Third-party native module shims',
         status: 'warn',
-        detail: `Stubbed ${stubbedModules.length} external module(s) via no-op proxy: ${Array.from(new Set(stubbedModules)).join(', ')}.`,
+        detail: `Stubbed ${evalResult.stubbedModules.length} external module(s) via no-op proxy: ${Array.from(new Set(evalResult.stubbedModules)).join(', ')}.`,
       });
     }
   } catch (err) {
@@ -353,22 +519,9 @@ async function runRnJsBundleSkia(
       detail: `Bundle evaluation threw: ${err instanceof Error ? err.message : String(err)}`,
     });
     return { checks, a11yTree: null, screenshotBytes: 0, screenshotPath: null };
-  } finally {
-    if (originalRegisterComponent && OpenPeachRN.AppRegistry) {
-      OpenPeachRN.AppRegistry.registerComponent = originalRegisterComponent;
-    }
-    (globalThis as Record<string, unknown>).__DEV__ = prevDev;
-    (globalThis as Record<string, unknown>).__OPENPEACH_RN__ = prevRnShim;
   }
 
-  const AppComponent: React.ComponentType<any> | null =
-    registeredComponent ??
-    (typeof moduleObj.exports?.default === 'function'
-      ? moduleObj.exports.default
-      : typeof moduleObj.exports === 'function'
-        ? moduleObj.exports
-        : null);
-
+  const AppComponent = evalResult.appComponent;
   if (!AppComponent) {
     checks.push({
       id: 'rn_root_component',
@@ -734,41 +887,152 @@ async function runNativeSimulatorTest(
 }
 
 // ============================================================================
-// Mode 4: Honest Bundle Audit + Skia Visual Preview Card
+// Mode 3b: Physical iOS Device (`xcrun devicectl`)
 // ============================================================================
 
-function isStandardPng(buf: Buffer): boolean {
-  if (buf.length < 24) return false;
-  // Standard PNG signature: 89 50 4E 47 0D 0A 1A 0A
-  if (
-    buf[0] !== 0x89 ||
-    buf[1] !== 0x50 ||
-    buf[2] !== 0x4e ||
-    buf[3] !== 0x47
-  ) {
-    return false;
+export function discoverConnectedIosDevices(): ConnectedIosDevice[] {
+  if (process.platform !== 'darwin') return [];
+  const tmpJson = path.join(os.tmpdir(), `openpeach-devicectl-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+  try {
+    const proc = Bun.spawnSync(
+      ['xcrun', 'devicectl', 'list', 'devices', '--json-output', tmpJson],
+      { stdout: 'pipe', stderr: 'pipe', timeout: 10000 }
+    );
+    if (proc.exitCode !== 0 || !fs.existsSync(tmpJson)) return [];
+    const parsed = JSON.parse(fs.readFileSync(tmpJson, 'utf8'));
+    const rawList = parsed?.result?.devices;
+    if (!Array.isArray(rawList)) return [];
+    const connected: ConnectedIosDevice[] = [];
+    for (const dev of rawList) {
+      const pairingState = dev?.connectionProperties?.pairingState;
+      const tunnelState = dev?.connectionProperties?.tunnelState;
+      const transport = dev?.connectionProperties?.transportType ?? 'unknown';
+      const platform = dev?.hardwareProperties?.platform ?? '';
+      if (platform !== 'iOS') continue;
+      if (pairingState !== 'paired') continue;
+      if (tunnelState && tunnelState !== 'connected' && tunnelState !== 'available') continue;
+      const udid = dev?.hardwareProperties?.udid ?? dev?.identifier;
+      if (!udid) continue;
+      connected.push({
+        udid: String(udid),
+        name: String(dev?.deviceProperties?.name ?? 'iOS Device'),
+        model: String(dev?.hardwareProperties?.marketingName ?? dev?.hardwareProperties?.productType ?? 'iPhone'),
+        osVersion: String(dev?.deviceProperties?.osVersionNumber ?? ''),
+        transport: String(transport),
+      });
+    }
+    return connected;
+  } catch {
+    return [];
+  } finally {
+    fs.rmSync(tmpJson, { force: true });
   }
-  // Reject Apple CgBI-crushed PNGs (first chunk after 8-byte sig is "CgBI")
-  const firstChunk = buf.subarray(12, 16).toString('ascii');
-  return firstChunk !== 'CgBI';
 }
 
-function pickDecodableAppIconDataUri(appIcons: string[]): { dataUri: string | null; cgbiSkipped: boolean } {
-  let cgbiSkipped = false;
+async function runNativeDeviceTest(
+  handle: ExtractedIpaHandle
+): Promise<{
+  checks: IpaTestCheck[];
+  screenshotBytes: number;
+  screenshotPath: string | null;
+}> {
+  const checks: IpaTestCheck[] = [];
+  const bundleId = handle.inspection.metadata.bundleId;
+  if (!bundleId) {
+    checks.push({
+      id: 'devicectl_bundle_id',
+      name: 'Physical device bundle identifier',
+      status: 'fail',
+      detail: 'Missing CFBundleIdentifier in Info.plist; cannot install/launch via xcrun devicectl.',
+    });
+    return { checks, screenshotBytes: 0, screenshotPath: null };
+  }
+
+  const devices = discoverConnectedIosDevices();
+  if (devices.length === 0) {
+    checks.push({
+      id: 'devicectl_device_discovery',
+      name: 'Connected physical iOS device discovery',
+      status: 'fail',
+      detail: 'No paired & connected physical iOS device found via `xcrun devicectl list devices`. Connect an iPhone/iPad over USB and trust this Mac.',
+    });
+    return { checks, screenshotBytes: 0, screenshotPath: null };
+  }
+
+  const target = devices[0]!;
+  checks.push({
+    id: 'devicectl_device_discovery',
+    name: 'Connected physical iOS device discovery',
+    status: 'pass',
+    detail: `Found ${target.name} (${target.model}, iOS ${target.osVersion}, ${target.transport}).`,
+  });
+
+  const install = Bun.spawnSync(
+    ['xcrun', 'devicectl', 'device', 'install', 'app', '--device', target.udid, handle.appBundleDir],
+    { stdout: 'pipe', stderr: 'pipe', timeout: 60000 }
+  );
+  if (install.exitCode !== 0) {
+    const errText = install.stderr ? Buffer.from(install.stderr).toString('utf8').slice(0, 300) : '';
+    checks.push({
+      id: 'devicectl_install',
+      name: 'Physical device install',
+      status: 'fail',
+      detail: `xcrun devicectl install failed (exit ${install.exitCode}): ${errText || 'unknown error'}`,
+    });
+    return { checks, screenshotBytes: 0, screenshotPath: null };
+  }
+  checks.push({
+    id: 'devicectl_install',
+    name: 'Physical device install',
+    status: 'pass',
+    detail: `Installed ${handle.inspection.appBundleName} on ${target.name}.`,
+  });
+
+  const launch = Bun.spawnSync(
+    ['xcrun', 'devicectl', 'device', 'process', 'launch', '--device', target.udid, bundleId],
+    { stdout: 'pipe', stderr: 'pipe', timeout: 20000 }
+  );
+  if (launch.exitCode !== 0) {
+    const errText = launch.stderr ? Buffer.from(launch.stderr).toString('utf8').slice(0, 300) : '';
+    checks.push({
+      id: 'devicectl_launch',
+      name: 'Physical device launch',
+      status: 'fail',
+      detail: `xcrun devicectl launch failed (exit ${launch.exitCode}): ${errText || 'unknown error'}`,
+    });
+    return { checks, screenshotBytes: 0, screenshotPath: null };
+  }
+  checks.push({
+    id: 'devicectl_launch',
+    name: 'Physical device launch',
+    status: 'pass',
+    detail: `Launched ${bundleId} on ${target.name}.`,
+  });
+
+  return { checks, screenshotBytes: 0, screenshotPath: null };
+}
+
+// ============================================================================
+// Mode 4: Honest Bundle Audit + Skia Visual Preview Card (with CgBI decrush!)
+// ============================================================================
+
+function pickDecodableAppIconDataUri(appIcons: string[]): { dataUri: string | null; decrushedCgbi: boolean } {
   for (const iconPath of appIcons) {
     try {
-      const buf = fs.readFileSync(iconPath);
-      if (isStandardPng(buf)) {
-        return { dataUri: `data:image/png;base64,${buf.toString('base64')}`, cgbiSkipped };
-      }
-      if (buf.length >= 16 && buf.subarray(12, 16).toString('ascii') === 'CgBI') {
-        cgbiSkipped = true;
+      const rawBuf = fs.readFileSync(iconPath);
+      const isCgbi = rawBuf.length >= 16 && rawBuf.subarray(12, 16).toString('ascii') === 'CgBI';
+      const standardPng = decrushCgbiPng(rawBuf);
+      if (standardPng) {
+        return {
+          dataUri: `data:image/png;base64,${standardPng.toString('base64')}`,
+          decrushedCgbi: isCgbi,
+        };
       }
     } catch {
       // ignore unreadable icon
     }
   }
-  return { dataUri: null, cgbiSkipped };
+  return { dataUri: null, decrushedCgbi: false };
 }
 
 async function runBundleAuditPreview(
@@ -792,7 +1056,7 @@ async function runBundleAuditPreview(
     ? `${machO.architectures.join(', ')} · ${machO.platforms.join(', ')}${machO.slices[0]?.sdkVersion ? ` · SDK ${machO.slices[0].sdkVersion}` : ''}`
     : 'No Mach-O binary detected';
 
-  const { dataUri: iconDataUri } = pickDecodableAppIconDataUri(payload.appIcons);
+  const { dataUri: iconDataUri, decrushedCgbi } = pickDecodableAppIconDataUri(payload.appIcons);
   const initialLetter = (appTitle.trim()[0] ?? 'A').toUpperCase();
 
   const iconNode: SceneNodeInput = iconDataUri
@@ -920,7 +1184,11 @@ async function runBundleAuditPreview(
         'Assets',
         [
           payload.appIcons.length > 0 ? `${payload.appIcons.length} icons` : null,
-          payload.hasAssetsCar ? 'Assets.car' : null,
+          payload.assetsCarInfo
+            ? payload.assetsCarInfo.assetCount > 0
+              ? `Assets.car (${payload.assetsCarInfo.assetCount})`
+              : 'Assets.car'
+            : null,
           payload.launchStoryboardPath ? 'LaunchScreen' : null,
         ]
           .filter(Boolean)
@@ -971,7 +1239,7 @@ async function runBundleAuditPreview(
       id: 'audit_preview_render',
       name: 'Skia audit preview render',
       status: nonBlank ? 'pass' : 'fail',
-      detail: `Rendered honest audit preview ${rendered.width}x${rendered.height} PNG (${rendered.png.byteLength} bytes, iconDecoded=${Boolean(iconDataUri)}).`,
+      detail: `Rendered honest audit preview ${rendered.width}x${rendered.height} PNG (${rendered.png.byteLength} bytes, iconDecoded=${Boolean(iconDataUri)}, cgbiDecrushed=${decrushedCgbi}).`,
     },
   ];
 
@@ -1081,6 +1349,11 @@ export async function runIpaTest(
       checks.push(...res.checks);
       screenshotBytes = res.screenshotBytes;
       finalScreenshotPath = res.screenshotPath;
+    } else if (mode === 'native-device') {
+      const res = await runNativeDeviceTest(handle);
+      checks.push(...res.checks);
+      screenshotBytes = res.screenshotBytes;
+      finalScreenshotPath = res.screenshotPath;
     } else {
       const res = await runBundleAuditPreview(handle, device, scale, reason, screenshotOutPath);
       checks.push(...res.checks);
@@ -1128,5 +1401,188 @@ export async function runIpaTest(
     return report;
   } finally {
     handle.cleanup();
+  }
+}
+
+/**
+ * Opens an interactive OpenPeach session (`FrameLoop` + `QARunner` + `DetoxDriver`)
+ * backed by an arbitrary `.ipa` archive. Used by `openpeach describe --ipa`,
+ * `openpeach do --ipa`, and `openpeach run <file.ipa>`.
+ * Caller MUST invoke `session.cleanup()` when finished.
+ */
+export async function createIpaInteractiveSession(
+  ipaPath: string,
+  options: { device?: DevicePresetId | DevicePreset } = {}
+): Promise<IpaInteractiveSession> {
+  const device =
+    typeof options.device === 'string'
+      ? resolveDevicePreset(options.device)
+      : options.device ?? resolveDevicePreset('iphone-17-pro');
+
+  const handle = extractAndInspectIpa(ipaPath);
+  const { inspection } = handle;
+  const { mode, reason } = resolveMode(inspection, 'auto');
+  const appName =
+    inspection.metadata.displayName ??
+    inspection.metadata.bundleName ??
+    inspection.appBundleName.replace(/\.app$/, '');
+
+  let fabricRoot: FabricRoot | null = null;
+  let renderRoot: () => SceneNodeInput;
+
+  try {
+    await installSkiaTextMeasurer();
+
+    if (mode === 'rn-jsbundle-skia' && inspection.payload.rnJsBundlePath) {
+      const evaluated = await evaluateIpaRnBundle(inspection.payload.rnJsBundlePath, device);
+      if (!evaluated.appComponent) {
+        throw new Error('No React Native root component found in .ipa main.jsbundle.');
+      }
+      const bridge = createFabricBridge({
+        viewportWidth: device.width,
+        viewportHeight: device.height,
+        deviceScale: device.scale,
+      });
+      fabricRoot = renderFabricRoot(React.createElement(evaluated.appComponent, {}), {
+        bridge,
+        safeArea: device.safeArea,
+        window: { width: device.width, height: device.height, scale: device.scale },
+      });
+      renderRoot = () => {
+        const tree = fabricRoot?.getSceneTree();
+        if (!tree || typeof tree !== 'object') {
+          return VStack({
+            testID: 'ipa-rn-empty',
+            style: { width: device.width, height: device.height, backgroundColor: '#FFFFFF' },
+          });
+        }
+        return {
+          id: 'ipa-rn-root',
+          type: 'zstack',
+          style: { width: device.width, height: device.height, backgroundColor: '#FFFFFF' },
+          children: [
+            tree as unknown as SceneNodeInput,
+            buildIOSStatusBar(device.width, { style: 'dark' }),
+          ],
+        };
+      };
+    } else {
+      // Build audit preview scene for native/audit/webview fallback FrameLoop
+      const { dataUri: iconDataUri } = pickDecodableAppIconDataUri(inspection.payload.appIcons);
+      const initialLetter = (appName.trim()[0] ?? 'A').toUpperCase();
+      const iconNode: SceneNodeInput = iconDataUri
+        ? {
+            id: 'ipa-icon-img',
+            type: 'image',
+            image: { src: iconDataUri, contentMode: 'cover' },
+            style: { width: 72, height: 72, borderRadius: 16, overflow: 'hidden' },
+          }
+        : VStack(
+            {
+              testID: 'ipa-icon-fallback',
+              style: {
+                width: 72,
+                height: 72,
+                borderRadius: 16,
+                backgroundColor: '#1C1C1E',
+                alignItems: 'center',
+                justifyContent: 'center',
+              },
+            },
+            Text(initialLetter, { style: { fontSize: 34, fontWeight: '700', color: '#FFFFFF' } })
+          );
+
+      const staticScene: SceneNodeInput = VStack(
+        {
+          testID: 'ipa-audit-root',
+          style: {
+            width: device.width,
+            height: device.height,
+            backgroundColor: '#F2F2F7',
+            paddingTop: device.safeArea.top + 12,
+            paddingHorizontal: 20,
+            gap: 14,
+          },
+        },
+        HStack(
+          {
+            testID: 'ipa-audit-hero',
+            style: {
+              width: device.width - 40,
+              backgroundColor: '#FFFFFF',
+              borderRadius: 18,
+              padding: 16,
+              alignItems: 'center',
+              gap: 14,
+            },
+          },
+          iconNode,
+          VStack(
+            { testID: 'ipa-audit-meta', style: { gap: 4, flex: 1 } },
+            Text(appName, { style: { fontSize: 21, fontWeight: '700', color: '#1C1C1E' } }),
+            Text(inspection.metadata.bundleId ?? 'Unknown Bundle ID', {
+              style: { fontSize: 13, color: '#6E6E73' },
+            }),
+            Text(`Framework: ${inspection.payload.framework} (${mode})`, {
+              style: { fontSize: 12, fontWeight: '600', color: '#007AFF' },
+            })
+          )
+        ),
+        VStack(
+          {
+            testID: 'ipa-audit-scope',
+            style: {
+              width: device.width - 40,
+              backgroundColor: '#FFFFFF',
+              borderRadius: 14,
+              padding: 14,
+              gap: 6,
+            },
+          },
+          Text('Execution Scope', { style: { fontSize: 13, fontWeight: '700', color: '#1C1C1E' } }),
+          Text(reason, { style: { fontSize: 12, color: '#48484A' } })
+        )
+      );
+      renderRoot = () => structuredClone(staticScene);
+    }
+
+    const loop = new FrameLoop({ renderRoot, profile: device.id });
+    const qa = new QARunner(loop);
+    const detox = createDetoxDriver(qa as unknown as QARunnerLike);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        fabricRoot?.unmount();
+      } catch {
+        // ignore unmount errors
+      }
+      handle.cleanup();
+    };
+
+    return {
+      ipaPath: inspection.ipaPath,
+      appName,
+      bundleId: inspection.metadata.bundleId,
+      device,
+      executionMode: mode,
+      inspection,
+      webBundleDir: inspection.payload.webBundleDir,
+      capacitorConfigPath: inspection.payload.capacitorConfigPath,
+      loop,
+      qa,
+      detox,
+      cleanup,
+    };
+  } catch (err) {
+    try {
+      fabricRoot?.unmount();
+    } catch {
+      // ignore
+    }
+    handle.cleanup();
+    throw err;
   }
 }

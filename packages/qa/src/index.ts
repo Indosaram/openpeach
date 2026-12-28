@@ -256,6 +256,9 @@ export {
   createZipArchive,
   parsePlistBuffer,
   inspectMachOBuffer,
+  parseHermesBytecodeHeader,
+  decrushCgbiPng,
+  inspectAssetsCar,
   extractAndInspectIpa,
   inspectIpa,
   type IpaSecurityErrorCode,
@@ -267,6 +270,8 @@ export {
   type MachOInspection,
   type IpaFrameworkKind,
   type RnBundleFormat,
+  type HermesBytecodeInfo,
+  type AssetsCarInfo,
   type IpaMetadata,
   type IpaPayloadInfo,
   type IpaInspection,
@@ -274,11 +279,15 @@ export {
 } from './ipa-loader';
 
 export {
+  discoverConnectedIosDevices,
   runIpaTest,
+  createIpaInteractiveSession,
   type IpaExecutionMode,
   type RequestedIpaMode,
   type IpaCheckStatus,
   type IpaTestCheck,
+  type ConnectedIosDevice,
+  type IpaInteractiveSession,
   type RunIpaTestOptions,
   type IpaTestReport,
 } from './ipa-runner';
