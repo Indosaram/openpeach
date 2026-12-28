@@ -1,0 +1,79 @@
+cmake_minimum_required(VERSION 3.20)
+project(openpeach_hermes_jsi_host LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(HERMES_SRC_DIR "" CACHE PATH "Path to facebook/hermes source tree")
+set(HERMES_BUILD_DIR "" CACHE PATH "Path to built facebook/hermes build directory")
+
+if(NOT HERMES_SRC_DIR OR NOT EXISTS "${HERMES_SRC_DIR}/API/hermes/hermes.h")
+  message(FATAL_ERROR "HERMES_SRC_DIR must point to a facebook/hermes checkout containing API/hermes/hermes.h")
+endif()
+
+if(NOT HERMES_BUILD_DIR)
+  message(FATAL_ERROR "HERMES_BUILD_DIR must point to a built facebook/hermes build directory")
+endif()
+
+find_library(HERMESVM_LIB
+  NAMES hermesvm
+  PATHS "${HERMES_BUILD_DIR}/lib"
+  NO_DEFAULT_PATH
+  REQUIRED
+)
+
+find_library(JSI_LIB
+  NAMES jsi
+  PATHS "${HERMES_BUILD_DIR}/jsi"
+  NO_DEFAULT_PATH
+  REQUIRED
+)
+
+find_package(SQLite3 REQUIRED)
+
+set(EMBEDDED_JS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_js_gen.h")
+file(GLOB EMBEDDED_JS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/js/*.js")
+
+add_custom_command(
+  OUTPUT "${EMBEDDED_JS_HEADER}"
+  COMMAND ${CMAKE_COMMAND}
+    -DOUTPUT=${EMBEDDED_JS_HEADER}
+    -DINPUT_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src/js
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_js.cmake
+  DEPENDS
+    ${EMBEDDED_JS_SOURCES}
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_js.cmake"
+  COMMENT "Embedding JS bootstrap files into embedded_js_gen.h"
+)
+
+add_executable(openpeach-hermes-jsi-host
+  src/main.cpp
+  src/host_state.cpp
+  src/fabric_ui_manager.cpp
+  src/core_modules.cpp
+  src/third_party_modules.cpp
+  src/runtime_setup.cpp
+  src/report.cpp
+  "${EMBEDDED_JS_HEADER}"
+)
+
+target_include_directories(openpeach-hermes-jsi-host PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated"
+  "${HERMES_SRC_DIR}/API"
+  "${HERMES_SRC_DIR}/API/jsi"
+  "${HERMES_SRC_DIR}/public"
+  "${HERMES_BUILD_DIR}/lib/config"
+)
+
+target_link_libraries(openpeach-hermes-jsi-host PRIVATE
+  "${HERMESVM_LIB}"
+  "${JSI_LIB}"
+  SQLite::SQLite3
+)
+
+set_target_properties(openpeach-hermes-jsi-host PROPERTIES
+  BUILD_RPATH "${HERMES_BUILD_DIR}/lib;${HERMES_BUILD_DIR}/jsi"
+  INSTALL_RPATH "${HERMES_BUILD_DIR}/lib;${HERMES_BUILD_DIR}/jsi"
+)

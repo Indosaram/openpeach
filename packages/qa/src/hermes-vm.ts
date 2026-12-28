@@ -28,8 +28,78 @@ export interface HermesToolchainInfo {
   hermescBin: string | null;
   hvmBin: string | null;
   hbcdumpBin: string | null;
+  jsiHostBin: string | null;
   releaseVersion: string | null;
   hbcVersion: number | null;
+}
+
+export interface HermesJsiHostInfo {
+  binPath: string;
+  hbcVersion: number;
+}
+
+export interface HermesJsiLevels {
+  level1_bytecodeLoaded: boolean;
+  level2_globalEvalCompleted: boolean;
+  level3_appRegistryRegistered: boolean;
+  level4_runApplicationCompleted: boolean;
+  level5_uiCallsRecorded: boolean;
+}
+
+export interface HermesJsiUiCall {
+  surface: string;
+  method: string;
+  phase?: string;
+  args: string;
+}
+
+export interface HermesJsiNoopCall {
+  module: string;
+  method: string;
+  count: number;
+  reason: string;
+}
+
+export interface HermesJsiLevelsWithNoops {
+  level2_globalEvalCompleted: boolean;
+  level3_appRegistryRegistered: boolean;
+  level4_runApplicationCompleted: boolean;
+  level5_uiCallsRecorded: boolean;
+}
+
+export interface HermesJsiHostReport {
+  runtime: string;
+  hermesHbcVersion: number;
+  bundlePath: string;
+  platform: string;
+  levels: HermesJsiLevels;
+  usedNoops?: boolean;
+  levelsReachedWithNoops?: HermesJsiLevelsWithNoops;
+  registeredAppKeys: string[];
+  appKeys?: string[];
+  invokedAppKey: string;
+  globalEvalError: string;
+  runApplicationError: string;
+  hasFatalExceptions: boolean;
+  counts: {
+    moduleRequests: number;
+    implementedModulesHit: number;
+    partialModules?: number;
+    unimplementedModules: number;
+    unimplementedMethods: number;
+    noopCalls?: number;
+    uiCalls: number;
+    runApplicationUiCalls?: number;
+    jsLogs: number;
+    exceptions: number;
+  };
+  implementedModulesHit: string[];
+  partialModules?: string[];
+  unimplementedModules: string[];
+  unimplementedMethods: string[];
+  noopCalls?: HermesJsiNoopCall[];
+  uiCalls: HermesJsiUiCall[];
+  exceptions: string[];
 }
 
 export interface HbcHeaderInfo {
@@ -81,6 +151,10 @@ export interface HermesVmRunOptions {
   screenshotOutPath?: string;
   sceneOutPath?: string;
   hermesBin?: string;
+  useJsiHost?: boolean;
+  jsiHostBin?: string;
+  platform?: 'android' | 'ios';
+  jsonReportOutPath?: string;
   timeoutMs?: number;
 }
 
@@ -94,6 +168,7 @@ export interface HermesVmRunResult {
   exitCode: number;
   durationMs: number;
   scene: HermesScenePayload | null;
+  jsiReport?: HermesJsiHostReport | null;
   nodeCount: number;
   interactiveCount: number;
   screenshotPath: string | null;
@@ -129,7 +204,73 @@ function spawnSyncText(cmd: string[], timeoutMs = 15000): {
   }
 }
 
-function probeHermesBinary(binPath: string): HermesToolchainInfo | null {
+function probeJsiHostBinary(binPath: string): HermesJsiHostInfo | null {
+  if (!binPath || !fs.existsSync(binPath)) return null;
+  const res = spawnSyncText([binPath, '--version'], 5000);
+  if (res.exitCode !== 0) return null;
+  const combined = `${res.stdout}\n${res.stderr}`;
+  if (!combined.includes('openpeach-hermes-jsi-host')) return null;
+  const hbcMatch = combined.match(/HBC bytecode version:\s*(\d+)/);
+  if (!hbcMatch) return null;
+  return {
+    binPath,
+    hbcVersion: Number(hbcMatch[1]),
+  };
+}
+
+/**
+ * Discovers all built native OpenPeach Hermes JSI host binaries (`openpeach-hermes-jsi-host`).
+ */
+export function findAllHermesJsiHosts(customJsiHostBin?: string): HermesJsiHostInfo[] {
+  const candidates: string[] = [];
+  if (customJsiHostBin) candidates.push(customJsiHostBin);
+  if (process.env.OPENPEACH_HERMES_JSI_HOST_BIN) {
+    candidates.push(process.env.OPENPEACH_HERMES_JSI_HOST_BIN);
+  }
+
+  const toolsRoot = path.join(os.homedir(), '.openpeach', 'tools', 'hermes');
+  candidates.push(path.join(toolsRoot, 'bin', 'openpeach-hermes-jsi-host'));
+  candidates.push(path.join(toolsRoot, 'openpeach-hermes-jsi-host'));
+  if (fs.existsSync(toolsRoot)) {
+    for (const entry of fs.readdirSync(toolsRoot)) {
+      const sub = path.join(toolsRoot, entry, 'openpeach-hermes-jsi-host');
+      if (fs.existsSync(sub)) candidates.push(sub);
+      const subBin = path.join(toolsRoot, entry, 'bin', 'openpeach-hermes-jsi-host');
+      if (fs.existsSync(subBin)) candidates.push(subBin);
+    }
+  }
+
+  const seen = new Set<string>();
+  const found: HermesJsiHostInfo[] = [];
+  for (const cand of candidates) {
+    const resolved = path.resolve(cand);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const info = probeJsiHostBinary(resolved);
+    if (info) found.push(info);
+  }
+  return found;
+}
+
+/**
+ * Locates a verified OpenPeach Hermes JSI host binary, preferring one matching `targetHbcVersion`.
+ */
+export function findHermesJsiHost(
+  targetHbcVersion?: number,
+  customJsiHostBin?: string,
+): HermesJsiHostInfo | null {
+  const all = findAllHermesJsiHosts(customJsiHostBin);
+  if (all.length === 0) return null;
+  if (targetHbcVersion !== undefined) {
+    return all.find((h) => h.hbcVersion === targetHbcVersion) ?? null;
+  }
+  return all[0]!;
+}
+
+function probeHermesBinary(
+  binPath: string,
+  jsiHosts: HermesJsiHostInfo[],
+): HermesToolchainInfo | null {
   if (!binPath || !fs.existsSync(binPath)) return null;
   const res = spawnSyncText([binPath, '--version'], 5000);
   const combined = `${res.stdout}\n${res.stderr}`;
@@ -140,25 +281,34 @@ function probeHermesBinary(binPath: string): HermesToolchainInfo | null {
 
   const relMatch = combined.match(/Hermes release version:\s*([^\s\n]+)/);
   const hbcMatch = combined.match(/HBC bytecode version:\s*(\d+)/);
+  const hbcVersion = hbcMatch ? Number(hbcMatch[1]) : null;
   const dir = path.dirname(binPath);
   const sibling = (name: string): string | null => {
     const p = path.join(dir, name);
     return fs.existsSync(p) ? p : null;
   };
 
+  const siblingHost = sibling('openpeach-hermes-jsi-host');
+  const matchedHost =
+    siblingHost ??
+    (hbcVersion !== null
+      ? (jsiHosts.find((h) => h.hbcVersion === hbcVersion)?.binPath ?? null)
+      : null);
+
   return {
     hermesBin: binPath,
     hermescBin: sibling('hermesc'),
     hvmBin: sibling('hvm'),
     hbcdumpBin: sibling('hbcdump'),
+    jsiHostBin: matchedHost,
     releaseVersion: relMatch ? relMatch[1] : null,
-    hbcVersion: hbcMatch ? Number(hbcMatch[1]) : null,
+    hbcVersion,
   };
 }
 
 /**
  * Discovers all installed Meta Hermes toolchains across versioned directories
- * (`~/.openpeach/tools/hermes/`, `~/.openpeach/tools/hermes/v<N>/`, `.omo/tools/hermes/`, `PATH`).
+ * (`~/.openpeach/tools/hermes/`, `~/.openpeach/tools/hermes/v<N>/`, `OPENPEACH_HERMES_BIN`, `PATH`).
  * Never mistakes unrelated binaries (such as Python `hermes-agent`) for Meta Hermes.
  */
 export function findAllHermesToolchains(customHermesBin?: string): HermesToolchainInfo[] {
@@ -167,16 +317,16 @@ export function findAllHermesToolchains(customHermesBin?: string): HermesToolcha
   if (process.env.OPENPEACH_HERMES_BIN) candidates.push(process.env.OPENPEACH_HERMES_BIN);
 
   const toolsRoot = path.join(os.homedir(), '.openpeach', 'tools', 'hermes');
+  candidates.push(path.join(toolsRoot, 'bin', 'hermes'));
   candidates.push(path.join(toolsRoot, 'hermes'));
   if (fs.existsSync(toolsRoot)) {
     for (const entry of fs.readdirSync(toolsRoot)) {
       const sub = path.join(toolsRoot, entry, 'hermes');
       if (fs.existsSync(sub)) candidates.push(sub);
+      const subBin = path.join(toolsRoot, entry, 'bin', 'hermes');
+      if (fs.existsSync(subBin)) candidates.push(subBin);
     }
   }
-
-  const cwdOmoHermes = path.resolve(process.cwd(), '.omo', 'tools', 'hermes', 'hermes');
-  candidates.push(cwdOmoHermes);
 
   const which = spawnSyncText(['/usr/bin/which', '-a', 'hermes'], 3000);
   if (which.exitCode === 0) {
@@ -186,13 +336,14 @@ export function findAllHermesToolchains(customHermesBin?: string): HermesToolcha
     }
   }
 
+  const jsiHosts = findAllHermesJsiHosts();
   const seen = new Set<string>();
   const found: HermesToolchainInfo[] = [];
   for (const cand of candidates) {
     const resolved = path.resolve(cand);
     if (seen.has(resolved)) continue;
     seen.add(resolved);
-    const info = probeHermesBinary(resolved);
+    const info = probeHermesBinary(resolved, jsiHosts);
     if (info) found.push(info);
   }
   return found;
@@ -664,15 +815,184 @@ function countSceneNodes(node: HermesSceneNode): { total: number; interactive: n
   return { total, interactive };
 }
 
+function parseJsiHostReport(stdout: string): HermesJsiHostReport | null {
+  const begin = '__OPENPEACH_JSI_REPORT_BEGIN__';
+  const end = '__OPENPEACH_JSI_REPORT_END__';
+  const startIdx = stdout.indexOf(begin);
+  const endIdx = stdout.indexOf(end);
+  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return null;
+  const raw = stdout.slice(startIdx + begin.length, endIdx).trim();
+  try {
+    return JSON.parse(raw) as HermesJsiHostReport;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Executes a compiled Hermes `.hbc` bytecode bundle directly on macOS via the real
- * Meta Hermes VM (`hvm` / `hermes -b`) — ZERO Xcode, ZERO iOS Simulator.
+ * Meta Hermes VM (`hvm` / `hermes -b`) or the native C++ JSI host (`openpeach-hermes-jsi-host`)
+ * — ZERO Xcode, ZERO iOS Simulator.
  */
 export async function runHermesBytecode(options: HermesVmRunOptions): Promise<HermesVmRunResult> {
   const startedAt = Date.now();
   const absHbc = path.resolve(options.hbcPath);
   const compatibility = await inspectHbcCompatibility(absHbc, options.hermesBin);
-  const toolchain = findHermesToolchain(options.hermesBin);
+  const targetVer = compatibility.bundleHbcVersion ?? undefined;
+  const toolchain = findHermesToolchain(options.hermesBin, targetVer);
+
+  if (options.useJsiHost) {
+    const jsiHost = options.jsiHostBin
+      ? probeJsiHostBinary(options.jsiHostBin)
+      : (toolchain?.jsiHostBin ? probeJsiHostBinary(toolchain.jsiHostBin) : null) ??
+        findHermesJsiHost(targetVer);
+
+    if (!compatibility.validHbc) {
+      return {
+        success: false,
+        zeroVm: true,
+        hbcPath: absHbc,
+        hermesBin: jsiHost?.binPath ?? null,
+        runtimeHbcVersion: jsiHost?.hbcVersion ?? null,
+        bundleHbcVersion: compatibility.bundleHbcVersion,
+        exitCode: -1,
+        durationMs: Date.now() - startedAt,
+        scene: null,
+        jsiReport: null,
+        nodeCount: 0,
+        interactiveCount: 0,
+        screenshotPath: null,
+        screenshotBytes: 0,
+        stdout: '',
+        stderr: '',
+        error: compatibility.reason,
+        compatibility,
+      };
+    }
+
+    if (!jsiHost || (targetVer !== undefined && jsiHost.hbcVersion !== targetVer)) {
+      return {
+        success: false,
+        zeroVm: true,
+        hbcPath: absHbc,
+        hermesBin: jsiHost?.binPath ?? null,
+        runtimeHbcVersion: jsiHost?.hbcVersion ?? null,
+        bundleHbcVersion: compatibility.bundleHbcVersion,
+        exitCode: -1,
+        durationMs: Date.now() - startedAt,
+        scene: null,
+        jsiReport: null,
+        nodeCount: 0,
+        interactiveCount: 0,
+        screenshotPath: null,
+        screenshotBytes: 0,
+        stdout: '',
+        stderr: '',
+        error: jsiHost
+          ? `HBC version mismatch: bundle is HBC v${targetVer}, but native JSI host supports HBC v${jsiHost.hbcVersion}.`
+          : `Native Hermes JSI host binary (openpeach-hermes-jsi-host) for HBC v${targetVer ?? '?'} not found. Build packages/qa/native/hermes-jsi-host first.`,
+        compatibility,
+      };
+    }
+
+    const inferredDeviceId: DevicePresetId =
+      options.device ?? (options.platform === 'ios' ? 'iphone-17-pro' : 'pixel-9');
+    const device = resolveDevicePreset(inferredDeviceId);
+    const platform =
+      options.platform ?? (device.os === 'ios' || device.os === 'ipados' ? 'ios' : 'android');
+    const width = options.viewport?.width ?? device.width;
+    const height = options.viewport?.height ?? device.height;
+
+    const hostCmd = [
+      jsiHost.binPath,
+      '--bundle',
+      absHbc,
+      '--platform',
+      platform,
+      '--width',
+      String(width),
+      '--height',
+      String(height),
+      '--scale',
+      String(device.scale),
+      '--physical-width',
+      String(device.physicalWidth),
+      '--physical-height',
+      String(device.physicalHeight),
+      '--status-bar-height',
+      String(device.statusBarHeight),
+      '--inset-top',
+      String(device.safeArea.top),
+      '--inset-bottom',
+      String(device.safeArea.bottom),
+      '--inset-left',
+      String(device.safeArea.left),
+      '--inset-right',
+      String(device.safeArea.right),
+      '--os-version',
+      device.osVersion,
+      '--brand',
+      device.brand,
+      '--manufacturer',
+      device.manufacturer,
+      '--model-name',
+      device.modelName,
+      '--device-name',
+      device.name,
+      '--form-factor',
+      device.formFactor,
+    ];
+    if (options.appName) {
+      hostCmd.push('--app', options.appName);
+    }
+    if (options.jsonReportOutPath) {
+      const absReport = path.resolve(options.jsonReportOutPath);
+      fs.mkdirSync(path.dirname(absReport), { recursive: true });
+      hostCmd.push('--json-report', absReport);
+    }
+
+    const exec = spawnSyncText(hostCmd, options.timeoutMs ?? 30000);
+    const jsiReport = parseJsiHostReport(exec.stdout);
+
+    const allLevelsPassed =
+      jsiReport !== null &&
+      jsiReport.levels.level1_bytecodeLoaded &&
+      jsiReport.levels.level2_globalEvalCompleted &&
+      jsiReport.levels.level3_appRegistryRegistered &&
+      jsiReport.levels.level4_runApplicationCompleted &&
+      jsiReport.levels.level5_uiCallsRecorded &&
+      !jsiReport.hasFatalExceptions;
+    const jsiSuccess = exec.exitCode === 0 && allLevelsPassed;
+
+    return {
+      success: jsiSuccess,
+      zeroVm: true,
+      hbcPath: absHbc,
+      hermesBin: jsiHost.binPath,
+      runtimeHbcVersion: jsiHost.hbcVersion,
+      bundleHbcVersion: compatibility.bundleHbcVersion,
+      exitCode: exec.exitCode,
+      durationMs: Date.now() - startedAt,
+      scene: null,
+      jsiReport,
+      nodeCount: jsiReport?.counts.uiCalls ?? 0,
+      interactiveCount: 0,
+      screenshotPath: null,
+      screenshotBytes: 0,
+      stdout: exec.stdout,
+      stderr: exec.stderr,
+      error: jsiSuccess
+        ? null
+        : jsiReport?.globalEvalError ||
+          jsiReport?.runApplicationError ||
+          (jsiReport && !allLevelsPassed
+            ? `Hermes JSI host did not satisfy all 5 levels cleanly (levels=${JSON.stringify(jsiReport.levels)}, hasFatalExceptions=${jsiReport.hasFatalExceptions})`
+            : null) ||
+          exec.stderr.trim() ||
+          `Hermes JSI host exited with code ${exec.exitCode}`,
+      compatibility,
+    };
+  }
 
   if (!compatibility.compatible || !toolchain) {
     return {
