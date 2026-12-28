@@ -756,15 +756,21 @@ public enum WeatherKitHostBridge {
                 wind: wind
             )
         }
-        let daily: [DayWeather] = (0..<7).map { offset in
-            DayWeather(
-                date: baseDate.addingTimeInterval(Double(offset) * 86400),
+        let daily: [DayWeather] = (0..<7).map { (offset: Int) -> DayWeather in
+            let dayDate: Date = baseDate.addingTimeInterval(Double(offset) * 86400.0)
+            let highValue: Double = baseHighC + Double(offset % 4) - 1.0
+            let lowValue: Double = baseLowC + Double(offset % 3) - 1.0
+            let highTemp = Temperature(value: highValue, unit: .celsius)
+            let lowTemp = Temperature(value: lowValue, unit: .celsius)
+            let dayUV = UVIndex(value: 4 + (offset % 3))
+            return DayWeather(
+                date: dayDate,
                 condition: condition,
                 symbolName: symbolName,
-                highTemperature: Temperature(value: baseHighC + Double(offset % 4) - 1, unit: .celsius),
-                lowTemperature: Temperature(value: baseLowC + Double(offset % 3) - 1, unit: .celsius),
+                highTemperature: highTemp,
+                lowTemperature: lowTemp,
                 precipitationChance: dailyPrecip,
-                uvIndex: UVIndex(value: 4 + (offset % 3)),
+                uvIndex: dayUV,
                 wind: wind
             )
         }
