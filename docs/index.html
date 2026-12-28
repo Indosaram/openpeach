@@ -1734,8 +1734,8 @@
             <div class="stat-label">Warm SwiftWasm Cache</div>
           </div>
           <div class="stat-item">
-            <div class="stat-value tabular">3.4 MB</div>
-            <div class="stat-label">MIT Bun-Only CLI Package</div>
+            <div class="stat-value tabular">3.50 MiB</div>
+            <div class="stat-label">MIT Bun-Only CLI (3.4954 MiB &le; 3.6 MiB)</div>
           </div>
         </div>
       </div>
@@ -1907,7 +1907,7 @@
             OpenPeach intercepts the stack one layer higher at the framework and compositor boundary. Unmodified React Native/Expo, SwiftUI, Capacitor, and Flutter projects run directly without a mobile OS VM, with 34/35 unmodified apps passing and a content-hashed shared SwiftWasm cache delivering 169&times; faster warm builds.
           </p>
           <p class="editorial-p">
-            Toolchains lower views into one deterministic SceneTree IR with Flexbox geometry, 73 built-in SF Symbols, and theme tokens rendered by CanvasKit/Skia in an OffscreenCanvas worker. Everything ships as MIT open source: an AI Agent MCP server and CLI, static GitHub PR previews (<code class="inline-code">openpeach init-ci</code>), direct S3/R2 static exports, and TLA+/Kani formal verification.
+            Toolchains lower views into one deterministic SceneTree IR with Flexbox geometry, 160+ multicolor SF Symbols, on-demand OFL Noto Sans KR/JP CJK typography (cached in <code class="inline-code">.openpeach-cache/fonts/</code>, zero proprietary Apple fonts), CoreLocation &amp; WeatherKit bridges, and theme tokens rendered by CanvasKit/Skia in an OffscreenCanvas worker. Everything ships as MIT open source: an AI Agent MCP server and CLI, static GitHub PR previews (<code class="inline-code">openpeach init-ci</code>), direct S3/R2 static exports, and TLA+/Kani formal verification.
           </p>
         </div>
 
@@ -2004,17 +2004,17 @@
                   </div>
                   <div class="pipe-node">
                     <div class="pipe-node-title">SceneTree IR</div>
-                    <div class="pipe-node-sub">Flexbox + 73 SF Symbols</div>
+                    <div class="pipe-node-sub">Flexbox + 160+ Multicolor SF Symbols</div>
                   </div>
                   <div class="pipe-node">
                     <div class="pipe-node-title">CanvasKit / Skia</div>
-                    <div class="pipe-node-sub">Deterministic &lt;1.0% diff</div>
+                    <div class="pipe-node-sub">14/14 SwiftUI &lt;0.5% · 8/8 UIKit &lt;1.0%</div>
                   </div>
                 </div>
 
                 <div class="lane-metrics">
                   <span>Split Runtime: <strong>&minus;66.3% SwiftUI · &minus;11.5% RN</strong></span>
-                  <span>Parity: <strong>34/35 Apps Pass (4 Frameworks)</strong></span>
+                  <span>Parity: <strong>SwiftUI-14 &lt;0.5% · UIKit-8 &lt;1.0% · 34/35 Apps</strong></span>
                   <span>Delivery: <strong>Static HTML/Wasm or WS HMR</strong></span>
                 </div>
               </div>
@@ -2133,7 +2133,7 @@
                 </li>
                 <li class="caption-spec-item">
                   <svg class="caption-spec-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" /></svg>
-                  <span><strong>73 Built-in SF Symbols:</strong> Vector iconography paired with calibrated Inter and JetBrains Mono metrics.</span>
+                  <span><strong>160+ Multicolor SF Symbols &amp; CJK:</strong> Vector iconography paired with calibrated Inter and JetBrains Mono (&le;500 KB each), on-demand OFL Noto Sans KR/JP in <code class="inline-code">.openpeach-cache/fonts/</code>, and CoreLocation &amp; WeatherKit bridges.</span>
                 </li>
               </ul>
             </div>
@@ -2183,9 +2183,9 @@
               <span class="kicker-dot" aria-hidden="true"></span>
               <span>Verified Benchmarks</span>
             </div>
-            <h2 class="section-h2">16 unmodified upstream apps. Under 1.0% pixel diff.</h2>
+            <h2 class="section-h2">14/14 iOS 27.2 SwiftUI &lt;0.5%. 8/8 UIKit &amp; 16 apps &lt;1.0%.</h2>
             <p class="section-sub">
-              Graded against real iOS Simulator baselines (3,162,132 px/frame, per-channel threshold 12) on the macOS native Skia compositor via host CoreText (SF Pro). Browser CanvasKit and Linux builds fall back to Inter, so font metrics differ slightly. 0-line git diff, 689/689 Bun tests, and 143/143 Swift 6 tests.
+              Graded against real <code class="inline-code">iOS 27.2</code> Simulator baselines (<code class="inline-code">1206&times;2622@3x</code>, <code class="inline-code">threshold=12</code>, <code class="inline-code">ignoreTopPx=0</code>, <code class="inline-code">ignoreBottomPx=0</code>): <strong>SwiftUI-14 Conformance 14/14 &lt; 0.5%</strong> (avg <strong>0.3912%</strong>, max <strong>0.5000%</strong> / 0.499979% on <code class="inline-code">10-liquid-glass-materials</code>), <strong>UIKit-8 Conformance 8/8 &lt; 1.0%</strong> (avg <strong>0.3430%</strong>, max <strong>0.8434%</strong> on <code class="inline-code">06-shadows-clipping</code>), <strong>Cross-backend Browser CanvasKit parity 14/14 &lt; 1.0%</strong> (avg <strong>0.2131%</strong>, max <strong>0.8212%</strong> on <code class="inline-code">13-sf-symbols-multicolor</code>, zero console errors, zero CJK tofu), <strong>Liquid Glass 3-backend parity</strong> (native Metal, CPU, Browser CanvasKit: <code class="inline-code">tsVsWorker=0.2625%</code>, <code class="inline-code">nativeCpuVsTs=0.2687%</code>, <code class="inline-code">nativeMetalVsTs=0.2063%</code>), and 156/156 Swift 6 tests.
             </p>
           </div>
 
@@ -2325,7 +2325,7 @@
             </table>
           </div>
           <div class="table-foot tabular">
-            <span>Core 10-App Avg: 0.5811% · Max: 0.9114% · Synthetic 2.5% regression gate active</span>
+            <span>SwiftUI-14 Avg: 0.3912% (Max 0.5000%) · UIKit-8 Avg: 0.3430% (Max 0.8434%) · Browser CanvasKit Avg: 0.2131% (Max 0.8212%)</span>
             <span id="parity-count" aria-live="polite">Showing 16 of 16 apps · 0-line git diff in external-apps/</span>
           </div>
         </div>
@@ -2342,7 +2342,7 @@
               <span>Quick Start</span>
             </div>
             <h2 class="section-h2">Connect an agent, run live, or export static previews.</h2>
-            <p class="section-sub">Single 3.4 MB MIT-licensed Bun CLI. Zero Node, npm, or mobile OS emulators required.</p>
+            <p class="section-sub">Single 3.4954 MiB (&le; 3.6 MiB) MIT-licensed Bun CLI with bundled fonts &le; 500 KB each and zero proprietary Apple fonts.</p>
           </div>
         </div>
 
