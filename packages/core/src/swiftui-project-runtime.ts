@@ -7,8 +7,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { computeLayout, type SceneNodeInput } from './scene.ts';
+import { computeLayout, getTextMeasurer, type SceneNodeInput } from './scene.ts';
 import {
+  createHostSkiaTextMeasurer,
   installSkiaTextMeasurer,
   renderSceneWithSkia,
   type SkiaRenderResult,
@@ -204,10 +205,13 @@ export async function loadSwiftUIProject(
     files[name] = new Uint8Array(fs.readFileSync(filePath));
   }
   const resolveImage = createAssetCatalogsImageResolver(build.scan.assetCatalogs);
+  const device = resolveDevicePreset();
+  const skiaTextMeasurer = await createHostSkiaTextMeasurer({ scale: device.scale });
   const handle = await instantiateSwiftWasmApp({
     wasmBytes: new Uint8Array(fs.readFileSync(build.wasmPath)),
     files,
-    device: 'iphone-17-pro',
+    device,
+    textMeasurer: () => getTextMeasurer() ?? skiaTextMeasurer,
     resolveImageInfo: (name) => {
       const hit = resolveImage(name);
       if (!hit) return null;
@@ -274,29 +278,30 @@ export async function renderSwiftUISceneWithSkia(
   options: RenderSwiftUISceneOptions
 ): Promise<RenderedSwiftUIScene> {
   const device = options.device ?? resolveDevicePreset();
-  const sceneInput =
-    sceneOrPayload ??
-    (runtime.handle ? getSwiftUIProjectScene({ handle: runtime.handle }) : null);
-  if (!sceneInput) {
-    throw new Error('renderSwiftUISceneWithSkia requires a SceneNodeInput or framework SwiftWasmAppHandle');
-  }
-
-  for (const mapNode of collectMapNodes(sceneInput)) {
-    const tileMap = await renderTileMapWithSkia({
-      width: typeof mapNode.style?.width === 'number' ? mapNode.style.width : device.width,
-      height: typeof mapNode.style?.height === 'number' ? mapNode.style.height : device.height,
-      scale: device.scale,
-      region: mapNode.mapRegion as MapRegion,
-      style: 'apple-light',
-      cacheDir: options.mapTileCacheDir,
-      offlineOnly: options.offlineMapOnly ?? true,
-    });
-    if (tileMap.png) mapNode.imageBytes = tileMap.png;
-  }
-
-  const restoreMeasurer = await installSkiaTextMeasurer();
+  const restoreMeasurer = await installSkiaTextMeasurer({ scale: device.scale });
+  let sceneInput: SceneNodeInput | null;
   let renderResult: SkiaRenderResult;
   try {
+    sceneInput =
+      sceneOrPayload ??
+      (runtime.handle ? getSwiftUIProjectScene({ handle: runtime.handle }) : null);
+    if (!sceneInput) {
+      throw new Error('renderSwiftUISceneWithSkia requires a SceneNodeInput or framework SwiftWasmAppHandle');
+    }
+
+    for (const mapNode of collectMapNodes(sceneInput)) {
+      const tileMap = await renderTileMapWithSkia({
+        width: typeof mapNode.style?.width === 'number' ? mapNode.style.width : device.width,
+        height: typeof mapNode.style?.height === 'number' ? mapNode.style.height : device.height,
+        scale: device.scale,
+        region: mapNode.mapRegion as MapRegion,
+        style: 'apple-light',
+        cacheDir: options.mapTileCacheDir,
+        offlineOnly: options.offlineMapOnly ?? true,
+      });
+      if (tileMap.png) mapNode.imageBytes = tileMap.png;
+    }
+
     const layout = computeLayout(sceneInput, {
       x: 0,
       y: 0,

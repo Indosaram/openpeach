@@ -4,12 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { findUpstreamReactNativeDir } from '../../core/src/native-package-builder.ts';
 import {
-  buildSwiftWasmProject,
-  computeLayout,
-  createXcassetsImageResolver,
-  installSkiaTextMeasurer,
-  instantiateSwiftWasmLandmarks,
-  renderSceneWithSkia,
+  loadSwiftUIProject,
+  renderSwiftUISceneWithSkia,
 } from '../../core/src/index.ts';
 import {
   renderReactNativeScene,
@@ -145,22 +141,6 @@ interface BenchmarkAppRollupEntry {
 }
 
 const rollupRecords = new Map<string, BenchmarkAppRollupEntry>();
-
-function findXcassetsDir(appDir: string): string {
-  const stack = [appDir];
-  while (stack.length > 0) {
-    const cur = stack.pop()!;
-    for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
-      if (ent.name === '.git' || ent.name === '.build' || ent.name === 'node_modules') continue;
-      const full = path.join(cur, ent.name);
-      if (ent.isDirectory()) {
-        if (ent.name.endsWith('.xcassets')) return full;
-        stack.push(full);
-      }
-    }
-  }
-  return appDir;
-}
 
 function dumpSceneText(node: any, out: string[] = []): string[] {
   if (!node) return out;
@@ -662,9 +642,6 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Com
     async () => {
       assertExternalAppsPrereq();
       fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
-      const logicalWidth = manifest.simulator.width / manifest.simulator.scale;
-      const logicalHeight = manifest.simulator.height / manifest.simulator.scale;
-      const scale = manifest.simulator.scale;
 
       for (const app of swiftUiApps) {
         const startedAt = performance.now();
@@ -673,58 +650,10 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Com
         const openpeachPngPath = path.join(BENCH_RENDERS_DIR, `${app.id}-openpeach.png`);
         const diffPngPath = path.join(BENCH_RENDERS_DIR, `${app.id}-diff.png`);
 
-        const built = buildSwiftWasmProject(absAppDir);
-        const wasmBytes = new Uint8Array(fs.readFileSync(built.wasmPath));
-        const files: Record<string, Uint8Array | string> = {
-          ...((built as { bundleFiles?: Record<string, Uint8Array | string> }).bundleFiles ?? {}),
-        };
-        for (const [k, filePath] of Object.entries(built.resourceFiles ?? {})) {
-          if (!(k in files)) {
-            files[k] = new Uint8Array(fs.readFileSync(filePath));
-          }
-        }
-
-        const resolveImage = createXcassetsImageResolver(findXcassetsDir(absAppDir));
-        const restoreMeasurer = await installSkiaTextMeasurer();
-        let rendered;
-        try {
-          const handle = await instantiateSwiftWasmLandmarks({
-            wasmBytes,
-            files,
-            device: 'iphone-17-pro',
-            resolveImageInfo: (name) => {
-              const hit = resolveImage(name);
-              if (!hit) return null;
-              return {
-                width: hit.intrinsicWidth ?? 0,
-                height: hit.intrinsicHeight ?? 0,
-                scale: 1,
-                imagePath: hit.imagePath,
-              };
-            },
-          });
-          if (handle.getCommitApplier().sequence === 0) {
-            handle.runLoopTick();
-          }
-          const scene = handle.getCommitScene();
-          if (!scene) {
-            throw new Error(`SwiftUI framework app ${app.id} committed empty scene tree`);
-          }
-          const layout = computeLayout(scene, {
-            x: 0,
-            y: 0,
-            width: logicalWidth,
-            height: logicalHeight,
-          });
-          rendered = await renderSceneWithSkia(layout, {
-            width: logicalWidth,
-            height: logicalHeight,
-            scale,
-            backgroundColor: '#FFFFFF',
-          });
-        } finally {
-          restoreMeasurer();
-        }
+        const runtime = await loadSwiftUIProject(absAppDir);
+        const { renderResult: rendered } = await renderSwiftUISceneWithSkia(runtime, null, {
+          mapTileCacheDir: path.join(REPO_ROOT, '.cache', 'map-tiles'),
+        });
         await Bun.write(openpeachPngPath, rendered.png);
 
         const grade = await gradeAgainstSimulator({

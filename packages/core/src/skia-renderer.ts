@@ -1034,24 +1034,34 @@ export interface InstallSkiaTextMeasurerOptions {
   scale?: number;
 }
 
-export async function installSkiaTextMeasurer(
+export async function createHostSkiaTextMeasurer(
   options?: InstallSkiaTextMeasurerOptions,
-): Promise<() => void> {
+): Promise<TextMeasurer> {
   const ck = await getCanvasKit();
   initFontProvider(ck);
   const pixelScale =
     typeof options?.scale === 'number' && Number.isFinite(options.scale) && options.scale > 0
       ? options.scale
       : TEXT_PIXEL_SCALE;
+  return (text, style, maxWidth) => {
+    const { fontProvider } = initFontProvider(ck);
+    return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth, pixelScale);
+  };
+}
+
+export async function installSkiaTextMeasurer(
+  options?: InstallSkiaTextMeasurerOptions,
+): Promise<() => void> {
+  const pixelScale =
+    typeof options?.scale === 'number' && Number.isFinite(options.scale) && options.scale > 0
+      ? options.scale
+      : TEXT_PIXEL_SCALE;
+  const measurer = await createHostSkiaTextMeasurer({ scale: pixelScale });
   const activeScope =
     skiaMeasurerScope && getTextMeasurer() === skiaMeasurerScope.measurer
       ? skiaMeasurerScope
       : null;
   if (!activeScope || activeScope.pixelScale !== pixelScale) {
-    const measurer: TextMeasurer = (text, style, maxWidth) => {
-      const { fontProvider } = initFontProvider(ck);
-      return measureTextSyncWithSkia(ck, fontProvider, text, style, maxWidth, pixelScale);
-    };
     skiaMeasurerScope = {
       measurer,
       previous: getTextMeasurer(),
