@@ -61,6 +61,23 @@
  *   read on a device.
  * - pixel-9 gesture handle 108x4dp, radius 2dp, 10dp from the bottom: AOSP SystemUI dimens
  *   navigation_home_handle_width / navigation_handle_radius / navigation_handle_bottom.
+ * - iphone-12-pro size/scale/pixels/fps/safe area/status bar: measured directly on a real iPhone 12
+ *   Pro (iPhone13,3, iOS 26.6 build 23G71) by a probe app (.omo/evidence/device-iphone12pro/measured.txt):
+ *   bounds 390x844 pt, scale 3, native 1170x2532 px, 60 fps, portrait safe area 47/34/0/0, status bar 47,
+ *   landscapeRight safe area 0/20/47/47, landscape status bar 0.
+ * - iphone-12-pro corner radius 47pt: not visible in .omo/evidence/device-iphone12pro/*.png (real iOS
+ *   screenshots capture the unmasked rectangular framebuffer); cited from Xcode CoreSimulator profile
+ *   "iPhone 12 Pro.simdevicetype" capabilities.plist (DeviceCornerRadius 47,
+ *   displays[0].cornerRadiusUL/UR/LL/LR 47).
+ * - iphone-12-pro notch: not drawn in .omo/evidence/device-iphone12pro/*.png (status bar glyphs leave
+ *   a 688 px gap x=219..907); cited from Xcode CoreSimulator profile "iPhone 12 Pro.simdevicetype"
+ *   framebuffer mask C97EA923-E28B-451F-9811-98D8F88F27C2.pdf (MediaBox [0 0 1170 2532]): inner walls
+ *   x=269.5457..900.4443 px (width 630.8986 px = 210.30 pt), top 0 to y=95.997 px (32.00 pt), bottom
+ *   corner curve dy=40.867 px (13.62 pt).
+ * - iphone-12-pro home indicator: not measured by the probe and not visible in
+ *   .omo/evidence/device-iphone12pro/*.png (bottom 72 px rows are solid background RGB 10..15); reuses
+ *   the measured iPhone MTLumaDodgePillSettings+MTLumaDodgePillView geometry and sRGB tints from
+ *   IOS_CHROME_MEASUREMENTS['iphone-17-pro'] rather than inventing an unmeasured 390pt width.
  * - brand / manufacturer / modelName follow the expo-device contract
  *   (https://docs.expo.dev/versions/latest/sdk/device/): iOS reports brand and manufacturer "Apple"
  *   and the marketing model name; Android reports android.os.Build BRAND "google", MANUFACTURER
@@ -70,6 +87,7 @@
 
 export type DevicePresetId =
   | 'iphone-17-pro'
+  | 'iphone-12-pro'
   | 'ipad-pro-11'
   | 'pixel-9'
   | 'macos-desktop'
@@ -85,7 +103,7 @@ export interface SafeAreaInsets {
 }
 
 export interface DeviceCutoutSpec {
-  kind: 'dynamic-island' | 'punch-hole' | 'none';
+  kind: 'dynamic-island' | 'notch' | 'punch-hole' | 'none';
   /** Offset from the left screen edge, points / dp (the island is not exactly centred). */
   left: number;
   width: number;
@@ -183,6 +201,7 @@ export const DEFAULT_DEVICE_PRESET_ID: DevicePresetId = 'iphone-17-pro';
 
 export const VALID_DEVICE_PRESET_IDS: readonly DevicePresetId[] = [
   'iphone-17-pro',
+  'iphone-12-pro',
   'ipad-pro-11',
   'pixel-9',
   'macos-desktop',
@@ -284,6 +303,38 @@ export const IOS_CHROME_MEASUREMENTS: Record<'iphone-17-pro' | 'ipad-pro-11', IO
     },
   },
 };
+
+/**
+ * Real-device probe readings for iPhone 12 Pro (`iPhone13,3`, iOS 26.6 build 23G71), recorded in
+ * `.omo/evidence/device-iphone12pro/measured.txt`, paired with cited Xcode CoreSimulator profile
+ * geometry (`iPhone 12 Pro.simdevicetype`) for corner radius and notch (not measured by the probe
+ * and not drawn in real iOS screenshots).
+ */
+export const IPHONE_12_PRO_DEVICE_MEASUREMENT = {
+  source: 'real-device probe (.omo/evidence/device-iphone12pro/measured.txt)',
+  modelIdentifier: 'iPhone13,3',
+  osVersion: '26.6',
+  build: '23G71',
+  boundsPt: { width: 390, height: 844 },
+  nativePx: { width: 1170, height: 2532 },
+  scale: 3,
+  fps: 60,
+  statusBarHeightPt: 47,
+  portraitSafeArea: { top: 47, bottom: 34, left: 0, right: 0 },
+  landscapeSafeArea: { top: 0, bottom: 20, left: 47, right: 47 },
+  cornerRadius: {
+    source: 'Xcode CoreSimulator iPhone 12 Pro.simdevicetype capabilities.plist',
+    radiusPt: 47,
+  },
+  notch: {
+    source:
+      'Xcode CoreSimulator iPhone 12 Pro.simdevicetype C97EA923-E28B-451F-9811-98D8F88F27C2.pdf',
+    rectPx: { left: 269.5457, top: 0, width: 630.8986, height: 95.997 },
+    bottomCornerRadiusPx: 40.867,
+  },
+  homeIndicatorSource:
+    "Reuses measured IOS_CHROME_MEASUREMENTS['iphone-17-pro'].homeIndicator (not measured by probe and not visible in .omo/evidence/device-iphone12pro/*.png)",
+} as const;
 
 /** sRGB colour, 0-255 per channel. */
 export type Rgb255 = readonly [number, number, number];
@@ -617,6 +668,45 @@ export const DEVICE_PRESETS: Record<DevicePresetId, DevicePreset> = {
       defaultMode: 'single',
       sidebarWidth: 0,
       detailWidth: IPHONE_17_PRO_WIDTH_PT,
+    },
+  },
+  'iphone-12-pro': {
+    id: 'iphone-12-pro',
+    name: 'iPhone 12 Pro',
+    shortLabel: 'iPhone 12 Pro (390×844 @3x)',
+    os: 'ios',
+    osVersion: IPHONE_12_PRO_DEVICE_MEASUREMENT.osVersion,
+    formFactor: 'phone',
+    brand: 'Apple',
+    manufacturer: 'Apple',
+    modelName: 'iPhone 12 Pro',
+    width: IPHONE_12_PRO_DEVICE_MEASUREMENT.boundsPt.width,
+    height: IPHONE_12_PRO_DEVICE_MEASUREMENT.boundsPt.height,
+    scale: IPHONE_12_PRO_DEVICE_MEASUREMENT.scale,
+    physicalWidth: IPHONE_12_PRO_DEVICE_MEASUREMENT.nativePx.width,
+    physicalHeight: IPHONE_12_PRO_DEVICE_MEASUREMENT.nativePx.height,
+    fps: IPHONE_12_PRO_DEVICE_MEASUREMENT.fps,
+    cornerRadius: IPHONE_12_PRO_DEVICE_MEASUREMENT.cornerRadius.radiusPt,
+    statusBarHeight: IPHONE_12_PRO_DEVICE_MEASUREMENT.statusBarHeightPt,
+    homeIndicatorHeight: IPHONE_12_PRO_DEVICE_MEASUREMENT.portraitSafeArea.bottom,
+    safeArea: { ...IPHONE_12_PRO_DEVICE_MEASUREMENT.portraitSafeArea },
+    safeAreaLandscape: { ...IPHONE_12_PRO_DEVICE_MEASUREMENT.landscapeSafeArea },
+    cutout: {
+      kind: 'notch',
+      left: IPHONE_12_PRO_DEVICE_MEASUREMENT.notch.rectPx.left / IPHONE_12_PRO_DEVICE_MEASUREMENT.scale,
+      width: IPHONE_12_PRO_DEVICE_MEASUREMENT.notch.rectPx.width / IPHONE_12_PRO_DEVICE_MEASUREMENT.scale,
+      height: IPHONE_12_PRO_DEVICE_MEASUREMENT.notch.rectPx.height / IPHONE_12_PRO_DEVICE_MEASUREMENT.scale,
+      top: IPHONE_12_PRO_DEVICE_MEASUREMENT.notch.rectPx.top / IPHONE_12_PRO_DEVICE_MEASUREMENT.scale,
+      borderRadius:
+        IPHONE_12_PRO_DEVICE_MEASUREMENT.notch.bottomCornerRadiusPx /
+        IPHONE_12_PRO_DEVICE_MEASUREMENT.scale,
+    },
+    homeIndicator: iosHomeIndicator(IPHONE_17_PRO),
+    splitView: {
+      supported: false,
+      defaultMode: 'single',
+      sidebarWidth: 0,
+      detailWidth: IPHONE_12_PRO_DEVICE_MEASUREMENT.boundsPt.width,
     },
   },
   'ipad-pro-11': {
