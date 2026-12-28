@@ -1091,4 +1091,48 @@ AppRegistry.registerComponent('HostAuditApp', function() { return null; });
     },
     60000,
   );
+
+  test('propagates fontVariant tabular-nums to fontTraits and ceils Android effective fontSize at fractional density', () => {
+    const sampleTree = {
+      rootTag: 1,
+      committedRootCount: 1,
+      nodeCount: 4,
+      viewport: { width: 384, height: 853.3333333333334, scale: 2.8125 },
+      children: [
+        {
+          reactTag: 2,
+          viewName: 'Paragraph',
+          rootTag: 1,
+          props: { testID: 'tnum-text', fontSize: 13, fontVariant: ['tabular-nums'] },
+          children: [
+            { reactTag: 3, viewName: 'RawText', rootTag: 1, props: { text: 'Build: ' }, children: [] },
+            { reactTag: 4, viewName: 'RawText', rootTag: 1, props: { text: '1.2.3' }, children: [] },
+          ],
+        },
+      ],
+    };
+
+    const androidScene = convertFabricTreeToSceneInput(sampleTree, {
+      width: 384,
+      height: 853.3333333333334,
+      scale: 2.8125,
+      platform: 'android',
+    });
+    const androidNode = androidScene.children?.[0];
+    expect(androidNode?.style?.fontTraits).toBe(2);
+    expect(androidNode?.style?.fontSize).toBe(Math.ceil(13 * 2.8125) / 2.8125);
+    expect(androidNode?.style?.textRuns?.length).toBe(2);
+    expect(androidNode?.style?.textRuns?.[1]?.fontTraits).toBe(2);
+    expect(androidNode?.style?.textRuns?.[1]?.fontSize).toBe(Math.ceil(13 * 2.8125) / 2.8125);
+
+    const iosScene = convertFabricTreeToSceneInput(sampleTree, {
+      width: 384,
+      height: 853.3333333333334,
+      scale: 2.8125,
+      platform: 'ios',
+    });
+    const iosNode = iosScene.children?.[0];
+    expect(iosNode?.style?.fontTraits).toBe(2);
+    expect(iosNode?.style?.fontSize).toBe(13);
+  });
 });

@@ -548,3 +548,31 @@ export function applyReactNativeFlexLayout(
   return node;
 }
 
+/**
+ * Rounds every node's layout rectangle to the device's physical pixel grid
+ * (`Math.round(v * scale) / scale`), matching Yoga's `YGNodeRoundLayoutResultsToPixelGrid`
+ * (`pointScaleFactor = scale`) so borders and views land on integer device pixels without
+ * fractional-pixel vertical or horizontal smear.
+ */
+export function roundLayoutTreeToPixelGrid(node: LayoutNode, scale: number): LayoutNode {
+  if (!Number.isFinite(scale) || scale <= 0) return node;
+  const snap = (v: number): number => Math.round(v * scale) / scale;
+  const r = node.modelRect;
+  const left = snap(r.x);
+  const top = snap(r.y);
+  const right = snap(r.x + r.width);
+  const bottom = snap(r.y + r.height);
+  node.modelRect = {
+    x: left,
+    y: top,
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - top),
+  };
+  node.presentationRect = { ...node.modelRect };
+  for (const child of node.children) {
+    roundLayoutTreeToPixelGrid(child, scale);
+  }
+  return node;
+}
+
+

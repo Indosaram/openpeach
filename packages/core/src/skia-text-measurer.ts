@@ -378,7 +378,17 @@ export function createSkiaTextMeasurer(ck: CanvasKit, provider: TypefaceFontProv
   return (text, style, maxWidth) => {
     const fontSize = style.fontSize ?? 16;
     if (!text || text.length === 0) {
-      return { width: 0, height: style.lineHeight ?? Math.round(fontSize * 1.35), lines: [''], lineMetrics: [] };
+      let emptyHeight = style.lineHeight;
+      if (emptyHeight == null && fontSize > 0) {
+        const spaceMetrics = measureWithParagraph(ck, provider, ' ', style, 1e6);
+        emptyHeight = spaceMetrics.height > 0 ? spaceMetrics.height : Math.round(fontSize * 1.35);
+      }
+      return {
+        width: 0,
+        height: emptyHeight ?? Math.round(fontSize * 1.35),
+        lines: [''],
+        lineMetrics: [],
+      };
     }
     const content = String(text);
     const layoutWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1e6;
