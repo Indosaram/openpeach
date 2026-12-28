@@ -61,7 +61,7 @@ export interface SwiftUISceneNode {
 
 export interface SwiftUIScenePayload {
   sdk: string;
-  app: string;
+  app: string | null;
   screen?: string;
   root: SwiftUISceneNode;
   runtime?: {
@@ -209,6 +209,7 @@ export async function loadSwiftUIProject(
   const skiaTextMeasurer = await createHostSkiaTextMeasurer({ scale: device.scale });
   const handle = await instantiateSwiftWasmApp({
     wasmBytes: new Uint8Array(fs.readFileSync(build.wasmPath)),
+    appName: build.appStructName ?? build.scan.appDelegateName ?? null,
     files,
     device,
     textMeasurer: () => getTextMeasurer() ?? skiaTextMeasurer,
