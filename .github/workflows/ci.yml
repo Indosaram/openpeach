@@ -338,6 +338,7 @@ jobs:
           path: |
             .omo/evidence/openpeach-1-0-ecosystem/bench-renders/
             .omo/evidence/openpeach-1-0-ecosystem/c4-16-app-benchmark.json
+            .omo/evidence/simulator-pixel-perfect-parity/tdd-baseline/
           if-no-files-found: ignore
 
       - name: Post sticky PR visual parity comment
