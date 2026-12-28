@@ -58,12 +58,14 @@ import {
 import {
   measureTextWithCoreText,
   measureSfSymbolWithAppKit,
+  measureSfSymbolMetricsWithAppKit,
   measureSingleLineWidthWithCoreText,
   rasterizeSfSymbolWithAppKit,
   rasterizeTextWithCoreText,
   registerCustomFontWithCoreText,
   type CoreTextSpan,
 } from './ffi.ts';
+import { computeSfSymbolDrawRect } from './sf-symbol-placement.ts';
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS, iosSystemTextBoxHeight } from './ios-system-font.ts';
 import { getPreferredLanguages } from './skia-text-measurer.ts';
 import {
@@ -2936,18 +2938,11 @@ function drawSvgPath(
       refMeasure && refMeasure.width > 0 && refMeasure.height > 0
         ? Math.abs(ratio - refMeasure.width / refMeasure.height) / Math.max(0.1, refMeasure.width / refMeasure.height) <= 0.12
         : ratio >= 0.88 && ratio <= 1.25;
-    const rawPointSize = isIntrinsicSwiftUISymbol
+    const pointSize = isIntrinsicSwiftUISymbol
       ? refMeasure && refMeasure.width > 0
         ? Math.max(8, (innerW / refMeasure.width) * 17)
         : Math.max(8, innerW / 1.42)
       : Math.max(8, Math.min(innerW, innerH) * 0.78);
-    // AppKit renders palette/monochrome SF Symbols at display optical sizes (>= 29pt) ~3% smaller than iOS UIKit.
-    const pointSize =
-      isIntrinsicSwiftUISymbol &&
-      rawPointSize >= 29 &&
-      (symbolMode === 'palette' || symbolMode === 'monochrome')
-        ? rawPointSize * 1.03
-        : rawPointSize;
     const fitToBounds = !isIntrinsicSwiftUISymbol;
     const padPt = fitToBounds ? 0 : Math.ceil(pointSize * 0.35);
     const rawPxW = Math.ceil((innerW + padPt * 2) * renderScale);
@@ -2963,6 +2958,23 @@ function drawSvgPath(
     const absDstPxY = Math.round(ty + (padTop + (innerH - dstH) / 2) * renderScale);
     const subpixelOffsetX = tx + (padLeft + innerW / 2) * renderScale - (absDstPxX + evenPxW / 2);
     const subpixelOffsetY = ty + (padTop + innerH / 2) * renderScale - (absDstPxY + evenPxH / 2);
+    const sfMetrics = measureSfSymbolMetricsWithAppKit(
+      sfSymbolName,
+      pointSize,
+      renderScale,
+      symbolMode
+    );
+    const computedDraw = sfMetrics
+      ? computeSfSymbolDrawRect({
+          metrics: sfMetrics,
+          boxWidthPt: dstW,
+          boxHeightPt: dstH,
+          scale: renderScale,
+          fitToBounds,
+          subpixelOffsetX,
+          subpixelOffsetY,
+        })
+      : null;
     const bmp = rasterizeSfSymbolWithAppKit({
       symbolName: sfSymbolName,
       widthPt: dstW,
@@ -2977,6 +2989,14 @@ function drawSvgPath(
       fitToBounds,
       subpixelOffsetX,
       subpixelOffsetY,
+      drawRect: computedDraw
+        ? {
+            x: computedDraw.drawX,
+            y: computedDraw.drawY,
+            width: computedDraw.drawW,
+            height: computedDraw.drawH,
+          }
+        : undefined,
     });
     if (bmp) {
       const img = ck.MakeImage(

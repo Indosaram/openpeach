@@ -9,6 +9,7 @@
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS } from './ios-system-font.ts';
 import { isValidFontPayload, onCustomFontRegistryChange } from './font-registry.ts';
 import { getPreferredLanguages } from './skia-text-measurer.ts';
+import type { SfSymbolMeasuredMetrics } from './sf-symbol-placement.ts';
 
 export interface SpringConfig {
   stiffness: number;
@@ -595,6 +596,13 @@ export interface AppKitSfSymbolRasterizeParams {
   /** Sub-pixel residual (in physical pixels, screen Y-down) between node center and bitmap center to avoid double rounding. */
   subpixelOffsetX?: number;
   subpixelOffsetY?: number;
+  /** Explicit top-down draw rect (pt) computed from runtime-measured ink bounds. */
+  drawRect?: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
 }
 
 export { IOS_SYSTEM_FONT_VERTICAL_METRICS };
@@ -1336,6 +1344,154 @@ int op_rasterize_coretext(
     }
 }
 
+static int opMeasureNsImageInk(
+    NSImage *img,
+    double drawW,
+    double drawH,
+    double scale,
+    double *outMinX,
+    double *outMinY,
+    double *outInkW,
+    double *outInkH
+) {
+    if (!img || drawW <= 0.0 || drawH <= 0.0 || scale <= 0.0) return -1;
+    int padPx = (int)ceil(8.0 * scale);
+    int W = (int)ceil(drawW * scale) + padPx * 2;
+    int H = (int)ceil(drawH * scale) + padPx * 2;
+    if (W <= 0 || H <= 0 || W > 2048 || H > 2048) return -2;
+    uint8_t *buf = (uint8_t *)calloc((size_t)W * (size_t)H * 4, 1);
+    if (!buf) return -3;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(
+        buf, (size_t)W, (size_t)H, 8, (size_t)W * 4,
+        cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    if (ctx) {
+        CGContextSaveGState(ctx);
+        CGContextScaleCTM(ctx, (CGFloat)scale, (CGFloat)scale);
+        NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:gc];
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        double padPt = (double)padPx / scale;
+        [img drawInRect:NSMakeRect((CGFloat)padPt, (CGFloat)padPt, (CGFloat)drawW, (CGFloat)drawH)
+               fromRect:NSZeroRect
+              operation:NSCompositingOperationSourceOver
+               fraction:1.0];
+        [NSGraphicsContext restoreGraphicsState];
+        CGContextRestoreGState(ctx);
+        CGContextRelease(ctx);
+    }
+    CGColorSpaceRelease(cs);
+
+    int minx = W, maxx = -1, miny = H, maxy = -1;
+    for (int y = 0; y < H; y++) {
+        const uint8_t *row = buf + (size_t)y * (size_t)W * 4;
+        for (int x = 0; x < W; x++) {
+            if (row[x * 4 + 3] > 12) {
+                if (x < minx) minx = x;
+                if (x > maxx) maxx = x;
+                if (y < miny) miny = y;
+                if (y > maxy) maxy = y;
+            }
+        }
+    }
+    free(buf);
+    if (maxx < minx || maxy < miny) return -4;
+
+    double rectTopRow = (double)H - (double)padPx - drawH * scale;
+    *outMinX = ((double)minx - (double)padPx) / scale;
+    *outMinY = ((double)miny - rectTopRow) / scale;
+    *outInkW = (double)(maxx - minx + 1) / scale;
+    *outInkH = (double)(maxy - miny + 1) / scale;
+    return 0;
+}
+
+int op_measure_sf_symbol_metrics(
+    const char *symbolNameUtf8,
+    int nameLen,
+    double pointSize,
+    double scale,
+    int mode,
+    double *outMetrics14
+) {
+    @autoreleasepool {
+        if (!symbolNameUtf8 || nameLen <= 0 || pointSize <= 0.0 || scale <= 0.0 || !outMetrics14) return -1;
+        NSString *name = [[NSString alloc] initWithBytes:symbolNameUtf8 length:(NSUInteger)nameLen encoding:NSUTF8StringEncoding];
+        if (!name || name.length == 0) return -2;
+        NSImage *base = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+        if (!base) return -3;
+
+        NSColor *white = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration
+            configurationWithPointSize:(CGFloat)pointSize
+            weight:NSFontWeightRegular
+            scale:NSImageSymbolScaleMedium];
+        if (mode == 3) {
+            cfg = [cfg configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationPreferringMulticolor]];
+        } else if (mode == 1) {
+            cfg = [cfg configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:white]];
+        } else {
+            cfg = [cfg configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[white]]];
+        }
+        NSImage *img = [base imageWithSymbolConfiguration:cfg];
+        if (!img || img.size.width <= 0.0 || img.size.height <= 0.0) return -4;
+
+        double inkMinX = 0.0, inkMinY = 0.0, inkW = 0.0, inkH = 0.0;
+        if (opMeasureNsImageInk(img, (double)img.size.width, (double)img.size.height, scale, &inkMinX, &inkMinY, &inkW, &inkH) != 0) {
+            return -5;
+        }
+
+        double probeFactor = 10.0;
+        NSImageSymbolConfiguration *probeCfg = [NSImageSymbolConfiguration
+            configurationWithPointSize:(CGFloat)(pointSize * probeFactor)
+            weight:NSFontWeightRegular
+            scale:NSImageSymbolScaleMedium];
+        probeCfg = [probeCfg configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[white]]];
+        NSImage *probeImg = [base imageWithSymbolConfiguration:probeCfg];
+        if (!probeImg || probeImg.size.width <= 0.0 || probeImg.size.height <= 0.0) return -6;
+
+        double probeW = (double)probeImg.size.width / probeFactor;
+        double probeH = (double)probeImg.size.height / probeFactor;
+        NSRect probeAr = probeImg.alignmentRect;
+        double targetFrameW = probeW;
+        double targetFrameCenterX = probeW / 2.0;
+        if (probeAr.size.width > 0.0 && probeAr.size.width <= probeImg.size.width + 0.5) {
+            targetFrameW = (double)probeAr.size.width / probeFactor;
+            targetFrameCenterX = ((double)probeAr.origin.x + (double)probeAr.size.width / 2.0) / probeFactor;
+        }
+        double targetFrameH = probeH;
+        double targetFrameCenterY = probeH / 2.0;
+
+        double pInkMinX = 0.0, pInkMinY = 0.0, pInkW = 0.0, pInkH = 0.0;
+        if (opMeasureNsImageInk(probeImg, (double)probeImg.size.width, (double)probeImg.size.height, 1.0, &pInkMinX, &pInkMinY, &pInkW, &pInkH) != 0) {
+            return -7;
+        }
+        pInkMinX /= probeFactor;
+        pInkMinY /= probeFactor;
+        pInkW /= probeFactor;
+        pInkH /= probeFactor;
+
+        outMetrics14[0] = (double)img.size.width;
+        outMetrics14[1] = (double)img.size.height;
+        outMetrics14[2] = inkMinX;
+        outMetrics14[3] = inkMinY;
+        outMetrics14[4] = inkW;
+        outMetrics14[5] = inkH;
+        outMetrics14[6] = targetFrameW;
+        outMetrics14[7] = targetFrameH;
+        outMetrics14[8] = pInkMinX;
+        outMetrics14[9] = pInkMinY;
+        outMetrics14[10] = pInkW;
+        outMetrics14[11] = pInkH;
+        outMetrics14[12] = targetFrameCenterX;
+        outMetrics14[13] = targetFrameCenterY;
+        return 0;
+    }
+}
+
 int op_rasterize_sf_symbol(
     const char *symbolNameUtf8,
     int nameLen,
@@ -1351,6 +1507,11 @@ int op_rasterize_sf_symbol(
     int fitToBounds,
     double subpixelOffsetX,
     double subpixelOffsetY,
+    int useExplicitDrawRect,
+    double explicitDrawX,
+    double explicitDrawY,
+    double explicitDrawW,
+    double explicitDrawH,
     uint8_t *outRgba,
     int outBufBytes
 ) {
@@ -1399,7 +1560,7 @@ int op_rasterize_sf_symbol(
         NSRect fitAr = img.alignmentRect;
         double fitW = (fitAr.size.width > 0.0 && fitAr.size.width <= drawW + 0.5) ? (double)fitAr.size.width : drawW;
         double fitH = (fitAr.size.height > 0.0 && fitAr.size.height <= drawH + 0.5) ? (double)fitAr.size.height : drawH;
-        if (fitToBounds && (fitW > widthPt || fitH > heightPt)) {
+        if (!useExplicitDrawRect && fitToBounds && (fitW > widthPt || fitH > heightPt)) {
             double s = fmin(widthPt / fitW, heightPt / fitH);
             drawW *= s;
             drawH *= s;
@@ -1423,37 +1584,23 @@ int op_rasterize_sf_symbol(
                 CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
                 double boxW = (double)pxW / scale;
                 double boxH = (double)pxH / scale;
-                NSRect ar = img.alignmentRect;
-                double trueW = drawW;
-                double trueOriginX = 0.0;
-                double trueH = drawH;
-                int isScaledMonoOrPalette = (!fitToBounds && pointSize >= 30.0 && (mode == 0 || mode == 2));
-                if (!fitToBounds && pointSize >= 24.0) {
-                    double probePt = isScaledMonoOrPalette ? (pointSize / 1.03) : pointSize;
-                    NSImageSymbolConfiguration *probeCfg = [NSImageSymbolConfiguration
-                        configurationWithPointSize:(CGFloat)(probePt * 100.0)
-                        weight:NSFontWeightRegular
-                        scale:NSImageSymbolScaleMedium];
-                    NSImage *probeImg = [base imageWithSymbolConfiguration:probeCfg];
-                    if (probeImg && probeImg.size.width > 0.0 && probeImg.size.height > 0.0) {
-                        trueW = (double)probeImg.size.width / 100.0;
-                        trueH = (double)probeImg.size.height / 100.0;
-                        NSRect probeAr = probeImg.alignmentRect;
-                        if (probeAr.size.width > 0.0 && probeAr.size.width <= probeImg.size.width + 0.5) {
-                            trueW = (double)probeAr.size.width / 100.0;
-                            trueOriginX = (double)probeAr.origin.x / 100.0;
-                        }
-                    }
-                }
-                double x = (!fitToBounds && pointSize >= 24.0)
-                    ? round((((boxW - trueW) / 2.0) - trueOriginX) * scale + subpixelOffsetX) / scale
-                    : (!fitToBounds && ar.size.width > 0.0 && ar.size.width <= drawW + 0.5)
+                double x = 0.0;
+                double y = 0.0;
+                double finalW = drawW;
+                double finalH = drawH;
+                if (useExplicitDrawRect && explicitDrawW > 0.0 && explicitDrawH > 0.0) {
+                    x = explicitDrawX;
+                    finalW = explicitDrawW;
+                    finalH = explicitDrawH;
+                    y = boxH - explicitDrawY - finalH;
+                } else {
+                    NSRect ar = img.alignmentRect;
+                    x = (!fitToBounds && ar.size.width > 0.0 && ar.size.width <= drawW + 0.5)
                         ? round((((boxW - (double)ar.size.width) / 2.0) - (double)ar.origin.x) * scale + subpixelOffsetX) / scale
                         : round(((boxW - drawW) / 2.0) * scale + subpixelOffsetX) / scale;
-                double y = (!fitToBounds && pointSize >= 24.0)
-                    ? round(((boxH - trueH) / 2.0) * scale - subpixelOffsetY) / scale
-                    : round(((boxH - drawH) / 2.0) * scale - subpixelOffsetY) / scale;
-                [img drawInRect:NSMakeRect((CGFloat)x, (CGFloat)y, (CGFloat)drawW, (CGFloat)drawH)
+                    y = round(((boxH - drawH) / 2.0) * scale - subpixelOffsetY) / scale;
+                }
+                [img drawInRect:NSMakeRect((CGFloat)x, (CGFloat)y, (CGFloat)finalW, (CGFloat)finalH)
                        fromRect:NSZeroRect
                       operation:NSCompositingOperationSourceOver
                        fraction:1.0];
@@ -1681,6 +1828,11 @@ type AppKitSfSymbolFn = (
   fitToBounds: number,
   subpixelOffsetX: number,
   subpixelOffsetY: number,
+  useExplicitDrawRect: number,
+  explicitDrawX: number,
+  explicitDrawY: number,
+  explicitDrawW: number,
+  explicitDrawH: number,
   outRgba: FfiPtr,
   outBufBytes: number
 ) => number;
@@ -1693,11 +1845,21 @@ type AppKitSfSymbolMeasureFn = (
   outHeightPt: FfiPtr
 ) => number;
 
+type AppKitSfSymbolMetricsFn = (
+  symbolName: FfiPtr,
+  nameLen: number,
+  pointSize: number,
+  scale: number,
+  mode: number,
+  outMetrics14: FfiPtr
+) => number;
+
 interface CoreTextLibrarySymbols {
   measure: CoreTextMeasureFn;
   rasterize: CoreTextFn;
   rasterizeSfSymbol: AppKitSfSymbolFn;
   measureSfSymbol: AppKitSfSymbolMeasureFn;
+  measureSfSymbolMetrics: AppKitSfSymbolMetricsFn;
   registerFont: CoreTextRegisterFontFn;
   hasFont: CoreTextHasFontFn;
   clearFonts: CoreTextClearFontsFn;
@@ -1864,6 +2026,11 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
           FFIType.i32,
           FFIType.f64,
           FFIType.f64,
+          FFIType.i32,
+          FFIType.f64,
+          FFIType.f64,
+          FFIType.f64,
+          FFIType.f64,
           FFIType.ptr,
           FFIType.i32,
         ],
@@ -1871,6 +2038,10 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
       },
       op_measure_sf_symbol: {
         args: [FFIType.ptr, FFIType.i32, FFIType.f64, FFIType.ptr, FFIType.ptr],
+        returns: FFIType.i32,
+      },
+      op_measure_sf_symbol_metrics: {
+        args: [FFIType.ptr, FFIType.i32, FFIType.f64, FFIType.f64, FFIType.i32, FFIType.ptr],
         returns: FFIType.i32,
       },
       op_measure_coretext_single_line: {
@@ -1895,6 +2066,8 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
       rasterize: lib.symbols.op_rasterize_coretext as unknown as CoreTextFn,
       rasterizeSfSymbol: lib.symbols.op_rasterize_sf_symbol as unknown as AppKitSfSymbolFn,
       measureSfSymbol: lib.symbols.op_measure_sf_symbol as unknown as AppKitSfSymbolMeasureFn,
+      measureSfSymbolMetrics: lib.symbols
+        .op_measure_sf_symbol_metrics as unknown as AppKitSfSymbolMetricsFn,
       registerFont: lib.symbols.op_register_coretext_font as unknown as CoreTextRegisterFontFn,
       hasFont: lib.symbols.op_has_coretext_font as unknown as CoreTextHasFontFn,
       clearFonts: lib.symbols.op_clear_coretext_fonts as unknown as CoreTextClearFontsFn,
@@ -2192,11 +2365,74 @@ export function rasterizeSfSymbolWithAppKit(
     params.fitToBounds ? 1 : 0,
     params.subpixelOffsetX ?? 0,
     params.subpixelOffsetY ?? 0,
+    params.drawRect ? 1 : 0,
+    params.drawRect ? params.drawRect.x : 0,
+    params.drawRect ? params.drawRect.y : 0,
+    params.drawRect ? params.drawRect.width : 0,
+    params.drawRect ? params.drawRect.height : 0,
     bunFfiModule.ptr(rgba),
     rgba.byteLength
   );
   if (rc !== 0) return null;
   return { widthPx, heightPx, rgba };
+}
+
+const sfSymbolMetricsCache = new Map<string, SfSymbolMeasuredMetrics | null>();
+
+export function measureSfSymbolMetricsWithAppKit(
+  symbolName: string,
+  pointSize: number,
+  scale: number,
+  mode: 'monochrome' | 'hierarchical' | 'palette' | 'multicolor'
+): SfSymbolMeasuredMetrics | null {
+  if (!symbolName || pointSize <= 0 || scale <= 0) return null;
+  const cacheKey = `${symbolName}@${pointSize.toFixed(4)}@${scale.toFixed(2)}@${mode}`;
+  if (sfSymbolMetricsCache.has(cacheKey)) {
+    return sfSymbolMetricsCache.get(cacheKey) ?? null;
+  }
+  const syms = ensureCoreTextSyms();
+  if (!syms || !bunFfiModule) {
+    return null;
+  }
+  const utf8 = textEncoder.encode(symbolName);
+  if (utf8.byteLength === 0) return null;
+  const modeCode =
+    mode === 'multicolor' ? 3 : mode === 'palette' ? 2 : mode === 'hierarchical' ? 1 : 0;
+  const out = new Float64Array(14);
+  const rc = syms.measureSfSymbolMetrics(
+    bunFfiModule.ptr(utf8),
+    utf8.byteLength,
+    pointSize,
+    scale,
+    modeCode,
+    bunFfiModule.ptr(out)
+  );
+  if (rc !== 0 || out[0]! <= 0 || out[1]! <= 0 || out[4]! <= 0 || out[5]! <= 0) {
+    sfSymbolMetricsCache.set(cacheKey, null);
+    return null;
+  }
+  const metrics: SfSymbolMeasuredMetrics = {
+    imgWidth: out[0]!,
+    imgHeight: out[1]!,
+    measuredInk: {
+      minX: out[2]!,
+      minY: out[3]!,
+      width: out[4]!,
+      height: out[5]!,
+    },
+    targetFrameWidth: out[6]!,
+    targetFrameHeight: out[7]!,
+    targetInk: {
+      minX: out[8]!,
+      minY: out[9]!,
+      width: out[10]!,
+      height: out[11]!,
+    },
+    targetFrameCenterX: out[12]!,
+    targetFrameCenterY: out[13]!,
+  };
+  sfSymbolMetricsCache.set(cacheKey, metrics);
+  return metrics;
 }
 
 const sfSymbolMeasureCache = new Map<string, { width: number; height: number } | null>();

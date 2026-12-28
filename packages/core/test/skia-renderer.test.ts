@@ -18,6 +18,7 @@ import {
 } from '../src/index.ts';
 import { resolveDevicePreset } from '../src/device-presets.ts';
 import { continuousRoundedRectCommands } from '../src/skia-renderer.ts';
+import { computeSfSymbolDrawRect } from '../src/sf-symbol-placement.ts';
 
 function buildSampleScene(withGlass: boolean): SceneNodeInput {
   return {
@@ -538,5 +539,135 @@ describe('Skia text metrics after a late custom font registration', () => {
     } finally {
       restore();
     }
+  });
+});
+
+describe('SF Symbol OS-independent sizing and placement', () => {
+  test('produces identical final ink box whether AppKit shrinks 3% (27.2) or does not shrink (27.0.1)', () => {
+    const sharedTarget = {
+      targetFrameWidth: 37.15,
+      targetFrameHeight: 39.0,
+      targetInk: { minX: 2.6, minY: 2.6, width: 33.5, height: 33.7 },
+      targetFrameCenterX: 18.575,
+      targetFrameCenterY: 19.5,
+    };
+    // Measured on macOS 27.2 where AppKit renders cloud.rain.fill @30pt ~3% smaller (98x99 px @3x)
+    const macos272 = computeSfSymbolDrawRect({
+      metrics: {
+        ...sharedTarget,
+        imgWidth: 37,
+        imgHeight: 39,
+        measuredInk: { minX: 2.6667, minY: 3.3333, width: 98 / 3, height: 99 / 3 },
+      },
+      boxWidthPt: 60,
+      boxHeightPt: 60,
+      scale: 3,
+      fitToBounds: false,
+      subpixelOffsetX: 0.25,
+      subpixelOffsetY: -0.4,
+    });
+    // Measured on macOS 27.0.1 where AppKit does not shrink cloud.rain.fill @30pt (101x102 px @3x)
+    const macos2701 = computeSfSymbolDrawRect({
+      metrics: {
+        ...sharedTarget,
+        imgWidth: 38,
+        imgHeight: 40,
+        measuredInk: { minX: 2.3333, minY: 2.6667, width: 101 / 3, height: 102 / 3 },
+      },
+      boxWidthPt: 60,
+      boxHeightPt: 60,
+      scale: 3,
+      fitToBounds: false,
+      subpixelOffsetX: 0.25,
+      subpixelOffsetY: -0.4,
+    });
+
+    expect(macos272.scaleX).toBeGreaterThan(1.02);
+    expect(macos2701.scaleX).toBeCloseTo(1.0, 2);
+    expect(macos272.finalInkBox.x).toBeCloseTo(macos2701.finalInkBox.x, 9);
+    expect(macos272.finalInkBox.y).toBeCloseTo(macos2701.finalInkBox.y, 9);
+    expect(macos272.finalInkBox.width).toBeCloseTo(macos2701.finalInkBox.width, 9);
+    expect(macos272.finalInkBox.height).toBeCloseTo(macos2701.finalInkBox.height, 9);
+  });
+
+  test('cancels anisotropic 1pt AppKit quantization and asymmetric image padding', () => {
+    const sharedTarget = {
+      targetFrameWidth: 35.95,
+      targetFrameHeight: 34.1,
+      targetInk: { minX: 2.7, minY: 2.4, width: 30.6, height: 29.2 },
+      targetFrameCenterX: 17.975,
+      targetFrameCenterY: 17.05,
+    };
+    // star.fill @28pt: 27.2 measures 89x91 px inside 36x35; 27.0.1 measures 92x88 px inside 37x34
+    const osA = computeSfSymbolDrawRect({
+      metrics: {
+        ...sharedTarget,
+        imgWidth: 36,
+        imgHeight: 35,
+        measuredInk: { minX: 2.6667, minY: 2.3333, width: 89 / 3, height: 91 / 3 },
+      },
+      boxWidthPt: 56,
+      boxHeightPt: 56,
+      scale: 3,
+      fitToBounds: false,
+    });
+    const osB = computeSfSymbolDrawRect({
+      metrics: {
+        ...sharedTarget,
+        imgWidth: 37,
+        imgHeight: 34,
+        measuredInk: { minX: 1.6667, minY: 3.3333, width: 92 / 3, height: 88 / 3 },
+      },
+      boxWidthPt: 56,
+      boxHeightPt: 56,
+      scale: 3,
+      fitToBounds: false,
+    });
+
+    expect(osA.finalInkBox.x).toBeCloseTo(osB.finalInkBox.x, 9);
+    expect(osA.finalInkBox.y).toBeCloseTo(osB.finalInkBox.y, 9);
+    expect(osA.finalInkBox.width).toBeCloseTo(osB.finalInkBox.width, 9);
+    expect(osA.finalInkBox.height).toBeCloseTo(osB.finalInkBox.height, 9);
+  });
+
+  test('fitToBounds produces identical fitted ink box across OS image sizes', () => {
+    const sharedTarget = {
+      targetFrameWidth: 44.2,
+      targetFrameHeight: 46.5,
+      targetInk: { minX: 1.7, minY: 2.7, width: 42.5, height: 41.1 },
+      targetFrameCenterX: 21.5,
+      targetFrameCenterY: 23.25,
+    };
+    const osA = computeSfSymbolDrawRect({
+      metrics: {
+        ...sharedTarget,
+        imgWidth: 45,
+        imgHeight: 47,
+        measuredInk: { minX: 1.6667, minY: 3.0, width: 128 / 3, height: 124 / 3 },
+      },
+      boxWidthPt: 24,
+      boxHeightPt: 24,
+      scale: 3,
+      fitToBounds: true,
+    });
+    const osB = computeSfSymbolDrawRect({
+      metrics: {
+        ...sharedTarget,
+        imgWidth: 45,
+        imgHeight: 48,
+        measuredInk: { minX: 1.6667, minY: 2.0, width: 128 / 3, height: 127 / 3 },
+      },
+      boxWidthPt: 24,
+      boxHeightPt: 24,
+      scale: 3,
+      fitToBounds: true,
+    });
+
+    expect(osA.finalInkBox.width).toBeLessThanOrEqual(24);
+    expect(osA.finalInkBox.height).toBeLessThanOrEqual(24);
+    expect(osA.finalInkBox.x).toBeCloseTo(osB.finalInkBox.x, 9);
+    expect(osA.finalInkBox.y).toBeCloseTo(osB.finalInkBox.y, 9);
+    expect(osA.finalInkBox.width).toBeCloseTo(osB.finalInkBox.width, 9);
+    expect(osA.finalInkBox.height).toBeCloseTo(osB.finalInkBox.height, 9);
   });
 });
