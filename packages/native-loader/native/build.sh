@@ -13,11 +13,17 @@ OUT_DYLIB="$OUT_DIR/libOpenPeachUIKit.dylib"
   -shared \
   -arch arm64 \
   -mmacosx-version-min=14.0 \
+  -I"$SCRIPT_DIR" \
   -framework Foundation \
   -framework CoreGraphics \
-  -lobjc \
+  -framework AppKit \
+  -framework QuartzCore \
+  -framework WebKit \
   -install_name "@rpath/libOpenPeachUIKit.dylib" \
   -o "$OUT_DYLIB" \
+  "$SCRIPT_DIR/OpenPeachDeviceConfig.mm" \
+  "$SCRIPT_DIR/OpenPeachUIKitCore.mm" \
+  "$SCRIPT_DIR/OpenPeachWebKitHost.mm" \
   "$SCRIPT_DIR/OpenPeachUIKit.mm"
 
 /usr/bin/codesign --force --sign - "$OUT_DYLIB" 2>/dev/null || true
