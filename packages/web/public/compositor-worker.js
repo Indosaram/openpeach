@@ -849,7 +849,7 @@ function collectSceneLayerRecords(rootNode, viewportRect, dt) {
   let zCounter = 0;
 
   function walk(node, isRoot, parentKey, path, ancestorMatrix, ancestorClip) {
-    if (!node) return;
+    if (!node || (node.style && node.style.hidden === true)) return;
     const r = node.presentationRect || node.modelRect;
     if (!r) return;
 
@@ -2863,7 +2863,9 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
           const iw = skImg.width();
           const ih = skImg.height();
           let srcRect = ck.LTRBRect(0, 0, iw, ih);
-          if (st.objectFit === 'cover' && iw > 0 && ih > 0 && r.width > 0 && r.height > 0) {
+          let dstRect = ck.LTRBRect(0, 0, r.width, r.height);
+          const fitMode = node.contentMode || st.contentMode || st.objectFit || 'fill';
+          if (fitMode === 'cover' && iw > 0 && ih > 0 && r.width > 0 && r.height > 0) {
             const imgAspect = iw / ih;
             const dstAspect = r.width / r.height;
             if (imgAspect > dstAspect) {
@@ -2875,11 +2877,18 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
               const sy = (ih - cropH) / 2;
               srcRect = ck.LTRBRect(0, sy, iw, sy + cropH);
             }
+          } else if (fitMode === 'contain' && iw > 0 && ih > 0 && r.width > 0 && r.height > 0) {
+            const scale = Math.min(r.width / iw, r.height / ih);
+            const drawW = iw * scale;
+            const drawH = ih * scale;
+            const dx = (r.width - drawW) / 2;
+            const dy = (r.height - drawH) / 2;
+            dstRect = ck.LTRBRect(dx, dy, dx + drawW, dy + drawH);
           }
           skCanvas.drawImageRect(
             skImg,
             srcRect,
-            ck.LTRBRect(0, 0, r.width, r.height),
+            dstRect,
             ip
           );
           skCanvas.restore();
@@ -3266,7 +3275,7 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
 }
 
 function paintNodeSkia(ck, skCanvas, node, isRoot, path, dt) {
-  if (!node) return;
+  if (!node || (node.style && node.style.hidden === true)) return;
   const r = node.presentationRect || node.modelRect;
   if (!r) return;
 
@@ -3576,7 +3585,7 @@ async function initWebGPU(targetCanvas) {
 // 4. Canvas2D Final Fallback Renderer
 // ---------------------------------------------------------------------------
 function paintNode2D(node, isRoot = false, path = '0', dt = 1 / 60) {
-  if (!node || !ctx) return;
+  if (!node || !ctx || (node.style && node.style.hidden === true)) return;
   const r = node.presentationRect || node.modelRect;
   if (!r) return;
   const tr = resolveNodeTransform(node, node.testID || path, dt);
