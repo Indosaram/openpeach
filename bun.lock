@@ -25,6 +25,10 @@
       "name": "@openpeach/flutter",
       "version": "0.1.0",
     },
+    "packages/native-loader": {
+      "name": "@openpeach/native-loader",
+      "version": "0.1.0",
+    },
     "packages/react-native": {
       "name": "@openpeach/react-native",
       "version": "0.1.0",
@@ -34,6 +38,8 @@
     "@openpeach/capacitor": ["@openpeach/capacitor@workspace:packages/capacitor"],
 
     "@openpeach/flutter": ["@openpeach/flutter@workspace:packages/flutter"],
+
+    "@openpeach/native-loader": ["@openpeach/native-loader@workspace:packages/native-loader"],
 
     "@openpeach/react-native": ["@openpeach/react-native@workspace:packages/react-native"],
 
