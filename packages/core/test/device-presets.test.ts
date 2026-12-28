@@ -25,7 +25,11 @@ import {
 afterAll(() => {
   setTextMeasurer(null);
 });
-import { IOS_CHROME_MEASUREMENT_RUNTIME, IOS_CHROME_MEASUREMENTS } from '../src/device-presets.ts';
+import {
+  IOS_CHROME_MEASUREMENT_RUNTIME,
+  IOS_CHROME_MEASUREMENTS,
+  IPHONE_12_PRO_DEVICE_MEASUREMENT,
+} from '../src/device-presets.ts';
 import { DEVICE_PROFILES } from '../src/frameloop.ts';
 import {
   OP_SCREEN_METRICS,
@@ -355,6 +359,7 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     const presets = listDevicePresets();
     expect(presets.map((p) => p.id)).toEqual([
       'iphone-17-pro',
+      'iphone-12-pro',
       'ipad-pro-11',
       'pixel-9',
       'macos-desktop',
@@ -372,6 +377,41 @@ describe('Todo 18 — Multi-Device Presets & Chrome', () => {
     expect(iphone.statusBarHeight).toBe(54);
     expect(iphone.safeArea).toEqual({ top: 62, bottom: 34, left: 0, right: 0 });
     expect(iphone.safeAreaLandscape).toEqual({ top: 0, bottom: 20, left: 62, right: 62 });
+
+    const iphone12Pro = resolveDevicePreset('iphone-12-pro');
+    expect(iphone12Pro.os).toBe('ios');
+    expect(iphone12Pro.osVersion).toBe('26.6');
+    expect(iphone12Pro.modelName).toBe('iPhone 12 Pro');
+    expect(iphone12Pro.width).toBe(390);
+    expect(iphone12Pro.height).toBe(844);
+    expect(iphone12Pro.scale).toBe(3);
+    expect(iphone12Pro.physicalWidth).toBe(1170);
+    expect(iphone12Pro.physicalHeight).toBe(2532);
+    expect(iphone12Pro.fps).toBe(60);
+    expect(iphone12Pro.cornerRadius).toBe(47);
+    expect(iphone12Pro.statusBarHeight).toBe(47);
+    expect(iphone12Pro.homeIndicatorHeight).toBe(34);
+    expect(iphone12Pro.safeArea).toEqual({ top: 47, bottom: 34, left: 0, right: 0 });
+    expect(iphone12Pro.safeAreaLandscape).toEqual({ top: 0, bottom: 20, left: 47, right: 47 });
+    expect(iphone12Pro.cutout).toEqual({
+      kind: 'notch',
+      left: IPHONE_12_PRO_DEVICE_MEASUREMENT.notch.rectPx.left / 3,
+      width: IPHONE_12_PRO_DEVICE_MEASUREMENT.notch.rectPx.width / 3,
+      height: IPHONE_12_PRO_DEVICE_MEASUREMENT.notch.rectPx.height / 3,
+      top: 0,
+      borderRadius: IPHONE_12_PRO_DEVICE_MEASUREMENT.notch.bottomCornerRadiusPx / 3,
+    });
+    expect(iphone12Pro.homeIndicator).toEqual(iphone.homeIndicator);
+    expect(DEVICE_PROFILES['iphone-12-pro']).toMatchObject({
+      id: 'iphone-12-pro',
+      width: 390,
+      height: 844,
+      scale: 3,
+      physicalWidth: 1170,
+      physicalHeight: 2532,
+      fps: 60,
+      safeArea: { top: 47, bottom: 34, left: 0, right: 0 },
+    });
 
     const ipad = resolveDevicePreset('ipad-pro-11');
     expect(ipad.width).toBe(834);
@@ -679,6 +719,7 @@ describe('Task 3 — 120Hz ProMotion Presets, op_screen_metrics & FrameLoop Paci
   test('fps propagates cleanly through op_screen_metrics.maximum_frames_per_second', () => {
     for (const [id, expectedFps] of [
       ['iphone-17-pro', 120],
+      ['iphone-12-pro', 60],
       ['ipad-pro-11', 120],
       ['pixel-9', 60],
     ] as const) {

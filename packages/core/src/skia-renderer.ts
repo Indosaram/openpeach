@@ -501,6 +501,7 @@ function buildSkiaParagraph(
       : undefined;
 
   const paraStyle = new ck.ParagraphStyle({
+    applyRoundingHack: false,
     textAlign: mapTextAlign(ck, style.textAlign),
     maxLines: typeof style.maxLines === 'number' && style.maxLines > 0 ? style.maxLines : undefined,
     ellipsis: typeof style.ellipsis === 'string' ? style.ellipsis : style.maxLines ? '…' : undefined,

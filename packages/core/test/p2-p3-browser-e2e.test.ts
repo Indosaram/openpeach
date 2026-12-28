@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
+import CanvasKitInit from 'canvaskit-wasm';
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EVIDENCE_DIR = path.join(
@@ -149,9 +150,13 @@ describe('P2 + P3 Browser-Native SwiftWasm & Real-Time Interaction E2E', () => {
     'executes unmodified SwiftUI-Landmarks SwiftWasm & StickerSmash RN directly in headless Chrome with real click E2E',
     async () => {
       expect(fs.existsSync(CHROME_BIN)).toBe(true);
-      expect(
-        fs.existsSync(path.join(REPO_ROOT, 'packages/web/public/openpeach_landmarks.wasm'))
-      ).toBe(true);
+      const landmarksWasmPath = path.join(REPO_ROOT, 'packages/web/public/openpeach_landmarks.wasm');
+      if (!fs.existsSync(landmarksWasmPath)) {
+        throw new Error(
+          `Missing ${landmarksWasmPath}. Build it first with:\n` +
+            `  bun packages/cli/src/cli.ts build-swiftwasm external-apps/SwiftUI-Landmarks --out packages/web/public/openpeach_landmarks.wasm`
+        );
+      }
 
       const serverPort = 4300 + Math.floor(Math.random() * 400);
       const cdpPort = 9300 + Math.floor(Math.random() * 400);
@@ -244,7 +249,148 @@ describe('P2 + P3 Browser-Native SwiftWasm & Real-Time Interaction E2E', () => {
         expect(initialLandmarks.state.isFavoritesOnly).toBe(false);
         expect(initialLandmarks.state.visibleRowCount).toBe(12);
         await waitPainted();
-        await cdp.screenshotToFile(path.join(EVIDENCE_DIR, 'p2-landmarks-wasm-list.png'));
+        const listPngPath = path.join(EVIDENCE_DIR, 'p2-landmarks-wasm-list.png');
+        await cdp.screenshotToFile(listPngPath);
+
+        // Verify committed accessibility tree & rendered pixels:
+        // 1) Navigation title "Landmarks" appears exactly once at scroll offset 0 (no hidden inline title)
+        // 2) All 12 row photos are committed and actually rasterized (non-empty) in the screenshot
+        type A11yNode = {
+          type?: string;
+          label?: string | null;
+          bounds?: { x: number; y: number; width: number; height: number };
+          children?: A11yNode[];
+        };
+        const layoutInspection = await cdp.evaluate<{
+          a11yTree: A11yNode | null;
+          canvasRect: { left: number; top: number; width: number; height: number };
+          dpr: number;
+          viewport: { width: number; height: number };
+          safeAreaTop: number;
+        }>(`(() => {
+          const c = document.getElementById('sim-canvas');
+          const b = c.getBoundingClientRect();
+          const st = window.__OPENPEACH_STATE__ || {};
+          return {
+            a11yTree: st.accessibilityTree || null,
+            canvasRect: { left: b.left, top: b.top, width: b.width, height: b.height },
+            dpr: window.devicePixelRatio || 1,
+            viewport: st.viewport || { width: b.width, height: b.height },
+            safeAreaTop: st.safeArea?.top ?? 0,
+          };
+        })()`);
+
+        const titleNodes: A11yNode[] = [];
+        const imageNodes: A11yNode[] = [];
+        const walkA11y = (node: A11yNode | null) => {
+          if (!node) return;
+          if (node.label === 'Landmarks') titleNodes.push(node);
+          if (node.type === 'Image') imageNodes.push(node);
+          for (const ch of node.children ?? []) walkA11y(ch);
+        };
+        walkA11y(layoutInspection.a11yTree);
+
+        expect(titleNodes.length).toBe(1);
+        expect(imageNodes.length).toBeGreaterThanOrEqual(12);
+
+        const ck = await CanvasKitInit({
+          locateFile: (file: string) =>
+            path.join(REPO_ROOT, 'node_modules/canvaskit-wasm/bin', file),
+        });
+        const listPngBytes = new Uint8Array(fs.readFileSync(listPngPath));
+        const decodedImg = ck.MakeImageFromEncoded(listPngBytes);
+        expect(decodedImg).not.toBeNull();
+        try {
+          const pngW = decodedImg!.width();
+          const pngH = decodedImg!.height();
+          const rgba = decodedImg!.readPixels(0, 0, {
+            width: pngW,
+            height: pngH,
+            colorType: ck.ColorType.RGBA_8888,
+            alphaType: ck.AlphaType.Unpremul,
+            colorSpace: ck.ColorSpace.SRGB,
+          }) as Uint8Array;
+          expect(rgba).not.toBeNull();
+
+          const { canvasRect, dpr, viewport, safeAreaTop } = layoutInspection;
+          const toPngX = (lx: number) =>
+            Math.round((canvasRect.left + (lx / viewport.width) * canvasRect.width) * dpr);
+          const toPngY = (ly: number) =>
+            Math.round((canvasRect.top + (ly / viewport.height) * canvasRect.height) * dpr);
+
+          // Assert every visible row photo has real photographic pixels (not empty white space)
+          const visibleImages = imageNodes.filter((n) => {
+            const b = n.bounds;
+            return (
+              b &&
+              b.width >= 20 &&
+              b.height >= 20 &&
+              b.y >= 0 &&
+              b.y + b.height <= viewport.height
+            );
+          });
+          expect(visibleImages.length).toBeGreaterThanOrEqual(8);
+          for (const imgNode of visibleImages) {
+            const b = imgNode.bounds!;
+            const x0 = Math.max(0, toPngX(b.x + 2));
+            const y0 = Math.max(0, toPngY(b.y + 2));
+            const x1 = Math.min(pngW - 1, toPngX(b.x + b.width - 2));
+            const y1 = Math.min(pngH - 1, toPngY(b.y + b.height - 2));
+            const colors = new Set<number>();
+            let nonWhite = 0;
+            for (let py = y0; py <= y1; py += 2) {
+              for (let px = x0; px <= x1; px += 2) {
+                const idx = (py * pngW + px) * 4;
+                const r = rgba[idx]!;
+                const g = rgba[idx + 1]!;
+                const bl = rgba[idx + 2]!;
+                colors.add(((r >> 3) << 10) | ((g >> 3) << 5) | (bl >> 3));
+                if (r < 235 || g < 235 || bl < 235) nonWhite += 1;
+              }
+            }
+            expect(nonWhite).toBeGreaterThan(20);
+            expect(colors.size).toBeGreaterThanOrEqual(8);
+          }
+
+          // Assert large "Landmarks" title has dark ink pixels while the inline centered nav bar area does not
+          const largeTitleBounds = titleNodes[0]!.bounds!;
+          let largeTitleInk = 0;
+          for (
+            let py = Math.max(0, toPngY(largeTitleBounds.y));
+            py <= Math.min(pngH - 1, toPngY(largeTitleBounds.y + largeTitleBounds.height));
+            py += 1
+          ) {
+            for (
+              let px = Math.max(0, toPngX(largeTitleBounds.x));
+              px <= Math.min(pngW - 1, toPngX(largeTitleBounds.x + largeTitleBounds.width));
+              px += 1
+            ) {
+              const idx = (py * pngW + px) * 4;
+              const luma = 0.2126 * rgba[idx]! + 0.7152 * rgba[idx + 1]! + 0.0722 * rgba[idx + 2]!;
+              if (luma < 100) largeTitleInk += 1;
+            }
+          }
+          expect(largeTitleInk).toBeGreaterThan(40);
+
+          let inlineCenteredInk = 0;
+          const inlineTop = Math.max(0, toPngY(safeAreaTop + 10));
+          const inlineBottom = Math.min(
+            pngH - 1,
+            toPngY(Math.min(largeTitleBounds.y - 6, safeAreaTop + 34))
+          );
+          const inlineLeft = Math.max(0, toPngX(viewport.width / 2 - 45));
+          const inlineRight = Math.min(pngW - 1, toPngX(viewport.width / 2 + 45));
+          for (let py = inlineTop; py <= inlineBottom; py += 1) {
+            for (let px = inlineLeft; px <= inlineRight; px += 1) {
+              const idx = (py * pngW + px) * 4;
+              const luma = 0.2126 * rgba[idx]! + 0.7152 * rgba[idx + 1]! + 0.0722 * rgba[idx + 2]!;
+              if (luma < 120) inlineCenteredInk += 1;
+            }
+          }
+          expect(inlineCenteredInk).toBe(0);
+        } finally {
+          decodedImg!.delete();
+        }
 
         // Helper to map logical canvas coords -> DOM viewport coords for genuine mouse click
         const getCanvasClientPoint = async (rectKey: string) => {

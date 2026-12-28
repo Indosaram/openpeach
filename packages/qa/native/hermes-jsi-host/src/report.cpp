@@ -1,4 +1,5 @@
 #include "report.h"
+#include "fabric_ui_manager.h"
 
 #include <algorithm>
 #include <sstream>
@@ -54,6 +55,9 @@ std::string buildJsonReport(const HostState& state, uint32_t hermesHbcVersion) {
   oss << "    \"noopCalls\": " << state.totalNoopCalls << ",\n";
   oss << "    \"uiCalls\": " << state.uiCalls.size() << ",\n";
   oss << "    \"runApplicationUiCalls\": " << state.runApplicationUiCalls << ",\n";
+  oss << "    \"committedRootCount\": " << state.committedRootCount << ",\n";
+  oss << "    \"committedNodeCount\": " << countCommittedTreeNodes(state, 1) << ",\n";
+  oss << "    \"dispatchedFabricEvents\": " << state.dispatchedFabricEvents << ",\n";
   oss << "    \"jsLogs\": " << state.jsLogs.size() << ",\n";
   oss << "    \"exceptions\": " << state.exceptions.size() << "\n";
   oss << "  },\n";

@@ -15,14 +15,23 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  DEFAULT_WASM_SWIFT_SDK,
+  DEFAULT_WASM_TARGET_TRIPLE,
+  WasiSysrootNotFoundError,
+  getSwiftPmSdksDirs,
+  resolveWasiSysroot,
+} from './swift-sdk-resolver.ts';
+
+export { WasiSysrootNotFoundError, getSwiftPmSdksDirs, resolveWasiSysroot };
 
 const DEFAULT_WORKSPACE_ROOT = path.resolve(import.meta.dir, '../../..');
-const DEFAULT_SWIFT_SDK = 'swift-6.4.3-RELEASE_wasm';
+const DEFAULT_SWIFT_SDK = DEFAULT_WASM_SWIFT_SDK;
 const DEFAULT_RN_VERSION = '0.89.1';
 const BUILDER_SCHEMA_VERSION = 'openpeach-native-pkg-v1';
 
 export const NATIVE_PACKAGES_CACHE_ENV = 'OPENPEACH_NATIVE_PACKAGES_CACHE_DIR';
-export const DEFAULT_WASM_TARGET = 'wasm32-unknown-wasip1';
+export const DEFAULT_WASM_TARGET = DEFAULT_WASM_TARGET_TRIPLE;
 
 export const DEFAULT_C_FLAGS = ['-std=c11', '-O2', '-fno-exceptions'] as const;
 export const DEFAULT_OBJC_FLAGS = [
@@ -230,21 +239,22 @@ function firstExistingPath(candidates: readonly (string | undefined)[]): string 
 export function resolveNativeWasmToolchain(
   overrides?: Partial<NativeWasmToolchain>,
 ): NativeWasmToolchain {
-  const home = os.homedir();
-  const swiftToolchainBin = path.join(
-    home,
-    'Library/Developer/Toolchains/swift-6.4.3-RELEASE.xctoolchain/usr/bin',
-  );
-  const defaultSysroot = path.join(
-    home,
-    '.swiftpm/swift-sdks/swift-6.4.3-RELEASE_wasm.artifactbundle/swift-6.4.3-RELEASE_wasm/wasm32-unknown-wasip1/WASI.sdk',
-  );
+  const envHome = process.env.HOME?.trim();
+  const osHome = os.homedir();
+  const swiftToolchainBins = [
+    ...(envHome
+      ? [path.join(envHome, 'Library/Developer/Toolchains/swift-6.4.3-RELEASE.xctoolchain/usr/bin')]
+      : []),
+    path.join(osHome, 'Library/Developer/Toolchains/swift-6.4.3-RELEASE.xctoolchain/usr/bin'),
+  ];
+  const swiftSdk = overrides?.swiftSdk ?? DEFAULT_SWIFT_SDK;
+  const target = overrides?.target ?? DEFAULT_WASM_TARGET;
 
   const clang =
     overrides?.clang ??
     firstExistingPath([
       process.env.OPENPEACH_WASM_CLANG,
-      path.join(swiftToolchainBin, 'clang'),
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'clang')),
       '/opt/homebrew/opt/llvm/bin/clang',
     ]) ??
     'clang';
@@ -253,7 +263,7 @@ export function resolveNativeWasmToolchain(
     overrides?.clangxx ??
     firstExistingPath([
       process.env.OPENPEACH_WASM_CLANGXX,
-      path.join(swiftToolchainBin, 'clang++'),
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'clang++')),
       '/opt/homebrew/opt/llvm/bin/clang++',
     ]) ??
     'clang++';
@@ -262,7 +272,7 @@ export function resolveNativeWasmToolchain(
     overrides?.llvmAr ??
     firstExistingPath([
       process.env.OPENPEACH_WASM_AR,
-      path.join(swiftToolchainBin, 'llvm-ar'),
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'llvm-ar')),
       '/opt/homebrew/opt/llvm/bin/llvm-ar',
     ]) ??
     'llvm-ar';
@@ -271,7 +281,7 @@ export function resolveNativeWasmToolchain(
     overrides?.wasmLd ??
     firstExistingPath([
       process.env.OPENPEACH_WASM_LD,
-      path.join(swiftToolchainBin, 'wasm-ld'),
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'wasm-ld')),
       '/opt/homebrew/opt/llvm/bin/wasm-ld',
     ]) ??
     'wasm-ld';
@@ -280,14 +290,15 @@ export function resolveNativeWasmToolchain(
     overrides?.swift ??
     firstExistingPath([
       process.env.OPENPEACH_SWIFT,
-      path.join(swiftToolchainBin, 'swift'),
+      ...swiftToolchainBins.map((binDir) => path.join(binDir, 'swift')),
     ]) ??
     'swift';
 
-  const sysroot =
-    overrides?.sysroot ??
-    firstExistingPath([process.env.OPENPEACH_WASI_SYSROOT, defaultSysroot]) ??
-    defaultSysroot;
+  const { sysroot } = resolveWasiSysroot({
+    swiftSdk,
+    targetTriple: target,
+    overrideSysroot: overrides?.sysroot,
+  });
 
   return {
     clang,
@@ -296,8 +307,8 @@ export function resolveNativeWasmToolchain(
     wasmLd,
     swift,
     sysroot,
-    swiftSdk: overrides?.swiftSdk ?? DEFAULT_SWIFT_SDK,
-    target: overrides?.target ?? DEFAULT_WASM_TARGET,
+    swiftSdk,
+    target,
   };
 }
 

@@ -458,6 +458,70 @@ function extractFirstText(node: any): string | null {
   return null;
 }
 
+function readImageDimensionsFromBytes(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24) return null;
+  // PNG signature
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
+  }
+  // JPEG SOF0/SOF1/SOF2 marker scan
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = bytes[offset + 1]!;
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+        const height = (bytes[offset + 5]! << 8) | bytes[offset + 6]!;
+        const width = (bytes[offset + 7]! << 8) | bytes[offset + 8]!;
+        return { width, height };
+      }
+      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+      } else {
+        const segLen = (bytes[offset + 2]! << 8) | bytes[offset + 3]!;
+        if (segLen < 2) break;
+        offset += 2 + segLen;
+      }
+    }
+  }
+  return null;
+}
+
+function bytesToBase64DataUrl(bytes: Uint8Array, mimeType: string): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+    binary += String.fromCharCode(...sub);
+  }
+  return `data:${mimeType};base64,${btoa(binary)}`;
+}
+
+async function fetchImageAssetWithDimensions(
+  url: string
+): Promise<{ dataUrl: string; width: number; height: number } | null> {
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) return null;
+    const buf = await resp.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const mimeType = resp.headers.get('content-type')?.split(';')[0]?.trim() || 'image/jpeg';
+    const dims = readImageDimensionsFromBytes(bytes);
+    const dataUrl = bytesToBase64DataUrl(bytes, mimeType);
+    return {
+      dataUrl,
+      width: dims?.width ?? 0,
+      height: dims?.height ?? 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchAsDataUrl(url: string): Promise<string | null> {
   try {
     const resp = await fetch(url);
@@ -692,30 +756,43 @@ export async function createBrowserLandmarksRuntime(options?: {
     landmarkById.set(lm.id, lm);
   }
 
-  // Preload all landmark images in parallel with SwiftWasm instantiation
+  // Preload all landmark images with intrinsic dimensions BEFORE SwiftWasm instantiation
+  // so synchronous `op_image_info` lookups during boot/layout resolve every image.
   const imageCache = new Map<string, string>();
+  const imageInfoCache = new Map<string, { dataUrl: string; width: number; height: number }>();
+  await Promise.all(
+    landmarks.map(async (lm) => {
+      const url = `/assets/landmarks/images/${lm.imageName}.jpg`;
+      const asset = await fetchImageAssetWithDimensions(url);
+      if (asset) {
+        imageCache.set(lm.imageName, asset.dataUrl);
+        imageCache.set(url, asset.dataUrl);
+        imageInfoCache.set(lm.imageName, asset);
+        imageInfoCache.set(url, asset);
+      }
+    })
+  );
+
   const instStartMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
       : Date.now();
 
-  const [wasmHandle] = await Promise.all([
-    instantiateSwiftWasmLandmarks({
-      wasmModule: loadedWasm.module,
-      wasmBytes: loadedWasm.module ? undefined : loadedWasm.bytes,
-      files: { 'landmarkData.json': landmarkJsonText },
-    }),
-    Promise.all(
-      landmarks.map(async (lm) => {
-        const url = `/assets/landmarks/images/${lm.imageName}.jpg`;
-        const dataUrl = await fetchAsDataUrl(url);
-        if (dataUrl) {
-          imageCache.set(lm.imageName, dataUrl);
-          imageCache.set(url, dataUrl);
-        }
-      })
-    ),
-  ]);
+  const wasmHandle = await instantiateSwiftWasmLandmarks({
+    wasmModule: loadedWasm.module,
+    wasmBytes: loadedWasm.module ? undefined : loadedWasm.bytes,
+    files: { 'landmarkData.json': landmarkJsonText },
+    resolveImageInfo: (name) => {
+      const asset = imageInfoCache.get(name);
+      if (!asset) return null;
+      return {
+        width: asset.width,
+        height: asset.height,
+        scale: 1,
+        imageBase64: asset.dataUrl,
+      };
+    },
+  });
 
   const instEndMs =
     typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -748,7 +825,192 @@ export async function createBrowserLandmarksRuntime(options?: {
     ? { sdk: 'OpenPeachSDK', app: 'Landmarks', screen: 'list', root: { type: 'view', children: [] } }
     : wasmHandle.render();
   let lastLayoutTree: any = null;
+  let lastCommitFavoritesOnly = false;
+  type InteractiveRect = { x: number; y: number; width: number; height: number; cx: number; cy: number };
+  type CommittedSceneMeta = {
+    screen: string;
+    currentScreenId: string;
+    isFavoritesOnly: boolean;
+    visibleRowCount: number;
+    rects: Record<string, InteractiveRect>;
+  };
+  let lastCommitMeta: CommittedSceneMeta | null = null;
   const interactionLog: Array<{ action: string; detail: string; screen: string; ts: number }> = [];
+
+  function toInteractiveRect(r: { x: number; y: number; width: number; height: number }): InteractiveRect {
+    return {
+      x: r.x,
+      y: r.y,
+      width: r.width,
+      height: r.height,
+      cx: r.x + r.width / 2,
+      cy: r.y + r.height / 2,
+    };
+  }
+
+  function inspectCommittedScene(tree: any): CommittedSceneMeta {
+    const rects: Record<string, InteractiveRect> = {};
+    let toggleFound = false;
+    let toggleIsOn = lastCommitFavoritesOnly;
+    let backButtonRect: InteractiveRect | null = null;
+    const textEntries: Array<{ text: string; node: any; ancestors: any[]; rect: { x: number; y: number; width: number; height: number } }> = [];
+
+    const walk = (n: any, ancestors: any[]) => {
+      if (!n || typeof n !== 'object') return;
+      if (n.style?.hidden === true) return;
+      const r = n.presentationRect || n.modelRect;
+      const children: any[] = Array.isArray(n.children) ? n.children : [];
+
+      if (typeof n.text === 'string' && n.text.length > 0 && r) {
+        textEntries.push({ text: n.text, node: n, ancestors, rect: r });
+      }
+
+      // Detect a SwiftUI Toggle row: a container holding a Text label and a sibling
+      // switch pill container with 2 children [track, thumb].
+      if (!toggleFound && children.length >= 2) {
+        const hasTextChild = children.some((c) => c?.type === 'Text' && typeof c.text === 'string' && c.text.length > 0);
+        if (hasTextChild) {
+          for (const ch of children) {
+            if (ch?.type === 'View' && Array.isArray(ch.children) && ch.children.length === 2) {
+              const switchRect = ch.presentationRect || ch.modelRect;
+              const track = ch.children[0];
+              const thumb = ch.children[1];
+              const trackRect = track?.presentationRect || track?.modelRect;
+              const thumbRect = thumb?.presentationRect || thumb?.modelRect;
+              if (
+                switchRect &&
+                track?.type === 'View' &&
+                thumb?.type === 'View' &&
+                (!Array.isArray(track.children) || track.children.length === 0) &&
+                (!Array.isArray(thumb.children) || thumb.children.length === 0) &&
+                trackRect &&
+                thumbRect &&
+                switchRect.width >= 44 &&
+                switchRect.width <= 76 &&
+                switchRect.height >= 24 &&
+                switchRect.height <= 38 &&
+                (track.style?.borderRadius ?? 0) >= 10 &&
+                (thumb.style?.borderRadius ?? 0) >= 10 &&
+                thumbRect.width > 0 &&
+                thumbRect.width < trackRect.width &&
+                thumbRect.height > 0 &&
+                thumbRect.height <= trackRect.height
+              ) {
+                toggleFound = true;
+                const thumbOffset = thumbRect.x - trackRect.x;
+                toggleIsOn = thumbOffset > (trackRect.width - thumbRect.width) / 2;
+                rects['favorites-only-switch'] = toInteractiveRect(switchRect);
+                // Prefer the enclosing row container if available
+                let rowNode = n;
+                for (let i = ancestors.length - 1; i >= 0; i--) {
+                  const anc = ancestors[i];
+                  const ar = anc?.presentationRect || anc?.modelRect;
+                  if (ar && ar.width >= 200 && ar.height >= 36 && ar.height <= 90) {
+                    rowNode = anc;
+                    break;
+                  }
+                }
+                const rr = rowNode.presentationRect || rowNode.modelRect;
+                if (rr) {
+                  rects['row-favorites-toggle'] = toInteractiveRect(rr);
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      const nextAncestors = [...ancestors, n];
+      for (const ch of children) walk(ch, nextAncestors);
+    };
+
+    walk(tree, []);
+
+    if (toggleFound) {
+      lastCommitFavoritesOnly = toggleIsOn;
+      const seenNames = new Set<string>();
+      let rowIdx = 0;
+      for (const entry of textEntries) {
+        if (!landmarkByName.has(entry.text) || seenNames.has(entry.text)) continue;
+        // Skip navigation bar titles
+        if (entry.rect.y < 140) continue;
+        seenNames.add(entry.text);
+        let rowNode = entry.node;
+        for (let i = entry.ancestors.length - 1; i >= 0; i--) {
+          const anc = entry.ancestors[i];
+          const ar = anc?.presentationRect || anc?.modelRect;
+          if (ar && ar.width >= 200 && ar.height >= 40 && ar.height <= 120) {
+            rowNode = anc;
+            break;
+          }
+        }
+        const rr = rowNode.presentationRect || rowNode.modelRect || entry.rect;
+        const interactive = toInteractiveRect(rr);
+        rects[`landmark-row-${rowIdx}`] = interactive;
+        rects[`row:${entry.text}`] = interactive;
+        rowIdx += 1;
+      }
+      const screen = toggleIsOn ? 'favorites' : 'list';
+      return {
+        screen,
+        currentScreenId: 'list',
+        isFavoritesOnly: toggleIsOn,
+        visibleRowCount: rowIdx,
+        rects,
+      };
+    }
+
+    // Detail screen: detect active landmark and navigation back button
+    let matchedLandmark: LandmarkRecord | null = null;
+    for (const entry of textEntries) {
+      if (!matchedLandmark && landmarkByName.has(entry.text)) {
+        matchedLandmark = landmarkByName.get(entry.text)!;
+      }
+      if (!backButtonRect && entry.text.startsWith('‹') && entry.rect.y < 140) {
+        const parent = entry.ancestors[entry.ancestors.length - 1];
+        const pr = parent?.presentationRect || parent?.modelRect;
+        if (pr && pr.width > 0 && pr.height > 0) {
+          backButtonRect = toInteractiveRect(pr);
+        } else if (entry.rect.width > 0) {
+          backButtonRect = toInteractiveRect({
+            x: entry.rect.x,
+            y: Math.max(0, entry.rect.y - 22),
+            width: Math.max(entry.rect.width, 44),
+            height: Math.max(entry.rect.height, 44),
+          });
+        }
+      }
+    }
+    if (backButtonRect) {
+      rects['detail-back-button'] = backButtonRect;
+    }
+    const detailId = matchedLandmark ? `detail:${matchedLandmark.id}` : 'detail';
+    return {
+      screen: detailId,
+      currentScreenId: detailId,
+      isFavoritesOnly: lastCommitFavoritesOnly,
+      visibleRowCount: 0,
+      rects,
+    };
+  }
+
+  function dispatchCommitTap(x: number, y: number): BrowserRenderResult {
+    const prevScreen = lastCommitMeta?.screen ?? 'list';
+    const t =
+      (typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now()) / 1000;
+    wasmHandle.dispatchTouch(OP_TOUCH_PHASE.BEGAN, x, y, t, 1);
+    wasmHandle.dispatchTouch(OP_TOUCH_PHASE.ENDED, x, y, t + 0.016, 1);
+    wasmHandle.runLoopTick({ timestamp: t + 0.016 });
+    const nextFrame = buildFrame(lastPayload);
+    if (nextFrame.screen !== prevScreen) {
+      scrollController.reset(0);
+      scrollY = 0;
+    }
+    return nextFrame;
+  }
 
   const nowElapsed = () =>
     (typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -901,11 +1163,17 @@ export async function createBrowserLandmarksRuntime(options?: {
     const hydrated = hydrateBrowserImages(lowered, imageCache);
     const laidOut = computeLayout(hydrated, { x: 0, y: 0, width, height }, { theme });
     lastLayoutTree = laidOut;
+    const commitMeta = wasmHandle.hasCommitChannel() ? inspectCommittedScene(laidOut) : null;
+    lastCommitMeta = commitMeta;
+    const resolvedScreen = commitMeta ? commitMeta.screen : payload.screen || 'list';
+    const resolvedFavorites = commitMeta ? commitMeta.isFavoritesOnly : wasmHandle.isFavoritesOnly();
+    const resolvedScreenId = commitMeta ? commitMeta.currentScreenId : wasmHandle.currentScreenId();
+    const resolvedRowCount = commitMeta ? commitMeta.visibleRowCount : countVisibleRows(laidOut);
     const accessibilityTree = buildAccessibilityTree(laidOut);
     const sceneHash = hashString(
       JSON.stringify({
-        screen: payload.screen,
-        fav: wasmHandle.isFavoritesOnly(),
+        screen: resolvedScreen,
+        fav: resolvedFavorites,
         scrollY,
         colorScheme: theme.colorScheme,
         dynamicTypeScale: theme.dynamicTypeScale,
@@ -920,17 +1188,17 @@ export async function createBrowserLandmarksRuntime(options?: {
 
     return {
       target: 'landmarks-wasm',
-      screen: payload.screen || 'list',
+      screen: resolvedScreen,
       scene: laidOut,
       accessibilityTree,
       frameNumber,
       sceneHash,
       state: {
         runtime: 'swift-6.4.3-wasm-browser',
-        screen: payload.screen || 'list',
-        isFavoritesOnly: wasmHandle.isFavoritesOnly(),
-        currentScreenId: wasmHandle.currentScreenId(),
-        visibleRowCount: countVisibleRows(laidOut),
+        screen: resolvedScreen,
+        isFavoritesOnly: resolvedFavorites,
+        currentScreenId: resolvedScreenId,
+        visibleRowCount: resolvedRowCount,
         scrollY,
         theme: { ...theme },
         bootTelemetry: { ...bootTelemetry },
@@ -940,6 +1208,9 @@ export async function createBrowserLandmarksRuntime(options?: {
   }
 
   function countVisibleRows(tree: any): number {
+    if (wasmHandle.hasCommitChannel()) {
+      return inspectCommittedScene(tree).visibleRowCount;
+    }
     let count = 0;
     const walk = (n: any) => {
       if (!n) return;
@@ -956,6 +1227,9 @@ export async function createBrowserLandmarksRuntime(options?: {
 
   function getInteractiveRects() {
     if (!lastLayoutTree) return {};
+    if (wasmHandle.hasCommitChannel()) {
+      return { ...(lastCommitMeta ?? inspectCommittedScene(lastLayoutTree)).rects };
+    }
     const rects: Record<string, { x: number; y: number; width: number; height: number; cx: number; cy: number }> = {};
     const walk = (n: any) => {
       if (!n) return;
@@ -1007,14 +1281,31 @@ export async function createBrowserLandmarksRuntime(options?: {
         colorScheme: next.colorScheme ?? theme.colorScheme,
         dynamicTypeScale: next.dynamicTypeScale ?? theme.dynamicTypeScale,
       });
+      if (wasmHandle.hasCommitChannel()) {
+        wasmHandle.setScreenConfig({ colorScheme: theme.colorScheme });
+        wasmHandle.runLoopTick();
+      }
       return buildFrame(lastPayload);
     },
     render(): BrowserRenderResult {
-      return buildFrame(wasmHandle.render());
+      return wasmHandle.hasCommitChannel()
+        ? buildFrame(lastPayload)
+        : buildFrame(wasmHandle.render());
     },
     toggleFavorites(): BrowserRenderResult {
       scrollController.reset(0);
       scrollY = 0;
+      if (wasmHandle.hasCommitChannel()) {
+        const sw = getInteractiveRects()['favorites-only-switch'];
+        const res = sw ? dispatchCommitTap(sw.cx, sw.cy) : buildFrame(lastPayload);
+        interactionLog.push({
+          action: 'toggleFavorites',
+          detail: `isFavoritesOnly=${res.state.isFavoritesOnly}`,
+          screen: res.screen,
+          ts: Date.now(),
+        });
+        return res;
+      }
       const payload = wasmHandle.toggleFavorites();
       interactionLog.push({
         action: 'toggleFavorites',
@@ -1027,8 +1318,19 @@ export async function createBrowserLandmarksRuntime(options?: {
     selectLandmark(id: number): BrowserRenderResult {
       scrollController.reset(0);
       scrollY = 0;
-      const payload = wasmHandle.selectLandmark(id);
       const lm = landmarkById.get(id);
+      if (wasmHandle.hasCommitChannel()) {
+        const rowRect = lm ? getInteractiveRects()[`row:${lm.name}`] : undefined;
+        const res = rowRect ? dispatchCommitTap(rowRect.cx, rowRect.cy) : buildFrame(lastPayload);
+        interactionLog.push({
+          action: 'selectLandmark',
+          detail: `${id} (${lm?.name ?? 'unknown'})`,
+          screen: res.screen,
+          ts: Date.now(),
+        });
+        return res;
+      }
+      const payload = wasmHandle.selectLandmark(id);
       interactionLog.push({
         action: 'selectLandmark',
         detail: `${id} (${lm?.name ?? 'unknown'})`,
@@ -1040,6 +1342,17 @@ export async function createBrowserLandmarksRuntime(options?: {
     navigateBack(): BrowserRenderResult {
       scrollController.reset(0);
       scrollY = 0;
+      if (wasmHandle.hasCommitChannel()) {
+        const backRect = getInteractiveRects()['detail-back-button'];
+        const res = backRect ? dispatchCommitTap(backRect.cx, backRect.cy) : buildFrame(lastPayload);
+        interactionLog.push({
+          action: 'navigateBack',
+          detail: 'popDetail',
+          screen: res.screen,
+          ts: Date.now(),
+        });
+        return res;
+      }
       const payload = wasmHandle.navigateBack();
       interactionLog.push({
         action: 'navigateBack',
@@ -1112,6 +1425,24 @@ export async function createBrowserLandmarksRuntime(options?: {
     },
     handleTap(x: number, y: number): BrowserRenderResult | null {
       if (!lastLayoutTree) return null;
+      if (wasmHandle.hasCommitChannel()) {
+        if (scrollController.isCoasting() || isArrestedTapFresh()) {
+          if (scrollController.isCoasting()) {
+            const st = scrollController.arrest();
+            scrollY = st.offset;
+          }
+          arrestedCoastingTap = false;
+          return null;
+        }
+        const res = dispatchCommitTap(x, y);
+        interactionLog.push({
+          action: 'tap',
+          detail: `(${Math.round(x)}, ${Math.round(y)})`,
+          screen: res.screen,
+          ts: Date.now(),
+        });
+        return res;
+      }
       const hits = collectHitPath(lastLayoutTree, x, y);
       // Inspect deepest hit first
       for (let i = hits.length - 1; i >= 0; i--) {
@@ -1170,20 +1501,27 @@ export async function createBrowserLandmarksRuntime(options?: {
       width = activePreset.width;
       height = activePreset.height;
       scrollController.setBounds(scrollController.getState().maxScroll, height);
+      if (wasmHandle.hasCommitChannel()) {
+        wasmHandle.setScreenConfig({ device: activePreset });
+        wasmHandle.runLoopTick();
+      }
       return buildFrame(lastPayload);
     },
     getDevice(): DevicePreset {
       return activePreset;
     },
     getState() {
+      const meta = wasmHandle.hasCommitChannel()
+        ? lastCommitMeta ?? (lastLayoutTree ? inspectCommittedScene(lastLayoutTree) : null)
+        : null;
       return {
         runtime: 'swift-6.4.3-wasm-browser',
         device: activePreset.id,
         safeArea: activePreset.safeArea,
-        screen: lastPayload.screen || 'list',
-        isFavoritesOnly: wasmHandle.isFavoritesOnly(),
-        currentScreenId: wasmHandle.currentScreenId(),
-        visibleRowCount: lastLayoutTree ? countVisibleRows(lastLayoutTree) : 0,
+        screen: meta ? meta.screen : lastPayload.screen || 'list',
+        isFavoritesOnly: meta ? meta.isFavoritesOnly : wasmHandle.isFavoritesOnly(),
+        currentScreenId: meta ? meta.currentScreenId : wasmHandle.currentScreenId(),
+        visibleRowCount: meta ? meta.visibleRowCount : lastLayoutTree ? countVisibleRows(lastLayoutTree) : 0,
         scrollY,
         interactionLog: interactionLog.slice(-12),
       };

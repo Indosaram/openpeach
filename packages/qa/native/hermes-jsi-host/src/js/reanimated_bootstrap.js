@@ -7,6 +7,9 @@
   const keyboardListeners = new Map();
   const featureFlags = new Map();
   const viewStyles = new Map();
+  const removableNodes = new Set();
+  const exitingTags = new Map();
+  const layoutAnimationBatches = [];
   let cssEventHandler = null;
 
   function unimplemented(method) {
@@ -61,14 +64,26 @@
       recordCall('reanimated', 'ReanimatedProxy', 'setViewStyle', true, String(tag));
       viewStyles.set(tag, style);
     },
-    configureLayoutAnimationBatch() { unimplemented('configureLayoutAnimationBatch'); },
-    setShouldAnimateExitingForTag() { unimplemented('setShouldAnimateExitingForTag'); },
+    configureLayoutAnimationBatch(batch) {
+      recordCall('reanimated', 'ReanimatedProxy', 'configureLayoutAnimationBatch', true, '');
+      layoutAnimationBatches.push(batch);
+    },
+    setShouldAnimateExitingForTag(tag, shouldAnimate) {
+      recordCall('reanimated', 'ReanimatedProxy', 'setShouldAnimateExitingForTag', true, String(tag) + '=' + Boolean(shouldAnimate));
+      exitingTags.set(tag, Boolean(shouldAnimate));
+    },
     setCSSEventHandler(handler) {
       recordCall('reanimated', 'ReanimatedProxy', 'setCSSEventHandler', true, typeof handler);
       cssEventHandler = handler;
     },
-    markNodeAsRemovable() { unimplemented('markNodeAsRemovable'); },
-    unmarkNodeAsRemovable() { unimplemented('unmarkNodeAsRemovable'); },
+    markNodeAsRemovable(shadowNodeWrapper) {
+      recordCall('reanimated', 'ReanimatedProxy', 'markNodeAsRemovable', true, '');
+      removableNodes.add(shadowNodeWrapper);
+    },
+    unmarkNodeAsRemovable(tag) {
+      recordCall('reanimated', 'ReanimatedProxy', 'unmarkNodeAsRemovable', true, String(tag));
+      removableNodes.delete(tag);
+    },
     registerCSSKeyframes() { unimplemented('registerCSSKeyframes'); },
     unregisterCSSKeyframes() { unimplemented('unregisterCSSKeyframes'); },
     applyCSSAnimations() { unimplemented('applyCSSAnimations'); },

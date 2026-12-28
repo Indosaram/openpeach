@@ -3405,7 +3405,7 @@ export function hitTest(
   y: number,
   interactiveOnly = true
 ): LayoutNode | null {
-  if (!node || (node.presentationTransform?.opacity ?? 1) <= 0.01) {
+  if (!node || node.style?.hidden === true || (node.presentationTransform?.opacity ?? 1) <= 0.01) {
     return null;
   }
 
@@ -3489,6 +3489,7 @@ export interface AccessibilitySourceNode extends PresentedNodeLike {
   placeholder?: string;
   accessibilityRole?: string;
   accessibilityLabel?: string;
+  style?: { hidden?: boolean };
   focused?: boolean;
   onPress?: unknown;
   onChangeText?: unknown;
@@ -3505,7 +3506,7 @@ function buildAccessibilityNode(
   node: AccessibilitySourceNode | null,
   parentMatrix: AffineMatrix2D | null
 ): AccessibilityNode | null {
-  if (!node) return null;
+  if (!node || (node.style as { hidden?: boolean } | undefined)?.hidden === true) return null;
   const vis = getVisualRectWithAncestors(node, parentMatrix);
   const childMatrix = composeNodeTransform(node, parentMatrix);
   const role = node.accessibilityRole ?? inferRole(node.type);

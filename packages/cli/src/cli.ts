@@ -146,20 +146,20 @@ const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIM
 
 Usage:
   openpeach open <file.ipa|dir.app> [--port 4173] [--device <preset>] [--headless] [--screenshot <file.png>] [--json] Open an unencrypted .ipa or .app bundle directly (live Simulator via ARM64 repack, or Browser Studio for RN/WebView)
-  openpeach run <dir|file.ipa> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
+  openpeach run <dir|file.ipa> [--port 4173] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
   openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--embedded off|auto|force] Build self-contained static browser export (zero /ws server)
   openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] [--update-manifest] Serve static preview under /previews/<id>/ and optionally update previews.json
   openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--update-manifest] [--dry-run] Upload static preview via pure-Bun AWS SigV4
-  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
+  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force] [--embedded off|auto|force] Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
-  openpeach test [<file.ipa>] [--device iphone-17-pro|ipad-pro-11|pixel-9] [--out <dir>] [--screenshot <file.png>] [--mode auto|skia|webview|simulator|device|audit] [--json] Run deterministic headless QA replay or test an arbitrary .ipa archive
+  openpeach test [<file.ipa>] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9] [--out <dir>] [--screenshot <file.png>] [--mode auto|skia|webview|simulator|device|audit] [--json] Run deterministic headless QA replay or test an arbitrary .ipa archive
   openpeach daemon <start|stop|status|install|uninstall> [--port 4791] [--foreground]   Manage localhost Browser Studio multi-project bridge daemon
   openpeach init-ci [--provider xenoci|byo|github-macos] [--out <path>] [--publish-preview] [--release-ipa] Generate 2-tier GitHub Actions CI workflow (Zero-VM + Native iOS)
   openpeach verify [dir] --native [--backend auto|local|remote|xenoci] [--remote <url>] Run on-demand native simulator verification (Local Mac, XenoCI, or BYO Remote Mac)
   openpeach worker --token <secret> [--port 4789] [--host 127.0.0.1] [--allow-origin <origin>] Start BYO Remote Mac native verification worker daemon
-  openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
+  openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
-  openpeach inspect [<file.ipa>] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9] [--json]
+  openpeach inspect [<file.ipa>] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9] [--json]
   openpeach describe [--ipa <file.ipa>] [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>] [--json] Print compact accessibility + layout tree
   openpeach do <tap|type|scroll> <target> [--value <text>] [--ipa <file.ipa>] [--target ...] [--project <dir>] [--device <preset>] [--json] Execute semantic action on live SceneTree
   openpeach screenshot [--ipa <file.ipa>] [--out <file.png>] [--target ...] [--project <dir>] [--device <preset>] [--base64] Render PNG frame via Skia/CanvasKit or WebView
@@ -201,7 +201,7 @@ function isLiveAdapterRunContext(
 }
 
 const RUN_USAGE =
-  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force]';
+  'Usage: openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force]';
 
 const VALID_TARGETS: readonly TargetPlatform[] = [
   'demo',

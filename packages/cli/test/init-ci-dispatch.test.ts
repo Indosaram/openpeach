@@ -60,7 +60,7 @@ describe('openpeach init-ci — workflow_dispatch inputs & --publish-preview', (
     const inputs = parsed.on.workflow_dispatch.inputs;
     expect(inputs.device.type).toBe('choice');
     expect(inputs.device.default).toBe('iphone-17-pro');
-    expect(inputs.device.options).toEqual(['iphone-17-pro', 'ipad-pro-11', 'pixel-9']);
+    expect(inputs.device.options).toEqual(['iphone-17-pro', 'iphone-12-pro', 'ipad-pro-11', 'pixel-9']);
 
     expect(inputs.backend.type).toBe('choice');
     expect(inputs.backend.default).toBe('auto');
