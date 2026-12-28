@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createZipArchive } from '../ipa-loader';
-import { runIpaTest } from '../ipa-runner';
+import {
+  createIpaInteractiveSession,
+  discoverConnectedIosDevices,
+  runIpaTest,
+} from '../ipa-runner';
 
 function makeXmlPlist(fields: Record<string, string>): string {
   const body = Object.entries(fields)
@@ -137,6 +141,100 @@ describe('ipa-runner: universal execution modes', () => {
       expect(report.executionMode).toBe('bundle-audit-preview');
       expect(report.screenshotBytes).toBeGreaterThan(2000);
       expect(fs.existsSync(shotPath)).toBe(true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('executes a Metro __d/__r formatted main.jsbundle .ipa in rn-jsbundle-skia mode', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-ipa-metro-'));
+    try {
+      const metroBundle = `
+        __d(function(g, r, iDefault, iAll, module, exports, depMap) {
+          const React = r(depMap[0]);
+          const RN = r(depMap[1]);
+          module.exports = function MetroApp() {
+            return React.createElement(
+              RN.View,
+              { style: { flex: 1, backgroundColor: '#0F172A', padding: 24 } },
+              React.createElement(RN.Text, { style: { color: '#FFFFFF', fontSize: 24 } }, 'Metro Bundle OK')
+            );
+          };
+        }, 1, ['react', 'react-native']);
+        __d(function(g, r, iDefault, iAll, module, exports, depMap) {
+          const RN = r(depMap[0]);
+          const App = r(depMap[1]);
+          RN.AppRegistry.registerComponent('MetroDemo', () => App);
+        }, 0, ['react-native', 1]);
+        __r(0);
+      `;
+      const ipaPath = path.join(dir, 'MetroDemo.ipa');
+      fs.writeFileSync(
+        ipaPath,
+        createZipArchive({
+          'Payload/MetroDemo.app/Info.plist': makeXmlPlist({
+            CFBundleIdentifier: 'com.openpeach.metrodemo',
+            CFBundleDisplayName: 'Metro Demo',
+          }),
+          'Payload/MetroDemo.app/main.jsbundle': metroBundle,
+        })
+      );
+
+      const report = await runIpaTest(ipaPath, { scale: 1 });
+      expect(report.passed).toBe(true);
+      expect(report.executionMode).toBe('rn-jsbundle-skia');
+      expect(report.checks.some((c) => c.id === 'rn_bundle_eval' && c.detail.includes('format=metro'))).toBe(true);
+      expect(report.nodeCount).toBeGreaterThan(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('createIpaInteractiveSession supports interactive describe & tap and cleans up', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-ipa-interactive-'));
+    try {
+      const jsBundle = `
+        const React = require('react');
+        const { View, Text, TouchableOpacity, AppRegistry } = require('react-native');
+        function CounterIpa() {
+          const [count, setCount] = React.useState(0);
+          return React.createElement(
+            View,
+            { style: { flex: 1, backgroundColor: '#FFFFFF', padding: 40 } },
+            React.createElement(Text, { testID: 'count-text', style: { fontSize: 24, color: '#000' } }, 'Count: ' + count),
+            React.createElement(
+              TouchableOpacity,
+              { testID: 'inc-btn', onPress: () => setCount(count + 1), style: { padding: 16, backgroundColor: '#007AFF' } },
+              React.createElement(Text, { style: { color: '#FFF', fontSize: 18 } }, 'Increment')
+            )
+          );
+        }
+        AppRegistry.registerComponent('CounterIpa', () => CounterIpa);
+      `;
+      const ipaPath = path.join(dir, 'CounterIpa.ipa');
+      fs.writeFileSync(
+        ipaPath,
+        createZipArchive({
+          'Payload/CounterIpa.app/Info.plist': makeXmlPlist({
+            CFBundleIdentifier: 'com.openpeach.counteripa',
+            CFBundleDisplayName: 'Counter IPA',
+          }),
+          'Payload/CounterIpa.app/main.jsbundle': jsBundle,
+        })
+      );
+
+      const session = await createIpaInteractiveSession(ipaPath);
+      try {
+        expect(session.executionMode).toBe('rn-jsbundle-skia');
+        const beforeHash = session.loop.computeSceneHash();
+        await session.detox.element(session.detox.by.id('inc-btn')).tap();
+        expect(session.loop.frameNumber).toBeGreaterThan(0);
+        expect(beforeHash.length).toBeGreaterThan(0);
+      } finally {
+        session.cleanup();
+      }
+
+      expect(Array.isArray(discoverConnectedIosDevices())).toBe(true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

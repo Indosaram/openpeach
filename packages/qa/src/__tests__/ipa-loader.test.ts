@@ -2,13 +2,16 @@ import { describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import {
   IpaSecurityError,
   IpaValidationError,
   createZipArchive,
+  decrushCgbiPng,
   extractAndInspectIpa,
   inspectIpa,
   inspectMachOBuffer,
+  parseHermesBytecodeHeader,
   parsePlistBuffer,
 } from '../ipa-loader';
 
@@ -278,5 +281,52 @@ describe('ipa-loader: Info.plist, Mach-O, and framework detection', () => {
       )
     );
     expect(parsed.CFBundleDisplayName).toBe('Tom & Jerry <iOS>');
+  });
+
+  test('parses Hermes .hbc bytecode header metadata', () => {
+    const hbc = Buffer.alloc(80);
+    Buffer.from([0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f]).copy(hbc, 0);
+    hbc.writeUInt32LE(96, 8); // version 96
+    hbc.writeUInt32LE(4096, 32); // fileLength
+    hbc.writeUInt32LE(42, 40); // functionCount
+    hbc.writeUInt32LE(310, 52); // stringCount
+    hbc.writeUInt32LE(12, 72); // cjsModuleCount
+
+    const info = parseHermesBytecodeHeader(hbc);
+    expect(info).not.toBeNull();
+    expect(info?.version).toBe(96);
+    expect(info?.fileLength).toBe(4096);
+    expect(info?.functionCount).toBe(42);
+    expect(info?.stringCount).toBe(310);
+    expect(info?.cjsModuleCount).toBe(12);
+  });
+
+  test('decrushes Apple CgBI PNG into standard RGBA PNG', () => {
+    // Build a 1x1 CgBI PNG with BGRA pixel (B=0x11, G=0x22, R=0x33, A=0xFF)
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const chunk = (type: string, data: Buffer) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([len, Buffer.from(type, 'ascii'), data, Buffer.alloc(4)]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(1, 0);
+    ihdr.writeUInt32BE(1, 4);
+    ihdr[8] = 8; // 8-bit
+    ihdr[9] = 6; // RGBA
+    const rawScanline = Buffer.from([0, 0x11, 0x22, 0x33, 0xff]); // filter=0, B, G, R, A
+    const rawDeflated = zlib.deflateRawSync(rawScanline);
+    const cgbiPng = Buffer.concat([
+      sig,
+      chunk('CgBI', Buffer.from([0x50, 0x00, 0x20, 0x06])),
+      chunk('IHDR', ihdr),
+      chunk('IDAT', rawDeflated),
+      chunk('IEND', Buffer.alloc(0)),
+    ]);
+
+    const decrushed = decrushCgbiPng(cgbiPng);
+    expect(decrushed).not.toBeNull();
+    // First chunk after signature must now be IHDR, not CgBI
+    expect(decrushed!.subarray(12, 16).toString('ascii')).toBe('IHDR');
   });
 });

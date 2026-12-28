@@ -127,6 +127,23 @@ export type IpaFrameworkKind =
 
 export type RnBundleFormat = 'plain-js' | 'hermes-bytecode' | 'none';
 
+export interface HermesBytecodeInfo {
+  version: number;
+  sourceHash: string;
+  fileLength: number;
+  functionCount: number;
+  stringCount: number;
+  cjsModuleCount: number;
+}
+
+export interface AssetsCarInfo {
+  fileSizeBytes: number;
+  isValidBomStore: boolean;
+  assetCount: number;
+  sampleAssetNames: string[];
+  inspectedWithAssetUtil: boolean;
+}
+
 export interface IpaMetadata {
   bundleId: string | null;
   bundleName: string | null;
@@ -148,6 +165,7 @@ export interface IpaPayloadInfo {
   frameworkSignals: string[];
   rnJsBundlePath: string | null;
   rnBundleFormat: RnBundleFormat;
+  hermesInfo: HermesBytecodeInfo | null;
   webBundleDir: string | null;
   webEntryHtmlPath: string | null;
   capacitorConfigPath: string | null;
@@ -155,6 +173,7 @@ export interface IpaPayloadInfo {
   appIcons: string[];
   launchStoryboardPath: string | null;
   hasAssetsCar: boolean;
+  assetsCarInfo: AssetsCarInfo | null;
   hasCodeSignature: boolean;
   hasMobileProvision: boolean;
   embeddedFrameworks: string[];
@@ -1039,18 +1058,247 @@ export function inspectMachOBuffer(buf: Buffer, executablePath: string): MachOIn
 
 const HERMES_MAGIC = Buffer.from([0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f]);
 
-function detectRnBundleFormat(jsBundlePath: string): RnBundleFormat {
+/**
+ * Parses the Hermes `.hbc` bytecode header (v74..v96+).
+ */
+export function parseHermesBytecodeHeader(buf: Buffer): HermesBytecodeInfo | null {
+  if (buf.length < 76 || !buf.subarray(0, 8).equals(HERMES_MAGIC)) {
+    return null;
+  }
+  const version = buf.readUInt32LE(8);
+  const sourceHash = buf.subarray(12, 32).toString('hex');
+  const fileLength = buf.readUInt32LE(32);
+  const functionCount = buf.readUInt32LE(40);
+  const stringCount = buf.readUInt32LE(52);
+  const cjsModuleCount = buf.readUInt32LE(72);
+  return {
+    version,
+    sourceHash,
+    fileLength,
+    functionCount,
+    stringCount,
+    cjsModuleCount,
+  };
+}
+
+/**
+ * Converts an Apple CgBI-crushed PNG (common in Xcode `.ipa` `AppIcon*.png`) into a
+ * standard RGBA/RGB PNG readable by CanvasKit/Skia and all standard PNG decoders.
+ * Standard PNGs are returned unchanged; non-PNG buffers return null.
+ */
+export function decrushCgbiPng(buf: Buffer): Buffer | null {
+  const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) {
+    return null;
+  }
+  const firstType = buf.subarray(12, 16).toString('ascii');
+  if (firstType !== 'CgBI') {
+    return buf;
+  }
+
+  let cursor = 8;
+  let ihdrData: Buffer | null = null;
+  const idatChunks: Buffer[] = [];
+
+  while (cursor + 12 <= buf.length) {
+    const length = buf.readUInt32BE(cursor);
+    const type = buf.subarray(cursor + 4, cursor + 8).toString('ascii');
+    const dataStart = cursor + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > buf.length) break;
+    const data = buf.subarray(dataStart, dataEnd);
+    if (type === 'IHDR') {
+      ihdrData = Buffer.from(data);
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    cursor = dataEnd + 4;
+  }
+
+  if (!ihdrData || ihdrData.length < 13 || idatChunks.length === 0) {
+    return null;
+  }
+
+  const width = ihdrData.readUInt32BE(0);
+  const height = ihdrData.readUInt32BE(4);
+  const bitDepth = ihdrData[8]!;
+  const colorType = ihdrData[9]!;
+  if (bitDepth !== 8 || (colorType !== 6 && colorType !== 2)) {
+    return null;
+  }
+
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  let inflated: Buffer;
+  try {
+    inflated = zlib.inflateRawSync(Buffer.concat(idatChunks));
+  } catch {
+    return null;
+  }
+  if (inflated.length < height * (1 + stride)) {
+    return null;
+  }
+
+  // Unfilter PNG scanlines (0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth)
+  const raw = Buffer.alloc(height * stride);
+  const paeth = (a: number, b: number, c: number): number => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+  };
+
+  for (let y = 0; y < height; y++) {
+    const filter = inflated[y * (1 + stride)]!;
+    const srcRow = y * (1 + stride) + 1;
+    const dstRow = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const filt = inflated[srcRow + x]!;
+      const left = x >= bpp ? raw[dstRow + x - bpp]! : 0;
+      const up = y > 0 ? raw[dstRow - stride + x]! : 0;
+      const upLeft = y > 0 && x >= bpp ? raw[dstRow - stride + x - bpp]! : 0;
+      let val = filt;
+      if (filter === 1) val = (filt + left) & 0xff;
+      else if (filter === 2) val = (filt + up) & 0xff;
+      else if (filter === 3) val = (filt + ((left + up) >>> 1)) & 0xff;
+      else if (filter === 4) val = (filt + paeth(left, up, upLeft)) & 0xff;
+      raw[dstRow + x] = val;
+    }
+  }
+
+  // Convert BGRA (premultiplied) -> RGBA (straight), or BGR -> RGB, with filter byte 0 per row
+  const outScanlines = Buffer.alloc(height * (1 + stride));
+  for (let y = 0; y < height; y++) {
+    outScanlines[y * (1 + stride)] = 0;
+    const srcRow = y * stride;
+    const dstRow = y * (1 + stride) + 1;
+    for (let x = 0; x < width; x++) {
+      const si = srcRow + x * bpp;
+      const di = dstRow + x * bpp;
+      const b = raw[si]!;
+      const g = raw[si + 1]!;
+      const r = raw[si + 2]!;
+      if (bpp === 4) {
+        const a = raw[si + 3]!;
+        if (a === 0) {
+          outScanlines[di] = 0;
+          outScanlines[di + 1] = 0;
+          outScanlines[di + 2] = 0;
+          outScanlines[di + 3] = 0;
+        } else if (a === 255) {
+          outScanlines[di] = r;
+          outScanlines[di + 1] = g;
+          outScanlines[di + 2] = b;
+          outScanlines[di + 3] = 255;
+        } else {
+          outScanlines[di] = Math.min(255, Math.round((r * 255) / a));
+          outScanlines[di + 1] = Math.min(255, Math.round((g * 255) / a));
+          outScanlines[di + 2] = Math.min(255, Math.round((b * 255) / a));
+          outScanlines[di + 3] = a;
+        }
+      } else {
+        outScanlines[di] = r;
+        outScanlines[di + 1] = g;
+        outScanlines[di + 2] = b;
+      }
+    }
+  }
+
+  const makeChunk = (type: string, data: Buffer): Buffer => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  };
+
+  const recompressed = zlib.deflateSync(outScanlines);
+  return Buffer.concat([
+    PNG_SIG,
+    makeChunk('IHDR', ihdrData),
+    makeChunk('IDAT', recompressed),
+    makeChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/**
+ * Inspects an Apple `Assets.car` compiled asset catalog (BOMStore header check +
+ * optional `assetutil --info` rendition listing on macOS).
+ */
+export function inspectAssetsCar(assetsCarPath: string): AssetsCarInfo | null {
+  if (!fs.existsSync(assetsCarPath) || !fs.statSync(assetsCarPath).isFile()) {
+    return null;
+  }
+  const stat = fs.statSync(assetsCarPath);
+  const fd = fs.openSync(assetsCarPath, 'r');
+  const head = Buffer.alloc(8);
+  const n = fs.readSync(fd, head, 0, 8, 0);
+  fs.closeSync(fd);
+  const isValidBomStore = n === 8 && head.toString('ascii') === 'BOMStore';
+
+  let assetCount = 0;
+  const sampleAssetNames: string[] = [];
+  let inspectedWithAssetUtil = false;
+
+  if (process.platform === 'darwin' && isValidBomStore) {
+    try {
+      const proc = Bun.spawnSync(['/usr/bin/assetutil', '--info', assetsCarPath], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 8000,
+      });
+      if (proc.exitCode === 0 && proc.stdout) {
+        const parsed = JSON.parse(Buffer.from(proc.stdout).toString('utf8'));
+        if (Array.isArray(parsed)) {
+          inspectedWithAssetUtil = true;
+          const names = new Set<string>();
+          for (const item of parsed) {
+            if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).Name === 'string') {
+              assetCount += 1;
+              names.add((item as Record<string, unknown>).Name as string);
+            }
+          }
+          sampleAssetNames.push(...Array.from(names).slice(0, 20));
+        }
+      }
+    } catch {
+      // assetutil optional
+    }
+  }
+
+  return {
+    fileSizeBytes: stat.size,
+    isValidBomStore,
+    assetCount,
+    sampleAssetNames,
+    inspectedWithAssetUtil,
+  };
+}
+
+function detectRnBundleFormat(jsBundlePath: string): {
+  format: RnBundleFormat;
+  hermesInfo: HermesBytecodeInfo | null;
+} {
   try {
     const fd = fs.openSync(jsBundlePath, 'r');
-    const head = Buffer.alloc(8);
-    const bytesRead = fs.readSync(fd, head, 0, 8, 0);
+    const head = Buffer.alloc(80);
+    const bytesRead = fs.readSync(fd, head, 0, 80, 0);
     fs.closeSync(fd);
-    if (bytesRead >= 8 && head.equals(HERMES_MAGIC)) {
-      return 'hermes-bytecode';
+    if (bytesRead >= 8 && head.subarray(0, 8).equals(HERMES_MAGIC)) {
+      return {
+        format: 'hermes-bytecode',
+        hermesInfo: parseHermesBytecodeHeader(head.subarray(0, bytesRead)),
+      };
     }
-    return 'plain-js';
+    return { format: 'plain-js', hermesInfo: null };
   } catch {
-    return 'none';
+    return { format: 'none', hermesInfo: null };
   }
 }
 
@@ -1101,7 +1349,9 @@ function detectPayload(
   const embeddedFrameworks = listEmbeddedFrameworks(appBundleDir);
   const appIcons = findAppIcons(appBundleDir);
   const launchStoryboardPath = findLaunchStoryboard(appBundleDir, metadata.launchStoryboardName);
-  const hasAssetsCar = fs.existsSync(path.join(appBundleDir, 'Assets.car'));
+  const assetsCarPath = path.join(appBundleDir, 'Assets.car');
+  const hasAssetsCar = fs.existsSync(assetsCarPath);
+  const assetsCarInfo = hasAssetsCar ? inspectAssetsCar(assetsCarPath) : null;
   const hasCodeSignature = fs.existsSync(path.join(appBundleDir, '_CodeSignature'));
   const hasMobileProvision = fs.existsSync(path.join(appBundleDir, 'embedded.mobileprovision'));
 
@@ -1113,7 +1363,11 @@ function detectPayload(
     const otherBundle = rootFiles.find((f) => f.endsWith('.jsbundle'));
     if (otherBundle) rnJsBundlePath = path.join(appBundleDir, otherBundle);
   }
-  const rnBundleFormat: RnBundleFormat = rnJsBundlePath ? detectRnBundleFormat(rnJsBundlePath) : 'none';
+  const rnBundleProbe = rnJsBundlePath
+    ? detectRnBundleFormat(rnJsBundlePath)
+    : { format: 'none' as RnBundleFormat, hermesInfo: null };
+  const rnBundleFormat = rnBundleProbe.format;
+  const hermesInfo = rnBundleProbe.hermesInfo;
 
   // 2. Capacitor / Cordova
   const capPublicDir = path.join(appBundleDir, 'public');
@@ -1209,6 +1463,7 @@ function detectPayload(
     frameworkSignals: signals,
     rnJsBundlePath,
     rnBundleFormat,
+    hermesInfo,
     webBundleDir,
     webEntryHtmlPath,
     capacitorConfigPath,
@@ -1216,6 +1471,7 @@ function detectPayload(
     appIcons,
     launchStoryboardPath,
     hasAssetsCar,
+    assetsCarInfo,
     hasCodeSignature,
     hasMobileProvision,
     embeddedFrameworks,

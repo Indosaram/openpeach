@@ -145,13 +145,13 @@ const RUNTIME_ENGINE = detectRuntimeEngine();
 const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIME_ENGINE.mode})
 
 Usage:
-  openpeach run <dir> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, or Android/Compose project and launch live simulator with HMR
+  openpeach run <dir|file.ipa> [--port 4173] [--no-hmr] [--device iphone-17-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
   openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--embedded off|auto|force] Build self-contained static browser export (zero /ws server)
   openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] [--update-manifest] Serve static preview under /previews/<id>/ and optionally update previews.json
   openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--update-manifest] [--dry-run] Upload static preview via pure-Bun AWS SigV4
   openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force] [--embedded off|auto|force] Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
-  openpeach test [<file.ipa>] [--device iphone-17-pro|ipad-pro-11|pixel-9] [--out <dir>] [--screenshot <file.png>] [--mode auto|skia|webview|simulator|audit] [--json] Run deterministic headless QA replay or test an arbitrary .ipa archive
+  openpeach test [<file.ipa>] [--device iphone-17-pro|ipad-pro-11|pixel-9] [--out <dir>] [--screenshot <file.png>] [--mode auto|skia|webview|simulator|device|audit] [--json] Run deterministic headless QA replay or test an arbitrary .ipa archive
   openpeach daemon <start|stop|status|install|uninstall> [--port 4791] [--foreground]   Manage localhost Browser Studio multi-project bridge daemon
   openpeach init-ci [--provider xenoci|byo|github-macos] [--out <path>] [--publish-preview] [--release-ipa] Generate 2-tier GitHub Actions CI workflow (Zero-VM + Native iOS)
   openpeach verify [dir] --native [--backend auto|local|remote|xenoci] [--remote <url>] Run on-demand native simulator verification (Local Mac, XenoCI, or BYO Remote Mac)
@@ -159,8 +159,8 @@ Usage:
   openpeach record [--out /tmp/s.oprec] [--device iphone-17-pro|ipad-pro-11|pixel-9]    Record session into compact .oprec JSONL
   openpeach replay <file.oprec>                                                         Replay .oprec and verify Go-Live Resume
   openpeach inspect [<file.ipa>] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|ipad-pro-11|pixel-9] [--json]
-  openpeach describe [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>] [--json] Print compact accessibility + layout tree
-  openpeach do <tap|type|scroll> <target> [--value <text>] [--target ...] [--project <dir>] [--device <preset>] [--json] Execute semantic action on live SceneTree
+  openpeach describe [--ipa <file.ipa>] [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>] [--json] Print compact accessibility + layout tree
+  openpeach do <tap|type|scroll> <target> [--value <text>] [--ipa <file.ipa>] [--target ...] [--project <dir>] [--device <preset>] [--json] Execute semantic action on live SceneTree
   openpeach screenshot [--ipa <file.ipa>] [--out <file.png>] [--target ...] [--project <dir>] [--device <preset>] [--base64] Render PNG frame via Skia/CanvasKit or WebView
   openpeach mcp [--target demo|rn|swift|kotlin] [--project <dir>] [--device <preset>]   Start MCP JSON-RPC 2.0 stdio server for AI agents
   openpeach doctor [--json]                                                             Check local environment readiness (Bun, CanvasKit, Skia, optional toolchains)
@@ -644,10 +644,24 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const devicePreset = parseDeviceArg(args);
   await runInspect(target, devicePreset);
 } else if (cmd === 'describe') {
+  const { findIpaArg, runIpaDescribeCommand } = await import('./commands/ipa.ts');
+  const ipaPath = findIpaArg(args);
+  if (ipaPath) {
+    const devicePreset = parseDeviceArg(args);
+    const exitCode = await runIpaDescribeCommand(ipaPath, args, devicePreset);
+    process.exit(exitCode);
+  }
   const { runDescribeCommand } = await import('./commands/agent.ts');
   const exitCode = await runDescribeCommand(args);
   process.exit(exitCode);
 } else if (cmd === 'do') {
+  const { findIpaArg, runIpaDoCommand } = await import('./commands/ipa.ts');
+  const ipaPath = findIpaArg(args);
+  if (ipaPath) {
+    const devicePreset = parseDeviceArg(args);
+    const exitCode = await runIpaDoCommand(ipaPath, args, devicePreset);
+    process.exit(exitCode);
+  }
   const { runDoCommand } = await import('./commands/agent.ts');
   const exitCode = await runDoCommand(args);
   process.exit(exitCode);
@@ -689,7 +703,12 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   runReplay(filePath);
 } else if (cmd === 'run') {
   const { dirArg, port, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(args);
-  await runProject(dirArg, { port, hmr, devicePreset, deviceExplicit, embeddedMode });
+  if (dirArg.toLowerCase().endsWith('.ipa')) {
+    const { runIpaLiveServer } = await import('./commands/ipa.ts');
+    await runIpaLiveServer(dirArg, { port, devicePreset });
+  } else {
+    await runProject(dirArg, { port, hmr, devicePreset, deviceExplicit, embeddedMode });
+  }
 } else if (cmd === 'build') {
   const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
   const prevEmbeddedEnv = process.env.OPENPEACH_EMBEDDED_MODE;
