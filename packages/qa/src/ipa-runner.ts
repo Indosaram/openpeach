@@ -904,23 +904,49 @@ export function discoverConnectedIosDevices(): ConnectedIosDevice[] {
     if (!Array.isArray(rawList)) return [];
     const connected: ConnectedIosDevice[] = [];
     for (const dev of rawList) {
-      const pairingState = dev?.connectionProperties?.pairingState;
-      const tunnelState = dev?.connectionProperties?.tunnelState;
-      const transport = dev?.connectionProperties?.transportType ?? 'unknown';
-      const platform = dev?.hardwareProperties?.platform ?? '';
+      const hw = dev?.properties?.hardware ?? dev?.hardwareProperties ?? {};
+      const conn = dev?.properties?.connection ?? dev?.connectionProperties ?? {};
+      const state = dev?.properties?.state ?? dev?.deviceProperties ?? {};
+      const fidelity = hw.fidelity ?? hw.reality ?? dev?.hardwareProperties?.reality ?? '';
+      const platform = hw.osPlatform ?? hw.platform ?? dev?.hardwareProperties?.platform ?? '';
+      const pairingState = conn.pairingState ?? dev?.connectionProperties?.pairingState;
+      const tunnelState = conn.state ?? dev?.connectionProperties?.tunnelState ?? '';
+      const transport = conn.transportType ?? dev?.connectionProperties?.transportType ?? 'unknown';
+      const bootState = state.bootState ?? dev?.deviceProperties?.bootState ?? '';
+
+      if (fidelity !== 'physical') continue;
       if (platform !== 'iOS') continue;
       if (pairingState !== 'paired') continue;
-      if (tunnelState && tunnelState !== 'connected' && tunnelState !== 'available') continue;
-      const udid = dev?.hardwareProperties?.udid ?? dev?.identifier;
+      if (tunnelState === 'unavailable') continue;
+      // CoreDevice marks paired physical devices as `tunnelState: "disconnected"` until a command opens the tunnel;
+      // treat them as available when booted or reachable over wired/localNetwork transport.
+      const isReachable =
+        tunnelState === 'connected' ||
+        tunnelState === 'available' ||
+        bootState === 'booted' ||
+        transport === 'wired' ||
+        transport === 'localNetwork';
+      if (!isReachable) continue;
+
+      const udid = hw.udid ?? dev?.hardwareProperties?.udid ?? dev?.identifier;
       if (!udid) continue;
+      const osVer =
+        dev?.properties?.software?.osVersionNumber?.stringValue ??
+        dev?.deviceProperties?.osVersionNumber ??
+        '';
       connected.push({
         udid: String(udid),
-        name: String(dev?.deviceProperties?.name ?? 'iOS Device'),
-        model: String(dev?.hardwareProperties?.marketingName ?? dev?.hardwareProperties?.productType ?? 'iPhone'),
-        osVersion: String(dev?.deviceProperties?.osVersionNumber ?? ''),
+        name: String(state.name ?? dev?.deviceProperties?.name ?? 'iOS Device'),
+        model: String(hw.marketingName ?? hw.productType ?? 'iPhone'),
+        osVersion: String(osVer),
         transport: String(transport),
       });
     }
+    // Prefer wired USB devices over localNetwork Wi-Fi devices
+    connected.sort((a, b) => {
+      const rank = (t: string) => (t === 'wired' ? 0 : t === 'localNetwork' ? 1 : 2);
+      return rank(a.transport) - rank(b.transport);
+    });
     return connected;
   } catch {
     return [];
@@ -973,11 +999,14 @@ async function runNativeDeviceTest(
   );
   if (install.exitCode !== 0) {
     const errText = install.stderr ? Buffer.from(install.stderr).toString('utf8').slice(0, 300) : '';
+    const signHint = !handle.inspection.payload.hasCodeSignature
+      ? ' (note: .ipa has no _CodeSignature; physical iOS devices require a Development/Ad-Hoc signed .ipa)'
+      : '';
     checks.push({
       id: 'devicectl_install',
       name: 'Physical device install',
       status: 'fail',
-      detail: `xcrun devicectl install failed (exit ${install.exitCode}): ${errText || 'unknown error'}`,
+      detail: `xcrun devicectl install failed (exit ${install.exitCode}): ${errText || 'unknown error'}${signHint}`,
     });
     return { checks, screenshotBytes: 0, screenshotPath: null };
   }
