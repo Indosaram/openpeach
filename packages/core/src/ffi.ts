@@ -1266,7 +1266,9 @@ int op_rasterize_coretext(
                     : ((!usedCustom && fontSize >= 9.5 && fontSize <= 10.5 && fontWeight >= 550)
                         ? (useAsc + 1.0 / scale)
                         : ((!usedCustom && fontSize >= 11.0 && fontSize <= 33.0 && !(fontSize <= 18.0 && lAsc > fontAscent + 0.01) && !(appliedJaParity && fontSize < 24.0)) ? (useAsc - 1.0 / scale) : useAsc));
-                double baselineFromTop = round((firstBaseline + (double)i * step) * scale) / scale;
+                double baselineFromTop = (explicitLineH > 0.0 && !isSyntheticDefaultLH && explicitLineH >= metricLineH)
+                    ? (firstBaseline + (double)i * step)
+                    : round((firstBaseline + (double)i * step) * scale) / scale;
                 double cgY = topY - baselineFromTop;
                 double cgX = 0.0;
                 if (textAlign == 1) cgX = fmax(0.0, (widthPt - lineW) / 2.0);

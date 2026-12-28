@@ -254,6 +254,12 @@ export function createMetroCompatPlugin(
       // Expo SDK 52+, react-native-screens, or community libraries.
       build.onLoad({ filter: /.*/, namespace: 'openpeach-rn-subpath' }, (args) => {
         const sub = args.path;
+        if (sub === 'react-native/package.json') {
+          return {
+            contents: JSON.stringify({ name: 'react-native', version: '0.79.0' }),
+            loader: 'json',
+          };
+        }
         if (sub.endsWith('AppContainer')) {
           return {
             contents: `export default function AppContainer(props) { return props && props.children ? props.children : null; }\n`,
