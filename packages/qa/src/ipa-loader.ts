@@ -120,6 +120,7 @@ export type IpaFrameworkKind =
   | 'capacitor'
   | 'cordova'
   | 'flutter'
+  | 'compose-multiplatform'
   | 'tauri'
   | 'native-swiftui'
   | 'native-uikit'
@@ -1433,6 +1434,11 @@ function detectPayload(
     webBundleDir = capPublicDir;
     webEntryHtmlPath = capIndexHtml;
     signals.push('web:public/index.html');
+  } else if (fs.existsSync(path.join(appBundleDir, 'compose-resources'))) {
+    framework = 'compose-multiplatform';
+    frameworkConfidence = 'high';
+    signals.push('assets:compose-resources');
+    if (linked.has('SwiftUI')) signals.push('framework:SwiftUI');
   } else if (
     linked.has('WebKit') &&
     (detectBinaryMarker(execBuf, 'tauri://') ||
@@ -1549,29 +1555,50 @@ export function extractAndInspectIpa(
       fs.writeFileSync(outPath, data);
     }
 
-    // Locate Payload/<App>.app
+    // Locate Payload/<App>.app (or fallback to top-level <App>.app used by some unsigned CI .ipa builds)
     const payloadDir = path.join(extractDir, 'Payload');
-    if (!fs.existsSync(payloadDir) || !fs.statSync(payloadDir).isDirectory()) {
-      throw new IpaValidationError('MISSING_PAYLOAD', 'Invalid .ipa archive: missing top-level Payload/ directory.');
-    }
-    const appBundles = fs
-      .readdirSync(payloadDir)
-      .filter((name) => name.endsWith('.app') && fs.statSync(path.join(payloadDir, name)).isDirectory())
-      .sort();
-    if (appBundles.length === 0) {
-      throw new IpaValidationError(
-        'MISSING_APP_BUNDLE',
-        'Invalid .ipa archive: no *.app bundle found under Payload/.'
-      );
+    let bundleParentDir: string;
+    let bundleRelPrefix: string;
+    let appBundles: string[];
+
+    if (fs.existsSync(payloadDir) && fs.statSync(payloadDir).isDirectory()) {
+      bundleParentDir = payloadDir;
+      bundleRelPrefix = 'Payload/';
+      appBundles = fs
+        .readdirSync(payloadDir)
+        .filter((name) => name.endsWith('.app') && fs.statSync(path.join(payloadDir, name)).isDirectory())
+        .sort();
+      if (appBundles.length === 0) {
+        throw new IpaValidationError(
+          'MISSING_APP_BUNDLE',
+          'Invalid .ipa archive: no *.app bundle found under Payload/.'
+        );
+      }
+    } else {
+      const rootAppBundles = fs
+        .readdirSync(extractDir)
+        .filter(
+          (name) =>
+            name.endsWith('.app') &&
+            fs.statSync(path.join(extractDir, name)).isDirectory() &&
+            fs.existsSync(path.join(extractDir, name, 'Info.plist'))
+        )
+        .sort();
+      if (rootAppBundles.length === 0) {
+        throw new IpaValidationError('MISSING_PAYLOAD', 'Invalid .ipa archive: missing top-level Payload/ directory.');
+      }
+      bundleParentDir = extractDir;
+      bundleRelPrefix = '';
+      appBundles = rootAppBundles;
     }
 
     const appBundleName = appBundles[0]!;
-    const appBundleDir = path.join(payloadDir, appBundleName);
+    const appBundleDir = path.join(bundleParentDir, appBundleName);
     const infoPlistPath = path.join(appBundleDir, 'Info.plist');
     if (!fs.existsSync(infoPlistPath) || !fs.statSync(infoPlistPath).isFile()) {
       throw new IpaValidationError(
         'MISSING_INFO_PLIST',
-        `Invalid .ipa bundle: missing Info.plist inside Payload/${appBundleName}/.`
+        `Invalid .ipa bundle: missing Info.plist inside ${bundleRelPrefix}${appBundleName}/.`
       );
     }
 
@@ -1598,7 +1625,7 @@ export function extractAndInspectIpa(
       entryCount: entries.length,
       uncompressedBytes: totalExtractedBytes,
       appBundleName,
-      appBundleRelPath: `Payload/${appBundleName}`,
+      appBundleRelPath: `${bundleRelPrefix}${appBundleName}`,
       metadata,
       machO,
       payload,
