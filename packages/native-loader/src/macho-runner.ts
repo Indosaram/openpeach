@@ -671,6 +671,10 @@ export async function rewriteAndRunMachOZeroVm(
       OPENPEACH_SAFE_AREA_BOTTOM: String(device.safeArea.bottom),
       OPENPEACH_SAFE_AREA_LEFT: String(device.safeArea.left),
       OPENPEACH_SAFE_AREA_RIGHT: String(device.safeArea.right),
+      OPENPEACH_SAFE_AREA_LANDSCAPE_TOP: String(device.safeAreaLandscape.top),
+      OPENPEACH_SAFE_AREA_LANDSCAPE_BOTTOM: String(device.safeAreaLandscape.bottom),
+      OPENPEACH_SAFE_AREA_LANDSCAPE_LEFT: String(device.safeAreaLandscape.left),
+      OPENPEACH_SAFE_AREA_LANDSCAPE_RIGHT: String(device.safeAreaLandscape.right),
       OPENPEACH_DEVICE_FPS: String(device.fps),
     };
     if (options.guiMode || captureWindowPngPath) {

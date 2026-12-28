@@ -15,14 +15,26 @@ typedef struct OpenPeachDeviceConfig {
     CGFloat safeAreaBottom;
     CGFloat safeAreaLeft;
     CGFloat safeAreaRight;
+    CGFloat safeAreaLandscapeTop;
+    CGFloat safeAreaLandscapeBottom;
+    CGFloat safeAreaLandscapeLeft;
+    CGFloat safeAreaLandscapeRight;
     NSInteger fps;
 } OpenPeachDeviceConfig;
+
+typedef struct OpenPeachSafeAreaInsets {
+    CGFloat top;
+    CGFloat left;
+    CGFloat bottom;
+    CGFloat right;
+} OpenPeachSafeAreaInsets;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 const OpenPeachDeviceConfig *op_getDeviceConfig(void);
+OpenPeachSafeAreaInsets op_activeSafeAreaInsetsForSize(CGSize size);
 
 #ifdef __cplusplus
 }

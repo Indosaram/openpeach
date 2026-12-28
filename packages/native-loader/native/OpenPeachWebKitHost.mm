@@ -18,6 +18,521 @@ static char kOpenPeachBgColorKey;
 static char kOpenPeachOpaqueKey;
 static char kOpenPeachScaleKey;
 static char kOpenPeachInlineMediaKey;
+static char kOpenPeachSafeAreaScriptInstalledKey;
+static char kOpenPeachFrameObserverKey;
+
+// ---------------------------------------------------------------------------
+// CSS env(safe-area-inset-*) Polyfill Script for macOS WKWebView
+//
+// Proven on macOS 27.2 WebKit/WebCore:
+//   - WebCore's EnvironmentVariables::updateSafeAreaInsetVariables() reads
+//     exclusively from Page::unobscuredSafeAreaInsets().
+//   - Every caller of Page::setUnobscuredSafeAreaInsets() and the
+//     SetUnobscuredSafeAreaInsets IPC message are compiled under
+//     #if PLATFORM(IOS_FAMILY). macOS WebKit.framework does not import
+//     Page::setUnobscuredSafeAreaInsets and exposes no selector or NSView
+//     inset path that populates it.
+//
+// Closest CSS-semantics-preserving route:
+//   Inject an at-document-start WKUserScript in every frame (forMainFrameOnly:NO)
+//   that exposes the active DevicePreset safe-area insets (portrait & landscape,
+//   gated on viewport-fit=cover matching iOS WebKit) via :root custom properties
+//   (--op-safe-area-inset-{top,right,bottom,left}) and rewrites CSS
+//   env(safe-area-inset-*) / constant(safe-area-inset-*) references in <style>,
+//   <link rel="stylesheet"> CSSOM rules, inline style attributes, constructable
+//   stylesheets, and Shadow DOM roots to var(--op-safe-area-inset-*, 0px).
+//   Updated automatically on load and on WKWebView frame resize / rotation.
+// ---------------------------------------------------------------------------
+static NSString *op_buildSafeAreaUserScriptSource(const OpenPeachDeviceConfig *cfg) {
+    NSString *header = [NSString stringWithFormat:
+        @"(function() {\n"
+        @"  if (window.__openpeachSafeAreaInstalled) return;\n"
+        @"  window.__openpeachSafeAreaInstalled = true;\n"
+        @"  const PORTRAIT = { top: %.6g, right: %.6g, bottom: %.6g, left: %.6g };\n"
+        @"  const LANDSCAPE = { top: %.6g, right: %.6g, bottom: %.6g, left: %.6g };\n"
+        @"  const PRESET_IS_PORTRAIT = %s;\n",
+        (double)cfg->safeAreaTop,
+        (double)cfg->safeAreaRight,
+        (double)cfg->safeAreaBottom,
+        (double)cfg->safeAreaLeft,
+        (double)cfg->safeAreaLandscapeTop,
+        (double)cfg->safeAreaLandscapeRight,
+        (double)cfg->safeAreaLandscapeBottom,
+        (double)cfg->safeAreaLandscapeLeft,
+        (cfg->height >= cfg->width) ? "true" : "false"
+    ];
+
+    NSString *body = @""
+        "  const ZERO = { top: 0, right: 0, bottom: 0, left: 0 };\n"
+        "  const VALID_EDGES = {\n"
+        "    'safe-area-inset-top': 'top',\n"
+        "    'safe-area-inset-right': 'right',\n"
+        "    'safe-area-inset-bottom': 'bottom',\n"
+        "    'safe-area-inset-left': 'left'\n"
+        "  };\n"
+        "  const QUICK_RE = /(?:env|constant)\\s*\\(/i;\n"
+        "  let nativeInsetsOverride = null;\n"
+        "  let parentFrameState = null;\n"
+        "\n"
+        "  function isIdentChar(ch) {\n"
+        "    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch === '-' || ch === '_';\n"
+        "  }\n"
+        "\n"
+        "  function rewriteEnvSafeArea(css) {\n"
+        "    if (typeof css !== 'string' || !QUICK_RE.test(css)) return css;\n"
+        "    let out = '';\n"
+        "    let i = 0;\n"
+        "    const n = css.length;\n"
+        "    let changed = false;\n"
+        "    while (i < n) {\n"
+        "      const ch = css[i];\n"
+        "      if (ch === '\"' || ch === \"'\") {\n"
+        "        const q = ch;\n"
+        "        let j = i + 1;\n"
+        "        while (j < n) {\n"
+        "          if (css[j] === '\\\\') { j += 2; continue; }\n"
+        "          if (css[j] === q) { j++; break; }\n"
+        "          j++;\n"
+        "        }\n"
+        "        out += css.slice(i, j);\n"
+        "        i = j;\n"
+        "        continue;\n"
+        "      }\n"
+        "      if (ch === '/' && i + 1 < n && css[i + 1] === '*') {\n"
+        "        const end = css.indexOf('*/', i + 2);\n"
+        "        const j = end === -1 ? n : end + 2;\n"
+        "        out += css.slice(i, j);\n"
+        "        i = j;\n"
+        "        continue;\n"
+        "      }\n"
+        "      const prevOk = i === 0 || !isIdentChar(css[i - 1]);\n"
+        "      let fnLen = 0;\n"
+        "      if (prevOk) {\n"
+        "        const sub3 = css.slice(i, i + 3).toLowerCase();\n"
+        "        const sub8 = css.slice(i, i + 8).toLowerCase();\n"
+        "        if (sub3 === 'env' && (i + 3 < n) && !isIdentChar(css[i + 3])) fnLen = 3;\n"
+        "        else if (sub8 === 'constant' && (i + 8 < n) && !isIdentChar(css[i + 8])) fnLen = 8;\n"
+        "      }\n"
+        "      if (fnLen > 0) {\n"
+        "        let p = i + fnLen;\n"
+        "        while (p < n && /\\s/.test(css[p])) p++;\n"
+        "        if (p < n && css[p] === '(') {\n"
+        "          let depth = 1;\n"
+        "          let j = p + 1;\n"
+        "          let commaIdx = -1;\n"
+        "          while (j < n && depth > 0) {\n"
+        "            const c = css[j];\n"
+        "            if (c === '\"' || c === \"'\") {\n"
+        "              const q = c; j++;\n"
+        "              while (j < n) { if (css[j] === '\\\\') { j += 2; continue; } if (css[j] === q) { j++; break; } j++; }\n"
+        "              continue;\n"
+        "            }\n"
+        "            if (c === '(') depth++;\n"
+        "            else if (c === ')') { depth--; if (depth === 0) break; }\n"
+        "            else if (c === ',' && depth === 1 && commaIdx === -1) commaIdx = j;\n"
+        "            j++;\n"
+        "          }\n"
+        "          if (depth === 0) {\n"
+        "            const nameSlice = css.slice(p + 1, commaIdx === -1 ? j : commaIdx).trim();\n"
+        "            const edge = VALID_EDGES[nameSlice];\n"
+        "            if (edge) {\n"
+        "              out += 'var(--op-safe-area-inset-' + edge + ', 0px)';\n"
+        "              i = j + 1;\n"
+        "              changed = true;\n"
+        "              continue;\n"
+        "            }\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "      out += ch;\n"
+        "      i++;\n"
+        "    }\n"
+        "    return changed ? out : css;\n"
+        "  }\n"
+        "\n"
+        "  function docHasViewportFitCover(doc) {\n"
+        "    if (!doc) return false;\n"
+        "    const metas = doc.querySelectorAll('meta[name=\"viewport\" i]');\n"
+        "    for (let i = metas.length - 1; i >= 0; i--) {\n"
+        "      const content = metas[i].getAttribute('content') || '';\n"
+        "      if (/(?:^|[,\\s;])viewport-fit\\s*=\\s*cover(?:$|[,\\s;])/i.test(content)) return true;\n"
+        "      if (/(?:^|[,\\s;])viewport-fit\\s*=/i.test(content)) return false;\n"
+        "    }\n"
+        "    return false;\n"
+        "  }\n"
+        "\n"
+        "  function isViewportFitCoverActive() {\n"
+        "    if (docHasViewportFitCover(document)) return true;\n"
+        "    if (window !== window.top) {\n"
+        "      try {\n"
+        "        if (window.top && window.top.document && docHasViewportFitCover(window.top.document)) return true;\n"
+        "      } catch (_) {}\n"
+        "      if (parentFrameState && parentFrameState.cover) return true;\n"
+        "    }\n"
+        "    return false;\n"
+        "  }\n"
+        "\n"
+        "  function computeActiveInsets() {\n"
+        "    if (!isViewportFitCoverActive()) return ZERO;\n"
+        "    if (nativeInsetsOverride) return nativeInsetsOverride;\n"
+        "    if (window !== window.top && parentFrameState && parentFrameState.insets) {\n"
+        "      return parentFrameState.insets;\n"
+        "    }\n"
+        "    let w = window.innerWidth;\n"
+        "    let h = window.innerHeight;\n"
+        "    if (window !== window.top) {\n"
+        "      try { w = window.top.innerWidth; h = window.top.innerHeight; } catch (_) {}\n"
+        "    }\n"
+        "    const isLandscape = (w > 0 && h > 0 && w > h);\n"
+        "    return (PRESET_IS_PORTRAIT && isLandscape) ? LANDSCAPE : PORTRAIT;\n"
+        "  }\n"
+        "\n"
+        "  function broadcastToFrames(insets, cover) {\n"
+        "    const iframes = document.querySelectorAll('iframe');\n"
+        "    for (let i = 0; i < iframes.length; i++) {\n"
+        "      try {\n"
+        "        if (iframes[i].contentWindow) {\n"
+        "          iframes[i].contentWindow.postMessage({ __openpeachSafeArea: { insets, cover } }, '*');\n"
+        "        }\n"
+        "      } catch (_) {}\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  function applyRootVars() {\n"
+        "    const root = document.documentElement;\n"
+        "    if (!root) return;\n"
+        "    const cover = isViewportFitCoverActive();\n"
+        "    const ins = computeActiveInsets();\n"
+        "    const s = root.style;\n"
+        "    s.setProperty('--op-safe-area-inset-top', ins.top + 'px');\n"
+        "    s.setProperty('--op-safe-area-inset-right', ins.right + 'px');\n"
+        "    s.setProperty('--op-safe-area-inset-bottom', ins.bottom + 'px');\n"
+        "    s.setProperty('--op-safe-area-inset-left', ins.left + 'px');\n"
+        "    broadcastToFrames(ins, cover);\n"
+        "  }\n"
+        "\n"
+        "  window.__openpeachApplyNativeSafeArea = function(top, right, bottom, left) {\n"
+        "    nativeInsetsOverride = { top: Number(top) || 0, right: Number(right) || 0, bottom: Number(bottom) || 0, left: Number(left) || 0 };\n"
+        "    applyRootVars();\n"
+        "  };\n"
+        "\n"
+        "  window.addEventListener('message', function(ev) {\n"
+        "    const d = ev && ev.data;\n"
+        "    if (d && d.__openpeachSafeArea) {\n"
+        "      parentFrameState = d.__openpeachSafeArea;\n"
+        "      applyRootVars();\n"
+        "    }\n"
+        "  });\n"
+        "\n"
+        "  function rewriteRuleList(rules) {\n"
+        "    if (!rules) return;\n"
+        "    for (let i = 0; i < rules.length; i++) {\n"
+        "      const rule = rules[i];\n"
+        "      if (rule.style) {\n"
+        "        const raw = rule.style.cssText;\n"
+        "        if (raw && QUICK_RE.test(raw)) {\n"
+        "          const next = rewriteEnvSafeArea(raw);\n"
+        "          if (next !== raw) {\n"
+        "            try { rule.style.cssText = next; } catch (_) {}\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "      if (rule.cssRules && rule.cssRules.length > 0) {\n"
+        "        rewriteRuleList(rule.cssRules);\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  function resolveRelativeCssUrls(cssText, baseHref) {\n"
+        "    if (!baseHref || cssText.indexOf('url(') === -1) return cssText;\n"
+        "    return cssText.replace(/url\\(\\s*(['\"]?)([^'\")]+)\\1\\s*\\)/gi, function(match, q, rawUrl) {\n"
+        "      const u = rawUrl.trim();\n"
+        "      if (!u || /^(?:data:|blob:|https?:|tauri:|file:|\\/|#)/i.test(u)) return match;\n"
+        "      try {\n"
+        "        const resolved = new URL(u, baseHref).href;\n"
+        "        return 'url(' + (q || '\"') + resolved + (q || '\"') + ')';\n"
+        "      } catch (_) {\n"
+        "        return match;\n"
+        "      }\n"
+        "    });\n"
+        "  }\n"
+        "\n"
+        "  function applyRewrittenLinkCss(link, text) {\n"
+        "    if (!text || !QUICK_RE.test(text)) return;\n"
+        "    const rewritten = rewriteEnvSafeArea(resolveRelativeCssUrls(text, link.href));\n"
+        "    if (rewritten === text) return;\n"
+        "    const styleEl = document.createElement('style');\n"
+        "    styleEl.setAttribute('data-openpeach-sa-mirror', link.href);\n"
+        "    if (link.media) styleEl.media = link.media;\n"
+        "    styleEl.textContent = rewritten;\n"
+        "    if (link.parentNode) {\n"
+        "      link.parentNode.insertBefore(styleEl, link.nextSibling);\n"
+        "      link.disabled = true;\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  function rewriteInaccessibleLinkViaXHR(link) {\n"
+        "    if (!link || !link.href || link.__opSaXhrTried) return;\n"
+        "    link.__opSaXhrTried = true;\n"
+        "    if (/^file:\\/\\//i.test(link.href) && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.__openpeachReadFileCss) {\n"
+        "      try {\n"
+        "        window.webkit.messageHandlers.__openpeachReadFileCss.postMessage(link.href).then(function(text) {\n"
+        "          if (typeof text === 'string' && text.length > 0) applyRewrittenLinkCss(link, text);\n"
+        "        }, function() {});\n"
+        "        return;\n"
+        "      } catch (_) {}\n"
+        "    }\n"
+        "    try {\n"
+        "      const xhr = new XMLHttpRequest();\n"
+        "      xhr.open('GET', link.href, true);\n"
+        "      xhr.onload = function() {\n"
+        "        applyRewrittenLinkCss(link, xhr.responseText || '');\n"
+        "      };\n"
+        "      xhr.send();\n"
+        "    } catch (_) {}\n"
+        "  }\n"
+        "\n"
+        "  function rewriteStyleSheet(sheet, ownerLink) {\n"
+        "    if (!sheet) return;\n"
+        "    try {\n"
+        "      if (sheet.cssRules) {\n"
+        "        rewriteRuleList(sheet.cssRules);\n"
+        "        return;\n"
+        "      }\n"
+        "    } catch (_) {\n"
+        "      const link = ownerLink || sheet.ownerNode;\n"
+        "      if (link && link.tagName === 'LINK') {\n"
+        "        rewriteInaccessibleLinkViaXHR(link);\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  function rewriteStyleElement(el) {\n"
+        "    if (!el || el.tagName !== 'STYLE') return;\n"
+        "    const raw = el.textContent;\n"
+        "    if (raw && QUICK_RE.test(raw)) {\n"
+        "      const next = rewriteEnvSafeArea(raw);\n"
+        "      if (next !== raw) el.textContent = next;\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  function rewriteInlineStyle(el) {\n"
+        "    if (!el || !el.getAttribute) return;\n"
+        "    const raw = el.getAttribute('style');\n"
+        "    if (raw && QUICK_RE.test(raw)) {\n"
+        "      const next = rewriteEnvSafeArea(raw);\n"
+        "      if (next !== raw) el.setAttribute('style', next);\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  function hookLinkElement(link) {\n"
+        "    if (!link || link.__opSaHooked) return;\n"
+        "    link.__opSaHooked = true;\n"
+        "    if (link.sheet) rewriteStyleSheet(link.sheet, link);\n"
+        "    link.addEventListener('load', function() {\n"
+        "      if (link.sheet) rewriteStyleSheet(link.sheet, link);\n"
+        "    });\n"
+        "  }\n"
+        "\n"
+        "  function hookIframeElement(frame) {\n"
+        "    if (!frame || frame.__opSaHooked) return;\n"
+        "    frame.__opSaHooked = true;\n"
+        "    frame.addEventListener('load', function() {\n"
+        "      applyRootVars();\n"
+        "    });\n"
+        "  }\n"
+        "\n"
+        "  function sweepRoot(root) {\n"
+        "    if (!root || !root.querySelectorAll) return;\n"
+        "    const styles = root.querySelectorAll('style');\n"
+        "    for (let i = 0; i < styles.length; i++) rewriteStyleElement(styles[i]);\n"
+        "    const links = root.querySelectorAll('link[rel=\"stylesheet\" i]');\n"
+        "    for (let i = 0; i < links.length; i++) hookLinkElement(links[i]);\n"
+        "    const styled = root.querySelectorAll('[style]');\n"
+        "    for (let i = 0; i < styled.length; i++) rewriteInlineStyle(styled[i]);\n"
+        "    const iframes = root.querySelectorAll('iframe');\n"
+        "    for (let i = 0; i < iframes.length; i++) hookIframeElement(iframes[i]);\n"
+        "    if (root.styleSheets) {\n"
+        "      for (let i = 0; i < root.styleSheets.length; i++) rewriteStyleSheet(root.styleSheets[i]);\n"
+        "    }\n"
+        "    if (root.adoptedStyleSheets) {\n"
+        "      for (let i = 0; i < root.adoptedStyleSheets.length; i++) rewriteStyleSheet(root.adoptedStyleSheets[i]);\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "  function observeRoot(root) {\n"
+        "    if (!root || root.__opSaObserved) return;\n"
+        "    root.__opSaObserved = true;\n"
+        "    const obs = new MutationObserver(function(mutations) {\n"
+        "      let viewportMaybeChanged = false;\n"
+        "      for (let m = 0; m < mutations.length; m++) {\n"
+        "        const mut = mutations[m];\n"
+        "        if (mut.type === 'attributes') {\n"
+        "          if (mut.attributeName === 'style') rewriteInlineStyle(mut.target);\n"
+        "          else if (mut.target && mut.target.tagName === 'META') viewportMaybeChanged = true;\n"
+        "          else if (mut.target && mut.target.tagName === 'LINK') hookLinkElement(mut.target);\n"
+        "        } else if (mut.type === 'characterData') {\n"
+        "          const p = mut.target && mut.target.parentNode;\n"
+        "          if (p && p.tagName === 'STYLE') rewriteStyleElement(p);\n"
+        "        } else if (mut.type === 'childList') {\n"
+        "          if (mut.target && mut.target.tagName === 'STYLE') rewriteStyleElement(mut.target);\n"
+        "          for (let k = 0; k < mut.addedNodes.length; k++) {\n"
+        "            const node = mut.addedNodes[k];\n"
+        "            if (node.nodeType !== 1) continue;\n"
+        "            const tag = node.tagName;\n"
+        "            if (tag === 'META') viewportMaybeChanged = true;\n"
+        "            else if (tag === 'STYLE') rewriteStyleElement(node);\n"
+        "            else if (tag === 'LINK') hookLinkElement(node);\n"
+        "            else if (tag === 'IFRAME') { hookIframeElement(node); viewportMaybeChanged = true; }\n"
+        "            rewriteInlineStyle(node);\n"
+        "            if (node.querySelectorAll) sweepRoot(node);\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "      if (viewportMaybeChanged) applyRootVars();\n"
+        "    });\n"
+        "    obs.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style', 'content', 'href'] });\n"
+        "  }\n"
+        "\n"
+        "  // Patch CSSOM / DOM style setters so JS-inserted rules & inline styles are rewritten before parse\n"
+        "  try {\n"
+        "    const origInsertRule = CSSStyleSheet.prototype.insertRule;\n"
+        "    CSSStyleSheet.prototype.insertRule = function(rule, index) {\n"
+        "      return origInsertRule.call(this, rewriteEnvSafeArea(rule), index);\n"
+        "    };\n"
+        "  } catch (_) {}\n"
+        "  try {\n"
+        "    if (CSSStyleSheet.prototype.replaceSync) {\n"
+        "      const origReplaceSync = CSSStyleSheet.prototype.replaceSync;\n"
+        "      CSSStyleSheet.prototype.replaceSync = function(text) {\n"
+        "        return origReplaceSync.call(this, rewriteEnvSafeArea(text));\n"
+        "      };\n"
+        "    }\n"
+        "    if (CSSStyleSheet.prototype.replace) {\n"
+        "      const origReplace = CSSStyleSheet.prototype.replace;\n"
+        "      CSSStyleSheet.prototype.replace = function(text) {\n"
+        "        return origReplace.call(this, rewriteEnvSafeArea(text));\n"
+        "      };\n"
+        "    }\n"
+        "  } catch (_) {}\n"
+        "  try {\n"
+        "    const origSetProp = CSSStyleDeclaration.prototype.setProperty;\n"
+        "    CSSStyleDeclaration.prototype.setProperty = function(prop, val, priority) {\n"
+        "      return origSetProp.call(this, prop, typeof val === 'string' ? rewriteEnvSafeArea(val) : val, priority);\n"
+        "    };\n"
+        "  } catch (_) {}\n"
+        "  try {\n"
+        "    const desc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'cssText');\n"
+        "    if (desc && desc.set) {\n"
+        "      Object.defineProperty(CSSStyleDeclaration.prototype, 'cssText', {\n"
+        "        configurable: true,\n"
+        "        enumerable: desc.enumerable,\n"
+        "        get: desc.get,\n"
+        "        set: function(v) { return desc.set.call(this, typeof v === 'string' ? rewriteEnvSafeArea(v) : v); }\n"
+        "      });\n"
+        "    }\n"
+        "  } catch (_) {}\n"
+        "  try {\n"
+        "    const origSetAttr = Element.prototype.setAttribute;\n"
+        "    Element.prototype.setAttribute = function(name, value) {\n"
+        "      if (typeof name === 'string' && name.toLowerCase() === 'style' && typeof value === 'string') {\n"
+        "        value = rewriteEnvSafeArea(value);\n"
+        "      }\n"
+        "      return origSetAttr.call(this, name, value);\n"
+        "    };\n"
+        "  } catch (_) {}\n"
+        "  try {\n"
+        "    const origAttachShadow = Element.prototype.attachShadow;\n"
+        "    if (origAttachShadow) {\n"
+        "      Element.prototype.attachShadow = function(init) {\n"
+        "        const sr = origAttachShadow.call(this, init);\n"
+        "        observeRoot(sr);\n"
+        "        sweepRoot(sr);\n"
+        "        return sr;\n"
+        "      };\n"
+        "    }\n"
+        "  } catch (_) {}\n"
+        "\n"
+        "  observeRoot(document);\n"
+        "  applyRootVars();\n"
+        "  document.addEventListener('DOMContentLoaded', function() {\n"
+        "    applyRootVars();\n"
+        "    sweepRoot(document);\n"
+        "  });\n"
+        "  window.addEventListener('load', function() {\n"
+        "    applyRootVars();\n"
+        "    sweepRoot(document);\n"
+        "  });\n"
+        "  window.addEventListener('resize', function() {\n"
+        "    nativeInsetsOverride = null;\n"
+        "    applyRootVars();\n"
+        "  });\n"
+        "})();\n";
+
+    return [header stringByAppendingString:body];
+}
+
+@interface OpenPeachSafeAreaFileCssHandler : NSObject <WKScriptMessageHandlerWithReply>
+@end
+
+@implementation OpenPeachSafeAreaFileCssHandler
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message
+                 replyHandler:(void (^)(id _Nullable reply, NSString * _Nullable errorMessage))replyHandler {
+    (void)userContentController;
+    if (![message.body isKindOfClass:[NSString class]]) {
+        replyHandler(nil, @"invalid href");
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:(NSString *)message.body];
+    if (!url || !url.isFileURL) {
+        replyHandler(nil, @"non-file URL");
+        return;
+    }
+    NSError *err = nil;
+    NSString *css = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:&err];
+    if (err || !css) {
+        replyHandler(nil, err ? err.localizedDescription : @"read failed");
+        return;
+    }
+    replyHandler(css, nil);
+}
+@end
+
+static void op_installSafeAreaUserScriptOnConfiguration(WKWebViewConfiguration *cfg) {
+    if (!cfg) return;
+    WKUserContentController *ucc = cfg.userContentController;
+    if (!ucc) {
+        ucc = [[WKUserContentController alloc] init];
+        cfg.userContentController = ucc;
+    }
+    if (objc_getAssociatedObject(ucc, &kOpenPeachSafeAreaScriptInstalledKey)) {
+        return;
+    }
+    const OpenPeachDeviceConfig *devCfg = op_getDeviceConfig();
+    NSString *src = op_buildSafeAreaUserScriptSource(devCfg);
+    WKUserScript *script = [[WKUserScript alloc] initWithSource:src
+                                                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                               forMainFrameOnly:NO];
+    [ucc addUserScript:script];
+    OpenPeachSafeAreaFileCssHandler *cssHandler = [[OpenPeachSafeAreaFileCssHandler alloc] init];
+    [ucc addScriptMessageHandlerWithReply:cssHandler
+                             contentWorld:[WKContentWorld pageWorld]
+                                     name:@"__openpeachReadFileCss"];
+    objc_setAssociatedObject(ucc, &kOpenPeachSafeAreaScriptInstalledKey, cssHandler, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void op_syncWebViewSafeAreaInsets(WKWebView *wv) {
+    if (!wv) return;
+    OpenPeachSafeAreaInsets sa = op_activeSafeAreaInsetsForSize(wv.bounds.size);
+    if ([wv respondsToSelector:@selector(setAdditionalSafeAreaInsets:)]) {
+        wv.additionalSafeAreaInsets = NSEdgeInsetsMake(sa.top, sa.left, sa.bottom, sa.right);
+    }
+    NSString *js = [NSString stringWithFormat:
+        @"if (window.__openpeachApplyNativeSafeArea) { window.__openpeachApplyNativeSafeArea(%.6g, %.6g, %.6g, %.6g); }",
+        (double)sa.top, (double)sa.right, (double)sa.bottom, (double)sa.left];
+    [wv evaluateJavaScript:js completionHandler:nil];
+}
 
 @interface WKWebViewConfiguration (OpenPeachUIKit)
 @property (nonatomic) BOOL allowsInlineMediaPlayback;
@@ -71,6 +586,25 @@ static char kOpenPeachInlineMediaKey;
 @end
 
 @implementation WKWebView (OpenPeachUIKit)
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Method orig = class_getInstanceMethod(self, @selector(initWithFrame:configuration:));
+        Method swiz = class_getInstanceMethod(self, @selector(op_initWithFrame:configuration:));
+        if (orig && swiz) {
+            method_exchangeImplementations(orig, swiz);
+        }
+    });
+}
+- (instancetype)op_initWithFrame:(CGRect)frame configuration:(WKWebViewConfiguration *)configuration {
+    WKWebViewConfiguration *cfg = configuration ?: [[WKWebViewConfiguration alloc] init];
+    op_installSafeAreaUserScriptOnConfiguration(cfg);
+    WKWebView *wv = [self op_initWithFrame:frame configuration:cfg];
+    if (wv) {
+        op_configureWebViewForDevice(wv);
+    }
+    return wv;
+}
 - (UIScrollView *)scrollView {
     UIScrollView *sv = objc_getAssociatedObject(self, &kOpenPeachScrollViewKey);
     if (!sv) {
@@ -120,6 +654,10 @@ void op_configureWebViewForDevice(WKWebView *wv) {
     if (!wv) return;
     const OpenPeachDeviceConfig *cfg = op_getDeviceConfig();
 
+    // Ensure the at-document-start safe-area user script is installed on the
+    // configuration's userContentController (covers any WKWebView subclass).
+    op_installSafeAreaUserScriptOnConfiguration(wv.configuration);
+
     // Override WebKit's device scale factor so window.devicePixelRatio and
     // WKWebView snapshots render at the exact preset scale (e.g. @3x on a @2x Mac).
     SEL setScaleSel = NSSelectorFromString(@"_setOverrideDeviceScaleFactor:");
@@ -127,15 +665,29 @@ void op_configureWebViewForDevice(WKWebView *wv) {
         ((void (*)(id, SEL, double))objc_msgSend)(wv, setScaleSel, (double)cfg->scale);
     }
 
-    // Apply AppKit safe-area insets to the WKWebView (note: macOS WebKit does not
-    // wire these into CSS env(safe-area-inset-*), which is iOS-only in WebCore).
+    // Apply active-orientation AppKit safe-area insets and push into web content.
+    OpenPeachSafeAreaInsets sa = op_activeSafeAreaInsetsForSize(wv.bounds.size);
     if ([wv respondsToSelector:@selector(setAdditionalSafeAreaInsets:)]) {
-        wv.additionalSafeAreaInsets = NSEdgeInsetsMake(
-            cfg->safeAreaTop,
-            cfg->safeAreaLeft,
-            cfg->safeAreaBottom,
-            cfg->safeAreaRight
-        );
+        wv.additionalSafeAreaInsets = NSEdgeInsetsMake(sa.top, sa.left, sa.bottom, sa.right);
+    }
+
+    // Observe WKWebView frame changes so rotation updates both UIKit/AppKit and
+    // CSS safe-area insets across all frames.
+    if (!objc_getAssociatedObject(wv, &kOpenPeachFrameObserverKey)) {
+        wv.postsFrameChangedNotifications = YES;
+        __weak WKWebView *weakWv = wv;
+        id token = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSViewFrameDidChangeNotification
+                        object:wv
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        WKWebView *strongWv = weakWv;
+                        if (strongWv) {
+                            op_syncWebViewSafeAreaInsets(strongWv);
+                        }
+                    }];
+        objc_setAssociatedObject(wv, &kOpenPeachFrameObserverKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
 

@@ -485,4 +485,260 @@ int main(int argc, char * argv[]) {
     expect(dims.width).toBe(defaultPreset.physicalWidth);
     expect(dims.height).toBe(defaultPreset.physicalHeight);
   }, 35000);
+
+  test('regression: CSS env(safe-area-inset-*) matches DevicePreset in main frame, iframe, after rotation, and touch hit-testing aligns with drawn pixels', async () => {
+    const preset = resolveDevicePreset('iphone-17-pro');
+    const fixtureDir = path.join(EVIDENCE_DIR, 'safearea-reg-fixture');
+    fs.mkdirSync(fixtureDir, { recursive: true });
+
+    const externalCssPath = path.join(fixtureDir, 'ext.css');
+    fs.writeFileSync(
+      externalCssPath,
+      `.ext-box { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }\n`,
+      'utf-8',
+    );
+
+    const childHtmlPath = path.join(fixtureDir, 'child.html');
+    fs.writeFileSync(
+      childHtmlPath,
+      `<!doctype html><html><head><style>:root{--t:env(safe-area-inset-top);--r:env(safe-area-inset-right);--b:env(safe-area-inset-bottom);--l:env(safe-area-inset-left);}</style></head><body>child<script>
+        function send() {
+          const cs = getComputedStyle(document.documentElement);
+          window.parent.postMessage({ __childSa: {
+            top: cs.getPropertyValue('--t').trim(),
+            right: cs.getPropertyValue('--r').trim(),
+            bottom: cs.getPropertyValue('--b').trim(),
+            left: cs.getPropertyValue('--l').trim()
+          }}, '*');
+        }
+        window.addEventListener('message', (e) => {
+          if (e.data && (e.data.__openpeachSafeArea || e.data.__queryChildSa)) {
+            setTimeout(send, 0);
+          }
+        });
+        window.addEventListener('load', () => setTimeout(send, 0));
+      </script></body></html>`,
+      'utf-8',
+    );
+
+    const mainHtmlPath = path.join(fixtureDir, 'index.html');
+    fs.writeFileSync(
+      mainHtmlPath,
+      `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <link rel="stylesheet" href="ext.css">
+  <style>
+    :root {
+      --sa-t: env(safe-area-inset-top);
+      --sa-r: env(safe-area-inset-right);
+      --sa-b: env(safe-area-inset-bottom);
+      --sa-l: env(safe-area-inset-left);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; background: #101218; overflow: hidden; }
+    #top-bar { position: fixed; top: 0; left: 0; right: 0; padding-top: env(safe-area-inset-top); background: #1c1c1e; }
+    #top-btn { display: block; width: 100%; height: 44px; background: #0a84ff; border: 0; }
+    #bottom-bar { position: fixed; bottom: 0; left: 0; right: 0; padding-bottom: env(safe-area-inset-bottom); background: #1c1c1e; }
+    #bottom-btn { display: block; width: 100%; height: 50px; background: #30d158; border: 0; }
+    #child { position: fixed; top: 200px; left: 10px; width: 120px; height: 60px; border: 0; }
+  </style>
+</head>
+<body>
+  <div id="top-bar"><button id="top-btn">Top</button></div>
+  <div id="ext" class="ext-box"></div>
+  <div id="inline" style="padding-top: calc(env(safe-area-inset-top) + 10px);"></div>
+  <iframe id="child" src="child.html"></iframe>
+  <div id="bottom-bar"><button id="bottom-btn">Bottom</button></div>
+  <script>
+    window.__clicks = [];
+    window.__lastChildSa = null;
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.__childSa) window.__lastChildSa = e.data.__childSa;
+    });
+    document.getElementById('top-btn').addEventListener('click', () => window.__clicks.push('top-btn'));
+    document.getElementById('bottom-btn').addEventListener('click', () => window.__clicks.push('bottom-btn'));
+    window.__collectState = function() {
+      const rs = getComputedStyle(document.documentElement);
+      const ext = getComputedStyle(document.getElementById('ext'));
+      const inl = getComputedStyle(document.getElementById('inline'));
+      const topBtn = document.getElementById('top-btn');
+      const bottomBtn = document.getElementById('bottom-btn');
+      const topRect = topBtn.getBoundingClientRect();
+      const bottomRect = bottomBtn.getBoundingClientRect();
+      const topHit = document.elementFromPoint(topRect.x + topRect.width / 2, topRect.y + topRect.height / 2);
+      const bottomHit = document.elementFromPoint(bottomRect.x + bottomRect.width / 2, bottomRect.y + bottomRect.height / 2);
+      if (topHit) topHit.click();
+      if (bottomHit) bottomHit.click();
+      return {
+        main: {
+          top: rs.getPropertyValue('--sa-t').trim(),
+          right: rs.getPropertyValue('--sa-r').trim(),
+          bottom: rs.getPropertyValue('--sa-b').trim(),
+          left: rs.getPropertyValue('--sa-l').trim(),
+        },
+        extPadding: {
+          top: ext.paddingTop,
+          right: ext.paddingRight,
+          bottom: ext.paddingBottom,
+          left: ext.paddingLeft,
+        },
+        inlinePaddingTop: inl.paddingTop,
+        child: window.__lastChildSa,
+        topBtnRect: { x: topRect.x, y: topRect.y, width: topRect.width, height: topRect.height },
+        bottomBtnRect: { x: bottomRect.x, y: bottomRect.y, width: bottomRect.width, height: bottomRect.height },
+        topHitId: topHit ? topHit.id : null,
+        bottomHitId: bottomHit ? bottomHit.id : null,
+        clicks: window.__clicks.slice(),
+      };
+    };
+  </script>
+</body>
+</html>`,
+      'utf-8',
+    );
+
+    const reportPath = path.join(fixtureDir, 'report.json');
+    const ipaPath = buildIosFixtureIpa({
+      name: 'SafeAreaReg',
+      bundleId: 'dev.openpeach.safeareareg',
+      frameworks: ['Foundation', 'CoreGraphics', 'UIKit', 'WebKit'],
+      outIpaPath: path.join(EVIDENCE_DIR, 'SafeAreaReg.ipa'),
+      objcSource: `
+#import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
+
+@interface SafeAreaRegDelegate : UIResponder <UIApplicationDelegate, WKNavigationDelegate>
+@property (strong, nonatomic) UIWindow *window;
+@property (strong, nonatomic) WKWebView *webView;
+@end
+
+@implementation SafeAreaRegDelegate
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    (void)application; (void)launchOptions;
+    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    UIViewController *vc = [[UIViewController alloc] init];
+    UIView *root = [[UIView alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    vc.view = root;
+    self.window.rootViewController = vc;
+
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:root.bounds configuration:[[WKWebViewConfiguration alloc] init]];
+    wv.navigationDelegate = self;
+    self.webView = wv;
+    NSURL *url = [NSURL fileURLWithPath:@${JSON.stringify(mainHtmlPath)}];
+    [wv loadFileURL:url allowingReadAccessToURL:[url URLByDeletingLastPathComponent]];
+    [root addSubview:wv];
+    [self.window makeKeyAndVisible];
+    return YES;
+}
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)navigation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [webView evaluateJavaScript:@"JSON.stringify(window.__collectState())" completionHandler:^(id portraitRes, NSError *err1) {
+            if (!portraitRes || err1) exit(21);
+            NSString *portraitJson = [portraitRes description];
+            // Rotate WKWebView to landscape (height x width) and verify updated env() values in main & child frames
+            CGRect f = webView.frame;
+            webView.frame = CGRectMake(0, 0, f.size.height, f.size.width);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                [webView evaluateJavaScript:@"JSON.stringify(window.__collectState())" completionHandler:^(id landRes, NSError *err2) {
+                    if (!landRes || err2) exit(22);
+                    NSString *combined = [NSString stringWithFormat:@"{\\"portrait\\":%@,\\"landscape\\":%@}", portraitJson, [landRes description]];
+                    [combined writeToFile:@${JSON.stringify(reportPath)} atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    exit(0);
+                }];
+            });
+        }];
+    });
+}
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass([SafeAreaRegDelegate class]));
+    }
+}
+`,
+    });
+
+    const result = await rewriteAndRunMachOZeroVm({
+      ipaOrBinaryPath: ipaPath,
+      dylibOutDir: TEST_DYLIB_DIR,
+      workDir: path.join(EVIDENCE_DIR, 'safearea-reg-workdir'),
+      device: 'iphone-17-pro',
+      guiMode: true,
+      timeoutMs: 20000,
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(fs.existsSync(reportPath)).toBe(true);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf-8')) as {
+      portrait: {
+        main: { top: string; right: string; bottom: string; left: string };
+        extPadding: { top: string; right: string; bottom: string; left: string };
+        inlinePaddingTop: string;
+        child: { top: string; right: string; bottom: string; left: string };
+        topBtnRect: { x: number; y: number; width: number; height: number };
+        bottomBtnRect: { x: number; y: number; width: number; height: number };
+        topHitId: string;
+        bottomHitId: string;
+        clicks: string[];
+      };
+      landscape: {
+        main: { top: string; right: string; bottom: string; left: string };
+        extPadding: { top: string; right: string; bottom: string; left: string };
+        child: { top: string; right: string; bottom: string; left: string };
+      };
+    };
+
+    // Portrait main frame, external stylesheet, inline calc(), and child iframe
+    expect(report.portrait.main).toEqual({
+      top: `${preset.safeArea.top}px`,
+      right: `${preset.safeArea.right}px`,
+      bottom: `${preset.safeArea.bottom}px`,
+      left: `${preset.safeArea.left}px`,
+    });
+    expect(report.portrait.extPadding).toEqual({
+      top: `${preset.safeArea.top}px`,
+      right: `${preset.safeArea.right}px`,
+      bottom: `${preset.safeArea.bottom}px`,
+      left: `${preset.safeArea.left}px`,
+    });
+    expect(report.portrait.inlinePaddingTop).toBe(`${preset.safeArea.top + 10}px`);
+    expect(report.portrait.child).toEqual({
+      top: `${preset.safeArea.top}px`,
+      right: `${preset.safeArea.right}px`,
+      bottom: `${preset.safeArea.bottom}px`,
+      left: `${preset.safeArea.left}px`,
+    });
+
+    // Hit-testing matches drawn geometry
+    expect(report.portrait.topBtnRect.y).toBe(preset.safeArea.top);
+    expect(report.portrait.bottomBtnRect.y).toBe(preset.height - preset.safeArea.bottom - 50);
+    expect(report.portrait.topHitId).toBe('top-btn');
+    expect(report.portrait.bottomHitId).toBe('bottom-btn');
+    expect(report.portrait.clicks).toEqual(['top-btn', 'bottom-btn']);
+
+    // Landscape after rotation (both main frame, external stylesheet, and child iframe)
+    expect(report.landscape.main).toEqual({
+      top: `${preset.safeAreaLandscape.top}px`,
+      right: `${preset.safeAreaLandscape.right}px`,
+      bottom: `${preset.safeAreaLandscape.bottom}px`,
+      left: `${preset.safeAreaLandscape.left}px`,
+    });
+    expect(report.landscape.extPadding).toEqual({
+      top: `${preset.safeAreaLandscape.top}px`,
+      right: `${preset.safeAreaLandscape.right}px`,
+      bottom: `${preset.safeAreaLandscape.bottom}px`,
+      left: `${preset.safeAreaLandscape.left}px`,
+    });
+    expect(report.landscape.child).toEqual({
+      top: `${preset.safeAreaLandscape.top}px`,
+      right: `${preset.safeAreaLandscape.right}px`,
+      bottom: `${preset.safeAreaLandscape.bottom}px`,
+      left: `${preset.safeAreaLandscape.left}px`,
+    });
+  }, 30000);
 });

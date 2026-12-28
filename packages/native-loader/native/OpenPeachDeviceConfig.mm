@@ -77,6 +77,15 @@ const OpenPeachDeviceConfig *op_getDeviceConfig(void) {
             fps = 60.0;
         }
 
+        double landTop = safeTop;
+        double landBottom = safeBottom;
+        double landLeft = safeLeft;
+        double landRight = safeRight;
+        op_parseDoubleEnv("OPENPEACH_SAFE_AREA_LANDSCAPE_TOP", 0.0, NO, &landTop);
+        op_parseDoubleEnv("OPENPEACH_SAFE_AREA_LANDSCAPE_BOTTOM", 0.0, NO, &landBottom);
+        op_parseDoubleEnv("OPENPEACH_SAFE_AREA_LANDSCAPE_LEFT", 0.0, NO, &landLeft);
+        op_parseDoubleEnv("OPENPEACH_SAFE_AREA_LANDSCAPE_RIGHT", 0.0, NO, &landRight);
+
         gConfig.width = (CGFloat)width;
         gConfig.height = (CGFloat)height;
         gConfig.scale = (CGFloat)scale;
@@ -84,7 +93,31 @@ const OpenPeachDeviceConfig *op_getDeviceConfig(void) {
         gConfig.safeAreaBottom = (CGFloat)safeBottom;
         gConfig.safeAreaLeft = (CGFloat)safeLeft;
         gConfig.safeAreaRight = (CGFloat)safeRight;
+        gConfig.safeAreaLandscapeTop = (CGFloat)landTop;
+        gConfig.safeAreaLandscapeBottom = (CGFloat)landBottom;
+        gConfig.safeAreaLandscapeLeft = (CGFloat)landLeft;
+        gConfig.safeAreaLandscapeRight = (CGFloat)landRight;
         gConfig.fps = (NSInteger)llround(fps);
     });
     return &gConfig;
+}
+
+OpenPeachSafeAreaInsets op_activeSafeAreaInsetsForSize(CGSize size) {
+    const OpenPeachDeviceConfig *cfg = op_getDeviceConfig();
+    BOOL presetIsPortrait = (cfg->height >= cfg->width);
+    BOOL sizeIsLandscape = (size.width > 0 && size.height > 0 && size.width > size.height);
+    if (presetIsPortrait && sizeIsLandscape) {
+        return {
+            cfg->safeAreaLandscapeTop,
+            cfg->safeAreaLandscapeLeft,
+            cfg->safeAreaLandscapeBottom,
+            cfg->safeAreaLandscapeRight,
+        };
+    }
+    return {
+        cfg->safeAreaTop,
+        cfg->safeAreaLeft,
+        cfg->safeAreaBottom,
+        cfg->safeAreaRight,
+    };
 }
