@@ -1,9 +1,185 @@
 #include "fabric_ui_manager.h"
 
+#include <iostream>
 #include <memory>
 #include <sstream>
+#include <unordered_set>
 
 namespace openpeach {
+
+namespace {
+
+void inspectEventProps(jsi::Runtime& rt, const jsi::Value& propsVal, ShadowNodeHostObject& node) {
+  if (!propsVal.isObject()) return;
+  jsi::Object obj = propsVal.getObject(rt);
+  if (obj.hasProperty(rt, "onLayout")) {
+    jsi::Value v = obj.getProperty(rt, "onLayout");
+    if (!v.isUndefined() && !v.isNull() && (!v.isBool() || v.getBool())) {
+      node.hasOnLayout = true;
+    }
+  }
+  if (obj.hasProperty(rt, "onInsetsChange")) {
+    jsi::Value v = obj.getProperty(rt, "onInsetsChange");
+    if (!v.isUndefined() && !v.isNull() && (!v.isBool() || v.getBool())) {
+      node.hasOnInsetsChange = true;
+    }
+  }
+}
+
+void queueEventsForSubtree(const std::shared_ptr<ShadowNodeHostObject>& node, HostState& state) {
+  if (!node) return;
+  if (node->eventTarget) {
+    if (node->viewName == "RNCSafeAreaProvider" &&
+        state.dispatchedInsetsTags.insert(node->reactTag).second) {
+      PendingFabricEvent ev;
+      ev.reactTag = node->reactTag;
+      ev.eventName = "topInsetsChange";
+      ev.eventTarget = node->eventTarget;
+      ev.payloadKind = "insets";
+      ev.x = 0.0;
+      ev.y = 0.0;
+      ev.width = state.config.width;
+      ev.height = state.config.height;
+      state.pendingFabricEvents.push_back(std::move(ev));
+    }
+    if (node->hasOnLayout && state.dispatchedLayoutTags.insert(node->reactTag).second) {
+      PendingFabricEvent ev;
+      ev.reactTag = node->reactTag;
+      ev.eventName = "topLayout";
+      ev.eventTarget = node->eventTarget;
+      ev.payloadKind = "layout";
+      ev.x = 0.0;
+      ev.y = 0.0;
+      ev.width = state.config.width;
+      ev.height = state.config.height;
+      state.pendingFabricEvents.push_back(std::move(ev));
+    }
+  }
+  for (const auto& child : node->children) {
+    queueEventsForSubtree(child, state);
+  }
+}
+
+void clearNodeHandles(const std::shared_ptr<ShadowNodeHostObject>& node,
+                      std::unordered_set<const ShadowNodeHostObject*>& visited) {
+  if (!node || !visited.insert(node.get()).second) return;
+  node->eventTarget.reset();
+  for (const auto& c : node->children) {
+    clearNodeHandles(c, visited);
+  }
+}
+
+void serializeNodeJson(const std::shared_ptr<ShadowNodeHostObject>& node,
+                       std::ostringstream& oss,
+                       int indent) {
+  if (!node) {
+    oss << "null";
+    return;
+  }
+  std::string pad(static_cast<size_t>(indent), ' ');
+  oss << pad << "{\n";
+  oss << pad << "  \"reactTag\": " << node->reactTag << ",\n";
+  oss << pad << "  \"viewName\": \"" << jsonEscape(node->viewName) << "\",\n";
+  oss << pad << "  \"rootTag\": " << node->rootTag << ",\n";
+  oss << pad << "  \"props\": " << (node->propsJson.empty() ? "{}" : node->propsJson) << ",\n";
+  oss << pad << "  \"children\": [";
+  if (!node->children.empty()) {
+    oss << "\n";
+    for (size_t i = 0; i < node->children.size(); ++i) {
+      serializeNodeJson(node->children[i], oss, indent + 4);
+      if (i + 1 < node->children.size()) oss << ",";
+      oss << "\n";
+    }
+    oss << pad << "  ]";
+  } else {
+    oss << "]";
+  }
+  oss << "\n" << pad << "}";
+}
+
+size_t countNodeSubtree(const std::shared_ptr<ShadowNodeHostObject>& node) {
+  if (!node) return 0;
+  size_t total = 1;
+  for (const auto& c : node->children) {
+    total += countNodeSubtree(c);
+  }
+  return total;
+}
+
+jsi::Object buildDirectEventTypes(jsi::Runtime& rt) {
+  jsi::Object direct(rt);
+  const std::pair<const char*, const char*> events[] = {
+      {"topLayout", "onLayout"},
+      {"topInsetsChange", "onInsetsChange"},
+      {"topContentSizeChange", "onContentSizeChange"},
+      {"topScroll", "onScroll"},
+      {"topScrollBeginDrag", "onScrollBeginDrag"},
+      {"topScrollEndDrag", "onScrollEndDrag"},
+      {"topMomentumScrollBegin", "onMomentumScrollBegin"},
+      {"topMomentumScrollEnd", "onMomentumScrollEnd"},
+      {"topLoad", "onLoad"},
+      {"topLoadStart", "onLoadStart"},
+      {"topLoadEnd", "onLoadEnd"},
+      {"topError", "onError"},
+      {"topAppear", "onAppear"},
+      {"topDisappear", "onDisappear"},
+      {"topWillAppear", "onWillAppear"},
+      {"topWillDisappear", "onWillDisappear"},
+      {"topFinishTransitioning", "onFinishTransitioning"},
+      {"topHeaderHeightChange", "onHeaderHeightChange"},
+      {"topHeaderBackButtonClicked", "onHeaderBackButtonClicked"},
+      {"topNativeDismissCancelled", "onNativeDismissCancelled"},
+      {"topTransitionProgress", "onTransitionProgress"},
+      {"topSheetDetentChanged", "onSheetDetentChanged"},
+      {"topChange", "onChange"},
+      {"topChangeText", "onChangeText"},
+      {"topFocus", "onFocus"},
+      {"topBlur", "onBlur"},
+      {"topSubmitEditing", "onSubmitEditing"},
+      {"topEndEditing", "onEndEditing"},
+      {"topKeyPress", "onKeyPress"},
+      {"topSelectionChange", "onSelectionChange"},
+      {"topRefresh", "onRefresh"},
+      {"topRequestClose", "onRequestClose"},
+      {"topShow", "onShow"},
+      {"topDismiss", "onDismiss"},
+      {"topGestureHandlerEvent", "onGestureHandlerEvent"},
+      {"topGestureHandlerStateChange", "onGestureHandlerStateChange"},
+  };
+  for (const auto& kv : events) {
+    jsi::Object entry(rt);
+    entry.setProperty(rt, "registrationName", jsi::String::createFromUtf8(rt, kv.second));
+    direct.setProperty(rt, kv.first, std::move(entry));
+  }
+  return direct;
+}
+
+jsi::Object buildBubblingEventTypes(jsi::Runtime& rt) {
+  jsi::Object bubbling(rt);
+  const std::pair<const char*, std::pair<const char*, const char*>> events[] = {
+      {"topPress", {"onPress", "onPressCapture"}},
+      {"topTouchStart", {"onTouchStart", "onTouchStartCapture"}},
+      {"topTouchMove", {"onTouchMove", "onTouchMoveCapture"}},
+      {"topTouchEnd", {"onTouchEnd", "onTouchEndCapture"}},
+      {"topTouchCancel", {"onTouchCancel", "onTouchCancelCapture"}},
+      {"topChange", {"onChange", "onChangeCapture"}},
+      {"topSubmitEditing", {"onSubmitEditing", "onSubmitEditingCapture"}},
+      {"topEndEditing", {"onEndEditing", "onEndEditingCapture"}},
+      {"topFocus", {"onFocus", "onFocusCapture"}},
+      {"topBlur", {"onBlur", "onBlurCapture"}},
+  };
+  for (const auto& kv : events) {
+    jsi::Object phased(rt);
+    phased.setProperty(rt, "bubbled", jsi::String::createFromUtf8(rt, kv.second.first));
+    phased.setProperty(rt, "captured", jsi::String::createFromUtf8(rt, kv.second.second));
+    jsi::Object entry(rt);
+    entry.setProperty(rt, "phasedRegistrationNames", std::move(phased));
+    bubbling.setProperty(rt, kv.first, std::move(entry));
+  }
+  return bubbling;
+}
+
+} // namespace
 
 jsi::Value ShadowNodeHostObject::get(jsi::Runtime& rt, const jsi::PropNameID& prop) {
   std::string k = prop.utf8(rt);
@@ -16,7 +192,7 @@ jsi::Value ShadowNodeHostObject::get(jsi::Runtime& rt, const jsi::PropNameID& pr
 
 jsi::Value ChildSetHostObject::get(jsi::Runtime& rt, const jsi::PropNameID& prop) {
   std::string k = prop.utf8(rt);
-  if (k == "length") return jsi::Value(static_cast<int>(childHandles.size()));
+  if (k == "length") return jsi::Value(static_cast<int>(children.size()));
   return jsi::Value::undefined();
 }
 
@@ -31,14 +207,21 @@ jsi::Value FabricUIManagerHostObject::get(jsi::Runtime& rt, const jsi::PropNameI
           int reactTag = count > 0 && args[0].isNumber() ? static_cast<int>(args[0].getNumber()) : 0;
           std::string viewName = count > 1 && args[1].isString() ? args[1].getString(rt).utf8(rt) : "";
           int rootTag = count > 2 && args[2].isNumber() ? static_cast<int>(args[2].getNumber()) : 0;
-          std::string propsStr = count > 3 ? jsValueSummary(rt, args[3]) : "{}";
+          std::string propsSummary = count > 3 ? jsValueSummary(rt, args[3]) : "{}";
+          std::string propsJson = count > 3 ? jsValueToJson(rt, args[3]) : "{}";
           int handle = st->nextShadowNodeHandle++;
           st->activeShadowNodes.insert(handle);
+          auto node = std::make_shared<ShadowNodeHostObject>(handle, reactTag, viewName, rootTag, std::move(propsJson));
+          if (count > 3) {
+            inspectEventProps(rt, args[3], *node);
+          }
+          if (count > 4 && !args[4].isUndefined() && !args[4].isNull()) {
+            node->eventTarget = std::make_shared<jsi::Value>(rt, args[4]);
+          }
           std::ostringstream oss;
-          oss << "tag=" << reactTag << ", view=\"" << viewName << "\", root=" << rootTag << ", props=" << propsStr;
+          oss << "tag=" << reactTag << ", view=\"" << viewName << "\", root=" << rootTag << ", props=" << propsSummary;
           st->logUi("Fabric", "createNode", oss.str());
-          return jsi::Object::createFromHostObject(
-              rt, std::make_shared<ShadowNodeHostObject>(handle, reactTag, viewName, rootTag));
+          return jsi::Object::createFromHostObject(rt, std::move(node));
         });
   }
 
@@ -57,17 +240,36 @@ jsi::Value FabricUIManagerHostObject::get(jsi::Runtime& rt, const jsi::PropNameI
           st->activeShadowNodes.insert(handle);
           int reactTag = 0, rootTag = 0;
           std::string viewName = "ClonedNode";
+          std::string propsJson = "{}";
+          std::shared_ptr<ShadowNodeHostObject> prev;
           if (count > 0 && args[0].isObject()) {
             auto obj = args[0].getObject(rt);
             if (obj.isHostObject<ShadowNodeHostObject>(rt)) {
-              auto prev = obj.getHostObject<ShadowNodeHostObject>(rt);
+              prev = obj.getHostObject<ShadowNodeHostObject>(rt);
               reactTag = prev->reactTag;
               rootTag = prev->rootTag;
               viewName = prev->viewName;
+              propsJson = prev->propsJson;
             }
           }
-          return jsi::Object::createFromHostObject(
-              rt, std::make_shared<ShadowNodeHostObject>(handle, reactTag, viewName, rootTag));
+          const bool replaceProps = (method == "cloneNodeWithNewProps" || method == "cloneNodeWithNewChildrenAndProps");
+          const bool replaceChildren = (method == "cloneNodeWithNewChildren" || method == "cloneNodeWithNewChildrenAndProps");
+          if (replaceProps && count > 1 && args[1].isObject()) {
+            propsJson = jsValueToJson(rt, args[1]);
+          }
+          auto cloned = std::make_shared<ShadowNodeHostObject>(handle, reactTag, viewName, rootTag, std::move(propsJson));
+          if (prev) {
+            cloned->eventTarget = prev->eventTarget;
+            cloned->hasOnLayout = prev->hasOnLayout;
+            cloned->hasOnInsetsChange = prev->hasOnInsetsChange;
+            if (!replaceChildren) {
+              cloned->children = prev->children;
+            }
+          }
+          if (replaceProps && count > 1) {
+            inspectEventProps(rt, args[1], *cloned);
+          }
+          return jsi::Object::createFromHostObject(rt, std::move(cloned));
         });
   }
 
@@ -81,32 +283,119 @@ jsi::Value FabricUIManagerHostObject::get(jsi::Runtime& rt, const jsi::PropNameI
         });
   }
 
-  if (method == "appendChild" || method == "appendChildToSet") {
+  if (method == "appendChild") {
     return jsi::Function::createFromHostFunction(
         rt, prop, 2,
-        [st, method](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+        [st](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
           std::ostringstream oss;
           for (size_t i = 0; i < count; ++i) {
             if (i > 0) oss << ", ";
             oss << jsValueSummary(rt, args[i]);
           }
-          st->logUi("Fabric", method, oss.str());
-          if (method == "appendChildToSet" && count >= 2 && args[0].isObject() && args[1].isObject()) {
-            auto setObj = args[0].getObject(rt);
-            auto nodeObj = args[1].getObject(rt);
-            if (setObj.isHostObject<ChildSetHostObject>(rt) && nodeObj.isHostObject<ShadowNodeHostObject>(rt)) {
-              setObj.getHostObject<ChildSetHostObject>(rt)->childHandles.push_back(
-                  nodeObj.getHostObject<ShadowNodeHostObject>(rt)->handle);
+          st->logUi("Fabric", "appendChild", oss.str());
+          if (count >= 2 && args[0].isObject() && args[1].isObject()) {
+            auto parentObj = args[0].getObject(rt);
+            auto childObj = args[1].getObject(rt);
+            if (parentObj.isHostObject<ShadowNodeHostObject>(rt) &&
+                childObj.isHostObject<ShadowNodeHostObject>(rt)) {
+              parentObj.getHostObject<ShadowNodeHostObject>(rt)->children.push_back(
+                  childObj.getHostObject<ShadowNodeHostObject>(rt));
             }
           }
           return jsi::Value::undefined();
         });
   }
 
-  if (method == "completeRoot" || method == "registerEventHandler" ||
-      method == "dispatchCommand" || method == "sendAccessibilityEvent" ||
-      method == "setNativeProps" || method == "measure" ||
-      method == "measureInWindow" || method == "measureLayout") {
+  if (method == "appendChildToSet") {
+    return jsi::Function::createFromHostFunction(
+        rt, prop, 2,
+        [st](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+          std::ostringstream oss;
+          for (size_t i = 0; i < count; ++i) {
+            if (i > 0) oss << ", ";
+            oss << jsValueSummary(rt, args[i]);
+          }
+          st->logUi("Fabric", "appendChildToSet", oss.str());
+          if (count >= 2 && args[0].isObject() && args[1].isObject()) {
+            auto setObj = args[0].getObject(rt);
+            auto nodeObj = args[1].getObject(rt);
+            if (setObj.isHostObject<ChildSetHostObject>(rt) &&
+                nodeObj.isHostObject<ShadowNodeHostObject>(rt)) {
+              auto set = setObj.getHostObject<ChildSetHostObject>(rt);
+              auto node = nodeObj.getHostObject<ShadowNodeHostObject>(rt);
+              set->childHandles.push_back(node->handle);
+              set->children.push_back(std::move(node));
+            }
+          }
+          return jsi::Value::undefined();
+        });
+  }
+
+  if (method == "completeRoot") {
+    return jsi::Function::createFromHostFunction(
+        rt, prop, 2,
+        [st](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+          int rootTag = (count >= 1 && args[0].isNumber()) ? static_cast<int>(args[0].getNumber()) : 1;
+          std::ostringstream oss;
+          for (size_t i = 0; i < count; ++i) {
+            if (i > 0) oss << ", ";
+            oss << jsValueSummary(rt, args[i]);
+          }
+          st->logUi("Fabric", "completeRoot", oss.str());
+          if (count >= 2 && args[1].isObject() && args[1].getObject(rt).isHostObject<ChildSetHostObject>(rt)) {
+            auto set = args[1].getObject(rt).getHostObject<ChildSetHostObject>(rt);
+            st->committedRoots[rootTag] = set->children;
+            ++st->committedRootCount;
+            for (const auto& child : set->children) {
+              queueEventsForSubtree(child, *st);
+            }
+          }
+          return jsi::Value::undefined();
+        });
+  }
+
+  if (method == "registerEventHandler") {
+    return jsi::Function::createFromHostFunction(
+        rt, prop, 1,
+        [st](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+          st->logUi("Fabric", "registerEventHandler", count > 0 ? jsValueSummary(rt, args[0]) : "");
+          if (count >= 1 && args[0].isObject() && args[0].getObject(rt).isFunction(rt)) {
+            st->fabricEventHandler = std::make_shared<jsi::Function>(args[0].getObject(rt).asFunction(rt));
+          }
+          return jsi::Value::undefined();
+        });
+  }
+
+  if (method == "measure" || method == "measureInWindow") {
+    return jsi::Function::createFromHostFunction(
+        rt, prop, 2,
+        [st, method](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+          st->logUi("Fabric", method, count > 0 ? jsValueSummary(rt, args[0]) : "");
+          if (count >= 2 && args[1].isObject() && args[1].getObject(rt).isFunction(rt)) {
+            auto cb = args[1].getObject(rt).asFunction(rt);
+            if (method == "measure") {
+              cb.call(rt, 0.0, 0.0, st->config.width, st->config.height, 0.0, 0.0);
+            } else {
+              cb.call(rt, 0.0, 0.0, st->config.width, st->config.height);
+            }
+          }
+          return jsi::Value::undefined();
+        });
+  }
+
+  if (method == "measureLayout") {
+    return jsi::Function::createFromHostFunction(
+        rt, prop, 4,
+        [st](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
+          st->logUi("Fabric", "measureLayout", "");
+          if (count >= 4 && args[3].isObject() && args[3].getObject(rt).isFunction(rt)) {
+            args[3].getObject(rt).asFunction(rt).call(rt, 0.0, 0.0, st->config.width, st->config.height);
+          }
+          return jsi::Value::undefined();
+        });
+  }
+
+  if (method == "dispatchCommand" || method == "sendAccessibilityEvent" || method == "setNativeProps") {
     return jsi::Function::createFromHostFunction(
         rt, prop, 2,
         [st, method](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
@@ -136,6 +425,111 @@ jsi::Value FabricUIManagerHostObject::get(jsi::Runtime& rt, const jsi::PropNameI
   return jsi::Value::undefined();
 }
 
+bool dispatchPendingFabricEvents(jsi::Runtime& rt, HostState& state) {
+  if (!state.fabricEventHandler || state.pendingFabricEvents.empty()) {
+    return false;
+  }
+  auto queue = std::move(state.pendingFabricEvents);
+  state.pendingFabricEvents.clear();
+
+  for (const auto& ev : queue) {
+    if (!ev.eventTarget) continue;
+    try {
+      jsi::Object payload(rt);
+      if (ev.payloadKind == "insets") {
+        jsi::Object insets(rt);
+        insets.setProperty(rt, "top", state.config.insetTop);
+        insets.setProperty(rt, "right", state.config.insetRight);
+        insets.setProperty(rt, "bottom", state.config.insetBottom);
+        insets.setProperty(rt, "left", state.config.insetLeft);
+        jsi::Object frame(rt);
+        frame.setProperty(rt, "x", ev.x);
+        frame.setProperty(rt, "y", ev.y);
+        frame.setProperty(rt, "width", ev.width);
+        frame.setProperty(rt, "height", ev.height);
+        payload.setProperty(rt, "insets", std::move(insets));
+        payload.setProperty(rt, "frame", std::move(frame));
+      } else {
+        jsi::Object layout(rt);
+        layout.setProperty(rt, "x", ev.x);
+        layout.setProperty(rt, "y", ev.y);
+        layout.setProperty(rt, "width", ev.width);
+        layout.setProperty(rt, "height", ev.height);
+        payload.setProperty(rt, "layout", std::move(layout));
+      }
+      state.logUi("Fabric", "dispatchEvent",
+                  "tag=" + std::to_string(ev.reactTag) + ", event=\"" + ev.eventName + "\"");
+      ++state.dispatchedFabricEvents;
+      state.fabricEventHandler->call(
+          rt,
+          jsi::Value(rt, *ev.eventTarget),
+          jsi::String::createFromUtf8(rt, ev.eventName),
+          std::move(payload));
+      rt.drainMicrotasks();
+    } catch (const jsi::JSError& e) {
+      std::string msg = "Fabric event dispatch error (" + ev.eventName + "): " + e.getMessage();
+      state.exceptions.push_back(msg);
+      std::cerr << "[FabricEventError] " << msg << "\n";
+    }
+  }
+  return true;
+}
+
+std::string serializeCommittedTreeJson(const HostState& state, int rootTag) {
+  std::ostringstream oss;
+  oss << "{\n";
+  oss << "  \"rootTag\": " << rootTag << ",\n";
+  oss << "  \"viewport\": { \"width\": " << state.config.width
+      << ", \"height\": " << state.config.height
+      << ", \"scale\": " << state.config.scale << " },\n";
+  oss << "  \"committedRootCount\": " << state.committedRootCount << ",\n";
+  oss << "  \"nodeCount\": " << countCommittedTreeNodes(state, rootTag) << ",\n";
+  oss << "  \"children\": [";
+  auto it = state.committedRoots.find(rootTag);
+  if (it != state.committedRoots.end() && !it->second.empty()) {
+    oss << "\n";
+    for (size_t i = 0; i < it->second.size(); ++i) {
+      serializeNodeJson(it->second[i], oss, 4);
+      if (i + 1 < it->second.size()) oss << ",";
+      oss << "\n";
+    }
+    oss << "  ]";
+  } else {
+    oss << "]";
+  }
+  oss << "\n}\n";
+  return oss.str();
+}
+
+size_t countCommittedTreeNodes(const HostState& state, int rootTag) {
+  auto it = state.committedRoots.find(rootTag);
+  if (it == state.committedRoots.end()) return 0;
+  size_t total = 0;
+  for (const auto& c : it->second) {
+    total += countNodeSubtree(c);
+  }
+  return total;
+}
+
+void clearShadowTreeHandles(HostState& state) {
+  state.fabricEventHandler.reset();
+  state.pendingFabricEvents.clear();
+  std::unordered_set<const ShadowNodeHostObject*> visited;
+  for (auto& kv : state.committedRoots) {
+    for (auto& node : kv.second) {
+      clearNodeHandles(node, visited);
+    }
+  }
+  state.committedRoots.clear();
+}
+
+jsi::Object makeDefaultEventTypes(jsi::Runtime& rt) {
+  jsi::Object ev(rt);
+  ev.setProperty(rt, "bubblingEventTypes", buildBubblingEventTypes(rt));
+  ev.setProperty(rt, "directEventTypes", buildDirectEventTypes(rt));
+  return ev;
+}
+
 jsi::Object makeViewManagerConfig(jsi::Runtime& rt, const std::string& viewName) {
   jsi::Object cfg(rt);
   cfg.setProperty(rt, "uiViewClassName", jsi::String::createFromUtf8(rt, viewName));
@@ -143,13 +537,26 @@ jsi::Object makeViewManagerConfig(jsi::Runtime& rt, const std::string& viewName)
   const char* commonProps[] = {
       "style", "testID", "accessible", "accessibilityLabel", "accessibilityRole",
       "accessibilityState", "accessibilityHint", "nativeID", "pointerEvents",
-      "onLayout", "collapsable", "removeClippedSubviews", "importantForAccessibility",
-      "hitSlop", "needsOffscreenAlphaCompositing", "renderToHardwareTextureAndroid",
-      "numberOfLines", "ellipsizeMode", "selectable", "allowFontScaling",
-      "value", "defaultValue", "placeholder", "editable", "multiline", "secureTextEntry",
+      "onLayout", "onInsetsChange", "collapsable", "removeClippedSubviews",
+      "importantForAccessibility", "hitSlop", "needsOffscreenAlphaCompositing",
+      "renderToHardwareTextureAndroid", "numberOfLines", "ellipsizeMode",
+      "selectable", "allowFontScaling", "text", "value", "defaultValue",
+      "placeholder", "placeholderTextColor", "editable", "multiline", "secureTextEntry",
       "source", "src", "resizeMode", "tintColor", "horizontal", "pagingEnabled",
       "showsHorizontalScrollIndicator", "showsVerticalScrollIndicator", "scrollEnabled",
-      "contentInset", "contentOffset", "overScrollMode", "bounces"
+      "contentInset", "contentOffset", "overScrollMode", "bounces",
+      "activityState", "stackPresentation", "stackAnimation", "gestureEnabled",
+      "statusBarStyle", "statusBarHidden", "navigationBarColor", "mode", "edges",
+      "hidden", "hideBackButton", "hideShadow", "backgroundColor", "color",
+      "title", "titleColor", "titleFontFamily", "titleFontSize", "titleFontWeight",
+      "backTitle", "backTitleVisible", "backTitleFontFamily", "backTitleFontSize",
+      "backButtonDisplayMode", "backButtonInCustomView", "disableBackButtonMenu",
+      "translucent", "topInsetEnabled", "consumeTopInset", "consumeLeftInset",
+      "consumeRightInset", "consumeBottomInset", "legacyTopInsetBehavior",
+      "direction", "largeTitle", "largeTitleColor", "largeTitleBackgroundColor",
+      "largeTitleFontFamily", "largeTitleFontSize", "largeTitleFontWeight",
+      "largeTitleHideShadow", "blurEffect", "headerLeftBarButtonItems",
+      "headerRightBarButtonItems", "userInterfaceStyle", "type", "hidesSharedBackground"
   };
   for (const char* p : commonProps) {
     nativeProps.setProperty(rt, p, true);
@@ -157,8 +564,8 @@ jsi::Object makeViewManagerConfig(jsi::Runtime& rt, const std::string& viewName)
   cfg.setProperty(rt, "NativeProps", std::move(nativeProps));
   cfg.setProperty(rt, "Constants", jsi::Object(rt));
   cfg.setProperty(rt, "Commands", jsi::Object(rt));
-  cfg.setProperty(rt, "directEventTypes", jsi::Object(rt));
-  cfg.setProperty(rt, "bubblingEventTypes", jsi::Object(rt));
+  cfg.setProperty(rt, "directEventTypes", buildDirectEventTypes(rt));
+  cfg.setProperty(rt, "bubblingEventTypes", buildBubblingEventTypes(rt));
   return cfg;
 }
 

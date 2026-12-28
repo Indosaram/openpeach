@@ -1,6 +1,7 @@
 #include "native_module_registry.h"
 #include "fabric_ui_manager.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -36,19 +37,32 @@ void NativeModuleRegistry::registerCoreModules() {
       c.setProperty(rt, "interfaceIdiom",
           jsi::String::createFromUtf8(rt, state_.config.formFactor == "tablet" ? "pad" : "phone"));
     } else {
-      int apiLevel = 35;
       if (!osVer.empty()) {
+        static const std::unordered_map<int, int> kAndroidApiLevel = {
+            {10, 29}, {11, 30}, {12, 31}, {13, 33}, {14, 34}, {15, 35}, {16, 36},
+        };
         int major = std::atoi(osVer.c_str());
-        if (major >= 10) apiLevel = major + 20;
+        auto it = kAndroidApiLevel.find(major);
+        if (it != kAndroidApiLevel.end()) {
+          c.setProperty(rt, "Version", it->second);
+        }
+        c.setProperty(rt, "Release", jsi::String::createFromUtf8(rt, osVer));
+      } else {
+        state_.logModule("method", "PlatformConstants", "Version", false, "unavailable: --os-version not provided");
       }
-      c.setProperty(rt, "Version", apiLevel);
-      c.setProperty(rt, "Release", jsi::String::createFromUtf8(rt, osVer));
-      c.setProperty(rt, "Serial", jsi::String::createFromUtf8(rt, "unknown"));
-      c.setProperty(rt, "Fingerprint", jsi::String::createFromUtf8(rt, brand + "/" + model + "/" + osVer));
+      if (!state_.config.serial.empty()) {
+        c.setProperty(rt, "Serial", jsi::String::createFromUtf8(rt, state_.config.serial));
+      } else {
+        state_.logModule("method", "PlatformConstants", "Serial", false, "unavailable: --serial not provided");
+      }
+      if (!state_.config.fingerprint.empty()) {
+        c.setProperty(rt, "Fingerprint", jsi::String::createFromUtf8(rt, state_.config.fingerprint));
+      } else {
+        state_.logModule("method", "PlatformConstants", "Fingerprint", false, "unavailable: --fingerprint not provided");
+      }
       c.setProperty(rt, "Model", jsi::String::createFromUtf8(rt, model));
       c.setProperty(rt, "Brand", jsi::String::createFromUtf8(rt, brand));
       c.setProperty(rt, "Manufacturer", jsi::String::createFromUtf8(rt, manufacturer));
-      c.setProperty(rt, "ServerHost", jsi::String::createFromUtf8(rt, "localhost:8081"));
       c.setProperty(rt, "uiMode", jsi::String::createFromUtf8(rt, "normal"));
     }
     return jsi::Value(rt, c);
@@ -67,7 +81,7 @@ void NativeModuleRegistry::registerCoreModules() {
       d.setProperty(rt, "width", state_.config.width);
       d.setProperty(rt, "height", state_.config.height);
       d.setProperty(rt, "scale", state_.config.scale);
-      d.setProperty(rt, "fontScale", 1.0);
+      d.setProperty(rt, "fontScale", state_.config.fontScale);
       return d;
     };
     auto makePhysicalDim = [&](jsi::Runtime& rt) {
@@ -75,7 +89,7 @@ void NativeModuleRegistry::registerCoreModules() {
       d.setProperty(rt, "width", physW);
       d.setProperty(rt, "height", physH);
       d.setProperty(rt, "scale", state_.config.scale);
-      d.setProperty(rt, "fontScale", 1.0);
+      d.setProperty(rt, "fontScale", state_.config.fontScale);
       d.setProperty(rt, "densityDpi", state_.config.scale * 160.0);
       return d;
     };
@@ -184,10 +198,7 @@ void NativeModuleRegistry::registerCoreModules() {
   });
   uiMgr->addMethod("getDefaultEventTypes", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     state_.logUi("UIManager", "getDefaultEventTypes", "");
-    jsi::Object ev(rt);
-    ev.setProperty(rt, "bubblingEventTypes", jsi::Object(rt));
-    ev.setProperty(rt, "directEventTypes", jsi::Object(rt));
-    return jsi::Value(rt, ev);
+    return jsi::Value(rt, makeDefaultEventTypes(rt));
   });
   const char* uiMutators[] = {
       "createView", "updateView", "manageChildren", "setChildren",
@@ -247,7 +258,14 @@ void NativeModuleRegistry::registerCoreModules() {
     jsi::Object c(rt);
     c.setProperty(rt, "isRTL", state_.forceRTL);
     c.setProperty(rt, "doLeftAndRightSwapInRTL", state_.swapLeftAndRightInRTL);
-    c.setProperty(rt, "localeIdentifier", jsi::String::createFromUtf8(rt, "en_US"));
+    if (!state_.config.locale.empty()) {
+      std::string locId = state_.config.locale;
+      std::replace(locId.begin(), locId.end(), '-', '_');
+      c.setProperty(rt, "localeIdentifier", jsi::String::createFromUtf8(rt, locId));
+    } else {
+      state_.logModule("method", "I18nManager", "localeIdentifier", false, "unavailable: --locale not provided");
+      c.setProperty(rt, "localeIdentifier", jsi::Value::undefined());
+    }
     return jsi::Value(rt, c);
   });
   i18n->addMethod("allowRTL", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
@@ -329,6 +347,27 @@ void NativeModuleRegistry::registerCoreModules() {
     rect.setValueAtIndex(rt, 3, state_.config.height);
     return jsi::Value(rt, rect);
   });
+  nativeDom->addMethod("measure", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[1].isObject() && args[1].getObject(rt).isFunction(rt)) {
+      args[1].getObject(rt).asFunction(rt).call(
+          rt, 0.0, 0.0, state_.config.width, state_.config.height, 0.0, 0.0);
+    }
+    return jsi::Value::undefined();
+  });
+  nativeDom->addMethod("measureInWindow", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[1].isObject() && args[1].getObject(rt).isFunction(rt)) {
+      args[1].getObject(rt).asFunction(rt).call(
+          rt, 0.0, 0.0, state_.config.width, state_.config.height);
+    }
+    return jsi::Value::undefined();
+  });
+  nativeDom->addMethod("measureLayout", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 4 && args[3].isObject() && args[3].getObject(rt).isFunction(rt)) {
+      args[3].getObject(rt).asFunction(rt).call(
+          rt, 0.0, 0.0, state_.config.width, state_.config.height);
+    }
+    return jsi::Value::undefined();
+  });
   registerModule("NativeDOMCxx", nativeDom);
 
   // 13. ImageLoader (react-native@0.86.3 — partial: getConstants/queryCache implemented; network fetch unimplemented)
@@ -351,6 +390,210 @@ void NativeModuleRegistry::registerCoreModules() {
   auto wsMod = std::make_shared<LoggedModuleHostObject>(state_, "WebSocketModule", true);
   wsMod->addEventEmitterMethods();
   registerModule("WebSocketModule", wsMod);
+
+  // 16. IntentAndroid & LinkingManager (react-native@0.86.3 — Linking TurboModules)
+  auto openedUrls = std::make_shared<std::vector<std::string>>();
+  auto makeLinkingModule = [this, openedUrls](const std::string& modName) {
+    auto mod = std::make_shared<LoggedModuleHostObject>(state_, modName, false);
+    mod->addMethod("getInitialURL", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+      auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+      return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::null());
+    });
+    mod->addMethod("canOpenURL", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+      std::string url = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
+      bool ok = url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
+      auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+      return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value(ok));
+    });
+    mod->addMethod("openURL", [openedUrls](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+      std::string url = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
+      openedUrls->push_back(url);
+      auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+      return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
+    });
+    mod->addMethod("openSettings", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+      auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+      return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
+    });
+    mod->addMethod("sendIntent", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+      auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+      return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
+    });
+    mod->addEventEmitterMethods();
+    return mod;
+  };
+  registerModule("IntentAndroid", makeLinkingModule("IntentAndroid"));
+  registerModule("LinkingManager", makeLinkingModule("LinkingManager"));
+
+  // 17. NativeAnimatedModule (react-native@0.86.3 — real in-memory animated node graph)
+  struct AnimNode {
+    double value = 0.0;
+    double offset = 0.0;
+    std::string type;
+    std::vector<int> children;
+    std::vector<int> views;
+  };
+  auto animNodes = std::make_shared<std::unordered_map<int, AnimNode>>();
+  auto animListening = std::make_shared<std::unordered_set<int>>();
+  auto animBatchDepth = std::make_shared<int>(0);
+  auto nativeAnim = std::make_shared<LoggedModuleHostObject>(state_, "NativeAnimatedModule", true);
+  nativeAnim->addMethod("startOperationBatch", [animBatchDepth](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    ++(*animBatchDepth);
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("finishOperationBatch", [animBatchDepth](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    if (*animBatchDepth > 0) --(*animBatchDepth);
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("createAnimatedNode", [animNodes](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isObject()) {
+      int tag = static_cast<int>(args[0].getNumber());
+      jsi::Object cfg = args[1].getObject(rt);
+      AnimNode n;
+      if (cfg.hasProperty(rt, "type") && cfg.getProperty(rt, "type").isString()) {
+        n.type = cfg.getProperty(rt, "type").asString(rt).utf8(rt);
+      }
+      if (cfg.hasProperty(rt, "value") && cfg.getProperty(rt, "value").isNumber()) {
+        n.value = cfg.getProperty(rt, "value").getNumber();
+      }
+      if (cfg.hasProperty(rt, "offset") && cfg.getProperty(rt, "offset").isNumber()) {
+        n.offset = cfg.getProperty(rt, "offset").getNumber();
+      }
+      (*animNodes)[tag] = std::move(n);
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("updateAnimatedNodeConfig", [animNodes](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isObject()) {
+      int tag = static_cast<int>(args[0].getNumber());
+      jsi::Object cfg = args[1].getObject(rt);
+      auto& n = (*animNodes)[tag];
+      if (cfg.hasProperty(rt, "value") && cfg.getProperty(rt, "value").isNumber()) {
+        n.value = cfg.getProperty(rt, "value").getNumber();
+      }
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("getValue", [animNodes](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isObject() && args[1].getObject(rt).isFunction(rt)) {
+      int tag = static_cast<int>(args[0].getNumber());
+      auto it = animNodes->find(tag);
+      double v = (it != animNodes->end()) ? (it->second.value + it->second.offset) : 0.0;
+      args[1].getObject(rt).asFunction(rt).call(rt, jsi::Value(v));
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("startListeningToAnimatedNodeValue", [animListening](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) animListening->insert(static_cast<int>(args[0].getNumber()));
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("stopListeningToAnimatedNodeValue", [animListening](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) animListening->erase(static_cast<int>(args[0].getNumber()));
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("connectAnimatedNodes", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
+      (*animNodes)[static_cast<int>(args[0].getNumber())].children.push_back(static_cast<int>(args[1].getNumber()));
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("disconnectAnimatedNodes", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
+      auto it = animNodes->find(static_cast<int>(args[0].getNumber()));
+      if (it != animNodes->end()) {
+        int child = static_cast<int>(args[1].getNumber());
+        auto& c = it->second.children;
+        c.erase(std::remove(c.begin(), c.end(), child), c.end());
+      }
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("startAnimatingNode", [animNodes](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 3 && args[1].isNumber() && args[2].isObject()) {
+      int nodeTag = static_cast<int>(args[1].getNumber());
+      jsi::Object cfg = args[2].getObject(rt);
+      if (cfg.hasProperty(rt, "toValue") && cfg.getProperty(rt, "toValue").isNumber()) {
+        (*animNodes)[nodeTag].value = cfg.getProperty(rt, "toValue").getNumber();
+      }
+    }
+    if (count >= 4 && args[3].isObject() && args[3].getObject(rt).isFunction(rt)) {
+      jsi::Object res(rt);
+      res.setProperty(rt, "finished", true);
+      args[3].getObject(rt).asFunction(rt).call(rt, std::move(res));
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("stopAnimation", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("setAnimatedNodeValue", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
+      (*animNodes)[static_cast<int>(args[0].getNumber())].value = args[1].getNumber();
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("setAnimatedNodeOffset", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
+      (*animNodes)[static_cast<int>(args[0].getNumber())].offset = args[1].getNumber();
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("flattenAnimatedNodeOffset", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) {
+      auto& n = (*animNodes)[static_cast<int>(args[0].getNumber())];
+      n.value += n.offset;
+      n.offset = 0.0;
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("extractAnimatedNodeOffset", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) {
+      auto& n = (*animNodes)[static_cast<int>(args[0].getNumber())];
+      n.offset += n.value;
+      n.value = 0.0;
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("connectAnimatedNodeToView", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
+      (*animNodes)[static_cast<int>(args[0].getNumber())].views.push_back(static_cast<int>(args[1].getNumber()));
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("disconnectAnimatedNodeFromView", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
+      auto it = animNodes->find(static_cast<int>(args[0].getNumber()));
+      if (it != animNodes->end()) {
+        int viewTag = static_cast<int>(args[1].getNumber());
+        auto& v = it->second.views;
+        v.erase(std::remove(v.begin(), v.end(), viewTag), v.end());
+      }
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("restoreDefaultValues", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) {
+      animNodes->erase(static_cast<int>(args[0].getNumber()));
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("dropAnimatedNode", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) {
+      animNodes->erase(static_cast<int>(args[0].getNumber()));
+    }
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("addAnimatedEventToView", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("removeAnimatedEventFromView", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("queueAndExecuteBatchedOperations", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addEventEmitterMethods();
+  registerModule("NativeAnimatedModule", nativeAnim);
 }
 
 } // namespace openpeach

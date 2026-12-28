@@ -1,6 +1,7 @@
 #include <hermes/hermes.h>
 #include <jsi/jsi.h>
 
+#include "fabric_ui_manager.h"
 #include "host_state.h"
 #include "native_module_registry.h"
 #include "report.h"
@@ -43,6 +44,36 @@ int main(int argc, char** argv) {
       cfg.bundlePath = argv[++i];
     } else if (arg == "--app" && i + 1 < argc) {
       cfg.appName = argv[++i];
+    } else if (arg == "--app-version" && i + 1 < argc) {
+      cfg.appVersion = argv[++i];
+    } else if (arg == "--build-number" && i + 1 < argc) {
+      cfg.buildNumber = argv[++i];
+    } else if (arg == "--bundle-id" && i + 1 < argc) {
+      cfg.bundleId = argv[++i];
+    } else if (arg == "--device-id" && i + 1 < argc) {
+      cfg.deviceId = argv[++i];
+    } else if (arg == "--build-id" && i + 1 < argc) {
+      cfg.buildId = argv[++i];
+    } else if (arg == "--fingerprint" && i + 1 < argc) {
+      cfg.fingerprint = argv[++i];
+    } else if (arg == "--serial" && i + 1 < argc) {
+      cfg.serial = argv[++i];
+    } else if (arg == "--locale" && i + 1 < argc) {
+      cfg.locale = argv[++i];
+    } else if (arg == "--timezone" && i + 1 < argc) {
+      cfg.timezone = argv[++i];
+    } else if (arg == "--color-scheme" && i + 1 < argc) {
+      cfg.colorScheme = argv[++i];
+    } else if (arg == "--font-scale" && i + 1 < argc) {
+      cfg.fontScale = std::stod(argv[++i]);
+    } else if (arg == "--bugsnag-api-key" && i + 1 < argc) {
+      cfg.bugsnagApiKey = argv[++i];
+    } else if (arg == "--firebase-api-key" && i + 1 < argc) {
+      cfg.firebaseApiKey = argv[++i];
+    } else if (arg == "--firebase-app-id" && i + 1 < argc) {
+      cfg.firebaseAppId = argv[++i];
+    } else if (arg == "--firebase-project-id" && i + 1 < argc) {
+      cfg.firebaseProjectId = argv[++i];
     } else if (arg == "--platform" && i + 1 < argc) {
       cfg.platform = argv[++i];
     } else if (arg == "--width" && i + 1 < argc) {
@@ -85,6 +116,8 @@ int main(int argc, char** argv) {
       cfg.maxTimerTicks = std::stoi(argv[++i]);
     } else if (arg == "--json-report" && i + 1 < argc) {
       cfg.jsonReportPath = argv[++i];
+    } else if (arg == "--tree-out" && i + 1 < argc) {
+      cfg.treeOutPath = argv[++i];
     } else if (!arg.empty() && arg[0] != '-' && cfg.bundlePath.empty()) {
       cfg.bundlePath = arg;
     }
@@ -110,6 +143,7 @@ int main(int argc, char** argv) {
 
   HostState state;
   state.config = cfg;
+  state.colorScheme = cfg.colorScheme;
 
   if (rootApi) {
     std::string sanityErr;
@@ -248,9 +282,14 @@ int main(int argc, char** argv) {
     std::ofstream out(cfg.jsonReportPath);
     out << report;
   }
+  if (!cfg.treeOutPath.empty()) {
+    std::ofstream treeOut(cfg.treeOutPath);
+    treeOut << serializeCommittedTreeJson(state, 1);
+  }
   std::cout << "__OPENPEACH_JSI_REPORT_BEGIN__\n" << report << "__OPENPEACH_JSI_REPORT_END__\n";
 
   // Release all JSI handles before HermesRuntime is destroyed.
+  clearShadowTreeHandles(state);
   state.linkedRootNodes.clear();
   state.timers.clear();
 

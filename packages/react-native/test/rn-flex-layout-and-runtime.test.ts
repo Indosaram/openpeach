@@ -116,6 +116,60 @@ describe('applyReactNativeFlexLayout — wrapping rows, rowGap/columnGap, aspect
     expect(clamped!.modelRect.width).toBeCloseTo(80, 1);
     expect(clamped!.modelRect.height).toBeCloseTo(50, 1);
   });
+
+  test('computes auto height for non-wrapping row containing nested flex: 1 column and TextInput without overlapping next sibling', () => {
+    const tree = layoutRN({
+      type: 'View',
+      style: { flexDirection: 'column', width: 380, height: 800, padding: 16 },
+      children: [
+        {
+          type: 'View',
+          testID: 'input_row',
+          style: { flexDirection: 'row', alignItems: 'center', marginBottom: 16 },
+          children: [
+            {
+              type: 'View',
+              style: { flex: 1 },
+              children: [
+                {
+                  type: 'View',
+                  style: { flex: 1 },
+                  children: [
+                    { type: 'Text', text: 'Server address', style: { fontSize: 14, marginBottom: 4 } },
+                    {
+                      type: 'TextInput',
+                      testID: 'server_input',
+                      placeholder: 'https://example.com',
+                      style: { height: 48, borderWidth: 1 },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          type: 'View',
+          testID: 'submit_button',
+          style: { height: 48 },
+          children: [{ type: 'Text', text: 'Continue', style: { fontSize: 16 } }],
+        },
+      ],
+    });
+
+    const inputRow = tree.children[0]!;
+    const submitBtn = tree.children[1]!;
+    const textInput = inputRow.children[0]!.children[0]!.children[1]!;
+
+    expect(inputRow.modelRect.height).toBeGreaterThanOrEqual(60);
+    expect(textInput.modelRect.height).toBeCloseTo(48, 1);
+    expect(submitBtn.modelRect.y).toBeGreaterThanOrEqual(
+      inputRow.modelRect.y + inputRow.modelRect.height + 15.5,
+    );
+    expect(submitBtn.modelRect.y).toBeGreaterThanOrEqual(
+      textInput.modelRect.y + textInput.modelRect.height,
+    );
+  });
 });
 
 describe('React Native runtime globals — HermesInternal', () => {

@@ -237,9 +237,48 @@ void installReactNativeGlobals(jsi::Runtime& rt, HostState& state, NativeModuleR
 }
 
 void drainTimers(jsi::Runtime& rt, HostState& state, int maxTicks) {
+  auto flushImmediates = [&rt, &state]() -> bool {
+    size_t prevUi = state.uiCalls.size();
+    size_t prevMods = state.moduleLogs.size();
+    size_t prevTimers = state.timers.size();
+    size_t prevEvents = state.pendingFabricEvents.size();
+    try {
+      jsi::Value bridgeVal = rt.global().getProperty(rt, "__fbBatchedBridge");
+      if (bridgeVal.isObject()) {
+        jsi::Object bridge = bridgeVal.getObject(rt);
+        if (bridge.hasProperty(rt, "flushedQueue")) {
+          jsi::Value fn = bridge.getProperty(rt, "flushedQueue");
+          if (fn.isObject() && fn.getObject(rt).isFunction(rt)) {
+            fn.getObject(rt).asFunction(rt).callWithThis(rt, bridge);
+          }
+        }
+      }
+    } catch (const jsi::JSError& e) {
+      std::string msg = std::string("JSTimers.callImmediates error: ") + e.getMessage();
+      state.exceptions.push_back(msg);
+      std::cerr << "[ImmediateError] " << msg << "\n";
+    }
+    rt.drainMicrotasks();
+    return state.uiCalls.size() != prevUi ||
+           state.moduleLogs.size() != prevMods ||
+           state.timers.size() != prevTimers ||
+           state.pendingFabricEvents.size() != prevEvents;
+  };
+
   for (int tick = 0; tick < maxTicks; ++tick) {
     rt.drainMicrotasks();
     if (state.hasFatalRunAppException) break;
+
+    if (flushImmediates()) {
+      if (state.hasFatalRunAppException) break;
+      continue;
+    }
+
+    if (dispatchPendingFabricEvents(rt, state)) {
+      rt.drainMicrotasks();
+      if (state.hasFatalRunAppException) break;
+      continue;
+    }
 
     int bestIdx = -1;
     double bestDue = 1e30;

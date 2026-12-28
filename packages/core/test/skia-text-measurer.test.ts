@@ -110,4 +110,24 @@ describe('createSkiaTextMeasurer (CanvasKit-injected measurer for live layout)',
       expect(painted.height).toBe(expectedPainted);
     }
   });
+
+  test('single-line text with fractional intrinsic width does not wrap when re-laid out at its own measured width', async () => {
+    const restore = await installSkiaTextMeasurer();
+    try {
+      const samples = [
+        { text: 'Verify token', style: { fontSize: 12, fontWeight: '500' } },
+        { text: 'Build version: 2.14.3.90412', style: { fontSize: 12 } },
+        { text: 'Configure workspace', style: { fontSize: 14, fontWeight: '600' } },
+      ];
+      for (const { text, style } of samples) {
+        const unconstrained = await measureTextWithSkia(text, style, Infinity);
+        expect(unconstrained.lines.length).toBe(1);
+        const repainted = await measureTextWithSkia(text, style, unconstrained.width);
+        expect(repainted.lines.length).toBe(1);
+        expect(repainted.height).toBe(unconstrained.height);
+      }
+    } finally {
+      restore();
+    }
+  });
 });

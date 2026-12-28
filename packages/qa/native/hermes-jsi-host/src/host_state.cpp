@@ -1,7 +1,10 @@
 #include "host_state.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 
@@ -84,6 +87,66 @@ std::string jsValueSummary(jsi::Runtime& rt, const jsi::Value& v, int depth) {
       return oss.str();
     } catch (...) {
       return "\"[Object]\"";
+    }
+  }
+  return "null";
+}
+
+std::string jsValueToJson(jsi::Runtime& rt, const jsi::Value& v, int depth) {
+  if (depth > 8) return "null";
+  if (v.isUndefined() || v.isNull()) return "null";
+  if (v.isBool()) return v.getBool() ? "true" : "false";
+  if (v.isNumber()) {
+    double n = v.getNumber();
+    if (!std::isfinite(n)) return "null";
+    if (std::floor(n) == n && std::abs(n) < 9007199254740992.0) {
+      return std::to_string(static_cast<int64_t>(n));
+    }
+    std::ostringstream oss;
+    oss << std::setprecision(15) << n;
+    return oss.str();
+  }
+  if (v.isString()) {
+    return "\"" + jsonEscape(v.getString(rt).utf8(rt)) + "\"";
+  }
+  if (v.isSymbol() || v.isBigInt()) return "null";
+  if (v.isObject()) {
+    jsi::Object obj = v.getObject(rt);
+    if (obj.isFunction(rt) || obj.isHostObject(rt)) return "null";
+    if (obj.isArray(rt)) {
+      jsi::Array arr = obj.getArray(rt);
+      size_t len = arr.size(rt);
+      std::ostringstream oss;
+      oss << "[";
+      for (size_t i = 0; i < len; ++i) {
+        if (i > 0) oss << ",";
+        oss << jsValueToJson(rt, arr.getValueAtIndex(rt, i), depth + 1);
+      }
+      oss << "]";
+      return oss.str();
+    }
+    try {
+      jsi::Array names = obj.getPropertyNames(rt);
+      size_t len = names.size(rt);
+      std::ostringstream oss;
+      oss << "{";
+      bool first = true;
+      for (size_t i = 0; i < len; ++i) {
+        std::string key = names.getValueAtIndex(rt, i).asString(rt).utf8(rt);
+        jsi::Value propVal = obj.getProperty(rt, key.c_str());
+        if (propVal.isUndefined()) continue;
+        if (propVal.isObject()) {
+          jsi::Object po = propVal.getObject(rt);
+          if (po.isFunction(rt) || po.isHostObject(rt)) continue;
+        }
+        if (!first) oss << ",";
+        first = false;
+        oss << "\"" << jsonEscape(key) << "\":" << jsValueToJson(rt, propVal, depth + 1);
+      }
+      oss << "}";
+      return oss.str();
+    } catch (...) {
+      return "{}";
     }
   }
   return "null";
