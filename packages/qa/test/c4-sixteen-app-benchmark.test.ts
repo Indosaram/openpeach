@@ -51,10 +51,72 @@ afterAll(() => {
 
 const REPO_ROOT = path.resolve(import.meta.dir, '../../..');
 const EXTERNAL_APPS_ROOT = resolveExternalAppsRoot(REPO_ROOT);
-const hasLocalExternalApps = fs.existsSync(path.join(REPO_ROOT, 'external-apps'));
-const hasUpstreamReactNativeSources = findUpstreamReactNativeDir(REPO_ROOT) !== null;
 const MANIFEST_PATH = path.join(REPO_ROOT, 'benchmarks/external-apps-manifest.json');
 const OVERLAY_ROOT = path.join(REPO_ROOT, '.cache/openpeach-ext-deps');
+
+function resolveExtDepsReactNativeDir(overlayRoot: string): string | null {
+  const preferred = path.join(overlayRoot, 'expo-blank', 'node_modules', 'react-native');
+  if (fs.existsSync(path.join(preferred, 'ReactCommon/yoga/yoga/Yoga.h'))) {
+    return preferred;
+  }
+  if (!fs.existsSync(overlayRoot)) return null;
+  for (const ent of fs.readdirSync(overlayRoot, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    const candidate = path.join(overlayRoot, ent.name, 'node_modules', 'react-native');
+    if (fs.existsSync(path.join(candidate, 'ReactCommon/yoga/yoga/Yoga.h'))) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+const forcedReactNativeDir =
+  process.env.OPENPEACH_REACT_NATIVE_DIR === undefined && findUpstreamReactNativeDir(REPO_ROOT) === null
+    ? resolveExtDepsReactNativeDir(OVERLAY_ROOT)
+    : null;
+if (forcedReactNativeDir) {
+  process.env.OPENPEACH_REACT_NATIVE_DIR = forcedReactNativeDir;
+}
+afterAll(() => {
+  if (forcedReactNativeDir) delete process.env.OPENPEACH_REACT_NATIVE_DIR;
+});
+
+const hasLocalExternalApps = fs.existsSync(path.join(REPO_ROOT, 'external-apps'));
+const hasUpstreamReactNativeSources = findUpstreamReactNativeDir(REPO_ROOT) !== null;
+const requireExternalApps =
+  process.env.CI === 'true' || process.env.OPENPEACH_REQUIRE_EXTERNAL_APPS === '1';
+
+const skipExternalApps = !requireExternalApps && !hasLocalExternalApps;
+const skipRnExpo = !requireExternalApps && (!hasLocalExternalApps || !hasUpstreamReactNativeSources);
+
+if (skipExternalApps || skipRnExpo) {
+  const missing: string[] = [];
+  if (!hasLocalExternalApps) missing.push('external-apps/ (run: bun run benchmarks/setup-external-apps.ts)');
+  if (!hasUpstreamReactNativeSources) {
+    missing.push(
+      'upstream react-native Yoga sources (run: bun run benchmarks/setup-external-apps.ts --install-deps --app=expo-blank,rn-query-boilerplate)'
+    );
+  }
+  console.warn(
+    `[c4-sixteen-app-benchmark] SKIPPING local parity tests because prerequisite(s) are missing: ${missing.join('; ')}. ` +
+      'Set CI=true or OPENPEACH_REQUIRE_EXTERNAL_APPS=1 to fail instead of skipping.'
+  );
+}
+
+function assertExternalAppsPrereq(options: { requireRnSources?: boolean } = {}): void {
+  if (!hasLocalExternalApps) {
+    throw new Error(
+      `Missing required prerequisite: ${path.join(REPO_ROOT, 'external-apps')} does not exist. ` +
+        'Provision pinned apps with: bun run benchmarks/setup-external-apps.ts --install-deps --app=expo-blank,rn-query-boilerplate'
+    );
+  }
+  if (options.requireRnSources && !hasUpstreamReactNativeSources) {
+    throw new Error(
+      'Missing required prerequisite: upstream react-native Yoga sources (ReactCommon/yoga/yoga/Yoga.h) not found. ' +
+        'Provision with: bun run benchmarks/setup-external-apps.ts --install-deps --app=expo-blank,rn-query-boilerplate'
+    );
+  }
+}
 const BENCH_RENDERS_DIR = path.join(
   EXTERNAL_APPS_ROOT,
   '.omo/evidence/openpeach-1-0-ecosystem/bench-renders'
@@ -221,9 +283,10 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
     }
   });
 
-  test.skipIf(!hasLocalExternalApps)(
+  test.skipIf(skipExternalApps)(
     'rn/expo external-apps git checkouts have 0 modified/untracked files and 0-line git diff',
     () => {
+    assertExternalAppsPrereq();
     const uniqueRepos = new Set(rnExpoApps.map((a) => a.repoDir));
     expect(uniqueRepos.size).toBeGreaterThanOrEqual(6);
 
@@ -237,9 +300,10 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
     }
   });
 
-  test.skipIf(!hasLocalExternalApps || !hasUpstreamReactNativeSources)(
+  test.skipIf(skipRnExpo)(
     'rn/expo renders all 8 unmodified RN/Expo apps (5 core + 3 complex) and multi-screen transitions at 1206x2622 @3x with < 1.0% RGBA diff',
     async () => {
+      assertExternalAppsPrereq({ requireRnSources: true });
       fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
       const logicalWidth = manifest.simulator.width / manifest.simulator.scale;
       const logicalHeight = manifest.simulator.height / manifest.simulator.scale;
@@ -471,12 +535,13 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (RN/Expo Core + Com
         expect(audit.diffLines).toBe(0);
       }
     },
-    180_000
+    300_000
   );
 
-  test.skipIf(!hasLocalExternalApps || !hasUpstreamReactNativeSources)(
+  test.skipIf(skipRnExpo)(
     'rn/expo benchmark comparator failure path: >2% pixel perturbation fails loudly with exact % diff and writes diff PNG',
     async () => {
+      assertExternalAppsPrereq({ requireRnSources: true });
       fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
       const targetApp = complexRnExpoApps.find((a) => a.id === 'expo-stepcounter')!;
       const absAppDir = path.join(EXTERNAL_APPS_ROOT, targetApp.appDir);
@@ -592,9 +657,10 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Com
     }
   });
 
-  test.skipIf(!hasLocalExternalApps)(
+  test.skipIf(skipExternalApps)(
     'swiftui compiles and renders all 8 unmodified SwiftUI apps (5 core + 3 complex: Bookworm, Moonshot, Flashzilla) at 1206x2622 @3x with < 1.0% RGBA diff',
     async () => {
+      assertExternalAppsPrereq();
       fs.mkdirSync(BENCH_RENDERS_DIR, { recursive: true });
       const logicalWidth = manifest.simulator.width / manifest.simulator.scale;
       const logicalHeight = manifest.simulator.height / manifest.simulator.scale;
@@ -706,7 +772,7 @@ describe('C4 — 16-App Unmodified External Benchmark Matrix (SwiftUI Core + Com
         expect(audit.diffLines).toBe(0);
       }
     },
-    180_000
+    900_000
   );
 
   test('dirty external-apps guard failure path: non-empty git status --porcelain throws DIRTY_EXTERNAL_APP immediately', () => {

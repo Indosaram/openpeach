@@ -17,9 +17,35 @@ import { decodePngToRgba } from '../src/simctl-oracle';
 const REPO_ROOT = resolve(import.meta.dir, '../../..');
 const UIKIT_SUITE_DIR = resolve(REPO_ROOT, 'benchmarks/conformance/uikit');
 const UIKIT_APP_SOURCES_DIR = resolve(UIKIT_SUITE_DIR, 'UIKitConformanceApp/Sources');
-// Clean worktrees omit gitignored local benchmark prerequisites (and UIKitConformanceWasm
-// currently hits an @main / UIViewController required init() mismatch against OpenPeachSDK).
-const hasLocalConformancePrereq = existsSync(resolve(REPO_ROOT, 'external-apps'));
+
+function detectSwiftWasmSdkAvailable(): boolean {
+  if (process.env.OPENPEACH_SIMULATE_MISSING_SWIFTWASM === '1') {
+    return false;
+  }
+  const swiftlySwift = join(process.env.HOME ?? '', '.swiftly/bin/swift');
+  const swiftBin = existsSync(swiftlySwift) ? swiftlySwift : 'swift';
+  const proc = Bun.spawnSync([swiftBin, 'sdk', 'list'], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  if (proc.exitCode !== 0) return false;
+  const output = new TextDecoder().decode(proc.stdout);
+  return /wasm/i.test(output);
+}
+
+const hasSwiftWasmSdk = detectSwiftWasmSdkAvailable();
+const requireConformancePrereq =
+  process.env.CI === 'true' ||
+  process.env.OPENPEACH_REQUIRE_CONFORMANCE === '1' ||
+  process.env.OPENPEACH_REQUIRE_EXTERNAL_APPS === '1';
+const skipUIKitE2E = !requireConformancePrereq && !hasSwiftWasmSdk;
+
+if (skipUIKitE2E) {
+  console.warn(
+    '[uikit-conformance] SKIPPING UIKit end-to-end SwiftWasm conformance test because no SwiftWasm SDK was detected via `swift sdk list`. ' +
+      'Set CI=true or OPENPEACH_REQUIRE_CONFORMANCE=1 to fail instead of skipping.'
+  );
+}
 
 const EXPECTED_SCREEN_IDS = [
   '01-labels-linebreak',
@@ -261,9 +287,15 @@ describe('Conformance Grader (packages/qa/src/conformance.ts)', () => {
 });
 
 describe('UIKit End-to-End SwiftWasm -> SceneCommit -> Skia Conformance', () => {
-  test.skipIf(!hasLocalConformancePrereq)(
+  test.skipIf(skipUIKitE2E)(
     'renders all 8 unmodified UIKitConformanceApp screens through OpenPeachSDK SwiftWasm and grades < 1.0% diff against iOS 27.2 captures',
     async () => {
+      if (!hasSwiftWasmSdk) {
+        throw new Error(
+          'Missing required prerequisite: SwiftWasm SDK not found via `swift sdk list`. ' +
+            'Install swiftly + swift-6.4.3-RELEASE_wasm before running UIKit conformance.'
+        );
+      }
       const evidenceDir = resolve(REPO_ROOT, '.omo/evidence/conformance');
       const summary = await runUIKitConformanceSuite({
         suiteDir: UIKIT_SUITE_DIR,

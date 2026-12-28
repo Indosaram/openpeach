@@ -257,10 +257,26 @@ jobs:
         with:
           path: |
             .openpeach-cache/swiftwasm
+            .omo/build-cache/phase3b
             .build
           key: ${{ runner.os }}-swiftwasm-${{ hashFiles('swift/OpenPeachSDK/**/*.swift', 'swift/OpenPeachEmbeddedSDK/**/*.swift', 'swift/OpenPeachSDK/Package.swift', 'swift/OpenPeachEmbeddedSDK/Package.swift', 'packages/core/src/swiftwasm-builder.ts', 'bun.lock') }}
           restore-keys: |
             ${{ runner.os }}-swiftwasm-
+
+      - name: Cache pinned external benchmark apps and JS dependency overlays
+        uses: actions/cache@v4
+        with:
+          path: |
+            external-apps
+            .cache/openpeach-ext-deps
+          key: ${{ runner.os }}-external-apps-${{ hashFiles('benchmarks/external-apps-manifest.json', 'benchmarks/setup-external-apps.ts') }}
+          restore-keys: |
+            ${{ runner.os }}-external-apps-
+
+      - name: Provision pinned external benchmark apps and RN/Yoga dependency overlays
+        run: |
+          bun run benchmarks/setup-external-apps.ts
+          bun run benchmarks/setup-external-apps.ts --install-deps --app=expo-blank,rn-query-boilerplate
 
       - name: Pre-warm SwiftWasm SDK cache
         run: bun run prewarm:swift
@@ -269,12 +285,18 @@ jobs:
         run: bun run test:swift
 
       - name: Run 16-app unmodified external parity matrix (<1.0% RGBA diff, 0-line git diff)
-        run: bun test --timeout 180000 packages/qa/test/c4-sixteen-app-benchmark.test.ts
+        env:
+          OPENPEACH_REQUIRE_EXTERNAL_APPS: '1'
+        run: bun test --timeout 900000 packages/qa/test/c4-sixteen-app-benchmark.test.ts
 
       - name: Run UIKit-8 conformance suite (<1.0% RGBA diff)
+        env:
+          OPENPEACH_REQUIRE_CONFORMANCE: '1'
         run: bun run bench:uikit-conformance
 
       - name: Run SwiftUI-14 conformance suite (<0.5% RGBA diff)
+        env:
+          OPENPEACH_REQUIRE_CONFORMANCE: '1'
         run: bun run bench:swiftui-conformance
 
       - name: Upload visual diff artifacts on failure
