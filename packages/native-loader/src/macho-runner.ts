@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  DEFAULT_DEVICE_PRESET_ID,
   computeLayout,
   installSkiaTextMeasurer,
   renderSceneWithSkia,
@@ -51,7 +52,12 @@ export interface NativeScenePayload {
   runtime: string;
   zeroVm: boolean;
   delegateClass: string;
-  viewport: { width: number; height: number; scale: number };
+  viewport: {
+    width: number;
+    height: number;
+    scale: number;
+    safeArea?: { top: number; bottom: number; left: number; right: number };
+  };
   nodeCount: number;
   root: NativeSceneNode;
 }
@@ -75,15 +81,25 @@ export interface NativeZeroVmOptions {
   ipaOrBinaryPath: string;
   /** Optional explicit path to `libOpenPeachUIKit.dylib`. Built on demand if omitted. */
   dylibPath?: string;
+  /** Optional output directory when building `libOpenPeachUIKit.dylib` on demand. */
+  dylibOutDir?: string;
   /** Optional working directory for the rewritten binary and scene JSON. */
   workDir?: string;
   /** Optional PNG output path for the Skia-rendered screenshot of the live UIWindow tree. */
   screenshotOutPath?: string;
+  /** Optional PNG output path for capturing the live AppKit/WKWebView window rendered by the process itself. */
+  captureWindowPngPath?: string;
+  /** Bounded timeout in ms to wait for WKWebView navigation finished + first non-empty paint (returns success:false on expiry). */
+  captureTimeoutMs?: number;
+  /** Launch with AppKit NSApplication GUI run loop enabled. */
+  guiMode?: boolean;
+  /** Optional extra environment variables passed to the executed process (HOME and CFFIXED_USER_HOME default to a directory under workDir). */
+  env?: Record<string, string>;
   /** Optional JSON output path for the raw emitted SceneTree. */
   sceneOutPath?: string;
-  /** Device preset for Skia rendering (default: `iphone-17-pro`). */
+  /** Device preset (default: `DEFAULT_DEVICE_PRESET_ID`, `'iphone-17-pro'`). Passed to the UIKit shim and Skia renderer. */
   device?: DevicePresetId;
-  /** Process execution timeout in ms (default: 15000). */
+  /** Process execution timeout in ms (default: 20000). */
   timeoutMs?: number;
 }
 
@@ -166,20 +182,35 @@ export async function ensureOpenPeachUIKitDylib(outDir?: string): Promise<string
   const dylibPath = path.join(targetDir, 'libOpenPeachUIKit.dylib');
 
   const moduleDir = path.dirname(new URL(import.meta.url).pathname);
-  const candidateSources = [
-    path.resolve(moduleDir, '../native/OpenPeachUIKit.mm'),
-    path.resolve(moduleDir, '../packages/native-loader/native/OpenPeachUIKit.mm'),
-    path.resolve(process.cwd(), 'packages/native-loader/native/OpenPeachUIKit.mm'),
+  const candidateNativeDirs = [
+    path.resolve(moduleDir, '../native'),
+    path.resolve(moduleDir, '../packages/native-loader/native'),
+    path.resolve(process.cwd(), 'packages/native-loader/native'),
   ];
-  const sourcePath = candidateSources.find((p) => fs.existsSync(p)) ?? null;
-  if (!sourcePath) {
+  const nativeDir =
+    candidateNativeDirs.find((d) => fs.existsSync(path.join(d, 'OpenPeachUIKit.mm'))) ?? null;
+  if (!nativeDir) {
     if (fs.existsSync(dylibPath)) return dylibPath;
-    throw new Error(`OpenPeachUIKit.mm source not found (checked ${candidateSources.join(', ')})`);
+    throw new Error(
+      `OpenPeachUIKit native sources not found (checked ${candidateNativeDirs.join(', ')})`,
+    );
   }
 
+  const mmSources = [
+    'OpenPeachDeviceConfig.mm',
+    'OpenPeachUIKitCore.mm',
+    'OpenPeachWebKitHost.mm',
+    'OpenPeachUIKit.mm',
+  ].map((f) => path.join(nativeDir, f));
+  const headerFiles = ['OpenPeachDeviceConfig.h', 'OpenPeachUIKitInternal.h'].map((f) =>
+    path.join(nativeDir, f),
+  );
+  const allTrackedSources = [...mmSources, ...headerFiles];
+
+  const dylibMtime = fs.existsSync(dylibPath) ? fs.statSync(dylibPath).mtimeMs : 0;
   const needsBuild =
     !fs.existsSync(dylibPath) ||
-    fs.statSync(sourcePath).mtimeMs > fs.statSync(dylibPath).mtimeMs;
+    allTrackedSources.some((p) => fs.existsSync(p) && fs.statSync(p).mtimeMs > dylibMtime);
 
   if (needsBuild) {
     const build = runSync([
@@ -190,15 +221,22 @@ export async function ensureOpenPeachUIKitDylib(outDir?: string): Promise<string
       '-arch',
       'arm64',
       '-mmacosx-version-min=14.0',
+      `-I${nativeDir}`,
       '-framework',
       'Foundation',
       '-framework',
       'CoreGraphics',
+      '-framework',
+      'AppKit',
+      '-framework',
+      'QuartzCore',
+      '-framework',
+      'WebKit',
       '-install_name',
       '@rpath/libOpenPeachUIKit.dylib',
       '-o',
       dylibPath,
-      sourcePath,
+      ...mmSources,
     ]);
     if (build.exitCode !== 0) {
       throw new Error(`Failed to compile libOpenPeachUIKit.dylib: ${build.stderr || build.stdout}`);
@@ -215,6 +253,7 @@ export async function ensureOpenPeachUIKitDylib(outDir?: string): Promise<string
  */
 function resolveExecutablePath(ipaOrBinaryPath: string): {
   binaryPath: string;
+  appDir: string | null;
   cleanupDir: string | null;
 } {
   const absPath = path.resolve(ipaOrBinaryPath);
@@ -235,14 +274,14 @@ function resolveExecutablePath(ipaOrBinaryPath: string): {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       throw new Error(`No .app bundle found inside ${absPath}`);
     }
-    return { binaryPath: findMainExecutableInApp(appDir), cleanupDir: tmpDir };
+    return { binaryPath: findMainExecutableInApp(appDir), appDir, cleanupDir: tmpDir };
   }
 
   if (stat.isDirectory() && absPath.toLowerCase().endsWith('.app')) {
-    return { binaryPath: findMainExecutableInApp(absPath), cleanupDir: null };
+    return { binaryPath: findMainExecutableInApp(absPath), appDir: absPath, cleanupDir: null };
   }
 
-  return { binaryPath: absPath, cleanupDir: null };
+  return { binaryPath: absPath, appDir: null, cleanupDir: null };
 }
 
 function findAppDir(rootDir: string): string | null {
@@ -485,7 +524,7 @@ export async function rewriteAndRunMachOZeroVm(
   options: NativeZeroVmOptions,
 ): Promise<NativeZeroVmResult> {
   const startedAt = Date.now();
-  const dylibPath = options.dylibPath || (await ensureOpenPeachUIKitDylib());
+  const dylibPath = options.dylibPath || (await ensureOpenPeachUIKitDylib(options.dylibOutDir));
   const dylibDir = path.dirname(dylibPath);
   const compatibility = await analyzeMachOForNativeLoader(options.ipaOrBinaryPath);
 
@@ -494,8 +533,42 @@ export async function rewriteAndRunMachOZeroVm(
     : fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-zero-vm-'));
   fs.mkdirSync(workDir, { recursive: true });
 
-  const { binaryPath, cleanupDir } = resolveExecutablePath(options.ipaOrBinaryPath);
-  const rewrittenBinaryPath = path.join(workDir, `${path.basename(binaryPath)}_macos_zerovm`);
+  const { binaryPath, appDir, cleanupDir } = resolveExecutablePath(options.ipaOrBinaryPath);
+  const exeName = path.basename(binaryPath);
+
+  // When running from an .ipa or .app, package the rewritten executable inside a
+  // proper macOS .app bundle (Contents/MacOS/<exe>, Contents/Info.plist, Contents/Resources/)
+  // so macOS system frameworks (e.g. UNUserNotificationCenter, NSBundle) see a valid
+  // bundleProxyForCurrentProcess instead of throwing NSInternalInconsistencyException.
+  let macAppBundlePath: string | null = null;
+  let rewrittenBinaryPath: string;
+  if (appDir) {
+    macAppBundlePath = path.join(workDir, path.basename(appDir));
+    const contentsDir = path.join(macAppBundlePath, 'Contents');
+    const macOsDir = path.join(contentsDir, 'MacOS');
+    const resourcesDir = path.join(contentsDir, 'Resources');
+    fs.rmSync(macAppBundlePath, { recursive: true, force: true });
+    fs.mkdirSync(macOsDir, { recursive: true });
+    fs.mkdirSync(resourcesDir, { recursive: true });
+
+    const plistSrc = path.join(appDir, 'Info.plist');
+    if (fs.existsSync(plistSrc)) {
+      fs.copyFileSync(plistSrc, path.join(contentsDir, 'Info.plist'));
+    }
+    const pkgInfoSrc = path.join(appDir, 'PkgInfo');
+    if (fs.existsSync(pkgInfoSrc)) {
+      fs.copyFileSync(pkgInfoSrc, path.join(contentsDir, 'PkgInfo'));
+    }
+    for (const entry of fs.readdirSync(appDir)) {
+      if (entry === exeName || entry === 'Info.plist' || entry === 'PkgInfo' || entry === '_CodeSignature') {
+        continue;
+      }
+      fs.cpSync(path.join(appDir, entry), path.join(resourcesDir, entry), { recursive: true });
+    }
+    rewrittenBinaryPath = path.join(macOsDir, exeName);
+  } else {
+    rewrittenBinaryPath = path.join(workDir, `${exeName}_macos_zerovm`);
+  }
   const sceneOutPath = options.sceneOutPath || path.join(workDir, 'scene.json');
 
   try {
@@ -559,7 +632,8 @@ export async function rewriteAndRunMachOZeroVm(
 
     // 3. Ad-hoc codesign for Apple Silicon execution
     fs.chmodSync(rewrittenBinaryPath, 0o755);
-    const sign = runSync(['/usr/bin/codesign', '--force', '--sign', '-', rewrittenBinaryPath]);
+    const signTarget = macAppBundlePath ?? rewrittenBinaryPath;
+    const sign = runSync(['/usr/bin/codesign', '--force', '--sign', '-', signTarget]);
     if (sign.exitCode !== 0) {
       throw new Error(`codesign failed: ${sign.stderr || sign.stdout}`);
     }
@@ -568,12 +642,52 @@ export async function rewriteAndRunMachOZeroVm(
     const afterPlatform = parseVtoolPlatform(afterVtool.stdout);
 
     // 4. Execute directly as a native macOS process (ZERO Xcode, ZERO simctl!)
+    const device = resolveDevicePreset(options.device ?? DEFAULT_DEVICE_PRESET_ID);
+    const defaultHomeDir = path.join(workDir, 'home');
+    fs.mkdirSync(defaultHomeDir, { recursive: true });
+
+    const captureWindowPngPath = options.captureWindowPngPath
+      ? path.resolve(options.captureWindowPngPath)
+      : null;
+    if (captureWindowPngPath) {
+      fs.mkdirSync(path.dirname(captureWindowPngPath), { recursive: true });
+      if (fs.existsSync(captureWindowPngPath)) fs.unlinkSync(captureWindowPngPath);
+    }
+
+    const processTimeoutMs = options.timeoutMs ?? 20000;
+    const captureTimeoutMs =
+      options.captureTimeoutMs ?? Math.max(1000, processTimeoutMs - 1500);
+
+    const execEnv: Record<string, string> = {
+      HOME: defaultHomeDir,
+      CFFIXED_USER_HOME: defaultHomeDir,
+      ...(options.env ?? {}),
+      OPENPEACH_SCENE_OUT: sceneOutPath,
+      DYLD_LIBRARY_PATH: dylibDir,
+      OPENPEACH_DEVICE_WIDTH: String(device.width),
+      OPENPEACH_DEVICE_HEIGHT: String(device.height),
+      OPENPEACH_DEVICE_SCALE: String(device.scale),
+      OPENPEACH_SAFE_AREA_TOP: String(device.safeArea.top),
+      OPENPEACH_SAFE_AREA_BOTTOM: String(device.safeArea.bottom),
+      OPENPEACH_SAFE_AREA_LEFT: String(device.safeArea.left),
+      OPENPEACH_SAFE_AREA_RIGHT: String(device.safeArea.right),
+      OPENPEACH_DEVICE_FPS: String(device.fps),
+    };
+    if (options.guiMode || captureWindowPngPath) {
+      execEnv.OPENPEACH_GUI_MODE = '1';
+    }
+    const captureErrorOutPath = path.join(workDir, 'capture-error.txt');
+    if (fs.existsSync(captureErrorOutPath)) fs.unlinkSync(captureErrorOutPath);
+    if (captureWindowPngPath) {
+      execEnv.OPENPEACH_CAPTURE_PNG = captureWindowPngPath;
+      execEnv.OPENPEACH_CAPTURE_ERROR_OUT = captureErrorOutPath;
+      execEnv.OPENPEACH_CAPTURE_TIMEOUT_MS = String(captureTimeoutMs);
+      execEnv.OPENPEACH_AUTO_EXIT = '1';
+    }
+
     const exec = runSync([rewrittenBinaryPath], {
-      env: {
-        OPENPEACH_SCENE_OUT: sceneOutPath,
-        DYLD_LIBRARY_PATH: dylibDir,
-      },
-      timeoutMs: options.timeoutMs ?? 15000,
+      env: execEnv,
+      timeoutMs: processTimeoutMs,
     });
 
     let scene: NativeScenePayload | null = null;
@@ -591,8 +705,10 @@ export async function rewriteAndRunMachOZeroVm(
     let screenshotPath: string | null = null;
     let screenshotBytes = 0;
 
-    if (scene && options.screenshotOutPath) {
-      const device = resolveDevicePreset(options.device ?? 'iphone-17-pro');
+    if (captureWindowPngPath && fs.existsSync(captureWindowPngPath)) {
+      screenshotPath = captureWindowPngPath;
+      screenshotBytes = fs.statSync(captureWindowPngPath).size;
+    } else if (scene && options.screenshotOutPath) {
       await installSkiaTextMeasurer();
       const rootInput = convertNativeNodeToSceneNode(scene.root);
       const layoutTree = computeLayout(rootInput, {
@@ -605,7 +721,7 @@ export async function rewriteAndRunMachOZeroVm(
         device: device.id,
         width: scene.viewport.width || device.width,
         height: scene.viewport.height || device.height,
-        scale: 2,
+        scale: device.scale,
       });
       fs.mkdirSync(path.dirname(path.resolve(options.screenshotOutPath)), { recursive: true });
       fs.writeFileSync(options.screenshotOutPath, rendered.png);
@@ -613,8 +729,38 @@ export async function rewriteAndRunMachOZeroVm(
       screenshotBytes = rendered.png.byteLength;
     }
 
+    const hasWindowCapture = captureWindowPngPath !== null && screenshotBytes > 0;
+    const succeeded = captureWindowPngPath
+      ? exec.exitCode === 0 && hasWindowCapture
+      : exec.exitCode === 0 && scene !== null;
+
+    let errorMessage: string | null = null;
+    if (!succeeded) {
+      const captureErrFile = fs.existsSync(captureErrorOutPath)
+        ? fs.readFileSync(captureErrorOutPath, 'utf-8').trim()
+        : '';
+      const stderrLines = exec.stderr
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+      const shimError =
+        stderrLines.find((l) => l.includes('CAPTURE_FAILED:') || l.includes('FATAL:')) ?? null;
+      if (captureErrFile) {
+        errorMessage = captureErrFile;
+      } else if (shimError) {
+        errorMessage = shimError;
+      } else if (captureWindowPngPath && !hasWindowCapture) {
+        errorMessage =
+          stderrLines[stderrLines.length - 1] ||
+          `Window capture did not produce a PNG (exitCode=${exec.exitCode})`;
+      } else {
+        errorMessage =
+          exec.stderr.trim() || `Native process exited with code ${exec.exitCode}`;
+      }
+    }
+
     return {
-      success: exec.exitCode === 0 && scene !== null,
+      success: succeeded,
       zeroVm: true,
       inputPath: path.resolve(options.ipaOrBinaryPath),
       rewrittenBinaryPath,
@@ -630,10 +776,7 @@ export async function rewriteAndRunMachOZeroVm(
       screenshotBytes,
       stdout: exec.stdout,
       stderr: exec.stderr,
-      error:
-        exec.exitCode === 0 && scene
-          ? null
-          : exec.stderr.trim() || `Native process exited with code ${exec.exitCode}`,
+      error: errorMessage,
       compatibility,
     };
   } finally {
