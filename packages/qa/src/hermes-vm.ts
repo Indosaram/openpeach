@@ -8,17 +8,23 @@
  * and honestly reports bytecode version compatibility against the installed Hermes VM.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   computeLayout,
   installSkiaTextMeasurer,
+  registerSkiaFont,
   renderSceneWithSkia,
   resolveDevicePreset,
   type DevicePresetId,
+  type NodeStyle,
   type SceneNodeInput,
 } from '../../core/src/index.ts';
+import { applyReactNativeFlexLayout } from '../../react-native/src/rn-flex-layout.ts';
+
+type FabricTextRun = NonNullable<NodeStyle['textRuns']>[number];
 
 /** Standard Hermes Bytecode (HBC) 8-byte magic header (little-endian 0x1f1903c103bc1fc6). */
 export const HBC_MAGIC_BYTES = Buffer.from([0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f]);
@@ -90,6 +96,9 @@ export interface HermesJsiHostReport {
     noopCalls?: number;
     uiCalls: number;
     runApplicationUiCalls?: number;
+    committedRootCount?: number;
+    committedNodeCount?: number;
+    dispatchedFabricEvents?: number;
     jsLogs: number;
     exceptions: number;
   };
@@ -142,14 +151,52 @@ export interface HermesScenePayload {
   root: HermesSceneNode;
 }
 
+export interface FabricShadowNode {
+  reactTag: number;
+  viewName: string;
+  rootTag: number;
+  props: Record<string, unknown> | null;
+  children: FabricShadowNode[];
+}
+
+export interface FabricCommittedTree {
+  rootTag: number;
+  viewport: { width: number; height: number; scale: number };
+  committedRootCount: number;
+  nodeCount: number;
+  children: FabricShadowNode[];
+}
+
+export interface ApkManifestMetadata {
+  bundleId?: string;
+  appVersion?: string;
+  buildNumber?: string;
+  appName?: string;
+  bugsnagApiKey?: string;
+}
+
 export interface HermesVmRunOptions {
   hbcPath: string;
+  apkPath?: string;
   bundleId?: string;
   appName?: string;
+  appVersion?: string;
+  buildNumber?: string;
+  deviceId?: string;
+  locale?: string;
+  timezone?: string;
   device?: DevicePresetId;
   viewport?: { width: number; height: number };
+  scale?: number;
+  physicalSize?: { width: number; height: number };
+  safeArea?: { top: number; right: number; bottom: number; left: number };
+  statusBarHeight?: number;
+  fontScale?: number;
+  colorScheme?: 'light' | 'dark';
   screenshotOutPath?: string;
   sceneOutPath?: string;
+  treeOutPath?: string;
+  storageDir?: string;
   hermesBin?: string;
   useJsiHost?: boolean;
   jsiHostBin?: string;
@@ -168,6 +215,7 @@ export interface HermesVmRunResult {
   exitCode: number;
   durationMs: number;
   scene: HermesScenePayload | null;
+  fabricTree?: FabricCommittedTree | null;
   jsiReport?: HermesJsiHostReport | null;
   nodeCount: number;
   interactiveCount: number;
@@ -830,6 +878,1027 @@ function parseJsiHostReport(stdout: string): HermesJsiHostReport | null {
 }
 
 /**
+ * Converts a React Native Fabric color value (CSS string or signed 32-bit Android ARGB integer)
+ * into a CSS hex/rgba string understood by OpenPeach's Skia renderer.
+ */
+export function normalizeFabricColor(val: unknown): string | undefined {
+  if (typeof val === 'string') return val;
+  if (typeof val !== 'number' || !Number.isFinite(val)) return undefined;
+  const u32 = val >>> 0;
+  const a = (u32 >>> 24) & 0xff;
+  const r = (u32 >>> 16) & 0xff;
+  const g = (u32 >>> 8) & 0xff;
+  const b = u32 & 0xff;
+  if (a === 0) return 'transparent';
+  if (a === 255) {
+    return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+  }
+  const alpha = Math.round((a / 255) * 1000) / 1000;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function inferFontWeightFromFamily(family: string): string | undefined {
+  const lower = family.toLowerCase();
+  if (lower.includes('extrabold') || lower.includes('ultrabold')) return '800';
+  if (lower.includes('semibold') || lower.includes('demibold')) return '600';
+  if (lower.includes('bold')) return '700';
+  if (lower.includes('black') || lower.includes('heavy')) return '900';
+  if (lower.includes('medium')) return '500';
+  if (lower.includes('light')) return '300';
+  if (lower.includes('thin') || lower.includes('hairline')) return '200';
+  return undefined;
+}
+
+function numOrUndefined(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+function extractFabricStyle(props: Record<string, unknown>): NodeStyle {
+  const style: NodeStyle = {};
+  const setNum = (key: keyof NodeStyle & string, raw: unknown) => {
+    const n = numOrUndefined(raw);
+    if (n !== undefined) {
+      (style as Record<string, unknown>)[key] = n;
+    }
+  };
+
+  if (props.position === 'relative' || props.position === 'absolute') {
+    style.position = props.position;
+  }
+  setNum('top', props.top);
+  setNum('left', props.left ?? props.start);
+  setNum('right', props.right ?? props.end);
+  setNum('bottom', props.bottom);
+
+  setNum('flex', props.flex);
+  setNum('flexGrow', props.flexGrow);
+  if (
+    style.flex === undefined &&
+    typeof props.flexGrow === 'number' &&
+    props.flexGrow > 0 &&
+    (props.flexBasis === 0 || props.flexShrink === 1)
+  ) {
+    style.flex = props.flexGrow;
+  }
+
+  if (props.flexDirection === 'row' || props.flexDirection === 'column') {
+    style.flexDirection = props.flexDirection;
+  }
+  if (
+    props.flexWrap === 'nowrap' ||
+    props.flexWrap === 'wrap' ||
+    props.flexWrap === 'wrap-reverse'
+  ) {
+    style.flexWrap = props.flexWrap;
+  }
+  if (
+    props.alignItems === 'flex-start' ||
+    props.alignItems === 'center' ||
+    props.alignItems === 'flex-end' ||
+    props.alignItems === 'stretch'
+  ) {
+    style.alignItems = props.alignItems;
+  }
+  if (
+    props.alignSelf === 'auto' ||
+    props.alignSelf === 'flex-start' ||
+    props.alignSelf === 'center' ||
+    props.alignSelf === 'flex-end' ||
+    props.alignSelf === 'stretch'
+  ) {
+    style.alignSelf = props.alignSelf;
+  }
+  if (
+    props.justifyContent === 'flex-start' ||
+    props.justifyContent === 'center' ||
+    props.justifyContent === 'flex-end' ||
+    props.justifyContent === 'space-between' ||
+    props.justifyContent === 'space-around' ||
+    props.justifyContent === 'space-evenly'
+  ) {
+    style.justifyContent = props.justifyContent;
+  }
+
+  const gapVal = numOrUndefined(props.gap) ?? numOrUndefined(props.rowGap) ?? numOrUndefined(props.columnGap);
+  if (gapVal !== undefined) style.gap = gapVal;
+
+  // Dimensions (number or percentage string)
+  if (typeof props.width === 'number' || typeof props.width === 'string') {
+    style.width = props.width;
+  }
+  if (typeof props.height === 'number' || typeof props.height === 'string') {
+    style.height = props.height;
+  }
+  setNum('minWidth', props.minWidth);
+  setNum('maxWidth', props.maxWidth);
+  setNum('minHeight', props.minHeight);
+  setNum('maxHeight', props.maxHeight);
+
+  // Margins (expand shorthands to explicit edges for computeLayout)
+  const margin = numOrUndefined(props.margin);
+  const marginV = numOrUndefined(props.marginVertical) ?? margin;
+  const marginH = numOrUndefined(props.marginHorizontal) ?? margin;
+  const marginTop = numOrUndefined(props.marginTop) ?? marginV;
+  const marginBottom = numOrUndefined(props.marginBottom) ?? marginV;
+  const marginLeft = numOrUndefined(props.marginLeft) ?? numOrUndefined(props.marginStart) ?? marginH;
+  const marginRight = numOrUndefined(props.marginRight) ?? numOrUndefined(props.marginEnd) ?? marginH;
+  if (marginTop !== undefined) style.marginTop = marginTop;
+  if (marginBottom !== undefined) style.marginBottom = marginBottom;
+  if (marginLeft !== undefined) style.marginLeft = marginLeft;
+  if (marginRight !== undefined) style.marginRight = marginRight;
+
+  // Paddings (expand shorthands to explicit edges for computeLayout)
+  const padding = numOrUndefined(props.padding);
+  const paddingV = numOrUndefined(props.paddingVertical) ?? padding;
+  const paddingH = numOrUndefined(props.paddingHorizontal) ?? padding;
+  const paddingTop = numOrUndefined(props.paddingTop) ?? paddingV;
+  const paddingBottom = numOrUndefined(props.paddingBottom) ?? paddingV;
+  const paddingLeft = numOrUndefined(props.paddingLeft) ?? numOrUndefined(props.paddingStart) ?? paddingH;
+  const paddingRight = numOrUndefined(props.paddingRight) ?? numOrUndefined(props.paddingEnd) ?? paddingH;
+  if (paddingTop !== undefined) style.paddingTop = paddingTop;
+  if (paddingBottom !== undefined) style.paddingBottom = paddingBottom;
+  if (paddingLeft !== undefined) style.paddingLeft = paddingLeft;
+  if (paddingRight !== undefined) style.paddingRight = paddingRight;
+
+  // Colors & borders
+  const bg = normalizeFabricColor(props.backgroundColor);
+  if (bg !== undefined) style.backgroundColor = bg;
+  const color = normalizeFabricColor(props.color);
+  if (color !== undefined) style.color = color;
+  const borderColor =
+    normalizeFabricColor(props.borderColor) ??
+    normalizeFabricColor(props.borderTopColor) ??
+    normalizeFabricColor(props.borderBottomColor);
+  if (borderColor !== undefined) style.borderColor = borderColor;
+  setNum('borderRadius', props.borderRadius);
+  setNum('borderWidth', props.borderWidth ?? props.borderTopWidth ?? props.borderBottomWidth);
+
+  // Typography
+  if (typeof props.fontFamily === 'string' && props.fontFamily.length > 0) {
+    style.fontFamily = props.fontFamily;
+  }
+  setNum('fontSize', props.fontSize);
+  if (typeof props.fontWeight === 'string' || typeof props.fontWeight === 'number') {
+    style.fontWeight = props.fontWeight;
+  } else if (typeof props.fontFamily === 'string') {
+    const inferred = inferFontWeightFromFamily(props.fontFamily);
+    if (inferred) style.fontWeight = inferred;
+  }
+  setNum('lineHeight', props.lineHeight);
+  setNum('letterSpacing', props.letterSpacing);
+  if (
+    props.textAlign === 'left' ||
+    props.textAlign === 'center' ||
+    props.textAlign === 'right' ||
+    props.textAlign === 'justify' ||
+    props.textAlign === 'start' ||
+    props.textAlign === 'end'
+  ) {
+    style.textAlign = props.textAlign;
+  } else if (props.textAlign === 'auto') {
+    style.textAlign = 'left';
+  }
+
+  if (props.overflow === 'visible' || props.overflow === 'hidden' || props.overflow === 'scroll') {
+    style.overflow = props.overflow;
+  }
+  setNum('opacity', props.opacity);
+  setNum('zIndex', props.zIndex);
+
+  // Transform array: [{ translateX }, { translateY }, { scale }, { scaleX }, { scaleY }]
+  if (Array.isArray(props.transform)) {
+    for (const item of props.transform) {
+      if (!item || typeof item !== 'object') continue;
+      const t = item as Record<string, unknown>;
+      setNum('translateX', t.translateX);
+      setNum('translateY', t.translateY);
+      setNum('scale', t.scale);
+      setNum('scaleX', t.scaleX);
+      setNum('scaleY', t.scaleY);
+    }
+  }
+
+  return style;
+}
+
+function collectFabricTextRuns(
+  node: FabricShadowNode,
+  inherited: {
+    fontFamily?: string;
+    fontSize?: number;
+    fontWeight?: string | number;
+    color?: string;
+    letterSpacing?: number;
+  },
+  outRuns: FabricTextRun[],
+): void {
+  const props = node.props ?? {};
+  if (node.viewName === 'RCTRawText' || node.viewName === 'RawText') {
+    const txt = typeof props.text === 'string' ? props.text : '';
+    if (txt.length > 0) {
+      outRuns.push({
+        text: txt,
+        fontFamily: inherited.fontFamily,
+        fontSize: inherited.fontSize,
+        fontWeight: inherited.fontWeight,
+        color: inherited.color,
+        letterSpacing: inherited.letterSpacing,
+      });
+    }
+    return;
+  }
+
+  const ownStyle = extractFabricStyle(props);
+  const nextInherited = {
+    fontFamily: ownStyle.fontFamily ?? inherited.fontFamily,
+    fontSize: ownStyle.fontSize ?? inherited.fontSize,
+    fontWeight: ownStyle.fontWeight ?? inherited.fontWeight,
+    color: ownStyle.color ?? inherited.color,
+    letterSpacing: ownStyle.letterSpacing ?? inherited.letterSpacing,
+  };
+  for (const child of node.children ?? []) {
+    collectFabricTextRuns(child, nextInherited, outRuns);
+  }
+}
+
+const apkEntryListCache = new Map<string, string[]>();
+
+function listApkEntries(apkPath: string): string[] {
+  const absApk = path.resolve(apkPath);
+  if (!fs.existsSync(absApk)) return [];
+  const stat = fs.statSync(absApk);
+  const key = `${absApk}:${stat.size}:${stat.mtimeMs}`;
+  const cached = apkEntryListCache.get(key);
+  if (cached) return cached;
+  const res = spawnSyncText(['unzip', '-Z1', absApk], 15000);
+  if (res.exitCode !== 0) return [];
+  const entries = res.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  apkEntryListCache.set(key, entries);
+  return entries;
+}
+
+function readApkEntryBytes(apkPath: string, entryPath: string): Uint8Array | null {
+  try {
+    const proc = Bun.spawnSync(['unzip', '-p', path.resolve(apkPath), entryPath], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 15000,
+    });
+    if ((proc.exitCode ?? -1) !== 0 || !proc.stdout || proc.stdout.byteLength === 0) {
+      return null;
+    }
+    return new Uint8Array(proc.stdout);
+  } catch {
+    return null;
+  }
+}
+
+function findAapt2Binary(): string | null {
+  const whichRes = spawnSyncText(['which', 'aapt2'], 3000);
+  if (whichRes.exitCode === 0 && whichRes.stdout.trim()) {
+    return whichRes.stdout.trim();
+  }
+  const sdkRoots = [
+    process.env.ANDROID_HOME,
+    process.env.ANDROID_SDK_ROOT,
+    path.join(os.homedir(), 'Library', 'Android', 'sdk'),
+    path.join(os.homedir(), 'Android', 'Sdk'),
+  ].filter((p): p is string => Boolean(p && fs.existsSync(p)));
+
+  for (const sdkRoot of sdkRoots) {
+    const btDir = path.join(sdkRoot, 'build-tools');
+    if (!fs.existsSync(btDir)) continue;
+    const versions = fs.readdirSync(btDir).sort().reverse();
+    for (const ver of versions) {
+      const candidate = path.join(btDir, ver, 'aapt2');
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Reads package/bundleId, versionName, versionCode, and application label
+ * directly from an Android APK manifest via `aapt2 dump badging`.
+ */
+export function readApkManifestMetadata(apkPath: string): ApkManifestMetadata | null {
+  const absApk = path.resolve(apkPath);
+  if (!fs.existsSync(absApk)) return null;
+  const aapt2 = findAapt2Binary();
+  if (!aapt2) return null;
+  const res = spawnSyncText([aapt2, 'dump', 'badging', absApk], 15000);
+  if (res.exitCode !== 0 || !res.stdout) return null;
+
+  const meta: ApkManifestMetadata = {};
+  const pkgLine = res.stdout.split(/\r?\n/).find((l) => l.startsWith('package:'));
+  if (pkgLine) {
+    const nameMatch = pkgLine.match(/name='([^']+)'/);
+    const codeMatch = pkgLine.match(/versionCode='([^']+)'/);
+    const verMatch = pkgLine.match(/versionName='([^']+)'/);
+    if (nameMatch?.[1]) meta.bundleId = nameMatch[1];
+    if (codeMatch?.[1]) meta.buildNumber = codeMatch[1];
+    if (verMatch?.[1]) meta.appVersion = verMatch[1];
+  }
+  const labelMatch = res.stdout.match(/^application-label:'([^']+)'/m);
+  if (labelMatch?.[1]) meta.appName = labelMatch[1];
+
+  const xmlRes = spawnSyncText(
+    [aapt2, 'dump', 'xmltree', absApk, '--file', 'AndroidManifest.xml'],
+    15000,
+  );
+  if (xmlRes.exitCode === 0 && xmlRes.stdout) {
+    const bugsnagMatch = xmlRes.stdout.match(
+      /com\.bugsnag\.android\.API_KEY[\s\S]{0,200}?android:value\([^)]*\)=\"([^\"]+)\"/,
+    );
+    if (bugsnagMatch?.[1]) {
+      meta.bugsnagApiKey = bugsnagMatch[1];
+    }
+  }
+
+  return meta.bundleId || meta.appVersion || meta.buildNumber || meta.appName ? meta : null;
+}
+
+const DENSITY_RANK: Record<string, number> = {
+  xxxhdpi: 6,
+  xxhdpi: 5,
+  xhdpi: 4,
+  hdpi: 3,
+  mdpi: 2,
+  ldpi: 1,
+  nodpi: 2,
+  anydpi: 2,
+};
+
+/**
+ * General Android drawable lookup against an APK archive (handling AAPT2 `-v4` density qualifiers
+ * such as `res/drawable-mdpi-v4/<name>.png`). Extracts the matched raster resource to a cache
+ * directory and returns its filesystem path.
+ */
+export function resolveAndroidDrawableFromApk(
+  apkPath: string,
+  resourceName: string,
+  preferredDensity?: string,
+  extractDir?: string,
+): string | undefined {
+  const cleanName = resourceName.replace(/\.(png|webp|jpe?g)$/i, '');
+  if (!cleanName) return undefined;
+  const entries = listApkEntries(apkPath);
+  if (entries.length === 0) return undefined;
+
+  const escaped = cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const matcher = new RegExp(`^res/drawable(?:-([^/]+))?/${escaped}\\.(png|webp|jpe?g)$`, 'i');
+  const candidates: Array<{ entry: string; score: number }> = [];
+
+  for (const entry of entries) {
+    const m = entry.match(matcher);
+    if (!m) continue;
+    const qualifier = (m[1] ?? '').toLowerCase();
+    const parts = qualifier ? qualifier.split('-') : [];
+    const density = parts.find((p) => p in DENSITY_RANK);
+    let score = density ? (DENSITY_RANK[density] ?? 0) : 0;
+    if (preferredDensity && density === preferredDensity.toLowerCase()) {
+      score += 100;
+    }
+    candidates.push({ entry, score });
+  }
+
+  if (candidates.length === 0) return undefined;
+  candidates.sort((a, b) => b.score - a.score);
+  const chosen = candidates[0]!.entry;
+
+  const absApk = path.resolve(apkPath);
+  const apkHash = crypto.createHash('sha1').update(absApk).digest('hex').slice(0, 12);
+  const cacheRoot = extractDir
+    ? path.resolve(extractDir)
+    : path.join(os.tmpdir(), `openpeach-apk-res-${apkHash}`);
+  const outPath = path.join(cacheRoot, chosen);
+  if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
+    return outPath;
+  }
+  const bytes = readApkEntryBytes(absApk, chosen);
+  if (!bytes) return undefined;
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, bytes);
+  return outPath;
+}
+
+/**
+ * Extracts and registers all `.ttf`/`.otf` fonts shipped inside an Android APK
+ * (`assets/fonts/` and `res/font/`) with OpenPeach's Skia font registry.
+ */
+export function loadApkFonts(apkPath: string): string[] {
+  const absApk = path.resolve(apkPath);
+  const entries = listApkEntries(absApk);
+  const registered: string[] = [];
+  for (const entry of entries) {
+    if (!/^(assets\/fonts|res\/font)\/.+\.(ttf|otf)$/i.test(entry)) continue;
+    const bytes = readApkEntryBytes(absApk, entry);
+    if (!bytes || bytes.byteLength === 0) continue;
+    const family = path.basename(entry, path.extname(entry));
+    if (registerSkiaFont(family, bytes)) {
+      registered.push(family);
+    }
+  }
+  return registered;
+}
+
+function extractFabricImagePath(
+  props: Record<string, unknown>,
+  baseDir?: string,
+  apkPath?: string,
+  resourceExtractDir?: string,
+): string | undefined {
+  const src = props.source ?? props.src;
+  let uri: string | undefined;
+  if (typeof src === 'string') {
+    uri = src;
+  } else if (Array.isArray(src) && src.length > 0 && src[0] && typeof src[0] === 'object') {
+    const first = src[0] as Record<string, unknown>;
+    if (typeof first.uri === 'string') uri = first.uri;
+  } else if (src && typeof src === 'object') {
+    const obj = src as Record<string, unknown>;
+    if (typeof obj.uri === 'string') uri = obj.uri;
+  }
+  if (!uri) return undefined;
+  if (uri.startsWith('data:')) return uri;
+  const stripped = uri.startsWith('file://') ? uri.slice('file://'.length) : uri;
+  if (fs.existsSync(stripped)) return stripped;
+  if (baseDir) {
+    const resolved = path.resolve(baseDir, stripped);
+    if (fs.existsSync(resolved)) return resolved;
+  }
+  // General Android drawable lookup (handles RN AssetSourceResolver `drawable-<density>/<name>.<ext>`
+  // against APK `res/drawable-<density>-v4/<name>.<ext>` or bare drawable resource names).
+  if (apkPath) {
+    const drawableMatch = stripped.match(/(?:^|\/)drawable(?:-([a-z0-9-]+))?\/([^/]+)$/i);
+    if (drawableMatch?.[2]) {
+      const preferredDensity = drawableMatch[1]?.split('-').find((p) => p in DENSITY_RANK);
+      const fromApk = resolveAndroidDrawableFromApk(
+        apkPath,
+        drawableMatch[2],
+        preferredDensity,
+        resourceExtractDir,
+      );
+      if (fromApk) return fromApk;
+    } else if (!stripped.includes('/') && !stripped.includes(':')) {
+      const fromApk = resolveAndroidDrawableFromApk(
+        apkPath,
+        stripped,
+        undefined,
+        resourceExtractDir,
+      );
+      if (fromApk) return fromApk;
+    }
+  }
+  return undefined;
+}
+
+interface SafeAreaInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+interface FabricConvertContext {
+  platform: 'android' | 'ios';
+  scale: number;
+  canGoBack: boolean;
+  baseDir?: string;
+  apkPath?: string;
+  resourceExtractDir?: string;
+}
+
+/**
+ * Converts a visible `RNSScreenStackHeaderConfig` into a native-equivalent header bar
+ * matching `react-native-screens` (`ScreenStackHeaderConfig.kt` on Android: 56dp AppCompat
+ * Toolbar height, 44dp on iOS, optional top inset when `topInsetEnabled`, back button when
+ * `canGoBack && !hideBackButton && !backButtonInCustomView`, title, and header subviews).
+ * Returns `null` when `hidden === true`.
+ */
+function convertRnsHeaderConfigToSceneInput(
+  node: FabricShadowNode,
+  safeArea: SafeAreaInsets,
+  ctx: FabricConvertContext,
+): { headerNode: SceneNodeInput | null; consumedTopInset: boolean; translucent: boolean } {
+  const props = node.props ?? {};
+  if (props.hidden === true) {
+    return { headerNode: null, consumedTopInset: false, translucent: false };
+  }
+
+  const barHeight = ctx.platform === 'ios' ? 44 : 56;
+  const applyTopInset =
+    safeArea.top > 0 && (props.topInsetEnabled === true || props.consumeTopInset === true);
+  const topInset = applyTopInset ? safeArea.top : 0;
+  const translucent = props.translucent === true;
+  const bgColor =
+    normalizeFabricColor(props.backgroundColor) ?? (ctx.platform === 'ios' ? '#f8f8f8' : '#ffffff');
+  const tintColor = normalizeFabricColor(props.color) ?? '#000000';
+  const titleColor = normalizeFabricColor(props.titleColor) ?? tintColor;
+  const titleText = typeof props.title === 'string' ? props.title : '';
+  const titleFontSize =
+    typeof props.titleFontSize === 'number' && Number.isFinite(props.titleFontSize)
+      ? props.titleFontSize
+      : ctx.platform === 'ios'
+        ? 17
+        : 20;
+  const titleFontFamily =
+    typeof props.titleFontFamily === 'string' ? props.titleFontFamily : undefined;
+  const titleFontWeight =
+    typeof props.titleFontWeight === 'string' || typeof props.titleFontWeight === 'number'
+      ? String(props.titleFontWeight)
+      : ctx.platform === 'ios'
+        ? '600'
+        : '500';
+
+  const leftChildren: SceneNodeInput[] = [];
+  const backChildren: SceneNodeInput[] = [];
+  const centerChildren: SceneNodeInput[] = [];
+  const rightChildren: SceneNodeInput[] = [];
+
+  for (const child of node.children ?? []) {
+    if (child.viewName === 'RNSScreenStackHeaderSubview') {
+      const subType = typeof child.props?.type === 'string' ? child.props.type : 'left';
+      const subConverted = convertFabricShadowNodeToSceneInput(
+        child,
+        { top: 0, right: 0, bottom: 0, left: 0 },
+        ctx,
+      );
+      if (!subConverted) continue;
+      if (subType === 'right') {
+        rightChildren.push(subConverted);
+      } else if (subType === 'center') {
+        centerChildren.push(subConverted);
+      } else if (subType === 'back') {
+        backChildren.push(subConverted);
+      } else {
+        leftChildren.push(subConverted);
+      }
+    }
+  }
+
+  // ScreenStackHeaderConfig.kt: show back button when canNavigateBack && !hideBackButton,
+  // unless a LEFT subview replaces it without backButtonInCustomView=true.
+  const wantsBackButton =
+    ctx.canGoBack &&
+    props.hideBackButton !== true &&
+    (leftChildren.length === 0 || props.backButtonInCustomView === true);
+
+  if (wantsBackButton) {
+    const backNode: SceneNodeInput =
+      backChildren.length > 0
+        ? {
+            type: 'View',
+            testID: 'rns-header-back-button',
+            accessibilityRole: 'button',
+            accessibilityLabel: 'Back',
+            style: {
+              minWidth: 40,
+              height: barHeight,
+              alignItems: 'center',
+              justifyContent: 'center',
+            },
+            children: backChildren,
+          }
+        : {
+            type: 'View',
+            testID: 'rns-header-back-button',
+            accessibilityRole: 'button',
+            accessibilityLabel: 'Back',
+            style: {
+              width: 40,
+              height: barHeight,
+              alignItems: 'center',
+              justifyContent: 'center',
+            },
+            children: [
+              {
+                type: 'Text',
+                text: ctx.platform === 'ios' ? '‹' : '←',
+                style: {
+                  color: tintColor,
+                  fontSize: ctx.platform === 'ios' ? 28 : 22,
+                  fontWeight: '400',
+                },
+                children: [],
+              },
+            ],
+          };
+    leftChildren.unshift(backNode);
+  }
+
+  if (centerChildren.length === 0 && titleText.length > 0) {
+    centerChildren.push({
+      type: 'Text',
+      testID: 'rns-header-title',
+      text: titleText,
+      style: {
+        color: titleColor,
+        fontSize: titleFontSize,
+        fontFamily: titleFontFamily,
+        fontWeight: titleFontWeight,
+      },
+      children: [],
+    });
+  }
+
+  const rowChildren: SceneNodeInput[] = [];
+  if (leftChildren.length > 0) {
+    rowChildren.push({
+      type: 'View',
+      style: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginRight: 8,
+      },
+      children: leftChildren,
+    });
+  }
+  rowChildren.push({
+    type: 'View',
+    style: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: ctx.platform === 'ios' ? 'center' : 'flex-start',
+    },
+    children: centerChildren,
+  });
+  if (rightChildren.length > 0) {
+    rowChildren.push({
+      type: 'View',
+      style: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        marginLeft: 8,
+      },
+      children: rightChildren,
+    });
+  }
+
+  const headerStyle: NodeStyle = {
+    width: '100%',
+    height: barHeight + topInset,
+    paddingTop: topInset,
+    paddingLeft: 8,
+    paddingRight: 8,
+    backgroundColor: bgColor,
+    flexDirection: 'row',
+    alignItems: 'center',
+  };
+  if (props.hideShadow !== true) {
+    headerStyle.borderBottomWidth = ctx.scale > 0 ? 1 / ctx.scale : 0.5;
+    headerStyle.borderBottomColor = '#d8d8d8';
+  }
+  if (translucent) {
+    headerStyle.position = 'absolute';
+    headerStyle.top = 0;
+    headerStyle.left = 0;
+    headerStyle.right = 0;
+    headerStyle.zIndex = 10;
+  }
+
+  return {
+    headerNode: {
+      type: 'View',
+      testID: 'rns-screen-stack-header',
+      style: headerStyle,
+      children: rowChildren,
+    },
+    consumedTopInset: applyTopInset,
+    translucent,
+  };
+}
+
+function convertFabricShadowNodeToSceneInput(
+  node: FabricShadowNode,
+  safeArea: SafeAreaInsets,
+  ctx: FabricConvertContext,
+): SceneNodeInput | null {
+  const props = node.props ?? {};
+  const viewName = node.viewName;
+
+  if (props.display === 'none') return null;
+
+  // Native navigation header config view: handled inside RNSScreen (or standalone fallback)
+  if (viewName === 'RNSScreenStackHeaderConfig') {
+    const { headerNode } = convertRnsHeaderConfigToSceneInput(node, safeArea, ctx);
+    return headerNode;
+  }
+
+  // Hidden/unmounted negative-zIndex overlay container with no children
+  if (typeof props.zIndex === 'number' && props.zIndex < 0 && (node.children?.length ?? 0) === 0) {
+    return null;
+  }
+
+  const style = extractFabricStyle(props);
+  const testID = typeof props.testID === 'string' ? props.testID : undefined;
+  const accessibilityLabel =
+    typeof props.accessibilityLabel === 'string' ? props.accessibilityLabel : undefined;
+  const accessibilityRole =
+    typeof props.accessibilityRole === 'string' ? props.accessibilityRole : undefined;
+
+  // Paragraph / Text views: fold RCTRawText & RCTVirtualText into text + rich textRuns
+  if (
+    viewName === 'RCTText' ||
+    viewName === 'RCTParagraphComponentView' ||
+    viewName === 'Paragraph'
+  ) {
+    if (style.fontSize === undefined) style.fontSize = 14;
+    const runs: FabricTextRun[] = [];
+    collectFabricTextRuns(
+      node,
+      {
+        fontFamily: style.fontFamily,
+        fontSize: style.fontSize,
+        fontWeight: style.fontWeight,
+        color: style.color ?? '#000000',
+        letterSpacing: style.letterSpacing,
+      },
+      runs,
+    );
+    const fullText = runs.map((r) => r.text).join('');
+    if (runs.length > 1) {
+      style.textRuns = runs;
+    }
+    return {
+      type: 'Text',
+      testID,
+      accessibilityLabel: accessibilityLabel ?? (fullText || undefined),
+      accessibilityRole,
+      text: fullText,
+      style,
+      children: [],
+    };
+  }
+
+  if (viewName === 'RCTRawText' || viewName === 'RawText') {
+    const txt = typeof props.text === 'string' ? props.text : '';
+    return {
+      type: 'Text',
+      text: txt,
+      style: { color: '#000000', fontSize: 14, ...style },
+      children: [],
+    };
+  }
+
+  // TextInput views
+  if (
+    viewName === 'AndroidTextInput' ||
+    viewName === 'RCTSinglelineTextInputView' ||
+    viewName === 'RCTMultilineTextInputView' ||
+    viewName === 'RCTTextInput'
+  ) {
+    const textVal =
+      typeof props.text === 'string' && props.text.length > 0
+        ? props.text
+        : typeof props.value === 'string'
+          ? props.value
+          : '';
+    const placeholder = typeof props.placeholder === 'string' ? props.placeholder : '';
+    const placeholderColor = normalizeFabricColor(props.placeholderTextColor);
+    if (style.fontSize === undefined) style.fontSize = 16;
+    if (placeholderColor) {
+      (style as Record<string, unknown>).__placeholderColor = placeholderColor;
+    }
+    return {
+      type: 'TextInput',
+      testID,
+      accessibilityRole: accessibilityRole ?? 'textfield',
+      accessibilityLabel: accessibilityLabel ?? (placeholder || undefined),
+      text: textVal,
+      placeholder,
+      props: placeholderColor ? { placeholderTextColor: placeholderColor } : undefined,
+      style,
+      children: [],
+    };
+  }
+
+  // Image views
+  if (
+    viewName === 'RCTImageView' ||
+    viewName === 'ViewManagerAdapter_ExpoImage' ||
+    viewName === 'ExpoImage' ||
+    viewName === 'FastImageView'
+  ) {
+    const imagePath = extractFabricImagePath(props, ctx.baseDir, ctx.apkPath, ctx.resourceExtractDir);
+    const imgTint = normalizeFabricColor(props.tintColor);
+    if (imgTint !== undefined) {
+      style.contentsTintColor = imgTint;
+    }
+    return {
+      type: 'Image',
+      testID,
+      accessibilityLabel,
+      accessibilityRole,
+      imagePath,
+      contentMode: 'contain',
+      style,
+      children: [],
+    };
+  }
+
+  // SafeAreaView inset propagation
+  let nextSafeArea = safeArea;
+  if (viewName === 'RNCSafeAreaView' || viewName === 'RCTSafeAreaView') {
+    const rawEdges = props.edges;
+    const hasEdge = (edge: 'top' | 'bottom' | 'left' | 'right'): boolean => {
+      if (Array.isArray(rawEdges)) return (rawEdges as string[]).includes(edge);
+      if (rawEdges && typeof rawEdges === 'object') {
+        const mode = (rawEdges as Record<string, unknown>)[edge];
+        return mode !== undefined && mode !== 'off';
+      }
+      return true;
+    };
+    const applyTop = hasEdge('top');
+    const applyBottom = hasEdge('bottom');
+    const applyLeft = hasEdge('left');
+    const applyRight = hasEdge('right');
+    if (applyTop && safeArea.top > 0) {
+      style.paddingTop = (style.paddingTop ?? 0) + safeArea.top;
+    }
+    if (applyBottom && safeArea.bottom > 0) {
+      style.paddingBottom = (style.paddingBottom ?? 0) + safeArea.bottom;
+    }
+    if (applyLeft && safeArea.left > 0) {
+      style.paddingLeft = (style.paddingLeft ?? 0) + safeArea.left;
+    }
+    if (applyRight && safeArea.right > 0) {
+      style.paddingRight = (style.paddingRight ?? 0) + safeArea.right;
+    }
+    nextSafeArea = {
+      top: applyTop ? 0 : safeArea.top,
+      right: applyRight ? 0 : safeArea.right,
+      bottom: applyBottom ? 0 : safeArea.bottom,
+      left: applyLeft ? 0 : safeArea.left,
+    };
+  }
+
+  // ScrollView defaults
+  const isScroll = viewName === 'RCTScrollView' || viewName === 'AndroidHorizontalScrollView';
+  if (isScroll) {
+    if (style.flex === undefined && style.height === undefined) style.flex = 1;
+    if (style.flexDirection === undefined) {
+      style.flexDirection = props.horizontal ? 'row' : 'column';
+    }
+    style.overflow = 'hidden';
+  }
+
+  // Wrapper views that fill available space in RN
+  if (
+    viewName === 'RNCSafeAreaProvider' ||
+    viewName === 'RNGestureHandlerRootView' ||
+    viewName === 'KeyboardControllerView' ||
+    viewName === 'RNSScreenStack' ||
+    viewName === 'RNSScreenContentWrapper'
+  ) {
+    if (style.flex === undefined && style.height === undefined) {
+      style.flex = 1;
+    }
+  }
+
+  const children: SceneNodeInput[] = [];
+  if (viewName === 'RNSScreenStack') {
+    const rawChildren = node.children ?? [];
+    let screenIndex = 0;
+    for (const child of rawChildren) {
+      const isScreen = child.viewName === 'RNSScreen';
+      const childCtx = isScreen ? { ...ctx, canGoBack: screenIndex > 0 } : ctx;
+      if (isScreen) screenIndex++;
+      const converted = convertFabricShadowNodeToSceneInput(child, nextSafeArea, childCtx);
+      if (converted) children.push(converted);
+    }
+  } else if (viewName === 'RNSScreen') {
+    const rawChildren = node.children ?? [];
+    const headerConfigNode = rawChildren.find((c) => c.viewName === 'RNSScreenStackHeaderConfig');
+    let headerRes: {
+      headerNode: SceneNodeInput | null;
+      consumedTopInset: boolean;
+      translucent: boolean;
+    } = { headerNode: null, consumedTopInset: false, translucent: false };
+    if (headerConfigNode) {
+      headerRes = convertRnsHeaderConfigToSceneInput(headerConfigNode, nextSafeArea, ctx);
+    }
+    const contentSafeArea = headerRes.consumedTopInset
+      ? { ...nextSafeArea, top: 0 }
+      : nextSafeArea;
+    if (headerRes.headerNode && !headerRes.translucent) {
+      children.push(headerRes.headerNode);
+    }
+    for (const child of rawChildren) {
+      if (child === headerConfigNode) continue;
+      const converted = convertFabricShadowNodeToSceneInput(child, contentSafeArea, ctx);
+      if (converted) children.push(converted);
+    }
+    if (headerRes.headerNode && headerRes.translucent) {
+      children.push(headerRes.headerNode);
+    }
+  } else {
+    for (const child of node.children ?? []) {
+      const converted = convertFabricShadowNodeToSceneInput(child, nextSafeArea, ctx);
+      if (converted) children.push(converted);
+    }
+  }
+
+  const isButton = viewName === 'RNGestureHandlerButton' || accessibilityRole === 'button';
+
+  return {
+    type: isScroll ? 'ScrollView' : 'View',
+    testID,
+    accessibilityLabel,
+    accessibilityRole: isButton ? 'button' : accessibilityRole,
+    style,
+    children,
+  };
+}
+
+/**
+ * Converts a committed Fabric shadow tree JSON (emitted by `openpeach-hermes-jsi-host --tree-out`)
+ * into OpenPeach's standard `SceneNodeInput` tree for `computeLayout` and `renderSceneWithSkia`.
+ */
+export function convertFabricTreeToSceneInput(
+  tree: FabricCommittedTree,
+  options?: {
+    width?: number;
+    height?: number;
+    scale?: number;
+    platform?: 'android' | 'ios';
+    safeArea?: SafeAreaInsets;
+    baseDir?: string;
+    apkPath?: string;
+    resourceExtractDir?: string;
+  },
+): SceneNodeInput {
+  const width = options?.width ?? tree.viewport.width;
+  const height = options?.height ?? tree.viewport.height;
+  const safeArea = options?.safeArea ?? { top: 0, right: 0, bottom: 0, left: 0 };
+  const ctx: FabricConvertContext = {
+    platform: options?.platform ?? 'android',
+    scale: options?.scale ?? tree.viewport.scale ?? 1,
+    canGoBack: false,
+    baseDir: options?.baseDir,
+    apkPath: options?.apkPath,
+    resourceExtractDir: options?.resourceExtractDir,
+  };
+  const children: SceneNodeInput[] = [];
+  for (const child of tree.children ?? []) {
+    const converted = convertFabricShadowNodeToSceneInput(child, safeArea, ctx);
+    if (converted) children.push(converted);
+  }
+  return {
+    type: 'View',
+    style: {
+      width,
+      height,
+      flexDirection: 'column',
+      backgroundColor: '#ffffff',
+    },
+    children,
+  };
+}
+
+function countSceneInputNodes(node: SceneNodeInput): { total: number; interactive: number } {
+  let total = 1;
+  let interactive =
+    node.accessibilityRole === 'button' ||
+    node.accessibilityRole === 'textfield' ||
+    node.type === 'TextInput'
+      ? 1
+      : 0;
+  for (const child of node.children ?? []) {
+    const sub = countSceneInputNodes(child);
+    total += sub.total;
+    interactive += sub.interactive;
+  }
+  return { total, interactive };
+}
+
+/** Collects all non-empty rendered text strings from a committed Fabric shadow tree. */
+export function extractFabricTextStrings(tree: FabricCommittedTree | null | undefined): string[] {
+  if (!tree) return [];
+  const out: string[] = [];
+  const walk = (node: FabricShadowNode) => {
+    if (
+      (node.viewName === 'RCTRawText' || node.viewName === 'RawText') &&
+      typeof node.props?.text === 'string' &&
+      node.props.text.trim().length > 0
+    ) {
+      out.push(node.props.text);
+    }
+    for (const child of node.children ?? []) {
+      walk(child);
+    }
+  };
+  for (const child of tree.children ?? []) {
+    walk(child);
+  }
+  return out;
+}
+
+/**
  * Executes a compiled Hermes `.hbc` bytecode bundle directly on macOS via the real
  * Meta Hermes VM (`hvm` / `hermes -b`) or the native C++ JSI host (`openpeach-hermes-jsi-host`)
  * — ZERO Xcode, ZERO iOS Simulator.
@@ -900,8 +1969,26 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
     const device = resolveDevicePreset(inferredDeviceId);
     const platform =
       options.platform ?? (device.os === 'ios' || device.os === 'ipados' ? 'ios' : 'android');
-    const width = options.viewport?.width ?? device.width;
-    const height = options.viewport?.height ?? device.height;
+    const scale = options.scale ?? device.scale;
+    const width =
+      options.viewport?.width ??
+      (options.physicalSize ? options.physicalSize.width / scale : device.width);
+    const height =
+      options.viewport?.height ??
+      (options.physicalSize ? options.physicalSize.height / scale : device.height);
+    const physicalWidth =
+      options.physicalSize?.width ??
+      (options.viewport !== undefined || options.scale !== undefined
+        ? Math.round(width * scale)
+        : device.physicalWidth);
+    const physicalHeight =
+      options.physicalSize?.height ??
+      (options.viewport !== undefined || options.scale !== undefined
+        ? Math.round(height * scale)
+        : device.physicalHeight);
+    const safeArea = options.safeArea ?? device.safeArea;
+    const statusBarHeight =
+      options.statusBarHeight ?? options.safeArea?.top ?? device.statusBarHeight;
 
     const hostCmd = [
       jsiHost.binPath,
@@ -914,21 +2001,21 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
       '--height',
       String(height),
       '--scale',
-      String(device.scale),
+      String(scale),
       '--physical-width',
-      String(device.physicalWidth),
+      String(physicalWidth),
       '--physical-height',
-      String(device.physicalHeight),
+      String(physicalHeight),
       '--status-bar-height',
-      String(device.statusBarHeight),
+      String(statusBarHeight),
       '--inset-top',
-      String(device.safeArea.top),
+      String(safeArea.top),
       '--inset-bottom',
-      String(device.safeArea.bottom),
+      String(safeArea.bottom),
       '--inset-left',
-      String(device.safeArea.left),
+      String(safeArea.left),
       '--inset-right',
-      String(device.safeArea.right),
+      String(safeArea.right),
       '--os-version',
       device.osVersion,
       '--brand',
@@ -942,8 +2029,54 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
       '--form-factor',
       device.formFactor,
     ];
+    if (options.fontScale !== undefined) {
+      hostCmd.push('--font-scale', String(options.fontScale));
+    }
+    if (options.colorScheme !== undefined) {
+      hostCmd.push('--color-scheme', options.colorScheme);
+    }
+    const absApk = options.apkPath ? path.resolve(options.apkPath) : undefined;
+    const apkMeta = absApk ? readApkManifestMetadata(absApk) : null;
+    const resolvedAppVersion = options.appVersion ?? apkMeta?.appVersion;
+    const resolvedBuildNumber = options.buildNumber ?? apkMeta?.buildNumber;
+    const resolvedBundleId = options.bundleId ?? apkMeta?.bundleId;
+    const hostLocale =
+      options.locale !== undefined
+        ? options.locale
+        : Intl.DateTimeFormat().resolvedOptions().locale;
+    const hostTimezone =
+      options.timezone !== undefined
+        ? options.timezone
+        : Intl.DateTimeFormat().resolvedOptions().timeZone;
+
     if (options.appName) {
       hostCmd.push('--app', options.appName);
+    }
+    if (resolvedAppVersion) {
+      hostCmd.push('--app-version', resolvedAppVersion);
+    }
+    if (resolvedBuildNumber) {
+      hostCmd.push('--build-number', resolvedBuildNumber);
+    }
+    if (resolvedBundleId) {
+      hostCmd.push('--bundle-id', resolvedBundleId);
+    }
+    if (options.deviceId) {
+      hostCmd.push('--device-id', options.deviceId);
+    }
+    if (hostLocale) {
+      hostCmd.push('--locale', hostLocale);
+    }
+    if (hostTimezone) {
+      hostCmd.push('--timezone', hostTimezone);
+    }
+    if (apkMeta?.bugsnagApiKey) {
+      hostCmd.push('--bugsnag-api-key', apkMeta.bugsnagApiKey);
+    }
+    if (options.storageDir) {
+      const absStorage = path.resolve(options.storageDir);
+      fs.mkdirSync(absStorage, { recursive: true });
+      hostCmd.push('--storage-dir', absStorage);
     }
     if (options.jsonReportOutPath) {
       const absReport = path.resolve(options.jsonReportOutPath);
@@ -951,8 +2084,78 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
       hostCmd.push('--json-report', absReport);
     }
 
-    const exec = spawnSyncText(hostCmd, options.timeoutMs ?? 30000);
+    let tmpTreeDir: string | null = null;
+    let absTreePath: string;
+    if (options.treeOutPath) {
+      absTreePath = path.resolve(options.treeOutPath);
+      fs.mkdirSync(path.dirname(absTreePath), { recursive: true });
+    } else {
+      tmpTreeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-jsi-tree-'));
+      absTreePath = path.join(tmpTreeDir, 'fabric-tree.json');
+    }
+    hostCmd.push('--tree-out', absTreePath);
+
+    let fabricTree: FabricCommittedTree | null = null;
+    let screenshotPath: string | null = null;
+    let screenshotBytes = 0;
+    let sceneNodeCount = 0;
+    let interactiveCount = 0;
+
+    let exec: { exitCode: number; stdout: string; stderr: string };
+    try {
+      exec = spawnSyncText(hostCmd, options.timeoutMs ?? 30000);
+      if (fs.existsSync(absTreePath)) {
+        try {
+          fabricTree = JSON.parse(fs.readFileSync(absTreePath, 'utf-8')) as FabricCommittedTree;
+        } catch {
+          fabricTree = null;
+        }
+      }
+    } finally {
+      if (tmpTreeDir) {
+        fs.rmSync(tmpTreeDir, { recursive: true, force: true });
+      }
+    }
+
     const jsiReport = parseJsiHostReport(exec.stdout);
+
+    if (fabricTree && fabricTree.nodeCount > 0) {
+      if (absApk) {
+        loadApkFonts(absApk);
+      }
+      const sceneInput = convertFabricTreeToSceneInput(fabricTree, {
+        width,
+        height,
+        scale,
+        platform,
+        safeArea,
+        baseDir: path.dirname(absHbc),
+        apkPath: absApk,
+      });
+      const counts = countSceneInputNodes(sceneInput);
+      sceneNodeCount = fabricTree.nodeCount;
+      interactiveCount = counts.interactive;
+
+      if (options.screenshotOutPath) {
+        await installSkiaTextMeasurer();
+        const layoutViewport = { x: 0, y: 0, width, height };
+        const layoutTree = applyReactNativeFlexLayout(
+          computeLayout(sceneInput, layoutViewport, { borderBox: true }),
+          layoutViewport,
+        );
+        const rendered = await renderSceneWithSkia(layoutTree, {
+          device: device.id,
+          width,
+          height,
+          scale,
+        });
+        const absShot = path.resolve(options.screenshotOutPath);
+        fs.mkdirSync(path.dirname(absShot), { recursive: true });
+        fs.writeFileSync(absShot, rendered.png);
+        screenshotPath = absShot;
+        screenshotBytes = rendered.png.byteLength;
+      }
+    }
 
     const allLevelsPassed =
       jsiReport !== null &&
@@ -974,11 +2177,12 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
       exitCode: exec.exitCode,
       durationMs: Date.now() - startedAt,
       scene: null,
+      fabricTree,
       jsiReport,
-      nodeCount: jsiReport?.counts.uiCalls ?? 0,
-      interactiveCount: 0,
-      screenshotPath: null,
-      screenshotBytes: 0,
+      nodeCount: sceneNodeCount > 0 ? sceneNodeCount : (jsiReport?.counts.uiCalls ?? 0),
+      interactiveCount,
+      screenshotPath,
+      screenshotBytes,
       stdout: exec.stdout,
       stderr: exec.stderr,
       error: jsiSuccess

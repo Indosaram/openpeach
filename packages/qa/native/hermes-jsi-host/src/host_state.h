@@ -17,12 +17,43 @@ namespace jsi = facebook::jsi;
 
 std::string jsonEscape(const std::string& s);
 std::string jsValueSummary(jsi::Runtime& rt, const jsi::Value& v, int depth = 0);
+std::string jsValueToJson(jsi::Runtime& rt, const jsi::Value& v, int depth = 0);
+
+class ShadowNodeHostObject;
+
+struct PendingFabricEvent {
+  int reactTag = 0;
+  std::string eventName;
+  std::shared_ptr<jsi::Value> eventTarget;
+  // Payload type: "layout" or "insets"
+  std::string payloadKind;
+  double x = 0.0;
+  double y = 0.0;
+  double width = 0.0;
+  double height = 0.0;
+};
 
 struct HostConfig {
   std::string bundlePath;
   std::string appName;
+  std::string appVersion;
+  std::string buildNumber;
+  std::string bundleId;
+  std::string deviceId;
+  std::string buildId;
+  std::string fingerprint;
+  std::string serial;
+  std::string locale;
+  std::string timezone;
+  std::string colorScheme = "light";
+  double fontScale = 1.0;
+  std::string bugsnagApiKey;
+  std::string firebaseApiKey;
+  std::string firebaseAppId;
+  std::string firebaseProjectId;
   std::string platform = "android";
   std::string jsonReportPath;
+  std::string treeOutPath;
   std::string storageDir;
   // Device metrics are supplied by the runner from packages/core/src/device-presets.ts.
   // No typed-in phone dimensions or insets here.
@@ -126,6 +157,13 @@ struct HostState {
   int nextShadowNodeHandle = 1;
   std::unordered_set<int> activeShadowNodes;
   std::unordered_map<int, std::shared_ptr<jsi::Value>> linkedRootNodes;
+  std::shared_ptr<jsi::Function> fabricEventHandler;
+  std::unordered_map<int, std::vector<std::shared_ptr<ShadowNodeHostObject>>> committedRoots;
+  std::vector<PendingFabricEvent> pendingFabricEvents;
+  std::unordered_set<int> dispatchedInsetsTags;
+  std::unordered_set<int> dispatchedLayoutTags;
+  size_t committedRootCount = 0;
+  size_t dispatchedFabricEvents = 0;
 
   // Real in-memory state for UI/platform modules
   std::string colorScheme = "light";

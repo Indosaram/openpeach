@@ -57,7 +57,8 @@ export function applyReactNativeFlexLayout(
   containerRect?: Rect,
   parentDirection?: 'column' | 'row',
   parentAlign?: string,
-  parentWraps = false
+  parentWraps = false,
+  parentHasDefiniteHeight = true
 ): LayoutNode {
   const style = node.style ?? {};
   const rawStyle = style as Record<string, unknown>;
@@ -88,7 +89,13 @@ export function applyReactNativeFlexLayout(
     } else {
       const selfAlign = style.alignSelf && style.alignSelf !== 'auto' ? style.alignSelf : parentAlign ?? 'stretch';
       // In a wrapping row, cross-axis stretch is per flex line (applied once lines are broken).
-      if (style.height == null && !parentWraps && selfAlign === 'stretch' && !(aspectRatio != null && style.width != null)) {
+      if (
+        style.height == null &&
+        parentHasDefiniteHeight &&
+        !parentWraps &&
+        selfAlign === 'stretch' &&
+        !(aspectRatio != null && style.width != null)
+      ) {
         const my =
           (style.marginTop ?? style.marginVertical ?? style.margin ?? 0) +
           (style.marginBottom ?? style.marginVertical ?? style.margin ?? 0);
@@ -116,6 +123,21 @@ export function applyReactNativeFlexLayout(
       }
     }
   }
+
+  const selfAlignForHeight =
+    style.alignSelf && style.alignSelf !== 'auto' ? style.alignSelf : parentAlign ?? 'stretch';
+  const hasDefiniteHeight =
+    !parentDirection ||
+    style.height != null ||
+    (style.position === 'absolute' && typeof style.top === 'number' && typeof style.bottom === 'number') ||
+    (aspectRatio != null && node.modelRect.height > 0) ||
+    (parentHasDefiniteHeight &&
+      parentDirection === 'column' &&
+      ((style.flex ?? 0) > 0 || (style.flexGrow ?? 0) > 0)) ||
+    (parentHasDefiniteHeight &&
+      parentDirection === 'row' &&
+      !parentWraps &&
+      selfAlignForHeight === 'stretch');
 
   const innerX = node.modelRect.x + padLeft;
   const innerY = node.modelRect.y + padTop;
@@ -155,7 +177,7 @@ export function applyReactNativeFlexLayout(
         : (cs.paddingLeft ?? cs.paddingHorizontal ?? cs.padding ?? 0) +
           (cs.paddingRight ?? cs.paddingHorizontal ?? cs.padding ?? 0));
     if (totalFlex > 0) {
-      if (direction === 'column') {
+      if (direction === 'column' && hasDefiniteHeight) {
         const fixedH =
           flowChildren.reduce((sum, c) => {
             const cs = c.style ?? {};
@@ -178,7 +200,7 @@ export function applyReactNativeFlexLayout(
             c.presentationRect = { ...c.modelRect };
           }
         }
-      } else {
+      } else if (direction === 'row') {
         const fixedW =
           flowChildren.reduce((sum, c) => {
             const cs = c.style ?? {};
@@ -206,7 +228,14 @@ export function applyReactNativeFlexLayout(
   }
 
   for (const child of flowChildren) {
-    applyReactNativeFlexLayout(child, innerRect, direction, align, style.flexWrap === 'wrap');
+    applyReactNativeFlexLayout(
+      child,
+      innerRect,
+      direction,
+      align,
+      style.flexWrap === 'wrap',
+      hasDefiniteHeight
+    );
   }
   for (const child of absChildren) {
     const cs = (child.style ?? {}) as Record<string, any>;
@@ -226,7 +255,7 @@ export function applyReactNativeFlexLayout(
       child.modelRect.height = Math.max(0, node.modelRect.height - cs.top - cs.bottom);
       child.presentationRect = { ...child.modelRect };
     }
-    applyReactNativeFlexLayout(child, innerRect);
+    applyReactNativeFlexLayout(child, innerRect, undefined, undefined, false, hasDefiniteHeight);
     let targetX = node.modelRect.x;
     let targetY = node.modelRect.y;
     // Without insets on the cross axis, Yoga aligns an absolute child by alignSelf / alignItems.
@@ -284,12 +313,15 @@ export function applyReactNativeFlexLayout(
       node.type === 'Text' ||
       (style.position === 'absolute' && typeof style.top === 'number' && typeof style.bottom === 'number') ||
       (aspectRatio != null && style.height == null) ||
-      (((style.flex ?? 0) > 0 || (style.flexGrow ?? 0) > 0) && parentDirection !== 'row') ||
-      (parentDirection === 'row' &&
+      (parentHasDefiniteHeight &&
+        ((style.flex ?? 0) > 0 || (style.flexGrow ?? 0) > 0) &&
+        parentDirection !== 'row') ||
+      (parentHasDefiniteHeight &&
+        parentDirection === 'row' &&
         !parentWraps &&
         (style.alignSelf ?? 'auto') === 'auto' &&
         (parentAlign ?? 'stretch') === 'stretch') ||
-      (parentDirection === 'row' && !parentWraps && style.alignSelf === 'stretch');
+      (parentHasDefiniteHeight && parentDirection === 'row' && !parentWraps && style.alignSelf === 'stretch');
     if (style.height == null && !sizedByParent && flowChildren.length > 0) {
       const autoH = clampSize(Math.max(0, contentH) + padTop + padBottom, style.minHeight, style.maxHeight);
       if (Math.abs(autoH - node.modelRect.height) > 1e-6) {
@@ -435,6 +467,35 @@ export function applyReactNativeFlexLayout(
       node.presentationRect = { ...node.modelRect };
     }
   } else {
+    // Size an auto-height non-wrapping row to its tallest flow child's margin box
+    // (mirroring Yoga's cross-axis sizing for indefinite-height rows).
+    if (style.height == null && !hasDefiniteHeight && flowChildren.length > 0) {
+      const maxChildH = Math.max(
+        ...flowChildren.map((c) => {
+          const cs = c.style ?? {};
+          const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+          const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
+          return mt + c.modelRect.height + mb;
+        })
+      );
+      const autoH = clampSize(Math.max(0, maxChildH) + padTop + padBottom, style.minHeight, style.maxHeight);
+      if (Math.abs(autoH - node.modelRect.height) > 1e-6) {
+        node.modelRect.height = Math.round(autoH * 100) / 100;
+        node.presentationRect = { ...node.modelRect };
+        finalInnerH = Math.max(0, node.modelRect.height - padTop - padBottom);
+      }
+      // If any child stretches on the cross axis, stretch it to the resolved row inner height.
+      for (const c of flowChildren) {
+        const cs = c.style ?? {};
+        const childAlign = cs.alignSelf && cs.alignSelf !== 'auto' ? cs.alignSelf : align;
+        if (childAlign === 'stretch' && cs.height == null) {
+          const mt = cs.marginTop ?? cs.marginVertical ?? cs.margin ?? 0;
+          const mb = cs.marginBottom ?? cs.marginVertical ?? cs.margin ?? 0;
+          c.modelRect.height = Math.round(clampSize(Math.max(0, finalInnerH - mt - mb), cs.minHeight, cs.maxHeight) * 100) / 100;
+          c.presentationRect = { ...c.modelRect };
+        }
+      }
+    }
     const marginLeft = (c: LayoutNode): number => {
       const cs = c.style ?? {};
       return cs.marginLeft ?? cs.marginHorizontal ?? cs.margin ?? 0;

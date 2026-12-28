@@ -117,9 +117,16 @@
       recordCall('worklets', 'WorkletsProxy', 'registerCustomSerializable', true, String(typeId));
       customSerializables.push({ determine, pack, unpack, typeId });
     },
-    createShareable(_hostRuntimeId, initial) {
+    createShareable(_hostRuntimeId, initial, _initSync, _hostDecorator, guestDecorator) {
       recordCall('worklets', 'WorkletsProxy', 'createShareable', true, '');
-      return initial;
+      const unwrappedInit = unwrap(initial);
+      const hasGuestDecorator = Boolean(unwrap(guestDecorator));
+      // react-native-worklets@0.13.0: __shareableGuestUnpacker always sets `.isHost`
+      // on the returned handle object and invokes guestDecorator if provided.
+      if (hasGuestDecorator || !unwrappedInit || typeof unwrappedInit !== 'object') {
+        return {};
+      }
+      return unwrappedInit;
     },
     createSynchronizable(val) {
       recordCall('worklets', 'WorkletsProxy', 'createSynchronizable', true, '');

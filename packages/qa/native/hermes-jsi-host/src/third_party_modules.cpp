@@ -70,18 +70,35 @@ void NativeModuleRegistry::registerThirdPartyModules() {
   });
   registerModule("RNGestureHandlerModule", rngh);
 
-  // 2. RNDeviceInfo (react-native-device-info@11.1.0 — partial: exposes real device preset constants & startup sync methods)
+  // 2. RNDeviceInfo (react-native-device-info@11.1.0 — partial: exposes real device preset & manifest inputs; reports unavailable when omitted)
   auto rnDeviceInfo = std::make_shared<LoggedModuleHostObject>(state_, "RNDeviceInfo", true);
-  auto makeRnDeviceInfoConstants = [this](jsi::Runtime& rt) {
+  auto getConfiguredOrUnavailable = [this](jsi::Runtime& rt, const std::string& mod, const std::string& field, const std::string& val, const std::string& flag) -> jsi::Value {
+    if (!val.empty()) {
+      return jsi::Value(rt, jsi::String::createFromUtf8(rt, val));
+    }
+    state_.logModule("method", mod, field, false, "unavailable: " + flag + " not provided");
+    return jsi::Value::undefined();
+  };
+  auto makeRnDeviceInfoConstants = [this, getConfiguredOrUnavailable](jsi::Runtime& rt) {
     jsi::Object c(rt);
     bool isTablet = state_.config.formFactor == "tablet";
     std::string sysName = state_.config.platform == "ios" ? "iOS" : "Android";
-    c.setProperty(rt, "appName", jsi::String::createFromUtf8(rt, state_.config.appName.empty() ? "App" : state_.config.appName));
-    c.setProperty(rt, "appVersion", jsi::String::createFromUtf8(rt, "0.0.0"));
+    if (!state_.config.appName.empty()) {
+      c.setProperty(rt, "appName", jsi::String::createFromUtf8(rt, state_.config.appName));
+    }
+    if (!state_.config.appVersion.empty()) {
+      c.setProperty(rt, "appVersion", jsi::String::createFromUtf8(rt, state_.config.appVersion));
+    }
     c.setProperty(rt, "brand", jsi::String::createFromUtf8(rt, state_.config.brand));
-    c.setProperty(rt, "buildNumber", jsi::String::createFromUtf8(rt, "1"));
-    c.setProperty(rt, "bundleId", jsi::String::createFromUtf8(rt, "openpeach.host.app"));
-    c.setProperty(rt, "deviceId", jsi::String::createFromUtf8(rt, state_.config.modelName));
+    if (!state_.config.buildNumber.empty()) {
+      c.setProperty(rt, "buildNumber", jsi::String::createFromUtf8(rt, state_.config.buildNumber));
+    }
+    if (!state_.config.bundleId.empty()) {
+      c.setProperty(rt, "bundleId", jsi::String::createFromUtf8(rt, state_.config.bundleId));
+    }
+    if (!state_.config.deviceId.empty()) {
+      c.setProperty(rt, "deviceId", jsi::String::createFromUtf8(rt, state_.config.deviceId));
+    }
     c.setProperty(rt, "deviceType", jsi::String::createFromUtf8(rt, isTablet ? "Tablet" : "Handset"));
     c.setProperty(rt, "isTablet", isTablet);
     c.setProperty(rt, "isLowRamDevice", false);
@@ -94,14 +111,22 @@ void NativeModuleRegistry::registerThirdPartyModules() {
   rnDeviceInfo->addMethod("getConstants", [makeRnDeviceInfoConstants](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value(rt, makeRnDeviceInfoConstants(rt));
   });
-  rnDeviceInfo->addConstant("appName", [this](jsi::Runtime& rt) {
-    return jsi::Value(rt, jsi::String::createFromUtf8(rt, state_.config.appName.empty() ? "App" : state_.config.appName));
+  rnDeviceInfo->addConstant("appName", [this, getConfiguredOrUnavailable](jsi::Runtime& rt) {
+    return getConfiguredOrUnavailable(rt, "RNDeviceInfo", "appName", state_.config.appName, "--app");
   });
-  rnDeviceInfo->addConstant("appVersion", [](jsi::Runtime& rt) { return jsi::Value(rt, jsi::String::createFromUtf8(rt, "0.0.0")); });
+  rnDeviceInfo->addConstant("appVersion", [this, getConfiguredOrUnavailable](jsi::Runtime& rt) {
+    return getConfiguredOrUnavailable(rt, "RNDeviceInfo", "appVersion", state_.config.appVersion, "--app-version");
+  });
   rnDeviceInfo->addConstant("brand", [this](jsi::Runtime& rt) { return jsi::Value(rt, jsi::String::createFromUtf8(rt, state_.config.brand)); });
-  rnDeviceInfo->addConstant("buildNumber", [](jsi::Runtime& rt) { return jsi::Value(rt, jsi::String::createFromUtf8(rt, "1")); });
-  rnDeviceInfo->addConstant("bundleId", [](jsi::Runtime& rt) { return jsi::Value(rt, jsi::String::createFromUtf8(rt, "openpeach.host.app")); });
-  rnDeviceInfo->addConstant("deviceId", [this](jsi::Runtime& rt) { return jsi::Value(rt, jsi::String::createFromUtf8(rt, state_.config.modelName)); });
+  rnDeviceInfo->addConstant("buildNumber", [this, getConfiguredOrUnavailable](jsi::Runtime& rt) {
+    return getConfiguredOrUnavailable(rt, "RNDeviceInfo", "buildNumber", state_.config.buildNumber, "--build-number");
+  });
+  rnDeviceInfo->addConstant("bundleId", [this, getConfiguredOrUnavailable](jsi::Runtime& rt) {
+    return getConfiguredOrUnavailable(rt, "RNDeviceInfo", "bundleId", state_.config.bundleId, "--bundle-id");
+  });
+  rnDeviceInfo->addConstant("deviceId", [this, getConfiguredOrUnavailable](jsi::Runtime& rt) {
+    return getConfiguredOrUnavailable(rt, "RNDeviceInfo", "deviceId", state_.config.deviceId, "--device-id");
+  });
   rnDeviceInfo->addConstant("deviceType", [this](jsi::Runtime& rt) {
     return jsi::Value(rt, jsi::String::createFromUtf8(rt, state_.config.formFactor == "tablet" ? "Tablet" : "Handset"));
   });
@@ -120,22 +145,41 @@ void NativeModuleRegistry::registerThirdPartyModules() {
   rnDeviceInfo->addMethod("getSystemManufacturerSync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value(rt, jsi::String::createFromUtf8(rt, state_.config.manufacturer));
   });
-  rnDeviceInfo->addMethod("getUniqueIdSync", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    return jsi::Value(rt, jsi::String::createFromUtf8(rt, "openpeach-host-device-0"));
+  rnDeviceInfo->addMethod("getUniqueIdSync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    if (state_.config.deviceId.empty()) {
+      state_.logModule("method", "RNDeviceInfo", "getUniqueIdSync", false, "unavailable: --device-id not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNDeviceInfo.getUniqueIdSync unavailable (--device-id not provided)");
+    }
+    return jsi::Value(rt, jsi::String::createFromUtf8(rt, state_.config.deviceId));
   });
   rnDeviceInfo->addMethod("isEmulatorSync", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value(true);
   });
-  rnDeviceInfo->addMethod("getApiLevelSync", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    int apiLevel = 35;
-    if (!state_.config.osVersion.empty()) {
-      int major = std::atoi(state_.config.osVersion.c_str());
-      if (major >= 10) apiLevel = major + 20;
+  rnDeviceInfo->addMethod("getApiLevelSync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    if (state_.config.osVersion.empty()) {
+      state_.logModule("method", "RNDeviceInfo", "getApiLevelSync", false, "unavailable: --os-version not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNDeviceInfo.getApiLevelSync unavailable (--os-version not provided)");
     }
-    return jsi::Value(apiLevel);
+    static const std::unordered_map<int, int> kAndroidApiLevel = {
+        {10, 29}, {11, 30}, {12, 31}, {13, 33}, {14, 34}, {15, 35}, {16, 36},
+    };
+    int major = std::atoi(state_.config.osVersion.c_str());
+    auto it = kAndroidApiLevel.find(major);
+    if (it == kAndroidApiLevel.end()) {
+      state_.logModule("method", "RNDeviceInfo", "getApiLevelSync", false, "unavailable: unmapped --os-version");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNDeviceInfo.getApiLevelSync unavailable (unmapped --os-version)");
+    }
+    return jsi::Value(it->second);
   });
-  rnDeviceInfo->addMethod("getFontScaleSync", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    return jsi::Value(1.0);
+  rnDeviceInfo->addMethod("getBuildIdSync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    if (state_.config.buildId.empty()) {
+      state_.logModule("method", "RNDeviceInfo", "getBuildIdSync", false, "unavailable: --build-id not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNDeviceInfo.getBuildIdSync unavailable (--build-id not provided)");
+    }
+    return jsi::Value(rt, jsi::String::createFromUtf8(rt, state_.config.buildId));
+  });
+  rnDeviceInfo->addMethod("getFontScaleSync", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    return jsi::Value(state_.config.fontScale);
   });
   rnDeviceInfo->addMethod("getDeviceNameSync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value(rt, jsi::String::createFromUtf8(rt, state_.config.deviceName.empty() ? state_.config.modelName : state_.config.deviceName));
@@ -143,61 +187,153 @@ void NativeModuleRegistry::registerThirdPartyModules() {
   rnDeviceInfo->addEventEmitterMethods();
   registerModule("RNDeviceInfo", rnDeviceInfo);
 
-  // 3. RNLocalize (react-native-localize@3.7.0 NativeRNLocalize.ts — partial: openAppLanguageSettings unimplemented)
+  // 3. RNLocalize (react-native-localize@3.7.0 NativeRNLocalize.ts — partial: driven by --locale / --timezone inputs)
+  auto parseLocaleParts = [this]() -> std::pair<std::string, std::string> {
+    std::string raw = state_.config.locale;
+    if (raw.empty()) return {"", ""};
+    for (char& ch : raw) {
+      if (ch == '_') ch = '-';
+    }
+    auto dash = raw.find('-');
+    if (dash == std::string::npos) {
+      return {raw, ""};
+    }
+    return {raw.substr(0, dash), raw.substr(dash + 1)};
+  };
   auto rnLocalize = std::make_shared<LoggedModuleHostObject>(state_, "RNLocalize", true);
-  rnLocalize->addMethod("getCalendar", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+  rnLocalize->addMethod("getCalendar", [this, parseLocaleParts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    auto parts = parseLocaleParts();
+    if (parts.first.empty()) {
+      state_.logModule("method", "RNLocalize", "getCalendar", false, "unavailable: --locale not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.getCalendar unavailable (--locale not provided)");
+    }
     return jsi::Value(rt, jsi::String::createFromUtf8(rt, "gregorian"));
   });
-  rnLocalize->addMethod("getCountry", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    return jsi::Value(rt, jsi::String::createFromUtf8(rt, "US"));
+  rnLocalize->addMethod("getCountry", [this, parseLocaleParts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    auto parts = parseLocaleParts();
+    if (parts.second.empty()) {
+      state_.logModule("method", "RNLocalize", "getCountry", false, "unavailable: --locale with region not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.getCountry unavailable (--locale not provided)");
+    }
+    return jsi::Value(rt, jsi::String::createFromUtf8(rt, parts.second));
   });
-  rnLocalize->addMethod("getCurrencies", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    jsi::Array arr(rt, 1);
-    arr.setValueAtIndex(rt, 0, jsi::String::createFromUtf8(rt, "USD"));
+  rnLocalize->addMethod("getCurrencies", [this, parseLocaleParts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    auto parts = parseLocaleParts();
+    if (parts.second.empty()) {
+      state_.logModule("method", "RNLocalize", "getCurrencies", false, "unavailable: --locale with region not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.getCurrencies unavailable (--locale not provided)");
+    }
+    static const std::unordered_map<std::string, std::string> kCurrencyByCountry = {
+        {"US", "USD"}, {"GB", "GBP"}, {"KR", "KRW"}, {"JP", "JPY"}, {"CA", "CAD"},
+        {"AU", "AUD"}, {"DE", "EUR"}, {"FR", "EUR"}, {"BR", "BRL"}, {"CN", "CNY"},
+    };
+    auto it = kCurrencyByCountry.find(parts.second);
+    jsi::Array arr(rt, it != kCurrencyByCountry.end() ? 1 : 0);
+    if (it != kCurrencyByCountry.end()) {
+      arr.setValueAtIndex(rt, 0, jsi::String::createFromUtf8(rt, it->second));
+    }
     return jsi::Value(rt, arr);
   });
-  rnLocalize->addMethod("getLocales", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+  rnLocalize->addMethod("getLocales", [this, parseLocaleParts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    auto parts = parseLocaleParts();
+    if (parts.first.empty()) {
+      state_.logModule("method", "RNLocalize", "getLocales", false, "unavailable: --locale not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.getLocales unavailable (--locale not provided)");
+    }
+    std::string tag = parts.second.empty() ? parts.first : (parts.first + "-" + parts.second);
     jsi::Array arr(rt, 1);
     jsi::Object loc(rt);
-    loc.setProperty(rt, "languageCode", jsi::String::createFromUtf8(rt, "en"));
-    loc.setProperty(rt, "countryCode", jsi::String::createFromUtf8(rt, "US"));
-    loc.setProperty(rt, "languageTag", jsi::String::createFromUtf8(rt, "en-US"));
-    loc.setProperty(rt, "isRTL", false);
+    loc.setProperty(rt, "languageCode", jsi::String::createFromUtf8(rt, parts.first));
+    loc.setProperty(rt, "countryCode", jsi::String::createFromUtf8(rt, parts.second));
+    loc.setProperty(rt, "languageTag", jsi::String::createFromUtf8(rt, tag));
+    loc.setProperty(rt, "isRTL", state_.forceRTL);
     arr.setValueAtIndex(rt, 0, std::move(loc));
     return jsi::Value(rt, arr);
   });
-  rnLocalize->addMethod("getNumberFormatSettings", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+  rnLocalize->addMethod("getNumberFormatSettings", [this, parseLocaleParts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    auto parts = parseLocaleParts();
+    if (parts.first.empty()) {
+      state_.logModule("method", "RNLocalize", "getNumberFormatSettings", false, "unavailable: --locale not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.getNumberFormatSettings unavailable (--locale not provided)");
+    }
+    static const std::unordered_set<std::string> kCommaDecimalCountries = {
+        "DE", "ES", "IT", "BR", "NL", "PL", "TR", "VN", "ID", "AR", "CL", "CO", "PT",
+    };
+    static const std::unordered_set<std::string> kSpaceGroupingCountries = {"FR", "RU", "SE", "FI", "NO"};
+    std::string dec = ".";
+    std::string grp = ",";
+    if (kSpaceGroupingCountries.count(parts.second) > 0) {
+      dec = ",";
+      grp = " ";
+    } else if (kCommaDecimalCountries.count(parts.second) > 0) {
+      dec = ",";
+      grp = ".";
+    }
     jsi::Object s(rt);
-    s.setProperty(rt, "decimalSeparator", jsi::String::createFromUtf8(rt, "."));
-    s.setProperty(rt, "groupingSeparator", jsi::String::createFromUtf8(rt, ","));
+    s.setProperty(rt, "decimalSeparator", jsi::String::createFromUtf8(rt, dec));
+    s.setProperty(rt, "groupingSeparator", jsi::String::createFromUtf8(rt, grp));
     return jsi::Value(rt, s);
   });
-  rnLocalize->addMethod("getTemperatureUnit", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    return jsi::Value(rt, jsi::String::createFromUtf8(rt, "celsius"));
+  rnLocalize->addMethod("getTemperatureUnit", [this, parseLocaleParts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    auto parts = parseLocaleParts();
+    if (parts.second.empty()) {
+      state_.logModule("method", "RNLocalize", "getTemperatureUnit", false, "unavailable: --locale with region not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.getTemperatureUnit unavailable (--locale not provided)");
+    }
+    static const std::unordered_set<std::string> kFahrenheitCountries = {"US", "BS", "BZ", "KY", "PW"};
+    std::string unit = kFahrenheitCountries.count(parts.second) > 0 ? "fahrenheit" : "celsius";
+    return jsi::Value(rt, jsi::String::createFromUtf8(rt, unit));
   });
-  rnLocalize->addMethod("getTimeZone", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    const char* tz = std::getenv("TZ");
-    return jsi::Value(rt, jsi::String::createFromUtf8(rt, (tz && *tz) ? tz : "UTC"));
+  rnLocalize->addMethod("getTimeZone", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    std::string tz = state_.config.timezone;
+    if (tz.empty()) {
+      const char* envTz = std::getenv("TZ");
+      if (envTz && *envTz) tz = envTz;
+    }
+    if (tz.empty()) {
+      state_.logModule("method", "RNLocalize", "getTimeZone", false, "unavailable: --timezone not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.getTimeZone unavailable (--timezone not provided)");
+    }
+    return jsi::Value(rt, jsi::String::createFromUtf8(rt, tz));
   });
-  rnLocalize->addMethod("uses24HourClock", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    return jsi::Value(true);
+  rnLocalize->addMethod("uses24HourClock", [this, parseLocaleParts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    auto parts = parseLocaleParts();
+    if (parts.second.empty()) {
+      state_.logModule("method", "RNLocalize", "uses24HourClock", false, "unavailable: --locale with region not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.uses24HourClock unavailable (--locale not provided)");
+    }
+    static const std::unordered_set<std::string> k12HourCountries = {"US", "CA", "AU", "NZ", "PH", "IN", "EG", "SA", "CO", "PK"};
+    return jsi::Value(k12HourCountries.count(parts.second) == 0);
   });
-  rnLocalize->addMethod("usesMetricSystem", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    return jsi::Value(true);
+  rnLocalize->addMethod("usesMetricSystem", [this, parseLocaleParts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    auto parts = parseLocaleParts();
+    if (parts.second.empty()) {
+      state_.logModule("method", "RNLocalize", "usesMetricSystem", false, "unavailable: --locale with region not provided");
+      throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.usesMetricSystem unavailable (--locale not provided)");
+    }
+    static const std::unordered_set<std::string> kImperialCountries = {"US", "LR", "MM"};
+    return jsi::Value(kImperialCountries.count(parts.second) == 0);
   });
-  rnLocalize->addMethod("usesAutoDateAndTime", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    return jsi::Value(true);
+  rnLocalize->addMethod("usesAutoDateAndTime", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) -> jsi::Value {
+    state_.logModule("method", "RNLocalize", "usesAutoDateAndTime", false, "unavailable: headless host has no OS clock auto-sync setting");
+    throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.usesAutoDateAndTime unavailable");
   });
-  rnLocalize->addMethod("usesAutoTimeZone", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    return jsi::Value(true);
+  rnLocalize->addMethod("usesAutoTimeZone", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) -> jsi::Value {
+    state_.logModule("method", "RNLocalize", "usesAutoTimeZone", false, "unavailable: headless host has no OS timezone auto-sync setting");
+    throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.usesAutoTimeZone unavailable");
   });
   registerModule("RNLocalize", rnLocalize);
 
   // 4. BugsnagReactNative (@bugsnag/react-native@8.4.0 — partial: real in-memory telemetry state)
   auto bugsnag = std::make_shared<LoggedModuleHostObject>(state_, "BugsnagReactNative", true);
-  bugsnag->addMethod("configure", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+  bugsnag->addMethod("configure", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     jsi::Object cfg(rt);
-    cfg.setProperty(rt, "apiKey", jsi::String::createFromUtf8(rt, "00000000000000000000000000000000"));
+    if (!state_.config.bugsnagApiKey.empty()) {
+      cfg.setProperty(rt, "apiKey", jsi::String::createFromUtf8(rt, state_.config.bugsnagApiKey));
+    } else {
+      state_.logModule("method", "BugsnagReactNative", "apiKey", false, "unavailable: --bugsnag-api-key not provided");
+      cfg.setProperty(rt, "apiKey", jsi::String::createFromUtf8(rt, ""));
+    }
     cfg.setProperty(rt, "releaseStage", jsi::String::createFromUtf8(rt, "production"));
     cfg.setProperty(rt, "autoDetectErrors", false);
     cfg.setProperty(rt, "autoTrackSessions", false);
@@ -648,8 +784,11 @@ void NativeModuleRegistry::registerThirdPartyModules() {
   navBar->addMethod("setBarHidden", setNavHidden);
   registerModule("RNNavigationBar", navBar);
 
-  // 18b. KeyboardController (react-native-keyboard-controller@1.22.9 — partial: real inputMode/visibility state)
+  // 18b. KeyboardController (react-native-keyboard-controller@1.22.9 — partial: real inputMode/visibility/preload state)
   auto kbInputMode = std::make_shared<int>(0);
+  auto kbPreloaded = std::make_shared<bool>(false);
+  auto kbTranslucent = std::make_shared<bool>(false);
+  auto kbLastFocusDir = std::make_shared<std::string>();
   auto kbCtrl = std::make_shared<LoggedModuleHostObject>(state_, "KeyboardController", true);
   kbCtrl->addMethod("getConstants", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     jsi::Object c(rt);
@@ -664,6 +803,27 @@ void NativeModuleRegistry::registerThirdPartyModules() {
     *kbInputMode = 0;
     return jsi::Value::undefined();
   });
+  kbCtrl->addMethod("preload", [kbPreloaded](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
+    *kbPreloaded = true;
+    return jsi::Value::undefined();
+  });
+  kbCtrl->addMethod("setTranslucent", [kbTranslucent](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isBool()) *kbTranslucent = args[0].getBool();
+    return jsi::Value::undefined();
+  });
+  kbCtrl->addMethod("setFocusTo", [kbLastFocusDir](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isString()) *kbLastFocusDir = args[0].asString(rt).utf8(rt);
+    return jsi::Value::undefined();
+  });
+  kbCtrl->addMethod("viewPositionInWindow", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    jsi::Object pos(rt);
+    pos.setProperty(rt, "x", 0.0);
+    pos.setProperty(rt, "y", 0.0);
+    pos.setProperty(rt, "width", state_.config.width);
+    pos.setProperty(rt, "height", state_.config.height);
+    auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+    return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, std::move(pos));
+  });
   kbCtrl->addMethod("dismiss", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value::undefined();
   });
@@ -674,7 +834,7 @@ void NativeModuleRegistry::registerThirdPartyModules() {
   auto rnfbListeners = std::make_shared<std::unordered_map<std::string, int>>();
   auto rnfbReady = std::make_shared<bool>(false);
   auto rnfbApp = std::make_shared<LoggedModuleHostObject>(state_, "RNFBAppModule", true);
-  auto makeRnfbApps = [](jsi::Runtime& rt) {
+  auto makeRnfbApps = [this](jsi::Runtime& rt) {
     jsi::Array apps(rt, 1);
     jsi::Object app(rt);
     jsi::Object appCfg(rt);
@@ -682,9 +842,18 @@ void NativeModuleRegistry::registerThirdPartyModules() {
     appCfg.setProperty(rt, "automaticDataCollectionEnabled", false);
     app.setProperty(rt, "appConfig", std::move(appCfg));
     jsi::Object opts(rt);
-    opts.setProperty(rt, "apiKey", jsi::String::createFromUtf8(rt, ""));
-    opts.setProperty(rt, "appId", jsi::String::createFromUtf8(rt, "openpeach"));
-    opts.setProperty(rt, "projectId", jsi::String::createFromUtf8(rt, "openpeach"));
+    if (state_.config.firebaseApiKey.empty()) {
+      state_.logModule("method", "RNFBAppModule", "apiKey", false, "unavailable: --firebase-api-key not provided");
+    }
+    if (state_.config.firebaseAppId.empty()) {
+      state_.logModule("method", "RNFBAppModule", "appId", false, "unavailable: --firebase-app-id not provided");
+    }
+    if (state_.config.firebaseProjectId.empty()) {
+      state_.logModule("method", "RNFBAppModule", "projectId", false, "unavailable: --firebase-project-id not provided");
+    }
+    opts.setProperty(rt, "apiKey", jsi::String::createFromUtf8(rt, state_.config.firebaseApiKey));
+    opts.setProperty(rt, "appId", jsi::String::createFromUtf8(rt, state_.config.firebaseAppId));
+    opts.setProperty(rt, "projectId", jsi::String::createFromUtf8(rt, state_.config.firebaseProjectId));
     app.setProperty(rt, "options", std::move(opts));
     apps.setValueAtIndex(rt, 0, std::move(app));
     return apps;
@@ -836,14 +1005,27 @@ void NativeModuleRegistry::registerThirdPartyModules() {
     return jsi::Value(state_.config.formFactor == "tablet" ? 2 : 1);
   });
 
-  // ExpoApplication (expo-application@57.x)
+  // ExpoApplication (expo-application@57.x — real manifest inputs; reports unavailable when omitted)
   auto expoApp = registerExpoModule("ExpoApplication", true);
-  expoApp->addConstant("applicationName", [this](jsi::Runtime& rt) {
-    return jsi::Value(rt, jsi::String::createFromUtf8(rt, state_.config.appName.empty() ? "App" : state_.config.appName));
+  auto getExpoAppField = [this](jsi::Runtime& rt, const std::string& field, const std::string& val, const std::string& flag) -> jsi::Value {
+    if (!val.empty()) {
+      return jsi::Value(rt, jsi::String::createFromUtf8(rt, val));
+    }
+    state_.logModule("method", "ExpoApplication", field, false, "unavailable: " + flag + " not provided");
+    return jsi::Value::null();
+  };
+  expoApp->addConstant("applicationName", [this, getExpoAppField](jsi::Runtime& rt) {
+    return getExpoAppField(rt, "applicationName", state_.config.appName, "--app");
   });
-  expoApp->addConstant("applicationId", [](jsi::Runtime& rt) { return jsi::Value(rt, jsi::String::createFromUtf8(rt, "openpeach.host.app")); });
-  expoApp->addConstant("nativeApplicationVersion", [](jsi::Runtime& rt) { return jsi::Value(rt, jsi::String::createFromUtf8(rt, "0.0.0")); });
-  expoApp->addConstant("nativeBuildVersion", [](jsi::Runtime& rt) { return jsi::Value(rt, jsi::String::createFromUtf8(rt, "1")); });
+  expoApp->addConstant("applicationId", [this, getExpoAppField](jsi::Runtime& rt) {
+    return getExpoAppField(rt, "applicationId", state_.config.bundleId, "--bundle-id");
+  });
+  expoApp->addConstant("nativeApplicationVersion", [this, getExpoAppField](jsi::Runtime& rt) {
+    return getExpoAppField(rt, "nativeApplicationVersion", state_.config.appVersion, "--app-version");
+  });
+  expoApp->addConstant("nativeBuildVersion", [this, getExpoAppField](jsi::Runtime& rt) {
+    return getExpoAppField(rt, "nativeBuildVersion", state_.config.buildNumber, "--build-number");
+  });
 
   // ExpoKeepAwake (expo-keep-awake@57.0.2 — real tag set)
   auto expoKeepAwake = registerExpoModule("ExpoKeepAwake", false);
@@ -896,9 +1078,21 @@ void NativeModuleRegistry::registerThirdPartyModules() {
   });
   registerExpoModule("ExpoNotificationsHandlerModule");
   auto expoNotifPerms = registerExpoModule("ExpoNotificationPermissionsModule");
-  expoNotifPerms->addMethod("getPermissionsAsync", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+  auto notifPermStatus = std::make_shared<std::string>("undetermined");
+  expoNotifPerms->addMethod("getPermissionsAsync", [notifPermStatus](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     jsi::Object res(rt);
-    res.setProperty(rt, "status", jsi::String::createFromUtf8(rt, "undetermined"));
+    res.setProperty(rt, "status", jsi::String::createFromUtf8(rt, *notifPermStatus));
+    res.setProperty(rt, "granted", *notifPermStatus == "granted");
+    res.setProperty(rt, "canAskAgain", true);
+    res.setProperty(rt, "expires", jsi::String::createFromUtf8(rt, "never"));
+    auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+    return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, std::move(res));
+  });
+  expoNotifPerms->addMethod("requestPermissionsAsync", [notifPermStatus](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    // Headless runtime has no interactive OS permission dialog; record denied status honestly.
+    *notifPermStatus = "denied";
+    jsi::Object res(rt);
+    res.setProperty(rt, "status", jsi::String::createFromUtf8(rt, *notifPermStatus));
     res.setProperty(rt, "granted", false);
     res.setProperty(rt, "canAskAgain", true);
     res.setProperty(rt, "expires", jsi::String::createFromUtf8(rt, "never"));
@@ -928,6 +1122,37 @@ void NativeModuleRegistry::registerThirdPartyModules() {
     auto promise = rt.global().getPropertyAsObject(rt, "Promise");
     return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value(true));
   });
+
+  // TrueSheetModule (@lodev09/react-native-true-sheet — partial: in-memory sheet presentation state)
+  auto trueSheet = std::make_shared<LoggedModuleHostObject>(state_, "TrueSheetModule", true);
+  auto presentedSheets = std::make_shared<std::unordered_map<std::string, int>>();
+  trueSheet->addMethod("presentByRef", [presentedSheets](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    std::string key = (count >= 1 && args[0].isNumber()) ? std::to_string(static_cast<int>(args[0].getNumber())) : "default";
+    int idx = (count >= 2 && args[1].isNumber()) ? static_cast<int>(args[1].getNumber()) : 0;
+    (*presentedSheets)[key] = idx;
+    auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+    return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
+  });
+  trueSheet->addMethod("dismissByRef", [presentedSheets](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    std::string key = (count >= 1 && args[0].isNumber()) ? std::to_string(static_cast<int>(args[0].getNumber())) : "default";
+    presentedSheets->erase(key);
+    auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+    return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
+  });
+  trueSheet->addMethod("resizeByRef", [presentedSheets](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    std::string key = (count >= 1 && args[0].isNumber()) ? std::to_string(static_cast<int>(args[0].getNumber())) : "default";
+    int idx = (count >= 2 && args[1].isNumber()) ? static_cast<int>(args[1].getNumber()) : 0;
+    (*presentedSheets)[key] = idx;
+    auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+    return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
+  });
+  trueSheet->addMethod("dismissAll", [presentedSheets](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
+    presentedSheets->clear();
+    auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+    return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value::undefined());
+  });
+  trueSheet->addEventEmitterMethods();
+  registerModule("TrueSheetModule", trueSheet);
 }
 
 } // namespace openpeach
