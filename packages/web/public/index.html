@@ -2,7 +2,10 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="OpenPeach Studio" />
   <title>OpenPeach Studio — Hardware Simulator Workbench</title>
   <meta name="description" content="OpenPeach Studio runs unmodified React Native/Expo and SwiftUI apps in the browser on a simulated iPhone, iPad or Pixel, with live inspection, QA replay and shareable previews." />
   <meta name="theme-color" content="#0E0E10" />
@@ -616,6 +619,10 @@
       overflow: hidden;
       background: #000000;
       line-height: 0;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
     }
     .bezel[data-device="iphone-se"] .bezel-stage-wrap { border-radius: 26px; }
     .bezel[data-device="ipad-air"] .bezel-stage-wrap { border-radius: 18px; }
@@ -623,12 +630,23 @@
     .bezel[data-device="macos-desktop"] .bezel-stage-wrap { border-radius: 0 0 11px 11px; }
     .bezel[data-device="windows-desktop"] .bezel-stage-wrap { border-radius: 0 0 7px 7px; }
 
+    #screen,
+    #sim-canvas {
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
+
     #sim-canvas {
       display: block;
       width: 402px;
       height: 874px;
       cursor: pointer;
       touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
       background: #0B0B0D;
     }
     #sim-canvas[hidden],
@@ -2262,6 +2280,746 @@
       body.embedded-static #btn-daemon-pair { display: none !important; }
       body.embedded-static .stage { padding: 8px 8px 12px; }
     }
+
+    /* =========================================================================
+       "Develop iOS in iOS" Studio UI — Desktop Rail, Mobile IDE & Take Over
+       ========================================================================= */
+    .studio-toggle-btn {
+      border-color: color-mix(in srgb, var(--accent-peach) 45%, var(--border-default));
+      background: color-mix(in srgb, var(--accent-peach) 14%, var(--surface-elevated));
+      color: var(--ink-primary);
+    }
+    .studio-toggle-btn.active {
+      background: var(--accent-peach);
+      color: var(--ink-on-accent);
+      border-color: var(--accent-peach);
+    }
+
+    .take-over-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 12px;
+      border-radius: var(--radius-pill);
+      border: 1px solid color-mix(in srgb, var(--status-ok) 50%, transparent);
+      background: linear-gradient(135deg, #10B981 0%, #FF7E5F 100%);
+      color: #09090B;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      white-space: nowrap;
+      box-shadow: 0 2px 10px rgba(16, 185, 129, 0.28);
+      transition: transform var(--motion-micro), filter var(--motion-micro);
+    }
+    .take-over-btn:hover { filter: brightness(1.08); }
+    .take-over-btn:active { transform: scale(0.97); }
+
+    /* Desktop right-rail Studio panel (~400px, mutually exclusive with other drawers) */
+    .ios-studio-drawer {
+      display: none;
+      flex-direction: column;
+      width: 400px;
+      min-width: 340px;
+      max-width: 440px;
+      flex-shrink: 0;
+      background: var(--surface-panel);
+      border-left: 1px solid var(--border-subtle);
+      overflow: hidden;
+      z-index: 12;
+    }
+    .ios-studio-drawer.open { display: flex; }
+
+    .studio-panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--surface-elevated);
+      flex-shrink: 0;
+    }
+    .studio-segmented-tabs {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: var(--radius-md);
+      background: var(--surface-canvas);
+      border: 1px solid var(--border-subtle);
+    }
+    .studio-seg-btn {
+      height: 28px;
+      padding: 0 10px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background var(--motion-micro), color var(--motion-micro);
+    }
+    .studio-seg-btn:hover { color: var(--ink-primary); }
+    .studio-seg-btn.active {
+      background: var(--accent-peach);
+      color: var(--ink-on-accent);
+    }
+
+    .studio-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .studio-build-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: var(--radius-pill);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      background: color-mix(in srgb, var(--status-ok) 15%, transparent);
+      color: var(--status-ok);
+      border: 1px solid color-mix(in srgb, var(--status-ok) 35%, transparent);
+      white-space: nowrap;
+    }
+    .studio-build-badge[data-status="compiling"] {
+      background: color-mix(in srgb, var(--status-warn) 16%, transparent);
+      color: var(--status-warn);
+      border-color: color-mix(in srgb, var(--status-warn) 40%, transparent);
+    }
+    .studio-build-badge[data-status="error"] {
+      background: color-mix(in srgb, var(--status-error) 16%, transparent);
+      color: var(--status-error);
+      border-color: color-mix(in srgb, var(--status-error) 40%, transparent);
+    }
+
+    .studio-icon-btn {
+      height: 28px;
+      min-width: 28px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .studio-icon-btn:hover:not(:disabled) {
+      background: var(--wash-hover);
+      border-color: var(--border-strong);
+    }
+    .studio-icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .studio-icon-btn.active {
+      border-color: var(--accent-peach);
+      color: var(--accent-peach);
+    }
+
+    /* AI Provider Settings collapsible drawer */
+    .studio-settings-drawer {
+      padding: 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: color-mix(in srgb, var(--surface-elevated) 92%, var(--surface-canvas));
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .studio-settings-drawer[hidden] { display: none; }
+    .studio-settings-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+    .studio-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .studio-field label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+    }
+    .studio-field input,
+    .studio-field select {
+      height: 32px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+    }
+    .studio-settings-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 2px;
+    }
+    .studio-settings-hint {
+      font-size: 11px;
+      color: var(--ink-tertiary);
+    }
+    .studio-lan-row {
+      margin-top: 4px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .studio-lan-row[hidden] { display: none; }
+    .studio-lan-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--status-ok);
+    }
+    .studio-lan-inner {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .studio-lan-url {
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 5px 8px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-canvas);
+      border: 1px solid var(--border-default);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .studio-btn-primary {
+      height: 34px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: none;
+      background: var(--accent-peach);
+      color: var(--ink-on-accent);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .studio-btn-primary:hover:not(:disabled) { background: var(--accent-peach-hover); }
+    .studio-btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .studio-btn-ghost {
+      height: 34px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: transparent;
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .studio-btn-ghost:hover:not(:disabled) { background: var(--wash-hover); }
+
+    /* Panes */
+    .studio-pane {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .studio-pane[hidden] { display: none; }
+
+    /* Chat Pane */
+    .studio-chat-messages {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .studio-chat-msg {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-width: 92%;
+    }
+    .studio-chat-msg-user { align-self: flex-end; align-items: flex-end; }
+    .studio-chat-msg-assistant { align-self: flex-start; align-items: flex-start; }
+    .studio-chat-msg-system { align-self: stretch; max-width: 100%; }
+    .studio-chat-bubble {
+      padding: 8px 11px;
+      border-radius: 12px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .studio-chat-msg-user .studio-chat-bubble {
+      background: var(--accent-peach);
+      color: var(--ink-on-accent);
+      border-bottom-right-radius: 4px;
+      font-weight: 500;
+    }
+    .studio-chat-msg-assistant .studio-chat-bubble {
+      background: var(--surface-elevated);
+      color: var(--ink-primary);
+      border: 1px solid var(--border-subtle);
+      border-bottom-left-radius: 4px;
+    }
+    .studio-chat-msg-system .studio-chat-bubble {
+      background: color-mix(in srgb, var(--surface-elevated) 60%, transparent);
+      color: var(--ink-secondary);
+      border: 1px dashed var(--border-default);
+      font-size: 12px;
+    }
+    .studio-chat-busy {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--status-warn);
+      padding: 4px 8px;
+    }
+    .studio-chat-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .studio-edit-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: color-mix(in srgb, var(--status-ok) 15%, transparent);
+      border: 1px solid color-mix(in srgb, var(--status-ok) 35%, transparent);
+      color: var(--status-ok);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .studio-repair-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: color-mix(in srgb, var(--status-warn) 16%, transparent);
+      border: 1px solid color-mix(in srgb, var(--status-warn) 40%, transparent);
+      color: var(--status-warn);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .studio-rollback-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: color-mix(in srgb, var(--status-error) 16%, transparent);
+      border: 1px solid color-mix(in srgb, var(--status-error) 40%, transparent);
+      color: var(--status-error);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .studio-quick-mods-wrap {
+      padding: 8px 12px;
+      border-top: 1px solid var(--border-subtle);
+      background: color-mix(in srgb, var(--surface-elevated) 70%, transparent);
+      flex-shrink: 0;
+    }
+    .studio-quick-mods-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-tertiary);
+      margin-bottom: 6px;
+    }
+    .studio-quick-mods {
+      display: flex;
+      flex-wrap: nowrap;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+      scrollbar-width: none;
+    }
+    .studio-quick-mods::-webkit-scrollbar { display: none; }
+    .studio-quick-mod-chip {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-default);
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color var(--motion-micro), background var(--motion-micro);
+    }
+    .studio-quick-mod-chip:hover:not(:disabled) {
+      border-color: var(--accent-peach);
+      background: var(--accent-peach-soft);
+    }
+    .studio-quick-mod-chip:disabled { opacity: 0.5; cursor: not-allowed; }
+    .studio-mod-badge {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--accent-peach);
+      font-weight: 700;
+    }
+
+    .studio-chat-composer {
+      display: flex;
+      gap: 8px;
+      padding: 10px 12px;
+      padding-bottom: max(10px, env(safe-area-inset-bottom));
+      border-top: 1px solid var(--border-subtle);
+      background: var(--surface-elevated);
+      flex-shrink: 0;
+    }
+    .studio-chat-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-default);
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+    }
+    .studio-chat-input:focus {
+      outline: none;
+      border-color: var(--accent-peach);
+    }
+    .studio-chat-send {
+      border-radius: var(--radius-pill);
+      height: 36px;
+      padding: 0 16px;
+      flex-shrink: 0;
+    }
+
+    /* Code Pane */
+    .studio-code-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+    .studio-code-select {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 32px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-default);
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+    .studio-dirty-dot {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--status-warn);
+      white-space: nowrap;
+    }
+    .studio-code-editor {
+      flex: 1 1 auto;
+      min-height: 200px;
+      width: 100%;
+      padding: 12px;
+      border: none;
+      resize: none;
+      background: var(--surface-canvas);
+      color: var(--ink-primary);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      tab-size: 4;
+    }
+    .studio-code-editor:focus { outline: none; }
+    .studio-code-error {
+      padding: 8px 12px;
+      background: color-mix(in srgb, var(--status-error) 14%, var(--surface-canvas));
+      border-top: 1px solid color-mix(in srgb, var(--status-error) 40%, transparent);
+      color: var(--status-error);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      max-height: 110px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+    .studio-code-footer {
+      display: flex;
+      justify-content: flex-end;
+      padding: 10px 12px;
+      padding-bottom: max(10px, env(safe-area-inset-bottom));
+      border-top: 1px solid var(--border-subtle);
+      background: var(--surface-elevated);
+      flex-shrink: 0;
+    }
+
+    /* Games Pane */
+    .studio-games-intro {
+      padding: 12px 12px 6px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+    .studio-games-list {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 8px 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .studio-game-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px;
+      border-radius: var(--radius-md);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-subtle);
+    }
+    .studio-game-info {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .studio-game-name {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+    .studio-game-tagline {
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+    .studio-game-load-btn { flex-shrink: 0; }
+    .studio-games-empty {
+      padding: 16px;
+      text-align: center;
+      color: var(--ink-tertiary);
+      font-size: 12px;
+    }
+
+    /* Mobile Studio Compact Bar (hidden by default; shown on <1024px when studioMode: true) */
+    .studio-mobile-bar {
+      display: none;
+    }
+
+    /* Floating Take Over Exit Pill (hidden unless body.take-over-mode) */
+    .studio-take-over-pill {
+      display: none;
+      position: fixed;
+      top: max(12px, env(safe-area-inset-top));
+      right: max(12px, env(safe-area-inset-right));
+      z-index: 9999;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 6px;
+      border-radius: var(--radius-pill);
+      background: rgba(14, 14, 16, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    }
+    .studio-take-over-pill button {
+      height: 36px;
+      padding: 0 12px;
+      border-radius: var(--radius-pill);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.10);
+      color: #FFFFFF;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .studio-take-over-pill button#btn-exit-take-over {
+      background: var(--accent-peach);
+      color: #0E0E10;
+      border-color: transparent;
+    }
+    .studio-take-over-pill button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    /* "Take Over" Full-Screen Play Mode */
+    body.take-over-mode {
+      height: 100dvh !important;
+      overflow: hidden !important;
+      background: #000000 !important;
+    }
+    body.take-over-mode .studio-topbar,
+    body.take-over-mode .studio-mobile-bar,
+    body.take-over-mode .sidebar,
+    body.take-over-mode .mock-drawer,
+    body.take-over-mode .native-build-drawer,
+    body.take-over-mode .preview-hub-drawer,
+    body.take-over-mode .ios-studio-drawer,
+    body.take-over-mode .status-strip,
+    body.take-over-mode .target-status,
+    body.take-over-mode .island {
+      display: none !important;
+    }
+    body.take-over-mode .studio-take-over-pill {
+      display: inline-flex;
+    }
+    body.take-over-mode .workbench {
+      height: 100dvh;
+      overflow: hidden;
+    }
+    body.take-over-mode .stage {
+      padding: 0 !important;
+      justify-content: center;
+      align-items: center;
+      height: 100dvh;
+      overflow: hidden;
+      background: #000000;
+    }
+    body.take-over-mode .bezel {
+      padding: 0 !important;
+      border: none !important;
+      border-radius: 0 !important;
+      box-shadow: none !important;
+      background: #000000 !important;
+      width: 100%;
+      height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    body.take-over-mode .bezel-stage-wrap {
+      border-radius: 0 !important;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      touch-action: none;
+    }
+    body.take-over-mode #sim-canvas {
+      max-width: 100vw !important;
+      max-height: 100dvh !important;
+      width: auto !important;
+      height: 100dvh !important;
+      object-fit: contain;
+      touch-action: none;
+    }
+
+    /* Mobile iPhone Studio IDE Layout (< 1024px, e.g. 393x852 iOS Safari) */
+    @media (max-width: 1023px) {
+      .ios-studio-drawer {
+        width: 100%;
+        min-width: 0;
+        max-width: 100%;
+        border-left: none;
+        border-top: 1px solid var(--border-subtle);
+      }
+      .studio-seg-btn,
+      .studio-icon-btn,
+      .studio-quick-mod-chip,
+      .studio-chat-input,
+      .studio-chat-send,
+      .studio-btn-primary,
+      .studio-btn-ghost,
+      .studio-code-select,
+      .studio-field input,
+      .studio-field select,
+      .take-over-btn,
+      .studio-take-over-pill button {
+        min-height: 44px;
+        font-size: 12px;
+      }
+      .studio-icon-btn { min-width: 44px; }
+
+      body.studio-mode-active .studio-topbar,
+      body.studio-mode-active .sidebar,
+      body.studio-mode-active .status-strip,
+      body.studio-mode-active .target-status {
+        display: none !important;
+      }
+      body.studio-mode-active .studio-mobile-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: max(8px, env(safe-area-inset-top)) 12px 8px;
+        background: var(--surface-panel);
+        border-bottom: 1px solid var(--border-subtle);
+        position: sticky;
+        top: 0;
+        z-index: 30;
+      }
+      body.studio-mode-active .studio-mobile-bar-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      body.studio-mode-active .studio-mobile-app-name {
+        font-size: 14px;
+        font-weight: 700;
+        color: var(--ink-primary);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      body.studio-mode-active .studio-mobile-bar-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      body.studio-mode-active .stage {
+        padding: 8px 8px 10px;
+      }
+      body.studio-mode-active .bezel {
+        padding: 6px;
+        border-radius: 32px;
+      }
+      body.studio-mode-active .bezel-stage-wrap {
+        border-radius: 26px;
+      }
+      body.studio-mode-active:not(.take-over-mode) #sim-canvas {
+        max-height: 44dvh !important;
+        height: 44dvh !important;
+        width: auto !important;
+        max-width: calc(100vw - 32px) !important;
+        object-fit: contain;
+      }
+      body.studio-mode-active .ios-studio-drawer.open {
+        min-height: 360px;
+      }
+    }
   </style>
 </head>
 <body>
@@ -2406,6 +3164,29 @@
         <span>Previews</span>
       </button>
       <button
+        id="btn-take-over"
+        type="button"
+        class="take-over-btn"
+        aria-pressed="false"
+        aria-label="Take Over Full-Screen Play Mode"
+        title="Maximize live iOS app for full-screen play"
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+        <span>Take Over</span>
+      </button>
+      <button
+        id="btn-toggle-studio"
+        type="button"
+        class="mock-toggle-btn studio-toggle-btn"
+        aria-expanded="false"
+        aria-controls="ios-studio-panel"
+        aria-label="AI Studio"
+        title="Open iOS AI Studio (Chat, Code & Games)"
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>
+        <span>Studio</span>
+      </button>
+      <button
         id="btn-toggle-mock-panel"
         type="button"
         class="mock-toggle-btn"
@@ -2417,6 +3198,23 @@
       </button>
     </div>
   </header>
+
+  <div id="studio-mobile-bar" class="studio-mobile-bar" aria-label="iOS Studio Mobile Bar" hidden>
+    <div class="studio-mobile-bar-left">
+      <span id="studio-mobile-app-name" class="studio-mobile-app-name">iOS Studio</span>
+      <span id="studio-mobile-build-badge" class="studio-build-badge" data-status="live">Live</span>
+    </div>
+    <div class="studio-mobile-bar-actions">
+      <button id="btn-mobile-undo" type="button" class="studio-icon-btn" aria-label="Undo last edit" disabled>Undo</button>
+      <button id="btn-mobile-take-over" type="button" class="take-over-btn" aria-label="Take Over Full-Screen Play Mode">Take Over</button>
+    </div>
+  </div>
+
+  <div id="studio-take-over-pill" class="studio-take-over-pill" role="toolbar" aria-label="Take Over Play Controls">
+    <button id="btn-exit-take-over" type="button" aria-label="Return to Chat Editor">Edit in Chat</button>
+    <button id="btn-take-over-undo" type="button" aria-label="Undo last edit" disabled>Undo</button>
+    <button id="btn-take-over-reset" type="button" aria-label="Reset App">Reset</button>
+  </div>
 
   <div class="workbench">
     <main class="stage">
@@ -2944,6 +3742,13 @@
       </div>
       <div id="preview-hub-root" class="preview-hub-root" hidden></div>
     </aside>
+
+    <aside
+      id="ios-studio-panel"
+      class="ios-studio-drawer"
+      aria-label="Develop iOS in iOS Studio"
+      aria-hidden="true"
+    ></aside>
   </div>
 
   <script src="/openpeach-browser-runtime.js"></script>
@@ -3775,9 +4580,48 @@
     let browserRuntime = null;
     let browserRuntimeTarget = null;
     const browserRuntimeCache = new Map();
+    const activePointers = new Map();
+    let frameworkPointerHandled = false;
+    let frameworkFrameRaf = null;
+    let lastBrowserResult = null;
+
+    function stopFrameworkFrameLoop() {
+      if (frameworkFrameRaf != null) {
+        cancelAnimationFrame(frameworkFrameRaf);
+        frameworkFrameRaf = null;
+      }
+    }
+
+    function ensureFrameworkFrameLoop(lastRes = lastBrowserResult) {
+      if (!browserRuntime || typeof browserRuntime.tick !== 'function') {
+        stopFrameworkFrameLoop();
+        return;
+      }
+      const wantsFrame =
+        (lastRes && lastRes.needsFrame === true) ||
+        (typeof browserRuntime.needsFrame === 'function' && browserRuntime.needsFrame() === true);
+      if (!wantsFrame) {
+        stopFrameworkFrameLoop();
+        return;
+      }
+      if (frameworkFrameRaf != null) return;
+      const step = (now) => {
+        frameworkFrameRaf = null;
+        if (!browserRuntime || typeof browserRuntime.tick !== 'function') return;
+        const res = browserRuntime.tick(now / 1000);
+        if (res) {
+          presentBrowserResult(res);
+          if (res.needsFrame === true && frameworkFrameRaf == null) {
+            frameworkFrameRaf = requestAnimationFrame(step);
+          }
+        }
+      };
+      frameworkFrameRaf = requestAnimationFrame(step);
+    }
 
     function presentBrowserResult(result) {
       if (!result) return;
+      lastBrowserResult = result;
       presentPacket(
         {
           isKeyframe: true,
@@ -3796,6 +4640,12 @@
       window.__OPENPEACH_STATE__.rects = browserRuntime ? browserRuntime.getInteractiveRects() : {};
       window.__OPENPEACH_STATE__.frameNumber = result.frameNumber;
       window.__OPENPEACH_STATE__.sceneHash = result.sceneHash;
+      window.__OPENPEACH_STATE__.needsFrame = Boolean(result.needsFrame);
+      if (result.needsFrame === true && browserRuntime && typeof browserRuntime.tick === 'function') {
+        ensureFrameworkFrameLoop(result);
+      } else if (result.needsFrame === false) {
+        stopFrameworkFrameLoop();
+      }
     }
 
     function updateTargetUI(target, statusText = '', isError = false) {
@@ -3819,6 +4669,8 @@
     }
 
     async function switchTargetPlatform(target, extraOptions = {}) {
+      stopFrameworkFrameLoop();
+      activePointers.clear();
       const buttons = Array.from(document.querySelectorAll('#target-switcher .target-btn'));
       buttons.forEach((btn) => { btn.disabled = true; });
       updateTargetUI(activeTarget, `Loading ${TARGET_LABELS[target] || target}...`, false);
@@ -3933,6 +4785,8 @@
     // `openpeach run <swiftui-project>`: boot the project's own wasm and hand it the project's
     // JSON resources, so `Bundle.main` lookups resolve.
     async function bootSwiftUIProject(cfg, wasmUrl) {
+      stopFrameworkFrameLoop();
+      activePointers.clear();
       const appName = cfg.appName || 'SwiftUI App';
       updateTargetUI('swiftui-project', `Booting ${appName}...`, false);
       try {
@@ -3954,7 +4808,9 @@
         browserRuntime = rt;
         browserRuntimeTarget = 'swiftui-project';
         scrubbing = false;
-        presentBrowserResult(rt.getSnapshot());
+        const initialRes = rt.getSnapshot();
+        presentBrowserResult(initialRes);
+        ensureFrameworkFrameLoop(initialRes);
         updateTargetUI('swiftui-project', `Live SwiftUI Project: ${appName}`, false);
       } catch (err) {
         updateTargetUI('swiftui-project', err instanceof Error ? err.message : String(err), true);
@@ -4229,8 +5085,13 @@
             showHmrHud(`Tauri IPC · ${msg.event || 'event'}`, false);
           }
         } else if (msg.type === 'swiftwasm_reload') {
+          stopFrameworkFrameLoop();
+          activePointers.clear();
           clearHmrErrorBanner();
           showHmrHud(`SwiftWasm v${msg.version || 0} rebuilt`, false);
+          if (iosStudioPanel) {
+            iosStudioPanel.setBuildStatus('reloaded', 'Reloaded');
+          }
           if (browserRuntimeTarget === 'landmarks-wasm') {
             browserRuntimeCache.delete('landmarks-wasm');
             switchTargetPlatform('landmarks-wasm', { wasmUrl: msg.wasmUrl });
@@ -4324,6 +5185,22 @@
       const bounds = canvas.getBoundingClientRect();
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
+
+      // Framework runtime: multi-touch pointerId forwarding with zero drag-threshold delay.
+      if (typeof browserRuntime.pointerDown === 'function') {
+        if (typeof canvas.setPointerCapture === 'function') {
+          try { canvas.setPointerCapture(e.pointerId); } catch {}
+        }
+        activePointers.set(e.pointerId, { x, y });
+        frameworkPointerHandled = true;
+        const res = browserRuntime.pointerDown(x, y, e.pointerId, e.timeStamp / 1000);
+        if (res) {
+          presentBrowserResult(res);
+          ensureFrameworkFrameLoop(res);
+        }
+        return;
+      }
+
       isPointerDragging = true;
       pointerDownX = x;
       pointerDownY = y;
@@ -4352,7 +5229,23 @@
     });
 
     canvas.addEventListener('pointermove', (e) => {
-      if (!isPointerDragging || !browserRuntime) return;
+      if (!browserRuntime) return;
+
+      if (typeof browserRuntime.pointerMove === 'function') {
+        if (!activePointers.has(e.pointerId)) return;
+        const bounds = canvas.getBoundingClientRect();
+        const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
+        const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
+        activePointers.set(e.pointerId, { x, y });
+        const res = browserRuntime.pointerMove(x, y, e.pointerId, e.timeStamp / 1000);
+        if (res) {
+          presentBrowserResult(res);
+          ensureFrameworkFrameLoop(res);
+        }
+        return;
+      }
+
+      if (!isPointerDragging) return;
       const bounds = canvas.getBoundingClientRect();
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
@@ -4373,6 +5266,27 @@
     });
 
     const finishPointerDrag = (e) => {
+      if (browserRuntime && typeof browserRuntime.pointerUp === 'function' && e && activePointers.has(e.pointerId)) {
+        const prev = activePointers.get(e.pointerId);
+        activePointers.delete(e.pointerId);
+        if (typeof canvas.releasePointerCapture === 'function') {
+          try { canvas.releasePointerCapture(e.pointerId); } catch {}
+        }
+        const bounds = canvas.getBoundingClientRect();
+        const x = Number.isFinite(e.clientX) ? ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W : prev.x;
+        const y = Number.isFinite(e.clientY) ? ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H : prev.y;
+        const ts = (e.timeStamp ?? performance.now()) / 1000;
+        const res =
+          e.type === 'pointercancel' && typeof browserRuntime.pointerCancel === 'function'
+            ? browserRuntime.pointerCancel(x, y, e.pointerId, ts)
+            : browserRuntime.pointerUp(x, y, e.pointerId, ts);
+        if (res) {
+          presentBrowserResult(res);
+          ensureFrameworkFrameLoop(res);
+        }
+        return;
+      }
+
       if (!isPointerDragging) return;
       isPointerDragging = false;
       stopGestureTick();
@@ -4400,6 +5314,35 @@
     };
     canvas.addEventListener('pointerup', finishPointerDrag);
     canvas.addEventListener('pointercancel', finishPointerDrag);
+
+    // Forward hardware keyboard events to framework runtimes (games / shortcuts) when not typing in an editable control.
+    const GAME_PREVENT_DEFAULT_CODES = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+    function isEditableKeyboardTarget(target) {
+      if (!target || typeof target !== 'object') return false;
+      const tag = String(target.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      return Boolean(target.isContentEditable);
+    }
+    function forwardFrameworkKeyEvent(e, phase) {
+      if (!browserRuntime || typeof browserRuntime.dispatchKey !== 'function') return;
+      if (isEditableKeyboardTarget(e.target) || isEditableKeyboardTarget(document.activeElement)) return;
+      if (GAME_PREVENT_DEFAULT_CODES.has(e.code)) {
+        e.preventDefault();
+      }
+      const modifiers =
+        (e.shiftKey ? 1 : 0) |
+        (e.ctrlKey ? 2 : 0) |
+        (e.altKey ? 4 : 0) |
+        (e.metaKey ? 8 : 0);
+      const keyCode = e.keyCode || e.which || 0;
+      const res = browserRuntime.dispatchKey(phase, keyCode, modifiers, e.timeStamp / 1000);
+      if (res) {
+        presentBrowserResult(res);
+        ensureFrameworkFrameLoop(res);
+      }
+    }
+    document.addEventListener('keydown', (e) => forwardFrameworkKeyEvent(e, 0));
+    document.addEventListener('keyup', (e) => forwardFrameworkKeyEvent(e, 1));
     function hitTestTextInput(node, x, y, scrollY = 0) {
       if (!node || typeof node !== 'object') return null;
       const r = node.presentationRect || node.modelRect;
@@ -4429,6 +5372,10 @@
       const x = ((e.clientX - bounds.left) / bounds.width) * LOGICAL_W;
       const y = ((e.clientY - bounds.top) / bounds.height) * LOGICAL_H;
       if (browserRuntime) {
+        if (frameworkPointerHandled && typeof browserRuntime.pointerDown === 'function') {
+          frameworkPointerHandled = false;
+          return;
+        }
         const res =
           typeof browserRuntime.handleTap === 'function'
             ? browserRuntime.handleTap(x, y)
@@ -4456,6 +5403,7 @@
           e.target.closest('.mock-drawer') ||
           e.target.closest('.native-build-drawer') ||
           e.target.closest('.preview-hub-drawer') ||
+          e.target.closest('.ios-studio-drawer') ||
           e.target.closest('.daemon-pairing-popover') ||
           e.target.closest('.qr-share-popover'))
       ) {
@@ -5311,6 +6259,63 @@
       }
     }
 
+    let iosStudioPanel = null;
+    if (
+      window.OpenPeachBrowserRuntime &&
+      typeof window.OpenPeachBrowserRuntime.mountIosStudioPanel === 'function'
+    ) {
+      iosStudioPanel = window.OpenPeachBrowserRuntime.mountIosStudioPanel({
+        autoRefresh: false,
+        onOpenChange: (isOpen) => {
+          if (!isOpen) return;
+          if (iosStudioPanel && iosStudioPanel.controller.getState().files.length === 0) {
+            void iosStudioPanel.controller.refreshStatus();
+          }
+          // Mutually exclusive right-rail drawers
+          const mockEl = document.getElementById('mock-control-panel');
+          const mockBtn = document.getElementById('btn-toggle-mock-panel');
+          if (mockEl && mockEl.classList.contains('open')) {
+            mockEl.classList.remove('open');
+            mockEl.setAttribute('aria-hidden', 'true');
+            if (mockBtn) {
+              mockBtn.classList.remove('active');
+              mockBtn.setAttribute('aria-expanded', 'false');
+            }
+          }
+          if (nativeBuildStudio && nativeBuildStudio.controller) {
+            nativeBuildStudio.controller.setDrawerOpen(false);
+          }
+          const previewEl = document.getElementById('preview-hub-drawer');
+          const previewBtn = document.getElementById('btn-toggle-preview-hub');
+          if (previewEl && previewEl.classList.contains('open')) {
+            previewEl.classList.remove('open');
+            previewEl.setAttribute('aria-hidden', 'true');
+            if (previewBtn) {
+              previewBtn.classList.remove('active');
+              previewBtn.setAttribute('aria-expanded', 'false');
+            }
+          }
+        },
+        onResetApp: () => {
+          const resetBtn = document.getElementById('btn-reset');
+          if (resetBtn) resetBtn.click();
+        },
+      });
+      window.__OPENPEACH_STATE__.iosStudio = iosStudioPanel;
+
+      // Close Studio panel when Mock, Native iOS, or Preview Hub drawers open
+      for (const otherBtnId of ['btn-toggle-mock-panel', 'btn-toggle-native-build', 'btn-toggle-preview-hub']) {
+        const otherBtn = document.getElementById(otherBtnId);
+        if (otherBtn) {
+          otherBtn.addEventListener('click', () => {
+            if (iosStudioPanel && iosStudioPanel.controller.getState().open) {
+              iosStudioPanel.close();
+            }
+          });
+        }
+      }
+    }
+
     const initialParams = new URLSearchParams(location.search);
     const requestedInitialDevice = initialParams.get('device');
     if (requestedInitialDevice) {
@@ -5424,7 +6429,9 @@
               previewId: STATIC_CONFIG.previewId || 'default',
               files: Object.keys(staticSwiftFiles).length > 0 ? staticSwiftFiles : undefined,
             });
-            presentBrowserResult(browserRuntime.getSnapshot());
+            const initialStaticRes = browserRuntime.getSnapshot();
+            presentBrowserResult(initialStaticRes);
+            ensureFrameworkFrameLoop(initialStaticRes);
             updateTargetUI('swiftui-static', `Static SwiftUI: ${STATIC_CONFIG.appName || 'app'}`, false);
           } else {
             throw new Error(`Unsupported static export platform: ${STATIC_CONFIG.platform}`);
@@ -5452,6 +6459,11 @@
           if (cfgResp.ok) {
             const cfg = await cfgResp.json();
             window.__OPENPEACH_STATE__.runConfig = cfg;
+            if (cfg.studioMode && iosStudioPanel) {
+              iosStudioPanel.setStudioMode(true);
+              iosStudioPanel.open();
+              void iosStudioPanel.controller.refreshStatus();
+            }
             if (cfg.mode === 'run' && (cfg.projectType === 'capacitor' || cfg.projectType === 'flutter')) {
               const fw = cfg.projectType;
               activeFramework = fw;

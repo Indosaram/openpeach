@@ -86,6 +86,13 @@ import {
   resolveDefaultDeviceForProject,
   type LiveProjectAdapter,
 } from './project-adapter.ts';
+import {
+  STUDIO_QUICK_MODS,
+  StudioSession,
+  buildLanUrl,
+  handleStudioApiRequest,
+  renderTerminalQr,
+} from './studio-server.ts';
 
 const REPO_ROOT = resolvePackageRoot();
 const WEB_PUBLIC_DIR = resolveWebPublicDir();
@@ -146,11 +153,12 @@ const CLI_USAGE = `OpenPeach CLI v${CLI_VERSION} (Bun Native — engine=${RUNTIM
 
 Usage:
   openpeach open <file.ipa|dir.app> [--port 4173] [--device <preset>] [--headless] [--screenshot <file.png>] [--json] Open an unencrypted .ipa or .app bundle directly (live Simulator via ARM64 repack, or Browser Studio for RN/WebView)
-  openpeach run <dir|file.ipa> [--port 4173] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
+  openpeach run <dir|file.ipa> [--port 4173] [--host 127.0.0.1] [--no-hmr] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9|macos-desktop|windows-desktop] [--embedded off|auto|force] Auto-detect Tauri, RN/Expo, SwiftUI, Android/Compose project, or .ipa archive and launch live simulator
+  openpeach studio [dir] [--port 4173] [--host 0.0.0.0] [--device iphone-17-pro] [--embedded off|auto|force] Launch "Develop iOS in iOS" Studio over LAN with live SwiftWasm rebuild, Quick-Mods, Undo, and AI chat-to-code
   openpeach build <dir> [--out <dir>] [--base-url <path>] [--preview-id <id>] [--device <preset>] [--embedded off|auto|force] Build self-contained static browser export (zero /ws server)
   openpeach share <dir> --serve [--port 4173] [--host 127.0.0.1] [--base-url <path>] [--coop-coep] [--update-manifest] Serve static preview under /previews/<id>/ and optionally update previews.json
   openpeach share <dir> --upload s3|r2 --bucket <name> [--endpoint <url>] [--prefix <path>] [--update-manifest] [--dry-run] Upload static preview via pure-Bun AWS SigV4
-  openpeach serve [--port 4173] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9]
+  openpeach serve [--port 4173] [--host 127.0.0.1] [--target demo|rn|swift|kotlin|landmarks|rn-external] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9]
   openpeach build-swiftwasm [--project <dir>] [--out <file.wasm>] [--force] [--embedded off|auto|force] Compile arbitrary SwiftUI project to browser-ready .wasm (-Osize --strip-all)
   openpeach test [<file.ipa>] [--device iphone-17-pro|iphone-12-pro|ipad-pro-11|pixel-9] [--out <dir>] [--screenshot <file.png>] [--mode auto|skia|webview|simulator|device|audit] [--json] Run deterministic headless QA replay or test an arbitrary .ipa archive
   openpeach daemon <start|stop|status|install|uninstall> [--port 4791] [--foreground]   Manage localhost Browser Studio multi-project bridge daemon
@@ -715,13 +723,24 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   const exitCode = await runIpaOpenCommand(ipaPath, args, devicePreset, Number.isFinite(port) ? port : 4173);
   process.exit(exitCode);
 } else if (cmd === 'run') {
-  const { dirArg, port, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(args);
+  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseRunArgs(args);
   if (dirArg.toLowerCase().endsWith('.ipa') || dirArg.toLowerCase().endsWith('.app')) {
     const { runIpaLiveServer } = await import('./commands/ipa.ts');
     await runIpaLiveServer(dirArg, { port, devicePreset });
   } else {
-    await runProject(dirArg, { port, hmr, devicePreset, deviceExplicit, embeddedMode });
+    await runProject(dirArg, { port, host, hmr, devicePreset, deviceExplicit, embeddedMode });
   }
+} else if (cmd === 'studio') {
+  const { dirArg, port, host, hmr, devicePreset, deviceExplicit, embeddedMode } = parseStudioArgs(args);
+  await runProject(dirArg, {
+    port,
+    host,
+    hmr,
+    devicePreset,
+    deviceExplicit,
+    embeddedMode,
+    studioMode: true,
+  });
 } else if (cmd === 'build') {
   const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
   const prevEmbeddedEnv = process.env.OPENPEACH_EMBEDDED_MODE;
@@ -759,10 +778,11 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
 } else if (cmd === 'serve') {
   const rawPort = parseFlagValue(args, '--port');
   const port = rawPort ? Number(rawPort) : 4173;
+  const host = parseFlagValue(args, '--host') ?? '127.0.0.1';
   const target = parseTargetArg(args);
   const devicePreset = parseDeviceArg(args);
   const watchDir = parseFlagValue(args, '--watch');
-  await runServe(Number.isFinite(port) ? port : 4173, target, devicePreset, watchDir);
+  await runServe(Number.isFinite(port) ? port : 4173, target, devicePreset, watchDir, undefined, { host });
 } else if (cmd === 'build-swiftwasm') {
   const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(args);
   const projectDir =
@@ -781,6 +801,7 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
 function parseRunArgs(cliArgs: string[]): {
   dirArg: string;
   port: number;
+  host: string;
   hmr: boolean;
   devicePreset: DevicePreset;
   deviceExplicit: boolean;
@@ -788,14 +809,19 @@ function parseRunArgs(cliArgs: string[]): {
 } {
   const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(cliArgs);
   let dirArg: string | undefined;
-  const valueFlags = new Set(['--port', '--device']);
+  const valueFlags = new Set(['--port', '--host', '--device']);
   for (let i = 0; i < remainingArgs.length; i++) {
     const arg = remainingArgs[i]!;
     if (valueFlags.has(arg)) {
       i += 1;
       continue;
     }
-    if (arg.startsWith('--port=') || arg.startsWith('--device=') || arg === '--no-hmr') {
+    if (
+      arg.startsWith('--port=') ||
+      arg.startsWith('--host=') ||
+      arg.startsWith('--device=') ||
+      arg === '--no-hmr'
+    ) {
       continue;
     }
     if (arg.startsWith('-')) {
@@ -819,10 +845,68 @@ function parseRunArgs(cliArgs: string[]): {
     process.exit(1);
   }
 
+  const host = parseFlagValue(remainingArgs, '--host') ?? '127.0.0.1';
   const hmr = !remainingArgs.includes('--no-hmr');
   const deviceExplicit = remainingArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
   const devicePreset = parseDeviceArg(remainingArgs);
-  return { dirArg, port: parsedPort, hmr, devicePreset, deviceExplicit, embeddedMode };
+  return { dirArg, port: parsedPort, host, hmr, devicePreset, deviceExplicit, embeddedMode };
+}
+
+const STUDIO_USAGE =
+  'Usage: openpeach studio [dir] [--port 4173] [--host 0.0.0.0] [--device iphone-17-pro] [--embedded off|auto|force] [--no-hmr]';
+
+function parseStudioArgs(cliArgs: string[]): {
+  dirArg: string;
+  port: number;
+  host: string;
+  hmr: boolean;
+  devicePreset: DevicePreset;
+  deviceExplicit: boolean;
+  embeddedMode?: EmbeddedSwiftMode;
+} {
+  const { embeddedMode, remainingArgs } = parseEmbeddedModeArg(cliArgs);
+  let dirArg: string | undefined;
+  const valueFlags = new Set(['--port', '--host', '--device']);
+  for (let i = 0; i < remainingArgs.length; i++) {
+    const arg = remainingArgs[i]!;
+    if (valueFlags.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (
+      arg.startsWith('--port=') ||
+      arg.startsWith('--host=') ||
+      arg.startsWith('--device=') ||
+      arg === '--no-hmr'
+    ) {
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      console.error(`Unknown option "${arg}".\n${STUDIO_USAGE}`);
+      process.exit(1);
+    }
+    if (!dirArg) {
+      dirArg = arg;
+    }
+  }
+
+  if (!dirArg) {
+    const defaultPowderline = path.join(REPO_ROOT, 'examples/powderline-game');
+    dirArg = fs.existsSync(defaultPowderline) ? defaultPowderline : process.cwd();
+  }
+
+  const rawPort = parseFlagValue(remainingArgs, '--port');
+  const parsedPort = rawPort !== undefined ? Number(rawPort) : 4173;
+  if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+    console.error(`Error: Invalid --port "${rawPort}". Expected an integer between 0 and 65535.\n${STUDIO_USAGE}`);
+    process.exit(1);
+  }
+
+  const host = parseFlagValue(remainingArgs, '--host') ?? '0.0.0.0';
+  const hmr = !remainingArgs.includes('--no-hmr');
+  const deviceExplicit = remainingArgs.some((arg) => arg === '--device' || arg.startsWith('--device='));
+  const devicePreset = parseDeviceArg(remainingArgs);
+  return { dirArg, port: parsedPort, host, hmr, devicePreset, deviceExplicit, embeddedMode };
 }
 
 function getMimeTypeForAsset(filePath: string): string {
@@ -881,12 +965,15 @@ async function runProject(
   dirArg: string,
   options: {
     port: number;
+    host?: string;
     hmr: boolean;
     devicePreset: DevicePreset;
     deviceExplicit: boolean;
     embeddedMode?: EmbeddedSwiftMode;
+    studioMode?: boolean;
   }
 ) {
+  const serveOpts = { host: options.host, studioMode: options.studioMode };
   const resolvedDir = path.resolve(dirArg);
   if (!fs.existsSync(resolvedDir)) {
     console.error(`Error: Project directory does not exist: ${resolvedDir}\n${RUN_USAGE}`);
@@ -915,13 +1002,20 @@ async function runProject(
       options.deviceExplicit
     );
     const adapter = createProjectAdapter('tauri', resolvedDir);
-    await runServe(options.port, 'demo', effectiveDevice, undefined, {
-      kind: 'tauri',
-      projectDir: resolvedDir,
-      appName: tauriDetected.appName,
-      adapter,
-      hmr: options.hmr,
-    });
+    await runServe(
+      options.port,
+      'demo',
+      effectiveDevice,
+      undefined,
+      {
+        kind: 'tauri',
+        projectDir: resolvedDir,
+        appName: tauriDetected.appName,
+        adapter,
+        hmr: options.hmr,
+      },
+      serveOpts
+    );
     return;
   }
 
@@ -934,13 +1028,20 @@ async function runProject(
       options.deviceExplicit
     );
     const adapter = createProjectAdapter('capacitor', resolvedDir);
-    await runServe(options.port, 'demo', effectiveDevice, undefined, {
-      kind: 'capacitor',
-      projectDir: resolvedDir,
-      appName: capacitorDetected.appName,
-      adapter,
-      hmr: options.hmr,
-    });
+    await runServe(
+      options.port,
+      'demo',
+      effectiveDevice,
+      undefined,
+      {
+        kind: 'capacitor',
+        projectDir: resolvedDir,
+        appName: capacitorDetected.appName,
+        adapter,
+        hmr: options.hmr,
+      },
+      serveOpts
+    );
     return;
   }
 
@@ -953,13 +1054,20 @@ async function runProject(
       options.deviceExplicit
     );
     const adapter = createProjectAdapter('flutter', resolvedDir);
-    await runServe(options.port, 'demo', effectiveDevice, undefined, {
-      kind: 'flutter',
-      projectDir: resolvedDir,
-      appName: flutterDetected.appName,
-      adapter,
-      hmr: options.hmr,
-    });
+    await runServe(
+      options.port,
+      'demo',
+      effectiveDevice,
+      undefined,
+      {
+        kind: 'flutter',
+        projectDir: resolvedDir,
+        appName: flutterDetected.appName,
+        adapter,
+        hmr: options.hmr,
+      },
+      serveOpts
+    );
     return;
   }
 
@@ -971,12 +1079,19 @@ async function runProject(
       includeDataUris: true,
       platform,
     });
-    await runServe(options.port, 'demo', options.devicePreset, undefined, {
-      kind: 'rn',
-      projectDir: resolvedDir,
-      rnProject,
-      hmr: options.hmr,
-    });
+    await runServe(
+      options.port,
+      'demo',
+      options.devicePreset,
+      undefined,
+      {
+        kind: 'rn',
+        projectDir: resolvedDir,
+        rnProject,
+        hmr: options.hmr,
+      },
+      serveOpts
+    );
     return;
   } catch (err) {
     if (!(err instanceof ProjectResolutionError)) {
@@ -1030,14 +1145,21 @@ async function runProject(
       );
     }
 
-    await runServe(options.port, 'demo', options.devicePreset, undefined, {
-      kind: 'swiftui',
-      projectDir: resolvedDir,
-      swiftScan,
-      swiftBuild,
-      hmr: options.hmr,
-      embeddedMode: options.embeddedMode,
-    });
+    await runServe(
+      options.port,
+      'demo',
+      options.devicePreset,
+      undefined,
+      {
+        kind: 'swiftui',
+        projectDir: resolvedDir,
+        swiftScan,
+        swiftBuild,
+        hmr: options.hmr,
+        embeddedMode: options.embeddedMode,
+      },
+      serveOpts
+    );
     return;
   }
 
@@ -1050,13 +1172,20 @@ async function runProject(
       options.deviceExplicit
     );
     const adapter = createProjectAdapter('android', resolvedDir);
-    await runServe(options.port, 'demo', effectiveDevice, undefined, {
-      kind: 'android',
-      projectDir: resolvedDir,
-      appName: androidDetected.appName,
-      adapter,
-      hmr: options.hmr,
-    });
+    await runServe(
+      options.port,
+      'demo',
+      effectiveDevice,
+      undefined,
+      {
+        kind: 'android',
+        projectDir: resolvedDir,
+        appName: androidDetected.appName,
+        adapter,
+        hmr: options.hmr,
+      },
+      serveOpts
+    );
     return;
   }
 
@@ -1276,8 +1405,12 @@ async function runServe(
   initialTarget: TargetPlatform = 'demo',
   initialDevice: DevicePreset = resolveDevicePreset('iphone-17-pro'),
   watchDir?: string,
-  runContext?: RunProjectContext
+  runContext?: RunProjectContext,
+  serverOptions?: { host?: string; studioMode?: boolean }
 ) {
+  const bindHost = serverOptions?.host ?? '127.0.0.1';
+  const studioMode = Boolean(serverOptions?.studioMode);
+  const studioSession = studioMode && runContext ? new StudioSession(runContext.projectDir) : null;
   const splitSdkPack = buildSplitSdkPack({ repoRoot: REPO_ROOT });
   let activeDevice: DevicePreset = initialDevice;
   let session = await createTargetSession(initialTarget, activeDevice);
@@ -1478,7 +1611,7 @@ async function runServe(
   }
 
   const server = Bun.serve<WsClientData>({
-    hostname: '127.0.0.1',
+    hostname: bindHost,
     port,
     async fetch(req, srv) {
       const { pathname, searchParams } = parsePathnameAndSearch(req.url);
@@ -1503,7 +1636,51 @@ async function runServe(
         return createDeferredPackResponse(splitSdkPack, req.headers.get('range'));
       }
 
+      if (studioSession && pathname.startsWith('/api/studio/')) {
+        const studioResp = await handleStudioApiRequest(req, pathname, studioSession, {
+          lanUrl: buildLanUrl(srv.port ?? port, bindHost),
+          appName:
+            runContext?.kind === 'swiftui'
+              ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
+              : runContext?.kind === 'rn'
+                ? runContext.rnProject.name
+                : isLiveAdapterRunContext(runContext)
+                  ? runContext.appName
+                  : path.basename(studioSession.projectDir),
+          device: activeDevice.id,
+          rebuild:
+            runContext?.kind === 'swiftui'
+              ? async () => {
+                  const rebuilt = await buildSwiftWasmProjectAsync(runContext.projectDir, {
+                    workspaceRoot: REPO_ROOT,
+                    embeddedMode: runContext.embeddedMode,
+                  });
+                  refreshSwiftAssetMaps(rebuilt.scan, rebuilt);
+                }
+              : undefined,
+          onReloadBroadcast: (changedFile) => {
+            swiftReloadVersion += 1;
+            srv.publish(
+              SCENE_TOPIC,
+              JSON.stringify({
+                type: 'swiftwasm_reload',
+                version: swiftReloadVersion,
+                wasmUrl: `/assets/swiftwasm/app.wasm?v=${swiftReloadVersion}`,
+                changedFile,
+              })
+            );
+          },
+        });
+        if (studioResp) return studioResp;
+      }
+
       if (pathname === '/api/run-config' && req.method === 'GET') {
+        const currentLanUrl = buildLanUrl(srv.port ?? port, bindHost);
+        const studioExtras = studioMode
+          ? { studioMode: true, lanUrl: currentLanUrl, quickMods: STUDIO_QUICK_MODS }
+          : currentLanUrl
+            ? { studioMode: false, lanUrl: currentLanUrl }
+            : {};
         if (runContext?.kind === 'rn') {
           return Response.json({
             mode: 'run',
@@ -1513,6 +1690,7 @@ async function runServe(
             device: activeDevice.id,
             hmr: runContext.hmr,
             assetsPrefix: '/assets/project',
+            ...studioExtras,
           });
         }
         if (runContext?.kind === 'swiftui') {
@@ -1526,6 +1704,7 @@ async function runServe(
             wasmUrl: '/assets/swiftwasm/app.wasm',
             jsonResources: Array.from(swiftJsonMap.keys()),
             imageAssets: runContext.swiftScan.assetImagesets.map((a) => a.name),
+            ...studioExtras,
           });
         }
         if (activeAdapter && isLiveAdapterKind(runContext?.kind)) {
@@ -1537,12 +1716,14 @@ async function runServe(
             device: activeDevice.id,
             hmr: runContext.hmr,
             ...activeAdapter.getRunConfig(),
+            ...studioExtras,
           });
         }
         return Response.json({
           mode: 'serve',
           target: activeTarget,
           device: activeDevice.id,
+          ...studioExtras,
         });
       }
 
@@ -2414,6 +2595,9 @@ async function runServe(
     });
   }
 
+  const activePort = server.port ?? port;
+  const lanUrl = buildLanUrl(activePort, bindHost);
+
   if (runContext) {
     const appLabel =
       runContext.kind === 'rn'
@@ -2421,12 +2605,31 @@ async function runServe(
         : runContext.kind === 'swiftui'
           ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
           : runContext.appName;
-    console.log(
-      `OpenPeach Run listening on http://127.0.0.1:${server.port} (project=${runContext.kind}, app=${appLabel}, device=${activeDevice.id}, hmr=${runContext.hmr ? 'on' : 'off'}, dir=${runContext.projectDir})`
-    );
+    if (studioMode) {
+      console.log(
+        `OpenPeach Studio listening on http://127.0.0.1:${activePort} (host=${bindHost}, project=${runContext.kind}, app=${appLabel}, device=${activeDevice.id}, hmr=${runContext.hmr ? 'on' : 'off'}, dir=${runContext.projectDir})`
+      );
+      if (lanUrl) {
+        console.log(`  iPhone / LAN URL: ${lanUrl}`);
+        const qr = renderTerminalQr(lanUrl);
+        if (qr) {
+          console.log(qr);
+        }
+      }
+    } else {
+      console.log(
+        `OpenPeach Run listening on http://127.0.0.1:${activePort} (project=${runContext.kind}, app=${appLabel}, device=${activeDevice.id}, hmr=${runContext.hmr ? 'on' : 'off'}, dir=${runContext.projectDir})`
+      );
+      if (lanUrl) {
+        console.log(`  LAN URL: ${lanUrl}`);
+      }
+    }
   } else {
     console.log(
-      `OpenPeach Streaming Host listening on 127.0.0.1:${server.port} (target=${activeTarget}${watchDir ? `, watch=${path.resolve(watchDir)}` : ''})`
+      `OpenPeach Streaming Host listening on 127.0.0.1:${activePort} (target=${activeTarget}${watchDir ? `, watch=${path.resolve(watchDir)}` : ''})`
     );
+    if (lanUrl) {
+      console.log(`  LAN URL: ${lanUrl}`);
+    }
   }
 }

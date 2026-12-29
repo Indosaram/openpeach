@@ -138,6 +138,7 @@ export const OPENPEACH_SDK_PRODUCTS = [
   'Network',
   'WebKit',
   'UserNotifications',
+  'SpriteKit',
 ] as const;
 
 export const DEFAULT_OPENPEACH_SDK_COMPILER_FLAGS = [
@@ -256,6 +257,7 @@ export const OPTIONAL_APPLE_FRAMEWORK_TARGETS: readonly AppleFrameworkTargetSpec
   { name: 'Network', dependencies: ['OpenPeachFoundation'] },
   { name: 'WebKit', dependencies: ['UIKit'] },
   { name: 'UserNotifications', dependencies: [] },
+  { name: 'SpriteKit', dependencies: ['OpenPeachFoundation', 'UIKit', 'SwiftUI'] },
 ];
 
 export interface SwiftCompilerDiagnostic {

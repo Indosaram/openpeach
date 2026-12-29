@@ -63,6 +63,7 @@ export const OPENPEACH_SDK_DEPENDENCY_GRAPH: Record<string, readonly string[]> =
   Network: ['OpenPeachFoundation'],
   WebKit: ['CoreGraphics', 'UIKit'],
   UserNotifications: [],
+  SpriteKit: ['OpenPeachFoundation', 'CoreGraphics', 'QuartzCore', 'UIKit', 'SwiftUI', 'OpenPeachCommit'],
   ExpoModulesCore: ['OpenPeachFoundation', 'CoreGraphics', 'CoreText', 'UIKit', 'OpenPeachCommit'],
 };
 
@@ -103,6 +104,7 @@ export const CANONICAL_SDK_PRODUCT_ORDER: readonly string[] = [
   'Network',
   'WebKit',
   'UserNotifications',
+  'SpriteKit',
   'ExpoModulesCore',
 ];
 

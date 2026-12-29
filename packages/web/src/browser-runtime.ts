@@ -117,7 +117,7 @@ import {
   type DeferredPackManifest,
 } from '../../core/src/deferred-pack-client.ts';
 import { SceneCommitApplier, type ResolvedImage } from '../../core/src/scene-commit.ts';
-import { OP_ROLE, OP_TOUCH_PHASE, type ScreenOrientation } from '../../core/src/scene-commit-format.ts';
+import { OP_ROLE, OP_TICK, OP_TOUCH_PHASE, type ScreenOrientation } from '../../core/src/scene-commit-format.ts';
 import * as ReactNativeRuntime from '../../react-native/src/index.ts';
 import { createFabricRoot, type FabricRoot } from '../../react-native/src/fabric-renderer.ts';
 import * as MockBusBridge from '../../react-native/src/runtime/mock-bus.ts';
@@ -265,8 +265,70 @@ import {
   type MountedGitHubDispatchPanel,
   type ResolvedGitHubOAuthConfig,
 } from './github-dispatch-client.ts';
+import {
+  DEFAULT_PROVIDER_CONFIG,
+  DEFAULT_STUDIO_QUICK_MODS,
+  STUDIO_PROVIDER_STORAGE_KEY,
+  StudioUiController,
+  buildApiProviderConfig,
+  createStudioUiController,
+  formatDurationSeconds,
+  formatEditChipText,
+  loadStoredProviderConfig,
+  mountIosStudioPanel,
+  normalizeProviderConfig,
+  saveStoredProviderConfig,
+  type MountIosStudioPanelOptions,
+  type MountedIosStudioPanel,
+  type StudioBuildStatus,
+  type StudioChatApiMessage,
+  type StudioChatApiProviderConfig,
+  type StudioChatEntry,
+  type StudioClipboardLike,
+  type StudioFetchLike,
+  type StudioGameTemplateSummary,
+  type StudioLlmProviderKind,
+  type StudioProviderConfig,
+  type StudioQuickMod,
+  type StudioStatusResponse,
+  type StudioStorageLike,
+  type StudioTab,
+  type StudioUiControllerOptions,
+  type StudioUiListener,
+  type StudioUiState,
+} from './studio-ui-controller.ts';
 
 export {
+  DEFAULT_PROVIDER_CONFIG,
+  DEFAULT_STUDIO_QUICK_MODS,
+  STUDIO_PROVIDER_STORAGE_KEY,
+  StudioUiController,
+  buildApiProviderConfig,
+  createStudioUiController,
+  formatDurationSeconds,
+  formatEditChipText,
+  loadStoredProviderConfig,
+  mountIosStudioPanel,
+  normalizeProviderConfig,
+  saveStoredProviderConfig,
+  type MountIosStudioPanelOptions,
+  type MountedIosStudioPanel,
+  type StudioBuildStatus,
+  type StudioChatApiMessage,
+  type StudioChatApiProviderConfig,
+  type StudioChatEntry,
+  type StudioClipboardLike,
+  type StudioFetchLike,
+  type StudioGameTemplateSummary,
+  type StudioLlmProviderKind,
+  type StudioProviderConfig,
+  type StudioQuickMod,
+  type StudioStatusResponse,
+  type StudioStorageLike,
+  type StudioTab,
+  type StudioUiControllerOptions,
+  type StudioUiListener,
+  type StudioUiState,
   DAEMON_PROTOCOL_VERSION,
   DAEMON_ROUTES,
   DAEMON_STORAGE_KEYS,
@@ -394,6 +456,7 @@ export interface BrowserRenderResult {
   accessibilityTree: any;
   frameNumber: number;
   sceneHash: string;
+  needsFrame?: boolean;
   state: Record<string, unknown>;
 }
 
@@ -6060,8 +6123,18 @@ export async function createBrowserFrameworkRuntime(
     hostImports: options.hostImports,
   });
 
+  let frameNumber = 0;
+  let lastLayoutTree: any = null;
+  let lastTickNeedsFrame = false;
+
+  function runTick(frameClock?: Parameters<typeof wasmHandle.runLoopTick>[0]): boolean {
+    const tickBits = Number(wasmHandle.runLoopTick(frameClock) ?? 0);
+    lastTickNeedsFrame = (tickBits & OP_TICK.NEEDS_FRAME) !== 0;
+    return lastTickNeedsFrame;
+  }
+
   // Flush the initial run-loop turn so the SDK commits its first layer tree.
-  wasmHandle.runLoopTick();
+  runTick();
 
   const clockNow =
     options.clockNow ??
@@ -6070,10 +6143,10 @@ export async function createBrowserFrameworkRuntime(
         ? performance.now()
         : Date.now()) / 1000);
 
-  let frameNumber = 0;
-  let lastLayoutTree: any = null;
-
-  function buildFrame(presentationTime?: number): BrowserRenderResult {
+  function buildFrame(
+    presentationTime?: number,
+    needsFrame: boolean = lastTickNeedsFrame
+  ): BrowserRenderResult {
     frameNumber += 1;
     const committedTree = commitApplier.toSceneInput(
       presentationTime !== undefined ? { time: presentationTime } : {}
@@ -6114,6 +6187,7 @@ export async function createBrowserFrameworkRuntime(
       accessibilityTree,
       frameNumber,
       sceneHash,
+      needsFrame,
       state: {
         mode: 'framework',
         pipeline: 'framework',
@@ -6124,6 +6198,7 @@ export async function createBrowserFrameworkRuntime(
         theme,
         sequence: commitApplier.sequence,
         layerCount: commitApplier.layerCount,
+        needsFrame,
         bootDurationMs: Number(
           (
             (typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -6144,8 +6219,8 @@ export async function createBrowserFrameworkRuntime(
   ): BrowserRenderResult {
     const t = timestamp ?? clockNow();
     wasmHandle.dispatchTouch(phase, x, y, t, touchId);
-    wasmHandle.runLoopTick({ timestamp: t });
-    return buildFrame(t);
+    const needs = runTick({ timestamp: t });
+    return buildFrame(t, needs);
   }
 
   return {
@@ -6161,14 +6236,15 @@ export async function createBrowserFrameworkRuntime(
       return deferredPackLoader.fetchChunk(entryName);
     },
     bootTelemetry: wasmHandle.getBootTelemetry(),
+    needsFrame: () => lastTickNeedsFrame,
     getInteractiveRects: () => collectInteractiveRects(lastLayoutTree),
     getSnapshot(presentationTime?: number): BrowserRenderResult {
-      return buildFrame(presentationTime);
+      return buildFrame(presentationTime, lastTickNeedsFrame);
     },
     tick(timestamp?: number): BrowserRenderResult {
       const t = timestamp ?? clockNow();
-      wasmHandle.runLoopTick({ timestamp: t });
-      return buildFrame(t);
+      const needs = runTick({ timestamp: t });
+      return buildFrame(t, needs);
     },
     dispatchTouch: dispatchTouchAndRender,
     pointerDown(x: number, y: number, touchId = 1, timestamp?: number): BrowserRenderResult {
@@ -6187,40 +6263,40 @@ export async function createBrowserFrameworkRuntime(
       const t = clockNow();
       wasmHandle.dispatchTouch(OP_TOUCH_PHASE.BEGAN, x, y, t, touchId);
       wasmHandle.dispatchTouch(OP_TOUCH_PHASE.ENDED, x, y, t + 0.016, touchId);
-      wasmHandle.runLoopTick({ timestamp: t + 0.016 });
-      return buildFrame(t + 0.016);
+      const needs = runTick({ timestamp: t + 0.016 });
+      return buildFrame(t + 0.016, needs);
     },
     dispatchKey(phase: number, keyCode: number, modifiers = 0, timestamp?: number): BrowserRenderResult {
       const t = timestamp ?? clockNow();
       wasmHandle.dispatchKey(phase, keyCode, modifiers, t);
-      wasmHandle.runLoopTick({ timestamp: t });
-      return buildFrame(t);
+      const needs = runTick({ timestamp: t });
+      return buildFrame(t, needs);
     },
     insertText(text: string): BrowserRenderResult {
       wasmHandle.insertText(text);
-      wasmHandle.runLoopTick();
-      return buildFrame();
+      const needs = runTick();
+      return buildFrame(undefined, needs);
     },
     deleteBackward(): BrowserRenderResult {
       wasmHandle.deleteBackward();
-      wasmHandle.runLoopTick();
-      return buildFrame();
+      const needs = runTick();
+      return buildFrame(undefined, needs);
     },
     setDevice(nextDevice: DevicePresetId | DevicePreset): BrowserRenderResult {
       activePreset = resolveDevicePreset(nextDevice);
       width = orientation === 'portrait' ? activePreset.width : activePreset.height;
       height = orientation === 'portrait' ? activePreset.height : activePreset.width;
       wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
-      wasmHandle.runLoopTick();
-      return buildFrame();
+      const needs = runTick();
+      return buildFrame(undefined, needs);
     },
     setOrientation(nextOrientation: ScreenOrientation): BrowserRenderResult {
       orientation = nextOrientation;
       width = orientation === 'portrait' ? activePreset.width : activePreset.height;
       height = orientation === 'portrait' ? activePreset.height : activePreset.width;
       wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
-      wasmHandle.runLoopTick();
-      return buildFrame();
+      const needs = runTick();
+      return buildFrame(undefined, needs);
     },
     setTheme(patch: { colorScheme?: ColorScheme; dynamicTypeScale?: number }): BrowserRenderResult {
       theme = normalizeThemeEnvironment({
@@ -6228,8 +6304,8 @@ export async function createBrowserFrameworkRuntime(
         dynamicTypeScale: patch.dynamicTypeScale ?? theme.dynamicTypeScale,
       });
       wasmHandle.setScreenConfig({ device: activePreset, orientation, colorScheme: theme.colorScheme });
-      wasmHandle.runLoopTick();
-      return buildFrame();
+      const needs = runTick();
+      return buildFrame(undefined, needs);
     },
   };
 }
@@ -6494,6 +6570,13 @@ if (typeof window !== 'undefined') {
     resolveGitHubOAuthConfig,
     validateGitHubHtmlUrl,
     mountStudioRemoteConsole,
+    StudioUiController,
+    createStudioUiController,
+    mountIosStudioPanel,
+    STUDIO_PROVIDER_STORAGE_KEY,
+    DEFAULT_STUDIO_QUICK_MODS,
+    buildApiProviderConfig,
+    formatEditChipText,
     GPS_PRESETS,
     NETWORK_PRESETS,
     SENSOR_PRESETS,

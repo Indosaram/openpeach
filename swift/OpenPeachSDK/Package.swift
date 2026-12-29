@@ -36,6 +36,7 @@ let allSDKTargets: [Target.Dependency] = sdkTargets + [
     "Network",
     "WebKit",
     "UserNotifications",
+    "SpriteKit",
 ]
 
 let package = Package(
@@ -74,6 +75,7 @@ let package = Package(
         .library(name: "Network", targets: ["Network"]),
         .library(name: "WebKit", targets: ["WebKit"]),
         .library(name: "UserNotifications", targets: ["UserNotifications"]),
+        .library(name: "SpriteKit", targets: ["SpriteKit"]),
         .library(name: "ExpoModulesCore", targets: ["ExpoModulesCore"]),
     ],
     targets: [
@@ -143,6 +145,10 @@ let package = Package(
         .target(name: "Network", dependencies: ["OpenPeachFoundation"]),
         .target(name: "WebKit", dependencies: ["CoreGraphics", "UIKit"]),
         .target(name: "UserNotifications"),
+        .target(
+            name: "SpriteKit",
+            dependencies: ["OpenPeachFoundation", "CoreGraphics", "QuartzCore", "UIKit", "SwiftUI", "OpenPeachCommit"]
+        ),
         // Phase 4: Clean-room ExpoModulesCore wasm32 port + HapticsModule + FontModule.
         .target(
             name: "ExpoModulesCore",
@@ -161,6 +167,7 @@ let package = Package(
             name: "AppleShimTests",
             dependencies: allSDKTargets
         ),
+        .testTarget(name: "SpriteKitTests", dependencies: allSDKTargets),
         .testTarget(name: "ExpoModulesCoreTests", dependencies: sdkTargets + ["ExpoModulesCore"]),
     ]
 )
