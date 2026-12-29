@@ -12,10 +12,14 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   DEFAULT_DEVICE_PRESET_ID,
+  buildDeviceStatusBar,
   computeLayout,
+  decodePngToRgba,
+  encodeRgbaToPng,
   installSkiaTextMeasurer,
   renderSceneWithSkia,
   resolveDevicePreset,
+  type DevicePreset,
   type DevicePresetId,
   type SceneNodeInput,
 } from '../../core/src/index.ts';
@@ -77,6 +81,23 @@ export interface MachOCompatibilityReport {
   reason: string;
 }
 
+export interface NativeStatusBarOptions {
+  /** Set false to skip compositing the iOS status bar overlay. Defaults to true on iOS/iPadOS presets. */
+  enabled?: boolean;
+  /** Clock string (e.g. '23:28'). Defaults to current host local time (HH:MM). */
+  time?: string;
+  /** Battery charge percentage (0-100). Defaults to real host battery level via `pmset -g batt`. */
+  batteryLevel?: number;
+  /** Whether the battery is actively charging. Defaults to real host charging state via `pmset -g batt`. */
+  charging?: boolean;
+  /** Foreground glyph style ('light' = white on dark, 'dark' = black on light). Defaults to auto-detected from captured status bar background luminance. */
+  style?: 'light' | 'dark';
+  /** Number of active cellular bars (0-4, default 4). */
+  cellularBars?: number;
+  /** Number of active Wi-Fi levels (0-3, default 3). */
+  wifiBars?: number;
+}
+
 export interface NativeZeroVmOptions {
   /** Path to an `.ipa`, `.app` directory, or standalone arm64 Mach-O executable. */
   ipaOrBinaryPath: string;
@@ -100,6 +121,8 @@ export interface NativeZeroVmOptions {
   sceneOutPath?: string;
   /** Device preset (default: `DEFAULT_DEVICE_PRESET_ID`, `'iphone-17-pro'`). Passed to the UIKit shim and Skia renderer. */
   device?: DevicePresetId;
+  /** iOS status bar overlay configuration for `captureWindowPngPath` (default: enabled using real host time/battery and auto-detected colour style; pass `false` to disable). */
+  statusBar?: NativeStatusBarOptions | false;
   /** Process execution timeout in ms (default: 20000). */
   timeoutMs?: number;
 }
@@ -521,6 +544,162 @@ function countInteractive(node: NativeSceneNode): number {
  * ad-hoc signs it, executes it directly on macOS with ZERO `simctl` / Xcode Simulator,
  * captures the live UIWindow SceneTree JSON, and renders it to PNG via Skia.
  */
+function formatLocalStatusBarTime(now: Date = new Date()): string {
+  const hours = String(now.getHours()).padStart(2, '0');
+  const minutes = String(now.getMinutes()).padStart(2, '0');
+  return `${hours}:${minutes}`;
+}
+
+export interface HostBatteryState {
+  level: number;
+  charging: boolean;
+}
+
+/**
+ * Reads the real host battery percentage and charging state on macOS via `pmset -g batt`.
+ * Falls back cleanly to `{ level: 100, charging: false }` when no battery is present.
+ */
+export function readHostBatteryState(): HostBatteryState {
+  if (process.platform !== 'darwin') {
+    return { level: 100, charging: false };
+  }
+  const proc = runSync(['pmset', '-g', 'batt'], { timeoutMs: 2000 });
+  if (proc.exitCode !== 0) {
+    return { level: 100, charging: false };
+  }
+  const pctMatch = proc.stdout.match(/(\d{1,3})%/);
+  const level = pctMatch ? Math.max(0, Math.min(100, Number(pctMatch[1]))) : 100;
+  const charging =
+    /\bcharging\b/i.test(proc.stdout) && !/\bdischarging\b/i.test(proc.stdout);
+  return { level, charging };
+}
+
+/**
+ * Infers iOS status bar foreground style (`'light'` white glyphs on dark backgrounds vs.
+ * `'dark'` black glyphs on light backgrounds) from the mean relative luminance of the top
+ * `statusBarHeightPx` rows of an RGBA buffer.
+ */
+export function detectStatusBarStyleFromRgba(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  statusBarHeightPx: number,
+): 'light' | 'dark' {
+  const rows = Math.min(height, Math.max(1, Math.round(statusBarHeightPx)));
+  const strideX = Math.max(1, Math.floor(width / 64));
+  const strideY = Math.max(1, Math.floor(rows / 16));
+  let sumLum = 0;
+  let count = 0;
+  for (let y = 0; y < rows; y += strideY) {
+    for (let x = 0; x < width; x += strideX) {
+      const idx = (y * width + x) * 4;
+      const r = rgba[idx] ?? 0;
+      const g = rgba[idx + 1] ?? 0;
+      const b = rgba[idx + 2] ?? 0;
+      sumLum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      count++;
+    }
+  }
+  const meanLum = count > 0 ? sumLum / count : 0;
+  return meanLum < 128 ? 'light' : 'dark';
+}
+
+/**
+ * Renders the calibrated iOS/iPadOS status bar from `packages/core` (`buildDeviceStatusBar`)
+ * using the active `DevicePreset` geometry and composites it strictly within the top
+ * `device.statusBarHeight * device.scale` pixels of `pngPath`, leaving every pixel below
+ * the status bar byte-for-byte unchanged.
+ */
+export async function compositeIOSStatusBarOnPng(
+  pngPath: string,
+  device: DevicePreset,
+  options?: NativeStatusBarOptions | false,
+): Promise<boolean> {
+  if (options === false || options?.enabled === false) {
+    return false;
+  }
+  if ((device.os !== 'ios' && device.os !== 'ipados') || device.statusBarHeight <= 0) {
+    return false;
+  }
+
+  const rawPng = new Uint8Array(fs.readFileSync(pngPath));
+  const decoded = await decodePngToRgba(rawPng);
+  const statusBarPx = Math.min(decoded.height, Math.round(device.statusBarHeight * device.scale));
+  if (statusBarPx <= 0) {
+    return false;
+  }
+
+  const style =
+    options?.style ??
+    detectStatusBarStyleFromRgba(decoded.rgba, decoded.width, decoded.height, statusBarPx);
+  const time = options?.time ?? formatLocalStatusBarTime();
+  const hostBatt =
+    options?.batteryLevel === undefined || options?.charging === undefined
+      ? readHostBatteryState()
+      : null;
+  const batteryLevel = options?.batteryLevel ?? hostBatt?.level ?? 100;
+  const charging = options?.charging ?? hostBatt?.charging ?? false;
+
+  await installSkiaTextMeasurer();
+  const statusBarNode = buildDeviceStatusBar({
+    device,
+    width: device.width,
+    style,
+    time,
+    batteryLevel,
+    charging,
+    cellularBars: options?.cellularBars,
+    wifiBars: options?.wifiBars,
+  });
+  const layoutTree = computeLayout(statusBarNode, {
+    x: 0,
+    y: 0,
+    width: device.width,
+    height: device.statusBarHeight,
+  });
+  const overlay = await renderSceneWithSkia(layoutTree, {
+    device: device.id,
+    width: device.width,
+    height: device.statusBarHeight,
+    scale: device.scale,
+    backgroundColor: 'transparent',
+    encodePng: false,
+  });
+
+  const compositeRows = Math.min(statusBarPx, overlay.height, decoded.height);
+  const compositeCols = Math.min(decoded.width, overlay.width);
+  const dst = decoded.rgba;
+  const src = overlay.rgba;
+
+  for (let y = 0; y < compositeRows; y++) {
+    const dstRowOff = y * decoded.width * 4;
+    const srcRowOff = y * overlay.width * 4;
+    for (let x = 0; x < compositeCols; x++) {
+      const si = srcRowOff + x * 4;
+      const sa = src[si + 3] ?? 0;
+      if (sa === 0) continue;
+      const di = dstRowOff + x * 4;
+      if (sa === 255) {
+        dst[di] = src[si] ?? 0;
+        dst[di + 1] = src[si + 1] ?? 0;
+        dst[di + 2] = src[si + 2] ?? 0;
+        dst[di + 3] = 255;
+      } else {
+        const a = sa / 255;
+        const inv = 1 - a;
+        dst[di] = Math.round((src[si] ?? 0) * a + (dst[di] ?? 0) * inv);
+        dst[di + 1] = Math.round((src[si + 1] ?? 0) * a + (dst[di + 1] ?? 0) * inv);
+        dst[di + 2] = Math.round((src[si + 2] ?? 0) * a + (dst[di + 2] ?? 0) * inv);
+        dst[di + 3] = 255;
+      }
+    }
+  }
+
+  const encoded = await encodeRgbaToPng(dst, decoded.width, decoded.height);
+  fs.writeFileSync(pngPath, encoded);
+  return true;
+}
+
 export async function rewriteAndRunMachOZeroVm(
   options: NativeZeroVmOptions,
 ): Promise<NativeZeroVmResult> {
@@ -719,6 +898,7 @@ export async function rewriteAndRunMachOZeroVm(
     let screenshotBytes = 0;
 
     if (captureWindowPngPath && fs.existsSync(captureWindowPngPath)) {
+      await compositeIOSStatusBarOnPng(captureWindowPngPath, device, options.statusBar);
       screenshotPath = captureWindowPngPath;
       screenshotBytes = fs.statSync(captureWindowPngPath).size;
     } else if (scene && options.screenshotOutPath) {

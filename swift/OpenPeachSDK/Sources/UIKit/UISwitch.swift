@@ -38,7 +38,17 @@ open class UISwitch: UIView {
         didSet {
             isUserInteractionEnabled = isEnabled
             alpha = isEnabled ? 1.0 : 0.5
+            _syncSemantics()
         }
+    }
+
+    private func _syncSemantics() {
+        layer.semantics = OPCommitSemantics(
+            role: OPCommitRole.switchControl,
+            boolValue: _isOn,
+            actionTarget: "toggle",
+            disabled: !isEnabled
+        )
     }
 
     /// Closure invoked whenever the user toggles the switch.
@@ -69,6 +79,7 @@ open class UISwitch: UIView {
 
         _updateAppearance()
         _layoutSwitchLayers()
+        _syncSemantics()
     }
 
     private func _setupTapGesture() {
@@ -83,6 +94,7 @@ open class UISwitch: UIView {
     open func setOn(_ on: Bool, animated: Bool) {
         let changed = (_isOn != on)
         _isOn = on
+        _syncSemantics()
         guard changed || thumbLayer.bounds.size == .zero else {
             _updateAppearance()
             return

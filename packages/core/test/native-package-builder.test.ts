@@ -17,6 +17,7 @@ import {
   resolveWasiSysroot,
   type WasmJsiExports,
 } from '../src/native-package-builder.ts';
+import { resolveWasmLdFromSwiftSdks } from '../../../scripts/ensure-wasm-tools.ts';
 
 const WORKTREE_ROOT = path.resolve(import.meta.dir, '../../..');
 const tempDirs: string[] = [];
@@ -593,5 +594,46 @@ describe('native-package-builder WASI sysroot discovery', () => {
     expect(compiled.bytesSize).toBeGreaterThan(4096);
     expect(fs.existsSync(compiled.objectPath)).toBe(true);
     expect(isWasmBinary(compiled.objectPath)).toBe(true);
+  });
+
+  test('ensure-wasm-tools resolves wasm-ld across all SwiftPM swift-sdks locations', () => {
+    const relWasmLd = path.join(
+      'swift-6.4.3-RELEASE_wasm.artifactbundle',
+      'swift-6.4.3-RELEASE_wasm',
+      'wasm32-unknown-wasip1',
+      'swift.xctoolchain',
+      'usr',
+      'bin',
+      'wasm-ld',
+    );
+    const createExec = (filePath: string) => {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, '#!/bin/sh\necho wasm-ld\n', { mode: 0o755 });
+    };
+
+    const libHome = makeTempDir('openpeach-wasmld-lib-');
+    const libBin = path.join(libHome, 'Library', 'org.swift.swiftpm', 'swift-sdks', relWasmLd);
+    createExec(libBin);
+    expect(resolveWasmLdFromSwiftSdks({ homeDir: libHome, env: { HOME: libHome }, platform: 'darwin' })).toBe(
+      path.resolve(libBin),
+    );
+
+    const xdgHome = makeTempDir('openpeach-wasmld-xdg-');
+    const xdgCfg = path.join(xdgHome, 'xdg');
+    const xdgBin = path.join(xdgCfg, 'swiftpm', 'swift-sdks', relWasmLd);
+    createExec(xdgBin);
+    expect(
+      resolveWasmLdFromSwiftSdks({ homeDir: xdgHome, env: { HOME: xdgHome, XDG_CONFIG_HOME: xdgCfg }, platform: 'darwin' }),
+    ).toBe(path.resolve(xdgBin));
+
+    const dotHome = makeTempDir('openpeach-wasmld-dot-');
+    const dotBin = path.join(dotHome, '.swiftpm', 'swift-sdks', relWasmLd);
+    createExec(dotBin);
+    expect(resolveWasmLdFromSwiftSdks({ homeDir: dotHome, env: { HOME: dotHome }, platform: 'darwin' })).toBe(
+      path.resolve(dotBin),
+    );
+
+    const emptyHome = makeTempDir('openpeach-wasmld-empty-');
+    expect(resolveWasmLdFromSwiftSdks({ homeDir: emptyHome, env: { HOME: emptyHome }, platform: 'darwin' })).toBeNull();
   });
 });

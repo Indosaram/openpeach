@@ -49,10 +49,14 @@ export interface SwiftUISceneStyle {
 
 export interface SwiftUISceneNode {
   type: string;
+  id?: string;
   text?: string;
   imageName?: string;
   systemImage?: string;
   isOn?: boolean;
+  value?: number;
+  actionTarget?: string;
+  disabled?: boolean;
   navigationTitle?: string;
   style?: SwiftUISceneStyle;
   children?: SwiftUISceneNode[];

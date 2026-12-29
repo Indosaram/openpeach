@@ -7,7 +7,7 @@
  * in the browser or in Bun.
  */
 
-import type { SwiftUIScenePayload } from './swiftui-project-runtime.ts';
+import type { SwiftUISceneNode, SwiftUIScenePayload } from './swiftui-project-runtime.ts';
 import { resolveSFSymbolPath } from './ios-chrome.ts';
 import { resolveSfSymbolPath } from './sf-symbols.ts';
 import {
@@ -26,6 +26,7 @@ import {
   CommitFormatError,
   OP_FRAME_CLOCK,
   OP_IMAGE_INFO,
+  OP_ROLE,
   OP_SCREEN_METRICS,
   OP_STATUS,
   OP_STYLE,
@@ -2347,13 +2348,69 @@ export async function instantiateSwiftWasmApp(
           (exp.op_run_loop_tick as () => number)();
         }
         const commitScene = commitApplier.toSceneInput();
-        const toSwiftUINode = (node: any): any => {
-          if (!node || typeof node !== 'object') return { type: 'view', children: [] };
+        const projectSemanticNodes = (node: SceneNodeInput | undefined): SwiftUISceneNode[] => {
+          if (!node || typeof node !== 'object') return [];
+          if (node.style?.hidden === true) return [];
+          const sem = node.semantics;
+          const rawChildren = Array.isArray(node.children) ? node.children : [];
+          const projectedChildren: SwiftUISceneNode[] = [];
+          for (const child of rawChildren) {
+            projectedChildren.push(...projectSemanticNodes(child));
+          }
+
+          if (sem && sem.role !== OP_ROLE.NONE) {
+            const out: SwiftUISceneNode = {
+              type: sem.roleName,
+              ...(typeof node.testID === 'string' ? { id: node.testID } : {}),
+              children: projectedChildren,
+            };
+            if (
+              sem.role === OP_ROLE.NAVIGATION_SPLIT_VIEW ||
+              sem.role === OP_ROLE.NAVIGATION_STACK ||
+              sem.role === OP_ROLE.NAVIGATION_VIEW
+            ) {
+              if (sem.title !== undefined) out.navigationTitle = sem.title;
+            } else if (sem.title !== undefined) {
+              out.text = sem.title;
+            }
+            if (sem.role === OP_ROLE.TEXT && typeof node.text === 'string') {
+              out.text = node.text;
+            } else if (sem.textValue !== undefined && out.text === undefined) {
+              out.text = sem.textValue;
+            }
+            if (sem.boolValue !== undefined) out.isOn = sem.boolValue;
+            if (sem.numberValue !== undefined) out.value = sem.numberValue;
+            if (sem.imageName !== undefined) out.imageName = sem.imageName;
+            if (sem.systemImage !== undefined) out.systemImage = sem.systemImage;
+            if (sem.actionTarget !== undefined) out.actionTarget = sem.actionTarget;
+            if (sem.disabled) out.disabled = true;
+            return [out];
+          }
+
+          if (node.type === 'Text' && typeof node.text === 'string') {
+            return [
+              {
+                type: 'Text',
+                text: node.text,
+                ...(typeof node.testID === 'string' ? { id: node.testID } : {}),
+                children: projectedChildren,
+              },
+            ];
+          }
+
+          // Unwrap anonymous non-semantic UIKit container/backing layers so semantic
+          // parents (e.g. List, HStack, NavigationLink) directly hold their semantic children.
+          return projectedChildren;
+        };
+        const toSwiftUINode = (node: SceneNodeInput | null): SwiftUISceneNode => {
+          if (!node) return { type: 'View', children: [] };
+          const projected = projectSemanticNodes(node);
+          if (projected.length === 1) return projected[0]!;
           return {
-            type: typeof node.type === 'string' ? node.type : 'view',
+            type: typeof node.type === 'string' ? node.type : 'View',
             ...(typeof node.text === 'string' ? { text: node.text } : {}),
             ...(typeof node.testID === 'string' ? { id: node.testID } : {}),
-            children: Array.isArray(node.children) ? node.children.map(toSwiftUINode) : [],
+            children: projected,
           };
         };
         if (bootTelemetry && !hasRecordedFirstRender) {

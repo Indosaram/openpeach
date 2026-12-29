@@ -61,6 +61,12 @@
  *                             BACKDROP_TINT, GLASS_SPECULAR_OPACITY) and SF Symbol fields
  *                             (SYMBOL_RENDERING_MODE, FOREGROUND_PALETTE encoded as u32 color_count
  *                             followed by color_count x COLOR).
+ *                             Version 1.3 adds OP_FIELD_SEMANTICS (OP_VT_BYTES): u32 version
+ *                             (OP_SEMANTICS_VERSION), u32 role (OP_ROLE_*), u32 flags (OP_SEM_FLAG_*),
+ *                             followed in flag bit order by optional: u32 bool_value (0|1),
+ *                             f64 number_value, string text_value, string title, string image_name,
+ *                             string system_image, string action_target. A version mismatch or
+ *                             unknown flag bit must fail loudly.
  *   OP_CODE_SET_CONTENT       u32 layer_id, u32 content_kind (OP_CONTENT_*), then:
  *                               NONE   nothing
  *                               TEXT   text
@@ -112,8 +118,8 @@ extern "C" {
 
 /* Buffer header */
 #define OP_COMMIT_MAGIC 0x4D43504Fu
-#define OP_COMMIT_VERSION_MAJOR 1
-#define OP_COMMIT_VERSION_MINOR 2
+#define OP_COMMIT_VERSION_MAJOR 2
+#define OP_COMMIT_VERSION_MINOR 0
 #define OP_COMMIT_LITTLE_ENDIAN 1
 #define OP_COMMIT_ALIGNMENT 4
 #define OP_COMMIT_HEADER_SIZE 24
@@ -226,6 +232,47 @@ extern "C" {
 #define OP_FIELD_FOREGROUND_PALETTE_TYPE 7
 #define OP_FIELD_LINEAR_GRADIENT 31
 #define OP_FIELD_LINEAR_GRADIENT_TYPE 7
+/* SwiftUI / UIKit semantic identity & state (version 1.3) */
+#define OP_FIELD_SEMANTICS 32
+#define OP_FIELD_SEMANTICS_TYPE 7
+
+/* Semantics payload contract (version 1.3) */
+#define OP_SEMANTICS_VERSION 1
+#define OP_ROLE_NONE 0
+#define OP_ROLE_NAVIGATION_SPLIT_VIEW 1
+#define OP_ROLE_NAVIGATION_STACK 2
+#define OP_ROLE_NAVIGATION_VIEW 3
+#define OP_ROLE_NAVIGATION_BAR 4
+#define OP_ROLE_BACK_BUTTON 5
+#define OP_ROLE_LIST 6
+#define OP_ROLE_LIST_ROW 7
+#define OP_ROLE_NAVIGATION_LINK 8
+#define OP_ROLE_TOGGLE 9
+#define OP_ROLE_SWITCH 10
+#define OP_ROLE_BUTTON 11
+#define OP_ROLE_HSTACK 12
+#define OP_ROLE_VSTACK 13
+#define OP_ROLE_ZSTACK 14
+#define OP_ROLE_SCROLL_VIEW 15
+#define OP_ROLE_TEXT 16
+#define OP_ROLE_IMAGE 17
+#define OP_ROLE_TEXT_FIELD 18
+#define OP_ROLE_SLIDER 19
+#define OP_ROLE_STEPPER 20
+#define OP_ROLE_PICKER 21
+#define OP_ROLE_TAB_VIEW 22
+#define OP_ROLE_SECTION 23
+#define OP_ROLE_FORM 24
+#define OP_ROLE_MAX 24
+#define OP_SEM_FLAG_HAS_BOOL_VALUE 1
+#define OP_SEM_FLAG_HAS_NUMBER_VALUE 2
+#define OP_SEM_FLAG_HAS_TEXT_VALUE 4
+#define OP_SEM_FLAG_HAS_TITLE 8
+#define OP_SEM_FLAG_HAS_IMAGE_NAME 16
+#define OP_SEM_FLAG_HAS_SYSTEM_IMAGE 32
+#define OP_SEM_FLAG_HAS_ACTION_TARGET 64
+#define OP_SEM_FLAG_DISABLED 128
+#define OP_SEM_FLAG_ALL 255
 
 /* Corner curve (CALayerCornerCurve) */
 #define OP_CORNER_CURVE_CIRCULAR 0

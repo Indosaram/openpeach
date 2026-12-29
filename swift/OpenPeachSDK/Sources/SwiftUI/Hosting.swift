@@ -1199,6 +1199,14 @@ extension Image: _OpenPeachPrimitiveRenderable {
         } else if abs(iv.bounds.size.width - defaultSize.width) > 1e-4 || abs(iv.bounds.size.height - defaultSize.height) > 1e-4 {
             iv.frame = CGRect(origin: iv.frame.origin, size: defaultSize)
         }
+        switch source {
+        case .named(let name):
+            iv.layer.semantics = OPCommitSemantics(role: OPCommitRole.image, imageName: name)
+        case .system(let name):
+            iv.layer.semantics = OPCommitSemantics(role: OPCommitRole.image, systemImage: name)
+        case .uiImage:
+            iv.layer.semantics = OPCommitSemantics(role: OPCommitRole.image)
+        }
         return _RenderedNode(
             view: iv,
             size: defaultSize,
@@ -1848,14 +1856,18 @@ extension VStack: _OpenPeachPrimitiveRenderable {
             return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
         }
         let children = _flattenNodes(content, context: context.child("VStack"))
-        return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
+        let node = _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
+        node.view.layer.semantics = OPCommitSemantics(role: OPCommitRole.vStack)
+        return node
     }
 }
 
 extension LazyVStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _flattenNodes(content, context: context.child("LazyVStack"))
-        return _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
+        let node = _layoutVStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
+        node.view.layer.semantics = OPCommitSemantics(role: OPCommitRole.vStack)
+        return node
     }
 }
 
@@ -1907,14 +1919,18 @@ extension HStack: _OpenPeachPrimitiveRenderable {
                 }
             }
         }
-        return _layoutHStack(children: children, alignment: alignment, spacing: gap, proposed: context.proposedSize, context: context)
+        let node = _layoutHStack(children: children, alignment: alignment, spacing: gap, proposed: context.proposedSize, context: context)
+        node.view.layer.semantics = OPCommitSemantics(role: OPCommitRole.hStack)
+        return node
     }
 }
 
 extension LazyHStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         let children = _flattenNodes(content, context: context.child("LazyHStack"))
-        return _layoutHStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
+        let node = _layoutHStack(children: children, alignment: alignment, spacing: spacing ?? 8, proposed: context.proposedSize, context: context)
+        node.view.layer.semantics = OPCommitSemantics(role: OPCommitRole.hStack)
+        return node
     }
 }
 
@@ -1993,6 +2009,7 @@ extension ZStack: _OpenPeachPrimitiveRenderable {
         } else if abs(container.bounds.size.width - size.width) > 1e-4 || abs(container.bounds.size.height - size.height) > 1e-4 {
             container.frame = CGRect(origin: container.frame.origin, size: size)
         }
+        container.layer.semantics = OPCommitSemantics(role: OPCommitRole.zStack)
         return _RenderedNode(view: container, size: size, expandsWidth: expandsW, expandsHeight: expandsH)
     }
 }
@@ -2617,6 +2634,7 @@ private func _renderTableContainer<Content: View>(
     table.tableDelegate = ds
     table.reloadData()
     table.layoutIfNeeded()
+    table.layer.semantics = OPCommitSemantics(role: isForm ? OPCommitRole.form : OPCommitRole.list)
     return _RenderedNode(view: table, size: viewport, expandsWidth: true, expandsHeight: true)
 }
 
@@ -2715,12 +2733,26 @@ public final class _HostedNavContainerView: UIView {
     }
 }
 
+@MainActor
+private func _firstLabelText(in view: UIView) -> String? {
+    if let label = view as? UILabel, let text = label.text, !text.isEmpty {
+        return text
+    }
+    for sub in view.subviews {
+        if let found = _firstLabelText(in: sub) {
+            return found
+        }
+    }
+    return nil
+}
+
 extension NavigationStack: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         _renderNavigationContainer(
             rootView: root,
             pathKey: "NavigationStack",
             pathAdapter: _pathAdapter,
+            semanticRole: OPCommitRole.navigationStack,
             context: context
         )
     }
@@ -2732,8 +2764,35 @@ extension NavigationView: _OpenPeachPrimitiveRenderable {
             rootView: content,
             pathKey: "NavigationView",
             pathAdapter: nil,
+            semanticRole: OPCommitRole.navigationView,
             context: context
         )
+    }
+}
+
+extension _OpenPeachNavigationSplitView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        if UIScreen.main.bounds.width < 600 {
+            return _renderNavigationContainer(
+                rootView: sidebar,
+                pathKey: "NavigationSplitView",
+                pathAdapter: nil,
+                semanticRole: OPCommitRole.navigationSplitView,
+                context: context
+            )
+        } else {
+            return _renderNavigationContainer(
+                rootView: HStack(alignment: .top, spacing: 0) {
+                    sidebar
+                    content
+                    detail
+                },
+                pathKey: "NavigationSplitView",
+                pathAdapter: nil,
+                semanticRole: OPCommitRole.navigationSplitView,
+                context: context
+            )
+        }
     }
 }
 
@@ -2755,6 +2814,7 @@ private func _renderNavigationContainer<Root: View>(
     rootView: Root,
     pathKey: String,
     pathAdapter: _NavigationPathAdapter?,
+    semanticRole: UInt32 = OPCommitRole.navigationStack,
     context: _OpenPeachRenderContext
 ) -> _RenderedNode {
     let viewport = CGSize(
@@ -2982,6 +3042,10 @@ private func _renderNavigationContainer<Root: View>(
         container.updateSearchBar(nil)
     }
 
+    container.layer.semantics = OPCommitSemantics(
+        role: semanticRole,
+        title: sink.title
+    )
     return _RenderedNode(view: container, size: viewport, expandsWidth: true, expandsHeight: true)
 }
 
@@ -3027,6 +3091,11 @@ extension NavigationLink: _OpenPeachPrimitiveRenderable {
             desired.append(chev)
         }
         _reconcileSubviews(of: interactive, desired: desired)
+        interactive.layer.semantics = OPCommitSemantics(
+            role: OPCommitRole.navigationLink,
+            title: _firstLabelText(in: labelNode.view),
+            actionTarget: "navigate"
+        )
 
         let nav = context.navigationController
         let navSink = context.navigationSink
@@ -3252,6 +3321,12 @@ extension Button: _OpenPeachPrimitiveRenderable {
         )
         _setFrameIfChanged(labelNode.view, to: CGRect(origin: labelOrigin, size: labelNode.size))
         _reconcileSubviews(of: btnView, desired: [labelNode.view])
+        btnView.layer.semantics = OPCommitSemantics(
+            role: OPCommitRole.button,
+            title: _firstLabelText(in: labelNode.view),
+            actionTarget: "press",
+            disabled: !isEnabled
+        )
 
         let handler = action
         btnView.onTapAction = {
@@ -3407,6 +3482,13 @@ extension Toggle: _OpenPeachPrimitiveRenderable {
             height: UISwitch.defaultSize.height
         ))
         _reconcileSubviews(of: container, desired: [labelNode.view, uiSwitch])
+        container.layer.semantics = OPCommitSemantics(
+            role: OPCommitRole.toggle,
+            boolValue: isOn.wrappedValue,
+            title: _firstLabelText(in: labelNode.view),
+            actionTarget: "toggle",
+            disabled: !context.environment.isEnabled
+        )
         return _RenderedNode(view: container, size: size)
     }
 }
@@ -3453,6 +3535,12 @@ extension TextField: _OpenPeachPrimitiveRenderable {
         if !labelReused || label.font != context.font.uiFont {
             label.font = context.font.uiFont
         }
+        box.layer.semantics = OPCommitSemantics(
+            role: OPCommitRole.textField,
+            textValue: current,
+            title: placeholder,
+            disabled: !context.environment.isEnabled
+        )
         _reconcileSubviews(of: box, desired: [label])
         return _RenderedNode(view: box, size: size)
     }
@@ -4115,6 +4203,13 @@ extension SecureField: _OpenPeachPrimitiveRenderable {
         if !labelReused || label.font != context.font.uiFont {
             label.font = context.font.uiFont
         }
+        // Privacy: NEVER put SecureField's secret text into textValue or any semantics field.
+        box.layer.semantics = OPCommitSemantics(
+            role: OPCommitRole.textField,
+            textValue: nil,
+            title: placeholder,
+            disabled: !context.environment.isEnabled
+        )
         _reconcileSubviews(of: box, desired: [label])
         return _RenderedNode(view: box, size: size)
     }

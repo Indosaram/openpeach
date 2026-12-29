@@ -458,4 +458,134 @@ describe('Tauri v2 Live HMR E2E', () => {
     expect(combined).toContain('not yet supported for Tauri');
     expect(combined).toContain('openpeach run');
   });
+
+  test(
+    'respects a PATH cargo wrapper exiting 64 and prints real reason + 503 detail on build failure',
+    async () => {
+      // Part 1: A cargo wrapper earlier on PATH is the user's choice and must be respected,
+      // surfacing its stderr in both the CLI warning and the 503 response body.
+      const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-cargo-shim-'));
+      tempDirs.push(shimDir);
+      const shimCargo = path.join(shimDir, 'cargo');
+      fs.writeFileSync(
+        shimCargo,
+        '#!/bin/sh\necho "cargo build is blocked by PATH shim" >&2\nexit 64\n',
+        'utf8'
+      );
+      fs.chmodSync(shimCargo, 0o755);
+
+      const goodProjectDir = await copyTauriFixtureWithFreePort('op-e2e-tauri-shim-');
+      const shimProc = Bun.spawn(
+        ['bun', CLI_ENTRY, 'run', goodProjectDir, '--port', '0', '--no-hmr'],
+        {
+          cwd: REPO_ROOT,
+          env: { ...process.env, PATH: `${shimDir}:${process.env.PATH ?? ''}` },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        }
+      );
+
+      let shimPort = 0;
+      const shimReader = shimProc.stdout.getReader();
+      const shimDecoder = new TextDecoder();
+      let shimOut = '';
+      const shimDeadline = Date.now() + 90_000;
+      while (Date.now() < shimDeadline) {
+        const { value, done } = await shimReader.read();
+        if (done || !value) break;
+        shimOut += shimDecoder.decode(value, { stream: true });
+        const m = /http:\/\/127\.0\.0\.1:(\d+)/.exec(shimOut);
+        if (m) {
+          shimPort = Number(m[1]);
+          break;
+        }
+      }
+      shimReader.releaseLock();
+
+      try {
+        expect(shimPort).toBeGreaterThan(0);
+        const cfg = (await (
+          await fetch(`http://127.0.0.1:${shimPort}/api/run-config`)
+        ).json()) as { tauriProxyUrl: string };
+        const proxyOrigin = new URL(cfg.tauriProxyUrl).origin;
+        const html = await (await fetch(cfg.tauriProxyUrl)).text();
+        const ipcToken = /"ipcToken":"([a-f0-9]{64})"/.exec(html)![1]!;
+
+        const greetRes = await fetch(`http://127.0.0.1:${shimPort}/api/tauri/invoke`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: proxyOrigin,
+            'X-OpenPeach-Tauri-Token': ipcToken,
+          },
+          body: JSON.stringify({ cmd: 'greet', args: { name: 'Wrapper' } }),
+        });
+        expect(greetRes.status).toBe(503);
+        const greetJson = (await greetRes.json()) as { ok: boolean; error: string };
+        expect(greetJson.ok).toBe(false);
+        expect(greetJson.error).toContain('Tauri Rust backend sidecar is not running:');
+        expect(greetJson.error).toContain('cargo build is blocked by PATH shim');
+      } finally {
+        if (shimProc.exitCode === null) {
+          shimProc.kill('SIGTERM');
+          await Promise.race([shimProc.exited, Bun.sleep(10_000)]);
+          if (shimProc.exitCode === null) {
+            shimProc.kill('SIGKILL');
+            await shimProc.exited;
+          }
+        }
+      }
+      const shimStderrStream = shimProc.stderr;
+      const shimStderrText =
+        shimStderrStream && typeof shimStderrStream !== 'number'
+          ? await new Response(shimStderrStream).text()
+          : '';
+      expect(shimStderrText).toContain('[openpeach] Warning: Tauri Rust backend sidecar unavailable:');
+      expect(shimStderrText).toContain('cargo build is blocked by PATH shim');
+
+      // Part 2: When Rust build genuinely fails, CLI prints the real reason and 503 carries it
+      const brokenProjectDir = await copyTauriFixtureWithFreePort('op-e2e-tauri-broken-');
+      const brokenLibRs = path.join(brokenProjectDir, 'src-tauri', 'src', 'lib.rs');
+      fs.writeFileSync(
+        brokenLibRs,
+        fs.readFileSync(brokenLibRs, 'utf8') + '\nfn broken_initial_build() -> i32 { "oops" }\n',
+        'utf8'
+      );
+
+      const brokenCli = await spawnOpenPeachRun(brokenProjectDir, ['--no-hmr']);
+      try {
+        const cfg = (await (
+          await fetch(`http://127.0.0.1:${brokenCli.port}/api/run-config`)
+        ).json()) as { tauriProxyUrl: string };
+        const proxyOrigin = new URL(cfg.tauriProxyUrl).origin;
+        const html = await (await fetch(cfg.tauriProxyUrl)).text();
+        const ipcToken = /"ipcToken":"([a-f0-9]{64})"/.exec(html)![1]!;
+
+        const res = await fetch(`http://127.0.0.1:${brokenCli.port}/api/tauri/invoke`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: proxyOrigin,
+            'X-OpenPeach-Tauri-Token': ipcToken,
+          },
+          body: JSON.stringify({ cmd: 'greet', args: { name: 'Broken' } }),
+        });
+        expect(res.status).toBe(503);
+        const body = (await res.json()) as { ok: boolean; phase: string; error: string };
+        expect(body.ok).toBe(false);
+        expect(body.error).toContain('Tauri Rust backend sidecar is not running:');
+        expect(body.error).toContain('mismatched types');
+      } finally {
+        await brokenCli.stop();
+      }
+      const stderrStream = brokenCli.proc.stderr;
+      const stderrText =
+        stderrStream && typeof stderrStream !== 'number'
+          ? await new Response(stderrStream).text()
+          : '';
+      expect(stderrText).toContain('[openpeach] Warning: Tauri Rust backend sidecar unavailable:');
+      expect(stderrText).toContain('mismatched types');
+    },
+    120_000
+  );
 });

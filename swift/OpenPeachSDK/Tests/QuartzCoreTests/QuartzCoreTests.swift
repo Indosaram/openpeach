@@ -141,8 +141,8 @@ final class QuartzCoreTests: XCTestCase {
     // MARK: - Contract & CATransform3D
 
     func testCommitFormatVersion() {
-        XCTAssertEqual(_OpenPeachQuartzCore.commitFormatVersion.0, 1)
-        XCTAssertEqual(_OpenPeachQuartzCore.commitFormatVersion.1, 2)
+        XCTAssertEqual(_OpenPeachQuartzCore.commitFormatVersion.0, 2)
+        XCTAssertEqual(_OpenPeachQuartzCore.commitFormatVersion.1, 0)
     }
 
     func testCATransform3DOperations() {

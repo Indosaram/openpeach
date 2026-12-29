@@ -99,16 +99,21 @@ describe('OP_COMMIT_VERSION_MINOR 4-way lockstep', () => {
     );
 
     expect(embeddedHeaderSrc).toBe(headerSrc);
-    expect(headerSrc).toMatch(/#define\s+OP_COMMIT_VERSION_MINOR\s+2\b/);
+    expect(headerSrc).toMatch(/#define\s+OP_COMMIT_VERSION_MAJOR\s+2\b/);
+    expect(headerSrc).toMatch(/#define\s+OP_COMMIT_VERSION_MINOR\s+0\b/);
     expect(headerSrc).toMatch(/#define\s+OP_CONTENT_CANVAS\s+5\b/);
     expect(headerSrc).toMatch(/#define\s+OP_FIELD_BACKDROP_BLUR_SIGMA\s+26\b/);
     expect(headerSrc).toMatch(/#define\s+OP_FIELD_FOREGROUND_PALETTE\s+30\b/);
+    expect(headerSrc).toMatch(/#define\s+OP_FIELD_SEMANTICS\s+32\b/);
     expect(headerSrc).toMatch(/#define\s+OP_IMAGE_RENDERING_MULTICOLOR\s+4\b/);
-    expect(OP_COMMIT.VERSION_MINOR).toBe(2);
+    expect(OP_COMMIT.VERSION_MAJOR).toBe(2);
+    expect(OP_COMMIT.VERSION_MINOR).toBe(0);
     expect(OP_CONTENT.CANVAS).toBe(5);
     expect(compositorSrc).toContain('OP_CONTENT_CANVAS');
     expect(compositorSrc).toContain('OP_VCMD_SAVE_LAYER');
-    expect(workerSrc).toMatch(/const\s+OP_COMMIT_VERSION_MINOR\s*=\s*2\b/);
+    expect(compositorSrc).toContain('OP_FIELD_SEMANTICS');
+    expect(workerSrc).toMatch(/const\s+OP_COMMIT_VERSION_MAJOR\s*=\s*2\b/);
+    expect(workerSrc).toMatch(/const\s+OP_COMMIT_VERSION_MINOR\s*=\s*0\b/);
     expect(workerSrc).toMatch(/const\s+OP_CONTENT_CANVAS\s*=\s*5\b/);
   });
 
@@ -233,7 +238,8 @@ describe('OP_CONTENT.CANVAS wire codec and SceneCommitApplier', () => {
 
     const bytes = encodeCommit({ sequence: 1, ops });
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    expect(view.getUint16(6, true)).toBe(2);
+    expect(view.getUint16(4, true)).toBe(OP_COMMIT.VERSION_MAJOR);
+    expect(view.getUint16(6, true)).toBe(OP_COMMIT.VERSION_MINOR);
 
     const decoded = decodeCommit(bytes);
     expect(decoded.ops.length).toBe(ops.length);

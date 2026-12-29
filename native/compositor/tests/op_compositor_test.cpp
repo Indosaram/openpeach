@@ -624,6 +624,142 @@ void testTypographyWeightsTrackingEllipsis() {
   CHECK(truncInk > 0, "Truncated single-line paragraph with ellipsis renders cleanly");
 }
 
+void testSemanticsRoundTripAndVersionMismatch() {
+  auto appendStringBytes = [](std::vector<uint8_t>& out, const std::string& s) {
+    uint32_t n = static_cast<uint32_t>(s.size());
+    out.insert(out.end(), reinterpret_cast<const uint8_t*>(&n),
+               reinterpret_cast<const uint8_t*>(&n) + 4);
+    out.insert(out.end(), s.begin(), s.end());
+    while ((out.size() % 4) != 0) out.push_back(0);
+  };
+  auto appendU32Bytes = [](std::vector<uint8_t>& out, uint32_t v) {
+    out.insert(out.end(), reinterpret_cast<const uint8_t*>(&v),
+               reinterpret_cast<const uint8_t*>(&v) + 4);
+  };
+  auto appendF64Bytes = [](std::vector<uint8_t>& out, double v) {
+    out.insert(out.end(), reinterpret_cast<const uint8_t*>(&v),
+               reinterpret_cast<const uint8_t*>(&v) + 8);
+  };
+
+  int32_t st = 0;
+  op_comp_handle_t comp = op_comp_create(128, 128, 1.0f, OP_COMP_BACKEND_CPU, &st);
+  CHECK(st == OP_COMP_OK && comp != nullptr, "Semantics CPU compositor created");
+  if (!comp) return;
+
+  // Build valid v1.3 semantics payload with all optional fields populated
+  std::vector<uint8_t> semPayload;
+  const uint32_t allFlags =
+      OP_SEM_FLAG_HAS_BOOL_VALUE | OP_SEM_FLAG_HAS_NUMBER_VALUE | OP_SEM_FLAG_HAS_TEXT_VALUE |
+      OP_SEM_FLAG_HAS_TITLE | OP_SEM_FLAG_HAS_IMAGE_NAME | OP_SEM_FLAG_HAS_SYSTEM_IMAGE |
+      OP_SEM_FLAG_HAS_ACTION_TARGET | OP_SEM_FLAG_DISABLED;
+  appendU32Bytes(semPayload, OP_SEMANTICS_VERSION);
+  appendU32Bytes(semPayload, OP_ROLE_TOGGLE);
+  appendU32Bytes(semPayload, allFlags);
+  appendU32Bytes(semPayload, 1u);         // bool_value = true
+  appendF64Bytes(semPayload, 42.5);       // number_value
+  appendStringBytes(semPayload, "val");   // text_value
+  appendStringBytes(semPayload, "Favorites only");  // title
+  appendStringBytes(semPayload, "turtlerock");      // image_name
+  appendStringBytes(semPayload, "star.fill");       // system_image
+  appendStringBytes(semPayload, "toggle");          // action_target
+
+  CommitBuilder cb(1);
+  cb.addCreate(1, OP_KIND_ROOT);
+  cb.addSetRectLayer(1, 0, 0, 128, 128, 1, 1, 1, 1, 0);
+  cb.addCreate(2, OP_KIND_LAYER);
+  cb.addInsert(1, 2, 0);
+  cb.beginRecord(OP_CODE_SET_LAYER);
+  cb.appendU32(2);
+  cb.appendU32(1);  // field_count
+  cb.appendU16(OP_FIELD_SEMANTICS);
+  cb.appendU8(OP_FIELD_SEMANTICS_TYPE);
+  cb.appendU8(0);
+  cb.appendU32(static_cast<uint32_t>(semPayload.size()));
+  for (uint8_t b : semPayload) cb.appendU8(b);
+  cb.endRecord();
+
+  auto buf = cb.finish();
+  CHECK(op_comp_commit_and_render(comp, buf.data(), buf.size(), 0.0, OP_COMP_FLAG_NONE) == OP_COMP_OK,
+        "v1.3 OP_FIELD_SEMANTICS commit must succeed");
+
+  op_comp_layer_semantics_t got{};
+  got.struct_size = sizeof(got);
+  CHECK(op_comp_get_layer_semantics(comp, 2, &got) == OP_COMP_OK, "get_layer_semantics succeeds");
+  CHECK(got.present == 1u, "semantics.present == 1");
+  CHECK(got.role == OP_ROLE_TOGGLE, "semantics.role == OP_ROLE_TOGGLE");
+  CHECK(got.flags == allFlags, "semantics.flags round-trip");
+  CHECK(got.bool_value == 1u, "semantics.bool_value == 1");
+  CHECK(got.number_value == 42.5, "semantics.number_value == 42.5");
+  CHECK(got.text_value && std::string(got.text_value) == "val", "semantics.text_value round-trip");
+  CHECK(got.title && std::string(got.title) == "Favorites only", "semantics.title round-trip");
+  CHECK(got.image_name && std::string(got.image_name) == "turtlerock", "semantics.image_name round-trip");
+  CHECK(got.system_image && std::string(got.system_image) == "star.fill", "semantics.system_image round-trip");
+  CHECK(got.action_target && std::string(got.action_target) == "toggle", "semantics.action_target round-trip");
+
+  // Direction 1: Old v1.2 producer (even without OP_FIELD_SEMANTICS) -> new v2.0 compositor must fail loudly
+  CommitBuilder cbPlainV12(99);
+  cbPlainV12.beginRecord(OP_CODE_CREATE);
+  cbPlainV12.appendU32(99);
+  cbPlainV12.appendU32(OP_KIND_LAYER);
+  cbPlainV12.endRecord();
+  auto plainV12Buf = cbPlainV12.finish();
+  plainV12Buf[OP_COMMIT_HEADER_OFFSET_VERSION_MAJOR] = 1;
+  plainV12Buf[OP_COMMIT_HEADER_OFFSET_VERSION_MAJOR + 1] = 0;
+  plainV12Buf[OP_COMMIT_HEADER_OFFSET_VERSION_MINOR] = 2;
+  plainV12Buf[OP_COMMIT_HEADER_OFFSET_VERSION_MINOR + 1] = 0;
+  CHECK(op_comp_commit_and_render(comp, plainV12Buf.data(), plainV12Buf.size(), 0.016, OP_COMP_FLAG_NONE) ==
+            OP_COMP_ERR_INVALID_COMMIT,
+        "v1.2 producer commit must fail loudly in v2.0 compositor");
+
+  // Direction 2: New v2.0 producer -> old v1.2 reader check (ver_major != 1) must fail loudly
+  {
+    uint16_t emitted_major = 0;
+    std::memcpy(&emitted_major, buf.data() + OP_COMMIT_HEADER_OFFSET_VERSION_MAJOR, 2);
+    CHECK(emitted_major == 2, "new producer must emit major version 2");
+    CHECK(emitted_major != 1, "old v1.2 reader (expecting major == 1) must reject new v2.0 producer");
+  }
+
+  // Semantics payload version != OP_SEMANTICS_VERSION must fail loudly
+  std::vector<uint8_t> badSemPayload = semPayload;
+  badSemPayload[0] = 99;
+  CommitBuilder cbBadSem(2);
+  cbBadSem.beginRecord(OP_CODE_SET_LAYER);
+  cbBadSem.appendU32(2);
+  cbBadSem.appendU32(1);
+  cbBadSem.appendU16(OP_FIELD_SEMANTICS);
+  cbBadSem.appendU8(OP_FIELD_SEMANTICS_TYPE);
+  cbBadSem.appendU8(0);
+  cbBadSem.appendU32(static_cast<uint32_t>(badSemPayload.size()));
+  for (uint8_t b : badSemPayload) cbBadSem.appendU8(b);
+  cbBadSem.endRecord();
+  auto badSemBuf = cbBadSem.finish();
+  CHECK(op_comp_commit_and_render(comp, badSemBuf.data(), badSemBuf.size(), 0.032, OP_COMP_FLAG_NONE) ==
+            OP_COMP_ERR_INVALID_COMMIT,
+        "OP_FIELD_SEMANTICS with mismatched payload version must fail loudly");
+
+  // Unknown flags bit must fail loudly
+  std::vector<uint8_t> badFlagPayload;
+  appendU32Bytes(badFlagPayload, OP_SEMANTICS_VERSION);
+  appendU32Bytes(badFlagPayload, OP_ROLE_BUTTON);
+  appendU32Bytes(badFlagPayload, 0x8000u);
+  CommitBuilder cbBadFlag(3);
+  cbBadFlag.beginRecord(OP_CODE_SET_LAYER);
+  cbBadFlag.appendU32(2);
+  cbBadFlag.appendU32(1);
+  cbBadFlag.appendU16(OP_FIELD_SEMANTICS);
+  cbBadFlag.appendU8(OP_FIELD_SEMANTICS_TYPE);
+  cbBadFlag.appendU8(0);
+  cbBadFlag.appendU32(static_cast<uint32_t>(badFlagPayload.size()));
+  for (uint8_t b : badFlagPayload) cbBadFlag.appendU8(b);
+  cbBadFlag.endRecord();
+  auto badFlagBuf = cbBadFlag.finish();
+  CHECK(op_comp_commit_and_render(comp, badFlagBuf.data(), badFlagBuf.size(), 0.048, OP_COMP_FLAG_NONE) ==
+            OP_COMP_ERR_INVALID_COMMIT,
+        "OP_FIELD_SEMANTICS with unknown flag bits must fail loudly");
+
+  op_comp_destroy(comp);
+}
+
 }  // namespace
 
 int main() {
@@ -632,6 +768,7 @@ int main() {
   testCanvasOpcmRenderingAndEdgeCases();
   testLiquidGlassWireFieldsAndEdgeCases();
   testTypographyWeightsTrackingEllipsis();
+  testSemanticsRoundTripAndVersionMismatch();
   if (g_failures != 0) {
     std::cerr << "op_compositor_tests FAILED with " << g_failures << " failure(s)\n";
     return 1;

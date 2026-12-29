@@ -93,6 +93,9 @@ function mirrorDefines(): Map<string, number | string> {
     OP_TEXT_METRICS_: format.OP_TEXT_METRICS,
     OP_IMAGE_INFO_: format.OP_IMAGE_INFO,
     OP_FRAME_CLOCK_: format.OP_FRAME_CLOCK,
+    OP_SEMANTICS_: format.OP_SEMANTICS,
+    OP_ROLE_: format.OP_ROLE,
+    OP_SEM_FLAG_: format.OP_SEM_FLAG,
   };
   for (const [prefix, values] of Object.entries(groups)) {
     for (const [key, value] of Object.entries(values)) mirror.set(prefix + key, value);
@@ -344,7 +347,8 @@ describe('reference codec', () => {
 
     const encoded = encodeCommit(commit);
     const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
-    expect(view.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MINOR, true)).toBe(2);
+    expect(view.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MAJOR, true)).toBe(2);
+    expect(view.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MINOR, true)).toBe(0);
     expect(decodeCommit(encoded)).toEqual(commit);
     expect(OP_IMAGE_RENDERING).toEqual({
       ORIGINAL: 0,
@@ -370,6 +374,108 @@ describe('reference codec', () => {
     expect(multiLayerSpec.layers).toHaveLength(2);
     expect(multiLayerSpec.layers?.[0]?.role).toBe('primary');
     expect(multiLayerSpec.layers?.[1]?.multicolorDefault).toBe('#38BDF8');
+  });
+
+  test('v1.3 OP_FIELD_SEMANTICS round-trips all fields and fails loudly on version/flag mismatch', () => {
+    const semBytes = format.encodeSemantics({
+      role: format.OP_ROLE.TOGGLE,
+      boolValue: true,
+      numberValue: 3.5,
+      textValue: 'on',
+      title: 'Favorites only',
+      imageName: 'turtlerock',
+      systemImage: 'star.fill',
+      actionTarget: 'toggle',
+      disabled: true,
+    });
+    expect(format.decodeSemantics(semBytes)).toEqual({
+      role: format.OP_ROLE.TOGGLE,
+      roleName: 'Toggle',
+      boolValue: true,
+      numberValue: 3.5,
+      textValue: 'on',
+      title: 'Favorites only',
+      imageName: 'turtlerock',
+      systemImage: 'star.fill',
+      actionTarget: 'toggle',
+      disabled: true,
+    });
+
+    const commit: Commit = {
+      sequence: 9,
+      ops: [
+        { op: 'create', id: 1, kind: format.OP_KIND.ROOT },
+        { op: 'create', id: 2, kind: format.OP_KIND.LAYER },
+        {
+          op: 'setLayer',
+          id: 2,
+          fields: [{ field: OP_FIELD.SEMANTICS.id, value: { type: OP_VT.BYTES, value: semBytes } }],
+        },
+        { op: 'insert', parent: 1, id: 2, index: 0 },
+      ],
+    };
+    const encoded = encodeCommit(commit);
+    expect(decodeCommit(encoded)).toEqual(commit);
+
+    // Direction 1: Old v1.2 producer (even without OP_FIELD_SEMANTICS) with new v2.0 reader must fail loudly.
+    const plainV12 = encodeCommit({
+      sequence: 1,
+      ops: [{ op: 'create', id: 1, kind: format.OP_KIND.ROOT }],
+    });
+    const plainV12View = new DataView(plainV12.buffer, plainV12.byteOffset, plainV12.byteLength);
+    plainV12View.setUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MAJOR, 1, true);
+    plainV12View.setUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MINOR, 2, true);
+    expect(() => decodeCommit(plainV12)).toThrow(/unsupported commit format version 1\.2 \(expected 2\.x\)/);
+
+    const downgradedWithSem = encoded.slice();
+    const dwView = new DataView(downgradedWithSem.buffer, downgradedWithSem.byteOffset, downgradedWithSem.byteLength);
+    dwView.setUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MAJOR, 1, true);
+    dwView.setUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MINOR, 2, true);
+    expect(() => decodeCommit(downgradedWithSem)).toThrow(/unsupported commit format version 1\.2 \(expected 2\.x\)/);
+
+    // Direction 2: New v2.0 producer with an old v1.2 reader (which checks major === 1) must fail loudly.
+    const decodeAsOldV12Reader = (bytes: Uint8Array): void => {
+      const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (v.getUint32(OP_COMMIT.HEADER_OFFSET_MAGIC, true) !== OP_COMMIT.MAGIC) {
+        throw new format.CommitFormatError('bad magic', 0);
+      }
+      const major = v.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MAJOR, true);
+      if (major !== 1) {
+        throw new format.CommitFormatError(`unsupported major version ${major}`, 4);
+      }
+    };
+    expect(() => decodeAsOldV12Reader(encoded)).toThrow(/unsupported major version 2/);
+
+    // Semantics payload version mismatch must fail loudly in both decodeSemantics and decodeCommit
+    const badVersionBytes = semBytes.slice();
+    new DataView(badVersionBytes.buffer).setUint32(0, format.OP_SEMANTICS.VERSION + 1, true);
+    expect(() => format.decodeSemantics(badVersionBytes)).toThrow(format.CommitFormatError);
+    const badSemCommit = encodeCommit({
+      sequence: 10,
+      ops: [
+        {
+          op: 'setLayer',
+          id: 2,
+          fields: [{ field: OP_FIELD.SEMANTICS.id, value: { type: OP_VT.BYTES, value: badVersionBytes } }],
+        },
+      ],
+    });
+    expect(() => decodeCommit(badSemCommit)).toThrow(format.CommitFormatError);
+
+    // Unknown flag bit or unknown role must fail loudly
+    const badFlags = new Uint8Array(12);
+    const bfv = new DataView(badFlags.buffer);
+    bfv.setUint32(0, format.OP_SEMANTICS.VERSION, true);
+    bfv.setUint32(4, format.OP_ROLE.BUTTON, true);
+    bfv.setUint32(8, 0x8000, true);
+    expect(() => format.decodeSemantics(badFlags)).toThrow(format.CommitFormatError);
+
+    const badRole = new Uint8Array(12);
+    const brv = new DataView(badRole.buffer);
+    brv.setUint32(0, format.OP_SEMANTICS.VERSION, true);
+    brv.setUint32(4, format.OP_ROLE.MAX + 1, true);
+    brv.setUint32(8, 0, true);
+    expect(() => format.decodeSemantics(badRole)).toThrow(format.CommitFormatError);
   });
 });
 

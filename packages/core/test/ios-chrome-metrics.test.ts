@@ -6,8 +6,11 @@ import {
   ELEMENTS_HEADER_MODAL_BAR_HEIGHT_PT,
   ELEMENTS_HEADER_PAD_BAR_HEIGHT_PT,
   IOS_NAVIGATION_BAR_MEASUREMENTS,
+  IPHONE_12_PRO_STATUS_BAR_MEASUREMENT,
   REFERENCE_DEVICE_METRICS,
   UnknownDevicePresetError,
+  buildDeviceStatusBar,
+  buildIOSStatusBar,
   resolveNavigationHeaderMetrics,
 } from '../src/index.ts';
 import { createFabricBridge } from '../../react-native/src/fabric-bridge.ts';
@@ -353,5 +356,68 @@ describe('iOS 27.2 UINavigationBar vs. JS ElementsHeader chrome metrics (GAP-6 /
     });
     expect(nanSafe.deviceSafeAreaTopPt).toBe(62);
     expect(nanSafe.totalHeightPt).toBe(116);
+  });
+
+  test('buildDeviceStatusBar uses measured iPhone 12 Pro geometry, 3-level pointed-wedge Wi-Fi, and dimmed cellular bars', () => {
+    const preset = DEVICE_PRESETS['iphone-12-pro'];
+    const m = IPHONE_12_PRO_STATUS_BAR_MEASUREMENT;
+    expect(m.presetId).toBe('iphone-12-pro');
+    expect(m.modelIdentifier).toBe('iPhone13,3');
+    expect(m.source).toContain('iphone12pro/{first,second,third}.png');
+
+    const bar = buildDeviceStatusBar({
+      device: preset,
+      style: 'light',
+      time: '23:28',
+      batteryLevel: 60,
+      charging: true,
+      wifiBars: 2,
+      cellularBars: 3,
+    });
+    expect(bar.style?.width).toBe(preset.width);
+    expect(bar.style?.height).toBe(preset.statusBarHeight);
+    const children = bar.children ?? [];
+    const timeNode = children.find((c) => c.testID === 'ios-status-time');
+    const wifiNode = children.find((c) => c.testID === 'ios-status-wifi');
+    const batteryNode = children.find((c) => c.testID === 'ios-status-battery');
+    const capNode = children.find((c) => c.testID === 'ios-status-battery-cap');
+    const cell2 = children.find((c) => c.testID === 'ios-status-cell-2');
+    const cell3 = children.find((c) => c.testID === 'ios-status-cell-3');
+
+    expect(timeNode?.text).toBe('23:28');
+    expect(Number(timeNode?.style?.left)).toBeLessThan(preset.cutout.left);
+    expect(Number(wifiNode?.style?.left)).toBeGreaterThan(preset.cutout.left + preset.cutout.width);
+    expect(Number(batteryNode?.style?.left)).toBeGreaterThan(Number(wifiNode?.style?.left));
+
+    // Measured battery body (~68px = 22.67pt) and cap ending at x=1115px (371.67pt)
+    expect(Number(batteryNode?.style?.width)).toBeCloseTo(68 / 3, 4);
+    expect(Number(capNode?.style?.left) + Number(capNode?.style?.width)).toBeCloseTo(1115 / 3, 4);
+
+    // Cellular: 3 of 4 bars lit, 4th dimmed
+    expect(cell2?.style?.backgroundColor).toBe('#FFFFFF');
+    expect(cell3?.style?.backgroundColor).toBe('rgba(255, 255, 255, 0.2)');
+
+    // Wi-Fi: 3 bands (pointed wedge + 2 arcs), 2 lit and outer band dimmed
+    const wifiBands = wifiNode?.children ?? [];
+    expect(wifiBands.length).toBe(3);
+    expect(wifiBands[0]?.svgPath).toContain('L 5.70 9.53');
+    expect(wifiBands[0]?.style?.color).toBe('#FFFFFF');
+    expect(wifiBands[1]?.style?.color).toBe('#FFFFFF');
+    expect(wifiBands[2]?.style?.color).toBe('rgba(255, 255, 255, 0.2)');
+
+    const levelNode = (batteryNode?.children ?? []).find((c) => c.testID === 'ios-status-battery-level');
+    const boltNode = (batteryNode?.children ?? []).find((c) => c.testID === 'ios-status-battery-bolt');
+    expect(levelNode?.text).toBe('60');
+    expect(Number(levelNode?.style?.fontSize)).toBeGreaterThan(10.5);
+    expect(boltNode).toBeDefined();
+    expect(Number(boltNode?.style?.height)).toBeCloseTo(24 / 3, 4);
+
+    // Default iPhone 17 Pro (no battery/Wi-Fi options) must NOT receive iPhone 12 Pro measurements
+    const defaultBar = buildIOSStatusBar({ style: 'light' });
+    const defaultWifi = (defaultBar.children ?? []).find((c) => c.testID === 'ios-status-wifi');
+    const defaultBat = (defaultBar.children ?? []).find((c) => c.testID === 'ios-status-battery-fill');
+    expect(defaultWifi?.children).toBeUndefined();
+    expect(defaultWifi?.svgPath).toBeDefined();
+    expect(Number(defaultBat?.style?.width)).toBe(25);
   });
 });

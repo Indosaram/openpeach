@@ -19,8 +19,10 @@ import {
   decodeColorPalette,
   decodeCommit,
   decodeLinearGradient,
+  decodeSemantics,
   encodeColorPalette,
   encodeLinearGradient,
+  encodeSemantics,
   OP_ANIM,
   OP_ANIM_FLAG,
   OP_CALCULATION,
@@ -50,6 +52,7 @@ import {
   type CommitContent,
   type CommitLinearGradient,
   type CommitOp,
+  type CommitSemantics,
   type CommitShape,
   type CommitText,
   type CommitValue,
@@ -169,6 +172,7 @@ interface LayerState {
   shadowPath: PathElement[] | null;
   foregroundPalette: Rgba[] | null;
   linearGradient: CommitLinearGradient | null;
+  semantics: CommitSemantics | null;
   content: CommitContent | null;
   parent: LayerState | null;
   /** Set while this layer is another layer's `mask` (a mask has no superlayer). */
@@ -278,7 +282,13 @@ export class SceneCommitApplier {
       throw new CommitFormatError('bad magic', 0);
     }
     const major = view.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MAJOR, true);
-    if (major !== OP_COMMIT.VERSION_MAJOR) throw new CommitFormatError(`unsupported major version ${major}`, 4);
+    const minor = view.getUint16(OP_COMMIT.HEADER_OFFSET_VERSION_MINOR, true);
+    if (major !== OP_COMMIT.VERSION_MAJOR) {
+      throw new CommitFormatError(
+        `unsupported commit format version ${major}.${minor} (expected ${OP_COMMIT.VERSION_MAJOR}.x)`,
+        4
+      );
+    }
     const headerSize = view.getUint32(OP_COMMIT.HEADER_OFFSET_HEADER_SIZE, true);
     if (headerSize < OP_COMMIT.HEADER_SIZE || headerSize % OP_COMMIT.ALIGNMENT !== 0) {
       throw new CommitFormatError(`bad header size ${headerSize}`, 8);
@@ -322,7 +332,7 @@ export class SceneCommitApplier {
           this.remove(view.getUint32(p, true));
           break;
         case OP_CODE.SET_LAYER:
-          this.setLayerInPlace(bytes, view, p, offset + recordLength, i);
+          this.setLayerInPlace(bytes, view, p, offset + recordLength, i, minor);
           break;
         case OP_CODE.SET_CONTENT:
         case OP_CODE.ADD_ANIMATION:
@@ -414,6 +424,7 @@ export class SceneCommitApplier {
       shadowPath: null,
       foregroundPalette: null,
       linearGradient: null,
+      semantics: null,
       content: null,
       parent: null,
       maskHost: null,
@@ -486,7 +497,7 @@ export class SceneCommitApplier {
   // Fields
   // -------------------------------------------------------------------------------------------
 
-  private setLayerInPlace(bytes: Uint8Array, view: DataView, p: number, end: number, record: number): void {
+  private setLayerInPlace(bytes: Uint8Array, view: DataView, p: number, end: number, record: number, minorVersion: number): void {
     if (p + 8 > end) throw new CommitFormatError('truncated: need 4 bytes', p);
     const layer = this.requireLayer(view.getUint32(p, true));
     const count = view.getUint32(p + 4, true);
@@ -565,6 +576,9 @@ export class SceneCommitApplier {
     } else if (field === OP_FIELD.LINEAR_GRADIENT.id) {
       layer.linearGradient = value.length === 0 ? null : decodeLinearGradient(value);
       markSelf(layer);
+    } else if (field === OP_FIELD.SEMANTICS.id) {
+      layer.semantics = value.length === 0 ? null : decodeSemantics(value);
+      markSelf(layer);
     }
   }
 
@@ -636,6 +650,12 @@ export class SceneCommitApplier {
       return {
         type: OP_VT.BYTES,
         value: layer.linearGradient ? encodeLinearGradient(layer.linearGradient) : new Uint8Array(0),
+      };
+    }
+    if (field === OP_FIELD.SEMANTICS.id) {
+      return {
+        type: OP_VT.BYTES,
+        value: layer.semantics ? encodeSemantics(layer.semantics) : new Uint8Array(0),
       };
     }
     return fieldValue(layer, this.presentationValues(layer, time), field);
@@ -772,6 +792,9 @@ export class SceneCommitApplier {
   ): SceneNodeInput {
     const style = layerStyle(v, originX, originY, layer.shadowPath, layer.foregroundPalette, layer.linearGradient);
     const node: SceneNodeInput = { type: 'View', key: `layer:${layer.id}`, style };
+    if (layer.semantics) {
+      node.semantics = layer.semantics;
+    }
     const blurSigma = v[S_BACKDROP_BLUR_SIGMA]!;
     const backdropTint = colorAt(v, S_BACKDROP_TINT);
     const specularOpacity = v[S_GLASS_SPECULAR_OPACITY]!;
@@ -1023,6 +1046,12 @@ function fieldValue(layer: LayerState, values: Float64Array, field: number): Com
     return {
       type: OP_VT.BYTES,
       value: layer.linearGradient ? encodeLinearGradient(layer.linearGradient) : new Uint8Array(0),
+    };
+  }
+  if (field === OP_FIELD.SEMANTICS.id) {
+    return {
+      type: OP_VT.BYTES,
+      value: layer.semantics ? encodeSemantics(layer.semantics) : new Uint8Array(0),
     };
   }
   const base = field <= MAX_FIELD_ID ? FIELD_SLOT[field]! : -1;

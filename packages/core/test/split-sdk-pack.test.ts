@@ -260,6 +260,7 @@ describe('Task 12 (GAP-4) — Phase B Embedded Swift & HTTP Range Deferred Runti
 
     let rangeRequests = 0;
     const server = Bun.serve({
+      hostname: '127.0.0.1',
       port: 0,
       fetch(req) {
         const url = new URL(req.url);
@@ -402,6 +403,7 @@ describe('Task 12 (GAP-4) — Phase B Embedded Swift & HTTP Range Deferred Runti
     // (i) Manifest hash mismatch at manifest load time
     const staleExpectedHash = crypto.createHash('sha256').update('stale-manifest-v0').digest('hex');
     const server = Bun.serve({
+      hostname: '127.0.0.1',
       port: 0,
       fetch(req) {
         const url = new URL(req.url);

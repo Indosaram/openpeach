@@ -629,9 +629,12 @@ async function runRnJsBundleSkia(
   let rootScene: SceneNodeInput;
   try {
     const bridge = createFabricBridge({
-      viewportWidth: device.width,
-      viewportHeight: device.height,
-      deviceScale: scale,
+      viewport: {
+        width: device.width,
+        height: device.height,
+        scale,
+      },
+      safeAreaInsets: device.safeArea,
     });
     const fabricRoot = renderFabricRoot(React.createElement(AppComponent, {}), {
       bridge,
@@ -658,7 +661,7 @@ async function runRnJsBundleSkia(
       },
       children: [
         rnScene as unknown as SceneNodeInput,
-        buildIOSStatusBar(device.width, { style: 'dark' }),
+        buildIOSStatusBar({ width: device.width, style: 'dark' }),
       ],
     };
     checks.push({
@@ -744,12 +747,19 @@ async function runWebViewBundleTest(
   const webDir = handle.inspection.payload.webBundleDir!;
   const meta = handle.inspection.metadata;
 
-  let pluginsConfig: Record<string, unknown> = {};
+  const pluginsConfig: Record<string, Record<string, unknown>> = {};
   if (handle.inspection.payload.capacitorConfigPath) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(handle.inspection.payload.capacitorConfigPath, 'utf8'));
-      if (parsed && typeof parsed.plugins === 'object' && parsed.plugins !== null) {
-        pluginsConfig = parsed.plugins as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(fs.readFileSync(handle.inspection.payload.capacitorConfigPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && 'plugins' in parsed) {
+        const rawPlugins = (parsed as { plugins?: unknown }).plugins;
+        if (rawPlugins && typeof rawPlugins === 'object' && !Array.isArray(rawPlugins)) {
+          for (const [key, value] of Object.entries(rawPlugins)) {
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+              pluginsConfig[key] = value as Record<string, unknown>;
+            }
+          }
+        }
       }
     } catch {
       // ignore malformed optional config
@@ -1816,9 +1826,12 @@ export async function createIpaInteractiveSession(
         throw new Error('No React Native root component found in .ipa main.jsbundle.');
       }
       const bridge = createFabricBridge({
-        viewportWidth: device.width,
-        viewportHeight: device.height,
-        deviceScale: device.scale,
+        viewport: {
+          width: device.width,
+          height: device.height,
+          scale: device.scale,
+        },
+        safeAreaInsets: device.safeArea,
       });
       fabricRoot = renderFabricRoot(React.createElement(evaluated.appComponent, {}), {
         bridge,
@@ -1839,7 +1852,7 @@ export async function createIpaInteractiveSession(
           style: { width: device.width, height: device.height, backgroundColor: '#FFFFFF' },
           children: [
             tree as unknown as SceneNodeInput,
-            buildIOSStatusBar(device.width, { style: 'dark' }),
+            buildIOSStatusBar({ width: device.width, style: 'dark' }),
           ],
         };
       };

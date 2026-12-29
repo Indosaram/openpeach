@@ -22,6 +22,12 @@ import {
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_WASM_SWIFT_SDK,
+  DEFAULT_WASM_TARGET_TRIPLE,
+  getSwiftPmSdksDirs,
+  type SwiftPmSdksDirsOptions,
+} from '../packages/core/src/swift-sdk-resolver.ts';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -160,32 +166,40 @@ export function resolveWasmLdPath(): {
     }
   }
 
-  // Fallback: check installed SwiftWasm SDK artifact bundles
-  const swiftSdksRoot = join(os.homedir(), '.swiftpm', 'swift-sdks');
-  if (existsSync(swiftSdksRoot)) {
+  // Fallback: check installed SwiftWasm SDK artifact bundles across all SwiftPM locations
+  const sdkWasmLd = resolveWasmLdFromSwiftSdks();
+  if (sdkWasmLd) {
+    return { path: sdkWasmLd, source: 'swift-sdk' };
+  }
+
+  return { path: null, source: 'missing' };
+}
+
+export function resolveWasmLdFromSwiftSdks(options?: SwiftPmSdksDirsOptions): string | null {
+  for (const swiftSdksRoot of getSwiftPmSdksDirs(options)) {
+    if (!existsSync(swiftSdksRoot)) continue;
     try {
       for (const entry of readdirSync(swiftSdksRoot)) {
         if (!entry.includes('wasm')) continue;
         const candidate = join(
           swiftSdksRoot,
           entry,
-          'swift-6.4.3-RELEASE_wasm',
-          'wasm32-unknown-wasip1',
+          DEFAULT_WASM_SWIFT_SDK,
+          DEFAULT_WASM_TARGET_TRIPLE,
           'swift.xctoolchain',
           'usr',
           'bin',
           'wasm-ld',
         );
         if (isExecutableFile(candidate)) {
-          return { path: candidate, source: 'swift-sdk' };
+          return candidate;
         }
       }
     } catch {
       // Ignore unreadable swift-sdks dir
     }
   }
-
-  return { path: null, source: 'missing' };
+  return null;
 }
 
 export function resolveWasmOptPath(
