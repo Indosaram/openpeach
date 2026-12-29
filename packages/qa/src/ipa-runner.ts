@@ -60,6 +60,7 @@ import {
   installApp,
   launchApp,
   terminateApp,
+  type SimDevice,
 } from './simctl-oracle.ts';
 import {
   inspectHbcCompatibility,
@@ -138,6 +139,8 @@ export interface RunIpaTestOptions {
   keepRunning?: boolean;
   /** Open macOS Simulator.app GUI window when launching on iOS Simulator. */
   openGui?: boolean;
+  /** Name or UDID of the iOS Simulator to use. Required when more than one is booted. */
+  simulator?: string;
 }
 
 export interface IpaTestReport {
@@ -1041,11 +1044,47 @@ export function patchArm64IosAppForSimulator(
   return { patchedCount, strippedDirs, errors };
 }
 
-function ensureSimulatorBooted(): { udid: string; name: string } {
+/**
+ * Decides which simulator to ask `discoverSimulator` for. Installing an app replaces
+ * one with the same bundle id, so never pick between several booted simulators.
+ * `undefined` leaves the choice to `discoverSimulator`.
+ */
+export function selectSimulator(
+  devices: ReadonlyArray<Pick<SimDevice, 'udid' | 'name' | 'state' | 'runtime'>>,
+  wanted?: string
+): string | undefined {
+  const booted = devices.filter((d) => d.state === 'Booted' && d.runtime.includes('iOS'));
+  const candidates = wanted ? booted.filter((d) => d.udid === wanted || d.name === wanted) : booted;
+  if (candidates.length > 1) {
+    const list = candidates.map((d) => `${d.name} (${d.udid})`).join(', ');
+    throw new Error(
+      `More than one booted iOS Simulator ${wanted ? `is named "${wanted}"` : 'found'}: ${list}. Choose one with --simulator ${wanted ? '<udid>' : '<name|udid>'}.`
+    );
+  }
+  return wanted;
+}
+
+function listSimulators(): SimDevice[] {
+  const proc = Bun.spawnSync(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    timeout: 10000,
+  });
+  if (proc.exitCode !== 0) return [];
+  const parsed = JSON.parse(Buffer.from(proc.stdout).toString('utf8'));
+  return Object.entries((parsed?.devices ?? {}) as Record<string, SimDevice[]>).flatMap(([runtime, list]) =>
+    list.map((d) => ({ ...d, runtime }))
+  );
+}
+
+function ensureSimulatorBooted(wanted?: string): { udid: string; name: string } {
+  const target = selectSimulator(listSimulators(), wanted);
   try {
-    const booted = discoverSimulator();
+    const booted = discoverSimulator(target);
     return { udid: booted.udid, name: booted.name };
-  } catch {
+  } catch (err) {
+    // A simulator the user named must not be replaced by another one.
+    if (target) throw err;
     // Boot the first available iPhone iOS simulator
     const proc = Bun.spawnSync(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], {
       stdout: 'pipe',
@@ -1104,7 +1143,7 @@ function isSimulatorAppAlive(udid: string, bundleId: string): { alive: boolean; 
 async function runNativeSimulatorTest(
   handle: ExtractedIpaHandle,
   screenshotOutPath: string | null,
-  options: { keepRunning?: boolean; openGui?: boolean } = {}
+  options: { keepRunning?: boolean; openGui?: boolean; simulator?: string } = {}
 ): Promise<{
   checks: IpaTestCheck[];
   screenshotBytes: number;
@@ -1139,7 +1178,7 @@ async function runNativeSimulatorTest(
       }
     }
 
-    const sim = ensureSimulatorBooted();
+    const sim = ensureSimulatorBooted(options.simulator);
     if (options.openGui) {
       Bun.spawnSync(['open', '-a', 'Simulator', '--args', '-CurrentDeviceUDID', sim.udid], {
         stdout: 'pipe',
@@ -1652,7 +1691,16 @@ export async function runIpaTest(
       detail: `framework=${inspection.payload.framework} (confidence=${inspection.payload.frameworkConfidence}, signals=[${inspection.payload.frameworkSignals.join(', ')}]).`,
     });
 
-    const { mode, reason } = resolveMode(inspection, requestedMode);
+    let { mode, reason } = resolveMode(inspection, requestedMode);
+    if (mode === 'native-simulator' && requestedMode === 'auto' && !options.simulator) {
+      try {
+        selectSimulator(listSimulators());
+      } catch (err) {
+        // Like any runtime `auto` cannot use, fall back to the bundle audit.
+        mode = 'bundle-audit-preview';
+        reason = err instanceof Error ? err.message : String(err);
+      }
+    }
     let a11yTree: AccessibilityNode | null = null;
     let domTitle: string | null = null;
     let screenshotBytes = 0;
@@ -1732,6 +1780,7 @@ export async function runIpaTest(
       const res = await runNativeSimulatorTest(handle, screenshotOutPath, {
         keepRunning: options.keepRunning,
         openGui: options.openGui,
+        simulator: options.simulator,
       });
       checks.push(...res.checks);
       screenshotBytes = res.screenshotBytes;

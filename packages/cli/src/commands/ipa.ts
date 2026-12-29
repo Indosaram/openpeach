@@ -1,10 +1,10 @@
 /**
  * @openpeach/cli — Arbitrary `.ipa` Inspection & Testing Commands
  *
- *   openpeach test <file.ipa> [--device <preset>] [--out <dir>] [--screenshot <file.png>] [--mode auto|skia|webview|simulator|audit] [--json]
+ *   openpeach test <file.ipa> [--device <preset>] [--out <dir>] [--screenshot <file.png>] [--mode auto|skia|webview|simulator|audit] [--simulator <name|udid>] [--json]
  *   openpeach inspect <file.ipa> [--json]
  *   openpeach describe --ipa <file.ipa> [--device <preset>] [--json]
- *   openpeach screenshot --ipa <file.ipa> [--out <file.png>] [--device <preset>] [--base64]
+ *   openpeach screenshot --ipa <file.ipa> [--out <file.png>] [--device <preset>] [--simulator <name|udid>] [--base64]
  */
 
 import fs from 'node:fs';
@@ -73,6 +73,7 @@ export function findIpaArg(args: string[]): string | null {
         a === '--screenshot' ||
         a === '--mode' ||
         a === '--scale' ||
+        a === '--simulator' ||
         a === '--project'
       ) {
         i += 1;
@@ -132,6 +133,7 @@ export async function runIpaOpenCommand(
     keepRunning: true,
     openGui: !args.includes('--headless'),
     screenshotOutPath: parseFlag(args, '--screenshot'),
+    simulator: parseFlag(args, '--simulator'),
   });
   if (args.includes('--json')) {
     console.log(JSON.stringify(report, null, 2));
@@ -169,6 +171,7 @@ export async function runIpaTestCommand(
       outDir,
       screenshotOutPath,
       scale,
+      simulator: parseFlag(args, '--simulator'),
     });
     if (json) {
       console.log(JSON.stringify(report, null, 2));
@@ -246,6 +249,7 @@ export async function runIpaScreenshotCommand(
   const report = await runIpaTest(ipaPath, {
     device: devicePreset,
     screenshotOutPath: outPath,
+    simulator: parseFlag(args, '--simulator'),
   });
   if (!report.passed || !report.screenshotPath || !fs.existsSync(report.screenshotPath)) {
     console.error(`Failed to capture IPA screenshot for ${ipaPath}`);
