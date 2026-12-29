@@ -63,12 +63,16 @@ export function applyReactNativeFlexLayout(
   const style = node.style ?? {};
   const rawStyle = style as Record<string, unknown>;
   const aspectRatio = parseAspectRatio(rawStyle.aspectRatio);
-  // Yoga lays children out inside border + padding.
+  // Yoga lays children out inside per-side border + padding.
   const border = style.borderWidth ?? 0;
-  const padTop = (style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0) + border;
-  const padBottom = (style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0) + border;
-  const padLeft = (style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0) + border;
-  const padRight = (style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0) + border;
+  const borderTop = typeof rawStyle.borderTopWidth === 'number' ? rawStyle.borderTopWidth : border;
+  const borderBottom = typeof rawStyle.borderBottomWidth === 'number' ? rawStyle.borderBottomWidth : border;
+  const borderLeft = typeof rawStyle.borderLeftWidth === 'number' ? rawStyle.borderLeftWidth : border;
+  const borderRight = typeof rawStyle.borderRightWidth === 'number' ? rawStyle.borderRightWidth : border;
+  const padTop = (style.paddingTop ?? style.paddingVertical ?? style.padding ?? 0) + borderTop;
+  const padBottom = (style.paddingBottom ?? style.paddingVertical ?? style.padding ?? 0) + borderBottom;
+  const padLeft = (style.paddingLeft ?? style.paddingHorizontal ?? style.padding ?? 0) + borderLeft;
+  const padRight = (style.paddingRight ?? style.paddingHorizontal ?? style.padding ?? 0) + borderRight;
 
   if (containerRect) {
     if (!parentDirection) {
@@ -169,13 +173,23 @@ export function applyReactNativeFlexLayout(
     const totalFlex = flowChildren.reduce((sum, c) => sum + growOf(c.style ?? {}), 0);
     // `flex: n` resolves to flexBasis 0, and Yoga floors every flex basis at the item's own
     // padding + border on that axis (YGNodeComputeFlexBasisForChild); only the rest is shared.
-    const flexBasis = (cs: NonNullable<LayoutNode['style']>, axis: 'column' | 'row'): number =>
-      2 * (cs.borderWidth ?? 0) +
-      (axis === 'column'
-        ? (cs.paddingTop ?? cs.paddingVertical ?? cs.padding ?? 0) +
-          (cs.paddingBottom ?? cs.paddingVertical ?? cs.padding ?? 0)
-        : (cs.paddingLeft ?? cs.paddingHorizontal ?? cs.padding ?? 0) +
-          (cs.paddingRight ?? cs.paddingHorizontal ?? cs.padding ?? 0));
+    const flexBasis = (cs: NonNullable<LayoutNode['style']>, axis: 'column' | 'row'): number => {
+      const rcs = cs as Record<string, unknown>;
+      const bw = cs.borderWidth ?? 0;
+      const bt = typeof rcs.borderTopWidth === 'number' ? rcs.borderTopWidth : bw;
+      const bb = typeof rcs.borderBottomWidth === 'number' ? rcs.borderBottomWidth : bw;
+      const bl = typeof rcs.borderLeftWidth === 'number' ? rcs.borderLeftWidth : bw;
+      const br = typeof rcs.borderRightWidth === 'number' ? rcs.borderRightWidth : bw;
+      return axis === 'column'
+        ? bt +
+            bb +
+            (cs.paddingTop ?? cs.paddingVertical ?? cs.padding ?? 0) +
+            (cs.paddingBottom ?? cs.paddingVertical ?? cs.padding ?? 0)
+        : bl +
+            br +
+            (cs.paddingLeft ?? cs.paddingHorizontal ?? cs.padding ?? 0) +
+            (cs.paddingRight ?? cs.paddingHorizontal ?? cs.padding ?? 0);
+    };
     if (totalFlex > 0) {
       if (direction === 'column' && hasDefiniteHeight) {
         const fixedH =

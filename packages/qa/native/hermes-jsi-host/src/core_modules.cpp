@@ -502,11 +502,16 @@ void NativeModuleRegistry::registerCoreModules() {
       auto promise = rt.global().getPropertyAsObject(rt, "Promise");
       return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value(ok));
     });
-    mod->addMethod("openURL", [this, openedUrls](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    mod->addMethod("openURL", [this, openedUrls, modName](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
       std::string url = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
       openedUrls->push_back(url);
       auto promise = rt.global().getPropertyAsObject(rt, "Promise");
-      if (state_.systemBoundary && !url.empty()) {
+      if (!state_.systemBoundary) {
+        state_.recordNoop(modName, "openURL", "MacSystemBoundary not initialized");
+        return promise.getPropertyAsFunction(rt, "reject").callWithThis(
+            rt, promise, jsi::String::createFromUtf8(rt, "System boundary not initialized"));
+      }
+      if (!url.empty()) {
         auto res = state_.systemBoundary->openBrowser(url);
         if (!res.error.empty()) {
           return promise.getPropertyAsFunction(rt, "reject").callWithThis(
@@ -533,7 +538,7 @@ void NativeModuleRegistry::registerCoreModules() {
   registerModule("IntentAndroid", makeLinkingModule("IntentAndroid"));
   registerModule("LinkingManager", makeLinkingModule("LinkingManager"));
 
-  // 17. NativeAnimatedModule (react-native@0.86.3 — real in-memory animated node graph; batched opcodes Partial)
+  // 17. NativeAnimatedModule (react-native@0.86.3 — real in-memory animated node graph + batched opcode decoder)
   struct AnimNode {
     double value = 0.0;
     double offset = 0.0;
@@ -546,7 +551,106 @@ void NativeModuleRegistry::registerCoreModules() {
   auto animActiveIds = std::make_shared<std::unordered_map<int, int>>();
   auto animEvents = std::make_shared<std::unordered_map<std::string, int>>();
   auto animBatchDepth = std::make_shared<int>(0);
-  auto nativeAnim = std::make_shared<LoggedModuleHostObject>(state_, "NativeAnimatedModule", ModuleStatus::Partial);
+  auto nativeAnim = std::make_shared<LoggedModuleHostObject>(state_, "NativeAnimatedModule", ModuleStatus::Implemented);
+
+  auto opCreateAnimatedNode = [animNodes](jsi::Runtime& rt, int tag, const jsi::Value& cfgVal) {
+    if (!cfgVal.isObject()) return;
+    jsi::Object cfg = cfgVal.getObject(rt);
+    AnimNode n;
+    if (cfg.hasProperty(rt, "type") && cfg.getProperty(rt, "type").isString()) {
+      n.type = cfg.getProperty(rt, "type").asString(rt).utf8(rt);
+    }
+    if (cfg.hasProperty(rt, "value") && cfg.getProperty(rt, "value").isNumber()) {
+      n.value = cfg.getProperty(rt, "value").getNumber();
+    }
+    if (cfg.hasProperty(rt, "offset") && cfg.getProperty(rt, "offset").isNumber()) {
+      n.offset = cfg.getProperty(rt, "offset").getNumber();
+    }
+    (*animNodes)[tag] = std::move(n);
+  };
+  auto opUpdateAnimatedNodeConfig = [animNodes](jsi::Runtime& rt, int tag, const jsi::Value& cfgVal) {
+    if (!cfgVal.isObject()) return;
+    jsi::Object cfg = cfgVal.getObject(rt);
+    auto& n = (*animNodes)[tag];
+    if (cfg.hasProperty(rt, "value") && cfg.getProperty(rt, "value").isNumber()) {
+      n.value = cfg.getProperty(rt, "value").getNumber();
+    }
+    if (cfg.hasProperty(rt, "offset") && cfg.getProperty(rt, "offset").isNumber()) {
+      n.offset = cfg.getProperty(rt, "offset").getNumber();
+    }
+  };
+  auto opGetValue = [animNodes](jsi::Runtime& rt, int tag, const jsi::Value& cbVal) {
+    if (cbVal.isObject() && cbVal.getObject(rt).isFunction(rt)) {
+      auto it = animNodes->find(tag);
+      double v = (it != animNodes->end()) ? (it->second.value + it->second.offset) : 0.0;
+      cbVal.getObject(rt).asFunction(rt).call(rt, jsi::Value(v));
+    }
+  };
+  auto opStartListening = [animListening](int tag) { animListening->insert(tag); };
+  auto opStopListening = [animListening](int tag) { animListening->erase(tag); };
+  auto opConnectNodes = [animNodes](int parentTag, int childTag) {
+    (*animNodes)[parentTag].children.push_back(childTag);
+  };
+  auto opDisconnectNodes = [animNodes](int parentTag, int childTag) {
+    auto it = animNodes->find(parentTag);
+    if (it != animNodes->end()) {
+      auto& c = it->second.children;
+      c.erase(std::remove(c.begin(), c.end(), childTag), c.end());
+    }
+  };
+  auto opStartAnimating = [animNodes, animActiveIds](
+      jsi::Runtime& rt, int animId, int nodeTag, const jsi::Value& cfgVal, const jsi::Value* cbVal) {
+    (*animActiveIds)[animId] = nodeTag;
+    if (cfgVal.isObject()) {
+      jsi::Object cfg = cfgVal.getObject(rt);
+      if (cfg.hasProperty(rt, "toValue") && cfg.getProperty(rt, "toValue").isNumber()) {
+        (*animNodes)[nodeTag].value = cfg.getProperty(rt, "toValue").getNumber();
+      }
+    }
+    animActiveIds->erase(animId);
+    if (cbVal && cbVal->isObject() && cbVal->getObject(rt).isFunction(rt)) {
+      jsi::Object res(rt);
+      res.setProperty(rt, "finished", true);
+      cbVal->getObject(rt).asFunction(rt).call(rt, std::move(res));
+    }
+  };
+  auto opStopAnimation = [animActiveIds](int animId) { animActiveIds->erase(animId); };
+  auto opSetValue = [animNodes](int tag, double v) { (*animNodes)[tag].value = v; };
+  auto opSetOffset = [animNodes](int tag, double v) { (*animNodes)[tag].offset = v; };
+  auto opFlattenOffset = [animNodes](int tag) {
+    auto& n = (*animNodes)[tag];
+    n.value += n.offset;
+    n.offset = 0.0;
+  };
+  auto opExtractOffset = [animNodes](int tag) {
+    auto& n = (*animNodes)[tag];
+    n.offset += n.value;
+    n.value = 0.0;
+  };
+  auto opConnectToView = [animNodes](int nodeTag, int viewTag) {
+    (*animNodes)[nodeTag].views.push_back(viewTag);
+  };
+  auto opDisconnectFromView = [animNodes](int nodeTag, int viewTag) {
+    auto it = animNodes->find(nodeTag);
+    if (it != animNodes->end()) {
+      auto& v = it->second.views;
+      v.erase(std::remove(v.begin(), v.end(), viewTag), v.end());
+    }
+  };
+  auto opRestoreDefaultValues = [animNodes](int tag) { animNodes->erase(tag); };
+  auto opDropNode = [animNodes](int tag) { animNodes->erase(tag); };
+  auto opAddEvent = [animEvents](jsi::Runtime& rt, int viewTag, const std::string& eventName, const jsi::Value& mapVal) {
+    if (!mapVal.isObject()) return;
+    std::string key = std::to_string(viewTag) + ":" + eventName;
+    auto mapping = mapVal.getObject(rt);
+    int nodeTag = (mapping.hasProperty(rt, "animatedValueTag") && mapping.getProperty(rt, "animatedValueTag").isNumber())
+        ? static_cast<int>(mapping.getProperty(rt, "animatedValueTag").getNumber()) : 0;
+    (*animEvents)[key] = nodeTag;
+  };
+  auto opRemoveEvent = [animEvents](int viewTag, const std::string& eventName) {
+    animEvents->erase(std::to_string(viewTag) + ":" + eventName);
+  };
+
   nativeAnim->addMethod("startOperationBatch", [animBatchDepth](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
     ++(*animBatchDepth);
     return jsi::Value::undefined();
@@ -555,169 +659,239 @@ void NativeModuleRegistry::registerCoreModules() {
     if (*animBatchDepth > 0) --(*animBatchDepth);
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("createAnimatedNode", [animNodes](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 2 && args[0].isNumber() && args[1].isObject()) {
-      int tag = static_cast<int>(args[0].getNumber());
-      jsi::Object cfg = args[1].getObject(rt);
-      AnimNode n;
-      if (cfg.hasProperty(rt, "type") && cfg.getProperty(rt, "type").isString()) {
-        n.type = cfg.getProperty(rt, "type").asString(rt).utf8(rt);
-      }
-      if (cfg.hasProperty(rt, "value") && cfg.getProperty(rt, "value").isNumber()) {
-        n.value = cfg.getProperty(rt, "value").getNumber();
-      }
-      if (cfg.hasProperty(rt, "offset") && cfg.getProperty(rt, "offset").isNumber()) {
-        n.offset = cfg.getProperty(rt, "offset").getNumber();
-      }
-      (*animNodes)[tag] = std::move(n);
-    }
+  nativeAnim->addMethod("createAnimatedNode", [opCreateAnimatedNode](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber()) opCreateAnimatedNode(rt, static_cast<int>(args[0].getNumber()), args[1]);
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("updateAnimatedNodeConfig", [animNodes](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 2 && args[0].isNumber() && args[1].isObject()) {
-      int tag = static_cast<int>(args[0].getNumber());
-      jsi::Object cfg = args[1].getObject(rt);
-      auto& n = (*animNodes)[tag];
-      if (cfg.hasProperty(rt, "value") && cfg.getProperty(rt, "value").isNumber()) {
-        n.value = cfg.getProperty(rt, "value").getNumber();
-      }
-    }
+  nativeAnim->addMethod("updateAnimatedNodeConfig", [opUpdateAnimatedNodeConfig](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber()) opUpdateAnimatedNodeConfig(rt, static_cast<int>(args[0].getNumber()), args[1]);
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("getValue", [animNodes](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 2 && args[0].isNumber() && args[1].isObject() && args[1].getObject(rt).isFunction(rt)) {
-      int tag = static_cast<int>(args[0].getNumber());
-      auto it = animNodes->find(tag);
-      double v = (it != animNodes->end()) ? (it->second.value + it->second.offset) : 0.0;
-      args[1].getObject(rt).asFunction(rt).call(rt, jsi::Value(v));
-    }
+  nativeAnim->addMethod("getValue", [opGetValue](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 2 && args[0].isNumber()) opGetValue(rt, static_cast<int>(args[0].getNumber()), args[1]);
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("startListeningToAnimatedNodeValue", [animListening](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) animListening->insert(static_cast<int>(args[0].getNumber()));
+  nativeAnim->addMethod("startListeningToAnimatedNodeValue", [opStartListening](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) opStartListening(static_cast<int>(args[0].getNumber()));
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("stopListeningToAnimatedNodeValue", [animListening](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) animListening->erase(static_cast<int>(args[0].getNumber()));
+  nativeAnim->addMethod("stopListeningToAnimatedNodeValue", [opStopListening](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) opStopListening(static_cast<int>(args[0].getNumber()));
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("connectAnimatedNodes", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+  nativeAnim->addMethod("connectAnimatedNodes", [opConnectNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
-      (*animNodes)[static_cast<int>(args[0].getNumber())].children.push_back(static_cast<int>(args[1].getNumber()));
+      opConnectNodes(static_cast<int>(args[0].getNumber()), static_cast<int>(args[1].getNumber()));
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("disconnectAnimatedNodes", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+  nativeAnim->addMethod("disconnectAnimatedNodes", [opDisconnectNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
-      auto it = animNodes->find(static_cast<int>(args[0].getNumber()));
-      if (it != animNodes->end()) {
-        int child = static_cast<int>(args[1].getNumber());
-        auto& c = it->second.children;
-        c.erase(std::remove(c.begin(), c.end(), child), c.end());
-      }
+      opDisconnectNodes(static_cast<int>(args[0].getNumber()), static_cast<int>(args[1].getNumber()));
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("startAnimatingNode", [animNodes, animActiveIds](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 3 && args[0].isNumber() && args[1].isNumber() && args[2].isObject()) {
-      int animId = static_cast<int>(args[0].getNumber());
-      int nodeTag = static_cast<int>(args[1].getNumber());
-      (*animActiveIds)[animId] = nodeTag;
-      jsi::Object cfg = args[2].getObject(rt);
-      if (cfg.hasProperty(rt, "toValue") && cfg.getProperty(rt, "toValue").isNumber()) {
-        (*animNodes)[nodeTag].value = cfg.getProperty(rt, "toValue").getNumber();
-      }
-      animActiveIds->erase(animId);
-    }
-    if (count >= 4 && args[3].isObject() && args[3].getObject(rt).isFunction(rt)) {
-      jsi::Object res(rt);
-      res.setProperty(rt, "finished", true);
-      args[3].getObject(rt).asFunction(rt).call(rt, std::move(res));
+  nativeAnim->addMethod("startAnimatingNode", [opStartAnimating](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 3 && args[0].isNumber() && args[1].isNumber()) {
+      opStartAnimating(rt, static_cast<int>(args[0].getNumber()), static_cast<int>(args[1].getNumber()),
+                       args[2], count >= 4 ? &args[3] : nullptr);
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("stopAnimation", [animActiveIds](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) {
-      animActiveIds->erase(static_cast<int>(args[0].getNumber()));
-    }
+  nativeAnim->addMethod("stopAnimation", [opStopAnimation](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) opStopAnimation(static_cast<int>(args[0].getNumber()));
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("setAnimatedNodeValue", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+  nativeAnim->addMethod("setAnimatedNodeValue", [opSetValue](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
-      (*animNodes)[static_cast<int>(args[0].getNumber())].value = args[1].getNumber();
+      opSetValue(static_cast<int>(args[0].getNumber()), args[1].getNumber());
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("setAnimatedNodeOffset", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+  nativeAnim->addMethod("setAnimatedNodeOffset", [opSetOffset](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
-      (*animNodes)[static_cast<int>(args[0].getNumber())].offset = args[1].getNumber();
+      opSetOffset(static_cast<int>(args[0].getNumber()), args[1].getNumber());
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("flattenAnimatedNodeOffset", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) {
-      auto& n = (*animNodes)[static_cast<int>(args[0].getNumber())];
-      n.value += n.offset;
-      n.offset = 0.0;
-    }
+  nativeAnim->addMethod("flattenAnimatedNodeOffset", [opFlattenOffset](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) opFlattenOffset(static_cast<int>(args[0].getNumber()));
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("extractAnimatedNodeOffset", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) {
-      auto& n = (*animNodes)[static_cast<int>(args[0].getNumber())];
-      n.offset += n.value;
-      n.value = 0.0;
-    }
+  nativeAnim->addMethod("extractAnimatedNodeOffset", [opExtractOffset](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) opExtractOffset(static_cast<int>(args[0].getNumber()));
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("connectAnimatedNodeToView", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+  nativeAnim->addMethod("connectAnimatedNodeToView", [opConnectToView](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
-      (*animNodes)[static_cast<int>(args[0].getNumber())].views.push_back(static_cast<int>(args[1].getNumber()));
+      opConnectToView(static_cast<int>(args[0].getNumber()), static_cast<int>(args[1].getNumber()));
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("disconnectAnimatedNodeFromView", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+  nativeAnim->addMethod("disconnectAnimatedNodeFromView", [opDisconnectFromView](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 2 && args[0].isNumber() && args[1].isNumber()) {
-      auto it = animNodes->find(static_cast<int>(args[0].getNumber()));
-      if (it != animNodes->end()) {
-        int viewTag = static_cast<int>(args[1].getNumber());
-        auto& v = it->second.views;
-        v.erase(std::remove(v.begin(), v.end(), viewTag), v.end());
-      }
+      opDisconnectFromView(static_cast<int>(args[0].getNumber()), static_cast<int>(args[1].getNumber()));
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("restoreDefaultValues", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) {
-      animNodes->erase(static_cast<int>(args[0].getNumber()));
+  nativeAnim->addMethod("restoreDefaultValues", [opRestoreDefaultValues](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) opRestoreDefaultValues(static_cast<int>(args[0].getNumber()));
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("dropAnimatedNode", [opDropNode](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) opDropNode(static_cast<int>(args[0].getNumber()));
+    return jsi::Value::undefined();
+  });
+  nativeAnim->addMethod("addAnimatedEventToView", [opAddEvent](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 3 && args[0].isNumber() && args[1].isString()) {
+      opAddEvent(rt, static_cast<int>(args[0].getNumber()), args[1].asString(rt).utf8(rt), args[2]);
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("dropAnimatedNode", [animNodes](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 1 && args[0].isNumber()) {
-      animNodes->erase(static_cast<int>(args[0].getNumber()));
-    }
-    return jsi::Value::undefined();
-  });
-  nativeAnim->addMethod("addAnimatedEventToView", [animEvents](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    if (count >= 3 && args[0].isNumber() && args[1].isString() && args[2].isObject()) {
-      std::string key = std::to_string(static_cast<int>(args[0].getNumber())) + ":" + args[1].asString(rt).utf8(rt);
-      auto mapping = args[2].getObject(rt);
-      int nodeTag = (mapping.hasProperty(rt, "animatedValueTag") && mapping.getProperty(rt, "animatedValueTag").isNumber())
-          ? static_cast<int>(mapping.getProperty(rt, "animatedValueTag").getNumber()) : 0;
-      (*animEvents)[key] = nodeTag;
-    }
-    return jsi::Value::undefined();
-  });
-  nativeAnim->addMethod("removeAnimatedEventFromView", [animEvents](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+  nativeAnim->addMethod("removeAnimatedEventFromView", [opRemoveEvent](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 2 && args[0].isNumber() && args[1].isString()) {
-      std::string key = std::to_string(static_cast<int>(args[0].getNumber())) + ":" + args[1].asString(rt).utf8(rt);
-      animEvents->erase(key);
+      opRemoveEvent(static_cast<int>(args[0].getNumber()), args[1].asString(rt).utf8(rt));
     }
     return jsi::Value::undefined();
   });
-  nativeAnim->addMethod("queueAndExecuteBatchedOperations", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    state_.recordNoop("NativeAnimatedModule", "queueAndExecuteBatchedOperations", "Batched animated opcode stream not decoded on host");
+  nativeAnim->addMethod("queueAndExecuteBatchedOperations",
+      [opCreateAnimatedNode, opUpdateAnimatedNodeConfig, opGetValue, opStartListening, opStopListening,
+       opConnectNodes, opDisconnectNodes, opStartAnimating, opStopAnimation, opSetValue, opSetOffset,
+       opFlattenOffset, opExtractOffset, opConnectToView, opDisconnectFromView, opRestoreDefaultValues,
+       opDropNode, opAddEvent, opRemoveEvent](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count < 1 || !args[0].isObject() || !args[0].asObject(rt).isArray(rt)) {
+      return jsi::Value::undefined();
+    }
+    jsi::Array ops = args[0].asObject(rt).asArray(rt);
+    size_t len = ops.size(rt);
+    size_t i = 0;
+    auto nextVal = [&]() -> jsi::Value {
+      return (i < len) ? ops.getValueAtIndex(rt, i++) : jsi::Value::undefined();
+    };
+    auto nextInt = [&]() -> int {
+      auto v = nextVal();
+      return v.isNumber() ? static_cast<int>(v.getNumber()) : 0;
+    };
+    auto nextNum = [&]() -> double {
+      auto v = nextVal();
+      return v.isNumber() ? v.getNumber() : 0.0;
+    };
+    auto nextStr = [&]() -> std::string {
+      auto v = nextVal();
+      return v.isString() ? v.asString(rt).utf8(rt) : "";
+    };
+    // React Native NativeAnimatedModule.java BatchExecutionOpCodes (1..21)
+    while (i < len) {
+      int opcode = nextInt();
+      switch (opcode) {
+        case 1: {  // OP_CODE_CREATE_ANIMATED_NODE(tag, config)
+          int tag = nextInt();
+          auto cfg = nextVal();
+          opCreateAnimatedNode(rt, tag, cfg);
+          break;
+        }
+        case 2: {  // OP_CODE_UPDATE_ANIMATED_NODE_CONFIG(tag, config)
+          int tag = nextInt();
+          auto cfg = nextVal();
+          opUpdateAnimatedNodeConfig(rt, tag, cfg);
+          break;
+        }
+        case 3: {  // OP_CODE_GET_VALUE(tag, callback)
+          int tag = nextInt();
+          auto cb = nextVal();
+          opGetValue(rt, tag, cb);
+          break;
+        }
+        case 4:  // OP_CODE_START_LISTENING_TO_ANIMATED_NODE_VALUE(tag)
+          opStartListening(nextInt());
+          break;
+        case 5:  // OP_CODE_STOP_LISTENING_TO_ANIMATED_NODE_VALUE(tag)
+          opStopListening(nextInt());
+          break;
+        case 6: {  // OP_CODE_CONNECT_ANIMATED_NODES(parentTag, childTag)
+          int p = nextInt();
+          int c = nextInt();
+          opConnectNodes(p, c);
+          break;
+        }
+        case 7: {  // OP_CODE_DISCONNECT_ANIMATED_NODES(parentTag, childTag)
+          int p = nextInt();
+          int c = nextInt();
+          opDisconnectNodes(p, c);
+          break;
+        }
+        case 8: {  // OP_CODE_START_ANIMATING_NODE(animId, nodeTag, config, endCallback)
+          int animId = nextInt();
+          int nodeTag = nextInt();
+          auto cfg = nextVal();
+          auto cb = nextVal();
+          opStartAnimating(rt, animId, nodeTag, cfg, &cb);
+          break;
+        }
+        case 9:  // OP_CODE_STOP_ANIMATION(animId)
+          opStopAnimation(nextInt());
+          break;
+        case 10: {  // OP_CODE_SET_ANIMATED_NODE_VALUE(tag, value)
+          int tag = nextInt();
+          double v = nextNum();
+          opSetValue(tag, v);
+          break;
+        }
+        case 11: {  // OP_CODE_SET_ANIMATED_NODE_OFFSET(tag, offset)
+          int tag = nextInt();
+          double v = nextNum();
+          opSetOffset(tag, v);
+          break;
+        }
+        case 12:  // OP_CODE_FLATTEN_ANIMATED_NODE_OFFSET(tag)
+          opFlattenOffset(nextInt());
+          break;
+        case 13:  // OP_CODE_EXTRACT_ANIMATED_NODE_OFFSET(tag)
+          opExtractOffset(nextInt());
+          break;
+        case 14: {  // OP_CODE_CONNECT_ANIMATED_NODE_TO_VIEW(nodeTag, viewTag)
+          int nt = nextInt();
+          int vt = nextInt();
+          opConnectToView(nt, vt);
+          break;
+        }
+        case 15: {  // OP_CODE_DISCONNECT_ANIMATED_NODE_FROM_VIEW(nodeTag, viewTag)
+          int nt = nextInt();
+          int vt = nextInt();
+          opDisconnectFromView(nt, vt);
+          break;
+        }
+        case 16:  // OP_CODE_RESTORE_DEFAULT_VALUES(tag)
+          opRestoreDefaultValues(nextInt());
+          break;
+        case 17:  // OP_CODE_DROP_ANIMATED_NODE(tag)
+          opDropNode(nextInt());
+          break;
+        case 18: {  // OP_CODE_ADD_ANIMATED_EVENT_TO_VIEW(viewTag, eventName, mapping)
+          int vt = nextInt();
+          std::string evName = nextStr();
+          auto mapping = nextVal();
+          opAddEvent(rt, vt, evName, mapping);
+          break;
+        }
+        case 19: {  // OP_CODE_REMOVE_ANIMATED_EVENT_FROM_VIEW(viewTag, eventName, animatedNodeTag)
+          int vt = nextInt();
+          std::string evName = nextStr();
+          (void)nextInt();
+          opRemoveEvent(vt, evName);
+          break;
+        }
+        case 20:  // OP_CODE_ADD_LISTENER(eventName)
+          (void)nextStr();
+          break;
+        case 21:  // OP_CODE_REMOVE_LISTENERS(count)
+          (void)nextInt();
+          break;
+        default:
+          i = len;  // unknown opcode: stop decoding to avoid desyncing stream
+          break;
+      }
+    }
     return jsi::Value::undefined();
   });
   nativeAnim->addEventEmitterMethods();

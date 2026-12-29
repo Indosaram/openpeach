@@ -237,10 +237,6 @@ struct HostState {
   std::string systemUiBackgroundColor;
   int focusedInputTag = -1;
   bool keyboardVisible = false;
-  bool keyboardTranslucent = false;
-  int accessibilityFocusTag = -1;
-  int jsResponderTag = -1;
-  bool jsResponderBlockNative = false;
 
   // Execution phase tracking for honest levels
   bool inRunApplication = false;

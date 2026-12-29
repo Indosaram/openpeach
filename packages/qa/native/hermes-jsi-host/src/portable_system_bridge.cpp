@@ -145,6 +145,11 @@ class PortableUnavailableBoundary final : public MacSystemBoundary {
     return "NONE";
   }
 
+  bool setKeepScreenOn(bool on) override {
+    recordCall("setKeepScreenOn", on ? "true" : "false", "unavailable:non-macos");
+    return false;
+  }
+
   HapticsResult performHaptic(const std::string& style) override {
     recordCall("performHaptic", style, "unsupported:non-macos");
     return {false, false};

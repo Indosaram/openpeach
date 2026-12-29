@@ -401,11 +401,21 @@ jsi::Value FabricUIManagerHostObject::get(jsi::Runtime& rt, const jsi::PropNameI
         [st, method](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) -> jsi::Value {
           st->logUi("Fabric", method, count > 0 ? jsValueSummary(rt, args[0]) : "");
           if (count >= 2 && args[1].isObject() && args[1].getObject(rt).isFunction(rt)) {
+            int targetTag = -1;
+            if (args[0].isNumber()) {
+              targetTag = static_cast<int>(args[0].getNumber());
+            } else if (args[0].isObject() && args[0].getObject(rt).isHostObject<ShadowNodeHostObject>(rt)) {
+              targetTag = args[0].getObject(rt).getHostObject<ShadowNodeHostObject>(rt)->reactTag;
+            }
+            double fx = 0.0, fy = 0.0, fw = st->config.width, fh = st->config.height;
+            if (targetTag >= 0) {
+              computeShadowNodeWindowFrame(*st, targetTag, fx, fy, fw, fh);
+            }
             auto cb = args[1].getObject(rt).asFunction(rt);
             if (method == "measure") {
-              cb.call(rt, 0.0, 0.0, st->config.width, st->config.height, 0.0, 0.0);
+              cb.call(rt, fx, fy, fw, fh, fx, fy);
             } else {
-              cb.call(rt, 0.0, 0.0, st->config.width, st->config.height);
+              cb.call(rt, fx, fy, fw, fh);
             }
           }
           return jsi::Value::undefined();
@@ -786,6 +796,157 @@ jsi::Object makeViewManagerConfig(jsi::Runtime& rt, const std::string& viewName)
   cfg.setProperty(rt, "directEventTypes", buildDirectEventTypes(rt));
   cfg.setProperty(rt, "bubblingEventTypes", buildBubblingEventTypes(rt));
   return cfg;
+}
+
+namespace {
+
+bool extractJsonNumber(const std::string& json, const char* key, double& outVal) {
+  std::string needle = std::string("\"") + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return false;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+  if (pos >= json.size()) return false;
+  char c = json[pos];
+  if (c != '-' && (c < '0' || c > '9')) return false;
+  char* endPtr = nullptr;
+  double v = std::strtod(json.c_str() + pos, &endPtr);
+  if (endPtr == json.c_str() + pos) return false;
+  outVal = v;
+  return true;
+}
+
+bool extractJsonString(const std::string& json, const char* key, std::string& outVal) {
+  std::string needle = std::string("\"") + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return false;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return false;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+  if (pos >= json.size() || json[pos] != '"') return false;
+  ++pos;
+  size_t end = json.find('"', pos);
+  if (end == std::string::npos) return false;
+  outVal = json.substr(pos, end - pos);
+  return true;
+}
+
+double resolveEdge(const std::string& json, const char* exact, const char* axis, const char* all) {
+  double v = 0.0;
+  if (extractJsonNumber(json, exact, v)) return v;
+  if (axis && extractJsonNumber(json, axis, v)) return v;
+  if (all && extractJsonNumber(json, all, v)) return v;
+  return 0.0;
+}
+
+bool findFrameInSubtree(const std::shared_ptr<ShadowNodeHostObject>& node,
+                        int targetTag,
+                        double x,
+                        double y,
+                        double availW,
+                        double availH,
+                        double& outX,
+                        double& outY,
+                        double& outW,
+                        double& outH) {
+  if (!node) return false;
+  const std::string& pj = node->propsJson;
+  double mt = resolveEdge(pj, "marginTop", "marginVertical", "margin");
+  double mb = resolveEdge(pj, "marginBottom", "marginVertical", "margin");
+  double ml = resolveEdge(pj, "marginLeft", "marginHorizontal", "margin");
+  double mr = resolveEdge(pj, "marginRight", "marginHorizontal", "margin");
+  double pt = resolveEdge(pj, "paddingTop", "paddingVertical", "padding");
+  double pb = resolveEdge(pj, "paddingBottom", "paddingVertical", "padding");
+  double pl = resolveEdge(pj, "paddingLeft", "paddingHorizontal", "padding");
+  double pr = resolveEdge(pj, "paddingRight", "paddingHorizontal", "padding");
+
+  double nodeX = x + ml;
+  double nodeY = y + mt;
+  std::string posStr;
+  if (extractJsonString(pj, "position", posStr) && posStr == "absolute") {
+    double t = 0.0, l = 0.0;
+    if (extractJsonNumber(pj, "left", l)) nodeX = x + l + ml;
+    if (extractJsonNumber(pj, "top", t)) nodeY = y + t + mt;
+  }
+
+  double w = std::max(0.0, availW - ml - mr);
+  double h = std::max(0.0, availH - mt - mb);
+  double explicitW = 0.0, explicitH = 0.0;
+  if (extractJsonNumber(pj, "width", explicitW)) w = explicitW;
+  if (extractJsonNumber(pj, "height", explicitH)) h = explicitH;
+
+  if (node->reactTag == targetTag) {
+    outX = nodeX;
+    outY = nodeY;
+    outW = w;
+    outH = h;
+    return true;
+  }
+
+  std::string dir;
+  bool isRow = extractJsonString(pj, "flexDirection", dir) && dir == "row";
+  double gap = 0.0;
+  extractJsonNumber(pj, "gap", gap);
+
+  double curX = nodeX + pl;
+  double curY = nodeY + pt;
+  double innerW = std::max(0.0, w - pl - pr);
+  double innerH = std::max(0.0, h - pt - pb);
+
+  for (size_t i = 0; i < node->children.size(); ++i) {
+    const auto& ch = node->children[i];
+    if (!ch) continue;
+    std::string cPos;
+    bool cAbs = extractJsonString(ch->propsJson, "position", cPos) && cPos == "absolute";
+    double cx = cAbs ? nodeX : curX;
+    double cy = cAbs ? nodeY : curY;
+    double cw = cAbs ? w : (isRow ? std::max(0.0, nodeX + w - pr - curX) : innerW);
+    double chAvail = cAbs ? h : (isRow ? innerH : std::max(0.0, nodeY + h - pb - curY));
+
+    if (findFrameInSubtree(ch, targetTag, cx, cy, cw, chAvail, outX, outY, outW, outH)) {
+      return true;
+    }
+
+    if (!cAbs) {
+      double childW = 0.0, childH = 0.0;
+      double cml = resolveEdge(ch->propsJson, "marginLeft", "marginHorizontal", "margin");
+      double cmr = resolveEdge(ch->propsJson, "marginRight", "marginHorizontal", "margin");
+      double cmt = resolveEdge(ch->propsJson, "marginTop", "marginVertical", "margin");
+      double cmb = resolveEdge(ch->propsJson, "marginBottom", "marginVertical", "margin");
+      if (isRow) {
+        if (extractJsonNumber(ch->propsJson, "width", childW)) {
+          curX += cml + childW + cmr + gap;
+        }
+      } else {
+        if (extractJsonNumber(ch->propsJson, "height", childH)) {
+          curY += cmt + childH + cmb + gap;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+bool computeShadowNodeWindowFrame(const HostState& state,
+                                  int targetTag,
+                                  double& outX,
+                                  double& outY,
+                                  double& outW,
+                                  double& outH) {
+  for (const auto& kv : state.committedRoots) {
+    for (const auto& root : kv.second) {
+      if (findFrameInSubtree(root, targetTag, 0.0, 0.0, state.config.width, state.config.height,
+                             outX, outY, outW, outH)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 } // namespace openpeach

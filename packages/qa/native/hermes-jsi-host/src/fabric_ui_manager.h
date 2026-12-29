@@ -50,6 +50,12 @@ bool dispatchPendingFabricEvents(jsi::Runtime& rt, HostState& state);
 void runInteractionScript(jsi::Runtime& rt, HostState& state, const std::string& scriptPath);
 std::string serializeCommittedTreeJson(const HostState& state, int rootTag = 1);
 size_t countCommittedTreeNodes(const HostState& state, int rootTag = 1);
+bool computeShadowNodeWindowFrame(const HostState& state,
+                                  int targetTag,
+                                  double& outX,
+                                  double& outY,
+                                  double& outW,
+                                  double& outH);
 void clearShadowTreeHandles(HostState& state);
 
 } // namespace openpeach

@@ -107,6 +107,7 @@ if(APPLE)
     "-framework CoreGraphics"
     "-framework Foundation"
     "-framework ImageIO"
+    "-framework IOKit"
     "-framework UniformTypeIdentifiers"
     "-framework UserNotifications"
     "-framework WebKit"

@@ -123,6 +123,7 @@ class MacSystemBoundary {
   virtual bool setSpeakerphoneOn(bool on) = 0;
   virtual bool setMicrophoneMute(bool muted) = 0;
   virtual std::string chooseAudioRoute(const std::string& route) = 0;
+  virtual bool setKeepScreenOn(bool on) = 0;
 
   // ExpoHaptics (NSHapticFeedbackManager)
   virtual HapticsResult performHaptic(const std::string& style) = 0;
