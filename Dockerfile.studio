@@ -1,0 +1,44 @@
+# OpenPeach "Develop iOS in iOS" Studio — Cross-Platform Docker Image (Windows / Linux / Cloud)
+# Runs Swift 6 + SwiftWasm SDK + Bun with zero macOS / Xcode dependency.
+
+FROM swift:6.1-noble
+
+ARG SWIFT_WASM_SDK_URL=""
+ARG BUN_VERSION="latest"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    BUN_INSTALL=/root/.bun \
+    PATH="/root/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    OPENPEACH_SWIFTWASM_CACHE_DIR=/cache/swiftwasm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    unzip \
+    ca-certificates \
+    git \
+    binaryen \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Bun
+RUN curl -fsSL https://bun.sh/install | bash
+
+# Optionally install the Swift WebAssembly SDK at build time if SWIFT_WASM_SDK_URL is provided
+RUN if [ -n "$SWIFT_WASM_SDK_URL" ]; then \
+      swift sdk install "$SWIFT_WASM_SDK_URL"; \
+    fi
+
+WORKDIR /app
+COPY package.json bun.lock* ./
+COPY packages ./packages
+COPY swift ./swift
+COPY scripts ./scripts
+COPY examples ./examples
+
+RUN bun install --frozen-lockfile || bun install
+RUN bun run build:cli
+RUN mkdir -p /cache/swiftwasm
+
+EXPOSE 4173
+
+# Default: launch Powderline Snowboarding Studio bound to 0.0.0.0 for iPhone LAN access
+CMD ["bun", "run", "packages/cli/src/cli.ts", "studio", "examples/powderline-game", "--host", "0.0.0.0", "--port", "4173"]

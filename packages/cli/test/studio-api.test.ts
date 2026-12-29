@@ -10,6 +10,7 @@ import {
   buildLanUrl,
   detectLanIpv4,
   handleStudioApiRequest,
+  renderQrSvg,
   renderTerminalQr,
   resolveLlmProvider,
 } from '../src/studio-server.ts';
@@ -724,5 +725,226 @@ describe('handleStudioApiRequest REST API integration', () => {
     // Original file must be rolled back on disk and undo stack untouched
     expect(session.readFile('Tricks.swift')).toBe('let backflipPoints: Int = 500\n');
     expect(session.canUndo).toBe(false);
+  });
+
+  test('executes multi-step autonomous coding agent loop (search_code -> read_file -> write_file -> build_and_check fail -> write_file fix -> build_and_check ok -> reply) and supports 1-tap undo', async () => {
+    const originalTricks = 'import Foundation\nlet backflipPoints: Int = 500\n';
+    const projectDir = makeTempProject({
+      'Tricks.swift': originalTricks,
+      'ContentView.swift': 'import SwiftUI\nstruct ContentView: View { var body: some View { Text("Ski") } }\n',
+    });
+    const session = new StudioSession(projectDir);
+
+    const seenBodies: string[] = [];
+    let stepCall = 0;
+    const mockFetch: typeof fetch = (async (_url: unknown, init?: RequestInit) => {
+      stepCall += 1;
+      const bodyStr = String(init?.body ?? '');
+      seenBodies.push(bodyStr);
+
+      let content: string;
+      if (stepCall === 1) {
+        content = JSON.stringify({
+          thought: 'Find where backflipPoints is defined.',
+          tool: 'search_code',
+          args: { query: 'backflipPoints' },
+        });
+      } else if (stepCall === 2) {
+        content = JSON.stringify({
+          thought: 'Read Tricks.swift to inspect exact types.',
+          tool: 'read_file',
+          args: { path: 'Tricks.swift' },
+        });
+      } else if (stepCall === 3) {
+        content = JSON.stringify({
+          thought: 'Write initial edit (intentionally introduces type error).',
+          tool: 'write_file',
+          args: { path: 'Tricks.swift', content: 'import Foundation\nlet backflipPoints: Int = "oops"\n' },
+        });
+      } else if (stepCall === 4) {
+        content = JSON.stringify({
+          thought: 'Verify build with SwiftWasm compiler.',
+          tool: 'build_and_check',
+          args: {},
+        });
+      } else if (stepCall === 5) {
+        content = JSON.stringify({
+          thought: 'Fix type mismatch reported by build_and_check.',
+          tool: 'write_file',
+          args: { path: 'Tricks.swift', content: 'import Foundation\nlet backflipPoints: Int = 2500\n' },
+        });
+      } else if (stepCall === 6) {
+        content = JSON.stringify({
+          thought: 'Re-run build_and_check to confirm clean compile.',
+          tool: 'build_and_check',
+          args: {},
+        });
+      } else {
+        content = JSON.stringify({
+          reply: 'Updated backflipPoints to 2500 and verified a clean build.',
+          edits: [],
+        });
+      }
+
+      return new Response(
+        JSON.stringify({
+          content: [{ type: 'text', text: content }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    let rebuildCalls = 0;
+    const result = await session.chat({
+      message: 'Boost backflipPoints to 2500 and verify the build',
+      providerConfig: { provider: 'anthropic', apiKey: 'sk-ant-agent-test' },
+      fetchFn: mockFetch,
+      rebuild: async () => {
+        rebuildCalls += 1;
+        const src = session.readFile('Tricks.swift');
+        if (src.includes('"oops"')) {
+          throw new Error('Tricks.swift:2:27: error: cannot convert value of type String to specified type Int');
+        }
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.mode).toBe('chat');
+    expect(result.provider).toBe('anthropic');
+    expect(result.edits).toEqual(['Tricks.swift']);
+    expect(result.repaired).toBe(true);
+    expect(result.agentSteps.length).toBe(6);
+    expect(result.agentSteps.length).toBeGreaterThanOrEqual(4);
+    expect(result.agentSteps.map((s) => s.tool)).toEqual([
+      'search_code',
+      'read_file',
+      'write_file',
+      'build_and_check',
+      'write_file',
+      'build_and_check',
+    ]);
+    expect(result.agentSteps[3]!.ok).toBe(false);
+    expect(result.agentSteps[5]!.ok).toBe(true);
+    expect(rebuildCalls).toBe(2);
+    expect(seenBodies[4]).toContain('cannot convert value of type String to specified type Int');
+    expect(session.readFile('Tricks.swift')).toBe('import Foundation\nlet backflipPoints: Int = 2500\n');
+
+    // 1-tap undo restores original file from before the multi-step agent turn
+    const undone = session.undo();
+    expect(undone.ok).toBe(true);
+    expect(session.readFile('Tricks.swift')).toBe(originalTricks);
+  });
+
+  test('supports native OpenAI tool_calls, enforces confinement on write_file/delete_file, and rolls back on mid-loop failure', async () => {
+    const projectDir = makeTempProject({
+      'ContentView.swift': 'let v = 1\n',
+      'Legacy.swift': 'let old = true\n',
+    });
+    const session = new StudioSession(projectDir);
+
+    let callIdx = 0;
+    const mockFetch: typeof fetch = (async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: null,
+                  tool_calls: [
+                    { id: 'tc_1', type: 'function', function: { name: 'list_files', arguments: '{}' } },
+                    {
+                      id: 'tc_2',
+                      type: 'function',
+                      function: { name: 'write_file', arguments: JSON.stringify({ path: 'Package.swift', content: '// blocked' }) },
+                    },
+                    {
+                      id: 'tc_3',
+                      type: 'function',
+                      function: { name: 'delete_file', arguments: JSON.stringify({ path: 'Legacy.swift' }) },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  reply: 'Removed Legacy.swift.',
+                  edits: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+
+    const result = await session.chat({
+      message: 'Clean up Legacy.swift',
+      providerConfig: { provider: 'openai', apiKey: 'sk-openai-tools-test' },
+      fetchFn: mockFetch,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.agentSteps.map((s) => s.tool)).toEqual(['list_files', 'write_file', 'delete_file']);
+    expect(result.agentSteps[1]!.ok).toBe(false); // Package.swift blocked
+    expect(result.agentSteps[2]!.ok).toBe(true);
+    expect(session.listFiles()).toEqual(['ContentView.swift']);
+
+    // Undo restores deleted Legacy.swift
+    session.undo();
+    expect(session.listFiles()).toEqual(['ContentView.swift', 'Legacy.swift']);
+    expect(session.readFile('Legacy.swift')).toBe('let old = true\n');
+  });
+
+  test('serves scannable SVG QR code at GET /api/studio/qr.svg and rejects arbitrary open QR relay text', async () => {
+    const projectDir = makeTempProject({ 'ContentView.swift': 'let x = 1\n' });
+    const session = new StudioSession(projectDir);
+    const lanUrl = 'http://192.168.1.42:4173';
+
+    const directSvg = renderQrSvg(lanUrl);
+    expect(directSvg.startsWith('<svg ')).toBe(true);
+    expect(directSvg).toContain('</svg>');
+
+    const qrRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/qr.svg'),
+      '/api/studio/qr.svg',
+      session,
+      { getLanUrl: () => lanUrl }
+    );
+    expect(qrRes!.status).toBe(200);
+    expect(qrRes!.headers.get('content-type')).toContain('image/svg+xml');
+    const svgBody = await qrRes!.text();
+    expect(svgBody.startsWith('<svg ')).toBe(true);
+    expect(svgBody).toContain('<path ');
+    expect(svgBody).toContain('</svg>');
+
+    // Explicit ?text matching lanUrl or origin is allowed
+    const allowedTextRes = await handleStudioApiRequest(
+      new Request(`http://localhost:4173/api/studio/qr.svg?text=${encodeURIComponent(lanUrl)}`),
+      '/api/studio/qr.svg',
+      session,
+      { getLanUrl: () => lanUrl }
+    );
+    expect(allowedTextRes!.status).toBe(200);
+
+    // Arbitrary external ?text is rejected with 400 (no open QR relay)
+    const blockedTextRes = await handleStudioApiRequest(
+      new Request('http://localhost:4173/api/studio/qr.svg?text=https%3A%2F%2Fevil.example'),
+      '/api/studio/qr.svg',
+      session,
+      { getLanUrl: () => lanUrl }
+    );
+    expect(blockedTextRes!.status).toBe(400);
   });
 });

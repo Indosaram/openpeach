@@ -56,6 +56,14 @@ export interface StudioChatApiMessage {
   content: string;
 }
 
+export interface StudioAgentStep {
+  step: number;
+  tool: string;
+  summary: string;
+  ok: boolean;
+  durationMs?: number;
+}
+
 export interface StudioChatEntry {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -65,11 +73,14 @@ export interface StudioChatEntry {
   repaired?: boolean;
   repairAttempts?: number;
   rolledBack?: boolean;
+  agentSteps?: StudioAgentStep[];
   mode?: 'chat' | 'no-api-key' | 'compile-error' | 'quick-mod' | 'undo' | 'new-game' | 'code-save';
   error?: string;
   provider?: string;
   timestampMs: number;
 }
+
+export type StudioChatMessage = StudioChatEntry;
 
 export interface StudioStatusResponse {
   ok: boolean;
@@ -93,6 +104,7 @@ export interface StudioUiState {
   takeOverMode: boolean;
   activeTab: StudioTab;
   settingsOpen: boolean;
+  qrOpen: boolean;
   appName: string;
   device: string;
   lanUrl: string | null;
@@ -304,6 +316,7 @@ export class StudioUiController {
       takeOverMode: false,
       activeTab: 'chat',
       settingsOpen: false,
+      qrOpen: false,
       appName: 'iOS Studio',
       device: 'iphone-17-pro',
       lanUrl: null,
@@ -400,6 +413,15 @@ export class StudioUiController {
 
   toggleSettingsOpen(): void {
     this.setSettingsOpen(!this.state.settingsOpen);
+  }
+
+  setQrOpen(open: boolean): void {
+    if (this.state.qrOpen === open) return;
+    this.setState({ qrOpen: open });
+  }
+
+  toggleQrOpen(): void {
+    this.setQrOpen(!this.state.qrOpen);
   }
 
   setBuildStatus(status: StudioBuildStatus, label?: string): void {
@@ -721,6 +743,7 @@ export class StudioUiController {
         repaired?: boolean;
         repairAttempts?: number;
         rolledBack?: boolean;
+        agentSteps?: StudioAgentStep[];
         error?: string;
         suggestedMods?: StudioQuickMod[];
         canUndo?: boolean;
@@ -728,6 +751,19 @@ export class StudioUiController {
       };
       const durationMs = Math.max(1, this.now() - startedAt);
       const edits = Array.isArray(data.edits) ? data.edits : [];
+      const agentSteps: StudioAgentStep[] | undefined = Array.isArray(data.agentSteps)
+        ? data.agentSteps
+            .filter((s): s is StudioAgentStep => Boolean(s && typeof s === 'object' && typeof s.tool === 'string'))
+            .map((s, idx) => ({
+              step: typeof s.step === 'number' && Number.isFinite(s.step) ? s.step : idx + 1,
+              tool: String(s.tool),
+              summary: typeof s.summary === 'string' ? s.summary : '',
+              ok: Boolean(s.ok),
+              ...(typeof s.durationMs === 'number' && Number.isFinite(s.durationMs)
+                ? { durationMs: s.durationMs }
+                : {}),
+            }))
+        : undefined;
       const ok = Boolean(data.ok);
 
       this.setState({
@@ -752,6 +788,7 @@ export class StudioUiController {
         repaired: Boolean(data.repaired),
         repairAttempts: typeof data.repairAttempts === 'number' ? data.repairAttempts : 0,
         rolledBack: Boolean(data.rolledBack),
+        ...(agentSteps && agentSteps.length > 0 ? { agentSteps } : {}),
         mode: data.mode || 'chat',
         error: data.error,
         provider: data.provider,
@@ -1046,12 +1083,19 @@ export function createStudioUiController(options?: StudioUiControllerOptions): S
 // DOM Mounter (`mountIosStudioPanel`)
 // ---------------------------------------------------------------------------
 
+export interface StudioAudioControlLike {
+  isMuted(): boolean;
+  setMuted(muted: boolean): void;
+  unlock?: () => boolean | void;
+}
+
 export interface MountIosStudioPanelOptions {
   controller?: StudioUiController;
   apiBaseUrl?: string;
   fetchImpl?: StudioFetchLike;
   storage?: StudioStorageLike | null;
   clipboard?: StudioClipboardLike | null;
+  audioControl?: StudioAudioControlLike | null;
   document?: Document;
   panelEl?: HTMLElement | null;
   toggleBtnEl?: HTMLElement | null;
@@ -1134,9 +1178,13 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
   let tabCodeBtn: HTMLButtonElement | null = null;
   let tabGamesBtn: HTMLButtonElement | null = null;
   let headerUndoBtn: HTMLButtonElement | null = null;
+  let headerAudioBtn: HTMLButtonElement | null = null;
+  let headerQrBtn: HTMLButtonElement | null = null;
   let headerSettingsBtn: HTMLButtonElement | null = null;
   let headerCloseBtn: HTMLButtonElement | null = null;
   let statusBadgeEl: HTMLElement | null = null;
+  let qrPopoverEl: HTMLElement | null = null;
+  let qrUrlEl: HTMLElement | null = null;
   let settingsDrawerEl: HTMLElement | null = null;
   let providerSelectEl: HTMLSelectElement | null = null;
   let baseUrlInputEl: HTMLInputElement | null = null;
@@ -1146,6 +1194,16 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
   let lanRowEl: HTMLElement | null = null;
   let lanUrlTextEl: HTMLElement | null = null;
   let lanCopyBtn: HTMLButtonElement | null = null;
+  let lanQrBtn: HTMLButtonElement | null = null;
+
+  const getAudioControl = (): StudioAudioControlLike | null => {
+    if (options.audioControl !== undefined) return options.audioControl;
+    if (typeof window !== 'undefined' && (window as any).__openpeachAudio) {
+      return (window as any).__openpeachAudio as StudioAudioControlLike;
+    }
+    return null;
+  };
+  let audioMuted = Boolean(getAudioControl()?.isMuted?.());
 
   let chatPaneEl: HTMLElement | null = null;
   let chatMessagesEl: HTMLElement | null = null;
@@ -1217,6 +1275,42 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     });
     headerActions.appendChild(headerUndoBtn);
 
+    const syncAudioBtnUi = () => {
+      if (!headerAudioBtn) return;
+      headerAudioBtn.textContent = audioMuted ? '🔇' : '🔊';
+      headerAudioBtn.classList.toggle('active', audioMuted);
+      headerAudioBtn.setAttribute('aria-pressed', audioMuted ? 'true' : 'false');
+      headerAudioBtn.setAttribute('aria-label', audioMuted ? 'Unmute game audio' : 'Mute game audio');
+      headerAudioBtn.setAttribute('title', audioMuted ? 'Unmute game audio' : 'Mute game audio');
+    };
+
+    headerAudioBtn = doc.createElement('button');
+    headerAudioBtn.type = 'button';
+    headerAudioBtn.id = 'studio-btn-audio';
+    headerAudioBtn.className = 'studio-icon-btn';
+    syncAudioBtnUi();
+    addListener(headerAudioBtn, 'click', () => {
+      const ctrl = getAudioControl();
+      audioMuted = !audioMuted;
+      ctrl?.setMuted(audioMuted);
+      if (!audioMuted) {
+        ctrl?.unlock?.();
+      }
+      syncAudioBtnUi();
+    });
+    headerActions.appendChild(headerAudioBtn);
+
+    headerQrBtn = doc.createElement('button');
+    headerQrBtn.type = 'button';
+    headerQrBtn.id = 'studio-btn-qr';
+    headerQrBtn.className = 'studio-icon-btn';
+    headerQrBtn.setAttribute('aria-label', 'Show iPhone LAN QR Code');
+    headerQrBtn.setAttribute('aria-expanded', 'false');
+    headerQrBtn.setAttribute('title', 'Open on iPhone (QR Code)');
+    headerQrBtn.textContent = 'QR';
+    addListener(headerQrBtn, 'click', () => controller.toggleQrOpen());
+    headerActions.appendChild(headerQrBtn);
+
     headerSettingsBtn = doc.createElement('button');
     headerSettingsBtn.type = 'button';
     headerSettingsBtn.id = 'studio-btn-settings';
@@ -1240,6 +1334,53 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
 
     header.appendChild(headerActions);
     panelEl.appendChild(header);
+
+    // 1b. Collapsible iPhone LAN QR Code Popover
+    qrPopoverEl = doc.createElement('section');
+    qrPopoverEl.id = 'studio-qr-popover';
+    qrPopoverEl.className = 'studio-qr-popover';
+    qrPopoverEl.setAttribute('aria-label', 'Open on iPhone QR Code');
+    qrPopoverEl.hidden = true;
+
+    const qrHeader = doc.createElement('div');
+    qrHeader.className = 'studio-qr-header';
+    const qrTitle = doc.createElement('span');
+    qrTitle.className = 'studio-qr-title';
+    qrTitle.textContent = 'Open on iPhone (LAN)';
+    const qrCloseBtn = doc.createElement('button');
+    qrCloseBtn.type = 'button';
+    qrCloseBtn.id = 'studio-qr-close';
+    qrCloseBtn.className = 'studio-icon-btn';
+    qrCloseBtn.setAttribute('aria-label', 'Close QR Code');
+    qrCloseBtn.textContent = '✕';
+    addListener(qrCloseBtn, 'click', () => controller.setQrOpen(false));
+    qrHeader.appendChild(qrTitle);
+    qrHeader.appendChild(qrCloseBtn);
+    qrPopoverEl.appendChild(qrHeader);
+
+    const qrImgWrap = doc.createElement('div');
+    qrImgWrap.className = 'studio-qr-img-wrap';
+    const qrImg = doc.createElement('img');
+    qrImg.id = 'studio-qr-img';
+    qrImg.className = 'studio-qr-img';
+    const qrSrc = `${(options.apiBaseUrl ?? '').replace(/\/+$/, '')}/api/studio/qr.svg`;
+    qrImg.setAttribute('src', qrSrc);
+    qrImg.setAttribute('alt', 'Scan to open on iPhone');
+    qrImgWrap.appendChild(qrImg);
+    qrPopoverEl.appendChild(qrImgWrap);
+
+    qrUrlEl = doc.createElement('code');
+    qrUrlEl.id = 'studio-qr-url';
+    qrUrlEl.className = 'studio-qr-url';
+    qrUrlEl.textContent = 'Waiting for LAN URL...';
+    qrPopoverEl.appendChild(qrUrlEl);
+
+    const qrHint = doc.createElement('div');
+    qrHint.className = 'studio-qr-hint';
+    qrHint.textContent = 'Add to Home Screen in iOS Safari for fullscreen PWA';
+    qrPopoverEl.appendChild(qrHint);
+
+    panelEl.appendChild(qrPopoverEl);
 
     // 2. Collapsible AI Provider Settings + LAN URL drawer
     settingsDrawerEl = doc.createElement('section');
@@ -1380,8 +1521,17 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
         }
       });
     });
+    lanQrBtn = doc.createElement('button');
+    lanQrBtn.type = 'button';
+    lanQrBtn.id = 'studio-lan-qr-btn';
+    lanQrBtn.className = 'studio-btn-ghost';
+    lanQrBtn.setAttribute('aria-label', 'Show LAN QR Code');
+    lanQrBtn.textContent = 'QR';
+    addListener(lanQrBtn, 'click', () => controller.toggleQrOpen());
+
     lanInner.appendChild(lanUrlTextEl);
     lanInner.appendChild(lanCopyBtn);
+    lanInner.appendChild(lanQrBtn);
     lanRowEl.appendChild(lanInner);
     settingsDrawerEl.appendChild(lanRowEl);
 
@@ -1545,11 +1695,15 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     options.onResetApp?.();
   });
 
-  // Escape exits Take Over mode cleanly
+  // Escape exits Take Over mode or closes QR popover cleanly
   addListener(doc, 'keydown', (ev) => {
     const keyEv = ev as KeyboardEvent;
-    if (keyEv.key === 'Escape' && controller.getState().takeOverMode) {
-      controller.setTakeOverMode(false);
+    if (keyEv.key === 'Escape') {
+      if (controller.getState().qrOpen) {
+        controller.setQrOpen(false);
+      } else if (controller.getState().takeOverMode) {
+        controller.setTakeOverMode(false);
+      }
     }
   });
 
@@ -1619,6 +1773,16 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     if (headerUndoBtn) {
       headerUndoBtn.disabled = !state.canUndo || state.busy;
       headerUndoBtn.textContent = state.undoDepth > 0 ? `Undo (${state.undoDepth})` : 'Undo';
+    }
+    if (headerQrBtn) {
+      headerQrBtn.classList.toggle('active', state.qrOpen);
+      headerQrBtn.setAttribute('aria-expanded', state.qrOpen ? 'true' : 'false');
+    }
+    if (qrPopoverEl) {
+      qrPopoverEl.hidden = !state.qrOpen;
+    }
+    if (qrUrlEl) {
+      qrUrlEl.textContent = state.lanUrl || 'Waiting for LAN URL...';
     }
     if (headerSettingsBtn) {
       headerSettingsBtn.classList.toggle('active', state.settingsOpen);
@@ -1713,6 +1877,47 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
           }
           if (hasMeta) {
             item.appendChild(metaRow);
+          }
+
+          if (msg.agentSteps && msg.agentSteps.length > 0) {
+            const details = doc.createElement('details');
+            details.className = 'studio-agent-steps';
+
+            const summary = doc.createElement('summary');
+            summary.className = 'studio-agent-steps-summary';
+            const stepCount = msg.agentSteps.length;
+            summary.textContent = `Agent ran ${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`;
+            details.appendChild(summary);
+
+            const list = doc.createElement('ul');
+            list.className = 'studio-agent-steps-list';
+            for (const stepItem of msg.agentSteps) {
+              const li = doc.createElement('li');
+              li.className = stepItem.ok ? 'studio-agent-step ok' : 'studio-agent-step err';
+
+              const statusSpan = doc.createElement('span');
+              statusSpan.className = 'studio-agent-step-status';
+              statusSpan.textContent = stepItem.ok ? '✓' : '✕';
+
+              const toolEl = doc.createElement('code');
+              toolEl.className = 'studio-agent-step-tool';
+              toolEl.textContent = stepItem.tool;
+
+              const sumSpan = doc.createElement('span');
+              sumSpan.className = 'studio-agent-step-summary';
+              const durText =
+                typeof stepItem.durationMs === 'number' && Number.isFinite(stepItem.durationMs)
+                  ? ` (${Math.round(stepItem.durationMs)}ms)`
+                  : '';
+              sumSpan.textContent = `${stepItem.summary}${durText}`;
+
+              li.appendChild(statusSpan);
+              li.appendChild(toolEl);
+              li.appendChild(sumSpan);
+              list.appendChild(li);
+            }
+            details.appendChild(list);
+            item.appendChild(details);
           }
 
           chatMessagesEl.appendChild(item);

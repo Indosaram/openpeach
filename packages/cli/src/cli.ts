@@ -1652,6 +1652,7 @@ async function runServe(
         try {
           const studioResp = await handleStudioApiRequest(req, pathname, studioSession, {
             lanUrl: buildLanUrl(srv.port ?? port, bindHost),
+            getLanUrl: () => buildLanUrl(srv.port ?? port, bindHost),
             appName:
               runContext?.kind === 'swiftui'
                 ? runContext.swiftBuild.appStructName || path.basename(runContext.projectDir)
@@ -2199,6 +2200,25 @@ async function runServe(
         return new Response('Not Found', { status: 404 });
       }
 
+      if (
+        (pathname === '/manifest.webmanifest' || pathname === '/sw.js') &&
+        (req.method === 'GET' || req.method === 'HEAD')
+      ) {
+        const pwaFile = pathname.slice(1);
+        const absPwaPath = path.resolve(WEB_PUBLIC_DIR, pwaFile);
+        if (absPwaPath.startsWith(WEB_PUBLIC_DIR + path.sep) && fs.existsSync(absPwaPath)) {
+          const headers: Record<string, string> =
+            pathname === '/manifest.webmanifest'
+              ? { 'Content-Type': 'application/manifest+json' }
+              : {
+                  'Content-Type': 'application/javascript',
+                  'Cache-Control': 'no-cache',
+                };
+          return new Response(req.method === 'HEAD' ? null : Bun.file(absPwaPath), { headers });
+        }
+        return new Response('Not Found', { status: 404 });
+      }
+
       const targetFile = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
       const absPath = path.join(WEB_PUBLIC_DIR, targetFile);
       if (absPath.startsWith(WEB_PUBLIC_DIR) && fs.existsSync(absPath)) {
@@ -2208,9 +2228,11 @@ async function runServe(
             ? 'text/html; charset=utf-8'
             : ext === '.js'
               ? 'application/javascript; charset=utf-8'
-              : ext === '.wasm'
-                ? 'application/wasm'
-                : 'text/plain; charset=utf-8';
+              : ext === '.webmanifest'
+                ? 'application/manifest+json'
+                : ext === '.wasm'
+                  ? 'application/wasm'
+                  : 'text/plain; charset=utf-8';
         if (ext === '.wasm') {
           const asset = getCachedWasmAsset(absPath);
           const baseHeaders: Record<string, string> = {

@@ -580,5 +580,125 @@ describe('index.html Develop iOS in iOS Studio shell wiring', () => {
     // Auto-open when /api/run-config returns studioMode: true
     expect(html).toContain('mountIosStudioPanel');
     expect(html).toContain('cfg.studioMode');
+
+    // PWA manifest & Service Worker registration
+    expect(html).toContain('<link rel="manifest" href="/manifest.webmanifest"');
+    expect(html).toContain("navigator.serviceWorker.register('/sw.js')");
+
+    const manifestPath = path.resolve(import.meta.dir, '../public/manifest.webmanifest');
+    const swPath = path.resolve(import.meta.dir, '../public/sw.js');
+    expect(fs.existsSync(manifestPath)).toBe(true);
+    expect(fs.existsSync(swPath)).toBe(true);
+
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    expect(manifest.name).toBe('OpenPeach iOS Studio');
+    expect(manifest.short_name).toBe('OpenPeach');
+    expect(manifest.display).toBe('standalone');
+    expect(manifest.background_color).toBe('#0b0e17');
+    expect(manifest.theme_color).toBe('#0b0e17');
+  });
+});
+
+describe('Agent Steps Trace, Audio Mute Button, and LAN QR Popover', () => {
+  test('renders collapsible agentSteps details safely without innerHTML and toggles audio & QR popover', async () => {
+    const doc = new StubDocument();
+    const panelEl = doc.createElement('aside');
+    panelEl.setAttribute('id', 'ios-studio-panel');
+    doc.body.appendChild(panelEl);
+
+    let mutedState = false;
+    let unlockCalls = 0;
+
+    const mounted = mountIosStudioPanel({
+      document: doc as unknown as Document,
+      storage: createMemoryStorage(),
+      autoRefresh: false,
+      audioControl: {
+        isMuted: () => mutedState,
+        setMuted: (m) => {
+          mutedState = m;
+        },
+        unlock: () => {
+          unlockCalls += 1;
+          return true;
+        },
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === '/api/studio/status') {
+          return jsonResponse({
+            ok: true,
+            studioMode: true,
+            appName: 'Powderline',
+            lanUrl: 'http://192.168.1.55:3000',
+            files: ['PowderlineApp.swift'],
+          });
+        }
+        if (u === '/api/studio/chat') {
+          return jsonResponse({
+            ok: true,
+            mode: 'chat',
+            reply: 'Added double-jump and verified build.',
+            edits: ['PowderlineApp.swift'],
+            agentSteps: [
+              { step: 1, tool: 'read_file', summary: 'Read PowderlineApp.swift', ok: true, durationMs: 12 },
+              { step: 2, tool: 'edit_file', summary: 'Updated jump velocity', ok: true, durationMs: 34 },
+              { step: 3, tool: 'swift_build', summary: 'Compiled Wasm cleanly', ok: false, durationMs: 420 },
+            ],
+          });
+        }
+        if (u === '/api/studio/files') {
+          return jsonResponse({ ok: true, files: ['PowderlineApp.swift'] });
+        }
+        return jsonResponse({ ok: true });
+      },
+    });
+
+    await mounted.controller.refreshStatus();
+
+    // Audio Mute Toggle button
+    const audioBtn = doc.getElementById('studio-btn-audio')!;
+    expect(audioBtn).toBeTruthy();
+    expect(audioBtn.textContent).toBe('🔊');
+    audioBtn.click();
+    expect(mutedState).toBe(true);
+    expect(audioBtn.textContent).toBe('🔇');
+    audioBtn.click();
+    expect(mutedState).toBe(false);
+    expect(unlockCalls).toBe(1);
+    expect(audioBtn.textContent).toBe('🔊');
+
+    // LAN QR Popover toggle from header button and Escape dismissal
+    const qrBtn = doc.getElementById('studio-btn-qr')!;
+    const qrPopover = doc.getElementById('studio-qr-popover')!;
+    const qrImg = doc.getElementById('studio-qr-img')!;
+    const qrUrl = doc.getElementById('studio-qr-url')!;
+    expect(qrPopover.hidden).toBe(true);
+    expect(qrImg.getAttribute('src')).toBe('/api/studio/qr.svg');
+    expect(qrImg.getAttribute('alt')).toBe('Scan to open on iPhone');
+    expect(qrUrl.textContent).toBe('http://192.168.1.55:3000');
+    expect(qrPopover.textContent).toContain('Add to Home Screen in iOS Safari for fullscreen PWA');
+
+    qrBtn.click();
+    expect(qrPopover.hidden).toBe(false);
+    expect(qrBtn.getAttribute('aria-expanded')).toBe('true');
+
+    doc.dispatchEvent({ type: 'keydown', key: 'Escape' });
+    expect(qrPopover.hidden).toBe(true);
+
+    // Send chat returning agentSteps and verify collapsible <details class="studio-agent-steps">
+    expect(await mounted.controller.sendChat('Add double jump')).toBe(true);
+    const messagesEl = doc.getElementById('studio-chat-messages')!;
+    const detailsEls = messagesEl.findAll((el) => el.tagName === 'DETAILS' && el.className === 'studio-agent-steps');
+    expect(detailsEls).toHaveLength(1);
+    const details = detailsEls[0]!;
+    expect(details.textContent).toContain('Agent ran 3 steps');
+    expect(details.textContent).toContain('read_file');
+    expect(details.textContent).toContain('Read PowderlineApp.swift');
+    expect(details.textContent).toContain('✓');
+    expect(details.textContent).toContain('✕');
+    expect(details.textContent).toContain('swift_build');
+
+    mounted.unmount();
   });
 });

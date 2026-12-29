@@ -141,6 +141,7 @@ export const OPENPEACH_HOST_DEFAULT_FUNCTIONS = [
   'sensor_read',
   'media_pick',
   'video_cmd',
+  'audio_cmd',
   'ble_scan',
   'location_query',
   'weather_query',
@@ -175,6 +176,7 @@ export interface OpenPeachHostImports {
   sensor_read: (...args: number[]) => number;
   media_pick: (...args: number[]) => number;
   video_cmd: (...args: number[]) => number;
+  audio_cmd: (...args: number[]) => number;
   ble_scan: (...args: number[]) => number;
   location_query: (...args: number[]) => number;
   weather_query: (...args: number[]) => number;
@@ -198,6 +200,7 @@ export function createDefaultOpenPeachHostImports(
     sensor_read: () => 0,
     media_pick: () => 0,
     video_cmd: () => 0,
+    audio_cmd: () => 0,
     ble_scan: () => 0,
     location_query: () => 0,
     weather_query: () => 0,
@@ -308,7 +311,20 @@ export interface SwiftWasmScreenConfigPatch {
   colorScheme?: 'light' | 'dark';
 }
 
+export interface SwiftWasmAudioCommand {
+  op?: string;
+  name?: string;
+  volume?: number;
+  pitch?: number;
+  freq?: number;
+  duration?: number;
+  wave?: string;
+  [key: string]: unknown;
+}
+
 export interface SwiftWasmAppHandle {
+  /** Recorded audio commands emitted via `/.openpeach_host/audio_cmd` (capped at 64 entries). */
+  readonly audioCommands: SwiftWasmAudioCommand[];
   init(): number;
   render(width?: number, height?: number, scale?: number): SwiftUIScenePayload;
   dispatchEvent(event: Record<string, unknown> | string): SwiftWasmEventResult;
@@ -794,6 +810,7 @@ interface OpenFd {
     | 'db_query'
     | 'media_pick'
     | 'video_cmd'
+    | 'audio_cmd'
     | 'sensor_read'
     | 'ble_scan'
     | 'location_query'
@@ -1419,6 +1436,8 @@ export interface InstantiateSwiftWasmOptions {
   sensorBridge?: SwiftWasmSensorBridge;
   /** Optional CoreLocation/WeatherKit host bridge (`location_query` & `weather_query`) backed by presets or `MockBridgeBus`. */
   locationWeatherBridge?: SwiftWasmLocationWeatherBridge;
+  /** Optional callback fired when SwiftWasm writes a JSON audio command to `/.openpeach_host/audio_cmd`. */
+  onAudioCommand?: (payload: SwiftWasmAudioCommand) => void;
   /** Optional `SceneCommitApplier` receiving binary commits from `op_commit` (defaults to a fresh instance). */
   commitApplier?: SceneCommitApplier;
   /** Optional callback fired after `op_commit` applies a commit buffer. */
@@ -1472,6 +1491,7 @@ export async function instantiateSwiftWasmApp(
   let memory!: WebAssembly.Memory;
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
+  const audioCommands: SwiftWasmAudioCommand[] = [];
 
   const getView = () => new DataView(memory.buffer);
   const getU8 = () => new Uint8Array(memory.buffer);
@@ -1651,6 +1671,7 @@ export async function instantiateSwiftWasmApp(
         norm === '.openpeach_host/db_query' ||
         norm === '.openpeach_host/media_pick' ||
         norm === '.openpeach_host/video_cmd' ||
+        norm === '.openpeach_host/audio_cmd' ||
         norm === '.openpeach_host/sensor_read' ||
         norm === '.openpeach_host/ble_scan' ||
         norm === '.openpeach_host/location_query' ||
@@ -1664,13 +1685,15 @@ export async function instantiateSwiftWasmApp(
               ? 'media_pick'
               : norm.endsWith('video_cmd')
                 ? 'video_cmd'
-                : norm.endsWith('sensor_read')
-                  ? 'sensor_read'
-                  : norm.endsWith('ble_scan')
-                    ? 'ble_scan'
-                    : norm.endsWith('location_query')
-                      ? 'location_query'
-                      : 'weather_query';
+                : norm.endsWith('audio_cmd')
+                  ? 'audio_cmd'
+                  : norm.endsWith('sensor_read')
+                    ? 'sensor_read'
+                    : norm.endsWith('ble_scan')
+                      ? 'ble_scan'
+                      : norm.endsWith('location_query')
+                        ? 'location_query'
+                        : 'weather_query';
         const fd = nextFd++;
         fds.set(fd, {
           kind: 'file',
@@ -1871,6 +1894,25 @@ export async function instantiateSwiftWasmApp(
                 : { ok: true, state: 'poweredOn', peripherals: [] };
               entry.bytes = encoder.encode(JSON.stringify(respObj));
             }
+            entry.offset = 0;
+          } catch (err) {
+            entry.bytes = encoder.encode(
+              JSON.stringify({
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+            entry.offset = 0;
+          }
+        } else if (entry.hostChannel === 'audio_cmd') {
+          try {
+            const payload = JSON.parse(decoder.decode(combined)) as SwiftWasmAudioCommand;
+            if (audioCommands.length >= 64) {
+              audioCommands.shift();
+            }
+            audioCommands.push(payload);
+            options.onAudioCommand?.(payload);
+            entry.bytes = encoder.encode('{"ok":true}');
             entry.offset = 0;
           } catch (err) {
             entry.bytes = encoder.encode(
@@ -2328,6 +2370,7 @@ export async function instantiateSwiftWasmApp(
   }
 
   return {
+    audioCommands,
     init() {
       if (typeof exp.op_app_init === 'function') {
         return (exp.op_app_init as () => number)();

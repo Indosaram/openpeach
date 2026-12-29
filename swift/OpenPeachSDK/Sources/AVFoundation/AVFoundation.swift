@@ -1,4 +1,59 @@
 @_exported import OpenPeachFoundation
+#if os(WASI)
+import WASILibc
+#endif
+
+// MARK: - OpenPeachAudioBridge
+
+public enum OpenPeachAudioBridge {
+    public static let hostChannelPath = "/.openpeach_host/audio_cmd"
+    public nonisolated(unsafe) static var testHandler: (@Sendable (String) -> Void)? = nil
+
+    public static func send(_ json: String) {
+        if let handler = testHandler {
+            handler(json)
+            return
+        }
+        #if os(WASI)
+        let bytes = Array(json.utf8)
+        let fd = hostChannelPath.withCString { cPath in
+            WASILibc.open(cPath, WASILibc.O_RDWR)
+        }
+        guard fd >= 0 else { return }
+        defer { _ = WASILibc.close(fd) }
+        bytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var total = 0
+            while total < bytes.count {
+                let n = WASILibc.write(fd, base.advanced(by: total), bytes.count - total)
+                if n <= 0 { break }
+                total += n
+            }
+        }
+        #endif
+    }
+
+    internal static func escapeJSON(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    public static func playEffect(_ name: String, volume: Double = 0.75, pitch: Double = 1.0) {
+        let escaped = escapeJSON(name)
+        send("{\"op\":\"sfx\",\"name\":\"\(escaped)\",\"volume\":\(volume),\"pitch\":\(pitch)}")
+    }
+
+    public static func playTone(
+        frequency: Double,
+        duration: Double = 0.14,
+        waveform: String = "triangle",
+        volume: Double = 0.5
+    ) {
+        let escaped = escapeJSON(waveform)
+        send("{\"op\":\"tone\",\"freq\":\(frequency),\"duration\":\(duration),\"wave\":\"\(escaped)\",\"volume\":\(volume)}")
+    }
+}
 
 // MARK: - AVAudioSession Notifications & Keys
 
@@ -148,16 +203,22 @@ public final class AVAudioPlayer: @unchecked Sendable {
     @discardableResult
     public func play() -> Bool {
         isPlaying = true
+        let name = OpenPeachAudioBridge.escapeJSON(url?.lastPathComponent ?? "buffer")
+        OpenPeachAudioBridge.send("{\"op\":\"play\",\"name\":\"\(name)\",\"volume\":\(Double(volume))}")
         return true
     }
 
     public func pause() {
         isPlaying = false
+        let name = OpenPeachAudioBridge.escapeJSON(url?.lastPathComponent ?? "buffer")
+        OpenPeachAudioBridge.send("{\"op\":\"pause\",\"name\":\"\(name)\"}")
     }
 
     public func stop() {
         isPlaying = false
         currentTime = 0
+        let name = OpenPeachAudioBridge.escapeJSON(url?.lastPathComponent ?? "buffer")
+        OpenPeachAudioBridge.send("{\"op\":\"stop\",\"name\":\"\(name)\"}")
     }
 }
 

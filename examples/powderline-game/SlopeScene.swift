@@ -1,6 +1,9 @@
 import CoreGraphics
 import Foundation
 import SwiftUI
+#if os(WASI)
+import WASILibc
+#endif
 
 /// Physics, procedural snow slope, particles, and renderer for Powderline.
 public struct SnowParticle: Sendable {
@@ -115,6 +118,9 @@ public final class PowderlineEngine {
             if boosted {
                 calloutText = "BIG AIR!"
                 calloutTimer = 1.2
+                playSfx("boost", volume: 0.85, pitch: 1.15)
+            } else {
+                playSfx("jump", volume: 0.72, pitch: 1.0)
             }
             spawnSpray(count: 10, burst: true)
         } else if activeTrick == nil {
@@ -131,6 +137,7 @@ public final class PowderlineEngine {
             airTime = 0
             pendingAirPoints = 0
             tricksInAir = 0
+            playSfx("jump", volume: 0.7, pitch: 1.04)
             spawnSpray(count: 8, burst: true)
         }
         guard activeTrick == nil else { return }
@@ -138,6 +145,7 @@ public final class PowderlineEngine {
         activeTrick = trick
         calloutText = "\(trick.label) +\(trick.points)"
         calloutTimer = 1.4
+        playSfx("pop", volume: 0.55, pitch: 1.12)
     }
 
     public func step(at date: Date, canvasHeight: Double? = nil) {
@@ -186,6 +194,7 @@ public final class PowderlineEngine {
                 tricksInAir = 0
                 calloutText = "KICKER LAUNCH!"
                 calloutTimer = 1.0
+                playSfx("boost", volume: 0.8, pitch: 1.05)
                 spawnSpray(count: 8, burst: true)
             } else {
                 riderY = groundY
@@ -216,6 +225,7 @@ public final class PowderlineEngine {
                     activeTrick = nil
                     riderRotation = 0
                     riderScaleX = 1.0
+                    playSfx("trick", volume: 0.85, pitch: 1.0 + Double(combo) * 0.08)
                 } else {
                     activeTrick = trick
                 }
@@ -238,6 +248,7 @@ public final class PowderlineEngine {
                     combo = 1
                     calloutText = "SKETCHY LANDING"
                     calloutTimer = 1.1
+                    playSfx("crash", volume: 0.7, pitch: 0.9)
                 } else if tricksInAir > 0 {
                     let banked = pendingAirPoints
                     score += banked
@@ -248,6 +259,7 @@ public final class PowderlineEngine {
                     calloutText = "CLEAN LANDING! +\(banked) (\(combo)x)"
                     calloutTimer = 1.5
                     flashTimer = 0.2
+                    playSfx("land", volume: 0.8, pitch: 1.0 + Double(combo) * 0.06)
                 }
                 riderRotation = terrainSlopeAngle(at: distance, canvasHeight: h)
                 riderScaleX = 1.0
@@ -273,6 +285,30 @@ public final class PowderlineEngine {
         }
         sprayParticles = nextParticles
         _ = riderXNorm
+    }
+
+    private func playSfx(_ name: String, volume: Double = 0.7, pitch: Double = 1.0) {
+        #if os(WASI)
+        let json = "{\"op\":\"sfx\",\"name\":\"\(name)\",\"volume\":\(volume),\"pitch\":\(pitch)}"
+        let bytes = Array(json.utf8)
+        let hostPath = "/.openpeach_host/audio_cmd"
+        let fd = hostPath.withCString { cPath in
+            WASILibc.open(cPath, WASILibc.O_RDWR)
+        }
+        guard fd >= 0 else { return }
+        defer { _ = WASILibc.close(fd) }
+        bytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var total = 0
+            while total < bytes.count {
+                let n = WASILibc.write(fd, base.advanced(by: total), bytes.count - total)
+                if n <= 0 { break }
+                total += n
+            }
+        }
+        #else
+        _ = (name, volume, pitch)
+        #endif
     }
 
     private func spawnSpray(count: Int, burst: Bool) {

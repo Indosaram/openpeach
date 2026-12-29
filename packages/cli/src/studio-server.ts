@@ -136,11 +136,7 @@ function rsComputeEcc(data: Uint8Array, eccCount: number): Uint8Array {
   return rem;
 }
 
-/**
- * Renders a compact UTF-8 half-block QR code for a short URL (up to 78 UTF-8 bytes)
- * suitable for printing in a terminal so an iPhone camera can scan it directly.
- */
-export function renderTerminalQr(text: string): string | null {
+function encodeQrMatrix(text: string): { size: number; grid: Uint8Array[] } | null {
   const bytes = new TextEncoder().encode(text);
   const spec = QR_VERSION_PARAMS.find((p) => bytes.length + 2 <= p.dataCodewords);
   if (!spec) return null;
@@ -255,6 +251,18 @@ export function renderTerminalQr(text: string): string | null {
     upward = !upward;
   }
 
+  return { size, grid };
+}
+
+/**
+ * Renders a compact UTF-8 half-block QR code for a short URL (up to 78 UTF-8 bytes)
+ * suitable for printing in a terminal so an iPhone camera can scan it directly.
+ */
+export function renderTerminalQr(text: string): string | null {
+  const encoded = encodeQrMatrix(text);
+  if (!encoded) return null;
+  const { size, grid } = encoded;
+
   // Render with 2-module quiet zone using half-block characters (2 rows per terminal line).
   const quiet = 2;
   const total = size + quiet * 2;
@@ -279,6 +287,33 @@ export function renderTerminalQr(text: string): string | null {
     lines.push(line);
   }
   return lines.join('\n');
+}
+
+/**
+ * Renders a scannable SVG QR code using the same QR matrix encoder as `renderTerminalQr`.
+ * Returns an empty string if `text` exceeds the supported QR byte capacity.
+ */
+export function renderQrSvg(text: string): string {
+  const encoded = encodeQrMatrix(text);
+  if (!encoded) return '';
+  const { size, grid } = encoded;
+  const quiet = 4;
+  const total = size + quiet * 2;
+  const segments: string[] = [];
+  for (let r = 0; r < size; r++) {
+    const row = grid[r]!;
+    for (let c = 0; c < size; c++) {
+      if (row[c] === 1) {
+        segments.push(`M${c + quiet} ${r + quiet}h1v1h-1z`);
+      }
+    }
+  }
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" width="256" height="256" shape-rendering="crispEdges" role="img" aria-label="QR Code">`,
+    `<rect width="${total}" height="${total}" fill="#ffffff"/>`,
+    `<path d="${segments.join('')}" fill="#000000"/>`,
+    `</svg>`,
+  ].join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -716,6 +751,14 @@ export interface StudioChatMessage {
   content: string;
 }
 
+export interface StudioAgentStep {
+  step: number;
+  tool: string;
+  summary: string;
+  ok: boolean;
+  durationMs: number;
+}
+
 export interface StudioChatOptions {
   message: string;
   history?: StudioChatMessage[];
@@ -724,6 +767,7 @@ export interface StudioChatOptions {
   fetchFn?: typeof fetch;
   env?: Record<string, string | undefined>;
   maxRepairAttempts?: number;
+  maxAgentSteps?: number;
 }
 
 export interface StudioChatResult {
@@ -737,6 +781,7 @@ export interface StudioChatResult {
   rolledBack?: boolean;
   error?: string;
   suggestedMods?: readonly StudioQuickMod[];
+  agentSteps: StudioAgentStep[];
 }
 
 export function resolveLlmProvider(
@@ -816,12 +861,140 @@ interface ParsedLlmResponse {
   edits: StudioEdit[];
 }
 
-function parseLlmJsonResponse(rawText: string): ParsedLlmResponse {
+type StudioAgentToolName =
+  | 'list_files'
+  | 'read_file'
+  | 'search_code'
+  | 'write_file'
+  | 'delete_file'
+  | 'build_and_check';
+
+const STUDIO_AGENT_TOOL_NAMES = new Set<string>([
+  'list_files',
+  'read_file',
+  'search_code',
+  'write_file',
+  'delete_file',
+  'build_and_check',
+]);
+
+const MAX_AGENT_READ_BYTES = 24 * 1024;
+const MAX_AGENT_SEARCH_MATCHES = 30;
+
+interface OpenAiToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+type AgentConversationMessage =
+  | { role: 'user'; content: string }
+  | { role: 'assistant'; content: string | null; tool_calls?: OpenAiToolCall[] }
+  | { role: 'tool'; tool_call_id: string; name: string; content: string };
+
+interface ParsedAgentToolCall {
+  id: string;
+  tool: StudioAgentToolName;
+  args: Record<string, unknown>;
+  thought?: string;
+  native: boolean;
+}
+
+interface LlmCallResult {
+  rawText: string;
+  nativeToolCalls: OpenAiToolCall[];
+}
+
+const STUDIO_OPENAI_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'list_files',
+      description: 'List all confined .swift and .json files in the current Swift project.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a confined file inside the project (capped at 24KB).',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative path inside the project' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_code',
+      description: 'Case-insensitive substring search across project .swift files (capped at 30 matches).',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Substring to search for' },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: 'Write or create a confined .swift or .json file inside the project.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative .swift or .json path' },
+          content: { type: 'string', description: 'Complete file contents' },
+        },
+        required: ['path', 'content'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delete_file',
+      description: 'Delete a confined .swift or .json file inside the project.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative .swift or .json path to delete' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'build_and_check',
+      description: 'Compile the SwiftWasm project and return compiler diagnostics if any.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+] as const;
+
+function tryParseJsonObject(rawText: string): Record<string, unknown> | null {
   const trimmed = rawText.trim();
+  if (!trimmed) return null;
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1]!.trim() : trimmed;
 
-  const tryParse = (s: string): unknown => {
+  const parseAttempt = (s: string): unknown => {
     try {
       return JSON.parse(s);
     } catch {
@@ -838,12 +1011,40 @@ function parseLlmJsonResponse(rawText: string): ParsedLlmResponse {
     }
   };
 
-  const parsed = tryParse(candidate);
-  if (!parsed || typeof parsed !== 'object') {
+  const parsed = parseAttempt(candidate);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function parseAgentJsonToolCall(rawText: string, stepIndex: number): ParsedAgentToolCall | null {
+  const obj = tryParseJsonObject(rawText);
+  if (!obj) return null;
+  if (typeof obj.tool !== 'string' || !STUDIO_AGENT_TOOL_NAMES.has(obj.tool)) {
+    return null;
+  }
+  const rawArgs = obj.args;
+  const args: Record<string, unknown> =
+    rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+      ? (rawArgs as Record<string, unknown>)
+      : {};
+  return {
+    id: `json_tool_${stepIndex}`,
+    tool: obj.tool as StudioAgentToolName,
+    args,
+    thought: typeof obj.thought === 'string' ? obj.thought : undefined,
+    native: false,
+  };
+}
+
+function parseLlmJsonResponse(rawText: string): ParsedLlmResponse {
+  const trimmed = rawText.trim();
+  const obj = tryParseJsonObject(trimmed);
+  if (!obj) {
     return { reply: trimmed || 'No changes suggested.', edits: [] };
   }
 
-  const obj = parsed as { reply?: unknown; edits?: unknown };
   const reply = typeof obj.reply === 'string' && obj.reply.trim() ? obj.reply.trim() : 'Updated your Swift project.';
   const edits: StudioEdit[] = [];
   if (Array.isArray(obj.edits)) {
@@ -903,9 +1104,10 @@ function validateLlmBaseUrl(rawUrl: string): void {
 async function callLlmProvider(
   resolved: ResolvedLlmProvider,
   systemPrompt: string,
-  messages: StudioChatMessage[],
-  fetchFn: typeof fetch
-): Promise<string> {
+  messages: AgentConversationMessage[],
+  fetchFn: typeof fetch,
+  options: { enableTools?: boolean } = {}
+): Promise<LlmCallResult> {
   validateLlmBaseUrl(resolved.baseUrl);
   const timeoutSignal =
     typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
@@ -914,20 +1116,33 @@ async function callLlmProvider(
 
   if (resolved.provider === 'openai') {
     const url = `${resolved.baseUrl}/chat/completions`;
+    const serializedMessages = messages.map((m) => {
+      if (m.role === 'tool') {
+        return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content };
+      }
+      if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
+        return { role: 'assistant', content: m.content, tool_calls: m.tool_calls };
+      }
+      return { role: m.role, content: m.content ?? '' };
+    });
+
+    const payload: Record<string, unknown> = {
+      model: resolved.model,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'system', content: systemPrompt }, ...serializedMessages],
+    };
+    if (options.enableTools) {
+      payload.tools = STUDIO_OPENAI_TOOLS;
+      payload.tool_choice = 'auto';
+    }
+
     const res = await fetchFn(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${resolved.apiKey}`,
       },
-      body: JSON.stringify({
-        model: resolved.model,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: systemPrompt },
-          ...messages.map((m) => ({ role: m.role, content: m.content })),
-        ],
-      }),
+      body: JSON.stringify(payload),
       ...(timeoutSignal ? { signal: timeoutSignal } : {}),
     });
     if (!res.ok) {
@@ -935,9 +1150,27 @@ async function callLlmProvider(
       throw new Error(redactSecret(`OpenAI API error (${res.status}): ${body.slice(0, 300)}`, resolved.apiKey));
     }
     const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+          tool_calls?: OpenAiToolCall[];
+        };
+      }>;
     };
-    return data.choices?.[0]?.message?.content ?? '';
+    const msg = data.choices?.[0]?.message;
+    const nativeToolCalls = Array.isArray(msg?.tool_calls)
+      ? msg.tool_calls.filter(
+          (tc) =>
+            tc &&
+            typeof tc.id === 'string' &&
+            tc.function &&
+            typeof tc.function.name === 'string'
+        )
+      : [];
+    return {
+      rawText: typeof msg?.content === 'string' ? msg.content : '',
+      nativeToolCalls,
+    };
   }
 
   if (resolved.provider === 'anthropic') {
@@ -953,7 +1186,10 @@ async function callLlmProvider(
         model: resolved.model,
         max_tokens: 4096,
         system: systemPrompt,
-        messages: messages.map((m) => ({ role: m.role, content: m.content })),
+        messages: messages.map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: m.content ?? '',
+        })),
       }),
       ...(timeoutSignal ? { signal: timeoutSignal } : {}),
     });
@@ -965,7 +1201,7 @@ async function callLlmProvider(
       content?: Array<{ type?: string; text?: string }>;
     };
     const textBlock = data.content?.find((b) => b.type === 'text' && typeof b.text === 'string');
-    return textBlock?.text ?? '';
+    return { rawText: textBlock?.text ?? '', nativeToolCalls: [] };
   }
 
   // Google Gemini generateContent (API key sent via x-goog-api-key header, never URL query param)
@@ -980,7 +1216,7 @@ async function callLlmProvider(
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents: messages.map((m) => ({
         role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
+        parts: [{ text: m.content ?? '' }],
       })),
       generationConfig: { responseMimeType: 'application/json' },
     }),
@@ -993,7 +1229,10 @@ async function callLlmProvider(
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
-  return data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+  return {
+    rawText: data.candidates?.[0]?.content?.parts?.[0]?.text ?? '',
+    nativeToolCalls: [],
+  };
 }
 
 function buildStudioSystemPrompt(projectFiles: Array<{ path: string; content: string }>): string {
@@ -1002,11 +1241,20 @@ function buildStudioSystemPrompt(projectFiles: Array<{ path: string; content: st
     .join('\n\n');
 
   return [
-    'You are OpenPeach Studio AI, an expert iOS / SwiftUI game & app developer editing a live SwiftWasm project.',
+    'You are OpenPeach Studio AI, an autonomous multi-step iOS / SwiftUI coding agent editing a live SwiftWasm project.',
     'Supported OpenPeachSDK APIs: SwiftUI (VStack, HStack, ZStack, Text, Button, Canvas, TimelineView(.animation), DragGesture, LinearGradient, Color, @State, @Binding, Shapes), SpriteKit, Foundation, CoreGraphics.',
+    'You may either:',
+    'A) Call a workspace tool by returning JSON: { "thought": "<brief reason>", "tool": "<list_files|read_file|search_code|write_file|delete_file|build_and_check>", "args": { ... } } (or using native function tool_calls when available).',
+    '   - list_files: {}',
+    '   - read_file: { "path": "<relative/File.swift>" }',
+    '   - search_code: { "query": "<substring>" }',
+    '   - write_file: { "path": "<relative/File.swift>", "content": "<full file content>" }',
+    '   - delete_file: { "path": "<relative/File.swift>" }',
+    '   - build_and_check: {} (compiles the Swift project and returns compiler diagnostics)',
+    'B) Return your final response JSON: { "reply": "<short explanation>", "edits": [{ "path": "<relative/File.swift>", "content": "<full updated Swift file content>" }] }.',
     'Rules:',
-    '1. Always return valid JSON matching: { "reply": "<short explanation>", "edits": [{ "path": "<relative/File.swift>", "content": "<full updated Swift file content>" }] }.',
-    '2. Only edit relative paths inside the project. Always provide the complete file content for every edited file.',
+    '1. Always return valid JSON.',
+    '2. Only edit relative .swift/.json paths inside the project. Never modify Package.swift or Package.resolved.',
     '3. Ensure code compiles cleanly with Swift 6 / SwiftWasm and OpenPeachSDK.',
     '',
     'Current project Swift files:',
@@ -1262,6 +1510,55 @@ export class StudioSession {
     }
 
     return { path: cleanRel, bytes: Buffer.byteLength(content, 'utf8') };
+  }
+
+  deleteFile(
+    relPath: string,
+    options: { recordUndo?: boolean; label?: string } = {}
+  ): { path: string; deleted: boolean } {
+    const { absPath, relPath: cleanRel } = this.resolveConfinedPath(relPath, { mustExist: false, forWrite: true });
+    const existed = fs.existsSync(absPath);
+    if (!existed) {
+      return { path: cleanRel, deleted: false };
+    }
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile()) {
+      throw new StudioPathError(`Path is not a regular file: ${cleanRel}`, 400);
+    }
+    const previousContent = fs.readFileSync(absPath, 'utf8');
+    fs.rmSync(absPath, { force: true });
+
+    if (options.recordUndo !== false) {
+      this.pushSnapshot({
+        label: options.label ?? `delete:${cleanRel}`,
+        timestampMs: Date.now(),
+        files: [{ relPath: cleanRel, existed: true, previousContent }],
+      });
+    }
+
+    return { path: cleanRel, deleted: true };
+  }
+
+  searchCode(query: string, maxMatches = MAX_AGENT_SEARCH_MATCHES): string[] {
+    const needle = (query ?? '').trim().toLowerCase();
+    if (!needle) return [];
+    const limit = Math.max(1, Math.min(maxMatches, MAX_AGENT_SEARCH_MATCHES));
+    const matches: string[] = [];
+    const swiftFiles = this.listFiles().filter((f) => f.endsWith('.swift'));
+    for (const relPath of swiftFiles) {
+      const content = this.readFile(relPath);
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (line.toLowerCase().includes(needle)) {
+          matches.push(`${relPath}:${i + 1}: ${line.trim()}`);
+          if (matches.length >= limit) {
+            return matches;
+          }
+        }
+      }
+    }
+    return matches;
   }
 
   pushSnapshot(snapshot: UndoSnapshot): void {
@@ -1568,9 +1865,10 @@ export class StudioSession {
   }
 
   /**
-   * AI Chat-to-Code engine with multi-provider support, atomic edits,
+   * Autonomous multi-step AI Coding Agent with multi-provider support (OpenAI native
+   * `tools`/`tool_calls` + cross-provider structured JSON tool protocol), atomic edits,
    * compile-error auto-repair loop (up to `maxRepairAttempts`, default 2),
-   * and automatic rollback if all repair retries fail.
+   * and automatic rollback if all repair retries fail or an unhandled error occurs.
    */
   async chat(options: StudioChatOptions): Promise<StudioChatResult> {
     const message = (options.message ?? '').trim();
@@ -1589,11 +1887,14 @@ export class StudioSession {
         repaired: false,
         repairAttempts: 0,
         suggestedMods: STUDIO_QUICK_MODS,
+        agentSteps: [],
       };
     }
 
     const fetchFn = options.fetchFn ?? globalThis.fetch;
     const maxRepairAttempts = options.maxRepairAttempts ?? 2;
+    const maxAgentSteps = Math.max(1, options.maxAgentSteps ?? 6);
+    const agentSteps: StudioAgentStep[] = [];
 
     // Gather bounded Swift project context (up to 12 files / 48 KB).
     const readProjectContext = (): Array<{ path: string; content: string }> => {
@@ -1626,30 +1927,36 @@ export class StudioSession {
       }
     }
 
-    const conversation: StudioChatMessage[] = [
+    const conversation: AgentConversationMessage[] = [
       ...sanitizedHistory.slice(-10),
       { role: 'user', content: message },
     ];
 
-    const systemPrompt = buildStudioSystemPrompt(readProjectContext());
-    const initialRaw = await callLlmProvider(resolved, systemPrompt, conversation, fetchFn);
-    let parsed = parseLlmJsonResponse(initialRaw);
-
-    if (parsed.edits.length === 0) {
-      return {
-        ok: true,
-        mode: 'chat',
-        provider: resolved.provider,
-        reply: parsed.reply,
-        edits: [],
-        repaired: false,
-        repairAttempts: 0,
-      };
-    }
-
-    // Track pre-edit state across the initial edit + any repair attempts as ONE unified undo snapshot.
+    // Track pre-edit state across the entire multi-step turn + any repair attempts as ONE unified undo snapshot.
     const unifiedSnapshotMap = new Map<string, FileSnapshotEntry>();
     const allEditedPaths = new Set<string>();
+    let dirtySinceLastBuild = false;
+    let sawBuildFailureInLoop = false;
+    let repairedInLoop = false;
+
+    const captureOriginalForTurn = (rawRelPath: string): { absPath: string; relPath: string } => {
+      const resolvedPath = this.resolveConfinedPath(rawRelPath, { mustExist: false, forWrite: true });
+      if (!unifiedSnapshotMap.has(resolvedPath.relPath)) {
+        const existed = fs.existsSync(resolvedPath.absPath);
+        if (existed) {
+          const stat = fs.statSync(resolvedPath.absPath);
+          if (!stat.isFile()) {
+            throw new StudioPathError(`Path is not a regular file: ${resolvedPath.relPath}`, 400);
+          }
+        }
+        unifiedSnapshotMap.set(resolvedPath.relPath, {
+          relPath: resolvedPath.relPath,
+          existed,
+          previousContent: existed ? fs.readFileSync(resolvedPath.absPath, 'utf8') : null,
+        });
+      }
+      return resolvedPath;
+    };
 
     const applyBatchIntoTurn = (batch: StudioEdit[]) => {
       const { editedPaths, snapshot } = this.applyAtomicEdits(batch, `chat:${message.slice(0, 40)}`, {
@@ -1661,6 +1968,9 @@ export class StudioSession {
         }
       }
       for (const p of editedPaths) allEditedPaths.add(p);
+      if (editedPaths.length > 0) {
+        dirtySinceLastBuild = true;
+      }
     };
 
     const makeTurnSnapshot = (): UndoSnapshot => ({
@@ -1669,26 +1979,224 @@ export class StudioSession {
       files: Array.from(unifiedSnapshotMap.values()),
     });
 
-    applyBatchIntoTurn(parsed.edits);
+    const executeAgentTool = async (
+      call: ParsedAgentToolCall
+    ): Promise<{ result: Record<string, unknown>; ok: boolean; summary: string }> => {
+      const startedAt = Date.now();
+      let ok = true;
+      let summary = '';
+      let result: Record<string, unknown>;
 
-    if (!options.rebuild) {
-      this.pushSnapshot(makeTurnSnapshot());
-      return {
-        ok: true,
-        mode: 'chat',
-        provider: resolved.provider,
-        reply: parsed.reply,
-        edits: Array.from(allEditedPaths),
-        repaired: false,
-        repairAttempts: 0,
-      };
-    }
+      try {
+        if (call.tool === 'list_files') {
+          const files = this.listFiles();
+          summary = `Listed ${files.length} files`;
+          result = { ok: true, files };
+        } else if (call.tool === 'read_file') {
+          const reqPath = typeof call.args.path === 'string' ? call.args.path : '';
+          const { relPath } = this.resolveConfinedPath(reqPath, { mustExist: true });
+          const fullContent = this.readFile(relPath);
+          const buf = Buffer.from(fullContent, 'utf8');
+          const truncated = buf.byteLength > MAX_AGENT_READ_BYTES;
+          const content = truncated ? buf.subarray(0, MAX_AGENT_READ_BYTES).toString('utf8') : fullContent;
+          summary = `Read ${relPath}${truncated ? ' (truncated to 24KB)' : ''}`;
+          result = { ok: true, path: relPath, content, truncated };
+        } else if (call.tool === 'search_code') {
+          const query = typeof call.args.query === 'string' ? call.args.query : '';
+          const matches = this.searchCode(query, MAX_AGENT_SEARCH_MATCHES);
+          summary = `Found ${matches.length} matches for "${query.slice(0, 40)}"`;
+          result = { ok: true, query, matches, count: matches.length };
+        } else if (call.tool === 'write_file') {
+          const reqPath = typeof call.args.path === 'string' ? call.args.path : '';
+          if (typeof call.args.content !== 'string') {
+            throw new StudioPathError('write_file requires string "content"', 400);
+          }
+          captureOriginalForTurn(reqPath);
+          const written = this.writeFile(reqPath, call.args.content, { recordUndo: false });
+          allEditedPaths.add(written.path);
+          dirtySinceLastBuild = true;
+          summary = `Wrote ${written.path} (${written.bytes} bytes)`;
+          result = { ok: true, path: written.path, bytes: written.bytes };
+        } else if (call.tool === 'delete_file') {
+          const reqPath = typeof call.args.path === 'string' ? call.args.path : '';
+          captureOriginalForTurn(reqPath);
+          const deleted = this.deleteFile(reqPath, { recordUndo: false });
+          if (deleted.deleted) {
+            allEditedPaths.add(deleted.path);
+            dirtySinceLastBuild = true;
+          }
+          summary = deleted.deleted ? `Deleted ${deleted.path}` : `File not found: ${deleted.path}`;
+          result = { ok: true, path: deleted.path, deleted: deleted.deleted };
+        } else if (call.tool === 'build_and_check') {
+          if (!options.rebuild) {
+            dirtySinceLastBuild = false;
+            summary = 'Build check skipped (no rebuild hook)';
+            result = { ok: true, skipped: true };
+          } else {
+            try {
+              await options.rebuild();
+              dirtySinceLastBuild = false;
+              if (sawBuildFailureInLoop) {
+                repairedInLoop = true;
+              }
+              summary = 'Build succeeded';
+              result = { ok: true };
+            } catch (buildErr) {
+              const errMsg = buildErr instanceof Error ? buildErr.message : String(buildErr);
+              ok = false;
+              dirtySinceLastBuild = true;
+              sawBuildFailureInLoop = true;
+              summary = `Build failed: ${errMsg.slice(0, 120)}`;
+              result = { ok: false, error: errMsg };
+            }
+          }
+        } else {
+          ok = false;
+          summary = `Unknown tool: ${String(call.tool)}`;
+          result = { ok: false, error: summary };
+        }
+      } catch (err) {
+        ok = false;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        summary = `${call.tool} error: ${errMsg.slice(0, 120)}`;
+        result = { ok: false, error: errMsg };
+      }
 
-    let attempt = 0;
-    let lastError = '';
-    let lastRaw = initialRaw;
+      agentSteps.push({
+        step: agentSteps.length + 1,
+        tool: call.tool,
+        summary,
+        ok,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+
+      return { result, ok, summary };
+    };
 
     try {
+      let parsed: ParsedLlmResponse = { reply: 'Updated your Swift project.', edits: [] };
+      let lastRaw = '';
+      let toolStepsUsed = 0;
+
+      // Multi-step autonomous agent loop (up to `maxAgentSteps` tool calls, plus final synthesis turn).
+      for (let turn = 0; turn <= maxAgentSteps; turn++) {
+        const allowTools = toolStepsUsed < maxAgentSteps;
+        const systemPrompt = buildStudioSystemPrompt(readProjectContext());
+        const llmRes = await callLlmProvider(resolved, systemPrompt, conversation, fetchFn, {
+          enableTools: allowTools,
+        });
+        lastRaw = llmRes.rawText;
+
+        const pendingToolCalls: ParsedAgentToolCall[] = [];
+        if (allowTools && llmRes.nativeToolCalls.length > 0) {
+          for (const tc of llmRes.nativeToolCalls) {
+            if (!STUDIO_AGENT_TOOL_NAMES.has(tc.function.name)) continue;
+            let parsedArgs: Record<string, unknown> = {};
+            try {
+              const rawParsed = JSON.parse(tc.function.arguments || '{}');
+              if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+                parsedArgs = rawParsed as Record<string, unknown>;
+              }
+            } catch {
+              parsedArgs = {};
+            }
+            pendingToolCalls.push({
+              id: tc.id,
+              tool: tc.function.name as StudioAgentToolName,
+              args: parsedArgs,
+              native: true,
+            });
+          }
+        } else if (allowTools) {
+          const jsonTool = parseAgentJsonToolCall(llmRes.rawText, toolStepsUsed + 1);
+          if (jsonTool) {
+            pendingToolCalls.push(jsonTool);
+          }
+        }
+
+        if (pendingToolCalls.length > 0) {
+          if (pendingToolCalls[0]!.native) {
+            conversation.push({
+              role: 'assistant',
+              content: llmRes.rawText || null,
+              tool_calls: llmRes.nativeToolCalls,
+            });
+          } else {
+            conversation.push({
+              role: 'assistant',
+              content: llmRes.rawText,
+            });
+          }
+
+          for (const tc of pendingToolCalls) {
+            toolStepsUsed += 1;
+            const { result } = await executeAgentTool(tc);
+            if (tc.native) {
+              conversation.push({
+                role: 'tool',
+                tool_call_id: tc.id,
+                name: tc.tool,
+                content: JSON.stringify(result),
+              });
+            } else {
+              conversation.push({
+                role: 'user',
+                content: `Tool result (${tc.tool}):\n${JSON.stringify(result)}`,
+              });
+            }
+            if (toolStepsUsed >= maxAgentSteps) {
+              break;
+            }
+          }
+
+          if (toolStepsUsed >= maxAgentSteps && !pendingToolCalls[0]!.native) {
+            conversation.push({
+              role: 'user',
+              content:
+                'You have reached the tool step limit. Return your final JSON response now: { "reply": "<short explanation>", "edits": [] }.',
+            });
+          }
+          continue;
+        }
+
+        parsed = parseLlmJsonResponse(llmRes.rawText);
+        break;
+      }
+
+      if (parsed.edits.length > 0) {
+        applyBatchIntoTurn(parsed.edits);
+      }
+
+      if (allEditedPaths.size === 0) {
+        return {
+          ok: true,
+          mode: 'chat',
+          provider: resolved.provider,
+          reply: parsed.reply,
+          edits: [],
+          repaired: false,
+          repairAttempts: 0,
+          agentSteps,
+        };
+      }
+
+      if (!options.rebuild || !dirtySinceLastBuild) {
+        this.pushSnapshot(makeTurnSnapshot());
+        return {
+          ok: true,
+          mode: 'chat',
+          provider: resolved.provider,
+          reply: parsed.reply,
+          edits: Array.from(allEditedPaths),
+          repaired: repairedInLoop,
+          repairAttempts: 0,
+          agentSteps,
+        };
+      }
+
+      let attempt = 0;
+      let lastError = '';
+
       while (true) {
         try {
           await options.rebuild();
@@ -1699,8 +2207,9 @@ export class StudioSession {
             provider: resolved.provider,
             reply: parsed.reply,
             edits: Array.from(allEditedPaths),
-            repaired: attempt > 0,
+            repaired: attempt > 0 || repairedInLoop,
             repairAttempts: attempt,
+            agentSteps,
           };
         } catch (err) {
           lastError = err instanceof Error ? err.message : String(err);
@@ -1716,6 +2225,7 @@ export class StudioSession {
               repairAttempts: attempt,
               rolledBack: true,
               error: lastError,
+              agentSteps,
             };
           }
 
@@ -1732,7 +2242,10 @@ export class StudioSession {
           });
 
           const repairSystemPrompt = buildStudioSystemPrompt(readProjectContext());
-          lastRaw = await callLlmProvider(resolved, repairSystemPrompt, conversation, fetchFn);
+          const repairRes = await callLlmProvider(resolved, repairSystemPrompt, conversation, fetchFn, {
+            enableTools: false,
+          });
+          lastRaw = repairRes.rawText;
           parsed = parseLlmJsonResponse(lastRaw);
           if (parsed.edits.length > 0) {
             applyBatchIntoTurn(parsed.edits);
@@ -1740,7 +2253,9 @@ export class StudioSession {
         }
       }
     } catch (err) {
-      this.rollbackSnapshot(makeTurnSnapshot());
+      if (unifiedSnapshotMap.size > 0) {
+        this.rollbackSnapshot(makeTurnSnapshot());
+      }
       throw err;
     }
   }
@@ -1752,6 +2267,7 @@ export class StudioSession {
 
 export interface StudioApiHooks {
   lanUrl?: string | null;
+  getLanUrl?: () => string | null;
   appName?: string;
   device?: string;
   rebuild?: (changedFile?: string) => Promise<void>;
@@ -1871,19 +2387,52 @@ export async function handleStudioApiRequest(
   }
 
   if (pathname === '/api/studio/status' && req.method === 'GET') {
+    const resolvedLanUrl = hooks.getLanUrl ? hooks.getLanUrl() : (hooks.lanUrl ?? null);
     return Response.json({
       ok: true,
       studioMode: true,
       projectDir: session.projectDir,
       appName: hooks.appName ?? path.basename(session.projectDir),
       device: hooks.device ?? 'iphone-17-pro',
-      lanUrl: hooks.lanUrl ?? null,
+      lanUrl: resolvedLanUrl,
       files: session.listFiles(),
       canUndo: session.canUndo,
       undoDepth: session.undoDepth,
       quickMods: STUDIO_QUICK_MODS,
       templates: STUDIO_TEMPLATES.map(({ id, name, tagline }) => ({ id, name, tagline })),
       llmConfigured: resolveLlmProvider(undefined, hooks.env) !== null,
+    });
+  }
+
+  if (pathname === '/api/studio/qr.svg' && req.method === 'GET') {
+    const resolvedLanUrl = hooks.getLanUrl ? hooks.getLanUrl() : (hooks.lanUrl ?? null);
+    const defaultTarget = resolvedLanUrl ?? url.origin;
+    const requestedText = url.searchParams.get('text');
+    let targetText = defaultTarget;
+    if (requestedText !== null) {
+      const allowed = new Set<string>([url.origin]);
+      if (resolvedLanUrl) allowed.add(resolvedLanUrl);
+      if (!allowed.has(requestedText)) {
+        return Response.json(
+          { ok: false, error: 'QR text parameter must match the active LAN URL or server origin' },
+          { status: 400 }
+        );
+      }
+      targetText = requestedText;
+    }
+    if (!targetText) {
+      return Response.json({ ok: false, error: 'No URL available for QR code' }, { status: 400 });
+    }
+    const svg = renderQrSvg(targetText);
+    if (!svg) {
+      return Response.json({ ok: false, error: 'URL exceeds QR code capacity' }, { status: 400 });
+    }
+    return new Response(svg, {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
     });
   }
 

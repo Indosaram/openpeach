@@ -1,0 +1,18 @@
+{
+  "name": "OpenPeach iOS Studio",
+  "short_name": "OpenPeach",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0e17",
+  "theme_color": "#0b0e17",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%230b0e17'/%3E%3Ccircle cx='256' cy='272' r='148' fill='%23ff9473'/%3E%3Cpath d='M256 124c38-44 92-48 112-30-16 36-52 62-112 56z' fill='%2334d399'/%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

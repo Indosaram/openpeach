@@ -19,7 +19,6 @@ struct PowderlineGameView: View {
                 Canvas { graphics, size in
                     engine.render(into: &graphics, size: size)
                 }
-                .ignoresSafeArea()
 
                 VStack(spacing: 0) {
                     // Top HUD bar
@@ -156,6 +155,7 @@ struct PowderlineGameView: View {
                     .padding(.bottom, 34)
                 }
             }
+            .ignoresSafeArea()
         }
     }
 }

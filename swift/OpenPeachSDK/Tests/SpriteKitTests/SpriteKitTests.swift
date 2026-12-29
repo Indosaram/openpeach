@@ -427,4 +427,30 @@ struct SpriteKitTests {
         #expect(scene.view?.showsNodeCount == true)
         #expect((scene.view?.layer.sublayers?.count ?? 0) == 1)
     }
+
+    @Test("SKAction.playSoundFileNamed emits audio command to host hook")
+    @MainActor
+    func playSoundFileNamedEmitsAudioCommand() {
+        final class CaptureBox: @unchecked Sendable {
+            var payloads: [String] = []
+        }
+        let box = CaptureBox()
+        SKAction.audioCommandHandler = { json in
+            box.payloads.append(json)
+        }
+        defer { SKAction.audioCommandHandler = nil }
+
+        let view = SKView(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        let scene = SKScene(size: CGSize(width: 200, height: 200))
+        let node = SKNode()
+        scene.addChild(node)
+        view.presentScene(scene)
+
+        node.run(SKAction.playSoundFileNamed("jump.wav", waitForCompletion: false))
+        view._stepFrame(currentTime: 0.016, fallbackDelta: 0.016)
+
+        #expect(box.payloads.count == 1)
+        #expect(box.payloads[0].contains("\"op\":\"play\""))
+        #expect(box.payloads[0].contains("\"name\":\"jump.wav\""))
+    }
 }

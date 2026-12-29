@@ -1,6 +1,9 @@
 import CoreGraphics
 import Foundation
 import UIKit
+#if os(WASI)
+import WASILibc
+#endif
 
 // MARK: - SKActionTimingMode
 
@@ -55,11 +58,39 @@ open class SKAction: @unchecked Sendable {
         case runBlock(@MainActor () -> Void)
         case runOnChild(name: String, action: SKAction)
         case removeFromParent
+        case playSoundFile(name: String, wait: Bool)
         case customAction(@MainActor (SKNode, CGFloat) -> Void)
         case sequence([SKAction])
         case group([SKAction])
         case repeatCount(SKAction, Int)
         case repeatForever(SKAction)
+    }
+
+    public nonisolated(unsafe) static var audioCommandHandler: (@Sendable (String) -> Void)? = nil
+
+    internal static func _emitAudioCommand(_ json: String) {
+        if let handler = audioCommandHandler {
+            handler(json)
+            return
+        }
+        #if os(WASI)
+        let hostPath = "/.openpeach_host/audio_cmd"
+        let bytes = Array(json.utf8)
+        let fd = hostPath.withCString { cPath in
+            WASILibc.open(cPath, WASILibc.O_RDWR)
+        }
+        guard fd >= 0 else { return }
+        defer { _ = WASILibc.close(fd) }
+        bytes.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var total = 0
+            while total < bytes.count {
+                let n = WASILibc.write(fd, base.advanced(by: total), bytes.count - total)
+                if n <= 0 { break }
+                total += n
+            }
+        }
+        #endif
     }
 
     internal let kind: Kind
@@ -181,6 +212,10 @@ open class SKAction: @unchecked Sendable {
 
     public class func removeFromParent() -> SKAction {
         SKAction(kind: .removeFromParent, duration: 0)
+    }
+
+    public static func playSoundFileNamed(_ soundFile: String, waitForCompletion wait: Bool) -> SKAction {
+        SKAction(kind: .playSoundFile(name: soundFile, wait: wait), duration: 0)
     }
 
     public class func customAction(
@@ -312,6 +347,13 @@ internal final class _SKActionRunner {
             isFinished = true
             node.removeFromParent()
             return scaledDt
+        case .playSoundFile(let soundFile, _):
+            isFinished = true
+            let escaped = soundFile
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            SKAction._emitAudioCommand("{\"op\":\"play\",\"name\":\"\(escaped)\",\"volume\":0.8}")
+            return scaledDt
         default:
             return stepLeaf(on: node, dt: scaledDt)
         }
@@ -430,7 +472,7 @@ internal final class _SKActionRunner {
             break
         case let .customAction(block):
             block(node, CGFloat(elapsed))
-        case .runBlock, .runOnChild, .removeFromParent, .sequence, .group, .repeatCount, .repeatForever:
+        case .runBlock, .runOnChild, .removeFromParent, .playSoundFile, .sequence, .group, .repeatCount, .repeatForever:
             break
         }
     }

@@ -994,15 +994,23 @@ function hasValidWasmMagic(filePath: string): boolean {
 }
 
 function resolveSwiftExecutable(): string {
-  const swiftlySwift = path.join(process.env.HOME ?? '', '.swiftly/bin/swift');
+  const override = process.env.OPENPEACH_SWIFT_BIN?.trim();
+  if (override && fs.existsSync(override)) return override;
+  const exe = process.platform === 'win32' ? 'swift.exe' : 'swift';
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
+  const swiftlySwift = path.join(home, '.swiftly', 'bin', exe);
   if (fs.existsSync(swiftlySwift)) return swiftlySwift;
-  return 'swift';
+  return exe;
 }
 
 function resolveSwiftcExecutable(): string {
-  const swiftlySwiftc = path.join(process.env.HOME ?? '', '.swiftly/bin/swiftc');
+  const override = process.env.OPENPEACH_SWIFTC_BIN?.trim();
+  if (override && fs.existsSync(override)) return override;
+  const exe = process.platform === 'win32' ? 'swiftc.exe' : 'swiftc';
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? os.homedir();
+  const swiftlySwiftc = path.join(home, '.swiftly', 'bin', exe);
   if (fs.existsSync(swiftlySwiftc)) return swiftlySwiftc;
-  return 'swiftc';
+  return exe;
 }
 
 /**
@@ -1014,7 +1022,9 @@ function ensureMacroPluginBinary(workspaceRoot: string): string | null {
   if (!fs.existsSync(macroSrc)) return null;
 
   const sdkDir = path.join(workspaceRoot, '.build/openpeach-sdk');
-  const macroBin = path.join(sdkDir, 'OpenPeachPreviewMacros');
+  const macroName =
+    process.platform === 'win32' ? 'OpenPeachPreviewMacros.exe' : 'OpenPeachPreviewMacros';
+  const macroBin = path.join(sdkDir, macroName);
 
   let needsBuild = !fs.existsSync(macroBin);
   if (!needsBuild) {

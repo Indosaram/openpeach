@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { OP_KEY_PHASE, OP_TICK, OP_TOUCH_PHASE } from '../../core/src/scene-commit-format.ts';
-import { createBrowserFrameworkRuntime } from '../src/browser-runtime.ts';
+import { createBrowserFrameworkRuntime, createWebAudioEngine } from '../src/browser-runtime.ts';
 
 const INDEX_HTML_PATH = path.resolve(import.meta.dir, '../public/index.html');
 
@@ -261,5 +261,141 @@ describe('web host index.html game-loop, multi-touch, Safari CSS & keyboard wiri
     expect(html).toContain("'Space'");
     expect(html).toContain("'ArrowUp'");
     expect(html).toContain('isContentEditable');
+    expect(html).toContain('unlockStudioGameAudio');
+  });
+});
+
+describe('OpenPeachWebAudioEngine procedural SFX, mute toggle & unlock', () => {
+  test('records all SFX presets, custom tones, play filename stems, and mute state without AudioContext', () => {
+    const audio = createWebAudioEngine();
+    expect(audio.isMuted()).toBe(false);
+    expect(audio.isUnlocked()).toBe(false);
+    // Gracefully no-ops in non-browser environment without AudioContext
+    expect(audio.unlock()).toBe(false);
+
+    const presets = ['jump', 'boost', 'trick', 'land', 'crash', 'coin', 'score', 'chime', 'pop'];
+    for (const name of presets) {
+      expect(audio.handleCommand(JSON.stringify({ op: 'sfx', name, volume: 0.5 }))).toBe(true);
+    }
+
+    expect(audio.handleCommand({ op: 'tone', freq: 660, duration: 0.2, wave: 'square', volume: 0.4 })).toBe(true);
+    expect(audio.handleCommand({ op: 'play', name: 'sfx/jump.wav' })).toBe(true);
+    expect(audio.handleCommand({ op: 'play', name: 'unknown_fx.ogg' })).toBe(true);
+    expect(audio.handleCommand('{not-valid-json')).toBe(false);
+
+    const log = audio.getLog();
+    expect(log).toHaveLength(presets.length + 3);
+    expect(log.slice(0, presets.length).map((c) => c.resolvedPreset)).toEqual(presets);
+    expect(log[presets.length]).toMatchObject({ op: 'tone', freq: 660, duration: 0.2, wave: 'square', muted: false });
+    expect(log[presets.length + 1]).toMatchObject({ op: 'play', name: 'sfx/jump.wav', resolvedPreset: 'jump' });
+    expect(log[presets.length + 2]).toMatchObject({ op: 'play', name: 'unknown_fx.ogg', resolvedPreset: 'chime' });
+
+    // Mute toggle
+    audio.setMuted(true);
+    expect(audio.isMuted()).toBe(true);
+    expect(audio.handleCommand({ op: 'sfx', name: 'crash' })).toBe(true);
+    expect(audio.playedCommands.at(-1)?.muted).toBe(true);
+    expect(audio.playedCommands.at(-1)?.synthesized).toBe(false);
+
+    audio.setMuted(false);
+    expect(audio.isMuted()).toBe(false);
+  });
+
+  test('unlocks and synthesizes OscillatorNode + GainNode envelopes with a mock AudioContext', () => {
+    let resumed = 0;
+    let oscCount = 0;
+    let stoppedCount = 0;
+
+    class MockAudioContext {
+      state = 'suspended';
+      currentTime = 1.0;
+      destination = {};
+      async resume() {
+        resumed += 1;
+        this.state = 'running';
+      }
+      createBuffer() {
+        return {};
+      }
+      createBufferSource() {
+        return { buffer: null, connect() {}, start() {} };
+      }
+      createOscillator() {
+        oscCount += 1;
+        return {
+          type: 'sine',
+          frequency: {
+            setValueAtTime() {},
+            exponentialRampToValueAtTime() {},
+          },
+          connect() {},
+          disconnect() {},
+          start() {},
+          stop() {
+            stoppedCount += 1;
+          },
+          onended: null as null | (() => void),
+        };
+      }
+      createGain() {
+        return {
+          gain: {
+            setValueAtTime() {},
+            linearRampToValueAtTime() {},
+            exponentialRampToValueAtTime() {},
+          },
+          connect() {},
+          disconnect() {},
+        };
+      }
+    }
+
+    const prevAudioCtx = (globalThis as any).AudioContext;
+    (globalThis as any).AudioContext = MockAudioContext;
+    try {
+      const audio = createWebAudioEngine();
+      expect(audio.unlock()).toBe(true);
+      expect(audio.isUnlocked()).toBe(true);
+      expect(resumed).toBe(1);
+
+      expect(audio.handleCommand({ op: 'sfx', name: 'trick' })).toBe(true);
+      expect(audio.playedCommands.at(-1)?.synthesized).toBe(true);
+      // Trick arpeggio creates 3 notes
+      expect(oscCount).toBe(3);
+
+      expect(audio.handleCommand({ op: 'stop' })).toBe(true);
+      expect(stoppedCount).toBeGreaterThanOrEqual(3);
+    } finally {
+      if (prevAudioCtx === undefined) {
+        delete (globalThis as any).AudioContext;
+      } else {
+        (globalThis as any).AudioContext = prevAudioCtx;
+      }
+    }
+  });
+
+  test('createBrowserFrameworkRuntime exposes unlockAudio, setAudioMuted, isAudioMuted, and getAudioLog', async () => {
+    const rt = await createBrowserFrameworkRuntime({
+      wasmBytes: buildFrameworkTestWasmModule(),
+      appName: 'AudioRuntimeTest',
+      previewId: 'audio-runtime-test',
+      hostImports: {
+        test_tick: () => 0,
+        test_touch: () => 1,
+        test_key: () => 1,
+      },
+    });
+
+    expect(typeof rt.unlockAudio).toBe('function');
+    expect(typeof rt.setAudioMuted).toBe('function');
+    expect(typeof rt.isAudioMuted).toBe('function');
+    expect(typeof rt.getAudioLog).toBe('function');
+
+    expect(rt.isAudioMuted()).toBe(false);
+    rt.setAudioMuted(true);
+    expect(rt.isAudioMuted()).toBe(true);
+    rt.audioEngine.handleCommand({ op: 'sfx', name: 'jump' });
+    expect(rt.getAudioLog()).toHaveLength(1);
+    expect(rt.getAudioLog()[0]?.resolvedPreset).toBe('jump');
   });
 });

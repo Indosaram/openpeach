@@ -6056,8 +6056,470 @@ export interface BrowserFrameworkRuntimeOptions {
   deferredPackManifestUrl?: string;
   /** Optional expected manifest SHA-256 hash to guard against stale/mismatched deferred packs. */
   expectedDeferredPackManifestSha256?: string;
+  /** Optional pre-created WebAudio procedural SFX engine instance. */
+  audioEngine?: OpenPeachWebAudioEngine;
   /** `openpeach_host` bridge imports merged over the runtime's own (e.g. `createStaticSwiftWasmHostImports`). */
   hostImports?: Partial<OpenPeachHostImports>;
+}
+
+// ============================================================================
+// WebAudio Procedural Game SFX Engine (`OpenPeachWebAudioEngine`)
+// ============================================================================
+
+export type WebAudioCommandOp = 'sfx' | 'tone' | 'play' | 'stop';
+
+export interface WebAudioCommand {
+  op: WebAudioCommandOp;
+  name?: string;
+  freq?: number;
+  duration?: number;
+  wave?: OscillatorType;
+  volume?: number;
+  pitch?: number;
+}
+
+export interface WebAudioPlayedCommand extends WebAudioCommand {
+  resolvedPreset?: string;
+  muted: boolean;
+  synthesized: boolean;
+  timestampMs: number;
+}
+
+export interface OpenPeachWebAudioEngine {
+  readonly playedCommands: WebAudioPlayedCommand[];
+  unlock(): boolean;
+  isUnlocked(): boolean;
+  setMuted(muted: boolean): void;
+  isMuted(): boolean;
+  handleCommand(rawJsonOrObj: string | Record<string, unknown> | null | undefined): boolean;
+  getLog(): WebAudioPlayedCommand[];
+  clearLog(): void;
+}
+
+const KNOWN_SFX_PRESETS = new Set([
+  'jump',
+  'boost',
+  'trick',
+  'land',
+  'crash',
+  'coin',
+  'score',
+  'chime',
+  'pop',
+]);
+
+const VALID_WAVE_TYPES = new Set<OscillatorType>(['sine', 'square', 'sawtooth', 'triangle']);
+
+function normalizeWaveType(wave: unknown, fallback: OscillatorType = 'triangle'): OscillatorType {
+  if (typeof wave === 'string' && VALID_WAVE_TYPES.has(wave as OscillatorType)) {
+    return wave as OscillatorType;
+  }
+  return fallback;
+}
+
+function clampNumber(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+function resolvePlayFilenamePreset(name?: string): string {
+  if (!name || typeof name !== 'string') return 'chime';
+  const base = name.split('/').pop()?.split('\\').pop() ?? name;
+  const stem = base.replace(/\.[^.]+$/, '').trim().toLowerCase();
+  if (KNOWN_SFX_PRESETS.has(stem)) return stem;
+  for (const preset of KNOWN_SFX_PRESETS) {
+    if (stem.includes(preset)) return preset;
+  }
+  return 'chime';
+}
+
+/**
+ * Procedural WebAudio SFX engine for OpenPeach games.
+ * Synthesizes crisp zero-asset arcade sound effects via OscillatorNode + GainNode
+ * envelopes, unlocks cleanly on first iOS Safari pointer gesture, and gracefully
+ * no-ops in non-browser/test environments while recording `playedCommands`.
+ */
+export function createWebAudioEngine(): OpenPeachWebAudioEngine {
+  let ctx: AudioContext | null = null;
+  let muted = false;
+  let unlocked = false;
+  const playedCommands: WebAudioPlayedCommand[] = [];
+  const activeOscillators = new Set<OscillatorNode>();
+
+  function getAudioContextCtor(): (new () => AudioContext) | null {
+    const g = globalThis as unknown as {
+      AudioContext?: new () => AudioContext;
+      webkitAudioContext?: new () => AudioContext;
+    };
+    return g.AudioContext ?? g.webkitAudioContext ?? null;
+  }
+
+  function ensureContext(): AudioContext | null {
+    if (ctx) return ctx;
+    const Ctor = getAudioContextCtor();
+    if (!Ctor) return null;
+    try {
+      ctx = new Ctor();
+      return ctx;
+    } catch {
+      return null;
+    }
+  }
+
+  function unlock(): boolean {
+    const audioCtx = ensureContext();
+    if (!audioCtx) {
+      return false;
+    }
+    try {
+      if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+        void audioCtx.resume().catch(() => {});
+      }
+      // Play a silent 1-sample buffer to satisfy iOS Safari autoplay unlock
+      if (!unlocked && typeof audioCtx.createBuffer === 'function' && typeof audioCtx.createBufferSource === 'function') {
+        const silent = audioCtx.createBuffer(1, 1, 22050);
+        const src = audioCtx.createBufferSource();
+        src.buffer = silent;
+        src.connect(audioCtx.destination);
+        src.start(0);
+      }
+      unlocked = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function stopAll(): void {
+    for (const osc of activeOscillators) {
+      try {
+        osc.stop();
+        osc.disconnect();
+      } catch {
+        // Ignore already-stopped oscillators
+      }
+    }
+    activeOscillators.clear();
+  }
+
+  function scheduleTone(
+    audioCtx: AudioContext,
+    opts: {
+      freqStart: number;
+      freqEnd?: number;
+      duration: number;
+      wave: OscillatorType;
+      volume: number;
+      delay?: number;
+      pitch?: number;
+    }
+  ): void {
+    const pitch = clampNumber(opts.pitch, 0.25, 4.0, 1.0);
+    const dur = clampNumber(opts.duration, 0.015, 4.0, 0.14);
+    const vol = clampNumber(opts.volume, 0.001, 1.0, 0.22);
+    const delay = clampNumber(opts.delay, 0, 2.0, 0);
+    const t0 = audioCtx.currentTime + delay;
+
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+
+    osc.type = opts.wave;
+    const f0 = Math.max(20, opts.freqStart * pitch);
+    osc.frequency.setValueAtTime(f0, t0);
+    if (opts.freqEnd !== undefined) {
+      const f1 = Math.max(20, opts.freqEnd * pitch);
+      osc.frequency.exponentialRampToValueAtTime(f1, t0 + dur);
+    }
+
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.linearRampToValueAtTime(vol, t0 + Math.min(0.012, dur * 0.2));
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    activeOscillators.add(osc);
+    osc.onended = () => {
+      activeOscillators.delete(osc);
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    };
+
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
+  }
+
+  function synthesizePreset(
+    audioCtx: AudioContext,
+    preset: string,
+    volume: number,
+    pitch: number
+  ): void {
+    switch (preset) {
+      case 'jump':
+        // Upward frequency sweep (240Hz -> 520Hz, 0.14s, triangle)
+        scheduleTone(audioCtx, {
+          freqStart: 240,
+          freqEnd: 520,
+          duration: 0.14,
+          wave: 'triangle',
+          volume,
+          pitch,
+        });
+        break;
+      case 'boost':
+        // Energetic dual-tone sweep (300Hz -> 880Hz, 0.22s, sawtooth + triangle)
+        scheduleTone(audioCtx, {
+          freqStart: 300,
+          freqEnd: 880,
+          duration: 0.22,
+          wave: 'sawtooth',
+          volume: volume * 0.7,
+          pitch,
+        });
+        scheduleTone(audioCtx, {
+          freqStart: 450,
+          freqEnd: 1120,
+          duration: 0.2,
+          wave: 'triangle',
+          volume: volume * 0.65,
+          delay: 0.02,
+          pitch,
+        });
+        break;
+      case 'trick':
+        // Celebratory bright arpeggio (523Hz -> 659Hz -> 784Hz, 0.18s)
+        scheduleTone(audioCtx, {
+          freqStart: 523.25,
+          duration: 0.07,
+          wave: 'triangle',
+          volume: volume * 0.85,
+          delay: 0,
+          pitch,
+        });
+        scheduleTone(audioCtx, {
+          freqStart: 659.25,
+          duration: 0.07,
+          wave: 'triangle',
+          volume: volume * 0.9,
+          delay: 0.055,
+          pitch,
+        });
+        scheduleTone(audioCtx, {
+          freqStart: 783.99,
+          duration: 0.09,
+          wave: 'sine',
+          volume,
+          delay: 0.11,
+          pitch,
+        });
+        break;
+      case 'land':
+        // Warm chord chime (440Hz + 659Hz, 0.16s, sine + triangle)
+        scheduleTone(audioCtx, {
+          freqStart: 440,
+          duration: 0.16,
+          wave: 'sine',
+          volume: volume * 0.8,
+          pitch,
+        });
+        scheduleTone(audioCtx, {
+          freqStart: 659.25,
+          duration: 0.16,
+          wave: 'triangle',
+          volume: volume * 0.6,
+          pitch,
+        });
+        break;
+      case 'crash':
+        // Low thud / downward sweep (180Hz -> 65Hz, 0.2s, sawtooth)
+        scheduleTone(audioCtx, {
+          freqStart: 180,
+          freqEnd: 65,
+          duration: 0.2,
+          wave: 'sawtooth',
+          volume: volume * 0.95,
+          pitch,
+        });
+        scheduleTone(audioCtx, {
+          freqStart: 110,
+          freqEnd: 42,
+          duration: 0.18,
+          wave: 'square',
+          volume: volume * 0.5,
+          pitch,
+        });
+        break;
+      case 'coin':
+        // Crisp arcade coin ding (988Hz -> 1319Hz)
+        scheduleTone(audioCtx, {
+          freqStart: 987.77,
+          duration: 0.06,
+          wave: 'triangle',
+          volume: volume * 0.85,
+          delay: 0,
+          pitch,
+        });
+        scheduleTone(audioCtx, {
+          freqStart: 1318.51,
+          duration: 0.11,
+          wave: 'sine',
+          volume,
+          delay: 0.055,
+          pitch,
+        });
+        break;
+      case 'score':
+        // Bright rising score tone (659Hz -> 880Hz)
+        scheduleTone(audioCtx, {
+          freqStart: 659.25,
+          freqEnd: 880,
+          duration: 0.14,
+          wave: 'triangle',
+          volume,
+          pitch,
+        });
+        break;
+      case 'pop':
+        // Quick percussive pop
+        scheduleTone(audioCtx, {
+          freqStart: 420,
+          freqEnd: 180,
+          duration: 0.06,
+          wave: 'sine',
+          volume,
+          pitch,
+        });
+        break;
+      case 'chime':
+      default:
+        // Bright chime fallback
+        scheduleTone(audioCtx, {
+          freqStart: 880,
+          duration: 0.16,
+          wave: 'sine',
+          volume: volume * 0.8,
+          pitch,
+        });
+        scheduleTone(audioCtx, {
+          freqStart: 1318.51,
+          duration: 0.16,
+          wave: 'triangle',
+          volume: volume * 0.5,
+          delay: 0.02,
+          pitch,
+        });
+        break;
+    }
+  }
+
+  function handleCommand(rawJsonOrObj: string | Record<string, unknown> | null | undefined): boolean {
+    if (rawJsonOrObj == null) return false;
+    let parsed: Record<string, unknown>;
+    if (typeof rawJsonOrObj === 'string') {
+      try {
+        const res = JSON.parse(rawJsonOrObj);
+        if (!res || typeof res !== 'object') return false;
+        parsed = res as Record<string, unknown>;
+      } catch {
+        return false;
+      }
+    } else if (typeof rawJsonOrObj === 'object') {
+      parsed = rawJsonOrObj;
+    } else {
+      return false;
+    }
+
+    const rawOp = typeof parsed.op === 'string' ? parsed.op.trim().toLowerCase() : 'sfx';
+    const op: WebAudioCommandOp =
+      rawOp === 'sfx' || rawOp === 'tone' || rawOp === 'play' || rawOp === 'stop'
+        ? rawOp
+        : 'sfx';
+    const name = typeof parsed.name === 'string' ? parsed.name.trim() : undefined;
+    const freq = typeof parsed.freq === 'number' && Number.isFinite(parsed.freq) ? parsed.freq : undefined;
+    const duration =
+      typeof parsed.duration === 'number' && Number.isFinite(parsed.duration) ? parsed.duration : undefined;
+    const wave =
+      typeof parsed.wave === 'string' && VALID_WAVE_TYPES.has(parsed.wave as OscillatorType)
+        ? (parsed.wave as OscillatorType)
+        : undefined;
+    const volume = clampNumber(parsed.volume, 0.01, 1.0, 0.24);
+    const pitch = clampNumber(parsed.pitch, 0.25, 4.0, 1.0);
+
+    let resolvedPreset: string | undefined;
+    if (op === 'sfx') {
+      const candidate = (name ?? 'chime').toLowerCase();
+      resolvedPreset = KNOWN_SFX_PRESETS.has(candidate) ? candidate : 'chime';
+    } else if (op === 'play') {
+      resolvedPreset = resolvePlayFilenamePreset(name);
+    }
+
+    let synthesized = false;
+    if (op === 'stop') {
+      stopAll();
+    } else if (!muted) {
+      const audioCtx = ensureContext();
+      if (audioCtx) {
+        try {
+          if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+            void audioCtx.resume().catch(() => {});
+          }
+          if (op === 'tone') {
+            scheduleTone(audioCtx, {
+              freqStart: clampNumber(freq, 20, 12000, 440),
+              duration: clampNumber(duration, 0.015, 4.0, 0.14),
+              wave: normalizeWaveType(wave, 'sine'),
+              volume,
+              pitch,
+            });
+          } else {
+            synthesizePreset(audioCtx, resolvedPreset ?? 'chime', volume, pitch);
+          }
+          synthesized = true;
+        } catch {
+          synthesized = false;
+        }
+      }
+    }
+
+    playedCommands.push({
+      op,
+      ...(name !== undefined ? { name } : {}),
+      ...(freq !== undefined ? { freq } : {}),
+      ...(duration !== undefined ? { duration } : {}),
+      ...(wave !== undefined ? { wave } : {}),
+      volume,
+      pitch,
+      ...(resolvedPreset !== undefined ? { resolvedPreset } : {}),
+      muted,
+      synthesized,
+      timestampMs: Date.now(),
+    });
+    if (playedCommands.length > 256) {
+      playedCommands.splice(0, playedCommands.length - 256);
+    }
+    return true;
+  }
+
+  return {
+    playedCommands,
+    unlock,
+    isUnlocked: () => unlocked,
+    setMuted(nextMuted: boolean) {
+      muted = Boolean(nextMuted);
+      if (muted) stopAll();
+    },
+    isMuted: () => muted,
+    handleCommand,
+    getLog: () => playedCommands.slice(),
+    clearLog() {
+      playedCommands.length = 0;
+    },
+  };
 }
 
 /**
@@ -6104,6 +6566,16 @@ export async function createBrowserFrameworkRuntime(
     (window as any).__OPENPEACH_DEFERRED_PACK_LOADER__ = deferredPackLoader;
   }
 
+  const audioEngine: OpenPeachWebAudioEngine =
+    options.audioEngine ??
+    (typeof window !== 'undefined' && (window as any).__openpeachAudio
+      ? ((window as any).__openpeachAudio as OpenPeachWebAudioEngine)
+      : createWebAudioEngine());
+
+  if (typeof window !== 'undefined') {
+    (window as any).__openpeachAudio = audioEngine;
+  }
+
   const wasmHandle = await instantiateSwiftWasmApp({
     wasmModule: options.wasmModule,
     wasmBytes: options.wasmBytes,
@@ -6121,6 +6593,9 @@ export async function createBrowserFrameworkRuntime(
     registerFont: options.registerFont,
     deferredPackLoader,
     hostImports: options.hostImports,
+    ...({
+      onAudioCommand: (cmd: string | Record<string, unknown>) => audioEngine.handleCommand(cmd),
+    } as Record<string, unknown>),
   });
 
   let frameNumber = 0;
@@ -6227,6 +6702,11 @@ export async function createBrowserFrameworkRuntime(
     commitApplier,
     wasmHandle,
     deferredPackLoader,
+    audioEngine,
+    unlockAudio: () => audioEngine.unlock(),
+    setAudioMuted: (muted: boolean) => audioEngine.setMuted(muted),
+    isAudioMuted: () => audioEngine.isMuted(),
+    getAudioLog: () => audioEngine.getLog(),
     async loadDeferredChunk(entryName: string): Promise<Uint8Array> {
       if (!deferredPackLoader) {
         throw new Error(
@@ -6532,6 +7012,7 @@ if (typeof window !== 'undefined') {
     createBrowserC3DemoRuntime,
     createBrowserReactNativeAppRuntime,
     createBrowserFrameworkRuntime,
+    createWebAudioEngine,
     createStaticSwiftWasmHostImports,
     createBrowserScrollController,
     createIndexedDBWasmByteCache,
