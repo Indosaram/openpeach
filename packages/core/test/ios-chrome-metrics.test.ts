@@ -8,6 +8,7 @@ import {
   IOS_NAVIGATION_BAR_MEASUREMENTS,
   REFERENCE_DEVICE_METRICS,
   UnknownDevicePresetError,
+  buildDeviceStatusBar,
   resolveNavigationHeaderMetrics,
 } from '../src/index.ts';
 import { createFabricBridge } from '../../react-native/src/fabric-bridge.ts';
@@ -353,5 +354,30 @@ describe('iOS 27.2 UINavigationBar vs. JS ElementsHeader chrome metrics (GAP-6 /
     });
     expect(nanSafe.deviceSafeAreaTopPt).toBe(62);
     expect(nanSafe.totalHeightPt).toBe(116);
+  });
+
+  test('buildDeviceStatusBar derives notch ear geometry and battery level from DevicePreset', () => {
+    const preset = DEVICE_PRESETS['iphone-12-pro'];
+    const bar = buildDeviceStatusBar({
+      device: preset,
+      style: 'light',
+      time: '23:28',
+      batteryLevel: 60,
+      charging: true,
+    });
+    expect(bar.style?.width).toBe(preset.width);
+    expect(bar.style?.height).toBe(preset.statusBarHeight);
+    const children = bar.children ?? [];
+    const timeNode = children.find((c) => c.testID === 'ios-status-time');
+    const wifiNode = children.find((c) => c.testID === 'ios-status-wifi');
+    const batteryNode = children.find((c) => c.testID === 'ios-status-battery');
+    expect(timeNode?.text).toBe('23:28');
+    expect(Number(timeNode?.style?.left)).toBeLessThan(preset.cutout.left);
+    expect(Number(wifiNode?.style?.left)).toBeGreaterThan(preset.cutout.left + preset.cutout.width);
+    expect(Number(batteryNode?.style?.left)).toBeGreaterThan(Number(wifiNode?.style?.left));
+    const levelNode = (batteryNode?.children ?? []).find((c) => c.testID === 'ios-status-battery-level');
+    const boltNode = (batteryNode?.children ?? []).find((c) => c.testID === 'ios-status-battery-bolt');
+    expect(levelNode?.text).toBe('60');
+    expect(boltNode).toBeDefined();
   });
 });
