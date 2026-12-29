@@ -5166,6 +5166,105 @@ extension _TapGestureModifierView: _OpenPeachPrimitiveRenderable {
     }
 }
 
+/// Continuous recognizer behind SwiftUI's `DragGesture`: with `minimumDistance == 0` it begins on
+/// touch-down, which is how SwiftUI code observes press-and-hold.
+@MainActor
+internal final class _OpenPeachDragGestureRecognizer: UIGestureRecognizer {
+    var drag = _ResolvedDragGesture(minimumDistance: 10)
+    private var startLocation: CGPoint = .zero
+    private var lastLocation: CGPoint = .zero
+    private var lastTimestamp: TimeInterval = 0
+    private var velocity: CGSize = .zero
+
+    private func value() -> DragGesture.Value {
+        let translation = CGSize(width: lastLocation.x - startLocation.x, height: lastLocation.y - startLocation.y)
+        // UIKit's normal deceleration rate (0.998/ms) projects a flick by velocity * 0.998 / (1 - 0.998) / 1000.
+        let projection: CGFloat = 0.499
+        let projected = CGSize(width: velocity.width * projection, height: velocity.height * projection)
+        return DragGesture.Value(
+            location: lastLocation,
+            startLocation: startLocation,
+            translation: translation,
+            velocity: velocity,
+            predictedEndLocation: CGPoint(x: lastLocation.x + projected.width, y: lastLocation.y + projected.height),
+            predictedEndTranslation: CGSize(
+                width: translation.width + projected.width,
+                height: translation.height + projected.height
+            )
+        )
+    }
+
+    private func beginIfPastMinimumDistance() {
+        let distance = hypot(lastLocation.x - startLocation.x, lastLocation.y - startLocation.y)
+        guard distance >= drag.minimumDistance else { return }
+        state = .began
+        drag.onChanged.forEach { $0(value()) }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard state == .possible, numberOfTouches == 1 else { return }
+        startLocation = location(in: view)
+        lastLocation = startLocation
+        lastTimestamp = event.timestamp
+        velocity = .zero
+        beginIfPastMinimumDistance()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        let next = location(in: view)
+        let dt = event.timestamp - lastTimestamp
+        if dt > 0 {
+            velocity = CGSize(width: (next.x - lastLocation.x) / dt, height: (next.y - lastLocation.y) / dt)
+        }
+        lastLocation = next
+        lastTimestamp = event.timestamp
+        if state == .possible {
+            beginIfPastMinimumDistance()
+        } else {
+            state = .changed
+            drag.onChanged.forEach { $0(value()) }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard numberOfTouches == touches.count else { return }
+        guard state == .began || state == .changed else {
+            state = .failed
+            return
+        }
+        lastLocation = location(in: view)
+        state = .ended
+        drag.onEnded.forEach { $0(value()) }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = state == .possible ? .failed : .cancelled
+    }
+}
+
+extension _DragGestureModifierView: _OpenPeachPrimitiveRenderable {
+    @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
+        guard let drag else { return _renderAnyView(content, context: context) }
+        let child = _renderAnyView(content, context: context.child("dragGesture"))
+        let (wrapper, _) = context.reuseOrCreateView(as: _OpenPeachInteractiveView.self) {
+            let v = _OpenPeachInteractiveView(frame: CGRect(origin: .zero, size: child.size))
+            v.backgroundColor = .clear
+            v.addGestureRecognizer(_OpenPeachDragGestureRecognizer())
+            return v
+        }
+        _setFrameIfChanged(wrapper, to: CGRect(origin: wrapper.frame.origin, size: child.size))
+        for case let recognizer as _OpenPeachDragGestureRecognizer in wrapper.gestureRecognizers ?? [] {
+            recognizer.drag = drag
+        }
+        _setFrameIfChanged(child.view, to: CGRect(origin: .zero, size: child.size))
+        _reconcileSubviews(of: wrapper, desired: [child.view])
+        var node = child
+        node.view = wrapper
+        node.reRenderWithProposedWidth = nil
+        return node
+    }
+}
+
 extension _NavigationTitleModifierView: _OpenPeachPrimitiveRenderable {
     @MainActor func _renderNode(context: _OpenPeachRenderContext) -> _RenderedNode {
         context.navigationSink?.title = title

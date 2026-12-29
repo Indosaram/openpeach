@@ -384,10 +384,22 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
     }
 
     public struct Shading: @unchecked Sendable {
+        internal enum GradientGeometry {
+            case linear(start: CGPoint, end: CGPoint)
+            case radial(center: CGPoint, startRadius: CGFloat, endRadius: CGFloat)
+        }
+
         internal let resolvedColor: UIColor
+        internal let gradientFill: (gradient: Gradient, geometry: GradientGeometry)?
 
         private init(color: UIColor) {
             self.resolvedColor = color
+            self.gradientFill = nil
+        }
+
+        private init(gradient: Gradient, geometry: GradientGeometry) {
+            self.resolvedColor = gradient.primaryColor.uiColor
+            self.gradientFill = gradient.stops.count > 1 ? (gradient, geometry) : nil
         }
 
         public static var foreground: Shading { Shading(color: .label) }
@@ -426,10 +438,8 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
             endPoint: CGPoint,
             options: GradientOptions = GradientOptions()
         ) -> Shading {
-            _ = startPoint
-            _ = endPoint
             _ = options
-            return Shading(color: gradient.primaryColor.uiColor)
+            return Shading(gradient: gradient, geometry: .linear(start: startPoint, end: endPoint))
         }
 
         public static func radialGradient(
@@ -439,11 +449,11 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
             endRadius: CGFloat,
             options: GradientOptions = GradientOptions()
         ) -> Shading {
-            _ = center
-            _ = startRadius
-            _ = endRadius
             _ = options
-            return Shading(color: gradient.primaryColor.uiColor)
+            return Shading(
+                gradient: gradient,
+                geometry: .radial(center: center, startRadius: startRadius, endRadius: endRadius)
+            )
         }
 
         public static func conicGradient(
@@ -805,11 +815,148 @@ public struct _OpenPeachGraphicsContext: @unchecked Sendable {
     public func fill(_ path: Path, with shading: Shading, style: FillStyle = FillStyle()) {
         let cgPath = path.cgPath
         guard !cgPath.isEmpty else { return }
-        let color = Self.rgbaTuple(shading.resolvedColor)
         let rule: CGPathFillRule = style.isEOFilled ? .evenOdd : .winding
+        if let gradientFill = shading.gradientFill {
+            let bands = Self.gradientBands(
+                gradientFill.gradient,
+                geometry: gradientFill.geometry,
+                covering: cgPath.boundingBox
+            )
+            emitScopedDraw {
+                _buffer.append(.clipPath(path: cgPath, fillRule: rule, inverse: false))
+                for band in bands {
+                    _buffer.append(.fillPath(path: band.path, color: band.color, fillRule: .evenOdd), countsAsDraw: true)
+                }
+            }
+            return
+        }
+        let color = Self.rgbaTuple(shading.resolvedColor)
         emitScopedDraw {
             _buffer.append(.fillPath(path: cgPath, color: color, fillRule: rule), countsAsDraw: true)
         }
+    }
+
+    private typealias _RGBA = (Double, Double, Double, Double)
+
+    private static func gradientColor(_ stops: [(location: Double, color: _RGBA)], at t: Double) -> _RGBA {
+        guard let upper = stops.firstIndex(where: { $0.location >= t }) else { return stops[stops.count - 1].color }
+        guard upper > 0 else { return stops[0].color }
+        let (a, b) = (stops[upper - 1], stops[upper])
+        let span = b.location - a.location
+        let f = span > 1e-9 ? (t - a.location) / span : 1.0
+        return (
+            a.color.0 + (b.color.0 - a.color.0) * f,
+            a.color.1 + (b.color.1 - a.color.1) * f,
+            a.color.2 + (b.color.2 - a.color.2) * f,
+            a.color.3 + (b.color.3 - a.color.3) * f
+        )
+    }
+
+    /// The OPCM canvas stream carries only solid fills, so a gradient is lowered to flat bands.
+    /// The band count follows the color distance: one band per ~3/255 step, capped at 48.
+    /// Linear bands never overlap, so translucent gradients composite once per pixel. Radial bands are
+    /// nested discs where the colors allow it, because abutting antialiased rings leave visible seams.
+    private static func gradientBands(
+        _ gradient: Gradient,
+        geometry: Shading.GradientGeometry,
+        covering bounds: CGRect
+    ) -> [(path: CGPath, color: _RGBA)] {
+        let stops = gradient.stops
+            .map { (location: Double($0.location), color: rgbaTuple($0.color.uiColor)) }
+            .sorted { $0.location < $1.location }
+        var colorDistance = 0.0
+        for (a, b) in zip(stops, stops.dropFirst()) {
+            colorDistance += max(
+                abs(b.color.0 - a.color.0), abs(b.color.1 - a.color.1),
+                abs(b.color.2 - a.color.2), abs(b.color.3 - a.color.3)
+            )
+        }
+        let count = max(2, min(48, Int((colorDistance * 255.0 / 3.0).rounded(.up))))
+        let corners = [
+            CGPoint(x: bounds.minX, y: bounds.minY), CGPoint(x: bounds.maxX, y: bounds.minY),
+            CGPoint(x: bounds.maxX, y: bounds.maxY), CGPoint(x: bounds.minX, y: bounds.maxY),
+        ]
+        var bands: [(path: CGPath, color: _RGBA)] = []
+
+        switch geometry {
+        case let .linear(start, end):
+            let dx = Double(end.x - start.x), dy = Double(end.y - start.y)
+            let length = (dx * dx + dy * dy).squareRoot()
+            guard length > 1e-6 else {
+                return [(CGPath(rect: bounds, transform: nil), stops[stops.count - 1].color)]
+            }
+            let ux = dx / length, uy = dy / length
+            let along = corners.map { Double($0.x - start.x) * ux + Double($0.y - start.y) * uy }
+            let across = corners.map { Double($0.y - start.y) * ux - Double($0.x - start.x) * uy }
+            let (lo, hi) = (along.min()!, along.max()!)
+            let (sideLo, sideHi) = (across.min()!, across.max()!)
+            // Whole-point edges keep axis-aligned bands free of antialiasing seams.
+            let snaps = abs(ux) < 1e-9 || abs(uy) < 1e-9
+            let origin = abs(ux) < 1e-9 ? Double(start.y) * uy : Double(start.x) * ux
+            var edges = [lo]
+            for i in 0...count {
+                var edge = length * Double(i) / Double(count)
+                if snaps { edge = (edge + origin).rounded() - origin }
+                if edge > edges[edges.count - 1] && edge < hi { edges.append(edge) }
+            }
+            edges.append(hi)
+            for (a, b) in zip(edges, edges.dropFirst()) where b > a {
+                let color = gradientColor(stops, at: max(0, min(1, (a + b) / 2 / length)))
+                guard color.3 > 0 else { continue }
+                let quad = CGMutablePath()
+                for (i, p) in [(a, sideLo), (b, sideLo), (b, sideHi), (a, sideHi)].enumerated() {
+                    let point = CGPoint(
+                        x: Double(start.x) + p.0 * ux - p.1 * uy,
+                        y: Double(start.y) + p.0 * uy + p.1 * ux
+                    )
+                    if i == 0 { quad.move(to: point) } else { quad.addLine(to: point) }
+                }
+                quad.closeSubpath()
+                bands.append((quad, color))
+            }
+        case let .radial(center, startRadius, endRadius):
+            func circle(_ radius: Double) -> CGRect {
+                CGRect(x: Double(center.x) - radius, y: Double(center.y) - radius, width: radius * 2, height: radius * 2)
+            }
+            let inner = max(0, Double(startRadius))
+            let outer = max(inner + 1e-6, Double(endRadius))
+            let last = stops[stops.count - 1].color
+            if last.3 > 0 {
+                let outside = CGMutablePath()
+                outside.addRect(bounds.union(circle(outer)))
+                outside.addEllipse(in: circle(outer))
+                bands.append((outside, last))
+            }
+            let isOpaque = stops.allSatisfy { $0.color.3 >= 1 }
+            let first = stops[0].color
+            let isFade = last.3 == 0
+                && stops.allSatisfy { ($0.color.0, $0.color.1, $0.color.2) == (first.0, first.1, first.2) }
+                && zip(stops, stops.dropFirst()).allSatisfy { $0.color.3 >= $1.color.3 }
+            if isOpaque || isFade {
+                var covered = 0.0
+                for i in stride(from: count - 1, through: 0, by: -1) {
+                    let color = gradientColor(stops, at: (Double(i) + 0.5) / Double(count))
+                    // Each disc adds only what the discs under it have not covered yet.
+                    let alpha = isOpaque ? 1 : 1 - (1 - color.3) / max(1e-9, 1 - covered)
+                    covered = color.3
+                    guard alpha > 0 else { continue }
+                    let radius = inner + (outer - inner) * Double(i + 1) / Double(count)
+                    bands.append((CGPath(ellipseIn: circle(radius), transform: nil), (color.0, color.1, color.2, alpha)))
+                }
+                return bands
+            }
+            for i in 0..<count {
+                let a = i == 0 ? 0 : inner + (outer - inner) * Double(i) / Double(count)
+                let b = inner + (outer - inner) * Double(i + 1) / Double(count)
+                let color = gradientColor(stops, at: (Double(i) + 0.5) / Double(count))
+                guard color.3 > 0 else { continue }
+                let ring = CGMutablePath()
+                ring.addEllipse(in: circle(b))
+                if a > 0 { ring.addEllipse(in: circle(a)) }
+                bands.append((ring, color))
+            }
+        }
+        return bands
     }
 
     public func stroke(_ path: Path, with shading: Shading, style: StrokeStyle) {

@@ -1245,12 +1245,44 @@ export interface StudioChatOptions {
   broadcastFn?: (payload: Record<string, unknown>) => void;
 }
 
+export interface StudioEditStat {
+  path: string;
+  added: number;
+  removed: number;
+}
+
+/** Line-level diff size: everything outside the longest common subsequence. */
+export function countLineChanges(before: string, after: string): { added: number; removed: number } {
+  const a = before === '' ? [] : before.split('\n');
+  const b = after === '' ? [] : after.split('\n');
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  let row = new Array<number>(endB - start + 1).fill(0);
+  for (let i = start; i < endA; i++) {
+    const next = [0];
+    for (let j = start; j < endB; j++) {
+      const k = j - start;
+      next.push(a[i] === b[j] ? row[k]! + 1 : Math.max(row[k + 1]!, next[k]!));
+    }
+    row = next;
+  }
+  const common = row[row.length - 1]!;
+  return { added: endB - start - common, removed: endA - start - common };
+}
+
 export interface StudioChatResult {
   ok: boolean;
   mode: 'chat' | 'no-api-key' | 'compile-error';
   reply: string;
   provider?: LlmProviderKind;
   edits: string[];
+  editStats?: StudioEditStat[];
   repaired: boolean;
   repairAttempts: number;
   rolledBack?: boolean;
@@ -2226,6 +2258,15 @@ export class StudioSession {
     return { editedPaths, snapshot };
   }
 
+  /** Lines added and removed in each file since `snapshot` was taken. */
+  editStats(snapshot: UndoSnapshot): StudioEditStat[] {
+    return snapshot.files.map((entry) => {
+      const { absPath } = this.resolveConfinedPath(entry.relPath, { mustExist: false });
+      const current = fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : '';
+      return { path: entry.relPath, ...countLineChanges(entry.previousContent ?? '', current) };
+    });
+  }
+
   rollbackSnapshot(snapshot: UndoSnapshot): string[] {
     const restoredPaths: string[] = [];
     for (const entry of snapshot.files) {
@@ -3004,6 +3045,7 @@ export class StudioSession {
           provider: resolved.provider,
           reply: parsed.reply,
           edits: Array.from(allEditedPaths),
+          editStats: this.editStats(makeTurnSnapshot()),
           repaired: repairedInLoop,
           repairAttempts: 0,
           agentSteps,
@@ -3022,6 +3064,7 @@ export class StudioSession {
               provider: resolved.provider,
               reply: parsed.reply,
               edits: Array.from(allEditedPaths),
+              editStats: this.editStats(makeTurnSnapshot()),
               repaired: attempt > 0 || repairedInLoop,
               repairAttempts: attempt,
               agentSteps,
@@ -3697,6 +3740,7 @@ export async function handleStudioApiRequest(
         modId: applied.modId,
         label: applied.label,
         editedPaths: applied.editedPaths,
+        editStats: session.editStats(applied.snapshot),
         canUndo: session.canUndo,
         undoDepth: session.undoDepth,
       });

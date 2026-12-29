@@ -3088,6 +3088,7 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
         let selPaint = null;
         let caretPaint = null;
         let paraH = Math.round(fontSize * 1.25);
+        let alignShift = 0;
         let yPos = node.type === 'TextInput' ? padT + Math.max(0, (innerH - paraH) / 2) : padT;
 
         const measureCaretOffset = (p, idx) => {
@@ -3205,6 +3206,18 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
             }
             paragraph = builder.build();
             paragraph.layout(innerW);
+            // SkParagraph's line breaker sums unkerned clusters, so text whose shaped width fits the
+            // box can still wrap by a fraction of a point. Give the breaker that fraction back.
+            if (
+              !display.includes('\n') &&
+              paragraph.getMaxIntrinsicWidth() <= innerW &&
+              paragraph.getLineMetrics().length > 1
+            ) {
+              const breakerSlack = fontSize / 4;
+              paragraph.layout(innerW + breakerSlack);
+              const align = st.textAlign;
+              alignShift = align === 'center' ? -breakerSlack / 2 : align === 'right' ? -breakerSlack : 0;
+            }
             paraH = paragraph.getHeight() || paraH;
             const isVerticallyCentered =
               node.type === 'TextInput' || (node.props && node.props.textVerticalAlign === 'center');
@@ -3225,7 +3238,7 @@ function paintNodeLocalContentSkia(ck, skCanvas, node, r, isRoot) {
               }
             }
 
-            skCanvas.drawParagraph(paragraph, padL, yPos);
+            skCanvas.drawParagraph(paragraph, padL + alignShift, yPos);
           }
 
           if (isFocusedInput && node.caretVisible !== false) {

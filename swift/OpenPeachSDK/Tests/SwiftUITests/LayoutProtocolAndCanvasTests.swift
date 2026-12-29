@@ -467,6 +467,112 @@ final class CanvasRenderingTests: XCTestCase {
         XCTAssertEqual(contentKind, UInt32(OP_CONTENT_CANVAS))
     }
 
+    private func recordedFills(_ shading: GraphicsContext.Shading, in rect: CGRect) -> [(bounds: CGRect, rgba: [Double])] {
+        let ctx = GraphicsContext(clipBoundingRect: rect)
+        ctx.fill(Path(rect), with: shading)
+        return ctx.recordedCommands.compactMap {
+            guard case let .fillPath(path, c, _) = $0 else { return nil }
+            return (path.boundingBox, [c.0, c.1, c.2, c.3])
+        }
+    }
+
+    func testCanvasLinearGradientFillInterpolatesStopsAcrossThePath() {
+        let rect = CGRect(x: 0, y: 0, width: 40, height: 100)
+        let fills = recordedFills(
+            .linearGradient(
+                Gradient(colors: [
+                    Color(red: 1, green: 0, blue: 0, opacity: 1), Color(red: 0, green: 0, blue: 1, opacity: 0.5),
+                ]),
+                startPoint: .zero,
+                endPoint: CGPoint(x: 0, y: 100)
+            ),
+            in: rect
+        )
+        XCTAssertGreaterThan(fills.count, 16)
+        XCTAssertEqual(fills[0].rgba[0], 1, accuracy: 0.05)
+        XCTAssertEqual(fills[fills.count / 2].rgba[0], 0.5, accuracy: 0.06)
+        XCTAssertEqual(fills[fills.count - 1].rgba[2], 1, accuracy: 0.05)
+        XCTAssertEqual(fills[fills.count - 1].rgba[3], 0.5, accuracy: 0.05)
+        // Bands tile the path exactly: no gap and no overlap that would double-composite alpha.
+        XCTAssertEqual(fills[0].bounds.minY, 0, accuracy: 1e-6)
+        for (a, b) in zip(fills, fills.dropFirst()) {
+            XCTAssertEqual(a.bounds.maxY, b.bounds.minY, accuracy: 1e-6)
+        }
+        XCTAssertEqual(fills[fills.count - 1].bounds.maxY, 100, accuracy: 1e-6)
+    }
+
+    func testCanvasRadialGradientFadesOutwardAndSkipsTransparentExterior() {
+        let fills = recordedFills(
+            .radialGradient(
+                Gradient(colors: [Color(red: 1, green: 1, blue: 1, opacity: 0.8), Color(red: 1, green: 1, blue: 1, opacity: 0)]),
+                center: CGPoint(x: 50, y: 50),
+                startRadius: 0,
+                endRadius: 30
+            ),
+            in: CGRect(x: 0, y: 0, width: 100, height: 100)
+        )
+        XCTAssertGreaterThan(fills.count, 16)
+        XCTAssertEqual(fills[0].bounds.width, 60, accuracy: 0.5)
+        for (a, b) in zip(fills, fills.dropFirst()) {
+            XCTAssertGreaterThan(a.bounds.width, b.bounds.width)
+        }
+        // Nested discs composite to the gradient's own alpha at the center.
+        let centerAlpha = 1 - fills.reduce(1.0) { $0 * (1 - $1.rgba[3]) }
+        XCTAssertEqual(centerAlpha, 0.8, accuracy: 0.02)
+    }
+
+    func testDragGestureReportsPressMoveAndRelease() {
+        var changes: [DragGesture.Value] = []
+        var ends: [DragGesture.Value] = []
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        let host = _UIHostingView(rootView: Color.blue.gesture(
+            DragGesture(minimumDistance: 0).onChanged { changes.append($0) }.onEnded { ends.append($0) }
+        ))
+        host.frame = window.bounds
+        window.addSubview(host)
+        window.makeKeyAndVisible()
+        host.renderNow()
+
+        XCTAssertEqual(op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), 40, 60, 1.0, 7), 1)
+        XCTAssertEqual(changes.count, 1, "minimumDistance 0 reports the press on touch-down")
+        XCTAssertEqual(changes[0].startLocation, CGPoint(x: 40, y: 60))
+        host.renderNow()
+        XCTAssertEqual(op_dispatch_touch(UInt32(OP_TOUCH_PHASE_MOVED), 70, 100, 1.1, 7), 1)
+        XCTAssertEqual(changes.last?.translation, CGSize(width: 30, height: 40))
+        XCTAssertTrue(ends.isEmpty)
+        XCTAssertEqual(op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), 70, 100, 1.2, 7), 1)
+        XCTAssertEqual(ends.count, 1)
+
+        XCTAssertEqual(op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), 10, 10, 2.0, 8), 1)
+        XCTAssertEqual(changes.last?.startLocation, CGPoint(x: 10, y: 10), "recognizer re-arms for the next touch")
+        XCTAssertEqual(op_dispatch_touch(UInt32(OP_TOUCH_PHASE_CANCELLED), 10, 10, 2.1, 8), 1)
+        XCTAssertEqual(ends.count, 1, "a cancelled touch does not end the gesture")
+    }
+
+    func testDragGestureWaitsForMinimumDistance() {
+        var changes = 0
+        var ends = 0
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        let host = _UIHostingView(rootView: Color.blue.gesture(
+            DragGesture(minimumDistance: 20).onChanged { _ in changes += 1 }.onEnded { _ in ends += 1 }
+        ))
+        host.frame = window.bounds
+        window.addSubview(host)
+        window.makeKeyAndVisible()
+        host.renderNow()
+
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), 50, 50, 1.0, 9)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_MOVED), 60, 50, 1.1, 9)
+        XCTAssertEqual(changes, 0)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), 60, 50, 1.2, 9)
+        XCTAssertEqual(ends, 0, "a tap below the minimum distance is not a drag")
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_BEGAN), 50, 50, 2.0, 10)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_MOVED), 50, 75, 2.1, 10)
+        _ = op_dispatch_touch(UInt32(OP_TOUCH_PHASE_ENDED), 50, 75, 2.2, 10)
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(ends, 1)
+    }
+
     func testCanvasDrawLayerAndClipToLayerIsolation() {
         var outerOpacityAfter: Double = -1
         var outerTransformAfter: CGAffineTransform = .identity

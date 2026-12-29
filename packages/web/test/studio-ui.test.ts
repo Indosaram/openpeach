@@ -802,7 +802,9 @@ describe('Agent Steps Trace, Audio Mute Button, and LAN QR Popover', () => {
     expect(controlActionEl.textContent).toBe('Tapping JUMP button');
     takeControlBtnEl.click();
     await Promise.resolve();
-    expect(controlBarEl.hidden).toBe(true);
+    // The control line stays on screen in studio mode and says who is driving.
+    expect(controlBarEl.hidden).toBe(false);
+    expect(controlLabelEl.textContent).toBe('You have control');
     expect(controlPosts).toEqual([{ owner: 'user' }]);
 
     // 3. SSE streaming chat updates steps & finalizes reply

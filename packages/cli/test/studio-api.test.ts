@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  countLineChanges,
   STUDIO_QUICK_MODS,
   STUDIO_TEMPLATES,
   StudioPathError,
@@ -1802,3 +1803,11 @@ describe('Multimodal Vision Self-Verification (OpenAI, Anthropic, Gemini)', () =
   });
 });
 
+describe('Edit stats', () => {
+  test('countLineChanges counts changed, added and removed lines apart from the common ones', () => {
+    expect(countLineChanges('a\nb\nc', 'a\nB\nc')).toEqual({ added: 1, removed: 1 });
+    expect(countLineChanges('a\nb\nc\nd', 'x\na\nc\nd\ne')).toEqual({ added: 2, removed: 1 });
+    expect(countLineChanges('', 'a\nb')).toEqual({ added: 2, removed: 0 });
+    expect(countLineChanges('a\nb', 'a\nb')).toEqual({ added: 0, removed: 0 });
+  });
+});

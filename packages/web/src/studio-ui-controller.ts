@@ -64,11 +64,18 @@ export interface StudioAgentStep {
   durationMs?: number;
 }
 
+export interface StudioEditStat {
+  path: string;
+  added: number;
+  removed: number;
+}
+
 export interface StudioChatEntry {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   edits?: string[];
+  editStats?: StudioEditStat[];
   durationMs?: number;
   repaired?: boolean;
   repairAttempts?: number;
@@ -360,7 +367,7 @@ export class StudioUiController {
         {
           id: 'studio-welcome',
           role: 'system',
-          content: 'Edit your live iOS SwiftUI app with AI chat, or tap a 1-click Quick Mod below to rebuild instantly.',
+          content: 'Describe a change and watch it run in the app.',
           timestampMs: this.now(),
         },
       ],
@@ -891,6 +898,7 @@ export class StudioUiController {
       reply?: string;
       provider?: string;
       edits?: string[];
+      editStats?: StudioEditStat[];
       repaired?: boolean;
       repairAttempts?: number;
       rolledBack?: boolean;
@@ -941,6 +949,7 @@ export class StudioUiController {
       const finalFields = {
         content: data.reply || data.error || (ok ? 'Updated your app.' : 'Could not complete request.'),
         edits,
+        editStats: data.editStats,
         durationMs,
         repaired: Boolean(data.repaired),
         repairAttempts: typeof data.repairAttempts === 'number' ? data.repairAttempts : 0,
@@ -1165,6 +1174,7 @@ export class StudioUiController {
         modId?: string;
         label?: string;
         editedPaths?: string[];
+        editStats?: StudioEditStat[];
         rolledBack?: boolean;
         error?: string;
         canUndo?: boolean;
@@ -1210,6 +1220,7 @@ export class StudioUiController {
         role: 'assistant',
         content: `Applied Quick Mod: ${data.label || label}`,
         edits: editedPaths,
+        editStats: data.editStats,
         durationMs,
         mode: 'quick-mod',
       });
@@ -1450,6 +1461,57 @@ function clearChildren(el: HTMLElement): void {
   }
 }
 
+/** Resting heights of the mobile chat sheet, as fractions of the viewport. */
+const SHEET_DETENTS = [0.22, 0.46, 0.88] as const;
+
+/** Lets the mobile chat sheet follow the finger and settle on the detent it was thrown toward. */
+function bindSheetDrag(
+  doc: Document,
+  panel: HTMLElement,
+  handles: readonly HTMLElement[],
+  addListener: (target: EventTarget | null, event: string, handler: (ev: Event) => void) => void
+): void {
+  const setHeight = (value: string) => doc.body.style.setProperty('--studio-sheet-h', value);
+  let drag: { startY: number; startH: number; lastY: number; lastT: number; velocity: number } | null = null;
+
+  for (const handle of handles) {
+    addListener(handle, 'pointerdown', (ev) => {
+      const e = ev as PointerEvent;
+      if ((e.target as Element).closest('button, summary, details')) return;
+      drag = {
+        startY: e.clientY,
+        startH: panel.getBoundingClientRect().height,
+        lastY: e.clientY,
+        lastT: e.timeStamp,
+        velocity: 0,
+      };
+      handle.setPointerCapture(e.pointerId);
+      doc.body.classList.add('studio-sheet-dragging');
+    });
+    addListener(handle, 'pointermove', (ev) => {
+      if (!drag) return;
+      const e = ev as PointerEvent;
+      const dt = e.timeStamp - drag.lastT;
+      if (dt > 0) drag.velocity = (drag.lastY - e.clientY) / dt;
+      drag.lastY = e.clientY;
+      drag.lastT = e.timeStamp;
+      setHeight(`${drag.startH + drag.startY - e.clientY}px`);
+    });
+    const settle = () => {
+      if (!drag) return;
+      const viewport = doc.documentElement.clientHeight;
+      // Project the throw 200ms ahead so a quick flick reaches the next detent.
+      const projected = (drag.startH + drag.startY - drag.lastY + drag.velocity * 200) / viewport;
+      const target = SHEET_DETENTS.reduce((a, b) => (Math.abs(b - projected) < Math.abs(a - projected) ? b : a));
+      drag = null;
+      doc.body.classList.remove('studio-sheet-dragging');
+      setHeight(`${target * 100}dvh`);
+    };
+    addListener(handle, 'pointerup', settle);
+    addListener(handle, 'pointercancel', settle);
+  }
+}
+
 export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): MountedIosStudioPanel {
   const doc = options.document ?? (typeof document !== 'undefined' ? document : null);
   if (!doc) {
@@ -1513,6 +1575,7 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
   let headerSettingsBtn: HTMLButtonElement | null = null;
   let headerCloseBtn: HTMLButtonElement | null = null;
   let statusBadgeEl: HTMLElement | null = null;
+  let panelAppNameEl: HTMLElement | null = null;
   let qrPopoverEl: HTMLElement | null = null;
   let qrTitleEl: HTMLElement | null = null;
   let qrImgEl: HTMLImageElement | null = null;
@@ -1524,7 +1587,8 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
 
   if (takeControlBtnEl) {
     addListener(takeControlBtnEl, 'click', () => {
-      void controller.takeControl();
+      if (controller.getState().controlOwner === 'ai') void controller.takeControl();
+      else controller.setTakeOverMode(true);
     });
   }
   let settingsDrawerEl: HTMLElement | null = null;
@@ -1552,6 +1616,7 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
   let quickModsEl: HTMLElement | null = null;
   let chatInputEl: HTMLInputElement | null = null;
   let chatSendBtn: HTMLButtonElement | null = null;
+  let composerModelBtn: HTMLButtonElement | null = null;
 
   let codePaneEl: HTMLElement | null = null;
   let codeFileSelectEl: HTMLSelectElement | null = null;
@@ -1566,9 +1631,36 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
   if (panelEl) {
     clearChildren(panelEl);
 
-    // 1. Header bar: Segmented tabs + Undo + Settings + Close
+    // 1. Header bar: app title, Undo / Device / Share, and an overflow menu for everything else
+    const grabber = doc.createElement('div');
+    grabber.className = 'studio-sheet-grabber';
+    grabber.setAttribute('aria-hidden', 'true');
+    panelEl.appendChild(grabber);
+
     const header = doc.createElement('div');
     header.className = 'studio-panel-header';
+    bindSheetDrag(doc, panelEl, [grabber, header], addListener);
+
+    const titleWrap = doc.createElement('div');
+    titleWrap.className = 'studio-panel-title';
+    panelAppNameEl = doc.createElement('span');
+    panelAppNameEl.className = 'studio-panel-app-name';
+    titleWrap.appendChild(panelAppNameEl);
+    header.appendChild(titleWrap);
+
+    const moreMenu = doc.createElement('details');
+    moreMenu.className = 'studio-more';
+    const moreSummary = doc.createElement('summary');
+    moreSummary.className = 'studio-icon-btn studio-more-btn';
+    moreSummary.setAttribute('aria-label', 'More');
+    moreMenu.appendChild(moreSummary);
+    const moreList = doc.createElement('div');
+    moreList.className = 'studio-more-list';
+    moreMenu.appendChild(moreList);
+    // Any click outside the summary (a menu item or elsewhere on the page) dismisses the menu.
+    addListener(doc, 'click', (ev) => {
+      if (moreMenu.open && !moreSummary.contains(ev.target as Node)) moreMenu.open = false;
+    });
 
     const tabsWrap = doc.createElement('div');
     tabsWrap.className = 'studio-segmented-tabs';
@@ -1593,7 +1685,7 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     tabsWrap.appendChild(tabChatBtn);
     tabsWrap.appendChild(tabCodeBtn);
     tabsWrap.appendChild(tabGamesBtn);
-    header.appendChild(tabsWrap);
+    moreList.appendChild(tabsWrap);
 
     const headerActions = doc.createElement('div');
     headerActions.className = 'studio-header-actions';
@@ -1603,7 +1695,7 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     statusBadgeEl.className = 'studio-build-badge';
     statusBadgeEl.setAttribute('data-status', 'live');
     statusBadgeEl.textContent = 'Live';
-    headerActions.appendChild(statusBadgeEl);
+    titleWrap.appendChild(statusBadgeEl);
 
     headerUndoBtn = doc.createElement('button');
     headerUndoBtn.type = 'button';
@@ -1640,7 +1732,16 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
       }
       syncAudioBtnUi();
     });
-    headerActions.appendChild(headerAudioBtn);
+    moreList.appendChild(headerAudioBtn);
+
+    const fullScreenBtn = doc.createElement('button');
+    fullScreenBtn.type = 'button';
+    fullScreenBtn.id = 'studio-btn-full-screen';
+    fullScreenBtn.className = 'studio-icon-btn';
+    fullScreenBtn.setAttribute('aria-label', 'Play full screen');
+    fullScreenBtn.textContent = 'Play full screen';
+    addListener(fullScreenBtn, 'click', () => controller.setTakeOverMode(true));
+    moreList.appendChild(fullScreenBtn);
 
     headerDeviceBtn = doc.createElement('button');
     headerDeviceBtn.type = 'button';
@@ -1675,7 +1776,7 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     headerSettingsBtn.setAttribute('title', 'AI Provider Settings');
     headerSettingsBtn.textContent = '⚙';
     addListener(headerSettingsBtn, 'click', () => controller.toggleSettingsOpen());
-    headerActions.appendChild(headerSettingsBtn);
+    moreList.appendChild(headerSettingsBtn);
 
     headerCloseBtn = doc.createElement('button');
     headerCloseBtn.type = 'button';
@@ -1685,6 +1786,7 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     headerCloseBtn.setAttribute('title', 'Close iOS Studio');
     headerCloseBtn.textContent = '✕';
     addListener(headerCloseBtn, 'click', () => controller.setOpen(false));
+    headerActions.appendChild(moreMenu);
     headerActions.appendChild(headerCloseBtn);
 
     header.appendChild(headerActions);
@@ -1973,7 +2075,7 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     chatInputEl.id = 'studio-chat-input';
     chatInputEl.type = 'text';
     chatInputEl.className = 'studio-chat-input';
-    chatInputEl.placeholder = 'Ask AI to change physics, colors, tricks...';
+    chatInputEl.placeholder = 'Describe a change';
     chatInputEl.setAttribute('aria-label', 'Chat prompt to edit iOS app');
     chatInputEl.setAttribute('autocomplete', 'off');
 
@@ -1981,9 +2083,17 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     chatSendBtn.id = 'studio-chat-send';
     chatSendBtn.type = 'submit';
     chatSendBtn.className = 'studio-btn-primary studio-chat-send';
-    chatSendBtn.textContent = 'Send';
+    chatSendBtn.setAttribute('aria-label', 'Send');
+    chatSendBtn.textContent = '↑';
+
+    composerModelBtn = doc.createElement('button');
+    composerModelBtn.type = 'button';
+    composerModelBtn.className = 'studio-composer-model';
+    composerModelBtn.setAttribute('aria-label', 'Choose AI model');
+    addListener(composerModelBtn, 'click', () => controller.toggleSettingsOpen());
 
     chatForm.appendChild(chatInputEl);
+    chatForm.appendChild(composerModelBtn);
     chatForm.appendChild(chatSendBtn);
     chatPaneEl.appendChild(chatForm);
     panelEl.appendChild(chatPaneEl);
@@ -2110,12 +2220,20 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
   let lastFilesSignature = '';
   let lastTemplatesSignature = '';
 
+  const seenMessageIds = new Set<string>();
+
   const render = (state: StudioUiState) => {
     const body = doc.body;
     if (body) {
       body.classList.toggle('studio-mode-open', state.open);
       body.classList.toggle('studio-mode-active', state.studioMode);
-      body.classList.toggle('take-over-mode', state.takeOverMode);
+      const applyTakeOver = () => body.classList.toggle('take-over-mode', state.takeOverMode);
+      // The device morphs between its framed and full-screen rects where the browser can do it.
+      if (prevTakeOver !== null && prevTakeOver !== state.takeOverMode && doc.startViewTransition) {
+        doc.startViewTransition(applyTakeOver);
+      } else {
+        applyTakeOver();
+      }
     }
 
     if (panelEl) {
@@ -2162,7 +2280,8 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     // "AI has control" floating control bar
     if (controlBarEl) {
       const aiActive = state.controlOwner === 'ai';
-      controlBarEl.hidden = !aiActive;
+      controlBarEl.hidden = !aiActive && !state.studioMode;
+      if (takeControlBtnEl) takeControlBtnEl.textContent = aiActive ? 'Take over' : 'Full screen';
       controlBarEl.classList.toggle('visible', aiActive);
       if (controlLabelEl) {
         controlLabelEl.textContent = aiActive ? 'AI has control' : 'You have control';
@@ -2175,6 +2294,9 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     if (!panelEl) return;
 
     // Header state
+    if (panelAppNameEl) {
+      panelAppNameEl.textContent = state.appName;
+    }
     if (statusBadgeEl) {
       statusBadgeEl.textContent = state.buildStatusLabel;
       statusBadgeEl.setAttribute('data-status', state.buildStatus);
@@ -2288,18 +2410,25 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
 
     // Chat messages
     if (chatMessagesEl) {
-      const sig = `${state.messages.length}:${state.messages[state.messages.length - 1]?.id ?? ''}:${state.busy ? state.busyLabel : ''}`;
+      const last = state.messages[state.messages.length - 1];
+      const sig = `${last?.id ?? ''}:${last?.content ?? ''}:${last?.agentSteps?.length ?? 0}:${state.busy ? state.busyLabel : ''}`;
       if (sig !== lastMessagesSignature) {
         lastMessagesSignature = sig;
         clearChildren(chatMessagesEl);
         for (const msg of state.messages) {
           const item = doc.createElement('div');
           item.className = `studio-chat-msg studio-chat-msg-${msg.role}`;
+          if (!seenMessageIds.has(msg.id)) {
+            seenMessageIds.add(msg.id);
+            item.className += ' is-new';
+          }
 
           const bodyEl = doc.createElement('div');
           bodyEl.className = 'studio-chat-bubble';
           bodyEl.textContent = msg.content;
-          item.appendChild(bodyEl);
+          // While the agent runs, its steps say what is happening; the text is only a placeholder.
+          const isRunning = state.busy && msg === last && msg.role === 'assistant';
+          if (msg.content && !isRunning) item.appendChild(bodyEl);
 
           const metaRow = doc.createElement('div');
           metaRow.className = 'studio-chat-meta';
@@ -2308,7 +2437,22 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
           if (msg.edits && msg.edits.length > 0) {
             const chip = doc.createElement('span');
             chip.className = 'studio-edit-chip';
-            chip.textContent = formatEditChipText(msg.edits, msg.durationMs);
+            const stats = msg.editStats?.filter((s) => s.added + s.removed > 0) ?? [];
+            if (stats.length > 0) {
+              chip.title = formatEditChipText(msg.edits, msg.durationMs);
+              chip.textContent = 'Edited';
+              const part = (className: string, text: string) => {
+                const el = doc.createElement('span');
+                el.className = className;
+                el.textContent = text;
+                chip.appendChild(el);
+              };
+              part('studio-edit-file', stats.length === 1 ? stats[0]!.path : `${stats.length} files`);
+              part('studio-edit-added', `+${stats.reduce((n, s) => n + s.added, 0)}`);
+              part('studio-edit-removed', `\u2212${stats.reduce((n, s) => n + s.removed, 0)}`);
+            } else {
+              chip.textContent = formatEditChipText(msg.edits, msg.durationMs);
+            }
             metaRow.appendChild(chip);
             hasMeta = true;
           }
@@ -2334,6 +2478,8 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
           if (msg.agentSteps && msg.agentSteps.length > 0) {
             const details = doc.createElement('details');
             details.className = 'studio-agent-steps';
+            // Steps stay visible while the agent works and fold away once it is done.
+            details.open = state.busy && msg === last;
 
             const summary = doc.createElement('summary');
             summary.className = 'studio-agent-steps-summary';
@@ -2420,9 +2566,11 @@ export function mountIosStudioPanel(options: MountIosStudioPanelOptions = {}): M
     if (chatInputEl) {
       chatInputEl.disabled = state.busy;
     }
+    if (composerModelBtn) {
+      composerModelBtn.textContent = state.providerConfig.model || 'Auto model';
+    }
     if (chatSendBtn) {
       chatSendBtn.disabled = state.busy;
-      chatSendBtn.textContent = state.busy ? '...' : 'Send';
     }
 
     // Code tab

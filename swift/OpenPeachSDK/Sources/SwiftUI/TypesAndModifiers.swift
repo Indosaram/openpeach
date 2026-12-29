@@ -896,6 +896,14 @@ public struct _TapGestureModifierView<Content: View>: View {
     public var body: Never { fatalError() }
 }
 
+/// Hosts `.gesture(DragGesture())`. Other gesture kinds resolve to `drag == nil` and stay inert.
+public struct _DragGestureModifierView<Content: View>: View {
+    public typealias Body = Never
+    public let content: Content
+    internal let drag: _ResolvedDragGesture?
+    public var body: Never { fatalError() }
+}
+
 public struct _NavigationTitleModifierView<Content: View>: View {
     public typealias Body = Never
     public let content: Content
@@ -2474,19 +2482,16 @@ public extension View {
         return self
     }
 
-    func gesture<T: Gesture>(_ gesture: T, including mask: GestureMask = .all) -> Self {
-        _ = (gesture, mask)
-        return self
+    func gesture<T: Gesture>(_ gesture: T, including mask: GestureMask = .all) -> _DragGestureModifierView<Self> {
+        _DragGestureModifierView(content: self, drag: mask.contains(.gesture) ? _resolvedDragGesture(gesture) : nil)
     }
 
-    func highPriorityGesture<T: Gesture>(_ gesture: T, including mask: GestureMask = .all) -> Self {
-        _ = (gesture, mask)
-        return self
+    func highPriorityGesture<T: Gesture>(_ gesture: T, including mask: GestureMask = .all) -> _DragGestureModifierView<Self> {
+        _DragGestureModifierView(content: self, drag: mask.contains(.gesture) ? _resolvedDragGesture(gesture) : nil)
     }
 
-    func simultaneousGesture<T: Gesture>(_ gesture: T, including mask: GestureMask = .all) -> Self {
-        _ = (gesture, mask)
-        return self
+    func simultaneousGesture<T: Gesture>(_ gesture: T, including mask: GestureMask = .all) -> _DragGestureModifierView<Self> {
+        _DragGestureModifierView(content: self, drag: mask.contains(.gesture) ? _resolvedDragGesture(gesture) : nil)
     }
 }
 
@@ -2584,6 +2589,41 @@ public struct DragGesture: Gesture {
         self.minimumDistance = minimumDistance
         self.coordinateSpace = coordinateSpace
     }
+}
+
+/// A `DragGesture` with its `onChanged`/`onEnded` handlers collected in declaration order.
+internal struct _ResolvedDragGesture {
+    var minimumDistance: CGFloat
+    var onChanged: [(DragGesture.Value) -> Void] = []
+    var onEnded: [(DragGesture.Value) -> Void] = []
+}
+
+internal protocol _DragGestureResolvable {
+    var _resolvedDrag: _ResolvedDragGesture { get }
+}
+
+extension DragGesture: _DragGestureResolvable {
+    var _resolvedDrag: _ResolvedDragGesture { _ResolvedDragGesture(minimumDistance: minimumDistance) }
+}
+
+extension _ChangedGesture: _DragGestureResolvable where Base: _DragGestureResolvable, Base.Value == DragGesture.Value {
+    var _resolvedDrag: _ResolvedDragGesture {
+        var resolved = base._resolvedDrag
+        resolved.onChanged.append(action)
+        return resolved
+    }
+}
+
+extension _EndedGesture: _DragGestureResolvable where Base: _DragGestureResolvable, Base.Value == DragGesture.Value {
+    var _resolvedDrag: _ResolvedDragGesture {
+        var resolved = base._resolvedDrag
+        resolved.onEnded.append(action)
+        return resolved
+    }
+}
+
+internal func _resolvedDragGesture<T: Gesture>(_ gesture: T) -> _ResolvedDragGesture? {
+    (gesture as? any _DragGestureResolvable)?._resolvedDrag
 }
 
 public struct TapGesture: Gesture {

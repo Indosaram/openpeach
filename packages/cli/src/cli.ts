@@ -2290,10 +2290,12 @@ async function runServe(
         if (ext === '.html') {
           // og:url names the page as this request reached it, so shared links point back to this host.
           const pageUrl = new URL(pathname, new URL(req.url).origin).href;
-          const html = (await Bun.file(absPath).text()).replace(
+          let html = (await Bun.file(absPath).text()).replace(
             '</head>',
             `  <meta property="og:url" content="${Bun.escapeHTML(pageUrl)}" />\n</head>`
           );
+          // The first paint is already the studio, not the developer dashboard it replaces.
+          if (studioMode) html = html.replace('<body>', '<body class="studio-mode-active studio-mode-open">');
           return new Response(html, {
             headers: { 'Content-Type': mime },
           });
