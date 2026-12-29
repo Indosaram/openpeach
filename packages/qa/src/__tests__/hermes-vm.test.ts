@@ -1708,6 +1708,7 @@ AppRegistry.registerComponent('HostAuditApp', function() { return null; });
       'hex',
     );
     const server = Bun.serve({
+      hostname: '127.0.0.1',
       port: 0,
       fetch() {
         return new Response(redPng, { headers: { 'content-type': 'image/png' } });
@@ -1736,7 +1737,8 @@ AppRegistry.registerComponent('HostAuditApp', function() { return null; });
           },
         ],
       };
-      const remoteImages = await prefetchRemoteFabricImages(tree, tmpDir);
+      const { resolved: remoteImages, failures } = await prefetchRemoteFabricImages(tree, tmpDir);
+      expect(failures).toEqual([]);
       expect(remoteImages.has(url)).toBe(true);
       expect(fs.existsSync(remoteImages.get(url)!)).toBe(true);
 
@@ -1762,6 +1764,218 @@ AppRegistry.registerComponent('HostAuditApp', function() { return null; });
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test('prefetchRemoteFabricImages records 404, empty body, unknown format, sanitizes URLs, skips caching failures, and bypasses cache when headers are present', async () => {
+    const redPng = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082',
+      'hex',
+    );
+    const hitCounts: Record<string, number> = {};
+    const seenAuthHeaders: string[] = [];
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        hitCounts[u.pathname] = (hitCounts[u.pathname] ?? 0) + 1;
+        const auth = req.headers.get('authorization');
+        if (auth) seenAuthHeaders.push(auth);
+        if (u.pathname === '/missing.png') {
+          return new Response('not found', { status: 404, statusText: 'Not Found' });
+        }
+        if (u.pathname === '/empty.png') {
+          return new Response(new Uint8Array(0), { status: 200, headers: { 'content-type': 'image/png' } });
+        }
+        if (u.pathname === '/unknown.bin') {
+          return new Response('hello world plain text', { status: 200, headers: { 'content-type': 'text/plain' } });
+        }
+        if (u.pathname === '/ok.png') {
+          return new Response(redPng, { status: 200, headers: { 'content-type': 'image/png' } });
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+    });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-remote-img-fail-'));
+    try {
+      const base = `http://127.0.0.1:${server.port}`;
+      const missingUrl = `${base}/missing.png?token=secret-query-123`;
+      const emptyUrl = `${base}/empty.png?sig=secret-sig`;
+      const unknownUrl = `${base}/unknown.bin?apiKey=secret-key`;
+      const okUrl = `${base}/ok.png`;
+
+      const tree = {
+        rootTag: 1,
+        committedRootCount: 1,
+        nodeCount: 5,
+        viewport: { width: 100, height: 100, scale: 1 },
+        children: [
+          {
+            reactTag: 2,
+            viewName: 'RCTImageView',
+            rootTag: 1,
+            props: { source: [{ uri: missingUrl, headers: { Authorization: 'Bearer secret-hdr-token' } }] },
+            children: [],
+          },
+          {
+            reactTag: 3,
+            viewName: 'RCTImageView',
+            rootTag: 1,
+            props: { source: [{ uri: emptyUrl }] },
+            children: [],
+          },
+          {
+            reactTag: 4,
+            viewName: 'RCTImageView',
+            rootTag: 1,
+            props: { source: [{ uri: unknownUrl }] },
+            children: [],
+          },
+          {
+            reactTag: 5,
+            viewName: 'ViewManagerAdapter_ExpoImage',
+            rootTag: 1,
+            props: { source: [{ uri: okUrl }] },
+            children: [],
+          },
+        ],
+      };
+
+      const first = await prefetchRemoteFabricImages(tree, tmpDir);
+      expect(first.resolved.size).toBe(1);
+      expect(first.resolved.has(okUrl)).toBe(true);
+      expect(first.failures.length).toBe(3);
+
+      const byUrl = new Map(first.failures.map((f) => [f.url, f.reason]));
+      expect(byUrl.get(`${base}/missing.png`)).toContain('404');
+      expect(byUrl.get(`${base}/empty.png`)).toContain('empty');
+      expect(byUrl.get(`${base}/unknown.bin`)).toContain('unknown');
+
+      // Sanitization: no query string, headers, or tokens leaked in recorded failures
+      for (const f of first.failures) {
+        expect(f.url).not.toContain('?');
+        expect(f.url).not.toContain('secret-');
+        expect(f.reason).not.toContain('secret-');
+        expect(f.reason).not.toContain('Bearer');
+      }
+
+      // Failures must not be cached: running again hits the failing endpoints again, while unauthenticated ok.png uses cache
+      const second = await prefetchRemoteFabricImages(tree, tmpDir);
+      expect(second.failures.length).toBe(3);
+      expect(hitCounts['/missing.png']).toBe(2);
+      expect(hitCounts['/empty.png']).toBe(2);
+      expect(hitCounts['/unknown.bin']).toBe(2);
+      expect(hitCounts['/ok.png']).toBe(1);
+
+      // Request carrying headers must NOT reuse the unauthenticated cached file
+      const authedTree = {
+        rootTag: 1,
+        committedRootCount: 1,
+        nodeCount: 2,
+        viewport: { width: 100, height: 100, scale: 1 },
+        children: [
+          {
+            reactTag: 10,
+            viewName: 'RCTImageView',
+            rootTag: 1,
+            props: { source: [{ uri: okUrl, headers: { Authorization: 'Bearer user-a' } }] },
+            children: [],
+          },
+        ],
+      };
+      const authed = await prefetchRemoteFabricImages(authedTree, tmpDir);
+      expect(authed.failures).toEqual([]);
+      expect(authed.resolved.has(okUrl)).toBe(true);
+      expect(hitCounts['/ok.png']).toBe(2);
+      expect(seenAuthHeaders).toContain('Bearer user-a');
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!HAS_JSI_HOST)(
+    'runHermesBytecode reports remoteImageFailures in jsiReport, jsonReportOutPath, and console.warn while continuing layout',
+    async () => {
+      const jsiHost = DETECTED_JSI_HOST!;
+      const tc = findHermesToolchain(BUILT_HERMES_V98_BIN) ?? findHermesToolchain();
+      expect(tc?.hermescBin).toBeTruthy();
+
+      const server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch() {
+          return new Response('not found', { status: 404, statusText: 'Not Found' });
+        },
+      });
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-hermes-img-warn-'));
+      const origWarn = console.warn;
+      const warnings: string[] = [];
+      console.warn = (...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '));
+      };
+      try {
+        const failUrl = `http://127.0.0.1:${server.port}/broken-avatar.png?token=do-not-leak`;
+        const js = `
+          var apps = {};
+          globalThis.AppRegistry = {
+            registerComponent: function(k, fn) { apps[k] = fn; },
+            getAppKeys: function() { return Object.keys(apps); },
+            runApplication: function(k, params) {
+              var img = nativeFabricUIManager.createNode(2, 'RCTImageView', params.rootTag, {
+                width: 48,
+                height: 48,
+                source: [{ uri: ${JSON.stringify(failUrl)}, headers: { Authorization: 'Bearer nope' } }]
+              });
+              var set = nativeFabricUIManager.createChildSet(params.rootTag);
+              nativeFabricUIManager.appendChildToSet(set, img);
+              nativeFabricUIManager.completeRoot(params.rootTag, set);
+            },
+          };
+          AppRegistry.registerComponent('ImgFailApp', function() { return null; });
+        `;
+        const hbcPath = path.join(tmpDir, 'img-fail.hbc');
+        const shotPath = path.join(tmpDir, 'img-fail.png');
+        const reportPath = path.join(tmpDir, 'img-fail-report.json');
+        compileJsToHbc(js, hbcPath, {
+          withOpenPeachBridge: false,
+          hermesBin: tc!.hermescBin!,
+        });
+
+        const res = await runHermesBytecode({
+          hbcPath,
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          platform: 'android',
+          device: 'galaxy-note20',
+          screenshotOutPath: shotPath,
+          jsonReportOutPath: reportPath,
+        });
+
+        expect(res.success).toBe(true);
+        expect(res.screenshotBytes).toBeGreaterThan(100);
+        expect(res.remoteImageFailures?.length).toBe(1);
+        expect(res.remoteImageFailures?.[0]?.url).toBe(`http://127.0.0.1:${server.port}/broken-avatar.png`);
+        expect(res.remoteImageFailures?.[0]?.reason).toContain('404');
+        expect(res.jsiReport?.counts.remoteImageFailures).toBe(1);
+        expect(res.jsiReport?.remoteImageFailures).toEqual(res.remoteImageFailures);
+
+        const writtenReport = JSON.parse(fs.readFileSync(reportPath, 'utf-8'));
+        expect(writtenReport.counts.remoteImageFailures).toBe(1);
+        expect(writtenReport.remoteImageFailures).toEqual(res.remoteImageFailures);
+
+        const imgWarnings = warnings.filter((w) => w.includes('broken-avatar.png'));
+        expect(imgWarnings.length).toBe(1);
+        expect(imgWarnings[0]).toContain('404');
+        expect(imgWarnings[0]).not.toContain('do-not-leak');
+        expect(imgWarnings[0]).not.toContain('Bearer');
+      } finally {
+        console.warn = origWarn;
+        server.stop(true);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
 
   test.skipIf(!HAS_JSI_HOST)(
     'NativeAnimatedModule.queueAndExecuteBatchedOperations matches equivalent single calls with 0 noopCalls',

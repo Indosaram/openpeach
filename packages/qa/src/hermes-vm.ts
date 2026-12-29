@@ -76,6 +76,16 @@ export interface HermesJsiLevelsWithNoops {
   level5_uiCallsRecorded: boolean;
 }
 
+export interface RemoteImageFailure {
+  url: string;
+  reason: string;
+}
+
+export interface RemoteImagePrefetchResult {
+  resolved: Map<string, string>;
+  failures: RemoteImageFailure[];
+}
+
 export interface HermesJsiHostReport {
   runtime: string;
   hermesHbcVersion: number;
@@ -98,6 +108,7 @@ export interface HermesJsiHostReport {
     unimplementedModules: number;
     unimplementedMethods: number;
     noopCalls?: number;
+    remoteImageFailures?: number;
     uiCalls: number;
     runApplicationUiCalls?: number;
     committedRootCount?: number;
@@ -112,6 +123,7 @@ export interface HermesJsiHostReport {
   unimplementedModules: string[];
   unimplementedMethods: string[];
   noopCalls?: HermesJsiNoopCall[];
+  remoteImageFailures?: RemoteImageFailure[];
   uiCalls: HermesJsiUiCall[];
   exceptions: string[];
 }
@@ -226,6 +238,7 @@ export interface HermesVmRunResult {
   fabricTree?: FabricCommittedTree | null;
   nextFabricTree?: FabricCommittedTree | null;
   jsiReport?: HermesJsiHostReport | null;
+  remoteImageFailures?: RemoteImageFailure[];
   nodeCount: number;
   interactiveCount: number;
   screenshotPath: string | null;
@@ -1467,14 +1480,33 @@ function sniffImageExtension(bytes: Uint8Array, contentType: string | null): str
   return null;
 }
 
+function sanitizeRemoteImageUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
+  }
+}
+
+function hasRequestHeaders(headers?: Record<string, string>): boolean {
+  return Boolean(headers && Object.keys(headers).length > 0);
+}
+
 /**
  * Prefetches any remote `http://` / `https://` images referenced by image nodes in a
  * committed Fabric shadow tree to a local disk cache so Skia can decode and draw them.
+ * Failures are never cached and are returned with sanitized URLs (no query strings, headers, or tokens).
  */
 export async function prefetchRemoteFabricImages(
   tree: FabricCommittedTree,
   cacheDir?: string,
-): Promise<Map<string, string>> {
+  timeoutMs = 10000,
+): Promise<RemoteImagePrefetchResult> {
   const toFetch = new Map<string, Record<string, string> | undefined>();
   const walk = (node: FabricShadowNode) => {
     if (FABRIC_IMAGE_VIEW_NAMES.has(node.viewName)) {
@@ -1492,7 +1524,8 @@ export async function prefetchRemoteFabricImages(
   }
 
   const resolved = new Map<string, string>();
-  if (toFetch.size === 0) return resolved;
+  const failures: RemoteImageFailure[] = [];
+  if (toFetch.size === 0) return { resolved, failures };
 
   const rootDir = cacheDir
     ? path.resolve(cacheDir)
@@ -1501,35 +1534,62 @@ export async function prefetchRemoteFabricImages(
 
   await Promise.all(
     Array.from(toFetch.entries()).map(async ([uri, headers]) => {
+      const safeUrl = sanitizeRemoteImageUrl(uri);
+      const carriesHeaders = hasRequestHeaders(headers);
       const hash = crypto.createHash('sha256').update(uri).digest('hex').slice(0, 24);
-      for (const ext of ['.png', '.jpg', '.webp', '.gif']) {
-        const existing = path.join(rootDir, `${hash}${ext}`);
-        if (fs.existsSync(existing) && fs.statSync(existing).size > 0) {
-          resolved.set(uri, existing);
-          return;
+      // Do not reuse a cached file for requests that carry headers.
+      if (!carriesHeaders) {
+        for (const ext of ['.png', '.jpg', '.webp', '.gif']) {
+          const existing = path.join(rootDir, `${hash}${ext}`);
+          if (fs.existsSync(existing) && fs.statSync(existing).size > 0) {
+            resolved.set(uri, existing);
+            return;
+          }
         }
       }
       try {
         const resp = await fetch(uri, {
           redirect: 'follow',
           headers,
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(timeoutMs),
         });
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          const statusDetail = resp.statusText ? `${resp.status} ${resp.statusText}` : String(resp.status);
+          failures.push({ url: safeUrl, reason: `HTTP ${statusDetail}` });
+          return;
+        }
         const bytes = new Uint8Array(await resp.arrayBuffer());
-        if (bytes.byteLength === 0) return;
-        const ext = sniffImageExtension(bytes, resp.headers.get('content-type'));
-        if (!ext) return;
-        const outPath = path.join(rootDir, `${hash}${ext}`);
+        if (bytes.byteLength === 0) {
+          failures.push({ url: safeUrl, reason: 'empty body (0 bytes)' });
+          return;
+        }
+        const contentType = resp.headers.get('content-type');
+        const ext = sniffImageExtension(bytes, contentType);
+        if (!ext) {
+          failures.push({
+            url: safeUrl,
+            reason: contentType ? `unknown image format (content-type: ${contentType})` : 'unknown image format',
+          });
+          return;
+        }
+        const outName = carriesHeaders
+          ? `${hash}-hdr-${crypto.randomBytes(6).toString('hex')}${ext}`
+          : `${hash}${ext}`;
+        const outPath = path.join(rootDir, outName);
         fs.writeFileSync(outPath, bytes);
         resolved.set(uri, outPath);
-      } catch {
-        // Network error or timeout: leave unresolved so layout continues without crashing
+      } catch (err) {
+        if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+          failures.push({ url: safeUrl, reason: `timeout after ${timeoutMs}ms: ${err.message}` });
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          failures.push({ url: safeUrl, reason: `network error: ${msg}` });
+        }
       }
     }),
   );
 
-  return resolved;
+  return { resolved, failures };
 }
 
 function extractFabricImagePath(
@@ -2415,12 +2475,26 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
 
     const jsiReport = parseJsiHostReport(exec.stdout);
     const activeTree = nextFabricTree && nextFabricTree.nodeCount > 0 ? nextFabricTree : fabricTree;
+    let remoteImageFailures: RemoteImageFailure[] = [];
 
     if (activeTree && activeTree.nodeCount > 0) {
       if (absApk) {
         loadApkFonts(absApk);
       }
-      const remoteImages = await prefetchRemoteFabricImages(activeTree);
+      const prefetched = await prefetchRemoteFabricImages(activeTree);
+      const remoteImages = prefetched.resolved;
+      remoteImageFailures = prefetched.failures;
+      for (const failure of remoteImageFailures) {
+        console.warn(`[openpeach] remote image fetch failed: ${failure.url} (${failure.reason})`);
+      }
+      if (jsiReport) {
+        jsiReport.counts.remoteImageFailures = remoteImageFailures.length;
+        jsiReport.remoteImageFailures = remoteImageFailures;
+        if (options.jsonReportOutPath) {
+          const absReport = path.resolve(options.jsonReportOutPath);
+          fs.writeFileSync(absReport, JSON.stringify(jsiReport, null, 2), 'utf-8');
+        }
+      }
       const sceneInput = convertFabricTreeToSceneInput(activeTree, {
         width,
         height,
@@ -2486,6 +2560,7 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
       fabricTree,
       nextFabricTree,
       jsiReport,
+      remoteImageFailures,
       nodeCount: sceneNodeCount > 0 ? sceneNodeCount : (jsiReport?.counts.uiCalls ?? 0),
       interactiveCount,
       screenshotPath,
