@@ -596,8 +596,14 @@ open class UINavigationBar: UIView {
             backButtonLabel.text = "‹ \(backTitle)"
             backButtonLabel.textColor = tintColor
             backButtonView.isHidden = false
+            backButtonView.layer.semantics = OPCommitSemantics(
+                role: OPCommitRole.backButton,
+                title: backTitle,
+                actionTarget: "back"
+            )
         } else {
             backButtonView.isHidden = true
+            backButtonView.layer.semantics = nil
         }
 
         // Right items

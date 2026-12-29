@@ -240,6 +240,20 @@ struct LayerNode {
   uint32_t symbol_rendering_mode = OP_IMAGE_RENDERING_ORIGINAL;
   std::vector<Rgba> foreground_palette;
 
+  // SwiftUI / UIKit semantic identity & state (v1.3 OP_FIELD_SEMANTICS)
+  struct SemanticsData {
+    bool present = false;
+    uint32_t role = OP_ROLE_NONE;
+    uint32_t flags = 0;
+    uint32_t bool_value = 0;
+    double number_value = 0.0;
+    std::string text_value;
+    std::string title;
+    std::string image_name;
+    std::string system_image;
+    std::string action_target;
+  } semantics;
+
   uint32_t content_kind = OP_CONTENT_NONE;
   TextData text_content;
   ImageContentData image_content;
@@ -2037,7 +2051,6 @@ struct op_compositor {
         !hdr.readU32(op_count) || !hdr.readU32(sequence)) {
       return OP_COMP_ERR_INVALID_COMMIT;
     }
-    (void)ver_minor;
 
     if (magic != OP_COMMIT_MAGIC || ver_major != OP_COMMIT_VERSION_MAJOR) {
       return OP_COMP_ERR_INVALID_COMMIT;
@@ -2595,6 +2608,58 @@ struct op_compositor {
                 }
                 local_changed = true;
                 visual_changed = true;
+                break;
+              }
+              case OP_FIELD_SEMANTICS: {
+                if (value_type != OP_VT_BYTES) {
+                  return OP_COMP_ERR_INVALID_COMMIT;
+                }
+                std::vector<uint8_t> bytes;
+                if (!rec.readBytes(bytes)) return OP_COMP_ERR_INVALID_COMMIT;
+                openpeach::LayerNode::SemanticsData sem;
+                if (!bytes.empty()) {
+                  openpeach::BinaryReader sr(bytes.data(), bytes.size());
+                  uint32_t sem_version = 0;
+                  uint32_t role = 0;
+                  uint32_t flags = 0;
+                  if (!sr.readU32(sem_version) || !sr.readU32(role) || !sr.readU32(flags)) {
+                    return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  if (sem_version != OP_SEMANTICS_VERSION || role > OP_ROLE_MAX ||
+                      (flags & ~static_cast<uint32_t>(OP_SEM_FLAG_ALL)) != 0) {
+                    return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  sem.present = true;
+                  sem.role = role;
+                  sem.flags = flags;
+                  if (flags & OP_SEM_FLAG_HAS_BOOL_VALUE) {
+                    if (!sr.readU32(sem.bool_value) || sem.bool_value > 1u) {
+                      return OP_COMP_ERR_INVALID_COMMIT;
+                    }
+                  }
+                  if (flags & OP_SEM_FLAG_HAS_NUMBER_VALUE) {
+                    if (!sr.readF64(sem.number_value)) return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  if (flags & OP_SEM_FLAG_HAS_TEXT_VALUE) {
+                    if (!sr.readString(sem.text_value)) return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  if (flags & OP_SEM_FLAG_HAS_TITLE) {
+                    if (!sr.readString(sem.title)) return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  if (flags & OP_SEM_FLAG_HAS_IMAGE_NAME) {
+                    if (!sr.readString(sem.image_name)) return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  if (flags & OP_SEM_FLAG_HAS_SYSTEM_IMAGE) {
+                    if (!sr.readString(sem.system_image)) return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  if (flags & OP_SEM_FLAG_HAS_ACTION_TARGET) {
+                    if (!sr.readString(sem.action_target)) return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                  if (sr.remaining() != 0) {
+                    return OP_COMP_ERR_INVALID_COMMIT;
+                  }
+                }
+                node->semantics = std::move(sem);
                 break;
               }
               default:
@@ -4792,6 +4857,31 @@ OP_COMP_API int32_t op_comp_clear_fonts(op_comp_handle_t handle) {
     return OP_COMP_ERR_INVALID_ARG;
   }
   return handle->clearCustomFonts();
+}
+
+OP_COMP_API int32_t op_comp_get_layer_semantics(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    op_comp_layer_semantics_t* out_sem) {
+  if (!handle || !out_sem || out_sem->struct_size < sizeof(op_comp_layer_semantics_t)) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  auto it = handle->layers.find(layer_id);
+  if (it == handle->layers.end()) {
+    return OP_COMP_ERR_INVALID_ARG;
+  }
+  const auto& sem = it->second.semantics;
+  out_sem->present = sem.present ? 1u : 0u;
+  out_sem->role = sem.role;
+  out_sem->flags = sem.flags;
+  out_sem->bool_value = sem.bool_value;
+  out_sem->number_value = sem.number_value;
+  out_sem->text_value = (sem.flags & OP_SEM_FLAG_HAS_TEXT_VALUE) ? sem.text_value.c_str() : nullptr;
+  out_sem->title = (sem.flags & OP_SEM_FLAG_HAS_TITLE) ? sem.title.c_str() : nullptr;
+  out_sem->image_name = (sem.flags & OP_SEM_FLAG_HAS_IMAGE_NAME) ? sem.image_name.c_str() : nullptr;
+  out_sem->system_image = (sem.flags & OP_SEM_FLAG_HAS_SYSTEM_IMAGE) ? sem.system_image.c_str() : nullptr;
+  out_sem->action_target = (sem.flags & OP_SEM_FLAG_HAS_ACTION_TARGET) ? sem.action_target.c_str() : nullptr;
+  return OP_COMP_OK;
 }
 
 }  // extern "C"

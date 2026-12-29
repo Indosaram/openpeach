@@ -335,6 +335,29 @@ OP_COMP_API int32_t op_comp_cancel_animation(
     double frame_time_sec,
     op_comp_presentation_t* out_pres);
 
+typedef struct op_comp_layer_semantics_s {
+  uint32_t struct_size;
+  uint32_t present;
+  uint32_t role;
+  uint32_t flags;
+  uint32_t bool_value;
+  double number_value;
+  const char* text_value;
+  const char* title;
+  const char* image_name;
+  const char* system_image;
+  const char* action_target;
+} op_comp_layer_semantics_t;
+
+/**
+ * Inspects decoded OP_FIELD_SEMANTICS for `layer_id`. String pointers remain
+ * valid until the next commit or compositor destroy.
+ */
+OP_COMP_API int32_t op_comp_get_layer_semantics(
+    op_comp_handle_t handle,
+    uint32_t layer_id,
+    op_comp_layer_semantics_t* out_sem);
+
 #ifdef __cplusplus
 }
 #endif

@@ -451,11 +451,13 @@ final class CanvasRenderingTests: XCTestCase {
         XCTAssertTrue(commands.contains { if case .drawText = $0 { return true }; return false })
         XCTAssertTrue(commands.contains { if case .drawImage = $0 { return true }; return false })
 
-        // Verify OPCM wire encoding emits VERSION_MINOR == 2 and OP_CONTENT_CANVAS == 5.
+        // Verify OPCM wire encoding emits OP_COMMIT_VERSION_MAJOR/MINOR and OP_CONTENT_CANVAS == 5.
         let bytes = OPCommitEncoder.encode(sequence: 1, ops: [.setContent(id: 42, content: .canvas(commands))])
         XCTAssertGreaterThan(bytes.count, Int(OP_COMMIT_HEADER_SIZE))
+        let major = UInt16(bytes[4]) | (UInt16(bytes[5]) << 8)
         let minor = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
-        XCTAssertEqual(minor, 2)
+        XCTAssertEqual(major, UInt16(OP_COMMIT_VERSION_MAJOR))
+        XCTAssertEqual(minor, UInt16(OP_COMMIT_VERSION_MINOR))
         // First record starts at offset 24: opcode(2) flags(2) recLen(4) layerId(4) contentKind(4)
         let b0 = UInt32(bytes[36])
         let b1 = UInt32(bytes[37]) << 8

@@ -78,6 +78,107 @@ public extension CALayerDelegate {
     func action(for layer: CALayer, forKey event: String) -> (any CAAction)? { nil }
 }
 
+public enum OPCommitRole {
+    public static let none = UInt32(OP_ROLE_NONE)
+    public static let navigationSplitView = UInt32(OP_ROLE_NAVIGATION_SPLIT_VIEW)
+    public static let navigationStack = UInt32(OP_ROLE_NAVIGATION_STACK)
+    public static let navigationView = UInt32(OP_ROLE_NAVIGATION_VIEW)
+    public static let navigationBar = UInt32(OP_ROLE_NAVIGATION_BAR)
+    public static let backButton = UInt32(OP_ROLE_BACK_BUTTON)
+    public static let list = UInt32(OP_ROLE_LIST)
+    public static let listRow = UInt32(OP_ROLE_LIST_ROW)
+    public static let navigationLink = UInt32(OP_ROLE_NAVIGATION_LINK)
+    public static let toggle = UInt32(OP_ROLE_TOGGLE)
+    public static let switchControl = UInt32(OP_ROLE_SWITCH)
+    public static let button = UInt32(OP_ROLE_BUTTON)
+    public static let hStack = UInt32(OP_ROLE_HSTACK)
+    public static let vStack = UInt32(OP_ROLE_VSTACK)
+    public static let zStack = UInt32(OP_ROLE_ZSTACK)
+    public static let scrollView = UInt32(OP_ROLE_SCROLL_VIEW)
+    public static let text = UInt32(OP_ROLE_TEXT)
+    public static let image = UInt32(OP_ROLE_IMAGE)
+    public static let textField = UInt32(OP_ROLE_TEXT_FIELD)
+    public static let slider = UInt32(OP_ROLE_SLIDER)
+    public static let stepper = UInt32(OP_ROLE_STEPPER)
+    public static let picker = UInt32(OP_ROLE_PICKER)
+    public static let tabView = UInt32(OP_ROLE_TAB_VIEW)
+    public static let section = UInt32(OP_ROLE_SECTION)
+    public static let form = UInt32(OP_ROLE_FORM)
+}
+
+public struct OPCommitSemantics: Equatable, Sendable {
+    public var role: UInt32
+    public var boolValue: Bool?
+    public var numberValue: Double?
+    public var textValue: String?
+    public var title: String?
+    public var imageName: String?
+    public var systemImage: String?
+    public var actionTarget: String?
+    public var disabled: Bool
+
+    public init(
+        role: UInt32,
+        boolValue: Bool? = nil,
+        numberValue: Double? = nil,
+        textValue: String? = nil,
+        title: String? = nil,
+        imageName: String? = nil,
+        systemImage: String? = nil,
+        actionTarget: String? = nil,
+        disabled: Bool = false
+    ) {
+        self.role = role
+        self.boolValue = boolValue
+        self.numberValue = numberValue
+        self.textValue = textValue
+        self.title = title
+        self.imageName = imageName
+        self.systemImage = systemImage
+        self.actionTarget = actionTarget
+        self.disabled = disabled
+    }
+
+    public func encodeBytes() -> [UInt8] {
+        var out: [UInt8] = []
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+        }
+        func appendF64(_ v: Double) {
+            var bits = v.bitPattern.littleEndian
+            withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+        }
+        func appendString(_ s: String) {
+            let utf8 = Array(s.utf8)
+            appendU32(UInt32(utf8.count))
+            out.append(contentsOf: utf8)
+            while (out.count % 4) != 0 { out.append(0) }
+        }
+        var flags: UInt32 = 0
+        if boolValue != nil { flags |= UInt32(OP_SEM_FLAG_HAS_BOOL_VALUE) }
+        if numberValue != nil { flags |= UInt32(OP_SEM_FLAG_HAS_NUMBER_VALUE) }
+        if textValue != nil { flags |= UInt32(OP_SEM_FLAG_HAS_TEXT_VALUE) }
+        if title != nil { flags |= UInt32(OP_SEM_FLAG_HAS_TITLE) }
+        if imageName != nil { flags |= UInt32(OP_SEM_FLAG_HAS_IMAGE_NAME) }
+        if systemImage != nil { flags |= UInt32(OP_SEM_FLAG_HAS_SYSTEM_IMAGE) }
+        if actionTarget != nil { flags |= UInt32(OP_SEM_FLAG_HAS_ACTION_TARGET) }
+        if disabled { flags |= UInt32(OP_SEM_FLAG_DISABLED) }
+
+        appendU32(UInt32(OP_SEMANTICS_VERSION))
+        appendU32(role)
+        appendU32(flags)
+        if let b = boolValue { appendU32(b ? 1 : 0) }
+        if let n = numberValue { appendF64(n) }
+        if let tv = textValue { appendString(tv) }
+        if let t = title { appendString(t) }
+        if let img = imageName { appendString(img) }
+        if let sym = systemImage { appendString(sym) }
+        if let act = actionTarget { appendString(act) }
+        return out
+    }
+}
+
 // MARK: - CALayer
 
 open class CALayer {
@@ -398,6 +499,15 @@ open class CALayer {
             guard !isPresentationLayer else { return }
             if oldValue != linearGradient {
                 markFieldDirty(UInt16(OP_FIELD_LINEAR_GRADIENT))
+            }
+        }
+    }
+
+    public var semantics: OPCommitSemantics? = nil {
+        didSet {
+            guard !isPresentationLayer else { return }
+            if oldValue != semantics {
+                markFieldDirty(UInt16(OP_FIELD_SEMANTICS))
             }
         }
     }
@@ -1277,6 +1387,9 @@ open class CALayer {
                 appendF64(Double(rgba[3]))
             }
             return .bytes(out)
+        case OP_FIELD_SEMANTICS:
+            guard let semantics else { return .bytes([]) }
+            return .bytes(semantics.encodeBytes())
         default: return nil
         }
     }

@@ -6,6 +6,7 @@
 
 import { DEFAULT_SPRING, nativeStepSpring, type SpringConfig, type SpringState } from './ffi.ts';
 import { resolveDevicePreset } from './device-presets.ts';
+import type { CommitSemantics } from './scene-commit-format.ts';
 import {
   clampDynamicTypeScale,
   normalizeThemeEnvironment,
@@ -497,6 +498,7 @@ interface SceneNodeFields {
   props?: SceneNodeProps;
   accessibilityRole?: string;
   accessibilityLabel?: string;
+  semantics?: CommitSemantics;
   scrollOffset?: number;
   virtualization?: VirtualizationMetadata;
   trapsHitTest?: boolean;

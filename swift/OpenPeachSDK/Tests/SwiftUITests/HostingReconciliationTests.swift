@@ -762,4 +762,95 @@ final class HostingReconciliationTests: XCTestCase {
         host.layoutIfNeeded()
         XCTAssertGreaterThan(host.renderCount, rendersAfterDelete, "Surviving ForEach @StateObject must remain subscribed")
     }
+
+    // MARK: - Privacy: SecureField must never leak secret into committed OPCM bytes
+
+    func testSecureFieldNeverCommitsSecretTextToSemanticsOrBytes() {
+        final class LoginFormModel: ObservableObject {
+            @Published var username: String = ""
+            @Published var password: String = ""
+        }
+
+        struct LoginFormView: View {
+            @ObservedObject var model: LoginFormModel
+            var body: some View {
+                VStack(spacing: 12) {
+                    TextField("Username", text: Binding(
+                        get: { model.username },
+                        set: { model.username = $0 }
+                    ))
+                    .accessibilityIdentifier("login-username")
+                    SecureField("Password", text: Binding(
+                        get: { model.password },
+                        set: { model.password = $0 }
+                    ))
+                    .accessibilityIdentifier("login-password")
+                }
+            }
+        }
+
+        func containsBytes(_ haystack: [UInt8], _ needle: [UInt8]) -> Bool {
+            guard !needle.isEmpty, haystack.count >= needle.count else { return false }
+            let limit = haystack.count - needle.count
+            for i in 0...limit {
+                var match = true
+                for j in 0..<needle.count {
+                    if haystack[i + j] != needle[j] {
+                        match = false
+                        break
+                    }
+                }
+                if match { return true }
+            }
+            return false
+        }
+
+        let model = LoginFormModel()
+        let host = _UIHostingView(rootView: LoginFormView(model: model))
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: 300)
+        host.layoutIfNeeded()
+        CATransaction.flush()
+
+        // Type both a non-secret username and a secret password into the bindings.
+        let secret = "TopSecret-P@ssw0rd-98765"
+        let username = "alice_visible_user"
+        ReconTestHostState.shared.commits.removeAll()
+        model.username = username
+        model.password = secret
+        host.layoutIfNeeded()
+        CATransaction.flush()
+
+        XCTAssertFalse(ReconTestHostState.shared.commits.isEmpty, "Expected committed OPCM bytes after typing")
+
+        guard let secureView = findViews(in: host, accessibilityIdentifier: "login-password").first else {
+            XCTFail("Expected login-password view")
+            return
+        }
+        guard let userView = findViews(in: host, accessibilityIdentifier: "login-username").first else {
+            XCTFail("Expected login-username view")
+            return
+        }
+
+        // Semantics check: SecureField has role=textField, placeholder title, and nil textValue.
+        XCTAssertEqual(secureView.layer.semantics?.role, OPCommitRole.textField)
+        XCTAssertEqual(secureView.layer.semantics?.title, "Password")
+        XCTAssertNil(secureView.layer.semantics?.textValue, "SecureField must never populate semantics.textValue")
+        XCTAssertEqual(userView.layer.semantics?.role, OPCommitRole.textField)
+        XCTAssertEqual(userView.layer.semantics?.textValue, username)
+
+        // Byte-level check across every committed OPCM buffer.
+        let allCommittedBytes = ReconTestHostState.shared.commits.flatMap { $0 }
+        XCTAssertTrue(
+            containsBytes(allCommittedBytes, Array(username.utf8)),
+            "Sanity check: non-secret TextField value should appear in committed bytes"
+        )
+        XCTAssertFalse(
+            containsBytes(allCommittedBytes, Array(secret.utf8)),
+            "SecureField secret must NEVER appear anywhere in committed OPCM bytes"
+        )
+        XCTAssertFalse(
+            containsBytes(allCommittedBytes, Array("TopSecret".utf8)),
+            "SecureField secret substring must NEVER appear anywhere in committed OPCM bytes"
+        )
+    }
 }

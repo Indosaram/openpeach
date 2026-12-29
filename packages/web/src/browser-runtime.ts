@@ -20,6 +20,7 @@ import {
   hitTest,
   mapPointIntoChildren,
   setTextMeasurer,
+  type SceneNode,
   type SceneNodeInput,
 } from '../../core/src/scene.ts';
 import { createSkiaTextMeasurer } from '../../core/src/skia-text-measurer.ts';
@@ -116,7 +117,7 @@ import {
   type DeferredPackManifest,
 } from '../../core/src/deferred-pack-client.ts';
 import { SceneCommitApplier, type ResolvedImage } from '../../core/src/scene-commit.ts';
-import { OP_TOUCH_PHASE, type ScreenOrientation } from '../../core/src/scene-commit-format.ts';
+import { OP_ROLE, OP_TOUCH_PHASE, type ScreenOrientation } from '../../core/src/scene-commit-format.ts';
 import * as ReactNativeRuntime from '../../react-native/src/index.ts';
 import { createFabricRoot, type FabricRoot } from '../../react-native/src/fabric-renderer.ts';
 import * as MockBusBridge from '../../react-native/src/runtime/mock-bus.ts';
@@ -848,108 +849,85 @@ export async function createBrowserLandmarksRuntime(options?: {
     };
   }
 
-  function inspectCommittedScene(tree: any): CommittedSceneMeta {
+  function inspectCommittedScene(tree: SceneNode | null): CommittedSceneMeta {
     const rects: Record<string, InteractiveRect> = {};
     let toggleFound = false;
     let toggleIsOn = lastCommitFavoritesOnly;
     let backButtonRect: InteractiveRect | null = null;
-    const textEntries: Array<{ text: string; node: any; ancestors: any[]; rect: { x: number; y: number; width: number; height: number } }> = [];
+    let rowIdx = 0;
+    const textValues: string[] = [];
 
-    const walk = (n: any, ancestors: any[]) => {
+    const walk = (n: SceneNode | undefined) => {
       if (!n || typeof n !== 'object') return;
       if (n.style?.hidden === true) return;
       const r = n.presentationRect || n.modelRect;
-      const children: any[] = Array.isArray(n.children) ? n.children : [];
+      const sem = n.semantics;
 
-      if (typeof n.text === 'string' && n.text.length > 0 && r) {
-        textEntries.push({ text: n.text, node: n, ancestors, rect: r });
+      if (typeof n.text === 'string' && n.text.length > 0) {
+        textValues.push(n.text);
       }
 
-      // Detect a SwiftUI Toggle row: a container holding a Text label and a sibling
-      // switch pill container with 2 children [track, thumb].
-      if (!toggleFound && children.length >= 2) {
-        const hasTextChild = children.some((c) => c?.type === 'Text' && typeof c.text === 'string' && c.text.length > 0);
-        if (hasTextChild) {
-          for (const ch of children) {
-            if (ch?.type === 'View' && Array.isArray(ch.children) && ch.children.length === 2) {
-              const switchRect = ch.presentationRect || ch.modelRect;
-              const track = ch.children[0];
-              const thumb = ch.children[1];
-              const trackRect = track?.presentationRect || track?.modelRect;
-              const thumbRect = thumb?.presentationRect || thumb?.modelRect;
-              if (
-                switchRect &&
-                track?.type === 'View' &&
-                thumb?.type === 'View' &&
-                (!Array.isArray(track.children) || track.children.length === 0) &&
-                (!Array.isArray(thumb.children) || thumb.children.length === 0) &&
-                trackRect &&
-                thumbRect &&
-                switchRect.width >= 44 &&
-                switchRect.width <= 76 &&
-                switchRect.height >= 24 &&
-                switchRect.height <= 38 &&
-                (track.style?.borderRadius ?? 0) >= 10 &&
-                (thumb.style?.borderRadius ?? 0) >= 10 &&
-                thumbRect.width > 0 &&
-                thumbRect.width < trackRect.width &&
-                thumbRect.height > 0 &&
-                thumbRect.height <= trackRect.height
-              ) {
-                toggleFound = true;
-                const thumbOffset = thumbRect.x - trackRect.x;
-                toggleIsOn = thumbOffset > (trackRect.width - thumbRect.width) / 2;
-                rects['favorites-only-switch'] = toInteractiveRect(switchRect);
-                // Prefer the enclosing row container if available
-                let rowNode = n;
-                for (let i = ancestors.length - 1; i >= 0; i--) {
-                  const anc = ancestors[i];
-                  const ar = anc?.presentationRect || anc?.modelRect;
-                  if (ar && ar.width >= 200 && ar.height >= 36 && ar.height <= 90) {
-                    rowNode = anc;
-                    break;
-                  }
-                }
-                const rr = rowNode.presentationRect || rowNode.modelRect;
-                if (rr) {
-                  rects['row-favorites-toggle'] = toInteractiveRect(rr);
-                }
-                break;
-              }
-            }
+      if (sem) {
+        if (sem.role === OP_ROLE.TOGGLE) {
+          toggleFound = true;
+          if (typeof sem.boolValue === 'boolean') {
+            toggleIsOn = sem.boolValue;
           }
+          if (r && !rects['row-favorites-toggle']) {
+            rects['row-favorites-toggle'] = toInteractiveRect(r);
+          }
+        } else if (sem.role === OP_ROLE.SWITCH) {
+          toggleFound = true;
+          if (typeof sem.boolValue === 'boolean') {
+            toggleIsOn = sem.boolValue;
+          }
+          if (r && !rects['favorites-only-switch']) {
+            rects['favorites-only-switch'] = toInteractiveRect(r);
+          }
+        } else if (sem.role === OP_ROLE.NAVIGATION_LINK && r) {
+          const interactive = toInteractiveRect(r);
+          rects[`landmark-row-${rowIdx}`] = interactive;
+          const label = sem.title ?? extractFirstText(n);
+          if (label) {
+            rects[`row:${label}`] = interactive;
+          }
+          rowIdx += 1;
+        } else if (sem.role === OP_ROLE.BACK_BUTTON && r && !backButtonRect) {
+          backButtonRect = toInteractiveRect(r);
         }
       }
 
-      const nextAncestors = [...ancestors, n];
-      for (const ch of children) walk(ch, nextAncestors);
+      if (Array.isArray(n.children)) {
+        for (const ch of n.children) walk(ch);
+      }
     };
 
-    walk(tree, []);
+    walk(tree ?? undefined);
+
+    if (backButtonRect) {
+      rects['detail-back-button'] = backButtonRect;
+      let matchedLandmark: LandmarkRecord | null = null;
+      for (const text of textValues) {
+        const hit = landmarkByName.get(text);
+        if (hit) {
+          matchedLandmark = hit;
+          break;
+        }
+      }
+      const detailId = matchedLandmark ? `detail:${matchedLandmark.id}` : 'detail';
+      return {
+        screen: detailId,
+        currentScreenId: detailId,
+        isFavoritesOnly: lastCommitFavoritesOnly,
+        visibleRowCount: 0,
+        rects,
+      };
+    }
 
     if (toggleFound) {
       lastCommitFavoritesOnly = toggleIsOn;
-      const seenNames = new Set<string>();
-      let rowIdx = 0;
-      for (const entry of textEntries) {
-        if (!landmarkByName.has(entry.text) || seenNames.has(entry.text)) continue;
-        // Skip navigation bar titles
-        if (entry.rect.y < 140) continue;
-        seenNames.add(entry.text);
-        let rowNode = entry.node;
-        for (let i = entry.ancestors.length - 1; i >= 0; i--) {
-          const anc = entry.ancestors[i];
-          const ar = anc?.presentationRect || anc?.modelRect;
-          if (ar && ar.width >= 200 && ar.height >= 40 && ar.height <= 120) {
-            rowNode = anc;
-            break;
-          }
-        }
-        const rr = rowNode.presentationRect || rowNode.modelRect || entry.rect;
-        const interactive = toInteractiveRect(rr);
-        rects[`landmark-row-${rowIdx}`] = interactive;
-        rects[`row:${entry.text}`] = interactive;
-        rowIdx += 1;
+      if (!rects['favorites-only-switch'] && rects['row-favorites-toggle']) {
+        rects['favorites-only-switch'] = rects['row-favorites-toggle'];
       }
       const screen = toggleIsOn ? 'favorites' : 'list';
       return {
@@ -961,36 +939,20 @@ export async function createBrowserLandmarksRuntime(options?: {
       };
     }
 
-    // Detail screen: detect active landmark and navigation back button
     let matchedLandmark: LandmarkRecord | null = null;
-    for (const entry of textEntries) {
-      if (!matchedLandmark && landmarkByName.has(entry.text)) {
-        matchedLandmark = landmarkByName.get(entry.text)!;
+    for (const text of textValues) {
+      const hit = landmarkByName.get(text);
+      if (hit) {
+        matchedLandmark = hit;
+        break;
       }
-      if (!backButtonRect && entry.text.startsWith('‹') && entry.rect.y < 140) {
-        const parent = entry.ancestors[entry.ancestors.length - 1];
-        const pr = parent?.presentationRect || parent?.modelRect;
-        if (pr && pr.width > 0 && pr.height > 0) {
-          backButtonRect = toInteractiveRect(pr);
-        } else if (entry.rect.width > 0) {
-          backButtonRect = toInteractiveRect({
-            x: entry.rect.x,
-            y: Math.max(0, entry.rect.y - 22),
-            width: Math.max(entry.rect.width, 44),
-            height: Math.max(entry.rect.height, 44),
-          });
-        }
-      }
-    }
-    if (backButtonRect) {
-      rects['detail-back-button'] = backButtonRect;
     }
     const detailId = matchedLandmark ? `detail:${matchedLandmark.id}` : 'detail';
     return {
       screen: detailId,
       currentScreenId: detailId,
       isFavoritesOnly: lastCommitFavoritesOnly,
-      visibleRowCount: 0,
+      visibleRowCount: rowIdx,
       rects,
     };
   }

@@ -9,8 +9,8 @@ import type { DevicePreset } from './device-presets';
 
 export const OP_COMMIT = {
   MAGIC: 0x4d43504f,
-  VERSION_MAJOR: 1,
-  VERSION_MINOR: 2,
+  VERSION_MAJOR: 2,
+  VERSION_MINOR: 0,
   LITTLE_ENDIAN: 1,
   ALIGNMENT: 4,
   HEADER_SIZE: 24,
@@ -94,8 +94,96 @@ export const OP_FIELD = {
   SYMBOL_RENDERING_MODE: { id: 29, type: OP_VT.U32 },
   FOREGROUND_PALETTE: { id: 30, type: OP_VT.BYTES },
   LINEAR_GRADIENT: { id: 31, type: OP_VT.BYTES },
+  SEMANTICS: { id: 32, type: OP_VT.BYTES },
 } as const satisfies Record<string, { id: number; type: OpValueType }>;
 export type OpFieldName = keyof typeof OP_FIELD;
+
+export const OP_SEMANTICS = {
+  VERSION: 1,
+} as const;
+
+export const OP_ROLE = {
+  NONE: 0,
+  NAVIGATION_SPLIT_VIEW: 1,
+  NAVIGATION_STACK: 2,
+  NAVIGATION_VIEW: 3,
+  NAVIGATION_BAR: 4,
+  BACK_BUTTON: 5,
+  LIST: 6,
+  LIST_ROW: 7,
+  NAVIGATION_LINK: 8,
+  TOGGLE: 9,
+  SWITCH: 10,
+  BUTTON: 11,
+  HSTACK: 12,
+  VSTACK: 13,
+  ZSTACK: 14,
+  SCROLL_VIEW: 15,
+  TEXT: 16,
+  IMAGE: 17,
+  TEXT_FIELD: 18,
+  SLIDER: 19,
+  STEPPER: 20,
+  PICKER: 21,
+  TAB_VIEW: 22,
+  SECTION: 23,
+  FORM: 24,
+  MAX: 24,
+} as const;
+export type OpRole = (typeof OP_ROLE)[keyof typeof OP_ROLE];
+
+export const OP_SEM_FLAG = {
+  HAS_BOOL_VALUE: 1,
+  HAS_NUMBER_VALUE: 2,
+  HAS_TEXT_VALUE: 4,
+  HAS_TITLE: 8,
+  HAS_IMAGE_NAME: 16,
+  HAS_SYSTEM_IMAGE: 32,
+  HAS_ACTION_TARGET: 64,
+  DISABLED: 128,
+  ALL: 255,
+} as const;
+
+export const OP_ROLE_NAME: Readonly<Record<number, string>> = {
+  [OP_ROLE.NONE]: 'View',
+  [OP_ROLE.NAVIGATION_SPLIT_VIEW]: 'NavigationSplitView',
+  [OP_ROLE.NAVIGATION_STACK]: 'NavigationStack',
+  [OP_ROLE.NAVIGATION_VIEW]: 'NavigationView',
+  [OP_ROLE.NAVIGATION_BAR]: 'NavigationBar',
+  [OP_ROLE.BACK_BUTTON]: 'BackButton',
+  [OP_ROLE.LIST]: 'List',
+  [OP_ROLE.LIST_ROW]: 'ListRow',
+  [OP_ROLE.NAVIGATION_LINK]: 'NavigationLink',
+  [OP_ROLE.TOGGLE]: 'Toggle',
+  [OP_ROLE.SWITCH]: 'Switch',
+  [OP_ROLE.BUTTON]: 'Button',
+  [OP_ROLE.HSTACK]: 'HStack',
+  [OP_ROLE.VSTACK]: 'VStack',
+  [OP_ROLE.ZSTACK]: 'ZStack',
+  [OP_ROLE.SCROLL_VIEW]: 'ScrollView',
+  [OP_ROLE.TEXT]: 'Text',
+  [OP_ROLE.IMAGE]: 'Image',
+  [OP_ROLE.TEXT_FIELD]: 'TextField',
+  [OP_ROLE.SLIDER]: 'Slider',
+  [OP_ROLE.STEPPER]: 'Stepper',
+  [OP_ROLE.PICKER]: 'Picker',
+  [OP_ROLE.TAB_VIEW]: 'TabView',
+  [OP_ROLE.SECTION]: 'Section',
+  [OP_ROLE.FORM]: 'Form',
+};
+
+export interface CommitSemantics {
+  role: number;
+  roleName: string;
+  boolValue?: boolean;
+  numberValue?: number;
+  textValue?: string;
+  title?: string;
+  imageName?: string;
+  systemImage?: string;
+  actionTarget?: string;
+  disabled?: boolean;
+}
 
 export const OP_CORNER_CURVE = { CIRCULAR: 0, CONTINUOUS: 1 } as const;
 export const OP_CORNER = { MIN_X_MIN_Y: 1, MAX_X_MIN_Y: 2, MIN_X_MAX_Y: 4, MAX_X_MAX_Y: 8 } as const;
@@ -1069,7 +1157,7 @@ function fixedValueSize(type: number): number | null {
   }
 }
 
-function readSetLayer(r: ByteReader): CommitOp {
+function readSetLayer(r: ByteReader, minorVersion: number): CommitOp {
   const id = r.u32();
   const count = r.u32();
   const fields: LayerFieldValue[] = [];
@@ -1087,7 +1175,12 @@ function readSetLayer(r: ByteReader): CommitOp {
       continue;
     }
     if (declared !== type) throw new CommitFormatError(`field ${field} has value type ${type}, expected ${declared}`, at);
-    fields.push({ field, value: readValue(r, type) });
+    const value = readValue(r, type);
+    if (field === OP_FIELD.SEMANTICS.id && value.type === OP_VT.BYTES) {
+      // Validate semantics payload version, role, flags, and framing loudly on decode.
+      decodeSemantics(value.value);
+    }
+    fields.push({ field, value });
   }
   return { op: 'setLayer', id, fields };
 }
@@ -1096,8 +1189,13 @@ export function decodeCommit(bytes: Uint8Array): Commit {
   const header = new ByteReader(bytes, 0, bytes.length);
   if (header.u32() !== OP_COMMIT.MAGIC) throw new CommitFormatError('bad magic', 0);
   const major = header.u16();
-  header.u16();
-  if (major !== OP_COMMIT.VERSION_MAJOR) throw new CommitFormatError(`unsupported major version ${major}`, 4);
+  const minor = header.u16();
+  if (major !== OP_COMMIT.VERSION_MAJOR) {
+    throw new CommitFormatError(
+      `unsupported commit format version ${major}.${minor} (expected ${OP_COMMIT.VERSION_MAJOR}.x)`,
+      4
+    );
+  }
   const headerSize = header.u32();
   const byteLength = header.u32();
   const opCount = header.u32();
@@ -1133,7 +1231,7 @@ export function decodeCommit(bytes: Uint8Array): Commit {
         op = { op: 'remove', id: r.u32() };
         break;
       case OP_CODE.SET_LAYER:
-        op = readSetLayer(r);
+        op = readSetLayer(r, minor);
         break;
       case OP_CODE.SET_CONTENT:
         op = { op: 'setContent', id: r.u32(), content: readContent(r) };
@@ -1235,6 +1333,90 @@ export function decodeLinearGradient(bytes: Uint8Array): CommitLinearGradient {
   }
   if (r.offset !== bytes.length) throw new CommitFormatError('trailing bytes after linear gradient', r.offset);
   return { start: [x0, y0], end: [x1, y1], colors, stops };
+}
+
+/** Encodes a versioned OP_FIELD.SEMANTICS bytes payload. */
+export function encodeSemantics(sem: Omit<CommitSemantics, 'roleName'> & { roleName?: string }): Uint8Array {
+  if (!Number.isInteger(sem.role) || sem.role < 0 || sem.role > OP_ROLE.MAX) {
+    throw new CommitFormatError(`unknown semantics role ${sem.role}`, 0);
+  }
+  const w = new ByteWriter();
+  w.u32(OP_SEMANTICS.VERSION);
+  w.u32(sem.role);
+  let flags = 0;
+  if (sem.boolValue !== undefined) flags |= OP_SEM_FLAG.HAS_BOOL_VALUE;
+  if (sem.numberValue !== undefined) flags |= OP_SEM_FLAG.HAS_NUMBER_VALUE;
+  if (sem.textValue !== undefined) flags |= OP_SEM_FLAG.HAS_TEXT_VALUE;
+  if (sem.title !== undefined) flags |= OP_SEM_FLAG.HAS_TITLE;
+  if (sem.imageName !== undefined) flags |= OP_SEM_FLAG.HAS_IMAGE_NAME;
+  if (sem.systemImage !== undefined) flags |= OP_SEM_FLAG.HAS_SYSTEM_IMAGE;
+  if (sem.actionTarget !== undefined) flags |= OP_SEM_FLAG.HAS_ACTION_TARGET;
+  if (sem.disabled === true) flags |= OP_SEM_FLAG.DISABLED;
+  w.u32(flags);
+  if (sem.boolValue !== undefined) w.u32(sem.boolValue ? 1 : 0);
+  if (sem.numberValue !== undefined) w.f64(sem.numberValue);
+  if (sem.textValue !== undefined) writeString(w, sem.textValue);
+  if (sem.title !== undefined) writeString(w, sem.title);
+  if (sem.imageName !== undefined) writeString(w, sem.imageName);
+  if (sem.systemImage !== undefined) writeString(w, sem.systemImage);
+  if (sem.actionTarget !== undefined) writeString(w, sem.actionTarget);
+  return w.finish();
+}
+
+/** Decodes an OP_FIELD.SEMANTICS bytes payload; fails loudly on version/role/flag/framing mismatch. */
+export function decodeSemantics(bytes: Uint8Array): CommitSemantics {
+  const r = new ByteReader(bytes, 0, bytes.length);
+  const version = r.u32();
+  if (version !== OP_SEMANTICS.VERSION) {
+    throw new CommitFormatError(
+      `unsupported semantics payload version ${version} (expected ${OP_SEMANTICS.VERSION})`,
+      0
+    );
+  }
+  const role = r.u32();
+  if (role > OP_ROLE.MAX) {
+    throw new CommitFormatError(`unknown semantics role ${role}`, 4);
+  }
+  const flags = r.u32();
+  if ((flags & ~OP_SEM_FLAG.ALL) !== 0) {
+    throw new CommitFormatError(`unknown semantics flags 0x${flags.toString(16)}`, 8);
+  }
+  const result: CommitSemantics = {
+    role,
+    roleName: OP_ROLE_NAME[role] ?? 'View',
+  };
+  if (flags & OP_SEM_FLAG.HAS_BOOL_VALUE) {
+    const rawBool = r.u32();
+    if (rawBool !== 0 && rawBool !== 1) {
+      throw new CommitFormatError(`invalid semantics bool_value ${rawBool}`, r.offset - 4);
+    }
+    result.boolValue = rawBool === 1;
+  }
+  if (flags & OP_SEM_FLAG.HAS_NUMBER_VALUE) {
+    result.numberValue = r.f64();
+  }
+  if (flags & OP_SEM_FLAG.HAS_TEXT_VALUE) {
+    result.textValue = readString(r);
+  }
+  if (flags & OP_SEM_FLAG.HAS_TITLE) {
+    result.title = readString(r);
+  }
+  if (flags & OP_SEM_FLAG.HAS_IMAGE_NAME) {
+    result.imageName = readString(r);
+  }
+  if (flags & OP_SEM_FLAG.HAS_SYSTEM_IMAGE) {
+    result.systemImage = readString(r);
+  }
+  if (flags & OP_SEM_FLAG.HAS_ACTION_TARGET) {
+    result.actionTarget = readString(r);
+  }
+  if (flags & OP_SEM_FLAG.DISABLED) {
+    result.disabled = true;
+  }
+  if (r.offset !== bytes.length) {
+    throw new CommitFormatError('trailing bytes after semantics payload', r.offset);
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------------------------------------
