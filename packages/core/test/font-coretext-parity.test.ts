@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   clearCoreTextCustomFonts,
   hasCoreTextCustomFont,
+  measureTextWithCoreText,
   rasterizeTextWithCoreText,
   registerCustomFontWithCoreText,
 } from '../src/ffi.ts';
@@ -30,7 +31,7 @@ import {
   OP_VT,
 } from '../src/scene-commit-format.ts';
 import { computeLayout, type SceneNodeInput } from '../src/index.ts';
-import { renderSceneWithSkia } from '../src/skia-renderer.ts';
+import { measureTextWithSkia, renderSceneWithSkia } from '../src/skia-renderer.ts';
 
 const BUNDLED_FONTS_DIR = path.resolve(import.meta.dir, '../assets/fonts');
 const INTER_TTF_PATH = path.join(BUNDLED_FONTS_DIR, 'Inter-Variable.ttf');
@@ -595,5 +596,133 @@ describe('GAP-6: Custom TTF CoreText & Calibrated Linux FreeType Rasterization',
       { width: 340, height: 64, scale: 2 }
     );
     expect(countNonBlankPixels(rendered.rgba)).toBeGreaterThan(200);
+  });
+
+  test('tabular digits (tnum) in custom TTF apply to measurement and drawing while SF system path stays unchanged', async () => {
+    const interBytes = loadFontBytes(INTER_TTF_PATH);
+    registerSkiaFont('CustomInterTnum', interBytes);
+
+    // Inter's GSUB tnum feature widens '1' (proportional -> tabular) and narrows '.' (period -> period.tf).
+    const digitsText = '111111';
+    const skOff = await measureTextWithSkia(
+      digitsText,
+      { fontFamily: 'CustomInterTnum', fontSize: 20, fontWeight: '700', fontTraits: 0 },
+      400
+    );
+    const skOn = await measureTextWithSkia(
+      digitsText,
+      { fontFamily: 'CustomInterTnum', fontSize: 20, fontWeight: '700', fontTraits: 2 },
+      400
+    );
+    expect(skOn.width).toBeGreaterThan(skOff.width + 2);
+
+    if (process.platform === 'darwin') {
+      expect(registerCustomFontWithCoreText('CustomInterTnum', interBytes)).toBe(true);
+      const ctMeasOff = measureTextWithCoreText({
+        text: digitsText,
+        maxWidthPt: 400,
+        fontSize: 20,
+        fontWeight: 700,
+        customFontFamily: 'CustomInterTnum',
+        isMonospacedDigit: false,
+      });
+      const ctMeasOn = measureTextWithCoreText({
+        text: digitsText,
+        maxWidthPt: 400,
+        fontSize: 20,
+        fontWeight: 700,
+        customFontFamily: 'CustomInterTnum',
+        isMonospacedDigit: true,
+      });
+      expect(ctMeasOff).not.toBeNull();
+      expect(ctMeasOn).not.toBeNull();
+      expect(ctMeasOn!.width).toBeGreaterThan(ctMeasOff!.width + 2);
+
+      const bmpOff = rasterizeTextWithCoreText({
+        text: digitsText,
+        widthPt: 220,
+        heightPt: 40,
+        scale: 3,
+        fontSize: 20,
+        fontWeight: 700,
+        colorR: 0,
+        colorG: 0,
+        colorB: 0,
+        colorA: 1,
+        textAlign: 'left',
+        customFontFamily: 'CustomInterTnum',
+        isMonospacedDigit: false,
+      });
+      const bmpOn = rasterizeTextWithCoreText({
+        text: digitsText,
+        widthPt: 220,
+        heightPt: 40,
+        scale: 3,
+        fontSize: 20,
+        fontWeight: 700,
+        colorR: 0,
+        colorG: 0,
+        colorB: 0,
+        colorA: 1,
+        textAlign: 'left',
+        customFontFamily: 'CustomInterTnum',
+        isMonospacedDigit: true,
+      });
+      expect(bmpOff?.usedCustomFont).toBe(true);
+      expect(bmpOn?.usedCustomFont).toBe(true);
+      const inkOff = measureAlphaInkMetrics(bmpOff!.rgba, bmpOff!.widthPx, bmpOff!.heightPx);
+      const inkOn = measureAlphaInkMetrics(bmpOn!.rgba, bmpOn!.widthPx, bmpOn!.heightPx);
+      expect(inkOn.maxX - inkOn.minX).toBeGreaterThan(inkOff.maxX - inkOff.minX + 6);
+
+      // SF / system-font path without customFontFamily stays deterministic and byte-identical
+      const sfMeas1 = measureTextWithCoreText({
+        text: '12:34 open.rocket.chat',
+        maxWidthPt: 400,
+        fontSize: 17,
+        fontWeight: 600,
+        isMonospacedDigit: true,
+      });
+      const sfMeas2 = measureTextWithCoreText({
+        text: '12:34 open.rocket.chat',
+        maxWidthPt: 400,
+        fontSize: 17,
+        fontWeight: 600,
+        isMonospacedDigit: true,
+        customFontFamily: '',
+      });
+      expect(sfMeas1).toEqual(sfMeas2);
+      const sfBmp1 = rasterizeTextWithCoreText({
+        text: '12:34',
+        widthPt: 100,
+        heightPt: 30,
+        scale: 2,
+        fontSize: 17,
+        fontWeight: 600,
+        colorR: 0,
+        colorG: 0,
+        colorB: 0,
+        colorA: 1,
+        textAlign: 'left',
+        isMonospacedDigit: true,
+      });
+      const sfBmp2 = rasterizeTextWithCoreText({
+        text: '12:34',
+        widthPt: 100,
+        heightPt: 30,
+        scale: 2,
+        fontSize: 17,
+        fontWeight: 600,
+        colorR: 0,
+        colorG: 0,
+        colorB: 0,
+        colorA: 1,
+        textAlign: 'left',
+        isMonospacedDigit: true,
+        customFontFamily: '',
+      });
+      expect(sfBmp1?.usedCustomFont).toBe(false);
+      expect(sfBmp2?.usedCustomFont).toBe(false);
+      expect(Buffer.compare(sfBmp1!.rgba, sfBmp2!.rgba)).toBe(0);
+    }
   });
 });

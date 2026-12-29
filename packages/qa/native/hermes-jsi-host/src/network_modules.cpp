@@ -520,6 +520,7 @@ void NativeModuleRegistry::registerNetworkModules() {
     }
 
     auto abortFlag = std::make_shared<std::atomic<bool>>(false);
+    state_.registerAbortFlag(abortFlag);
     {
       std::lock_guard<std::mutex> lk(*abortedMutex);
       (*abortedReqs)[requestId] = abortFlag;
@@ -533,10 +534,9 @@ void NativeModuleRegistry::registerNetworkModules() {
       if (it != state_.sslCertificates.end()) clientCertPath = it->second;
     }
 
-    state_.activeNetworkOps.fetch_add(1);
     HostState* st = &state_;
-    std::thread([st, method, url, requestId, headers, bodyBytes, responseType, timeoutMs,
-                 withCredentials, abortFlag, abortedReqs, abortedMutex, clientCertPath]() {
+    state_.spawnNetworkThread([st, method, url, requestId, headers, bodyBytes, responseType, timeoutMs,
+                               withCredentials, abortFlag, abortedReqs, abortedMutex, clientCertPath]() {
       CURL* curl = curl_easy_init();
       std::vector<uint8_t> respBody;
       CurlHeaderCollect hdrCol;
@@ -579,6 +579,7 @@ void NativeModuleRegistry::registerNetworkModules() {
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
         long tMs = static_cast<long>(std::max(1000.0, std::min(timeoutMs, 30000.0)));
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, tMs);
@@ -649,7 +650,7 @@ void NativeModuleRegistry::registerNetworkModules() {
           if (responseType == "base64") {
             std::string b64 = base64Encode(respBody.data(), respBody.size());
             dataEv << "[" << requestId << ",\"" << jsonEscape(b64) << "\"]";
-          } else if (responseType == "blob") {
+          } else if (responseType == "blob" && st->blobNetworkingEnabled.load()) {
             std::string blobId = randomUuidV4();
             {
               std::lock_guard<std::mutex> lk(st->blobMutex);
@@ -659,6 +660,10 @@ void NativeModuleRegistry::registerNetworkModules() {
             dataEv << "[" << requestId << ",{\"blobId\":\"" << jsonEscape(blobId)
                    << "\",\"offset\":0,\"size\":" << respBody.size()
                    << ",\"type\":\"" << jsonEscape(ctype) << "\"}]";
+          } else if (responseType == "blob") {
+            // BlobModule.addNetworkingHandler() has not been called; fall back to base64
+            std::string b64 = base64Encode(respBody.data(), respBody.size());
+            dataEv << "[" << requestId << ",\"" << jsonEscape(b64) << "\"]";
           } else {
             std::string txt(reinterpret_cast<const char*>(respBody.data()), respBody.size());
             dataEv << "[" << requestId << ",\"" << jsonEscape(txt) << "\"]";
@@ -679,9 +684,7 @@ void NativeModuleRegistry::registerNetworkModules() {
         std::lock_guard<std::mutex> lk(*abortedMutex);
         abortedReqs->erase(requestId);
       }
-      st->activeNetworkOps.fetch_sub(1);
-      st->asyncEventCv.notify_all();
-    }).detach();
+    });
 
     (void)hasCallback;
     return jsi::Value::undefined();
@@ -903,10 +906,27 @@ void NativeModuleRegistry::registerNetworkModules() {
                               "{\"id\":" + std::to_string(conn->id) + ",\"type\":\"text\",\"data\":\"" +
                                   jsonEscape(txt) + "\"}");
         } else if (opcode == 0x2) {
-          std::string b64 = base64Encode(payload.data(), payload.size());
-          st->pushDeviceEvent("websocketMessage",
-                              "{\"id\":" + std::to_string(conn->id) + ",\"type\":\"binary\",\"data\":\"" +
-                                  jsonEscape(b64) + "\"}");
+          bool asBlob = false;
+          {
+            std::lock_guard<std::mutex> lk(st->blobMutex);
+            asBlob = (st->blobWebSocketIds.count(conn->id) > 0);
+          }
+          if (asBlob) {
+            std::string blobId = randomUuidV4();
+            {
+              std::lock_guard<std::mutex> lk(st->blobMutex);
+              st->blobStore[blobId] = payload;
+            }
+            st->pushDeviceEvent("websocketMessage",
+                                "{\"id\":" + std::to_string(conn->id) +
+                                    ",\"type\":\"blob\",\"data\":{\"blobId\":\"" + jsonEscape(blobId) +
+                                    "\",\"offset\":0,\"size\":" + std::to_string(payload.size()) + "}}");
+          } else {
+            std::string b64 = base64Encode(payload.data(), payload.size());
+            st->pushDeviceEvent("websocketMessage",
+                                "{\"id\":" + std::to_string(conn->id) + ",\"type\":\"binary\",\"data\":\"" +
+                                    jsonEscape(b64) + "\"}");
+          }
         } else if (opcode == 0x9) {
           sendWsFrame(*conn, 0xA, payload.data(), payload.size());
         } else if (opcode == 0x8) {
@@ -1005,8 +1025,8 @@ void NativeModuleRegistry::registerNetworkModules() {
   wsMod->addEventEmitterMethods();
   registerModule("WebSocketModule", wsMod);
 
-  // 3. BlobModule (react-native@0.86.3 — real in-memory byte buffer store; networking/ws blob interceptors Partial)
-  auto blobMod = std::make_shared<LoggedModuleHostObject>(state_, "BlobModule", ModuleStatus::Partial);
+  // 3. BlobModule (react-native@0.86.3 — real in-memory byte buffer store + Networking & WebSocket binary-to-blob handlers)
+  auto blobMod = std::make_shared<LoggedModuleHostObject>(state_, "BlobModule", ModuleStatus::Implemented);
   blobMod->addConstant("BLOB_URI_SCHEME", [](jsi::Runtime& rt) {
     return jsi::Value(rt, jsi::String::createFromUtf8(rt, "content"));
   });
@@ -1063,15 +1083,23 @@ void NativeModuleRegistry::registerNetworkModules() {
     return jsi::Value::undefined();
   });
   blobMod->addMethod("addNetworkingHandler", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    state_.recordNoop("BlobModule", "addNetworkingHandler", "Networking blob response interceptor not wired into Networking.sendRequest");
+    state_.blobNetworkingEnabled.store(true);
     return jsi::Value::undefined();
   });
-  blobMod->addMethod("addWebSocketHandler", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    state_.recordNoop("BlobModule", "addWebSocketHandler", "WebSocket binary-to-blob frame interceptor not wired into WebSocketModule");
+  blobMod->addMethod("addWebSocketHandler", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) {
+      int socketId = static_cast<int>(args[0].getNumber());
+      std::lock_guard<std::mutex> lk(state_.blobMutex);
+      state_.blobWebSocketIds.insert(socketId);
+    }
     return jsi::Value::undefined();
   });
-  blobMod->addMethod("removeWebSocketHandler", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    state_.recordNoop("BlobModule", "removeWebSocketHandler", "WebSocket binary-to-blob frame interceptor not wired into WebSocketModule");
+  blobMod->addMethod("removeWebSocketHandler", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) {
+      int socketId = static_cast<int>(args[0].getNumber());
+      std::lock_guard<std::mutex> lk(state_.blobMutex);
+      state_.blobWebSocketIds.erase(socketId);
+    }
     return jsi::Value::undefined();
   });
   blobMod->addMethod("sendOverSocket", [this, wsSockets, wsMutex](
@@ -1368,8 +1396,11 @@ void NativeModuleRegistry::registerNetworkModules() {
   });
   registerModule("SSLPinning", sslPinning);
 
-  // 7. ImageLoader (react-native@0.86.3 — real file/HTTP fetch + PNG/JPEG/GIF/WebP dimension parser; abortRequest Partial)
-  auto imageLoader = std::make_shared<LoggedModuleHostObject>(state_, "ImageLoader", ModuleStatus::Partial);
+  // 7. ImageLoader (react-native@0.86.3 — real file/HTTP fetch + PNG/JPEG/GIF/WebP dimension parser + async libcurl abortRequest)
+  auto imageAborts = std::make_shared<std::unordered_map<int, std::shared_ptr<std::atomic<bool>>>>();
+  auto imageAbortsMutex = std::make_shared<std::mutex>();
+  auto nextImageReqId = std::make_shared<std::atomic<int>>(10000);
+  auto imageLoader = std::make_shared<LoggedModuleHostObject>(state_, "ImageLoader", ModuleStatus::Implemented);
   imageLoader->addMethod("getConstants", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value(rt, jsi::Object(rt));
   });
@@ -1422,19 +1453,122 @@ void NativeModuleRegistry::registerNetworkModules() {
     res.setProperty(rt, "height", h);
     return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, std::move(res));
   });
-  imageLoader->addMethod("prefetchImage", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
-    auto promise = rt.global().getPropertyAsObject(rt, "Promise");
+  imageLoader->addMethod("prefetchImage", [this, imageAborts, imageAbortsMutex, nextImageReqId](
+      jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     std::string uri = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
-    std::vector<uint8_t> bytes;
-    std::string err;
-    if (!fetchBytesSync(uri, {}, bytes, err)) {
-      return promise.getPropertyAsFunction(rt, "reject").callWithThis(
-          rt, promise, jsi::String::createFromUtf8(rt, err));
+    int reqId = (count >= 2 && args[1].isNumber())
+                    ? static_cast<int>(args[1].getNumber())
+                    : nextImageReqId->fetch_add(1);
+    // Ensure JS-side pending promise resolver map is installed on globalThis
+    if (!rt.global().hasProperty(rt, "__openpeachOnImagePrefetchDone")) {
+      static const char* kInstallJs = R"JS(
+        (function() {
+          var pending = Object.create(null);
+          globalThis.__openpeachImagePrefetchPending = pending;
+          globalThis.__openpeachCreateImagePrefetchPromise = function(id) {
+            return new Promise(function(resolve, reject) {
+              pending[id] = { resolve: resolve, reject: reject };
+            });
+          };
+          globalThis.__openpeachOnImagePrefetchDone = function(msg) {
+            var entry = pending[msg.id];
+            if (!entry) return;
+            delete pending[msg.id];
+            if (msg.ok) {
+              entry.resolve(true);
+            } else {
+              entry.reject(new Error(msg.error || 'ImageLoader.prefetchImage failed'));
+            }
+          };
+        })();
+      )JS";
+      rt.evaluateJavaScript(std::make_shared<jsi::StringBuffer>(kInstallJs), "openpeach://image_loader_async.js");
     }
-    std::string cf = cacheFileForUrl(state_.config.storageDir, uri);
-    std::ofstream ofs(cf, std::ios::binary);
-    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, jsi::Value(true));
+    jsi::Function createFn = rt.global().getPropertyAsFunction(rt, "__openpeachCreateImagePrefetchPromise");
+    jsi::Value prom = createFn.call(rt, jsi::Value(reqId));
+
+    auto abortFlag = std::make_shared<std::atomic<bool>>(false);
+    state_.registerAbortFlag(abortFlag);
+    {
+      std::lock_guard<std::mutex> lk(*imageAbortsMutex);
+      (*imageAborts)[reqId] = abortFlag;
+    }
+
+    HostState* st = &state_;
+    std::string storageDir = state_.config.storageDir;
+    state_.spawnNetworkThread([st, uri, reqId, storageDir, abortFlag, imageAborts, imageAbortsMutex]() {
+      std::vector<uint8_t> bytes;
+      std::string errMsg;
+      bool ok = false;
+
+      if (uri.rfind("file://", 0) == 0 || (!uri.empty() && uri[0] == '/')) {
+        std::string p = (uri.rfind("file://", 0) == 0) ? uri.substr(7) : uri;
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) {
+          errMsg = "File not found: " + p;
+        } else {
+          bytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+          ok = !abortFlag->load();
+          if (!ok) errMsg = "ImageLoader request aborted";
+        }
+      } else {
+        CURL* curl = curl_easy_init();
+        if (!curl) {
+          errMsg = "curl_easy_init failed";
+        } else {
+          curl_easy_setopt(curl, CURLOPT_URL, uri.c_str());
+          curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+          curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+          curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 15000L);
+          curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+          curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteVec);
+          curl_easy_setopt(curl, CURLOPT_WRITEDATA, &bytes);
+          curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+          curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
+              +[](void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+                auto* flag = static_cast<std::atomic<bool>*>(clientp);
+                return flag->load() ? 1 : 0;
+              });
+          curl_easy_setopt(curl, CURLOPT_XFERINFODATA, abortFlag.get());
+          CURLcode rc = curl_easy_perform(curl);
+          long status = 0;
+          curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+          curl_easy_cleanup(curl);
+          if (abortFlag->load() || rc == CURLE_ABORTED_BY_CALLBACK) {
+            errMsg = "ImageLoader request aborted";
+          } else if (rc != CURLE_OK) {
+            errMsg = curl_easy_strerror(rc);
+          } else if (status >= 400) {
+            errMsg = "HTTP " + std::to_string(status);
+          } else {
+            ok = true;
+          }
+        }
+      }
+
+      if (ok && !abortFlag->load()) {
+        std::string cf = cacheFileForUrl(storageDir, uri);
+        std::ofstream ofs(cf, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+      } else {
+        ok = false;
+        if (errMsg.empty()) errMsg = "ImageLoader request aborted";
+      }
+
+      if (!st->shuttingDown.load()) {
+        std::ostringstream payload;
+        payload << "{\"id\":" << reqId << ",\"ok\":" << (ok ? "true" : "false")
+                << ",\"error\":\"" << jsonEscape(errMsg) << "\"}";
+        st->pushDeviceEvent("__openpeachImagePrefetchDone", payload.str());
+      }
+
+      {
+        std::lock_guard<std::mutex> lk(*imageAbortsMutex);
+        imageAborts->erase(reqId);
+      }
+    });
+
+    return prom;
   });
   imageLoader->addMethod("queryCache", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     jsi::Object res(rt);
@@ -1452,8 +1586,14 @@ void NativeModuleRegistry::registerNetworkModules() {
     auto promise = rt.global().getPropertyAsObject(rt, "Promise");
     return promise.getPropertyAsFunction(rt, "resolve").callWithThis(rt, promise, std::move(res));
   });
-  imageLoader->addMethod("abortRequest", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    state_.recordNoop("ImageLoader", "abortRequest", "Synchronous image fetches cannot be aborted in flight");
+  imageLoader->addMethod("abortRequest", [imageAborts, imageAbortsMutex](
+      jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    if (count >= 1 && args[0].isNumber()) {
+      int reqId = static_cast<int>(args[0].getNumber());
+      std::lock_guard<std::mutex> lk(*imageAbortsMutex);
+      auto it = imageAborts->find(reqId);
+      if (it != imageAborts->end()) it->second->store(true);
+    }
     return jsi::Value::undefined();
   });
   registerModule("ImageLoader", imageLoader);
@@ -1593,6 +1733,7 @@ void NativeModuleRegistry::registerNetworkModules() {
 
     int reqId = nextFetchId->fetch_add(1);
     auto abortFlag = std::make_shared<std::atomic<bool>>(false);
+    state_.registerAbortFlag(abortFlag);
     {
       std::lock_guard<std::mutex> lk(*fetchBodiesMutex);
       (*fetchAbortFlags)[reqId] = abortFlag;
@@ -1621,11 +1762,10 @@ void NativeModuleRegistry::registerNetworkModules() {
       if (it != state_.sslCertificates.end()) certPath = it->second;
     }
 
-    state_.activeNetworkOps.fetch_add(1);
     HostState* st = &state_;
-    std::thread([st, fetchBodies, fetchBodiesMutex, fetchAbortFlags, abortFlag, reqId,
-                 url, method, reqHeaders, bodyBytes, followRedirects, withCredentials,
-                 cookieHeader, certPath]() {
+    state_.spawnNetworkThread([st, fetchBodies, fetchBodiesMutex, fetchAbortFlags, abortFlag, reqId,
+                               url, method, reqHeaders, bodyBytes, followRedirects, withCredentials,
+                               cookieHeader, certPath]() {
       std::vector<uint8_t> respBody;
       CurlHeaderCollect hdrCol;
       long statusCode = 0;
@@ -1727,9 +1867,7 @@ void NativeModuleRegistry::registerNetworkModules() {
         std::lock_guard<std::mutex> lk(*fetchBodiesMutex);
         fetchAbortFlags->erase(reqId);
       }
-      st->activeNetworkOps.fetch_sub(1);
-      st->asyncEventCv.notify_all();
-    }).detach();
+    });
 
     return jsi::Value(reqId);
   });

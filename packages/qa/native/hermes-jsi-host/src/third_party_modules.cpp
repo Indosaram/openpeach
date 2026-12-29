@@ -24,7 +24,7 @@ void NativeModuleRegistry::registerThirdPartyModules() {
     }
     return {raw.substr(0, dash), raw.substr(dash + 1)};
   };
-  auto rnLocalize = std::make_shared<LoggedModuleHostObject>(state_, "RNLocalize", ModuleStatus::Partial);
+  auto rnLocalize = std::make_shared<LoggedModuleHostObject>(state_, "RNLocalize", ModuleStatus::Implemented);
   rnLocalize->addMethod("getCalendar", [this, parseLocaleParts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
     auto parts = parseLocaleParts();
     if (parts.first.empty()) {
@@ -139,11 +139,19 @@ void NativeModuleRegistry::registerThirdPartyModules() {
     return jsi::Value(kImperialCountries.count(parts.second) == 0);
   });
   rnLocalize->addMethod("usesAutoDateAndTime", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) -> jsi::Value {
-    state_.logModule("method", "RNLocalize", "usesAutoDateAndTime", false, "unavailable: headless host has no OS clock auto-sync setting");
+    bool enabled = false;
+    if (state_.systemBoundary && state_.systemBoundary->getAutoDateAndTime(enabled)) {
+      return jsi::Value(enabled);
+    }
+    state_.logModule("method", "RNLocalize", "usesAutoDateAndTime", false, "unavailable: OS clock auto-sync setting unavailable");
     throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.usesAutoDateAndTime unavailable");
   });
   rnLocalize->addMethod("usesAutoTimeZone", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) -> jsi::Value {
-    state_.logModule("method", "RNLocalize", "usesAutoTimeZone", false, "unavailable: headless host has no OS timezone auto-sync setting");
+    bool enabled = false;
+    if (state_.systemBoundary && state_.systemBoundary->getAutoTimeZone(enabled)) {
+      return jsi::Value(enabled);
+    }
+    state_.logModule("method", "RNLocalize", "usesAutoTimeZone", false, "unavailable: OS timezone auto-sync setting unavailable");
     throw jsi::JSError(rt, "OpenPeach JSI Host: RNLocalize.usesAutoTimeZone unavailable");
   });
   registerModule("RNLocalize", rnLocalize);

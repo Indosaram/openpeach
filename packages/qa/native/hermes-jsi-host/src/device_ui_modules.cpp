@@ -145,17 +145,17 @@ std::string randomUuidV4() {
 } // namespace
 
 void NativeModuleRegistry::registerDeviceUiModules() {
-  // 1. RNGestureHandlerModule (react-native-gesture-handler@3.3.0 — real queued ops flushed by flushOperations; JS responder handoff Partial)
-  auto rngh = std::make_shared<LoggedModuleHostObject>(state_, "RNGestureHandlerModule", ModuleStatus::Partial);
+  // 1. RNGestureHandlerModule (react-native-gesture-handler@3.3.0 — real queued ops flushed by flushOperations + JS responder handoff)
+  auto rngh = std::make_shared<LoggedModuleHostObject>(state_, "RNGestureHandlerModule", ModuleStatus::Implemented);
   rngh->addMethod("install", [](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
     return jsi::Value(true);
   });
-  rngh->addMethod("handleSetJSResponder", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    state_.recordNoop("RNGestureHandlerModule", "handleSetJSResponder", "No native touch gesture recognizer consumes JS responder handoff on host");
+  rngh->addMethod("handleSetJSResponder", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args, size_t count) {
+    state_.jsResponderBlockNative = (count >= 2 && args[1].isBool()) ? args[1].getBool() : false;
     return jsi::Value::undefined();
   });
   rngh->addMethod("handleClearJSResponder", [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*, size_t) {
-    state_.recordNoop("RNGestureHandlerModule", "handleClearJSResponder", "No native touch gesture recognizer consumes JS responder handoff on host");
+    state_.jsResponderBlockNative = false;
     return jsi::Value::undefined();
   });
   rngh->addMethod("createGestureHandler", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
@@ -656,11 +656,18 @@ void NativeModuleRegistry::registerDeviceUiModules() {
     }
     return jsi::Value(rt, arr);
   });
-  expoFontLoader->addMethod("loadAsync", [loadedFonts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+  expoFontLoader->addMethod("loadAsync", [this, loadedFonts](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
     if (count >= 1 && args[0].isString()) {
       std::string fontFamily = args[0].asString(rt).utf8(rt);
       if (std::find(loadedFonts->begin(), loadedFonts->end(), fontFamily) == loadedFonts->end()) {
         loadedFonts->push_back(fontFamily);
+      }
+      if (count >= 2 && args[1].isString()) {
+        std::string uri = args[1].asString(rt).utf8(rt);
+        if (uri.rfind("file://", 0) == 0) uri = uri.substr(7);
+        if (!uri.empty() && std::filesystem::exists(uri)) {
+          state_.loadedFontPaths[fontFamily] = uri;
+        }
       }
     }
     return resolvePromise(rt, jsi::Value::undefined());
@@ -1419,9 +1426,52 @@ void NativeModuleRegistry::registerDeviceUiModules() {
   });
   registerModule("ExpoAppleAuthentication", expoAppleAuth);
 
-  auto expoFontUtils = makeUnavailExpo("ExpoFontUtils");
-  expoFontUtils->addMethod("renderToImageAsync", [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*, size_t) {
-    return rejectPromise(rt, "ERR_UNAVAILABLE", "ExpoFontUtils.renderToImageAsync unavailable in headless host");
+  auto expoFontUtils = makeExpoMod("ExpoFontUtils", ModuleStatus::Implemented);
+  expoFontUtils->addMethod("renderToImageAsync", [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args, size_t count) {
+    std::string glyphs = (count >= 1 && args[0].isString()) ? args[0].asString(rt).utf8(rt) : "";
+    if (glyphs.empty()) {
+      return rejectPromise(rt, "ERR_FONT_UTILS", "ExpoFontUtils.renderToImageAsync requires non-empty glyphs");
+    }
+    std::string fontFamily;
+    double fontSize = 24.0;
+    std::string colorStr = "black";
+    double lineHeight = 0.0;
+    if (count >= 2 && args[1].isObject()) {
+      jsi::Object opts = args[1].asObject(rt);
+      if (opts.hasProperty(rt, "fontFamily") && opts.getProperty(rt, "fontFamily").isString()) {
+        fontFamily = opts.getProperty(rt, "fontFamily").asString(rt).utf8(rt);
+      }
+      if (opts.hasProperty(rt, "size") && opts.getProperty(rt, "size").isNumber()) {
+        fontSize = opts.getProperty(rt, "size").getNumber();
+      }
+      if (opts.hasProperty(rt, "color") && opts.getProperty(rt, "color").isString()) {
+        colorStr = opts.getProperty(rt, "color").asString(rt).utf8(rt);
+      }
+      if (opts.hasProperty(rt, "lineHeight") && opts.getProperty(rt, "lineHeight").isNumber()) {
+        lineHeight = opts.getProperty(rt, "lineHeight").getNumber();
+      }
+    }
+    std::string fontFilePath;
+    auto fit = state_.loadedFontPaths.find(fontFamily);
+    if (fit != state_.loadedFontPaths.end()) fontFilePath = fit->second;
+    std::string baseDir = state_.config.storageDir.empty() ? "/tmp/openpeach-expo-font-utils"
+                                                           : (state_.config.storageDir + "/expo-font-utils");
+    std::error_code ec;
+    std::filesystem::create_directories(baseDir, ec);
+    std::string outPath = baseDir + "/glyph_" + randomUuidV4() + ".png";
+    double scale = (state_.config.scale > 0.0) ? state_.config.scale : 1.0;
+    double outW = 0.0, outH = 0.0;
+    std::string err;
+    if (!renderFontGlyphsToPngMac(glyphs, fontFamily, fontFilePath, fontSize, colorStr, lineHeight, scale,
+                                  outPath, outW, outH, err)) {
+      return rejectPromise(rt, "ERR_FONT_UTILS", err.empty() ? "Failed to render glyphs to image" : err);
+    }
+    jsi::Object res(rt);
+    res.setProperty(rt, "uri", jsi::String::createFromUtf8(rt, "file://" + outPath));
+    res.setProperty(rt, "width", outW);
+    res.setProperty(rt, "height", outH);
+    res.setProperty(rt, "scale", scale);
+    return resolvePromise(rt, std::move(res));
   });
   registerModule("ExpoFontUtils", expoFontUtils);
 

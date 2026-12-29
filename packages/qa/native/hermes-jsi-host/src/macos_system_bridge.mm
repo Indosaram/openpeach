@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreAudio/CoreAudio.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
@@ -16,6 +17,8 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -912,6 +915,44 @@ class RealMacSystemBoundary final : public MacSystemBoundary {
     return res;
   }
 
+  bool getAutoDateAndTime(bool& outValue) override {
+    static void* ctHandle = dlopen("/System/Library/PrivateFrameworks/CoreTime.framework/CoreTime", RTLD_LAZY);
+    if (ctHandle) {
+      using Fn = bool (*)();
+      auto fn = reinterpret_cast<Fn>(dlsym(ctHandle, "TMIsAutomaticTimeEnabled"));
+      if (fn) {
+        outValue = fn();
+        recordCall("getAutoDateAndTime", "", outValue ? "true" : "false");
+        return true;
+      }
+    }
+    recordCall("getAutoDateAndTime", "", "unavailable");
+    return false;
+  }
+
+  bool getAutoTimeZone(bool& outValue) override {
+    static void* ctHandle = dlopen("/System/Library/PrivateFrameworks/CoreTime.framework/CoreTime", RTLD_LAZY);
+    if (ctHandle) {
+      using Fn = bool (*)();
+      auto fn = reinterpret_cast<Fn>(dlsym(ctHandle, "TMIsAutomaticTimeZoneEnabled"));
+      if (fn) {
+        outValue = fn();
+        recordCall("getAutoTimeZone", "", outValue ? "true" : "false");
+        return true;
+      }
+    }
+    @autoreleasepool {
+      NSDictionary* plist = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/com.apple.timezone.auto.plist"];
+      if ([plist isKindOfClass:[NSDictionary class]] && [plist objectForKey:@"Active"] != nil) {
+        outValue = [[plist objectForKey:@"Active"] boolValue];
+        recordCall("getAutoTimeZone", "", outValue ? "true(plist)" : "false(plist)");
+        return true;
+      }
+    }
+    recordCall("getAutoTimeZone", "", "unavailable");
+    return false;
+  }
+
  private:
   ASWebAuthenticationSession* activeAuthSession_ = nil;
   NSSound* activeSound_ = nil;
@@ -1247,6 +1288,58 @@ class InjectedMacSystemBoundary final : public MacSystemBoundary {
     return res;
   }
 
+  bool getAutoDateAndTime(bool& outValue) override {
+    NSDictionary* loc = [cfg_ objectForKey:@"localize"];
+    id val = [loc isKindOfClass:[NSDictionary class]] ? [loc objectForKey:@"usesAutoDateAndTime"]
+                                                      : [cfg_ objectForKey:@"usesAutoDateAndTime"];
+    if (val == [NSNull null]) {
+      recordCall("getAutoDateAndTime", "", "unavailable(injected)");
+      return false;
+    }
+    if (val != nil && [val respondsToSelector:@selector(boolValue)]) {
+      outValue = [val boolValue];
+      recordCall("getAutoDateAndTime", "", outValue ? "true(injected)" : "false(injected)");
+      return true;
+    }
+    static void* ctHandle = dlopen("/System/Library/PrivateFrameworks/CoreTime.framework/CoreTime", RTLD_LAZY);
+    if (ctHandle) {
+      using Fn = bool (*)();
+      auto fn = reinterpret_cast<Fn>(dlsym(ctHandle, "TMIsAutomaticTimeEnabled"));
+      if (fn) {
+        outValue = fn();
+        recordCall("getAutoDateAndTime", "", outValue ? "true(host)" : "false(host)");
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool getAutoTimeZone(bool& outValue) override {
+    NSDictionary* loc = [cfg_ objectForKey:@"localize"];
+    id val = [loc isKindOfClass:[NSDictionary class]] ? [loc objectForKey:@"usesAutoTimeZone"]
+                                                      : [cfg_ objectForKey:@"usesAutoTimeZone"];
+    if (val == [NSNull null]) {
+      recordCall("getAutoTimeZone", "", "unavailable(injected)");
+      return false;
+    }
+    if (val != nil && [val respondsToSelector:@selector(boolValue)]) {
+      outValue = [val boolValue];
+      recordCall("getAutoTimeZone", "", outValue ? "true(injected)" : "false(injected)");
+      return true;
+    }
+    static void* ctHandle = dlopen("/System/Library/PrivateFrameworks/CoreTime.framework/CoreTime", RTLD_LAZY);
+    if (ctHandle) {
+      using Fn = bool (*)();
+      auto fn = reinterpret_cast<Fn>(dlsym(ctHandle, "TMIsAutomaticTimeZoneEnabled"));
+      if (fn) {
+        outValue = fn();
+        recordCall("getAutoTimeZone", "", outValue ? "true(host)" : "false(host)");
+        return true;
+      }
+    }
+    return false;
+  }
+
  private:
   NSDictionary* cfg_;
   std::vector<NotifItem> presented_;
@@ -1258,6 +1351,154 @@ class InjectedMacSystemBoundary final : public MacSystemBoundary {
 
 std::shared_ptr<MacSystemBoundary> createRealMacSystemBoundary() {
   return std::make_shared<RealMacSystemBoundary>();
+}
+
+static void parseColorString(const std::string& raw, CGFloat& r, CGFloat& g, CGFloat& b, CGFloat& a) {
+  r = 0.0; g = 0.0; b = 0.0; a = 1.0;
+  std::string s = raw;
+  s.erase(0, s.find_first_not_of(" \t\r\n"));
+  if (!s.empty()) s.erase(s.find_last_not_of(" \t\r\n") + 1);
+  if (s.empty()) return;
+  std::string lower = s;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower == "white") { r = 1.0; g = 1.0; b = 1.0; return; }
+  if (lower == "black") { r = 0.0; g = 0.0; b = 0.0; return; }
+  if (lower == "red") { r = 1.0; g = 0.0; b = 0.0; return; }
+  if (lower == "green") { r = 0.0; g = 0.502; b = 0.0; return; }
+  if (lower == "blue") { r = 0.0; g = 0.0; b = 1.0; return; }
+  if (lower == "transparent") { a = 0.0; return; }
+  if (lower[0] == '#') {
+    std::string hex = lower.substr(1);
+    auto hexVal = [](char ch) -> int {
+      if (ch >= '0' && ch <= '9') return ch - '0';
+      if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+      return 0;
+    };
+    if (hex.size() == 3) {
+      r = (hexVal(hex[0]) * 17) / 255.0;
+      g = (hexVal(hex[1]) * 17) / 255.0;
+      b = (hexVal(hex[2]) * 17) / 255.0;
+    } else if (hex.size() == 6 || hex.size() == 8) {
+      r = ((hexVal(hex[0]) << 4) | hexVal(hex[1])) / 255.0;
+      g = ((hexVal(hex[2]) << 4) | hexVal(hex[3])) / 255.0;
+      b = ((hexVal(hex[4]) << 4) | hexVal(hex[5])) / 255.0;
+      if (hex.size() == 8) {
+        a = ((hexVal(hex[6]) << 4) | hexVal(hex[7])) / 255.0;
+      }
+    }
+  }
+}
+
+bool renderFontGlyphsToPngMac(const std::string& glyphs,
+                              const std::string& fontFamily,
+                              const std::string& fontFilePath,
+                              double fontSize,
+                              const std::string& colorStr,
+                              double lineHeight,
+                              double scale,
+                              const std::string& outPath,
+                              double& outWidth,
+                              double& outHeight,
+                              std::string& outError) {
+  if (glyphs.empty()) {
+    outError = "glyphs must not be empty";
+    return false;
+  }
+  double effScale = (scale > 0.0 && std::isfinite(scale)) ? scale : 1.0;
+  double effSize = (fontSize > 0.0 && std::isfinite(fontSize)) ? fontSize : 24.0;
+  @autoreleasepool {
+    CTFontRef font = nullptr;
+    if (!fontFilePath.empty() && fs::exists(fontFilePath)) {
+      CGDataProviderRef prov = CGDataProviderCreateWithFilename(fontFilePath.c_str());
+      if (prov) {
+        CGFontRef cgFont = CGFontCreateWithDataProvider(prov);
+        CGDataProviderRelease(prov);
+        if (cgFont) {
+          font = CTFontCreateWithGraphicsFont(cgFont, static_cast<CGFloat>(effSize * effScale), nullptr, nullptr);
+          CGFontRelease(cgFont);
+        }
+      }
+    }
+    if (!font && !fontFamily.empty()) {
+      CFStringRef famRef = (__bridge CFStringRef)stdToNs(fontFamily);
+      font = CTFontCreateWithName(famRef, static_cast<CGFloat>(effSize * effScale), nullptr);
+    }
+    if (!font) {
+      font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, static_cast<CGFloat>(effSize * effScale), nullptr);
+    }
+    if (!font) {
+      outError = "Failed to create CoreText font";
+      return false;
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGFloat comps[4];
+    parseColorString(colorStr, comps[0], comps[1], comps[2], comps[3]);
+    CGColorRef color = CGColorCreate(cs, comps);
+
+    NSDictionary* attrs = @{
+      (__bridge id)kCTFontAttributeName: (__bridge id)font,
+      (__bridge id)kCTForegroundColorAttributeName: (__bridge id)color,
+    };
+    NSAttributedString* attrStr = [[NSAttributedString alloc] initWithString:stdToNs(glyphs) attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
+    CGFloat ascent = 0, descent = 0, leading = 0;
+    double typW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+    double typH = (lineHeight > 0.0 && std::isfinite(lineHeight)) ? (lineHeight * effScale)
+                                                                  : (ascent + descent);
+    int pxW = std::max(1, static_cast<int>(std::ceil(typW)));
+    int pxH = std::max(1, static_cast<int>(std::ceil(typH)));
+
+    CGContextRef ctx = CGBitmapContextCreate(
+        nullptr, static_cast<size_t>(pxW), static_cast<size_t>(pxH), 8, static_cast<size_t>(pxW) * 4,
+        cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!ctx) {
+      CFRelease(line);
+      CGColorRelease(color);
+      CGColorSpaceRelease(cs);
+      CFRelease(font);
+      outError = "Failed to create bitmap context";
+      return false;
+    }
+    CGContextSetAllowsAntialiasing(ctx, true);
+    CGContextSetShouldAntialias(ctx, true);
+    CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+    CGFloat baselineY = descent + (static_cast<CGFloat>(pxH) - (ascent + descent)) * 0.5;
+    CGContextSetTextPosition(ctx, 0.0, baselineY);
+    CTLineDraw(line, ctx);
+
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    CFRelease(line);
+    CGColorRelease(color);
+    CGColorSpaceRelease(cs);
+    CFRelease(font);
+
+    if (!img) {
+      outError = "Failed to create CGImage";
+      return false;
+    }
+    fs::path p(outPath);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path());
+    NSURL* url = [NSURL fileURLWithPath:stdToNs(outPath)];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL(
+        (__bridge CFURLRef)url, (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+    bool ok = false;
+    if (dest) {
+      CGImageDestinationAddImage(dest, img, nullptr);
+      ok = CGImageDestinationFinalize(dest);
+      CFRelease(dest);
+    }
+    CGImageRelease(img);
+    if (!ok) {
+      outError = "Failed to write PNG to " + outPath;
+      return false;
+    }
+    outWidth = static_cast<double>(pxW) / effScale;
+    outHeight = static_cast<double>(pxH) / effScale;
+    return true;
+  }
 }
 
 std::shared_ptr<MacSystemBoundary> createInjectedMacSystemBoundary(const std::string& jsonConfigPath,

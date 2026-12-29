@@ -315,6 +315,10 @@ int main(int argc, char** argv) {
   }
   std::cout << "__OPENPEACH_JSI_REPORT_BEGIN__\n" << report << "__OPENPEACH_JSI_REPORT_END__\n";
 
+  // Signal all in-flight network/image transfers to abort and wait for detached
+  // threads to exit before HostState and HermesRuntime are destroyed.
+  state.shutdownAndWaitForNetworkOps();
+
   // Release all JSI handles before HermesRuntime is destroyed.
   clearShadowTreeHandles(state);
   state.linkedRootNodes.clear();

@@ -154,6 +154,16 @@ class PortableUnavailableBoundary final : public MacSystemBoundary {
     recordCall("performHaptic", style, "unsupported:non-macos");
     return {false, false};
   }
+
+  bool getAutoDateAndTime(bool&) override {
+    recordCall("getAutoDateAndTime", "", "unavailable:non-macos");
+    return false;
+  }
+
+  bool getAutoTimeZone(bool&) override {
+    recordCall("getAutoTimeZone", "", "unavailable:non-macos");
+    return false;
+  }
 };
 
 }  // namespace
@@ -204,6 +214,21 @@ bool cropImageFileMac(const std::string&,
                       int64_t&,
                       std::string& outError) {
   outError = "ImageIO cropping unavailable on non-macOS host";
+  return false;
+}
+
+bool renderFontGlyphsToPngMac(const std::string&,
+                              const std::string&,
+                              const std::string&,
+                              double,
+                              const std::string&,
+                              double,
+                              double,
+                              const std::string&,
+                              double&,
+                              double&,
+                              std::string& outError) {
+  outError = "CoreText font rendering unavailable on non-macOS host";
   return false;
 }
 

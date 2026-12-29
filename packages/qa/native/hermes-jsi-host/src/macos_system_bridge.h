@@ -128,6 +128,10 @@ class MacSystemBoundary {
   // ExpoHaptics (NSHapticFeedbackManager)
   virtual HapticsResult performHaptic(const std::string& style) = 0;
 
+  // RNLocalize (macOS CoreTime / timezone auto-sync preferences, zero prompt)
+  virtual bool getAutoDateAndTime(bool& outValue) = 0;
+  virtual bool getAutoTimeZone(bool& outValue) = 0;
+
   // Call audit log
   std::vector<BoundaryCallRecord> getCallRecords() const {
     std::lock_guard<std::mutex> lk(recordMutex_);
@@ -159,6 +163,18 @@ bool cropImageFileMac(const std::string& srcPath,
                       int& outHeight,
                       int64_t& outSize,
                       std::string& outError);
+
+bool renderFontGlyphsToPngMac(const std::string& glyphs,
+                              const std::string& fontFamily,
+                              const std::string& fontFilePath,
+                              double fontSize,
+                              const std::string& colorStr,
+                              double lineHeight,
+                              double scale,
+                              const std::string& outPath,
+                              double& outWidth,
+                              double& outHeight,
+                              std::string& outError);
 
 std::string mimeTypeForExtension(const std::string& path);
 

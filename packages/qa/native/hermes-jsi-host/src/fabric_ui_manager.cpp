@@ -660,19 +660,22 @@ void runInteractionScript(jsi::Runtime& rt, HostState& state, const std::string&
     } else if (type == "tap") {
       auto node = findNodeByTestId(state, testID);
       if (node) {
-        // Dispatch gesture handler state sequence if a handler is attached to this node
-        for (const auto& kv : state.gestureHandlers) {
-          if (kv.second.attachedView == node->reactTag) {
-            int hTag = kv.second.handlerTag;
-            const std::pair<int, int> transitions[] = {{0, 2}, {2, 4}, {4, 5}};
-            for (const auto& tr : transitions) {
-              jsi::Object p(rt);
-              p.setProperty(rt, "handlerTag", hTag);
-              p.setProperty(rt, "oldState", tr.first);
-              p.setProperty(rt, "state", tr.second);
-              p.setProperty(rt, "pointerInside", true);
-              p.setProperty(rt, "numberOfPointers", 1);
-              dispatchFabricEventNow(rt, state, node, "topGestureHandlerStateChange", std::move(p));
+        // Dispatch gesture handler state sequence if a handler is attached to this node,
+        // unless a JS responder holds a blockNative lock via RNGestureHandlerModule.handleSetJSResponder.
+        if (!state.jsResponderBlockNative) {
+          for (const auto& kv : state.gestureHandlers) {
+            if (kv.second.attachedView == node->reactTag) {
+              int hTag = kv.second.handlerTag;
+              const std::pair<int, int> transitions[] = {{0, 2}, {2, 4}, {4, 5}};
+              for (const auto& tr : transitions) {
+                jsi::Object p(rt);
+                p.setProperty(rt, "handlerTag", hTag);
+                p.setProperty(rt, "oldState", tr.first);
+                p.setProperty(rt, "state", tr.second);
+                p.setProperty(rt, "pointerInside", true);
+                p.setProperty(rt, "numberOfPointers", 1);
+                dispatchFabricEventNow(rt, state, node, "topGestureHandlerStateChange", std::move(p));
+              }
             }
           }
         }

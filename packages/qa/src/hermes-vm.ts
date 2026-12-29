@@ -222,6 +222,7 @@ export interface HermesVmRunOptions {
   jsiHostBin?: string;
   platform?: 'android' | 'ios';
   jsonReportOutPath?: string;
+  maxTimerTicks?: number;
   timeoutMs?: number;
 }
 
@@ -2370,6 +2371,9 @@ export async function runHermesBytecode(options: HermesVmRunOptions): Promise<He
     }
     if (options.colorScheme !== undefined) {
       hostCmd.push('--color-scheme', options.colorScheme);
+    }
+    if (options.maxTimerTicks !== undefined) {
+      hostCmd.push('--max-timer-ticks', String(options.maxTimerTicks));
     }
     const absApk = options.apkPath ? path.resolve(options.apkPath) : undefined;
     const apkMeta = absApk ? readApkManifestMetadata(absApk) : null;

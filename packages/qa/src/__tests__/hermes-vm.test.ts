@@ -1,3 +1,4 @@
+import { dlopen, FFIType } from 'bun:ffi';
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -929,8 +930,12 @@ globalThis.AppRegistry = {
     var dims = __turboModuleProxy('DeviceInfo').getConstants().Dimensions.window;
     var buildIdUnavailable = false;
     try { di.getBuildIdSync(); } catch (e) { buildIdUnavailable = String(e).indexOf('unavailable') !== -1; }
+    var autoDateUnavailable = false;
+    var autoDateVal = null;
+    try { autoDateVal = loc.usesAutoDateAndTime(); } catch (e) { autoDateUnavailable = String(e).indexOf('unavailable') !== -1; }
     var autoTzUnavailable = false;
-    try { loc.usesAutoTimeZone(); } catch (e) { autoTzUnavailable = String(e).indexOf('unavailable') !== -1; }
+    var autoTzVal = null;
+    try { autoTzVal = loc.usesAutoTimeZone(); } catch (e) { autoTzUnavailable = String(e).indexOf('unavailable') !== -1; }
     var numFmt = loc.getNumberFormatSettings();
     var payload = {
       serial: pc.Serial === undefined ? 'MISSING' : pc.Serial,
@@ -938,6 +943,9 @@ globalThis.AppRegistry = {
       serverHost: pc.ServerHost === undefined ? 'MISSING' : pc.ServerHost,
       deviceId: dic.deviceId === undefined ? 'MISSING' : dic.deviceId,
       buildIdUnavailable: buildIdUnavailable,
+      autoDateVal: autoDateVal,
+      autoDateUnavailable: autoDateUnavailable,
+      autoTzVal: autoTzVal,
       autoTzUnavailable: autoTzUnavailable,
       tempUnit: loc.getTemperatureUnit(),
       uses24h: loc.uses24HourClock(),
@@ -985,7 +993,64 @@ AppRegistry.registerComponent('HostAuditApp', function() { return null; });
         expect(props?.serverHost).toBe('MISSING');
         expect(props?.deviceId).toBe('MISSING');
         expect(props?.buildIdUnavailable).toBe(true);
-        expect(props?.autoTzUnavailable).toBe(true);
+        if (process.platform === 'darwin') {
+          const coreTime = dlopen(
+            '/System/Library/PrivateFrameworks/CoreTime.framework/CoreTime',
+            {
+              TMIsAutomaticTimeEnabled: { args: [], returns: FFIType.bool },
+              TMIsAutomaticTimeZoneEnabled: { args: [], returns: FFIType.bool },
+            },
+          );
+          try {
+            const expectedAutoDate = Boolean(coreTime.symbols.TMIsAutomaticTimeEnabled());
+            const expectedAutoTz = Boolean(coreTime.symbols.TMIsAutomaticTimeZoneEnabled());
+            expect(props?.autoDateUnavailable).toBe(false);
+            expect(props?.autoTzUnavailable).toBe(false);
+            expect(props?.autoDateVal).toBe(expectedAutoDate);
+            expect(props?.autoTzVal).toBe(expectedAutoTz);
+          } finally {
+            coreTime.close();
+          }
+        } else {
+          expect(props?.autoDateUnavailable).toBe(true);
+          expect(props?.autoTzUnavailable).toBe(true);
+        }
+
+        // Cover the unavailable branch explicitly via injected boundary failure
+        const unavailBoundaryPath = path.join(tmpDir, 'localize-unavail-boundary.json');
+        fs.writeFileSync(
+          unavailBoundaryPath,
+          JSON.stringify({
+            localize: {
+              usesAutoDateAndTime: null,
+              usesAutoTimeZone: null,
+            },
+          }),
+          'utf8',
+        );
+        const unavailRes = await runHermesBytecode({
+          hbcPath: compiled.hbcPath,
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          locale: 'de-DE',
+          timezone: 'Europe/Berlin',
+          systemBoundaryPath: unavailBoundaryPath,
+        });
+        expect(unavailRes.success).toBe(true);
+        const unavailProps = unavailRes.fabricTree?.children?.[0]?.props as
+          | Record<string, unknown>
+          | undefined;
+        expect(unavailProps?.autoDateUnavailable).toBe(true);
+        expect(unavailProps?.autoTzUnavailable).toBe(true);
+        expect(unavailProps?.autoDateVal).toBeNull();
+        expect(unavailProps?.autoTzVal).toBeNull();
+        expect(unavailRes.jsiReport?.unimplementedMethods ?? []).toContain(
+          'RNLocalize.usesAutoDateAndTime',
+        );
+        expect(unavailRes.jsiReport?.unimplementedMethods ?? []).toContain(
+          'RNLocalize.usesAutoTimeZone',
+        );
         expect(props?.tempUnit).toBe('celsius');
         expect(props?.uses24h).toBe(true);
         expect(props?.usesMetric).toBe(true);
@@ -2165,12 +2230,12 @@ AppRegistry.registerComponent('HostAuditApp', function() { return null; });
 
         const noopKeys = (res.jsiReport?.noopCalls ?? []).map((n) => `${n.module}.${n.method}`);
         expect(noopKeys).toContain('AccessibilityInfo.setAccessibilityFocus');
-        expect(noopKeys).toContain('RNGestureHandlerModule.handleSetJSResponder');
-        expect(noopKeys).toContain('RNGestureHandlerModule.handleClearJSResponder');
-        expect(noopKeys).toContain('BlobModule.addNetworkingHandler');
-        expect(noopKeys).toContain('BlobModule.addWebSocketHandler');
-        expect(noopKeys).toContain('BlobModule.removeWebSocketHandler');
-        expect(noopKeys).toContain('ImageLoader.abortRequest');
+        expect(noopKeys).not.toContain('RNGestureHandlerModule.handleSetJSResponder');
+        expect(noopKeys).not.toContain('RNGestureHandlerModule.handleClearJSResponder');
+        expect(noopKeys).not.toContain('BlobModule.addNetworkingHandler');
+        expect(noopKeys).not.toContain('BlobModule.addWebSocketHandler');
+        expect(noopKeys).not.toContain('BlobModule.removeWebSocketHandler');
+        expect(noopKeys).not.toContain('ImageLoader.abortRequest');
         // None of KeyboardController.viewPositionInWindow, InCallManager, or VoipModule ringback should be noop
         expect(noopKeys).not.toContain('KeyboardController.viewPositionInWindow');
         expect(noopKeys).not.toContain('InCallManager.setKeepScreenOn');
@@ -2178,6 +2243,382 @@ AppRegistry.registerComponent('HostAuditApp', function() { return null; });
         expect(noopKeys).not.toContain('InCallManager.startRingback');
         expect(noopKeys).not.toContain('VoipModule.startRingback');
       } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
+
+  test(
+    'Mac-capable modules: ImageLoader.abortRequest, BlobModule HTTP/WS handlers, RNGestureHandlerModule JS responder, RNLocalize auto-time, and ExpoFontUtils.renderToImageAsync',
+    async () => {
+      const jsiHost = DETECTED_JSI_HOST;
+      if (!jsiHost?.binPath) return;
+      const tc = findHermesToolchain(BUILT_HERMES_V98_BIN, jsiHost.hbcVersion);
+      if (!tc?.hermescBin) return;
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-partb-modules-'));
+      const server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        async fetch(req, srv) {
+          const url = new URL(req.url);
+          if (url.pathname === '/ws') {
+            if (srv.upgrade(req)) return undefined as unknown as Response;
+            return new Response('upgrade failed', { status: 400 });
+          }
+          if (url.pathname === '/bin') {
+            return new Response(new Uint8Array([0xde, 0xad, 0xbe, 0xef]), {
+              headers: { 'content-type': 'application/octet-stream' },
+            });
+          }
+          if (url.pathname === '/slow.png') {
+            const stream = new ReadableStream({
+              async start(controller) {
+                controller.enqueue(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+                await Bun.sleep(4000);
+                try {
+                  controller.enqueue(new Uint8Array([0x0d, 0x0a, 0x1a, 0x0a]));
+                  controller.close();
+                } catch {}
+              },
+            });
+            return new Response(stream, { headers: { 'content-type': 'image/png' } });
+          }
+          return new Response('ok');
+        },
+        websocket: {
+          message(ws, message) {
+            if (String(message) === 'sendbin') {
+              ws.send(new Uint8Array([1, 2, 3, 4]));
+            } else {
+              ws.send(String(message));
+            }
+          },
+        },
+      });
+
+      const compile = (name: string, src: string): string => {
+        const jsPath = path.join(tmpDir, `${name}.js`);
+        const hbcPath = path.join(tmpDir, `${name}.hbc`);
+        fs.writeFileSync(jsPath, src, 'utf8');
+        const c = Bun.spawnSync([tc.hermescBin!, '-emit-binary', '-out', hbcPath, jsPath], {
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+        expect(c.exitCode).toBe(0);
+        return hbcPath;
+      };
+
+      try {
+        const port = server.port;
+        const mainOut = path.join(tmpDir, 'main_res.json');
+        const mainJs = `
+          var results = {};
+          var events = [];
+          function startTests() {
+            var img = globalThis.__turboModuleProxy('ImageLoader');
+            var slowUrl = 'http://127.0.0.1:${port}/slow.png';
+            var t0 = Date.now();
+            img.prefetchImage(slowUrl, 777).then(
+              function() { results.abortOutcome = 'resolved'; },
+              function(err) {
+                results.abortOutcome = 'rejected:' + (err && err.message ? err.message : String(err));
+                results.abortElapsedMs = Date.now() - t0;
+                img.queryCache([slowUrl]).then(function(cache) { results.abortCache = cache; });
+              }
+            );
+            setTimeout(function() { img.abortRequest(777); }, 60);
+
+            var net = globalThis.__turboModuleProxy('Networking');
+            var blob = globalThis.__turboModuleProxy('BlobModule');
+            net.sendRequest('GET', 'http://127.0.0.1:${port}/bin', 101, [], {}, 'blob', false, 5000, false);
+            setTimeout(function() {
+              blob.addNetworkingHandler();
+              net.sendRequest('GET', 'http://127.0.0.1:${port}/bin', 102, [], {}, 'blob', false, 5000, false);
+            }, 100);
+
+            var ws = globalThis.__turboModuleProxy('WebSocketModule');
+            ws.connect('ws://127.0.0.1:${port}/ws', [], {}, 1);
+
+            var loc = globalThis.__turboModuleProxy('RNLocalize');
+            results.autoDate = loc.usesAutoDateAndTime();
+            results.autoTz = loc.usesAutoTimeZone();
+
+            globalThis.expo.modules.ExpoFontUtils.renderToImageAsync('Hi', {
+              fontFamily: 'Helvetica',
+              size: 32,
+              color: '#FF0000'
+            }).then(function(r) { results.fontImg = r; }, function(e) { results.fontImgErr = String(e); });
+
+            var uim = globalThis.nativeFabricUIManager;
+            var root = uim.createNode(1, 'RootView', 1, {}, null);
+            var cs = uim.createChildSet(1);
+            uim.appendChildToSet(cs, root);
+            uim.completeRoot(1, cs);
+
+            setTimeout(function() {
+              results.net101 = events.filter(function(e) { return e.name === 'didReceiveNetworkData' && e.data[0] === 101; })[0];
+              results.net102 = events.filter(function(e) { return e.name === 'didReceiveNetworkData' && e.data[0] === 102; })[0];
+              globalThis.expo.modules.ExponentFileSystem.writeAsStringAsync(${JSON.stringify(mainOut)}, JSON.stringify(results));
+            }, 1500);
+          }
+          globalThis.__fbBatchedBridge = {
+            callFunctionReturnFlushedQueue: function(mod, fn, args) {
+              if (mod === 'AppRegistry' && fn === 'runApplication') { startTests(); return; }
+              if (mod === 'RCTDeviceEventEmitter' && fn === 'emit') {
+                events.push({ name: args[0], data: args[1] });
+                if (args[0] === 'websocketOpen') {
+                  globalThis.__turboModuleProxy('WebSocketModule').send('sendbin', 1);
+                } else if (args[0] === 'websocketMessage') {
+                  var d = args[1];
+                  if (!results.wsBefore) {
+                    results.wsBefore = d;
+                    globalThis.__turboModuleProxy('BlobModule').addWebSocketHandler(1);
+                    globalThis.__turboModuleProxy('WebSocketModule').send('sendbin', 1);
+                  } else if (!results.wsWithBlob) {
+                    results.wsWithBlob = d;
+                    globalThis.__turboModuleProxy('BlobModule').removeWebSocketHandler(1);
+                    globalThis.__turboModuleProxy('WebSocketModule').send('sendbin', 1);
+                  } else if (!results.wsAfterRemove) {
+                    results.wsAfterRemove = d;
+                    globalThis.__turboModuleProxy('WebSocketModule').close(1000, 'done', 1);
+                  }
+                }
+              }
+            },
+            getCallableModule: function(name) {
+              if (name === 'AppRegistry') return { getAppKeys: function() { return ['TestApp']; }, runApplication: startTests };
+              return null;
+            }
+          };
+        `;
+        const hbcMain = compile('partb_main', mainJs);
+        const mainRes = await runHermesBytecode({
+          hbcPath: hbcMain,
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          storageDir: path.join(tmpDir, 'st_main'),
+          timeoutMs: 15000,
+        });
+        expect(mainRes.success).toBe(true);
+        const parsed = JSON.parse(fs.readFileSync(mainOut, 'utf8')) as Record<string, unknown>;
+        expect(String(parsed.abortOutcome)).toContain('aborted');
+        expect(Number(parsed.abortElapsedMs)).toBeLessThan(2000);
+        expect(Object.keys((parsed.abortCache as Record<string, unknown>) ?? {})).toHaveLength(0);
+        const net101 = parsed.net101 as { data: [number, unknown] };
+        const net102 = parsed.net102 as { data: [number, { blobId: string; offset: number; size: number }] };
+        expect(typeof net101.data[1]).toBe('string');
+        expect(net102.data[1].size).toBe(4);
+        expect((parsed.wsBefore as { type: string }).type).toBe('binary');
+        expect((parsed.wsWithBlob as { type: string; data: { size: number } }).type).toBe('blob');
+        expect((parsed.wsWithBlob as { type: string; data: { size: number } }).data.size).toBe(4);
+        expect((parsed.wsAfterRemove as { type: string }).type).toBe('binary');
+        expect(typeof parsed.autoDate).toBe('boolean');
+        expect(typeof parsed.autoTz).toBe('boolean');
+        const fontImg = parsed.fontImg as { uri: string; width: number; height: number };
+        expect(fontImg.uri.startsWith('file://')).toBe(true);
+        expect(fontImg.width).toBeGreaterThan(0);
+        expect(fontImg.height).toBeGreaterThan(0);
+        const pngBytes = fs.readFileSync(fontImg.uri.replace(/^file:\/\//, ''));
+        expect(pngBytes[0]).toBe(0x89);
+        expect(pngBytes[1]).toBe(0x50);
+        expect(pngBytes[2]).toBe(0x4e);
+        expect(pngBytes[3]).toBe(0x47);
+
+        // RNGestureHandlerModule handleSetJSResponder / handleClearJSResponder
+        const interactPath = path.join(tmpDir, 'interact.json');
+        fs.writeFileSync(interactPath, JSON.stringify([{ type: 'tap', testID: 'gbtn' }]));
+        const makeGhJs = (outPath: string, extra: string) => `
+          var ghCount = 0;
+          var pressCount = 0;
+          function runApp() {
+            var uim = globalThis.nativeFabricUIManager;
+            var rngh = globalThis.__turboModuleProxy('RNGestureHandlerModule');
+            var root = uim.createNode(1, 'RootView', 1, {}, null);
+            var btn = uim.createNode(10, 'RCTView', 1, { testID: 'gbtn' }, { tag: 10 });
+            uim.appendChild(root, btn);
+            var cs = uim.createChildSet(1);
+            uim.appendChildToSet(cs, root);
+            uim.completeRoot(1, cs);
+            uim.registerEventHandler(function(eh, evName) {
+              if (evName === 'topGestureHandlerStateChange') ghCount++;
+              if (evName === 'topPress') {
+                pressCount++;
+                globalThis.expo.modules.ExponentFileSystem.writeAsStringAsync(${JSON.stringify(outPath)}, JSON.stringify({ ghCount: ghCount, pressCount: pressCount }));
+              }
+            });
+            rngh.createGestureHandler('TapGestureHandler', 42, {});
+            rngh.attachGestureHandler(42, 10, 1);
+            rngh.flushOperations();
+            ${extra}
+          }
+          globalThis.__fbBatchedBridge = {
+            callFunctionReturnFlushedQueue: function(mod, fn) { if (mod === 'AppRegistry' && fn === 'runApplication') runApp(); },
+            getCallableModule: function(name) { if (name === 'AppRegistry') return { getAppKeys: function() { return ['TestApp']; }, runApplication: runApp }; return null; }
+          };
+        `;
+        const ghBlockedOut = path.join(tmpDir, 'gh_blocked.json');
+        const ghClearedOut = path.join(tmpDir, 'gh_cleared.json');
+        const ghBlockedRes = await runHermesBytecode({
+          hbcPath: compile('gh_blocked', makeGhJs(ghBlockedOut, 'rngh.handleSetJSResponder(10, true);')),
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          interactScriptPath: interactPath,
+          storageDir: path.join(tmpDir, 'st_gh1'),
+          timeoutMs: 15000,
+        });
+        expect(ghBlockedRes.success).toBe(true);
+        const ghClearedRes = await runHermesBytecode({
+          hbcPath: compile('gh_cleared', makeGhJs(ghClearedOut, 'rngh.handleSetJSResponder(10, true); rngh.handleClearJSResponder();')),
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          interactScriptPath: interactPath,
+          storageDir: path.join(tmpDir, 'st_gh2'),
+          timeoutMs: 15000,
+        });
+        expect(ghClearedRes.success).toBe(true);
+        expect(JSON.parse(fs.readFileSync(ghBlockedOut, 'utf8'))).toEqual({ ghCount: 0, pressCount: 1 });
+        expect(JSON.parse(fs.readFileSync(ghClearedOut, 'utf8'))).toEqual({ ghCount: 3, pressCount: 1 });
+      } finally {
+        server.stop(true);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30000,
+  );
+
+  test(
+    'ImageLoader.prefetchImage joins worker thread cleanly on host exit during slow download and after abort',
+    async () => {
+      const jsiHost = DETECTED_JSI_HOST;
+      if (!jsiHost?.binPath) return;
+      const tc = findHermesToolchain(BUILT_HERMES_V98_BIN, jsiHost.hbcVersion);
+      if (!tc?.hermescBin) return;
+
+      let slowRequestsStarted = 0;
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openpeach-img-shutdown-'));
+      const server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch(req) {
+          const url = new URL(req.url);
+          if (url.pathname.startsWith('/slow')) {
+            slowRequestsStarted++;
+            const stream = new ReadableStream({
+              async start(controller) {
+                controller.enqueue(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+                await Bun.sleep(6000);
+                try {
+                  controller.enqueue(new Uint8Array([0x0d, 0x0a, 0x1a, 0x0a]));
+                  controller.close();
+                } catch {}
+              },
+            });
+            return new Response(stream, { headers: { 'content-type': 'image/png' } });
+          }
+          return new Response('ok');
+        },
+      });
+
+      const compile = (name: string, src: string): string => {
+        const jsPath = path.join(tmpDir, `${name}.js`);
+        const hbcPath = path.join(tmpDir, `${name}.hbc`);
+        fs.writeFileSync(jsPath, src, 'utf8');
+        const c = Bun.spawnSync([tc.hermescBin!, '-emit-binary', '-out', hbcPath, jsPath], {
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+        expect(c.exitCode).toBe(0);
+        return hbcPath;
+      };
+
+      try {
+        const port = server.port;
+
+        // Case 1: Host exits while a slow ImageLoader.prefetchImage is actively mid-download
+        const storage1 = path.join(tmpDir, 'st_slow_exit');
+        const slowExitJs = `
+          function runApp() {
+            var img = globalThis.__turboModuleProxy('ImageLoader');
+            img.prefetchImage('http://127.0.0.1:${port}/slow-exit.png', 901);
+            setTimeout(function() {}, 100);
+            var uim = globalThis.nativeFabricUIManager;
+            var root = uim.createNode(1, 'RootView', 1, {}, null);
+            var cs = uim.createChildSet(1);
+            uim.appendChildToSet(cs, root);
+            uim.completeRoot(1, cs);
+          }
+          globalThis.__fbBatchedBridge = {
+            callFunctionReturnFlushedQueue: function(mod, fn) {
+              if (mod === 'AppRegistry' && fn === 'runApplication') runApp();
+            },
+            getCallableModule: function(name) {
+              if (name === 'AppRegistry') return { getAppKeys: function() { return ['TestApp']; }, runApplication: runApp };
+              return null;
+            }
+          };
+        `;
+        const res1 = await runHermesBytecode({
+          hbcPath: compile('slow_exit', slowExitJs),
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          storageDir: storage1,
+          maxTimerTicks: 1,
+          timeoutMs: 15000,
+        });
+        expect(res1.success).toBe(true);
+        expect(res1.exitCode).toBe(0);
+        expect(slowRequestsStarted).toBeGreaterThanOrEqual(1);
+        expect(res1.durationMs).toBeLessThan(4000);
+        const cacheDir1 = path.join(storage1, 'image_cache');
+        expect(fs.existsSync(cacheDir1) ? fs.readdirSync(cacheDir1) : []).toHaveLength(0);
+
+        // Case 2: Host exits immediately after abortRequest while the slow download is aborting
+        const beforeCase2Starts = slowRequestsStarted;
+        const storage2 = path.join(tmpDir, 'st_abort_exit');
+        const abortExitJs = `
+          function runApp() {
+            var img = globalThis.__turboModuleProxy('ImageLoader');
+            img.prefetchImage('http://127.0.0.1:${port}/slow-abort.png', 902);
+            setTimeout(function() { img.abortRequest(902); }, 80);
+            var uim = globalThis.nativeFabricUIManager;
+            var root = uim.createNode(1, 'RootView', 1, {}, null);
+            var cs = uim.createChildSet(1);
+            uim.appendChildToSet(cs, root);
+            uim.completeRoot(1, cs);
+          }
+          globalThis.__fbBatchedBridge = {
+            callFunctionReturnFlushedQueue: function(mod, fn) {
+              if (mod === 'AppRegistry' && fn === 'runApplication') runApp();
+            },
+            getCallableModule: function(name) {
+              if (name === 'AppRegistry') return { getAppKeys: function() { return ['TestApp']; }, runApplication: runApp };
+              return null;
+            }
+          };
+        `;
+        const res2 = await runHermesBytecode({
+          hbcPath: compile('abort_exit', abortExitJs),
+          useJsiHost: true,
+          jsiHostBin: jsiHost.binPath,
+          device: 'pixel-9',
+          storageDir: storage2,
+          maxTimerTicks: 1,
+          timeoutMs: 15000,
+        });
+        expect(res2.success).toBe(true);
+        expect(res2.exitCode).toBe(0);
+        expect(slowRequestsStarted).toBeGreaterThan(beforeCase2Starts);
+        expect(res2.durationMs).toBeLessThan(4000);
+        const cacheDir2 = path.join(storage2, 'image_cache');
+        expect(fs.existsSync(cacheDir2) ? fs.readdirSync(cacheDir2) : []).toHaveLength(0);
+      } finally {
+        server.stop(true);
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     },

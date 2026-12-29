@@ -269,6 +269,14 @@ void drainTimers(jsi::Runtime& rt, HostState& state, int maxTicks) {
           rt.drainMicrotasks();
           continue;
         }
+        if (ev.eventName == "__openpeachImagePrefetchDone") {
+          jsi::Value cbVal = rt.global().getProperty(rt, "__openpeachOnImagePrefetchDone");
+          if (cbVal.isObject() && cbVal.asObject(rt).isFunction(rt)) {
+            cbVal.asObject(rt).asFunction(rt).call(rt, std::move(parsed));
+          }
+          rt.drainMicrotasks();
+          continue;
+        }
         if (!hasBridge) continue;
         jsi::Object bridge = bridgeVal.getObject(rt);
         jsi::Function callFn = bridge.getPropertyAsFunction(rt, "callFunctionReturnFlushedQueue");

@@ -564,6 +564,7 @@ export interface CoreTextMeasureParams {
   isMonospace?: boolean;
   isRounded?: boolean;
   isMonospacedDigit?: boolean;
+  customFontFamily?: string;
   spans?: CoreTextSpan[];
 }
 
@@ -708,7 +709,7 @@ void op_clear_coretext_fonts(void) {
     }
 }
 
-static CTFontRef opCreateCustomCTFont(NSString *familyKey, double fontSize, int fontWeight) {
+static CTFontRef opCreateCustomCTFont(NSString *familyKey, double fontSize, int fontWeight, int isMonospacedDigit) {
     if (!familyKey) return NULL;
     CGFontRef cgFont = NULL;
     NSMutableDictionary<NSString *, id> *dict = opCustomCGFonts();
@@ -775,6 +776,24 @@ static CTFontRef opCreateCustomCTFont(NSString *familyKey, double fontSize, int 
             }
             if (keyNum) CFRelease(keyNum);
             if (valNum) CFRelease(valNum);
+        }
+    }
+    if (isMonospacedDigit) {
+        NSDictionary *tnumFeature = @{
+            (__bridge id)kCTFontOpenTypeFeatureTag: @"tnum",
+            (__bridge id)kCTFontOpenTypeFeatureValue: @(1)
+        };
+        NSDictionary *featAttrs = @{
+            (__bridge id)kCTFontFeatureSettingsAttribute: @[ tnumFeature ]
+        };
+        CTFontDescriptorRef featDesc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)featAttrs);
+        if (featDesc) {
+            CTFontRef tnumFont = CTFontCreateCopyWithAttributes(baseFont, (CGFloat)fontSize, NULL, featDesc);
+            if (tnumFont) {
+                CFRelease(baseFont);
+                baseFont = tnumFont;
+            }
+            CFRelease(featDesc);
         }
     }
     return baseFont;
@@ -977,6 +996,8 @@ int op_measure_coretext(
     int maxLines,
     int isMonospace,
     int fontFlags,
+    const char *customFontFamily,
+    int customFontFamilyLen,
     const int *spanTriples,
     int spanCount,
     double *outWidthPt,
@@ -986,9 +1007,16 @@ int op_measure_coretext(
         if (!utf8Text || textLen <= 0 || !outWidthPt || !outLineCount) return -1;
         NSString *str = [[NSString alloc] initWithBytes:utf8Text length:(NSUInteger)textLen encoding:NSUTF8StringEncoding];
         if (!str) return -2;
-        NSFont *sysFont = opCreateSystemFont(fontSize, fontWeight, isMonospace, fontFlags);
-        if (!sysFont) return -3;
-        CTFontRef primaryCtFont = opApplyPreferredLanguagesToFont((__bridge CTFontRef)sysFont);
+        NSString *customKey = opNormalizeFamilyKey(customFontFamily, customFontFamilyLen);
+        int isMonospacedDigit = (fontFlags & 2) ? 1 : 0;
+        CTFontRef customCtFont = customKey ? opCreateCustomCTFont(customKey, fontSize, fontWeight, isMonospacedDigit) : NULL;
+        BOOL usedCustom = (customCtFont != NULL);
+        NSFont *sysFont = nil;
+        if (!usedCustom) {
+            sysFont = opCreateSystemFont(fontSize, fontWeight, isMonospace, fontFlags);
+            if (!sysFont) return -3;
+        }
+        CTFontRef primaryCtFont = opApplyPreferredLanguagesToFont(usedCustom ? customCtFont : (__bridge CTFontRef)sysFont);
         NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithObjectsAndKeys:
             (__bridge id)primaryCtFont, (id)kCTFontAttributeName,
             nil];
@@ -996,7 +1024,7 @@ int op_measure_coretext(
             attrs[NSKernAttributeName] = @(letterSpacing);
         }
         NSMutableAttributedString *attrStr = [[NSMutableAttributedString alloc] initWithString:str attributes:attrs];
-        if (!isMonospace) {
+        if (!isMonospace && !usedCustom) {
             opApplyJapaneseSystemFontParity(attrStr, str, fontSize, fontWeight, useCustomTracking);
         }
         if (spanTriples && spanCount > 0) {
@@ -1007,15 +1035,26 @@ int op_measure_coretext(
                 int sWeight = spanTriples[si * 3 + 2];
                 if (sStart < 0 || sLen <= 0 || (NSUInteger)(sStart + sLen) > strLen) continue;
                 if (sWeight == fontWeight) continue;
-                NSFont *spanFont = opCreateSystemFont(fontSize, sWeight, isMonospace, fontFlags);
-                if (spanFont) {
-                    CTFontRef localizedSpanFont = opApplyPreferredLanguagesToFont((__bridge CTFontRef)spanFont);
-                    [attrStr addAttribute:(id)kCTFontAttributeName value:(__bridge id)localizedSpanFont range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
-                    CFRelease(localizedSpanFont);
+                if (usedCustom) {
+                    CTFontRef spanCustom = opCreateCustomCTFont(customKey, fontSize, sWeight, isMonospacedDigit);
+                    if (spanCustom) {
+                        CTFontRef localizedSpanFont = opApplyPreferredLanguagesToFont(spanCustom);
+                        [attrStr addAttribute:(id)kCTFontAttributeName value:(__bridge id)localizedSpanFont range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
+                        CFRelease(localizedSpanFont);
+                        CFRelease(spanCustom);
+                    }
+                } else {
+                    NSFont *spanFont = opCreateSystemFont(fontSize, sWeight, isMonospace, fontFlags);
+                    if (spanFont) {
+                        CTFontRef localizedSpanFont = opApplyPreferredLanguagesToFont((__bridge CTFontRef)spanFont);
+                        [attrStr addAttribute:(id)kCTFontAttributeName value:(__bridge id)localizedSpanFont range:NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen)];
+                        CFRelease(localizedSpanFont);
+                    }
                 }
             }
         }
         CFRelease(primaryCtFont);
+        if (customCtFont) CFRelease(customCtFont);
         CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
         double wrapW = (maxWidthPt > 0.0 && maxWidthPt < 1e5) ? maxWidthPt : 1e5;
         CGPathRef path = CGPathCreateWithRect(CGRectMake(0, 0, (CGFloat)wrapW, 1e5), NULL);
@@ -1124,7 +1163,8 @@ int op_rasterize_coretext(
         if (!str) return -2;
 
         NSString *customKey = opNormalizeFamilyKey(customFontFamily, customFontFamilyLen);
-        CTFontRef customCtFont = customKey ? opCreateCustomCTFont(customKey, fontSize, fontWeight) : NULL;
+        int isMonospacedDigit = (isRounded & 2) ? 1 : 0;
+        CTFontRef customCtFont = customKey ? opCreateCustomCTFont(customKey, fontSize, fontWeight, isMonospacedDigit) : NULL;
         BOOL usedCustom = (customCtFont != NULL);
         if (outUsedCustomFont) *outUsedCustomFont = usedCustom ? 1 : 0;
 
@@ -1166,7 +1206,7 @@ int op_rasterize_coretext(
                 NSRange sRange = NSMakeRange((NSUInteger)sStart, (NSUInteger)sLen);
                 if (sWeight != fontWeight) {
                     if (usedCustom) {
-                        CTFontRef spanCustom = opCreateCustomCTFont(customKey, fontSize, sWeight);
+                        CTFontRef spanCustom = opCreateCustomCTFont(customKey, fontSize, sWeight, isMonospacedDigit);
                         if (spanCustom) {
                             [attrStr addAttribute:(id)kCTFontAttributeName value:(__bridge id)spanCustom range:sRange];
                             CFRelease(spanCustom);
@@ -1745,6 +1785,8 @@ type CoreTextMeasureFn = (
   maxLines: number,
   isMonospace: number,
   fontFlags: number,
+  customFontFamily: FfiPtr,
+  customFontFamilyLen: number,
   spanTriples: FfiPtr,
   spanCount: number,
   outWidthPt: FfiPtr,
@@ -1957,6 +1999,8 @@ function ensureCoreTextSyms(): CoreTextLibrarySymbols | null {
           FFIType.i32,
           FFIType.i32,
           FFIType.i32,
+          FFIType.i32,
+          FFIType.ptr,
           FFIType.i32,
           FFIType.ptr,
           FFIType.i32,
@@ -2187,6 +2231,14 @@ export function measureTextWithCoreText(
     spanTriples[i * 3 + 2] = Math.round(sp.fontWeight);
   }
   const fontFlags = (params.isRounded ? 1 : 0) | (params.isMonospacedDigit ? 2 : 0);
+  const customFamilyBytes =
+    typeof params.customFontFamily === 'string' && params.customFontFamily.trim().length > 0
+      ? textEncoder.encode(params.customFontFamily.trim())
+      : new Uint8Array(1);
+  const customFamilyLen =
+    typeof params.customFontFamily === 'string' && params.customFontFamily.trim().length > 0
+      ? customFamilyBytes.byteLength
+      : 0;
   const outWidth = new Float64Array(1);
   const outLineCount = new Int32Array(1);
   const rc = syms.measure(
@@ -2200,6 +2252,8 @@ export function measureTextWithCoreText(
     typeof params.maxLines === 'number' && params.maxLines > 0 ? Math.floor(params.maxLines) : 0,
     params.isMonospace ? 1 : 0,
     fontFlags,
+    bunFfiModule.ptr(customFamilyBytes),
+    customFamilyLen,
     bunFfiModule.ptr(spanTriples),
     validSpans.length,
     bunFfiModule.ptr(outWidth),

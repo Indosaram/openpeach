@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -176,6 +177,56 @@ struct HostState {
   std::atomic<int> openWebSockets{0};
   std::shared_ptr<MacSystemBoundary> systemBoundary;
   std::atomic<bool> shuttingDown{false};
+  std::mutex activeAbortFlagsMutex;
+  std::vector<std::shared_ptr<std::atomic<bool>>> activeAbortFlags;
+  std::mutex networkThreadsMutex;
+  std::vector<std::thread> networkThreads;
+
+  ~HostState() {
+    shutdownAndWaitForNetworkOps();
+  }
+
+  void registerAbortFlag(const std::shared_ptr<std::atomic<bool>>& flag) {
+    std::lock_guard<std::mutex> lk(activeAbortFlagsMutex);
+    activeAbortFlags.push_back(flag);
+  }
+
+  void spawnNetworkThread(std::function<void()> fn) {
+    activeNetworkOps.fetch_add(1);
+    std::lock_guard<std::mutex> lk(networkThreadsMutex);
+    networkThreads.emplace_back([this, fn = std::move(fn)]() mutable {
+      try {
+        fn();
+      } catch (...) {
+      }
+      {
+        std::lock_guard<std::mutex> evLk(asyncEventMutex);
+        activeNetworkOps.fetch_sub(1);
+        asyncEventCv.notify_all();
+      }
+    });
+  }
+
+  void shutdownAndWaitForNetworkOps() {
+    shuttingDown.store(true);
+    {
+      std::lock_guard<std::mutex> lk(activeAbortFlagsMutex);
+      for (const auto& f : activeAbortFlags) {
+        if (f) f->store(true);
+      }
+      activeAbortFlags.clear();
+    }
+    std::vector<std::thread> toJoin;
+    {
+      std::lock_guard<std::mutex> lk(networkThreadsMutex);
+      toJoin.swap(networkThreads);
+    }
+    for (auto& t : toJoin) {
+      if (t.joinable()) t.join();
+    }
+    std::unique_lock<std::mutex> lk(asyncEventMutex);
+    asyncEventCv.wait(lk, [this]() { return activeNetworkOps.load() == 0; });
+  }
 
   // Shared HTTP cookie jar (url/host -> name -> value) shared by Networking + RNCookieManager
   std::mutex cookieMutex;
@@ -184,10 +235,16 @@ struct HostState {
   // Shared Blob store (blobId -> raw bytes) shared by BlobModule + Networking + WebSocketModule
   std::mutex blobMutex;
   std::unordered_map<std::string, std::vector<uint8_t>> blobStore;
+  std::atomic<bool> blobNetworkingEnabled{false};
+  std::unordered_set<int> blobWebSocketIds;
 
   // Pending gesture handler operations queued until RNGestureHandlerModule.flushOperations()
   std::vector<PendingGestureOp> pendingGestureOps;
+  bool jsResponderBlockNative = false;
   bool backPressInvoked = false;
+
+  // Loaded font family -> local file path (populated by ExpoFontLoader, read by ExpoFontUtils)
+  std::unordered_map<std::string, std::string> loadedFontPaths;
 
   // Legitimate no-op calls recorded with module, method, source reason, and count.
   std::map<std::pair<std::string, std::string>, NoopCallRecord> noopCalls;

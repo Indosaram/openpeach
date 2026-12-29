@@ -105,6 +105,7 @@ if(APPLE)
     "-framework AVFoundation"
     "-framework CoreAudio"
     "-framework CoreGraphics"
+    "-framework CoreText"
     "-framework Foundation"
     "-framework ImageIO"
     "-framework IOKit"

@@ -3538,7 +3538,7 @@ function drawNodeText(
           maxLines: isSingleLineClip ? 1 : effectiveMaxLines,
           isMonospace: !useCoreTextForCustom && families[0] === 'SF Mono',
           isRounded: !useCoreTextForCustom && families[0] === 'SF Pro Rounded',
-          isMonospacedDigit: !useCoreTextForCustom && Boolean(((style.fontTraits ?? 0) & 2) !== 0),
+          isMonospacedDigit: Boolean(((style.fontTraits ?? 0) & 2) !== 0),
           customFontFamily: matchedCustomFamily,
           spans: ctSpans,
         });
