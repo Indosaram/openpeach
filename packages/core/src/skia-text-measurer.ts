@@ -15,6 +15,7 @@ import type { CanvasKit, EmbindEnumEntity, Paragraph, ParagraphBuilder, Typeface
 import type { NodeStyle, TextLineMetric, TextMeasurer, TextMetrics } from './scene.ts';
 import { resolveDevicePreset } from './device-presets.ts';
 import { IOS_SYSTEM_FONT_VERTICAL_METRICS, iosSystemTextBoxHeight } from './ios-system-font.ts';
+import { resolveAppleSystemTracking } from './sf-pro-tracking.ts';
 
 const MEASURE_CACHE_MAX = 2048;
 
@@ -118,24 +119,6 @@ function mapTextAlign(ck: CanvasKit, align: NodeStyle['textAlign']): EmbindEnumE
     default:
       return ck.TextAlign.Left;
   }
-}
-
-/** Apple CoreText optical tracking for SF Pro (applied when no explicit letterSpacing). */
-function resolveAppleSystemTracking(fontSize: number): number | undefined {
-  if (fontSize <= 9.5) return 0.17;
-  if (fontSize <= 10.5) return 0.12;
-  if (fontSize <= 11.5) return 0.06;
-  if (fontSize <= 12) return undefined;
-  if (fontSize <= 13.5) return -0.08;
-  if (fontSize <= 14.5) return -0.15;
-  if (fontSize <= 15.5) return -0.23;
-  if (fontSize <= 16.5) return -0.31;
-  if (fontSize <= 17.5) return -0.43;
-  if (fontSize <= 20.5) return -0.45;
-  if (fontSize <= 23.5) return -0.26;
-  if (fontSize <= 27.5) return 0.36;
-  if (fontSize <= 33.5) return 0.38;
-  return 0.4;
 }
 
 function buildParagraph(
