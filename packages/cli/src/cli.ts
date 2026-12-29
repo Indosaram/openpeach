@@ -617,11 +617,32 @@ async function createTargetSession(
 }
 
 const [cmd = 'help', ...args] = process.argv.slice(2);
+const wantsHelp = args.includes('--help') || args.includes('-h');
+// The other commands print their own usage.
+const COMMANDS_WITHOUT_OWN_HELP = new Set([
+  'test',
+  'inspect',
+  'record',
+  'replay',
+  'open',
+  'run',
+  'build',
+  'share',
+  'doctor',
+  'compat',
+  'serve',
+  'build-swiftwasm',
+]);
 
 if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   console.log(`openpeach v${CLI_VERSION}`);
   process.exit(0);
-} else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
+} else if (
+  cmd === 'help' ||
+  cmd === '--help' ||
+  cmd === '-h' ||
+  (wantsHelp && COMMANDS_WITHOUT_OWN_HELP.has(cmd))
+) {
   console.log(CLI_USAGE);
   process.exit(0);
 } else if (cmd === 'test') {
@@ -647,7 +668,7 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
 } else if (cmd === 'describe') {
   const { findIpaArg, runIpaDescribeCommand } = await import('./commands/ipa.ts');
   const ipaPath = findIpaArg(args);
-  if (ipaPath) {
+  if (ipaPath && !wantsHelp) {
     const devicePreset = parseDeviceArg(args);
     const exitCode = await runIpaDescribeCommand(ipaPath, args, devicePreset);
     process.exit(exitCode);
@@ -658,7 +679,7 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
 } else if (cmd === 'do') {
   const { findIpaArg, runIpaDoCommand } = await import('./commands/ipa.ts');
   const ipaPath = findIpaArg(args);
-  if (ipaPath) {
+  if (ipaPath && !wantsHelp) {
     const devicePreset = parseDeviceArg(args);
     const exitCode = await runIpaDoCommand(ipaPath, args, devicePreset);
     process.exit(exitCode);
@@ -669,7 +690,7 @@ if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
 } else if (cmd === 'screenshot') {
   const { findIpaArg, runIpaScreenshotCommand } = await import('./commands/ipa.ts');
   const ipaPath = findIpaArg(args);
-  if (ipaPath) {
+  if (ipaPath && !wantsHelp) {
     const devicePreset = parseDeviceArg(args);
     const exitCode = await runIpaScreenshotCommand(ipaPath, args, devicePreset);
     process.exit(exitCode);
