@@ -56,6 +56,7 @@ export interface LiveProjectAdapter {
   getRunConfig(): Record<string, unknown>;
   getInitialKeyframePacket?(): SceneDiffPacket | null;
   getLastHmrError?(): HmrErrorMessage | null;
+  getStartupWarning?(): string | null;
   stop(): Promise<void>;
 }
 

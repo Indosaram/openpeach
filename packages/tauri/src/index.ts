@@ -89,7 +89,9 @@ export {
   type ValidateTauriIpcRequestResult,
 } from './dev-supervisor.ts';
 export {
+  resolveCargoBinary,
   TauriRustProxy,
+  type ResolveCargoBinaryOptions,
   type TauriInvokeError,
   type TauriInvokeResult,
   type TauriInvokeSuccess,

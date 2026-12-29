@@ -800,4 +800,317 @@ pub fn run() {
     },
     120_000
   );
+
+  test(
+    'carries real cargo failure reason in 503 response and startup warning when sidecar fails in fallback mode',
+    async () => {
+      const projectDir = makeTempDir('op-tauri-503-reason-');
+      const cacheDir = makeTempDir('op-tauri-503-cache-');
+      const srcDir = path.join(projectDir, 'src-tauri', 'src');
+      const distDir = path.join(projectDir, 'dist');
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.mkdirSync(distDir, { recursive: true });
+      fs.writeFileSync(path.join(distDir, 'index.html'), '<html><head></head><body>ok</body></html>', 'utf8');
+      fs.writeFileSync(
+        path.join(projectDir, 'src-tauri', 'tauri.conf.json'),
+        JSON.stringify({
+          productName: 'BrokenRustApp',
+          build: { frontendDist: '../dist' },
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(projectDir, 'src-tauri', 'Cargo.toml'),
+        '[package]\nname = "broken_rust"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ntauri = "2"\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(srcDir, 'lib.rs'),
+        '#[tauri::command]\npub fn broken() -> i32 { "not_an_int" }\n',
+        'utf8'
+      );
+
+      const openpeachPort = 43211;
+      const missingCargoPath = path.join(cacheDir, 'nonexistent-cargo');
+      const adapter = new TauriProjectAdapter(projectDir, {
+        cacheBaseDir: cacheDir,
+        watch: false,
+        allowRustProxyFallback: true,
+        cargoBin: missingCargoPath,
+      });
+
+      try {
+        await adapter.start({
+          projectDir,
+          device: resolveDevicePreset('macos-desktop'),
+          hmr: false,
+          openpeachPort,
+        });
+
+        expect(adapter.getRustProxy()).toBeNull();
+        expect(adapter.getRustProxyUnavailableReason()).toContain('Rust toolchain binary "cargo" not found');
+        expect(adapter.getStartupWarning()).toContain('Rust toolchain binary "cargo" not found');
+
+        const proxyUrl = adapter.getProxyUrl()!;
+        const proxyOrigin = adapter.getProxyOrigin()!;
+        const html = await (await fetch(proxyUrl)).text();
+        const tokenMatch = /"ipcToken":"([a-f0-9]{64})"/.exec(html);
+        expect(tokenMatch).not.toBeNull();
+        const ipcToken = tokenMatch![1]!;
+
+        const res = await adapter.handleHttp(
+          new Request(`http://127.0.0.1:${openpeachPort}/api/tauri/invoke`, {
+            method: 'POST',
+            headers: {
+              Host: `127.0.0.1:${openpeachPort}`,
+              Origin: proxyOrigin,
+              'X-OpenPeach-Tauri-Token': ipcToken,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ cmd: 'broken', args: {} }),
+          }),
+          '/api/tauri/invoke',
+          new URLSearchParams()
+        );
+        expect(res?.status).toBe(503);
+        const body = (await res?.json()) as { ok: boolean; phase: string; error: string };
+        expect(body.ok).toBe(false);
+        expect(body.phase).toBe('ipc');
+        expect(body.error).toContain('Tauri Rust backend sidecar is not running:');
+        expect(body.error).toContain('Rust toolchain binary "cargo" not found');
+      } finally {
+        await adapter.stop();
+      }
+    },
+    30_000
+  );
+
+  test(
+    'waits for in-flight sidecar ready signal with bounded timeout when /api/tauri/invoke arrives during startup',
+    async () => {
+      const projectDir = makeTempDir('op-tauri-ready-wait-');
+      const cacheDir = makeTempDir('op-tauri-ready-cache-');
+      const srcDir = path.join(projectDir, 'src-tauri', 'src');
+      const distDir = path.join(projectDir, 'dist');
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.mkdirSync(distDir, { recursive: true });
+      fs.writeFileSync(path.join(distDir, 'index.html'), '<html><head></head><body>ok</body></html>', 'utf8');
+      fs.writeFileSync(
+        path.join(projectDir, 'src-tauri', 'tauri.conf.json'),
+        JSON.stringify({
+          productName: 'ReadyWaitApp',
+          build: { frontendDist: '../dist' },
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(projectDir, 'src-tauri', 'Cargo.toml'),
+        '[package]\nname = "ready_wait"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ntauri = "2"\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(srcDir, 'lib.rs'),
+        '#[tauri::command]\npub fn ping() -> String { "pong".to_string() }\n',
+        'utf8'
+      );
+
+      // Slow stub cargo that sleeps 500ms and exits 1 so we can deterministically test bounded wait timeout
+      const slowCargoPath = path.join(cacheDir, 'slow-cargo.sh');
+      fs.writeFileSync(slowCargoPath, '#!/bin/sh\nsleep 0.5\necho "slow-cargo-failed" >&2\nexit 1\n', 'utf8');
+      fs.chmodSync(slowCargoPath, 0o755);
+
+      const openpeachPort = 43212;
+      const adapter = new TauriProjectAdapter(projectDir, {
+        cacheBaseDir: cacheDir,
+        watch: false,
+        allowRustProxyFallback: true,
+        cargoBin: slowCargoPath,
+        invokeReadyTimeoutMs: 80,
+      });
+
+      const startPromise = adapter.start({
+        projectDir,
+        device: resolveDevicePreset('macos-desktop'),
+        hmr: false,
+        openpeachPort,
+      });
+
+      try {
+        // Wait until devSupervisor is bound (proxyUrl is available) while rustProxy is still starting
+        const deadline = Date.now() + 5_000;
+        while (!adapter.getProxyUrl() && Date.now() < deadline) {
+          await Bun.sleep(10);
+        }
+        const proxyUrl = adapter.getProxyUrl()!;
+        const proxyOrigin = adapter.getProxyOrigin()!;
+        const html = await (await fetch(proxyUrl)).text();
+        const ipcToken = /"ipcToken":"([a-f0-9]{64})"/.exec(html)![1]!;
+
+        const earlyRes = await adapter.handleHttp(
+          new Request(`http://127.0.0.1:${openpeachPort}/api/tauri/invoke`, {
+            method: 'POST',
+            headers: {
+              Host: `127.0.0.1:${openpeachPort}`,
+              Origin: proxyOrigin,
+              'X-OpenPeach-Tauri-Token': ipcToken,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ cmd: 'ping', args: {} }),
+          }),
+          '/api/tauri/invoke',
+          new URLSearchParams()
+        );
+        expect(earlyRes?.status).toBe(503);
+        const earlyBody = (await earlyRes?.json()) as { ok: boolean; error: string };
+        expect(earlyBody.ok).toBe(false);
+        expect(earlyBody.error).toContain('still starting (timed out after 80ms waiting for ready signal)');
+
+        await startPromise;
+        // Once startup settles with failure, 503 carries the real cargo error reason
+        const afterRes = await adapter.handleHttp(
+          new Request(`http://127.0.0.1:${openpeachPort}/api/tauri/invoke`, {
+            method: 'POST',
+            headers: {
+              Host: `127.0.0.1:${openpeachPort}`,
+              Origin: proxyOrigin,
+              'X-OpenPeach-Tauri-Token': ipcToken,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ cmd: 'ping', args: {} }),
+          }),
+          '/api/tauri/invoke',
+          new URLSearchParams()
+        );
+        expect(afterRes?.status).toBe(503);
+        const afterBody = (await afterRes?.json()) as { ok: boolean; error: string };
+        expect(afterBody.error).toContain('slow-cargo-failed');
+      } finally {
+        await startPromise.catch(() => {});
+        await adapter.stop();
+      }
+    },
+    30_000
+  );
+
+  test(
+    'respects PATH cargo wrapper exiting 64 over CARGO_HOME and returns 503 + startup warning with wrapper stderr',
+    async () => {
+      const projectDir = makeTempDir('op-tauri-wrapper64-');
+      const cacheDir = makeTempDir('op-tauri-wrapper64-cache-');
+      const envRoot = makeTempDir('op-tauri-wrapper64-env-');
+      const pathBinDir = path.join(envRoot, 'path-bin');
+      const cargoHomeDir = path.join(envRoot, 'cargo-home');
+      const cargoHomeBin = path.join(cargoHomeDir, 'bin');
+      const srcDir = path.join(projectDir, 'src-tauri', 'src');
+      const distDir = path.join(projectDir, 'dist');
+      fs.mkdirSync(pathBinDir, { recursive: true });
+      fs.mkdirSync(cargoHomeBin, { recursive: true });
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.mkdirSync(distDir, { recursive: true });
+      fs.writeFileSync(path.join(distDir, 'index.html'), '<html><head></head><body>ok</body></html>', 'utf8');
+      fs.writeFileSync(
+        path.join(projectDir, 'src-tauri', 'tauri.conf.json'),
+        JSON.stringify({
+          productName: 'Wrapper64App',
+          build: { frontendDist: '../dist' },
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(projectDir, 'src-tauri', 'Cargo.toml'),
+        '[package]\nname = "wrapper64"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ntauri = "2"\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(srcDir, 'lib.rs'),
+        '#[tauri::command]\npub fn ping() -> String { "pong".to_string() }\n',
+        'utf8'
+      );
+
+      const wrapperCargo = path.join(pathBinDir, 'cargo');
+      fs.writeFileSync(
+        wrapperCargo,
+        '#!/bin/sh\necho "cargo build is blocked by policy wrapper (exit 64)" >&2\nexit 64\n',
+        'utf8'
+      );
+      fs.chmodSync(wrapperCargo, 0o755);
+
+      const cargoHomeCargo = path.join(cargoHomeBin, 'cargo');
+      fs.writeFileSync(
+        cargoHomeCargo,
+        '#!/bin/sh\necho "CARGO_HOME cargo must not bypass PATH" >&2\nexit 1\n',
+        'utf8'
+      );
+      fs.chmodSync(cargoHomeCargo, 0o755);
+
+      const prevPath = process.env.PATH;
+      const prevCargoHome = process.env.CARGO_HOME;
+      process.env.PATH = `${pathBinDir}:/usr/bin:/bin`;
+      process.env.CARGO_HOME = cargoHomeDir;
+
+      const openpeachPort = 43213;
+      const adapter = new TauriProjectAdapter(projectDir, {
+        cacheBaseDir: cacheDir,
+        watch: false,
+        allowRustProxyFallback: true,
+      });
+
+      try {
+        await adapter.start({
+          projectDir,
+          device: resolveDevicePreset('macos-desktop'),
+          hmr: false,
+          openpeachPort,
+        });
+
+        expect(adapter.getRustProxy()).toBeNull();
+        expect(adapter.getRustProxyUnavailableReason()).toContain(
+          'cargo build is blocked by policy wrapper (exit 64)'
+        );
+        expect(adapter.getStartupWarning()).toContain(
+          'cargo build is blocked by policy wrapper (exit 64)'
+        );
+
+        const proxyUrl = adapter.getProxyUrl()!;
+        const proxyOrigin = adapter.getProxyOrigin()!;
+        const html = await (await fetch(proxyUrl)).text();
+        const ipcToken = /"ipcToken":"([a-f0-9]{64})"/.exec(html)![1]!;
+
+        const res = await adapter.handleHttp(
+          new Request(`http://127.0.0.1:${openpeachPort}/api/tauri/invoke`, {
+            method: 'POST',
+            headers: {
+              Host: `127.0.0.1:${openpeachPort}`,
+              Origin: proxyOrigin,
+              'X-OpenPeach-Tauri-Token': ipcToken,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ cmd: 'ping', args: {} }),
+          }),
+          '/api/tauri/invoke',
+          new URLSearchParams()
+        );
+        expect(res?.status).toBe(503);
+        const body = (await res?.json()) as { ok: boolean; phase: string; error: string };
+        expect(body.ok).toBe(false);
+        expect(body.phase).toBe('ipc');
+        expect(body.error).toContain('Tauri Rust backend sidecar is not running:');
+        expect(body.error).toContain('cargo build is blocked by policy wrapper (exit 64)');
+        expect(body.error).not.toContain('CARGO_HOME cargo must not bypass PATH');
+      } finally {
+        if (prevPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = prevPath;
+        }
+        if (prevCargoHome === undefined) {
+          delete process.env.CARGO_HOME;
+        } else {
+          process.env.CARGO_HOME = prevCargoHome;
+        }
+        await adapter.stop();
+      }
+    },
+    30_000
+  );
 });

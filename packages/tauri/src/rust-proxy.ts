@@ -1,6 +1,7 @@
 import type { ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createRebuildScheduler, type RebuildScheduler } from '../../cli/src/rebuild-scheduler.ts';
 import { resolvePackageRoot } from '../../core/src/package-paths.ts';
@@ -33,7 +34,98 @@ export interface TauriRustProxyOptions {
   debounceMs?: number;
   buildTimeoutMs?: number;
   readyTimeoutMs?: number;
+  cargoBin?: string;
   onEvent?: (msg: TauriReloadMessage | HmrErrorMessage) => void;
+}
+
+export interface ResolveCargoBinaryOptions {
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  existsSync?: (candidatePath: string) => boolean;
+}
+
+type CargoBinarySource = 'path' | 'cargo_home' | 'home_cargo' | 'bare';
+
+interface ResolvedCargoBinary {
+  bin: string;
+  source: CargoBinarySource;
+}
+
+function isExecutableCargoFile(candidatePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    const stat = fs.statSync(candidatePath);
+    if (!stat.isFile()) return false;
+    if (platform !== 'win32') {
+      fs.accessSync(candidatePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveCargoBinaryWithSource(
+  options: ResolveCargoBinaryOptions = {}
+): ResolvedCargoBinary {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const checkExists =
+    options.existsSync ??
+    ((candidatePath: string) => isExecutableCargoFile(candidatePath, platform));
+  const exe = platform === 'win32' ? 'cargo.exe' : 'cargo';
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+
+  // 1. Respect PATH first whenever PATH has a cargo executable.
+  const rawPath =
+    platform === 'win32'
+      ? (env.PATH ?? env.Path ?? env.path ?? '')
+      : (env.PATH ?? '');
+  if (rawPath) {
+    const seen = new Set<string>();
+    for (const rawDir of rawPath.split(pathImpl.delimiter)) {
+      const cleaned = rawDir.trim().replace(/^"(.*)"$/, '$1');
+      if (!cleaned) continue;
+      const candidate = pathImpl.join(cleaned, exe);
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      if (checkExists(candidate)) {
+        return { bin: candidate, source: 'path' };
+      }
+    }
+  }
+
+  // 2. Fallback to $CARGO_HOME/bin/cargo(.exe) only when PATH has none.
+  const cargoHome = env.CARGO_HOME?.trim();
+  if (cargoHome) {
+    const candidate = pathImpl.join(cargoHome, 'bin', exe);
+    if (checkExists(candidate)) {
+      return { bin: candidate, source: 'cargo_home' };
+    }
+  }
+
+  // 3. Fallback to <home>/.cargo/bin/cargo(.exe) only when PATH and CARGO_HOME have none.
+  const homeDir =
+    options.homeDir ?? env.HOME?.trim() ?? env.USERPROFILE?.trim() ?? os.homedir();
+  if (homeDir) {
+    const defaultCandidate = pathImpl.join(homeDir, '.cargo', 'bin', exe);
+    if (checkExists(defaultCandidate)) {
+      return { bin: defaultCandidate, source: 'home_cargo' };
+    }
+  }
+
+  return { bin: 'cargo', source: 'bare' };
+}
+
+/**
+ * Resolves the `cargo` executable:
+ * 1. `cargo(.exe)` on `PATH` whenever `PATH` has one (respecting the user's choice / wrappers)
+ * 2. `$CARGO_HOME/bin/cargo(.exe)` only when `PATH` has none
+ * 3. `<homedir>/.cargo/bin/cargo(.exe)` only when `PATH` and `CARGO_HOME` have none
+ * 4. Falls back to bare `'cargo'`
+ */
+export function resolveCargoBinary(options: ResolveCargoBinaryOptions = {}): string {
+  return resolveCargoBinaryWithSource(options).bin;
 }
 
 export interface TauriRustProxyStartResult {
@@ -1194,11 +1286,13 @@ export class TauriRustProxy {
   private readonly debounceMs: number;
   private readonly buildTimeoutMs: number;
   private readonly readyTimeoutMs: number;
+  private readonly cargoBin?: string;
   private readonly onEvent?: (msg: TauriReloadMessage | HmrErrorMessage) => void;
 
   private scanResult: TauriProjectScanResult | null = null;
   private activeSidecar: ActiveSidecar | null = null;
   private activeBuildChild: ChildProcess | null = null;
+  private startPromise: Promise<TauriRustProxyStartResult> | null = null;
   private lastError: HmrErrorMessage | null = null;
   private version = 0;
   private watchers: fs.FSWatcher[] = [];
@@ -1220,6 +1314,7 @@ export class TauriRustProxy {
     this.debounceMs = options.debounceMs ?? 250;
     this.buildTimeoutMs = options.buildTimeoutMs ?? 90_000;
     this.readyTimeoutMs = options.readyTimeoutMs ?? 15_000;
+    this.cargoBin = options.cargoBin;
     this.onEvent = options.onEvent;
 
     this.scheduler = createRebuildScheduler({
@@ -1275,20 +1370,84 @@ export class TauriRustProxy {
   }
 
   async start(): Promise<TauriRustProxyStartResult> {
-    this.stopped = false;
-    const t0 = performance.now();
-    const reloadMsg = await this.compileAndSwap('initial', 'rust');
-    this.lastError = null;
-    if (this.watchEnabled) {
-      this.startWatchers();
+    if (this.startPromise) {
+      return this.startPromise;
     }
-    return {
-      port: this.activeSidecar!.port,
-      commands: reloadMsg.commands,
-      buildMs: Math.round(performance.now() - t0),
-      scratchDir: this.scratchDir,
-      sharedTargetDir: this.sharedTargetDir,
-    };
+    this.stopped = false;
+    const run = (async (): Promise<TauriRustProxyStartResult> => {
+      const t0 = performance.now();
+      const reloadMsg = await this.compileAndSwap('initial', 'rust');
+      this.lastError = null;
+      if (this.watchEnabled) {
+        this.startWatchers();
+      }
+      return {
+        port: this.activeSidecar!.port,
+        commands: reloadMsg.commands,
+        buildMs: Math.round(performance.now() - t0),
+        scratchDir: this.scratchDir,
+        sharedTargetDir: this.sharedTargetDir,
+      };
+    })();
+    this.startPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.startPromise === run) {
+        this.startPromise = null;
+      }
+    }
+  }
+
+  /**
+   * Waits for an in-flight `start()` ready signal with a bounded timeout (no polling/sleeps).
+   */
+  async waitUntilReady(
+    timeoutMs = this.readyTimeoutMs
+  ): Promise<{ ready: true } | { ready: false; timedOut: boolean; reason: string }> {
+    if (this.activeSidecar) {
+      return { ready: true };
+    }
+    const pending = this.startPromise;
+    if (!pending) {
+      return {
+        ready: false,
+        timedOut: false,
+        reason: this.lastError?.error ?? 'Tauri Rust backend sidecar is not running',
+      };
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const outcome = await Promise.race([
+        pending.then(
+          () => ({ kind: 'done' as const }),
+          (err: unknown) => ({
+            kind: 'error' as const,
+            message: err instanceof Error ? err.message : String(err),
+          })
+        ),
+        new Promise<{ kind: 'timeout' }>((resolve) => {
+          timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs);
+        }),
+      ]);
+
+      if (outcome.kind === 'timeout') {
+        return {
+          ready: false,
+          timedOut: true,
+          reason: `Tauri Rust backend sidecar is still starting (timed out after ${timeoutMs}ms waiting for ready signal)`,
+        };
+      }
+      if (outcome.kind === 'error') {
+        return { ready: false, timedOut: false, reason: outcome.message };
+      }
+      return this.activeSidecar
+        ? { ready: true }
+        : { ready: false, timedOut: false, reason: 'Tauri Rust backend sidecar is not running' };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   /**
@@ -1304,6 +1463,16 @@ export class TauriRustProxy {
    * Invokes a compiled Rust `#[tauri::command]` on the active loopback sidecar.
    */
   async invoke(cmd: string, args: Record<string, unknown> = {}): Promise<TauriInvokeResult> {
+    if (!this.activeSidecar && this.startPromise) {
+      const waited = await this.waitUntilReady(this.readyTimeoutMs);
+      if (!waited.ready) {
+        return {
+          ok: false,
+          phase: 'ipc',
+          error: waited.reason,
+        };
+      }
+    }
     const sidecar = this.activeSidecar;
     if (!sidecar) {
       return {
@@ -1352,16 +1521,35 @@ export class TauriRustProxy {
 
   private async runCargoBuild(): Promise<string> {
     const manifestPath = path.join(this.scratchDir, 'Cargo.toml');
+    const resolvedCargo: ResolvedCargoBinary = this.cargoBin
+      ? { bin: this.cargoBin, source: 'path' }
+      : resolveCargoBinaryWithSource();
+    const cargoBin = resolvedCargo.bin;
+    const buildEnv: Record<string, string> = {
+      CARGO_TARGET_DIR: this.sharedTargetDir,
+      RUSTC_WRAPPER: '',
+      CARGO_BUILD_RUSTC_WRAPPER: '',
+    };
+    // Only prepend cargo's bin dir to child PATH when falling back to CARGO_HOME or ~/.cargo/bin;
+    // never alter child PATH when cargo came from PATH.
+    if (
+      (resolvedCargo.source === 'cargo_home' || resolvedCargo.source === 'home_cargo') &&
+      path.isAbsolute(cargoBin)
+    ) {
+      const cargoDir = path.dirname(cargoBin);
+      const currentPath = process.env.PATH ?? '';
+      const sep = process.platform === 'win32' ? ';' : ':';
+      const parts = currentPath ? currentPath.split(sep) : [];
+      if (parts[0] !== cargoDir) {
+        buildEnv.PATH = currentPath ? `${cargoDir}${sep}${currentPath}` : cargoDir;
+      }
+    }
     const child = spawnProcessGroup(
-      'cargo',
+      cargoBin,
       ['build', '--manifest-path', manifestPath, '--message-format=json'],
       {
         cwd: this.scratchDir,
-        env: {
-          CARGO_TARGET_DIR: this.sharedTargetDir,
-          RUSTC_WRAPPER: '',
-          CARGO_BUILD_RUSTC_WRAPPER: '',
-        },
+        env: buildEnv,
         stdio: 'pipe',
       }
     );
@@ -1385,6 +1573,14 @@ export class TauriRustProxy {
 
       child.once('error', (err) => {
         clearTimeout(timer);
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          reject(
+            new Error(
+              `Rust toolchain binary "cargo" not found (tried "${cargoBin}"; checked PATH, CARGO_HOME, and ~/.cargo/bin). Install Rust via rustup or set CARGO_HOME.`
+            )
+          );
+          return;
+        }
         reject(err);
       });
       child.once('close', (code) => {

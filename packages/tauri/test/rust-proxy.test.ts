@@ -14,7 +14,7 @@ import {
   validateLoopbackHostHeader,
   validateTauriIpcRequest,
 } from '../src/dev-supervisor.ts';
-import { resolveDefaultTauriCacheRoot, TauriRustProxy } from '../src/rust-proxy.ts';
+import { resolveCargoBinary, resolveDefaultTauriCacheRoot, TauriRustProxy } from '../src/rust-proxy.ts';
 
 const tempDirs: string[] = [];
 
@@ -721,5 +721,246 @@ fn main() {
           cacheBaseDir: projectDir,
         })
     ).toThrow(/Refusing to write Tauri build cache inside user project directory/);
+  });
+
+  test('resolveCargoBinary prefers PATH over CARGO_HOME and ~/.cargo/bin, falling back only when PATH has none', () => {
+    const root = makeTempDir('op-resolve-cargo-');
+    const pathDir = path.join(root, 'path-bin');
+    const emptyPathDir = path.join(root, 'empty-bin');
+    const nonExecPathDir = path.join(root, 'non-exec-bin');
+    const cargoHomeDir = path.join(root, 'cargo-home');
+    const cargoHomeBin = path.join(cargoHomeDir, 'bin');
+    const homeDir = path.join(root, 'home');
+    const homeCargoBin = path.join(homeDir, '.cargo', 'bin');
+
+    fs.mkdirSync(pathDir, { recursive: true });
+    fs.mkdirSync(emptyPathDir, { recursive: true });
+    fs.mkdirSync(nonExecPathDir, { recursive: true });
+    fs.mkdirSync(cargoHomeBin, { recursive: true });
+    fs.mkdirSync(homeCargoBin, { recursive: true });
+
+    const pathCargo = path.join(pathDir, 'cargo');
+    const nonExecCargo = path.join(nonExecPathDir, 'cargo');
+    const cargoHomeCargo = path.join(cargoHomeBin, 'cargo');
+    const homeCargo = path.join(homeCargoBin, 'cargo');
+
+    fs.writeFileSync(pathCargo, '#!/bin/sh\nexit 0\n', 'utf8');
+    fs.chmodSync(pathCargo, 0o755);
+    fs.writeFileSync(nonExecCargo, '#!/bin/sh\nexit 0\n', 'utf8');
+    fs.chmodSync(nonExecCargo, 0o644);
+    fs.writeFileSync(cargoHomeCargo, '#!/bin/sh\nexit 0\n', 'utf8');
+    fs.chmodSync(cargoHomeCargo, 0o755);
+    fs.writeFileSync(homeCargo, '#!/bin/sh\nexit 0\n', 'utf8');
+    fs.chmodSync(homeCargo, 0o755);
+
+    // 1. PATH wins over CARGO_HOME and ~/.cargo/bin (skipping non-executable entries on PATH)
+    const fromPath = resolveCargoBinary({
+      env: {
+        PATH: `${nonExecPathDir}:${pathDir}`,
+        CARGO_HOME: cargoHomeDir,
+        HOME: homeDir,
+      },
+      homeDir,
+      platform: 'darwin',
+    });
+    expect(fromPath).toBe(pathCargo);
+
+    // 2. Falls back to $CARGO_HOME/bin/cargo only when PATH has no executable cargo
+    const fromCargoHome = resolveCargoBinary({
+      env: {
+        PATH: `${emptyPathDir}:${nonExecPathDir}`,
+        CARGO_HOME: cargoHomeDir,
+        HOME: homeDir,
+      },
+      homeDir,
+      platform: 'darwin',
+    });
+    expect(fromCargoHome).toBe(cargoHomeCargo);
+
+    // 3. Falls back to <home>/.cargo/bin/cargo when neither PATH nor CARGO_HOME has cargo
+    const emptyCargoHome = path.join(root, 'empty-cargo-home');
+    fs.mkdirSync(path.join(emptyCargoHome, 'bin'), { recursive: true });
+    const fromHomeCargo = resolveCargoBinary({
+      env: {
+        PATH: emptyPathDir,
+        CARGO_HOME: emptyCargoHome,
+        HOME: homeDir,
+      },
+      homeDir,
+      platform: 'linux',
+    });
+    expect(fromHomeCargo).toBe(homeCargo);
+
+    // 4. Falls back to bare 'cargo' when none exist
+    const emptyHome = path.join(root, 'empty-home');
+    fs.mkdirSync(emptyHome, { recursive: true });
+    const bareFallback = resolveCargoBinary({
+      env: {
+        PATH: emptyPathDir,
+        CARGO_HOME: emptyCargoHome,
+        HOME: emptyHome,
+      },
+      homeDir: emptyHome,
+      platform: 'darwin',
+    });
+    expect(bareFallback).toBe('cargo');
+
+    // 5. Uses cargo.exe on win32 and still prefers PATH over CARGO_HOME
+    const winResolved = resolveCargoBinary({
+      env: {
+        PATH: 'C:\\tools\\bin;C:\\Windows\\System32',
+        CARGO_HOME: 'C:\\cargo-home',
+        USERPROFILE: 'C:\\Users\\dev',
+      },
+      platform: 'win32',
+      existsSync: (p) =>
+        p === 'C:\\tools\\bin\\cargo.exe' ||
+        p === 'C:\\cargo-home\\bin\\cargo.exe' ||
+        p === 'C:\\Users\\dev\\.cargo\\bin\\cargo.exe',
+    });
+    expect(winResolved).toBe('C:\\tools\\bin\\cargo.exe');
+
+    const winFallback = resolveCargoBinary({
+      env: {
+        PATH: 'C:\\Windows\\System32',
+        USERPROFILE: 'C:\\Users\\dev',
+      },
+      platform: 'win32',
+      existsSync: (p) => p === 'C:\\Users\\dev\\.cargo\\bin\\cargo.exe',
+    });
+    expect(winFallback).toBe('C:\\Users\\dev\\.cargo\\bin\\cargo.exe');
+  });
+
+  test('does not prepend cargo dir to child PATH when cargo comes from PATH, and surfaces exit-64 stderr', async () => {
+    const projectDir = makeTempDir('op-tauri-path-wrapper-');
+    const cacheDir = makeTempDir('op-tauri-path-wrapper-cache-');
+    const envRoot = makeTempDir('op-tauri-path-wrapper-env-');
+    const firstPathDir = path.join(envRoot, 'first-bin');
+    const wrapperPathDir = path.join(envRoot, 'wrapper-bin');
+    const cargoHomeDir = path.join(envRoot, 'cargo-home');
+    const cargoHomeBin = path.join(cargoHomeDir, 'bin');
+    fs.mkdirSync(firstPathDir, { recursive: true });
+    fs.mkdirSync(wrapperPathDir, { recursive: true });
+    fs.mkdirSync(cargoHomeBin, { recursive: true });
+
+    // Wrapper on PATH at index 1 prints child PATH and exits 64
+    const wrapperCargo = path.join(wrapperPathDir, 'cargo');
+    fs.writeFileSync(
+      wrapperCargo,
+      '#!/bin/sh\necho "policy-guard: local cargo blocked" >&2\necho "CHILD_PATH=$PATH" >&2\nexit 64\n',
+      'utf8'
+    );
+    fs.chmodSync(wrapperCargo, 0o755);
+
+    // Distinct fake cargo in CARGO_HOME that is only used when PATH has no cargo
+    const cargoHomeCargo = path.join(cargoHomeBin, 'cargo');
+    fs.writeFileSync(
+      cargoHomeCargo,
+      '#!/bin/sh\necho "cargo-home-fallback-selected" >&2\necho "CHILD_PATH=$PATH" >&2\nexit 64\n',
+      'utf8'
+    );
+    fs.chmodSync(cargoHomeCargo, 0o755);
+
+    const srcDir = path.join(projectDir, 'src-tauri', 'src');
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projectDir, 'src-tauri', 'tauri.conf.json'),
+      JSON.stringify({ productName: 'PathWrapperApp', build: {} }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(projectDir, 'src-tauri', 'Cargo.toml'),
+      '[package]\nname = "path_wrapper"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ntauri = "2"\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(srcDir, 'lib.rs'),
+      '#[tauri::command]\npub fn ping() -> String { "pong".to_string() }\n',
+      'utf8'
+    );
+
+    const prevPath = process.env.PATH;
+    const prevCargoHome = process.env.CARGO_HOME;
+    const expectedPath = `${firstPathDir}:${wrapperPathDir}:/usr/bin:/bin`;
+    process.env.PATH = expectedPath;
+    process.env.CARGO_HOME = cargoHomeDir;
+
+    const proxy = new TauriRustProxy({
+      projectDir,
+      cacheBaseDir: cacheDir,
+      watch: false,
+    });
+
+    try {
+      // 1. When PATH has cargo, PATH wins and child PATH is NOT modified
+      let caughtMessage = '';
+      try {
+        await proxy.start();
+      } catch (err) {
+        caughtMessage = err instanceof Error ? err.message : String(err);
+      }
+      expect(caughtMessage).toContain('policy-guard: local cargo blocked');
+      expect(caughtMessage).not.toContain('cargo-home-fallback-selected');
+      expect(caughtMessage).toContain(`CHILD_PATH=${expectedPath}`);
+
+      // 2. When PATH has no cargo, CARGO_HOME fallback runs and prepends CARGO_HOME/bin to child PATH
+      const pathWithoutCargo = `${firstPathDir}:/usr/bin:/bin`;
+      process.env.PATH = pathWithoutCargo;
+      let fallbackMessage = '';
+      try {
+        await proxy.start();
+      } catch (err) {
+        fallbackMessage = err instanceof Error ? err.message : String(err);
+      }
+      expect(fallbackMessage).toContain('cargo-home-fallback-selected');
+      expect(fallbackMessage).toContain(`CHILD_PATH=${cargoHomeBin}:${pathWithoutCargo}`);
+    } finally {
+      if (prevPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = prevPath;
+      }
+      if (prevCargoHome === undefined) {
+        delete process.env.CARGO_HOME;
+      } else {
+        process.env.CARGO_HOME = prevCargoHome;
+      }
+      await proxy.stop();
+    }
+  });
+
+  test('surfaces actionable error when cargo binary is missing (ENOENT)', async () => {
+    const projectDir = makeTempDir('op-tauri-missing-cargo-');
+    const cacheDir = makeTempDir('op-tauri-missing-cargo-cache-');
+    const srcDir = path.join(projectDir, 'src-tauri', 'src');
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projectDir, 'src-tauri', 'tauri.conf.json'),
+      JSON.stringify({ productName: 'MissingCargoApp', build: {} }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(projectDir, 'src-tauri', 'Cargo.toml'),
+      '[package]\nname = "missing_cargo"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ntauri = "2"\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(srcDir, 'lib.rs'),
+      '#[tauri::command]\npub fn ping() -> String { "pong".to_string() }\n',
+      'utf8'
+    );
+
+    const proxy = new TauriRustProxy({
+      projectDir,
+      cacheBaseDir: cacheDir,
+      watch: false,
+      cargoBin: path.join(cacheDir, 'does-not-exist-cargo'),
+    });
+
+    try {
+      await expect(proxy.start()).rejects.toThrow(/Rust toolchain binary "cargo" not found/);
+    } finally {
+      await proxy.stop();
+    }
   });
 });
