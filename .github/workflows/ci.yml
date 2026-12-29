@@ -219,8 +219,25 @@ jobs:
       - name: Install dependencies (Bun only)
         run: bun install --frozen-lockfile
 
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and Tauri Rust build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .omo/build-cache/tauri
+          key: ${{ runner.os }}-macos15-tauri-cargo-${{ hashFiles('packages/tauri/src/rust-proxy.ts', 'examples/tauri-demo-app/src-tauri/Cargo.toml', 'bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-macos15-tauri-cargo-
+
       - name: Verify SwiftPM / Swift 6 framework tests
         run: bun run test:swift
+
+      - name: Run Tauri Rust sidecar & HMR E2E tests
+        run: bun test packages/tauri/test packages/cli/test/tauri-hmr-e2e.test.ts
 
   tier2-macos-parity:
     name: Tier 2 — macOS 27 (xcode-27) Conformance & 16-App Parity Matrix
